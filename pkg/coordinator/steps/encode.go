@@ -190,7 +190,8 @@ func (s *EncodeStep) executeOne(
 
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending sub-request", "path", path)
-	resp, err := postToGateway(ctx, logger, s.gwClient, gatewayRequest{
+	encodeCtx := withEncodePreTokenizedPrompt(ctx, s.gwClient, reqCtx, index, body)
+	resp, err := postToGateway(encodeCtx, logger, s.gwClient, gatewayRequest{
 		logMsg:   "sub-request body",
 		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
 		upstream: coordmetrics.UpstreamEncode,

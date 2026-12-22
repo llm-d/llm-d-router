@@ -43,7 +43,14 @@ plugins:
 %s
   - type: prefill-filter
   - type: decode-filter
-  - type: queue-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
   - type: max-score-picker
   - type: request-header-copy-handler
     parameters:

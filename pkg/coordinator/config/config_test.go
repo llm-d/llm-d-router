@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -333,6 +334,12 @@ func TestLoadEnvOverride(t *testing.T) {
 			check:  func(c *Config) (any, any) { return c.Pipeline.ForceStreamMaxRequestSize, "128KiB" },
 		},
 		{
+			name:   "force_stream_delivery",
+			envKey: "COORDINATOR_PIPELINE_FORCE_STREAM_DELIVERY",
+			envVal: "incremental",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ForceStreamDelivery, "incremental" },
+		},
+		{
 			name:   "max step re-runs",
 			envKey: "COORDINATOR_PIPELINE_MAX_STEP_RERUNS",
 			envVal: "2",
@@ -355,6 +362,26 @@ func TestLoadEnvOverride(t *testing.T) {
 			envKey: "COORDINATOR_SERVER_CERT_PATH",
 			envVal: "/etc/coordinator-tls",
 			check:  func(c *Config) (any, any) { return c.Server.CertPath, "/etc/coordinator-tls" },
+		},
+		{
+			// gateway.address and the connector keys have no default and body
+			// omits them, so only the environment names them.
+			name:   "gateway_address",
+			envKey: "COORDINATOR_GATEWAY_ADDRESS",
+			envVal: "http://inference-gateway:80",
+			check:  func(c *Config) (any, any) { return c.Gateway.Address, "http://inference-gateway:80" },
+		},
+		{
+			name:   "kv_connector",
+			envKey: "COORDINATOR_PIPELINE_KV_CONNECTOR",
+			envVal: "kv-nixl",
+			check:  func(c *Config) (any, any) { return c.Pipeline.KVConnector, "kv-nixl" },
+		},
+		{
+			name:   "ec_connector",
+			envKey: "COORDINATOR_PIPELINE_EC_CONNECTOR",
+			envVal: "ec-nixl",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ECConnector, "ec-nixl" },
 		},
 	}
 	for _, tt := range tests {
@@ -391,6 +418,73 @@ func TestLoadInferenceListenerTLS(t *testing.T) {
 	}
 	if got, want := cfg.Server.CertPath, "/etc/coordinator-tls"; got != want {
 		t.Errorf("server.cert_path = %q, want %q", got, want)
+	}
+}
+
+// A section header with no children must not hide the section's env overrides.
+func TestLoadEnvOverrideEmptySection(t *testing.T) {
+	t.Setenv("COORDINATOR_SERVER_LISTEN_ADDR", ":9999")
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_ENGINE", LoopbackEngineVLLM)
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR", "127.0.0.1:8001")
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR", "127.0.0.1:8002")
+	t.Setenv("COORDINATOR_GATEWAY_ADDRESS", "http://gateway.test")
+	t.Setenv("COORDINATOR_GATEWAY_AUTH_SECRET_ENV", "CALLER_AUTH_SECRET")
+	t.Setenv("COORDINATOR_PIPELINE_KV_CONNECTOR", "kv-nixl")
+
+	for name, body := range map[string]string{
+		"bare sections":   "server:\ngateway:\npipeline:\n",
+		"bare subsection": "server:\n  loopback:\ngateway:\npipeline:\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeConfig(t, body)
+
+			// Unmarshal walks viper's keys in map order, so one load can pass by chance.
+			for range 50 {
+				cfg, err := Load(path)
+				if err != nil {
+					t.Fatalf("Load() error = %v", err)
+				}
+				got := []string{cfg.Server.ListenAddr, cfg.Gateway.Address, cfg.Gateway.AuthSecretEnv, cfg.Pipeline.KVConnector}
+				want := []string{":9999", "http://gateway.test", "CALLER_AUTH_SECRET", "kv-nixl"}
+				if !slices.Equal(got, want) {
+					t.Fatalf("Load() = %q, want %q", got, want)
+				}
+				wantLoopback := FrontendLoopbackConfig{Engine: LoopbackEngineVLLM, FrontendAddr: "127.0.0.1:8001", CallbackAddr: "127.0.0.1:8002"}
+				if cfg.Server.Loopback != wantLoopback {
+					t.Fatalf("server.loopback = %+v, want %+v", cfg.Server.Loopback, wantLoopback)
+				}
+				if cfg.Server.MetricsPort != 9090 || cfg.Gateway.MaxIdleConnsPerHost != 100 {
+					t.Fatalf("defaults lost: metrics_port %d, max_idle_conns_per_host %d",
+						cfg.Server.MetricsPort, cfg.Gateway.MaxIdleConnsPerHost)
+				}
+			}
+		})
+	}
+}
+
+// Neither the empty-section fill nor an env override may turn a malformed section into a valid one.
+func TestLoadScalarSectionFails(t *testing.T) {
+	for _, env := range []map[string]string{nil, {
+		"COORDINATOR_SERVER_LISTEN_ADDR":     ":9999",
+		"COORDINATOR_SERVER_LOOPBACK_ENGINE": LoopbackEngineVLLM,
+		"COORDINATOR_GATEWAY_ADDRESS":        "http://gateway.test",
+		"COORDINATOR_PIPELINE_KV_CONNECTOR":  "kv-nixl",
+		"COORDINATOR_PIPELINE_WORKER_FORMAT": WorkerFormatTokens,
+	}} {
+		for _, body := range []string{"server: 5\n", "server: []\n", "server:\n  loopback: bad\n", "gateway: text\n", "pipeline: true\n"} {
+			t.Run(fmt.Sprintf("env=%t/%s", env != nil, strings.TrimSpace(body)), func(t *testing.T) {
+				for k, val := range env {
+					t.Setenv(k, val)
+				}
+				path := writeConfig(t, body)
+				// Unmarshal walks viper's keys in map order, so one load can fail by chance.
+				for range 50 {
+					if _, err := Load(path); err == nil {
+						t.Fatalf("Load(%q) succeeded, want an error", body)
+					}
+				}
+			})
+		}
 	}
 }
 

@@ -168,7 +168,7 @@ func TestBigramStoreValidationAndFormatLifecycle(t *testing.T) {
 			Tokens: []uint32{11, 22}, LookaheadToken: &lookahead,
 			BlockSize: tc.blockSize, BlockHashes: tc.hashes,
 		}
-		ok, reason := blockStoredEventDigestible(event, event.KVCacheSpecKind, 1)
+		ok, reason := blockStoredEventDigestible(event, event.KVCacheSpecKind, 1, false)
 		require.Equal(t, tc.wantReason == "", ok)
 		require.Equal(t, tc.wantReason, reason)
 	}
@@ -3083,6 +3083,14 @@ func TestNewPool_RejectsNonPositiveConcurrency(t *testing.T) {
 	}
 }
 
+func TestNewPool_RejectsNegativeGRPCBasePort(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PodDiscoveryConfig.GrpcBasePort = -1
+
+	_, err := NewPool(cfg, nil, nil, nil)
+	require.ErrorContains(t, err, "podDiscoveryConfig.grpcBasePort")
+}
+
 func TestNewPool_MaxConcurrentReplays(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.PodDiscoveryConfig.MaxConcurrentReplays = -1
@@ -3329,10 +3337,8 @@ func TestBlockStoredEvent_CacheSaltSeparatesEntries(t *testing.T) {
 	}
 }
 
-// A store whose engine blocks are smaller than the canonical block and whose
-// parent ended mid canonical block cannot be chained. It is counted as skipped
-// rather than logged as an error; a canonical-size store with an unknown parent
-// is not counted under that reason.
+// A parent ending inside a canonical block cannot supply a residual when
+// its engine page size does not divide the canonical block size.
 func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 	groupIdx := 5
 	tests := []struct {
@@ -3342,22 +3348,22 @@ func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 		wantSkipped float64
 	}{
 		{
-			name: "sub-canonical child of a mid-block parent",
+			name: "non_dividing_sub_canonical_child_of_mid_block_parent",
 			events: []GenericEvent{
 				&BlockStoredEvent{
 					BlockHashes:     []uint64{7001},
-					Tokens:          makeTokens(16),
+					Tokens:          makeTokens(24),
 					GroupIdx:        &groupIdx,
 					KVCacheSpecKind: KVCacheSpecKindFullAttention,
-					BlockSize:       16,
+					BlockSize:       24,
 				},
 				&BlockStoredEvent{
-					BlockHashes:     []uint64{7002, 7003, 7004, 7005},
-					Tokens:          makeTokens(80)[16:],
+					BlockHashes:     []uint64{7002, 7003, 7004},
+					Tokens:          makeTokens(96)[24:],
 					ParentHash:      7001,
 					GroupIdx:        &groupIdx,
 					KVCacheSpecKind: KVCacheSpecKindFullAttention,
-					BlockSize:       16,
+					BlockSize:       24,
 				},
 			},
 			childHash:   7002,

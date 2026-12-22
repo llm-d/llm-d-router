@@ -381,3 +381,10 @@ func TestValidate_Overflow(t *testing.T) {
 		assertValidateError(t, cfg, tc.want)
 	}
 }
+
+func TestValidate_LocalCoordinationConflictsWithDisableCoordination(t *testing.T) {
+	cfg := validConfig()
+	cfg.RevisionGating.DisableCoordination = true
+	cfg.RevisionGating.LocalCoordination = true
+	assertValidateError(t, cfg, "revisionGating.localCoordination and revisionGating.disableCoordination are mutually exclusive")
+}

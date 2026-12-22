@@ -205,6 +205,7 @@ func TestIsContentType(t *testing.T) {
 		{contentType: "application/grpc+proto", want: true},
 		{contentType: "application/grpc+json", want: true},
 		{contentType: "APPLICATION/GRPC; charset=utf-8", want: true},
+		{contentType: "APPLICATION/GRPC+PROTO", want: true},
 		{contentType: "application/grpc-web", want: false},
 		{contentType: "application/grpc-web+proto", want: false},
 		{contentType: "text/event-stream", want: false},
@@ -216,6 +217,11 @@ func TestIsContentType(t *testing.T) {
 			require.Equal(t, tt.want, IsContentType(tt.contentType))
 		})
 	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = IsContentType("APPLICATION/GRPC+PROTO; charset=utf-8")
+	})
+	require.Zero(t, allocs)
 }
 
 func TestHasTETrailers(t *testing.T) {

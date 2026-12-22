@@ -56,6 +56,9 @@ type parameters struct {
 	// Detectors. A child without an entry is evaluated for every stage, and every child is
 	// evaluated when the endpoints are not partitioned by stage.
 	Stages map[string][]string `json:"stages,omitempty"`
+	// RequiredStages optionally lists the stages the pool cannot serve requests without
+	// (flowcontrol.RequiredStagesDetector).
+	RequiredStages []string `json:"requiredStages,omitempty"`
 }
 
 // MaxSaturationDetectorConfigParser parses the detector parameters. It is registered with
@@ -82,6 +85,11 @@ func MaxSaturationDetectorConfigParser(rawParameters *json.Decoder, _ fwkplugin.
 			if stage != flowcontrol.SaturationStagePrefill && stage != flowcontrol.SaturationStageDecode {
 				return nil, fmt.Errorf("stages entry %s has unsupported stage %q", childName, stage)
 			}
+		}
+	}
+	for _, stage := range cfg.RequiredStages {
+		if stage != flowcontrol.SaturationStagePrefill && stage != flowcontrol.SaturationStageDecode {
+			return nil, fmt.Errorf("requiredStages has unsupported stage %q", stage)
 		}
 	}
 	return cfg, nil
@@ -123,7 +131,9 @@ func MaxSaturationDetectorFactory(
 		childStages = append(childStages, cfg.Stages[childName])
 	}
 
-	return newDetector(name, cfg.Detectors, children, childStages, log.FromContext(handle.Context())), nil
+	d := newDetector(name, cfg.Detectors, children, childStages, log.FromContext(handle.Context()))
+	d.requiredStages = cfg.RequiredStages
+	return d, nil
 }
 
 // The composite deliberately does not implement fwkplugin.ConsumerPlugin. Its children are
@@ -136,6 +146,7 @@ var (
 	_ flowcontrol.DispatchReservationTracker = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
+	_ flowcontrol.RequiredStagesDetector     = &detector{}
 )
 
 // detector combines child saturation detectors, reporting the maximum of their signals.
@@ -147,7 +158,8 @@ type detector struct {
 	childLabels []string
 	// childStages are the stages each child is evaluated for, index-aligned with children;
 	// nil means every stage.
-	childStages [][]string
+	childStages    [][]string
+	requiredStages []string
 }
 
 // newDetector creates a new instance of the composite max saturation detector.
@@ -188,6 +200,18 @@ func (d *detector) ChildDetectors() []flowcontrol.SaturationDetector {
 	children := make([]flowcontrol.SaturationDetector, len(d.children))
 	copy(children, d.children)
 	return children
+}
+
+// RequiredStages implements flowcontrol.RequiredStagesDetector. A child that declares required
+// stages, such as a nested composite, contributes them.
+func (d *detector) RequiredStages() []string {
+	stages := slices.Clone(d.requiredStages)
+	for _, child := range d.children {
+		if required, ok := child.(flowcontrol.RequiredStagesDetector); ok {
+			stages = append(stages, required.RequiredStages()...)
+		}
+	}
+	return stages
 }
 
 // Saturation returns the maximum saturation reported by the child detectors for the given

@@ -110,7 +110,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending request", "path", path)
 
-	resp, err := postToGateway(ctx, logger, s.gwClient, gatewayRequest{
+	resp, err := postToGateway(withPrefillPreTokenizedPrompt(ctx, s.gwClient, reqCtx, body), logger, s.gwClient, gatewayRequest{
 		logMsg:   "request body",
 		step:     PrefillStepName,
 		upstream: coordmetrics.UpstreamPrefill,
@@ -136,6 +136,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	}
 
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, "kv_transfer_params")
+	reqCtx.PrefillRan = true
 	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
 	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
@@ -215,6 +216,9 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 			"token_ids":                     reqCtx.TokenIDs,
 			"model":                         reqCtx.Model,
 			reqcommon.FieldKVTransferParams: kvParams,
+		}
+		if len(reqCtx.TokenIDs) == 0 {
+			copyGeneratePromptFields(body, reqCtx.Body)
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
 		reqcommon.CapSingleToken(body, format)
@@ -311,6 +315,18 @@ func copyCompletionsPromptFields(dst, src map[string]any) {
 	}
 	if v, _ := reqcommon.FieldValue(src, reqcommon.FieldTruncatePromptTokens); isMinusOne(v) {
 		delete(dst, reqcommon.FieldTruncatePromptTokens)
+	}
+}
+
+// copyGeneratePromptFields copies the client's generate prompt fields. Render
+// is the only step that sets RequestContext.TokenIDs and MultimodalEntries for
+// generate; without it, prefill sends the prompt fields decode forwards so its
+// KV matches.
+func copyGeneratePromptFields(dst, src map[string]any) {
+	for _, field := range []string{"token_ids", "features", "content_parts"} {
+		if v, ok := src[field]; ok {
+			dst[field] = v
+		}
 	}
 }
 

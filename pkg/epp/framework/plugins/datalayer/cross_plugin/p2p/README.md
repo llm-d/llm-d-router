@@ -47,10 +47,17 @@ Parameters:
 
 - `port`: TCP port this EPP listens on for peer state. Required. It must match
   the `port` of the peer discovery plugin, which tells each EPP where to send.
-- `stateTTL`: How long a peer's value counts after the last message that
-  carried it. Defaults to `2s`.
+- `stateTTL`: Minimum time to keep each peer value after its last refresh.
+  The default is `2s`. For each state key, the receiver uses the larger of
+  `stateTTL` and its local `CrossReplicaSpec.StateTTL`. This is the key's TTL.
 - `refreshInterval`: Longest time between two sends of an unchanged value.
   Defaults to `100ms` and must be shorter than `stateTTL`.
+- `acceptAnyAddress`: Accept connections from addresses outside the peer set.
+  Defaults to `false`. Set it on every replica when the listener sees another
+  address than the peer's pod IP: behind a sidecar proxy that replaces the
+  source address, such as Istio in REDIRECT mode (`127.0.0.6`), or when the
+  network masquerades pod traffic. Istio TPROXY mode keeps the pod IP and
+  does not need it.
 
 ### Publisher timing
 
@@ -67,8 +74,8 @@ plus one network hop after it happens. Sending never waits on a peer, and
 A replica with nothing to send for `refreshInterval` sends an empty message so
 its peers can tell it is reachable.
 
-A value is dropped when no message refreshes it for `stateTTL`, so a `stateTTL`
-several times `refreshInterval` lets a value survive a few lost messages.
+An empty message does not renew individual values. Set `stateTTL` to several
+refresh intervals to allow for lost messages.
 
 ## State Model
 
@@ -78,11 +85,10 @@ process-specific UUID. When a message arrives, the EPP hashes the raw encoded
 payload; an unchanged periodic resend updates the arrival timestamp without
 re-decoding, re-aggregating, or advancing the snapshot version. A changed
 payload decodes into the contributor's type, recomputes the peer aggregate, and
-replaces the cached aggregate with a new version. A value that is not refreshed
-within `stateTTL` is dropped and the aggregate recomputed, so a peer that stops
-sending stops counting `stateTTL` after its last message. `Delete` removes the
-endpoint's local and received entries and sends peers a message to drop this
-replica's value for it; a peer that misses it drops the value after `stateTTL`.
+replaces the cached aggregate with a new version. When a value expires, the
+receiver removes it and recomputes the aggregate. `Delete` removes the local
+and received entries for the endpoint and asks peers to remove this replica's
+value. If a peer misses the message, the value expires after the key's TTL.
 `Get` reads the cache without network access and combines it with the
 contributor's live local value. If no peer value is available, `Get` returns the
 local value.
@@ -101,9 +107,9 @@ Values are encoded with `encoding/gob` and decoded into the type supplied by
 the local contributor, as with the Redis syncer. An EPP keeps a peer's value
 only for an endpoint it has sent itself under the same state key. A value that
 arrives before that is dropped, and the peer sends it again within
-`refreshInterval`. An EPP holds values from at most 64 peer replicas at once;
-messages from further replicas are dropped until a held replica goes `stateTTL`
-without a message.
+`refreshInterval`. An EPP tracks up to 64 peers. When all slots are full, it
+drops messages from other peers. A silent peer releases its slot after
+`stateTTL` and the expiry of its last retained value.
 
 ## Connections
 
@@ -123,14 +129,25 @@ a client that connects and sends nothing holds only its own connection. An EPP
 accepts at most 64 connections with one stream each, so it receives at most 64
 messages at once.
 
+The listener accepts a connection only when its source IP is the address of a
+peer in the peer set, unless `acceptAnyAddress` is set. Other connections are
+closed before they count toward the 64. After the first peer-set read, at most
+one refusal every 30 s is logged. Kubernetes peer discovery lists only Ready
+pods unless `includeNotReady` is set, so a replica is refused until it is
+discovered; its redial backoff of at most 1 s then connects it. A warm standby
+that is not Ready therefore needs `includeNotReady` to connect. A connection
+already accepted stays open, and its values are applied, when its peer leaves
+the peer set; a new connection from that replica is refused.
+
 The peer set comes from peer discovery and is read every 50 ms:
 
 - A new peer gets a link, and each time a link's stream opens every value is
   resent to all peers on the next publish.
-- A peer that leaves the peer set loses its link. Its values are not dropped
-  with it: a replica that is draining after SIGTERM leaves the peer set while it
-  still serves requests, keeps sending, and stops counting `stateTTL` after its
-  last message.
+- A peer that leaves the peer set loses its link. A replica can still send
+  updates while it drains after SIGTERM, on connections already accepted. It
+  cannot open a new connection, so a replica that starts during the drain, or
+  loses its connection to the draining replica, does not count its values. Each
+  value expires independently.
 - A lost connection is redialed with backoff of at most 1 s, so a restarted
   peer on the same address gets every value within about a second.
 - A connection on which the peer acknowledges nothing for 15 s, 10 s of
@@ -156,7 +173,8 @@ This synchronization does not implement an atomic cluster-wide admission quota.
 every replica writes through and so no linearizable request-level value. EPP
 fails at startup when a configured plugin requires `GetOrSet`. For
 `disaggregatedset-rollout-screener` with revision gating active, set
-`disableCoordination: true`.
+`disableCoordination: true` for sequential P/D, or `localCoordination: true`
+when one process handles every request of a logical request.
 
 ## Deployment
 
@@ -164,19 +182,22 @@ The plugin needs no server. Every EPP replica must be able to reach every other
 replica's `port` over TCP, and the replicas must be in the peer set of the
 discovery plugin. Connections use unencrypted TCP with no authentication, so
 `port` should be reachable only from EPP pods, for example through a
-NetworkPolicy. The connection, stream and replica caps do not protect against a
-pod that can reach `port`: it can hold every connection, take the place of peer
-replicas, and send values for this EPP's endpoints. Network isolation is the
-only control.
+NetworkPolicy. The source address check stops a pod outside the peer set from
+opening a connection. A replica inside the peer set, a former peer on a
+connection it opened while in the set, or a pod that can send from a peer's
+address can still hold every connection, take the place of peer replicas, and
+send values for this EPP's endpoints. With `acceptAnyAddress` set, any pod that
+can reach `port` can, and network isolation is the only control. Unless
+`acceptAnyAddress` is set, the listener refuses every source that is not a
+peer's IP, so do not point probes or debugging clients at `port`.
 
 The plugin binds `port` when it is created, so a port in use fails EPP startup.
 Peers that are not reachable yet do not prevent startup: their links connect
 when the peer listens. Before the first message from a peer an EPP counts local
 state only for it.
 
-During a network partition each side drops the other side's values `stateTTL`
-after the last message, and then counts local state only for the replicas it
-cannot reach. After a partition longer than 15 s, values return within about a
+During a partition each side drops unreachable peers' values as their TTLs
+expire. After a partition longer than 15 s, values return within about a
 second of the network healing. After a shorter one they return when TCP
 retransmits on the open connection, which can take several seconds.
 

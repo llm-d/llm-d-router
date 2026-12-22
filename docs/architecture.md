@@ -104,11 +104,13 @@ Before request control starts, the EPP drops client copies of router-owned body 
 - On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
   `/v1/responses`) it drops `prompt_token_ids`, `prompt_render_fingerprint`,
   `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, `input_ids`,
-  `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`. A worker uses client token IDs
+  `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `data_parallel_rank`, `routed_dp_rank`, and
+  `disagg_prefill_dp_rank`. A worker uses client token IDs
   in place of the chat template.
 - On the token routes (token-array `/v1/completions`, `/inference/v1/generate`,
   `/generate`) it keeps the token IDs and drops `kv_transfer_params`,
-  `ec_transfer_params`, `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`.
+  `ec_transfer_params`, `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
+  `data_parallel_rank`, `routed_dp_rank`, and `disagg_prefill_dp_rank`.
 
 `kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
 or encoder outputs from, and `kv_cache_report_mode` controls worker KV-event reporting. A
@@ -134,6 +136,18 @@ requestHandler:
   # front of this EPP.
   bodyFieldsSanitizationPolicy: reject
 ```
+
+SGLang OpenAI routes give the `x-data-parallel-rank` header precedence over
+`routed_dp_rank` in the body. The Coordinator strips the header from incoming
+HTTP requests unless its `server.body_fields_sanitization_policy` is `trustCaller`.
+SGLang also reads `x-override-bootstrap-host`, `x-override-bootstrap-port`,
+`x-override-bootstrap-room`, `x-override-routed-dp-rank`, and
+`x-override-disagg-prefill-dp-rank` ahead of the matching body fields. The EPP
+drops client copies of these headers at ingress and removes them from the
+forwarded request under every sanitization policy, and the standalone chart's
+fail-open route removes them too. The EPP sets `x-override-routed-dp-rank` itself
+on a request to a [data-parallel rank endpoint](data-parallel-ranks.md#rank-endpoints)
+that does not go through the P/D sidecar.
 
 To trust an internal caller such as the Coordinator while still sanitizing
 direct client traffic, configure `requestHandler.trustedCallerAuth` with a
@@ -376,7 +390,11 @@ Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
 Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
 supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
 and all fields outside `schedulingProfiles` are set at startup; changes to them are rejected
-and the last valid configuration remains active. `--config-text` cannot be watched.
+and the last valid configuration remains active. The one exception is the `parameters` of a
+plugin that implements `Reconfigurable`: the plugin validates the new parameters, refuses any it
+can only take at startup, and applies them only once the whole reload is accepted. For example,
+the `disaggregatedset-rollout-screener` takes a new `revisionGating.trafficSplit` this way.
+`--config-text` cannot be watched.
 If EPP cannot start the file watcher, it logs the setup error and polls the file every 30 seconds.
 
 Watched configuration files have a 1 MiB limit. Mount the ConfigMap as a directory and point

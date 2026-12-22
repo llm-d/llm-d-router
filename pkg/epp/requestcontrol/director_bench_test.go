@@ -32,7 +32,6 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 )
 
 const (
@@ -66,12 +65,12 @@ func newStreamingDirectorFixture(name string) (*Director, *testResponseStreaming
 	return director, plugin, ctx
 }
 
-func newStreamingRequestContext(requestID string) *handlers.RequestContext {
-	return &handlers.RequestContext{
-		Request: &handlers.Request{
+func newStreamingRequestContext(requestID string) *RequestContext {
+	return &RequestContext{
+		Request: &Request{
 			Headers: map[string]string{reqcommon.RequestIDHeaderKey: requestID},
 		},
-		Response: &handlers.Response{
+		Response: &Response{
 			Headers: map[string]string{},
 		},
 		TargetPod: &fwkdl.EndpointMetadata{
@@ -82,7 +81,7 @@ func newStreamingRequestContext(requestID string) *handlers.RequestContext {
 }
 
 // streamOneResponse runs one full response and resets state for reuse.
-func streamOneResponse(ctx context.Context, director *Director, reqCtx *handlers.RequestContext, plugin *testResponseStreaming) {
+func streamOneResponse(ctx context.Context, director *Director, reqCtx *RequestContext, plugin *testResponseStreaming) {
 	for chunk := 0; chunk < benchChunksPerOp; chunk++ {
 		director.HandleResponseBody(ctx, reqCtx, false)
 	}
@@ -229,8 +228,8 @@ func TestPrepareRequestAllocs(t *testing.T) {
 	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
 	ctx := log.IntoContext(t.Context(), logger)
 	result := makeBenchmarkSchedulingResult(100)
-	reqCtx := &handlers.RequestContext{
-		Request:           &handlers.Request{Headers: map[string]string{}},
+	reqCtx := &RequestContext{
+		Request:           &Request{Headers: map[string]string{}},
 		SchedulingRequest: &fwksched.InferenceRequest{Headers: map[string]string{}},
 	}
 
@@ -264,9 +263,9 @@ func BenchmarkPrepareRequest(b *testing.B) {
 	for _, emitScores := range []bool{false, true} {
 		for _, n := range []int{5, 25, 100} {
 			result := makeBenchmarkSchedulingResult(n)
-			reqCtx := &handlers.RequestContext{
+			reqCtx := &RequestContext{
 				EmitEndpointScores: emitScores,
-				Request:            &handlers.Request{Headers: map[string]string{}},
+				Request:            &Request{Headers: map[string]string{}},
 				SchedulingRequest:  &fwksched.InferenceRequest{Headers: map[string]string{}},
 			}
 			b.Run(fmt.Sprintf("emit_scores=%t/candidates=%d", emitScores, n), func(b *testing.B) {

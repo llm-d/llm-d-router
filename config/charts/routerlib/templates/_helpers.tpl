@@ -493,6 +493,14 @@ Standalone uses proxy presets merged with explicit proxy overrides.
   {{- $preset := deepCopy ((index $presets $proxyType) | default dict) -}}
   {{- $userArgs := index $proxy "args" | default list -}}
   {{- $presetArgs := index $preset "args" | default list -}}
+  {{- if and (eq $proxyType "envoy") (hasKey $proxy "livenessProbe") -}}
+    {{- if kindIs "invalid" $proxy.livenessProbe -}}
+      {{- $_ := unset $proxy "livenessProbe" -}}
+    {{- else -}}
+      {{- /* Merging probe handlers can leave both httpGet and a user-supplied handler. */ -}}
+      {{- $_ := unset $preset "livenessProbe" -}}
+    {{- end -}}
+  {{- end -}}
   {{- $resolved = mergeOverwrite $preset $proxy -}}
   {{- if empty $userArgs -}}
     {{- $_ := set $resolved "args" $presetArgs -}}
@@ -716,8 +724,8 @@ true
 
 {{/*
 Whether Envoy health-checks EPP's gRPC health port, which reports NOT_SERVING while EPP drains, instead
-of the ext_proc port. ext_proc endpoints resolve to EPP pods (loopback, per-pod or headless DNS) everywhere
-except the ClusterIP Service in service mode (single-EPP or leader-elected), which exposes only the ext_proc port.
+of the ext_proc port. Each standby Service selects one pod and exposes both ports. The shared Service
+for single-EPP or leader-elected deployments only exposes the ext_proc port for health checks.
 */}}
 {{- define "llm-d-router.proxy.eppHealthPortCheck" -}}
 {{- if and (include "llm-d-router.epp.healthCheckingRequired" .) (or (eq (include "llm-d-router.priorityRouting.enabled" .) "true") (ne (include "llm-d-router.proxyMode" .) "service") (include "llm-d-router.proxy.discoveryServiceName" .)) -}}
@@ -805,8 +813,8 @@ true
 {{- end -}}
 
 {{/*
-requestHandler validations: reject a policy or a gRPC method name that the EPP
-rejects at startup. The values edit the built-in configs, so a selected config
+requestHandler validations: reject a policy, a gRPC method name or a caller-auth
+Secret that the EPP rejects at startup. The values edit the built-in configs, so a selected config
 that the chart does not write would ignore them.
 */}}
 {{- define "llm-d-router.validations.epp.requestHandler" -}}
@@ -835,6 +843,20 @@ that the chart does not write would ignore them.
 {{- if not (regexMatch "^/[^/?[:space:]]+/[^/?[:space:]]+$" (toString .)) -}}
 {{- fail (printf ".Values.router.epp.grpcAllowedMethods entries must have the form /package.Service/Method, got %q" (toString .)) -}}
 {{- end -}}
+{{- end -}}
+{{- $callerAuth := .Values.router.callerAuth -}}
+{{- if and (not (kindIs "invalid" $callerAuth)) (not (kindIs "map" $callerAuth)) -}}
+{{- fail (printf "router.callerAuth must be a map, got %s" (kindOf $callerAuth)) -}}
+{{- end -}}
+{{- $secretName := dig "secretName" "" ($callerAuth | default dict) -}}
+{{- if and (not (kindIs "invalid" $secretName)) (not (kindIs "string" $secretName)) -}}
+{{- fail (printf "router.callerAuth.secretName must be a string, got %s" (kindOf $secretName)) -}}
+{{- end -}}
+{{- if and (ne (toString $secretName) "") (eq (trim (toString $secretName)) "") -}}
+{{- fail "router.callerAuth.secretName must not be blank" -}}
+{{- end -}}
+{{- if and (include "llm-d-router.callerAuth.secretName" .) (eq (toString $policy) "trustCaller") -}}
+{{- fail "router.callerAuth.secretName cannot be combined with router.epp.bodyFieldsSanitizationPolicy=trustCaller: the EPP rejects a config that verifies a caller signature and also trusts each caller" -}}
 {{- end -}}
 {{- if or $policySet $methods $paths -}}
 {{- $file := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
@@ -936,4 +958,35 @@ checksum/config: {{ $config | sha256sum }}
 {{- with .Values.router.epp.podAnnotations }}
 {{- toYaml . | nindent 0 }}
 {{- end }}
+{{- end -}}
+
+{{/*
+Caller auth (router.callerAuth): the Secret that the EPP verifies the signature of a Coordinator call
+with, and its mount in the EPP.
+*/}}
+{{- define "llm-d-router.callerAuth.secretName" -}}
+{{- dig "secretName" "" (.Values.router.callerAuth | default dict) | default "" | toString | trim -}}
+{{- end -}}
+
+{{- define "llm-d-router.callerAuth.secretFile" -}}
+/etc/llm-d/caller-auth/secret
+{{- end -}}
+
+{{- define "llm-d-router.callerAuth.volumeMount" -}}
+{{- if include "llm-d-router.callerAuth.secretName" . -}}
+- name: caller-auth
+  mountPath: {{ include "llm-d-router.callerAuth.secretFile" . | dir }}
+  readOnly: true
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.callerAuth.volume" -}}
+{{- with include "llm-d-router.callerAuth.secretName" . -}}
+- name: caller-auth
+  secret:
+    secretName: {{ . | quote }}
+    items:
+      - key: {{ include "llm-d-router.callerAuth.secretFile" $ | base }}
+        path: {{ include "llm-d-router.callerAuth.secretFile" $ | base }}
+{{- end -}}
 {{- end -}}

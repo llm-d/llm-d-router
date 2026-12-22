@@ -42,8 +42,8 @@ func (r captureTestRegistrar) AddMetricsServerExtraHandler(path string, handler 
 func newCaptureTestServer(t *testing.T) (*httptest.Server, *capture.Recorder) {
 	t.Helper()
 	registrar := captureTestRegistrar{mux: http.NewServeMux()}
-	recorder, err := SetupSchedulingCaptureHandlers(registrar)
-	require.NoError(t, err)
+	recorder := &capture.Recorder{}
+	require.NoError(t, SetupSchedulingCaptureHandlers(registrar, recorder))
 	server := httptest.NewServer(registrar.mux)
 	t.Cleanup(server.Close)
 	t.Cleanup(func() { recorder.Stop() })
@@ -192,7 +192,7 @@ func TestSchedulingCaptureRecords_ClientGoneStopsCapture(t *testing.T) {
 	require.Equal(t, capture.StopClientGone, recorder.Status().StopReason)
 }
 
-func TestSetupSchedulingCaptureHandlers_RequiresRegistrar(t *testing.T) {
-	_, err := SetupSchedulingCaptureHandlers(nil)
-	require.Error(t, err)
+func TestSetupSchedulingCaptureHandlers_RequiresRegistrarAndRecorder(t *testing.T) {
+	require.Error(t, SetupSchedulingCaptureHandlers(nil, &capture.Recorder{}))
+	require.Error(t, SetupSchedulingCaptureHandlers(captureTestRegistrar{mux: http.NewServeMux()}, nil))
 }

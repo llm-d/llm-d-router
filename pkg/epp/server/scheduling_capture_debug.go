@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
@@ -37,13 +38,15 @@ const (
 )
 
 // SetupSchedulingCaptureHandlers registers the scheduling capture endpoints
-// and returns the recorder they control, which the director samples
-// scheduling decisions with.
-func SetupSchedulingCaptureHandlers(registrar MetricsHandlerRegistrar) (*capture.Recorder, error) {
+// that control recorder, which the director samples scheduling decisions
+// with (engine.WithCaptureRecorder).
+func SetupSchedulingCaptureHandlers(registrar engine.MetricsHandlerRegistrar, recorder *capture.Recorder) error {
 	if registrar == nil {
-		return nil, errors.New("metrics handler registrar is not configured")
+		return errors.New("metrics handler registrar is not configured")
 	}
-	recorder := &capture.Recorder{}
+	if recorder == nil {
+		return errors.New("scheduling capture recorder is not configured")
+	}
 	for _, h := range []struct {
 		path    string
 		handler http.Handler
@@ -54,10 +57,10 @@ func SetupSchedulingCaptureHandlers(registrar MetricsHandlerRegistrar) (*capture
 		{SchedulingCaptureStopPath, newCaptureStopHandler(recorder)},
 	} {
 		if err := registrar.AddMetricsServerExtraHandler(h.path, h.handler); err != nil {
-			return nil, fmt.Errorf("registering %s: %w", h.path, err)
+			return fmt.Errorf("registering %s: %w", h.path, err)
 		}
 	}
-	return recorder, nil
+	return nil
 }
 
 // newCaptureStartHandler starts a capture. The query parameters sampleRate,

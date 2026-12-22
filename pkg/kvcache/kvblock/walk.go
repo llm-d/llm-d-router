@@ -63,11 +63,17 @@ type EntryRef struct {
 //     after it, and once more when the walk ends, so a cancelled ctx always
 //     yields ctx.Err(); visits may run between the cancellation and the
 //     next poll.
-//   - When the walk ends, for any reason, the prefix of requestKeys through
-//     the last key found is marked most recently used in position order
-//     under one acquisition, skipping keys absent by then. Positions after
-//     the last key found are not promoted. Lookup promotes the same way, so
-//     a prefix that is only read stays resident under capacity pressure.
+//   - Each key found is marked visited as the walk reaches it, before
+//     its visit, so a walk that stops early or is cancelled marks only the
+//     keys it reached.
+//     The mark lands on the generation found, so it is lost if that
+//     generation is evicted meanwhile.
+//     Eviction passes over a visited key once and clears its mark, so a
+//     prefix that is read between evictions stays resident under capacity
+//     pressure.
+//     Recency is approximate: the mark does not record when or in which
+//     position order the keys were read.
+//     Lookup marks keys the same way.
 type KeyWalker interface {
 	WalkKeys(ctx context.Context, requestKeys []BlockHash,
 		visit func(pos int, found bool, entries []EntryRef) bool) error
@@ -84,31 +90,29 @@ const (
 // acquisition of the LRU's shared lock, and each key's entries are visited
 // under that key's own lock after the shared lock is released, since evicting
 // a key holds the store's lock across the key's own: the eviction callback
-// drains the key's cache under the key's lock. The visited prefix is
-// promoted in a deferred call, so every exit path refreshes what was read.
+// drains the key's cache under the key's lock.
+// Each key found is marked on the node the batch returned, without taking
+// the shared lock again.
 func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	visit func(pos int, found bool, entries []EntryRef) bool,
 ) error {
-	visited := 0
-	// Every exit, cancellation included, refreshes what was read.
-	defer func() { m.data.Promote(requestKeys[:visited]) }()
-	var buf [walkBatchMax]*PodCache
+	var buf [walkBatchMax]peeked
 	batch := walkBatchMin
 	for start := 0; start < len(requestKeys); {
 		end := min(start+batch, len(requestKeys))
-		for i, pc := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
+		for i, p := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
 			pos := start + i
 			if pos&cancellationCheckMask == 0 && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if pc == nil {
+			if p.pc == nil {
 				if !visit(pos, false, nil) {
 					return ctx.Err()
 				}
 				continue
 			}
-			visited = pos + 1
-			if !pc.visitEntries(pos, visit) {
+			p.node.markVisited()
+			if !p.pc.visitEntries(pos, visit) {
 				return ctx.Err()
 			}
 		}

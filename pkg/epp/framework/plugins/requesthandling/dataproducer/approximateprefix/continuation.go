@@ -45,7 +45,7 @@ type continuationState struct {
 	// keys. At LRU capacity, a later prompt insert would evict continuation
 	// blocks with the prompt's zero-padded last block. The value is the prompt's
 	// recent-window entry for the endpoint, or nil when none was recorded.
-	promptIndexed chan []blockHash
+	promptIndexed chan []uint64
 }
 
 func (c *continuationState) Clone() plugin.StateData {
@@ -93,7 +93,7 @@ func continuationPrompt(request *fwksched.InferenceRequest) (string, bool) {
 // target is a decode endpoint that is not recorded. For an eligible request it
 // returns the channel PreRequest sends the prompt's recent-window entry on after
 // inserting the prompt keys.
-func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.InferenceRequest, picked []fwksched.Endpoint, target *server, blockSize int) chan []blockHash {
+func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.InferenceRequest, picked []fwksched.Endpoint, target *server, blockSize int) chan []uint64 {
 	if !p.config.IndexCompletions || target == nil || !p.estimateTokens.Load() {
 		return nil
 	}
@@ -101,7 +101,7 @@ func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.
 	if !ok {
 		return nil
 	}
-	promptIndexed := make(chan []blockHash, 1)
+	promptIndexed := make(chan []uint64, 1)
 	p.pluginState.Write(request.RequestID, continuationStateKey, &continuationState{prompt: prompt, picked: picked, server: *target, blockSize: blockSize, promptIndexed: promptIndexed})
 	p.pluginState.BindLiveness(ctx, request.RequestID)
 	return promptIndexed

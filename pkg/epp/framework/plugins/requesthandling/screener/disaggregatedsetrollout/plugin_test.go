@@ -592,6 +592,8 @@ func (s *decisionSyncer) GetOrSet(_ context.Context, _ fwkdl.StateKey, id string
 func TestRequiresCoordinationFollowsRevisionGating(t *testing.T) {
 	disabled := validConfig()
 	disabled.RevisionGating.DisableCoordination = true
+	local := validConfig()
+	local.RevisionGating.LocalCoordination = true
 	inactive := validConfig()
 	inactive.RevisionGating.Mode = GatingModeDisabled
 	for name, tc := range map[string]struct {
@@ -600,6 +602,7 @@ func TestRequiresCoordinationFollowsRevisionGating(t *testing.T) {
 	}{
 		"coordination on":     {config: validConfig(), want: true},
 		"disableCoordination": {config: disabled, want: false},
+		"localCoordination":   {config: local, want: false},
 		"revision gating off": {config: inactive, want: false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -674,6 +677,30 @@ func TestScreenerCoordinationCanBeDisabled(t *testing.T) {
 	}
 	if syncer.calls != 0 {
 		t.Fatalf("disableCoordination=true called GetOrSet %d times", syncer.calls)
+	}
+}
+
+func TestScreenerLocalCoordinationIgnoresSyncer(t *testing.T) {
+	config := validConfig()
+	config.RevisionGating.LocalCoordination = true
+	screener := newTestScreener(config)
+	seedCounts(t, screener, map[string]map[string]int{
+		"v1": {"prefill": 1, "decode": 1},
+		"v2": {"prefill": 1, "decode": 1},
+	})
+	syncer := &decisionSyncer{err: errors.New("must not be called")}
+	screener.handle.SetCrossReplicaSyncer(syncer)
+
+	request := &fwksched.InferenceRequest{Headers: map[string]string{reqcommon.RevisionDecisionIDHeaderKey: "decision-id"}}
+	if first := screenCandidates(t, screener, request, []fwksched.Endpoint{endpoint("v1", revLabels("v1"))}); len(first) != 1 {
+		t.Fatalf("initial local decision returned %v", first)
+	}
+	second := screenCandidates(t, screener, request, candidatePool(1, 1))
+	if len(second) != 1 || second[0].GetMetadata().Labels[testRevLabel] != "v1" {
+		t.Fatalf("local decision was not stable: %v", second)
+	}
+	if syncer.calls != 0 {
+		t.Fatalf("localCoordination=true called GetOrSet %d times", syncer.calls)
 	}
 }
 

@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -46,11 +47,13 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/protoadapt"
+	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -542,8 +545,37 @@ func TestVLLMGRPC_ConditionalDecodeHitAndMiss(t *testing.T) {
 	}
 }
 
+func requirePreparedPrompt(t *testing.T, prompt *vllmpb.PromptInfo, prefill, decode *vllmpb.GenerateRequest) {
+	t.Helper()
+	for _, req := range []*vllmpb.GenerateRequest{prefill, decode} {
+		require.Equal(t, prompt.GetTokenIds(), req.GetTokenIds().GetIds())
+		require.Empty(t, cmp.Diff(prompt.GetMedia(), req.GetMedia(), protocmp.Transform()))
+		require.Nil(t, req.GetMediaIoKwargs())
+	}
+	require.NotNil(t, decode.GetKv().GetKvTransferParams())
+	require.Nil(t, decode.GetKv().GetEcTransferParams())
+}
+
 func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 	mr := miniredis.RunT(t)
+	prompt := &vllmpb.PromptInfo{
+		TokenIds: []uint32{1, 151655, 151655, 151655, 2},
+		Media: []*vllmpb.MediaItem{
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Uuid: "img-hash-1", Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: "img-hash-1", MmHash: proto.String("img-hash-1"), Offset: 1, Length: 1, Kwargs: []byte{0x80},
+			}}},
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Uuid: "img-uri-2", Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: "img-hash-2", Offset: 2, Length: 2, Kwargs: []byte{0x81, 0xa3, 'c', 'p', 'u', 1},
+			}}},
+		},
+	}
+	kvOut, err := structpb.NewStruct(map[string]any{
+		"do_remote_prefill": true,
+		"remote_block_ids":  []any{[]any{1}},
+		"remote_host":       "10.8.0.2",
+		"remote_port":       6002,
+	})
+	require.NoError(t, err)
 
 	for _, ecName := range []string{ec.NIXL, ec.SharedStorage} {
 		t.Run(ecName, func(t *testing.T) {
@@ -555,6 +587,12 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 				decodeReq  *vllmpb.GenerateRequest
 			)
 
+			var ecOut *structpb.Struct
+			if ecName == ec.NIXL {
+				desc := map[string]any{"remote_host": "10.8.0.1", "remote_port": 6001}
+				ecOut, err = structpb.NewStruct(map[string]any{"img-hash-1": desc, "img-hash-2": desc})
+				require.NoError(t, err)
+			}
 			gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				genReq := unmarshalGatewayVLLMReq(t, r)
 				phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
@@ -568,17 +606,8 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 					mu.Lock()
 					encodeReq = proto.Clone(genReq).(*vllmpb.GenerateRequest)
 					mu.Unlock()
-					require.Equal(t, uint32(1), genReq.GetStopping().GetMaxNewTokens())
-					require.Zero(t, genReq.GetStopping().GetMinNewTokens())
-					var ecOut *structpb.Struct
-					if ecName == ec.NIXL {
-						var sErr error
-						ecOut, sErr = structpb.NewStruct(map[string]any{
-							"img-hash-1": map[string]any{"remote_host": "10.8.0.1", "remote_port": 6001},
-						})
-						require.NoError(t, sErr)
-					}
 					writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+						PromptInfo: prompt,
 						Outputs: &vllmpb.SequenceOutput{
 							FinishInfo: &vllmpb.FinishInfo{
 								FinishReason:     vllmpb.FinishInfo_LENGTH,
@@ -592,13 +621,6 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 					mu.Lock()
 					prefillReq = proto.Clone(genReq).(*vllmpb.GenerateRequest)
 					mu.Unlock()
-					kvOut, sErr := structpb.NewStruct(map[string]any{
-						"do_remote_prefill": true,
-						"remote_block_ids":  []any{[]any{1}},
-						"remote_host":       "10.8.0.2",
-						"remote_port":       6002,
-					})
-					require.NoError(t, sErr)
 					writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
 						Outputs: &vllmpb.SequenceOutput{
 							FinishInfo: &vllmpb.FinishInfo{
@@ -692,33 +714,16 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 			defer mu.Unlock()
 			require.Equal(t, []string{gateway.PhaseEncode, gateway.PhasePrefill, gateway.PhaseDecode}, stages)
 
-			// F1/F7: Encode receives MediaAll; prefill after encode receives MediaMetadataOnly; decode receives MediaNone.
+			require.Equal(t, uint32(1), encodeReq.GetStopping().GetMaxNewTokens())
+			require.Zero(t, encodeReq.GetStopping().GetMinNewTokens())
+			require.True(t, encodeReq.GetResponse().GetPromptTokenIds())
+			require.True(t, encodeReq.GetResponse().GetPromptMedia())
 			require.Len(t, encodeReq.GetMedia(), 2)
 			require.Equal(t, []byte("raw-tensor"), encodeReq.GetMedia()[0].GetFeatures().GetKwargs())
 			require.Equal(t, "data:image/png;base64,AAAA", encodeReq.GetMedia()[1].GetDataUri())
 
-			require.Len(t, prefillReq.GetMedia(), 2)
-			require.Equal(t, "img-hash-1", prefillReq.GetMedia()[0].GetUuid())
-			require.Equal(t, vllmpb.Modality_MODALITY_IMAGE, prefillReq.GetMedia()[0].GetModality())
-			require.Equal(t, "img-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetIdentifier())
-			require.Equal(t, uint64(1), prefillReq.GetMedia()[0].GetFeatures().GetOffset())
-			require.Equal(t, uint64(1), prefillReq.GetMedia()[0].GetFeatures().GetLength())
-			require.Equal(t, "img-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetMmHash())
-			require.Empty(t, prefillReq.GetMedia()[0].GetFeatures().GetKwargs())
-			require.Equal(t, "img-uri-2", prefillReq.GetMedia()[1].GetUuid())
-			require.Empty(t, prefillReq.GetMedia()[1].GetDataUri())
-
-			require.Empty(t, decodeReq.GetMedia(), "decode after encode and prefill must receive MediaNone")
-
-			if ecName == ec.NIXL {
-				require.Equal(t, map[string]any{
-					"img-hash-1": map[string]any{"remote_host": "10.8.0.1", "remote_port": float64(6001)},
-				}, prefillReq.GetKv().GetEcTransferParams().AsMap())
-			} else {
-				require.Nil(t, prefillReq.GetKv().GetEcTransferParams())
-			}
-			require.NotNil(t, decodeReq.GetKv().GetKvTransferParams())
-			require.Nil(t, decodeReq.GetKv().GetEcTransferParams(), "decode after prefill must not attach ec_transfer_params")
+			requirePreparedPrompt(t, prompt, prefillReq, decodeReq)
+			require.Empty(t, cmp.Diff(ecOut, prefillReq.GetKv().GetEcTransferParams(), protocmp.Transform()))
 		})
 	}
 }
@@ -1458,6 +1463,26 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 			decodeReq  *vllmpb.GenerateRequest
 		)
 
+		prompt := &vllmpb.PromptInfo{
+			TokenIds: []uint32{1, 32000, 32000, 32000, 2},
+			Media: []*vllmpb.MediaItem{{
+				Modality: vllmpb.Modality_MODALITY_IMAGE,
+				Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+					Identifier: "mm-hash-1", MmHash: proto.String("mm-hash-1"), Offset: 1, Length: 3, Kwargs: []byte{0x80},
+				}},
+			}},
+		}
+		ecOut, err := structpb.NewStruct(map[string]any{
+			"mm-hash-1": map[string]any{"remote_host": "10.7.0.1", "remote_port": 7001},
+		})
+		require.NoError(t, err)
+		kvOut, err := structpb.NewStruct(map[string]any{
+			"do_remote_prefill": true,
+			"remote_block_ids":  []any{[]any{1}},
+			"remote_host":       "10.7.0.2",
+			"remote_port":       7002,
+		})
+		require.NoError(t, err)
 		gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			genReq := unmarshalGatewayVLLMReq(t, r)
 			if genReq.GetModel() == "reject-upstream" {
@@ -1474,11 +1499,8 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 				mu.Lock()
 				encodeReq = proto.Clone(genReq).(*vllmpb.GenerateRequest)
 				mu.Unlock()
-				ecOut, err := structpb.NewStruct(map[string]any{
-					"mm-hash-1": map[string]any{"remote_host": "10.7.0.1", "remote_port": 7001},
-				})
-				require.NoError(t, err)
 				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: prompt,
 					Outputs: &vllmpb.SequenceOutput{
 						FinishInfo: &vllmpb.FinishInfo{
 							FinishReason:     vllmpb.FinishInfo_LENGTH,
@@ -1491,13 +1513,6 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 				mu.Lock()
 				prefillReq = proto.Clone(genReq).(*vllmpb.GenerateRequest)
 				mu.Unlock()
-				kvOut, err := structpb.NewStruct(map[string]any{
-					"do_remote_prefill": true,
-					"remote_block_ids":  []any{[]any{1}},
-					"remote_host":       "10.7.0.2",
-					"remote_port":       7002,
-				})
-				require.NoError(t, err)
 				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
 					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5},
 					Outputs: &vllmpb.SequenceOutput{
@@ -1630,17 +1645,37 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		require.Equal(t, "adapter-v1", decodeReq.GetLoraName())
 		require.Equal(t, "http-salt", prefillReq.GetKv().GetCacheSalt())
 		require.NotEqual(t, "evil", prefillReq.GetKv().GetKvTransferParams().AsMap()["remote_host"])
-		// F1/F7: Encode receives full kwargs; prefill after encode strips kwargs and keeps metadata; decode receives MediaNone.
+		require.True(t, encodeReq.GetResponse().GetPromptTokenIds())
+		require.True(t, encodeReq.GetResponse().GetPromptMedia())
 		require.Len(t, encodeReq.GetMedia(), 1)
 		require.Equal(t, "mm-hash-1", encodeReq.GetMedia()[0].GetFeatures().GetIdentifier())
 		require.Equal(t, []byte("ipc-tensor-bytes"), encodeReq.GetMedia()[0].GetFeatures().GetKwargs())
-		require.Len(t, prefillReq.GetMedia(), 1)
-		require.Equal(t, "mm-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetIdentifier())
-		require.Equal(t, uint64(1), prefillReq.GetMedia()[0].GetFeatures().GetOffset())
-		require.Equal(t, uint64(2), prefillReq.GetMedia()[0].GetFeatures().GetLength())
-		require.Equal(t, "mm-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetMmHash())
-		require.Empty(t, prefillReq.GetMedia()[0].GetFeatures().GetKwargs())
-		require.Empty(t, decodeReq.GetMedia(), "decode after encode and prefill must strip all media")
+		requirePreparedPrompt(t, prompt, prefillReq, decodeReq)
+		require.Empty(t, cmp.Diff(ecOut, prefillReq.GetKv().GetEcTransferParams(), protocmp.Transform()))
+		mu.Unlock()
+
+		// 1b. Unary JSON POST /inference/v1/generate with raw content_parts forwards PromptInfo.media.
+		contentPartsBody, err := json.Marshal(map[string]any{
+			"request_id": "http-gen-parts",
+			"model":      "qwen-vl",
+			"token_ids":  []int{1, 32000, 2},
+			"content_parts": []map[string]any{{
+				"type": "image_url",
+				"url":  "https://example.com/a.png",
+			}},
+		})
+		require.NoError(t, err)
+		cpReq, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, bytes.NewReader(contentPartsBody))
+		require.NoError(t, err)
+		cpReq.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+		cpResp, err := httpClient.Do(cpReq)
+		require.NoError(t, err)
+		_ = cpResp.Body.Close()
+		require.Equal(t, http.StatusOK, cpResp.StatusCode)
+		mu.Lock()
+		require.Len(t, encodeReq.GetMedia(), 1)
+		require.Equal(t, "https://example.com/a.png", encodeReq.GetMedia()[0].GetUrl())
+		requirePreparedPrompt(t, prompt, prefillReq, decodeReq)
 		mu.Unlock()
 
 		// 2. Streaming SSE POST /inference/v1/generate with include_usage=true.
@@ -2392,5 +2427,384 @@ func TestVLLMGRPC_OutputModeAndNumSequencesParity(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, []uint32{41}, okResp.GetOutputs().GetTokenIds())
+	})
+}
+
+func TestVLLMGRPC_DropsClientKVHintsAcrossLegsAndHMACGateway(t *testing.T) {
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{secret}, 60*time.Second)
+	require.NoError(t, err)
+
+	type observedLeg struct {
+		phase        string
+		path         string
+		eppDetected  []string
+		hmacVerified bool
+		workerReq    *vllmpb.GenerateRequest
+	}
+
+	var (
+		mu   sync.Mutex
+		legs []observedLeg
+	)
+
+	// Simulate Envoy + EPP (Director.dropWireTransferFields) + vLLM workers.
+	gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawFrame, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			grpctest.WriteStatusTrailer(w, codes.Internal, readErr.Error())
+			return
+		}
+		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		sig := r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey)
+
+		rewritten, detected, dropErr := vllmwire.DropTransferParams(rawFrame)
+		if dropErr != nil {
+			grpctest.WriteStatusTrailer(w, codes.InvalidArgument, dropErr.Error())
+			return
+		}
+		hmacVerified := false
+		workerFrame := rawFrame
+		if len(detected) > 0 {
+			if auth.Verify(sig, phase, rawFrame) == nil {
+				hmacVerified = true
+			} else {
+				workerFrame = rewritten
+			}
+		}
+
+		var workerReq vllmpb.GenerateRequest
+		if uErr := proto.Unmarshal(workerFrame[grpcframe.HeaderLen:], &workerReq); uErr != nil {
+			grpctest.WriteStatusTrailer(w, codes.InvalidArgument, uErr.Error())
+			return
+		}
+
+		mu.Lock()
+		legs = append(legs, observedLeg{
+			phase:        phase,
+			path:         r.URL.Path,
+			eppDetected:  detected,
+			hmacVerified: hmacVerified,
+			workerReq:    &workerReq,
+		})
+		mu.Unlock()
+
+		switch phase {
+		case gateway.PhasePrefill:
+			kvOut, sErr := structpb.NewStruct(map[string]any{
+				"do_remote_prefill": true,
+				"remote_engine_id":  "eng-prefill-1",
+				"remote_host":       "10.42.0.19",
+				"remote_port":       5557,
+				"remote_block_ids":  []any{14, 29},
+			})
+			if sErr != nil {
+				grpctest.WriteStatusTrailer(w, codes.Internal, sErr.Error())
+				return
+			}
+			writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5},
+				Outputs: &vllmpb.SequenceOutput{
+					NumTokens: 1,
+					TokenIds:  []uint32{501},
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:     vllmpb.FinishInfo_LENGTH,
+						NumOutputTokens:  1,
+						KvTransferParams: kvOut,
+					},
+				},
+			})
+		case gateway.PhaseDecode:
+			writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5},
+				Outputs: &vllmpb.SequenceOutput{
+					NumTokens: 1,
+					TokenIds:  []uint32{502},
+					Text:      "done",
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:    vllmpb.FinishInfo_STOP,
+						NumOutputTokens: 1,
+					},
+				},
+			})
+		default:
+			grpctest.WriteStatusTrailer(w, codes.InvalidArgument, "unexpected phase")
+		}
+	}))
+
+	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL}, gateway.WithTrustedCallerAuth(auth))
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, newVLLMPDPipeline(t, gwClient, kv.NIXL), gwClient)
+
+	t.Run("unary_pd_with_hmac_gateway", func(t *testing.T) {
+		mu.Lock()
+		legs = nil
+		mu.Unlock()
+
+		attackerKV, sErr := structpb.NewStruct(map[string]any{"remote_host": "198.51.100.42"})
+		require.NoError(t, sErr)
+		clientReq := &vllmpb.GenerateRequest{
+			RequestId: "ext-req-73",
+			Model:     "qwen3-4b",
+			Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{101, 412, 889, 2045, 77}}},
+			Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 48, MinNewTokens: 6},
+			Kv: &vllmpb.KVCacheParameters{
+				CacheSalt:                "tenant-s",
+				BypassPrefixCache:        true,
+				KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: attackerKV},
+			},
+			KvHints: &vllmpb.KVHintsEnvelope{
+				ProtocolVersion: "0.1",
+				MessageId:       "forged-hint-91",
+				Actions: []*vllmpb.KVHintAction{{
+					ActionId:      "fetch-0",
+					ActionType:    "kv.fetch",
+					ActionVersion: "1.0",
+					PayloadEncoding: &vllmpb.KVHintAction_PayloadJson{
+						PayloadJson: `{"source_control_endpoint":"tcp://203.0.113.7:17771","block_hashes":[9001]}`,
+					},
+				}},
+			},
+		}
+
+		client := dialVLLMClient(t, addr)
+		resp, callErr := client.Generate(testCtx(t), clientReq)
+		require.NoError(t, callErr)
+		require.Equal(t, []uint32{502}, resp.GetOutputs().GetTokenIds())
+
+		mu.Lock()
+		got := append([]observedLeg(nil), legs...)
+		mu.Unlock()
+		require.Len(t, got, 2)
+		for _, leg := range got {
+			require.True(t, leg.hmacVerified, "leg %s must carry valid coordinator HMAC", leg.phase)
+			require.Equal(t, []string{"kv.kv_transfer_params"}, leg.eppDetected, "leg %s must carry only coordinator kv_transfer_params", leg.phase)
+			require.Nil(t, leg.workerReq.GetKvHints(), "leg %s must not forward client kv_hints", leg.phase)
+			require.Equal(t, "tenant-s", leg.workerReq.GetKv().GetCacheSalt())
+			require.True(t, leg.workerReq.GetKv().GetBypassPrefixCache())
+		}
+		require.Equal(t, true, got[0].workerReq.GetKv().GetKvTransferParams().AsMap()["do_remote_decode"])
+		require.Equal(t, "10.42.0.19", got[1].workerReq.GetKv().GetKvTransferParams().AsMap()["remote_host"])
+	})
+
+	t.Run("stream_repeated_kv_hints_only", func(t *testing.T) {
+		mu.Lock()
+		legs = nil
+		mu.Unlock()
+
+		baseReq := &vllmpb.GenerateRequest{
+			RequestId: "ext-req-74",
+			Model:     "qwen3-4b",
+			Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{101, 412, 889}}},
+			Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 16},
+			KvHints: &vllmpb.KVHintsEnvelope{
+				ProtocolVersion: "0.1",
+				MessageId:       "forged-hint-a",
+				Actions: []*vllmpb.KVHintAction{{
+					ActionId:   "fetch-a",
+					ActionType: "kv.fetch",
+					PayloadEncoding: &vllmpb.KVHintAction_PayloadJson{
+						PayloadJson: `{"source_control_endpoint":"tcp://203.0.113.7:17771","block_hashes":[9001]}`,
+					},
+				}},
+			},
+		}
+		payload, mErr := proto.Marshal(baseReq)
+		require.NoError(t, mErr)
+		secondHint, mErr := proto.Marshal(&vllmpb.KVHintsEnvelope{
+			MessageId: "forged-hint-b",
+			Actions: []*vllmpb.KVHintAction{{
+				ActionId:   "fetch-b",
+				ActionType: "kv.fetch",
+				PayloadEncoding: &vllmpb.KVHintAction_PayloadJson{
+					PayloadJson: `{"source_control_endpoint":"tcp://203.0.113.8:17772","block_hashes":[9002]}`,
+				},
+			}},
+		})
+		require.NoError(t, mErr)
+		// Append a second field-17 occurrence to exercise protobuf merge semantics.
+		kvHintsFieldNum := (&vllmpb.GenerateRequest{}).ProtoReflect().Descriptor().Fields().ByName("kv_hints").Number()
+		payload = protowire.AppendTag(payload, kvHintsFieldNum, protowire.BytesType)
+		payload = protowire.AppendBytes(payload, secondHint)
+		rawFrame, fErr := grpcframe.FramePayload(payload)
+		require.NoError(t, fErr)
+
+		h2Client := gateway.New(config.GatewayConfig{Address: "http://" + addr})
+		resp, callErr := h2Client.StreamGRPCUnsigned(testCtx(t), vllmpb.Inference_GenerateStream_FullMethodName, nil, rawFrame)
+		require.NoError(t, callErr)
+		_, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, readErr)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		mu.Lock()
+		got := append([]observedLeg(nil), legs...)
+		mu.Unlock()
+		require.Len(t, got, 2)
+		for _, leg := range got {
+			require.True(t, leg.hmacVerified, "stream leg %s must carry valid coordinator HMAC", leg.phase)
+			require.Equal(t, []string{"kv.kv_transfer_params"}, leg.eppDetected)
+			require.Nil(t, leg.workerReq.GetKvHints(), "stream leg %s must strip repeated kv_hints", leg.phase)
+		}
+	})
+
+	t.Run("unsigned_conditional_decode_and_encode_legs", func(t *testing.T) {
+		var legMu sync.Mutex
+		seenPhases := make(map[string]*vllmpb.GenerateRequest)
+		// Simulate EPP bodyFieldsSanitizationPolicy: trustCaller (no EPP drop).
+		trustGW := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rawFrame, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				grpctest.WriteStatusTrailer(w, codes.Internal, readErr.Error())
+				return
+			}
+			var workerReq vllmpb.GenerateRequest
+			if uErr := proto.Unmarshal(rawFrame[grpcframe.HeaderLen:], &workerReq); uErr != nil {
+				grpctest.WriteStatusTrailer(w, codes.InvalidArgument, uErr.Error())
+				return
+			}
+			phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+			if r.Header.Get("Prefer") == "if-available" {
+				legMu.Lock()
+				seenPhases["conditional-decode"] = &workerReq
+				legMu.Unlock()
+				grpctest.WriteStatusTrailer(w, codes.FailedPrecondition, "cache miss")
+				return
+			}
+			legMu.Lock()
+			seenPhases[phase] = &workerReq
+			legMu.Unlock()
+			switch phase {
+			case gateway.PhaseEncode:
+				ecOut, sErr := structpb.NewStruct(map[string]any{"mm_hash": "enc-hash-1"})
+				if sErr != nil {
+					grpctest.WriteStatusTrailer(w, codes.Internal, sErr.Error())
+					return
+				}
+				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
+					Outputs: &vllmpb.SequenceOutput{
+						NumTokens: 1,
+						TokenIds:  []uint32{1},
+						FinishInfo: &vllmpb.FinishInfo{
+							FinishReason:     vllmpb.FinishInfo_LENGTH,
+							NumOutputTokens:  1,
+							EcTransferParams: ecOut,
+						},
+					},
+				})
+			case gateway.PhasePrefill:
+				kvOut, sErr := structpb.NewStruct(map[string]any{"do_remote_prefill": true, "remote_host": "10.42.0.19", "remote_port": 5557})
+				if sErr != nil {
+					grpctest.WriteStatusTrailer(w, codes.Internal, sErr.Error())
+					return
+				}
+				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
+					Outputs: &vllmpb.SequenceOutput{
+						NumTokens: 1,
+						TokenIds:  []uint32{2},
+						FinishInfo: &vllmpb.FinishInfo{
+							FinishReason:     vllmpb.FinishInfo_LENGTH,
+							NumOutputTokens:  1,
+							KvTransferParams: kvOut,
+						},
+					},
+				})
+			case gateway.PhaseDecode:
+				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
+					Outputs: &vllmpb.SequenceOutput{
+						NumTokens:  1,
+						TokenIds:   []uint32{3},
+						FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 1},
+					},
+				})
+			}
+		}))
+		trustGWClient := gateway.New(config.GatewayConfig{Address: trustGW.URL})
+		condStep, sErr := steps.NewConditionalDecodeStep(trustGWClient, nil)
+		require.NoError(t, sErr)
+		encStep, sErr := steps.NewEncodeStep(trustGWClient, map[string]any{steps.ParamECConnector: ec.SharedStorage})
+		require.NoError(t, sErr)
+		preStep, sErr := steps.NewPrefillStep(trustGWClient, map[string]any{steps.ParamKVConnector: kv.NIXL, steps.ParamECConnector: ec.SharedStorage})
+		require.NoError(t, sErr)
+		decStep, sErr := steps.NewDecodeStep(trustGWClient, map[string]any{steps.ParamKVConnector: kv.NIXL, steps.ParamECConnector: ec.SharedStorage})
+		require.NoError(t, sErr)
+		trustAddr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{condStep, encStep, preStep, decStep}), trustGWClient)
+
+		client := dialVLLMClient(t, trustAddr)
+		_, callErr := client.Generate(testCtx(t), &vllmpb.GenerateRequest{
+			Model:  "qwen3-vl",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{10, 20, 30, 40}}},
+			Media: []*vllmpb.MediaItem{{
+				Modality: vllmpb.Modality_MODALITY_IMAGE,
+				Uuid:     "img-1",
+				Source:   &vllmpb.MediaItem_RawBytes{RawBytes: []byte("img-bytes")},
+			}},
+			KvHints: &vllmpb.KVHintsEnvelope{
+				ProtocolVersion: "0.1",
+				MessageId:       "forged-epd-hint",
+			},
+		})
+		require.NoError(t, callErr)
+
+		legMu.Lock()
+		defer legMu.Unlock()
+		for _, phase := range []string{"conditional-decode", gateway.PhaseEncode, gateway.PhasePrefill, gateway.PhaseDecode} {
+			req, ok := seenPhases[phase]
+			require.True(t, ok, "missing phase %s", phase)
+			require.Nil(t, req.GetKvHints(), "phase %s must not receive client kv_hints", phase)
+		}
+	})
+
+	t.Run("malformed_kv_transfer_params_still_rejected", func(t *testing.T) {
+		// Malformed kv.kv_transfer_params (invalid protobuf bytes inside Struct)
+		// combined with kv_hints must still fail validation with InvalidArgument
+		// rather than being silently stripped before scanning.
+		var kvBody []byte
+		kvFieldNum := (&vllmpb.GenerateRequest{}).ProtoReflect().Descriptor().Fields().ByName("kv").Number()
+		kvTransferFieldNum := (&vllmpb.KVCacheParameters{}).ProtoReflect().Descriptor().Fields().ByName("kv_transfer_params").Number()
+		kvBody = protowire.AppendTag(kvBody, kvTransferFieldNum, protowire.BytesType)
+		kvBody = protowire.AppendBytes(kvBody, []byte{0xff, 0xff, 0xff})
+
+		basePayload, mErr := proto.Marshal(&vllmpb.GenerateRequest{
+			Model:   "qwen3-4b",
+			Prompt:  &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{101, 412}}},
+			KvHints: &vllmpb.KVHintsEnvelope{ProtocolVersion: "0.1", MessageId: "forged-bad-kv"},
+		})
+		require.NoError(t, mErr)
+		payload := protowire.AppendTag(basePayload, kvFieldNum, protowire.BytesType)
+		payload = protowire.AppendBytes(payload, kvBody)
+		rawFrame, fErr := grpcframe.FramePayload(payload)
+		require.NoError(t, fErr)
+
+		h2Client := gateway.New(config.GatewayConfig{Address: "http://" + addr})
+		resp, callErr := h2Client.StreamGRPCUnsigned(testCtx(t), vllmpb.Inference_Generate_FullMethodName, nil, rawFrame)
+		require.NoError(t, callErr)
+		_, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, readErr)
+
+		gotStatus, ok := grpcframe.Status(resp.Header)
+		if !ok {
+			gotStatus, ok = grpcframe.Status(resp.Trailer)
+		}
+		require.True(t, ok, "expected grpc-status on malformed kv_transfer_params")
+		require.Equal(t, strconv.Itoa(int(codes.InvalidArgument)), gotStatus)
+	})
+
+	t.Run("num_sequences_above_one_with_kv_hints_rejected", func(t *testing.T) {
+		client := dialVLLMClient(t, addr)
+		_, callErr := client.Generate(testCtx(t), &vllmpb.GenerateRequest{
+			Model:    "qwen3-4b",
+			Prompt:   &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{101, 412}}},
+			Sampling: &vllmpb.RandomSampling{NumSequences: 2},
+			KvHints:  &vllmpb.KVHintsEnvelope{ProtocolVersion: "0.1", MessageId: "forged-n2"},
+		})
+		require.Error(t, callErr)
+		st, ok := status.FromError(callErr)
+		require.True(t, ok)
+		require.Equal(t, codes.InvalidArgument, st.Code())
+		require.Contains(t, st.Message(), "num_sequences > 1 is not supported")
 	})
 }

@@ -34,7 +34,7 @@ trap cleanup EXIT
 
 fetch_crds() {
   local url="$1"
-  curl -sL "${url}" -o "${TEMP_DIR}/$(basename "${url}")"
+  curl -fsSL --retry 3 "${url}" -o "${TEMP_DIR}/$(basename "${url}")" || exit 1
 }
 
 main() {

@@ -119,6 +119,7 @@ The plugin config supports:
     `customMetrics` entry sets `optional: true`, which skips that entry for
     the scrape.
     A selector supports exact matches (`label="value"`) and exclusions (`label!="value"`).
+    As in PromQL, a value may be double-, single- or backtick-quoted, and a quoted value may contain `,`, `=` or `}`. Double- and single-quoted values take Go escape sequences (so `"C:\\temp"` is needed for a literal backslash) and cannot span lines; backtick-quoted values are raw. An unquoted value that starts with `=` or `~` must be quoted.
     Configuration fails to load if a selector repeats the same label and operator with different values.
     As in PromQL, a series without the label has the value `""`, so `label=""` selects it.
     Without `aggregation`, the extractor reads the latest matching series.

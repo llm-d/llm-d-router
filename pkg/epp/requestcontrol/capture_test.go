@@ -35,7 +35,6 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
@@ -69,10 +68,10 @@ func singleProfileResult(picked fwksched.Endpoint, candidates ...fwksched.Endpoi
 	}
 }
 
-func newCaptureTestRequestContext(request *fwksched.InferenceRequest) *handlers.RequestContext {
-	return &handlers.RequestContext{
-		Request:           &handlers.Request{Headers: map[string]string{}},
-		Response:          &handlers.Response{Headers: map[string]string{}},
+func newCaptureTestRequestContext(request *fwksched.InferenceRequest) *RequestContext {
+	return &RequestContext{
+		Request:           &Request{Headers: map[string]string{}},
+		Response:          &Response{Headers: map[string]string{}},
 		SchedulingRequest: request,
 	}
 }

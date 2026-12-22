@@ -30,13 +30,17 @@ import (
 const (
 	ParamKVConnector = "kv_connector"
 	ParamECConnector = "ec_connector"
+	// ParamKVConnectorParams carries pipeline.kv_connector_params from the
+	// pipeline builder to the steps that build the pipeline's KV connector. It
+	// is not a user-facing step parameter; the builder rejects it in step params.
+	ParamKVConnectorParams = "kv_connector_params"
 	// ParamForceStream opts the decode and conditional-decode steps into
 	// force-streaming: a non-streaming client request is sent upstream with
 	// stream enabled, and the streamed response is reassembled into one
-	// non-streaming reply. It, ParamForceStreamBufferSize and
-	// ParamForceStreamMaxRequestSize are pipeline settings (see
-	// EnableForceStream); setting them under decode or conditional-decode params
-	// fails config load.
+	// non-streaming reply. It, ParamForceStreamBufferSize,
+	// ParamForceStreamMaxRequestSize and ParamForceStreamDelivery are pipeline
+	// settings (see EnableForceStream); setting them under decode or
+	// conditional-decode params fails config load.
 	ParamForceStream = "force_stream"
 	// ParamForceStreamBufferSize is the total byte budget, as a human-readable
 	// string ("1GiB"), shared across concurrent forced requests. A request that
@@ -50,6 +54,10 @@ const (
 	// is smaller. A Responses request also reserves its own body size from the
 	// shared budget, outside this cap, for the request fields its reply echoes.
 	ParamForceStreamMaxRequestSize = "force_stream_max_request_size"
+	// ParamForceStreamDelivery selects how a forced reply reaches the client:
+	// "buffered" (default) writes it once the stream ends; "incremental" writes
+	// it as the stream folds (see incrementalReply).
+	ParamForceStreamDelivery = "force_stream_delivery"
 	// ParamPromptTokenParity selects what the decode and conditional-decode
 	// steps do when the worker's usage reports a prompt token count different
 	// from the rendered one: "off" skips the check, "warn" (default) counts and
@@ -72,7 +80,8 @@ func buildKVConnector(params map[string]any) (kv.Connector, error) {
 	if err != nil {
 		return nil, err
 	}
-	return kv.Build(name)
+	connectorParams, _ := params[ParamKVConnectorParams].(map[string]any)
+	return kv.Build(name, connectorParams)
 }
 
 func buildECConnector(params map[string]any) (ec.Connector, error) {

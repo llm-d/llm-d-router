@@ -43,14 +43,15 @@ import (
 // an inbound unary-request gRPC Generate call.
 type grpcScanResult struct {
 	req                   pipeline.GRPCRequest
-	stream                bool // the response is streamed on the wire
-	clientStream          bool // the client asked for incremental output
+	body                  []byte // sanitized frame, or nil to keep the inbound frame
+	stream                bool   // the response is streamed on the wire
+	clientStream          bool   // the client asked for incremental output
 	model                 string
 	hasModel              bool
-	droppedTransferParams bool
+	droppedTransferFields []string
 }
 
-type grpcScanFunc func(r *http.Request, payload []byte) (grpcScanResult, error)
+type grpcScanFunc func(r *http.Request, frame []byte) (grpcScanResult, error)
 
 type grpcRouteSpec struct {
 	path   string
@@ -155,7 +156,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 		return
 	}
 
-	scanned, err := scan(r, body[grpcframe.HeaderLen:])
+	scanned, err := scan(r, body)
 	if err != nil {
 		recordError(coordmetrics.ErrorCodeBadRequest)
 		msg := "invalid GenerateRequest payload"
@@ -164,6 +165,9 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 		}
 		grpcframe.WriteError(cw, codes.InvalidArgument, msg)
 		return
+	}
+	if scanned.body != nil {
+		body = scanned.body
 	}
 	parseDuration = time.Since(parseStart)
 	parseDone = true
@@ -211,8 +215,8 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 	if requestIDReplaced && clientRequestID != "" {
 		logger.V(logutil.DEFAULT).Info("replaced invalid client request ID", "rejectedLength", len(clientRequestID))
 	}
-	if scanned.droppedTransferParams {
-		logger.V(logutil.DEFAULT).Info("dropped client-supplied transfer params from gRPC GenerateRequest")
+	if len(scanned.droppedTransferFields) > 0 {
+		logger.V(logutil.DEFAULT).Info("dropped client-supplied transfer params from gRPC GenerateRequest", "fields", scanned.droppedTransferFields)
 	}
 
 	if scanned.hasModel {
