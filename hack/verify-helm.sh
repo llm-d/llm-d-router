@@ -940,10 +940,10 @@ done
 expect_reject llm-d-router-gateway 'router.coordinator.config.gateway.address is required in the llm-d-router-gateway chart' \
   ${coordinator_gateway_flags} --set router.coordinator.config.gateway.address=
 expect_reject llm-d-router-gateway 'router.inferencePool.failureMode must be FailClose when .Values.router.coordinator.enabled' \
-  ${coordinator_gateway_flags} --set router.inferencePool.failureMode=null
+  ${coordinator_gateway_flags} --set router.inferencePool.failureMode=FailOpen
 # The chart does not see the failure mode of a pool that it does not create.
 "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
-  --set router.inferencePool.create=false --set router.inferencePool.failureMode=null > /dev/null || exit 1
+  --set router.inferencePool.create=false --set router.inferencePool.failureMode=FailOpen > /dev/null || exit 1
 # Clients and the coordinator share the listener of the Gateway, so the EPP must verify the coordinator.
 for policy in null trustCaller; do
   expect_reject llm-d-router-gateway 'requires caller authentication in the llm-d-router-gateway chart' \

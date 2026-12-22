@@ -3,8 +3,10 @@ router:
     # matchLabels: # REQUIRED
     #   app: vllm-qwen3-32b
 
-  # router.coordinator.enabled deploys the coordinator behind the Gateway; router.coordinator.config.gateway.address,
-  # router.callerAuth.secretName and router.inferencePool.failureMode=FailClose are then required. The other values are in routerlib/values.yaml.
+  # router.coordinator.enabled deploys the coordinator behind the Gateway. It then requires
+  # router.coordinator.config.gateway.address, router.inferencePool.failureMode=FailClose and caller
+  # authentication (router.callerAuth.secretName, or trustedCallerAuth in a custom EPP config). The other
+  # values are in routerlib/values.yaml.
   coordinator:
     # Must be false: a Gateway cannot verify the self-signed certificate of the coordinator.
     secureServing: false
