@@ -130,7 +130,7 @@ rejection or peer `Delete` drops that epoch until a newer epoch arrives or the
 key's TTL expires. After expiry, the next marker ahead of the cursor requests
 repair from `base`. Before `HelloAck` finishes, the sender skips queueing
 sequenced windows on that link. `Delete` still queues on the link so deletes
-survive reconnect.
+survive reconnect while the link queue has room.
 
 An EPP keeps a peer's value
 only for an endpoint it has sent itself under the same state key. A value that
@@ -150,8 +150,9 @@ most 4 queued live frames between pending repair pages, so continuous live
 traffic cannot starve repairs. A
 peer that stops reading its stream blocks only the link to that peer. The link
 queues at most 256 messages or 8 MiB on `v1` (8.5 MiB on `v2`) and drops new
-ones beyond that; each value is resent within `refreshInterval` of the link
-draining.
+ones beyond that. Snapshot values are resent within `refreshInterval` of the
+link draining. For sequenced windows, the next marker exposes a dropped page
+and the peer requests a repair.
 
 A `v1` message is at most 1 MiB, and a `v2` message is at most 1 MiB plus
 64 KiB for protobuf framing headroom. `SetBatch` splits the values it sends

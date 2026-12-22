@@ -75,8 +75,8 @@ const (
 	// reachable.
 	heartbeatKey = ""
 	// sendQueueLimit and maxQueuedBytes bound the messages queued for one
-	// peer. Messages beyond either are dropped; each value is resent within
-	// refreshInterval.
+	// peer. Messages beyond either are dropped. Snapshot values are resent
+	// within refreshInterval, while sequenced pages are repaired on request.
 	sendQueueLimit = 256
 	maxQueuedBytes = 8 * maxMessageBytes
 	// maxMessageBytes bounds one message in both directions. Values that do
@@ -184,8 +184,8 @@ type P2PSyncer struct {
 
 	cache sync.Map
 
-	// lastSend is the UnixNano time of the last message queued for each
-	// protocol, indexed by linkProtocolV1 (0) and linkProtocolV2 (1).
+	// lastSend is the UnixNano time of the last message queued for every link
+	// of each protocol, indexed by linkProtocolV1 (0) and linkProtocolV2 (1).
 	lastSend [2]atomic.Int64
 	// nextStreamSeq orders inbound peer streams; beginInboundStream increments it under recvMu.
 	nextStreamSeq atomic.Uint64
@@ -511,8 +511,9 @@ func (s *P2PSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpoi
 }
 
 // SetBatch sends each endpoint whose value changed since it was last sent, or
-// that was last sent refreshInterval or longer ago, in as few messages as fit
-// maxMessageBytes. It never waits on a peer, so timeout is unused.
+// that was last sent refreshInterval or longer ago, within the protocol frame
+// limit. Sequenced v2 values send only new elements or empty markers. It never
+// waits on a peer, so timeout is unused.
 func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointIDs []string, _ time.Duration) map[string]error {
 	failures := make(map[string]error)
 	if len(endpointIDs) == 0 {
@@ -746,8 +747,10 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 	delete(s.sent[key], endpointID)
 	deleteMapEntry(s.seqSent, key, endpointID)
 	s.cache.Delete(s.cacheKey(key, endpointID))
-	s.sendMu.Unlock()
 	s.recvMu.Unlock()
+	// Queue the delete under sendMu so a later publish cannot commit and
+	// enqueue a newer epoch before this delete reaches every peer queue.
+	defer s.sendMu.Unlock()
 	return s.broadcastDelete(key, endpointID)
 }
 
@@ -1212,7 +1215,8 @@ func (s *P2PSyncer) dial(id types.NamespacedName, address string, now time.Time)
 }
 
 // send keeps one stream open to the link's peer and writes the link's queue
-// to it. Every value is resent on the next publish after the stream opens.
+// to it. Snapshot values are resent on the next publish after the stream opens.
+// Sequenced v2 links sync from markers and repair requests.
 func (s *P2PSyncer) send(ctx context.Context, link *peerLink) {
 	for ctx.Err() == nil {
 		if err := s.runPeerStream(ctx, link); err != nil && ctx.Err() == nil {

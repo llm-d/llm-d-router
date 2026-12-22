@@ -350,7 +350,7 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 	q := link.ensureProtocol(linkProtocolV2)
 	capMode := v2CapSnapshot
 	if hasV2Capability(ack.GetCapabilities(), v2pb.Capability_CAPABILITY_SEQUENCED) &&
-		negotiated >= fwkdl.MaxSequencedElementBytes+v2FrameHeadroom {
+		negotiated >= maxV2MessageBytes {
 		capMode = v2CapSequenced
 		repairsEnabled.Store(true)
 	}
@@ -382,7 +382,6 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 		if !ok {
 			return nil
 		}
-		s.lastSend[linkProtocolV2].Store(time.Now().UnixNano())
 		return stream.SendMsg(frame)
 	}
 	liveSinceRepair := 0

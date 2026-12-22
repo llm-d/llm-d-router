@@ -212,7 +212,7 @@ func newWorkload(t testing.TB, version string, replica, peers, endpoints, capaci
 	for i := range links {
 		links[i] = &peerLink{}
 		if version == protocolVersionV2 {
-			// Preserve snapshot-only v2 baseline until B4 (#5568) adds v2CapSequenced mode.
+			// Use v2CapSnapshot to exercise the snapshot-only v2 path.
 			links[i].v2Cap.Store(v2CapSnapshot)
 		}
 		link := &workloadLink{queue: links[i].setProtocol(protocol), drained: make(chan struct{}, 1)}

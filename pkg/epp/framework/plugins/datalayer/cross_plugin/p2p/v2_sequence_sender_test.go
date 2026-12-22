@@ -28,12 +28,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
@@ -345,14 +347,7 @@ func TestV2SequenceSenderUnchangedSendsMarkersOnly(t *testing.T) {
 
 	h := newPrefixHarness()
 	var gobEncodes atomic.Int64
-	spec := trackedPrefixSpec(h, &gobEncodes, func() {
-		if assert.True(t, a.syncer.sendMu.TryLock(), "sendMu held during Read") {
-			a.syncer.sendMu.Unlock()
-		}
-		if assert.True(t, a.syncer.recvMu.TryLock(), "recvMu held during Read") {
-			a.syncer.recvMu.Unlock()
-		}
-	})
+	spec := trackedPrefixSpec(h, &gobEncodes, nil)
 	setHarnessPrefix(h, "ns/ep1", makePrefixSet(0, []uint64{1, 2}, []uint64{3}))
 	setHarnessPrefix(h, "ns/ep2", makePrefixSet(0, []uint64{4}, []uint64{5}))
 
@@ -404,13 +399,37 @@ func TestV2SequenceSenderUnchangedSendsMarkersOnly(t *testing.T) {
 	require.Eventually(t, func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
-		return len(srv.seqBatches) > beforeDelta
+		for _, b := range srv.seqBatches[beforeDelta:] {
+			for _, p := range b.GetPages() {
+				if len(p.GetElements()) > 0 {
+					return true
+				}
+			}
+		}
+		return false
 	}, eventually, tick)
 
 	srv.mu.Lock()
 	deltaPages := map[string]*v2pb.SequencePage{}
-	for _, p := range srv.seqBatches[beforeDelta].GetPages() {
-		deltaPages[p.GetEndpointId()] = p
+	for _, b := range srv.seqBatches[beforeDelta:] {
+		hasData := false
+		for _, p := range b.GetPages() {
+			if len(p.GetElements()) > 0 {
+				hasData = true
+				break
+			}
+		}
+		if !hasData {
+			for _, p := range b.GetPages() {
+				assert.Empty(t, p.GetElements(), "in-flight batch before delta must contain markers only")
+				assert.Equal(t, uint64(2), p.GetStart())
+			}
+			continue
+		}
+		for _, p := range b.GetPages() {
+			deltaPages[p.GetEndpointId()] = p
+		}
+		break
 	}
 	srv.mu.Unlock()
 	require.Contains(t, deltaPages, "ns/ep1")
@@ -633,14 +652,16 @@ func TestV2SequenceSenderLiveTrafficDoesNotStarveRepairs(t *testing.T) {
 	link := a.link("peer-b2")
 	q := link.queue.Load()
 	floodCtx, stopFlood := context.WithCancel(t.Context())
-	defer stopFlood()
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for floodCtx.Err() == nil {
 			a.syncer.enqueueFrameToLink(link, q, maxV2QueuedBytes, hbFrame)
 		}
 	})
-	defer wg.Wait()
+	defer func() {
+		stopFlood()
+		wg.Wait()
+	}()
 
 	require.Eventually(t, func() bool {
 		srv.mu.Lock()
@@ -794,6 +815,210 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 		rt.mu.Unlock()
 	})
 
+	t.Run("epoch_change_drops_pending_repair", func(t *testing.T) {
+		s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+		setHarnessPrefix(h, "ns/ep", makePrefixSet(0, []uint64{1}, []uint64{2}))
+		require.Empty(t, s.SetBatch(t.Context(), h.spec(), []string{"ns/ep"}, time.Second))
+		rt := newRepairTracker()
+		rt.addBatch(s, nil, time.Unix(200, 0))
+		rt.addBatch(s, &v2pb.RepairRequest{StateKey: string(testPrefixStateKey)}, time.Unix(200, 0))
+		rt.addBatch(s, &v2pb.RepairRequest{
+			StateKey: string(testPrefixStateKey),
+			Ranges:   []*v2pb.RepairRange{{EndpointId: "ns/ep", Epoch: 1, From: 0}},
+		}, time.Unix(200, 0))
+		setHarnessPrefix(h, "ns/ep", makePrefixSet(0, []uint64{9}))
+		require.Empty(t, s.SetBatch(t.Context(), h.spec(), []string{"ns/ep"}, time.Second))
+		_, _, _, ok := rt.nextFrame(s, 256, nil, time.Unix(200, 0))
+		assert.False(t, ok, "a request for a replaced epoch must not send the new window")
+		assert.Empty(t, rt.entries)
+		assert.Nil(t, rt.queue)
+		assert.True(t, rt.nextPrune.IsZero())
+	})
+
+	t.Run("stale_skip_preserves_next_prune", func(t *testing.T) {
+		s, h := newSequenceTestSyncer(t, 2*time.Second, 100*time.Millisecond)
+		setHarnessPrefix(h, "ns/ep", makePrefixSet(0, []uint64{1}))
+		registerPrefixEndpoints(t, s, h, "ns/ep")
+		rt := newRepairTracker()
+		now := time.Unix(200, 0)
+		rt.addBatch(s, &v2pb.RepairRequest{
+			StateKey: string(testPrefixStateKey),
+			Ranges:   []*v2pb.RepairRange{{EndpointId: "ns/ep", Epoch: 1, From: 0}},
+		}, now)
+		require.NoError(t, s.Delete(t.Context(), testPrefixStateKey, "ns/ep"))
+		later := now.Add(time.Hour)
+		sentinel := repairKey{stateKey: testPrefixStateKey, endpointID: "ns/sentinel"}
+		rt.nextPrune = later
+		rt.entries[sentinel] = &repairEntry{
+			epoch:         1,
+			started:       true,
+			passStartedAt: now.Add(-time.Minute),
+		}
+		_, _, _, ok := rt.nextFrame(s, maxV2MessageBytes, nil, now)
+		assert.False(t, ok)
+		assert.True(t, rt.nextPrune.Equal(later), "skipping a stale entry must not trigger early prune")
+		assert.Contains(t, rt.entries, sentinel)
+	})
+
+	t.Run("waiting_windows_are_served_in_arrival_order", func(t *testing.T) {
+		s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+		endpoints := make([]string, 8)
+		for i := range endpoints {
+			endpoints[i] = fmt.Sprintf("ns/ep-%d", i)
+			setHarnessPrefix(h, endpoints[i], makePrefixSet(0, []uint64{uint64(i + 1)}))
+		}
+		require.Empty(t, s.SetBatch(t.Context(), h.spec(), endpoints, time.Second))
+		rt := newRepairTracker()
+		now := time.Unix(200, 0)
+		request := func(endpointID string) {
+			win, ok := s.lookupSequencedWindow(testPrefixStateKey, endpointID)
+			require.True(t, ok)
+			rt.addBatch(s, &v2pb.RepairRequest{
+				StateKey: string(testPrefixStateKey),
+				Ranges:   []*v2pb.RepairRange{{EndpointId: endpointID, Epoch: win.epoch, From: 0}},
+			}, now)
+		}
+		for _, ep := range endpoints[:3] {
+			request(ep)
+		}
+		served := make([]string, 0, len(endpoints))
+		for i := range endpoints {
+			frame, _, _, ok := rt.nextFrame(s, 256, nil, now)
+			require.True(t, ok)
+			var req v2pb.SyncRequest
+			require.NoError(t, proto.Unmarshal(frame, &req))
+			served = append(served, req.GetSequence().GetPages()[0].GetEndpointId())
+			if i+3 < len(endpoints) {
+				request(endpoints[i+3])
+			}
+		}
+		assert.Equal(t, endpoints, served)
+		assert.Nil(t, rt.queue)
+	})
+
+	t.Run("a_window_finishes_before_the_next_starts", func(t *testing.T) {
+		s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+		endpoints := []string{"ns/a", "ns/b", "ns/c"}
+		for _, ep := range endpoints {
+			setHarnessPrefix(h, ep, makePrefixSet(0, make([]uint64, 10), make([]uint64, 10)))
+		}
+		require.Empty(t, s.SetBatch(t.Context(), h.spec(), endpoints, time.Second))
+		rt := newRepairTracker()
+		now := time.Unix(200, 0)
+		for _, ep := range endpoints {
+			win, ok := s.lookupSequencedWindow(testPrefixStateKey, ep)
+			require.True(t, ok)
+			rt.addBatch(s, &v2pb.RepairRequest{
+				StateKey: string(testPrefixStateKey),
+				Ranges:   []*v2pb.RepairRange{{EndpointId: ep, Epoch: win.epoch, From: 0}},
+			}, now)
+		}
+		got := make([]string, 0, 6)
+		for range 6 {
+			// The limit fits one 80-byte prompt per page.
+			frame, _, _, ok := rt.nextFrame(s, 128, nil, now)
+			require.True(t, ok)
+			var req v2pb.SyncRequest
+			require.NoError(t, proto.Unmarshal(frame, &req))
+			page := req.GetSequence().GetPages()[0]
+			got = append(got, fmt.Sprintf("%s/%d", page.GetEndpointId(), page.GetStart()))
+		}
+		assert.Equal(t, []string{"ns/a/0", "ns/a/1", "ns/b/0", "ns/b/1", "ns/c/0", "ns/c/1"}, got)
+	})
+
+	t.Run("unstarted_front_window_keeps_turn_on_wider_request", func(t *testing.T) {
+		s, h := newSequenceTestSyncer(t, 2*time.Second, 100*time.Millisecond)
+		setHarnessPrefix(h, "ns/a", makePrefixSet(0, []uint64{1}, []uint64{2}, []uint64{3}))
+		setHarnessPrefix(h, "ns/b", makePrefixSet(0, []uint64{1}))
+		registerPrefixEndpoints(t, s, h, "ns/a", "ns/b")
+		rt := newRepairTracker()
+		now := time.Unix(200, 0)
+		rt.addBatch(s, &v2pb.RepairRequest{
+			StateKey: string(testPrefixStateKey),
+			Ranges: []*v2pb.RepairRange{
+				{EndpointId: "ns/a", Epoch: 1, From: 2},
+				{EndpointId: "ns/b", Epoch: 2, From: 0},
+			},
+		}, now)
+		rt.addBatch(s, &v2pb.RepairRequest{
+			StateKey: string(testPrefixStateKey),
+			Ranges:   []*v2pb.RepairRange{{EndpointId: "ns/a", Epoch: 1, From: 0}},
+		}, now)
+		frame, _, _, ok := rt.nextFrame(s, maxV2MessageBytes, nil, now)
+		require.True(t, ok)
+		var req v2pb.SyncRequest
+		require.NoError(t, proto.Unmarshal(frame, &req))
+		assert.Equal(t, "ns/a", req.GetSequence().GetPages()[0].GetEndpointId())
+	})
+
+	t.Run("rolling_window_yields_after_opening_tip", func(t *testing.T) {
+		s, h := newSequenceTestSyncer(t, 2*time.Second, 100*time.Millisecond)
+		prompt := make([]uint64, 10)
+		setHarnessPrefix(h, "ns/a", makePrefixSet(0, prompt, prompt))
+		setHarnessPrefix(h, "ns/b", makePrefixSet(0, prompt))
+		registerPrefixEndpoints(t, s, h, "ns/a", "ns/b")
+		rt := newRepairTracker()
+		now := time.Unix(200, 0)
+		rt.addBatch(s, &v2pb.RepairRequest{
+			StateKey: string(testPrefixStateKey),
+			Ranges: []*v2pb.RepairRange{
+				{EndpointId: "ns/a", Epoch: 1, From: 0},
+				{EndpointId: "ns/b", Epoch: 2, From: 0},
+			},
+		}, now)
+		got := make([]string, 0, 4)
+		for i := range 4 {
+			frame, _, _, ok := rt.nextFrame(s, 128, nil, now)
+			require.True(t, ok)
+			var req v2pb.SyncRequest
+			require.NoError(t, proto.Unmarshal(frame, &req))
+			page := req.GetSequence().GetPages()[0]
+			got = append(got, fmt.Sprintf("%s/%d", page.GetEndpointId(), page.GetStart()))
+			if i == 0 {
+				setHarnessPrefix(h, "ns/a", makePrefixSet(0, prompt, prompt, prompt))
+				registerPrefixEndpoints(t, s, h, "ns/a")
+			}
+			now = now.Add(60 * time.Millisecond)
+		}
+		assert.Equal(t, []string{"ns/a/0", "ns/a/1", "ns/b/0", "ns/a/2"}, got)
+		// The second turn for ns/a started at t+180ms, so a repeat at t+200ms is suppressed.
+		rt.addBatch(s, &v2pb.RepairRequest{
+			StateKey: string(testPrefixStateKey),
+			Ranges:   []*v2pb.RepairRange{{EndpointId: "ns/a", Epoch: 1, From: 2}},
+		}, time.Unix(200, 0).Add(200*time.Millisecond))
+		_, _, _, ok := rt.nextFrame(s, 128, nil, time.Unix(200, 0).Add(200*time.Millisecond))
+		assert.False(t, ok)
+	})
+
+	t.Run("accepted_retry_rewind_yields_to_next_window", func(t *testing.T) {
+		s, h := newSequenceTestSyncer(t, 2*time.Second, 100*time.Millisecond)
+		prompt := make([]uint64, 10)
+		setHarnessPrefix(h, "ns/a", makePrefixSet(0, prompt, prompt))
+		setHarnessPrefix(h, "ns/b", makePrefixSet(0, prompt))
+		registerPrefixEndpoints(t, s, h, "ns/a", "ns/b")
+		rt := newRepairTracker()
+		now := time.Unix(200, 0)
+		rt.addBatch(s, &v2pb.RepairRequest{
+			StateKey: string(testPrefixStateKey),
+			Ranges: []*v2pb.RepairRange{
+				{EndpointId: "ns/a", Epoch: 1, From: 0},
+				{EndpointId: "ns/b", Epoch: 2, From: 0},
+			},
+		}, now)
+		_, _, _, ok := rt.nextFrame(s, 128, nil, now)
+		require.True(t, ok)
+		now = now.Add(150 * time.Millisecond)
+		rt.addBatch(s, &v2pb.RepairRequest{
+			StateKey: string(testPrefixStateKey),
+			Ranges:   []*v2pb.RepairRange{{EndpointId: "ns/a", Epoch: 1, From: 0}},
+		}, now)
+		frame, _, _, ok := rt.nextFrame(s, 128, nil, now)
+		require.True(t, ok)
+		var req v2pb.SyncRequest
+		require.NoError(t, proto.Unmarshal(frame, &req))
+		assert.Equal(t, "ns/b", req.GetSequence().GetPages()[0].GetEndpointId())
+	})
+
 	t.Run("many_window_slow_join_zero_repair_duplicates", func(t *testing.T) {
 		const (
 			numWindows = 20
@@ -918,7 +1143,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 			}
 			wire = remaining
 		}
-		_ = liveOverlaps
+		t.Logf("live overlaps: %d", liveOverlaps)
 
 		// After traffic stops, deliver one marker batch to guarantee convergence.
 		now = now.Add(500 * time.Millisecond)
@@ -1108,7 +1333,7 @@ func TestV2SequenceSenderMixedV1B1B2LargeWindow(t *testing.T) {
 	assert.Empty(t, b1Peer.seqBatches)
 	b1Peer.mu.Unlock()
 
-	// Unchanged republish must keep epoch 2 (no epoch bump from partial failure).
+	// Unchanged republish must keep the epoch (no bump from the partial failure).
 	a.syncer.sendMu.Lock()
 	wantEpoch := a.syncer.seqSent[testPrefixStateKey]["ns/large"].epoch
 	a.syncer.sendMu.Unlock()
@@ -1341,4 +1566,310 @@ func TestV2SequenceFramePackerExactSize(t *testing.T) {
 	tiny := newSequenceFramePacker("prefix", 16, func([]byte) {})
 	err := tiny.addRange("ns/too-long-endpoint-id", 1, 0, 0, 0, nil)
 	require.ErrorIs(t, err, errMessageTooLarge)
+}
+
+func newSenderTestLink(capMode int32, maxFrame int64) *peerLink {
+	link := &peerLink{}
+	link.setProtocol(linkProtocolV2)
+	link.v2MaxFrame.Store(maxFrame)
+	link.v2Cap.Store(capMode)
+	return link
+}
+
+type hookedSequencedValue struct {
+	fwkdl.SequencedValue
+	onElementSize func()
+}
+
+func (h *hookedSequencedValue) ElementSize(gen uint64) int {
+	h.onElementSize()
+	return h.SequencedValue.ElementSize(gen)
+}
+
+type hookedEncodePrefix struct {
+	*trackedPrefix
+	onEncode func()
+}
+
+func (h *hookedEncodePrefix) GobEncode() ([]byte, error) {
+	h.onEncode()
+	return h.trackedPrefix.GobEncode()
+}
+
+func TestV2SequenceSenderReadUnlocksAndCancelsMidBatch(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+	reads := 0
+	lockSpec := trackedPrefixSpec(h, nil, func() {
+		reads++
+		require.True(t, s.sendMu.TryLock(), "sendMu held during Read")
+		s.sendMu.Unlock()
+		require.True(t, s.recvMu.TryLock(), "recvMu held during Read")
+		s.recvMu.Unlock()
+	})
+	require.Empty(t, s.SetBatch(t.Context(), lockSpec, []string{"ns/a", "ns/b"}, time.Second))
+	assert.Equal(t, 2, reads)
+
+	// Cancel during the first Read so SetBatch enters setBatchSequencedV2 and stops before reading ns/b.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reads = 0
+	cancelSpec := trackedPrefixSpec(h, nil, func() {
+		reads++
+		cancel()
+	})
+	failures := s.SetBatch(ctx, cancelSpec, []string{"ns/a", "ns/b"}, time.Second)
+	assert.ErrorIs(t, failures["ns/a"], context.Canceled)
+	assert.ErrorIs(t, failures["ns/b"], context.Canceled)
+	assert.Equal(t, 1, reads)
+}
+
+func TestV2SequenceSenderOversizedSnapshotCache(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, 30*time.Second, 10*time.Second)
+	snap := newSenderTestLink(v2CapSnapshot, 4096)
+	links := []*peerLink{snap}
+	s.linkList.Store(&links)
+
+	var gobEncodes atomic.Int64
+	spec := trackedPrefixSpec(h, &gobEncodes, nil)
+	setHarnessPrefix(h, testEndpointID, makePrefixSet(0, make([]uint64, 8192)))
+	for range 3 {
+		failures := s.SetBatch(t.Context(), spec, []string{testEndpointID}, time.Second)
+		require.ErrorIs(t, failures[testEndpointID], errMessageTooLarge)
+	}
+	assert.Equal(t, int64(1), gobEncodes.Load(), "an unchanged oversized window must encode once")
+
+	sv := s.sent[testPrefixStateKey][testEndpointID]
+	require.NotNil(t, sv)
+	assert.Empty(t, sv.data, "rejected snapshot payload must not be retained")
+
+	// Aging past refreshInterval with the same limit must not re-encode.
+	sv.sentAt = time.Now().Add(-time.Minute)
+	setHarnessPrefix(h, "ns/other", makePrefixSet(0, []uint64{1}))
+	for _, ids := range [][]string{{testEndpointID}, {"ns/other", testEndpointID}, {testEndpointID, "ns/other"}} {
+		failures := s.SetBatch(t.Context(), spec, ids, time.Second)
+		require.Len(t, failures, 1)
+		require.ErrorIs(t, failures[testEndpointID], errMessageTooLarge)
+	}
+	assert.Equal(t, int64(2), gobEncodes.Load())
+
+	// Raising the peer frame limit retries and clears the cached failure.
+	snap.v2MaxFrame.Store(maxV2MessageBytes)
+	require.Empty(t, s.SetBatch(t.Context(), spec, []string{testEndpointID}, time.Second))
+	assert.Equal(t, int64(3), gobEncodes.Load())
+	assert.Nil(t, s.seqSent[testPrefixStateKey][testEndpointID].failure)
+
+	// Dropping the limit caches a failure again, and losing the snapshot peer clears both sent and failure.
+	snap.v2MaxFrame.Store(4096)
+	setHarnessPrefix(h, testEndpointID, makePrefixSet(1, make([]uint64, 8192)))
+	failures := s.SetBatch(t.Context(), spec, []string{testEndpointID}, time.Second)
+	require.ErrorIs(t, failures[testEndpointID], errMessageTooLarge)
+	empty := []*peerLink{}
+	s.linkList.Store(&empty)
+	require.Empty(t, s.SetBatch(t.Context(), spec, []string{testEndpointID}, time.Second))
+	assert.Nil(t, s.sent[testPrefixStateKey])
+	assert.Nil(t, s.seqSent[testPrefixStateKey][testEndpointID].failure)
+}
+
+func TestV2SequenceSenderPeerSnapshotRecovery(t *testing.T) {
+	for _, mode := range []string{"no_peers", "only_sequenced", "higher_limit", "mixed"} {
+		t.Run(mode, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, 30*time.Second, 10*time.Second)
+			snap := newSenderTestLink(v2CapSnapshot, 4096)
+			initial := []*peerLink{snap}
+			s.linkList.Store(&initial)
+			setHarnessPrefix(h, testEndpointID, makePrefixSet(0, make([]uint64, 8192)))
+			spec := h.spec()
+			require.ErrorIs(t, s.Set(t.Context(), spec, testEndpointID), errMessageTooLarge)
+
+			seq := newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
+			switch mode {
+			case "no_peers":
+				next := []*peerLink{}
+				s.linkList.Store(&next)
+			case "only_sequenced":
+				next := []*peerLink{seq}
+				s.linkList.Store(&next)
+				s.enqueueSequenceMarkersTo(seq, seq.queue.Load(), maxV2MessageBytes)
+				s.resendAll()
+			case "higher_limit":
+				next := []*peerLink{newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
+				s.linkList.Store(&next)
+				s.resendAll()
+			case "mixed":
+				next := []*peerLink{snap, seq}
+				s.linkList.Store(&next)
+				s.enqueueSequenceMarkersTo(seq, seq.queue.Load(), maxV2MessageBytes)
+				s.resendAll()
+			}
+			for range 3 {
+				err := s.Set(t.Context(), spec, testEndpointID)
+				if mode == "mixed" {
+					require.ErrorIs(t, err, errMessageTooLarge)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			_, _, ok := s.PeerSnapshot(spec, testEndpointID)
+			assert.True(t, ok, "cache entry must be registered after publish becomes valid")
+		})
+	}
+}
+
+func TestV2SequenceSenderSnapshotDisconnectBetweenPasses(t *testing.T) {
+	for _, tc := range []string{"stale_data", "stale_error"} {
+		t.Run(tc, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, 30*time.Second, 10*time.Second)
+			snap := newSenderTestLink(v2CapSnapshot, 4096)
+			links := []*peerLink{snap}
+			s.linkList.Store(&links)
+			spec := h.spec()
+			setHarnessPrefix(h, "ns/b", makePrefixSet(0, []uint64{1}))
+			ids := []string{"ns/b"}
+			if tc == "stale_error" {
+				setHarnessPrefix(h, "ns/a", makePrefixSet(0, make([]uint64, 8192)))
+				ids = []string{"ns/a", "ns/b"}
+			}
+			errs := s.SetBatch(t.Context(), spec, ids, time.Second)
+			if tc == "stale_error" {
+				require.ErrorIs(t, errs["ns/a"], errMessageTooLarge)
+			} else {
+				require.Empty(t, errs)
+			}
+			oldData := append([]byte(nil), s.sent[testPrefixStateKey]["ns/b"].data...)
+
+			setHarnessPrefix(h, "ns/b", makePrefixSet(0, []uint64{1}, []uint64{2}))
+			nextSpec := spec
+			nextSpec.Read = func(id string) fwkdl.Cloneable {
+				v := spec.Read(id).(fwkdl.SequencedValue)
+				if id != "ns/b" {
+					return v
+				}
+				return &hookedSequencedValue{
+					SequencedValue: v,
+					onElementSize: func() {
+						empty := []*peerLink{}
+						s.linkList.Store(&empty)
+					},
+				}
+			}
+			require.Empty(t, s.SetBatch(t.Context(), nextSpec, ids, time.Second))
+
+			s.linkList.Store(&links)
+			s.resendAll()
+			require.NoError(t, s.Set(t.Context(), spec, "ns/b"))
+			assert.NotEqual(t, oldData, s.sent[testPrefixStateKey]["ns/b"].data)
+		})
+	}
+}
+
+func TestV2SequenceSenderLateSnapshotAfterDelete(t *testing.T) {
+	for _, tc := range []string{"delete", "replace"} {
+		t.Run(tc, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, 30*time.Second, 10*time.Second)
+			snap := newSenderTestLink(v2CapSnapshot, 4096)
+			links := []*peerLink{snap}
+			s.linkList.Store(&links)
+			setHarnessPrefix(h, "ns/a", makePrefixSet(0, []uint64{7}))
+			spec := h.spec()
+			spec.Read = func(string) fwkdl.Cloneable {
+				p := makePrefixSet(0, []uint64{1})
+				if tc == "replace" {
+					p = makePrefixSet(0, make([]uint64, 8192))
+				}
+				return &hookedEncodePrefix{
+					trackedPrefix: &trackedPrefix{PrefixHashSet: p},
+					onEncode: func() {
+						require.NoError(t, s.Delete(t.Context(), testPrefixStateKey, "ns/a"))
+						if tc == "replace" {
+							require.NoError(t, s.Set(t.Context(), h.spec(), "ns/a"))
+						}
+					},
+				}
+			}
+			err := s.Set(t.Context(), spec, "ns/a")
+			if tc == "delete" {
+				require.NoError(t, err)
+				_, _, ok := s.PeerSnapshot(spec, "ns/a")
+				assert.False(t, ok, "late snapshot must not resurrect a deleted endpoint")
+				assert.Empty(t, s.sent[testPrefixStateKey])
+				return
+			}
+			require.ErrorIs(t, err, errMessageTooLarge)
+			require.NoError(t, s.Set(t.Context(), h.spec(), "ns/a"))
+		})
+	}
+}
+
+func TestV2SequenceSenderDuplicateEndpointPreservesReadError(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, 30*time.Second, 10*time.Second)
+	calls := 0
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey: testPrefixStateKey,
+		Read: func(string) fwkdl.Cloneable {
+			calls++
+			if calls == 1 {
+				return makePrefixSet(0, []uint64{1})
+			}
+			return &blob{Data: []byte("not-sequenced")}
+		},
+		Aggregate: h.spec().Aggregate,
+	}
+	failures := s.SetBatch(t.Context(), spec, []string{"ns/a", "ns/a"}, time.Second)
+	assert.Contains(t, failures, "ns/a")
+}
+
+func TestV2SequenceSenderPartialSendDoesNotSuppressHeartbeat(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, 30*time.Second, 10*time.Second)
+	snap := newSenderTestLink(v2CapSnapshot, 4096)
+	seq := newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
+	links := []*peerLink{snap, seq}
+	s.linkList.Store(&links)
+	setHarnessPrefix(h, testEndpointID, makePrefixSet(0, make([]uint64, 8192)))
+	require.ErrorIs(t, s.Set(t.Context(), h.spec(), testEndpointID), errMessageTooLarge)
+
+	s.sendHeartbeatsDue(time.Now())
+	q := snap.queue.Load()
+	require.Len(t, q.ch, 1)
+	var req v2pb.SyncRequest
+	require.NoError(t, proto.Unmarshal(<-q.ch, &req))
+	assert.NotNil(t, req.GetHeartbeat())
+}
+
+func TestV2DeleteHoldsSendMuWhileQueueing(t *testing.T) {
+	var s *P2PSyncer
+	seen := false
+	held := false
+	ctx := log.IntoContext(t.Context(), funcr.New(func(_, _ string) {
+		seen = true
+		if s.sendMu.TryLock() {
+			s.sendMu.Unlock()
+		} else {
+			held = true
+		}
+	}, funcr.Options{}))
+	s = newP2PSyncer(ctx, "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+	t.Cleanup(s.close)
+	s.protocolVersion = protocolVersionV2
+	h := newPrefixHarness()
+	setHarnessPrefix(h, testEndpointID, makePrefixSet(0, []uint64{1}))
+	registerPrefixEndpoints(t, s, h, testEndpointID)
+
+	full := newSenderTestLink(v2CapUnknown, maxV2MessageBytes)
+	open := newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
+	full.queue.Load().bytes.Store(maxV2QueuedBytes)
+	links := []*peerLink{full, open}
+	s.linkList.Store(&links)
+
+	require.NoError(t, s.Delete(ctx, testPrefixStateKey, testEndpointID))
+	require.True(t, seen)
+	assert.True(t, held, "sendMu must stay held while queueing deletes")
+
+	registerPrefixEndpoints(t, s, h, testEndpointID)
+	q := open.queue.Load()
+	require.Len(t, q.ch, 2)
+	var first, second v2pb.SyncRequest
+	require.NoError(t, proto.Unmarshal(<-q.ch, &first))
+	require.NoError(t, proto.Unmarshal(<-q.ch, &second))
+	assert.Equal(t, []string{testEndpointID}, first.GetSnapshot().GetDeleted())
+	assert.Equal(t, uint64(2), second.GetSequence().GetPages()[0].GetEpoch())
 }
