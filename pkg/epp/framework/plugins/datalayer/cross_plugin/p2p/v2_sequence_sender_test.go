@@ -23,6 +23,9 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -160,7 +163,8 @@ func newRecordingV2Server(t testing.TB, replicaID string, maxFrame uint32, caps 
 	if recvLimit == 0 || recvLimit > maxV2MessageBytes {
 		recvLimit = maxV2MessageBytes
 	}
-	rec.server = grpc.NewServer(grpc.MaxRecvMsgSize(recvLimit))
+	// Keep blockAfter effective even when the connection has measured high throughput.
+	rec.server = grpc.NewServer(grpc.MaxRecvMsgSize(recvLimit), grpc.StaticStreamWindowSize(64<<10))
 	v2pb.RegisterPeerSyncServer(rec.server, rec)
 	go func() { _ = rec.server.Serve(listener) }()
 	t.Cleanup(func() {
@@ -494,6 +498,8 @@ func TestV2SequenceSenderNeverConnectedPeerSkipsGobAndQueue(t *testing.T) {
 
 	link := a.link("down")
 	assert.Equal(t, v2CapUnknown, link.v2Cap.Load())
+	// Coalesce maintenance heartbeats with a known frame while checking the queue.
+	a.syncer.sendHeartbeat()
 	q := link.queue.Load()
 	for {
 		select {
@@ -508,6 +514,12 @@ func TestV2SequenceSenderNeverConnectedPeerSkipsGobAndQueue(t *testing.T) {
 		}
 	}
 drained:
+	a.syncer.outbound.mu.Lock()
+	assert.Empty(t, q.index)
+	assert.Empty(t, q.ready)
+	assert.Nil(t, q.inFlight)
+	assert.Empty(t, q.ch)
+	a.syncer.outbound.mu.Unlock()
 	assert.Zero(t, gobEncodes.Load())
 	_, _, ok = a.syncer.PeerSnapshot(spec, "ns/ep2")
 	assert.True(t, ok)
@@ -721,6 +733,80 @@ func TestV2SequenceSenderLiveTrafficDoesNotStarveRepairs(t *testing.T) {
 	assert.LessOrEqual(t, maxBetween, maxLiveFramesPerRepair, "live frames between repair pages must be bounded")
 }
 
+func TestV2SequenceSenderLiveBulkDoesNotStarveRepairs(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+	chunk := make([]uint64, 12000)
+	setHarnessPrefix(h, testEndpointID, makePrefixSet(0, chunk, chunk, chunk, chunk, chunk))
+	registerPrefixEndpoints(t, s, h, testEndpointID)
+	l, rt := newSenderTestLink(v2CapSequenced, maxV2MessageBytes), newRepairTracker()
+	l.repairs.Store(rt)
+	s.linkList.Store(&[]*peerLink{l})
+	q := l.queue.Load()
+	ids := make([]string, 12)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("live-%d", i)
+	}
+	now := time.Now().Add(time.Hour)
+	s.schedule(now)
+	live, totalLive, refills, pages := 0, 0, 0, 0
+	for turn := range 32 {
+		for _, id := range ids {
+			setHarnessPrefix(h, id, makePrefixSet(uint64(turn), chunk))
+		}
+		registerPrefixEndpoints(t, s, h, ids...)
+		if turn == 0 {
+			rt.addBatch(s, &v2pb.RepairRequest{StateKey: string(testPrefixStateKey), Ranges: []*v2pb.RepairRange{{EndpointId: testEndpointID, Epoch: 1}}}, now)
+		}
+		if len(q.ready) == 0 {
+			refills++
+			now = s.outbound.refill
+			s.schedule(now)
+		}
+		page := takePage(t, q)
+		queued := q.repair
+		if page.primary.kind == transferRepair {
+			require.Equal(t, uint64(pages), page.primary.from)
+			pages++
+			live = 0
+		} else if turn > 0 {
+			live++
+			totalLive++
+			require.LessOrEqual(t, live, maxLiveFramesPerRepair)
+		}
+		s.complete(l, q, page, true, now)
+		if page.primary.kind != transferRepair && queued != nil {
+			require.Same(t, queued, q.repair)
+		}
+		if len(rt.queue) == 0 {
+			break
+		}
+	}
+	require.Equal(t, 5, pages)
+	require.Positive(t, totalLive)
+	require.Positive(t, refills)
+	require.Empty(t, rt.queue)
+}
+
+// Drive one scheduler turn with a logical clock. Publications between turns
+// stay local so each test controls which live deltas reach the receiver.
+func scheduleRepair(t *testing.T, s *P2PSyncer, rt *repairTracker, limit int, now time.Time) ([]byte, bool, bool) {
+	t.Helper()
+	l := newSenderTestLink(v2CapSequenced, int64(limit))
+	l.repairs.Store(rt)
+	old := s.linkList.Swap(&[]*peerLink{l})
+	defer s.linkList.Store(old)
+	q := l.queue.Load()
+	s.promoteRepairs(l, q, rt, now)
+	s.schedule(now)
+	if len(q.ready) == 0 {
+		return nil, false, false
+	}
+	page := takePage(t, q)
+	require.Equal(t, transferRepair, page.primary.kind)
+	s.complete(l, q, page, true, now)
+	return encodePage(t, page), len(rt.queue) > 0, true
+}
+
 func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 	t.Run("cooldown_and_dropped_first_page_retry", func(t *testing.T) {
 		s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
@@ -745,15 +831,14 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 		}
 
 		rt.addBatch(s, req0, t0)
-		var slab []byte
-		frame, slab, hasMore, ok := rt.nextFrame(s, limit, slab, t0.Add(10*time.Millisecond))
+		frame, hasMore, ok := scheduleRepair(t, s, rt, limit, t0.Add(10*time.Millisecond))
 		require.True(t, ok)
 		assert.True(t, hasMore)
 		assert.Equal(t, uint64(0), decodePage(frame).GetStart())
 
 		// Repeat within refreshInterval of pass start is suppressed.
 		rt.addBatch(s, req0, t0.Add(50*time.Millisecond))
-		frame, slab, hasMore, ok = rt.nextFrame(s, limit, slab, t0.Add(80*time.Millisecond))
+		frame, hasMore, ok = scheduleRepair(t, s, rt, limit, t0.Add(80*time.Millisecond))
 		require.True(t, ok)
 		assert.True(t, hasMore)
 		assert.Equal(t, uint64(1), decodePage(frame).GetStart(), "suppressed repeat must not restart pass")
@@ -761,7 +846,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 		// Repeat at refreshInterval after pass start (10ms + 100ms) restarts even though page 2 emitted at 80ms.
 		rt.addBatch(s, req0, t0.Add(110*time.Millisecond))
 		for want := uint64(0); want < 3; want++ {
-			frame, slab, hasMore, ok = rt.nextFrame(s, limit, slab, t0.Add(120*time.Millisecond+time.Duration(want)*10*time.Millisecond))
+			frame, hasMore, ok = scheduleRepair(t, s, rt, limit, t0.Add(120*time.Millisecond+time.Duration(want)*10*time.Millisecond))
 			require.True(t, ok)
 			assert.Equal(t, want < 2, hasMore)
 			assert.Equal(t, want, decodePage(frame).GetStart())
@@ -769,7 +854,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 
 		// Inactive entry suppresses stale repeat during cooldown, then prunes after expiry.
 		rt.addBatch(s, req0, t0.Add(150*time.Millisecond))
-		_, _, _, ok = rt.nextFrame(s, limit, slab, t0.Add(150*time.Millisecond))
+		_, _, ok = scheduleRepair(t, s, rt, limit, t0.Add(150*time.Millisecond))
 		assert.False(t, ok)
 		rt.mu.Lock()
 		assert.Len(t, rt.entries, 1)
@@ -801,7 +886,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 			},
 		}, t0)
 
-		frame, _, hasMore, ok := rt.nextFrame(s, 256, nil, t0)
+		frame, hasMore, ok := scheduleRepair(t, s, rt, 256, t0)
 		require.True(t, ok)
 		assert.False(t, hasMore)
 		var req v2pb.SyncRequest
@@ -811,7 +896,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 		assert.Equal(t, uint64(10), page.GetStart())
 		assert.Empty(t, page.GetElements())
 
-		// Deleting the window before nextFrame drops the pending entry cleanly.
+		// Deleting the window before promotion drops the pending entry cleanly.
 		setHarnessPrefix(h, "ns/ep2", makePrefixSet(0, []uint64{1}))
 		require.Empty(t, s.SetBatch(t.Context(), h.spec(), []string{"ns/ep2"}, time.Second))
 		rt.addBatch(s, &v2pb.RepairRequest{
@@ -819,7 +904,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 			Ranges:   []*v2pb.RepairRange{{EndpointId: "ns/ep2", Epoch: 2, From: 0}},
 		}, t0)
 		require.NoError(t, s.Delete(t.Context(), testPrefixStateKey, "ns/ep2"))
-		_, _, _, ok = rt.nextFrame(s, 256, nil, t0)
+		_, _, ok = scheduleRepair(t, s, rt, 256, t0)
 		assert.False(t, ok)
 		rt.mu.Lock()
 		assert.NotContains(t, rt.entries, repairKey{stateKey: testPrefixStateKey, endpointID: "ns/ep2"})
@@ -839,7 +924,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 		}, time.Unix(200, 0))
 		setHarnessPrefix(h, "ns/ep", makePrefixSet(0, []uint64{9}))
 		require.Empty(t, s.SetBatch(t.Context(), h.spec(), []string{"ns/ep"}, time.Second))
-		_, _, _, ok := rt.nextFrame(s, 256, nil, time.Unix(200, 0))
+		_, _, ok := scheduleRepair(t, s, rt, 256, time.Unix(200, 0))
 		assert.False(t, ok, "a request for a replaced epoch must not send the new window")
 		assert.Empty(t, rt.entries)
 		assert.Nil(t, rt.queue)
@@ -865,7 +950,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 			started:       true,
 			passStartedAt: now.Add(-time.Minute),
 		}
-		_, _, _, ok := rt.nextFrame(s, maxV2MessageBytes, nil, now)
+		_, _, ok := scheduleRepair(t, s, rt, maxV2MessageBytes, now)
 		assert.False(t, ok)
 		assert.True(t, rt.nextPrune.Equal(later), "skipping a stale entry must not trigger early prune")
 		assert.Contains(t, rt.entries, sentinel)
@@ -894,7 +979,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 		}
 		served := make([]string, 0, len(endpoints))
 		for i := range endpoints {
-			frame, _, _, ok := rt.nextFrame(s, 256, nil, now)
+			frame, _, ok := scheduleRepair(t, s, rt, 256, now)
 			require.True(t, ok)
 			var req v2pb.SyncRequest
 			require.NoError(t, proto.Unmarshal(frame, &req))
@@ -927,7 +1012,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 		got := make([]string, 0, 6)
 		for range 6 {
 			// The limit fits one 80-byte prompt per page.
-			frame, _, _, ok := rt.nextFrame(s, 128, nil, now)
+			frame, _, ok := scheduleRepair(t, s, rt, 128, now)
 			require.True(t, ok)
 			var req v2pb.SyncRequest
 			require.NoError(t, proto.Unmarshal(frame, &req))
@@ -955,7 +1040,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 			StateKey: string(testPrefixStateKey),
 			Ranges:   []*v2pb.RepairRange{{EndpointId: "ns/a", Epoch: 1, From: 0}},
 		}, now)
-		frame, _, _, ok := rt.nextFrame(s, maxV2MessageBytes, nil, now)
+		frame, _, ok := scheduleRepair(t, s, rt, maxV2MessageBytes, now)
 		require.True(t, ok)
 		var req v2pb.SyncRequest
 		require.NoError(t, proto.Unmarshal(frame, &req))
@@ -979,7 +1064,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 		}, now)
 		got := make([]string, 0, 4)
 		for i := range 4 {
-			frame, _, _, ok := rt.nextFrame(s, 128, nil, now)
+			frame, _, ok := scheduleRepair(t, s, rt, 128, now)
 			require.True(t, ok)
 			var req v2pb.SyncRequest
 			require.NoError(t, proto.Unmarshal(frame, &req))
@@ -997,7 +1082,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 			StateKey: string(testPrefixStateKey),
 			Ranges:   []*v2pb.RepairRange{{EndpointId: "ns/a", Epoch: 1, From: 2}},
 		}, time.Unix(200, 0).Add(200*time.Millisecond))
-		_, _, _, ok := rt.nextFrame(s, 128, nil, time.Unix(200, 0).Add(200*time.Millisecond))
+		_, _, ok := scheduleRepair(t, s, rt, 128, time.Unix(200, 0).Add(200*time.Millisecond))
 		assert.False(t, ok)
 	})
 
@@ -1016,14 +1101,14 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 				{EndpointId: "ns/b", Epoch: 2, From: 0},
 			},
 		}, now)
-		_, _, _, ok := rt.nextFrame(s, 128, nil, now)
+		_, _, ok := scheduleRepair(t, s, rt, 128, now)
 		require.True(t, ok)
 		now = now.Add(150 * time.Millisecond)
 		rt.addBatch(s, &v2pb.RepairRequest{
 			StateKey: string(testPrefixStateKey),
 			Ranges:   []*v2pb.RepairRange{{EndpointId: "ns/a", Epoch: 1, From: 0}},
 		}, now)
-		frame, _, _, ok := rt.nextFrame(s, 128, nil, now)
+		frame, _, ok := scheduleRepair(t, s, rt, 128, now)
 		require.True(t, ok)
 		var req v2pb.SyncRequest
 		require.NoError(t, proto.Unmarshal(frame, &req))
@@ -1081,7 +1166,6 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 		}
 		repairSent := map[genKey]int{}
 		liveSent := map[genKey]bool{}
-		var slab []byte
 		liveOverlaps := 0
 
 		for step := range 400 {
@@ -1122,7 +1206,7 @@ func TestV2SequenceRepairTrackerAndSlowManyWindowJoin(t *testing.T) {
 			// Emit one repair page per tick to simulate a slow link.
 			var frame []byte
 			var ok bool
-			frame, slab, _, ok = rt.nextFrame(sender, limit, slab, now)
+			frame, _, ok = scheduleRepair(t, sender, rt, limit, now)
 			if ok {
 				var req v2pb.SyncRequest
 				require.NoError(t, proto.Unmarshal(frame, &req))
@@ -1576,7 +1660,7 @@ func TestV2SequenceSenderFourReplicaPartitionAndHeal(t *testing.T) {
 						return false
 					}
 					for k := range want.Prompts {
-						if len(got.Prompts[k]) != len(want.Prompts[k]) || (len(want.Prompts[k]) > 0 && got.Prompts[k][0] != want.Prompts[k][0]) {
+						if !slices.Equal(got.Prompts[k], want.Prompts[k]) {
 							return false
 						}
 					}
@@ -1587,40 +1671,38 @@ func TestV2SequenceSenderFourReplicaPartitionAndHeal(t *testing.T) {
 	}, 5*time.Second, 15*time.Millisecond)
 }
 
-func TestV2SequenceFramePackerExactSize(t *testing.T) {
+func TestV2SchedulerSequenceExactSize(t *testing.T) {
 	const limit = 20000
-	var frames [][]byte
-	wordCounts := []int{0, 15, 16, 2047, 2048}
-	predicted := make([]int, 0, len(wordCounts))
-	packer := newSequenceFramePacker("prefix", limit, func(frame []byte) {
-		frames = append(frames, frame)
-	})
-	// Check exact protowire prediction across empty, 128-byte, and 16384-byte boundaries.
-	for _, elemWords := range wordCounts {
-		single := newSequenceFramePacker("prefix", limit, func(frame []byte) {
-			assert.Equal(t, predicted[len(predicted)-1], len(frame))
-		})
-		require.NoError(t, single.addRange("ns/ep", 1, 0, 0, 1, makePrefixSet(0, make([]uint64, elemWords))))
-		predicted = append(predicted, v2SequenceFrameSize(single.batchSize))
-		require.NoError(t, single.flush())
+	s, links, q := scheduledLinks(t, 1)
+	links[0].v2MaxFrame.Store(limit)
+	now := time.Now()
+	for _, words := range []int{0, 15, 16, 2047, 2048} {
+		job := &transfer{id: [2]string{"prefix", "ns/ep"}, kind: transferSequence, epoch: 1, tip: 1, val: makePrefixSet(0, make([]uint64, words))}
+		job.elemSizes = sequenceElementSizes(job.val, 0, 1)
+		q.offer(job, false)
+		s.schedule(now)
+		page := takePage(t, q)
+		header := v2SequencePageHeaderSize(job.id[1], 1, 0, 0)
+		predicted := v2SequenceFrameSize(v2StringFieldSize(job.id[0]) + v2SequencePageEntrySize(header+v2SequenceElemSize(words*8)))
+		require.Equal(t, words*8, page.entry(0).payload)
+		require.Len(t, encodePage(t, page), predicted)
+		s.complete(links[0], q, page, true, now)
 	}
-	require.NoError(t, packer.addRange("ns/marker", 1, 5, 5, 5, nil))
+	q.offer(&transfer{id: [2]string{"prefix", "ns/marker"}, kind: transferSequence, epoch: 1, base: 5, from: 5, tip: 5}, false)
 	set := makePrefixSet(0, make([]uint64, 16), make([]uint64, 2050), make([]uint64, 2050))
-	require.NoError(t, packer.addRange("ns/big", 2, 0, 0, 3, set))
-	lastPredicted := v2SequenceFrameSize(packer.batchSize)
-	require.NoError(t, packer.flush())
-	require.Len(t, frames, 2)
-	assert.Equal(t, lastPredicted, len(frames[1]))
-	for _, frame := range frames {
-		assert.LessOrEqual(t, len(frame), limit)
+	q.offer(&transfer{id: [2]string{"prefix", "ns/big"}, kind: transferSequence, epoch: 2, tip: 3, val: set, elemSizes: sequenceElementSizes(set, 0, 3)}, false)
+	for range 2 {
+		s.schedule(now)
+		page := takePage(t, q)
+		require.LessOrEqual(t, len(encodePage(t, page)), limit)
 		var req v2pb.SyncRequest
-		require.NoError(t, proto.Unmarshal(frame, &req))
-		assert.Equal(t, proto.Size(&req), len(frame))
+		require.NoError(t, proto.Unmarshal(encodePage(t, page), &req))
+		require.Equal(t, proto.Size(&req), len(encodePage(t, page)))
+		s.complete(links[0], q, page, true, now)
 	}
-
-	tiny := newSequenceFramePacker("prefix", 16, func([]byte) {})
-	err := tiny.addRange("ns/too-long-endpoint-id", 1, 0, 0, 0, nil)
-	require.ErrorIs(t, err, errMessageTooLarge)
+	require.Empty(t, q.index)
+	id := strings.Repeat("x", maxV2MessageBytes)
+	require.ErrorIs(t, s.SetBatch(t.Context(), newPrefixHarness().spec(), []string{id}, 0)[id], errMessageTooLarge)
 }
 
 func newSenderTestLink(capMode int32, maxFrame int64) *peerLink {
@@ -1744,14 +1826,14 @@ func TestV2SequenceSenderPeerSnapshotRecovery(t *testing.T) {
 			case "only_sequenced":
 				next := []*peerLink{seq}
 				s.linkList.Store(&next)
-				s.enqueueSequenceMarkersTo(seq, seq.queue.Load(), maxV2MessageBytes)
+				s.enqueueSequenceMarkersTo(seq, seq.queue.Load())
 			case "higher_limit":
 				next := []*peerLink{newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
 				s.linkList.Store(&next)
 			case "mixed":
 				next := []*peerLink{snap, seq}
 				s.linkList.Store(&next)
-				s.enqueueSequenceMarkersTo(seq, seq.queue.Load(), maxV2MessageBytes)
+				s.enqueueSequenceMarkersTo(seq, seq.queue.Load())
 			}
 			for range 3 {
 				err := s.Set(t.Context(), spec, testEndpointID)
@@ -1813,6 +1895,58 @@ func TestV2SequenceSenderSnapshotDisconnectBetweenPasses(t *testing.T) {
 	}
 }
 
+func TestV2SequenceSenderLateSequenceAfterDelete(t *testing.T) {
+	for _, tc := range []string{"delete", "recreate"} {
+		t.Run(tc, func(t *testing.T) {
+			s, links, q := scheduledLinks(t, 1)
+			require.NoError(t, s.Set(t.Context(), newLoads().spec(), "busy"))
+			h := newPrefixHarness()
+			setHarnessPrefix(h, testEndpointID, makePrefixSet(0, []uint64{7}))
+			spec := h.spec()
+			calls := 0
+			spec.Read = func(string) fwkdl.Cloneable {
+				return &hookedSequencedValue{SequencedValue: makePrefixSet(0, []uint64{1}), onElementSize: func() {
+					calls++
+					if calls == 2 {
+						require.NoError(t, s.Delete(t.Context(), testPrefixStateKey, testEndpointID))
+						if tc == "recreate" {
+							require.NoError(t, s.Set(t.Context(), h.spec(), testEndpointID))
+						}
+					}
+				}}
+			}
+			require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+			require.NoError(t, sendTestPage(s, &sentFrames{}, links[0], q, takePage(t, q)))
+			sink := &sentFrames{}
+			for len(q.ready) > 0 {
+				require.NoError(t, sendTestPage(s, sink, links[0], q, takePage(t, q)))
+			}
+			require.NotEmpty(t, sink.frames)
+			removed := deletedIDs(t, sink.frames[:1], maxV2MessageBytes)
+			require.Equal(t, []string{testEndpointID}, removed)
+			dst, dh := newSequenceTestSyncer(t, time.Minute, time.Second)
+			registerPrefixEndpoints(t, dst, dh, testEndpointID)
+			active, _ := dst.applySequenceBatchV2(testPrefixStateKey, "peer", "pod", []*v2pb.SequencePage{{EndpointId: testEndpointID, Epoch: 1, Elements: [][]byte{encodePrompt(1)}}}, 1, time.Now())
+			require.True(t, active)
+			require.True(t, dst.applySnapshotV2(testPrefixStateKey, "peer", "pod", nil, removed, 1, time.Now()))
+			snap, _, ok := dst.PeerSnapshot(dh.spec(), testEndpointID)
+			require.True(t, ok)
+			require.Empty(t, snap.(*attrprefix.PrefixHashSet).Prompts)
+			if tc == "delete" {
+				require.Len(t, sink.frames, 1)
+				require.Empty(t, s.seqSent[testPrefixStateKey])
+				return
+			}
+			require.Len(t, sink.frames, 2)
+			var req v2pb.SyncRequest
+			require.NoError(t, proto.Unmarshal(sink.frames[1], &req))
+			page := req.GetSequence().GetPages()[0]
+			require.Equal(t, uint64(2), page.GetEpoch())
+			require.Equal(t, [][]byte{encodePrompt(7)}, page.GetElements())
+		})
+	}
+}
+
 func TestV2SequenceSenderLateSnapshotAfterDelete(t *testing.T) {
 	for _, tc := range []string{"delete", "replace"} {
 		t.Run(tc, func(t *testing.T) {
@@ -1820,6 +1954,8 @@ func TestV2SequenceSenderLateSnapshotAfterDelete(t *testing.T) {
 			snap := newSenderTestLink(v2CapSnapshot, 4096)
 			links := []*peerLink{snap}
 			s.linkList.Store(&links)
+			q := snap.queue.Load()
+			require.NoError(t, s.Set(t.Context(), newLoads().spec(), "busy"))
 			setHarnessPrefix(h, "ns/a", makePrefixSet(0, []uint64{7}))
 			spec := h.spec()
 			spec.Read = func(string) fwkdl.Cloneable {
@@ -1838,13 +1974,25 @@ func TestV2SequenceSenderLateSnapshotAfterDelete(t *testing.T) {
 				}
 			}
 			err := s.Set(t.Context(), spec, "ns/a")
+			require.NoError(t, sendTestPage(s, &sentFrames{}, snap, q, takePage(t, q)))
+			sink := &sentFrames{}
+			for len(q.ready) > 0 {
+				require.NoError(t, sendTestPage(s, sink, snap, q, takePage(t, q)))
+			}
+			require.NotEmpty(t, sink.frames)
+			require.Equal(t, []string{"ns/a"}, deletedIDs(t, sink.frames[:1], 4096))
 			if tc == "delete" {
 				require.NoError(t, err)
+				require.Len(t, sink.frames, 1)
 				_, _, ok := s.PeerSnapshot(spec, "ns/a")
 				assert.False(t, ok, "late snapshot must not resurrect a deleted endpoint")
 				assert.Empty(t, s.sent[testPrefixStateKey])
 				return
 			}
+			require.Len(t, sink.frames, 2)
+			var req v2pb.SyncRequest
+			require.NoError(t, proto.Unmarshal(sink.frames[1], &req))
+			require.Equal(t, s.sent[testPrefixStateKey]["ns/a"].data, req.GetSnapshot().GetValues()[0].GetPayload())
 			require.ErrorIs(t, err, errMessageTooLarge)
 			require.NoError(t, s.Set(t.Context(), h.spec(), "ns/a"))
 		})
@@ -1934,7 +2082,9 @@ func TestV2DeleteHoldsSendMuWhileQueueing(t *testing.T) {
 
 	full := newSenderTestLink(v2CapUnknown, maxV2MessageBytes)
 	open := newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
-	full.queue.Load().bytes.Store(maxV2QueuedBytes)
+	for i := range sendQueueLimit {
+		full.queue.Load().offer(&transfer{id: [2]string{"other", strconv.Itoa(i)}, priority: true, isDelete: true}, false)
+	}
 	links := []*peerLink{full, open}
 	s.linkList.Store(&links)
 
@@ -1944,10 +2094,15 @@ func TestV2DeleteHoldsSendMuWhileQueueing(t *testing.T) {
 
 	registerPrefixEndpoints(t, s, h, testEndpointID)
 	q := open.queue.Load()
-	require.Len(t, q.ch, 2)
+	require.Len(t, q.ready, 1)
+	require.Len(t, q.index, 2)
+	require.Equal(t, 1, q.deletes)
 	var first, second v2pb.SyncRequest
-	require.NoError(t, proto.Unmarshal((<-q.ch).data, &first))
-	require.NoError(t, proto.Unmarshal((<-q.ch).data, &second))
+	p := takePage(t, q)
+	require.NoError(t, proto.Unmarshal(encodePage(t, p), &first))
+	s.complete(open, q, p, true, time.Now())
+	s.schedule(time.Now())
+	require.NoError(t, proto.Unmarshal(encodePage(t, takePage(t, q)), &second))
 	assert.Equal(t, []string{testEndpointID}, first.GetSnapshot().GetDeleted())
 	assert.Equal(t, uint64(2), second.GetSequence().GetPages()[0].GetEpoch())
 }
@@ -1964,21 +2119,40 @@ func TestV2SyncLinkSendsWhatThePeerSupports(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			a := newV2Replica(t, "a", "127.0.0.1:0")
+			s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+			loads := newLoads()
 			healthy := newSenderTestLink(v2CapSnapshot, minV2FrameBytes)
-			a.syncer.linkList.Store(&[]*peerLink{healthy})
-			a.loads.set("x/load", 5)
-			require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{"x/load"}, time.Second))
-			h := newPrefixHarness()
+			s.linkList.Store(&[]*peerLink{healthy})
+			loads.set("x/load", 5)
+			require.Empty(t, s.SetBatch(t.Context(), loads.spec(), []string{"x/load"}, time.Second))
+
 			setHarnessPrefix(h, "ns/window", makePrefixSet(0, []uint64{1}))
 			setHarnessPrefix(h, "ns/too-large", makePrefixSet(0, make([]uint64, 8192)))
-			failures := a.syncer.SetBatch(t.Context(), h.spec(), []string{"ns/window", "ns/too-large"}, time.Second)
+			failures := s.SetBatch(t.Context(), h.spec(), []string{"ns/window", "ns/too-large"}, time.Second)
 			require.Len(t, failures, 1)
 			require.ErrorIs(t, failures["ns/too-large"], errMessageTooLarge)
-			queued := len(healthy.queue.Load().ch)
+			q := healthy.queue.Load()
+			inspect := func() (*dispatch, *transfer) {
+				t.Helper()
+				s.outbound.mu.Lock()
+				defer s.outbound.mu.Unlock()
+				require.Empty(t, q.ch)
+				grant := takePage(t, q)
+				q.ready <- grant
+				require.Same(t, grant.primary, q.inFlight)
+				require.Len(t, q.index, 1)
+				key := transferKey{id: s.cacheKey(testPrefixStateKey, "ns/window")}
+				require.Contains(t, q.index, key)
+				return grant, q.at(q.index[key])
+			}
+			grant, queued := inspect()
+			payload := bytes.Clone(queued.payload)
+			load := encodePage(t, grant)
 
 			stream := &sentFrames{}
-			require.NoError(t, a.syncer.syncLink(stream, newSenderTestLink(tt.capMode, maxV2MessageBytes)))
+			reopened := newSenderTestLink(tt.capMode, maxV2MessageBytes)
+			s.linkList.Store(&[]*peerLink{healthy, reopened})
+			require.NoError(t, syncTestLink(t, s, stream, reopened))
 			got := make([]string, 0, len(tt.want))
 			for _, frame := range stream.frames {
 				var req v2pb.SyncRequest
@@ -1988,36 +2162,44 @@ func TestV2SyncLinkSendsWhatThePeerSupports(t *testing.T) {
 				}
 			}
 			assert.ElementsMatch(t, tt.want, got)
-			assert.Len(t, healthy.queue.Load().ch, queued, "the connected peer gets nothing extra")
+			after, job := inspect()
+			require.Same(t, queued, job)
+			require.Same(t, grant, after)
+			assert.Equal(t, payload, job.payload)
+			assert.Equal(t, load, encodePage(t, after))
 		})
 	}
 }
 
 func TestV2SyncLinkDropsQueuedPagesForSnapshotPeer(t *testing.T) {
-	a := newV2Replica(t, "a", "127.0.0.1:0")
+	s, _ := newSequenceTestSyncer(t, time.Minute, time.Second)
 	link := newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
-	a.syncer.linkList.Store(&[]*peerLink{link})
+	s.linkList.Store(&[]*peerLink{link})
 	h := newPrefixHarness()
 	setHarnessPrefix(h, "ns/kept", makePrefixSet(0, []uint64{1}))
 	setHarnessPrefix(h, "ns/deleted", makePrefixSet(0, []uint64{2}))
-	require.Empty(t, a.syncer.SetBatch(t.Context(), h.spec(), []string{"ns/kept", "ns/deleted"}, time.Second))
-	require.NoError(t, a.syncer.Delete(t.Context(), testPrefixStateKey, "ns/deleted"))
+	require.Empty(t, s.SetBatch(t.Context(), h.spec(), []string{"ns/kept", "ns/deleted"}, time.Second))
+	require.NoError(t, s.Delete(t.Context(), testPrefixStateKey, "ns/deleted"))
 	q := link.queue.Load()
-	require.Len(t, q.ch, 2)
+	require.Len(t, q.ready, 1)
+	require.Equal(t, transferSequence, q.inFlight.kind)
+	require.Len(t, q.index, 1)
+	require.True(t, q.next().isDelete)
+	q.discardGrants(&s.outbound)
 
 	// The peer restarts as a version without sequenced sync.
 	link.v2Cap.Store(v2CapSnapshot)
 	stream := &sentFrames{}
-	require.NoError(t, a.syncer.syncLink(stream, link))
+	require.NoError(t, syncTestLink(t, s, stream, link))
 	require.Len(t, stream.frames, 1)
 	var req v2pb.SyncRequest
 	require.NoError(t, proto.Unmarshal(stream.frames[0], &req))
 	assert.Equal(t, []string{"ns/deleted"}, req.GetSnapshot().GetDeleted())
 
-	require.Empty(t, a.syncer.SetBatch(t.Context(), h.spec(), []string{"ns/kept"}, time.Second))
-	require.Len(t, q.ch, 1, "the next publish sends the window as a snapshot")
+	require.Empty(t, s.SetBatch(t.Context(), h.spec(), []string{"ns/kept"}, time.Second))
+	require.Len(t, q.ready, 1, "the next publish sends the window as a snapshot")
 	req.Reset()
-	require.NoError(t, proto.Unmarshal((<-q.ch).data, &req))
+	require.NoError(t, proto.Unmarshal(encodePage(t, takePage(t, q)), &req))
 	require.Len(t, req.GetSnapshot().GetValues(), 1)
 	assert.Equal(t, "ns/kept", req.GetSnapshot().GetValues()[0].GetEndpointId())
 }

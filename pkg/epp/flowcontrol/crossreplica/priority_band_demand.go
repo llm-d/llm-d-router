@@ -25,7 +25,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
-const priorityBandDemandStateKeyPrefix = "flowcontrol-priorityband-demand:"
+const PriorityBandDemandStateKeyPrefix = "flowcontrol-priorityband-demand:"
 
 // bandOccupancy is the subset of the flow registry the priority band source reads.
 type bandOccupancy interface {
@@ -52,7 +52,7 @@ func (d *bandDemand) Clone() fwkdl.Cloneable {
 func newPriorityBandDemandSource(registry bandOccupancy, scope string, dispatching *Dispatching) *crossReplicaSource {
 	return &crossReplicaSource{
 		spec: fwkdl.CrossReplicaSpec{
-			StateKey: fwkdl.StateKey(priorityBandDemandStateKeyPrefix + scope),
+			StateKey: fwkdl.StateKey(PriorityBandDemandStateKeyPrefix + scope),
 			Read: func(id string) fwkdl.Cloneable {
 				priority, err := strconv.Atoi(id)
 				if err != nil {

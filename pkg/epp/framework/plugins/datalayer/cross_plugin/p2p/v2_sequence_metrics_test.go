@@ -160,7 +160,7 @@ func TestV2SequencedMetricsSender(t *testing.T) {
 	for _, id := range ids {
 		req.Ranges = append(req.Ranges, &v2pb.RepairRange{EndpointId: id, Epoch: s.seqSent[testPrefixStateKey][id].epoch})
 	}
-	links := []*peerLink{{}, {}}
+	links := []*peerLink{newSenderTestLink(v2CapSequenced, maxV2MessageBytes), newSenderTestLink(v2CapSequenced, maxV2MessageBytes)}
 	now := time.Now()
 	for i, link := range links {
 		rt := newRepairTracker()
@@ -172,8 +172,10 @@ func TestV2SequencedMetricsSender(t *testing.T) {
 	require.Equal(t, 3., got["active_repairs"])
 	require.Equal(t, 2., got["max_peer_active_repairs"])
 	rt := links[1].repairs.Load()
-	_, _, _, ok := rt.nextFrame(s, maxV2MessageBytes, nil, now)
-	require.True(t, ok)
+	q := links[1].queue.Load()
+	s.promoteRepairs(links[1], q, rt, now)
+	s.schedule(now)
+	s.complete(links[1], q, takePage(t, q), true, now)
 	rt.addBatch(s, &v2pb.RepairRequest{StateKey: req.StateKey, Ranges: req.Ranges[1:]}, now)
 	rt.addBatch(s, &v2pb.RepairRequest{StateKey: "untrusted", Ranges: req.Ranges}, now)
 	got = gatherSequenced(t, reg)
@@ -215,4 +217,55 @@ func TestV2SequencedMetricsSentPage(t *testing.T) {
 	require.Equal(t, 1., gatherSequenced(t, reg)["repair_pages_sent_total"])
 	b.cancel()
 	require.Eventually(t, func() bool { return link.repairs.Load() == nil }, eventually, tick)
+}
+
+func TestV2SchedulerStaleFirstRepair(t *testing.T) {
+	resetSequencedMetrics()
+	t.Cleanup(resetSequencedMetrics)
+	reg := prometheus.NewRegistry()
+	s := newMetricsSyncer(t, reg)
+	defer s.close()
+	h := newPrefixHarness()
+	for _, id := range []string{"ep0", "ep1"} {
+		setHarnessPrefix(h, id, makePrefixSet(0, []uint64{1}, []uint64{2}))
+	}
+	registerPrefixEndpoints(t, s, h, "ep0", "ep1")
+	rt := newRepairTracker()
+	now := time.Now()
+	rt.addBatch(s, &v2pb.RepairRequest{StateKey: string(testPrefixStateKey), Ranges: []*v2pb.RepairRange{{EndpointId: "ep0", Epoch: 1}, {EndpointId: "ep1", Epoch: 2}}}, now)
+	l := newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
+	l.repairs.Store(rt)
+	s.linkList.Store(&[]*peerLink{l})
+	q := l.queue.Load()
+	require.Len(t, rt.notify, 1)
+	<-rt.notify
+	s.promoteRepairs(l, q, rt, now)
+	// Exhaust the live turns so the next valid repair must precede the new epoch.
+	for range maxLiveFramesPerRepair {
+		q.offer(&transfer{id: [2]string{"bulk", "live"}}, false)
+		s.schedule(now)
+		live := takePage(t, q)
+		require.Equal(t, transferSnapshot, live.kind)
+		s.complete(l, q, live, true, now)
+	}
+	setHarnessPrefix(h, "ep0", makePrefixSet(0, []uint64{3}))
+	registerPrefixEndpoints(t, s, h, "ep0")
+	require.Empty(t, q.ready)
+	require.Len(t, rt.notify, 1)
+	<-rt.notify
+	s.promoteRepairs(l, q, rt, now)
+	s.schedule(now)
+	page := takePage(t, q)
+	require.Equal(t, transferRepair, page.primary.kind)
+	require.Equal(t, "ep1", page.primary.id[1])
+	s.complete(l, q, page, true, now)
+	s.schedule(now)
+	live := takePage(t, q)
+	require.Equal(t, transferSequence, live.primary.kind)
+	require.Equal(t, "ep0", live.primary.id[1])
+	s.complete(l, q, live, true, now)
+	s.schedule(now)
+	require.Empty(t, q.ready)
+	require.Empty(t, rt.queue)
+	require.Equal(t, 1., gatherSequenced(t, reg)["repair_pages_sent_total"])
 }
