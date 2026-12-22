@@ -79,7 +79,7 @@ func TestLoadConfig_Defaults(t *testing.T) {
 	assert.True(t, cfg.engine.EnableRequestIDResponseHeader)
 	wantBody := min(64*mib, def.RequestBodyMemoryLimit/2)
 	assert.Equal(t, int(wantBody), cfg.engine.MaxRequestBodySize)
-	assert.Equal(t, max(1, wantBody/mib), cfg.coordinator.Server.MaxRequestBodySize)
+	assert.Equal(t, wantBody/mib, cfg.coordinator.Server.MaxRequestBodySize)
 }
 
 // Keys without a default need an env binding, or Unmarshal skips them.
@@ -158,10 +158,17 @@ func TestLoadConfig_BodyLimits(t *testing.T) {
 			wantServerMiB: 64,
 		},
 		{
-			name:          "budget_below_two_bytes_keeps_a_limit",
-			body:          "epp:\n  request_body_memory_limit: \"1\"\n",
-			wantBudget:    1,
-			wantEngine:    1,
+			name:          "byte_suffix",
+			body:          "epp:\n  request_body_memory_limit: 100MiB\n",
+			wantBudget:    100 * mib,
+			wantEngine:    50 * mib,
+			wantServerMiB: 50,
+		},
+		{
+			name:          "smallest_budget",
+			body:          "epp:\n  request_body_memory_limit: 2Mi\n",
+			wantBudget:    2 * mib,
+			wantEngine:    mib,
 			wantServerMiB: 1,
 		},
 		{
@@ -212,6 +219,11 @@ func TestLoadConfig_Errors(t *testing.T) {
 			name: "fractional_quantity",
 			body: eppBlock + "  request_body_memory_limit: 100m\n",
 			want: "must be a positive whole number of bytes",
+		},
+		{
+			name: "budget_below_two_mib",
+			body: eppBlock + "  request_body_memory_limit: \"2097151\"\n",
+			want: "set it to at least 2Mi",
 		},
 		{
 			name: "unknown_epp_key",

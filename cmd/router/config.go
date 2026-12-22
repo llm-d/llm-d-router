@@ -198,12 +198,13 @@ func loadConfig(path string) (*routerConfig, error) {
 		}
 		eng.MaxRequestBodySize = int(coord.Server.MaxRequestBodySize * config.BytesPerMB)
 	} else {
-		// The floor of 1 keeps the engine from reading 0 as unlimited.
-		size := min(int64(config.DefaultMaxRequestBodySize)*config.BytesPerMB, max(eng.RequestBodyMemoryLimit/2, 1))
+		size := min(int64(config.DefaultMaxRequestBodySize)*config.BytesPerMB, eng.RequestBodyMemoryLimit/2)
+		// The Coordinator limit is in whole MiB and rounds size down.
+		if size < config.BytesPerMB {
+			return nil, fmt.Errorf("epp.request_body_memory_limit of %d bytes leaves a request body limit under 1 MiB: set it to at least 2Mi", eng.RequestBodyMemoryLimit)
+		}
 		eng.MaxRequestBodySize = int(size)
-		// The Coordinator limit is in whole MiB: it rounds size down, and up
-		// to 1 MiB for a budget under 2 MiB.
-		coord.Server.MaxRequestBodySize = max(1, size/config.BytesPerMB)
+		coord.Server.MaxRequestBodySize = size / config.BytesPerMB
 	}
 	if err := eng.Validate(); err != nil {
 		return nil, fmt.Errorf("epp: %w", err)
@@ -260,7 +261,7 @@ func (e eppConfig) engineConfig(def engine.Config) (engine.Config, error) {
 	cfg.MetricsStalenessThreshold = e.MetricsStalenessThreshold
 	cfg.PluginStateStalenessThreshold = e.PluginStateStalenessThreshold
 	if e.RequestBodyMemoryLimit != "" {
-		q, err := resource.ParseQuantity(e.RequestBodyMemoryLimit)
+		q, err := resource.ParseQuantity(engine.SanitizeSizeString(e.RequestBodyMemoryLimit))
 		if err != nil {
 			return cfg, fmt.Errorf("epp.request_body_memory_limit %q: %w", e.RequestBodyMemoryLimit, err)
 		}

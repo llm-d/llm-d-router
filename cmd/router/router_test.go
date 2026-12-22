@@ -32,6 +32,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
@@ -212,7 +214,14 @@ epp:
 // reaches the worker only if runRouter adds it to the passthrough allowlist.
 // The engine accepts the method because the vllm.Inference parser claims it.
 func TestRunRouter_GRPCPassthrough(t *testing.T) {
-	worker := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+	worker := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+		Respond: func(call grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+			if call.Request.GetRequestId() == "unavailable" {
+				return nil, status.Error(codes.Unavailable, "draining")
+			}
+			return []*vllmpb.GenerateResponse{grpctest.DefaultVLLMResponse()}, nil
+		},
+	})
 	eppText := eppConfigText(writeEndpoints(t, worker.Addr()), "  - type: vllminference-parser\n") +
 		"requestHandler:\n  parsers:\n    - pluginRef: vllminference-parser\n"
 	cfg, err := loadConfig(writeConfig(t, `
@@ -230,15 +239,24 @@ epp:
 	url, stop := startRouter(t, cfg)
 
 	conn := grpctest.Dial(t, strings.TrimPrefix(url, "http://"))
-	_, err = vllmpb.NewInferenceClient(conn).Generate(t.Context(), &vllmpb.GenerateRequest{
-		RequestId: "r1",
-		Model:     "m",
-		Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
-	})
-	require.NoError(t, err)
+	client := vllmpb.NewInferenceClient(conn)
+	request := func(id string) error {
+		_, err := client.Generate(t.Context(), &vllmpb.GenerateRequest{
+			RequestId: id,
+			Model:     "m",
+			Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+		})
+		return err
+	}
+	require.NoError(t, request("r1"))
 	call, ok := worker.LastCall()
 	require.True(t, ok)
 	assert.Equal(t, vllmpb.Inference_Generate_FullMethodName, call.Path)
+
+	// A trailers-only status keeps its code. Losing it fails some calls, not all.
+	for range 20 {
+		require.Equal(t, codes.Unavailable, status.Code(request("unavailable")))
+	}
 
 	_ = conn.Close()
 	require.NoError(t, stop())
