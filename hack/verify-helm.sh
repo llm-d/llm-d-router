@@ -881,6 +881,22 @@ expect_reject llm-d-router-standalone 'the built-in payload-agnostic.yaml has no
 expect_reject llm-d-router-standalone 'router.proxy.extraRoutes must not route to original_destination_cluster' "${coordinator_args[@]}" \
   --set 'router.proxy.extraRoutes[0].match.prefix=/extra' \
   --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster'
+# The graceful drain waits for the requests of the two listeners, and keeps waiting while a count is missing.
+output=$(render_coordinator --set router.coordinator.gatewayPort=9500 --set router.proxy.gracefulDrain.enabled=true \
+  --set router.proxy.image=docker.io/envoyproxy/envoy:v1.40.2) || exit 1
+drain_count=$(grep -F 'active=$(' <<<"${output}")
+for counts in "0 0 0" "1 0 1" "0 2 2" "1 2 3" "0 - "; do
+  IFS=' ' read -r client_count gateway_count expected <<<"${counts}"
+  stats="http.http-8081.downstream_rq_active: ${client_count}
+http.http-9500.downstream_rq_active: ${gateway_count}
+http.admin.downstream_rq_active: 1"
+  active=unset
+  eval "${drain_count}"
+  if [ "${active}" != "${expected}" ]; then
+    echo "graceful drain with client and gateway requests '${client_count} ${gateway_count}': expected '${expected}', got '${active}'"
+    exit 1
+  fi
+done
 # The gateway chart has no proxy for the coordinator's calls.
 expect_reject llm-d-router-gateway 'router.coordinator.enabled is supported only in the llm-d-router-standalone chart' \
   ${coordinator_base_flags}
