@@ -984,13 +984,14 @@ func TestValuesQueuedWhileAStreamOpensStayDue(t *testing.T) {
 
 func TestLinkQueueHoldsAtMostMaxQueuedBytes(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	link := &peerLink{queue: make(chan []byte, sendQueueLimit)}
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
 	a.syncer.linkList.Store(&[]*peerLink{link})
 	for range maxQueuedBytes/maxMessageBytes + 2 {
 		a.syncer.enqueue(make([]byte, maxMessageBytes))
 	}
-	assert.Len(t, link.queue, maxQueuedBytes/maxMessageBytes)
-	assert.Equal(t, int64(maxQueuedBytes), link.queuedBytes.Load())
+	assert.Len(t, q.ch, maxQueuedBytes/maxMessageBytes)
+	assert.Equal(t, int64(maxQueuedBytes), q.bytes.Load())
 }
 
 func TestReconcileAfterCloseOpensNoLinks(t *testing.T) {

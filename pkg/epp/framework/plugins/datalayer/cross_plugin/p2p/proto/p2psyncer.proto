@@ -1,0 +1,72 @@
+// Copyright 2026 The llm-d Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package llmd.epp.p2psyncer.v2;
+
+option go_package = "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb";
+
+// PeerSync carries cross-replica endpoint state from a publishing replica to
+// one peer and carries capability negotiation and future repair traffic in the
+// reverse direction.
+service PeerSync {
+  rpc Sync(stream SyncRequest) returns (stream SyncResponse);
+}
+
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  CAPABILITY_SNAPSHOTS = 1;
+}
+
+message SyncRequest {
+  oneof body {
+    Hello hello = 1;
+    SnapshotBatch snapshot = 2;
+    Heartbeat heartbeat = 3;
+  }
+}
+
+message SyncResponse {
+  oneof body {
+    HelloAck hello_ack = 1;
+  }
+}
+
+message Hello {
+  string replica_id = 1;
+  string pod_name = 2;
+  uint32 max_frame_bytes = 3;
+  repeated Capability capabilities = 4;
+}
+
+message HelloAck {
+  string replica_id = 1;
+  string pod_name = 2;
+  uint32 max_frame_bytes = 3;
+  repeated Capability capabilities = 4;
+}
+
+message EndpointValue {
+  string endpoint_id = 1;
+  bytes payload = 2;
+}
+
+message SnapshotBatch {
+  string state_key = 1;
+  repeated EndpointValue values = 2;
+  repeated string deleted = 3;
+}
+
+message Heartbeat {}
