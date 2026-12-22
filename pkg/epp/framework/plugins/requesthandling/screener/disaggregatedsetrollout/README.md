@@ -774,6 +774,9 @@ With one, replicas share it as follows:
    assignment the request rejected.
    So with a healthy store, and as long as a revision that lost coverage does
    not come back, replicas that see the same coverage serve one revision.
+   That needs a `coordinationTTL` longer than the tables take to be exchanged,
+   about a second: once the coordination entry has expired, only the table
+   carries an assignment to another replica.
    After a failed call, or when a revision is covered again within
    milliseconds of its loss, they can serve different ones until the next
    exchange of tables, and the session then moves once on one of them.
