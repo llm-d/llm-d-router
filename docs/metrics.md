@@ -603,6 +603,32 @@ histogram_quantile(0.99, sum by (le) (rate(llm_d_epp_cross_replica_publish_cycle
 These metrics cover the publish side only. How old the peer values a replica reads are depends
 on the syncer and is not reported.
 
+#### P2P syncer v2 sequenced lag and repair
+
+The Alpha metrics below cover windows exchanged over links that negotiate
+sequenced v2 updates. Only locally registered keys appear in `state_key`.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_p2p_syncer_sequenced_lagging_windows` | Gauge | `state_key` | Receive windows awaiting generations advertised by a publisher. |
+| `llm_d_epp_p2p_syncer_sequenced_max_generation_lag` | Gauge | `state_key` | Largest gap between the advertised tip and the applied cursor. |
+| `llm_d_epp_p2p_syncer_sequenced_repair_duration_seconds` | Histogram | `state_key` | Time from the first request until the cursor catches up. Expired or rejected windows contribute no sample. |
+| `llm_d_epp_p2p_syncer_sequenced_repairs_requested_total` | Counter | `state_key`, `kind` | Requested ranges by `initial` or `retry`. |
+| `llm_d_epp_p2p_syncer_sequenced_repair_requests_handled_total` | Counter | `outcome` | Incoming ranges accepted for repair, suppressed as duplicates, or ignored when invalid or unsupported. |
+| `llm_d_epp_p2p_syncer_sequenced_repair_pages_sent_total` | Counter | none | Repair frames sent successfully. |
+| `llm_d_epp_p2p_syncer_sequenced_active_repairs` | Gauge | `state_key` | Pending repair ranges across outbound streams. |
+| `llm_d_epp_p2p_syncer_sequenced_max_peer_active_repairs` | Gauge | none | Most pending ranges on one outbound stream. |
+
+Compare the largest generation gap per key with the 99th percentile of completed repair times.
+
+```promql
+max by (state_key) (llm_d_epp_p2p_syncer_sequenced_max_generation_lag)
+```
+
+```promql
+histogram_quantile(0.99, sum by (state_key, le) (rate(llm_d_epp_p2p_syncer_sequenced_repair_duration_seconds_bucket[5m])))
+```
+
 ### Endpoint health
 
 These metrics belong to `endpoint-health-filter`. They are registered when the filter is configured

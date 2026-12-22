@@ -20,9 +20,13 @@ package p2p
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/gob"
 	"fmt"
 	"math/rand/v2"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -30,6 +34,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -42,10 +47,14 @@ import (
 )
 
 func TestReplicationWorkload(t *testing.T) {
-	for _, version := range []string{protocolVersionV1, protocolVersionV2} {
+	for _, version := range workloadModes {
 		t.Run(version, func(t *testing.T) {
-			w := newWorkload(t, version, 1, 2, 10, 8500)
-			w.publish(t, &workloadStats{})
+			replicas, cold := workloadMesh(t, version, 3, 10, 8500, false)
+			w := replicas[0]
+			if w.sequenced {
+				require.Positive(t, cold.repairReq)
+				require.Equal(t, int64(60*8500*8), cold.hashBytes)
+			}
 			var first fwkdl.SequencedValue = w.windows[w.ids[0]].value
 			require.Equal(t, uint64(5), first.SequenceTip())
 			require.Equal(t, 500*8, first.ElementSize(4))
@@ -64,7 +73,14 @@ func TestReplicationWorkload(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, next, got)
 			// Six changed endpoints on ticks 1-4, then all ten on tick 5.
-			require.Equal(t, int64(16*8500*8*2), stats.hashBytes)
+			if w.sequenced {
+				require.Equal(t, int64(8*16000*2), stats.hashBytes)
+				require.Positive(t, stats.marker)
+				require.Equal(t, stats.delivered, stats.marker+stats.delta+stats.repairFwd+stats.control)
+				require.Less(t, (stats.delivered+stats.repairReq)*5, int64(5_000_000))
+			} else {
+				require.Equal(t, int64(16*8500*8*2), stats.hashBytes)
+			}
 			require.Positive(t, stats.control)
 			require.Greater(t, stats.offered, stats.hashBytes+stats.control)
 			require.Equal(t, stats.offered, stats.delivered)
@@ -80,28 +96,46 @@ func TestReplicationWorkload(t *testing.T) {
 			w.step(false)
 			w.publish(t, &stats)
 			require.Equal(t, 8, w.prompts)
-			require.Equal(t, int64(10*8500*8*2), stats.hashBytes)
+			if w.sequenced {
+				require.Zero(t, stats.hashBytes)
+				require.Positive(t, stats.marker)
+			} else {
+				require.Equal(t, int64(10*8500*8*2), stats.hashBytes)
+			}
 			require.Equal(t, stats.offered, stats.delivered)
 			for _, link := range w.links {
 				require.Zero(t, link.queue.bytes.Load())
+				require.Empty(t, link.queue.ch)
+				if w.sequenced {
+					require.Empty(t, link.peer.repairs.Load().queue)
+				}
+				for id, window := range w.windows {
+					rv := link.dst.received[workloadKey][id][w.sender.replicaID]
+					require.NotNil(t, rv)
+					got := rv.value.(*attrprefix.PrefixHashSet)
+					require.Equal(t, window.value.Base, got.Base)
+					require.Equal(t, window.value.Prompts, got.Prompts)
+				}
 			}
 		})
 	}
 }
 
 func TestWorkloadSinkBounds(t *testing.T) {
-	for _, version := range []string{protocolVersionV1, protocolVersionV2} {
+	for _, version := range workloadModes {
 		t.Run(version, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				w := newWorkload(t, version, 1, 2, 1, 8500)
+				replicas, _ := workloadMesh(t, version, 3, 1, 8500, false)
+				w := replicas[0]
 				var warm workloadStats
+				w.tick = 5
 				w.publish(t, &warm)
 				time.Sleep(2 * defaultRefreshInterval)
 				start := time.Now()
 				// Hold one queue's entire byte allowance across a counter-only tick.
 				q := w.links[0].queue
 				limit := int64(maxQueuedBytes)
-				if version == protocolVersionV2 {
+				if version != protocolVersionV1 {
 					limit = maxV2QueuedBytes
 				}
 				q.bytes.Store(limit)
@@ -124,7 +158,7 @@ func TestWorkloadSinkBounds(t *testing.T) {
 				for _, link := range w.links {
 					link.queue.bytes.Store(limit)
 				}
-				w.tick = 5
+				w.tick = 10
 				var lost workloadStats
 				w.publish(t, &lost)
 				require.Zero(t, time.Since(start))
@@ -139,10 +173,14 @@ func TestWorkloadSinkBounds(t *testing.T) {
 }
 
 const (
-	publishPeriod                  = 20 * time.Millisecond
-	hashesPerPrompt                = 2000
-	workloadKey     fwkdl.StateKey = "approx-prefix:benchmark"
+	workloadSnapshot                 = "v2-snapshot"
+	workloadSequenced                = "v2-sequenced"
+	publishPeriod                    = 20 * time.Millisecond
+	hashesPerPrompt                  = 2000
+	workloadKey       fwkdl.StateKey = "approx-prefix:benchmark"
 )
+
+var workloadModes = []string{protocolVersionV1, workloadSnapshot, workloadSequenced}
 
 type workloadWindow struct {
 	value  *attrprefix.PrefixHashSet
@@ -156,6 +194,9 @@ type workloadFrame struct {
 }
 
 type workloadLink struct {
+	peer    *peerLink
+	dst     *P2PSyncer
+	stream  uint64
 	queue   *linkQueue
 	drained chan struct{}
 	frames  []workloadFrame
@@ -174,6 +215,8 @@ func (l *workloadLink) drain() {
 }
 
 type workload struct {
+	sequenced               bool
+	start                   time.Time
 	shed                    atomic.Int64
 	frameBytes, entryBytes  int
 	sender                  *P2PSyncer
@@ -185,6 +228,8 @@ type workload struct {
 }
 
 type workloadStats struct {
+	marker, delta, repairFwd, repairReq    int64
+	frames, repairFrames, reqFrames        int
 	offered, delivered, control, hashBytes int64
 	counters, dropped                      int
 	latency                                time.Duration
@@ -196,30 +241,39 @@ func newWorkload(t testing.TB, version string, replica, peers, endpoints, capaci
 		windows: make(map[string]*workloadWindow, endpoints),
 	}
 	// Only the queue-full path logs errors on these unstarted senders.
-	ctx := log.IntoContext(t.Context(), funcr.New(func(_, _ string) { w.shed.Add(1) }, funcr.Options{}))
+	ctx := log.IntoContext(t.Context(), funcr.New(func(_, msg string) {
+		if strings.Contains(msg, "send queue full") {
+			w.shed.Add(1)
+		}
+	}, funcr.Options{}))
 	name := fmt.Sprintf("router-%d", replica)
 	s := newP2PSyncer(ctx, "p2p", name, "", "", time.Second, defaultRefreshInterval)
 	w.sender = s
 	s.queueFullLog.Every = 1
-	s.protocolVersion = version
+	w.sequenced = version == workloadSequenced
+	w.start = time.Now()
 	t.Cleanup(s.close)
 	protocol := linkProtocolV1
-	if version == protocolVersionV2 {
+	if version != protocolVersionV1 {
+		s.protocolVersion = protocolVersionV2
 		protocol = linkProtocolV2
 	}
 	var drainers sync.WaitGroup
 	links := make([]*peerLink, peers)
 	for i := range links {
 		links[i] = &peerLink{}
-		if version == protocolVersionV2 {
-			// Use v2CapSnapshot to exercise the snapshot-only v2 path.
+		if version == workloadSnapshot {
 			links[i].v2Cap.Store(v2CapSnapshot)
 		}
-		link := &workloadLink{queue: links[i].setProtocol(protocol), drained: make(chan struct{}, 1)}
+		link := &workloadLink{peer: links[i], queue: links[i].setProtocol(protocol), drained: make(chan struct{}, 1)}
 		w.links = append(w.links, link)
-		drainers.Go(link.drain)
+		if !w.sequenced {
+			drainers.Go(link.drain)
+		}
 	}
-	s.linkList.Store(&links)
+	if !w.sequenced {
+		s.linkList.Store(&links)
+	}
 	t.Cleanup(func() {
 		for _, link := range w.links {
 			close(link.queue.ch)
@@ -277,18 +331,23 @@ func (w *workload) publish(t testing.TB, stats *workloadStats) {
 	s := w.sender
 	ctx := t.Context()
 	counter := fwkdl.CrossReplicaSpec{
-		StateKey: testStateKey,
-		Read:     func(string) fwkdl.Cloneable { return &attrconcurrency.InFlightLoad{Requests: int64(w.tick)} },
+		Aggregate: workloadAggregate,
+		StateKey:  testStateKey,
+		Read:      func(string) fwkdl.Cloneable { return &attrconcurrency.InFlightLoad{Requests: int64(w.tick)} },
 	}
 	prefix := fwkdl.CrossReplicaSpec{
-		StateKey: workloadKey,
-		Read:     func(id string) fwkdl.Cloneable { return w.windows[id].value },
+		Aggregate: workloadAggregate,
+		StateKey:  workloadKey,
+		Read:      func(id string) fwkdl.Cloneable { return w.windows[id].value },
 	}
 
 	s.sendMu.Lock()
 	stamp := time.Now()
 	if time.Duration(w.tick)*publishPeriod%s.refreshInterval == 0 {
 		stamp = time.Time{}
+	}
+	for _, prev := range s.seqSent[workloadKey] {
+		prev.sentAt = stamp
 	}
 	for _, prev := range s.sent[workloadKey] {
 		prev.sentAt = stamp
@@ -308,6 +367,12 @@ func (w *workload) publish(t testing.TB, stats *workloadStats) {
 		t.Fatalf("SetBatch failures: prefix %v, counter %v", prefixFailures, failures)
 	}
 
+	if w.sequenced {
+		if w.tick > 0 {
+			w.collectSequence(t, stats, started)
+		}
+		return
+	}
 	// A FIFO boundary after both publishers finish also completes ticks where
 	// a queue shed the counter. No further frames can arrive until the next tick.
 	for _, link := range w.links {
@@ -347,6 +412,18 @@ func (w *workload) collect(t testing.TB, stats *workloadStats, started time.Time
 		found := false
 		for _, frame := range link.frames {
 			copies++
+			if link.dst != nil {
+				if w.sender.protocolVersion == protocolVersionV1 {
+					var env envelope
+					require.NoError(t, gob.NewDecoder(bytes.NewReader(frame.data)).Decode(&env))
+					link.dst.apply(fwkdl.StateKey(env.Key), env, frame.at)
+				} else {
+					var req v2pb.SyncRequest
+					require.NoError(t, proto.Unmarshal(frame.data, &req))
+					snap := req.GetSnapshot()
+					link.dst.applySnapshotV2(fwkdl.StateKey(snap.GetStateKey()), w.sender.replicaID, w.sender.podName, snap.GetValues(), nil, 0, frame.at)
+				}
+			}
 			delivered += len(frame.data)
 			if bytes.Equal(frame.data, counter) {
 				found = true
@@ -437,18 +514,14 @@ func workloadCPU(b *testing.B) time.Duration {
 
 // BenchmarkReplicationWorkload runs five 20 ms ticks per operation. Use
 // -benchtime=5x for 500 ms of logical time. Rates exclude warm-up and gRPC.
-// Counter latency covers SetBatch through the last dequeue for complete
-// fan-outs. Dropped counters count individual links that missed the probe.
+// Counter latency ends at the last dequeue for snapshot baselines and
+// the last receiver apply for sequenced links. Dropped counters count individual links that missed the probe.
 func BenchmarkReplicationWorkload(b *testing.B) {
-	for _, version := range []string{protocolVersionV1, protocolVersionV2} {
+	for _, version := range workloadModes {
 		for _, millions := range []int{2, 4} {
 			for _, mode := range []string{"idle", "active"} {
 				b.Run(fmt.Sprintf("%s/%dM/%s", version, millions, mode), func(b *testing.B) {
-					replicas := make([]*workload, 8)
-					for i := range replicas {
-						replicas[i] = newWorkload(b, version, i, len(replicas)-1, 100, millions*1_000_000/64)
-						replicas[i].publish(b, &workloadStats{})
-					}
+					replicas, cold := workloadMesh(b, version, 8, 100, millions*1_000_000/64, true)
 					runtime.GC()
 					var stats workloadStats
 					var peak uint64
@@ -470,6 +543,20 @@ func BenchmarkReplicationWorkload(b *testing.B) {
 					rate := func(bytes int64) float64 { return float64(bytes) / float64(links) / seconds }
 					b.ReportMetric(float64(workloadCPU(b)-start)/float64(b.N), "cpu-ns/op")
 					b.ReportMetric(float64(peak), "peak-heap-B")
+					if version == workloadSequenced {
+						b.ReportMetric(float64(cold.delivered)/float64(links), "cold-fwd-B/link")
+						b.ReportMetric(float64(cold.repairReq)/float64(links), "cold-rev-B/link")
+						b.ReportMetric(float64(cold.repairFrames)/float64(links), "cold-repair-frames/link")
+						b.ReportMetric(rate(stats.marker), "marker-B/s/link")
+						b.ReportMetric(rate(stats.delta), "live-B/s/link")
+						b.ReportMetric(rate(stats.repairFwd), "repair-fwd-B/s/link")
+						b.ReportMetric(rate(stats.repairReq), "repair-req-B/s/link")
+						b.ReportMetric(rate(int64(stats.frames)), "fwd-frames/s/link")
+						b.ReportMetric(rate(int64(stats.reqFrames)), "rev-frames/s/link")
+						if stats.hashBytes != int64(replicas[0].prompts*hashesPerPrompt*8*links) || stats.dropped != 0 || rate(stats.delivered+stats.repairReq) >= 5_000_000 {
+							b.Fatalf("unexpected steady traffic: %+v", stats)
+						}
+					}
 					b.ReportMetric(rate(stats.offered), "offered-B/s/link")
 					b.ReportMetric(rate(stats.delivered), "delivered-B/s/link")
 					b.ReportMetric(float64(replicas[0].prompts)*hashesPerPrompt*8/seconds, "delta-B/s/link")
@@ -483,4 +570,284 @@ func BenchmarkReplicationWorkload(b *testing.B) {
 			}
 		}
 	}
+}
+
+// Keep aggregation independent of the prefix union cost.
+func workloadAggregate(values []any) any { return values[0] }
+
+// Only one benchmark replica retains decoded hashes. The other receivers
+// still read every byte and charge the same encoded sizes to receive limits.
+type digestSeqWindow struct {
+	base    uint64
+	sizes   []int
+	digests []uint64
+}
+
+func (d *digestSeqWindow) Clone() fwkdl.Cloneable              { return d }
+func (d *digestSeqWindow) SequenceBase() uint64                { return d.base }
+func (d *digestSeqWindow) SequenceTip() uint64                 { return d.base + uint64(len(d.sizes)) }
+func (d *digestSeqWindow) ElementSize(gen uint64) int          { return d.sizes[gen-d.base] }
+func (d *digestSeqWindow) AppendElement([]byte, uint64) []byte { panic("receive only") }
+func (d *digestSeqWindow) NewSequence(base uint64, elems [][]byte) (fwkdl.SequencedValue, error) {
+	return (&digestSeqWindow{}).Advance(base, elems)
+}
+func (d *digestSeqWindow) Advance(base uint64, elems [][]byte) (fwkdl.SequencedValue, error) {
+	base = max(base, d.base)
+	i := min(base, d.SequenceTip()) - d.base
+	next := &digestSeqWindow{base: base, sizes: slices.Clone(d.sizes[i:]), digests: slices.Clone(d.digests[i:])}
+	for _, elem := range elems {
+		if len(elem) == 9 && elem[0] == 0 {
+			gen := binary.LittleEndian.Uint64(elem[1:])
+			if gen >= base && gen < next.SequenceTip() && next.ElementSize(gen) != 9 {
+				next.sizes[gen-base] = 0
+				next.digests[gen-base] = xxhash.Sum64(nil)
+			}
+		} else if len(elem) > fwkdl.MaxSequencedElementBytes || len(elem)%8 != 0 {
+			return nil, fmt.Errorf("invalid element length %d", len(elem))
+		}
+		next.sizes = append(next.sizes, len(elem))
+		next.digests = append(next.digests, xxhash.Sum64(elem))
+	}
+	return next, nil
+}
+
+func workloadMesh(t testing.TB, version string, n, endpoints, capacity int, bench bool) ([]*workload, workloadStats) {
+	replicas := make([]*workload, n)
+	var cold workloadStats
+	for i := range replicas {
+		w := newWorkload(t, version, i, n-1, endpoints, capacity)
+		replicas[i] = w
+		if bench && w.sequenced && i > 0 {
+			w.sender.registerSpec(fwkdl.CrossReplicaSpec{StateKey: workloadKey, Aggregate: workloadAggregate}, &digestSeqWindow{})
+		}
+		w.publish(t, &cold)
+	}
+	for i, w := range replicas {
+		for j, l := range w.links {
+			dst := replicas[(i+j+1)%n].sender
+			if w.sequenced || !bench {
+				l.dst = dst
+			}
+		}
+		if w.sequenced {
+			w.join(t, &cold)
+		}
+	}
+	return replicas, cold
+}
+
+func (w *workload) join(t testing.TB, stats *workloadStats) {
+	s := w.sender
+	caps := []v2pb.Capability{v2pb.Capability_CAPABILITY_SNAPSHOTS, v2pb.Capability_CAPABILITY_SEQUENCED}
+	hello := &v2pb.Hello{ReplicaId: s.replicaID, PodName: s.podName, Capabilities: caps, MaxFrameBytes: maxV2MessageBytes}
+	links := make([]*peerLink, len(w.links))
+	for i, l := range w.links {
+		l.stream = l.dst.beginInboundStream()
+		require.NoError(t, l.dst.activateStreamPeer(hello.GetReplicaId(), hello.GetPodName(), l.stream, w.start))
+		ack := &v2pb.HelloAck{Capabilities: caps, MaxFrameBytes: maxV2MessageBytes}
+		limit := min(clampV2ClientFrameBytes(hello.GetMaxFrameBytes()), int(ack.GetMaxFrameBytes()))
+		for _, c := range [][]v2pb.Capability{hello.GetCapabilities(), ack.GetCapabilities()} {
+			require.True(t, hasV2Capability(c, v2pb.Capability_CAPABILITY_SEQUENCED))
+		}
+		require.GreaterOrEqual(t, limit, maxV2MessageBytes)
+		links[i] = l.peer
+		l.peer.v2MaxFrame.Store(int64(limit))
+		l.peer.repairs.Store(newRepairTracker())
+		l.peer.v2Cap.Store(v2CapSequenced)
+	}
+	s.linkList.Store(&links)
+	for _, l := range w.links {
+		s.enqueueSequenceMarkersTo(l.peer, l.queue, int(l.peer.v2MaxFrame.Load()))
+	}
+	w.collectSequence(t, stats, time.Time{})
+	for _, l := range w.links {
+		for id, window := range w.windows {
+			rv := l.dst.received[workloadKey][id][s.replicaID]
+			if rv == nil || rv.value.(fwkdl.SequencedValue).SequenceTip() != window.value.SequenceTip() {
+				t.Fatalf("incomplete join for %s", id)
+			}
+		}
+	}
+}
+
+func (w *workload) deliver(t testing.TB, l *workloadLink, frame []byte, repair bool, now time.Time, stats *workloadStats) time.Time {
+	s := w.sender
+	var req v2pb.SyncRequest
+	if err := proto.Unmarshal(frame, &req); err != nil {
+		t.Fatal(err)
+	}
+	size := int64(len(frame))
+	stats.frames++
+	stats.delivered += size
+	if snap := req.GetSnapshot(); snap != nil {
+		if !l.dst.applySnapshotV2(fwkdl.StateKey(snap.GetStateKey()), s.replicaID, s.podName, snap.GetValues(), snap.GetDeleted(), l.stream, now) {
+			t.Fatal("inactive snapshot stream")
+		}
+		stats.control += size
+		return time.Now()
+	}
+	seq := req.GetSequence()
+	var payload, marker int64
+	for _, page := range seq.GetPages() {
+		if len(page.GetElements()) == 0 {
+			marker += int64(v2SequencePageEntrySize(proto.Size(page)))
+		}
+		for _, elem := range page.GetElements() {
+			payload += int64(len(elem))
+		}
+	}
+	stats.hashBytes += payload
+	switch {
+	case repair:
+		stats.repairFwd += size
+		stats.repairFrames++
+	case payload == 0:
+		stats.marker += size
+	default:
+		stats.marker += marker
+		stats.delta += size - marker
+	}
+	active, ranges := l.dst.applySequenceBatchV2(fwkdl.StateKey(seq.GetStateKey()), s.replicaID, s.podName, seq.GetPages(), l.stream, now)
+	if !active {
+		t.Fatal("inactive sequence stream")
+	}
+	if len(ranges) > 0 {
+		stream := &retainingRepairStream{}
+		if err := sendRepairRequestsV2(stream, seq.GetStateKey(), ranges, int(l.peer.v2MaxFrame.Load())); err != nil {
+			t.Fatal(err)
+		}
+		for _, resp := range stream.msgs {
+			stats.repairReq += int64(proto.Size(resp))
+			stats.reqFrames++
+			l.peer.repairs.Load().addBatch(s, resp.GetRepair(), now)
+		}
+	}
+	return time.Time{}
+}
+
+func (w *workload) collectSequence(t testing.TB, stats *workloadStats, started time.Time) {
+	now := w.start.Add(time.Duration(w.tick) * publishPeriod)
+	before := stats.delivered
+	missing := 0
+	var last time.Time
+	for _, l := range w.links {
+		found := false
+		for len(l.queue.ch) > 0 {
+			frame := <-l.queue.ch
+			l.queue.bytes.Add(-int64(len(frame.data)))
+			if at := w.deliver(t, l, frame.data, false, now, stats); !at.IsZero() {
+				found = true
+				last = at
+			}
+		}
+		rt := l.peer.repairs.Load()
+		var slab []byte
+		for len(rt.queue) > 0 {
+			frame, next, _, ok := rt.nextFrame(w.sender, int(l.peer.v2MaxFrame.Load()), slab, now)
+			if !ok {
+				t.Fatal("missing repair page")
+			}
+			slab = next
+			w.deliver(t, l, frame, true, now, stats)
+		}
+		if !found && !started.IsZero() {
+			missing++
+		}
+	}
+	stats.offered += stats.delivered - before
+	if started.IsZero() {
+		return
+	}
+	if missing == 0 {
+		stats.counters++
+		stats.latency += last.Sub(started)
+	} else {
+		stats.dropped += missing
+		probe, err := w.counterFrame()
+		require.NoError(t, err)
+		stats.offered += int64(missing * len(probe))
+	}
+	if shed := int(w.shed.Swap(0)) - missing; shed > 0 {
+		// The queue-bound test rejects one refresh marker per saturated link.
+		id := w.ids[0]
+		win := w.sender.seqSent[workloadKey][id]
+		frame, err := marshalSequenceBatch(string(workloadKey), []*v2pb.SequencePage{{EndpointId: id, Epoch: win.epoch, Base: win.base, Start: win.tip}})
+		require.NoError(t, err)
+		stats.offered += int64(shed * len(frame))
+	}
+}
+
+func BenchmarkReplicationRecovery(b *testing.B) {
+	for _, millions := range []int{2, 4} {
+		b.Run(fmt.Sprintf("%dM", millions), func(b *testing.B) {
+			w := newWorkload(b, workloadSequenced, 0, 1, 100, millions*1_000_000/64)
+			dst := newWorkload(b, workloadSequenced, 1, 0, 100, millions*1_000_000/64)
+			l := w.links[0]
+			l.dst = dst.sender
+			w.publish(b, &workloadStats{})
+			dst.publish(b, &workloadStats{})
+			var stats workloadStats
+			var peak uint64
+			b.ReportAllocs()
+			start := workloadCPU(b)
+			for b.Loop() {
+				w.join(b, &stats)
+				l.dst.endInboundStream(w.sender.replicaID, l.stream)
+				l.dst.expire(w.start.Add(2 * l.dst.stateTTL))
+				var mem runtime.MemStats
+				runtime.ReadMemStats(&mem)
+				peak = max(peak, mem.HeapAlloc)
+			}
+			b.ReportMetric(float64(workloadCPU(b)-start)/float64(b.N), "cpu-ns/op")
+			b.ReportMetric(float64(peak), "peak-heap-B")
+			b.ReportMetric(float64(stats.delivered)/float64(b.N), "recovery-fwd-B/op")
+			b.ReportMetric(float64(stats.repairReq)/float64(b.N), "recovery-rev-B/op")
+			b.ReportMetric(float64(stats.frames+stats.reqFrames)/float64(b.N), "recovery-frames/op")
+		})
+	}
+}
+
+func TestReplicationWorkloadNegotiatedGRPC(t *testing.T) {
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	b := newV2Replica(t, "b", "127.0.0.1:0")
+	ids := []string{"one", "two", "three", "four"}
+	h := newPrefixHarness()
+	for _, id := range ids {
+		setHarnessPrefix(h, id, makePrefixSet(0, []uint64{1}))
+	}
+	registerPrefixEndpoints(t, a.syncer, h, ids...)
+	registerPrefixEndpoints(t, b.syncer, newPrefixHarness(), ids...)
+	b.publish(t)
+	mesh(a, b)
+	waitLinkCap(t, a, "b", v2CapSequenced)
+	waitLinkCap(t, b, "a", v2CapSequenced)
+	for _, id := range ids {
+		require.Eventually(t, func() bool {
+			got, _, _, _ := storedPrefix(b.syncer, id, a.syncer.replicaID)
+			return got != nil && slices.EqualFunc(got.Prompts, h.local[id].Prompts, slices.Equal[[]uint64])
+		}, eventually, tick)
+	}
+	setHarnessPrefix(h, ids[0], makePrefixSet(0, []uint64{1}, []uint64{2}))
+	a.loads.set(testEndpointID, 7)
+	var wg sync.WaitGroup
+	var failures map[string]error
+	wg.Go(func() { failures = a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{testEndpointID}, 0) })
+	registerPrefixEndpoints(t, a.syncer, h, ids...)
+	wg.Wait()
+	require.Empty(t, failures)
+	require.Eventually(t, func() bool {
+		got, _, _, _ := storedPrefix(b.syncer, ids[0], a.syncer.replicaID)
+		return got != nil && got.SequenceTip() == 2 && b.requests(testEndpointID) == 7
+	}, eventually, tick)
+	got, _, before, _ := storedPrefix(b.syncer, ids[0], a.syncer.replicaID)
+	a.syncer.sendMu.Lock()
+	for _, win := range a.syncer.seqSent[testPrefixStateKey] {
+		win.sentAt = time.Time{}
+	}
+	a.syncer.sendMu.Unlock()
+	registerPrefixEndpoints(t, a.syncer, h, ids...)
+	require.Eventually(t, func() bool {
+		next, _, at, _ := storedPrefix(b.syncer, ids[0], a.syncer.replicaID)
+		return at.After(before) && next == got
+	}, eventually, tick)
 }
