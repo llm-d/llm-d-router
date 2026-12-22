@@ -147,9 +147,9 @@ dataLayer:
 `, endpointsPath, strings.Join(plugins, ""))
 }
 
-// indent prefixes every line of s with n spaces.
-func indent(s string, n int) string {
-	pad := strings.Repeat(" ", n)
+// indent prefixes every line of s with four spaces.
+func indent(s string) string {
+	const pad = "    "
 	return pad + strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\n"+pad)
 }
 
@@ -187,7 +187,7 @@ epp:
   pool_name: pool
   allow_experimental_plugins: true
   config_text: |
-`+indent(eppConfigText(endpoints, tc.plugins...), 4)+"\n"))
+`+indent(eppConfigText(endpoints, tc.plugins...))+"\n"))
 			require.NoError(t, err)
 			url, stop := startRouter(t, cfg)
 
@@ -218,8 +218,9 @@ epp:
 	}
 }
 
-// The router authenticates to the worker with the backend client certificate
-// and picks up a certificate rotated on disk without a restart.
+// The router verifies the worker against the backend CA, authenticates with
+// the backend client certificate, and picks up a certificate rotated on disk
+// without a restart.
 func TestRunRouter_BackendClientCert(t *testing.T) {
 	v1, err := clientCertV1()
 	require.NoError(t, err)
@@ -252,13 +253,14 @@ pipeline:
   steps: []
 backend:
   scheme: https
+  ca_cert_path: %q
   client_cert_path: %q
   client_key_path: %q
 epp:
   pool_name: pool
   allow_experimental_plugins: true
   config_text: |
-`, certPath, keyPath)+indent(eppConfigText(writeEndpoints(t, worker.Listener.Addr().String())), 4)+"\n"))
+`, writePEM(t, worker.Certificate().Raw), certPath, keyPath)+indent(eppConfigText(writeEndpoints(t, worker.Listener.Addr().String())))+"\n"))
 	require.NoError(t, err)
 	url, stop := startRouter(t, cfg)
 
@@ -322,7 +324,7 @@ pipeline:
 epp:
   pool_name: pool
   config_text: |
-`+indent(eppText, 4)+"\n"))
+`+indent(eppText)+"\n"))
 	require.NoError(t, err)
 	url, stop := startRouter(t, cfg)
 
@@ -397,7 +399,7 @@ epp:
   pool_name: pool
   allow_experimental_plugins: true
 `+tc.epp+`  config_text: |
-`+indent(eppConfigText(endpoints, tc.plugins...), 4)+"\n"))
+`+indent(eppConfigText(endpoints, tc.plugins...))+"\n"))
 			require.NoError(t, err)
 			lis, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)

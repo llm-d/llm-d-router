@@ -339,7 +339,8 @@ func (s routerServerConfig) validate(certDir string) error {
 // podTransport builds the transport that proxy.RoundTripper dials worker pods
 // with. The response header timeout is left to proxy.Config.HeaderTimeout,
 // which also covers admission and the flow-control queue wait. Proxy is nil
-// so pod traffic never goes through HTTP(S)_PROXY.
+// so pod traffic never goes through HTTP(S)_PROXY. The returned certificate
+// watcher is nil without a client certificate.
 func (b backendConfig) podTransport() (http.RoundTripper, *certwatcher.CertWatcher, error) {
 	t := &http.Transport{
 		DialContext: (&net.Dialer{

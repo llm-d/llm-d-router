@@ -135,10 +135,10 @@ type TLSOptions struct {
 	SkipVerify bool
 	// CACertPath is a PEM CA bundle used to verify the target instead of the
 	// system pool. Setting it enables verification even when SkipVerify is set.
-	// Must be an absolute path.
+	// NewHTTPDataSource requires an absolute path.
 	CACertPath string
 	// ClientCertPath and ClientKeyPath present a client certificate for mTLS.
-	// Both must be set together. Paths must be absolute.
+	// Both must be set together. NewHTTPDataSource requires absolute paths.
 	ClientCertPath string
 	ClientKeyPath  string
 	// MinVersion is the minimum TLS version. A value below TLS 1.2 uses TLS 1.2.
@@ -466,9 +466,10 @@ func parsePath(path string) (*url.URL, error) {
 }
 
 // TLSTransport sets the TLS client config of t from opts. With a client
-// certificate it returns, instead of t, a transport that replaces t when the
-// certificate rotates, and the watcher that serves the certificate. Rotations
-// on disk are read only while the watcher's Start runs.
+// certificate it returns, in place of t, a transport that sends requests
+// through a clone of t and re-clones it when the certificate rotates, so t must
+// be fully configured before the call. It also returns the watcher that serves
+// the certificate; rotations on disk are read only while its Start runs.
 func TLSTransport(t *http.Transport, opts TLSOptions) (http.RoundTripper, *certwatcher.CertWatcher, error) {
 	tlsCfg, cw, err := tlsClientConfig(opts)
 	if err != nil {
@@ -528,10 +529,8 @@ var (
 )
 
 // caCertPool loads a PEM CA bundle for TLS verification.
-// Callers must validate that path is an absolute filesystem path (NewHTTPDataSource
-// enforces this on TLSOptions.CACertPath).
 func caCertPool(path string) (*x509.CertPool, error) {
-	pem, err := os.ReadFile(path) //#nosec -- path is operator-configured and validated as absolute in NewHTTPDataSource
+	pem, err := os.ReadFile(path) //#nosec -- path is operator-configured
 	if err != nil {
 		return nil, fmt.Errorf("%w %s: %w", ErrReadCACert, path, err)
 	}
@@ -549,8 +548,8 @@ func caCertPool(path string) (*x509.CertPool, error) {
 func tlsClientConfig(opts TLSOptions) (*tls.Config, *certwatcher.CertWatcher, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: opts.SkipVerify && opts.CACertPath == ""} //#nosec -- see TLSOptions doc; operator-supplied flag with documented threat model
 	// MinVersion is a literal so gosec/CodeQL can resolve it statically.
-	if opts.MinVersion > tls.VersionTLS12 {
-		cfg.MinVersion = opts.MinVersion
+	if opts.MinVersion >= tls.VersionTLS13 {
+		cfg.MinVersion = tls.VersionTLS13
 	}
 	if opts.CACertPath != "" {
 		pool, err := caCertPool(opts.CACertPath)

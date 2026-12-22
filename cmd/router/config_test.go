@@ -289,9 +289,9 @@ func TestLoadConfig_Errors(t *testing.T) {
 			want: `backend.client_cert_path requires backend.scheme "https"`,
 		},
 		{
-			name: "backend_tls_min_version_below_tls12",
+			name: "tls_min_version_below_tls12",
 			body: "backend:\n  scheme: https\n  tls_min_version: VersionTLS11\n" + eppBlock,
-			want: "backend.tls_min_version",
+			want: `backend.tls_min_version: tls-min-version "VersionTLS11" is below the TLS 1.2 minimum`,
 		},
 		{
 			name: "tls_min_version_without_https",
