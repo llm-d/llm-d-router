@@ -18,6 +18,7 @@ package kvblock_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -110,6 +111,36 @@ func TestRedisClear_ConnectionFailureReturnsError(t *testing.T) {
 // identity-field eviction for a multi-canonical engine block.
 func TestRedisRetrievalSpanAddLookupEvict(t *testing.T) {
 	testRetrievalSpanAddLookupEvict(t, createRedisIndexForTesting(t))
+}
+
+// TestRedisMigratesLegacyRows drops pre-span index rows on connect so a shared
+// Redis cannot keep scoring multi-key blocks as span 1. A later reconnect
+// leaves rows written after the migration.
+func TestRedisMigratesLegacyRows(t *testing.T) {
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	t.Cleanup(server.Close)
+
+	legacy := PodEntry{PodIdentifier: "pod-legacy", DeviceTier: "cpu"}
+	field, err := json.Marshal(legacy)
+	require.NoError(t, err)
+	server.HSet("42", string(field), "")
+	_, err = server.ZAdd("engine:7", 0, "42")
+	require.NoError(t, err)
+
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	got, err := index.Lookup(t.Context(), []BlockHash{42}, nil)
+	require.NoError(t, err)
+	require.Empty(t, got[42])
+
+	fresh := PodEntry{PodIdentifier: "pod-fresh", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(t.Context(), nil, []BlockHash{42}, []PodEntry{fresh}))
+	index, err = NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	got, err = index.Lookup(t.Context(), []BlockHash{42}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []PodEntry{fresh}, got[42])
 }
 
 // TestRedisIndexEvictLookupFailure verifies that a lookup failure (e.g. lost

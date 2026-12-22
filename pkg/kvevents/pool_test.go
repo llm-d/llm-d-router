@@ -3993,3 +3993,34 @@ func TestCPUOffloadWithTokensStampsRetrievalSpan(t *testing.T) {
 		assert.Equal(t, 4, tiers["cpu"].RetrievalSpan, "cpu span on key %d", i)
 	}
 }
+
+// TestTokenlessInteriorEngineBlockDoesNotRecordCanonicalHit covers a many:1
+// tokenless update. The first 16-token engine block ends inside a 64-token
+// canonical block, so it must not record a full CPU hit.
+func TestTokenlessInteriorEngineBlockDoesNotRecordCanonicalHit(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+
+	tokens := makeTokens(64)
+	engineKeys := makeEngineKeys(4, 510)
+	pool.processEventBatch(ctx, &EventBatch{
+		Events: []GenericEvent{
+			&BlockStoredEvent{BlockHashes: engineKeys, BlockSize: 16, Tokens: tokens},
+		},
+	}, "pod-interior", "test-model")
+
+	pool.processEventBatch(ctx, &EventBatch{
+		Events: []GenericEvent{
+			&BlockStoredEvent{BlockHashes: engineKeys[:1], DeviceTier: "CPU"},
+		},
+	}, "pod-interior", "test-model")
+
+	canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	require.Len(t, canonicalKeys, 1)
+	looked, err := idx.Lookup(ctx, canonicalKeys, nil)
+	require.NoError(t, err)
+	for _, pe := range looked[canonicalKeys[0]] {
+		assert.NotEqual(t, "cpu", pe.DeviceTier, "interior CPU update must not record a canonical hit")
+	}
+}

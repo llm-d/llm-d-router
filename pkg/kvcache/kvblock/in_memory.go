@@ -407,6 +407,10 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	if len(requestKeys) == 0 || len(entries) == 0 {
 		return fmt.Errorf("no keys or entries provided for adding to index")
 	}
+	if unsupportedRetrievalGeometry(geometry) {
+		return fmt.Errorf("engine block size %d is not a multiple of canonical block size %d",
+			geometry[0].BlockSize, geometry[0].CanonicalBlockSize)
+	}
 
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Add")
 
@@ -436,7 +440,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 		m.setEngineMappings(engineKeys, requestKeys, geometry...)
 	}
 
-	spans := requestKeyRetrievalSpans(engineKeys, requestKeys)
+	units := requestKeyRetrievalUnits(engineKeys, requestKeys, geometry...)
 
 	// Store requestKey -> PodCache mappings for all request keys.
 	// keep holds eviction off the keys this call inserts, so the chain it
@@ -464,8 +468,8 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 		}
 
 		toAdd := records
-		if spans != nil {
-			toAdd = recordsWithRetrievalSpan(records, spans[requestKey])
+		if units != nil {
+			toAdd = recordsWithRetrievalUnit(records, units[requestKey])
 		}
 		delta, truncated, slots := podCache.addAll(toAdd, m.podCacheSize)
 		m.entries.Add(int64(delta))

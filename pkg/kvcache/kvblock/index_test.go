@@ -1188,13 +1188,14 @@ func testRetrievalSpanAddLookupEvict(t *testing.T, index Index) {
 
 	require.NoError(t, index.Add(ctx, []BlockHash{engineKey}, keys, []PodEntry{entry}))
 
-	for _, key := range keys {
+	for i, key := range keys {
 		got, err := index.Lookup(ctx, []BlockHash{key}, nil)
 		require.NoError(t, err)
 		require.Len(t, got[key], 1, "key %v", key)
 		assert.Equal(t, entry.PodIdentifier, got[key][0].PodIdentifier)
 		assert.Equal(t, entry.DeviceTier, got[key][0].DeviceTier)
 		assert.Equal(t, len(keys), got[key][0].RetrievalSpan, "key %v", key)
+		assert.Equal(t, i, got[key][0].RetrievalOffset, "key %v", key)
 	}
 
 	updated := PodEntry{PodIdentifier: entry.PodIdentifier, DeviceTier: entry.DeviceTier, RetrievalSpan: 8}
@@ -1210,4 +1211,16 @@ func testRetrievalSpanAddLookupEvict(t *testing.T, index Index) {
 		require.NoError(t, err)
 		assert.Empty(t, got[key], "key %v should be evicted", key)
 	}
+}
+
+// TestAddRejectsNonMultipleEngineBlock refuses a 24-token engine block against
+// a 16-token canonical block. Indexing that store as span 1 would credit a
+// request that matches only the first 16 tokens.
+func TestAddRejectsNonMultipleEngineBlock(t *testing.T) {
+	index, err := NewInMemoryIndex(DefaultInMemoryIndexConfig())
+	require.NoError(t, err)
+	err = index.Add(context.Background(), []BlockHash{1}, []BlockHash{2}, []PodEntry{
+		{PodIdentifier: "pod", DeviceTier: "gpu"},
+	}, EngineGeometry{BlockSize: 24, CanonicalBlockSize: 16})
+	require.Error(t, err)
 }

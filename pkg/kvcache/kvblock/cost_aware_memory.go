@@ -165,11 +165,11 @@ func (m *CostAwareMemoryIndex) MaxCost() int64 {
 }
 
 // CostPodCache wraps a sync.Map of PodEntry and provides cost calculation for memory usage estimation.
-// The map key is the pod identity with RetrievalSpan cleared. The map value is
-// that entry's RetrievalSpan, so Add and Delete stay O(1) when only the span
-// changes. Readers put the value back onto the entry.
+// The map key is the pod identity with retrieval geometry cleared. The map
+// value is that entry's span and offset, so Add and Delete stay O(1) when
+// only the geometry changes. Readers put the value back onto the entry.
 type CostPodCache struct {
-	cache sync.Map // map[PodEntry]int
+	cache sync.Map // map[PodEntry]retrievalAnno
 	// size tracks the number of entries in cache for O(1) Len().
 	size atomic.Int64
 	// key is the request-key string this cache is stored under. It is captured so
@@ -180,34 +180,44 @@ type CostPodCache struct {
 
 // Add inserts entry into the cache.
 //
-// RetrievalSpan is stored as the value, so a later add of the same pod with a
-// different span replaces that value in one Swap and does not change the size.
+// retrievalAnno is the scoring geometry stored beside a CostPodCache identity.
+type retrievalAnno struct {
+	span   int
+	offset int
+}
+
+// Retrieval geometry is stored as the value, so a later add of the same pod
+// with a different span or offset replaces that value in one Swap and does
+// not change the size.
 func (c *CostPodCache) Add(entry PodEntry) {
 	id := entry
 	id.RetrievalSpan = 0
-	if _, loaded := c.cache.Swap(id, entry.RetrievalSpan); !loaded {
+	id.RetrievalOffset = 0
+	if _, loaded := c.cache.Swap(id, retrievalAnno{span: entry.RetrievalSpan, offset: entry.RetrievalOffset}); !loaded {
 		c.size.Add(1)
 	}
 }
 
 // Delete removes the record with entry's identity. Evict passes entries
-// without RetrievalSpan; the key is stored the same way.
+// without retrieval geometry; the key is stored the same way.
 func (c *CostPodCache) Delete(entry PodEntry) {
 	id := entry
 	id.RetrievalSpan = 0
+	id.RetrievalOffset = 0
 	if _, loaded := c.cache.LoadAndDelete(id); loaded {
 		c.size.Add(-1)
 	}
 }
 
-// podFromCache rebuilds a PodEntry from a cache key and its span value.
+// podFromCache rebuilds a PodEntry from a cache key and its retrieval geometry.
 func podFromCache(key, value any) (PodEntry, bool) {
 	pod, ok := key.(PodEntry)
 	if !ok {
 		return PodEntry{}, false
 	}
-	if span, ok := value.(int); ok {
-		pod.RetrievalSpan = span
+	if anno, ok := value.(retrievalAnno); ok {
+		pod.RetrievalSpan = anno.span
+		pod.RetrievalOffset = anno.offset
 	}
 	return pod, true
 }
@@ -266,6 +276,10 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 	if len(requestKeys) == 0 || len(entries) == 0 {
 		return fmt.Errorf("no keys or entries provided for adding to index")
 	}
+	if unsupportedRetrievalGeometry(geometry) {
+		return fmt.Errorf("engine block size %d is not a multiple of canonical block size %d",
+			geometry[0].BlockSize, geometry[0].CanonicalBlockSize)
+	}
 
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.CostAwareMemoryIndex.Add")
 
@@ -281,7 +295,7 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 		}
 	}
 
-	spans := requestKeyRetrievalSpans(engineKeys, requestKeys)
+	units := requestKeyRetrievalUnits(engineKeys, requestKeys, geometry...)
 
 	// Store requestKey -> PodCache mappings for all request keys.
 	for _, requestKey := range requestKeys {
@@ -291,11 +305,11 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 			podCache = &CostPodCache{key: keyStr}
 		}
 
-		span := 1
-		if spans != nil {
-			span = spans[requestKey]
+		unit := retrievalUnit{span: 1}
+		if units != nil {
+			unit = units[requestKey]
 		}
-		for _, entry := range withRetrievalSpan(entries, span) {
+		for _, entry := range withRetrievalUnit(entries, unit) {
 			podCache.Add(entry)
 		}
 

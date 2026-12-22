@@ -66,9 +66,14 @@ func NewRedisIndex(config *RedisIndexConfig) (Index, error) {
 		return nil, fmt.Errorf("failed to connect to redis: %w", err)
 	}
 
-	return &RedisIndex{
-		RedisClient: redisClient,
-	}, nil
+	idx := &RedisIndex{RedisClient: redisClient}
+	// Legacy rows stored an empty hash value and decode as span 1. A shared
+	// index keeps those partial-hit credits until the rows are rewritten, so
+	// drop pre-span index data once and let pods reannounce.
+	if err := idx.migrateRetrievalSchema(context.Background()); err != nil {
+		return nil, err
+	}
+	return idx, nil
 }
 
 // RedisIndex implements the Index interface
@@ -226,6 +231,10 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 	if len(requestKeys) == 0 || len(entries) == 0 {
 		return fmt.Errorf("no keys or entries provided for adding to index")
 	}
+	if unsupportedRetrievalGeometry(geometry) {
+		return fmt.Errorf("engine block size %d is not a multiple of canonical block size %d",
+			geometry[0].BlockSize, geometry[0].CanonicalBlockSize)
+	}
 
 	// MULTI/EXEC applies the mappings and the pod entries together, so
 	// pruneEngineKeyScript cannot run between them and delete a mapping whose
@@ -246,31 +255,30 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 		}
 	}
 
-	spans := requestKeyRetrievalSpans(engineKeys, requestKeys)
+	units := requestKeyRetrievalUnits(engineKeys, requestKeys, geometry...)
 
 	// Store requestKey -> PodEntry mappings for all request keys.
-	// Hash field is the identity (without RetrievalSpan) so Evict can match;
-	// the value carries the span for scoring.
+	// Hash field is the identity (without retrieval geometry) so Evict can
+	// match; the value carries span and offset for scoring.
 	for _, requestKey := range requestKeys {
 		redisKey := requestKey.String()
-		span := 1
-		if spans != nil {
-			span = spans[requestKey]
+		unit := retrievalUnit{span: 1}
+		if units != nil {
+			unit = units[requestKey]
 		}
 		for _, entry := range entries {
 			keyed := entry
-			if keyed.RetrievalSpan < 1 && span > 1 {
-				keyed.RetrievalSpan = span
+			if unit.span > 1 {
+				if keyed.RetrievalSpan < 1 {
+					keyed.RetrievalSpan = unit.span
+				}
+				keyed.RetrievalOffset = unit.offset
 			}
 			field, err := encodeRedisPodFieldIdentity(keyed)
 			if err != nil {
 				return err
 			}
-			value := ""
-			if keyed.RetrievalSpan > 1 {
-				value = strconv.Itoa(keyed.RetrievalSpan)
-			}
-			pipe.HSet(ctx, redisKey, field, value)
+			pipe.HSet(ctx, redisKey, field, encodeRedisRetrieval(keyed.RetrievalSpan, keyed.RetrievalOffset))
 		}
 	}
 
@@ -361,6 +369,7 @@ func (r *RedisIndex) evictPodsFromRequestKeys(ctx context.Context, requestKeys [
 func encodeRedisPodFieldIdentity(entry PodEntry) (string, error) {
 	identity := entry
 	identity.RetrievalSpan = 0
+	identity.RetrievalOffset = 0
 	value, err := json.Marshal(identity)
 	if err != nil {
 		return "", fmt.Errorf("failed to encode pod entry for Redis: %w", err)
@@ -381,14 +390,99 @@ func decodeRedisPodField(field, value string) (redisPodField, bool) {
 	if err := json.Unmarshal([]byte(field), &decoded); err != nil {
 		return redisPodField{}, false
 	}
-	if value != "" {
-		if span, err := strconv.Atoi(value); err == nil && span > 0 {
-			decoded.RetrievalSpan = span
+	if span, offset, ok := decodeRedisRetrieval(value); ok {
+		decoded.RetrievalSpan = span
+		decoded.RetrievalOffset = offset
+	}
+	// Empty values are independently retrievable rows written after the
+	// retrieval-schema migration. Pre-migration rows are removed on connect.
+	return decoded, true
+}
+
+// redisRetrievalSchemaKey marks an index whose rows carry retrieval span and
+// offset. It is a string key, so hash scans leave it alone.
+const redisRetrievalSchemaKey = "kvblock:retrieval-schema"
+const redisRetrievalSchemaVersion = "2"
+
+func encodeRedisRetrieval(span, offset int) string {
+	if span <= 1 {
+		return ""
+	}
+	return strconv.Itoa(span) + ":" + strconv.Itoa(offset)
+}
+
+func decodeRedisRetrieval(value string) (span, offset int, ok bool) {
+	if value == "" {
+		return 0, 0, false
+	}
+	spanText, offsetText, hasOffset := strings.Cut(value, ":")
+	span, err := strconv.Atoi(spanText)
+	if err != nil || span <= 1 {
+		return 0, 0, false
+	}
+	if hasOffset {
+		offset, err = strconv.Atoi(offsetText)
+		if err != nil || offset < 0 {
+			offset = 0
 		}
 	}
-	// Legacy rows stored the full entry (including any span) as the field
-	// with an empty value; identity decoding already covers span 0/1.
-	return decoded, true
+	return span, offset, true
+}
+
+// migrateRetrievalSchema deletes index rows written before retrieval spans
+// were stored. Those rows have empty values and would otherwise score a
+// partial multi-key block as a hit. The marker makes the scan run once.
+func (r *RedisIndex) migrateRetrievalSchema(ctx context.Context) error {
+	current, err := r.RedisClient.Get(ctx, redisRetrievalSchemaKey).Result()
+	if err == nil && current == redisRetrievalSchemaVersion {
+		return nil
+	}
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return fmt.Errorf("failed to read retrieval schema: %w", err)
+	}
+
+	var cursor uint64
+	for {
+		keys, next, scanErr := r.RedisClient.Scan(ctx, cursor, "*", 1024).Result()
+		if scanErr != nil {
+			return fmt.Errorf("retrieval schema scan failed: %w", scanErr)
+		}
+		for _, key := range keys {
+			if key == redisRetrievalSchemaKey {
+				continue
+			}
+			if strings.HasPrefix(key, "engine:") {
+				if delErr := r.RedisClient.Del(ctx, key).Err(); delErr != nil {
+					return fmt.Errorf("retrieval schema delete failed for %s: %w", key, delErr)
+				}
+				continue
+			}
+			fields, hErr := r.RedisClient.HKeys(ctx, key).Result()
+			if hErr != nil {
+				// Non-hash keys belong to other users of this Redis.
+				continue
+			}
+			indexRow := false
+			for _, field := range fields {
+				if entry, ok := decodeRedisPodField(field, ""); ok && entry.PodIdentifier != "" {
+					indexRow = true
+					break
+				}
+			}
+			if indexRow {
+				if delErr := r.RedisClient.Del(ctx, key).Err(); delErr != nil {
+					return fmt.Errorf("retrieval schema delete failed for %s: %w", key, delErr)
+				}
+			}
+		}
+		if cursor = next; cursor == 0 {
+			break
+		}
+	}
+	if err := r.RedisClient.Set(ctx, redisRetrievalSchemaKey, redisRetrievalSchemaVersion, 0).Err(); err != nil {
+		return fmt.Errorf("failed to write retrieval schema: %w", err)
+	}
+	return nil
 }
 
 // GetRequestKeys returns the request keys mapped to each engine key, aligned

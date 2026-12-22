@@ -1133,7 +1133,8 @@ func TestMatchBlockKeysRetrievalSpanCPUOnly(t *testing.T) {
 	// Direct Add with an explicit span (materialized path) must agree.
 	matIdx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 12, PodCacheSize: 256})
 	require.NoError(t, err)
-	for _, key := range keys {
+	for i, key := range keys {
+		cpu.RetrievalOffset = i
 		require.NoError(t, matIdx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{cpu}))
 	}
 	got, err := newMaterializedMatcher(matIdx, kvcache.DefaultKVCacheBackendConfig()).MatchBlockKeys(ctx, keys[:2], nil)
@@ -1151,10 +1152,10 @@ func TestMatchBlockKeysRetrievalSpanGPURetainedWhenCPUPartial(t *testing.T) {
 	keys := []kvblock.BlockHash{10, 20, 30, 40}
 
 	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
-	for _, key := range keys {
+	for i, key := range keys {
 		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{
 			{PodIdentifier: pod, DeviceTier: "gpu"},
-			{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4},
+			{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4, RetrievalOffset: i},
 		}))
 	}
 
@@ -1192,7 +1193,7 @@ func TestMatchBlockKeysRetrievalSpanMidUnitSpan1HoldKeepsUncredited(t *testing.T
 
 	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
 	for i, key := range keys {
-		entries := []kvblock.PodEntry{{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4}}
+		entries := []kvblock.PodEntry{{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4, RetrievalOffset: i}}
 		if i == 2 {
 			// Intermediate span-1 speculative hold must not wipe deferred CPU weights.
 			entries = append(entries, kvblock.PodEntry{PodIdentifier: pod, DeviceTier: kvcache.SpeculativeTier})
@@ -1225,11 +1226,11 @@ func TestMatchBlockKeysRetrievalSpanSpeculativeBreakKeepsConfirmed(t *testing.T)
 	keys := []kvblock.BlockHash{10, 20, 30, 40}
 
 	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
-	for _, key := range keys {
+	for i, key := range keys {
 		// Speculative:true routes under SpeculativeTier (no confirmedSeen) while
 		// RetrievalSpan still forms one multi-canonical unit.
 		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{
-			{PodIdentifier: pod, DeviceTier: "cpu", Speculative: true, RetrievalSpan: 4},
+			{PodIdentifier: pod, DeviceTier: "cpu", Speculative: true, RetrievalSpan: 4, RetrievalOffset: i},
 		}))
 	}
 
@@ -1257,9 +1258,9 @@ func TestMatchBlockKeysRetrievalSpanStartsAfterFirstKey(t *testing.T) {
 	require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{keys[0]}, []kvblock.PodEntry{
 		{PodIdentifier: pod, DeviceTier: "gpu"},
 	}))
-	for _, key := range keys[1:] {
+	for i, key := range keys[1:] {
 		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{
-			{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4},
+			{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4, RetrievalOffset: i},
 		}))
 	}
 
@@ -1291,7 +1292,10 @@ func TestMatchBlockKeysRetrievalSpanResumesAfterGap(t *testing.T) {
 
 	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
 	for i, key := range keys {
-		entry := kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4}
+		entry := kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4, RetrievalOffset: i % 4}
+		if i >= 5 {
+			entry.RetrievalOffset = (i - 5) % 4
+		}
 		if i == 4 {
 			entry = kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "gpu"}
 		}
@@ -1321,7 +1325,7 @@ func TestMatchBlockKeysRetrievalSpanDropsAbortedUnit(t *testing.T) {
 
 	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
 	for i, key := range keys {
-		entry := kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4}
+		entry := kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4, RetrievalOffset: i % 4}
 		if i == 1 {
 			entry = kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "gpu"}
 		}
@@ -1330,14 +1334,17 @@ func TestMatchBlockKeysRetrievalSpanDropsAbortedUnit(t *testing.T) {
 
 	got, err := indexer.MatchBlockKeys(ctx, keys, nil)
 	require.NoError(t, err)
+	// Key 0 is an unfinished CPU unit, so the prefix stops there even though
+	// key 1 is an independent GPU hit. Later CPU keys are offsets 2,3,0,1 and
+	// do not form one original unit.
 	assertPodMatches(t, map[string]kvcache.PodMatch{
 		pod: {
-			WeightedScore:   1.0 + 0.8*4,
-			MatchedBlocks:   5,
-			ConfirmedBlocks: 5,
+			WeightedScore:   0,
+			MatchedBlocks:   0,
+			ConfirmedBlocks: 0,
 			BlocksByTier:    map[string]int{"cpu": 0},
 		},
-	}, got)
+	}, normalizeZeroTier(got, "cpu"))
 }
 
 // TestMatchBlockKeysRetrievalSpanDropsAbortedUnitOnMultiGap is the same abort
@@ -1350,24 +1357,26 @@ func TestMatchBlockKeysRetrievalSpanDropsAbortedUnitOnMultiGap(t *testing.T) {
 
 	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
 	require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{keys[0]}, []kvblock.PodEntry{
-		{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4},
+		{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4, RetrievalOffset: 0},
 	}))
-	for _, key := range keys[1:] {
+	for i, key := range keys[1:] {
 		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{
-			{PodIdentifier: pod, DeviceTier: "gpu", RetrievalSpan: 4},
+			{PodIdentifier: pod, DeviceTier: "gpu", RetrievalSpan: 4, RetrievalOffset: i + 1},
 		}))
 	}
 
 	got, err := indexer.MatchBlockKeys(ctx, keys, nil)
 	require.NoError(t, err)
+	// GPU offsets start at 1, so the original GPU unit never completes and
+	// the unfinished CPU key keeps the matched prefix at zero.
 	assertPodMatches(t, map[string]kvcache.PodMatch{
 		pod: {
-			WeightedScore:   1.0 * 4,
-			MatchedBlocks:   4,
-			ConfirmedBlocks: 4,
+			WeightedScore:   0,
+			MatchedBlocks:   0,
+			ConfirmedBlocks: 0,
 			BlocksByTier:    map[string]int{"cpu": 0},
 		},
-	}, got)
+	}, normalizeZeroTier(got, "cpu"))
 }
 
 // TestMatchBlockKeysRetrievalSpanShorterUnitCompletesFirst credits keys as soon
@@ -1380,9 +1389,9 @@ func TestMatchBlockKeysRetrievalSpanShorterUnitCompletesFirst(t *testing.T) {
 
 	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
 	for i, key := range keys {
-		entries := []kvblock.PodEntry{{PodIdentifier: pod, DeviceTier: "gpu", RetrievalSpan: 4}}
+		entries := []kvblock.PodEntry{{PodIdentifier: pod, DeviceTier: "gpu", RetrievalSpan: 4, RetrievalOffset: i}}
 		if i < 2 {
-			entries = append(entries, kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 2})
+			entries = append(entries, kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 2, RetrievalOffset: i})
 		}
 		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, entries))
 	}
@@ -1421,7 +1430,8 @@ func TestMatchBlockKeysRetrievalSpanTailOnly(t *testing.T) {
 	storage := kvblock.PodEntry{PodIdentifier: "disk-pod", DeviceTier: "storage", RetrievalSpan: 4}
 
 	indexer, idx := newMatcher(t, tailOnlyBackends())
-	for _, key := range keys {
+	for i, key := range keys {
+		storage.RetrievalOffset = i
 		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{gpu, storage}))
 	}
 
@@ -1440,7 +1450,8 @@ func TestMatchBlockKeysRetrievalSpanTailOnly(t *testing.T) {
 	}, got)
 
 	storageOnly, storageIdx := newMatcher(t, tailOnlyBackends())
-	for _, key := range keys {
+	for i, key := range keys {
+		storage.RetrievalOffset = i
 		require.NoError(t, storageIdx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{storage}))
 	}
 	got, err = storageOnly.MatchBlockKeys(ctx, keys[:3], nil)
@@ -1457,6 +1468,135 @@ func TestMatchBlockKeysRetrievalSpanTailOnly(t *testing.T) {
 
 // normalizeZeroTier ensures a missing tier is present as 0 so assertPodMatches
 // can compare partial-credit cases where the matcher omits empty tiers.
+// TestMatchBlockKeysUnfinishedPrimaryLetsStorageScore covers an unfinished
+// GPU unit. The GPU pod cannot serve the prefix, so an independent storage
+// pod must still score.
+func TestMatchBlockKeysUnfinishedPrimaryLetsStorageScore(t *testing.T) {
+	ctx := context.Background()
+	keys := []kvblock.BlockHash{10, 20, 30, 40}
+	indexer, idx := newMatcher(t, tailOnlyBackends())
+	for i, key := range keys {
+		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{
+			{PodIdentifier: "gpu-pod", DeviceTier: "gpu", RetrievalSpan: 4, RetrievalOffset: i},
+			{PodIdentifier: "disk-pod", DeviceTier: "storage"},
+		}))
+	}
+
+	got, err := indexer.MatchBlockKeys(ctx, keys[:2], nil)
+	require.NoError(t, err)
+	assertPodMatches(t, map[string]kvcache.PodMatch{
+		"gpu-pod":  {WeightedScore: 0, MatchedBlocks: 0, ConfirmedBlocks: 0, BlocksByTier: map[string]int{"gpu": 0}},
+		"disk-pod": {WeightedScore: 1.2, MatchedBlocks: 2, ConfirmedBlocks: 2, BlocksByTier: map[string]int{"storage": 2}},
+	}, got)
+}
+
+// TestMatchBlockKeysStorageUnitKeepsPerKeyTailOnly scores a completed storage
+// unit with the tail-only eligibility of each key, not the eligibility of the
+// completion key.
+func TestMatchBlockKeysStorageUnitKeepsPerKeyTailOnly(t *testing.T) {
+	ctx := context.Background()
+	keys := []kvblock.BlockHash{10, 20, 30, 40}
+	indexer, idx := newMatcher(t, tailOnlyBackends())
+	for i, key := range keys {
+		entries := []kvblock.PodEntry{{PodIdentifier: "disk-pod", DeviceTier: "storage", RetrievalSpan: 4, RetrievalOffset: i}}
+		if i < 2 {
+			entries = append(entries, kvblock.PodEntry{PodIdentifier: "gpu-pod", DeviceTier: "gpu"})
+		}
+		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, entries))
+	}
+
+	got, err := indexer.MatchBlockKeys(ctx, keys, nil)
+	require.NoError(t, err)
+	assertPodMatches(t, map[string]kvcache.PodMatch{
+		"gpu-pod":  {WeightedScore: 2, MatchedBlocks: 2, ConfirmedBlocks: 2, BlocksByTier: map[string]int{"gpu": 2}},
+		"disk-pod": {WeightedScore: 1.2, MatchedBlocks: 4, ConfirmedBlocks: 4, BlocksByTier: map[string]int{"storage": 4}},
+	}, got)
+}
+
+// TestMatchBlockKeysRetrievalUnitDoesNotJoinFragments rejects a unit assembled
+// from the tail of one retrieval unit and the head of the next.
+func TestMatchBlockKeysRetrievalUnitDoesNotJoinFragments(t *testing.T) {
+	ctx := context.Background()
+	pod := "pod-frag"
+	keys := []kvblock.BlockHash{10, 20, 30, 40, 50, 60, 70, 80}
+	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
+	for i, key := range keys {
+		entries := []kvblock.PodEntry{{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4, RetrievalOffset: i % 4}}
+		if i == 0 {
+			entries = []kvblock.PodEntry{{PodIdentifier: pod, DeviceTier: "gpu"}}
+		}
+		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, entries))
+	}
+
+	got, err := indexer.MatchBlockKeys(ctx, keys, nil)
+	require.NoError(t, err)
+	assertPodMatches(t, map[string]kvcache.PodMatch{
+		pod: {WeightedScore: 1, MatchedBlocks: 1, ConfirmedBlocks: 1, BlocksByTier: map[string]int{"gpu": 1, "cpu": 0}},
+	}, normalizeZeroTier(got, "cpu"))
+}
+
+// TestMatchBlockKeysHintDoesNotConfirmUnfinishedUnit keeps speculative coverage
+// out of ConfirmedBlocks while a CPU unit is unfinished.
+func TestMatchBlockKeysHintDoesNotConfirmUnfinishedUnit(t *testing.T) {
+	ctx := context.Background()
+	pod := "pod-hint"
+	keys := []kvblock.BlockHash{10, 20}
+	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
+	for i, key := range keys {
+		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, []kvblock.PodEntry{
+			{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4, RetrievalOffset: i},
+			{PodIdentifier: pod, DeviceTier: "cpu", Speculative: true},
+		}))
+	}
+
+	got, err := indexer.MatchBlockKeys(ctx, keys, nil)
+	require.NoError(t, err)
+	assertPodMatches(t, map[string]kvcache.PodMatch{
+		pod: {WeightedScore: 2, MatchedBlocks: 2, ConfirmedBlocks: 0, BlocksByTier: map[string]int{"cpu": 0, kvcache.SpeculativeTier: 2}},
+	}, normalizeZeroTier(got, "cpu"))
+}
+
+// TestMatchBlockKeysMatchedPrefixStopsAtGap keeps MatchedBlocks a prefix
+// length when a later key is reusable and an earlier key is not.
+func TestMatchBlockKeysMatchedPrefixStopsAtGap(t *testing.T) {
+	ctx := context.Background()
+	pod := "pod-gap"
+	keys := []kvblock.BlockHash{10, 20}
+	indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
+	require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{keys[0]}, []kvblock.PodEntry{
+		{PodIdentifier: pod, DeviceTier: "cpu", RetrievalSpan: 4, RetrievalOffset: 0},
+	}))
+	require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{keys[1]}, []kvblock.PodEntry{
+		{PodIdentifier: pod, DeviceTier: "gpu"},
+	}))
+
+	got, err := indexer.MatchBlockKeys(ctx, keys, nil)
+	require.NoError(t, err)
+	assertPodMatches(t, map[string]kvcache.PodMatch{
+		pod: {WeightedScore: 0, MatchedBlocks: 0, ConfirmedBlocks: 0, BlocksByTier: map[string]int{"gpu": 0, "cpu": 0}},
+	}, normalizeZeroTier(got, "gpu", "cpu"))
+}
+
+// TestMatchBlockKeysMixedSpanGroupsAreOrderIndependent keeps a span-1 group
+// even when a span-4 group of the same pod and tier is listed first.
+func TestMatchBlockKeysMixedSpanGroupsAreOrderIndependent(t *testing.T) {
+	ctx := context.Background()
+	pod := "pod-mixed-span"
+	key := kvblock.BlockHash(10)
+	span4 := kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "gpu", RetrievalSpan: 4, HasGroup: true, GroupIdx: 0}
+	span1 := kvblock.PodEntry{PodIdentifier: pod, DeviceTier: "gpu", HasGroup: true, GroupIdx: 1}
+
+	for _, entries := range [][]kvblock.PodEntry{{span4, span1}, {span1, span4}} {
+		indexer, idx := newMatcher(t, kvcache.DefaultKVCacheBackendConfig())
+		require.NoError(t, idx.Add(ctx, nil, []kvblock.BlockHash{key}, entries))
+		got, err := indexer.MatchBlockKeys(ctx, []kvblock.BlockHash{key}, nil)
+		require.NoError(t, err)
+		assertPodMatches(t, map[string]kvcache.PodMatch{
+			pod: {WeightedScore: 1, MatchedBlocks: 1, ConfirmedBlocks: 1, BlocksByTier: map[string]int{"gpu": 1}},
+		}, got)
+	}
+}
+
 func normalizeZeroTier(got map[string]kvcache.PodMatch, tiers ...string) map[string]kvcache.PodMatch {
 	out := make(map[string]kvcache.PodMatch, len(got))
 	for pod, m := range got {
