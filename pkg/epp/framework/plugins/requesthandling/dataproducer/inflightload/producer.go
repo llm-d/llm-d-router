@@ -105,6 +105,46 @@ type Config struct {
 	// output length per sequence assumed for a request that sets no smaller
 	// limit of its own. Must be non-negative. Unset or zero disables it.
 	KVGrowthMaxOutputTokens int64 `json:"kvGrowthMaxOutputTokens,omitempty"`
+	// ImageEstimate sets the diffusion-work estimate for image requests to
+	// match the model this pool serves.
+	ImageEstimate ImageEstimateConfig `json:"imageEstimate,omitzero"`
+}
+
+// imageMaxConfiguredImages bounds the imageEstimate.maxImages parameter.
+const imageMaxConfiguredImages int64 = 1000
+
+// ImageEstimateConfig holds the per-pool image-work parameters. A zero field
+// keeps the built-in default.
+type ImageEstimateConfig struct {
+	// DefaultInferenceSteps applies when a request omits num_inference_steps.
+	DefaultInferenceSteps int64 `json:"defaultInferenceSteps,omitempty"`
+	// DefaultSize ("WxH") applies when a non-layered request omits size.
+	DefaultSize string `json:"defaultSize,omitempty"`
+	// MaxImages caps the image count n of a request.
+	MaxImages int64 `json:"maxImages,omitempty"`
+	// WorkScale is the number of pixel-steps per token-equivalent work unit.
+	WorkScale float64 `json:"workScale,omitempty"`
+}
+
+func (c ImageEstimateConfig) validate() error {
+	if c.DefaultInferenceSteps < 0 || c.DefaultInferenceSteps > imageMaxInferenceSteps {
+		return fmt.Errorf("imageEstimate.defaultInferenceSteps must be between 0 and %d, got %d", imageMaxInferenceSteps, c.DefaultInferenceSteps)
+	}
+	if c.DefaultSize != "" {
+		w, h := fwkrequest.ParseResolution(c.DefaultSize)
+		if w <= 0 || h <= 0 || w > imageMaxPixels/h {
+			return fmt.Errorf("imageEstimate.defaultSize must be WxH with at most %d pixels, got %q", imageMaxPixels, c.DefaultSize)
+		}
+	}
+	// Bounded so steps x n x layers x pixels stays inside int64.
+	if c.MaxImages < 0 || c.MaxImages > imageMaxConfiguredImages {
+		return fmt.Errorf("imageEstimate.maxImages must be between 0 and %d, got %d", imageMaxConfiguredImages, c.MaxImages)
+	}
+	// With the other bounds, a scale of at least 1 keeps the work inside int64.
+	if c.WorkScale != 0 && c.WorkScale < 1 {
+		return fmt.Errorf("imageEstimate.workScale must be 0 or at least 1, got %v", c.WorkScale)
+	}
+	return nil
 }
 
 func defaultConfig() Config {
@@ -187,6 +227,10 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		engineLoadMaxAge = defaultEngineLoadMaxAge
 	}
 
+	if err := cfg.ImageEstimate.validate(); err != nil {
+		return nil, err
+	}
+
 	syncCrossReplicaState := true
 	if cfg.SyncCrossReplicaState != nil {
 		syncCrossReplicaState = *cfg.SyncCrossReplicaState
@@ -210,7 +254,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		tokenTracker:              newConcurrencyTracker(),
 		pendingTracker:            newConcurrencyTracker(),
 		completionTracker:         newCompletionTracker(),
-		tokenEstimator:            NewSimpleTokenEstimator(cfg.MaxEstimatedOutputTokens),
+		tokenEstimator:            &SimpleTokenEstimator{MaxEstimatedOutputTokens: cfg.MaxEstimatedOutputTokens, imageEstimate: cfg.ImageEstimate},
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
 		syncDK:                    syncDK,
