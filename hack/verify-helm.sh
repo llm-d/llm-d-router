@@ -908,22 +908,21 @@ http.admin.downstream_rq_active: 1"
     exit 1
   fi
 done
-render_step_args=("${coordinator_args[@]}" --set 'router.coordinator.config.pipeline.steps[0].type=render')
-expect_reject llm-d-router-standalone 'has a render step without params.address' "${render_step_args[@]}"
+render_step_flags=(--set 'router.coordinator.config.pipeline.steps[0].type=render')
+expect_reject llm-d-router-standalone 'has a render step without params.address' "${coordinator_args[@]}" "${render_step_flags[@]}"
 expect_reject llm-d-router-standalone 'router.coordinator.renderService.enabled must be a boolean' "${coordinator_args[@]}" \
   --set-string router.coordinator.renderService.enabled=false
-render_step_args+=(--set router.coordinator.renderService.enabled=true)
-expect_reject llm-d-router-standalone 'router.coordinator.renderService.port must be an integer' "${render_step_args[@]}" \
+render_step_flags+=(--set router.coordinator.renderService.enabled=true)
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.port must be an integer' "${coordinator_args[@]}" "${render_step_flags[@]}" \
   --set router.coordinator.renderService.port=abc
-expect_reject llm-d-router-standalone 'router.coordinator.renderService.targetPort must be from 1 to 65535' "${render_step_args[@]}" \
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.targetPort must be from 1 to 65535' "${coordinator_args[@]}" "${render_step_flags[@]}" \
   --set router.coordinator.renderService.targetPort=70000
 expect_reject llm-d-router-standalone 'router.coordinator.renderService.targetPort is required when .Values.router.modelServers.protocol is grpc' \
-  "${render_step_args[@]}" --set router.modelServers.protocol=grpc
+  "${coordinator_args[@]}" "${render_step_flags[@]}" --set router.modelServers.protocol=grpc
 # Another pod label, other ports, and an explicit address that the chart keeps.
-output=$(render_coordinator --set router.coordinator.renderService.enabled=true \
+output=$(render_coordinator "${render_step_flags[@]}" \
   --set router.coordinator.renderService.port=8100 --set router.coordinator.renderService.targetPort=8200 \
   --set 'router.coordinator.renderService.matchLabels.llm-d\.ai/role=prefill-decode' \
-  --set 'router.coordinator.config.pipeline.steps[0].type=render' \
   --set 'router.coordinator.config.pipeline.steps[0].params.address=http://my-render:9000') || exit 1
 if [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "coordinator-validation-render") | .spec.selector["llm-d.ai/role"] + " " + (.spec.ports[0].port | tostring) + " " + (.spec.ports[0].targetPort | tostring)' <<<"${output}")" != "prefill-decode 8100 8200" ] \
   || ! grep -q "address: http://my-render:9000" <<<"${output}" || grep -q "address: http://coordinator-validation-render" <<<"${output}"; then
