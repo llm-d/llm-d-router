@@ -609,3 +609,32 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 		})
 	}
 }
+
+type sglangStep string
+
+func (s sglangStep) Name() string                                          { return string(s) }
+func (sglangStep) KVConnectorName() string                                 { return kv.SGLang }
+func (sglangStep) Execute(context.Context, *pipeline.RequestContext) error { return nil }
+
+func TestSupportsSGLangHTTPGenerate(t *testing.T) {
+	prefill := sglangStep(steps.PrefillStepName)
+	decode := sglangStep(steps.DecodeStepName)
+	media := sglangStep(steps.ReplaceMediaURLsStepName)
+	broker := sglangStep(asyncbroker.StepName)
+	for _, tc := range []struct {
+		name  string
+		steps []pipeline.Step
+		want  bool
+	}{
+		{"media_prefix", []pipeline.Step{media, prefill, decode}, true},
+		{"async_broker", []pipeline.Step{broker, prefill, decode}, false},
+		{"non_adjacent", []pipeline.Step{prefill, media, decode}, false},
+		{"non_terminal", []pipeline.Step{prefill, decode, media}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SupportsSGLangHTTPGenerate(tc.steps, config.WorkerProtocolHTTP); got != tc.want {
+				t.Fatalf("SupportsSGLangHTTPGenerate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
