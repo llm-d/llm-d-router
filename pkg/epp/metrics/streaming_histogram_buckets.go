@@ -79,30 +79,17 @@ func ValidateHistogramBuckets(edges []float64) error {
 }
 
 // newRequestTPOTHistogram builds request_streaming_tpot_seconds over the given
-// bucket edges. The edges are copied so later mutation of the caller's slice,
-// such as a flag's backing array, cannot change a registered collector.
+// bucket edges.
 func newRequestTPOTHistogram(edges []float64) *prometheus.HistogramVec {
-	return prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_streaming_tpot_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Average time per output token in seconds for streaming requests, computed as (e2e - TTFT) / (output_tokens - 1).", compbasemetrics.ALPHA),
-			Buckets:   append([]float64(nil), edges...),
-		},
-		requestLabelsWithAPISurface,
-	)
+	return newEPPHistogramVec("request_streaming_tpot_seconds",
+		metricsutil.HelpMsgWithStability("Average time per output token in seconds for streaming requests, computed as (e2e - TTFT) / (output_tokens - 1).", compbasemetrics.ALPHA),
+		edges, requestLabelsWithAPISurface)
 }
 
 // newInterTokenLatencyHistogram builds request_streaming_itl_seconds over the
-// given bucket edges, which are copied for the same reason.
+// given bucket edges.
 func newInterTokenLatencyHistogram(edges []float64) *prometheus.HistogramVec {
-	return prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_streaming_itl_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Inter-token latency in seconds for streaming requests, measured as the time between consecutive response body chunks.", compbasemetrics.ALPHA),
-			Buckets:   append([]float64(nil), edges...),
-		},
-		requestLabelsWithAPISurface,
-	)
+	return newEPPHistogramVec("request_streaming_itl_seconds",
+		metricsutil.HelpMsgWithStability("Inter-token latency in seconds for streaming requests, measured as the time between consecutive response body chunks.", compbasemetrics.ALPHA),
+		edges, requestLabelsWithAPISurface)
 }

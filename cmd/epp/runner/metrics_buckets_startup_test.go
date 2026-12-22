@@ -37,6 +37,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
+	kvcachemetrics "github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 const (
@@ -52,8 +53,11 @@ const (
 // ladder, so a gathered histogram carrying them cannot have come from the
 // built-in edges.
 var (
-	configuredTPOTEdges = []float64{0.004, 0.009, 0.019}
-	configuredITLEdges  = []float64{0.003, 0.007}
+	configuredTPOTEdges          = []float64{0.004, 0.009, 0.019}
+	configuredITLEdges           = []float64{0.003, 0.007}
+	configuredDurationEdges      = []float64{0.011, 0.099, 0.777}
+	configuredKVLookupEdges      = []float64{0.0003, 0.0017}
+	configuredDispatchCycleEdges = []float64{0.123, 0.456}
 )
 
 // TestFileDiscoveryStartupUsesConfiguredBuckets drives runWithFileDiscovery,
@@ -82,9 +86,14 @@ func TestFileDiscoveryStartupUsesConfiguredBuckets(t *testing.T) {
 	configPath := filepath.Join(dir, "epp-config.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
+featureGates: [flowControl]
 metrics:
   requestTPOTBuckets: [0.004, 0.009, 0.019]
   requestITLBuckets: [0.003, 0.007]
+  histogramBuckets:
+    llm_d_epp_request_duration_seconds: [0.011, 0.099, 0.777]
+    llm_d_epp_kv_cache_index_lookup_latency_seconds: [0.0003, 0.0017]
+    llm_d_epp_flow_control_dispatch_cycle_duration_seconds: [0.123, 0.456]
 plugins:
   - name: file-discovery
     type: file-discovery
@@ -145,6 +154,11 @@ dataLayer:
 	require.NoError(t, err)
 	require.NotNil(t, rawConfig.Metrics, "the metrics section has to survive parsing to reach registration")
 
+	// The engine creates these series before serving starts, so a registration
+	// path that replaces the collector after they exist drops them from the
+	// scrape. Create one first and read it back below.
+	eppmetrics.InitCrossReplicaPublishMetrics("startup-test")
+
 	runErr := make(chan error, 1)
 	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
 
@@ -166,13 +180,28 @@ dataLayer:
 
 	// A histogram with no children is absent from a gather, so each one needs an
 	// observation before its buckets can be read.
+	kvcachemetrics.Register()
 	require.True(t, eppmetrics.RecordRequestTPOT(ctx, "m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p", true,
 		time.Now().Add(-2*time.Second), time.Now().Add(-time.Second), time.Now(), 4))
 	require.True(t, eppmetrics.RecordInterTokenLatency(ctx, "m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p", 0.005))
+	eppmetrics.RecordRequestLatencies(ctx, "m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p",
+		time.Now().Add(-50*time.Millisecond), time.Now())
+	eppmetrics.RecordFlowControlDispatchCycleDuration(time.Millisecond)
+	kvcachemetrics.LookupLatency.Observe(0.001)
 
 	assert.Equal(t, configuredTPOTEdges, gatheredBucketEdges(t, "llm_d_epp_request_streaming_tpot_seconds"))
 	assert.Equal(t, configuredITLEdges, gatheredBucketEdges(t, "llm_d_epp_request_streaming_itl_seconds"))
+	assert.Equal(t, configuredDurationEdges, gatheredBucketEdges(t, "llm_d_epp_request_duration_seconds"))
+	assert.Equal(t, configuredKVLookupEdges, gatheredBucketEdges(t, "llm_d_epp_kv_cache_index_lookup_latency_seconds"))
+	// The Flow Control dispatch loop starts inside engine.New and records into
+	// this histogram, so its edges prove the collector was rebuilt before the
+	// loop existed. With flowControl enabled this path also runs under -race.
+	assert.Equal(t, configuredDispatchCycleEdges, gatheredBucketEdges(t, "llm_d_epp_flow_control_dispatch_cycle_duration_seconds"))
 	assert.NotEqual(t, eppmetrics.DefaultRequestTPOTBuckets, gatheredBucketEdges(t, "llm_d_epp_request_streaming_tpot_seconds"))
+
+	crossReplica := gatheredHistogram(t, "llm_d_epp_cross_replica_publish_cycle_duration_seconds")
+	assert.Zero(t, crossReplica.GetSampleCount(), "the series created before registration must survive with zero observations")
+	assert.NotEmpty(t, crossReplica.GetBucket())
 
 	cancel()
 	select {
@@ -192,6 +221,19 @@ dataLayer:
 func gatheredBucketEdges(t *testing.T, name string) []float64 {
 	t.Helper()
 
+	histogram := gatheredHistogram(t, name)
+	edges := make([]float64, 0, len(histogram.GetBucket()))
+	for _, bucket := range histogram.GetBucket() {
+		edges = append(edges, bucket.GetUpperBound())
+	}
+	return edges
+}
+
+// gatheredHistogram returns the first metric of the named histogram family in
+// the registry the runner registers into.
+func gatheredHistogram(t *testing.T, name string) *dto.Histogram {
+	t.Helper()
+
 	families, err := ctrlmetrics.Registry.Gather()
 	require.NoError(t, err)
 
@@ -207,10 +249,5 @@ func gatheredBucketEdges(t *testing.T, name string) []float64 {
 
 	histogram := family.GetMetric()[0].GetHistogram()
 	require.NotNil(t, histogram)
-
-	edges := make([]float64, 0, len(histogram.GetBucket()))
-	for _, bucket := range histogram.GetBucket() {
-		edges = append(edges, bucket.GetUpperBound())
-	}
-	return edges
+	return histogram
 }

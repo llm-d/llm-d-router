@@ -594,22 +594,36 @@ func (pc *ParserConfig) String() string {
 // settings here are read before that registration and cannot be changed later.
 type MetricsConfig struct {
 	// +optional
-	// RequestTPOTBuckets overrides the bucket edges, in seconds, of the
-	// request_streaming_tpot_seconds histogram. Omitted or empty keeps the
+	// HistogramBuckets overrides bucket edges by full Prometheus metric name,
+	// for example llm_d_epp_request_duration_seconds. Omitted names keep their
 	// built-in edges. Edges must be finite, positive and strictly increasing;
 	// the +Inf bucket is implicit. Every added edge is one more time series per
-	// label combination.
+	// label combination. Only the EPP histograms listed in docs/metrics.md are
+	// accepted; plugin metrics are not configurable here. See that file for the
+	// cross-component effect of overriding the shared ladders.
+	HistogramBuckets map[string][]float64 `json:"histogramBuckets,omitempty"`
+
+	// +optional
+	// RequestTPOTBuckets overrides the bucket edges, in seconds, of the
+	// request_streaming_tpot_seconds histogram. It is deprecated in favor of
+	// HistogramBuckets with the name llm_d_epp_request_streaming_tpot_seconds.
+	// Omitted or empty keeps the built-in edges, under the same rules and
+	// cardinality cost as HistogramBuckets.
 	RequestTPOTBuckets []float64 `json:"requestTPOTBuckets,omitempty"`
 
 	// +optional
 	// RequestITLBuckets overrides the bucket edges, in seconds, of the
-	// request_streaming_itl_seconds histogram, under the same rules and the same
-	// cardinality cost as RequestTPOTBuckets.
+	// request_streaming_itl_seconds histogram. It is deprecated in favor of
+	// HistogramBuckets with the name llm_d_epp_request_streaming_itl_seconds,
+	// under the same rules and the same cardinality cost as RequestTPOTBuckets.
 	RequestITLBuckets []float64 `json:"requestITLBuckets,omitempty"`
 }
 
 func (mc *MetricsConfig) String() string {
 	var parts []string
+	if len(mc.HistogramBuckets) > 0 {
+		parts = append(parts, fmt.Sprintf("HistogramBuckets: %v", mc.HistogramBuckets))
+	}
 	if len(mc.RequestTPOTBuckets) > 0 {
 		parts = append(parts, fmt.Sprintf("RequestTPOTBuckets: %v", mc.RequestTPOTBuckets))
 	}

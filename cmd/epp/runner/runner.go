@@ -50,6 +50,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/profiling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
+	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
@@ -376,6 +377,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 	setupLog.Info("Raw config after phase one", "config", toRawMap(rawConfig))
+	r.registerCoreMetrics(rawConfig)
 
 	var recorder *decisionhistory.Recorder
 	if opts.SchedulingDecisionsHistory > 0 {
@@ -430,7 +432,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	}
 
 	// --- Setup Metrics Server ---
-	r.registerMetrics(opts, rawConfig, ds, gknn.Name)
+	r.registerPoolMetrics(opts, ds, gknn.Name)
 	// Register metrics handler.
 	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
 	// More info:
@@ -503,12 +505,35 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	return mgr, ds, nil
 }
 
-// registerMetrics registers the EPP metrics, labeled with poolName, and the
-// collectors that report ds.
-func (r *Runner) registerMetrics(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig, ds datastore.Datastore, poolName string) {
+// registerCoreMetrics builds and registers the EPP metrics from the
+// configuration file. It runs before engine.New because the engine starts the
+// Flow Control dispatch loop and the cross-replica publishers, which record
+// into histogram variables that overriding replaces.
+func (r *Runner) registerCoreMetrics(rawConfig *configapiv1.EndpointPickerConfig) {
+	if rawConfig != nil && rawConfig.Metrics != nil {
+		if rawConfig.Metrics.RequestTPOTBuckets != nil {
+			setupLog.Info("metrics.requestTPOTBuckets is deprecated; use metrics.histogramBuckets with the metric name",
+				"histogram", metrics.RequestTPOTHistogramName)
+		}
+		if rawConfig.Metrics.RequestITLBuckets != nil {
+			setupLog.Info("metrics.requestITLBuckets is deprecated; use metrics.histogramBuckets with the metric name",
+				"histogram", metrics.RequestITLHistogramName)
+		}
+	}
+	// Unusable edges are rejected by the configuration validation in engine.New;
+	// registering them first would build collectors from values it rejects.
+	if err := loader.ValidateMetrics(rawConfig); err != nil {
+		return
+	}
+	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig))
+}
+
+// registerPoolMetrics registers the collectors that report ds and creates the
+// series labeled with poolName.
+func (r *Runner) registerPoolMetrics(opts *runserver.Options, ds datastore.Datastore, poolName string) {
 	setupLog.Info("fairness_id metric label cap", "limit", opts.FairnessIDMetricLabelLimit, "pinnedFairnessIDs", metricsutil.PinnedFairnessIDCount())
 	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollector(ds))
-	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig), r.customCollectors...)
+	metrics.RegisterCustomCollectors(r.customCollectors...)
 	metrics.InitFairnessIDResolutionMetrics(poolName)
 	metrics.RecordInferenceExtensionInfo(version.CommitSHA, version.BuildRef)
 }
@@ -539,16 +564,16 @@ func (r *Runner) syncFromEngine(eng *engine.Engine, recorder *decisionhistory.Re
 }
 
 // metricsRegisterOptions maps the configuration file's metrics section onto the
-// metrics package. Both discovery paths call it with the same parsed config, and
-// both call it before registration because the histograms are built there and
-// are process-wide. The edges themselves are validated with the rest of the
-// configuration in pkg/epp/config/loader, so startup has already failed by here
-// if they are unusable.
+// metrics package. Both discovery paths call it with the same parsed config
+// before registration because the histograms are built there and are
+// process-wide. registerCoreMetrics checks the edges with the metrics
+// validators first, so this only sees values the rest of validation accepts.
 func metricsRegisterOptions(rawConfig *configapiv1.EndpointPickerConfig) metrics.RegisterOptions {
 	if rawConfig == nil || rawConfig.Metrics == nil {
 		return metrics.RegisterOptions{}
 	}
 	return metrics.RegisterOptions{
+		HistogramBuckets:   rawConfig.Metrics.HistogramBuckets,
 		RequestTPOTBuckets: rawConfig.Metrics.RequestTPOTBuckets,
 		RequestITLBuckets:  rawConfig.Metrics.RequestITLBuckets,
 	}
@@ -727,6 +752,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		"(InferenceModelRewrite, InferenceObjective reconciler, and any " +
 		"k8s-notification-source data layer plugins); see docs/discovery.md")
 
+	r.registerCoreMetrics(rawConfig)
+
 	eng, err := engine.New(r.servingCtx, opts.Config,
 		engine.WithLogger(ctrl.Log.WithName("engine")),
 		engine.WithRawConfig(r.rawConfigResult(rawConfig)),
@@ -748,7 +775,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		serverRunner.GrpcListener = r.grpcListener
 	}
 
-	r.registerMetrics(opts, rawConfig, ds, poolName)
+	r.registerPoolMetrics(opts, ds, poolName)
 
 	setupLog.Info("EPP starting (file discovery mode)",
 		"grpcPort", opts.GRPCPort,

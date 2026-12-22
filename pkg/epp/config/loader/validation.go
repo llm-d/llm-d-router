@@ -20,6 +20,8 @@ package loader
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -69,7 +71,7 @@ func validateConfig(cfg *configapiv1.EndpointPickerConfig) error {
 	if err := validateDataProducers(cfg); err != nil {
 		return fmt.Errorf("data producer validation failed: %w", err)
 	}
-	if err := validateMetrics(cfg); err != nil {
+	if err := ValidateMetrics(cfg); err != nil {
 		return fmt.Errorf("metrics validation failed: %w", err)
 	}
 	if err := validateTrustedCallerAuth(cfg); err != nil {
@@ -103,7 +105,13 @@ func validateTrustedCallerAuth(cfg *configapiv1.EndpointPickerConfig) error {
 // nil ladder was left out of the file and keeps its built-in edges; a present
 // one is checked. The ladders are walked in a fixed order so a file with two
 // invalid ladders always names the same one.
-func validateMetrics(cfg *configapiv1.EndpointPickerConfig) error {
+//
+// Exported so startup can reject unusable edges before metrics are built from
+// them; full configuration validation runs later and reports the same errors.
+func ValidateMetrics(cfg *configapiv1.EndpointPickerConfig) error {
+	if cfg == nil {
+		return nil
+	}
 	if cfg.Metrics == nil {
 		return nil
 	}
@@ -120,6 +128,26 @@ func validateMetrics(cfg *configapiv1.EndpointPickerConfig) error {
 		if err := eppmetrics.ValidateHistogramBuckets(ladder.edges); err != nil {
 			return fmt.Errorf("metrics.%s: %w", ladder.field, err)
 		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Metrics.HistogramBuckets)) {
+		if !eppmetrics.IsOverridableHistogram(name) {
+			return fmt.Errorf("metrics.histogramBuckets[%q]: unknown histogram; supported histograms are %s",
+				name, strings.Join(eppmetrics.OverridableHistogramNames(), ", "))
+		}
+		edges := cfg.Metrics.HistogramBuckets[name]
+		if err := eppmetrics.ValidateHistogramBuckets(edges); err != nil {
+			return fmt.Errorf("metrics.histogramBuckets[%q]: %w", name, err)
+		}
+	}
+	if _, ok := cfg.Metrics.HistogramBuckets[eppmetrics.RequestTPOTHistogramName]; ok &&
+		cfg.Metrics.RequestTPOTBuckets != nil {
+		return fmt.Errorf("metrics.histogramBuckets[%q] and the deprecated metrics.requestTPOTBuckets both set it; use histogramBuckets",
+			eppmetrics.RequestTPOTHistogramName)
+	}
+	if _, ok := cfg.Metrics.HistogramBuckets[eppmetrics.RequestITLHistogramName]; ok &&
+		cfg.Metrics.RequestITLBuckets != nil {
+		return fmt.Errorf("metrics.histogramBuckets[%q] and the deprecated metrics.requestITLBuckets both set it; use histogramBuckets",
+			eppmetrics.RequestITLHistogramName)
 	}
 	return nil
 }

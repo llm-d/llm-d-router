@@ -225,42 +225,85 @@ for counters and histogram buckets to combine surfaces while preserving other la
 Queries joining these metrics to metrics without `api_surface` need explicit aggregation
 or vector matching.
 
-#### Streaming latency buckets
+#### Histogram buckets
 
-`llm_d_epp_request_streaming_tpot_seconds` and `llm_d_epp_request_streaming_itl_seconds` use
-5 ms bucket spacing from 5 ms through 50 ms, the range interactive decoding falls in, and keep
-the original edges outside it.
-
-Either ladder can be replaced independently, in the `metrics` section of the EPP
-configuration file:
+The bucket edges of the histograms listed below are fixed in code by default. Replace them,
+keyed by full Prometheus metric name, in the `metrics` section of the EPP configuration file:
 
 ```yaml
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 metrics:
-  requestTPOTBuckets: [0.005, 0.01, 0.02]
-  requestITLBuckets: [0.005, 0.01]
+  histogramBuckets:
+    llm_d_epp_request_duration_seconds: [0.005, 0.05, 0.5, 5]
+    llm_d_epp_request_input_tokens: [1, 64, 1024]
 plugins:
   # ...
 schedulingProfiles:
   # ...
 ```
 
-Both histograms are process-wide and are built once during metric registration, which happens
+The supported names are:
+
+```
+llm_d_epp_cross_replica_publish_cycle_duration_seconds
+llm_d_epp_datalayer_poll_duration_seconds
+llm_d_epp_extproc_stream_duration_seconds
+llm_d_epp_flow_control_dispatch_cycle_duration_seconds
+llm_d_epp_flow_control_request_enqueue_duration_seconds
+llm_d_epp_flow_control_request_queue_duration_seconds
+llm_d_epp_flow_control_resumed_request_queue_duration_seconds
+llm_d_epp_flow_control_revocation_confirmation_seconds
+llm_d_epp_kv_cache_events_processing_lag_seconds
+llm_d_epp_kv_cache_events_snapshot_load_duration_seconds
+llm_d_epp_kv_cache_index_clear_duration_seconds
+llm_d_epp_kv_cache_index_lookup_latency_seconds
+llm_d_epp_plugin_duration_seconds
+llm_d_epp_request_cached_tokens
+llm_d_epp_request_duration_seconds
+llm_d_epp_request_input_tokens
+llm_d_epp_request_ntpot_seconds
+llm_d_epp_request_output_tokens
+llm_d_epp_request_processing_duration_seconds
+llm_d_epp_request_size_bytes
+llm_d_epp_request_streaming_itl_seconds
+llm_d_epp_request_streaming_tpot_seconds
+llm_d_epp_request_ttft_seconds
+llm_d_epp_response_processing_duration_seconds
+llm_d_epp_response_size_bytes
+```
+
+Other histograms the process exposes, including plugin metrics and
+`llm_d_epp_scheduler_e2e_duration_seconds`, are not configurable this way. An unknown name
+fails startup and the error lists the supported names. `llm_d_epp_extproc_stream_duration_seconds`
+is only exposed when gRPC stream metrics are enabled; setting its edges does not enable them.
+
+`llm_d_epp_request_streaming_tpot_seconds` and `llm_d_epp_request_streaming_itl_seconds` use
+5 ms bucket spacing from 5 ms through 50 ms, the range interactive decoding falls in, and keep
+the original edges outside it. `llm_d_epp_request_duration_seconds`,
+`llm_d_epp_request_size_bytes`, `llm_d_epp_request_input_tokens`, and
+`llm_d_epp_request_cached_tokens` use the shared llm-d ladders so PromQL translates across
+components. Overriding one of those four in the EPP gives its quantiles a different resolution
+from the coordinator and sidecar, so compare them per component rather than joining on `le`.
+
+The histograms are process-wide and are built once during metric registration, which happens
 after the configuration file is parsed, so this is a global setting rather than a plugin
-parameter. Edges are in seconds and must be finite, positive and strictly increasing, and a
-ladder is limited to 64 edges; the `+Inf` bucket is implicit, and an invalid list fails startup
-rather than falling back silently. **A histogram whose key is omitted uses the refined default
-edges described above**, and setting one key does not change the other. An explicitly empty
-list is rejected, so a typo cannot silently restore the defaults.
+parameter. Edges must be finite, positive and strictly increasing; a ladder is limited to 64
+edges and the `+Inf` bucket is implicit. A histogram whose name is omitted keeps its built-in
+edges. An explicitly empty list is rejected, so a typo cannot silently restore the defaults.
+Configuration reload leaves the bucket layout unchanged.
+
+`metrics.requestTPOTBuckets` and `metrics.requestITLBuckets` are deprecated and equivalent to
+the entries for `llm_d_epp_request_streaming_tpot_seconds` and
+`llm_d_epp_request_streaming_itl_seconds` in `histogramBuckets`. Setting the same histogram
+both ways is rejected.
 
 Longer ladders increase series cardinality and can affect rolling-upgrade query windows:
 
 - **Cardinality.** Every edge is one more series per label combination, on top of `_sum` and
   `_count`, so the cost scales with the number of distinct
   `model_name`/`target_model_name`/`fairness_id`/`priority`/`api_surface` combinations a deployment produces.
-  The 64-edge limit bounds that growth; it leaves room above both default ladders, which have
-  25 and 21 edges.
+  The 64-edge limit bounds that growth.
 - **Rolling upgrades.** Pods on the old and new layouts expose different `le` sets at the same
   time, so a query window spanning both can combine two bucket layouts until the rollout
   finishes.
@@ -1714,8 +1757,9 @@ request.
 series. The mapping differs from the conventions in these points:
 
 - The histograms keep the EPP bucket edges instead of the conventions' advisory boundaries, because
-  a Collector cannot re-bucket a histogram. `metrics.requestITLBuckets` sets the
-  `time_per_output_chunk` edges; see [Streaming latency buckets](#streaming-latency-buckets).
+  a Collector cannot re-bucket a histogram. The `llm_d_epp_request_streaming_itl_seconds` entry in
+  `metrics.histogramBuckets` sets the `time_per_output_chunk` edges; see
+  [Histogram buckets](#histogram-buckets).
 - `error.type` is not set. A model server error response is counted in
   `gen_ai.client.inference.duration` without it. Interrupted requests and requests the EPP rejects
   before dispatch are not recorded.
