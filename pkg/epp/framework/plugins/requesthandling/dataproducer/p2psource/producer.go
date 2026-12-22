@@ -612,9 +612,11 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		kv = []any{"requestID", request.RequestID}
 	}
 	_, role := prefixmetrics.PredictionTarget(schedulingResult)
+	decision := attrprefix.P2PSourceDecision{EndpointRole: role}
 	defer func() {
 		recordDecision(p.typedName.Name, role, outcome)
-		request.PutAttribute(p.decisionDataKey, attrprefix.P2PSourceDecision{Outcome: outcome, EndpointRole: role})
+		decision.Outcome = outcome
+		request.PutAttribute(p.decisionDataKey, decision)
 		if p.pluginState != nil && request.RequestID != "" {
 			p.pluginState.Write(request.RequestID, decisionStateKey,
 				&decisionState{role: role, outcome: outcome, costMargin: costMargin})
@@ -724,6 +726,16 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		return nil
 	}
 	outcome = "pulled"
+	if c := p.costModel; prefillPicked && c != nil {
+		// Queue waits and fleet savings affect the pull decision but do not
+		// consume transfer bandwidth or prefill compute.
+		transferUS := c.TransferFixedMs*1000 + float64(delta)*c.TransferMicrosecondsPerToken
+		transferTokens := math.Ceil(transferUS / c.PrefillMicrosecondsPerToken)
+		if transferTokens < float64(delta) {
+			decision.PrefillProfile = prefillProfile
+			decision.EffectiveCachedTokens = best.cachedTokens - int(transferTokens)
+		}
+	}
 	recordPredictedPulledTokens(p.typedName.Name, role, delta)
 	routing.SetRoutingHeader(request.Headers, routing.KVCacheSourceHeader, net.JoinHostPort(best.address, strconv.Itoa(best.p2pPort)))
 	if logDecision {

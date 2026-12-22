@@ -77,6 +77,8 @@ type Config struct {
 	// to the approximate-prefix producer; set it to a precise-prefix-cache
 	// producer's instance name to discount against precise cache state instead.
 	PrefixMatchInfoProducerName string `json:"prefixMatchInfoProducerName,omitempty"`
+	// P2PSourceProducerName selects the peer pull decision used at dispatch.
+	P2PSourceProducerName string `json:"p2pSourceProducerName,omitempty"`
 	// SyncCrossReplicaState controls whether this producer's in-flight load is
 	// synchronized across EPP replicas when a cross-replica syncer is configured.
 	// Unset defaults to true; set false to keep the load local to this replica.
@@ -215,6 +217,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
 		syncDK:                    syncDK,
 		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
+		p2pDecisionDK:             attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(cfg.P2PSourceProducerName),
 		uncachedRequestTokensDk:   attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name),
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
 		syncCrossReplicaState:     syncCrossReplicaState,
@@ -264,6 +267,7 @@ type InFlightLoadProducer struct {
 	// overwriting p.dk while preserving synced counters and stale fallback.
 	syncDK                  fwkplugin.DataKey
 	prefixMatchInfoDK       fwkplugin.DataKey
+	p2pDecisionDK           fwkplugin.DataKey
 	uncachedRequestTokensDk fwkplugin.DataKey
 	// uncachedRequestTokensSlot pins the UncachedRequestTokens value type
 	// so a future drift surfaces at the assignment boundary, not when a
@@ -682,6 +686,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 	}
 
+	pull, _ := fwksched.ReadRequestAttribute[attrprefix.P2PSourceDecision](request, p.p2pDecisionDK)
 	tracked := false
 	for profileName, profileResult := range result.ProfileResults {
 		if profileResult == nil || len(profileResult.TargetEndpoints) == 0 {
@@ -702,6 +707,10 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		// match-length and the input length are in the same units; fall back to
 		// the (estimated) input tokens otherwise.
 		tokens := p.estimateRequestTokens(endpoint, request, inputTokens)
+		if pull.EffectiveCachedTokens > 0 && profileName == pull.PrefillProfile && endpointHasPrefillOnlyRole(endpoint) {
+			// The peer and local hits cover overlapping prefixes.
+			tokens = min(tokens, nonNeg(inputTokens-int64(pull.EffectiveCachedTokens)))
+		}
 
 		tokenCounter := p.tokenTracker.add(eid, tokens)
 		pendingCounter := p.pendingTracker.inc(eid)
@@ -1185,6 +1194,7 @@ func (p *InFlightLoadProducer) Consumes() fwkplugin.DataDependencies {
 	}
 	optional := map[fwkplugin.DataKey]any{
 		p.prefixMatchInfoDK:       attrprefix.PrefixCacheMatchInfo{},
+		p.p2pDecisionDK:           attrprefix.P2PSourceDecision{},
 		outlenbucket.AttributeKey: outlenbucket.Bucket(0),
 	}
 	if p.engineLoadAttributeKey != "" {

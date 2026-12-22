@@ -46,6 +46,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
@@ -129,7 +130,7 @@ func TestInFlightLoadProducer_PrefixMatchInfoProducerName(t *testing.T) {
 	t.Parallel()
 
 	const preciseName = "precise-prefix-cache-producer"
-	raw, err := json.Marshal(Config{PrefixMatchInfoProducerName: preciseName})
+	raw, err := json.Marshal(Config{PrefixMatchInfoProducerName: preciseName, P2PSourceProducerName: "peer"})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -144,6 +145,7 @@ func TestInFlightLoadProducer_PrefixMatchInfoProducerName(t *testing.T) {
 	require.Contains(t, producer.Consumes().Optional, preciseKey)
 	require.NotContains(t, producer.Consumes().Required, preciseKey)
 	require.NotContains(t, producer.Consumes().Optional, attrprefix.PrefixCacheMatchInfoDataKey)
+	require.Contains(t, producer.Consumes().Optional, attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName("peer"))
 
 	// The discount reads PrefixCacheMatchInfo from the configured producer's key
 	// (indexed 2*4=8, matched 1*4=4 -> uncached 4).
@@ -1041,6 +1043,75 @@ func TestInFlightLoadProducer_ExcludeOutputTokens_SingleChunk(t *testing.T) {
 	producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true, EndOfStream: true}, nil)
 	require.Equal(t, int64(0), producer.requestTracker.get(endpointID))
 	require.Equal(t, int64(0), producer.tokenTracker.get(endpointID))
+}
+
+func TestPrefillPeerDecisionOrder(t *testing.T) {
+	load := newTestProducer(t)
+	peer := p2psource.New(p2psource.PluginType, p2psource.Config{})
+	cache := &cacheMatchTestProducer{key: attrprefix.PrefixCacheMatchInfoDataKey}
+	ordered, err := datagraph.ValidateAndOrderDataDependencies([]fwkplugin.Plugin{load, peer, cache, &tokenStubProducer{}})
+	require.NoError(t, err)
+	require.Contains(t, ordered, peer.TypedName().String())
+	require.Less(t, slices.Index(ordered, peer.TypedName().String()), slices.Index(ordered, load.TypedName().String()))
+}
+
+func TestPrefillPeerCharge(t *testing.T) {
+	model := &p2psource.CostModelConfig{
+		PrefillMicrosecondsPerToken: 25, TransferMicrosecondsPerToken: 0.7, TransferFixedMs: 10,
+	}
+	for _, tc := range []struct {
+		name        string
+		local, peer int
+		model       *p2psource.CostModelConfig
+		outcome     string
+		want        int64
+	}{
+		{"cold", 0, 0, model, "no-best-match", 102400},
+		{"local", 384, 0, model, "self", 4096},
+		// A 98,304-token pull costs ceil((10000 + 98304 * 0.7) / 25) = 3153 tokens.
+		{"pull", 0, 384, model, "pulled", 4096 + 3153},
+		{"partial_local", 256, 384, model, "pulled", 4096 + 1318},
+		{"declined", 382, 384, &p2psource.CostModelConfig{PrefillMicrosecondsPerToken: 25, TransferFixedMs: 20}, "declined", 4608},
+		{"no_cost_model", 0, 384, nil, "pulled", 102400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			load := newTestProducer(t)
+			peer := p2psource.New(p2psource.PluginType, p2psource.Config{CostModel: tc.model})
+			dst := newEventEndpoint("dst", bylabel.RolePrefill, prefillAddress)
+			src := newEventEndpoint("src", bylabel.RolePrefill, decodeAddress)
+			for ep, blocks := range map[*stubSchedulingEndpoint]int{dst: tc.local, src: tc.peer} {
+				ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(blocks, 400, 256).
+					WithCachedBlocksByTier(map[string]int{"cpu": blocks}))
+			}
+			req := makeTokenRequest(tc.name, 400*256)
+			req.Headers = map[string]string{}
+			req.Body.Payload = fwkrequest.PayloadMap{}
+			res := pdResult(dst, newEventEndpoint("decode", bylabel.RoleDecode, "10.0.0.3"))
+			req.SchedulingResult = res
+			eps := []fwksched.Endpoint{dst, src}
+			require.NoError(t, peer.Produce(ctx, req, eps))
+			require.NoError(t, load.Produce(ctx, req, eps))
+			incoming, ok := dst.Get(load.uncachedRequestTokensDk)
+			require.True(t, ok)
+			require.Equal(t, int64((400-tc.local)*256), incoming.(*attrconcurrency.UncachedRequestTokens).Tokens)
+			require.NoError(t, peer.PreRequest(ctx, req, res))
+			decision, ok := fwksched.ReadRequestAttribute[attrprefix.P2PSourceDecision](req, attrprefix.P2PSourceDecisionDataKey)
+			require.True(t, ok)
+			require.Equal(t, tc.outcome, decision.Outcome)
+			datagraph.RegisterScopeSpecs([]fwkplugin.Plugin{load})
+			scoped, violations := datagraph.ScopeRequest(logr.Discard(), fwkrh.PreRequestExtensionPoint, load, req)
+			require.NoError(t, load.PreRequest(ctx, scoped, res))
+			require.NoError(t, violations.Write())
+			id := fullEndpointName("dst")
+			require.Equal(t, tc.want, load.GetTokens(id))
+			require.Equal(t, int64(1), load.GetRequests(id))
+			require.Equal(t, UnknownOutputTokens, load.GetTokens(fullEndpointName("decode")))
+			load.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true, EndOfStream: true}, nil)
+			require.Zero(t, load.GetTokens(id))
+			require.Zero(t, load.GetRequests(id))
+		})
+	}
 }
 
 // TestInFlightLoadProducer_PrefixCacheDiscount verifies that when PrefixCacheMatchInfo
