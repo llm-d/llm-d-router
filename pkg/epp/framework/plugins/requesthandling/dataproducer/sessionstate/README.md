@@ -76,6 +76,9 @@ The `sessionstate.SessionState` value contains:
 - `WorkingSetTokens`: active-clock working-set footprint `sum max(c_a, i_a)` across active and in-flight threads (3m active-time window, capped at 64 threads).
 - `Threads`: per-thread committed and in-flight token footprints keyed by `thread-id` (falling back to `SessionID` when absent or longer than 256 bytes). Nil while the session's only tracked thread is the `SessionID` thread.
 - `PromptHashesThread`: the thread whose prompt produced `PromptBlockHashes`, `LastCompletionTokens`, and `LastCompletionEndpoint`. A thread replaces the hashes only when no larger thread owns them, so a small subagent turn does not replace the main thread's prefix. Residency estimates add the working set of the other active threads on the bound endpoint.
+- `EvictedTokens`: the part of an idle or acting session's working set that the issuing prefix producer no longer holds on its bound endpoint, computed by the summary refresh. Any later change to the session resets it to zero.
+
+The endpoint session view reports, in O(1) from incrementally maintained counters, `TotalContextTokens()` (sum of `ContextSize()`), `ArchivedTokens()` (the part held by archived sessions with no turn in flight), and `EvictedTokens()` (the sum of `EvictedTokens` over the other sessions).
 
 `SessionState.ContextSize()` returns the session's working-set footprint (`WorkingSetTokens` when per-thread state is tracked, or `max(ContextTokens, InFlightTokens)` for unthreaded snapshots).
 `EstimatePromptTokens(requestSizeBytes)` converts a raw request size in bytes

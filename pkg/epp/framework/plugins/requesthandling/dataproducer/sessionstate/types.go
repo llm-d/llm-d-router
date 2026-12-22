@@ -166,6 +166,7 @@ type SessionState struct {
 	LastCompletionTokens   int64
 	LastCompletionEndpoint string
 	VisitedEndpoints       []string
+	EvictedTokens          int64
 }
 
 // ContextSize returns the session's KV working-set footprint in tokens:
@@ -305,6 +306,43 @@ func (s EndpointSessions) TotalContextTokens() int64 {
 	var total int64
 	for i := range s.static {
 		total += s.static[i].ContextSize()
+	}
+	return total
+}
+
+// ArchivedTokens returns the part of TotalContextTokens held by archived
+// sessions with no turn in flight, which consumers may treat as free capacity.
+func (s EndpointSessions) ArchivedTokens() int64 {
+	if s.bucket != nil {
+		if !s.bucket.alive.Load() {
+			return 0
+		}
+		return s.bucket.archivedTokens.Load()
+	}
+	var total int64
+	for i := range s.static {
+		if s.static[i].Status == LifecycleStatusArchived && s.static[i].InFlightRequests == 0 {
+			total += s.static[i].ContextSize()
+		}
+	}
+	return total
+}
+
+// EvictedTokens returns the part of TotalContextTokens that quiescent sessions
+// no longer hold on the endpoint according to the issuing prefix producer, as
+// of the last summary refresh. It never covers archived or changed sessions.
+func (s EndpointSessions) EvictedTokens() int64 {
+	if s.bucket != nil {
+		if !s.bucket.alive.Load() {
+			return 0
+		}
+		return s.bucket.evictedTokens.Load()
+	}
+	var total int64
+	for i := range s.static {
+		if s.static[i].Status != LifecycleStatusArchived || s.static[i].InFlightRequests > 0 {
+			total += min(max(s.static[i].EvictedTokens, 0), s.static[i].ContextSize())
+		}
 	}
 	return total
 }

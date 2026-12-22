@@ -81,8 +81,9 @@ func newBenchRig(b *testing.B, pods, sessions, capTokens int, grace time.Duratio
 	handle.AddPlugin(agent.TypedName().Name, agent)
 
 	defaultProducers := map[string]string{
-		sessionstate.SessionStateDataKey.String():     sessionstate.SessionStateProducerType,
-		sessionstate.EndpointSessionsDataKey.String(): sessionstate.SessionStateProducerType,
+		sessionstate.SessionStateDataKey.String():           sessionstate.SessionStateProducerType,
+		sessionstate.EndpointSessionsDataKey.String():       sessionstate.SessionStateProducerType,
+		sessionstate.EndpointSessionSummaryDataKey.String(): sessionstate.SessionStateProducerType,
 	}
 	factories := map[string]fwkplugin.FactoryFunc{sessionstate.SessionStateProducerType: sessionstate.Factory}
 	if err := eppdatalayer.CreateMissingDataProducers(ctx, defaultProducers, factories, handle); err != nil {

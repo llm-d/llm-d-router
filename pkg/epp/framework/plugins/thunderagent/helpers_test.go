@@ -119,6 +119,22 @@ func (l *testLedger) prime(eps ...fwkdl.Endpoint) {
 	l.agent.Saturation(context.Background(), eps)
 }
 
+// saturate runs an unstaged Saturation over every live pod, which refreshes
+// local overlays the same way the flow controller's dispatch cycle does.
+func (l *testLedger) saturate() {
+	eps := make([]fwkdl.Endpoint, 0, len(l.pods))
+	for _, ep := range l.pods {
+		eps = append(eps, ep)
+	}
+	l.agent.Saturation(context.Background(), eps)
+}
+
+// expireStale runs an empty prefill-stage Saturation, which drops endpoints
+// from other stages once they are older than endpointStaleAfter.
+func (l *testLedger) expireStale() {
+	l.agent.Saturation(fwkfc.WithSaturationStage(context.Background(), fwkfc.SaturationStagePrefill), nil)
+}
+
 func (l *testLedger) ensureSession(id string) *sessionstate.SessionState {
 	s, ok := l.sessions[id]
 	if !ok {

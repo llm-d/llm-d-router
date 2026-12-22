@@ -61,9 +61,14 @@ type sessionRecord struct {
 	published atomic.Pointer[SessionState]
 
 	// Endpoint bucket accounting state, guarded by SessionStateRegistry.mu.
-	bucket           *endpointBucket
-	accountedTokens  int64
-	visitedEndpoints map[string]struct{}
+	bucket            *endpointBucket
+	accountedTokens   int64
+	accountedArchived int64
+	accountedEvicted  int64
+	visitedEndpoints  map[string]struct{}
+	// version increments on every state change so an eviction credit computed
+	// from an older snapshot is discarded. Guarded by SessionStateRegistry.mu.
+	version uint64
 }
 
 func (record *sessionRecord) syncVisitedEndpointsLocked() {
@@ -223,9 +228,14 @@ type endpointBucket struct {
 	records     map[string]*sessionRecord // guarded by registry.mu
 	byID        sync.Map                  // sessionID -> *sessionRecord
 	totalTokens atomic.Int64
-	cached      atomic.Pointer[[]SessionState]
-	summary     atomic.Pointer[EndpointSessionSummary]
-	alive       atomic.Bool
+	// archivedTokens and evictedTokens are the parts of totalTokens held by
+	// archived sessions and by quiescent sessions whose blocks the prefix
+	// index no longer holds, maintained incrementally for O(1) reads.
+	archivedTokens atomic.Int64
+	evictedTokens  atomic.Int64
+	cached         atomic.Pointer[[]SessionState]
+	summary        atomic.Pointer[EndpointSessionSummary]
+	alive          atomic.Bool
 }
 
 func newEndpointBucket(registry *SessionStateRegistry, id string) *endpointBucket {
@@ -520,12 +530,12 @@ func (r *SessionStateRegistry) Lookup(identity string) (SessionState, bool) {
 // snapshotForSummary captures read-only copies of all tracked session states
 // and the active endpoint buckets under one brief lock so summary refresh runs
 // all prefix-cache peeks without holding r.mu.
-func (r *SessionStateRegistry) snapshotForSummary() ([]SessionState, map[string]*endpointBucket) {
+func (r *SessionStateRegistry) snapshotForSummary() ([]SessionState, []uint64, map[string]*endpointBucket) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	if len(r.byEndpoint) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	buckets := make(map[string]*endpointBucket, len(r.byEndpoint))
 	for id, bucket := range r.byEndpoint {
@@ -534,16 +544,44 @@ func (r *SessionStateRegistry) snapshotForSummary() ([]SessionState, map[string]
 		}
 	}
 	if len(buckets) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	// record.state slices (PromptBlockHashes.Hashes, VisitedEndpoints,
 	// InFlightRequestIDs) are replaced rather than mutated in place, so value
 	// copies of record.state are safe to read after unlocking.
 	sessions := make([]SessionState, 0, len(r.sessions))
+	versions := make([]uint64, 0, len(r.sessions))
 	for _, record := range r.sessions {
 		sessions = append(sessions, record.state)
+		versions = append(versions, record.version)
 	}
-	return sessions, buckets
+	return sessions, versions, buckets
+}
+
+// evictionCredit is the non-resident part of one quiescent session's working
+// set on its bound endpoint, computed from a snapshot at version.
+type evictionCredit struct {
+	identity string
+	version  uint64
+	tokens   int64
+}
+
+// applyEvictionCredits records each credit whose session has not changed since
+// its snapshot. Any later state change clears the credit.
+func (r *SessionStateRegistry) applyEvictionCredits(credits []evictionCredit) {
+	if len(credits) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range credits {
+		record, ok := r.sessions[c.identity]
+		if !ok || record.version != c.version || record.state.EvictedTokens == c.tokens {
+			continue
+		}
+		record.state.EvictedTokens = c.tokens
+		r.accountRecordLocked(c.identity, record)
+	}
 }
 
 // RecordDispatch records one request dispatched for the session under its root
@@ -1108,7 +1146,15 @@ func (r *SessionStateRegistry) ensureBucketLocked(endpoint string) *endpointBuck
 	return bucket
 }
 
+// syncRecordLocked publishes a changed record and updates endpoint accounting.
+// A state change invalidates the record's eviction credit.
 func (r *SessionStateRegistry) syncRecordLocked(identity string, record *sessionRecord) {
+	record.version++
+	record.state.EvictedTokens = 0
+	r.accountRecordLocked(identity, record)
+}
+
+func (r *SessionStateRegistry) accountRecordLocked(identity string, record *sessionRecord) {
 	record.publishLocked()
 
 	var target *endpointBucket
@@ -1120,6 +1166,8 @@ func (r *SessionStateRegistry) syncRecordLocked(identity string, record *session
 		delete(old.records, identity)
 		old.byID.Delete(identity)
 		old.totalTokens.Add(-record.accountedTokens)
+		old.archivedTokens.Add(-record.accountedArchived)
+		old.evictedTokens.Add(-record.accountedEvicted)
 		old.cached.Store(nil)
 		if len(old.records) == 0 && (r.registeredEndpoints == nil || r.registeredEndpoints[old.id] == nil) && r.byEndpoint[old.id] == old {
 			old.alive.Store(false)
@@ -1128,6 +1176,8 @@ func (r *SessionStateRegistry) syncRecordLocked(identity string, record *session
 		}
 		record.bucket = nil
 		record.accountedTokens = 0
+		record.accountedArchived = 0
+		record.accountedEvicted = 0
 	}
 
 	if target == nil {
@@ -1147,6 +1197,20 @@ func (r *SessionStateRegistry) syncRecordLocked(identity string, record *session
 	if newTokens != record.accountedTokens {
 		target.totalTokens.Add(newTokens - record.accountedTokens)
 		record.accountedTokens = newTokens
+	}
+	var newArchived, newEvicted int64
+	if record.state.Status == LifecycleStatusArchived && record.state.InFlightRequests == 0 {
+		newArchived = newTokens
+	} else {
+		newEvicted = min(max(record.state.EvictedTokens, 0), newTokens)
+	}
+	if newArchived != record.accountedArchived {
+		target.archivedTokens.Add(newArchived - record.accountedArchived)
+		record.accountedArchived = newArchived
+	}
+	if newEvicted != record.accountedEvicted {
+		target.evictedTokens.Add(newEvicted - record.accountedEvicted)
+		record.accountedEvicted = newEvicted
 	}
 	target.cached.Store(nil)
 }

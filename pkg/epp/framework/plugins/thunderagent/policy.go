@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/sessionstate"
 )
 
@@ -95,6 +96,8 @@ type resolvedSession struct {
 	isBound  bool
 }
 
+// endpointView is one pod's admission projection built under a.mu from a
+// podSnapshot plus the local pause and reservation overlays.
 type endpointView struct {
 	id       string
 	capacity float64
@@ -103,6 +106,26 @@ type endpointView struct {
 	spare    float64
 	hasAttr  bool
 	view     sessionstate.EndpointSessions
+	victims  []sessionstate.SessionState
+}
+
+// podSnapshot holds one pod's session facts read before a.mu is taken, so Pick
+// holds the lock for O(pods + |local| + |candidates|) work without scanning a
+// pod's sessions or taking the registry lock.
+type podSnapshot struct {
+	id       string
+	ep       fwkdl.Endpoint
+	capacity float64
+	view     sessionstate.EndpointSessions
+	hasAttr  bool
+	// base is the pod's active working set in O(1): TotalContextTokens minus
+	// ArchivedTokens and EvictedTokens.
+	base float64
+	// spareRaw and victims cover sessions reclaimable before local overlays
+	// and queued turns are applied; victims are oldest-response first.
+	scanned  bool
+	spareRaw float64
+	victims  []sessionstate.SessionState
 }
 
 func (a *ThunderAgent) ensureLocalLocked(id string) *localSession {
@@ -114,7 +137,7 @@ func (a *ThunderAgent) ensureLocalLocked(id string) *localSession {
 	return l
 }
 
-// boundSessionLocked looks up id on hintEndpoint first in O(1), falling back to
+// boundSessionLocked looks up key on hintEndpoint first in O(1), falling back to
 // per-endpoint lookups when hintEndpoint is empty or stale.
 func (a *ThunderAgent) boundSessionLocked(id, hintEndpoint string) (sessionstate.SessionState, bool) {
 	if id == "" {
@@ -168,7 +191,7 @@ func (a *ThunderAgent) localStateLocked(id string, l *localSession, candByID map
 	}
 	if l != nil && l.reservedUnbound {
 		return resolvedSession{
-			state:    sessionstate.SessionState{TurnsTaken: l.reservedAtTurns},
+			state:    sessionstate.SessionState{SessionID: id, TurnsTaken: l.reservedAtTurns},
 			hasState: true,
 		}
 	}
@@ -183,7 +206,8 @@ func (a *ThunderAgent) refreshOneLocked(id string, l *localSession, res resolved
 	resumed := false
 	if l.paused {
 		switch {
-		case !boundLive:
+		case !boundLive || res.state.Status == sessionstate.LifecycleStatusArchived:
+			// An archived session holds no room, so there is nothing left to pause.
 			l.clearPause()
 		case res.state.TurnsTaken > l.pausedAtTurns:
 			l.clearPause()
@@ -209,6 +233,17 @@ func (a *ThunderAgent) refreshOneLocked(id string, l *localSession, res resolved
 	return resumed
 }
 
+func (a *ThunderAgent) pruneExpiredLocalLocked(now time.Time) {
+	for id, l := range a.local {
+		if !l.reservedUntil.IsZero() && !now.Before(l.reservedUntil) {
+			l.clearReservation()
+		}
+		if l.empty() {
+			delete(a.local, id)
+		}
+	}
+}
+
 func (a *ThunderAgent) refreshLocalLocked(candByID map[string]*candidate, now time.Time) int {
 	if len(a.local) == 0 {
 		return 0
@@ -223,9 +258,74 @@ func (a *ThunderAgent) refreshLocalLocked(candByID map[string]*candidate, now ti
 	return resumed
 }
 
+// sessionFootprint is the room a session holds on its bound pod, in the same
+// units the registry rolls up per endpoint: its working set, less the tokens
+// the prefix index no longer holds for it. An archived session holds none.
+func sessionFootprint(s sessionstate.SessionState) float64 {
+	if s.Status == sessionstate.LifecycleStatusArchived && s.InFlightRequests == 0 {
+		return 0
+	}
+	return float64(max(s.ContextSize()-max(s.EvictedTokens, 0), 0))
+}
+
+// baseLoad is the pod's active working set in O(1) from the registry's
+// incrementally maintained endpoint rollup. It equals the sum of
+// sessionFootprint over the sessions bound to the pod.
+func baseLoad(view sessionstate.EndpointSessions) float64 {
+	return float64(max(view.TotalContextTokens()-view.ArchivedTokens()-view.EvictedTokens(), 0))
+}
+
+// rawReclaimable reports whether s could give up its room, before local
+// overlays and queued turns are considered.
+func (a *ThunderAgent) rawReclaimable(s sessionstate.SessionState, now time.Time) bool {
+	return s.TurnsTaken > 0 && s.InFlightRequests == 0 && s.PendingRequests == 0 && s.ContextSize() > 0 &&
+		s.Status != sessionstate.LifecycleStatusArchived &&
+		now.Sub(s.LastResponseAt) >= a.idleGracePeriod
+}
+
+// endpointSnapshotsLocked copies the tracked endpoints so their session facts
+// can be read after a.mu is released.
+func (a *ThunderAgent) endpointSnapshotsLocked() []podSnapshot {
+	snaps := make([]podSnapshot, 0, len(a.endpoints))
+	for id, entry := range a.endpoints {
+		snaps = append(snaps, podSnapshot{id: id, ep: entry.ep, capacity: entry.capacity})
+	}
+	return snaps
+}
+
+// readPodSnapshots fills each snapshot's O(1) base load, and scans the
+// sessions of the pods scan selects for reclaimable room. It runs without
+// a.mu.
+func (a *ThunderAgent) readPodSnapshots(snaps []podSnapshot, now time.Time, scan func(id string) bool) {
+	for i := range snaps {
+		ps := &snaps[i]
+		ps.view, ps.hasAttr = sessionstate.PeekEndpointSessions(ps.ep)
+		if !ps.hasAttr {
+			continue
+		}
+		ps.base = baseLoad(ps.view)
+		if scan == nil || !scan(ps.id) {
+			continue
+		}
+		ps.scanned = true
+		for _, s := range ps.view.Sessions() {
+			if a.rawReclaimable(s, now) && sessionFootprint(s) > 0 {
+				ps.spareRaw += sessionFootprint(s)
+				ps.victims = append(ps.victims, s)
+			}
+		}
+		slices.SortFunc(ps.victims, func(x, y sessionstate.SessionState) int {
+			if cmp := x.LastResponseAt.Compare(y.LastResponseAt); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(x.SessionID, y.SessionID)
+		})
+	}
+}
+
 func (a *ThunderAgent) sessionLoadDeltaLocked(res resolvedSession, l *localSession, now time.Time) (boundDelta, reservedLoad float64) {
 	if res.isBound {
-		boundDelta = a.footprintLocked(res.state, l, now) - float64(res.state.ContextSize())
+		boundDelta = a.footprintLocked(res.state, l, now) - sessionFootprint(res.state)
 	}
 	if res.hasState && l.reservationLive(res.state, now) && (!res.isBound || res.state.Endpoint != l.reservedEndpoint) {
 		reservedLoad = l.reservedTokens
@@ -233,70 +333,41 @@ func (a *ThunderAgent) sessionLoadDeltaLocked(res resolvedSession, l *localSessi
 	return boundDelta, reservedLoad
 }
 
-// singleEndpointViewLocked builds an endpointView for one pod in O(1 + |local|).
-func (a *ThunderAgent) singleEndpointViewLocked(id string, candByID map[string]*candidate, now time.Time) *endpointView {
-	entry := a.endpoints[id]
-	if entry == nil {
+// buildPoolViewsLocked projects the snapshotted pods in
+// O(pods + |local| + |candidates|): the O(1) base load plus local overlays,
+// and the pre-scanned reclaimable room less sessions that are paused,
+// reserved, or queued.
+func (a *ThunderAgent) buildPoolViewsLocked(now time.Time, candByID map[string]*candidate, snaps []podSnapshot) map[string]*endpointView {
+	if len(snaps) == 0 {
 		return nil
 	}
-	view, hasAttr := sessionstate.PeekEndpointSessions(entry.ep)
-	load := 0.0
-	if hasAttr {
-		load = float64(view.TotalContextTokens())
-	}
-	for sid, l := range a.local {
-		var res resolvedSession
-		if hasAttr {
-			if bs, ok := view.Session(sid); ok {
-				res = resolvedSession{state: bs, hasState: true, isBound: true}
-			}
+	backing := make([]endpointView, 0, len(snaps))
+	pods := make(map[string]*endpointView, len(snaps))
+	for i := range snaps {
+		ps := &snaps[i]
+		entry := a.endpoints[ps.id]
+		if entry == nil || entry.ep != ps.ep {
+			continue
 		}
-		if !res.isBound && l.reservedEndpoint == id {
-			res = a.localStateLocked(sid, l, candByID)
-		}
-		boundDelta, reservedLoad := a.sessionLoadDeltaLocked(res, l, now)
-		if res.isBound && res.state.Endpoint == id {
-			load += boundDelta
-		}
-		if l.reservedEndpoint == id {
-			load += reservedLoad
-		}
-	}
-	pv := &endpointView{
-		id:       id,
-		capacity: entry.capacity,
-		load:     max(load, 0),
-		hasAttr:  hasAttr,
-		view:     view,
-	}
-	pv.room = a.roomLocked(pv)
-	return pv
-}
-
-// buildPoolViewsLocked projects all tracked endpoints in O(pods + |local|).
-func (a *ThunderAgent) buildPoolViewsLocked(now time.Time, candByID map[string]*candidate) map[string]*endpointView {
-	if len(a.endpoints) == 0 {
-		return nil
-	}
-	backing := make([]endpointView, len(a.endpoints))
-	pods := make(map[string]*endpointView, len(a.endpoints))
-	i := 0
-	for id, entry := range a.endpoints {
-		view, hasAttr := sessionstate.PeekEndpointSessions(entry.ep)
-		pv := &backing[i]
-		i++
-		pv.id = id
-		pv.capacity = entry.capacity
-		pv.hasAttr = hasAttr
-		pv.view = view
-		if hasAttr {
-			pv.load = float64(view.TotalContextTokens())
-		}
-		pods[id] = pv
+		backing = append(backing, endpointView{
+			id:       ps.id,
+			capacity: entry.capacity,
+			load:     ps.base,
+			spare:    ps.spareRaw,
+			hasAttr:  ps.hasAttr,
+			view:     ps.view,
+			victims:  ps.victims,
+		})
+		pods[ps.id] = &backing[len(backing)-1]
 	}
 
-	for sid, l := range a.local {
-		res := a.localStateLocked(sid, l, candByID)
+	unreclaimable := func(state sessionstate.SessionState) {
+		if pv := pods[state.Endpoint]; pv != nil && a.rawReclaimable(state, now) {
+			pv.spare -= sessionFootprint(state)
+		}
+	}
+	for id, l := range a.local {
+		res := a.localStateLocked(id, l, candByID)
 		boundDelta, reservedLoad := a.sessionLoadDeltaLocked(res, l, now)
 		if boundDelta != 0 {
 			if pv := pods[res.state.Endpoint]; pv != nil {
@@ -308,18 +379,26 @@ func (a *ThunderAgent) buildPoolViewsLocked(now time.Time, candByID map[string]*
 				pv.load += reservedLoad
 			}
 		}
+		if res.isBound && (l.pausedLive(res.state) || l.reservationLive(res.state, now) || candByID[id] != nil) {
+			unreclaimable(res.state)
+		}
+	}
+	for id, c := range candByID {
+		if a.local[id] == nil && c.isBound {
+			unreclaimable(c.state)
+		}
 	}
 
 	for _, pv := range pods {
 		pv.load = max(pv.load, 0)
+		pv.spare = max(pv.spare, 0)
 		pv.room = a.roomLocked(pv)
-		pv.spare = a.reclaimableTokensLocked(pv, now, candByID)
 	}
 	return pods
 }
 
 func (a *ThunderAgent) footprintLocked(state sessionstate.SessionState, l *localSession, now time.Time) float64 {
-	fp := float64(state.ContextSize())
+	fp := sessionFootprint(state)
 	if l.reservationLive(state, now) && l.reservedEndpoint == state.Endpoint {
 		return max(fp, l.reservedTokens)
 	}
@@ -330,32 +409,19 @@ func (a *ThunderAgent) footprintLocked(state sessionstate.SessionState, l *local
 }
 
 func (a *ThunderAgent) reclaimableLocked(state sessionstate.SessionState, l *localSession, now time.Time, queued map[string]*candidate) bool {
-	if queued[state.SessionID] != nil {
+	id := state.SessionID
+	if queued[id] != nil {
 		return false
 	}
-	if state.TurnsTaken <= 0 || state.InFlightRequests > 0 || state.PendingRequests > 0 || state.ContextSize() <= 0 {
+	if !a.rawReclaimable(state, now) {
 		return false
 	}
-	if l.pausedLive(state) || l.reservationLive(state, now) {
-		return false
-	}
-	return now.Sub(state.LastResponseAt) >= a.idleGracePeriod
+	return !l.pausedLive(state) && !l.reservationLive(state, now)
 }
 
-func (a *ThunderAgent) reclaimableTokensLocked(pv *endpointView, now time.Time, queued map[string]*candidate) float64 {
-	if !pv.hasAttr {
-		return 0
-	}
-	var total float64
-	for _, s := range pv.view.Sessions() {
-		l := a.local[s.SessionID]
-		if a.reclaimableLocked(s, l, now, queued) {
-			total += a.footprintLocked(s, l, now)
-		}
-	}
-	return total
-}
-
+// reclaimLocked pauses the pod's pre-scanned victims, oldest response first,
+// until need fits. A victim whose turn count changed since the scan is
+// skipped, so a session that dispatched in between is never paused.
 func (a *ThunderAgent) reclaimLocked(pv *endpointView, now time.Time, queued map[string]*candidate, need float64) int {
 	room := a.roomLocked(pv)
 	if need <= room || !pv.hasAttr {
@@ -363,31 +429,26 @@ func (a *ThunderAgent) reclaimLocked(pv *endpointView, now time.Time, queued map
 	}
 	deficit := need - room
 
-	var victims []sessionstate.SessionState
-	for _, s := range pv.view.Sessions() {
-		if a.reclaimableLocked(s, a.local[s.SessionID], now, queued) && s.ContextSize() > 0 {
-			victims = append(victims, s)
-		}
-	}
-	slices.SortFunc(victims, func(x, y sessionstate.SessionState) int {
-		if cmp := x.LastResponseAt.Compare(y.LastResponseAt); cmp != 0 {
-			return cmp
-		}
-		return strings.Compare(x.SessionID, y.SessionID)
-	})
-
 	paused := 0
-	for _, v := range victims {
+	for _, v := range pv.victims {
 		if deficit <= 0 {
 			break
 		}
-		l := a.ensureLocalLocked(v.SessionID)
-		fp := a.footprintLocked(v, l, now)
+		id := v.SessionID
+		if !a.reclaimableLocked(v, a.local[id], now, queued) {
+			continue
+		}
+		if live, ok := pv.view.Session(id); !ok || live.TurnsTaken != v.TurnsTaken || live.InFlightRequests > 0 {
+			continue
+		}
+		l := a.ensureLocalLocked(id)
+		fp := sessionFootprint(v)
 		l.endpointHint = pv.id
 		l.paused = true
 		l.pausedAtTurns = v.TurnsTaken
 		pv.load -= fp
 		pv.room += fp
+		pv.spare = max(pv.spare-fp, 0)
 		deficit -= fp
 		paused++
 	}
@@ -411,26 +472,6 @@ func (a *ThunderAgent) deleteEndpointLocked(id string) {
 	}
 }
 
-func (a *ThunderAgent) pruneStaleEndpointsLocked(now time.Time) {
-	for id, entry := range a.endpoints {
-		if now.Sub(entry.updatedAt) > endpointStaleAfter {
-			a.deleteEndpointLocked(id)
-		}
-	}
-}
-
-func (a *ThunderAgent) sweep() {
-	a.mu.Lock()
-	now := a.clock.Now()
-	a.pruneStaleEndpointsLocked(now)
-	resumed := a.refreshLocalLocked(nil, now)
-	a.mu.Unlock()
-
-	if resumed > 0 {
-		a.metrics.resumes.Add(float64(resumed))
-	}
-}
-
 type ledgerSnapshot struct {
 	running   int
 	idle      int
@@ -444,50 +485,62 @@ type endpointSnapshot struct {
 }
 
 // snapshot computes metrics and debug state without mutating policy overlays.
+// Per-session counts are read before a.mu is taken.
 func (a *ThunderAgent) snapshot() ledgerSnapshot {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-
 	now := a.clock.Now()
-	snap := ledgerSnapshot{
-		endpoints: make(map[string]endpointSnapshot, len(a.endpoints)),
-	}
-	loads := make(map[string]float64, len(a.endpoints))
-	liveCaps := make(map[string]float64, len(a.endpoints))
-
+	snaps := make([]podSnapshot, 0, len(a.endpoints))
 	for id, entry := range a.endpoints {
 		if now.Sub(entry.updatedAt) > endpointStaleAfter {
 			continue
 		}
-		liveCaps[id] = entry.capacity
-		view, hasAttr := sessionstate.PeekEndpointSessions(entry.ep)
-		if !hasAttr {
+		snaps = append(snaps, podSnapshot{id: id, ep: entry.ep, capacity: entry.capacity})
+	}
+	a.mu.Unlock()
+
+	snap := ledgerSnapshot{
+		endpoints: make(map[string]endpointSnapshot, len(snaps)),
+	}
+	a.readPodSnapshots(snaps, now, nil)
+	loads := make(map[string]float64, len(snaps))
+	for i := range snaps {
+		ps := &snaps[i]
+		loads[ps.id] = ps.base
+		if !ps.hasAttr {
 			continue
 		}
-		loads[id] = float64(view.TotalContextTokens())
-		for _, s := range view.Sessions() {
+		for _, s := range ps.view.Sessions() {
 			switch {
 			case s.InFlightRequests > 0:
 				snap.running++
-			case a.local[s.SessionID].pausedLive(s):
-				snap.paused++
-			default:
+			case s.Status != sessionstate.LifecycleStatusArchived:
 				snap.idle++
 			}
 		}
 	}
 
-	for sid, l := range a.local {
-		res := a.localStateLocked(sid, l, nil)
+	a.mu.Lock()
+	for id, l := range a.local {
+		res := a.localStateLocked(id, l, nil)
+		if _, live := loads[res.state.Endpoint]; res.isBound && live && l.pausedLive(res.state) &&
+			res.state.InFlightRequests == 0 && res.state.Status != sessionstate.LifecycleStatusArchived {
+			snap.idle--
+			snap.paused++
+		}
 		boundDelta, reservedLoad := a.sessionLoadDeltaLocked(res, l, now)
-		loads[res.state.Endpoint] += boundDelta
-		loads[l.reservedEndpoint] += reservedLoad
+		if _, live := loads[res.state.Endpoint]; live {
+			loads[res.state.Endpoint] += boundDelta
+		}
+		if _, live := loads[l.reservedEndpoint]; live {
+			loads[l.reservedEndpoint] += reservedLoad
+		}
 	}
+	a.mu.Unlock()
 
-	for id, capTokens := range liveCaps {
-		snap.endpoints[id] = endpointSnapshot{
-			workingSet: max(loads[id], 0),
-			capacity:   capTokens,
+	for i := range snaps {
+		snap.endpoints[snaps[i].id] = endpointSnapshot{
+			workingSet: max(loads[snaps[i].id], 0),
+			capacity:   snaps[i].capacity,
 		}
 	}
 	return snap

@@ -45,7 +45,8 @@ import (
 	"github.com/llm-d/llm-d-router/test/utils"
 )
 
-// Consumes requires agent identity plus both session-state-producer outputs,
+// Consumes requires agent identity plus the session state and endpoint session
+// outputs of session-state-producer,
 // so configuration fails when agent-identity is missing and auto-creates
 // session-state-producer when registered as default producer.
 func TestRequiredDependenciesAndAutoCreation(t *testing.T) {
@@ -55,14 +56,16 @@ func TestRequiredDependenciesAndAutoCreation(t *testing.T) {
 	require.Contains(t, consumed, agentidentity.AgentIdentityKey)
 	require.Contains(t, consumed, sessionstate.SessionStateDataKey)
 	require.Contains(t, consumed, sessionstate.EndpointSessionsDataKey)
+	require.Contains(t, a.Consumes().Optional, agentidentity.ThreadIDKey)
 
 	// With session-state-producer provisioned but no agent-identity provider,
 	// missing AgentIdentityKey fails CreateMissingDataProducers.
 	handle := fwkplugin.NewEppHandle(ctx, nil)
 	handle.AddPlugin(a.TypedName().Name, a)
 	defaultProducers := map[string]string{
-		sessionstate.SessionStateDataKey.String():     sessionstate.SessionStateProducerType,
-		sessionstate.EndpointSessionsDataKey.String(): sessionstate.SessionStateProducerType,
+		sessionstate.SessionStateDataKey.String():           sessionstate.SessionStateProducerType,
+		sessionstate.EndpointSessionsDataKey.String():       sessionstate.SessionStateProducerType,
+		sessionstate.EndpointSessionSummaryDataKey.String(): sessionstate.SessionStateProducerType,
 	}
 	factories := map[string]fwkplugin.FactoryFunc{
 		sessionstate.SessionStateProducerType: sessionstate.Factory,
@@ -139,31 +142,28 @@ func TestFactoryParameters(t *testing.T) {
 	}
 }
 
-// Factory starts the policy sweep for the handle's lifetime.
-func TestFactoryStartsSweep(t *testing.T) {
-	origInterval := sweepInterval
-	sweepInterval = 10 * time.Millisecond
-	t.Cleanup(func() { sweepInterval = origInterval })
+// Saturation prunes stale endpoints and expired reservations lazily without a
+// background polling loop.
+func TestSaturationPrunesStaleEndpointsAndExpiredReservations(t *testing.T) {
+	l := newTestLedger(testConfig())
+	podA := l.pod("pod-a", 0, 0)
+	l.prime(podA)
+	q := l.makeQueue("s1", l.now(), 400)
+	require.Equal(t, q, pick(t, l.agent, q))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	p, err := Factory(ThunderAgentPluginType, nil, utils.NewTestHandle(ctx))
-	require.NoError(t, err)
-	a := p.(*ThunderAgent)
-
-	// Seed a stale endpoint directly; the background sweep removes it.
-	a.mu.Lock()
-	a.endpoints["default/pod-stale"] = &trackedEndpoint{
-		updatedAt: time.Now().Add(-2 * endpointStaleAfter),
+	l.agent.mu.Lock()
+	l.agent.endpoints["default/pod-stale"] = &trackedEndpoint{
+		updatedAt: l.now().Add(-2 * endpointStaleAfter),
 	}
-	a.mu.Unlock()
+	l.agent.mu.Unlock()
 
-	require.Eventually(t, func() bool {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		return len(a.endpoints) == 0
-	}, 5*time.Second, 10*time.Millisecond)
+	l.step(reservationTTL + time.Second)
+	l.prime(podA)
+
+	l.agent.mu.Lock()
+	defer l.agent.mu.Unlock()
+	require.NotContains(t, l.agent.endpoints, "default/pod-stale")
+	require.Empty(t, l.agent.local)
 }
 
 // DumpState reports counts and per-endpoint totals but no session ids.
@@ -213,8 +213,9 @@ func TestEndToEndWithRealSessionStateProducer(t *testing.T) {
 	handle.AddPlugin(agent.TypedName().Name, agent)
 
 	defaultProducers := map[string]string{
-		sessionstate.SessionStateDataKey.String():     sessionstate.SessionStateProducerType,
-		sessionstate.EndpointSessionsDataKey.String(): sessionstate.SessionStateProducerType,
+		sessionstate.SessionStateDataKey.String():           sessionstate.SessionStateProducerType,
+		sessionstate.EndpointSessionsDataKey.String():       sessionstate.SessionStateProducerType,
+		sessionstate.EndpointSessionSummaryDataKey.String(): sessionstate.SessionStateProducerType,
 	}
 	factories := map[string]fwkplugin.FactoryFunc{
 		sessionstate.SessionStateProducerType: sessionstate.Factory,
@@ -360,7 +361,7 @@ func TestEndToEndWithRealSessionStateProducer(t *testing.T) {
 }
 
 // TestConcurrentEndToEndLifecycle exercises concurrent sessionstate lifecycle
-// updates alongside Saturation, Pick, Score, snapshot, and sweep under -race.
+// updates alongside Saturation, Pick, Score, and snapshot under -race.
 func TestConcurrentEndToEndLifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -379,8 +380,9 @@ func TestConcurrentEndToEndLifecycle(t *testing.T) {
 	handle.AddPlugin(agent.TypedName().Name, agent)
 
 	defaultProducers := map[string]string{
-		sessionstate.SessionStateDataKey.String():     sessionstate.SessionStateProducerType,
-		sessionstate.EndpointSessionsDataKey.String(): sessionstate.SessionStateProducerType,
+		sessionstate.SessionStateDataKey.String():           sessionstate.SessionStateProducerType,
+		sessionstate.EndpointSessionsDataKey.String():       sessionstate.SessionStateProducerType,
+		sessionstate.EndpointSessionSummaryDataKey.String(): sessionstate.SessionStateProducerType,
 	}
 	factories := map[string]fwkplugin.FactoryFunc{
 		sessionstate.SessionStateProducerType: sessionstate.Factory,
@@ -474,7 +476,6 @@ func TestConcurrentEndToEndLifecycle(t *testing.T) {
 			epsMu.RUnlock()
 			_ = agent.Saturation(ctx, eps)
 			_ = agent.snapshot()
-			agent.sweep()
 			if i%5 == 0 {
 				runtime.ReleaseEndpoint(curB)
 				curB = runtime.NewEndpoint(ctx, &fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "default", Name: "pod-b"}})

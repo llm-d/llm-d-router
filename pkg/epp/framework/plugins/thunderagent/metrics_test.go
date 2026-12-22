@@ -48,7 +48,7 @@ func TestLedgerGaugesWithoutTraffic(t *testing.T) {
 
 	l.evict("s1")
 	l.step(2 * endpointStaleAfter)
-	l.agent.sweep()
+	l.expireStale()
 
 	require.Equal(t, map[string]float64{
 		`sessions{state="idle"}`:    0,

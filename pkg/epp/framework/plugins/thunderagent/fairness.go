@@ -41,6 +41,7 @@ func (a *ThunderAgent) NewState(_ context.Context) any { return nil }
 type candidate struct {
 	queue     fwkfc.FlowQueueAccessor
 	id        string
+	thread    string
 	sizeBytes int
 	class     sessionClass
 	// tokens is the session's size once PreRequest charges this turn.
@@ -50,6 +51,8 @@ type candidate struct {
 	hasState      bool
 	isBound       bool
 	state         sessionstate.SessionState
+	inFlightView  sessionstate.SessionInFlightView
+	hasInFlight   bool
 	boundEndpoint string
 	fitPod        *endpointView
 }
@@ -87,6 +90,7 @@ func (a *ThunderAgent) Pick(ctx context.Context, band fwkfc.PriorityBandAccessor
 	}
 	now := a.clock.Now()
 
+	reader := a.sessionReader()
 	var candidates []candidate
 	band.IterateQueues(func(queue fwkfc.FlowQueueAccessor) bool {
 		if queue == nil || queue.Len() == 0 {
@@ -105,10 +109,14 @@ func (a *ThunderAgent) Pick(ctx context.Context, band fwkfc.PriorityBandAccessor
 		)
 		if id != "" {
 			state, hasState = sessionstate.ReadSessionState(ir)
+			if !hasState && reader != nil {
+				state, hasState = reader.Lookup(id)
+			}
 		}
 		candidates = append(candidates, candidate{
 			queue:     queue,
 			id:        id,
+			thread:    threadID(ir, id),
 			sizeBytes: headSizeBytes(head),
 			wait:      wait,
 			starving:  a.forceAdmitTimeout > 0 && wait >= a.forceAdmitTimeout,
@@ -122,7 +130,25 @@ func (a *ThunderAgent) Pick(ctx context.Context, band fwkfc.PriorityBandAccessor
 		return nil, nil //nolint:nilnil
 	}
 
+	if reader != nil {
+		inFlightByID := make(map[string]sessionstate.SessionInFlightView)
+		for i := range candidates {
+			c := &candidates[i]
+			if c.id == "" || !c.hasState || c.state.InFlightRequests == 0 {
+				continue
+			}
+			if iv, ok := inFlightByID[c.id]; ok {
+				c.inFlightView, c.hasInFlight = iv, true
+			} else if iv, ok := reader.InFlight(c.id); ok {
+				inFlightByID[c.id] = iv
+				c.inFlightView, c.hasInFlight = iv, true
+			}
+		}
+	}
+
 	candByID := make(map[string]*candidate, len(candidates))
+	scanAll := false
+	scanPods := make(map[string]bool)
 	for i := range candidates {
 		c := &candidates[i]
 		if c.id == "" {
@@ -131,22 +157,29 @@ func (a *ThunderAgent) Pick(ctx context.Context, band fwkfc.PriorityBandAccessor
 		if prev := candByID[c.id]; prev == nil || (!prev.hasState && c.hasState) {
 			candByID[c.id] = c
 		}
-	}
-
-	a.mu.Lock()
-	resumed := a.refreshLocalLocked(candByID, now)
-	needFit := false
-	for i := range candidates {
-		a.classifyLocked(&candidates[i], now)
-		if candidates[i].class != classAdmitted {
-			needFit = true
+		if !c.hasState || c.state.Endpoint == "" {
+			scanAll = true
+		} else {
+			scanPods[c.state.Endpoint] = true
 		}
 	}
 
-	var pods map[string]*endpointView
-	if needFit {
-		pods = a.buildPoolViewsLocked(now, candByID)
+	// Session facts are read before a.mu is taken: the base load is O(1) per
+	// pod, and only pods a candidate may need room on are scanned for
+	// reclaimable sessions.
+	a.mu.Lock()
+	snaps := a.endpointSnapshotsLocked()
+	a.mu.Unlock()
+	a.readPodSnapshots(snaps, now, func(id string) bool { return scanAll || scanPods[id] })
+
+	a.mu.Lock()
+	a.pruneExpiredLocalLocked(now)
+	resumed := a.refreshLocalLocked(candByID, now)
+	for i := range candidates {
+		a.classifyLocked(&candidates[i], now)
 	}
+
+	pods := a.buildPoolViewsLocked(now, candByID, snaps)
 
 	var best *candidate
 	for i := range candidates {
@@ -218,7 +251,7 @@ func (a *ThunderAgent) classifyLocked(c *candidate, now time.Time) {
 	}
 	l := a.local[c.id]
 	if !ok && l != nil && l.reservedUnbound {
-		state = sessionstate.SessionState{TurnsTaken: l.reservedAtTurns}
+		state = sessionstate.SessionState{SessionID: c.id, TurnsTaken: l.reservedAtTurns}
 	}
 	c.state = state
 	c.hasState = ok
@@ -235,7 +268,10 @@ func (a *ThunderAgent) classifyLocked(c *candidate, now time.Time) {
 	}
 
 	switch {
-	case c.boundEndpoint != "" && l.pausedLive(state):
+	case c.boundEndpoint != "" && (l.pausedLive(state) ||
+		(state.Status == sessionstate.LifecycleStatusArchived && state.InFlightRequests == 0)):
+		// A waking archived session holds no room, so like a paused one it
+		// dispatches only once its pod has room for it.
 		c.class = classPaused
 	case c.boundEndpoint != "":
 		c.class = classAdmitted
@@ -246,16 +282,33 @@ func (a *ThunderAgent) classifyLocked(c *candidate, now time.Time) {
 		c.class = classNew
 	}
 
-	var committed, inflight int64
-	if ok {
-		committed = state.ContextTokens
-		inflight = state.InFlightTokens
-	}
-	prevInflight := 0.0
+	estimate := sessionstate.EstimatePromptTokens(c.sizeBytes)
+	var prevInflight int64
 	if l.reservationLive(state, now) && c.boundEndpoint != "" && l.reservedEndpoint == c.boundEndpoint {
-		prevInflight = l.reservedInflight
+		prevInflight = int64(l.reservedInflight)
 	}
-	c.tokens = max(float64(committed), float64(inflight)+prevInflight+float64(sessionstate.EstimatePromptTokens(c.sizeBytes)))
+	if !ok {
+		c.tokens = float64(prevInflight + estimate)
+		return
+	}
+	// A reserved turn not yet charged by PreRequest shares the thread's charge
+	// with this one, so the session is projected once at max(c, i+prev+est).
+	tokens := state.WorkingSetSizeAfterCharge(c.thread, prevInflight+estimate, now)
+	if c.hasInFlight && c.inFlightView.FromLoadReader && c.boundEndpoint != "" {
+		// Tokenized prompts on the bound pod that exceed the byte estimates the
+		// registry charged grow the projection. Targets on other pods, such as a
+		// P/D prefill pod, are not charged here.
+		var onPod int64
+		for _, r := range c.inFlightView.Requests {
+			for _, t := range r.Targets {
+				if t.EndpointID == c.boundEndpoint {
+					onPod += t.PromptTokens
+				}
+			}
+		}
+		tokens += max(onPod-state.InFlightTokens, 0)
+	}
+	c.tokens = float64(tokens)
 }
 
 // fitsLocked reports whether c may dispatch under the current pod room, or
@@ -313,10 +366,7 @@ func (a *ThunderAgent) admitLocked(best *candidate, pods map[string]*endpointVie
 		if id == "" {
 			return nil
 		}
-		if pods != nil {
-			return pods[id]
-		}
-		return a.singleEndpointViewLocked(id, candByID, now)
+		return pods[id]
 	}
 
 	var targetPod *endpointView

@@ -59,11 +59,11 @@ func TestPrefillPodWarningLoggedOncePerPod(t *testing.T) {
 	require.Empty(t, a.prefillSeen)
 	a.mu.Unlock()
 
-	// Expiring a staged prefill pod via sweep also prunes prefillSeen.
+	// Expiring a staged prefill pod via a decode-stage Saturation call also prunes prefillSeen.
 	prefillCtx := fwkfc.WithSaturationStage(ctx, fwkfc.SaturationStagePrefill)
 	a.Saturation(prefillCtx, []fwkdl.Endpoint{prefill})
 	l.step(endpointStaleAfter + time.Second)
-	a.sweep()
+	a.Saturation(fwkfc.WithSaturationStage(ctx, fwkfc.SaturationStageDecode), nil)
 	a.mu.Lock()
 	require.Empty(t, a.prefillSeen)
 	a.mu.Unlock()

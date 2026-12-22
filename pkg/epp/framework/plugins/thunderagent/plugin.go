@@ -50,17 +50,19 @@ import (
 const ThunderAgentPluginType = "thunder-agent"
 
 var (
-	_ fwkplugin.ConsumerPlugin = &ThunderAgent{}
-	_ fwkplugin.StateDumper    = &ThunderAgent{}
-	_ fwksched.Scorer          = &ThunderAgent{}
-	_ fwkfc.SaturationDetector = &ThunderAgent{}
-	_ fwkfc.FairnessPolicy     = &ThunderAgent{}
+	_ fwkplugin.ConsumerPlugin            = &ThunderAgent{}
+	_ fwkplugin.StateDumper               = &ThunderAgent{}
+	_ fwksched.Scorer                     = &ThunderAgent{}
+	_ fwkfc.SaturationDetector            = &ThunderAgent{}
+	_ fwkfc.FairnessPolicy                = &ThunderAgent{}
+	_ sessionstate.SessionEventSubscriber = &ThunderAgent{}
 )
 
 // ThunderAgent is a single named instance shared by every hookup, so all of
 // them read and write the same admission policy state.
 type ThunderAgent struct {
 	typedName fwkplugin.TypedName
+	handle    fwkplugin.Handle
 	clock     clock.PassiveClock
 
 	fallbackCapacityTokens float64
@@ -76,8 +78,9 @@ type ThunderAgent struct {
 	metrics *thunderMetrics
 }
 
-// Factory builds a ThunderAgent from raw plugin parameters, registers its
-// metrics and starts the policy state sweep for the plugin's lifetime.
+// Factory builds a ThunderAgent from raw plugin parameters and registers its
+// metrics. Policy state updates reactively via SessionEventSubscriber rather
+// than background polling.
 func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	cfg := defaultConfig()
 	if rawParameters != nil {
@@ -89,39 +92,25 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		return nil, fmt.Errorf("invalid parameters of the '%s' plugin: %w", ThunderAgentPluginType, err)
 	}
 
-	a := newThunderAgent(name, cfg)
+	a := newThunderAgentWithHandle(name, cfg, clock.RealClock{}, handle)
 	if handle != nil {
 		if reg := handle.Metrics(); reg != nil {
 			if err := a.metrics.register(reg); err != nil {
 				return nil, fmt.Errorf("failed to register metrics of the '%s' plugin: %w", ThunderAgentPluginType, err)
 			}
 		}
-		go a.runSweep(handle.Context(), sweepInterval)
 	}
 	return a, nil
 }
 
-// runSweep runs the local state sweep every interval until ctx is cancelled.
-func (a *ThunderAgent) runSweep(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			a.sweep()
-		}
-	}
-}
-
-func newThunderAgent(name string, cfg Config) *ThunderAgent {
-	return newThunderAgentWithClock(name, cfg, clock.RealClock{})
-}
-
 func newThunderAgentWithClock(name string, cfg Config, clk clock.PassiveClock) *ThunderAgent {
+	return newThunderAgentWithHandle(name, cfg, clk, nil)
+}
+
+func newThunderAgentWithHandle(name string, cfg Config, clk clock.PassiveClock, handle fwkplugin.Handle) *ThunderAgent {
 	a := &ThunderAgent{
 		typedName:              fwkplugin.TypedName{Type: ThunderAgentPluginType, Name: name},
+		handle:                 handle,
 		clock:                  clk,
 		fallbackCapacityTokens: float64(cfg.FallbackCapacityTokens),
 		usableCapacityRatio:    cfg.UsableCapacityRatio,
@@ -139,8 +128,9 @@ func (a *ThunderAgent) TypedName() fwkplugin.TypedName {
 	return a.typedName
 }
 
-// Consumes declares agent identity and session-state-producer outputs as
-// required inputs so configuration loading auto-provisions or validates them.
+// Consumes declares agent id and session-state-producer outputs as
+// required inputs so configuration loading auto-provisions or validates them,
+// and thread-id as optional for per-subagent sizing.
 func (a *ThunderAgent) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
@@ -148,7 +138,27 @@ func (a *ThunderAgent) Consumes() fwkplugin.DataDependencies {
 			sessionstate.SessionStateDataKey:     sessionstate.SessionState{},
 			sessionstate.EndpointSessionsDataKey: sessionstate.EndpointSessions{},
 		},
+		Optional: map[fwkplugin.DataKey]any{
+			agentidentity.ThreadIDKey: "",
+		},
 	}
+}
+
+func (a *ThunderAgent) sessionReader() sessionstate.SessionReader {
+	if a.handle == nil {
+		return nil
+	}
+	if plg := a.handle.Plugin(sessionstate.SessionStateProducerType); plg != nil {
+		if r, ok := plg.(sessionstate.SessionReader); ok {
+			return r
+		}
+	}
+	for _, plg := range a.handle.GetAllPlugins() {
+		if r, ok := plg.(sessionstate.SessionReader); ok {
+			return r
+		}
+	}
+	return nil
 }
 
 // sessionID returns the session identifier published by the agent-identity
@@ -161,6 +171,41 @@ func sessionID(request *fwksched.InferenceRequest) string {
 	}
 	id, _ := fwksched.ReadRequestAttribute[string](request, agentidentity.AgentIdentityKey)
 	return id
+}
+
+func threadID(request *fwksched.InferenceRequest, session string) string {
+	if request == nil {
+		return session
+	}
+	id, ok := fwksched.ReadRequestAttribute[string](request, agentidentity.ThreadIDKey)
+	if !ok {
+		return session
+	}
+	return sessionstate.NormalizeThreadID(id, session)
+}
+
+// OnSessionEvent updates local pause and reservation policy overlays when
+// session-state-producer publishes lifecycle or endpoint-transfer events.
+// Events are delivered asynchronously, so the overlay is refreshed against the
+// session's current state rather than the event's snapshot, which a newer
+// pause or reservation may have superseded.
+func (a *ThunderAgent) OnSessionEvent(_ context.Context, event sessionstate.SessionEvent) {
+	if event.SessionID == "" {
+		return
+	}
+	now := a.clock.Now()
+	a.mu.Lock()
+	l := a.local[event.SessionID]
+	if l == nil {
+		a.mu.Unlock()
+		return
+	}
+	res := a.localStateLocked(event.SessionID, l, nil)
+	resumed := a.refreshOneLocked(event.SessionID, l, res, true, now)
+	a.mu.Unlock()
+	if resumed {
+		a.metrics.resumes.Inc()
+	}
 }
 
 // stateDump is the snapshot returned by DumpState. Session ids come from

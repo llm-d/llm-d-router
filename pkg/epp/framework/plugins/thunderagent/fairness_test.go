@@ -266,12 +266,12 @@ func TestPausedResumesOnlyOnItsOwnPod(t *testing.T) {
 	require.Equal(t, float64(500), l.endpointTokens("pod-a"))
 	require.Equal(t, float64(0), testutil.ToFloat64(l.agent.metrics.resumes))
 
-	// Dispatching and completing the turn confirms the resume once across sweeps.
+	// Dispatching and completing the turn confirms the resume once across Saturation calls.
 	l.runTurn("s2", "pod-a", 2000, 550)
-	l.agent.sweep()
+	l.saturate()
 	require.False(t, l.isPaused("s2"))
 	require.Equal(t, float64(1), testutil.ToFloat64(l.agent.metrics.resumes))
-	l.agent.sweep()
+	l.saturate()
 	require.Equal(t, float64(1), testutil.ToFloat64(l.agent.metrics.resumes))
 }
 
@@ -323,8 +323,8 @@ func TestReservationPreventsDoubleAdmit(t *testing.T) {
 	// 80 of the 100 are reserved for s2; s3 no longer fits.
 	require.Nil(t, pick(t, l.agent, q3))
 
-	// A sweep before the reservation expires keeps it.
-	l.agent.sweep()
+	// A Saturation call before the reservation expires keeps it.
+	l.saturate()
 	l.prime(podA)
 	require.Nil(t, pick(t, l.agent, q3))
 

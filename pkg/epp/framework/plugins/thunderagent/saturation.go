@@ -108,6 +108,7 @@ func (a *ThunderAgent) Saturation(ctx context.Context, endpoints []fwkdl.Endpoin
 			a.deleteEndpointLocked(id)
 		}
 	}
+	a.pruneExpiredLocalLocked(now)
 	resumed := a.refreshLocalLocked(nil, now)
 	a.mu.Unlock()
 

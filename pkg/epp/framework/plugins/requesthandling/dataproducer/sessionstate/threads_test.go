@@ -449,3 +449,54 @@ func TestPerThreadClearsPromptHashesWhenOwnerPruned(t *testing.T) {
 	assert.Empty(t, state.PromptHashesThread)
 	assert.Empty(t, state.PromptBlockHashes.Hashes)
 }
+
+// Archived and evicted rollups are maintained incrementally per endpoint
+// across archive, wake-up, credit, state change, move, and eviction.
+func TestEndpointArchivedAndEvictedRollups(t *testing.T) {
+	t.Parallel()
+
+	r, now := newClockedRegistry(time.Unix(1000, 0))
+	viewA := r.RegisterEndpoint("default/pod-a", testDLEndpoint(testEndpoint()))
+
+	require.True(t, r.RecordDispatch("s1", "a1", "default/pod-a", 100, attrprefix.PromptBlockHashes{}))
+	r.RecordResponse("s1", "a1", true, TurnUsage{TotalTokens: 700}, ResponseSignal{})
+	require.True(t, r.RecordDispatch("s2", "b1", "default/pod-a", 100, attrprefix.PromptBlockHashes{}))
+	r.RecordResponse("s2", "b1", true, TurnUsage{TotalTokens: 400}, ResponseSignal{})
+	assert.Equal(t, int64(1100), viewA.TotalContextTokens())
+	assert.Zero(t, viewA.ArchivedTokens())
+
+	_, ok := r.Archive("s1")
+	require.True(t, ok)
+	assert.Equal(t, int64(700), viewA.ArchivedTokens())
+
+	// Waking s1 moves its tokens back into the active set.
+	require.True(t, r.RecordDispatch("s1", "a2", "default/pod-a", 100, attrprefix.PromptBlockHashes{}))
+	assert.Zero(t, viewA.ArchivedTokens())
+	r.RecordResponse("s1", "a2", true, TurnUsage{TotalTokens: 750}, ResponseSignal{})
+
+	// A credit from a current snapshot applies; one from a stale snapshot does not.
+	sessions, versions, _ := r.snapshotForSummary()
+	var credits []evictionCredit
+	for i, s := range sessions {
+		if s.SessionID == "s2" {
+			credits = append(credits, evictionCredit{identity: "s2", version: versions[i], tokens: 300})
+		}
+	}
+	stale := []evictionCredit{{identity: "s1", version: 0, tokens: 500}}
+	r.applyEvictionCredits(append(credits, stale...))
+	assert.Equal(t, int64(300), viewA.EvictedTokens())
+	state, _ := r.Lookup("s2")
+	assert.Equal(t, int64(300), state.EvictedTokens)
+
+	// Any change to s2 clears its credit.
+	require.True(t, r.RecordDispatch("s2", "b2", "default/pod-a", 100, attrprefix.PromptBlockHashes{}))
+	assert.Zero(t, viewA.EvictedTokens())
+
+	// Eviction removes everything s1 contributed.
+	_, ok = r.Archive("s1")
+	require.True(t, ok)
+	*now = now.Add(2 * time.Hour)
+	r.EvictIdle(*now, time.Hour)
+	assert.Zero(t, viewA.ArchivedTokens())
+	assert.Equal(t, int64(400), viewA.TotalContextTokens())
+}

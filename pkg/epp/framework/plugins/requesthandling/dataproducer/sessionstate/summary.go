@@ -149,7 +149,7 @@ func computeEndpointSessionSummary(
 // EndpointSessionSummary off the dispatch path and publishes each snapshot
 // atomically behind its EndpointSessionSummaryDataKey DynamicAttribute.
 func (p *Producer) RefreshEndpointSummaries() {
-	sessions, buckets := p.registry.snapshotForSummary()
+	sessions, versions, buckets := p.registry.snapshotForSummary()
 	if len(buckets) == 0 {
 		return
 	}
@@ -209,6 +209,38 @@ func (p *Producer) RefreshEndpointSummaries() {
 			bucket.summary.Store(summary)
 		}
 	}
+	p.registry.applyEvictionCredits(p.evictionCredits(sessions, versions, buckets))
+}
+
+// evictionCredits joins each quiescent bound session against the issuing
+// prefix producer and returns the part of its working set no longer resident
+// on its bound endpoint. Running, archived, and unhashed sessions get none.
+func (p *Producer) evictionCredits(sessions []SessionState, versions []uint64, buckets map[string]*endpointBucket) []evictionCredit {
+	var credits []evictionCredit
+	for i := range sessions {
+		s := &sessions[i]
+		if s.Endpoint == "" || s.InFlightRequests > 0 || s.TurnsTaken == 0 ||
+			(s.Status != LifecycleStatusIdle && s.Status != LifecycleStatusActing) {
+			continue
+		}
+		if _, active := buckets[s.Endpoint]; !active {
+			continue
+		}
+		est := EstimateSessionEndpointResidency(*s, s.Endpoint, p.resolvePrefixPeeker)
+		var evicted int64
+		if est.FromPrefixPeeker {
+			evicted = max(s.ContextSize()-est.ResidentTokens, 0)
+		}
+		if evicted == s.EvictedTokens {
+			continue
+		}
+		credits = append(credits, evictionCredit{
+			identity: s.SessionID,
+			version:  versions[i],
+			tokens:   evicted,
+		})
+	}
+	return credits
 }
 
 func (p *Producer) runSummaryRefresh(ctx context.Context) {

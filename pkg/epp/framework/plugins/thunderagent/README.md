@@ -36,13 +36,20 @@ endpoint state from `session-state-producer`:
 | `defaultPriorityBand.fairnessPolicyRef` | the admission gate |
 
 Session facts: `session-state-producer` tracks each session's pod binding and
-KV footprint as `max(ContextTokens, InFlightTokens)`, where `ContextTokens`
-comes from the latest completed turn's token usage and `InFlightTokens` sums the
-prompt estimates (`bytes / 4`) of turns currently in flight (each turn resends
-the history, so the two describe the same KV). A turn that ends with an error
-status and no usage adds nothing: the engine rejected it before allocating KV.
-A session that holds no KV this way is not admitted to its bound pod, so its
-next turn is placed like a session never seen. Capacity is
+per-thread working-set KV footprint (keyed by `thread-id` when present). A pod's
+working set is the sum of its sessions' footprints, read in O(1) from the
+endpoint rollup: archived sessions count as free capacity, and so do blocks
+that the prefix producer reports evicted from a quiescent session, as of the
+producer's last summary refresh (`summaryRefreshSeconds`). Any later change to
+that session restores its full footprint. A queued turn is sized as the
+session's working set after the turn joins its thread, so a first subagent
+turn adds to the main thread instead of overlapping it. When
+`inflight-load-producer` is configured, tokenized prompts of the session's
+in-flight turns on its bound pod that exceed their byte estimates are added;
+targets on other pods, such as a prefill pod, are not charged. A turn that ends
+with an error status and no usage adds nothing: the engine rejected it before
+allocating KV. A session that holds no KV this way is not admitted to its bound
+pod, so its next turn is placed like a session never seen. Capacity is
 `block_size * num_gpu_blocks` scraped from the engine, with a configured
 fallback.
 
@@ -84,8 +91,11 @@ session that gives up its room is paused: it stops counting against the pod and 
 again. Sessions with a turn queued in any queue or priority band
 (`session-state-producer`'s `PendingRequests`) are never paused. Pausing happens only
 when a session is picked; `session-state-producer` evicts sessions idle past
-its `evictionTtlSeconds`, while `thunder-agent`'s internal background sweep
-runs every `10s` and prunes stale local policy overlays and endpoint entries.
+its `evictionTtlSeconds` and emits `SessionEvent` notifications that
+`thunder-agent` consumes via `SessionEventSubscriber` to refresh its pause and
+reservation overlays against the session's current state, without background
+polling. An archived session loses its pause, and its next turn dispatches only
+when its pod has room, like a paused session's.
 
 ## Scorer
 

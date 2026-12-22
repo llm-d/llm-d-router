@@ -64,18 +64,18 @@ func TestPausedSessionClearedWithoutResumeWhenPodLeaves(t *testing.T) {
 	require.Equal(t, 0.0, scores[schedC])
 
 	// Completing the turn on pod-b advances TurnsTaken so snapshot ignores the
-	// superseded reservation, and the next sweep prunes it from local state.
+	// superseded reservation, and the next Saturation call prunes it from local state.
 	l.runTurn("s1", "pod-b", 800, 520)
 	require.Equal(t, float64(520), l.endpointTokens("pod-b"))
-	l.agent.sweep()
+	l.saturate()
 	l.agent.mu.Lock()
 	require.Empty(t, l.agent.local)
 	l.agent.mu.Unlock()
 }
 
-// sweep prunes expired reservations, superseded pause state, and stale
+// Saturation prunes expired reservations, superseded pause state, and stale
 // endpoint entries without counting false resumes.
-func TestSweepPrunesStaleLocalAndEndpoints(t *testing.T) {
+func TestSaturationPrunesStaleLocalAndEndpoints(t *testing.T) {
 	l := newTestLedger(testConfig())
 	podA := l.pod("pod-a", 0, 0)
 	l.seed("s-idle", "pod-a", 100)
@@ -89,7 +89,7 @@ func TestSweepPrunesStaleLocalAndEndpoints(t *testing.T) {
 
 	// Halfway through reservationTTL, both the pause overlay and reservation remain.
 	l.step(reservationTTL / 2)
-	l.agent.sweep()
+	l.saturate()
 	l.agent.mu.Lock()
 	require.Len(t, l.agent.local, 2)
 	l.agent.mu.Unlock()
@@ -98,27 +98,27 @@ func TestSweepPrunesStaleLocalAndEndpoints(t *testing.T) {
 	// unconfirmed reservation drops and s-paused remains.
 	l.step(reservationTTL)
 	l.prime(podA)
-	l.agent.sweep()
+	l.saturate()
 	l.agent.mu.Lock()
 	require.Len(t, l.agent.local, 1)
 	_, hasPaused := l.agent.local["s-paused"]
 	require.True(t, hasPaused)
 	l.agent.mu.Unlock()
 
-	// When s-paused dispatches on its live pod (advancing TurnsTaken), sweep
+	// When s-paused dispatches on its live pod (advancing TurnsTaken), Saturation
 	// clears the pause overlay and counts the resume once.
 	l.runTurn("s-paused", "pod-a", 400, 250)
-	l.agent.sweep()
+	l.saturate()
 	require.Equal(t, float64(1), testutil.ToFloat64(l.agent.metrics.resumes))
-	l.agent.sweep()
+	l.saturate()
 	require.Equal(t, float64(1), testutil.ToFloat64(l.agent.metrics.resumes))
 	l.agent.mu.Lock()
 	require.Empty(t, l.agent.local)
 	l.agent.mu.Unlock()
 
-	// Past endpointStaleAfter without a Saturation refresh, sweep drops pod-a.
+	// Past endpointStaleAfter without a refresh of its stage, a staged Saturation call drops pod-a.
 	l.step(endpointStaleAfter + time.Second)
-	l.agent.sweep()
+	l.expireStale()
 	l.agent.mu.Lock()
 	require.Empty(t, l.agent.endpoints)
 	l.agent.mu.Unlock()
@@ -220,9 +220,9 @@ func TestBareEndpointEnforcesCapacity(t *testing.T) {
 	require.Equal(t, float64(700), l.endpointTokens("pod-bare"))
 }
 
-// Score (which passes nil pods) preserves a live reservation, while sweep
+// Score (which passes nil pods) preserves a live reservation, while Saturation
 // clears reservations immediately once the last pod leaves the pool.
-func TestSweepClearsReservationWhenLastPodLeaves(t *testing.T) {
+func TestSaturationClearsReservationWhenLastPodLeaves(t *testing.T) {
 	l := newTestLedger(testConfig())
 	podOnly := l.pod("pod-only", 0, 0)
 	l.prime(podOnly)
@@ -237,7 +237,6 @@ func TestSweepClearsReservationWhenLastPodLeaves(t *testing.T) {
 
 	l.removePod("pod-only")
 	l.prime()
-	l.agent.sweep()
 
 	l.agent.mu.Lock()
 	require.Empty(t, l.agent.local)
