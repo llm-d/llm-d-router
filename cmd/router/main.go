@@ -109,8 +109,14 @@ func run() int {
 	if f := pflag.CommandLine.Lookup("v"); f != nil && !f.Changed {
 		logOpts.LogVerbosity = cfg.coordinator.LogLevel
 	}
-	_ = logOpts.Validate()
-	_ = logOpts.Complete()
+	if err := logOpts.Validate(); err != nil {
+		setupLog.Error(err, "Invalid logging options")
+		return 1
+	}
+	if err := logOpts.Complete(); err != nil {
+		setupLog.Error(err, "Failed to complete logging options")
+		return 1
+	}
 	logutil.InitLogging(&logOpts.ZapOptions)
 	tracing.InitTextMapPropagator()
 

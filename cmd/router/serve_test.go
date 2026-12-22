@@ -91,6 +91,9 @@ func readyzStatus(url string) int {
 
 func TestServe_ShutdownOrder(t *testing.T) {
 	srv, cfg, lis := newTestServer(t)
+	// Long enough for a /readyz poll on a loaded -race runner to land inside
+	// the drain window.
+	cfg.DrainTimeout = time.Second
 	url := "http://" + lis.Addr().String()
 	ev := &events{}
 	ctx, cancel := context.WithCancel(t.Context())

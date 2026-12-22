@@ -108,6 +108,13 @@ func TestLoadConfig_EnvDefaults(t *testing.T) {
 	assert.Equal(t, "rev-1", cfg.engine.StartupConfigRevision)
 }
 
+// A Deployment moved over from cmd/coordinator can keep the variable.
+func TestLoadConfig_GatewayAddressFromEnv(t *testing.T) {
+	t.Setenv("COORDINATOR_GATEWAY_ADDRESS", "http://envoy")
+	_, err := loadConfig(writeConfig(t, eppBlock))
+	require.ErrorContains(t, err, "gateway is not supported")
+}
+
 // A section with no children reads as null. Without an empty map in its
 // place, whether an env override beats a default depends on map order, so
 // the load repeats.
@@ -200,6 +207,21 @@ func TestLoadConfig_Errors(t *testing.T) {
 			name: "bad_quantity",
 			body: eppBlock + "  request_body_memory_limit: lots\n",
 			want: "epp.request_body_memory_limit",
+		},
+		{
+			name: "fractional_quantity",
+			body: eppBlock + "  request_body_memory_limit: 100m\n",
+			want: "must be a positive whole number of bytes",
+		},
+		{
+			name: "unknown_epp_key",
+			body: eppBlock + "  poolname: pool\n",
+			want: "poolname",
+		},
+		{
+			name: "unknown_backend_key",
+			body: "backend:\n  read_timeout: 5s\n" + eppBlock,
+			want: "read_timeout",
 		},
 		{
 			name: "server_limit_above_budget",

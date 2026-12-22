@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -32,6 +33,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
@@ -59,11 +62,41 @@ func startWorker(t *testing.T) (string, <-chan workerCall) {
 		_, _ = io.WriteString(w, `{"id":"cmpl-1","object":"text_completion","model":"m","choices":[{"index":0,"text":"ok","finish_reason":"stop"}]}`)
 	}))
 	t.Cleanup(worker.Close)
-	host, port, err := net.SplitHostPort(worker.Listener.Addr().String())
+	return writeEndpoints(t, worker.Listener.Addr().String()), calls
+}
+
+// writeEndpoints writes a file-discovery endpoints file with one pod at addr.
+func writeEndpoints(t *testing.T, addr string) string {
+	t.Helper()
+	host, port, err := net.SplitHostPort(addr)
 	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "endpoints.yaml")
 	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "endpoints:\n  - name: worker-0\n    address: %q\n    port: %q\n", host, port), 0o600))
-	return path, calls
+	return path
+}
+
+// startRouter runs runRouter on an ephemeral port until /readyz answers 200.
+// stop cancels it and returns its error.
+func startRouter(t *testing.T, cfg *routerConfig) (url string, stop func() error) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	url = "http://" + lis.Addr().String()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- runRouter(ctx, cfg, lis) }()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, http.StatusOK, readyzStatus(url))
+	}, 10*time.Second, 20*time.Millisecond)
+	return url, func() error {
+		cancel()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			return errors.New("runRouter did not return after cancel")
+		}
+	}
 }
 
 // rolloutScreener filters on the revision header without revision gating, so
@@ -146,33 +179,17 @@ epp:
   config_text: |
 `+indent(eppConfigText(endpoints, tc.plugins...), 4)+"\n"))
 			require.NoError(t, err)
+			url, stop := startRouter(t, cfg)
 
-			lis, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			url := "http://" + lis.Addr().String()
-			ctx, cancel := context.WithCancel(t.Context())
-			done := make(chan error, 1)
-			go func() { done <- runRouter(ctx, cfg, lis) }()
-			// A pooled client can leave a connection with no request, which
-			// holds Shutdown for 5s.
-			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-
-			require.EventuallyWithT(t, func(c *assert.CollectT) {
-				resp, err := client.Get(url + "/readyz")
-				if !assert.NoError(c, err) {
-					return
-				}
-				_ = resp.Body.Close()
-				assert.Equal(c, http.StatusOK, resp.StatusCode)
-			}, 10*time.Second, 20*time.Millisecond)
-
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url+"/v1/completions", strings.NewReader(`{"model":"m","prompt":"hi","max_tokens":1}`))
+			// A client kv_transfer_params never reaches the worker: the engine
+			// strips it on passthrough, and the decode step replaces it.
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url+"/v1/completions", strings.NewReader(`{"model":"m","prompt":"hi","max_tokens":1,"kv_transfer_params":{"remote_host":"client-host"}}`))
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
 			if tc.revision != "" {
 				req.Header.Set(reqcommon.DisaggregatedRevisionHeaderKey, tc.revision)
 			}
-			resp, err := client.Do(req)
+			resp, err := noKeepAlive.Do(req)
 			require.NoError(t, err)
 			body, err := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
@@ -185,16 +202,46 @@ epp:
 			assert.Contains(t, call.body, `"prompt":"hi"`)
 			assert.Empty(t, call.callerAuth, "the trust token must not reach the worker")
 			assert.Equal(t, tc.wantKVTransfer, strings.Contains(call.body, `"kv_transfer_params"`), call.body)
-
-			cancel()
-			select {
-			case err := <-done:
-				require.NoError(t, err)
-			case <-time.After(10 * time.Second):
-				t.Fatal("runRouter did not return after cancel")
-			}
+			assert.NotContains(t, call.body, "client-host")
+			require.NoError(t, stop())
 		})
 	}
+}
+
+// With no steps, server.New registers no gRPC routes, so a generate RPC
+// reaches the worker only if runRouter adds it to the passthrough allowlist.
+// The engine accepts the method because the vllm.Inference parser claims it.
+func TestRunRouter_GRPCPassthrough(t *testing.T) {
+	worker := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+	eppText := eppConfigText(writeEndpoints(t, worker.Addr()), "  - type: vllminference-parser\n") +
+		"requestHandler:\n  parsers:\n    - pluginRef: vllminference-parser\n"
+	cfg, err := loadConfig(writeConfig(t, `
+server:
+  secure_serving: false
+  metrics_port: 0
+  shutdown_timeout: 5s
+pipeline:
+  steps: []
+epp:
+  pool_name: pool
+  config_text: |
+`+indent(eppText, 4)+"\n"))
+	require.NoError(t, err)
+	url, stop := startRouter(t, cfg)
+
+	conn := grpctest.Dial(t, strings.TrimPrefix(url, "http://"))
+	_, err = vllmpb.NewInferenceClient(conn).Generate(t.Context(), &vllmpb.GenerateRequest{
+		RequestId: "r1",
+		Model:     "m",
+		Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+	})
+	require.NoError(t, err)
+	call, ok := worker.LastCall()
+	require.True(t, ok)
+	assert.Equal(t, vllmpb.Inference_Generate_FullMethodName, call.Path)
+
+	_ = conn.Close()
+	require.NoError(t, stop())
 }
 
 func TestRunRouter_StartupErrors(t *testing.T) {

@@ -63,6 +63,8 @@ type routerServerConfig struct {
 	EnablePprof           bool   `mapstructure:"enable_pprof"`
 	EnableEndpointsAPI    bool   `mapstructure:"enable_endpoints_api"`
 	TrustForwardedHeaders bool   `mapstructure:"trust_forwarded_headers"`
+	// Coordinator holds the server keys that config.Load reads.
+	Coordinator map[string]any `mapstructure:",remain"`
 }
 
 // backendConfig configures the transport from cmd/router to the worker pods.
@@ -108,6 +110,8 @@ type routerFile struct {
 	Server  routerServerConfig `mapstructure:"server"`
 	Backend backendConfig      `mapstructure:"backend"`
 	EPP     eppConfig          `mapstructure:"epp"`
+	// Coordinator holds the top-level keys that config.Load reads.
+	Coordinator map[string]any `mapstructure:",remain"`
 }
 
 // loadConfig reads the cmd/router configuration file at path. The Coordinator
@@ -131,7 +135,9 @@ func loadConfig(path string) (*routerConfig, error) {
 		"epp":     reflect.TypeFor[eppConfig](),
 	} {
 		for i := range t.NumField() {
-			_ = v.BindEnv(prefix + "." + t.Field(i).Tag.Get("mapstructure"))
+			if key := t.Field(i).Tag.Get("mapstructure"); !strings.HasPrefix(key, ",") {
+				_ = v.BindEnv(prefix + "." + key)
+			}
 		}
 	}
 	if err := v.ReadInConfig(); err != nil {
@@ -141,7 +147,8 @@ func loadConfig(path string) (*routerConfig, error) {
 		return nil, err
 	}
 	v.AutomaticEnv()
-	if v.InConfig("gateway") {
+	// The address can come from COORDINATOR_GATEWAY_ADDRESS alone.
+	if v.InConfig("gateway") || coord.Gateway.Address != "" {
 		return nil, errors.New("gateway is not supported by cmd/router: the router dials the worker pods itself; configure backend instead")
 	}
 	if coord.Server.Loopback != (config.FrontendLoopbackConfig{}) {
@@ -168,7 +175,9 @@ func loadConfig(path string) (*routerConfig, error) {
 		v.SetDefault(key, value)
 	}
 	var file routerFile
-	if err := v.Unmarshal(&file); err != nil {
+	// A misspelled backend or epp key fails here. Coordinator keys are only
+	// as strict as config.Load.
+	if err := v.UnmarshalExact(&file); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
 	}
 
@@ -255,7 +264,12 @@ func (e eppConfig) engineConfig(def engine.Config) (engine.Config, error) {
 		if err != nil {
 			return cfg, fmt.Errorf("epp.request_body_memory_limit %q: %w", e.RequestBodyMemoryLimit, err)
 		}
-		cfg.RequestBodyMemoryLimit = q.Value()
+		// As in cmd/epp: Value would round "100m" up to one byte.
+		limit, ok := q.AsInt64()
+		if !ok || limit <= 0 {
+			return cfg, fmt.Errorf("epp.request_body_memory_limit %q must be a positive whole number of bytes", e.RequestBodyMemoryLimit)
+		}
+		cfg.RequestBodyMemoryLimit = limit
 	}
 	cfg.EnableToolCallingTelemetry = e.EnableToolCallingTelemetry
 	cfg.TraceBaggageKeys = e.TraceBaggageKeys

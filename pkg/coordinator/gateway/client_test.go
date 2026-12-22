@@ -730,6 +730,39 @@ func TestClient_InProcessTrustTokenOnEveryCall(t *testing.T) {
 	}
 }
 
+func TestClient_InProcessTrustTokenWithSigningKey(t *testing.T) {
+	const token = "process-token"
+	const revisionHeader = "x-rollout-revision"
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	if err != nil {
+		t.Fatalf("NewTrustedCallerAuth: %v", err)
+	}
+	rt := &recordingTransport{}
+	c := NewWithRoundTripper(rt, "http://epp.local", WithInProcessTrustToken(token), WithTrustedCallerAuth(auth))
+	body := []byte(`{}`)
+	resp, err := c.Post(t.Context(), "/v1/completions", body, map[string]string{
+		reqcommon.EPPProfileHeaderKey:         PhaseDecode,
+		reqcommon.TrustedRoutingAuthHeaderKey: url.Values{revisionHeader: {"r1"}}.Encode(),
+		revisionHeader:                        "r1",
+	})
+	if err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	h := rt.headers[0]
+	if got := h.Get(reqcommon.TrustedCallerAuthHeaderKey); got != token {
+		t.Errorf("%s = %q, want the token %q in place of a signature", reqcommon.TrustedCallerAuthHeaderKey, got, token)
+	}
+	verified, err := auth.VerifyRoutingHeaders(h.Get(reqcommon.TrustedRoutingAuthHeaderKey), PhaseDecode, body)
+	if err != nil {
+		t.Fatalf("VerifyRoutingHeaders: %v", err)
+	}
+	if got := verified.Get(revisionHeader); got != "r1" {
+		t.Errorf("verified %s = %q, want %q", revisionHeader, got, "r1")
+	}
+}
+
 func TestClient_PostSegments(t *testing.T) {
 	longBlob := strings.Repeat("x", 60)
 	segments := [][]byte{
