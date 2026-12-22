@@ -89,8 +89,8 @@ type parameters struct {
 	ResponseFailureThreshold *int `json:"responseFailureThreshold,omitempty"`
 
 	// ResponseFailureCodes are the response statuses counted as failures.
-	// Defaults to 502 and 503. A 504 attributed to the prefill stage always
-	// counts against the prefill endpoint regardless of this list.
+	// Defaults to 502 and 503. A 504 attributed to the prefill or decode stage
+	// always counts against that stage's endpoint regardless of this list.
 	ResponseFailureCodes []int `json:"responseFailureCodes,omitempty"`
 
 	// EjectionDuration is how long the first response or stall ejection
@@ -595,7 +595,12 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 	case routing.StageDecode, routing.StageNone:
 		// The decode stage ran on the picked endpoint. StageNone covers a
 		// decode failure the sidecar learned of only after the response was
-		// written, and every successful response.
+		// written, and every successful response. A decode 504 reports a
+		// sidecar-attributed decode timeout, so like a prefill 504 it counts
+		// even when 504 is outside responseFailureCodes.
+		if stage == routing.StageDecode && code == http.StatusGatewayTimeout {
+			failed = true
+		}
 	case routing.StageNonePrefilled:
 		// As StageNone, and the prefill stage completed, which resets the
 		// prefill endpoint's failure run whatever the decode stage returned.

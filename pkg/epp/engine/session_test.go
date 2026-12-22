@@ -152,6 +152,10 @@ func TestSessionEviction_BindBeforeAndAfterEvict(t *testing.T) {
 				ParserRegistry: newTestParserRegistry(),
 				EvictionLookup: registry,
 			})
+			var earlyContext context.Context
+			if tc.bindFirst {
+				earlyContext = sess.Context()
+			}
 
 			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
 				Method:  http.MethodPost,
@@ -170,6 +174,7 @@ func TestSessionEviction_BindBeforeAndAfterEvict(t *testing.T) {
 			if tc.bindFirst {
 				assert.Nil(t, sess.EvictionReply())
 				require.NoError(t, evictor.Evict(ctx, item))
+				require.ErrorIs(t, context.Cause(earlyContext), errEvicted)
 			}
 
 			select {
@@ -323,6 +328,7 @@ func TestSessionEvictionReply_NilWhenNotEvictedOrComplete(t *testing.T) {
 		// EvictionReply.
 		sess.TargetPod = &fwkdl.EndpointMetadata{}
 		sess.responseProcessingSkipped = true
+		sess.ensureEvictionContext()
 		sess.cancelOnEviction()
 
 		assert.Nil(t, sess.EvictionReply())
@@ -552,6 +558,23 @@ func TestSession_WithoutEvictionReusesParentContext(t *testing.T) {
 	assert.Equal(t, ctx, sess.Context())
 	assert.Nil(t, sess.cancelCause)
 	sess.Close(ctx)
+}
+
+func TestRejectedSessionDefersEvictionContext(t *testing.T) {
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{
+		Director:       &emptyPoolSessionDirector{},
+		ParserRegistry: newTestParserRegistry(),
+		EvictionLookup: eviction.NewEvictionRegistry(),
+	})
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{Method: http.MethodPost, Path: reqcommon.PathCompletions, HasBody: true})
+	require.NoError(t, err)
+	_, err = sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+	require.Equal(t, errcommon.ServiceUnavailable, errcommon.CanonicalCode(err))
+	sess.Close(ctx)
+	require.Nil(t, sess.cancelCause, "a rejected request never binds an eviction callback")
+	require.ErrorIs(t, sess.Context().Err(), context.Canceled)
+	require.NoError(t, ctx.Err())
 }
 
 func TestSessionEvictionReply_CompleteWithNilRequest(t *testing.T) {

@@ -658,14 +658,16 @@ func newHealthGRPCServer(logger logr.Logger, eng *engine.Engine, isLeader, drain
 	return srv
 }
 
-// resolveEnvDefaults populates PoolNamespace and PodName from the NAMESPACE
-// and POD_NAME environment variables when not explicitly set on opts.
+// resolveEnvDefaults fills unset engine configuration fields from the environment.
 func resolveEnvDefaults(opts *runserver.Options) {
 	if opts.PoolNamespace == "" {
 		opts.PoolNamespace = os.Getenv("NAMESPACE")
 	}
 	if opts.PodName == "" {
 		opts.PodName = os.Getenv("POD_NAME")
+	}
+	if opts.StartupConfigRevision == "" {
+		opts.StartupConfigRevision = os.Getenv("EPP_STARTUP_CONFIG_REVISION")
 	}
 }
 
@@ -713,8 +715,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 
 	// File mode runs without a controller manager, so several Kubernetes-only
 	// features are inactive: the InferenceModelRewrite and InferenceObjective
-	// reconcilers never start, and any "k8s-notification-source" plugin cannot
-	// bind without a controller manager. Cross-replica syncing remains active.
+	// reconcilers never start, any "k8s-notification-source" plugin cannot
+	// bind without a controller manager, and peer discovery does not run.
+	// Cross-replica syncing remains active for syncers that do not consume the
+	// peer set.
 	// Surface this once at startup so operators porting a K8s config see why
 	// related behavior differs.
 	//
@@ -724,8 +728,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// EndpointPickerConfig.flowControl are honored and applied via the FlowControl
 	// layer when the feature gate is enabled.
 	setupLog.Info("file-discovery mode: Kubernetes-only features are inactive " +
-		"(InferenceModelRewrite, InferenceObjective reconciler, and any " +
-		"k8s-notification-source data layer plugins); see docs/discovery.md")
+		"(InferenceModelRewrite, InferenceObjective reconciler, peer discovery, " +
+		"and any k8s-notification-source data layer plugins); see docs/discovery.md")
 
 	eng, err := engine.New(r.servingCtx, opts.Config,
 		engine.WithLogger(ctrl.Log.WithName("engine")),

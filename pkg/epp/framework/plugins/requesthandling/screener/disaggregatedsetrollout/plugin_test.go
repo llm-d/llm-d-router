@@ -854,6 +854,39 @@ func TestResponseHeaderStampsRevisionWithGatingDisabled(t *testing.T) {
 	}
 }
 
+func TestImmediateResponseHeaderStampsRevision(t *testing.T) {
+	t.Run("stamps_revision_header", func(t *testing.T) {
+		screener := newTestScreener(validConfig())
+		headers := map[string]string{}
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, &fwkdl.EndpointMetadata{Labels: revLabels("v2")})
+		if headers["x-llm-d-disagg-revision"] != "v2" {
+			t.Fatalf("revision header not stamped on immediate response: %#v", headers)
+		}
+	})
+
+	t.Run("stamps_with_gating_disabled", func(t *testing.T) {
+		config := validConfig()
+		config.RevisionGating = &RevisionGating{Mode: GatingModeDisabled}
+		screener := newTestScreener(config)
+		headers := map[string]string{}
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, &fwkdl.EndpointMetadata{Labels: revLabels("v2")})
+		if headers["x-llm-d-disagg-revision"] != "v2" {
+			t.Fatalf("revision header not stamped with gating disabled: %#v", headers)
+		}
+	})
+
+	t.Run("no_op_when_endpoint_or_label_missing", func(t *testing.T) {
+		screener := newTestScreener(validConfig())
+		headers := map[string]string{}
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, nil)
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, &fwkdl.EndpointMetadata{})
+		screener.ImmediateResponseHeader(context.Background(), nil, nil, &fwkdl.EndpointMetadata{Labels: revLabels("v2")})
+		if len(headers) != 0 {
+			t.Fatalf("expected no headers when endpoint or revision label is missing, got %#v", headers)
+		}
+	})
+}
+
 const missingRoleLog = "Required roles have no Ready Pod in scope"
 
 func missingRoleLogContext(logged *int) context.Context {

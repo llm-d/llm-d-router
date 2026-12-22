@@ -74,7 +74,6 @@ type session struct {
 	inflightTokens int64
 	lastActivity   time.Time
 	lastResponseAt time.Time
-	turnCount      int64
 	// paused is set when Pick reclaims the session's room for another turn:
 	// the session stops counting against its endpoint, and its next turn
 	// must pass the fit check again before it dispatches.
@@ -329,15 +328,22 @@ type endpointGauge struct {
 	capacity   float64
 }
 
-// sweep drops sessions with no turn in flight or pending that have been idle
-// past the TTL, and empty endpoints not seen for endpointStaleAfter.
+// sweep drops sessions that hold no KV once their reservation expires,
+// sessions with no turn in flight or pending that have been idle past the
+// TTL, and empty endpoints not seen for endpointStaleAfter.
 func (m *sessionManager) sweep(now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, s := range m.sessions {
-		// Keep live reservations: a session Pick admitted has no activity yet,
-		// so once its reservation expires unconfirmed the TTL below drops it.
+		// Keep live reservations: a session Pick admitted holds no KV until
+		// PreRequest charges its turn.
 		if now.Before(s.reservedUntil) {
+			continue
+		}
+		// A session that holds no KV is dropped even with a turn queued, so
+		// that turn is placed like a session never seen.
+		if s.size() == 0 {
+			m.removeLocked(id)
 			continue
 		}
 		if s.inflightTokens > 0 || m.pendingBySession[id] > 0 {

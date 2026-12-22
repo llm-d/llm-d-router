@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/protobuf/proto"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
@@ -657,16 +658,18 @@ func TestRewriteModelName_ReusesStateAcrossChunks(t *testing.T) {
 }
 
 func TestRewriteModelName_Allocs(t *testing.T) {
+	equalLenBody := []byte(`data: {"id":"chatcmpl-1","model":"vllm-backend-01","choices":[{"index":0,"delta":{"content":"token"}}],"usage":null}` + "\n\n")
 	cases := []struct {
 		name          string
 		body          []byte
 		targetModel   string
 		incomingModel string
+		contentType   string
 		wantMutated   bool
 	}{
 		{
 			name:          "equal_length",
-			body:          []byte(`data: {"id":"chatcmpl-1","model":"vllm-backend-01","choices":[{"index":0,"delta":{"content":"token"}}],"usage":null}` + "\n\n"),
+			body:          equalLenBody,
 			targetModel:   "vllm-backend-01",
 			incomingModel: "public-model-01",
 			wantMutated:   true,
@@ -706,6 +709,62 @@ func TestRewriteModelName_Allocs(t *testing.T) {
 			incomingModel: "meta-llama/Llama-3.1-8B-Instruct",
 			wantMutated:   false,
 		},
+		{
+			name:          "content_type_json_with_charset",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "application/json; charset=utf-8",
+			wantMutated:   true,
+		},
+		{
+			name:          "content_type_uppercase_json",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "APPLICATION/JSON",
+			wantMutated:   true,
+		},
+		{
+			name:          "content_type_event_stream",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "text/event-stream; charset=utf-8",
+			wantMutated:   true,
+		},
+		{
+			name:          "content_type_uppercase_problem_json",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "Application/Problem+JSON",
+			wantMutated:   true,
+		},
+		{
+			name:          "content_type_grpc_skipped",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   grpcframe.MediaType,
+			wantMutated:   false,
+		},
+		{
+			name:          "content_type_uppercase_grpc_skipped",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "APPLICATION/GRPC+PROTO",
+			wantMutated:   false,
+		},
+		{
+			name:          "content_type_uppercase_audio_skipped",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "Audio/PCM",
+			wantMutated:   false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -716,6 +775,9 @@ func TestRewriteModelName_Allocs(t *testing.T) {
 					TargetModelName:   tc.targetModel,
 					IncomingModelName: tc.incomingModel,
 				},
+			}
+			if tc.contentType != "" {
+				reqCtx.Response = &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}}
 			}
 			work := make([]byte, len(tc.body))
 			copy(work, tc.body)
@@ -739,6 +801,227 @@ func TestRewriteModelName_Allocs(t *testing.T) {
 			_, _ = rewriter.rewrite(body, "llama-8b", "meta-llama/Llama-3.1-8B-Instruct")
 		})
 		assert.LessOrEqual(t, allocs, float64(1), "first differing-length chunk should allocate at most the output buffer")
+	})
+}
+
+func TestRewriteModelName_ContentTypes(t *testing.T) {
+	t.Parallel()
+	const (
+		target   = "llama-canary"
+		incoming = "llama"
+		body     = `{"model":"llama-canary"}`
+		rewrote  = `{"model":"llama"}`
+	)
+
+	type headerCase struct {
+		name          string
+		respCT        string
+		respEnc       string
+		grpcStatus    string
+		requestIsGRPC bool
+	}
+	newSess := func(tc headerCase) *Session {
+		respHeaders := map[string]string{reqcommon.HeaderContentType: tc.respCT}
+		if tc.respEnc != "" {
+			respHeaders[reqcommon.HeaderContentEncoding] = tc.respEnc
+		}
+		return &Session{
+			RequestContext: requestcontrol.RequestContext{
+				TargetModelName:    target,
+				IncomingModelName:  incoming,
+				ResponseGRPCStatus: tc.grpcStatus,
+				Response:           &requestcontrol.Response{Headers: respHeaders},
+			},
+			requestIsGRPC: tc.requestIsGRPC,
+		}
+	}
+
+	rewritable := []headerCase{
+		{name: "empty_content_type", respCT: ""},
+		{name: "application_json", respCT: reqcommon.ContentTypeJSON},
+		{name: "application_json_charset", respCT: "application/json; charset=utf-8"},
+		{name: "application_json_whitespace", respCT: " application/json ; charset=utf-8"},
+		{name: "application_json_uppercase", respCT: "APPLICATION/JSON"},
+		{name: "application_json_identity_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "identity"},
+		{name: "application_json_uppercase_identity_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "IDENTITY"},
+		{name: "text_event_stream", respCT: reqcommon.MediaTypeEventStream},
+		{name: "text_event_stream_charset", respCT: "text/event-stream; charset=utf-8"},
+		{name: "problem_json", respCT: "application/problem+json"},
+		{name: "problem_json_uppercase_suffix", respCT: "application/problem+JSON"},
+		{name: "vnd_json_with_param", respCT: "application/vnd.api+json; charset=utf-8"},
+	}
+
+	for _, tc := range rewritable {
+		t.Run("rewrites_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			sess := newSess(tc)
+
+			got, mutated := sess.rewriteModelName([]byte(body))
+			assert.True(t, mutated)
+			assert.Equal(t, rewrote, string(got))
+
+			streamed := sess.rewriteStreamedModelName([]byte(body+`"`), false)
+			assert.Equal(t, rewrote, string(streamed))
+			assert.Equal(t, `"`, string(sess.modelNameRewriteCarry))
+		})
+	}
+
+	skipped := []headerCase{
+		{name: "grpc", respCT: grpcframe.MediaType},
+		{name: "grpc_proto", respCT: grpcframe.MediaType + "+proto"},
+		{name: "grpc_json", respCT: grpcframe.MediaType + "+json"},
+		{name: "grpc_json_with_param", respCT: "application/grpc+json; charset=utf-8"},
+		{name: "grpc_uppercase", respCT: "APPLICATION/GRPC"},
+		{name: "grpc_web_json", respCT: "application/grpc-web+json"},
+		{name: "grpc_web_text_json", respCT: "application/grpc-web-text+json"},
+		{name: "connect_json", respCT: "application/connect+json"},
+		{name: "empty_resp_on_grpc_request", respCT: "", requestIsGRPC: true},
+		{name: "empty_resp_with_grpc_status", respCT: "", grpcStatus: grpcframe.StatusOK},
+		{name: "json_with_gzip_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "gzip"},
+		{name: "json_with_deflate_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "deflate"},
+		{name: "json_with_zstd_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "zstd"},
+		{name: "json_with_gzip_and_identity_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "gzip, identity"},
+		{name: "event_stream_with_br_encoding", respCT: reqcommon.MediaTypeEventStream, respEnc: "br"},
+		{name: "empty_content_type_with_gzip_encoding", respCT: "", respEnc: "gzip"},
+		{name: "whitespace_only_content_type", respCT: "   "},
+		{name: "ambiguous_multi_value_plus_json", respCT: "text/plain, application/problem+json"},
+		{name: "malformed_second_slash_json", respCT: "application/foo/bar+json"},
+		{name: "malformed_no_slash_json", respCT: "foo+json"},
+		{name: "malformed_empty_subtype_json", respCT: "application/+json"},
+		{name: "malformed_bare_plus_json", respCT: "+json"},
+		{name: "malformed_empty_type_json", respCT: "/a+json"},
+		{name: "audio_mpeg", respCT: "audio/mpeg"},
+		{name: "video_mp4", respCT: "video/mp4"},
+		{name: "octet_stream", respCT: "application/octet-stream"},
+		{name: "text_plain", respCT: "text/plain; charset=utf-8"},
+		{name: "text_vtt", respCT: "text/vtt"},
+		{name: "subrip", respCT: "application/x-subrip"},
+	}
+
+	for _, tc := range skipped {
+		t.Run("skips_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			sess := newSess(tc)
+
+			got, mutated := sess.rewriteModelName([]byte(body))
+			assert.False(t, mutated)
+			assert.Equal(t, body, string(got))
+
+			chunk := []byte(body + `"`)
+			streamed := sess.rewriteStreamedModelName(chunk, false)
+			assert.Equal(t, string(chunk), string(streamed))
+			assert.Empty(t, sess.modelNameRewriteCarry)
+		})
+	}
+}
+
+func TestRewriteStreamedModelName_FlushesCarryWhenRewritingDisablesMidStream(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}})
+	sess.IncomingModelName = "llama"
+	sess.TargetModelName = "llama-canary"
+	sess.OnResponseHeaders(ctx, ResponseHeadersInput{Headers: map[string]string{}})
+
+	first := sess.rewriteStreamedModelName([]byte(`prefix"`), false)
+	assert.Equal(t, "prefix", string(first))
+	assert.Equal(t, `"`, string(sess.modelNameRewriteCarry))
+
+	// Simulates ResponseTrailers recording grpc-status before the end-of-stream flush.
+	sess.OnResponseTrailers(ctx, map[string]string{grpcframe.HeaderStatus: grpcframe.StatusOK})
+	flushed := sess.rewriteStreamedModelName([]byte("tail"), true)
+	assert.Equal(t, `"tail`, string(flushed))
+	assert.Empty(t, sess.modelNameRewriteCarry)
+}
+
+func TestSessionOnResponseHeaders_LengthChangesSkipsNonRewritableResponses(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name              string
+		headers           map[string]string
+		duplicates        sets.Set[string]
+		opaqueResponse    bool
+		wantBodyMode      BodyMode
+		wantLengthChanges bool
+	}{
+		{
+			name:              "json_rewritten",
+			headers:           map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+			wantBodyMode:      BodyModeBuffer,
+			wantLengthChanges: true,
+		},
+		{
+			name:              "opaque_json_skipped",
+			headers:           map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+			opaqueResponse:    true,
+			wantBodyMode:      BodyModeOpaque,
+			wantLengthChanges: false,
+		},
+		{
+			name:              "grpc_skipped",
+			headers:           map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType},
+			wantBodyMode:      BodyModeBuffer,
+			wantLengthChanges: false,
+		},
+		{
+			name:              "audio_skipped",
+			headers:           map[string]string{reqcommon.HeaderContentType: "audio/mpeg"},
+			wantBodyMode:      BodyModeBuffer,
+			wantLengthChanges: false,
+		},
+		{
+			name:              "duplicate_content_encoding_skipped",
+			headers:           map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON, reqcommon.HeaderContentEncoding: "identity"},
+			duplicates:        sets.New(reqcommon.HeaderContentEncoding),
+			wantBodyMode:      BodyModeBuffer,
+			wantLengthChanges: false,
+		},
+		{
+			name:              "duplicate_content_type_skipped",
+			headers:           map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+			duplicates:        sets.New(reqcommon.HeaderContentType),
+			wantBodyMode:      BodyModeBuffer,
+			wantLengthChanges: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}})
+			sess.IncomingModelName = "llama"
+			sess.TargetModelName = "llama-canary"
+			sess.opaqueResponse = tc.opaqueResponse
+
+			action := sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+				Headers:    tc.headers,
+				Duplicates: tc.duplicates,
+			})
+			assert.Equal(t, tc.wantBodyMode, action.BodyMode)
+			assert.Equal(t, tc.wantLengthChanges, action.LengthChanges)
+		})
+	}
+
+	t.Run("repopulation_resets_cached_rewrite_state", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}})
+		sess.IncomingModelName = "llama"
+		sess.TargetModelName = "llama-canary"
+
+		first := sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+			Headers:    map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+			Duplicates: sets.New(reqcommon.HeaderContentEncoding),
+		})
+		assert.False(t, first.LengthChanges)
+		assert.False(t, sess.canRewriteResponseModelName())
+
+		second := sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+			Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+		})
+		assert.True(t, second.LengthChanges)
+		assert.True(t, sess.canRewriteResponseModelName())
 	})
 }
 

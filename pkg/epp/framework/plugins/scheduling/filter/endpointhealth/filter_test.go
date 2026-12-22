@@ -350,8 +350,9 @@ func TestNoneMarkerChargesDecodeEndpoint(t *testing.T) {
 }
 
 // TestDecodeStageMarkerChargesDecodeEndpoint covers a decode failure the sidecar
-// marked, which only the concurrent-dispatch decode abort produces: it is
-// charged to the picked endpoint like an unmarked decode failure.
+// marked, which the concurrent-dispatch decode abort and the decode header
+// timeout produce: it is charged to the picked endpoint like an unmarked decode
+// failure.
 func TestDecodeStageMarkerChargesDecodeEndpoint(t *testing.T) {
 	f, _ := newTestFilter(t, parameters{})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
@@ -394,8 +395,8 @@ func TestMarkedResponseOutsideFailureCodesResetsNothing(t *testing.T) {
 
 // TestPrefillTimeoutChargesPrefillEndpoint covers a 504 response attributed to
 // the prefill stage: it charges and ejects the prefill endpoint even when 504
-// is outside responseFailureCodes, while non-PD and decode 504s still follow
-// responseFailureCodes.
+// is outside responseFailureCodes, while non-PD 504s and 504s that name no
+// failed stage still follow responseFailureCodes.
 func TestPrefillTimeoutChargesPrefillEndpoint(t *testing.T) {
 	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3)})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
@@ -411,7 +412,7 @@ func TestPrefillTimeoutChargesPrefillEndpoint(t *testing.T) {
 		"non-PD 504s do not eject when 504 is outside responseFailureCodes")
 	require.InDelta(t, 0, counterValue(t, ejections, "health", reasonResponse), 0)
 
-	for _, stage := range []string{routing.StageDecode, routing.StageNone, routing.StageNonePrefilled} {
+	for _, stage := range []string{routing.StageNone, routing.StageNonePrefilled} {
 		for range 5 {
 			pdRespond(f, request, decode, "504", stage)
 		}
@@ -429,6 +430,29 @@ func TestPrefillTimeoutChargesPrefillEndpoint(t *testing.T) {
 	pdRespond(f, request, decode, "504", routing.StagePrefill)
 	assert.Equal(t, []string{"decode"}, names(f.Filter(t.Context(), nil, candidates)),
 		"the third prefill 504 ejects the prefill endpoint while decode stays healthy")
+	assert.InDelta(t, 1, counterValue(t, ejections, "health", reasonResponse), 0)
+}
+
+// TestDecodeTimeoutChargesDecodeEndpoint covers a 504 response attributed to
+// the decode stage, which the sidecar answers when the decoder sends no
+// response headers in time: it charges and ejects the decode endpoint even when
+// 504 is outside responseFailureCodes.
+func TestDecodeTimeoutChargesDecodeEndpoint(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3)})
+	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+	request := pdRequest(decode, prefill)
+	candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+
+	for range 2 {
+		pdRespond(f, request, decode, "504", routing.StageDecode)
+	}
+	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+		"two decode timeouts are below the threshold")
+
+	pdRespond(f, request, decode, "504", routing.StageDecode)
+	assert.Equal(t, []string{"prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+		"the third decode 504 ejects the decode endpoint while prefill stays healthy")
 	assert.InDelta(t, 1, counterValue(t, ejections, "health", reasonResponse), 0)
 }
 

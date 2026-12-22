@@ -22,6 +22,7 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"runtime/pprof"
@@ -1028,40 +1029,175 @@ func TestBatchOverMessageLimitIsSplitAndFailsOnlyValuesThatDoNotFit(t *testing.T
 	}, eventually, tick)
 }
 
-func TestEachStreamOpenQueuesLastSentValuesForItsLinkOnly(t *testing.T) {
+// sentFrames is a stream that records the messages syncLink sends.
+type sentFrames struct {
+	grpc.ClientStream
+	frames [][]byte
+}
+
+func (f *sentFrames) SendMsg(m any) error {
+	f.frames = append(f.frames, m.([]byte))
+	return nil
+}
+
+func decodeEnvelope(t *testing.T, msg []byte) envelope {
+	t.Helper()
+	var env envelope
+	require.NoError(t, gob.NewDecoder(bytes.NewReader(msg)).Decode(&env))
+	return env
+}
+
+func encodedLoad(t *testing.T, requests int64) []byte {
+	t.Helper()
+	value, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: requests})
+	require.NoError(t, err)
+	return value
+}
+
+func TestSyncLinkReplacesQueuedValuesOnItsLinkOnly(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	healthy := &peerLink{queue: make(chan []byte, sendQueueLimit)}
-	reopened := &peerLink{queue: make(chan []byte, sendQueueLimit)}
-	a.syncer.linkList.Store(&[]*peerLink{healthy, reopened})
 	a.loads.set(testEndpointID, 3)
 	a.publish(t)
-	require.Len(t, healthy.queue, 1)
-	require.Len(t, reopened.queue, 1)
-	<-healthy.queue
-	<-reopened.queue
-
-	for range 2 {
-		a.syncer.startSync(reopened)
+	healthy, reopened := &peerLink{}, &peerLink{}
+	healthyQueue := healthy.setProtocol(linkProtocolV1)
+	reopenedQueue := reopened.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{healthy, reopened})
+	for _, requests := range []int64{4, 5} {
+		a.loads.set(testEndpointID, requests)
 		a.publish(t)
-		assert.Empty(t, healthy.queue, "a stream that opens on another link must not resend to this one")
-		require.Len(t, reopened.queue, 1)
-		var env envelope
-		require.NoError(t, gob.NewDecoder(bytes.NewReader(<-reopened.queue)).Decode(&env))
-		assert.Contains(t, env.Values, testEndpointID)
-		a.publish(t)
-		assert.Empty(t, reopened.queue, "the values are queued once per stream")
 	}
+	require.Len(t, reopenedQueue.ch, 2)
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, reopened))
+	require.Len(t, stream.frames, 1)
+	assert.Equal(t, encodedLoad(t, 5), decodeEnvelope(t, stream.frames[0]).Values[testEndpointID])
+	assert.Empty(t, reopenedQueue.ch, "values queued while the stream was down are dropped")
+	assert.Zero(t, reopenedQueue.bytes.Load())
+	assert.Len(t, healthyQueue.ch, 2, "the other link keeps its queue")
+
+	a.loads.set(testEndpointID, 6)
+	a.publish(t)
+	require.Len(t, reopenedQueue.ch, 1, "a value set after the sync is queued behind it")
+	assert.Equal(t, encodedLoad(t, 6), decodeEnvelope(t, (<-reopenedQueue.ch).data).Values[testEndpointID])
+}
+
+func TestSyncLinkSkipsValuesAsOldAsTheirTTL(t *testing.T) {
+	const stateTTL = 30 * time.Second
+	a := newReplica(t, "a", stateTTL, 10*time.Second)
+	const longKey = fwkdl.StateKey("long")
+	a.syncer.registerSpec(fwkdl.CrossReplicaSpec{StateKey: longKey, StateTTL: 2 * stateTTL}, &attrconcurrency.InFlightLoad{})
+	now := time.Now()
+	none := map[string]error{}
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, none, now.Add(-stateTTL))
+	// x/recorded is recorded but not queued yet, as between recordSent and
+	// enqueue in SetBatch.
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/recorded": {2}}, none, now)
+	a.syncer.recordSent(longKey, map[string][]byte{"x/long-ttl": {3}}, none, now.Add(-stateTTL))
+	link := &peerLink{}
+	link.setProtocol(linkProtocolV1)
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	got := map[string]map[string][]byte{}
+	for _, frame := range stream.frames {
+		env := decodeEnvelope(t, frame)
+		got[env.Key] = env.Values
+	}
+	assert.Equal(t, map[string]map[string][]byte{
+		string(testStateKey): {"x/recorded": {2}},
+		string(longKey):      {"x/long-ttl": {3}},
+	}, got)
+}
+
+func TestSyncLinkSendsQueuedDeletesBeforeValues(t *testing.T) {
+	const deleted, recreated = "x/deleted", "x/recreated"
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.loads.set(deleted, 1)
+	a.loads.set(recreated, 2)
+	require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{deleted, recreated}, time.Second))
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, deleted))
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, recreated))
+	a.loads.set(recreated, 3)
+	require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{recreated}, time.Second))
+	require.Len(t, q.ch, 3)
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	require.Len(t, stream.frames, 3)
+	assert.Equal(t, []string{deleted}, decodeEnvelope(t, stream.frames[0]).Deleted)
+	assert.Equal(t, []string{recreated}, decodeEnvelope(t, stream.frames[1]).Deleted)
+	assert.Equal(t, map[string][]byte{recreated: encodedLoad(t, 3)}, decodeEnvelope(t, stream.frames[2]).Values,
+		"the value set after its Delete follows it, and the deleted one is not sent")
+	assert.Empty(t, q.ch)
+}
+
+// brokenStream fails after left messages.
+type brokenStream struct {
+	sentFrames
+	left int
+}
+
+func (b *brokenStream) SendMsg(m any) error {
+	if b.left == 0 {
+		return io.EOF
+	}
+	b.left--
+	return b.sentFrames.SendMsg(m)
+}
+
+func TestSyncLinkKeepsDeletesABrokenStreamDidNotSend(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	endpoints := []string{"x/first", "x/second", "x/third"}
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	for _, endpointID := range endpoints {
+		require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, endpointID))
+	}
+
+	require.ErrorIs(t, a.syncer.syncLink(&brokenStream{left: 1}, link), io.EOF)
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	require.Len(t, stream.frames, 2)
+	for i, endpointID := range endpoints[1:] {
+		assert.Equal(t, []string{endpointID}, decodeEnvelope(t, stream.frames[i]).Deleted)
+	}
+	assert.Zero(t, q.bytes.Load())
+}
+
+func TestSyncLinkDoesNotReplayValuesQueuedBeforeADroppedDelete(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	for requests := range int64(sendQueueLimit) {
+		a.loads.set(testEndpointID, requests+1)
+		a.publish(t)
+	}
+	require.Len(t, q.ch, sendQueueLimit)
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, testEndpointID))
+	require.Len(t, q.ch, sendQueueLimit, "the full queue drops the Delete")
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	assert.Empty(t, stream.frames, "no value queued before the Delete is replayed")
+	assert.Empty(t, q.ch)
 }
 
 func TestLinkQueueHoldsAtMostMaxQueuedBytes(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	link := &peerLink{queue: make(chan []byte, sendQueueLimit)}
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
 	a.syncer.linkList.Store(&[]*peerLink{link})
 	for range maxQueuedBytes/maxMessageBytes + 2 {
 		a.syncer.enqueue(make([]byte, maxMessageBytes))
 	}
-	assert.Len(t, link.queue, maxQueuedBytes/maxMessageBytes)
-	assert.Equal(t, int64(maxQueuedBytes), link.queuedBytes.Load())
+	assert.Len(t, q.ch, maxQueuedBytes/maxMessageBytes)
+	assert.Equal(t, int64(maxQueuedBytes), q.bytes.Load())
 }
 
 func TestReconcileAfterCloseOpensNoLinks(t *testing.T) {

@@ -140,7 +140,7 @@ func newDataProducer(_ context.Context, name string, cfg config) (*dataProducer,
 // assignment: a full match on the assigned replica and zero elsewhere.
 func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error {
 	hashes := prefixhash.GetBlockHashes(ctx, request, p.config.BlockSizeTokens, p.maxBlocks)
-	e := &entry{hashes: hashes, pods: pods, enqueued: time.Now()}
+	e := &entry{hashes: hashes, candidates: snapshotCandidates(pods), enqueued: time.Now()}
 
 	p.mu.Lock()
 	if p.batch == nil {
@@ -170,7 +170,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, pod := range pods {
 		matchLen := 0
-		if e.assigned != nil && pod.GetMetadata().ID == e.assigned.GetMetadata().ID {
+		if e.assigned != nil && pod.GetMetadata().ID == *e.assigned {
 			matchLen = total
 			matched = true
 		}
@@ -181,7 +181,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		// scale event): the assigned replica is not among this request's pods, so
 		// no affinity is produced. Surface it rather than degrading silently.
 		log.FromContext(ctx).V(logutil.DEBUG).Info("assigned replica absent from request pods; producing zero affinity",
-			"assigned", e.assigned.GetMetadata().ID.String())
+			"assigned", e.assigned.String())
 	}
 	return nil
 }
