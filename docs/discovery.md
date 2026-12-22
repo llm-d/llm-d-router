@@ -704,15 +704,13 @@ dataLayer:
 
 ### 3. Start the EPP
 
-If you use `p2p-syncer`, reserve its TCP port (`parameters.port`) before
-rollout. The EPP binds the port at startup even when only
-`flowControl.crossReplica.syncerPluginRef` names the syncer or when
-`dataLayer.crossReplica.syncerPluginRef` names it but no data-layer plugins
-contribute state. This also applies in file-discovery mode, where
-[peer discovery](peer-discovery.md#consuming-the-peer-set) is inactive.
-Offline validation (`--validate-config`) checks the port number without
-binding it. An occupied port passes validation but causes the EPP to exit
-with code 1 at startup.
+File-discovery mode runs no
+[peer discovery](peer-discovery.md#consuming-the-peer-set), so the EPP rejects
+a cross-replica syncer that needs the peer set, such as `p2p-syncer`, in
+`--validate-config` and at startup. The check covers
+`dataLayer.crossReplica.syncerPluginRef` and
+`flowControl.crossReplica.syncerPluginRef`. A syncer backed by its own store,
+such as `redis-syncer`, does not need the peer set and is not affected.
 
 ```bash
 epp \

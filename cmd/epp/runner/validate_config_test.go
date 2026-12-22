@@ -79,6 +79,19 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: file-disc
 `
 
+	// fileDiscoveryP2PConfig adds a p2p-syncer named p2p to fileDiscoveryConfig.
+	// header goes after the kind line and tail after the dataLayer block.
+	fileDiscoveryP2PConfig := func(header, tail string) string {
+		return editBase(t, "kind: EndpointPickerConfig\nplugins:\n- type: approx-prefix-cache-producer",
+			"kind: EndpointPickerConfig\n"+header+"plugins:\n- name: file-disc\n  type: file-discovery\n  parameters:\n    path: "+endpointsFile+
+				"\n- name: p2p\n  type: p2p-syncer\n  parameters:\n    port: \"9010\""+
+				"\n- type: approx-prefix-cache-producer") + `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-disc
+` + tail
+	}
+
 	peersConfig := func(ref string) string {
 		return editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
 			"plugins:\n- name: peers\n  type: k8s-peer-discovery\n  parameters:\n    selector: app=epp\n    port: \"9002\"\n    namespace: peer-ns"+
@@ -162,6 +175,18 @@ func TestValidateConfig(t *testing.T) {
 			configText:     fileDiscoveryConfig,
 			objectivesFile: filepath.Join(t.TempDir(), "missing.yaml"),
 			wantErr:        "missing.yaml",
+		},
+		{
+			name:       "data_layer_p2p_syncer_with_file_discovery",
+			configText: fileDiscoveryP2PConfig("", "  crossReplica:\n    syncerPluginRef: p2p\n"),
+			allowAlpha: true,
+			wantErr:    `cross-replica syncer "p2p" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+		},
+		{
+			name:       "flow_control_p2p_syncer_with_file_discovery",
+			configText: fileDiscoveryP2PConfig("featureGates:\n- flowControl\n", "flowControl:\n  crossReplica:\n    syncerPluginRef: p2p\n"),
+			allowAlpha: true,
+			wantErr:    `cross-replica syncer "p2p" consumes the peer set, but peer discovery needs Kubernetes discovery`,
 		},
 		{
 			name:       "peer discovery references an undefined plugin",

@@ -364,6 +364,11 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 			disc = da.extraDiscovery
 		}
 	}
+	if da.mode == RunModeNonK8s {
+		if err := rejectPeerConsumer(handle, eppConfig); err != nil {
+			return nil, err
+		}
+	}
 
 	if eppConfig.SchedulerConfig == nil {
 		return nil, ErrSchedulerConfigMissing
@@ -521,6 +526,11 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
 		}
 		if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
+			return err
+		}
+	}
+	if da.mode == RunModeNonK8s {
+		if err := rejectPeerConsumer(handle, eppConfig); err != nil {
 			return err
 		}
 	}

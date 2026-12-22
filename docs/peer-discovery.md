@@ -130,10 +130,11 @@ type PeerConsumer interface {
 
 In Kubernetes mode, when `dataLayer.discovery.peers` is configured, the runner
 creates the store, hands it to the configured syncer if that syncer implements
-`PeerConsumer`, and starts discovery against the same store (file-discovery
-mode does not wire peer discovery). The syncer holds the source rather than
-a snapshot, so peers discovered after startup are visible without re-wiring and
-departing replicas drop out of its view.
+`PeerConsumer`, and starts discovery against the same store. The syncer holds
+the source rather than a snapshot, so peers discovered after startup are
+visible without re-wiring and departing replicas drop out of its view.
+File-discovery mode runs no peer discovery and rejects a syncer that
+implements `PeerConsumer`.
 
 A syncer backed by its own store, such as `redis-syncer`, does not implement
 `PeerConsumer`. Peer discovery then still runs and the set is left unread; the

@@ -609,14 +609,24 @@ flowControl:
 	})
 
 	t.Run("non_k8s_start_starts_flow_control_only_syncer_and_propagates_error", func(t *testing.T) {
-		curSyncer, curPeers = newPair(errors.New("port busy"))
+		// RunModeNonK8s rejects a syncer that consumes peers, so this one does not.
+		const plainSyncerType = "test-engine-fc-only-plain-syncer"
+		syncer := newLifecycleSyncer(plainSyncerType, "fc-syncer")
+		syncer.startErr = errors.New("port busy")
+		fwkplugin.Register(plainSyncerType, fwkplugin.StabilityBeta, func(_ string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return syncer, nil
+		})
+		t.Cleanup(func() {
+			delete(fwkplugin.Registry, plainSyncerType)
+			delete(fwkplugin.RegistryMetadata, plainSyncerType)
+		})
 		disc := &countingDiscovery{
 			name:  fwkplugin.TypedName{Type: "stub-disc", Name: "stub-disc"},
 			ready: make(chan struct{}),
 			block: true,
 		}
 		eng, err := New(t.Context(), testConfig(func(c *Config) {
-			c.ConfigText = fcOnlyWithoutPeers
+			c.ConfigText = strings.Replace(fcOnlyWithoutPeers, syncerType, plainSyncerType, 1)
 			c.PoolName = "pool-a"
 			c.PoolNamespace = "prod"
 		}), WithEndpointDiscovery(disc), WithLogger(logr.Discard()))
@@ -626,7 +636,7 @@ flowControl:
 		defer cancel()
 		err = eng.Start(startCtx)
 		require.ErrorContains(t, err, "port busy")
-		assert.Equal(t, int32(1), curSyncer.startCount.Load())
+		assert.Equal(t, int32(1), syncer.startCount.Load())
 	})
 
 	t.Run("shared_syncer_with_no_datalayer_contributors_still_starts_once", func(t *testing.T) {
