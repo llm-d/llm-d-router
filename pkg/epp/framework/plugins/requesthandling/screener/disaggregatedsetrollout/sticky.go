@@ -96,7 +96,7 @@ func (c *Screener) startSticky() {
 			ctx := c.handle.Context()
 			go c.publishSticky(ctx, c.stickySyncer)
 			time.AfterFunc(stickyLoadProgressAfter, func() { c.logStickyLoad(ctx) })
-			time.AfterFunc(stickyLoadTimeout, func() { c.logStickyLoadTimeout(ctx) })
+			time.AfterFunc(c.stickyLoadBound, func() { c.logStickyLoadTimeout(ctx) })
 		}
 	})
 }
@@ -160,7 +160,7 @@ func (c *Screener) stickyLoaded() bool {
 	if _, shares := c.stickySyncer.(fwkdl.CrossReplicaPeerReader); !shares {
 		return true
 	}
-	return c.sticky.Loaded() || time.Since(c.stickyStartedAt) >= stickyLoadTimeout
+	return c.sticky.Loaded() || time.Since(c.stickyStartedAt) >= c.stickyLoadBound
 }
 
 // CheckReady implements plugin.ReadinessChecker.

@@ -691,13 +691,9 @@ func TestStickyP2PAReplicaListedOnlyOnceReadyCannotLoadBeforeIt(t *testing.T) {
 	setRevisionPods(t, b, "v1", 1, 1, true)
 	setRevisionPods(t, b, "v2", 3, 3, true)
 
-	// b starts as startSticky starts it, with its load bound out of reach, so a
-	// slow runner cannot cross the bound.
-	b.stickyOnce.Do(func() {
-		b.stickyStartedAt = time.Now().Add(time.Hour)
-		b.stickySyncer = countB
-		go b.publishSticky(t.Context(), countB)
-	})
+	// The load bound is out of reach, so a slow runner cannot cross it.
+	b.stickyLoadBound = time.Hour
+	require.Error(t, b.CheckReady())
 	// b loads at its third refresh at the latest once a sends it a refresh.
 	refreshesA := countA.refreshes.Load()
 	require.Eventually(t, func() bool {
