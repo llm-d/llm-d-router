@@ -3088,15 +3088,13 @@ func BenchmarkExtractRequestData_ChatCompletionsWithOptionals(b *testing.B) {
 		"add_generation_prompt":        true,
 		"chat_template_kwargs":         map[string]any{"key": "value"},
 	}
-	apiType := determineAPITypeFromPath("/v1/chat/completions")
-
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		jsonBytes, err := json.Marshal(body)
 		if err != nil {
 			b.Errorf("body cannot be marshalled to JSON bytes")
 		}
-		_, err = extractRequestBody(apiType, jsonBytes)
+		_, _, err = parseChatCompletionsBodyAndEnvelope(jsonBytes)
 		if err != nil {
 			b.Fatal(err)
 		}
