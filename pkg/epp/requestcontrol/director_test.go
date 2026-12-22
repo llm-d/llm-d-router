@@ -4714,6 +4714,37 @@ func TestDirector_HandleResponseBody_CompletionAtEndOfStream(t *testing.T) {
 	}
 }
 
+func TestDirector_HandleResponseBody_FinishReasonAndToolCallsAtEndOfStream(t *testing.T) {
+	for _, endOfStream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("endOfStream=%v", endOfStream), func(t *testing.T) {
+			ps := newTestResponseStreaming("ps")
+			ctx := logutil.NewTestLoggerIntoContext(context.Background())
+			director := NewDirectorWithConfig(nil, &mockScheduler{}, nil, nil,
+				NewConfig().WithResponseStreamingPlugins(ps), "")
+
+			reqCtx := newResponseBodyTestRequestContext("test-req-id")
+			reqCtx.ResponseSignals = &ResponseSignals{FinishReason: "tool_calls", HasToolCalls: true}
+
+			director.HandleResponseBody(ctx, reqCtx, endOfStream)
+
+			require.Eventually(t, func() bool {
+				ps.mu.Lock()
+				defer ps.mu.Unlock()
+				return len(ps.respsOnStreaming) == 1
+			}, time.Second, 10*time.Millisecond)
+			ps.mu.Lock()
+			defer ps.mu.Unlock()
+			if endOfStream {
+				assert.Equal(t, "tool_calls", ps.respsOnStreaming[0].FinishReason)
+				assert.True(t, ps.respsOnStreaming[0].HasToolCalls)
+			} else {
+				assert.Empty(t, ps.respsOnStreaming[0].FinishReason)
+				assert.False(t, ps.respsOnStreaming[0].HasToolCalls)
+			}
+		})
+	}
+}
+
 // TestPrepareRequest_ConditionalDecodeDefaultDeny pins the director's
 // default-deny for "Prefer: if-available" requests: after PreRequest plugins
 // run, if no plugin marked ConditionalDecodeHandledAttributeKey, the request

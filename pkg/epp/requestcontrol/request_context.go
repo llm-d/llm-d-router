@@ -32,6 +32,14 @@ import (
 // that no decode worker can serve from its KV cache.
 const AnswerReasonCacheMiss = "cache_miss"
 
+// ResponseSignals accumulates end-of-stream response facts across chunks.
+type ResponseSignals struct {
+	// FinishReason is the last non-empty finish or stop reason observed in the response.
+	FinishReason string
+	// HasToolCalls reports whether any chunk or body of the response carried a tool call.
+	HasToolCalls bool
+}
+
 // RequestContext holds transport-neutral request state shared across the
 // transport handler, director, and admission control during a request lifetime.
 type RequestContext struct {
@@ -66,6 +74,10 @@ type RequestContext struct {
 	StreamedEvents           int
 	// Completion is set at end of stream from a response with a 200 status.
 	Completion *fwkrh.Completion
+	// ResponseSignals holds the finish reason and tool-call facts the parser
+	// reported. It stays nil until a response chunk carries one, which keeps
+	// the per-request Session within its allocation size class.
+	ResponseSignals *ResponseSignals
 	// StreamUsageRequested is set when the director asked the model server for
 	// usage the client did not ask for; the usage-only frame is then removed
 	// from the streamed response before it reaches the client.

@@ -41,6 +41,7 @@ type ResponseInfo struct {
 
 	HasFinishInfo   bool
 	NumOutputTokens uint32
+	FinishReason    vllmpb.FinishInfo_FinishReason
 	HasCachedTokens bool
 	NumCachedTokens uint32
 
@@ -199,6 +200,12 @@ func scanFinishInfo(b []byte, info *ResponseInfo) error {
 			}
 			v, _ := protowire.ConsumeVarint(value)
 			info.NumOutputTokens = uint32(v) //#nosec G115 -- uint32 field, protobuf truncates the same way
+		case finishReason:
+			if wt != protowire.VarintType {
+				return ErrMalformed
+			}
+			v, _ := protowire.ConsumeVarint(value)
+			info.FinishReason = vllmpb.FinishInfo_FinishReason(v) //#nosec G115 -- proto enum wire value is int32
 		case finishNumCachedTokens:
 			if wt != protowire.VarintType {
 				return ErrMalformed

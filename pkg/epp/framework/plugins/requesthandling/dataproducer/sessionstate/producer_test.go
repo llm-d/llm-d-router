@@ -1135,3 +1135,40 @@ func TestEndpointSessionsViewAggregatesAndLookup(t *testing.T) {
 
 	assert.Equal(t, int64(740), view.TotalContextTokens())
 }
+
+func TestProducerDerivesLifecycleStatusFromResponseSignals(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	producer := newTestProducer(t)
+
+	req1 := requestWithAgentIdentity("session-life")
+	require.NoError(t, producer.RequestHeader(ctx, req1))
+	state, ok := ReadSessionState(req1)
+	require.True(t, ok)
+	assert.Equal(t, LifecycleStatusNew, state.Status)
+
+	require.NoError(t, producer.PreRequest(ctx, req1, resultWithNamedEndpoint("pod-a")))
+	state, _ = ReadSessionState(req1)
+	assert.Equal(t, LifecycleStatusRunning, state.Status)
+
+	resp1 := finalResponse(fwkrh.TerminationCauseNatural, 20, 10)
+	resp1.FinishReason = "tool_calls"
+	resp1.HasToolCalls = true
+	producer.ResponseBody(ctx, req1, resp1, nil)
+	state, _ = ReadSessionState(req1)
+	assert.Equal(t, LifecycleStatusActing, state.Status)
+	assert.Equal(t, "tool_calls", state.LastFinishReason)
+	assert.True(t, state.LastTurnHadToolCall)
+
+	req2 := requestWithAgentIdentity("session-life")
+	require.NoError(t, producer.RequestHeader(ctx, req2))
+	require.NoError(t, producer.PreRequest(ctx, req2, resultWithNamedEndpoint("pod-a")))
+	resp2 := finalResponse(fwkrh.TerminationCauseNatural, 35, 12)
+	resp2.FinishReason = "stop"
+	producer.ResponseBody(ctx, req2, resp2, nil)
+	state, _ = ReadSessionState(req2)
+	assert.Equal(t, LifecycleStatusIdle, state.Status)
+	assert.Equal(t, "stop", state.LastFinishReason)
+	assert.False(t, state.LastTurnHadToolCall)
+}

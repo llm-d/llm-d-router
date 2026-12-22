@@ -20,6 +20,7 @@ import (
 	"slices"
 	"time"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -40,23 +41,64 @@ var (
 	EndpointSessionsDataKey = plugin.NewDataKey("EndpointSessionsDataKey", SessionStateProducerType)
 )
 
+// LifecycleStatus describes the lifecycle phase of a session derived from
+// dispatched turns and completed responses.
+type LifecycleStatus string
+
+const (
+	// LifecycleStatusNew marks a session observed before any turn has been dispatched.
+	LifecycleStatusNew LifecycleStatus = "new"
+	// LifecycleStatusRunning marks a session with at least one in-flight turn.
+	LifecycleStatusRunning LifecycleStatus = "running"
+	// LifecycleStatusActing marks a quiescent session whose last settled turn
+	// completed naturally and requested a client-side tool call.
+	LifecycleStatusActing LifecycleStatus = "acting"
+	// LifecycleStatusIdle marks a quiescent session not waiting on a tool call.
+	LifecycleStatusIdle LifecycleStatus = "idle"
+	// LifecycleStatusArchived marks a session whose cached state has been archived.
+	LifecycleStatusArchived LifecycleStatus = "archived"
+)
+
+// ResponseSignal carries end-of-stream response facts used to derive lifecycle status.
+type ResponseSignal struct {
+	FinishReason string
+	HasToolCalls bool
+}
+
+// isToolCall reports whether the response handed off to client-side tool execution.
+func (s ResponseSignal) isToolCall() bool {
+	if s.HasToolCalls {
+		return true
+	}
+	switch s.FinishReason {
+	case reqcommon.FinishReasonToolCalls, reqcommon.FinishReasonFunctionCall, reqcommon.StopReasonToolUse:
+		return true
+	default:
+		return false
+	}
+}
+
 // SessionState is the session history visible to a request. The producer
 // publishes it from RequestHeader, so flow-control and scheduling plugins read
 // the latest counters, endpoint binding, and token totals while the request waits.
 type SessionState struct {
-	SessionID         string
-	TurnsTaken        int64
-	Duration          time.Duration
-	LastSeenAt        time.Time
-	LastResponseAt    time.Time
-	InFlightRequests  int64
-	CompletedRequests int64
-	TotalInputTokens  int64
-	TotalOutputTokens int64
-	TotalCachedTokens int64
-	Endpoint          string
-	ContextTokens     int64
-	InFlightTokens    int64
+	SessionID           string
+	TurnsTaken          int64
+	Duration            time.Duration
+	LastSeenAt          time.Time
+	LastResponseAt      time.Time
+	InFlightRequests    int64
+	CompletedRequests   int64
+	TotalInputTokens    int64
+	TotalOutputTokens   int64
+	TotalCachedTokens   int64
+	Endpoint            string
+	ContextTokens       int64
+	InFlightTokens      int64
+	Status              LifecycleStatus
+	LastStateChangeAt   time.Time
+	LastFinishReason    string
+	LastTurnHadToolCall bool
 }
 
 // ContextSize returns the estimated context token footprint for the session.

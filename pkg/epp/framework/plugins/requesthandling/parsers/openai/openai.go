@@ -82,8 +82,6 @@ const (
 	octetStreamType = "application/octet-stream"
 
 	textCompletionObject = "text_completion"
-	finishReasonStop     = "stop"
-	finishReasonLength   = "length"
 	// maxCompletionResponseBytes bounds the non-streamed completions body whose text is
 	// returned in ParsedResponse.Completion. Larger bodies are not decoded for text.
 	maxCompletionResponseBytes = 1 << 20
@@ -373,14 +371,25 @@ func (p *OpenAIParser) ParseResponse(ctx context.Context, body []byte, headers m
 	return extractResponse(body)
 }
 
-// completionChoices holds the fields of a completions response that
-// ParsedResponse.Completion is built from.
+// completionChoices holds the fields of a completions or chat response that
+// ParsedResponse.Completion, FinishReason, and HasToolCalls are built from.
 type completionChoices struct {
 	Object  string `json:"object"`
 	Choices []struct {
 		Text         *string `json:"text"`
 		FinishReason string  `json:"finish_reason"`
+		Message      struct {
+			ToolCalls    []json.RawMessage `json:"tool_calls"`
+			FunctionCall json.RawMessage   `json:"function_call"`
+		} `json:"message"`
 	} `json:"choices"`
+	Status            string `json:"status"`
+	IncompleteDetails *struct {
+		Reason string `json:"reason"`
+	} `json:"incomplete_details"`
+	Output []struct {
+		Type string `json:"type"`
+	} `json:"output"`
 }
 
 // completion returns the text of a completions response with exactly one choice
@@ -390,32 +399,78 @@ func (c *completionChoices) completion(bodyLen int) *fwkrh.Completion {
 		return nil
 	}
 	choice := c.Choices[0]
-	if choice.Text == nil || (choice.FinishReason != finishReasonStop && choice.FinishReason != finishReasonLength) {
+	if choice.Text == nil || (choice.FinishReason != reqcommon.FinishReasonStop && choice.FinishReason != reqcommon.FinishReasonLength) {
 		return nil
 	}
 	return &fwkrh.Completion{Text: *choice.Text, FinishReason: choice.FinishReason}
 }
 
-func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse, error) {
-	usage := extractUsageStreaming(chunk)
-	return &fwkrh.ParsedResponse{
-		Usage:          usage,
-		StreamedEvents: countStreamEvents(chunk),
-	}, nil
-}
-
-// countStreamEvents counts the SSE data events in a chunk, excluding the terminator. An event
-// split across two chunks is counted with the half that carries the prefix; a split inside the
-// prefix drops the event and a split inside the terminator counts it, both a one-event error.
-func countStreamEvents(chunk []byte) int {
-	count := 0
-	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
-		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
-		if ok && !reqcommon.SSEIsDone(payload) {
-			count++
+func (c *completionChoices) responseSignals() (finishReason string, hasToolCalls bool) {
+	if len(c.Choices) > 0 {
+		for i := range c.Choices {
+			ch := &c.Choices[i]
+			if finishReason == "" && ch.FinishReason != "" {
+				finishReason = ch.FinishReason
+			}
+			if ch.FinishReason == reqcommon.FinishReasonToolCalls ||
+				ch.FinishReason == reqcommon.FinishReasonFunctionCall ||
+				len(ch.Message.ToolCalls) > 0 ||
+				hasNonNullJSON(ch.Message.FunctionCall) {
+				hasToolCalls = true
+			}
+		}
+		return finishReason, hasToolCalls
+	}
+	for i := range c.Output {
+		if c.Output[i].Type == reqcommon.ResponsesItemTypeFunctionCall {
+			hasToolCalls = true
+			break
 		}
 	}
-	return count
+	if c.Status != "" {
+		var incompleteReason string
+		if c.IncompleteDetails != nil {
+			incompleteReason = c.IncompleteDetails.Reason
+		}
+		finishReason = responsesStatusFinishReason(c.Status, incompleteReason, hasToolCalls)
+	}
+	return finishReason, hasToolCalls
+}
+
+func responsesStatusFinishReason(status, incompleteReason string, hasToolCalls bool) string {
+	switch status {
+	case "completed":
+		if hasToolCalls {
+			return reqcommon.FinishReasonToolCalls
+		}
+		return reqcommon.FinishReasonStop
+	case "incomplete":
+		if incompleteReason == reqcommon.FieldMaxOutputTokens {
+			return reqcommon.FinishReasonLength
+		}
+		if incompleteReason != "" {
+			return incompleteReason
+		}
+		return "incomplete"
+	case "failed":
+		return "failed"
+	default:
+		return ""
+	}
+}
+
+func hasNonNullJSON(raw json.RawMessage) bool {
+	return len(raw) > 0 && !bytes.Equal(raw, jsonNull)
+}
+
+func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse, error) {
+	usage, finishReason, hasToolCalls, events := extractStreamingChunk(chunk)
+	return &fwkrh.ParsedResponse{
+		Usage:          usage,
+		StreamedEvents: events,
+		FinishReason:   finishReason,
+		HasToolCalls:   hasToolCalls,
+	}, nil
 }
 
 func responseMediaType(headers map[string]string) string {
@@ -1054,8 +1109,8 @@ func voiceField(raw json.RawMessage) (string, error) {
 	return s, nil
 }
 
-// extractResponse reads usage and completion text in one decode. A type
-// mismatch outside "usage" leaves Completion nil and does not fail usage.
+// extractResponse reads usage, completion text, and response signals in one decode.
+// A type mismatch outside "usage" leaves Completion nil and does not fail usage.
 func extractResponse(responseBytes []byte) (*fwkrh.ParsedResponse, error) {
 	var responseBody struct {
 		Usage map[string]any `json:"usage"`
@@ -1070,7 +1125,13 @@ func extractResponse(responseBytes []byte) (*fwkrh.ParsedResponse, error) {
 	case !errors.As(err, &typeErr) || typeErr.Field == reqcommon.FieldUsage:
 		return nil, err
 	}
-	return &fwkrh.ParsedResponse{Usage: usageFromFields(responseBody.Usage), Completion: completion}, nil
+	finishReason, hasToolCalls := responseBody.responseSignals()
+	return &fwkrh.ParsedResponse{
+		Usage:        usageFromFields(responseBody.Usage),
+		Completion:   completion,
+		FinishReason: finishReason,
+		HasToolCalls: hasToolCalls,
+	}, nil
 }
 
 // usageFromFields converts a decoded "usage" object, or returns nil when absent.
@@ -1117,10 +1178,52 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	return &usage
 }
 
-var (
-	usageKey = []byte(`"` + reqcommon.FieldUsage + `"`)
-	jsonNull = []byte("null")
+const (
+	responsesEventCompleted  = "response.completed"
+	responsesEventIncomplete = "response.incomplete"
+	responsesEventFailed     = "response.failed"
 )
+
+var (
+	usageKey                 = []byte(`"` + reqcommon.FieldUsage + `"`)
+	finishReasonKey          = []byte(`"` + reqcommon.FieldFinishReason + `"`)
+	toolCallsKey             = []byte(`"` + reqcommon.FieldToolCalls + `"`)
+	functionCallKey          = []byte(`"` + reqcommon.FieldFunctionCall + `"`)
+	responsesCompletedBytes  = []byte(`"` + responsesEventCompleted + `"`)
+	responsesIncompleteBytes = []byte(`"` + responsesEventIncomplete + `"`)
+	responsesFailedBytes     = []byte(`"` + responsesEventFailed + `"`)
+	jsonNull                 = []byte("null")
+)
+
+// hasNonNullStringField reports whether payload contains a JSON property key
+// whose value starts with '"', skipping null values without allocating.
+func hasNonNullStringField(payload, key []byte) bool {
+	rest := payload
+	for {
+		idx := bytes.Index(rest, key)
+		if idx < 0 {
+			return false
+		}
+		rest = trimLeadingJSONSpace(rest[idx+len(key):])
+		if len(rest) == 0 || rest[0] != ':' {
+			continue
+		}
+		rest = trimLeadingJSONSpace(rest[1:])
+		if len(rest) > 0 && rest[0] == '"' {
+			return true
+		}
+	}
+}
+
+func hasToolCallMarker(payload []byte) bool {
+	return bytes.Contains(payload, toolCallsKey) || bytes.Contains(payload, functionCallKey)
+}
+
+func hasResponsesTerminalMarker(payload []byte) bool {
+	return bytes.Contains(payload, responsesCompletedBytes) ||
+		bytes.Contains(payload, responsesIncompleteBytes) ||
+		bytes.Contains(payload, responsesFailedBytes)
+}
 
 // hasUsageObject reports whether payload contains a JSON "usage" property whose
 // value starts with '{'. Scanning for the quoted key checks every occurrence so
@@ -1177,54 +1280,108 @@ func trimLeadingJSONSpace(b []byte) []byte {
 //
 // It extracts usage from those three events and from "speech.audio.done".
 func extractUsageStreaming(responseBytes []byte) *request.Usage {
-	// Keep the last usage event: a stream with continuous usage stats reports cumulative usage
-	// on every chunk, so a later event in the same body supersedes an earlier one.
-	var result *request.Usage
-	lines := bytes.SplitSeq(responseBytes, []byte("\n"))
-	for line := range lines {
+	usage, _, _, _ := extractStreamingChunk(responseBytes)
+	return usage
+}
+
+func extractStreamingChunk(responseBytes []byte) (usage *request.Usage, finishReason string, hasToolCalls bool, streamedEvents int) {
+	// Keep the last usage and finish_reason events: a stream with continuous
+	// usage stats reports cumulative usage on every chunk, so a later event in
+	// the same body supersedes an earlier one.
+	for line := range bytes.SplitSeq(responseBytes, []byte("\n")) {
 		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
-		if !ok {
+		if !ok || reqcommon.SSEIsDone(payload) {
 			continue
 		}
-		// Skip [DONE] and chunks that carry no usage object (such as "usage":null).
-		if reqcommon.SSEIsDone(payload) || !hasUsageObject(payload) {
+		streamedEvents++
+		if !hasUsageObject(payload) &&
+			!hasNonNullStringField(payload, finishReasonKey) &&
+			!hasToolCallMarker(payload) &&
+			!hasResponsesTerminalMarker(payload) {
 			continue
 		}
 		var streamResponse struct {
-			Usage    json.RawMessage `json:"usage"`
+			Usage   json.RawMessage `json:"usage"`
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
+					ToolCalls    []json.RawMessage `json:"tool_calls"`
+					FunctionCall json.RawMessage   `json:"function_call"`
+				} `json:"delta"`
+			} `json:"choices"`
+			Item *struct {
+				Type string `json:"type"`
+			} `json:"item"`
 			Response struct {
-				Usage json.RawMessage `json:"usage"` // Delay JSON decoding until we know we have usage data
+				Usage             json.RawMessage `json:"usage"`
+				Status            string          `json:"status"`
+				IncompleteDetails *struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
+				Output []struct {
+					Type string `json:"type"`
+				} `json:"output"`
 			} `json:"response"`
 			Type string `json:"type"`
 		}
 		if err := json.Unmarshal(payload, &streamResponse); err != nil {
 			continue
 		}
+		for i := range streamResponse.Choices {
+			ch := &streamResponse.Choices[i]
+			if ch.FinishReason != "" {
+				finishReason = ch.FinishReason
+			}
+			if ch.FinishReason == reqcommon.FinishReasonToolCalls ||
+				ch.FinishReason == reqcommon.FinishReasonFunctionCall ||
+				len(ch.Delta.ToolCalls) > 0 ||
+				hasNonNullJSON(ch.Delta.FunctionCall) {
+				hasToolCalls = true
+			}
+		}
+		if streamResponse.Item != nil && streamResponse.Item.Type == reqcommon.ResponsesItemTypeFunctionCall {
+			hasToolCalls = true
+		}
 		// Standard ChatCompletion / vLLM usage format
 		if len(streamResponse.Usage) > 0 {
 			if strings.HasPrefix(streamResponse.Type, "speech.audio.") {
 				if streamResponse.Type == "speech.audio.done" {
 					if bytes.Equal(streamResponse.Usage, jsonNull) {
-						return nil
+						return nil, finishReason, hasToolCalls, streamedEvents
 					}
-					return extractRawUsage(streamResponse.Usage)
+					return extractRawUsage(streamResponse.Usage), finishReason, hasToolCalls, streamedEvents
 				}
 				continue
 			}
 			if !bytes.Equal(streamResponse.Usage, jsonNull) {
-				if usage := extractRawUsage(streamResponse.Usage); usage != nil {
-					result = usage
+				if parsed := extractRawUsage(streamResponse.Usage); parsed != nil {
+					usage = parsed
 				}
 			}
 		}
 		// Responses API streaming format
-		if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) && isResponsesTerminalEvent(streamResponse.Type) {
-			if usage := extractRawUsage(streamResponse.Response.Usage); usage != nil {
-				result = usage
+		if isResponsesTerminalEvent(streamResponse.Type) {
+			if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) {
+				if parsed := extractRawUsage(streamResponse.Response.Usage); parsed != nil {
+					usage = parsed
+				}
+			}
+			for i := range streamResponse.Response.Output {
+				if streamResponse.Response.Output[i].Type == reqcommon.ResponsesItemTypeFunctionCall {
+					hasToolCalls = true
+					break
+				}
+			}
+			var incompleteReason string
+			if streamResponse.Response.IncompleteDetails != nil {
+				incompleteReason = streamResponse.Response.IncompleteDetails.Reason
+			}
+			if fr := responsesStatusFinishReason(streamResponse.Response.Status, incompleteReason, hasToolCalls); fr != "" {
+				finishReason = fr
 			}
 		}
 	}
-	return result
+	return usage, finishReason, hasToolCalls, streamedEvents
 }
 
 // isResponsesTerminalEvent reports whether a Responses API stream event ends
@@ -1232,7 +1389,7 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 // usage field too, with no final counts.
 func isResponsesTerminalEvent(eventType string) bool {
 	switch eventType {
-	case "response.completed", "response.incomplete", "response.failed":
+	case responsesEventCompleted, responsesEventIncomplete, responsesEventFailed:
 		return true
 	default:
 		return false

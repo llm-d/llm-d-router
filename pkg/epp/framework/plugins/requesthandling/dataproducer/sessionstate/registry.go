@@ -286,8 +286,17 @@ func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint stri
 	}
 	record.state.TurnsTaken++
 	record.syncInflightLocked()
+	setLifecycleStatusLocked(record, LifecycleStatusRunning, now)
 	r.syncRecordLocked(identity, record)
 	r.refreshIdleLocked(record)
+}
+
+func setLifecycleStatusLocked(record *sessionRecord, next LifecycleStatus, now time.Time) {
+	if record.state.Status == next {
+		return
+	}
+	record.state.Status = next
+	record.state.LastStateChangeAt = now
 }
 
 // TurnUsage is the token usage reported by one response.
@@ -300,10 +309,12 @@ type TurnUsage struct {
 
 // RecordResponse records the end of a dispatched request's response lifecycle.
 // Charged in-flight estimates are settled regardless of termination cause; only
-// naturally completed responses contribute completion and token totals. Calls
-// with an empty identity or requestID, or for an untracked requestID, are
-// ignored.
-func (r *SessionStateRegistry) RecordResponse(identity, requestID string, naturallyCompleted bool, usage TurnUsage) {
+// naturally completed responses contribute completion, token totals,
+// LastFinishReason, and LastTurnHadToolCall. When the last in-flight turn
+// settles, status becomes acting only if that settling turn completed naturally
+// with a tool call, and idle otherwise. Calls with an empty identity or
+// requestID, or for an untracked requestID, are ignored.
+func (r *SessionStateRegistry) RecordResponse(identity, requestID string, naturallyCompleted bool, usage TurnUsage, signal ResponseSignal) {
 	if identity == "" || requestID == "" {
 		return
 	}
@@ -332,11 +343,23 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 		record.state.ContextTokens = estimate
 	}
 
+	turnHadToolCall := false
 	if naturallyCompleted {
 		record.state.CompletedRequests++
 		record.state.TotalInputTokens += usage.InputTokens
 		record.state.TotalOutputTokens += usage.OutputTokens
 		record.state.TotalCachedTokens += usage.CachedTokens
+		turnHadToolCall = signal.isToolCall()
+		record.state.LastFinishReason = signal.FinishReason
+		record.state.LastTurnHadToolCall = turnHadToolCall
+	}
+	switch {
+	case len(record.inflight) > 0:
+		setLifecycleStatusLocked(record, LifecycleStatusRunning, now)
+	case naturallyCompleted && turnHadToolCall:
+		setLifecycleStatusLocked(record, LifecycleStatusActing, now)
+	default:
+		setLifecycleStatusLocked(record, LifecycleStatusIdle, now)
 	}
 	r.syncRecordLocked(identity, record)
 	r.refreshIdleLocked(record)
@@ -513,8 +536,10 @@ func (r *SessionStateRegistry) getOrCreate(identity string, now time.Time) *sess
 	record := &sessionRecord{
 		identity: identity,
 		state: SessionState{
-			SessionID:  identity,
-			LastSeenAt: now,
+			SessionID:         identity,
+			LastSeenAt:        now,
+			Status:            LifecycleStatusNew,
+			LastStateChangeAt: now,
 		},
 		firstSeenAt: now,
 	}

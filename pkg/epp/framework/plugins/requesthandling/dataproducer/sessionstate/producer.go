@@ -302,6 +302,10 @@ func (p *Producer) ResponseBody(
 			TotalTokens:  int64(response.Usage.TotalTokens),
 			CachedTokens: cachedTokens,
 		},
+		ResponseSignal{
+			FinishReason: response.FinishReason,
+			HasToolCalls: response.HasToolCalls,
+		},
 	)
 }
 
