@@ -337,10 +337,11 @@ func (s *Server) runConcurrentPD(
 			decodeStatus.writeFailed = true
 		}
 	}
-	// A prefill failure cancels decode and relays the prefill response in
-	// place of decode's, so decode's outcome is not charged to the decode stage.
+	// When the client gets the prefill failure in place of decode's response,
+	// decode's outcome is not charged to the decode stage. A non-streaming decode
+	// can answer before prefill fails, so the cancel cause alone is not enough.
 	var prefillFailure *prefillFailedError
-	prefillReplacedDecode := errors.As(context.Cause(ctx), &prefillFailure)
+	prefillReplacedDecode := !streaming && errors.As(context.Cause(ctx), &prefillFailure) && prefillFailure.relayed
 	if streaming {
 		// Decode errors can end the request without waiting for prefill. A
 		// gRPC error status comes with HTTP 200, in the headers of a
@@ -442,6 +443,9 @@ func (s *Server) runConcurrentPD(
 // with when prefill fails. The decoder proxy returns its response to the client.
 type prefillFailedError struct {
 	response *bufferedResponseWriter
+	// relayed is set when the decoder proxy writes response in place of
+	// decode's. Only the goroutine that serves decode accesses it.
+	relayed bool
 }
 
 func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedResponseWriter, prefillErr error) (bool, *bufferedResponseWriter) {
