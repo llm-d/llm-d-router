@@ -150,6 +150,10 @@ type Processor struct {
 	// Only accessed from the Run goroutine.
 	queued bool
 
+	// Run deletes a global utilization series only when its limit disappears.
+	globalRequestsRecorded bool
+	globalBytesRecorded    bool
+
 	// wg is used to wait for background tasks (cleanup sweep) to complete on shutdown.
 	wg             sync.WaitGroup
 	isShuttingDown atomic.Bool
@@ -278,6 +282,11 @@ func (p *Processor) Run(ctx context.Context) {
 	p.wg.Add(1)
 	go p.runCleanupSweep(ctx)
 
+	// Seed the registry's queue limits before admitting the first request.
+	if _, ok := p.saturationDetector.(flowcontrol.EndpointCapacityReporter); ok {
+		p.recordPoolCapacity(p.endpointCandidates.Locate(ctx, nil))
+	}
+
 	// A reset timer avoids waking the Run goroutine 1,000 times a second for an idle pool. While the
 	// queues are idle, a cycle only samples the endpoint pool and rewrites the saturation gauges: at
 	// 100 endpoints that is 6.8 KB and 25 allocs per cycle (BenchmarkDispatchCycleIdle). A new item
@@ -293,7 +302,7 @@ func (p *Processor) Run(ctx context.Context) {
 		}
 		return idleDispatchInterval
 	}
-	resetDispatchTimer := func(interval time.Duration) {
+	resetDispatchTimer := func(interval, elapsed time.Duration) {
 		if !dispatchTimer.Stop() {
 			select {
 			case <-dispatchTimer.C():
@@ -301,7 +310,7 @@ func (p *Processor) Run(ctx context.Context) {
 			}
 		}
 		dispatchInterval = interval
-		dispatchTimer.Reset(interval)
+		dispatchTimer.Reset(max(0, interval-elapsed))
 	}
 
 	var gcCh <-chan time.Time
@@ -345,17 +354,19 @@ func (p *Processor) Run(ctx context.Context) {
 			p.dispatchCycle(ctx) // Process immediately when an item arrives
 			// Re-arm only when the target interval changes. Stopping and re-arming on every
 			// arrival would keep the timer from ever firing while arrivals come faster than
-			// its interval, starving drainBurst and the periodic retry of held work.
+			// its interval, starving bursts and the periodic retry of held work.
 			if want := nextDispatchInterval(); want != dispatchInterval {
-				resetDispatchTimer(want)
+				resetDispatchTimer(want, 0)
 			}
-		case <-dispatchTimer.C():
-			if p.burstDrain {
-				p.drainBurst(ctx)
-			} else {
-				p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
+		case tick := <-dispatchTimer.C():
+			p.dispatchTick(ctx)
+			// Anchor busy ticks to the scheduled time so neither wakeup delay nor
+			// dispatch work accumulates across a backlog.
+			var elapsed time.Duration
+			if p.queued {
+				elapsed = p.clock.Since(tick)
 			}
-			resetDispatchTimer(nextDispatchInterval())
+			resetDispatchTimer(nextDispatchInterval(), elapsed)
 		case desired := <-priorityBandUpdateCh:
 			p.registryBackground.ApplyDesiredPriorities(desired)
 		case <-gcCh:
@@ -585,28 +596,35 @@ func (p *Processor) recordCapacityUtilization() {
 	if global.CapacityRequests > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationRequests(p.poolName,
 			float64(global.Len)/float64(global.CapacityRequests))
-	} else {
+		p.globalRequestsRecorded = true
+	} else if p.globalRequestsRecorded {
 		metrics.DeleteFlowControlGlobalCapacityUtilizationRequests(p.poolName)
+		p.globalRequestsRecorded = false
 	}
 	if global.CapacityBytes > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationBytes(p.poolName,
 			float64(global.ByteSize)/float64(global.CapacityBytes))
-	} else {
+		p.globalBytesRecorded = true
+	} else if p.globalBytesRecorded {
 		metrics.DeleteFlowControlGlobalCapacityUtilizationBytes(p.poolName)
+		p.globalBytesRecorded = false
 	}
 }
 
-// drainBurst dispatches queued items in a bounded burst within a single dispatch tick. It continues past
-// finalized or swept head items within the same maxDispatchesPerTick bound, and stops early on
-// saturation, empty queues, pending arrivals on enqueueChan, context cancellation, or once the
-// burst has run for burstDrainTimeBudget.
-func (p *Processor) drainBurst(ctx context.Context) {
+// dispatchTick samples pool capacity once and runs one step or a bounded burst.
+// Each step looks up the current endpoints so it can observe changes during a burst.
+func (p *Processor) dispatchTick(ctx context.Context) {
 	start := p.clock.Now()
-	for range maxDispatchesPerTick {
+	for step := range maxDispatchesPerTick {
 		if ctx.Err() != nil {
 			return
 		}
-		if p.dispatchStep(ctx) == dispatchStepBlocked {
+		stepStart := p.clock.Now()
+		pool := p.endpointCandidates.Locate(ctx, nil)
+		if step == 0 {
+			p.recordPoolCapacity(pool)
+		}
+		if p.dispatchStep(ctx, pool, stepStart) == dispatchStepBlocked || !p.burstDrain {
 			return
 		}
 		if len(p.enqueueChan) > 0 {
@@ -644,16 +662,15 @@ func requiredStages(sd flowcontrol.SaturationDetector) []string {
 // priority, so gated bands form a contiguous tail and a skip under strict order only ever reaches further
 // gated bands.
 func (p *Processor) dispatchCycle(ctx context.Context) bool {
-	return p.dispatchStep(ctx) == dispatchStepDispatched
+	start := p.clock.Now()
+	pool := p.endpointCandidates.Locate(ctx, nil)
+	return p.dispatchStep(ctx, pool, start) == dispatchStepDispatched
 }
 
-func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
-	dispatchCycleStart := p.clock.Now()
+func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dispatchCycleStart time.Time) dispatchStepOutcome {
 	defer func() {
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
 	}()
-
-	pool := p.endpointCandidates.Locate(ctx, nil)
 
 	prefill, decode, interleaved := partitionEndpoints(pool)
 
@@ -675,6 +692,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 			metrics.DeleteFlowControlPoolSaturation(p.poolName, part.name)
 			metrics.DeleteFlowControlDetectorSaturationStage(part.name)
 			metrics.DeleteFlowControlDetectorCapacityStage(part.name)
+			metrics.DeleteFlowControlLocalInflightRequestsStage(part.name)
 			metrics.DeleteFlowControlStaleEndpointsStage(part.name)
 			if len(pool) > 0 && slices.Contains(p.requiredStages, part.name) {
 				// The other stage cannot serve requests alone, so gate dispatch as an empty pool does.
@@ -695,6 +713,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 		// Drop series recorded by an earlier unpartitioned evaluation (e.g. an empty pool at startup).
 		metrics.DeleteFlowControlDetectorSaturationStage("")
 		metrics.DeleteFlowControlDetectorCapacityStage("")
+		metrics.DeleteFlowControlLocalInflightRequestsStage("")
 		metrics.DeleteFlowControlStaleEndpointsStage("")
 	}
 
@@ -705,9 +724,6 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 
 	metrics.RecordFlowControlPoolSaturation(p.poolName, "effective", saturation)
 
-	p.recordPoolCapacity(pool)
-
-	// Record capacity utilization ratios (the demand-side twin of saturation) from the same periodic sample.
 	p.recordCapacityUtilization()
 
 	priorities := p.registry.AllOrderedPriorityLevels()

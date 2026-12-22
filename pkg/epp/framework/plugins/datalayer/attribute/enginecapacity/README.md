@@ -11,16 +11,27 @@ the serving container's command line.
 - **Key**: `EngineCapacityAttributeKey` (`EngineCapacity`)
 - **Fields**:
   - `MaxNumSeqs`: The engine's `--max-num-seqs`, the maximum number of
-    sequences it runs concurrently. Nil when the engine's command line does
-    not set it.
+    sequences one data-parallel engine runs concurrently, times the engines
+    behind the endpoint's port when the endpoint carries every rank of that
+    port. Nil when the engine's command line does not set `--max-num-seqs`.
 
 ## Producers
 
 The following plugins produce this attribute:
 
-- **`engine-capacity-extractor`** (Data Layer): Parses `--max-num-seqs` from
-  the pod's serving container command line and stamps the value on every
-  endpoint of the pod. An engine whose command line does not set it yields no
+- **`engine-capacity-extractor`** (Data Layer): Parses `--max-num-seqs` and
+  the vLLM data-parallel flags from the pod's serving container command line
+  and stamps every endpoint of the pod. A rank endpoint (one per rank of a pod
+  with the `llm-d.ai/data-parallel-size-local` annotation) gets
+  `--max-num-seqs`. Any other endpoint gets `--max-num-seqs` times the
+  engines its port runs requests on: `--data-parallel-size` with internal load
+  balancing, `--data-parallel-size-local` with hybrid load balancing, and one
+  with external load balancing (`--data-parallel-rank`,
+  `--data-parallel-external-lb`, or `--data-parallel-multi-port-external-lb`).
+  Hybrid load balancing without `--data-parallel-size-local` counts one engine.
+  As in vLLM, a long flag may spell its name with underscores
+  (`--max_num_seqs`).
+  An engine whose command line does not set `--max-num-seqs` yields no
   attribute.
 
 ## Consumers

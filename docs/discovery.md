@@ -471,11 +471,18 @@ dataLayer:
         - pluginRef: precise-prefix-cache-producer
 ```
 
-The producer dials `tcp://<address>:<socketPort + rankIndex>`. An entry whose
-socket is on another port sets `zmqPort`, which is used as the exact port.
-`snapshotSocketPort` uses the configured port plus `rankIndex`, so a `zmqPort`
-entry runs without snapshot and indexes live events only. `podLabelSelector`
+By default, the producer dials `tcp://<address>:<socketPort + rankIndex>`
+and adds `rankIndex` to `snapshotSocketPort` if configured. `podLabelSelector`
 filters endpoints by their `labels`.
+
+In multi-node SGLang deployments, rank numbering can restart on each node
+while KV-event publishers use global data-parallel ranks. Set
+`podDiscoveryConfig.grpcBasePort` to query `GetServerInfo` at
+`grpcBasePort + rankIndex` and use the reported global rank to offset the
+KV-event and snapshot ports. The default (`0`) disables gRPC discovery.
+
+An explicit `zmqPort` skips gRPC discovery and uses that exact port for
+live events only, without snapshots.
 
 ```yaml
 endpoints:
@@ -697,6 +704,16 @@ dataLayer:
 
 ### 3. Start the EPP
 
+If you use `p2p-syncer`, reserve its TCP port (`parameters.port`) before
+rollout. The EPP binds the port at startup even when only
+`flowControl.crossReplica.syncerPluginRef` names the syncer or when
+`dataLayer.crossReplica.syncerPluginRef` names it but no data-layer plugins
+contribute state. This also applies in file-discovery mode, where
+[peer discovery](peer-discovery.md#consuming-the-peer-set) is inactive.
+Offline validation (`--validate-config`) checks the port number without
+binding it. An occupied port passes validation but causes the EPP to exit
+with code 1 at startup.
+
 ```bash
 epp \
   --pool-name epp \
@@ -724,6 +741,13 @@ Kubernetes object.
 
 The EPP logs `EPP starting (file discovery mode)` on startup, and
 `watching endpoints file for changes` when `watchFile` is `true`.
+
+In file-discovery mode, the gRPC health server (`--grpc-health-port`,
+default `9003`) accepts HTTP/2 keepalive pings without an active stream
+(`PermitWithoutStream: true`). Space client pings at least 10 seconds apart.
+With idle pings every 11 seconds, the connection stays ready for health
+checks without a `GOAWAY` (`too_many_pings`) on the third ping at about
+33 seconds.
 
 ### 4. Envoy config
 

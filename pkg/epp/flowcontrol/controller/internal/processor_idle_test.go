@@ -42,6 +42,7 @@ import (
 type manualDispatchTimer struct {
 	ch       chan time.Time
 	resetCh  chan struct{}
+	now      func() time.Time
 	mu       sync.Mutex
 	interval time.Duration
 	stopped  bool
@@ -92,7 +93,7 @@ func (t *manualDispatchTimer) tick(done <-chan struct{}) bool {
 		return false
 	}
 	select {
-	case t.ch <- time.Now():
+	case t.ch <- t.now():
 		return true
 	case <-done:
 		return false
@@ -122,6 +123,7 @@ func (c *manualDispatchClock) NewTimer(d time.Duration) clock.Timer {
 	c.timer = &manualDispatchTimer{
 		ch:       make(chan time.Time),
 		resetCh:  make(chan struct{}, 1),
+		now:      c.Now,
 		interval: d,
 	}
 	c.once.Do(func() { close(c.created) })
@@ -226,6 +228,48 @@ func TestProcessor_BusyTimerKeepsFastCadence(t *testing.T) {
 	}
 	assert.EqualValues(t, 21, cycles.Load(), "a queued item must keep the fast dispatch cadence")
 	h.Stop()
+}
+
+func TestProcessor_BusyTimerAccountsForDispatchTime(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		burst     bool
+		late      time.Duration
+		stepCost  time.Duration
+		wantDelay time.Duration
+	}{
+		{name: "paced", stepCost: time.Millisecond / 4, wantDelay: 3 * time.Millisecond / 4},
+		{name: "late_tick", late: time.Millisecond / 4, stepCost: time.Millisecond / 4, wantDelay: time.Millisecond / 2},
+		{name: "burst", burst: true, stepCost: burstDrainTimeBudget / 2, wantDelay: time.Millisecond - burstDrainTimeBudget},
+		{name: "overrun", stepCost: 2 * time.Millisecond, wantDelay: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			det := &mockSaturationDetector{
+				ReservationsBoundSaturationFunc: func() bool { return tc.burst },
+			}
+			h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+			mc := newManualDispatchClock(h.clock)
+			h.processor.clock = mc
+			det.ReserveDispatchFunc = func(string) bool {
+				h.clock.Step(tc.stepCost)
+				return true
+			}
+			q := h.addQueue(testFlow)
+			for i := range maxDispatchesPerTick + 1 {
+				require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+			}
+
+			h.Start()
+			h.Go()
+			timer := mc.waitTimer(t)
+			timer.now = func() time.Time { return h.clock.Now().Add(-tc.late) }
+			tickAndWait(t, timer, h.ctx.Done())
+			assert.Equal(t, tc.wantDelay, timer.intervalNow())
+		})
+	}
 }
 
 // TestProcessor_EmptyGatedQueueUsesIdleCadence covers saturation at or above a
@@ -354,7 +398,7 @@ func TestProcessor_SubmitPassThroughKeepsIdleCadence(t *testing.T) {
 
 // TestProcessor_RepeatedSubmitKeepsArmedTimer covers arrivals while the fast
 // cadence is already armed: re-arming on every arrival would keep the timer from
-// ever firing under sub-millisecond traffic, starving drainBurst and the
+// ever firing under sub-millisecond traffic, starving bursts and the
 // periodic retry of held work.
 func TestProcessor_RepeatedSubmitKeepsArmedTimer(t *testing.T) {
 	t.Parallel()

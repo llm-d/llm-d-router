@@ -151,6 +151,9 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlDetectorCapacity)
 		metrics.Registry.MustRegister(llmdFlowControlPoolCapacityRequests)
 		metrics.Registry.MustRegister(llmdFlowControlPoolCapacityTokens)
+		metrics.Registry.MustRegister(llmdFlowControlEffectiveRequestBudget)
+		metrics.Registry.MustRegister(llmdFlowControlBudgetReplicas)
+		metrics.Registry.MustRegister(llmdFlowControlLocalInflightRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationRequests)
@@ -246,6 +249,9 @@ func Reset() {
 	llmdFlowControlDetectorCapacity.Reset()
 	llmdFlowControlPoolCapacityRequests.Reset()
 	llmdFlowControlPoolCapacityTokens.Reset()
+	llmdFlowControlEffectiveRequestBudget.Reset()
+	llmdFlowControlBudgetReplicas.Reset()
+	llmdFlowControlLocalInflightRequests.Reset()
 	llmdFlowControlCapacityUtilizationRequests.Reset()
 	llmdFlowControlCapacityUtilizationBytes.Reset()
 	llmdFlowControlGlobalCapacityUtilizationRequests.Reset()
@@ -933,17 +939,34 @@ func DeleteFlowControlDetectorCapacityStage(stage string) {
 }
 
 // RecordFlowControlPoolCapacityRequests sets the pool's live intake request capacity, summed
-// over the endpoints whose resolved capacity came from the given source, as of the most recent
-// dispatch cycle.
+// over the endpoints whose resolved capacity came from the given source.
 func RecordFlowControlPoolCapacityRequests(inferencePool, source string, capacity int64) {
 	llmdFlowControlPoolCapacityRequests.WithLabelValues(inferencePool, source).Set(float64(capacity))
 }
 
 // RecordFlowControlPoolCapacityTokens sets the pool's live intake token capacity, summed over
-// the endpoints whose resolved capacity came from the given source, as of the most recent
-// dispatch cycle.
+// the endpoints whose resolved capacity came from the given source.
 func RecordFlowControlPoolCapacityTokens(inferencePool, source string, capacity int64) {
 	llmdFlowControlPoolCapacityTokens.WithLabelValues(inferencePool, source).Set(float64(capacity))
+}
+
+// RecordFlowControlRequestBudget records the per-endpoint request capacity a concurrency detector
+// enforces after dividing maxConcurrency across replicas, and the replica count it divided by.
+func RecordFlowControlRequestBudget(detector string, budget int64, replicas int) {
+	llmdFlowControlEffectiveRequestBudget.WithLabelValues(detector).Set(float64(budget))
+	llmdFlowControlBudgetReplicas.WithLabelValues(detector).Set(float64(replicas))
+}
+
+// RecordFlowControlLocalInflightRequests records the requests this replica has in flight on the
+// endpoints a concurrency detector evaluated for a pipeline stage.
+func RecordFlowControlLocalInflightRequests(detector, stage string, requests int64) {
+	llmdFlowControlLocalInflightRequests.WithLabelValues(detector, stage).Set(float64(requests))
+}
+
+// DeleteFlowControlLocalInflightRequestsStage removes the local in-flight request series of every
+// detector for a pipeline stage.
+func DeleteFlowControlLocalInflightRequestsStage(stage string) {
+	llmdFlowControlLocalInflightRequests.DeletePartialMatch(prometheus.Labels{"stage": stage})
 }
 
 // RecordFlowControlCapacityUtilizationRequests sets the request-count capacity utilization ratio

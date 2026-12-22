@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -75,6 +76,72 @@ func promptTokenIDsCases() []promptTokenIDsCase {
 		{name: "completions", params: forward, path: reqcommon.PathCompletions, tokens: []uint32{1, 2, 3}},
 		{name: "off_by_default", params: map[string]any{}, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}},
 		{name: "off", params: map[string]any{ParamForwardPromptTokenIDs: false}, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}},
+	}
+}
+
+type completionsPromptCase struct {
+	name            string
+	prompt          any
+	tokens          []uint32
+	extra           map[string]any
+	wantForward     bool
+	invalidWireJSON bool
+}
+
+// completionsPromptCases covers the forwardsCompletionsTokenIDs rule shared
+// by the render, decode, and conditional-decode steps.
+func completionsPromptCases() []completionsPromptCase {
+	tokens := []uint32{1, 2, 3}
+	return []completionsPromptCase{
+		{name: "unset", prompt: "hello", tokens: tokens, wantForward: true},
+		{name: "echo_false", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldEcho: false}, wantForward: true},
+		{name: "echo_null", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldEcho: nil}, wantForward: true},
+		{name: "echo_true", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldEcho: true}},
+		{name: "echo_string_true", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldEcho: "true"}},
+		{name: "echo_int_one", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldEcho: 1}},
+		{name: "echo_raw_true", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldEcho: json.RawMessage("true")}},
+		{name: "echo_raw_null", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldEcho: json.RawMessage(" null ")}, wantForward: true},
+		{name: "echo_raw_false", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldEcho: json.RawMessage("false")}, wantForward: true},
+		{name: "echo_raw_malformed", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldEcho: json.RawMessage("{")}, invalidWireJSON: true},
+		{name: "suffix_null", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldSuffix: nil}, wantForward: true},
+		{name: "suffix_raw_null", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldSuffix: json.RawMessage(" null ")}, wantForward: true},
+		{name: "suffix_string", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldSuffix: " end"}},
+		{name: "suffix_empty_string", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldSuffix: ""}},
+		{name: "suffix_number", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldSuffix: 123}},
+		{name: "suffix_raw_string", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldSuffix: json.RawMessage(`" end"`)}},
+		{name: "suffix_raw_malformed", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldSuffix: json.RawMessage("{")}, invalidWireJSON: true},
+		{name: "echo_and_suffix", prompt: "hello", tokens: tokens, extra: map[string]any{reqcommon.FieldEcho: true, reqcommon.FieldSuffix: " end"}},
+		{name: "pretokenized_echo_true", prompt: []any{float64(4), float64(5)}, tokens: []uint32{9, 8, 7}, extra: map[string]any{reqcommon.FieldEcho: true}},
+		{name: "no_tokens", prompt: "hello"},
+	}
+}
+
+// wireCompletionsPromptCases returns the cases from completionsPromptCases
+// whose bodies can be serialized as valid JSON.
+func wireCompletionsPromptCases() []completionsPromptCase {
+	var out []completionsPromptCase
+	for _, tc := range completionsPromptCases() {
+		if !tc.invalidWireJSON {
+			out = append(out, tc)
+		}
+	}
+	return out
+}
+
+func TestForwardsCompletionsTokenIDs(t *testing.T) {
+	for _, tc := range completionsPromptCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]any{"model": "m", reqcommon.FieldPrompt: tc.prompt}
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				TokenIDs:     tc.tokens,
+				Body:         body,
+			}
+			if got := forwardsCompletionsTokenIDs(reqCtx); got != tc.wantForward {
+				t.Fatalf("forwardsCompletionsTokenIDs() = %v, want %v", got, tc.wantForward)
+			}
+		})
 	}
 }
 

@@ -4,9 +4,9 @@
 GIE_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api-inference-extension)
 GATEWAY_API_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api)
 # Pinned vllm-project/vllm ref (tag or commit SHA) for upstream vLLM .proto schemas (rust/proto).
-VLLM_REF ?= 1785f8e0df295c59def127fb84c3d0b771a113cd
+VLLM_REF ?= a5f630aad68edefed6a7dce97082cf7482e5bda8
 # Pinned sgl-project/sglang ref (tag or commit SHA) for SGLang .proto schemas.
-SGLANG_REF ?= 4b6833dca6e56c5cdbe6a0daaf75674f4a70614b
+SGLANG_REF ?= f9ebb45c2f3f685e866b7f31dda9ed1cca77cf6d
 
 ## Location to install dependencies to
 LOCALBIN ?= $(shell pwd)/bin
@@ -72,9 +72,10 @@ $(CONTROLLER_GEN): $(LOCALBIN)
 
 VLLM_GRPC_DIR := pkg/common/grpc/vllm
 SGLANG_GRPC_DIR := pkg/common/grpc/sglang
+P2P_SYNCER_DIR := pkg/epp/framework/plugins/datalayer/cross_plugin/p2p
 
-.PHONY: generate-proto generate-proto-vllm generate-proto-vllm-engine generate-proto-vllm-upstream generate-proto-sglang
-generate-proto: generate-proto-vllm generate-proto-sglang ## Generate Golang code from protobuf files.
+.PHONY: generate-proto generate-proto-vllm generate-proto-vllm-engine generate-proto-vllm-upstream generate-proto-sglang generate-proto-p2p
+generate-proto: generate-proto-vllm generate-proto-sglang generate-proto-p2p ## Generate Golang code from protobuf files.
 
 generate-proto-vllm: generate-proto-vllm-engine generate-proto-vllm-upstream
 
@@ -117,6 +118,21 @@ verify-sglang-proto: generate-proto-sglang ## Check that SGLang Go bindings matc
 		echo "ERROR: $(SGLANG_GRPC_DIR) differs from sgl-project/sglang@$(SGLANG_REF). Run 'make generate-proto-sglang' and commit the result:"; \
 		echo "$$status"; \
 		git diff -- $(SGLANG_GRPC_DIR); \
+		exit 1; \
+	fi
+
+generate-proto-p2p: buf protoc-gen-go protoc-gen-go-grpc ## Generate Go bindings for the p2p-syncer v2 protocol.
+	PATH="$(LOCALBIN):$$PATH" $(BUF) generate \
+		--template $(P2P_SYNCER_DIR)/buf.gen.yaml \
+		$(P2P_SYNCER_DIR)/proto
+
+.PHONY: verify-p2p-proto
+verify-p2p-proto: generate-proto-p2p ## Check that p2p-syncer v2 Go bindings match its .proto definition.
+	@status="$$(git status --porcelain -- $(P2P_SYNCER_DIR)/internal/v2pb)"; \
+	if [ -n "$$status" ]; then \
+		echo "ERROR: $(P2P_SYNCER_DIR)/internal/v2pb differs from $(P2P_SYNCER_DIR)/proto. Run 'make generate-proto-p2p' and commit the result:"; \
+		echo "$$status"; \
+		git diff -- $(P2P_SYNCER_DIR)/internal/v2pb; \
 		exit 1; \
 	fi
 

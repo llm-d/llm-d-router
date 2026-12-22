@@ -22,6 +22,16 @@ The global pool saturation is the average of the endpoint scores:
 
     PoolSaturation = Average(EndpointScore)
 
+**Which term sets the saturation:** when an evaluation of a non-empty candidate list reads 1.0 or more, the detector logs `Saturation is at or above 1.0` with these keys:
+
+- `stage`, `endpoints`, `saturation`: the stage evaluated, the number of candidate endpoints and the value returned.
+- `queueDepth`, `kvCache`, `projectedKVCache`, `staleMetrics`: the part of `saturation` each term sets. An endpoint's score counts toward the largest of its three terms in `EndpointScore`, and equal terms count toward the one that comes first there. An endpoint scored as saturated for missing or stale metrics counts toward `staleMetrics`, so the four add up to `saturation`. An endpoint whose KV cache term is the largest adds nothing to `queueDepth`, whatever its queue depth.
+- `endpointsAtQueueDepthThreshold`, `endpointsAtKVCacheThreshold`, `endpointsAtProjectedKVCacheCapacity`: the number of endpoints with fresh metrics whose queue depth is at or above `queueDepthThreshold`, the number whose KV cache usage is at or above `kvCacheUtilThreshold`, and the number whose `ProjectedKVCacheUsage` is at or above 1.0. An endpoint at several of these limits is in each of their counts.
+
+With the default thresholds (5 and 0.8), two endpoints with empty queues and 80% KV cache usage and two endpoints with a queue depth of 5 and 10% KV cache usage both read 1.0. The first pair logs `queueDepth=0 kvCache=1 endpointsAtQueueDepthThreshold=0 endpointsAtKVCacheThreshold=2` and the second logs `queueDepth=1 kvCache=0 endpointsAtQueueDepthThreshold=2 endpointsAtKVCacheThreshold=0`.
+
+The line is logged at most once every 30 seconds for each stage. An admission plugin such as `prefix-cache-aware-admitter` evaluates the endpoints kept for one request under the same stage name, so its evaluation can log the line for that interval, with `endpoints` below the size of the stage.
+
 **Heterogeneous Deployments:** Because this detector calculates saturation as an unweighted average of individual endpoint scores, it treats all endpoints equally regardless of their physical capacity. In deployments with heterogeneous compute (e.g., mixing H100 and L4 nodes), a small, saturated endpoint has the exact same impact on global backpressure as a massive, saturated endpoint. Contrast this with the Concurrency Detector, which evaluates saturation as a single aggregate fraction, biasing toward larger endpoints.
 *Note: Endpoints with missing or stale metrics are scored according to `stalenessPolicy`: as 100% saturated under `saturated` (default), or excluded from the pool average under `ignore`. An empty candidate list reads 1.0 under both policies.*
 

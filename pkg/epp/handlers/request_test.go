@@ -21,8 +21,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -273,6 +275,24 @@ func TestInboundRequestPopulate_EnvoyNormalization(t *testing.T) {
 				routing.LegacyKVCacheSourceHeaders[1],
 			},
 		},
+		{
+			name: "drops_client_sglang_override_headers",
+			headers: clientHeaderValues(reqcommon.SGLangOverrideHeaderKeys,
+				&configPb.HeaderValue{Key: "x-test", Value: "val"},
+				&configPb.HeaderValue{Key: reqcommon.RequestIDHeaderKey, Value: "req-1"},
+			),
+			wantHeaders: map[string]string{"x-test": "val", reqcommon.RequestIDHeaderKey: "req-1"},
+			wantAbsent:  reqcommon.SGLangOverrideHeaderKeys,
+		},
+		{
+			name: "drops_client_sglang_override_headers_mixed_case",
+			headers: clientHeaderValues(mixedCaseHeaderNames(reqcommon.SGLangOverrideHeaderKeys),
+				&configPb.HeaderValue{Key: "x-test", Value: "val"},
+				&configPb.HeaderValue{Key: reqcommon.RequestIDHeaderKey, Value: "req-1"},
+			),
+			wantHeaders: map[string]string{"x-test": "val", reqcommon.RequestIDHeaderKey: "req-1"},
+			wantAbsent:  reqcommon.SGLangOverrideHeaderKeys,
+		},
 	}
 
 	for _, tc := range tests {
@@ -334,7 +354,7 @@ func TestGenerateHeaders_MergesMultipleBaggageHeaders(t *testing.T) {
 
 // Envoy keeps a client header unless the mutation removes it, so a trace header
 // the propagator does not re-inject must be removed.
-func TestGenerateRequestHeaderResponse_RemovesUninjectedTraceHeaders(t *testing.T) {
+func TestRequestHeaderMutation_RemovesUninjectedTraceHeaders(t *testing.T) {
 	const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0c9902b7-01"
 
 	tests := []struct {
@@ -817,7 +837,8 @@ type mockDirectorRequest struct {
 	endpoint *datalayer.EndpointMetadata
 	// rank is the scheduler-picked data-parallel rank prepareRequest would
 	// write; empty means no rank (a non-RankByHeader pool).
-	rank string
+	rank       string
+	setHeaders map[string]string
 }
 
 func (m *mockDirectorRequest) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
@@ -828,6 +849,7 @@ func (m *mockDirectorRequest) HandleRequest(_ context.Context, reqCtx *requestco
 	if m.rank != "" {
 		reqCtx.Request.Headers[routing.DataParallelRankHeader] = m.rank
 	}
+	maps.Copy(reqCtx.Request.Headers, m.setHeaders)
 	return reqCtx, nil
 }
 
@@ -1542,6 +1564,191 @@ func TestProcessRequestHeaders_EmitsGeneratedRequestIDAndCollapsesDuplicates(t *
 			gotSet[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
 		}
 		assert.Equal(t, "[fd99:0:0:8::bec5]:8000", gotSet[metadata.DestinationEndpointKey])
+	})
+}
+
+func clientHeaderValues(names []string, extra ...*configPb.HeaderValue) []*configPb.HeaderValue {
+	values := make([]*configPb.HeaderValue, 0, len(names)+len(extra))
+	for _, name := range names {
+		values = append(values, &configPb.HeaderValue{Key: name, Value: "2"})
+	}
+	return append(values, extra...)
+}
+
+func mixedCaseHeaderNames(names []string) []string {
+	mixed := make([]string, 0, len(names))
+	for i, name := range names {
+		if i%2 == 0 {
+			mixed = append(mixed, http.CanonicalHeaderKey(name))
+		} else {
+			mixed = append(mixed, strings.ToUpper(name))
+		}
+	}
+	return mixed
+}
+
+func setHeaderValues(mutation *extProcPb.HeaderMutation) map[string]string {
+	set := make(map[string]string, len(mutation.GetSetHeaders()))
+	for _, h := range mutation.GetSetHeaders() {
+		set[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+	}
+	return set
+}
+
+func assertClientSGLangOverridesRemoved(t *testing.T, mutation *extProcPb.HeaderMutation) {
+	t.Helper()
+
+	set := setHeaderValues(mutation)
+	for _, name := range reqcommon.SGLangOverrideHeaderKeys {
+		assert.Contains(t, mutation.GetRemoveHeaders(), name)
+		assert.NotContains(t, set, name)
+	}
+	assert.NotContains(t, mutation.GetRemoveHeaders(), "x-test")
+	assert.NotContains(t, set, "x-test")
+}
+
+func TestProcessRequestHeaders_RemovesClientSGLangOverrideHeaders(t *testing.T) {
+	websocketHeaders := []*configPb.HeaderValue{
+		{Key: "connection", RawValue: []byte("Upgrade")},
+		{Key: "upgrade", RawValue: []byte("websocket")},
+	}
+	tests := []struct {
+		name        string
+		method      string
+		path        string
+		headerNames []string
+		extra       []*configPb.HeaderValue
+		body        string
+		endOfStream bool
+		hubMode     bool
+	}{
+		{
+			name:        "scheduled_lowercase",
+			method:      http.MethodPost,
+			path:        reqcommon.PathChatCompletions,
+			headerNames: reqcommon.SGLangOverrideHeaderKeys,
+			body:        `{"model":"m","prompt":"hi"}`,
+		},
+		{
+			name:        "scheduled_mixed_case",
+			method:      http.MethodPost,
+			path:        reqcommon.PathChatCompletions,
+			headerNames: mixedCaseHeaderNames(reqcommon.SGLangOverrideHeaderKeys),
+			body:        `{"model":"m","prompt":"hi"}`,
+		},
+		{
+			name:        "scheduled_hub_mode",
+			method:      http.MethodPost,
+			path:        reqcommon.PathChatCompletions,
+			headerNames: reqcommon.SGLangOverrideHeaderKeys,
+			body:        `{"model":"m","prompt":"hi"}`,
+			hubMode:     true,
+		},
+		{
+			name:        "bodyless_lowercase",
+			method:      http.MethodGet,
+			path:        reqcommon.PathModels,
+			headerNames: reqcommon.SGLangOverrideHeaderKeys,
+			endOfStream: true,
+		},
+		{
+			name:        "bodyless_mixed_case",
+			method:      http.MethodGet,
+			path:        reqcommon.PathModels,
+			headerNames: mixedCaseHeaderNames(reqcommon.SGLangOverrideHeaderKeys),
+			endOfStream: true,
+		},
+		{
+			name:        "websocket_upgrade_lowercase",
+			method:      http.MethodGet,
+			path:        "/v1/realtime?model=m",
+			headerNames: reqcommon.SGLangOverrideHeaderKeys,
+			extra:       websocketHeaders,
+		},
+		{
+			name:        "websocket_upgrade_mixed_case",
+			method:      http.MethodGet,
+			path:        "/v1/realtime?model=m",
+			headerNames: mixedCaseHeaderNames(reqcommon.SGLangOverrideHeaderKeys),
+			extra:       websocketHeaders,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := log.IntoContext(t.Context(), logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:                   &mockDirectorRequest{},
+				ParserRegistry:             registry,
+				ForwardInputControlHeaders: tc.hubMode,
+			})
+			reqs := []*extProcPb.ProcessingRequest{{
+				Request: &extProcPb.ProcessingRequest_RequestHeaders{
+					RequestHeaders: &extProcPb.HttpHeaders{
+						Headers: &configPb.HeaderMap{Headers: clientHeaderValues(tc.headerNames, slices.Concat(tc.extra,
+							[]*configPb.HeaderValue{
+								{Key: ":method", RawValue: []byte(tc.method)},
+								{Key: ":path", RawValue: []byte(tc.path)},
+								{Key: "x-test", Value: "val"},
+							})...)},
+						EndOfStream: tc.endOfStream,
+					},
+				},
+			}}
+			if tc.body != "" {
+				reqs = append(reqs, &extProcPb.ProcessingRequest{
+					Request: &extProcPb.ProcessingRequest_RequestBody{
+						RequestBody: &extProcPb.HttpBody{Body: []byte(tc.body), EndOfStream: true},
+					},
+				})
+			}
+			srv := &replayProcessServer{ctx: ctx, reqs: reqs}
+			require.NoError(t, server.Process(srv))
+			require.NotEmpty(t, srv.sentResponses)
+
+			assertClientSGLangOverridesRemoved(t,
+				srv.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation())
+		})
+	}
+
+	t.Run("plugin_set_value_is_emitted_and_not_removed", func(t *testing.T) {
+		ctx := log.IntoContext(t.Context(), logr.Discard())
+		registry := parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
+		server := newTestStreamingServer(engine.Dependencies{
+			Director: &mockDirectorRequest{
+				setHeaders: map[string]string{reqcommon.SGLangOverrideRoutedDPRankHeaderKey: "2"},
+			},
+			ParserRegistry: registry,
+		})
+		srv := &replayProcessServer{
+			ctx: ctx,
+			reqs: []*extProcPb.ProcessingRequest{
+				{Request: &extProcPb.ProcessingRequest_RequestHeaders{
+					RequestHeaders: &extProcPb.HttpHeaders{
+						Headers: &configPb.HeaderMap{Headers: clientHeaderValues([]string{reqcommon.SGLangOverrideRoutedDPRankHeaderKey},
+							&configPb.HeaderValue{Key: ":method", RawValue: []byte(http.MethodPost)},
+							&configPb.HeaderValue{Key: ":path", RawValue: []byte(reqcommon.PathChatCompletions)},
+							&configPb.HeaderValue{Key: "x-test", Value: "val"},
+						)},
+					},
+				}},
+				{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m","prompt":"hi"}`), EndOfStream: true},
+				}},
+			},
+		}
+		require.NoError(t, server.Process(srv))
+		require.NotEmpty(t, srv.sentResponses)
+
+		mutation := srv.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation()
+		assert.Equal(t, "2", setHeaderValues(mutation)[reqcommon.SGLangOverrideRoutedDPRankHeaderKey])
+		assert.NotContains(t, mutation.GetRemoveHeaders(), reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
+		for _, name := range reqcommon.SGLangOverrideHeaderKeys {
+			if name != reqcommon.SGLangOverrideRoutedDPRankHeaderKey {
+				assert.Contains(t, mutation.GetRemoveHeaders(), name)
+			}
+		}
 	})
 }
 

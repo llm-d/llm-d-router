@@ -3083,6 +3083,14 @@ func TestNewPool_RejectsNonPositiveConcurrency(t *testing.T) {
 	}
 }
 
+func TestNewPool_RejectsNegativeGRPCBasePort(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PodDiscoveryConfig.GrpcBasePort = -1
+
+	_, err := NewPool(cfg, nil, nil, nil)
+	require.ErrorContains(t, err, "podDiscoveryConfig.grpcBasePort")
+}
+
 func TestNewPool_MaxConcurrentReplays(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.PodDiscoveryConfig.MaxConcurrentReplays = -1

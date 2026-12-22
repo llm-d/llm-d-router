@@ -62,9 +62,9 @@ Tuning knobs, all under the `flowControl:` config section:
 * Per-band `maxRequests` / `maxBytes` — the shedding knobs. Lower them to reject excess load at the
   queue boundary instead of buffering it (for example, to approximate the legacy immediate-shed
   behavior for sheddable traffic). An unset `maxRequests` (per band, or `flowControl.maxRequests`
-  globally) follows the pool's live intake request capacity reported by the saturation detector,
-  recomputed each dispatch cycle, so the allowance tracks replicas and per-pod engine limits with no
-  restart; without a reported capacity the static defaults apply (5000 per band, unlimited global).
+  globally) follows the pool's live intake request capacity reported by the saturation detector.
+  The processor samples capacity at startup and on each dispatch tick (1ms with queued work,
+  100ms when idle). Without a reported capacity the static defaults apply (5000 per band, unlimited global).
   An explicitly configured value is authoritative.
 * Per-band `maxRequestsPerFlow` / `maxBytesPerFlow` bound each flow's queued requests and bytes.
   Each limit is disabled when omitted or zero. Both limits must permit admission, including at the
@@ -211,6 +211,13 @@ Fixed shares have these costs:
 * Replicas that share one configuration, as in a Deployment, get equal shares. `maxConcurrency` is a
   positive integer, so the remainder of a limit that the replica count does not divide goes unused,
   and a limit lower than the replica count cannot be enforced.
+
+`dynamicBudget: true` on `concurrency-detector` computes the request share at runtime from the live
+replica count that the cross-replica syncer reports, and compares it against each replica's own
+in-flight requests, so it needs neither a second producer nor a configuration change when the
+replica count changes. Token capacity is not divided. A replica that is draining on SIGTERM is
+excluded from the live count while its in-flight load still reaches peers. See
+[Dynamic budget](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md#dynamic-budget).
 
 #### Publishing priority band demand
 

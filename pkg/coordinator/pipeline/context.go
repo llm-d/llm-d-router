@@ -73,12 +73,12 @@ var internalForwardingHeaders = map[string]bool{
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
-	// SGLang can override the request body's bootstrap and rank fields from headers.
-	"x-override-bootstrap-host":         true,
-	"x-override-bootstrap-port":         true,
-	"x-override-bootstrap-room":         true,
-	"x-override-routed-dp-rank":         true,
-	"x-override-disagg-prefill-dp-rank": true,
+
+	reqcommon.SGLangOverrideBootstrapHostHeaderKey:       true,
+	reqcommon.SGLangOverrideBootstrapPortHeaderKey:       true,
+	reqcommon.SGLangOverrideBootstrapRoomHeaderKey:       true,
+	reqcommon.SGLangOverrideRoutedDPRankHeaderKey:        true,
+	reqcommon.SGLangOverrideDisaggPrefillDPRankHeaderKey: true,
 }
 
 func isForwardableHeader(name string) bool {
@@ -246,6 +246,11 @@ type RequestContext struct {
 
 	TokenIDs          []uint32
 	MultimodalEntries []MultimodalEntry
+	// PreTokenized caches the immutable full-prompt PromptTokens built from
+	// TokenIDs and MultimodalEntries so conditional-decode, prefill, and decode
+	// share one value across outbound calls. Steps that overwrite TokenIDs or
+	// MultimodalEntries (render, replace-media-urls) clear this cache.
+	PreTokenized *reqcommon.PromptTokens
 	// MMPayload is the render step's mm_payload when render returned no
 	// kwargs_data for the entries: "none". Empty when the entries
 	// carry kwargs_data or render did not populate them.

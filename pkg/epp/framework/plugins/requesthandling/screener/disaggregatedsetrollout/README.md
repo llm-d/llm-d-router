@@ -432,7 +432,7 @@ request. Do not add it to a scheduling profile.
 | `revisionGating.affinity.prefixCache.minLeadBlocks` | integer | No | `2` | Matched blocks the best revision must hold beyond every other covered revision. |
 | `revisionGating.affinity.prefixCache.shareSlack` | number | No | `0.1` | How far, from `0` to `1`, a revision's recent fraction of selections may run above its share before the cache step stops choosing it. |
 | `revisionGating.affinity.sticky` | object | No | | With `prefix`, keeps each keyed session on its first assigned revision while that revision stays covered; see [Sticky Assignment](#sticky-assignment). Requires `sum` or `max-role`. |
-| `revisionGating.affinity.sticky.idleTTL` | duration | No | `30m` | How long an assignment stays after the last request of its session, from `10s` up to `24h`. A use reaches peers only with the table's next refresh, once a second, and a `p2p-syncer` peer keeps a value 2s by default, so a shorter TTL could expire a busy session on a peer. |
+| `revisionGating.affinity.sticky.idleTTL` | duration | No | `30m` | How long an assignment stays after the last request of its session, from `10s` up to `24h`. A use reaches peers only with the table's next refresh, once a second, and a `p2p-syncer` peer keeps a value 3s after its last refresh by default, so a shorter TTL could expire a busy session on a peer. |
 | `revisionGating.affinity.sticky.maxSessions` | integer | No | `16384` | Assignments one EPP replica holds, up to `32768`. A new session beyond it is served by rendezvous and not stored. |
 | `revisionGating.affinity.sticky.timeout` | duration | No | `50ms` | Bound on the syncer calls that arbitrate a first assignment and any replacement of it, together, up to `1s`. |
 | `revisionGating.trafficSplit.labelKey` | string | No | `disaggregatedset.x-k8s.io/name` | Pod label whose value names a revision's class; by default each DisaggregatedSet is a class. |
@@ -665,16 +665,12 @@ With one, replicas share it as follows:
    default `stateTTL` of 2s, and reaches peers that joined after a change was
    sent.
    The table asks for a state TTL of three refreshes, 3s.
-   `redis-syncer` keeps a shard for the longer of that and its own
-   `stateTTL`.
-   `p2p-syncer` uses only its own `stateTTL`, so keep it at 2s or more; with
-   a shorter one, peers drop unchanged shards between refreshes.
+   `redis-syncer` and `p2p-syncer` keep a shard for the longer of that and
+   their own `stateTTL`.
    That TTL expires a stopped replica's shards.
    A shard whose send fails is sent again on the next tick.
    A replica's publishes run one at a time, so a slow send never overwrites a
    later send of the same shard.
-   Honoring the table's requested state TTL in `p2p-syncer` is left to a
-   follow-up.
 4. **Entry.** Revision, generation, assignment time, a random 64-bit ID of
    the assigning replica, and last use.
 5. **Merge.** Copies idle past `idleTTL` plus the replacement margin above

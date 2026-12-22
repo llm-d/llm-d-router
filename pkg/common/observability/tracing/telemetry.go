@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -38,6 +39,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.41.0"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/version"
@@ -149,6 +151,7 @@ func InitTracing(ctx context.Context, logger logr.Logger, defaultServiceName str
 		opt = append(opt, sdktrace.WithBatcher(validUTF8Exporter{SpanExporter: traceExporter}))
 	}
 
+	enabledScopes.Store(parseEnabledScopes(os.Getenv("OTEL_TRACES_ENABLED_SCOPES")))
 	tracerProvider := sdktrace.NewTracerProvider(opt...)
 	otel.SetTracerProvider(tracerProvider)
 	InitTextMapPropagator()
@@ -438,6 +441,11 @@ const instrumentationName = "llm-d-router"
 // "llm-d-router". Build version and commit SHA are attached so every span in a
 // trace carries consistent scope metadata.
 //
+// When OTEL_TRACES_ENABLED_SCOPES, read once by InitTracing, holds a comma-separated
+// list of scope names, a scope not on the list gets a no-op tracer. Its spans record nothing and carry the
+// parent's span context, so spans from enabled scopes still nest under their
+// nearest enabled ancestor. Unset, empty or separator-only enables every scope.
+//
 // Spans started from a context carrying request attribution are enriched with the
 // attribution pair by the span processor InitTracing installs. See
 // BeginRequestAttribution.
@@ -446,6 +454,9 @@ func Tracer(scope ...string) trace.Tracer {
 	if len(scope) > 0 && scope[0] != "" {
 		name = scope[0]
 	}
+	if !scopeEnabled(name) {
+		return excludedTracer{}
+	}
 	return otel.Tracer(
 		name,
 		trace.WithInstrumentationVersion(version.BuildRef),
@@ -453,4 +464,65 @@ func Tracer(scope ...string) trace.Tracer {
 			attribute.String("commit-sha", version.CommitSHA),
 		),
 	)
+}
+
+// excludedTracer is the tracer for a scope OTEL_TRACES_ENABLED_SCOPES leaves out.
+// Its spans are no-op spans, but under a recording parent they report the parent's
+// provider: otelhttp picks its tracer from the context span's TracerProvider(), so
+// the noop provider would silently drop HTTP spans made under an excluded scope.
+type excludedTracer struct{ noop.Tracer }
+
+func (t excludedTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	parent := trace.SpanFromContext(ctx)
+	// Nested excluded scope: reuse the wrapper instead of wrapping it again under a remote parent.
+	if _, ok := parent.(providerSpan); ok {
+		return ctx, parent
+	}
+	ctx, span := t.Tracer.Start(ctx, name, opts...)
+	switch {
+	case parent.IsRecording():
+		span = providerSpan{Span: span, tp: parent.TracerProvider()}
+		ctx = trace.ContextWithSpan(ctx, span)
+	case parent.SpanContext().IsRemote():
+		// An extracted remote parent reports the noop provider; use the global one so otelhttp children still record.
+		span = providerSpan{Span: span, tp: otel.GetTracerProvider()}
+		ctx = trace.ContextWithSpan(ctx, span)
+	}
+	return ctx, span
+}
+
+// providerSpan is a non-recording span that reports the provider it was given.
+type providerSpan struct {
+	trace.Span
+	tp trace.TracerProvider
+}
+
+func (s providerSpan) TracerProvider() trace.TracerProvider { return s.tp }
+
+// enabledScopes holds the scopes InitTracing parsed from OTEL_TRACES_ENABLED_SCOPES.
+// nil enables every scope.
+var enabledScopes atomic.Pointer[map[string]struct{}]
+
+func scopeEnabled(name string) bool {
+	allowed := enabledScopes.Load()
+	if allowed == nil {
+		return true
+	}
+	_, ok := (*allowed)[name]
+	return ok
+}
+
+// parseEnabledScopes returns the set of non-empty, trimmed entries in a
+// comma-separated list, or nil when there are none.
+func parseEnabledScopes(v string) *map[string]struct{} {
+	scopes := map[string]struct{}{}
+	for _, entry := range strings.Split(v, ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			scopes[entry] = struct{}{}
+		}
+	}
+	if len(scopes) == 0 {
+		return nil
+	}
+	return &scopes
 }

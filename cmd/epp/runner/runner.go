@@ -242,7 +242,22 @@ func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, 
 	if leaderElection {
 		elected = r.isLeader
 	}
+	stop := context.AfterFunc(ctx, r.drainPlugins)
+	defer stop()
 	return serveWithDrain(ctx, mgr.Start, extProc, health, r.draining, elected, drainTimeout)
+}
+
+// drainPlugins tells every plugin that implements fwkplugin.Drainer that this
+// replica stopped taking new requests.
+func (r *Runner) drainPlugins() {
+	if r.PluginHandle == nil {
+		return
+	}
+	for _, p := range r.PluginHandle.GetAllPlugins() {
+		if d, ok := p.(fwkplugin.Drainer); ok {
+			d.StartDrain()
+		}
+	}
 }
 
 // extProcReadiness keeps readiness NOT_SERVING until the ext_proc server has
@@ -465,6 +480,10 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		setupLog.Error(err, "Failed to setup admin handlers")
 		return nil, nil, err
 	}
+	if err = registerLogLevelHandler(mgr, opts.MetricsEndpointAuth); err != nil {
+		setupLog.Error(err, "Failed to setup log-level handler")
+		return nil, nil, err
+	}
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to setup EPP engine")
 		return nil, nil, err
@@ -571,7 +590,11 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 		return r.rawConfig, nil
 	}
 
-	loaded, err := engine.LoadRawConfig(ctx, &opts.Config)
+	loadRawConfig := engine.LoadRawConfig
+	if opts.ValidateConfig {
+		loadRawConfig = engine.LoadRawConfigForValidation
+	}
+	loaded, err := loadRawConfig(ctx, &opts.Config)
 	if err != nil {
 		return nil, err
 	}
@@ -635,14 +658,16 @@ func newHealthGRPCServer(logger logr.Logger, eng *engine.Engine, isLeader, drain
 	return srv
 }
 
-// resolveEnvDefaults populates PoolNamespace and PodName from the NAMESPACE
-// and POD_NAME environment variables when not explicitly set on opts.
+// resolveEnvDefaults fills unset engine configuration fields from the environment.
 func resolveEnvDefaults(opts *runserver.Options) {
 	if opts.PoolNamespace == "" {
 		opts.PoolNamespace = os.Getenv("NAMESPACE")
 	}
 	if opts.PodName == "" {
 		opts.PodName = os.Getenv("POD_NAME")
+	}
+	if opts.StartupConfigRevision == "" {
+		opts.StartupConfigRevision = os.Getenv("EPP_STARTUP_CONFIG_REVISION")
 	}
 }
 
@@ -713,6 +738,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return err
 	}
 	r.syncFromEngine(eng, nil)
+	stop := context.AfterFunc(ctx, r.drainPlugins)
+	defer stop()
 	ds := eng.Datastore()
 	disc := eng.EndpointDiscovery()
 	gknn := eng.GKNN()
@@ -794,6 +821,20 @@ func registerAdminHandlers(registrar engine.MetricsHandlerRegistrar, handlers ma
 		if err := registrar.AddMetricsServerExtraHandler(path, handlers[path]); err != nil {
 			return fmt.Errorf("register admin handler %s: %w", path, err)
 		}
+	}
+	return nil
+}
+
+func registerLogLevelHandler(registrar engine.MetricsHandlerRegistrar, authEnabled bool) error {
+	if !authEnabled {
+		setupLog.Info("Dynamic log-level endpoint disabled: metrics-endpoint-auth is disabled", "path", logutil.LogLevelDebugPath)
+		return nil
+	}
+	if err := registrar.AddMetricsServerExtraHandler(
+		logutil.LogLevelDebugPath,
+		logutil.NewLogLevelHandler(logutil.AtomicLevel(), ctrl.Log.WithName("logging")),
+	); err != nil {
+		return fmt.Errorf("register log-level handler %s: %w", logutil.LogLevelDebugPath, err)
 	}
 	return nil
 }

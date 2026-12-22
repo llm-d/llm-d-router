@@ -100,6 +100,10 @@ type TrafficSplit struct {
 	Routes []TrafficRoute `json:"routes,omitempty"`
 }
 
+// percentRoundoff bounds the float error in a sum of Percent values: Percent
+// is a map, so the addition order, and with it the sum's last bits, varies.
+const percentRoundoff = 1e-9
+
 // TrafficRoute sends requests whose Header value is in Values to To.
 type TrafficRoute struct {
 	// To is the class, such as a DisaggregatedSet name. Empty targets every
@@ -165,7 +169,7 @@ const (
 	DefaultStickyTimeout     = 50 * time.Millisecond
 	// MinStickyIdleTTL is the shortest idleTTL accepted.
 	// A use reaches peers only with the next refresh of the table, once a
-	// second, and a p2p-syncer peer drops a value 2s after the last one it
+	// second, and a p2p-syncer peer drops a value 3s after the last one it
 	// received by default.
 	// A peer's copy of a session's last use can therefore lag by a few
 	// seconds, and a shorter idleTTL would expire a busy session there.
@@ -405,7 +409,7 @@ func (c *Config) Validate() error {
 			}
 			sum += percent
 		}
-		if sum > 100 {
+		if sum > 100+percentRoundoff {
 			return fmt.Errorf("revisionGating.trafficSplit.percent sums to %v, more than 100", sum)
 		}
 	}

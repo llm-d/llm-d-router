@@ -224,8 +224,22 @@ func WithReadinessCheck(check func() error) Option {
 	}
 }
 
+// WithFrontendTransport sets the RoundTripper for loopback requests to
+// server.loopback.frontend_addr. Callers must pass it when server.loopback
+// uses an in-process gateway client, because an in-process gateway rewrites
+// the destination to a worker pod. Server passes rt directly to the frontend
+// proxy, so the caller owns pooling, timeouts, and trace propagation.
+func WithFrontendTransport(rt http.RoundTripper) Option {
+	return func(s *Server) {
+		s.frontendTransport = rt
+	}
+}
+
 type Server struct {
-	frontendProxy                *httputil.ReverseProxy
+	frontendProxy *httputil.ReverseProxy
+	// frontendTransport holds the RoundTripper from WithFrontendTransport.
+	// When nil, New reuses gwClient.Transport() unless the gateway is in-process.
+	frontendTransport            http.RoundTripper
 	httpServer                   *http.Server
 	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
@@ -305,6 +319,9 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		return nil, err
 	}
 	if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
+		if len(p.Steps()) == 0 {
+			return nil, errors.New("server: server.loopback requires at least one pipeline step")
+		}
 		protocols := new(http.Protocols)
 		protocols.SetUnencryptedHTTP2(true)
 		s.callbackServer = &http.Server{
@@ -313,7 +330,14 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 			ReadTimeout: cfg.ReadTimeout,
 			Protocols:   protocols,
 		}
-		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.Transport())
+		frontendTransport := s.frontendTransport
+		if frontendTransport == nil {
+			if gwClient.IsInProcess() {
+				return nil, errors.New("server: server.loopback with an in-process gateway requires WithFrontendTransport")
+			}
+			frontendTransport = gwClient.Transport()
+		}
+		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, frontendTransport)
 	}
 
 	r := chi.NewRouter()
@@ -328,9 +352,8 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	// After logRequestResponse, so the log keeps the path the client sent.
 	r.Use(canonicalizeInferencePath(r))
 
-	// With no steps and no loopback frontend, every non-probe request reaches
-	// the passthrough.
-	if len(p.Steps()) > 0 || s.frontendProxy != nil {
+	// With no steps, every non-probe request reaches the passthrough.
+	if len(p.Steps()) > 0 {
 		r.Post(reqcommon.PathChatCompletions, s.handleInference)
 		r.Post(reqcommon.PathCompletions, s.handleInference)
 		r.Post(reqcommon.PathResponses, s.handleInference)

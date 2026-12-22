@@ -44,6 +44,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -1906,6 +1907,95 @@ var nativeGRPCSanitizeCases = []struct {
 
 // handleNativeGRPCRequest runs one framed generate request through the director
 // and returns the frame that the EPP forwards.
+// SGLang's gRPC server reads the rank only from routed_dp_rank, so the EPP
+// writes the rank it picked there and leaves the other transfer fields as the
+// sanitization policy left them.
+func TestDirector_SGLangGRPCRankEndpointWritesRoutedDPRank(t *testing.T) {
+	clean := &sglangapiv1.GenerateRequest{
+		Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hello"}},
+	}
+	withTransfer := proto.Clone(clean).(*sglangapiv1.GenerateRequest)
+	withTransfer.BootstrapRoom = &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{
+		One: &sglangapiv1.OptionalInt64{Value: proto.Int64(7)},
+	}}
+	withTransfer.RoutedDpRank = proto.Int64(3)
+	withTransfer.DisaggPrefillDpRank = proto.Int64(5)
+	frame, err := grpcframe.MarshalProto(withTransfer)
+	require.NoError(t, err)
+	withRank := func(r *sglangapiv1.GenerateRequest, rank int64) *sglangapiv1.GenerateRequest {
+		out := proto.Clone(r).(*sglangapiv1.GenerateRequest)
+		out.RoutedDpRank = proto.Int64(rank)
+		return out
+	}
+	withRankAndPriority := withRank(withTransfer, 2)
+	withRankAndPriority.Priority = proto.Int64(0)
+
+	tests := []struct {
+		name         string
+		rankByHeader bool
+		policy       reqcommon.BodyFieldsSanitizationPolicy
+		// sidecarHeader is a P/D sidecar stage header a PreRequest plugin sets.
+		sidecarHeader     string
+		propagatePriority bool
+		want              *sglangapiv1.GenerateRequest
+		wantMutated       bool
+	}{
+		{name: "rank_endpoint_untrusted_client", rankByHeader: true, policy: reqcommon.BodyFieldsSanitizationPolicyStrip,
+			want: withRank(clean, 2), wantMutated: true},
+		{name: "rank_endpoint_trusted_caller_keeps_transfer_fields", rankByHeader: true, policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller,
+			want: withRank(withTransfer, 2), wantMutated: true},
+		{name: "endpoint_without_ranks_untrusted_client", policy: reqcommon.BodyFieldsSanitizationPolicyStrip,
+			want: clean, wantMutated: true},
+		{name: "endpoint_without_ranks_trusted_caller", policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller,
+			want: withTransfer, wantMutated: false},
+		// The sidecar sets routed_dp_rank on each leg, so the frame is not copied.
+		{name: "rank_endpoint_through_sidecar_prefill", rankByHeader: true, policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller,
+			sidecarHeader: routing.PrefillEndpointHeader, want: withTransfer, wantMutated: false},
+		{name: "rank_endpoint_through_sidecar_encode_legacy_header", rankByHeader: true, policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller,
+			sidecarHeader: routing.LegacyEncoderEndpointsHeader, want: withTransfer, wantMutated: false},
+		{name: "rank_endpoint_with_priority_rewrite", rankByHeader: true, policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller,
+			propagatePriority: true, want: withRankAndPriority, wantMutated: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := newSanitizeScheduleResult()
+			md := result.ProfileResults["default"].TargetEndpoints[0].GetMetadata()
+			md.RankIndex, md.RankByHeader = 2, tt.rankByHeader
+			dir, ctx := newSinglePodDirector(t, result)
+			cfg := NewConfig().
+				WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+				WithBodyFieldsSanitizationPolicy(tt.policy).
+				WithPropagatePriority(tt.propagatePriority)
+			if tt.sidecarHeader != "" {
+				cfg = cfg.WithPreRequestPlugins(&mockPreRequestPlugin{name: "disagg", modifyFn: func(r *fwksched.InferenceRequest) {
+					r.Headers[tt.sidecarHeader] = "10.0.0.9:8000"
+				}})
+			}
+			dir.requestControlPlugins = *cfg
+
+			parser := sglanggrpc.NewSGLangGRPCParser()
+			headers := map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}
+			parsed, err := parser.ParseRequest(ctx, frame, headers)
+			require.NoError(t, err)
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-grpc", Headers: headers, RawBody: frame},
+				Parser:  parser,
+			}
+			_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
+			require.NoError(t, err)
+
+			payload, err := grpcframe.ParsePayload(reqCtx.Request.RawBody)
+			require.NoError(t, err)
+			var got sglangapiv1.GenerateRequest
+			require.NoError(t, proto.Unmarshal(payload, &got))
+			if diff := cmp.Diff(tt.want, &got, protocmp.Transform()); diff != "" {
+				t.Errorf("forwarded request mismatch (-want +got):\n%s", diff)
+			}
+			require.Equal(t, tt.wantMutated, parsed.Body.Mutated)
+		})
+	}
+}
+
 func handleNativeGRPCRequest(t *testing.T, policy reqcommon.BodyFieldsSanitizationPolicy, trustedCaller bool, parser fwkrh.Parser, path string, extraHeaders map[string]string, frame []byte) (forwarded []byte, mutated bool) {
 	t.Helper()
 	dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())

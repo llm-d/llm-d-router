@@ -44,18 +44,28 @@ itself.
   and no `Allow` header on every path.
 - **answered**: the component answers the request itself, without a backend.
 
-When the sidecar reads a request body and refuses it, it answers with a
-vLLM-style JSON 400, including on `/v1/messages`. On
-`/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, and
-`/vllm.Inference/GenerateStream`, the sidecar answers errors with gRPC status
-trailers. The coordinator answers in the error envelope of the request's API. It
-returns Anthropic errors for `/v1/messages`, gRPC status trailers for gRPC
-routes, and OpenAI errors for the other HTTP paths. When the EPP rejects a gRPC
-request, it sets the gRPC status that matches the HTTP status: `INVALID_ARGUMENT`
-for 400, `UNAUTHENTICATED` for 401, `PERMISSION_DENIED` for 403, `NOT_FOUND` for
-404, `DEADLINE_EXCEEDED` for 408, `FAILED_PRECONDITION` for 412,
-`RESOURCE_EXHAUSTED` for 413 and 429, `INTERNAL` for 500, and `UNAVAILABLE` for
-503.
+When the sidecar reads a request body and refuses it, it answers in the error
+envelope of the request's API: Anthropic errors for `/v1/messages`, OpenAI
+errors for the other HTTP paths. On `/sglang.api.v1.SglangService/Generate`,
+`/vllm.Inference/Generate`, and `/vllm.Inference/GenerateStream`, the sidecar
+answers errors with gRPC status trailers. The coordinator answers in the error
+envelope of the request's API. It returns Anthropic errors for `/v1/messages`,
+gRPC status trailers for gRPC routes, and OpenAI errors for the other HTTP
+paths. On a passthrough path, the coordinator's own errors use that envelope
+when the path is `/v1/messages`, one of the OpenAI paths `/v1/chat/completions`,
+`/v1/completions`, `/v1/responses`, `/v1/conversations`, `/v1/models`,
+`/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/generate`,
+`/v1/images/generations`, `/v1/images/edits` and `/v1/videos`, or a path below
+one of them, such as `/v1/messages/count_tokens`. These errors are a 413 for an
+oversized body and a 502 when the gateway fails or answers an empty 5xx to a
+request other than `HEAD`. On any
+other passthrough path, such as `/generate` or `/v1/files`, the HTTP 413 and
+502 have an empty body and an empty 5xx from the gateway is forwarded unchanged.
+When the EPP rejects a gRPC request, it sets the gRPC status that matches the
+HTTP status: `INVALID_ARGUMENT` for 400, `UNAUTHENTICATED` for 401,
+`PERMISSION_DENIED` for 403, `NOT_FOUND` for 404, `DEADLINE_EXCEEDED` for 408,
+`FAILED_PRECONDITION` for 412, `RESOURCE_EXHAUSTED` for 413 and 429, `INTERNAL`
+for 500, and `UNAVAILABLE` for 503.
 
 ## Client HTTP paths
 

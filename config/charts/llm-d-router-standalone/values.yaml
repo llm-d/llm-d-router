@@ -25,7 +25,7 @@ router:
   # release therefore need router.inferencePool.create=false.
   fullnameOverride: ""
 
-  modelServers:
+  modelServers: {}
     # matchLabels: # REQUIRED
     #   app: vllm-qwen3-32b
 
@@ -48,9 +48,13 @@ router:
     # Replica count for the proxy Deployment when mode=service. Ignored when autoscaling is enabled.
     replicas: 2
 
-    # Grace period (seconds) before SIGKILL on proxy pod teardown. Gives Envoy's 60s
-    # draining window time to complete and allows in-flight connections to drain.
+    # Pod shutdown budget, including preStop, before kubelet force-stops the proxy.
     terminationGracePeriodSeconds: 70
+
+    # Opt in to listener draining for the built-in Envoy configuration in service mode.
+    # Set router.proxy.image to an Envoy image with bash, GNU timeout, awk, sleep, and cat.
+    gracefulDrain:
+      enabled: false
 
     # Rollout settings for the proxy Deployment when mode=service. deploymentStrategy
     # overrides spec.strategy (unset = the Kubernetes default of RollingUpdate with 25%
@@ -371,6 +375,11 @@ router:
                                           - x-llm-d-pin-host-port
                                           - x-llm-d-trusted-caller-auth
                                           - x-llm-d-trusted-routing-auth
+                                          - x-override-bootstrap-host
+                                          - x-override-bootstrap-port
+                                          - x-override-bootstrap-room
+                                          - x-override-routed-dp-rank
+                                          - x-override-disagg-prefill-dp-rank
                                         typed_per_filter_config:
                                           envoy.filters.http.ext_proc:
                                             "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
@@ -540,7 +549,7 @@ router:
                     # Short connection timeout allows Envoy to quickly detect unreachable primary pods and trigger failover.
                     connect_timeout: {{ .Values.router.proxy.priorityRouting.connectTimeout }}
                     lb_policy: {{ .Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}
-                    # Refresh DNS for headless Service endpoints regularly to discover newly scheduled EPP pods.
+                    # Refresh the primary pod and standby Service addresses.
                     dns_refresh_rate: {{ .Values.router.proxy.priorityRouting.dnsRefreshRate }}
                     common_lb_config:
                       # Avoid routing traffic to newly started hosts until their first health check passes.
@@ -557,7 +566,7 @@ router:
                       enforcing_consecutive_local_origin_failure: 100
                       # Max percentage of hosts that can be ejected via outlier detection.
                       max_ejection_percent: 50
-                      # Hold ejection for 30s to allow replacement pod startup and avoid flapping.
+                      # Active health checks can end the ejection before this timer expires.
                       base_ejection_time: 30s
                     {{- else if include "llm-d-router.proxy.discoveryServiceName" . }}
                     # Fail fast on EPP pod IPs that are gone but not yet removed by DNS.
@@ -671,7 +680,7 @@ router:
                             - endpoint:
                                 address:
                                   socket_address:
-                                    address: {{ printf "%s-%d.%s-headless.%s.svc.%s" (include "llm-d-router.name" $) $ord (include "llm-d-router.name" $) $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local") }}
+                                    address: {{ printf "%s-standby-%d.%s.svc.%s" (include "llm-d-router.name" $) $ord $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local") }}
                                     port_value: {{ $extProcPort }}
                                 {{- if $eppHealthPortCheck }}
                                 health_check_config:
@@ -724,6 +733,18 @@ router:
             name: http-8081
           - containerPort: 19001
             name: metrics-19001
+        # Tolerate transient readiness failures before restarting Envoy.
+        livenessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /ready
+            port: 19001
+            scheme: HTTP
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          successThreshold: 1
+          terminationGracePeriodSeconds: 10
+          timeoutSeconds: 2
         readinessProbe:
           failureThreshold: 1
           httpGet:
@@ -782,5 +803,4 @@ router:
 
     # Optional explicit proxy overrides applied on top of the selected
     # preset. For example, set proxy.image to replace the preset image.
-
 

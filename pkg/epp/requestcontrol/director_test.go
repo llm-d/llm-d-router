@@ -4847,6 +4847,184 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 	}
 }
 
+type immediateHeaderStubPlugin struct {
+	name             string
+	headerKey        string
+	headerValue      string
+	responseCalls    int
+	immediateCalls   int
+	seenTargetLabels map[string]string
+}
+
+func (p *immediateHeaderStubPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "immediate-header-stub", Name: p.name}
+}
+
+func (p *immediateHeaderStubPlugin) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
+	p.responseCalls++
+	if response != nil && response.Headers != nil && p.headerKey != "" {
+		response.Headers[p.headerKey] = p.headerValue
+	}
+}
+
+func (p *immediateHeaderStubPlugin) ImmediateResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, headers map[string]string, target *fwkdl.EndpointMetadata) {
+	p.immediateCalls++
+	if target != nil {
+		p.seenTargetLabels = target.Labels
+	}
+	if p.headerKey != "" {
+		headers[p.headerKey] = p.headerValue
+	}
+}
+
+type plainResponseHeaderStubPlugin struct {
+	name          string
+	responseCalls int
+}
+
+func (p *plainResponseHeaderStubPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "plain-response-header-stub", Name: p.name}
+}
+
+func (p *plainResponseHeaderStubPlugin) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, _ *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
+	p.responseCalls++
+}
+
+func TestDirector_ImmediateResponseHeaders(t *testing.T) {
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+
+	const revisionHeader = "x-llm-d-disagg-revision"
+	scheduleResult := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {
+				TargetEndpoints: []fwksched.Endpoint{
+					&fwksched.ScoredEndpoint{
+						Endpoint: fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+							Address: "192.168.1.100",
+							Port:    "8000",
+							ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+							Labels:  map[string]string{"llm-d.ai/revision": "rev-b"},
+						}, nil, nil),
+					},
+				},
+			},
+		},
+	}
+
+	gatePlugin := func(decision fwkrh.ConditionalDecodeDecision) *mockPreRequestPlugin {
+		return &mockPreRequestPlugin{
+			name: "gate",
+			modifyFn: func(r *fwksched.InferenceRequest) {
+				fwkrh.PutConditionalDecodeDecision(r, decision)
+			},
+			produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
+		}
+	}
+
+	t.Run("204_conditional_decode_miss_stamps_opt_in_only", func(t *testing.T) {
+		optIn := &immediateHeaderStubPlugin{name: "rollout", headerKey: revisionHeader, headerValue: "rev-b"}
+		plain := &plainResponseHeaderStubPlugin{name: "session-affinity"}
+		dir := &Director{
+			requestControlPlugins: *NewConfig().
+				WithPreRequestPlugins(gatePlugin(fwkrh.ConditionalDecodeMiss)).
+				WithResponseReceivedPlugins(optIn, plain),
+		}
+		headers := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-204", Headers: headers},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, reqCtx.AnswerStatus)
+		assert.Equal(t, AnswerReasonCacheMiss, reqCtx.AnswerReason)
+		assert.Equal(t, map[string]string{revisionHeader: "rev-b"}, reqCtx.AnswerHeaders)
+		assert.Equal(t, 1, optIn.immediateCalls)
+		assert.Equal(t, "rev-b", optIn.seenTargetLabels["llm-d.ai/revision"])
+		assert.Zero(t, optIn.responseCalls)
+		assert.Zero(t, plain.responseCalls)
+	})
+
+	t.Run("412_default_deny_stamps_opt_in_only", func(t *testing.T) {
+		optIn := &immediateHeaderStubPlugin{name: "rollout", headerKey: revisionHeader, headerValue: "rev-b"}
+		plain := &plainResponseHeaderStubPlugin{name: "session-affinity"}
+		dir := &Director{
+			requestControlPlugins: *NewConfig().
+				WithResponseReceivedPlugins(optIn, plain),
+		}
+		headers := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-412-default-deny", Headers: headers},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		var e errcommon.Error
+		require.ErrorAs(t, err, &e)
+		assert.Equal(t, errcommon.PreconditionFailed, e.Code)
+		assert.Equal(t, map[string]string{revisionHeader: "rev-b"}, e.Headers)
+		assert.Equal(t, 1, optIn.immediateCalls)
+		assert.Zero(t, optIn.responseCalls)
+		assert.Zero(t, plain.responseCalls)
+	})
+
+	t.Run("pre_request_error_preserves_own_headers_and_does_not_mutate_sentinel", func(t *testing.T) {
+		sharedHeaders := map[string]string{
+			errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated),
+			"x-conflict":                            "from-error",
+		}
+		sentinelErr := errcommon.Error{
+			Code:    errcommon.PreconditionFailed,
+			Msg:     "cache miss",
+			Headers: sharedHeaders,
+		}
+		optIn := &immediateHeaderStubPlugin{name: "rollout", headerKey: revisionHeader, headerValue: "rev-b"}
+		conflict := &immediateHeaderStubPlugin{name: "conflict", headerKey: "x-conflict", headerValue: "from-plugin"}
+		plain := &plainResponseHeaderStubPlugin{name: "session-affinity"}
+		dir := &Director{
+			requestControlPlugins: *NewConfig().
+				WithPreRequestPlugins(&mockPreRequestPlugin{name: "reject", err: sentinelErr}).
+				WithResponseReceivedPlugins(optIn, conflict, plain),
+		}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: map[string]string{}},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-412-plugin", Headers: map[string]string{}},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		var e errcommon.Error
+		require.ErrorAs(t, err, &e)
+		assert.Equal(t, errcommon.PreconditionFailed, e.Code)
+		assert.Equal(t, "rev-b", e.Headers[revisionHeader])
+		assert.Equal(t, string(errcommon.RequestDroppedReasonSaturated), e.Headers[errcommon.RequestDroppedReasonHeaderKey])
+		assert.Equal(t, "from-error", e.Headers["x-conflict"], "error's own header must take precedence over stamped header")
+		assert.NotContains(t, sharedHeaders, revisionHeader, "original error Headers map must not be mutated")
+		assert.Zero(t, plain.responseCalls)
+	})
+
+	t.Run("forward_path_does_not_invoke_immediate_hook", func(t *testing.T) {
+		optIn := &immediateHeaderStubPlugin{name: "rollout", headerKey: revisionHeader, headerValue: "rev-b"}
+		dir := &Director{
+			requestControlPlugins: *NewConfig().
+				WithPreRequestPlugins(gatePlugin(fwkrh.ConditionalDecodeForward)).
+				WithResponseReceivedPlugins(optIn),
+		}
+		headers := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-forward", Headers: headers},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		require.NoError(t, err)
+		assert.Zero(t, reqCtx.AnswerStatus)
+		assert.Nil(t, reqCtx.AnswerHeaders)
+		assert.Zero(t, optIn.immediateCalls)
+	})
+}
+
 func TestBoundFairnessID(t *testing.T) {
 	atLimit := strings.Repeat("a", maxFairnessIDBytes)
 	assert.Equal(t, atLimit, boundFairnessID(atLimit), "an ID at the limit is kept as sent")
@@ -5187,6 +5365,7 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 		result       *fwksched.SchedulingResult
 		wantEndpoint string
 		wantRank     string
+		wantOverride string
 		// wantTargets lists the endpoints that the result holds for the PreRequest plugins.
 		wantTargets []string
 	}{
@@ -5195,6 +5374,7 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 			result:       result(endpoint("pod1-rank-1", "10.0.0.1", 3, 2), endpoint("pod1-rank-0", "10.0.0.1", 2, 2), endpoint("pod2", "10.0.0.2", 0, 0)),
 			wantEndpoint: "10.0.0.1:8000",
 			wantRank:     "3",
+			wantOverride: "3",
 			wantTargets:  []string{"pod1-rank-1"},
 		},
 		{
@@ -5222,6 +5402,7 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantEndpoint, got.TargetEndpoint)
 			assert.Equal(t, tt.wantRank, got.SchedulingRequest.Headers[routing.DataParallelRankHeader])
+			assert.Equal(t, tt.wantOverride, got.SchedulingRequest.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey])
 			var targets []string
 			for _, target := range tt.result.ProfileResults["decode"].TargetEndpoints {
 				targets = append(targets, target.GetMetadata().ID.Name)
@@ -5235,6 +5416,9 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 	for name, modify := range map[string]func(*fwksched.InferenceRequest){
 		"a plugin that replaces the header": func(r *fwksched.InferenceRequest) { r.Headers[routing.DataParallelRankHeader] = "9" },
 		"a plugin that deletes the header":  func(r *fwksched.InferenceRequest) { delete(r.Headers, routing.DataParallelRankHeader) },
+		"a plugin that replaces the SGLang override": func(r *fwksched.InferenceRequest) {
+			r.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = "9"
+		},
 	} {
 		t.Run("rank endpoint keeps its rank after "+name, func(t *testing.T) {
 			dir := &Director{requestControlPlugins: *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{name: "stamper", modifyFn: modify})}
@@ -5248,6 +5432,32 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, "1", got.Request.Headers[routing.DataParallelRankHeader])
+			assert.Equal(t, "1", got.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey])
+		})
+	}
+
+	// The P/D sidecar writes routed_dp_rank into each leg's body itself, and a
+	// sidecar that copies the override onto prefill would send it the decode rank.
+	for _, header := range routing.HeaderNames(routing.PrefillEndpointHeader, routing.EncoderEndpointsHeader) {
+		t.Run("rank endpoint sends no SGLang override with "+header, func(t *testing.T) {
+			dir := &Director{requestControlPlugins: *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{
+				name: "disagg",
+				modifyFn: func(r *fwksched.InferenceRequest) {
+					r.Headers[header] = "10.0.0.9:8000"
+					r.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = "9"
+				},
+			})}
+			headers := map[string]string{}
+			reqCtx := &RequestContext{
+				Request:           &Request{Headers: headers},
+				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req", Headers: headers},
+			}
+
+			got, err := dir.prepareRequest(ctx, reqCtx, result(endpoint("pod1-rank-1", "10.0.0.1", 1, 2)))
+
+			require.NoError(t, err)
+			assert.Equal(t, "1", got.Request.Headers[routing.DataParallelRankHeader])
+			assert.NotContains(t, got.Request.Headers, reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
 		})
 	}
 
@@ -5271,6 +5481,7 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "1", got.Request.Headers[routing.DataParallelRankHeader])
 		assert.Equal(t, "1", got.SchedulingRequest.Headers[routing.DataParallelRankHeader])
+		assert.Equal(t, "1", got.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey])
 		assert.Equal(t, "kept", got.Request.Headers["x-plugin-header"])
 	})
 
