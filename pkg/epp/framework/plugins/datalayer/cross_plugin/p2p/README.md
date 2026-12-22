@@ -179,9 +179,12 @@ the peer set; a new connection from that replica is refused.
 
 The peer set comes from peer discovery and is read every 50 ms:
 
-- A new peer gets a link. When a link's stream opens, snapshot values resend on
-  the next publish. A sequenced `v2` link gets one batch of markers for that
-  link only, with no extra sequenced frames for other sequenced peers.
+- A new peer gets a link. When a link's stream opens, the link first sends that
+  peer every snapshot value last sent under each state key, skipping values as
+  old as the key's TTL, and only then its queue. A sequenced `v2` link gets one
+  batch of markers in place of its sequenced keys' snapshots. Messages queued
+  while the stream was down are dropped, except Deletes, which go first. Other
+  peers get nothing extra.
 - A peer that leaves the peer set loses its link. A replica can still send
   updates while it drains after SIGTERM, on connections already accepted. It
   cannot open a new connection, so a replica that starts during the drain, or

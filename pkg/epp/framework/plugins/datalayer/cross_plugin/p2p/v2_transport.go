@@ -359,18 +359,21 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 		link.v2Cap.Store(v2CapUnknown)
 		link.downSince.Store(time.Now().UnixNano())
 	}()
+	link.downSince.Store(0)
+	ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer link connected", "peer", link.id.String(), "protocol", protocolVersionV2)
+	if err := s.syncLink(stream, link); err != nil {
+		return err
+	}
+	// syncLink empties the queue, so the markers are queued after it.
 	if capMode == v2CapSequenced {
 		s.enqueueSequenceMarkersTo(link, q, int(negotiated))
 	}
-	link.downSince.Store(0)
-	s.resendAll()
-	ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer link connected", "peer", link.id.String(), "protocol", protocolVersionV2)
-	sendQueued := func(frame []byte) error {
-		q.bytes.Add(-int64(len(frame)))
-		if int64(len(frame)) > negotiated {
+	sendQueued := func(frame queuedFrame) error {
+		q.bytes.Add(-int64(len(frame.data)))
+		if int64(len(frame.data)) > negotiated {
 			return nil
 		}
-		return stream.SendMsg(frame)
+		return stream.SendMsg(frame.data)
 	}
 	var repairSlab []byte
 	sendRepair := func() error {
@@ -445,27 +448,28 @@ func (s *P2PSyncer) linkProtocols() (hasV1, hasV2 bool, v2Limit int) {
 	return hasV1, hasV2, v2Limit
 }
 
-// sendValuesV2 delivers values to v2 peers under the negotiated v2 frame limit,
-// and sends v1 frames to mixed-rollout v1 peers. It returns the failures that
-// keep recordSent from marking an endpoint as sent: v2 failures when v2 or no
-// peers exist, and combined failures when every connected peer uses v1. All v1
-// errors remain reported in failures.
-func (s *P2PSyncer) sendValuesV2(key fwkdl.StateKey, values map[string][]byte, failures map[string]error) map[string]error {
+// encodeValuesV2 encodes values as v2 frames under the negotiated v2 frame
+// limit, and as v1 messages for mixed-rollout v1 peers. It also returns the
+// failures that keep recordSent from marking an endpoint as sent: v2 failures
+// when v2 or no peers exist, and combined failures when every connected peer
+// uses v1. All v1 errors remain reported in failures.
+func (s *P2PSyncer) encodeValuesV2(key fwkdl.StateKey, values map[string][]byte, failures map[string]error) (v2Frames, v1Msgs [][]byte, recordFailures map[string]error) {
 	hasV1, hasV2, v2Limit := s.linkProtocols()
-	return s.sendSnapshotsV2(key, values, hasV1, hasV2, v2Limit, s.enqueueV2, failures)
+	return s.encodeSnapshotsV2(key, values, hasV1, hasV2, v2Limit, failures)
 }
 
-func (s *P2PSyncer) sendSnapshotsV2(
+func (s *P2PSyncer) encodeSnapshotsV2(
 	key fwkdl.StateKey,
 	values map[string][]byte,
 	hasV1, hasV2 bool,
 	v2Limit int,
-	enqueueV2 func([]byte),
 	failures map[string]error,
-) map[string]error {
+) (v2Frames, v1Msgs [][]byte, recordFailures map[string]error) {
 	v2Failures := make(map[string]error)
 	if hasV2 {
-		packAndEnqueueSnapshotsV2(key, values, v2Limit, v2Failures, enqueueV2)
+		packAndEnqueueSnapshotsV2(key, values, v2Limit, v2Failures, func(frame []byte) {
+			v2Frames = append(v2Frames, frame)
+		})
 	} else {
 		validateV2Sizes(key, values, v2Limit, v2Failures)
 	}
@@ -478,7 +482,7 @@ func (s *P2PSyncer) sendSnapshotsV2(
 		v1Failures := make(map[string]error)
 		v1Values := filterV1Values(values, v2Failures, v1Failures)
 		if len(v1Values) > 0 {
-			s.sendValues(key, v1Values, v1Failures)
+			v1Msgs = s.appendEncodedValues(nil, key, v1Values, v1Failures)
 		}
 		for endpointID, err := range v1Failures {
 			if _, exists := failures[endpointID]; !exists {
@@ -494,10 +498,10 @@ func (s *P2PSyncer) sendSnapshotsV2(
 			}
 		}
 		if !hasV2 {
-			return failures
+			return v2Frames, v1Msgs, failures
 		}
 	}
-	return v2Failures
+	return v2Frames, v1Msgs, v2Failures
 }
 
 // filterV1Values drops entries already rejected for v2 or larger than
@@ -619,12 +623,12 @@ func (s *P2PSyncer) marshalAndEnqueueV2(req *v2pb.SyncRequest) error {
 }
 
 func (s *P2PSyncer) enqueueV2(frame []byte) {
-	s.enqueueProtocol(linkProtocolV2, maxV2QueuedBytes, frame)
+	s.enqueueProtocol(linkProtocolV2, maxV2QueuedBytes, queuedFrame{data: frame})
 }
 
 func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error {
 	if s.protocolVersion != protocolVersionV2 {
-		return s.broadcast(key, envelope{Deleted: []string{endpointID}})
+		return s.broadcastDeleteV1(key, endpointID)
 	}
 	hasV1, hasV2, _ := s.linkProtocols()
 	if hasV2 {
@@ -636,12 +640,14 @@ func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error
 				},
 			},
 		}
-		if err := s.marshalAndEnqueueV2(req); err != nil {
-			return err
+		frame, err := proto.Marshal(req)
+		if err != nil {
+			return fmt.Errorf("p2p-syncer: encode v2 message: %w", err)
 		}
+		s.enqueueDelete(linkProtocolV2, frame)
 	}
 	if hasV1 {
-		return s.broadcast(key, envelope{Deleted: []string{endpointID}})
+		return s.broadcastDeleteV1(key, endpointID)
 	}
 	return nil
 }
