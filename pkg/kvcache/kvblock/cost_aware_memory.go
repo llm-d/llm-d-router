@@ -272,8 +272,16 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 
 		// Calculate the actual cost for this cache entry
 		cost := podCache.CalculateByteSize(keyStr)
-		m.data.Set(keyStr, podCache, cost)
-		m.addKeyIndex(keyStr)
+		// Register new keys in keyIndex before Set so Ristretto's async OnReject/OnEvict
+		// callback happens after addKeyIndex and cannot leave a removed key leaked.
+		if !found {
+			m.addKeyIndex(keyStr)
+		}
+		if !m.data.Set(keyStr, podCache, cost) && !found {
+			// Set returns false when Ristretto drops a new entry without invoking
+			// OnReject/OnEvict (for example when setBuf is full); roll back keyIndex.
+			m.removeKeyIndex(keyStr)
+		}
 		if traceLogger.Enabled() {
 			traceLogger.Info("added pods to key", "requestKey", requestKey, "pods", entries, "cost-bytes", cost)
 		}
