@@ -1108,7 +1108,6 @@ func TestEncoderSubFrame(t *testing.T) {
 		RequestID:        "req-123-mm-2",
 		TokenIDs:         []uint32{128000, 9906, 1917},
 		Item:             items[2],
-		UUIDOverride:     "uuid-override",
 		FeaturesOffset:   &offset,
 		ECTransferParams: ec,
 	}
@@ -1119,7 +1118,6 @@ func TestEncoderSubFrame(t *testing.T) {
 	want.RequestId = "req-123-mm-2"
 	want.Prompt = &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{128000, 9906, 1917}}}
 	item := proto.Clone(orig.Media[2]).(*vllmpb.MediaItem)
-	item.Uuid = "uuid-override"
 	item.GetFeatures().Offset = 1
 	want.Media = []*vllmpb.MediaItem{item}
 	want.Stopping.MaxNewTokens = 1

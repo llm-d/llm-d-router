@@ -826,10 +826,11 @@ and logs at `V(DEFAULT)` in these cases.
   descriptor for every item.
 
 After prefill, decode receives no `ec_transfer_params`. In `nixlv2` pull
-mode, decode can reuse the prepared prompt without `media_io_kwargs` because
-remote blocks cover the whole prompt. Decode still recomputes the last
-token. If prefill returns no `remote_block_ids` or that token needs a media
-embedding, the sidecar falls back to full media and logs at `V(DEFAULT)`.
+mode, the sidecar treats a non-empty `remote_block_ids` list as full KV
+coverage and reuses the prepared prompt without `media_io_kwargs`. Even on
+a full KV hit, vLLM recomputes the last prompt token to sample the next
+token. If that token needs a media embedding or prefill returns no block
+IDs, the sidecar falls back to full media and logs at `V(DEFAULT)`.
 
 With MoRI-IO write mode, `mooncake`, `offloading`, or `shared-storage`,
 decode after prefill always receives the client prompt and full media.

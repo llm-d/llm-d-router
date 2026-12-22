@@ -429,8 +429,6 @@ type EncoderSubFrameOptions struct {
 	// Item is the media item to encode. Its Body may come from MediaItems
 	// or from an earlier RewrittenBody call.
 	Item MediaItem
-	// UUIDOverride replaces MediaItem.uuid when non-empty.
-	UUIDOverride string
 	// FeaturesOffset, when set, replaces features.offset.
 	FeaturesOffset *uint64
 	// RequestPromptMedia sets response.prompt_media so the encoder returns
@@ -462,7 +460,7 @@ func (r *Request) EncoderSubFrame(opts EncoderSubFrameOptions) ([]byte, error) {
 	}
 	tokenIDsLen := tokenIDsFieldSize(packedLen)
 
-	mediaBody := opts.Item.RewrittenBody(opts.UUIDOverride, opts.FeaturesOffset)
+	mediaBody := opts.Item.RewrittenBody("", opts.FeaturesOffset)
 	mediaLen := mediaFieldSize(len(mediaBody))
 
 	leg := LegOptions{CapSingleToken: true, RequestPromptMedia: opts.RequestPromptMedia, ECTransferParams: opts.ECTransferParams}

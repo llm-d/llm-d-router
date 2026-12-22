@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -544,9 +543,8 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	bool,
 ) {
 	kvParams, _ := pKVTransferParams.(map[string]any)
-	// Decode computes the prompt tokens the KV does not cover, which can need
-	// the client media. Only pulled remote blocks are known to cover the whole
-	// prompt, and decode still recomputes the last token.
+	// In pull mode we assume a non-empty block list covers the whole prompt.
+	// Decode still recomputes the last token, which may need the client media.
 	prepared := l.p2p.preparedPrompt
 	ids, _ := kvParams[reqcommon.FieldRemoteBlockIDs].([]any)
 	switch {
@@ -988,6 +986,8 @@ func prepareVLLMEncoderPlan(scanned *vllmwire.Request) (vllmEncoderPlan, error) 
 // Preprocessed features items fan out one sub-request per item across
 // encoderHostPorts. Raw media items send one full-prompt request so models
 // with start and end markers see every placeholder paired with its media item.
+// A nil prompt without an error tells the caller to send the client prompt
+// and full media.
 func (s *Server) fanoutVLLMEncoder(
 	ctx context.Context,
 	baseReq *http.Request,
@@ -1046,7 +1046,7 @@ func (s *Server) fanoutVLLMEncoder(
 		if len(h.TokenIDsPacked) == 0 || len(h.MediaBodies) == 0 {
 			log.FromContext(ctx).V(logging.DEFAULT).Info("encoder returned no prepared prompt, falling back to full media",
 				"requestID", requestID, "hasTokenIDs", len(h.TokenIDsPacked) > 0, "mediaItems", len(h.MediaBodies))
-			return nil, nil //nolint:nilnil // The caller sends the client prompt and media.
+			return nil, nil //nolint:nilnil
 		}
 		return &h, nil
 	}
@@ -1054,7 +1054,7 @@ func (s *Server) fanoutVLLMEncoder(
 	grp, grpCtx := errgroup.WithContext(ctx)
 	numEncoders := len(encoderHostPorts)
 	one := uint64(1)
-	collected := make([][]byte, len(plan.items))
+	received := make([][]vllmwire.MediaItem, len(plan.items))
 
 	for idx, item := range plan.items {
 		grp.Go(func() error {
@@ -1092,8 +1092,9 @@ func (s *Server) fanoutVLLMEncoder(
 			if extractErr != nil {
 				return fmt.Errorf("encoder %s failed for item %d: %w", targetHost, idx, extractErr)
 			}
-			if encoded, ok := encodedFeaturesItem(&outcome.preparedPrompt, item); ok {
-				collected[idx] = encoded.RewrittenBody("", &item.Offset)
+			received[idx], err = outcome.preparedPrompt.MediaItems()
+			if err != nil {
+				return fmt.Errorf("decode encoder media for item %d: %w", idx, err)
 			}
 			if perItem != nil {
 				return perItem(idx, outcome)
@@ -1104,10 +1105,19 @@ func (s *Server) fanoutVLLMEncoder(
 	if err := grp.Wait(); err != nil {
 		return nil, err
 	}
-	if missing := slices.IndexFunc(collected, func(b []byte) bool { return b == nil }); missing >= 0 {
-		log.FromContext(ctx).V(logging.DEFAULT).Info("encoder returned no prepared media item, falling back to full media",
-			"requestID", requestID, "item", missing)
-		return nil, nil //nolint:nilnil // The caller sends the client prompt and media.
+	bodies := make([][]byte, len(plan.items))
+	for i, items := range received {
+		sent := plan.items[i]
+		if len(items) != 1 || items[0].Length != sent.Length {
+			logger := log.FromContext(ctx).V(logging.DEFAULT)
+			if len(items) == 1 {
+				logger = logger.WithValues("actualLength", items[0].Length)
+			}
+			logger.Info("encoder media does not match the prompt, falling back to full media",
+				"requestID", requestID, "item", i, "mediaItems", len(items), "expectedLength", sent.Length)
+			return nil, nil //nolint:nilnil
+		}
+		bodies[i] = items[0].RewrittenBody("", &sent.Offset)
 	}
 	// Preprocessed features carry their placeholder spans, so the client
 	// token IDs are already expanded.
@@ -1115,18 +1125,7 @@ func (s *Server) fanoutVLLMEncoder(
 	for _, id := range plan.promptTokenIDs {
 		packed = protowire.AppendVarint(packed, uint64(id))
 	}
-	return &vllmwire.PreparedPrompt{TokenIDsPacked: packed, MediaBodies: collected}, nil
-}
-
-// encodedFeaturesItem returns the one media item an encoder returned for the
-// client features item sent. A different length would misalign the item with
-// the client token IDs.
-func encodedFeaturesItem(prompt *vllmwire.PreparedPrompt, sent vllmwire.MediaItem) (vllmwire.MediaItem, bool) {
-	items, err := prompt.MediaItems()
-	if err != nil || len(items) != 1 || items[0].Length != sent.Length {
-		return vllmwire.MediaItem{}, false
-	}
-	return items[0], true
+	return &vllmwire.PreparedPrompt{TokenIDsPacked: packed, MediaBodies: bodies}, nil
 }
 
 // handleECSharedStorageVLLMGRPC primes the encoder cache over vllm.Inference
@@ -1192,8 +1191,8 @@ func vllmECNIXLCoversPrompt(params map[string]any, prompt *vllmwire.PreparedProm
 	return true
 }
 
-// alignVLLMMooncakePrompt aligns Mooncake transfer items to PromptInfo.media
-// placeholder-offset order and verifies every prompt item has a descriptor.
+// alignVLLMMooncakePrompt checks each item's descriptor and returns
+// transfers in the order of prompt.MediaBodies.
 func alignVLLMMooncakePrompt(params map[string]any, prompt *vllmwire.PreparedPrompt, items []ecMooncakeItem) ([]map[string]any, bool) {
 	if len(params) == 0 || len(items) != len(prompt.MediaBodies) {
 		return nil, false
@@ -1420,7 +1419,8 @@ func (s *Server) handleECMooncakeVLLMGRPC(
 			mcItems[i] = ecMooncakeItem{uuid: id, transferID: newUUID()}
 		}
 
-		// Legacy consumers must see the same raw media UUIDs as the encoder.
+		// The encoder and full-media consumer need the same key for
+		// raw items that lack a client UUID.
 		if needsUUID {
 			rewritten := make([][]byte, len(plan.items))
 			for i, item := range plan.items {
