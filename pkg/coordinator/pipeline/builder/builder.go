@@ -28,6 +28,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/asyncbroker"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/eppsplit"
 )
 
 // validatePipeline rejects configurations that cannot work before any step runs.
@@ -62,6 +63,11 @@ func validatePipeline(p config.PipelineConfig) error {
 		}
 		if s.Type == asyncbroker.StepName && i > 0 {
 			return fmt.Errorf("the %q step must be the first pipeline step, found it at position %d", asyncbroker.StepName, i+1)
+		}
+		// Every gateway hop must carry the version, so no earlier step may
+		// call the gateway; async-broker, which must be first, does not.
+		if s.Type == eppsplit.StepName && i > 0 && (i > 1 || p.Steps[0].Type != asyncbroker.StepName) {
+			return fmt.Errorf("the %q step must be the first pipeline step, or follow %q, found it at position %d", eppsplit.StepName, asyncbroker.StepName, i+1)
 		}
 		switch s.Type {
 		case steps.RenderStepName:
@@ -130,6 +136,20 @@ func mergePipelineDefaults(params map[string]any, cfg config.PipelineConfig) map
 	return out
 }
 
+// stepParams returns the params a step is built or reconfigured with: its own
+// params plus the pipeline defaults it inherits.
+func stepParams(stepCfg config.StepConfig, p config.PipelineConfig, workerFormat string) map[string]any {
+	params := mergePipelineDefaults(stepCfg.Params, p)
+	if usesWorkerFormatParam(stepCfg.Type) {
+		_, hasFormat := params[config.ParamWorkerFormat]
+		_, hasLegacy := params[config.ParamUseOpenAIFormat]
+		if !hasFormat && !hasLegacy {
+			params[config.ParamWorkerFormat] = workerFormat
+		}
+	}
+	return params
+}
+
 // Build validates cfg.Pipeline and constructs its pipeline.
 func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, error) {
 	if err := validatePipeline(cfg.Pipeline); err != nil {
@@ -143,15 +163,7 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 
 	pipelineSteps := make([]pipeline.Step, 0, len(cfg.Pipeline.Steps))
 	for _, stepCfg := range cfg.Pipeline.Steps {
-		params := mergePipelineDefaults(stepCfg.Params, cfg.Pipeline)
-		if usesWorkerFormatParam(stepCfg.Type) {
-			_, hasFormat := params[config.ParamWorkerFormat]
-			_, hasLegacy := params[config.ParamUseOpenAIFormat]
-			if !hasFormat && !hasLegacy {
-				params[config.ParamWorkerFormat] = workerFormat
-			}
-		}
-		step, err := pipeline.Build(stepCfg.Type, gwClient, params)
+		step, err := pipeline.Build(stepCfg.Type, gwClient, stepParams(stepCfg, cfg.Pipeline, workerFormat))
 		if err != nil {
 			return nil, err
 		}

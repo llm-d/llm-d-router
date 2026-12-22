@@ -375,6 +375,17 @@ pipeline:
     #     # fetch_grace_seconds: 60
 
     # -------------------------------------------------------------------
+    # epp-split: optional, and when enabled it must run first (or right
+    # after async-broker). Sends a share of sessions to a canary EPP by
+    # setting x-llm-d-epp-version on every gateway hop; the gateway routes
+    # on it. See docs/coordinator_architecture.md (EPP rollout).
+    # -------------------------------------------------------------------
+    # - type: epp-split
+    #   params:
+    #     percent: {canary: 5}   # applied live with --watch-config-file
+    #     # routes: [{values: [team-dev], to: canary}]
+
+    # -------------------------------------------------------------------
     # replace-media-urls: an optional step executed prior to request
     # content processing. Downloads http(s) URLs from image_url, audio_url and
     # video_url content parts (base64-inlining them as data: URIs), validates

@@ -71,22 +71,6 @@ func TestOverflow(t *testing.T) {
 	})
 }
 
-func TestPickIsStableWhenOthersLeave(t *testing.T) {
-	full := map[string]float64{"a": 2, "b": 1, "c": 1}
-	for key := range uint64(2000) {
-		before := Pick(full, key)
-		without := map[string]float64{}
-		for target, share := range full {
-			if target != "c" {
-				without[target] = share
-			}
-		}
-		if before != "c" && Pick(without, key) != before {
-			t.Fatalf("key %d on %s moved when c left", key, before)
-		}
-	}
-}
-
 type namedPlugin struct{ name string }
 
 func (p namedPlugin) TypedName() plugin.TypedName { return plugin.TypedName{Type: "t", Name: p.name} }

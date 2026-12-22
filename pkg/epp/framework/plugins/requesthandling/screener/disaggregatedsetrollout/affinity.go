@@ -19,6 +19,7 @@ package disaggregatedsetrollout
 import (
 	"context"
 
+	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 )
@@ -45,7 +46,7 @@ func (c *Screener) affinityKey(ctx context.Context, request *fwksched.InferenceR
 }
 
 // pickRendezvousRevision selects a revision in proportion to shares; see
-// rendezvous.Pick.
+// trafficsplit.Pick.
 func pickRendezvousRevision(shares map[string]float64, key uint64) string {
-	return rendezvous.Pick(shares, key)
+	return trafficsplit.Pick(shares, key)
 }
