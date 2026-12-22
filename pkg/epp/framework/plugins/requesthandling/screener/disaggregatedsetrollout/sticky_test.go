@@ -530,12 +530,16 @@ type stickyLogs struct {
 }
 
 func (l *stickyLogs) context(parent context.Context) context.Context {
+	return l.contextAt(parent, logging.DEFAULT)
+}
+
+func (l *stickyLogs) contextAt(parent context.Context, verbosity int) context.Context {
 	logger := funcr.New(func(_, args string) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		l.lines = append(l.lines, args)
 		l.at = append(l.at, time.Now())
-	}, funcr.Options{Verbosity: logging.DEFAULT})
+	}, funcr.Options{Verbosity: verbosity})
 	return log.IntoContext(parent, logger)
 }
 
@@ -617,11 +621,11 @@ func TestStickyAffinityUsesTheRequestsPodSnapshot(t *testing.T) {
 	}
 	// The request took its snapshot while v1 was covered, and v1 loses its
 	// decode Pods before the sticky choice runs.
-	snapshot := screener.distributionSnapshot().shares
+	snapshot := screener.distributionSnapshot()
 	setRevisionPods(t, screener, "v1", 0, 2, false)
 	request := sessionTurn(session, 1)
 	key, source := screener.affinityKey(t.Context(), request)
-	drawn, _, got := screener.chooseStickyRevision(t.Context(), request, pool, snapshot, nil, snapshot, key, source)
+	drawn, _, got := screener.chooseStickyRevision(t.Context(), request, pool, snapshot.shares, nil, snapshot.shares, snapshot.reachable, key, source)
 	if drawn != "v1" || got != sourceSticky {
 		t.Fatalf("the request got %s from %s, want v1 kept as its snapshot shows it covered", drawn, got)
 	}
@@ -635,10 +639,11 @@ func TestStickyAffinityRoutedRequestLeavesTheAssignment(t *testing.T) {
 	setRevisionPods(t, screener, "v1", 2, 2, true)
 	setRevisionPods(t, screener, "v2", 2, 2, true)
 	pool := candidatePool(1, 1)
-	shares := screener.distributionSnapshot().shares
+	snapshot := screener.distributionSnapshot()
+	shares, reachable := snapshot.shares, snapshot.reachable
 	first := sessionTurn(0, 0)
 	key, _ := screener.affinityKey(t.Context(), first)
-	assigned, _, _ := screener.chooseRevision(t.Context(), first, pool, shares, nil, shares)
+	assigned, _, _ := screener.chooseRevision(t.Context(), first, pool, shares, nil, shares, reachable)
 	before, _ := screener.sticky.Lookup(nil, key)
 	if before.Revision != assigned {
 		t.Fatalf("the first turn stored %+v, want %s", before, assigned)
@@ -649,7 +654,7 @@ func TestStickyAffinityRoutedRequestLeavesTheAssignment(t *testing.T) {
 	}
 	// A later turn routed to the other class is served there, and the session
 	// keeps its assignment for its unrouted turns.
-	drawn, _, _ := screener.chooseRevision(t.Context(), sessionTurn(0, 1), pool, map[string]float64{other: 1}, nil, shares)
+	drawn, _, _ := screener.chooseRevision(t.Context(), sessionTurn(0, 1), pool, map[string]float64{other: 1}, nil, map[string]float64{other: 1}, reachable)
 	if drawn != other {
 		t.Fatalf("the routed turn got %s, want %s", drawn, other)
 	}

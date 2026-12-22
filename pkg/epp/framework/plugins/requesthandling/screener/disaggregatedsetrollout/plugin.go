@@ -131,6 +131,9 @@ type revisionDistribution struct {
 	// routeShares[i] the podShares of the revisions split.Routes[i] targets.
 	split       *TrafficSplit
 	routeShares []map[string]float64
+	// reachable holds the covered revisions with a share above 0 or targeted
+	// by a route.
+	reachable map[string]struct{}
 }
 
 var (
@@ -384,6 +387,7 @@ func (c *Screener) rebuildDistributionLocked() {
 	next.capped = listedRevisions(classes, split)
 	next.split = split
 	next.routeShares = routeShares(next.podShares, classes, split)
+	next.reachable = reachableRevisions(next.shares, next.routeShares, split)
 	next.needsCoordination = c.config.RevisionGating.coordinationEnabled() && len(observedRevisions) > 1
 	next.missingRoles = missingRoles(roleCounts, requiredRoles)
 	next.generation = previous.generation + 1
@@ -499,13 +503,45 @@ func routeShares(podShares map[string]float64, classes map[string]string, split 
 	return out
 }
 
-// routedShares returns the pod-count shares of the revisions in allowed that
-// the first matching route targets, or nil when none matches or none is
-// allowed.
-func routedShares(request *fwksched.InferenceRequest, distribution revisionDistribution, allowed map[string]struct{}) map[string]float64 {
+// reachableRevisions returns the revisions that unheaded traffic can be sent
+// to: those with a share above 0 and those a route targets.
+// The first matching route wins, so a route whose every value an earlier route
+// on the same header takes reaches nothing.
+func reachableRevisions(shares map[string]float64, routeShares []map[string]float64, split *TrafficSplit) map[string]struct{} {
+	out := make(map[string]struct{}, len(shares))
+	for revision, share := range shares {
+		if share > 0 {
+			out[revision] = struct{}{}
+		}
+	}
+	taken := make(map[[2]string]struct{})
+	for i, routed := range routeShares {
+		matches := false
+		for value := range split.Routes[i].valueSet {
+			match := [2]string{split.Routes[i].Header, value}
+			if _, ok := taken[match]; !ok {
+				taken[match] = struct{}{}
+				matches = true
+			}
+		}
+		if !matches {
+			continue
+		}
+		for revision := range routed {
+			out[revision] = struct{}{}
+		}
+	}
+	return out
+}
+
+// routedShares returns the pod-count shares of the revisions that the first
+// matching route targets: eligible holds those in allowed, and pool all of
+// them.
+// Each is nil when no route matches or it would be empty.
+func routedShares(request *fwksched.InferenceRequest, distribution revisionDistribution, allowed map[string]struct{}) (eligible, pool map[string]float64) {
 	split := distribution.split
 	if split == nil || len(split.Routes) == 0 || request == nil {
-		return nil
+		return nil, nil
 	}
 	for i := range split.Routes {
 		route := &split.Routes[i]
@@ -518,12 +554,12 @@ func routedShares(request *fwksched.InferenceRequest, distribution revisionDistr
 			if _, ok := allowed[revision]; !ok {
 				// A revision gone from this request's endpoints, such as
 				// during a rollout, would leave the request no endpoint.
-				return filterShares(shares, allowed)
+				return filterShares(shares, allowed), shares
 			}
 		}
-		return shares
+		return shares, shares
 	}
-	return nil
+	return nil, nil
 }
 
 func filterShares(shares map[string]float64, allowed map[string]struct{}) map[string]float64 {

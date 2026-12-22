@@ -100,14 +100,22 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	}
 	if chosenRevision == "" {
 		var drawn, overflowed string
-		if routed := routedShares(request, distribution, allowedRevisions); routed != nil {
+		routed, routePool := routedShares(request, distribution, allowedRevisions)
+		// A new sticky session is assigned among the revisions its request may
+		// use anywhere in the pool, so a routed one is not assigned to a
+		// revision its route never reaches.
+		assignShares := distribution.shares
+		if routePool != nil {
+			assignShares = routePool
+		}
+		if routed != nil {
 			// A routed request draws, and overflows, only within its route's
 			// revisions, so no cap applies.
 			// A sticky assignment outside the route serves this request by
 			// rendezvous within it and stays for the session's other turns.
-			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, routed, nil, distribution.shares)
+			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, routed, nil, assignShares, distribution.reachable)
 		} else {
-			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares, distribution.capped, distribution.shares)
+			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares, distribution.capped, assignShares, distribution.reachable)
 		}
 		if drawn == "" {
 			// Every covered revision is at share 0: unheaded traffic has no
@@ -187,18 +195,22 @@ func (c *Screener) recordSelection(ctx context.Context, request *fwksched.Infere
 // draw first; otherwise the prefix cache step may pick a revision before the
 // weighted random draw. Overflow and the cache step never move a request into
 // a capped revision.
-// poolShares are the pool-wide shares of the snapshot that shares came from.
+// assignShares and reachable are for sticky assignment; see
+// chooseStickyRevision.
 func (c *Screener) chooseRevision(
 	ctx context.Context,
 	request *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint,
 	shares map[string]float64,
 	capped map[string]struct{},
-	poolShares map[string]float64,
+	assignShares map[string]float64,
+	reachable map[string]struct{},
 ) (string, string, selectionSource) {
+	var key uint64
+	source := sourceRandom
 	if c.sticky != nil && len(shares) > 0 {
-		if key, source := c.affinityKey(ctx, request); source != sourceRandom {
-			return c.chooseStickyRevision(ctx, request, endpoints, shares, capped, poolShares, key, source)
+		if key, source = c.affinityKey(ctx, request); source != sourceRandom {
+			return c.chooseStickyRevision(ctx, request, endpoints, shares, capped, assignShares, reachable, key, source)
 		}
 	}
 	if len(shares) <= 1 {
@@ -207,7 +219,12 @@ func (c *Screener) chooseRevision(
 		}
 		return "", "", sourceSingle
 	}
-	if key, source := c.affinityKey(ctx, request); source != sourceRandom {
+	// With sticky assignment the key was resolved above, and resolving it can
+	// hash a long prompt.
+	if c.sticky == nil {
+		key, source = c.affinityKey(ctx, request)
+	}
+	if source != sourceRandom {
 		drawn := pickRendezvousRevision(shares, key)
 		return drawn, c.overflowRevision(ctx, request, endpoints, shares, capped, drawn, func(withRoom map[string]float64) string {
 			return pickRendezvousRevision(withRoom, key)

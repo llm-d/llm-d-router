@@ -626,9 +626,17 @@ assigned while that revision stays covered:
   revision turns Ready keep the first one.
 - When the assigned revision loses coverage, the session is re-picked once,
   and it stays on the new pick after the old revision is covered again.
+- A new session whose request matches a `trafficSplit` route is assigned among
+  the revisions of that route's class, and any other new session among the
+  revisions default traffic reaches.
+  An assignment is kept while its revision is covered and either default
+  traffic or some route reaches it.
 - A request whose endpoints or `trafficSplit` route lack the assigned
   revision, an overflowed request, and a request with a strict revision header
   are served without changing the assignment.
+  A session that keeps sending requests its assigned class does not serve,
+  because it starts or stops matching a route for good, is therefore served by
+  rendezvous until its assignment ends.
   Coordination for parallel requests still outranks the assignment.
 - An assignment ends `idleTTL` after the last request of its session on any
   replica.

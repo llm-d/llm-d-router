@@ -34,11 +34,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/stickytable"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -175,6 +178,22 @@ func TestStickyAffinityLeavesAnUnkeyedRequestAlone(t *testing.T) {
 	require.Equal(t, sourceRandom, source, "the request has an affinity key, so the test shows nothing")
 	require.NotEmpty(t, screener.Screen(context.Background(), request, candidatePool(1, 1)))
 	require.Zero(t, screener.sticky.Len(), "an unkeyed request was stored")
+}
+
+func TestStickyAffinityResolvesAnUnkeyedRequestOnce(t *testing.T) {
+	config := stickyConfig()
+	config.RevisionGating.Affinity.Sources = []sessionaffinity.SessionIDSource{{Attribute: agentidentity.PluginType}}
+	screener := newStickyScreener(t, config, nil)
+	setRevisionPods(t, screener, "v1", 2, 2, true)
+	setRevisionPods(t, screener, "v2", 2, 2, true)
+	request := chatRequest(nil)
+	// Resolving a source whose attribute is not a string logs it, so the log
+	// lines count the resolutions.
+	request.PutAttribute(agentidentity.AgentIdentityKey, 1)
+	var logs stickyLogs
+	require.NotEmpty(t, screener.Screen(logs.contextAt(t.Context(), logging.DEBUG), request, candidatePool(1, 1)))
+	lines, _ := logs.matching("attribute is not a string")
+	require.Len(t, lines, 1, "the affinity key was not resolved once")
 }
 
 func TestStickyTheOutcomeCounterIsRegistered(t *testing.T) {

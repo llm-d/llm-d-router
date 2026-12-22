@@ -179,7 +179,13 @@ var errStickyNotLoaded = errors.New("the sticky revision table has not loaded th
 // revision is covered, so a share change moves only sessions not seen
 // before.
 // It returns the same values as chooseRevision.
-// poolShares are the pool-wide shares of the request's Pod snapshot.
+// assignShares are the shares a new session is assigned by: the pool-wide
+// shares of the revisions the request's trafficSplit route targets, or of the
+// default traffic.
+// reachable holds the covered revisions that default traffic or any route
+// reaches, and an assignment to one of them is kept.
+// A turn that does not match the session's usual route therefore leaves the
+// assignment, and a class removed from the split loses its sessions.
 // Steady state assigns keys too, so a session already live when a second
 // revision turns Ready keeps the revision it started on.
 func (c *Screener) chooseStickyRevision(
@@ -188,19 +194,21 @@ func (c *Screener) chooseStickyRevision(
 	endpoints []fwksched.Endpoint,
 	shares map[string]float64,
 	capped map[string]struct{},
-	poolShares map[string]float64,
+	assignShares map[string]float64,
+	reachable map[string]struct{},
 	key uint64,
 	keySource selectionSource,
 ) (string, string, selectionSource) {
 	// Assignments follow the Pod watch, not a request's endpoints, so a
 	// request routed to a subset of the pool cannot reassign its session.
-	// The pool-wide shares come from the snapshot the request's own shares
-	// were taken from, so a Pod update during screening cannot re-pick a
-	// session that this request then serves on its old revision.
-	// A revision with no share is not covered, and rendezvous never picks it.
-	covered := poolShares
-	isCovered := func(revision string) bool { return covered[revision] > 0 }
-	pick := func() string { return pickRendezvousRevision(covered, key) }
+	// assignShares and reachable come from the snapshot the request's own
+	// shares were taken from, so a Pod update during screening cannot re-pick
+	// a session that this request then serves on its old revision.
+	isCovered := func(revision string) bool {
+		_, ok := reachable[revision]
+		return ok
+	}
+	pick := func() string { return pickRendezvousRevision(assignShares, key) }
 	if !c.stickyLoaded() {
 		// Before the table loads, a covered assignment already received is
 		// kept and counts as a use, so a session in use does not expire.
@@ -208,14 +216,14 @@ func (c *Screener) chooseStickyRevision(
 		pick = func() string { return "" }
 	}
 	revision, reused, err := c.sticky.Assign(ctx, c.stickySyncer, key, isCovered, pick)
-	// Only the empty pick leaves no revision: this request has an endpoint,
-	// so some revision is covered and rendezvous picks one.
+	// Only the empty pick leaves no revision: this request has an endpoint at
+	// a share above 0, so assignShares has one and rendezvous picks it.
 	if revision == "" {
 		// A session this replica has not seen may be held by a peer whose
 		// shards have not arrived, so it is served by rendezvous and not
 		// stored, and a later request gets the peer's assignment.
 		recordSticky(c.typedName.Name, stickyNotLoaded)
-		revision = pickRendezvousRevision(covered, key)
+		revision = pickRendezvousRevision(assignShares, key)
 	}
 	if errors.Is(err, stickytable.ErrFull) {
 		recordSticky(c.typedName.Name, stickyFull)
