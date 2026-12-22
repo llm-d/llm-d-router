@@ -66,7 +66,7 @@ This doc draws on two earlier llm-d docs: [KV-Cache Orchestration for Agentic In
 
 The configured policies share one data layer. The executor is the only part that reaches a KV location. A badly behaved policy can spend its budget, but it cannot hoard memory or flood the network.
 
-Placement and retention actions manage the tiers outside accelerator memory: engine CPU offload, node pools and shared stores. Accelerator memory stays under the engine's control. The router only observes it, through KV events, for routing. If vLLM #59714 and #38514 land, a handler could also send retention hints for GPU memory.
+Placement and retention actions manage the tiers outside accelerator memory: engine CPU offload, node pools and shared stores. Accelerator memory stays under the engine's control. The router only observes it, through KV events, for routing. Routing treats it as a location (llm-d-router #5358). Placement does not, and the executor has no handler for it. If vLLM #59714 and #38514 land, a handler could also send retention hints for GPU memory.
 
 ### KV locations
 
@@ -77,30 +77,44 @@ The KV index already tracks blocks per pod and tier from KV events. Locations ad
 1. **A location identity.** A policy can then name a location, as in "retain at engine-7's CPU tier".
 2. **Who can read it.** For an engine's own CPU offload that is only the engine. For shared tiers it is every engine on the node or in the pool, taken from topology.
 
-A location carries five things:
+A location carries six things:
 
 ```
 // KVLocation: one place KV blocks can live. Pseudocode, not an exact type.
 KVLocation {
-    id       // stable name, e.g. "engine-7/cpu" or "node-a/pool"
-    kind     // engine-cpu, node-pool or store. Selects the executor's handler.
-    tier     // medium from KV events (cpu, storage, ...). The scorer weights it.
-    owner    // which secondary tier holds the blocks, from KV events. Empty for the engine's own CPU tier.
-    readers  // engines that can load blocks from it directly, with no transfer. Matters once there are shared tiers.
+    id          // stable name, e.g. "engine-7/cpu" or "node-a/pool"
+    generation  // changes when the contents are replaced, as on a restart or a clear. Entries and intents from an older generation are dropped.
+    kind        // engine-cpu, node-pool or store. Selects the executor's handler.
+    tier        // medium from KV events (cpu, storage, ...). The scorer weights it.
+    owner       // which secondary tier holds the blocks, from KV events. Empty for the engine's own CPU tier.
+    readers     // reader bindings: the engine ranks that can load blocks from it directly, with no transfer. Matters once there are shared tiers.
+}
+
+// ReaderBinding: how one engine rank reads a location.
+ReaderBinding {
+    endpoint, rank
+    chunkSize   // retrieval unit of the reader's connector
+    minLoad     // fewest additional tokens the connector loads
+    namespace   // compatibility: model revision, KV layout, hashing config, cache salt
 }
 ```
+
+A reader is not just an engine. Connectors load different amounts from the same chunk, and only engines with a compatible layout can read a location. Routing needs the binding fields to credit a reader correctly (llm-d-router #5358).
 
 Residency means that a location holds a block.
 
 A location does not replace the KV index's `PodEntry`. Nothing like it exists in llm-d today.
 
 - **Each index entry keeps its per-block fields.** Those are `Speculative` and the KV cache group.
-- **An entry's pod, tier and owner map to one location.** The pod and tier are `PodIdentifier` and `DeviceTier`. Pod plus tier is not enough. An engine's own CPU tier and a secondary tier on CPU both report `cpu` for one pod, with different owners. The location holds the per-location fields above.
+- **An entry's pod, tier and owner map to one location.** The pod and tier are `PodIdentifier` and `DeviceTier`. Pod plus tier is not enough. An engine's own CPU tier and a secondary tier on CPU both report `cpu` for one pod, with different owners. The location holds the per-location fields above. Engine-local locations also carry the DP rank. A shared location has no pod: it is identified by its pool or backend plus a compatibility namespace.
 - **`id` and `tier` name what the index already has.**
 - **`owner` comes from vLLM KV events.** llm-d already decodes it (llm-d-router #3910), but the index drops it today.
-- **`kind` and `readers` are new.**
+- **`generation`, `kind` and `readers` are new.**
+- **The tier a location publishes to scoring comes from its kind and medium.** A node pool on CPU publishes `node_cpu`, not `cpu`, because consumers such as `p2p-source-producer` read `cpu` as KV the endpoint can serve to peers. An explicit transfer capability could replace this convention later (llm-d-router #5358).
 
 An index entry finds its location through its pod, tier and owner. A location registry maps each such triple to one location. Removal uses the same key, so one owner's removal does not drop the other's copy. Scoring and policies can then go from a block's entries to their locations and readers. A shared tier's events have no pod. Its entries carry the location's ID in place of a pod, for example `node-a/pool`, and the registry expands that one entry to all its readers. The KV index still records which blocks a location holds. Tier weights stay a scorer parameter.
+
+This proposal owns the location contract: identity, generation, kind, tier, owner and reader bindings. Routing against shared locations is specified in llm-d-router #5358, which matches a request against these locations using each reader's binding. Both use the same location IDs and reader sets. The shared CPU work in llm-d-router #5624 and llm-d-router #5638 is the first concrete case: its pool is a location, and its `SharedCPUReader` is a reader binding.
 
 ### KV policies
 
@@ -207,7 +221,7 @@ The framework is EPP's existing data layer and plugin model, not a new engine. K
 
 | Part | In EPP | Exists today | New |
 | :---- | :---- | :---- | :---- |
-| KV location | Data layer: the KV index plus a location registry | The KV index's `PodEntry` (pod plus tier), from engine KV events | A location identity that policies can name. Readers for shared tiers. |
+| KV location | Data layer: the KV index plus a location registry | The KV index's `PodEntry` (pod plus tier), from engine KV events | A location identity that policies can name, with a generation. Reader bindings for shared tiers. |
 | Triggers | EPP hooks, data-layer sources and producers | `PreRequest`, response and endpoint hooks. Prefix match, session state and load producers. | Session lineage (llm-d-router #3912). Harness hints (llm-d-router #4210). The agent lifecycle stream (llm-d #3175). |
 | KV policy | A `KVPlacementPolicy` plugin type: Go, or rules in config run by a built-in rules plugin | Nothing | The plugin type and its trigger wiring |
 | KV executor | A `KVExecutor` plugin, exactly one for each EPP replica, with a handler per kind of location | Nothing | Inline `kv_hints` in `PreRequest`, and a background path. The engine CPU handler comes first. llm-d #3047 node pools and stores come later. |
@@ -224,7 +238,7 @@ The framework lands in three steps. The first is a thin slice through every laye
 
 Step 1 has no out-of-band path. A hint can only ride on a request, so every retain is attached at `PreRequest`, after EPP picks the pod and before it sends the request. A lease cannot be renewed while a session sits idle. The policy therefore attaches a retain to each request of a session, with a TTL long enough to cover the expected gap. The lease lapses safely if the session does not return.
 
-Readers and tier metadata live in the data layer, not in the executor. Scoring needs them even where nothing acts on a location. Deployments that use approximate prefix producers need a shared store's events or polling for step 3.
+Readers and tier metadata live in the data layer, not in the executor. Scoring needs them even where nothing acts on a location. Locations, reader bindings and the registry can therefore land with shared-cache routing (llm-d-router #5358) ahead of step 3. Step 3 adds the executor handlers for those locations. Deployments that use approximate prefix producers need a shared store's events or polling for step 3.
 
 ## Triggers
 
@@ -249,11 +263,11 @@ vLLM's `cpu.invalidate` removes blocks by lease. After a `demote` or an expiry t
 
 Policies and the executor agree on these guarantees. Queueing, scheduling, retries and replica coordination are left to implementations.
 
-1. **Residency is separate from readers.** A shared copy is resident once. It is credited to every engine that can read it, weighted by that location's tier.
+1. **Residency is separate from readers.** A shared copy is resident once. It is credited to each engine that can read it, according to that reader's binding: the contiguous run it can load after its GPU prefix, its chunk size and its minimum load (llm-d-router #5358). The credit is weighted by that location's tier.
 2. **A migrate is complete only when the destination confirms it.** Confirmation is a KV event or the location's completion report. Acceptance is never reported as completion.
 3. **Retention is a lease, and removal is explicit.** `retain` is a TTL that lapses unless renewed. It carries the priority of the request that set it, which EPP already resolves from the request's `InferenceObjective`. The executor uses that priority to choose which leases to renew first when it is over budget. vLLM's CPU tier applies only the TTL today, so ranking inside the engine needs a priority in its lease. vLLM #59714 proposes one, as a `vllm.set_priority` hint. `demote` clears the protection and removes nothing. `invalidate` removes. It does not drop a block that another live lease still holds, so invalidating one session keeps a prefix it shares with another session whose lease is live. A session that is suspended or past its TTL holds no lease, so it can lose a prefix it shares. Clearing a lease, as `cpu.release` does, is not removal. An `invalidate` never interrupts an active read. A retain is a preference, not a hard pin. Under memory pressure the tier can still evict, so no policy can starve engines of memory.
 4. **Ordering is the executor's.** The executor decides the order in which pending intents run. Every intent names its session and, where llm-d #3175 provides it, the session's actor generation and revision. The executor rejects an intent from an older generation before it compares revisions. A late `demote` or `invalidate` for a deleted actor then cannot undo a retain for a new actor with the same name. Block hashes cannot stand in for the session, because sessions share prefixes. The executor derives engine lease keys from the session.
-5. **A location has a stable identity, and it reports when its contents are gone.** An engine restart is one case. The location's residency is then cleared, and operations against it are cancelled.
+5. **A location has a stable identity and a generation, and it reports when its contents are gone.** An engine restart is one case. The location's residency is then cleared, and operations against it are cancelled.
 6. **Intents are declarative and safe to repeat.** A policy states an outcome. The executor handles repeated equivalent intents idempotently. A repeated retain may renew its lease, and it creates nothing new. The executor removes duplicate pending operations. A superseded intent cannot override a newer decision.
 7. **Executors on shared KV infrastructure stay logically consistent.** Each EPP replica evaluates policies and runs its own executor. Together they must behave as one. An intent takes effect once. A newer revision wins on every replica. Budgets hold for each shared location as a whole. The framework does not require a central executor, and it does not prescribe how executors coordinate. Replica-local state alone is not enough to guarantee this. An implementation must state how it orders decisions for a session across replicas.
 
