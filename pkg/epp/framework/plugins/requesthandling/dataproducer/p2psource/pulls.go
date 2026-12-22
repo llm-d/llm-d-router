@@ -90,9 +90,14 @@ type pullTracker struct {
 }
 
 // pullLoad is a source's unreleased pulls and the prompt tokens they pull.
+// rankedTokens counts only the pulls whose computing pod had no requests
+// waiting when the pull was counted: a pull to a pod with requests waiting
+// starts when that pod admits the request, which the EPP does not see, so
+// source selection leaves it out.
 type pullLoad struct {
-	pulls  int
-	tokens int
+	pulls        int
+	tokens       int
+	rankedTokens int
 }
 
 func newPullTracker(ctx context.Context, producerName string) *pullTracker {
@@ -109,19 +114,20 @@ func newPullTracker(ctx context.Context, producerName string) *pullTracker {
 // when Produce chose it; if that endpoint has been deleted or replaced since,
 // the pull is not counted, so it neither brings back a deleted source's series
 // nor lands on a replacement's load. A second acquire for the same request is
-// ignored. ctx keeps the janitor from releasing the pull while the request is
-// alive.
-func (t *pullTracker) acquire(ctx context.Context, requestID string, source fwkdl.ID, selected fwkdl.Endpoint, tokens int) {
+// ignored. ranked is true when the computing pod had no requests waiting.
+// ctx keeps the janitor from releasing the pull while the request is alive.
+func (t *pullTracker) acquire(ctx context.Context, requestID string, source fwkdl.ID, selected fwkdl.Endpoint, tokens int, ranked bool) {
 	if requestID == "" {
 		return
 	}
 	// Count before the entry is stored, so a release can't run before the count.
-	load := t.add(source, selected, tokens)
+	load := t.add(source, selected, tokens, ranked)
 	if load == nil {
 		return
 	}
-	if _, existed := t.state.ReadOrWrite(requestID, pullStateKey, &pullEntry{tracker: t, source: source, load: load, tokens: tokens}); existed {
-		t.remove(source, load, tokens)
+	entry := &pullEntry{tracker: t, source: source, load: load, tokens: tokens, ranked: ranked}
+	if _, existed := t.state.ReadOrWrite(requestID, pullStateKey, entry); existed {
+		t.remove(source, load, tokens, ranked)
 		return
 	}
 	t.state.BindLiveness(ctx, requestID)
@@ -143,10 +149,21 @@ func (t *pullTracker) endpoint(id fwkdl.ID) fwkdl.Endpoint {
 	return t.endpoints[id]
 }
 
+// rankedTokens returns the source's ranked pull tokens: the prompt tokens of
+// its unreleased pulls whose computing pod had no requests waiting.
+func (t *pullTracker) rankedTokens(source fwkdl.ID) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if load := t.loads[source]; load != nil {
+		return load.rankedTokens
+	}
+	return 0
+}
+
 // add counts a pull of tokens against source and returns the load it was
 // counted in, for the pull's release, or nil without counting when selected
 // is no longer the endpoint under source.
-func (t *pullTracker) add(source fwkdl.ID, selected fwkdl.Endpoint, tokens int) *pullLoad {
+func (t *pullTracker) add(source fwkdl.ID, selected fwkdl.Endpoint, tokens int, ranked bool) *pullLoad {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.endpoints[source] != selected {
@@ -159,6 +176,9 @@ func (t *pullTracker) add(source fwkdl.ID, selected fwkdl.Endpoint, tokens int) 
 	}
 	load.pulls++
 	load.tokens += tokens
+	if ranked {
+		load.rankedTokens += tokens
+	}
 	t.setGauges(source, load)
 	return load
 }
@@ -169,7 +189,7 @@ func (t *pullTracker) add(source fwkdl.ID, selected fwkdl.Endpoint, tokens int) 
 // source's endpoint is deleted or replaced, as in inflightload. When that
 // happened after the pull, load is no longer the source's, and the source's
 // current load and series are left alone.
-func (t *pullTracker) remove(source fwkdl.ID, load *pullLoad, tokens int) {
+func (t *pullTracker) remove(source fwkdl.ID, load *pullLoad, tokens int, ranked bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.loads[source] != load {
@@ -177,6 +197,9 @@ func (t *pullTracker) remove(source fwkdl.ID, load *pullLoad, tokens int) {
 	}
 	load.pulls--
 	load.tokens -= tokens
+	if ranked {
+		load.rankedTokens -= tokens
+	}
 	t.setGauges(source, load)
 }
 
@@ -234,16 +257,17 @@ type pullEntry struct {
 	// source's endpoint was replaced does not reach the replacement's load.
 	load   *pullLoad
 	tokens int
+	ranked bool
 }
 
 var _ plugin.EvictableStateData = (*pullEntry)(nil)
 
 func (e *pullEntry) Clone() plugin.StateData {
-	return &pullEntry{tracker: e.tracker, source: e.source, load: e.load, tokens: e.tokens}
+	return &pullEntry{tracker: e.tracker, source: e.source, load: e.load, tokens: e.tokens, ranked: e.ranked}
 }
 
 func (e *pullEntry) OnEvicted(_ string, _ plugin.StateKey) {
-	e.tracker.remove(e.source, e.load, e.tokens)
+	e.tracker.remove(e.source, e.load, e.tokens, e.ranked)
 }
 
 // trackingProducer is the Producer with the hooks that release in-flight
