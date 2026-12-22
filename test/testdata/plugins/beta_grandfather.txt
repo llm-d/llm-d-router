@@ -5,10 +5,8 @@ active-request-scorer
 always-disagg-multimodal-decider
 always-disagg-pd-decider
 anthropic-parser
-approx-prefix-cache-producer
 concurrency-detector
 context-length-aware
-core-metrics-extractor
 decode-filter
 destination-endpoint-served-verifier
 disagg-profile-handler
@@ -19,7 +17,6 @@ endpoint-attribute-scorer
 endpoint-notification-source
 file-discovery
 header-based-testing-filter
-inflight-load-producer
 k8s-notification-source
 kv-cache-utilization-scorer
 latency-scorer
@@ -27,13 +24,10 @@ latency-slo-admitter
 load-aware-scorer
 lora-affinity-scorer
 max-saturation-detector
-metrics-data-source
 mm-embeddings-cache-producer
 mm-embeddings-cache-scorer
 no-hit-lru-scorer
-openai-parser
 passthrough-parser
-precise-prefix-cache-producer
 predicted-latency-producer
 prefill-filter
 prefix-based-pd-decider
@@ -54,10 +48,8 @@ slo-headroom-tier-filter
 static-usage-limit-policy
 strict-band-selection-policy
 systemone-parser
-token-load-scorer
 token-producer
 utilization-detector
 vertexai-parser
 vllmgrpc-parser
-vllmhttp-parser
 vllminference-parser
