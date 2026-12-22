@@ -87,12 +87,45 @@ func TestLoadConfig_EnvOverrides(t *testing.T) {
 	t.Setenv("COORDINATOR_EPP_POOL_NAME", "env-pool")
 	t.Setenv("COORDINATOR_SERVER_TRUST_FORWARDED_HEADERS", "true")
 	t.Setenv("COORDINATOR_BACKEND_CA_CERT_PATH", "/etc/router/ca.pem")
-	cfg, err := loadConfig(writeConfig(t, "epp:\n  config_text: \"{}\"\n"))
+	cfg, err := loadConfig(writeConfig(t, "backend:\n  scheme: https\nepp:\n  config_text: \"{}\"\n"))
 	require.NoError(t, err)
 
 	assert.Equal(t, "env-pool", cfg.engine.PoolName)
 	assert.True(t, cfg.server.TrustForwardedHeaders)
 	assert.Equal(t, "/etc/router/ca.pem", cfg.backend.CACertPath)
+}
+
+// The Helm chart sets these variables on the pod, as for cmd/epp.
+func TestLoadConfig_EnvDefaults(t *testing.T) {
+	t.Setenv("NAMESPACE", "env-ns")
+	t.Setenv("POD_NAME", "router-0")
+	t.Setenv("EPP_STARTUP_CONFIG_REVISION", "rev-1")
+	cfg, err := loadConfig(writeConfig(t, eppBlock))
+	require.NoError(t, err)
+
+	assert.Equal(t, "env-ns", cfg.engine.PoolNamespace)
+	assert.Equal(t, "router-0", cfg.engine.PodName)
+	assert.Equal(t, "rev-1", cfg.engine.StartupConfigRevision)
+}
+
+// A section with no children reads as null. Without an empty map in its
+// place, whether an env override beats a default depends on map order, so
+// the load repeats.
+func TestLoadConfig_EmptySectionEnvOverrides(t *testing.T) {
+	t.Setenv("COORDINATOR_SERVER_METRICS_ENDPOINT_AUTH", "false")
+	t.Setenv("COORDINATOR_BACKEND_SCHEME", "https")
+	t.Setenv("COORDINATOR_BACKEND_INSECURE_SKIP_VERIFY", "false")
+	t.Setenv("COORDINATOR_EPP_POOL_NAME", "env-pool")
+	t.Setenv("COORDINATOR_EPP_CONFIG_TEXT", "{}")
+	path := writeConfig(t, "server:\nbackend:\nepp:\n")
+	for range 20 {
+		cfg, err := loadConfig(path)
+		require.NoError(t, err)
+		require.False(t, cfg.server.MetricsEndpointAuth)
+		require.Equal(t, "https", cfg.backend.Scheme)
+		require.False(t, cfg.backend.InsecureSkipVerify)
+		require.Equal(t, "env-pool", cfg.engine.PoolName)
+	}
 }
 
 func TestLoadConfig_BodyLimits(t *testing.T) {
@@ -116,6 +149,13 @@ func TestLoadConfig_BodyLimits(t *testing.T) {
 			wantBudget:    1 << 30,
 			wantEngine:    64 * mib,
 			wantServerMiB: 64,
+		},
+		{
+			name:          "budget_below_two_bytes_keeps_a_limit",
+			body:          "epp:\n  request_body_memory_limit: \"1\"\n",
+			wantBudget:    1,
+			wantEngine:    1,
+			wantServerMiB: 1,
 		},
 		{
 			name:          "explicit_server_limit_applies_to_both_layers",
@@ -170,6 +210,36 @@ func TestLoadConfig_Errors(t *testing.T) {
 			name: "bad_scheme",
 			body: "backend:\n  scheme: ftp\n" + eppBlock,
 			want: "backend.scheme",
+		},
+		{
+			name: "backend_not_a_mapping",
+			body: "backend: [http]\n" + eppBlock,
+			want: "backend must be a mapping",
+		},
+		{
+			name: "negative_backend_timeout",
+			body: "backend:\n  timeout: -1s\n" + eppBlock,
+			want: "backend.timeout",
+		},
+		{
+			name: "ca_cert_path_without_https",
+			body: "backend:\n  ca_cert_path: /etc/router/ca.pem\n" + eppBlock,
+			want: "backend.ca_cert_path",
+		},
+		{
+			name: "metrics_bind_address_with_port",
+			body: "server:\n  metrics_bind_address: 0.0.0.0:9090\n" + eppBlock,
+			want: "server.metrics_bind_address",
+		},
+		{
+			name: "metrics_tls_without_auth",
+			body: "server:\n  metrics_cert_dir: /etc/router/metrics\n  metrics_endpoint_auth: false\n" + eppBlock,
+			want: "server.metrics_cert_dir",
+		},
+		{
+			name: "negative_decision_history",
+			body: eppBlock + "  scheduling_decisions_history: -1\n",
+			want: "epp.scheduling_decisions_history",
 		},
 		{
 			name: "bad_endpoint_selector",

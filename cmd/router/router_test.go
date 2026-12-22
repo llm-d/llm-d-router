@@ -66,7 +66,21 @@ func startWorker(t *testing.T) (string, <-chan workerCall) {
 	return path, calls
 }
 
-func eppConfigText(endpointsPath string) string {
+// rolloutScreener filters on the revision header without revision gating, so
+// the unlabeled file-discovery pod stays a candidate when the request names no
+// revision.
+const rolloutScreener = `  - name: rollout
+    type: disaggregatedset-rollout-screener
+    parameters:
+      scope:
+        labelSelector: ""
+      revisionGating:
+        mode: disabled
+`
+
+// eppConfigText is a file-discovery EPP config. plugins are extra plugin
+// list entries.
+func eppConfigText(endpointsPath string, plugins ...string) string {
 	return fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
@@ -79,7 +93,7 @@ plugins:
     type: random-picker
   - name: single-profile-handler
     type: single-profile-handler
-schedulingProfiles:
+%sschedulingProfiles:
   - name: default
     plugins:
       - pluginRef: random-picker
@@ -87,7 +101,7 @@ dataLayer:
   discovery:
     endpoints:
       pluginRef: file-disc
-`, endpointsPath)
+`, endpointsPath, strings.Join(plugins, ""))
 }
 
 // indent prefixes every line of s with n spaces.
@@ -100,12 +114,23 @@ func TestRunRouter_FileDiscovery(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		pipeline string
+		plugins  []string
+		// revision is a client x-llm-d-disagg-revision naming no pod's
+		// revision. The request still succeeds when the pipeline drops it.
+		revision string
 		// wantKVTransfer: the worker call carries the kv_transfer_params the
 		// pipeline writes, which the engine keeps only for a trusted caller.
 		wantKVTransfer bool
 	}{
 		{name: "passthrough", pipeline: "pipeline:\n  steps: []\n"},
 		{name: "decode_step", pipeline: "pipeline:\n  kv_connector: kv-none\n  steps:\n    - type: decode\n", wantKVTransfer: true},
+		{
+			name:           "decode_step_drops_client_revision",
+			pipeline:       "pipeline:\n  kv_connector: kv-none\n  steps:\n    - type: decode\n",
+			plugins:        []string{rolloutScreener},
+			revision:       "no-such-revision",
+			wantKVTransfer: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			endpoints, calls := startWorker(t)
@@ -117,8 +142,9 @@ server:
 `+tc.pipeline+`
 epp:
   pool_name: pool
+  allow_experimental_plugins: true
   config_text: |
-`+indent(eppConfigText(endpoints), 4)+"\n"))
+`+indent(eppConfigText(endpoints, tc.plugins...), 4)+"\n"))
 			require.NoError(t, err)
 
 			lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -140,7 +166,13 @@ epp:
 				assert.Equal(c, http.StatusOK, resp.StatusCode)
 			}, 10*time.Second, 20*time.Millisecond)
 
-			resp, err := client.Post(url+"/v1/completions", "application/json", strings.NewReader(`{"model":"m","prompt":"hi","max_tokens":1}`))
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url+"/v1/completions", strings.NewReader(`{"model":"m","prompt":"hi","max_tokens":1}`))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			if tc.revision != "" {
+				req.Header.Set(reqcommon.DisaggregatedRevisionHeaderKey, tc.revision)
+			}
+			resp, err := client.Do(req)
 			require.NoError(t, err)
 			body, err := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
@@ -161,6 +193,66 @@ epp:
 			case <-time.After(10 * time.Second):
 				t.Fatal("runRouter did not return after cancel")
 			}
+		})
+	}
+}
+
+func TestRunRouter_StartupErrors(t *testing.T) {
+	const decodePipeline = "pipeline:\n  kv_connector: kv-none\n  steps:\n    - type: decode\n"
+	customRevision := strings.Replace(rolloutScreener, "        mode: disabled\n", "        mode: disabled\n        revisionHeaderName: x-revision\n", 1)
+	for _, tc := range []struct {
+		name     string
+		server   string
+		pipeline string
+		epp      string
+		plugins  []string
+		want     string
+	}{
+		{
+			name:     "revision_header_dropped_from_forward_list",
+			pipeline: "pipeline:\n  kv_connector: kv-none\n  forward_response_headers: [x-other]\n  steps:\n    - type: decode\n",
+			plugins:  []string{rolloutScreener},
+			want:     reqcommon.DisaggregatedRevisionHeaderKey,
+		},
+		{
+			name:     "custom_revision_header_not_forwarded",
+			pipeline: decodePipeline,
+			plugins:  []string{customRevision},
+			want:     "x-revision",
+		},
+		{
+			name:     "decision_history_with_file_discovery",
+			pipeline: decodePipeline,
+			epp:      "  scheduling_decisions_history: 10\n",
+			want:     "epp.scheduling_decisions_history",
+		},
+		{
+			name:     "metrics_cert_dir_with_file_discovery",
+			server:   "  metrics_cert_dir: /etc/router/metrics\n",
+			pipeline: decodePipeline,
+			want:     "server.metrics_cert_dir",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoints, _ := startWorker(t)
+			cfg, err := loadConfig(writeConfig(t, `
+server:
+  secure_serving: false
+  metrics_port: 0
+`+tc.server+tc.pipeline+`
+epp:
+  pool_name: pool
+  allow_experimental_plugins: true
+`+tc.epp+`  config_text: |
+`+indent(eppConfigText(endpoints, tc.plugins...), 4)+"\n"))
+			require.NoError(t, err)
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = lis.Close() })
+			// Bounds a router that starts serving instead of failing.
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			require.ErrorContains(t, runRouter(ctx, cfg, lis), tc.want)
 		})
 	}
 }

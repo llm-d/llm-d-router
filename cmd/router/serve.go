@@ -45,16 +45,15 @@ type stage []component
 // serve runs srv and the stages until ctx ends or any of them fails, then
 // stops them in this order:
 //
-//  1. onDrain runs and srv starts draining: /readyz answers 503 and every
-//     response closes its connection.
+//  1. onDrain runs and srv.StartDrain is called.
 //  2. After cfg.DrainTimeout, srv shuts down within cfg.ShutdownTimeout. A srv
 //     that never opened its listener skips the drain window.
 //  3. Each stage stops, in the order given, and serve waits for it.
 //
 // srv opens its listener once ready is closed; a nil ready opens it at once.
 // lis, when non-nil, is the bound listener of srv.
-// serve returns the first failure, the next failure, and the errors of the
-// shutdown, joined. Failures beyond those two are logged.
+// serve returns the failure that started the shutdown, at most one later
+// failure, and the errors of the shutdown, joined. Other failures are logged.
 func serve(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis net.Listener, ready <-chan struct{}, onDrain func(), stages ...stage) error {
 	failed := make(chan error, 1)
 	fail := func(err error) {

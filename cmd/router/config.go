@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"reflect"
 	"strings"
@@ -122,7 +123,6 @@ func loadConfig(path string) (*routerConfig, error) {
 	v.SetConfigFile(path)
 	v.SetEnvPrefix("COORDINATOR")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	v.AutomaticEnv()
 	// Unmarshal reads only keys viper knows about, and AutomaticEnv registers
 	// none, so a key with no default needs a binding for its env override.
 	for prefix, t := range map[string]reflect.Type{
@@ -137,6 +137,10 @@ func loadConfig(path string) (*routerConfig, error) {
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
+	if err := config.PrepareSections(v, "server", "backend", "epp"); err != nil {
+		return nil, err
+	}
+	v.AutomaticEnv()
 	if v.InConfig("gateway") {
 		return nil, errors.New("gateway is not supported by cmd/router: the router dials the worker pods itself; configure backend instead")
 	}
@@ -171,6 +175,9 @@ func loadConfig(path string) (*routerConfig, error) {
 	if err := file.Backend.validate(); err != nil {
 		return nil, err
 	}
+	if err := file.Server.validate(coord.Server.MetricsCertDir); err != nil {
+		return nil, err
+	}
 	eng, err := file.EPP.engineConfig(def)
 	if err != nil {
 		return nil, err
@@ -182,11 +189,11 @@ func loadConfig(path string) (*routerConfig, error) {
 		}
 		eng.MaxRequestBodySize = int(coord.Server.MaxRequestBodySize * config.BytesPerMB)
 	} else {
-		// One limit for both layers that fits the shared body budget.
-		size := min(int64(config.DefaultMaxRequestBodySize)*config.BytesPerMB, eng.RequestBodyMemoryLimit/2)
+		// The floor of 1 keeps the engine from reading 0 as unlimited.
+		size := min(int64(config.DefaultMaxRequestBodySize)*config.BytesPerMB, max(eng.RequestBodyMemoryLimit/2, 1))
 		eng.MaxRequestBodySize = int(size)
-		// ponytail: the Coordinator counts whole MiB, so a budget under 2 MiB
-		// leaves it 1 MiB while the engine caps below that.
+		// The Coordinator limit is in whole MiB: it rounds size down, and up
+		// to 1 MiB for a budget under 2 MiB.
 		coord.Server.MaxRequestBodySize = max(1, size/config.BytesPerMB)
 	}
 	if err := eng.Validate(); err != nil {
@@ -210,7 +217,8 @@ func loadConfig(path string) (*routerConfig, error) {
 }
 
 // engineConfig maps e onto def. PoolNamespace falls back to the NAMESPACE
-// environment variable and PodName comes from POD_NAME, as in cmd/epp.
+// environment variable, PodName comes from POD_NAME, and
+// StartupConfigRevision from EPP_STARTUP_CONFIG_REVISION, as in cmd/epp.
 func (e eppConfig) engineConfig(def engine.Config) (engine.Config, error) {
 	cfg := def
 	cfg.ConfigFile = e.ConfigFile
@@ -225,6 +233,7 @@ func (e eppConfig) engineConfig(def engine.Config) (engine.Config, error) {
 	}
 	cfg.PoolName = e.PoolName
 	cfg.PodName = os.Getenv("POD_NAME")
+	cfg.StartupConfigRevision = os.Getenv("EPP_STARTUP_CONFIG_REVISION")
 	if e.EndpointSelector != "" {
 		selector, err := labels.Parse(e.EndpointSelector)
 		if err != nil {
@@ -262,6 +271,23 @@ func (b backendConfig) validate() error {
 	}
 	if b.Timeout < 0 {
 		return fmt.Errorf("backend.timeout must be non-negative, got %s", b.Timeout)
+	}
+	if b.CACertPath != "" && b.Scheme != "https" {
+		return fmt.Errorf(`backend.ca_cert_path requires backend.scheme "https", got %q`, b.Scheme)
+	}
+	return nil
+}
+
+// validate applies the metrics server checks of cmd/epp. certDir is
+// server.metrics_cert_dir.
+func (s routerServerConfig) validate(certDir string) error {
+	if s.MetricsBindAddress != "" {
+		if _, err := netip.ParseAddr(s.MetricsBindAddress); err != nil {
+			return fmt.Errorf("server.metrics_bind_address %q must be an IP address without a port; set the port with server.metrics_port", s.MetricsBindAddress)
+		}
+	}
+	if certDir != "" && !s.MetricsEndpointAuth {
+		return errors.New("server.metrics_cert_dir requires server.metrics_endpoint_auth: TLS without authentication serves the admin handlers to any client")
 	}
 	return nil
 }

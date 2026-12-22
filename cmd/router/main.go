@@ -31,6 +31,7 @@ import (
 	"os/signal"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -56,6 +57,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
@@ -170,8 +172,6 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 		// The EPP spans are children of the Coordinator step span.
 		engine.WithSpanKind(trace.SpanKindInternal),
 	}
-	// With epp.pool_name, the InferenceObjective and InferenceModelRewrite
-	// reconcilers serve that InferencePool.
 	var flagDiscovery engine.KubernetesDiscovery
 	if mode == engine.RunModeK8s && !engine.KubernetesDiscoveryPlugin(loaded.RawConfig) {
 		if flagDiscovery, err = engine.NewKubernetesDiscovery(&cfg.engine); err != nil {
@@ -182,6 +182,13 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 	eng, err := engine.New(servingCtx, cfg.engine, engineOpts...)
 	if err != nil {
 		return fmt.Errorf("build EPP engine: %w", err)
+	}
+	// Passthrough calls carry no trust token, so the engine drops a client
+	// copy of a protected routing header on them.
+	if len(cfg.coordinator.Pipeline.Steps) > 0 {
+		if err := requireForwardedRoutingHeaders(eng.PluginHandle(), cfg.coordinator.Pipeline.ForwardResponseHeaders); err != nil {
+			return err
+		}
 	}
 	gknn := eng.GKNN()
 
@@ -207,7 +214,8 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 	gwClient := gateway.NewWithRoundTripper(rt, baseURL, gateway.WithInProcessTrustToken(trustToken))
 
 	if len(cfg.coordinator.Pipeline.Steps) == 0 {
-		// With no gRPC route, the passthrough forwards the generate methods.
+		// With no steps, server.New registers no gRPC routes, so the generate
+		// RPCs reach the passthrough and need its allowlist.
 		cfg.coordinator.Server.GRPCAllowedMethods = append(cfg.coordinator.Server.GRPCAllowedMethods,
 			vllmpb.Inference_Generate_FullMethodName,
 			vllmpb.Inference_GenerateStream_FullMethodName,
@@ -276,6 +284,8 @@ func newManager(cfg *routerConfig, eng *engine.Engine, flagDiscovery engine.Kube
 	if err != nil {
 		return nil, fmt.Errorf("get Kubernetes rest config: %w", err)
 	}
+	// The InferenceObjective and InferenceModelRewrite reconcilers target the
+	// InferencePool the discovery plugin serves.
 	startCrdReconcilers := flagDiscovery != nil && flagDiscovery.TypedName().Type == k8sdiscovery.InferencePoolPluginType
 	controllerCfg := controller.NewControllerConfig(startCrdReconcilers)
 	controllerCfg.PopulateNonLeaderDatastore = populateNonLeaderDatastore
@@ -370,4 +380,27 @@ func drainPlugins(handle fwkplugin.Handle) {
 			d.StartDrain()
 		}
 	}
+}
+
+// requireForwardedRoutingHeaders fails when the trusted routing header of a
+// screener is missing from forwarded, the pipeline.forward_response_headers.
+// The engine keeps such a header on a trusted pipeline call as the call
+// carries it, and the pipeline drops a client copy of a header only when
+// forwarded lists it.
+func requireForwardedRoutingHeaders(handle fwkplugin.Handle, forwarded []string) error {
+	if handle == nil {
+		return nil
+	}
+	for _, p := range handle.GetAllPlugins() {
+		s, ok := p.(fwkrh.TrustedRoutingHeaderScreener)
+		if !ok {
+			continue
+		}
+		name := s.TrustedRoutingHeaderName()
+		if name == "" || slices.ContainsFunc(forwarded, func(h string) bool { return strings.EqualFold(strings.TrimSpace(h), name) }) {
+			continue
+		}
+		return fmt.Errorf("pipeline.forward_response_headers must list %q, the routing header of plugin %s, or a client can set it", name, p.TypedName())
+	}
+	return nil
 }

@@ -240,6 +240,34 @@ type StepConfig struct {
 	Params map[string]any `mapstructure:"params"`
 }
 
+// PrepareSections stores an empty map for each section that v's config file
+// leaves out or leaves with no children ("gateway:"). Such a section reads as
+// null, which hides its env overrides from Unmarshal. It rejects a section
+// that is a scalar or list, which Unmarshal can miss when an env var sets a
+// key under it. A section names at most one nested level, such as
+// "server.loopback". Call it after ReadInConfig and before AutomaticEnv, so
+// the checks see only the file.
+func PrepareSections(v *viper.Viper, sections ...string) error {
+	for _, section := range sections {
+		if v.InConfig(section) {
+			if _, ok := v.Get(section).(map[string]any); !ok {
+				return fmt.Errorf("reading config: %s must be a mapping", section)
+			}
+			continue
+		}
+		empty := map[string]any{}
+		if parent, child, nested := strings.Cut(section, "."); nested {
+			empty[parent] = map[string]any{child: map[string]any{}}
+		} else {
+			empty[section] = map[string]any{}
+		}
+		if err := v.MergeConfigMap(empty); err != nil {
+			return fmt.Errorf("reading config: %w", err)
+		}
+	}
+	return nil
+}
+
 func Load(path string) (*Config, error) {
 	v := viper.New()
 	v.SetConfigFile(path)
@@ -290,26 +318,8 @@ func Load(path string) (*Config, error) {
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
-	// A section with no children ("gateway:") reads as null, which hides the
-	// section's env overrides from Unmarshal. Store an empty map in its place.
-	// Reject a scalar or list here: Unmarshal can miss it when an env var sets
-	// a key under the section.
-	for _, section := range []string{"server", "server.loopback", "gateway", "pipeline", "pipeline.kv_connector_params"} {
-		if v.InConfig(section) {
-			if _, ok := v.Get(section).(map[string]any); !ok {
-				return nil, fmt.Errorf("reading config: %s must be a mapping", section)
-			}
-			continue
-		}
-		empty := map[string]any{}
-		if parent, child, nested := strings.Cut(section, "."); nested {
-			empty[parent] = map[string]any{child: map[string]any{}}
-		} else {
-			empty[section] = map[string]any{}
-		}
-		if err := v.MergeConfigMap(empty); err != nil {
-			return nil, fmt.Errorf("reading config: %w", err)
-		}
+	if err := PrepareSections(v, "server", "server.loopback", "gateway", "pipeline", "pipeline.kv_connector_params"); err != nil {
+		return nil, err
 	}
 	// Enabled after the section checks, which must see only the file.
 	v.AutomaticEnv()

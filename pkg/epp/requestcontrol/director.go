@@ -1428,9 +1428,8 @@ func (d *Director) SetRequestEvictor(re *eviction.RequestEvictor) {
 	d.requestEvictor = re
 }
 
-// SetSpanKind sets the kind of the request_orchestration span. A host that
-// runs the Director under its own server span sets trace.SpanKindInternal.
-// Must be called before the Director serves traffic.
+// SetSpanKind sets the kind of the request_orchestration span. Must be called
+// before the Director serves traffic.
 func (d *Director) SetSpanKind(kind trace.SpanKind) {
 	d.spanKind = kind
 }
