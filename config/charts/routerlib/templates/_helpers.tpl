@@ -1139,8 +1139,23 @@ enabled role. Empty without a coordinator.
 {{- end -}}
 
 {{/*
+The values of the profile header that the coordinator can send: every role, enabled or not, and the
+profile of each omni-stage step. A route for each one keeps a call out of the client route, which
+would send it back to the coordinator.
+*/}}
+{{- define "llm-d-router.coordinator.callProfiles" -}}
+{{- $profiles := list "encode" "prefill" "decode" -}}
+{{- range $step := (dig "config" "pipeline" "steps" list (.Values.router.coordinator | default dict)) -}}
+  {{- with ($step.params | default dict).profile -}}
+    {{- $profiles = append $profiles . -}}
+  {{- end -}}
+{{- end -}}
+{{- $profiles | uniq | toYaml -}}
+{{- end -}}
+
+{{/*
 The coordinator config: router.coordinator.config with the chart-owned server keys set,
-gateway.address defaulting to this release's proxy gateway listener, and gateway.auth_secret_file
+gateway.address defaulting in the standalone chart to this release's proxy gateway listener, and gateway.auth_secret_file
 defaulting to the router.callerAuth Secret when one is set.
 */}}
 {{- define "llm-d-router.coordinator.config" -}}
@@ -1168,16 +1183,22 @@ Coordinator validations.
 {{- define "llm-d-router.validations.coordinator" -}}
 {{- $coord := .Values.router.coordinator | default dict -}}
 {{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
-  {{- if ne (include "llm-d-router.isStandaloneChart" .) "true" -}}
-    {{- fail ".Values.router.coordinator.enabled is supported only in the llm-d-router-standalone chart" -}}
-  {{- end -}}
+  {{- $standalone := eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
   {{- $cfg := $coord.config | default dict -}}
   {{- $proxy := .Values.router.proxy | default dict -}}
-  {{- if not (and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service")) -}}
+  {{- if and $standalone (not (and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service"))) -}}
     {{- fail ".Values.router.coordinator.enabled requires the Envoy proxy in service mode (router.proxy.enabled=true, proxyType=envoy, mode=service): the coordinator sends its calls through the proxy's gateway listener" -}}
   {{- end -}}
-  {{- if eq (include "llm-d-router.proxy.failOpenFallback.enabled" .) "true" -}}
+  {{- if and $standalone (eq (include "llm-d-router.proxy.failOpenFallback.enabled" .) "true") -}}
     {{- fail ".Values.router.proxy.failOpen must be false when .Values.router.coordinator.enabled: a call that skips EPP reaches a model server without its scheduling profile" -}}
+  {{- end -}}
+  {{- if not $standalone -}}
+    {{- if not (index (index $cfg "gateway" | default dict) "address") -}}
+      {{- fail ".Values.router.coordinator.config.gateway.address is required in the llm-d-router-gateway chart: the address of the Gateway that takes the coordinator's calls" -}}
+    {{- end -}}
+    {{- if and (ne .Values.router.inferencePool.create false) (ne (.Values.router.inferencePool.failureMode | default "FailOpen") "FailClose") -}}
+      {{- fail ".Values.router.inferencePool.failureMode must be FailClose when .Values.router.coordinator.enabled: a call that skips EPP reaches a model server without its scheduling profile" -}}
+    {{- end -}}
   {{- end -}}
   {{- $gatewayPort := include "llm-d-router.coordinator.gatewayPort" . | int -}}
   {{- $port := include "llm-d-router.coordinator.port" . | int -}}
@@ -1193,11 +1214,11 @@ Coordinator validations.
   {{- if eq $port $metricsPort -}}
     {{- fail (printf ".Values.router.coordinator.port and metricsPort must differ, got %d for the two" $port) -}}
   {{- end -}}
-  {{- if or (eq $gatewayPort 8081) (eq $gatewayPort 19001) (eq $gatewayPort 19000) -}}
+  {{- if and $standalone (or (eq $gatewayPort 8081) (eq $gatewayPort 19001) (eq $gatewayPort 19000)) -}}
     {{- fail (printf ".Values.router.coordinator.gatewayPort %d collides with a proxy port (8081, 19000, 19001)" $gatewayPort) -}}
   {{- end -}}
   {{- range $servicePort := (.Values.router.extraServicePorts | default (list)) -}}
-    {{- if or (eq (toString (index $servicePort "name")) "gateway") (eq (int (index $servicePort "port")) $gatewayPort) -}}
+    {{- if and $standalone (or (eq (toString (index $servicePort "name")) "gateway") (eq (int (index $servicePort "port")) $gatewayPort)) -}}
       {{- fail (printf ".Values.router.extraServicePorts must not have a port named \"gateway\" or with the number %d when .Values.router.coordinator.enabled: the chart adds it" $gatewayPort) -}}
     {{- end -}}
   {{- end -}}
@@ -1235,7 +1256,7 @@ Coordinator validations.
   {{- $signs := or (include "llm-d-router.callerAuth.secretName" .) (index $gatewayConfig "auth_secret_env") (index $gatewayConfig "auth_secret_file") -}}
   {{- $mode := include "llm-d-router.epp.callerFieldsMode" . -}}
   {{- if not $mode -}}
-    {{- fail ".Values.router.coordinator.enabled: the EPP drops the body fields that the coordinator writes, such as kv_transfer_params. Set router.callerAuth.secretName (with a custom EPP config, also set requestHandler.trustedCallerAuth in it), or set bodyFieldsSanitizationPolicy to trustCaller when only the coordinator can reach the proxy gateway port" -}}
+    {{- fail ".Values.router.coordinator.enabled: the EPP drops the body fields that the coordinator writes, such as kv_transfer_params. Set router.callerAuth.secretName (with a custom EPP config, also set requestHandler.trustedCallerAuth in it), or set bodyFieldsSanitizationPolicy to trustCaller when only the coordinator can send a call to the EPP" -}}
   {{- end -}}
   {{- if and (eq $mode "auth") (not $signs) -}}
     {{- fail ".Values.router.coordinator.enabled: the EPP verifies a caller signature, but the coordinator does not sign. Set router.callerAuth.secretName, or gateway.auth_secret_env or gateway.auth_secret_file in router.coordinator.config" -}}
