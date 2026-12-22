@@ -100,7 +100,7 @@ func TestServe_ShutdownOrder(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- serve(ctx, srv, cfg, lis, nil, func() { ev.add("drain") },
-			stage{blocking(ev, "manager")}, stage{blocking(ev, "engine")})
+			blocking(ev, "manager"), blocking(ev, "engine"))
 	}()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, http.StatusOK, readyzStatus(url))
@@ -108,14 +108,17 @@ func TestServe_ShutdownOrder(t *testing.T) {
 
 	cancel()
 	// The server keeps answering with /readyz failing during the drain window,
-	// and no stage has stopped.
+	// and no component has stopped.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, http.StatusServiceUnavailable, readyzStatus(url))
 	}, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, []string{"drain"}, ev.get())
 
 	require.NoError(t, <-done)
-	assert.Equal(t, []string{"drain", "manager", "engine"}, ev.get())
+	got := ev.get()
+	require.Len(t, got, 3)
+	assert.Equal(t, "drain", got[0])
+	assert.ElementsMatch(t, []string{"manager", "engine"}, got[1:])
 }
 
 func TestServe_ComponentFailureShutsDown(t *testing.T) {
@@ -129,7 +132,7 @@ func TestServe_ComponentFailureShutsDown(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- serve(t.Context(), srv, cfg, lis, make(chan struct{}), func() { ev.add("drain") },
-			stage{failing}, stage{blocking(ev, "engine")})
+			failing, blocking(ev, "engine"))
 	}()
 	select {
 	case err := <-done:
@@ -155,6 +158,6 @@ func TestServe_FailureDuringDrainIsReturned(t *testing.T) {
 			return nil
 		}
 	}}
-	err := serve(ctx, srv, cfg, lis, nil, func() { close(draining) }, stage{failing})
+	err := serve(ctx, srv, cfg, lis, nil, func() { close(draining) }, failing)
 	require.ErrorIs(t, err, errBoom)
 }

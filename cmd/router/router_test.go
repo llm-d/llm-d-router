@@ -34,10 +34,17 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 )
 
 // workerCall is what the fake worker pod received.
@@ -320,4 +327,99 @@ epp:
 			require.ErrorContains(t, runRouter(ctx, cfg, lis), tc.want)
 		})
 	}
+}
+
+// buildManager runs newManager for a router with Kubernetes discovery and
+// returns the metrics server options it built. A static REST mapper stands in
+// for the API server. server adds keys to the server block.
+func buildManager(t *testing.T, server string) (metricsserver.Options, error) {
+	t.Helper()
+	cfg, err := loadConfig(writeConfig(t, "server:\n  metrics_port: 9090\n"+server+`epp:
+  pool_name: pool
+  pool_namespace: ns
+  endpoint_selector: app=vllm
+  endpoint_target_ports: [8000]
+  config_text: |
+    apiVersion: llm-d.ai/v1
+    kind: EndpointPickerConfig
+    plugins:
+      - type: random-picker
+    schedulingProfiles:
+      - name: default
+        plugins:
+          - pluginRef: random-picker
+`))
+	require.NoError(t, err)
+	loaded, err := engine.LoadRawConfig(t.Context(), &cfg.engine)
+	require.NoError(t, err)
+	disc, err := engine.NewKubernetesDiscovery(&cfg.engine)
+	require.NoError(t, err)
+	eng, err := engine.New(t.Context(), cfg.engine, engine.WithRawConfig(loaded), engine.WithEndpointDiscovery(disc))
+	require.NoError(t, err)
+
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{corev1.SchemeGroupVersion})
+	mapper.Add(corev1.SchemeGroupVersion.WithKind("Pod"), meta.RESTScopeNamespace)
+	var opts metricsserver.Options
+	_, err = newManager(&rest.Config{Host: "http://127.0.0.1"}, cfg, eng, disc, false, func(o *ctrl.Options) {
+		skipNameValidation := true
+		o.Controller.SkipNameValidation = &skipNameValidation
+		o.MapperProvider = func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return mapper, nil }
+		// The manager adds the admin handlers to this map.
+		if o.Metrics.ExtraHandlers == nil {
+			o.Metrics.ExtraHandlers = map[string]http.Handler{}
+		}
+		opts = o.Metrics
+	})
+	return opts, err
+}
+
+// startMetricsServer serves opts on a loopback port and returns its address.
+// The auth filter rejects a request without a token before any API call, so
+// the rest config host is never dialed.
+func startMetricsServer(t *testing.T, opts metricsserver.Options) string {
+	t.Helper()
+	opts.BindAddress = "127.0.0.1:0"
+	srv, err := metricsserver.NewServer(opts, &rest.Config{Host: "https://127.0.0.1:1"}, &http.Client{})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	withAddr, ok := srv.(interface{ GetBindAddr() string })
+	require.True(t, ok)
+	require.Eventually(t, func() bool { return withAddr.GetBindAddr() != "" }, 10*time.Second, 10*time.Millisecond)
+	return withAddr.GetBindAddr()
+}
+
+func TestNewManager_MetricsAuth(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		server string
+		want   int
+	}{
+		{name: "auth_by_default", want: http.StatusUnauthorized},
+		{name: "auth_off", server: "  metrics_endpoint_auth: false\n", want: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, err := buildManager(t, tc.server)
+			require.NoError(t, err)
+			addr := startMetricsServer(t, opts)
+			for _, path := range []string{"/metrics", engine.PluginStateDebugPath} {
+				resp, err := noKeepAlive.Get("http://" + addr + path)
+				require.NoError(t, err)
+				_ = resp.Body.Close()
+				assert.Equal(t, tc.want, resp.StatusCode, path)
+			}
+		})
+	}
+}
+
+// Without the files, controller-runtime would serve a self-signed certificate.
+func TestNewManager_MetricsCertDirWithoutFiles(t *testing.T) {
+	_, err := buildManager(t, "  metrics_cert_dir: "+t.TempDir()+"\n")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, "server.metrics_cert_dir")
 }

@@ -21,11 +21,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -161,7 +163,7 @@ func loadConfig(path string) (*routerConfig, error) {
 		"backend.scheme":                          "http",
 		"backend.timeout":                         60 * time.Second,
 		"backend.max_idle_conns":                  1000,
-		"backend.max_idle_conns_per_host":         16,
+		"backend.max_idle_conns_per_host":         100,
 		"backend.idle_conn_timeout":               90 * time.Second,
 		"backend.insecure_skip_verify":            true,
 		"epp.refresh_metrics_interval":            def.RefreshMetricsInterval,
@@ -175,10 +177,19 @@ func loadConfig(path string) (*routerConfig, error) {
 		v.SetDefault(key, value)
 	}
 	var file routerFile
-	// A misspelled backend or epp key fails here. Coordinator keys are only
-	// as strict as config.Load.
+	// A misspelled backend or epp key fails here. Keys under server and
+	// pipeline are only as strict as config.Load.
 	if err := v.UnmarshalExact(&file); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
+	}
+	// config.Load ignores unknown top-level keys, so a misspelled backend
+	// block would leave the pod transport on its defaults.
+	for _, key := range slices.Sorted(maps.Keys(file.Coordinator)) {
+		switch key {
+		case "log_level", "tracing", "pipeline":
+		default:
+			return nil, fmt.Errorf("unknown config key %q", key)
+		}
 	}
 
 	if err := file.Backend.validate(); err != nil {
@@ -191,14 +202,16 @@ func loadConfig(path string) (*routerConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	size := min(int64(config.DefaultMaxRequestBodySize)*config.BytesPerMB, eng.RequestBodyMemoryLimit/2)
 	if v.IsSet("server.max_request_body_size") {
 		// The engine reads 0 as unlimited, the Coordinator as its default.
 		if coord.Server.MaxRequestBodySize < 1 {
 			return nil, fmt.Errorf("server.max_request_body_size must be positive, got %d", coord.Server.MaxRequestBodySize)
 		}
-		eng.MaxRequestBodySize = int(coord.Server.MaxRequestBodySize * config.BytesPerMB)
+		// A worker call can be larger than the client body, because
+		// replace-media-urls inlines media after the Coordinator checks it.
+		eng.MaxRequestBodySize = int(max(size, coord.Server.MaxRequestBodySize*config.BytesPerMB))
 	} else {
-		size := min(int64(config.DefaultMaxRequestBodySize)*config.BytesPerMB, eng.RequestBodyMemoryLimit/2)
 		// The Coordinator limit is in whole MiB and rounds size down.
 		if size < config.BytesPerMB {
 			return nil, fmt.Errorf("epp.request_body_memory_limit of %d bytes leaves a request body limit under 1 MiB: set it to at least 2Mi", eng.RequestBodyMemoryLimit)

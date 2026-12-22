@@ -63,7 +63,7 @@ func TestLoadConfig_Defaults(t *testing.T) {
 		Scheme:              "http",
 		Timeout:             60 * time.Second,
 		MaxIdleConns:        1000,
-		MaxIdleConnsPerHost: 16,
+		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
 		InsecureSkipVerify:  true,
 	}, cfg.backend)
@@ -172,11 +172,18 @@ func TestLoadConfig_BodyLimits(t *testing.T) {
 			wantServerMiB: 1,
 		},
 		{
-			name:          "explicit_server_limit_applies_to_both_layers",
+			name:          "explicit_server_limit_keeps_engine_default",
 			body:          "server:\n  max_request_body_size: 8\nepp:\n  request_body_memory_limit: 1Gi\n",
 			wantBudget:    1 << 30,
-			wantEngine:    8 * mib,
+			wantEngine:    64 * mib,
 			wantServerMiB: 8,
+		},
+		{
+			name:          "explicit_server_limit_above_engine_default",
+			body:          "server:\n  max_request_body_size: 128\nepp:\n  request_body_memory_limit: 1Gi\n",
+			wantBudget:    1 << 30,
+			wantEngine:    128 * mib,
+			wantServerMiB: 128,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -229,6 +236,11 @@ func TestLoadConfig_Errors(t *testing.T) {
 			name: "unknown_epp_key",
 			body: eppBlock + "  poolname: pool\n",
 			want: "poolname",
+		},
+		{
+			name: "unknown_top_level_key",
+			body: "backends:\n  scheme: https\n" + eppBlock,
+			want: `unknown config key "backends"`,
 		},
 		{
 			name: "unknown_backend_key",

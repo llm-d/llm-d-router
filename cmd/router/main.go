@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,6 +39,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/spf13/pflag"
 	"go.opentelemetry.io/otel/trace"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -255,41 +257,46 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 		"shutdown_timeout", cfg.coordinator.Server.ShutdownTimeout)
 
 	onDrain := func() { drainPlugins(eng.PluginHandle()) }
-	// Stopping the engine also ends servingCtx: data layer pollers,
-	// cross-replica syncing, and flow control.
-	engineStage := stage{{name: "engine", run: func(ctx context.Context) error {
-		defer cancelServing()
-		return eng.Start(ctx)
-	}}}
+	// servingCtx ends when runRouter returns, after every component stopped.
+	engineComponent := component{name: "engine", run: eng.Start}
 	if mode == engine.RunModeNonK8s {
 		if cfg.coordinator.Server.MetricsCertDir != "" {
 			return errors.New("server.metrics_cert_dir is not supported with file discovery: the metrics server serves plain HTTP")
 		}
-		var metricsStage stage
+		components := []component{engineComponent}
 		if cfg.coordinator.Server.MetricsPort > 0 {
 			addr := net.JoinHostPort(cfg.server.MetricsBindAddress, strconv.Itoa(cfg.coordinator.Server.MetricsPort))
 			mux := fileModeMetricsMux(cfg, eng)
-			metricsStage = stage{{name: "metrics", run: func(ctx context.Context) error { return serveMetrics(ctx, addr, mux) }}}
+			components = append(components, component{name: "metrics", run: func(ctx context.Context) error { return serveMetrics(ctx, addr, mux) }})
 		}
 		// Requests must not observe an empty datastore.
-		return serve(ctx, srv, cfg.coordinator.Server, lis, eng.EndpointDiscovery().Ready(), onDrain, engineStage, metricsStage)
+		return serve(ctx, srv, cfg.coordinator.Server, lis, eng.EndpointDiscovery().Ready(), onDrain, components...)
 	}
 
-	mgr, err := newManager(cfg, eng, flagDiscovery, loaded.FeatureGates[controller.HAPopulateNonLeaderDatastoreFeatureGate])
+	restCfg, err := ctrl.GetConfig()
+	if err != nil {
+		return fmt.Errorf("get Kubernetes rest config: %w", err)
+	}
+	mgr, err := newManager(restCfg, cfg, eng, flagDiscovery, loaded.FeatureGates[controller.HAPopulateNonLeaderDatastoreFeatureGate])
 	if err != nil {
 		return err
 	}
-	managerStage := stage{{name: "manager", run: mgr.Start}}
-	return serve(ctx, srv, cfg.coordinator.Server, lis, nil, onDrain, managerStage, engineStage)
+	return serve(ctx, srv, cfg.coordinator.Server, lis, nil, onDrain, component{name: "manager", run: mgr.Start}, engineComponent)
 }
 
 // newManager builds the controller manager and registers the engine and the
 // admin handlers with it. The router runs Active-Active, so leader election is
-// off.
-func newManager(cfg *routerConfig, eng *engine.Engine, flagDiscovery engine.KubernetesDiscovery, populateNonLeaderDatastore bool) (ctrl.Manager, error) {
-	restCfg, err := ctrl.GetConfig()
-	if err != nil {
-		return nil, fmt.Errorf("get Kubernetes rest config: %w", err)
+// off. overrides apply to the manager options last.
+func newManager(restCfg *rest.Config, cfg *routerConfig, eng *engine.Engine, flagDiscovery engine.KubernetesDiscovery,
+	populateNonLeaderDatastore bool, overrides ...func(*ctrl.Options)) (ctrl.Manager, error) {
+	// Without the files, controller-runtime generates a self-signed certificate
+	// for localhost. cmd/epp fails startup instead.
+	if dir := cfg.coordinator.Server.MetricsCertDir; dir != "" {
+		for _, name := range []string{"tls.crt", "tls.key"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+				return nil, fmt.Errorf("server.metrics_cert_dir: %w", err)
+			}
+		}
 	}
 	// The InferenceObjective and InferenceModelRewrite reconcilers target the
 	// InferencePool the discovery plugin serves.
@@ -315,7 +322,8 @@ func newManager(cfg *routerConfig, eng *engine.Engine, flagDiscovery engine.Kube
 		metricsOpts.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
 
-	mgr, err := controller.NewDefaultManager(controllerCfg, eng.GKNN(), restCfg, metricsOpts, false, eng.NotificationCacheOverride())
+	mgr, err := controller.NewDefaultManager(controllerCfg, eng.GKNN(), restCfg, metricsOpts, false,
+		append([]func(*ctrl.Options){eng.NotificationCacheOverride()}, overrides...)...)
 	if err != nil {
 		return nil, fmt.Errorf("create controller manager: %w", err)
 	}
