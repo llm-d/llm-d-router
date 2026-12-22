@@ -164,6 +164,7 @@ type PrefixCacheMatchInfo struct {
 	// the prefix-based PD decider) get an accurate cached-token figure rather
 	// than a tier-attenuated one. Defaults to matchBlocks when not set.
 	cachedBlockCount int
+	cachedTokens     int
 	// unweighted count of contiguous cached prefix blocks confirmed by the
 	// engine. Speculative index entries are excluded, while confirmed blocks
 	// can move between device tiers across the prefix. Defaults to
@@ -177,6 +178,7 @@ type PrefixCacheMatchInfo struct {
 	specBlocks         int32
 	tierMask           uint8
 	hasMM              bool
+	hasCachedTokens    bool
 	cachedBlocksByTier map[string]int
 	// optional multimodal block-match attribution
 	mmVal MMMatchInfo
@@ -247,6 +249,22 @@ func (p *PrefixCacheMatchInfo) MM() *MMMatchInfo {
 // blocks on the endpoint.
 func (p *PrefixCacheMatchInfo) CachedBlockCount() int {
 	return p.cachedBlockCount
+}
+
+// WithCachedTokens sets the producer's token estimate across all prompts.
+func (p *PrefixCacheMatchInfo) WithCachedTokens(tokens int) *PrefixCacheMatchInfo {
+	p.cachedTokens = tokens
+	p.hasCachedTokens = true
+	return p
+}
+
+// CachedTokens returns the producer's estimate, or the unweighted block count
+// in tokens when the producer supplies only block counts.
+func (p *PrefixCacheMatchInfo) CachedTokens() int {
+	if p.hasCachedTokens {
+		return p.cachedTokens
+	}
+	return p.cachedBlockCount * p.blockSizeTokens
 }
 
 // WithConfirmedCachedBlockCount sets the unweighted contiguous count of

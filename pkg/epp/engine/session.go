@@ -49,6 +49,7 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
@@ -99,8 +100,9 @@ var (
 	eppOwnedHeaderList        = sets.List(eppOwnedHeaders)
 	internalRoutingHeaderList = sets.List(request.InternalRoutingHeaders)
 
-	serverSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
-	sessionTracerCache  atomic.Pointer[cachedTracer]
+	serverSpanStartOpts   = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
+	internalSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
+	sessionTracerCache    atomic.Pointer[cachedTracer]
 )
 
 type cachedTracer struct {
@@ -153,6 +155,8 @@ type SessionDeps struct {
 	EmitEndpointScores          bool
 	ToolCallingTelemetryEnabled bool
 	ForwardInputControlHeaders  bool
+	RequestIDResponseHeader     bool
+	TraceparentResponseHeader   bool
 }
 
 // RequestHeadersInput carries the transport-neutral view of incoming request headers.
@@ -167,6 +171,10 @@ type RequestHeadersInput struct {
 	IsWebSocket   bool // takes precedence over HasBody == false
 	IsGRPC        bool // true when the transport detected a gRPC request across all header lines
 	TrustedCaller bool // true when the transport adapter vouches for caller trust
+
+	// OmitRoutingTargets leaves RoutingDecision.Targets nil for adapters
+	// that route using the destination header.
+	OmitRoutingTargets bool
 }
 
 // HeaderAction reports whether the session needs the request body before routing.
@@ -232,8 +240,10 @@ type BodyMode int
 
 const (
 	BodyModeStream BodyMode = iota // process each chunk (SSE, gRPC)
-	BodyModeBuffer                 // the engine needs the full body
-	BodyModeOpaque                 // forward with no copy and no parse
+	// BodyModeBuffer means the session buffers chunks until endOfStream.
+	// The adapter withholds output until io.EOF only when LengthChanges is true.
+	BodyModeBuffer
+	BodyModeOpaque // forward with no copy and no parse
 )
 
 // ResponseHeaderAction describes header mutations and body handling for a response.
@@ -245,7 +255,8 @@ type ResponseHeaderAction struct {
 }
 
 // Session is the transport-neutral state machine for one inference request.
-// Only one goroutine may call methods on a Session at a time.
+// Only one goroutine may call methods on a Session at a time. Create one with
+// Engine.NewSession or NewSession; the zero value is not usable.
 type Session struct {
 	requestcontrol.RequestContext
 
@@ -253,7 +264,8 @@ type Session struct {
 	req  requestcontrol.Request
 	resp requestcontrol.Response
 
-	deps SessionDeps
+	// deps is shared by every Session of an Engine and is never written.
+	deps *SessionDeps
 
 	ctx         context.Context
 	cancelCause context.CancelCauseFunc
@@ -302,6 +314,7 @@ type Session struct {
 
 	// Pack 1-byte fields together to keep Session compact.
 	headersReceived                bool
+	omitRoutingTargets             bool
 	bodyReceived                   bool
 	answered                       bool
 	answeredLocal                  bool
@@ -322,26 +335,32 @@ type Session struct {
 	toolCallingResponseRecorded    bool
 	hasInboundToolSnapshot         bool
 	opaqueResponse                 bool
+	requestIsGRPC                  bool
+	responseStatusFromTrailer      bool
+	responseRewriteState           uint8
 }
 
 // NewSession creates a Session whose Context derives from ctx. When
 // deps.EvictionLookup is non-nil, Context is cancelled on eviction or when
 // Close runs; otherwise Context returns ctx directly to avoid per-stream
 // cancelCtx overhead.
+//
+// NewSession copies deps to the heap. On a request path use
+// Engine.NewSession, which shares the engine's copy.
 func NewSession(ctx context.Context, deps SessionDeps) *Session {
-	sessCtx := ctx
-	var cancelCause context.CancelCauseFunc
-	if deps.EvictionLookup != nil {
-		sessCtx, cancelCause = context.WithCancelCause(ctx)
-	}
+	return newSession(ctx, &deps)
+}
+
+// newSession creates a Session that reads deps in place. The caller must not
+// change deps afterwards.
+func newSession(ctx context.Context, deps *SessionDeps) *Session {
 	s := &Session{
 		RequestContext: requestcontrol.RequestContext{
 			EmitEndpointScores: deps.EmitEndpointScores,
 		},
-		deps:        deps,
-		ctx:         sessCtx,
-		cancelCause: cancelCause,
-		apiSurface:  reqcommon.APISurfaceUnknown,
+		deps:       deps,
+		ctx:        ctx,
+		apiSurface: reqcommon.APISurfaceUnknown,
 	}
 	s.Request = &s.req
 	s.Response = &s.resp
@@ -352,7 +371,20 @@ func NewSession(ctx context.Context, deps SessionDeps) *Session {
 // engine cancels it on eviction while response processing is active, or when
 // Close runs. Otherwise Context returns the parent context passed to NewSession.
 func (s *Session) Context() context.Context {
+	if s.deps.EvictionLookup != nil {
+		s.ensureEvictionContext()
+	}
 	return s.ctx
+}
+
+// An adapter can request Context before admission and keep it through eviction.
+func (s *Session) ensureEvictionContext() {
+	if s.cancelCause == nil {
+		s.ctx, s.cancelCause = context.WithCancelCause(s.ctx)
+		if s.closed {
+			s.cancelCause(nil)
+		}
+	}
 }
 
 // CallContext returns the context enriched by OnRequestHeaders with the request
@@ -581,6 +613,7 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 		s.synthesizedReqPath = in.Path
 	}
 	s.TrustedCaller = in.TrustedCaller
+	s.omitRoutingTargets = in.OmitRoutingTargets
 	s.inboundReqHeaders = in.Headers
 	s.inboundReqDuplicates = in.Duplicates
 	if in.Metadata != nil {
@@ -626,7 +659,11 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 	ctx = tracing.BeginRequestAttribution(ctx, fairnessID)
 
 	spanOpts := serverSpanStartOpts
-	if s.deps.SpanKind != 0 && s.deps.SpanKind != trace.SpanKindServer {
+	switch s.deps.SpanKind {
+	case trace.SpanKindUnspecified, trace.SpanKindServer:
+	case trace.SpanKindInternal:
+		spanOpts = internalSpanStartOpts
+	default:
 		spanOpts = []trace.SpanStartOption{trace.WithSpanKind(s.deps.SpanKind)}
 	}
 	ctx, span := sessionTracer().Start(ctx, "request", spanOpts...)
@@ -635,7 +672,14 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 		if attrs := baggageAttributes(ctx, s.deps.TraceBaggageKeys); len(attrs) > 0 {
 			span.SetAttributes(attrs...)
 		}
-		span.SetAttributes(semconv.LLMDEPPAPISurface(s.apiSurface.String()))
+		// The request ID lands on the root span, not only on the scheduling
+		// children, so searching it in a trace backend reaches the trace. It is
+		// the validated ID, the one a reply and an error body quote; a client
+		// header that fails validation stays on the children alone.
+		span.SetAttributes(
+			semconv.LLMDEPPAPISurface(s.apiSurface.String()),
+			semconv.GenAIRequestID(s.RequestID()),
+		)
 		tracing.AttributeRequest(ctx, span)
 	}
 	if enrichedCtx := tracing.LoggerWithSpanContext(ctx, span); enrichedCtx != ctx {
@@ -665,6 +709,7 @@ func (s *Session) routeRequestHeaders(ctx context.Context, in RequestHeadersInpu
 	isGRPC := in.IsGRPC ||
 		grpcframe.IsContentType(s.Request.Headers[reqcommon.HeaderContentType]) ||
 		(grpcframe.HasTETrailers(s.Request.Headers[grpcframe.HeaderTE]) && grpcframe.HasPackageQualifiedMethodPath(path))
+	s.requestIsGRPC = isGRPC
 	if isGRPC && !s.deps.ParserRegistry.AllowsGRPCMethod(path) {
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
 		return HeaderAction{}, errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
@@ -757,7 +802,7 @@ func (s *Session) tryRespondLocally(ctx context.Context) (*LocalReply, bool, err
 			"responder", responder.TypedName(), "path", reqLine.Path)
 		return &LocalReply{
 			StatusCode: statusCode,
-			Headers:    resp.Headers,
+			Headers:    s.withCorrelationHeaders(resp.Headers),
 			Body:       resp.Body,
 		}, true, nil
 	}
@@ -926,6 +971,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 			LocalReply: &LocalReply{
 				StatusCode: s.AnswerStatus,
 				GRPCCode:   codes.FailedPrecondition,
+				Headers:    s.withCorrelationHeaders(s.AnswerHeaders),
 			},
 		}, nil
 	}
@@ -937,6 +983,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 			// custom Director registered an entry anyway, without binding cancel.
 			s.deps.EvictionLookup.Deregister(s.Request.ID)
 		} else {
+			s.ensureEvictionContext()
 			s.evictionBound = true
 			s.deps.EvictionLookup.BindCancel(s.Request.ID, s.cancelOnEviction)
 		}
@@ -971,13 +1018,17 @@ func sameSlice(a, b []byte) bool {
 }
 
 func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.EndpointMetadata, mutatedBody []byte, skipResponse bool) RoutingDecision {
+	var targets []EndpointTarget
+	if !s.omitRoutingTargets {
+		targets = s.routingTargets(targetPod)
+	}
 	var endpointScores map[string]float64
 	if s.deps.EmitEndpointScores {
 		endpointScores = s.TargetEndpointScores
 	}
 	return RoutingDecision{
 		Kind:                   DecisionRoute,
-		Targets:                s.routingTargets(targetPod),
+		Targets:                targets,
 		EndpointScores:         endpointScores,
 		HeaderMutations:        s.buildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.inboundReqDuplicates),
 		MutatedBody:            mutatedBody,
@@ -1243,6 +1294,12 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	mutations := s.buildResponseHeaderMutations(in.Headers, in.Duplicates, synthesizedStatus)
 	s.responseHeadersReceivedAt = respHeadersReceivedAt
 
+	if s.TargetModelName != "" && s.IncomingModelName != "" && s.TargetModelName != s.IncomingModelName {
+		s.responseRewriteState = s.evalResponseRewriteState(in.Duplicates)
+	} else {
+		s.responseRewriteState = responseRewriteUnset
+	}
+
 	action := ResponseHeaderAction{
 		Mutations: mutations,
 	}
@@ -1254,8 +1311,8 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	default:
 		action.BodyMode = BodyModeBuffer
 	}
-	modelRewrite := s.TargetModelName != "" && s.IncomingModelName != "" && s.TargetModelName != s.IncomingModelName
-	action.LengthChanges = modelRewrite || (s.StreamUsageRequested && isEventStream)
+	action.LengthChanges = action.BodyMode != BodyModeOpaque &&
+		(s.canRewriteResponseModelName() || (s.StreamUsageRequested && isEventStream))
 
 	if in.EndOfStream && s.opaqueResponse {
 		s.responseComplete = true
@@ -1270,7 +1327,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 // buildResponseHeaderMutations computes response header additions and removals
 // relative to the given inbound response header snapshot.
 func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
-	set := make(map[string]string, 2)
+	set := make(map[string]string, 4)
 	set["x-went-into-resp-headers"] = "true"
 	if s.FlowControlAdmitted {
 		set[metadata.FlowQueueDurationHeaderKey] = strconv.FormatInt(s.FlowControlQueueDuration.Milliseconds(), 10)
@@ -1290,6 +1347,11 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 			continue
 		}
 		set[key] = value
+	}
+	// After the upstream headers, so a request ID the model server set in its own
+	// response is replaced by the one the EPP returns.
+	if requestID, traceparent := s.CorrelationHeaders(); requestID != "" || traceparent != "" {
+		setCorrelationHeaders(set, requestID, traceparent)
 	}
 	var remove []string
 	if _, ok := respHeaders[routing.FailedStageHeader]; ok {
@@ -1365,7 +1427,11 @@ func (s *Session) OnResponseTrailers(_ context.Context, trailers map[string]stri
 	if grpcStatus := trailers[grpcframe.HeaderStatus]; grpcStatus != "" {
 		s.ResponseGRPCStatus = grpcStatus
 		if grpcStatus != grpcframe.StatusOK {
+			wasEmpty := s.responseStatusCode == ""
 			s.setGRPCStatusError(grpcStatus)
+			if wasEmpty {
+				s.responseStatusFromTrailer = s.responseStatusCode != ""
+			}
 		}
 	}
 }
@@ -1425,6 +1491,19 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		}
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
+		// SGLang's gRPC stream reports a failure after its headers in a
+		// GenerateStreamItem error item, and its grpc-status can stay OK.
+		// vLLM's gRPC messages reuse the item's field numbers, so only SGLang
+		// streams are scanned. A buffered body is parsed after the trailers, so
+		// the item's status replaces the one a grpc-status trailer set.
+		if s.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() && len(parseBytes) > 0 &&
+			(s.responseStatusCode == "" || (s.responseStatusFromTrailer && !s.evicted)) {
+			if status := sglangwire.StreamErrorStatus(parseBytes); status != 0 {
+				s.ResponseStreamErrorStatus = status
+				s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+				s.responseStatusFromTrailer = false
+			}
+		}
 	}
 
 	if err != nil {
@@ -1561,7 +1640,7 @@ func (s *Session) formatEvictionReply() *LocalReply {
 		return &LocalReply{
 			StatusCode: http.StatusTooManyRequests,
 			GRPCCode:   codes.ResourceExhausted,
-			Headers:    headers,
+			Headers:    s.withCorrelationHeaders(headers),
 			Body:       []byte(evicted.Msg),
 		}
 	}
@@ -1573,7 +1652,7 @@ func (s *Session) formatEvictionReply() *LocalReply {
 	return &LocalReply{
 		StatusCode: formatted.StatusCode,
 		GRPCCode:   formatted.GRPCCode,
-		Headers:    headers,
+		Headers:    s.withCorrelationHeaders(headers),
 		Body:       formatted.Body,
 	}
 }

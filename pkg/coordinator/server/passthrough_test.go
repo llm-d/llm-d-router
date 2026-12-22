@@ -24,16 +24,19 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -244,7 +247,6 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-b")
 	req.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "false")
 	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, "v1=1764878400.deadbeef")
-	req.Header.Set(reqcommon.RenderFingerprintHeaderKey, "spoofed")
 	req.Header.Set("X-Keep", "kept")
 	doPassthrough(t, srv, req)
 
@@ -254,7 +256,6 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.DisaggregatedRevisionHeaderKey,
 		reqcommon.TrustedCallerAuthHeaderKey,
-		reqcommon.RenderFingerprintHeaderKey,
 	} {
 		if got := headers.Values(name); len(got) != 0 {
 			t.Fatalf("client %s reached the gateway: %q", name, got)
@@ -364,8 +365,9 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 	gwURL, err := url.Parse("http://gw:80")
 	require.NoError(t, err)
 	for _, tc := range []struct {
-		path   string
-		openAI bool
+		path      string
+		openAI    bool
+		anthropic bool
 	}{
 		{path: reqcommon.PathChatCompletions, openAI: true},
 		{path: reqcommon.PathCompletions, openAI: true},
@@ -379,7 +381,7 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 		{path: reqcommon.PathAudioGenerate, openAI: true},
 		{path: reqcommon.PathVideos, openAI: true},
 		{path: reqcommon.PathVideosSync, openAI: true},
-		{path: reqcommon.PathMessages},
+		{path: reqcommon.PathMessages, anthropic: true},
 		{path: reqcommon.PathVLLMGenerate},
 		{path: reqcommon.PathSGLangGenerate},
 		{path: "/tokenize"},
@@ -388,43 +390,47 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 		{path: "/unknown"},
 		{path: "/v1/unknown"},
 		{path: "/v1/models-extra"},
-		{path: reqcommon.PathChatCompletions + "/render"},
+		{path: reqcommon.PathChatCompletions + "/render", openAI: true},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			for _, failure := range []struct {
-				name       string
-				err        error
-				wantStatus int
-				wantBody   string
+				name              string
+				err               error
+				wantStatus        int
+				wantBody          string
+				wantAnthropicBody string
 			}{
 				{
-					name:       "connection failure",
-					err:        errors.New("connection refused at private gateway"),
-					wantStatus: http.StatusBadGateway,
-					wantBody:   `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					name:              "connection failure",
+					err:               errors.New("connection refused at private gateway"),
+					wantStatus:        http.StatusBadGateway,
+					wantBody:          `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					wantAnthropicBody: `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`,
 				},
 				{
-					name:       "response header timeout",
-					err:        backendTimeoutErr{},
-					wantStatus: http.StatusBadGateway,
-					wantBody:   `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					name:              "response header timeout",
+					err:               backendTimeoutErr{},
+					wantStatus:        http.StatusBadGateway,
+					wantBody:          `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					wantAnthropicBody: `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`,
 				},
 				{
-					name:       "body too large",
-					err:        &http.MaxBytesError{Limit: config.BytesPerMB},
-					wantStatus: http.StatusRequestEntityTooLarge,
-					wantBody:   `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`,
+					name:              "body too large",
+					err:               &http.MaxBytesError{Limit: config.BytesPerMB},
+					wantStatus:        http.StatusRequestEntityTooLarge,
+					wantBody:          `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`,
+					wantAnthropicBody: `{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}`,
 				},
 			} {
 				t.Run(failure.name, func(t *testing.T) {
-					proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", tc.path, true)
+					proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", http.MethodPost, tc.path, true)
 					rec := httptest.NewRecorder()
 					req := httptest.NewRequest(http.MethodPost, tc.path, nil)
 
 					proxy.ErrorHandler(rec, req, failure.err)
 
 					require.Equal(t, failure.wantStatus, rec.Code)
-					if !tc.openAI {
+					if !tc.openAI && !tc.anthropic {
 						require.Empty(t, rec.Body.String())
 						require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
 						require.Empty(t, rec.Header().Get(reqcommon.HeaderContentTypeOptions))
@@ -432,7 +438,11 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 					}
 					require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
 					require.Equal(t, reqcommon.ContentTypeOptionsNoSniff, rec.Header().Get(reqcommon.HeaderContentTypeOptions))
-					require.JSONEq(t, failure.wantBody, rec.Body.String())
+					wantBody := failure.wantBody
+					if tc.anthropic {
+						wantBody = failure.wantAnthropicBody
+					}
+					require.JSONEq(t, wantBody, rec.Body.String())
 				})
 			}
 		})
@@ -459,7 +469,7 @@ func TestPassthrough_GRPCProxyErrorResponses(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", "/sglang.api.v1.SglangService/HealthCheck", true)
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", true)
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", nil)
 			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
@@ -648,7 +658,7 @@ func TestPassthrough_ForwardsHTTPRequestsWithTETrailers(t *testing.T) {
 func TestPassthrough_HTTPErrorEnvelopeWithTETrailers(t *testing.T) {
 	gwURL, err := url.Parse("http://gw:80")
 	require.NoError(t, err)
-	proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", reqcommon.PathEmbeddings, true)
+	proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", http.MethodPost, reqcommon.PathEmbeddings, true)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, reqcommon.PathEmbeddings, nil)
 	req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
@@ -725,7 +735,7 @@ func TestPassthrough_EmptyUpstream5xxWithoutEnvelopeIsForwarded(t *testing.T) {
 		path string
 	}{
 		{name: "sglang_generate", path: reqcommon.PathSGLangGenerate},
-		{name: "messages_count_tokens", path: "/v1/messages/count_tokens"},
+		{name: "files", path: "/v1/files"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream, _ := newCapturingUpstream(t, http.StatusInternalServerError, "")
@@ -771,6 +781,103 @@ func TestPassthrough_StreamsChunksAsTheyArrive(t *testing.T) {
 	}
 	if got := rec.Body.String(); got != body {
 		t.Fatalf("body: got %q want %q", got, body)
+	}
+}
+
+type passthroughRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f passthroughRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestPassthrough_BufferPoolAvoids32KBAllocPerRequest(t *testing.T) {
+	transport := passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"data":[]}`)),
+			Request:    r,
+		}, nil
+	})
+	gwURL, err := url.Parse("http://gw")
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	get := func() {
+		rec := httptest.NewRecorder()
+		proxy := newPassthroughProxy(logr.Discard(), gwURL, transport, "req-1", http.MethodGet, "/v1/models", false)
+		proxy.ServeHTTP(rec, req)
+		require.Equal(t, `{"data":[]}`, rec.Body.String())
+	}
+	// Warm the pool before measuring.
+	get()
+
+	const requests = 100
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range requests {
+		get()
+	}
+	runtime.ReadMemStats(&after)
+
+	allocBytesPerRequest := (after.TotalAlloc - before.TotalAlloc) / requests
+	require.Less(t, allocBytesPerRequest, uint64(frontendBufferSize),
+		"passthrough must not allocate a 32 KB copy buffer per request")
+}
+
+type syncWaitBody struct {
+	io.ReadCloser
+}
+
+func (b syncWaitBody) Read(p []byte) (int, error) {
+	synctest.Wait()
+	return b.ReadCloser.Read(p)
+}
+
+func TestPassthrough_GRPCFlushBehavior(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		contentLength int64
+		grpcStatus    string
+		wantFlushed   bool
+	}{
+		{
+			name:          "trailers_only_not_flushed",
+			contentLength: 0,
+			grpcStatus:    "14",
+			wantFlushed:   false,
+		},
+		{
+			name:          "streaming_flushed",
+			contentLength: -1,
+			wantFlushed:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				gw := gateway.NewWithRoundTripper(passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					h := make(http.Header)
+					h.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+					if tc.grpcStatus != "" {
+						h.Set(grpcframe.HeaderStatus, tc.grpcStatus)
+					}
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        h,
+						Body:          syncWaitBody{http.NoBody},
+						ContentLength: tc.contentLength,
+						Request:       r,
+					}, nil
+				}), "http://gw")
+				srv, err := New(config.ServerConfig{GRPCAllowedMethods: []string{vllmpb.Inference_Generate_FullMethodName}}, pipeline.New(nil), gw)
+				require.NoError(t, err)
+
+				req := httptest.NewRequest(http.MethodPost, vllmpb.Inference_Generate_FullMethodName, nil)
+				req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				rec := doPassthrough(t, srv, req)
+
+				require.Equal(t, tc.wantFlushed, rec.Flushed)
+			})
+		})
 	}
 }
 
@@ -865,7 +972,7 @@ func TestPassthrough_ClientCancelNotLoggedAsError(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := &logCaptureSink{}
-			proxy := newPassthroughProxy(logr.New(sink), gwURL, http.DefaultTransport, "req-1", reqcommon.PathModels, true)
+			proxy := newPassthroughProxy(logr.New(sink), gwURL, http.DefaultTransport, "req-1", http.MethodPost, reqcommon.PathModels, true)
 
 			ctx, cancel := tt.reqCtx()
 			defer cancel()
@@ -1024,7 +1131,7 @@ func TestPassthrough_DataParallelRank(t *testing.T) {
 			req.Header.Set(reqcommon.HeaderContentType, tc.contentType)
 			req.Header.Set(routing.DataParallelRankHeader, "3")
 			out := req.Clone(t.Context())
-			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", req.URL.Path, tc.markUnsanitizedBody)
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", req.Method, req.URL.Path, tc.markUnsanitizedBody)
 			proxy.Rewrite(&httputil.ProxyRequest{In: req, Out: out})
 			require.Equal(t, tc.want, out.Header.Get(routing.DataParallelRankHeader))
 		})
@@ -1307,6 +1414,93 @@ func BenchmarkCleanPassthroughPath(b *testing.B) {
 			if benchCleanedPath != tc.in {
 				b.Fatalf("got %q want %q", benchCleanedPath, tc.in)
 			}
+		})
+	}
+}
+
+// A path below a known API path answers the coordinator's own errors in that
+// API's envelope, and an empty 5xx from the gateway there becomes a 502. A path
+// that shares only a prefix, without a "/" boundary, keeps the bare status.
+func TestPassthrough_ErrorsBelowAPIPathUseItsEnvelope(t *testing.T) {
+	const (
+		anthropic502 = `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`
+		anthropic413 = `{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}`
+		openAI502    = `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`
+		openAI413    = `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`
+	)
+	transportErr := gateway.NewWithRoundTripper(passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, errors.New("connection refused")
+	}), "http://gateway.invalid")
+	discard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(discard.Close)
+	tooLarge := gateway.NewWithTransport(&http.Transport{}, discard.URL)
+	empty500Server, _ := newCapturingUpstream(t, http.StatusInternalServerError, "")
+	empty500 := gateway.NewWithTransport(&http.Transport{}, empty500Server.URL)
+	empty503Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(empty503Server.Close)
+	empty503 := gateway.NewWithTransport(&http.Transport{}, empty503Server.URL)
+	// A custom transport need not set Response.Request.
+	empty503NoRequest := gateway.NewWithRoundTripper(passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Retry-After": {"30"}}, Body: http.NoBody}, nil
+	}), "http://gateway.invalid")
+	largeBody := strings.Repeat("x", config.BytesPerMB+1)
+
+	for _, tc := range []struct {
+		name           string
+		method         string
+		path           string
+		gw             *gateway.Client
+		body           string
+		wantStatus     int
+		wantBody       string
+		wantRetryAfter string
+	}{
+		{name: "messages_count_tokens_transport_error", method: http.MethodPost, path: "/v1/messages/count_tokens", gw: transportErr, body: `{}`, wantStatus: http.StatusBadGateway, wantBody: anthropic502},
+		{name: "messages_count_tokens_body_too_large", method: http.MethodPost, path: "/v1/messages/count_tokens", gw: tooLarge, body: largeBody, wantStatus: http.StatusRequestEntityTooLarge, wantBody: anthropic413},
+		{name: "messages_count_tokens_empty_upstream_500", method: http.MethodPost, path: "/v1/messages/count_tokens", gw: empty500, body: `{}`, wantStatus: http.StatusBadGateway, wantBody: anthropic502},
+		{name: "messages_batch_transport_error", method: http.MethodPost, path: "/v1/messages/batches/abc", gw: transportErr, body: `{}`, wantStatus: http.StatusBadGateway, wantBody: anthropic502},
+		{name: "messages_subpath_naming_another_api_transport_error", method: http.MethodPost, path: "/v1/messages/custom/v1/responses", gw: transportErr, body: `{}`, wantStatus: http.StatusBadGateway, wantBody: anthropic502},
+		{name: "responses_compact_transport_error", method: http.MethodPost, path: "/v1/responses/compact", gw: transportErr, body: `{}`, wantStatus: http.StatusBadGateway, wantBody: openAI502},
+		{name: "responses_compact_body_too_large", method: http.MethodPost, path: "/v1/responses/compact", gw: tooLarge, body: largeBody, wantStatus: http.StatusRequestEntityTooLarge, wantBody: openAI413},
+		{name: "models_subpath_head_empty_upstream_503", method: http.MethodHead, path: "/v1/models/abc", gw: empty503, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
+		{name: "models_subpath_head_empty_503_without_response_request", method: http.MethodHead, path: "/v1/models/abc", gw: empty503NoRequest, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
+		{name: "models_subpath_get_empty_503_without_response_request", method: http.MethodGet, path: "/v1/models/abc", gw: empty503NoRequest, wantStatus: http.StatusBadGateway, wantBody: openAI502},
+		{name: "messages_prefix_without_boundary_transport_error", method: http.MethodPost, path: "/v1/messagesX", gw: transportErr, body: `{}`, wantStatus: http.StatusBadGateway},
+		{name: "messages_prefix_without_boundary_empty_upstream_500", method: http.MethodPost, path: "/v1/messagesX", gw: empty500, body: `{}`, wantStatus: http.StatusInternalServerError},
+		{name: "models_prefix_without_boundary_body_too_large", method: http.MethodPost, path: "/v1/models-extra", gw: tooLarge, body: largeBody, wantStatus: http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The prefix-only and nested paths are not built-in client routes;
+			// allow them so the request reaches the proxy instead of the 403.
+			cfg := config.ServerConfig{MaxRequestBodySize: 1, HTTPAllowedPaths: []string{"/v1/messagesX", "/v1/models-extra", "/v1/messages/custom/v1/responses"}}
+			srv, err := New(cfg, pipeline.New([]pipeline.Step{stubStep{name: "stub"}}), tc.gw)
+			require.NoError(t, err)
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, tc.wantRetryAfter, rec.Header().Get("Retry-After"))
+			if tc.wantBody == "" {
+				require.Empty(t, rec.Body.String())
+				require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
+				return
+			}
+			require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
+			require.JSONEq(t, tc.wantBody, rec.Body.String())
 		})
 	}
 }

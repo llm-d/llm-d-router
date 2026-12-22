@@ -2013,6 +2013,7 @@ func TestOpenAIParser_ParseRequestCompletionsPromptEmbeds(t *testing.T) {
 		{name: "null prompt with prompt_embeds", body: `{"model":"m","prompt":null,"prompt_embeds":"AAAA"}`},
 		{name: "empty prompt with prompt_embeds", body: `{"model":"m","prompt":"","prompt_embeds":"AAAA"}`},
 		{name: "prompt_embeds without prompt", body: `{"model":"m","prompt_embeds":["AAAA","BBBB"]}`},
+		{name: "empty_embeddings_without_prompt", body: `{"model":"m","prompt_embeds":[]}`, wantErr: true},
 		{name: "null prompt without prompt_embeds", body: `{"model":"m","prompt":null}`, wantErr: true},
 		{name: "null prompt_embeds", body: `{"model":"m","prompt_embeds":null}`, wantErr: true},
 	} {
@@ -2098,6 +2099,108 @@ func TestOpenAIParser_ParseRequestCompletionsExactCasePrompt(t *testing.T) {
 	}
 }
 
+// vLLM decodes request bodies with pydantic, which matches field names with
+// exact case and ignores a case-variant key such as "Messages" or "Content".
+// The router must score and hash the same exact-case value vLLM serves,
+// regardless of where the case-variant key sits in the body.
+func TestParseRequestReadsExactCaseKeysAsVLLMDoes(t *testing.T) {
+	parser := NewOpenAIParser()
+	headers := map[string]string{":path": reqcommon.PathChatCompletions}
+
+	for _, tt := range []struct {
+		name          string
+		body          string
+		wantText      string
+		wantCacheSalt string
+	}{
+		{
+			name:     "exact_case_keys_only",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "messages_ignores_Messages_after",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi"}],"Messages":[{"role":"user","content":"INJECTED"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "messages_ignores_Messages_before",
+			body:     `{"model":"m","Messages":[{"role":"user","content":"INJECTED"}],"messages":[{"role":"user","content":"hi"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "messages_ignores_wrong_typed_Messages_after",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi"}],"Messages":123}`,
+			wantText: "hi",
+		},
+		{
+			name:     "content_ignores_Content_after",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi","Content":"INJECTED"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "content_ignores_Content_before",
+			body:     `{"model":"m","messages":[{"role":"user","Content":"INJECTED","content":"hi"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:          "cache_salt_ignores_Cache_Salt_after",
+			body:          `{"model":"m","cache_salt":"tenant-a","Cache_Salt":"tenant-b","messages":[{"role":"user","content":"hi"}]}`,
+			wantText:      "hi",
+			wantCacheSalt: "tenant-a",
+		},
+		{
+			name:          "cache_salt_ignores_Cache_Salt_before",
+			body:          `{"model":"m","Cache_Salt":"tenant-b","cache_salt":"tenant-a","messages":[{"role":"user","content":"hi"}]}`,
+			wantText:      "hi",
+			wantCacheSalt: "tenant-a",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), headers)
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if got.Body.ChatCompletions == nil || len(got.Body.ChatCompletions.Messages) != 1 {
+				t.Fatalf("ChatCompletions = %+v, want one message", got.Body.ChatCompletions)
+			}
+			if text := got.Body.ChatCompletions.Messages[0].Content.Raw; text != tt.wantText {
+				t.Fatalf("Messages[0].Content.Raw = %q, want %q", text, tt.wantText)
+			}
+			if salt := got.Body.ChatCompletions.CacheSalt; salt != tt.wantCacheSalt {
+				t.Fatalf("CacheSalt = %q, want %q", salt, tt.wantCacheSalt)
+			}
+		})
+	}
+}
+
+func TestParseRequestReadsExactCaseCompletionsCacheSaltAsVLLMDoes(t *testing.T) {
+	parser := NewOpenAIParser()
+	headers := map[string]string{":path": reqcommon.PathCompletions}
+
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "exact_case_cache_salt_only", body: `{"model":"m","prompt":"hi","cache_salt":"tenant-a"}`},
+		{name: "cache_salt_ignores_Cache_Salt_after", body: `{"model":"m","prompt":"hi","cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`},
+		{name: "cache_salt_ignores_Cache_Salt_before", body: `{"model":"m","prompt":"hi","Cache_Salt":"tenant-b","cache_salt":"tenant-a"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), headers)
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if got.Body.Completions == nil {
+				t.Fatal("ParseRequest() Completions = nil")
+			}
+			if salt := got.Body.Completions.CacheSalt; salt != "tenant-a" {
+				t.Fatalf("CacheSalt = %q, want %q", salt, "tenant-a")
+			}
+		})
+	}
+}
+
 func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -2137,6 +2240,7 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 			wantErr: "invalid completions request: cache_salt: cannot unmarshal number into string",
 		},
 		{name: "missing messages", body: `{"tools":[]}`, wantErr: "invalid chat completions request: must have valid messages field"},
+		{name: "only_case_variant_Messages", body: `{"Messages":[{"role":"user","content":"hi"}]}`, wantErr: "invalid chat completions request: must have valid messages field"},
 		{name: "malformed JSON", body: `{"tools":[`, wantErr: "unexpected end of JSON input"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

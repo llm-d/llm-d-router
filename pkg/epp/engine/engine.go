@@ -88,7 +88,7 @@ type Engine struct {
 	readinessCheckers                []fwkplugin.ReadinessChecker
 	protocolSupporters               []AppProtocolSupporter
 	endpointsReady                   func() bool
-	sessionDeps                      SessionDeps
+	sessionDeps                      SessionDeps // set once: every Session reads it in place, so never write it later
 	maxRequestBodySize               int
 	requestBodyMemoryLimit           int64
 	requestBodyBudget                *RequestBodyBudget
@@ -147,6 +147,8 @@ func NewWithDependencies(deps Dependencies) *Engine {
 			EmitEndpointScores:          deps.Config.EmitEndpointScores,
 			ToolCallingTelemetryEnabled: deps.Config.EnableToolCallingTelemetry,
 			ForwardInputControlHeaders:  deps.ForwardInputControlHeaders,
+			RequestIDResponseHeader:     deps.Config.EnableRequestIDResponseHeader,
+			TraceparentResponseHeader:   deps.Config.EnableTraceparentResponseHeader,
 		},
 		maxRequestBodySize:               deps.Config.MaxRequestBodySize,
 		requestBodyMemoryLimit:           deps.Config.RequestBodyMemoryLimit,
@@ -397,7 +399,7 @@ func (e *Engine) AdminHandlers() map[string]http.Handler {
 
 // NewSession opens a transport-neutral Session bound to ctx.
 func (e *Engine) NewSession(ctx context.Context) *Session {
-	return NewSession(ctx, e.sessionDeps)
+	return newSession(ctx, &e.sessionDeps)
 }
 
 // MaxRequestBodySize returns the configured per-request body limit in bytes (0 means unlimited).

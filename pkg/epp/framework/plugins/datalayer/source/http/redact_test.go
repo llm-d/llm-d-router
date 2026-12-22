@@ -65,7 +65,7 @@ func TestRecordFilterFallbackLogsNewTransitionOnly(t *testing.T) {
 			ctx := log.IntoContext(t.Context(), funcr.New(func(_, _ string) { logs++ }, funcr.Options{Verbosity: tc.verbosity}))
 			s := &HTTPDataSource[any]{}
 			for _, now := range tc.records {
-				s.recordFilterFallback(ctx, key, now)
+				s.recordFilterFallback(ctx, key, now, "test")
 			}
 			assert.Equal(t, tc.wantLogs, logs)
 		})

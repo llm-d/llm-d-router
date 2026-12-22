@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -60,6 +61,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
@@ -1402,17 +1404,112 @@ func TestSessionUsageFinalEventWins(t *testing.T) {
 	assert.Equal(t, 8, sess.Usage.TotalTokens)
 }
 
-func TestSessionLifecycleAccessors(t *testing.T) {
+// The session records when the request arrived, when the first response bytes
+// arrived and when the response completed.
+func TestSessionRecordsLifecycleTimestamps(t *testing.T) {
 	t.Parallel()
-	first := time.Unix(100, 0)
-	complete := time.Unix(105, 0)
-	sess := NewSession(t.Context(), SessionDeps{})
-	sess.FirstTokenTimestamp = first
-	sess.ResponseCompleteTimestamp = complete
-	sess.ModelServerStreaming = true
-	assert.Equal(t, first, sess.FirstTokenTimestamp)
-	assert.Equal(t, complete, sess.ResponseCompleteTimestamp)
-	assert.True(t, sess.ModelServerStreaming)
+	for _, tt := range []struct {
+		name        string
+		parser      fwkrh.Parser
+		stream      bool
+		contentType string
+		// chunks is the response body. With no chunks the response ends at its
+		// headers.
+		chunks []string
+		// wantFirstChunk is the index of the chunk whose arrival is the first
+		// token time, or -1 when no first token time is recorded.
+		wantFirstChunk int
+	}{
+		{
+			name:           "streamed_response",
+			parser:         openai.NewOpenAIParser(),
+			stream:         true,
+			contentType:    reqcommon.MediaTypeEventStream,
+			chunks:         []string{"", "data: {}\n\n", "data: {}\n\n", "data: [DONE]\n\n"},
+			wantFirstChunk: 1,
+		},
+		{
+			// A buffered response is handled as a whole when its last chunk
+			// arrives, so its first token time is its completion time.
+			name:           "buffered_response",
+			parser:         openai.NewOpenAIParser(),
+			contentType:    "application/json",
+			chunks:         []string{`{"choices":`, `[]`, `}`},
+			wantFirstChunk: 2,
+		},
+		{
+			name:           "opaque_response",
+			parser:         passthrough.NewPassthroughParser(),
+			contentType:    "application/octet-stream",
+			chunks:         []string{"", "raw", "bytes"},
+			wantFirstChunk: 1,
+		},
+		{
+			name:           "opaque_response_ending_at_headers",
+			parser:         passthrough.NewPassthroughParser(),
+			contentType:    "application/octet-stream",
+			wantFirstChunk: -1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := logutil.NewTestLoggerIntoContext(t.Context())
+				sess := NewSession(ctx, SessionDeps{
+					ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{tt.parser}, logr.Discard()),
+					Director:       &noopDirector{},
+				})
+				defer sess.Close(ctx)
+
+				requestReceived := time.Now()
+				_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+					Method:  http.MethodPost,
+					Path:    reqcommon.PathCompletions,
+					Headers: map[string]string{reqcommon.HeaderContentType: "application/json"},
+					HasBody: true,
+				})
+				require.NoError(t, err)
+				time.Sleep(time.Second)
+				_, err = sess.OnRequestBody(ctx, fmt.Appendf(nil, `{"model":"m","prompt":"hi","stream":%t}`, tt.stream), nil)
+				require.NoError(t, err)
+				time.Sleep(time.Second)
+				wantComplete := time.Now()
+				sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+					StatusCode:  http.StatusOK,
+					Headers:     map[string]string{reqcommon.HeaderContentType: tt.contentType},
+					EndOfStream: len(tt.chunks) == 0,
+				})
+				assert.Equal(t, tt.stream, sess.ModelServerStreaming)
+
+				var wantFirst time.Time
+				for i, chunk := range tt.chunks {
+					time.Sleep(time.Second)
+					if i == tt.wantFirstChunk {
+						wantFirst = time.Now()
+					}
+					last := i == len(tt.chunks)-1
+					if last {
+						wantComplete = time.Now()
+					}
+					sess.OnResponseBodyChunk(ctx, []byte(chunk), last)
+					if i < tt.wantFirstChunk {
+						assert.True(t, sess.FirstTokenTimestamp.IsZero(), "first token time after chunk %d", i)
+					}
+					if !last {
+						assert.True(t, sess.ResponseCompleteTimestamp.IsZero(), "completion time after chunk %d", i)
+					}
+				}
+
+				assert.WithinDuration(t, requestReceived, sess.RequestReceivedTimestamp, 0)
+				if tt.wantFirstChunk < 0 {
+					assert.True(t, sess.FirstTokenTimestamp.IsZero())
+				} else {
+					assert.WithinDuration(t, wantFirst, sess.FirstTokenTimestamp, 0)
+				}
+				assert.WithinDuration(t, wantComplete, sess.ResponseCompleteTimestamp, 0)
+			})
+		})
+	}
 }
 
 func TestSessionHandleResponseBody_VllmInferenceSplitFrames(t *testing.T) {
@@ -1704,6 +1801,71 @@ func TestSessionOnResponseBodyChunk_ModesAndTrailers(t *testing.T) {
 	})
 }
 
+// Both transports pass the trailers before the final body call, so a buffered
+// body is scanned for an SGLang error item after a non-OK grpc-status set the
+// response status.
+func TestSessionSGLangGRPCErrorItemWithTrailers(t *testing.T) {
+	t.Parallel()
+	frame := func(item *sglangapiv1.GenerateStreamItem) []byte {
+		framed, err := grpcframe.MarshalProto(item)
+		require.NoError(t, err)
+		return framed
+	}
+	output := frame(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{
+		Text: "hi",
+		MetaInfo: &sglangapiv1.GenerateMetaInfo{PromptTokens: 3, CompletionTokens: 1,
+			FinishReason: &sglangapiv1.FinishReason{Kind: &sglangapiv1.FinishReason_Length{Length: &sglangapiv1.FinishLength{Length: proto.Uint64(1)}}}},
+	}}})
+	clientError := frame(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{
+		Error: &sglangapiv1.ErrorBody{Code: 400, Message: "bad request"},
+	}}})
+
+	tests := []struct {
+		name       string
+		status     string
+		streaming  bool
+		body       []byte
+		grpcStatus string
+		evict      bool
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "buffered_error_item", status: "200", body: clientError, grpcStatus: "13", wantStatus: 400, wantCode: errcommon.ModelServerClientError},
+		{name: "streamed_error_item", status: "200", streaming: true, body: clientError, grpcStatus: "13", wantStatus: 400, wantCode: errcommon.ModelServerClientError},
+		{name: "buffered_without_error_item", status: "200", body: output, grpcStatus: "13", wantCode: errcommon.ModelServerError},
+		{name: "buffered_ok_trailers", status: "200", body: output, grpcStatus: grpcframe.StatusOK},
+		{name: "error_header_status_kept", status: "503", body: clientError, grpcStatus: "13", wantCode: errcommon.ModelServerError},
+		{name: "evicted_after_trailers", status: "200", body: clientError, grpcStatus: "13", evict: true, wantCode: errcommon.ModelServerError},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{
+				Director:       &noopDirector{},
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
+			})
+			sess.Request.Headers = map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}
+			sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+			sess.ModelServerStreaming = tc.streaming
+			sess.OnResponseHeaders(ctx, ResponseHeadersInput{Headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: tc.status,
+				reqcommon.HeaderContentType:  grpcframe.MediaType,
+			}})
+
+			sess.OnResponseBodyChunk(ctx, tc.body, false)
+			sess.OnResponseTrailers(ctx, map[string]string{grpcframe.HeaderStatus: tc.grpcStatus})
+			if tc.evict {
+				sess.evicted = true
+			}
+			sess.OnResponseBodyChunk(ctx, nil, true)
+
+			assert.Equal(t, tc.wantStatus, sess.ResponseStreamErrorStatus)
+			assert.Equal(t, tc.wantCode, sess.responseStatusCode)
+		})
+	}
+}
+
 func TestSession_ForwardedToolCallingObservation(t *testing.T) {
 	prev := otel.GetTracerProvider()
 	recorder := tracetest.NewSpanRecorder()
@@ -1951,7 +2113,7 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 	received := time.Now().Add(-time.Second)
 
 	runStream := func(priority int) {
-		sess := NewSession(ctx, deps)
+		sess := newSession(ctx, &deps)
 		sess.IncomingModelName = "meta-llama/Llama-3.1-8B-Instruct"
 		sess.TargetModelName = "meta-llama/Llama-3.1-8B-Instruct"
 		sess.Priority = priority

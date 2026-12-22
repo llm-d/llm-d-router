@@ -17,7 +17,8 @@ The plugin does not support request-level coordination: `GetOrSet` returns
 
 Enable this Alpha plugin with `--allow-experimental-plugins=true`. The plugin
 needs peer discovery to find its peers, and EPP fails at startup when
-`dataLayer.discovery.peers` is not configured.
+`dataLayer.discovery.peers` is not configured or a cluster-free discovery
+plugin, such as `file-discovery`, selects endpoints.
 
 ```yaml
 plugins:
@@ -52,6 +53,17 @@ Parameters:
   `stateTTL` and its local `CrossReplicaSpec.StateTTL`. This is the key's TTL.
 - `refreshInterval`: Longest time between two sends of an unchanged value.
   Defaults to `100ms` and must be shorter than `stateTTL`.
+- `acceptAnyAddress`: Accept connections from addresses outside the peer set.
+  Defaults to `false`. Set it on every replica when the listener sees another
+  address than the peer's pod IP: behind a sidecar proxy that replaces the
+  source address, such as Istio in REDIRECT mode (`127.0.0.6`), or when the
+  network masquerades pod traffic. Istio TPROXY mode keeps the pod IP and
+  does not need it.
+- `protocolVersion`: Outbound peer sync protocol (`v1` or `v2`). Defaults to
+  `v1`. The listener accepts both `v1` and `v2`. With `v2`, a replica tries the
+  bidirectional protobuf `v2` stream first and falls back to `v1` only when the
+  peer reports `v2` is unsupported. Transport errors retry `v2` without
+  downgrading.
 
 ### Publisher timing
 
@@ -108,27 +120,42 @@ drops messages from other peers. A silent peer releases its slot after
 ## Connections
 
 Each EPP serves one gRPC listener on `port` and keeps one client connection
-and one stream per discovered peer, on which it sends its messages; the peer
-never replies. A peer that stops reading its stream blocks only the link to
-that peer. The link queues at most 256 messages or 8 MiB and drops new ones
-beyond that; each value is resent within `refreshInterval` of the link
+and one stream per discovered peer. On `v1`, the peer never replies. On `v2`,
+the peer replies with `HelloAck` to negotiate capabilities and frame size. A
+peer that stops reading its stream blocks only the link to that peer. The link
+queues at most 256 messages or 8 MiB on `v1` (8.5 MiB on `v2`) and drops new
+ones beyond that; each value is resent within `refreshInterval` of the link
 draining.
 
-A message is at most 1 MiB. `SetBatch` splits the values it sends across
-messages that fit; a value whose encoding does not fit in one message is not
-sent, and its endpoint reports an error. A received message over 1 MiB ends its
-stream, and a received message that does not decode is skipped while its stream
-stays open. Each incoming connection is set up on its own with a 5 s limit, so
+A `v1` message is at most 1 MiB, and a `v2` message is at most 1 MiB plus
+64 KiB for protobuf framing headroom. `SetBatch` splits the values it sends
+across messages that fit; a value whose encoding does not fit in one message is
+not sent, and its endpoint reports an error. A received message over its
+protocol limit ends its stream, and a received message that does not decode is
+skipped while its stream stays open. Each incoming connection is set up on its own with a 5 s limit, so
 a client that connects and sends nothing holds only its own connection. An EPP
 accepts at most 64 connections with one stream each, so it receives at most 64
 messages at once.
+
+The listener accepts a connection only when its source IP is the address of a
+peer in the peer set, unless `acceptAnyAddress` is set. Other connections are
+closed before they count toward the 64. After the first peer-set read, at most
+one refusal every 30 s is logged. Kubernetes peer discovery lists only Ready
+pods unless `includeNotReady` is set, so a replica is refused until it is
+discovered; its redial backoff of at most 1 s then connects it. A warm standby
+that is not Ready therefore needs `includeNotReady` to connect. A connection
+already accepted stays open, and its values are applied, when its peer leaves
+the peer set; a new connection from that replica is refused.
 
 The peer set comes from peer discovery and is read every 50 ms:
 
 - A new peer gets a link, and each time a link's stream opens every value is
   resent to all peers on the next publish.
 - A peer that leaves the peer set loses its link. A replica can still send
-  updates while it drains after SIGTERM. Each value expires independently.
+  updates while it drains after SIGTERM, on connections already accepted. It
+  cannot open a new connection, so a replica that starts during the drain, or
+  loses its connection to the draining replica, does not count its values. Each
+  value expires independently.
 - A lost connection is redialed with backoff of at most 1 s, so a restarted
   peer on the same address gets every value within about a second.
 - A connection on which the peer acknowledges nothing for 15 s, 10 s of
@@ -163,12 +190,19 @@ The plugin needs no server. Every EPP replica must be able to reach every other
 replica's `port` over TCP, and the replicas must be in the peer set of the
 discovery plugin. Connections use unencrypted TCP with no authentication, so
 `port` should be reachable only from EPP pods, for example through a
-NetworkPolicy. The connection, stream and replica caps do not protect against a
-pod that can reach `port`: it can hold every connection, take the place of peer
-replicas, and send values for this EPP's endpoints. Network isolation is the
-only control.
+NetworkPolicy. The source address check stops a pod outside the peer set from
+opening a connection. A replica inside the peer set, a former peer on a
+connection it opened while in the set, or a pod that can send from a peer's
+address can still hold every connection, take the place of peer replicas, and
+send values for this EPP's endpoints. With `acceptAnyAddress` set, any pod that
+can reach `port` can, and network isolation is the only control. Unless
+`acceptAnyAddress` is set, the listener refuses every source that is not a
+peer's IP, so do not point probes or debugging clients at `port`.
 
-The plugin binds `port` when it is created, so a port in use fails EPP startup.
+The plugin binds `port` when the EPP starts, even when only
+`flowControl.crossReplica` names it or no data-layer plugin contributes state.
+`--validate-config` checks the port number without binding it, so a port in
+use passes validation and fails EPP startup.
 Peers that are not reachable yet do not prevent startup: their links connect
 when the peer listens. Before the first message from a peer an EPP counts local
 state only for it.

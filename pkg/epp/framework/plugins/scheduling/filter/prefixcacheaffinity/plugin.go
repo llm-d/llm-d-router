@@ -98,7 +98,7 @@ type Config struct {
 	// MaxTTFTPenaltyMs is the max TTFT penalty (ms) before breaking stickiness.
 	// If the best sticky endpoint's TTFT exceeds the best non-sticky endpoint's
 	// TTFT by more than this value, all endpoints are kept. Set to 0 to always
-	// stick. Default: 18000.
+	// stick. Default: 5000.
 	MaxTTFTPenaltyMs float64 `json:"maxTTFTPenaltyMs,omitempty"`
 
 	// TTFTSource selects where the load gate reads per-endpoint TTFT from.
@@ -148,7 +148,7 @@ type Config struct {
 var DefaultConfig = Config{
 	AffinityThreshold:      0.80,
 	ExplorationProbability: 0,
-	MaxTTFTPenaltyMs:       18000,
+	MaxTTFTPenaltyMs:       5000,
 	TTFTSource:             TTFTSourcePrefillThroughput,
 
 	// Calibrated for Qwen 32B on 2x H100 80GB (TP=2), vLLM 0.19; see README.
@@ -445,11 +445,15 @@ func (p *pairedPlugin) PreRequest(_ context.Context, request *fwksched.Inference
 	return nil
 }
 
+// prefixCacheScore is the share of the prompt's blocks cached on ep, without
+// tier weights. MatchBlocks is a weighted sum rounded down, which would keep a
+// prompt cached entirely in a lower tier below the threshold; the weights rank
+// endpoints in the scorers that run after the filter.
 func (p *Plugin) prefixCacheScore(ep fwksched.Endpoint) float64 {
 	if raw, ok := ep.Get(p.prefixMatchDataKey); ok {
 		info := raw.(*attrprefix.PrefixCacheMatchInfo)
 		if info.TotalBlocks() > 0 {
-			score := float64(info.MatchBlocks()) / float64(info.TotalBlocks())
+			score := float64(info.CachedBlockCount()) / float64(info.TotalBlocks())
 			if !math.IsNaN(score) {
 				return score
 			}

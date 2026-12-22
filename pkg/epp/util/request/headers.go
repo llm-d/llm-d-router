@@ -29,6 +29,11 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
+// VllmPriorityHeader is vLLM's per-request priority header. vLLM reads it ahead
+// of the body "priority" field, so EPP removes a client copy whenever
+// requestHandler.propagatePriority is on.
+const VllmPriorityHeader = "x-vllm-priority"
+
 var (
 	// InputControlHeaders are sent by the Gateway/User to control EPP behavior.
 	// We must extract these, then strip them so they don't leak to the backend.
@@ -100,7 +105,7 @@ var (
 	// generateHeaders sets them from the propagator, and EPP removes a client
 	// copy that the propagator does not re-inject.
 	TracePropagationHeaders = sets.New(
-		"traceparent",
+		reqcommon.TraceparentHeaderKey,
 		"tracestate",
 		"baggage",
 	)

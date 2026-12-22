@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -151,6 +152,10 @@ func TestSessionEviction_BindBeforeAndAfterEvict(t *testing.T) {
 				ParserRegistry: newTestParserRegistry(),
 				EvictionLookup: registry,
 			})
+			var earlyContext context.Context
+			if tc.bindFirst {
+				earlyContext = sess.Context()
+			}
 
 			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
 				Method:  http.MethodPost,
@@ -169,6 +174,7 @@ func TestSessionEviction_BindBeforeAndAfterEvict(t *testing.T) {
 			if tc.bindFirst {
 				assert.Nil(t, sess.EvictionReply())
 				require.NoError(t, evictor.Evict(ctx, item))
+				require.ErrorIs(t, context.Cause(earlyContext), errEvicted)
 			}
 
 			select {
@@ -322,6 +328,7 @@ func TestSessionEvictionReply_NilWhenNotEvictedOrComplete(t *testing.T) {
 		// EvictionReply.
 		sess.TargetPod = &fwkdl.EndpointMetadata{}
 		sess.responseProcessingSkipped = true
+		sess.ensureEvictionContext()
 		sess.cancelOnEviction()
 
 		assert.Nil(t, sess.EvictionReply())
@@ -442,7 +449,7 @@ func TestSessionTerminationCause(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			s := &Session{evicted: tt.evicted, answered: tt.answered, responseProcessingSkipped: tt.skipped}
+			s := &Session{deps: &SessionDeps{}, evicted: tt.evicted, answered: tt.answered, responseProcessingSkipped: tt.skipped}
 			assert.Equal(t, tt.want, s.terminationCause(tt.ctxErr))
 		})
 	}
@@ -466,7 +473,7 @@ func TestSessionSetGRPCStatusError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			s := &Session{responseStatusCode: tt.presetCode}
+			s := &Session{deps: &SessionDeps{}, responseStatusCode: tt.presetCode}
 			s.setGRPCStatusError(tt.grpcStatus)
 			assert.Equal(t, tt.wantCode, s.responseStatusCode)
 			assert.Equal(t, tt.wantCause, s.TerminationCause)
@@ -477,6 +484,7 @@ func TestSessionSetGRPCStatusError(t *testing.T) {
 func TestSessionRequestOutcome_Evicted(t *testing.T) {
 	t.Parallel()
 	s := &Session{
+		deps:                 &SessionDeps{},
 		bodyReceived:         true,
 		evicted:              true,
 		requestDroppedReason: errcommon.RequestDroppedReasonEvictedPriority,
@@ -552,6 +560,23 @@ func TestSession_WithoutEvictionReusesParentContext(t *testing.T) {
 	sess.Close(ctx)
 }
 
+func TestRejectedSessionDefersEvictionContext(t *testing.T) {
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{
+		Director:       &emptyPoolSessionDirector{},
+		ParserRegistry: newTestParserRegistry(),
+		EvictionLookup: eviction.NewEvictionRegistry(),
+	})
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{Method: http.MethodPost, Path: reqcommon.PathCompletions, HasBody: true})
+	require.NoError(t, err)
+	_, err = sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+	require.Equal(t, errcommon.ServiceUnavailable, errcommon.CanonicalCode(err))
+	sess.Close(ctx)
+	require.Nil(t, sess.cancelCause, "a rejected request never binds an eviction callback")
+	require.ErrorIs(t, sess.Context().Err(), context.Canceled)
+	require.NoError(t, ctx.Err())
+}
+
 func TestSessionEvictionReply_CompleteWithNilRequest(t *testing.T) {
 	t.Parallel()
 	sess := NewSession(t.Context(), SessionDeps{})
@@ -580,7 +605,9 @@ func TestSessionRoutingDecision_MultipleTargets(t *testing.T) {
 					PrimaryProfileName: "decode",
 					ProfileResults: map[string]*fwksched.ProfileRunResult{
 						"decode": {
-							TargetEndpoints: []fwksched.Endpoint{primaryEP, fallbackEP},
+							TargetEndpoints: []fwksched.Endpoint{
+								primaryEP, nil, fwksched.NewEndpoint(nil, nil, nil), fallbackEP,
+							},
 						},
 						"prefill": {
 							TargetEndpoints: []fwksched.Endpoint{
@@ -941,4 +968,13 @@ func TestSessionCallContext_Propagation(t *testing.T) {
 			assert.False(t, got.loggedReqID)
 		}
 	})
+}
+
+// A Session is allocated for every request. Past 1,024 bytes the allocator
+// rounds it up to the 1,152-byte size class.
+func TestSessionSize(t *testing.T) {
+	if got := unsafe.Sizeof(Session{}); got > 1024 {
+		t.Errorf("Session is %d bytes, want at most 1024: a larger Session costs every request 128 more bytes. "+
+			"Move rarely used fields behind a pointer, or raise this limit on purpose.", got)
+	}
 }

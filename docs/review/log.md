@@ -1,10 +1,22 @@
 # Update Log
 
+## 2026-12-21
+
+* **Update**: Routed `cmd/router/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `cmd/epp/**` and `cmd/coordinator/**` when adding the `cmd/router` binary (`#5559`).
+
+## 2026-12-20
+
+* **Update**: Routed `pkg/epp/proxy/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `pkg/epp/handlers/**` when adding the in-process proxy adapter over `engine.Session` (`#5559`).
+
 ## 2026-12-19
 
 * **Update**: Updated `objectives_file.go` references in [non_kubernetes_objectives_schema.md](decisions/non_kubernetes_objectives_schema.md) to `pkg/epp/engine/objectives.go` when moving objectives file loading into `pkg/epp/engine` (`#5196`).
 * **Update**: Updated `usage_salvage.go` references in [parser_owned_wire_schemas_and_salvage_boundary.md](decisions/parser_owned_wire_schemas_and_salvage_boundary.md) from `pkg/epp/handlers/` to `pkg/epp/engine/` when introducing `engine.Session` (`#5196`).
 * **Update**: Routed `pkg/epp/engine/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `pkg/epp/server/**` and `pkg/epp/controller/**` when splitting transport-neutral EPP options out of `pkg/epp/server` (`#5196`).
+
+## 2026-12-16
+
+* **Update**: Codified Phase 1 plugin graduation criteria (`Alpha` -> `Beta` micro-benchmark, user guide, behavioral test, config example; `Beta` -> `Stable` frozen v1 fixtures; existing plugin micro-benchmark regression checks) in [Plugin graduation path across Alpha, Beta, and Stable tiers](decisions/plugin_graduation_tiers.md), [governance_and_compatibility_policy.md](rules/governance_and_compatibility_policy.md), and [prepare_a_pull_request.md](playbooks/prepare_a_pull_request.md); routed `test/testdata/plugins/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) and [`provenance.json`](provenance.json); and regenerated [`docs/review_playbook.md`](../review_playbook.md).
 
 ## 2026-12-07
 

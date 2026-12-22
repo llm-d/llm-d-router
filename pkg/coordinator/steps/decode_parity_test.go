@@ -423,6 +423,36 @@ func TestDecodeStep_PromptTokenParity_CompletionsLabels(t *testing.T) {
 	}
 }
 
+func TestDecodeStep_PromptTokenParity_CompletionsEchoLabel(t *testing.T) {
+	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+	var received map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &received)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"text": "hi ok"}},
+			"usage":   map[string]any{"prompt_tokens": 7, "completion_tokens": 1},
+		})
+	}))
+	defer server.Close()
+
+	step, reqCtx, _, err := parityRequest(server, map[string]any{}, []uint32{1, 2, 3}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx.OriginalPath = "/v1/completions"
+	reqCtx.Body = map[string]any{"model": "llama-3", "stream": false, "prompt": "hi", "echo": true}
+	if err := step.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if received["prompt"] != "hi" {
+		t.Fatalf("decode body must keep the string prompt for echo, got %#v", received["prompt"])
+	}
+	if got := counterValue(t, reg, parityMetric, map[string]string{"api_type": "completions", "ids_forwarded": "false"}); got != 1 {
+		t.Fatalf("mismatch counter{completions, ids_forwarded=false} = %v, want 1", got)
+	}
+}
+
 // A client whose stream_options is not an object gets its body forwarded as
 // sent and no check: nothing injected, the worker's frames pass through.
 func TestDecodeStep_PromptTokenParity_MalformedStreamOptionsSkips(t *testing.T) {

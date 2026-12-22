@@ -22,16 +22,28 @@ import (
 	"strings"
 	"testing"
 
+	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/api/httpbody"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
@@ -58,9 +70,12 @@ type modelRewriteDirector struct {
 	mockDirector
 }
 
-func (d *modelRewriteDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+func (d *modelRewriteDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.IncomingModelName = modelRewriteIncoming
 	reqCtx.TargetModelName = modelRewriteTarget
+	if body != nil {
+		reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: body}
+	}
 	return reqCtx, nil
 }
 
@@ -210,4 +225,301 @@ func TestStreamedResponseFlushesModelRewriteCarryBeforeTrailers(t *testing.T) {
 	require.NoError(t, server.Process(srv))
 
 	require.Equal(t, modelRewriteUpstreamStream[:cut], string(forwardedBody(srv.sentResponses)))
+}
+
+// A streamed response without a content-type header may hold a trailing quote
+// before ResponseTrailers supplies grpc-status. Switching off rewriting on that
+// trailer must flush the held bytes rather than dropping them.
+func TestStreamedResponseFlushesModelRewriteCarryBeforeGRPCStatusTrailer(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	cut := strings.Index(modelRewriteUpstreamStream, `"model":"`) + 1
+	reqs := []*extProcPb.ProcessingRequest{
+		newRequestHeaders(map[string]string{
+			":path":                     reqcommon.PathChatCompletions,
+			reqcommon.HeaderContentType: reqcommon.ContentTypeJSON,
+		}),
+		{Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: []byte(modelRewriteRequestBody), EndOfStream: true},
+		}},
+		{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+			}}},
+		}},
+		modelRewriteResponseBody([]byte(modelRewriteUpstreamStream[:cut]), false),
+		{Request: &extProcPb.ProcessingRequest_ResponseTrailers{
+			ResponseTrailers: &extProcPb.HttpTrailers{Trailers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: grpcframe.HeaderStatus, RawValue: []byte(grpcframe.StatusOK)},
+			}}},
+		}},
+	}
+
+	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
+	server := newTestStreamingServer(engine.Dependencies{
+		Director:       &modelRewriteDirector{},
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	})
+	require.NoError(t, server.Process(srv))
+
+	require.Equal(t, []string{modelRewriteUpstreamStream[:cut-1], `"`}, forwardedBodies(srv.sentResponses))
+}
+
+// gRPC frames carry a 5-byte length prefix and protobuf varints, so running raw
+// JSON model-name byte replacement or quote carry-buffering on them corrupts the
+// wire framing.
+func TestProcess_SkipsModelNameRewriteForGRPCResponses(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	vllmReq := grpctest.Frame(t, &vllmpb.GenerateRequest{
+		Model:  modelRewriteIncoming,
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+	})
+	vllmRespTrailingQuote := &vllmpb.GenerateResponse{
+		Outputs: &vllmpb.SequenceOutput{Text: `quote:"`},
+	}
+	trailingQuoteFrame := grpctest.Frame(t, vllmRespTrailingQuote)
+	require.Equal(t, byte('"'), trailingQuoteFrame[len(trailingQuoteFrame)-1],
+		"serialized frame must end with quote byte to exercise carry suppression")
+
+	vllmRespWithModelText := &vllmpb.GenerateResponse{
+		Outputs: &vllmpb.SequenceOutput{
+			Text:      `{"model":"` + modelRewriteTarget + `"}`,
+			NumTokens: 1,
+		},
+	}
+
+	vertexReq := grpctest.Frame(t, &aiplatformpb.ChatCompletionsRequest{
+		HttpBody: &httpbody.HttpBody{
+			ContentType: reqcommon.ContentTypeJSON,
+			Data:        []byte(`{"model":"` + modelRewriteIncoming + `","messages":[{"role":"user","content":"hi"}]}`),
+		},
+	})
+	vertexResp := &httpbody.HttpBody{
+		ContentType: reqcommon.ContentTypeJSON,
+		Data:        []byte(`{"id":"1","model":"` + modelRewriteTarget + `","choices":[]}`),
+	}
+
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{
+		vllminference.NewVllmInferenceParser(),
+		vertexai.NewVertexAIParser(),
+	}, logr.Discard())
+
+	tests := []struct {
+		name        string
+		reqHeaders  map[string]string
+		reqBody     []byte
+		respHeaders []*configPb.HeaderValue
+		chunks      [][]byte
+		wantMsgs    []proto.Message
+	}{
+		{
+			name: "unary_vllm_generate",
+			reqHeaders: map[string]string{
+				":path":                     vllmpb.Inference_Generate_FullMethodName,
+				reqcommon.HeaderContentType: grpcframe.MediaType,
+			},
+			reqBody: vllmReq,
+			respHeaders: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+				{Key: reqcommon.HeaderContentType, RawValue: []byte(grpcframe.MediaType)},
+			},
+			chunks:   [][]byte{grpctest.Frame(t, vllmRespWithModelText)},
+			wantMsgs: []proto.Message{vllmRespWithModelText},
+		},
+		{
+			name: "streaming_vllm_generate_stream",
+			reqHeaders: map[string]string{
+				":path":                     vllmpb.Inference_GenerateStream_FullMethodName,
+				reqcommon.HeaderContentType: grpcframe.MediaType,
+			},
+			reqBody: vllmReq,
+			respHeaders: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+				{Key: reqcommon.HeaderContentType, RawValue: []byte(grpcframe.MediaType + "+proto")},
+			},
+			chunks:   [][]byte{trailingQuoteFrame, grpctest.Frame(t, vllmRespWithModelText)},
+			wantMsgs: []proto.Message{vllmRespTrailingQuote, vllmRespWithModelText},
+		},
+		{
+			name: "streaming_vllm_te_trailers_without_content_type",
+			reqHeaders: map[string]string{
+				":path":            vllmpb.Inference_GenerateStream_FullMethodName,
+				grpcframe.HeaderTE: "trailers",
+			},
+			reqBody: vllmReq,
+			respHeaders: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+			},
+			chunks:   [][]byte{trailingQuoteFrame, grpctest.Frame(t, vllmRespWithModelText)},
+			wantMsgs: []proto.Message{vllmRespTrailingQuote, vllmRespWithModelText},
+		},
+		{
+			name: "unary_vertexai_httpbody",
+			reqHeaders: map[string]string{
+				":path":                     "/google.cloud.aiplatform.v1beta1.PredictionService/ChatCompletions",
+				reqcommon.HeaderContentType: grpcframe.MediaType,
+			},
+			reqBody: vertexReq,
+			respHeaders: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+				{Key: reqcommon.HeaderContentType, RawValue: []byte(grpcframe.MediaType)},
+			},
+			chunks:   [][]byte{grpctest.Frame(t, vertexResp)},
+			wantMsgs: []proto.Message{vertexResp},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqs := []*extProcPb.ProcessingRequest{
+				newRequestHeaders(tc.reqHeaders),
+				{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: tc.reqBody, EndOfStream: true},
+				}},
+				{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+					ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: tc.respHeaders}},
+				}},
+			}
+			for _, chunk := range tc.chunks {
+				reqs = append(reqs, modelRewriteResponseBody(chunk, false))
+			}
+			reqs = append(reqs, &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_ResponseTrailers{
+					ResponseTrailers: &extProcPb.HttpTrailers{Trailers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+						{Key: grpcframe.HeaderStatus, RawValue: []byte(grpcframe.StatusOK)},
+					}}},
+				},
+			})
+
+			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       &modelRewriteDirector{},
+				ParserRegistry: registry,
+			})
+			require.NoError(t, server.Process(srv))
+
+			gotChunks := forwardedBodies(srv.sentResponses)
+			require.Len(t, gotChunks, len(tc.chunks), "gRPC response chunks must forward without carry buffering or extra trailer flush")
+			for i, wantChunk := range tc.chunks {
+				require.Equal(t, wantChunk, []byte(gotChunks[i]), "chunk %d bytes must remain unmodified", i)
+
+				payload, err := grpcframe.ParsePayload([]byte(gotChunks[i]))
+				require.NoError(t, err, "chunk %d must remain a valid gRPC frame", i)
+				gotMsg := tc.wantMsgs[i].ProtoReflect().New().Interface()
+				require.NoError(t, proto.Unmarshal(payload, gotMsg))
+				require.Empty(t, cmp.Diff(tc.wantMsgs[i], gotMsg, protocmp.Transform()))
+			}
+		})
+	}
+}
+
+func TestProcess_SkipsModelNameRewriteForBinaryAndCompressedHTTPResponses(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	nonStreamReq := []byte(`{"model":"` + modelRewriteIncoming + `","input":"hello"}`)
+	streamReq := []byte(`{"model":"` + modelRewriteIncoming + `","input":"hello","stream_format":"audio"}`)
+	chunk1 := []byte("\x00\x01binary-audio\"")
+	chunk2 := []byte(`{"model":"` + modelRewriteTarget + `"}` + "\xff\xfe")
+	combined := string(chunk1) + string(chunk2)
+
+	tests := []struct {
+		name        string
+		reqBody     []byte
+		respHeaders []*configPb.HeaderValue
+		wantChunks  []string
+	}{
+		{
+			name:    "audio_mpeg_non_streaming",
+			reqBody: nonStreamReq,
+			respHeaders: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+				{Key: reqcommon.HeaderContentType, RawValue: []byte("audio/mpeg")},
+			},
+			wantChunks: []string{combined},
+		},
+		{
+			name:    "audio_pcm_streaming",
+			reqBody: streamReq,
+			respHeaders: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+				{Key: reqcommon.HeaderContentType, RawValue: []byte("audio/pcm")},
+			},
+			wantChunks: []string{string(chunk1), string(chunk2)},
+		},
+		{
+			name:    "octet_stream_non_streaming",
+			reqBody: nonStreamReq,
+			respHeaders: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+				{Key: reqcommon.HeaderContentType, RawValue: []byte("application/octet-stream")},
+			},
+			wantChunks: []string{combined},
+		},
+		{
+			name:    "gzip_json_non_streaming",
+			reqBody: nonStreamReq,
+			respHeaders: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+				{Key: reqcommon.HeaderContentType, RawValue: []byte(reqcommon.ContentTypeJSON)},
+				{Key: reqcommon.HeaderContentEncoding, RawValue: []byte("gzip")},
+			},
+			wantChunks: []string{combined},
+		},
+		{
+			name:    "duplicate_content_encoding_gzip_then_identity",
+			reqBody: nonStreamReq,
+			respHeaders: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+				{Key: reqcommon.HeaderContentType, RawValue: []byte(reqcommon.ContentTypeJSON)},
+				{Key: reqcommon.HeaderContentEncoding, RawValue: []byte("gzip")},
+				{Key: reqcommon.HeaderContentEncoding, RawValue: []byte("identity")},
+			},
+			wantChunks: []string{combined},
+		},
+		{
+			name:    "duplicate_content_type_audio_then_json",
+			reqBody: nonStreamReq,
+			respHeaders: []*configPb.HeaderValue{
+				{Key: reqcommon.PseudoHeaderStatus, RawValue: []byte("200")},
+				{Key: reqcommon.HeaderContentType, RawValue: []byte("audio/mpeg")},
+				{Key: reqcommon.HeaderContentType, RawValue: []byte(reqcommon.ContentTypeJSON)},
+			},
+			wantChunks: []string{combined},
+		},
+	}
+
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqs := []*extProcPb.ProcessingRequest{
+				newRequestHeaders(map[string]string{
+					":path":                     reqcommon.PathAudioSpeech,
+					reqcommon.HeaderContentType: reqcommon.ContentTypeJSON,
+				}),
+				{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: tc.reqBody, EndOfStream: true},
+				}},
+				{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+					ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: tc.respHeaders}},
+				}},
+				modelRewriteResponseBody(chunk1, false),
+				modelRewriteResponseBody(chunk2, true),
+			}
+
+			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       &modelRewriteDirector{},
+				ParserRegistry: registry,
+			})
+			require.NoError(t, server.Process(srv))
+			require.Equal(t, tc.wantChunks, forwardedBodies(srv.sentResponses))
+		})
+	}
 }

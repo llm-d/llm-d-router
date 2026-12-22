@@ -272,12 +272,12 @@ whose body reached the EPP and whose ending the EPP observes.
 
 | `outcome` | Meaning | `reason` |
 |---|---|---|
-| `completed` | The model server answered with a status below 400 and the response finished without an error event. | empty |
+| `completed` | The model server answered with a status below 400 and the response finished without an error event or SGLang gRPC error item. | empty |
 | `rejected` | Dropped before it reached a model server. | The `x-llm-d-request-dropped-reason` value sent to the client, for example `rejected-saturated` or `rejected-flow-limit`. |
 | `evicted` | Dispatched, then evicted to free capacity. | The dropped-reason value, for example `evicted`. |
 | `cancelled` | The stream was torn down before the response finished, usually because the client disconnected, either while queued or after dispatch. | `rejected-context-cancelled` if the client left while queued, otherwise empty. |
 | `deferred` | The EPP answered 204 without forwarding the request. The conditional-decode gate does this on a cache miss. Not counted in `llm_d_epp_request_error_total` or `llm_d_epp_request_total`. | Why the EPP answered: `cache_miss` for the conditional-decode gate. |
-| `failed` | Any other error, before or after dispatch, including a 4xx or 5xx response status, a gRPC error status in the trailers, or an error event in a streamed response, classified by the status the event names. | The `error_code` value used by `llm_d_epp_request_error_total`. |
+| `failed` | Any other error, before or after dispatch, including a 4xx or 5xx response status, a gRPC error status in the trailers, or an error event or SGLang gRPC error item in a streamed response, classified by the status it names. | The `error_code` value used by `llm_d_epp_request_error_total`. |
 
 When more than one applies, `evicted` wins over the error that ends the stream, and an error or a
 4xx or 5xx status wins over `cancelled`, unless the error only says the client left while queued.
@@ -1213,9 +1213,12 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_stale_endpoints` | Gauge | `detector`, `stage` | Candidate endpoints with missing or stale metrics. |
 | `llm_d_epp_utilization_detector_filter_fail_open_total` | Counter | `detector` | Utilization detector `Filter` calls that returned their input unchanged because no endpoint passed. |
 | `llm_d_epp_flow_control_detector_saturation` | Gauge | `detector`, `stage` | Saturation reported by each child of a `max-saturation-detector`, from its most recent evaluation. `stage` is `prefill`, `decode`, or empty when the pool has no endpoints. |
-| `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Defined only when flow control is enabled. |
+| `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Defined only when flow control is enabled. With `dynamicBudget`, the `requests` unit sums each endpoint's per-replica share. |
 | `llm_d_epp_flow_control_pool_capacity_requests` | Gauge | `inference_pool`, `capacity_source` | Live intake request capacity of the pool, summed across endpoints and grouped by the source of each limit. See `llm_d_epp_flow_control_pool_capacity_tokens` for the bucket semantics. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
 | `llm_d_epp_flow_control_pool_capacity_tokens` | Gauge | `inference_pool`, `capacity_source` | Live intake token capacity of the pool, summed across endpoints and grouped by `capacity_source`. `override` is a matched `endpointOverrides` entry, `engine` is the serving engine's own limit (`--max-num-seqs`, request unit only, so always zero here), `config` is the detector's explicitly configured pool-level value, and `default` is the detector's built-in default. A nonzero `config` or `default` series means some endpoints resolved without engine data. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
+| `llm_d_epp_flow_control_effective_request_budget` | Gauge | `detector` | Per-endpoint request capacity a `concurrency-detector` with `dynamicBudget` enforces on this replica: `ceil(maxConcurrency / budget_replicas * budgetOversubscription)` for the pool-level `maxConcurrency`. Reported only with `dynamicBudget`. |
+| `llm_d_epp_flow_control_budget_replicas` | Gauge | `detector` | EPP replica count, this replica included, a `concurrency-detector` with `dynamicBudget` divides request capacity by when a count or `expectedReplicas` is known. `1` when neither is known (full limit, aggregate load). Reported only with `dynamicBudget`. |
+| `llm_d_epp_flow_control_local_inflight_requests` | Gauge | `detector`, `stage` | Requests this replica has in flight on the endpoints a `concurrency-detector` with `dynamicBudget` evaluated, from its most recent evaluation, excluding peer replicas. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Reported only with `dynamicBudget`. |
 | `llm_d_epp_flow_control_capacity_utilization_requests` | Gauge | `priority`, `inference_pool` | Per-priority-band request capacity use. |
 | `llm_d_epp_flow_control_capacity_utilization_bytes` | Gauge | `priority`, `inference_pool` | Per-priority-band byte capacity use. |
 | `llm_d_epp_flow_control_global_capacity_utilization_requests` | Gauge | `inference_pool` | Global request capacity use. |
@@ -1533,6 +1536,52 @@ load reported for a replacement endpoint with the same labels.
 *   **Description:** Tokens currently in flight on each endpoint — uncached prompt tokens, optionally plus estimated output tokens when the producer's `addEstimatedOutputTokens` is set.
 *   **Usage:** Per-replica token pressure, a finer load signal than request count when request sizes vary widely.
 
+### P2P KV cache pulls
+
+These metrics belong to `p2p-source-producer`. They are registered only when the producer sets
+`trackInFlightPulls: true`.
+
+Source endpoint removal prunes its series. Late releases do not recreate deleted series or change
+the count reported for a replacement endpoint with the same labels.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_p2p_inflight_pulls` | Gauge | `endpoint_name`, `namespace`, `producer_name` | Current pulls directed at each source endpoint. |
+| `llm_d_epp_p2p_inflight_pull_tokens` | Gauge | `endpoint_name`, `namespace`, `producer_name` | Current prompt tokens in the pulls directed at each source endpoint. |
+
+#### `llm_d_epp_p2p_inflight_pulls`
+
+*   **Type:** Gauge
+*   **Labels:**
+    *   `endpoint_name`: the source endpoint (pod) name.
+    *   `namespace`: the source endpoint's namespace.
+    *   `producer_name`: the configured `p2p-source-producer` instance name.
+*   **Release Stage:** ALPHA
+*   **Description:** P2P KV cache pulls this EPP replica has directed at each source endpoint
+    that are still in flight. A pull counts from the request's `PreRequest` until its first
+    response chunk, or until its end of stream if the request ends without one. That window
+    includes the computing endpoint's queue wait and the rest of prefill, so the gauge is an
+    upper bound on the transfers in flight. A source's series stays at 0 when its count
+    returns to zero, and is removed when the source endpoint leaves the pool or is replaced.
+*   **Usage:** Pull load per source under a shared hot prefix. Sum across EPP replicas for the
+    fleet-wide count.
+
+#### `llm_d_epp_p2p_inflight_pull_tokens`
+
+*   **Type:** Gauge
+*   **Labels:**
+    *   `endpoint_name`: the source endpoint (pod) name.
+    *   `namespace`: the source endpoint's namespace.
+    *   `producer_name`: the configured `p2p-source-producer` instance name.
+*   **Release Stage:** ALPHA
+*   **Description:** Sum of the sizes of the pulls counted by `llm_d_epp_p2p_inflight_pulls`. A
+    pull's size is the prompt tokens its source holds beyond the computing endpoint, the value
+    `llm_d_epp_p2p_source_predicted_pulled_tokens` records for the request. The series stays at 0
+    when the source's pull count returns to zero, and is removed when the source endpoint leaves
+    the pool or is replaced.
+*   **Usage:** Transfer load per source. A source's send time grows with these tokens. Sum across
+    EPP replicas for the fleet-wide total.
+
 ### KV-cache index
 
 These metrics belong to the precise-prefix-cache pipeline. Set
@@ -1576,7 +1625,7 @@ opts in.
 | `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream. Each gap counts once, also when later frames are dropped during the snapshot cooldown. |
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
 | `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`). Decode failures without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
-| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | - | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to event-pool processing for live batches, clamped at zero under clock skew. Snapshot rebuild batches are excluded. |
+| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` is the subscriber key, the identity whose series are removed with the subscriber, and a batch that arrived without one reports `pod_identifier="unknown"`. This is the router's only per-pod histogram: one pod and engine is 17 series, so the count follows the fleet size. |
 | `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
 | `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |
 | `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |
@@ -1593,6 +1642,36 @@ first event with that tag is skipped. The EPP also logs
 `Skipping KV events with an unknown tag` at INFO level the first time it skips each `tag` value,
 with the pod and model of that event. A rising count for a tag means the engine sends an event type
 that this router version ignores.
+
+An engine whose clock runs ahead of the router stamps every batch in the future, which leaves the
+lag series empty and the freshness attributes below absent for that pod. The EPP logs
+`KV event batch is stamped ahead of this host's clock` at INFO level the first time it sees such a
+batch from a pod, with how far ahead the stamp is, so an empty series can be told apart from a pod
+that has published nothing.
+
+#### Explaining a routing decision from a trace
+
+`llm_d_epp_kv_cache_events_processing_lag_seconds` reports how far behind the index runs across all
+pods. To see what the index looked like for one request, the `match_block_keys` span carries
+`llm_d.kv_cache.index.freshness.max_age_seconds`, the age of the newest applied event for the
+stalest pod it was asked to match. Every caller reaches the index through that span, including the
+EPP request path, which matches block keys without scoring tokens. A `score_tokens` call adds
+`llm_d.kv_cache.index.freshness.top_pod_age_seconds` for the pod that scored highest, which is
+known only once the scores are in. Either is absent when the pods it covers have applied no event,
+which is the state of a router whose engines have not published yet; an age of zero would instead
+read as a current index. A batch stamped ahead of the router's clock does not count as applied for
+either attribute, on the same terms as for the lag histogram above. These need neither event
+tracing nor `enableMetrics`.
+
+With event tracing on (`kvEventsConfig.tracing`), `match_block_keys` also links to the
+`events_process` spans that last updated the pods it matched against, and those spans carry
+`llm_d.kv_cache.events.apply_lag_seconds`. KV events are not owned by one request, so the relation
+is a span link rather than a parent: following it from a request trace in Jaeger or Tempo reaches
+the batch that filled the index for that decision. Links are capped per span, and a pod's entry is
+dropped when its blocks leave the index.
+
+Engine KV events carry no request ID or `traceparent` today, so an `events_process` span cannot be
+linked back to the request that produced the blocks. That direction needs an engine-side change.
 
 ### P/D sidecar request and stage metrics
 

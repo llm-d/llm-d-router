@@ -89,7 +89,7 @@ func loadRawConfig(ctx context.Context, cfg *Config, validateOnly bool) (*RawCon
 	} else if cfg.ConfigFile != "" {
 		var err error
 		if cfg.WatchConfigFile {
-			configBytes, err = readWatchedStartupConfig(ctx, cfg.ConfigFile, validateOnly)
+			configBytes, err = readWatchedStartupConfig(ctx, cfg.ConfigFile, cfg.StartupConfigRevision, validateOnly)
 		} else {
 			configBytes, err = os.ReadFile(cfg.ConfigFile)
 		}
@@ -117,13 +117,9 @@ func loadRawConfig(ctx context.Context, cfg *Config, validateOnly bool) (*RawCon
 	}, nil
 }
 
-const (
-	startupConfigRevisionEnv    = "EPP_STARTUP_CONFIG_REVISION"
-	startupConfigRevisionPrefix = "# llm-d-startup-config-revision: "
-)
+const startupConfigRevisionPrefix = "# llm-d-startup-config-revision: "
 
-func readWatchedStartupConfig(ctx context.Context, path string, validateOnly bool) ([]byte, error) {
-	revision := os.Getenv(startupConfigRevisionEnv)
+func readWatchedStartupConfig(ctx context.Context, path, revision string, validateOnly bool) ([]byte, error) {
 	if revision == "" {
 		return config.ReadWatchedConfigFile(path)
 	}
@@ -240,6 +236,9 @@ func InstantiateConfig(
 	// the config but not yet satisfied by an existing producer.
 	if err := datalayer.CreateMissingDataProducers(ctx, fwkplugin.DefaultProducerRegistry, fwkplugin.Registry, handle); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to create missing data producers - %w", err)
+	}
+	if err := ensureEvictionPlugins(handle, cfg); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to create eviction plugins - %w", err)
 	}
 
 	// Add requestControl plugins.

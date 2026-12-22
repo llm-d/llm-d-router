@@ -30,12 +30,9 @@ Requests are prioritized as follows:
 2. If two requests have the same deadline, or if both lack a valid deadline, they are ordered by `ReceivedTimestamp` (FCFS).
 3. Requests whose TTFT SLO is missing, empty, negative, or not a finite number are assigned a far-future deadline, placing them behind all SLO-bound requests.
 
-## Behavior and Queue Pairing
+## Queue Ordering
 
-This policy **requires** specific queue capabilities to function correctly.
-
-- **Required Capability:** `CapabilityPriorityConfigurable` (e.g., a heap-based priority queue).
-- This policy cannot be paired with a simple FIFO list queue because it must maintain items in a sorted order based on dynamic deadlines.
+All flows use the `container/heap`-backed `PriorityQueue`, which places resumed items (`FlowControlRequest.Resumed() == true`) ahead of fresh items and orders items within each tier using `slo-deadline-ordering-policy`.
 
 ## Configuration
 

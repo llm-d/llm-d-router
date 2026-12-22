@@ -52,6 +52,10 @@ Callers embed `Engine` with this sequence:
    - Drive the session with `OnRequestBody`, `OnResponseHeaders`,
      `OnResponseBodyChunk`, and `OnResponseTrailers` (for transports that
      deliver response trailers).
+   - Set the request ID and trace context from `sess.CorrelationHeaders()` on a
+     reply the adapter builds itself, such as an error response. A reply the
+     engine returns as a `LocalReply`, and the mutations `OnResponseHeaders`
+     returns, already carry them.
 
 ## Offline Configuration Validation
 

@@ -17,7 +17,15 @@ requestHandler fields that chart values add to the built-in EPP configs.
 {{- with .Values.router.epp.bodyFieldsSanitizationPolicy }}
 bodyFieldsSanitizationPolicy: {{ . | quote }}
 {{- end }}
-{{- with .Values.router.clientHTTPAdditionalPaths }}
+{{- if include "llm-d-router.callerAuth.secretName" . }}
+trustedCallerAuth:
+  secretFile: {{ include "llm-d-router.callerAuth.secretFile" . }}
+{{- end }}
+{{- $paths := .Values.router.clientHTTPAdditionalPaths | default list }}
+{{- with include "llm-d-router.coordinator.omniStagePath" . }}
+{{- $paths = append $paths . | uniq }}
+{{- end }}
+{{- with $paths }}
 httpAllowedPaths:
 {{- range . }}
 - {{ . | quote }}
@@ -61,9 +69,24 @@ grpcAllowedMethods:
     {{- else if eq $modelServerType "triton" }}
       {{- $parsers = append $parsers "passthrough-parser" }}
     {{- end }}
+    {{- /* An EPP behind the coordinator schedules its roles in place of the default profile. The roles have no effect when another config is selected. */}}
+    {{- $coordRoles := list }}
+    {{- if eq $pluginsConfigFile "default-plugins.yaml" }}
+    {{- $coordRoles = include "llm-d-router.coordinator.eppRoles" . | fromYamlArray }}
+    {{- end }}
+    {{- if and $coordRoles .Values.router.latencyPredictor.enabled }}
+    {{- fail "router.latencyPredictor.enabled is not supported with the built-in EPP config of .Values.router.coordinator.roles; set router.epp.pluginsConfig or router.epp.pluginsCustomConfig" }}
+    {{- end }}
+    {{- if $coordRoles }}
+    {{- $eppFlags := include "llm-d-router.epp.flags" . | fromYaml }}
+    {{- if not (index $eppFlags "allow-experimental-plugins") }}
+    {{- fail ".Values.router.coordinator.enabled uses the header-profile-handler plugin, which has Alpha stability: set router.epp.flags.allow-experimental-plugins=true" }}
+    {{- end }}
+    {{- end }}
     apiVersion: llm-d.ai/v1
     kind: EndpointPickerConfig
     plugins:
+    {{- if not $coordRoles }}
     - name: queue-scorer
       type: endpoint-attribute-scorer
       parameters:
@@ -83,6 +106,7 @@ grpcAllowedMethods:
               min: 0
               max: 1
     - type: prefix-cache-scorer
+    {{- end }}
     - type: metrics-data-source
       parameters:
         {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
@@ -99,6 +123,12 @@ grpcAllowedMethods:
         {{- end }}
         port: {{ $metricsPort }}
         {{- end }}
+        {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+        {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+        {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+        {{- end }}
+        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+        {{- end }}
         {{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
         insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
     - type: core-metrics-extractor
@@ -109,7 +139,43 @@ grpcAllowedMethods:
     {{- range $p := $parsers }}
     - type: {{ $p }}
     {{- end }}
-    {{- if .Values.router.latencyPredictor.enabled }}
+    {{- if $coordRoles }}
+    {{- /* The header profile handler selects the profile of a role by the coordinator's profile header. */}}
+    {{- range $role := $coordRoles }}
+    - type: {{ $role.name }}-filter
+    {{- end }}
+    - type: header-profile-handler
+    {{- if has "prefill" (include "llm-d-router.coordinator.roleNames" . | fromYamlArray) }}
+      {{- /* The coordinator's SGLang gRPC prefill step reads the prefill pod, and its rank, from the prefill response. */}}
+      parameters:
+        prefillProfile: prefill
+        {{- if eq $modelServerType "sglang" }}
+        reportPrefillRank: true
+        {{- end }}
+    {{- end }}
+    {{- $declared := dict }}
+    {{- range $role := $coordRoles }}
+    {{- range $name, $plugin := $role.plugins }}
+    {{- if not (kindIs "invalid" $plugin) }}
+    {{- if or (not (kindIs "map" $plugin)) (not (kindIs "string" $plugin.type)) (not $plugin.type) }}
+    {{- fail (printf ".Values.router.coordinator.roles.%s.plugins.%s must be a map with a string type and optional parameters" $role.name $name) }}
+    {{- end }}
+    {{- range $key, $_ := $plugin }}
+    {{- if not (has $key (list "type" "parameters")) }}
+    {{- fail (printf ".Values.router.coordinator.roles.%s.plugins.%s.%s is not supported; set type and parameters, the map key is the plugin name" $role.name $name $key) }}
+    {{- end }}
+    {{- end }}
+    {{- $entry := merge (dict "name" $name) (pick $plugin "type" "parameters") }}
+    {{- if not (hasKey $declared $name) }}
+    {{- $_ := set $declared $name (toJson $entry) }}
+    {{- toYaml (list $entry) | nindent 4 }}
+    {{- else if ne (index $declared $name) (toJson $entry) }}
+    {{- fail (printf ".Values.router.coordinator.roles.%s.plugins.%s differs from the plugin of the same name in another role" $role.name $name) }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- else if .Values.router.latencyPredictor.enabled }}
     - type: predicted-latency-producer
     # Two-gate prefix cache affinity: strict (0.99) runs before the SLO tier
     # filter to prefer near-exact cache matches across all endpoints; loose
@@ -133,7 +199,12 @@ grpcAllowedMethods:
     - type: latency-slo-admitter
     {{- end }}
     schedulingProfiles:
-    {{- if .Values.router.latencyPredictor.enabled }}
+    {{- if $coordRoles }}
+    {{- range $role := $coordRoles }}
+    - name: {{ $role.name }}
+      plugins: {{- toYaml (prepend $role.profile (dict "pluginRef" (printf "%s-filter" $role.name))) | nindent 6 }}
+    {{- end }}
+    {{- else if .Values.router.latencyPredictor.enabled }}
     - name: default
       plugins:
       - pluginRef: strict-affinity-filter
@@ -179,6 +250,16 @@ grpcAllowedMethods:
     - type: passthrough-parser
     - type: active-request-scorer
     - type: session-affinity-scorer
+    {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
+    {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+    {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+    {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+    {{- end }}
+    {{- /* The loader adds this source with empty parameters, so only the set value is rendered. */}}
+    - type: metrics-data-source
+      parameters:
+        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+    {{- end }}
     requestHandler:
       parsers:
       - pluginRef: passthrough-parser

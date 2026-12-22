@@ -167,6 +167,266 @@ func TestStringToMetricSpec(t *testing.T) {
 			},
 		},
 		{
+			name:  "single_quoted_value",
+			input: `my_metric{engine='0'}`,
+			want: &Spec{
+				Name:   "my_metric",
+				Labels: map[string]string{"engine": "0"},
+			},
+		},
+		{
+			name:  "single_quoted_exclusion",
+			input: `my_metric{engine!='0'}`,
+			want: &Spec{
+				Name:      "my_metric",
+				Labels:    map[string]string{},
+				NotLabels: map[string]string{"engine": "0"},
+			},
+		},
+		{
+			name:  "comma_inside_quoted_value",
+			input: `my_metric{model_name="a,b"}`,
+			want: &Spec{
+				Name:   "my_metric",
+				Labels: map[string]string{"model_name": "a,b"},
+			},
+		},
+		{
+			name:  "equals_inside_quoted_value",
+			input: `my_metric{model_name="a=b"}`,
+			want: &Spec{
+				Name:   "my_metric",
+				Labels: map[string]string{"model_name": "a=b"},
+			},
+		},
+		{
+			name:  "closing_brace_inside_quoted_value",
+			input: `my_metric{path="a}b"}`,
+			want: &Spec{
+				Name:   "my_metric",
+				Labels: map[string]string{"path": "a}b"},
+			},
+		},
+		{
+			name:  "escaped_double_quote_inside_value",
+			input: `my_metric{l="a\"b"}`,
+			want: &Spec{
+				Name:   "my_metric",
+				Labels: map[string]string{"l": `a"b`},
+			},
+		},
+		{
+			name:  "backtick_value_keeps_backslash",
+			input: `my_metric{l=` + "`a\\b`" + `}`,
+			want: &Spec{
+				Name:   "my_metric",
+				Labels: map[string]string{"l": `a\b`},
+			},
+		},
+		{
+			name:  "quoted_comma_value_with_unquoted_label",
+			input: `my_metric{a="x,y",b=z}`,
+			want: &Spec{
+				Name:   "my_metric",
+				Labels: map[string]string{"a": "x,y", "b": "z"},
+			},
+		},
+		{
+			name:            "unterminated_quoted_value",
+			input:           `my_metric{l="abc}`,
+			wantErrContains: "unterminated quoted value",
+		},
+		{
+			name:            "mismatched_quotes",
+			input:           `my_metric{l="abc'}`,
+			wantErrContains: "unterminated quoted value",
+		},
+		{
+			name:  "hex_escape_and_raw_utf8",
+			input: `my_metric{l="\x41é"}`,
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"l": "Aé"}},
+		},
+		{
+			name:  "raw_utf8_value",
+			input: `my_metric{l="é"}`,
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"l": "é"}},
+		},
+		{
+			name:  "escaped_single_quote_in_single_quoted_value",
+			input: `my_metric{l='a\'b'}`,
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"l": "a'b"}},
+		},
+		{
+			name:  "empty_matcher_list",
+			input: `my_metric{}`,
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{}},
+		},
+		{
+			name:  "trailing_comma",
+			input: `my_metric{a=b,}`,
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"a": "b"}},
+		},
+		{
+			name:            "unknown_escape",
+			input:           `my_metric{l="a\qb"}`,
+			wantErrContains: "invalid escape sequence in quoted value",
+		},
+		{
+			name:            "raw_newline_inside_quoted_value",
+			input:           "my_metric{l=\"a\nb\"}",
+			wantErrContains: "unterminated quoted value",
+		},
+		{
+			name:            "unterminated_backtick_value",
+			input:           "my_metric{l=`abc}",
+			wantErrContains: "unterminated quoted value",
+		},
+		{
+			name:            "empty_matcher_between_commas",
+			input:           `my_metric{a=b,,c=d}`,
+			wantErrContains: "invalid label pair",
+		},
+		{
+			name:            "double_equals_operator",
+			input:           `my_metric{a==b}`,
+			wantErrContains: "unsupported matcher operator",
+		},
+		{
+			name:            "regex_matcher",
+			input:           `my_metric{a=~"x"}`,
+			wantErrContains: "unsupported matcher operator",
+		},
+		{
+			name:            "negative_regex_matcher",
+			input:           `my_metric{a!~"x"}`,
+			wantErrContains: "unsupported matcher operator",
+		},
+		{
+			name:  "hex_byte_escapes_form_utf8",
+			input: `my_metric{l="\xc3\xa9"}`,
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"l": "é"}},
+		},
+		{
+			name:  "unicode_escapes",
+			input: `my_metric{l="\u00e9\U0001F600"}`,
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"l": "é😀"}},
+		},
+		{
+			name:  "octal_escape",
+			input: `my_metric{l="\101"}`,
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"l": "A"}},
+		},
+		{
+			name:  "escaped_replacement_character",
+			input: `my_metric{l="\uFFFD"}`,
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"l": "\uFFFD"}},
+		},
+		{
+			name:  "multiline_backtick_value",
+			input: "my_metric{l=`a\nb`}",
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"l": "a\nb"}},
+		},
+		{
+			name:            "surrogate_unicode_escape",
+			input:           `my_metric{l="\uD800"}`,
+			wantErrContains: "invalid escape sequence in quoted value",
+		},
+		{
+			name:            "out_of_range_unicode_escape",
+			input:           `my_metric{l="\U00110000"}`,
+			wantErrContains: "invalid escape sequence in quoted value",
+		},
+		{
+			name:            "out_of_range_octal_escape",
+			input:           `my_metric{l="\400"}`,
+			wantErrContains: "invalid escape sequence in quoted value",
+		},
+		{
+			name:            "invalid_utf8_in_double_quoted_value",
+			input:           "my_metric{l=\"\xff\"}",
+			wantErrContains: "invalid UTF-8 or literal U+FFFD in quoted value",
+		},
+		{
+			name:            "invalid_utf8_in_single_quoted_value",
+			input:           "my_metric{l='\xff'}",
+			wantErrContains: "invalid UTF-8 or literal U+FFFD in quoted value",
+		},
+		{
+			name:            "invalid_utf8_in_backtick_value",
+			input:           "my_metric{l=`\xff`}",
+			wantErrContains: "invalid UTF-8 or literal U+FFFD in quoted value",
+		},
+		{
+			name:            "literal_replacement_character_in_quoted_value",
+			input:           "my_metric{l=\"\uFFFD\"}",
+			wantErrContains: "invalid UTF-8 or literal U+FFFD in quoted value",
+		},
+		{
+			name:  "non_ascii_space_inside_unquoted_value",
+			input: "my_metric{l=a\u00a0b}",
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"l": "a\u00a0b"}},
+		},
+		{
+			name:  "non_ascii_space_ends_unquoted_value",
+			input: "my_metric{l=abc\u00a0}",
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"l": "abc\u00a0"}},
+		},
+		{
+			name:  "non_ascii_space_ends_unquoted_exclusion",
+			input: "my_metric{l!=abc\u00a0}",
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{}, NotLabels: map[string]string{"l": "abc\u00a0"}},
+		},
+		{
+			name:  "non_ascii_space_after_open_brace",
+			input: "my_metric{\u00a0a=b}",
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"a": "b"}},
+		},
+		{
+			name:  "non_ascii_space_before_close_brace",
+			input: "my_metric{a=\"b\"\u00a0}",
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{"a": "b"}},
+		},
+		{
+			name:  "only_non_ascii_space_in_braces",
+			input: "my_metric{\u00a0}",
+			want:  &Spec{Name: "my_metric", Labels: map[string]string{}},
+		},
+		{
+			name:            "non_ascii_space_between_matchers",
+			input:           "my_metric{a=\"b\"\u00a0,c=d}",
+			wantErrContains: "expected ',' or '}'",
+		},
+		{
+			name:            "truncated_after_open_brace",
+			input:           `my_metric{`,
+			wantErrContains: "missing '=' or '!='",
+		},
+		{
+			name:            "truncated_after_bang",
+			input:           `my_metric{a!`,
+			wantErrContains: "missing '=' or '!='",
+		},
+		{
+			name:            "bang_without_equals",
+			input:           `my_metric{a!}`,
+			wantErrContains: "missing '=' or '!='",
+		},
+		{
+			name:            "truncated_escape_in_quoted_value",
+			input:           `my_metric{a="\`,
+			wantErrContains: "invalid escape sequence in quoted value",
+		},
+		{
+			name:            "missing_comma_between_matchers",
+			input:           `my_metric{a="x"b="y"}`,
+			wantErrContains: "expected ',' or '}'",
+		},
+		{
+			name:            "text_after_closing_brace",
+			input:           `my_metric{a="x"}extra`,
+			wantErrContains: "not a valid metric specification",
+		},
+		{
 			name:  "multiple labels",
 			input: "my_metric{label1=value1,label2=value2}",
 			want: &Spec{

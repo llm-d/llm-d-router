@@ -40,6 +40,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 )
@@ -240,7 +241,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		}
 	}()
 
-	sessDone := sess.Context().Done()
+	var sessDone <-chan struct{}
 
 	for {
 		var req *extProcPb.ProcessingRequest
@@ -394,6 +395,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					logger.V(logutil.DEFAULT).Info("Answered request without forwarding", "status", sess.AnswerStatus, "reason", sess.AnswerReason)
 					return nil
 				}
+				if !decision.SkipResponseProcessing {
+					sessDone = sess.Context().Done()
+				}
 				st.reqHeaderResp = decisionToRequestHeaderResponse(&decision)
 				bodyToSend := decision.MutatedBody
 				if bodyToSend == nil {
@@ -488,7 +492,30 @@ func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_Proce
 	if err != nil {
 		return err
 	}
+	appendCorrelationHeaders(sess, resp.GetImmediateResponse())
 	return sendImmediateResponse(ctx, srv, logger, resp)
+}
+
+// appendCorrelationHeaders adds the session's correlation headers to a reply the
+// engine did not build. BuildErrResponse sets the content type and the error's
+// own headers, neither of which is a correlation header, so appending cannot
+// leave the client with two values under one key.
+func appendCorrelationHeaders(sess *engine.Session, imm *extProcPb.ImmediateResponse) {
+	requestID, traceparent := sess.CorrelationHeaders()
+	if imm == nil || (requestID == "" && traceparent == "") {
+		return
+	}
+	set := make(map[string]string, 2)
+	if requestID != "" {
+		set[reqcommon.RequestIDHeaderKey] = requestID
+	}
+	if traceparent != "" {
+		set[reqcommon.TraceparentHeaderKey] = traceparent
+	}
+	if imm.Headers == nil {
+		imm.Headers = &extProcPb.HeaderMutation{}
+	}
+	imm.Headers.SetHeaders = append(imm.Headers.SetHeaders, envoy.GenerateHeadersMutation(set)...)
 }
 
 // sendIfNeeded sends queued responses in FULL_DUPLEX_STREAMING order: Header -> Body -> Trailer.

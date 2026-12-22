@@ -101,10 +101,14 @@ the cache without accessing Redis and combines it with the contributor's live
 local value. If no peer value is available, `Get` returns the local value.
 
 The syncer also reports the number of live replicas, this one included, as the
-largest field count among the hashes it read within `stateTTL`. The count
-changes only on a successful `Set` or `SetBatch`, so while Redis is unreachable
-the last count is kept. `concurrency-detector` divides its request capacity by
-it when `dynamicBudget` is set.
+largest live-field count among the hashes it read within `stateTTL`. A peer that
+has published a `draining:` marker is not counted: on SIGTERM the runner calls
+`StartDrain` on plugins that implement `Drainer`, and the syncer then writes that
+marker on each publication while continuing to publish its value fields so peers
+still see in-flight load finish. The count changes only on a successful `Set` or
+`SetBatch`, so while Redis is unreachable the last count is kept.
+`concurrency-detector` divides its request capacity by it when `dynamicBudget` is
+set.
 
 Request-level coordination uses separate string keys and `SET NX GET` so the
 first value stored for a request is selected atomically across EPP replicas.

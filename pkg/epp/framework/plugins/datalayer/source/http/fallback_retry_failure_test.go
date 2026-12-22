@@ -20,9 +20,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"net/url"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,15 +37,25 @@ import (
 // unfilteredErr, or with unfiltered.
 type scriptedClient struct {
 	filtered      map[string]int
+	filteredErr   error
 	unfiltered    map[string]int
 	unfilteredErr error
 	// cancelPoll, when set, cancels the poll context as the unfiltered request arrives.
 	cancelPoll context.CancelFunc
+	// blockUnfiltered holds the unfiltered request until the poll context ends.
+	blockUnfiltered bool
 }
 
 func (c scriptedClient) Get(ctx context.Context, target *url.URL, _ Addressable, _ func(io.Reader) (any, error)) (any, error) {
 	if len(target.Query()["name[]"]) > 0 {
+		if c.filteredErr != nil {
+			return nil, c.filteredErr
+		}
 		return c.filtered, nil
+	}
+	if c.blockUnfiltered {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	if c.cancelPoll != nil {
 		c.cancelPoll()
@@ -86,7 +99,9 @@ func TestFilterFallbackRetryFailure(t *testing.T) {
 		{name: "partial_answer_kept_when_retry_fails", filtered: map[string]int{"need": 1}, retryErr: boom, want: map[string]int{"need": 1}},
 		{name: "empty_answer_errors_when_retry_fails", filtered: map[string]int{}, retryErr: boom, wantErr: boom, wantMemo: true},
 		{name: "unrelated_answer_errors_when_retry_fails", filtered: map[string]int{"other_histogram": 1}, retryErr: boom, wantErr: boom, wantMemo: true},
-		{name: "cancelled_poll_errors_despite_partial_answer", filtered: map[string]int{"need": 1}, cancel: true, wantErr: context.Canceled},
+		{name: "cancelled_poll_errors_despite_partial_answer", filtered: map[string]int{"need": 1}, cancel: true, wantErr: context.Canceled, wantMemo: true},
+		// An empty filtered answer is a definitive probe verdict, whatever happens to the retry.
+		{name: "cancelled_poll_after_empty_answer_errors_and_memoizes", filtered: map[string]int{}, cancel: true, wantErr: context.Canceled, wantMemo: true},
 		{name: "partial_answer_replaced_when_retry_is_complete", filtered: map[string]int{"need": 1}, unfiltered: full, want: full, wantMemo: true},
 		{name: "partial_answer_replaced_when_retry_is_more_complete", filtered: map[string]int{"other": 1}, unfiltered: map[string]int{"need": 1}, want: map[string]int{"need": 1}, wantMemo: true},
 		{name: "partial_answer_kept_when_retry_is_empty", filtered: map[string]int{"need": 1}, unfiltered: map[string]int{}, want: map[string]int{"need": 1}},
@@ -158,4 +173,42 @@ func (c *countedScriptedClient) take() int {
 	n := c.n
 	c.n = 0
 	return n
+}
+
+// A rejected query or an incomplete filtered answer settles the probe, so the fallback is
+// memoized even when the unfiltered retry fails or runs into the poll deadline.
+func TestFilterFallbackMemoizedWhenRetryDoesNotComplete(t *testing.T) {
+	boom := errors.New("500")
+	rejected := &statusError{code: http.StatusRequestURITooLong}
+	tests := []struct {
+		name        string
+		filtered    map[string]int
+		filteredErr error
+		retryErr    error
+		deadline    bool // the unfiltered retry is held until the poll deadline passes
+		wantErr     error
+	}{
+		{name: "rejected_query_retry_fails", filteredErr: rejected, retryErr: boom, wantErr: boom},
+		{name: "rejected_query_retry_hits_deadline", filteredErr: rejected, deadline: true, wantErr: context.DeadlineExceeded},
+		{name: "partial_answer_retry_hits_deadline", filtered: map[string]int{"need": 1}, deadline: true, wantErr: context.DeadlineExceeded},
+		{name: "empty_answer_retry_hits_deadline", filtered: map[string]int{}, deadline: true, wantErr: context.DeadlineExceeded},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				ds := newFilterTestDS(scriptedClient{filtered: tc.filtered, filteredErr: tc.filteredErr, unfilteredErr: tc.retryErr, blockUnfiltered: tc.deadline},
+					WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+					WithRetryUnfilteredOnEmpty(requiredOf("need", "also")),
+				)
+				ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
+				_, err := ds.Poll(ctx, ep)
+				require.ErrorIs(t, err, tc.wantErr)
+				ds.filterFallbackMu.RLock()
+				defer ds.filterFallbackMu.RUnlock()
+				assert.Len(t, ds.filterFallbackUntil, 1, "fallback memoized")
+			})
+		})
+	}
 }

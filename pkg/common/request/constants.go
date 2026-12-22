@@ -22,6 +22,10 @@ const MaxPrefillResponseBytes = 8 << 20 // 8 MiB
 
 const (
 	RequestIDHeaderKey = "x-request-id"
+	// TraceparentHeaderKey names the W3C Trace Context header that carries the
+	// trace a request belongs to, inbound and on the forwarded request, and back
+	// to the client when the EPP is configured to return it.
+	TraceparentHeaderKey = "traceparent"
 	// EPPProfileHeaderKey names the scheduling profile the EPP must run for a
 	// request. The coordinator sets it on every phase call, Envoy routes on it,
 	// and the header-profile-handler reads it.
@@ -52,10 +56,6 @@ const (
 	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
 	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases.
 	TrustedRoutingAuthHeaderKey = "x-llm-d-trusted-routing-auth" //#nosec G101 -- HTTP header name, not a credential
-	// RenderFingerprintHeaderKey carries the render-input digest that a
-	// Loopback frontend sidecar sends on its callback calls. Workers and EPP
-	// read it, so the coordinator drops a client copy on public ingress.
-	RenderFingerprintHeaderKey = "x-render-fingerprint"
 
 	SGLangOverrideBootstrapHostHeaderKey       = "x-override-bootstrap-host"
 	SGLangOverrideBootstrapPortHeaderKey       = "x-override-bootstrap-port"
@@ -76,6 +76,8 @@ const (
 
 	// HeaderContentType names the HTTP header that carries the media type of a body.
 	HeaderContentType = "content-type"
+	// HeaderContentEncoding names the HTTP header that lists content codings applied to a body.
+	HeaderContentEncoding = "content-encoding"
 	// ContentTypeJSON is the media type of JSON bodies.
 	ContentTypeJSON = "application/json"
 	// MediaTypeEventStream is the SSE media type without optional parameters.
@@ -106,6 +108,7 @@ const (
 	FieldIncludeUsage         = "include_usage"          // stream_options field: emit a final usage-only frame
 	FieldContinuousUsageStats = "continuous_usage_stats" // stream_options field: vLLM emits usage on every frame
 	FieldEcho                 = "echo"
+	FieldSuffix               = "suffix"
 	FieldTruncatePromptTokens = "truncate_prompt_tokens" //#nosec G101 -- request field name, not a credential
 	FieldTruncationSide       = "truncation_side"
 	FieldAddSpecialTokens     = "add_special_tokens"
@@ -172,6 +175,10 @@ const (
 	FieldEnableThinking        = "enable_thinking"
 	FieldThinking              = "thinking" // Anthropic Messages thinking config
 	FieldChatTemplateThinking  = "thinking" // chat_template_kwargs reasoning switch (DeepSeek, Granite templates)
+
+	// FieldSkipReadingPrefixCache is the vLLM sampling_params field that sets
+	// whether the engine reads its prefix cache and KV connector hits.
+	FieldSkipReadingPrefixCache = "skip_reading_prefix_cache"
 
 	// SGLang bootstrap coordination fields, carried inside kv_transfer_params.
 	// The prefill pod echoes them back so the decode pod can open the bootstrap

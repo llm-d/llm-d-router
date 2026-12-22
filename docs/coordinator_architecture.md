@@ -234,9 +234,22 @@ completions prompt is already a token array). See
 | Config | [pkg/coordinator/config/](../pkg/coordinator/config/) | Viper-backed YAML + env loader. |
 | Entrypoint | [cmd/coordinator/](../cmd/coordinator/) | Wires config to the pipeline: builds each step, merges connector defaults, injects the gateway client. |
 
+### Native SGLang HTTP prefill and decode
+
+For `POST /generate`, use HTTP workers and configure a single `prefill` step
+immediately followed by a single terminal `decode` step. Both steps must use
+`kv-sglang`. Once the prefill response headers arrive, decode uses the selected
+prefill host, bootstrap room, port, and optional data-parallel rank. The
+coordinator drains the prefill stream concurrently and cancels decode if
+prefill fails.
+
+When the `render` step sets a positive `max_total_tokens`, send a flat, nonempty `input_ids`
+array. The render step cannot enforce this limit for text, embeddings, or batches.
+
 ### Pod-local vLLM frontend
 
-With `server.loopback.engine: vllm` and `pipeline.worker_protocol: grpc`,
+With `server.loopback.engine: vllm`, `pipeline.worker_protocol: grpc`, and at
+least one entry in `pipeline.steps`,
 the coordinator validates and sanitizes text requests to `/v1/chat/completions`,
 `/v1/completions`, `/v1/responses` and `/v1/messages` before forwarding them
 to the [vLLM Rust frontend](../config/manifests/vllm/patch-vllm-frontend.yaml)
@@ -335,9 +348,6 @@ routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
 and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
 forwarding the request on any leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
-A client-provided `x-render-fingerprint` is discarded on the pipeline and on the
-passthrough, because workers and EPP read the value that a Loopback frontend sidecar
-sends.
 The inference routes parse the body and drop client copies of router-owned fields.
 The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
 every inference route, and the top-level `bootstrap_host`, `bootstrap_port`,
@@ -674,12 +684,18 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | `kv-offloading` | `offloading` | vLLM `OffloadingConnector` P2P tier: prefill stores KV in its P2P tier under `remote_decoder.kv_request_id`; decode pulls it with `remote_prefiller` (`kv_request_id`, `remote_host`, `remote_port`). |
 | `kv-none` | none | No KV transfer, for non-disaggregated deployments such as `steps: [render, decode]`: decode sends `do_remote_decode: false` and `do_remote_prefill: false`, plus `prompt_token_ids` when `forward_prompt_token_ids` is set. |
 
-The `kv-sglang` `bootstrap_port` advertised to prefill pods defaults to 8998 and can be
-overridden process-wide with the `SGLANG_BOOTSTRAP_PORT` environment variable. Under
-`SGLANG_RUST_SERVER=1`, SGLang serves the KV bootstrap registry on its API HTTP port
-instead of 8998, so set `SGLANG_BOOTSTRAP_PORT` to match `--port`. The value
-is read once on the first prefill request that uses the connector; a non-integer value is
-rejected in favor of the default and logged at error level.
+The `kv-sglang` `bootstrap_port` advertised to prefill pods is set by
+`pipeline.kv_connector_params.bootstrap_port`, an optionally quoted integer in 1-65535. Any other value or
+an unknown key under `kv_connector_params` fails startup. The other connectors take no
+parameters and fail startup on a non-empty `kv_connector_params` (an empty or null map is
+accepted). It is a pipeline setting, one port per pipeline: a step that sets
+`kv_connector_params` in its `params` fails startup, and a step that overrides
+`kv_connector` builds its connector without the pipeline's params. When the key is unset, the
+`SGLANG_BOOTSTRAP_PORT` environment variable is read when the pipeline is built; a
+non-integer value there is rejected in favor of the default 8998 and logged at error
+level. Under `SGLANG_RUST_SERVER=1`, SGLang serves the KV bootstrap registry on its API
+HTTP port instead of 8998, so set `bootstrap_port` (or `SGLANG_BOOTSTRAP_PORT`) to
+match `--port`.
 
 On `POST /sglang.api.v1.SglangService/Generate`, `GenerateResponse` carries no bootstrap
 host field, so the prefill EPP reports the prefill pod on the prefill response instead.
@@ -1019,8 +1035,8 @@ prefill or decode bodies obtains a connector by name in its factory and calls th
 connector interface during `Execute`:
 
 ```go
-kvConn, err := kv.Build(kvName) // kvName from params[ParamKVConnector]
-ecConn, err := ec.Build(ecName) // ecName from params[ParamECConnector]
+kvConn, err := buildKVConnector(params)
+ecConn, err := buildECConnector(params)
 ```
 
 - `kv.Connector` ([pkg/coordinator/connectors/kv/kv.go](../pkg/coordinator/connectors/kv/kv.go)) shapes the
@@ -1079,13 +1095,14 @@ pipeline:             # connector defaults, force-stream settings + ordered step
 `pipeline.steps` is an ordered list. Steps run top to bottom, exactly as written. The
 order in the file is the execution order; there is no implicit reordering.
 
-With `steps: []` and no `server.loopback`, the coordinator registers no inference or
+With `steps: []`, the coordinator registers no inference or
 gRPC route. Every request except `/healthz` and `/readyz` goes to the
 [passthrough](api-routing.md#client-http-paths), which applies the client path allowlist and
 the gRPC method allowlist (`server.grpc_allowed_methods`). The gRPC inference methods
 (`/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream`,
 `/sglang.api.v1.SglangService/Generate`) are not in the default allowlist, so a gRPC
-deployment must list them there.
+deployment must list them there. Startup rejects `server.loopback` when `pipeline.steps`
+is empty. Use at least one step (such as `decode` with `kv-none`) instead.
 
 ### Environment overrides
 
@@ -1103,6 +1120,7 @@ connector. They must agree with the connector configured on the vLLM pods.
 | Key | Values | Default |
 | :---- | :---- | :---- |
 | `kv_connector` | `kv-nixl`, `kv-shared-storage`, `kv-sglang`, `kv-offloading`, `kv-none` | `kv-shared-storage` |
+| `kv_connector_params.bootstrap_port` | 1-65535, `kv-sglang` only | `SGLANG_BOOTSTRAP_PORT`, then 8998 |
 | `ec_connector` | `ec-nixl`, `ec-shared-storage` | `ec-shared-storage` |
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A

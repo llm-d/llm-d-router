@@ -50,9 +50,16 @@ func validatePipeline(p config.PipelineConfig) error {
 	if p.MaxStepReruns < 0 {
 		return fmt.Errorf("pipeline.max_step_reruns must not be negative, got %d", p.MaxStepReruns)
 	}
+	// Built once here so a bad map fails even when no step uses the connector.
+	if _, err := kv.Build(p.KVConnector, p.KVConnectorParams); err != nil {
+		return fmt.Errorf("pipeline: %w", err)
+	}
 	hasRender, hasPrefill := false, false
 	kvNoneStep := ""
 	for i, s := range p.Steps {
+		if _, ok := s.Params[steps.ParamKVConnectorParams]; ok {
+			return fmt.Errorf("%s: %s is not a step parameter; set pipeline.%s", s.Type, steps.ParamKVConnectorParams, steps.ParamKVConnectorParams)
+		}
 		if s.Type == asyncbroker.StepName && i > 0 {
 			return fmt.Errorf("the %q step must be the first pipeline step, found it at position %d", asyncbroker.StepName, i+1)
 		}
@@ -112,6 +119,11 @@ func mergePipelineDefaults(params map[string]any, cfg config.PipelineConfig) map
 	if _, ok := out[steps.ParamKVConnector]; !ok && cfg.KVConnector != "" {
 		out[steps.ParamKVConnector] = cfg.KVConnector
 	}
+	// The params belong to the pipeline's connector; a step that overrides
+	// kv_connector builds its own connector without them.
+	if len(cfg.KVConnectorParams) > 0 && out[steps.ParamKVConnector] == any(cfg.KVConnector) {
+		out[steps.ParamKVConnectorParams] = cfg.KVConnectorParams
+	}
 	if _, ok := out[steps.ParamECConnector]; !ok && cfg.ECConnector != "" {
 		out[steps.ParamECConnector] = cfg.ECConnector
 	}
@@ -161,4 +173,33 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	}
 	p.SetMaxStepReruns(cfg.Pipeline.MaxStepReruns)
 	return p, nil
+}
+
+type kvConnectorNamer interface {
+	KVConnectorName() string
+}
+
+// SupportsSGLangHTTPGenerate reports whether the resolved pipeline can serve native SGLang /generate requests.
+func SupportsSGLangHTTPGenerate(pipelineSteps []pipeline.Step, workerProtocol string) bool {
+	if workerProtocol == config.WorkerProtocolGRPC || len(pipelineSteps) < 2 {
+		return false
+	}
+	pairStart := len(pipelineSteps) - 2
+	for _, step := range pipelineSteps[:pairStart] {
+		switch step.Name() {
+		case asyncbroker.StepName, steps.ConditionalDecodeStepName, steps.PrefillStepName, steps.DecodeStepName:
+			return false
+		}
+	}
+	pair := pipelineSteps[pairStart:]
+	if pair[0].Name() != steps.PrefillStepName || pair[1].Name() != steps.DecodeStepName {
+		return false
+	}
+	for _, step := range pair {
+		conn, ok := step.(kvConnectorNamer)
+		if !ok || conn.KVConnectorName() != kv.SGLang {
+			return false
+		}
+	}
+	return true
 }

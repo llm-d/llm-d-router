@@ -223,11 +223,11 @@ router:
           key: password
 ```
 
-The chart appends the selected syncer plugin (and `k8s-peer-discovery` for `p2p`) to the selected `llm-d.ai/v1` EPP config, populates `dataLayer.crossReplica`, and sets `--allow-experimental-plugins=true`. In active-active mode (when no active-passive mode is configured), it also passes `--ha-enable-leader-election=false` and defaults to a `RollingUpdate` strategy with zero unavailable replicas.
+The chart appends the selected syncer plugin (and `k8s-peer-discovery` for `p2p`) to the selected `llm-d.ai/v1` EPP config, populates `dataLayer.crossReplica`, and sets `--allow-experimental-plugins=true`. When the `flowControl` feature gate is enabled in the config's `featureGates` or `router.epp.flags.feature-gates`, it also sets `flowControl.crossReplica` to the same syncer, `syncInterval`, and `publishTimeout`, so replicas share [queued demand per priority band](../../pkg/epp/flowcontrol/README.md#publishing-priority-band-demand). In active-active mode (when no active-passive mode is configured), it also passes `--ha-enable-leader-election=false` and defaults to a `RollingUpdate` strategy with zero unavailable replicas.
 
 In standalone Envoy `mode: service`, active-active configuration creates a `<release>-epp-discovery` headless Service so Envoy resolves Ready EPP pod addresses via `STRICT_DNS` and balances requests across them, including replicas added by scale-up. The chart enables EPP's gRPC health service for Envoy's active health checks; `router.epp.flags.health-checking` cannot be `false` in this mode. Upgrading an existing standalone Envoy service release with multiple active replicas or autoscaling fails if `health-checking: false` is set; remove that flag or set it to `true` before upgrading. The EPP `ClusterIP` Service is retained so enabling discovery upgrades an existing release without changing its immutable Service address. Agentgateway uses the EPP `ClusterIP` Service.
 
-The unmodified `default-plugins.yaml` and `optimized-baseline` profiles share capped recent approximate prefix-cache windows, while sharing in-flight load requires selecting a consumer such as `active-request-scorer` (or `payload-agnostic.yaml`) in the scheduling profile with `syncCrossReplicaState` left at its default `true`. Automatic configuration supports `llm-d.ai/v1` built-in, structured `pluginsConfig`, and selected raw `pluginsCustomConfig` files, and rejects configs that already define the syncer plugin, `dataLayer.crossReplica`, or (for `p2p`) `dataLayer.discovery.peers`.
+The unmodified `default-plugins.yaml` and `optimized-baseline` profiles share capped recent approximate prefix-cache windows, while sharing in-flight load requires selecting a consumer such as `active-request-scorer` (or `payload-agnostic.yaml`) in the scheduling profile with `syncCrossReplicaState` left at its default `true`. Automatic configuration supports `llm-d.ai/v1` built-in, structured `pluginsConfig`, and selected raw `pluginsCustomConfig` files, and rejects configs that already define the syncer plugin, `dataLayer.crossReplica`, `flowControl.crossReplica`, or (for `p2p`) `dataLayer.discovery.peers`.
 
 For `redis`, `passwordSecretRef` exposes the Secret key as `EPP_REDIS_PASSWORD` and sets the plugin's `passwordEnv` without writing credentials to the ConfigMap. Omit `passwordSecretRef` for Redis without authentication, and restart EPP pods after rotating an environment-based password. Manual plugin configurations can use `passwordFile` with `router.epp.volumes` and `router.epp.volumeMounts`.
 
@@ -334,19 +334,20 @@ OOM kills during large or concurrent uploads.
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
-| `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
+| `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, vertexai-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
 | `router.epp.grpcAllowedMethods` | gRPC methods that a client may call in addition to the methods that a parser claims and the health checks. Each entry is a full method name, such as `/vllm.Control/GetModelInfo`. See [gRPC methods](#grpc-methods). | `[]` |
 | `router.epp.bodyFieldsSanitizationPolicy` | How the EPP handles client copies of router-owned body fields: `strip`, `reject`, or `trustCaller`. Empty keeps the EPP default, `strip`. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
 | `router.epp.metricsDataSource.scheme` | Scheme EPP uses to scrape model server metrics (`http` or `https`). | `http` |
 | `router.epp.metricsDataSource.path` | URL path on model server pods that serves Prometheus metrics. | `/metrics` |
 | `router.epp.metricsDataSource.port` | Port override for model server metrics scrapes (1-65535), such as `8000` when inference uses gRPC on `50051`. Unset scrapes each endpoint's inference port. Do not set on multi-port data-parallel pools. | `null` |
+| `router.epp.metricsDataSource.filterByQueryParam` | Send `name[]` query parameters so model servers return only the metric families the EPP reads. Unset keeps the EPP default, `true`. Set `false` for a server or proxy that mishandles `name[]`. Applies to the built-in configs; a config in `pluginsConfig` or `pluginsCustomConfig` sets `filterByQueryParam` on its own `metrics-data-source`. | `null` |
 | `router.epp.metricsDataSource.insecureSkipVerify` | Skip TLS certificate verification when `router.epp.metricsDataSource.scheme` is `https`. | `true` |
 | `router.epp.replicas` | Number of EPP replicas. Set > 1 to enable multi-replica EPP. Ignored when `router.epp.autoscaling.enabled` is `true`. | `1` |
 | `router.epp.haMode` | `leader-elected` or `all-active`. Empty preserves automatic election for fixed replicas > 1, except when `crossReplica.enabled` is true without an active-passive mode. Explicit modes must agree with the leader-election flag and cannot be combined with priority routing or GKE preferred backends. | `""` |
 | `router.epp.crossReplica.enabled` | Enable Alpha cross-replica state synchronization (`p2p` or `redis`) and allow experimental plugins. Defaults to `all-active` mode unless an active-passive mode (`leader-elected`, `priorityRouting`, or GKE `preferredBackends`) is configured. | `false` |
 | `router.epp.crossReplica.type` | Syncer backend: `redis` (default for backwards compatibility) or `p2p` (recommended unless already operating Redis 7.4+). | `redis` |
-| `router.epp.crossReplica.syncInterval` | Endpoint publication tick interval. Empty defaults to `20ms` for `p2p` and `200ms` for `redis`. A full publication cycle can take longer. | `""` (`20ms` for `p2p`, `200ms` for `redis`) |
-| `router.epp.crossReplica.publishTimeout` | Timeout shared by contributors for one endpoint publication or deletion with `redis-syncer` (unused by `p2p-syncer`). Must be positive. | `1s` |
+| `router.epp.crossReplica.syncInterval` | Publication tick interval for endpoint state and, with the `flowControl` feature gate, priority band demand. Empty defaults to `20ms` for `p2p` and `200ms` for `redis`. A full publication cycle can take longer. | `""` (`20ms` for `p2p`, `200ms` for `redis`) |
+| `router.epp.crossReplica.publishTimeout` | With `redis-syncer`, timeout applied per 100-endpoint batch chunk per contributor during publication, and shared across contributors during endpoint deletion. Ignored by `p2p-syncer` writes and deletes, though endpoint removal still waits this long before logging a slow import cancellation. Must be positive. | `1s` |
 | `router.epp.crossReplica.p2p.port` | Plaintext TCP gRPC port EPP listens on for `p2p-syncer` (1-65535). Must not conflict with `extProcPort`, `grpcHealthPort`, or `metricsPort`. Isolate with a NetworkPolicy. | `9005` |
 | `router.epp.crossReplica.p2p.stateTTL` | Expiration of each peer replica's state after its last P2P message; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.p2p.refreshInterval` | Maximum interval between resends of unchanged values and empty heartbeats in `p2p-syncer`; must be shorter than `stateTTL`. | `100ms` |
@@ -355,7 +356,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.crossReplica.redis.stateTTL` | Expiration of each replica's endpoint state in Redis. Must exceed the observed successful per-endpoint refresh interval with margin for Redis latency; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.redis.coordinationTTL` | Request-level coordination value expiration; minimum `1ms`. | `180s` |
 | `router.epp.crossReplica.redis.passwordSecretRef` | Existing Secret reference with `name` and `key`, exposed through the plugin's `passwordEnv`. | `{}` |
-| `router.epp.deploymentStrategy` | Overrides the EPP Deployment's `spec.strategy`. Defaults to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1` for active-active deployments (`haMode: all-active`, `crossReplica.enabled` without an active-passive mode, or autoscaling); otherwise `{type: Recreate}`. See [Multi-replica EPP and Helm `--wait`](#multi-replica-epp-and-helm---wait). | Mode-dependent |
+| `router.epp.deploymentStrategy` | Overrides the EPP Deployment's `spec.strategy`. Defaults to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1` for active-active deployments (`haMode: all-active`, `crossReplica.enabled` without an active-passive mode, autoscaling, or fixed `replicas > 1` with `flags.ha-enable-leader-election: false` and neither `priorityRouting` nor GKE `preferredBackends`); otherwise `{type: Recreate}`. See [Multi-replica EPP and Helm `--wait`](#multi-replica-epp-and-helm---wait). | Mode-dependent |
 | `router.epp.minReadySeconds` | Seconds an EPP pod must stay Ready before it counts as available. Explicit `0` counts it immediately. StatefulSets accept non-negative int32 values. With `Parallel` pod management on Kubernetes 1.31, this affects `status.availableReplicas` without delaying the next pod replacement. Deployments accept `0` to `599` because the value must be below `progressDeadlineSeconds`. | `10` with [priority routing](../../docs/operations.md#priority-routing-standalone-service-mode), `0` otherwise |
 | `router.epp.autoscaling.enabled` | Enable Horizontal Pod Autoscaler (HPA v2) for the EPP Deployment. Requires active-active mode (`router.epp.flags.ha-enable-leader-election` must not be `true`). See [Horizontal Pod Autoscaling (HPA)](../../docs/operations.md#horizontal-pod-autoscaling-hpa). | `false` |
 | `router.epp.autoscaling.minReplicas` | Minimum number of EPP replicas for the HPA. | `1` |
@@ -376,6 +377,7 @@ OOM kills during large or concurrent uploads.
 | `router.extraServicePorts` | Extra ports to expose on the EPP Service. | `[]` |
 | `router.clusterDomain` | Kubernetes cluster DNS domain used to build in-cluster Service FQDNs. | `cluster.local` |
 | `router.imagePullSecrets` | Secrets holding credentials for pulling images from private registries. | `[]` |
+| `router.callerAuth.secretName` | Existing Secret whose key `secret` holds the shared key for Coordinator calls. Empty mounts no Secret. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
 | `router.epp.flags` | Map of command-line flags passed directly to the EPP binary. | `{}` |
 | `router.epp.nodeSelector` | Node selector for EPP pods. | `{}` |
 | `router.epp.affinity` | Affinity rules for EPP pods. | `{}` |
@@ -723,7 +725,23 @@ A pool whose only parser is `passthrough-parser` has no claimed method. The char
 
 The Coordinator writes KV transfer fields into the requests that it sends through the gateway. An EPP drops these fields by default, because a client can also send them.
 
-To sanitize direct clients, set `requestHandler.trustedCallerAuth` with a shared secret in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`. When only the Coordinator can send requests to the gateway or standalone proxy in front of this EPP, set `trustCaller` without a shared secret:
+To keep the fields of Coordinator requests and still sanitize direct clients, create a Secret whose key `secret` holds a shared key, and name it in `router.callerAuth.secretName`:
+
+```sh
+kubectl create secret generic caller-auth --from-literal=secret="$(openssl rand -hex 32)"
+```
+
+```yaml
+router:
+  callerAuth:
+    secretName: caller-auth
+```
+
+The chart mounts the key `secret` of the Secret at `/etc/llm-d/caller-auth/secret` in the EPP and, with `router.coordinator.enabled`, in the Coordinator. It sets `gateway.auth_secret_file` in the Coordinator config and `requestHandler.trustedCallerAuth.secretFile` in the built-in EPP configs. The value cannot be combined with `router.epp.bodyFieldsSanitizationPolicy: trustCaller`. The Coordinator signs each call, and the EPP keeps the fields only on a signed call. On a call without a valid signature, the EPP removes the fields under the default `strip` policy, and the response is still `200`. With `router.epp.bodyFieldsSanitizationPolicy: reject`, the EPP returns `400` when such a call carries the fields. With `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`, set `requestHandler.trustedCallerAuth.secretFile: /etc/llm-d/caller-auth/secret` in that config.
+
+The Secret value can hold more than one key, one on each line: the Coordinator signs with the first line, and the EPP accepts each line. The EPP and the Coordinator read the Secret at startup, so restart them after a change of the Secret.
+
+When only the Coordinator can send requests to the gateway or standalone proxy in front of this EPP, set `trustCaller` without a shared secret:
 
 ```yaml
 router:
@@ -779,9 +797,10 @@ A `NetworkPolicy` with `policyTypes: ["Ingress"]` closes each port of the select
 
 | **Peer** | **Reason** | **Selector** |
 | :--- | :--- | :--- |
-| Gateway data plane | Sends the inference requests. The Coordinator also sends its requests through the gateway. | The gateway pods. For a load balancer outside the cluster, use `ipBlock` entries with the ranges of the load balancer and of its health checks. |
+| Gateway data plane | Sends the inference requests. The Coordinator sends its encode, prefill and decode calls through the gateway. | The gateway pods. For a load balancer outside the cluster, use `ipBlock` entries with the ranges of the load balancer and of its health checks. |
 | EPP | Scrapes metrics on the target port, or on `router.epp.metricsDataSource.port` when it is set. | `llm-d-router-gateway: <router.fullnameOverride or release>-epp` in gateway mode, `llm-d-router-standalone: <router.fullnameOverride or release>-epp` in standalone mode. |
 | Standalone proxy | Sends the inference requests. In `sidecar` mode it runs in the EPP pod. | In `service` mode, `llm-d-router-proxy: <router.fullnameOverride or release>-proxy`. |
+| Coordinator | Calls the `/render` endpoints of the model server pods when `router.coordinator.renderService.enabled` is `true`. | `llm-d-router-coordinator: <router.fullnameOverride or release>-coordinator`, on `router.coordinator.renderService.targetPort`. |
 | Model server pods of another pool | Prefill, decode, and encode pods exchange KV blocks and encoder outputs. A decode pod with a P/D sidecar calls the prefill pods. | The labels of each pool. |
 | Monitoring | Scrapes the model server metrics. | The Prometheus pods or their namespace. |
 
@@ -801,7 +820,7 @@ Settings for managing the `InferencePool` Kubernetes resource and optional `Infe
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
 | `router.inferencePool.create` | Whether to create the `InferencePool` resource. Set to `false` in standalone mode for Service-backed routing. | `true` |
-| `router.inferencePool.failureMode` | EPP failure mode when external processing fails (configured on the pool). Options: `[FailOpen, FailClosed]`. | `FailOpen` |
+| `router.inferencePool.failureMode` | EPP failure mode when external processing fails (configured on the pool). Options: `[FailOpen, FailClose]`. | `FailOpen` |
 | `router.inferenceObjectives` | List of names and priorities to create optional `InferenceObjective` resources. | `[]` |
 
 #### Complete InferencePool & InferenceObjectives Example
@@ -811,8 +830,8 @@ router:
   inferencePool:
     # Enable or disable InferencePool resource creation (false in standalone service-backed mode)
     create: true
-    # If EPP fails to process the request, route anyway (FailOpen) or fail the request (FailClosed)
-    failureMode: FailClosed
+    # If EPP fails to process the request, route anyway (FailOpen) or fail the request (FailClose)
+    failureMode: FailClose
   
   # Optional: Define InferenceObjective(s) for this InferencePool
   inferenceObjectives:
@@ -1113,11 +1132,12 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
-| `router.proxy.enabled` | Enable the proxy (Envoy or Agentgateway) in front of EPP. | `false` |
+| `router.proxy.enabled` | Enable the proxy (Envoy or Agentgateway) in front of EPP (`routerlib` defaults to `false`). | `true` |
 | `router.proxy.proxyType` | Type of proxy. Options: `[envoy, agentgateway]`. | `envoy` |
 | `router.proxy.mode` | Proxy deployment mode. `sidecar` runs the proxy in the EPP pod; `service` runs it as its own horizontally scalable Deployment and Service reaching EPP over the EPP Service. | `sidecar` |
 | `router.proxy.replicas` | Replica count for the proxy Deployment when `mode=service`. Ignored when `router.proxy.autoscaling.enabled` is `true`. | `2` |
-| `router.proxy.terminationGracePeriodSeconds` | Grace period (seconds) before SIGKILL on the proxy pod. Applies in service mode only: in sidecar mode the proxy shares the EPP pod, so `router.epp.terminationGracePeriodSeconds` controls the grace period for both containers. Gives Envoy's 60s draining window time to complete and allows in-flight connections to drain. | `70` |
+| `router.proxy.terminationGracePeriodSeconds` | Grace period (seconds) before SIGKILL on the proxy pod. Applies in service mode only: in sidecar mode the proxy shares the EPP pod, so `router.epp.terminationGracePeriodSeconds` controls the grace period for both containers. | `70` |
+| `router.proxy.gracefulDrain.enabled` | Opt in to waiting for active inference requests during standalone Envoy proxy shutdown in service mode. See [Standalone Envoy Proxy Graceful Drain](../../docs/operations.md#standalone-envoy-proxy-graceful-drain). | `false` |
 | `router.proxy.deploymentStrategy` | Overrides the proxy Deployment's `spec.strategy` when `mode=service`. Unset leaves the Kubernetes default (`RollingUpdate` with 25% `maxUnavailable`, which can drop serving proxies before their replacements are Ready). Ignored in sidecar mode, where `router.epp.deploymentStrategy` governs the shared pod. | `null` |
 | `router.proxy.minReadySeconds` | `spec.minReadySeconds` for the proxy Deployment when `mode=service`. Accepts whole numbers from `0` to `599`. Ignored in sidecar mode. | `null` |
 | `router.proxy.nodeSelector` | Node selector for the proxy Deployment when `mode=service`. In sidecar mode the proxy shares the EPP pod. | `{}` |
@@ -1129,7 +1149,7 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.podAnnotations` | Annotations added to the proxy pod template when `mode=service`. | `{}` |
 | `router.proxy.podSecurityContext` | Pod-level `securityContext` for the proxy Deployment when `mode=service`. | `{}` |
 | `router.proxy.podDisruptionBudget` | PodDisruptionBudget for the service-mode proxy Deployment: `{enabled, minAvailable | maxUnavailable}`. Ignored in sidecar mode (the EPP budget governs the shared pod). Same single-replica rule as `router.epp.podDisruptionBudget`. | `{}` |
-| `router.proxy.lifecycle` | Container lifecycle for the proxy container, rendered verbatim in both sidecar and service mode. Unset or null keeps the default preStop sleep of 5 seconds rendered on Kubernetes >= 1.30; an empty map (`{}`) disables the hook and renders no lifecycle. For preStop drains that outlast the default window, raise the grace period: `router.epp.terminationGracePeriodSeconds` in sidecar mode, `router.proxy.terminationGracePeriodSeconds` in service mode. | `null` |
+| `router.proxy.lifecycle` | Container lifecycle for the proxy container, rendered verbatim in both sidecar and service mode. Unset or null keeps the default preStop sleep of 5 seconds on Kubernetes >= 1.30. An empty map (`{}`) disables the hook. Allow time for custom preStop hooks in both the Pod and liveness probe grace periods. | `null` |
 | `router.proxy.autoscaling.enabled` | Enable Horizontal Pod Autoscaler (HPA v2) for the proxy Deployment when `mode=service`. See [Standalone Proxy Autoscaling (Service Mode)](../../docs/operations.md#standalone-proxy-autoscaling-service-mode). | `false` |
 | `router.proxy.autoscaling.minReplicas` | Minimum number of proxy replicas for the HPA. | `1` |
 | `router.proxy.autoscaling.maxReplicas` | Maximum number of proxy replicas for the HPA. Must be greater than or equal to `minReplicas`. | `5` |
@@ -1143,9 +1163,9 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.extraRoutes` | Envoy routes matched before the default route, rendered verbatim. Envoy sends a route's requests to EPP unless the route disables the `envoy.filters.http.ext_proc` filter. Applies to `proxyType=envoy` only. | `[]` |
 | `router.proxy.priorityRouting.enabled` | Enable Envoy Priority Routing for the `ext_proc` cluster (requires `mode=service`). Deploys EPP as a `StatefulSet` with a headless Service and disables leader election. See [Priority Routing](../../docs/operations.md#priority-routing-standalone-service-mode). | `false` |
 | `router.proxy.priorityRouting.primaryReplicas` | Number of active EPP pod ordinals in Priority 0 when `priorityRouting.enabled` is `true`. | `1` |
-| `router.proxy.priorityRouting.standbyReplicas` | Number of standby EPP pod ordinals in Priority 1 when `priorityRouting.enabled` is `true`. | `1` |
+| `router.proxy.priorityRouting.standbyReplicas` | Number of Priority 1 EPP pods. Envoy uses one ClusterIP Service per standby ordinal. | `1` |
 | `router.proxy.priorityRouting.connectTimeout` | Connection timeout for the `ext_proc` cluster when `priorityRouting.enabled` is `true`. | `"0.250s"` |
-| `router.proxy.priorityRouting.dnsRefreshRate` | DNS resolution refresh rate for headless EPP endpoints when `priorityRouting.enabled` is `true`. | `"5s"` |
+| `router.proxy.priorityRouting.dnsRefreshRate` | DNS refresh interval for primary pod names and standby Service names. | `"5s"` |
 | `router.proxy.priorityRouting.healthyPanicThreshold` | Panic threshold percentage during primary ejection. Ignored when `router.proxy.failOpen` is `true`, where the `ext_proc` cluster never enters panic mode. | `10.0` |
 | `router.proxy.dnsRefreshRate` | DNS refresh interval for discovering all-active EPP pods when `mode=service`. | `"1s"` |
 | `router.proxy.healthCheckInterval` | Active gRPC health check probe interval for the Envoy `ext_proc` cluster. | `"5s"` |
@@ -1153,6 +1173,7 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.healthCheckUnhealthyThreshold` | Failed probes required before Envoy marks an EPP endpoint unhealthy. | `2` |
 | `router.proxy.healthCheckHealthyThreshold` | Passing probes required before Envoy marks an EPP endpoint healthy. | `1` |
 | `router.proxy.healthCheckNoTrafficInterval` | Probe interval while the `ext_proc` cluster has not carried traffic (such as after an EPP pod starts). Empty uses `healthCheckInterval`. | `"1s"` |
+| `router.proxy.healthCheckUnhealthyInterval` | Envoy probe interval for unhealthy EPP endpoints after the `ext_proc` cluster has carried traffic. Empty uses `healthCheckInterval`. | `""` |
 | `router.proxy.tracing.enabled` | Enable OpenTelemetry tracing in Envoy. Envoy creates a span per request on the main listener and propagates the trace context on the ext_proc gRPC stream to EPP, so EPP spans (`router.tracing.enabled`) join the request trace. Applies to `proxyType=envoy` only. | `false` |
 | `router.proxy.tracing.collectorEndpoint` | OTLP gRPC collector endpoint (`host:port`, scheme optional, port defaults to `4317`) for Envoy spans. Falls back to `router.tracing.otelExporterEndpoint` when empty. | `""` |
 | `router.proxy.tracing.serviceName` | `service.name` reported on Envoy spans. | `envoy-proxy` |
@@ -1164,7 +1185,7 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.args` | Sidecar container arguments. | `[]` |
 | `router.proxy.env` | Sidecar container environment variables. | `[]` |
 | `router.proxy.ports` | Sidecar container ports. | `[]` |
-| `router.proxy.livenessProbe` | Sidecar container liveness probe. | `{}` |
+| `router.proxy.livenessProbe` | Liveness probe in sidecar and service modes. Omit or set to `null` to use the preset's probe. Supply a complete Kubernetes probe to replace it, or `{}` to disable it. To change only the restart grace period, set `router.proxy.presets.envoy.livenessProbe.terminationGracePeriodSeconds`. If your Envoy configuration removes the health check listener, override or disable this probe and update `router.proxy.readinessProbe` as well. | Envoy uses HTTP GET `/ready` on port `19001` every 10s after a 10s initial delay, with a 2s timeout. Three consecutive failures trigger a restart with a 10s termination grace period, including preStop. Normal Pod termination uses the Pod grace period. Agentgateway has no default liveness probe. |
 | `router.proxy.readinessProbe` | Sidecar container readiness probe. | `{}` |
 | `router.proxy.resources` | Sidecar container resource requests and limits. | `{}` |
 | `router.proxy.volumeMounts` | Sidecar container volume mounts. | `[]` |
@@ -1194,4 +1215,131 @@ router:
         memory: 4Gi
       limits:
         memory: 8Gi
+```
+
+#### Coordinator for Disaggregated Serving (`router.coordinator.*`)
+
+`router.coordinator.enabled: true` deploys the [coordinator](../../cmd/coordinator). This section describes the standalone chart; [Coordinator behind a Gateway](#coordinator-behind-a-gateway) describes the differences of the gateway chart. The coordinator splits each client request into calls (for example prefill, then decode with the prefill's KV transfer parameters) and sends every call back through the proxy, which picks the call's endpoint with the EPP. The proxy then has two listeners:
+
+- `vllm` (8081), for clients: every request goes to the coordinator, without EPP. `router.proxy.extraRoutes` stay on this listener, without their `ext_proc` settings. An extra route cannot send to `original_destination_cluster`, because no EPP picks its destination.
+- `gateway` (`router.coordinator.gatewayPort`), for the coordinator's calls: `ext_proc` against the EPP of the release. The proxy Service gets a port named `gateway`, and the coordinator's `gateway.address` defaults to it.
+
+The coordinator requires `router.proxy.enabled=true`, `proxyType=envoy`, `mode=service` and `failOpen=false`: a call that skipped EPP would reach a model server without its scheduling profile. The chart renders a Deployment, a ConfigMap and a headless Service named `<release>-coordinator`; the proxy resolves the Ready coordinator pods through that Service. The coordinator pods do not call the Kubernetes API and run without a ServiceAccount token unless `serviceAccountName` is set.
+
+The EPP must keep the body fields that the coordinator writes, as [EPP behind a Coordinator](#epp-behind-a-coordinator) describes. The chart fails to render when the EPP drops them. Set `router.callerAuth.secretName`. The `gateway` port is on the proxy Service, so a client in the cluster can send a request to it with a profile header. Use `trustCaller` only when a `NetworkPolicy` or an equal control lets only the coordinator pods reach that port.
+
+| **Parameter Name** | **Description** | **Default** |
+| :--- | :--- | :--- |
+| `router.coordinator.enabled` | Deploy the coordinator and switch the Envoy proxy to the two listeners above. | `false` |
+| `router.coordinator.replicas` | Coordinator replicas. | `2` |
+| `router.coordinator.image.registry` / `repository` / `tag` / `digest` / `pullPolicy` | Coordinator image. A digest replaces the tag, as for `router.epp.image`. | `ghcr.io/llm-d` / `llm-d-router-coordinator` / `main` / `""` / `Always` |
+| `router.coordinator.port` | Inference listener port; sets `server.listen_addr`. | `8081` |
+| `router.coordinator.metricsPort` | Prometheus `/metrics` port; sets `server.metrics_port`. `0` serves no metrics. | `9090` |
+| `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The standalone proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` in the standalone chart; `false` in the gateway chart, which rejects `true` |
+| `router.coordinator.gatewayPort` | Standalone chart: proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |
+| `router.coordinator.roles.<role>.enabled` | Schedule the role (`encode`, `prefill` or `decode`). The built-in EPP config requires `decode`. | `false` for `encode`, `true` for `prefill` and `decode` |
+| `router.coordinator.roles.<role>.plugins` | Plugins that the role declares in the built-in EPP config, as `name: {type, parameters}`. A plugin that two roles declare must be equal in both. Set a name to `null` to drop a default. | `queue-scorer` |
+| `router.coordinator.roles.<role>.profile` | The scheduling profile of the role: a list of `{pluginRef, weight}` that names filters, scorers and a picker from `plugins` or `router.epp.sharedPlugins`. | `queue-scorer` |
+| `router.coordinator.renderService.enabled` | Render a Service `<release>-render` over the model server pods, for the `render` step of the coordinator. A `render` step without `params.address` gets the address of this Service. Without the Service, the chart rejects such a step. | `false` |
+| `router.coordinator.renderService.matchLabels` | Labels added to `router.modelServers.matchLabels` to select the pods that serve the vLLM `/render` endpoints. On a shared key, `router.modelServers.matchLabels` has precedence. Set the role label to the value on your pods when they have a combined role, such as `prefill-decode`. For a pipeline without the prefill role, set it to `decode`, or to `null` to select every pod of `router.modelServers.matchLabels`; an empty map keeps the default. With the built-in EPP config, the chart rejects the label of a role that is not enabled. | `llm-d.ai/role: prefill` |
+| `router.coordinator.renderService.port` | Port of the Service. | `8000` |
+| `router.coordinator.renderService.targetPort` | HTTP port of the pods. Required when `router.modelServers.protocol` is `grpc`. | first `router.modelServers.targetPorts` entry |
+| `router.coordinator.upstreamIdleTimeout` | How long the proxy keeps an idle connection to a coordinator pod. Keep it below the coordinator's `server.read_timeout`. | `25s` |
+| `router.coordinator.config` | The coordinator config (`coordinator.yaml`), rendered as YAML; see [config/coordinator/coordinator.yaml](../coordinator/coordinator.yaml). `server.listen_addr`, `server.metrics_port` and `server.secure_serving` are set by the chart; `gateway.address` defaults to this release's proxy, port `gatewayPort`, in the standalone chart and is required in the gateway chart, `gateway.auth_secret_file` defaults to the `router.callerAuth` Secret when one is set, and `params.address` of a `render` step defaults to the render Service when `renderService.enabled` is `true`. | prefill and decode steps over `kv-nixl` |
+| `router.coordinator.terminationGracePeriodSeconds` | Grace period before SIGKILL. Must exceed the preStop sleep plus the coordinator's `server.drain_timeout` and `server.shutdown_timeout`. | `70` |
+| `router.coordinator.lifecycle` | Container lifecycle, rendered verbatim. Unset renders a 15-second preStop sleep on Kubernetes >= 1.30, so the proxy or the Gateway drops a terminating pod before it stops taking requests; `{}` renders none. | `null` |
+| `router.coordinator.deploymentStrategy`, `minReadySeconds`, `podDisruptionBudget` | As the `router.proxy.*` settings of the same names. | unset |
+| `router.coordinator.serviceAccountName`, `extraArgs`, `env`, `resources`, `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`, `podSecurityContext`, `securityContext` | Coordinator pod and container settings. Topology spread constraints select `llm-d-router-coordinator: <release>-coordinator`. | see `values.yaml` |
+
+##### Roles and the EPP config
+
+The coordinator sets the `x-llm-d-epp-profile` header to the role of each call: `encode`, `prefill` or `decode`. The EPP of the release takes every call and runs the scheduling profile that the header names. A call without the header runs the `decode` profile. One pool, `router.modelServers.matchLabels`, holds the pods of every role, and each profile keeps the pods whose `llm-d.ai/role` label fits its role.
+
+The built-in EPP config, `default-plugins.yaml`, has one profile for each enabled role, built from `router.coordinator.roles.<role>.plugins` and `profile`. It adds a role filter to each profile and the `header-profile-handler` plugin, which has Alpha stability and requires `router.epp.flags.allow-experimental-plugins=true` (`router.epp.crossReplica.enabled` sets it). With the `prefill` role, the handler reports the prefill pod on the prefill response (`prefillProfile: prefill`), and with `router.modelServers.type: sglang` also its rank (`reportPrefillRank: true`), for the SGLang gRPC prefill step. With the built-in config, each `encode` or `prefill` step in `config.pipeline.steps` requires its role. The built-in `payload-agnostic.yaml` has no role profiles, and the chart rejects it with the coordinator. Plugins that every role needs, such as a rollout screener, go in `router.epp.sharedPlugins`. The built-in config does not support `router.latencyPredictor.enabled`. A config set in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig` replaces the built-in config.
+
+The example schedules prefill by queue depth and decode by prefix cache, then by queue depth.
+
+```yaml
+router:
+  callerAuth:
+    secretName: caller-auth
+  inferencePool:
+    create: false
+  modelServers:
+    matchLabels:
+      app: my-model
+  epp:
+    flags:
+      allow-experimental-plugins: true   # header-profile-handler is Alpha
+  proxy:
+    enabled: true
+    mode: service
+    failOpen: false
+  coordinator:
+    enabled: true
+    roles:
+      decode:
+        plugins:
+          prefix-cache-scorer:
+            type: prefix-cache-scorer
+        profile:
+          - pluginRef: prefix-cache-scorer
+            weight: 3
+          - pluginRef: queue-scorer
+            weight: 1
+    config:
+      pipeline:
+        kv_connector: kv-nixl
+        steps:
+          - type: prefill
+          - type: decode
+```
+
+##### Coordinator behind a Gateway
+
+In the `llm-d-router-gateway` chart, `router.coordinator.enabled: true` deploys the coordinator behind the Gateway. The coordinator objects, the roles, the EPP config and the caller authentication are the same as in the standalone chart. These parts differ:
+
+- `router.coordinator.config.gateway.address` is required. It is the address of the Gateway, to which the coordinator sends its calls.
+- `router.inferencePool.failureMode` must be `FailClose`: a call that skipped EPP would reach a model server without its scheduling profile. With `router.inferencePool.create: false`, the chart cannot check this: set `FailClose` on the `InferencePool` that you create.
+- `router.coordinator.secureServing` must be `false`, the default of this chart: a Gateway cannot verify the self-signed certificate of the coordinator. The port of the coordinator Service has `appProtocol: kubernetes.io/h2c`, because gRPC calls need HTTP/2.
+- Caller authentication is required, and the chart rejects `trustCaller`: clients and the coordinator share the listener of the Gateway.
+- The `<release>-coordinator` Service has a cluster IP.
+- `router.proxy`, `router.coordinator.gatewayPort` and `router.coordinator.upstreamIdleTimeout` have no effect.
+
+With `httpRoute.create: true`, the chart renders these `HTTPRoute` objects, all with the same path matches and the same `httpRoute.headerMatches`:
+
+| `HTTPRoute` | Requests | Backend |
+| :--- | :--- | :--- |
+| `<release>` | Client requests. | The `<release>-coordinator` Service |
+| `<release>-<profile>` | Calls of the coordinator, matched by the `x-llm-d-epp-profile` header. One route for each role, and one for the `profile` of each `omni-stage` step, which must be valid in an object name. | The `InferencePool` of the release |
+
+Without `httpRoute.create`, create equal routes. A call whose profile has no route matches the client route and goes back to the coordinator.
+
+In the two charts, an `omni-stage` step adds its path, `/v1/run`, to the built-in EPP config and to the generated routes. With a custom EPP config, add the path to `requestHandler.httpAllowedPaths`.
+
+A client that sets the `x-llm-d-epp-profile` header reaches the EPP without the coordinator. `router.callerAuth.secretName` protects the body fields that the coordinator writes.
+
+With `provider.name: gke`, the chart renders no `HealthCheckPolicy` and no `GCPBackendPolicy` for the coordinator Service. Create them: the coordinator serves its readiness at `/readyz` on `router.coordinator.port`.
+
+```yaml
+router:
+  callerAuth:
+    secretName: caller-auth
+  inferencePool:
+    failureMode: FailClose
+  modelServers:
+    matchLabels:
+      app: my-model
+  epp:
+    flags:
+      allow-experimental-plugins: true   # header-profile-handler is Alpha
+  coordinator:
+    enabled: true
+    config:
+      gateway:
+        address: http://inference-gateway-istio.my-namespace.svc.cluster.local
+httpRoute:
+  create: true
+provider:
+  name: istio   # Istio names the Service of a Gateway <gateway>-istio
 ```

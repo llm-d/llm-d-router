@@ -7,7 +7,8 @@
 `InferenceRequestBody.TokenizedRequest` for downstream consumers (scorers,
 filters, other data producers).
 
-Implements `requesthandling.DataProducer`. By default it runs after screeners,
+Implements `requesthandling.DataProducer` (and `requesthandling.ResponseBodyProcessor`
+with `ResponseBodyEndOfStreamOnly` only when `estimate.calibratePromptTokens` is `true`). By default it runs after screeners,
 before admission, filters, and scorers. It runs during request handling,
 before screeners, when listed under `requestHandler.dataProducers` or when a
 screener or another request handling producer consumes `TokenizedPrompt`, for
@@ -44,6 +45,9 @@ Backend selection:
 - **`estimate`** (default): tokenizer-free byte-packing, with no model and no service.
   EPP selects `estimate` when no backend is set, and creates it automatically when
   plugins consume `TokenizedPrompt` without declaring a `token-producer`.
+  A request whose parser reports `truncate_prompt_tokens` (including a Responses
+  `truncation` other than `"disabled"`) gets no estimated token IDs, since only
+  a render yields the tokens vLLM keeps; its multimodal features are kept.
 - **`passthrough`**: passes through exact token IDs already carried by the request
   (pre-tokenized Generate, Embeddings, token-array Completions, and
   `kv_transfer_params.prompt_token_ids`). It requires no model name and no render
@@ -209,11 +213,12 @@ EPP contract does not establish parity for them.
 | `vllm.circuitBreaker.openDuration` | `10s`           | Open duration each time the circuit opens from closed.                       |
 | `vllm.circuitBreaker.maxOpenDuration` | `2m`         | Cap on the open duration, which doubles on each failed probe.                |
 
-The `estimate` backend tunes multimodal placeholder estimation (empty uses
-the defaults below):
+The `estimate` backend tunes multimodal placeholder estimation and optional
+online prompt-token calibration (empty uses the defaults below):
 
 | Parameter                          | Default   | Description                                                                |
 | ---------------------------------- | --------- | -------------------------------------------------------------------------- |
+| `estimate.calibratePromptTokens`   | `false`   | Enable online prompt token-count calibration from completed response usage; see below. |
 | `estimate.maxMultimodalTokens`     | `32768`   | Placeholder budget for all multimodal assets in one request (0 = default, negative rejected at startup, hard ceiling `1048576`). |
 | `estimate.image.mode`              | `dynamic` | `dynamic` (width×height/factor) or `static` (a constant per-image count).  |
 | `estimate.image.defaultResolution` | 640×360   | Dynamic-mode fallback when an image's dimensions can't be decoded.         |
@@ -283,6 +288,33 @@ any further image, video, or audio part keeps a single placeholder. This bound
 applies after the per-modality caps above. Independently, the estimated stream
 never grows past 1,048,576 (2^20) tokens, which bounds the memory the placeholder
 tokens themselves occupy.
+
+When `estimate.calibratePromptTokens` is `true`, the plugin learns a per-plugin,
+per-EPP-replica scale factor (not cross-replica synced; resets on restart, so
+cross-replica load sums may briefly mix scales across replicas while warming up
+or adapting to workload shifts) as a
+token-weighted running average (warmup 10 samples, window 100, per-sample weight
+capped at 4096 pseudo-tokens) from naturally completed, successful, single-prompt
+text-only LLM responses whose raw byte-packed prompt is at least 64 pseudo-tokens
+and whose response reports positive prompt token usage with an actual-to-estimated
+ratio in `[0.5, 4.0]` (ratios outside that range are dropped). It publishes the
+learned factor on `TokenizedRequest.PromptTokenScale` while leaving `TokenIDs`
+and prefix-hash block boundaries unchanged. `inflight-load-producer` applies the
+scale to uncached prompt tokens (including `KVGrowthTokens`, so thresholds such as
+`maxTokenConcurrency` and `queueThresholdTokens` operate in calibrated engine-token
+units); other consumers (`context-length-aware`, `disagg-profile-handler`,
+`latency-reporter`, `weighted-fair-share`, `program-aware-fairness`,
+`heavy-hitter-tracker`, `predicted-latency-producer`) keep reading unscaled
+`TokenCount()`. Pre-tokenized inputs, multimodal requests, multi-prompt completions,
+non-LLM endpoints, and requests with omitted or server-side prompt fields
+(`documents`, `prompt_embeds`, `truncate_prompt_tokens`, chat
+`reasoning`/`reasoning_content`, Responses `previous_response_id`/`conversation`/
+`truncation` other than `"disabled"`/unpacked `reasoning` content, or unknown
+block types) are excluded from both observation and scaling. Streaming pools need
+response usage enabled (for example via `requestHandler.requestStreamUsage: true`
+or the engine's forced-usage flag) for streamed requests to contribute samples;
+without usage, the scale remains `1.0`. Pools mixing models with different
+tokenizers share one scale per plugin instance.
 
 ## Failure mode
 
