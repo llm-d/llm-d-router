@@ -198,7 +198,6 @@ type Director struct {
 	responseBodyQueues sync.Map
 
 	// requestEvictor, when set, tracks dispatched requests for demand-driven in-flight eviction.
-	// See docs/flow-control-eviction.md.
 	requestEvictor *eviction.RequestEvictor
 
 	// spanKind is the kind of the request_orchestration span. Zero selects

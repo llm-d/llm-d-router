@@ -115,7 +115,6 @@ type Processor struct {
 	logger               logr.Logger
 
 	// reclamation, when non-nil, enables demand-driven in-flight eviction on HoL blocking.
-	// See docs/flow-control-eviction.md.
 	reclamation *ReclamationController
 
 	// lifecycleCtx controls the processor's lifetime. Monitored by Submit* methods for safe shutdown.
