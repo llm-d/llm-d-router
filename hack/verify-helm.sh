@@ -2284,6 +2284,19 @@ for pb in false true; do
   fi
 done
 
+echo "Verifying Envoy preserveExternalRequestId..."
+for preserve in false true; do
+  envoy_request_id_output="${TEMP_DIR}/llm-d-router-standalone-envoy-request-id-${preserve}.yaml"
+  ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.proxy.preserveExternalRequestId=${preserve} > "${envoy_request_id_output}" || exit 1
+  got=$(${YQ} 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml"))) | .data."envoy.yaml"' "${envoy_request_id_output}" | ${YQ} -o=json -I=0 '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config | {"preserve_external_request_id": .preserve_external_request_id, "pack_trace_reason": .request_id_extension.typed_config.pack_trace_reason}')
+  want='{"preserve_external_request_id":null,"pack_trace_reason":null}'
+  if [ "${preserve}" = true ]; then want='{"preserve_external_request_id":true,"pack_trace_reason":false}'; fi
+  if [ "${got}" != "${want}" ]; then
+    echo "Envoy request ID settings (preserveExternalRequestId=${preserve}): got ${got}, want ${want}"
+    exit 1
+  fi
+done
+
 echo "Verifying standalone Envoy access log formats..."
 if ! "${YQ}" -e '
   select(.kind == "ConfigMap" and (.data | has("envoy.yaml")))

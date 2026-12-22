@@ -113,6 +113,12 @@ router:
     # the connection as it closes fails with a 503. Empty uses Envoy's default (1h).
     upstreamIdleTimeout: ""
 
+    # Keep the x-request-id that a client sends, unchanged, so that EPP and the
+    # model servers log the client's ID. Otherwise Envoy replaces it: it sets
+    # use_remote_address and configures no internal addresses, so it treats every
+    # client as external.
+    preserveExternalRequestId: false
+
     # Envoy routes matched before the default route, rendered verbatim. Envoy
     # sends a route's requests to EPP unless the route disables the ext_proc
     # filter. For example, to answer a client's connection warm-up without EPP
@@ -187,6 +193,7 @@ router:
               {{- $tracing := .Values.router.proxy.tracing | default dict -}}
               {{- $grpc := eq (lower ((.Values.router.modelServers | default dict).protocol | default "http")) "grpc" -}}
               {{- $upstreamIdleTimeout := .Values.router.proxy.upstreamIdleTimeout -}}
+              {{- $preserveExternalRequestId := .Values.router.proxy.preserveExternalRequestId -}}
               {{- $accessLogFormat := dict
                 "start_time" "%START_TIME%"
                 "method" "%REQ(:METHOD)%"
@@ -454,6 +461,14 @@ router:
                                 initial_stream_window_size: 65536
                                 initial_connection_window_size: 1048576
                               use_remote_address: true
+                              {{- if $preserveExternalRequestId }}
+                              preserve_external_request_id: true
+                              # Without this, Envoy overwrites character 14 of a kept UUID (its version) with a trace flag.
+                              request_id_extension:
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig
+                                  pack_trace_reason: false
+                              {{- end }}
                               normalize_path: true
                               merge_slashes: true
                               server_header_transformation: PASS_THROUGH
