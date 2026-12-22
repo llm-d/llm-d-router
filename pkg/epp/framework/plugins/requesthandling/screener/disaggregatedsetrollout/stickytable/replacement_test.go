@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -231,5 +232,69 @@ func TestAFailedRepickCoordinationKeepsTheLocalPick(t *testing.T) {
 	}
 	if len(store.names) != 1 || !strings.HasPrefix(store.names[0], "7/") {
 		t.Fatalf("GetOrSet names %q, want the re-pick's replacement name only", store.names)
+	}
+}
+
+func TestARepickOfAPeersAssignmentOutranksAnOlderLocalOne(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	table := newTable(c, 'a', 1024)
+	store := newSharedStore()
+	assignV1Through(t, table, store, 7)
+	c.advance(time.Second)
+	// A peer has re-picked the session to v2, and this table has not adopted
+	// it yet, so it still holds v1.
+	at := c.t.UnixNano()
+	store.setPeer(Shard{7: {Revision: "v2", Generation: 1, AssignedAt: at, Replica: 'b', UsedAt: at}})
+	// v2 has lost coverage, and v1 is covered.
+	rev, _, err := table.Assign(context.Background(), store, 7, except("v2"), pick("v3"))
+	if rev != "v3" || err != nil {
+		t.Fatalf("Assign = %q %v, want the coordinated re-pick v3", rev, err)
+	}
+	if entry, _ := table.Lookup(nil, 7); entry.Revision != "v3" || entry.Generation != 2 {
+		t.Fatalf("the table stores %+v, want v3 one generation above the peer's v2", entry)
+	}
+	// Another replica that re-picks the same assignment gets the same one.
+	other := newTable(c, 'd', 1024)
+	if rev, _, err := other.Assign(context.Background(), store, 7, except("v2"), pick("v1")); rev != "v3" || err != nil {
+		t.Fatalf("another replica got %q %v, want v3", rev, err)
+	}
+}
+
+func TestAHeldAssignmentCoveredAgainDuringItsRepickIsKept(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	table := newTable(c, 'a', 1024)
+	store := newSharedStore()
+	assignV1Through(t, table, store, 7)
+	// v1 is covered again by the time GetOrSet returns.
+	var back atomic.Bool
+	store.onGetOrSet = func() { back.Store(true) }
+	covered := func(revision string) bool { return revision != "v1" || back.Load() }
+	rev, reused, err := table.Assign(context.Background(), store, 7, covered, pick("v2"))
+	if rev != "v1" || !reused || err != nil {
+		t.Fatalf("Assign = %q reused=%v %v, want the held v1", rev, reused, err)
+	}
+}
+
+func TestARepickOfARejectedFirstAssignmentOutranksALaterAdoptedOne(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	table := newTable(c, 'a', 1024)
+	store := &replacementStore{sharedStore: newSharedStore()}
+	at := c.t.UnixNano()
+	c.advance(time.Second)
+	store.first = func(ctx context.Context) (any, bool, error) {
+		// While GetOrSet runs, a publish adopts v3, assigned after the v1 that
+		// GetOrSet returns, so v3 loses to v1 on every replica that has both.
+		store.setPeer(Shard{7: {Revision: "v3", AssignedAt: at + 1, Replica: 'd', UsedAt: at + 1}})
+		if err := table.Publish(ctx, store); err != nil {
+			return nil, false, err
+		}
+		return Entry{Revision: "v1", AssignedAt: at, Replica: 'b', UsedAt: at}, true, nil
+	}
+	rev, _, err := table.Assign(context.Background(), store, 7, except("v1"), pick("v2"))
+	if rev != "v2" || err != nil {
+		t.Fatalf("Assign = %q %v, want the coordinated replacement v2 of v1", rev, err)
+	}
+	if entry, _ := table.Lookup(nil, 7); entry.Revision != "v2" || entry.Generation != 1 {
+		t.Fatalf("the table stores %+v, want v2 one generation above v1", entry)
 	}
 }

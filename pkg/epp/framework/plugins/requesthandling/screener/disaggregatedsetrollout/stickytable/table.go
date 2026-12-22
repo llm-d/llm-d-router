@@ -461,6 +461,8 @@ func (t *Table) Assign(
 	// The first call and any replacement share the Timeout.
 	callCtx, cancel := context.WithTimeout(ctx, t.cfg.Timeout)
 	var coordErr error
+	// replaced is the assignment candidate replaces, if any.
+	replaced := entry
 	for {
 		actual, existed, getErr := syncer.GetOrSet(callCtx, t.coordKey, name, candidate)
 		first, isEntry := actual.(Entry)
@@ -481,6 +483,7 @@ func (t *Table) Assign(
 			// The re-pick is one generation above it, as for a local entry, so
 			// the late copy cannot win the merge.
 			candidate.Generation = first.Generation + 1
+			replaced = first
 			// Replicas that reject the same assignment coordinate the
 			// replacement under a name the rejected assignment determines, so
 			// they agree on one replacement.
@@ -506,14 +509,19 @@ func (t *Table) Assign(
 	}
 	defer decide.unlock()
 	setPhase("settling")
-	return t.settle(key, candidate, reused, covered, pick, coordErr, ok)
+	return t.settle(key, candidate, replaced, reused, covered, pick, coordErr, ok)
 }
 
 // settle stores candidate, a decision built from state read before
 // GetOrSet, and returns the revision key gets.
 // It runs under the key's decide lock.
 // A live, covered assignment stored during GetOrSet, by a concurrent request
-// for key or by a publish, is reused instead.
+// for key or by a publish, is reused instead, unless replaced outranks it.
+// replaced is the assignment candidate was picked to replace, or zero for a
+// first assignment.
+// A table entry that replaced outranks loses the merge to the peers' copy of
+// replaced, so keeping it would serve another revision than the replacement
+// the other replicas agree on.
 // A winner that is not covered is picked again one generation above it.
 // The returned assignment is used when it is stored, not when candidate was
 // built or a callback was called.
@@ -527,13 +535,15 @@ func (t *Table) Assign(
 func (t *Table) settle(
 	key uint64,
 	candidate Entry,
+	replaced Entry,
 	reused bool,
 	covered func(revision string) bool,
 	pick func() string,
 	coordErr error,
 	held bool,
 ) (string, bool, error) {
-	if local, ok := t.current(key, Entry{}, false, t.now(), t.replaceableAfter()); ok && covered(local.Revision) {
+	outranked := func(local Entry) bool { return replaced != (Entry{}) && replaced.precedes(local) }
+	if local, ok := t.current(key, Entry{}, false, t.now(), t.replaceableAfter()); ok && !outranked(local) && covered(local.Revision) {
 		now := t.now()
 		// The store's merge keeps a later use already in the table.
 		local.UsedAt = now.UnixNano()
@@ -563,8 +573,9 @@ func (t *Table) settle(
 		// The shard filled up during GetOrSet, so nothing is stored.
 		return candidate.Revision, reused, errors.Join(err, coordErr)
 	}
-	// A live, covered local entry was reused above, so a covered stored
-	// entry is the candidate itself.
+	// A live, covered local entry was reused above unless replaced outranks
+	// it, and candidate outranks replaced, so a covered stored entry is the
+	// candidate itself.
 	if covered(stored.Revision) {
 		// The use is taken after the callback, which may have been slow.
 		now = t.now()
