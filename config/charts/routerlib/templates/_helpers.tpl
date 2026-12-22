@@ -1109,7 +1109,7 @@ The render Service (router.coordinator.renderService) over the model server pods
 The pod labels that the render Service selects. A label of the pool has precedence.
 */}}
 {{- define "llm-d-router.coordinator.renderService.selector" -}}
-{{- merge (dict) .Values.router.modelServers.matchLabels (.Values.router.coordinator.renderService.matchLabels | default dict) | toYaml -}}
+{{- merge (dict) (.Values.router.modelServers.matchLabels | default dict) (.Values.router.coordinator.renderService.matchLabels | default dict) | toYaml -}}
 {{- end -}}
 
 {{- define "llm-d-router.coordinator.renderService.port" -}}
