@@ -194,6 +194,10 @@ func Reset() {
 	flowSeries.Lock()
 	clear(flowSeries.active)
 	flowSeries.Unlock()
+	modelLabelLimiter = metricsutil.NewBoundedLabel(maxModelLabelValues)
+	servedModelPins.Lock()
+	servedModelPins.count = 0
+	servedModelPins.Unlock()
 	// Reset other metrics
 	configReloadTotal.Reset()
 	configActiveGeneration.Set(0)

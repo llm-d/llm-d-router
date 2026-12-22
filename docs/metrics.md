@@ -105,8 +105,9 @@ ALPHA. Labels are listed in each metric table.
 
 Client-derived label values are cardinality-bounded on EPP metrics that use them. `model_name` and
 `target_model_name` from the request body share a cap of 1000 distinct values. Model names configured
-through InferenceModelRewrite rules are pinned and keep their own labels even when the
-individual or combination limit is full.
+through InferenceModelRewrite rules are pinned and keep their own labels even when the individual or
+combination limit is full. Model names reported by model servers (the `model_name` label on engine
+metrics and `/v1/models`) are also pinned, up to 1000 distinct names.
 
 The `fairness_id` label, populated from the `x-llm-d-inference-fairness-id` header, an agent
 identity, or their composition `<tenant>/<session>` when `requestHandler.composeFairnessIDs` is

@@ -23,6 +23,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/models"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // ModelExtractor is not a requesthandling.DataProducer as data here is produced
@@ -70,8 +71,12 @@ func ModelServerExtractorFactory(name string, _ *json.Decoder, _ fwkplugin.Handl
 	return extractor, nil
 }
 
-// Extract stores the model list as an endpoint attribute.
+// Extract stores the model list as an endpoint attribute and pins the model
+// names so the EPP's model_name label cap cannot fold a served model to other.
 func (me *ModelExtractor) Extract(_ context.Context, in fwkdl.PollInput[*ModelResponse]) error {
+	for _, model := range in.Payload.Data {
+		eppmetrics.PreAdmitServedModelLabels(model.ID)
+	}
 	me.slot.Put(in.Endpoint.GetAttributes(), attrmodels.ModelDataCollection(in.Payload.Data))
 	return nil
 }

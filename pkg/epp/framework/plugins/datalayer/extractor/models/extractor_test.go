@@ -18,13 +18,50 @@ package models
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/models"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
+
+// A model server reports its served models on /v1/models. The extractor pins
+// those names so a flood of request-body names cannot fold a served model to
+// other.
+func TestExtractorPinsServedModelNames(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	extPlugin, err := ModelServerExtractorFactory("test-extractor", nil, nil)
+	if err != nil {
+		t.Fatalf("failed to create extractor: %v", err)
+	}
+	extractor := extPlugin.(*ModelExtractor)
+	ep := fwkdl.NewEndpoint(nil, nil)
+
+	const servedModel = "fake-model"
+	err = extractor.Extract(context.Background(), fwkdl.PollInput[*ModelResponse]{
+		Payload:  &ModelResponse{Data: []attrmodels.ModelData{{ID: servedModel}}},
+		Endpoint: ep,
+	})
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+
+	for i := 0; ; i++ {
+		if eppmetrics.BoundModelName(fmt.Sprintf("junk-%d", i)) == metricsutil.OverflowValue {
+			break
+		}
+	}
+	if got := eppmetrics.BoundModelName(servedModel); got != servedModel {
+		t.Errorf("BoundModelName(%q) = %q, want %q", servedModel, got, servedModel)
+	}
+}
 
 func TestExtractorExtract(t *testing.T) {
 	ctx := context.Background()

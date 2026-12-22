@@ -34,6 +34,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 const (
@@ -190,6 +191,48 @@ func mappingFamilies(mapping *Mapping) []string {
 	return names
 }
 
+// pinServedModels pins the model names reported on the engine's metrics so the
+// EPP's model_name label cap cannot fold a served model to other. Engine
+// metrics carry the served model name in the model_name label.
+func pinServedModels(families sourcemetrics.PrometheusMetricMap, mapping *Mapping, rank rankFilter) {
+	var names []string
+	add := func(spec *Spec) {
+		if spec == nil {
+			return
+		}
+		family, ok := families[spec.Name]
+		if !ok {
+			return
+		}
+		for _, metric := range family.GetMetric() {
+			if !rank.matches(metric) || !spec.labelsMatch(metric.GetLabel()) {
+				continue
+			}
+			if model, ok := labelValue(metric, "model_name"); ok && model != "" {
+				names = append(names, model)
+			}
+		}
+	}
+	add(mapping.TotalQueuedRequests)
+	add(mapping.DeferredQueuedRequests)
+	add(mapping.TotalRunningRequests)
+	add(mapping.KVCacheUtilization)
+	add(mapping.CacheInfo)
+	add(mapping.CacheBlockSize)
+	add(mapping.CacheNumBlocks)
+	add(mapping.CacheTotalTokens)
+	add(mapping.CacheOffloadDetection)
+	if mapping.LoraRequestInfo != nil {
+		add(mapping.LoraRequestInfo.Spec)
+	}
+	for _, custom := range mapping.CustomMetrics {
+		add(custom.Spec)
+	}
+	if len(names) > 0 {
+		eppmetrics.PreAdmitServedModelLabels(names...)
+	}
+}
+
 // Extract transforms the typed metrics payload into endpoint attributes.
 func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]) error {
 	families := in.Payload
@@ -204,6 +247,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if meta := ep.GetMetadata(); meta != nil && (meta.RankByHeader || ext.filterByRank) && mapping.RankLabel != "" {
 		rank = rankFilter{label: mapping.RankLabel, value: strconv.Itoa(meta.RankIndex)}
 	}
+	pinServedModels(families, mapping, rank)
 
 	var errs []error
 	current := ep.GetMetrics()
