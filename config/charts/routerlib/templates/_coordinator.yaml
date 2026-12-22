@@ -206,7 +206,7 @@ metadata:
     {{- include "llm-d-router.labels" . | nindent 4 }}
 spec:
   selector:
-    {{- merge (dict) .Values.router.modelServers.matchLabels ($coord.renderService.matchLabels | default dict) | toYaml | nindent 4 }}
+    {{- include "llm-d-router.coordinator.renderService.selector" . | nindent 4 }}
   ports:
     - name: http
       protocol: TCP

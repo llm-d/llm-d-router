@@ -919,8 +919,33 @@ expect_reject llm-d-router-standalone 'router.coordinator.renderService.targetPo
   --set router.coordinator.renderService.targetPort=70000
 expect_reject llm-d-router-standalone 'router.coordinator.renderService.targetPort is required when .Values.router.modelServers.protocol is grpc' \
   "${coordinator_args[@]}" "${render_step_flags[@]}" --set router.modelServers.protocol=grpc
-# Another pod label, other ports, and an explicit address that the chart keeps.
+# The pods of a role that is not enabled: the Service would have no endpoints.
+aggregated_flags=(--set router.coordinator.roles.prefill.enabled=false --set router.coordinator.config.pipeline.kv_connector=kv-none
+  --set 'router.coordinator.config.pipeline.steps[1].type=decode')
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.matchLabels selects llm-d.ai/role: prefill, but .Values.router.coordinator.roles.prefill is not enabled' \
+  "${coordinator_args[@]}" "${render_step_flags[@]}" "${aggregated_flags[@]}"
+render_selector='select(.kind == "Service" and .metadata.name == "coordinator-validation-render") | .spec.selector | to_entries | map(.key + "=" + .value) | join(",")'
+for role_label in decode null; do
+  output=$(render_coordinator "${render_step_flags[@]}" "${aggregated_flags[@]}" \
+    --set "router.coordinator.renderService.matchLabels.llm-d\.ai/role=${role_label}") || exit 1
+  expected_selector="app=llm-instance-gateway"
+  if [ "${role_label}" != "null" ]; then
+    expected_selector+=",llm-d.ai/role=${role_label}"
+  fi
+  if [ "$("${YQ}" -N "${render_selector}" <<<"${output}")" != "${expected_selector}" ]; then
+    echo "the render Service with the role label ${role_label} does not select '${expected_selector}'"
+    exit 1
+  fi
+done
+# The Service selects only pods of the pool: renderService.matchLabels does not replace a pool label.
+output=$(render_coordinator "${render_step_flags[@]}" --set router.coordinator.renderService.matchLabels.app=other) || exit 1
+if [ "$("${YQ}" -N "${render_selector}" <<<"${output}")" != "app=llm-instance-gateway,llm-d.ai/role=prefill" ]; then
+  echo "router.coordinator.renderService.matchLabels replaced a label of router.modelServers.matchLabels"
+  exit 1
+fi
+# Another pod label, other ports, an explicit address that the chart keeps, and no address on the other steps.
 output=$(render_coordinator "${render_step_flags[@]}" \
+  --set 'router.coordinator.config.pipeline.steps[1].type=prefill' --set 'router.coordinator.config.pipeline.steps[2].type=decode' \
   --set router.coordinator.renderService.port=8100 --set router.coordinator.renderService.targetPort=8200 \
   --set 'router.coordinator.renderService.matchLabels.llm-d\.ai/role=prefill-decode' \
   --set 'router.coordinator.config.pipeline.steps[0].params.address=http://my-render:9000') || exit 1

@@ -1105,6 +1105,13 @@ The render Service (router.coordinator.renderService) over the model server pods
 {{- include "llm-d-router.baseName" . | trunc 40 }}-render
 {{- end -}}
 
+{{/*
+The pod labels that the render Service selects. A label of the pool has precedence.
+*/}}
+{{- define "llm-d-router.coordinator.renderService.selector" -}}
+{{- merge (dict) .Values.router.modelServers.matchLabels (.Values.router.coordinator.renderService.matchLabels | default dict) | toYaml -}}
+{{- end -}}
+
 {{- define "llm-d-router.coordinator.renderService.port" -}}
 {{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "renderService.port" "default" 8000) -}}
 {{- end -}}
@@ -1273,6 +1280,12 @@ Coordinator validations.
       {{- $stepType := toString (index $step "type") -}}
       {{- if and (has $stepType (list "encode" "prefill")) (not (has $stepType $roleNames)) -}}
         {{- fail (printf ".Values.router.coordinator.config.pipeline.steps has the step type %s, but .Values.router.coordinator.roles.%s is not enabled: the EPP has no %s profile for its calls" $stepType $stepType $stepType) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if eq (include "llm-d-router.coordinator.renderService.enabled" .) "true" -}}
+      {{- $role := index (include "llm-d-router.coordinator.renderService.selector" . | fromYaml) "llm-d.ai/role" -}}
+      {{- if and (has $role (list "encode" "prefill")) (not (has $role $roleNames)) -}}
+        {{- fail (printf ".Values.router.coordinator.renderService.matchLabels selects llm-d.ai/role: %s, but .Values.router.coordinator.roles.%s is not enabled: set the label to the role of the pods that serve /render, or to null to select every pod of router.modelServers.matchLabels" $role $role) -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}

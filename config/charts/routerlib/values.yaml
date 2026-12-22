@@ -569,7 +569,9 @@ coordinator:
   # coordinator's render step.
   renderService:
     enabled: false
-    # Selects the pods, added to router.modelServers.matchLabels.
+    # Selects the pods, added to router.modelServers.matchLabels, which has precedence on a shared key.
+    # For a pipeline without the prefill role, set the role label to decode, or to null to select every
+    # pod of router.modelServers.matchLabels.
     matchLabels:
       llm-d.ai/role: prefill
     port: 8000
