@@ -26,6 +26,24 @@ import (
 //go:embed testdata/configs/simple.yaml
 var simpleConfig string
 
+func labelSelectorConfig(backend string) string {
+	return fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: label-selector-filter
+  parameters:
+    matchLabels:
+      backend: %s
+- type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: label-selector-filter
+  - pluginRef: max-score-picker
+`, backend)
+}
+
 // modelRolloutConfig adds models-responder, which screens requests by the model
 // lists the Pods report.
 //
