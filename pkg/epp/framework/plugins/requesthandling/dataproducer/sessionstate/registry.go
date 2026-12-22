@@ -150,7 +150,7 @@ func (b *endpointBucket) session(id string) (SessionState, bool) {
 		return SessionState{}, false
 	}
 	state := cloneSessionState(*pub)
-	state.Duration = max(time.Since(rec.firstSeenAt), 0)
+	state.Duration = max(b.registry.clockNow().Sub(rec.firstSeenAt), 0)
 	return state, true
 }
 
@@ -178,7 +178,7 @@ func (b *endpointBucket) snapshotLocked() []SessionState {
 	if len(b.records) == 0 {
 		return []SessionState{}
 	}
-	now := time.Now()
+	now := b.registry.clockNow()
 	out := make([]SessionState, 0, len(b.records))
 	for _, record := range b.records {
 		state := cloneSessionState(record.state)
@@ -224,6 +224,22 @@ type SessionStateRegistry struct {
 	// registered live endpoints so a late dispatch after endpoint deletion
 	// cannot create a zombie binding.
 	registeredEndpoints map[string]fwkdl.Endpoint
+	// now supplies wall-clock timestamps; nil defaults to time.Now. Set before
+	// first use.
+	now func() time.Time
+}
+
+func (r *SessionStateRegistry) clockNow() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+func snapshotRecordLocked(record *sessionRecord, now time.Time) SessionState {
+	state := cloneSessionState(record.state)
+	state.Duration = max(now.Sub(record.firstSeenAt), 0)
+	return state
 }
 
 // EnableEndpointTracking activates live endpoint registration checks so
@@ -279,7 +295,7 @@ func (r *SessionStateRegistry) UnregisterEndpoint(endpoint string, ep fwkdl.Endp
 // which keeps the session from being evicted until RecordDispatch or
 // ReleasePending is called with the same ID.
 func (r *SessionStateRegistry) observe(identity, requestID string) observation {
-	now := time.Now()
+	now := r.clockNow()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -324,7 +340,7 @@ func (r *SessionStateRegistry) Lookup(identity string) (SessionState, bool) {
 	state := cloneSessionState(record.state)
 	firstSeenAt := record.firstSeenAt
 	r.mu.Unlock()
-	state.Duration = max(time.Since(firstSeenAt), 0)
+	state.Duration = max(r.clockNow().Sub(firstSeenAt), 0)
 	return state, true
 }
 
@@ -367,7 +383,7 @@ func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint stri
 	if identity == "" || requestID == "" {
 		return false
 	}
-	now := time.Now()
+	now := r.clockNow()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -470,7 +486,7 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 	if identity == "" || requestID == "" {
 		return
 	}
-	now := time.Now()
+	now := r.clockNow()
 	var stopCancel func() bool
 	defer func() {
 		if stopCancel != nil {
@@ -586,7 +602,7 @@ func (r *SessionStateRegistry) CancelInFlight(identity, requestID string) {
 	if identity == "" || requestID == "" {
 		return
 	}
-	now := time.Now()
+	now := r.clockNow()
 	r.mu.Lock()
 	stopCancel := r.cancelInFlightLocked(identity, requestID, now)
 	r.mu.Unlock()
@@ -602,7 +618,7 @@ func (r *SessionStateRegistry) AbandonRequest(identity, requestID string) {
 	if requestID == "" {
 		return
 	}
-	now := time.Now()
+	now := r.clockNow()
 	r.mu.Lock()
 	if identity == "" {
 		if record := r.detachPendingLocked(requestID); record != nil {
