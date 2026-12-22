@@ -392,8 +392,18 @@ func (r *vllmHTTPRenderer) produceTimeout() time.Duration {
 
 // renderResponse is the subset of vLLM's GenerateRequest we consume.
 type renderResponse struct {
-	TokenIDs []uint32          `json:"token_ids"`
+	TokenIDs renderTokenIDs    `json:"token_ids"`
 	Features *renderMMFeatures `json:"features,omitempty"`
+}
+
+type renderTokenIDs []uint32
+
+func (t *renderTokenIDs) UnmarshalJSON(data []byte) error {
+	if ids, ok := fwkrequest.ParseCanonicalTokenIDs(data); ok {
+		*t = ids
+		return nil
+	}
+	return json.Unmarshal(data, (*[]uint32)(t))
 }
 
 type renderMMFeatures struct {
@@ -681,29 +691,7 @@ func decodeRenderResponse(httpResp *http.Response, out any) error {
 	if buf.Len() == 0 {
 		return io.EOF
 	}
-	// Unmarshal appends to the existing slice, so one allocation holds every token ID.
-	if resp, ok := out.(*renderResponse); ok && resp.TokenIDs == nil {
-		if n := tokenIDsLen(buf.Bytes()); n > 0 {
-			resp.TokenIDs = make([]uint32, 0, n)
-		}
-	}
 	return json.Unmarshal(buf.Bytes(), out)
-}
-
-var tokenIDsKey = []byte(`"token_ids":[`)
-
-// tokenIDsLen counts the elements of the first token_ids array in a compact JSON body.
-func tokenIDsLen(body []byte) int {
-	start := bytes.Index(body, tokenIDsKey)
-	if start < 0 {
-		return 0
-	}
-	ids := body[start+len(tokenIDsKey):]
-	end := bytes.IndexByte(ids, ']')
-	if end <= 0 {
-		return 0
-	}
-	return bytes.Count(ids[:end], []byte{','}) + 1
 }
 
 // isRetryableRenderStatus reports whether a different endpoint may succeed.

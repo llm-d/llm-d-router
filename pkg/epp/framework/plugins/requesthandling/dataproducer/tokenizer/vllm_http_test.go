@@ -947,7 +947,10 @@ func TestVLLMHTTPRenderer_RenderChatResponseBodies(t *testing.T) {
 		{"short_after_long", "{\"token_ids\":[8]}\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var want renderResponse
+			var want struct {
+				TokenIDs []uint32          `json:"token_ids"`
+				Features *renderMMFeatures `json:"features"`
+			}
 			require.NoError(t, json.Unmarshal([]byte(tc.body), &want))
 			renderer := &vllmHTTPRenderer{
 				endpointPicker: fixedEndpointPicker(defaultHTTPRenderURL),
