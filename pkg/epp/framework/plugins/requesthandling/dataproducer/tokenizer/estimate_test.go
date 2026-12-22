@@ -958,6 +958,45 @@ func TestEstimateBackend_ResponsesImageFeature(t *testing.T) {
 	assert.Equal(t, strconv.FormatUint(xxhash.Sum64String(pngBase64DataURL), 16), f.Hash)
 }
 
+func TestEstimateBackend_ResponsesToolOutputImages(t *testing.T) {
+	b := estimateBackend{
+		img:         imageEstimator{mode: imageModeStatic, staticToken: 7},
+		maxMMTokens: 17,
+	}
+	first := map[string]any{"type": reqcommon.PartTypeInputImage, reqcommon.FieldImageURL: "https://example.com/a.png"}
+	second := map[string]any{"type": reqcommon.PartTypeInputImage, reqcommon.FieldImageURL: "https://example.com/b.png"}
+	body := &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
+		Input: []any{
+			map[string]any{"role": "user", "content": []any{first}},
+			map[string]any{"type": "function_call_output", "call_id": "call_1", "output": []any{
+				map[string]any{"text": "abc"},
+				second,
+				map[string]any{"type": "input_text", "text": "next"},
+				first,
+			}},
+		},
+	}}
+
+	tp, err := b.produce(t.Context(), body)
+	require.NoError(t, err)
+	require.Len(t, tp.Prompts, 1)
+	prompt := tp.Prompts[0]
+	require.Len(t, prompt.MultiModalFeatures, 3)
+	features := prompt.MultiModalFeatures
+	// The message uses seven of the 17 image tokens. Each text part
+	// takes one token and the last image gets the remaining three.
+	assert.Equal(t, reqcommon.ModalityImage, features[1].Modality)
+	assert.NotEqual(t, features[0].Hash, features[1].Hash)
+	assert.Equal(t, features[0].Hash, features[2].Hash)
+	assert.Equal(t, 9, features[1].Offset)
+	assert.Equal(t, 7, features[1].Length)
+	assert.Equal(t, 17, features[2].Offset)
+	assert.Equal(t, 3, features[2].Length)
+	require.Len(t, prompt.TokenIDs, 20)
+	assert.Equal(t, referencePack([]byte("abc")), prompt.TokenIDs[8:9])
+	assert.Equal(t, referencePack([]byte("next")), prompt.TokenIDs[16:17])
+}
+
 //nolint:goconst // "role"/"content"/"type" JSON keys read clearly inline; not worth naming
 func TestEstimateBackend_ResponsesTextOnlyNoFeatures(t *testing.T) {
 	body := &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
