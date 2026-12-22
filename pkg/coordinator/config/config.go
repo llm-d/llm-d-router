@@ -78,6 +78,8 @@ type ServerConfig struct {
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
 }
 
+const LoopbackEngineSGLang = "sglang"
+
 const LoopbackEngineVLLM = "vllm"
 
 const loopbackHost = "127.0.0.1"
