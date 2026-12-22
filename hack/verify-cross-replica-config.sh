@@ -210,8 +210,7 @@ EOF
   assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters.port | tag) == "!!str"'
   assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters | sort_keys(..) | to_json) == ({"port": "9005", "refreshInterval": "100ms", "stateTTL": "2s"} | sort_keys(..) | to_json)'
   assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters.port | tag) == "!!str"'
-  assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | has("includeNotReady")) | not'
-  assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | sort_keys(..) | to_json) == ({"namespace": "default", "port": "9005", "selector": "llm-d-router-gateway=sync-test-epp"} | sort_keys(..) | to_json)'
+  assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | sort_keys(..) | to_json) == ({"includeNotReady": true, "namespace": "default", "port": "9005", "selector": "llm-d-router-gateway=sync-test-epp"} | sort_keys(..) | to_json)'
   "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-leader-election-binding" or .kind == "StatefulSet")' "${output}" > "${TEMP_DIR}/unexpected-p2p.yaml"
   test ! -s "${TEMP_DIR}/unexpected-p2p.yaml"
 
@@ -238,7 +237,7 @@ EOF
   "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
   assert_yaml "${config}" '(.dataLayer.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": "50ms", "syncerPluginRef": "p2p-syncer"} | sort_keys(..) | to_json)'
   assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters | sort_keys(..) | to_json) == ({"port": "9105", "refreshInterval": "250ms", "stateTTL": "5s"} | sort_keys(..) | to_json)'
-  assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | sort_keys(..) | to_json) == ({"namespace": "routing", "port": "9105", "selector": "llm-d-router-gateway=sync-test-epp"} | sort_keys(..) | to_json)'
+  assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | sort_keys(..) | to_json) == ({"includeNotReady": true, "namespace": "routing", "port": "9105", "selector": "llm-d-router-gateway=sync-test-epp"} | sort_keys(..) | to_json)'
 
   # Verify leading-zero string ports parse strictly in base 10.
   for spec in 01234:1234 09005:9005; do
@@ -276,7 +275,7 @@ EOF
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2'
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "p2p") | .containerPort == 9005'
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .env[] | select(.name == "POD_IP") | .valueFrom.fieldRef.fieldPath == "status.podIP"'
-    assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "k8s-peer-discovery") | (.parameters.selector == "llm-d-router-gateway=sync-test-epp" and ((.parameters | has("includeNotReady")) | not))'
+    assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "k8s-peer-discovery") | (.parameters.selector == "llm-d-router-gateway=sync-test-epp" and .parameters.includeNotReady == true)'
     "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-discovery" or .kind == "Deployment")' "${output}" > "${TEMP_DIR}/unexpected-gke.yaml"
     test ! -s "${TEMP_DIR}/unexpected-gke.yaml"
 
@@ -289,7 +288,7 @@ EOF
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--allow-experimental-plugins=true"])'
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "p2p") | .containerPort == 9005'
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .env[] | select(.name == "POD_IP") | .valueFrom.fieldRef.fieldPath == "status.podIP"'
-    assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "k8s-peer-discovery") | (.parameters.selector == "llm-d-router-standalone=sync-test-epp" and ((.parameters | has("includeNotReady")) | not))'
+    assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "k8s-peer-discovery") | (.parameters.selector == "llm-d-router-standalone=sync-test-epp" and .parameters.includeNotReady == true)'
     "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-discovery")' "${output}" > "${TEMP_DIR}/unexpected-pr.yaml"
     test ! -s "${TEMP_DIR}/unexpected-pr.yaml"
 

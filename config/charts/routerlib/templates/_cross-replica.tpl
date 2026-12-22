@@ -124,11 +124,8 @@ entry wins, and --feature-gates entries apply after the config's featureGates.
     {{- $selectorParts = append $selectorParts (printf "%s=%s" $k (index $selectorMap $k)) -}}
   {{- end -}}
   {{- $selector := join "," $selectorParts -}}
-  {{- $eppFlags := include "llm-d-router.epp.flags" $root | fromYaml -}}
-  {{- $peerParams := dict "selector" $selector "port" (toString $port) "namespace" $root.Release.Namespace -}}
-  {{- if index $eppFlags "ha-enable-leader-election" -}}
-    {{- $_ := set $peerParams "includeNotReady" true -}}
-  {{- end -}}
+  {{- /* A replica is sent state only once it is discovered. A standby is never Ready, and a joining active replica can wait for state before it reports Ready. */ -}}
+  {{- $peerParams := dict "selector" $selector "port" (toString $port) "namespace" $root.Release.Namespace "includeNotReady" true -}}
   {{- $p2pParams := dict "port" (toString $port) "stateTTL" ($p2p.stateTTL | default "2s") "refreshInterval" ($p2p.refreshInterval | default "100ms") -}}
   {{- $plugins = append $plugins (dict "type" "k8s-peer-discovery" "parameters" $peerParams) -}}
   {{- $plugins = append $plugins (dict "type" "p2p-syncer" "parameters" $p2pParams) -}}

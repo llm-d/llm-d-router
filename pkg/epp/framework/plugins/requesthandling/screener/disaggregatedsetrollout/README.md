@@ -704,6 +704,10 @@ With one, replicas share it as follows:
    its first refresh after this replica's first one.
    A successful send alone does not load the table, since a `p2p-syncer` send
    that reaches no peer succeeds too.
+   One peer is enough, and it may be one that is still loading.
+   With `p2p-syncer`, which delivers each peer's shards separately, replicas
+   that join at the same time can therefore report ready before an older
+   replica's shards arrive, and can move its sessions until they do.
    Until the table loads, a session with a covered assignment already
    received keeps it, and the request counts as a use, stored locally, so a
    session in use does not expire while the table loads.
@@ -718,6 +722,14 @@ With one, replicas share it as follows:
    sessions even if the table has not loaded.
    A single replica therefore stores sessions from 10s after it starts, and an
    unreachable store does not keep the EPP out of service.
+   A load that ends that way is logged at the default verbosity.
+   A `p2p-syncer` replica gets shards only from peers that have discovered it,
+   and `k8s-peer-discovery` lists only Ready Pods unless `includeNotReady` is
+   set.
+   Set it on every replica, as the chart does for `p2p`.
+   Without it a joining replica always waits the 10s, then takes traffic
+   before it has the peers' assignments, and can move live sessions until they
+   arrive, about a second later.
 8. **First assignment.** When the syncer shares state with peers and supports
    `GetOrSet` (`redis-syncer`), a new session's first pick is stored under
    `<state key>:first` with `coordinationTTL`, so concurrent first requests on

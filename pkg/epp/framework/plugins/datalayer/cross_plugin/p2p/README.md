@@ -142,7 +142,8 @@ closed before they count toward the 64. After the first peer-set read, at most
 one refusal every 30 s is logged. Kubernetes peer discovery lists only Ready
 pods unless `includeNotReady` is set, so a replica is refused until it is
 discovered; its redial backoff of at most 1 s then connects it. A warm standby
-that is not Ready therefore needs `includeNotReady` to connect. A connection
+that is not Ready, or a replica that waits for peer state before it reports
+Ready, therefore needs `includeNotReady` to connect. A connection
 already accepted stays open, and its values are applied, when its peer leaves
 the peer set; a new connection from that replica is refused.
 

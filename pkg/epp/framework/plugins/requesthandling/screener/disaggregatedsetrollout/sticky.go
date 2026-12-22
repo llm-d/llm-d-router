@@ -96,6 +96,7 @@ func (c *Screener) startSticky() {
 			ctx := c.handle.Context()
 			go c.publishSticky(ctx, c.stickySyncer)
 			time.AfterFunc(stickyLoadProgressAfter, func() { c.logStickyLoad(ctx) })
+			time.AfterFunc(stickyLoadTimeout, func() { c.logStickyLoadTimeout(ctx) })
 		}
 	})
 }
@@ -129,6 +130,20 @@ func (c *Screener) logStickyLoad(ctx context.Context) {
 		"plugin", c.typedName.Name, "waited", time.Since(c.stickyStartedAt), "loadTimeout", stickyLoadTimeout)
 }
 
+// logStickyLoadTimeout logs that the replica takes traffic without the peers'
+// assignments, unless the table has loaded or the plugin has stopped.
+// It names the peer discovery setting, since the Screener cannot read it: a
+// p2p peer sends its shards only to replicas it has discovered, and this one
+// is not Ready while it waits for them.
+func (c *Screener) logStickyLoadTimeout(ctx context.Context) {
+	if ctx.Err() != nil || c.sticky.Loaded() {
+		return
+	}
+	log.FromContext(ctx).V(logging.DEFAULT).Info("The sticky revision table received no peer's assignments before the load timeout, so sessions live on other replicas can move until it does. "+
+		"This is expected when no other replica runs; with p2p-syncer and k8s-peer-discovery, check that every replica sets includeNotReady",
+		"plugin", c.typedName.Name, "loadTimeout", stickyLoadTimeout)
+}
+
 // stickyLoaded reports whether new sessions are assigned and stored.
 // A table with no syncer, or one that shares nothing with peers, has nothing
 // to load.
@@ -137,6 +152,9 @@ func (c *Screener) logStickyLoad(ctx context.Context) {
 // yet: a p2p send to no one succeeds, and no syncer reports its peer count.
 // So the table also counts as loaded stickyLoadTimeout after the start, and
 // a single replica stores sessions from then on.
+// A p2p replica that its peers discover only once it is Ready always waits
+// that long and then takes traffic before it has loaded, so p2p peer
+// discovery needs includeNotReady.
 func (c *Screener) stickyLoaded() bool {
 	c.startSticky()
 	if _, shares := c.stickySyncer.(fwkdl.CrossReplicaPeerReader); !shares {

@@ -569,6 +569,23 @@ func TestStickyALoadStillWaitingAfterASecondIsLogged(t *testing.T) {
 	})
 }
 
+func TestStickyALoadThatTimesOutNamesThePeerDiscoverySetting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs stickyLogs
+		screener := newStickyScreenerIn(logs.context(t.Context()), t, stickyConfig(), unreachableSyncer{local.NewLocalSyncer("l", "a")})
+		require.Error(t, screener.CheckReady())
+		time.Sleep(stickyLoadTimeout - time.Nanosecond)
+		synctest.Wait()
+		lines, _ := logs.matching("includeNotReady")
+		require.Empty(t, lines, "the load was reported as timed out early")
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		lines, _ = logs.matching("includeNotReady")
+		require.Len(t, lines, 1, "the timed out load was not logged once")
+		require.NoError(t, screener.CheckReady())
+	})
+}
+
 func TestStickyALoadWhosePluginStoppedIsNotLogged(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var logs stickyLogs

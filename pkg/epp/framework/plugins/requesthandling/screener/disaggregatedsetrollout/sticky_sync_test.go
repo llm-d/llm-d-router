@@ -545,12 +545,13 @@ func waitStickyLoaded(t *testing.T, screener *Screener) {
 	}
 }
 
-// assertFreshReplicaKeepsHeldSessions assigns sessions to v1 in the table of
-// another replica, which publishes it through syncerA as a Screener does.
-// It then serves the next turn of each on b, a new replica that sees v2 at
-// three times the share of v1.
-// beforeB runs between the first publish and b's start.
-func assertFreshReplicaKeepsHeldSessions(t *testing.T, syncerA fwkdl.CrossReplicaSyncer, b *Screener, beforeB func()) {
+// heldSessions is how many sessions holdSessionsOn assigns.
+const heldSessions = 100
+
+// holdSessionsOn assigns heldSessions sessions to v1 in the table of another
+// replica than b, and publishes it through syncerA until the test ends, as a
+// Screener does.
+func holdSessionsOn(t *testing.T, syncerA fwkdl.CrossReplicaSyncer, b *Screener) {
 	t.Helper()
 	a := stickytable.New(stickytable.Config{
 		StateKey:    b.sticky.Spec().StateKey,
@@ -559,8 +560,7 @@ func assertFreshReplicaKeepsHeldSessions(t *testing.T, syncerA fwkdl.CrossReplic
 		MaxSessions: 1 << 12,
 		Timeout:     time.Second,
 	})
-	const sessions = 100
-	for s := range sessions {
+	for s := range heldSessions {
 		_, _, err := a.Assign(t.Context(), syncerA, mustKey(t, b, sessionTurn(s, 0)), everyRevision, pickRevision("v1"))
 		require.NoError(t, err)
 	}
@@ -586,6 +586,15 @@ func assertFreshReplicaKeepsHeldSessions(t *testing.T, syncerA fwkdl.CrossReplic
 		cancel()
 		<-stopped
 	})
+}
+
+// assertFreshReplicaKeepsHeldSessions serves the next turn of each session
+// held on another replica on b, a new replica that sees v2 at three times the
+// share of v1.
+// beforeB runs between the other replica's first publish and b's start.
+func assertFreshReplicaKeepsHeldSessions(t *testing.T, syncerA fwkdl.CrossReplicaSyncer, b *Screener, beforeB func()) {
+	t.Helper()
+	holdSessionsOn(t, syncerA, b)
 	beforeB()
 
 	setRevisionPods(t, b, "v1", 1, 1, true)
@@ -594,7 +603,7 @@ func assertFreshReplicaKeepsHeldSessions(t *testing.T, syncerA fwkdl.CrossReplic
 	require.True(t, b.sticky.Loaded(), "b became ready by its load bound, not by loading a's shards")
 	pool := candidatePool(1, 1)
 	moved := 0
-	for s := range sessions {
+	for s := range heldSessions {
 		if rendezvousRevision(t, b, map[string]float64{"v1": 0.25, "v2": 0.75}, s) == "v2" {
 			moved++
 		}
@@ -634,6 +643,59 @@ func TestStickyP2PFreshReplicaGetsTheHeldRevision(t *testing.T) {
 	config.RevisionGating.DisableCoordination = true
 	b := newStickyScreener(t, config, syncerB.syncer)
 	assertFreshReplicaKeepsHeldSessions(t, syncerA.syncer, b, func() {})
+}
+
+// joiningPeer is a peer source that lists peer only once listed is set, as
+// k8s-peer-discovery lists a Pod only once it is Ready unless includeNotReady
+// is set.
+type joiningPeer struct {
+	peer   fwkdl.PeerMetadata
+	listed atomic.Bool
+}
+
+func (p *joiningPeer) Peers() []fwkdl.PeerMetadata {
+	if !p.listed.Load() {
+		return nil
+	}
+	return []fwkdl.PeerMetadata{p.peer}
+}
+
+// With Ready-only peer discovery, a joining p2p replica cannot load the table
+// before it is Ready, so it can move sessions until it has.
+// It is why the chart sets includeNotReady for p2p.
+func TestStickyP2PAReplicaListedOnlyOnceReadyCannotLoadBeforeIt(t *testing.T) {
+	syncerA, syncerB := newScreenerP2PSyncer(t, "a"), newScreenerP2PSyncer(t, "b")
+	meshP2PSyncers(syncerA, syncerB)
+	joining := &joiningPeer{peer: syncerA.peers.Peers()[0]}
+	syncerA.syncer.(fwkdl.PeerConsumer).SetPeerSource(joining)
+	config := stickyConfig()
+	config.RevisionGating.DisableCoordination = true
+	b := newStickyScreener(t, config, syncerB.syncer)
+	holdSessionsOn(t, syncerA.syncer, b)
+	setRevisionPods(t, b, "v1", 1, 1, true)
+	setRevisionPods(t, b, "v2", 3, 3, true)
+
+	require.Error(t, b.CheckReady())
+	// A replica the peer lists loads within three refreshes.
+	time.Sleep(3 * stickytable.DefaultRefreshInterval)
+	require.Error(t, b.CheckReady(), "b loaded the table from a peer that does not list it")
+	pool := candidatePool(1, 1)
+	moved := 0
+	for s := range heldSessions {
+		if screenedRevision(t, b, sessionTurn(s, 1), pool) != "v1" {
+			moved++
+		}
+	}
+	require.NotZero(t, moved, "no session moved before the table loaded")
+	require.Zero(t, b.sticky.Len(), "b stored an assignment that competes with a's")
+
+	// Once a lists b, b loads the table and every session is back on v1.
+	joining.listed.Store(true)
+	waitStickyLoaded(t, b)
+	require.True(t, b.sticky.Loaded(), "b became ready by its load bound, not by loading a's shards")
+	for s := range heldSessions {
+		require.Equal(t, "v1", screenedRevision(t, b, sessionTurn(s, 2), pool), "session %d", s)
+	}
 }
 
 // screenerP2PSyncer is a p2p-syncer with the default 2s state TTL, which the
