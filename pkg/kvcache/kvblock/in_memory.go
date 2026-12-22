@@ -186,7 +186,7 @@ func (pc *PodCache) addAll(recs []EntryRef, capacity int) (delta, truncated, slo
 	for _, rec := range recs {
 		found := false
 		for i := range pc.entries {
-			if pc.entries[i].PodEntry == rec.PodEntry {
+			if pc.entries[i].SameIdentity(rec.PodEntry) {
 				copy(pc.entries[i:], pc.entries[i+1:])
 				pc.entries[len(pc.entries)-1] = rec
 				found = true
@@ -248,7 +248,7 @@ func (pc *PodCache) removeAll(entries []PodEntry) (removed int, empty bool) {
 	defer pc.mu.Unlock()
 	for _, entry := range entries {
 		for i := range pc.entries {
-			if pc.entries[i].PodEntry == entry {
+			if pc.entries[i].SameIdentity(entry) {
 				pc.entries = append(pc.entries[:i], pc.entries[i+1:]...)
 				removed++
 				break
@@ -407,12 +407,17 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	if len(requestKeys) == 0 || len(entries) == 0 {
 		return fmt.Errorf("no keys or entries provided for adding to index")
 	}
+	if unsupportedRetrievalGeometry(geometry) {
+		return fmt.Errorf("engine block size %d is not a multiple of canonical block size %d",
+			geometry[0].BlockSize, geometry[0].CanonicalBlockSize)
+	}
 
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Add")
 
 	// Intern once per call, before anything is written: a rejected batch
-	// leaves no mapping and no ordinal behind. The same records apply to
-	// every request key.
+	// leaves no mapping and no ordinal behind. RetrievalSpan is stamped on
+	// copies of these records, so pod and tier ordinals are not re-interned
+	// for every request key.
 	records, err := m.internRecords(entries)
 	if err != nil {
 		return err
@@ -434,6 +439,8 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	if engineKeys != nil {
 		m.setEngineMappings(engineKeys, requestKeys, geometry...)
 	}
+
+	units := requestKeyRetrievalUnits(engineKeys, requestKeys, geometry...)
 
 	// Store requestKey -> PodCache mappings for all request keys.
 	// keep holds eviction off the keys this call inserts, so the chain it
@@ -460,7 +467,11 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 			}
 		}
 
-		delta, truncated, slots := podCache.addAll(records, m.podCacheSize)
+		toAdd := records
+		if units != nil {
+			toAdd = recordsWithRetrievalUnit(records, units[requestKey])
+		}
+		delta, truncated, slots := podCache.addAll(toAdd, m.podCacheSize)
 		m.entries.Add(int64(delta))
 		m.entrySlots.Add(int64(slots))
 		if truncated > 0 {

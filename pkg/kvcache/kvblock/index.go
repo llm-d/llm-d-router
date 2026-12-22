@@ -149,6 +149,9 @@ type Index interface {
 	Evict(ctx context.Context, keyType KeyType, keys []BlockHash, entries []PodEntry) error
 	// GetRequestKey returns the requestKey associated with the given engineKey. An
 	// engineKey that ends inside a canonical block names none and returns an error.
+	// When multiple request keys map to one engine key, this returns the last in
+	// chain order; parent-hash resolution uses that key. Use GetRequestKeys for
+	// every mapped request key.
 	GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error)
 	// GetRequestKeys returns the requestKeys mapped to each engineKey, aligned
 	// with engineKeys, in one backend operation. An engineKey with no mapping
@@ -199,6 +202,27 @@ type PodEntry struct {
 	HasGroup bool
 	// GroupIdx identifies the vLLM KV cache group for HMA events.
 	GroupIdx GroupID
+	// RetrievalSpan is how many consecutive canonical request keys form one
+	// engine-retrievable unit for this entry. Index.Add sets it from the
+	// engine→request mapping (1 for independently reusable blocks). Prefix
+	// matching only credits a tier once a full span matches. Zero means 1.
+	// It is a scoring annotation and is ignored by SameIdentity.
+	RetrievalSpan int `json:"retrievalSpan,omitempty"`
+	// RetrievalOffset is the 0-based index of this request key inside its
+	// retrieval unit. A unit completes only when offsets 0..RetrievalSpan-1
+	// are present in order. Zero is the first key of a unit and the default
+	// for independently retrievable entries. Ignored by SameIdentity.
+	RetrievalOffset int `json:"retrievalOffset,omitempty"`
+}
+
+// SameIdentity reports whether two entries name the same indexed record,
+// ignoring RetrievalSpan and RetrievalOffset (derived at Add time for scoring).
+func (e PodEntry) SameIdentity(o PodEntry) bool {
+	return e.PodIdentifier == o.PodIdentifier &&
+		e.DeviceTier == o.DeviceTier &&
+		e.Speculative == o.Speculative &&
+		e.HasGroup == o.HasGroup &&
+		e.GroupIdx == o.GroupIdx
 }
 
 // String returns a string representation of the PodEntry.
@@ -210,6 +234,9 @@ func (e *PodEntry) String() string {
 	if e.HasGroup {
 		suffix += fmt.Sprintf("[group=%d]", e.GroupIdx)
 	}
+	if e.RetrievalSpan > 1 {
+		suffix += fmt.Sprintf("[span=%d off=%d]", e.RetrievalSpan, e.RetrievalOffset)
+	}
 	return fmt.Sprintf("%s@%s%s", e.PodIdentifier, e.DeviceTier, suffix)
 }
 
@@ -218,6 +245,87 @@ func (e *PodEntry) String() string {
 type EngineGeometry struct {
 	BlockSize          int
 	CanonicalBlockSize int
+}
+
+// retrievalUnit is the engine-retrieval geometry of one request key.
+type retrievalUnit struct {
+	span   int
+	offset int
+}
+
+// unsupportedRetrievalGeometry reports a larger engine block that is not an
+// integer number of canonical blocks. Such a block cannot be retrieved as a
+// canonical prefix, so indexing it as span 1 would credit a partial hit.
+func unsupportedRetrievalGeometry(geometry []EngineGeometry) bool {
+	if len(geometry) == 0 {
+		return false
+	}
+	g := geometry[0]
+	return g.BlockSize > 0 && g.CanonicalBlockSize > 0 &&
+		g.BlockSize > g.CanonicalBlockSize && g.BlockSize%g.CanonicalBlockSize != 0
+}
+
+// requestKeyRetrievalUnits maps each request key to its retrieval span and
+// offset inside the engine block. A nil map means every key is independently
+// retrievable (span 1): speculative adds, 1:1 mappings, and many engine keys
+// per request key. Callers must treat a nil map as span 1 rather than indexing it.
+func requestKeyRetrievalUnits(engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry) map[BlockHash]retrievalUnit {
+	// nil means every key is independently retrievable. That is the common
+	// path: speculative adds, 1:1 mapping, and many engine keys per request key.
+	if len(requestKeys) == 0 || engineKeys == nil || len(engineKeys) >= len(requestKeys) {
+		return nil
+	}
+	units := make(map[BlockHash]retrievalUnit, len(requestKeys))
+	for _, rks := range engineToRequestMapping(engineKeys, requestKeys, geometry...) {
+		span := len(rks)
+		if span < 1 {
+			span = 1
+		}
+		for off, rk := range rks {
+			if rk == EmptyBlockHash {
+				continue
+			}
+			units[rk] = retrievalUnit{span: span, offset: off}
+		}
+	}
+	return units
+}
+
+// withRetrievalUnit returns a copy of entries with RetrievalSpan and
+// RetrievalOffset set when the engine mapping spans multiple canonical keys.
+// Span 1 is left as zero (matcher treats zero as 1) so existing callers that
+// compare PodEntry values keep working.
+func withRetrievalUnit(entries []PodEntry, unit retrievalUnit) []PodEntry {
+	if unit.span <= 1 {
+		return entries
+	}
+	out := make([]PodEntry, len(entries))
+	for i := range entries {
+		out[i] = entries[i]
+		if out[i].RetrievalSpan < 1 {
+			out[i].RetrievalSpan = unit.span
+		}
+		out[i].RetrievalOffset = unit.offset
+	}
+	return out
+}
+
+// recordsWithRetrievalUnit copies interned records and stamps the retrieval
+// unit when one engine block covers multiple canonical keys. Ordinals are
+// kept, so Add interns a batch once. Span <= 1 returns the original slice.
+func recordsWithRetrievalUnit(records []EntryRef, unit retrievalUnit) []EntryRef {
+	if unit.span <= 1 {
+		return records
+	}
+	out := make([]EntryRef, len(records))
+	for i := range records {
+		out[i] = records[i]
+		if out[i].RetrievalSpan < 1 {
+			out[i].RetrievalSpan = unit.span
+		}
+		out[i].RetrievalOffset = unit.offset
+	}
+	return out
 }
 
 // engineToRequestMapping computes engine-key → request-key mappings from the
