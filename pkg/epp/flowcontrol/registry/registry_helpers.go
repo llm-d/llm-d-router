@@ -202,26 +202,28 @@ func (fr *FlowRegistry) AllOrderedPriorityLevels() []int {
 
 // synchronizeFlow is the internal administrative method for creating a flow instance.
 // It is an idempotent "create if not exists" operation.
-// The priorityBand of the request is guaranteed to exist during the call to synchronizeFlow
-// by ensureFlowInfrastructure.
 func (fr *FlowRegistry) synchronizeFlow(
 	key flowcontrol.FlowKey,
 	policy flowcontrol.OrderingPolicy,
 	q contracts.SafeQueue,
-) {
+) error {
 	fr.mu.Lock()
 	defer fr.mu.Unlock()
 
-	val, _ := fr.priorityBands.Load(key.Priority)
+	val, ok := fr.priorityBands.Load(key.Priority)
+	if !ok {
+		return fmt.Errorf("priority band %d not found: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+	}
 	band := val.(*priorityBand)
 	if _, ok := band.queues[key.ID]; ok {
-		return
+		return nil
 	}
 
 	fr.logger.V(logging.TRACE).Info("Creating new queue for flow instance.", "flowKey", key)
 
 	mq := newManagedQueue(q, policy, key, fr.logger, &band.stats, &fr.totals, band.setQueueActivity)
 	band.queues[key.ID] = mq
+	return nil
 }
 
 // deleteFlow removes a queue instance.

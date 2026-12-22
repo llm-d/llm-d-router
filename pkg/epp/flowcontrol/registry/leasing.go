@@ -78,10 +78,26 @@ func (ls *leasedState) isActive() bool {
 	return ls.leaseCount > 0
 }
 
+// tryMarkForDeletionIfIdle marks the resource for deletion if it has no active leases
+// and is not already marked for deletion.
+func (ls *leasedState) tryMarkForDeletionIfIdle() bool {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	if ls.leaseCount > 0 || ls.markedForDeletion {
+		return false
+	}
+	ls.markedForDeletion = true
+	return true
+}
+
 // checkAndMarkForDeletion returns true if the resource is idle and has exceeded the timeout.
 func (ls *leasedState) checkAndMarkForDeletion(timeout time.Duration, now time.Time) bool {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
+
+	if ls.markedForDeletion {
+		return false
+	}
 
 	active := ls.leaseCount > 0
 	if active {
@@ -121,9 +137,8 @@ func collectLeasedResources[K any, V interface {
 		v := value.(V)
 
 		if v.checkAndMarkForDeletion(timeout, now) {
-			if val, loaded := m.LoadAndDelete(k); loaded {
-				deletedVal := val.(V)
-				resourcesToClean = append(resourcesToClean, deletedVal)
+			if m.CompareAndDelete(k, v) {
+				resourcesToClean = append(resourcesToClean, v)
 			}
 		}
 		return true
