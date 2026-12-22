@@ -31,11 +31,25 @@ false
 {{- end -}}
 
 {{/*
+Whether the current chart is llm-d-router-linked, declared as for llm-d-router.isStandaloneChart.
+*/}}
+{{- define "llm-d-router.isLinkedChart" -}}
+{{- eq (.Values.router.chartKind | default "") "linked" -}}
+{{- end -}}
+
+{{/*
+Suffix of the router resource names: the linked chart deploys cmd/router, the other charts an EPP.
+*/}}
+{{- define "llm-d-router.nameSuffix" -}}
+{{- ternary "router" "epp" (eq (include "llm-d-router.isLinkedChart" .) "true") -}}
+{{- end -}}
+
+{{/*
 Router deployment name
 */}}
 {{- define "llm-d-router.name" -}}
 {{- $base := include "llm-d-router.baseName" . | trunc 40 -}}
-{{ $base }}-epp
+{{ $base }}-{{ include "llm-d-router.nameSuffix" . }}
 {{- end -}}
 
 {{/*
@@ -45,11 +59,11 @@ Cluster RBAC unique name
 {{- $release := include "llm-d-router.baseName" . }}
 {{- $ns := .Release.Namespace | default "default" | lower | trim }}
 {{- if and (le (len $release) 40) (le (len $ns) 40) }}
-{{- printf "%s-%s-epp" $release $ns | quote }}
+{{- printf "%s-%s-%s" $release $ns (include "llm-d-router.nameSuffix" .) | quote }}
 {{- else }}
 {{- /* Truncating alone would let two namespaces share one cluster-scoped name. */ -}}
 {{- $hash := printf "%s/%s" $release $ns | sha256sum | trunc 8 }}
-{{- printf "%s-%s-%s-epp" ($release | trunc 40) ($ns | trunc 40) $hash | quote }}
+{{- printf "%s-%s-%s-%s" ($release | trunc 40) ($ns | trunc 40) $hash (include "llm-d-router.nameSuffix" .) | quote }}
 {{- end }}
 {{- end -}}
 
@@ -57,7 +71,9 @@ Cluster RBAC unique name
 Selector labels
 */}}
 {{- define "llm-d-router.selectorLabels" -}}
-{{- if eq .Values.router.inferencePool.create false -}}
+{{- if eq (include "llm-d-router.isLinkedChart" .) "true" -}}
+llm-d-router-linked: {{ include "llm-d-router.name" . }}
+{{- else if eq .Values.router.inferencePool.create false -}}
 {{- /* LOGIC FOR STANDALONE EPP MODE */ -}}
 llm-d-router-standalone: {{ include "llm-d-router.name" . }}
 {{- else -}}
@@ -1210,12 +1226,15 @@ The values path that turns the role profiles of the EPP on. Empty when the profi
 {{- define "llm-d-router.coordinator.rolesOwner" -}}
 {{- if or (.Values.router.coordinator | default dict).eppRole (eq (include "llm-d-router.coordinator.enabled" .) "true") -}}
 .Values.router.coordinator.enabled
+{{- else if and (eq (include "llm-d-router.isLinkedChart" .) "true") (eq (toString (.Values.router.linked | default dict).mode) "disaggregated") -}}
+.Values.router.linked.mode=disaggregated
 {{- end -}}
 {{- end -}}
 
 {{/*
 The roles that the EPP of this context schedules, as a list of {name, plugins, profile}: every enabled
-role, or in the context of a per-role EPP (coordinator.eppRole) its one role. Empty without a coordinator.
+role, or in the context of a per-role EPP (coordinator.eppRole) its one role. Empty unless the EPP is
+behind a coordinator or the llm-d-router-linked chart is in the disaggregated mode.
 */}}
 {{- define "llm-d-router.coordinator.eppRoles" -}}
 {{- $coord := .Values.router.coordinator | default dict -}}
