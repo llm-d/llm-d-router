@@ -253,3 +253,23 @@ func TestInMemoryIndexConcurrentWritersMatchSequentialModel(t *testing.T) {
 		})
 	}
 }
+
+// One Add keeps every key it inserts, even when the eviction hand sits just
+// behind the head, so a lookup right after it finds the whole chain.
+func TestInMemoryIndexAddKeepsItsOwnChain(t *testing.T) {
+	ctx := context.Background()
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4, PodCacheSize: 4})
+	require.NoError(t, err)
+	entries := []PodEntry{{PodIdentifier: "pod-a", DeviceTier: "gpu"}}
+	for k := BlockHash(1); k <= 4; k++ {
+		require.NoError(t, idx.Add(ctx, nil, []BlockHash{k}, entries))
+	}
+	for _, k := range []BlockHash{1, 2, 4} {
+		_, err := idx.Lookup(ctx, []BlockHash{k}, nil)
+		require.NoError(t, err)
+	}
+	require.NoError(t, idx.Add(ctx, nil, []BlockHash{5, 6}, entries))
+	found, err := idx.Lookup(ctx, []BlockHash{5, 6}, nil)
+	require.NoError(t, err)
+	assert.Len(t, found, 2)
+}

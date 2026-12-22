@@ -19,6 +19,9 @@ package eviction
 
 import (
 	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -151,4 +154,50 @@ func TestNoOpEvictor(t *testing.T) {
 
 	err := evictor.Evict(context.Background(), item)
 	assert.NoError(t, err, "NoOpEvictor should always succeed")
+}
+
+func TestImmediateResponseEvictor_BindCancelRaceCallsOnce(t *testing.T) {
+	t.Parallel()
+	const iterations = 500
+
+	for i := range iterations {
+		evictor := NewImmediateResponseEvictor()
+		registry := NewEvictionRegistry()
+		evictor.SetRegistry(registry)
+
+		reqID := fmt.Sprintf("req-%d", i)
+		evictCh := make(chan struct{})
+		registry.Register(reqID, evictCh)
+		item := &flowcontrol.EvictionItem{
+			RequestID: reqID,
+			EvictCh:   evictCh,
+		}
+
+		var calls atomic.Int32
+		var sawReason atomic.Value
+		cancel := func() {
+			calls.Add(1)
+			sawReason.Store(registry.GetReason(reqID))
+		}
+
+		ctx := t.Context()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			registry.BindCancel(reqID, cancel)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = evictor.Evict(ctx, item)
+		}()
+		close(start)
+		wg.Wait()
+
+		require.Equal(t, int32(1), calls.Load(), "iteration %d: cancel must run exactly once", i)
+		require.Equal(t, errcommon.RequestDroppedReasonEvicted, sawReason.Load(), "iteration %d: reason must be set before cancel", i)
+	}
 }

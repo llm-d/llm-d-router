@@ -215,7 +215,7 @@ func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
 				Protocols: protocols,
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.Copy(io.Discard, r.Body)
-					s.runConcurrentPD(w, r, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil)
+					s.runConcurrentPD(w, r, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil, false)
 				}),
 			}
 			go func() { _ = front.Serve(ln) }()
@@ -416,7 +416,7 @@ func TestConcurrentPDGRPCStreamingRelaysBufferedTrailers(t *testing.T) {
 	body := grpctest.FramePayload(t, []byte("req"))
 	front := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		s.runConcurrentPD(w, r, body, body, prefillURL.Host, constants.KVConnectorSGLang, true, nil, nil)
+		s.runConcurrentPD(w, r, body, body, prefillURL.Host, constants.KVConnectorSGLang, true, nil, nil, false)
 	}))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, front.URL+sglangapiv1.SglangService_Generate_FullMethodName, bytes.NewReader(body))
 	require.NoError(t, err)
@@ -473,7 +473,7 @@ func TestRunConcurrentPDDecodeGRPCErrorCancelsPrefill(t *testing.T) {
 
 			before := snapshotStageMetrics(t)
 			rec := httptest.NewRecorder()
-			s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, tc.streaming, nil, nil)
+			s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, tc.streaming, nil, nil, false)
 
 			gotStatus, ok := grpcframe.Status(rec.Header())
 			require.True(t, ok, "decode's gRPC status must reach the client")

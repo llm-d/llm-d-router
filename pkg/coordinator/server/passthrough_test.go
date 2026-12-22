@@ -22,17 +22,20 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -41,20 +44,28 @@ import (
 )
 
 // captured records what an upstream test gateway saw so tests can assert on
-// method, path, query, headers, and body.
+// method, path, raw request URI, query, headers, body, and call count.
 type captured struct {
-	mu      sync.Mutex
-	method  string
-	path    string
-	query   string
-	headers http.Header
-	body    []byte
+	mu         sync.Mutex
+	hits       int
+	method     string
+	path       string
+	requestURI string
+	query      string
+	headers    http.Header
+	body       []byte
 }
 
 func (c *captured) get() (string, string, string, http.Header, []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.method, c.path, c.query, c.headers.Clone(), append([]byte(nil), c.body...)
+}
+
+func (c *captured) lastRequest() (int, string, string, []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.method, c.requestURI, append([]byte(nil), c.body...)
 }
 
 // newCapturingUpstream returns an httptest.Server that records the incoming
@@ -68,8 +79,10 @@ func newCapturingUpstream(t *testing.T, status int, respBody string) (*httptest.
 			t.Fatalf("upstream read body: %v", err)
 		}
 		c.mu.Lock()
+		c.hits++
 		c.method = r.Method
 		c.path = r.URL.Path
+		c.requestURI = r.RequestURI
 		c.query = r.URL.RawQuery
 		c.headers = r.Header.Clone()
 		c.body = body
@@ -233,7 +246,6 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-b")
 	req.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "false")
 	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, "v1=1764878400.deadbeef")
-	req.Header.Set(reqcommon.RenderFingerprintHeaderKey, "spoofed")
 	req.Header.Set("X-Keep", "kept")
 	doPassthrough(t, srv, req)
 
@@ -243,7 +255,6 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.DisaggregatedRevisionHeaderKey,
 		reqcommon.TrustedCallerAuthHeaderKey,
-		reqcommon.RenderFingerprintHeaderKey,
 	} {
 		if got := headers.Values(name); len(got) != 0 {
 			t.Fatalf("client %s reached the gateway: %q", name, got)
@@ -353,8 +364,9 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 	gwURL, err := url.Parse("http://gw:80")
 	require.NoError(t, err)
 	for _, tc := range []struct {
-		path   string
-		openAI bool
+		path      string
+		openAI    bool
+		anthropic bool
 	}{
 		{path: reqcommon.PathChatCompletions, openAI: true},
 		{path: reqcommon.PathCompletions, openAI: true},
@@ -368,7 +380,7 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 		{path: reqcommon.PathAudioGenerate, openAI: true},
 		{path: reqcommon.PathVideos, openAI: true},
 		{path: reqcommon.PathVideosSync, openAI: true},
-		{path: reqcommon.PathMessages},
+		{path: reqcommon.PathMessages, anthropic: true},
 		{path: reqcommon.PathVLLMGenerate},
 		{path: reqcommon.PathSGLangGenerate},
 		{path: "/tokenize"},
@@ -377,43 +389,47 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 		{path: "/unknown"},
 		{path: "/v1/unknown"},
 		{path: "/v1/models-extra"},
-		{path: reqcommon.PathChatCompletions + "/render"},
+		{path: reqcommon.PathChatCompletions + "/render", openAI: true},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			for _, failure := range []struct {
-				name       string
-				err        error
-				wantStatus int
-				wantBody   string
+				name              string
+				err               error
+				wantStatus        int
+				wantBody          string
+				wantAnthropicBody string
 			}{
 				{
-					name:       "connection failure",
-					err:        errors.New("connection refused at private gateway"),
-					wantStatus: http.StatusBadGateway,
-					wantBody:   `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					name:              "connection failure",
+					err:               errors.New("connection refused at private gateway"),
+					wantStatus:        http.StatusBadGateway,
+					wantBody:          `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					wantAnthropicBody: `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`,
 				},
 				{
-					name:       "response header timeout",
-					err:        backendTimeoutErr{},
-					wantStatus: http.StatusBadGateway,
-					wantBody:   `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					name:              "response header timeout",
+					err:               backendTimeoutErr{},
+					wantStatus:        http.StatusBadGateway,
+					wantBody:          `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					wantAnthropicBody: `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`,
 				},
 				{
-					name:       "body too large",
-					err:        &http.MaxBytesError{Limit: config.BytesPerMB},
-					wantStatus: http.StatusRequestEntityTooLarge,
-					wantBody:   `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`,
+					name:              "body too large",
+					err:               &http.MaxBytesError{Limit: config.BytesPerMB},
+					wantStatus:        http.StatusRequestEntityTooLarge,
+					wantBody:          `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`,
+					wantAnthropicBody: `{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}`,
 				},
 			} {
 				t.Run(failure.name, func(t *testing.T) {
-					proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", tc.path, true)
+					proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", http.MethodPost, tc.path, true)
 					rec := httptest.NewRecorder()
 					req := httptest.NewRequest(http.MethodPost, tc.path, nil)
 
 					proxy.ErrorHandler(rec, req, failure.err)
 
 					require.Equal(t, failure.wantStatus, rec.Code)
-					if !tc.openAI {
+					if !tc.openAI && !tc.anthropic {
 						require.Empty(t, rec.Body.String())
 						require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
 						require.Empty(t, rec.Header().Get(reqcommon.HeaderContentTypeOptions))
@@ -421,7 +437,11 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 					}
 					require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
 					require.Equal(t, reqcommon.ContentTypeOptionsNoSniff, rec.Header().Get(reqcommon.HeaderContentTypeOptions))
-					require.JSONEq(t, failure.wantBody, rec.Body.String())
+					wantBody := failure.wantBody
+					if tc.anthropic {
+						wantBody = failure.wantAnthropicBody
+					}
+					require.JSONEq(t, wantBody, rec.Body.String())
 				})
 			}
 		})
@@ -448,7 +468,7 @@ func TestPassthrough_GRPCProxyErrorResponses(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", "/sglang.api.v1.SglangService/HealthCheck", true)
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", true)
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", nil)
 			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
@@ -530,12 +550,15 @@ func newH2CPathRecorder(t *testing.T) (*httptest.Server, func() string) {
 
 func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
 	tests := []struct {
-		name string
-		path string
+		name     string
+		path     string
+		wantPath string
 	}{
-		{name: "health_check", path: "/grpc.health.v1.Health/Check"},
-		{name: "sglang_health_check", path: "/sglang.api.v1.SglangService/HealthCheck"},
-		{name: "configured_method", path: "/vllm.Control/GetModelInfo"},
+		{name: "health_check", path: "/grpc.health.v1.Health/Check", wantPath: "/grpc.health.v1.Health/Check"},
+		{name: "sglang_health_check", path: "/sglang.api.v1.SglangService/HealthCheck", wantPath: "/sglang.api.v1.SglangService/HealthCheck"},
+		{name: "configured_method", path: "/vllm.Control/GetModelInfo", wantPath: "/vllm.Control/GetModelInfo"},
+		{name: "repeated_slash_merged", path: "//grpc.health.v1.Health/Check", wantPath: "/grpc.health.v1.Health/Check"},
+		{name: "dot_segment_resolved", path: "/x/../grpc.health.v1.Health/Check", wantPath: "/grpc.health.v1.Health/Check"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -548,7 +571,7 @@ func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
 			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 			doPassthrough(t, srv, req)
 
-			require.Equal(t, tt.path, receivedPath())
+			require.Equal(t, tt.wantPath, receivedPath())
 		})
 	}
 }
@@ -577,7 +600,6 @@ func TestPassthrough_RejectsUnlistedHTTPPaths(t *testing.T) {
 		{name: "probe", path: "/health_generate"},
 		{name: "unknown_path", path: "/v1/unknown"},
 		{name: "unknown_video_action", path: "/v1/videos/example/unknown"},
-		{name: "encoded_separator", path: "/v1/videos/example%2Fcontent"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
@@ -635,7 +657,7 @@ func TestPassthrough_ForwardsHTTPRequestsWithTETrailers(t *testing.T) {
 func TestPassthrough_HTTPErrorEnvelopeWithTETrailers(t *testing.T) {
 	gwURL, err := url.Parse("http://gw:80")
 	require.NoError(t, err)
-	proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", reqcommon.PathEmbeddings, true)
+	proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", http.MethodPost, reqcommon.PathEmbeddings, true)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, reqcommon.PathEmbeddings, nil)
 	req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
@@ -712,7 +734,7 @@ func TestPassthrough_EmptyUpstream5xxWithoutEnvelopeIsForwarded(t *testing.T) {
 		path string
 	}{
 		{name: "sglang_generate", path: reqcommon.PathSGLangGenerate},
-		{name: "messages_count_tokens", path: "/v1/messages/count_tokens"},
+		{name: "files", path: "/v1/files"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream, _ := newCapturingUpstream(t, http.StatusInternalServerError, "")
@@ -758,6 +780,69 @@ func TestPassthrough_StreamsChunksAsTheyArrive(t *testing.T) {
 	}
 	if got := rec.Body.String(); got != body {
 		t.Fatalf("body: got %q want %q", got, body)
+	}
+}
+
+type passthroughRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f passthroughRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type syncWaitBody struct {
+	io.ReadCloser
+}
+
+func (b syncWaitBody) Read(p []byte) (int, error) {
+	synctest.Wait()
+	return b.ReadCloser.Read(p)
+}
+
+func TestPassthrough_GRPCFlushBehavior(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		contentLength int64
+		grpcStatus    string
+		wantFlushed   bool
+	}{
+		{
+			name:          "trailers_only_not_flushed",
+			contentLength: 0,
+			grpcStatus:    "14",
+			wantFlushed:   false,
+		},
+		{
+			name:          "streaming_flushed",
+			contentLength: -1,
+			wantFlushed:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				gw := gateway.NewWithRoundTripper(passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					h := make(http.Header)
+					h.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+					if tc.grpcStatus != "" {
+						h.Set(grpcframe.HeaderStatus, tc.grpcStatus)
+					}
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        h,
+						Body:          syncWaitBody{http.NoBody},
+						ContentLength: tc.contentLength,
+						Request:       r,
+					}, nil
+				}), "http://gw")
+				srv, err := New(config.ServerConfig{GRPCAllowedMethods: []string{vllmpb.Inference_Generate_FullMethodName}}, pipeline.New(nil), gw)
+				require.NoError(t, err)
+
+				req := httptest.NewRequest(http.MethodPost, vllmpb.Inference_Generate_FullMethodName, nil)
+				req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				rec := doPassthrough(t, srv, req)
+
+				require.Equal(t, tc.wantFlushed, rec.Flushed)
+			})
+		})
 	}
 }
 
@@ -852,7 +937,7 @@ func TestPassthrough_ClientCancelNotLoggedAsError(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			sink := &logCaptureSink{}
-			proxy := newPassthroughProxy(logr.New(sink), gwURL, http.DefaultTransport, "req-1", reqcommon.PathModels, true)
+			proxy := newPassthroughProxy(logr.New(sink), gwURL, http.DefaultTransport, "req-1", http.MethodPost, reqcommon.PathModels, true)
 
 			ctx, cancel := tt.reqCtx()
 			defer cancel()
@@ -991,4 +1076,396 @@ func TestPassthrough_ConnectionHeaderDropsNominatedForwardingHeadersAndKeepsVali
 	}
 
 	require.Equal(t, "kept", headers.Get("X-Keep"))
+}
+
+func TestPassthrough_DataParallelRank(t *testing.T) {
+	gwURL, err := url.Parse(stubGatewayURL)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name                string
+		markUnsanitizedBody bool
+		contentType         string
+		want                string
+	}{
+		{"http", true, reqcommon.ContentTypeJSON, ""},
+		{"trusted_http", false, reqcommon.ContentTypeJSON, "3"},
+		{"grpc", true, grpcframe.MediaType, "3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathEmbeddings, nil)
+			req.Header.Set(reqcommon.HeaderContentType, tc.contentType)
+			req.Header.Set(routing.DataParallelRankHeader, "3")
+			out := req.Clone(t.Context())
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", req.Method, req.URL.Path, tc.markUnsanitizedBody)
+			proxy.Rewrite(&httputil.ProxyRequest{In: req, Out: out})
+			require.Equal(t, tc.want, out.Header.Get(routing.DataParallelRankHeader))
+		})
+	}
+}
+
+// With RealIP, the client's X-Forwarded-For replaces the peer address, so the
+// passthrough adds no hop. Without it, the passthrough appends the TCP peer.
+func TestPassthrough_RealIPOption(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    []Option
+		wantXFF string
+	}{
+		{name: "default_trusts_forwarded_headers", wantXFF: "10.0.0.1"},
+		{name: "enabled", opts: []Option{WithRealIP(true)}, wantXFF: "10.0.0.1"},
+		{name: "disabled_appends_peer", opts: []Option{WithRealIP(false)}, wantXFF: "10.0.0.1, 192.0.2.1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, `{"data":[]}`)
+			p := pipeline.New([]pipeline.Step{stubStep{name: "stub"}})
+			srv, err := New(config.ServerConfig{}, p, gateway.NewWithTransport(&http.Transport{}, upstream.URL), tt.opts...)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			req.Header.Set("X-Forwarded-For", "10.0.0.1")
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			_, _, _, headers, _ := cap.get()
+			require.Equal(t, tt.wantXFF, headers.Get("X-Forwarded-For"))
+		})
+	}
+}
+
+// An HTTP path with an encoded separator is answered with a redirect to the
+// decoded, cleaned path and never reaches the gateway.
+func TestPassthrough_RedirectsEncodedSeparators(t *testing.T) {
+	tests := []struct {
+		name         string
+		path         string
+		wantLocation string
+	}{
+		{name: "encoded_slash", path: "/v1/videos/example%2Fcontent", wantLocation: "/v1/videos/example/content"},
+		{name: "lowercase_encoded_slash", path: "/v1%2fmodels", wantLocation: "/v1/models"},
+		{name: "encoded_backslash", path: "/v1/videos/example%5Ccontent", wantLocation: "/v1/videos/example/content"},
+		{name: "query_kept", path: "/v1%2Fmodels?limit=1", wantLocation: "/v1/models?limit=1"},
+		{name: "dot_segments_resolved", path: "/v1/models/..%2F..%2Fadmin", wantLocation: "/admin"},
+		{name: "no_open_redirect_single_encoded_slash", path: "/%2Fevil.example/x", wantLocation: "/evil.example/x"},
+		{name: "no_open_redirect", path: "/%2F%2Fevil.example/x", wantLocation: "/evil.example/x"},
+		{name: "trailing_slash_kept", path: "/v1%2Fmodels/", wantLocation: "/v1/models/"},
+		{name: "literal_backslash", path: `/v1\models`, wantLocation: "/v1/models"},
+		{name: "no_open_redirect_single_encoded_backslash", path: "/%5Cevil.example/x", wantLocation: "/evil.example/x"},
+		{name: "no_open_redirect_single_literal_backslash", path: `/\evil.example/x`, wantLocation: "/evil.example/x"},
+		{name: "encoded_backslash_no_open_redirect", path: "/%5C%5Cevil.example/x", wantLocation: "/evil.example/x"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("{}"))
+			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusTemporaryRedirect, rec.Code)
+			require.Equal(t, tt.wantLocation, rec.Header().Get("Location"))
+			_, gotPath, _, _, _ := capture.get()
+			require.Empty(t, gotPath)
+		})
+	}
+}
+
+// gRPC clients do not follow redirects, so a gRPC path with an encoded
+// separator is not redirected, and the method allowlist rejects it even when
+// the decoded path is a listed method.
+func TestPassthrough_GRPCEncodedSeparatorIsDenied(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{name: "unlisted_method", path: "/vllm.Control%2FShutdown"},
+		{name: "listed_method", path: "/grpc.health.v1.Health%2FCheck"},
+		{name: "listed_method_literal_backslash", path: `/grpc.health.v1.Health\Check`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("\x00\x00\x00\x00\x00"))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Empty(t, rec.Header().Get("Location"))
+			require.Equal(t, "7", rec.Header().Get(grpcframe.HeaderStatus))
+			method, _, _, _, _ := capture.get()
+			require.Empty(t, method, "the gateway must not see the request")
+		})
+	}
+}
+
+func TestPassthrough_LiteralHTTPAllowedPaths(t *testing.T) {
+	allowed := []string{
+		"/v1/items(42)",
+		"/v1/run!",
+		"/v1/it's",
+		"/v1/normal",
+		"/v1/m:a",
+		"/v1/m+v",
+		"/v1/m$1",
+		"/v1/abc@x",
+		"/v1/abc&d",
+	}
+
+	tests := []struct {
+		name           string
+		gatewayPrefix  string
+		target         string
+		wantStatus     int
+		wantHits       int
+		wantRequestURI string
+	}{
+		{name: "parentheses", target: "/v1/items(42)", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/items(42)"},
+		{name: "parentheses_with_query", target: "/v1/items(42)?a=1", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/items(42)?a=1"},
+		{name: "parentheses_with_gateway_prefix", gatewayPrefix: "/llm", target: "/v1/items(42)", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/llm/v1/items(42)"},
+		{name: "parentheses_double_slash", target: "/v1//items(42)", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/items(42)"},
+		{name: "exclamation", target: "/v1/run!", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/run!"},
+		{name: "exclamation_dot_segment", target: "/v1/./run!", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/run!"},
+		{name: "punctuation_removed_by_dot_segment", target: "/v1/!/../normal", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/normal"},
+		{name: "apostrophe", target: "/v1/it's", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/it's"},
+		{name: "plain_literal", target: "/v1/normal", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/normal"},
+		{name: "colon_literal", target: "/v1/m:a", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/m:a"},
+		{name: "plus_literal", target: "/v1/m+v", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/m+v"},
+		{name: "dollar_literal", target: "/v1/m$1", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/m$1"},
+		{name: "at_literal", target: "/v1/abc@x", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/abc@x"},
+		{name: "ampersand_literal", target: "/v1/abc&d", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/abc&d"},
+		{name: "percent_encoded_unreserved_normalized", target: "/v1/mod%65ls", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/models"},
+		{name: "percent_encoded_parentheses_rejected", target: "/v1/items%2842%29", wantStatus: http.StatusForbidden, wantHits: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+
+			gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL+tt.gatewayPrefix)
+			srv, err := New(config.ServerConfig{HTTPAllowedPaths: allowed}, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gw)
+			require.NoError(t, err)
+
+			frontend := httptest.NewServer(srv.httpServer.Handler)
+			t.Cleanup(frontend.Close)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, frontend.URL+tt.target, nil)
+			require.NoError(t, err)
+			client := frontend.Client()
+			client.CheckRedirect = reqcommon.RejectRedirect
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = resp.Body.Close() })
+			_, err = io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			hits, _, gotURI, _ := capture.lastRequest()
+			require.Equal(t, tt.wantStatus, resp.StatusCode)
+			require.Equal(t, tt.wantHits, hits)
+			require.Equal(t, tt.wantRequestURI, gotURI)
+		})
+	}
+}
+
+func TestPassthrough_RedirectsEncodedSeparatorPOST(t *testing.T) {
+	const (
+		payload      = `{"input":"hi"}`
+		target       = "/v1%2fembeddings?x=1"
+		wantLocation = "/v1/embeddings?x=1"
+	)
+
+	t.Run("replayable_body", func(t *testing.T) {
+		upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+		srv := newTestServerWithGateway(nil, upstream.URL)
+		frontend := httptest.NewServer(srv.httpServer.Handler)
+		t.Cleanup(frontend.Close)
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, frontend.URL+target, strings.NewReader(payload))
+		require.NoError(t, err)
+		req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+
+		resp, err := frontend.Client().Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		_, err = io.ReadAll(resp.Body)
+		require.NoError(t, err)
+
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.NotNil(t, resp.Request.Response)
+		require.Equal(t, http.StatusTemporaryRedirect, resp.Request.Response.StatusCode)
+		require.Equal(t, wantLocation, resp.Request.Response.Header.Get("Location"))
+		hits, method, gotURI, gotBody := capture.lastRequest()
+		require.Equal(t, 1, hits)
+		require.Equal(t, http.MethodPost, method)
+		require.Equal(t, wantLocation, gotURI)
+		require.Equal(t, payload, string(gotBody))
+	})
+
+	t.Run("non_replayable_body", func(t *testing.T) {
+		upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+		srv := newTestServerWithGateway(nil, upstream.URL)
+		frontend := httptest.NewServer(srv.httpServer.Handler)
+		t.Cleanup(frontend.Close)
+
+		body := io.NopCloser(strings.NewReader(payload))
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, frontend.URL+target, body)
+		require.NoError(t, err)
+		req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+
+		resp, err := frontend.Client().Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		_, err = io.ReadAll(resp.Body)
+		require.NoError(t, err)
+
+		// Go returns the 307 without an error when GetBody is nil.
+		require.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
+		require.Equal(t, wantLocation, resp.Header.Get("Location"))
+		hits, _, _, _ := capture.lastRequest()
+		require.Zero(t, hits)
+	})
+}
+
+func TestCleanPassthroughPath(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "empty", in: "", want: ""},
+		{name: "root", in: "/", want: "/"},
+		{name: "double_root", in: "//", want: "/"},
+		{name: "clean", in: "/v1/models", want: "/v1/models"},
+		{name: "clean_trailing_slash", in: "/v1/models/", want: "/v1/models/"},
+		{name: "double_slash_trailing", in: "/v1//models/", want: "/v1/models/"},
+		{name: "dot_segment_trailing", in: "/v1/./models/", want: "/v1/models/"},
+		{name: "double_trailing_slash", in: "/v1/models//", want: "/v1/models/"},
+		{name: "relative", in: "v1/models/", want: "v1/models/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, cleanPassthroughPath(tc.in))
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{name: "zero_allocs_clean_path", in: "/v1/models"},
+		{name: "zero_allocs_clean_trailing_slash", in: "/v1/models/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Zero(t, testing.AllocsPerRun(100, func() {
+				benchCleanedPath = cleanPassthroughPath(tc.in)
+			}))
+		})
+	}
+}
+
+var benchCleanedPath string
+
+func BenchmarkCleanPassthroughPath(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{name: "no_trailing_slash", in: "/v1/models"},
+		{name: "trailing_slash", in: "/v1/models/"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchCleanedPath = cleanPassthroughPath(tc.in)
+			}
+			if benchCleanedPath != tc.in {
+				b.Fatalf("got %q want %q", benchCleanedPath, tc.in)
+			}
+		})
+	}
+}
+
+// A path below a known API path answers the coordinator's own errors in that
+// API's envelope, and an empty 5xx from the gateway there becomes a 502. A path
+// that shares only a prefix, without a "/" boundary, keeps the bare status.
+func TestPassthrough_ErrorsBelowAPIPathUseItsEnvelope(t *testing.T) {
+	const (
+		anthropic502 = `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`
+		anthropic413 = `{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}`
+		openAI502    = `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`
+		openAI413    = `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`
+	)
+	transportErr := gateway.NewWithRoundTripper(passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, errors.New("connection refused")
+	}), "http://gateway.invalid")
+	discard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(discard.Close)
+	tooLarge := gateway.NewWithTransport(&http.Transport{}, discard.URL)
+	empty500Server, _ := newCapturingUpstream(t, http.StatusInternalServerError, "")
+	empty500 := gateway.NewWithTransport(&http.Transport{}, empty500Server.URL)
+	empty503Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(empty503Server.Close)
+	empty503 := gateway.NewWithTransport(&http.Transport{}, empty503Server.URL)
+	// A custom transport need not set Response.Request.
+	empty503NoRequest := gateway.NewWithRoundTripper(passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Retry-After": {"30"}}, Body: http.NoBody}, nil
+	}), "http://gateway.invalid")
+	largeBody := strings.Repeat("x", config.BytesPerMB+1)
+
+	for _, tc := range []struct {
+		name           string
+		method         string
+		path           string
+		gw             *gateway.Client
+		body           string
+		wantStatus     int
+		wantBody       string
+		wantRetryAfter string
+	}{
+		{name: "messages_count_tokens_transport_error", method: http.MethodPost, path: "/v1/messages/count_tokens", gw: transportErr, body: `{}`, wantStatus: http.StatusBadGateway, wantBody: anthropic502},
+		{name: "messages_count_tokens_body_too_large", method: http.MethodPost, path: "/v1/messages/count_tokens", gw: tooLarge, body: largeBody, wantStatus: http.StatusRequestEntityTooLarge, wantBody: anthropic413},
+		{name: "messages_count_tokens_empty_upstream_500", method: http.MethodPost, path: "/v1/messages/count_tokens", gw: empty500, body: `{}`, wantStatus: http.StatusBadGateway, wantBody: anthropic502},
+		{name: "messages_batch_transport_error", method: http.MethodPost, path: "/v1/messages/batches/abc", gw: transportErr, body: `{}`, wantStatus: http.StatusBadGateway, wantBody: anthropic502},
+		{name: "messages_subpath_naming_another_api_transport_error", method: http.MethodPost, path: "/v1/messages/custom/v1/responses", gw: transportErr, body: `{}`, wantStatus: http.StatusBadGateway, wantBody: anthropic502},
+		{name: "responses_compact_transport_error", method: http.MethodPost, path: "/v1/responses/compact", gw: transportErr, body: `{}`, wantStatus: http.StatusBadGateway, wantBody: openAI502},
+		{name: "responses_compact_body_too_large", method: http.MethodPost, path: "/v1/responses/compact", gw: tooLarge, body: largeBody, wantStatus: http.StatusRequestEntityTooLarge, wantBody: openAI413},
+		{name: "models_subpath_head_empty_upstream_503", method: http.MethodHead, path: "/v1/models/abc", gw: empty503, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
+		{name: "models_subpath_head_empty_503_without_response_request", method: http.MethodHead, path: "/v1/models/abc", gw: empty503NoRequest, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
+		{name: "models_subpath_get_empty_503_without_response_request", method: http.MethodGet, path: "/v1/models/abc", gw: empty503NoRequest, wantStatus: http.StatusBadGateway, wantBody: openAI502},
+		{name: "messages_prefix_without_boundary_transport_error", method: http.MethodPost, path: "/v1/messagesX", gw: transportErr, body: `{}`, wantStatus: http.StatusBadGateway},
+		{name: "messages_prefix_without_boundary_empty_upstream_500", method: http.MethodPost, path: "/v1/messagesX", gw: empty500, body: `{}`, wantStatus: http.StatusInternalServerError},
+		{name: "models_prefix_without_boundary_body_too_large", method: http.MethodPost, path: "/v1/models-extra", gw: tooLarge, body: largeBody, wantStatus: http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The prefix-only and nested paths are not built-in client routes;
+			// allow them so the request reaches the proxy instead of the 403.
+			cfg := config.ServerConfig{MaxRequestBodySize: 1, HTTPAllowedPaths: []string{"/v1/messagesX", "/v1/models-extra", "/v1/messages/custom/v1/responses"}}
+			srv, err := New(cfg, pipeline.New([]pipeline.Step{stubStep{name: "stub"}}), tc.gw)
+			require.NoError(t, err)
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, tc.wantRetryAfter, rec.Header().Get("Retry-After"))
+			if tc.wantBody == "" {
+				require.Empty(t, rec.Body.String())
+				require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
+				return
+			}
+			require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
+			require.JSONEq(t, tc.wantBody, rec.Body.String())
+		})
+	}
 }

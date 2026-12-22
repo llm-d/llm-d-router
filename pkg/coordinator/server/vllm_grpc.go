@@ -87,22 +87,35 @@ func (s *Server) serveGenerationHealthWatch(w http.ResponseWriter, r *http.Reque
 	<-r.Context().Done()
 }
 
-func scanVLLMGenerate(r *http.Request, payload []byte) (grpcScanResult, error) {
-	genReq, err := vllmwire.ScanGenerateRequest(payload)
+func scanVLLMGenerate(r *http.Request, frame []byte) (grpcScanResult, error) {
+	// Validate the wire payload first so malformed kv_transfer_params still
+	// fail with InvalidArgument before DropTransferParams removes them.
+	genReq, err := vllmwire.ScanGenerateRequest(frame[grpcframe.HeaderLen:])
 	if err != nil {
 		return grpcScanResult{}, err
 	}
 	if n, ok := genReq.NumSequences(); ok && n > 1 {
 		return grpcScanResult{}, errNumSequencesUnsupported
 	}
+	sanitized, dropped, err := vllmwire.DropTransferParams(frame)
+	if err != nil {
+		return grpcScanResult{}, err
+	}
+	if len(dropped) > 0 {
+		genReq, err = vllmwire.ScanGenerateRequest(sanitized[grpcframe.HeaderLen:])
+		if err != nil {
+			return grpcScanResult{}, err
+		}
+	}
 	stream := r.URL.Path == vllmpb.Inference_GenerateStream_FullMethodName
 	return grpcScanResult{
 		req:                   &pipeline.VLLMGRPCRequest{Req: genReq},
+		body:                  sanitized,
 		stream:                stream,
 		clientStream:          stream,
 		model:                 genReq.Model(),
 		hasModel:              true,
-		droppedTransferParams: genReq.HadClientTransferParams(),
+		droppedTransferFields: dropped,
 	}, nil
 }
 

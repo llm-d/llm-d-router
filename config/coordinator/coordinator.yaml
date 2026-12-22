@@ -200,7 +200,14 @@ pipeline:
   #   kv-shared-storage - shared filesystem / object store (default)
   #   kv-sglang         - SGLang-style KV bootstrap
   #   kv-offloading     - vLLM OffloadingConnector P2P tier
+  #   kv-none           - no KV transfer (non-disaggregated, e.g. [render, decode])
   kv_connector: kv-shared-storage
+
+  # kv_connector_params configures kv_connector; only kv-sglang takes any, and
+  # a non-empty map with another connector fails startup. It is a pipeline
+  # setting only (one port per pipeline); steps cannot set it.
+  # kv_connector_params:
+  #   bootstrap_port: 8998   # kv-sglang, 1-65535; unset reads SGLANG_BOOTSTRAP_PORT, then 8998
 
   # ec_connector picks the protocol used to ship encoded multimodal embedding
   # tensors from encoder pods to prefill pods.
@@ -261,8 +268,8 @@ pipeline:
   # kv-offloading) each decode fallback also recomputes the prompt. Leave
   # force_stream off for such a model.
   # Setting these keys under decode or conditional-decode params fails
-  # config load. The two sizes below are validated with force_stream off
-  # too, so an invalid size fails config load either way.
+  # config load. The two sizes and the delivery below are validated with
+  # force_stream off too, so an invalid value fails config load either way.
   # env: COORDINATOR_PIPELINE_FORCE_STREAM
   # force_stream: true
 
@@ -280,6 +287,32 @@ pipeline:
   # buffer, outside this cap, since its reply echoes the request fields.
   # env: COORDINATOR_PIPELINE_FORCE_STREAM_MAX_REQUEST_SIZE
   # force_stream_max_request_size: 256KiB
+
+  # force_stream_delivery selects how a forced reply reaches the client. It
+  # applies to HTTP replies; the gRPC vllm.Inference GenerateStream merge
+  # returns one response and cannot deliver incrementally, so that path
+  # ignores it. Only a reply that holds one frame is delivered
+  # incrementally: a single-choice chat, completions or generate reply, or a
+  # Messages reply. A reply with several choices holds its later choices
+  # until the stream ends, and a Responses reply arrives whole, so both are
+  # written as buffered delivery writes them.
+  # buffered (default) holds the whole reply and writes it once the
+  # upstream stream ends, with its Content-Length. incremental sends the
+  # first content as soon as it folds, so the client sees the reply start at
+  # the first token, then each further 16KiB as it accumulates, without a
+  # Content-Length, and the rest when the stream ends.
+  # The response commits with the first piece sent. Before that a fault
+  # falls back or forwards the upstream error as buffered does; after it the
+  # connection is aborted and the request is counted error_after_commit.
+  # Both deliveries write the same bytes for a reply within buffered
+  # delivery's estimate.
+  # A reply delivered incrementally reserves one frame (16KiB) and its
+  # envelope from the buffer, whatever its token limit, and is never
+  # refused as fallback_unbounded. The scanner accepts upstream lines up to
+  # the relayed-content ceiling, as buffered delivery does; a frame past the
+  # ceiling falls back before the commit and aborts the connection after it.
+  # env: COORDINATOR_PIPELINE_FORCE_STREAM_DELIVERY
+  # force_stream_delivery: buffered
 
   # max_step_reruns sets how many times one request can run a failed step
   # again. The default 0 disables re-runs. The pipeline runs steps again
@@ -346,6 +379,12 @@ pipeline:
     # inline input_audio items, and seeds MultimodalEntries for every recognized
     # media part. All modalities feed the encode step's fanout, so the encoder
     # pod must accept audio/video content-part types.
+    #
+    # Required ahead of render for chat completions, Responses and Messages
+    # requests that can carry media. Such a request that reaches render without
+    # passing through this step fails with a 5xx error before the render
+    # service is called. The step can be omitted when the pipeline only serves
+    # text-only traffic, /v1/completions, token-in generate or gRPC requests.
     # -------------------------------------------------------------------
     - type: replace-media-urls
       params:
@@ -617,6 +656,7 @@ pipeline:
     - type: decode
       # params:
       #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
+      #   ec_connector: ec-nixl     # overrides pipeline.ec_connector
       #
       #   prompt_token_parity compares the prompt token count the decode
       #   worker reports with the expected count. On HTTP worker legs, it

@@ -26,7 +26,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -36,6 +38,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -545,6 +548,184 @@ func TestDecodeStep_CompletionsFormat_RewritesPromptAndTopLevelKV(t *testing.T) 
 	}
 }
 
+func TestDecodeStep_CompletionsPrompt_PreservesOrForwardsWireJSON(t *testing.T) {
+	for _, tc := range wireCompletionsPromptCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var parsed map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				if err := json.Unmarshal(raw, &parsed); err != nil {
+					t.Errorf("unmarshal request body: %v", err)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"text": "ok"}}})
+			}))
+			defer server.Close()
+
+			step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			body := map[string]any{"model": "test-model", reqcommon.FieldPrompt: tc.prompt}
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-compl-echo",
+				OriginalPath:     reqcommon.PathCompletions,
+				Model:            "test-model",
+				TokenIDs:         tc.tokens,
+				KVTransferParams: map[string]any{},
+				Body:             body,
+				ResponseWriter:   httptest.NewRecorder(),
+			}
+
+			if err := step.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantForward {
+				want := make([]any, len(tc.tokens))
+				for i, tok := range tc.tokens {
+					want[i] = float64(tok)
+				}
+				if !reflect.DeepEqual(want, parsed[reqcommon.FieldPrompt]) {
+					t.Fatalf("prompt = %#v, want %#v", parsed[reqcommon.FieldPrompt], want)
+				}
+				return
+			}
+			if !reflect.DeepEqual(tc.prompt, parsed[reqcommon.FieldPrompt]) {
+				t.Fatalf("prompt = %#v, want %#v", parsed[reqcommon.FieldPrompt], tc.prompt)
+			}
+		})
+	}
+}
+
+func TestDecodeStep_CompletionsPrompt_MalformedRawFieldPreservesPrompt(t *testing.T) {
+	for _, tc := range completionsPromptCases() {
+		if !tc.invalidWireJSON {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), map[string]any{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			body := map[string]any{"model": "test-model", reqcommon.FieldPrompt: tc.prompt}
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-compl-malformed",
+				OriginalPath:     reqcommon.PathCompletions,
+				Model:            "test-model",
+				TokenIDs:         tc.tokens,
+				KVTransferParams: map[string]any{},
+				Body:             body,
+			}
+
+			if err := step.(*DecodeStep).prepareDecodeBody(t.Context(), reqCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(tc.prompt, reqCtx.Body[reqcommon.FieldPrompt]) {
+				t.Fatalf("prompt = %#v, want %#v", reqCtx.Body[reqcommon.FieldPrompt], tc.prompt)
+			}
+		})
+	}
+}
+
+func TestCompletionsEcho_RenderConditionalPrefillDecode(t *testing.T) {
+	wantTokens := []uint32{1, 2345, 6789}
+	wantTokensWire := []any{float64(1), float64(2345), float64(6789)}
+
+	renderSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != reqcommon.PathCompletions+"/render" {
+			t.Errorf("render path = %s, want %s/render", r.URL.Path, reqcommon.PathCompletions)
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"token_ids": wantTokens}})
+	}))
+	defer renderSrv.Close()
+
+	var condBody, prefillBody, decodeBody map[string]any
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var parsed map[string]any
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Errorf("unmarshal body for phase %q: %v", r.Header.Get(reqcommon.EPPProfileHeaderKey), err)
+		}
+		switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+		case gateway.PhaseDecode:
+			if r.Header.Get("Prefer") == "if-available" {
+				condBody = parsed
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			decodeBody = parsed
+			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"text": "ok"}}})
+		case gateway.PhasePrefill:
+			prefillBody = parsed
+			_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{"block_id": "b1"}})
+		default:
+			t.Errorf("unexpected phase header: %q", r.Header.Get(reqcommon.EPPProfileHeaderKey))
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer gwSrv.Close()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: gwSrv.URL})
+	renderStep, err := NewRenderStep(nil, map[string]any{"address": renderSrv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	condStep, err := NewConditionalDecodeStep(gwClient, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefillStep, err := NewPrefillStep(gwClient, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decodeStep, err := NewDecodeStep(gwClient, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-compl-chain",
+		OriginalPath:   reqcommon.PathCompletions,
+		Model:          "test-model",
+		Body:           map[string]any{"model": "test-model", reqcommon.FieldPrompt: "Hello", reqcommon.FieldEcho: true},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	if err := renderStep.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("render error: %v", err)
+	}
+	if !slices.Equal(reqCtx.TokenIDs, wantTokens) {
+		t.Fatalf("TokenIDs = %v, want %v", reqCtx.TokenIDs, wantTokens)
+	}
+	if reqCtx.Body[reqcommon.FieldPrompt] != "Hello" {
+		t.Fatalf("render prompt = %#v, want %q", reqCtx.Body[reqcommon.FieldPrompt], "Hello")
+	}
+
+	if err := condStep.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("conditional-decode error: %v", err)
+	}
+	if condBody[reqcommon.FieldPrompt] != "Hello" {
+		t.Fatalf("conditional-decode prompt = %#v, want %q", condBody[reqcommon.FieldPrompt], "Hello")
+	}
+
+	if err := prefillStep.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("prefill error: %v", err)
+	}
+	if !reflect.DeepEqual(prefillBody[reqcommon.FieldPrompt], wantTokensWire) {
+		t.Fatalf("prefill prompt = %#v, want %#v", prefillBody[reqcommon.FieldPrompt], wantTokensWire)
+	}
+
+	if err := decodeStep.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if decodeBody[reqcommon.FieldPrompt] != "Hello" {
+		t.Fatalf("decode prompt = %#v, want %q", decodeBody[reqcommon.FieldPrompt], "Hello")
+	}
+}
+
 // TestDecodeStep_PromptTokenIDsInKVParams verifies that with
 // forward_prompt_token_ids set, chat-shaped decode requests carry the rendered
 // token ids in kv_transfer_params.prompt_token_ids, except for multimodal
@@ -621,6 +802,32 @@ func TestDecodeStep_NIXL_NoRemoteBlockIDs(t *testing.T) {
 				t.Fatalf("kv_transfer_params = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestDecodeStep_KVNoneForwardsPromptTokenIDs covers the tokenize-once body:
+// kv-none's false remote flags plus the rendered prompt token IDs.
+func TestDecodeStep_KVNoneForwardsPromptTokenIDs(t *testing.T) {
+	step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}),
+		map[string]any{ParamKVConnector: kv.None, ParamForwardPromptTokenIDs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		TokenIDs:     []uint32{1, 2, 3},
+		Body:         map[string]any{"model": "m"},
+	}
+	if err := step.(*DecodeStep).prepareDecodeBody(context.Background(), reqCtx); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		reqcommon.FieldDoRemoteDecode:  false,
+		reqcommon.FieldDoRemotePrefill: false,
+		reqcommon.FieldPromptTokenIDs:  []uint32{1, 2, 3},
+	}
+	if got := reqCtx.Body[reqcommon.FieldKVTransferParams]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("kv_transfer_params = %v, want %v", got, want)
 	}
 }
 
@@ -1306,6 +1513,255 @@ func TestInjectMediaPartUUIDs_CountMismatch(t *testing.T) {
 				if got := content[i].(map[string]any)["uuid"]; got != want {
 					t.Errorf("part %d uuid = %v, want %v", i, got, want)
 				}
+			}
+		})
+	}
+}
+
+func TestDecodeStep_ECTransferParams_EncodeDecode(t *testing.T) {
+	ecEntries := []map[string]any{
+		{"hash-1": map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)}},
+		{"hash-2": map[string]any{"peer_host": "10.0.0.2", "peer_port": float64(5502)}},
+	}
+	wantEC := map[string]any{
+		"hash-1": map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)},
+		"hash-2": map[string]any{"peer_host": "10.0.0.2", "peer_port": float64(5502)},
+	}
+	noRemoteKV := map[string]any{
+		reqcommon.FieldDoRemoteDecode:  false,
+		reqcommon.FieldDoRemotePrefill: false,
+	}
+
+	tests := []struct {
+		name        string
+		path        string
+		stream      bool
+		kvConnector string
+		wantKV      map[string]any
+	}{
+		{name: "chat_completions_non_streaming", path: reqcommon.PathChatCompletions, kvConnector: kv.None, wantKV: noRemoteKV},
+		{name: "chat_completions_streaming", path: reqcommon.PathChatCompletions, stream: true, kvConnector: kv.None, wantKV: noRemoteKV},
+		{name: "responses_non_streaming", path: reqcommon.PathResponses, kvConnector: kv.None, wantKV: noRemoteKV},
+		{name: "messages_non_streaming", path: reqcommon.PathMessages, kvConnector: kv.None, wantKV: noRemoteKV},
+		{name: "vllm_generate_non_streaming", path: reqcommon.PathVLLMGenerate, kvConnector: kv.None, wantKV: noRemoteKV},
+		{name: "kv_nixl_without_prefill", path: reqcommon.PathChatCompletions, kvConnector: kv.NIXL, wantKV: map[string]any{}},
+		{name: "kv_offloading_without_prefill", path: reqcommon.PathChatCompletions, kvConnector: kv.Offloading, wantKV: map[string]any{}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read decode body: %v", err)
+					return
+				}
+				if err := json.Unmarshal(raw, &captured); err != nil {
+					t.Errorf("unmarshal decode body: %v", err)
+					return
+				}
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{}})
+			}))
+			defer server.Close()
+
+			step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+				ParamKVConnector: tc.kvConnector,
+				ParamECConnector: ec.NIXL,
+			})
+			require.NoError(t, err)
+
+			rec := httptest.NewRecorder()
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-ed-" + tc.name,
+				OriginalPath:     tc.path,
+				Model:            testModelName,
+				Stream:           tc.stream,
+				ECTransferParams: ecEntries,
+				Body:             map[string]any{"model": testModelName, "stream": tc.stream},
+				ResponseWriter:   rec,
+			}
+
+			require.NoError(t, step.Execute(t.Context(), reqCtx))
+			require.NotNil(t, captured)
+			require.Equal(t, wantEC, captured[reqcommon.FieldECTransferParams])
+			require.Equal(t, tc.wantKV, captured[reqcommon.FieldKVTransferParams])
+		})
+	}
+}
+
+func TestDecodeStep_ECTransferParams_ConflictingDescriptorsError(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+		ParamKVConnector: kv.None,
+		ParamECConnector: ec.NIXL,
+	})
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-ec-conflict",
+		OriginalPath: reqcommon.PathChatCompletions,
+		Model:        testModelName,
+		ECTransferParams: []map[string]any{
+			{"hash-conflict": map[string]any{"peer_port": float64(5501)}},
+			{"hash-conflict": map[string]any{"peer_port": float64(5502)}},
+		},
+		Body:           map[string]any{"model": testModelName, "stream": false},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	err = step.Execute(t.Context(), reqCtx)
+	require.ErrorContains(t, err, reqcommon.FieldECTransferParams)
+	require.Zero(t, calls.Load())
+}
+
+func TestDecodeStep_ECTransferParams_Omitted(t *testing.T) {
+	validEC := []map[string]any{
+		{"hash-1": map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)}},
+	}
+	unusableEC := []map[string]any{
+		{
+			"":          map[string]any{"peer_port": float64(5501)},
+			"nil-desc":  nil,
+			"empty-map": map[string]any{},
+		},
+	}
+	nixlKV := map[string]any{"block_id": "b1", "remote_block_ids": []any{float64(1)}}
+
+	tests := []struct {
+		name        string
+		path        string
+		kvConnector string
+		ecConnector string
+		prefillRan  bool
+		ecEntries   []map[string]any
+		kvParams    map[string]any
+	}{
+		{name: "prefill_ran_kv_nixl", path: reqcommon.PathChatCompletions, kvConnector: kv.NIXL, ecConnector: ec.NIXL, prefillRan: true, ecEntries: validEC, kvParams: nixlKV},
+		{name: "prefill_ran_kv_shared_storage", path: reqcommon.PathChatCompletions, kvConnector: kv.SharedStorage, ecConnector: ec.NIXL, prefillRan: true, ecEntries: validEC},
+		{name: "prefill_ran_kv_offloading", path: reqcommon.PathChatCompletions, kvConnector: kv.Offloading, ecConnector: ec.NIXL, prefillRan: true, ecEntries: validEC},
+		{name: "prefill_ran_empty_kv_params", path: reqcommon.PathChatCompletions, kvConnector: kv.NIXL, ecConnector: ec.NIXL, prefillRan: true, ecEntries: validEC, kvParams: map[string]any{}},
+		{name: "ec_shared_storage", path: reqcommon.PathChatCompletions, kvConnector: kv.None, ecConnector: ec.SharedStorage, ecEntries: validEC},
+		{name: "nil_ec_transfer_params", path: reqcommon.PathChatCompletions, kvConnector: kv.None, ecConnector: ec.NIXL},
+		{name: "unusable_ec_descriptors", path: reqcommon.PathChatCompletions, kvConnector: kv.None, ecConnector: ec.NIXL, ecEntries: unusableEC},
+		{name: "completions_without_media", path: reqcommon.PathCompletions, kvConnector: kv.None, ecConnector: ec.NIXL},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read decode body: %v", err)
+					return
+				}
+				if err := json.Unmarshal(raw, &captured); err != nil {
+					t.Errorf("unmarshal decode body: %v", err)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{}})
+			}))
+			defer server.Close()
+
+			step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+				ParamKVConnector: tc.kvConnector,
+				ParamECConnector: tc.ecConnector,
+			})
+			require.NoError(t, err)
+
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-omit-" + tc.name,
+				OriginalPath:     tc.path,
+				Model:            testModelName,
+				PrefillRan:       tc.prefillRan,
+				ECTransferParams: tc.ecEntries,
+				KVTransferParams: tc.kvParams,
+				Body:             map[string]any{"model": testModelName, "stream": false},
+				ResponseWriter:   httptest.NewRecorder(),
+			}
+
+			require.NoError(t, step.Execute(t.Context(), reqCtx))
+			require.NotNil(t, captured)
+			_, present := captured[reqcommon.FieldECTransferParams]
+			require.False(t, present, "ec_transfer_params must be omitted, got %v", captured[reqcommon.FieldECTransferParams])
+		})
+	}
+}
+
+func TestInjectUUIDs_SkipsEmptyHash(t *testing.T) {
+	tests := []struct {
+		name    string
+		parts   []any
+		entries []pipeline.MultimodalEntry
+		want    []any
+		present []bool
+	}{
+		{
+			name: "absent_uuid_stays_absent",
+			parts: []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,AA=="}},
+			},
+			entries: []pipeline.MultimodalEntry{
+				{Modality: reqcommon.ModalityImage, Hash: ""},
+			},
+			want:    []any{nil},
+			present: []bool{false},
+		},
+		{
+			name: "client_uuid_preserved",
+			parts: []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,AA=="}, reqcommon.FieldUUID: "client-id"},
+			},
+			entries: []pipeline.MultimodalEntry{
+				{Modality: reqcommon.ModalityImage, Hash: ""},
+			},
+			want:    []any{"client-id"},
+			present: []bool{true},
+		},
+		{
+			name: "mixed_empty_and_populated_hashes",
+			parts: []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,AA=="}},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,BB=="}},
+			},
+			entries: []pipeline.MultimodalEntry{
+				{Modality: reqcommon.ModalityImage, Hash: ""},
+				{Modality: reqcommon.ModalityImage, Hash: "render-hash-2"},
+			},
+			want:    []any{nil, "render-hash-2"},
+			present: []bool{false, true},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath:      reqcommon.PathChatCompletions,
+				MultimodalEntries: tc.entries,
+				Body: map[string]any{
+					"messages": []any{
+						map[string]any{"role": "user", "content": tc.parts},
+					},
+				},
+			}
+			(&DecodeStep{}).injectUUIDs(reqCtx, logr.Discard())
+			for i, raw := range tc.parts {
+				part := raw.(map[string]any)
+				got, ok := part[reqcommon.FieldUUID]
+				require.Equal(t, tc.present[i], ok, "part %d uuid presence", i)
+				require.Equal(t, tc.want[i], got, "part %d uuid value", i)
 			}
 		})
 	}

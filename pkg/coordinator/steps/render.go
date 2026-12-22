@@ -221,6 +221,7 @@ func (s *RenderStep) executeGenerate(ctx context.Context, reqCtx *pipeline.Reque
 		return err
 	}
 	reqCtx.TokenIDs = tokenIDs
+	reqCtx.PreTokenized = nil
 
 	if rawSampling := reqCtx.Body["sampling_params"]; rawSampling != nil {
 		if _, ok := rawSampling.(map[string]any); !ok {
@@ -291,10 +292,13 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		}
 		tokenIDs := renderResp[0].TokenIDs
 		reqCtx.TokenIDs = tokenIDs
+		reqCtx.PreTokenized = nil
 		if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
 			return err
 		}
-		reqCtx.Body["prompt"] = tokenIDs
+		if forwardsCompletionsTokenIDs(reqCtx) {
+			reqCtx.Body[reqcommon.FieldPrompt] = tokenIDs
+		}
 		logger.V(logutil.DEFAULT).Info("complete", "token_ids_len", len(tokenIDs))
 		return nil
 
@@ -305,6 +309,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		// because RequestContext.TokenIDs holds one sequence.
 		if len(p) == 0 {
 			reqCtx.TokenIDs = []uint32{}
+			reqCtx.PreTokenized = nil
 			logger.V(logutil.DEFAULT).Info("prompt is empty array, skipping render", "token_ids_len", 0)
 			return nil
 		}
@@ -324,6 +329,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 				return fmt.Errorf("render: %w", err)
 			}
 			reqCtx.TokenIDs = tokenIDs
+			reqCtx.PreTokenized = nil
 			logger.V(logutil.DEFAULT).Info("prompt is token array, skipping render", "token_ids_len", len(tokenIDs))
 			return nil
 		case string:
@@ -341,20 +347,51 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 
 // executeRender posts the client body to the render service under path and
 // applies the token_ids and per-image features it returns. The render service
-// tokenizes whatever shape the prompt field holds, so this step does not
-// inspect it.
+// tokenizes whatever shape the prompt field holds, so this step reads the prompt
+// only to check, before calling the service, that the media it carries has been
+// registered (see checkMediaRegistered).
 //
 // Chat completions and responses share this path because vLLM's renderer
 // declares the same response model for both. /v1/completions/render returns
 // one object per prompt instead, so executeCompletions decodes and applies its
 // own shape.
 func (s *RenderStep) executeRender(ctx context.Context, reqCtx *pipeline.RequestContext, path string) error {
+	if err := checkMediaRegistered(reqCtx, reqcommon.DetectAPIType(path)); err != nil {
+		return err
+	}
 	var renderResp renderResponse
 	askedToOmit, err := s.postRender(ctx, reqCtx, path, &renderResp)
 	if err != nil {
 		return err
 	}
 	return s.applyRenderResponse(ctx, reqCtx, renderResp, askedToOmit)
+}
+
+// checkMediaRegistered rejects a request that carries media parts when no entry
+// is registered for them. replace-media-urls is the only step that registers
+// entries for chat, Responses and Messages requests, and the renderer hashes
+// every media part regardless, so without that step applyRenderResponse fails
+// on the hash count after the renderer has done the work.
+//
+// Parts are found with the gate and walker replace-media-urls registers from,
+// so both agree on what counts as media. A request that does not positively
+// show a media part passes unchanged. collectMediaParts may add a type to an
+// untyped chat part in place; the request ends with this error, so that body is
+// never forwarded.
+func checkMediaRegistered(reqCtx *pipeline.RequestContext, apiType reqcommon.APIType) error {
+	if len(reqCtx.MultimodalEntries) > 0 || !mayContainMedia(reqCtx.Body, apiType) {
+		return nil
+	}
+	items, ok := promptItems(reqCtx.Body, apiType)
+	if !ok {
+		return nil
+	}
+	parts := collectMediaParts(items, apiType)
+	if len(parts) == 0 {
+		return nil
+	}
+	return fmt.Errorf("render: request carries %d media part(s), the first at %s, but no replace-media-urls step ran before render; configure replace-media-urls ahead of render to serve multimodal requests",
+		len(parts), parts[0].location)
 }
 
 // applyRenderResponse stores a renderResponse's token_ids and reconciles its
@@ -366,6 +403,7 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 	logger := log.FromContext(ctx).WithName(RenderStepName)
 
 	reqCtx.TokenIDs = renderResp.TokenIDs
+	reqCtx.PreTokenized = nil
 	if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
 		return err
 	}
@@ -488,18 +526,24 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 // The server keeps both fields as json.RawMessage, so an explicit JSON null
 // arrives as the bytes "null" rather than a nil value.
 func bodySetsProcessorKwargs(body map[string]any) bool {
-	for _, field := range []string{reqcommon.FieldMMProcessorKwargs, reqcommon.FieldMediaIOKwargs} {
-		switch v := body[field].(type) {
-		case nil:
-		case json.RawMessage:
-			if !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-				return true
-			}
-		default:
-			return true
-		}
+	return bodyFieldSet(body, reqcommon.FieldMMProcessorKwargs) || bodyFieldSet(body, reqcommon.FieldMediaIOKwargs)
+}
+
+// bodyFieldSet reports whether body sets field to a non-null value. The server
+// keeps uninspected fields as json.RawMessage, so an explicit JSON null arrives
+// as the bytes "null" rather than a nil value.
+func bodyFieldSet(body map[string]any, field string) bool {
+	if body == nil {
+		return false
 	}
-	return false
+	switch v := body[field].(type) {
+	case nil:
+		return false
+	case json.RawMessage:
+		return !bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+	default:
+		return true
+	}
 }
 
 // postRender marshals reqCtx.Body, asking for no tensors unless mm_payload is

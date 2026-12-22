@@ -84,6 +84,9 @@ omits `disagg_prefill_dp_rank` and prefill `routed_dp_rank`. Without
 `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1`), SGLang's prefill
 defaults to rank `bootstrap_room % dp_size`, and its decode reads
 `disagg_prefill_dp_rank` to find the prefill rank.
+The sidecar removes `x-override-routed-dp-rank` from a request with a prefill
+or encode stage, because SGLang applies it ahead of the body and every stage
+request is copied from the client request.
 
 The sidecar sends no `x-data-parallel-rank` to Encode Workers. The header on
 the client request is the rank of the Decode Worker.
@@ -102,8 +105,9 @@ as the decode endpoint's response status. `none-prefilled` tells the EPP the
 prefill endpoint succeeded, which a successful response alone does not, since
 decode can answer before prefill runs or completes. Only failures known before
 the response is written name their stage:
-prefill and encode failures, and the concurrent-dispatch decode abort, which
-writes the response itself. The sidecar drops any value the model server set,
+prefill and encode failures, the concurrent-dispatch decode abort, which
+writes the response itself, and a decode that sends no response headers within
+`--decode-header-timeout`. The sidecar drops any value the model server set,
 so only the sidecar marks stages, and the EPP strips the header before the
 response reaches the client.
 
@@ -855,6 +859,7 @@ The exporter is configured with the standard OpenTelemetry environment variables
 | `OTEL_TRACES_EXPORTER` | `otlp` | `otlp`, `console` (pretty-printed spans on stdout), or `none`. |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, or `parentbased_traceidratio`. |
 | `OTEL_TRACES_SAMPLER_ARG` | `0.1` | Sampling ratio in `[0, 1]` for the `traceidratio` samplers. |
+| `OTEL_TRACES_ENABLED_SCOPES` | unset (all scopes) | Comma-separated instrumentation scopes to trace, such as `llm-d-router/pkg/epp/handlers`. Names match exactly and case-sensitively; each package's scope name is its `TracerScope` constant under `pkg/`, such as `pkg/kvcache/constants.go`. Read once at startup. Spans from other scopes are dropped. Their children attach to the nearest enabled ancestor, which can be the remote parent from an incoming `traceparent` header, or start a new trace when there is none. The HTTP server and client spans from `otelhttp` are not filtered. `Tracer()` with no scope uses the default `llm-d-router` scope, as the sidecar NIXL parallel-leg spans do, so list it too to keep those spans. This variable is specific to llm-d-router. |
 | `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | — | Override the service name and add resource attributes such as `k8s.pod.name`. |
 
 ### SSRF Protection
@@ -962,6 +967,7 @@ sidecar calls the prefill pods and the local engine, and egress stays open.
 | `sglang` | — | `SGLANG_BOOTSTRAP_PORT` | `8998` | Port used for the SGLang bootstrap endpoint on prefill pods. |
 | `nixlv2` | `--enable-p2p-pull` | — | `false` | Declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXLv2, i.e. the engines run `MultiConnector(NixlConnector + OffloadingConnector)`. NIXL moves KV prefill to decode while the OffloadingConnector pulls the cached prefix named by the request body's `kv_transfer_params.remote_kv_source`. Rejected at startup with any other connector; `offloading` provides the tier natively and needs no flag. |
 | `nixlv2`, `mooncake`, `sglang` | `--prefill-timeout` | — | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. `mooncake` and `sglang` send decode alongside prefill and do not retry prefill: a prefill that times out before the client response starts also cancels decode, which would otherwise wait for KV until the engine's own KV-wait timeout, and the client gets the same `504`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
+| `nixlv2` | `--decode-header-timeout` | — | `0` (no timeout) | Timeout for the decoder's response headers on a streaming HTTP request, counted from when decode is sent after prefill completes. An OpenAI-compatible server sends the headers of a streaming response when it accepts the request, before its engine produces a token, so a decoder that sends none in time is hung: the sidecar cancels decode and answers `504` with `x-llm-d-failed-stage: decode`, which `endpoint-health-filter` counts against the decode endpoint. The response body that follows the headers is not bounded. Non-streaming and gRPC requests, MoRI-IO parallel dispatch, and every request when `--decode-chunk-size` is set are not bounded. Set it above the longest time a healthy decoder takes to accept a request. |
 
 ---
 

@@ -56,6 +56,7 @@ type Client struct {
 	httpClient        *http.Client
 	baseURL           string
 	trustedCallerAuth *reqcommon.TrustedCallerAuth
+	inProcess         bool
 }
 
 // New creates a Client from a GatewayConfig, constructing an http.Transport
@@ -100,9 +101,22 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 		// stays fixed per method: the passthrough forwards arbitrary paths.
 		rt = otelhttp.NewTransport(baseRT)
 	}
+	return newClient(rt, baseURL, false, opts...)
+}
+
+// NewWithRoundTripper creates a Client that sends every request through rt
+// unwrapped: it adds no h2c or otelhttp layer, so rt owns protocol selection,
+// trace injection, connection pooling, and timeouts. A nil interface value
+// selects http.DefaultTransport.
+func NewWithRoundTripper(rt http.RoundTripper, baseURL string, opts ...Option) *Client {
+	return newClient(rt, baseURL, rt != nil, opts...)
+}
+
+func newClient(rt http.RoundTripper, baseURL string, inProcess bool, opts ...Option) *Client {
 	c := &Client{
 		httpClient: &http.Client{Transport: rt, CheckRedirect: reqcommon.RejectRedirect},
 		baseURL:    baseURL,
+		inProcess:  inProcess,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -110,6 +124,14 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 		}
 	}
 	return c
+}
+
+// IsInProcess reports whether c routes requests through an in-process
+// RoundTripper (created via NewWithRoundTripper with a non-nil transport)
+// rather than a remote HTTP gateway. Callers use this to avoid attaching
+// in-process-only context values on remote gateway calls.
+func (c *Client) IsInProcess() bool {
+	return c != nil && c.inProcess
 }
 
 // SignRequest authenticates the profile and wire body, and signs captured

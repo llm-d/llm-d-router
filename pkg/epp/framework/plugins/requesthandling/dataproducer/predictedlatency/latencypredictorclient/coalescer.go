@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -38,6 +39,7 @@ var ErrResponseLengthMismatch = errors.New("bulk prediction count does not match
 type batchSubmission struct {
 	requests []PredictionRequest
 	resultCh chan batchResult
+	done     <-chan struct{}
 }
 
 // batchResult carries the response (or error) back to the caller.
@@ -129,6 +131,19 @@ func (p *Predictor) coalesceDispatcher() {
 // dispatchBatch merges all pending submissions into one HTTP call, then fans
 // the results back to each individual caller.
 func (p *Predictor) dispatchBatch(submissions []*batchSubmission) {
+	// Callers can time out while the batch waits for a dispatch slot.
+	submissions = slices.DeleteFunc(submissions, func(sub *batchSubmission) bool {
+		select {
+		case <-sub.done:
+			return true
+		default:
+			return false
+		}
+	})
+	if len(submissions) == 0 {
+		return
+	}
+
 	// Merge all requests and track each caller's slice boundaries
 	var totalReqs int
 	for _, sub := range submissions {
@@ -235,14 +250,16 @@ func (p *Predictor) doPredictBulkStrictHTTP(ctx context.Context, requests []Pred
 // submitCoalesced sends a set of prediction requests through the coalescer
 // and blocks until the coalesced result is available.
 func (p *Predictor) submitCoalesced(ctx context.Context, requests []PredictionRequest) (*BulkPredictionResponse, error) {
+	done := ctx.Done()
 	sub := &batchSubmission{
+		done:     done,
 		requests: requests,
 		resultCh: make(chan batchResult, 1),
 	}
 
 	select {
 	case p.coalesceCh <- sub:
-	case <-ctx.Done():
+	case <-done:
 		return nil, ctx.Err()
 	case <-p.done:
 		return nil, errors.New("predictor shutting down")
@@ -251,7 +268,7 @@ func (p *Predictor) submitCoalesced(ctx context.Context, requests []PredictionRe
 	select {
 	case result := <-sub.resultCh:
 		return result.response, result.err
-	case <-ctx.Done():
+	case <-done:
 		return nil, ctx.Err()
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -101,9 +103,42 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logger.V(logutil.DEFAULT).Info("replaced invalid client request ID", "rejectedLength", len(clientRequestID))
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
+	// Clean the path as Envoy's merge_slashes, normalize_path and
+	// path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT do, before the
+	// allowlist and EPP see it, so the forwarded path does not depend on a
+	// gateway doing the same. EscapedPath encodes a literal backslash as %5C, so
+	// it counts as an encoded separator. An HTTP path with one is never
+	// forwarded: the client is redirected to the decoded, cleaned path, and the
+	// follow-up request takes it through the allowlist. The target is cleaned
+	// here because http.Redirect treats a leading "//" as a scheme-relative URL
+	// to another host. gRPC clients do not follow redirects, so a gRPC path
+	// with one is checked as sent and the method allowlist rejects it.
+	if hasEncodedSeparator(r.URL.EscapedPath()) {
+		if !isGRPCRequest(r) {
+			target := url.URL{Path: cleanPassthroughPath(strings.ReplaceAll(r.URL.Path, `\`, "/")), RawQuery: r.URL.RawQuery}
+			logger.V(logutil.DEFAULT).Info("redirected encoded path separator", "location", target.String())
+			http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
+			return
+		}
+	} else if c := cleanPassthroughPath(r.URL.Path); c != r.URL.Path || (r.URL.RawPath != "" && r.URL.RawPath != r.URL.Path) {
+		// Go sets RawPath equal to Path for unescaped !, ', (, and ). When
+		// RawPath is empty, EscapedPath encodes them and fails the literal
+		// allowlist. Paths that mix those characters with percent-escapes
+		// (such as /v1/items(42)%41) have RawPath != Path, so withPath clears
+		// RawPath and the allowlist returns 403.
+		rawMatchesPath := r.URL.RawPath != "" && r.URL.RawPath == r.URL.Path
+		r = withPath(r, c)
+		// Restore RawPath only when those four characters remain. EscapedPath
+		// encodes no other allowlisted character, and strings.ContainsAny
+		// avoids allocating an escaped string.
+		if rawMatchesPath && strings.ContainsAny(c, "!'()") {
+			r.URL.RawPath = c
+		}
+	}
 
-	if isGRPCRequest(r) {
-		if !h.grpcMethods.Allows(r.URL.Path) {
+	isGRPC := isGRPCRequest(r)
+	if isGRPC {
+		if !h.grpcMethods.Allows(r.URL.EscapedPath()) {
 			logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
 			grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
 			return
@@ -115,8 +150,41 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
 
-	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, r.URL.Path, h.markUnsanitizedBody)
+	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, r.Method, r.URL.Path, h.markUnsanitizedBody)
+	if isGRPC {
+		// Reset FlushInterval to 0 for gRPC so ReverseProxy does not flush the
+		// header block of a trailers-only response (ContentLength == 0) before
+		// END_STREAM. ReverseProxy still flushes immediately when ContentLength
+		// is -1, which covers gRPC streams. A gRPC response with a declared
+		// Content-Length is not flushed per write; gRPC servers do not send one
+		// on streams.
+		proxy.FlushInterval = 0
+	}
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
+}
+
+// cleanPassthroughPath merges repeated slashes and resolves dot segments, and
+// keeps a trailing slash, which the gateway normalization also keeps.
+func cleanPassthroughPath(p string) string {
+	if !strings.HasPrefix(p, "/") {
+		return p
+	}
+	c := path.Clean(p)
+	if c != "/" && strings.HasSuffix(p, "/") {
+		if c == p[:len(p)-1] {
+			return p
+		}
+		c += "/"
+	}
+	return c
+}
+
+func hasEncodedSeparator(escapedPath string) bool {
+	if strings.IndexByte(escapedPath, '%') < 0 {
+		return false
+	}
+	p := strings.ToUpper(escapedPath)
+	return strings.Contains(p, "%2F") || strings.Contains(p, "%5C")
 }
 
 var forwardedHeaderKeys = []struct {
@@ -131,13 +199,14 @@ var forwardedHeaderKeys = []struct {
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
 // The rewrite routes the outbound URL to the gateway address, strips the
 // coordinator-owned headers, and stamps the decode profile and sanitized
-// request id. Transport errors return 502, as does an empty 5xx on a route
-// with an error envelope (see gateway.ErrEmptyServerError); a failure after
+// request id. Transport errors return 502, as does an empty 5xx to a
+// non-HEAD request on a route with an error envelope (see
+// gateway.ErrEmptyServerError); a failure after
 // the upstream response has started can only surface through ErrorLog, so it
 // is wired to the request-scoped logger. clientPath selects the error body
 // format because ModifyResponse and ErrorHandler see the outbound request,
 // whose path carries the gateway address path.
-func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientPath string, markUnsanitizedBody bool) *httputil.ReverseProxy {
+func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientMethod, clientPath string, markUnsanitizedBody bool) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			nominated := pipeline.ConnectionTokens(pr.In.Header)
@@ -167,10 +236,12 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 
 			pipeline.StripInternalHeaders(pr.Out.Header)
 			pr.Out.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
-			pr.Out.Header.Del(reqcommon.RenderFingerprintHeaderKey)
 			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 			pr.Out.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
 			if markUnsanitizedBody {
+				if !isGRPCRequest(pr.In) {
+					pr.Out.Header.Del(routing.DataParallelRankHeader)
+				}
 				pr.Out.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "true")
 			}
 		},
@@ -179,7 +250,8 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		// envelope; elsewhere a bare 502 would carry no more than the reply.
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
-			if isOpenAIPassthroughPath(clientPath) {
+			// A HEAD response never has a body, so its 5xx is forwarded as is.
+			if _, ok := passthroughErrorAPI(clientPath); ok && clientMethod != http.MethodHead {
 				return gateway.CheckServerErrorBody(resp)
 			}
 			return nil
@@ -189,14 +261,15 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			isGRPC := isGRPCRequest(req)
+			apiType, hasEnvelope := passthroughErrorAPI(clientPath)
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				logger.V(logutil.DEFAULT).Info("passthrough proxy: request body exceeds cap", "capBytes", maxBytesErr.Limit)
 				switch {
 				case isGRPC:
 					grpcframe.WriteError(w, codes.ResourceExhausted, "request body too large")
-				case isOpenAIPassthroughPath(clientPath):
-					rejectInference(logger, w, reqcommon.DetectAPIType(clientPath), http.StatusRequestEntityTooLarge, "request body too large")
+				case hasEnvelope:
+					rejectInference(logger, w, apiType, http.StatusRequestEntityTooLarge, "request body too large")
 				default:
 					w.WriteHeader(http.StatusRequestEntityTooLarge)
 				}
@@ -217,8 +290,8 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			switch {
 			case isGRPC:
 				grpcframe.WriteError(w, codes.Unavailable, reqcommon.InternalErrorMessage(requestID))
-			case isOpenAIPassthroughPath(clientPath):
-				rejectInference(logger, w, reqcommon.DetectAPIType(clientPath), http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
+			case hasEnvelope:
+				rejectInference(logger, w, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
 			default:
 				w.WriteHeader(http.StatusBadGateway)
 			}
@@ -241,17 +314,26 @@ func isGRPCRequest(r *http.Request) bool {
 		slices.ContainsFunc(r.Header.Values(grpcframe.HeaderTE), grpcframe.HasTETrailers)
 }
 
-// Match exact endpoints because DetectAPIType treats unknown paths as OpenAI.
-func isOpenAIPassthroughPath(path string) bool {
-	switch path {
-	case reqcommon.PathChatCompletions, reqcommon.PathCompletions, reqcommon.PathResponses,
-		reqcommon.PathConversations, reqcommon.PathModels, reqcommon.PathEmbeddings, reqcommon.PathAudioSpeech,
-		reqcommon.PathAudioGenerate, reqcommon.PathImagesGenerations, reqcommon.PathImagesEdits,
-		reqcommon.PathVideos, reqcommon.PathVideosSync:
-		return true
-	default:
-		return false
+// passthroughErrorAPIs lists the API paths whose passthrough errors carry an
+// error envelope. Paths below one of them, such as /v1/messages/count_tokens,
+// use the same envelope.
+var passthroughErrorAPIs = []string{
+	reqcommon.PathChatCompletions, reqcommon.PathCompletions, reqcommon.PathResponses,
+	reqcommon.PathConversations, reqcommon.PathModels, reqcommon.PathEmbeddings, reqcommon.PathAudioSpeech,
+	reqcommon.PathAudioGenerate, reqcommon.PathImagesGenerations, reqcommon.PathImagesEdits,
+	reqcommon.PathVideos, reqcommon.PathMessages,
+}
+
+// passthroughErrorAPI reports the API whose error envelope answers a
+// passthrough error on path. It matches whole path segments so that a path
+// such as /v1/messagesX does not take the /v1/messages envelope.
+func passthroughErrorAPI(path string) (reqcommon.APIType, bool) {
+	for _, p := range passthroughErrorAPIs {
+		if path == p || strings.HasPrefix(path, p+"/") {
+			return reqcommon.DetectAPIType(p), true
+		}
 	}
+	return 0, false
 }
 
 // passthroughErrorLogWriter adapts httputil.ReverseProxy's *log.Logger sink to

@@ -391,7 +391,7 @@ The coordinator only reads `[0].token_ids`. All other fields (`request_id`, `sam
 #### Output (mutates RequestContext)
 
 - `reqCtx.TokenIDs` = `[14990, 1879]`
-- `reqCtx.Body["prompt"]` is rewritten from the original string to the same `[]uint32` so downstream stages see a token-array prompt.
+- `reqCtx.Body["prompt"]` is rewritten from the original string to the same `[]uint32` so downstream stages see a token-array prompt, except when `echo` is set to anything other than `false`/`null` or `suffix` is non-null: those requests keep the original text `prompt` (so the engine can echo or fill in the middle) while `reqCtx.TokenIDs` is still populated.
 - `reqCtx.MultimodalEntries` is left untouched (always empty for `/v1/completions`).
 
 When render is skipped because `prompt` is already a token array, `reqCtx.TokenIDs` is populated directly from the input array and `reqCtx.Body["prompt"]` is left as-is.
@@ -511,7 +511,7 @@ x-llm-d-epp-profile: decode
 Prefer: if-available
 ```
 
-If the original `prompt` is a string, it is replaced by the `token_ids` from the render response, otherwise it will forward as is:
+If the original `prompt` is a string, it is replaced by the `token_ids` from the render response (subject to the `echo`/`suffix` exception in [2.B](#2b-v1completionsrender)), otherwise it will forward as is:
 
 ```json
 {
@@ -587,7 +587,7 @@ Like chat completions, the body is sent unchanged:
 **Notes:**
 - The `x-llm-d-epp-profile: decode` header identifies this request as a decode attempt for routing
 - The `Prefer: if-available` header signals to the decode worker that this is a conditional request - it should only proceed if the KV cache is already available
-- For `/v1/completions`: the original text `prompt` is replaced with the `token_ids` array from the render response, if the render step exists
+- For `/v1/completions`: the original text `prompt` is replaced with the `token_ids` array from the render response when the render step exists, except for the `echo`/`suffix` cases in [2.B](#2b-v1completionsrender)
 - For `/v1/chat/completions` and `/v1/responses`: the original request body is preserved unchanged
 - All other fields from the original request body (e.g., `sampling_params`, `stream`, `model`) are preserved
 
@@ -1299,7 +1299,7 @@ x-llm-d-epp-profile: decode
 
 **Notes:**
 - For `/v1/chat/completions`: the original request body is preserved, apart from the `kv_transfer_params` and `uuid` fields described below
-- For `/v1/completions`: the original text `prompt` is replaced with the `token_ids` array from the render response, if the render step exists
+- For `/v1/completions`: the original text `prompt` is replaced with the `token_ids` array from the render response when the render step exists, except for the `echo`/`suffix` cases in [2.B](#2b-v1completionsrender)
 - `uuid` is added to each `image_url` content part (value is the mm_hash from the render step) for multimodal cache lookup
 - `image_url` retains the original base64 data URI from the replace-media-urls step so the decode worker can process images and produce the correct token sequence (matching what prefill computed)
 - `kv_transfer_params` is injected at the top level of the request body for all three endpoints (`/v1/chat/completions`, `/v1/completions`, and `/inference/v1/generate`)
@@ -1382,7 +1382,7 @@ A `/inference/v1/generate` client request always uses the generate wire format r
 | User's original path | Encode format | Prefill format | Decode format |
 |---------------------|---------------|----------------|---------------|
 | `/v1/chat/completions` | Per-image body | Original body + `ec_transfer_params` + `kv_transfer_params` | Original body + `kv_transfer_params` + per-image `uuid` |
-| `/v1/completions` | N/A (no images) | `{"prompt": [...], "max_tokens": 1, "kv_transfer_params": {...}, ...}` | `{"prompt": [...], "kv_transfer_params": {...}, ...}` |
+| `/v1/completions` | N/A (no images) | `{"prompt": [...], "max_tokens": 1, "kv_transfer_params": {...}, ...}` | `{"prompt": [...], "kv_transfer_params": {...}, ...}` (keeps text `prompt` for `echo`/`suffix`; see [2.B](#2b-v1completionsrender)) |
 | `/inference/v1/generate` | N/A (skipped; prefill encodes inline from `kwargs_data`) | `token_ids` + `features` (incl. `kwargs_data`) + `kv_transfer_params` | `token_ids` + `kv_transfer_params` |
 
 When `worker_format: tokens`:
@@ -1405,7 +1405,7 @@ Requests to `/v1/completions` follow a simplified pipeline:
 3. **conditional-decode**: runs normally (with `x-llm-d-epp-profile: decode` header)
 4. **encode**: skipped (no images)
 5. **prefill**: sends request with `prompt` field containing the token array
-6. **decode**: sends request with `prompt` field containing the token array + `kv_transfer_params`
+6. **decode**: sends request with `prompt` field containing the token array (or the original text `prompt` for `echo`/`suffix`; see [2.B](#2b-v1completionsrender)) + `kv_transfer_params`
 
 ---
 
@@ -1539,8 +1539,5 @@ A `/inference/v1/generate` client request is already tokenized (`token_ids` in t
 2. **render**: no upstream call -- parses `token_ids` and `features` from the body, validates `sampling_params` and placeholder bounds, and populates `TokenIDs` + `MultimodalEntries` (see [2.C](#2c-inferencev1generate))
 3. **conditional-decode**: forwards the original body (`token_ids` + `features`) to `/inference/v1/generate` with `x-llm-d-epp-profile: decode` and `Prefer: if-available`
 4. **encode**: skipped entirely. We choose not to use encoder disaggregation (a separate encode stage that produces embeddings and hands them to prefill via EC handoff) for `/inference/v1/generate` due to [vllm-project/vllm#46722](https://github.com/vllm-project/vllm/issues/46722). Instead the prefill worker runs the vision encoder inline from `kwargs_data`, so there is no encode fan-out and no EC handoff, and the preprocessed pixel tensor is shipped once (to prefill) instead of twice (to a separate encoder and then to prefill). That remaining copy still carries the full preprocessed tensor; shrinking it by sending the raw image for prefill to preprocess is proposed in the same issue
-5. **prefill**: sends `token_ids` + `features` (+ `kwargs_data`), with `kv_transfer_params` at the top level. No `ec_transfer_params`, since encode did not run
+5. **prefill**: sends `token_ids` + `features` (+ `kwargs_data`), with `kv_transfer_params` at the top level. No `ec_transfer_params`, since encode did not run. In a pipeline without a render step, prefill sends the client's `token_ids`, `features`, and `content_parts` unchanged, as decode does
 6. **decode**: sends `token_ids` with `kv_transfer_params` at the top level
-
-## Questions
-- Should we include ec_transfer_params into Decode request? if we want that Decoder will provide Prefill functionality for small deltas. 

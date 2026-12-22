@@ -231,7 +231,7 @@ jobs:
       # Pinned to a commit SHA rather than a tag, unlike other actions in this
       # workflow, per GitHub's guidance for actions that write security data.
       - name: Upload gosec SARIF
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: gosec.sarif
           category: gosec
@@ -315,3 +315,74 @@ jobs:
           fi
 
           echo "No frozen stable plugin configs were changed."
+
+  # The grandfather lists under test/testdata/plugins/*_grandfather.txt may only
+  # shrink monotonically as legacy Beta and Stable plugins are removed, demoted, or
+  # backfilled into test/testdata/plugins/beta_maturity.yaml.
+  frozen-grandfather-lists:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          # The diff below needs the merge base with the target branch.
+          fetch-depth: 0
+
+      # Independent single job with no cross-job artifacts; unpinned resolution is safe.
+      - name: Merge PR onto live base branch
+        id: merge-base
+        uses: ./.github/actions/merge-pr-onto-base
+
+      - name: Fail on added plugin grandfather entries
+        env:
+          BASE_SHA: ${{ steps.merge-base.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+
+          touched=$(git diff --name-only "$BASE_SHA...HEAD" -- 'test/testdata/plugins/*_grandfather.txt' || true)
+          if [ -z "$touched" ]; then
+            echo "No plugin grandfather lists were touched."
+            exit 0
+          fi
+
+          disallowed_added=""
+          unexpected_files=""
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if ! git cat-file -e "$BASE_SHA:$f" 2>/dev/null; then
+              case "$f" in
+                test/testdata/plugins/beta_grandfather.txt|test/testdata/plugins/stable_grandfather.txt)
+                  # Initial bootstrap introduction of the two canonical grandfather lists.
+                  continue
+                  ;;
+                *)
+                  unexpected_files="$unexpected_files $f"
+                  continue
+                  ;;
+              esac
+            fi
+            added=$(git diff -U0 "$BASE_SHA...HEAD" -- "$f" \
+              | grep -v '^+++ ' | grep -E '^\+[[:space:]]*[^[:space:]#]' || true)
+            if [ -n "$added" ]; then
+              disallowed_added="${disallowed_added}"$'\n'"--- $f ---"$'\n'"${added}"
+            fi
+          done <<< "$touched"
+
+          if [ -n "$unexpected_files" ]; then
+            echo "::error::This PR introduces unexpected plugin grandfather files:$unexpected_files"
+            echo "Only test/testdata/plugins/beta_grandfather.txt and test/testdata/plugins/stable_grandfather.txt are allowed."
+            exit 1
+          fi
+
+          if [ -n "$disallowed_added" ]; then
+            echo "::error::This PR adds entries to plugin grandfather lists:"
+            echo "$disallowed_added"
+            echo
+            echo "Grandfather lists may only shrink monotonically. New Beta or Stable plugins"
+            echo "must graduate via test/testdata/plugins/beta_maturity.yaml instead."
+            exit 1
+          fi
+
+          echo "No new entries were added to plugin grandfather lists."

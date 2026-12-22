@@ -44,18 +44,28 @@ itself.
   and no `Allow` header on every path.
 - **answered**: the component answers the request itself, without a backend.
 
-When the sidecar reads a request body and refuses it, it answers with a
-vLLM-style JSON 400, including on `/v1/messages`. On
-`/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, and
-`/vllm.Inference/GenerateStream`, the sidecar answers errors with gRPC status
-trailers. The coordinator answers in the error envelope of the request's API. It
-returns Anthropic errors for `/v1/messages`, gRPC status trailers for gRPC
-routes, and OpenAI errors for the other HTTP paths. When the EPP rejects a gRPC
-request, it sets the gRPC status that matches the HTTP status: `INVALID_ARGUMENT`
-for 400, `UNAUTHENTICATED` for 401, `PERMISSION_DENIED` for 403, `NOT_FOUND` for
-404, `DEADLINE_EXCEEDED` for 408, `FAILED_PRECONDITION` for 412,
-`RESOURCE_EXHAUSTED` for 413 and 429, `INTERNAL` for 500, and `UNAVAILABLE` for
-503.
+When the sidecar reads a request body and refuses it, it answers in the error
+envelope of the request's API: Anthropic errors for `/v1/messages`, OpenAI
+errors for the other HTTP paths. On `/sglang.api.v1.SglangService/Generate`,
+`/vllm.Inference/Generate`, and `/vllm.Inference/GenerateStream`, the sidecar
+answers errors with gRPC status trailers. The coordinator answers in the error
+envelope of the request's API. It returns Anthropic errors for `/v1/messages`,
+gRPC status trailers for gRPC routes, and OpenAI errors for the other HTTP
+paths. On a passthrough path, the coordinator's own errors use that envelope
+when the path is `/v1/messages`, one of the OpenAI paths `/v1/chat/completions`,
+`/v1/completions`, `/v1/responses`, `/v1/conversations`, `/v1/models`,
+`/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/generate`,
+`/v1/images/generations`, `/v1/images/edits` and `/v1/videos`, or a path below
+one of them, such as `/v1/messages/count_tokens`. These errors are a 413 for an
+oversized body and a 502 when the gateway fails or answers an empty 5xx to a
+request other than `HEAD`. On any
+other passthrough path, such as `/generate` or `/v1/files`, the HTTP 413 and
+502 have an empty body and an empty 5xx from the gateway is forwarded unchanged.
+When the EPP rejects a gRPC request, it sets the gRPC status that matches the
+HTTP status: `INVALID_ARGUMENT` for 400, `UNAUTHENTICATED` for 401,
+`PERMISSION_DENIED` for 403, `NOT_FOUND` for 404, `DEADLINE_EXCEEDED` for 408,
+`FAILED_PRECONDITION` for 412, `RESOURCE_EXHAUSTED` for 413 and 429, `INTERNAL`
+for 500, and `UNAVAILABLE` for 503.
 
 ## Client HTTP paths
 
@@ -87,8 +97,16 @@ paths `/sglang.api.v1.SglangService/Generate` (on the sidecar, when
 The coordinator cleans the path of a POST request with Go's `path.Clean`. When
 the result is an inference API path it serves, the request is routed, checked
 and sent upstream under that path, so a trailing slash, repeated slashes, dot
-segments or an encoded slash do not change the outcome. Every other request
-keeps its path, so the 405 in the table applies to the exact path only.
+segments or an encoded slash do not change the outcome. The 405 in the table
+applies to the exact path only. The passthrough merges repeated slashes and
+resolves dot segments in every other request path and keeps a trailing slash,
+as Envoy's `merge_slashes` and `normalize_path` do. It answers an HTTP request
+whose path has an encoded slash, an encoded backslash or a literal backslash
+with a 307 redirect to the decoded, cleaned path, as Envoy's
+`UNESCAPE_AND_REDIRECT` does, so the follow-up request passes the client path
+allowlist like any other. gRPC clients do not follow redirects, so a gRPC
+request with such a path is not redirected, and the gRPC method allowlist
+rejects it with `PERMISSION_DENIED`.
 
 EPP picks its request parser by matching the end of the raw path and ignores a
 trailing slash. The sidecar therefore serves a POST to its served paths with or

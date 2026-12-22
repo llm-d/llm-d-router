@@ -4,9 +4,9 @@
 GIE_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api-inference-extension)
 GATEWAY_API_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api)
 # Pinned vllm-project/vllm ref (tag or commit SHA) for upstream vLLM .proto schemas (rust/proto).
-VLLM_REF ?= 1785f8e0df295c59def127fb84c3d0b771a113cd
+VLLM_REF ?= a5f630aad68edefed6a7dce97082cf7482e5bda8
 # Pinned sgl-project/sglang ref (tag or commit SHA) for SGLang .proto schemas.
-SGLANG_REF ?= 4b6833dca6e56c5cdbe6a0daaf75674f4a70614b
+SGLANG_REF ?= f9ebb45c2f3f685e866b7f31dda9ed1cca77cf6d
 
 ## Location to install dependencies to
 LOCALBIN ?= $(shell pwd)/bin
@@ -29,10 +29,8 @@ PROTOC_GEN_GO_GRPC_VERSION ?= v1.5.1
 sync-upstream-versions: ## Update upstream CRD version references to match go.mod once version bumped run this target
 	@echo "Syncing GIE version to $(GIE_VERSION)"
 	@sed -i 's|gateway-api-inference-extension/releases/download/.*/v1-manifests.yaml|gateway-api-inference-extension/releases/download/$(GIE_VERSION)/v1-manifests.yaml|' test/e2e/artifacts/components/crds-gie/kustomization.yaml
-	@sed -i 's|GIE_VERSION="$${GIE_VERSION:-.*}"|GIE_VERSION="$${GIE_VERSION:-$(GIE_VERSION)}"|' hack/verify-helm.sh hack/verify-manifests.sh
 	@echo "Syncing Gateway API version to $(GATEWAY_API_VERSION)"
 	@sed -i 's|gateway-api/config/crd?ref=.*|gateway-api/config/crd?ref=$(GATEWAY_API_VERSION)|' test/e2e/artifacts/components/crds-gateway-api/kustomization.yaml
-	@sed -i 's|GATEWAY_API_VERSION="$${GATEWAY_API_VERSION:-.*}"|GATEWAY_API_VERSION="$${GATEWAY_API_VERSION:-$(GATEWAY_API_VERSION)}"|' hack/verify-helm.sh hack/verify-manifests.sh
 
 .PHONY: generate
 generate: controller-gen code-generator yq tidy sync-upstream-versions ## Generate WebhookConfiguration, ClusterRole, CustomResourceDefinition objects, code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.

@@ -23,8 +23,24 @@ plugins:
   - type: prefix-cache-scorer
     parameters:
       prefixMatchInfoProducerName: precise-prefix-cache-producer
-  - type: kv-cache-utilization-scorer
-  - type: queue-scorer
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
   - type: max-score-picker
 dataLayer:
   sources:

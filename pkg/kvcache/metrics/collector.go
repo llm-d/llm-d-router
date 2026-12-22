@@ -115,6 +115,14 @@ var (
 			"Block hashes forwarded for eviction after the KV-event dedup filter (block hashes, not BlockRemoved events)",
 			compbasemetrics.ALPHA),
 	})
+	// DedupFilterEntries reports the block hash counts the kvevents dedup
+	// filters hold, one per hash and pod scope, summed across filters.
+	DedupFilterEntries = prometheus.NewGauge(prometheus.GaugeOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_events_dedup_filter_entries",
+		Help: metricsutil.HelpMsgWithStability(
+			"Block hash counts held by the KV-event dedup filters (one per hash and pod scope), summed across filters",
+			compbasemetrics.ALPHA),
+	})
 	// KVEventStoresSkipped counts group-aware stores that cannot safely
 	// contribute to prefix indexing.
 	KVEventStoresSkipped = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -279,7 +287,7 @@ func Collectors() []prometheus.Collector {
 	return []prometheus.Collector{
 		Admissions, Evictions,
 		LookupRequests, LookupHits, LookupLatency, MaxPodHitCount,
-		DedupRemovedHashesSuppressed, DedupRemovedHashesForwarded,
+		DedupRemovedHashesSuppressed, DedupRemovedHashesForwarded, DedupFilterEntries,
 		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
 		SubscriberActive, SubscriberReconnections, MessagesReceived, ZMQErrors,
 		LiveOnlySubscribers, SnapshotLoadDuration,

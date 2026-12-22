@@ -31,6 +31,7 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
@@ -171,6 +172,39 @@ func TestValidatePipeline(t *testing.T) {
 			name:    "async-broker after another step is rejected",
 			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{decode, broker}},
 			wantErr: true,
+		},
+		{
+			name:    "kv_none_without_prefill_is_accepted",
+			cfg:     config.PipelineConfig{KVConnector: kv.None, Steps: []config.StepConfig{render, decode}},
+			wantErr: false,
+		},
+		{
+			name:    "kv_none_pipeline_default_with_prefill_is_rejected",
+			cfg:     config.PipelineConfig{KVConnector: kv.None, Steps: []config.StepConfig{render, {Type: steps.PrefillStepName}, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "kv_none_on_prefill_step_is_rejected",
+			cfg:     config.PipelineConfig{Steps: []config.StepConfig{{Type: steps.PrefillStepName, Params: map[string]any{steps.ParamKVConnector: kv.None}}, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "kv_none_on_decode_after_prefill_override_is_rejected",
+			cfg:     config.PipelineConfig{KVConnector: kv.None, Steps: []config.StepConfig{{Type: steps.PrefillStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}}, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "kv_none_override_on_decode_with_prefill_is_rejected",
+			cfg:     config.PipelineConfig{KVConnector: kv.SharedStorage, Steps: []config.StepConfig{{Type: steps.PrefillStepName}, {Type: steps.DecodeStepName, Params: map[string]any{steps.ParamKVConnector: kv.None}}}},
+			wantErr: true,
+		},
+		{
+			name: "kv_none_overridden_on_prefill_and_decode_is_accepted",
+			cfg: config.PipelineConfig{KVConnector: kv.None, Steps: []config.StepConfig{
+				{Type: steps.PrefillStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}},
+				{Type: steps.DecodeStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}},
+			}},
+			wantErr: false,
 		},
 	}
 
@@ -461,6 +495,116 @@ func TestBuildAppliesMaxStepReruns(t *testing.T) {
 			err = p.Execute(context.Background(), &pipeline.RequestContext{})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("Execute() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestBuild_KVConnectorParams checks pipeline.kv_connector_params from YAML to the
+// prefill wire; kv's TestBuild_KVConnectorParams owns the decode matrix.
+func TestBuild_KVConnectorParams(t *testing.T) {
+	const prefillDecode = `
+  steps:
+    - type: prefill
+    - type: decode
+`
+	sglang := func(block string) string {
+		return "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:" + block + "\n" + prefillDecode
+	}
+	tests := []struct {
+		name     string
+		yaml     string
+		envPort  string
+		wantPort int // 0: no bootstrap_port on the prefill request
+		wantErr  string
+	}{
+		{name: "pipeline_bootstrap_port", yaml: sglang("\n    bootstrap_port: 9100"), wantPort: 9100},
+		{name: "env_overrides_yaml_port", yaml: sglang("\n    bootstrap_port: 9100"), envPort: "9200", wantPort: 9200},
+		{name: "env_port_without_params", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, envPort: "9200", wantPort: 9200},
+		{
+			name: "env_port_does_not_apply_to_step_override",
+			yaml: "pipeline:\n  kv_connector: kv-nixl\n  steps:\n" +
+				"    - type: prefill\n      params: {kv_connector: kv-sglang}\n    - type: decode\n      params: {kv_connector: kv-sglang}\n",
+			envPort: "9200", wantPort: 8998,
+		},
+		{name: "env_port_out_of_range", yaml: sglang("\n    bootstrap_port: 9100"), envPort: "65536", wantErr: "pipeline: kv_connector_params.bootstrap_port must be 1-65535"},
+		{name: "default_without_params", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, wantPort: 8998},
+		{name: "null_params_same_as_absent", yaml: sglang(""), wantPort: 8998},
+		{name: "empty_params_same_as_absent", yaml: sglang(" {}"), wantPort: 8998},
+		{
+			name: "step_with_different_connector_gets_no_params",
+			yaml: "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params: {bootstrap_port: 9100}\n  steps:\n" +
+				"    - type: prefill\n      params: {kv_connector: kv-nixl}\n    - type: decode\n      params: {kv_connector: kv-nixl}\n",
+		},
+		{name: "quoted_numeric_port", yaml: sglang("\n    bootstrap_port: \"9100\""), wantPort: 9100},
+		{
+			name:    "params_with_kv_nixl_rejected",
+			yaml:    "pipeline:\n  kv_connector: kv-nixl\n  kv_connector_params:\n    bootstrap_port: 9100\n" + prefillDecode,
+			wantErr: "kv-nixl takes no parameters, got [bootstrap_port]",
+		},
+		{
+			// Pipeline params are validated even when no step builds the connector.
+			name:    "bad_params_rejected_without_kv_steps",
+			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_port: 0\n  steps:\n    - type: decode\n      params:\n        kv_connector: kv-nixl\n",
+			wantErr: "pipeline: kv_connector_params.bootstrap_port must be 1-65535",
+		},
+		{
+			name:    "step_kv_connector_params_rejected",
+			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  steps:\n    - type: prefill\n      params:\n        kv_connector_params: {bootstrap_port: 9200}\n    - type: decode\n",
+			wantErr: "prefill: kv_connector_params is not a step parameter; set pipeline.kv_connector_params",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("SGLANG_BOOTSTRAP_PORT", "")
+			t.Setenv("COORDINATOR_PIPELINE_KV_CONNECTOR_PARAMS_BOOTSTRAP_PORT", tt.envPort)
+
+			var mu sync.Mutex
+			var prefillKV map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhasePrefill {
+					mu.Lock()
+					prefillKV, _ = body[reqcommon.FieldKVTransferParams].(map[string]any)
+					mu.Unlock()
+				}
+				_, _ = w.Write([]byte(`{"choices":[]}`))
+			}))
+			defer srv.Close()
+
+			p, err := Build(loadYAML(t, tt.yaml), gateway.New(config.GatewayConfig{Address: srv.URL}))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Build() error = %v, want it to contain %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Build(): %v", err)
+			}
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath:     reqcommon.PathChatCompletions,
+				Body:             map[string]any{"model": "m", "messages": []any{map[string]any{"role": "user", "content": "hi"}}},
+				KVTransferParams: map[string]any{},
+				ResponseWriter:   httptest.NewRecorder(),
+			}
+			if err := p.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if prefillKV == nil {
+				t.Fatal("prefill request carried no kv_transfer_params")
+			}
+			got, present := prefillKV["bootstrap_port"]
+			switch {
+			case tt.wantPort == 0 && present:
+				t.Errorf("bootstrap_port = %v, want it absent", got)
+			case tt.wantPort != 0 && got != float64(tt.wantPort):
+				t.Errorf("bootstrap_port = %v, want %d", got, tt.wantPort)
 			}
 		})
 	}
