@@ -1158,6 +1158,12 @@ for role_epp in a-release-name-of-40-characters-prefill-epp a-release-name-of-40
   fi
 done
 # The proxy cluster of a role uses the ports and the TLS setting of the role, and the other clusters keep those of router.epp.
+# A base name with "-" as character 40 gives a label value that does not end with "-".
+output=$(render_coordinator "${per_role_flags[@]}" --set router.fullnameOverride=abcdefghijabcdefghijabcdefghijabcdefghi-x) || exit 1
+if [ "$("${YQ}" -N '.metadata.labels["app.kubernetes.io/name"] | select(. == "*-")' <<<"${output}" | sort -u)" != "" ]; then
+  echo "The perRole topology rendered an app.kubernetes.io/name label that ends with '-'"
+  exit 1
+fi
 output=$(render_coordinator "${per_role_flags[@]}" --set router.coordinator.roles.prefill.epp.flags.grpc-port=9010 \
   --set router.coordinator.roles.prefill.epp.flags.secure-serving=false --set router.coordinator.roles.prefill.epp.grpcHealthPort=9013 \
   --set router.coordinator.roles.encode.enabled=true --set router.coordinator.roles.encode.epp.extProcPort=9020) || exit 1
