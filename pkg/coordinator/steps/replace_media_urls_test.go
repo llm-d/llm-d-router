@@ -4226,7 +4226,7 @@ func TestReplaceMediaURLsStep_RawMessageNonMediaEdgeCases(t *testing.T) {
 }
 
 // buildTwoTurnRawItems returns a 2-turn JSON messages array of at least
-// targetBytes, matching the json.RawMessage that decodeRequestBody leaves in
+// targetBytes, matching the json.RawMessage that DecodeJSONRequestBody leaves in
 // reqCtx.Body on a large text prompt.
 func buildTwoTurnRawItems(targetBytes int, chunk string) json.RawMessage {
 	const prefix = `[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"`

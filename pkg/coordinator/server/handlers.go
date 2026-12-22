@@ -143,12 +143,22 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	parsed, err := decodeRequestBody(body)
-	if err != nil {
+	codec := s.bodyCodecs.codecFor(r.URL.Path, r.Header.Get(reqcommon.HeaderContentType))
+	defaultCodec := codec == nil
+	if defaultCodec {
+		codec = pipeline.DefaultBodyCodec()
+	}
+	decoded, err := codec.Decode(body, r.Header)
+	if err != nil || decoded.Body == nil {
 		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
-		reject(http.StatusBadRequest, "invalid JSON body")
+		msg := "invalid request body"
+		if defaultCodec {
+			msg = "invalid JSON body"
+		}
+		reject(http.StatusBadRequest, msg)
 		return
 	}
+	parsed := decoded.Body
 	if m, ok := parsed["model"].(string); ok && m != "" {
 		model = m
 	}
@@ -182,13 +192,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(droppedFields) > 0 {
 		// OriginalBody must not keep the dropped fields either.
-		sanitizedBody, err := reqcommon.MarshalRequestBody(parsed)
+		sanitized, err := codec.Encode(parsed, decoded.State)
 		if err != nil {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
 			reject(http.StatusInternalServerError, "failed to sanitize request body")
 			return
 		}
-		body = sanitizedBody
+		body = reqcommon.JoinSegments(sanitized.Segments)
 	}
 	parseDuration = time.Since(parseStart)
 	parseDone = true
@@ -234,6 +244,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		OriginalHeaders:  headers,
 		OriginalBody:     body,
 		Body:             parsed,
+		BodyCodec:        codec,
+		BodyCodecState:   decoded.State,
 		Model:            model,
 		Stream:           stream,
 		Route:            route,
@@ -281,7 +293,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
 
-	viaLoopback = s.frontendProxy != nil && textRoute && !steps.HasMediaParts(reqCtx)
+	// The frontend decodes only JSON bodies.
+	viaLoopback = s.frontendProxy != nil && textRoute && defaultCodec && !steps.HasMediaParts(reqCtx)
 	if viaLoopback {
 		s.forwardToFrontend(ctx, r, reqCtx)
 		if cw.transportErr != nil {
@@ -341,19 +354,6 @@ func inferenceRoute(path string) string {
 	}
 }
 
-// inspectedRequestFields lists the top-level request fields the handler and
-// the pipeline steps read as Go values; see reqcommon.DecodeRequestBody for why
-// every other field stays raw. The steps that read messages or input decode
-// them on use (promptItems).
-var inspectedRequestFields = map[string]struct{}{
-	reqcommon.FieldModel:          {},
-	reqcommon.FieldStream:         {},
-	"prompt":                      {},
-	"token_ids":                   {},
-	reqcommon.FieldSamplingParams: {},
-	"features":                    {},
-}
-
 // readBodyInitialCap bounds the first buffer allocated from a client-declared
 // Content-Length. A stalled upload then cannot reserve up to maxRequestBodySize
 // before sending bytes. The extra byte lets an exact 1 MB body hit EOF without
@@ -396,11 +396,6 @@ func readRequestBody(r io.Reader, contentLength, maxBytes int64) ([]byte, error)
 			return buf, nil
 		}
 	}
-}
-
-// decodeRequestBody parses a JSON object body, applying inspectedRequestFields.
-func decodeRequestBody(raw []byte) (map[string]any, error) {
-	return reqcommon.DecodeRequestBody(raw, inspectedRequestFields)
 }
 
 // classifyPipelineError maps a pipeline error to a client-facing status and

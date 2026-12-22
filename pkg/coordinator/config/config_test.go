@@ -516,6 +516,17 @@ func TestLoadHTTPAllowedPaths(t *testing.T) {
 	}
 }
 
+func TestLoadBodyCodecs(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "server:\n  body_codecs:\n  - path: /v1/completions\n    codec: example\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []BodyCodecRoute{{Path: "/v1/completions", Codec: "example"}}
+	if !slices.Equal(cfg.Server.BodyCodecs, want) {
+		t.Errorf("server.body_codecs = %v, want %v", cfg.Server.BodyCodecs, want)
+	}
+}
+
 func TestLoadGRPCAllowedMethods(t *testing.T) {
 	cfg, err := Load(writeConfig(t, "log_level: 2\n"))
 	if err != nil {

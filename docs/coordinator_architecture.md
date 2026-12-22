@@ -53,6 +53,7 @@ absorb further processing modes as they are added.
 - [Components](#components)
 - [Request lifecycle](#request-lifecycle)
   - [RequestContext](#requestcontext)
+  - [Request body codecs](#request-body-codecs)
   - [x-llm-d-epp-profile routing](#x-llm-d-epp-profile-routing)
 - [EPP integration](#epp-integration)
   - [Caller fields](#caller-fields)
@@ -288,9 +289,10 @@ until public requests finish draining.
 ## Request lifecycle
 
 1. [pkg/coordinator/server/handlers.go](../pkg/coordinator/server/handlers.go) reads and size-limits the body,
-   parses it into a `map[string]any`, extracts `model` and `stream`, assigns or reuses
+   decodes it into a `map[string]any` with the request's [body codec](#request-body-codecs)
+   (JSON unless configured otherwise), extracts `model` and `stream`, assigns or reuses
    the request ID, and constructs a `RequestContext`. Malformed input is rejected before
-   the pipeline runs: an unreadable body or invalid JSON returns `400 Bad Request`, and a
+   the pipeline runs: an unreadable or undecodable body returns `400 Bad Request`, and a
    body exceeding `server.max_request_body_size` (default 64 MB) returns `413 Request Entity Too Large`.
 2. The server calls `pipeline.Execute(ctx, reqCtx)`.
 3. [pkg/coordinator/pipeline/pipeline.go](../pkg/coordinator/pipeline/pipeline.go) runs each step in order. A
@@ -394,6 +396,49 @@ values returned by any response-producing step are stored on the request context
 for later requests. A fan-out step selects the most frequent value for each
 configured header independently. Configured names are reserved for this relay,
 so client-provided values are not sent upstream.
+
+### Request body codecs
+
+The server decodes an inference request body with a body codec
+([pkg/coordinator/pipeline/body_codec.go](../pkg/coordinator/pipeline/body_codec.go)).
+The built-in `json` codec decodes every request unless `server.body_codecs` selects
+another one. A codec registered with `pipeline.RegisterBodyCodec` from an `init`
+function decodes its wire format into the same `Body` map, so the pipeline steps
+handle the request as they handle JSON.
+
+```yaml
+server:
+  body_codecs:
+    - path: /v1/chat/completions
+      codec: example-codec
+```
+
+A request on the configured path whose `Content-Type` media type equals the codec's
+`MediaType()` uses that codec. Every other request uses `json`. The path must be
+`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, or `/v1/messages`: the steps
+select request and response formats by path, and these paths determine them exactly.
+The coordinator does not start when a codec name is `json` or is not registered, when a path is not
+one of these routes, when a route lists two codecs with the same media type, or when
+the pipeline has no steps.
+
+`Decode` returns the API request as a map plus opaque state. `Encode` builds the wire
+body from a map that steps changed and that state, as byte segments. `prefill`,
+`decode`, and `conditional-decode`, including force-streamed requests, encode their
+worker requests with the request's codec and send its `Content-Type`. A `prefill` body
+in another format than the client's, such as the generate body of
+`worker_format: tokens`, is JSON. `encode` and `render` send their own JSON bodies.
+The segments are not joined: the request's `Content-Length` is their total length, and
+a segment that aliases the client's body, such as a large binary payload kept in the
+codec state, is sent without being copied.
+
+`OriginalBody` holds the client's body in the codec's encoding. When the server drops
+router-owned fields, the codec re-encodes it. A request decoded by a codec other than
+`json` is not forwarded to the [pod-local frontend](#pod-local-vllm-frontend), and
+`async-broker` answers it with `415 Unsupported Media Type` because it stores queued and
+mirrored requests as JSON.
+
+Worker requests reach the gateway in the codec's encoding, so the EPP needs a request
+parser that accepts the media type on that path.
 
 ### x-llm-d-epp-profile routing
 

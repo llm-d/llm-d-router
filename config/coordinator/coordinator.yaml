@@ -148,6 +148,16 @@ server:
   # env: COORDINATOR_SERVER_GRPC_ALLOWED_METHODS
   # grpc_allowed_methods: []
 
+  # body_codecs selects a registered request body codec for an inference route.
+  # A request on path whose Content-Type media type matches the codec decodes
+  # with it; every other request decodes as JSON. path is one of
+  # /v1/chat/completions, /v1/completions, /v1/responses, or /v1/messages.
+  # Startup fails on an unregistered codec name or on json, the default. See
+  # "Request body codecs" in docs/coordinator_architecture.md.
+  # body_codecs:
+  #   - path: /v1/chat/completions
+  #     codec: example-codec
+
 # ---------------------------------------------------------------------------
 # gateway: outbound HTTP client used by encode/prefill/decode to reach the
 # Inference Gateway.

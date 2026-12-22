@@ -86,6 +86,10 @@ such as `/tokenize`, `/detokenize`, `/v2/embed` and `/invocations`, need the
 same configuration. See [chart configuration](../config/charts/README.md#client-facing-http-paths)
 for the generated routes.
 
+The Coordinator decodes the body of a request on an inference API path as JSON
+unless `server.body_codecs` selects another codec for that path and the request's
+`Content-Type`. See [request body codecs](coordinator_architecture.md#request-body-codecs).
+
 ## Path forms
 
 Paths are case-sensitive. The coordinator runs before EPP and the sidecar runs

@@ -114,7 +114,14 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		return fmt.Errorf("prefill: %w", err)
 	}
 
-	bodySegments, err := reqcommon.MarshalRequestBodySegments(body)
+	// A body in the client's API format keeps the client's body codec; a
+	// generate body built from token IDs is JSON.
+	var encoded pipeline.EncodedBody
+	if format == reqcommon.DetectAPIType(reqCtx.OriginalPath) {
+		encoded, err = reqCtx.EncodeBody(body)
+	} else {
+		encoded, err = pipeline.DefaultBodyCodec().Encode(body, nil)
+	}
 	if err != nil {
 		return fmt.Errorf("prefill: marshal: %w", err)
 	}
@@ -122,13 +129,15 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending request", "path", path)
 
+	headers := gatewayHeaders(reqCtx, gateway.PhasePrefill)
+	headers[gateway.ContentTypeHeader] = encoded.ContentType
 	resp, err := postToGateway(withPrefillPreTokenizedPrompt(ctx, s.gwClient, reqCtx, body), logger, s.gwClient, gatewayRequest{
 		logMsg:   "request body",
 		step:     PrefillStepName,
 		upstream: coordmetrics.UpstreamPrefill,
 		path:     path,
-		body:     bodySegments,
-		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
+		body:     encoded.Segments,
+		headers:  headers,
 	})
 	if err != nil {
 		return err

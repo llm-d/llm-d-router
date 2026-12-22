@@ -21,7 +21,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -181,5 +184,181 @@ func TestJoinSegments(t *testing.T) {
 	gotMulti := JoinSegments([][]byte{[]byte("ab"), nil, []byte("cd"), []byte("ef")})
 	if string(gotMulti) != "abcdef" {
 		t.Fatalf("JoinSegments(multi) = %q, want %q", gotMulti, "abcdef")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func newSegmentedRequest(t *testing.T, segments ...[]byte) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, "http://example.invalid/", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	SetSegmentedBody(req, segments)
+	return req
+}
+
+func TestSegmentedBody(t *testing.T) {
+	t.Run("single_segment_zero_copy_and_zero_alloc", func(t *testing.T) {
+		single := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+		req := newSegmentedRequest(t, nil, single, []byte{})
+
+		segs, ok := SegmentedBody(req)
+		if !ok || len(segs) != 1 || &segs[0][0] != &single[0] || len(segs[0]) != len(single) {
+			t.Fatalf("SegmentedBody = (%d segments, %v), want the single segment without copying", len(segs), ok)
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			if _, ok := SegmentedBody(req); !ok {
+				t.Fatal("SegmentedBody returned ok=false")
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("SegmentedBody single-segment allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("multi_segment_zero_copy_and_zero_alloc", func(t *testing.T) {
+		in := [][]byte{[]byte(`{"a":`), nil, []byte(`1`), []byte(`}`)}
+		req := newSegmentedRequest(t, in...)
+
+		segs, ok := SegmentedBody(req)
+		if !ok || len(segs) != len(in) || &segs[0] != &in[0] {
+			t.Fatalf("SegmentedBody = (%d segments, %v), want the caller's segments without copying", len(segs), ok)
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			if _, ok := SegmentedBody(req); !ok {
+				t.Fatal("SegmentedBody returned ok=false")
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("SegmentedBody multi-segment allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("new_segments_reader", func(t *testing.T) {
+		in := [][]byte{[]byte("ab"), nil, []byte("cd")}
+		req, err := http.NewRequest(http.MethodPost, "http://example.invalid/", NewSegmentsReader(in))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.ContentLength = 4
+		segs, ok := SegmentedBody(req)
+		if !ok || len(segs) != len(in) || &segs[0] != &in[0] {
+			t.Fatalf("SegmentedBody = (%d segments, %v), want the reader's segments", len(segs), ok)
+		}
+	})
+}
+
+func TestSegmentedBody_Rejects(t *testing.T) {
+	var one [1]byte
+
+	plain := httptest.NewRequest(http.MethodPost, "http://example.invalid/", strings.NewReader(`{"model":"m"}`))
+	empty := newSegmentedRequest(t, nil, []byte{})
+
+	readSingle := newSegmentedRequest(t, []byte("hello"))
+	_, _ = readSingle.Body.Read(one[:])
+	readMulti := newSegmentedRequest(t, []byte("he"), []byte("llo"))
+	_, _ = readMulti.Body.Read(one[:])
+
+	replacedBoth := newSegmentedRequest(t, []byte("hello"))
+	replacedBoth.Body = io.NopCloser(strings.NewReader("world"))
+	replacedBoth.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("world")), nil }
+
+	changedLength := newSegmentedRequest(t, []byte("hello"))
+	changedLength.ContentLength = 99
+
+	// Body replaced while GetBody and the context still belong to SetSegmentedBody.
+	bodyReplaced := newSegmentedRequest(t, []byte("hello"))
+	bodyReplaced.Body = io.NopCloser(strings.NewReader("WORLD"))
+
+	// The context of request a with the GetBody of request b.
+	a := newSegmentedRequest(t, []byte("hello"))
+	b := newSegmentedRequest(t, []byte("world"))
+	otherGetBody := a.Clone(a.Context())
+	otherGetBody.Body = io.NopCloser(strings.NewReader("WORLD"))
+	otherGetBody.GetBody = b.GetBody
+
+	// The context of request a with the Body and GetBody of request b.
+	otherBody := a.Clone(a.Context())
+	otherBody.Body, otherBody.GetBody = b.Body, b.GetBody
+
+	tests := []struct {
+		name string
+		req  *http.Request
+	}{
+		{name: "nil_request", req: nil},
+		{name: "plain_body", req: plain},
+		{name: "empty_body", req: empty},
+		{name: "partially_read_single_segment", req: readSingle},
+		{name: "partially_read_multi_segment", req: readMulti},
+		{name: "replaced_body_and_get_body", req: replacedBoth},
+		{name: "changed_content_length", req: changedLength},
+		{name: "replaced_body_kept_get_body", req: bodyReplaced},
+		{name: "other_request_get_body", req: otherGetBody},
+		{name: "other_request_body", req: otherBody},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if segs, ok := SegmentedBody(tc.req); ok {
+				t.Fatalf("SegmentedBody = (%q, true), want ok=false", segs)
+			}
+		})
+	}
+}
+
+func TestSegmentedBody_ThroughReverseProxy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		segs [][]byte
+	}{
+		{name: "single", segs: [][]byte{[]byte(`{"model":"m"}`)}},
+		{name: "multi", segs: [][]byte{[]byte(`{"model":`), []byte(`"m"}`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newSegmentedRequest(t, tc.segs...)
+			var gotSegs [][]byte
+			var gotOK bool
+			rp := &httputil.ReverseProxy{
+				Rewrite: func(*httputil.ProxyRequest) {},
+				Transport: roundTripFunc(func(out *http.Request) (*http.Response, error) {
+					gotSegs, gotOK = SegmentedBody(out)
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+				}),
+			}
+			rp.ServeHTTP(httptest.NewRecorder(), req)
+
+			if !gotOK || len(gotSegs) != len(tc.segs) {
+				t.Fatalf("SegmentedBody through ReverseProxy = (%d segments, %v), want (%d, true)", len(gotSegs), gotOK, len(tc.segs))
+			}
+			for i := range tc.segs {
+				if &gotSegs[i][0] != &tc.segs[i][0] {
+					t.Errorf("segment %d copied through ReverseProxy", i)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkSetSegmentedBody(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		segs [][]byte
+	}{
+		{name: "single", segs: [][]byte{[]byte(`{"model":"m"}`)}},
+		{name: "multi", segs: [][]byte{[]byte(`{"model":`), []byte(`"m"}`)}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				req, err := http.NewRequest(http.MethodPost, "http://example.invalid/", nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				SetSegmentedBody(req, tc.segs)
+			}
+		})
 	}
 }

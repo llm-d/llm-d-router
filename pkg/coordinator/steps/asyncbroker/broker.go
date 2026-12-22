@@ -205,6 +205,13 @@ func (s *Step) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) err
 	}
 
 	w := reqCtx.ResponseWriter
+	// Mirrored and queued payloads are stored as JSON, which cannot carry a
+	// body that another codec decoded.
+	if !reqCtx.HasDefaultBodyCodec() {
+		writeOpenAIError(w, http.StatusUnsupportedMediaType, "invalid_request_error", api.ErrCodeInvalidRequest,
+			s.cfg.ModeHeader+" requires a JSON request body")
+		return responded(http.StatusUnsupportedMediaType, pipeline.ErrBadRequest)
+	}
 	mode := asyncMode(strings.ToLower(headerVal))
 	switch mode {
 	case asyncModePassthrough, asyncModeEnqueue, asyncModeWait:
