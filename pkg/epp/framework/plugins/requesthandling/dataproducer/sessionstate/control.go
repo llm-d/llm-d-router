@@ -218,7 +218,7 @@ func (r *SessionStateRegistry) TransitionStatus(
 		return SessionState{}, false
 	}
 	if !IsLegalControlTransition(expectedStatus, newStatus) ||
-		record.pendingRequests > 0 ||
+		record.state.PendingRequests > 0 ||
 		len(record.inflight) > 0 ||
 		record.state.InFlightRequests > 0 ||
 		record.state.Status != expectedStatus {
@@ -265,7 +265,7 @@ func (r *SessionStateRegistry) Archive(identity string) (SessionState, bool) {
 		return SessionState{}, false
 	}
 	prevStatus := record.state.Status
-	if record.pendingRequests > 0 ||
+	if record.state.PendingRequests > 0 ||
 		len(record.inflight) > 0 ||
 		record.state.InFlightRequests > 0 ||
 		!IsLegalControlTransition(prevStatus, LifecycleStatusArchived) {
@@ -317,7 +317,7 @@ func (r *SessionStateRegistry) TransferEndpointFootprint(
 		r.mu.Unlock()
 		return SessionState{}, false
 	}
-	if record.pendingRequests > 0 ||
+	if record.state.PendingRequests > 0 ||
 		len(record.inflight) > 0 ||
 		record.state.InFlightRequests > 0 ||
 		record.state.Status == LifecycleStatusRunning {

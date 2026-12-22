@@ -44,10 +44,6 @@ type sessionRecord struct {
 	// the session has a pending or in-flight request. Guarded by
 	// SessionStateRegistry.mu.
 	idleElem *list.Element
-	// pendingRequests counts requests observed at RequestHeader that are not
-	// yet dispatched or abandoned, such as requests waiting in a flow-control
-	// queue. Guarded by SessionStateRegistry.mu.
-	pendingRequests int64
 	// inflight maps a dispatched requestID to its charged prompt token estimate,
 	// thread identifier, and optional context-cancel cleanup handle until settled.
 	// Guarded by SessionStateRegistry.mu.
@@ -487,7 +483,7 @@ func (r *SessionStateRegistry) observe(identity, requestID string) observation {
 			r.pending = make(map[string]*sessionRecord)
 		}
 		r.pending[requestID] = record
-		record.pendingRequests++
+		record.state.PendingRequests++
 	}
 	prevSeenAt := record.state.LastSeenAt
 	record.state.LastSeenAt = now
@@ -1000,7 +996,7 @@ func (r *SessionStateRegistry) detachPendingForSessionLocked(identity, requestID
 		return nil
 	}
 	delete(r.pending, requestID)
-	record.pendingRequests--
+	record.state.PendingRequests--
 	return record
 }
 
@@ -1018,7 +1014,7 @@ func (r *SessionStateRegistry) detachPendingLocked(requestID string) *sessionRec
 		return nil
 	}
 	delete(r.pending, requestID)
-	record.pendingRequests--
+	record.state.PendingRequests--
 	return record
 }
 
@@ -1055,7 +1051,7 @@ func (r *SessionStateRegistry) EvictIdle(now time.Time, ttl time.Duration) {
 			r.syncRecordLocked(record.identity, record)
 			continue
 		}
-		if record.pendingRequests > 0 {
+		if record.state.PendingRequests > 0 {
 			continue
 		}
 		lastActive := record.state.LastSeenAt
@@ -1076,7 +1072,7 @@ func (r *SessionStateRegistry) refreshIdleLocked(record *sessionRecord) {
 	if r.maxSessions <= 0 {
 		return
 	}
-	if record.pendingRequests > 0 || record.state.InFlightRequests > 0 {
+	if record.state.PendingRequests > 0 || record.state.InFlightRequests > 0 {
 		if record.idleElem != nil {
 			r.idle.Remove(record.idleElem)
 			record.idleElem = nil

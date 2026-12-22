@@ -647,7 +647,7 @@ func assertIdleListConsistent(t *testing.T, registry *SessionStateRegistry) {
 	defer registry.mu.Unlock()
 	idle := 0
 	for identity, record := range registry.sessions {
-		active := record.pendingRequests > 0 || record.state.InFlightRequests > 0
+		active := record.state.PendingRequests > 0 || record.state.InFlightRequests > 0
 		if active {
 			assert.Nil(t, record.idleElem, "active session %q must not be on the idle list", identity)
 			continue

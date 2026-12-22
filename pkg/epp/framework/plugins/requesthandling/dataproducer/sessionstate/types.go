@@ -135,13 +135,17 @@ func NormalizeThreadID(threadID, sessionID string) string {
 // publishes it from RequestHeader, so flow-control and scheduling plugins read
 // the latest counters, endpoint binding, and token totals while the request waits.
 type SessionState struct {
-	SessionID              string
-	TurnsTaken             int64
-	Duration               time.Duration
-	LastSeenAt             time.Time
-	LastResponseAt         time.Time
-	InFlightRequests       int64
-	InFlightRequestIDs     []string
+	SessionID          string
+	TurnsTaken         int64
+	Duration           time.Duration
+	LastSeenAt         time.Time
+	LastResponseAt     time.Time
+	InFlightRequests   int64
+	InFlightRequestIDs []string
+	// PendingRequests counts requests observed at RequestHeader that are not
+	// yet dispatched or abandoned, such as requests waiting in any flow-control
+	// queue or priority band.
+	PendingRequests        int64
 	CompletedRequests      int64
 	TotalInputTokens       int64
 	TotalOutputTokens      int64
