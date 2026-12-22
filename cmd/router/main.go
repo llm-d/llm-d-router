@@ -175,7 +175,8 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 		engine.WithLogger(ctrl.Log.WithName("engine")),
 		engine.WithRawConfig(loaded),
 		engine.WithDecisionRecorder(recorder),
-		// The EPP spans are children of the Coordinator step span.
+		// The EPP spans are children of a Coordinator span: the step span, or
+		// the server span on passthrough.
 		engine.WithSpanKind(trace.SpanKindInternal),
 	}
 	var flagDiscovery engine.KubernetesDiscovery
