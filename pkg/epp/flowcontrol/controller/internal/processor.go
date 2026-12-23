@@ -199,6 +199,7 @@ func NewProcessor(
 	enqueueChannelBufferSize int,
 	logger logr.Logger,
 	reclamation *ReclamationController,
+	extraRequiredStages ...string,
 ) *Processor {
 	p := &Processor{
 		registry:             registry,
@@ -206,7 +207,7 @@ func NewProcessor(
 		poolName:             poolName,
 		saturationDetector:   saturationDetector,
 		burstDrain:           reservationsBoundSaturation(saturationDetector),
-		requiredStages:       requiredStages(saturationDetector),
+		requiredStages:       requiredStages(saturationDetector, extraRequiredStages...),
 		endpointCandidates:   endpointCandidates,
 		usageLimitPolicy:     usageLimitPolicy,
 		bandSelectionPolicy:  bandSelectionPolicy,
@@ -649,12 +650,19 @@ func reservationsBoundSaturation(sd flowcontrol.SaturationDetector) bool {
 	return ok && bounded.ReservationsBoundSaturation()
 }
 
-// requiredStages returns the stages sd declares through flowcontrol.RequiredStagesDetector, or nil.
-func requiredStages(sd flowcontrol.SaturationDetector) []string {
+// requiredStages returns the stages sd declares through flowcontrol.RequiredStagesDetector plus
+// any extra non-empty stages, deduplicated.
+func requiredStages(sd flowcontrol.SaturationDetector, extra ...string) []string {
+	var stages []string
 	if required, ok := sd.(flowcontrol.RequiredStagesDetector); ok {
-		return required.RequiredStages()
+		stages = slices.Clone(required.RequiredStages())
 	}
-	return nil
+	for _, stage := range extra {
+		if stage != "" && !slices.Contains(stages, stage) {
+			stages = append(stages, stage)
+		}
+	}
+	return stages
 }
 
 // dispatchCycle attempts to dispatch a single item by offering priority bands a dispatch opportunity in the
@@ -857,26 +865,14 @@ func (p *Processor) partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, dec
 		if ep == nil {
 			continue
 		}
-		role, ok := "", false
-		if meta := ep.GetMetadata(); meta != nil {
-			role, ok = meta.Labels[bylabel.RoleLabel]
-		}
-		if !ok {
-			role = bylabel.RoleDecode
-		}
-		switch role {
-		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
-			prefill = append(prefill, ep)
-		case bylabel.RoleDecode:
-			decode = append(decode, ep)
-		case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
+		p, d := bylabel.EndpointServesStages(ep.GetMetadata())
+		switch {
+		case p && d:
 			interleaved = append(interleaved, ep)
-		case bylabel.RoleEncode:
-			// Encode-only pods receive no prefill or decode traffic; excluding them
-			// keeps both stage signals clean.
-		default:
-			// Unrecognized role values are rejected by every role filter and receive
-			// no traffic; counting them anywhere dilutes the stage signal.
+		case p:
+			prefill = append(prefill, ep)
+		case d:
+			decode = append(decode, ep)
 		}
 	}
 	// Interleaved pods serve both stages, so they contribute capacity to both pools,

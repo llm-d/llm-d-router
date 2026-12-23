@@ -107,6 +107,11 @@ type Config struct {
 	// API configuration.
 	// Optional: Defaults to `defaultEvictionConfirmationTimeout` (10s).
 	EvictionConfirmationTimeout time.Duration
+
+	// RequiredStages lists pipeline stages the flow controller treats as required in addition to any
+	// stages SaturationDetector declares via flowcontrol.RequiredStagesDetector. Not exposed through
+	// the API configuration.
+	RequiredStages []string
 }
 
 // CrossReplicaConfig configures publication of this replica's queued work per priority band to

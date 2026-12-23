@@ -284,6 +284,11 @@ func (in *FlowControlConfig) DeepCopyInto(out *FlowControlConfig) {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
 	}
+	if in.RunAheadLimit != nil {
+		in, out := &in.RunAheadLimit, &out.RunAheadLimit
+		*out = new(int64)
+		**out = **in
+	}
 	if in.SaturationDetector != nil {
 		in, out := &in.SaturationDetector, &out.SaturationDetector
 		*out = new(SaturationDetectorConfig)

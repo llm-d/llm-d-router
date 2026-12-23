@@ -76,6 +76,7 @@ var (
 	_ flowcontrol.EndpointCapacityReporter   = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
+	_ flowcontrol.StageHoldTracker           = &detector{}
 )
 
 // detector implements a saturation detector and scheduling filter based on active request concurrency.
@@ -86,10 +87,11 @@ type detector struct {
 	inFlightLoadDataKey          fwkplugin.DataKey
 	uncachedRequestTokensDataKey fwkplugin.DataKey
 	engineCapacityDataKey        fwkplugin.DataKey
-	dispatchReservations         sync.Map
-	pendingDispatches            atomic.Int64
-	peers                        atomic.Pointer[peerSource]
-	handle                       fwkplugin.Handle
+	claims                       *stageClaims
+	// transitionMu keeps Saturation out of a WithLoadTransition call.
+	transitionMu sync.RWMutex
+	peers        atomic.Pointer[peerSource]
+	handle       fwkplugin.Handle
 	// warnedConfigFallback records that the built-in-default fallback has already been
 	// logged, so the warning is emitted once per detector.
 	warnedConfigFallback atomic.Bool
@@ -152,6 +154,7 @@ func newDetector(name string, cfg config, logger logr.Logger) *detector {
 		uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(cfg.inFlightLoadProducerName),
 		engineCapacityDataKey:        attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(cfg.engineCapacityExtractorName),
 		inFlightLoadProducerName:     producerName,
+		claims:                       newStageClaims(),
 	}
 }
 
@@ -177,7 +180,7 @@ func (d *detector) requestCapacityFor(meta *datalayer.EndpointMetadata, attrs da
 	engine := d.engineCapacity(attrs)
 	capacity, tokens, _, _ := d.resolveCapacity(meta, engine)
 	requests, sharing := capacity, 1
-	if d.config.dynamicBudget && divide {
+	if d.config.dynamicBudget && divide && capacity > 0 {
 		requests, sharing = d.requestShare(capacity, replicas), replicas
 	}
 	if engine != nil {
@@ -270,19 +273,58 @@ func (d *detector) resolveCapacity(meta *datalayer.EndpointMetadata, engine *att
 // when that engine accepts fewer. capacity is the endpoint's request capacity, and share the part of
 // it that each of the replicas enforces.
 func (d *detector) warnEngineLimit(meta *datalayer.EndpointMetadata, engine *attrenginecapacity.EngineCapacity, capacity, share int64, replicas int) {
+	d.warnEngineLimitAt(meta, engine, capacity, totalBurstLimit(share, d.config.headroom, replicas), replicas)
+}
+
+func totalBurstLimit(share int64, headroom float64, replicas int) int64 {
+	limit := burstLimit(share, headroom)
+	// A large share or headroom takes burstLimit past the range of int64, where the conversion of
+	// the float can turn negative.
+	if (share > 0 && limit <= 0) || limit > math.MaxInt64/int64(replicas) {
+		return math.MaxInt64
+	}
+	return limit * int64(replicas)
+}
+
+func saturatingAdd(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func saturatingMul(a, b int64) int64 {
+	if a > 0 && b > 0 && a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+func (d *detector) warnContinuationEngineLimit(e fwksched.Endpoint, allowance int64, replicas int, divide bool, local datalayer.LocalInFlightLoadReader) {
+	engine := d.engineCapacity(e)
+	if engine == nil {
+		return
+	}
+	meta := e.GetMetadata()
+	capacity, _, _, _ := d.resolveCapacity(meta, engine)
+	share, sharing := capacity, 1
+	if d.config.dynamicBudget && divide && capacity > 0 {
+		share, sharing = d.requestShare(capacity, replicas), replicas
+	}
+	effective := saturatingAdd(totalBurstLimit(share, d.config.headroom, sharing), saturatingMul(allowance, int64(sharing)))
+	postLoad := saturatingAdd(d.loadFor(meta, e, local).Requests, 1)
+	if divide {
+		postLoad = max(postLoad, saturatingAdd(d.getLoad(e).Requests, 1))
+	}
+	d.warnEngineLimitAt(meta, engine, capacity, max(effective, postLoad), sharing)
+}
+
+func (d *detector) warnEngineLimitAt(meta *datalayer.EndpointMetadata, engine *attrenginecapacity.EngineCapacity, capacity, limit int64, replicas int) {
 	if d.config.mode == modeTokens || meta == nil || engine.MaxNumSeqs == nil || engine.MaxQueuedRequests == nil {
 		return
 	}
 	if *engine.MaxNumSeqs < 0 || *engine.MaxQueuedRequests < 0 {
 		return
-	}
-	limit := burstLimit(share, d.config.headroom)
-	// A large share or headroom takes burstLimit past the range of int64, where the conversion of
-	// the float can turn negative.
-	if (share > 0 && limit <= 0) || limit > math.MaxInt64/int64(replicas) {
-		limit = math.MaxInt64
-	} else {
-		limit *= int64(replicas)
 	}
 	if limit-*engine.MaxNumSeqs <= *engine.MaxQueuedRequests {
 		return
@@ -357,14 +399,11 @@ func (d *detector) getLoad(m datalayer.AttributeMap) *attrconcurrency.InFlightLo
 // ReserveDispatch accounts for a request in the interval after flow-control dispatch and before
 // the in-flight load producer publishes it through PreRequest.
 func (d *detector) ReserveDispatch(requestID string) bool {
-	if requestID == "" {
-		return false
-	}
-	if _, loaded := d.dispatchReservations.LoadOrStore(requestID, struct{}{}); loaded {
-		return false
-	}
-	d.pendingDispatches.Add(1)
-	return true
+	return d.claims.update(requestID, func(r *claim) bool {
+		changed := !r.dispatched
+		r.dispatched = true
+		return changed
+	})
 }
 
 // SetPeerDemand implements flowcontrol.PeerDemandConsumer. Requests a peer replica released from its queue and
@@ -393,14 +432,11 @@ func (d *detector) inFlightLoadIsLocal() bool {
 
 // ReleaseDispatch removes a dispatch reservation. Duplicate and unknown releases are no-ops.
 func (d *detector) ReleaseDispatch(requestID string) bool {
-	if requestID == "" {
-		return false
-	}
-	if _, loaded := d.dispatchReservations.LoadAndDelete(requestID); !loaded {
-		return false
-	}
-	d.pendingDispatches.Add(-1)
-	return true
+	return d.claims.update(requestID, func(r *claim) bool {
+		changed := r.dispatched
+		r.dispatched = false
+		return changed
+	})
 }
 
 // ReservationsBoundSaturation is true only in requests mode: tokens mode ignores dispatch
@@ -441,6 +477,8 @@ func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 // InFlightLoadProducer increments at dispatch and decrements on request
 // completion, so the signal already reflects completions with no scrape lag.
 func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64 {
+	d.transitionMu.RLock()
+	defer d.transitionMu.RUnlock()
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	if len(endpoints) == 0 {
 		d.recordCapacity(stage, 0, 0)
@@ -459,6 +497,12 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 			local = d.resolveLocalLoadReader()
 		}
 	}
+	// A request gets its endpoint load before it gives up its claim. Reading the claims before the
+	// loads therefore never misses a request that moves between the two reads.
+	claimed, runAhead := d.claims.on(stage, flowcontrol.StageHoldsExcluded(ctx))
+	// Rounded down, so the shares of all replicas together stay within the limit.
+	runAhead /= int64(replicas)
+	n := int64(len(endpoints))
 	var reqInflight, reqCapacity, tokInflight, tokCapacity int64
 	var endpointCount int
 	var hybridSatSum float64
@@ -483,8 +527,9 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		// request on one endpoint does not mask available token capacity on peers.
 		clampedTokens := min(load.Tokens, tokCap)
 		tokInflight += clampedTokens
+		// Each endpoint takes an even part of the run-ahead limit: runAhead/n, scaled to integers.
 		hybridSatSum += max(
-			ratio(load.Requests, reqCap),
+			ratio(load.Requests*n, reqCap*n+runAhead),
 			ratio(clampedTokens, tokCap),
 		)
 	}
@@ -496,13 +541,15 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		// Token saturation counts no dispatches, so it skips the peer view.
 		return ratio(tokInflight, tokCapacity)
 	}
-	pendingDispatches := d.pendingDispatches.Load()
+	if reqCapacity > 0 { // a stage without capacity stays saturated
+		reqCapacity += runAhead
+	}
 	// When the request capacity is this replica's share, peer dispatches, like peer
 	// in-flight requests, do not count against it.
 	if peers := d.peers.Load(); peers != nil && !divide {
 		if dispatching, ok := peers.DispatchingRequests(); ok {
 			// Any count at or above capacity saturates the pool, so the bound changes no decision.
-			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
+			claimed += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
 		}
 	}
 
@@ -516,11 +563,11 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		// ratio never exceeds the per-endpoint average.
 		return max(
 			hybridSatSum/float64(endpointCount),
-			ratio(reqInflight+pendingDispatches, reqCapacity),
+			ratio(reqInflight+claimed, reqCapacity),
 			ratio(tokInflight, tokCapacity),
 		)
 	default:
-		return ratio(reqInflight+pendingDispatches, reqCapacity)
+		return ratio(reqInflight+claimed, reqCapacity)
 	}
 }
 
@@ -580,7 +627,7 @@ func ratio(inflight, capacity int64) float64 {
 // is larger than the limit. In "hybrid" mode an endpoint is also dropped when its request load reaches the limit.
 // If all endpoints are filtered out, the filter fails open and returns all endpoints, unless FailOpen is false.
 func (d *detector) Filter(
-	_ context.Context,
+	ctx context.Context,
 	_ *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint,
 ) []fwksched.Endpoint {
@@ -615,6 +662,38 @@ func (d *detector) Filter(
 			filtered = append(filtered, e)
 		}
 	}
+	if len(filtered) == 0 && d.config.failClosed && d.config.mode != modeTokens && flowcontrol.IsAdmittedDecodeContinuation(ctx) {
+		d.claims.mu.Lock()
+		limit, active := d.claims.runAhead[flowcontrol.SaturationStageDecode]
+		d.claims.mu.Unlock()
+		if active {
+			// Prefer every endpoint within the extra allowance. Otherwise keep the least loaded ties.
+			best, allowance := int64(math.MaxInt64), limit/int64(replicas)
+			for _, e := range endpoints {
+				if e == nil {
+					continue
+				}
+				req, tok := d.requestCapacityFor(e.GetMetadata(), e, replicas, divide)
+				load := d.loadFor(e.GetMetadata(), e, local)
+				if req <= 0 || d.config.mode == modeHybrid && !tokensFit(load.Tokens, d.getIncomingTokens(e), burstLimit(tok, d.config.headroom)) {
+					continue
+				}
+				rank := load.Requests
+				if rank-allowance < burstLimit(req, d.config.headroom) {
+					rank = -1
+				}
+				if rank < best {
+					best, filtered = rank, filtered[:0]
+				}
+				if rank == best {
+					filtered = append(filtered, e)
+				}
+			}
+			for _, e := range filtered {
+				d.warnContinuationEngineLimit(e, allowance, replicas, divide, local)
+			}
+		}
+	}
 	if len(filtered) == 0 && !d.config.failClosed {
 		for _, e := range endpoints {
 			if e != nil {
@@ -646,16 +725,19 @@ func burstLimit(capacity int64, headroom float64) int64 {
 	return int64(limit)
 }
 
+func tokensFit(loadTokens, incomingTokens, tokLimit int64) bool {
+	return tokLimit > 0 && loadTokens < tokLimit && (loadTokens == 0 || incomingTokens <= tokLimit-loadTokens)
+}
+
 // admits reports whether an endpoint can take the request within its safety limit for the active mode.
 // An endpoint must be below each limit, and its token load plus the request's tokens must fit within
 // the token limit unless the endpoint has no in-flight tokens.
 func (d *detector) admits(load attrconcurrency.InFlightLoad, incomingTokens, reqLimit, tokLimit int64) bool {
-	tokensFit := load.Tokens < tokLimit && (load.Tokens == 0 || load.Tokens+incomingTokens <= tokLimit)
 	switch d.config.mode {
 	case modeTokens:
-		return tokensFit
+		return tokensFit(load.Tokens, incomingTokens, tokLimit)
 	case modeHybrid:
-		return load.Requests < reqLimit && tokensFit
+		return load.Requests < reqLimit && tokensFit(load.Tokens, incomingTokens, tokLimit)
 	default:
 		return load.Requests < reqLimit
 	}

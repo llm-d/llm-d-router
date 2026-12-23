@@ -187,6 +187,7 @@ func NewFlowController(
 				enqueueChannelBufferSize,
 				logger,
 				reclamation,
+				fc.config.RequiredStages...,
 			)
 		}
 	} else {

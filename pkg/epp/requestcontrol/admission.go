@@ -22,6 +22,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -30,10 +31,12 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -150,22 +153,7 @@ func endpointStages(ep fwkdl.Endpoint) (prefill, decode bool) {
 	if ep == nil {
 		return false, false
 	}
-	role, hasRole := "", false
-	if meta := ep.GetMetadata(); meta != nil {
-		role, hasRole = meta.Labels[bylabel.RoleLabel]
-	}
-	if !hasRole {
-		return false, true
-	}
-	switch role {
-	case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
-		return true, false
-	case bylabel.RoleDecode:
-		return false, true
-	case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
-		return true, true
-	}
-	return false, false
+	return bylabel.EndpointServesStages(ep.GetMetadata())
 }
 
 // --- LegacyAdmissionController ---
@@ -387,5 +375,278 @@ func translateFlowControlError(err error, poolEmpty func() bool) error {
 		return errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "client disconnected: " + msg, Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonContextCancelled)}}
 	default:
 		return errcommon.Error{Code: errcommon.Internal, Msg: "internal flow control error: " + msg, Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonInternal)}}
+	}
+}
+
+// AuthoritativeLoadReader identifies when a specific request leaves a mixed pod.
+type AuthoritativeLoadReader interface {
+	fwkdl.LocalInFlightLoadReader
+	HasInFlightRequest(requestID string) bool
+}
+
+type scopeState uint8
+
+const (
+	scopeUnadmitted scopeState = iota
+	scopeAdmitting
+	scopeAdmittedAhead
+	scopeDecodeReserved
+	scopeDecoding
+	scopeDone
+	scopeReleased
+)
+
+type admitAttempt struct {
+	done chan struct{}
+	err  error
+}
+
+// RequestScope shares one admission across parallel worker calls and retries.
+// Lock order is scope.mu, WithLoadTransition, then producer locks.
+type RequestScope struct {
+	pipelineCtx                               context.Context
+	holdID, decodeSessionID                   string
+	tracker                                   flowcontrol.StageHoldTracker
+	mu                                        sync.Mutex
+	state                                     scopeState
+	mixedNonDecodeSessions                    map[string]bool
+	admit                                     *admitAttempt
+	holdHeld, canRerun, decodeFallbackPending bool
+	admitErr                                  error
+}
+
+// NewRequestScope binds request-level admission and decode stage holds to t, or returns nil when t is nil.
+func NewRequestScope(ctx context.Context, t flowcontrol.StageHoldTracker) *RequestScope {
+	if t == nil {
+		return nil
+	}
+	return &RequestScope{pipelineCtx: ctx, tracker: t}
+}
+
+type scopeKey struct{}
+
+// WithRequestScope shares the pipeline admission with worker sessions.
+func WithRequestScope(ctx context.Context, s *RequestScope) context.Context {
+	return context.WithValue(ctx, scopeKey{}, s)
+}
+
+// SetRerunsRemaining starts a pipeline attempt with the remaining retry budget.
+func (s *RequestScope) SetRerunsRemaining(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.canRerun = n > 0
+	if s.state == scopeUnadmitted {
+		s.admitErr = nil
+	}
+}
+
+// BeginDecodeFallback preserves capacity until the coordinator parses the forced stream.
+func (s *RequestScope) BeginDecodeFallback() {
+	s.mu.Lock()
+	s.decodeFallbackPending = true
+	s.mu.Unlock()
+}
+
+// EndDecodeFallback keeps the admission for a replay or cache miss.
+func (s *RequestScope) EndDecodeFallback(keepScope bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.decodeFallbackPending = false
+	if !keepScope && s.state == scopeAdmittedAhead {
+		s.state = scopeDone
+		s.release()
+	}
+}
+
+func (s *RequestScope) enterLeg(ctx context.Context, decode bool) (leader, continuation bool, err error) {
+	s.mu.Lock()
+	if att := s.admit; att != nil {
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false, false, ctx.Err()
+		case <-att.done:
+			if att.err != nil {
+				return false, false, att.err
+			}
+		}
+		s.mu.Lock()
+	}
+	defer s.mu.Unlock()
+	if s.admitErr != nil {
+		return false, false, s.admitErr
+	}
+	switch s.state {
+	case scopeUnadmitted:
+		s.admit, s.state = &admitAttempt{done: make(chan struct{})}, scopeAdmitting
+		return true, false, nil
+	case scopeAdmittedAhead:
+		if decode {
+			s.state = scopeDecodeReserved
+		}
+		return false, decode, nil
+	default:
+		return false, false, errors.New("request scope cannot start another worker leg")
+	}
+}
+
+func (s *RequestScope) commitLeader() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.finishAdmission(nil)
+}
+
+func (s *RequestScope) finishAdmission(err error) {
+	if s.admit != nil {
+		s.admit.err = err
+		close(s.admit.done)
+		s.admit = nil
+	}
+}
+
+func (s *RequestScope) onLegAdmissionFailed(leader, decode bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if leader && s.admit != nil {
+		s.release()
+		delete(s.mixedNonDecodeSessions, s.holdID)
+		s.state, s.admitErr = scopeUnadmitted, err
+		s.finishAdmission(err)
+	} else if decode && s.state == scopeDecodeReserved {
+		s.state = scopeAdmittedAhead
+		s.resume()
+	}
+}
+
+func (s *RequestScope) resume() {
+	if !s.holdHeld && len(s.mixedNonDecodeSessions) == 0 && (s.state == scopeAdmittedAhead || s.state == scopeDecodeReserved) {
+		s.tracker.AcquireHold(s.holdID, flowcontrol.SaturationStageDecode)
+		s.holdHeld = true
+	}
+}
+
+func (s *RequestScope) release() {
+	if s.holdHeld {
+		s.tracker.ReleaseHold(s.holdID, flowcontrol.SaturationStageDecode)
+		s.holdHeld = false
+	}
+}
+
+func (s *RequestScope) withTransition(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tracker.WithLoadTransition(fn)
+}
+
+func (s *RequestScope) wrapPreRequestLoad(id string, decode bool, meta *fwkdl.EndpointMetadata, fn func() error) error {
+	var err error
+	s.withTransition(func() {
+		if s.state == scopeReleased {
+			err = context.Canceled
+			return
+		}
+		if err = fn(); err != nil {
+			return
+		}
+		leader := s.state == scopeAdmitting
+		_, capable := bylabel.EndpointServesStages(meta)
+		s.state = scopeAdmittedAhead
+		if leader {
+			s.holdID = id
+			if !capable {
+				s.resume()
+			}
+			s.tracker.ReleaseDispatch(id)
+		}
+		if capable {
+			s.release()
+			if decode {
+				s.decodeSessionID, s.state = id, scopeDecoding
+			} else {
+				if s.mixedNonDecodeSessions == nil {
+					s.mixedNonDecodeSessions = make(map[string]bool)
+				}
+				s.mixedNonDecodeSessions[id] = true
+			}
+		}
+	})
+	return err
+}
+
+func (s *RequestScope) hasMixedNonDecodeSession(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mixedNonDecodeSessions[id]
+}
+
+func (s *RequestScope) wrapMixedResponseChunk(id string, reader AuthoritativeLoadReader, fn func()) {
+	if reader == nil {
+		fn()
+		return
+	}
+	s.withTransition(func() {
+		fn()
+		if !reader.HasInFlightRequest(id) {
+			delete(s.mixedNonDecodeSessions, id)
+			s.resume()
+		}
+	})
+}
+
+func (s *RequestScope) wrapResponseComplete(id string, c *RequestContext, fn func()) {
+	s.withTransition(func() {
+		fn()
+		delete(s.mixedNonDecodeSessions, id)
+		if s.state == scopeDecoding && id == s.decodeSessionID {
+			s.decodeSessionID, s.state = "", scopeDone
+			if s.shouldRetryDecode(c) {
+				s.state = scopeAdmittedAhead
+			}
+		}
+		s.resume()
+	})
+}
+
+func (s *RequestScope) shouldRetryDecode(c *RequestContext) bool {
+	status := c.workerStatus()
+	return c.TerminationCause != fwkrh.TerminationCauseEvicted && (s.pipelineCtx == nil || s.pipelineCtx.Err() == nil) &&
+		(s.decodeFallbackPending || c.conditionalDecodeMissed() || s.canRerun &&
+			(c.TerminationCause == fwkrh.TerminationCauseClientDisconnect || c.TerminationCause == fwkrh.TerminationCauseError ||
+				status == "502" || status == "503" || status == "504" || c.ResponseGRPCStatus == "14"))
+}
+
+// Close releases outstanding capacity and cancels admission waiters. It is idempotent.
+func (s *RequestScope) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.finishAdmission(context.Canceled)
+	s.release()
+	s.state = scopeReleased
+}
+
+func isDecodeProfile(headers map[string]string) bool {
+	name := strings.TrimSpace(headers[reqcommon.EPPProfileHeaderKey])
+	return name == "" || name == flowcontrol.SaturationStageDecode
+}
+
+// Group producer updates once per scope. Other plugins may perform I/O.
+func runWithLoadGroup[P any](scope *RequestScope, plugins []P, run func(int), wrap func(func())) {
+	grouped := false
+	for i, p := range plugins {
+		if _, load := any(p).(fwkdl.LocalInFlightLoadReader); scope == nil || !load {
+			run(i)
+		} else if !grouped {
+			grouped = true
+			wrap(func() {
+				for j := i; j < len(plugins); j++ {
+					if _, load := any(plugins[j]).(fwkdl.LocalInFlightLoadReader); load {
+						run(j)
+					}
+				}
+			})
+		}
+	}
+	if scope != nil && !grouped {
+		wrap(func() {})
 	}
 }

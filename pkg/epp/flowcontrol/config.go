@@ -31,6 +31,7 @@ const FeatureGate = "flowControl"
 // It embeds the configurations for the controller and the registry, providing a single point of entry for validation
 // and initialization.
 type Config struct {
+	RunAheadLimit       *int64
 	Controller          *controller.Config
 	Registry            *registry.Config
 	UsageLimitPolicy    flowcontrol.UsageLimitPolicy

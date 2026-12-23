@@ -251,7 +251,7 @@ func failPrefillStreamError(logger logr.Logger, payload []byte, ps *pipeline.SGL
 	ps.Fail(cause, statusStr, encodedMsg, "")
 }
 
-func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, sglangReq *pipeline.SGLangGRPCRequest) error {
+func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, sglangReq *pipeline.SGLangGRPCRequest) (retErr error) {
 	logger := log.FromContext(ctx).WithName(DecodeStepName)
 
 	// A nil bootstrap strips any client bootstrap fields (decode-only).
@@ -309,6 +309,12 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 	path := sglangapiv1.SglangService_Generate_FullMethodName
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path, "stream", reqCtx.Stream)
 
+	// Keep capacity across response close until the relay decides whether to retry.
+	if hooks := reqCtx.ScopeHooks; reqCtx.CanRerunStep() && hooks.BeginDecodeFallback != nil && hooks.EndDecodeFallback != nil {
+		hooks.BeginDecodeFallback()
+		var rerun *pipeline.StepRerunError
+		defer func() { hooks.EndDecodeFallback(errors.As(retErr, &rerun)) }()
+	}
 	resp, err := streamGRPCToGateway(decodeCtx, s.gwClient, coordmetrics.UpstreamDecode, path, headers, head, payload, tail)
 	if err != nil {
 		if ps != nil && ctx.Err() == nil {

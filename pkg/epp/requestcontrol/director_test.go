@@ -4651,7 +4651,7 @@ func TestRunPreRequestPlugins_NoPlugins(t *testing.T) {
 
 	dir := &Director{requestControlPlugins: *NewConfig()}
 
-	err := dir.runPreRequestPlugins(ctx, &fwksched.InferenceRequest{RequestID: "req-none"}, &fwksched.SchedulingResult{})
+	err := dir.runPreRequestPlugins(ctx, &RequestContext{SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-none"}}, &fwksched.SchedulingResult{})
 	assert.NoError(t, err)
 }
 
@@ -4672,7 +4672,7 @@ func TestRunPreRequestPlugins_AllSucceed(t *testing.T) {
 
 	dir := &Director{requestControlPlugins: *NewConfig().WithPreRequestPlugins(plugins...)}
 
-	err := dir.runPreRequestPlugins(ctx, &fwksched.InferenceRequest{RequestID: "req-ok"}, &fwksched.SchedulingResult{})
+	err := dir.runPreRequestPlugins(ctx, &RequestContext{SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-ok"}}, &fwksched.SchedulingResult{})
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"first", "second", "third"}, invoked, "every plugin must run")
 }
@@ -4699,7 +4699,7 @@ func TestRunPreRequestPlugins_AggregatesErrors(t *testing.T) {
 	dir := &Director{requestControlPlugins: *NewConfig().WithPreRequestPlugins(plugins...)}
 
 	request := &fwksched.InferenceRequest{RequestID: "req-multi-err"}
-	err := dir.runPreRequestPlugins(ctx, request, &fwksched.SchedulingResult{})
+	err := dir.runPreRequestPlugins(ctx, &RequestContext{SchedulingRequest: request}, &fwksched.SchedulingResult{})
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, firstErr, "aggregated error must wrap the first plugin's error")
@@ -4914,6 +4914,7 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 			}
 
 			_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+			assert.Equal(t, tt.wantAnswer || tt.wantErrCode == errcommon.PreconditionFailed, reqCtx.conditionalDecodeMissed())
 
 			if tt.wantErrCode == "" {
 				require.NoError(t, err)

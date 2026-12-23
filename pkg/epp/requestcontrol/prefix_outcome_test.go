@@ -102,7 +102,7 @@ func TestPrefixOutcome(t *testing.T) {
 				PrimaryProfileName: "decode", PrefillProfileName: "prefill-a",
 				ProfileResults: map[string]*fwksched.ProfileRunResult{"decode": {TargetEndpoints: []fwksched.Endpoint{source}}, "prefill-a": prefill},
 			}
-			require.NoError(t, dir.runPreRequestPlugins(ctx, req, result))
+			require.NoError(t, dir.runPreRequestPlugins(ctx, &RequestContext{SchedulingRequest: req}, result))
 			families, err := ctrlmetrics.Registry.Gather()
 			require.NoError(t, err)
 			got := map[string]float64{}

@@ -989,7 +989,15 @@ func TestCanRerunStep(t *testing.T) {
 		return nil
 	}}})
 	p.SetMaxStepReruns(1)
+	var calls []int
+	p.SetRequestScopeFunc(func(ctx context.Context) (context.Context, RequestScopeHooks) {
+		return ctx, RequestScopeHooks{
+			SetRerunsRemaining: func(n int) { calls = append(calls, n) },
+			Close:              func() { calls = append(calls, -1) },
+		}
+	})
 	require.NoError(t, p.Execute(context.Background(), &RequestContext{}))
+	require.Equal(t, []int{1, 0, -1}, calls)
 	require.Equal(t, []bool{true, false}, seen, "the second attempt has no re-run left")
 }
 
@@ -1260,4 +1268,10 @@ func TestExecute_StepRerunIsolatesRestoredSnapshotAcrossRepeatedRewinds(t *testi
 	for i, id := range decisionIDs {
 		require.Equal(t, decisionIDs[0], id, "invocation %d", i)
 	}
+}
+
+func TestPipeline_OptionalRequestScopeCallbacks(t *testing.T) {
+	p := New(nil)
+	p.SetRequestScopeFunc(func(ctx context.Context) (context.Context, RequestScopeHooks) { return ctx, RequestScopeHooks{} })
+	require.NoError(t, p.Execute(t.Context(), &RequestContext{}))
 }

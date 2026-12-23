@@ -48,6 +48,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -84,6 +85,7 @@ type Dependencies struct {
 // It starts no network listener and owns neither the controller manager nor the
 // leader election lease.
 type Engine struct {
+	stageHolds                       fwkfc.StageHoldTracker
 	gknn                             common.GKNN
 	datastore                        datastore.Datastore
 	priorityBandControlPlane         contracts.PriorityBandControlPlane

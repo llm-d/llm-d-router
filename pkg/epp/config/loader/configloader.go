@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -192,6 +193,18 @@ func InstantiateAndConfigure(
 		return nil, fmt.Errorf("plugin '%s' is not a fwkfc.SaturationDetector", rawConfig.FlowControl.SaturationDetector.PluginRef)
 	}
 
+	if limit := rawConfig.FlowControl.RunAheadLimit; limit != nil {
+		if flowControlConfig == nil {
+			return nil, errors.New("flowControl.runAheadLimit requires the flowControl feature gate")
+		}
+		if *limit < 0 || *limit > math.MaxInt32 {
+			return nil, fmt.Errorf("flowControl.runAheadLimit must be between 0 and %d, got %d", math.MaxInt32, *limit)
+		}
+		if _, ok := saturationDetector.(fwkfc.StageHoldTracker); !ok {
+			return nil, fmt.Errorf("flowControl.runAheadLimit requires decode stage holds (concurrency-detector in requests or hybrid mode), got %s", saturationDetector.TypedName())
+		}
+		flowControlConfig.RunAheadLimit = limit
+	}
 	sanitizationPolicy := reqcommon.BodyFieldsSanitizationPolicy(rawConfig.RequestHandler.BodyFieldsSanitizationPolicy)
 	if err := sanitizationPolicy.Validate(); err != nil {
 		return nil, fmt.Errorf("requestHandler.bodyFieldsSanitizationPolicy: %w", err)
