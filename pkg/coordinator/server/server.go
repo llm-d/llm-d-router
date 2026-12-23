@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
 )
 
 var serverLog = ctrl.Log.WithName("server")
@@ -224,8 +225,24 @@ func WithReadinessCheck(check func() error) Option {
 	}
 }
 
+// WithFrontendTransport sets the RoundTripper for loopback requests to
+// server.loopback.frontend_addr. Callers must pass it when server.loopback
+// uses an in-process gateway client, because an in-process gateway rewrites
+// the destination to a worker pod. Server passes rt directly to the frontend
+// proxy, so the caller owns pooling, timeouts, and trace propagation. The
+// frontend check of /readyz does not use rt.
+func WithFrontendTransport(rt http.RoundTripper) Option {
+	return func(s *Server) {
+		s.frontendTransport = rt
+	}
+}
+
 type Server struct {
-	frontendProxy                *httputil.ReverseProxy
+	frontendProxy *httputil.ReverseProxy
+	// frontendTransport holds the RoundTripper from WithFrontendTransport.
+	// When nil, New reuses gwClient.Transport() unless the gateway is in-process.
+	frontendTransport            http.RoundTripper
+	loopback                     config.FrontendLoopbackConfig
 	httpServer                   *http.Server
 	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
@@ -304,16 +321,29 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	if err := cfg.ValidateLoopback(s.workerProtocol); err != nil {
 		return nil, err
 	}
-	if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
-		protocols := new(http.Protocols)
-		protocols.SetUnencryptedHTTP2(true)
-		s.callbackServer = &http.Server{
-			Addr:        cfg.Loopback.CallbackAddr,
-			Handler:     s.vllmGenerationHandler(),
-			ReadTimeout: cfg.ReadTimeout,
-			Protocols:   protocols,
+	if cfg.Loopback.Engine != "" {
+		if len(p.Steps()) == 0 {
+			return nil, errors.New("server: server.loopback requires at least one pipeline step")
 		}
-		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.Transport())
+		s.loopback = cfg.Loopback
+		s.callbackServer = &http.Server{Addr: cfg.Loopback.CallbackAddr, ReadTimeout: cfg.ReadTimeout}
+		if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
+			protocols := new(http.Protocols)
+			protocols.SetUnencryptedHTTP2(true)
+			s.callbackServer.Protocols = protocols
+			s.callbackServer.Handler = s.vllmGenerationHandler()
+		} else {
+			s.callbackServer.Handler = s.sglangCallbackHandler(gwClient)
+		}
+		frontendTransport := s.frontendTransport
+		if frontendTransport == nil {
+			if gwClient.IsInProcess() {
+				return nil, errors.New("server: server.loopback with an in-process gateway requires WithFrontendTransport")
+			}
+			frontendTransport = gwClient.Transport()
+		}
+		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, frontendTransport)
+		s.readinessChecks = append(s.readinessChecks, newFrontendReadiness(cfg.Loopback, frontendReadinessTimeout).Ready)
 	}
 
 	r := chi.NewRouter()
@@ -328,15 +358,16 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	// After logRequestResponse, so the log keeps the path the client sent.
 	r.Use(canonicalizeInferencePath(r))
 
-	// With no steps and no loopback frontend, every non-probe request reaches
-	// the passthrough.
-	if len(p.Steps()) > 0 || s.frontendProxy != nil {
+	// With no steps, every non-probe request reaches the passthrough.
+	if len(p.Steps()) > 0 {
 		r.Post(reqcommon.PathChatCompletions, s.handleInference)
 		r.Post(reqcommon.PathCompletions, s.handleInference)
 		r.Post(reqcommon.PathResponses, s.handleInference)
 		r.Post(reqcommon.PathMessages, s.handleInference)
 		r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-		// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+		if builder.SupportsSGLangHTTPGenerate(p.Steps(), s.workerProtocol) || cfg.Loopback.Engine == config.LoopbackEngineSGLang {
+			r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+		}
 		for _, gr := range grpcRoutes {
 			scan := gr.scan
 			r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
@@ -388,6 +419,12 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	if s.callbackServer == nil {
 		return s.servePublic(ctx, l)
+	}
+	// Serve may receive a listener bound to a different port than listen_addr.
+	bound := config.ServerConfig{ListenAddr: l.Addr().String(), Loopback: s.loopback}
+	if err := bound.ValidateLoopback(s.workerProtocol); err != nil {
+		_ = l.Close()
+		return err
 	}
 	callback, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
 	if err != nil {

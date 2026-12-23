@@ -57,15 +57,15 @@ func registerForTest(t *testing.T, engineType string, factory Factory) {
 
 func TestNewAdapter_BuiltInEngines(t *testing.T) {
 	for engineType, want := range map[string]kvevents.EngineAdapter{
-		"":               &VLLMAdapter{},
-		EngineTypeVLLM:   &VLLMAdapter{},
-		EngineTypeSGLang: &SGLangAdapter{},
+		"":                        &VLLMAdapter{},
+		kvevents.EngineTypeVLLM:   &VLLMAdapter{},
+		kvevents.EngineTypeSGLang: &SGLangAdapter{},
 	} {
 		got, err := NewAdapter(engineType)
 		require.NoError(t, err, "engine type %q", engineType)
 		assert.IsType(t, want, got, "engine type %q", engineType)
 	}
-	assert.Equal(t, []string{EngineTypeSGLang, EngineTypeVLLM}, engineTypes())
+	assert.Equal(t, []string{kvevents.EngineTypeSGLang, kvevents.EngineTypeVLLM}, engineTypes())
 }
 
 func TestNewAdapter_RegisteredEngine(t *testing.T) {
@@ -97,7 +97,7 @@ func TestNewAdapter_UnsupportedEngine(t *testing.T) {
 }
 
 func TestRegister_ReplacesEarlierRegistration(t *testing.T) {
-	registerForTest(t, EngineTypeVLLM, func() kvevents.EngineAdapter { return &fakeAdapter{} })
+	registerForTest(t, kvevents.EngineTypeVLLM, func() kvevents.EngineAdapter { return &fakeAdapter{} })
 
 	got, err := NewAdapter("")
 	require.NoError(t, err)

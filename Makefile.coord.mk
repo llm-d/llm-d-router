@@ -11,11 +11,13 @@ IMAGE_REGISTRY ?= ghcr.io/llm-d
 COORDINATOR_TAG      ?= dev
 VLLM_SIMULATOR_TAG   ?= v1.1.0
 EPP_TAG              ?= dev
+ROUTER_TAG           ?= dev
 
 # Full image references (derived; override only if you need a non-standard repo)
 COORDINATOR_IMAGE    ?= $(IMAGE_REGISTRY)/llm-d-coordinator:$(COORDINATOR_TAG)
 VLLM_IMAGE           ?= $(IMAGE_REGISTRY)/llm-d-inference-sim:$(VLLM_SIMULATOR_TAG)
 EPP_IMAGE            ?= $(IMAGE_REGISTRY)/llm-d-router-endpoint-picker:$(EPP_TAG)
+ROUTER_IMAGE         ?= $(IMAGE_REGISTRY)/llm-d-router:$(ROUTER_TAG)
 
 # vllm-render defaults to the same simulator image as the other vLLM roles,
 # matching the router e2e suite (Makefile, test-e2e-run).
@@ -25,10 +27,11 @@ VLLM_RENDER_PORT     ?= 8082
 # Internal variable mappings for the generic image-build-% target.
 coordinator_IMAGE = $(COORDINATOR_IMAGE)
 epp_IMAGE         = $(EPP_IMAGE)
+router_IMAGE      = $(ROUTER_IMAGE)
 
 # Export all dev-env image references so the e2e suite sees them.
-export IMAGE_REGISTRY COORDINATOR_TAG VLLM_SIMULATOR_TAG EPP_TAG
-export COORDINATOR_IMAGE VLLM_IMAGE EPP_IMAGE VLLM_RENDER_IMAGE VLLM_RENDER_PORT
+export IMAGE_REGISTRY COORDINATOR_TAG VLLM_SIMULATOR_TAG EPP_TAG ROUTER_TAG
+export COORDINATOR_IMAGE VLLM_IMAGE EPP_IMAGE ROUTER_IMAGE VLLM_RENDER_IMAGE VLLM_RENDER_PORT
 
 # A locally edited Dockerfile.builder hashes to a tag that
 # was never published, so image-build-builder misses the pull and falls back
@@ -58,7 +61,7 @@ LINT_NEW_ONLY ?= false
 # Optional: override the runtime base image used in container builds.
 BASE_IMAGE ?=
 
-TEST_PACKAGES = $$(go list ./pkg/coordinator/... ./cmd/coordinator/... | tr "\n" " ")
+TEST_PACKAGES = $$(go list ./pkg/coordinator/... ./cmd/coordinator/... ./cmd/router/... | tr "\n" " ")
 
 # Common flags for running the builder container: mounts source, Go caches, and runs as current user.
 # Podman rootless requires --userns=keep-id to correctly map host UID; docker uses -u directly.
@@ -125,7 +128,7 @@ E2E_NUM_PROCS ?= 5
 # Env vars forwarded into the e2e test container. E2E_NUM_PROCS reaches both
 # `ginkgo --procs` (via the runner script) and the suite's numProcesses; the
 # suite fails fast if the two disagree.
-E2E_ENV_VARS = COORDINATOR_IMAGE VLLM_IMAGE EPP_IMAGE VLLM_RENDER_IMAGE VLLM_RENDER_PORT \
+E2E_ENV_VARS = COORDINATOR_IMAGE VLLM_IMAGE EPP_IMAGE ROUTER_IMAGE VLLM_RENDER_IMAGE VLLM_RENDER_PORT \
                E2E_GATEWAY_PORT E2E_KEEP_CLUSTER_ON_FAILURE E2E_NUM_PROCS EXISTS_TIMEOUT \
                E2E_PRINT_LOGS K8S_CONTEXT READY_TIMEOUT MODEL_NAME E2E_EPP_TOPOLOGY E2E_GATEWAY
 BUILDER_E2E_ENV_FLAGS = $(foreach v,$(E2E_ENV_VARS),$(if $($(v)),-e '$(v)=$($(v))'))
@@ -205,7 +208,7 @@ test-unit: image-build-builder
 	$(BUILDER_RUN) 'go test -v -race $(TEST_PACKAGES)'
 
 .PHONY: test-e2e-coordinator-run
-test-e2e-coordinator-run: image-pull ## Run coordinator e2e tests against pre-loaded builder/coordinator/epp images (CI entry point; use test-e2e-coordinator locally)
+test-e2e-coordinator-run: image-pull ## Run coordinator e2e tests against pre-loaded builder/coordinator/epp images, or builder/router images with E2E_GATEWAY=router (CI entry point; use test-e2e-coordinator locally)
 	@printf "\033[33;1m==== Running Coordinator End to End Tests ====\033[0m\n"
 	$(CONTAINER_RUNTIME) run $(BUILDER_RUN_FLAGS) $(BUILDER_E2E_FLAGS) \
 		$(BUILDER_IMAGE) test/coordinator/scripts/run_e2e_coordinator.sh
@@ -221,6 +224,10 @@ test-e2e-coordinator: image-build-builder image-build-coordinator image-build-ep
 .PHONY: test-e2e-coordinator-3epp
 test-e2e-coordinator-3epp: image-build-builder image-build-coordinator image-build-epp ## Build images and run coordinator e2e tests in the 3-EPP (per-role EPP + InferencePool) topology
 	$(MAKE) -f Makefile.coord.mk test-e2e-coordinator-run E2E_EPP_TOPOLOGY=3epp
+
+.PHONY: test-e2e-coordinator-router
+test-e2e-coordinator-router: image-build-builder image-build-router ## Build images and run coordinator e2e tests against one cmd/router pod (E2E_GATEWAY=router)
+	$(MAKE) -f Makefile.coord.mk test-e2e-coordinator-run E2E_GATEWAY=router
 
 .PHONY: build
 build: image-build-builder ## Build the coordinator binary

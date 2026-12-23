@@ -42,6 +42,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
@@ -606,8 +607,10 @@ func peekAttribute(attrs datalayer.AttributeMap, key fwkplugin.DataKey) (datalay
 
 func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	var inputTokens int64
+	var skipsCache bool
 	if request != nil {
 		inputTokens = p.tokenEstimator.EstimateInput(request)
+		skipsCache = requestSkipsPrefixCache(request)
 	}
 
 	for _, e := range endpoints {
@@ -615,7 +618,7 @@ func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.Infe
 			continue
 		}
 		if request != nil {
-			tokens := p.estimateRequestTokens(e, request, inputTokens)
+			tokens := p.estimateRequestTokens(e, request, inputTokens, skipsCache)
 			p.uncachedRequestTokensSlot.Put(e, &attrconcurrency.UncachedRequestTokens{
 				Tokens: tokens,
 			})
@@ -645,6 +648,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 	}
 
 	inputTokens := p.tokenEstimator.EstimateInput(request)
+	skipsCache := requestSkipsPrefixCache(request)
 	// Bound the fairness_id label so a large number of distinct client IDs cannot grow this
 	// plugin's series set. The bounded value is stored on the entry, so the eviction-time
 	// decrement uses the same label as the increment here.
@@ -701,7 +705,8 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		// Prefer the prefix producer's view (real tokens) when available so the
 		// match-length and the input length are in the same units; fall back to
 		// the (estimated) input tokens otherwise.
-		tokens := p.estimateRequestTokens(endpoint, request, inputTokens)
+		// Only the primary profile's endpoint receives the client's request.
+		tokens := p.estimateRequestTokens(endpoint, request, inputTokens, skipsCache && profileName == result.PrimaryProfileName)
 
 		tokenCounter := p.tokenTracker.add(eid, tokens)
 		pendingCounter := p.pendingTracker.inc(eid)
@@ -768,8 +773,18 @@ func (p *InFlightLoadProducer) scaledUncachedInputTokens(endpoint fwksched.Endpo
 	return scalePromptTokens(uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK), requestPromptTokenScale(request))
 }
 
-func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64) int64 {
-	adjustedInput := p.scaledUncachedInputTokens(endpoint, request, inputTokens)
+// estimateRequestTokens returns the tokens the request adds to endpoint.
+// Encode and prefill-only workers keep the prefix cache discount even when
+// the client's request skips cache reads.
+func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache bool) int64 {
+	prefillOnly := endpointHasPrefillOnlyRole(endpoint)
+	recomputesPrompt := skipsCache && !prefillOnly && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
+	var adjustedInput int64
+	if recomputesPrompt {
+		adjustedInput = scalePromptTokens(nonNeg(inputTokens), requestPromptTokenScale(request))
+	} else {
+		adjustedInput = p.scaledUncachedInputTokens(endpoint, request, inputTokens)
+	}
 
 	// Embeddings bypass separate prefill, so even a decode pod processes the input.
 	if request != nil && request.Body != nil && request.Body.Embeddings != nil {
@@ -779,10 +794,11 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 	// In P/D disaggregation the load is role-specific:
 	//   prefill-only endpoint -> input tokens (it processes the prompt, not the output)
 	//   decode-only endpoint  -> estimated output tokens (it generates the output; the
-	//                            input was already handled by the prefill worker)
+	//                            input was already handled by the prefill worker, unless
+	//                            the endpoint recomputes the prompt)
 	//   monolithic / combined -> input + estimated output (existing behavior, no P/D split)
 	// The split is derived from the pod-role label and only activates with known roles.
-	if endpointHasPrefillOnlyRole(endpoint) {
+	if prefillOnly {
 		return adjustedInput
 	}
 
@@ -790,15 +806,47 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 		// Estimated output comes from the output-length bucket the outlen-bucket
 		// plugin published; an absent bucket is estimated as UNKNOWN (see PreRequest,
 		// which warns once when that happens with this option enabled).
-		if endpointHasDecodeOnlyRole(endpoint) {
-			// Decode-only endpoint: the input tokens were already accounted for by
-			// the prefill worker, so charge only the estimated output it will generate.
-			return p.tokenEstimator.EstimateOutputFromRequest(request)
+		output := p.tokenEstimator.EstimateOutputFromRequest(request)
+		if endpointHasDecodeOnlyRole(endpoint) && !recomputesPrompt {
+			return output
 		}
-		// Monolithic or combined-role: include both input and estimated output.
-		return adjustedInput + p.tokenEstimator.EstimateOutputFromRequest(request)
+		return adjustedInput + output
 	}
 	return adjustedInput
+}
+
+func requestSkipsPrefixCache(request *fwksched.InferenceRequest) bool {
+	if request == nil || request.Body == nil {
+		return false
+	}
+	payload, ok := request.Body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return false
+	}
+	switch {
+	case request.Body.ChatCompletions != nil:
+		return reqcommon.SkipsPrefixCache(payload, reqcommon.APITypeChatCompletions)
+	case request.Body.Completions != nil:
+		return reqcommon.SkipsPrefixCache(payload, reqcommon.APITypeCompletions)
+	case request.Body.Generate != nil:
+		// SGLang's /generate shares the Generate body.
+		apiType, ok := reqcommon.MatchAPIType(fwkrequest.GetRequestPath(request.Headers))
+		return ok && apiType == reqcommon.APITypeVLLMGenerate &&
+			reqcommon.SkipsPrefixCache(payload, reqcommon.APITypeVLLMGenerate)
+	default:
+		return false
+	}
+}
+
+// endpointRunsVLLM reports whether endpoint runs vLLM. An endpoint without an
+// engine type label counts as vLLM, as in the metrics extractor's default
+// configuration.
+func endpointRunsVLLM(endpoint fwksched.Endpoint) bool {
+	if endpoint == nil || endpoint.GetMetadata() == nil {
+		return true
+	}
+	engine := endpoint.GetMetadata().Labels[fwkplugins.EngineTypeLabelKey]
+	return engine == "" || strings.EqualFold(engine, "vllm")
 }
 
 // endpointHasPrefillOnlyRole reports whether the endpoint is labeled as a
@@ -810,6 +858,15 @@ func endpointHasPrefillOnlyRole(endpoint fwksched.Endpoint) bool {
 	}
 	role := endpoint.GetMetadata().Labels[bylabel.RoleLabel]
 	return role == bylabel.RolePrefill || role == bylabel.RoleEncodePrefill
+}
+
+// endpointHasEncodeOnlyRole reports whether the endpoint is labeled as an
+// encode-only worker.
+func endpointHasEncodeOnlyRole(endpoint fwksched.Endpoint) bool {
+	if endpoint == nil || endpoint.GetMetadata() == nil {
+		return false
+	}
+	return endpoint.GetMetadata().Labels[bylabel.RoleLabel] == bylabel.RoleEncode
 }
 
 // endpointHasDecodeOnlyRole reports whether the endpoint is labeled as a

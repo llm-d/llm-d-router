@@ -64,13 +64,14 @@ func (p *p2pPeer) String() string {
 // nil when the dispatcher left the body unread. raw is body in its JSON wire
 // form, for callers that need bytes rather than the parsed map.
 type p2pRouting struct {
-	prefill   *p2pPeer
-	source    *kvSource
-	body      map[string]any
-	raw       []byte
-	grpcReq   *vllmwire.Request
-	ecParams  map[string]any
-	encodeRan bool
+	prefill        *p2pPeer
+	source         *kvSource
+	body           map[string]any
+	raw            []byte
+	grpcReq        *vllmwire.Request
+	ecParams       map[string]any
+	encodeRan      bool
+	preparedPrompt *vllmwire.PreparedPrompt
 }
 
 // kvSource is a validated kv_transfer_params.remote_kv_source block: the peer

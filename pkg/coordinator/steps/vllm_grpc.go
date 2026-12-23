@@ -33,7 +33,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
-	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -387,36 +386,6 @@ func nixlCoversPrompt(params map[string]any, prompt *vllmwire.PreparedPrompt) bo
 	return true
 }
 
-// lastTokenNeedsMedia reports whether the last prompt token, which decode
-// recomputes after a full KV hit, is an embedding position of a prepared
-// media item. A missing or short is_embed mask marks the uncovered positions
-// as embeddings.
-func lastTokenNeedsMedia(prompt *vllmwire.PreparedPrompt) bool {
-	n := protoscan.CountVarints(prompt.TokenIDsPacked)
-	if n <= 0 {
-		return true
-	}
-	last := uint64(n) - 1
-	items, err := prompt.MediaItems()
-	if err != nil {
-		return true
-	}
-	for _, item := range items {
-		if item.Offset > last || last-item.Offset >= item.Length {
-			continue
-		}
-		var msg vllmpb.MediaItem
-		if err := proto.Unmarshal(item.Body, &msg); err != nil {
-			return true
-		}
-		mask := msg.GetFeatures().GetIsEmbed()
-		if i := last - item.Offset; i >= uint64(len(mask)) || mask[i] {
-			return true
-		}
-	}
-	return false
-}
-
 // ecConsumerLegOptions returns the prompt, media, and ec_transfer_params for the
 // leg that loads the encoder cache. An ec-nixl leg falls back to the client
 // prompt and media when the descriptors do not cover the prepared prompt. It
@@ -519,7 +488,7 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 		case s.kv.Name() != kv.NIXL, vllmReq.PreparedPrompt == nil:
 		case !kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams):
 			logger.V(logutil.DEFAULT).Info("KV-NIXL prefill returned no remote blocks, falling back to full media")
-		case lastTokenNeedsMedia(vllmReq.PreparedPrompt):
+		case vllmReq.PreparedPrompt.LastTokenNeedsMedia():
 			logger.V(logutil.DEFAULT).Info("last prompt token needs media, falling back to full media")
 		default:
 			opts.PreparedPrompt = vllmReq.PreparedPrompt

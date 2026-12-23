@@ -2050,6 +2050,95 @@ func TestHandleNIXLV2SerialPrefillTimeout(t *testing.T) {
 	}
 }
 
+// A decoder that accepts a streaming request and never sends its response
+// headers must not hold the request: the sidecar answers 504 marked as a decode
+// failure.
+func TestHandleNIXLV2SerialDecodeHeaderTimeout(t *testing.T) {
+	const timeout = 10 * time.Millisecond
+	prefill := httptest.NewServer(statusHandler(http.StatusOK, `{"kv_transfer_params":{}}`))
+	defer prefill.Close()
+	prefillURL, err := url.Parse(prefill.URL)
+	require.NoError(t, err)
+	// The decoder holds its headers until the sidecar cancels the request.
+	decoder := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	defer decoder.Close()
+	decoderURL, err := url.Parse(decoder.URL)
+	require.NoError(t, err)
+
+	s := NewProxy(Config{Port: "0", DecoderURL: decoderURL, DecodeHeaderTimeout: timeout})
+	s.logger = log.Log
+	s.decoderProxy = s.createDecoderProxyHandler(decoderURL, false)
+
+	before := snapshotStageMetrics(t)
+	body := textChatBody()
+	body["stream"] = true
+	req := chatRequest(t, body)
+	// The deadline ends the request only if the header timeout never fires.
+	reqCtx, cancel := context.WithTimeout(context.WithValue(req.Context(), http.ServerContextKey, &http.Server{}), 10*time.Second)
+	defer cancel()
+	ctx, summary := withRequestSummary(reqCtx)
+	req = req.WithContext(ctx)
+	rw := httptest.NewRecorder()
+	s.handleNIXLV2(stampFailedStage(rw, summary), req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+	assert.Equal(t, http.StatusGatewayTimeout, rw.Code, rw.Body.String())
+	assert.Equal(t, routing.StageDecode, rw.Header().Get(routing.FailedStageHeader))
+	assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, snapshotStageMetrics(t).delta(before))
+	assert.Contains(t, rw.Body.String(), "decode response headers timed out after 10ms")
+}
+
+// Only a streaming decode waits for its response headers under the timeout. The
+// non-streaming row runs with a 1ns timeout, so it would answer 504 if the
+// timer were armed for it.
+func TestHandleNIXLV2SerialDecodeHeaderTimeoutNotApplied(t *testing.T) {
+	tests := []struct {
+		name    string
+		stream  bool
+		timeout time.Duration
+	}{
+		{name: "streaming_headers_in_time", stream: true, timeout: time.Minute},
+		{name: "non_streaming", timeout: time.Nanosecond},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prefill := httptest.NewServer(statusHandler(http.StatusOK, `{"kv_transfer_params":{}}`))
+			defer prefill.Close()
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+			decoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			}))
+			defer decoder.Close()
+			decoderURL, err := url.Parse(decoder.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: decoderURL, DecodeHeaderTimeout: tt.timeout})
+			s.logger = log.Log
+			s.decoderProxy = s.createDecoderProxyHandler(decoderURL, false)
+
+			before := snapshotStageMetrics(t)
+			body := textChatBody()
+			body["stream"] = tt.stream
+			req := chatRequest(t, body)
+			ctx, summary := withRequestSummary(context.WithValue(req.Context(), http.ServerContextKey, &http.Server{}))
+			req = req.WithContext(ctx)
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(stampFailedStage(rw, summary), req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+			assert.Equal(t, http.StatusOK, rw.Code, rw.Body.String())
+			assert.Equal(t, routing.StageNonePrefilled, rw.Header().Get(routing.FailedStageHeader))
+			assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1}, snapshotStageMetrics(t).delta(before))
+			assert.Contains(t, rw.Body.String(), "data: [DONE]")
+		})
+	}
+}
+
 // A client that disconnects while the prefill body is copied makes the reverse
 // proxy abort the same way a dropped prefill connection does.
 func TestHandleNIXLV2SerialClientCancelDuringPrefillBody(t *testing.T) {
@@ -3201,6 +3290,10 @@ func TestHandleNIXLV2ParallelToolCallingMetrics(t *testing.T) {
 			prefillStarted := make(chan struct{})
 			prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, err := io.ReadAll(r.Body)
+				if tt.missingReplica && err != nil {
+					// The failed decode cancels prefill, which can cut its request body short.
+					return
+				}
 				assert.NoError(t, err)
 				prefillBodies <- raw
 				close(prefillStarted)

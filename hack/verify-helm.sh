@@ -89,6 +89,12 @@ test_cases_llm_d_router_gateway["basic"]="--set router.modelServers.matchLabels.
 test_cases_llm_d_router_gateway["active-active-redis"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
 test_cases_llm_d_router_gateway["active-active-redis-hpa"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
 test_cases_llm_d_router_gateway["basic-kubernetes-1.30"]="--kube-version 1.30.0 --set router.modelServers.matchLabels.app=llm-instance-gateway"
+# The values that each coordinator render of the gateway chart needs.
+coordinator_gateway_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true --set router.callerAuth.secretName=caller-auth --set router.coordinator.config.gateway.address=http://my-gateway --set router.inferencePool.failureMode=FailClose --set httpRoute.create=true"
+test_cases_llm_d_router_gateway["coordinator"]="${coordinator_gateway_flags} --set httpRoute.headerMatches.x-my-route=blue"
+test_cases_llm_d_router_gateway["coordinator-gke"]="${coordinator_gateway_flags} --set provider.name=gke"
+coordinator_frontend_flags="--kube-version 1.29.0 --set router.coordinator.frontend.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
+test_cases_llm_d_router_gateway["coordinator-loopback"]="${coordinator_gateway_flags} ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
 test_cases_llm_d_router_gateway["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-override-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=GRPC --set router.modelServers.grpcServiceName=vllm.grpc.engine.VllmEngine --set router.epp.parsers[0]=vllmgrpc-parser --set router.modelServers.matchLabels.app=llm-instance-gateway"
@@ -114,6 +120,29 @@ if [ $? -ne 0 ]; then
   echo "Helm dependency ${DEP_CMD} failed."
   exit 1
 fi
+
+# Checks the restart policy, ports and probes of the frontend sidecar, and server.loopback in the coordinator config.
+verify_coordinator_frontend() {
+  local epp_yaml="$1" key="$2" frontend_summary loopback_config expected_summary expected_loopback
+  frontend_summary="$("${YQ}" 'select(.kind == "Deployment" and .metadata.name == "release-name-coordinator") | .spec.template.spec' "${epp_yaml}" \
+    | "${YQ}" -o=json -I=0 '.initContainers[0] | [.restartPolicy, .ports, .startupProbe.exec.command[0], .livenessProbe.exec.command[0]]')"
+  loopback_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-coordinator") | .data["coordinator.yaml"]' "${epp_yaml}" | "${YQ}" -o=json -I=0 '.server.loopback')"
+  case "${key}" in
+    coordinator)
+      expected_summary='[null,null,null,null]'
+      expected_loopback='null' ;;
+    coordinator-loopback)
+      expected_summary='["Always",null,null,null]'
+      expected_loopback='{"callback_addr":"127.0.0.1:8001","engine":"vllm","frontend_addr":"127.0.0.1:8000"}' ;;
+    coordinator-loopback-sglang)
+      expected_summary='["Always",null,"/probe","/probe"]'
+      expected_loopback='{"callback_addr":"127.0.0.1:8101","engine":"sglang","frontend_addr":"127.0.0.1:8100"}' ;;
+  esac
+  if [ "${frontend_summary}" != "${expected_summary}" ] || [ "${loopback_config}" != "${expected_loopback}" ]; then
+    echo "Validation failed: expected frontend sidecar ${expected_summary} with server.loopback ${expected_loopback}, got ${frontend_summary} with ${loopback_config} for test: ${key}"
+    exit 1
+  fi
+}
 
 # Running tests cases
 echo "Running helm template command for llm-d-router-gateway chart..."
@@ -158,6 +187,45 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
       echo "Validation failed: default vLLM gRPC HealthCheckPolicy did not omit grpcServiceName for test: ${key}"
       exit 1
     fi
+  fi
+
+  if [ "${key}" == "coordinator" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    # The Service has a cluster IP, because it is a route backend, and the coordinator serves plaintext HTTP/2 to the Gateway, which gRPC calls need.
+    if [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-coordinator") | (.spec | has("clusterIP") | tostring) + " " + .spec.ports[0].name + " " + .spec.ports[0].appProtocol' "${epp_yaml}")" != "false http kubernetes.io/h2c" ] \
+      || ! grep -q "address: http://my-gateway$" "${epp_yaml}" || ! grep -q "secure_serving: false" "${epp_yaml}" \
+      || ! grep -q "auth_secret_file: /etc/llm-d/caller-auth/secret" "${epp_yaml}"; then
+      echo "Validation failed: the coordinator Service or config does not fit a Gateway for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator" ] || [ "${key}" == "coordinator-loopback" ]; then
+    verify_coordinator_frontend "${output_dir}/llm-d-router-gateway/templates/epp.yaml" "${key}"
+  fi
+
+  if [ "${key}" == "coordinator" ] || [ "${key}" == "coordinator-gke" ]; then
+    route_yaml="${output_dir}/llm-d-router-gateway/templates/httproute.yaml"
+    # The client route goes to the coordinator, and each call of the coordinator goes to the pool. Each match keeps the header matches of the user, if any.
+    user_header=""
+    if [ "${key}" == "coordinator" ]; then
+      user_header="x-my-route=blue"
+    fi
+    route_backends=$("${YQ}" -N 'select(.kind == "HTTPRoute") | .metadata.name + " " + .spec.rules[0].backendRefs[0].kind + "/" + .spec.rules[0].backendRefs[0].name + ":" + (.spec.rules[0].backendRefs[0].port // "" | tostring) + " " + ([.spec.rules[0].matches[] | (.headers // []) | map(.name + "=" + .value) | join("&")] | unique | join(","))' "${route_yaml}" | LC_ALL=C sort)
+    if [ "${route_backends}" != "release-name Service/release-name-coordinator:8081 ${user_header}
+release-name-decode InferencePool/release-name: x-llm-d-epp-profile=decode${user_header:+&${user_header}}
+release-name-encode InferencePool/release-name: x-llm-d-epp-profile=encode${user_header:+&${user_header}}
+release-name-prefill InferencePool/release-name: x-llm-d-epp-profile=prefill${user_header:+&${user_header}}" ] \
+      || [ "$("${YQ}" -N 'select(.kind == "HTTPRoute") | .spec.rules[0].matches | map(.path.type + .path.value) | join(",")' "${route_yaml}" | sort -u | wc -l)" != "1" ]; then
+      echo "Validation failed: the HTTPRoutes of the coordinator are wrong for test: ${key}:"
+      echo "${route_backends}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-gke" ] && grep -q "timeouts:" "${output_dir}/llm-d-router-gateway/templates/httproute.yaml"; then
+    echo "Validation failed: a GKE HTTPRoute has timeouts for test: ${key}"
+    exit 1
   fi
 
   if [ "${key}" == "vllm-grpc-override-gke" ]; then
@@ -406,6 +474,7 @@ test_cases_llm_d_router_standalone["proxy-service-rollout"]="--set router.modelS
 test_cases_llm_d_router_standalone["pod-placement"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.priorityClassName=router-critical --set router.proxy.priorityClassName=router-critical --set router.epp.podLabels.team=router --set router.proxy.podLabels.team=router --set-json router.epp.topologySpreadConstraints=[{\"maxSkew\":1,\"topologyKey\":\"topology.kubernetes.io/zone\",\"whenUnsatisfiable\":\"ScheduleAnyway\",\"labelSelector\":{\"matchLabels\":{\"llm-d-router-standalone\":\"release-name-epp\"}}}] --set-json router.proxy.topologySpreadConstraints=[{\"maxSkew\":1,\"topologyKey\":\"topology.kubernetes.io/zone\",\"whenUnsatisfiable\":\"ScheduleAnyway\",\"labelSelector\":{\"matchLabels\":{\"llm-d-router-proxy\":\"release-name-proxy\"}}}]"
 test_cases_llm_d_router_standalone["pod-placement-statefulset"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.podLabels.team=router"
 test_cases_llm_d_router_standalone["proxy-service-kubernetes-1.30"]="--kube-version 1.30.0 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service"
+test_cases_llm_d_router_standalone["proxy-service-graceful-drain"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.gracefulDrain.enabled=true --set router.proxy.image=docker.io/envoyproxy/envoy:v1.40.2 --set router.proxy.terminationGracePeriodSeconds=15"
 test_cases_llm_d_router_standalone["lifecycle-override"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.lifecycle.preStop.exec.command[0]=/epp-drain --set router.proxy.lifecycle.preStop.exec.command[0]=/proxy-drain"
 test_cases_llm_d_router_standalone["lifecycle-override-service"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.lifecycle.preStop.exec.command[0]=/proxy-drain"
 test_cases_llm_d_router_standalone["proxy-autoscaling"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.autoscaling.enabled=true --set router.proxy.autoscaling.minReplicas=2 --set router.proxy.autoscaling.maxReplicas=6 --set router.proxy.autoscaling.targetCPUUtilizationPercentage=70"
@@ -415,6 +484,16 @@ test_cases_llm_d_router_standalone["vllm-grpc"]="--set router.modelServers.type=
 test_cases_llm_d_router_standalone["sglang-grpc"]="--set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["sglang-http"]="--set router.modelServers.type=sglang --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
+# The values that each coordinator render needs: a fail-closed service-mode Envoy proxy and the Alpha header-profile-handler.
+coordinator_base_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true"
+test_cases_llm_d_router_standalone["coordinator"]="${coordinator_base_flags} --set router.epp.haMode=all-active --set router.epp.replicas=2 --set router.callerAuth.secretName=caller-auth --set router.coordinator.podDisruptionBudget.enabled=true --set router.coordinator.podDisruptionBudget.maxUnavailable=1"
+test_cases_llm_d_router_standalone["coordinator-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.coordinator.config.pipeline.kv_connector=kv-sglang"
+test_cases_llm_d_router_standalone["coordinator-trust-caller"]="${coordinator_base_flags} --set router.epp.bodyFieldsSanitizationPolicy=trustCaller --set router.coordinator.secureServing=false --set router.coordinator.metricsPort=0 --set router.coordinator.config.gateway.address=http://my-gateway:9000 --set router.proxy.extraRoutes[0].match.prefix=/extra --set router.proxy.extraRoutes[0].direct_response.status=200 --set router.proxy.extraRoutes[0].typed_per_filter_config.envoy\.filters\.http\.ext_proc.disabled=true"
+test_cases_llm_d_router_standalone["coordinator-per-role"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.coordinator.roles.encode.enabled=true"
+test_cases_llm_d_router_standalone["coordinator-per-role-pool"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.inferencePool.create=true --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
+test_cases_llm_d_router_standalone["coordinator-render-service"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.renderService.enabled=true --set router.coordinator.config.pipeline.steps[0].type=render --set router.coordinator.config.pipeline.steps[1].type=prefill --set router.coordinator.config.pipeline.steps[2].type=decode"
+test_cases_llm_d_router_standalone["coordinator-loopback"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
+test_cases_llm_d_router_standalone["coordinator-loopback-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.frontend.engine=sglang --set router.coordinator.config.pipeline.kv_connector=kv-sglang --set router.coordinator.frontend.port=8100 --set router.coordinator.frontend.callbackPort=8101 --set router.coordinator.frontend.startupProbe.exec.command[0]=/probe --set router.coordinator.frontend.livenessProbe.exec.command[0]=/probe"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -449,6 +528,156 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   if [ "${key}" == "basic" ]; then
     verify_caller_auth "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "" "${key}"
   fi
+
+  if [ "${key}" == "coordinator" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    for resource in Deployment/release-name-coordinator Service/release-name-coordinator \
+                    ConfigMap/release-name-coordinator PodDisruptionBudget/release-name-coordinator; do
+      if ! awk -v kind="${resource%%/*}" -v name="${resource#*/}" '
+        /^---/ { if (k && n) found = 1; k = 0; n = 0; next }
+        $0 == "kind: " kind { k = 1 }
+        $0 == "  name: " name { n = 1 }
+        END { if (k && n) found = 1; exit !found }' "${epp_yaml}"; then
+        echo "Validation failed: ${resource} not found in rendered output for test: ${key}"
+        exit 1
+      fi
+    done
+    envoy_config="$("${YQ}" 'select(.kind == "ConfigMap" and .data["envoy.yaml"]) | .data["envoy.yaml"]' "${epp_yaml}")"
+    # The client listener sends to the coordinator over HTTP/2 with TLS, and the gateway listener takes the coordinator's calls.
+    if ! grep -Eq "address: http://release-name-proxy\.[a-z0-9-]+\.svc\.cluster\.local:8082" "${epp_yaml}" \
+      || [ "$("${YQ}" '.static_resources.listeners | map(.name) | .[-2:] | join(",")' <<<"${envoy_config}")" != "vllm,gateway" ] \
+      || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[-1].route.cluster' <<<"${envoy_config}")" != "coordinator" ] \
+      || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "gateway") | .address.socket_address.port_value' <<<"${envoy_config}")" != "8082" ] \
+      || [ "$("${YQ}" '.static_resources.clusters[] | select(.name == "coordinator") | (.typed_extension_protocol_options[].explicit_http_config | has("http2_protocol_options") | tostring) + " " + (.transport_socket.typed_config.common_tls_context.alpn_protocols | join(","))' <<<"${envoy_config}")" != "true h2" ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-coordinator") | .spec.clusterIP + " " + (.spec.ports | map(.name) | join(","))' "${epp_yaml}")" != "None https,metrics" ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-proxy") | .spec.ports[] | select(.name == "gateway") | .port' "${epp_yaml}")" != "8082" ]; then
+      echo "Validation failed: coordinator proxy listeners, coordinator cluster or gateway address not rendered for test: ${key}"
+      exit 1
+    fi
+    # One EPP with a scheduling profile for each enabled role, selected by the profile header.
+    epp_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${epp_yaml}")"
+    if [ "$("${YQ}" '[.schedulingProfiles[].name] | join(",")' <<<"${epp_config}")" != "prefill,decode" ] \
+      || [ "$("${YQ}" '.schedulingProfiles[] | select(.name == "decode") | [.plugins[].pluginRef] | join(",")' <<<"${epp_config}")" != "decode-filter,queue-scorer" ] \
+      || [ "$("${YQ}" '[.plugins[] | select(.type == "header-profile-handler")] | length' <<<"${epp_config}")" != "1" ] \
+      || [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"prefillProfile":"prefill"}' ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-epp release-name-proxy " ]; then
+      echo "Validation failed: the coordinator release did not render one EPP with a profile for each role for test: ${key}"
+      exit 1
+    fi
+    # The coordinator signs with the caller-auth Secret, and the EPP verifies with it and keeps the default strip policy.
+    if ! grep -q "auth_secret_file: /etc/llm-d/caller-auth/secret" "${epp_yaml}" \
+      || [ "$("${YQ}" '.requestHandler.trustedCallerAuth.secretFile' <<<"${epp_config}")" != "/etc/llm-d/caller-auth/secret" ] \
+      || [ "$("${YQ}" '.requestHandler.bodyFieldsSanitizationPolicy' <<<"${epp_config}")" != "null" ] \
+      || [ "$(grep -c 'secretName: "caller-auth"' "${epp_yaml}")" -ne 2 ] \
+      || [ "$(grep -c "mountPath: /etc/llm-d/caller-auth" "${epp_yaml}")" -ne 2 ]; then
+      echo "Validation failed: router.callerAuth Secret not wired into the coordinator and the EPP for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-per-role" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    # One EPP for each role, no EPP for the release, no sidecar proxy, and no object rendered twice.
+    if [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-decode-epp release-name-encode-epp release-name-prefill-epp release-name-proxy " ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "*-epp") | .spec.template.spec.containers[].name' "${epp_yaml}" | sort -u)" != "epp" ] \
+      || [ -n "$("${YQ}" -N 'select(.kind) | .kind + "/" + .metadata.name' "${epp_yaml}" | sort | uniq -d)" ]; then
+      echo "Validation failed: the perRole topology did not render one EPP for each role, or rendered an object twice, for test: ${key}"
+      exit 1
+    fi
+    envoy_config=$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-envoy") | .data["envoy.yaml"]' "${epp_yaml}")
+    # Envoy uses the first route that matches, so the routes of the roles come before the default route.
+    route_order=$("${YQ}" '.static_resources.listeners[] | select(.name == "gateway") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes | map(.match.headers[0].string_match.exact // "default") | join(",")' <<<"${envoy_config}")
+    if [ "${route_order}" != "encode,prefill,default,default" ]; then
+      echo "Validation failed: the gateway routes are in the order ${route_order} for test: ${key}"
+      exit 1
+    fi
+    for role in encode prefill decode; do
+      # Each EPP selects the pods of its role and has the scheduling profile of its role only.
+      if ! "${YQ}" -N "select(.kind == \"Deployment\" and .metadata.name == \"release-name-${role}-epp\") | .spec.template.spec.containers[0].args | join(\" \")" "${epp_yaml}" | grep -Eq -- "--endpoint-selector[ =]app=llm-instance-gateway,llm-d.ai/role=${role}( |$)" \
+        || [ "$("${YQ}" "select(.kind == \"ConfigMap\" and .metadata.name == \"release-name-${role}-epp\") | .data[\"default-plugins.yaml\"]" "${epp_yaml}" | "${YQ}" '.schedulingProfiles | map(.name) | join(",")')" != "${role}" ]; then
+        echo "Validation failed: the ${role} EPP does not select the pods, or has not only the profile, of its role for test: ${key}"
+        exit 1
+      fi
+      # The proxy sends a call to the cluster of its role. The decode EPP also takes the calls without the header.
+      cluster="ext_proc_${role}"
+      if [ "${role}" == "decode" ]; then
+        cluster=ext_proc
+      elif [ "$("${YQ}" ".static_resources.listeners[] | select(.name == \"gateway\") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[] | select(.match.headers[0].string_match.exact == \"${role}\") | .match.headers[0].name + \" \" + .typed_per_filter_config[\"envoy.filters.http.ext_proc\"].overrides.grpc_service.envoy_grpc.cluster_name" <<<"${envoy_config}")" != "x-llm-d-epp-profile ${cluster}" ]; then
+        echo "Validation failed: the gateway listener does not send the ${role} calls to ${cluster} for test: ${key}"
+        exit 1
+      fi
+      if [ "$("${YQ}" ".static_resources.clusters[] | select(.name == \"${cluster}\") | .load_assignment.cluster_name + \" \" + .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address + \" \" + (.load_assignment.endpoints[0].lb_endpoints[0].endpoint.health_check_config.port_value | tostring)" <<<"${envoy_config}")" != "${cluster} release-name-${role}-epp-discovery.default.svc.cluster.local 9003" ]; then
+        echo "Validation failed: the proxy cluster ${cluster} does not use the ${role} EPP for test: ${key}"
+        exit 1
+      fi
+    done
+  fi
+
+  if [ "${key}" == "coordinator-per-role-pool" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    # Each role has a pool and a Role, and one objective of the release names the pool of each role.
+    if [ "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name + " " + (.spec.selector.matchLabels | to_entries | map(.key + "=" + .value) | sort | join("&")) + " " + .spec.endpointPickerRef.name' "${epp_yaml}" | sort | tr '\n' ',')" != "release-name-decode app=llm-instance-gateway&llm-d.ai/role=decode release-name-decode-epp,release-name-prefill app=llm-instance-gateway&llm-d.ai/role=prefill release-name-prefill-epp," ] \
+      || [ "$("${YQ}" -N 'select(.kind == "InferenceObjective") | .apiVersion + " " + .metadata.labels["app.kubernetes.io/name"] + " " + ((.spec.poolRefs // []) | map(.name) | join(","))' "${epp_yaml}")" != "llm-d.ai/v1 release-name release-name-prefill,release-name-decode" ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Role") | .metadata.name' "${output_dir}/llm-d-router-standalone/templates/rbac.yaml" | sort | tr '\n' ' ')" != "release-name-decode-epp-non-sa release-name-prefill-epp-non-sa " ]; then
+      echo "Validation failed: the perRole topology did not render one pool, one Role and one objective reference for each role for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-sglang" ]; then
+    # The SGLang gRPC prefill step reads the prefill pod and its rank from the prefill response.
+    epp_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${output_dir}/llm-d-router-standalone/templates/epp.yaml")"
+    if [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"prefillProfile":"prefill","reportPrefillRank":true}' ]; then
+      echo "Validation failed: header-profile-handler does not report the prefill pod and rank for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator" ] || [ "${key}" == "coordinator-loopback" ] || [ "${key}" == "coordinator-loopback-sglang" ]; then
+    verify_coordinator_frontend "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "${key}"
+  fi
+
+  if [ "${key}" == "coordinator-trust-caller" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if grep -q "/etc/llm-d/caller-auth" "${epp_yaml}" || grep -q "auth_secret_file" "${epp_yaml}" \
+      || ! grep -q 'bodyFieldsSanitizationPolicy: "trustCaller"' "${epp_yaml}"; then
+      echo "Validation failed: trustCaller without router.callerAuth rendered a caller-auth Secret or no policy for test: ${key}"
+      exit 1
+    fi
+    envoy_config="$("${YQ}" 'select(.kind == "ConfigMap" and .data["envoy.yaml"]) | .data["envoy.yaml"]' "${epp_yaml}")"
+    coordinator_service='select(.kind == "Service" and .metadata.name == "release-name-coordinator")'
+    # A plaintext coordinator: its config, its probes, its port name and the proxy's coordinator cluster.
+    if ! grep -q "secure_serving: false" "${epp_yaml}" || grep -q "scheme: HTTPS" "${epp_yaml}" \
+      || [ "$("${YQ}" '.static_resources.clusters[] | select(.name == "coordinator") | has("transport_socket")' <<<"${envoy_config}")" != "false" ] \
+      || [ "$("${YQ}" -N "${coordinator_service} | .spec.ports | map(.name) | join(\",\")" "${epp_yaml}")" != "http" ]; then
+      echo "Validation failed: router.coordinator.secureServing=false did not render a plaintext coordinator for test: ${key}"
+      exit 1
+    fi
+    # metricsPort 0 serves no metrics: the config keeps the 0, and the container and the Service have only the inference port.
+    if ! grep -q "metrics_port: 0" "${epp_yaml}" \
+      || [ "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "release-name-coordinator") | .spec.template.spec.containers[0].ports | map(.name) | join(",")' "${epp_yaml}")" != "http" ]; then
+      echo "Validation failed: router.coordinator.metricsPort=0 rendered a metrics port for test: ${key}"
+      exit 1
+    fi
+    # An explicit gateway address replaces the default, and an extra route is on the client listener without its ext_proc settings.
+    if ! grep -q "address: http://my-gateway:9000" "${epp_yaml}" \
+      || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[0] | .match.prefix + " " + (has("typed_per_filter_config") | tostring)' <<<"${envoy_config}")" != "/extra false" ] \
+      || [ "$("${YQ}" '[.static_resources.listeners[] | select(.name == "gateway") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[] | select(.match.prefix == "/extra")] | length' <<<"${envoy_config}")" != "0" ]; then
+      echo "Validation failed: the explicit gateway address or the extra route of the client listener is wrong for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-render-service" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    # A Service with a cluster IP over the prefill pods, and the render step uses its address.
+    if [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-render") | (.spec.clusterIP // "normal") + " " + .spec.selector.app + " " + .spec.selector["llm-d.ai/role"] + " " + (.spec.ports[0].port | tostring) + " " + (.spec.ports[0].targetPort | tostring)' "${epp_yaml}")" != "normal llm-instance-gateway prefill 8000 8000" ] \
+      || ! grep -Eq "address: http://release-name-render\.[a-z0-9-]+\.svc\.cluster\.local:8000" "${epp_yaml}"; then
+      echo "Validation failed: the render Service or the address of the render step is wrong for test: ${key}"
+      exit 1
+    fi
+  fi
+
   if [ "${key}" == "tokenizer-rust" ]; then
     if ! grep -q "vllm-rs" "${output_dir}/llm-d-router-standalone/templates/epp.yaml"; then
       echo "Validation failed: vllm-rs not found in rendered output for test: ${key}"
@@ -537,6 +766,21 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
       exit 1
     fi
   fi
+  if [[ "$key" == "proxy-service-graceful-drain" || "$key" == "proxy-service-kubernetes-1.30" ]]; then
+    proxy_spec='select(.kind == "Deployment" and .metadata.name == "release-name-proxy") | .spec.template.spec'
+    lifecycle="$("${YQ}" -N "${proxy_spec} | .containers[0].lifecycle.preStop" "${output_dir}/llm-d-router-standalone/templates/epp.yaml")"
+    if [[ "$key" == "proxy-service-graceful-drain" ]]; then
+      proxy_grace_period="$("${YQ}" -N "${proxy_spec} | .terminationGracePeriodSeconds" "${output_dir}/llm-d-router-standalone/templates/epp.yaml")"
+      if [[ "$proxy_grace_period" != 15 ]] || ! grep -qF "/drain_listeners?graceful" <<< "$lifecycle" || ! grep -qF "/bin/bash" <<< "$lifecycle"; then
+        echo "Validation failed: Envoy proxy drain exec hook or 15-second grace period not rendered for test: ${key}"
+        exit 1
+      fi
+    elif ! grep -qF "seconds: 5" <<< "$lifecycle" || grep -qF "/drain_listeners" <<< "$lifecycle"; then
+      echo "Validation failed: default proxy lifecycle changed for test: ${key}"
+      exit 1
+    fi
+  fi
+
   if [ "${key}" == "lifecycle-override-service" ]; then
     epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
     if ! grep -q -- "/proxy-drain" "${epp_yaml}"; then
@@ -673,6 +917,424 @@ verify_caller_auth_validation_failure "a Secret name that is not a string" --set
 verify_caller_auth_validation_failure "a callerAuth value that is not a map" --set router.callerAuth=caller-auth
 echo "Caller-auth validation checks passed."
 
+echo "Verifying coordinator validations..."
+coordinator_args=(${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth)
+render_coordinator() {
+  "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+    "${coordinator_args[@]}" "$@" || { echo "Coordinator render failed: $*" >&2; exit 1; }
+}
+expect_reject llm-d-router-standalone 'router.coordinator.enabled requires the Envoy proxy in service mode' "${coordinator_args[@]}" \
+  --set router.proxy.mode=sidecar
+expect_reject llm-d-router-standalone 'router.proxy.failOpen must be false when .Values.router.coordinator.enabled' "${coordinator_args[@]}" \
+  --set router.proxy.failOpen=true
+expect_reject llm-d-router-standalone 'router.coordinator.gatewayPort 8081 collides with a proxy port' "${coordinator_args[@]}" \
+  --set router.coordinator.gatewayPort=8081
+expect_reject llm-d-router-standalone 'the EPP drops the body fields that the coordinator writes' "${coordinator_args[@]}" \
+  --set router.callerAuth.secretName=
+expect_reject llm-d-router-standalone 'the EPP drops the body fields that the coordinator writes' "${coordinator_args[@]}" \
+  --set router.epp.pluginsConfigFile=custom.yaml \
+  --set-string 'router.epp.pluginsCustomConfig.custom\.yaml=apiVersion: llm-d.ai/v1'
+expect_reject llm-d-router-standalone 'the EPP verifies a caller signature, but the coordinator does not sign' "${coordinator_args[@]}" \
+  --set router.callerAuth.secretName= --set router.epp.pluginsConfigFile=custom.yaml \
+  --set-string 'router.epp.pluginsCustomConfig.custom\.yaml=requestHandler: {trustedCallerAuth: {secretFile: /etc/key}}'
+expect_reject llm-d-router-standalone 'set router.epp.flags.allow-experimental-plugins=true' "${coordinator_args[@]}" \
+  --set router.epp.flags.allow-experimental-plugins=false
+# The check reads the resolved flag: any true spelling, or the value that cross-replica sets.
+render_coordinator --set-string router.epp.flags.allow-experimental-plugins=1 > /dev/null
+render_coordinator --set-string router.epp.flags.allow-experimental-plugins=True > /dev/null
+render_coordinator --set router.epp.flags=null --set router.epp.crossReplica.enabled=true \
+  --set router.epp.crossReplica.type=p2p > /dev/null
+expect_reject llm-d-router-standalone 'router.coordinator.roles.render is not a role' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.render.enabled=true
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode must be enabled' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.enabled=false
+# A custom EPP config replaces the built-in one, so the roles have no effect.
+render_coordinator --set router.epp.pluginsConfigFile=custom.yaml --set router.coordinator.roles.decode.enabled=false \
+  --set router.coordinator.roles.prefill.plugins.my-scorer.parameters.threshold=1 --set router.latencyPredictor.enabled=true \
+  --set-string 'router.epp.pluginsCustomConfig.custom\.yaml=requestHandler: {trustedCallerAuth: {secretFile: /etc/key}}' > /dev/null
+for role in encode prefill decode; do
+  expect_reject llm-d-router-standalone "router.coordinator.roles.${role}.enabled must be a boolean" \
+    "${coordinator_args[@]}" --set-string "router.coordinator.roles.${role}.enabled=false"
+done
+# A null encode.enabled keeps the default, so the EPP config has no encode profile.
+output=$(render_coordinator --set router.coordinator.roles.encode.enabled=null) || exit 1
+if ! grep -q -- "- name: decode$" <<<"${output}" || grep -q -- "- name: encode$" <<<"${output}"; then
+  echo "router.coordinator.roles.encode.enabled=null did not keep the encode role disabled"
+  exit 1
+fi
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.my-scorer must be a map with' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.plugins.my-scorer.parameters.threshold=1
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.my-scorer must be a map with' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.plugins.my-scorer.type=1
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.queue-scorer.params is not supported' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.plugins.queue-scorer.params.threshold=1
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.queue-scorer differs from the plugin of the same name in another role' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.plugins.queue-scorer.parameters.threshold=1
+expect_reject llm-d-router-standalone 'router.latencyPredictor.enabled is not supported with the built-in EPP config' "${coordinator_args[@]}" \
+  --set router.latencyPredictor.enabled=true
+for port_key in port gatewayPort metricsPort; do
+  for bad_port in abc 90.5; do
+    expect_reject llm-d-router-standalone "router.coordinator.${port_key} must be an integer" \
+      "${coordinator_args[@]}" --set "router.coordinator.${port_key}=${bad_port}"
+  done
+done
+# A null port keeps the default.
+output=$(render_coordinator --set router.coordinator.gatewayPort=null) || exit 1
+if ! grep -q "address: http://.*:8082" <<<"${output}"; then
+  echo "router.coordinator.gatewayPort=null did not render the default port 8082"
+  exit 1
+fi
+expect_reject llm-d-router-standalone 'router.coordinator.gatewayPort must be from 1 to 65535' "${coordinator_args[@]}" \
+  --set router.coordinator.gatewayPort=70000
+expect_reject llm-d-router-standalone 'router.coordinator.port and metricsPort must differ' "${coordinator_args[@]}" \
+  --set router.coordinator.port=9090
+expect_reject llm-d-router-standalone 'router.extraServicePorts must not have a port named "gateway" or with the number 8082' "${coordinator_args[@]}" \
+  --set 'router.extraServicePorts[0].name=http' --set 'router.extraServicePorts[0].port=8081' \
+  --set 'router.extraServicePorts[0].targetPort=8081' \
+  --set 'router.extraServicePorts[1].name=other' --set 'router.extraServicePorts[1].port=8082'
+expect_reject llm-d-router-standalone 'router.coordinator.minReadySeconds must be a whole number from 0 to 599' "${coordinator_args[@]}" \
+  --set-string router.coordinator.minReadySeconds=abc
+expect_reject llm-d-router-standalone 'minAvailable 1 requires at least 2 replicas' "${coordinator_args[@]}" \
+  --set router.coordinator.replicas=1 --set router.coordinator.podDisruptionBudget.enabled=true \
+  --set router.coordinator.podDisruptionBudget.minAvailable=1
+expect_reject llm-d-router-standalone 'router.coordinator.config.server.listen_addr is set by the chart' "${coordinator_args[@]}" \
+  --set 'router.coordinator.config.server.listen_addr=:9999'
+expect_reject llm-d-router-standalone 'minAvailable and maxUnavailable are mutually exclusive' "${coordinator_args[@]}" \
+  --set router.coordinator.podDisruptionBudget.enabled=true \
+  --set router.coordinator.podDisruptionBudget.minAvailable=1 --set router.coordinator.podDisruptionBudget.maxUnavailable=1
+expect_reject llm-d-router-standalone 'set minAvailable or maxUnavailable when the budget is enabled' "${coordinator_args[@]}" \
+  --set router.coordinator.podDisruptionBudget.enabled=true
+expect_reject llm-d-router-standalone 'router.coordinator.podLabels must not set chart-owned label' "${coordinator_args[@]}" \
+  --set router.coordinator.podLabels.llm-d-router-coordinator=other
+expect_reject llm-d-router-standalone '.Values.router.coordinator.config.pipeline.steps has the step type encode, but .Values.router.coordinator.roles.encode is not enabled' "${coordinator_args[@]}" \
+  --set 'router.coordinator.config.pipeline.steps[0].type=encode' \
+  --set 'router.coordinator.config.pipeline.steps[1].type=prefill' \
+  --set 'router.coordinator.config.pipeline.steps[2].type=decode'
+expect_reject llm-d-router-standalone 'router.coordinator.roles.prefill is not enabled' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.prefill.enabled=false
+expect_reject llm-d-router-standalone '.Values.router.coordinator.enabled requires the built-in default-plugins.yaml or a custom EPP config: the built-in payload-agnostic.yaml has no profile for each role' "${coordinator_args[@]}" \
+  --set router.epp.pluginsConfigFile=payload-agnostic.yaml
+expect_reject llm-d-router-standalone '.Values.router.coordinator.enabled uses the header-profile-handler plugin' "${coordinator_args[@]}" \
+  --set router.epp.flags.allow-experimental-plugins=false
+expect_reject llm-d-router-standalone 'router.proxy.extraRoutes must not route to original_destination_cluster' "${coordinator_args[@]}" \
+  --set 'router.proxy.extraRoutes[0].match.prefix=/extra' \
+  --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster'
+# The graceful drain waits for the requests of the two listeners, and keeps waiting while a count is missing.
+output=$(render_coordinator --set router.coordinator.gatewayPort=9500 --set router.proxy.gracefulDrain.enabled=true \
+  --set router.proxy.image=docker.io/envoyproxy/envoy:v1.40.2) || exit 1
+drain_count=$(grep -F 'active=$(' <<<"${output}")
+for counts in "0 0 0" "1 0 1" "0 2 2" "1 2 3" "0 - "; do
+  IFS=' ' read -r client_count gateway_count expected <<<"${counts}"
+  stats="http.http-8081.downstream_rq_active: ${client_count}
+http.http-9500.downstream_rq_active: ${gateway_count}
+http.admin.downstream_rq_active: 1"
+  active=unset
+  eval "${drain_count}"
+  if [ "${active}" != "${expected}" ]; then
+    echo "graceful drain with client and gateway requests '${client_count} ${gateway_count}': expected '${expected}', got '${active}'"
+    exit 1
+  fi
+done
+render_step_flags=(--set 'router.coordinator.config.pipeline.steps[0].type=render')
+expect_reject llm-d-router-standalone 'has a render step without params.address' "${coordinator_args[@]}" "${render_step_flags[@]}"
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.enabled must be a boolean' "${coordinator_args[@]}" \
+  --set-string router.coordinator.renderService.enabled=false
+render_step_flags+=(--set router.coordinator.renderService.enabled=true)
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.port must be an integer' "${coordinator_args[@]}" "${render_step_flags[@]}" \
+  --set router.coordinator.renderService.port=abc
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.targetPort must be from 1 to 65535' "${coordinator_args[@]}" "${render_step_flags[@]}" \
+  --set router.coordinator.renderService.targetPort=70000
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.targetPort is required when .Values.router.modelServers.protocol is grpc' \
+  "${coordinator_args[@]}" "${render_step_flags[@]}" --set router.modelServers.protocol=grpc
+# The pods of a role that is not enabled: the Service would have no endpoints.
+aggregated_flags=(--set router.coordinator.roles.prefill.enabled=false --set router.coordinator.config.pipeline.kv_connector=kv-none
+  --set 'router.coordinator.config.pipeline.steps[1].type=decode')
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.matchLabels selects llm-d.ai/role: prefill, but .Values.router.coordinator.roles.prefill is not enabled' \
+  "${coordinator_args[@]}" "${render_step_flags[@]}" "${aggregated_flags[@]}"
+render_selector='select(.kind == "Service" and .metadata.name == "coordinator-validation-render") | .spec.selector | to_entries | map(.key + "=" + .value) | join(",")'
+for role_label in decode null; do
+  output=$(render_coordinator "${render_step_flags[@]}" "${aggregated_flags[@]}" \
+    --set "router.coordinator.renderService.matchLabels.llm-d\.ai/role=${role_label}") || exit 1
+  expected_selector="app=llm-instance-gateway"
+  if [ "${role_label}" != "null" ]; then
+    expected_selector+=",llm-d.ai/role=${role_label}"
+  fi
+  if [ "$("${YQ}" -N "${render_selector}" <<<"${output}")" != "${expected_selector}" ]; then
+    echo "the render Service with the role label ${role_label} does not select '${expected_selector}'"
+    exit 1
+  fi
+done
+# Without pool labels, the error names the missing value.
+expect_reject llm-d-router-standalone 'router.modelServers.matchLabels is required' --set router.inferencePool.create=false \
+  --set router.proxy.mode=service --set router.proxy.failOpen=false --set router.coordinator.enabled=true \
+  --set router.epp.flags.allow-experimental-plugins=true --set router.callerAuth.secretName=caller-auth "${render_step_flags[@]}"
+# The Service selects only pods of the pool: renderService.matchLabels does not replace a pool label.
+output=$(render_coordinator "${render_step_flags[@]}" --set router.coordinator.renderService.matchLabels.app=other) || exit 1
+if [ "$("${YQ}" -N "${render_selector}" <<<"${output}")" != "app=llm-instance-gateway,llm-d.ai/role=prefill" ]; then
+  echo "router.coordinator.renderService.matchLabels replaced a label of router.modelServers.matchLabels"
+  exit 1
+fi
+# Another pod label, other ports, an explicit address that the chart keeps, and no address on the other steps.
+output=$(render_coordinator "${render_step_flags[@]}" \
+  --set 'router.coordinator.config.pipeline.steps[1].type=prefill' --set 'router.coordinator.config.pipeline.steps[2].type=decode' \
+  --set router.coordinator.renderService.port=8100 --set router.coordinator.renderService.targetPort=8200 \
+  --set 'router.coordinator.renderService.matchLabels.llm-d\.ai/role=prefill-decode' \
+  --set 'router.coordinator.config.pipeline.steps[0].params.address=http://my-render:9000') || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "coordinator-validation-render") | .spec.selector["llm-d.ai/role"] + " " + (.spec.ports[0].port | tostring) + " " + (.spec.ports[0].targetPort | tostring)' <<<"${output}")" != "prefill-decode 8100 8200" ] \
+  || ! grep -q "address: http://my-render:9000" <<<"${output}" || grep -q "address: http://coordinator-validation-render" <<<"${output}"; then
+  echo "the render Service ignored its values, or the chart replaced the address of the render step"
+  exit 1
+fi
+# The gateway chart needs the address of the Gateway, and a pool that does not skip the EPP.
+expect_reject llm-d-router-gateway 'router.coordinator.config.gateway.address is required in the llm-d-router-gateway chart' \
+  ${coordinator_gateway_flags} --set router.coordinator.config.gateway.address=
+expect_reject llm-d-router-gateway 'router.inferencePool.failureMode must be FailClose when .Values.router.coordinator.enabled' \
+  ${coordinator_gateway_flags} --set router.inferencePool.failureMode=FailOpen
+# The chart does not see the failure mode of a pool that it does not create.
+"${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
+  --set router.inferencePool.create=false --set router.inferencePool.failureMode=FailOpen > /dev/null || exit 1
+# Clients and the coordinator share the listener of the Gateway, so the EPP must verify the coordinator.
+for policy in null trustCaller; do
+  expect_reject llm-d-router-gateway 'requires caller authentication in the llm-d-router-gateway chart' \
+    ${coordinator_gateway_flags} --set router.callerAuth.secretName= --set "router.epp.bodyFieldsSanitizationPolicy=${policy}"
+done
+expect_reject llm-d-router-gateway 'router.coordinator.secureServing must be false in the llm-d-router-gateway chart' \
+  ${coordinator_gateway_flags} --set router.coordinator.secureServing=true
+expect_reject llm-d-router-gateway 'router.coordinator.roles.prefill is not enabled' \
+  ${coordinator_gateway_flags} --set router.coordinator.roles.prefill.enabled=false
+# The proxy settings do not apply: the ports of the standalone proxy are free in this chart, and the chart does not check the other values.
+"${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
+  --set router.coordinator.gatewayPort=0 --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster' > /dev/null || exit 1
+"${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
+  --set router.coordinator.gatewayPort=8081 --set 'router.extraServicePorts[0].name=gateway' \
+  --set 'router.extraServicePorts[0].port=8081' > /dev/null || exit 1
+# A call with a profile that has no route would go back to the coordinator, so each omni-stage profile has a route.
+output=$("${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
+  --set 'router.coordinator.config.pipeline.steps[0].type=omni-stage' --set 'router.coordinator.config.pipeline.steps[0].params.profile=thinker' \
+  --set 'router.coordinator.config.pipeline.steps[1].type=omni-stage' --set 'router.coordinator.config.pipeline.steps[1].params.profile=decode') || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "HTTPRoute") | .metadata.name' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation coordinator-validation-decode coordinator-validation-encode coordinator-validation-prefill coordinator-validation-thinker " ]; then
+  echo "The gateway chart did not render one HTTPRoute for each profile of the coordinator's calls"
+  exit 1
+fi
+# An omni-stage call uses the path /v1/run, which the routes and the EPP must accept.
+if [ "$("${YQ}" -N 'select(.kind == "HTTPRoute" and .metadata.name == "*-thinker") | .spec.rules[0].matches[] | select(.path.value == "/v1/run") | .path.type + " " + .headers[0].value' <<<"${output}")" != "Exact thinker" ] \
+  || [ "$("${YQ}" -N 'select(.kind == "ConfigMap" and .metadata.name == "*-epp") | .data["default-plugins.yaml"]' <<<"${output}" | "${YQ}" '.requestHandler.httpAllowedPaths | join(",")')" != "/v1/run" ]; then
+  echo "The gateway chart did not add the path of the omni-stage calls to the routes and the EPP config"
+  exit 1
+fi
+omni_stage_flags=(--set 'router.coordinator.config.pipeline.steps[0].type=omni-stage' --set 'router.coordinator.config.pipeline.steps[0].params.profile=decode')
+output=$(render_coordinator "${omni_stage_flags[@]}") || exit 1
+if ! grep -Fq '|/v1/run|' <<<"${output}"; then
+  echo "The standalone chart did not add the path of the omni-stage calls to the proxy routes"
+  exit 1
+fi
+custom_epp_flags=(--set router.epp.pluginsConfig.apiVersion=llm-d.ai/v1 --set router.epp.pluginsConfig.kind=EndpointPickerConfig
+  --set router.epp.pluginsConfig.requestHandler.trustedCallerAuth.secretFile=/etc/llm-d/caller-auth/secret)
+expect_reject llm-d-router-gateway 'add /v1/run to requestHandler.httpAllowedPaths' \
+  ${coordinator_gateway_flags} "${omni_stage_flags[@]}" "${custom_epp_flags[@]}"
+"${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
+  "${omni_stage_flags[@]}" "${custom_epp_flags[@]}" --set 'router.epp.pluginsConfig.requestHandler.httpAllowedPaths[0]=/v1/run' > /dev/null || exit 1
+expect_reject llm-d-router-gateway 'is not a valid HTTPRoute name' \
+  ${coordinator_gateway_flags} "${omni_stage_flags[@]}" --set 'router.coordinator.config.pipeline.steps[0].params.profile=Thinker_1'
+frontend_args=("${coordinator_args[@]}" ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc)
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.enabled must be a boolean' "${coordinator_args[@]}" \
+  --set-string router.coordinator.frontend.enabled=false
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.image.registry, repository and tag (or digest) are required' "${coordinator_args[@]}" \
+  --kube-version 1.29.0 --set router.coordinator.frontend.enabled=true
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.enabled requires Kubernetes 1.29+ for native sidecars, got v1.28.0' \
+  "${frontend_args[@]}" --kube-version 1.28.0
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.engine must be one of' "${frontend_args[@]}" \
+  --set router.coordinator.frontend.engine=trt
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.engine "vllm" requires router.coordinator.config.pipeline.worker_protocol="grpc", got "http"' \
+  "${coordinator_args[@]}" ${coordinator_frontend_flags}
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.engine "sglang" requires router.coordinator.config.pipeline.worker_protocol="http", got "grpc"' \
+  "${frontend_args[@]}" --set router.coordinator.frontend.engine=sglang
+# The Coordinator accepts an empty server section.
+render_coordinator ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc \
+  --set router.coordinator.config.server=null > /dev/null
+for port_key in port callbackPort; do
+  expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} must be an integer" "${frontend_args[@]}" \
+    --set "router.coordinator.frontend.${port_key}=http"
+  for bad_port in 0 65536; do
+    expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} must be from 1 to 65535" "${frontend_args[@]}" \
+      --set "router.coordinator.frontend.${port_key}=${bad_port}"
+  done
+  expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} and .Values.router.coordinator.port must differ" "${frontend_args[@]}" \
+    --set "router.coordinator.frontend.${port_key}=8081"
+  expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} and .Values.router.coordinator.metricsPort must differ" "${frontend_args[@]}" \
+    --set "router.coordinator.frontend.${port_key}=9090"
+done
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.port and callbackPort must differ' "${frontend_args[@]}" \
+  --set router.coordinator.frontend.callbackPort=8000
+expect_reject llm-d-router-standalone 'router.coordinator.config.server.loopback is set by the chart' "${frontend_args[@]}" \
+  --set router.coordinator.config.server.loopback.engine=vllm
+expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (30) must exceed' "${frontend_args[@]}" \
+  --set router.coordinator.terminationGracePeriodSeconds=30 --set router.coordinator.config.server.drain_timeout=10s
+expect_reject llm-d-router-standalone 'server.shutdown_timeout (35s)' "${frontend_args[@]}" \
+  --set router.coordinator.terminationGracePeriodSeconds=35 --set router.coordinator.config.server.drain_timeout=10s \
+  --set router.coordinator.config.server.shutdown_timeout=null
+expect_reject llm-d-router-standalone 'server.shutdown_timeout (85s)' "${frontend_args[@]}" \
+  --set router.coordinator.config.server.drain_timeout=1m
+expect_reject llm-d-router-standalone 'server.shutdown_timeout (3625s)' "${frontend_args[@]}" \
+  --set router.coordinator.config.server.drain_timeout=1h
+for timeout_key in drain_timeout shutdown_timeout; do
+  for bad_timeout in -10s 10sfoo 1m30s 10; do
+    expect_reject llm-d-router-standalone "router.coordinator.config.server.${timeout_key} must be a whole number of seconds, minutes or hours such as 30s, got \"${bad_timeout}\"" \
+      "${frontend_args[@]}" --set "router.coordinator.config.server.${timeout_key}=${bad_timeout}"
+  done
+done
+render_coordinator "${frontend_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=11 \
+  --set router.coordinator.config.server.drain_timeout=10s --set router.coordinator.config.server.shutdown_timeout=0s > /dev/null
+drain_args=("${frontend_args[@]}" --kube-version 1.30.0 --set router.coordinator.config.server.drain_timeout=10s)
+expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (50) must exceed the preStop sleep plus server.drain_timeout plus server.shutdown_timeout (50s)' \
+  "${drain_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=50
+expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (55) must exceed the preStop sleep plus server.drain_timeout plus server.shutdown_timeout (55s)' \
+  "${drain_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=55 --set router.coordinator.lifecycle.preStop.sleep.seconds=20
+render_coordinator "${drain_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=51 > /dev/null
+for lifecycle in '{}' '{"preStop":null}' '{"preStop":{"sleep":null}}'; do
+  render_coordinator "${drain_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=36 \
+    --set-json "router.coordinator.lifecycle=${lifecycle}" > /dev/null
+done
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  expect_reject "${chart}" 'router.coordinator.enabled must be a boolean' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+    --set-string router.coordinator.enabled=false
+done
+# One EPP for each role.
+per_role_flags=(--set router.coordinator.eppTopology=perRole)
+expect_reject llm-d-router-standalone 'router.coordinator.eppTopology must be one of [single, perRole], got "perrole"' "${coordinator_args[@]}" \
+  --set router.coordinator.eppTopology=perrole
+expect_reject llm-d-router-gateway 'eppTopology=perRole is supported only in the llm-d-router-standalone chart' \
+  ${coordinator_gateway_flags} "${per_role_flags[@]}"
+expect_reject llm-d-router-standalone 'eppTopology=perRole does not support an omni-stage step' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set 'router.coordinator.config.pipeline.steps[0].type=omni-stage' --set 'router.coordinator.config.pipeline.steps[0].params.profile=decode'
+expect_reject llm-d-router-standalone 'eppTopology=perRole does not support router.proxy.priorityRouting' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.proxy.priorityRouting.enabled=true
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.epp applies only with eppTopology=perRole' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.epp.replicas=3
+for map_key in epp matchLabels; do
+  expect_reject llm-d-router-standalone "router.coordinator.roles.decode.${map_key} must be a map" "${coordinator_args[@]}" "${per_role_flags[@]}" \
+    --set-json "router.coordinator.roles.decode.${map_key}=[\"a\"]"
+done
+expect_reject llm-d-router-standalone 'the prefill EPP drops the body fields that the coordinator writes' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.coordinator.roles.prefill.epp.pluginsConfigFile=custom.yaml \
+  --set-string 'router.coordinator.roles.prefill.epp.pluginsCustomConfig.custom\.yaml=apiVersion: llm-d.ai/v1'
+expect_reject llm-d-router-standalone 'the built-in payload-agnostic.yaml has no profile for each role' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.coordinator.roles.prefill.epp.pluginsConfigFile=payload-agnostic.yaml
+# The proxy selects a per-role EPP by the role, also when a custom config replaces the built-in one.
+custom_epp_config=(--set router.epp.pluginsConfigFile=custom.yaml
+  --set-string 'router.epp.pluginsCustomConfig.custom\.yaml=requestHandler: {trustedCallerAuth: {secretFile: /etc/key}}')
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode must be enabled' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  "${custom_epp_config[@]}" --set router.coordinator.roles.decode.enabled=false
+expect_reject llm-d-router-standalone 'router.coordinator.roles.prefill is not enabled' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  "${custom_epp_config[@]}" --set router.coordinator.roles.prefill.enabled=false
+# Prints the seconds of the default preStop sleep of the Coordinator container, or "null". Parameters: helm arguments.
+coordinator_pre_stop() {
+  render_coordinator "$@" | "${YQ}" -N 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "coordinator") | .lifecycle.preStop.sleep.seconds'
+}
+# Each line is the expected preStop sleep and the helm arguments of the render.
+while read -r want_pre_stop pre_stop_args; do
+  # shellcheck disable=SC2086
+  got_pre_stop="$(coordinator_pre_stop ${pre_stop_args})" || exit 1
+  if [ "${got_pre_stop}" != "${want_pre_stop}" ]; then
+    echo "Coordinator preStop sleep for '${pre_stop_args}': got '${got_pre_stop}', want '${want_pre_stop}'"
+    exit 1
+  fi
+done <<'EOF_COORDINATOR_PRE_STOP'
+15 --kube-version 1.30.0
+null --kube-version 1.29.0
+null --kube-version 1.30.0 --set-json router.coordinator.lifecycle={}
+EOF_COORDINATOR_PRE_STOP
+# A null topology keeps the default.
+output=$(render_coordinator --set router.coordinator.eppTopology=null) || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation-coordinator coordinator-validation-epp coordinator-validation-proxy " ]; then
+  echo "router.coordinator.eppTopology=null did not render the single topology"
+  exit 1
+fi
+# The settings of one role change only the EPP of that role.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.coordinator.roles.decode.epp.replicas=3 \
+  --set router.coordinator.roles.decode.epp.haMode=all-active --set router.coordinator.roles.decode.matchLabels.tier=gold) || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "*-epp") | .metadata.name + " " + (.spec.replicas | tostring)' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation-decode-epp 3 coordinator-validation-prefill-epp 1 " ] \
+  || [ "$(grep -c 'tier=gold' <<<"${output}")" != "1" ]; then
+  echo "router.coordinator.roles.decode.epp or matchLabels did not apply to the decode EPP alone"
+  exit 1
+fi
+# A false value of a role replaces a true value of router.epp.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.maxUnavailable=1 \
+  --set router.coordinator.roles.decode.epp.podDisruptionBudget.enabled=false) || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "PodDisruptionBudget") | .metadata.name' <<<"${output}")" != "coordinator-validation-prefill-epp" ]; then
+  echo "router.coordinator.roles.decode.epp did not replace a true value of router.epp with false"
+  exit 1
+fi
+# The base name is cut so that each per-role name has 40 characters or fewer, and the proxy uses the same names.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.fullnameOverride=a-release-name-of-40-characters-abcdefgh) || exit 1
+for role_epp in a-release-name-of-40-characters-prefill-epp a-release-name-of-40-characters-a-decode-epp; do
+  if ! grep -q "^  name: ${role_epp}-discovery$" <<<"${output}" || ! grep -q "address: ${role_epp}-discovery\." <<<"${output}"; then
+    echo "The per-role EPP ${role_epp} and its proxy address do not match for a long name"
+    exit 1
+  fi
+done
+# A base name with "-" or "--" at the cut of 40 characters gives a label value that does not end with "-".
+for base_name in abcdefghijabcdefghijabcdefghijabcdefghi-x abcdefghijabcdefghijabcdefghijabcdefgh--x; do
+  output=$(render_coordinator "${per_role_flags[@]}" --set "router.fullnameOverride=${base_name}") || exit 1
+  if [ "$("${YQ}" -N '.metadata.labels["app.kubernetes.io/name"] | select(. == "*-")' <<<"${output}" | sort -u)" != "" ]; then
+    echo "The perRole topology rendered an app.kubernetes.io/name label that ends with '-' for the name ${base_name}"
+    exit 1
+  fi
+done
+# The proxy cluster of a role uses the ports and the TLS setting of the role, and the other clusters keep those of router.epp.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.coordinator.roles.prefill.epp.flags.grpc-port=9010 \
+  --set router.coordinator.roles.prefill.epp.flags.secure-serving=false --set router.coordinator.roles.prefill.epp.grpcHealthPort=9013 \
+  --set router.coordinator.roles.encode.enabled=true --set router.coordinator.roles.encode.epp.extProcPort=9020) || exit 1
+role_clusters=$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "coordinator-validation-envoy") | .data["envoy.yaml"]' <<<"${output}" \
+  | "${YQ}" '.static_resources.clusters[] | select(.name == "ext_proc*") | .name + " " + (.load_assignment.endpoints[0].lb_endpoints[0].endpoint | (.address.socket_address.port_value | tostring) + " " + (.health_check_config.port_value | tostring)) + " tls=" + (has("transport_socket") | tostring)' | sort)
+if [ "${role_clusters}" != "ext_proc 9002 9003 tls=true
+ext_proc_encode 9020 9003 tls=true
+ext_proc_prefill 9010 9013 tls=false" ]; then
+  echo "The proxy clusters do not use the ports and the TLS setting of each role:"
+  echo "${role_clusters}"
+  exit 1
+fi
+# A null value of a role drops the key, also when the chart has no default for it.
+cat > "${TEMP_DIR}/role-null-values.yaml" <<EOF
+router:
+  epp:
+    flags:
+      v: 5
+  coordinator:
+    roles:
+      decode:
+        matchLabels:
+          tier: null
+        epp:
+          flags:
+            v: null
+            kv-cache-usage-percentage-metric: null
+EOF
+output=$(render_coordinator "${per_role_flags[@]}" -f "${TEMP_DIR}/role-null-values.yaml") || exit 1
+decode_args=$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "coordinator-validation-decode-epp") | .spec.template.spec.containers[0].args | join(" ")' <<<"${output}")
+if grep -q 'nil\|tier\|--v=\|kv-cache-usage' <<<"${decode_args}" || ! grep -q -- "--v=5" <<<"${output}"; then
+  echo "A null value of a role was rendered or changed another EPP: ${decode_args}"
+  exit 1
+fi
+expect_reject llm-d-router-standalone 'router.coordinator.roles.encode.epp is set, but the role is not enabled' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.coordinator.roles.encode.epp.replicas=5
+expect_reject llm-d-router-standalone 'health-checking cannot be false) for the prefill EPP' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.coordinator.roles.prefill.epp.flags.health-checking=false
+expect_reject llm-d-router-standalone 'eppTopology=perRole does not support provider.gke.preferredBackends' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+expect_reject llm-d-router-standalone 'eppTopology=perRole does not support router.monitoring.prometheus.auth.secretName' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.monitoring.prometheus.auth.secretName=shared
+# The autoscaling of the proxy is a setting of the release, and the metrics objects of each EPP have their own names.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.proxy.autoscaling.enabled=true --set router.proxy.autoscaling.minReplicas=2 \
+  --set router.proxy.autoscaling.maxReplicas=4 --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=true) || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "HorizontalPodAutoscaler") | .metadata.name' <<<"${output}")" != "coordinator-validation-proxy" ] \
+  || [ "$("${YQ}" -N 'select(.kind == "Secret") | .metadata.name' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation-decode-metrics-reader-secret coordinator-validation-prefill-metrics-reader-secret " ]; then
+  echo "The perRole topology did not render one proxy autoscaler and one metrics Secret for each EPP"
+  exit 1
+fi
+echo "Coordinator validation checks passed."
+
 echo "Verifying leader-election RBAC..."
 verify_leader_election_rbac() {
   local chart="$1" expected="$2"
@@ -737,8 +1399,7 @@ hpa_out="${TEMP_DIR}/hpa-render.yaml"
 hpa_deploy="${TEMP_DIR}/hpa-deployment.yaml"
 render() {
   "${HELM}" template hpa "${SCRIPT_ROOT}/config/charts/${chart}" \
-    --set router.modelServers.matchLabels.app=test-app \
-    --set router.epp.autoscaling.enabled=true "${extra_args[@]}" "$@"
+    "${hpa_args[@]}" "$@"
 }
 # Renders the chart and extracts the EPP Deployment document into ${hpa_deploy}.
 render_ok() {
@@ -746,19 +1407,23 @@ render_ok() {
   awk 'BEGIN{RS="---"} (/\nkind: Deployment/ || /^kind: Deployment/) && /name: hpa-epp/ {print}' "${hpa_out}" > "${hpa_deploy}"
   [ -s "${hpa_deploy}" ] || { echo "${chart}: EPP Deployment not rendered: $*"; exit 1; }
 }
-expect_fail() {
-  if render "$@" >/dev/null 2>&1; then echo "${chart}: expected failure for $*"; exit 1; fi
+expect_hpa_reject() {
+  local message="$1"
+  shift
+  expect_reject "${chart}" "${message}" "${hpa_args[@]}" "$@"
 }
 require() { grep -q -- "$1" "$2" || { echo "${chart}: expected '$1' in $2"; exit 1; }; }
 forbid() { ! grep -q -- "$1" "$2" || { echo "${chart}: unexpected '$1' in $2"; exit 1; }; }
 
 for chart in llm-d-router-gateway llm-d-router-standalone; do
-  extra_args=()
+  hpa_args=(--set router.modelServers.matchLabels.app=test-app --set router.epp.autoscaling.enabled=true)
   if [ "${chart}" == "llm-d-router-gateway" ]; then
     mode_flags=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+    mode_error='is not supported when GKE preferredBackends is enabled'
   else
-    extra_args+=(--set router.inferencePool.create=false)
+    hpa_args+=(--set router.inferencePool.create=false)
     mode_flags=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true)
+    mode_error='is not supported when priority routing is enabled'
   fi
 
   render_ok --set router.epp.autoscaling.enabled=false
@@ -786,16 +1451,20 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   render_ok --set router.epp.autoscaling.behavior.scaleDown.stabilizationWindowSeconds=300
   require 'stabilizationWindowSeconds: 300' "${hpa_out}"
 
-  expect_fail "${mode_flags[@]}"
-  expect_fail --set router.epp.flags.ha-enable-leader-election=true
-  expect_fail --set router.epp.autoscaling.minReplicas=5 --set router.epp.autoscaling.maxReplicas=2
+  expect_hpa_reject "${mode_error}" "${mode_flags[@]}"
+  expect_hpa_reject 'router.epp.flags.ha-enable-leader-election cannot be true' \
+    --set router.epp.flags.ha-enable-leader-election=true
+  expect_hpa_reject 'router.epp.autoscaling.maxReplicas must be greater than or equal to minReplicas' \
+    --set router.epp.autoscaling.minReplicas=5 --set router.epp.autoscaling.maxReplicas=2
   for v in 0 -1; do
-    expect_fail --set router.epp.autoscaling.minReplicas="${v}"
-    expect_fail --set router.epp.autoscaling.maxReplicas="${v}"
+    expect_hpa_reject 'router.epp.autoscaling.minReplicas must be at least 1' --set router.epp.autoscaling.minReplicas="${v}"
+    expect_hpa_reject 'router.epp.autoscaling.maxReplicas must be at least 1' --set router.epp.autoscaling.maxReplicas="${v}"
   done
   for v in 0 101; do
-    expect_fail --set router.epp.autoscaling.targetCPUUtilizationPercentage="${v}"
-    expect_fail --set router.epp.autoscaling.targetMemoryUtilizationPercentage="${v}"
+    expect_hpa_reject 'router.epp.autoscaling.targetCPUUtilizationPercentage must be between 1 and 100' \
+      --set router.epp.autoscaling.targetCPUUtilizationPercentage="${v}"
+    expect_hpa_reject 'router.epp.autoscaling.targetMemoryUtilizationPercentage must be between 1 and 100' \
+      --set router.epp.autoscaling.targetMemoryUtilizationPercentage="${v}"
   done
 
   echo "EPP autoscaling checks passed for ${chart}."
@@ -935,8 +1604,26 @@ echo "Running llm-d-router-standalone negative validation tests..."
 standalone_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false)
 agentgateway_args=(--set router.proxy.proxyType=agentgateway "${standalone_args[@]}" --set 'router.modelServers.targetPorts[0].number=8000')
 
+proxy_drain_args=("${standalone_args[@]}" --set router.proxy.mode=service --set router.proxy.gracefulDrain.enabled=true
+  --set router.proxy.image=docker.io/envoyproxy/envoy:v1.40.2)
+expect_reject llm-d-router-standalone 'requires a standalone Envoy proxy in service mode' \
+  "${proxy_drain_args[@]}" --set router.proxy.mode=sidecar
+expect_reject llm-d-router-standalone 'requires a standalone Envoy proxy in service mode' \
+  "${proxy_drain_args[@]}" --set router.proxy.proxyType=agentgateway --set 'router.modelServers.targetPorts[0].number=8000'
+expect_reject llm-d-router-standalone 'cannot be combined with router.proxy.lifecycle' \
+  "${proxy_drain_args[@]}" --set 'router.proxy.lifecycle.preStop.exec.command={/bin/true}'
+expect_reject llm-d-router-standalone 'requires an Envoy image with bash, GNU timeout, awk, sleep, and cat' \
+  "${proxy_drain_args[@]}" --set router.proxy.image=docker.io/envoyproxy/envoy:distroless-v1.40.2
+expect_reject llm-d-router-standalone 'requires a proxy termination grace period of at least 15 seconds' \
+  "${proxy_drain_args[@]}" --set router.proxy.terminationGracePeriodSeconds=14
+expect_reject llm-d-router-standalone 'router.proxy.gracefulDrain.enabled must be a boolean' \
+  "${proxy_drain_args[@]}" --set-string router.proxy.gracefulDrain.enabled=false
+
 expect_reject llm-d-router-standalone 'router.modelServers.matchLabels is required' \
   --set router.inferencePool.create=false --set router.modelServers.type=vllm --set 'router.modelServers.targetPorts[0].number=8000'
+# The chart's default values, and an explicit null, must reach the required-field check instead of a nil pointer in the proxy fallback helper.
+expect_reject llm-d-router-standalone 'Values.router.modelServers.matchLabels is required'
+expect_reject llm-d-router-standalone 'router.modelServers.matchLabels is required' --set router.modelServers=null
 expect_reject llm-d-router-standalone 'router.proxy.proxyType must be one of' "${standalone_args[@]}" --set router.proxy.proxyType=bogus
 expect_reject llm-d-router-standalone 'router.latencyPredictor.mode must be one of' "${standalone_args[@]}" --set router.latencyPredictor.mode=bogus
 expect_reject llm-d-router-standalone 'router.proxy.agentgateway is no longer supported' \
@@ -1499,6 +2186,27 @@ for ordinal in 2 3; do
   fi
 done
 
+echo "Verifying Envoy ext_proc health check intervals..."
+while IFS='|' read -r hc_case hc_flags expected; do
+  read -r -a hc_args <<<"${hc_flags}"
+  hc_output="${TEMP_DIR}/envoy-intervals-${hc_case}.yaml"
+  "${HELM}" "${standby_args[@]}" "${hc_args[@]}" > "${hc_output}" || exit 1
+  got=$("${YQ}" -N 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml")))
+    | .data."envoy.yaml" | from_yaml
+    | .static_resources.clusters[] | select(.name == "ext_proc")
+    | .health_checks[0] | .interval + ":" + (.unhealthy_interval // "null") + ":" + .no_traffic_interval' "${hc_output}") || exit 1
+  if [ "${got}" != "${expected}" ]; then
+    echo "Envoy interval:unhealthy_interval:no_traffic_interval for ${hc_case}: got ${got}, want ${expected}"
+    exit 1
+  fi
+done <<'EOF_HC_INTERVALS'
+default||5s:5s:1s
+override|--set router.proxy.healthCheckUnhealthyInterval=2s|5s:2s:1s
+inherited|--set router.proxy.healthCheckInterval=10s|10s:10s:1s
+empty|--set router.proxy.healthCheckInterval=8s,router.proxy.healthCheckUnhealthyInterval=|8s:8s:1s
+independent|--set router.proxy.healthCheckInterval=7s,router.proxy.healthCheckUnhealthyInterval=1s,router.proxy.healthCheckNoTrafficInterval=3s|7s:1s:3s
+EOF_HC_INTERVALS
+
 echo "Verifying Envoy health-checks the EPP gRPC health port only where ext_proc resolves to EPP pods..."
 # name | extra helm flags | health_check_config count | health port | plaintext health transport_socket_match_criteria | EPP --drain-timeout value or absent
 while IFS='|' read -r hc_case hc_flags hc_count hc_port hc_tls hc_drain; do
@@ -1858,7 +2566,7 @@ for mode in gateway agentgateway envoy-sidecar envoy-service; do
       fi
       client_regex=$("${YQ}" -N "${client_envoy_expr} | .[0].match.safe_regex.regex" "${client_output}") || exit 1
       if ! CLIENT_REGEX="${client_regex}" EXTENDED="${extended}" "${YQ}" -ne '
-        (["/v1/chat/completions", "/v1/systemone", "/v1/messages/render", "/v1/videos/job", "/v1/videos/job/content"]
+        (["/v1/chat/completions", "/v1/systemone", "/v1/messages/render", "/v1/videos/job", "/v1/videos/job/content", "/v1/rerank", "/score"]
          | all_c(test(strenv(CLIENT_REGEX))))
         and (["/pause_generation", "/v1/load_lora_adapter", "/health_generate", "/metrics", "/v1/videos/job/other",
               "/v1/exampleXextension", "/vllm.grpc.engine.VllmEngine/Embed", "/grpc.health.v1.Health/Watch"]
@@ -1872,6 +2580,7 @@ for mode in gateway agentgateway envoy-sidecar envoy-service; do
     elif ! EXTENDED="${extended}" "${YQ}" -e "${client_expr}"'
       | (any_c(. == "/v1/chat/completions") and any_c(. == "/v1/systemone")
         and any_c(. == "/v1/messages/render") and any_c(. == "/v1/models")
+        and any_c(. == "/v1/rerank") and any_c(. == "/score")
         and (any_c(. == "/" or . == "/v1" or . == "/health_generate" or . == "/v1/load_lora_adapter"
           or . == "/pause_generation" or . == "/metrics" or . == "/vllm.grpc.engine.VllmEngine/Embed"
           or . == "/grpc.health.v1.Health/Watch") | not)
@@ -1993,6 +2702,80 @@ for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_outpu
     echo "Envoy ext_proc connection_keepalive for ${name}: got ${got}, want 15s:3s"
     exit 1
   fi
+done
+
+echo "Verifying the NOTES.txt warning for EPP images without keepalive support..."
+# helm template does not print NOTES.txt, so a copy of each chart renders it into a manifest.
+for chart in standalone gateway; do
+  cp -r "${SCRIPT_ROOT}/config/charts/llm-d-router-${chart}" "${TEMP_DIR}/notes-${chart}" \
+    && cp "${TEMP_DIR}/notes-${chart}/templates/NOTES.txt" "${TEMP_DIR}/notes-${chart}/notes.txt" || exit 1
+  echo 'notes: {{ tpl (.Files.Get "notes.txt") . | toJson }}' > "${TEMP_DIR}/notes-${chart}/templates/notes.yaml"
+done
+# The first argument is "no", or the tag (and the role) that each expected warning names. A key other than
+# router.epp.image.tag comes before the tag.
+expect_keepalive_warning() {
+  local want="$1" chart="$2" got
+  shift 2
+  "${HELM}" template "${TEMP_DIR}/notes-${chart}" --show-only templates/notes.yaml \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway "$@" > "${TEMP_DIR}/notes.out" || exit 1
+  got=$(grep -oE 'WARNING: router\.[a-z.]*epp\.image\.tag [^ ]+( of the [a-z]+ EPP)? is older than v1\.1\.0' "${TEMP_DIR}/notes.out" \
+    | sed 's/^WARNING: //; s/^router\.epp\.image\.tag //; s/ is older.*//' | paste -sd, -)
+  if [ "${got:-no}" != "${want}" ]; then
+    echo "NOTES.txt keepalive warning for ${chart} $*: got ${got:-no}, want ${want}"
+    exit 1
+  fi
+}
+for tag in v1.0.0 1.0.0 v0.11.0 0.9.0 v1.0.0-rc.2; do
+  expect_keepalive_warning "${tag}" standalone --set-string "router.epp.image.tag=${tag}"
+  expect_keepalive_warning no gateway --set-string "router.epp.image.tag=${tag}"
+done
+# v1.1.0-rc.1 already supports the keepalive.
+for tag in v1.1.0 1.1.0 v1.1.0-rc.1 v1.10.0 v2.0.0 main latest 1.0 1.0.0.1 v1.0.0-rc.01 2956a2b342967bf85fe7e5a889c1c64b1b1d56fc; do
+  expect_keepalive_warning no standalone --set-string "router.epp.image.tag=${tag}"
+done
+expect_keepalive_warning v1.0.0 standalone --set router.epp.image.tag=v1.0.0 --set router.proxy.mode=service
+expect_keepalive_warning v1.0.0 standalone --set router.epp.image.tag=v1.0.0 --set router.epp.flags.secure-serving=false
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set "router.epp.image.digest=sha256:$(printf 'a%.0s' {1..64})"
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set router.proxy.enabled=false
+# In the perRole topology only the images of the role EPPs count: the release has no EPP of its own.
+read -ra per_role <<< "${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole"
+expect_keepalive_warning "v1.0.0 of the prefill EPP,v1.0.0 of the decode EPP" standalone "${per_role[@]}" --set router.epp.image.tag=v1.0.0
+for role in prefill decode; do
+  expect_keepalive_warning "router.coordinator.roles.${role}.epp.image.tag v1.0.0 of the ${role} EPP" standalone "${per_role[@]}" \
+    --set router.epp.image.tag=v1.1.0 --set "router.coordinator.roles.${role}.epp.image.tag=v1.0.0"
+done
+# A role that sets another image field still takes its tag from router.epp.image.tag.
+expect_keepalive_warning "router.coordinator.roles.prefill.epp.image.tag v0.9.0 of the prefill EPP,v1.0.0 of the decode EPP" standalone "${per_role[@]}" \
+  --set router.epp.image.tag=v1.0.0 --set router.coordinator.roles.prefill.epp.image.tag=v0.9.0 --set router.coordinator.roles.decode.epp.image.pullPolicy=Always
+expect_keepalive_warning no standalone "${per_role[@]}" --set router.epp.image.tag=v1.0.0 \
+  --set router.coordinator.roles.prefill.epp.image.tag=v1.1.0 --set router.coordinator.roles.decode.epp.image.tag=v1.1.0
+# User-supplied envoy.yaml: only the HTTP/2 keepalive of the ext_proc cluster counts, and a malformed config still renders.
+expect_envoy_yaml_warning() {
+  local want="$1" clusters="$2"
+  shift 2
+  printf '%s\n' "${static_key:-static_resources}: ${clusters}" > "${TEMP_DIR}/notes-envoy.yaml"
+  expect_keepalive_warning "${want}" standalone --set router.epp.image.tag=v1.0.0 \
+    --set-file "router.proxy.configMap.data.envoy\.yaml=${TEMP_DIR}/notes-envoy.yaml" "$@"
+}
+agentgateway=(--set router.proxy.proxyType=agentgateway --set router.inferencePool.create=false)
+ext_proc_15s='{clusters: [{name: ext_proc, http2_protocol_options: {connection_keepalive: {interval: 15s}}}]}'
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 "${agentgateway[@]}"
+expect_envoy_yaml_warning no "${ext_proc_15s}" "${agentgateway[@]}"
+expect_envoy_yaml_warning v1.0.0 "${ext_proc_15s}"
+expect_envoy_yaml_warning v1.0.0 "${ext_proc_15s/15s/30s}"
+expect_envoy_yaml_warning no '{clusters: [{name: ext_proc, http2_protocol_options: {initial_stream_window_size: 65536}}]}'
+expect_envoy_yaml_warning no "${ext_proc_15s/ext_proc/other}"
+expect_envoy_yaml_warning no '{clusters: [{name: ext_proc, metadata: {filter_metadata: {x: {http2_protocol_options: {connection_keepalive: {interval: 15s}}}}}}]}'
+# Envoy accepts each field name in snake_case and in camelCase.
+ext_proc_camel_15s='{clusters: [{name: ext_proc, typedExtensionProtocolOptions: {envoy.extensions.upstreams.http.v3.HttpProtocolOptions: {explicitHttpConfig: {http2ProtocolOptions: {connectionKeepalive: {interval: 15s}}}}}}]}'
+expect_envoy_yaml_warning v1.0.0 "${ext_proc_15s/connection_keepalive/connectionKeepalive}"
+expect_envoy_yaml_warning v1.0.0 '{clusters: [{name: ext_proc, http2ProtocolOptions: {connectionKeepalive: {interval: 15s}}}]}'
+static_key=staticResources expect_envoy_yaml_warning v1.0.0 "${ext_proc_camel_15s}"
+static_key=staticResources expect_envoy_yaml_warning v1.0.0 "${ext_proc_camel_15s/15s/30s}"
+static_key=staticResources expect_envoy_yaml_warning no '{clusters: [{name: ext_proc, metadata: {filterMetadata: {x: {http2ProtocolOptions: {connectionKeepalive: {interval: 15s}}}}}}]}'
+for malformed in disabled '{clusters: disabled}' '{clusters: [null]}'; do
+  expect_envoy_yaml_warning no "${malformed}"
+  static_key=staticResources expect_envoy_yaml_warning no "${malformed}"
 done
 
 echo "Verifying Envoy upstreamIdleTimeout and extraRoutes..."
@@ -2544,3 +3327,279 @@ for invalid_case in \
     exit 1
   fi
 done
+
+echo "Verifying the llm-d-router-linked chart..."
+linked_chart="llm-d-router-linked"
+${HELM} dependency ${DEP_CMD} "${SCRIPT_ROOT}/config/charts/${linked_chart}" || exit 1
+linked_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway)
+linked_disaggregated_args=("${linked_args[@]}" --set router.linked.mode=disaggregated --set router.epp.flags.allow-experimental-plugins=true)
+linked_p2p_args=("${linked_args[@]}" --set router.linked.replicas=3 --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p)
+linked_router='select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "router")'
+
+linked_render_dir="${TEMP_DIR}/${linked_chart}"
+
+# Renders the chart into linked_output. Parameters: test key, helm arguments.
+render_linked() {
+  local key="$1"
+  shift
+  local output_dir="${linked_render_dir}/${key}"
+  "${HELM}" template "${SCRIPT_ROOT}/config/charts/${linked_chart}" "$@" --output-dir="${output_dir}" > /dev/null || exit 1
+  linked_output="${output_dir}/${linked_chart}/templates/router.yaml"
+}
+
+# Prints the result of a yq expression on a file of a ConfigMap in linked_output. Parameters:
+# ConfigMap name, file name, yq expression.
+linked_file() {
+  "${YQ}" -N "select(.kind == \"ConfigMap\" and .metadata.name == \"$1\") | .data[\"$2\"]" "${linked_output}" | "${YQ}" "$3"
+}
+
+linked_router_config() {
+  linked_file release-name-router-config router.yaml "$1"
+}
+
+linked_epp_config() {
+  linked_file release-name-router default-plugins.yaml "$1"
+}
+
+expect_linked() {
+  local description="$1" got="$2" want="$3"
+  if [ "${got}" != "${want}" ]; then
+    echo "${linked_chart}: ${description}: got '${got}', want '${want}'"
+    exit 1
+  fi
+}
+
+render_linked passthrough "${linked_args[@]}" --kube-version 1.30.0
+expect_linked "passthrough pipeline" "$(linked_router_config '.pipeline | to_entries | map(.key + "=" + (.value | length | tostring)) | join(",")')" "steps=0"
+expect_linked "endpoint selection" "$(linked_router_config '.epp.endpoint_selector + " " + (.epp.endpoint_target_ports | join(",")) + " " + .epp.config_file')" "app=llm-instance-gateway 8000 /config/default-plugins.yaml"
+expect_linked "server keys" "$(linked_router_config '.server | to_entries | map(.key + "=" + (.value | tostring)) | join(",")')" "listen_addr=:8080,metrics_endpoint_auth=true,metrics_port=9090,secure_serving=true"
+expect_linked "kinds without p2p" "$("${YQ}" -N 'select(.kind != null) | .kind' "${linked_output}" | sort -u | paste -sd, -)" "ClusterRole,ClusterRoleBinding,ConfigMap,Deployment,Role,RoleBinding,Service,ServiceAccount"
+linked_checksum() {
+  "${YQ}" -N 'select(.kind == "Deployment") | .spec.template.metadata.annotations["checksum/config"]' "${linked_output}"
+}
+linked_passthrough_checksum="$(linked_checksum)"
+expect_linked "router container" "$("${YQ}" -N "${linked_router} | .image + \" \" + (.args | join(\" \")) + \" \" + .readinessProbe.httpGet.scheme + .readinessProbe.httpGet.path" "${linked_output}")" "ghcr.io/llm-d/llm-d-router:main --config /etc/router/router.yaml HTTPS/readyz"
+expect_linked "default preStop" "$("${YQ}" -N "${linked_router} | .lifecycle.preStop.sleep.seconds" "${linked_output}")" "15"
+expect_linked "env without watch and p2p" "$("${YQ}" -N "${linked_router} | .env | map(.name) | join(\",\")" "${linked_output}")" "NAMESPACE,POD_NAME,GOMEMLIMIT"
+expect_linked "Service selects the router pods" "$("${YQ}" -N 'select(.kind == "Service") | (.spec.selector | to_entries | map(.key + "=" + .value) | join(",")) + " " + (.spec.ports | map(.name + ":" + (.port | tostring)) | join(","))' "${linked_output}")" "llm-d-router-linked=release-name-router https:8080,http-metrics:9090"
+
+render_linked plaintext "${linked_args[@]}" --set router.linked.secureServing=false --set router.linked.port=8443 --set router.metricsPort=9091 --set router.monitoring.prometheus.auth.enabled=false --set router.tracing.enabled=true --set-json 'router.linked.lifecycle={}' --kube-version 1.30.0
+expect_linked "plaintext server keys" "$(linked_router_config '(.server | to_entries | map(.key + "=" + (.value | tostring)) | join(",")) + " tracing=" + (.tracing | tostring)')" "listen_addr=:8443,metrics_endpoint_auth=false,metrics_port=9091,secure_serving=false tracing=true"
+expect_linked "no lifecycle and no metrics RBAC" "$("${YQ}" -N "${linked_router} | has(\"lifecycle\")" "${linked_output}") $("${YQ}" -N 'select(.kind == "ClusterRole") | .metadata.name' "${linked_output}")" "false "
+if [ "$(linked_checksum)" = "${linked_passthrough_checksum}" ]; then
+  echo "${linked_chart}: checksum/config does not change with the router config"
+  exit 1
+fi
+expect_linked "plaintext probe" "$("${YQ}" -N "${linked_router} | .livenessProbe.httpGet | .scheme + \":\" + (.port | tostring)" "${linked_output}")" "HTTP:8443"
+expect_linked "tracing service name" "$("${YQ}" -N "${linked_router} | .env[] | select(.name == \"OTEL_SERVICE_NAME\") | .value" "${linked_output}")" "llm-d-router/router"
+
+# An unset value turns the metrics authentication off in the config and in the RBAC together.
+render_linked metrics-auth-null "${linked_args[@]}" --set router.monitoring.prometheus.auth.enabled=null --kube-version 1.29.0
+expect_linked "metrics authentication for a null value" "$(linked_router_config '.server.metrics_endpoint_auth') $("${YQ}" -N 'select(.kind == "ClusterRole") | .metadata.name' "${linked_output}") $("${YQ}" -N "${linked_router} | has(\"lifecycle\")" "${linked_output}")" "false  false"
+
+render_linked tokenize-once "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.renderAddress=http://render:8000
+expect_linked "tokenize-once pipeline" "$(linked_router_config '.pipeline.kv_connector + " " + (.pipeline.steps | map(.type) | join(",")) + " " + .pipeline.steps[0].params.address + " " + (.pipeline.steps[1].params.forward_prompt_token_ids | tostring)')" "kv-none render,decode http://render:8000 true"
+expect_linked "tokenize-once profiles" "$(linked_epp_config '.schedulingProfiles | map(.name) | join(",")')" "default"
+
+render_linked disaggregated "${linked_disaggregated_args[@]}"
+expect_linked "disaggregated pipeline" "$(linked_router_config '.pipeline.kv_connector + " " + (.pipeline.steps | map(.type + ":" + (has("params") | tostring)) | join(","))')" "kv-nixl prefill:false,decode:false"
+expect_linked "disaggregated profiles" "$(linked_epp_config '(.schedulingProfiles | map(.name) | join(",")) + " " + ([.plugins[] | select(.type == "header-profile-handler")] | length | tostring)')" "prefill,decode 1"
+expect_linked "experimental plugins" "$(linked_router_config '(.epp.allow_experimental_plugins | tostring) + " " + (.epp | has("feature_gates") | tostring)')" "true false"
+
+render_linked disaggregated-render "${linked_disaggregated_args[@]}" --set router.linked.renderAddress=http://render:8000
+expect_linked "disaggregated pipeline with render" "$(linked_router_config '.pipeline.steps | map(.type + ":" + ((.params.forward_prompt_token_ids // false) | tostring)) | join(",")')" "render:false,prefill:false,decode:false"
+
+# The prefill step rejects forward_prompt_token_ids with the tokens-in format.
+render_linked disaggregated-tokens "${linked_disaggregated_args[@]}" --set router.linked.renderAddress=http://render:8000 --set router.linked.config.pipeline.worker_format=tokens
+expect_linked "disaggregated pipeline with the tokens-in format" "$(linked_router_config '.pipeline.worker_format + " " + (.pipeline.steps | map(.type + ":" + ((.params.forward_prompt_token_ids // false) | tostring)) | join(","))')" "tokens render:false,prefill:false,decode:false"
+
+render_linked request-handler "${linked_args[@]}" --set 'router.clientHTTPAdditionalPaths[0]=/v1/custom' --set 'router.epp.grpcAllowedMethods[0]=/vllm.Control/GetModelInfo' --set router.epp.bodyFieldsSanitizationPolicy=reject \
+  --set 'router.linked.volumes[0].name=certs' --set 'router.linked.volumes[0].secret.secretName=router-certs' --set 'router.linked.volumeMounts[0].name=certs' --set 'router.linked.volumeMounts[0].mountPath=/certs' --set router.modelServers.matchLabels.tier=1
+expect_linked "endpoint selector with a number label" "$(linked_router_config '.epp.endpoint_selector')" "app=llm-instance-gateway,tier=1"
+expect_linked "front end settings of the requestHandler" "$(linked_router_config '.server | (.http_allowed_paths | join(",")) + " " + (.grpc_allowed_methods | join(",")) + " " + .body_fields_sanitization_policy')" "/v1/custom /vllm.Control/GetModelInfo reject"
+expect_linked "volumes" "$("${YQ}" -N 'select(.kind == "Deployment") | .spec.template.spec | (.volumes | map(.name) | join(",")) + " " + (.containers[0].volumeMounts | map(.name + ":" + .mountPath) | join(","))' "${linked_output}")" "config,plugins-config-volume,certs config:/etc/router,plugins-config-volume:/config,certs:/certs"
+
+# A number of a values file is a float64, unlike the int64 of --set.
+linked_number_label_values="${TEMP_DIR}/linked-number-label-values.yaml"
+cat > "${linked_number_label_values}" <<'EOF'
+router:
+  modelServers:
+    matchLabels:
+      build: 20261223
+EOF
+render_linked number-label "${linked_args[@]}" -f "${linked_number_label_values}"
+expect_linked "endpoint selector with a large number label" "$(linked_router_config '.epp.endpoint_selector')" "app=llm-instance-gateway,build=20261223"
+
+render_linked config-override "${linked_disaggregated_args[@]}" --set router.coordinator.roles.encode.enabled=true \
+  --set router.linked.config.pipeline.kv_connector=kv-shared-storage --set 'router.linked.config.pipeline.steps[0].type=encode' \
+  --set 'router.linked.config.pipeline.steps[1].type=prefill' --set 'router.linked.config.pipeline.steps[2].type=decode' --set router.linked.config.backend.timeout=30s
+expect_linked "config override" "$(linked_router_config '.pipeline.kv_connector + " " + (.pipeline.steps | map(.type) | join(",")) + " " + .backend.timeout')" "kv-shared-storage encode,prefill,decode 30s"
+expect_linked "encode profile" "$(linked_epp_config '.schedulingProfiles | map(.name) | join(",")')" "encode,prefill,decode"
+
+render_linked p2p "${linked_p2p_args[@]}"
+expect_linked "p2p NetworkPolicy" "$("${YQ}" -N 'select(.kind == "NetworkPolicy") | (.spec.podSelector.matchLabels | to_entries | map(.key + "=" + .value) | join(",")) + " " + (.spec.ingress | map((.ports | map(.port | tostring) | join("+")) + "<" + ((.from // []) | map(.podSelector.matchLabels | to_entries | map(.key + "=" + .value) | join(",")) | join("|"))) | join(" "))' "${linked_output}")" "llm-d-router-linked=release-name-router 8080+9090< 9005<llm-d-router-linked=release-name-router"
+expect_linked "p2p env and port" "$("${YQ}" -N "${linked_router} | (.env | map(.name) | join(\",\")) + \" \" + (.ports | map(.name + \":\" + (.containerPort | tostring)) | join(\",\"))" "${linked_output}")" "NAMESPACE,POD_NAME,GOMEMLIMIT,POD_IP https:8080,metrics:9090,p2p:9005"
+expect_linked "p2p peers" "$(linked_epp_config '(.plugins[] | select(.type == "k8s-peer-discovery") | .parameters.selector) + " " + .dataLayer.crossReplica.syncerPluginRef')" "llm-d-router-linked=release-name-router p2p-syncer"
+expect_linked "p2p turns the experimental plugins on" "$(linked_router_config '.epp.allow_experimental_plugins')" "true"
+
+render_linked p2p-extra-ingress "${linked_p2p_args[@]}" --set router.epp.crossReplica.p2p.port=9100 --set 'router.linked.networkPolicy.extraIngress[0].ports[0].port=6060'
+expect_linked "NetworkPolicy ports" "$("${YQ}" -N 'select(.kind == "NetworkPolicy") | .spec.ingress | map(.ports | map(.port | tostring) | join("+")) | join(" ")' "${linked_output}")" "8080+9090 9100 6060"
+
+render_linked p2p-no-network-policy "${linked_p2p_args[@]}" --set router.linked.networkPolicy.enabled=false
+expect_linked "NetworkPolicy off" "$("${YQ}" -N 'select(.kind == "NetworkPolicy") | .metadata.name' "${linked_output}")" ""
+
+render_linked p2p-null-network-policy "${linked_p2p_args[@]}" --set router.linked.networkPolicy=null
+expect_linked "NetworkPolicy for a null value" "$("${YQ}" -N 'select(.kind == "NetworkPolicy") | .spec.ingress | length' "${linked_output}")" "2"
+
+render_linked watch "${linked_args[@]}" --set router.epp.watchConfigFile=true --set router.epp.flags.feature-gates=flowControl=true
+linked_revision="$("${YQ}" -N "${linked_router} | .env[] | select(.name == \"EPP_STARTUP_CONFIG_REVISION\") | .value" "${linked_output}")"
+linked_revision_header="$("${YQ}" -N 'select(.kind == "ConfigMap" and .metadata.name == "release-name-router") | .data["default-plugins.yaml"]' "${linked_output}" | head -n 1)"
+if [[ ! "${linked_revision}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "${linked_chart}: EPP_STARTUP_CONFIG_REVISION is '${linked_revision}', want a SHA-256 value"
+  exit 1
+fi
+expect_linked "revision header of the EPP config" "${linked_revision_header}" "# llm-d-startup-config-revision: ${linked_revision}"
+expect_linked "watch_config_file and feature gates" "$(linked_router_config '(.epp.watch_config_file | tostring) + " " + (.epp.feature_gates | join(","))')" "true flowControl=true"
+
+linked_screener_values="${TEMP_DIR}/linked-screener-values.yaml"
+cat > "${linked_screener_values}" <<'EOF_LINKED_SCREENER'
+router:
+  epp:
+    pluginsConfig:
+      apiVersion: llm-d.ai/v1
+      kind: EndpointPickerConfig
+      plugins:
+        - type: disaggregatedset-rollout-screener
+          name: unset
+          parameters:
+            revisionGating:
+              mode: disabled
+        - type: disaggregatedset-rollout-screener
+          name: no-coordination
+          parameters:
+            revisionGating:
+              mode: disabled
+              disableCoordination: true
+        - type: disaggregatedset-rollout-screener
+          name: explicit
+          parameters:
+            revisionGating:
+              mode: disabled
+              localCoordination: false
+        - type: prefix-cache-scorer
+          parameters:
+EOF_LINKED_SCREENER
+render_linked local-coordination "${linked_args[@]}" -f "${linked_screener_values}"
+expect_linked "localCoordination of each screener" "$(linked_epp_config '.plugins | map(select(.type == "disaggregatedset-rollout-screener")) | map(.name + "=" + (.parameters.revisionGating | to_entries | map(.key + ":" + (.value | tostring)) | join("+"))) | join(",")')" "unset=localCoordination:true+mode:disabled,no-coordination=disableCoordination:true+mode:disabled,explicit=localCoordination:false+mode:disabled"
+
+# The router config of this render is the same as in the passthrough render.
+if [ "$(linked_checksum)" = "${linked_passthrough_checksum}" ]; then
+  echo "${linked_chart}: checksum/config does not change with the EPP config"
+  exit 1
+fi
+for other_chart in llm-d-router-gateway llm-d-router-standalone; do
+  expect_linked "${other_chart} does not set localCoordination" "$("${HELM}" template "${SCRIPT_ROOT}/config/charts/${other_chart}" "${linked_args[@]}" -f "${linked_screener_values}" | grep -c 'localCoordination: true')" "0"
+done
+
+render_linked custom-request-handler "${linked_args[@]}" -f "${linked_screener_values}" --set 'router.epp.pluginsConfig.requestHandler.httpAllowedPaths[0]=/v1/custom-config'
+expect_linked "front end path of a custom EPP config" "$(linked_router_config '.server.http_allowed_paths | join(",")')" "/v1/custom-config"
+
+# One call validates the objects of every render: each call loads the schemas again.
+if ! "${KUBECTL_VALIDATE}" "${linked_render_dir}" --local-crds "${TEMP_DIR}"; then
+  echo "Kubectl validation failed for the ${linked_chart} chart"
+  exit 1
+fi
+
+echo "Verifying the llm-d-router-linked chart rejects values that have no effect on cmd/router..."
+expect_reject "${linked_chart}" ".Values.router.modelServers.matchLabels is required"
+expect_reject "${linked_chart}" ".Values.router.linked.mode must be one of" "${linked_args[@]}" --set router.linked.mode=loopback
+expect_reject "${linked_chart}" ".Values.router.linked.port must be an integer from 1 to 65535" "${linked_args[@]}" --set router.linked.port=0
+expect_reject "${linked_chart}" ".Values.router.linked.port 9090 collides" "${linked_args[@]}" --set router.linked.port=9090
+expect_reject "${linked_chart}" ".Values.router.linked.port 9005 collides" "${linked_p2p_args[@]}" --set router.linked.port=9005
+expect_reject "${linked_chart}" ".Values.router.linked.renderAddress is required when .Values.router.linked.mode=tokenize-once" "${linked_args[@]}" --set router.linked.mode=tokenize-once
+expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps has a render step without params.address" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set 'router.linked.config.pipeline.steps[0].type=render' --set 'router.linked.config.pipeline.steps[1].type=decode'
+expect_reject "${linked_chart}" ".Values.router.linked.mode=passthrough runs no pipeline step" "${linked_args[@]}" --set router.linked.renderAddress=http://render:8000
+expect_reject "${linked_chart}" ".Values.router.linked.mode=passthrough runs no pipeline step" "${linked_args[@]}" --set 'router.linked.config.pipeline.steps[0].type=decode'
+expect_reject "${linked_chart}" ".Values.router.linked.renderAddress has no effect with router.linked.config.pipeline.steps" "${linked_disaggregated_args[@]}" --set router.linked.renderAddress=http://render:8000 --set 'router.linked.config.pipeline.steps[0].type=decode'
+expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps has the step type prefill, which requires .Values.router.linked.mode=disaggregated" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set 'router.linked.config.pipeline.steps[0].type=prefill' --set 'router.linked.config.pipeline.steps[1].type=decode'
+expect_reject "${linked_chart}" ".Values.router.linked.mode=disaggregated uses the header-profile-handler plugin" "${linked_args[@]}" --set router.linked.mode=disaggregated
+expect_reject "${linked_chart}" ".Values.router.coordinator.roles.prefill.epp is not supported in the llm-d-router-linked chart" "${linked_disaggregated_args[@]}" --set router.coordinator.roles.prefill.epp.replicas=2
+expect_reject "${linked_chart}" ".Values.router.epp.flags.v is not supported in the llm-d-router-linked chart" "${linked_args[@]}" --set router.epp.flags.v=4
+expect_reject "${linked_chart}" ".Values.router.coordinator.roles.decode must be enabled" "${linked_disaggregated_args[@]}" --set router.coordinator.roles.decode.enabled=false
+expect_reject "${linked_chart}" ".Values.router.coordinator.roles.decode must be enabled" "${linked_disaggregated_args[@]}" --set router.coordinator=null
+expect_reject "${linked_chart}" ".Values.router.linked.mode=disaggregated has the step type prefill, but .Values.router.coordinator.roles.prefill is not enabled" "${linked_disaggregated_args[@]}" --set router.coordinator.roles.prefill.enabled=false
+expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps has the step type encode, which requires .Values.router.linked.mode=disaggregated" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set 'router.linked.config.pipeline.steps[0].type=encode' --set 'router.linked.config.pipeline.steps[1].type=decode'
+expect_reject "${linked_chart}" ".Values.router.linked.podAnnotations must not set chart-owned annotation \"checksum/config\"" "${linked_args[@]}" --set 'router.linked.podAnnotations.checksum/config=unchanged'
+expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps must be a list" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.config.pipeline.steps=false
+expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps must be a list" "${linked_args[@]}" --set router.linked.config.pipeline.steps=null
+expect_reject "${linked_chart}" ".Values.router.linked.renderAddress must be an http or https URL with a host, got \"render:8000\"" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.renderAddress=render:8000
+expect_reject "${linked_chart}" ".Values.router.linked.renderAddress must be an http or https URL with a host, got \"http://:8000\"" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.renderAddress=http://:8000
+expect_reject "${linked_chart}" "invalid port \":bad\" after host" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.renderAddress=http://render:bad
+expect_reject "${linked_chart}" "params.address of the render step in .Values.router.linked.config.pipeline.steps must be an http or https URL with a host, got \"http://\"" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set 'router.linked.config.pipeline.steps[0].type=render' --set 'router.linked.config.pipeline.steps[0].params.address=http://' --set 'router.linked.config.pipeline.steps[1].type=decode'
+expect_reject "${linked_chart}" ".Values.router.linked.env must not set COORDINATOR_SERVER_LISTEN_ADDR: use router.linked.port" "${linked_args[@]}" --set 'router.linked.env[0].name=COORDINATOR_SERVER_LISTEN_ADDR' --set 'router.linked.env[0].value=:8181'
+expect_reject "${linked_chart}" ".Values.router.linked.env must not set COORDINATOR_GATEWAY_ADDRESS" "${linked_args[@]}" --set 'router.linked.env[0].name=COORDINATOR_GATEWAY_ADDRESS' --set 'router.linked.env[0].value=http://gw'
+expect_reject "${linked_chart}" ".Values.router.epp.pluginsConfigFile must name a file of the chart ConfigMap" "${linked_args[@]}" --set router.epp.pluginsConfigFile=missing.yaml
+expect_reject "${linked_chart}" "apply to the built-in EPP configs only" "${linked_args[@]}" -f "${linked_screener_values}" --set 'router.clientHTTPAdditionalPaths[0]=/v1/custom'
+expect_reject "${linked_chart}" ".Values.router.linked.podLabels must not set chart-owned label \"llm-d-router-linked\"" "${linked_args[@]}" --set router.linked.podLabels.llm-d-router-linked=x
+expect_reject "${linked_chart}" ".Values.router.epp.bodyFieldsSanitizationPolicy must be one of" "${linked_args[@]}" --set router.epp.bodyFieldsSanitizationPolicy=drop
+expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps has the step type encode" "${linked_disaggregated_args[@]}" --set 'router.linked.config.pipeline.steps[0].type=encode' --set 'router.linked.config.pipeline.steps[1].type=decode'
+expect_reject "${linked_chart}" ".Values.router.linked.mode=disaggregated requires the built-in default-plugins.yaml" "${linked_disaggregated_args[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml
+# Each line is a values path that the chart rejects, a --set argument that sets it, and the start of the reason in the message.
+while read -r linked_path linked_setting linked_reason; do
+  expect_reject "${linked_chart}" ".Values.${linked_path} is not supported in the llm-d-router-linked chart: ${linked_reason}" "${linked_args[@]}" --set "${linked_setting}"
+done <<'EOF_LINKED_UNSUPPORTED'
+router.inferencePool.create router.inferencePool.create=true cmd/router selects the model server pods
+router.inferenceObjectives router.inferenceObjectives[0].name=a the release has no InferencePool
+router.callerAuth.secretName router.callerAuth.secretName=caller the pipeline calls the engine inside the router process
+router.proxy.enabled router.proxy.enabled=true cmd/router sends each call to the pod
+router.coordinator.enabled router.coordinator.enabled=true cmd/router runs the Coordinator pipeline
+router.coordinator.eppTopology router.coordinator.eppTopology=perRole one engine schedules every role
+router.latencyPredictor.enabled router.latencyPredictor.enabled=true the router pod has no sidecar
+router.tokenizer.enabled router.tokenizer.enabled=true the router pod has no sidecar
+router.epp.haMode router.epp.haMode=active-active the replicas of the router are all active
+router.epp.autoscaling.enabled router.epp.autoscaling.enabled=true use router.linked.replicas
+router.epp.podDisruptionBudget.enabled router.epp.podDisruptionBudget.enabled=true the chart renders no PodDisruptionBudget
+router.epp.replicas router.epp.replicas=2 use router.linked.replicas
+router.epp.env router.epp.env[0].name=A use router.linked.env
+router.epp.podSecurityContext router.epp.podSecurityContext.runAsNonRoot=true use router.linked.podSecurityContext
+router.epp.securityContext router.epp.securityContext.readOnlyRootFilesystem=true use router.linked.securityContext
+router.epp.nodeSelector router.epp.nodeSelector.a=b use router.linked.nodeSelector
+router.epp.affinity router.epp.affinity.nodeAffinity.a=b use router.linked.affinity
+router.epp.tolerations router.epp.tolerations[0].key=a use router.linked.tolerations
+router.epp.topologySpreadConstraints router.epp.topologySpreadConstraints[0].maxSkew=1 use router.linked.topologySpreadConstraints
+router.epp.priorityClassName router.epp.priorityClassName=high use router.linked.priorityClassName
+router.epp.podLabels router.epp.podLabels.a=b use router.linked.podLabels
+router.epp.podAnnotations router.epp.podAnnotations.a=b use router.linked.podAnnotations
+router.epp.lifecycle router.epp.lifecycle.preStop.sleep.seconds=1 use router.linked.lifecycle
+router.epp.terminationGracePeriodSeconds router.epp.terminationGracePeriodSeconds=10 use router.linked.terminationGracePeriodSeconds
+router.epp.volumes router.epp.volumes[0].name=a use router.linked.volumes
+router.epp.volumeMounts router.epp.volumeMounts[0].name=a use router.linked.volumeMounts
+router.epp.extraContainerPorts router.epp.extraContainerPorts[0].name=a the router Deployment has no such value
+router.epp.deploymentStrategy router.epp.deploymentStrategy.type=Recreate the router Deployment has no such value
+router.epp.minReadySeconds router.epp.minReadySeconds=5 the router Deployment has no such value
+EOF_LINKED_UNSUPPORTED
+# Each line is a config key that the chart rejects and a --set argument, relative to router.linked.config, that sets it.
+while read -r linked_path linked_setting; do
+  expect_reject "${linked_chart}" ".Values.router.linked.config.${linked_path} must not be set" "${linked_args[@]}" --set "router.linked.config.${linked_setting}"
+done <<'EOF_LINKED_OWNED'
+gateway gateway.address=http://gw
+tracing tracing=true
+server.loopback server.loopback.port=1
+server.listen_addr server.listen_addr=:1
+server.secure_serving server.secure_serving=false
+server.metrics_port server.metrics_port=1
+server.metrics_endpoint_auth server.metrics_endpoint_auth=false
+server.http_allowed_paths server.http_allowed_paths[0]=/v1/custom
+server.grpc_allowed_methods server.grpc_allowed_methods[0]=/a.B/C
+server.body_fields_sanitization_policy server.body_fields_sanitization_policy=reject
+epp.config_file epp.config_file=/x
+epp.config_text epp.config_text=x
+epp.watch_config_file epp.watch_config_file=true
+epp.allow_experimental_plugins epp.allow_experimental_plugins=true
+epp.feature_gates epp.feature_gates[0]=flowControl=true
+epp.pool_name epp.pool_name=pool
+epp.endpoint_selector epp.endpoint_selector=a=b
+epp.endpoint_target_ports epp.endpoint_target_ports[0]=1
+EOF_LINKED_OWNED
+expect_reject "${linked_chart}" "EPP_REDIS_PASSWORD is reserved" "${linked_args[@]}" --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=redis --set router.epp.crossReplica.redis.address=redis:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set 'router.linked.env[0].name=EPP_REDIS_PASSWORD' --set 'router.linked.env[0].value=x'
+expect_reject "${linked_chart}" "EPP_STARTUP_CONFIG_REVISION is reserved" "${linked_args[@]}" --set router.epp.watchConfigFile=true --set 'router.linked.env[0].name=EPP_STARTUP_CONFIG_REVISION' --set 'router.linked.env[0].value=x'
