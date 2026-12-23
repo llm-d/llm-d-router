@@ -665,6 +665,8 @@ With one, replicas share it as follows:
    Deployments sharing a store need different plugin names or selectors.
 2. **Values.** Each replica publishes its table as 64 fixed shard IDs (`00`
    to `3f`; a key lives in shard `key mod 64`).
+   Keep a `p2p-syncer`'s `maxEntriesPerKey` (default `16384`) at `64` or more:
+   below that, a replica never holds every peer shard at once.
    Every replica publishes every ID, so the p2p syncer, which accepts only IDs
    a replica sends itself, receives every peer shard.
 3. **Publishing.** Every 250ms a replica sends the shards holding a new
