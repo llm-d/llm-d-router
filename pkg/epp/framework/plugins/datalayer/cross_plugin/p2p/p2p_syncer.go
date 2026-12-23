@@ -526,10 +526,6 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	}
 
 	singleOwner := spec.Ownership == fwkdl.OwnershipSingleOwner
-	if singleOwner {
-		// A replica that owns no endpoint never has a value to take the type from.
-		s.registerSpec(spec, spec.Aggregate(nil))
-	}
 	var firstVal fwkdl.Cloneable
 	hasFirst := false
 	if s.protocolVersion == protocolVersionV2 && !singleOwner && ctx.Err() == nil {
@@ -552,6 +548,10 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		}
 	}
 	s.sendMu.Unlock()
+	if singleOwner && sent == nil {
+		// A replica that owns no endpoint never has a value to take the type from.
+		s.registerSpec(spec, spec.Aggregate(nil))
+	}
 
 	values := make(map[string][]byte)
 	var unheld []string
@@ -595,8 +595,8 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	if len(values) == 0 {
 		return failures
 	}
-	// recordSent creates the key's sent map only after registration.
-	if sent == nil {
+	// recordSent and receiveOnly create the key's sent map only after registration.
+	if sent == nil && !singleOwner {
 		s.registerSpec(spec, prototype)
 	}
 	// recordSent runs before the values are queued. syncLink drains a link's
@@ -816,9 +816,17 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 func (s *P2PSyncer) receiveOnly(key fwkdl.StateKey, endpointIDs []string) error {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
+	if s.sent[key] == nil {
+		s.sent[key] = make(map[string]*sentValue)
+	}
 	var removed []string
 	for _, endpointID := range endpointIDs {
-		s.cache.LoadOrStore(s.cacheKey(key, endpointID), &aggregateCacheEntry{})
+		// Runs every cycle for every endpoint another replica owns, so do not
+		// allocate an entry that already exists.
+		ck := s.cacheKey(key, endpointID)
+		if _, ok := s.cache.Load(ck); !ok {
+			s.cache.LoadOrStore(ck, &aggregateCacheEntry{})
+		}
 		if s.sent[key][endpointID] != nil {
 			delete(s.sent[key], endpointID)
 			removed = append(removed, endpointID)

@@ -40,8 +40,9 @@ type CrossReplicaSyncer interface {
 	Set(ctx context.Context, spec CrossReplicaSpec, endpointID string) error
 
 	// Get reads the live local value for endpointID and combines it with the
-	// prepared peer aggregate.
-	Get(ctx context.Context, spec CrossReplicaSpec, endpointID string) (any, bool, error)
+	// prepared peer aggregate. With OwnershipSingleOwner, ok is false and the
+	// value nil when neither this replica nor a peer holds a value.
+	Get(ctx context.Context, spec CrossReplicaSpec, endpointID string) (value any, ok bool, err error)
 
 	// Delete removes this replica's value for endpointID.
 	Delete(ctx context.Context, key StateKey, endpointID string) error

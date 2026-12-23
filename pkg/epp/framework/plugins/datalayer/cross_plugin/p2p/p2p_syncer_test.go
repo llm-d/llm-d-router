@@ -643,6 +643,20 @@ func TestSingleOwnerKey(t *testing.T) {
 	}
 }
 
+func TestSingleOwnerRegistersItsKeyOnce(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	spec := newLoads().singleOwnerSpec()
+	aggregate, calls := spec.Aggregate, 0
+	spec.Aggregate = func(values []any) any {
+		calls++
+		return aggregate(values)
+	}
+	for range 3 {
+		require.Empty(t, s.SetBatch(t.Context(), spec, []string{testEndpointID}, time.Second))
+	}
+	assert.Equal(t, 1, calls, "only the first SetBatch builds the empty value that registers the key")
+}
+
 func TestSingleOwnerRemovesItsValuesInOneMessage(t *testing.T) {
 	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
 	link := &peerLink{}

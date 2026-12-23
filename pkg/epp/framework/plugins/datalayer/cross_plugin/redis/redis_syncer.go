@@ -86,7 +86,10 @@ type RedisSyncer struct {
 	stateTTL        time.Duration
 	coordinationTTL time.Duration
 	cache           sync.Map
-	replicas        replicaCounts
+	// published holds the hash keys of the single-owner values this replica
+	// wrote and has not removed yet.
+	published sync.Map
+	replicas  replicaCounts
 }
 
 type aggregateCacheEntry struct {
@@ -383,25 +386,37 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 	type publication struct {
 		endpointID string
 		value      any
+		removes    bool // the transaction removes this replica's field
 		commands   []goredis.Cmder
 		result     *goredis.MapStringStringCmd
 	}
 	publications := make([]publication, 0, len(chunk))
 	singleOwner := spec.Ownership == fwkdl.OwnershipSingleOwner
+	var emptyValue any
 	for _, endpointID := range chunk {
 		hashKey := s.hashKey(spec.StateKey, endpointID)
 		var value any = spec.Read(endpointID)
 		var commands []goredis.Cmder
+		removes := false
 		if value == nil && singleOwner {
 			// No local value: remove the one published before, take the type of
 			// the peers' values from an empty aggregate, and read them below.
-			value = spec.Aggregate(nil)
-			commands = append(commands, pipe.HDel(ctx, hashKey, s.replicaID))
+			if emptyValue == nil {
+				emptyValue = spec.Aggregate(nil)
+			}
+			value = emptyValue
+			if _, removes = s.published.Load(hashKey); removes {
+				commands = append(commands, pipe.HDel(ctx, hashKey, s.replicaID))
+			}
 		} else {
 			data, err := crossreplica.EncodeValue(value)
 			if err != nil {
 				failures[endpointID] = fmt.Errorf("redis-syncer: encode: %w", err)
 				continue
+			}
+			if singleOwner {
+				// Before Exec, because a failed Exec may have written the field.
+				s.published.Store(hashKey, struct{}{})
 			}
 			hset := pipe.HSet(ctx, hashKey, s.replicaID, data)
 			hpexpire := pipe.HPExpire(ctx, hashKey, ttl, s.replicaID)
@@ -410,7 +425,7 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 		}
 		result := pipe.HGetAll(ctx, hashKey)
 		publications = append(publications, publication{
-			endpointID: endpointID, value: value,
+			endpointID: endpointID, value: value, removes: removes,
 			commands: append(commands, result), result: result,
 		})
 	}
@@ -437,6 +452,9 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 			continue
 		}
 		hashKey := s.hashKey(spec.StateKey, publication.endpointID)
+		if publication.removes {
+			s.published.Delete(hashKey)
+		}
 		// One field per hash says nothing about how many replicas are live.
 		if !singleOwner {
 			s.observeReplicas(hashKey, publication.result.Val())
@@ -506,6 +524,7 @@ func (s *RedisSyncer) Get(ctx context.Context, spec fwkdl.CrossReplicaSpec, endp
 func (s *RedisSyncer) delete(ctx context.Context, key fwkdl.StateKey, endpointID string) error {
 	hashKey := s.hashKey(key, endpointID)
 	s.cache.Delete(hashKey)
+	s.published.Delete(hashKey)
 	if s.draining.Load() {
 		return s.client.HDel(ctx, hashKey, s.replicaID, drainingPrefix+s.replicaID).Err()
 	}

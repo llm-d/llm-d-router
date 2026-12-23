@@ -168,6 +168,54 @@ func TestSingleOwnerKey(t *testing.T) {
 	require.False(t, ok, "a hash with one field does not count replicas")
 }
 
+func TestSingleOwnerRemovesOnlyWhatItWrote(t *testing.T) {
+	server := miniredis.RunT(t)
+	syncer, _ := newTestSyncer(t, server, testReplicaID)
+	removals := 0
+	var execErr error // returned after the transaction ran
+	syncer.client.AddHook(batchPipelineHook{run: func(ctx context.Context, cmds []goredis.Cmder, next goredis.ProcessPipelineHook) error {
+		for _, cmd := range cmds {
+			if cmd.Name() == "hdel" {
+				removals++
+			}
+		}
+		if err := next(ctx, cmds); err != nil {
+			return err
+		}
+		return execErr
+	}})
+	held, aggregates := false, 0
+	spec := batchIntSpec()
+	spec.Ownership = fwkdl.OwnershipSingleOwner
+	spec.Read = func(string) fwkdl.Cloneable {
+		if !held {
+			return nil
+		}
+		return cloneableInt(4)
+	}
+	spec.Aggregate = func(values []any) any {
+		aggregates++
+		return sumCloneableInts(values)
+	}
+	ids := batchEndpointIDs(3)
+
+	require.Empty(t, syncer.SetBatch(t.Context(), spec, ids, time.Second))
+	assert.Zero(t, removals, "nothing to remove before the first write")
+	assert.Equal(t, 1, aggregates, "one empty value for all endpoints of a chunk")
+
+	// The write reaches Redis, but its result does not reach the syncer.
+	held, execErr = true, io.ErrUnexpectedEOF
+	require.Len(t, syncer.SetBatch(t.Context(), spec, ids, time.Second), len(ids))
+	held, execErr = false, nil
+	require.Empty(t, syncer.SetBatch(t.Context(), spec, ids, time.Second))
+	assert.Equal(t, len(ids), removals)
+	for _, id := range ids {
+		assert.False(t, server.Exists(syncer.hashKey(spec.StateKey, id)))
+	}
+	require.Empty(t, syncer.SetBatch(t.Context(), spec, ids, time.Second))
+	assert.Equal(t, len(ids), removals, "values are removed once")
+}
+
 func TestSetBatchEndpointFailures(t *testing.T) {
 	server := miniredis.RunT(t)
 	syncer, _ := newTestSyncer(t, server, testReplicaID)
