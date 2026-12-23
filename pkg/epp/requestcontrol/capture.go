@@ -45,7 +45,18 @@ func (d *Director) captureDecision(ctx context.Context, request *fwksched.Infere
 		return nil
 	}
 	records := decisionRecords(ctx, request, result, session.BlockSize(), time.Now())
-	return session.Hold(records, result.PrimaryProfileName)
+	return session.Hold(records, cachedTokensProfile(result))
+}
+
+// cachedTokensProfile names the profile whose pick the response's cached
+// tokens describe. When the request ran prefill, that is the prefill profile:
+// decode's own count would include the blocks it received, so the response
+// carries prefill's. Otherwise it is the primary profile.
+func cachedTokensProfile(result *fwksched.SchedulingResult) string {
+	if result.PrefillProfile().FirstEndpoint() != nil {
+		return result.PrefillProfileName
+	}
+	return result.PrimaryProfileName
 }
 
 // decisionRecords returns one record per profile of result, in profile name

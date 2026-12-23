@@ -240,10 +240,10 @@ func (s *Session) Done() <-chan struct{} {
 }
 
 // Hold returns the records of a sampled decision, for Finish to write when
-// the response ends. primaryProfile names the profile whose endpoint serves
-// the response.
-func (s *Session) Hold(records []Record, primaryProfile string) *Pending {
-	return &Pending{session: s, records: records, primary: primaryProfile}
+// the response ends. measuredProfile names the profile whose pick the
+// response's cached tokens describe.
+func (s *Session) Hold(records []Record, measuredProfile string) *Pending {
+	return &Pending{session: s, records: records, measured: measuredProfile}
 }
 
 // Status returns the capture's state, bounds and counters.
@@ -392,16 +392,17 @@ func (s *Session) stop(reason string) {
 type Pending struct {
 	session *Session
 	records []Record
-	primary string
+	// measured is the profile that EngineCachedTokens belongs to.
+	measured string
 }
 
 // Finish queues the records for writing, with engineCachedTokens on the
-// record of the primary profile. It never blocks: when the queue is full the
+// record of the measured profile. It never blocks: when the queue is full the
 // records are dropped, and when the capture has stopped they are unfinished;
 // Status counts both.
 func (p *Pending) Finish(engineCachedTokens *int) {
 	for i := range p.records {
-		if p.records[i].Profile == p.primary {
+		if p.records[i].Profile == p.measured {
 			p.records[i].EngineCachedTokens = engineCachedTokens
 		}
 	}

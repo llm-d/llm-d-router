@@ -39,6 +39,10 @@ go run ./tools/doctor analyze --fleet-kv-blocks 20000 capture.ndjson
 
 A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens a prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
 
+When a request ran prefill, the response carries the prefill worker's cached tokens, because decode's own count would include the blocks it received. The prefill record holds them, next to the prediction for the same endpoint, and the decode record has none: use `doctor analyze --profile prefill`. The count can still be decode's, which makes the prefill rate read too high, if the prefill worker reports none (vLLM needs `--enable-prompt-tokens-details`) or Mooncake runs over vLLM gRPC. Behind the coordinator, prefill and decode are separate requests, and the decode record has decode's count.
+
+A scheduling attempt that finds no endpoint has no record and is not in the status's `decisions`, so `doctor analyze` does not count it as failed. `llm_d_epp_scheduler_failures_total` counts these attempts by reason.
+
 ## Access control
 
 The endpoints share the metrics/admin server with `/metrics` and [`/debug/plugins/state`](plugin_debug.md), so the same exposure rules apply. A client's service account needs RBAC for the four paths as `nonResourceURLs`, with verb `get` for `status` and `records` and `post` for `start` and `stop`. The [log-level endpoint's RBAC example](log_level_debug.md#minimal-rbac-example) shows the shape.

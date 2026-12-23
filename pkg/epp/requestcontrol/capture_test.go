@@ -50,6 +50,7 @@ func captureTestRequest(tokens []uint32) *fwksched.InferenceRequest {
 		TargetModel: "model",
 		Headers:     map[string]string{},
 		Body: &fwkrequest.InferenceRequestBody{
+			Model:            "model",
 			TokenizedRequest: fwkrequest.NewTokenizedRequest([][]uint32{tokens}),
 		},
 	}
@@ -68,12 +69,21 @@ func singleProfileResult(picked fwksched.Endpoint, candidates ...fwksched.Endpoi
 	}
 }
 
-func newCaptureTestRequestContext(request *fwksched.InferenceRequest) *RequestContext {
-	return &RequestContext{
-		Request:           &Request{Headers: map[string]string{}},
-		Response:          &Response{Headers: map[string]string{}},
-		SchedulingRequest: request,
-	}
+// captureRequest sends request through a director that schedules with scheduler
+// and samples into recorder, and ends its response with usage.
+func captureRequest(t *testing.T, recorder *capture.Recorder, scheduler Scheduler,
+	request *fwksched.InferenceRequest, usage fwkrequest.Usage) {
+	t.Helper()
+	director, ctx := newSinglePodDirectorWith(t, scheduler, NewConfig())
+	director.SetCaptureRecorder(recorder)
+	reqCtx, err := director.HandleRequest(ctx, &RequestContext{
+		Request:  &Request{ID: request.RequestID, Headers: request.Headers},
+		Response: &Response{Headers: map[string]string{}},
+	}, request.Body)
+	require.NoError(t, err)
+	reqCtx.Usage = usage
+	director.HandleResponseBody(ctx, reqCtx, true)
+	require.Nil(t, reqCtx.Capture)
 }
 
 // readCapture reads a stopped capture's NDJSON.
@@ -92,12 +102,10 @@ func readCapture(t *testing.T, session *capture.Session) ([]byte, []capture.Reco
 	return out.Bytes(), records
 }
 
-func TestCaptureDecision_RecordsEachProfile(t *testing.T) {
+func TestHandleRequest_CapturesEachProfile(t *testing.T) {
 	var recorder capture.Recorder
 	session, err := recorder.Start(capture.Config{BlockSize: 4})
 	require.NoError(t, err)
-	director := NewDirectorWithConfig(nil, &mockScheduler{}, nil, nil, NewConfig(), "")
-	director.SetCaptureRecorder(&recorder)
 
 	// Ten tokens in blocks of four: the third block is partial.
 	request := captureTestRequest([]uint32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
@@ -105,6 +113,7 @@ func TestCaptureDecision_RecordsEachProfile(t *testing.T) {
 	decodeA.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(2, 3, 4))
 	result := &fwksched.SchedulingResult{
 		PrimaryProfileName: "decode",
+		PrefillProfileName: "prefill",
 		ProfileResults: map[string]*fwksched.ProfileRunResult{
 			"decode": {
 				TargetEndpoints: []fwksched.Endpoint{decodeA},
@@ -120,12 +129,8 @@ func TestCaptureDecision_RecordsEachProfile(t *testing.T) {
 		},
 	}
 
-	reqCtx := newCaptureTestRequestContext(request)
-	reqCtx.Capture = director.captureDecision(t.Context(), request, result)
-	require.NotNil(t, reqCtx.Capture)
-	reqCtx.Usage = fwkrequest.Usage{PromptTokens: 10, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 8}}
-	director.HandleResponseBody(t.Context(), reqCtx, true)
-	require.Nil(t, reqCtx.Capture)
+	captureRequest(t, &recorder, &mockScheduler{scheduleResults: result}, request,
+		fwkrequest.Usage{PromptTokens: 10, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 8}})
 	recorder.Stop()
 
 	_, records := readCapture(t, session)
@@ -148,27 +153,26 @@ func TestCaptureDecision_RecordsEachProfile(t *testing.T) {
 	require.Equal(t, 4, decode.BlockSize)
 	require.Equal(t, wantHashes, decode.BlockHashes)
 	require.Equal(t, ptr.To(8), decode.PredictedCachedTokens)
-	require.Equal(t, ptr.To(8), decode.EngineCachedTokens)
+	require.Nil(t, decode.EngineCachedTokens)
 
 	require.Equal(t, "prefill", prefillRecord.Profile)
 	require.Equal(t, []string{"ns/prefill-a"}, prefillRecord.Candidates)
 	require.Equal(t, "ns/prefill-a", prefillRecord.Endpoint)
 	require.Equal(t, wantHashes, prefillRecord.BlockHashes)
 	require.Nil(t, prefillRecord.PredictedCachedTokens)
-	require.Nil(t, prefillRecord.EngineCachedTokens)
+	require.Equal(t, ptr.To(8), prefillRecord.EngineCachedTokens)
 }
 
-func TestCaptureDecision_PredictionBoundedByPrompt(t *testing.T) {
+func TestHandleRequest_CapturesPredictionBoundedByPrompt(t *testing.T) {
 	var recorder capture.Recorder
 	session, err := recorder.Start(capture.Config{BlockSize: 4})
 	require.NoError(t, err)
-	director := &Director{captureRecorder: &recorder}
 
 	// Three blocks match, but the last holds two of the prompt's ten tokens.
 	request := captureTestRequest([]uint32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
 	endpoint := captureTestEndpoint("pod-a")
 	endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(3, 3, 4))
-	director.captureDecision(t.Context(), request, singleProfileResult(endpoint, endpoint)).Finish(nil)
+	captureRequest(t, &recorder, &mockScheduler{scheduleResults: singleProfileResult(endpoint, endpoint)}, request, fwkrequest.Usage{})
 	recorder.Stop()
 
 	_, records := readCapture(t, session)
@@ -177,7 +181,7 @@ func TestCaptureDecision_PredictionBoundedByPrompt(t *testing.T) {
 	require.Nil(t, records[0].EngineCachedTokens)
 }
 
-func TestCaptureRecords_HoldNoPromptHeadersOrSessionID(t *testing.T) {
+func TestHandleRequest_CapturesNoPromptHeadersOrSessionID(t *testing.T) {
 	const (
 		promptText = "summarize the kestrel quarterly numbers"
 		sessionID  = "session-7f3a9c"
@@ -186,7 +190,6 @@ func TestCaptureRecords_HoldNoPromptHeadersOrSessionID(t *testing.T) {
 	var recorder capture.Recorder
 	session, err := recorder.Start(capture.Config{BlockSize: 4})
 	require.NoError(t, err)
-	director := &Director{captureRecorder: &recorder}
 
 	request := captureTestRequest([]uint32{11, 12, 13, 14, 15, 16, 17, 18})
 	request.Headers = map[string]string{"x-session-id": sessionID, "authorization": authHeader}
@@ -194,11 +197,13 @@ func TestCaptureRecords_HoldNoPromptHeadersOrSessionID(t *testing.T) {
 		Prompt: fwkrequest.Prompt{Raw: promptText, Strings: []string{promptText}},
 	}
 	endpoint := captureTestEndpoint("pod-a")
-	director.captureDecision(t.Context(), request, singleProfileResult(endpoint, endpoint)).Finish(ptr.To(4))
+	captureRequest(t, &recorder, &mockScheduler{scheduleResults: singleProfileResult(endpoint, endpoint)}, request,
+		fwkrequest.Usage{PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}})
 	recorder.Stop()
 
 	raw, records := readCapture(t, session)
 	require.Len(t, records, 1)
+	require.Equal(t, ptr.To(4), records[0].EngineCachedTokens)
 	for _, secret := range []string{promptText, "kestrel", sessionID, authHeader, "sk-test"} {
 		require.NotContains(t, string(raw), secret)
 	}

@@ -821,10 +821,10 @@ func TestValidateSchedulingCaptureAuth(t *testing.T) {
 		mTLS         bool
 		wantErr      error
 	}{
-		{name: "capture with endpoint auth", capture: true, endpointAuth: true},
-		{name: "capture without auth", capture: true, wantErr: errSchedulingCaptureWithoutAuth},
-		{name: "capture with mTLS only", capture: true, mTLS: true, wantErr: errSchedulingCaptureWithoutAuth},
-		{name: "no capture, no auth"},
+		{name: "capture_with_endpoint_auth", capture: true, endpointAuth: true},
+		{name: "capture_without_auth", capture: true, wantErr: errSchedulingCaptureWithoutAuth},
+		{name: "capture_with_mtls_only", capture: true, mTLS: true, wantErr: errSchedulingCaptureWithoutAuth},
+		{name: "no_capture_and_no_auth"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

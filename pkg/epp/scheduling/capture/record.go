@@ -51,6 +51,7 @@ type Record struct {
 	// producer ran.
 	PredictedCachedTokens *int `json:"predictedCachedTokens,omitempty"`
 	// EngineCachedTokens is the usage.prompt_tokens_details.cached_tokens the
-	// engine returned. Nil when the response did not carry it.
+	// engine returned. Nil when the response did not carry it. When the
+	// request ran prefill, only the prefill profile's record holds it.
 	EngineCachedTokens *int `json:"engineCachedTokens,omitempty"`
 }

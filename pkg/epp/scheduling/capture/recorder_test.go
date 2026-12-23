@@ -238,22 +238,22 @@ func TestPending_FinishDropsWhenQueueIsFull(t *testing.T) {
 	require.Equal(t, int64(5), s.Status().Dropped)
 }
 
-func TestPending_FinishSetsEngineCachedTokensOnPrimaryProfile(t *testing.T) {
+func TestPending_FinishSetsEngineCachedTokensOnMeasuredProfile(t *testing.T) {
 	var r Recorder
 	s, err := r.Start(Config{})
 	require.NoError(t, err)
 	decode, prefill := testRecord(0), testRecord(0)
 	decode.Profile, prefill.Profile = "decode", "prefill"
 	cached := 48
-	s.Hold([]Record{decode, prefill}, "decode").Finish(&cached)
+	s.Hold([]Record{decode, prefill}, "prefill").Finish(&cached)
 	r.Stop()
 
 	records := readAll(t, s)
 	require.Len(t, records, 2)
 	require.Equal(t, "decode", records[0].Profile)
-	require.Equal(t, &cached, records[0].EngineCachedTokens)
+	require.Nil(t, records[0].EngineCachedTokens)
 	require.Equal(t, "prefill", records[1].Profile)
-	require.Nil(t, records[1].EngineCachedTokens)
+	require.Equal(t, &cached, records[1].EngineCachedTokens)
 }
 
 func TestPending_FinishAfterStopCountsUnfinished(t *testing.T) {
