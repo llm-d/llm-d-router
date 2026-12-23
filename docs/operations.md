@@ -425,6 +425,11 @@ Priority Routing is the recommended Active-Passive configuration in standalone s
 * **Priority 0 (Primary / Active)**: Handles 100% of steady-state scheduling traffic.
 * **Priority 1 (Standby / Passive)**: Warm standby pods ready to accept failover traffic upon primary pod failure.
 
+The mode is rendered by the `llm-d-router-standalone` chart only, and requires
+`router.proxy.mode: service` with `router.proxy.proxyType: envoy`. The per-standby Services and the
+priority tiers that reach them are rendered only in the Envoy proxy config, so any other chart or
+proxy type fails the render.
+
 #### Architecture and Failover Mechanics
 
 1. **Deterministic Endpoint Discovery**: Envoy resolves primary pods through the StatefulSet headless Service so it can health-check each new primary IP separately. Each standby has a ClusterIP Service (`<release>-epp-standby-<ordinal>`) that selects one pod by `statefulset.kubernetes.io/pod-name`. When Kubernetes replaces the standby, the Service keeps its address, so Envoy can reach the replacement even if DNS still returns the old pod IP for the ordinal. Failover still depends on Service endpoint propagation and a passing health check.
@@ -452,6 +457,7 @@ router:
 | Parameter | Default | Description |
 |---|---|---|
 | `router.proxy.mode` | `sidecar` | Must be set to `service` to enable Priority Routing. |
+| `router.proxy.proxyType` | `envoy` | Must stay `envoy`; Agentgateway renders no per-standby Services. |
 | `router.epp.haMode` | `none` | Must be set to `priority-routing` to enable Envoy Priority Routing for the `ext_proc` cluster. |
 | `router.proxy.priorityRouting.primaryReplicas` | `1` | Number of active EPP pod ordinals in Priority 0. |
 | `router.proxy.priorityRouting.standbyReplicas` | `1` | Number of warm standby EPP pod ordinals in Priority 1. |

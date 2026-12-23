@@ -195,6 +195,9 @@ a replica count or a crossReplica that it also sets.
   {{- if and (eq $mode "priority-routing") (ne (include "llm-d-router.proxyMode" .) "service") -}}
     {{- fail "router.epp.haMode=priority-routing requires router.proxy.mode=service: the primary and standby Services are reached through the proxy Deployment." -}}
   {{- end -}}
+  {{- if and (eq $mode "priority-routing") (ne (include "llm-d-router.proxyType" .) "envoy") -}}
+    {{- fail "router.epp.haMode=priority-routing requires router.proxy.proxyType=envoy: the per-standby Services, and the priority levels that reach them, are rendered only in the Envoy proxy config." -}}
+  {{- end -}}
   {{- if and (eq $mode "gke-preferred-backends") $standalone -}}
     {{- fail "router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart, which renders the GCPBackendPolicy that carries backendPreference. router.epp.haMode=priority-routing with router.proxy.mode=service is this chart's hot-standby mode." -}}
   {{- end -}}

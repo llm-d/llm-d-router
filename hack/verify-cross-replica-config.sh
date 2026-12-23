@@ -272,6 +272,9 @@ EOF
       --set router.epp.haMode=gke-preferred-backends
     assert_rejected 'router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart' \
       --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
+    assert_rejected 'router.epp.haMode=priority-routing requires router.proxy.proxyType=envoy' \
+      --set router.epp.haMode=priority-routing --set router.proxy.mode=service \
+      --set router.proxy.proxyType=agentgateway --set router.inferencePool.create=false
   fi
   if [[ ${chart} == llm-d-router-standalone ]]; then
     # A per-role EPP is reached through its own discovery Service, so neither StatefulSet mode

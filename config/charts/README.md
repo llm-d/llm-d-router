@@ -271,13 +271,16 @@ Core settings for the Endpoint Picker Proxy (EPP) container and pod, including s
 > `none` accepts one replica only. It rejects `router.epp.replicas > 1`, `crossReplica.enabled: true`,
 > `autoscaling.enabled: true` and `router.epp.flags.ha-enable-leader-election: true`, and names the
 > mode that reproduces the earlier behavior. An explicit `ha-enable-leader-election: false` is
-> accepted, because it matches what `none` renders. `priority-routing` is standalone-only and requires
-> `router.proxy.mode: service`. The two StatefulSet modes take their size from their own fields and
-> reject `router.epp.replicas` other than `1`.
+> accepted, because it matches what `none` renders. The two StatefulSet modes take their size from
+> their own fields and reject `router.epp.replicas` other than `1`.
 >
-> `gke-preferred-backends` is supported in the gateway chart with `provider.name: gke`, because the
-> `GCPBackendPolicy` and `HealthCheckPolicy` that carry `backendPreference` render only for that
-> provider. Anything else fails the render.
+> A mode renders only where the chart can build the topology it names. `priority-routing` is
+> supported in the standalone chart with `router.proxy.mode: service` and
+> `router.proxy.proxyType: envoy`, because the per-standby Services and the priority levels that
+> reach them are rendered only in the Envoy proxy config. `gke-preferred-backends` is supported in
+> the gateway chart with `provider.name: gke`, because the `GCPBackendPolicy` and
+> `HealthCheckPolicy` that carry `backendPreference` render only for that provider. Anything else
+> fails the render.
 >
 > Any mode can be combined with `router.epp.crossReplica.enabled: true` (`p2p` or `redis`) to keep
 > standby prefix-cache state warm before failover. The chart grants the EPP ServiceAccount the

@@ -34,7 +34,10 @@ epp:
   #   leader-elected          Deployment, leader election on: one replica Ready, the rest standby.
   #   all-active              Deployment, leader election off: every replica serves.
   #   priority-routing        StatefulSet sized by router.proxy.priorityRouting.primaryReplicas and
-  #                           standbyReplicas. Standalone chart, requires router.proxy.mode=service.
+  #                           standbyReplicas. Standalone chart only, and requires
+  #                           router.proxy.mode=service with router.proxy.proxyType=envoy: the
+  #                           per-standby Services and the priority levels that reach them are
+  #                           rendered only in the Envoy proxy config.
   #   gke-preferred-backends  StatefulSet sized by provider.gke.preferredBackends.preferredReplicas
   #                           and defaultReplicas. Gateway chart only, and requires provider.name=gke:
   #                           the GCPBackendPolicy and HealthCheckPolicy that carry backendPreference

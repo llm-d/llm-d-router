@@ -2066,11 +2066,9 @@ standby_args=(template ha "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone"
   -f "${SCRIPT_ROOT}/config/charts/examples/ha/mode1-hot-standby-priority-routing.yaml"
   --set router.proxy.priorityRouting.primaryReplicas=2,router.proxy.priorityRouting.standbyReplicas=2
   --set router.epp.flags.grpc-port=9102,router.epp.grpcHealthPort=9103,router.clusterDomain=test.local)
-"${HELM}" "${standby_args[@]}" --set router.proxy.proxyType=agentgateway > "${standby_output}" || exit 1
-if grep -Fq "name: ha-epp-standby-" "${standby_output}"; then
-  echo "Unexpected Envoy standby Service for Agentgateway"
-  exit 1
-fi
+# Only the Envoy proxy config carries the priority levels that reach the standby Services.
+expect_reject llm-d-router-standalone 'router.epp.haMode=priority-routing requires router.proxy.proxyType=envoy' \
+  "${standby_args[@]:3}" --set router.proxy.proxyType=agentgateway
 "${HELM}" "${standby_args[@]}" > "${standby_output}" || exit 1
 for ordinal in 0 1; do
   if grep -Eq "^[[:space:]]*name: ha-epp-standby-${ordinal}$" "${standby_output}"; then
