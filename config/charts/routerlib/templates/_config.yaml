@@ -354,7 +354,10 @@ data:
     {{- $config := include "llm-d-router.crossReplica.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
     {{- $_ := set $files $filename $config }}
   {{- end }}
-  {{- if and $linked (hasKey $files $filename) }}
+  {{- if $linked }}
+    {{- if not (and .Values.router.epp.pluginsConfigFile (hasKey $files $filename)) }}
+      {{- fail ".Values.router.epp.pluginsConfigFile must name a file of the chart ConfigMap: cmd/router reads the EPP config from it" }}
+    {{- end }}
     {{- $config := include "llm-d-router.revisionGating.localCoordination" (index $files $filename | fromYaml) }}
     {{- $_ := set $files $filename $config }}
   {{- end }}

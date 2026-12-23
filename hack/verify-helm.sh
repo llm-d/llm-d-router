@@ -3218,6 +3218,10 @@ expect_linked "Service selects the router pods" "$("${YQ}" -N 'select(.kind == "
 render_linked plaintext "${linked_args[@]}" --set router.linked.secureServing=false --set router.linked.port=8443 --set router.metricsPort=9091 --set router.monitoring.prometheus.auth.enabled=false --set router.tracing.enabled=true --set-json 'router.linked.lifecycle={}' --kube-version 1.30.0
 expect_linked "plaintext server keys" "$(linked_router_config '(.server | to_entries | map(.key + "=" + (.value | tostring)) | join(",")) + " tracing=" + (.tracing | tostring)')" "listen_addr=:8443,metrics_endpoint_auth=false,metrics_port=9091,secure_serving=false tracing=true"
 expect_linked "no lifecycle and no metrics RBAC" "$("${YQ}" -N "${linked_router} | has(\"lifecycle\")" "${linked_output}") $("${YQ}" -N 'select(.kind == "ClusterRole") | .metadata.name' "${linked_output}")" "false "
+if [ "$(linked_checksum)" = "${linked_passthrough_checksum}" ]; then
+  echo "${linked_chart}: checksum/config does not change with the router config"
+  exit 1
+fi
 expect_linked "plaintext probe" "$("${YQ}" -N "${linked_router} | .livenessProbe.httpGet | .scheme + \":\" + (.port | tostring)" "${linked_output}")" "HTTP:8443"
 expect_linked "tracing service name" "$("${YQ}" -N "${linked_router} | .env[] | select(.name == \"OTEL_SERVICE_NAME\") | .value" "${linked_output}")" "llm-d-router/router"
 
@@ -3342,6 +3346,15 @@ expect_reject "${linked_chart}" ".Values.router.coordinator.roles.decode must be
 expect_reject "${linked_chart}" ".Values.router.coordinator.roles.decode must be enabled" "${linked_disaggregated_args[@]}" --set router.coordinator=null
 expect_reject "${linked_chart}" ".Values.router.linked.mode=disaggregated has the step type prefill, but .Values.router.coordinator.roles.prefill is not enabled" "${linked_disaggregated_args[@]}" --set router.coordinator.roles.prefill.enabled=false
 expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps has the step type encode, which requires .Values.router.linked.mode=disaggregated" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set 'router.linked.config.pipeline.steps[0].type=encode' --set 'router.linked.config.pipeline.steps[1].type=decode'
+expect_reject "${linked_chart}" ".Values.router.linked.podAnnotations must not set chart-owned annotation \"checksum/config\"" "${linked_args[@]}" --set 'router.linked.podAnnotations.checksum/config=unchanged'
+expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps must be a list" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.config.pipeline.steps=false
+expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps must be a list" "${linked_args[@]}" --set router.linked.config.pipeline.steps=null
+expect_reject "${linked_chart}" ".Values.router.linked.renderAddress must be an http or https URL with a host, got \"render:8000\"" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.renderAddress=render:8000
+expect_reject "${linked_chart}" "params.address of the render step in .Values.router.linked.config.pipeline.steps must be an http or https URL with a host, got \"http://\"" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set 'router.linked.config.pipeline.steps[0].type=render' --set 'router.linked.config.pipeline.steps[0].params.address=http://' --set 'router.linked.config.pipeline.steps[1].type=decode'
+expect_reject "${linked_chart}" ".Values.router.linked.env must not set COORDINATOR_SERVER_LISTEN_ADDR: use router.linked.port" "${linked_args[@]}" --set 'router.linked.env[0].name=COORDINATOR_SERVER_LISTEN_ADDR' --set 'router.linked.env[0].value=:8181'
+expect_reject "${linked_chart}" ".Values.router.linked.env must not set COORDINATOR_GATEWAY_ADDRESS" "${linked_args[@]}" --set 'router.linked.env[0].name=COORDINATOR_GATEWAY_ADDRESS' --set 'router.linked.env[0].value=http://gw'
+expect_reject "${linked_chart}" ".Values.router.epp.pluginsConfigFile must name a file of the chart ConfigMap" "${linked_args[@]}" --set router.epp.pluginsConfigFile=missing.yaml
+expect_reject "${linked_chart}" "apply to the built-in EPP configs only" "${linked_args[@]}" -f "${linked_screener_values}" --set 'router.clientHTTPAdditionalPaths[0]=/v1/custom'
 expect_reject "${linked_chart}" ".Values.router.linked.podLabels must not set chart-owned label \"llm-d-router-linked\"" "${linked_args[@]}" --set router.linked.podLabels.llm-d-router-linked=x
 expect_reject "${linked_chart}" ".Values.router.epp.bodyFieldsSanitizationPolicy must be one of" "${linked_args[@]}" --set router.epp.bodyFieldsSanitizationPolicy=drop
 expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps has the step type encode" "${linked_disaggregated_args[@]}" --set 'router.linked.config.pipeline.steps[0].type=encode' --set 'router.linked.config.pipeline.steps[1].type=decode'

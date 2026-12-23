@@ -47,7 +47,11 @@ The pipeline steps: router.linked.config.pipeline.steps, or the steps of the mod
 {{- $pipeline := index ($linked.config | default dict) "pipeline" | default dict -}}
 {{- $steps := list -}}
 {{- if hasKey $pipeline "steps" -}}
-  {{- $steps = $pipeline.steps | default list -}}
+  {{- /* default list would turn false, null and "" into a pipeline without steps. */ -}}
+  {{- if not (kindIs "slice" $pipeline.steps) -}}
+    {{- fail ".Values.router.linked.config.pipeline.steps must be a list" -}}
+  {{- end -}}
+  {{- $steps = $pipeline.steps -}}
 {{- else if ne $mode "passthrough" -}}
   {{- with $linked.renderAddress -}}
     {{- $steps = append $steps (dict "type" "render" "params" (dict "address" .)) -}}
@@ -171,6 +175,9 @@ config keys that the chart or cmd/router owns.
     {{- fail (printf ".Values.router.linked.podLabels must not set chart-owned label %q" $key) -}}
   {{- end -}}
 {{- end -}}
+{{- if hasKey ($linked.podAnnotations | default dict) "checksum/config" -}}
+  {{- fail ".Values.router.linked.podAnnotations must not set chart-owned annotation \"checksum/config\": the chart restarts the pods with it when the config changes" -}}
+{{- end -}}
 {{- range $name, $role := (($router.coordinator | default dict).roles | default dict) -}}
   {{- if and (kindIs "map" $role) $role.epp -}}
     {{- fail (printf ".Values.router.coordinator.roles.%s.epp is not supported in the llm-d-router-linked chart: one engine schedules every role, set router.epp" $name) -}}
@@ -202,7 +209,18 @@ config keys that the chart or cmd/router owns.
   "epp.endpoint_selector" "use router.modelServers.matchLabels"
   "epp.endpoint_target_ports" "use router.modelServers.targetPorts"
 -}}
+{{- $envNames := list -}}
+{{- range $linked.env -}}
+  {{- $envNames = append $envNames (toString .name) -}}
+{{- end -}}
 {{- range $path, $reason := $owned -}}
+  {{- /* cmd/router reads each config key from the COORDINATOR_ env name of the key too. */ -}}
+  {{- $envName := printf "COORDINATOR_%s" ($path | replace "." "_" | upper) -}}
+  {{- range $envNames -}}
+    {{- if or (eq . $envName) (hasPrefix (printf "%s_" $envName) .) -}}
+      {{- fail (printf ".Values.router.linked.env must not set %s: %s" . $reason) -}}
+    {{- end -}}
+  {{- end -}}
   {{- $parts := splitList "." $path -}}
   {{- $parent := $cfg -}}
   {{- if gt (len $parts) 1 -}}
@@ -230,8 +248,14 @@ config keys that the chart or cmd/router owns.
   {{- fail ".Values.router.linked.renderAddress is required when .Values.router.linked.mode=tokenize-once: the render step calls it" -}}
 {{- end -}}
 {{- range $step := $steps -}}
-  {{- if and (eq (toString $step.type) "render") (not ($step.params | default dict).address) -}}
-    {{- fail ".Values.router.linked.config.pipeline.steps has a render step without params.address: the router checks the address only when it takes a request" -}}
+  {{- if eq (toString $step.type) "render" -}}
+    {{- $address := ($step.params | default dict).address -}}
+    {{- if not $address -}}
+      {{- fail ".Values.router.linked.config.pipeline.steps has a render step without params.address: the router checks the address only when it takes a request" -}}
+    {{- end -}}
+    {{- if not (regexMatch "^https?://[^/?#[:space:]]+" (toString $address)) -}}
+      {{- fail (printf "%s must be an http or https URL with a host, got %q" (ternary "params.address of the render step in .Values.router.linked.config.pipeline.steps" ".Values.router.linked.renderAddress" $stepsSet) (toString $address)) -}}
+    {{- end -}}
   {{- end -}}
 {{- end -}}
 {{- if eq $mode "disaggregated" -}}
