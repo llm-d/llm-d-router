@@ -155,7 +155,7 @@ Maintainer-settled subsystem boundaries across overload shedding, pool homogenei
 
 ### Capacity shedding in SaturationDetector or AdmissionPlugin
 
-When shedding overload or filtering candidates: place shedding in `SaturationDetector`, `AdmissionPlugin` (`Admitter`), or Flow Control capacity checks, not `Filter` or dispatch-gate holdbacks.
+When shedding overload or filtering candidates: place shedding in `SaturationDetector`, `AdmissionPlugin` (`Admitter`), or Flow Control capacity checks rather than `Filter` or dispatch-gate holdbacks.
 
 - **Why it matters:** Filter shedding turns admitted requests into HTTP 503, and Flow Control dispatch-gate holdback plugins split queues and break fairness policies.
 - **Settled decisions:** [Scorer-internal fallback over scheduler fallback profiles](review/decisions/scorer_internal_fallback_over_fallback_profiles.md), [Pre-admission header attribute extraction via dedicated plugin extension point](review/decisions/request_header_extractor_before_admission.md), [Drop endpoint subsetting under N+2 deprecation over flow-control subset gating](review/decisions/drop_endpoint_subsetting_over_flow_control_gating.md).

@@ -4,6 +4,7 @@ title: "Endpoint health stall detection measures transport liveness without SSE 
 description: "endpoint-health-filter stall health measures raw response body-byte transport liveness and excludes SSE parsing so the per-chunk path stays API-agnostic and allocation-free."
 tags: ["performance-on-the-request-path", "health", "sse"]
 status: stable
+verified: { by: "human:liu-cong", at: "2026-12-10T21:43:59Z" }
 sources:
   - { id: "issue-5061-ic-7560792913", resource: "https://github.com/llm-d/llm-d-router/issues/5061#issuecomment-7560792913", author: "human:timurista", last_modified: "2026-12-09T17:58:57Z" }
   - { id: "issue-5061-ic-7601491099", resource: "https://github.com/llm-d/llm-d-router/issues/5061#issuecomment-7601491099", author: "human:liu-cong", last_modified: "2026-12-10T21:43:59Z" }

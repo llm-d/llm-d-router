@@ -15,7 +15,7 @@ sources:
 
 # Question
 
-How Flow Control establishes a trusted resumption signal in `requestcontrol.admission` / Coordinator and tracks or caps per-request eviction counts following framework-level resumed-before-fresh ordering in #5162.[^issue-5125-ic-7577538081][^issue-5125-ic-7598246814][^issue-5125-ic-7717367606]
+How Flow Control establishes a trusted resumption signal in `pkg/epp/requestcontrol/admission.go` / Coordinator and tracks or caps per-request eviction counts following framework-level resumed-before-fresh ordering in #5162.[^issue-5125-ic-7577538081][^issue-5125-ic-7598246814][^issue-5125-ic-7717367606]
 
 # Context
 
