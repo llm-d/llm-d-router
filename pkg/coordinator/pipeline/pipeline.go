@@ -252,7 +252,7 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 		// to path totals. This defer is registered after the one that ends
 		// the span, so it runs first and the attribute lands while the span
 		// is still open.
-		if path, ok := classifyExecutionPath(started, executed, doneBy, cancelledIn); ok {
+		if path, ok := classifyExecutionPath(reqCtx, started, executed, doneBy, cancelledIn); ok {
 			coordmetrics.IncExecutionPath(reqCtx.Model, path)
 			span.SetAttributes(semconv.LLMDCoordinatorPipelineExecutionPath(path))
 		}
@@ -391,7 +391,7 @@ func IsClientCancellation(ctx context.Context, err error) bool {
 // cannot import the steps package without introducing a dependency cycle.
 // They match each step file's own StepName constant by contract; keep the
 // two in sync.
-func classifyExecutionPath(started, executed map[string]bool, doneBy, cancelledIn string) (string, bool) {
+func classifyExecutionPath(reqCtx *RequestContext, started, executed map[string]bool, doneBy, cancelledIn string) (string, bool) {
 	// A conditional-decode probe is the decode phase unless it deferred to
 	// prefill (cache miss) or the client abandoned it before the worker answered; in
 	// those cases the decode phase is the decode step, so the path is unknown
@@ -403,6 +403,10 @@ func classifyExecutionPath(started, executed map[string]bool, doneBy, cancelledI
 		return "", false
 	}
 	switch {
+	case reqCtx.PrefillSkipped && reqCtx.EncodeFanout > 0:
+		return metricsutil.DisaggPathEncodeDecode, true
+	case reqCtx.PrefillSkipped:
+		return metricsutil.DisaggPathDecodeOnly, true
 	case started["encode"] && started["prefill"]:
 		return metricsutil.DisaggPathEncodePrefillDecode, true
 	case started["prefill"]:
