@@ -44,7 +44,7 @@ func NewVLLMAdapter() *VLLMAdapter {
 }
 
 func init() {
-	Register(EngineTypeVLLM, func() kvevents.EngineAdapter { return NewVLLMAdapter() })
+	Register(kvevents.EngineTypeVLLM, func() kvevents.EngineAdapter { return NewVLLMAdapter() })
 }
 
 // ShardingKey extracts the pod ID from a vLLM message topic.
