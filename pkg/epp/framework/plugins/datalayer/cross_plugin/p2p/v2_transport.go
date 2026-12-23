@@ -532,7 +532,7 @@ func (s *P2PSyncer) encodeSnapshotsV2(
 		v1Failures := make(map[string]error)
 		v1Values := filterV1Values(values, v2Failures, v1Failures)
 		if len(v1Values) > 0 {
-			v1Msgs = s.appendEncodedValues(nil, key, v1Values, v1Failures)
+			s.encodeValues(key, v1Values, v1Failures, func(msg []byte) { v1Msgs = append(v1Msgs, msg) })
 		}
 		for endpointID, err := range v1Failures {
 			if _, exists := failures[endpointID]; !exists {
