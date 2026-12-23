@@ -136,10 +136,23 @@ func (m *CostAwareMemoryIndex) onCostCacheRemoval(item *ristretto.Item[*CostPodC
 	m.removeKeyIndex(item.Value.key)
 }
 
-func (m *CostAwareMemoryIndex) addKeyIndex(keyStr string) {
+// reconcileKeyIndex aligns keyIndex with the live Ristretto state for keys touched
+// by an Add batch. Callers must hold m.mu and call m.data.Wait() first so all
+// buffered writes and OnEvict/OnReject callbacks have settled.
+func (m *CostAwareMemoryIndex) reconcileKeyIndex(keys []string) {
+	live := make([]bool, len(keys))
+	for i, keyStr := range keys {
+		_, live[i] = m.data.Get(keyStr)
+	}
 	m.keyIndexMu.Lock()
-	m.keyIndex[keyStr] = struct{}{}
-	m.keyIndexMu.Unlock()
+	defer m.keyIndexMu.Unlock()
+	for i, keyStr := range keys {
+		if live[i] {
+			m.keyIndex[keyStr] = struct{}{}
+		} else {
+			delete(m.keyIndex, keyStr)
+		}
+	}
 }
 
 func (m *CostAwareMemoryIndex) removeKeyIndex(keyStr string) {
@@ -259,8 +272,10 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 	}
 
 	// Store requestKey -> PodCache mappings for all request keys.
+	touched := make([]string, 0, len(requestKeys))
 	for _, requestKey := range requestKeys {
 		keyStr := requestKey.String()
+		touched = append(touched, keyStr)
 		podCache, found := m.data.Get(keyStr)
 		if !found {
 			podCache = &CostPodCache{key: keyStr}
@@ -272,21 +287,13 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 
 		// Calculate the actual cost for this cache entry
 		cost := podCache.CalculateByteSize(keyStr)
-		// Register new keys in keyIndex before Set so Ristretto's async OnReject/OnEvict
-		// callback happens after addKeyIndex and cannot leave a removed key leaked.
-		if !found {
-			m.addKeyIndex(keyStr)
-		}
-		if !m.data.Set(keyStr, podCache, cost) && !found {
-			// Set returns false when Ristretto drops a new entry without invoking
-			// OnReject/OnEvict (for example when setBuf is full); roll back keyIndex.
-			m.removeKeyIndex(keyStr)
-		}
+		m.data.Set(keyStr, podCache, cost)
 		if traceLogger.Enabled() {
 			traceLogger.Info("added pods to key", "requestKey", requestKey, "pods", entries, "cost-bytes", cost)
 		}
 	}
 	m.data.Wait()
+	m.reconcileKeyIndex(touched)
 	return nil
 }
 
