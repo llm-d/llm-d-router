@@ -17,6 +17,9 @@ limitations under the License.
 package datalayer
 
 import (
+	"bytes"
+	"encoding/gob"
+	"reflect"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -168,4 +171,60 @@ func TestScalarSamplesString(t *testing.T) {
 		assert.Equal(t, "<nil>", (*ScalarSamples)(nil).String())
 		assert.Contains(t, (&Metrics{}).String(), "ScalarSamples:<nil>")
 	})
+}
+
+func TestMetricsKeepEveryFieldWhenEncoded(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)
+	update := NewScalarSampleUpdate(nil, "engine", at.Add(-time.Second), 1)
+	update.ObserveCustom("custom", 9)
+	update = NewScalarSampleUpdate(update.Result(), "engine", at, 1)
+	update.Observe(ScalarFieldWaitingQueueSize, 5)
+	want := &Metrics{ScalarSamples: update.Result(), UpdateTime: at}
+	fields := reflect.ValueOf(want).Elem()
+	for i := range fields.NumField() {
+		switch field := fields.Field(i); field.Kind() {
+		case reflect.Int:
+			field.SetInt(int64(i + 1))
+		case reflect.Float64:
+			field.SetFloat(0.5)
+		case reflect.Bool:
+			field.SetBool(true)
+		case reflect.Map:
+			field.Set(reflect.ValueOf(map[string]int{"adapter": i}))
+		}
+		require.False(t, fields.Field(i).IsZero(), "set %s here, so that its encoding is checked", fields.Type().Field(i).Name)
+	}
+
+	var buf bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&buf).Encode(want))
+	got := &Metrics{}
+	require.NoError(t, gob.NewDecoder(&buf).Decode(got))
+	got.ScalarSamples = RebaseScalarSamples(got.ScalarSamples, "engine", at, at)
+	assert.Empty(t, cmp.Diff(want, got))
+}
+
+func TestRebaseScalarSamples(t *testing.T) {
+	from := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	update := NewScalarSampleUpdate(nil, 1, from.Add(-3*time.Second), 1)
+	update.ObserveCustom("custom", 9)
+	update = NewScalarSampleUpdate(update.Result(), 1, from, 1)
+	update.Observe(ScalarFieldWaitingQueueSize, 5)
+	samples := update.Result()
+
+	to := time.Now()
+	moved := &Metrics{ScalarSamples: RebaseScalarSamples(samples, 2, from, to)}
+	queue, ok := moved.ScalarSample(ScalarFieldWaitingQueueSize)
+	require.True(t, ok)
+	assert.True(t, queue.ScrapeTime.Equal(to))
+	custom, ok := moved.CustomScalarSample("custom")
+	require.True(t, ok)
+	assert.Equal(t, 3*time.Second, to.Sub(custom.ScrapeTime))
+	_, ok = moved.ScalarSample(ScalarFieldRunningRequestsSize)
+	assert.False(t, ok, "a metric never observed stays unobserved")
+	original, _ := (&Metrics{ScalarSamples: samples}).CustomScalarSample("custom")
+	assert.True(t, original.ScrapeTime.Equal(from.Add(-3*time.Second)), "the original is unchanged")
+
+	next := NewScalarSampleUpdate(moved.ScalarSamples, 2, to, 1)
+	assert.Same(t, moved.ScalarSamples, next.Result(), "the next update runs under the new origin")
+	assert.Nil(t, RebaseScalarSamples(nil, 2, from, to))
 }

@@ -112,6 +112,9 @@ type (
 		// the engine's rankLabelName even when RankByHeader is false. Enable this
 		// for multi-port pools whose ranks share one scraped /metrics port.
 		FilterByRank bool `json:"filterByRank,omitempty"`
+		// SyncCrossReplicaState publishes the metrics this replica scrapes to the other
+		// EPP replicas and applies theirs, when a cross-replica syncer is configured.
+		SyncCrossReplicaState bool `json:"syncCrossReplicaState,omitempty"`
 		// EngineConfigs defines metric specifications for specific engine types.
 		// Built-in configs (vLLM, SGLang, ATOM, TokenSpeed, trtllm-serve, triton-tensorrt-llm, triton) are automatically appended if not explicitly defined.
 		EngineConfigs []engineConfigParams `json:"engineConfigs"`
@@ -397,6 +400,9 @@ func newCoreMetricsExtractorPlugin(ctx context.Context, name string, params *mod
 	}
 	extractor.typedName.Name = name
 	extractor.filterByRank = params.FilterByRank
+	if params.SyncCrossReplicaState {
+		extractor.exchange = newExchange()
+	}
 	return extractor, nil
 }
 

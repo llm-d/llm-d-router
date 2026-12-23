@@ -429,7 +429,7 @@ func (p *crossReplicaPublisher) handleEndpointEvent(ctx context.Context, event f
 		return
 	}
 	spec := contributor.CrossReplicaState()
-	if spec.SyncDisabled {
+	if spec.SyncDisabled || spec.AttributeKey == (fwkplugin.DataKey{}) {
 		return
 	}
 	if event.Type != fwkdl.EventAddOrUpdate {

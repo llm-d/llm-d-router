@@ -69,6 +69,8 @@ type Extractor struct {
 	registry       *MappingRegistry
 	engineLabelKey string
 	filterByRank   bool
+	// exchange is nil unless this extractor shares its scrapes across replicas.
+	exchange *exchange
 }
 
 // NewCoreMetricsExtractor returns a new model server protocol (MSP) metrics extractor,
@@ -378,6 +380,9 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	}
 	if updated || clone.ScalarSamples != current.ScalarSamples {
 		ep.UpdateMetrics(&clone)
+	}
+	if updated && ext.exchange != nil {
+		ext.exchange.recordScrape(ep, &clone)
 	}
 
 	if len(errs) != 0 {

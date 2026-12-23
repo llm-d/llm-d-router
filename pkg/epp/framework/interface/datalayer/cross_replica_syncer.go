@@ -204,7 +204,8 @@ type CrossReplicaSpec struct {
 	StateKey StateKey
 
 	// AttributeKey is the attribute map key the plugin installs in Extract.
-	// The runtime overwrites this key with a syncer-reading closure.
+	// The runtime overwrites this key with a syncer-reading closure. Zero
+	// installs none, for a CrossReplicaImporter that writes the endpoint itself.
 	AttributeKey fwkplugin.DataKey
 
 	// Ownership is OwnershipPerReplica unless set.

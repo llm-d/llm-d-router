@@ -100,6 +100,12 @@ Similarly, the built-in `sglang` config stores two disaggregated prefill queue g
 
 Unified and decode-only workers omit both gauges without an extraction error, and an endpoint that has never reported them carries neither attribute. Consumers can read them via `endpoint-attribute-scorer` or `endpoint-attribute-filter`.
 
+### Scrapes shared between EPP replicas
+
+With `syncCrossReplicaState: true`, each EPP publishes its last scrape of an endpoint under an `OwnershipSingleOwner` key. The other EPPs apply it as if they had scraped the endpoint themselves: the `Metrics` fields, the scalar attributes and the scalar samples. An EPP keeps its own scrape while that is newer, and never publishes an applied one.
+
+An applied scrape is dated on the receiving EPP's clock: the time of the import minus the age the scrape had when it was published. The publishing EPP measures that age, so clock skew between replicas has no effect. The date can be later than the real scrape by the time the value waited for the import, at most one `syncInterval`. A scrape that is published again is not applied again, so the metrics go stale once their publisher stops scraping.
+
 ## Configuration
 
 The plugin config supports:
@@ -107,6 +113,7 @@ The plugin config supports:
 -   `engineLabelKey`: The Pod label key used to identify the engine type. Defaults to `llm-d.ai/engine-type`.
 -   `defaultEngine`: The engine type to use if the label is missing. Defaults to `vllm`.
 -   `filterByRank`: Filter scraped families to each endpoint's `RankIndex` by `rankLabelName`, even when endpoints use distinct ports. Defaults to `false`. Set to `true` when multi-port ranks share one scraped `/metrics` port.
+-   `syncCrossReplicaState`: Publish the metrics this replica scrapes to the other EPP replicas and apply theirs, when `dataLayer.crossReplica` names a syncer. Defaults to `false`. See [Scrapes shared between EPP replicas](#scrapes-shared-between-epp-replicas).
 -   `engineConfigs`: A list of engine-specific metric specifications.
     Each engineConfig can set `rankLabelName`, the label naming the data-parallel rank of a series (see [Families with several series](#families-with-several-series)).
     Each engineConfig can include `customMetrics` entries.
