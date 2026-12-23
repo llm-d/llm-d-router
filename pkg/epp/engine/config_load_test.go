@@ -74,6 +74,17 @@ func TestLoadRawConfig(t *testing.T) {
 	assert.Equal(t, []byte(minimalConfigYAML), fromFile.StartupConfigBytes)
 	assert.False(t, fromFile.FeatureGates[flowcontrol.FeatureGate])
 
+	t.Setenv("EPP_STARTUP_CONFIG_REVISION", "from-env")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		cfg := &Config{ConfigFile: cfgPath, WatchConfigFile: true}
+		_, err := LoadRawConfig(ctx, cfg)
+		require.NoError(t, err)
+		_, err = LoadRawConfigForValidation(ctx, cfg)
+		require.NoError(t, err)
+	})
+
 	_, err = LoadRawConfig(ctx, &Config{ConfigFile: filepath.Join(t.TempDir(), "missing.yaml")})
 	require.ErrorIs(t, err, os.ErrNotExist)
 
@@ -105,7 +116,6 @@ func TestConfigStartupWaitsForExpectedRevision(t *testing.T) {
 		{name: "missing_file", want: "new", reason: "config file not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(startupConfigRevisionEnv, tc.want)
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
@@ -122,7 +132,7 @@ func TestConfigStartupWaitsForExpectedRevision(t *testing.T) {
 				if tc.stale != "" {
 					writeConfig(tc.stale)
 				}
-				cfg := &Config{ConfigFile: path, WatchConfigFile: true}
+				cfg := &Config{ConfigFile: path, WatchConfigFile: true, StartupConfigRevision: tc.want}
 				var loaded *RawConfigResult
 				done := make(chan error, 1)
 				go func() {
@@ -154,13 +164,12 @@ func TestConfigStartupWaitsForExpectedRevision(t *testing.T) {
 }
 
 func TestConfigStartupWaitCancels(t *testing.T) {
-	t.Setenv(startupConfigRevisionEnv, "expected")
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var startupLogs strings.Builder
 		ctx = log.IntoContext(ctx, funcr.New(func(_, args string) { fmt.Fprintln(&startupLogs, args) }, funcr.Options{}))
-		cfg := &Config{ConfigFile: filepath.Join(t.TempDir(), "config.yaml"), WatchConfigFile: true}
+		cfg := &Config{ConfigFile: filepath.Join(t.TempDir(), "config.yaml"), WatchConfigFile: true, StartupConfigRevision: "expected"}
 		done := make(chan error, 1)
 		go func() {
 			_, err := LoadRawConfig(ctx, cfg)
@@ -185,11 +194,10 @@ func TestConfigStartupWaitCancels(t *testing.T) {
 }
 
 func TestConfigStartupWaitFailsOnOversizedFile(t *testing.T) {
-	t.Setenv(startupConfigRevisionEnv, "expected")
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		cfg := &Config{ConfigFile: filepath.Join(t.TempDir(), "config.yaml"), WatchConfigFile: true}
+		cfg := &Config{ConfigFile: filepath.Join(t.TempDir(), "config.yaml"), WatchConfigFile: true, StartupConfigRevision: "expected"}
 		require.NoError(t, os.WriteFile(cfg.ConfigFile, []byte(minimalConfigYAML), 0o600))
 		done := make(chan error, 1)
 		go func() {
@@ -211,8 +219,8 @@ func TestConfigStartupWaitFailsOnOversizedFile(t *testing.T) {
 }
 
 func TestConfigStartupValidationAcceptsMatchingRevision(t *testing.T) {
-	t.Setenv(startupConfigRevisionEnv, "expected")
-	cfg := &Config{ConfigFile: filepath.Join(t.TempDir(), "config.yaml"), WatchConfigFile: true}
+	t.Setenv("EPP_STARTUP_CONFIG_REVISION", "from-env")
+	cfg := &Config{ConfigFile: filepath.Join(t.TempDir(), "config.yaml"), WatchConfigFile: true, StartupConfigRevision: "expected"}
 	require.NoError(t, os.WriteFile(cfg.ConfigFile, []byte(startupConfigRevisionPrefix+"expected\n"+minimalConfigYAML), 0o600))
 
 	loaded, err := LoadRawConfigForValidation(t.Context(), cfg)
@@ -221,11 +229,10 @@ func TestConfigStartupValidationAcceptsMatchingRevision(t *testing.T) {
 }
 
 func TestConfigStartupValidationRejectsMissingFile(t *testing.T) {
-	t.Setenv(startupConfigRevisionEnv, "expected")
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		cfg := &Config{ConfigFile: filepath.Join(t.TempDir(), "config.yaml"), WatchConfigFile: true}
+		cfg := &Config{ConfigFile: filepath.Join(t.TempDir(), "config.yaml"), WatchConfigFile: true, StartupConfigRevision: "expected"}
 		_, err := LoadRawConfigForValidation(ctx, cfg)
 		require.ErrorIs(t, err, os.ErrNotExist)
 	})
@@ -241,12 +248,20 @@ func TestConfigStartupValidationRejectsStaleRevision(t *testing.T) {
 		{name: "missing_header", reason: "file has no startup revision header"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(startupConfigRevisionEnv, "expected")
 			path := filepath.Join(t.TempDir(), "config.yaml")
 			require.NoError(t, os.WriteFile(path, []byte(tc.header+minimalConfigYAML), 0o600))
-			cfg := &Config{ConfigFile: path, WatchConfigFile: true}
-			_, err := LoadRawConfigForValidation(t.Context(), cfg)
-			require.ErrorContains(t, err, `expected startup config revision "expected", `+tc.reason)
+			cfg := DefaultConfig()
+			cfg.ConfigFile = path
+			cfg.WatchConfigFile = true
+			cfg.StartupConfigRevision = "expected"
+			want := `expected startup config revision "expected", ` + tc.reason
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				_, err := LoadRawConfigForValidation(ctx, &cfg)
+				require.ErrorContains(t, err, want)
+				require.ErrorContains(t, ValidateConfig(ctx, cfg), want)
+			})
 		})
 	}
 }

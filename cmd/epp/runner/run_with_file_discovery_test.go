@@ -1091,7 +1091,7 @@ func (d *blockingDiscovery) Start(ctx context.Context, _ fwkdl.DiscoveryNotifier
 	return nil
 }
 
-func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool) (string, *blockingDiscovery, func()) {
+func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool, overrides ...func(*runserver.Options)) (string, *blockingDiscovery, func()) {
 	t.Helper()
 	const discType = "endpoints-api-blocking-discovery"
 	disc := &blockingDiscovery{readyDiscovery: &readyDiscovery{ready: make(chan struct{})}}
@@ -1109,6 +1109,9 @@ func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool) (s
 	opts.MetricsBindAddress = "127.0.0.1"
 	opts.MetricsPort = uint16(metricsPort) //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 	opts.EnableEndpointsAPI = enableEndpointsAPI
+	for _, override := range overrides {
+		override(opts)
+	}
 	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:

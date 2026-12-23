@@ -32,9 +32,12 @@ func TestInMemoryIndex_PeekPrefix_DoesNotMarkVisited(t *testing.T) {
 	require.NoError(t, err)
 
 	pod := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
-	require.NoError(t, idx.Add(ctx, nil, []BlockHash{1, 2, 3}, []PodEntry{pod}))
+	// Add inserts a chain tail-first, so each key gets its own Add to make
+	// insertion order 1 (oldest), 2, 3 (newest).
+	for _, k := range []BlockHash{1, 2, 3} {
+		require.NoError(t, idx.Add(ctx, nil, []BlockHash{k}, []PodEntry{pod}))
+	}
 
-	// Keys are in insertion order: 1 (oldest), 2, 3 (newest).
 	// Peeking [1, 2] must return 2 without marking 1 or 2 visited.
 	assert.Equal(t, 2, idx.PeekPrefix([]BlockHash{1, 2}, "10.0.0.1:8000"))
 	assert.Equal(t, 0, idx.PeekPrefix([]BlockHash{1, 2}, "10.0.0.2:8000"))
@@ -56,7 +59,9 @@ func TestPeekPrefix_UnwrapsInstrumentedAndTraced(t *testing.T) {
 	wrapped := NewTracedIndex(NewInstrumentedIndex(base))
 
 	pod := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
-	require.NoError(t, wrapped.Add(ctx, nil, []BlockHash{10, 20, 30}, []PodEntry{pod}))
+	for _, k := range []BlockHash{10, 20, 30} {
+		require.NoError(t, wrapped.Add(ctx, nil, []BlockHash{k}, []PodEntry{pod}))
+	}
 
 	matched, supported := PeekPrefix(wrapped, []BlockHash{10, 20, 99}, "10.0.0.1:8000")
 	require.True(t, supported)

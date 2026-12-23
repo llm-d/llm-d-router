@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
@@ -70,7 +71,8 @@ func (s *KVCacheUtilizationScorer) Category() fwksched.ScorerCategory {
 func (s *KVCacheUtilizationScorer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
-			attrmetrics.ScalarMetricDataKey(metrics.KVCacheUsagePercentKey): attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarMetricDataKey(metrics.KVCacheUsagePercentKey):       attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldKVCacheUsagePercent): fwkdl.ScalarSample{},
 		},
 	}
 }
@@ -82,12 +84,15 @@ func (s *KVCacheUtilizationScorer) WithName(name string) *KVCacheUtilizationScor
 }
 
 // Score scores each endpoint as 1 minus its KV-cache usage.
-// Endpoints with no written metrics are left unscored.
+// Endpoints whose latest scrape did not report KV-cache usage are left unscored.
 func (s *KVCacheUtilizationScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
 	for _, endpoint := range endpoints {
 		podMetrics := endpoint.GetMetrics()
-		if !podMetrics.Updated() {
+		// A scrape that reported other metrics still advances UpdateTime and leaves this field at zero or its
+		// last value, so require a sample from the latest scrape.
+		sample, ok := podMetrics.ScalarSample(fwkdl.ScalarFieldKVCacheUsagePercent)
+		if !ok || !sample.ScrapeTime.Equal(podMetrics.UpdateTime) {
 			continue
 		}
 		scores[endpoint] = 1 - podMetrics.KVCacheUsagePercent

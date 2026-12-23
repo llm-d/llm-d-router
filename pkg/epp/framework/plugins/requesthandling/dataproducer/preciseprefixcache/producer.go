@@ -273,7 +273,13 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	if shared {
 		sharedEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
 		indexer.SetCacheFormats(sharedEvents.CacheFormats())
+		sharedEvents.SetEventFreshness(indexer.EventFreshness())
 	} else {
+		if kc := config.KVEventsConfig; kc.IndexSlidingWindowGroups && kc.WindowIndexConfig == nil &&
+			config.IndexerConfig.KVBlockIndexConfig != nil {
+			kc.WindowIndexConfig = config.IndexerConfig.KVBlockIndexConfig.InMemoryConfig
+		}
+
 		adapter, err := engineadapter.NewAdapter(config.KVEventsConfig.EngineType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create KV-events engine adapter: %w", err)
@@ -283,6 +289,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 			return nil, fmt.Errorf("failed to create KV-events pool: %w", err)
 		}
 		indexer.SetCacheFormats(pool.CacheFormats())
+		pool.SetEventFreshness(indexer.EventFreshness())
 		pool.Start(ctx)
 
 		subscribersManager = kvevents.NewSubscriberManager(pool)
@@ -400,12 +407,13 @@ func sortedCapped(in []string, limit int) []string {
 	return out
 }
 
-// Produces declares the PrefixCacheMatchInfoDataKey and PromptBlockHashesDataKey
-// published by this producer instance.
+// Produces declares the endpoint matches, the request's prefix prediction,
+// and the prompt block hashes published by this producer instance.
 func (p *Producer) Produces() map[plugin.DataKey]any {
 	return map[plugin.DataKey]any{
 		p.dk:             attrprefix.PrefixCacheMatchInfo{},
 		p.promptHashesDK: attrprefix.PromptBlockHashes{},
+		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
 	}
 }
 
