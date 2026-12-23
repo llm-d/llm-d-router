@@ -141,8 +141,6 @@ type TLSOptions struct {
 	// Both must be set together. NewHTTPDataSource requires absolute paths.
 	ClientCertPath string
 	ClientKeyPath  string
-	// MinVersion is the minimum TLS version. A value below TLS 1.2 uses TLS 1.2.
-	MinVersion uint16
 }
 
 // Option configures optional behaviour on an HTTPDataSource.
@@ -547,10 +545,6 @@ func caCertPool(path string) (*x509.CertPool, error) {
 // picked up once it is started; the CA pool is loaded once.
 func tlsClientConfig(opts TLSOptions) (*tls.Config, *certwatcher.CertWatcher, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: opts.SkipVerify && opts.CACertPath == ""} //#nosec -- see TLSOptions doc; operator-supplied flag with documented threat model
-	// MinVersion is a literal so gosec/CodeQL can resolve it statically.
-	if opts.MinVersion >= tls.VersionTLS13 {
-		cfg.MinVersion = tls.VersionTLS13
-	}
 	if opts.CACertPath != "" {
 		pool, err := caCertPool(opts.CACertPath)
 		if err != nil {

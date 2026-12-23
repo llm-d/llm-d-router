@@ -35,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 
-	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -81,7 +80,6 @@ type backendConfig struct {
 	CACertPath          string        `mapstructure:"ca_cert_path"`
 	ClientCertPath      string        `mapstructure:"client_cert_path"`
 	ClientKeyPath       string        `mapstructure:"client_key_path"`
-	TLSMinVersion       string        `mapstructure:"tls_min_version"`
 }
 
 // eppConfig maps the epp block onto engine.Config.
@@ -312,11 +310,10 @@ func (b backendConfig) validate() error {
 	if b.ClientCertPath != "" && b.Scheme != "https" {
 		return fmt.Errorf(`backend.client_cert_path requires backend.scheme "https", got %q`, b.Scheme)
 	}
-	if _, err := tlsutil.ParseTLSVersion(b.TLSMinVersion); err != nil {
-		return fmt.Errorf("backend.tls_min_version: %w", err)
-	}
-	if b.TLSMinVersion != "" && b.Scheme != "https" {
-		return fmt.Errorf(`backend.tls_min_version requires backend.scheme "https", got %q`, b.Scheme)
+	// A certificate rotation closes only idle connections; one in flight at the
+	// rotation is closed by the idle timeout once it finishes.
+	if b.ClientCertPath != "" && b.IdleConnTimeout <= 0 {
+		return fmt.Errorf("backend.idle_conn_timeout must be positive when backend.client_cert_path is set, got %s", b.IdleConnTimeout)
 	}
 	return nil
 }
@@ -355,16 +352,12 @@ func (b backendConfig) podTransport() (http.RoundTripper, *certwatcher.CertWatch
 	var rt http.RoundTripper
 	var cw *certwatcher.CertWatcher
 	if b.Scheme == "https" {
-		minVersion, err := tlsutil.ParseTLSVersion(b.TLSMinVersion)
-		if err != nil {
-			return nil, nil, fmt.Errorf("backend.tls_min_version: %w", err)
-		}
+		var err error
 		rt, cw, err = sourcehttp.TLSTransport(t, sourcehttp.TLSOptions{
 			SkipVerify:     b.InsecureSkipVerify,
 			CACertPath:     b.CACertPath,
 			ClientCertPath: b.ClientCertPath,
 			ClientKeyPath:  b.ClientKeyPath,
-			MinVersion:     minVersion,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("backend: %w", err)

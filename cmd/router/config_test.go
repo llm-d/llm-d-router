@@ -288,14 +288,9 @@ func TestLoadConfig_Errors(t *testing.T) {
 			want: `backend.client_cert_path requires backend.scheme "https"`,
 		},
 		{
-			name: "tls_min_version_below_tls12",
-			body: "backend:\n  scheme: https\n  tls_min_version: VersionTLS11\n" + eppBlock,
-			want: `backend.tls_min_version: tls-min-version "VersionTLS11" is below the TLS 1.2 minimum`,
-		},
-		{
-			name: "tls_min_version_without_https",
-			body: "backend:\n  tls_min_version: VersionTLS13\n" + eppBlock,
-			want: `backend.tls_min_version requires backend.scheme "https"`,
+			name: "client_cert_without_idle_conn_timeout",
+			body: "backend:\n  scheme: https\n  client_cert_path: /etc/router/tls.crt\n  client_key_path: /etc/router/tls.key\n  idle_conn_timeout: 0s\n" + eppBlock,
+			want: "backend.idle_conn_timeout must be positive when backend.client_cert_path is set, got 0s",
 		},
 		{
 			name: "metrics_bind_address_with_port",
@@ -397,9 +392,7 @@ func writePEM(t *testing.T, der []byte) string {
 }
 
 func TestPodTransport_HTTPS(t *testing.T) {
-	pod := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	pod.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
-	pod.StartTLS()
+	pod := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	t.Cleanup(pod.Close)
 	podCA := writePEM(t, pod.Certificate().Raw)
 	otherDER, err := untrustedCA()
@@ -424,7 +417,6 @@ func TestPodTransport_HTTPS(t *testing.T) {
 	}{
 		{name: "skip_verify_without_ca", backend: backendConfig{Scheme: "https", InsecureSkipVerify: true}},
 		{name: "ca_verifies_pod", backend: backendConfig{Scheme: "https", CACertPath: podCA}},
-		{name: "tls_min_version_tls12", backend: backendConfig{Scheme: "https", CACertPath: podCA, TLSMinVersion: "VersionTLS12"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, call(t, tc.backend))
@@ -443,10 +435,6 @@ func TestPodTransport_HTTPS(t *testing.T) {
 			require.ErrorAs(t, call(t, tc.backend), &verifyErr)
 		})
 	}
-
-	// The pod accepts TLS 1.2 at most. crypto/tls exports no type for the
-	// alert the pod sends back.
-	require.ErrorContains(t, call(t, backendConfig{Scheme: "https", InsecureSkipVerify: true, TLSMinVersion: "VersionTLS13"}), "protocol version not supported")
 }
 
 func TestPodTransport_InvalidTLSFiles(t *testing.T) {
