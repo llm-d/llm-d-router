@@ -84,10 +84,12 @@ type Config struct {
 	// (EPP and, in service mode, proxy) in memory before creation. Zero leaves
 	// chart defaults unchanged.
 	DeploymentOverrides testutils.DeploymentOverrides
-	// PriorityRouting enables router.proxy.priorityRouting when non-nil, which
-	// makes the chart render the EPP as a StatefulSet. The chart rejects it
-	// outside ProxyModeService.
+	// PriorityRouting selects router.epp.haMode=priority-routing when non-nil and
+	// sizes the EPP StatefulSet. The chart rejects it outside ProxyModeService.
 	PriorityRouting *PriorityRouting
+	// HAMode overrides router.epp.haMode. Empty leaves it to the replica count:
+	// leader-elected for more than one replica, the chart default otherwise.
+	HAMode HAMode
 }
 
 // PriorityRouting is the subset of router.proxy.priorityRouting the suite sets.
@@ -95,6 +97,18 @@ type PriorityRouting struct {
 	PrimaryReplicas int
 	StandbyReplicas int
 }
+
+// HAMode is the chart's router.epp.haMode.
+type HAMode string
+
+const (
+	// HAModeLeaderElected keeps one EPP Pod Ready and the rest on standby.
+	HAModeLeaderElected HAMode = "leader-elected"
+	// HAModeAllActive makes every EPP Pod serve traffic.
+	HAModeAllActive HAMode = "all-active"
+	// HAModePriorityRouting renders the EPP as a StatefulSet behind the proxy.
+	HAModePriorityRouting HAMode = "priority-routing"
+)
 
 // ProxyMode is the chart's router.proxy.mode.
 type ProxyMode string
@@ -234,12 +248,26 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	for i, port := range targetPorts {
 		ports[i] = map[string]int32{"number": port}
 	}
+	// router.epp.haMode selects the workload kind and leader election. The StatefulSet modes
+	// size themselves and reject any other router.epp.replicas.
+	eppValues := map[string]any{
+		"image": imageValues, "replicas": replicas,
+		"pluginsCustomConfig": map[string]string{"epp-config.yaml": plugins},
+	}
+	switch {
+	case cfg.HAMode != "":
+		eppValues["haMode"] = string(cfg.HAMode)
+	case cfg.PriorityRouting != nil:
+		eppValues["haMode"] = string(HAModePriorityRouting)
+	case replicas > 1:
+		eppValues["haMode"] = string(HAModeLeaderElected)
+	}
+	if cfg.PriorityRouting != nil {
+		eppValues["replicas"] = 1
+	}
 	routerValues := map[string]any{
 		"modelServers": map[string]any{"matchLabels": cfg.PodSelector, "targetPorts": ports},
-		"epp": map[string]any{
-			"image": imageValues, "replicas": replicas,
-			"pluginsCustomConfig": map[string]string{"epp-config.yaml": plugins},
-		},
+		"epp":          eppValues,
 	}
 	proxyValues := map[string]any{}
 	if cfg.ProxyMode != "" {
@@ -256,7 +284,6 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	}
 	if pr := cfg.PriorityRouting; pr != nil {
 		proxyValues["priorityRouting"] = map[string]any{
-			"enabled":         true,
 			"primaryReplicas": pr.PrimaryReplicas,
 			"standbyReplicas": pr.StandbyReplicas,
 		}

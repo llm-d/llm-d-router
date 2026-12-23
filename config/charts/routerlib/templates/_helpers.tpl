@@ -712,7 +712,21 @@ Helper to retrieve GKE preferredBackends configuration safely across chart conte
 {{- define "llm-d-router.gkePreferredBackends" -}}
 {{- $provider := .Values.provider | default dict -}}
 {{- $gke := index $provider "gke" | default dict -}}
-{{- index $gke "preferredBackends" | default dict | toYaml -}}
+{{- $pb := deepCopy (index $gke "preferredBackends" | default dict) -}}
+{{- $_ := set $pb "enabled" (eq (include "llm-d-router.epp.haMode" .) "gke-preferred-backends") -}}
+{{- $pb | toYaml -}}
+{{- end -}}
+
+{{/* The preferredBackends.enabled of the values, before router.epp.haMode decides the mode. */}}
+{{- define "llm-d-router.gkePreferredBackends.legacyEnabled" -}}
+{{- $provider := .Values.provider | default dict -}}
+{{- $gke := index $provider "gke" | default dict -}}
+{{- $pb := index $gke "preferredBackends" | default dict -}}
+{{- $enabled := index $pb "enabled" -}}
+{{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
+{{- fail (printf "preferredBackends.enabled must be a boolean, got %q" (toString $enabled)) -}}
+{{- end -}}
+{{- if and (kindIs "bool" $enabled) $enabled }}true{{ end -}}
 {{- end -}}
 
 {{- define "llm-d-router.gkePreferredBackends.totalReplicas" -}}
@@ -751,6 +765,16 @@ Helper to check if priorityRouting is enabled across chart contexts.
 {{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
 {{- fail (printf "priorityRouting.enabled must be a boolean, got %q" (toString $enabled)) -}}
 {{- end -}}
+{{- if eq (include "llm-d-router.epp.haMode" .) "priority-routing" }}true{{ end -}}
+{{- end -}}
+
+{{/* The priorityRouting.enabled of the values, before router.epp.haMode decides the mode. */}}
+{{- define "llm-d-router.priorityRouting.legacyEnabled" -}}
+{{- $router := .Values.router | default dict -}}
+{{- $proxy := index $router "proxy" | default dict -}}
+{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
+{{- $pr := index $proxy "priorityRouting" | default dict -}}
+{{- $enabled := index $pr "enabled" -}}
 {{- if and (kindIs "bool" $enabled) $enabled }}true{{ end -}}
 {{- end -}}
 
@@ -806,18 +830,6 @@ true
 {{- define "llm-d-router.validations.epp.autoscaling" -}}
 {{- $autoscaling := .Values.router.epp.autoscaling | default dict -}}
 {{- if $autoscaling.enabled }}
-  {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
-  {{- if $isPriorityRouting }}
-    {{- fail "EPP autoscaling (.Values.router.epp.autoscaling.enabled=true) is not supported when priority routing is enabled (router.proxy.priorityRouting.enabled=true)" }}
-  {{- end }}
-  {{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
-  {{- if $gkePB.enabled }}
-    {{- fail "EPP autoscaling (.Values.router.epp.autoscaling.enabled=true) is not supported when GKE preferredBackends is enabled" }}
-  {{- end }}
-  {{- $eppFlags := include "llm-d-router.epp.flags" . | fromYaml -}}
-  {{- if index $eppFlags "ha-enable-leader-election" }}
-    {{- fail "EPP autoscaling requires active-active replicas: router.epp.flags.ha-enable-leader-election cannot be true when router.epp.autoscaling.enabled=true" }}
-  {{- end }}
   {{- $minReplicas := 1 }}
   {{- if hasKey $autoscaling "minReplicas" }}
     {{- $minReplicas = int $autoscaling.minReplicas }}
@@ -852,6 +864,7 @@ true
 
 {{- define "llm-d-router.validations.epp" -}}
 {{- include "llm-d-router.validations.deprecations" . }}
+{{- include "llm-d-router.validations.epp.haMode" . }}
 {{- include "llm-d-router.validations.epp.resources" . }}
 {{- include "llm-d-router.validations.epp.inferenceObjectives" . }}
 {{- include "llm-d-router.validations.epp.tokenizer" . }}
@@ -862,9 +875,6 @@ true
 {{- include "llm-d-router.validations.epp.requestHandler" . }}
 {{- include "llm-d-router.validations.coordinator" . }}
 {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
-{{- if and $isPriorityRouting (ne (include "llm-d-router.proxyMode" .) "service") -}}
-{{- fail "priorityRouting is only supported when proxy mode is set to 'service' (router.proxy.mode=service)" -}}
-{{- end -}}
 {{- $eppFlags := .Values.router.epp.flags | default dict -}}
 {{- if and (include "llm-d-router.epp.healthCheckingRequired" .) (hasKey $eppFlags "health-checking") -}}
 {{- $healthChecking := index $eppFlags "health-checking" -}}
@@ -877,7 +887,7 @@ true
 {{- end -}}
 {{- if not $healthChecking -}}
 {{- if $isPriorityRouting -}}
-{{- fail "priorityRouting requires EPP's gRPC health service (router.epp.flags.health-checking cannot be false when priorityRouting.enabled=true)" -}}
+{{- fail "router.epp.haMode=priority-routing requires EPP's gRPC health service: router.epp.flags.health-checking cannot be false" -}}
 {{- else if include "llm-d-router.proxy.discoveryServiceName" . -}}
 {{- fail (printf "active-active Envoy discovery requires EPP's gRPC health service (router.epp.flags.health-checking cannot be false)%s" $setBy) -}}
 {{- else -}}
@@ -1541,10 +1551,10 @@ Coordinator validations.
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support an omni-stage step in config.pipeline.steps: the config of a per-role EPP does not allow the path of the omni-stage calls" -}}
   {{- end -}}
   {{- if and $perRole (eq (include "llm-d-router.priorityRouting.enabled" .) "true") -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.proxy.priorityRouting: the proxy reaches each per-role EPP through its discovery Service" -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.epp.haMode=priority-routing: the proxy reaches each per-role EPP through its discovery Service" -}}
   {{- end -}}
   {{- if and $perRole (include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict).enabled -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.gke.preferredBackends: the proxy reaches each per-role EPP through its discovery Service" -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.epp.haMode=gke-preferred-backends: the proxy reaches each per-role EPP through its discovery Service" -}}
   {{- end -}}
   {{- if and $perRole (dig "monitoring" "prometheus" "auth" "secretName" "" .Values.router) -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.monitoring.prometheus.auth.secretName: the chart renders one metrics Secret for each EPP" -}}

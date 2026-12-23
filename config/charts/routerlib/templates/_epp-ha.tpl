@@ -1,3 +1,22 @@
+{{/*
+The EPP high-availability contract. router.epp.haMode names the workload kind and whether leader
+election runs; nothing else selects them. An empty value resolves to none for releases installed
+before the modes were named.
+*/}}
+{{- define "llm-d-router.epp.haModes" -}}
+{{- list "none" "leader-elected" "all-active" "priority-routing" "gke-preferred-backends" | toYaml -}}
+{{- end -}}
+
+{{- define "llm-d-router.epp.haMode" -}}
+{{- $epp := (.Values.router | default dict).epp | default dict -}}
+{{- $mode := $epp.haMode | default "none" -}}
+{{- $modes := include "llm-d-router.epp.haModes" . | fromYamlArray -}}
+{{- if not (has $mode $modes) -}}
+  {{- fail (printf "router.epp.haMode must be one of %s; got %q" (join ", " $modes) $mode) -}}
+{{- end -}}
+{{- $mode -}}
+{{- end -}}
+
 {{/* Resolve the EPP arguments shared by the workload and lease RBAC. */}}
 {{- define "llm-d-router.epp.flags" -}}
 {{- $epp := .Values.router.epp -}}
@@ -32,14 +51,8 @@
 {{- if and $epp.sharedPlugins (or (hasKey $flags "config-file") (hasKey $flags "config-text")) -}}
   {{- fail "router.epp.sharedPlugins requires the chart-mounted config; remove the config-file and config-text flag overrides" -}}
 {{- end -}}
-{{- $mode := $epp.haMode | default "" -}}
+{{- $mode := include "llm-d-router.epp.haMode" . -}}
 {{- $crossReplica := $epp.crossReplica | default dict -}}
-{{- $autoscaling := $epp.autoscaling | default dict -}}
-{{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
-{{- $priorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
-{{- if not (has $mode (list "" "leader-elected" "all-active")) -}}
-  {{- fail "router.epp.haMode must be empty, leader-elected, or all-active" -}}
-{{- end -}}
 {{- if $crossReplica.enabled -}}
   {{- if and (hasKey $flags "allow-experimental-plugins") (not (index $flags "allow-experimental-plugins")) -}}
     {{- fail "router.epp.crossReplica.enabled requires allow-experimental-plugins=true" -}}
@@ -49,36 +62,133 @@
     {{- fail "router.epp.crossReplica.enabled cannot override config-file or config-text; use pluginsConfig or pluginsCustomConfig" -}}
   {{- end -}}
 {{- end -}}
-{{- if and $mode (or $gkePB.enabled $priorityRouting) -}}
-  {{- fail "router.epp.haMode is incompatible with priority routing and GKE preferredBackends" -}}
-{{- end -}}
-{{- $explicitLeaderElection := and (hasKey $flags "ha-enable-leader-election") (index $flags "ha-enable-leader-election") -}}
-{{- if and $crossReplica.enabled (not $mode) (not $explicitLeaderElection) (not $gkePB.enabled) (not $priorityRouting) -}}
-  {{- $mode = "all-active" -}}
-{{- end -}}
-{{- if and (eq $mode "leader-elected") $autoscaling.enabled -}}
-  {{- fail "EPP autoscaling requires active-active replicas" -}}
-{{- end -}}
-{{- if $mode -}}
-  {{- $leaderElection := eq $mode "leader-elected" -}}
-  {{- if and (hasKey $flags "ha-enable-leader-election") (ne $leaderElection (index $flags "ha-enable-leader-election")) -}}
-    {{- fail "router.epp.flags.ha-enable-leader-election conflicts with router.epp.haMode" -}}
-  {{- end -}}
-  {{- $_ := set $flags "ha-enable-leader-election" $leaderElection -}}
-{{- else if and (not (hasKey $flags "ha-enable-leader-election")) (not $autoscaling.enabled) (gt ($epp.replicas | int) 1) (not $gkePB.enabled) (not $priorityRouting) -}}
+{{- if eq $mode "leader-elected" -}}
   {{- $_ := set $flags "ha-enable-leader-election" true -}}
+{{- else if eq $mode "all-active" -}}
+  {{- $_ := set $flags "ha-enable-leader-election" false -}}
 {{- end -}}
 {{- toYaml $flags -}}
 {{- end -}}
 
-{{/* A single fixed replica requires explicit active-active mode. */}}
+{{/* Every replica serves traffic concurrently, so the Deployment can roll without a gap. */}}
 {{- define "llm-d-router.epp.allActive" -}}
+{{- if eq (include "llm-d-router.epp.haMode" .) "all-active" -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+The ha-enable-leader-election of the values, as true or false, and empty when the operator did not
+set it. router.epp.haMode owns the flag, so an operator-supplied value is only ever a conflict.
+*/}}
+{{- define "llm-d-router.epp.explicitLeaderElection" -}}
+{{- $epp := (.Values.router | default dict).epp | default dict -}}
+{{- $flags := $epp.flags | default dict -}}
+{{- if hasKey $flags "ha-enable-leader-election" -}}
+{{- $value := toString (index $flags "ha-enable-leader-election") -}}
+{{- if has $value (list "1" "t" "T" "true" "TRUE" "True") }}true{{ else }}false{{ end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The priority-routing StatefulSet sized above its single-pod default. Each field defaults to 1, so a
+larger value is the operator's.
+*/}}
+{{- define "llm-d-router.priorityRouting.multiReplicaSizing" -}}
+{{- $router := .Values.router | default dict -}}
+{{- $proxy := index $router "proxy" | default dict -}}
+{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
+{{- $pr := index $proxy "priorityRouting" | default dict -}}
+{{- if or (gt ($pr.primaryReplicas | default 1 | int) 1) (gt ($pr.standbyReplicas | default 1 | int) 1) }}true{{ end -}}
+{{- end -}}
+
+{{/* The GKE preferred-backends StatefulSet sized above its single-pod default. */}}
+{{- define "llm-d-router.gkePreferredBackends.multiReplicaSizing" -}}
+{{- $gke := index (.Values.provider | default dict) "gke" | default dict -}}
+{{- $pb := index $gke "preferredBackends" | default dict -}}
+{{- if or (gt ($pb.preferredReplicas | default 1 | int) 1) (gt ($pb.defaultReplicas | default 1 | int) 1) }}true{{ end -}}
+{{- end -}}
+
+{{/*
+Every setting that the earlier releases let select an HA posture on their own. Each rejection names
+the router.epp.haMode that reproduces what the setting used to do. The settings that name one mode
+are checked before the mode chain, so a release carrying one is never pointed at a different mode by
+a replica count or a crossReplica that it also sets.
+*/}}
+{{- define "llm-d-router.validations.epp.haMode" -}}
+{{- $_ := include "llm-d-router.epp.flags" . -}}
+{{- $mode := include "llm-d-router.epp.haMode" . -}}
 {{- $epp := .Values.router.epp -}}
-{{- $flags := include "llm-d-router.epp.flags" . | fromYaml -}}
-{{- $autoscaling := $epp.autoscaling | default dict -}}
+{{- $standalone := eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
+{{- $replicas := $epp.replicas | default 1 | int -}}
 {{- $crossReplica := $epp.crossReplica | default dict -}}
-{{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
-{{- $priorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
-{{- $enabled := or $autoscaling.enabled $crossReplica.enabled (eq ($epp.haMode | default "") "all-active") (gt ($epp.replicas | int) 1) -}}
-{{- and $enabled (not (index $flags "ha-enable-leader-election")) (not $gkePB.enabled) (not $priorityRouting) -}}
+{{- $autoscaling := $epp.autoscaling | default dict -}}
+{{- $explicit := include "llm-d-router.epp.explicitLeaderElection" . -}}
+{{- $flagHint := "Remove router.epp.flags.ha-enable-leader-election: router.epp.haMode sets it." -}}
+{{- if ne $mode "priority-routing" -}}
+  {{- if eq (include "llm-d-router.priorityRouting.legacyEnabled" .) "true" -}}
+    {{- fail "router.proxy.priorityRouting.enabled=true requires router.epp.haMode=priority-routing. Set the mode and remove router.proxy.priorityRouting.enabled. An explicit false stays accepted, because helm upgrade --reuse-values carries it forward." -}}
+  {{- end -}}
+  {{- if eq (include "llm-d-router.priorityRouting.multiReplicaSizing" .) "true" -}}
+    {{- fail "router.proxy.priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet of router.epp.haMode=priority-routing, which no other mode renders. Set the mode, or leave both at 1." -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne $mode "gke-preferred-backends" -}}
+  {{- if eq (include "llm-d-router.gkePreferredBackends.legacyEnabled" .) "true" -}}
+    {{- fail "provider.gke.preferredBackends.enabled=true requires router.epp.haMode=gke-preferred-backends. Set the mode and remove provider.gke.preferredBackends.enabled. An explicit false stays accepted, because helm upgrade --reuse-values carries it forward." -}}
+  {{- end -}}
+  {{- if eq (include "llm-d-router.gkePreferredBackends.multiReplicaSizing" .) "true" -}}
+    {{- fail "provider.gke.preferredBackends.preferredReplicas or defaultReplicas above 1 sizes the EPP StatefulSet of router.epp.haMode=gke-preferred-backends, which no other mode renders. Set the mode, or leave both at 1." -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq $mode "none" -}}
+  {{- if gt $replicas 1 -}}
+    {{- $options := "router.epp.haMode=leader-elected keeps one replica Ready and the rest on standby, which is what earlier releases did for this configuration. router.epp.haMode=all-active makes every replica serve." -}}
+    {{- if $standalone -}}
+      {{- $options = printf "%s router.epp.haMode=priority-routing with router.proxy.mode=service runs a StatefulSet behind <name>-proxy:8081, sized by router.proxy.priorityRouting.primaryReplicas and standbyReplicas." $options -}}
+    {{- end -}}
+    {{- fail (printf "router.epp.replicas=%d requires an explicit router.epp.haMode. %s" $replicas $options) -}}
+  {{- end -}}
+  {{- if $crossReplica.enabled -}}
+    {{- fail "router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. router.epp.haMode=all-active is what earlier releases did for this configuration." -}}
+  {{- end -}}
+  {{- if $autoscaling.enabled -}}
+    {{- fail "router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode. router.epp.haMode=all-active is what earlier releases did for this configuration." -}}
+  {{- end -}}
+  {{- /* An explicit false matches what none renders, so only true contradicts it. */ -}}
+  {{- if eq $explicit "true" -}}
+    {{- fail "router.epp.flags.ha-enable-leader-election=true requires router.epp.haMode=leader-elected. Set the mode and remove the flag." -}}
+  {{- end -}}
+{{- else if eq $mode "leader-elected" -}}
+  {{- if $autoscaling.enabled -}}
+    {{- fail "router.epp.haMode=leader-elected serves traffic from one replica and cannot be combined with router.epp.autoscaling.enabled=true. Use router.epp.haMode=all-active." -}}
+  {{- end -}}
+  {{- if eq $explicit "false" -}}
+    {{- fail (printf "router.epp.flags.ha-enable-leader-election=false contradicts router.epp.haMode=leader-elected. %s" $flagHint) -}}
+  {{- end -}}
+{{- else if eq $mode "all-active" -}}
+  {{- if eq $explicit "true" -}}
+    {{- fail (printf "router.epp.flags.ha-enable-leader-election=true contradicts router.epp.haMode=all-active. %s" $flagHint) -}}
+  {{- end -}}
+{{- else -}}
+  {{- with (.Values.router.coordinator | default dict).eppRole -}}
+    {{- fail (printf "router.epp.haMode=%s is not supported for the %s EPP of router.coordinator.eppTopology=perRole: the proxy reaches each per-role EPP through its discovery Service" $mode . ) -}}
+  {{- end -}}
+  {{- if and (eq $mode "priority-routing") (not $standalone) -}}
+    {{- fail "router.epp.haMode=priority-routing is supported only in the llm-d-router-standalone chart, which renders the Envoy proxy that selects the primary." -}}
+  {{- end -}}
+  {{- if and (eq $mode "priority-routing") (ne (include "llm-d-router.proxyMode" .) "service") -}}
+    {{- fail "router.epp.haMode=priority-routing requires router.proxy.mode=service: the primary and standby Services are reached through the proxy Deployment." -}}
+  {{- end -}}
+  {{- if $autoscaling.enabled -}}
+    {{- fail (printf "router.epp.haMode=%s sizes a StatefulSet and cannot be combined with router.epp.autoscaling.enabled=true. Use router.epp.haMode=all-active." $mode) -}}
+  {{- end -}}
+  {{- if eq $explicit "true" -}}
+    {{- fail (printf "router.epp.flags.ha-enable-leader-election=true contradicts router.epp.haMode=%s. %s" $mode $flagHint) -}}
+  {{- end -}}
+  {{- if ne $replicas 1 -}}
+    {{- $fields := ternary "router.proxy.priorityRouting.primaryReplicas and router.proxy.priorityRouting.standbyReplicas" "provider.gke.preferredBackends.preferredReplicas and provider.gke.preferredBackends.defaultReplicas" (eq $mode "priority-routing") -}}
+    {{- fail (printf "router.epp.replicas=%d does not size the EPP StatefulSet of router.epp.haMode=%s. Set %s, and remove router.epp.replicas or set it to 1 for helm upgrade --reuse-values." $replicas $mode $fields) -}}
+  {{- end -}}
+{{- end -}}
 {{- end -}}

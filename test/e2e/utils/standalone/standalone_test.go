@@ -514,17 +514,10 @@ func TestStandaloneChartStatefulSetEPP(t *testing.T) {
 }
 
 func TestStandaloneChartAllActiveEnvoyFailureDetection(t *testing.T) {
-	allActiveValues := filepath.Join(t.TempDir(), "values.yaml")
-	if err := os.WriteFile(allActiveValues, []byte("router:\n  epp:\n    haMode: all-active\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	originalValuesPath := valuesPath
-	valuesPath = allActiveValues
-	t.Cleanup(func() { valuesPath = originalValuesPath })
-
 	cfg := Config{
 		Namespace: "e2e-1", EPPImage: testImage, PodSelector: podSelector,
 		ReleaseName: poolName, ProxyMode: ProxyModeService, FailOpen: ptr.To(true),
+		HAMode: HAModeAllActive,
 	}
 	router, err := renderRouter(context.Background(), cfg, simpleConfig, 2, []int32{8000})
 	if err != nil {
