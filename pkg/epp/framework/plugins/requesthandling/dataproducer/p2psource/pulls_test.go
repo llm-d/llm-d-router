@@ -518,7 +518,7 @@ func TestPullEntryClone(t *testing.T) {
 // pull out of what it was counted in.
 func TestInFlightPulls_RankedTokensSkipQueuedComputingPod(t *testing.T) {
 	p := newTrackingProducer(t, "test")
-	ctx := utils.NewTestContext(t)
+	ctx := t.Context()
 	source := fwkdl.ID{Name: "pod-b"}
 	queued := endpointWithLoad(p.Producer, "pod-a", "10.0.0.1", 1, 3)
 	req := &scheduling.InferenceRequest{RequestID: "req-queued", Headers: map[string]string{}, Body: bodyWith(map[string]any{})}
@@ -538,39 +538,50 @@ func TestInFlightPulls_RankedTokensSkipQueuedComputingPod(t *testing.T) {
 }
 
 // newPressureProducer builds a producer through the factory from params, with
-// fresh gauges.
+// fresh gauges, and adds pod-b, the source loadSource pulls from.
 func newPressureProducer(t *testing.T, params string) *trackingProducer {
 	t.Helper()
 	resetPullMetrics()
 	t.Cleanup(resetPullMetrics)
-	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
-	t.Cleanup(cancel)
-	p, err := PluginFactory("test", json.NewDecoder(strings.NewReader(params)), utils.NewTestHandle(ctx))
+	handle := plugin.NewEppHandle(t.Context(), nil, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
+	plug, err := PluginFactory("test", json.NewDecoder(strings.NewReader(params)), handle)
 	require.NoError(t, err)
-	return p.(*trackingProducer)
+	p := plug.(*trackingProducer)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: sourceEndpoint()}))
+	return p
 }
 
-// loadSource counts n ranked pulls of pullTokens tokens against pod-b.
+// pullFrom runs Produce over sources and PreRequest for a request computed on
+// pod-a, which caches one block.
+func pullFrom(t *testing.T, p *trackingProducer, requestID string, sources ...scheduling.Endpoint) *scheduling.InferenceRequest {
+	t.Helper()
+	computing := endpoint(p.Producer, "pod-a", "10.0.0.1", 1)
+	req := &scheduling.InferenceRequest{RequestID: requestID, Headers: map[string]string{}, Body: bodyWith(map[string]any{})}
+	require.NoError(t, p.Produce(t.Context(), req, sources))
+	require.NoError(t, p.PreRequest(t.Context(), req, decodeOnly(computing)))
+	return req
+}
+
+// loadSource leaves n pulls of pullTokens tokens from pod-b unreleased.
 func loadSource(t *testing.T, p *trackingProducer, n int) {
 	t.Helper()
 	for i := range n {
-		p.pulls.acquire(utils.NewTestContext(t), fmt.Sprintf("load-%d", i), fwkdl.ID{Name: "pod-b"}, nil, pullTokens, true)
+		pullFrom(t, p, fmt.Sprintf("load-%d", i), endpoint(p.Producer, "pod-b", "10.0.0.2", 3))
 	}
+	requirePulls(t, "test", n)
 }
 
-// pickCounts runs Produce for n requests over pod-b, caching four blocks, and
-// pod-c, one block short, and counts the sources chosen.
-func pickCounts(t *testing.T, p *Producer, n int) map[string]int {
+// pickCounts sends n requests over pod-b, caching four blocks, and pod-c, one
+// block short, and counts the source header of each. A request's own pull is
+// released before the next request.
+func pickCounts(t *testing.T, p *trackingProducer, n int) map[string]int {
 	t.Helper()
-	ctx := utils.NewTestContext(t)
-	eps := []scheduling.Endpoint{endpoint(p, "pod-b", "10.0.0.2", 4), endpoint(p, "pod-c", "10.0.0.3", 3)}
+	sources := []scheduling.Endpoint{endpoint(p.Producer, "pod-b", "10.0.0.2", 4), endpoint(p.Producer, "pod-c", "10.0.0.3", 3)}
 	picks := map[string]int{}
 	for i := range n {
-		req := &scheduling.InferenceRequest{RequestID: fmt.Sprintf("req-%d", i)}
-		require.NoError(t, p.Produce(ctx, req, eps))
-		best, ok := scheduling.ReadRequestAttribute[*bestMatchPeer](req, p.attrKey())
-		require.True(t, ok)
-		picks[best.hostPort]++
+		req := pullFrom(t, p, fmt.Sprintf("req-%d", i), sources...)
+		picks[req.Headers[routing.KVCacheSourceHeader]]++
+		p.ResponseBody(t.Context(), req, chunk(true, false), nil)
 	}
 	return picks
 }
@@ -581,15 +592,15 @@ func pickCounts(t *testing.T, p *Producer, n int) map[string]int {
 func TestProduce_PullPressure_IdleSourceOneBlockShortWins(t *testing.T) {
 	off := newPressureProducer(t, `{"trackInFlightPulls": true}`)
 	loadSource(t, off, 9)
-	picks := pickCounts(t, off.Producer, 400)
-	assert.Greater(t, picks["10.0.0.2:8080"], 120, "without pullPressureTokens the pulls do not change the weight: %v", picks)
-	assert.Greater(t, picks["10.0.0.3:8080"], 120, "%v", picks)
+	picks := pickCounts(t, off, 400)
+	assert.Greater(t, picks["10.0.0.2:7777"], 120, "without pullPressureTokens the pulls do not change the weight: %v", picks)
+	assert.Greater(t, picks["10.0.0.3:7777"], 120, "%v", picks)
 
 	on := newPressureProducer(t, fmt.Sprintf(`{"trackInFlightPulls": true, "pullPressureTokens": %d}`, pullTokens))
 	loadSource(t, on, 9)
-	picks = pickCounts(t, on.Producer, 400)
-	assert.Less(t, picks["10.0.0.2:8080"], 100, "a source serving pulls must lose most picks: %v", picks)
-	assert.Greater(t, picks["10.0.0.3:8080"], 300, "%v", picks)
+	picks = pickCounts(t, on, 400)
+	assert.Less(t, picks["10.0.0.2:7777"], 100, "a source serving pulls must lose most picks: %v", picks)
+	assert.Greater(t, picks["10.0.0.3:7777"], 300, "%v", picks)
 }
 
 // With costModel.pullWaitMicrosecondsPerToken, pod-b's ranked pull tokens add
@@ -599,13 +610,13 @@ func TestProduce_CostModel_PullWaitPrefersIdleSourceOneBlockShort(t *testing.T) 
 	const costModel = `"prefillMicrosecondsPerToken": 19, "transferMicrosecondsPerToken": 3.9`
 	off := newPressureProducer(t, `{"trackInFlightPulls": true, "costModel": {`+costModel+`}}`)
 	loadSource(t, off, 8)
-	picks := pickCounts(t, off.Producer, 100)
-	assert.Positive(t, picks["10.0.0.2:8080"], "without pullWaitMicrosecondsPerToken pod-b stays a candidate: %v", picks)
+	picks := pickCounts(t, off, 100)
+	assert.Positive(t, picks["10.0.0.2:7777"], "without pullWaitMicrosecondsPerToken pod-b stays a candidate: %v", picks)
 
 	on := newPressureProducer(t, `{"trackInFlightPulls": true, "costModel": {`+costModel+`, "pullWaitMicrosecondsPerToken": 3.9}}`)
 	loadSource(t, on, 8)
-	picks = pickCounts(t, on.Producer, 100)
-	assert.Equal(t, map[string]int{"10.0.0.3:8080": 100}, picks)
+	picks = pickCounts(t, on, 100)
+	assert.Equal(t, map[string]int{"10.0.0.3:7777": 100}, picks)
 }
 
 // Both knobs need trackInFlightPulls and reject negative values.
@@ -617,7 +628,7 @@ func TestPluginFactory_PullPressureValidation(t *testing.T) {
 		`{"trackInFlightPulls": true, "pullPressureTokens": -1}`,
 		`{"trackInFlightPulls": true, "costModel": {` + costModel + `, "pullWaitMicrosecondsPerToken": -1}}`,
 	} {
-		_, err := PluginFactory("test", json.NewDecoder(strings.NewReader(params)), utils.NewTestHandle(utils.NewTestContext(t)))
+		_, err := PluginFactory("test", json.NewDecoder(strings.NewReader(params)), plugin.NewEppHandle(t.Context(), nil, plugin.WithMetricsRecorder(prometheus.NewRegistry())))
 		assert.Error(t, err, params)
 	}
 }
