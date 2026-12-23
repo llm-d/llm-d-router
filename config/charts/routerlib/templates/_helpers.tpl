@@ -1494,12 +1494,22 @@ Coordinator frontend validations.
 {{- $coord := .Values.router.coordinator -}}
 {{- $frontend := $coord.frontend | default dict -}}
 {{- if eq (include "llm-d-router.coordinator.frontend.enabled" .) "true" -}}
+  {{- if not (semverCompare ">=1.29-0" .Capabilities.KubeVersion.Version) -}}
+    {{- fail (printf ".Values.router.coordinator.frontend.enabled requires Kubernetes 1.29+ for native sidecars, got %s" .Capabilities.KubeVersion.Version) -}}
+  {{- end -}}
   {{- $image := $frontend.image | default dict -}}
   {{- if not (and $image.registry $image.repository (or $image.tag $image.digest)) -}}
     {{- fail ".Values.router.coordinator.frontend.image.registry, repository and tag (or digest) are required" -}}
   {{- end -}}
-  {{- if not (has (include "llm-d-router.coordinator.frontend.engine" .) (list "vllm" "sglang")) -}}
+  {{- $engine := include "llm-d-router.coordinator.frontend.engine" . -}}
+  {{- if not (has $engine (list "vllm" "sglang")) -}}
     {{- fail (printf ".Values.router.coordinator.frontend.engine must be one of [vllm, sglang], got %q" $frontend.engine) -}}
+  {{- end -}}
+  {{- $pipeline := index ($coord.config | default dict) "pipeline" | default dict -}}
+  {{- $workerProtocol := toString (index $pipeline "worker_protocol" | default "http") -}}
+  {{- $expectedProtocol := ternary "grpc" "http" (eq $engine "vllm") -}}
+  {{- if ne $workerProtocol $expectedProtocol -}}
+    {{- fail (printf ".Values.router.coordinator.frontend.engine %q requires router.coordinator.config.pipeline.worker_protocol=%q, got %q" $engine $expectedProtocol $workerProtocol) -}}
   {{- end -}}
   {{- $port := include "llm-d-router.coordinator.frontend.port" . | int -}}
   {{- $callbackPort := include "llm-d-router.coordinator.frontend.callbackPort" . | int -}}
@@ -1517,15 +1527,19 @@ Coordinator frontend validations.
   {{- if eq $port $callbackPort -}}
     {{- fail (printf ".Values.router.coordinator.frontend.port and callbackPort must differ, got %d for the two" $port) -}}
   {{- end -}}
-  {{- $server := dig "server" dict ($coord.config | default dict) -}}
+  {{- $server := index ($coord.config | default dict) "server" | default dict -}}
   {{- if hasKey $server "loopback" -}}
     {{- fail ".Values.router.coordinator.config.server.loopback is set by the chart; use router.coordinator.frontend.engine, port and callbackPort" -}}
   {{- end -}}
   {{- $drain := include "llm-d-router.coordinator.durationSeconds" (list "drain_timeout" (dig "drain_timeout" "0" $server)) | float64 -}}
   {{- $shutdown := include "llm-d-router.coordinator.durationSeconds" (list "shutdown_timeout" (dig "shutdown_timeout" "25s" $server)) | float64 -}}
+  {{- $rendered := include "llm-d-router.containerLifecycle" (dict "root" . "lifecycle" $coord.lifecycle "reason" "") | fromYaml -}}
+  {{- $preStop := index ($rendered.lifecycle | default dict) "preStop" | default dict -}}
+  {{- $sleep := index ($preStop.sleep | default dict) "seconds" | default 0 | float64 -}}
+  {{- $total := addf $sleep $drain $shutdown -}}
   {{- $grace := dig "terminationGracePeriodSeconds" 70 $coord -}}
-  {{- if le (float64 $grace) (addf $drain $shutdown) -}}
-    {{- fail (printf ".Values.router.coordinator.terminationGracePeriodSeconds (%v) must exceed server.drain_timeout plus server.shutdown_timeout (%vs), so the Coordinator drains before the kubelet kills it" $grace (addf $drain $shutdown)) -}}
+  {{- if le (float64 $grace) $total -}}
+    {{- fail (printf ".Values.router.coordinator.terminationGracePeriodSeconds (%v) must exceed the preStop sleep plus server.drain_timeout plus server.shutdown_timeout (%vs), so the Coordinator drains before the kubelet kills it" $grace $total) -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}

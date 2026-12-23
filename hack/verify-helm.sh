@@ -93,7 +93,7 @@ test_cases_llm_d_router_gateway["basic-kubernetes-1.30"]="--kube-version 1.30.0 
 coordinator_gateway_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true --set router.callerAuth.secretName=caller-auth --set router.coordinator.config.gateway.address=http://my-gateway --set router.inferencePool.failureMode=FailClose --set httpRoute.create=true"
 test_cases_llm_d_router_gateway["coordinator"]="${coordinator_gateway_flags} --set httpRoute.headerMatches.x-my-route=blue"
 test_cases_llm_d_router_gateway["coordinator-gke"]="${coordinator_gateway_flags} --set provider.name=gke"
-coordinator_frontend_flags="--set router.coordinator.frontend.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
+coordinator_frontend_flags="--kube-version 1.29.0 --set router.coordinator.frontend.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
 test_cases_llm_d_router_gateway["coordinator-loopback"]="${coordinator_gateway_flags} ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
 test_cases_llm_d_router_gateway["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway"
@@ -493,7 +493,7 @@ test_cases_llm_d_router_standalone["coordinator-per-role"]="${coordinator_base_f
 test_cases_llm_d_router_standalone["coordinator-per-role-pool"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.inferencePool.create=true --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
 test_cases_llm_d_router_standalone["coordinator-render-service"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.renderService.enabled=true --set router.coordinator.config.pipeline.steps[0].type=render --set router.coordinator.config.pipeline.steps[1].type=prefill --set router.coordinator.config.pipeline.steps[2].type=decode"
 test_cases_llm_d_router_standalone["coordinator-loopback"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
-test_cases_llm_d_router_standalone["coordinator-loopback-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.frontend.engine=sglang --set router.coordinator.frontend.port=8100 --set router.coordinator.frontend.callbackPort=8101 --set router.coordinator.frontend.startupProbe.exec.command[0]=/probe --set router.coordinator.frontend.livenessProbe.exec.command[0]=/probe"
+test_cases_llm_d_router_standalone["coordinator-loopback-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.frontend.engine=sglang --set router.coordinator.config.pipeline.kv_connector=kv-sglang --set router.coordinator.frontend.port=8100 --set router.coordinator.frontend.callbackPort=8101 --set router.coordinator.frontend.startupProbe.exec.command[0]=/probe --set router.coordinator.frontend.livenessProbe.exec.command[0]=/probe"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -1134,13 +1134,22 @@ expect_reject llm-d-router-gateway 'add /v1/run to requestHandler.httpAllowedPat
   "${omni_stage_flags[@]}" "${custom_epp_flags[@]}" --set 'router.epp.pluginsConfig.requestHandler.httpAllowedPaths[0]=/v1/run' > /dev/null || exit 1
 expect_reject llm-d-router-gateway 'is not a valid HTTPRoute name' \
   ${coordinator_gateway_flags} "${omni_stage_flags[@]}" --set 'router.coordinator.config.pipeline.steps[0].params.profile=Thinker_1'
-frontend_args=("${coordinator_args[@]}" ${coordinator_frontend_flags})
+frontend_args=("${coordinator_args[@]}" ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc)
 expect_reject llm-d-router-standalone 'router.coordinator.frontend.enabled must be a boolean' "${coordinator_args[@]}" \
   --set-string router.coordinator.frontend.enabled=false
 expect_reject llm-d-router-standalone 'router.coordinator.frontend.image.registry, repository and tag (or digest) are required' "${coordinator_args[@]}" \
-  --set router.coordinator.frontend.enabled=true
+  --kube-version 1.29.0 --set router.coordinator.frontend.enabled=true
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.enabled requires Kubernetes 1.29+ for native sidecars, got v1.28.0' \
+  "${frontend_args[@]}" --kube-version 1.28.0
 expect_reject llm-d-router-standalone 'router.coordinator.frontend.engine must be one of' "${frontend_args[@]}" \
   --set router.coordinator.frontend.engine=trt
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.engine "vllm" requires router.coordinator.config.pipeline.worker_protocol="grpc", got "http"' \
+  "${coordinator_args[@]}" ${coordinator_frontend_flags}
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.engine "sglang" requires router.coordinator.config.pipeline.worker_protocol="http", got "grpc"' \
+  "${frontend_args[@]}" --set router.coordinator.frontend.engine=sglang
+# The Coordinator accepts an empty server section.
+render_coordinator ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc \
+  --set router.coordinator.config.server=null > /dev/null
 for port_key in port callbackPort; do
   expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} must be an integer" "${frontend_args[@]}" \
     --set "router.coordinator.frontend.${port_key}=http"
@@ -1159,6 +1168,16 @@ expect_reject llm-d-router-standalone 'router.coordinator.config.server.loopback
   --set router.coordinator.config.server.loopback.engine=vllm
 expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (30) must exceed' "${frontend_args[@]}" \
   --set router.coordinator.terminationGracePeriodSeconds=30 --set router.coordinator.config.server.drain_timeout=10s
+drain_args=("${frontend_args[@]}" --kube-version 1.30.0 --set router.coordinator.config.server.drain_timeout=10s)
+expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (50) must exceed the preStop sleep plus server.drain_timeout plus server.shutdown_timeout (50s)' \
+  "${drain_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=50
+expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (55) must exceed the preStop sleep plus server.drain_timeout plus server.shutdown_timeout (55s)' \
+  "${drain_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=55 --set router.coordinator.lifecycle.preStop.sleep.seconds=20
+render_coordinator "${drain_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=51 > /dev/null
+for lifecycle in '{}' '{"preStop":null}' '{"preStop":{"sleep":null}}'; do
+  render_coordinator "${drain_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=36 \
+    --set-json "router.coordinator.lifecycle=${lifecycle}" > /dev/null
+done
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   expect_reject "${chart}" 'router.coordinator.enabled must be a boolean' \
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \

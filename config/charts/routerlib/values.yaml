@@ -667,8 +667,8 @@ coordinator:
   # from engine, port and callbackPort.
   frontend:
     enabled: false
-    # vllm requires config.pipeline.worker_protocol: grpc. sglang requires http
-    # and a Coordinator image with SGLang loopback support (#5106).
+    # vllm requires config.pipeline.worker_protocol: grpc. sglang requires http,
+    # the default, and config.pipeline.kv_connector: kv-sglang.
     engine: vllm
     # Ports on 127.0.0.1. The chart does not pass them to the frontend: set them
     # in args. The frontend listens on port and sends generation requests to the
