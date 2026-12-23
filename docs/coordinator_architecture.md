@@ -60,6 +60,7 @@ absorb further processing modes as they are added.
   - [Decode disaggregation deciders](#decode-disaggregation-deciders)
   - [Conditional decode handshake](#conditional-decode-handshake)
   - [KV and EC transfer protocols](#kv-and-ec-transfer-protocols)
+  - [Requests that skip prefill](#requests-that-skip-prefill)
   - [Cross-phase metadata](#cross-phase-metadata)
 - [Coordinator vs. the llm-d-router sidecar model](#coordinator-vs-the-llm-d-router-sidecar-model)
   - [The sidecar model (llm-d-router)](#the-sidecar-model-llm-d-router)
@@ -837,6 +838,16 @@ full media, so every fallback above fails on them. Behind `prefill` they need
 `encode` response alone, so `prefill` and `decode` workers must run a vLLM
 version at least as new as the `encode` workers; during an upgrade, upgrade
 them before `encode`.
+
+### Requests that skip prefill
+
+vLLM does not load KV through its KV connector for a request that asks for prompt
+logprobs. The decode worker computes the whole prompt, so the `prefill` step sends no
+request and decode's own `usage` reaches the client. The requests are the ones the EPP's
+[prefix-based-pd-decider](../pkg/epp/framework/plugins/scheduling/profilehandler/disagg/README.md#prefixbasedpddecider)
+keeps decode-only. With `kv-sglang` the step always runs, because an SGLang decode server
+cannot serve a request without a prefill leg. Native `vllm.Inference` gRPC requests also
+keep the prefill leg.
 
 ### Cross-phase metadata
 

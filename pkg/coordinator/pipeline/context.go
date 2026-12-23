@@ -268,6 +268,9 @@ type RequestContext struct {
 	// PrefillRan reports whether PrefillStep ran on this request,
 	// distinguishing P/D handoff from decode-only or encode->decode.
 	PrefillRan bool
+	// PrefillSkipped reports that PrefillStep sent no request because decode
+	// computes the whole prompt whatever prefill transfers.
+	PrefillSkipped bool
 	// OmniStageInput is the opaque handoff token the previous omni-stage step
 	// returned; the next omni-stage step sends it as stage_input. Empty before
 	// the first downstream stage.

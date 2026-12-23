@@ -68,7 +68,7 @@ func promptTokenIDsCases() []promptTokenIDsCase {
 		{name: "responses", params: forward, path: reqcommon.PathResponses, tokens: []uint32{1, 2, 3}, want: true},
 		{name: "messages", params: forward, path: reqcommon.PathMessages, tokens: []uint32{1, 2, 3}, want: true},
 		{name: "multimodal", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, entries: image},
-		{name: "echo", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, extra: map[string]any{reqcommon.FieldEcho: json.RawMessage("true")}},
+		{name: "echo", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, extra: map[string]any{reqcommon.FieldEcho: json.RawMessage("true"), reqcommon.FieldStream: true}},
 		{name: "return_prompt_text", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, extra: map[string]any{reqcommon.FieldReturnPromptText: json.RawMessage("true")}},
 		{name: "return_prompt_text_on_responses", params: forward, path: reqcommon.PathResponses, tokens: []uint32{1, 2, 3}, extra: map[string]any{reqcommon.FieldReturnPromptText: json.RawMessage("true")}, want: true},
 		{name: "not_rendered", params: forward, path: reqcommon.PathChatCompletions},

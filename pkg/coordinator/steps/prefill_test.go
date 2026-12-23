@@ -83,6 +83,30 @@ func TestSGLangHTTPPrefillRan(t *testing.T) {
 	}
 }
 
+// An SGLang decode server cannot serve without a prefill leg, so a
+// prompt-logprob request still prefills.
+func TestSGLangPrefillRunsForPromptLogprobs(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{ParamKVConnector: kv.SGLang})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathCompletions,
+		Body:         map[string]any{reqcommon.FieldPrompt: "hi", reqcommon.FieldEcho: true, reqcommon.FieldLogprobs: 1},
+	}
+	if err := step.Execute(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if !req.PrefillRan || req.PrefillSkipped {
+		t.Fatalf("PrefillRan = %v, PrefillSkipped = %v, want a prefill leg", req.PrefillRan, req.PrefillSkipped)
+	}
+}
+
 func TestSGLangHTTPPrefillResponseErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

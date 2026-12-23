@@ -106,6 +106,12 @@ func (s *PrefillStep) Name() string { return PrefillStepName }
 func (s *PrefillStep) KVConnectorName() string { return s.kv.Name() }
 
 func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
+	// An SGLang decode server cannot serve a request without a prefill leg.
+	if s.kv.Name() != kv.SGLang && reqcommon.SkipsExternalKV(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath)) {
+		log.FromContext(ctx).WithName(PrefillStepName).V(logutil.DEFAULT).Info("skipping prefill: decode computes the whole prompt")
+		reqCtx.PrefillSkipped = true
+		return nil
+	}
 	switch g := reqCtx.GRPC.(type) {
 	case *pipeline.SGLangGRPCRequest:
 		return s.executeSGLangGRPC(ctx, reqCtx, g)
