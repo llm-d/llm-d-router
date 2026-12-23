@@ -351,6 +351,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.crossReplica.p2p.port` | Plaintext TCP gRPC port EPP listens on for `p2p-syncer` (1-65535). Must not conflict with `extProcPort`, `grpcHealthPort`, or `metricsPort`. Isolate with a NetworkPolicy. | `9005` |
 | `router.epp.crossReplica.p2p.stateTTL` | Expiration of each peer replica's state after its last P2P message; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.p2p.refreshInterval` | Maximum interval between resends of unchanged values and empty heartbeats in `p2p-syncer`; must be shorter than `stateTTL`. | `100ms` |
+| `router.epp.crossReplica.p2p.maxEntriesPerKey` | Maximum number of endpoints with retained peer values under one state key in `p2p-syncer`. Set it above the number of endpoints in the pool and the number of priority bands. `0` uses the plugin default of `16384`. | `0` |
 | `router.epp.crossReplica.redis.address` | External Redis `host:port`; required when `crossReplica.enabled` is true and `crossReplica.type` is `redis`. | `""` |
 | `router.epp.crossReplica.redis.db` | Redis database number. Use a separate database or server for unrelated routing pools. | `0` |
 | `router.epp.crossReplica.redis.stateTTL` | Expiration of each replica's endpoint state in Redis. Must exceed the observed successful per-endpoint refresh interval with margin for Redis latency; minimum `1ms`. | `2s` |

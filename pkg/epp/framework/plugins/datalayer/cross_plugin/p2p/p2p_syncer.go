@@ -129,7 +129,8 @@ type p2pConfig struct {
 	AcceptAnyAddress bool   `json:"acceptAnyAddress"`
 	ProtocolVersion  string `json:"protocolVersion"`
 	// MaxEntriesPerKey bounds the endpoints with retained peer values under one
-	// state key. Zero selects defaultMaxEntriesPerKey.
+	// state key. At the limit, snapshot keys evict the endpoints closest to expiry
+	// and sequenced keys defer new ones. Zero selects defaultMaxEntriesPerKey.
 	MaxEntriesPerKey int `json:"maxEntriesPerKey"`
 }
 
@@ -178,7 +179,7 @@ type P2PSyncer struct {
 
 	recvMu   sync.Mutex
 	specs    map[fwkdl.StateKey]*keySpec
-	received map[fwkdl.StateKey]map[string]map[string]*receivedValue
+	received map[fwkdl.StateKey]map[string]receivedEndpoint
 	// seqPeerBytes and seqTotalBytes track encoded sequenced receive bytes plus
 	// per-slot overhead under recvMu.
 	seqPeerBytes  map[string]int64
@@ -229,6 +230,14 @@ type keySpec struct {
 type sentValue struct {
 	data   []byte
 	sentAt time.Time
+}
+
+// receivedEndpoint holds the values that peers sent for one endpoint.
+type receivedEndpoint struct {
+	byReplica map[string]*receivedValue
+	// newestAt is the latest receivedAt in byReplica. Only snapshot keys keep it
+	// current, because eviction is its only reader.
+	newestAt time.Time
 }
 
 type receivedValue struct {
@@ -437,7 +446,7 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 		sent:             map[fwkdl.StateKey]map[string]*sentValue{},
 		seqSent:          map[fwkdl.StateKey]map[string]*sentSequence{},
 		specs:            map[fwkdl.StateKey]*keySpec{},
-		received:         map[fwkdl.StateKey]map[string]map[string]*receivedValue{},
+		received:         map[fwkdl.StateKey]map[string]receivedEndpoint{},
 		seqPeerBytes:     map[string]int64{},
 		seqLimits:        defaultSequencedLimits(),
 		peers:            map[string]*peerState{},
@@ -821,7 +830,7 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 	s.recvMu.Lock()
 	s.sendMu.Lock()
 	if byEndpoint := s.received[key]; byEndpoint != nil {
-		for replica, rv := range byEndpoint[endpointID] {
+		for replica, rv := range byEndpoint[endpointID].byReplica {
 			s.releaseSequencedBytesLocked(replica, rv)
 		}
 		delete(byEndpoint, endpointID)
@@ -914,13 +923,15 @@ func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq ui
 		return true, registered
 	}
 	byEndpoint := s.ensureReceivedLocked(key)
-	var changed []string
+	// Most messages change only a few endpoints, so keep their IDs on the stack.
+	var ids [16]string
+	changed := ids[:0]
 	for endpointID, raw := range env.Values {
 		if s.applyValueLocked(key, env.Replica, ks, byEndpoint, endpointID, raw, now) {
 			changed = append(changed, endpointID)
 		}
 	}
-	changed = append(changed, s.applyDeletesLocked(env.Replica, byEndpoint, env.Deleted, now)...)
+	changed = s.applyDeletesLocked(env.Replica, byEndpoint, env.Deleted, now, changed)
 	s.evictOverLimitLocked(key, byEndpoint)
 	s.refreshAggregatesLocked(key, changed)
 	return true, registered
@@ -1041,10 +1052,10 @@ func (s *P2PSyncer) releaseStreamPeer(replica string) {
 	delete(s.peerStreams, replica)
 }
 
-func (s *P2PSyncer) ensureReceivedLocked(key fwkdl.StateKey) map[string]map[string]*receivedValue {
+func (s *P2PSyncer) ensureReceivedLocked(key fwkdl.StateKey) map[string]receivedEndpoint {
 	byEndpoint := s.received[key]
 	if byEndpoint == nil {
-		byEndpoint = make(map[string]map[string]*receivedValue)
+		byEndpoint = make(map[string]receivedEndpoint)
 		s.received[key] = byEndpoint
 	}
 	return byEndpoint
@@ -1057,7 +1068,7 @@ func (s *P2PSyncer) applyValueLocked(
 	key fwkdl.StateKey,
 	replica string,
 	ks *keySpec,
-	byEndpoint map[string]map[string]*receivedValue,
+	byEndpoint map[string]receivedEndpoint,
 	endpointID string,
 	raw []byte,
 	now time.Time,
@@ -1067,10 +1078,17 @@ func (s *P2PSyncer) applyValueLocked(
 	if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
 		return false
 	}
-	byReplica := byEndpoint[endpointID]
+	ep := byEndpoint[endpointID]
 	rawHash := xxhash.Sum64(raw)
-	if existing := byReplica[replica]; existing != nil && existing.seq == nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
+	if existing := ep.byReplica[replica]; existing != nil && existing.seq == nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
 		existing.receivedAt = now
+		if now.After(ep.newestAt) {
+			ep.newestAt = now
+			byEndpoint[endpointID] = ep
+		}
+		return false
+	}
+	if _, sequenced := ks.prototype.(fwkdl.SequencedValue); sequenced && s.deferNewEndpointLocked(key, byEndpoint, endpointID) {
 		return false
 	}
 	value, err := crossreplica.DecodeValue(raw, ks.prototype)
@@ -1078,74 +1096,62 @@ func (s *P2PSyncer) applyValueLocked(
 		s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(key)) })
 		return false
 	}
-	if byReplica == nil {
-		byReplica = make(map[string]*receivedValue)
-		byEndpoint[endpointID] = byReplica
+	if ep.byReplica == nil {
+		ep.byReplica = make(map[string]*receivedValue)
 	}
-	s.releaseSequencedBytesLocked(replica, byReplica[replica])
-	byReplica[replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
+	s.releaseSequencedBytesLocked(replica, ep.byReplica[replica])
+	ep.byReplica[replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
+	if now.After(ep.newestAt) {
+		ep.newestAt = now
+	}
+	byEndpoint[endpointID] = ep
+	return true
+}
+
+// deferNewEndpointLocked reports whether a sequenced key is full and holds
+// nothing for endpointID. Eviction would not work for these keys: it would drop
+// delete records that stop delayed pages from restoring removed state, and every
+// refresh of an evicted window would request a repair from its base. The peer's
+// next refresh is admitted once an endpoint expires or is deleted. recvMu must
+// be held.
+func (s *P2PSyncer) deferNewEndpointLocked(key fwkdl.StateKey, byEndpoint map[string]receivedEndpoint, endpointID string) bool {
+	if len(byEndpoint) < s.maxEntriesPerKey {
+		return false
+	}
+	if _, held := byEndpoint[endpointID]; held {
+		return false
+	}
+	s.entryLimitLog.Do(func() {
+		ctrl.LoggerFrom(s.ctx).Error(fmt.Errorf("already %d endpoints under one state key", s.maxEntriesPerKey),
+			"p2p-syncer: deferred a new endpoint", "key", string(key), "endpoint", endpointID)
+	})
 	return true
 }
 
 // evictOverLimitLocked drops the endpoints closest to expiry once byEndpoint
 // holds more than maxEntriesPerKey. All values under one key share a TTL, so
-// the endpoint whose newest value or sequenced delete arrived first expires
-// first. The newest limit/2 endpoints whose replicas all have a rejected
-// sequenced epoch go last, because delayed pages from that epoch could restore
-// removed state; the bound leaves room for live endpoints. Each pass also frees
-// 1/16 of the limit, so that values arriving at the limit do not each scan the
-// whole map. recvMu must be held.
-func (s *P2PSyncer) evictOverLimitLocked(key fwkdl.StateKey, byEndpoint map[string]map[string]*receivedValue) {
+// the endpoint whose newest value arrived first expires first. Each pass also
+// frees 1/16 of the limit, so that values arriving at the limit do not each
+// scan the whole map. Sequenced keys never exceed the limit, so the evicted
+// values hold no sequenced bytes to release. recvMu must be held.
+func (s *P2PSyncer) evictOverLimitLocked(key fwkdl.StateKey, byEndpoint map[string]receivedEndpoint) {
 	if len(byEndpoint) <= s.maxEntriesPerKey {
 		return
 	}
 	type candidate struct {
 		endpointID string
-		receivedAt time.Time
-		rejected   bool
+		newestAt   time.Time
 	}
 	candidates := make([]candidate, 0, len(byEndpoint))
-	for endpointID, byReplica := range byEndpoint {
-		c := candidate{endpointID: endpointID, rejected: true}
-		for _, rv := range byReplica {
-			if rv.receivedAt.After(c.receivedAt) {
-				c.receivedAt = rv.receivedAt
-			}
-			if rv.seq == nil || !rv.seq.rejected {
-				c.rejected = false
-			}
-		}
-		candidates = append(candidates, c)
+	for endpointID, ep := range byEndpoint {
+		candidates = append(candidates, candidate{endpointID, ep.newestAt})
 	}
 	// The endpoint ID breaks ties between values from one message.
 	slices.SortFunc(candidates, func(a, b candidate) int {
-		return cmp.Or(a.receivedAt.Compare(b.receivedAt), strings.Compare(a.endpointID, b.endpointID))
-	})
-	protected := s.maxEntriesPerKey / 2
-	for i := len(candidates) - 1; i >= 0; i-- {
-		if !candidates[i].rejected {
-			continue
-		}
-		if protected == 0 {
-			candidates[i].rejected = false
-		} else {
-			protected--
-		}
-	}
-	slices.SortStableFunc(candidates, func(a, b candidate) int {
-		if a.rejected != b.rejected {
-			if a.rejected {
-				return 1
-			}
-			return -1
-		}
-		return 0
+		return cmp.Or(a.newestAt.Compare(b.newestAt), strings.Compare(a.endpointID, b.endpointID))
 	})
 	evicted := candidates[:len(candidates)-s.maxEntriesPerKey+s.maxEntriesPerKey/16]
 	for _, c := range evicted {
-		for replica, rv := range byEndpoint[c.endpointID] {
-			s.releaseSequencedBytesLocked(replica, rv)
-		}
 		delete(byEndpoint, c.endpointID)
 		s.refreshAggregateLocked(key, c.endpointID)
 	}
@@ -1155,36 +1161,45 @@ func (s *P2PSyncer) evictOverLimitLocked(key fwkdl.StateKey, byEndpoint map[stri
 	})
 }
 
-// applyDeletesLocked drops the replica's values and returns the endpoints
-// whose aggregate the caller must refresh.
-func (s *P2PSyncer) applyDeletesLocked(replica string, byEndpoint map[string]map[string]*receivedValue, deleted []string, now time.Time) (changed []string) {
+// applyDeletesLocked drops the replica's values and appends to changed the
+// endpoints whose aggregate the caller must refresh.
+func (s *P2PSyncer) applyDeletesLocked(replica string, byEndpoint map[string]receivedEndpoint, deleted []string, now time.Time, changed []string) []string {
 	for _, endpointID := range deleted {
-		byReplica, ok := byEndpoint[endpointID]
-		if !ok {
-			continue
+		if s.applyDeleteLocked(replica, byEndpoint, endpointID, now) {
+			changed = append(changed, endpointID)
 		}
-		rv, had := byReplica[replica]
-		if !had {
-			continue
-		}
-		if rv.seq != nil {
-			// Retain the deleted epoch until TTL expiry so delayed pages from
-			// that epoch cannot restore removed state before a newer epoch.
-			if rv.seq.rejected {
-				continue
-			}
-			if s.clearSequencedEpochLocked(replica, rv, now) {
-				changed = append(changed, endpointID)
-			}
-			continue
-		}
-		delete(byReplica, replica)
-		if len(byReplica) == 0 {
-			delete(byEndpoint, endpointID)
-		}
-		changed = append(changed, endpointID)
 	}
 	return changed
+}
+
+// applyDeleteLocked drops the replica's value for one endpoint and reports
+// whether the caller must refresh its aggregate.
+func (s *P2PSyncer) applyDeleteLocked(replica string, byEndpoint map[string]receivedEndpoint, endpointID string, now time.Time) bool {
+	ep := byEndpoint[endpointID]
+	rv, ok := ep.byReplica[replica]
+	if !ok {
+		return false
+	}
+	if rv.seq != nil {
+		// Retain the deleted epoch until TTL expiry so delayed pages from
+		// that epoch cannot restore removed state before a newer epoch.
+		return !rv.seq.rejected && s.clearSequencedEpochLocked(replica, rv, now)
+	}
+	delete(ep.byReplica, replica)
+	if len(ep.byReplica) == 0 {
+		delete(byEndpoint, endpointID)
+		return true
+	}
+	if !rv.receivedAt.Before(ep.newestAt) {
+		ep.newestAt = time.Time{}
+		for _, other := range ep.byReplica {
+			if other.receivedAt.After(ep.newestAt) {
+				ep.newestAt = other.receivedAt
+			}
+		}
+		byEndpoint[endpointID] = ep
+	}
+	return true
 }
 
 func (s *P2PSyncer) refreshAggregatesLocked(key fwkdl.StateKey, endpointIDs []string) {
@@ -1202,7 +1217,7 @@ func (s *P2PSyncer) refreshAggregateLocked(key fwkdl.StateKey, endpointID string
 		return
 	}
 	cacheKey := s.cacheKey(key, endpointID)
-	byReplica := s.received[key][endpointID]
+	byReplica := s.received[key][endpointID].byReplica
 	var values []any
 	if len(byReplica) > 0 {
 		values = make([]any, 0, len(byReplica))
@@ -1252,21 +1267,21 @@ func (s *P2PSyncer) expire(now time.Time) {
 	retained := make(map[string]struct{})
 	for key, byEndpoint := range s.received {
 		ttl := s.specs[key].ttl
-		for endpointID, byReplica := range byEndpoint {
+		for endpointID, ep := range byEndpoint {
 			expired := false
-			for replica, rv := range byReplica {
+			for replica, rv := range ep.byReplica {
 				age := now.Sub(rv.receivedAt)
 				if age > ttl {
 					s.releaseSequencedBytesLocked(replica, rv)
 					if rv.value != nil {
 						expired = true
 					}
-					delete(byReplica, replica)
+					delete(ep.byReplica, replica)
 				} else if age > s.stateTTL && rv.value != nil {
 					retained[replica] = struct{}{}
 				}
 			}
-			if len(byReplica) == 0 {
+			if len(ep.byReplica) == 0 {
 				delete(byEndpoint, endpointID)
 			}
 			if expired {

@@ -75,8 +75,9 @@ Parameters:
   and times them from arrival, so leave room for up to two TTLs of such IDs.
   Sequenced windows have no such age limit: every reconnect sends all of them
   again until the sender deletes them, so leave room for every ID that was not
-  deleted. An evicted band counts as no peer demand, which can end the holdback
-  of lower-priority requests early.
+  deleted. A key at the limit evicts old snapshot values but ignores new
+  sequenced windows; see [State Model](#state-model). An evicted band counts as
+  no peer demand, which can end the holdback of lower-priority requests early.
 
 ### Publisher timing
 
@@ -122,39 +123,47 @@ rather than removing the entry, so off-path importers observe the empty state
 while preserving already-imported local index entries across primary failover.
 `Delete` clears the snapshot so `PeerSnapshot` returns `ok=false`.
 
-The EPP applies a whole message and then, if one state key holds more than
-`maxEntriesPerKey` endpoints, evicts those closest to expiry, with the values of
-all their replicas. Until then the key can exceed the limit by the new endpoints
-in that one message, which the message size limit bounds. The endpoint whose
-newest value or sequenced delete arrived first goes first, and the endpoint ID
-breaks a tie. Some endpoints have only sequenced windows that a peer deleted,
-that a leaving peer withdrew, or that exceeded a storage limit. They count until
-the key's TTL expires. The newest of these, up to half the limit, go last,
-because a delayed page could restore the removed window. A delayed page can
-still restore deleted data, until its TTL expires, if the endpoint was evicted:
+`maxEntriesPerKey` works differently for the two kinds of state key.
 
-- before the delete arrived,
-- while more than half the limit of endpoints had only such windows,
-- while another replica still had a live value for it, or
-- under a limit of `1`, which protects none.
+A key with snapshot values evicts. The EPP applies a whole message and then, if
+the key holds more endpoints than the limit, removes those closest to expiry,
+with the values of all their replicas. Until then the key can exceed the limit
+by the new endpoints in that one message, which the message size limit bounds.
+The endpoint whose newest value arrived first goes first, and the endpoint ID
+breaks a tie. The pass leaves the limit minus 1/16 of it, so a limit below 16
+trims to the limit itself. An evicted endpoint behaves as an expired one: `Get`
+returns the local value and `PeerSnapshot` reports an empty aggregate. Its
+version is new only if the aggregate held a peer value before.
 
-The pass leaves the limit minus 1/16 of it, so a limit below 16 trims to the
-limit itself. An evicted endpoint behaves as an expired one: `Get` returns the
-local value and `PeerSnapshot` reports an empty aggregate. Its version is new
-only if the aggregate held a peer value before.
-After a sequenced window is evicted, the next marker ahead of `base` requests a
-repair from `base`, unless the endpoint is evicted again in the same pass.
+A key with sequenced windows, such as the one of `approx-prefix-cache-producer`,
+never evicts. At the limit it ignores endpoints it does not hold yet: it stores
+nothing for them and requests no repair. Endpoints it holds keep updating, from
+any peer. When an endpoint expires or this EPP deletes it, the next refresh of a
+waiting endpoint takes the slot and requests one repair from `base`.
+
+A window that a peer deleted, that a leaving peer withdrew, or that exceeded a
+storage limit leaves a small record without its data. The record stops delayed
+pages from restoring the window. It keeps the endpoint's slot until a newer
+epoch replaces it, the key's TTL expires, or this EPP deletes the endpoint. Each
+peer replica that deletes within the key's TTL leaves its own record for up to
+the limit's number of endpoints. There are at most 64 peers at a time, but peer
+restarts within one TTL can take the records past 64 per endpoint.
+
+An endpoint ignored at the limit leaves no such record. If its peer deletes it
+and a slot then opens, a delayed page can restore the deleted window for at most
+the key's TTL.
 
 While the live endpoints outnumber the limit, peer load is under-counted. Some
-endpoints count local state only, and which ones can change with every message.
-An evicted endpoint returns with a later message only if it survives that
-message's pass. Peers that keep resending the same single message keep the same
-ones, with every peer's value. A retained endpoint can count only some peers
-when peers publish different endpoints or one snapshot spans several messages.
-The limit counts every ID under a key, so priority bands or rendezvous clusters
-above it are under-counted like endpoints. Evictions are logged at most once
-every 30 s across all state keys. The limit does not bound the values this EPP
-publishes itself, which stay until `Delete`.
+endpoints count local state only. For snapshot values, which ones can change
+with every message, and an evicted endpoint returns with a later message only if
+it survives that message's pass. Peers that keep resending the same single
+message keep the same ones, with every peer's value. A retained endpoint can
+count only some peers when peers publish different endpoints or one snapshot
+spans several messages. The limit counts every ID under a key, so priority bands
+or rendezvous clusters above it are under-counted like endpoints. Evictions and
+ignored endpoints are logged at most once every 30 s across all state keys. The
+limit does not bound the values this EPP publishes itself, which stay until
+`Delete`.
 
 For an endpoint this EPP has not sent under a state key, `Get` returns the local
 value and `PeerSnapshot` returns `ok=false`.

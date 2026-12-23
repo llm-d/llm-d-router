@@ -467,7 +467,7 @@ func TestUnchangedValueIsResentOnlyAfterRefreshInterval(t *testing.T) {
 	receivedAt := func() time.Time {
 		b.syncer.recvMu.Lock()
 		defer b.syncer.recvMu.Unlock()
-		return b.syncer.received[testStateKey][testEndpointID][a.syncer.replicaID].receivedAt
+		return b.syncer.received[testStateKey][testEndpointID].byReplica[a.syncer.replicaID].receivedAt
 	}
 	first := receivedAt()
 	for range 5 {
@@ -732,7 +732,7 @@ func TestJoiningAndRestartingPeerDoesNotResendToExistingPeers(t *testing.T) {
 	receivedAt := func() time.Time {
 		b.syncer.recvMu.Lock()
 		defer b.syncer.recvMu.Unlock()
-		return b.syncer.received[testStateKey][testEndpointID][a.syncer.replicaID].receivedAt
+		return b.syncer.received[testStateKey][testEndpointID].byReplica[a.syncer.replicaID].receivedAt
 	}
 	firstRecv := receivedAt()
 
@@ -1849,7 +1849,7 @@ func TestPeerSnapshotLifecycle(t *testing.T) {
 	receivedAt := func() time.Time {
 		b.syncer.recvMu.Lock()
 		defer b.syncer.recvMu.Unlock()
-		return b.syncer.received[testStateKey][testEndpointID][a.syncer.replicaID].receivedAt
+		return b.syncer.received[testStateKey][testEndpointID].byReplica[a.syncer.replicaID].receivedAt
 	}
 	firstRecv := receivedAt()
 	a.syncer.sendMu.Lock()
@@ -1957,7 +1957,7 @@ func sendMessage(s *P2PSyncer, version, from string, adds, deletes []string, raw
 }
 
 // limitedReplica publishes x/000 .. x/<local-1> with the given limit.
-func limitedReplica(ctx context.Context, t *testing.T, limit, local int) (*replica, []string) {
+func limitedReplica(ctx context.Context, t testing.TB, limit, local int) (*replica, []string) {
 	t.Helper()
 	s := newP2PSyncer(ctx, "p2p", "a", "", "", 30*time.Second, 10*time.Second)
 	s.maxEntriesPerKey = limit

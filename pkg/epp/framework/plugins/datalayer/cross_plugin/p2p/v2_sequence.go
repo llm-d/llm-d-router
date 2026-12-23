@@ -127,7 +127,6 @@ func (s *P2PSyncer) applySequenceBatchV2(
 			dirty = map[string]struct{}{singleDirty: {}, ep: {}}
 		}
 	}
-	s.evictOverLimitLocked(key, byEndpoint)
 	if dirty != nil {
 		for _, ep := range slices.Sorted(maps.Keys(dirty)) {
 			s.refreshAggregateLocked(key, ep)
@@ -140,7 +139,7 @@ func (s *P2PSyncer) applySequenceBatchV2(
 	}
 	if s.metricsEnabled {
 		for _, r := range repairs {
-			seq := byEndpoint[r.GetEndpointId()][replica].seq
+			seq := byEndpoint[r.GetEndpointId()].byReplica[replica].seq
 			kind := "retry"
 			if seq.gapStartedAt.IsZero() {
 				seq.gapStartedAt = now
@@ -153,7 +152,7 @@ func (s *P2PSyncer) applySequenceBatchV2(
 }
 
 func finalizeRepairsLocked(
-	byEndpoint map[string]map[string]*receivedValue,
+	byEndpoint map[string]receivedEndpoint,
 	replica string,
 	repairs []*v2pb.RepairRange,
 ) []*v2pb.RepairRange {
@@ -170,7 +169,7 @@ func finalizeRepairsLocked(
 			}
 			seen[ep] = struct{}{}
 		}
-		rv := byEndpoint[ep][replica]
+		rv := byEndpoint[ep].byReplica[replica]
 		if rv == nil || rv.seq == nil || rv.seq.rejected || rv.value == nil {
 			continue
 		}
@@ -191,7 +190,7 @@ func (s *P2PSyncer) applySequencePageLocked(
 	key fwkdl.StateKey,
 	replica string,
 	protoVal fwkdl.SequencedValue,
-	byEndpoint map[string]map[string]*receivedValue,
+	byEndpoint map[string]receivedEndpoint,
 	page *v2pb.SequencePage,
 	now time.Time,
 ) (*v2pb.RepairRange, bool) {
@@ -208,7 +207,10 @@ func (s *P2PSyncer) applySequencePageLocked(
 	if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
 		return nil, false
 	}
-	byReplica := byEndpoint[endpointID]
+	byReplica := byEndpoint[endpointID].byReplica
+	if s.deferNewEndpointLocked(key, byEndpoint, endpointID) {
+		return nil, false
+	}
 	existing := byReplica[replica]
 	epoch := page.GetEpoch()
 	base := page.GetBase()
@@ -247,7 +249,7 @@ func (s *P2PSyncer) applySequencePageLocked(
 		s.releaseSequencedBytesLocked(replica, existing)
 		if byReplica == nil {
 			byReplica = make(map[string]*receivedValue)
-			byEndpoint[endpointID] = byReplica
+			byEndpoint[endpointID] = receivedEndpoint{byReplica: byReplica}
 		}
 		rv = &receivedValue{
 			value:      cur,
