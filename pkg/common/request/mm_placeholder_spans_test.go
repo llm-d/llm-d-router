@@ -17,6 +17,9 @@ limitations under the License.
 package request
 
 import (
+	"bufio"
+	"bytes"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -37,11 +40,45 @@ func TestMMPlaceholderSpansRoundTrip(t *testing.T) {
 	assert.Equal(t, spans, got)
 }
 
-func TestFormatMMPlaceholderSpansRejectsSeparators(t *testing.T) {
-	_, err := FormatMMPlaceholderSpans([]MMPlaceholderSpan{{CollapsedOffset: 0, ExpandedLength: 2, Modality: ModalityImage, Hash: "a,b"}})
-	require.Error(t, err)
-	_, err = FormatMMPlaceholderSpans([]MMPlaceholderSpan{{CollapsedOffset: 0, ExpandedLength: 2, Modality: "im:age", Hash: "a"}})
-	require.Error(t, err)
+// The reader of the header gets every hash as the render step returned it.
+func TestMMPlaceholderSpansHTTPRoundTrip(t *testing.T) {
+	spans := []MMPlaceholderSpan{
+		{CollapsedOffset: 0, ExpandedLength: 2, Modality: ModalityImage, Hash: " frame 1"},
+		{CollapsedOffset: 1, ExpandedLength: 3, Modality: ModalityVideo, Hash: "frame\t2 é"},
+	}
+	value, err := FormatMMPlaceholderSpans(spans)
+	require.NoError(t, err)
+	sent, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://epp/", nil)
+	require.NoError(t, err)
+	sent.Header.Set(MMPlaceholderSpansHeaderKey, value)
+	var wire bytes.Buffer
+	require.NoError(t, sent.Write(&wire))
+
+	received, err := http.ReadRequest(bufio.NewReader(&wire))
+	require.NoError(t, err)
+	got, err := ParseMMPlaceholderSpans(received.Header.Get(MMPlaceholderSpansHeaderKey), 2, 100)
+	require.NoError(t, err)
+	assert.Equal(t, spans, got)
+}
+
+func TestFormatMMPlaceholderSpansRejects(t *testing.T) {
+	tests := []struct {
+		name     string
+		modality Modality
+		hash     string
+	}{
+		{name: "separator_in_hash", modality: ModalityImage, hash: "a,b"},
+		{name: "separator_in_modality", modality: "im:age", hash: "a"},
+		{name: "trailing_space", modality: ModalityImage, hash: "frame 2 "},
+		{name: "trailing_tab", modality: ModalityImage, hash: "frame 2\t"},
+		{name: "newline", modality: ModalityImage, hash: "frame\n2"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := FormatMMPlaceholderSpans([]MMPlaceholderSpan{{CollapsedOffset: 0, ExpandedLength: 2, Modality: tc.modality, Hash: tc.hash}})
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestParseMMPlaceholderSpansRejects(t *testing.T) {
@@ -50,6 +87,7 @@ func TestParseMMPlaceholderSpansRejects(t *testing.T) {
 		value        string
 		collapsedLen int
 		maxExpanded  int
+		wantErr      string
 	}{
 		{name: "empty", value: "", collapsedLen: 4, maxExpanded: 100},
 		{name: "missing_field", value: "1:4:image", collapsedLen: 4, maxExpanded: 100},
@@ -65,12 +103,12 @@ func TestParseMMPlaceholderSpansRejects(t *testing.T) {
 		{name: "expanded_over_cap", value: "0:60:image:h,2:42:image:h", collapsedLen: 4, maxExpanded: 100},
 		{name: "length_overflows", value: "0:9223372036854775807:image:h", collapsedLen: 4, maxExpanded: 100},
 		{name: "collapsed_over_cap", value: "0:1:image:h", collapsedLen: 101, maxExpanded: 100},
-		{name: "more_spans_than_tokens", value: "0:2:image:h,1:2:image:h,2:2:image:h", collapsedLen: 2, maxExpanded: 100},
+		{name: "more_spans_than_tokens", value: "0:2:image:h,1:2:image:h,2:2:image:h", collapsedLen: 2, maxExpanded: 100, wantErr: "3 spans for a prompt of 2 tokens"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ParseMMPlaceholderSpans(tc.value, tc.collapsedLen, tc.maxExpanded)
-			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantErr)
 			assert.Nil(t, got)
 		})
 	}

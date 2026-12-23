@@ -262,6 +262,9 @@ func TestStripInternalHeaders(t *testing.T) {
 	headers.Set(reqcommon.MMPlaceholderSpansHeaderKey, "0:4096:image:9f2c")
 
 	StripInternalHeaders(headers)
+	if n := testing.AllocsPerRun(10, func() { StripInternalHeaders(headers) }); n != 0 {
+		t.Fatalf("StripInternalHeaders makes %v allocations", n)
+	}
 
 	stripped := append([]string{routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey, reqcommon.TrustedCallerAuthHeaderKey, reqcommon.MMPlaceholderSpansHeaderKey}, reqcommon.SGLangOverrideHeaderKeys...)
 	for _, name := range stripped {

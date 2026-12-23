@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // MMPlaceholderSpansHeaderKey describes the collapsed multimodal placeholder
@@ -48,19 +50,31 @@ type MMPlaceholderSpan struct {
 }
 
 // FormatMMPlaceholderSpans encodes spans as the header value: comma-separated
-// collapsed_offset:expanded_length:modality:hash entries in prompt order.
+// collapsed_offset:expanded_length:modality:hash entries in prompt order. It
+// rejects a hash that HTTP would not deliver unchanged: one that ends in a
+// space or tab, which readers trim, or holds a control character.
 func FormatMMPlaceholderSpans(spans []MMPlaceholderSpan) (string, error) {
-	var b strings.Builder
+	size := 0
 	for i, s := range spans {
 		if strings.ContainsAny(string(s.Modality), ":,") || strings.Contains(s.Hash, ",") {
 			return "", fmt.Errorf("span %d: modality %q or hash %q holds a separator", i, s.Modality, s.Hash)
 		}
+		if strings.HasSuffix(s.Hash, " ") || strings.HasSuffix(s.Hash, "\t") || !httpguts.ValidHeaderFieldValue(s.Hash) {
+			return "", fmt.Errorf("span %d: hash %q cannot be sent in a header unchanged", i, s.Hash)
+		}
+		// Room for four separators and two numbers of up to 10 digits.
+		size += 24 + len(s.Modality) + len(s.Hash)
+	}
+	var b strings.Builder
+	b.Grow(size)
+	var digits [20]byte
+	for i, s := range spans {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString(strconv.Itoa(s.CollapsedOffset))
+		b.Write(strconv.AppendInt(digits[:0], int64(s.CollapsedOffset), 10))
 		b.WriteByte(':')
-		b.WriteString(strconv.Itoa(s.ExpandedLength))
+		b.Write(strconv.AppendInt(digits[:0], int64(s.ExpandedLength), 10))
 		b.WriteByte(':')
 		b.WriteString(string(s.Modality))
 		b.WriteByte(':')
@@ -82,35 +96,40 @@ func ParseMMPlaceholderSpans(value string, collapsedLen, maxExpanded int) ([]MMP
 	if collapsedLen > maxExpanded {
 		return nil, fmt.Errorf("a prompt of %d tokens exceeds %d tokens", collapsedLen, maxExpanded)
 	}
-	if n := strings.Count(value, ",") + 1; n > collapsedLen {
+	n := strings.Count(value, ",") + 1
+	if n > collapsedLen {
 		return nil, fmt.Errorf("%d spans for a prompt of %d tokens", n, collapsedLen)
 	}
-	spans := make([]MMPlaceholderSpan, 0, strings.Count(value, ",")+1)
+	spans := make([]MMPlaceholderSpan, 0, n)
 	expanded := collapsedLen
-	for i, entry := range strings.Split(value, ",") {
-		fields := strings.SplitN(entry, ":", 4)
-		if len(fields) != 4 {
+	for entry := range strings.SplitSeq(value, ",") {
+		i := len(spans)
+		// Only the first three colons separate fields: a hash can hold colons.
+		offsetText, rest, _ := strings.Cut(entry, ":")
+		lengthText, rest, _ := strings.Cut(rest, ":")
+		modality, hash, ok := strings.Cut(rest, ":")
+		if !ok {
 			return nil, fmt.Errorf("span %d: want offset:length:modality:hash, got %q", i, entry)
 		}
-		offset, err := strconv.Atoi(fields[0])
+		offset, err := strconv.Atoi(offsetText)
 		if err != nil || offset < 0 || offset >= collapsedLen {
-			return nil, fmt.Errorf("span %d: offset %q outside a prompt of %d tokens", i, fields[0], collapsedLen)
+			return nil, fmt.Errorf("span %d: offset %q outside a prompt of %d tokens", i, offsetText, collapsedLen)
 		}
 		if i > 0 && offset <= spans[i-1].CollapsedOffset {
 			return nil, fmt.Errorf("span %d: offset %d does not follow %d", i, offset, spans[i-1].CollapsedOffset)
 		}
-		length, err := strconv.Atoi(fields[1])
+		length, err := strconv.Atoi(lengthText)
 		if err != nil || length < 1 {
-			return nil, fmt.Errorf("span %d: length %q is not a positive integer", i, fields[1])
+			return nil, fmt.Errorf("span %d: length %q is not a positive integer", i, lengthText)
 		}
 		if length-1 > maxExpanded-expanded {
 			return nil, fmt.Errorf("span %d: the expanded prompt exceeds %d tokens", i, maxExpanded)
 		}
 		expanded += length - 1
-		if fields[2] == "" || fields[3] == "" {
+		if modality == "" || hash == "" {
 			return nil, fmt.Errorf("span %d: empty modality or hash", i)
 		}
-		spans = append(spans, MMPlaceholderSpan{CollapsedOffset: offset, ExpandedLength: length, Modality: Modality(fields[2]), Hash: fields[3]})
+		spans = append(spans, MMPlaceholderSpan{CollapsedOffset: offset, ExpandedLength: length, Modality: Modality(modality), Hash: hash})
 	}
 	return spans, nil
 }

@@ -1163,7 +1163,18 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 			mixedCase = append(mixedCase, k)
 		}
 	}
-	remove := make([]string, 0, len(eppOwnedHeaderList))
+	var extraBuf [8]string
+	extras := extraBuf[:0]
+	for key := range inbound {
+		if strings.HasPrefix(key, ":") || key == "host" {
+			continue
+		}
+		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, mixedCase, key) {
+			extras = append(extras, key)
+		}
+	}
+	// The destination header is always set, so it never needs a slot.
+	remove := make([]string, 0, len(eppOwnedHeaderList)-1+len(extras))
 	for _, key := range eppOwnedHeaderList {
 		if hasSetHeader(setHeaders, mixedCase, key) {
 			continue
@@ -1175,17 +1186,8 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 		}
 		remove = append(remove, key)
 	}
-	addedDeleted := false
-	for key := range inbound {
-		if strings.HasPrefix(key, ":") || key == "host" {
-			continue
-		}
-		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, mixedCase, key) {
-			remove = append(remove, key)
-			addedDeleted = true
-		}
-	}
-	if addedDeleted {
+	if len(extras) > 0 {
+		remove = append(remove, extras...)
 		slices.Sort(remove)
 	}
 	return remove
