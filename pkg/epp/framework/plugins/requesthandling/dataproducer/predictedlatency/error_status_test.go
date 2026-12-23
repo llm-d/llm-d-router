@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -81,6 +82,7 @@ func TestResponseBody_ErrorStatusSkipsTTFTTrainingNonStreaming(t *testing.T) {
 		{name: "status_400", status: "400", wantEntries: 0},
 		{name: "status_500", status: "500", wantEntries: 0},
 		{name: "status_503", status: "503", wantEntries: 0},
+		{name: "status_302", status: "302", wantEntries: 0},
 		{name: "status_200", status: "200", wantEntries: 1},
 		{name: "unparsable_status", status: "error", wantEntries: 0},
 		{name: "grpc_status_unavailable", status: "200", grpcStatus: "14", wantEntries: 0},
@@ -107,28 +109,32 @@ func TestResponseBody_ErrorStatusSkipsTTFTTrainingNonStreaming(t *testing.T) {
 	}
 }
 
-func TestResponseFailed(t *testing.T) {
-	tests := []struct {
-		name    string
-		headers map[string]string
-		want    bool
-	}{
-		{name: "pseudo_status_400", headers: map[string]string{reqcommon.PseudoHeaderStatus: "400"}, want: true},
-		{name: "pseudo_status_503", headers: map[string]string{reqcommon.PseudoHeaderStatus: "503"}, want: true},
-		{name: "pseudo_status_200", headers: map[string]string{reqcommon.PseudoHeaderStatus: "200"}, want: false},
-		{name: "header_status_502", headers: map[string]string{reqcommon.HeaderStatus: "502"}, want: true},
-		{name: "pseudo_status_wins", headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", reqcommon.HeaderStatus: "500"}, want: false},
-		{name: "unparsable_status_is_a_server_error", headers: map[string]string{reqcommon.PseudoHeaderStatus: "error"}, want: true},
-		{name: "grpc_status_unavailable", headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: "14"}, want: true},
-		{name: "grpc_status_ok", headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: "0"}, want: false},
-		{name: "no_status", headers: nil, want: false},
-	}
+func TestResponseBody_StreamErrorAtEndOfStreamSkipsMetricsAndTPOTTraining(t *testing.T) {
+	router, predictor, request, endpoint := newErrorStatusFixture("stream-eos-error")
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, responseFailed(tt.headers))
-		})
-	}
+	router.ResponseBody(context.Background(), request, &fwkrh.Response{
+		Headers:        statusHeaders("200"),
+		StartOfStream:  true,
+		StreamedEvents: 1,
+	}, endpoint.GetMetadata())
+
+	plCtx, err := router.getPredictedLatencyContextForRequest(request)
+	require.NoError(t, err)
+	// Shorten the recorded TTFT so a processed end of stream would compute a
+	// positive TPOT and submit a training entry.
+	plCtx.ttft = 1
+
+	router.ResponseBody(context.Background(), request, &fwkrh.Response{
+		Headers:          statusHeaders("500"),
+		EndOfStream:      true,
+		TerminationCause: fwkrh.TerminationCauseNatural,
+		StreamedEvents:   3,
+		Usage:            fwkrequest.Usage{CompletionTokens: 3},
+	}, endpoint.GetMetadata())
+
+	require.Len(t, predictor.capturedTrainingEntries, 1, "the first chunk trains TTFT and end of stream adds no TPOT entry")
+	assert.Greater(t, predictor.capturedTrainingEntries[0].ActualTTFT, 0.0)
+	assertRequestReleased(t, router, request, endpoint)
 }
 
 // newErrorStatusFixture returns a router whose per-request context and running-request
