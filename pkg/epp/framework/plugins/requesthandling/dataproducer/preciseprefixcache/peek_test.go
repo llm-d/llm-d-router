@@ -82,17 +82,16 @@ func TestPrecisePrefixProducer_PeekPrefixMatch_DoesNotPromoteLRU(t *testing.T) {
 	assert.Equal(t, 16, published.BlockSizeTokens)
 	require.Len(t, published.Hashes, 3)
 
-	// Populate the underlying kvblock.Index with those 3 keys for pod-a.
+	// Populate the underlying kvblock.Index with those 3 keys for pod-a. Add
+	// inserts a chain tail-first, so each key gets its own Add to make key 0
+	// the oldest.
 	podID := p.indexPodIdentifier(ep.GetMetadata())
-	keys := []kvblock.BlockHash{
-		kvblock.BlockHash(published.Hashes[0]),
-		kvblock.BlockHash(published.Hashes[1]),
-		kvblock.BlockHash(published.Hashes[2]),
+	for _, h := range published.Hashes {
+		require.NoError(t, p.kvCacheIndexer.KVBlockIndex().Add(ctx, nil, []kvblock.BlockHash{kvblock.BlockHash(h)}, []kvblock.PodEntry{{
+			PodIdentifier: podID,
+			DeviceTier:    kvcache.GPUTier,
+		}}))
 	}
-	require.NoError(t, p.kvCacheIndexer.KVBlockIndex().Add(ctx, nil, keys, []kvblock.PodEntry{{
-		PodIdentifier: podID,
-		DeviceTier:    kvcache.GPUTier,
-	}}))
 
 	// Peek by NamespacedName endpointID must find all 3 blocks without promoting key 0.
 	matched, blockSize, ok := p.PeekPrefixMatch(published.Hashes, "default/pod-a")
