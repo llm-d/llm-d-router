@@ -141,8 +141,9 @@ drops messages from other peers. A silent peer releases its slot after
 
 For an `OwnershipSingleOwner` key, an EPP keeps peer values from the first
 `SetBatch` that covers the endpoint, even if it has no value to send. When it no
-longer holds values it sent before, one message asks the peers to remove them.
-These keys send whole values, including those that implement `SequencedValue`.
+longer holds values it sent before, it asks the peers to remove them in one
+message, or in several if one would exceed the message limit below. These keys
+send whole values, including those that implement `SequencedValue`.
 
 ## Connections
 

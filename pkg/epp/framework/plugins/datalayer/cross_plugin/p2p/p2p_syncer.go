@@ -683,10 +683,13 @@ func (s *P2PSyncer) broadcast(key fwkdl.StateKey, env envelope) error {
 	return nil
 }
 
-// broadcastDeleteV1 queues a v1 message that removes endpointIDs for every v1
+// broadcastDeleteV1 queues v1 messages that remove endpointIDs for every v1
 // peer link.
 func (s *P2PSyncer) broadcastDeleteV1(key fwkdl.StateKey, endpointIDs ...string) error {
 	msg, err := s.encodeMessage(key, envelope{Deleted: endpointIDs})
+	if half := len(endpointIDs) / 2; half > 0 && errors.Is(err, errMessageTooLarge) {
+		return errors.Join(s.broadcastDeleteV1(key, endpointIDs[:half]...), s.broadcastDeleteV1(key, endpointIDs[half:]...))
+	}
 	if err != nil {
 		return err
 	}

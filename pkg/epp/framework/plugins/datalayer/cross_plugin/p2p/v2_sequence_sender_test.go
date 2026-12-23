@@ -1831,11 +1831,13 @@ func TestV2SingleOwnerKeySendsSequencedValuesWhole(t *testing.T) {
 		return spec
 	}
 	endpointIDs := []string{testEndpointID, "x/other"}
-	require.Eventually(t, func() bool {
-		require.Empty(t, a.syncer.SetBatch(t.Context(), specOf(testEndpointID), endpointIDs, time.Second))
-		require.Empty(t, b.syncer.SetBatch(t.Context(), specOf("x/other"), endpointIDs, time.Second))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.Empty(c, a.syncer.SetBatch(t.Context(), specOf(testEndpointID), endpointIDs, time.Second))
+		require.Empty(c, b.syncer.SetBatch(t.Context(), specOf("x/other"), endpointIDs, time.Second))
 		value, ok, err := b.syncer.Get(t.Context(), specOf("x/other"), testEndpointID)
-		return err == nil && ok && assert.ObjectsAreEqual(prompts, value.(*attrprefix.PrefixHashSet).Prompts)
+		require.NoError(c, err)
+		require.True(c, ok)
+		assert.Equal(c, prompts, value.(*attrprefix.PrefixHashSet).Prompts)
 	}, eventually, tick)
 }
 

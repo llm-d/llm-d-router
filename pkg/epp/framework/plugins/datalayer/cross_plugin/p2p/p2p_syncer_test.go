@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime/pprof"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,11 +42,13 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
 
 const (
@@ -600,33 +603,32 @@ func TestSingleOwnerKey(t *testing.T) {
 					replicas = append(replicas, newReplica(t, name, 30*time.Second, 10*time.Second))
 				}
 			}
-			publish := func() {
+			publish := func(c require.TestingT) {
 				for _, r := range replicas {
-					require.Empty(t, r.syncer.SetBatch(t.Context(), r.loads.singleOwnerSpec(), []string{testEndpointID}, time.Second))
+					require.Empty(c, r.syncer.SetBatch(t.Context(), r.loads.singleOwnerSpec(), []string{testEndpointID}, time.Second))
 				}
 			}
-			read := func(r *replica) (any, bool) {
+			read := func(c require.TestingT, r *replica) (any, bool) {
 				value, ok, err := r.syncer.Get(t.Context(), r.loads.singleOwnerSpec(), testEndpointID)
-				require.NoError(t, err)
+				require.NoError(c, err)
 				return value, ok
 			}
 			requireAllRead := func(want int64, msg string) {
 				t.Helper()
-				require.Eventually(t, func() bool {
-					publish()
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
+					publish(c)
 					for _, r := range replicas {
-						if value, ok := read(r); !ok || value.(*attrconcurrency.InFlightLoad).Requests != want {
-							return false
-						}
+						value, ok := read(c, r)
+						require.True(c, ok)
+						require.Equal(c, want, value.(*attrconcurrency.InFlightLoad).Requests)
 					}
-					return true
 				}, eventually, tick, msg)
 			}
 
 			// No replica holds a value yet, so only the publish itself can
 			// prepare them for the values that arrive once they are connected.
-			publish()
-			_, ok := read(replicas[1])
+			publish(t)
+			_, ok := read(t, replicas[1])
 			assert.False(t, ok, "no replica holds a value")
 			mesh(replicas...)
 			replicas[0].loads.set(testEndpointID, 4)
@@ -659,6 +661,61 @@ func TestSingleOwnerRemovesItsValuesInOneMessage(t *testing.T) {
 	assert.Len(t, q.ch, queued+1)
 	require.Empty(t, s.SetBatch(t.Context(), newLoads().singleOwnerSpec(), endpointIDs, time.Second))
 	assert.Len(t, q.ch, queued+1, "values are removed once")
+}
+
+func TestSingleOwnerSplitsRemovalsAtTheMessageLimit(t *testing.T) {
+	// With the longest pod names Kubernetes allows, 4,000 endpoint IDs are 1.3 MB.
+	held := newLoads()
+	endpointIDs := make([]string, 4000)
+	for i := range endpointIDs {
+		endpointIDs[i] = fmt.Sprintf("%s/%0253d-rank-0", strings.Repeat("n", 63), i)
+		held.set(endpointIDs[i], 1)
+	}
+	v1Link := func() *peerLink {
+		link := &peerLink{}
+		link.setProtocol(linkProtocolV1)
+		return link
+	}
+	tests := []struct {
+		name    string
+		version string
+		links   []*peerLink
+	}{
+		{name: "v1", version: protocolVersionV1, links: []*peerLink{v1Link()}},
+		{name: "v2", version: protocolVersionV2, links: []*peerLink{newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}},
+		// The v2 peer negotiated a lower limit than the default.
+		{name: "mixed", version: protocolVersionV2, links: []*peerLink{v1Link(), newSenderTestLink(v2CapSnapshot, 64<<10)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+			s.protocolVersion = tt.version
+			s.linkList.Store(&tt.links)
+			require.Empty(t, s.SetBatch(t.Context(), held.singleOwnerSpec(), endpointIDs, time.Second))
+			require.Empty(t, s.SetBatch(t.Context(), newLoads().singleOwnerSpec(), endpointIDs, time.Second))
+
+			for _, link := range tt.links {
+				q := link.queue.Load()
+				var removed []string
+				for len(q.ch) > 0 {
+					frame := <-q.ch
+					if !frame.deletes {
+						continue
+					}
+					if q.protocol == linkProtocolV1 {
+						assert.LessOrEqual(t, len(frame.data), maxMessageBytes)
+						removed = append(removed, decodeEnvelope(t, frame.data).Deleted...)
+						continue
+					}
+					assert.LessOrEqual(t, int64(len(frame.data)), link.v2MaxFrame.Load())
+					var req v2pb.SyncRequest
+					require.NoError(t, proto.Unmarshal(frame.data, &req))
+					removed = append(removed, req.GetSnapshot().GetDeleted()...)
+				}
+				assert.True(t, slices.Equal(endpointIDs, removed), "every value is removed once")
+			}
+		})
+	}
 }
 
 func TestPeerRemovedFromDiscoveryCountsWhileItSends(t *testing.T) {
