@@ -95,6 +95,7 @@ The same suite runs against two Endpoint Picker topologies, selected by `E2E_EPP
 ```bash
 make -f Makefile.coord.mk test-e2e-coordinator        # single-EPP (default)
 make -f Makefile.coord.mk test-e2e-coordinator-3epp   # 3-EPP
+make -f Makefile.coord.mk test-e2e-coordinator-router # cmd/router
 ```
 
 - **single** (default): one EPP running a profile-per-phase, and one InferencePool spanning the encode, prefill, and decode workers.
@@ -149,9 +150,10 @@ kubectl --context kind-e2e-coordinator-tests get pods
 | `VLLM_RENDER_IMAGE` | same as `VLLM_IMAGE` | vLLM render image loaded into the Kind cluster |
 | `VLLM_RENDER_PORT` | `8082` | Port the vllm-render service listens on |
 | `COORDINATOR_IMAGE` | _(empty)_ | Coordinator image loaded into the Kind cluster |
+| `ROUTER_IMAGE` | _(empty)_ | `cmd/router` image loaded into the Kind cluster when `E2E_GATEWAY=router` |
 | `MODEL_NAME` | `Qwen/Qwen3-VL-2B-Instruct` | Model name used by the test pools |
 | `NAMESPACE` | `e2e-coordinator` in parallel, `default` when `E2E_NUM_PROCS=1` | Base namespace for test resources. By default each spec group gets its own namespace: `<base>-N-M` in parallel runs (process `N`, group `M`), `<base>-M` serially. When `NAMESPACE` is set, the groups share `<base>-N` per process, or `<base>` serially |
 | `K8S_CONTEXT` | _(empty)_ | Use an existing cluster context instead of creating a Kind cluster |
 | `READY_TIMEOUT` | `10m` | How long to wait for resources to become ready. The shared test helpers in `test/utils` read the same variable with a `3m` default, so an unset value gives the coordinator suite `10m` and helper waits such as namespace deletion `3m` |
 | `E2E_EPP_TOPOLOGY` | `single` | EPP topology: `single` (one EPP + one pool) or `3epp` (per-role EPP + pool). `test-e2e-coordinator-3epp` sets `3epp` |
-| `E2E_GATEWAY` | `envoy` | Gateway in front of the coordinator and EPP: `envoy` or `agentgateway`. `agentgateway` supports only the `single` topology |
+| `E2E_GATEWAY` | `envoy` | Gateway in front of the coordinator and EPP: `envoy` or `agentgateway`. `router` deploys one `cmd/router` pod in place of the gateway, the EPP, and the coordinator; `test-e2e-coordinator-router` sets it. `agentgateway` and `router` support only the `single` topology |

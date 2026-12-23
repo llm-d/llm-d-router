@@ -23,7 +23,7 @@ import (
 
 // coordinatorConfigNIXL is the coordinator pipeline config for the e-p-d-pools topology.
 // ${NAMESPACE}, ${RENDER_NAMESPACE}, ${VLLM_RENDER_PORT}, and ${GATEWAY_SERVICE} are
-// substituted by createCoordinator before the ConfigMap is built.
+// substituted by createCoordinator or createRouter before the ConfigMap is built.
 const coordinatorConfigNIXL = `log_level: 5
 server:
   listen_addr: ":8080"
@@ -102,6 +102,33 @@ func withPipeline(body string) string {
 	return head + "pipeline:\n" + body
 }
 
+// routerEPPBlock is the cmd/router epp block. The engine reads routerEPPConfig
+// from the router-config ConfigMap that createRouter builds.
+const routerEPPBlock = `epp:
+  config_file: /etc/router/epp-config.yaml
+  pool_name: ` + poolNameBase + `
+  pool_namespace: "${NAMESPACE}"
+  allow_experimental_plugins: true
+`
+
+// routerConfigFor converts a coordinator config into a cmd/router config. It
+// removes the gateway block, which cmd/router rejects because it dials the
+// worker pods itself, and adds routerEPPBlock. The router serves plain HTTP
+// with an unauthenticated metrics endpoint, as the gateway and the EPP of the
+// other topologies do.
+func routerConfigFor(coordinatorConfig string) string {
+	head, rest, found := strings.Cut(coordinatorConfig, "gateway:\n")
+	if !found {
+		panic("coordinator config: no gateway section")
+	}
+	_, pipeline, found := strings.Cut(rest, "\npipeline:\n")
+	if !found {
+		panic("coordinator config: no pipeline section after the gateway section")
+	}
+	head = mustReplace(head, "server:\n", "server:\n  secure_serving: false\n  metrics_endpoint_auth: false\n")
+	return head + routerEPPBlock + "\npipeline:\n" + pipeline
+}
+
 // mustReplace is strings.Replace that fails at initialization when old is
 // absent from s, so a base-config edit cannot silently turn a derived config
 // into the base and leave a spec exercising the wrong pipeline.
@@ -172,6 +199,12 @@ schedulingProfiles:
     weight: 1
   - pluginRef: max-score-picker
 `
+
+// routerEPPConfig is eppConfig with the default strip sanitization policy. Under
+// strip, the transfer params and the rendered token IDs reach the workers only
+// when the engine accepts the trust token that cmd/router stamps on every
+// pipeline call.
+var routerEPPConfig = mustReplace(eppConfig, "  bodyFieldsSanitizationPolicy: trustCaller\n", "")
 
 // The 3-EPP topology (E2E_EPP_TOPOLOGY=3epp) runs one role-scoped EPP per phase,
 // each backing its own role-scoped InferencePool. Because a role-scoped EPP only

@@ -214,19 +214,29 @@ type pipelineDeployment struct {
 }
 
 // deployPipeline deploys one worker of each role, the EPP, and a coordinator,
-// then waits until the gateway reaches each phase route and the coordinator.
+// or the workers and a router when E2E_GATEWAY=router, then waits until the
+// gateway reaches each phase route and the coordinator.
 func deployPipeline(nsName string, d pipelineDeployment) {
 	// Pool first so the EPP can resolve its --pool-name.
 	createInferencePool(nsName, true)
 	expectPoolExists()
 
 	encodeReplicas, prefillReplicas, decodeReplicas := 1, 1, 1
-	workloads := createEndPointPickers(nsName)
-	workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)...)
-	workloads = append(workloads, createCoordinator(nsName, d.coordinatorConfig)...)
+	var workloads []string
+	if gatewayKind == gatewayRouter {
+		workloads = createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)
+		workloads = append(workloads, createRouter(nsName, d.coordinatorConfig)...)
+	} else {
+		workloads = createEndPointPickers(nsName)
+		workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)...)
+		workloads = append(workloads, createCoordinator(nsName, d.coordinatorConfig)...)
+	}
 	podsInDeploymentsReady(nsName, workloads)
 
-	waitForPhaseRoutesReady()
+	// The router exposes no phase routes, and its /readyz waits for the engine.
+	if gatewayKind != gatewayRouter {
+		waitForPhaseRoutesReady()
+	}
 	waitForCoordinatorReady()
 
 	gomega.Expect(getPodNames(encodeSelector)).Should(gomega.HaveLen(encodeReplicas))
@@ -514,8 +524,12 @@ func fetchDeploymentLogs(nsName, deployment, container string) string {
 	return string(out)
 }
 
-// fetchCoordinatorLogs returns the coordinator container's pod logs.
+// fetchCoordinatorLogs returns the coordinator container's pod logs, or the
+// router container's when E2E_GATEWAY=router.
 func fetchCoordinatorLogs(nsName string) string {
+	if gatewayKind == gatewayRouter {
+		return fetchDeploymentLogs(nsName, gatewayRouter, gatewayRouter)
+	}
 	return fetchDeploymentLogs(nsName, "llm-d-coordinator", "coordinator")
 }
 

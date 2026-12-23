@@ -88,13 +88,20 @@ func stopPortForward(session *gexec.Session) error {
 }
 
 // createEnvoy applies the active topology's Envoy routing ConfigMap plus the
-// shared Envoy Deployment and Service in nsName, or the agentgateway manifest
-// when E2E_GATEWAY=agentgateway. It appends created ids to objects without
-// waiting for Deployment readiness; callers wait via podsInDeploymentsReady.
+// shared Envoy Deployment and Service in nsName, the agentgateway manifest
+// when E2E_GATEWAY=agentgateway, or the router Service when E2E_GATEWAY=router.
+// It appends created ids to objects without waiting for Deployment readiness;
+// callers wait via podsInDeploymentsReady.
 func createEnvoy(nsName string, objects *[]string) {
 	infraSubs := map[string]string{
 		"${NAMESPACE}":       nsName,
 		"${ENVOY_NODE_PORT}": strconv.Itoa(getGatewayNodePort()),
+	}
+	if gatewayKind == gatewayRouter {
+		ginkgo.By("Applying the router Service from " + routerManifest)
+		docs := e2eutil.FilterKinds(testutils.ReadYaml(routerManifest), "Deployment")
+		createTracked(nsName, e2eutil.SubstituteMany(docs, infraSubs), objects)
+		return
 	}
 	if gatewayKind == gatewayAgentgateway {
 		infraSubs["${EPP_NAME}"] = eppName
@@ -405,6 +412,35 @@ func createCoordinator(nsName, config string) []string {
 	return createTracked(nsName, docs, &specWorkload)
 }
 
+// createRouter builds the router-config ConfigMap from the given coordinator
+// config (see routerConfigFor) and routerEPPConfig, and deploys the router
+// Deployment without waiting for readiness, returning the created object ids.
+// It appends the created ids to specWorkload.
+func createRouter(nsName, coordinatorConfig string) []string {
+	routerYAML := e2eutil.SubstituteMany([]string{routerConfigFor(coordinatorConfig)}, map[string]string{
+		"${NAMESPACE}":        nsName,
+		"${RENDER_NAMESPACE}": baseNsName,
+		"${VLLM_RENDER_PORT}": vllmRenderPort,
+	})[0]
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "router-config",
+			Namespace: nsName,
+		},
+		Data: map[string]string{"router.yaml": routerYAML, "epp-config.yaml": routerEPPConfig},
+	}
+	err := testConfig.K8sClient.Create(testConfig.Context, cm)
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "creating router ConfigMap")
+	}
+	specWorkload = append(specWorkload, "ConfigMap/router-config")
+
+	// Only the Deployment is created per spec (see createEnvoy).
+	docs := e2eutil.FilterKinds(testutils.ReadYaml(routerManifest), "Service")
+	docs = e2eutil.SubstituteMany(docs, map[string]string{"${ROUTER_IMAGE}": routerImage})
+	return createTracked(nsName, docs, &specWorkload)
+}
+
 // waitForCoordinatorReady polls /readyz through the gateway until it returns 200,
 // confirming the freshly recreated coordinator pod is reachable through the
 // gateway before the test sends its request. The gateway Service outlives the
@@ -438,10 +474,10 @@ func waitForPhaseRoutesReady() {
 // (stream failures, connect failures, healthy members). Envoy answers a failed
 // ext_proc call with an empty 500 that no EPP or access log line explains, so
 // these counters are what separate an unhealthy EPP from a failed connect or a
-// reset stream. agentgateway has no equivalent ext_proc counters, so it only
-// logs that none are available.
+// reset stream. agentgateway has no equivalent ext_proc counters and cmd/router
+// has no ext_proc hop, so for those it only logs that none are available.
 func dumpGWExtProcStats(nsName string) {
-	if gatewayKind == gatewayAgentgateway {
+	if gatewayKind != gatewayEnvoy {
 		ginkgo.GinkgoWriter.Printf("ext_proc stats are not available for %s\n", gatewayKind)
 		return
 	}
@@ -532,8 +568,17 @@ func createTracked(nsName string, docs []string, objects *[]string) []string {
 // by DNS name (Envoy via STRICT_DNS clusters) and outlives the per-spec workload;
 // recreating a Service each spec would rotate its ClusterIP and force the gateway
 // to re-resolve, so only the Deployments behind them churn per spec. It appends
-// to objects as it goes (see createTracked).
+// to objects as it goes (see createTracked). When E2E_GATEWAY=router it creates
+// only the router's ServiceAccount and RBAC, which are the EPP's because the
+// router runs the EPP engine.
 func createStableInfra(nsName string, objects *[]string) {
+	if gatewayKind == gatewayRouter {
+		subs := eppSubstitutionsFor(nsName, gatewayRouter, poolNameBase)
+		for _, manifest := range []string{eppRbacManifest, eppServiceAccountManifest} {
+			applyManifest(nsName, manifest, subs, objects)
+		}
+		return
+	}
 	docs := e2eutil.FilterKinds(coordinatorComponentDocs(), "ConfigMap", "Deployment")
 	docs = e2eutil.SubstituteMany(docs, coordinatorSubstitutions())
 	docs = e2eutil.RemoveEmptyArgs(docs)
