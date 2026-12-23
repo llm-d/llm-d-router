@@ -131,6 +131,12 @@ const MaxSequencedElementBytes = 1 << 20
 // value's generations keep increasing. An element bigger than
 // MaxSequencedElementBytes is a retraction of that generation. A syncer can
 // replicate such a value by sending only the elements it has not sent before.
+//
+// A syncer can count all payload bytes in a suffix before it applies
+// retractions. If a later element in the same suffix retracts an earlier
+// one, the producer keeps the earlier slot but clears its payload before
+// publication.
+//
 // Methods do not modify the receiver. A producer does not modify a returned
 // value or its backing slices after Read returns it, so a syncer can retain and
 // read it from concurrent goroutines. Without an intervening Delete, a producer
