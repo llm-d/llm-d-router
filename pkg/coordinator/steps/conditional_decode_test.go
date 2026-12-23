@@ -277,6 +277,101 @@ func TestConditionalDecodeStep_CompletionsFormat_RewritesPrompt(t *testing.T) {
 	}
 }
 
+func TestConditionalDecodeStep_CompletionsPrompt_CacheHitWireJSON(t *testing.T) {
+	for _, tc := range wireCompletionsPromptCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var receivedBody map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				if err := json.Unmarshal(raw, &receivedBody); err != nil {
+					t.Errorf("unmarshal request body: %v", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer srv.Close()
+
+			step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: srv.URL}), nil)
+			require.NoError(t, err)
+
+			body := map[string]any{"model": testModelName, reqcommon.FieldPrompt: tc.prompt}
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				RequestID:      "req-compl-hit",
+				OriginalPath:   reqcommon.PathCompletions,
+				Body:           body,
+				TokenIDs:       tc.tokens,
+				ResponseWriter: httptest.NewRecorder(),
+			}
+
+			err = step.Execute(t.Context(), reqCtx)
+			require.ErrorIs(t, err, pipeline.ErrPipelineDone)
+			require.Equal(t, tc.prompt, reqCtx.Body[reqcommon.FieldPrompt], "conditional-decode must not mutate reqCtx.Body")
+			if tc.wantForward {
+				want := make([]any, len(tc.tokens))
+				for i, tok := range tc.tokens {
+					want[i] = float64(tok)
+				}
+				require.Equal(t, want, receivedBody[reqcommon.FieldPrompt])
+				return
+			}
+			require.Equal(t, tc.prompt, receivedBody[reqcommon.FieldPrompt])
+		})
+	}
+}
+
+func TestConditionalDecodeStep_CompletionsPrompt_CacheMissPreservesPrompt(t *testing.T) {
+	var receivedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &receivedBody); err != nil {
+			t.Errorf("unmarshal request body: %v", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: srv.URL}), nil)
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-compl-miss",
+		OriginalPath:   reqcommon.PathCompletions,
+		Body:           map[string]any{"model": testModelName, reqcommon.FieldPrompt: "Hello", reqcommon.FieldEcho: true},
+		TokenIDs:       []uint32{1, 2345},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	require.NoError(t, step.Execute(t.Context(), reqCtx))
+	require.Equal(t, "Hello", reqCtx.Body[reqcommon.FieldPrompt], "conditional-decode must not mutate reqCtx.Body")
+	require.Equal(t, "Hello", receivedBody[reqcommon.FieldPrompt])
+}
+
+func TestConditionalDecodeStep_CompletionsPrompt_MalformedRawFieldPreservesPrompt(t *testing.T) {
+	for _, tc := range completionsPromptCases() {
+		if !tc.invalidWireJSON {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), nil)
+			require.NoError(t, err)
+
+			body := map[string]any{"model": testModelName, reqcommon.FieldPrompt: tc.prompt}
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				Body:         body,
+				TokenIDs:     tc.tokens,
+			}
+
+			prepared, err := step.(*ConditionalDecodeStep).prepareBody(reqCtx)
+			require.NoError(t, err)
+			require.Equal(t, tc.prompt, prepared[reqcommon.FieldPrompt])
+			require.Equal(t, tc.prompt, reqCtx.Body[reqcommon.FieldPrompt])
+		})
+	}
+}
+
 // TestConditionalDecodeStep_UnreachableFormat_ReturnsError verifies that a
 // request path for a format prepareBody's switch does not handle explicitly
 // (APITypeSGLangGenerate) fails through its default case, reporting an error
@@ -388,16 +483,18 @@ func forEachMissStatus(t *testing.T, test func(t *testing.T, status int)) {
 	}
 }
 
-// A miss, answered with 204 or 412, continues the pipeline, writes nothing and
-// counts as deferred.
+// A miss continues the pipeline, writes nothing and counts as deferred. The
+// gate answers 204; 412 is the answer of an EPP without a gate plugin, which
+// the step logs as a warning.
 func TestConditionalDecodeStep_CacheMiss(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status int
-		body   string
+		name        string
+		status      int
+		body        string
+		wantWarning bool
 	}{
-		{name: "204", status: http.StatusNoContent},
-		{name: "412 with a body", status: http.StatusPreconditionFailed, body: "no cache available"},
+		{name: "204 from the gate", status: http.StatusNoContent},
+		{name: "412 with a body", status: http.StatusPreconditionFailed, body: "no cache available", wantWarning: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -436,7 +533,13 @@ func TestConditionalDecodeStep_CacheMiss(t *testing.T) {
 			if len(respBody) != 0 {
 				t.Fatalf("expected empty response body on cache miss, got: %s", string(respBody))
 			}
-			require.Equal(t, 1, countRecords(records(), "probe deferred"), "one log line for a miss: %v", records())
+			wantWarnings := 0
+			if tc.wantWarning {
+				wantWarnings = 1
+			}
+			require.Equal(t, 1, countRecords(records(), "cache miss", fmt.Sprintf(`"status"=%d`, tc.status)),
+				"one log line for a miss, with the status as a field: %v", records())
+			require.Equal(t, wantWarnings, countRecords(records(), "cache miss", "warning: "), "log lines: %v", records())
 			require.InDelta(t, 1.0, probeCount(t, reg, coordmetrics.ProbeResultDeferred), 1e-9)
 			for _, other := range []string{coordmetrics.ProbeResultServed, coordmetrics.ProbeResultError} {
 				require.InDelta(t, 0.0, probeCount(t, reg, other), 1e-9, "a miss must not count as %q", other)

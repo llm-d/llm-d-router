@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"strconv"
@@ -38,8 +39,10 @@ import (
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 
@@ -47,6 +50,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
 
 const (
@@ -59,6 +63,10 @@ const (
 	// keeps one stream open and opens the next when it ends. With maxPeers and
 	// maxMessageBytes it bounds the messages a replica receives at once.
 	maxStreamsPerConnection = 1
+	// maxRetainedStreams bounds the stream records kept after a replica's last
+	// stream closes. A stream that never identifies itself would otherwise keep
+	// one record for every replica that connects after it.
+	maxRetainedStreams = 4 * maxPeers
 	// maintenanceInterval paces peer link reconciliation, heartbeats and
 	// expiry of peer values.
 	maintenanceInterval = 50 * time.Millisecond
@@ -67,8 +75,8 @@ const (
 	// reachable.
 	heartbeatKey = ""
 	// sendQueueLimit and maxQueuedBytes bound the messages queued for one
-	// peer. Messages beyond either are dropped; each value is resent within
-	// refreshInterval.
+	// peer. Messages beyond either are dropped. Snapshot values are resent
+	// within refreshInterval, while sequenced pages are repaired on request.
 	sendQueueLimit = 256
 	maxQueuedBytes = 8 * maxMessageBytes
 	// maxMessageBytes bounds one message in both directions. Values that do
@@ -106,6 +114,11 @@ type p2pConfig struct {
 	Port            string `json:"port"`
 	StateTTL        string `json:"stateTTL"`
 	RefreshInterval string `json:"refreshInterval"`
+	// AcceptAnyAddress accepts connections from addresses outside the
+	// discovered peer set, for networks where the listener sees a proxy's
+	// address instead of the peer's.
+	AcceptAnyAddress bool   `json:"acceptAnyAddress"`
+	ProtocolVersion  string `json:"protocolVersion"`
 }
 
 // P2PSyncer is a CrossReplicaSyncer that exchanges endpoint state directly
@@ -120,6 +133,9 @@ type P2PSyncer struct {
 	port            string
 	stateTTL        time.Duration
 	refreshInterval time.Duration
+	// acceptAnyAddress turns off the peer address check on the listener.
+	acceptAnyAddress bool
+	protocolVersion  string
 
 	ctx       context.Context
 	stop      context.CancelFunc
@@ -128,43 +144,66 @@ type P2PSyncer struct {
 	listener  net.Listener
 	server    *grpc.Server
 	source    atomic.Pointer[fwkdl.PeerSource]
+	// peerAddrs is the set of peer IPs from the last reconcileLinks, nil
+	// before the first. The listener accepts only connections from these.
+	peerAddrs atomic.Pointer[map[netip.Addr]struct{}]
 
 	linksMu sync.Mutex
 	links   map[types.NamespacedName]*peerLink
 	// linkList is the current set of links, read without linksMu on publish.
 	linkList atomic.Pointer[[]*peerLink]
 
-	// sendMu guards sent and resends. recvMu is taken before sendMu when both
-	// are held.
-	sendMu sync.Mutex
-	sent   map[fwkdl.StateKey]map[string]*sentValue
-	// resends counts resendAll calls.
-	resends uint64
+	// sendMu guards sent, seqSent, and seqEpoch. recvMu is taken before sendMu
+	// when both are held.
+	sendMu   sync.Mutex
+	sent     map[fwkdl.StateKey]map[string]*sentValue
+	seqSent  map[fwkdl.StateKey]map[string]*sentSequence
+	seqEpoch uint64
 
 	recvMu   sync.Mutex
 	specs    map[fwkdl.StateKey]*keySpec
 	received map[fwkdl.StateKey]map[string]map[string]*receivedValue
-	// peers holds the replicas heard from within stateTTL, at most maxPeers.
+	// seqPeerBytes and seqTotalBytes track encoded sequenced receive bytes plus
+	// per-slot overhead under recvMu.
+	seqPeerBytes  map[string]int64
+	seqTotalBytes int64
+	seqLimits     sequencedLimits
+	// peers includes silent replicas with retained values, up to maxPeers.
 	peers map[string]*peerState
+	// peerStreams tracks the highest stream sequence per replica while any stream
+	// for that replica is open or an older inbound stream has not yet identified
+	// itself, so expiry cannot revive a superseded stream.
+	peerStreams map[string]*replicaStreamState
+	// unidentifiedStreams holds sequences of open inbound streams that have not
+	// yet registered a replica, appended in ascending order under recvMu.
+	unidentifiedStreams []uint64
 	// version increments on every peer aggregate transition for CrossReplicaPeerReader.
 	version uint64
 
 	cache sync.Map
 
-	// lastSend is the UnixNano time of the last message sent to peers.
-	lastSend atomic.Int64
+	// lastSend is the UnixNano time of the last message queued for every link
+	// of each protocol, indexed by linkProtocolV1 (0) and linkProtocolV2 (1).
+	lastSend [2]atomic.Int64
+	// nextStreamSeq orders inbound peer streams; beginInboundStream increments it under recvMu.
+	nextStreamSeq atomic.Uint64
 
-	queueFullLog rate.Sometimes
-	decodeLog    rate.Sometimes
-	dialLog      rate.Sometimes
-	newPeerLog   rate.Sometimes
-	lostPeerLog  rate.Sometimes
-	peerLimitLog rate.Sometimes
+	queueFullLog  rate.Sometimes
+	decodeLog     rate.Sometimes
+	dialLog       rate.Sometimes
+	newPeerLog    rate.Sometimes
+	lostPeerLog   rate.Sometimes
+	peerLimitLog  rate.Sometimes
+	refusedLog    rate.Sometimes
+	addressLog    rate.Sometimes
+	v1OversizeLog rate.Sometimes
+	seqLimitLog   rate.Sometimes
 }
 
 type keySpec struct {
 	prototype any
 	aggregate func([]any) any
+	ttl       time.Duration
 }
 
 type sentValue struct {
@@ -177,11 +216,17 @@ type receivedValue struct {
 	rawHash    uint64
 	rawLen     int
 	receivedAt time.Time
+	seq        *sequencedState
 }
 
 type peerState struct {
 	pod     string
 	heardAt time.Time
+}
+
+type replicaStreamState struct {
+	active uint64
+	open   int
 }
 
 type aggregateCacheEntry struct {
@@ -200,19 +245,60 @@ type envelope struct {
 	Deleted []string
 }
 
+// queuedFrame is one encoded message queued for a link. deletes marks a
+// message that removes values, which syncLink keeps when a stream opens.
+type queuedFrame struct {
+	data    []byte
+	deletes bool
+}
+
+type linkQueue struct {
+	protocol int32
+	ch       chan queuedFrame
+	bytes    atomic.Int64
+}
+
+func newLinkQueue(protocol int32) *linkQueue {
+	return &linkQueue{
+		protocol: protocol,
+		ch:       make(chan queuedFrame, sendQueueLimit),
+	}
+}
+
 type peerLink struct {
-	id      types.NamespacedName
-	address string
-	conn    *grpc.ClientConn
-	queue   chan []byte
-	// queuedBytes is the size of the messages in queue.
-	queuedBytes atomic.Int64
-	cancel      context.CancelFunc
+	id            types.NamespacedName
+	address       string
+	conn          *grpc.ClientConn
+	queue         atomic.Pointer[linkQueue]
+	v2MaxFrame    atomic.Int64
+	v2Cap         atomic.Int32
+	v2FallbackLog rate.Sometimes
+	cancel        context.CancelFunc
 	// downSince is when the link last lost its stream, in Unix nanoseconds,
 	// or 0 while the stream is open.
 	downSince atomic.Int64
 	// reported is set once a link down for stateTTL has been logged.
 	reported bool
+}
+
+func (l *peerLink) setProtocol(protocol int32) *linkQueue {
+	q := newLinkQueue(protocol)
+	l.queue.Store(q)
+	return q
+}
+
+func (l *peerLink) ensureProtocol(protocol int32) *linkQueue {
+	if q := l.queue.Load(); q != nil && q.protocol == protocol {
+		return q
+	}
+	return l.setProtocol(protocol)
+}
+
+func (l *peerLink) protocol() int32 {
+	if q := l.queue.Load(); q != nil {
+		return q.protocol
+	}
+	return linkProtocolV1
 }
 
 // frameCodec carries messages that are already encoded.
@@ -276,6 +362,10 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	if refreshInterval >= stateTTL {
 		return nil, fmt.Errorf("p2p-syncer: refreshInterval %s must be shorter than stateTTL %s", refreshInterval, stateTTL)
 	}
+	protocolVersion, err := parseProtocolVersion(cfg.ProtocolVersion)
+	if err != nil {
+		return nil, err
+	}
 	ctx := context.Background()
 	if handle != nil && handle.Context() != nil {
 		ctx = handle.Context()
@@ -284,7 +374,10 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	if podName == "" {
 		podName = "unknown"
 	}
-	return newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval), nil
+	s := newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval)
+	s.acceptAnyAddress = cfg.AcceptAnyAddress
+	s.protocolVersion = protocolVersion
+	return s, nil
 }
 
 // newP2PSyncer returns a syncer that listens on listenAddress once Start is
@@ -301,24 +394,32 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 		port:            port,
 		stateTTL:        stateTTL,
 		refreshInterval: refreshInterval,
+		protocolVersion: protocolVersionV1,
 		ctx:             ctx,
 		stop:            stop,
 		links:           map[types.NamespacedName]*peerLink{},
 		sent:            map[fwkdl.StateKey]map[string]*sentValue{},
+		seqSent:         map[fwkdl.StateKey]map[string]*sentSequence{},
 		specs:           map[fwkdl.StateKey]*keySpec{},
 		received:        map[fwkdl.StateKey]map[string]map[string]*receivedValue{},
+		seqPeerBytes:    map[string]int64{},
+		seqLimits:       defaultSequencedLimits(),
 		peers:           map[string]*peerState{},
+		peerStreams:     map[string]*replicaStreamState{},
 		queueFullLog:    rate.Sometimes{Interval: errorLogPeriod},
 		decodeLog:       rate.Sometimes{Interval: errorLogPeriod},
 		dialLog:         rate.Sometimes{Interval: errorLogPeriod},
 		newPeerLog:      rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
 		lostPeerLog:     rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
 		peerLimitLog:    rate.Sometimes{Interval: errorLogPeriod},
+		refusedLog:      rate.Sometimes{Interval: errorLogPeriod},
+		addressLog:      rate.Sometimes{Interval: errorLogPeriod},
+		v1OversizeLog:   rate.Sometimes{Interval: errorLogPeriod},
+		seqLimitLog:     rate.Sometimes{Interval: errorLogPeriod},
 	}
 	s.linkList.Store(&[]*peerLink{})
 	s.server = grpc.NewServer(
-		grpc.ForceServerCodec(frameCodec{}),
-		grpc.MaxRecvMsgSize(maxMessageBytes),
+		grpc.MaxRecvMsgSize(maxV2MessageBytes),
 		grpc.MaxConcurrentStreams(maxStreamsPerConnection),
 		grpc.ConnectionTimeout(handshakeTimeout),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: keepaliveTime, Timeout: keepaliveTimeout}),
@@ -333,6 +434,7 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 			ClientStreams: true,
 		}},
 	}, s)
+	v2pb.RegisterPeerSyncServer(s.server, &v2Server{syncer: s})
 	context.AfterFunc(ctx, s.close)
 	return s
 }
@@ -353,10 +455,45 @@ func (s *P2PSyncer) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("p2p-syncer: listen on %s: %w", s.listenAddress, err)
 	}
+	if !s.acceptAnyAddress {
+		listener = peerListener{Listener: listener, syncer: s}
+	}
 	s.listener = netutil.LimitListener(listener, maxPeers)
 	go func() { _ = s.server.Serve(s.listener) }()
 	go s.maintain()
 	return nil
+}
+
+// peerListener closes each accepted connection whose remote IP is not a
+// discovered peer's. It sits inside the LimitListener and returns only peer
+// connections, so a refused connection never holds a slot of its own.
+type peerListener struct {
+	net.Listener
+	syncer *P2PSyncer
+}
+
+func (l peerListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		peers := l.syncer.peerAddrs.Load()
+		addr, _ := conn.RemoteAddr().(*net.TCPAddr)
+		if addr != nil && peers != nil {
+			if _, ok := (*peers)[addr.AddrPort().Addr().Unmap()]; ok {
+				return conn, nil
+			}
+		}
+		// Refusals before the first reconcile are expected and not logged.
+		if peers != nil {
+			l.syncer.refusedLog.Do(func() {
+				ctrl.LoggerFrom(l.syncer.ctx).Info("p2p-syncer: closed an incoming connection from an address outside the peer set; "+
+					"expected while a replica starts or is not Ready; if it persists for Ready EPP replicas, see the acceptAnyAddress parameter", "remote", conn.RemoteAddr().String())
+			})
+		}
+		_ = conn.Close()
+	}
 }
 
 func (s *P2PSyncer) TypedName() fwkplugin.TypedName {
@@ -369,8 +506,9 @@ func (s *P2PSyncer) SetPeerSource(source fwkdl.PeerSource) {
 	s.source.Store(&source)
 }
 
-func (s *P2PSyncer) cacheKey(key fwkdl.StateKey, endpointID string) string {
-	return string(key) + ":" + endpointID
+// Either component can contain a colon. Keep them separate for membership checks.
+func (s *P2PSyncer) cacheKey(key fwkdl.StateKey, endpointID string) [2]string {
+	return [2]string{string(key), endpointID}
 }
 
 func (s *P2PSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) error {
@@ -378,58 +516,105 @@ func (s *P2PSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpoi
 }
 
 // SetBatch sends each endpoint whose value changed since it was last sent, or
-// that was last sent refreshInterval or longer ago, in as few messages as fit
-// maxMessageBytes. It never waits on a peer, so timeout is unused.
+// that was last sent refreshInterval or longer ago, within the protocol frame
+// limit. Sequenced v2 values send only new elements or empty markers. It never
+// waits on a peer, so timeout is unused.
 func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointIDs []string, _ time.Duration) map[string]error {
 	failures := make(map[string]error)
 	if len(endpointIDs) == 0 {
 		return failures
 	}
-	s.registerSpec(spec, endpointIDs)
 
+	var firstVal fwkdl.Cloneable
+	hasFirst := false
+	if s.protocolVersion == protocolVersionV2 && ctx.Err() == nil {
+		firstVal = spec.Read(endpointIDs[0])
+		if seqVal, ok := firstVal.(fwkdl.SequencedValue); ok {
+			return s.setBatchSequencedV2(ctx, spec, endpointIDs, seqVal, failures)
+		}
+		hasFirst = true
+	}
+
+	// Published bytes are immutable. Capture only the slice headers so a slow
+	// contributor or a large comparison cannot block other publishers.
 	now := time.Now()
-	values := make(map[string][]byte)
+	recent := make([][]byte, len(endpointIDs))
 	s.sendMu.Lock()
-	resends := s.resends
 	sent := s.sent[spec.StateKey]
-	for _, endpointID := range endpointIDs {
+	for i, endpointID := range endpointIDs {
+		if prev := sent[endpointID]; prev != nil && now.Sub(prev.sentAt) < s.refreshInterval {
+			recent[i] = prev.data
+		}
+	}
+	s.sendMu.Unlock()
+
+	values := make(map[string][]byte)
+	var prototype fwkdl.Cloneable
+	for i, endpointID := range endpointIDs {
 		if err := ctx.Err(); err != nil {
 			failures[endpointID] = err
 			continue
 		}
-		data, err := crossreplica.EncodeValue(spec.Read(endpointID))
+		var value fwkdl.Cloneable
+		if i == 0 && hasFirst {
+			value = firstVal
+		} else {
+			value = spec.Read(endpointID)
+		}
+		data, err := crossreplica.EncodeValue(value)
 		if err != nil {
 			failures[endpointID] = fmt.Errorf("p2p-syncer: encode: %w", err)
 			continue
 		}
-		if prev, ok := sent[endpointID]; ok && now.Sub(prev.sentAt) < s.refreshInterval && bytes.Equal(prev.data, data) {
+		if bytes.Equal(recent[i], data) {
 			continue
+		}
+		if prototype == nil {
+			prototype = value
 		}
 		values[endpointID] = data
 	}
-	s.sendMu.Unlock()
 
 	if len(values) == 0 {
 		return failures
 	}
-	s.sendValues(spec.StateKey, values, failures)
-	queued := s.recordSent(spec.StateKey, values, failures, now, resends)
+	// recordSent creates the key's sent map only after registration.
+	if sent == nil {
+		s.registerSpec(spec, prototype)
+	}
+	// recordSent runs before the values are queued. syncLink drains a link's
+	// queue before it reads sent, so a stream that opens meanwhile gets each
+	// value from one or the other. A link that changes protocol meanwhile gets
+	// it at the next refresh.
+	var queued int
+	if s.protocolVersion == protocolVersionV2 {
+		v2Frames, v1Msgs, recordFailures := s.encodeValuesV2(spec.StateKey, values, failures)
+		queued = s.recordSent(spec.StateKey, values, recordFailures, now)
+		for _, frame := range v2Frames {
+			s.enqueueV2(frame)
+		}
+		for _, msg := range v1Msgs {
+			s.enqueue(msg)
+		}
+	} else {
+		var one [1][]byte
+		msgs := s.appendEncodedValues(one[:0], spec.StateKey, values, failures)
+		queued = s.recordSent(spec.StateKey, values, failures, now)
+		for _, msg := range msgs {
+			s.enqueue(msg)
+		}
+	}
 	if v := ctrl.LoggerFrom(ctx).V(logutil.TRACE); v.Enabled() {
 		v.Info("p2p-syncer: SetBatch", "key", string(spec.StateKey), "sent", queued, "endpoints", len(endpointIDs))
 	}
 	return failures
 }
 
-// recordSent records the values that were queued, read at now when resendAll
-// had run resends times, and returns how many there were. Values read before a
-// resendAll that ran since are recorded as due, so the next SetBatch sends
-// them on the stream that opened.
-func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, now time.Time, resends uint64) int {
+// recordSent records the values about to be queued, read at now, and returns
+// how many there are.
+func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, now time.Time) int {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	if s.resends != resends {
-		now = time.Time{}
-	}
 	if s.sent[key] == nil {
 		s.sent[key] = make(map[string]*sentValue)
 	}
@@ -445,10 +630,10 @@ func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, fai
 	return queued
 }
 
-// sendValues queues values for every peer, split across messages that each
-// fit in maxMessageBytes, and records an error for each endpoint whose value
-// does not fit on its own.
-func (s *P2PSyncer) sendValues(key fwkdl.StateKey, values map[string][]byte, failures map[string]error) {
+// appendEncodedValues appends to msgs the values, split across messages that
+// each fit in maxMessageBytes, and records an error for each endpoint whose
+// value does not fit on its own.
+func (s *P2PSyncer) appendEncodedValues(msgs [][]byte, key fwkdl.StateKey, values map[string][]byte, failures map[string]error) [][]byte {
 	msg, err := s.encodeMessage(key, envelope{Values: values})
 	if errors.Is(err, errMessageTooLarge) && len(values) > 1 {
 		first, second := make(map[string][]byte), make(map[string][]byte)
@@ -459,17 +644,16 @@ func (s *P2PSyncer) sendValues(key fwkdl.StateKey, values map[string][]byte, fai
 				second[endpointID] = data
 			}
 		}
-		s.sendValues(key, first, failures)
-		s.sendValues(key, second, failures)
-		return
+		msgs = s.appendEncodedValues(msgs, key, first, failures)
+		return s.appendEncodedValues(msgs, key, second, failures)
 	}
 	if err != nil {
 		for endpointID := range values {
 			failures[endpointID] = err
 		}
-		return
+		return msgs
 	}
-	s.enqueue(msg)
+	return append(msgs, msg)
 }
 
 // broadcast queues one message for every peer link.
@@ -479,6 +663,17 @@ func (s *P2PSyncer) broadcast(key fwkdl.StateKey, env envelope) error {
 		return err
 	}
 	s.enqueue(msg)
+	return nil
+}
+
+// broadcastDeleteV1 queues a v1 message that removes endpointID for every v1
+// peer link.
+func (s *P2PSyncer) broadcastDeleteV1(key fwkdl.StateKey, endpointID string) error {
+	msg, err := s.encodeMessage(key, envelope{Deleted: []string{endpointID}})
+	if err != nil {
+		return err
+	}
+	s.enqueueDelete(linkProtocolV1, msg)
 	return nil
 }
 
@@ -496,23 +691,46 @@ func (s *P2PSyncer) encodeMessage(key fwkdl.StateKey, env envelope) ([]byte, err
 	return buf.Bytes(), nil
 }
 
-// enqueue queues msg for every peer link. A peer that does not read its
+// enqueue queues msg for every v1 peer link. A peer that does not read its
 // stream fills only its own queue.
 func (s *P2PSyncer) enqueue(msg []byte) {
-	s.lastSend.Store(time.Now().UnixNano())
-	size := int64(len(msg))
+	s.enqueueProtocol(linkProtocolV1, maxQueuedBytes, queuedFrame{data: msg})
+}
+
+// enqueueDelete queues msg, which removes values, for every peer link on
+// protocol.
+func (s *P2PSyncer) enqueueDelete(protocol int32, msg []byte) {
+	frame := queuedFrame{data: msg, deletes: true}
+	if protocol == linkProtocolV2 {
+		s.enqueueProtocol(linkProtocolV2, maxV2QueuedBytes, frame)
+		return
+	}
+	s.enqueueProtocol(linkProtocolV1, maxQueuedBytes, frame)
+}
+
+func (s *P2PSyncer) enqueueProtocol(protocol int32, maxBytes int64, frame queuedFrame) {
+	s.lastSend[protocol].Store(time.Now().UnixNano())
 	for _, link := range *s.linkList.Load() {
-		if link.queuedBytes.Add(size) > maxQueuedBytes {
-			link.queuedBytes.Add(-size)
-			s.logQueueFull(link)
+		q := link.queue.Load()
+		if q == nil || q.protocol != protocol {
 			continue
 		}
-		select {
-		case link.queue <- msg:
-		default:
-			link.queuedBytes.Add(-size)
-			s.logQueueFull(link)
-		}
+		s.enqueueFrameToLink(link, q, maxBytes, frame)
+	}
+}
+
+func (s *P2PSyncer) enqueueFrameToLink(link *peerLink, q *linkQueue, maxBytes int64, frame queuedFrame) {
+	size := int64(len(frame.data))
+	if q.bytes.Add(size) > maxBytes {
+		q.bytes.Add(-size)
+		s.logQueueFull(link)
+		return
+	}
+	select {
+	case q.ch <- frame:
+	default:
+		q.bytes.Add(-size)
+		s.logQueueFull(link)
 	}
 }
 
@@ -547,21 +765,27 @@ func (s *P2PSyncer) PeerSnapshot(spec fwkdl.CrossReplicaSpec, endpointID string)
 }
 
 // Delete stops publishing endpointID and tells peers to drop this replica's
-// value for it. A peer that misses the message drops the value after stateTTL.
+// value for it. A peer that misses the message drops the value at expiry.
 func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID string) error {
 	s.recvMu.Lock()
 	s.sendMu.Lock()
 	if byEndpoint := s.received[key]; byEndpoint != nil {
+		for replica, rv := range byEndpoint[endpointID] {
+			s.releaseSequencedBytesLocked(replica, rv)
+		}
 		delete(byEndpoint, endpointID)
 		if len(byEndpoint) == 0 {
 			delete(s.received, key)
 		}
 	}
 	delete(s.sent[key], endpointID)
+	deleteMapEntry(s.seqSent, key, endpointID)
 	s.cache.Delete(s.cacheKey(key, endpointID))
-	s.sendMu.Unlock()
 	s.recvMu.Unlock()
-	return s.broadcast(key, envelope{Deleted: []string{endpointID}})
+	// Queue the delete under sendMu so a later publish cannot commit and
+	// enqueue a newer epoch before this delete reaches every peer queue.
+	defer s.sendMu.Unlock()
+	return s.broadcastDelete(key, endpointID)
 }
 
 // GetOrSet returns fwkdl.ErrCoordinationUnsupported. Peer-to-peer sync has no
@@ -575,18 +799,14 @@ func (s *P2PSyncer) CheckCoordination() error {
 	return fwkdl.ErrCoordinationUnsupported
 }
 
-// registerSpec records the value type and aggregate for key, taking the type
-// from the first endpoint that has a value.
-func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, endpointIDs []string) {
+func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype fwkdl.Cloneable) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	if _, ok := s.specs[spec.StateKey]; ok {
-		return
-	}
-	for _, endpointID := range endpointIDs {
-		if prototype := spec.Read(endpointID); prototype != nil {
-			s.specs[spec.StateKey] = &keySpec{prototype: prototype, aggregate: spec.Aggregate}
-			return
+	if s.specs[spec.StateKey] == nil {
+		s.specs[spec.StateKey] = &keySpec{
+			prototype: prototype,
+			aggregate: spec.Aggregate,
+			ttl:       max(s.stateTTL, spec.StateTTL),
 		}
 	}
 }
@@ -594,17 +814,29 @@ func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, endpointIDs []stri
 // receive applies the messages of one peer's stream until the stream ends. A
 // message that does not decode is skipped and the stream stays open.
 func (s *P2PSyncer) receive(stream grpc.ServerStream) error {
+	streamSeq := s.beginInboundStream()
+	var trackedReplica string
+	defer func() { s.endInboundStream(trackedReplica, streamSeq) }()
 	for {
 		var msg []byte
 		if err := stream.RecvMsg(&msg); err != nil {
 			return nil
+		}
+		if len(msg) > maxMessageBytes {
+			return status.Errorf(codes.ResourceExhausted, "p2p-syncer: message size %d exceeds v1 limit %d", len(msg), maxMessageBytes)
 		}
 		var env envelope
 		if err := gob.NewDecoder(bytes.NewReader(msg)).Decode(&env); err != nil {
 			s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode message failed") })
 			continue
 		}
-		s.apply(fwkdl.StateKey(env.Key), env, time.Now())
+		active, registered := s.applyEnvelope(fwkdl.StateKey(env.Key), env, streamSeq, trackedReplica == "" && env.Replica != "", time.Now())
+		if registered {
+			trackedReplica = env.Replica
+		}
+		if !active {
+			return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
+		}
 	}
 }
 
@@ -613,75 +845,195 @@ func (s *P2PSyncer) receive(stream grpc.ServerStream) error {
 // and from at most maxPeers replicas at once. A dropped value is resent
 // within refreshInterval.
 func (s *P2PSyncer) apply(key fwkdl.StateKey, env envelope, now time.Time) {
+	s.applyEnvelope(key, env, 0, false, now)
+}
+
+func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq uint64, register bool, now time.Time) (active, registered bool) {
 	if env.Replica == s.replicaID {
-		return
+		return true, false
 	}
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	peer, ok := s.peers[env.Replica]
+	accepted, active, registered := s.acceptPeerStreamLocked(env.Replica, env.Pod, streamSeq, register, now)
+	if !accepted || !active {
+		return active, registered
+	}
+	ks := s.specs[key]
+	if ks == nil || (len(env.Values) == 0 && len(env.Deleted) == 0) {
+		return true, registered
+	}
+	byEndpoint := s.ensureReceivedLocked(key)
+	for endpointID, raw := range env.Values {
+		s.applyValueLocked(key, env.Replica, ks, byEndpoint, endpointID, raw, now)
+	}
+	s.applyDeletesLocked(key, env.Replica, byEndpoint, env.Deleted, now)
+	return true, registered
+}
+
+// acceptPeerStreamLocked checks stream ordering and maxPeers capacity under
+// recvMu. It returns active=false when streamSeq is superseded, and
+// accepted=false when the peer is dropped due to maxPeers.
+func (s *P2PSyncer) acceptPeerStreamLocked(replica, pod string, streamSeq uint64, register bool, now time.Time) (accepted, active, registered bool) {
+	if streamSeq > 0 {
+		if st := s.peerStreams[replica]; st != nil && streamSeq < st.active {
+			return false, false, false
+		}
+	}
+	peer, ok := s.peers[replica]
 	if !ok {
 		if len(s.peers) >= maxPeers {
 			s.peerLimitLog.Do(func() {
 				ctrl.LoggerFrom(s.ctx).Error(fmt.Errorf("more than %d peer replicas", maxPeers),
-					"p2p-syncer: dropped a message", "pod", env.Pod, "replica", env.Replica)
+					"p2p-syncer: dropped a message", "pod", pod, "replica", replica)
 			})
-			return
+			return false, true, false
 		}
-		peer = &peerState{pod: env.Pod}
-		s.peers[env.Replica] = peer
+		peer = &peerState{pod: pod}
+		s.peers[replica] = peer
 		s.newPeerLog.Do(func() {
-			ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: receiving from peer", "pod", env.Pod, "replica", env.Replica)
+			ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: receiving from peer", "pod", pod, "replica", replica)
 		})
 	}
+	if streamSeq > 0 {
+		st := s.peerStreams[replica]
+		if st == nil && register {
+			st = &replicaStreamState{}
+			s.peerStreams[replica] = st
+		}
+		if st != nil {
+			st.active = streamSeq
+			if register {
+				st.open++
+				registered = true
+				s.removeUnidentifiedLocked(streamSeq)
+			}
+		}
+	}
+	peer.pod = pod
 	peer.heardAt = now
-	ks := s.specs[key]
-	if ks == nil || (len(env.Values) == 0 && len(env.Deleted) == 0) {
+	return true, true, registered
+}
+
+func (s *P2PSyncer) beginInboundStream() uint64 {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	seq := s.nextStreamSeq.Add(1)
+	s.unidentifiedStreams = append(s.unidentifiedStreams, seq)
+	return seq
+}
+
+func (s *P2PSyncer) endInboundStream(replica string, seq uint64) {
+	if replica != "" {
+		s.releaseStreamPeer(replica)
 		return
 	}
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	s.removeUnidentifiedLocked(seq)
+}
+
+func (s *P2PSyncer) hasOlderUnidentifiedLocked(seq uint64) bool {
+	return len(s.unidentifiedStreams) > 0 && s.unidentifiedStreams[0] < seq
+}
+
+func (s *P2PSyncer) removeUnidentifiedLocked(seq uint64) {
+	idx := slices.Index(s.unidentifiedStreams, seq)
+	if idx < 0 {
+		return
+	}
+	s.unidentifiedStreams = slices.Delete(s.unidentifiedStreams, idx, idx+1)
+	if idx != 0 {
+		return
+	}
+	for replica, st := range s.peerStreams {
+		if st.open <= 0 && !s.hasOlderUnidentifiedLocked(st.active) {
+			delete(s.peerStreams, replica)
+		}
+	}
+}
+
+func (s *P2PSyncer) releaseStreamPeer(replica string) {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	st := s.peerStreams[replica]
+	if st == nil {
+		return
+	}
+	st.open--
+	if st.open <= 0 && (!s.hasOlderUnidentifiedLocked(st.active) || len(s.peerStreams) > maxRetainedStreams) {
+		delete(s.peerStreams, replica)
+	}
+}
+
+func (s *P2PSyncer) ensureReceivedLocked(key fwkdl.StateKey) map[string]map[string]*receivedValue {
 	byEndpoint := s.received[key]
 	if byEndpoint == nil {
 		byEndpoint = make(map[string]map[string]*receivedValue)
 		s.received[key] = byEndpoint
 	}
-	s.sendMu.Lock()
-	sent := s.sent[key]
-	accepted := make(map[string][]byte, len(env.Values))
-	for endpointID, raw := range env.Values {
-		if _, ok := sent[endpointID]; ok {
-			accepted[endpointID] = raw
-		}
+	return byEndpoint
+}
+
+func (s *P2PSyncer) applyValueLocked(
+	key fwkdl.StateKey,
+	replica string,
+	ks *keySpec,
+	byEndpoint map[string]map[string]*receivedValue,
+	endpointID string,
+	raw []byte,
+	now time.Time,
+) {
+	// recordSent creates even an empty snapshot. Delete removes it under
+	// recvMu, so this check stays valid until we finish the update.
+	if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
+		return
 	}
-	s.sendMu.Unlock()
-	for endpointID, raw := range accepted {
-		byReplica := byEndpoint[endpointID]
-		rawHash := xxhash.Sum64(raw)
-		if existing := byReplica[env.Replica]; existing != nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
-			existing.receivedAt = now
+	byReplica := byEndpoint[endpointID]
+	rawHash := xxhash.Sum64(raw)
+	if existing := byReplica[replica]; existing != nil && existing.seq == nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
+		existing.receivedAt = now
+		return
+	}
+	value, err := crossreplica.DecodeValue(raw, ks.prototype)
+	if err != nil {
+		s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(key)) })
+		return
+	}
+	if byReplica == nil {
+		byReplica = make(map[string]*receivedValue)
+		byEndpoint[endpointID] = byReplica
+	}
+	s.releaseSequencedBytesLocked(replica, byReplica[replica])
+	byReplica[replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
+	s.refreshAggregateLocked(key, endpointID)
+}
+
+func (s *P2PSyncer) applyDeletesLocked(key fwkdl.StateKey, replica string, byEndpoint map[string]map[string]*receivedValue, deleted []string, now time.Time) {
+	for _, endpointID := range deleted {
+		byReplica, ok := byEndpoint[endpointID]
+		if !ok {
 			continue
 		}
-		value, err := crossreplica.DecodeValue(raw, ks.prototype)
-		if err != nil {
-			s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(key)) })
+		rv, had := byReplica[replica]
+		if !had {
 			continue
 		}
-		if byReplica == nil {
-			byReplica = make(map[string]*receivedValue)
-			byEndpoint[endpointID] = byReplica
-		}
-		byReplica[env.Replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
-		s.refreshAggregateLocked(key, endpointID)
-	}
-	for _, endpointID := range env.Deleted {
-		if byReplica, ok := byEndpoint[endpointID]; ok {
-			if _, had := byReplica[env.Replica]; !had {
+		if rv.seq != nil {
+			// Retain the deleted epoch until TTL expiry so delayed pages from
+			// that epoch cannot restore removed state before a newer epoch.
+			if rv.seq.rejected {
 				continue
 			}
-			delete(byReplica, env.Replica)
-			if len(byReplica) == 0 {
-				delete(byEndpoint, endpointID)
+			if s.clearSequencedEpochLocked(replica, rv, now) {
+				s.refreshAggregateLocked(key, endpointID)
 			}
-			s.refreshAggregateLocked(key, endpointID)
+			continue
 		}
+		delete(byReplica, replica)
+		if len(byReplica) == 0 {
+			delete(byEndpoint, endpointID)
+		}
+		s.refreshAggregateLocked(key, endpointID)
 	}
 }
 
@@ -730,26 +1082,31 @@ func (s *P2PSyncer) maintain() {
 			now := time.Now()
 			s.expire(now)
 			s.reconcileLinks(now)
-			if now.Sub(time.Unix(0, s.lastSend.Load())) >= s.refreshInterval {
-				_ = s.broadcast(heartbeatKey, envelope{})
-			}
+			s.sendHeartbeatsDue(now)
 		}
 	}
 }
 
-// expire drops peer values not refreshed within stateTTL. A peer that stops
-// sending, whether it exited or is unreachable, stops counting stateTTL after
-// its last message.
+// Each value expires independently of peer heartbeats. A silent peer must
+// keep its slot while any of its values count toward the aggregate.
 func (s *P2PSyncer) expire(now time.Time) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
+	retained := make(map[string]struct{})
 	for key, byEndpoint := range s.received {
+		ttl := s.specs[key].ttl
 		for endpointID, byReplica := range byEndpoint {
 			expired := false
 			for replica, rv := range byReplica {
-				if now.Sub(rv.receivedAt) > s.stateTTL {
+				age := now.Sub(rv.receivedAt)
+				if age > ttl {
+					s.releaseSequencedBytesLocked(replica, rv)
+					if rv.value != nil {
+						expired = true
+					}
 					delete(byReplica, replica)
-					expired = true
+				} else if age > s.stateTTL && rv.value != nil {
+					retained[replica] = struct{}{}
 				}
 			}
 			if len(byReplica) == 0 {
@@ -761,7 +1118,7 @@ func (s *P2PSyncer) expire(now time.Time) {
 		}
 	}
 	for replica, peer := range s.peers {
-		if now.Sub(peer.heardAt) > s.stateTTL {
+		if _, keep := retained[replica]; !keep && now.Sub(peer.heardAt) > s.stateTTL {
 			delete(s.peers, replica)
 			s.lostPeerLog.Do(func() {
 				ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: no message from peer for stateTTL", "pod", peer.pod, "replica", replica,
@@ -774,19 +1131,39 @@ func (s *P2PSyncer) expire(now time.Time) {
 // reconcileLinks opens a link to each discovered peer and closes links to
 // peers that left the peer set. Peer values are not dropped with the link: a
 // replica that leaves the set while it drains keeps sending, and its values
-// expire stateTTL after its last message.
+// expire according to each state key's TTL.
 func (s *P2PSyncer) reconcileLinks(now time.Time) {
 	source := s.source.Load()
 	if source == nil {
 		return
 	}
 	desired := make(map[types.NamespacedName]string)
+	// Only peerListener reads peerAddrs, and Start omits it when acceptAnyAddress is set.
+	var peerAddrs map[netip.Addr]struct{}
+	if !s.acceptAnyAddress {
+		peerAddrs = make(map[netip.Addr]struct{})
+	}
 	for _, peer := range (*source).Peers() {
 		port := peer.Port
 		if port == "" {
 			port = s.port
 		}
 		desired[peer.ID] = net.JoinHostPort(peer.Address, port)
+		if s.acceptAnyAddress {
+			continue
+		}
+		addr, err := netip.ParseAddr(peer.Address)
+		if err != nil {
+			s.addressLog.Do(func() {
+				ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer address is not an IP; connections from this peer are refused",
+					"peer", peer.ID.String(), "address", peer.Address)
+			})
+			continue
+		}
+		peerAddrs[addr.Unmap()] = struct{}{}
+	}
+	if !s.acceptAnyAddress {
+		s.peerAddrs.Store(&peerAddrs)
 	}
 
 	s.linksMu.Lock()
@@ -797,6 +1174,7 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 		return
 	}
 	changed := false
+	var opened []*peerLink
 	for id, link := range s.links {
 		if address, ok := desired[id]; ok && address == link.address {
 			continue
@@ -815,6 +1193,7 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 				continue
 			}
 			s.links[id] = link
+			opened = append(opened, link)
 			changed = true
 			ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: opened peer link", "peer", id.String(), "address", address)
 		}
@@ -831,15 +1210,25 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 		list := slices.Collect(maps.Values(s.links))
 		s.linkList.Store(&list)
 	}
+	// A sender starts only once linkList holds its link, so a value recorded
+	// after the link's initial sync is also queued for it.
+	for _, link := range opened {
+		ctx, cancel := context.WithCancel(s.ctx)
+		link.cancel = cancel
+		go s.send(ctx, link)
+	}
 }
 
-// dial opens a client connection to one peer and starts the link's sender.
-// gRPC redials a lost connection by itself, and keepalive closes one that no
-// longer delivers, as after a network partition.
+// dial opens a client connection to one peer; reconcileLinks starts the
+// link's sender. gRPC redials a lost connection by itself, and keepalive
+// closes one that no longer delivers, as after a network partition.
 func (s *P2PSyncer) dial(id types.NamespacedName, address string, now time.Time) (*peerLink, error) {
 	conn, err := grpc.NewClient(address,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.ForceCodec(frameCodec{}), grpc.MaxCallSendMsgSize(maxMessageBytes)),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallSendMsgSize(maxV2MessageBytes),
+			grpc.MaxCallRecvMsgSize(maxV2MessageBytes),
+		),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: keepaliveTime, Timeout: keepaliveTimeout, PermitWithoutStream: true}),
 		grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff:           backoff.Config{BaseDelay: 50 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: redialMaxDelay},
@@ -849,18 +1238,27 @@ func (s *P2PSyncer) dial(id types.NamespacedName, address string, now time.Time)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(s.ctx)
-	link := &peerLink{id: id, address: address, conn: conn, queue: make(chan []byte, sendQueueLimit), cancel: cancel}
+	link := &peerLink{
+		id:            id,
+		address:       address,
+		conn:          conn,
+		v2FallbackLog: rate.Sometimes{Interval: errorLogPeriod},
+	}
+	if s.protocolVersion == protocolVersionV2 {
+		link.setProtocol(linkProtocolV2)
+	} else {
+		link.setProtocol(linkProtocolV1)
+	}
+	link.v2MaxFrame.Store(maxV2MessageBytes)
 	link.downSince.Store(now.UnixNano())
-	go s.send(ctx, link)
 	return link, nil
 }
 
-// send keeps one stream open to the link's peer and writes the link's queue
-// to it. Every value is resent on the next publish after the stream opens.
+// send keeps one stream open to the link's peer. Each stream starts with
+// syncLink and then writes the link's queue.
 func (s *P2PSyncer) send(ctx context.Context, link *peerLink) {
 	for ctx.Err() == nil {
-		if err := s.stream(ctx, link); err != nil && ctx.Err() == nil {
+		if err := s.runPeerStream(ctx, link); err != nil && ctx.Err() == nil {
 			ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer link lost", "peer", link.id.String(), "error", err.Error())
 			select {
 			case <-ctx.Done():
@@ -873,43 +1271,120 @@ func (s *P2PSyncer) send(ctx context.Context, link *peerLink) {
 // stream opens one stream, waiting until the connection is ready, and writes
 // to it until it fails. The peer never replies, so RecvMsg returns only when
 // the stream ends, which ends a stream that has nothing to send.
-func (s *P2PSyncer) stream(ctx context.Context, link *peerLink) error {
+func (s *P2PSyncer) stream(ctx context.Context, link *peerLink, q *linkQueue) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stream, err := link.conn.NewStream(ctx, &publishStream, publishMethod, grpc.WaitForReady(true))
+	stream, err := link.conn.NewStream(ctx, &publishStream, publishMethod,
+		grpc.WaitForReady(true),
+		grpc.CallContentSubtype(P2PSyncerType),
+		grpc.MaxCallSendMsgSize(maxMessageBytes),
+		grpc.MaxCallRecvMsgSize(maxMessageBytes),
+	)
 	if err != nil {
 		return err
 	}
 	ended := make(chan error, 1)
 	go func() { ended <- stream.RecvMsg(new([]byte)) }()
 	link.downSince.Store(0)
-	s.resendAll()
 	ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer link connected", "peer", link.id.String())
 	defer func() { link.downSince.Store(time.Now().UnixNano()) }()
+	if err := s.syncLink(stream, link); err != nil {
+		return err
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-ended:
 			return fmt.Errorf("stream ended: %w", err)
-		case msg := <-link.queue:
-			link.queuedBytes.Add(-int64(len(msg)))
-			if err := stream.SendMsg(msg); err != nil {
+		case frame := <-q.ch:
+			q.bytes.Add(-int64(len(frame.data)))
+			if err := stream.SendMsg(frame.data); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func (s *P2PSyncer) resendAll() {
+// syncLink sends the peer of a stream that just opened the snapshot values last
+// sent under each state key, so a joining or restarting peer gets the state
+// without a resend to other peers. A value whose age reaches the key's TTL is
+// skipped: its publisher stopped sending it without a Delete. Sequenced keys are
+// skipped on a sequenced link, which gets their markers instead. The sync
+// replaces the messages the link queued while it was down, except Deletes. Those
+// go first, so a value deleted and then set again ends set.
+func (s *P2PSyncer) syncLink(stream grpc.ClientStream, link *peerLink) error {
+	q := link.queue.Load()
+	now := time.Now()
+	var deletes [][]byte
+	snapshot := make(map[fwkdl.StateKey]map[string][]byte)
+	s.recvMu.Lock()
 	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	s.resends++
-	for _, sent := range s.sent {
-		for _, sv := range sent {
-			sv.sentAt = time.Time{}
+	// Drain before reading sent: a value recorded after the read is queued
+	// after the drain, so the stream sends it after the sync.
+drain:
+	for range cap(q.ch) {
+		select {
+		case frame := <-q.ch:
+			q.bytes.Add(-int64(len(frame.data)))
+			if frame.deletes {
+				deletes = append(deletes, frame.data)
+			}
+		default:
+			break drain
 		}
 	}
+	for key, sent := range s.sent {
+		if s.seqSent[key] != nil && link.v2Cap.Load() == v2CapSequenced {
+			continue
+		}
+		ttl := s.stateTTL
+		if ks := s.specs[key]; ks != nil && ks.ttl > ttl {
+			ttl = ks.ttl
+		}
+		var values map[string][]byte
+		for endpointID, sv := range sent {
+			// data is nil for a sequenced window that fits no snapshot frame.
+			if sv.data != nil && now.Sub(sv.sentAt) < ttl {
+				if values == nil {
+					values = make(map[string][]byte, len(sent))
+				}
+				values[endpointID] = sv.data
+			}
+		}
+		if values != nil {
+			snapshot[key] = values
+		}
+	}
+	s.sendMu.Unlock()
+	s.recvMu.Unlock()
+
+	// A value that does not fit this peer's message limit is skipped, as it
+	// was when it was queued.
+	failures := make(map[string]error)
+	frames := deletes
+	appendFrame := func(frame []byte) { frames = append(frames, frame) }
+	for key, values := range snapshot {
+		if q.protocol == linkProtocolV2 {
+			packAndEnqueueSnapshotsV2(key, values, int(link.v2MaxFrame.Load()), failures, appendFrame)
+		} else {
+			frames = s.appendEncodedValues(frames, key, values, failures)
+		}
+	}
+	for i, frame := range frames {
+		if err := stream.SendMsg(frame); err != nil {
+			// Keep the unsent Deletes for the next stream's sync.
+			maxBytes := int64(maxQueuedBytes)
+			if q.protocol == linkProtocolV2 {
+				maxBytes = maxV2QueuedBytes
+			}
+			for _, msg := range deletes[min(i, len(deletes)):] {
+				s.enqueueFrameToLink(link, q, maxBytes, queuedFrame{data: msg, deletes: true})
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func (l *peerLink) close() {

@@ -1,0 +1,44 @@
+# EPP configuration with Flow Control in-flight eviction enabled.
+#
+# When higher-priority requests are waiting in a saturated pool, the router
+# evicts in-flight sheddable requests (priority < 0) selected by
+# sheddable-eviction-filter and ordered by
+# priority-then-time-eviction-order-policy.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- name: queue-scorer
+  type: endpoint-attribute-scorer
+  parameters:
+    attributeKey: WaitingQueueSize
+    algorithm:
+      type: linear_lower_is_better
+      normalization:
+        adaptiveRange: {}
+- name: kv-cache-utilization-scorer
+  type: endpoint-attribute-scorer
+  parameters:
+    attributeKey: KVCacheUsagePercent
+    algorithm:
+      type: linear_lower_is_better
+      normalization:
+        fixedRange:
+          min: 0
+          max: 1
+- type: prefix-cache-scorer
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: queue-scorer
+    weight: 2.0
+  - pluginRef: kv-cache-utilization-scorer
+    weight: 2.0
+  - pluginRef: prefix-cache-scorer
+    weight: 3.0
+flowControl:
+  enableEviction: true
+  priorityBands:
+  - priority: 0    # Protected traffic (priority >= 0 is not eligible for eviction).
+  - priority: -10  # Sheddable traffic (priority < 0; evicted lowest-priority, newest-first under saturation).

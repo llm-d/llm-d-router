@@ -33,40 +33,117 @@ import (
 // ErrUnsupportedReload indicates that a candidate changes startup-only configuration.
 var ErrUnsupportedReload = errors.New("unsupported configuration reload")
 
-// BuildSchedulerForReload validates a candidate against startup configuration and reuses the existing plugin handle.
-func BuildSchedulerForReload(
+// Reload is a candidate configuration accepted for hot reload.
+type Reload struct {
+	Scheduler       *scheduling.Scheduler
+	SchedulerConfig *scheduling.SchedulerConfig
+	// Apply applies the new parameters of Reconfigurable plugins. Call it once,
+	// right before the scheduler is swapped in.
+	Apply func()
+}
+
+// BuildReload validates a candidate against startup configuration and reuses
+// the existing plugin handle. Outside schedulingProfiles, only the parameters
+// of plugins that implement fwkplugin.Reconfigurable may change.
+func BuildReload(
 	configBytes []byte,
 	startupSource *configapiv1.EndpointPickerConfig,
 	startupProfiles []configapiv1.SchedulingProfile,
 	handle fwkplugin.Handle,
 	extraGates ...string,
-) (*scheduling.Scheduler, *scheduling.SchedulerConfig, error) {
+) (*Reload, error) {
 	if len(configBytes) == 0 {
-		return nil, nil, errors.New("configuration file is empty")
+		return nil, errors.New("configuration file is empty")
 	}
 	candidate, _, err := LoadRawConfig(configBytes, logr.Discard(), extraGates...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	if err := validateStaticReloadConfig(candidate, startupSource); err != nil {
-		return nil, nil, err
+	reconfigurable := reconfigurablePlugins(startupSource, handle)
+	if err := validateStaticReloadConfig(maskParameters(candidate, reconfigurable), maskParameters(startupSource, reconfigurable)); err != nil {
+		return nil, err
+	}
+	apply, err := prepareReconfigure(candidate, reconfigurable)
+	if err != nil {
+		return nil, err
 	}
 	if err := applySchedulingDefaultsForReload(candidate, startupProfiles, handle); err != nil {
-		return nil, nil, fmt.Errorf("scheduling defaults: %w", err)
+		return nil, fmt.Errorf("scheduling defaults: %w", err)
 	}
 	if err := ensureSaturationDetectorWithRegistration(candidate, handle, handle.GetAllPluginsWithNames(), false); err != nil {
-		return nil, nil, fmt.Errorf("saturation detector defaults: %w", err)
+		return nil, fmt.Errorf("saturation detector defaults: %w", err)
 	}
 	if err := validateReloadProfileChanges(candidate.SchedulingProfiles, startupProfiles); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, handle)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return scheduling.NewSchedulerWithConfig(schedulerConfig), schedulerConfig, nil
+	return &Reload{Scheduler: scheduling.NewSchedulerWithConfig(schedulerConfig), SchedulerConfig: schedulerConfig, Apply: apply}, nil
+}
+
+// pluginSpecName is the name a plugin entry is registered under.
+func pluginSpecName(spec configapiv1.PluginSpec) string {
+	if spec.Name != "" {
+		return spec.Name
+	}
+	return spec.Type
+}
+
+// reconfigurablePlugins returns the startup plugins, by name, whose instances
+// implement fwkplugin.Reconfigurable.
+func reconfigurablePlugins(startup *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle) map[string]fwkplugin.Reconfigurable {
+	found := map[string]fwkplugin.Reconfigurable{}
+	for _, spec := range startup.Plugins {
+		name := pluginSpecName(spec)
+		if plugin, ok := handle.Plugin(name).(fwkplugin.Reconfigurable); ok {
+			found[name] = plugin
+		}
+	}
+	return found
+}
+
+// maskParameters returns a copy of cfg without the parameters of the named
+// plugins, so comparing two configs ignores them.
+func maskParameters(cfg *configapiv1.EndpointPickerConfig, names map[string]fwkplugin.Reconfigurable) *configapiv1.EndpointPickerConfig {
+	masked := cfg.DeepCopy()
+	for i := range masked.Plugins {
+		if _, ok := names[pluginSpecName(masked.Plugins[i])]; ok {
+			masked.Plugins[i].Parameters = nil
+		}
+	}
+	return masked
+}
+
+// prepareReconfigure validates the candidate parameters of every
+// Reconfigurable plugin and returns one function applying them all.
+func prepareReconfigure(candidate *configapiv1.EndpointPickerConfig, plugins map[string]fwkplugin.Reconfigurable) (func(), error) {
+	var applies []func()
+	for _, spec := range candidate.Plugins {
+		name := pluginSpecName(spec)
+		plugin, ok := plugins[name]
+		if !ok {
+			continue
+		}
+		apply, err := plugin.PrepareReconfigure(fwkplugin.StrictDecoder(spec.Parameters))
+		if err != nil {
+			if errors.Is(err, fwkplugin.ErrStartupOnlyParameter) {
+				return nil, fmt.Errorf("%w: plugin '%s': %w", ErrUnsupportedReload, name, err)
+			}
+			return nil, fmt.Errorf("plugin '%s' parameters: %w", name, err)
+		}
+		if apply != nil {
+			applies = append(applies, apply)
+		}
+	}
+	return func() {
+		for _, apply := range applies {
+			apply()
+		}
+	}, nil
 }
 
 func validateStaticReloadConfig(candidate, startupSource *configapiv1.EndpointPickerConfig) error {

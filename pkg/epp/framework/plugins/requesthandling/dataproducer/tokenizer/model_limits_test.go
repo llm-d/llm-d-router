@@ -297,6 +297,29 @@ func TestRenderOnlyBudgetDropsEnabledMessagesThinking(t *testing.T) {
 	}
 }
 
+func TestModelLimitsProbeSharedRendererOnce(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"data":[{"id":"glm","max_model_len":300000}]}`))
+	}))
+	defer server.Close()
+	host, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	require.NoError(t, err)
+	p, err := newDiscoveredEndpointPicker(&endpointDiscoveryConfig{DiscoverModelLimits: true})
+	require.NoError(t, err)
+	a := discoveredEndpointWithRank("a", host, port, 0, nil)
+	b := discoveredEndpointWithRank("b", host, port, 1, nil)
+	require.NoError(t, p.Upsert(a.GetMetadata()))
+	require.NoError(t, p.Upsert(b.GetMetadata()))
+
+	p.refreshModelLimits(t.Context(), server.Client(), "glm")
+	require.Equal(t, int64(1), calls.Load())
+	for _, c := range p.capabilities {
+		assert.Equal(t, 300000, c.observed)
+	}
+}
+
 func TestModelLimitEndpointReplacement(t *testing.T) {
 	p, err := newDiscoveredEndpointPicker(&endpointDiscoveryConfig{DiscoverModelLimits: true})
 	require.NoError(t, err)

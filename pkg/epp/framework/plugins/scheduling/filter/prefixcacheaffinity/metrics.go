@@ -38,6 +38,10 @@ const (
 	// outcomeLoadOverride: the TTFT load gate broke stickiness because sticky
 	// endpoints were too slow, reopening eligible non-sticky endpoints.
 	outcomeLoadOverride = "load_override"
+	// outcomeColdTargetGuard: the TTFT load gate would have broken stickiness,
+	// but every non-sticky endpoint was at or above MaxColdKVCacheUsage, so the
+	// sticky set was kept.
+	outcomeColdTargetGuard = "cold_target_guard"
 	// outcomeExploration: the gate was skipped for exploration.
 	outcomeExploration = "exploration"
 	// outcomeNotApplicable: the filter had nothing to decide (a single

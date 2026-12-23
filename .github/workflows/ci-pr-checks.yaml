@@ -32,6 +32,7 @@ jobs:
       helm: ${{ steps.filter.outputs.helm }}
       sglang-proto: ${{ steps.filter.outputs.sglang-proto }}
       vllm-proto: ${{ steps.filter.outputs.vllm-proto }}
+      p2p-proto: ${{ steps.filter.outputs.p2p-proto }}
       base_sha: ${{ steps.base.outputs.pinned_base_sha }}
     steps:
       - name: Checkout source
@@ -73,6 +74,7 @@ jobs:
             helm:
               - 'config/charts/**'
               - 'hack/verify-helm.sh'
+              - 'go.mod'
               - '.github/workflows/ci-pr-checks.yaml'
             sglang-proto:
               - 'pkg/common/grpc/sglang/**'
@@ -80,6 +82,12 @@ jobs:
               - '.github/workflows/ci-pr-checks.yaml'
             vllm-proto:
               - 'pkg/common/grpc/vllm/**'
+              - 'Makefile.gen.mk'
+              - '.github/workflows/ci-pr-checks.yaml'
+            p2p-proto:
+              - 'pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/proto/**'
+              - 'pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb/**'
+              - 'pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/buf.gen.yaml'
               - 'Makefile.gen.mk'
               - '.github/workflows/ci-pr-checks.yaml'
 
@@ -128,6 +136,29 @@ jobs:
 
       - name: Verify generated vLLM protos match VLLM_REF
         run: make verify-vllm-proto
+
+  verify-p2p-proto:
+    needs: check-changes
+    if: ${{ needs.check-changes.outputs.p2p-proto == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-changes.outputs.base_sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Verify generated p2p-syncer v2 protos match .proto
+        run: make verify-p2p-proto
 
   verify-helm-charts:
     needs: check-changes

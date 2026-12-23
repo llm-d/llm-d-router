@@ -80,7 +80,7 @@ func adaptiveParams(attributeKey string) parameters {
 	return parameters{
 		AttributeKey: attributeKey,
 		Algorithm: algorithmParameters{
-			Type:          algorithmLinearLowerIsBetter,
+			Type:          AlgorithmLinearLowerIsBetter,
 			Normalization: normalizationParameters{AdaptiveRange: &adaptiveRangeParameters{}},
 		},
 	}
@@ -90,7 +90,7 @@ func fixedParams(attributeKey string, min, max float64) parameters {
 	return parameters{
 		AttributeKey: attributeKey,
 		Algorithm: algorithmParameters{
-			Type:          algorithmLinearLowerIsBetter,
+			Type:          AlgorithmLinearLowerIsBetter,
 			Normalization: normalizationParameters{FixedRange: &fixedRangeParameters{Min: min, Max: max}},
 		},
 	}
