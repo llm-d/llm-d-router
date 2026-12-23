@@ -5,4 +5,19 @@
 #   behavioral_test: Go *_test.go file containing at least one top-level func Test*
 #   user_guide:      non-empty user-facing documentation file
 #   config_example:  non-empty runnable EndpointPickerConfig YAML or recipe file
-plugins: []
+plugins:
+  - type: endpoint-health-filter
+    benchmark: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/stall_test.go
+    behavioral_test: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/filter_test.go
+    user_guide: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/README.md
+    config_example: test/testdata/plugins/beta/endpoint-health-filter.yaml
+  - type: priority-then-time-eviction-order-policy
+    benchmark: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/README.md
+    config_example: test/e2e/artifacts/config/flow-control-eviction-epp-config.yaml
+  - type: sheddable-eviction-filter
+    benchmark: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/sheddable_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/sheddable_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/README.md
+    config_example: test/e2e/artifacts/config/flow-control-eviction-epp-config.yaml

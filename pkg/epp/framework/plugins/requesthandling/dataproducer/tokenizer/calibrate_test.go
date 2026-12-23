@@ -525,6 +525,8 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 	excluded := []struct {
 		name string
 		body fwkrequest.InferenceRequestBody
+		// noTokens marks bodies the estimate backend produces no tokens for.
+		noTokens bool
 	}{
 		{
 			name: "parser_prepopulated_tokens",
@@ -596,6 +598,7 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 				Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Raw: longText}},
 				Payload:     fwkrequest.PayloadMap{reqcommon.FieldTruncatePromptTokens: 64},
 			},
+			noTokens: true,
 		},
 		{
 			name: "completions_prompt_embeds_payload",
@@ -653,6 +656,7 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 				},
 				TruncatePromptTokens: true,
 			},
+			noTokens: true,
 		},
 		{
 			name: "messages_with_document_block",
@@ -788,8 +792,12 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 				bodyCopy := tc.body
 				req := &scheduling.InferenceRequest{RequestID: "req", Body: &bodyCopy}
 				require.NoError(t, prod.Produce(ctx, req, nil))
-				require.NotNil(t, req.Body.TokenizedRequest)
-				assert.Zero(t, req.Body.TokenizedRequest.PromptTokenScale)
+				if tc.noTokens {
+					require.Nil(t, req.Body.TokenizedRequest)
+				} else {
+					require.NotNil(t, req.Body.TokenizedRequest)
+					assert.Zero(t, req.Body.TokenizedRequest.PromptTokenScale)
+				}
 
 				req.Body = req.Body.ResponsePhaseView()
 				cp.ResponseBody(ctx, req, &fwkrh.Response{

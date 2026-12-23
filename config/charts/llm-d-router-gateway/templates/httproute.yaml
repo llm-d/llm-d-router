@@ -17,40 +17,66 @@
   {{- end }}
   {{- $_ := set $headerMatches $baseModelHeader $route.baseModel }}
 {{- end }}
+{{- /*
+Without a coordinator, one route sends every request to the pool. With a coordinator, that route sends
+the client requests to the coordinator, and one route for each profile header value sends the
+coordinator's calls to the pool. A header match has precedence over the same path without it. The
+profiles have separate routes because an HTTPRoute holds at most 128 matches.
+*/}}
+{{- $routes := list (dict "name" .Release.Name "headers" $headerMatches) }}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" }}
+  {{- $_ := set (first $routes) "service" (include "llm-d-router.coordinatorName" .) }}
+  {{- $_ = set (first $routes) "port" (include "llm-d-router.coordinator.port" .) }}
+  {{- range $profile := include "llm-d-router.coordinator.callProfiles" . | fromYamlArray }}
+    {{- $routes = append $routes (dict "name" (printf "%s-%s" $.Release.Name $profile) "headers" (merge (dict "x-llm-d-epp-profile" $profile) $headerMatches)) }}
+  {{- end }}
+{{- end }}
+{{- range $route := $routes }}
+{{- if or (gt (len $route.name) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $route.name)) }}
+{{- fail (printf "%q is not a valid HTTPRoute name: with httpRoute.create, use lowercase letters, digits, '-' and '.' in the params.profile of each omni-stage step" $route.name) }}
+{{- end }}
+---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: {{ .Release.Name }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ $route.name }}
+  namespace: {{ $.Release.Namespace }}
 spec:
   parentRefs:
   - group: gateway.networking.k8s.io
     kind: Gateway
-    name: {{ include "llm-d-router-gateway.fullname" . }}
-    {{- if .Values.httpRoute.inferenceGatewayNamespace }}
-    namespace: {{ .Values.httpRoute.inferenceGatewayNamespace }}
+    name: {{ include "llm-d-router-gateway.fullname" $ }}
+    {{- if $.Values.httpRoute.inferenceGatewayNamespace }}
+    namespace: {{ $.Values.httpRoute.inferenceGatewayNamespace }}
     {{- end }}
   rules:
   - backendRefs:
+    {{- if $route.service }}
+    - kind: Service
+      name: {{ $route.service }}
+      port: {{ $route.port }}
+    {{- else }}
     - group: inference.networking.k8s.io
       kind: InferencePool
-      name: {{ .Release.Name }}
+      name: {{ $.Release.Name }}
+    {{- end }}
     matches:
     {{- range $clientHTTPPaths }}
     - path:
         type: {{ .type }}
         value: {{ .value | quote }}
-      {{- if $headerMatches }}
+      {{- if $route.headers }}
       headers:
-      {{- range $name, $value := $headerMatches }}
+      {{- range $name, $value := $route.headers }}
         - type: Exact
           name: {{ $name | quote }}
           value: {{ $value | quote }}
       {{- end }}
       {{- end }}
     {{- end }}
-    {{- if ne (lower .Values.provider.name) "gke" }}
+    {{- if ne (lower $.Values.provider.name) "gke" }}
     timeouts:
-      request: {{ .Values.httpRoute.requestTimeout }}
+      request: {{ $.Values.httpRoute.requestTimeout }}
     {{- end }}
+{{- end }}
 {{- end }}
