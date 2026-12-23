@@ -618,7 +618,7 @@ func workloadMesh(t testing.TB, version string, n, endpoints, capacity int, benc
 		w := newWorkload(t, version, i, n-1, endpoints, capacity)
 		replicas[i] = w
 		if bench && w.sequenced && i > 0 {
-			w.sender.registerSpec(fwkdl.CrossReplicaSpec{StateKey: workloadKey, Aggregate: workloadAggregate}, &digestSeqWindow{})
+			require.NoError(t, w.sender.registerSpec(fwkdl.CrossReplicaSpec{StateKey: workloadKey, Aggregate: workloadAggregate}, &digestSeqWindow{}))
 		}
 		w.publish(t, &cold)
 	}

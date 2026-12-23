@@ -599,7 +599,12 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	}
 	// recordSent creates the key's sent map only after registration.
 	if sent == nil {
-		s.registerSpec(spec, prototype)
+		if err := s.registerSpec(spec, prototype); err != nil {
+			for id := range values {
+				failures[id] = err
+			}
+			return failures
+		}
 	}
 	// recordSent runs before the values are queued. syncLink drains a link's
 	// queue before it reads sent, so a stream that opens meanwhile gets each
@@ -832,7 +837,23 @@ func (s *P2PSyncer) CheckCoordination() error {
 	return fwkdl.ErrCoordinationUnsupported
 }
 
-func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype fwkdl.Cloneable) {
+func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype fwkdl.Cloneable) error {
+	if seq, ok := prototype.(fwkdl.SequencedValue); ok {
+		// The spec survives deletion or rejection of the last window.
+		s.recvMu.Lock()
+		registered := s.specs[spec.StateKey] != nil
+		s.recvMu.Unlock()
+		if registered {
+			return nil
+		}
+		// Keep the decoder without pinning the first window. Call the
+		// contributor outside the locks, even when publishing over v1.
+		empty, err := seq.NewSequence(0, nil)
+		if err != nil {
+			return fmt.Errorf("p2p-syncer: create decoder for %q: %w", spec.StateKey, err)
+		}
+		prototype = empty
+	}
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 	if s.specs[spec.StateKey] == nil {
@@ -842,6 +863,7 @@ func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype fwkdl.Cl
 			ttl:       max(s.stateTTL, spec.StateTTL),
 		}
 	}
+	return nil
 }
 
 // receive applies the messages of one peer's stream until the stream ends. A

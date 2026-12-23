@@ -48,6 +48,7 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
 )
 
@@ -343,6 +344,75 @@ func TestKeyTakesItsTypeFromTheFirstEndpointWithAValue(t *testing.T) {
 	require.NoError(t, err)
 	a.syncer.apply(testStateKey, envelope{Replica: "peer-1", Pod: "peer", Values: map[string][]byte{testEndpointID: value}}, time.Now())
 	assert.Equal(t, int64(4), a.requests(testEndpointID), "a peer value decodes into the registered type")
+}
+
+func TestSequencedDecoderReleasesFirstWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol string
+		limit          int64
+		wantErr        error
+	}{
+		{name: "v1_delete", protocol: protocolVersionV1, limit: maxSequencedWindowBytes},
+		{name: "v2_delete", protocol: protocolVersionV2, limit: maxSequencedWindowBytes},
+		{name: "v2_rejected", protocol: protocolVersionV2, limit: sequencedElementOverhead, wantErr: errSequencedWindowTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+			s.protocolVersion = tc.protocol
+			s.seqLimits.window = tc.limit
+			var payload weak.Pointer[uint64]
+			spec := h.spec()
+			spec.Read = func(string) fwkdl.Cloneable {
+				prompt := make([]uint64, 128)
+				payload = weak.Make(&prompt[0])
+				return makePrefixSet(0, prompt)
+			}
+			require.ErrorIs(t, s.Set(t.Context(), spec, testEndpointID), tc.wantErr)
+			_, _, ok := s.PeerSnapshot(spec, testEndpointID)
+			require.Equal(t, tc.wantErr == nil, ok)
+			if tc.wantErr == nil {
+				require.NoError(t, s.Delete(t.Context(), spec.StateKey, testEndpointID))
+			}
+			runtime.GC()
+			assert.Nil(t, payload.Value(), "the decoder retained the first prompt")
+			runtime.KeepAlive(s)
+		})
+	}
+}
+
+type failingSequence struct {
+	*attrprefix.PrefixHashSet
+}
+
+func (*failingSequence) NewSequence(uint64, [][]byte) (fwkdl.SequencedValue, error) {
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestSequencedDecoderRegistrationFailure(t *testing.T) {
+	for _, protocol := range []string{protocolVersionV1, protocolVersionV2} {
+		t.Run(protocol, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+			s.protocolVersion = protocol
+			spec := h.spec()
+			spec.Read = func(string) fwkdl.Cloneable {
+				return &failingSequence{makePrefixSet(0, []uint64{1})}
+			}
+			ids := []string{"x/a", "x/b"}
+			failures := s.SetBatch(t.Context(), spec, ids, time.Second)
+			for _, id := range ids {
+				require.ErrorIs(t, failures[id], io.ErrUnexpectedEOF)
+				_, _, ok := s.PeerSnapshot(spec, id)
+				assert.False(t, ok)
+			}
+
+			spec = h.spec()
+			require.Empty(t, s.SetBatch(t.Context(), spec, ids, time.Second))
+			for _, id := range ids {
+				_, _, ok := s.PeerSnapshot(spec, id)
+				assert.True(t, ok, "a later publish can register %s", id)
+			}
+		})
+	}
 }
 
 type checkedValue struct {
@@ -1193,7 +1263,7 @@ func TestSyncLinkSkipsValuesAsOldAsTheirTTL(t *testing.T) {
 	const stateTTL = 30 * time.Second
 	a := newReplica(t, "a", stateTTL, 10*time.Second)
 	const longKey = fwkdl.StateKey("long")
-	a.syncer.registerSpec(fwkdl.CrossReplicaSpec{StateKey: longKey, StateTTL: 2 * stateTTL}, &attrconcurrency.InFlightLoad{})
+	require.NoError(t, a.syncer.registerSpec(fwkdl.CrossReplicaSpec{StateKey: longKey, StateTTL: 2 * stateTTL}, &attrconcurrency.InFlightLoad{}))
 	now := time.Now()
 	none := map[string]error{}
 	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, none, now.Add(-stateTTL))
