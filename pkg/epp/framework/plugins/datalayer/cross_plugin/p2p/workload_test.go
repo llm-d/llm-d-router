@@ -163,13 +163,13 @@ type workloadLink struct {
 
 func (l *workloadLink) drain() {
 	for frame := range l.queue.ch {
-		if frame == nil {
+		if frame.data == nil {
 			l.drained <- struct{}{}
 			continue
 		}
 		at := time.Now()
-		l.queue.bytes.Add(-int64(len(frame)))
-		l.frames = append(l.frames, workloadFrame{data: frame, at: at})
+		l.queue.bytes.Add(-int64(len(frame.data)))
+		l.frames = append(l.frames, workloadFrame{data: frame.data, at: at})
 	}
 }
 
@@ -211,6 +211,10 @@ func newWorkload(t testing.TB, version string, replica, peers, endpoints, capaci
 	links := make([]*peerLink, peers)
 	for i := range links {
 		links[i] = &peerLink{}
+		if version == protocolVersionV2 {
+			// Use v2CapSnapshot to exercise the snapshot-only v2 path.
+			links[i].v2Cap.Store(v2CapSnapshot)
+		}
 		link := &workloadLink{queue: links[i].setProtocol(protocol), drained: make(chan struct{}, 1)}
 		w.links = append(w.links, link)
 		drainers.Go(link.drain)
@@ -307,7 +311,7 @@ func (w *workload) publish(t testing.TB, stats *workloadStats) {
 	// A FIFO boundary after both publishers finish also completes ticks where
 	// a queue shed the counter. No further frames can arrive until the next tick.
 	for _, link := range w.links {
-		link.queue.ch <- nil
+		link.queue.ch <- queuedFrame{}
 	}
 	w.collect(t, stats, started)
 }

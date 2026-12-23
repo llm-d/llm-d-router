@@ -51,6 +51,10 @@ type Extractor[T any] interface {
 type PollInput[D any] struct {
 	Payload  D
 	Endpoint Endpoint
+	// ScrapeTime is when Payload was fetched. A source that shares one fetch
+	// between endpoints reports the time of that fetch, which can be earlier
+	// than this poll. Zero when the source does not report it.
+	ScrapeTime time.Time
 }
 
 // EndpointExtractor is the typed contract for endpoint-lifecycle extractors.

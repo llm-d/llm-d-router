@@ -110,7 +110,29 @@ while preserving already-imported local index entries across primary failover.
 `Delete` clears the snapshot so `PeerSnapshot` returns `ok=false`.
 
 Values are encoded with `encoding/gob` and decoded into the type supplied by
-the local contributor, as with the Redis syncer. An EPP keeps a peer's value
+the local contributor, as with the Redis syncer. With `protocolVersion` set to
+`v2`, a `SequencedValue` (such as `approx-prefix-cache-producer`) uses
+incremental sync. The sender tracks changes from each window's `base` and `tip`
+without encoding the value. A `v2` peer that advertises `CAPABILITY_SEQUENCED`
+and accepts at least 1 MiB plus 64 KiB frames receives only new elements. An
+unchanged window sends an empty marker every `refreshInterval` to renew its TTL
+without prompt bytes. The sender encodes `encoding/gob` snapshots for a
+sequenced key only when a `v1` or snapshot-only `v2` link exists.
+
+Sequenced windows use a 16 MiB per-window limit with 64 bytes per slot (at most
+262,144 slots). The receiver also caps sequenced storage at 128 MiB per peer
+and 1 GiB total across peers. At 502,048 charged bytes per window (32 prompts
+totaling 500,000 bytes plus 64 bytes per slot), those limits hold 267 windows
+per peer and 2,138 windows total (21 peers of 100 endpoints).
+
+A window above 16 MiB fails to publish on the sender. On the receiver, a limit
+rejection or peer `Delete` drops that epoch until a newer epoch arrives or the
+key's TTL expires. After expiry, the next marker ahead of the cursor requests
+repair from `base`. Before `HelloAck` finishes, the sender skips queueing
+sequenced windows on that link. `Delete` still queues on the link so deletes
+survive reconnect while the link queue has room.
+
+An EPP keeps a peer's value
 only for an endpoint it has sent itself under the same state key. A value that
 arrives before that is dropped, and the peer sends it again within
 `refreshInterval`. An EPP tracks up to 64 peers. When all slots are full, it
@@ -121,16 +143,24 @@ drops messages from other peers. A silent peer releases its slot after
 
 Each EPP serves one gRPC listener on `port` and keeps one client connection
 and one stream per discovered peer. On `v1`, the peer never replies. On `v2`,
-the peer replies with `HelloAck` to negotiate capabilities and frame size. A
+the peer replies with `HelloAck` to negotiate capabilities and frame size. It
+also sends `RepairRequest` frames on the same stream when a sequenced window
+has a gap. The sender writes repair pages directly to the stream. It sends at
+most 4 queued live frames between pending repair pages, so continuous live
+traffic cannot starve repairs. A
 peer that stops reading its stream blocks only the link to that peer. The link
 queues at most 256 messages or 8 MiB on `v1` (8.5 MiB on `v2`) and drops new
-ones beyond that; each value is resent within `refreshInterval` of the link
-draining.
+ones beyond that. Snapshot values are resent within `refreshInterval` of the
+link draining. For sequenced windows, the next marker exposes a dropped page
+and the peer requests a repair.
 
 A `v1` message is at most 1 MiB, and a `v2` message is at most 1 MiB plus
 64 KiB for protobuf framing headroom. `SetBatch` splits the values it sends
-across messages that fit; a value whose encoding does not fit in one message is
-not sent, and its endpoint reports an error. A received message over its
+across messages that fit. A non-sequenced value (or a sequenced value sent to a
+`v1` or snapshot-only `v2` peer) whose encoding does not fit in one message is
+not sent, and its endpoint reports an error. A sequenced `v2` peer receives
+windows split across multiple `SequenceBatch` frames up to the 16 MiB window
+limit. A received message over its
 protocol limit ends its stream, and a received message that does not decode is
 skipped while its stream stays open. Each incoming connection is set up on its own with a 5 s limit, so
 a client that connects and sends nothing holds only its own connection. An EPP
@@ -149,8 +179,12 @@ the peer set; a new connection from that replica is refused.
 
 The peer set comes from peer discovery and is read every 50 ms:
 
-- A new peer gets a link, and each time a link's stream opens every value is
-  resent to all peers on the next publish.
+- A new peer gets a link. When a link's stream opens, the link first sends that
+  peer every snapshot value last sent under each state key, skipping values as
+  old as the key's TTL, and only then its queue. A sequenced `v2` link gets one
+  batch of markers in place of its sequenced keys' snapshots. Messages queued
+  while the stream was down are dropped, except Deletes, which go first. Other
+  peers get nothing extra.
 - A peer that leaves the peer set loses its link. A replica can still send
   updates while it drains after SIGTERM, on connections already accepted. It
   cannot open a new connection, so a replica that starts during the drain, or

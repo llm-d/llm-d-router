@@ -2,7 +2,9 @@
 Common labels
 */}}
 {{- define "llm-d-router.labels" -}}
-app.kubernetes.io/name: {{ include "llm-d-router.name" . }}
+{{- /* In the perRole topology of the coordinator, the release has no EPP that could name its objects. */ -}}
+{{- $perRole := eq (include "llm-d-router.coordinator.eppTopology" .) "perRole" -}}
+app.kubernetes.io/name: {{ ternary (include "llm-d-router.baseName" . | trunc 40 | trimAll "-") (include "llm-d-router.name" .) $perRole }}
 {{- if .Chart.AppVersion }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
@@ -173,14 +175,18 @@ ServiceMonitor that reads it must use this helper.
 {{- .Values.router.monitoring.prometheus.auth.secretName | default (printf "%s-metrics-reader-secret" (include "llm-d-router.baseName" .)) -}}
 {{- end -}}
 
-{{/* Headless Service for active-active Envoy endpoint discovery. */}}
+{{/* Headless Service for Envoy endpoint discovery: active-active EPP pods, or the EPP of one coordinator role. */}}
 {{- define "llm-d-router.proxy.discoveryServiceName" -}}
+{{- if (.Values.router.coordinator | default dict).eppRole -}}
+{{- printf "%s-discovery" (include "llm-d-router.name" .) -}}
+{{- else -}}
 {{- $proxy := .Values.router.proxy | default dict -}}
 {{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
 {{- if and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service") (ne (include "llm-d-router.priorityRouting.enabled" .) "true") (not $gkePB.enabled) -}}
   {{- if eq (include "llm-d-router.epp.allActive" .) "true" -}}
     {{- printf "%s-discovery" (include "llm-d-router.name" .) -}}
   {{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -741,7 +747,7 @@ of the ext_proc port. Each standby Service selects one pod and exposes both port
 for single-EPP or leader-elected deployments only exposes the ext_proc port for health checks.
 */}}
 {{- define "llm-d-router.proxy.eppHealthPortCheck" -}}
-{{- if and (include "llm-d-router.epp.healthCheckingRequired" .) (or (eq (include "llm-d-router.priorityRouting.enabled" .) "true") (ne (include "llm-d-router.proxyMode" .) "service") (include "llm-d-router.proxy.discoveryServiceName" .)) -}}
+{{- if and (include "llm-d-router.epp.healthCheckingRequired" .) (or (eq (include "llm-d-router.priorityRouting.enabled" .) "true") (ne (include "llm-d-router.proxyMode" .) "service") (include "llm-d-router.proxy.discoveryServiceName" .) (eq (include "llm-d-router.coordinator.eppTopology" .) "perRole")) -}}
 true
 {{- end -}}
 {{- end -}}
@@ -811,16 +817,20 @@ true
 {{- $eppFlags := .Values.router.epp.flags | default dict -}}
 {{- if and (include "llm-d-router.epp.healthCheckingRequired" .) (hasKey $eppFlags "health-checking") -}}
 {{- $healthChecking := index $eppFlags "health-checking" -}}
+{{- $setBy := "" -}}
+{{- with (.Values.router.coordinator | default dict).eppRole -}}
+{{- $setBy = printf " for the %s EPP (router.epp with router.coordinator.roles.%s.epp merged over it)" . . -}}
+{{- end -}}
 {{- if not (kindIs "bool" $healthChecking) -}}
-{{- fail (printf ".Values.router.epp.flags.health-checking must be a boolean, got %q" (toString $healthChecking)) -}}
+{{- fail (printf ".Values.router.epp.flags.health-checking must be a boolean, got %q%s" (toString $healthChecking) $setBy) -}}
 {{- end -}}
 {{- if not $healthChecking -}}
 {{- if $isPriorityRouting -}}
 {{- fail "priorityRouting requires EPP's gRPC health service (router.epp.flags.health-checking cannot be false when priorityRouting.enabled=true)" -}}
 {{- else if include "llm-d-router.proxy.discoveryServiceName" . -}}
-{{- fail "active-active Envoy discovery requires EPP's gRPC health service (router.epp.flags.health-checking cannot be false)" -}}
+{{- fail (printf "active-active Envoy discovery requires EPP's gRPC health service (router.epp.flags.health-checking cannot be false)%s" $setBy) -}}
 {{- else -}}
-{{- fail "Envoy active health checks require EPP's gRPC health service (router.epp.flags.health-checking cannot be false)" -}}
+{{- fail (printf "Envoy active health checks require EPP's gRPC health service (router.epp.flags.health-checking cannot be false)%s" $setBy) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -1154,19 +1164,109 @@ enabled value is false for encode and true for prefill and decode.
 {{- end -}}
 
 {{/*
-The roles that the EPP schedules behind the coordinator, as a list of {name, plugins, profile}: every
-enabled role. Empty without a coordinator.
+Which EPP takes a call of the coordinator: single (the EPP of the release) or perRole (one EPP for each
+role). Empty without a coordinator.
+*/}}
+{{- define "llm-d-router.coordinator.eppTopology" -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
+{{- .Values.router.coordinator.eppTopology | default "single" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The roles that the EPP of this context schedules, as a list of {name, plugins, profile}: every enabled
+role, or in the context of a per-role EPP (coordinator.eppRole) its one role. Empty without a coordinator.
 */}}
 {{- define "llm-d-router.coordinator.eppRoles" -}}
 {{- $coord := .Values.router.coordinator | default dict -}}
 {{- $roles := list -}}
-{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
+{{- if or $coord.eppRole (eq (include "llm-d-router.coordinator.enabled" .) "true") -}}
 {{- range $name := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
   {{- $role := index $coord.roles $name -}}
   {{- $roles = append $roles (dict "name" $name "plugins" ($role.plugins | default dict) "profile" ($role.profile | default list)) -}}
 {{- end -}}
 {{- end -}}
 {{- toYaml $roles -}}
+{{- end -}}
+
+{{/*
+The per-role EPPs of the perRole topology, as a list of {role, name, cluster, host, epp}: name is the
+release name that the EPP renders under, cluster its Envoy cluster, host its discovery Service and epp its
+router.epp values. The decode EPP is the last and takes the calls without a profile header, so its cluster
+is ext_proc. Empty in the single topology.
+*/}}
+{{- define "llm-d-router.coordinator.roleEPPs" -}}
+{{- $out := list -}}
+{{- if eq (include "llm-d-router.coordinator.eppTopology" .) "perRole" -}}
+{{- range $role := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
+  {{- /* The base is cut so that the name has at most 40 characters, the limit of llm-d-router.name. */ -}}
+  {{- $name := printf "%s-%s" (include "llm-d-router.baseName" $ | trunc (int (sub 39 (len $role))) | trimSuffix "-") $role -}}
+  {{- $context := dict "Release" (dict "Name" $name) "Values" (dict "router" (dict "coordinator" (dict "eppRole" $role))) -}}
+  {{- $host := printf "%s.%s.svc.%s" (include "llm-d-router.proxy.discoveryServiceName" $context) $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local") -}}
+  {{- $cluster := ternary "ext_proc" (printf "ext_proc_%s" $role) (eq $role "decode") -}}
+  {{- $epp := (include "llm-d-router.coordinator.roleRouter" (dict "root" $ "role" $role) | fromYaml).epp -}}
+  {{- $out = append $out (dict "role" $role "name" $name "cluster" $cluster "host" $host "epp" $epp) -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $out -}}
+{{- end -}}
+
+{{/*
+Removes the keys with a null value from a map and from the maps in it. Renders nothing.
+*/}}
+{{- define "llm-d-router.dropNulls" -}}
+{{- $map := . -}}
+{{- range $key, $value := $map -}}
+  {{- if kindIs "invalid" $value -}}
+    {{- $_ := unset $map $key -}}
+  {{- else if kindIs "map" $value -}}
+    {{- include "llm-d-router.dropNulls" $value -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The router values of a per-role EPP (root: the release context, role: the role name): the router values
+of the release with the matchLabels of the role added to modelServers.matchLabels and the epp map of the
+role merged over router.epp, with the proxy and the coordinator disabled, the coordinator keeping eppRole
+and the one role, and fullnameOverride cleared.
+*/}}
+{{- define "llm-d-router.coordinator.roleRouter" -}}
+{{- $role := index .root.Values.router.coordinator.roles .role -}}
+{{- $router := deepCopy .root.Values.router -}}
+{{- $_ := set $router "fullnameOverride" "" -}}
+{{- /* merge drops a false value, so set each key. */ -}}
+{{- $_ = set $router.proxy "enabled" false -}}
+{{- $_ = set $router.proxy "mode" "sidecar" -}}
+{{- $_ = unset $router.proxy "autoscaling" -}}
+{{- $_ = set $router "coordinator" (dict "enabled" false "eppRole" .role "roles" (dict .role $role)) -}}
+{{- $_ = set $router "epp" (mergeOverwrite $router.epp (deepCopy ($role.epp | default dict))) -}}
+{{- $modelServers := $router.modelServers | default dict -}}
+{{- $_ = set $modelServers "matchLabels" (mergeOverwrite ($modelServers.matchLabels | default dict) (deepCopy ($role.matchLabels | default dict))) -}}
+{{- $_ = set $router "modelServers" $modelServers -}}
+{{- /* Helm drops a null value only when the chart has a default for the key. */ -}}
+{{- include "llm-d-router.dropNulls" $router.epp -}}
+{{- include "llm-d-router.dropNulls" $modelServers.matchLabels -}}
+{{- toYaml $router -}}
+{{- end -}}
+
+{{/*
+Renders a template (template) one time for each EPP of the release (root): for each per-role EPP, in a
+context named <release>-<role> with the router values of the role, or else for the release itself.
+*/}}
+{{- define "llm-d-router.forEachEPP" -}}
+{{- $root := .root -}}
+{{- $template := .template -}}
+{{- $roleEPPs := include "llm-d-router.coordinator.roleEPPs" $root | fromYamlArray -}}
+{{- range $epp := $roleEPPs }}
+{{- $router := include "llm-d-router.coordinator.roleRouter" (dict "root" $root "role" $epp.role) | fromYaml }}
+{{- $context := dict "Values" (merge (dict "router" $router) (omit $root.Values "router")) "Release" (merge (dict "Name" $epp.name) $root.Release) "Chart" $root.Chart "Capabilities" $root.Capabilities "Template" $root.Template "Files" $root.Files }}
+---
+{{ include $template $context }}
+{{- end }}
+{{- if not $roleEPPs }}
+{{ include $template $root }}
+{{- end }}
 {{- end -}}
 
 {{/*
@@ -1302,6 +1402,12 @@ Coordinator validations.
     {{- if not (kindIs "map" $role) -}}
       {{- fail (printf ".Values.router.coordinator.roles.%s must be a map" $name) -}}
     {{- end -}}
+    {{- range $key := list "matchLabels" "epp" -}}
+      {{- $value := index $role $key -}}
+      {{- if not (or (kindIs "invalid" $value) (kindIs "map" $value)) -}}
+        {{- fail (printf ".Values.router.coordinator.roles.%s.%s must be a map" $name $key) -}}
+      {{- end -}}
+    {{- end -}}
   {{- end -}}
   {{- $resolvedCfg := include "llm-d-router.coordinator.config" . | fromYaml -}}
   {{- range $step := (index $resolvedCfg "pipeline" | default dict).steps -}}
@@ -1310,19 +1416,63 @@ Coordinator validations.
     {{- end -}}
   {{- end -}}
   {{- $roleNames := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
-  {{- $eppFile := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
-  {{- $builtinEPPConfig := and (has $eppFile (list "default-plugins.yaml" "payload-agnostic.yaml")) (not .Values.router.epp.pluginsConfig) (not (hasKey (.Values.router.epp.pluginsCustomConfig | default dict) $eppFile)) -}}
-  {{- if and $builtinEPPConfig (ne $eppFile "default-plugins.yaml") -}}
-    {{- fail (printf ".Values.router.coordinator.enabled requires the built-in default-plugins.yaml or a custom EPP config: the built-in %s has no profile for each role" $eppFile) -}}
+  {{- $topology := include "llm-d-router.coordinator.eppTopology" . -}}
+  {{- if not (has $topology (list "single" "perRole")) -}}
+    {{- fail (printf ".Values.router.coordinator.eppTopology must be one of [single, perRole], got %q" $topology) -}}
   {{- end -}}
-  {{- if $builtinEPPConfig -}}
+  {{- $perRole := eq $topology "perRole" -}}
+  {{- if and $perRole (not $standalone) -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole is supported only in the llm-d-router-standalone chart: the gateway chart renders one EPP and one InferencePool" -}}
+  {{- end -}}
+  {{- if and $perRole (include "llm-d-router.coordinator.omniStagePath" .) -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support an omni-stage step in config.pipeline.steps: the config of a per-role EPP does not allow the path of the omni-stage calls" -}}
+  {{- end -}}
+  {{- if and $perRole (eq (include "llm-d-router.priorityRouting.enabled" .) "true") -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.proxy.priorityRouting: the proxy reaches each per-role EPP through its discovery Service" -}}
+  {{- end -}}
+  {{- if and $perRole (include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict).enabled -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.gke.preferredBackends: the proxy reaches each per-role EPP through its discovery Service" -}}
+  {{- end -}}
+  {{- if and $perRole (dig "monitoring" "prometheus" "auth" "secretName" "" .Values.router) -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.monitoring.prometheus.auth.secretName: the chart renders one metrics Secret for each EPP" -}}
+  {{- end -}}
+  {{- /* Each EPP that takes the coordinator's calls. */ -}}
+  {{- $epps := list (dict "name" "EPP" "context" .) -}}
+  {{- if $perRole -}}
+    {{- $epps = list -}}
+    {{- range $role := $roleNames -}}
+      {{- $router := include "llm-d-router.coordinator.roleRouter" (dict "root" $ "role" $role) | fromYaml -}}
+      {{- $epps = append $epps (dict "name" (printf "%s EPP" $role) "context" (dict "Values" (dict "router" $router))) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $name, $role := ($coord.roles | default dict) -}}
+    {{- if and $role.epp (not $perRole) -}}
+      {{- fail (printf ".Values.router.coordinator.roles.%s.epp applies only with eppTopology=perRole: the single topology has one EPP, set router.epp" $name) -}}
+    {{- end -}}
+    {{- if and $role.epp (not (has $name $roleNames)) -}}
+      {{- fail (printf ".Values.router.coordinator.roles.%s.epp is set, but the role is not enabled" $name) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $rolesRequired := $perRole -}}
+  {{- range $epps -}}
+    {{- $epp := .context.Values.router.epp -}}
+    {{- $eppFile := $epp.pluginsConfigFile | default "default-plugins.yaml" -}}
+    {{- if and (has $eppFile (list "default-plugins.yaml" "payload-agnostic.yaml")) (not $epp.pluginsConfig) (not (hasKey ($epp.pluginsCustomConfig | default dict) $eppFile)) -}}
+      {{- if ne $eppFile "default-plugins.yaml" -}}
+        {{- fail (printf ".Values.router.coordinator.enabled requires the built-in default-plugins.yaml or a custom EPP config: the built-in %s has no profile for each role" $eppFile) -}}
+      {{- end -}}
+      {{- $rolesRequired = true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- /* The profiles of the built-in EPP config and the per-role EPPs exist only for the enabled roles. */ -}}
+  {{- if $rolesRequired -}}
     {{- if not (has "decode" $roleNames) -}}
       {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls without a profile header" -}}
     {{- end -}}
     {{- range $step := (index (index $cfg "pipeline" | default dict) "steps" | default list) -}}
       {{- $stepType := toString (index $step "type") -}}
       {{- if and (has $stepType (list "encode" "prefill")) (not (has $stepType $roleNames)) -}}
-        {{- fail (printf ".Values.router.coordinator.config.pipeline.steps has the step type %s, but .Values.router.coordinator.roles.%s is not enabled: the EPP has no %s profile for its calls" $stepType $stepType $stepType) -}}
+        {{- fail (printf ".Values.router.coordinator.config.pipeline.steps has the step type %s, but .Values.router.coordinator.roles.%s is not enabled: no EPP schedules the %s calls" $stepType $stepType $stepType) -}}
       {{- end -}}
     {{- end -}}
     {{- if eq (include "llm-d-router.coordinator.renderService.enabled" .) "true" -}}
@@ -1339,15 +1489,17 @@ Coordinator validations.
   {{- end -}}
   {{- $gatewayConfig := index $cfg "gateway" | default dict -}}
   {{- $signs := or (include "llm-d-router.callerAuth.secretName" .) (index $gatewayConfig "auth_secret_env") (index $gatewayConfig "auth_secret_file") -}}
-  {{- $mode := include "llm-d-router.epp.callerFieldsMode" . -}}
-  {{- if and (not $standalone) (ne $mode "auth") -}}
-    {{- fail ".Values.router.coordinator.enabled requires caller authentication in the llm-d-router-gateway chart: clients and the coordinator share the listener of the Gateway, so the EPP must verify which calls come from the coordinator. Set router.callerAuth.secretName (with a custom EPP config, also set requestHandler.trustedCallerAuth in it)" -}}
-  {{- end -}}
-  {{- if not $mode -}}
-    {{- fail ".Values.router.coordinator.enabled: the EPP drops the body fields that the coordinator writes, such as kv_transfer_params. Set router.callerAuth.secretName (with a custom EPP config, also set requestHandler.trustedCallerAuth in it), or set bodyFieldsSanitizationPolicy to trustCaller when only the coordinator can send a call to the EPP" -}}
-  {{- end -}}
-  {{- if and (eq $mode "auth") (not $signs) -}}
-    {{- fail ".Values.router.coordinator.enabled: the EPP verifies a caller signature, but the coordinator does not sign. Set router.callerAuth.secretName, or gateway.auth_secret_env or gateway.auth_secret_file in router.coordinator.config" -}}
+  {{- range $epps -}}
+    {{- $mode := include "llm-d-router.epp.callerFieldsMode" .context -}}
+    {{- if and (not $standalone) (ne $mode "auth") -}}
+      {{- fail ".Values.router.coordinator.enabled requires caller authentication in the llm-d-router-gateway chart: clients and the coordinator share the listener of the Gateway, so the EPP must verify which calls come from the coordinator. Set router.callerAuth.secretName (with a custom EPP config, also set requestHandler.trustedCallerAuth in it)" -}}
+    {{- end -}}
+    {{- if not $mode -}}
+      {{- fail (printf ".Values.router.coordinator.enabled: the %s drops the body fields that the coordinator writes, such as kv_transfer_params. Set router.callerAuth.secretName (with a custom EPP config, also set requestHandler.trustedCallerAuth in it), or set bodyFieldsSanitizationPolicy to trustCaller when only the coordinator can send a call to the EPP" .name) -}}
+    {{- end -}}
+    {{- if and (eq $mode "auth") (not $signs) -}}
+      {{- fail (printf ".Values.router.coordinator.enabled: the %s verifies a caller signature, but the coordinator does not sign. Set router.callerAuth.secretName, or gateway.auth_secret_env or gateway.auth_secret_file in router.coordinator.config" .name) -}}
+    {{- end -}}
   {{- end -}}
   {{- $omniStagePath := include "llm-d-router.coordinator.omniStagePath" . -}}
   {{- if and $omniStagePath (not (has $omniStagePath (include "llm-d-router.clientHTTPPaths" . | fromYamlArray))) -}}
