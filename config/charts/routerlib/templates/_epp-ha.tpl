@@ -9,8 +9,13 @@ before the modes were named.
 
 {{- define "llm-d-router.epp.haMode" -}}
 {{- $epp := (.Values.router | default dict).epp | default dict -}}
-{{- $mode := $epp.haMode | default "none" -}}
+{{- $raw := index $epp "haMode" -}}
 {{- $modes := include "llm-d-router.epp.haModes" . | fromYamlArray -}}
+{{- /* default reads false and 0 as absent, which would resolve them to none unchecked. */ -}}
+{{- if and (not (kindIs "invalid" $raw)) (not (kindIs "string" $raw)) -}}
+  {{- fail (printf "router.epp.haMode must be one of %s; got %q" (join ", " $modes) (toString $raw)) -}}
+{{- end -}}
+{{- $mode := $raw | default "none" -}}
 {{- if not (has $mode $modes) -}}
   {{- fail (printf "router.epp.haMode must be one of %s; got %q" (join ", " $modes) $mode) -}}
 {{- end -}}

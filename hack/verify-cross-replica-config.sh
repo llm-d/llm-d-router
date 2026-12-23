@@ -276,6 +276,11 @@ EOF
       --set router.epp.haMode=priority-routing --set router.proxy.mode=service \
       --set router.proxy.proxyType=agentgateway --set router.inferencePool.create=false
   fi
+  # default reads false and 0 as absent, so the kind of haMode is checked before its value.
+  for ha_mode in true false 3 0 invalid; do
+    assert_rejected 'router.epp.haMode must be one of' --set "router.epp.haMode=${ha_mode}"
+  done
+  render --set-string router.epp.haMode=""
   if [[ ${chart} == llm-d-router-standalone ]]; then
     # A per-role EPP is reached through its own discovery Service, so neither StatefulSet mode
     # applies to one. router.epp.haMode is per-role overridable, so the role context checks it too.
