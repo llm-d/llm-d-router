@@ -209,8 +209,10 @@ with an empty `choices` list from the response. vLLM sends `system_fingerprint` 
 instead of the last content chunk when `include_usage` is set, so the client receives the stream
 without `system_fingerprint`. A stream that sets only `stream_options.continuous_usage_stats` is
 forwarded unchanged. Running vLLM with `--enable-force-include-usage` also covers every stream, but
-clients then receive `usage` in every chat completions and completions stream, including that final
-chunk. Messages and Responses streams carry `usage` without either setting.
+it forces continuous usage stats as well, so clients receive a cumulative `usage` block on every
+content chunk in chat completions and completions streams, as well as on the final chunk with an
+empty `choices` list. `requestHandler.requestStreamUsage: true` leaves content chunks unchanged.
+Messages and Responses streams carry `usage` without either setting.
 
 Per-surface p95 latency uses the histogram buckets:
 
