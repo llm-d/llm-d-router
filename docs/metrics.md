@@ -953,8 +953,9 @@ included. Requests that fail earlier, such as a body that cannot be parsed, are 
 `inference_pool` is the pool name resolved for the EPP: `--pool-name` when set, the EPP's
 Deployment or StatefulSet name derived from `POD_NAME` when running in Kubernetes mode without
 `--pool-name` (with `--endpoint-selector` or a Kubernetes-backed discovery plugin), or `epp` in
-file-discovery mode. Inference pool metrics (`name` label), fairness ID resolution metrics, and
-Flow Control metrics all use this same resolved pool name.
+file-discovery mode when `--pool-name` is unset. Inference pool metrics (`name` label), fairness
+ID resolution metrics, and Flow Control metrics use this same resolved pool name, except
+`llm_d_epp_flow_control_peer_queued_requests`, which uses `<namespace>/<name>`.
 
 The current header name is read first. An empty value is skipped, so an empty current name falls back
 to the deprecated name, and a request with no non-empty value under either name falls back to agent
@@ -1225,8 +1226,11 @@ The `prefix-cache-aware-admitter` plugin registers these metrics when it is conf
 
 ### Flow control
 
-Flow Control is disabled by default. Unless noted otherwise below, these metrics are exposed only
-when the `flowControl` feature gate is enabled with `featureGates: ["flowControl"]`.
+Flow Control is disabled by default. Queue, dispatch, pool-capacity, capacity-utilization, and
+revocation metrics are exposed only when the `flowControl` feature gate is enabled with
+`featureGates: ["flowControl"]`. Saturation-detector and detector-filter metrics are also
+recorded with `flowControl` disabled when the configured detector runs on the default admission
+path, in `prefix-cache-aware-admitter`, or as a scheduling filter.
 
 These metrics are owned by the EPP Flow Control layer.
 
@@ -1242,7 +1246,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_stale_endpoints` | Gauge | `detector`, `stage` | Candidate endpoints with missing or stale metrics. |
 | `llm_d_epp_utilization_detector_filter_fail_open_total` | Counter | `detector` | Utilization detector `Filter` calls that returned their input unchanged because no endpoint passed. |
 | `llm_d_epp_flow_control_detector_saturation` | Gauge | `detector`, `stage` | Saturation reported by each child of a `max-saturation-detector`, from its most recent evaluation. `stage` is `prefill`, `decode`, or empty when the pool has no endpoints. |
-| `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Recorded when `flowControl` is enabled and also when `flowControl` is disabled during `LegacyAdmissionController` sheddable-request saturation checks. With `dynamicBudget`, the `requests` unit sums each endpoint's per-replica share. |
+| `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Recorded whenever a `concurrency-detector` evaluates saturation (with `flowControl` enabled, or with `flowControl` disabled during `LegacyAdmissionController` sheddable-request checks or `prefix-cache-aware-admitter` checks). With `dynamicBudget`, the `requests` unit sums each endpoint's per-replica share. |
 | `llm_d_epp_flow_control_pool_capacity_requests` | Gauge | `inference_pool`, `capacity_source` | Live intake request capacity of the pool, summed across endpoints and grouped by the source of each limit. See `llm_d_epp_flow_control_pool_capacity_tokens` for the bucket semantics. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
 | `llm_d_epp_flow_control_pool_capacity_tokens` | Gauge | `inference_pool`, `capacity_source` | Live intake token capacity of the pool, summed across endpoints and grouped by `capacity_source`. `override` is a matched `endpointOverrides` entry, `engine` is the serving engine's own limit (`--max-num-seqs`, request unit only, so always zero here), `config` is the detector's explicitly configured pool-level value, and `default` is the detector's built-in default. A nonzero `config` or `default` series means some endpoints resolved without engine data. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
 | `llm_d_epp_flow_control_effective_request_budget` | Gauge | `detector` | Per-endpoint request capacity a `concurrency-detector` with `dynamicBudget` enforces on this replica: `ceil(maxConcurrency / budget_replicas * budgetOversubscription)` for the pool-level `maxConcurrency`. Reported only with `dynamicBudget`. |
@@ -1322,9 +1326,10 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Description:** Pool saturation signal gating dispatch. The `stage` label partitions by
     pipeline role: `prefill` and `decode` are per-stage signals, `effective` is
     `max(prefill, decode)` and is the value used for gating. In monolithic deployments (no role
-    labels) all endpoints land in the decode stage. When a pool has endpoints in another stage and
-    a stage declared via `RequiredStagesDetector` has zero endpoints, that stage's series is
-    deleted and `effective` is floored at 1.0 (`max(1.0, presentStage)`). 1.0 is the gating set
+    labels) all endpoints land in the decode stage. When the pool is non-empty and a stage declared via `RequiredStagesDetector` (such as
+    `max-saturation-detector`'s `requiredStages`) has zero endpoints, that stage's series is
+    deleted and `effective` is floored at 1.0 (`max(1.0, presentStage)` when another stage has
+    endpoints, or 1.0 otherwise). 1.0 is the gating set
     point; values above 1.0 indicate the magnitude of oversubscription past it (deliberately not
     clamped). An empty pool reads as 1.0, and with the default utilization detector, endpoints with
     missing or stale metrics score as fully saturated (fail-closed).
@@ -1627,8 +1632,8 @@ KV-event series and the memory backend's own series
 `llm_d_epp_kv_cache_index_truncated_entries_total`,
 `llm_d_epp_kv_cache_index_clear_duration_seconds`, `llm_d_epp_kv_cache_index_resident_keys`, and
 `llm_d_epp_kv_cache_index_resident_bytes`) report whether or not
-`indexerConfig.kvBlockIndexConfig.enableMetrics` is set. Because `metrics.Register()` registers
-all collectors in `Collectors()`, the six unlabeled `enableMetrics`-gated index collectors
+`indexerConfig.kvBlockIndexConfig.enableMetrics` is set. As a result, the six unlabeled
+`enableMetrics`-gated index collectors
 (`llm_d_epp_kv_cache_index_admissions_total`, `llm_d_epp_kv_cache_index_evictions_total`,
 `llm_d_epp_kv_cache_index_lookup_requests_total`, `llm_d_epp_kv_cache_index_lookup_hits_total`,
 `llm_d_epp_kv_cache_index_max_pod_hit_count_total`, and
