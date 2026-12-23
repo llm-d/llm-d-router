@@ -238,18 +238,18 @@ func TestStampFailedStageRank(t *testing.T) {
 		prefill, decode         int    // response statuses; 0 refuses the connection
 		want                    string
 	}{
-		{"single DP keeps the picked ranks", 1, false, false, "1", "1", down, ok, routing.StagePrefill},
-		{"WRITE prefill failure", 2, false, false, "1", "1", down, ok, routing.StageUnattributed},
-		{"WRITE decode failure", 2, false, false, "1", "1", ok, down, routing.StageUnattributed},
-		{"WRITE success", 2, false, false, "1", "1", ok, ok, routing.StageUnattributed},
-		{"WRITE parallel prefill failure", 2, false, true, "1", "1", down, ok, routing.StageUnattributed},
-		{"WRITE parallel decode failure", 2, false, true, "1", "1", ok, down, routing.StageUnattributed},
-		{"READ prefill failure", 2, true, false, "1", "1", down, ok, routing.StageUnattributed},
-		{"READ keeps the picked decode rank", 2, true, false, "1", "1", ok, down, routing.StageNone},
-		{"WRITE prefill failure, decode rank only", 2, false, false, routing.NoDataParallelRank, "1", down, ok, routing.StageUnattributed},
-		{"WRITE decode failure, prefill rank only", 2, false, false, "1", "", ok, down, routing.StageNone},
-		{"no rank endpoint, client sets a rank", 2, false, false, "", "1", down, ok, routing.StagePrefill},
-		{"unreachable decoder", 1, false, false, "", "", ok, 0, routing.StageNonePrefilled},
+		{"single_dp_keeps_the_picked_ranks", 1, false, false, "1", "1", down, ok, routing.StagePrefill},
+		{"write_prefill_failure", 2, false, false, "1", "1", down, ok, routing.StageUnattributed},
+		{"write_decode_failure", 2, false, false, "1", "1", ok, down, routing.StageUnattributed},
+		{"write_success", 2, false, false, "1", "1", ok, ok, routing.StageUnattributed},
+		{"write_parallel_prefill_failure", 2, false, true, "1", "1", down, ok, routing.StageUnattributed},
+		{"write_parallel_decode_failure", 2, false, true, "1", "1", ok, down, routing.StageUnattributed},
+		{"read_prefill_failure", 2, true, false, "1", "1", down, ok, routing.StageUnattributed},
+		{"read_keeps_the_picked_decode_rank", 2, true, false, "1", "1", ok, down, routing.StageNone},
+		{"write_prefill_failure_decode_rank_only", 2, false, false, routing.NoDataParallelRank, "1", down, ok, routing.StageUnattributed},
+		{"write_decode_failure_prefill_rank_only", 2, false, false, "1", "", ok, down, routing.StageNone},
+		{"no_rank_endpoint_client_sets_a_rank", 2, false, false, "", "1", down, ok, routing.StagePrefill},
+		{"unreachable_decoder", 1, false, false, "", "", ok, 0, routing.StageNonePrefilled},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
