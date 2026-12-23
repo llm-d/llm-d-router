@@ -152,6 +152,12 @@ the snapshot on connect. The pod keeps its indexed state through the reconnect.
 If that load fails and its reply does not show a restart, the state stays, with
 live events added to it, until a later load replaces it.
 
+Every SGLang reply names the engine's topic. When the topic does not start with
+`topicFilter`, which drops all of that engine's live events, the subscriber logs
+an error with both values and does not load the snapshot. It keeps asking for
+the sequence number, and loads a snapshot once the engine restarts with a
+matching topic.
+
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait
 for a slot, and a snapshot's timeout starts once it holds one.

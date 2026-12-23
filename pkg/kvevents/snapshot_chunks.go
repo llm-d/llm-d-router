@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/go-zeromq/zmq4"
@@ -141,6 +142,9 @@ func (z *zmqSubscriber) requestChunkedSnapshot(
 		if err != nil {
 			return 0, nil, nil, err
 		}
+		if err := z.checkTopic(chunk.Topic); err != nil {
+			return 0, chunk.PublisherID, nil, err
+		}
 		if chunk.Status == SnapshotBusy {
 			return 0, nil, nil, errSnapshotBusy
 		}
@@ -165,6 +169,16 @@ func (z *zmqSubscriber) requestChunkedSnapshot(
 			return first.Cut, first.PublisherID, batches, nil
 		}
 	}
+}
+
+// checkTopic rejects a publisher whose live frames the topic filter drops. No
+// event would follow its snapshot, and its cursor would stay ahead of the
+// stream.
+func (z *zmqSubscriber) checkTopic(topic string) error {
+	if !strings.HasPrefix(topic, z.topicFilter) {
+		return fmt.Errorf("publisher topic %q does not start with topicFilter %q", topic, z.topicFilter)
+	}
+	return nil
 }
 
 const cursorTimeout = 2 * time.Second

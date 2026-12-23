@@ -585,6 +585,10 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 	}
 	logger := log.FromContext(ctx).WithName("zmq-cursor").WithValues("podIdentifier", z.podIdentifier)
 	state, err := z.fetchCursor(ctx, decoder)
+	restarted := err == nil && z.publisherID != nil && !bytes.Equal(state.PublisherID, z.publisherID)
+	if err == nil && !restarted {
+		err = z.checkTopic(state.Topic)
+	}
 	if err != nil {
 		metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "cursor").Inc()
 		if !z.cursorFailing {
@@ -595,7 +599,7 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 	}
 	z.cursorFailing = false
 	topic := state.Topic
-	if z.publisherID != nil && !bytes.Equal(state.PublisherID, z.publisherID) {
+	if restarted {
 		logger.Info("Cursor shows a restarted publisher, rebuilding index",
 			"lastSeq", z.lastSeq, "cursor", state.Cut, "endpoint", z.endpoint)
 		z.resetForSource(topic)
