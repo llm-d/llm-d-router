@@ -495,12 +495,12 @@ lifecycle:
 {{- end -}}
 
 {{/*
-A map of labels as a label selector string, k1=v1,k2=v2, in the order of the keys.
+A map of labels as a label selector string, k1=v1,k2=v2, sorted by key.
 */}}
 {{- define "llm-d-router.labelSelector" -}}
 {{- $parts := list -}}
 {{- range $key, $value := . -}}
-  {{- $parts = append $parts (printf "%s=%s" $key $value) -}}
+  {{- $parts = append $parts (printf "%s=%v" $key $value) -}}
 {{- end -}}
 {{- join "," $parts -}}
 {{- end -}}
@@ -1221,7 +1221,8 @@ role). Empty without a coordinator.
 {{- end -}}
 
 {{/*
-The values path that turns the role profiles of the EPP on. Empty when the profiles are off.
+The values path that turns the role profiles of the EPP on, for failure messages. A per-role EPP
+(coordinator.eppRole) reports the path of its release. Empty when the profiles are off.
 */}}
 {{- define "llm-d-router.coordinator.rolesOwner" -}}
 {{- if or (.Values.router.coordinator | default dict).eppRole (eq (include "llm-d-router.coordinator.enabled" .) "true") -}}
@@ -1398,7 +1399,7 @@ defaulting to the render Service when it is enabled.
 Checks of the values of router.coordinator.roles: the role names and the kind of each role value.
 */}}
 {{- define "llm-d-router.validations.roleValues" -}}
-{{- range $name, $role := (.Values.router.coordinator.roles | default dict) -}}
+{{- range $name, $role := ((.Values.router.coordinator | default dict).roles | default dict) -}}
   {{- if not (has $name (list "encode" "prefill" "decode")) -}}
     {{- fail (printf ".Values.router.coordinator.roles.%s is not a role: the roles are encode, prefill and decode" $name) -}}
   {{- end -}}
@@ -1415,10 +1416,12 @@ Checks of the values of router.coordinator.roles: the role names and the kind of
 {{- end -}}
 
 {{/*
-Checks of the roles that the pipeline steps need. They apply when an EPP has a built-in config, or
-when required is true. Parameters: root, epps (a list of maps with the key context, one for each EPP
-that takes the pipeline calls), required, steps (the pipeline steps) and stepsPath (the values path
-of the steps).
+Checks of the roles that the EPPs behind the pipeline need: decode, the role of each encode or prefill
+step and the role that the render Service selects must be enabled. They apply when an EPP uses the
+built-in default-plugins.yaml, or when required (each role has its own EPP) is true. An EPP on the
+built-in payload-agnostic.yaml fails.
+Parameters: root, epps (a list of maps with the key context, one for each EPP that takes the pipeline
+calls), required, steps (the pipeline steps) and stepsPath (the values path of the steps).
 */}}
 {{- define "llm-d-router.validations.requiredRoles" -}}
 {{- $root := .root -}}

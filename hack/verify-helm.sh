@@ -971,14 +971,16 @@ expect_reject llm-d-router-standalone 'set minAvailable or maxUnavailable when t
   --set router.coordinator.podDisruptionBudget.enabled=true
 expect_reject llm-d-router-standalone 'router.coordinator.podLabels must not set chart-owned label' "${coordinator_args[@]}" \
   --set router.coordinator.podLabels.llm-d-router-coordinator=other
-expect_reject llm-d-router-standalone 'router.coordinator.roles.encode is not enabled' "${coordinator_args[@]}" \
+expect_reject llm-d-router-standalone '.Values.router.coordinator.config.pipeline.steps has the step type encode, but .Values.router.coordinator.roles.encode is not enabled' "${coordinator_args[@]}" \
   --set 'router.coordinator.config.pipeline.steps[0].type=encode' \
   --set 'router.coordinator.config.pipeline.steps[1].type=prefill' \
   --set 'router.coordinator.config.pipeline.steps[2].type=decode'
 expect_reject llm-d-router-standalone 'router.coordinator.roles.prefill is not enabled' "${coordinator_args[@]}" \
   --set router.coordinator.roles.prefill.enabled=false
-expect_reject llm-d-router-standalone 'the built-in payload-agnostic.yaml has no profile for each role' "${coordinator_args[@]}" \
+expect_reject llm-d-router-standalone '.Values.router.coordinator.enabled requires the built-in default-plugins.yaml or a custom EPP config: the built-in payload-agnostic.yaml has no profile for each role' "${coordinator_args[@]}" \
   --set router.epp.pluginsConfigFile=payload-agnostic.yaml
+expect_reject llm-d-router-standalone '.Values.router.coordinator.enabled uses the header-profile-handler plugin' "${coordinator_args[@]}" \
+  --set router.epp.flags.allow-experimental-plugins=false
 expect_reject llm-d-router-standalone 'router.proxy.extraRoutes must not route to original_destination_cluster' "${coordinator_args[@]}" \
   --set 'router.proxy.extraRoutes[0].match.prefix=/extra' \
   --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster'
@@ -1132,6 +1134,23 @@ expect_reject llm-d-router-standalone 'router.coordinator.roles.decode must be e
   "${custom_epp_config[@]}" --set router.coordinator.roles.decode.enabled=false
 expect_reject llm-d-router-standalone 'router.coordinator.roles.prefill is not enabled' "${coordinator_args[@]}" "${per_role_flags[@]}" \
   "${custom_epp_config[@]}" --set router.coordinator.roles.prefill.enabled=false
+# Prints the seconds of the default preStop sleep of the Coordinator container, or "null". Parameters: helm arguments.
+coordinator_pre_stop() {
+  render_coordinator "$@" | "${YQ}" -N 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "coordinator") | .lifecycle.preStop.sleep.seconds'
+}
+# Each line is the expected preStop sleep and the helm arguments of the render.
+while read -r want_pre_stop pre_stop_args; do
+  # shellcheck disable=SC2086
+  got_pre_stop="$(coordinator_pre_stop ${pre_stop_args})" || exit 1
+  if [ "${got_pre_stop}" != "${want_pre_stop}" ]; then
+    echo "Coordinator preStop sleep for '${pre_stop_args}': got '${got_pre_stop}', want '${want_pre_stop}'"
+    exit 1
+  fi
+done <<'EOF_COORDINATOR_PRE_STOP'
+15 --kube-version 1.30.0
+null --kube-version 1.29.0
+null --kube-version 1.30.0 --set-json router.coordinator.lifecycle={}
+EOF_COORDINATOR_PRE_STOP
 # A null topology keeps the default.
 output=$(render_coordinator --set router.coordinator.eppTopology=null) || exit 1
 if [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation-coordinator coordinator-validation-epp coordinator-validation-proxy " ]; then
@@ -3219,7 +3238,8 @@ render_linked disaggregated-render "${linked_disaggregated_args[@]}" --set route
 expect_linked "disaggregated pipeline with render" "$(linked_router_config '.pipeline.steps | map(.type + ":" + ((.params.forward_prompt_token_ids // false) | tostring)) | join(",")')" "render:false,prefill:true,decode:true"
 
 render_linked request-handler "${linked_args[@]}" --set 'router.clientHTTPAdditionalPaths[0]=/v1/custom' --set 'router.epp.grpcAllowedMethods[0]=/vllm.Control/GetModelInfo' --set router.epp.bodyFieldsSanitizationPolicy=reject \
-  --set 'router.linked.volumes[0].name=certs' --set 'router.linked.volumes[0].secret.secretName=router-certs' --set 'router.linked.volumeMounts[0].name=certs' --set 'router.linked.volumeMounts[0].mountPath=/certs'
+  --set 'router.linked.volumes[0].name=certs' --set 'router.linked.volumes[0].secret.secretName=router-certs' --set 'router.linked.volumeMounts[0].name=certs' --set 'router.linked.volumeMounts[0].mountPath=/certs' --set router.modelServers.matchLabels.tier=1
+expect_linked "endpoint selector with a number label" "$(linked_router_config '.epp.endpoint_selector')" "app=llm-instance-gateway,tier=1"
 expect_linked "front end settings of the requestHandler" "$(linked_router_config '.server | (.http_allowed_paths | join(",")) + " " + (.grpc_allowed_methods | join(",")) + " " + .body_fields_sanitization_policy')" "/v1/custom /vllm.Control/GetModelInfo reject"
 expect_linked "volumes" "$("${YQ}" -N 'select(.kind == "Deployment") | .spec.template.spec | (.volumes | map(.name) | join(",")) + " " + (.containers[0].volumeMounts | map(.name + ":" + .mountPath) | join(","))' "${linked_output}")" "config,plugins-config-volume,certs config:/etc/router,plugins-config-volume:/config,certs:/certs"
 
@@ -3319,6 +3339,7 @@ expect_reject "${linked_chart}" ".Values.router.linked.mode=disaggregated uses t
 expect_reject "${linked_chart}" ".Values.router.coordinator.roles.prefill.epp is not supported in the llm-d-router-linked chart" "${linked_disaggregated_args[@]}" --set router.coordinator.roles.prefill.epp.replicas=2
 expect_reject "${linked_chart}" ".Values.router.epp.flags.v is not supported in the llm-d-router-linked chart" "${linked_args[@]}" --set router.epp.flags.v=4
 expect_reject "${linked_chart}" ".Values.router.coordinator.roles.decode must be enabled" "${linked_disaggregated_args[@]}" --set router.coordinator.roles.decode.enabled=false
+expect_reject "${linked_chart}" ".Values.router.coordinator.roles.decode must be enabled" "${linked_disaggregated_args[@]}" --set router.coordinator=null
 expect_reject "${linked_chart}" ".Values.router.linked.mode=disaggregated has the step type prefill, but .Values.router.coordinator.roles.prefill is not enabled" "${linked_disaggregated_args[@]}" --set router.coordinator.roles.prefill.enabled=false
 expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps has the step type encode, which requires .Values.router.linked.mode=disaggregated" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set 'router.linked.config.pipeline.steps[0].type=encode' --set 'router.linked.config.pipeline.steps[1].type=decode'
 expect_reject "${linked_chart}" ".Values.router.linked.podLabels must not set chart-owned label \"llm-d-router-linked\"" "${linked_args[@]}" --set router.linked.podLabels.llm-d-router-linked=x
