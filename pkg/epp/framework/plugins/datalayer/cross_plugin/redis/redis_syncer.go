@@ -35,6 +35,7 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -63,13 +64,15 @@ var _ fwkdl.ReplicaCounter = (*RedisSyncer)(nil)
 var _ fwkplugin.Drainer = (*RedisSyncer)(nil)
 
 type redisConfig struct {
-	Address         string `json:"address"`
-	Password        string `json:"password"`
-	PasswordEnv     string `json:"passwordEnv"`
-	PasswordFile    string `json:"passwordFile"`
-	DB              int    `json:"db"`
-	StateTTL        string `json:"stateTTL"`
-	CoordinationTTL string `json:"coordinationTTL"`
+	Address           string `json:"address"`
+	Password          string `json:"password"`
+	PasswordEnv       string `json:"passwordEnv"`
+	PasswordFile      string `json:"passwordFile"`
+	DB                int    `json:"db"`
+	StateTTL          string `json:"stateTTL"`
+	CoordinationTTL   string `json:"coordinationTTL"`
+	WindowReplication string `json:"windowReplication"`
+	MaxBytesPerSecond int64  `json:"maxBytesPerSecond"`
 }
 
 // RedisSyncer is a CrossReplicaSyncer backed by Redis for cross-replica
@@ -87,12 +90,27 @@ type RedisSyncer struct {
 	coordinationTTL time.Duration
 	cache           sync.Map
 	replicas        replicaCounts
+	// incremental publishes SequencedValues as streams instead of whole values.
+	incremental bool
+	// cursors maps a hash key to the streamCursor of this replica's stream.
+	cursors       sync.Map
+	epochs        atomic.Uint64
+	batchOffset   atomic.Uint64
+	publishBudget *byteBudget
+	readBudget    *byteBudget
+	now           func() time.Time
 }
 
 type aggregateCacheEntry struct {
 	value   any // nil when peers == 0
 	peers   int
 	version uint64
+	// streams holds the windows rebuilt from peers that publish streams.
+	streams map[string]*streamPeer
+	// legacyVersion hashes the raw whole-value peer fields in the hash so
+	// unchanged full-mode peers skip decoding and updates are detected.
+	legacyVersion uint64
+	legacyValues  []any
 }
 
 func parseTTL(name, raw string, defaultValue time.Duration) (time.Duration, error) {
@@ -157,6 +175,25 @@ func RedisSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Hand
 	if err != nil {
 		return nil, err
 	}
+	var incremental bool
+	switch cfg.WindowReplication {
+	case "", windowReplicationFull:
+	case windowReplicationIncremental:
+		incremental = true
+	default:
+		return nil, fmt.Errorf("redis-syncer: windowReplication %q must be one of %s|%s", cfg.WindowReplication, windowReplicationFull, windowReplicationIncremental)
+	}
+	if cfg.MaxBytesPerSecond < 0 {
+		return nil, fmt.Errorf("redis-syncer: maxBytesPerSecond must be positive, got %d", cfg.MaxBytesPerSecond)
+	}
+	if cfg.MaxBytesPerSecond == 0 {
+		cfg.MaxBytesPerSecond = defaultMaxBytesPerSecond
+	}
+	if handle != nil && handle.Metrics() != nil {
+		if err := registerMetrics(handle.Metrics()); err != nil {
+			return nil, err
+		}
+	}
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "unknown"
@@ -179,7 +216,18 @@ func RedisSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Hand
 		client:          client,
 		stateTTL:        stateTTL,
 		coordinationTTL: coordinationTTL,
+		incremental:     incremental,
+		publishBudget:   newByteBudget(cfg.MaxBytesPerSecond),
+		readBudget:      newByteBudget(cfg.MaxBytesPerSecond),
+		now:             time.Now,
 	}, nil
+}
+
+func (s *RedisSyncer) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 func (s *RedisSyncer) TypedName() fwkplugin.TypedName {
@@ -213,7 +261,7 @@ func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID st
 	s.drainCommands(ctx, pipe, hashKey, ttl)
 	result := pipe.HGetAll(ctx, hashKey)
 	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("redis-syncer: set and get aggregate; Redis 7.4 or newer with HPEXPIRE is required: %w", err)
+		return fmt.Errorf("redis-syncer: set and get aggregate; Redis 7.4+ or Valkey 9.0+ with HPEXPIRE is required: %w", err)
 	}
 
 	raw, err := result.Result()
@@ -305,7 +353,12 @@ func (s *RedisSyncer) drainCommands(ctx context.Context, pipe goredis.Pipeliner,
 func (s *RedisSyncer) StartDrain() { s.draining.Store(true) }
 
 func (s *RedisSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) error {
-	return s.set(ctx, spec.StateKey, endpointID, spec.Read(endpointID), spec.Aggregate, s.ttl(spec))
+	value := spec.Read(endpointID)
+	if _, ok := value.(fwkdl.SequencedValue); ok {
+		read := func(string) any { return value }
+		return s.publishChunk(ctx, spec.StateKey, spec.Aggregate, []string{endpointID}, read, s.ttl(spec))[endpointID]
+	}
+	return s.set(ctx, spec.StateKey, endpointID, value, spec.Aggregate, s.ttl(spec))
 }
 
 // ttl is the field and key expiry for spec. A spec can lengthen the syncer's
@@ -328,13 +381,26 @@ func extendKeyExpiry(ctx context.Context, pipe goredis.Pipeliner, hashKey string
 }
 
 func (s *RedisSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointIDs []string, timeout time.Duration) map[string]error {
+	defer observeSetBatch(spec.StateKey, time.Now())
 	failures := make(map[string]error)
+	if len(endpointIDs) == 0 {
+		return failures
+	}
+	ordered := endpointIDs
+	if len(endpointIDs) > 1 {
+		offset := clamp.Int((s.batchOffset.Add(1) - 1) % clamp.Uint64(len(endpointIDs)))
+		if offset > 0 {
+			ordered = make([]string, len(endpointIDs))
+			n := copy(ordered, endpointIDs[offset:])
+			copy(ordered[n:], endpointIDs[:offset])
+		}
+	}
 	slots := make(chan struct{}, batchConcurrency)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	remaining := endpointIDs
+	remaining := ordered
 dispatch:
-	for start := 0; start < len(endpointIDs); start += batchSize {
+	for start := 0; start < len(ordered); start += batchSize {
 		if ctx.Err() != nil {
 			break
 		}
@@ -343,9 +409,9 @@ dispatch:
 		case <-ctx.Done():
 			break dispatch
 		}
-		end := min(start+batchSize, len(endpointIDs))
-		chunk := endpointIDs[start:end]
-		remaining = endpointIDs[end:]
+		end := min(start+batchSize, len(ordered))
+		chunk := ordered[start:end]
+		remaining = ordered[end:]
 		wg.Go(func() {
 			defer func() { <-slots }()
 			chunkCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -366,6 +432,22 @@ dispatch:
 }
 
 func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplicaSpec, chunk []string) map[string]error {
+	read := func(endpointID string) any { return spec.Read(endpointID) }
+	return s.publishChunk(ctx, spec.StateKey, spec.Aggregate, chunk, read, s.ttl(spec))
+}
+
+type publication struct {
+	endpointID string
+	hashKey    string
+	value      any
+	ttl        time.Duration
+	commands   []goredis.Cmder
+	result     *goredis.MapStringStringCmd
+	// stream is set when value is published as a stream.
+	stream *streamPublication
+}
+
+func (s *RedisSyncer) publishChunk(ctx context.Context, key fwkdl.StateKey, aggregate func([]any) any, chunk []string, read func(string) any, ttl time.Duration) map[string]error {
 	failures := make(map[string]error)
 	if err := ctx.Err(); err != nil {
 		for _, endpointID := range chunk {
@@ -374,62 +456,79 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 		return failures
 	}
 	logger := ctrl.LoggerFrom(ctx)
-	ttl := s.ttl(spec)
 
 	pipe := s.client.TxPipeline()
-	type publication struct {
-		endpointID string
-		value      any
-		commands   []goredis.Cmder
-		result     *goredis.MapStringStringCmd
-	}
-	publications := make([]publication, 0, len(chunk))
+	publications := make([]*publication, 0, len(chunk))
 	for _, endpointID := range chunk {
-		value := spec.Read(endpointID)
-		data, err := crossreplica.EncodeValue(value)
-		if err != nil {
-			failures[endpointID] = fmt.Errorf("redis-syncer: encode: %w", err)
-			continue
+		value := read(endpointID)
+		pub := &publication{endpointID: endpointID, hashKey: s.hashKey(key, endpointID), value: value, ttl: ttl}
+		if sequenced, ok := value.(fwkdl.SequencedValue); ok && s.incremental {
+			pub.stream, pub.commands = s.queueStream(ctx, pipe, key, pub.hashKey, sequenced, ttl)
+		} else {
+			data, err := crossreplica.EncodeValue(value)
+			if err != nil {
+				failures[endpointID] = fmt.Errorf("redis-syncer: encode: %w", err)
+				continue
+			}
+			pub.commands = []goredis.Cmder{
+				pipe.HSet(ctx, pub.hashKey, s.replicaID, data),
+				pipe.HPExpire(ctx, pub.hashKey, ttl, s.replicaID),
+			}
+			pub.commands = append(pub.commands, extendKeyExpiry(ctx, pipe, pub.hashKey, ttl)...)
 		}
-		hashKey := s.hashKey(spec.StateKey, endpointID)
-		hset := pipe.HSet(ctx, hashKey, s.replicaID, data)
-		hpexpire := pipe.HPExpire(ctx, hashKey, ttl, s.replicaID)
-		commands := append([]goredis.Cmder{hset, hpexpire}, extendKeyExpiry(ctx, pipe, hashKey, ttl)...)
-		commands = append(commands, s.drainCommands(ctx, pipe, hashKey, ttl)...)
-		result := pipe.HGetAll(ctx, hashKey)
-		publications = append(publications, publication{
-			endpointID: endpointID, value: value,
-			commands: append(commands, result), result: result,
-		})
+		pub.commands = append(pub.commands, s.drainCommands(ctx, pipe, pub.hashKey, ttl)...)
+		pub.result = pipe.HGetAll(ctx, pub.hashKey)
+		pub.commands = append(pub.commands, pub.result)
+		publications = append(publications, pub)
 	}
 	if len(publications) == 0 {
 		return failures
 	}
 	commands, execErr := pipe.Exec(ctx)
 	if execFailedWholeChunk(execErr, commands) {
-		for _, publication := range publications {
-			failures[publication.endpointID] = fmt.Errorf("redis-syncer: set and get aggregate; Redis 7.4 or newer with HPEXPIRE is required: %w", execErr)
+		for _, pub := range publications {
+			if pub.stream != nil {
+				s.unknownStreamOutcome(pub)
+			}
+			failures[pub.endpointID] = fmt.Errorf("redis-syncer: set and get aggregate; Redis 7.4+ or Valkey 9.0+ with HPEXPIRE is required: %w", execErr)
 		}
 		return failures
 	}
-	for _, publication := range publications {
+	var reads []*publication
+	var missingMarkers []*publication
+	for _, pub := range publications {
 		var err error
-		for _, cmd := range publication.commands {
+		for _, cmd := range pub.commands {
 			if cmd.Err() != nil {
 				err = cmd.Err()
 				break
 			}
 		}
+		if pub.stream != nil {
+			s.finishStream(ctx, key, pub, err)
+		}
 		if err != nil {
-			failures[publication.endpointID] = fmt.Errorf("redis-syncer: set and get aggregate; Redis 7.4 or newer with HPEXPIRE is required: %w", err)
+			failures[pub.endpointID] = fmt.Errorf("redis-syncer: set and get aggregate; Redis 7.4+ or Valkey 9.0+ with HPEXPIRE is required: %w", err)
 			continue
 		}
-		hashKey := s.hashKey(spec.StateKey, publication.endpointID)
-		s.observeReplicas(hashKey, publication.result.Val())
-		peerCount := s.cachePeerAggregate(ctx, hashKey, publication.value, publication.result.Val(), spec.Aggregate)
-		if v := logger.V(logutil.DEBUG); v.Enabled() {
-			v.Info("redis-syncer: Set", "key", string(spec.StateKey), "endpoint", publication.endpointID, "replica", s.replicaID, "numReplicas", peerCount+1)
+		s.observeReplicas(pub.hashKey, pub.result.Val())
+		if pub.stream != nil && s.needsMarkerRestore(pub) {
+			missingMarkers = append(missingMarkers, pub)
 		}
+		if s.readsStreams(pub) {
+			reads = append(reads, pub)
+			continue
+		}
+		peerCount := s.cachePeerAggregate(ctx, pub.hashKey, pub.value, pub.result.Val(), aggregate)
+		if v := logger.V(logutil.DEBUG); v.Enabled() {
+			v.Info("redis-syncer: Set", "key", string(key), "endpoint", pub.endpointID, "replica", s.replicaID, "numReplicas", peerCount+1)
+		}
+	}
+	if len(missingMarkers) > 0 {
+		s.ensureMarkers(ctx, missingMarkers)
+	}
+	if len(reads) > 0 {
+		s.readStreams(ctx, key, aggregate, reads)
 	}
 	return failures
 }
@@ -487,10 +586,24 @@ func (s *RedisSyncer) Get(ctx context.Context, spec fwkdl.CrossReplicaSpec, endp
 func (s *RedisSyncer) delete(ctx context.Context, key fwkdl.StateKey, endpointID string) error {
 	hashKey := s.hashKey(key, endpointID)
 	s.cache.Delete(hashKey)
-	if s.draining.Load() {
-		return s.client.HDel(ctx, hashKey, s.replicaID, drainingPrefix+s.replicaID).Err()
+	if !s.incremental {
+		if s.draining.Load() {
+			return s.client.HDel(ctx, hashKey, s.replicaID, drainingPrefix+s.replicaID).Err()
+		}
+		return s.client.HDel(ctx, hashKey, s.replicaID).Err()
 	}
-	return s.client.HDel(ctx, hashKey, s.replicaID).Err()
+	s.cursors.Delete(hashKey)
+	pipe := s.client.Pipeline()
+	fields := []string{s.replicaID, markerField(s.replicaID)}
+	if s.draining.Load() {
+		fields = append(fields, drainingPrefix+s.replicaID)
+	}
+	hdel := pipe.HDel(ctx, hashKey, fields...)
+	pipe.Del(ctx, s.streamKey(hashKey, s.replicaID))
+	if _, err := pipe.Exec(ctx); err != nil {
+		return err
+	}
+	return hdel.Err()
 }
 
 func (s *RedisSyncer) Delete(ctx context.Context, key fwkdl.StateKey, endpointID string) error {
