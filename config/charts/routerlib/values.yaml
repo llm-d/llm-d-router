@@ -50,7 +50,7 @@ epp:
   # across EPP replicas using peer-to-peer gRPC (p2p) or external Redis 7.4+ (redis).
   # Also shares flow control priority band demand when the flowControl feature gate
   # is enabled.
-  # Requires router.epp.haMode=all-active, and enables experimental plugins.
+  # Requires any router.epp.haMode other than none, and enables experimental plugins.
   crossReplica:
     enabled: false
     # Syncer backend: "redis" (default for backwards compatibility) or "p2p"
