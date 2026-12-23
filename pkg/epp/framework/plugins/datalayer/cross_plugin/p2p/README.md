@@ -1,7 +1,7 @@
 # Peer-to-Peer Syncer
 
 **Type:** `p2p-syncer`
-**Interface:** `CrossReplicaSyncer`, `CrossReplicaBatchSyncer`, `CrossReplicaPeerReader`, `PeerConsumer`
+**Interface:** `CrossReplicaSyncer`, `CrossReplicaBatchSyncer`, `CrossReplicaPeerReader`, `CrossReplicaCloser`, `PeerConsumer`
 
 Shares endpoint state between EPP replicas by sending it directly to each
 peer over gRPC, with no external store. Each EPP publishes its local
@@ -188,8 +188,11 @@ The peer set comes from peer discovery and is read every 50 ms:
 - A peer that leaves the peer set loses its link. A replica can still send
   updates while it drains after SIGTERM, on connections already accepted. It
   cannot open a new connection, so a replica that starts during the drain, or
-  loses its connection to the draining replica, does not count its values. Each
-  value expires independently.
+  loses its connection to the draining replica, does not count its values.
+- After requests drain, the replica sends a best-effort `Leaving` message on
+  each open `v2` stream. The receiver removes that replica's values across all
+  state keys and frees its peer slot immediately. On `v1`, or if the receiver
+  misses or ignores `Leaving`, each value expires independently.
 - A lost connection is redialed with backoff of at most 1 s, so a restarted
   peer on the same address gets every value within about a second.
 - A connection on which the peer acknowledges nothing for 15 s, 10 s of
