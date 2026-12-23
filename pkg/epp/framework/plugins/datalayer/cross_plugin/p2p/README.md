@@ -139,6 +139,11 @@ arrives before that is dropped, and the peer sends it again within
 drops messages from other peers. A silent peer releases its slot after
 `stateTTL` and the expiry of its last retained value.
 
+For an `OwnershipSingleOwner` key, an EPP keeps peer values from the first
+`SetBatch` that covers the endpoint, even if it has no value to send. When it no
+longer holds values it sent before, one message asks the peers to remove them.
+These keys send whole values, including those that implement `SequencedValue`.
+
 ## Connections
 
 Each EPP serves one gRPC listener on `port` and keeps one client connection

@@ -525,9 +525,14 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		return failures
 	}
 
+	singleOwner := spec.Ownership == fwkdl.OwnershipSingleOwner
+	if singleOwner {
+		// A replica that owns no endpoint never has a value to take the type from.
+		s.registerSpec(spec, spec.Aggregate(nil))
+	}
 	var firstVal fwkdl.Cloneable
 	hasFirst := false
-	if s.protocolVersion == protocolVersionV2 && ctx.Err() == nil {
+	if s.protocolVersion == protocolVersionV2 && !singleOwner && ctx.Err() == nil {
 		firstVal = spec.Read(endpointIDs[0])
 		if seqVal, ok := firstVal.(fwkdl.SequencedValue); ok {
 			return s.setBatchSequencedV2(ctx, spec, endpointIDs, seqVal, failures)
@@ -549,6 +554,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	s.sendMu.Unlock()
 
 	values := make(map[string][]byte)
+	var unheld []string
 	var prototype fwkdl.Cloneable
 	for i, endpointID := range endpointIDs {
 		if err := ctx.Err(); err != nil {
@@ -560,6 +566,10 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			value = firstVal
 		} else {
 			value = spec.Read(endpointID)
+		}
+		if value == nil && singleOwner {
+			unheld = append(unheld, endpointID)
+			continue
 		}
 		data, err := crossreplica.EncodeValue(value)
 		if err != nil {
@@ -575,6 +585,13 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		values[endpointID] = data
 	}
 
+	if len(unheld) > 0 {
+		if err := s.receiveOnly(spec.StateKey, unheld); err != nil {
+			for _, endpointID := range unheld {
+				failures[endpointID] = err
+			}
+		}
+	}
 	if len(values) == 0 {
 		return failures
 	}
@@ -666,10 +683,10 @@ func (s *P2PSyncer) broadcast(key fwkdl.StateKey, env envelope) error {
 	return nil
 }
 
-// broadcastDeleteV1 queues a v1 message that removes endpointID for every v1
+// broadcastDeleteV1 queues a v1 message that removes endpointIDs for every v1
 // peer link.
-func (s *P2PSyncer) broadcastDeleteV1(key fwkdl.StateKey, endpointID string) error {
-	msg, err := s.encodeMessage(key, envelope{Deleted: []string{endpointID}})
+func (s *P2PSyncer) broadcastDeleteV1(key fwkdl.StateKey, endpointIDs ...string) error {
+	msg, err := s.encodeMessage(key, envelope{Deleted: endpointIDs})
 	if err != nil {
 		return err
 	}
@@ -744,7 +761,10 @@ func (s *P2PSyncer) Get(_ context.Context, spec fwkdl.CrossReplicaSpec, endpoint
 	local := spec.Read(endpointID)
 	cached, ok := s.cache.Load(s.cacheKey(spec.StateKey, endpointID))
 	if !ok || cached.(*aggregateCacheEntry).peers == 0 {
-		return local, true, nil
+		return local, local != nil, nil
+	}
+	if local == nil {
+		return cached.(*aggregateCacheEntry).value, true, nil
 	}
 	return spec.Aggregate([]any{local, cached.(*aggregateCacheEntry).value}), true, nil
 }
@@ -788,6 +808,27 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 	return s.broadcastDelete(key, endpointID)
 }
 
+// receiveOnly keeps the peers' values for endpoints this replica holds no
+// value for, and removes the values it sent for them before.
+func (s *P2PSyncer) receiveOnly(key fwkdl.StateKey, endpointIDs []string) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	var removed []string
+	for _, endpointID := range endpointIDs {
+		s.cache.LoadOrStore(s.cacheKey(key, endpointID), &aggregateCacheEntry{})
+		if s.sent[key][endpointID] != nil {
+			delete(s.sent[key], endpointID)
+			removed = append(removed, endpointID)
+		}
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	// Queued under sendMu, as in Delete. One message per endpoint can overflow
+	// the queue of a link when many endpoints change owner at once.
+	return s.broadcastDelete(key, removed...)
+}
+
 // GetOrSet returns fwkdl.ErrCoordinationUnsupported. Peer-to-peer sync has no
 // store that every replica writes through, so it cannot provide linearizable
 // request-level state.
@@ -799,7 +840,7 @@ func (s *P2PSyncer) CheckCoordination() error {
 	return fwkdl.ErrCoordinationUnsupported
 }
 
-func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype fwkdl.Cloneable) {
+func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype any) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 	if s.specs[spec.StateKey] == nil {
@@ -841,9 +882,9 @@ func (s *P2PSyncer) receive(stream grpc.ServerStream) error {
 }
 
 // apply stores a peer's values and refreshes the aggregates they feed. It
-// keeps values only for endpoints this replica has sent under the same key,
-// and from at most maxPeers replicas at once. A dropped value is resent
-// within refreshInterval.
+// keeps values only for endpoints this replica has sent, or found to have no
+// value of its own, under the same key, and from at most maxPeers replicas at
+// once. A dropped value is resent within refreshInterval.
 func (s *P2PSyncer) apply(key fwkdl.StateKey, env envelope, now time.Time) {
 	s.applyEnvelope(key, env, 0, false, now)
 }
@@ -983,8 +1024,8 @@ func (s *P2PSyncer) applyValueLocked(
 	raw []byte,
 	now time.Time,
 ) {
-	// recordSent creates even an empty snapshot. Delete removes it under
-	// recvMu, so this check stays valid until we finish the update.
+	// recordSent and receiveOnly create even an empty snapshot. Delete removes it
+	// under recvMu, so this check stays valid until we finish the update.
 	if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
 		return
 	}

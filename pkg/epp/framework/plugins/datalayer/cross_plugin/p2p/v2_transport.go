@@ -626,9 +626,9 @@ func (s *P2PSyncer) enqueueV2(frame []byte) {
 	s.enqueueProtocol(linkProtocolV2, maxV2QueuedBytes, queuedFrame{data: frame})
 }
 
-func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error {
+func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointIDs ...string) error {
 	if s.protocolVersion != protocolVersionV2 {
-		return s.broadcastDeleteV1(key, endpointID)
+		return s.broadcastDeleteV1(key, endpointIDs...)
 	}
 	hasV1, hasV2, _ := s.linkProtocols()
 	if hasV2 {
@@ -636,7 +636,7 @@ func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error
 			Body: &v2pb.SyncRequest_Snapshot{
 				Snapshot: &v2pb.SnapshotBatch{
 					StateKey: string(key),
-					Deleted:  []string{endpointID},
+					Deleted:  endpointIDs,
 				},
 			},
 		}
@@ -647,7 +647,7 @@ func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error
 		s.enqueueDelete(linkProtocolV2, frame)
 	}
 	if hasV1 {
-		return s.broadcastDeleteV1(key, endpointID)
+		return s.broadcastDeleteV1(key, endpointIDs...)
 	}
 	return nil
 }

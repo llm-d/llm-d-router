@@ -305,6 +305,9 @@ func (s *RedisSyncer) drainCommands(ctx context.Context, pipe goredis.Pipeliner,
 func (s *RedisSyncer) StartDrain() { s.draining.Store(true) }
 
 func (s *RedisSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) error {
+	if spec.Ownership == fwkdl.OwnershipSingleOwner {
+		return s.setBatchChunk(ctx, spec, []string{endpointID})[endpointID]
+	}
 	return s.set(ctx, spec.StateKey, endpointID, spec.Read(endpointID), spec.Aggregate, s.ttl(spec))
 }
 
@@ -384,18 +387,27 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 		result     *goredis.MapStringStringCmd
 	}
 	publications := make([]publication, 0, len(chunk))
+	singleOwner := spec.Ownership == fwkdl.OwnershipSingleOwner
 	for _, endpointID := range chunk {
-		value := spec.Read(endpointID)
-		data, err := crossreplica.EncodeValue(value)
-		if err != nil {
-			failures[endpointID] = fmt.Errorf("redis-syncer: encode: %w", err)
-			continue
-		}
 		hashKey := s.hashKey(spec.StateKey, endpointID)
-		hset := pipe.HSet(ctx, hashKey, s.replicaID, data)
-		hpexpire := pipe.HPExpire(ctx, hashKey, ttl, s.replicaID)
-		commands := append([]goredis.Cmder{hset, hpexpire}, extendKeyExpiry(ctx, pipe, hashKey, ttl)...)
-		commands = append(commands, s.drainCommands(ctx, pipe, hashKey, ttl)...)
+		var value any = spec.Read(endpointID)
+		var commands []goredis.Cmder
+		if value == nil && singleOwner {
+			// No local value: remove the one published before, take the type of
+			// the peers' values from an empty aggregate, and read them below.
+			value = spec.Aggregate(nil)
+			commands = append(commands, pipe.HDel(ctx, hashKey, s.replicaID))
+		} else {
+			data, err := crossreplica.EncodeValue(value)
+			if err != nil {
+				failures[endpointID] = fmt.Errorf("redis-syncer: encode: %w", err)
+				continue
+			}
+			hset := pipe.HSet(ctx, hashKey, s.replicaID, data)
+			hpexpire := pipe.HPExpire(ctx, hashKey, ttl, s.replicaID)
+			commands = append([]goredis.Cmder{hset, hpexpire}, extendKeyExpiry(ctx, pipe, hashKey, ttl)...)
+			commands = append(commands, s.drainCommands(ctx, pipe, hashKey, ttl)...)
+		}
 		result := pipe.HGetAll(ctx, hashKey)
 		publications = append(publications, publication{
 			endpointID: endpointID, value: value,
@@ -425,7 +437,10 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 			continue
 		}
 		hashKey := s.hashKey(spec.StateKey, publication.endpointID)
-		s.observeReplicas(hashKey, publication.result.Val())
+		// One field per hash says nothing about how many replicas are live.
+		if !singleOwner {
+			s.observeReplicas(hashKey, publication.result.Val())
+		}
 		peerCount := s.cachePeerAggregate(ctx, hashKey, publication.value, publication.result.Val(), spec.Aggregate)
 		if v := logger.V(logutil.DEBUG); v.Enabled() {
 			v.Info("redis-syncer: Set", "key", string(spec.StateKey), "endpoint", publication.endpointID, "replica", s.replicaID, "numReplicas", peerCount+1)
@@ -461,6 +476,9 @@ func (s *RedisSyncer) get(_ context.Context, key fwkdl.StateKey, endpointID stri
 	if !ok || cached.(*aggregateCacheEntry).peers == 0 {
 		return local
 	}
+	if local == nil {
+		return cached.(*aggregateCacheEntry).value
+	}
 	return aggregate([]any{local, cached.(*aggregateCacheEntry).value})
 }
 
@@ -481,7 +499,8 @@ func (s *RedisSyncer) PeerSnapshot(spec fwkdl.CrossReplicaSpec, endpointID strin
 }
 
 func (s *RedisSyncer) Get(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) (any, bool, error) {
-	return s.get(ctx, spec.StateKey, endpointID, spec.Read(endpointID), spec.Aggregate), true, nil
+	value := s.get(ctx, spec.StateKey, endpointID, spec.Read(endpointID), spec.Aggregate)
+	return value, value != nil, nil
 }
 
 func (s *RedisSyncer) delete(ctx context.Context, key fwkdl.StateKey, endpointID string) error {

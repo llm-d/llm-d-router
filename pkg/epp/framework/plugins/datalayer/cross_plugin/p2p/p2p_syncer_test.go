@@ -557,6 +557,110 @@ func TestDeleteRemovesValueFromPeers(t *testing.T) {
 	require.Eventually(t, func() bool { return b.requests(testEndpointID) == 0 }, time.Second, time.Millisecond)
 }
 
+// singleOwnerSpec is spec for a single-owner key: Read returns nil for an
+// endpoint without a load here.
+func (l *loads) singleOwnerSpec() fwkdl.CrossReplicaSpec {
+	spec := l.spec()
+	spec.Ownership = fwkdl.OwnershipSingleOwner
+	spec.Read = func(endpointID string) fwkdl.Cloneable {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		requests, ok := l.values[endpointID]
+		if !ok {
+			return nil
+		}
+		return &attrconcurrency.InFlightLoad{Requests: requests}
+	}
+	return spec
+}
+
+func (l *loads) drop(endpointID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.values, endpointID)
+}
+
+func TestSingleOwnerKey(t *testing.T) {
+	tests := []struct {
+		name string
+		v2   []bool // one replica each
+	}{
+		{name: "v1", v2: []bool{false, false, false}},
+		{name: "v2", v2: []bool{true, true, true}},
+		{name: "mixed", v2: []bool{true, false, true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var replicas []*replica
+			for i, v2 := range tt.v2 {
+				name := fmt.Sprintf("epp-%d", i)
+				if v2 {
+					replicas = append(replicas, newV2Replica(t, name, "127.0.0.1:0"))
+				} else {
+					replicas = append(replicas, newReplica(t, name, 30*time.Second, 10*time.Second))
+				}
+			}
+			publish := func() {
+				for _, r := range replicas {
+					require.Empty(t, r.syncer.SetBatch(t.Context(), r.loads.singleOwnerSpec(), []string{testEndpointID}, time.Second))
+				}
+			}
+			read := func(r *replica) (any, bool) {
+				value, ok, err := r.syncer.Get(t.Context(), r.loads.singleOwnerSpec(), testEndpointID)
+				require.NoError(t, err)
+				return value, ok
+			}
+			requireAllRead := func(want int64, msg string) {
+				t.Helper()
+				require.Eventually(t, func() bool {
+					publish()
+					for _, r := range replicas {
+						if value, ok := read(r); !ok || value.(*attrconcurrency.InFlightLoad).Requests != want {
+							return false
+						}
+					}
+					return true
+				}, eventually, tick, msg)
+			}
+
+			// No replica holds a value yet, so only the publish itself can
+			// prepare them for the values that arrive once they are connected.
+			publish()
+			_, ok := read(replicas[1])
+			assert.False(t, ok, "no replica holds a value")
+			mesh(replicas...)
+			replicas[0].loads.set(testEndpointID, 4)
+			requireAllRead(4, "replicas without a value read the owner's")
+
+			// Values are summed and none expires during the test, so 7 means
+			// that the first owner's value is gone.
+			replicas[0].loads.drop(testEndpointID)
+			replicas[1].loads.set(testEndpointID, 7)
+			requireAllRead(7, "the new owner's value replaces the old one")
+		})
+	}
+}
+
+func TestSingleOwnerRemovesItsValuesInOneMessage(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
+	s.linkList.Store(&[]*peerLink{link})
+	held := newLoads()
+	endpointIDs := make([]string, 2*sendQueueLimit)
+	for i := range endpointIDs {
+		endpointIDs[i] = fmt.Sprintf("x/backend-%d", i)
+		held.set(endpointIDs[i], 1)
+	}
+	require.Empty(t, s.SetBatch(t.Context(), held.singleOwnerSpec(), endpointIDs, time.Second))
+	queued := len(q.ch)
+
+	require.Empty(t, s.SetBatch(t.Context(), newLoads().singleOwnerSpec(), endpointIDs, time.Second))
+	assert.Len(t, q.ch, queued+1)
+	require.Empty(t, s.SetBatch(t.Context(), newLoads().singleOwnerSpec(), endpointIDs, time.Second))
+	assert.Len(t, q.ch, queued+1, "values are removed once")
+}
+
 func TestPeerRemovedFromDiscoveryCountsWhileItSends(t *testing.T) {
 	a := newReplica(t, "a", 300*time.Millisecond, 50*time.Millisecond)
 	b := newReplica(t, "b", 300*time.Millisecond, 50*time.Millisecond)

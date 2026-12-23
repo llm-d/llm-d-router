@@ -125,6 +125,49 @@ func TestSetBatchMatchesSetAcrossChunks(t *testing.T) {
 	require.Len(t, sizes, 3)
 }
 
+func TestSingleOwnerKey(t *testing.T) {
+	server := miniredis.RunT(t)
+	a, _ := newTestSyncer(t, server, "epp-a")
+	b, _ := newTestSyncer(t, server, "epp-b")
+	owner := a
+	spec := func(s *RedisSyncer) fwkdl.CrossReplicaSpec {
+		spec := batchIntSpec()
+		spec.Ownership = fwkdl.OwnershipSingleOwner
+		spec.Read = func(string) fwkdl.Cloneable {
+			if s != owner {
+				return nil
+			}
+			return cloneableInt(4)
+		}
+		return spec
+	}
+	requireBothRead4 := func() {
+		t.Helper()
+		for _, s := range []*RedisSyncer{a, b, a} {
+			require.Empty(t, s.SetBatch(t.Context(), spec(s), []string{testEndpointID}, time.Second))
+		}
+		for _, s := range []*RedisSyncer{a, b} {
+			value, ok, err := s.Get(t.Context(), spec(s), testEndpointID)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, cloneableInt(4), value)
+		}
+		fields, err := server.HKeys(string(testStateKey) + ":" + testEndpointID)
+		require.NoError(t, err)
+		require.Equal(t, []string{owner.replicaID}, fields, "only the owner has a field")
+	}
+
+	require.NoError(t, b.Set(t.Context(), spec(b), testEndpointID))
+	_, ok, err := b.Get(t.Context(), spec(b), testEndpointID)
+	require.NoError(t, err)
+	require.False(t, ok, "no replica holds a value")
+	requireBothRead4()
+	owner = b
+	requireBothRead4()
+	_, ok = a.ActiveReplicas()
+	require.False(t, ok, "a hash with one field does not count replicas")
+}
+
 func TestSetBatchEndpointFailures(t *testing.T) {
 	server := miniredis.RunT(t)
 	syncer, _ := newTestSyncer(t, server, testReplicaID)
