@@ -554,6 +554,16 @@ flowControl:
 		require.ErrorContains(t, err, "dataLayer.discovery.peers")
 	})
 
+	t.Run("new_requires_peers_for_flow_control_only_consumer", func(t *testing.T) {
+		curSyncer, curPeers = newPair(nil)
+		_, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = fcOnlyWithoutPeers
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+		}), WithLogger(logr.Discard()))
+		require.ErrorContains(t, err, "dataLayer.discovery.peers")
+	})
+
 	t.Run("k8s_setup_connects_peers_starts_syncer_and_publishes", func(t *testing.T) {
 		curSyncer, curPeers = newPair(nil)
 		gknn := common.GKNN{
