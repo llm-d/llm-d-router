@@ -39,6 +39,18 @@ const (
 	Balance ScorerCategory = "Balance"
 )
 
+// Extension points of the scheduling subsystem, as the scheduler reports them
+// and as a plugin names them in ProducedData.ExtensionPoints or
+// ConsumedData.ExtensionPoints. ProfilePicker and ProcessProfilesResults are
+// the two extension points of ProfileHandler.
+const (
+	ProfilePickerExtensionPoint          = "ProfilePicker"
+	FilterExtensionPoint                 = "Filter"
+	ScorerExtensionPoint                 = "Scorer"
+	PickerExtensionPoint                 = "Picker"
+	ProcessProfilesResultsExtensionPoint = "ProcessProfilesResults"
+)
+
 // ProfileHandler defines the extension points for handling multi SchedulerProfile instances.
 // More specifically, this interface defines the 'Pick' and 'ProcessResults' extension points.
 type ProfileHandler interface {

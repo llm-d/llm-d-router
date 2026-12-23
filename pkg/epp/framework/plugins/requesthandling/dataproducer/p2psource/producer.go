@@ -370,11 +370,24 @@ func (p *Producer) TypedName() plugin.TypedName { return p.typedName }
 // best-match peer this plugin stashes on the request for its own PreRequest to
 // read back, and the decision PreRequest publishes. All keys are name-bound to
 // this instance, so two configured p2p-source producers do not share them.
+//
+// The extension point of each key is declared: a consumer that reads the
+// decision keeps this producer where it is, since the decision exists only
+// after scheduling has chosen an endpoint.
 func (p *Producer) Produces() map[plugin.DataKey]any {
 	return map[plugin.DataKey]any{
-		p.reusablePrefixTokensDataKey: attrprefix.ReusablePrefixTokens(0),
-		p.attrKeyValue:                (*bestMatchPeer)(nil),
-		p.decisionDataKey:             attrprefix.P2PSourceDecision{},
+		p.reusablePrefixTokensDataKey: plugin.ProducedData{
+			Type:            attrprefix.ReusablePrefixTokens(0),
+			ExtensionPoints: []string{fwkrh.DataProducerExtensionPoint},
+		},
+		p.attrKeyValue: plugin.ProducedData{
+			Type:            (*bestMatchPeer)(nil),
+			ExtensionPoints: []string{fwkrh.DataProducerExtensionPoint},
+		},
+		p.decisionDataKey: plugin.ProducedData{
+			Type:            attrprefix.P2PSourceDecision{},
+			ExtensionPoints: []string{fwkrh.PreRequestExtensionPoint},
+		},
 	}
 }
 

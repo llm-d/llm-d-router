@@ -204,11 +204,11 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Log
 		// plugin_data_scope_violations_total, which is where a misdeclared filter
 		// surfaces in production. Producers run under executePluginsAsDAG, which
 		// does fail the request on one.
-		scopedRequest, scoped, _ := scopeBuf.ScopeInvocation(logger, filterExtensionPoint, filter, request, filteredEndpoints)
+		scopedRequest, scoped, _ := scopeBuf.ScopeInvocation(logger, fwksched.FilterExtensionPoint, filter, request, filteredEndpoints)
 		candidates := len(filteredEndpoints)
 		before := time.Now()
 		filteredEndpoints = scopeBuf.Unscope(filter.Filter(ctx, scopedRequest, scoped))
-		metrics.RecordPluginProcessingLatency(filterExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+		metrics.RecordPluginProcessingLatency(fwksched.FilterExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 		// A counter panics on a negative Add, and a filter may return more
 		// endpoints than it received.
 		if eliminated := candidates - len(filteredEndpoints); eliminated > 0 {
@@ -348,12 +348,12 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 	// embeds the Scorer interface, which does not carry Produces/Consumes, so
 	// scoping the wrapper would hide every declaration the scorer makes.
 	// violations dropped: Score has no error return, see runFilterPlugins
-	scopedRequest, scoped, _ := scopeBuf.ScopeInvocation(logger, scorerExtensionPoint, scorer.Scorer, request, endpoints)
+	scopedRequest, scoped, _ := scopeBuf.ScopeInvocation(logger, fwksched.ScorerExtensionPoint, scorer.Scorer, request, endpoints)
 
 	if !tracingActive {
 		before := time.Now()
 		scores := scorer.Score(ctx, scopedRequest, scoped)
-		metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+		metrics.RecordPluginProcessingLatency(fwksched.ScorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 		return scores
 	}
 
@@ -368,7 +368,7 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 
 	before := time.Now()
 	scores := scorer.Score(ctx, scopedRequest, scoped)
-	metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+	metrics.RecordPluginProcessingLatency(fwksched.ScorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 
 	if len(scores) > 0 {
 		var maxScore, totalScore float64
@@ -420,7 +420,7 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, logger logr.Logg
 	// is then restored in place, so ScoredCandidates and any target pointing
 	// into storage carry the underlying endpoint. Violations dropped: Pick has
 	// no error return, see runFilterPlugins.
-	scoped, _ := scopeBuf.Scope(logger, pickerExtensionPoint, p.picker, endpoints)
+	scoped, _ := scopeBuf.Scope(logger, fwksched.PickerExtensionPoint, p.picker, endpoints)
 	scoredEndpoints := make([]*fwksched.ScoredEndpoint, n)
 	for i := range n {
 		storage[i].Endpoint = scoped[i]
@@ -457,7 +457,7 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, logger logr.Logg
 
 	before := time.Now()
 	result := p.picker.Pick(ctx, scoredEndpoints)
-	metrics.RecordPluginProcessingLatency(pickerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+	metrics.RecordPluginProcessingLatency(fwksched.PickerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 	for i := range storage {
 		storage[i].Endpoint = endpoints[i]
 	}

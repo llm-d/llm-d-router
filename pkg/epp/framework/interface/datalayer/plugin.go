@@ -35,6 +35,12 @@ type DataSource interface {
 	plugin.Plugin
 }
 
+// ExtractorExtensionPoint names the background extraction an Extractor
+// performs, as a plugin names it in ProducedData.ExtensionPoints or
+// ConsumedData.ExtensionPoints. Extraction runs outside the request path and
+// ahead of every request-path extension point.
+const ExtractorExtensionPoint = "Extractor"
+
 // Extractor transforms typed input T into endpoint attributes. T pins the
 // dispatch payload:
 //

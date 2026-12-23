@@ -28,10 +28,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
-	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/util"
 )
 
@@ -54,7 +52,97 @@ func WithDataProducerPhases(phases map[string]fwkrh.DataProducerPhase) ValidateO
 // ValidateAndOrderDataDependencies validates that the data dependencies among the given plugins are acyclic
 // and returns a topologically sorted order of plugin names based on their data dependencies.
 // Further, it validates that the plugins are ordered in a way that respects the layer execution order.
+//
+// The order covers every extension point at once. Prefer
+// ValidateAndOrderByExtensionPoint, which orders each extension point's own
+// plugin list and is what the request-handling Config is reordered from.
 func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateOption) ([]string, error) {
+	graph, err := newDependencyGraph(plugins, opts...)
+	if err != nil {
+		return nil, err
+	}
+	// Topologically sort the DAG to determine the order of plugin execution.
+	return graph.flatOrder()
+}
+
+// ValidateAndOrderByExtensionPoint validates the data dependencies among the
+// given plugins and returns, per extension point, the order its plugins run
+// in. A plugin appears in the order of every extension point, so one order can
+// be applied to a list holding plugins that declare nothing.
+//
+// Each extension point is sorted over its own edges alone, so a producer runs
+// before the consumers that read its keys at that extension point, and a key
+// exchanged between two different hooks constrains neither order.
+//
+// ResponseReceived, ResponseStreaming and ResponseComplete are absent from the
+// result. Their plugins stay stably sorted, by name, until the ordering
+// direction of a response dependency is decided; their stages and their scope
+// are checked either way.
+func ValidateAndOrderByExtensionPoint(plugins []plugin.Plugin, opts ...ValidateOption) (map[string][]string, error) {
+	graph, err := newDependencyGraph(plugins, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	byPoint := map[string][]dependencyEdge{}
+	for _, edge := range graph.edges {
+		if edge.extensionPoint == "" {
+			continue // a cross-hook dependency constrains no single extension point
+		}
+		point := orderingExtensionPoint(edge.extensionPoint)
+		byPoint[point] = append(byPoint[point], edge)
+	}
+	points := make([]string, 0, len(byPoint))
+	for point := range byPoint {
+		points = append(points, point)
+	}
+	slices.Sort(points) // map iteration order is random; report the same cycle every run
+
+	orders := make(map[string][]string, len(byPoint))
+	for _, point := range points {
+		if _, isResponse := responseExtensionPoints[point]; isResponse {
+			continue
+		}
+		order, err := graph.order(byPoint[point])
+		if err != nil {
+			return nil, fmt.Errorf("extension point %q: %w", point, err)
+		}
+		orders[point] = order
+	}
+	return orders, nil
+}
+
+// dependencyGraph is the validated dependency state of one plugin set.
+type dependencyGraph struct {
+	producers map[string]plugin.ProducerPlugin
+	consumers map[string]plugin.ConsumerPlugin
+	edges     []dependencyEdge
+}
+
+// flatOrder returns one order over the edges of every extension point.
+func (g *dependencyGraph) flatOrder() ([]string, error) {
+	return g.order(g.edges)
+}
+
+// order topologically sorts the given edges over every plugin of the graph.
+func (g *dependencyGraph) order(edges []dependencyEdge) ([]string, error) {
+	dag := newDAGNodes(g.producers, g.consumers)
+	g.addEdges(dag, edges)
+	return util.TopologicalSort(dag)
+}
+
+// addEdges adds one edge from each consumer to each producer it depends on.
+func (g *dependencyGraph) addEdges(dag map[string][]string, edges []dependencyEdge) {
+	for _, edge := range edges {
+		if !slices.Contains(dag[edge.consumer], edge.producer) {
+			dag[edge.consumer] = append(dag[edge.consumer], edge.producer)
+		}
+	}
+}
+
+// newDependencyGraph runs every startup check over the plugins and resolves
+// their dependency edges.
+func newDependencyGraph(plugins []plugin.Plugin, opts ...ValidateOption) (*dependencyGraph, error) {
 	var options validateOptions
 	for _, opt := range opts {
 		opt(&options)
@@ -77,7 +165,7 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateO
 	// every consumer against it. This is the value-safety complement to PR
 	// 2190's key-safety: it catches typos in consumed DataKeys and value-
 	// type mismatches between producer and consumer declarations before
-	// the DAG is built. Run before buildDAG so its errors surface first.
+	// the DAG is built. Run before the graph so its errors surface first.
 	reg, err := fwkdl.BuildRegistry(plugins)
 	if err != nil {
 		return nil, err
@@ -87,17 +175,37 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateO
 			return nil, err
 		}
 	}
-	dag, err := buildDAG(producers, consumers, options.producerPhases)
-	if err != nil {
-		return nil, err
-	}
-	// Topologically sort the DAG to determine the order of plugin execution.
-	pluginNames, err := util.TopologicalSort(dag)
-	if err != nil {
-		return nil, err
-	}
 
-	return pluginNames, nil
+	resolved, err := resolveAllKeyExtensionPoints(pluginMap)
+	if err != nil {
+		return nil, err
+	}
+	edges, err := buildDependencyEdges(producers, consumers, resolved, options.producerPhases)
+	if err != nil {
+		return nil, err
+	}
+	return &dependencyGraph{producers: producers, consumers: consumers, edges: edges}, nil
+}
+
+// resolveAllKeyExtensionPoints resolves each plugin's declarations, reporting
+// the first plugin, by name, whose declaration names an extension point that
+// does not exist or that it does not implement.
+func resolveAllKeyExtensionPoints(pluginMap map[string]plugin.Plugin) (map[string]keyExtensionPoints, error) {
+	names := make([]string, 0, len(pluginMap))
+	for name := range pluginMap {
+		names = append(names, name)
+	}
+	slices.Sort(names) // map iteration order is random; report the same plugin every run
+
+	resolved := make(map[string]keyExtensionPoints, len(pluginMap))
+	for _, name := range names {
+		points, err := resolveKeyExtensionPoints(pluginMap[name])
+		if err != nil {
+			return nil, err
+		}
+		resolved[name] = points
+	}
+	return resolved, nil
 }
 
 // CreateMissingDataProducers inspects the configured plugins, finds data keys
@@ -292,125 +400,143 @@ func producedKeySet(handle plugin.Handle) map[string]bool {
 	return producedKeys
 }
 
-// Define constants for layer execution order. Lower value means earlier execution.
-const (
-	// RequestHeaderLayer holds RequestHeaderProcessors, which run after request
-	// assembly and before flow control admission.
-	RequestHeaderLayer = 0
-	FlowControlLayer   = 1
-	// RequestHandlingProducerLayer holds DataProducers in DataProducerPhaseRequestHandling.
-	RequestHandlingProducerLayer = 2
-	// ScreenerLayer holds screeners, which run between the two DataProducer phases.
-	ScreenerLayer       = 3
-	RequestControlLayer = 4
-	SchedulingLayer     = 5
-	DefaultLayer        = -1 // For plugins that don't fit into a known layer
-)
-
-func pluginToLayerExecutionOrder(plugin plugin.Plugin, producerPhases map[string]fwkrh.DataProducerPhase) int {
-	// A RequestHeaderProcessor publishes its attributes before flow control,
-	// ahead of any later extension point it also implements.
-	if _, ok := plugin.(fwkrh.RequestHeaderProcessor); ok {
-		return RequestHeaderLayer
-	}
-
-	// Flow control plugins
-	if _, ok := plugin.(fwkfc.FairnessPolicy); ok {
-		return FlowControlLayer
-	}
-	if _, ok := plugin.(fwkfc.OrderingPolicy); ok {
-		return FlowControlLayer
-	}
-
-	// Request control plugins
-	if _, ok := plugin.(fwkrh.DataProducer); ok {
-		if producerPhases[plugin.TypedName().Name] == fwkrh.DataProducerPhaseRequestHandling {
-			return RequestHandlingProducerLayer
-		}
-		return RequestControlLayer
-	}
-	// A screener reads data in Screen, ahead of any other request control
-	// extension point it implements.
-	if _, ok := plugin.(fwkrh.Screener); ok {
-		return ScreenerLayer
-	}
-	if _, ok := plugin.(fwkrh.Admitter); ok {
-		return RequestControlLayer
-	}
-	if _, ok := plugin.(fwkrh.PreRequest); ok {
-		return RequestControlLayer
-	}
-	if _, ok := plugin.(fwkrh.ResponseHeaderProcessor); ok {
-		return RequestControlLayer
-	}
-
-	// Scheduling plugins
-	if _, ok := plugin.(fwksched.ProfileHandler); ok {
-		return SchedulingLayer
-	}
-	if _, ok := plugin.(fwksched.Filter); ok {
-		return SchedulingLayer
-	}
-	if _, ok := plugin.(fwksched.Scorer); ok {
-		return SchedulingLayer
-	}
-	if _, ok := plugin.(fwksched.Picker); ok {
-		return SchedulingLayer
-	}
-
-	// If the plugin doesn't match any known layer, return -1.
-	return DefaultLayer
+// dependencyEdge is one resolved dependency between a producer and a consumer
+// of the same data key. extensionPoint names the point both sides use, and is
+// empty for a dependency whose two sides use different ones: that edge belongs
+// to the flat order, which describes the whole request sequence, but to no
+// single extension point's order.
+type dependencyEdge struct {
+	consumer       string
+	producer       string
+	extensionPoint string
 }
 
-// buildDAG builds a dependency graph among data preparation plugins based on their
-// produced and consumed data keys.
-func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]plugin.ConsumerPlugin,
-	producerPhases map[string]fwkrh.DataProducerPhase) (map[string][]string, error) {
-	dag := make(map[string][]string)
-	// Create dependency graph as a DAG.
-	for _, producer := range producers {
-		dag[producer.TypedName().String()] = []string{}
+// buildDependencyEdges validates every dependency among the plugins and returns
+// the edges of each extension point.
+//
+// A dependency is valid when the earliest stage that writes the key is not
+// after the earliest stage that reads it. Ordering edges are kept only where a
+// producing and a consuming extension point coincide: a key written in Produce
+// and read in PreRequest constrains the stages, not the order of either hook's
+// own plugin list, and an edge across hooks would make two plugins that read
+// each other's keys from different hooks look like a cycle.
+func buildDependencyEdges(producers map[string]plugin.ProducerPlugin, consumers map[string]plugin.ConsumerPlugin,
+	resolved map[string]keyExtensionPoints, producerPhases map[string]fwkrh.DataProducerPhase) ([]dependencyEdge, error) {
+	producerNames := make([]string, 0, len(producers))
+	for name := range producers {
+		producerNames = append(producerNames, name)
 	}
-	for _, consumer := range consumers {
-		dag[consumer.TypedName().String()] = []string{}
+	slices.Sort(producerNames) // map iteration order is random; keep errors and edges stable
+	consumerNames := make([]string, 0, len(consumers))
+	for name := range consumers {
+		consumerNames = append(consumerNames, name)
 	}
-	for pName, producer := range producers {
-		for cName, consumer := range consumers {
+	slices.Sort(consumerNames)
+
+	var edges []dependencyEdge
+	for _, pName := range producerNames {
+		producer := producers[pName]
+		produces := producer.Produces()
+		if produces == nil {
+			continue
+		}
+		producedKeys := make([]plugin.DataKey, 0, len(produces))
+		for key := range produces {
+			producedKeys = append(producedKeys, key)
+		}
+		slices.SortFunc(producedKeys, func(a, b plugin.DataKey) int { return strings.Compare(a.String(), b.String()) })
+
+		for _, cName := range consumerNames {
 			if pName == cName {
 				continue
 			}
+			consumer := consumers[cName]
 			dependencies := consumer.Consumes()
-			if producer.Produces() != nil {
-				for producedKey, producedData := range producer.Produces() {
-					consumedData, ok := dependencies.Required[producedKey]
-					if !ok {
-						consumedData, ok = dependencies.Optional[producedKey]
+			for _, producedKey := range producedKeys {
+				consumedData, ok := dependencies.Required[producedKey]
+				if !ok {
+					consumedData, ok = dependencies.Optional[producedKey]
+				}
+				if !ok {
+					continue
+				}
+				// Check types are same. A nil witness declares no type, matching the
+				// datalayer Registry, so a consumer that accepts several value types
+				// (e.g. any string kind) can still depend on a typed producer.
+				producedType := plugin.UnwrapDataType(produces[producedKey])
+				consumedType := plugin.UnwrapDataType(consumedData)
+				if producedType != nil && consumedType != nil && reflect.TypeOf(producedType) != reflect.TypeOf(consumedType) {
+					return nil, errors.New("data type mismatch between produced and consumed data for key: " + producedKey.String())
+				}
+
+				prodPoints := resolved[pName].produces[producedKey]
+				consPoints := resolved[cName].consumes[producedKey]
+				// Phases are keyed by the plugin's name, while the graph is keyed
+				// by its typed name.
+				prodStage := earliestStage(prodPoints, producer.TypedName().Name, producerPhases)
+				consStage := earliestStage(consPoints, consumer.TypedName().Name, producerPhases)
+				if prodStage > consStage {
+					msg := fmt.Sprintf("invalid plugin layer execution order: producer %s needs to be executed before consumer %s; it writes data key %s at %v and the consumer reads it at %v",
+						pName, cName, producedKey.String(), prodPoints, consPoints)
+					if _, isProducer := producer.(fwkrh.DataProducer); isProducer &&
+						(consStage == requestHandlingProducerStage || consStage == screenerStage) {
+						msg += "; run the producer in the " + string(fwkrh.DataProducerPhaseRequestHandling) + " phase"
 					}
-					if ok {
-						// Check types are same. A nil witness declares no type, matching the
-						// datalayer Registry, so a consumer that accepts several value types
-						// (e.g. any string kind) can still depend on a typed producer.
-						producedType := plugin.UnwrapDataType(producedData)
-						consumedType := plugin.UnwrapDataType(consumedData)
-						if producedType != nil && consumedType != nil && reflect.TypeOf(producedType) != reflect.TypeOf(consumedType) {
-							return nil, errors.New("data type mismatch between produced and consumed data for key: " + producedKey.String())
-						}
-						producerLayer := pluginToLayerExecutionOrder(producer, producerPhases)
-						consumerLayer := pluginToLayerExecutionOrder(consumer, producerPhases)
-						if producerLayer > consumerLayer {
-							msg := "invalid plugin layer execution order: producer " + pName + " needs to be executed before consumer " + cName
-							if _, ok := producer.(fwkrh.DataProducer); ok && (consumerLayer == RequestHandlingProducerLayer || consumerLayer == ScreenerLayer) {
-								msg += "; run the producer in the " + string(fwkrh.DataProducerPhaseRequestHandling) + " phase"
-							}
-							return nil, errors.New(msg)
-						}
-						// Consumer depends on producer, so add an edge from consumer to producer.
-						dag[cName] = append(dag[cName], pName)
-						break
+					return nil, errors.New(msg)
+				}
+
+				// The flat order keeps the dependency whatever hooks the two
+				// sides use: an extractor still runs before the scorer that
+				// reads its attributes, though they share no extension point.
+				edges = append(edges, dependencyEdge{consumer: cName, producer: pName})
+				for _, ep := range prodPoints {
+					if !slices.Contains(consPoints, ep) {
+						continue
 					}
+					edges = append(edges, dependencyEdge{consumer: cName, producer: pName, extensionPoint: ep})
 				}
 			}
 		}
 	}
+	return edges, nil
+}
+
+// buildDAG returns the dependency graph over every extension point, with an
+// edge from each consumer to the producers whose keys it reads at the same
+// extension point. It resolves each plugin's extension points from its own
+// declarations; a declaration it cannot resolve is reported as an error.
+func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]plugin.ConsumerPlugin,
+	producerPhases map[string]fwkrh.DataProducerPhase) (map[string][]string, error) {
+	pluginMap := make(map[string]plugin.Plugin, len(producers)+len(consumers))
+	for name, p := range producers {
+		pluginMap[name] = p
+	}
+	for name, p := range consumers {
+		pluginMap[name] = p
+	}
+	resolved, err := resolveAllKeyExtensionPoints(pluginMap)
+	if err != nil {
+		return nil, err
+	}
+	edges, err := buildDependencyEdges(producers, consumers, resolved, producerPhases)
+	if err != nil {
+		return nil, err
+	}
+	graph := &dependencyGraph{producers: producers, consumers: consumers, edges: edges}
+	dag := newDAGNodes(producers, consumers)
+	graph.addEdges(dag, edges)
 	return dag, nil
+}
+
+// newDAGNodes returns a graph holding every producer and consumer as a node
+// with no edges, so a plugin with no dependency still appears in the order.
+func newDAGNodes(producers map[string]plugin.ProducerPlugin, consumers map[string]plugin.ConsumerPlugin) map[string][]string {
+	dag := make(map[string][]string, len(producers)+len(consumers))
+	for name := range producers {
+		dag[name] = []string{}
+	}
+	for name := range consumers {
+		dag[name] = []string{}
+	}
+	return dag
 }

@@ -264,13 +264,14 @@ func InstantiateConfig(
 
 	// Sort data plugins in DAG order (topological sort). Also check DAG for cycles.
 	// This must run after auto-created producers are added so they are included in the ordering.
-	dag, err := datalayer.ValidateAndOrderDataDependencies(handle.GetAllPlugins(), datalayer.WithDataProducerPhases(producerPhases))
+	orders, err := datalayer.ValidateAndOrderByExtensionPoint(handle.GetAllPlugins(), datalayer.WithDataProducerPhases(producerPhases))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load the configuration - %w", err)
 	}
 
-	// The plugins will be executed in topologically sorted order to ensure that data is produced before it is consumed.
-	rcCfg.OrderPlugins(dag)
+	// Each extension point runs in the topologically sorted order of its own
+	// dependencies, so that data is produced before it is consumed there.
+	rcCfg.OrderPluginsByExtensionPoint(orders)
 
 	// Reject a configuration where two RequestHeaderProcessors would fight over the
 	// same request-override key: the Director applies the declared value after each
