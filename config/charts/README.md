@@ -275,6 +275,10 @@ Core settings for the Endpoint Picker Proxy (EPP) container and pod, including s
 > `router.proxy.mode: service`. The two StatefulSet modes take their size from their own fields and
 > reject `router.epp.replicas` other than `1`.
 >
+> `gke-preferred-backends` is supported in the gateway chart with `provider.name: gke`, because the
+> `GCPBackendPolicy` and `HealthCheckPolicy` that carry `backendPreference` render only for that
+> provider. Anything else fails the render.
+>
 > Any mode can be combined with `router.epp.crossReplica.enabled: true` (`p2p` or `redis`) to keep
 > standby prefix-cache state warm before failover. The chart grants the EPP ServiceAccount the
 > namespace-scoped lease permissions that `leader-elected` requires. See
@@ -301,6 +305,10 @@ the chart resolved them: `autoscaling.enabled: true` first, then
 `flags.ha-enable-leader-election: true`, then `crossReplica.enabled: true`, then the replica count.
 The rejection names the mode for the combination as a whole, not for the setting it happens to
 mention.
+
+`provider.gke.preferredBackends.enabled` has no mode to migrate to in the standalone chart, which
+renders no `GCPBackendPolicy`: remove the key. That chart's hot standby is `haMode: priority-routing`
+with `router.proxy.mode: service`, built on Envoy priority tiers rather than on backend preference.
 
 Naming a mode changes the EPP pod template where the chart previously emitted no flag. `all-active`
 renders `--ha-enable-leader-election=false`, which leader election being off already meant, so a release

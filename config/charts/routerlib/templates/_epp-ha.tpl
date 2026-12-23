@@ -134,10 +134,18 @@ a replica count or a crossReplica that it also sets.
   {{- end -}}
 {{- end -}}
 {{- if ne $mode "gke-preferred-backends" -}}
+  {{- /* The standalone chart renders no GCPBackendPolicy, so it has no mode to point these at. */ -}}
+  {{- $standaloneHotStandby := "router.epp.haMode=priority-routing with router.proxy.mode=service is this chart's hot-standby mode, sized by router.proxy.priorityRouting.primaryReplicas and standbyReplicas." -}}
   {{- if eq (include "llm-d-router.gkePreferredBackends.legacyEnabled" .) "true" -}}
+    {{- if $standalone -}}
+      {{- fail (printf "provider.gke.preferredBackends.enabled=true is not supported in the llm-d-router-standalone chart, which renders no GCPBackendPolicy: remove the key. router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart. %s" $standaloneHotStandby) -}}
+    {{- end -}}
     {{- fail "provider.gke.preferredBackends.enabled=true requires router.epp.haMode=gke-preferred-backends. Set the mode and remove provider.gke.preferredBackends.enabled. An explicit false stays accepted, because helm upgrade --reuse-values carries it forward." -}}
   {{- end -}}
   {{- if eq (include "llm-d-router.gkePreferredBackends.multiReplicaSizing" .) "true" -}}
+    {{- if $standalone -}}
+      {{- fail (printf "provider.gke.preferredBackends.preferredReplicas or defaultReplicas above 1 is not supported in the llm-d-router-standalone chart, which renders no GCPBackendPolicy: remove the keys or leave both at 1. router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart. %s" $standaloneHotStandby) -}}
+    {{- end -}}
     {{- fail "provider.gke.preferredBackends.preferredReplicas or defaultReplicas above 1 sizes the EPP StatefulSet of router.epp.haMode=gke-preferred-backends, which no other mode renders. Set the mode, or leave both at 1." -}}
   {{- end -}}
 {{- end -}}
@@ -186,6 +194,12 @@ a replica count or a crossReplica that it also sets.
   {{- end -}}
   {{- if and (eq $mode "priority-routing") (ne (include "llm-d-router.proxyMode" .) "service") -}}
     {{- fail "router.epp.haMode=priority-routing requires router.proxy.mode=service: the primary and standby Services are reached through the proxy Deployment." -}}
+  {{- end -}}
+  {{- if and (eq $mode "gke-preferred-backends") $standalone -}}
+    {{- fail "router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart, which renders the GCPBackendPolicy that carries backendPreference. router.epp.haMode=priority-routing with router.proxy.mode=service is this chart's hot-standby mode." -}}
+  {{- end -}}
+  {{- if and (eq $mode "gke-preferred-backends") (ne (lower (toString (index (.Values.provider | default dict) "name" | default ""))) "gke") -}}
+    {{- fail "router.epp.haMode=gke-preferred-backends requires provider.name=gke: the GCPBackendPolicy and HealthCheckPolicy that carry backendPreference render only for that provider." -}}
   {{- end -}}
   {{- if $autoscaling.enabled -}}
     {{- fail (printf "router.epp.haMode=%s sizes a StatefulSet and cannot be combined with router.epp.autoscaling.enabled=true. Use router.epp.haMode=all-active." $mode) -}}

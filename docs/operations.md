@@ -470,6 +470,12 @@ router:
 
 In GKE Gateway mode (`llm-d-router-gateway`), `router.epp.haMode: gke-preferred-backends` is the recommended Active-Passive configuration. It deploys EPP as a `StatefulSet` (with leader election disabled so all replicas stay warm) and creates per-ordinal `ClusterIP` Services with zonal NEGs (`cloud.google.com/neg`), `GCPBackendPolicy`, and `HealthCheckPolicy` resources.
 
+The mode is rendered by the `llm-d-router-gateway` chart only, and requires `provider.name: gke`. The
+`GCPBackendPolicy` and `HealthCheckPolicy` that carry `backendPreference` render only for that
+provider, so any other chart or provider fails the render. For a hot standby outside GKE, use
+[Priority Routing](#priority-routing-standalone-service-mode) in the standalone chart; it is a
+different failover mechanism, built on Envoy priority tiers rather than on backend preference.
+
 #### Architecture and Failover Mechanics
 
 1. **Priority Tiers and NEG Attachment**: Primary active pod ordinals (`preferredReplicas`) are pinned to `backendPreference: PREFERRED`, and warm standby pod ordinals (`defaultReplicas`) are pinned to `backendPreference: DEFAULT`. The `InferencePool` anchors `endpointPickerRef` to the standby Service (`<release>-epp-backup`) while primary zonal NEGs are attached to the GKE `BackendService`.

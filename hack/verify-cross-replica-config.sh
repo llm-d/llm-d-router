@@ -237,13 +237,21 @@ EOF
   # A setting that names one mode is read before the replica count and crossReplica, which name
   # another, so a release mid-migration is never pointed at the wrong mode.
   gke_legacy=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
-  assert_rejected 'provider.gke.preferredBackends.enabled=true requires router.epp.haMode=gke-preferred-backends' "${gke_legacy[@]}"
-  assert_rejected 'provider.gke.preferredBackends.enabled=true requires router.epp.haMode=gke-preferred-backends' \
-    "${gke_legacy[@]}" --set router.epp.replicas=2
-  assert_rejected 'provider.gke.preferredBackends.enabled=true requires router.epp.haMode=gke-preferred-backends' \
+  gke_sizing=(--set provider.name=gke --set provider.gke.preferredBackends.preferredReplicas=3
+              --set provider.gke.preferredBackends.defaultReplicas=2)
+  if [[ ${chart} == llm-d-router-gateway ]]; then
+    gke_legacy_message='provider.gke.preferredBackends.enabled=true requires router.epp.haMode=gke-preferred-backends'
+    gke_sizing_message='preferredBackends.preferredReplicas or defaultReplicas above 1 sizes the EPP StatefulSet'
+  else
+    # The standalone chart renders no GCPBackendPolicy, so it has no mode to point these at.
+    gke_legacy_message='provider.gke.preferredBackends.enabled=true is not supported in the llm-d-router-standalone chart'
+    gke_sizing_message='preferredBackends.preferredReplicas or defaultReplicas above 1 is not supported in the llm-d-router-standalone chart'
+  fi
+  assert_rejected "${gke_legacy_message}" "${gke_legacy[@]}"
+  assert_rejected "${gke_legacy_message}" "${gke_legacy[@]}" --set router.epp.replicas=2
+  assert_rejected "${gke_legacy_message}" \
     "${gke_legacy[@]}" --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p
-  assert_rejected 'preferredBackends.preferredReplicas or defaultReplicas above 1 sizes the EPP StatefulSet' \
-    --set provider.name=gke --set provider.gke.preferredBackends.preferredReplicas=3 --set provider.gke.preferredBackends.defaultReplicas=2
+  assert_rejected "${gke_sizing_message}" "${gke_sizing[@]}"
   render --set provider.name=gke --set provider.gke.preferredBackends.enabled=false
   pr_legacy=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true)
   assert_rejected 'router.proxy.priorityRouting.enabled=true requires router.epp.haMode=priority-routing' "${pr_legacy[@]}"
@@ -254,6 +262,17 @@ EOF
   assert_rejected 'priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet' \
     --set router.proxy.mode=service --set router.proxy.priorityRouting.primaryReplicas=3 --set router.proxy.priorityRouting.standbyReplicas=2
   render --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=false
+  # A mode renders only where it can deliver the topology it names.
+  if [[ ${chart} == llm-d-router-gateway ]]; then
+    assert_rejected 'router.epp.haMode=gke-preferred-backends requires provider.name=gke' \
+      --set router.epp.haMode=gke-preferred-backends
+    render --set provider.name=GKE --set router.epp.haMode=gke-preferred-backends
+  else
+    assert_rejected 'router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart' \
+      --set router.epp.haMode=gke-preferred-backends
+    assert_rejected 'router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart' \
+      --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
+  fi
   if [[ ${chart} == llm-d-router-standalone ]]; then
     # A per-role EPP is reached through its own discovery Service, so neither StatefulSet mode
     # applies to one. router.epp.haMode is per-role overridable, so the role context checks it too.
@@ -510,7 +529,11 @@ assert_rejected 'health-checking must be a boolean' "${sync[@]}" --set-string ro
 render "${sync[@]}" --namespace routing --set router.clusterDomain=example.internal
 assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp-discovery.routing.svc.example.internal"'
 
-for mode in default leader single sidecar disabled priority gke agentgateway p2p-leader p2p-priority; do
+assert_rejected 'router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart' \
+  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends \
+  --set router.epp.flags.ha-enable-leader-election=false
+
+for mode in default leader single sidecar disabled priority agentgateway p2p-leader p2p-priority; do
   case "${mode}" in
     default) mode_args=(--set router.epp.haMode=none) ;;
     leader) mode_args=(--set router.epp.haMode=leader-elected --set router.epp.replicas=3) ;;
@@ -518,7 +541,6 @@ for mode in default leader single sidecar disabled priority gke agentgateway p2p
     sidecar) mode_args=("${sync[@]}" --set router.proxy.mode=sidecar) ;;
     disabled) mode_args=("${sync[@]}" --set router.proxy.mode=sidecar --set router.proxy.enabled=false) ;;
     priority) mode_args=(--set router.epp.haMode=priority-routing) ;;
-    gke) mode_args=(--set provider.name=gke --set router.epp.haMode=gke-preferred-backends --set router.epp.flags.ha-enable-leader-election=false) ;;
     agentgateway) mode_args=("${sync[@]}" --set router.proxy.proxyType=agentgateway) ;;
     p2p-leader) mode_args=("${p2p[@]}" --set router.epp.replicas=2 --set router.epp.haMode=leader-elected) ;;
     p2p-priority) mode_args=("${p2p[@]}" --set router.epp.haMode=priority-routing --set router.epp.replicas=1) ;;
@@ -526,7 +548,7 @@ for mode in default leader single sidecar disabled priority gke agentgateway p2p
   render "${mode_args[@]}"
   "${YQ}" eval-all -e '[select(.kind == "Service" and .metadata.name == "sync-test-epp-discovery")] | length == 0' "${output}" > /dev/null
   case "${mode}" in
-    default|leader|single|gke|p2p-leader)
+    default|leader|single|p2p-leader)
       assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.connect_timeout == "86400s" and (has("dns_refresh_rate") | not) and (has("ignore_health_on_host_removal") | not) and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp.default.svc.cluster.local")'
       ;;
     priority|p2p-priority)
