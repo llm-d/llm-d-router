@@ -227,15 +227,13 @@ func serveDecode(logger logr.Logger, transport http.RoundTripper, w http.Respons
 		if r == nil {
 			return
 		}
-		// The proxy aborts with http.ErrAbortHandler when the body copy fails.
-		// After the client's request context ended that is the client departing:
-		// out already holds the worker's answer, so return it instead of
-		// propagating the abort. With the client present the abort propagates and
-		// the connection closes on the truncated body.
-		if r != http.ErrAbortHandler || proxyReq.Context().Err() == nil {
+		// Internal prefill cancellation must abort a response that already started.
+		var upstreamErr *pipeline.UpstreamError
+		ctx := proxyReq.Context()
+		if r != http.ErrAbortHandler || ctx.Err() == nil || errors.As(context.Cause(ctx), &upstreamErr) {
 			panic(r)
 		}
-		logger.V(logutil.VERBOSE).Info("decode proxy: client left mid-stream", "status", out.Status)
+		logger.V(logutil.VERBOSE).Info("decode proxy: request cancelled mid-stream", "status", out.Status)
 	}()
 	proxy.ServeHTTP(w, proxyReq)
 	return out

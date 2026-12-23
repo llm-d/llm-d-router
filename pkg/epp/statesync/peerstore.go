@@ -18,8 +18,9 @@ limitations under the License.
 package statesync
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 	"sync"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -30,8 +31,10 @@ import (
 // MemoryPeerStore is an in-memory PeerStore. Peer discovery writes the live peer
 // set through PeerUpsert/PeerDelete; a CrossReplicaSyncer reads it via Peers.
 type MemoryPeerStore struct {
-	mu    sync.RWMutex
-	peers map[types.NamespacedName]fwkdl.PeerMetadata
+	mu sync.RWMutex
+	// peers is ordered by ID, with one entry per ID.
+	peers []fwkdl.PeerMetadata
+	self  types.NamespacedName
 }
 
 var (
@@ -41,14 +44,33 @@ var (
 
 // NewMemoryPeerStore returns an empty MemoryPeerStore.
 func NewMemoryPeerStore() *MemoryPeerStore {
-	return &MemoryPeerStore{peers: map[types.NamespacedName]fwkdl.PeerMetadata{}}
+	return &MemoryPeerStore{peers: []fwkdl.PeerMetadata{}}
+}
+
+// SetSelfID sets the ID that SelfID returns.
+func (s *MemoryPeerStore) SetSelfID(id types.NamespacedName) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.self = id
+}
+
+// SelfID returns the ID set by SetSelfID, or the zero value.
+func (s *MemoryPeerStore) SelfID() types.NamespacedName {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.self
 }
 
 // PeerUpsert adds or replaces the peer identified by meta.ID.
 func (s *MemoryPeerStore) PeerUpsert(_ context.Context, meta *fwkdl.PeerMetadata) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.peers[meta.ID] = *meta
+	i, found := s.search(meta.ID)
+	if found {
+		s.peers[i] = *meta
+		return
+	}
+	s.peers = slices.Insert(s.peers, i, *meta)
 }
 
 // PeerDelete removes the peer with the given ID. Deleting an absent peer is a
@@ -56,7 +78,9 @@ func (s *MemoryPeerStore) PeerUpsert(_ context.Context, meta *fwkdl.PeerMetadata
 func (s *MemoryPeerStore) PeerDelete(id types.NamespacedName) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.peers, id)
+	if i, found := s.search(id); found {
+		s.peers = slices.Delete(s.peers, i, i+1)
+	}
 }
 
 // Peers returns a snapshot of the current peer set, ordered by ID for
@@ -64,15 +88,13 @@ func (s *MemoryPeerStore) PeerDelete(id types.NamespacedName) {
 func (s *MemoryPeerStore) Peers() []fwkdl.PeerMetadata {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]fwkdl.PeerMetadata, 0, len(s.peers))
-	for _, p := range s.peers {
-		out = append(out, p)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].ID.Namespace != out[j].ID.Namespace {
-			return out[i].ID.Namespace < out[j].ID.Namespace
-		}
-		return out[i].ID.Name < out[j].ID.Name
+	return slices.Clone(s.peers)
+}
+
+// search returns the position of id in peers, or where to insert it. The caller
+// holds mu.
+func (s *MemoryPeerStore) search(id types.NamespacedName) (int, bool) {
+	return slices.BinarySearchFunc(s.peers, id, func(p fwkdl.PeerMetadata, id types.NamespacedName) int {
+		return cmp.Or(cmp.Compare(p.ID.Namespace, id.Namespace), cmp.Compare(p.ID.Name, id.Name))
 	})
-	return out
 }

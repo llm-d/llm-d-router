@@ -19,6 +19,8 @@ package kvevents
 import (
 	"context"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
@@ -34,6 +36,10 @@ type EventSource struct {
 	// consumers that requested a resync. On a Resync reset, Sequence is the
 	// last wire sequence the rebuild covers.
 	Resync bool
+	// Replayed marks a batch delivered from a snapshot rebuild or a recording.
+	// It carries the engine's original timestamp, which describes when the
+	// batch was created rather than how current the index now is.
+	Replayed bool
 }
 
 // EventConsumer receives decoded events in place of the pool's token-keyed
@@ -81,6 +87,14 @@ func NewIndexConsumer(index kvblock.Index, tokenProcessor kvblock.TokenProcessor
 // The caller must serialize batches and resets for each endpoint.
 func (p *Pool) ProcessEvents(ctx context.Context, source EventSource, batch EventBatch) error {
 	p.processEventBatch(ctx, &batch, source.Endpoint, source.ModelName)
+	// A consumer indexes into its own index, so it records the freshness of
+	// that index rather than of the subscribing pool's. The caller's span is
+	// the one that applied the batch, which is what a request trace links to.
+	if !source.Replayed {
+		if eventTime, ok := eventBatchTime(batch.Timestamp); ok {
+			p.eventFreshness.Record(source.Endpoint, eventTime, trace.SpanContextFromContext(ctx))
+		}
+	}
 	return nil
 }
 

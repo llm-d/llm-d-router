@@ -22,7 +22,7 @@ The defaults avoid excluding an endpoint that is slow but working:
 
 - A single failed poll never marks an endpoint. Requiring both a count and a duration also keeps a burst of fast failures shorter than `pollFailureDuration`, or one failure of a source with a long interval, from marking it.
 - vLLM serves `/metrics` from its API server process, so a long prefill in the engine does not fail polls. An endpoint is marked only after its polls fail without a single success for `pollFailureDuration`.
-- `responseFailureCodes` defaults to 502 and 503, the statuses a proxy in front of the model server returns when it cannot reach it. A model server returns 500 for errors specific to one request, and requests of one conversation tend to reach the same endpoint, so counting 500 would let one client eject a working endpoint. A pool that counts 500 should set `maxEjectionPercent` so that such a client cannot eject most of the pool. A proxy returns 504 when a working but slow model server exceeds its timeout.
+- `responseFailureCodes` defaults to 502 and 503, the statuses a proxy in front of the model server returns when it cannot reach it. A model server returns 500 for errors specific to one request, and requests of one conversation tend to reach the same endpoint, so counting 500 would let one client eject a working endpoint. A pool that counts 500 should keep `maxEjectionPercent` low so that such a client cannot eject most of the pool. A proxy returns 504 when a working but slow model server exceeds its timeout.
 - Poll health clears on the first successful poll without a hysteresis count: marking already takes `pollFailureDuration` of uninterrupted failures, so an endpoint that answers some polls is never marked, and an endpoint that answers but fails requests is caught by response health.
 
 Response health reacts to hard failures within a few requests. Poll health is the slower signal that also covers an endpoint that receives no traffic, and failures the EPP never sees as a response status.
@@ -33,7 +33,7 @@ Stall health is disabled by default because its threshold depends on the workloa
 - Any body bytes from any request on the endpoint restart the clock, so a busy endpoint serving one long request among short ones is not ejected. Body bytes of a response whose status is not 2xx, or of a gRPC stream with a failed status, do not count.
 - Response headers do not count as progress. An OpenAI-compatible server returns `200` headers for a streaming request when it accepts it, before its engine produces a token.
 - `stallMinRequests` defaults to 2 so that one slow request alone cannot eject an endpoint.
-- Set `maxEjectionPercent` below 50 when stall health is enabled, so a pool-wide slowdown cannot eject most of the pool.
+- Keep `maxEjectionPercent` below 50 when stall health is enabled, so a pool-wide slowdown cannot eject most of the pool.
 
 ### Evaluation
 
@@ -72,7 +72,7 @@ Stall health cannot see a stall of a server that writes body bytes before its en
 | `responseFailureCodes`     | no       | Response statuses counted as failures. Each must be a 5xx status. Default `[502, 503]`. A `504` attributed to the prefill or decode stage always counts against that stage's endpoint. |
 | `ejectionDuration`         | no       | Length of the first ejection. Default `30s`. |
 | `maxEjectionDuration`      | no       | Upper bound on the length of an ejection. Must be at least `ejectionDuration`. Default `5m`. |
-| `maxEjectionPercent`       | no       | Upper bound on the endpoints under a response or stall ejection at once, as a percentage of the endpoints the filter instance has seen, rounded down. One endpoint can always be ejected. Poll health is not capped and does not count toward the bound. Must be between `1` and `100`. Default `100`. |
+| `maxEjectionPercent`       | no       | Upper bound on the endpoints under a response or stall ejection at once, as a percentage of the endpoints the filter instance has seen, rounded down. One endpoint can always be ejected. Poll health is not capped and does not count toward the bound. Must be between `1` and `100`. Default `10`. |
 | `stallDuration`            | no       | How long an endpoint may return no body bytes of a successful response while requests wait on it before it is ejected. `0` disables stall health. Default `0`. |
 | `stallMinRequests`         | no       | Requests that must each have waited at least `stallDuration` for a stall ejection. Must be at least `1` when stall health is enabled. Default `2`. |
 

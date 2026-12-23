@@ -186,6 +186,8 @@ func (s *RenderStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return fmt.Errorf("render: %w", err)
 	}
 	switch reqcommon.DetectAPIType(reqCtx.OriginalPath) {
+	case reqcommon.APITypeSGLangGenerate:
+		return s.checkSGLangTokenLimit(reqCtx)
 	case reqcommon.APITypeVLLMGenerate:
 		return s.executeGenerate(ctx, reqCtx)
 	case reqcommon.APITypeCompletions:
@@ -660,6 +662,45 @@ type renderFeatures struct {
 // (request_id, sampling_params, model, etc.) are ignored.
 type completionsRenderResponse struct {
 	TokenIDs []uint32 `json:"token_ids"`
+}
+
+func (s *RenderStep) checkSGLangTokenLimit(reqCtx *pipeline.RequestContext) error {
+	body := reqCtx.Body
+	if s.maxTotalTokens > 0 {
+		for _, key := range []string{reqcommon.FieldText, "input_embeds"} {
+			if raw, ok := body[key].(json.RawMessage); ok && string(raw) != "null" {
+				return fmt.Errorf("render: cannot enforce max_total_tokens with %s: %w", key, pipeline.ErrBadRequest)
+			}
+		}
+	}
+	raw, _ := body[reqcommon.FieldInputIDs].(json.RawMessage)
+	count := 0
+	countToken := func(elem json.RawMessage) error {
+		if elem[0] < '0' || elem[0] > '9' {
+			return fmt.Errorf("render: expected flat input_ids: %w", pipeline.ErrBadRequest)
+		}
+		count++
+		return s.checkTokenLimit(count)
+	}
+	ok, err := reqcommon.VisitJSONArrayElements(raw, func(elem json.RawMessage) error {
+		if s.maxTotalTokens == 0 && elem[0] == '[' {
+			_, err := reqcommon.VisitJSONArrayElements(elem, countToken)
+			return err
+		}
+		return countToken(elem)
+	})
+	// Without admission limits, counting must not reject pass-through requests.
+	if s.maxTotalTokens == 0 && (!ok || err != nil) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !ok || (count == 0 && s.maxTotalTokens > 0) {
+		return fmt.Errorf("render: input_ids required with max_total_tokens: %w", pipeline.ErrBadRequest)
+	}
+	reqCtx.SGLangInputTokens = &count
+	return nil
 }
 
 func (s *RenderStep) checkTokenLimit(tokenCount int) error {
