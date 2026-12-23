@@ -67,6 +67,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
@@ -201,6 +202,10 @@ type Director struct {
 	// See docs/flow-control-eviction.md.
 	requestEvictor *eviction.RequestEvictor
 
+	// spanKind is the kind of the request_orchestration span. Zero selects
+	// trace.SpanKindServer.
+	spanKind trace.SpanKind
+
 	// poolName is the inference_pool label on per-request metrics. It must match the name the
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
 	poolName string
@@ -236,7 +241,11 @@ func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *RequestCon
 // It always returns the requestContext even in the error case, as the request context is used in error handling.
 func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (_ *RequestContext, err error) {
 	tracer := tracing.Tracer("llm-d-router/pkg/epp/requestcontrol")
-	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(trace.SpanKindServer))
+	spanKind := d.spanKind
+	if spanKind == trace.SpanKindUnspecified {
+		spanKind = trace.SpanKindServer
+	}
+	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(spanKind))
 	// An error while admitting (admission controller, candidate lookup, screeners, Admitter plugins)
 	// is the admission rejection. Later failures leave the decision as admitted.
 	admitting := false
@@ -1420,6 +1429,12 @@ func (d *Director) SetRequestEvictor(re *eviction.RequestEvictor) {
 	d.requestEvictor = re
 }
 
+// SetSpanKind sets the kind of the request_orchestration span. Must be called
+// before the Director serves traffic.
+func (d *Director) SetSpanKind(kind trace.SpanKind) {
+	d.spanKind = kind
+}
+
 func (d *Director) toSchedulerEndpoints(endpoints []fwkdl.Endpoint) []fwksched.Endpoint {
 	result := make([]fwksched.Endpoint, len(endpoints))
 	for i, endpoint := range endpoints {
@@ -1619,6 +1634,7 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 			loggerDebug.Info("Completed running PreRequest plugin successfully", "plugin", name)
 		}
 	}
+	prefixmetrics.RecordOutcomes(request, schedulingResult, d.requestControlPlugins.preRequestPlugins)
 	return errors.Join(errs...)
 }
 

@@ -589,6 +589,9 @@ cluster-free discovery plugins such as `file-discovery`:
   [Kubernetes-backed discovery plugin](#kubernetes-backed-discovery-plugins)
   notification sources are bound to the controller manager as in the default
   Kubernetes mode.
+- **Peer discovery**, with cluster-free discovery plugins only. The EPP rejects
+  a cross-replica syncer that consumes the peer set, such as `p2p-syncer`; see
+  [Consuming the peer set](peer-discovery.md#consuming-the-peer-set).
 
 If you copy a Kubernetes EPP config into a discovery-plugin deployment, expect
 behavior tied to these features to differ. The runner emits a one-time log
@@ -731,6 +734,13 @@ Kubernetes object.
 
 The EPP logs `EPP starting (file discovery mode)` on startup, and
 `watching endpoints file for changes` when `watchFile` is `true`.
+
+In file-discovery mode, the gRPC health server (`--grpc-health-port`,
+default `9003`) accepts HTTP/2 keepalive pings without an active stream
+(`PermitWithoutStream: true`). Space client pings at least 10 seconds apart.
+With idle pings every 11 seconds, the connection stays ready for health
+checks without a `GOAWAY` (`too_many_pings`) on the third ping at about
+33 seconds.
 
 ### 4. Envoy config
 

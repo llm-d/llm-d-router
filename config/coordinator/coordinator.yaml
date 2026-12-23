@@ -40,7 +40,10 @@ server:
   listen_addr: ":8080"
 
   # Enable a pod-local vLLM Rust frontend for text requests with
-  # pipeline.worker_protocol: grpc. Both addresses must use 127.0.0.1
+  # pipeline.worker_protocol: grpc. For sgl-router, use engine: sglang,
+  # pipeline.worker_protocol: http for request lowering. Generation
+  # requires native SGLang HTTP prefill and decode support.
+  # Both addresses must use 127.0.0.1
   # and distinct ports reserved for the frontend and generation callback.
   # env: COORDINATOR_SERVER_LOOPBACK_ENGINE, COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR,
   #      COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR
@@ -92,6 +95,8 @@ server:
 
   # read_timeout caps how long the server waits for the full request body.
   # Long enough for HD images inlined as data URLs (~hundreds of KB).
+  # With SGLang HTTP loopback, read_timeout also limits worker metadata and
+  # health probe GETs. Nonpositive values select 30s for probes.
   read_timeout: 30s
 
   # drain_timeout is how long the coordinator keeps serving after SIGTERM before
@@ -201,6 +206,8 @@ pipeline:
   #   kv-sglang         - SGLang-style KV bootstrap
   #   kv-offloading     - vLLM OffloadingConnector P2P tier
   #   kv-none           - no KV transfer (non-disaggregated, e.g. [render, decode])
+  # For native HTTP POST /generate, use kv-sglang for both prefill and
+  # decode and end the pipeline with those two steps in that order.
   kv_connector: kv-shared-storage
 
   # kv_connector_params configures kv_connector; only kv-sglang takes any, and
