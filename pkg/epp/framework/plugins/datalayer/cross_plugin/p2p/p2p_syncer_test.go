@@ -21,10 +21,12 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"runtime/pprof"
 	"slices"
 	"strings"
@@ -33,6 +35,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,6 +50,7 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
@@ -109,6 +113,8 @@ func (p *staticPeers) Peers() []fwkdl.PeerMetadata {
 	defer p.mu.Unlock()
 	return append([]fwkdl.PeerMetadata(nil), p.peers...)
 }
+
+func (p *staticPeers) SelfID() types.NamespacedName { return types.NamespacedName{} }
 
 func (p *staticPeers) set(peers ...fwkdl.PeerMetadata) {
 	p.mu.Lock()
@@ -343,6 +349,163 @@ func TestKeyTakesItsTypeFromTheFirstEndpointWithAValue(t *testing.T) {
 	require.NoError(t, err)
 	a.syncer.apply(testStateKey, envelope{Replica: "peer-1", Pod: "peer", Values: map[string][]byte{testEndpointID: value}}, time.Now())
 	assert.Equal(t, int64(4), a.requests(testEndpointID), "a peer value decodes into the registered type")
+}
+
+func TestSequencedDecoderReleasesFirstWindowAfterDelete(t *testing.T) {
+	for _, protocol := range []string{protocolVersionV1, protocolVersionV2} {
+		t.Run(protocol, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+			s.protocolVersion = protocol
+			var payload weak.Pointer[uint64]
+			spec := h.spec()
+			spec.Read = func(string) fwkdl.Cloneable {
+				prompt := make([]uint64, 128)
+				payload = weak.Make(&prompt[0])
+				return makePrefixSet(0, prompt)
+			}
+			require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+			_, _, ok := s.PeerSnapshot(spec, testEndpointID)
+			require.True(t, ok)
+			require.NoError(t, s.Delete(t.Context(), spec.StateKey, testEndpointID))
+			runtime.GC()
+			assert.Nil(t, payload.Value(), "the decoder retained the first prompt")
+			runtime.KeepAlive(s)
+		})
+	}
+}
+
+func TestSequencedDecoderReleasesRejectedFirstWindow(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+	s.seqLimits.window = sequencedElementOverhead
+	var payload weak.Pointer[uint64]
+	spec := h.spec()
+	spec.Read = func(string) fwkdl.Cloneable {
+		prompt := make([]uint64, 128)
+		payload = weak.Make(&prompt[0])
+		return makePrefixSet(0, prompt)
+	}
+	require.ErrorIs(t, s.Set(t.Context(), spec, testEndpointID), errSequencedWindowTooLarge)
+	_, _, ok := s.PeerSnapshot(spec, testEndpointID)
+	require.False(t, ok)
+	runtime.GC()
+	assert.Nil(t, payload.Value(), "the decoder retained the first prompt")
+	runtime.KeepAlive(s)
+}
+
+type failingSequence struct {
+	*attrprefix.PrefixHashSet
+	err error
+}
+
+func (f *failingSequence) NewSequence(uint64, [][]byte) (fwkdl.SequencedValue, error) {
+	return nil, f.err
+}
+
+func TestSequencedDecoderRegistrationFailure(t *testing.T) {
+	cases := []struct {
+		name      string
+		returnErr error
+		wantErr   error
+	}{
+		{name: "error", returnErr: io.ErrUnexpectedEOF, wantErr: io.ErrUnexpectedEOF},
+		{name: "nil_prototype", wantErr: errNilDecoderPrototype},
+	}
+	for _, protocol := range []string{protocolVersionV1, protocolVersionV2} {
+		for _, tc := range cases {
+			t.Run(protocol+"_"+tc.name, func(t *testing.T) {
+				s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+				s.protocolVersion = protocol
+				link := &peerLink{}
+				if protocol == protocolVersionV2 {
+					link = newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
+				} else {
+					link.setProtocol(linkProtocolV1)
+				}
+				q := link.queue.Load()
+				s.linkList.Store(&[]*peerLink{link})
+
+				spec := h.spec()
+				spec.Read = func(string) fwkdl.Cloneable {
+					return &failingSequence{PrefixHashSet: makePrefixSet(0, []uint64{1}), err: tc.returnErr}
+				}
+				ids := []string{"x/a", "x/b"}
+				failures := s.SetBatch(t.Context(), spec, ids, time.Second)
+				for _, id := range ids {
+					require.ErrorIs(t, failures[id], tc.wantErr)
+					_, _, ok := s.PeerSnapshot(spec, id)
+					assert.False(t, ok)
+				}
+				assert.Empty(t, q.ch, "failed registration must not publish")
+
+				spec = h.spec()
+				require.Empty(t, s.SetBatch(t.Context(), spec, ids, time.Second))
+				assert.NotEmpty(t, q.ch, "retry must publish")
+				now := time.Now()
+				if protocol == protocolVersionV2 {
+					active, _ := s.applySequenceBatchV2(spec.StateKey, "peer-1", "peer", []*v2pb.SequencePage{{
+						EndpointId: "x/a", Epoch: 1, Base: 0, Start: 0, Elements: [][]byte{encodePrompt(42)},
+					}}, 0, now)
+					require.True(t, active)
+				} else {
+					raw, err := crossreplica.EncodeValue(makePrefixSet(0, []uint64{42}))
+					require.NoError(t, err)
+					s.apply(spec.StateKey, envelope{Replica: "peer-1", Values: map[string][]byte{"x/a": raw}}, now)
+				}
+				peer, _, ok := s.PeerSnapshot(spec, "x/a")
+				require.True(t, ok, "a later publish can register x/a")
+				assert.Equal(t, [][]uint64{{42}}, peer.(*attrprefix.PrefixHashSet).Prompts)
+				_, _, ok = s.PeerSnapshot(spec, "x/b")
+				assert.True(t, ok, "a later publish can register x/b")
+			})
+		}
+	}
+}
+
+type checkedSequence struct {
+	*attrprefix.PrefixHashSet
+	onNew func()
+}
+
+func (c *checkedSequence) NewSequence(base uint64, elems [][]byte) (fwkdl.SequencedValue, error) {
+	c.onNew()
+	empty, err := c.PrefixHashSet.NewSequence(base, elems)
+	if err != nil {
+		return nil, err
+	}
+	return &checkedSequence{PrefixHashSet: empty.(*attrprefix.PrefixHashSet), onNew: c.onNew}, nil
+}
+
+func TestSequencedDecoderReusedOutsideLocks(t *testing.T) {
+	for _, protocol := range []string{protocolVersionV1, protocolVersionV2} {
+		t.Run(protocol, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+			s.protocolVersion = protocol
+			calls := 0
+			spec := h.spec()
+			spec.Read = func(string) fwkdl.Cloneable {
+				return &checkedSequence{
+					PrefixHashSet: makePrefixSet(0, []uint64{1}),
+					onNew: func() {
+						calls++
+						if s.sendMu.TryLock() {
+							s.sendMu.Unlock()
+						} else {
+							t.Error("publisher holds sendMu during NewSequence")
+						}
+						if s.recvMu.TryLock() {
+							s.recvMu.Unlock()
+						} else {
+							t.Error("publisher holds recvMu during NewSequence")
+						}
+					},
+				}
+			}
+			require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+			require.NoError(t, s.Delete(t.Context(), spec.StateKey, testEndpointID))
+			require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+			assert.Equal(t, 1, calls, "existing decoder must be reused across delete and republish")
+		})
+	}
 }
 
 type checkedValue struct {
@@ -1215,6 +1378,29 @@ func (f *sentFrames) SendMsg(m any) error {
 	return nil
 }
 
+// releasingStream records whether the first message is still in memory when the
+// third one is sent.
+type releasingStream struct {
+	grpc.ClientStream
+	sent     int
+	first    weak.Pointer[byte]
+	retained bool
+	failErr  error
+}
+
+func (r *releasingStream) SendMsg(m any) error {
+	msg := m.([]byte)
+	switch r.sent {
+	case 0:
+		r.first = weak.Make(&msg[0])
+	case 2:
+		runtime.GC()
+		r.retained = r.first.Value() != nil
+	}
+	r.sent++
+	return r.failErr
+}
+
 func decodeEnvelope(t *testing.T, msg []byte) envelope {
 	t.Helper()
 	var env envelope
@@ -1257,11 +1443,92 @@ func TestSyncLinkReplacesQueuedValuesOnItsLinkOnly(t *testing.T) {
 	assert.Equal(t, encodedLoad(t, 6), decodeEnvelope(t, (<-reopenedQueue.ch).data).Values[testEndpointID])
 }
 
+func TestSyncLinkReleasesEachMessageOnceSent(t *testing.T) {
+	links := map[string]*peerLink{"v1": {}, "v2": newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
+	links["v1"].setProtocol(linkProtocolV1)
+	for name, link := range links {
+		t.Run(name, func(t *testing.T) {
+			a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+			values := make(map[string][]byte)
+			for i := range 4 {
+				// Two values exceed either protocol's limit, so each message holds one.
+				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
+			}
+			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+
+			stream := &releasingStream{}
+			require.NoError(t, a.syncer.syncLink(stream, link))
+			require.Equal(t, 4, stream.sent)
+			assert.False(t, stream.retained, "a sent message is held while later ones are encoded")
+		})
+	}
+}
+
+func TestSyncLinkStopsEncodingOnSendError(t *testing.T) {
+	boom := errors.New("stream closed")
+	links := map[string]*peerLink{"v1": {}, "v2": newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
+	links["v1"].setProtocol(linkProtocolV1)
+	for name, link := range links {
+		t.Run(name, func(t *testing.T) {
+			a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+			values := make(map[string][]byte)
+			for i := range 8 {
+				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
+			}
+			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			stream := &releasingStream{failErr: boom}
+			err := a.syncer.syncLink(stream, link)
+			runtime.ReadMemStats(&after)
+			require.ErrorIs(t, err, boom)
+			require.Equal(t, 1, stream.sent)
+
+			var fullBefore, fullAfter runtime.MemStats
+			runtime.ReadMemStats(&fullBefore)
+			require.NoError(t, a.syncer.syncLink(&releasingStream{}, link))
+			runtime.ReadMemStats(&fullAfter)
+			assert.Less(t, after.TotalAlloc-before.TotalAlloc, (fullAfter.TotalAlloc-fullBefore.TotalAlloc)/2)
+		})
+	}
+}
+
+func TestSyncLinkReturnsV2SingleFrameSendError(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.publish(t)
+	link := newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)
+
+	require.ErrorIs(t, a.syncer.syncLink(&brokenStream{}, link), io.EOF)
+}
+
+func TestEncodeValuesDoesNotEncodeValuesThatCannotFit(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	failures := make(map[string]error)
+	allocated := func(values map[string][]byte) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		require.NoError(t, a.syncer.encodeValues(testStateKey, values, failures, func([]byte) error { return nil }))
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	values := make(map[string][]byte)
+	var apart uint64
+	for i := range 8 {
+		endpointID := fmt.Sprintf("x/%d", i)
+		values[endpointID] = make([]byte, maxMessageBytes*3/5)
+		apart += allocated(map[string][]byte{endpointID: values[endpointID]})
+	}
+	together := allocated(values)
+	require.Empty(t, failures)
+	assert.Less(t, together, apart*3/2, "each value is encoded once")
+}
+
 func TestSyncLinkSkipsValuesAsOldAsTheirTTL(t *testing.T) {
 	const stateTTL = 30 * time.Second
 	a := newReplica(t, "a", stateTTL, 10*time.Second)
 	const longKey = fwkdl.StateKey("long")
-	a.syncer.registerSpec(fwkdl.CrossReplicaSpec{StateKey: longKey, StateTTL: 2 * stateTTL}, &attrconcurrency.InFlightLoad{})
+	require.NoError(t, a.syncer.registerSpec(fwkdl.CrossReplicaSpec{StateKey: longKey, StateTTL: 2 * stateTTL}, &attrconcurrency.InFlightLoad{}))
 	now := time.Now()
 	none := map[string]error{}
 	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, none, now.Add(-stateTTL))

@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -1345,9 +1347,12 @@ func TestV2SequenceSenderMixedV1B1B2LargeWindow(t *testing.T) {
 }
 
 func TestV2SequenceSenderSmallFrameFallsBackToSnapshot(t *testing.T) {
+	resetSequencedMetrics()
+	t.Cleanup(resetSequencedMetrics)
 	srv := newRecordingV2Server(t, "small", 4096,
 		v2pb.Capability_CAPABILITY_SNAPSHOTS, v2pb.Capability_CAPABILITY_SEQUENCED)
 	a := newV2Replica(t, "a", "127.0.0.1:0")
+	require.NoError(t, registerSequencedMetrics(prometheus.NewRegistry(), a.syncer))
 	a.peers.set(peerOf("small", srv.address()))
 	waitLinkCap(t, a, "small", v2CapSnapshot)
 
@@ -1369,6 +1374,9 @@ func TestV2SequenceSenderSmallFrameFallsBackToSnapshot(t *testing.T) {
 		StateKey: string(testPrefixStateKey),
 		Ranges:   []*v2pb.RepairRange{{EndpointId: testEndpointID, Epoch: 1, From: 0}},
 	})
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(seqRepairRequestsHandled.WithLabelValues("ignored")) == 1
+	}, eventually, tick)
 	a.loads.set(testEndpointID, 4)
 	a.publish(t)
 	require.Eventually(t, func() bool {

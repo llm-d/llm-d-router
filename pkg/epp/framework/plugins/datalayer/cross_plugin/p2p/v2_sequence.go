@@ -65,10 +65,11 @@ func defaultSequencedLimits() sequencedLimits {
 }
 
 type sequencedState struct {
-	epoch   uint64
-	want    uint64
-	retryAt time.Time
-	bytes   int64
+	gapStartedAt time.Time
+	epoch        uint64
+	want         uint64
+	retryAt      time.Time
+	bytes        int64
 	// rejected blocks updates at epoch after limit rejection or peer delete until TTL expiry.
 	rejected bool
 }
@@ -135,6 +136,17 @@ func (s *P2PSyncer) applySequenceBatchV2(
 	}
 	if len(repairs) > 1 || (len(repairs) == 1 && len(pages) > 1) {
 		repairs = finalizeRepairsLocked(byEndpoint, replica, repairs)
+	}
+	if s.metricsEnabled {
+		for _, r := range repairs {
+			seq := byEndpoint[r.GetEndpointId()][replica].seq
+			kind := "retry"
+			if seq.gapStartedAt.IsZero() {
+				seq.gapStartedAt = now
+				kind = "initial"
+			}
+			recordRepairRequested(string(key), kind)
+		}
 	}
 	return true, repairs
 }
@@ -328,6 +340,12 @@ func (s *P2PSyncer) applySequencePageLocked(
 	if newTip > tip {
 		rv.receivedAt = now
 		if newTip >= rv.seq.want {
+			if !rv.seq.gapStartedAt.IsZero() {
+				if d := now.Sub(rv.seq.gapStartedAt); d >= 0 {
+					recordRepairDuration(string(key), d)
+				}
+				rv.seq.gapStartedAt = time.Time{}
+			}
 			rv.seq.want = 0
 			rv.seq.retryAt = time.Time{}
 		} else {
@@ -339,10 +357,10 @@ func (s *P2PSyncer) applySequencePageLocked(
 	return nil, true
 }
 
-// minSequencedBytes computes a lower bound on the post-Advance window size so
-// Advance cannot allocate past the slot or byte cap, while still allowing
-// retractions in suffix to clear earlier prompts before measureSequencedLocked
-// enforces the exact retained limits.
+// minSequencedBytes counts the overhead of retained and new slots plus the
+// suffix payloads. The receiver rejects a page before Advance if these charges
+// alone exceed a limit. A retraction can clear a retained payload, so
+// measureSequencedLocked checks the exact retained size after Advance.
 func minSequencedBytes(curBase, tip, base uint64, suffix [][]byte, limit int64) (int64, bool) {
 	if limit <= 0 {
 		return 0, false
@@ -415,6 +433,7 @@ func (s *P2PSyncer) clearSequencedEpochLocked(replica string, rv *receivedValue,
 	rv.value = nil
 	rv.receivedAt = now
 	rv.seq.rejected = true
+	rv.seq.gapStartedAt = time.Time{}
 	rv.seq.want = 0
 	rv.seq.retryAt = time.Time{}
 	return hadValue

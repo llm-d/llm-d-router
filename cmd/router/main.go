@@ -207,7 +207,7 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 	coordmetrics.RecordBuildInfo(version.CommitSHA, version.BuildRef)
 	registerEPPMetrics(loaded.RawConfig, eng.Datastore(), gknn.Name)
 
-	podTransport, err := cfg.backend.podTransport()
+	podTransport, certWatcher, err := cfg.backend.podTransport()
 	if err != nil {
 		return err
 	}
@@ -258,12 +258,14 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 
 	onDrain := func() { drainPlugins(eng.PluginHandle()) }
 	// servingCtx ends when runRouter returns, after every component stopped.
-	engineComponent := component{name: "engine", run: eng.Start}
+	components := []component{{name: "engine", run: eng.Start}}
+	if certWatcher != nil {
+		components = append(components, component{name: "backend-cert-watcher", run: certWatcher.Start})
+	}
 	if mode == engine.RunModeNonK8s {
 		if cfg.coordinator.Server.MetricsCertDir != "" {
 			return errors.New("server.metrics_cert_dir is not supported with file discovery: the metrics server serves plain HTTP")
 		}
-		components := []component{engineComponent}
 		if cfg.coordinator.Server.MetricsPort > 0 {
 			addr := net.JoinHostPort(cfg.server.MetricsBindAddress, strconv.Itoa(cfg.coordinator.Server.MetricsPort))
 			mux := fileModeMetricsMux(cfg, eng)
@@ -281,7 +283,7 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 	if err != nil {
 		return err
 	}
-	return serve(ctx, srv, cfg.coordinator.Server, lis, nil, onDrain, component{name: "manager", run: mgr.Start}, engineComponent)
+	return serve(ctx, srv, cfg.coordinator.Server, lis, nil, onDrain, append(components, component{name: "manager", run: mgr.Start})...)
 }
 
 // newManager builds the controller manager and registers the engine and the
