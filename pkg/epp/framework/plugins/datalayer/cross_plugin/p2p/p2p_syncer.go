@@ -103,6 +103,9 @@ var errMessageTooLarge = errors.New("message exceeds the size limit")
 // errSyncLeaving stops snapshot encoding when a v2 syncer is leaving.
 var errSyncLeaving = errors.New("sync stopped while leaving")
 
+// errNilDecoderPrototype reports NewSequence returning nil without an error.
+var errNilDecoderPrototype = errors.New("nil decoder prototype")
+
 // publishStream is the one RPC between replicas: a stream of messages from
 // the replica that dials to the replica that listens.
 var publishStream = grpc.StreamDesc{StreamName: publishName, ClientStreams: true}
@@ -849,6 +852,9 @@ func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype fwkdl.Cl
 		// Keep the decoder without pinning the first window. Call the
 		// contributor outside the locks, even when publishing over v1.
 		empty, err := seq.NewSequence(0, nil)
+		if err == nil && empty == nil {
+			err = errNilDecoderPrototype
+		}
 		if err != nil {
 			return fmt.Errorf("p2p-syncer: create decoder for %q: %w", spec.StateKey, err)
 		}
