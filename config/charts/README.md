@@ -123,7 +123,7 @@ Linked mode deploys the router (`cmd/router`): the Coordinator pipeline and one 
 | --- | --- | --- | --- |
 | `passthrough` (default) | none | none | none |
 | `tokenize-once` | `render`, `decode` with `forward_prompt_token_ids: true` | `kv-none` | `router.linked.renderAddress` |
-| `disaggregated` | `prefill`, `decode`, after `render` when `router.linked.renderAddress` is set | `kv-nixl` | `router.epp.flags.allow-experimental-plugins=true` with the built-in EPP config |
+| `disaggregated` | `prefill`, `decode`. With `router.linked.renderAddress`: `render`, then `prefill` and `decode` with `forward_prompt_token_ids: true` | `kv-nixl` | `router.epp.flags.allow-experimental-plugins=true` with the built-in EPP config |
 
 ```bash
 helm install my-router ./config/charts/llm-d-router-linked \
@@ -142,6 +142,9 @@ In the disaggregated mode, the built-in EPP config has one scheduling profile fo
 | `server.secure_serving` | `router.linked.secureServing` |
 | `server.metrics_port` | `router.metricsPort` |
 | `server.metrics_endpoint_auth` | `router.monitoring.prometheus.auth.enabled` |
+| `server.http_allowed_paths` | `requestHandler.httpAllowedPaths` of the EPP config (`router.clientHTTPAdditionalPaths`) |
+| `server.grpc_allowed_methods` | `requestHandler.grpcAllowedMethods` of the EPP config (`router.epp.grpcAllowedMethods`) |
+| `server.body_fields_sanitization_policy` | `requestHandler.bodyFieldsSanitizationPolicy` of the EPP config (`router.epp.bodyFieldsSanitizationPolicy`) |
 | `tracing` | `router.tracing.enabled` |
 | `epp.config_file` | `router.epp.pluginsConfigFile` |
 | `epp.watch_config_file` | `router.epp.watchConfigFile` |
@@ -152,7 +155,13 @@ In the disaggregated mode, the built-in EPP config has one scheduling profile fo
 
 The chart also rejects `gateway`, `server.loopback`, `epp.config_text` and `epp.pool_name`.
 
-The EPP config of the engine comes from the same values as in the other charts: `router.epp.pluginsConfigFile`, `pluginsConfig`, `pluginsCustomConfig`, `sharedPlugins`, `parsers`, `metricsDataSource`, `watchConfigFile` and `crossReplica`. The chart rejects the values that have no effect on `cmd/router`: each `router.epp.flags` key other than `allow-experimental-plugins` and `feature-gates`, the other `router.epp.*` deployment values (`env`, `replicas`, `haMode`, `autoscaling`), `router.proxy`, `router.coordinator.enabled`, `router.coordinator.eppTopology=perRole`, `router.coordinator.roles.<role>.epp`, `router.callerAuth`, `router.latencyPredictor`, `router.tokenizer` and `router.inferencePool.create=true`.
+The EPP config of the engine comes from the same values as in the other charts: `router.epp.pluginsConfigFile`, `pluginsConfig`, `pluginsCustomConfig`, `sharedPlugins`, `parsers`, `metricsDataSource`, `watchConfigFile` and `crossReplica`. The front end of the router and the engine each check the path, the gRPC method and the body fields of a request. The chart copies the three `requestHandler` settings of the EPP config to the front end, so a custom path, a gRPC method or a sanitization policy needs one setting.
+
+`router.linked` configures the router Deployment. The chart does not read `router.epp.image` and `router.epp.resources`: set `router.linked.image` and `router.linked.resources`. The chart rejects these values, which have no effect on `cmd/router`:
+
+*   Each `router.epp.flags` key other than `allow-experimental-plugins` and `feature-gates`.
+*   The other `router.epp.*` values of the EPP Deployment: `replicas`, `haMode`, `autoscaling`, `podDisruptionBudget`, `env`, `podSecurityContext`, `securityContext`, `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`, `lifecycle`, `terminationGracePeriodSeconds`, `volumes`, `volumeMounts`, `extraContainerPorts`, `deploymentStrategy` and `minReadySeconds`. The error message names the `router.linked` value to use, when there is one.
+*   `router.proxy`, `router.coordinator.enabled`, `router.coordinator.eppTopology=perRole`, `router.coordinator.roles.<role>.epp`, `router.callerAuth`, `router.latencyPredictor`, `router.tokenizer`, `router.inferenceObjectives` and `router.inferencePool.create=true`.
 
 The replicas of the router (`router.linked.replicas`) are all active. With more than one replica, set `router.epp.crossReplica` to share the endpoint state:
 

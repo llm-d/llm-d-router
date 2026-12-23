@@ -22,9 +22,15 @@ router:
   # router.epp.pluginsConfigFile, pluginsConfig, pluginsCustomConfig,
   # sharedPlugins, watchConfigFile, crossReplica, parsers, metricsDataSource,
   # router.coordinator.roles, router.metricsPort, router.monitoring and
-  # router.tracing. router.epp.flags accepts allow-experimental-plugins and
-  # feature-gates only. The chart rejects the other router.epp.* values, a
-  # proxy, a Coordinator, the latency predictor and the tokenizer sidecar.
+  # router.tracing. router.clientHTTPAdditionalPaths, router.epp.grpcAllowedMethods
+  # and router.epp.bodyFieldsSanitizationPolicy also apply to the front end of
+  # the router. router.epp.flags accepts allow-experimental-plugins and
+  # feature-gates only.
+  #
+  # router.linked configures the router Deployment. The chart does not read
+  # router.epp.image and router.epp.resources, and it rejects the other
+  # router.epp.* values of the EPP Deployment, a proxy, a Coordinator, the
+  # latency predictor and the tokenizer sidecar.
   linked:
     # The pipeline of a request:
     #   passthrough    no pipeline step: the router selects a pod and forwards the request.
@@ -65,12 +71,13 @@ router:
     # those of the Coordinator (config/coordinator/coordinator.yaml) without gateway and
     # server.loopback, and the backend and epp blocks of cmd/router. The chart sets
     # server.listen_addr, server.metrics_port, server.secure_serving,
-    # server.metrics_endpoint_auth, tracing, epp.config_file, epp.watch_config_file,
-    # epp.allow_experimental_plugins, epp.feature_gates, epp.endpoint_selector and
-    # epp.endpoint_target_ports.
+    # server.metrics_endpoint_auth, server.http_allowed_paths, server.grpc_allowed_methods,
+    # server.body_fields_sanitization_policy, tracing, epp.config_file,
+    # epp.watch_config_file, epp.allow_experimental_plugins, epp.feature_gates,
+    # epp.endpoint_selector and epp.endpoint_target_ports.
     config: {}
 
-    # With router.epp.crossReplica.type=p2p, the chart renders a NetworkPolicy for the
+    # With router.epp.crossReplica.enabled=true and type=p2p, the chart renders a NetworkPolicy for the
     # router pods. It allows the p2p port from the router pods only, because that port has
     # no encryption and no authentication. It allows the inference port and the metrics
     # port from each source. extraIngress adds ingress rules.
@@ -80,8 +87,8 @@ router:
 
     extraArgs: []
     env: []
-    # The defaults of router.epp.resources. The chart sets GOMEMLIMIT from limits.memory, and the
-    # engine sets its default request body budget from GOMEMLIMIT.
+    # The chart sets GOMEMLIMIT from limits.memory, and the engine sets its default request
+    # body budget from GOMEMLIMIT.
     resources:
       requests:
         cpu: "8"
@@ -108,3 +115,7 @@ router:
     podAnnotations: {}
     podSecurityContext: {}
     securityContext: {}
+    # Volumes of the router pod and their mounts in the router container, for example for a
+    # file that server.cert_path, backend.ca_cert_path or epp.objectives_file of config names.
+    volumes: []
+    volumeMounts: []

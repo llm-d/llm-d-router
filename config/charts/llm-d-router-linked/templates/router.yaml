@@ -139,6 +139,9 @@ spec:
               readOnly: true
             - name: plugins-config-volume
               mountPath: /config
+            {{- with $linked.volumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -146,6 +149,9 @@ spec:
         - name: plugins-config-volume
           configMap:
             name: {{ $name }}
+        {{- with $linked.volumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- with $linked.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

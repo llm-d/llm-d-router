@@ -52,14 +52,26 @@ The pipeline steps: router.linked.config.pipeline.steps, or the steps of the mod
   {{- with $linked.renderAddress -}}
     {{- $steps = append $steps (dict "type" "render" "params" (dict "address" .)) -}}
   {{- end -}}
-  {{- if eq $mode "disaggregated" -}}
-    {{- $steps = concat $steps (list (dict "type" "prefill") (dict "type" "decode")) -}}
-  {{- else -}}
-    {{- /* Without the token IDs, the worker tokenizes the prompt a second time. */ -}}
-    {{- $steps = append $steps (dict "type" "decode" "params" (dict "forward_prompt_token_ids" true)) -}}
+  {{- range $type := ternary (list "prefill" "decode") (list "decode") (eq $mode "disaggregated") -}}
+    {{- $step := dict "type" $type -}}
+    {{- if $linked.renderAddress -}}
+      {{- /* Without the token IDs, the worker tokenizes the prompt a second time. */ -}}
+      {{- $_ := set $step "params" (dict "forward_prompt_token_ids" true) -}}
+    {{- end -}}
+    {{- $steps = append $steps $step -}}
   {{- end -}}
 {{- end -}}
 {{- toYaml $steps -}}
+{{- end -}}
+
+{{/*
+The server keys of the cmd/router config that the chart sets from the requestHandler field of the
+same name in the EPP config.
+*/}}
+{{- define "llm-d-router-linked.requestHandlerKeys" -}}
+http_allowed_paths: httpAllowedPaths
+grpc_allowed_methods: grpcAllowedMethods
+body_fields_sanitization_policy: bodyFieldsSanitizationPolicy
 {{- end -}}
 
 {{/*
@@ -76,6 +88,14 @@ The cmd/router config: router.linked.config with the pipeline of the mode and th
 {{- $_ = set $server "secure_serving" (eq (include "llm-d-router-linked.secureServing" .) "true") -}}
 {{- /* The same test as the RBAC of the metrics authentication in the library chart. */ -}}
 {{- $_ = set $server "metrics_endpoint_auth" (not (not .Values.router.monitoring.prometheus.auth.enabled)) -}}
+{{- /* The front end checks the path, the gRPC method and the body fields of a request before the engine does. */ -}}
+{{- $eppFiles := include "llm-d-epp.plugins-config-data" (dict "root" .) | fromYaml -}}
+{{- $handler := (index $eppFiles .Values.router.epp.pluginsConfigFile | default "{}" | fromYaml).requestHandler | default dict -}}
+{{- range $key, $field := (include "llm-d-router-linked.requestHandlerKeys" . | fromYaml) -}}
+  {{- with index $handler $field -}}
+    {{- $_ = set $server $key . -}}
+  {{- end -}}
+{{- end -}}
 {{- $_ = set $cfg "server" $server -}}
 {{- $pipeline := index $cfg "pipeline" | default dict -}}
 {{- $_ = set $pipeline "steps" (include "llm-d-router-linked.steps" . | fromYamlArray) -}}
@@ -114,24 +134,41 @@ config keys that the chart or cmd/router owns.
   {{- fail ".Values.router.modelServers.matchLabels is required: cmd/router selects the model server pods by these labels" -}}
 {{- end -}}
 {{- include "llm-d-router.validations.deprecations" . -}}
-{{- include "llm-d-router.validations.epp.inferenceObjectives" . -}}
+{{- include "llm-d-router.validations.epp.requestHandler" . -}}
 {{- $epp := $router.epp | default dict -}}
+{{- $noPool := "cmd/router selects the model server pods by router.modelServers.matchLabels" -}}
+{{- $noSidecar := "the router pod has no sidecar" -}}
+{{- /* Each entry is a values path with its test and the reason in the message. */ -}}
 {{- $unsupported := dict
-  "router.inferencePool.create" (ne $router.inferencePool.create false)
-  "router.callerAuth.secretName" (include "llm-d-router.callerAuth.secretName" .)
-  "router.proxy.enabled" (dig "enabled" false ($router.proxy | default dict))
-  "router.coordinator.enabled" (eq (include "llm-d-router.coordinator.enabled" .) "true")
-  "router.coordinator.eppTopology" (ne (toString (($router.coordinator | default dict).eppTopology | default "single")) "single")
-  "router.latencyPredictor.enabled" (dig "enabled" false ($router.latencyPredictor | default dict))
-  "router.tokenizer.enabled" (dig "enabled" false ($router.tokenizer | default dict))
-  "router.epp.haMode" $epp.haMode
-  "router.epp.autoscaling.enabled" (dig "enabled" false ($epp.autoscaling | default dict))
-  "router.epp.env" $epp.env
-  "router.epp.replicas" (ne (toString $epp.replicas) "1")
+  "router.inferencePool.create" (list (ne $router.inferencePool.create false) $noPool)
+  "router.inferenceObjectives" (list $router.inferenceObjectives "the release has no InferencePool: set epp.objectives_file in router.linked.config")
+  "router.callerAuth.secretName" (list (include "llm-d-router.callerAuth.secretName" .) "the pipeline calls the engine inside the router process, without a caller signature")
+  "router.proxy.enabled" (list (dig "enabled" false ($router.proxy | default dict)) "cmd/router sends each call to the pod that the engine selects")
+  "router.coordinator.enabled" (list (eq (include "llm-d-router.coordinator.enabled" .) "true") "cmd/router runs the Coordinator pipeline: use router.linked.mode and router.linked.config")
+  "router.coordinator.eppTopology" (list (ne (toString (($router.coordinator | default dict).eppTopology | default "single")) "single") "one engine schedules every role")
+  "router.latencyPredictor.enabled" (list (dig "enabled" false ($router.latencyPredictor | default dict)) $noSidecar)
+  "router.tokenizer.enabled" (list (dig "enabled" false ($router.tokenizer | default dict)) $noSidecar)
+  "router.epp.haMode" (list $epp.haMode "the replicas of the router are all active: use router.linked.replicas and router.epp.crossReplica")
+  "router.epp.autoscaling.enabled" (list (dig "enabled" false ($epp.autoscaling | default dict)) "use router.linked.replicas")
+  "router.epp.podDisruptionBudget.enabled" (list (dig "enabled" false ($epp.podDisruptionBudget | default dict)) "the chart renders no PodDisruptionBudget")
+  "router.epp.replicas" (list (ne (toString $epp.replicas) "1") "use router.linked.replicas")
 -}}
-{{- range $path, $set := $unsupported -}}
-  {{- if $set -}}
-    {{- fail (printf ".Values.%s is not supported in the llm-d-router-linked chart: configure the router with router.linked" $path) -}}
+{{- /* The router.epp values of the EPP Deployment that have an empty default. */ -}}
+{{- range $key := list "env" "podSecurityContext" "securityContext" "nodeSelector" "affinity" "tolerations" "topologySpreadConstraints" "priorityClassName" "podLabels" "podAnnotations" "lifecycle" "terminationGracePeriodSeconds" "volumes" "volumeMounts" -}}
+  {{- $_ := set $unsupported (printf "router.epp.%s" $key) (list (index $epp $key) (printf "use router.linked.%s" $key)) -}}
+{{- end -}}
+{{- range $key := list "extraContainerPorts" "deploymentStrategy" "minReadySeconds" -}}
+  {{- $_ := set $unsupported (printf "router.epp.%s" $key) (list (index $epp $key) "the router Deployment has no such value") -}}
+{{- end -}}
+{{- range $path, $entry := $unsupported -}}
+  {{- if first $entry -}}
+    {{- fail (printf ".Values.%s is not supported in the llm-d-router-linked chart: %s" $path (last $entry)) -}}
+  {{- end -}}
+{{- end -}}
+{{- $ownedLabels := merge (include "llm-d-router.labels" . | fromYaml) (include "llm-d-router.selectorLabels" . | fromYaml) -}}
+{{- range $key, $_ := $linked.podLabels -}}
+  {{- if hasKey $ownedLabels $key -}}
+    {{- fail (printf ".Values.router.linked.podLabels must not set chart-owned label %q" $key) -}}
   {{- end -}}
 {{- end -}}
 {{- range $name, $role := (($router.coordinator | default dict).roles | default dict) -}}
@@ -153,6 +190,9 @@ config keys that the chart or cmd/router owns.
   "server.secure_serving" "use router.linked.secureServing"
   "server.metrics_port" "use router.metricsPort"
   "server.metrics_endpoint_auth" "use router.monitoring.prometheus.auth.enabled"
+  "server.http_allowed_paths" "use router.clientHTTPAdditionalPaths, or requestHandler.httpAllowedPaths of a custom EPP config"
+  "server.grpc_allowed_methods" "use router.epp.grpcAllowedMethods, or requestHandler.grpcAllowedMethods of a custom EPP config"
+  "server.body_fields_sanitization_policy" "use router.epp.bodyFieldsSanitizationPolicy, or requestHandler.bodyFieldsSanitizationPolicy of a custom EPP config"
   "epp.config_file" "use router.epp.pluginsConfigFile"
   "epp.config_text" "use router.epp.pluginsConfig"
   "epp.watch_config_file" "use router.epp.watchConfigFile"
@@ -196,7 +236,7 @@ config keys that the chart or cmd/router owns.
 {{- end -}}
 {{- if eq $mode "disaggregated" -}}
   {{- include "llm-d-router.validations.roleValues" . -}}
-  {{- include "llm-d-router.validations.requiredRoles" (dict "root" . "epps" (list (dict "context" .)) "required" false "steps" $steps "stepsPath" ".Values.router.linked.config.pipeline.steps") -}}
+  {{- include "llm-d-router.validations.requiredRoles" (dict "root" . "epps" (list (dict "context" .)) "required" false "steps" $steps "stepsPath" (ternary ".Values.router.linked.config.pipeline.steps" ".Values.router.linked.mode=disaggregated" $stepsSet)) -}}
 {{- else -}}
   {{- range $step := $steps -}}
     {{- $stepType := toString (index $step "type") -}}

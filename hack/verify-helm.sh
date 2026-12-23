@@ -3186,7 +3186,11 @@ render_linked passthrough "${linked_args[@]}" --kube-version 1.30.0
 expect_linked "passthrough pipeline" "$(linked_router_config '.pipeline | to_entries | map(.key + "=" + (.value | length | tostring)) | join(",")')" "steps=0"
 expect_linked "endpoint selection" "$(linked_router_config '.epp.endpoint_selector + " " + (.epp.endpoint_target_ports | join(",")) + " " + .epp.config_file')" "app=llm-instance-gateway 8000 /config/default-plugins.yaml"
 expect_linked "server keys" "$(linked_router_config '.server | to_entries | map(.key + "=" + (.value | tostring)) | join(",")')" "listen_addr=:8080,metrics_endpoint_auth=true,metrics_port=9090,secure_serving=true"
-expect_linked "kinds without p2p" "$("${YQ}" -N '[.kind] | .[]' "${linked_output}" | sort -u | grep -Ec '^(NetworkPolicy|InferencePool|HorizontalPodAutoscaler|PodDisruptionBudget)$')" "0"
+expect_linked "kinds without p2p" "$("${YQ}" -N 'select(.kind != null) | .kind' "${linked_output}" | sort -u | paste -sd, -)" "ClusterRole,ClusterRoleBinding,ConfigMap,Deployment,Role,RoleBinding,Service,ServiceAccount"
+linked_checksum() {
+  "${YQ}" -N 'select(.kind == "Deployment") | .spec.template.metadata.annotations["checksum/config"]' "${linked_output}"
+}
+linked_passthrough_checksum="$(linked_checksum)"
 expect_linked "router container" "$("${YQ}" -N "${linked_router} | .image + \" \" + (.args | join(\" \")) + \" \" + .readinessProbe.httpGet.scheme + .readinessProbe.httpGet.path" "${linked_output}")" "ghcr.io/llm-d/llm-d-router:main --config /etc/router/router.yaml HTTPS/readyz"
 expect_linked "default preStop" "$("${YQ}" -N "${linked_router} | .lifecycle.preStop.sleep.seconds" "${linked_output}")" "15"
 expect_linked "env without watch and p2p" "$("${YQ}" -N "${linked_router} | .env | map(.name) | join(\",\")" "${linked_output}")" "NAMESPACE,POD_NAME,GOMEMLIMIT"
@@ -3207,12 +3211,17 @@ expect_linked "tokenize-once pipeline" "$(linked_router_config '.pipeline.kv_con
 expect_linked "tokenize-once profiles" "$(linked_epp_config '.schedulingProfiles | map(.name) | join(",")')" "default"
 
 render_linked disaggregated "${linked_disaggregated_args[@]}"
-expect_linked "disaggregated pipeline" "$(linked_router_config '.pipeline.kv_connector + " " + (.pipeline.steps | map(.type) | join(","))')" "kv-nixl prefill,decode"
+expect_linked "disaggregated pipeline" "$(linked_router_config '.pipeline.kv_connector + " " + (.pipeline.steps | map(.type + ":" + (has("params") | tostring)) | join(","))')" "kv-nixl prefill:false,decode:false"
 expect_linked "disaggregated profiles" "$(linked_epp_config '(.schedulingProfiles | map(.name) | join(",")) + " " + ([.plugins[] | select(.type == "header-profile-handler")] | length | tostring)')" "prefill,decode 1"
 expect_linked "experimental plugins" "$(linked_router_config '(.epp.allow_experimental_plugins | tostring) + " " + (.epp | has("feature_gates") | tostring)')" "true false"
 
 render_linked disaggregated-render "${linked_disaggregated_args[@]}" --set router.linked.renderAddress=http://render:8000
-expect_linked "disaggregated pipeline with render" "$(linked_router_config '.pipeline.steps | map(.type) | join(",")')" "render,prefill,decode"
+expect_linked "disaggregated pipeline with render" "$(linked_router_config '.pipeline.steps | map(.type + ":" + ((.params.forward_prompt_token_ids // false) | tostring)) | join(",")')" "render:false,prefill:true,decode:true"
+
+render_linked request-handler "${linked_args[@]}" --set 'router.clientHTTPAdditionalPaths[0]=/v1/custom' --set 'router.epp.grpcAllowedMethods[0]=/vllm.Control/GetModelInfo' --set router.epp.bodyFieldsSanitizationPolicy=reject \
+  --set 'router.linked.volumes[0].name=certs' --set 'router.linked.volumes[0].secret.secretName=router-certs' --set 'router.linked.volumeMounts[0].name=certs' --set 'router.linked.volumeMounts[0].mountPath=/certs'
+expect_linked "front end settings of the requestHandler" "$(linked_router_config '.server | (.http_allowed_paths | join(",")) + " " + (.grpc_allowed_methods | join(",")) + " " + .body_fields_sanitization_policy')" "/v1/custom /vllm.Control/GetModelInfo reject"
+expect_linked "volumes" "$("${YQ}" -N 'select(.kind == "Deployment") | .spec.template.spec | (.volumes | map(.name) | join(",")) + " " + (.containers[0].volumeMounts | map(.name + ":" + .mountPath) | join(","))' "${linked_output}")" "config,plugins-config-volume,certs config:/etc/router,plugins-config-volume:/config,certs:/certs"
 
 render_linked config-override "${linked_disaggregated_args[@]}" --set router.coordinator.roles.encode.enabled=true \
   --set router.linked.config.pipeline.kv_connector=kv-shared-storage --set 'router.linked.config.pipeline.steps[0].type=encode' \
@@ -3231,6 +3240,9 @@ expect_linked "NetworkPolicy ports" "$("${YQ}" -N 'select(.kind == "NetworkPolic
 
 render_linked p2p-no-network-policy "${linked_p2p_args[@]}" --set router.linked.networkPolicy.enabled=false
 expect_linked "NetworkPolicy off" "$("${YQ}" -N 'select(.kind == "NetworkPolicy") | .metadata.name' "${linked_output}")" ""
+
+render_linked p2p-null-network-policy "${linked_p2p_args[@]}" --set router.linked.networkPolicy=null
+expect_linked "NetworkPolicy for a null value" "$("${YQ}" -N 'select(.kind == "NetworkPolicy") | .spec.ingress | length' "${linked_output}")" "2"
 
 render_linked watch "${linked_args[@]}" --set router.epp.watchConfigFile=true --set router.epp.flags.feature-gates=flowControl=true
 linked_revision="$("${YQ}" -N "${linked_router} | .env[] | select(.name == \"EPP_STARTUP_CONFIG_REVISION\") | .value" "${linked_output}")"
@@ -3273,6 +3285,18 @@ EOF_LINKED_SCREENER
 render_linked local-coordination "${linked_args[@]}" -f "${linked_screener_values}"
 expect_linked "localCoordination of each screener" "$(linked_epp_config '.plugins | map(select(.type == "disaggregatedset-rollout-screener")) | map(.name + "=" + (.parameters.revisionGating | to_entries | map(.key + ":" + (.value | tostring)) | join("+"))) | join(",")')" "unset=localCoordination:true+mode:disabled,no-coordination=disableCoordination:true+mode:disabled,explicit=localCoordination:false+mode:disabled"
 
+# The router config of this render is the same as in the passthrough render.
+if [ "$(linked_checksum)" = "${linked_passthrough_checksum}" ]; then
+  echo "${linked_chart}: checksum/config does not change with the EPP config"
+  exit 1
+fi
+for other_chart in llm-d-router-gateway llm-d-router-standalone; do
+  expect_linked "${other_chart} does not set localCoordination" "$("${HELM}" template "${SCRIPT_ROOT}/config/charts/${other_chart}" "${linked_args[@]}" -f "${linked_screener_values}" | grep -c 'localCoordination: true')" "0"
+done
+
+render_linked custom-request-handler "${linked_args[@]}" -f "${linked_screener_values}" --set 'router.epp.pluginsConfig.requestHandler.httpAllowedPaths[0]=/v1/custom-config'
+expect_linked "front end path of a custom EPP config" "$(linked_router_config '.server.http_allowed_paths | join(",")')" "/v1/custom-config"
+
 # One call validates the objects of every render: each call loads the schemas again.
 if ! "${KUBECTL_VALIDATE}" "${linked_render_dir}" --local-crds "${TEMP_DIR}"; then
   echo "Kubectl validation failed for the ${linked_chart} chart"
@@ -3295,23 +3319,45 @@ expect_reject "${linked_chart}" ".Values.router.linked.mode=disaggregated uses t
 expect_reject "${linked_chart}" ".Values.router.coordinator.roles.prefill.epp is not supported in the llm-d-router-linked chart" "${linked_disaggregated_args[@]}" --set router.coordinator.roles.prefill.epp.replicas=2
 expect_reject "${linked_chart}" ".Values.router.epp.flags.v is not supported in the llm-d-router-linked chart" "${linked_args[@]}" --set router.epp.flags.v=4
 expect_reject "${linked_chart}" ".Values.router.coordinator.roles.decode must be enabled" "${linked_disaggregated_args[@]}" --set router.coordinator.roles.decode.enabled=false
+expect_reject "${linked_chart}" ".Values.router.linked.mode=disaggregated has the step type prefill, but .Values.router.coordinator.roles.prefill is not enabled" "${linked_disaggregated_args[@]}" --set router.coordinator.roles.prefill.enabled=false
+expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps has the step type encode, which requires .Values.router.linked.mode=disaggregated" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set 'router.linked.config.pipeline.steps[0].type=encode' --set 'router.linked.config.pipeline.steps[1].type=decode'
+expect_reject "${linked_chart}" ".Values.router.linked.podLabels must not set chart-owned label \"llm-d-router-linked\"" "${linked_args[@]}" --set router.linked.podLabels.llm-d-router-linked=x
+expect_reject "${linked_chart}" ".Values.router.epp.bodyFieldsSanitizationPolicy must be one of" "${linked_args[@]}" --set router.epp.bodyFieldsSanitizationPolicy=drop
 expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps has the step type encode" "${linked_disaggregated_args[@]}" --set 'router.linked.config.pipeline.steps[0].type=encode' --set 'router.linked.config.pipeline.steps[1].type=decode'
 expect_reject "${linked_chart}" ".Values.router.linked.mode=disaggregated requires the built-in default-plugins.yaml" "${linked_disaggregated_args[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml
-# Each line is a values path that the chart rejects and a --set argument that sets it.
-while read -r linked_path linked_setting; do
-  expect_reject "${linked_chart}" ".Values.${linked_path} is not supported in the llm-d-router-linked chart" "${linked_args[@]}" --set "${linked_setting}"
+# Each line is a values path that the chart rejects, a --set argument that sets it, and the start of the reason in the message.
+while read -r linked_path linked_setting linked_reason; do
+  expect_reject "${linked_chart}" ".Values.${linked_path} is not supported in the llm-d-router-linked chart: ${linked_reason}" "${linked_args[@]}" --set "${linked_setting}"
 done <<'EOF_LINKED_UNSUPPORTED'
-router.inferencePool.create router.inferencePool.create=true
-router.callerAuth.secretName router.callerAuth.secretName=caller
-router.proxy.enabled router.proxy.enabled=true
-router.coordinator.enabled router.coordinator.enabled=true
-router.coordinator.eppTopology router.coordinator.eppTopology=perRole
-router.latencyPredictor.enabled router.latencyPredictor.enabled=true
-router.tokenizer.enabled router.tokenizer.enabled=true
-router.epp.haMode router.epp.haMode=active-active
-router.epp.autoscaling.enabled router.epp.autoscaling.enabled=true
-router.epp.env router.epp.env[0].name=A
-router.epp.replicas router.epp.replicas=2
+router.inferencePool.create router.inferencePool.create=true cmd/router selects the model server pods
+router.inferenceObjectives router.inferenceObjectives[0].name=a the release has no InferencePool
+router.callerAuth.secretName router.callerAuth.secretName=caller the pipeline calls the engine inside the router process
+router.proxy.enabled router.proxy.enabled=true cmd/router sends each call to the pod
+router.coordinator.enabled router.coordinator.enabled=true cmd/router runs the Coordinator pipeline
+router.coordinator.eppTopology router.coordinator.eppTopology=perRole one engine schedules every role
+router.latencyPredictor.enabled router.latencyPredictor.enabled=true the router pod has no sidecar
+router.tokenizer.enabled router.tokenizer.enabled=true the router pod has no sidecar
+router.epp.haMode router.epp.haMode=active-active the replicas of the router are all active
+router.epp.autoscaling.enabled router.epp.autoscaling.enabled=true use router.linked.replicas
+router.epp.podDisruptionBudget.enabled router.epp.podDisruptionBudget.enabled=true the chart renders no PodDisruptionBudget
+router.epp.replicas router.epp.replicas=2 use router.linked.replicas
+router.epp.env router.epp.env[0].name=A use router.linked.env
+router.epp.podSecurityContext router.epp.podSecurityContext.runAsNonRoot=true use router.linked.podSecurityContext
+router.epp.securityContext router.epp.securityContext.readOnlyRootFilesystem=true use router.linked.securityContext
+router.epp.nodeSelector router.epp.nodeSelector.a=b use router.linked.nodeSelector
+router.epp.affinity router.epp.affinity.nodeAffinity.a=b use router.linked.affinity
+router.epp.tolerations router.epp.tolerations[0].key=a use router.linked.tolerations
+router.epp.topologySpreadConstraints router.epp.topologySpreadConstraints[0].maxSkew=1 use router.linked.topologySpreadConstraints
+router.epp.priorityClassName router.epp.priorityClassName=high use router.linked.priorityClassName
+router.epp.podLabels router.epp.podLabels.a=b use router.linked.podLabels
+router.epp.podAnnotations router.epp.podAnnotations.a=b use router.linked.podAnnotations
+router.epp.lifecycle router.epp.lifecycle.preStop.sleep.seconds=1 use router.linked.lifecycle
+router.epp.terminationGracePeriodSeconds router.epp.terminationGracePeriodSeconds=10 use router.linked.terminationGracePeriodSeconds
+router.epp.volumes router.epp.volumes[0].name=a use router.linked.volumes
+router.epp.volumeMounts router.epp.volumeMounts[0].name=a use router.linked.volumeMounts
+router.epp.extraContainerPorts router.epp.extraContainerPorts[0].name=a the router Deployment has no such value
+router.epp.deploymentStrategy router.epp.deploymentStrategy.type=Recreate the router Deployment has no such value
+router.epp.minReadySeconds router.epp.minReadySeconds=5 the router Deployment has no such value
 EOF_LINKED_UNSUPPORTED
 # Each line is a config key that the chart rejects and a --set argument, relative to router.linked.config, that sets it.
 while read -r linked_path linked_setting; do
@@ -3324,6 +3370,9 @@ server.listen_addr server.listen_addr=:1
 server.secure_serving server.secure_serving=false
 server.metrics_port server.metrics_port=1
 server.metrics_endpoint_auth server.metrics_endpoint_auth=false
+server.http_allowed_paths server.http_allowed_paths[0]=/v1/custom
+server.grpc_allowed_methods server.grpc_allowed_methods[0]=/a.B/C
+server.body_fields_sanitization_policy server.body_fields_sanitization_policy=reject
 epp.config_file epp.config_file=/x
 epp.config_text epp.config_text=x
 epp.watch_config_file epp.watch_config_file=true
