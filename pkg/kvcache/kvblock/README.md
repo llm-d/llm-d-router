@@ -25,13 +25,14 @@ subscriber writes.
 
 ## Backends
 
-`NewIndex` selects a backend from `IndexConfig` (first configured wins):
+`NewIndex` evaluates `IndexConfig` in precedence order (`CostAwareMemoryConfig`,
+`RedisConfig`, `InMemoryConfig`) and selects the first configured backend:
 
 | Backend | Constructor | Use |
 |---------|-------------|-----|
-| In-memory | `NewInMemoryIndex` | Single-replica, LRU-bounded local index. |
 | Cost-aware memory | `NewCostAwareMemoryIndex` | Local index with cost-aware eviction. |
 | Redis | `NewRedisIndex` | Shared index across EPP replicas (Redis-protocol server). |
+| In-memory | `NewInMemoryIndex` | Single-replica, count-bounded local index using SIEVE eviction. |
 
 Two decorators wrap any backend: `NewTracedIndex` adds OpenTelemetry spans
 (no-op when tracing is off) and `NewInstrumentedIndex` records the
@@ -39,10 +40,12 @@ Two decorators wrap any backend: `NewTracedIndex` adds OpenTelemetry spans
 
 ## Grouped (HMA) Entries
 
-`GroupCatalog` tracks group identity for heterogeneous-memory-aware (HMA)
-models, where a block may be announced by a group of engines; eviction is
-reference-counted at the group level so a block is removed only once no group
-still references it.
+`GroupCatalog` stores per-pod KV-cache group metadata (`Kind`, `BlockSize`,
+`SlidingWindowSize`) keyed by `(podID, GroupID)` for vLLM KV-cache groups in
+heterogeneous-memory-aware (HMA) models. `Index` stores per-group `PodEntry`
+values (`HasGroup`, `GroupIdx`), so evicting one group removes only that
+group's `PodEntry`. Cross-scope deduplication reference counting runs in
+[`kvevents`](../../kvevents/README.md).
 
 ## Key Types
 
