@@ -180,25 +180,3 @@ func TestValidateProfileName(t *testing.T) {
 		})
 	}
 }
-
-func TestResolveDataKey(t *testing.T) {
-	key := NewDataKey("match-info", "approx")
-	withDefault := NewEppHandle(context.Background(), nil, WithDefaultProducerName(key, "precise"))
-	tests := []struct {
-		name         string
-		handle       Handle
-		producerName string
-		want         DataKey
-	}{
-		{name: "named_producer", handle: withDefault, producerName: "other", want: NewDataKey("match-info", "other")},
-		{name: "named_default_producer", handle: withDefault, producerName: "approx", want: key},
-		{name: "omitted_name", handle: withDefault, want: NewDataKey("match-info", "precise")},
-		{name: "omitted_name_without_handle_default", handle: NewEppHandle(context.Background(), nil), want: key},
-		{name: "omitted_name_without_handle", want: key},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, ResolveDataKey(test.handle, "consumer", key, test.producerName))
-		})
-	}
-}

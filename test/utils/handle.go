@@ -107,7 +107,3 @@ func NewTestHandle(ctx context.Context) plugin.Handle {
 func (h *testHandle) SchedulingProfileNames() sets.Set[string] {
 	return h.schedulingProfileNames
 }
-
-func (h *testHandle) DefaultProducerName(plugin.DataKey) string {
-	return ""
-}

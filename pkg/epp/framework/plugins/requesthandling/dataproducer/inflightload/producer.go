@@ -73,9 +73,9 @@ type Config struct {
 	// non-negative. Unset means no cap.
 	MaxEstimatedOutputTokens *int64 `json:"maxEstimatedOutputTokens,omitempty"`
 	// PrefixMatchInfoProducerName selects which prefix-cache producer's
-	// PrefixCacheMatchInfo to read for the cached-prefix discount. Empty reads
-	// Handle.DefaultProducerName, or the approximate-prefix producer when the
-	// handle names none.
+	// PrefixCacheMatchInfo to read for the cached-prefix discount. Empty defaults
+	// to the approximate-prefix producer; set it to a precise-prefix-cache
+	// producer's instance name to discount against precise cache state instead.
 	PrefixMatchInfoProducerName string `json:"prefixMatchInfoProducerName,omitempty"`
 	// SyncCrossReplicaState controls whether this producer's in-flight load is
 	// synchronized across EPP replicas when a cross-replica syncer is configured.
@@ -214,7 +214,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
 		syncDK:                    syncDK,
-		prefixMatchInfoDK:         fwkplugin.ResolveDataKey(handle, name, attrprefix.PrefixCacheMatchInfoDataKey, cfg.PrefixMatchInfoProducerName),
+		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
 		uncachedRequestTokensDk:   attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name),
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
 		syncCrossReplicaState:     syncCrossReplicaState,

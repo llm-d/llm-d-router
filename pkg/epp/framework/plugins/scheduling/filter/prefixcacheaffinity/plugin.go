@@ -196,7 +196,7 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 	p := &Plugin{
 		typedName:                    fwkplugin.TypedName{Type: PluginType, Name: name},
 		config:                       config,
-		prefixMatchDataKey:           fwkplugin.ResolveDataKey(handle, name, attrprefix.PrefixCacheMatchInfoDataKey, config.PrefixMatchInfoProducerName),
+		prefixMatchDataKey:           attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(config.PrefixMatchInfoProducerName),
 		latencyPredictionInfoDataKey: attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(config.LatencyPredictionInfoProducerName),
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
 		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName(name),

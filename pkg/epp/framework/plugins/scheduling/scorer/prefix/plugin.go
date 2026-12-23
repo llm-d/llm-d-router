@@ -84,7 +84,6 @@ func PrefixCachePluginFactory(name string, decoder *json.Decoder, handle plugin.
 	if err != nil {
 		return nil, err
 	}
-	p.prefixMatchDataKey = plugin.ResolveDataKey(handle, name, attrprefix.PrefixCacheMatchInfoDataKey, cfg.PrefixMatchInfoProducerName)
 
 	if cfg.MatchLengthWeight < 0.0 || cfg.MatchLengthWeight > 1.0 {
 		return nil, fmt.Errorf("matchLengthWeight must be between 0.0 and 1.0, got %f", cfg.MatchLengthWeight)

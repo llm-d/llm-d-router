@@ -24,6 +24,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -39,10 +40,6 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
-	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
-	reqdataprodprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix"
-	preciseproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
@@ -191,32 +188,58 @@ func makePodListFunc(ds datastore.Datastore) func() []types.NamespacedName {
 	}
 }
 
-// defaultPrefixProducer returns the producer whose PrefixCacheMatchInfo consumers read when
-// their configuration names none: a precise-prefix-cache-producer that is the only prefix
-// cache producer in plugins. It returns "" otherwise, which leaves them on the approximate
-// producer. A lone burst-prefix-cache-producer does not qualify because it reports a full
-// match on the replica it assigned, whether or not that replica holds the prefix.
-func defaultPrefixProducer(plugins []configapiv1.PluginSpec) string {
-	name := ""
-	for _, spec := range plugins {
-		switch spec.Type {
-		case preciseproducer.PluginType:
-			if name != "" {
-				return ""
+// defaultKeyAliaser is a producer that can also publish its data under the
+// default key of the data type.
+type defaultKeyAliaser interface {
+	EnableDefaultKeyAlias(defaultKey fwkplugin.DataKey)
+}
+
+// enableDefaultKeyAliases lets a producer also serve a default key that no
+// plugin produces, when it is the only plugin that produces the data type.
+// Consumers that read the default key then get its data instead of an
+// auto-created producer's. Producers opt in through defaultKeyAliaser.
+//
+// defaultProducerRegistry maps a default data key to its producer type.
+func enableDefaultKeyAliases(defaultProducerRegistry map[string]string, handle fwkplugin.Handle, logger logr.Logger) {
+	for defaultKeyStr, producerType := range defaultProducerRegistry {
+		var defaultKey fwkplugin.DataKey
+		var producers []fwkplugin.Plugin
+		produced := false
+		for _, p := range handle.GetAllPlugins() {
+			producer, ok := p.(fwkplugin.ProducerPlugin)
+			if !ok {
+				continue
 			}
-			name = spec.Name
-		case reqdataprodprefix.ApproxPrefixCachePluginType, reqdataprodprefix.MultiClusterPluginType, burstprefix.PluginType:
-			return ""
+			sameType := false
+			for key := range producer.Produces() {
+				produced = produced || key.String() == defaultKeyStr
+				// A default key's producer name is its registry type, so the two are
+				// equal only when the data types match.
+				if k := key.WithNonEmptyProducerName(producerType); k.String() == defaultKeyStr {
+					defaultKey, sameType = k, true
+				}
+			}
+			if sameType {
+				producers = append(producers, p)
+			}
+		}
+		if produced || len(producers) != 1 {
+			continue
+		}
+		if aliaser, ok := producers[0].(defaultKeyAliaser); ok {
+			aliaser.EnableDefaultKeyAlias(defaultKey)
+			logger.Info("Producer also publishes under the default data key because no other plugin produces this data type",
+				"producer", producers[0].TypedName().String(), "dataKey", defaultKeyStr)
 		}
 	}
-	return name
 }
 
 // InstantiateConfig instantiates plugins, adds an optional extraDiscovery
-// plugin, creates missing data producers, orders the producer DAG, registers
-// datalayer dependencies on dlRuntime, and populates rcCfg (or creates one when
-// nil). It returns an error when extraDiscovery or the built-in poll-status
-// producer shares a name with an existing plugin on the handle.
+// plugin, aliases default data keys, creates missing data producers, orders the
+// producer DAG, registers datalayer dependencies on dlRuntime, and populates
+// rcCfg (or creates one when nil). It returns an error when extraDiscovery or
+// the built-in poll-status producer shares a name with an existing plugin on the
+// handle.
 func InstantiateConfig(
 	ctx context.Context,
 	rawConfig *configapiv1.EndpointPickerConfig,
@@ -234,8 +257,7 @@ func InstantiateConfig(
 	handle := fwkplugin.NewEppHandle(ctx, makePodListFunc(ds),
 		fwkplugin.WithMetricsRecorder(ctrlmetrics.Registry),
 		fwkplugin.WithRefreshMetricsInterval(refreshMetricsInterval),
-		fwkplugin.WithSchedulingProfileNames(loader.SchedulingProfileNames(rawConfig)),
-		fwkplugin.WithDefaultProducerName(attrprefix.PrefixCacheMatchInfoDataKey, defaultPrefixProducer(rawConfig.Plugins)))
+		fwkplugin.WithSchedulingProfileNames(loader.SchedulingProfileNames(rawConfig)))
 	cfg, err := loader.InstantiateAndConfigure(rawConfig, handle, logger)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load the configuration - %w", err)
@@ -257,6 +279,10 @@ func InstantiateConfig(
 	if err := addUniquePlugin(datalayer.NewPollStatusProducer(cfg.DataConfig)); err != nil {
 		return nil, nil, nil, err
 	}
+
+	// Must run before missing producers are created, so that an aliased default key
+	// does not get an auto-created producer.
+	enableDefaultKeyAliases(fwkplugin.DefaultProducerRegistry, handle, logger)
 
 	// Auto-create any DataProducer plugins that are needed by consumers already in
 	// the config but not yet satisfied by an existing producer.

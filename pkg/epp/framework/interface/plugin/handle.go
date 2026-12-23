@@ -24,7 +24,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // Handle provides plugins a set of standard data and tools to work with
@@ -58,11 +57,6 @@ type Handle interface {
 	// profiles, so plugin factories can validate parameters that name a
 	// profile. It is empty when the profiles are not known.
 	SchedulingProfileNames() sets.Set[string]
-
-	// DefaultProducerName returns the name of the producer that consumers of key
-	// read when their configuration names none. It is empty when they read key's
-	// own default producer.
-	DefaultProducerName(key DataKey) string
 }
 
 // HandlePlugins defines a set of APIs to work with instantiated plugins
@@ -92,7 +86,6 @@ type eppHandle struct {
 	crossReplicaSyncer     Plugin
 	refreshMetricsInterval time.Duration
 	schedulingProfileNames sets.Set[string]
-	defaultProducerNames   map[DataKey]string
 }
 
 // Context returns a context the plugins can use, if they need one
@@ -162,11 +155,6 @@ func (h *eppHandle) SchedulingProfileNames() sets.Set[string] {
 	return h.schedulingProfileNames
 }
 
-// DefaultProducerName returns the producer set for key with WithDefaultProducerName.
-func (h *eppHandle) DefaultProducerName(key DataKey) string {
-	return h.defaultProducerNames[key]
-}
-
 // HandleOption configures an eppHandle constructed via NewEppHandle.
 type HandleOption func(*eppHandle)
 
@@ -193,17 +181,6 @@ func WithRefreshMetricsInterval(interval time.Duration) HandleOption {
 func WithSchedulingProfileNames(names sets.Set[string]) HandleOption {
 	return func(h *eppHandle) {
 		h.schedulingProfileNames = names
-	}
-}
-
-// WithDefaultProducerName sets the producer name advertised to consumers of key
-// via Handle.DefaultProducerName.
-func WithDefaultProducerName(key DataKey, name string) HandleOption {
-	return func(h *eppHandle) {
-		if h.defaultProducerNames == nil {
-			h.defaultProducerNames = map[DataKey]string{}
-		}
-		h.defaultProducerNames[key] = name
 	}
 }
 
@@ -244,18 +221,4 @@ func ValidateProfileName(handle Handle, name string) error {
 		return nil
 	}
 	return fmt.Errorf("scheduling profile '%s' is not defined", name)
-}
-
-// ResolveDataKey returns the key the named consumer reads for key. producerName
-// is the producer its configuration names. When that is empty, the key names the
-// handle's DefaultProducerName, or stays key when the handle has none.
-func ResolveDataKey(handle Handle, consumer string, key DataKey, producerName string) DataKey {
-	if producerName == "" && handle != nil {
-		producerName = handle.DefaultProducerName(key)
-		if producerName != "" {
-			log.FromContext(handle.Context()).Info("Consumer names no producer, reading the configured one",
-				"plugin", consumer, "dataKey", key.WithNonEmptyProducerName(producerName).String())
-		}
-	}
-	return key.WithNonEmptyProducerName(producerName)
 }
