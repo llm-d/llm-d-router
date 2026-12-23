@@ -313,6 +313,118 @@ The router supports multiple High Availability (HA) modes:
    - **GKE Preferred Backends (Gateway Mode, Recommended on GKE)**: Uses GKE `GCPBackendPolicy` (`PREFERRED` and `DEFAULT` tiers) and `HealthCheckPolicy` for warm-standby failover and rate/capacity spillover; see [GKE Preferred Backends (Gateway Mode)](#gke-preferred-backends-gateway-mode).
    - **Leader Election with Fail-Open**: Uses Kubernetes `coordination.k8s.io/Lease` coordination so only the elected leader serves inference extension requests while standby pods remain out of rotation until acquiring the lease; see [Leader Election and Fail-Open](#leader-election-and-fail-open).
 
+### Upgrading the EPP
+
+Use this procedure for EPP **Deployment** upgrades in the standalone and gateway
+charts. For `priority-routing` and `gke-preferred-backends`, see
+[Upgrading a StatefulSet Mode](#upgrading-a-statefulset-mode).
+For changes that reload in place, see [Hot reload scheduling profiles](../config/charts/README.md#hot-reload-scheduling-profiles).
+
+#### Check the target release
+
+Use the target version of the installed chart. Supply the complete configuration
+in `values.yaml`, including the target EPP image. If the release relied on the
+chart to infer its HA mode, [set `router.epp.haMode` explicitly](../config/charts/README.md#migrating-to-an-explicit-routerepphamode)
+before rendering the upgrade.
+
+Record the last working Helm revision and the current EPP pods.
+The example uses the standalone chart with `router.inferencePool.create: false`.
+For either chart, use the EPP Deployment name and the selector from the
+`SELECTOR` column of its wide output.
+
+```bash
+ns=default
+release=my-router
+chart=./config/charts/llm-d-router-standalone
+epp=my-router-epp
+helm history "$release" -n "$ns"
+kubectl -n "$ns" get deployment "$epp" -o wide
+selector=llm-d-router-standalone=my-router-epp
+kubectl -n "$ns" get pods -l "$selector" -L pod-template-hash
+helm dependency build "$chart"
+helm template "$release" "$chart" -n "$ns" --is-upgrade -f values.yaml
+```
+
+Set `revision` to the last working revision and check its update strategy with
+`helm get manifest "$release" -n "$ns" --revision "$revision"`. A rollback restores
+that strategy. With two `leader-elected` replicas, `maxUnavailable: 1` and
+`maxSurge: 0` can [stall the rollback](../config/charts/README.md#multi-replica-epp-and-helm---wait).
+
+Check each rendered EPP Deployment's [update strategy](../config/charts/README.md#epp-update-strategies)
+and container arguments. Run `helm upgrade` once per release. If any EPP has
+`--ha-enable-leader-election=true`, use the command under
+[Upgrade with leader election](#upgrade-with-leader-election). Verify each
+Deployment according to its own mode, including [per-role EPPs](../config/charts/README.md#roles-and-the-epp-config).
+Monitor requests through the normal client route throughout the rollout.
+
+Schedule a maintenance window for `Recreate`. The gap in EPP scheduling includes
+old pod shutdown, replacement startup, any leader election, and endpoint propagation.
+A Gateway or separate Envoy service configured for [fail-open](#leader-election-and-fail-open)
+can bypass EPP during that gap. An Envoy sidecar exits with its EPP pod, so
+requests can fail when no pod is available.
+
+#### Upgrade without leader election
+
+For the default rolling update, reserve capacity for one extra pod even for a
+**single replica**. For **all-active**, also check [plugin state sharing](#synced-vs-unsynced-state)
+across versions.
+
+```bash
+helm upgrade "$release" "$chart" -n "$ns" -f values.yaml --wait --timeout 5m
+```
+
+Check the rollout for each EPP without leader election.
+
+```bash
+kubectl -n "$ns" rollout status deployment/"$epp" --timeout=5m
+```
+
+Expect one Ready pod for a single replica or all desired replicas Ready for
+all-active. Verify that the target image serves requests.
+
+#### Upgrade with leader election
+
+Check which pod holds the Lease before starting. Plan for a handover gap even
+with the [rolling override](../config/charts/README.md#multi-replica-epp-and-helm---wait).
+For multiple replicas, omit `--wait` and options that enable it implicitly
+(`--atomic` in Helm 3 or `--rollback-on-failure` in Helm 4). Check the other
+release resources separately.
+
+```bash
+kubectl -n "$ns" get leases
+helm upgrade "$release" "$chart" -n "$ns" -f values.yaml
+```
+
+Repeat these checks until the new leader serves traffic and the old pods
+exit, or until your upgrade deadline expires. The old leader can still be
+Ready when Helm returns.
+
+```bash
+kubectl -n "$ns" get deployment "$epp" -o wide
+kubectl -n "$ns" get rs,pods -l "$selector" -o wide -L pod-template-hash
+kubectl -n "$ns" get leases
+kubectl -n "$ns" get endpointslice -l "kubernetes.io/service-name=$epp" \
+  -o jsonpath='{range .items[*].endpoints[?(@.conditions.ready==true)]}{.targetRef.name}{"\n"}{end}'
+```
+
+Check that all desired replicas are up to date and the old pods have exited.
+Match the pods to the target ReplicaSet by `pod-template-hash` and check its
+image. The Deployment should have one Ready replica. The Ready endpoint should
+name the pod holding the EPP Lease. Send a request and confirm the new leader
+processed it in the EPP logs or metrics, since fail-open can mask a routing failure.
+
+#### Roll back
+
+If the rollout stalls or requests still fail after the expected disruption,
+restore the recorded revision of the entire Helm release.
+
+```bash
+helm rollback "$release" "$revision" -n "$ns"
+```
+
+Repeat the checks for the restored mode and image. A rollback that uses
+`Recreate` also interrupts EPP scheduling.
+
 ### Synced vs. Unsynced State
 
 When running multiple EPP replicas, plugins differ in whether and how they share state across pods:
