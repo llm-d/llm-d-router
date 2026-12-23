@@ -239,9 +239,14 @@ func TestConfigDebug_TrustedCallerAuth(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var caller, before *configapiv1.EndpointPickerConfig
 			eng := newRawConfigDebugEngine(t, func(cfg *configapiv1.EndpointPickerConfig) {
 				cfg.RequestHandler = &configapiv1.RequestHandlerConfig{TrustedCallerAuth: &tt.auth}
+				caller, before = cfg, cfg.DeepCopy()
 			})
+			require.Equal(t, before.RequestHandler.TrustedCallerAuth, caller.RequestHandler.TrustedCallerAuth)
+			// Defaulting can add plugins to the caller's configuration.
+			require.Subset(t, caller.Plugins, before.Plugins)
 			handler := eng.ConfigDebugHandler()
 			require.NotNil(t, handler)
 			body := getConfig(handler).Body.String()

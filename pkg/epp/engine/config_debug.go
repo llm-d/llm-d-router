@@ -70,12 +70,12 @@ func (e *Engine) publishConfig(cfg *configapiv1.EndpointPickerConfig) {
 }
 
 // publishReloadedConfig publishes the startup configuration with the scheduling
-// profiles of applied. A reload can otherwise change only plugin parameters,
-// which are never shown. The startup configuration also lists the plugins added
-// by defaulting.
-func (e *Engine) publishReloadedConfig(applied *configapiv1.EndpointPickerConfig) {
+// profiles of an applied reload. A reload can otherwise change only plugin
+// parameters, which are never shown. The startup configuration also lists the
+// plugins added by defaulting.
+func (e *Engine) publishReloadedConfig(profiles []configapiv1.SchedulingProfile) {
 	cfg := *e.rawConfig
-	cfg.SchedulingProfiles = applied.SchedulingProfiles
+	cfg.SchedulingProfiles = profiles
 	e.publishConfig(&cfg)
 }
 

@@ -479,8 +479,8 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	adminHandlers := eng.AdminHandlers()
 	if !opts.MetricsEndpointAuth {
 		setupLog.Info("Config endpoint disabled: metrics-endpoint-auth is disabled", "path", engine.ConfigDebugPath)
-	} else if handler := eng.ConfigDebugHandler(); handler != nil {
-		adminHandlers[engine.ConfigDebugPath] = handler
+	} else {
+		adminHandlers[engine.ConfigDebugPath] = eng.ConfigDebugHandler()
 	}
 	if err = registerAdminHandlers(mgr, adminHandlers, opts.EnableEndpointsAPI); err != nil {
 		setupLog.Error(err, "Failed to setup admin handlers")
