@@ -273,8 +273,10 @@ func (m *engineModel) applyPersistenceFilter(now time.Time, key string, rawTarge
 	}
 	st.history = append(st.history, targetSample{at: now, target: rawTarget})
 	cutoff := now.Add(-m.cfg.persistenceDuration)
+	// Retain the latest sample at or before cutoff so the step-function value
+	// active at cutoff (now - persistenceDuration) is included in min_over_time.
 	keep := 0
-	for keep < len(st.history) && st.history[keep].at.Before(cutoff) {
+	for keep+1 < len(st.history) && !st.history[keep+1].at.After(cutoff) {
 		keep++
 	}
 	if keep > 0 {

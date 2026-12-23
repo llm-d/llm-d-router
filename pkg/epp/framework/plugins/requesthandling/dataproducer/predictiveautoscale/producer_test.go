@@ -245,6 +245,40 @@ func TestPersistenceFilterWithRealTickerJitter(t *testing.T) {
 	require.True(t, confirmed, "jittered 5s ticks must still confirm scale-up after 30s persistence")
 }
 
+func TestPersistenceFilterRetainsLatestSampleAtOrBeforeCutoff(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PersistenceDuration = "65s"
+	cfg.MinReplicas = 1
+	cfg.MaxReplicas = 8
+	resolved, err := cfg.resolve("cutoff-sample-test")
+	require.NoError(t, err)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("stepped_targets_return_window_min_at_75s", func(t *testing.T) {
+		m := newEngineModel(resolved)
+		raws := []int{2, 2, 2, 2, 6, 6}
+		want := []int{1, 1, 1, 1, 1, 2}
+		for i, raw := range raws {
+			ts := now.Add(time.Duration(i*15) * time.Second)
+			got := m.applyPersistenceFilter(ts, "colocated:all", raw, 1)
+			require.Equal(t, want[i], got, "t=%ds", i*15)
+		}
+		// At t=120s cutoff=55s still sees (45s, 2); at t=135s cutoff=70s sees (60s, 6).
+		require.Equal(t, 2, m.applyPersistenceFilter(now.Add(120*time.Second), "colocated:all", 6, 1))
+		require.Equal(t, 6, m.applyPersistenceFilter(now.Add(135*time.Second), "colocated:all", 6, 1))
+	})
+
+	t.Run("60s_burst_on_15s_ticks_blocked_by_65s_persistence", func(t *testing.T) {
+		m := newEngineModel(resolved)
+		raws := []int{1, 6, 6, 6, 6, 6}
+		for i, raw := range raws {
+			ts := now.Add(time.Duration(i*15) * time.Second)
+			got := m.applyPersistenceFilter(ts, "colocated:all", raw, 1)
+			require.Equal(t, 1, got, "60s burst must not fire at t=%ds with 65s persistence", i*15)
+		}
+	})
+}
+
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
 	ctx := t.Context()
 
