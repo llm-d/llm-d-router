@@ -1159,6 +1159,14 @@ func TestSyncLinkStopsEncodingOnSendError(t *testing.T) {
 	}
 }
 
+func TestSyncLinkReturnsV2SingleFrameSendError(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.publish(t)
+	link := newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)
+
+	require.ErrorIs(t, a.syncer.syncLink(&brokenStream{}, link), io.EOF)
+}
+
 func TestEncodeValuesDoesNotEncodeValuesThatCannotFit(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	failures := make(map[string]error)
