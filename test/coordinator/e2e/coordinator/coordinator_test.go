@@ -165,7 +165,7 @@ func runCoordinatorPipeline(path string, body []byte, expectedSteps []string, ex
 	if len(coordinatorConfig) > 0 {
 		cfg = coordinatorConfig[0]
 	}
-	deployPipeline(nsName, pipelineDeployment{coordinatorConfig: cfg})
+	rolePods := deployPipeline(nsName, pipelineDeployment{coordinatorConfig: cfg})
 
 	status, raw, reqID := postToGateway(path, body)
 	gomega.Expect(status).To(gomega.Equal(http.StatusOK),
@@ -179,7 +179,7 @@ func runCoordinatorPipeline(path string, body []byte, expectedSteps []string, ex
 		ginkgo.By("Verifying the router's engine stripped no fields from the pipeline calls")
 		gomega.Expect(logHasLine(logs, "dropped client-supplied")).To(gomega.BeFalse(),
 			"the router's engine stripped fields from a pipeline call")
-		verifyRouterRoleSelection(nsName, logs, reqID, slices.Contains(expectedSteps, "encode"))
+		verifyRouterRoleSelection(nsName, logs, reqID, rolePods, slices.Contains(expectedSteps, "encode"))
 	}
 	verifyCoordinatorSteps(logs, expectedSteps, expectedImages, true, true)
 	// The native generate leg, and a chat leg with OpenAI passthrough disabled,
@@ -223,9 +223,10 @@ type pipelineDeployment struct {
 
 // deployPipeline deploys one worker of each role, the EPP, and a coordinator,
 // or the workers and a router when E2E_GATEWAY=router, then waits until the
-// gateway reaches each phase route (skipped for the router) and the
-// coordinator.
-func deployPipeline(nsName string, d pipelineDeployment) {
+// gateway reaches each phase route and the coordinator. For the router it skips
+// the phase routes and, on an existing cluster, forwards the gateway port to
+// the router pod until the spec ends. It returns the pod names of each role.
+func deployPipeline(nsName string, d pipelineDeployment) map[string][]string {
 	// Pool first so the EPP, or the router's engine, can resolve it.
 	createInferencePool(nsName, true)
 	expectPoolExists()
@@ -242,9 +243,8 @@ func deployPipeline(nsName string, d pipelineDeployment) {
 	}
 	podsInDeploymentsReady(nsName, workloads)
 
-	// The router exposes no phase routes. Its /readyz passes once the engine's
-	// pool and discovery have synced, not once each role has an endpoint, so
-	// the engine's pod watch delivering the workers' Ready status can still lag.
+	// The router exposes no phase routes, and its /readyz does not check that
+	// the engine has an endpoint of each role (#5917).
 	if gatewayKind != gatewayRouter {
 		waitForPhaseRoutesReady()
 	} else if session := forwardGateway(nsName); session != nil {
@@ -254,9 +254,15 @@ func deployPipeline(nsName string, d pipelineDeployment) {
 	}
 	waitForCoordinatorReady()
 
-	gomega.Expect(getPodNames(encodeSelector)).Should(gomega.HaveLen(encodeReplicas))
-	gomega.Expect(getPodNames(prefillSelector)).Should(gomega.HaveLen(prefillReplicas))
-	gomega.Expect(getPodNames(decodeSelector)).Should(gomega.HaveLen(decodeReplicas))
+	rolePods := map[string][]string{
+		"encode":  getPodNames(encodeSelector),
+		"prefill": getPodNames(prefillSelector),
+		"decode":  getPodNames(decodeSelector),
+	}
+	gomega.Expect(rolePods["encode"]).Should(gomega.HaveLen(encodeReplicas))
+	gomega.Expect(rolePods["prefill"]).Should(gomega.HaveLen(prefillReplicas))
+	gomega.Expect(rolePods["decode"]).Should(gomega.HaveLen(decodeReplicas))
+	return rolePods
 }
 
 // postToGateway posts a JSON body to path through the gateway and returns the
@@ -483,14 +489,18 @@ func verifyPerRoleRouting(nsName string, expectEncode bool, reqID string) {
 }
 
 // verifyRouterRoleSelection checks the router's engine "Request handled"
-// records for reqID: each profile must have selected only pods of the role it
-// is named after, with encode present only when expectEncode is set. The step
-// logs show which profile the pipeline asked for, not which worker the engine
-// picked.
-func verifyRouterRoleSelection(nsName, logs, reqID string, expectEncode bool) {
+// records for reqID: each profile must have selected only rolePods of the role
+// it is named after, with encode present exactly when expectEncode is set. The
+// step logs show which profile the pipeline asked for, not which worker the
+// engine picked.
+func verifyRouterRoleSelection(nsName, logs, reqID string, rolePods map[string][]string, expectEncode bool) {
 	ginkgo.By("Verifying the router's engine selected a pod of each profile's role")
 	selected := map[string][]string{}
-	for _, line := range strings.Split(logs, "\n") {
+	for line := range strings.SplitSeq(logs, "\n") {
+		// Most lines are TRACE metrics records, so skip them before decoding.
+		if !strings.Contains(line, "Request handled") {
+			continue
+		}
 		var record struct {
 			Body             string              `json:"body"`
 			RequestID        string              `json:"x-request-id"`
@@ -510,14 +520,13 @@ func verifyRouterRoleSelection(nsName, logs, reqID string, expectEncode bool) {
 			continue
 		}
 		gomega.Expect(selected[role]).NotTo(gomega.BeEmpty(), "no %s selection in the router's Request handled records", role)
-		pods := getPodNames(roleSelector(role))
 		for _, id := range selected[role] {
 			// Endpoint IDs are <namespace>/<pod>-rank-<n>.
 			pod := strings.TrimPrefix(id, nsName+"/")
 			if i := strings.LastIndex(pod, "-rank-"); i >= 0 {
 				pod = pod[:i]
 			}
-			gomega.Expect(pods).To(gomega.ContainElement(pod),
+			gomega.Expect(rolePods[role]).To(gomega.ContainElement(pod),
 				"%s profile selected endpoint %s, not a %s-role pod", role, id, role)
 		}
 	}

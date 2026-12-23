@@ -65,11 +65,11 @@ func fastDeploymentOverrides() testutils.DeploymentOverrides {
 }
 
 // stopPortForward stops the port-forward process and waits for it to exit, so
-// the next group on this process can rebind the same host port: a bind that
-// fails surfaces only as a waitForCoordinatorReady timeout. It sends SIGKILL if
-// SIGTERM does not stop the process within portForwardExitTimeout. It returns an
-// error if the process is still running after SIGKILL, and does not assert, so
-// the caller can finish its teardown before it fails.
+// the next port-forward on this process can rebind the same host port: a bind
+// that fails surfaces only as a waitForCoordinatorReady timeout. It sends
+// SIGKILL if SIGTERM does not stop the process within portForwardExitTimeout.
+// It returns an error if the process is still running after SIGKILL, and does
+// not assert, so the caller can finish its teardown before it fails.
 func stopPortForward(session *gexec.Session) error {
 	session.Terminate()
 	select {
@@ -167,7 +167,7 @@ func testWrapper(test func()) func() {
 			createEnvoy(nsName, &envoyObjects)
 			createStableInfra(nsName, &stableInfraObjects)
 			podsInDeploymentsReady(nsName, envoyObjects)
-			// The router pod is created per spec, so deployPipeline forwards to it.
+			// deployPipeline forwards to the router per spec.
 			if gatewayKind != gatewayRouter {
 				portForwardSession = forwardGateway(nsName)
 			}
@@ -216,11 +216,11 @@ func testWrapper(test func()) func() {
 
 // specWorkload holds the ids of the per-spec workload (InferencePool, EPPs,
 // model servers, coordinator) in creation order. The specs create it (see
-// createTracked) and the group's AfterEach deletes it. Draining after each spec
-// keeps the next spec from adopting these objects on AlreadyExists, since it
-// repeats their names. Ginkgo hands an Ordered group to one process start to
-// finish and runs its specs one at a time, so the tracker holds one spec's
-// workload.
+// createTracked and createOwned) and the group's AfterEach deletes it. Draining
+// after each spec keeps the next spec from adopting these objects on
+// AlreadyExists, since it repeats their names. Ginkgo hands an Ordered group to
+// one process start to finish and runs its specs one at a time, so the tracker
+// holds one spec's workload.
 var specWorkload []string
 
 // deleteSpecWorkload deletes the tracked per-spec objects and clears the
@@ -563,9 +563,11 @@ func createTracked(nsName string, docs []string, objects *[]string) []string {
 	})
 }
 
-// createOwned is createTracked for the router objects, except that a create
-// error, AlreadyExists included, fails before the object's id is appended, so
-// teardown never deletes an object the suite did not create.
+// createOwned creates the router objects like createTracked, except that it
+// fails on AlreadyExists instead of adopting the existing object, appends an
+// object's id only after its create succeeds, and does not wait for the object
+// to be readable. Teardown then never deletes an object the suite did not
+// create.
 func createOwned(nsName string, docs []string, objects *[]string) []string {
 	objs := testutils.CreateUnstructuredObjs(testConfig, docs)
 	overrides := fastDeploymentOverrides()
@@ -587,32 +589,47 @@ var _ = ginkgo.Describe("Coordinator e2e - router object ownership", func() {
 		if gatewayKind != gatewayRouter {
 			ginkgo.Skip("router objects are created only with E2E_GATEWAY=" + gatewayRouter)
 		}
+		specWorkload = nil
 		nsName := nextGroupNamespace()
 		createdNamespace := testutils.SetupNamespace(testConfig, nsName)
-		existing := []client.Object{
-			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "router-config", Namespace: nsName}},
-			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: gatewayRouter, Namespace: nsName}},
+		if createdNamespace {
+			ginkgo.DeferCleanup(testutils.DeleteNamespace, testConfig, nsName)
 		}
-		ginkgo.DeferCleanup(func() {
-			if createdNamespace {
-				testutils.DeleteNamespace(testConfig, nsName)
-				return
-			}
-			for _, obj := range existing {
-				gomega.Expect(client.IgnoreNotFound(testConfig.K8sClient.Delete(testConfig.Context, obj))).To(gomega.Succeed())
-			}
-		})
+		existing := []client.Object{
+			&corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: gatewayRouter, Namespace: nsName},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 8081}}},
+			},
+			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: gatewayRouter, Namespace: nsName}},
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "router-config", Namespace: nsName}},
+		}
 		for _, obj := range existing {
 			gomega.Expect(testConfig.K8sClient.Create(testConfig.Context, obj)).To(gomega.Succeed())
+			if !createdNamespace {
+				uid := obj.GetUID()
+				ginkgo.DeferCleanup(func() {
+					err := testConfig.K8sClient.Delete(testConfig.Context, obj, client.Preconditions{UID: &uid})
+					gomega.Expect(client.IgnoreNotFound(err)).To(gomega.Succeed())
+				})
+			}
 		}
 
-		var stableInfra []string
-		gomega.Expect(gomega.InterceptGomegaFailure(func() { createStableInfra(nsName, &stableInfra) })).
-			To(gomega.MatchError(gomega.ContainSubstring("already exists")))
-		gomega.Expect(gomega.InterceptGomegaFailure(func() { createRouter(nsName, coordinatorConfigNIXL) })).
-			To(gomega.MatchError(gomega.ContainSubstring("already exists")))
+		var gateway, stableInfra []string
+		gatewayErr := gomega.InterceptGomegaFailure(func() { createEnvoy(nsName, &gateway) })
+		infraErr := gomega.InterceptGomegaFailure(func() { createStableInfra(nsName, &stableInfra) })
+		routerErr := gomega.InterceptGomegaFailure(func() { createRouter(nsName, coordinatorConfigNIXL) })
+		// Teardown runs before the error assertions, so a create that failed for
+		// another reason leaves none of the objects created before it.
 		deleteSpecWorkload(nsName)
 		testutils.DeleteObjects(testConfig, stableInfra, nsName)
+		testutils.DeleteObjects(testConfig, gateway, nsName)
+		expectCollision := func(err error, what string) {
+			gomega.ExpectWithOffset(1, err).To(gomega.MatchError(gomega.And(
+				gomega.ContainSubstring("creating "+what), gomega.ContainSubstring("already exists"))))
+		}
+		expectCollision(gatewayErr, "Service/"+gatewayRouter)
+		expectCollision(infraErr, "ServiceAccount/"+gatewayRouter)
+		expectCollision(routerErr, "router ConfigMap")
 
 		for _, obj := range existing {
 			current := obj.DeepCopyObject().(client.Object)
@@ -631,7 +648,7 @@ var _ = ginkgo.Describe("Coordinator e2e - router object ownership", func() {
 // to re-resolve, so only the Deployments behind them churn per spec. It appends
 // to objects as it goes (see createTracked). When E2E_GATEWAY=router it creates
 // only the router's ServiceAccount and RBAC, which are the EPP's because the
-// router runs the EPP engine.
+// router runs the EPP engine, and fails if one already exists (see createOwned).
 func createStableInfra(nsName string, objects *[]string) {
 	if gatewayKind == gatewayRouter {
 		subs := eppSubstitutionsFor(nsName, gatewayRouter, poolNameBase)
