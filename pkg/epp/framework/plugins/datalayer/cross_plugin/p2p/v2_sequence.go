@@ -127,6 +127,7 @@ func (s *P2PSyncer) applySequenceBatchV2(
 			dirty = map[string]struct{}{singleDirty: {}, ep: {}}
 		}
 	}
+	s.evictOverLimitLocked(key, byEndpoint)
 	if dirty != nil {
 		for _, ep := range slices.Sorted(maps.Keys(dirty)) {
 			s.refreshAggregateLocked(key, ep)
@@ -134,7 +135,7 @@ func (s *P2PSyncer) applySequenceBatchV2(
 	} else if singleDirty != "" {
 		s.refreshAggregateLocked(key, singleDirty)
 	}
-	if len(repairs) > 1 || (len(repairs) == 1 && len(pages) > 1) {
+	if len(repairs) > 0 {
 		repairs = finalizeRepairsLocked(byEndpoint, replica, repairs)
 	}
 	if s.metricsEnabled {

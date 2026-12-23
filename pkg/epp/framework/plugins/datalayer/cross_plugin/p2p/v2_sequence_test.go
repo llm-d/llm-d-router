@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -644,6 +645,180 @@ func TestV2SequenceDeleteTombstoneBlocksDelayedEpoch(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, uint64(8), seq.epoch)
 	assert.Equal(t, [][]uint64{{77}}, set.Prompts)
+}
+
+func applyPrefixPage(t *testing.T, s *P2PSyncer, replica, endpointID string, at time.Time) {
+	t.Helper()
+	active, _ := s.applySequenceBatchV2(testPrefixStateKey, replica, replica, []*v2pb.SequencePage{{
+		EndpointId: endpointID, Epoch: 7, Elements: [][]byte{encodePrompt(42)},
+	}}, 1, at)
+	require.True(t, active)
+}
+
+func receivedPrefixEndpoints(s *P2PSyncer) []string {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	return slices.Sorted(maps.Keys(s.received[testPrefixStateKey]))
+}
+
+func TestV2SequenceEntryLimitEvictsAndReleasesBytes(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+	s.maxEntriesPerKey = 2
+	registerPrefixEndpoints(t, s, h, "a", "b", "c")
+	t0 := time.Unix(100, 0)
+
+	applyPrefixPage(t, s, "peer-1", "a", t0)
+	applyPrefixPage(t, s, "peer-2", "a", t0)
+	windowBytes := s.seqPeerBytes["peer-2"]
+	require.Positive(t, windowBytes)
+	applyPrefixPage(t, s, "peer-1", "b", t0.Add(time.Second))
+	applyPrefixPage(t, s, "peer-1", "c", t0.Add(2*time.Second))
+
+	assert.Equal(t, []string{"b", "c"}, receivedPrefixEndpoints(s))
+	snap, _, ok := s.PeerSnapshot(h.spec(), "a")
+	require.True(t, ok)
+	assert.Empty(t, snap.(*attrprefix.PrefixHashSet).Prompts)
+	assert.Equal(t, map[string]int64{"peer-1": 2 * windowBytes}, s.seqPeerBytes)
+	assert.Equal(t, 2*windowBytes, s.seqTotalBytes)
+}
+
+func TestV2SequenceEntryLimitSkipsRepairsForEvictedEndpoints(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+	s.maxEntriesPerKey = 2
+	registerPrefixEndpoints(t, s, h, "a", "b", "c")
+
+	pages := make([]*v2pb.SequencePage, 0, 3)
+	for _, endpointID := range []string{"a", "b", "c"} {
+		pages = append(pages, &v2pb.SequencePage{EndpointId: endpointID, Epoch: 7, Start: 1})
+	}
+	_, repairs := s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "pod-1", pages, 1, time.Unix(100, 0))
+
+	assert.Equal(t, []string{"b", "c"}, receivedPrefixEndpoints(s))
+	repaired := make([]string, 0, len(repairs))
+	for _, r := range repairs {
+		repaired = append(repaired, r.GetEndpointId())
+	}
+	assert.Equal(t, []string{"b", "c"}, repaired)
+}
+
+// With equal receive times the lowest endpoint ID goes first, so the only page
+// of a batch can lose the endpoint it just added. The repair metrics read the
+// window of every remaining repair.
+func TestV2SequenceEntryLimitSkipsRepairForEvictedSinglePage(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+	s.maxEntriesPerKey = 2
+	s.metricsEnabled = true
+	registerPrefixEndpoints(t, s, h, "a", "b", "c")
+	now := time.Unix(100, 0)
+	applyPrefixPage(t, s, "peer-1", "b", now)
+	applyPrefixPage(t, s, "peer-1", "c", now)
+
+	_, repairs := s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "peer-1", []*v2pb.SequencePage{{
+		EndpointId: "a", Epoch: 7, Start: 1,
+	}}, 1, now)
+
+	assert.Equal(t, []string{"b", "c"}, receivedPrefixEndpoints(s))
+	assert.Empty(t, repairs)
+}
+
+func TestV2SequenceEntryLimitKeepsDeletedEpochs(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+	s.maxEntriesPerKey = 2
+	registerPrefixEndpoints(t, s, h, "a", "b", "c", "d")
+	t0 := time.Unix(100, 0)
+	at := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Second) }
+
+	applyPrefixPage(t, s, "peer-1", "a", at(0))
+	require.True(t, s.applySnapshotV2(testPrefixStateKey, "peer-1", "peer-1", nil, []string{"a"}, 1, at(1)))
+	applyPrefixPage(t, s, "peer-1", "b", at(2))
+	applyPrefixPage(t, s, "peer-1", "c", at(3))
+	assert.Equal(t, []string{"a", "c"}, receivedPrefixEndpoints(s), "live b goes before the older deleted a")
+
+	applyPrefixPage(t, s, "peer-1", "a", at(4))
+	snap, _, ok := s.PeerSnapshot(h.spec(), "a")
+	require.True(t, ok)
+	assert.Empty(t, snap.(*attrprefix.PrefixHashSet).Prompts, "a delayed page restored a deleted epoch")
+
+	// Deleted epochs count toward the limit, and limit 1 protects none of them.
+	require.True(t, s.applySnapshotV2(testPrefixStateKey, "peer-1", "peer-1", nil, []string{"c"}, 1, at(5)))
+	s.maxEntriesPerKey = 1
+	applyPrefixPage(t, s, "peer-1", "d", at(6))
+	assert.Equal(t, []string{"d"}, receivedPrefixEndpoints(s))
+}
+
+// Only the newest limit/2 deleted epochs go last, so deletes cannot fill the
+// limit and push out every new endpoint.
+func TestV2SequenceEntryLimitProtectsHalfTheLimitOfDeletedEpochs(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+	s.maxEntriesPerKey = 4
+	registerPrefixEndpoints(t, s, h, "a", "b", "c", "d", "e", "f", "g")
+	t0 := time.Unix(100, 0)
+	for i, id := range []string{"a", "b", "c", "d"} {
+		at := t0.Add(time.Duration(i) * time.Second)
+		applyPrefixPage(t, s, "peer-1", id, at)
+		require.True(t, s.applySnapshotV2(testPrefixStateKey, "peer-1", "peer-1", nil, []string{id}, 1, at))
+	}
+	applyPrefixPage(t, s, "peer-1", "e", t0.Add(10*time.Second))
+	applyPrefixPage(t, s, "peer-1", "f", t0.Add(11*time.Second))
+	assert.Equal(t, []string{"c", "d", "e", "f"}, receivedPrefixEndpoints(s))
+	applyPrefixPage(t, s, "peer-1", "g", t0.Add(12*time.Second))
+	assert.Equal(t, []string{"c", "d", "f", "g"}, receivedPrefixEndpoints(s))
+}
+
+// The windows of a leaving replica stay as deleted epochs. They count toward
+// the limit, but must not push out the endpoints that arrive next.
+func TestV2LeavingWindowsYieldAtTheEntryLimit(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+	s.maxEntriesPerKey = 4
+	registerPrefixEndpoints(t, s, h, "a", "b", "c", "d", "e", "f")
+	t0 := time.Unix(100, 0)
+	s.recvMu.Lock()
+	s.acceptPeerStreamLocked("leaver", "leaver", 1, true, t0)
+	s.recvMu.Unlock()
+	for _, id := range []string{"a", "b", "c", "d"} {
+		applyPrefixPage(t, s, "leaver", id, t0)
+	}
+
+	require.NoError(t, s.applyLeavingV2("leaver", 1, t0.Add(time.Second)))
+	assert.Zero(t, s.seqTotalBytes)
+	assert.Equal(t, []string{"a", "b", "c", "d"}, receivedPrefixEndpoints(s))
+
+	applyPrefixPage(t, s, "stays", "e", t0.Add(2*time.Second))
+	applyPrefixPage(t, s, "stays", "f", t0.Add(3*time.Second))
+	assert.Equal(t, []string{"c", "d", "e", "f"}, receivedPrefixEndpoints(s))
+
+	applyPrefixPage(t, s, "leaver", "d", t0.Add(4*time.Second))
+	for _, id := range []string{"a", "b", "c", "d"} {
+		snap, _, ok := s.PeerSnapshot(h.spec(), id)
+		require.True(t, ok)
+		assert.Empty(t, snap.(*attrprefix.PrefixHashSet).Prompts, "endpoint %s", id)
+	}
+}
+
+// A deleted epoch goes last only when no other replica holds the endpoint.
+func TestV2SequenceEntryLimitProtectsOnlyEndpointsWithoutALiveReplica(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		replicas []string
+		want     []string
+	}{
+		{name: "deleted_by_its_only_replica", replicas: []string{"gone"}, want: []string{"a", "c"}},
+		{name: "deleted_by_one_of_two_replicas", replicas: []string{"gone", "live"}, want: []string{"b", "c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+			s.maxEntriesPerKey = 2
+			registerPrefixEndpoints(t, s, h, "a", "b", "c")
+			t0 := time.Unix(100, 0)
+			for _, replica := range tc.replicas {
+				applyPrefixPage(t, s, replica, "a", t0)
+			}
+			require.True(t, s.applySnapshotV2(testPrefixStateKey, "gone", "gone", nil, []string{"a"}, 1, t0.Add(time.Second)))
+			applyPrefixPage(t, s, "live", "b", t0.Add(2*time.Second))
+			applyPrefixPage(t, s, "live", "c", t0.Add(3*time.Second))
+			assert.Equal(t, tc.want, receivedPrefixEndpoints(s))
+		})
+	}
 }
 
 func TestV2SequenceRetractionAtWindowLimitAccepted(t *testing.T) {

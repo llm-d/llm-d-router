@@ -48,9 +48,10 @@ Parameters:
 
 - `port`: TCP port this EPP listens on for peer state. Required. It must match
   the `port` of the peer discovery plugin, which tells each EPP where to send.
-- `stateTTL`: Minimum time to keep each peer value after its last refresh.
-  The default is `2s`. For each state key, the receiver uses the larger of
-  `stateTTL` and its local `CrossReplicaSpec.StateTTL`. This is the key's TTL.
+- `stateTTL`: Minimum time to keep each peer value after its last refresh,
+  unless the peer deletes it or `maxEntriesPerKey` evicts it. The default is
+  `2s`. For each state key, the receiver uses the larger of `stateTTL` and its
+  local `CrossReplicaSpec.StateTTL`. This is the key's TTL.
 - `refreshInterval`: Longest time between two sends of an unchanged value.
   Defaults to `100ms` and must be shorter than `stateTTL`.
 - `acceptAnyAddress`: Accept connections from addresses outside the peer set.
@@ -64,6 +65,18 @@ Parameters:
   bidirectional protobuf `v2` stream first and falls back to `v1` only when the
   peer reports `v2` is unsupported. Transport errors retry `v2` without
   downgrading.
+- `maxEntriesPerKey`: Most endpoints with retained peer values under one state
+  key. An endpoint counts once, however many replicas sent a value for it.
+  Defaults to `16384`; `0` selects the default and a negative value is rejected.
+  Set it above the number of endpoints in the pool, and above the number of
+  priority bands when flow control shares band demand, which uses one ID per
+  band. An ID that is no longer published, but was not deleted, counts until it
+  expires. A peer that connects receives snapshot values sent up to one TTL ago
+  and times them from arrival, so leave room for up to two TTLs of such IDs.
+  Sequenced windows have no such age limit: every reconnect sends all of them
+  again until the sender deletes them, so leave room for every ID that was not
+  deleted. An evicted band counts as no peer demand, which can end the holdback
+  of lower-priority requests early.
 
 ### Publisher timing
 
@@ -108,6 +121,43 @@ all peers transitions the snapshot to an empty aggregate with a new version
 rather than removing the entry, so off-path importers observe the empty state
 while preserving already-imported local index entries across primary failover.
 `Delete` clears the snapshot so `PeerSnapshot` returns `ok=false`.
+
+The EPP applies a whole message and then, if one state key holds more than
+`maxEntriesPerKey` endpoints, evicts those closest to expiry, with the values of
+all their replicas. Until then the key can exceed the limit by the new endpoints
+in that one message, which the message size limit bounds. The endpoint whose
+newest value or sequenced delete arrived first goes first, and the endpoint ID
+breaks a tie. Some endpoints have only sequenced windows that a peer deleted,
+that a leaving peer withdrew, or that exceeded a storage limit. They count until
+the key's TTL expires. The newest of these, up to half the limit, go last,
+because a delayed page could restore the removed window. A delayed page can
+still restore deleted data, until its TTL expires, if the endpoint was evicted:
+
+- before the delete arrived,
+- while more than half the limit of endpoints had only such windows,
+- while another replica still had a live value for it, or
+- under a limit of `1`, which protects none.
+
+The pass leaves the limit minus 1/16 of it, so a limit below 16 trims to the
+limit itself. An evicted endpoint behaves as an expired one: `Get` returns the
+local value and `PeerSnapshot` reports an empty aggregate. Its version is new
+only if the aggregate held a peer value before.
+After a sequenced window is evicted, the next marker ahead of `base` requests a
+repair from `base`, unless the endpoint is evicted again in the same pass.
+
+While the live endpoints outnumber the limit, peer load is under-counted. Some
+endpoints count local state only, and which ones can change with every message.
+An evicted endpoint returns with a later message only if it survives that
+message's pass. Peers that keep resending the same single message keep the same
+ones, with every peer's value. A retained endpoint can count only some peers
+when peers publish different endpoints or one snapshot spans several messages.
+The limit counts every ID under a key, so priority bands or rendezvous clusters
+above it are under-counted like endpoints. Evictions are logged at most once
+every 30 s across all state keys. The limit does not bound the values this EPP
+publishes itself, which stay until `Delete`.
+
+For an endpoint this EPP has not sent under a state key, `Get` returns the local
+value and `PeerSnapshot` returns `ok=false`.
 
 Values are encoded with `encoding/gob` and decoded into the type supplied by
 the local contributor, as with the Redis syncer. With `protocolVersion` set to
