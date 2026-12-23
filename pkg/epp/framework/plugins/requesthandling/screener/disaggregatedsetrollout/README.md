@@ -111,8 +111,9 @@ revision header, the plugin then:
    enabled.
 4. When Pods from multiple revisions are observed and `disableCoordination` is
    false, atomically stores or reads the revision decision through the
-   configured `CrossReplicaSyncer`, keyed by `x-llm-d-revision-decision-id` or
-   its `x-request-id` fallback. Without a syncer, it stores the decision in the
+   configured `CrossReplicaSyncer`, keyed by the first of
+   `x-llm-d-revision-redecision-id`, `x-llm-d-revision-decision-id`, and
+   `x-request-id` that is set. Without a syncer, it stores the decision in the
    local EPP process. A single observed revision requires no coordination.
 5. Exposes only the resulting revision's endpoints to all scheduling profiles.
 6. Stamps the selected endpoint's revision into the configured response header.
@@ -165,9 +166,11 @@ prefill request -> choose revision B -> x-llm-d-disagg-revision: B
 decode request  -> strict revision B -> no GetOrSet
 ```
 
-A decode request without the forwarded `x-llm-d-disagg-revision` does not implement
-the supported P/D protocol. Do not rely on `GetOrSet` to coordinate separate
-prefill and decode EPPs.
+The coordinator omits the header from the decode request described in
+[Revision coordination](../../../../../../../docs/coordinator_architecture.md#revision-coordination).
+Any other decode request without the forwarded `x-llm-d-disagg-revision` does not
+implement the supported P/D protocol. Do not rely on `GetOrSet` to coordinate
+separate prefill and decode EPPs.
 
 On shared ingress, configure Coordinator signing and EPP
 `requestHandler.trustedCallerAuth` with the same secret. Without an EPP
@@ -179,7 +182,10 @@ still lose the revision header.
 
 - **Coordinator first.** Revision pinning continues during the upgrade. An
   older EPP can forward the new routing proof header to a worker when the
-  downstream path leaves that header intact.
+  downstream path leaves that header intact. The exception is the decode request
+  sent with `x-llm-d-revision-redecision-id`. An older EPP ignores that header
+  and reads the stored revision, and it fails the request closed when that
+  revision no longer covers every required role.
 - **EPP first.** An upgraded EPP on shared ingress drops the revision pin from
   an older Coordinator until that Coordinator starts sending valid proofs.
   Prefill and decode can then select different revisions during the upgrade.
@@ -227,6 +233,11 @@ coordinator's `conditional-decode` phase, which runs before prefill, chooses the
 revision for those requests and needs an active mode with the same
 `requiredRoles` as prefill. Its `scope` must then match the Pods of every
 required role, not only the decode pool.
+
+For the decode request that the coordinator sends without the header, a
+Screener in `disabled` mode keeps every decode endpoint. In an active mode it
+chooses a revision, and fails the request closed when `requiredRoles` names a
+role whose Pods `scope` does not match.
 
 With revision gating active and neither `disableCoordination` nor
 `localCoordination` set, EPP fails at startup when the configured

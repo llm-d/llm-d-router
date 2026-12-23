@@ -459,11 +459,10 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 		c := int(res.info.NumCachedTokens)
 		cachedTokens = &c
 	}
+	reqCtx.CaptureResponseHeaders(resp.Header)
 	// The gRPC protocol reports no cache-write count, so none applies on this
 	// path: the decode worker's own usage reaches the client unchanged.
 	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, nil)
-
-	reqCtx.CaptureResponseHeaders(resp.Header)
 
 	logger.V(logutil.DEFAULT).Info("complete")
 	return nil

@@ -38,6 +38,11 @@ const (
 	// request the same value, including parallel subrequests such as one encode
 	// request per image.
 	RevisionDecisionIDHeaderKey = "x-llm-d-revision-decision-id"
+	// RevisionRedecisionIDHeaderKey identifies a new rollout decision for a
+	// phase that does not depend on the revision chosen earlier in the request.
+	// Rollout screeners use it in place of RevisionDecisionIDHeaderKey, whose
+	// value does not change within a request.
+	RevisionRedecisionIDHeaderKey = "x-llm-d-revision-redecision-id"
 	// PeerTopologyHeaderKey carries the prefill endpoint's encoded topology
 	// from the prefill EPP's response, through the coordinator, to the decode
 	// EPP's request, for topology-affinity-filter and topology-affinity-scorer

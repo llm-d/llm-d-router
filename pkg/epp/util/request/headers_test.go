@@ -51,6 +51,7 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 		metadata.AudioDurationHeaderKey,
 		metadata.AudioBytesPerSecondHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
+		reqcommon.RevisionRedecisionIDHeaderKey,
 		reqcommon.UnsanitizedBodyHeaderKey,
 		reqcommon.TrustedCallerAuthHeaderKey,
 		reqcommon.TrustedRoutingAuthHeaderKey,

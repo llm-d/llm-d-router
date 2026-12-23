@@ -52,6 +52,7 @@ var (
 		metadata.AudioDurationHeaderKey,
 		metadata.AudioBytesPerSecondHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
+		reqcommon.RevisionRedecisionIDHeaderKey,
 		reqcommon.UnsanitizedBodyHeaderKey,
 	)
 
