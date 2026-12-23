@@ -197,7 +197,9 @@ func (s *P2PSyncer) applyLeavingV2(replica string, streamSeq uint64, now time.Ti
 	delete(s.peers, replica)
 	for key, byEndpoint := range s.received {
 		for endpointID := range byEndpoint {
-			s.applyDeletesLocked(key, replica, byEndpoint, []string{endpointID}, now)
+			if s.applyDeleteLocked(replica, byEndpoint, endpointID, now) {
+				s.refreshAggregateLocked(key, endpointID)
+			}
 		}
 	}
 	return nil
@@ -222,10 +224,16 @@ func (s *P2PSyncer) applySnapshotV2(
 		return true
 	}
 	byEndpoint := s.ensureReceivedLocked(key)
+	var ids [16]string
+	changed := ids[:0]
 	for _, ev := range values {
-		s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now)
+		if s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now) {
+			changed = append(changed, ev.GetEndpointId())
+		}
 	}
-	s.applyDeletesLocked(key, replica, byEndpoint, deleted, now)
+	changed = s.applyDeletesLocked(replica, byEndpoint, deleted, now, changed)
+	s.evictOverLimitLocked(key, byEndpoint)
+	s.refreshAggregatesLocked(key, changed)
 	return true
 }
 
