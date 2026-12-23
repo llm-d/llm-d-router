@@ -347,6 +347,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 	c.body = nil
 
 	c.sess.MarkRequestSent()
+	sentAt := time.Now()
 	resp, err := c.rt.cfg.PodTransport.RoundTrip(out)
 	if up != nil {
 		up.roundTripDone()
@@ -381,6 +382,9 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 
 	gs, hasGS := grpcframe.Status(resp.Header)
 	headers, duplicates := lowerHeaders(resp.Header)
+	// For the plugins, as behind Envoy. The client does not get it, because the
+	// mutations leave out a header that arrives with the response.
+	headers[reqcommon.HeaderEnvoyUpstreamServiceTime] = strconv.FormatInt(time.Since(sentAt).Milliseconds(), 10)
 	action := c.sess.OnResponseHeaders(c.callCtx, engine.ResponseHeadersInput{
 		StatusCode:     resp.StatusCode,
 		Headers:        headers,
