@@ -43,6 +43,9 @@ type recordingSubscriber struct {
 	mu        sync.Mutex
 	events    []SessionEvent
 	onEvent   func(ctx context.Context, ev SessionEvent)
+	// afterRecord runs after ev is appended, so a waiter it signals observes
+	// ev in snapshot().
+	afterRecord func(ev SessionEvent)
 }
 
 func (s *recordingSubscriber) TypedName() fwkplugin.TypedName {
@@ -56,6 +59,9 @@ func (s *recordingSubscriber) OnSessionEvent(ctx context.Context, ev SessionEven
 	s.mu.Lock()
 	s.events = append(s.events, ev)
 	s.mu.Unlock()
+	if s.afterRecord != nil {
+		s.afterRecord(ev)
+	}
 }
 
 func (s *recordingSubscriber) snapshot() []SessionEvent {
@@ -665,6 +671,11 @@ func TestEventDispatcher_CachesSubscribersAndDisablesSinkWhenEmpty(t *testing.T)
 	})
 }
 
+// reentrancyDeadlockTimeout bounds waits on the asynchronous dispatcher
+// goroutine. It only detects deadlock, so it is far above the time delivery
+// takes under parallel -race load.
+const reentrancyDeadlockTimeout = 30 * time.Second
+
 func TestEventDispatcher_SubscriberReentrancyWithControlAPI(t *testing.T) {
 	t.Parallel()
 
@@ -679,6 +690,7 @@ func TestEventDispatcher_SubscriberReentrancyWithControlAPI(t *testing.T) {
 		p.dispatcher.onDrop = func(string) {}
 
 		var archived atomic.Bool
+		archivedRecorded := make(chan struct{})
 		sub := &recordingSubscriber{
 			typedName: fwkplugin.TypedName{Type: "reentrant-sub", Name: "reentrant"},
 			onEvent: func(_ context.Context, ev SessionEvent) {
@@ -692,17 +704,26 @@ func TestEventDispatcher_SubscriberReentrancyWithControlAPI(t *testing.T) {
 					}
 				}
 			},
+			afterRecord: func(ev SessionEvent) {
+				if ev.CurrStatus == LifecycleStatusArchived {
+					close(archivedRecorded)
+				}
+			},
 		}
 		handle.AddPlugin("reentrant", sub)
 
 		p.registry.RecordDispatch("s-reentrant", "req-1", "default/pod-a", 64, attrprefix.PromptBlockHashes{})
 		p.registry.RecordResponse("s-reentrant", "req-1", true, TurnUsage{TotalTokens: 100}, ResponseSignal{HasToolCalls: true})
 
-		require.Eventually(t, func() bool {
-			return archived.Load() && len(sub.snapshot()) == 4
-		}, 2*time.Second, 10*time.Millisecond)
+		select {
+		case <-archivedRecorded:
+		case <-time.After(reentrancyDeadlockTimeout):
+			t.Fatal("re-entrant Archive from a subscriber deadlocked the dispatcher")
+		}
 
+		require.True(t, archived.Load())
 		events := sub.snapshot()
+		require.Len(t, events, 4)
 		last := events[len(events)-1]
 		assert.Equal(t, ReasonHarnessArchived, last.Reason)
 		assert.Equal(t, LifecycleStatusArchived, last.CurrStatus)
@@ -742,20 +763,24 @@ func TestEventDispatcher_SubscriberReentrancyWithControlAPI(t *testing.T) {
 			},
 		}
 		handle.AddPlugin("full-buf", sub)
-		reg.setEventSink(dispatcher.enqueue)
-		go dispatcher.run(ctx)
 
+		// Reach Acting before attaching the sink so the subscriber's Archive
+		// always sees an archivable session and the only event that can hit
+		// the full buffer is the Archived one.
 		reg.RecordDispatch("s-full", "req-1", "default/pod-a", 64, attrprefix.PromptBlockHashes{})
 		reg.RecordResponse("s-full", "req-1", true, TurnUsage{TotalTokens: 100}, ResponseSignal{HasToolCalls: true})
+		reg.setEventSink(dispatcher.enqueue)
+		dispatcher.enqueue(SessionEvent{Type: EventSessionStatusChanged, SessionID: "s-full"})
+		go dispatcher.run(ctx)
 
 		select {
 		case <-subDone:
-		case <-time.After(2 * time.Second):
+		case <-time.After(reentrancyDeadlockTimeout):
 			t.Fatal("re-entrant Archive deadlocked on full dispatcher buffer")
 		}
 
 		assert.True(t, archiveOK.Load())
-		assert.GreaterOrEqual(t, dropped.Load(), int64(1))
+		assert.Equal(t, int64(1), dropped.Load())
 		st, exists := reg.Lookup("s-full")
 		require.True(t, exists)
 		assert.Equal(t, LifecycleStatusArchived, st.Status)
