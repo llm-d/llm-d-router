@@ -659,6 +659,16 @@ func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 			wantBodyCalls: []bool{false, true},
 		},
 		{
+			name: "keepalive_ended_by_carriage_returns",
+			chunks: []frame{
+				{body: []byte(": keepalive\r\r")},
+				{body: []byte("data: {}\n\n")},
+				{body: []byte(respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
 			name: "keepalive_and_data_in_one_frame",
 			chunks: []frame{
 				{body: []byte(": keepalive\n\n" + respStreamingBodyWithUsage)},
