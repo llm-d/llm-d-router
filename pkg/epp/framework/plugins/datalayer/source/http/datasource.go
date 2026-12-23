@@ -60,8 +60,8 @@ const defaultStepTimeout = time.Second
 const filterFallbackReprobeInterval = 5 * time.Minute
 
 // authFailureLogInterval bounds the log of polls rejected with 401 or 403 to
-// one line per interval per source. A rejected credential fails every poll of
-// every endpoint, and the poll error counter carries the per-poll signal.
+// one line per interval per source. The poll error counter carries the
+// per-poll signal.
 const authFailureLogInterval = time.Minute
 
 // HTTPDataSource is a typed polling dispatcher. T is the data type the source
@@ -756,7 +756,7 @@ func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) err
 		var status *statusError
 		if errors.As(err, &status) && (status.code == http.StatusUnauthorized || status.code == http.StatusForbidden) {
 			s.authFailureLog.Do(func() {
-				log.FromContext(ctx).Error(err, "endpoint rejected the poll; check the source's credentials", "source", s.typedName)
+				log.FromContext(ctx).Error(err, "endpoint rejected the poll with 401 or 403", "source", s.typedName)
 			})
 		}
 		return err

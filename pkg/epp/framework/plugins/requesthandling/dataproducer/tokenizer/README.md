@@ -386,8 +386,8 @@ render, the same way it fails at inference.
 
 The startup warmup probe has no inbound request to borrow a credential
 from. When `VLLM_API_KEY` is set on the EPP container, the probe sends
-`Authorization: Bearer $VLLM_API_KEY`; the variable is warmup-only, and
-request paths keep forwarding the client's `Authorization` header.
+`Authorization: Bearer $VLLM_API_KEY`. Request paths do not use the variable;
+they keep forwarding the client's `Authorization` header.
 
 ```yaml
 # EPP pod spec (Python renderer)
