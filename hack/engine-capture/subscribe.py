@@ -17,9 +17,9 @@
 Usage: subscribe.py <endpoint> <out dir> <max batches> <timeout seconds>
 
 capture.sh runs it inside the engine container, where pyzmq is installed. Each
-message is [topic, sequence, payload]; only the payload is kept, as the router's
-subscriber hands it to the engine adapter. The script writes <out dir>/done when
-it stops.
+message must be [topic, sequence, payload], as the router's subscriber requires.
+The payloads are kept as that subscriber hands them to the engine adapter, and
+the topic, which must be the same in every message, goes to <out dir>/topic.
 """
 
 import os
@@ -37,16 +37,24 @@ def main() -> None:
     sock.setsockopt(zmq.SUBSCRIBE, b"")
     deadline = time.monotonic() + timeout
     saved = 0
-    try:
-        while saved < max_batches and time.monotonic() < deadline:
-            if not sock.poll(500):
-                continue
-            frames = sock.recv_multipart()
-            with open(os.path.join(out, f"{saved:03d}.msgpack"), "wb") as f:
-                f.write(frames[-1])
-            saved += 1
-    finally:
-        open(os.path.join(out, "done"), "w").close()
+    seen_topic = None
+    while saved < max_batches and time.monotonic() < deadline:
+        if not sock.poll(500):
+            continue
+        frames = sock.recv_multipart()
+        if len(frames) != 3 or len(frames[1]) < 8:
+            sizes = [len(frame) for frame in frames]
+            raise SystemExit(f"expected [topic, sequence of at least 8 bytes, payload], got frames of {sizes} bytes")
+        wire_topic = frames[0].decode("utf-8")
+        if seen_topic is None:
+            seen_topic = wire_topic
+            with open(os.path.join(out, "topic"), "w", encoding="utf-8") as f:
+                f.write(wire_topic)
+        elif wire_topic != seen_topic:
+            raise SystemExit(f"topic changed mid-capture: {seen_topic!r} != {wire_topic!r}")
+        with open(os.path.join(out, f"{saved:03d}.msgpack"), "wb") as f:
+            f.write(frames[2])
+        saved += 1
 
 
 if __name__ == "__main__":

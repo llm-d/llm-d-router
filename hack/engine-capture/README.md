@@ -6,7 +6,7 @@ and records two things into testdata:
 - `/metrics` to `pkg/epp/framework/plugins/datalayer/extractor/metrics/testdata/releases/<engine>/v<version>/metrics.prom`
 - up to 8 ZMQ KV event batches, as the engine publishes them, to
   `pkg/kvevents/engineadapter/testdata/releases/<engine>/v<version>/NNN.msgpack`,
-  with `capture.json` (engine, version, image digest, model, topic, time)
+  with `capture.json` (engine, version, image digest, model, topic on the wire, time)
 
 `TestReleaseCaptures` in both packages reads every release directory: the
 metrics extractor must find each required family, and the engine's KV event

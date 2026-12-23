@@ -75,7 +75,9 @@ if [[ -n ${EXPECT_VERSION:-} && ${version} != "${EXPECT_VERSION}" ]]; then
   exit 1
 fi
 
-docker exec -d "${name}" python3 /kit/subscribe.py tcp://127.0.0.1:5557 /capture/kv 8 60
+docker exec "${name}" python3 /kit/subscribe.py tcp://127.0.0.1:5557 /capture/kv 8 60 \
+  >"${work}/subscribe.log" 2>&1 &
+sub_pid=$!
 sleep 3
 # The same prompt twice: the first request stores blocks, the second hits them.
 prompt=$(printf 'The quick brown fox jumps over the lazy dog. %.0s' $(seq 1 60))
@@ -83,12 +85,11 @@ for _ in 1 2; do
   curl -sf "${url}/v1/completions" -H 'Content-Type: application/json' \
     -d "{\"model\": \"${model}\", \"prompt\": \"${prompt}\", \"max_tokens\": 8}" >/dev/null
 done
-for _ in $(seq 1 70); do
-  [[ -e ${work}/kv/done ]] && break
-  sleep 1
-done
+wait "${sub_pid}" || { cat "${work}/subscribe.log" >&2; exit 1; }
 docker exec "${name}" chmod -R a+rwX /capture
 ls "${work}"/kv/*.msgpack >/dev/null 2>&1 || { echo "no KV event batch received" >&2; exit 1; }
+# The topic on the wire: SGLang appends /owner/<sha256> to the configured one.
+wire_topic=$(<"${work}/kv/topic")
 
 metrics_dir="${out_root}/pkg/epp/framework/plugins/datalayer/extractor/metrics/testdata/releases/${engine}/v${version}"
 kv_dir="${out_root}/pkg/kvevents/engineadapter/testdata/releases/${engine}/v${version}"
@@ -107,7 +108,7 @@ cat >"${kv_dir}/capture.json" <<JSON
   "version": "${version}",
   "image": "${digest}",
   "model": "${model}",
-  "topic": "${topic}",
+  "topic": "${wire_topic}",
   "captured": "${captured}"
 }
 JSON

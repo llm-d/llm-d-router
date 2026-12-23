@@ -19,6 +19,7 @@ package metrics
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -37,12 +38,17 @@ func TestReleaseCaptures(t *testing.T) {
 		dir := filepath.Dir(file)
 		engine := filepath.Base(filepath.Dir(dir))
 		t.Run(engine+"_"+filepath.Base(dir), func(t *testing.T) {
+			// The mapping registry falls back to vLLM for an engine it does not know.
+			require.True(t, slices.ContainsFunc(defaultEngineConfigs, func(c engineConfigParams) bool {
+				return c.Name == engine
+			}), "unknown built-in engine %q", engine)
 			exposition, err := os.ReadFile(file)
 			require.NoError(t, err)
 			ep, err := scrapeText(t, engine, string(exposition), nil)
 			require.NoError(t, err, "a required family is missing or malformed")
 			m := ep.GetMetrics()
-			assert.True(t, m.CacheNumBlocks > 0 || m.KvCacheMaxTokenCapacity > 0, "KV cache capacity")
+			assert.Positive(t, m.CacheBlockSize, "KV cache block size")
+			assert.Positive(t, m.CacheNumBlocks, "KV cache block count")
 			assert.GreaterOrEqual(t, m.KVCacheUsagePercent, 0.0)
 			assert.LessOrEqual(t, m.KVCacheUsagePercent, 1.0)
 		})

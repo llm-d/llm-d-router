@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -46,18 +47,25 @@ func TestReleaseCaptures(t *testing.T) {
 	require.NotEmpty(t, files, "no release captures under testdata/releases")
 	for _, file := range files {
 		dir := filepath.Dir(file)
-		t.Run(filepath.Base(filepath.Dir(dir))+"_"+filepath.Base(dir), func(t *testing.T) {
+		engine := filepath.Base(filepath.Dir(dir))
+		t.Run(engine+"_"+filepath.Base(dir), func(t *testing.T) {
 			raw, err := os.ReadFile(file)
 			require.NoError(t, err)
 			var capture releaseCapture
 			require.NoError(t, json.Unmarshal(raw, &capture))
+			require.Equal(t, engine, capture.Engine)
+			topicFilter := kvevents.DefaultConfig().TopicFilter
+			require.True(t, strings.HasPrefix(capture.Topic, topicFilter),
+				"the subscriber's default filter %q drops topic %q", topicFilter, capture.Topic)
 			adapter, err := NewAdapter(capture.Engine)
 			require.NoError(t, err)
 
 			payloads, err := filepath.Glob(filepath.Join(dir, "*.msgpack"))
 			require.NoError(t, err)
 			require.NotEmpty(t, payloads)
-			stored := 0
+			// indexable counts the BlockStored events that kvevents.Pool puts into the
+			// prefix index: those without a cache group, or of a group it indexes.
+			stored, indexable := 0, 0
 			for _, path := range payloads {
 				payload, err := os.ReadFile(path)
 				require.NoError(t, err)
@@ -71,10 +79,20 @@ func TestReleaseCaptures(t *testing.T) {
 						assert.NotEmpty(t, s.BlockHashes, path)
 						assert.NotEmpty(t, s.Tokens, path)
 						assert.Positive(t, s.BlockSize, path)
+						if s.GroupIdx == nil {
+							indexable++
+							continue
+						}
+						assert.Len(t, s.Tokens, len(s.BlockHashes)*s.BlockSize, path)
+						switch s.KVCacheSpecKind {
+						case kvevents.KVCacheSpecKindFullAttention, kvevents.KVCacheSpecKindMlaAttention, kvevents.KVCacheSpecKindSinkFull:
+							indexable++
+						}
 					}
 				}
 			}
 			assert.Positive(t, stored, "the capture holds no BlockStored event")
+			assert.Positive(t, indexable, "the capture holds no BlockStored event that the pool indexes")
 		})
 	}
 }
