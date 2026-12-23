@@ -54,9 +54,9 @@ type PeerStore interface {
 // Peers. MemoryPeerStore implements both.
 type PeerSource interface {
 	// Peers returns a snapshot of the current peer set, ordered by ID. Each
-	// call allocates and sorts a fresh snapshot, so a consumer should read it
-	// once per sync cycle, not on every Get. See PeerDiscovery.Ready for how
-	// complete the set is.
+	// call allocates a fresh snapshot, so a consumer should read it once per
+	// sync cycle, not on every Get. See PeerDiscovery.Ready for how complete
+	// the set is.
 	Peers() []PeerMetadata
 }
 

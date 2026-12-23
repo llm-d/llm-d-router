@@ -78,6 +78,7 @@ func BenchmarkPodEventToPeerStore(b *testing.B) {
 				store := statesync.NewMemoryPeerStore()
 				done := make(chan error, 1)
 				go func() { done <- peerPlugin.Start(ctx, fwkdl.NewPeerNotifier(store)) }()
+				extractor.(fwkdl.InitialSyncNotificationExtractor).InitialSyncDone()
 				<-peerPlugin.Ready()
 
 				b.ReportAllocs()
