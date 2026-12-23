@@ -3239,13 +3239,28 @@ expect_linked "disaggregated profiles" "$(linked_epp_config '(.schedulingProfile
 expect_linked "experimental plugins" "$(linked_router_config '(.epp.allow_experimental_plugins | tostring) + " " + (.epp | has("feature_gates") | tostring)')" "true false"
 
 render_linked disaggregated-render "${linked_disaggregated_args[@]}" --set router.linked.renderAddress=http://render:8000
-expect_linked "disaggregated pipeline with render" "$(linked_router_config '.pipeline.steps | map(.type + ":" + ((.params.forward_prompt_token_ids // false) | tostring)) | join(",")')" "render:false,prefill:true,decode:true"
+expect_linked "disaggregated pipeline with render" "$(linked_router_config '.pipeline.steps | map(.type + ":" + ((.params.forward_prompt_token_ids // false) | tostring)) | join(",")')" "render:false,prefill:false,decode:false"
+
+# The prefill step rejects forward_prompt_token_ids with the tokens-in format.
+render_linked disaggregated-tokens "${linked_disaggregated_args[@]}" --set router.linked.renderAddress=http://render:8000 --set router.linked.config.pipeline.worker_format=tokens
+expect_linked "disaggregated pipeline with the tokens-in format" "$(linked_router_config '.pipeline.worker_format + " " + (.pipeline.steps | map(.type + ":" + ((.params.forward_prompt_token_ids // false) | tostring)) | join(","))')" "tokens render:false,prefill:false,decode:false"
 
 render_linked request-handler "${linked_args[@]}" --set 'router.clientHTTPAdditionalPaths[0]=/v1/custom' --set 'router.epp.grpcAllowedMethods[0]=/vllm.Control/GetModelInfo' --set router.epp.bodyFieldsSanitizationPolicy=reject \
   --set 'router.linked.volumes[0].name=certs' --set 'router.linked.volumes[0].secret.secretName=router-certs' --set 'router.linked.volumeMounts[0].name=certs' --set 'router.linked.volumeMounts[0].mountPath=/certs' --set router.modelServers.matchLabels.tier=1
 expect_linked "endpoint selector with a number label" "$(linked_router_config '.epp.endpoint_selector')" "app=llm-instance-gateway,tier=1"
 expect_linked "front end settings of the requestHandler" "$(linked_router_config '.server | (.http_allowed_paths | join(",")) + " " + (.grpc_allowed_methods | join(",")) + " " + .body_fields_sanitization_policy')" "/v1/custom /vllm.Control/GetModelInfo reject"
 expect_linked "volumes" "$("${YQ}" -N 'select(.kind == "Deployment") | .spec.template.spec | (.volumes | map(.name) | join(",")) + " " + (.containers[0].volumeMounts | map(.name + ":" + .mountPath) | join(","))' "${linked_output}")" "config,plugins-config-volume,certs config:/etc/router,plugins-config-volume:/config,certs:/certs"
+
+# A number of a values file is a float64, unlike the int64 of --set.
+linked_number_label_values="${TEMP_DIR}/linked-number-label-values.yaml"
+cat > "${linked_number_label_values}" <<'EOF'
+router:
+  modelServers:
+    matchLabels:
+      build: 20261223
+EOF
+render_linked number-label "${linked_args[@]}" -f "${linked_number_label_values}"
+expect_linked "endpoint selector with a large number label" "$(linked_router_config '.epp.endpoint_selector')" "app=llm-instance-gateway,build=20261223"
 
 render_linked config-override "${linked_disaggregated_args[@]}" --set router.coordinator.roles.encode.enabled=true \
   --set router.linked.config.pipeline.kv_connector=kv-shared-storage --set 'router.linked.config.pipeline.steps[0].type=encode' \
@@ -3350,6 +3365,8 @@ expect_reject "${linked_chart}" ".Values.router.linked.podAnnotations must not s
 expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps must be a list" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.config.pipeline.steps=false
 expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps must be a list" "${linked_args[@]}" --set router.linked.config.pipeline.steps=null
 expect_reject "${linked_chart}" ".Values.router.linked.renderAddress must be an http or https URL with a host, got \"render:8000\"" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.renderAddress=render:8000
+expect_reject "${linked_chart}" ".Values.router.linked.renderAddress must be an http or https URL with a host, got \"http://:8000\"" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.renderAddress=http://:8000
+expect_reject "${linked_chart}" "invalid port \":bad\" after host" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.renderAddress=http://render:bad
 expect_reject "${linked_chart}" "params.address of the render step in .Values.router.linked.config.pipeline.steps must be an http or https URL with a host, got \"http://\"" "${linked_args[@]}" --set router.linked.mode=tokenize-once --set 'router.linked.config.pipeline.steps[0].type=render' --set 'router.linked.config.pipeline.steps[0].params.address=http://' --set 'router.linked.config.pipeline.steps[1].type=decode'
 expect_reject "${linked_chart}" ".Values.router.linked.env must not set COORDINATOR_SERVER_LISTEN_ADDR: use router.linked.port" "${linked_args[@]}" --set 'router.linked.env[0].name=COORDINATOR_SERVER_LISTEN_ADDR' --set 'router.linked.env[0].value=:8181'
 expect_reject "${linked_chart}" ".Values.router.linked.env must not set COORDINATOR_GATEWAY_ADDRESS" "${linked_args[@]}" --set 'router.linked.env[0].name=COORDINATOR_GATEWAY_ADDRESS' --set 'router.linked.env[0].value=http://gw'

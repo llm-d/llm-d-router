@@ -500,6 +500,10 @@ A map of labels as a label selector string, k1=v1,k2=v2, sorted by key.
 {{- define "llm-d-router.labelSelector" -}}
 {{- $parts := list -}}
 {{- range $key, $value := . -}}
+  {{- /* A number of a values file is a float64, and %v prints a large one with an exponent. */ -}}
+  {{- if kindIs "float64" $value -}}
+    {{- $value = toJson $value -}}
+  {{- end -}}
   {{- $parts = append $parts (printf "%s=%v" $key $value) -}}
 {{- end -}}
 {{- join "," $parts -}}

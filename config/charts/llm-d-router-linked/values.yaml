@@ -37,9 +37,8 @@ router:
     #   tokenize-once  the render and decode steps with kv-none: the router tokenizes the
     #                  prompt and one pod serves the request from the token IDs (vLLM v0.27.0
     #                  or later). Requires renderAddress.
-    #   disaggregated  the prefill and decode steps with kv-nixl. With renderAddress, a render
-    #                  step runs first and the two steps get the token IDs, as in tokenize-once.
-    #                  The built-in EPP config has one profile for each
+    #   disaggregated  the prefill and decode steps with kv-nixl, after a render step when
+    #                  renderAddress is set. The built-in EPP config has one profile for each
     #                  enabled role of router.coordinator.roles, uses the Alpha
     #                  header-profile-handler plugin and requires
     #                  router.epp.flags.allow-experimental-plugins=true.

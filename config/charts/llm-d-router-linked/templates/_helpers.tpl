@@ -59,7 +59,7 @@ The pipeline steps: router.linked.config.pipeline.steps, or the steps of the mod
   {{- range $type := ternary (list "prefill" "decode") (list "decode") (eq $mode "disaggregated") -}}
     {{- $step := dict "type" $type -}}
     {{- if eq $mode "tokenize-once" -}}
-      {{- /* Without the token IDs, the worker tokenizes the prompt a second time. */ -}}
+      {{- /* Without the token IDs, the worker tokenizes the prompt a second time. The disaggregated mode leaves the parameter to the user: the prefill step rejects it with worker_format=tokens. */ -}}
       {{- $_ := set $step "params" (dict "forward_prompt_token_ids" true) -}}
     {{- end -}}
     {{- $steps = append $steps $step -}}
@@ -253,7 +253,8 @@ config keys that the chart or cmd/router owns.
     {{- if not $address -}}
       {{- fail ".Values.router.linked.config.pipeline.steps has a render step without params.address: the router checks the address only when it takes a request" -}}
     {{- end -}}
-    {{- if not (regexMatch "^https?://[^/?#[:space:]]+" (toString $address)) -}}
+    {{- /* urlParse fails the render on a URL that Go cannot parse, such as a port that is not a number. */ -}}
+    {{- if or (not (regexMatch "^https?://" (toString $address))) (not (urlParse (toString $address)).hostname) -}}
       {{- fail (printf "%s must be an http or https URL with a host, got %q" (ternary "params.address of the render step in .Values.router.linked.config.pipeline.steps" ".Values.router.linked.renderAddress" $stepsSet) (toString $address)) -}}
     {{- end -}}
   {{- end -}}

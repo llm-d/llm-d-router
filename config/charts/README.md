@@ -123,7 +123,7 @@ Linked mode deploys the router (`cmd/router`): the Coordinator pipeline and one 
 | --- | --- | --- | --- |
 | `passthrough` (default) | none | none | none |
 | `tokenize-once` | `render`, `decode` with `forward_prompt_token_ids: true` | `kv-none` | `router.linked.renderAddress` |
-| `disaggregated` | `prefill`, `decode`. With `router.linked.renderAddress`: `render`, then `prefill` and `decode` with `forward_prompt_token_ids: true` | `kv-nixl` | `router.epp.flags.allow-experimental-plugins=true` with the built-in EPP config |
+| `disaggregated` | `prefill`, `decode`, after `render` with `router.linked.renderAddress` | `kv-nixl` | `router.epp.flags.allow-experimental-plugins=true` with the built-in EPP config |
 
 ```bash
 helm install my-router ./config/charts/llm-d-router-linked \
@@ -132,7 +132,7 @@ helm install my-router ./config/charts/llm-d-router-linked \
   --set router.epp.flags.allow-experimental-plugins=true
 ```
 
-With `router.linked.renderAddress`, the `prefill` and `decode` steps of a mode set `forward_prompt_token_ids: true`. On text-only chat completions, Responses and Messages requests, a vLLM worker (v0.27.0 or later) then uses the rendered token IDs and does not tokenize the prompt again. `router.linked.renderAddress` must be an `http` or `https` URL with a host. To run the render step without the token IDs, set the steps in the config:
+`router.linked.renderAddress` must be an `http` or `https` URL with a host. With `forward_prompt_token_ids: true` on a step, on text-only chat completions, Responses and Messages requests, a vLLM worker (v0.27.0 or later) uses the rendered token IDs and does not tokenize the prompt again. The `tokenize-once` mode sets the parameter. The `disaggregated` mode does not set it, because the `prefill` step rejects it with `pipeline.worker_format: tokens`. For vLLM v0.27.0 or later workers with the default `worker_format: passthrough`, set it on the two steps in the config:
 
 ```yaml
 router:
@@ -145,7 +145,11 @@ router:
             params:
               address: http://my-render-service:8000
           - type: prefill
+            params:
+              forward_prompt_token_ids: true
           - type: decode
+            params:
+              forward_prompt_token_ids: true
 ```
 
 In the disaggregated mode, the built-in EPP config has one scheduling profile for each enabled role of `router.coordinator.roles`, and each profile keeps the pods of its role by their `llm-d.ai/role` label. The EPP config of the other modes has no profile for a role, so the chart rejects an `encode` or `prefill` step in them.
