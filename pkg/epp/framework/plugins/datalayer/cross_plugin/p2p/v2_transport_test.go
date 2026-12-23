@@ -1010,7 +1010,10 @@ func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
 		}
 		const limit = 20000
 		failures := map[string]error{}
-		packAndEnqueueSnapshotsV2(key, values, limit, failures, a.syncer.enqueueV2)
+		require.NoError(t, packAndEnqueueSnapshotsV2(key, values, limit, failures, func(frame []byte) error {
+			a.syncer.enqueueV2(frame)
+			return nil
+		}))
 		require.Empty(t, failures)
 
 		gotEndpoints := map[string]int{}

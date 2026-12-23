@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1049,6 +1050,7 @@ type releasingStream struct {
 	sent     int
 	first    weak.Pointer[byte]
 	retained bool
+	failErr  error
 }
 
 func (r *releasingStream) SendMsg(m any) error {
@@ -1061,7 +1063,7 @@ func (r *releasingStream) SendMsg(m any) error {
 		r.retained = r.first.Value() != nil
 	}
 	r.sent++
-	return nil
+	return r.failErr
 }
 
 func decodeEnvelope(t *testing.T, msg []byte) envelope {
@@ -1127,13 +1129,43 @@ func TestSyncLinkReleasesEachMessageOnceSent(t *testing.T) {
 	}
 }
 
+func TestSyncLinkStopsEncodingOnSendError(t *testing.T) {
+	boom := errors.New("stream closed")
+	links := map[string]*peerLink{"v1": {}, "v2": newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
+	links["v1"].setProtocol(linkProtocolV1)
+	for name, link := range links {
+		t.Run(name, func(t *testing.T) {
+			a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+			values := make(map[string][]byte)
+			for i := range 8 {
+				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
+			}
+			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			stream := &releasingStream{failErr: boom}
+			err := a.syncer.syncLink(stream, link)
+			runtime.ReadMemStats(&after)
+			require.ErrorIs(t, err, boom)
+			require.Equal(t, 1, stream.sent)
+
+			var fullBefore, fullAfter runtime.MemStats
+			runtime.ReadMemStats(&fullBefore)
+			require.NoError(t, a.syncer.syncLink(&releasingStream{}, link))
+			runtime.ReadMemStats(&fullAfter)
+			assert.Less(t, after.TotalAlloc-before.TotalAlloc, (fullAfter.TotalAlloc-fullBefore.TotalAlloc)/2)
+		})
+	}
+}
+
 func TestEncodeValuesDoesNotEncodeValuesThatCannotFit(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	failures := make(map[string]error)
 	allocated := func(values map[string][]byte) uint64 {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		a.syncer.encodeValues(testStateKey, values, failures, func([]byte) {})
+		require.NoError(t, a.syncer.encodeValues(testStateKey, values, failures, func([]byte) error { return nil }))
 		runtime.ReadMemStats(&after)
 		return after.TotalAlloc - before.TotalAlloc
 	}

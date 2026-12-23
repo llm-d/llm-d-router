@@ -100,6 +100,9 @@ const (
 // errMessageTooLarge reports a message over maxMessageBytes.
 var errMessageTooLarge = errors.New("message exceeds the size limit")
 
+// errSyncLeaving stops snapshot encoding when a v2 syncer is leaving.
+var errSyncLeaving = errors.New("sync stopped while leaving")
+
 // publishStream is the one RPC between replicas: a stream of messages from
 // the replica that dials to the replica that listens.
 var publishStream = grpc.StreamDesc{StreamName: publishName, ClientStreams: true}
@@ -614,7 +617,10 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		}
 	} else {
 		var msgs [][]byte
-		s.encodeValues(spec.StateKey, values, failures, func(msg []byte) { msgs = append(msgs, msg) })
+		_ = s.encodeValues(spec.StateKey, values, failures, func(msg []byte) error {
+			msgs = append(msgs, msg)
+			return nil
+		})
 		queued = s.recordSent(spec.StateKey, values, failures, now)
 		for _, msg := range msgs {
 			s.enqueue(msg)
@@ -648,8 +654,8 @@ func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, fai
 
 // encodeValues passes values to emit, split across messages that each fit in
 // maxMessageBytes, and records an error for each endpoint whose value does not
-// fit on its own.
-func (s *P2PSyncer) encodeValues(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, emit func([]byte)) {
+// fit on its own. It stops and returns the first error returned by emit.
+func (s *P2PSyncer) encodeValues(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, emit func([]byte) error) error {
 	size := 0
 	for _, data := range values {
 		size += len(data)
@@ -669,17 +675,18 @@ func (s *P2PSyncer) encodeValues(key fwkdl.StateKey, values map[string][]byte, f
 				second[endpointID] = data
 			}
 		}
-		s.encodeValues(key, first, failures, emit)
-		s.encodeValues(key, second, failures, emit)
-		return
+		if err := s.encodeValues(key, first, failures, emit); err != nil {
+			return err
+		}
+		return s.encodeValues(key, second, failures, emit)
 	}
 	if err != nil {
 		for endpointID := range values {
 			failures[endpointID] = err
 		}
-		return
+		return nil
 	}
-	emit(msg)
+	return emit(msg)
 }
 
 // broadcast queues one message for every peer link.
@@ -1447,33 +1454,28 @@ drain:
 	// together do not each hold a full copy of the state. A value that does not
 	// fit this peer's message limit is skipped, as it was when it was queued.
 	failures := make(map[string]error)
-	var sendErr error
-	var leaving bool
-	send := func(msg []byte) {
-		if sendErr != nil || leaving {
-			return
-		}
+	send := func(msg []byte) error {
 		// Leave the stream open for the final Leaving frame.
 		if q.protocol == linkProtocolV2 && s.isLeaving() {
-			leaving = true
-			return
+			return errSyncLeaving
 		}
-		sendErr = stream.SendMsg(msg)
+		return stream.SendMsg(msg)
 	}
 	for key, values := range snapshot {
+		var err error
 		if q.protocol == linkProtocolV2 {
 			if s.isLeaving() {
 				return nil
 			}
-			packAndEnqueueSnapshotsV2(key, values, int(link.v2MaxFrame.Load()), failures, send)
+			err = packAndEnqueueSnapshotsV2(key, values, int(link.v2MaxFrame.Load()), failures, send)
 		} else {
-			s.encodeValues(key, values, failures, send)
+			err = s.encodeValues(key, values, failures, send)
 		}
-		if leaving {
+		if errors.Is(err, errSyncLeaving) {
 			return nil
 		}
-		if sendErr != nil {
-			return sendErr
+		if err != nil {
+			return err
 		}
 	}
 	return nil
