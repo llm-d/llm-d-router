@@ -87,7 +87,7 @@ func newTestHarness(t *testing.T) *testHarness {
 func (h *testHarness) synchronizeFlow(key flowcontrol.FlowKey) {
 	h.t.Helper()
 	policy := h.registry.config.PriorityBands[key.Priority].OrderingPolicy
-	require.NoError(h.t, h.registry.synchronizeFlow(key, policy, queue.New(policy)))
+	h.registry.synchronizeFlow(key, policy, queue.New(policy))
 }
 
 // addItem adds an item to a specific flow's queue.

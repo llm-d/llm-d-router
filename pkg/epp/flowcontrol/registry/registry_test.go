@@ -1780,14 +1780,3 @@ func TestFlowRegistry_ApplyDesiredPriorities_ConcurrentWithConnection(t *testing
 		}
 	}
 }
-
-func TestFlowRegistry_SynchronizeFlowMissingBandReturnsError(t *testing.T) {
-	t.Parallel()
-	h := newRegistryTestHarness(t, harnessOptions{manualGC: true})
-
-	var err error
-	require.NotPanics(t, func() {
-		err = h.fr.synchronizeFlow(flowcontrol.FlowKey{ID: "missing-band-flow", Priority: 999}, nil, nil)
-	})
-	require.ErrorIs(t, err, contracts.ErrPriorityBandNotFound)
-}

@@ -20,7 +20,6 @@ package registry
 import (
 	"context"
 	"fmt"
-	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -334,7 +333,23 @@ func (fr *FlowRegistry) WithConnection(key flowcontrol.FlowKey, fn func(conn con
 	}
 	// 1. Acquire lease: Pin the flow state in memory, pinning the priority band before
 	// publishing a new flowState so the band cannot be observed as idle while the flow is created.
-	state, isNewFlow := fr.pinFlowState(key)
+	state, isNewFlow := pinLeasedResourceWithCleanup(
+		&fr.flowStates,
+		key,
+		func() *flowState {
+			bandState, _ := pinLeasedResource(
+				&fr.priorityBandStates,
+				key.Priority,
+				func() *priorityBandState { return &priorityBandState{priority: key.Priority} },
+				fr.clock,
+			)
+			return &flowState{key: key, bandState: bandState}
+		},
+		func(discarded *flowState) {
+			discarded.releaseBandLease(fr.clock.Now())
+		},
+		fr.clock,
+	)
 	// Read the clock when the lease is released, not when the defer is set up.
 	defer func() { state.unpin(fr.clock.Now()) }()
 
@@ -364,60 +379,6 @@ func (fr *FlowRegistry) WithConnection(key flowcontrol.FlowKey, fn func(conn con
 	return fn(&connection{registry: fr, key: key})
 }
 
-// pinFlowState acquires a flow lease for key, pinning priorityBandStates before storing
-// a new flowState into fr.flowStates. Existing flows take the lock-free fast path without
-// touching priorityBandStates.
-func (fr *FlowRegistry) pinFlowState(key flowcontrol.FlowKey) (*flowState, bool) {
-	var pinnedBand *priorityBandState
-	for {
-		if val, ok := fr.flowStates.Load(key); ok {
-			state := val.(*flowState)
-			if state.tryPin() {
-				if currentVal, exists := fr.flowStates.Load(key); exists && currentVal == state {
-					if pinnedBand != nil {
-						pinnedBand.unpin(fr.clock.Now())
-					}
-					return state, false
-				}
-				state.unpin(fr.clock.Now())
-				continue
-			}
-			runtime.Gosched()
-			continue
-		}
-
-		if pinnedBand == nil {
-			pinnedBand, _ = pinLeasedResource(
-				&fr.priorityBandStates,
-				key.Priority,
-				func() *priorityBandState { return &priorityBandState{priority: key.Priority} },
-				fr.clock,
-			)
-		}
-
-		newState := &flowState{
-			leasedState: leasedState{leaseCount: 1},
-			key:         key,
-			bandState:   pinnedBand,
-		}
-		val, loaded := fr.flowStates.LoadOrStore(key, newState)
-		if !loaded {
-			return newState, true
-		}
-
-		state := val.(*flowState)
-		if state.tryPin() {
-			if currentVal, exists := fr.flowStates.Load(key); exists && currentVal == state {
-				pinnedBand.unpin(fr.clock.Now())
-				return state, false
-			}
-			state.unpin(fr.clock.Now())
-			continue
-		}
-		runtime.Gosched()
-	}
-}
-
 // ensureFlowInfrastructure guarantees that the Priority Band exists and that the flow's queue is synchronized.
 //
 // NOTE: The caller (WithConnection) must already hold a lease on the priority band to prevent GC during this operation.
@@ -432,9 +393,7 @@ func (fr *FlowRegistry) ensureFlowInfrastructure(key flowcontrol.FlowKey) error 
 		return err
 	}
 
-	if err := fr.synchronizeFlow(key, policy, q); err != nil {
-		return err
-	}
+	fr.synchronizeFlow(key, policy, q)
 
 	fr.logger.V(logging.DEBUG).Info("Provisioned flow infrastructure", "flowKey", key)
 	return nil

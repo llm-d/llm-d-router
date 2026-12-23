@@ -252,3 +252,57 @@ func TestCollectLeasedResources_Concurrency(t *testing.T) {
 		assert.False(t, isMarked, "Invariant Violation: Found object in map that is marked for deletion")
 	}
 }
+
+func TestPinLeasedResourceWithCleanup_DiscardsLostCandidate(t *testing.T) {
+	t.Parallel()
+
+	clock := testclock.NewFakeClock(time.Now())
+
+	t.Run("winner_is_pre_pinned_and_not_discarded", func(t *testing.T) {
+		t.Parallel()
+		m := &sync.Map{}
+		var discarded *testResource
+
+		got, isNew := pinLeasedResourceWithCleanup(
+			m,
+			"k",
+			func() *testResource { return &testResource{id: "created"} },
+			func(r *testResource) { discarded = r },
+			clock,
+		)
+
+		require.True(t, isNew)
+		require.Equal(t, "created", got.id)
+		assert.Nil(t, discarded)
+		got.mu.Lock()
+		assert.Equal(t, 1, got.leaseCount)
+		got.mu.Unlock()
+	})
+
+	t.Run("loser_candidate_is_discarded", func(t *testing.T) {
+		t.Parallel()
+		m := &sync.Map{}
+		winner := &testResource{id: "winner"}
+		var created, discarded *testResource
+
+		got, isNew := pinLeasedResourceWithCleanup(
+			m,
+			"k",
+			func() *testResource {
+				// Simulate another goroutine winning LoadOrStore while createFn runs.
+				m.Store("k", winner)
+				created = &testResource{id: "loser"}
+				return created
+			},
+			func(r *testResource) { discarded = r },
+			clock,
+		)
+
+		require.False(t, isNew)
+		require.Same(t, winner, got)
+		assert.Same(t, created, discarded)
+		winner.mu.Lock()
+		assert.Equal(t, 1, winner.leaseCount)
+		winner.mu.Unlock()
+	})
+}
