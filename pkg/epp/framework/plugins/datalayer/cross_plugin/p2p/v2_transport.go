@@ -626,11 +626,13 @@ func (s *P2PSyncer) enqueueV2(frame []byte) {
 	s.enqueueProtocol(linkProtocolV2, maxV2QueuedBytes, queuedFrame{data: frame})
 }
 
+// broadcastDelete queues messages that remove endpointIDs for every peer link,
+// split like values at the message limit of each protocol.
 func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointIDs ...string) error {
 	if s.protocolVersion != protocolVersionV2 {
 		return s.broadcastDeleteV1(key, endpointIDs...)
 	}
-	hasV1, hasV2, _ := s.linkProtocols()
+	hasV1, hasV2, v2Limit := s.linkProtocols()
 	if hasV2 {
 		req := &v2pb.SyncRequest{
 			Body: &v2pb.SyncRequest_Snapshot{
@@ -639,6 +641,9 @@ func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointIDs ...string) e
 					Deleted:  endpointIDs,
 				},
 			},
+		}
+		if half := len(endpointIDs) / 2; half > 0 && proto.Size(req) > v2Limit {
+			return errors.Join(s.broadcastDelete(key, endpointIDs[:half]...), s.broadcastDelete(key, endpointIDs[half:]...))
 		}
 		frame, err := proto.Marshal(req)
 		if err != nil {
