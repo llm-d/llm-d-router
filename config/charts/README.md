@@ -156,7 +156,7 @@ The EPP config of the engine comes from the same values as in the other charts: 
 
 The replicas of the router (`router.linked.replicas`) are all active. With more than one replica, set `router.epp.crossReplica` to share the endpoint state:
 
-*   With `router.epp.crossReplica.type=p2p`, the chart renders a `NetworkPolicy` for the router pods, because the p2p port has no encryption and no authentication. The policy allows the p2p port from the router pods only, and the inference port and the metrics port from each source. `router.linked.networkPolicy.extraIngress` adds ingress rules, and `router.linked.networkPolicy.enabled=false` removes the policy. The cluster network plugin must enforce `NetworkPolicy` objects.
+*   With `router.epp.crossReplica.enabled=true` and `type=p2p`, the chart renders a `NetworkPolicy` for the router pods, because the p2p port has no encryption and no authentication. The policy allows the p2p port from the router pods only, and the inference port and the metrics port from each source. `router.linked.networkPolicy.extraIngress` adds ingress rules, and `router.linked.networkPolicy.enabled=false` removes the policy. The cluster network plugin must enforce `NetworkPolicy` objects.
 *   The chart sets `revisionGating.localCoordination: true` on each `disaggregatedset-rollout-screener` plugin of the EPP config that sets neither `localCoordination` nor `disableCoordination`. One router process takes every call of a request, so the revision decision does not need a syncer that supports `GetOrSet`.
 *   With `router.epp.watchConfigFile=true`, the chart pins the startup revision of the EPP config: it writes the revision in the first line of the config file and sets `EPP_STARTUP_CONFIG_REVISION` on the router pods.
 
