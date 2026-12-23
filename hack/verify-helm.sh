@@ -2591,6 +2591,80 @@ for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_outpu
   fi
 done
 
+echo "Verifying the NOTES.txt warning for EPP images without keepalive support..."
+# helm template does not print NOTES.txt, so a copy of each chart renders it into a manifest.
+for chart in standalone gateway; do
+  cp -r "${SCRIPT_ROOT}/config/charts/llm-d-router-${chart}" "${TEMP_DIR}/notes-${chart}" \
+    && cp "${TEMP_DIR}/notes-${chart}/templates/NOTES.txt" "${TEMP_DIR}/notes-${chart}/notes.txt" || exit 1
+  echo 'notes: {{ tpl (.Files.Get "notes.txt") . | toJson }}' > "${TEMP_DIR}/notes-${chart}/templates/notes.yaml"
+done
+# The first argument is "no", or the tag (and the role) that each expected warning names. A key other than
+# router.epp.image.tag comes before the tag.
+expect_keepalive_warning() {
+  local want="$1" chart="$2" got
+  shift 2
+  "${HELM}" template "${TEMP_DIR}/notes-${chart}" --show-only templates/notes.yaml \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway "$@" > "${TEMP_DIR}/notes.out" || exit 1
+  got=$(grep -oE 'WARNING: router\.[a-z.]*epp\.image\.tag [^ ]+( of the [a-z]+ EPP)? is older than v1\.1\.0' "${TEMP_DIR}/notes.out" \
+    | sed 's/^WARNING: //; s/^router\.epp\.image\.tag //; s/ is older.*//' | paste -sd, -)
+  if [ "${got:-no}" != "${want}" ]; then
+    echo "NOTES.txt keepalive warning for ${chart} $*: got ${got:-no}, want ${want}"
+    exit 1
+  fi
+}
+for tag in v1.0.0 1.0.0 v0.11.0 0.9.0 v1.0.0-rc.2; do
+  expect_keepalive_warning "${tag}" standalone --set-string "router.epp.image.tag=${tag}"
+  expect_keepalive_warning no gateway --set-string "router.epp.image.tag=${tag}"
+done
+# v1.1.0-rc.1 already supports the keepalive.
+for tag in v1.1.0 1.1.0 v1.1.0-rc.1 v1.10.0 v2.0.0 main latest 1.0 1.0.0.1 v1.0.0-rc.01 2956a2b342967bf85fe7e5a889c1c64b1b1d56fc; do
+  expect_keepalive_warning no standalone --set-string "router.epp.image.tag=${tag}"
+done
+expect_keepalive_warning v1.0.0 standalone --set router.epp.image.tag=v1.0.0 --set router.proxy.mode=service
+expect_keepalive_warning v1.0.0 standalone --set router.epp.image.tag=v1.0.0 --set router.epp.flags.secure-serving=false
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set "router.epp.image.digest=sha256:$(printf 'a%.0s' {1..64})"
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set router.proxy.enabled=false
+# In the perRole topology only the images of the role EPPs count: the release has no EPP of its own.
+read -ra per_role <<< "${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole"
+expect_keepalive_warning "v1.0.0 of the prefill EPP,v1.0.0 of the decode EPP" standalone "${per_role[@]}" --set router.epp.image.tag=v1.0.0
+for role in prefill decode; do
+  expect_keepalive_warning "router.coordinator.roles.${role}.epp.image.tag v1.0.0 of the ${role} EPP" standalone "${per_role[@]}" \
+    --set router.epp.image.tag=v1.1.0 --set "router.coordinator.roles.${role}.epp.image.tag=v1.0.0"
+done
+# A role that sets another image field still takes its tag from router.epp.image.tag.
+expect_keepalive_warning "router.coordinator.roles.prefill.epp.image.tag v0.9.0 of the prefill EPP,v1.0.0 of the decode EPP" standalone "${per_role[@]}" \
+  --set router.epp.image.tag=v1.0.0 --set router.coordinator.roles.prefill.epp.image.tag=v0.9.0 --set router.coordinator.roles.decode.epp.image.pullPolicy=Always
+expect_keepalive_warning no standalone "${per_role[@]}" --set router.epp.image.tag=v1.0.0 \
+  --set router.coordinator.roles.prefill.epp.image.tag=v1.1.0 --set router.coordinator.roles.decode.epp.image.tag=v1.1.0
+# User-supplied envoy.yaml: only the HTTP/2 keepalive of the ext_proc cluster counts, and a malformed config still renders.
+expect_envoy_yaml_warning() {
+  local want="$1" clusters="$2"
+  shift 2
+  printf '%s\n' "${static_key:-static_resources}: ${clusters}" > "${TEMP_DIR}/notes-envoy.yaml"
+  expect_keepalive_warning "${want}" standalone --set router.epp.image.tag=v1.0.0 \
+    --set-file "router.proxy.configMap.data.envoy\.yaml=${TEMP_DIR}/notes-envoy.yaml" "$@"
+}
+agentgateway=(--set router.proxy.proxyType=agentgateway --set router.inferencePool.create=false)
+ext_proc_15s='{clusters: [{name: ext_proc, http2_protocol_options: {connection_keepalive: {interval: 15s}}}]}'
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 "${agentgateway[@]}"
+expect_envoy_yaml_warning no "${ext_proc_15s}" "${agentgateway[@]}"
+expect_envoy_yaml_warning v1.0.0 "${ext_proc_15s}"
+expect_envoy_yaml_warning v1.0.0 "${ext_proc_15s/15s/30s}"
+expect_envoy_yaml_warning no '{clusters: [{name: ext_proc, http2_protocol_options: {initial_stream_window_size: 65536}}]}'
+expect_envoy_yaml_warning no "${ext_proc_15s/ext_proc/other}"
+expect_envoy_yaml_warning no '{clusters: [{name: ext_proc, metadata: {filter_metadata: {x: {http2_protocol_options: {connection_keepalive: {interval: 15s}}}}}}]}'
+# Envoy accepts each field name in snake_case and in camelCase.
+ext_proc_camel_15s='{clusters: [{name: ext_proc, typedExtensionProtocolOptions: {envoy.extensions.upstreams.http.v3.HttpProtocolOptions: {explicitHttpConfig: {http2ProtocolOptions: {connectionKeepalive: {interval: 15s}}}}}}]}'
+expect_envoy_yaml_warning v1.0.0 "${ext_proc_15s/connection_keepalive/connectionKeepalive}"
+expect_envoy_yaml_warning v1.0.0 '{clusters: [{name: ext_proc, http2ProtocolOptions: {connectionKeepalive: {interval: 15s}}}]}'
+static_key=staticResources expect_envoy_yaml_warning v1.0.0 "${ext_proc_camel_15s}"
+static_key=staticResources expect_envoy_yaml_warning v1.0.0 "${ext_proc_camel_15s/15s/30s}"
+static_key=staticResources expect_envoy_yaml_warning no '{clusters: [{name: ext_proc, metadata: {filterMetadata: {x: {http2ProtocolOptions: {connectionKeepalive: {interval: 15s}}}}}}]}'
+for malformed in disabled '{clusters: disabled}' '{clusters: [null]}'; do
+  expect_envoy_yaml_warning no "${malformed}"
+  static_key=staticResources expect_envoy_yaml_warning no "${malformed}"
+done
+
 echo "Verifying Envoy upstreamIdleTimeout and extraRoutes..."
 for protocol in http grpc; do
   envoy_opts_output="${TEMP_DIR}/llm-d-router-standalone-envoy-opts-${protocol}.yaml"
