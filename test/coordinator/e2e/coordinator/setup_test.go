@@ -300,8 +300,10 @@ func renameEPPConfigVolume(docs []string, cmName string) []string {
 	return out
 }
 
-// addEPPArgs enables the endpoint list for the worker readiness check.
-// Agentgateway also needs plaintext gRPC to the EPP.
+// addEPPArgs adds --enable-endpoints-api for waitForWorkerRoles. Agentgateway
+// uses plaintext gRPC and also needs --secure-serving=false. Requiring the
+// anchor to match once prevents a manifest change from silently omitting or
+// duplicating the flags.
 func addEPPArgs(docs []string) []string {
 	const anchor = "        - --allow-experimental-plugins=true\n"
 	args := anchor + "        - --enable-endpoints-api\n"

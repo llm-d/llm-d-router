@@ -54,8 +54,10 @@ func expectPoolExists() {
 	}
 }
 
-// Check every role in the same poll so a worker that leaves the pool while
-// another joins cannot satisfy the readiness check.
+// waitForWorkerRoles waits for each EPP's /v1/endpoints to list a worker for
+// every role it serves. A bodyless phase probe can reach any pool endpoint.
+// Checking all EPPs in one poll avoids counting a worker from an earlier poll
+// after it becomes NotReady.
 func waitForWorkerRoles(epps []roleEPP) {
 	ginkgo.By("Waiting for each EPP to discover its worker roles")
 	pods := testConfig.KubeCli.CoreV1().Pods(getNamespace())
