@@ -459,6 +459,49 @@ func TestSGLangParseMessage_ModelOnlyTopic(t *testing.T) {
 	assert.Equal(t, "llama-2-7b", modelName)
 }
 
+// TestSGLangParseMessage_OwnerTopicSuffix: SGLang appends "/owner/<sha256 hexdigest>"
+// to the KV-event topic (config.topic in python/sglang/srt/managers/scheduler_components/kv_events_publisher.py).
+func TestSGLangParseMessage_OwnerTopicSuffix(t *testing.T) {
+	const hex64 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	payload, err := msgpack.Marshal([]any{
+		1234567890.0,
+		[]any{[]any{"BlockStored", []any{uint64(100)}, uint64(99), []uint32{1, 2, 3}, 16, nil, "GPU"}},
+		0,
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name      string
+		topic     string
+		endpoint  string
+		wantPod   string
+		wantModel string
+	}{
+		{"pod_and_model_topic_strips_suffix", "kv@pod-1@Qwen/Qwen3-8B/owner/" + hex64, "", "pod-1", "Qwen/Qwen3-8B"},
+		{"model_only_topic_strips_suffix", "kv@Qwen/Qwen3-8B/owner/" + hex64, "10.0.0.5:5557", "10.0.0.5:5557", "Qwen/Qwen3-8B"},
+		{"model_only_topic_without_endpoint_unchanged", "kv@Qwen/Qwen3-8B/owner/" + hex64, "", "kv@Qwen/Qwen3-8B/owner/" + hex64, ""},
+		{"plain_topic_unchanged", "kv@pod-1@Qwen/Qwen3-8B", "", "pod-1", "Qwen/Qwen3-8B"},
+		{"uppercase_hex_unchanged", "kv@pod-1@m/owner/" + strings.ToUpper(hex64), "", "pod-1", "m/owner/" + strings.ToUpper(hex64)},
+		{"hex_63_chars_unchanged", "kv@pod-1@m/owner/" + hex64[:63], "", "pod-1", "m/owner/" + hex64[:63]},
+		{"hex_65_chars_unchanged", "kv@pod-1@m/owner/" + hex64 + "0", "", "pod-1", "m/owner/" + hex64 + "0"},
+		{"non_hex_chars_unchanged", "kv@pod-1@m/owner/" + strings.Repeat("g", 64), "", "pod-1", "m/owner/" + strings.Repeat("g", 64)},
+		{"suffix_only_model_without_slash_unchanged", "kv@pod-1@owner/" + hex64, "", "pod-1", "owner/" + hex64},
+		{"suffix_only_model_never_strips_to_empty", "kv@pod-1@/owner/" + hex64, "", "pod-1", "/owner/" + hex64},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			podID, modelName, _, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+				Topic:          tc.topic,
+				SourceEndpoint: tc.endpoint,
+				Payload:        payload,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPod, podID)
+			assert.Equal(t, tc.wantModel, modelName)
+		})
+	}
+}
+
 // TestSGLangParseMessage_InvalidPayload tests error handling for invalid msgpack data.
 func TestSGLangParseMessage_InvalidPayload(t *testing.T) {
 	adapter := NewSGLangAdapter()

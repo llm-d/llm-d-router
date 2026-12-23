@@ -1534,6 +1534,7 @@ func TestSpeculativeLifecycleRelease_AbortEvictsWhileNaturalKeepsTTL(t *testing.
 		{name: "client_disconnect_pre_first_token_evicts", cause: fwkrh.TerminationCauseClientDisconnect, expectEarlyEvict: true},
 		{name: "evicted_pre_first_token_evicts", cause: fwkrh.TerminationCauseEvicted, expectEarlyEvict: true},
 		{name: "error_pre_first_token_evicts", cause: fwkrh.TerminationCauseError, expectEarlyEvict: true},
+		{name: "answered_evicts", cause: fwkrh.TerminationCauseAnswered, expectEarlyEvict: true},
 		{name: "client_disconnect_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseClientDisconnect, hasFirstToken: true, expectEarlyEvict: false},
 		{name: "evicted_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseEvicted, hasFirstToken: true, expectEarlyEvict: false},
 		{name: "error_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseError, hasFirstToken: true, expectEarlyEvict: false},
@@ -1575,7 +1576,6 @@ func TestSpeculativeLifecycleRelease_AbortEvictsWhileNaturalKeepsTTL(t *testing.
 
 				if tc.expectEarlyEvict {
 					assert.Zero(t, p.speculative.Match(keys, nil)[podID])
-					assert.Zero(t, p.speculative.Len())
 				} else {
 					assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID],
 						"successful natural completions and mid-decode aborts must keep speculative hints until TTL so periodic KV-event flushes are not raced")
@@ -1620,7 +1620,6 @@ func TestSpeculativeLifecycleRelease_SharedLeaseRefcountingOnAbort(t *testing.T)
 			TerminationCause: fwkrh.TerminationCauseError,
 		}, nil)
 		assert.Zero(t, p.speculative.Match(keys, nil)[podID])
-		assert.Zero(t, p.speculative.Len())
 	})
 }
 

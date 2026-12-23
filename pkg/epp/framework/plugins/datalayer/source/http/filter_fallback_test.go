@@ -18,6 +18,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/url"
 	"strings"
@@ -85,6 +86,7 @@ func newFilterTestDS(cl Client, opts ...Option) *HTTPDataSource[map[string]int] 
 		path:                   "/metrics",
 		rawQueryProvider:       cfg.rawQueryProvider,
 		retryUnfilteredOnEmpty: cfg.retryUnfilteredOnEmpty,
+		filterIgnoredParser:    cfg.filterIgnoredParser,
 		pathsLabel:             cfg.pathsLabel,
 		merge:                  cfg.merge,
 		shared:                 newSharedScrapeOrNil(cfg.sharedScrapeTTL),
@@ -97,11 +99,8 @@ func TestFilterFallback_ExpiryReprobeAndSweep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cl := &filterTestClient{emptyWhenFiltered: map[string]bool{"/metrics": true}}
 		ds := newFilterTestDS(cl,
-			WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-			WithRetryUnfilteredOnEmpty(func(v any) bool {
-				m, ok := v.(map[string]int)
-				return ok && len(m) == 0
-			}),
+			WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+			WithRetryUnfilteredOnEmpty(requiredOf()),
 		)
 		ep1 := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 			ID:          types.NamespacedName{Namespace: "ns", Name: "pod-1"},
@@ -167,11 +166,8 @@ func TestFilterFallback_SharedScrapeDPRanks(t *testing.T) {
 		cl := &filterTestClient{emptyWhenFiltered: map[string]bool{"/metrics": true}}
 		ds := newFilterTestDS(cl,
 			WithSharedScrape(500*time.Millisecond),
-			WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-			WithRetryUnfilteredOnEmpty(func(v any) bool {
-				m, ok := v.(map[string]int)
-				return ok && len(m) == 0
-			}),
+			WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+			WithRetryUnfilteredOnEmpty(requiredOf()),
 		)
 
 		ranks := rankEndpoints("10.0.0.1:30000", 8)
@@ -204,6 +200,84 @@ func TestFilterFallback_SharedScrapeDPRanks(t *testing.T) {
 	})
 }
 
+// parsingTestClient hands the request URL to the parser as the response body.
+type parsingTestClient struct {
+	mu   sync.Mutex
+	seen []string
+}
+
+func (c *parsingTestClient) Get(_ context.Context, target *url.URL, _ Addressable, parse func(io.Reader) (any, error)) (any, error) {
+	c.mu.Lock()
+	c.seen = append(c.seen, target.String())
+	c.mu.Unlock()
+	return parse(strings.NewReader(target.String()))
+}
+
+// An answer parsed for one engine's query must not reach an endpoint of another engine that
+// shares the scrape URL, even when the server ignored the query.
+func TestFilterFallback_IgnoredFilterAnswerStaysWithItsEngine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cl := &parsingTestClient{}
+		ds := newFilterTestDS(cl,
+			WithSharedScrape(500*time.Millisecond),
+			WithRawQueryProvider(func(m *fwkdl.EndpointMetadata) string { return "name%5B%5D=" + m.Labels["engine"] }),
+			WithRetryUnfilteredOnEmpty(requiredOf()),
+			// The answer is keyed by the request URL, standing in for a map filtered for that
+			// request's families; one sent with name[] reports the filter ignored.
+			WithFilterIgnoredParser(func(r io.Reader) (any, bool, error) {
+				body, err := io.ReadAll(r)
+				return map[string]int{string(body): 1}, strings.Contains(string(body), "name"), err
+			}),
+		)
+		// Unfiltered fetches use the plain parser, which in production parses alike.
+		ds.parser = func(r io.Reader) (map[string]int, error) {
+			body, err := io.ReadAll(r)
+			return map[string]int{string(body): 1}, err
+		}
+		endpoint := func(name, engine string) fwkdl.Endpoint {
+			return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+				ID:          types.NamespacedName{Namespace: "ns", Name: name},
+				MetricsHost: "10.0.0.1:30000",
+				Labels:      map[string]string{"engine": engine},
+			}, fwkdl.NewMetrics())
+		}
+
+		got, err := ds.Poll(t.Context(), endpoint("vllm-pod", "vllm"))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"http://10.0.0.1:30000/metrics?name%5B%5D=vllm": 1}, got)
+
+		got, err = ds.Poll(t.Context(), endpoint("sglang-pod", "sglang"))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"http://10.0.0.1:30000/metrics": 1}, got,
+			"the SGLang endpoint scrapes the base URL itself under the memo")
+	})
+}
+
+// A server that ignores name[] already sent its full response, so an answer missing a
+// required family is kept and memoized without an unfiltered retry.
+func TestFilterFallback_IgnoredFilterAnswerMissingAFamilyIsNotRetried(t *testing.T) {
+	cl := &parsingTestClient{}
+	ds := newFilterTestDS(cl,
+		WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=need" }),
+		WithRetryUnfilteredOnEmpty(requiredOf("need", "also")),
+		WithFilterIgnoredParser(func(r io.Reader) (any, bool, error) {
+			body, err := io.ReadAll(r)
+			return map[string]int{"need": 1}, strings.Contains(string(body), "name"), err
+		}),
+	)
+	ds.parser = func(io.Reader) (map[string]int, error) { return map[string]int{"need": 1}, nil }
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
+	for poll := range 2 {
+		got, err := ds.Poll(t.Context(), ep)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"need": 1}, got)
+		cl.mu.Lock()
+		assert.Len(t, cl.seen, 1, "requests on poll %d", poll+1)
+		cl.seen = nil
+		cl.mu.Unlock()
+	}
+}
+
 func TestFilterFallback_EndpointPathsIndependent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cl := &filterTestClient{emptyWhenFiltered: map[string]bool{
@@ -221,11 +295,8 @@ func TestFilterFallback_EndpointPathsIndependent(t *testing.T) {
 		}
 		ds := newFilterTestDS(cl,
 			WithEndpointPaths("metricsPaths", merge),
-			WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-			WithRetryUnfilteredOnEmpty(func(v any) bool {
-				m, ok := v.(map[string]int)
-				return ok && len(m) == 0
-			}),
+			WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+			WithRetryUnfilteredOnEmpty(requiredOf()),
 		)
 
 		ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
@@ -271,11 +342,8 @@ func TestFilterFallback_DoesNotTriggerOnFetchError(t *testing.T) {
 		errWhenFiltered: map[string]error{"/metrics": io.ErrUnexpectedEOF},
 	}
 	ds := newFilterTestDS(cl,
-		WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-		WithRetryUnfilteredOnEmpty(func(v any) bool {
-			m, ok := v.(map[string]int)
-			return ok && len(m) == 0
-		}),
+		WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+		WithRetryUnfilteredOnEmpty(requiredOf()),
 	)
 	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 		ID:          types.NamespacedName{Namespace: "ns", Name: "err-pod"},
@@ -288,4 +356,90 @@ func TestFilterFallback_DoesNotTriggerOnFetchError(t *testing.T) {
 	ds.filterFallbackMu.RLock()
 	assert.Empty(t, ds.filterFallbackUntil, "fetch errors must not record a fallback entry")
 	ds.filterFallbackMu.RUnlock()
+}
+
+// The error of a failing path names the path without its query, which may carry credentials.
+func TestPollErrorOmitsPathQuery(t *testing.T) {
+	cl := &filterTestClient{errWhenFiltered: map[string]error{"/metrics/prefill": errors.New("connection refused")}}
+	ds := newFilterTestDS(cl,
+		WithEndpointPaths("metricsPaths", func(parts []any, _ []string) any { return parts[0] }),
+		WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+	)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		MetricsHost: "10.0.0.9:30000",
+		Labels:      map[string]string{"metricsPaths": "/metrics/prefill?token=s3cret,/metrics/decode"},
+	}, fwkdl.NewMetrics())
+
+	_, err := ds.Poll(t.Context(), ep)
+	require.ErrorContains(t, err, "/metrics/prefill: connection refused")
+	assert.NotContains(t, err.Error(), "s3cret")
+}
+
+// Only a filtered fetch whose answer the retry check reads goes through the ignored-filter parser.
+func TestFilterFallback_IgnoredFilterParserRunsOnlyOnCheckedFilteredFetches(t *testing.T) {
+	tests := []struct {
+		name         string
+		opts         []Option
+		want         []string
+		wantRequests int
+	}{
+		{
+			name:         "without_retry_option_the_plain_parser_runs",
+			wantRequests: 1,
+		},
+		{
+			name:         "unfiltered_retry_uses_the_plain_parser",
+			opts:         []Option{WithRetryUnfilteredOnEmpty(requiredOf("need"))},
+			want:         []string{"http://10.0.0.1:30000/metrics?name%5B%5D=need"},
+			wantRequests: 2,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var parsed []string
+			opts := append([]Option{
+				WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=need" }),
+				WithFilterIgnoredParser(func(r io.Reader) (any, bool, error) {
+					body, err := io.ReadAll(r)
+					parsed = append(parsed, string(body))
+					return map[string]int{}, false, err
+				}),
+			}, tc.opts...)
+			cl := &parsingTestClient{}
+			ds := newFilterTestDS(cl, opts...)
+			_, _ = ds.Poll(t.Context(), fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics()))
+			assert.Equal(t, tc.want, parsed)
+			assert.Len(t, cl.seen, tc.wantRequests)
+		})
+	}
+}
+
+// Wiring the ignored-filter parser must not add allocations to a poll that sends no filter
+// or whose filter the server honors.
+func TestPollAllocsIgnoreFilterParser(t *testing.T) {
+	parsed := map[string]int{"/metrics": 1}
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
+	tests := []struct {
+		name    string
+		query   string
+		ignored bool
+	}{
+		{name: "unfiltered_poll", ignored: true},
+		{name: "filtered_poll_server_honors_filter", query: "name%5B%5D=m"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := func(opts ...Option) float64 {
+				opts = append(opts,
+					WithRetryUnfilteredOnEmpty(requiredOf()),
+					WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return tc.query }))
+				ds := newFilterTestDS(&fakeClient{}, opts...)
+				ds.parser = func(io.Reader) (map[string]int, error) { return parsed, nil }
+				return testing.AllocsPerRun(100, func() { _, _ = ds.Poll(t.Context(), ep) })
+			}
+			plain := allocs()
+			wired := allocs(WithFilterIgnoredParser(func(io.Reader) (any, bool, error) { return parsed, tc.ignored, nil }))
+			assert.Equal(t, plain, wired)
+		})
+	}
 }

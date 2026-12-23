@@ -35,6 +35,10 @@ const routerSubsystem = metricsutil.LLMDRouterEndpointPickerSubsystem
 // Keeping it as a constant localizes label-schema changes to this package.
 const podIdentifierLabel = "pod_identifier"
 
+// engineTypeLabel names the inference engine adapter that decoded the batch.
+// The adapter registry bounds it: one value per registered engine.
+const engineTypeLabel = "engine_type"
+
 const (
 	cacheKindLabel = "cache_kind"
 	reasonLabel    = "reason"
@@ -113,6 +117,14 @@ var (
 		Subsystem: routerSubsystem, Name: "kv_cache_events_dedup_removed_hashes_forwarded_total",
 		Help: metricsutil.HelpMsgWithStability(
 			"Block hashes forwarded for eviction after the KV-event dedup filter (block hashes, not BlockRemoved events)",
+			compbasemetrics.ALPHA),
+	})
+	// DedupFilterEntries reports the block hash counts the kvevents dedup
+	// filters hold, one per hash and pod scope, summed across filters.
+	DedupFilterEntries = prometheus.NewGauge(prometheus.GaugeOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_events_dedup_filter_entries",
+		Help: metricsutil.HelpMsgWithStability(
+			"Block hash counts held by the KV-event dedup filters (one per hash and pod scope), summed across filters",
 			compbasemetrics.ALPHA),
 	})
 	// KVEventStoresSkipped counts group-aware stores that cannot safely
@@ -225,13 +237,23 @@ var (
 			"Total number of KV-event messages dropped before indexing", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel, reasonLabel})
 	// EventsProcessingLag observes the elapsed time between the engine-emitted
-	// batch timestamp and worker-pool processing.
-	EventsProcessingLag = prometheus.NewHistogram(prometheus.HistogramOpts{
+	// batch timestamp and the indexer applying the batch, which is how stale the
+	// index is for the pod the batch came from. Labeled by engine type and pod
+	// identifier; CleanupSubscriber drops a pod's series with the subscriber.
+	//
+	// This is the only histogram here carrying a pod identity, so the ladder is
+	// sized for that: 14 boundaries are 17 series per pod and engine, where
+	// metricsutil.GeneralLatencyBuckets would be 38. It still reaches 120s,
+	// which DefBuckets does not, for a backlogged engine or a ZMQ reconnect.
+	// The identity comes from the fleet, so the series count follows the fleet
+	// size rather than anything a client sends.
+	EventsProcessingLag = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_processing_lag_seconds",
 		Help: metricsutil.HelpMsgWithStability(
-			"Elapsed time between KV-event batch timestamp and worker-pool processing in seconds", compbasemetrics.ALPHA),
-		Buckets: prometheus.DefBuckets,
-	})
+			"Elapsed time between KV-event batch timestamp and the indexer applying it in seconds",
+			compbasemetrics.ALPHA),
+		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120},
+	}, []string{engineTypeLabel, podIdentifierLabel})
 
 	// IndexEvictions counts request keys removed by the memory backend's own
 	// eviction paths, labeled by cause: "capacity" (the main-store LRU
@@ -280,7 +302,7 @@ func Collectors() []prometheus.Collector {
 	return []prometheus.Collector{
 		Admissions, Evictions,
 		LookupRequests, LookupHits, LookupLatency, MaxPodHitCount,
-		DedupRemovedHashesSuppressed, DedupRemovedHashesForwarded,
+		DedupRemovedHashesSuppressed, DedupRemovedHashesForwarded, DedupFilterEntries,
 		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
 		SubscriberActive, SubscriberReconnections, MessagesReceived, ZMQErrors,
 		LiveOnlySubscribers, SnapshotLoadDuration,
@@ -351,6 +373,19 @@ func (m *SubscriberMetrics) RecordEventDropped(reason string) {
 	}
 }
 
+// RecordProcessingLag observes a batch's apply lag under the receiver's pod
+// identifier, on the terms RecordEventDropped applies: a batch the worker
+// queue hands over after the receiver exits must not recreate a series that
+// Release already deleted. The registration is read and the observation taken
+// under one lock, so a release cannot land between them.
+func (m *SubscriberMetrics) RecordProcessingLag(engineType string, lag float64) {
+	subscriberMetricRefs.Lock()
+	defer subscriberMetricRefs.Unlock()
+	if !m.released && subscriberMetricRefs.refs[m.podIdentifier] > 0 {
+		EventsProcessingLag.WithLabelValues(engineType, m.podIdentifier).Observe(lag)
+	}
+}
+
 // CleanupSubscriber drops every per-pod kvevents series for podIdentifier so
 // stale time series do not linger after a subscriber is removed. Callers must
 // exclude all receivers using that identifier and wait for their metric writes
@@ -362,6 +397,7 @@ func CleanupSubscriber(podIdentifier string) {
 	EventsSequenceGaps.DeleteLabelValues(podIdentifier)
 	EventsMissed.DeleteLabelValues(podIdentifier)
 	EventsDropped.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})
+	EventsProcessingLag.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})
 }
 
 var registerMetricsOnce = sync.Once{}

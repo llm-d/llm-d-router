@@ -17,16 +17,22 @@ limitations under the License.
 package steps
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
+	"strings"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -86,6 +92,9 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 
 func (s *PrefillStep) Name() string { return PrefillStepName }
 
+// KVConnectorName returns the resolved KV connector name.
+func (s *PrefillStep) KVConnectorName() string { return s.kv.Name() }
+
 func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
 	case *pipeline.SGLangGRPCRequest:
@@ -95,6 +104,10 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	}
 	logger := log.FromContext(ctx).WithName(PrefillStepName)
 
+	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	if apiType == reqcommon.APITypeSGLangGenerate {
+		return s.executeSGLangHTTP(ctx, logger, reqCtx, maps.Clone(reqCtx.Body))
+	}
 	format := resolveFormat(s.workerFormat, reqCtx.OriginalPath)
 	body, err := s.buildPrefillBody(ctx, reqCtx, format)
 	if err != nil {
@@ -109,7 +122,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending request", "path", path)
 
-	resp, err := postToGateway(ctx, logger, s.gwClient, gatewayRequest{
+	resp, err := postToGateway(withPrefillPreTokenizedPrompt(ctx, s.gwClient, reqCtx, body), logger, s.gwClient, gatewayRequest{
 		logMsg:   "request body",
 		step:     PrefillStepName,
 		upstream: coordmetrics.UpstreamPrefill,
@@ -134,7 +147,8 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		}
 	}
 
-	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, "kv_transfer_params")
+	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, reqcommon.FieldKVTransferParams)
+	reqCtx.PrefillRan = true
 	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
 	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
@@ -142,6 +156,109 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 
 	logger.V(logutil.DEFAULT).Info("complete")
 	return nil
+}
+
+func (s *PrefillStep) executeSGLangHTTP(ctx context.Context, logger logr.Logger, reqCtx *pipeline.RequestContext, body map[string]any) error {
+	if s.kv.Name() != kv.SGLang {
+		return fmt.Errorf("prefill: SGLang HTTP Generate requires %s connector, got %s", kv.SGLang, s.kv.Name())
+	}
+
+	params := s.kv.PreparePrefillKVParams(ctx, reqCtx)
+	maps.Copy(body, params)
+	// The selected prefill host is available in the response headers. The
+	// prefill worker registers its rank with its own bootstrap server.
+	body[reqcommon.FieldBootstrapHost] = "127.0.0.1"
+	body[reqcommon.FieldStream] = true
+	segments, err := reqcommon.MarshalRequestBodySegments(body)
+	if err != nil {
+		return fmt.Errorf("prefill: marshal: %w", err)
+	}
+
+	prefillCtx, cancelPrefill := context.WithCancel(context.WithoutCancel(ctx))
+	stopAfter := context.AfterFunc(ctx, cancelPrefill)
+	ps := pipeline.NewSGLangPrefillStream(cancelPrefill, stopAfter)
+	started := false
+	defer func() {
+		if !started {
+			ps.Close()
+		}
+	}()
+
+	call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamPrefill)
+	//nolint:bodyclose // the drain goroutine below owns the response body
+	resp, err := s.gwClient.PostStreaming(prefillCtx, reqcommon.PathSGLangGenerate, segments, gatewayHeaders(reqCtx, gateway.PhasePrefill))
+	call.Done(ctx)
+	if err != nil {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		return fmt.Errorf("prefill: request: %w", err)
+	}
+	if err := checkStatus(PrefillStepName, resp); err != nil {
+		_ = resp.Body.Close()
+		return err
+	}
+	endpoint := strings.TrimSpace(routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillEndpointHeader))
+	if endpoint == "" {
+		_ = resp.Body.Close()
+		return fmt.Errorf("prefill: response missing %s header", routing.PrefillEndpointHeader)
+	}
+	params[reqcommon.FieldBootstrapHost] = routing.ExtractHost(endpoint)
+	if rank, ok := routing.ParseDataParallelRank(routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillDataParallelRankHeader)); ok {
+		params[reqcommon.FieldDisaggPrefillDPRank] = rank
+	}
+	reqCtx.KVTransferParams = params
+	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
+	reqCtx.CaptureResponseHeaders(resp.Header)
+
+	reqCtx.SGLangHTTPPrefillStream = ps
+	reqCtx.PrefillRan = true
+	started = true
+	go func() {
+		defer ps.MarkDone()
+		defer ps.Close()
+		defer resp.Body.Close()
+		if err := drainSGLangPrefill(resp.Body); err != nil && prefillCtx.Err() == nil {
+			logger.Error(err, "reading SGLang prefill stream")
+			var upstream *pipeline.UpstreamError
+			if !errors.As(err, &upstream) {
+				upstream = &pipeline.UpstreamError{Step: PrefillStepName}
+			}
+			ps.Fail(upstream, "", "", "")
+		}
+	}()
+	return nil
+}
+
+func drainSGLangPrefill(body io.Reader) error {
+	// Prompt logprobs can occupy a single event. Allow up to the gateway's response limit.
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(nil, reqcommon.MaxPrefillResponseBytes)
+	for scanner.Scan() {
+		payload, ok := reqcommon.SSEDataPayload(scanner.Bytes())
+		if !ok {
+			continue
+		}
+		if reqcommon.SSEIsDone(payload) {
+			_, err := io.Copy(io.Discard, body)
+			return err
+		}
+		status := reqcommon.SSEPayloadErrorStatus(payload)
+		if status == 0 {
+			status = reqcommon.SGLangGenerateAbortStatus(scanner.Bytes())
+		}
+		if status != 0 {
+			return &pipeline.UpstreamError{Step: PrefillStepName, StatusCode: status}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.Is(err, bufio.ErrTooLong) || errors.As(err, &tooLarge) {
+			return fmt.Errorf("SGLang prefill stream exceeds %d-byte limit: %w", reqcommon.MaxPrefillResponseBytes, err)
+		}
+		return err
+	}
+	return errors.New("SGLang prefill stream ended before [DONE]")
 }
 
 // recordPrefillOutcome logs a missing kv-nixl handoff and stores prefill's
@@ -200,6 +317,7 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 			reqcommon.FieldKVTransferParams: kvParams,
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
+		copyCompletionsPromptFields(body, reqCtx.Body)
 		reqcommon.CapSingleToken(body, format)
 		// Completions never carries multimodal entries (see render.executeCompletions).
 		if len(ecParams) > 0 {
@@ -213,6 +331,9 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 			"token_ids":                     reqCtx.TokenIDs,
 			"model":                         reqCtx.Model,
 			reqcommon.FieldKVTransferParams: kvParams,
+		}
+		if len(reqCtx.TokenIDs) == 0 {
+			copyGeneratePromptFields(body, reqCtx.Body)
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
 		reqcommon.CapSingleToken(body, format)
@@ -287,4 +408,52 @@ func copyPrefillCacheFields(dst, src map[string]any) {
 			dst[field] = v
 		}
 	}
+}
+
+// copyCompletionsPromptFields copies the client fields vLLM uses to turn a
+// completions request into prompt tokens. Decode forwards the client body, so a
+// prefill without them computes KV for a different token sequence than the one
+// decode pulls it for.
+//
+// truncate_prompt_tokens -1 is the exception. vLLM v0.16 through v0.31 resolve
+// it to max_model_len - max_tokens, and prefill runs with max_tokens 1, so
+// forwarding it would keep more of an over-long prompt on prefill than decode
+// keeps, and decode would silently pull KV for other tokens. Without it, an
+// over-long prompt fails at prefill instead. A render step has already
+// truncated the prompt with the client's max_tokens, so prefill needs no
+// truncation then.
+func copyCompletionsPromptFields(dst, src map[string]any) {
+	for _, field := range []string{reqcommon.FieldTruncatePromptTokens, reqcommon.FieldTruncationSide, reqcommon.FieldAddSpecialTokens, reqcommon.FieldPromptEmbeds} {
+		if v, ok := src[field]; ok {
+			dst[field] = v
+		}
+	}
+	if v, _ := reqcommon.FieldValue(src, reqcommon.FieldTruncatePromptTokens); isMinusOne(v) {
+		delete(dst, reqcommon.FieldTruncatePromptTokens)
+	}
+}
+
+// copyGeneratePromptFields copies the client's generate prompt fields. Render
+// is the only step that sets RequestContext.TokenIDs and MultimodalEntries for
+// generate; without it, prefill sends the prompt fields decode forwards so its
+// KV matches.
+func copyGeneratePromptFields(dst, src map[string]any) {
+	for _, field := range []string{"token_ids", "features", "content_parts"} {
+		if v, ok := src[field]; ok {
+			dst[field] = v
+		}
+	}
+}
+
+// isMinusOne reports whether v is the JSON number -1, decoded as float64 or
+// json.Number.
+func isMinusOne(v any) bool {
+	switch n := v.(type) {
+	case float64:
+		return n == -1
+	case json.Number:
+		f, err := n.Float64()
+		return err == nil && f == -1
+	}
+	return false
 }

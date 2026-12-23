@@ -66,6 +66,14 @@ func completionsBody(prompt string) *fwkrequest.InferenceRequestBody {
 	}
 }
 
+// scrapedQueue returns metrics as a scrape at time at that reported queue
+// waiting requests writes them.
+func scrapedQueue(queue int, at time.Time) *fwkdl.Metrics {
+	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", at, 0)
+	samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, float64(queue))
+	return &fwkdl.Metrics{WaitingQueueSize: queue, UpdateTime: at, ScalarSamples: samples.Result()}
+}
+
 // Tests the scheduler expected behavior.
 func TestPDSchedule(t *testing.T) {
 	scrapedAt := time.Now()
@@ -75,7 +83,7 @@ func TestPDSchedule(t *testing.T) {
 			Address: "1.2.3.4",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RolePrefill},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
+		scrapedQueue(0, scrapedAt),
 		fwkdl.NewAttributes(),
 	)
 	endpoint2 := fwksched.NewEndpoint(
@@ -84,7 +92,7 @@ func TestPDSchedule(t *testing.T) {
 			Address: "5.6.7.8",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RoleDecode},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
+		scrapedQueue(0, scrapedAt),
 		fwkdl.NewAttributes(),
 	)
 	noRoleEndpoint1 := fwksched.NewEndpoint(
@@ -92,7 +100,7 @@ func TestPDSchedule(t *testing.T) {
 			ID:      k8stypes.NamespacedName{Name: "noRoleEndpoint1"},
 			Address: "1.1.1.1",
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 2, UpdateTime: scrapedAt},
+		scrapedQueue(2, scrapedAt),
 		fwkdl.NewAttributes(),
 	)
 
@@ -364,7 +372,7 @@ func TestPDSchedule_PrefillFirst(t *testing.T) {
 			Address: "1.2.3.4",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RolePrefill},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
+		scrapedQueue(0, scrapedAt),
 		fwkdl.NewAttributes(),
 	)
 	endpoint2 := fwksched.NewEndpoint(
@@ -373,7 +381,7 @@ func TestPDSchedule_PrefillFirst(t *testing.T) {
 			Address: "5.6.7.8",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RoleDecode},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
+		scrapedQueue(0, scrapedAt),
 		fwkdl.NewAttributes(),
 	)
 

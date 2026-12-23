@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -56,10 +57,16 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 		"sglang:unused_extra_gauge":             "# TYPE sglang:unused_extra_gauge gauge\nsglang:unused_extra_gauge 999\n",
 	}
 
-	var gotQuery url.Values
+	var (
+		mu       sync.Mutex
+		gotQuery url.Values
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotQuery = r.URL.Query()
-		requested := gotQuery["name[]"]
+		query := r.URL.Query()
+		mu.Lock()
+		gotQuery = query
+		mu.Unlock()
+		requested := query["name[]"]
 		if len(requested) == 0 {
 			for _, block := range fullMetrics {
 				_, _ = w.Write([]byte(block))
@@ -91,7 +98,15 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 			params: `{"path":"/metrics?format=prom","families":["sglang:token_usage","sglang:num_queue_reqs","sglang:token_usage"],"filterByQueryParam":true}`,
 			wantNameParams: []string{
 				"sglang:num_queue_reqs",
+				"sglang:num_queue_reqs_bucket",
+				"sglang:num_queue_reqs_count",
+				"sglang:num_queue_reqs_sum",
+				"sglang:num_queue_reqs_total",
 				"sglang:token_usage",
+				"sglang:token_usage_bucket",
+				"sglang:token_usage_count",
+				"sglang:token_usage_sum",
+				"sglang:token_usage_total",
 			},
 			wantExtraParam: map[string]string{"format": "prom"},
 			wantParsedNames: []string{
@@ -108,8 +123,20 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 			},
 			wantNameParams: []string{
 				"sglang:num_decode_prealloc_queue_reqs",
+				"sglang:num_decode_prealloc_queue_reqs_bucket",
+				"sglang:num_decode_prealloc_queue_reqs_count",
+				"sglang:num_decode_prealloc_queue_reqs_sum",
+				"sglang:num_decode_prealloc_queue_reqs_total",
 				"sglang:num_queue_reqs",
+				"sglang:num_queue_reqs_bucket",
+				"sglang:num_queue_reqs_count",
+				"sglang:num_queue_reqs_sum",
+				"sglang:num_queue_reqs_total",
 				"sglang:num_running_reqs",
+				"sglang:num_running_reqs_bucket",
+				"sglang:num_running_reqs_count",
+				"sglang:num_running_reqs_sum",
+				"sglang:num_running_reqs_total",
 			},
 			wantParsedNames: []string{
 				"sglang:num_decode_prealloc_queue_reqs",
@@ -158,7 +185,15 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 			},
 			wantNameParams: []string{
 				"sglang:num_queue_reqs",
+				"sglang:num_queue_reqs_bucket",
+				"sglang:num_queue_reqs_count",
+				"sglang:num_queue_reqs_sum",
+				"sglang:num_queue_reqs_total",
 				"sglang:token_usage",
+				"sglang:token_usage_bucket",
+				"sglang:token_usage_count",
+				"sglang:token_usage_sum",
+				"sglang:token_usage_total",
 			},
 			wantParsedNames: []string{
 				"sglang:num_queue_reqs",
@@ -167,7 +202,7 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 		},
 		{
 			name:   "families alone with filterByQueryParam false sends no name[] query params",
-			params: `{"families":["sglang:token_usage"]}`,
+			params: `{"families":["sglang:token_usage"],"filterByQueryParam":false}`,
 			extractors: []fwkplugin.Plugin{
 				familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}},
 			},
@@ -178,19 +213,34 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 			},
 		},
 		{
-			name:           "default config sends no name[] query params",
-			params:         `{}`,
-			extractors:     []fwkplugin.Plugin{familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}}},
-			wantNameParams: nil,
+			name:       "default config sends name[] query params",
+			params:     `{}`,
+			extractors: []fwkplugin.Plugin{familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}}},
+			wantNameParams: []string{
+				"sglang:num_queue_reqs",
+				"sglang:num_queue_reqs_bucket",
+				"sglang:num_queue_reqs_count",
+				"sglang:num_queue_reqs_sum",
+				"sglang:num_queue_reqs_total",
+			},
 			wantParsedNames: []string{
 				"sglang:num_queue_reqs",
 			},
+		},
+		{
+			name:            "explicit_filter_false_sends_no_name_query_params",
+			params:          `{"filterByQueryParam":false}`,
+			extractors:      []fwkplugin.Plugin{familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}}},
+			wantNameParams:  nil,
+			wantParsedNames: []string{"sglang:num_queue_reqs"},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
 			gotQuery = nil
+			mu.Unlock()
 			p, err := MetricsDataSourceFactory("metrics", json.NewDecoder(strings.NewReader(tc.params)), nil)
 			require.NoError(t, err)
 			src := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap])
@@ -201,6 +251,8 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 			got, err := src.Poll(context.Background(), ep)
 			require.NoError(t, err)
 
+			mu.Lock()
+			defer mu.Unlock()
 			assert.Equal(t, tc.wantNameParams, gotQuery["name[]"])
 			for k, v := range tc.wantExtraParam {
 				assert.Equal(t, v, gotQuery.Get(k))
@@ -214,9 +266,14 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 }
 
 func TestMetricsDataSourceEmptyFilteredFallbackAndUnion(t *testing.T) {
-	var seenQueries []string
+	var (
+		mu          sync.Mutex
+		seenQueries []string
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		seenQueries = append(seenQueries, r.URL.RawQuery)
+		mu.Unlock()
 		// Simulate legacy multiprocess SGLang / vLLM returning empty 200 on ?name[]=.
 		if len(r.URL.Query()["name[]"]) > 0 {
 			w.WriteHeader(http.StatusOK)
@@ -248,11 +305,14 @@ sglang:num_decode_prealloc_queue_reqs{priority=""} 2
 
 	got, err := src.Poll(context.Background(), ep)
 	require.NoError(t, err)
-	require.Len(t, seenQueries, 2, "expected filtered attempt followed by unfiltered fallback")
-	assert.True(t, strings.HasPrefix(seenQueries[0], "z=1&a=x%20y&"), "existing path query must be preserved verbatim: %q", seenQueries[0])
-	assert.Contains(t, seenQueries[0], "sglang%3Anum_queue_reqs", "bound extractor families must be unioned with families")
-	assert.Contains(t, seenQueries[0], "sglang%3Anum_decode_prealloc_queue_reqs")
-	assert.Equal(t, "z=1&a=x%20y", seenQueries[1], "fallback request must drop name[] while keeping original query")
+	mu.Lock()
+	first := slices.Clone(seenQueries)
+	mu.Unlock()
+	require.Len(t, first, 2, "expected filtered attempt followed by unfiltered fallback")
+	assert.True(t, strings.HasPrefix(first[0], "z=1&a=x%20y&"), "existing path query must be preserved verbatim: %q", first[0])
+	assert.Contains(t, first[0], "sglang%3Anum_queue_reqs", "bound extractor families must be unioned with families")
+	assert.Contains(t, first[0], "sglang%3Anum_decode_prealloc_queue_reqs")
+	assert.Equal(t, "z=1&a=x%20y", first[1], "fallback request must drop name[] while keeping original query")
 	assert.Equal(t, []string{"sglang:num_decode_prealloc_queue_reqs", "sglang:num_queue_reqs"}, sortedKeys(got))
 
 	// Subsequent polls memoize the per-URL fallback and send only 1 unfiltered GET each.
@@ -261,5 +321,7 @@ sglang:num_decode_prealloc_queue_reqs{priority=""} 2
 		require.NoError(t, err)
 		assert.Equal(t, []string{"sglang:num_decode_prealloc_queue_reqs", "sglang:num_queue_reqs"}, sortedKeys(got))
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	assert.Len(t, seenQueries, 6, "5 polls should issue 1 filtered probe + 5 unfiltered GETs, not 10")
 }

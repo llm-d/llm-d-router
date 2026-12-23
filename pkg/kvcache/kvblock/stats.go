@@ -42,8 +42,10 @@ type MemoryIndexStats struct {
 // request-key slice in the engine-key map. The estimates size the
 // resident-bytes gauge, which informs capacity sizing; measured heap density,
 // not this gauge, is the memory gate.
+// The store's SIEVE node replaced simplelru's entry and list element, which
+// BenchmarkInMemoryResidencyAttribution measured as 32 bytes less per key.
 const (
-	inMemoryBytesPerKey    = 161
+	inMemoryBytesPerKey    = 129
 	inMemoryBytesPerEngine = 140
 )
 

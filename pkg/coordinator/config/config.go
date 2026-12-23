@@ -19,6 +19,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -59,6 +61,7 @@ const BytesPerMB = 1024 * 1024
 const DefaultMaxRequestBodySize = 64 // 64 MB
 
 type ServerConfig struct {
+	Loopback                     FrontendLoopbackConfig               `mapstructure:"loopback"`
 	ListenAddr                   string                               `mapstructure:"listen_addr"`
 	MetricsPort                  int                                  `mapstructure:"metrics_port"` // default 9090; non-positive disables the endpoint
 	MetricsCertDir               string                               `mapstructure:"metrics_cert_dir"`
@@ -73,6 +76,61 @@ type ServerConfig struct {
 	BodyFieldsSanitizationPolicy request.BodyFieldsSanitizationPolicy `mapstructure:"body_fields_sanitization_policy"`
 	HTTPAllowedPaths             []string                             `mapstructure:"http_allowed_paths"`
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
+}
+
+const LoopbackEngineVLLM = "vllm"
+
+const loopbackHost = "127.0.0.1"
+
+// FrontendLoopbackConfig connects a pod-local frontend to the generation pipeline.
+// The zero value disables forwarding.
+type FrontendLoopbackConfig struct {
+	Engine       string `mapstructure:"engine"`
+	FrontendAddr string `mapstructure:"frontend_addr"`
+	CallbackAddr string `mapstructure:"callback_addr"`
+}
+
+// ValidateLoopback checks the pod-local endpoints and their worker protocol.
+func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
+	l := s.Loopback
+	if l == (FrontendLoopbackConfig{}) {
+		return nil
+	}
+	if l.Engine != LoopbackEngineVLLM {
+		return fmt.Errorf("server.loopback.engine must be %q, got %q", LoopbackEngineVLLM, l.Engine)
+	}
+	if workerProtocol != WorkerProtocolGRPC {
+		return fmt.Errorf("vLLM loopback requires pipeline.worker_protocol %q", WorkerProtocolGRPC)
+	}
+	frontend, err := loopbackPort(l.FrontendAddr)
+	if err != nil {
+		return fmt.Errorf("server.loopback.frontend_addr: %w", err)
+	}
+	callback, err := loopbackPort(l.CallbackAddr)
+	if err != nil {
+		return fmt.Errorf("server.loopback.callback_addr: %w", err)
+	}
+	if frontend == callback {
+		return errors.New("server.loopback requires distinct frontend and callback ports")
+	}
+	if frontend == s.MetricsPort {
+		return errors.New("server.loopback.frontend_addr must not point to server.metrics_port")
+	}
+	// The coordinator dials the frontend, so a self-forwarding loop would not fail at bind time.
+	if public, err := net.ResolveTCPAddr("tcp", s.ListenAddr); err == nil && public.Port == frontend {
+		if public.IP == nil || public.IP.IsUnspecified() || public.IP.String() == loopbackHost {
+			return errors.New("server.loopback.frontend_addr must not point to server.listen_addr")
+		}
+	}
+	return nil
+}
+
+func loopbackPort(addr string) (int, error) {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil || ap.Addr().String() != loopbackHost || ap.Port() == 0 {
+		return 0, fmt.Errorf("expected %s with a nonzero TCP port, got %q", loopbackHost, addr)
+	}
+	return int(ap.Port()), nil
 }
 
 type GatewayConfig struct {
@@ -133,11 +191,16 @@ func WorkerFormatFromLegacyBool(useOpenAIFormat bool) string {
 	return WorkerFormatTokens
 }
 
+const KVConnectorSGLang = "kv-sglang"
+
 type PipelineConfig struct {
 	KVConnector    string `mapstructure:"kv_connector"`
 	ECConnector    string `mapstructure:"ec_connector"`
 	WorkerProtocol string `mapstructure:"worker_protocol"`
 	WorkerFormat   string `mapstructure:"worker_format"`
+	// KVConnectorParams configures KVConnector; the connector decodes it, so
+	// unknown keys fail the pipeline build at startup.
+	KVConnectorParams map[string]any `mapstructure:"kv_connector_params"`
 	// UseOpenAIFormat maps true to WorkerFormatPassthrough and false to
 	// WorkerFormatTokens.
 	//
@@ -147,6 +210,7 @@ type PipelineConfig struct {
 	ForceStream               bool         `mapstructure:"force_stream"`
 	ForceStreamBufferSize     string       `mapstructure:"force_stream_buffer_size"`
 	ForceStreamMaxRequestSize string       `mapstructure:"force_stream_max_request_size"`
+	ForceStreamDelivery       string       `mapstructure:"force_stream_delivery"`
 	MaxStepReruns             int          `mapstructure:"max_step_reruns"`
 	Steps                     []StepConfig `mapstructure:"steps"`
 }
@@ -176,15 +240,45 @@ type StepConfig struct {
 	Params map[string]any `mapstructure:"params"`
 }
 
+// PrepareSections stores an empty map for each section that v's config file
+// leaves out or leaves with no children ("gateway:"). Such a section reads as
+// null, which hides its env overrides from Unmarshal. It rejects a section
+// that is a scalar or list, which Unmarshal can miss when an env var sets a
+// key under it. A section names at most one nested level, such as
+// "server.loopback". Call it after ReadInConfig and before AutomaticEnv, so
+// the checks see only the file.
+func PrepareSections(v *viper.Viper, sections ...string) error {
+	for _, section := range sections {
+		if v.InConfig(section) {
+			if _, ok := v.Get(section).(map[string]any); !ok {
+				return fmt.Errorf("reading config: %s must be a mapping", section)
+			}
+			continue
+		}
+		empty := map[string]any{}
+		if parent, child, nested := strings.Cut(section, "."); nested {
+			empty[parent] = map[string]any{child: map[string]any{}}
+		} else {
+			empty[section] = map[string]any{}
+		}
+		if err := v.MergeConfigMap(empty); err != nil {
+			return fmt.Errorf("reading config: %w", err)
+		}
+	}
+	return nil
+}
+
 func Load(path string) (*Config, error) {
 	v := viper.New()
 	v.SetConfigFile(path)
 	v.SetEnvPrefix("COORDINATOR")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	v.AutomaticEnv()
 
 	v.SetDefault("log_level", 2)
 	v.SetDefault("tracing", false)
+	v.SetDefault("server.loopback.engine", "")
+	v.SetDefault("server.loopback.frontend_addr", "")
+	v.SetDefault("server.loopback.callback_addr", "")
 	v.SetDefault("server.listen_addr", ":8080")
 	v.SetDefault("server.metrics_port", 9090)
 	v.SetDefault("server.metrics_cert_dir", "")
@@ -209,14 +303,29 @@ func Load(path string) (*Config, error) {
 	// file or env values from the default for conflict and deprecation checks.
 	_ = v.BindEnv("pipeline." + ParamWorkerFormat)
 	_ = v.BindEnv("pipeline." + ParamUseOpenAIFormat)
+	// Unmarshal reads only keys viper knows about, and AutomaticEnv registers
+	// none, so a key with no default needs a binding for its env override.
+	_ = v.BindEnv("gateway.address")
+	_ = v.BindEnv("pipeline.kv_connector")
+	_ = v.BindEnv("pipeline.ec_connector")
 	v.SetDefault("pipeline.forward_response_headers", []string{request.DisaggregatedRevisionHeaderKey})
 	v.SetDefault("pipeline.force_stream", false)
 	v.SetDefault("pipeline.force_stream_buffer_size", "")
 	v.SetDefault("pipeline.force_stream_max_request_size", "")
+	v.SetDefault("pipeline.force_stream_delivery", "")
 	v.SetDefault("pipeline.max_step_reruns", 0)
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
+	}
+	if err := PrepareSections(v, "server", "server.loopback", "gateway", "pipeline", "pipeline.kv_connector_params"); err != nil {
+		return nil, err
+	}
+	// Enabled after the section checks, which must see only the file.
+	v.AutomaticEnv()
+	// Other connectors reject non-empty kv_connector_params.
+	if v.GetString("pipeline.kv_connector") == KVConnectorSGLang {
+		_ = v.BindEnv("pipeline.kv_connector_params.bootstrap_port")
 	}
 
 	var cfg Config
