@@ -71,7 +71,8 @@ func (s *KVCacheUtilizationScorer) Category() fwksched.ScorerCategory {
 func (s *KVCacheUtilizationScorer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
-			attrmetrics.ScalarMetricDataKey(metrics.KVCacheUsagePercentKey): attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarMetricDataKey(metrics.KVCacheUsagePercentKey):       attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldKVCacheUsagePercent): fwkdl.ScalarSample{},
 		},
 	}
 }

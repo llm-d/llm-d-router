@@ -192,6 +192,9 @@ func TestQueueScorerNeedsReportedMetric(t *testing.T) {
 	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", partial.UpdateTime, 0)
 	samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, 7)
 	partial.ScalarSamples = samples.Result()
+	// A scrape with a fresh UpdateTime and no scalar samples at all, such as one
+	// that carried only vllm:cache_config_info.
+	configOnly := &fwkdl.Metrics{UpdateTime: time.Now()}
 	// The metric was reported once, then a later scrape left it out.
 	stale := scrapedWithoutMetric(scraped(fwkdl.Metrics{WaitingQueueSize: 9}))
 
@@ -200,12 +203,14 @@ func TestQueueScorerNeedsReportedMetric(t *testing.T) {
 		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, heavy, nil),
 		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, partial, nil),
 		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, stale, nil),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, configOnly, nil),
 	}
 	scores := NewQueueScorer().Score(context.Background(), &fwksched.InferenceRequest{}, endpoints)
 
-	assert.Len(t, scores, 2, "partial and stale scrapes are unscored")
+	assert.Len(t, scores, 2, "partial, stale and config-only scrapes are unscored")
 	assert.NotContains(t, scores, endpoints[2])
 	assert.NotContains(t, scores, endpoints[3])
+	assert.NotContains(t, scores, endpoints[4])
 	assert.InDelta(t, 1.0, scores[endpoints[0]], 1e-9, "unscored endpoints stay out of the normalization range")
 	assert.InDelta(t, 0.0, scores[endpoints[1]], 1e-9)
 }

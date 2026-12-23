@@ -72,7 +72,8 @@ func (s *RunningRequestsSizeScorer) Category() fwksched.ScorerCategory {
 func (s *RunningRequestsSizeScorer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
-			attrmetrics.ScalarMetricDataKey(metrics.RunningRequestsSizeKey): attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarMetricDataKey(metrics.RunningRequestsSizeKey):       attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldRunningRequestsSize): fwkdl.ScalarSample{},
 		},
 	}
 }

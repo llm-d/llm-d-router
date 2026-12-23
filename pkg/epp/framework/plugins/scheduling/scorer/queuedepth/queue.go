@@ -72,7 +72,8 @@ func (s *QueueScorer) Category() fwksched.ScorerCategory {
 func (s *QueueScorer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
-			attrmetrics.ScalarMetricDataKey(metrics.WaitingQueueSizeKey): attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarMetricDataKey(metrics.WaitingQueueSizeKey):       attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldWaitingQueueSize): fwkdl.ScalarSample{},
 		},
 	}
 }
