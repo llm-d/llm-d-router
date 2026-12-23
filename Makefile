@@ -373,10 +373,15 @@ bench-tokenizer: image-build-builder ## Run tokenizer + scorer benchmark (requir
 	@printf "Run 'KV_CACHE_ENABLED=true VLLM_EXTRA_ARGS_D=\"--max-model-len=131072 --kv-cache-size=8192\" make env-dev-kind' first.\n\n"
 	$(BUILDER_RUN_CLUSTER) 'go test -bench=. -benchmem -count=5 -timeout=5m ./test/profiling/tokenizerbench/'
 
+.PHONY: bench-multimodal
+bench-multimodal: image-build-builder ## Run the hermetic ext_proc vs linked proxy multimodal payload benchmark (1, 16, and 64 MiB)
+	@printf "\033[33;1m==== Running Multimodal Payload Benchmark ====\033[0m\n"
+	$(BUILDER_RUN) 'go test -run=^$$ -bench=BenchmarkMultimodalRequest -benchmem -benchtime=5x -timeout=15m ./test/profiling/multimodalbench/'
+
 .PHONY: bench-smoke
-bench-smoke: image-build-builder ## Smoke-run the engine, flowcontrol, handlers, scheduling, and requestcontrol benchmarks once (-race -short -benchtime=1x) to catch runtime rot
+bench-smoke: image-build-builder ## Smoke-run the engine, flowcontrol, handlers, scheduling, requestcontrol, and multimodal benchmarks once (-race -short -benchtime=1x) to catch runtime rot
 	@printf "\033[33;1m==== Running Benchmark Smoke ====\033[0m\n"
-	$(BUILDER_RUN) 'go test -race -short -run=^$$ -bench=. -benchtime=1x -timeout=5m ./pkg/epp/engine/... ./pkg/epp/flowcontrol/benchmark/... ./pkg/epp/handlers/... ./pkg/epp/scheduling/... ./pkg/epp/requestcontrol/...'
+	$(BUILDER_RUN) 'go test -race -short -run=^$$ -bench=. -benchtime=1x -timeout=5m ./pkg/epp/engine/... ./pkg/epp/flowcontrol/benchmark/... ./pkg/epp/handlers/... ./pkg/epp/scheduling/... ./pkg/epp/requestcontrol/... ./test/profiling/multimodalbench/...'
 
 .PHONY: post-deploy-test
 post-deploy-test: ## Run post deployment tests
