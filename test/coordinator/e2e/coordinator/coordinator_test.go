@@ -179,6 +179,7 @@ func runCoordinatorPipeline(path string, body []byte, expectedSteps []string, ex
 		ginkgo.By("Verifying the router's engine stripped no fields from the pipeline calls")
 		gomega.Expect(logHasLine(logs, "dropped client-supplied")).To(gomega.BeFalse(),
 			"the router's engine stripped fields from a pipeline call")
+		verifyRouterRoleSelection(nsName, logs, reqID, slices.Contains(expectedSteps, "encode"))
 	}
 	verifyCoordinatorSteps(logs, expectedSteps, expectedImages, true, true)
 	// The native generate leg, and a chat leg with OpenAI passthrough disabled,
@@ -246,6 +247,10 @@ func deployPipeline(nsName string, d pipelineDeployment) {
 	// the engine's pod watch delivering the workers' Ready status can still lag.
 	if gatewayKind != gatewayRouter {
 		waitForPhaseRoutesReady()
+	} else if session := forwardGateway(nsName); session != nil {
+		// A port-forward binds to the pod it resolves at start, and the router
+		// pod lives for one spec.
+		ginkgo.DeferCleanup(stopPortForward, session)
 	}
 	waitForCoordinatorReady()
 
@@ -475,6 +480,47 @@ func verifyPerRoleRouting(nsName string, expectEncode bool, reqID string) {
 			}
 		}
 	}, readyTimeout, defaultInterval).Should(gomega.Succeed())
+}
+
+// verifyRouterRoleSelection checks the router's engine "Request handled"
+// records for reqID: each profile must have selected only pods of the role it
+// is named after, with encode present only when expectEncode is set. The step
+// logs show which profile the pipeline asked for, not which worker the engine
+// picked.
+func verifyRouterRoleSelection(nsName, logs, reqID string, expectEncode bool) {
+	ginkgo.By("Verifying the router's engine selected a pod of each profile's role")
+	selected := map[string][]string{}
+	for _, line := range strings.Split(logs, "\n") {
+		var record struct {
+			Body             string              `json:"body"`
+			RequestID        string              `json:"x-request-id"`
+			ProfileEndpoints map[string][]string `json:"profileEndpoints"`
+		}
+		if json.Unmarshal([]byte(line), &record) != nil || record.Body != "Request handled" || record.RequestID != reqID {
+			continue
+		}
+		for profile, ids := range record.ProfileEndpoints {
+			selected[profile] = append(selected[profile], ids...)
+		}
+	}
+	for _, role := range []string{"encode", "prefill", "decode"} {
+		if role == "encode" && !expectEncode {
+			gomega.Expect(selected[role]).To(gomega.BeEmpty(),
+				"the engine scheduled an encode request but the pipeline runs no encode step")
+			continue
+		}
+		gomega.Expect(selected[role]).NotTo(gomega.BeEmpty(), "no %s selection in the router's Request handled records", role)
+		pods := getPodNames(roleSelector(role))
+		for _, id := range selected[role] {
+			// Endpoint IDs are <namespace>/<pod>-rank-<n>.
+			pod := strings.TrimPrefix(id, nsName+"/")
+			if i := strings.LastIndex(pod, "-rank-"); i >= 0 {
+				pod = pod[:i]
+			}
+			gomega.Expect(pods).To(gomega.ContainElement(pod),
+				"%s profile selected endpoint %s, not a %s-role pod", role, id, role)
+		}
+	}
 }
 
 // parseEnvoyProfileRoutes extracts the per-role pipeline requests from the Envoy access
