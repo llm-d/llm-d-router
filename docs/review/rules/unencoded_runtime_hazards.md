@@ -1,7 +1,7 @@
 # Unencoded runtime hazards
 
 ## Unjoined timed-out DataProducer goroutines and buffer lifetimes
-When writing `DataProducer` plugins around `dataProducerPluginsWithTimeout`: timeout does not join the producer, so check `ctx.Err()` before writes, replace structs instead of mutating shared `*InferenceRequestBody` or `TokenizedRequest` slices in place, and never recycle aliased `sync.Pool` buffers.
+When writing `DataProducer` plugins around `dataProducerPluginsWithTimeout` or pooling per-request state: timeout does not join the producer, so check `ctx.Err()` before writes, replace structs instead of mutating shared `*InferenceRequestBody` or `TokenizedRequest` slices in place, and never recycle aliased `sync.Pool` buffers. Plugins and policies must not retain response header maps or `ReqMetadata` after the hook returns; the proxy reuses them. Never pool anything reachable from `InferenceRequest` (including `Headers`): flow-control queue items, the evictor, and plugins keep it after the proxy releases the session.
 - Open: Whether to recover plugin panics per request or terminate the process.
 
 ## Envoy ext_proc early header-skip metrics and decode-pod filtering

@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -3630,6 +3631,39 @@ func TestDirector_HandleResponseBody_DuplicateRequestIDQueuesAreIndependent(t *t
 	}
 
 	director.HandleResponseBody(ctx, secondReqCtx, true)
+}
+
+// TestDirector_ReleaseRequest_DrainsLeftoverQueue releases a request whose
+// async response queue was never drained by an end-of-stream call.
+func TestDirector_ReleaseRequest_DrainsLeftoverQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := logutil.NewTestLoggerIntoContext(context.Background())
+		plugin := newBlockingResponseStreamingPlugin()
+		director := NewDirectorWithConfig(nil, &mockScheduler{}, nil, nil, NewConfig().WithResponseStreamingPlugins(plugin), "")
+		reqCtx := newResponseBodyTestRequestContext("leftover-queue")
+
+		director.HandleResponseBody(ctx, reqCtx, false)
+		synctest.Wait()
+		require.True(t, plugin.started())
+
+		released := make(chan struct{})
+		go func() {
+			director.ReleaseRequest(reqCtx)
+			close(released)
+		}()
+		synctest.Wait()
+		select {
+		case <-released:
+			t.Fatal("ReleaseRequest returned while a queued chunk was still running")
+		default:
+		}
+
+		plugin.release()
+		<-released
+		_, ok := director.responseBodyQueues.Load(reqCtx)
+		assert.False(t, ok)
+		director.ReleaseRequest(reqCtx)
+	})
 }
 
 // orderTrackingPlugin records the CompletionTokens from each ResponseBody call to verify ordering.

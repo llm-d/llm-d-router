@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +42,7 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -82,7 +84,30 @@ const (
 	// producer overrides it by implementing requesthandling.TimeoutAwareProducer.
 	dataProducerTimeout       = 400 * time.Millisecond
 	responseBodyQueueCapacity = 100
+	directorTracerScope       = "llm-d-router/pkg/epp/requestcontrol"
 )
+
+type cachedDirectorTracer struct {
+	provider trace.TracerProvider
+	tracer   trace.Tracer
+}
+
+var (
+	directorTracerCache         atomic.Pointer[cachedDirectorTracer]
+	directorServerSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
+)
+
+func directorTracer() trace.Tracer {
+	provider := otel.GetTracerProvider()
+	if cached := directorTracerCache.Load(); cached != nil && cached.provider == provider {
+		return cached.tracer
+	}
+	tracer := tracing.Tracer(directorTracerScope)
+	if provider != nil && reflect.ValueOf(provider).Comparable() && otel.GetTracerProvider() == provider {
+		directorTracerCache.Store(&cachedDirectorTracer{provider: provider, tracer: tracer})
+	}
+	return tracer
+}
 
 // Datastore defines the interface required by the Director.
 type Datastore interface {
@@ -202,9 +227,9 @@ type Director struct {
 	// See docs/flow-control-eviction.md.
 	requestEvictor *eviction.RequestEvictor
 
-	// spanKind is the kind of the request_orchestration span. Zero selects
-	// trace.SpanKindServer.
-	spanKind trace.SpanKind
+	// spanStartOpts holds the start options of the request_orchestration span,
+	// built once by SetSpanKind. Nil selects trace.SpanKindServer.
+	spanStartOpts []trace.SpanStartOption
 
 	// poolName is the inference_pool label on per-request metrics. It must match the name the
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
@@ -221,7 +246,9 @@ type Director struct {
 func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *RequestContext) *apixv1.InferenceObjective {
 	infObjective := d.datastore.ObjectiveGet(reqCtx.ObjectiveKey)
 	if infObjective == nil {
-		log.FromContext(ctx).V(logutil.VERBOSE).Info("No associated InferenceObjective found, using default", "objectiveKey", reqCtx.ObjectiveKey)
+		if verbose := log.FromContext(ctx).V(logutil.VERBOSE); verbose.Enabled() {
+			verbose.Info("No associated InferenceObjective found, using default", "objectiveKey", reqCtx.ObjectiveKey)
+		}
 		infObjective = &apixv1.InferenceObjective{
 			Spec: apixv1.InferenceObjectiveSpec{
 				Priority: &d.defaultPriority,
@@ -240,12 +267,12 @@ func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *RequestCon
 // HandleRequest orchestrates the request lifecycle.
 // It always returns the requestContext even in the error case, as the request context is used in error handling.
 func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (_ *RequestContext, err error) {
-	tracer := tracing.Tracer("llm-d-router/pkg/epp/requestcontrol")
-	spanKind := d.spanKind
-	if spanKind == trace.SpanKindUnspecified {
-		spanKind = trace.SpanKindServer
+	tracer := directorTracer()
+	spanOpts := d.spanStartOpts
+	if spanOpts == nil {
+		spanOpts = directorServerSpanStartOpts
 	}
-	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(spanKind))
+	ctx, span := tracer.Start(ctx, "request_orchestration", spanOpts...)
 	// An error while admitting (admission controller, candidate lookup, screeners, Admitter plugins)
 	// is the admission rejection. Later failures leave the decision as admitted.
 	admitting := false
@@ -294,10 +321,12 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	reqCtx.Priority = priority
 	requestObjectives := fwksched.RequestObjectives{Priority: priority}
 
-	span.SetAttributes(
-		attribute.String("target_model", reqCtx.TargetModelName),
-		attribute.Int("request_prio", priority),
-	)
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String("target_model", reqCtx.TargetModelName),
+			attribute.Int("request_prio", priority),
+		)
+	}
 
 	if reqCtx.Request.Headers == nil {
 		reqCtx.Request.Headers = map[string]string{}
@@ -320,7 +349,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// resolved band, which may change it.
 	logger = logger.WithValues("objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModelName", reqCtx.TargetModelName, "seededPriority", infObjective.Spec.Priority)
 	ctx = log.IntoContext(ctx, logger)
-	logger.V(logutil.DEBUG).Info("LLM request assembled")
+	if debug := logger.V(logutil.DEBUG); debug.Enabled() {
+		debug.Info("LLM request assembled")
+	}
 
 	// Producers may hold per-request state between RequestHeader or Produce and
 	// PreRequest, where they normally release it. Release it here for every path
@@ -344,7 +375,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	if p := reqCtx.SchedulingRequest.Objectives.Priority; p != priority {
 		priority = p
 		reqCtx.Priority = p
-		span.SetAttributes(attribute.Int("request_prio", p))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.Int("request_prio", p))
+		}
 	}
 	// Derive the FairnessID from the fairness-ID header (tenant identity) and
 	// the derived-root or agent-identity attribute (program/session identity).
@@ -425,7 +458,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		priority = resolvedBand
 		reqCtx.Priority = resolvedBand
 		reqCtx.SchedulingRequest.Objectives.Priority = resolvedBand
-		span.SetAttributes(attribute.Int("request_prio", priority))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.Int("request_prio", priority))
+		}
 	}
 	logger = logger.WithValues("priority", priority)
 	ctx = log.IntoContext(ctx, logger)
@@ -463,7 +498,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	snapshotOfCandidatePods := d.toSchedulerEndpoints(endpointCandidates)
 	// A producer whose RequestHandling run fails leaves its keys missing for the
 	// Scheduling phase too, so producers requiring them are skipped there.
-	missingKeys := map[string]struct{}{}
+	hasProducers := len(d.requestControlPlugins.requestHandlingDataProducers) > 0 || len(d.requestControlPlugins.dataProducerPlugins) > 0
+	var missingKeys map[string]struct{}
+	if hasProducers {
+		missingKeys = map[string]struct{}{}
+	}
 	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
 		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
 		// Don't fail the request if DataProducer plugins fail.
@@ -1302,13 +1341,18 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 		}
 		profileResult.TargetEndpoints = deduped
 	}
-	targetEndpoints := make([]string, 0, len(targets))
-	for _, pod := range targets {
-		curMetadata := pod.GetMetadata()
-		targetEndpoints = append(targetEndpoints, net.JoinHostPort(curMetadata.GetIPAddress(), curMetadata.GetPort()))
+	var multiEndpointString string
+	if len(targets) == 1 {
+		curMetadata := targets[0].GetMetadata()
+		multiEndpointString = net.JoinHostPort(curMetadata.GetIPAddress(), curMetadata.GetPort())
+	} else {
+		targetEndpoints := make([]string, 0, len(targets))
+		for _, pod := range targets {
+			curMetadata := pod.GetMetadata()
+			targetEndpoints = append(targetEndpoints, net.JoinHostPort(curMetadata.GetIPAddress(), curMetadata.GetPort()))
+		}
+		multiEndpointString = strings.Join(targetEndpoints, ",")
 	}
-
-	multiEndpointString := strings.Join(targetEndpoints, ",")
 	// Guarded because prepareRequest runs on every request, and
 	// profileEndpointsForLog allocates even when VERBOSE is off.
 	if verbose := logger.V(logutil.VERBOSE); verbose.Enabled() {
@@ -1432,7 +1476,11 @@ func (d *Director) SetRequestEvictor(re *eviction.RequestEvictor) {
 // SetSpanKind sets the kind of the request_orchestration span. Must be called
 // before the Director serves traffic.
 func (d *Director) SetSpanKind(kind trace.SpanKind) {
-	d.spanKind = kind
+	if kind == trace.SpanKindUnspecified || kind == trace.SpanKindServer {
+		d.spanStartOpts = nil
+		return
+	}
+	d.spanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(kind)}
 }
 
 func (d *Director) toSchedulerEndpoints(endpoints []fwkdl.Endpoint) []fwksched.Endpoint {
@@ -1571,6 +1619,16 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 		}
 	}
 	return reqCtx
+}
+
+// ReleaseRequest drops per-request state keyed by reqCtx and waits for its
+// async response queue to drain. A transport that reuses RequestContext values
+// calls it before reuse. It is a no-op when no state is left, which is the
+// normal case because the end-of-stream call already removed the queue.
+func (d *Director) ReleaseRequest(reqCtx *RequestContext) {
+	if val, ok := d.responseBodyQueues.LoadAndDelete(reqCtx); ok {
+		val.(*responseBodyQueue).closeAndWait()
+	}
 }
 
 func (d *Director) loadOrCreateResponseBodyQueue(ctx context.Context, reqCtx *RequestContext) *responseBodyQueue {

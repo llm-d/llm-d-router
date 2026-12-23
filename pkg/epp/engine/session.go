@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -97,13 +98,128 @@ var (
 			Union(request.OutputInjectionHeaders).
 			Union(request.InternalRoutingHeaders).
 			Union(request.TracePropagationHeaders)
-	eppOwnedHeaderList        = sets.List(eppOwnedHeaders)
-	internalRoutingHeaderList = sets.List(request.InternalRoutingHeaders)
+	eppOwnedHeaderList = sets.List(eppOwnedHeaders)
 
 	serverSpanStartOpts   = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
 	internalSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
 	sessionTracerCache    atomic.Pointer[cachedTracer]
 )
+
+const (
+	maxPooledHeaderMapLen = 64
+	defaultRespBodyCap    = 4 << 10
+	maxPooledRespBodyCap  = 64 << 10
+)
+
+// sessionScratch holds reusable per-session scratch maps, buffers, and slices
+// that are kept attached to a pooled Session across Release/newSession cycles.
+// It holds nothing reachable from the InferenceRequest, which flow control,
+// eviction, and plugins may keep after the request ends.
+type sessionScratch struct {
+	singleTarget  [1]EndpointTarget
+	reqMutSet     map[string]string
+	reqMutRemove  []string
+	reqMutInUse   bool
+	respMutSet    map[string]string
+	respMutInUse  bool
+	respHeaders   map[string]string
+	respBody      []byte
+	respBuffering bool
+	servedMeta    map[string]any
+	servedMetaLB  map[string]any
+	servedMetaUse bool
+}
+
+func (sc *sessionScratch) reset() {
+	sc.singleTarget[0] = EndpointTarget{}
+	if sc.reqMutSet != nil {
+		if len(sc.reqMutSet) > maxPooledHeaderMapLen {
+			sc.reqMutSet = nil
+		} else {
+			clear(sc.reqMutSet)
+		}
+	}
+	if cap(sc.reqMutRemove) > 2*maxPooledHeaderMapLen {
+		sc.reqMutRemove = nil
+	} else {
+		clear(sc.reqMutRemove)
+		sc.reqMutRemove = sc.reqMutRemove[:0]
+	}
+	sc.reqMutInUse = false
+	if sc.respMutSet != nil {
+		if len(sc.respMutSet) > maxPooledHeaderMapLen {
+			sc.respMutSet = nil
+		} else {
+			clear(sc.respMutSet)
+		}
+	}
+	sc.respMutInUse = false
+	if sc.respHeaders != nil {
+		if len(sc.respHeaders) > maxPooledHeaderMapLen {
+			sc.respHeaders = nil
+		} else {
+			clear(sc.respHeaders)
+		}
+	}
+	if cap(sc.respBody) > maxPooledRespBodyCap {
+		sc.respBody = nil
+	} else {
+		sc.respBody = sc.respBody[:0]
+	}
+	sc.respBuffering = false
+	if sc.servedMeta != nil {
+		if len(sc.servedMeta) > 1 || len(sc.servedMetaLB) > 1 {
+			sc.servedMeta = nil
+			sc.servedMetaLB = nil
+		} else {
+			clear(sc.servedMetaLB)
+			clear(sc.servedMeta)
+			sc.servedMeta[metadata.DestinationEndpointNamespace] = sc.servedMetaLB
+		}
+	}
+	sc.servedMetaUse = false
+}
+
+var sessionPool = sync.Pool{
+	New: func() any { return new(Session) },
+}
+
+func statusCodeString(code int) string {
+	switch code {
+	case http.StatusOK:
+		return "200"
+	case http.StatusCreated:
+		return "201"
+	case http.StatusNoContent:
+		return "204"
+	case http.StatusBadRequest:
+		return "400"
+	case http.StatusUnauthorized:
+		return "401"
+	case http.StatusForbidden:
+		return "403"
+	case http.StatusNotFound:
+		return "404"
+	case http.StatusRequestTimeout:
+		return "408"
+	case http.StatusRequestEntityTooLarge:
+		return "413"
+	case http.StatusUnprocessableEntity:
+		return "422"
+	case http.StatusTooManyRequests:
+		return "429"
+	case http.StatusInternalServerError:
+		return "500"
+	case http.StatusBadGateway:
+		return "502"
+	case http.StatusServiceUnavailable:
+		return "503"
+	case http.StatusGatewayTimeout:
+		return "504"
+	default:
+		return strconv.Itoa(code)
+	}
+}
 
 type cachedTracer struct {
 	provider trace.TracerProvider
@@ -175,6 +291,9 @@ type RequestHeadersInput struct {
 	// OmitRoutingTargets leaves RoutingDecision.Targets nil for adapters
 	// that route using the destination header.
 	OmitRoutingTargets bool
+	// OmitDynamicMetadata leaves RoutingDecision.DynamicMetadata nil for
+	// adapters that do not emit Envoy dynamic metadata.
+	OmitDynamicMetadata bool
 }
 
 // HeaderAction reports whether the session needs the request body before routing.
@@ -295,7 +414,6 @@ type Session struct {
 	grpcFrameCarry         []byte
 	grpcFrameSkipRemaining uint64
 	modelNameRewriteCarry  []byte
-	respBody               []byte
 
 	toolCallingSurface           reqcommon.APIType
 	toolCallingUpstreamDetector  *toolcalling.ResponseDetector
@@ -312,9 +430,13 @@ type Session struct {
 	synthesizedReqMethod string
 	synthesizedReqPath   string
 
+	// Reusable scratch backing kept attached to a pooled Session across Release cycles.
+	scratch *sessionScratch
+
 	// Pack 1-byte fields together to keep Session compact.
 	headersReceived                bool
 	omitRoutingTargets             bool
+	omitDynamicMetadata            bool
 	bodyReceived                   bool
 	answered                       bool
 	answeredLocal                  bool
@@ -353,17 +475,50 @@ func NewSession(ctx context.Context, deps SessionDeps) *Session {
 // newSession creates a Session that reads deps in place. The caller must not
 // change deps afterwards.
 func newSession(ctx context.Context, deps *SessionDeps) *Session {
-	s := &Session{
-		RequestContext: requestcontrol.RequestContext{
-			EmitEndpointScores: deps.EmitEndpointScores,
-		},
-		deps:       deps,
-		ctx:        ctx,
-		apiSurface: reqcommon.APISurfaceUnknown,
-	}
+	s := sessionPool.Get().(*Session)
+	s.EmitEndpointScores = deps.EmitEndpointScores
+	s.deps = deps
+	s.ctx = ctx
+	s.apiSurface = reqcommon.APISurfaceUnknown
 	s.Request = &s.req
 	s.Response = &s.resp
 	return s
+}
+
+func (s *Session) ensureScratch() *sessionScratch {
+	if s.scratch == nil {
+		s.scratch = new(sessionScratch)
+	}
+	return s.scratch
+}
+
+// requestReleaser is implemented by a Director that keys per-request state by
+// the RequestContext pointer, which a pooled Session reuses.
+type requestReleaser interface {
+	ReleaseRequest(reqCtx *requestcontrol.RequestContext)
+}
+
+// Release returns a closed Session and its scratch maps and buffers to the
+// session pool. Callers must call Close before Release and must not access the
+// Session, or the maps and slices returned in RoutingDecision or
+// ResponseHeaderAction, afterwards. Plugins must not retain Request.Headers,
+// Response.Headers, or the served-endpoint metadata map after their hook
+// returns; Release reuses them for a later request.
+func (s *Session) Release() {
+	if s == nil || !s.closed {
+		return
+	}
+	if s.deps != nil {
+		if r, ok := s.deps.Director.(requestReleaser); ok {
+			r.ReleaseRequest(&s.RequestContext)
+		}
+	}
+	scratch := s.scratch
+	if scratch != nil {
+		scratch.reset()
+	}
+	*s = Session{scratch: scratch}
+	sessionPool.Put(s)
 }
 
 // Context returns the session context. When EvictionLookup is non-nil, the
@@ -575,19 +730,24 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 		s.Request = &s.req
 	}
 	if len(s.Request.Headers) == 0 {
-		if len(in.Headers) > len(internalRoutingHeaderList) {
-			s.Request.Headers = maps.Clone(in.Headers)
-			for _, k := range internalRoutingHeaderList {
-				delete(s.Request.Headers, k)
+		extra := 0
+		if in.Method != "" && in.Headers[":method"] == "" {
+			extra++
+		}
+		if in.Path != "" && in.Headers[":path"] == "" {
+			extra++
+		}
+		if in.Headers[reqcommon.RequestIDHeaderKey] == "" {
+			extra++
+		}
+		// Request.Headers is not pooled: flow control, eviction, and plugins keep
+		// the InferenceRequest that shares this map past the end of the request.
+		s.Request.Headers = make(map[string]string, len(in.Headers)+extra)
+		for k, v := range in.Headers {
+			if request.InternalRoutingHeaders.Has(k) {
+				continue
 			}
-		} else {
-			s.Request.Headers = make(map[string]string, len(in.Headers))
-			for k, v := range in.Headers {
-				if request.InternalRoutingHeaders.Has(k) {
-					continue
-				}
-				s.Request.Headers[k] = v
-			}
+			s.Request.Headers[k] = v
 		}
 	} else {
 		for k, v := range in.Headers {
@@ -607,6 +767,7 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 	}
 	s.TrustedCaller = in.TrustedCaller
 	s.omitRoutingTargets = in.OmitRoutingTargets
+	s.omitDynamicMetadata = in.OmitDynamicMetadata
 	s.inboundReqHeaders = in.Headers
 	s.inboundReqDuplicates = in.Duplicates
 	if in.Metadata != nil {
@@ -635,7 +796,9 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 	requestID := s.Request.Headers[reqcommon.RequestIDHeaderKey]
 	if len(requestID) == 0 {
 		requestID = s.Request.ID
-		logger.V(logutil.TRACE).Info("RequestID header is not found in the request, generated a request id")
+		if v := logger.V(logutil.TRACE); v.Enabled() {
+			v.Info("RequestID header is not found in the request, generated a request id")
+		}
 		s.Request.Headers[reqcommon.RequestIDHeaderKey] = requestID
 	}
 	s.xRequestID = requestID
@@ -979,7 +1142,8 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		} else {
 			s.ensureEvictionContext()
 			s.evictionBound = true
-			s.deps.EvictionLookup.BindCancel(s.Request.ID, s.cancelOnEviction)
+			cancel := s.cancelCause
+			s.deps.EvictionLookup.BindCancel(s.Request.ID, func() { cancel(errEvicted) })
 		}
 	}
 
@@ -1020,6 +1184,10 @@ func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.End
 	if s.deps.EmitEndpointScores {
 		endpointScores = s.TargetEndpointScores
 	}
+	var dynamicMetadata *structpb.Struct
+	if !s.omitDynamicMetadata {
+		dynamicMetadata = s.buildRequestDynamicMetadata()
+	}
 	return RoutingDecision{
 		Kind:                   DecisionRoute,
 		Targets:                targets,
@@ -1027,7 +1195,7 @@ func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.End
 		HeaderMutations:        s.buildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.inboundReqDuplicates),
 		MutatedBody:            mutatedBody,
 		SkipResponseProcessing: skipResponse,
-		DynamicMetadata:        s.buildRequestDynamicMetadata(),
+		DynamicMetadata:        dynamicMetadata,
 	}
 }
 
@@ -1035,27 +1203,39 @@ func (s *Session) routingTargets(targetPod *fwkdl.EndpointMetadata) []EndpointTa
 	if s.SchedulingRequest != nil && s.SchedulingRequest.SchedulingResult != nil {
 		res := s.SchedulingRequest.SchedulingResult
 		if primary := res.ProfileResults[res.PrimaryProfileName]; primary != nil && len(primary.TargetEndpoints) > 0 {
-			targets := make([]EndpointTarget, 0, len(primary.TargetEndpoints))
-			for _, ep := range primary.TargetEndpoints {
-				if ep == nil {
-					continue
+			if len(primary.TargetEndpoints) == 1 {
+				if ep := primary.TargetEndpoints[0]; ep != nil {
+					if md := ep.GetMetadata(); md != nil {
+						sc := s.ensureScratch()
+						sc.singleTarget[0] = EndpointTarget{HostPort: net.JoinHostPort(md.GetIPAddress(), md.GetPort()), Metadata: md}
+						return sc.singleTarget[:1:1]
+					}
 				}
-				md := ep.GetMetadata()
-				if md == nil {
-					continue
+			} else {
+				targets := make([]EndpointTarget, 0, len(primary.TargetEndpoints))
+				for _, ep := range primary.TargetEndpoints {
+					if ep == nil {
+						continue
+					}
+					md := ep.GetMetadata()
+					if md == nil {
+						continue
+					}
+					targets = append(targets, EndpointTarget{
+						HostPort: net.JoinHostPort(md.GetIPAddress(), md.GetPort()),
+						Metadata: md,
+					})
 				}
-				targets = append(targets, EndpointTarget{
-					HostPort: net.JoinHostPort(md.GetIPAddress(), md.GetPort()),
-					Metadata: md,
-				})
-			}
-			if len(targets) > 0 {
-				return targets
+				if len(targets) > 0 {
+					return targets
+				}
 			}
 		}
 	}
 	if s.TargetEndpoint != "" {
-		return []EndpointTarget{{HostPort: s.TargetEndpoint, Metadata: targetPod}}
+		sc := s.ensureScratch()
+		sc.singleTarget[0] = EndpointTarget{HostPort: s.TargetEndpoint, Metadata: targetPod}
+		return sc.singleTarget[:1:1]
 	}
 	return nil
 }
@@ -1075,7 +1255,18 @@ func (s *Session) isSynthesizedRequestHeader(key, value string) bool {
 // buildRequestHeaderMutations computes the request header additions and removals
 // relative to the given inbound request header snapshot.
 func (s *Session) buildRequestHeaderMutations(ctx context.Context, inbound map[string]string, duplicates sets.Set[string]) HeaderMutations {
-	set := make(map[string]string, 4)
+	sc := s.ensureScratch()
+	var set map[string]string
+	pooled := !sc.reqMutInUse
+	if pooled {
+		if sc.reqMutSet == nil {
+			sc.reqMutSet = make(map[string]string, 4)
+		}
+		sc.reqMutInUse = true
+		set = sc.reqMutSet
+	} else {
+		set = make(map[string]string, 4)
+	}
 	set[metadata.DestinationEndpointKey] = s.TargetEndpoint
 	if s.RequestSize > 0 {
 		set["Content-Length"] = strconv.Itoa(s.RequestSize)
@@ -1105,9 +1296,19 @@ func (s *Session) buildRequestHeaderMutations(ctx context.Context, inbound map[s
 		}
 		set[key] = value
 	}
+	var removeBuf []string
+	if pooled {
+		removeBuf = sc.reqMutRemove
+	}
+	remove := unsetRoutingHeaders(removeBuf, reqHeaders, inbound, set, s.deps.ForwardInputControlHeaders)
+	if pooled {
+		sc.reqMutRemove = remove
+	}
 	return HeaderMutations{
-		Set:    set,
-		Remove: unsetRoutingHeaders(reqHeaders, inbound, set, s.deps.ForwardInputControlHeaders),
+		Set: set,
+		// The full slice expression makes a caller's append copy instead of
+		// writing into the pooled buffer.
+		Remove: remove[:len(remove):len(remove)],
 	}
 }
 
@@ -1166,7 +1367,9 @@ func hasSetHeader(set map[string]string, mixedCase []string, lowerKey string) bo
 	return false
 }
 
-func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forwardInputControlHeaders bool) []string {
+// unsetRoutingHeaders returns the request headers to remove. It appends to
+// dst[:0] when dst has capacity, so a caller can reuse a buffer.
+func unsetRoutingHeaders(dst []string, reqHeaders, inbound, setHeaders map[string]string, forwardInputControlHeaders bool) []string {
 	var mixedBuf [4]string
 	mixedCase := mixedBuf[:0]
 	for k := range setHeaders {
@@ -1174,7 +1377,10 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 			mixedCase = append(mixedCase, k)
 		}
 	}
-	remove := make([]string, 0, len(eppOwnedHeaderList))
+	remove := dst[:0]
+	if cap(remove) == 0 {
+		remove = make([]string, 0, len(eppOwnedHeaderList))
+	}
 	for _, key := range eppOwnedHeaderList {
 		if hasSetHeader(setHeaders, mixedCase, key) {
 			continue
@@ -1216,38 +1422,56 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	// the proxy reports for the response phase.
 	s.Request.Metadata = in.Metadata
 	if in.ServedEndpoint != "" {
-		metaCopy := maps.Clone(in.Metadata)
-		if metaCopy == nil {
-			metaCopy = make(map[string]any, 1)
-		}
-		origLB, _ := metaCopy[metadata.DestinationEndpointNamespace].(map[string]any)
-		if _, exists := origLB[metadata.DestinationEndpointServedKey]; !exists {
-			lbCopy := maps.Clone(origLB)
-			if lbCopy == nil {
-				lbCopy = make(map[string]any, 1)
+		sc := s.ensureScratch()
+		if in.Metadata == nil && !sc.servedMetaUse {
+			if sc.servedMeta == nil {
+				sc.servedMetaLB = make(map[string]any, 1)
+				sc.servedMeta = map[string]any{metadata.DestinationEndpointNamespace: sc.servedMetaLB}
 			}
-			lbCopy[metadata.DestinationEndpointServedKey] = in.ServedEndpoint
-			metaCopy[metadata.DestinationEndpointNamespace] = lbCopy
-			s.Request.Metadata = metaCopy
+			sc.servedMetaUse = true
+			sc.servedMetaLB[metadata.DestinationEndpointServedKey] = in.ServedEndpoint
+			s.Request.Metadata = sc.servedMeta
+		} else {
+			metaCopy := maps.Clone(in.Metadata)
+			if metaCopy == nil {
+				metaCopy = make(map[string]any, 1)
+			}
+			origLB, _ := metaCopy[metadata.DestinationEndpointNamespace].(map[string]any)
+			if _, exists := origLB[metadata.DestinationEndpointServedKey]; !exists {
+				lbCopy := maps.Clone(origLB)
+				if lbCopy == nil {
+					lbCopy = make(map[string]any, 1)
+				}
+				lbCopy[metadata.DestinationEndpointServedKey] = in.ServedEndpoint
+				metaCopy[metadata.DestinationEndpointNamespace] = lbCopy
+				s.Request.Metadata = metaCopy
+			}
 		}
 	}
 
 	if s.Response == nil {
 		s.Response = &s.resp
 	}
-	if len(s.Response.Headers) == 0 && len(in.Headers) > 0 {
-		s.Response.Headers = maps.Clone(in.Headers)
-	} else {
-		if s.Response.Headers == nil {
-			s.Response.Headers = make(map[string]string, len(in.Headers))
+	if s.Response.Headers == nil {
+		sc := s.ensureScratch()
+		if len(in.Headers)+1 <= maxPooledHeaderMapLen {
+			if sc.respHeaders == nil {
+				sc.respHeaders = make(map[string]string, max(len(in.Headers)+1, 8))
+			} else {
+				clear(sc.respHeaders)
+			}
+			s.Response.Headers = sc.respHeaders
 		} else {
-			clear(s.Response.Headers)
+			// Reserve one extra slot for synthesized :status.
+			s.Response.Headers = make(map[string]string, len(in.Headers)+1)
 		}
-		maps.Copy(s.Response.Headers, in.Headers)
+	} else {
+		clear(s.Response.Headers)
 	}
+	maps.Copy(s.Response.Headers, in.Headers)
 	var synthesizedStatus string
 	if in.StatusCode != 0 && s.Response.Headers[reqcommon.PseudoHeaderStatus] == "" {
-		synthesizedStatus = strconv.Itoa(in.StatusCode)
+		synthesizedStatus = statusCodeString(in.StatusCode)
 		s.Response.Headers[reqcommon.PseudoHeaderStatus] = synthesizedStatus
 	}
 
@@ -1321,7 +1545,17 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 // buildResponseHeaderMutations computes response header additions and removals
 // relative to the given inbound response header snapshot.
 func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
-	set := make(map[string]string, 4)
+	sc := s.ensureScratch()
+	var set map[string]string
+	if !sc.respMutInUse {
+		if sc.respMutSet == nil {
+			sc.respMutSet = make(map[string]string, 4)
+		}
+		sc.respMutInUse = true
+		set = sc.respMutSet
+	} else {
+		set = make(map[string]string, 4)
+	}
 	set["x-went-into-resp-headers"] = "true"
 	if s.FlowControlAdmitted {
 		set[metadata.FlowQueueDurationHeaderKey] = strconv.FormatInt(s.FlowControlQueueDuration.Milliseconds(), 10)
@@ -1392,14 +1626,24 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 		return chunk, s.Response.DynamicMetadata
 	default:
 		if !endOfStream {
-			s.respBody = append(s.respBody, chunk...)
+			if len(chunk) > 0 {
+				sc := s.ensureScratch()
+				if !sc.respBuffering {
+					sc.respBuffering = true
+					if sc.respBody == nil {
+						sc.respBody = make([]byte, 0, max(defaultRespBodyCap, len(chunk)))
+					}
+					sc.respBody = sc.respBody[:0]
+				}
+				sc.respBody = append(sc.respBody, chunk...)
+			}
 			return nil, nil
 		}
 		body := chunk
-		if len(s.respBody) > 0 {
-			s.respBody = append(s.respBody, chunk...)
-			body = s.respBody
-			s.respBody = nil
+		if sc := s.scratch; sc != nil && sc.respBuffering {
+			sc.respBuffering = false
+			sc.respBody = append(sc.respBody, chunk...)
+			body = sc.respBody
 		}
 		start := time.Now()
 		s.responseComplete = true
@@ -1875,3 +2119,5 @@ func (s *Session) clearToolCallingResponseDetectors() {
 		s.toolCallingForwardedDetector = nil
 	}
 }
+
+var _ requestReleaser = (*requestcontrol.Director)(nil)

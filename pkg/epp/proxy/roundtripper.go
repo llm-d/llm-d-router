@@ -53,6 +53,23 @@ var ErrResponseHeaderTimeout = errors.New("timeout awaiting response headers")
 // errBodyReleased reports a GetBody call after the upload body was released.
 var errBodyReleased = errors.New("request body already released")
 
+var callPool = sync.Pool{
+	New: func() any { return new(call) },
+}
+
+func getCall() *call {
+	return callPool.Get().(*call)
+}
+
+func putCall(c *call) {
+	if c == nil {
+		return
+	}
+	c.sess.Release()
+	*c = call{}
+	callPool.Put(c)
+}
+
 const (
 	// readChunk is the smallest growth step of the request body buffer.
 	readChunk = 32 << 10
@@ -108,6 +125,7 @@ type call struct {
 	sess    *engine.Session
 	grpc    bool
 
+	reqHeaders  map[string]string
 	body        []byte
 	bodyRead    bool
 	reserved    int64
@@ -121,7 +139,11 @@ type call struct {
 // Every returned response carries req as its Request.
 func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(req.Context())
-	c := &call{rt: rt, req: req, ctx: ctx, cancel: cancel}
+	c := getCall()
+	c.rt = rt
+	c.req = req
+	c.ctx = ctx
+	c.cancel = cancel
 	if rt.cfg.HeaderTimeout > 0 {
 		c.timer = time.AfterFunc(rt.cfg.HeaderTimeout, func() { cancel(ErrResponseHeaderTimeout) })
 	}
@@ -131,6 +153,7 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := c.run()
 	if err != nil || resp.Body == nil || isReply(resp) {
 		c.end()
+		putCall(c)
 	}
 	return resp, err
 }
@@ -138,6 +161,7 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 func (c *call) run() (*http.Response, error) {
 	in, trusted := requestHeaders(c.req, c.rt.cfg.TrustToken)
 	in.TrustedCaller = trusted
+	c.reqHeaders = in.Headers
 	c.grpc = in.IsGRPC
 
 	action, err := c.sess.OnRequestHeaders(c.ctx, in)
@@ -207,16 +231,19 @@ type bodyRead struct {
 // awaitBody reads the request body on its own goroutine, so the header timer
 // and a client disconnect end a stalled upload. When c.ctx ends first, it
 // closes the body to unblock the read and returns err; the unbuffered channel
-// leaves the reservation with the read goroutine, which releases it.
+// leaves the reservation with the read goroutine, which releases it. The
+// goroutines capture what they use instead of c, because c returns to callPool
+// when RoundTrip ends while they may still run.
 func (c *call) awaitBody() (engineErr, readErr, err error) {
 	c.bodyRead = true
+	ctx, eng, req := c.ctx, c.rt.engine, c.req
 	done := make(chan bodyRead)
-	budget := c.rt.engine.RequestBodyBudget()
+	budget := eng.RequestBodyBudget()
 	go func() {
-		r := readBody(c.ctx, c.rt.engine, c.req)
+		r := readBody(ctx, eng, req)
 		select {
 		case done <- r:
-		case <-c.ctx.Done():
+		case <-ctx.Done():
 			if r.reserved > 0 {
 				budget.Release(r.reserved)
 			}
@@ -227,13 +254,15 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 		c.closeReqBody()
 		c.body, c.reserved = r.body, r.reserved
 		return r.engineErr, r.readErr, nil
-	case <-c.ctx.Done():
+	case <-ctx.Done():
 		// An HTTP/1 server body blocks Close behind a pending Read.
-		go c.closeReqBody()
-		if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
+		if body := req.Body; body != nil {
+			go func() { _ = body.Close() }()
+		}
+		if errors.Is(context.Cause(ctx), ErrResponseHeaderTimeout) {
 			return nil, nil, c.timeoutError()
 		}
-		return nil, nil, fmt.Errorf("reading request body: %w", context.Cause(c.ctx))
+		return nil, nil, fmt.Errorf("reading request body: %w", context.Cause(ctx))
 	}
 }
 
@@ -390,17 +419,18 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 		ServedEndpoint: target,
 		EndOfStream:    resp.Body == http.NoBody,
 	})
+	putHeaderMap(headers)
 	for _, k := range action.Mutations.Remove {
-		resp.Header.Del(k)
+		delHeader(resp.Header, k)
 	}
 	for k, v := range action.Mutations.Set {
 		if !strings.HasPrefix(k, ":") {
-			resp.Header.Set(k, v)
+			setHeader(resp.Header, k, v)
 		}
 	}
 	if action.LengthChanges {
 		resp.ContentLength = -1
-		resp.Header.Del("Content-Length")
+		delHeader(resp.Header, "Content-Length")
 	}
 	resp.Body = newResponseBody(c, resp, action)
 	return resp, nil
@@ -413,7 +443,7 @@ func (c *call) outbound(d *engine.RoutingDecision, target string) (*http.Request
 	out.URL.Host = target
 	out.Host = ""
 	for _, k := range d.HeaderMutations.Remove {
-		out.Header.Del(k)
+		delHeader(out.Header, k)
 	}
 	for k, v := range d.HeaderMutations.Set {
 		switch {
@@ -423,18 +453,20 @@ func (c *call) outbound(d *engine.RoutingDecision, target string) (*http.Request
 				return nil, errcommon.Error{Code: errcommon.Internal, Msg: fmt.Sprintf("invalid :path rewrite %q", v)}
 			}
 			out.URL.Path, out.URL.RawPath, out.URL.RawQuery = u.Path, u.RawPath, u.RawQuery
-		case strings.HasPrefix(k, ":"), strings.EqualFold(k, "Content-Length"):
-			// net/http derives both from the URL and the attached body.
+		case strings.HasPrefix(k, ":"), strings.EqualFold(k, "Content-Length"), k == metadata.DestinationEndpointKey:
+			// net/http derives pseudo-headers and Content-Length from the URL and
+			// attached body, and the proxy dials the pod directly so the
+			// destination header is stripped below.
 		default:
-			out.Header.Set(k, v)
+			setHeader(out.Header, k, v)
 		}
 	}
 	// The proxy dials the pod itself, so no hop reads the destination header.
-	out.Header.Del(metadata.DestinationEndpointKey)
+	delHeader(out.Header, metadata.DestinationEndpointKey)
 	if !d.SkipResponseProcessing {
 		// http.Transport decompresses only the gzip it negotiated itself, and the
 		// engine reads the response bytes.
-		out.Header.Del("Accept-Encoding")
+		delHeader(out.Header, "Accept-Encoding")
 	}
 	return out, nil
 }
@@ -447,7 +479,14 @@ func (c *call) attach(out *http.Request, data []byte) *uploadBody {
 		out.Body, out.GetBody, out.ContentLength = http.NoBody, nil, 0
 		return nil
 	}
-	up := &uploadBody{data: data, release: c.takeRelease()}
+	res, reserved := c.reservation, c.reserved
+	c.reservation, c.reserved = nil, 0
+	up := &uploadBody{
+		data:     data,
+		res:      res,
+		reserved: reserved,
+		budget:   c.rt.engine.RequestBodyBudget(),
+	}
 	out.Body = up.open()
 	out.GetBody = up.getBody
 	out.ContentLength = int64(len(data))
@@ -575,6 +614,8 @@ func (c *call) end() {
 		c.stopTimer()
 		c.sess.Close(c.req.Context())
 		c.releaseBody()
+		putHeaderMap(c.reqHeaders)
+		c.reqHeaders = nil
 		c.cancel(nil)
 	})
 }
@@ -590,23 +631,15 @@ func (c *call) closeReqBody() {
 	}
 }
 
-// takeRelease hands the body reservation to the caller and returns its release.
-func (c *call) takeRelease() func() {
-	res, reserved := c.reservation, c.reserved
-	c.reservation, c.reserved = nil, 0
-	budget := c.rt.engine.RequestBodyBudget()
-	return func() {
-		if res != nil {
-			res.Release()
-		}
-		if reserved > 0 {
-			budget.Release(reserved)
-		}
-	}
-}
-
 func (c *call) releaseBody() {
-	c.takeRelease()()
+	if c.reservation != nil {
+		c.reservation.Release()
+		c.reservation = nil
+	}
+	if c.reserved > 0 {
+		c.rt.engine.RequestBodyBudget().Release(c.reserved)
+		c.reserved = 0
+	}
 	c.body = nil
 }
 
@@ -614,11 +647,12 @@ func (c *call) releaseBody() {
 // last value of a repeated header, as the ext_proc adapter builds them.
 func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeadersInput, bool) {
 	in := engine.RequestHeadersInput{
-		Method:  req.Method,
-		Path:    req.URL.RequestURI(),
-		HasBody: req.Body != nil && req.Body != http.NoBody,
+		Method:              req.Method,
+		Path:                req.URL.RequestURI(),
+		HasBody:             req.Body != nil && req.Body != http.NoBody,
+		OmitDynamicMetadata: true,
 	}
-	headers := make(map[string]string, len(req.Header)+1)
+	headers := getHeaderMap()
 	var grpcContentType, teTrailers, upgradeWebSocket, connectionUpgrade, trusted bool
 	// A span on the request context, such as a Coordinator step span, is the
 	// parent of the EPP span, so the caller's wire trace context is ignored.
@@ -627,7 +661,7 @@ func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeaders
 		if len(vals) == 0 {
 			continue
 		}
-		key := strings.ToLower(k)
+		key := lowerHeaderKey(k)
 		if ctxSpan && (key == "traceparent" || key == "tracestate") {
 			continue
 		}
@@ -678,13 +712,13 @@ func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeaders
 // lowerHeaders converts h into lowercase keys with the last value of a
 // repeated header, and the set of repeated keys.
 func lowerHeaders(h http.Header) (map[string]string, sets.Set[string]) {
-	out := make(map[string]string, len(h))
+	out := getHeaderMap()
 	var duplicates sets.Set[string]
 	for k, vals := range h {
 		if len(vals) == 0 {
 			continue
 		}
-		key := strings.ToLower(k)
+		key := lowerHeaderKey(k)
 		if _, seen := out[key]; seen || len(vals) > 1 {
 			if duplicates == nil {
 				duplicates = sets.New[string]()
