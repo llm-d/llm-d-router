@@ -1020,12 +1020,12 @@ router:
       image:
         registry: ghcr.io/llm-d
         repository: llm-d-latency-predictor-training-server
-        tag: "0.9.0"
+        tag: "1.1.0"
     predictionServers:
       image:
         registry: ghcr.io/llm-d
         repository: llm-d-latency-predictor-prediction-server
-        tag: "0.9.0"
+        tag: "1.1.0"
     eppEnv:
       LATENCY_MAX_SAMPLE_SIZE: "20000"
       LATENCY_MAX_CONCURRENT_DISPATCHES: "48"
