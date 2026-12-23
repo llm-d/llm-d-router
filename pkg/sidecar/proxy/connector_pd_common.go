@@ -448,7 +448,7 @@ func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedR
 	if !isVLLMGRPCRequest(prefillReq) {
 		return false, nil
 	}
-	if _, err := extractVLLMPrefillFinishInfo(pw, prefillErr); err != nil {
+	if _, err := extractVLLMPrefillFinishInfo(pw, prefillErr, false); err != nil {
 		log.FromContext(prefillReq.Context()).Error(err, "concurrent-dispatch gRPC prefill stream incomplete")
 		synth := &bufferedResponseWriter{}
 		_ = errorBadGateway(synth, prefillReq)

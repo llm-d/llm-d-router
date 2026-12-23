@@ -237,6 +237,56 @@ func TestLoadWorkerFormatErrors(t *testing.T) {
 	}
 }
 
+func TestLoadServerTimeoutErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		body   string
+		envKey string
+		envVal string
+	}{
+		{
+			name: "negative_drain_timeout",
+			body: "server:\n  drain_timeout: -10s\n",
+		},
+		{
+			name: "negative_shutdown_timeout",
+			body: "server:\n  shutdown_timeout: -10s\n",
+		},
+		{
+			name:   "negative_env_drain_timeout",
+			envKey: "COORDINATOR_SERVER_DRAIN_TIMEOUT",
+			envVal: "-10s",
+		},
+		{
+			name: "malformed_drain_timeout",
+			body: "server:\n  drain_timeout: 10sfoo\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.envKey != "" {
+				t.Setenv(tt.envKey, tt.envVal)
+			}
+			if _, err := Load(writeConfig(t, tt.body)); err == nil {
+				t.Fatal("Load() error = nil, want failure")
+			}
+		})
+	}
+}
+
+func TestLoadNullServerTimeouts(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "server:\n  drain_timeout: null\n  shutdown_timeout: null\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.DrainTimeout != 0 {
+		t.Errorf("drain timeout = %s, want 0s", cfg.Server.DrainTimeout)
+	}
+	if cfg.Server.ShutdownTimeout != 25*time.Second {
+		t.Errorf("shutdown timeout = %s, want 25s", cfg.Server.ShutdownTimeout)
+	}
+}
+
 func TestLoadDeprecatedWriteTimeout(t *testing.T) {
 	tests := []struct {
 		name string
@@ -468,10 +518,15 @@ func TestLoadScalarSectionFails(t *testing.T) {
 		"COORDINATOR_SERVER_LISTEN_ADDR":     ":9999",
 		"COORDINATOR_SERVER_LOOPBACK_ENGINE": LoopbackEngineVLLM,
 		"COORDINATOR_GATEWAY_ADDRESS":        "http://gateway.test",
-		"COORDINATOR_PIPELINE_KV_CONNECTOR":  "kv-nixl",
+		"COORDINATOR_PIPELINE_KV_CONNECTOR":  "kv-sglang",
 		"COORDINATOR_PIPELINE_WORKER_FORMAT": WorkerFormatTokens,
+
+		"COORDINATOR_PIPELINE_KV_CONNECTOR_PARAMS_BOOTSTRAP_PORT": "9200",
 	}} {
-		for _, body := range []string{"server: 5\n", "server: []\n", "server:\n  loopback: bad\n", "gateway: text\n", "pipeline: true\n"} {
+		for _, body := range []string{
+			"server: 5\n", "server: []\n", "server:\n  loopback: bad\n", "gateway: text\n", "pipeline: true\n",
+			"pipeline:\n  kv_connector_params: bad\n",
+		} {
 			t.Run(fmt.Sprintf("env=%t/%s", env != nil, strings.TrimSpace(body)), func(t *testing.T) {
 				for k, val := range env {
 					t.Setenv(k, val)

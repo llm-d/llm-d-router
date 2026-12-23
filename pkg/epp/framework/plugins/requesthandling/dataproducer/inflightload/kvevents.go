@@ -32,7 +32,6 @@ import (
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
-	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 )
 
 const (
@@ -212,7 +211,7 @@ func (w *prefillWatch) reset(endpoint string) int {
 // session header, then vllm_xargs.session_id. With none present and allowStamp
 // true, it sets the header to the request id and reports own.
 func sessionStamp(request *fwksched.InferenceRequest, engineType string, allowStamp bool) (stamp string, own, ok bool) {
-	if engineType == engineadapter.EngineTypeSGLang {
+	if engineType == kvevents.EngineTypeSGLang {
 		return sglangSessionStamp(request, allowStamp)
 	}
 	var payload fwkrequest.PayloadMap

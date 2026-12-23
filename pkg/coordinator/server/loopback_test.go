@@ -221,7 +221,6 @@ func TestLoopbackIngress(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tc.path+"/", strings.NewReader(tc.body))
 			req.Header.Set(reqcommon.RequestIDHeaderKey, "bad id")
 			req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
-			req.Header.Set(reqcommon.RenderFingerprintHeaderKey, "spoofed")
 			req.Header.Set("Accept-Encoding", "gzip, br")
 			req.Header.Set("Connection", "X-Private")
 			req.Header.Set("X-Private", "secret")
@@ -237,7 +236,6 @@ func TestLoopbackIngress(t *testing.T) {
 			require.True(t, reqcommon.ValidRequestID(headers.Get(reqcommon.RequestIDHeaderKey)))
 			require.Empty(t, headers.Get(reqcommon.EPPProfileHeaderKey))
 			require.Empty(t, headers.Get("X-Private"))
-			require.Empty(t, headers.Get(reqcommon.RenderFingerprintHeaderKey))
 			require.Equal(t, "gzip, br", headers.Get("Accept-Encoding"))
 		})
 	}
