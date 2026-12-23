@@ -424,6 +424,7 @@ func TestPodTransport_HTTPS(t *testing.T) {
 	}{
 		{name: "skip_verify_without_ca", backend: backendConfig{Scheme: "https", InsecureSkipVerify: true}},
 		{name: "ca_verifies_pod", backend: backendConfig{Scheme: "https", CACertPath: podCA}},
+		{name: "tls_min_version_tls12", backend: backendConfig{Scheme: "https", CACertPath: podCA, TLSMinVersion: "VersionTLS12"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, call(t, tc.backend))
