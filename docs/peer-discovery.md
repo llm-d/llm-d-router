@@ -115,8 +115,13 @@ returning a deterministically ordered snapshot of the current peer set.
 ```go
 type PeerSource interface {
     Peers() []PeerMetadata
+    SelfID() types.NamespacedName
 }
 ```
+
+`SelfID` is the ID under which peers discover this replica, or the zero value
+when the peer discovery plugin does not report one. A plugin reports it by
+implementing `SelfIdentifier`.
 
 A `CrossReplicaSyncer` that needs the peer set, such as
 [`p2p-syncer`](../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/README.md)
@@ -130,10 +135,14 @@ type PeerConsumer interface {
 
 In Kubernetes mode, when `dataLayer.discovery.peers` is configured, the runner
 creates the store, hands it to the configured syncer if that syncer implements
-`PeerConsumer`, and starts discovery against the same store (file-discovery
-mode does not wire peer discovery). The syncer holds the source rather than
-a snapshot, so peers discovered after startup are visible without re-wiring and
-departing replicas drop out of its view.
+`PeerConsumer`, and starts discovery against the same store. The syncer holds
+the source rather than a snapshot, so peers discovered after startup are
+visible without re-wiring and departing replicas drop out of its view.
+
+With a cluster-free discovery plugin, such as `file-discovery` or
+`multicluster-file-discovery`, the EPP runs no peer discovery. Then
+`--validate-config` and startup fail when `dataLayer.crossReplica` or
+`flowControl.crossReplica` names a syncer that implements `PeerConsumer`.
 
 A syncer backed by its own store, such as `redis-syncer`, does not implement
 `PeerConsumer`. Peer discovery then still runs and the set is left unread; the
@@ -151,14 +160,16 @@ notification extractor with the datalayer runtime. The runtime owns the
 controller-runtime watch and runs it on every EPP replica while
 `haPopulateNonLeaderDatastore` is enabled (the default; see
 [discovery](discovery.md)). The plugin filters Pods by namespace, label
-selector, readiness (or running phase when `includeNotReady` is true), and self
-IP. Each matching, non-self Pod is upserted through the `PeerNotifier` passed
+selector, readiness (or running phase when `includeNotReady` is true), and
+self. Each matching, non-self Pod is upserted through the `PeerNotifier` passed
 to `Start`; Pods that stop matching or are deleted are removed. `Start` applies
 all events from its own goroutine, so the notifier's single-goroutine contract
 holds.
 
-The plugin closes `Ready()` when `Start` runs. Peers from the initial Pod
-list may arrive after that.
+The plugin closes `Ready()` after `Start` applies the peers from the initial
+Pod list. An empty list closes it too.
+With leader election on and `haPopulateNonLeaderDatastore` disabled, only the
+leader runs the watch, so `Ready()` stays open on the other replicas.
 
 ### Parameters
 
@@ -169,8 +180,9 @@ list may arrive after that.
 | `namespace` | `string` | yes | Namespace of this EPP Deployment's pods. It must match the pool namespace (`--pool-namespace`, else the `NAMESPACE` environment variable, else `default`) because the Pod cache is scoped to the pool namespace; the EPP fails at startup otherwise. When the `NAMESPACE` environment variable is set, the plugin also validates the value against it at startup. |
 | `includeNotReady` | `bool` | no | Defaults to `false`. When `true`, accepts Pods in `Running` phase with a `PodIP` and no `DeletionTimestamp` even if they are not `Ready`. Set this to `true` for leader-elected warm-standby deployments, where standby replicas fail readiness probes until promoted. Terminating, `Pending`, `Failed`, and `Succeeded` Pods are still excluded. |
 
-The plugin uses `POD_IP` to exclude this replica from the peer set. When it is
-unset, the plugin uses the Pod hostname instead. If `NAMESPACE` is unset, the
+The plugin excludes this replica from the peer set by `POD_IP` and by its Pod
+name, which it reads from `POD_NAME` or, when that is unset, the hostname. It
+reports that name as `SelfID`. If `NAMESPACE` is unset, the
 plugin logs that it cannot validate the configured namespace.
 
 ### Example config

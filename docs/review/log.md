@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-21
+
+* **Update**: Routed `cmd/router/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `cmd/epp/**` and `cmd/coordinator/**` when adding the `cmd/router` binary (`#5559`).
+
 ## 2026-12-20
 
 * **Update**: Routed `pkg/epp/proxy/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `pkg/epp/handlers/**` when adding the in-process proxy adapter over `engine.Session` (`#5559`).

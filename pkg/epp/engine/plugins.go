@@ -182,7 +182,7 @@ func registerInTreePlugins() {
 	fwkplugin.Register(sessionaffinityfilter.SessionAffinityType, fwkplugin.StabilityAlpha, sessionaffinityfilter.Factory)
 	fwkplugin.Register(topologyaffinityfilter.FilterType, fwkplugin.StabilityAlpha, topologyaffinityfilter.Factory)
 	fwkplugin.Register(utilizationfilter.UtilizationFilterType, fwkplugin.StabilityAlpha, utilizationfilter.Factory)
-	fwkplugin.Register(endpointhealth.EndpointHealthFilterType, fwkplugin.StabilityAlpha, endpointhealth.Factory)
+	fwkplugin.Register(endpointhealth.EndpointHealthFilterType, fwkplugin.StabilityBeta, endpointhealth.Factory)
 	fwkplugin.Register(retryavoidance.RetryAvoidanceFilterType, fwkplugin.StabilityAlpha, retryavoidance.Factory)
 
 	// extra scheduling scorers
@@ -273,9 +273,9 @@ func registerInTreePlugins() {
 	fwkplugin.Register(usagelimits.StaticUsageLimitPolicyType, fwkplugin.StabilityBeta, usagelimits.StaticPolicyFactory)
 	fwkplugin.Register(bandselection.StrictBandSelectionPolicyType, fwkplugin.StabilityBeta, bandselection.StrictPolicyFactory)
 	fwkplugin.Register(priorityholdback.PolicyType, fwkplugin.StabilityBeta, priorityholdback.PolicyFactory)
+	fwkplugin.Register(evictfiltering.SheddableFilterType, fwkplugin.StabilityBeta, evictfiltering.SheddableFilterFactory)
+	fwkplugin.Register(evictordering.PriorityThenTimeOrderingType, fwkplugin.StabilityBeta, evictordering.PriorityThenTimeOrderingFactory)
 	// Alpha
-	fwkplugin.Register(evictfiltering.SheddableFilterType, fwkplugin.StabilityAlpha, evictfiltering.SheddableFilterFactory)
-	fwkplugin.Register(evictordering.PriorityThenTimeOrderingType, fwkplugin.StabilityAlpha, evictordering.PriorityThenTimeOrderingFactory)
 	fwkplugin.Register(weightedfairshare.WeightedFairShareFairnessPolicyType, fwkplugin.StabilityAlpha, weightedfairshare.WeightedFairShareFairnessPolicyFactory)
 	fwkplugin.Register(softreflectiveceiling.PolicyType, fwkplugin.StabilityAlpha, softreflectiveceiling.Factory)
 	fwkplugin.RegisterWithPluginDependencies(peerdemand.PolicyType, fwkplugin.StabilityAlpha,

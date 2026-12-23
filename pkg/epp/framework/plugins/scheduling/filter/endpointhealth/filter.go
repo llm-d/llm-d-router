@@ -51,7 +51,7 @@ const (
 	defaultResponseFailureThreshold = 5
 	defaultEjectionDuration         = 30 * time.Second
 	defaultMaxEjectionDuration      = 5 * time.Minute
-	defaultMaxEjectionPercent       = 100
+	defaultMaxEjectionPercent       = 10
 	defaultStallMinRequests         = 2
 
 	// pruneInterval is how often the state of endpoints that left the pool,
@@ -104,7 +104,7 @@ type parameters struct {
 
 	// MaxEjectionPercent caps the endpoints under a response or stall
 	// ejection at once, as a percentage of the endpoints the filter tracks,
-	// rounded down. One endpoint can always be ejected. Defaults to 100.
+	// rounded down. One endpoint can always be ejected. Defaults to 10.
 	MaxEjectionPercent *int `json:"maxEjectionPercent,omitempty"`
 
 	// StallDuration is how long an endpoint may return no body bytes of a

@@ -803,11 +803,45 @@ requests to encode and prefill workers with `max_new_tokens` set to 1. The
 decode worker receives the client method path and streams or returns the
 response.
 
-For multimodal requests, the sidecar forwards full media items on encode
-requests, and on prefill and decode requests when encode does not run. After
-encode runs, the sidecar strips pixel bytes and preprocessed kwargs on prefill
-and decoder-only requests, and strips all media items on decode requests behind
-a prefiller.
+For raw media, the sidecar sends the client prompt and all media items in
+one encode request with `response.prompt_token_ids` and
+`response.prompt_media` enabled. The prepared prompt consists of the expanded
+`PromptInfo.token_ids` and `PromptInfo.media` with CPU-only kwargs.
+
+For preprocessed features, the sidecar sends one encode request per item
+with the first prompt token and the item's placeholder tokens. It requests
+only `response.prompt_media`, restores each returned item's original offset,
+and keeps the client's expanded token IDs.
+
+Prefill, or decode without a prefiller, receives the prepared prompt without
+`media_io_kwargs`. The sidecar falls back to the client prompt and full media
+and logs at `V(DEFAULT)` in these cases.
+
+- A raw media response lacks token IDs or media, or a per-item response
+  fails to return exactly one item of the original length.
+- `ec-nixl` lacks a non-empty descriptor for any `features.identifier`.
+  The worker receives the available descriptors and encodes the missing items.
+- `ec-mooncake` cannot match each prepared item to a transfer and a
+  non-empty descriptor by `features.identifier`. With full media, the worker
+  receives transfer parameters only if the encoders reported a non-empty
+  descriptor for every item.
+
+After prefill, decode receives no `ec_transfer_params`. In `nixlv2` pull
+mode, the sidecar treats a non-empty `remote_block_ids` list as full KV
+coverage and reuses the prepared prompt without `media_io_kwargs`. Even on
+a full KV hit, vLLM recomputes the last prompt token to sample the next
+token. If that token needs a media embedding or prefill returns no block
+IDs, the sidecar falls back to full media and logs at `V(DEFAULT)`.
+
+With MoRI-IO write mode, `mooncake`, `offloading`, or `shared-storage`,
+decode after prefill always receives the client prompt and full media.
+When encode does not run, both prefill and decode use the client input.
+
+Decode workers started with `--language-model-only --enable-mm-embeds` reject
+full media and require a prepared prompt. After prefill they also require
+`nixlv2` pull mode. The sidecar selects the prepared prompt from the encoder
+response alone. Run prefill and decode workers on a vLLM version at least as
+new as the encoder's and upgrade them before the encoder.
 
 With `shared-storage` over gRPC, the sidecar always runs prefill before decode
 because `GenerateRequest` has no `cache_hit_threshold` field. For sequential
