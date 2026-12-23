@@ -120,17 +120,8 @@ spec:
             periodSeconds: 2
             failureThreshold: 1
             timeoutSeconds: 2
-          {{- if kindIs "map" $coord.lifecycle }}
-          {{- if $coord.lifecycle }}
-          lifecycle:
-            {{- toYaml $coord.lifecycle | nindent 12 }}
-          {{- end }}
-          {{- else if semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version }}
-          # Give the proxy or the Gateway time to drop this pod before SIGTERM.
-          lifecycle:
-            preStop:
-              sleep:
-                seconds: 15
+          {{- with include "llm-d-router.containerLifecycle" (dict "root" . "lifecycle" $coord.lifecycle "reason" "Give the proxy or the Gateway time to drop this pod before SIGTERM.") }}
+          {{- . | nindent 10 }}
           {{- end }}
           {{- with $coord.securityContext }}
           securityContext:

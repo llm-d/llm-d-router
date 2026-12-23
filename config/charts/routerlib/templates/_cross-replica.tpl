@@ -13,6 +13,15 @@
 {{- $type -}}
 {{- end -}}
 
+{{/*
+The cross-replica type, empty when router.epp.crossReplica.enabled is false.
+*/}}
+{{- define "llm-d-router.crossReplica.activeType" -}}
+{{- if (.Values.router.epp.crossReplica | default dict).enabled -}}
+  {{- include "llm-d-router.crossReplica.type" . -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "llm-d-router.crossReplica.p2pPort" -}}
 {{- $crossReplica := .Values.router.epp.crossReplica | default dict -}}
 {{- $p2p := $crossReplica.p2p | default dict -}}
@@ -118,12 +127,7 @@ entry wins, and --feature-gates entries apply after the config's featureGates.
   {{- if hasKey $discovery "peers" -}}
     {{- fail "selected EPP config already configures dataLayer.discovery.peers; configure it manually or use router.epp.crossReplica" -}}
   {{- end -}}
-  {{- $selectorMap := include "llm-d-router.selectorLabels" $root | fromYaml -}}
-  {{- $selectorParts := list -}}
-  {{- range $k := keys $selectorMap | sortAlpha -}}
-    {{- $selectorParts = append $selectorParts (printf "%s=%s" $k (index $selectorMap $k)) -}}
-  {{- end -}}
-  {{- $selector := join "," $selectorParts -}}
+  {{- $selector := include "llm-d-router.labelSelector" (include "llm-d-router.selectorLabels" $root | fromYaml) -}}
   {{- $eppFlags := include "llm-d-router.epp.flags" $root | fromYaml -}}
   {{- $peerParams := dict "selector" $selector "port" (toString $port) "namespace" $root.Release.Namespace -}}
   {{- if index $eppFlags "ha-enable-leader-election" -}}
@@ -151,11 +155,6 @@ entry wins, and --feature-gates entries apply after the config's featureGates.
       {{- fail "router.epp.crossReplica.redis.passwordSecretRef requires name and key" -}}
     {{- end -}}
     {{- $envName := include "llm-d-router.crossReplica.passwordEnv" $root -}}
-    {{- range $root.Values.router.epp.env -}}
-      {{- if eq .name $envName -}}
-        {{- fail (printf "%s is reserved for router.epp.crossReplica.redis.passwordSecretRef" $envName) -}}
-      {{- end -}}
-    {{- end -}}
     {{- $_ := set $parameters "passwordEnv" $envName -}}
   {{- end -}}
   {{- range $plugins -}}
