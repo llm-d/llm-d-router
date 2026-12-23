@@ -161,8 +161,10 @@ to `Start`; Pods that stop matching or are deleted are removed. `Start` applies
 all events from its own goroutine, so the notifier's single-goroutine contract
 holds.
 
-The plugin closes `Ready()` when `Start` runs. Peers from the initial Pod
-list may arrive after that.
+The plugin closes `Ready()` after `Start` applies the peers from the initial
+Pod list. An empty list closes it too.
+With leader election on and `haPopulateNonLeaderDatastore` disabled, only the
+leader runs the watch, so `Ready()` stays open on the other replicas.
 
 ### Parameters
 
