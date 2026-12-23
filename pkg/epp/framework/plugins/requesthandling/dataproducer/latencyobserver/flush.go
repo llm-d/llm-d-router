@@ -19,7 +19,6 @@ package latencyobserver
 import (
 	"context"
 	"errors"
-	"sort"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -51,78 +50,37 @@ func (p *Observer) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
 	if !ok {
 		return nil
 	}
-	p.publish(ctx, id, state, time.Now())
+	p.publish(ctx, id, state)
 	return nil
 }
 
-// publish recomputes one endpoint's snapshot and swaps it in. The log is the
-// only view of the anchors in file-discovery mode, which serves no StateDumper.
-func (p *Observer) publish(ctx context.Context, id string, state *endpointState, now time.Time) {
-	snapshot := state.flush(now, p.cfg)
-	state.published.Store(snapshot)
+// publish decays both windows and swaps in their snapshots. The log is the only
+// view of the curve in file-discovery mode, which serves no StateDumper.
+func (p *Observer) publish(ctx context.Context, id string, state *endpointState) {
+	state.mu.Lock()
+	// One decay per tick for the endpoint, not one per axis: applying it twice
+	// would square the factor and make the window half as long as configured.
+	state.byRequests.decay(p.cfg.decayFactor)
+	state.byTokens.decay(p.cfg.decayFactor)
+	byRequests := state.byRequests.snapshot(attrlatency.LoadAxisRequests, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations)
+	byTokens := state.byTokens.snapshot(attrlatency.LoadAxisTokens, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations)
+	state.mu.Unlock()
+
+	state.publishedByRequests.Store(byRequests)
+	state.publishedByTokens.Store(byTokens)
 
 	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
-		debugLogger.Info("ttft-percentiles published",
-			"endpoint", id,
-			"floorSeconds", snapshot.Floor(),
-			"longTermFloorSeconds", snapshot.FloorTTFT,
-			"lowLoadSeconds", snapshot.LowLoadTTFT,
-			"typicalLoadSeconds", snapshot.TypicalLoadTTFT,
-			"inflightAtLowLoad", snapshot.InflightAtLowLoad,
-			"inflightAtTypicalLoad", snapshot.InflightAtTypicalLoad,
-			"recentRequestCount", snapshot.RecentRequestCount,
-			"observations", snapshot.Observations,
-			"calibrationThreshold", snapshot.CalibrationThreshold)
-	}
-}
-
-// flush recomputes one endpoint's snapshot from two windows. The short one is
-// capped and age-bounded, so its load anchors track current behaviour. The
-// bucket history spans busy and quiet buckets, so a low percentile of it locks
-// onto the quiet ones, the queue-free floor, rather than drifting up with load.
-func (s *endpointState) flush(now time.Time, cfg resolvedConfig) *attrlatency.TTFTPercentiles {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	short := s.tracker.window(now, cfg.maxObservationAge, cfg.maxRequests)
-	snapshot := &attrlatency.TTFTPercentiles{
-		RecentRequestCount:   len(short),
-		Observations:         s.observations,
-		CalibrationThreshold: cfg.minRequests,
-	}
-	if len(short) > 0 {
-		snapshot.WindowFloorTTFT = percentileOf(short, 0.10)
-		snapshot.LowLoadTTFT = percentileOf(short, cfg.lowPercentile)
-		snapshot.TypicalLoadTTFT = percentileOf(short, cfg.typicalPercentile)
-		snapshot.InflightAtLowLoad = bandInflight(short, cfg.lowPercentile)
-		snapshot.InflightAtTypicalLoad = bandInflight(short, cfg.typicalPercentile)
-	}
-
-	s.rollBucket(now, cfg)
-	snapshot.FloorTTFT = s.floor
-	return snapshot
-}
-
-// rollBucket closes the current floor bucket if it has elapsed, folding its P10
-// into the history and recomputing the floor. Caller must hold s.mu.
-func (s *endpointState) rollBucket(now time.Time, cfg resolvedConfig) {
-	if s.bucketStart.IsZero() {
-		s.bucketStart = now
-		return
-	}
-	if now.Sub(s.bucketStart) < cfg.bucketDuration {
-		return
-	}
-
-	if bucket := s.tracker.window(now, cfg.bucketDuration, 0); len(bucket) > 0 {
-		s.bucketP10s = append(s.bucketP10s, percentileOf(bucket, 0.10))
-		// Sorted here because the percentile needs it anyway, which also puts
-		// the slowest bucket at the end for dropMax.
-		sort.Float64s(s.bucketP10s)
-		if len(s.bucketP10s) > cfg.bucketHistorySize {
-			s.bucketP10s = dropMax(s.bucketP10s)
+		for _, snapshot := range []*attrlatency.LoadBuckets{byRequests, byTokens} {
+			debugLogger.Info("ttft-percentiles published",
+				"endpoint", id, "axis", string(snapshot.Axis),
+				"buckets", len(snapshot.Buckets), "totalRequests", snapshot.TotalRequests)
+			for _, bucket := range snapshot.Buckets {
+				debugLogger.Info("ttft-bucket",
+					"endpoint", id, "axis", string(snapshot.Axis),
+					"loadMin", bucket.LoadMin, "loadMax", bucket.LoadMax,
+					"meanLoad", bucket.MeanLoad, "requests", bucket.Requests,
+					"p10", bucket.P10, "p50", bucket.P50, "p95", bucket.P95)
+			}
 		}
-		s.floor = percentileFloat64(s.bucketP10s, 0.10)
 	}
-	s.bucketStart = now
 }

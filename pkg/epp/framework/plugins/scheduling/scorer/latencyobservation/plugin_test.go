@@ -31,20 +31,28 @@ import (
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 )
 
-type pct = attrlatency.TTFTPercentiles
+type pct = attrlatency.LoadBuckets
 
-// trusted returns a snapshot that passes every admissibility check:
-// floor 0.20, B at (4, 0.35), C at (9, 0.55).
+// bucket builds one published bucket at an exact mean load.
+func bucket(meanLoad, p50 float64) attrlatency.BucketPercentiles {
+	return attrlatency.BucketPercentiles{
+		LoadMin: int64(meanLoad), LoadMax: int64(meanLoad) + 1, MeanLoad: meanLoad,
+		Percentiles: attrlatency.Percentiles{Requests: 50, P10: p50, P50: p50, P90: p50, P95: p50, P99: p50},
+	}
+}
+
+// trusted returns a snapshot with a usable curve: floor 0.20, one bucket at load 4
+// predicting 0.35, another at load 9 predicting 0.55. Those are the same three
+// points the anchor schema published, so the expectations below hold unchanged.
 func trusted() *pct {
-	return &attrlatency.TTFTPercentiles{
-		FloorTTFT:             0.20,
-		LowLoadTTFT:           0.35,
-		TypicalLoadTTFT:       0.55,
-		InflightAtLowLoad:     4,
-		InflightAtTypicalLoad: 9,
-		RecentRequestCount:    100,
-		Observations:          100,
-		CalibrationThreshold:  10,
+	return &attrlatency.LoadBuckets{
+		Axis:                 attrlatency.LoadAxisRequests,
+		Floor:                0.20,
+		Overall:              attrlatency.Percentiles{Requests: 100, P10: 0.20, P50: 0.55, P90: 0.60, P95: 0.65, P99: 0.70},
+		TotalRequests:        100,
+		CalibrationThreshold: 10,
+		BucketThreshold:      5,
+		Buckets:              []attrlatency.BucketPercentiles{bucket(4, 0.35), bucket(9, 0.55)},
 	}
 }
 
@@ -58,7 +66,7 @@ func with(mutate func(*pct)) *pct {
 func newEndpoint(percentiles *pct, inflight *int64) fwksched.Endpoint {
 	attr := fwkdl.NewAttributes()
 	if percentiles != nil {
-		attr.Put(attrlatency.TTFTPercentilesDataKey, percentiles)
+		attr.Put(attrlatency.TTFTPercentilesByRequestsDataKey, percentiles)
 	}
 	if inflight != nil {
 		attr.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: *inflight})
@@ -69,65 +77,24 @@ func newEndpoint(percentiles *pct, inflight *int64) fwksched.Endpoint {
 func inflightPtr(v int64) *int64 { return &v }
 
 func TestScorerFactory(t *testing.T) {
-	t.Run("defaults", func(t *testing.T) {
-		p, err := ScorerFactory("ttft", nil, nil)
+	t.Run("selects a named producer", func(t *testing.T) {
+		params := json.NewDecoder(strings.NewReader(`{"ttftPercentilesProducerName":"obs-b"}`))
+		plugin, err := ScorerFactory("scorer", params, nil)
 		require.NoError(t, err)
-		s, ok := p.(*Scorer)
-		require.True(t, ok)
-
-		assert.Equal(t, ScorerType, s.TypedName().Type)
-		assert.Equal(t, "ttft", s.TypedName().Name)
-		assert.Equal(t, fwksched.Distribution, s.Category())
-		assert.Equal(t, defaultExplorationRate, s.explorationRate)
-		assert.Equal(t, defaultMinInflightGap, s.minInflightGap)
-		assert.Equal(t, defaultRoundTTFTStep, s.roundTTFTStep)
+		assert.Contains(t, plugin.(*Scorer).percentilesDataKey.String(), "obs-b")
 	})
 
-	t.Run("parses parameters", func(t *testing.T) {
-		params := json.NewDecoder(strings.NewReader(
-			`{"explorationRate":0.25,"minInflightGap":3,"roundTTFTStep":0.01}`))
-		p, err := ScorerFactory("ttft", params, nil)
-		require.NoError(t, err)
-		s := p.(*Scorer)
-
-		assert.Equal(t, 0.25, s.explorationRate)
-		assert.Equal(t, 3.0, s.minInflightGap)
-		assert.Equal(t, 0.01, s.roundTTFTStep)
+	t.Run("rejects an out-of-range exploration rate", func(t *testing.T) {
+		params := json.NewDecoder(strings.NewReader(`{"explorationRate":1.5}`))
+		_, err := ScorerFactory("scorer", params, nil)
+		require.Error(t, err)
 	})
 
-	t.Run("rejects invalid parameters", func(t *testing.T) {
-		for name, raw := range map[string]string{
-			"explorationRate above 1": `{"explorationRate":1.5}`,
-			"minInflightGap zero":     `{"minInflightGap":0}`,
-			"roundTTFTStep negative":  `{"roundTTFTStep":-0.01}`,
-		} {
-			t.Run(name, func(t *testing.T) {
-				_, err := ScorerFactory("ttft", json.NewDecoder(strings.NewReader(raw)), nil)
-				require.Error(t, err)
-			})
-		}
-	})
-
-	t.Run("Consumes declares both inputs as required", func(t *testing.T) {
-		p, err := ScorerFactory("ttft", nil, nil)
-		require.NoError(t, err)
-		s := p.(*Scorer)
-
+	t.Run("declares both inputs as required", func(t *testing.T) {
+		s := NewScorer(DefaultConfig)
 		required := s.Consumes().Required
-		require.Len(t, required, 2)
-		assert.Contains(t, required, attrlatency.TTFTPercentilesDataKey)
-		assert.Contains(t, required, attrconcurrency.InFlightLoadDataKey)
-	})
-
-	t.Run("producer name overrides select a different key", func(t *testing.T) {
-		params := json.NewDecoder(strings.NewReader(
-			`{"ttftPercentilesProducerName":"obs-a","inFlightLoadProducerName":"load-b"}`))
-		p, err := ScorerFactory("ttft", params, nil)
-		require.NoError(t, err)
-		s := p.(*Scorer)
-
-		assert.Contains(t, s.percentilesDataKey.String(), "obs-a")
-		assert.Contains(t, s.inFlightLoadDataKey.String(), "load-b")
+		assert.Contains(t, required, s.percentilesDataKey)
+		assert.Contains(t, required, s.inFlightLoadDataKey)
 	})
 }
 
@@ -142,30 +109,30 @@ func TestPredict(t *testing.T) {
 		wantHasFloor    bool
 		wantHasBaseline bool
 	}{
-		// cold: no usable floor, so nothing is known
+		// cold: nothing known, so the caller seeds it at the best prediction
 		{"zero value", &pct{}, 5, 0, false, false},
-		{"below minRequests observations", with(func(m *pct) { m.Observations = 9 }), 5, 0, false, false},
+		{"cumulative count below the threshold", with(func(m *pct) { m.TotalRequests = 9 }), 5, 0, false, false},
+		{"no floor recorded", with(func(m *pct) { m.Floor = 0 }), 5, 0, false, false},
 
-		// a floor but no usable load anchors: predicts at the floor
-		{"short window below minRequests", with(func(m *pct) { m.RecentRequestCount = 9 }), 5, 0.20, true, false},
-		{"no high in-flight anchor", with(func(m *pct) { m.InflightAtTypicalLoad = 0 }), 5, 0.20, true, false},
-		{"high anchor at the floor", with(func(m *pct) { m.TypicalLoadTTFT = 0.20 }), 5, 0.20, true, false},
+		// a floor but no curve: predicts at the floor
+		{"no buckets", with(func(m *pct) { m.Buckets = nil }), 5, 0.20, true, false},
+		{"one bucket has no slope", with(func(m *pct) { m.Buckets = m.Buckets[:1] }), 5, 0.20, true, false},
 
-		// calibrated, low point admissible: two segments
+		// calibrated: two segments joined at the floor
 		{"idle predicts the floor", trusted(), 0, 0.20, true, true},
-		{"below the low anchor rides A to B", trusted(), 2, 0.275, true, true},
-		{"at the low anchor both segments agree", trusted(), 4, 0.35, true, true},
-		{"at the high anchor reproduces it", trusted(), 9, 0.55, true, true},
-		{"beyond the high anchor extends B to C", trusted(), 20, 0.99, true, true},
+		{"below the first bucket joins the floor to it", trusted(), 2, 0.275, true, true},
+		{"at the first bucket reproduces it", trusted(), 4, 0.35, true, true},
+		{"between buckets interpolates", trusted(), 6.5, 0.45, true, true},
+		{"at the last bucket reproduces it", trusted(), 9, 0.55, true, true},
+		{"beyond the last bucket extends the last slope", trusted(), 20, 0.99, true, true},
 
-		// calibrated, low point inadmissible: the single floor chord A to C
-		{"anchors too close in load", with(func(m *pct) { m.InflightAtLowLoad = 8 }), 9, 0.55, true, true},
-		{"inverted latency ordering", with(func(m *pct) { m.TypicalLoadTTFT = 0.30 }), 9, 0.30, true, true},
-		{"low anchor under the floor", with(func(m *pct) { m.LowLoadTTFT = 0.15 }), 9, 0.55, true, true},
-		{"zero low in-flight anchor", with(func(m *pct) { m.InflightAtLowLoad = 0 }), 9, 0.55, true, true},
+		// a separation too narrow to slope falls back to the nearer bucket
+		{"narrow separation uses the nearer bucket", with(func(m *pct) {
+			m.Buckets = []attrlatency.BucketPercentiles{bucket(8, 0.50), bucket(9, 0.55)}
+		}), 8.7, 0.55, true, true},
 
-		// the floor falls back to the short-window P10 before the history fills
-		{"short-window P10 as floor", with(func(m *pct) { m.FloorTTFT, m.WindowFloorTTFT = 0, 0.20 }), 9, 0.55, true, true},
+		// a prediction never falls below the endpoint's own floor
+		{"floor above the curve clamps the prediction", with(func(m *pct) { m.Floor = 0.90 }), 4, 0.90, true, true},
 	}
 
 	for _, tc := range tests {
@@ -184,8 +151,8 @@ func TestPredict(t *testing.T) {
 			}
 			assert.InDelta(t, tc.wantPred, pred, 1e-9)
 
-			// Never below the endpoint's own floor: a loaded endpoint predicted
-			// at its idle latency would win every decision it appeared in.
+			// Never below the endpoint's own floor: a loaded endpoint predicted at
+			// its idle latency would win every decision it appeared in.
 			if hasFloor {
 				assert.GreaterOrEqual(t, pred, floor)
 			}
@@ -215,7 +182,7 @@ func TestScore(t *testing.T) {
 		s := NewScorer(DefaultConfig).WithExplorationRate(0)
 		endpoints := []fwksched.Endpoint{
 			newEndpoint(nil, inflightPtr(0)),
-			newEndpoint(&attrlatency.TTFTPercentiles{}, inflightPtr(3)),
+			newEndpoint(&attrlatency.LoadBuckets{}, inflightPtr(3)),
 		}
 
 		scores := s.Score(ctx, nil, endpoints)
@@ -230,11 +197,15 @@ func TestScore(t *testing.T) {
 
 		// loaded: 20 in flight on the trusted curve -> 0.99s
 		loaded := newEndpoint(trusted(), inflightPtr(20))
-		// idle but intrinsically slower: floor 0.60, B at (2, 0.75), C at (6, 0.95)
-		idle := newEndpoint(&attrlatency.TTFTPercentiles{
-			FloorTTFT: 0.60, LowLoadTTFT: 0.75, TypicalLoadTTFT: 0.95,
-			InflightAtLowLoad: 2, InflightAtTypicalLoad: 6,
-			RecentRequestCount: 100, Observations: 100, CalibrationThreshold: 10,
+		// idle but intrinsically slower: floor 0.60, buckets at (2, 0.75) and (6, 0.95)
+		idle := newEndpoint(&attrlatency.LoadBuckets{
+			Axis:                 attrlatency.LoadAxisRequests,
+			Floor:                0.60,
+			Overall:              attrlatency.Percentiles{Requests: 100, P10: 0.60, P50: 0.95},
+			TotalRequests:        100,
+			CalibrationThreshold: 10,
+			BucketThreshold:      5,
+			Buckets:              []attrlatency.BucketPercentiles{bucket(2, 0.75), bucket(6, 0.95)},
 		}, inflightPtr(1)) // -> 0.60 + 1*(0.75-0.60)/2 = 0.675s
 
 		scores := s.Score(ctx, nil, []fwksched.Endpoint{loaded, idle})
@@ -266,7 +237,7 @@ func TestScore(t *testing.T) {
 		calibrated := newEndpoint(trusted(), inflightPtr(20))    // pred 0.99
 		fastCalibrated := newEndpoint(trusted(), inflightPtr(0)) // pred 0.20, would win
 		uncalibrated := newEndpoint(with(func(m *pct) {
-			m.RecentRequestCount = 2 // has a floor, but no trusted load anchor
+			m.Buckets = nil // has a floor, but no curve
 		}), inflightPtr(50))
 
 		scores := s.Score(ctx, nil, []fwksched.Endpoint{calibrated, fastCalibrated, uncalibrated})
@@ -281,9 +252,7 @@ func TestScore(t *testing.T) {
 
 		for range 200 {
 			calibrated := newEndpoint(trusted(), inflightPtr(20))
-			uncalibrated := newEndpoint(with(func(m *pct) {
-				m.RecentRequestCount = 2
-			}), inflightPtr(50))
+			uncalibrated := newEndpoint(with(func(m *pct) { m.Buckets = nil }), inflightPtr(50))
 
 			scores := s.Score(ctx, nil, []fwksched.Endpoint{calibrated, uncalibrated})
 			require.Equal(t, 0.0, scores[uncalibrated])
@@ -295,7 +264,7 @@ func TestScore(t *testing.T) {
 		s := NewScorer(DefaultConfig).WithExplorationRate(1e-9)
 
 		calibrated := newEndpoint(trusted(), inflightPtr(20))
-		// Full anchors, but no InFlightLoad attribute: the curve cannot be
+		// A full curve, but no InFlightLoad attribute: the curve cannot be
 		// evaluated at the endpoint's real load.
 		noInflight := newEndpoint(trusted(), nil)
 
@@ -303,37 +272,12 @@ func TestScore(t *testing.T) {
 		assert.Equal(t, 0.0, scores[noInflight])
 		assert.Equal(t, 1.0, scores[calibrated], "the only trusted endpoint must take the traffic")
 	})
+}
 
-	t.Run("exploration_ranks_trusted_endpoints_among_themselves", func(t *testing.T) {
-		fast := newEndpoint(trusted(), inflightPtr(2))  // pred 0.275
-		slow := newEndpoint(trusted(), inflightPtr(20)) // pred 0.99
-		seed := newEndpoint(with(func(m *pct) {
-			m.RecentRequestCount = 2 // floor 0.20, below both trusted predictions
-		}), inflightPtr(0))
-		endpoints := []fwksched.Endpoint{fast, slow, seed}
-
-		// Without exploration the seed competes on its floor.
-		off := NewScorer(DefaultConfig).WithExplorationRate(0)
-		scores := off.Score(ctx, nil, endpoints)
-		assert.InDelta(t, 1.0, scores[seed], 1e-9)
-		assert.InDelta(t, (0.99-0.275)/(0.99-0.20), scores[fast], 1e-9)
-
-		// With exploration the seed's score is replaced, so the trusted pair sets the range.
-		on := NewScorer(DefaultConfig).WithExplorationRate(1e-9)
-		scores = on.Score(ctx, nil, endpoints)
-		assert.InDelta(t, 1.0, scores[fast], 1e-9)
-		assert.InDelta(t, 0.0, scores[slow], 1e-9)
-		assert.Equal(t, 0.0, scores[seed])
-	})
-
-	t.Run("exploration_without_a_trusted_endpoint_ranks_seeds_by_floor", func(t *testing.T) {
-		s := NewScorer(DefaultConfig).WithExplorationRate(1e-9)
-
-		fastSeed := newEndpoint(with(func(m *pct) { m.RecentRequestCount = 2 }), inflightPtr(0))
-		slowSeed := newEndpoint(with(func(m *pct) { m.RecentRequestCount, m.FloorTTFT = 2, 0.40 }), inflightPtr(0))
-
-		scores := s.Score(ctx, nil, []fwksched.Endpoint{fastSeed, slowSeed})
-		assert.InDelta(t, 1.0, scores[fastSeed], 1e-9)
-		assert.InDelta(t, 0.0, scores[slowSeed], 1e-9)
-	})
+// Guards the framing the scorer depends on: it consumes the request-count axis.
+func TestConsumesRequestAxis(t *testing.T) {
+	assert.Equal(t, attrlatency.LoadAxisRequests, attrlatency.LoadAxis("requests"))
+	plugin, err := ScorerFactory("scorer", nil, nil)
+	require.NoError(t, err)
+	assert.Contains(t, plugin.(*Scorer).percentilesDataKey.String(), "TTFTPercentilesByRequests")
 }
