@@ -43,6 +43,8 @@ type fixedPeers []fwkdl.PeerMetadata
 
 func (p fixedPeers) Peers() []fwkdl.PeerMetadata { return p }
 
+func (fixedPeers) SelfID() fwkdl.ID { return fwkdl.ID{} }
+
 // TestReplicaReadsEndpointScrapedByItsPeer runs two data layers over the p2p
 // syncer. Only one of them reaches the endpoint's metrics.
 func TestReplicaReadsEndpointScrapedByItsPeer(t *testing.T) {

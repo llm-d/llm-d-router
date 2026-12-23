@@ -44,6 +44,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
@@ -149,12 +150,12 @@ func TestInFlightLoadProducer_PrefixMatchInfoProducerName(t *testing.T) {
 	// (indexed 2*4=8, matched 1*4=4 -> uncached 4).
 	hit := newStubSchedulingEndpoint("ep-hit")
 	hit.Put(preciseKey, attrprefix.NewPrefixCacheMatchInfo(1, 2, 4))
-	require.Equal(t, int64(4), producer.estimateRequestTokens(hit, nil, 5))
+	require.Equal(t, int64(4), producer.estimateRequestTokens(hit, nil, 5, false))
 
 	// Data under the approx (default) key is ignored, so it falls back to inputTokens.
 	miss := newStubSchedulingEndpoint("ep-miss")
 	miss.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(1, 2, 4))
-	require.Equal(t, int64(5), producer.estimateRequestTokens(miss, nil, 5))
+	require.Equal(t, int64(5), producer.estimateRequestTokens(miss, nil, 5, false))
 
 	// Exercise the real dependency sorter and current-request projection. The
 	// selected owner has 41,280 of 43,992 input tokens cached; charging the full
@@ -1823,7 +1824,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("prefill-pod", bylabel.RolePrefill)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(inputTok), got)
 	})
 
@@ -1831,7 +1832,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("enc-prefill-pod", bylabel.RoleEncodePrefill)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(inputTok), got)
 	})
 
@@ -1839,7 +1840,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("decode-pod", bylabel.RoleDecode)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(outputTok), got)
 	})
 
@@ -1848,7 +1849,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		producer := newTestProducer(t)
 		producer.addEstimatedOutputTokens = false
 		ep := newStubSchedulingEndpointWithRole("decode-pod", bylabel.RoleDecode)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(inputTok), got, "without output estimation there is no output-length signal; input tokens are the only proxy")
 	})
 
@@ -1856,7 +1857,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpoint("mono-pod") // no role label
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(inputTok+outputTok), got)
 	})
 
@@ -1864,7 +1865,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("combined-pod", "prefill-decode")
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(inputTok+outputTok), got)
 	})
 }
@@ -2213,4 +2214,132 @@ func TestInFlightLoadProducer_CrossReplicaState(t *testing.T) {
 	require.Equal(t, int64(300), total.Tokens)
 	require.Equal(t, int64(3), total.PendingRequests)
 	require.InDelta(t, 0.75, total.CompletionsPerSecond, 1e-9)
+}
+
+// makeBodyRequest returns a request of inputTokens prompt tokens whose JSON
+// body is payload, parsed as a request of the given API.
+func makeBodyRequest(requestID string, inputTokens int, api reqcommon.APIType, payload fwkrequest.PayloadMap) *fwksched.InferenceRequest {
+	req := makeTokenRequest(requestID, inputTokens)
+	req.Headers = map[string]string{":path": api.Path()}
+	req.Body.Payload = payload
+	switch api {
+	case reqcommon.APITypeChatCompletions:
+		req.Body.ChatCompletions = &fwkrequest.ChatCompletionsRequest{}
+	case reqcommon.APITypeVLLMGenerate, reqcommon.APITypeSGLangGenerate:
+		req.Body.Generate = &fwkrequest.GenerateRequest{}
+	default:
+		req.Body.Completions = &fwkrequest.CompletionsRequest{}
+	}
+	return req
+}
+
+// A request that asks vLLM for prompt logprobs is charged its whole prompt. The
+// prompt has 32,768 tokens in 512 blocks of 64, and the endpoint has 480 of the
+// blocks cached, so a request that reads the cache computes 2,048.
+func TestInFlightLoadProducer_PromptLogprobs(t *testing.T) {
+	t.Parallel()
+
+	const (
+		inputTok    = 32768
+		uncachedTok = 2048
+	)
+	promptLogprobs := fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: json.Number("0")}
+	generatePromptLogprobs := fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: map[string]any{
+		reqcommon.FieldPromptLogprobs: json.Number("1"),
+	}}
+	tests := []struct {
+		name      string
+		role      string
+		engine    string
+		addOutput bool
+		api       reqcommon.APIType
+		payload   fwkrequest.PayloadMap
+		want      int64
+	}{
+		{"monolithic_plain", "", "", false, reqcommon.APITypeCompletions, fwkrequest.PayloadMap{}, uncachedTok},
+		{"monolithic_prompt_logprobs", "", "", false, reqcommon.APITypeCompletions, promptLogprobs, inputTok},
+		{"monolithic_prompt_logprobs_with_output", "", "", true, reqcommon.APITypeCompletions, promptLogprobs, inputTok + LongOutputTokens},
+		{"monolithic_chat_echo", "", "", false, reqcommon.APITypeChatCompletions, fwkrequest.PayloadMap{reqcommon.FieldEcho: true}, inputTok},
+		{"monolithic_generate_prompt_logprobs", "", "", false, reqcommon.APITypeVLLMGenerate, generatePromptLogprobs, inputTok},
+		{"monolithic_sglang_generate_ignored", "", "", false, reqcommon.APITypeSGLangGenerate, generatePromptLogprobs, uncachedTok},
+		{"combined_prompt_logprobs", bylabel.RolePrefillDecode, "", false, reqcommon.APITypeCompletions, promptLogprobs, inputTok},
+		{"prefill_only_prompt_logprobs", bylabel.RolePrefill, "", false, reqcommon.APITypeCompletions, promptLogprobs, uncachedTok},
+		{"encode_prefill_prompt_logprobs", bylabel.RoleEncodePrefill, "", false, reqcommon.APITypeCompletions, promptLogprobs, uncachedTok},
+		{"encode_only_prompt_logprobs", bylabel.RoleEncode, "", false, reqcommon.APITypeCompletions, promptLogprobs, uncachedTok},
+		{"decode_only_prompt_logprobs", bylabel.RoleDecode, "", false, reqcommon.APITypeCompletions, promptLogprobs, inputTok},
+		{"decode_only_prompt_logprobs_with_output", bylabel.RoleDecode, "", true, reqcommon.APITypeCompletions, promptLogprobs, inputTok + LongOutputTokens},
+		{"decode_only_sglang_prompt_logprobs_with_output", bylabel.RoleDecode, "sglang", true, reqcommon.APITypeCompletions, promptLogprobs, LongOutputTokens},
+		{"labeled_vllm_prompt_logprobs", "", "vLLM", false, reqcommon.APITypeCompletions, promptLogprobs, inputTok},
+		{"sglang_prompt_logprobs", "", "sglang", false, reqcommon.APITypeCompletions, promptLogprobs, uncachedTok},
+		{"sglang_chat_echo", "", "sglang", false, reqcommon.APITypeChatCompletions, fwkrequest.PayloadMap{reqcommon.FieldEcho: true}, uncachedTok},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			producer := newTestProducer(t)
+			producer.addEstimatedOutputTokens = tt.addOutput
+			ep := newStubSchedulingEndpointWithRole("pod", tt.role)
+			ep.metadata.Labels[fwkplugins.EngineTypeLabelKey] = tt.engine
+			ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(480, 512, 64))
+			req := makeBodyRequest("r", inputTok, tt.api, tt.payload)
+			req.PutAttribute(outlenbucket.AttributeKey, outlenbucket.Long)
+			require.NoError(t, producer.Produce(t.Context(), req, []fwksched.Endpoint{ep}))
+			value, ok := ep.Get(producer.uncachedRequestTokensDk)
+			require.True(t, ok)
+			require.Equal(t, tt.want, value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+		})
+	}
+}
+
+// A single-profile request that asks for prompt logprobs is charged its whole
+// prompt at dispatch.
+func TestInFlightLoadProducer_PromptLogprobs_PreRequest(t *testing.T) {
+	t.Parallel()
+
+	producer := newTestProducer(t)
+	producer.addEstimatedOutputTokens = false
+	res := makeSchedulingResult("pod")
+	ep := res.ProfileResults["default"].TargetEndpoints[0].(*stubSchedulingEndpoint)
+	ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(480, 512, 64))
+	req := makeBodyRequest("req-prompt-logprobs", 32768, reqcommon.APITypeCompletions,
+		fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: json.Number("0")})
+
+	require.NoError(t, producer.PreRequest(t.Context(), req, res))
+	require.Equal(t, int64(32768), producer.tokenTracker.get(fullEndpointName("pod")))
+}
+
+// With every stage on combined-role workers, the encode and prefill profiles'
+// requests are capped and read the cache; the primary profile's request asks
+// for prompt logprobs and computes the whole prompt. Produce runs before the
+// profiles pick and charges every endpoint the whole prompt.
+func TestInFlightLoadProducer_PromptLogprobs_StageProfiles(t *testing.T) {
+	t.Parallel()
+
+	producer := newTestProducer(t)
+	producer.addEstimatedOutputTokens = false
+	ctx := t.Context()
+
+	encodeEP := newStubSchedulingEndpointWithRole("encode-pod", bylabel.RoleEncodePrefillDecode)
+	prefillEP := newStubSchedulingEndpointWithRole("prefill-pod", bylabel.RolePrefillDecode)
+	decodeEP := newStubSchedulingEndpointWithRole("decode-pod", bylabel.RolePrefillDecode)
+	endpoints := []*stubSchedulingEndpoint{encodeEP, prefillEP, decodeEP}
+	for _, ep := range endpoints {
+		ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(480, 512, 64))
+	}
+
+	req := makeBodyRequest("req-prompt-logprobs-pd", 32768, reqcommon.APITypeCompletions,
+		fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: json.Number("1")})
+	require.NoError(t, producer.Produce(ctx, req, []fwksched.Endpoint{encodeEP, prefillEP, decodeEP}))
+	for _, ep := range endpoints {
+		value, ok := ep.Get(producer.uncachedRequestTokensDk)
+		require.True(t, ok)
+		require.Equal(t, int64(32768), value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+	}
+
+	res := pdResult(prefillEP, decodeEP)
+	res.ProfileResults["encode"] = &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{encodeEP}}
+	require.NoError(t, producer.PreRequest(ctx, req, res))
+	require.Equal(t, int64(2048), producer.tokenTracker.get(fullEndpointName("encode-pod")))
+	require.Equal(t, int64(2048), producer.tokenTracker.get(fullEndpointName("prefill-pod")))
+	require.Equal(t, int64(32768), producer.tokenTracker.get(fullEndpointName("decode-pod")))
 }

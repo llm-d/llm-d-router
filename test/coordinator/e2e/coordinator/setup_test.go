@@ -356,12 +356,16 @@ func deletePoolIfExists(nsName, name string) {
 // createModelServers deploys the vLLM encode/prefill/decode workers from the
 // coordinator-epd kustomize environment with the given per-type replica counts
 // without waiting for readiness, returning the created object ids. It appends
-// the created ids to specWorkload.
-func createModelServers(nsName string, encodeReplicas, prefillReplicas, decodeReplicas int) []string {
+// the created ids to specWorkload. A non-empty decodeExtraArgs replaces the
+// decode workers' extra vLLM args.
+func createModelServers(nsName string, encodeReplicas, prefillReplicas, decodeReplicas int, decodeExtraArgs string) []string {
 	subs := allSubstitutions(nsName)
 	subs["${VLLM_REPLICA_COUNT_E}"] = strconv.Itoa(encodeReplicas)
 	subs["${VLLM_REPLICA_COUNT_P}"] = strconv.Itoa(prefillReplicas)
 	subs["${VLLM_REPLICA_COUNT_D}"] = strconv.Itoa(decodeReplicas)
+	if decodeExtraArgs != "" {
+		subs["${VLLM_EXTRA_ARGS_D}"] = decodeExtraArgs
+	}
 
 	docs := e2eutil.RunKustomize(epdPoolsKustomizeDir)
 	docs = e2eutil.SubstituteMany(docs, subs)

@@ -603,6 +603,32 @@ histogram_quantile(0.99, sum by (le) (rate(llm_d_epp_cross_replica_publish_cycle
 These metrics cover the publish side only. How old the peer values a replica reads are depends
 on the syncer and is not reported.
 
+#### P2P syncer v2 sequenced lag and repair
+
+The Alpha metrics below cover windows exchanged over links that negotiate
+sequenced v2 updates. Only locally registered keys appear in `state_key`.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_p2p_syncer_sequenced_lagging_windows` | Gauge | `state_key` | Receive windows awaiting generations advertised by a publisher. |
+| `llm_d_epp_p2p_syncer_sequenced_max_generation_lag` | Gauge | `state_key` | Largest gap between the advertised tip and the applied cursor. |
+| `llm_d_epp_p2p_syncer_sequenced_repair_duration_seconds` | Histogram | `state_key` | Time from the first request until the cursor catches up. Expired or rejected windows contribute no sample. |
+| `llm_d_epp_p2p_syncer_sequenced_repairs_requested_total` | Counter | `state_key`, `kind` | Requested ranges by `initial` or `retry`. |
+| `llm_d_epp_p2p_syncer_sequenced_repair_requests_handled_total` | Counter | `outcome` | Incoming ranges accepted for repair, suppressed as duplicates, or ignored when invalid or unsupported. |
+| `llm_d_epp_p2p_syncer_sequenced_repair_pages_sent_total` | Counter | none | Repair frames sent successfully. |
+| `llm_d_epp_p2p_syncer_sequenced_active_repairs` | Gauge | `state_key` | Pending repair ranges across outbound streams. |
+| `llm_d_epp_p2p_syncer_sequenced_max_peer_active_repairs` | Gauge | none | Most pending ranges on one outbound stream. |
+
+Compare the largest generation gap per key with the 99th percentile of completed repair times.
+
+```promql
+max by (state_key) (llm_d_epp_p2p_syncer_sequenced_max_generation_lag)
+```
+
+```promql
+histogram_quantile(0.99, sum by (state_key, le) (rate(llm_d_epp_p2p_syncer_sequenced_repair_duration_seconds_bucket[5m])))
+```
+
 ### Endpoint health
 
 These metrics belong to `endpoint-health-filter`. They are registered when the filter is configured
@@ -1624,7 +1650,7 @@ opts in.
 | `llm_d_epp_kv_cache_events_pool_capacity` | Gauge | - | Event-pool worker capacity. |
 | `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream. Each gap counts once, also when later frames are dropped during the snapshot cooldown. |
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
-| `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`). Decode failures without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
+| `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`, `topic_pod_mismatch`: a per-pod subscription received a topic that names an address other than the dialed host). Decode failures and topic mismatches without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
 | `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` is the subscriber key, the identity whose series are removed with the subscriber, and a batch that arrived without one reports `pod_identifier="unknown"`. This is the router's only per-pod histogram: one pod and engine is 17 series, so the count follows the fleet size. |
 | `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
 | `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |

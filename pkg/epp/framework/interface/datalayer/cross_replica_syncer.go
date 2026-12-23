@@ -40,8 +40,9 @@ type CrossReplicaSyncer interface {
 	Set(ctx context.Context, spec CrossReplicaSpec, endpointID string) error
 
 	// Get reads the live local value for endpointID and combines it with the
-	// prepared peer aggregate.
-	Get(ctx context.Context, spec CrossReplicaSpec, endpointID string) (any, bool, error)
+	// prepared peer aggregate. With OwnershipSingleOwner, ok is false and the
+	// value nil when neither this replica nor a peer holds a value.
+	Get(ctx context.Context, spec CrossReplicaSpec, endpointID string) (value any, ok bool, err error)
 
 	// Delete removes this replica's value for endpointID.
 	Delete(ctx context.Context, key StateKey, endpointID string) error
@@ -62,6 +63,16 @@ type CrossReplicaSyncer interface {
 // the EPP from starting.
 type CrossReplicaStarter interface {
 	Start(ctx context.Context) error
+}
+
+// CrossReplicaCloser lets a syncer notify peers after requests drain and
+// before the serving context ends.
+type CrossReplicaCloser interface {
+	CrossReplicaSyncer
+
+	// Close must be idempotent and safe for concurrent calls. It must tolerate
+	// an unstarted syncer and active publishers, and return when ctx expires.
+	Close(ctx context.Context)
 }
 
 // ErrCoordinationUnsupported is returned by GetOrSet from a CrossReplicaSyncer
@@ -131,6 +142,12 @@ const MaxSequencedElementBytes = 1 << 20
 // value's generations keep increasing. An element bigger than
 // MaxSequencedElementBytes is a retraction of that generation. A syncer can
 // replicate such a value by sending only the elements it has not sent before.
+//
+// A syncer can count all payload bytes in a suffix before it applies
+// retractions. If a later element in the same suffix retracts an earlier
+// one, the producer keeps the earlier slot but clears its payload before
+// publication.
+//
 // Methods do not modify the receiver. A producer does not modify a returned
 // value or its backing slices after Read returns it, so a syncer can retain and
 // read it from concurrent goroutines. Without an intervening Delete, a producer
