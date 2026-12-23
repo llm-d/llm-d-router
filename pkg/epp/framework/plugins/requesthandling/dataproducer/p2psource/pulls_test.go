@@ -518,6 +518,39 @@ func TestInFlightPulls_StaleCandidateNotCounted(t *testing.T) {
 	requireNoSeries(t)
 }
 
+// The datastore changes an endpoint's data parallel rank in place. A pull that
+// dials the old rank's port is not counted against the endpoint's new rank.
+func TestInFlightPulls_RankChangeNotCounted(t *testing.T) {
+	changeRank := func(ep fwkdl.Endpoint) {
+		md := ep.GetMetadata().Clone()
+		md.RankIndex = 4
+		ep.UpdateMetadata(md)
+	}
+
+	t.Run("before_produce", func(t *testing.T) {
+		p := newTrackingProducer(t, "test")
+		source := sourceEndpoint()
+		extract(t, p, fwkdl.EventAddOrUpdate, source)
+		changeRank(source)
+		pull(t, p.Producer, "req")
+		requireNoSeries(t)
+	})
+
+	t.Run("between_produce_and_pre_request", func(t *testing.T) {
+		ctx := utils.NewTestContext(t)
+		p := newTrackingProducer(t, "test")
+		source := sourceEndpoint()
+		extract(t, p, fwkdl.EventAddOrUpdate, source)
+		computing := endpoint(p.Producer, "pod-a", "10.0.0.1", 1)
+		req := &scheduling.InferenceRequest{RequestID: "req", Headers: map[string]string{}, Body: bodyWith(map[string]any{})}
+		require.NoError(t, p.Produce(ctx, req, []scheduling.Endpoint{computing, endpoint(p.Producer, "pod-b", "10.0.0.2", 3)}))
+		changeRank(source)
+		require.NoError(t, p.PreRequest(ctx, req, decodeOnly(computing)))
+		assertSource(t, req, "10.0.0.2", defaultP2PConnectorPort)
+		requireNoSeries(t)
+	})
+}
+
 // Both gauges are registered, and a second registration is not an error.
 func TestRegisterPullMetrics(t *testing.T) {
 	registry := prometheus.NewRegistry()

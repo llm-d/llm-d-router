@@ -730,7 +730,7 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		kv = append(kv, "p2pPort", best.p2pPort)
 	}
 	if p.pulls != nil {
-		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, delta)
+		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, best.rankIndex, delta)
 	}
 	return nil
 }
