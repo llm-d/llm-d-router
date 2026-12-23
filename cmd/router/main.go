@@ -30,7 +30,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -329,7 +328,6 @@ func newManager(restCfg *rest.Config, cfg *routerConfig, eng *engine.Engine, fla
 		return nil, fmt.Errorf("create controller manager: %w", err)
 	}
 	if cfg.server.EnablePprof {
-		setPprofProfileRates()
 		if err := profiling.SetupPprofHandlers(mgr); err != nil {
 			return nil, fmt.Errorf("setup pprof handlers: %w", err)
 		}
@@ -352,20 +350,12 @@ func newManager(restCfg *rest.Config, cfg *routerConfig, eng *engine.Engine, fla
 	return mgr, nil
 }
 
-// setPprofProfileRates records every mutex contention and blocking event for
-// /debug/pprof/mutex and /debug/pprof/block.
-func setPprofProfileRates() {
-	runtime.SetMutexProfileFraction(1)
-	runtime.SetBlockProfileRate(1)
-}
-
 // fileModeMetricsMux serves /metrics and the admin handlers without
 // authentication, as cmd/epp does with file discovery.
 func fileModeMetricsMux(cfg *routerConfig, eng *engine.Engine) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if cfg.server.EnablePprof {
-		setPprofProfileRates()
 		for path, h := range profiling.PprofHandlers() {
 			mux.Handle(path, h)
 		}
