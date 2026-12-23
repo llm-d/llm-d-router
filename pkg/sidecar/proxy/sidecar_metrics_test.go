@@ -3290,6 +3290,10 @@ func TestHandleNIXLV2ParallelToolCallingMetrics(t *testing.T) {
 			prefillStarted := make(chan struct{})
 			prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, err := io.ReadAll(r.Body)
+				if tt.missingReplica && err != nil {
+					// The failed decode cancels prefill, which can cut its request body short.
+					return
+				}
 				assert.NoError(t, err)
 				prefillBodies <- raw
 				close(prefillStarted)

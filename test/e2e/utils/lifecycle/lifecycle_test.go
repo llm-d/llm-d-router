@@ -34,6 +34,7 @@ import (
 	infextv1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	"github.com/llm-d/llm-d-router/test/e2e/utils/manifest"
+	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
 type failingCreateClient struct {
@@ -135,40 +136,64 @@ func TestPartialCreationCleanup(t *testing.T) {
 }
 
 func TestCleanupWaitsForPods(t *testing.T) {
-	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
+	selector := map[string]string{"router": "owned"}
+	cases := []struct {
+		name     string
+		workload client.Object
+	}{
+		{
+			name: "deployment",
+			workload: &appsv1.Deployment{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: testutils.KindDeployment},
+				ObjectMeta: metav1.ObjectMeta{Name: "router", Namespace: "test", UID: "deployment"},
+				Spec:       appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: selector}},
+			},
+		},
+		{
+			// The EPP renders as a StatefulSet for priorityRouting, and the next
+			// case reuses Pod names like router-0.
+			name: "statefulset",
+			workload: &appsv1.StatefulSet{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: testutils.KindStatefulSet},
+				ObjectMeta: metav1.ObjectMeta{Name: "router", Namespace: "test", UID: "statefulset"},
+				Spec:       appsv1.StatefulSetSpec{Selector: &metav1.LabelSelector{MatchLabels: selector}},
+			},
+		},
 	}
-	deployment := &appsv1.Deployment{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
-		ObjectMeta: metav1.ObjectMeta{Name: "router", Namespace: "test", UID: "deployment"},
-		Spec:       appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"router": "owned"}}},
-	}
-	oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name: "old-router", Namespace: "test", Labels: map[string]string{"router": "owned"},
-		DeletionTimestamp: &metav1.Time{Time: metav1.Now().Time}, Finalizers: []string{"test.example/hold"},
-	}}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(deployment, oldPod).Build()
-	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(deployment)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resources := &CaseResources{Client: cli, created: []*unstructured.Unstructured{{Object: obj}}}
-	if err := resources.Delete(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if deleted, err := resources.Deleted(ctx); deleted || err != nil {
-		t.Fatalf("cleanup must wait for terminating router Pods: %t, %v", deleted, err)
-	}
-	if err := cli.Get(ctx, client.ObjectKeyFromObject(oldPod), oldPod); err != nil {
-		t.Fatal(err)
-	}
-	oldPod.Finalizers = nil
-	if err := cli.Update(ctx, oldPod); err != nil {
-		t.Fatal(err)
-	}
-	if deleted, err := resources.Deleted(ctx); !deleted || err != nil {
-		t.Fatalf("cleanup did not finish after router Pod deletion: %t, %v", deleted, err)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			if err := clientgoscheme.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: "router-0", Namespace: "test", Labels: selector,
+				DeletionTimestamp: &metav1.Time{Time: metav1.Now().Time}, Finalizers: []string{"test.example/hold"},
+			}}
+			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.workload, oldPod).Build()
+			obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(tc.workload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resources := &CaseResources{Client: cli, created: []*unstructured.Unstructured{{Object: obj}}}
+			if err := resources.Delete(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if deleted, err := resources.Deleted(ctx); deleted || err != nil {
+				t.Fatalf("cleanup must wait for terminating router Pods: %t, %v", deleted, err)
+			}
+			if err := cli.Get(ctx, client.ObjectKeyFromObject(oldPod), oldPod); err != nil {
+				t.Fatal(err)
+			}
+			oldPod.Finalizers = nil
+			if err := cli.Update(ctx, oldPod); err != nil {
+				t.Fatal(err)
+			}
+			if deleted, err := resources.Deleted(ctx); !deleted || err != nil {
+				t.Fatalf("cleanup did not finish after router Pod deletion: %t, %v", deleted, err)
+			}
+		})
 	}
 }

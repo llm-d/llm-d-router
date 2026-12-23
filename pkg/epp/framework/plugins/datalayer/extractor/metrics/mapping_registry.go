@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 )
 
 const (
@@ -35,13 +37,25 @@ const (
 // MappingRegistry holds multiple metric mappings for different inference engines.
 // It is not safe for concurrent writes; all registrations should be done during initialization.
 type MappingRegistry struct {
-	mappings map[string]*Mapping
+	mappings    map[string]*Mapping
+	scalarSlots map[string]*fwkdl.Slot[attrmetrics.ScalarMetricValue]
 }
 
 // NewMappingRegistry creates a new registry for metric mappings.
 func NewMappingRegistry() *MappingRegistry {
-	return &MappingRegistry{
-		mappings: make(map[string]*Mapping),
+	r := &MappingRegistry{
+		mappings:    make(map[string]*Mapping),
+		scalarSlots: make(map[string]*fwkdl.Slot[attrmetrics.ScalarMetricValue]),
+	}
+	for _, key := range builtinScalarKeys {
+		r.addScalarSlot(key)
+	}
+	return r
+}
+
+func (r *MappingRegistry) addScalarSlot(key string) {
+	if r.scalarSlots[key] == nil {
+		r.scalarSlots[key] = fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(key))
 	}
 }
 
@@ -57,6 +71,9 @@ func (r *MappingRegistry) Register(engineType string, mapping *Mapping) error {
 
 	if _, exists := r.mappings[engineType]; exists {
 		return fmt.Errorf("mapping for engine type %q already exists", engineType)
+	}
+	for _, custom := range mapping.CustomMetrics {
+		r.addScalarSlot(custom.AttributeKey)
 	}
 	r.mappings[engineType] = mapping
 	return nil

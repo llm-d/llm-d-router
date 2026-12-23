@@ -17,6 +17,7 @@ limitations under the License.
 package steps
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -41,6 +44,131 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
+
+func TestSGLangHTTPPrefillRan(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(routing.PrefillEndpointHeader, "127.0.0.1:8000")
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	defer close(release)
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{ParamKVConnector: kv.SGLang})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &pipeline.RequestContext{OriginalPath: reqcommon.PathSGLangGenerate, Body: map[string]any{}}
+	defer req.ClosePrefillStream()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	logger := funcr.NewJSON(func(string) {}, funcr.Options{Verbosity: logutil.TRACE})
+	if err := step.Execute(log.IntoContext(ctx, logger), req); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("prefill waited for the response body at TRACE")
+	}
+	if !req.PrefillRan {
+		t.Fatal("expected PrefillRan after successful SGLang HTTP prefill")
+	}
+}
+
+func TestSGLangHTTPPrefillResponseErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"upstream_failure", http.StatusServiceUnavailable},
+		{"missing_endpoint", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &http.Transport{}
+			transport.RegisterProtocol("http", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(tc.status)
+				return rec.Result(), nil
+			}))
+			step, err := NewPrefillStep(gateway.NewWithTransport(transport, "http://worker"), map[string]any{ParamKVConnector: kv.SGLang})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &pipeline.RequestContext{OriginalPath: reqcommon.PathSGLangGenerate, Body: map[string]any{}}
+			err = step.Execute(t.Context(), req)
+			if req.PrefillRan {
+				t.Fatal("unexpected PrefillRan after failed SGLang HTTP prefill")
+			}
+			if err == nil || req.SGLangHTTPPrefillStream != nil {
+				t.Fatalf("unexpected prefill result: %v", err)
+			}
+			var upstream *pipeline.UpstreamError
+			if tc.status != http.StatusOK && (!errors.As(err, &upstream) || upstream.StatusCode != tc.status) {
+				t.Fatalf("expected upstream status %d, got %v", tc.status, err)
+			}
+		})
+	}
+}
+
+func TestSGLangHTTPPrefillGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &http.Transport{}
+		transport.RegisterProtocol("http", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			rec := httptest.NewRecorder()
+			_, _ = io.WriteString(rec, `{"text":"ok"}`)
+			return rec.Result(), nil
+		}))
+		step, err := NewDecodeStep(gateway.NewWithTransport(transport, "http://worker"), map[string]any{ParamKVConnector: kv.SGLang})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		prefill, closePrefill := context.WithCancel(t.Context())
+		defer closePrefill()
+		req := &pipeline.RequestContext{
+			OriginalPath: reqcommon.PathSGLangGenerate, Body: map[string]any{}, ResponseWriter: httptest.NewRecorder(),
+			SGLangHTTPPrefillStream: pipeline.NewSGLangPrefillStream(closePrefill, context.AfterFunc(ctx, closePrefill)),
+		}
+		if err := step.Execute(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		time.Sleep(sglangPrefillGrace - time.Nanosecond)
+		if prefill.Err() != nil {
+			t.Fatal("prefill closed before grace expired")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if prefill.Err() == nil {
+			t.Fatal("prefill still open after grace expired")
+		}
+	})
+}
+
+func TestSGLangPrefillOversizedLine(t *testing.T) {
+	line := strings.Repeat("x", reqcommon.MaxPrefillResponseBytes+1)
+	err := drainSGLangPrefill(strings.NewReader(line))
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("expected line size error, got %v", err)
+	}
+}
+
+func TestSGLangPrefillMissingDone(t *testing.T) {
+	if err := drainSGLangPrefill(strings.NewReader("data: {}\n\n")); err == nil {
+		t.Fatal("accepted EOF without [DONE]")
+	}
+}
 
 func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 	var prefillBody map[string]any
@@ -1618,6 +1746,29 @@ func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
 				if inPrefill != inDecode || string(gotJSON) != string(wantJSON) {
 					t.Errorf("%s: prefill has %s (present=%v), decode has %s (present=%v)", field, gotJSON, inPrefill, wantJSON, inDecode)
 				}
+			}
+		})
+	}
+}
+
+func TestSGLangPrefillEventStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, event string
+		status      int
+	}{
+		{"long_line", `{"text":"` + strings.Repeat("x", 1<<20) + `"}`, 0},
+		{"abort", `{"meta_info":{"finish_reason":{"type":"abort","status_code":400}}}`, 400},
+		{"error", `{"error":{"code":422}}`, 422},
+		{"batch", `{"index":0,"meta_info":{"finish_reason":{"type":"abort","status_code":400}}}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := drainSGLangPrefill(strings.NewReader("data: " + tc.event + "\n\ndata: [DONE]\n\n"))
+			if tc.status == 0 && err == nil {
+				return
+			}
+			var upstream *pipeline.UpstreamError
+			if !errors.As(err, &upstream) || upstream.StatusCode != tc.status {
+				t.Fatalf("got %v, want status %d", err, tc.status)
 			}
 		})
 	}

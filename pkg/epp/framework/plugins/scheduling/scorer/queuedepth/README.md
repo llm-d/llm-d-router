@@ -35,9 +35,9 @@ So:
 - longest queue gets score `0.0`
 - others are linearly scaled between them
 
-If all endpoints with written metrics have the same queue size (`maxQueue = minQueue`), those endpoints receive a neutral score of `1.0`.
+If all endpoints that reported the metric have the same queue size (`maxQueue = minQueue`), those endpoints receive a neutral score of `1.0`.
 
-Endpoints with no written metrics (nil metrics, or a zero `UpdateTime`) are left unscored and do not participate in the min-max range.
+Endpoints whose latest scrape did not report the waiting queue size (nil metrics, never scraped, or a scrape that reported other metrics only) are left unscored and do not participate in the min-max range.
 The scheduler treats an omitted score as a zero contribution from this plugin.
 An endpoint that has reported a waiting-queue size of 0 still scores as the shortest queue.
 

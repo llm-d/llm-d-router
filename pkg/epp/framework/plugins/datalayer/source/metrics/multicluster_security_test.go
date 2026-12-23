@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -69,15 +70,17 @@ func TestParseBoundedMetricsCapsResponse(t *testing.T) {
 // last series: never a shorter value or a dropped series.
 func TestMetricsParserRejectsResponseCutAtCap(t *testing.T) {
 	const sample = `vllm:num_requests_waiting{engine="1"} 122` + "\n" // the series the cap cuts
+	longSample := `vllm:num_requests_waiting{engine="1",pad="` + strings.Repeat("x", 128<<10) + `"} 122` + "\n"
 	for _, cut := range []struct {
 		name string
 		last string // the line the cap cuts
 		at   int    // bytes of last that fit under the cap
 	}{
-		{name: "in_value", last: sample, at: len(sample) - 2},          // 122 becomes 12
-		{name: "in_name", last: sample, at: len("vllm:num_requests_")}, // the filter would drop the series
-		{name: "after_indent", last: " " + sample, at: 1},              // only the leading space fits
-		{name: "after_newline", last: sample, at: 0},                   // the whole series is past the cap
+		{name: "in_value", last: sample, at: len(sample) - 2},             // 122 becomes 12
+		{name: "in_name", last: sample, at: len("vllm:num_requests_")},    // the filter would drop the series
+		{name: "after_indent", last: " " + sample, at: 1},                 // only the leading space fits
+		{name: "after_newline", last: sample, at: 0},                      // the whole series is past the cap
+		{name: "in_long_line", last: longSample, at: len(longSample) - 2}, // cut past the 64 KiB read buffer
 	} {
 		pad := maxResponseBytes - cut.at
 		var b strings.Builder
@@ -104,6 +107,32 @@ func TestMetricsParserRejectsResponseCutAtCap(t *testing.T) {
 				require.Nil(t, got)
 			})
 		}
+	}
+}
+
+// BenchmarkMetricsParserLongLineCutAtCap measures a response whose last line is longer than the
+// read buffer and is cut by the cap: the parse fails, so the final chunk should not be appended.
+func BenchmarkMetricsParserLongLineCutAtCap(b *testing.B) {
+	const at = 96 << 10 // bytes of the last line under the cap: one full read buffer and then some
+	last := `vllm:num_requests_waiting{engine="1",pad="` + strings.Repeat("x", 128<<10) + `"} 122` + "\n"
+	padLine := "# " + strings.Repeat("x", 1021) + "\n"
+	body := strings.Repeat(padLine, (maxResponseBytes-at)/len(padLine)) + last[:at]
+	for _, path := range []struct {
+		name     string
+		families []string
+	}{
+		{name: "filtered_families", families: []string{"vllm:num_requests_waiting"}},
+		{name: "whole_response"},
+	} {
+		b.Run(path.name, func(b *testing.B) {
+			parse, _ := newMetricsParser(path.families)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := parse(strings.NewReader(body)); !errors.Is(err, io.ErrUnexpectedEOF) {
+					b.Fatalf("got %v, want io.ErrUnexpectedEOF", err)
+				}
+			}
+		})
 	}
 }
 
