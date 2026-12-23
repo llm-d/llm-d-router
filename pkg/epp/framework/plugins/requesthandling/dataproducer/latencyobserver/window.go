@@ -1,0 +1,295 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package latencyobserver
+
+import (
+	"fmt"
+	"math"
+	"sort"
+
+	"github.com/DataDog/sketches-go/ddsketch"
+
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
+)
+
+const (
+	// defaultRelativeAccuracy bounds the relative error of every published
+	// percentile and is overridable per deployment. 1% is the tightest practical
+	// setting: it cost about 2.4 KB of bins per bucket on the TTFT range and
+	// 3.4 KB on the per-token range, and held p50 and p95 within 1% of exact on
+	// samples spanning those ranges. Widening it trades accuracy for bins, never
+	// the reverse, so accuracy is the default.
+	defaultRelativeAccuracy = 0.01
+
+	// Values are clamped before insertion because a sketch's bin span follows the
+	// range it observes: one pathological sample widens every bucket's store.
+	// Below the floor a value is beneath any useful resolution; above the ceiling
+	// it is a stalled stream rather than a rate, and clamping keeps it in the
+	// distribution at the top instead of stretching the span to fit it.
+	minValueSeconds = 1e-4
+	maxValueSeconds = 30.0
+
+	// Edge steps: the load axes double from their first step up to the configured
+	// ceiling. Tokens start at 1k because a thousand tokens is roughly the
+	// resolution a KV footprint needs; requests start at 1 so a single in-flight
+	// request gets its own bucket.
+	tokenEdgeStep   = 1024
+	requestEdgeStep = 1
+
+	// floorHistorySize bounds the P10 samples the service floor is drawn from.
+	// Evicted by value rather than age, so the floor smooths rather than setting a
+	// time horizon.
+	floorHistorySize = 64
+
+	// pruneBelow drops a bucket whose decayed mass has fallen beneath it. Mass
+	// decays asymptotically, so without this a bucket keeps an ever-fainter
+	// population and its store is never released.
+	pruneBelow = 0.5
+)
+
+// loadAxis reads the coordinate a window buckets on from an endpoint's in-flight
+// load. Two axes are published: the tokens an endpoint has committed to, which
+// tracks the KV cache the running requests occupy, and the request count, which
+// tracks concurrency. Neither is derivable from the other, and which one explains
+// latency is a property of the workload.
+type loadAxis func(*attrconcurrency.InFlightLoad) int64
+
+func tokensAxis(load *attrconcurrency.InFlightLoad) int64   { return load.Tokens }
+func requestsAxis(load *attrconcurrency.InFlightLoad) int64 { return load.Requests }
+
+// geometricEdges returns bucket lower edges doubling from first up to ceiling,
+// always starting at 0. Bucket i covers [edges[i], edges[i+1]); the last covers
+// [edges[n-1], +inf). Doubling puts resolution where load is small, which is
+// where latency changes fastest.
+func geometricEdges(first, ceiling int64) []int64 {
+	edges := []int64{0}
+	for v := first; v > 0 && v <= ceiling; v *= 2 {
+		edges = append(edges, v)
+		if v > math.MaxInt64/2 {
+			break
+		}
+	}
+	return edges
+}
+
+// loadBucket is one bucket's observations: a sketch for the distribution plus the
+// two scalars needed to locate it on the load axis.
+type loadBucket struct {
+	// sketch is nil until the bucket first receives an observation, so a bucket a
+	// workload never reaches costs nothing.
+	sketch *ddsketch.DDSketch
+	// mass is the decayed observation count, fractional once decay has run.
+	mass float64
+	// sumLoad is the decayed sum of the axis values, so the bucket reports the
+	// load it actually saw rather than its nominal range.
+	sumLoad float64
+}
+
+// loadWindow collects one metric's observations, bucketed by an endpoint's load
+// and summarised as a sketch per bucket.
+type loadWindow struct {
+	edges    []int64
+	buckets  []loadBucket
+	accuracy float64
+	// floorHistory holds the P10 of each published merged view, so the floor can
+	// survive a lull in which the window itself decays below the publish threshold.
+	floorHistory []float64
+}
+
+func newLoadWindow(edges []int64, accuracy float64) *loadWindow {
+	return &loadWindow{
+		edges:    edges,
+		buckets:  make([]loadBucket, len(edges)),
+		accuracy: accuracy,
+	}
+}
+
+// indexOf returns the bucket an axis value belongs to.
+func (w *loadWindow) indexOf(load int64) int {
+	if load <= 0 {
+		return 0
+	}
+	// The first edge above the value; one before it is the bucket that holds it.
+	i := sort.Search(len(w.edges), func(i int) bool { return w.edges[i] > load })
+	return i - 1
+}
+
+// add records one observation against the load it was taken at.
+func (w *loadWindow) add(load int64, value float64) error {
+	index := w.indexOf(load)
+	bucket := &w.buckets[index]
+	if bucket.sketch == nil {
+		sketch, err := ddsketch.NewDefaultDDSketch(w.accuracy)
+		if err != nil {
+			return fmt.Errorf("building sketch for bucket %d: %w", index, err)
+		}
+		bucket.sketch = sketch
+	}
+	if err := bucket.sketch.Add(clampValue(value)); err != nil {
+		return fmt.Errorf("adding observation to bucket %d: %w", index, err)
+	}
+	bucket.mass++
+	bucket.sumLoad += float64(load)
+	return nil
+}
+
+// decay ages every bucket by factor, so recent observations dominate. Buckets
+// whose mass falls beneath pruneBelow are released, which bounds memory to the
+// load range the workload still reaches.
+func (w *loadWindow) decay(factor float64) {
+	if factor <= 0 || factor >= 1 {
+		return
+	}
+	for i := range w.buckets {
+		bucket := &w.buckets[i]
+		if bucket.sketch == nil {
+			continue
+		}
+		if err := bucket.sketch.Reweight(factor); err != nil {
+			continue
+		}
+		bucket.mass *= factor
+		bucket.sumLoad *= factor
+		if bucket.mass < pruneBelow {
+			*bucket = loadBucket{}
+		}
+	}
+}
+
+// clampValue keeps an observation inside the range the sketches are sized for.
+func clampValue(value float64) float64 {
+	if math.IsNaN(value) {
+		return minValueSeconds
+	}
+	return min(max(value, minValueSeconds), maxValueSeconds)
+}
+
+// snapshot summarises the window as a curve plus the merged view of the same
+// observations. Buckets below bucketMin and an overall below minMass are
+// withheld, since a percentile over a handful of observations describes nothing.
+// Caller must hold the endpoint's lock, as the bucket reads require it.
+func (w *loadWindow) snapshot(axis attrlatency.LoadAxis, minMass, bucketMin float64, total int64) *attrlatency.LoadBuckets {
+	snapshot := &attrlatency.LoadBuckets{
+		Axis:                 axis,
+		TotalRequests:        total,
+		CalibrationThreshold: minMass,
+		BucketThreshold:      bucketMin,
+	}
+
+	var merged *ddsketch.DDSketch
+	if w.mass() >= minMass {
+		merged = w.merged()
+		snapshot.Overall = percentilesOf(merged)
+		w.recordFloor(snapshot.Overall.P10)
+	}
+	snapshot.Floor = w.floor()
+
+	buckets := make([]attrlatency.BucketPercentiles, 0, len(w.buckets))
+	for i := range w.buckets {
+		bucket := &w.buckets[i]
+		if bucket.sketch == nil || bucket.mass < bucketMin || bucket.mass <= 0 {
+			continue
+		}
+		summary := attrlatency.BucketPercentiles{
+			LoadMin:     w.edges[i],
+			MeanLoad:    bucket.sumLoad / bucket.mass,
+			Percentiles: percentilesOf(bucket.sketch),
+		}
+		if i+1 < len(w.edges) {
+			summary.LoadMax = w.edges[i+1]
+		}
+		buckets = append(buckets, summary)
+	}
+	snapshot.Buckets = buckets
+	return snapshot
+}
+
+// recordFloor adds one flush's P10 to the floor history, dropping the slowest
+// sample once the history is full so the floor tracks the endpoint at its best.
+func (w *loadWindow) recordFloor(p10 float64) {
+	if p10 <= 0 {
+		return
+	}
+	w.floorHistory = append(w.floorHistory, p10)
+	if len(w.floorHistory) > floorHistorySize {
+		slowest := 0
+		for i := range w.floorHistory {
+			if w.floorHistory[i] > w.floorHistory[slowest] {
+				slowest = i
+			}
+		}
+		w.floorHistory = append(w.floorHistory[:slowest], w.floorHistory[slowest+1:]...)
+	}
+}
+
+// floor is a low percentile of the P10 history, or zero before any flush has
+// produced one.
+func (w *loadWindow) floor() float64 {
+	if len(w.floorHistory) == 0 {
+		return 0
+	}
+	sorted := append([]float64(nil), w.floorHistory...)
+	sort.Float64s(sorted)
+	return sorted[int(0.10*float64(len(sorted)-1))]
+}
+
+// mass is the decayed observation count across every bucket.
+func (w *loadWindow) mass() float64 {
+	var total float64
+	for i := range w.buckets {
+		total += w.buckets[i].mass
+	}
+	return total
+}
+
+// merged combines every bucket's sketch into one distribution, which is the view
+// a window without a load split would publish.
+func (w *loadWindow) merged() *ddsketch.DDSketch {
+	merged, err := ddsketch.NewDefaultDDSketch(w.accuracy)
+	if err != nil {
+		return nil
+	}
+	for i := range w.buckets {
+		if w.buckets[i].sketch == nil {
+			continue
+		}
+		if err := merged.MergeWith(w.buckets[i].sketch); err != nil {
+			return nil
+		}
+	}
+	return merged
+}
+
+// percentilesOf reads the published quantiles out of a sketch.
+func percentilesOf(sketch *ddsketch.DDSketch) attrlatency.Percentiles {
+	if sketch == nil {
+		return attrlatency.Percentiles{}
+	}
+	values, err := sketch.GetValuesAtQuantiles([]float64{0.10, 0.50, 0.90, 0.95, 0.99})
+	if err != nil || len(values) != 5 {
+		return attrlatency.Percentiles{}
+	}
+	return attrlatency.Percentiles{
+		Requests: sketch.GetCount(),
+		P10:      values[0],
+		P50:      values[1],
+		P90:      values[2],
+		P95:      values[3],
+		P99:      values[4],
+	}
+}

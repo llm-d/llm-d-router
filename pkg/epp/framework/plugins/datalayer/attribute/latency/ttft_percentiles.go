@@ -17,67 +17,20 @@ limitations under the License.
 package latency
 
 import (
-	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	observerconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/latencyobserver/constants"
 )
 
-// TTFTPercentilesDataKey carries the per-endpoint TTFT summary the
-// latency-observation-scorer-hub reads, published by the latency-observer-producer-hub.
-var TTFTPercentilesDataKey = plugin.NewDataKey("TTFTPercentilesDataKey", observerconstants.LatencyObserverProducerType)
+// The observer publishes its time-to-first-token curve once per load axis, so a
+// consumer picks the coordinate it interpolates on. Both rest on the same
+// observations; only the bucketing differs.
+var (
+	// TTFTPercentilesByRequestsDataKey carries the curve bucketed by the requests
+	// an endpoint has committed to. This is the axis the scorer has always used.
+	TTFTPercentilesByRequestsDataKey = plugin.NewDataKey("TTFTPercentilesByRequestsDataKey", observerconstants.LatencyObserverProducerType)
 
-// TTFTPercentiles summarises an endpoint's recent time-to-first-token
-// distribution. All TTFT values are in seconds.
-//
-// The current in-flight count is deliberately not a field: the scorer reads it
-// live from the InFlightLoad attribute, so its prediction reflects the load
-// right now rather than the load when this snapshot was computed.
-type TTFTPercentiles struct {
-	// Load-invariant service floor: a low percentile over a history of
-	// per-bucket low percentiles. See Floor.
-	FloorTTFT float64
-	// Short-window P10, used as the floor before the bucket history fills.
-	WindowFloorTTFT float64
-
-	// TTFT at the low-load and typical-load percentiles, default P25 and P50.
-	LowLoadTTFT     float64
-	TypicalLoadTTFT float64
-	// Average in-flight-at-dispatch in the bands around them. A band rather
-	// than a single observation stabilises the estimate.
-	InflightAtLowLoad     float64
-	InflightAtTypicalLoad float64
-
-	// Observations in the short window; gates whether the load anchors are
-	// trusted.
-	RecentRequestCount int
-	// Cumulative count feeding the floor, so an endpoint that has already
-	// calibrated does not read cold again after going briefly idle.
-	Observations int64
-	// Threshold copied from the producer's minRequests, so consumers need no
-	// separate parameter to interpret RecentRequestCount and Observations.
-	CalibrationThreshold int
-}
-
-// Floor returns the service floor, or zero when the endpoint is cold.
-//
-// Fewer observations than CalibrationThreshold also reads as cold: a percentile
-// over a handful of cold-start requests is noise, and returning it would let a
-// barely-observed endpoint compete on a value that happens to look good.
-func (m *TTFTPercentiles) Floor() float64 {
-	if m == nil || m.Observations < int64(m.CalibrationThreshold) {
-		return 0
-	}
-	if m.FloorTTFT > 0 {
-		return m.FloorTTFT
-	}
-	return m.WindowFloorTTFT
-}
-
-// Clone returns an independent copy.
-func (m *TTFTPercentiles) Clone() fwkdl.Cloneable {
-	if m == nil {
-		return nil
-	}
-	cp := *m
-	return &cp
-}
+	// TTFTPercentilesByTokensDataKey carries the curve bucketed by the tokens an
+	// endpoint has committed to, which tracks the KV cache the running requests
+	// occupy rather than their count.
+	TTFTPercentilesByTokensDataKey = plugin.NewDataKey("TTFTPercentilesByTokensDataKey", observerconstants.LatencyObserverProducerType)
+)
