@@ -110,6 +110,8 @@ func (p *staticPeers) Peers() []fwkdl.PeerMetadata {
 	return append([]fwkdl.PeerMetadata(nil), p.peers...)
 }
 
+func (p *staticPeers) SelfID() types.NamespacedName { return types.NamespacedName{} }
+
 func (p *staticPeers) set(peers ...fwkdl.PeerMetadata) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

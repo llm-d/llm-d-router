@@ -34,6 +34,7 @@ type MemoryPeerStore struct {
 	mu sync.RWMutex
 	// peers is ordered by ID, with one entry per ID.
 	peers []fwkdl.PeerMetadata
+	self  types.NamespacedName
 }
 
 var (
@@ -44,6 +45,20 @@ var (
 // NewMemoryPeerStore returns an empty MemoryPeerStore.
 func NewMemoryPeerStore() *MemoryPeerStore {
 	return &MemoryPeerStore{peers: []fwkdl.PeerMetadata{}}
+}
+
+// SetSelfID sets the ID that SelfID returns.
+func (s *MemoryPeerStore) SetSelfID(id types.NamespacedName) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.self = id
+}
+
+// SelfID returns the ID set by SetSelfID, or the zero value.
+func (s *MemoryPeerStore) SelfID() types.NamespacedName {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.self
 }
 
 // PeerUpsert adds or replaces the peer identified by meta.ID.
