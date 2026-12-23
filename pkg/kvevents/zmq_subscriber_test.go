@@ -641,6 +641,19 @@ func TestZMQSubscriber_SnapshotSequenceResetWithNewPublisherIDReloadsPod(t *test
 		"a sequence reset without live publisher ID must accept the restarted engine's snapshot")
 	assert.False(t, h.indexed(999), "a frame at or before the cut is already in the snapshot")
 	assert.Equal(t, int32(2), server.requests.Load())
+
+	// After accepting publisher 2's snapshot, the identity check is reset to
+	// publisher 2 (not disabled): a gap snapshot from a third publisher must
+	// be rejected while live events continue to be indexed.
+	server.setPublisher(3)
+	server.set(5, buildDistinctBlockStoredPayload(t, 400))
+	h.send(t, 5, buildDistinctBlockStoredPayload(t, 500))
+	require.Eventually(t, func() bool {
+		return server.requests.Load() == 3 && h.indexed(500)
+	}, 5*time.Second, 50*time.Millisecond,
+		"live frames must be indexed when a mismatched-publisher snapshot is rejected")
+	assert.False(t, h.indexed(400), "a snapshot from a third publisher must be rejected after identity reset")
+	assert.Equal(t, int32(3), server.requests.Load())
 }
 
 func TestZMQSubscriber_SnapshotMetrics(t *testing.T) {
