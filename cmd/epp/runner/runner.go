@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -468,6 +469,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	if opts.EnablePprof {
 		setupLog.Info("Setting pprof handlers")
+		setPprofProfileRates(opts)
 		if err = profiling.SetupPprofHandlers(mgr); err != nil {
 			setupLog.Error(err, "Failed to setup pprof handlers")
 			return nil, nil, err
@@ -658,6 +660,13 @@ func newHealthGRPCServer(logger logr.Logger, eng *engine.Engine, isLeader, drain
 	return srv
 }
 
+// setPprofProfileRates sets the process-wide mutex and block profile rates that
+// feed the /debug/pprof/mutex and /debug/pprof/block handlers.
+func setPprofProfileRates(opts *runserver.Options) {
+	runtime.SetMutexProfileFraction(opts.PprofMutexProfileFraction)
+	runtime.SetBlockProfileRate(opts.PprofBlockProfileRate)
+}
+
 // resolveEnvDefaults fills unset engine configuration fields from the environment.
 func resolveEnvDefaults(opts *runserver.Options) {
 	if opts.PoolNamespace == "" {
@@ -697,6 +706,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		err := fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server serves the decision endpoint without metrics-endpoint authentication", "scheduling-decisions-history")
 		setupLog.Error(err, "Failed to start EPP")
 		return err
+	}
+
+	if opts.EnablePprof {
+		setPprofProfileRates(opts)
 	}
 
 	// On bare metal / Slurm / Ray (or any deployment without the K8s Downward
