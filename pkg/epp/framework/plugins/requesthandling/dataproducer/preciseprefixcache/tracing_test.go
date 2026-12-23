@@ -19,9 +19,11 @@ package preciseprefixcache
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -30,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -347,4 +350,66 @@ func TestPreRequest_NoMMAttributionOmitsMMBlockAttributes(t *testing.T) {
 	attrs := spanAttrs(spanByName(t, recorder, "pre_request_precise_prefix_cache"))
 	assert.NotContains(t, attrs, mmMatchedBlocksKey)
 	assert.NotContains(t, attrs, mmTotalBlocksKey)
+}
+
+// An EPP request reaches the index through Produce, which matches block keys
+// without scoring tokens, so the freshness of the pods it matched and the link
+// to the event processing that filled the index belong to the matcher's span.
+func TestProduce_ReportsIndexFreshnessOnMatchSpan(t *testing.T) {
+	recorder := setupSpanRecorder(t)
+	ctx := utils.NewTestContext(t)
+	const (
+		blockSize = 4
+		model     = "test-model"
+		eventAge  = 5 * time.Second
+	)
+
+	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: blockSize})
+	require.NoError(t, err)
+	config, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	indexer, err := kvcache.NewKVCacheIndexer(ctx, config, processor)
+	require.NoError(t, err)
+	consumer := kvevents.NewIndexConsumer(indexer.KVBlockIndex(), processor)
+	indexer.SetCacheFormats(consumer.CacheFormats())
+	// The wiring PluginFactory performs for a producer bound to a KV events
+	// source: the indexer owns the tracker, the event pipeline writes it.
+	consumer.SetEventFreshness(indexer.EventFreshness())
+
+	endpoints := freshEndpoints()[:1]
+	// The identifier indexPodIdentifier derives for a producer with its own
+	// transport, which is what the match filter carries.
+	md := endpoints[0].GetMetadata()
+	podID := md.Address + ":" + md.Port
+	stored := &kvevents.BlockStoredEvent{
+		BlockHashes: []uint64{100, 101},
+		Tokens:      []uint32{1, 2, 3, 4, 5, 6, 7, 8},
+		BlockSize:   blockSize,
+	}
+	batch := kvevents.EventBatch{
+		// The engine stamps the batch, so this is the lag the span reports.
+		Timestamp: float64(time.Now().Add(-eventAge).UnixNano()) / float64(time.Second),
+		Events:    []kvevents.GenericEvent{stored},
+	}
+	// The span that applied the batch is the one a request trace links to.
+	eventsCtx, eventSpan := otel.Tracer("test").Start(ctx, "events_process")
+	require.NoError(t, consumer.ProcessEvents(eventsCtx, kvevents.EventSource{Endpoint: podID, ModelName: model}, batch))
+	eventSpan.End()
+
+	p := newProducerWithIndexer(ctx, indexer)
+	p.blockSizeTokens = blockSize
+	request := &scheduling.InferenceRequest{
+		RequestID: "freshness", TargetModel: model,
+		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+			Prompts: []fwkrequest.PromptTokens{{TokenIDs: []uint32{1, 2, 3, 4, 5, 6, 7, 8, 9}}},
+		}},
+	}
+	require.NoError(t, p.Produce(ctx, request, endpoints))
+
+	span := spanByName(t, recorder, "match_block_keys")
+	age := spanAttrs(span)[semconv.LLMDKVCacheIndexFreshnessMaxAgeSecondsKey]
+	assert.InDelta(t, eventAge.Seconds(), age.AsFloat64(), 2.0)
+	require.Len(t, span.Links(), 1)
+	assert.Equal(t, eventSpan.SpanContext().SpanID(), span.Links()[0].SpanContext.SpanID())
+	assert.Equal(t, eventSpan.SpanContext().TraceID(), span.Links()[0].SpanContext.TraceID())
 }

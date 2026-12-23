@@ -49,6 +49,7 @@ type sharedScrape struct {
 type sharedEntry struct {
 	value   any
 	err     error
+	fetched time.Time
 	expires time.Time
 }
 
@@ -62,30 +63,33 @@ func newSharedScrape(ttl time.Duration) *sharedScrape {
 // cancelled poll does not fail the endpoints waiting on the same request. Each
 // caller still stops waiting when its own ctx is done. A fetch in flight at
 // shutdown can therefore run for up to defaultStepTimeout after it.
-func (s *sharedScrape) get(ctx context.Context, key string, fetch func(context.Context) (any, error)) (any, error) {
+//
+// The returned time is when the result was fetched, so a cached result keeps
+// the time of its fetch, not the time it is read.
+func (s *sharedScrape) get(ctx context.Context, key string, fetch func(context.Context) (any, error)) (any, time.Time, error) {
 	// A cancelled caller gets neither a cached result nor a detached fetch.
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	if e, ok := s.lookup(key); ok {
-		return e.value, e.err
+		return e.value, e.fetched, e.err
 	}
 	ch := s.group.DoChan(key, func() (any, error) {
 		// A flight that finished between lookup and DoChan already stored it.
 		if e, ok := s.lookup(key); ok {
-			return e.value, e.err
+			return e, nil
 		}
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultStepTimeout)
 		defer cancel()
 		v, err := fetch(fetchCtx)
-		s.store(key, v, err)
-		return v, err
+		return s.store(key, v, err), nil
 	})
 	select {
 	case r := <-ch:
-		return r.Val, r.Err
+		e, _ := r.Val.(sharedEntry)
+		return e.value, e.fetched, e.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, time.Time{}, ctx.Err()
 	}
 }
 
@@ -99,15 +103,17 @@ func (s *sharedScrape) lookup(key string) (sharedEntry, bool) {
 	return e, true
 }
 
-// store records a result and, at most once per sweepEvery, drops expired
-// entries so URLs of removed endpoints do not accumulate.
-func (s *sharedScrape) store(key string, v any, err error) {
+// store records a result fetched now and returns its entry. At most once per
+// sweepEvery it also drops expired entries, so URLs of removed endpoints do
+// not accumulate.
+func (s *sharedScrape) store(key string, v any, err error) sharedEntry {
 	now := s.now()
+	entry := sharedEntry{value: v, err: err, fetched: now, expires: now.Add(s.ttl)}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.entries[key] = sharedEntry{value: v, err: err, expires: now.Add(s.ttl)}
+	s.entries[key] = entry
 	if now.Before(s.nextSweep) {
-		return
+		return entry
 	}
 	for k, e := range s.entries {
 		if !now.Before(e.expires) {
@@ -115,6 +121,7 @@ func (s *sharedScrape) store(key string, v any, err error) {
 		}
 	}
 	s.nextSweep = now.Add(s.sweepEvery())
+	return entry
 }
 
 func (s *sharedScrape) sweepEvery() time.Duration {

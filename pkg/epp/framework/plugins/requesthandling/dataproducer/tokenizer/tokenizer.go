@@ -649,7 +649,7 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 		span.SetStatus(codes.Error, err.Error())
 		return err
 	}
-	if tp == nil || tp.TokenCount() == 0 {
+	if tp == nil || (tp.TokenCount() == 0 && !hasMultiModalFeatures(tp)) {
 		if tracingActive {
 			span.SetAttributes(semconv.LLMDEPPTokenProducerResult(resultSkippedNoTokens))
 		}
@@ -664,6 +664,17 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 		)...)
 	}
 	return nil
+}
+
+// hasMultiModalFeatures reports whether any prompt of tp carries a multimodal
+// feature, which keeps a TokenizedRequest worth storing without token IDs.
+func hasMultiModalFeatures(tp *fwkrequest.TokenizedRequest) bool {
+	for _, p := range tp.Prompts {
+		if len(p.MultiModalFeatures) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // convertMMFeaturesToUpstream flattens the kv-cache map-shaped multimodal

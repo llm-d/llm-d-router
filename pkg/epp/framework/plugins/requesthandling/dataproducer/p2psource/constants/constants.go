@@ -20,3 +20,10 @@ const (
 	// P2PSourcePluginType is the registered type name of the p2p-source-producer.
 	P2PSourcePluginType = "p2p-source-producer"
 )
+
+// Source decisions shared with prefix-cache outcome metrics.
+const (
+	OutcomePulled     = "pulled"
+	OutcomeBelowFloor = "below-floor"
+	OutcomeDeclined   = "declined"
+)

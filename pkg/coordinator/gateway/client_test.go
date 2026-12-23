@@ -664,6 +664,105 @@ func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
 	})
 }
 
+// recordingTransport answers 200 and keeps the headers of every request.
+type recordingTransport struct {
+	headers []http.Header
+}
+
+func (rt *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+		_ = req.Body.Close()
+	}
+	rt.headers = append(rt.headers, req.Header.Clone())
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+}
+
+func TestClient_InProcessTrustTokenOnEveryCall(t *testing.T) {
+	const token = "process-token"
+	const revisionHeader = "x-rollout-revision"
+	rt := &recordingTransport{}
+	c := NewWithRoundTripper(rt, "http://epp.local", WithInProcessTrustToken(token))
+	headers := map[string]string{
+		reqcommon.EPPProfileHeaderKey:         PhaseEncode,
+		reqcommon.TrustedCallerAuthHeaderKey:  "v1=0.forged",
+		reqcommon.TrustedRoutingAuthHeaderKey: url.Values{revisionHeader: {"r1"}}.Encode(),
+		revisionHeader:                        "r1",
+	}
+	seg := []byte{0, 0, 0, 0, 0}
+
+	resp, err := c.Post(t.Context(), "/v1/completions", []byte(`{}`), headers)
+	if err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp, err = c.StreamGRPC(t.Context(), "/vllm.Inference/Generate", headers, seg); err != nil {
+		t.Fatalf("StreamGRPC: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp, err = c.StreamGRPCUnsigned(t.Context(), "/vllm.Inference/Generate", headers, seg); err != nil {
+		t.Fatalf("StreamGRPCUnsigned: %v", err)
+	}
+	_ = resp.Body.Close()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://epp.local/v1/completions", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	c.SignRequest(req)
+	rt.headers = append(rt.headers, req.Header)
+
+	if len(rt.headers) != 4 {
+		t.Fatalf("recorded %d calls, want 4", len(rt.headers))
+	}
+	for i, h := range rt.headers {
+		if got := h.Get(reqcommon.TrustedCallerAuthHeaderKey); got != token {
+			t.Errorf("call %d: %s = %q, want %q", i, reqcommon.TrustedCallerAuthHeaderKey, got, token)
+		}
+		if got := h.Get(reqcommon.TrustedRoutingAuthHeaderKey); got != "" {
+			t.Errorf("call %d: %s = %q, want empty without a signing key", i, reqcommon.TrustedRoutingAuthHeaderKey, got)
+		}
+		if got := h.Get(revisionHeader); got != "r1" {
+			t.Errorf("call %d: %s = %q, want %q", i, revisionHeader, got, "r1")
+		}
+	}
+}
+
+func TestClient_InProcessTrustTokenWithSigningKey(t *testing.T) {
+	const token = "process-token"
+	const revisionHeader = "x-rollout-revision"
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	if err != nil {
+		t.Fatalf("NewTrustedCallerAuth: %v", err)
+	}
+	rt := &recordingTransport{}
+	c := NewWithRoundTripper(rt, "http://epp.local", WithInProcessTrustToken(token), WithTrustedCallerAuth(auth))
+	body := []byte(`{}`)
+	resp, err := c.Post(t.Context(), "/v1/completions", body, map[string]string{
+		reqcommon.EPPProfileHeaderKey:         PhaseDecode,
+		reqcommon.TrustedRoutingAuthHeaderKey: url.Values{revisionHeader: {"r1"}}.Encode(),
+		revisionHeader:                        "r1",
+	})
+	if err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	h := rt.headers[0]
+	if got := h.Get(reqcommon.TrustedCallerAuthHeaderKey); got != token {
+		t.Errorf("%s = %q, want the token %q in place of a signature", reqcommon.TrustedCallerAuthHeaderKey, got, token)
+	}
+	verified, err := auth.VerifyRoutingHeaders(h.Get(reqcommon.TrustedRoutingAuthHeaderKey), PhaseDecode, body)
+	if err != nil {
+		t.Fatalf("VerifyRoutingHeaders: %v", err)
+	}
+	if got := verified.Get(revisionHeader); got != "r1" {
+		t.Errorf("verified %s = %q, want %q", revisionHeader, got, "r1")
+	}
+}
+
 func TestClient_PostSegments(t *testing.T) {
 	longBlob := strings.Repeat("x", 60)
 	segments := [][]byte{

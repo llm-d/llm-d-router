@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+
+# Copyright 2026 The llm-d Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Installs the previous llm-d-router release on a disposable kind cluster,
+# upgrades it to the chart and EPP image in the checkout while sending requests,
+# and rolls it back. Asserts that the release serves at each of the three
+# points and reports how many requests the upgrade dropped.
+
+set -euo pipefail
+
+: "${K8S_CONTEXT:?Set K8S_CONTEXT to the disposable kind cluster}"
+: "${EPP_IMAGE:?Set EPP_IMAGE to a tagged image with a registry, e.g. localhost/epp:upgrade}"
+[[ "$K8S_CONTEXT" == kind-* ]]
+[[ "$EPP_IMAGE" == */*:* && "$EPP_IMAGE" != *@* ]]
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+current_chart="$root/config/charts/llm-d-router-standalone"
+
+# The chart is not published to a registry: the release assets carry manifests
+# and SBOMs only. The previous release's chart therefore comes from its git tag.
+# Release tags are cut on release branches and are not ancestors of main, so
+# git describe cannot reach them.
+# awk drains stdin and exits 0 with no match, so a shallow clone reaches the
+# message below instead of exiting at this assignment, and a long tag list does
+# not close the pipe early and fail git with SIGPIPE.
+release_tag="${PREVIOUS_RELEASE:-$(git -C "$root" tag --list 'v*' --sort=-v:refname |
+    awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found = 1 }')}"
+[[ -n "$release_tag" ]] || { echo "No release tag found; set PREVIOUS_RELEASE" >&2; exit 1; }
+previous_image="${PREVIOUS_EPP_IMAGE:-ghcr.io/llm-d/llm-d-router-endpoint-picker:$release_tag}"
+
+namespace="epp-helm-upgrade-${RANDOM}"
+release=router
+selector="llm-d-router-standalone=$release-epp"
+service="$release-epp"
+# agnhost netexec answers /hostname with its own pod name, which is how the test
+# tells which backend served a request. The checkout keeps client routes to an
+# allowlist and the previous release routed every path, so only the checkout has
+# to be told about this one.
+probe_path=/hostname
+timeout=300
+interval=0.2
+work="$(mktemp -d)"
+previous_chart="$work/previous/config/charts/llm-d-router-standalone"
+forward_pid=
+traffic_pid=
+namespace_created=false
+kubectl=(kubectl --context "$K8S_CONTEXT" --namespace "$namespace")
+
+stop_traffic() {
+    if [[ -n "$traffic_pid" ]]; then
+        kill "$traffic_pid" 2>/dev/null || true
+        wait "$traffic_pid" 2>/dev/null || true
+        traffic_pid=
+    fi
+}
+
+stop_forward() {
+    if [[ -n "$forward_pid" ]]; then
+        kill "$forward_pid" 2>/dev/null || true
+        wait "$forward_pid" 2>/dev/null || true
+        forward_pid=
+    fi
+}
+
+cleanup() {
+    local status=$?
+    stop_traffic
+    stop_forward
+    if $namespace_created; then
+        if [[ $status -ne 0 ]]; then
+            "${kubectl[@]}" get pods -o wide || true
+            "${kubectl[@]}" logs -l "$selector" -c epp --tail=40 --prefix || true
+            helm history "$release" --kube-context "$K8S_CONTEXT" --namespace "$namespace" || true
+            cat "$work/forward.log" 2>/dev/null || true
+        fi
+        kubectl --context "$K8S_CONTEXT" delete namespace "$namespace" --wait=false || true
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "Upgrading from $release_tag ($previous_image) to the checkout ($EPP_IMAGE)"
+mkdir -p "$work/previous"
+git -C "$root" archive "$release_tag" config/charts | tar -x -C "$work/previous"
+[[ -d "$previous_chart" ]] || { echo "No standalone chart at $release_tag" >&2; exit 1; }
+
+helm dependency build --skip-refresh "$previous_chart"
+helm dependency build --skip-refresh "$current_chart"
+
+"${kubectl[@]}" create namespace "$namespace"
+namespace_created=true
+
+# blue is the model server behind the pool, and answers /hostname with its own
+# name so a reply proves the backend served the request rather than the proxy
+# synthesizing one. The client is not in the pool: it dials the EPP Service from
+# inside the cluster so requests survive the EPP pod replacement an upgrade
+# performs, which a port-forward bound to one EPP pod would not.
+"${kubectl[@]}" run blue --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
+    --labels="app=upgrade-backend,backend=blue" --port=8000 \
+    -- netexec --http-port=8000
+"${kubectl[@]}" run client --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
+    --labels="app=upgrade-client" --port=8000 -- netexec --http-port=8000
+"${kubectl[@]}" wait pod/blue pod/client \
+    --for=condition=Ready --timeout="${timeout}s"
+
+# install_release renders one shared values block against the given chart and
+# image. Neither chart version carries a values.schema.json, so a key absent
+# from a version is ignored by that version.
+#
+# The third argument adds requestHandler.httpAllowedPaths, which only the
+# checkout understands. The previous release strict-decodes
+# EndpointPickerConfig and exits on an unknown field, so the EPP config has to
+# travel with the release it belongs to rather than be shared across both.
+install_release() {
+    local chart=$1 image=$2 allow_probe_path=${3:-false} repository=${2#*/} request_handler=
+    if [[ "$allow_probe_path" == true ]]; then
+        request_handler="
+      requestHandler:
+        httpAllowedPaths:
+          - $probe_path"
+    fi
+    helm upgrade --install "$release" "$chart" --kube-context "$K8S_CONTEXT" \
+        --namespace "$namespace" --wait --timeout "${timeout}s" -f - <<VALUES
+router:
+  inferencePool:
+    create: false
+  modelServers:
+    matchLabels:
+      app: upgrade-backend
+  # haMode all-active leaves the EPP Deployment on the chart's RollingUpdate
+  # strategy with maxUnavailable 0 and maxSurge 1, so a replacement pod is Ready
+  # before any running pod leaves the Service. That is what the dropped count
+  # measures: overriding deploymentStrategy to Recreate takes every replica down
+  # at once and the same run drops roughly half its requests.
+  epp:
+    replicas: 2
+    haMode: all-active
+    image:
+      registry: ${image%%/*}
+      repository: "${repository%:*}"
+      tag: "${repository##*:}"
+      pullPolicy: IfNotPresent
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {memory: 1Gi}
+    pluginsConfig:
+      apiVersion: llm-d.ai/v1
+      kind: EndpointPickerConfig${request_handler}
+      plugins:
+        - type: passthrough-parser
+        - type: single-profile-handler
+        - type: max-score-picker
+      schedulingProfiles:
+        - name: default
+          plugins:
+            - pluginRef: max-score-picker
+  proxy:
+    failOpen: false
+    resources:
+      requests: {cpu: 100m, memory: 128Mi}
+      limits: {memory: 512Mi}
+  monitoring:
+    prometheus:
+      enabled: false
+      auth:
+        enabled: false
+VALUES
+    "${kubectl[@]}" rollout status "deployment/$release-epp" --timeout="${timeout}s"
+}
+
+pods() {
+    "${kubectl[@]}" get pods -l "$selector" -o go-template='
+{{- range .items -}}
+    {{- if not .metadata.deletionTimestamp -}}
+        {{- $pod := .metadata -}}
+        {{- range .status.containerStatuses -}}
+            {{- if eq .name "epp" -}}
+                {{- printf "%s %s %v\n" $pod.name $pod.uid .restartCount -}}
+            {{- end -}}
+        {{- end -}}
+    {{- end -}}
+{{- end -}}' | sort
+}
+
+# start_forward port-forwards to the client pod and sets client_port. The client
+# is never upgraded, so one forward serves the whole run.
+start_forward() {
+    local deadline
+    "${kubectl[@]}" port-forward pod/client :8000 >"$work/forward.log" 2>&1 &
+    forward_pid=$!
+    deadline=$((SECONDS + timeout))
+    while (( SECONDS < deadline )) && kill -0 "$forward_pid" 2>/dev/null; do
+        client_port="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) -> 8000$/\1/p' "$work/forward.log")"
+        [[ -z "$client_port" ]] || return 0
+        sleep 1
+    done
+    echo "Port-forward to the client pod never reported a local port" >&2
+    return 1
+}
+
+# dial asks the client pod to request probe_path from the EPP Service and
+# echoes what came back, so the request is made from inside the cluster.
+dial() {
+    curl -fsS --max-time 10 --get "http://127.0.0.1:$client_port/dial" \
+        --data-urlencode "host=$service" \
+        --data-urlencode "port=8081" \
+        --data-urlencode "request=$probe_path" \
+        --data-urlencode "protocol=http" \
+        --data-urlencode "tries=1" 2>"$work/request.log"
+}
+
+assert_serving() {
+    local expected=$1 response deadline
+    deadline=$((SECONDS + timeout))
+    while (( SECONDS < deadline )); do
+        response="$(dial)" || response=
+        if [[ "$response" == *"\"$expected\""* ]]; then
+            echo "Served by $expected"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "Release returned '$response', wanted a response from $expected" >&2
+    cat "$work/request.log" 2>/dev/null || true
+    return 1
+}
+
+# traffic records one line per request so the caller can count what the upgrade
+# dropped. netexec reports a failed dial in an "errors" field and still exits 0.
+# A served request has to name blue, the only backend in the pool. netexec
+# reports the inner status in its JSON body and still answers 200, so a proxy
+# 404 or 503 reaches this check as a non-empty, error-free response; requiring
+# the backend's own name is what rejects it. Failures keep the body and curl's
+# stderr, so a drop in CI carries its cause.
+traffic() {
+    local response
+    while :; do
+        response="$(dial)" || response=
+        if [[ "$response" == *'"blue"'* && "$response" != *errors* ]]; then
+            echo ok >>"$work/traffic.log"
+        else
+            echo fail >>"$work/traffic.log"
+            printf 'response=%q curl_err=%q\n' "$response" \
+                "$(cat "$work/request.log" 2>/dev/null || true)" \
+                >>"$work/traffic-failures.log"
+        fi
+        sleep "$interval"
+    done
+}
+
+count_traffic() {
+    grep -c "^$1$" "$work/traffic.log" 2>/dev/null || true
+}
+
+# report_traffic prints what the phase served and fails if any request was
+# dropped. A surge replacement keeps a Ready replica in the Service for the
+# whole rollout, so every request has somewhere to land. Dropping one means the
+# update strategy, the drain, or endpoint propagation stopped covering the
+# replacement.
+report_traffic() {
+    local phase=$1 served dropped
+    served="$(count_traffic ok)"
+    dropped="$(count_traffic fail)"
+    echo "$phase traffic: $served served, $dropped dropped"
+    if [[ "$served" -eq 0 ]]; then
+        echo "$phase sent no requests; the traffic generator did not run" >&2
+        return 1
+    fi
+    if [[ "$dropped" -ne 0 ]]; then
+        echo "$phase dropped $dropped of $((served + dropped)) requests" >&2
+        cat "$work/traffic-failures.log" >&2 2>/dev/null || true
+        return 1
+    fi
+}
+
+# assert_replaced fails unless both snapshots hold two EPP pods that never
+# restarted and share no pod UID. Comparing the snapshots as text passes when a
+# rollout replaced one replica of the two, and when a pod restarted in place
+# without being replaced at all.
+assert_replaced() {
+    local phase=$1 before=$2 after=$3 snapshot count restarted shared
+    for snapshot in "$before" "$after"; do
+        count="$(awk 'NF { n++ } END { print n + 0 }' <<<"$snapshot")"
+        if [[ "$count" -ne 2 ]]; then
+            echo "$phase: expected 2 EPP pods, found $count" >&2
+            echo "$snapshot" >&2
+            return 1
+        fi
+        restarted="$(awk 'NF && $3 != 0 { print $1 " restarted " $3 " times" }' <<<"$snapshot")"
+        if [[ -n "$restarted" ]]; then
+            echo "$phase: the EPP container restarted in place: $restarted" >&2
+            return 1
+        fi
+    done
+    shared="$(awk 'NR == FNR { if (NF) uid[$2]; next } NF && $2 in uid { print $1 }' \
+        <(printf '%s\n' "$before") <(printf '%s\n' "$after"))"
+    if [[ -n "$shared" ]]; then
+        echo "$phase: EPP pod survived the rollout: $shared" >&2
+        return 1
+    fi
+}
+
+start_forward
+
+echo "== Installing the previous release $release_tag"
+install_release "$previous_chart" "$previous_image" false
+previous_pods="$(pods)"
+assert_serving blue
+
+echo "== Upgrading to the checkout under traffic"
+: >"$work/traffic.log"
+: >"$work/traffic-failures.log"
+traffic &
+traffic_pid=$!
+install_release "$current_chart" "$EPP_IMAGE" true
+stop_traffic
+upgraded_pods="$(pods)"
+report_traffic Upgrade
+assert_serving blue
+assert_replaced Upgrade "$previous_pods" "$upgraded_pods"
+
+echo "== Rolling back to the previous release under traffic"
+: >"$work/traffic.log"
+: >"$work/traffic-failures.log"
+traffic &
+traffic_pid=$!
+helm rollback "$release" 1 --kube-context "$K8S_CONTEXT" --namespace "$namespace" \
+    --wait --timeout "${timeout}s"
+"${kubectl[@]}" rollout status "deployment/$release-epp" --timeout="${timeout}s"
+stop_traffic
+rolled_back_pods="$(pods)"
+report_traffic Rollback
+assert_serving blue
+assert_replaced Rollback "$upgraded_pods" "$rolled_back_pods"
+
+echo "== $release_tag upgraded to the checkout and rolled back, serving at each point"
