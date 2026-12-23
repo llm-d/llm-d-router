@@ -525,6 +525,12 @@ index is written to as an EPP writes to it, so point it at a Redis that no
 EPP reads. For a recording that ends in a partial record, the command prints
 the counts for the records before it and exits with an error.
 
+The command also names each publisher whose sequence went backwards or skipped
+ahead. A live subscriber clears the pod's blocks when the engine restarts and,
+with a snapshot endpoint, reloads them after a gap. The recording holds neither,
+so the replayed index keeps blocks from before the restart and misses blocks
+that the snapshot restored.
+
 **Constraints:**
 
 - `address` must be a literal IPv4 address (IPv6 is not supported).

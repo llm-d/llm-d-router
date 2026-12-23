@@ -31,8 +31,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -114,10 +116,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	elapsed := time.Since(start)
 
 	// The records before a partial final record were processed, so the
-	// summary is written before the replay error is returned.
-	fmt.Fprintf(out, "processed %d messages in %s\n", adapter.processed.Load(), elapsed)
-	if err := writeCounters(out); err != nil {
+	// report is written before the replay error is returned.
+	var report bytes.Buffer
+	fmt.Fprintf(&report, "processed %d messages in %s\n", adapter.processed.Load(), elapsed)
+	adapter.writeSequenceBreaks(&report)
+	if err := writeCounters(&report); err != nil {
 		return err
+	}
+	if _, err := report.WriteTo(out); err != nil {
+		return fmt.Errorf("write report: %w", err)
 	}
 	if replayErr != nil {
 		return fmt.Errorf("replay %s: %w", recording, replayErr)
@@ -154,15 +161,69 @@ func loadConfig(path string) (*replayConfig, error) {
 	return cfg, nil
 }
 
-// countingAdapter counts the messages the pool decodes.
+// countingAdapter counts the messages the pool decodes and the breaks in each
+// publisher's sequence.
 type countingAdapter struct {
 	kvevents.EngineAdapter
 	processed atomic.Int64
+
+	mu        sync.Mutex
+	sequences map[publisher]*sequenceBreaks
+}
+
+type publisher struct{ topic, sourceEndpoint string }
+
+// sequenceBreaks counts where a live subscriber clears the pod's blocks or
+// loads a snapshot. The recording holds neither.
+type sequenceBreaks struct {
+	last         uint64
+	resets, gaps int
 }
 
 func (a *countingAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, kvevents.EventBatch, error) {
 	a.processed.Add(1)
+	a.trackSequence(msg)
 	return a.EngineAdapter.ParseMessage(msg)
+}
+
+func (a *countingAdapter) trackSequence(msg *kvevents.RawMessage) {
+	key := publisher{topic: msg.Topic, sourceEndpoint: msg.SourceEndpoint}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	breaks, seen := a.sequences[key]
+	if !seen {
+		if a.sequences == nil {
+			a.sequences = make(map[publisher]*sequenceBreaks)
+		}
+		a.sequences[key] = &sequenceBreaks{last: msg.Sequence}
+		return
+	}
+	switch {
+	case msg.Sequence < breaks.last:
+		breaks.resets++
+	case msg.Sequence > breaks.last+1:
+		breaks.gaps++
+	}
+	breaks.last = msg.Sequence
+}
+
+// writeSequenceBreaks prints one line for each publisher whose sequence went
+// backwards or skipped ahead, sorted by topic and source.
+func (a *countingAdapter) writeSequenceBreaks(out io.Writer) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var lines []string
+	for key, breaks := range a.sequences {
+		if breaks.resets == 0 && breaks.gaps == 0 {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("sequence breaks{topic=%q,source=%q} resets=%d gaps=%d\n",
+			key.topic, key.sourceEndpoint, breaks.resets, breaks.gaps))
+	}
+	slices.Sort(lines)
+	for _, line := range lines {
+		fmt.Fprint(out, line)
+	}
 }
 
 // writeCounters prints each nonzero kvevents and KV-block index counter as

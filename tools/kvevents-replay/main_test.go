@@ -19,6 +19,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -146,6 +147,42 @@ func TestRunReportsTruncatedRecording(t *testing.T) {
 	err = run(context.Background(), []string{recording}, &out)
 	require.ErrorContains(t, err, "truncated record")
 	assert.Contains(t, out.String(), "processed 2 messages in ")
+}
+
+// A publisher whose sequence went backwards or skipped ahead is named, since a
+// live subscriber resets the pod or loads a snapshot there and the replay does
+// not. A recording that starts mid-stream has no break.
+func TestRunReportsSequenceBreaks(t *testing.T) {
+	recording := filepath.Join(t.TempDir(), "events.rec")
+	cleared := vllmBatch(t, []any{"AllBlocksCleared"})
+	msgs := make([]*kvevents.RawMessage, 0, 7)
+	for _, seq := range []uint64{5, 6, 9, 0, 1} {
+		msgs = append(msgs, &kvevents.RawMessage{Topic: "kv@pod-a@model-a", SourceEndpoint: "10.0.0.1:8000",
+			Sequence: seq, Payload: cleared})
+	}
+	for _, seq := range []uint64{7, 8} {
+		msgs = append(msgs, &kvevents.RawMessage{Topic: "kv@pod-b@model-a", Sequence: seq, Payload: cleared})
+	}
+	writeRecording(t, recording, msgs...)
+
+	var out bytes.Buffer
+	require.NoError(t, run(context.Background(), []string{recording}, &out))
+	assert.Contains(t, out.String(),
+		`sequence breaks{topic="kv@pod-a@model-a",source="10.0.0.1:8000"} resets=1 gaps=1`+"\n")
+	assert.NotContains(t, out.String(), "pod-b@model-a")
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+// A report that cannot be written fails the run.
+func TestRunReturnsReportWriteError(t *testing.T) {
+	recording := filepath.Join(t.TempDir(), "events.rec")
+	writeRecording(t, recording)
+
+	err := run(context.Background(), []string{recording}, failingWriter{})
+	require.ErrorContains(t, err, "disk full")
 }
 
 // A misspelled key fails the run instead of leaving its section at the
