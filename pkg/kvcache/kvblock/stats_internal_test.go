@@ -34,6 +34,7 @@ func newStatsTestIndex(t *testing.T, size, podCacheSize int) *InMemoryIndex {
 	t.Helper()
 	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: size, PodCacheSize: podCacheSize})
 	require.NoError(t, err)
+	t.Cleanup(idx.StopReportingResidency)
 	return idx
 }
 
@@ -55,6 +56,7 @@ func clearDurationCount(t *testing.T) uint64 {
 // eviction, truncation, and clear metrics across Add, Evict, Clear, per-key
 // truncation, and main-store capacity eviction.
 func TestInMemoryStatsLifecycle(t *testing.T) {
+	isolateResidencyGauges(t)
 	ctx := t.Context()
 	podA := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
 	podB := PodEntry{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu"}

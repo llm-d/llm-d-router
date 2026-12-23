@@ -54,7 +54,8 @@ func DefaultIndexConfig() *IndexConfig {
 	}
 }
 
-// NewIndex creates a new Index instance.
+// NewIndex creates a new Index instance. An in-memory backend's residency metrics
+// are withdrawn when ctx is canceled.
 func NewIndex(ctx context.Context, cfg *IndexConfig) (Index, error) {
 	if cfg == nil {
 		cfg = DefaultIndexConfig()
@@ -76,10 +77,13 @@ func NewIndex(ctx context.Context, cfg *IndexConfig) (Index, error) {
 			return nil, fmt.Errorf("failed to create Redis index: %w", err)
 		}
 	case cfg.InMemoryConfig != nil:
-		idx, err = NewInMemoryIndex(cfg.InMemoryConfig)
+		var memoryIndex *InMemoryIndex
+		memoryIndex, err = NewInMemoryIndex(cfg.InMemoryConfig)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create in-memory index: %w", err)
 		}
+		memoryIndex.residency.bind(ctx)
+		idx = memoryIndex
 	default:
 		return nil, fmt.Errorf("no valid index configuration provided")
 	}
