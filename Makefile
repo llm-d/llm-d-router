@@ -419,6 +419,10 @@ helm-push-gateway: ## Package and push the llm-d-router-gateway Helm chart.
 helm-push-standalone: ## Package and push the llm-d-router-standalone Helm chart.
 	$(MAKE) helm-push CHART=llm-d-router-standalone
 
+.PHONY: helm-push-linked
+helm-push-linked: ## Package and push the llm-d-router-linked Helm chart.
+	$(MAKE) helm-push CHART=llm-d-router-linked
+
 
 ##@ Release
 

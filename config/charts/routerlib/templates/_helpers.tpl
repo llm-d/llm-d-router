@@ -31,11 +31,25 @@ false
 {{- end -}}
 
 {{/*
+Whether the current chart is llm-d-router-linked, declared as for llm-d-router.isStandaloneChart.
+*/}}
+{{- define "llm-d-router.isLinkedChart" -}}
+{{- eq (.Values.router.chartKind | default "") "linked" -}}
+{{- end -}}
+
+{{/*
+Suffix of the router resource names: the linked chart deploys cmd/router, the other charts an EPP.
+*/}}
+{{- define "llm-d-router.nameSuffix" -}}
+{{- ternary "router" "epp" (eq (include "llm-d-router.isLinkedChart" .) "true") -}}
+{{- end -}}
+
+{{/*
 Router deployment name
 */}}
 {{- define "llm-d-router.name" -}}
 {{- $base := include "llm-d-router.baseName" . | trunc 40 -}}
-{{ $base }}-epp
+{{ $base }}-{{ include "llm-d-router.nameSuffix" . }}
 {{- end -}}
 
 {{/*
@@ -45,11 +59,11 @@ Cluster RBAC unique name
 {{- $release := include "llm-d-router.baseName" . }}
 {{- $ns := .Release.Namespace | default "default" | lower | trim }}
 {{- if and (le (len $release) 40) (le (len $ns) 40) }}
-{{- printf "%s-%s-epp" $release $ns | quote }}
+{{- printf "%s-%s-%s" $release $ns (include "llm-d-router.nameSuffix" .) | quote }}
 {{- else }}
 {{- /* Truncating alone would let two namespaces share one cluster-scoped name. */ -}}
 {{- $hash := printf "%s/%s" $release $ns | sha256sum | trunc 8 }}
-{{- printf "%s-%s-%s-epp" ($release | trunc 40) ($ns | trunc 40) $hash | quote }}
+{{- printf "%s-%s-%s-%s" ($release | trunc 40) ($ns | trunc 40) $hash (include "llm-d-router.nameSuffix" .) | quote }}
 {{- end }}
 {{- end -}}
 
@@ -57,7 +71,9 @@ Cluster RBAC unique name
 Selector labels
 */}}
 {{- define "llm-d-router.selectorLabels" -}}
-{{- if eq .Values.router.inferencePool.create false -}}
+{{- if eq (include "llm-d-router.isLinkedChart" .) "true" -}}
+llm-d-router-linked: {{ include "llm-d-router.name" . }}
+{{- else if eq .Values.router.inferencePool.create false -}}
 {{- /* LOGIC FOR STANDALONE EPP MODE */ -}}
 llm-d-router-standalone: {{ include "llm-d-router.name" . }}
 {{- else -}}
@@ -479,12 +495,16 @@ lifecycle:
 {{- end -}}
 
 {{/*
-A map of labels as a label selector string, k1=v1,k2=v2, in the order of the keys.
+A map of labels as a label selector string, k1=v1,k2=v2, sorted by key.
 */}}
 {{- define "llm-d-router.labelSelector" -}}
 {{- $parts := list -}}
 {{- range $key, $value := . -}}
-  {{- $parts = append $parts (printf "%s=%s" $key $value) -}}
+  {{- /* A number of a values file is a float64, and %v prints a large one with an exponent. */ -}}
+  {{- if kindIs "float64" $value -}}
+    {{- $value = toJson $value -}}
+  {{- end -}}
+  {{- $parts = append $parts (printf "%s=%v" $key $value) -}}
 {{- end -}}
 {{- join "," $parts -}}
 {{- end -}}
@@ -1205,17 +1225,21 @@ role). Empty without a coordinator.
 {{- end -}}
 
 {{/*
-The values path that turns the role profiles of the EPP on. Empty when the profiles are off.
+The values path that turns the role profiles of the EPP on, for failure messages. A per-role EPP
+(coordinator.eppRole) reports the path of its release. Empty when the profiles are off.
 */}}
 {{- define "llm-d-router.coordinator.rolesOwner" -}}
 {{- if or (.Values.router.coordinator | default dict).eppRole (eq (include "llm-d-router.coordinator.enabled" .) "true") -}}
 .Values.router.coordinator.enabled
+{{- else if and (eq (include "llm-d-router.isLinkedChart" .) "true") (eq (toString (.Values.router.linked | default dict).mode) "disaggregated") -}}
+.Values.router.linked.mode=disaggregated
 {{- end -}}
 {{- end -}}
 
 {{/*
 The roles that the EPP of this context schedules, as a list of {name, plugins, profile}: every enabled
-role, or in the context of a per-role EPP (coordinator.eppRole) its one role. Empty without a coordinator.
+role, or in the context of a per-role EPP (coordinator.eppRole) its one role. Empty unless the EPP is
+behind a coordinator or the llm-d-router-linked chart is in the disaggregated mode.
 */}}
 {{- define "llm-d-router.coordinator.eppRoles" -}}
 {{- $coord := .Values.router.coordinator | default dict -}}
@@ -1379,7 +1403,7 @@ defaulting to the render Service when it is enabled.
 Checks of the values of router.coordinator.roles: the role names and the kind of each role value.
 */}}
 {{- define "llm-d-router.validations.roleValues" -}}
-{{- range $name, $role := (.Values.router.coordinator.roles | default dict) -}}
+{{- range $name, $role := ((.Values.router.coordinator | default dict).roles | default dict) -}}
   {{- if not (has $name (list "encode" "prefill" "decode")) -}}
     {{- fail (printf ".Values.router.coordinator.roles.%s is not a role: the roles are encode, prefill and decode" $name) -}}
   {{- end -}}
@@ -1396,10 +1420,12 @@ Checks of the values of router.coordinator.roles: the role names and the kind of
 {{- end -}}
 
 {{/*
-Checks of the roles that the pipeline steps need. They apply when an EPP has a built-in config, or
-when required is true. Parameters: root, epps (a list of maps with the key context, one for each EPP
-that takes the pipeline calls), required, steps (the pipeline steps) and stepsPath (the values path
-of the steps).
+Checks of the roles that the EPPs behind the pipeline need: decode, the role of each encode or prefill
+step and the role that the render Service selects must be enabled. They apply when an EPP uses the
+built-in default-plugins.yaml, or when required (each role has its own EPP) is true. An EPP on the
+built-in payload-agnostic.yaml fails.
+Parameters: root, epps (a list of maps with the key context, one for each EPP that takes the pipeline
+calls), required, steps (the pipeline steps) and stepsPath (the values path of the steps).
 */}}
 {{- define "llm-d-router.validations.requiredRoles" -}}
 {{- $root := .root -}}
