@@ -135,10 +135,10 @@ type TLSOptions struct {
 	SkipVerify bool
 	// CACertPath is a PEM CA bundle used to verify the target instead of the
 	// system pool. Setting it enables verification even when SkipVerify is set.
-	// Must be an absolute path.
+	// NewHTTPDataSource requires an absolute path.
 	CACertPath string
 	// ClientCertPath and ClientKeyPath present a client certificate for mTLS.
-	// Both must be set together. Paths must be absolute.
+	// Both must be set together. NewHTTPDataSource requires absolute paths.
 	ClientCertPath string
 	ClientKeyPath  string
 }
@@ -377,23 +377,17 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 	if scheme == "https" || cfg.proxyURL != nil {
 		// baseTransport is shared by every source; a source that changes it gets a copy.
 		transport := baseTransport.Clone()
-		if scheme == "https" {
-			tlsCfg, cw, err := tlsClientConfig(tlsOpts)
-			if err != nil {
-				return nil, err
-			}
-			transport.TLSClientConfig = tlsCfg
-			watcher = cw
-		}
 		if cfg.proxyURL != nil {
 			transport.Proxy = http.ProxyURL(cfg.proxyURL)
 		}
 		cl.Transport = transport
-		if watcher != nil {
-			rt := &rotatingTransport{}
-			rt.current.Store(transport)
-			watcher.RegisterCallback(func(tls.Certificate) { rt.rotate() })
+		if scheme == "https" {
+			rt, cw, err := TLSTransport(transport, tlsOpts)
+			if err != nil {
+				return nil, err
+			}
 			cl.Transport = rt
+			watcher = cw
 		}
 	}
 	return &HTTPDataSource[T]{
@@ -469,6 +463,26 @@ func parsePath(path string) (*url.URL, error) {
 	return target, nil
 }
 
+// TLSTransport sets the TLS client config of t from opts. With a client
+// certificate it returns, in place of t, a transport that sends requests
+// through a clone of t and re-clones it when the certificate rotates, so t must
+// be fully configured before the call. It also returns the watcher that serves
+// the certificate; rotations on disk are read only while its Start runs.
+func TLSTransport(t *http.Transport, opts TLSOptions) (http.RoundTripper, *certwatcher.CertWatcher, error) {
+	tlsCfg, cw, err := tlsClientConfig(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	t.TLSClientConfig = tlsCfg
+	if cw == nil {
+		return t, nil, nil
+	}
+	rt := &rotatingTransport{}
+	rt.current.Store(t)
+	cw.RegisterCallback(func(tls.Certificate) { rt.rotate() })
+	return rt, cw, nil
+}
+
 // rotatingTransport delegates to a transport that is replaced whenever the client
 // certificate rotates, so keep-alive connections handshaken with the previous
 // certificate are not reused. Connections in flight at rotation finish on the old
@@ -513,10 +527,8 @@ var (
 )
 
 // caCertPool loads a PEM CA bundle for TLS verification.
-// Callers must validate that path is an absolute filesystem path (NewHTTPDataSource
-// enforces this on TLSOptions.CACertPath).
 func caCertPool(path string) (*x509.CertPool, error) {
-	pem, err := os.ReadFile(path) //#nosec -- path is operator-configured and validated as absolute in NewHTTPDataSource
+	pem, err := os.ReadFile(path) //#nosec -- path is operator-configured
 	if err != nil {
 		return nil, fmt.Errorf("%w %s: %w", ErrReadCACert, path, err)
 	}
@@ -532,7 +544,7 @@ func caCertPool(path string) (*x509.CertPool, error) {
 // client certificate is served from the returned watcher so rotations on disk are
 // picked up once it is started; the CA pool is loaded once.
 func tlsClientConfig(opts TLSOptions) (*tls.Config, *certwatcher.CertWatcher, error) {
-	cfg := &tls.Config{InsecureSkipVerify: opts.SkipVerify && opts.CACertPath == ""} //#nosec -- see TLSOptions doc; operator-supplied flag with documented threat model
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: opts.SkipVerify && opts.CACertPath == ""} //#nosec -- see TLSOptions doc; operator-supplied flag with documented threat model
 	if opts.CACertPath != "" {
 		pool, err := caCertPool(opts.CACertPath)
 		if err != nil {

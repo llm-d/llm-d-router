@@ -21,10 +21,12 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"runtime/pprof"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -106,6 +109,8 @@ func (p *staticPeers) Peers() []fwkdl.PeerMetadata {
 	defer p.mu.Unlock()
 	return append([]fwkdl.PeerMetadata(nil), p.peers...)
 }
+
+func (p *staticPeers) SelfID() types.NamespacedName { return types.NamespacedName{} }
 
 func (p *staticPeers) set(peers ...fwkdl.PeerMetadata) {
 	p.mu.Lock()
@@ -1040,6 +1045,29 @@ func (f *sentFrames) SendMsg(m any) error {
 	return nil
 }
 
+// releasingStream records whether the first message is still in memory when the
+// third one is sent.
+type releasingStream struct {
+	grpc.ClientStream
+	sent     int
+	first    weak.Pointer[byte]
+	retained bool
+	failErr  error
+}
+
+func (r *releasingStream) SendMsg(m any) error {
+	msg := m.([]byte)
+	switch r.sent {
+	case 0:
+		r.first = weak.Make(&msg[0])
+	case 2:
+		runtime.GC()
+		r.retained = r.first.Value() != nil
+	}
+	r.sent++
+	return r.failErr
+}
+
 func decodeEnvelope(t *testing.T, msg []byte) envelope {
 	t.Helper()
 	var env envelope
@@ -1080,6 +1108,87 @@ func TestSyncLinkReplacesQueuedValuesOnItsLinkOnly(t *testing.T) {
 	a.publish(t)
 	require.Len(t, reopenedQueue.ch, 1, "a value set after the sync is queued behind it")
 	assert.Equal(t, encodedLoad(t, 6), decodeEnvelope(t, (<-reopenedQueue.ch).data).Values[testEndpointID])
+}
+
+func TestSyncLinkReleasesEachMessageOnceSent(t *testing.T) {
+	links := map[string]*peerLink{"v1": {}, "v2": newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
+	links["v1"].setProtocol(linkProtocolV1)
+	for name, link := range links {
+		t.Run(name, func(t *testing.T) {
+			a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+			values := make(map[string][]byte)
+			for i := range 4 {
+				// Two values exceed either protocol's limit, so each message holds one.
+				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
+			}
+			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+
+			stream := &releasingStream{}
+			require.NoError(t, a.syncer.syncLink(stream, link))
+			require.Equal(t, 4, stream.sent)
+			assert.False(t, stream.retained, "a sent message is held while later ones are encoded")
+		})
+	}
+}
+
+func TestSyncLinkStopsEncodingOnSendError(t *testing.T) {
+	boom := errors.New("stream closed")
+	links := map[string]*peerLink{"v1": {}, "v2": newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
+	links["v1"].setProtocol(linkProtocolV1)
+	for name, link := range links {
+		t.Run(name, func(t *testing.T) {
+			a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+			values := make(map[string][]byte)
+			for i := range 8 {
+				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
+			}
+			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			stream := &releasingStream{failErr: boom}
+			err := a.syncer.syncLink(stream, link)
+			runtime.ReadMemStats(&after)
+			require.ErrorIs(t, err, boom)
+			require.Equal(t, 1, stream.sent)
+
+			var fullBefore, fullAfter runtime.MemStats
+			runtime.ReadMemStats(&fullBefore)
+			require.NoError(t, a.syncer.syncLink(&releasingStream{}, link))
+			runtime.ReadMemStats(&fullAfter)
+			assert.Less(t, after.TotalAlloc-before.TotalAlloc, (fullAfter.TotalAlloc-fullBefore.TotalAlloc)/2)
+		})
+	}
+}
+
+func TestSyncLinkReturnsV2SingleFrameSendError(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.publish(t)
+	link := newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)
+
+	require.ErrorIs(t, a.syncer.syncLink(&brokenStream{}, link), io.EOF)
+}
+
+func TestEncodeValuesDoesNotEncodeValuesThatCannotFit(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	failures := make(map[string]error)
+	allocated := func(values map[string][]byte) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		require.NoError(t, a.syncer.encodeValues(testStateKey, values, failures, func([]byte) error { return nil }))
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	values := make(map[string][]byte)
+	var apart uint64
+	for i := range 8 {
+		endpointID := fmt.Sprintf("x/%d", i)
+		values[endpointID] = make([]byte, maxMessageBytes*3/5)
+		apart += allocated(map[string][]byte{endpointID: values[endpointID]})
+	}
+	together := allocated(values)
+	require.Empty(t, failures)
+	assert.Less(t, together, apart*3/2, "each value is encoded once")
 }
 
 func TestSyncLinkSkipsValuesAsOldAsTheirTTL(t *testing.T) {

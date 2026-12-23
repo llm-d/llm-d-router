@@ -517,8 +517,9 @@ func (s *P2PSyncer) encodeSnapshotsV2(
 ) (v2Frames, v1Msgs [][]byte, recordFailures map[string]error) {
 	v2Failures := make(map[string]error)
 	if hasV2 {
-		packAndEnqueueSnapshotsV2(key, values, v2Limit, v2Failures, func(frame []byte) {
+		_ = packAndEnqueueSnapshotsV2(key, values, v2Limit, v2Failures, func(frame []byte) error {
 			v2Frames = append(v2Frames, frame)
+			return nil
 		})
 	} else {
 		validateV2Sizes(key, values, v2Limit, v2Failures)
@@ -532,7 +533,10 @@ func (s *P2PSyncer) encodeSnapshotsV2(
 		v1Failures := make(map[string]error)
 		v1Values := filterV1Values(values, v2Failures, v1Failures)
 		if len(v1Values) > 0 {
-			v1Msgs = s.appendEncodedValues(nil, key, v1Values, v1Failures)
+			_ = s.encodeValues(key, v1Values, v1Failures, func(msg []byte) error {
+				v1Msgs = append(v1Msgs, msg)
+				return nil
+			})
 		}
 		for endpointID, err := range v1Failures {
 			if _, exists := failures[endpointID]; !exists {
@@ -611,16 +615,16 @@ func validateV2Sizes(key fwkdl.StateKey, values map[string][]byte, limit int, fa
 	}
 }
 
-func packAndEnqueueSnapshotsV2(key fwkdl.StateKey, values map[string][]byte, limit int, failures map[string]error, enqueue func([]byte)) {
+func packAndEnqueueSnapshotsV2(key fwkdl.StateKey, values map[string][]byte, limit int, failures map[string]error, enqueue func([]byte) error) error {
 	stateKey := string(key)
 	baseSize := v2SnapshotBaseSize(stateKey)
 	snapshotSize := baseSize
 	entries := make([]v2pb.EndpointValue, len(values))
 	batch := make([]*v2pb.EndpointValue, 0, len(values))
 
-	flush := func() {
+	flush := func() error {
 		if len(batch) == 0 {
-			return
+			return nil
 		}
 		req := &v2pb.SyncRequest{
 			Body: &v2pb.SyncRequest_Snapshot{
@@ -636,11 +640,12 @@ func packAndEnqueueSnapshotsV2(key fwkdl.StateKey, values map[string][]byte, lim
 			for _, ev := range batch {
 				failures[ev.EndpointId] = err
 			}
-		} else {
-			enqueue(frame)
+		} else if err := enqueue(frame); err != nil {
+			return err
 		}
 		batch = batch[:0]
 		snapshotSize = baseSize
+		return nil
 	}
 
 	i := 0
@@ -655,12 +660,14 @@ func packAndEnqueueSnapshotsV2(key fwkdl.StateKey, values map[string][]byte, lim
 			continue
 		}
 		if len(batch) > 0 && v2SnapshotFrameSize(snapshotSize+entrySize) > limit {
-			flush()
+			if err := flush(); err != nil {
+				return err
+			}
 		}
 		batch = append(batch, ev)
 		snapshotSize += entrySize
 	}
-	flush()
+	return flush()
 }
 
 func (s *P2PSyncer) marshalAndEnqueueV2(req *v2pb.SyncRequest) error {
