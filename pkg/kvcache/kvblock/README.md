@@ -41,10 +41,10 @@ Two decorators wrap any backend: `NewTracedIndex` adds OpenTelemetry spans
 ## Grouped (HMA) Entries
 
 `GroupCatalog` stores per-pod KV-cache group metadata (`Kind`, `BlockSize`,
-`SlidingWindowSize`) keyed by `(podID, GroupID)` for vLLM KV-cache groups in
-heterogeneous-memory-aware (HMA) models. `Index` stores per-group `PodEntry`
-values (`HasGroup`, `GroupIdx`), so evicting one group removes only that
-group's `PodEntry`. Cross-scope deduplication reference counting runs in
+`SlidingWindowSize`) keyed by `(podID, GroupID)` for vLLM Hybrid Memory Allocator
+(HMA) KV-cache groups. `Index` stores per-group `PodEntry` values (`HasGroup`,
+`GroupIdx`), so evicting one group removes only that group's `PodEntry`.
+Per-scope deduplication reference counting runs in
 [`kvevents`](../../kvevents/README.md).
 
 ## Key Types
@@ -55,7 +55,7 @@ group's `PodEntry`. Cross-scope deduplication reference counting runs in
 | `KeyWalker` / `EntryRef` | Optional ordered walk over requested keys; entries with pod and tier ordinals. |
 | `TokenProcessor` | Tokens -> block keys; exposes `BlockSize`. |
 | `BlockHash` | A single block key. |
-| `PodEntry` | A pod holding a block, with its device tier. |
+| `PodEntry` | A pod holding a block, with its device tier, speculative flag, and optional HMA group (`HasGroup`, `GroupIdx`). |
 | `BlockExtraFeatures` / `ComputeBlockExtraFeatures` | Per-block multimodal metadata and cache salt folded into the hash. |
 | `PlaceholderRange` | Placeholder-token range for a multimodal item. |
 
