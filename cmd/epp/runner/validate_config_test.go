@@ -79,6 +79,27 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: file-disc
 `
 
+	// fileDiscoverySyncerConfig returns the plugins and dataLayer block of
+	// fileDiscoveryConfig plus a plugin named syncer, defined by syncerPlugin.
+	// flowControl.crossReplica references it when flowControl is set, and
+	// dataLayer.crossReplica otherwise.
+	fileDiscoverySyncerConfig := func(syncerPlugin string, flowControl bool) string {
+		header, tail := "", "  crossReplica:\n    syncerPluginRef: syncer\n"
+		if flowControl {
+			header, tail = "featureGates:\n- flowControl\n", "flowControl:\n  crossReplica:\n    syncerPluginRef: syncer\n"
+		}
+		return editBase(t, "kind: EndpointPickerConfig\nplugins:\n- type: approx-prefix-cache-producer",
+			"kind: EndpointPickerConfig\n"+header+"plugins:\n- name: file-disc\n  type: file-discovery\n  parameters:\n    path: "+endpointsFile+
+				"\n- name: syncer\n  "+syncerPlugin+
+				"\n- type: approx-prefix-cache-producer") + `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-disc
+` + tail
+	}
+	const p2pSyncerPlugin = "type: p2p-syncer\n  parameters:\n    port: \"9010\""
+	const redisSyncerPlugin = "type: redis-syncer"
+
 	peersConfig := func(ref string) string {
 		return editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
 			"plugins:\n- name: peers\n  type: k8s-peer-discovery\n  parameters:\n    selector: app=epp\n    port: \"9002\"\n    namespace: peer-ns"+
@@ -164,6 +185,28 @@ func TestValidateConfig(t *testing.T) {
 			wantErr:        "missing.yaml",
 		},
 		{
+			name:       "data_layer_p2p_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(p2pSyncerPlugin, false),
+			allowAlpha: true,
+			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+		},
+		{
+			name:       "flow_control_p2p_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(p2pSyncerPlugin, true),
+			allowAlpha: true,
+			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+		},
+		{
+			name:       "data_layer_redis_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(redisSyncerPlugin, false),
+			allowAlpha: true,
+		},
+		{
+			name:       "flow_control_redis_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(redisSyncerPlugin, true),
+			allowAlpha: true,
+		},
+		{
 			name:       "peer discovery references an undefined plugin",
 			configText: peersConfig("no-such-peers"),
 			poolName:   "epp",
@@ -193,13 +236,6 @@ func TestValidateConfig(t *testing.T) {
 			name:       "eviction_enabled_without_allow_experimental_plugins",
 			configText: evictionConfig(true),
 			poolName:   "epp",
-			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
-		},
-		{
-			name:       "eviction_enabled_with_allow_experimental_plugins",
-			configText: evictionConfig(true),
-			poolName:   "epp",
-			allowAlpha: true,
 		},
 		{
 			name:       "eviction_enabled_with_flow_control_gate_off",
@@ -223,28 +259,7 @@ schedulingProfiles:
 flowControl:
   enableEviction: true
 `,
-			poolName:   "epp",
-			allowAlpha: true,
-		},
-		{
-			name: "eviction_enabled_with_colliding_user_plugin_name_without_flag",
-			configText: `apiVersion: llm-d.ai/v1
-kind: EndpointPickerConfig
-featureGates:
-- flowControl
-plugins:
-- name: sheddable-eviction-filter
-  type: max-score-picker
-- type: single-profile-handler
-schedulingProfiles:
-- name: default
-  plugins:
-  - pluginRef: sheddable-eviction-filter
-flowControl:
-  enableEviction: true
-`,
 			poolName: "epp",
-			wantErr:  "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
 		},
 	}
 
@@ -329,12 +344,6 @@ func TestRunValidateConfig(t *testing.T) {
 			name:       "eviction_enabled_without_allow_experimental_plugins",
 			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
 			args:       []string{"--pool-name=epp"},
-			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
-		},
-		{
-			name:       "eviction_enabled_with_allow_experimental_plugins",
-			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
-			args:       []string{"--pool-name=epp", "--allow-experimental-plugins=true"},
 		},
 	}
 

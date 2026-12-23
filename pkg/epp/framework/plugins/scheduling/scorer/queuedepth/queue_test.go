@@ -28,9 +28,24 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
+// scraped returns m as a scrape that reported the scorer's metric.
 func scraped(m fwkdl.Metrics) *fwkdl.Metrics {
 	m.UpdateTime = time.Now()
+	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", m.UpdateTime, 0)
+	samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, float64(m.WaitingQueueSize))
+	m.ScalarSamples = samples.Result()
 	return &m
+}
+
+// scrapedWithoutMetric returns prev after a later scrape that reported another
+// metric but not the scorer's.
+func scrapedWithoutMetric(prev *fwkdl.Metrics) *fwkdl.Metrics {
+	m := prev.Clone()
+	m.UpdateTime = prev.UpdateTime.Add(time.Second)
+	samples := fwkdl.NewScalarSampleUpdate(m.ScalarSamples, "vllm", m.UpdateTime, 0)
+	samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, 7)
+	m.ScalarSamples = samples.Result()
+	return m
 }
 
 func TestQueueScorer(t *testing.T) {
@@ -167,4 +182,35 @@ func TestQueueScorerExceedsStackLimit(t *testing.T) {
 		want := float64(maxQ-i) / float64(maxQ-minQ)
 		assert.InDelta(t, want, got, 1e-9, "endpoint %d score", i)
 	}
+}
+
+func TestQueueScorerNeedsReportedMetric(t *testing.T) {
+	light := scraped(fwkdl.Metrics{WaitingQueueSize: 1})
+	heavy := scraped(fwkdl.Metrics{WaitingQueueSize: 9})
+	// A scrape that reported only another metric: the field keeps its zero value.
+	partial := &fwkdl.Metrics{UpdateTime: time.Now()}
+	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", partial.UpdateTime, 0)
+	samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, 7)
+	partial.ScalarSamples = samples.Result()
+	// A scrape with a fresh UpdateTime and no scalar samples at all, such as one
+	// that carried only vllm:cache_config_info.
+	configOnly := &fwkdl.Metrics{UpdateTime: time.Now()}
+	// The metric was reported once, then a later scrape left it out.
+	stale := scrapedWithoutMetric(scraped(fwkdl.Metrics{WaitingQueueSize: 9}))
+
+	endpoints := []fwksched.Endpoint{
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, light, nil),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, heavy, nil),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, partial, nil),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, stale, nil),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, configOnly, nil),
+	}
+	scores := NewQueueScorer().Score(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+
+	assert.Len(t, scores, 2, "partial, stale and config-only scrapes are unscored")
+	assert.NotContains(t, scores, endpoints[2])
+	assert.NotContains(t, scores, endpoints[3])
+	assert.NotContains(t, scores, endpoints[4])
+	assert.InDelta(t, 1.0, scores[endpoints[0]], 1e-9, "unscored endpoints stay out of the normalization range")
+	assert.InDelta(t, 0.0, scores[endpoints[1]], 1e-9)
 }

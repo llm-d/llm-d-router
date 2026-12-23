@@ -1333,3 +1333,28 @@ func TestSchedulerProfileRun_ScorerForeignScopedEndpointWithCollidingIndex(t *te
 	assert.InDelta(t, 0.9*2+0.5, gotScores[ep2], 1e-9)
 	assert.InDelta(t, 0.7*2, gotScores[extra], 1e-9)
 }
+
+func TestProfileFilterResults(t *testing.T) {
+	a, b, c := fwkdl.ID{Name: "a"}, fwkdl.ID{Name: "b"}, fwkdl.ID{Name: "c"}
+	candidates := make([]fwksched.Endpoint, 0, 3)
+	for _, id := range []fwkdl.ID{a, b, c} {
+		candidates = append(candidates, fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: id}, nil, nil))
+	}
+	profile := NewSchedulerProfile().WithFilters(
+		&testPlugin{typedName: fwkplugin.TypedName{Name: "role"}, FilterRes: []fwkdl.ID{b, c}},
+		&testPlugin{typedName: fwkplugin.TypedName{Name: "keep"}, FilterRes: []fwkdl.ID{b, c}},
+		&testPlugin{typedName: fwkplugin.TypedName{Name: "guard"}, FilterRes: []fwkdl.ID{c}},
+	).WithPicker(&testPlugin{PickRes: c})
+	request := &fwksched.InferenceRequest{}
+	_, err := profile.WithName("prefill").Run(t.Context(), request, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, ok := fwksched.ReadRequestAttribute[[]fwksched.FilterResult](request, fwksched.FilterResultsKey("prefill"))
+	assert.True(t, ok)
+	assert.Equal(t, []fwksched.FilterResult{
+		{Name: "role", Removed: []fwkdl.ID{a}},
+		{Name: "keep"},
+		{Name: "guard", Removed: []fwkdl.ID{b}},
+	}, results)
+}
