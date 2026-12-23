@@ -150,7 +150,8 @@ func TestDirector_ScopesPluginsToTheirDeclarations(t *testing.T) {
 				return c.WithScreeners(p)
 			},
 			run: func(ctx context.Context, d *Director, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) {
-				d.runScreeners(ctx, request, endpoints)
+				_, err := d.runScreeners(ctx, request, endpoints)
+				require.NoError(t, err)
 			},
 			wantCalls:     1,
 			withEndpoints: true,
@@ -295,7 +296,8 @@ func TestRunScreeners_ReturnsUnderlyingEndpoints(t *testing.T) {
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{plugin})
 	director := &Director{requestControlPlugins: *NewConfig().WithScreeners(plugin)}
 
-	result := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	result, err := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	require.NoError(t, err)
 
 	require.Len(t, result, len(endpoints))
 	for i := range endpoints {
