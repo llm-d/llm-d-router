@@ -45,6 +45,10 @@ type RequestContext struct {
 	// AnswerReason says why the EPP answers. It is the reason label of the
 	// deferred outcome on llm_d_epp_request_outcome_total.
 	AnswerReason string
+	// AnswerHeaders carries plugin-stamped headers for a HasAnswer immediate
+	// response (for example the rollout revision selected for a conditional-decode
+	// probe). Nil when no plugin stamped headers.
+	AnswerHeaders map[string]string
 
 	TargetPod      *fwkdl.EndpointMetadata
 	TargetEndpoint string
@@ -82,12 +86,16 @@ type RequestContext struct {
 	// on this request. The director then keeps router-owned body fields and
 	// protected routing headers without HMAC verification, unless
 	// x-llm-d-unsanitized-body is true.
-	TrustedCaller     bool
-	batchPrefill      fwkrh.BatchPrefillProgress
-	Request           *Request
-	Response          *Response
-	Parser            fwkrh.Parser
-	SchedulingRequest *fwksched.InferenceRequest
+	TrustedCaller bool
+	// SkipResponseProcessing reports that the caller will not process response
+	// frames for this request. The director skips RequestEvictor tracking so a
+	// skipped request never enters the eviction victim queue.
+	SkipResponseProcessing bool
+	batchPrefill           fwkrh.BatchPrefillProgress
+	Request                *Request
+	Response               *Response
+	Parser                 fwkrh.Parser
+	SchedulingRequest      *fwksched.InferenceRequest
 
 	// TerminationCause is set only when the stream ends without completing; the end-of-stream
 	// response record defaults an unset cause to a natural completion.
@@ -113,9 +121,10 @@ type RequestContext struct {
 	// a gRPC stream by its final status.
 	ResponseGRPCStatus string
 	// ResponseStreamErrorStatus is the HTTP status named by the error event
-	// that a 2xx event-stream response carried, or 0. The director writes it
-	// as the status on the end-of-stream response headers, so response
-	// plugins classify the request as they would a response with that status.
+	// that a 2xx event-stream response carried, or by the error item of an
+	// SGLang gRPC stream, or 0. The director writes it as the status on the
+	// end-of-stream response headers, so response plugins classify the
+	// request as they would a response with that status.
 	ResponseStreamErrorStatus int
 	// ObserveBatchPrefill updates the parser's per-request batch prefill progress.
 	// The handler sets it from ParseResult.ObserveBatchPrefill and drives it via

@@ -232,17 +232,12 @@ type config struct {
 	// SyncCrossReplicaState controls whether recent per-prompt prefix hashes are
 	// published through a configured CrossReplicaSyncer. Unset defaults to true.
 	SyncCrossReplicaState *bool `json:"syncCrossReplicaState,omitempty"`
-	// MaxSyncedTokens caps total tokens across prompts in each replica's
-	// per-endpoint recent window (converted to hashes via blockSizeTokens).
-	// Aggregate does not re-apply this cap to the union of replicas. Unset or
-	// <= 0 defaults to defaultMaxSyncedTokens.
+	// MaxSyncedTokens caps both the per-replica and merged recent windows
+	// for each endpoint. Non-positive values use defaultMaxSyncedTokens.
 	MaxSyncedTokens int `json:"maxSyncedTokens,omitempty"`
-	// CrossReplicaStateTTL keeps this replica's published recent window in
-	// redis-syncer for at least this long after its last refresh, so an EPP
-	// restarted in place can still import the window of the process it
-	// replaced. Other syncers ignore it. Values at or below the syncer's state
-	// TTL have no effect. Unset keeps the syncer's TTL. Set it only after every
-	// EPP replica supports it.
+	// CrossReplicaStateTTL extends the syncer's TTL for recent windows.
+	// redis-syncer applies it to published windows. Each p2p-syncer applies
+	// its local setting to received windows. A shorter TTL has no effect.
 	CrossReplicaStateTTL *metav1.Duration `json:"crossReplicaStateTTL,omitempty"`
 	// ExcludeDecodeWhenDisaggregated records a disaggregated request on the prefill endpoint only,
 	// for hybrid Mamba/GDN models whose decode endpoints cannot reuse KV received over the P/D

@@ -230,6 +230,20 @@ func TestSessionOnRequestHeaders_NormalizationAndControlAliases(t *testing.T) {
 				routing.LegacyKVCacheSourceHeaders[1],
 			},
 		},
+		{
+			name: "drops_client_sglang_override_headers",
+			headers: map[string]string{
+				reqcommon.SGLangOverrideBootstrapHostHeaderKey:       "10.0.0.9",
+				reqcommon.SGLangOverrideBootstrapPortHeaderKey:       "8998",
+				reqcommon.SGLangOverrideBootstrapRoomHeaderKey:       "42",
+				reqcommon.SGLangOverrideRoutedDPRankHeaderKey:        "2",
+				reqcommon.SGLangOverrideDisaggPrefillDPRankHeaderKey: "3",
+				"x-test":                     "val",
+				reqcommon.RequestIDHeaderKey: "req-1",
+			},
+			wantHeaders: map[string]string{"x-test": "val", reqcommon.RequestIDHeaderKey: "req-1"},
+			wantAbsent:  reqcommon.SGLangOverrideHeaderKeys,
+		},
 	}
 
 	for _, tc := range tests {
@@ -828,8 +842,99 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 			wantRemoved := slices.Concat(tc.wantRemoved, clientControlHeaders,
 				[]string{tracing.FairnessIDHandoffHeader, tracing.FairnessSourceHandoffHeader},
 				sets.List(request.CallerAuthHeaders),
-				sets.List(request.TracePropagationHeaders))
+				sets.List(request.TracePropagationHeaders),
+				reqcommon.SGLangOverrideHeaderKeys)
 			assert.ElementsMatch(t, wantRemoved, mut.Remove)
+		})
+	}
+}
+
+func TestSessionBuildRequestHeaderMutations_RemovesClientSGLangOverrideHeaders(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		method      string
+		path        string
+		hasBody     bool
+		isWebSocket bool
+		hubMode     bool
+	}{
+		{
+			name:    "scheduled_default",
+			method:  http.MethodPost,
+			path:    reqcommon.PathChatCompletions,
+			hasBody: true,
+		},
+		{
+			name:    "scheduled_hub_mode",
+			method:  http.MethodPost,
+			path:    reqcommon.PathChatCompletions,
+			hasBody: true,
+			hubMode: true,
+		},
+		{
+			name:   "bodyless",
+			method: http.MethodGet,
+			path:   reqcommon.PathModels,
+		},
+		{
+			name:        "websocket_upgrade",
+			method:      http.MethodGet,
+			path:        "/v1/realtime?model=m",
+			isWebSocket: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{
+				Director:                   &mockRequestDirector{},
+				ForwardInputControlHeaders: tc.hubMode,
+			})
+			defer sess.Close(ctx)
+
+			headers := map[string]string{
+				":method": tc.method,
+				":path":   tc.path,
+				"x-test":  "val",
+			}
+			for _, name := range reqcommon.SGLangOverrideHeaderKeys {
+				headers[name] = "2"
+			}
+			if tc.isWebSocket {
+				headers["connection"] = "Upgrade"
+				headers["upgrade"] = "websocket"
+			}
+
+			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:      tc.method,
+				Path:        tc.path,
+				Headers:     headers,
+				HasBody:     tc.hasBody,
+				IsWebSocket: tc.isWebSocket,
+			})
+			require.NoError(t, err)
+
+			var mut HeaderMutations
+			if tc.hasBody {
+				require.True(t, action.NeedBody)
+				sess.TargetEndpoint = "10.0.0.1:8000"
+				sess.RequestSize = 128
+				mut = sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+			} else {
+				require.NotNil(t, action.Decision)
+				mut = action.Decision.HeaderMutations
+			}
+
+			for _, name := range reqcommon.SGLangOverrideHeaderKeys {
+				assert.Contains(t, mut.Remove, name)
+				assert.NotContains(t, mut.Set, name)
+			}
+			assert.NotContains(t, mut.Remove, "x-test")
+			assert.NotContains(t, mut.Set, "x-test")
 		})
 	}
 }
@@ -857,7 +962,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesClientControlHeaders(t *testi
 func TestSessionBuildRequestHeaderMutations_RemovesDeletedClientHeaders(t *testing.T) {
 	t.Parallel()
 
-	baseRemoved := (&Session{}).buildRequestHeaderMutations(t.Context(), nil, nil).Remove
+	baseRemoved := (&Session{deps: &SessionDeps{}}).buildRequestHeaderMutations(t.Context(), nil, nil).Remove
 
 	tests := []struct {
 		name        string
@@ -969,6 +1074,7 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 				assert.Equal(t, tc.wantTargetEndpoint, action.Decision.HeaderMutations.Set[metadata.DestinationEndpointKey])
 				require.Len(t, action.Decision.Targets, 1)
 				assert.Equal(t, tc.wantTargetEndpoint, action.Decision.Targets[0].HostPort)
+				assert.Same(t, tc.endpoint, action.Decision.Targets[0].Metadata)
 			})
 		}
 	})
@@ -1036,12 +1142,47 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 				require.NotNil(t, action.Decision)
 				gotRank, found := action.Decision.HeaderMutations.Set[routing.DataParallelRankHeader]
 				assert.Equal(t, tc.wantSet, found)
+				gotOverride, overrideFound := action.Decision.HeaderMutations.Set[reqcommon.SGLangOverrideRoutedDPRankHeaderKey]
+				assert.Equal(t, tc.wantSet, overrideFound)
 				if tc.wantSet {
 					assert.Equal(t, tc.wantRank, gotRank)
+					assert.Equal(t, tc.wantRank, gotOverride)
 				}
 			})
 		}
 	})
+}
+
+func TestSessionOnRequestHeaders_OmitRoutingTargets(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		webSocket bool
+	}{
+		{name: "bodyless"},
+		{name: "websocket", webSocket: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{Director: &mockRequestDirector{}})
+			defer sess.Close(ctx)
+
+			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:             http.MethodGet,
+				IsWebSocket:        tc.webSocket,
+				OmitRoutingTargets: true,
+			})
+			require.NoError(t, err)
+			require.False(t, action.NeedBody)
+			require.NotNil(t, action.Decision)
+			assert.Nil(t, action.Decision.Targets)
+			assert.Equal(t, "1.2.3.4:80", action.Decision.HeaderMutations.Set[metadata.DestinationEndpointKey])
+			assert.Equal(t, tc.webSocket, action.Decision.SkipResponseProcessing)
+		})
+	}
 }
 
 func TestSessionOnRequestHeaders_Allowlists(t *testing.T) {
@@ -1459,6 +1600,115 @@ func TestSessionBuildRequestHeaderMutations_EmitsOnlyChangedHeaders(t *testing.T
 		assert.NotContains(t, mut.Set, "x-unique")
 	})
 
+	t.Run("synthesized_pseudo_headers_not_emitted_unless_rewritten", func(t *testing.T) {
+		t.Parallel()
+		t.Run("unchanged_with_body", func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{
+				Director:       &hookDirector{},
+				ParserRegistry: newTestParserRegistry(),
+			})
+			defer sess.Close(ctx)
+
+			inbound := map[string]string{
+				reqcommon.HeaderContentType:  reqcommon.ContentTypeJSON,
+				reqcommon.RequestIDHeaderKey: "req-synth",
+			}
+			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:  http.MethodPost,
+				Path:    reqcommon.PathCompletions,
+				Headers: inbound,
+				HasBody: true,
+			})
+			require.NoError(t, err)
+			require.True(t, action.NeedBody)
+			assert.Equal(t, http.MethodPost, sess.Request.Headers[":method"])
+			assert.Equal(t, reqcommon.PathCompletions, sess.Request.Headers[":path"])
+
+			decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+			require.NoError(t, err)
+			assert.NotContains(t, decision.HeaderMutations.Set, ":method")
+			assert.NotContains(t, decision.HeaderMutations.Set, ":path")
+			assert.NotContains(t, decision.HeaderMutations.Remove, ":method")
+			assert.NotContains(t, decision.HeaderMutations.Remove, ":path")
+			assert.Equal(t, map[string]string{
+				reqcommon.HeaderContentType:  reqcommon.ContentTypeJSON,
+				reqcommon.RequestIDHeaderKey: "req-synth",
+			}, inbound)
+		})
+
+		t.Run("rewritten_pseudo_headers_emitted", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name       string
+				rewriteKey string
+				rewriteVal string
+				absentKey  string
+			}{
+				{name: "path", rewriteKey: ":path", rewriteVal: reqcommon.PathChatCompletions, absentKey: ":method"},
+				{name: "method", rewriteKey: ":method", rewriteVal: http.MethodPut, absentKey: ":path"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					ctx := t.Context()
+					director := &hookDirector{
+						onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
+							reqCtx.Request.Headers[tc.rewriteKey] = tc.rewriteVal
+						},
+					}
+					sess := NewSession(ctx, SessionDeps{
+						Director:       director,
+						ParserRegistry: newTestParserRegistry(),
+					})
+					defer sess.Close(ctx)
+
+					_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+						Method:  http.MethodPost,
+						Path:    reqcommon.PathCompletions,
+						Headers: map[string]string{reqcommon.RequestIDHeaderKey: "req-rewrite"},
+						HasBody: true,
+					})
+					require.NoError(t, err)
+
+					decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+					require.NoError(t, err)
+					assert.Equal(t, tc.rewriteVal, decision.HeaderMutations.Set[tc.rewriteKey])
+					assert.NotContains(t, decision.HeaderMutations.Set, tc.absentKey)
+				})
+			}
+		})
+
+		t.Run("bodyless_and_websocket", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name        string
+				path        string
+				isWebSocket bool
+			}{
+				{name: "bodyless_nil_headers", path: reqcommon.PathModels},
+				{name: "websocket_upgrade", path: "/v1/realtime?model=m", isWebSocket: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					ctx := t.Context()
+					sess := NewSession(ctx, SessionDeps{Director: &mockRequestDirector{}})
+					defer sess.Close(ctx)
+
+					action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+						Method:      http.MethodGet,
+						Path:        tc.path,
+						IsWebSocket: tc.isWebSocket,
+					})
+					require.NoError(t, err)
+					require.NotNil(t, action.Decision)
+					assert.NotContains(t, action.Decision.HeaderMutations.Set, ":method")
+					assert.NotContains(t, action.Decision.HeaderMutations.Set, ":path")
+				})
+			}
+		})
+	})
+
 	t.Run("hub_mode_bodyless_and_websocket_clears_inbound_snapshot", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
@@ -1710,24 +1960,27 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 	t.Run("has_answer_local_reply_and_mark_answered", func(t *testing.T) {
 		t.Parallel()
 		var gotCause fwkrh.TerminationCause
+		answerHeaders := map[string]string{"x-llm-d-disagg-revision": "rev-b"}
 		director := &hookDirector{
 			onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
 				reqCtx.AnswerStatus = http.StatusPreconditionFailed
 				reqCtx.AnswerReason = "cache_miss"
+				reqCtx.AnswerHeaders = answerHeaders
 			},
-			onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+			onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 				gotCause = reqCtx.TerminationCause
 			},
 		}
 		ctx := t.Context()
 		sess := NewSession(ctx, SessionDeps{
-			Director:       director,
-			ParserRegistry: newTestParserRegistry(),
+			Director:                director,
+			ParserRegistry:          newTestParserRegistry(),
+			RequestIDResponseHeader: true,
 		})
 		_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
 			Method:  http.MethodPost,
 			Path:    reqcommon.PathCompletions,
-			Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions},
+			Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions, reqcommon.RequestIDHeaderKey: "req-answer-1"},
 			HasBody: true,
 		})
 		require.NoError(t, err)
@@ -1738,6 +1991,9 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		require.NotNil(t, decision.LocalReply)
 		assert.Equal(t, http.StatusPreconditionFailed, decision.LocalReply.StatusCode)
 		assert.Equal(t, codes.FailedPrecondition, decision.LocalReply.GRPCCode)
+		assert.Equal(t, "rev-b", decision.LocalReply.Headers["x-llm-d-disagg-revision"])
+		assert.Equal(t, "req-answer-1", decision.LocalReply.Headers[reqcommon.RequestIDHeaderKey])
+		assert.NotContains(t, answerHeaders, reqcommon.RequestIDHeaderKey, "AnswerHeaders map must not be mutated")
 
 		sess.MarkAnswered()
 		sess.Close(ctx)
@@ -1962,6 +2218,48 @@ func TestSessionTracer_DynamicUncomparableProvider(t *testing.T) {
 	})
 }
 
+func TestSession_PropagatesPreTokenizedPromptToDirector(t *testing.T) {
+	t.Parallel()
+	want := &reqcommon.PromptTokens{
+		TokenIDs: []uint32{1, 10, 20},
+		MultiModalFeatures: []reqcommon.MultiModalFeature{{
+			Modality: reqcommon.ModalityImage,
+			Hash:     "img-1",
+			Offset:   1,
+			Length:   1,
+		}},
+	}
+	var got *reqcommon.PromptTokens
+	dir := &hookDirector{
+		onRequest: func(ctx context.Context, _ *requestcontrol.RequestContext) {
+			got = reqcommon.PreTokenizedPromptFromContext(ctx)
+		},
+	}
+
+	ctx := reqcommon.WithPreTokenizedPrompt(t.Context(), want)
+	sess := NewSession(ctx, SessionDeps{
+		Director:       dir,
+		ParserRegistry: newTestParserRegistry(),
+	})
+	defer sess.Close(ctx)
+
+	action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method: http.MethodPost,
+		Path:   reqcommon.PathChatCompletions,
+		Headers: map[string]string{
+			":method": http.MethodPost,
+			":path":   reqcommon.PathChatCompletions,
+		},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+	require.True(t, action.NeedBody)
+
+	_, err = sess.OnRequestBody(ctx, []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`), nil)
+	require.NoError(t, err)
+	assert.Same(t, want, got)
+}
+
 func BenchmarkSessionBuildRequestHeaderMutations(b *testing.B) {
 	ctx := log.IntoContext(context.Background(), logr.Discard())
 	for _, count := range []int{20, 50} {
@@ -1982,6 +2280,46 @@ func BenchmarkSessionBuildRequestHeaderMutations(b *testing.B) {
 			b.ResetTimer()
 			for b.Loop() {
 				_ = sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+			}
+		})
+	}
+}
+
+func BenchmarkSessionBuildRequestDynamicMetadata(b *testing.B) {
+	ctx := log.IntoContext(context.Background(), logr.Discard())
+	for _, bm := range []struct {
+		name   string
+		scores int
+		// responseFields is the number of dynamic metadata fields a
+		// request-phase plugin set, which are merged into the result.
+		responseFields int
+	}{
+		{name: "0scores"},
+		{name: "4scores", scores: 4},
+		{name: "16scores", scores: 16},
+		{name: "0scores_4responseFields", responseFields: 4},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}, EmitEndpointScores: true})
+			defer sess.Close(ctx)
+			sess.TargetEndpoint = "10.0.0.1:8000"
+			if bm.scores > 0 {
+				sess.TargetEndpointScores = make(map[string]float64, bm.scores)
+				for i := range bm.scores {
+					sess.TargetEndpointScores[fmt.Sprintf("10.0.0.%d:8000", i+1)] = float64(i) / float64(bm.scores)
+				}
+			}
+			if bm.responseFields > 0 {
+				fields := make(map[string]*structpb.Value, bm.responseFields)
+				for i := range bm.responseFields {
+					fields[fmt.Sprintf("plugin.namespace.%d", i)] = structpb.NewStringValue("value")
+				}
+				sess.Response.DynamicMetadata = &structpb.Struct{Fields: fields}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_ = sess.buildRequestDynamicMetadata()
 			}
 		})
 	}

@@ -28,6 +28,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/softreflectiveceiling"
 )
@@ -144,11 +145,12 @@ func buildRegistryConfig(
 	defaults registry.PriorityBandPolicyDefaults,
 	handle fwkplugin.Handle,
 ) (*registry.Config, error) {
+	declared := declaredPriorityBands(handle)
 	if apiConfig == nil {
-		return registry.NewConfig(defaults)
+		return registry.NewConfig(defaults, declared...)
 	}
 
-	opts := make([]registry.ConfigOption, 0, len(apiConfig.PriorityBands)+3)
+	opts := make([]registry.ConfigOption, 0, len(apiConfig.PriorityBands)+len(declared)+3)
 
 	maxBytes, err := resolveQuantity(apiConfig.MaxBytes, "global MaxBytes")
 	if err != nil {
@@ -191,8 +193,24 @@ func buildRegistryConfig(
 		}
 		opts = append(opts, registry.WithPriorityBand(pb))
 	}
+	opts = append(opts, declared...)
 
 	return registry.NewConfig(defaults, opts...)
+}
+
+// declaredPriorityBands returns a template band option for each priority a plugin declares through
+// requesthandling.PriorityDeclarer. Nothing else provisions a band for such a priority, so without
+// one its requests would fall back to priority 0.
+func declaredPriorityBands(handle fwkplugin.Handle) []registry.ConfigOption {
+	var opts []registry.ConfigOption
+	for _, p := range handle.GetAllPlugins() {
+		if declarer, ok := p.(fwkrh.PriorityDeclarer); ok {
+			for _, priority := range declarer.DeclaredPriorities() {
+				opts = append(opts, registry.WithTemplatePriorityBand(priority))
+			}
+		}
+	}
+	return opts
 }
 
 // buildPriorityBand translates a single API PriorityBandConfig into a registry.PriorityBandConfig,

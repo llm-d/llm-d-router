@@ -45,9 +45,17 @@ Callers embed `Engine` with this sequence:
 5. Serve requests:
    - Call `eng.NewSession(reqCtx)` for each request and always defer
      `sess.Close(reqCtx)`.
-   - Drive the session with `OnRequestHeaders`, `OnRequestBody`,
-     `OnResponseHeaders`, `OnResponseBodyChunk`, and `OnResponseTrailers` (for
-     transports that deliver response trailers).
+   - Call `sess.OnRequestHeaders(reqCtx, in)` first. When `sess.CallContext()`
+     is non-nil, use it for later session calls. Derive any child contexts from
+     `sess.CallContext()` to keep the request span, attribution, and logger.
+     Keep the `OnRequestBody` context active until the request ends.
+   - Drive the session with `OnRequestBody`, `OnResponseHeaders`,
+     `OnResponseBodyChunk`, and `OnResponseTrailers` (for transports that
+     deliver response trailers).
+   - Set the request ID and trace context from `sess.CorrelationHeaders()` on a
+     reply the adapter builds itself, such as an error response. A reply the
+     engine returns as a `LocalReply`, and the mutations `OnResponseHeaders`
+     returns, already carry them.
 
 ## Offline Configuration Validation
 

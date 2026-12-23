@@ -175,7 +175,8 @@ dataLayer:
 					},
 					wantResponses: ExpectReject(
 						envoyTypePb.StatusCode_BadRequest,
-						"error extracting request body: invalid character 'o' in literal null (expecting 'u') (request_id: test-request-id)",
+						"error extracting request body: invalid character 'o' in literal null (expecting 'u')",
+						"test-request-id",
 					),
 				},
 				{
@@ -228,13 +229,16 @@ dataLayer:
 						`{"model":"my-model","prompt":"edit"}`,
 					),
 					wantResponses: ExpectReject(envoyTypePb.StatusCode_BadRequest,
-						"images edits request must have a multipart/form-data content-type (request_id: test-request-id)"),
+						"images edits request must have a multipart/form-data content-type", "test-request-id"),
 				},
 				{
-					name:               "no backend pods available",
-					requests:           fwkepp.ReqHeaderOnly(map[string]string{"content-type": "application/json"}),
+					name: "no backend pods available",
+					requests: fwkepp.ReqHeaderOnly(map[string]string{
+						"content-type":               "application/json",
+						reqcommon.RequestIDHeaderKey: "test-request-id",
+					}),
 					pods:               nil,
-					wantResponses:      ExpectRejectNoEndpoints(),
+					wantResponses:      ExpectRejectNoEndpoints("test-request-id"),
 					ignoreErrorMessage: true,
 				},
 				{
@@ -244,7 +248,7 @@ dataLayer:
 						`{"prompt":"hello world"}`,
 					),
 					wantResponses: ExpectReject(envoyTypePb.StatusCode_BadRequest,
-						"model not found in request body (request_id: test-request-id)"),
+						"model not found in request body", "test-request-id"),
 				},
 				{
 					name: "messages API rejection uses the Anthropic envelope",
@@ -253,7 +257,7 @@ dataLayer:
 						`{"model":"my-model","max_tokens":8}`,
 					),
 					wantResponses: ExpectRejectAnthropic(envoyTypePb.StatusCode_BadRequest,
-						"no parser registered matching path suffix for: /v1/messages (request_id: test-request-id)"),
+						"no parser registered matching path suffix for: /v1/messages", "test-request-id"),
 				},
 
 				// --- Subsetting & Metadata ---
@@ -286,7 +290,7 @@ dataLayer:
 						eppharness.P(0, 0, 0.2, "foo"),
 						eppharness.P(1, 0, 0.1, "foo", modelSQLLoraTarget),
 					},
-					wantResponses:      ExpectRejectNoEndpoints(),
+					wantResponses:      ExpectRejectNoEndpoints("test-request-id"),
 					ignoreErrorMessage: true,
 				},
 
@@ -358,7 +362,7 @@ dataLayer:
 						"upgrade":                    "websocket",
 					}),
 					pods:               nil,
-					wantResponses:      ExpectRejectNoEndpoints(),
+					wantResponses:      ExpectRejectNoEndpoints("test-request-id"),
 					ignoreErrorMessage: true,
 				},
 
@@ -373,7 +377,7 @@ dataLayer:
 					pods: []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
 					wantResponses: ExpectBufferResp(
 						fmt.Sprintf(`{"max_tokens":100,"model":%q,"prompt":"test6","temperature":0}`, modelSheddable),
-						"application/json"),
+						"application/json", ""),
 				},
 				{
 					name: "response buffering: invalid JSON",
@@ -382,7 +386,7 @@ dataLayer:
 						"no healthy upstream",
 					),
 					pods:          []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
-					wantResponses: ExpectBufferResp("no healthy upstream", "application/json"),
+					wantResponses: ExpectBufferResp("no healthy upstream", "application/json", ""),
 				},
 				{
 					name: "response buffering: empty EOS chunk (JSON)",
@@ -394,7 +398,7 @@ dataLayer:
 					pods: []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
 					wantResponses: ExpectBufferResp(
 						fmt.Sprintf(`{"max_tokens":100,"model":%q,"prompt":"test6","temperature":0}`, modelSheddable),
-						"application/json"),
+						"application/json", ""),
 				},
 				{
 					name: "response streaming: SSE token counting",
@@ -409,6 +413,7 @@ dataLayer:
 					pods:         []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
 					waitForModel: modelSheddable,
 					wantResponses: ExpectStreamResp(
+						"", // No request phase, so EPP has no request ID to return.
 						`data: {}`,
 						`data: {"usage":{"prompt_tokens":7,"total_tokens":17,"completion_tokens":10}}`+"\n"+`data: [DONE]`,
 						"",
@@ -556,6 +561,9 @@ func trailerTerminatedModelRewriteCase(prio func(int) int) testCase {
 		fwkepp.NewResponseHeaders(
 			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
 				Key: "x-went-into-resp-headers", RawValue: []byte("true"),
+			}},
+			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+				Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("test-request-id"),
 			}},
 		),
 		fwkepp.NewResponseStreamChunk(chunk, false),

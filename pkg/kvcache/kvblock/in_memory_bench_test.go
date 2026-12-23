@@ -22,6 +22,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	uberzap "go.uber.org/zap"
@@ -431,4 +432,163 @@ func BenchmarkInMemoryIndexEvictCycle(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// Shape of BenchmarkInMemoryIndexConcurrentRead.
+// The fleet is 1,500 pods and each key is held by 8 of them.
+// A prompt is 512 keys, 32K tokens at block size 64.
+const (
+	concurrentReadFleet      = 1500
+	concurrentReadHolders    = 8
+	concurrentReadPrompts    = 64
+	concurrentReadPromptKeys = 512
+	concurrentReadBatch      = 64
+)
+
+// populateConcurrentRead adds concurrentReadPrompts disjoint prompts to idx,
+// each held by its own window of the fleet, and returns their keys.
+func populateConcurrentRead(b *testing.B, idx *kvblock.InMemoryIndex) [][]kvblock.BlockHash {
+	b.Helper()
+	ctx := context.Background()
+	prompts := make([][]kvblock.BlockHash, concurrentReadPrompts)
+	for p := range prompts {
+		entries := make([]kvblock.PodEntry, concurrentReadHolders)
+		for h := range entries {
+			pod := (p*concurrentReadHolders + h) % concurrentReadFleet
+			entries[h] = kvblock.PodEntry{PodIdentifier: workload.PodName(pod), DeviceTier: "gpu"}
+		}
+		keys := make([]kvblock.BlockHash, concurrentReadPromptKeys)
+		for i := range keys {
+			keys[i] = kvblock.BlockHash(uint64(p)<<32 | uint64(i+1)) //#nosec G115 -- test data, small indexes
+		}
+		for start := 0; start < len(keys); start += concurrentReadBatch {
+			batch := keys[start : start+concurrentReadBatch]
+			if err := idx.Add(ctx, nil, batch, entries); err != nil {
+				b.Fatal(err)
+			}
+		}
+		prompts[p] = keys
+	}
+	return prompts
+}
+
+// BenchmarkInMemoryIndexConcurrentRead measures read throughput as more
+// scorers read at once, for Lookup and WalkKeys, with and without writers.
+// The writers add and evict their own keys, so the readers' keys stay in
+// the index and every run reads the same amount.
+// A read marks the keys it visited under the store's shared lock, so readers
+// contend only with the writers' exclusive acquisitions.
+// keys-found/op checks that every read found its whole prompt.
+//
+// Run:
+//
+//	go test -run='^$' -bench=ConcurrentRead -benchmem -count=10 ./pkg/kvcache/kvblock/ | tee bench.out
+//	benchstat bench.out
+func BenchmarkInMemoryIndexConcurrentRead(b *testing.B) {
+	type readFunc func(ctx context.Context, idx *kvblock.InMemoryIndex, keys []kvblock.BlockHash) (int, error)
+	reads := []struct {
+		name string
+		read readFunc
+	}{
+		{"lookup", func(ctx context.Context, idx *kvblock.InMemoryIndex, keys []kvblock.BlockHash) (int, error) {
+			res, err := idx.Lookup(ctx, keys, nil)
+			return len(res), err
+		}},
+		{"walk", func(ctx context.Context, idx *kvblock.InMemoryIndex, keys []kvblock.BlockHash) (int, error) {
+			found := 0
+			err := idx.WalkKeys(ctx, keys, func(_ int, ok bool, _ []kvblock.EntryRef) bool {
+				if ok {
+					found++
+				}
+				return true
+			})
+			return found, err
+		}},
+	}
+	readKeys := concurrentReadPrompts * concurrentReadPromptKeys
+	for _, writers := range []int{0, 4} {
+		for _, r := range reads {
+			for _, readers := range []int{1, 2, 4, 8, 16, 32, 64} {
+				name := fmt.Sprintf("%s/writers=%d/readers=%d", r.name, writers, readers)
+				b.Run(name, func(b *testing.B) {
+					// Room for the prompts and every writer's batch, so no
+					// capacity eviction reaches the readers' keys.
+					idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{
+						Size:         readKeys + writers*concurrentReadBatch,
+						PodCacheSize: concurrentReadHolders,
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+					prompts := populateConcurrentRead(b, idx)
+					ctx := context.Background()
+					stopWriters, batches := startEvictingWriters(ctx, idx, writers)
+					defer stopWriters()
+
+					var next, found atomic.Int64
+					var wg sync.WaitGroup
+					b.ReportAllocs()
+					b.ResetTimer()
+					batchesBefore := batches.Load()
+					for g := 0; g < readers; g++ {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							var n int64
+							for i := next.Add(1) - 1; i < int64(b.N); i = next.Add(1) - 1 {
+								got, err := r.read(ctx, idx, prompts[i%concurrentReadPrompts])
+								if err != nil {
+									b.Error(err)
+									return
+								}
+								n += int64(got)
+							}
+							found.Add(n)
+						}()
+					}
+					wg.Wait()
+					b.StopTimer()
+					b.ReportMetric(float64(found.Load())/float64(b.N), "keys-found/op")
+					// Writers run unthrottled, so a reader cost is only comparable beside
+					// how much writing it shared the index with.
+					b.ReportMetric(float64(batches.Load()-batchesBefore)/float64(b.N), "writer-batches/op")
+				})
+			}
+		}
+	}
+}
+
+// startEvictingWriters starts writers that each add a 64-key batch of their
+// own and evict it again, until the returned stop function runs.
+// The counter it returns grows by one per batch added and evicted.
+func startEvictingWriters(ctx context.Context, idx *kvblock.InMemoryIndex, writers int) (func(), *atomic.Int64) {
+	stop := make(chan struct{})
+	batches := &atomic.Int64{}
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			entries := []kvblock.PodEntry{{PodIdentifier: workload.PodName(concurrentReadFleet + w), DeviceTier: "gpu"}}
+			keys := make([]kvblock.BlockHash, concurrentReadBatch)
+			base := 1<<62 | uint64(w)<<40 //#nosec G115 -- test data, w is a small worker index
+			for j := range keys {
+				keys[j] = kvblock.BlockHash(base + uint64(j) + 1)
+			}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = idx.Add(ctx, nil, keys, entries)
+				_ = idx.Evict(ctx, kvblock.RequestKey, keys, entries)
+				batches.Add(1)
+			}
+		}(w)
+	}
+	return func() {
+		close(stop)
+		wg.Wait()
+	}, batches
 }

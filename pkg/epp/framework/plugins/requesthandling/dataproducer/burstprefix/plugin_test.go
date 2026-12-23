@@ -20,12 +20,18 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
@@ -236,4 +242,103 @@ func TestProduce_MediaContentSeparatesBursts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProduce_DoesNotRetainScopedEndpoints(t *testing.T) {
+	t.Run("concurrent_batched_requests_reuse_scope_buffer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p, err := newDataProducer(t.Context(), "burst-race", config{
+				WindowDurationMs: 20,
+				MaxPerReplica:    unlimitedPerReplica,
+				BlockSizeTokens:  4,
+				MaxBatchSize:     unlimitedBatchSize,
+			})
+			require.NoError(t, err)
+			datalayer.RegisterScopeSpecs([]plugin.Plugin{p})
+
+			const samples = 8
+			prompt := []uint32{1, 2, 3, 4, 5, 6, 7, 8}
+			raws := make([][]fwksched.Endpoint, samples)
+			errs := make([]error, samples)
+			var wg sync.WaitGroup
+			for i := range samples {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					raw := []fwksched.Endpoint{
+						testEndpoint("pod1"), testEndpoint("pod2"), testEndpoint("pod3"), testEndpoint("pod4"),
+					}
+					raws[i] = raw
+					var scopeBuf datalayer.ScopeBuffer
+					scoped, _ := scopeBuf.Scope(logr.Discard(), fwkrh.DataProducerExtensionPoint, p, raw)
+					errs[i] = p.Produce(t.Context(), tokenizedRequest(prompt), scoped)
+					// Immediately reuse the ScopeBuffer in place, as the next
+					// sequential DataProducer in the director does.
+					for range 10 {
+						scopeBuf.Scope(logr.Discard(), fwkrh.DataProducerExtensionPoint, p, raw)
+					}
+				}(i)
+			}
+			wg.Wait()
+
+			first := p.assignedReplica(t, raws[0])
+			assert.NotEmpty(t, first)
+			for i := range samples {
+				require.NoError(t, errs[i])
+				assert.Equal(t, first, p.assignedReplica(t, raws[i]))
+			}
+		})
+	})
+
+	t.Run("cancelled_request_reuses_scope_buffer_before_seal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p, err := newDataProducer(t.Context(), "burst-cancel-race", config{
+				WindowDurationMs: 20,
+				MaxPerReplica:    unlimitedPerReplica,
+				BlockSizeTokens:  4,
+				MaxBatchSize:     unlimitedBatchSize,
+			})
+			require.NoError(t, err)
+			datalayer.RegisterScopeSpecs([]plugin.Plugin{p})
+
+			prompt := []uint32{1, 2, 3, 4, 5, 6, 7, 8}
+			raw1 := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+			raw2 := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+			other := []fwksched.Endpoint{testEndpoint("other1"), testEndpoint("other2")}
+
+			ctx1, cancel1 := context.WithCancel(t.Context())
+			var scopeBuf1, scopeBuf2 datalayer.ScopeBuffer
+			scoped1, _ := scopeBuf1.Scope(logr.Discard(), fwkrh.DataProducerExtensionPoint, p, raw1)
+			scoped2, _ := scopeBuf2.Scope(logr.Discard(), fwkrh.DataProducerExtensionPoint, p, raw2)
+
+			err1Ch := make(chan error, 1)
+			go func() {
+				err1Ch <- p.Produce(ctx1, tokenizedRequest(prompt), scoped1)
+			}()
+			synctest.Wait()
+
+			err2Ch := make(chan error, 1)
+			go func() {
+				err2Ch <- p.Produce(t.Context(), tokenizedRequest(prompt), scoped2)
+			}()
+			synctest.Wait()
+
+			// Cancel request 1 before the 20ms batch window seals, then reuse
+			// its ScopeBuffer concurrently with the seal timer.
+			cancel1()
+			require.ErrorIs(t, <-err1Ch, context.Canceled)
+
+			overwriteDone := make(chan struct{})
+			time.AfterFunc(20*time.Millisecond, func() {
+				defer close(overwriteDone)
+				for range 50 {
+					scopeBuf1.Scope(logr.Discard(), fwkrh.DataProducerExtensionPoint, p, other)
+				}
+			})
+
+			require.NoError(t, <-err2Ch)
+			<-overwriteDone
+			assert.NotEmpty(t, p.assignedReplica(t, raw2))
+		})
+	})
 }

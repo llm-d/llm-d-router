@@ -19,6 +19,7 @@ package enginecapacity
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"testing"
 
@@ -190,6 +191,37 @@ func TestParseMaxNumSeqs(t *testing.T) {
 	}
 }
 
+func TestPortEngines(t *testing.T) {
+	tests := []struct {
+		name   string
+		tokens []string
+		want   int64
+	}{
+		{name: "no_data_parallel", tokens: []string{"vllm", "serve", "m"}, want: 1},
+		{name: "size_one", tokens: []string{"--data-parallel-size", "1"}, want: 1},
+		{name: "internal_lb", tokens: []string{"--data-parallel-size", "4"}, want: 4},
+		{name: "internal_lb_short_inline", tokens: []string{"-dp=4"}, want: 4},
+		{name: "internal_lb_head_spans_nodes", tokens: []string{"-dp", "16", "-dpl", "8"}, want: 16},
+		{name: "external_lb_rank", tokens: []string{"-dp", "4", "--data-parallel-rank", "0"}, want: 1},
+		{name: "external_lb_flag", tokens: []string{"-dp", "4", "--data-parallel-external-lb"}, want: 1},
+		{name: "external_lb_flag_negated", tokens: []string{"-dp", "4", "-dpe", "--no-data-parallel-external-lb"}, want: 4},
+		{name: "multi_port_external_lb", tokens: []string{"-dp", "4", "-dpl", "4", "-dpm"}, want: 1},
+		{name: "hybrid_lb", tokens: []string{"--data-parallel-hybrid-lb", "-dp", "16", "--data-parallel-size-local", "8"}, want: 8},
+		{name: "hybrid_lb_inferred_from_start_rank", tokens: []string{"-dp", "16", "-dpl", "8", "--data-parallel-start-rank", "8"}, want: 8},
+		{name: "hybrid_lb_negated", tokens: []string{"-dph", "--no-data-parallel-hybrid-lb", "-dp", "16", "-dpl", "8"}, want: 16},
+		{name: "hybrid_lb_single_node", tokens: []string{"-dph", "-dp", "4", "-dpl", "4"}, want: 4},
+		{name: "hybrid_lb_without_local_size", tokens: []string{"-dph", "-dp", "16"}, want: 1},
+		{name: "start_rank_without_local_size", tokens: []string{"-dp", "4", "-dpr", "0"}, want: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := portEngines(tt.tokens); got != tt.want {
+				t.Errorf("portEngines = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 func ptrStr(p *int64) string {
 	if p == nil {
 		return "<nil>"
@@ -205,48 +237,49 @@ func equalPtr(got, want *int64) bool {
 }
 
 func TestParsePodEngineCapacity_ContainerOrder(t *testing.T) {
+	// The data-parallel flags come from the container that sets --max-num-seqs.
 	pod := makePod("worker-1", true,
-		container([]string{"sidecar"}, []string{"--verbose"}),
+		container([]string{"sidecar"}, []string{"--verbose", "--data-parallel-size", "8"}),
 		container(nil, []string{"--max-num-seqs", "256"}),
 	)
-	got := parsePodEngineCapacity(pod)
-	if got == nil || *got != 256 {
-		t.Errorf("MaxNumSeqs = %v, want 256", ptrStr(got))
+	got, ok := parsePodEngineCapacity(pod)
+	if want := (podCapacity{engine: 256, port: 256}); !ok || got != want {
+		t.Errorf("capacity = %+v, %v, want %+v", got, ok, want)
 	}
 }
 
 func TestParsePodEngineCapacity_CommandAndArgsCombined(t *testing.T) {
 	pod := makePod("worker-2", true,
-		container([]string{"vllm", "serve", "model"}, []string{"--max-num-seqs=64"}),
+		container([]string{"vllm", "serve", "model", "-dp", "2"}, []string{"--max-num-seqs=64"}),
 	)
-	got := parsePodEngineCapacity(pod)
-	if got == nil || *got != 64 {
-		t.Errorf("MaxNumSeqs = %v, want 64", ptrStr(got))
+	got, ok := parsePodEngineCapacity(pod)
+	if want := (podCapacity{engine: 64, port: 128}); !ok || got != want {
+		t.Errorf("capacity = %+v, %v, want %+v", got, ok, want)
 	}
 }
 
 func TestParsePodEngineCapacity_ScriptStringForm(t *testing.T) {
 	// A shell wrapper carries the whole engine command line as one argument.
 	pod := makePod("worker-2b", true,
-		container([]string{"bash", "-c"}, []string{"vllm serve model --max-num-seqs 256"}),
+		container([]string{"bash", "-c"}, []string{"vllm serve model --data-parallel-size 4 --max-num-seqs 256"}),
 	)
-	got := parsePodEngineCapacity(pod)
-	if got == nil || *got != 256 {
-		t.Errorf("MaxNumSeqs = %v, want 256", ptrStr(got))
+	got, ok := parsePodEngineCapacity(pod)
+	if want := (podCapacity{engine: 256, port: 1024}); !ok || got != want {
+		t.Errorf("capacity = %+v, %v, want %+v", got, ok, want)
 	}
 }
 
-func TestParsePodEngineCapacity_NoFlags_ReturnsNil(t *testing.T) {
-	pod := makePod("worker-3", true, container(nil, []string{"--model", "qwen"}))
-	if got := parsePodEngineCapacity(pod); got != nil {
-		t.Errorf("expected nil, got %+v", got)
+func TestParsePodEngineCapacity_NoFlags_NotFound(t *testing.T) {
+	pod := makePod("worker-3", true, container(nil, []string{"--model", "qwen", "-dp", "2"}))
+	if got, ok := parsePodEngineCapacity(pod); ok {
+		t.Errorf("expected no capacity, got %+v", got)
 	}
 }
 
-func TestParsePodEngineCapacity_NoContainers_ReturnsNil(t *testing.T) {
+func TestParsePodEngineCapacity_NoContainers_NotFound(t *testing.T) {
 	pod := makePod("worker-4", true)
-	if got := parsePodEngineCapacity(pod); got != nil {
-		t.Errorf("expected nil, got %+v", got)
+	if got, ok := parsePodEngineCapacity(pod); ok {
+		t.Errorf("expected no capacity, got %+v", got)
 	}
 }
 
@@ -297,6 +330,97 @@ func TestPodFirst_MultiRank(t *testing.T) {
 		if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 64 {
 			t.Errorf("rank %d: MaxNumSeqs = %v, want 64", i, ptrStr(got.MaxNumSeqs))
 		}
+	}
+}
+
+// TestDataParallelCapacity stamps one endpoint added before the pod event and
+// one added after it, covering both stamping paths.
+func TestDataParallelCapacity(t *testing.T) {
+	tests := []struct {
+		name         string
+		args         []string
+		rankByHeader bool
+		want         int64
+	}{
+		{name: "pod_endpoint_internal_lb", args: []string{"--data-parallel-size", "4", "--max-num-seqs", "64"}, want: 256},
+		{name: "pod_endpoint_hybrid_lb", args: []string{"-dph", "-dp", "16", "-dpl", "8", "--max-num-seqs", "64"}, want: 512},
+		{name: "pod_endpoint_external_lb", args: []string{"-dp", "4", "-dpn", "2", "--max-num-seqs", "64"}, want: 64},
+		{name: "pod_endpoint_external_lb_dashed", args: []string{"-dp", "4", "--data-parallel-rank=0", "--max-num-seqs", "64"}, want: 64},
+		{name: "pod_endpoint_external_lb_underscored", args: []string{"-dp", "4", "--data_parallel_rank=0", "--max-num-seqs", "64"}, want: 64},
+		{name: "pod_endpoint_hybrid_lb_underscored", args: []string{"--data_parallel_hybrid_lb", "-dp", "16", "-dpl", "8", "--max-num-seqs", "64"}, want: 512},
+		{name: "pod_endpoint_hybrid_lb_negated_underscored", args: []string{"-dph", "--no-data_parallel_hybrid_lb", "-dp", "16", "-dpl", "8", "--max-num-seqs", "64"}, want: 1024},
+		{name: "pod_endpoint_internal_lb_underscored", args: []string{"--data_parallel_size", "4", "--max_num_seqs=64"}, want: 256},
+		{name: "rank_endpoint", args: []string{"--data-parallel-size", "4", "--max-num-seqs", "64"}, rankByHeader: true, want: 64},
+		{name: "pod_endpoint_overflow_saturates", args: []string{"-dp", "2", "--max-num-seqs", strconv.FormatInt(math.MaxInt64, 10)}, want: math.MaxInt64},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, epH, podH := getHandlers(t)
+			newEndpoint := func(rank int) fwkdl.Endpoint {
+				ep := newRankEndpoint("dp-pod", rank)
+				ep.GetMetadata().RankByHeader = tt.rankByHeader
+				return ep
+			}
+			before, after := newEndpoint(0), newEndpoint(1)
+
+			if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, before)); err != nil {
+				t.Fatalf("epH.Extract: %v", err)
+			}
+			pod := makePod("dp-pod", true, container([]string{"vllm", "serve", "m"}, tt.args))
+			if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+				t.Fatalf("podH.Extract: %v", err)
+			}
+			if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, after)); err != nil {
+				t.Fatalf("epH.Extract: %v", err)
+			}
+
+			for _, ep := range []fwkdl.Endpoint{before, after} {
+				got, ok := readCapacity(ep)
+				if !ok {
+					t.Fatalf("%s: expected EngineCapacity attribute", ep.GetMetadata().ID.Name)
+				}
+				if got.MaxNumSeqs == nil || *got.MaxNumSeqs != tt.want {
+					t.Errorf("%s: MaxNumSeqs = %v, want %d", ep.GetMetadata().ID.Name, ptrStr(got.MaxNumSeqs), tt.want)
+				}
+			}
+		})
+	}
+}
+
+// TestDataParallelCapacity_EndpointBecomesRank covers a pod annotated with
+// llm-d.ai/data-parallel-size-local while it runs: the datastore keeps the
+// endpoint's ID, updates its metadata in place and sends an update event.
+func TestDataParallelCapacity_EndpointBecomesRank(t *testing.T) {
+	_, epH, podH := getHandlers(t)
+
+	ep := newRankEndpoint("dp-pod-flip", 0)
+	if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	pod := makePod("dp-pod-flip", true, container(nil, []string{"--data-parallel-size", "4", "--max-num-seqs", "64"}))
+	if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+	got, ok := readCapacity(ep)
+	if !ok {
+		t.Fatal("expected EngineCapacity attribute")
+	}
+	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 256 {
+		t.Fatalf("pod-level endpoint: MaxNumSeqs = %v, want 256", ptrStr(got.MaxNumSeqs))
+	}
+
+	meta := ep.GetMetadata().Clone()
+	meta.RankByHeader = true
+	ep.UpdateMetadata(meta)
+	if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	got, ok = readCapacity(ep)
+	if !ok {
+		t.Fatal("expected EngineCapacity attribute")
+	}
+	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 64 {
+		t.Errorf("rank endpoint: MaxNumSeqs = %v, want 64", ptrStr(got.MaxNumSeqs))
 	}
 }
 

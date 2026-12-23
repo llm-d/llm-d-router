@@ -73,12 +73,12 @@ var internalForwardingHeaders = map[string]bool{
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
-	// SGLang can override the request body's bootstrap and rank fields from headers.
-	"x-override-bootstrap-host":         true,
-	"x-override-bootstrap-port":         true,
-	"x-override-bootstrap-room":         true,
-	"x-override-routed-dp-rank":         true,
-	"x-override-disagg-prefill-dp-rank": true,
+
+	reqcommon.SGLangOverrideBootstrapHostHeaderKey:       true,
+	reqcommon.SGLangOverrideBootstrapPortHeaderKey:       true,
+	reqcommon.SGLangOverrideBootstrapRoomHeaderKey:       true,
+	reqcommon.SGLangOverrideRoutedDPRankHeaderKey:        true,
+	reqcommon.SGLangOverrideDisaggPrefillDPRankHeaderKey: true,
 }
 
 func isForwardableHeader(name string) bool {
@@ -246,6 +246,11 @@ type RequestContext struct {
 
 	TokenIDs          []uint32
 	MultimodalEntries []MultimodalEntry
+	// PreTokenized caches the immutable full-prompt PromptTokens built from
+	// TokenIDs and MultimodalEntries so conditional-decode, prefill, and decode
+	// share one value across outbound calls. Steps that overwrite TokenIDs or
+	// MultimodalEntries (render, replace-media-urls) clear this cache.
+	PreTokenized *reqcommon.PromptTokens
 	// MMPayload is the render step's mm_payload when render returned no
 	// kwargs_data for the entries: "none". Empty when the entries
 	// carry kwargs_data or render did not populate them.
@@ -260,10 +265,19 @@ type RequestContext struct {
 	// decode step. Populated by PrefillStep from the prefill response; consumed
 	// by the KV connector when building the decode request.
 	KVTransferParams map[string]any
+	// PrefillRan reports whether PrefillStep ran on this request,
+	// distinguishing P/D handoff from decode-only or encode->decode.
+	PrefillRan bool
 	// OmniStageInput is the opaque handoff token the previous omni-stage step
 	// returned; the next omni-stage step sends it as stage_input. Empty before
 	// the first downstream stage.
 	OmniStageInput string
+
+	// SGLangHTTPPrefillStream tracks the concurrent native HTTP prefill leg.
+	SGLangHTTPPrefillStream *SGLangPrefillStream
+	// SGLangInputTokens is nil when render could not count native input IDs.
+	SGLangInputTokens *int
+
 	// PrefillCachedTokens is the prompt-cache hit count the prefill worker
 	// reported, read from the details object its route documents:
 	// usage.prompt_tokens_details.cached_tokens, or
@@ -389,9 +403,6 @@ type VLLMGRPCRequest struct {
 	// PreparedPrompt owns the expanded token IDs and media from EncodeStep.
 	// It is nil when encode did not run or either field was empty.
 	PreparedPrompt *vllmwire.PreparedPrompt
-	// PrefillRan reports whether PrefillStep ran on this request,
-	// distinguishing P/D handoff from decode-only or encode->decode.
-	PrefillRan bool
 	// PrefillPromptTokens holds prefill's PromptInfo.num_prompt_tokens when
 	// reported, so DecodeStep can run the prompt_token_parity check.
 	PrefillPromptTokens *uint32
@@ -421,7 +432,14 @@ func (rc *RequestContext) CanRerunStep() bool {
 
 // ClosePrefillStream cancels and releases any active concurrent prefill stream.
 func (rc *RequestContext) ClosePrefillStream() {
-	if rc != nil && rc.GRPC != nil {
+	if rc == nil {
+		return
+	}
+	if rc.SGLangHTTPPrefillStream != nil {
+		rc.SGLangHTTPPrefillStream.Close()
+		rc.SGLangHTTPPrefillStream = nil
+	}
+	if rc.GRPC != nil {
 		rc.GRPC.closeStream()
 	}
 }

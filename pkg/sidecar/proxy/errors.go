@@ -37,6 +37,10 @@ var errPrefillAborted = errors.New("prefill response interrupted")
 
 var errPrefillResponseTooLarge = errors.New("prefill response exceeds size limit")
 
+// errDecodeHeaderTimeout ends a decode request whose response headers did not
+// arrive within Config.DecodeHeaderTimeout.
+var errDecodeHeaderTimeout = errors.New("decode response headers timed out")
+
 // JSON errors can contain payload values and client-supplied field paths.
 func jsonErrorForLog(err error) error {
 	var syntaxError *json.SyntaxError
@@ -62,13 +66,18 @@ func errorBadGateway(w http.ResponseWriter, r *http.Request) error {
 	return sendError(w, r, http.StatusBadGateway, reqcommon.InternalErrorMessage(errorRequestID(r)))
 }
 
-// errorRequestID returns the x-request-id of r for an error response, or "" if
-// it is missing or fails reqcommon.ValidRequestID.
+// canonicalRequestIDHeader is the key http.Header stores x-request-id under.
+// Reading through the canonical spelling skips the canonicalization, and its
+// allocation, that Header.Get performs on a lowercase key.
+var canonicalRequestIDHeader = http.CanonicalHeaderKey(reqcommon.RequestIDHeaderKey)
+
+// errorRequestID returns the x-request-id of r for an error response or a span
+// attribute, or "" if it is missing or fails reqcommon.ValidRequestID.
 func errorRequestID(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	if id := r.Header.Get(reqcommon.RequestIDHeaderKey); reqcommon.ValidRequestID(id) {
+	if id := r.Header.Get(canonicalRequestIDHeader); reqcommon.ValidRequestID(id) {
 		return id
 	}
 	return ""
@@ -79,8 +88,10 @@ func errorInternalServerError(w http.ResponseWriter, r *http.Request, err error)
 }
 
 // sendError writes msg in the error envelope of the API r was sent to. A path
-// that is not an inference route, which only the decoder catch-all serves, and
-// a request or URL net/http never produces both get the OpenAI envelope. gRPC
+// that is not an inference route, which only the decoder catch-all serves, gets
+// the envelope DetectAPIType picks for the full path, such as Anthropic for
+// /v1/messages/count_tokens. A
+// request or URL net/http never produces gets the OpenAI envelope. gRPC
 // requests receive a trailers-only gRPC status response.
 func sendError(w http.ResponseWriter, r *http.Request, status int, msg string) error {
 	if isGRPCRequest(r) {

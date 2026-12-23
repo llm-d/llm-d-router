@@ -785,7 +785,10 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 					}
 				}
 
-				mdPairs := []string{routing.PrefillEndpointHeader, prefillAddr}
+				mdPairs := []string{
+					routing.PrefillEndpointHeader, prefillAddr,
+					reqcommon.SGLangOverrideRoutedDPRankHeaderKey, "3",
+				}
 				if tc.extraHeaders != nil {
 					for k, v := range tc.extraHeaders(prefillAddr) {
 						mdPairs = append(mdPairs, k, v)
@@ -819,6 +822,9 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 				dCalls := decodeSrv.Calls()
 				require.Len(t, pCalls, 1)
 				require.Len(t, dCalls, 1)
+
+				assert.Empty(t, pCalls[0].Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
+				assert.Empty(t, dCalls[0].Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
 
 				// Prefill always uses unary /vllm.Inference/Generate even when client called GenerateStream.
 				assert.False(t, pCalls[0].Stream)
@@ -1126,6 +1132,7 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 			mdPairs := []string{
 				routing.EncoderEndpointsHeader, encSrv0.Addr() + "," + encSrv1.Addr(),
 				routing.DataParallelRankHeader, "3",
+				reqcommon.SGLangOverrideRoutedDPRankHeaderKey, "3",
 				reqcommon.RequestIDHeaderKey, testInboundRequestID,
 			}
 			if tc.withPrefill {
@@ -1151,6 +1158,7 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 			// of its own, or reject a rank it does not have.
 			for _, call := range append(append([]grpctest.VLLMCall{}, e0Calls...), e1Calls...) {
 				assert.Empty(t, call.Header.Get(routing.DataParallelRankHeader), "encoder request carries the decode rank")
+				assert.Empty(t, call.Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
 			}
 			if tc.useFeatures {
 				// Preprocessed features fan out one unary sub-request per item across encoders.
@@ -1184,6 +1192,7 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 			require.Len(t, dCalls, 1)
 			assert.True(t, dCalls[0].Stream)
 			assert.Equal(t, "3", dCalls[0].Header.Get(routing.DataParallelRankHeader))
+			assert.Empty(t, dCalls[0].Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
 
 			if tc.withPrefill {
 				pCalls := prefillSrv.Calls()

@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
@@ -78,6 +79,27 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: file-disc
 `
 
+	// fileDiscoverySyncerConfig returns the plugins and dataLayer block of
+	// fileDiscoveryConfig plus a plugin named syncer, defined by syncerPlugin.
+	// flowControl.crossReplica references it when flowControl is set, and
+	// dataLayer.crossReplica otherwise.
+	fileDiscoverySyncerConfig := func(syncerPlugin string, flowControl bool) string {
+		header, tail := "", "  crossReplica:\n    syncerPluginRef: syncer\n"
+		if flowControl {
+			header, tail = "featureGates:\n- flowControl\n", "flowControl:\n  crossReplica:\n    syncerPluginRef: syncer\n"
+		}
+		return editBase(t, "kind: EndpointPickerConfig\nplugins:\n- type: approx-prefix-cache-producer",
+			"kind: EndpointPickerConfig\n"+header+"plugins:\n- name: file-disc\n  type: file-discovery\n  parameters:\n    path: "+endpointsFile+
+				"\n- name: syncer\n  "+syncerPlugin+
+				"\n- type: approx-prefix-cache-producer") + `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-disc
+` + tail
+	}
+	const p2pSyncerPlugin = "type: p2p-syncer\n  parameters:\n    port: \"9010\""
+	const redisSyncerPlugin = "type: redis-syncer"
+
 	peersConfig := func(ref string) string {
 		return editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
 			"plugins:\n- name: peers\n  type: k8s-peer-discovery\n  parameters:\n    selector: app=epp\n    port: \"9002\"\n    namespace: peer-ns"+
@@ -88,6 +110,17 @@ func TestValidateConfig(t *testing.T) {
 	}
 
 	k8sDiscoveryConfig := kubernetesDiscoveryConfig(t)
+
+	evictionConfig := func(enableFlowControlGate bool) string {
+		var sb strings.Builder
+		if enableFlowControlGate {
+			sb.WriteString(editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n"))
+		} else {
+			sb.WriteString(validateConfigBase)
+		}
+		sb.WriteString("flowControl:\n  enableEviction: true\n")
+		return sb.String()
+	}
 
 	tests := []struct {
 		name                string
@@ -152,6 +185,28 @@ func TestValidateConfig(t *testing.T) {
 			wantErr:        "missing.yaml",
 		},
 		{
+			name:       "data_layer_p2p_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(p2pSyncerPlugin, false),
+			allowAlpha: true,
+			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+		},
+		{
+			name:       "flow_control_p2p_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(p2pSyncerPlugin, true),
+			allowAlpha: true,
+			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+		},
+		{
+			name:       "data_layer_redis_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(redisSyncerPlugin, false),
+			allowAlpha: true,
+		},
+		{
+			name:       "flow_control_redis_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(redisSyncerPlugin, true),
+			allowAlpha: true,
+		},
+		{
 			name:       "peer discovery references an undefined plugin",
 			configText: peersConfig("no-such-peers"),
 			poolName:   "epp",
@@ -176,6 +231,63 @@ func TestValidateConfig(t *testing.T) {
 			name:       "kubernetes_backed_discovery_plugin",
 			configText: k8sDiscoveryConfig,
 			allowAlpha: true,
+		},
+		{
+			name:       "eviction_enabled_without_allow_experimental_plugins",
+			configText: evictionConfig(true),
+			poolName:   "epp",
+			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
+		},
+		{
+			name:       "eviction_enabled_with_allow_experimental_plugins",
+			configText: evictionConfig(true),
+			poolName:   "epp",
+			allowAlpha: true,
+		},
+		{
+			name:       "eviction_enabled_with_flow_control_gate_off",
+			configText: evictionConfig(false),
+			poolName:   "epp",
+		},
+		{
+			name: "eviction_enabled_with_colliding_user_plugin_name",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- name: sheddable-eviction-filter
+  type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: sheddable-eviction-filter
+flowControl:
+  enableEviction: true
+`,
+			poolName:   "epp",
+			allowAlpha: true,
+		},
+		{
+			name: "eviction_enabled_with_colliding_user_plugin_name_without_flag",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- name: sheddable-eviction-filter
+  type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: sheddable-eviction-filter
+flowControl:
+  enableEviction: true
+`,
+			poolName: "epp",
+			wantErr:  "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
 		},
 	}
 
@@ -216,15 +328,29 @@ func TestValidateConfig(t *testing.T) {
 // into the exit code: a nil error exits 0 and any error exits 1.
 func TestRunValidateConfig(t *testing.T) {
 	tests := []struct {
-		name       string
-		configText string
-		args       []string
-		wantErr    string
+		name         string
+		configText   string
+		fileRevision string
+		args         []string
+		wantErr      string
 	}{
 		{
 			name:       "valid config",
 			configText: validateConfigBase,
 			args:       []string{"--pool-name=epp"},
+		},
+		{
+			name:         "matching_startup_revision",
+			configText:   validateConfigBase,
+			fileRevision: "expected",
+			args:         []string{"--pool-name=epp", "--watch-config-file"},
+		},
+		{
+			name:         "stale_startup_revision",
+			configText:   validateConfigBase,
+			fileRevision: "stale",
+			args:         []string{"--pool-name=epp", "--watch-config-file"},
+			wantErr:      `expected startup config revision "expected", found revision "stale"`,
 		},
 		{
 			name:       "invalid config",
@@ -242,6 +368,17 @@ func TestRunValidateConfig(t *testing.T) {
 			configText: kubernetesDiscoveryConfig(t),
 			args:       []string{"--allow-experimental-plugins", "--ha-enable-leader-election"},
 		},
+		{
+			name:       "eviction_enabled_without_allow_experimental_plugins",
+			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
+			args:       []string{"--pool-name=epp"},
+			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
+		},
+		{
+			name:       "eviction_enabled_with_allow_experimental_plugins",
+			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
+			args:       []string{"--pool-name=epp", "--allow-experimental-plugins=true"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -250,10 +387,22 @@ func TestRunValidateConfig(t *testing.T) {
 			// gets its own arguments and a fresh flag set.
 			origArgs, origFlags := os.Args, pflag.CommandLine
 			t.Cleanup(func() { os.Args, pflag.CommandLine = origArgs, origFlags })
-			os.Args = append([]string{"epp", "--validate-config", "--tracing=false", "--config-text=" + tc.configText}, tc.args...)
+			ctx := t.Context()
+			configArg := "--config-text=" + tc.configText
+			if tc.fileRevision != "" {
+				t.Setenv("EPP_STARTUP_CONFIG_REVISION", "expected")
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				config := "# llm-d-startup-config-revision: " + tc.fileRevision + "\n" + tc.configText
+				require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+				configArg = "--config-file=" + path
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+			}
+			os.Args = append([]string{"epp", "--validate-config", "--tracing=false", configArg}, tc.args...)
 			pflag.CommandLine = pflag.NewFlagSet("epp", pflag.ContinueOnError)
 
-			err := NewRunner().Run(context.Background())
+			err := NewRunner().Run(ctx)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				return

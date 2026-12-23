@@ -271,7 +271,9 @@ func convertToInferenceRequestBody(pbReq *pb.GenerateRequest, logger logr.Logger
 			Completions: &fwkrequest.CompletionsRequest{
 				Prompt: fwkrequest.Prompt{Raw: pbReq.GetText()},
 			},
-			Payload: fwkrequest.PayloadProto{Message: pbReq},
+			Payload:              fwkrequest.PayloadProto{Message: pbReq},
+			HasMedia:             pbReq.GetMmInputs() != nil,
+			TruncatePromptTokens: pbReq.GetSamplingParams() != nil && pbReq.GetSamplingParams().TruncatePromptTokens != nil,
 		}
 	case *pb.GenerateRequest_Tokenized:
 		tokenized := pbReq.GetTokenized()

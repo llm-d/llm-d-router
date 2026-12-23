@@ -60,6 +60,26 @@ syncCrossReplicaState: false to keep either local).
 {{- end -}}
 {{- end -}}
 
+{{/*
+Whether EPP runs with the flowControl feature gate. Matches the EPP: the last
+entry wins, and --feature-gates entries apply after the config's featureGates.
+*/}}
+{{- define "llm-d-router.crossReplica.flowControlEnabled" -}}
+{{- $gates := .config.featureGates | default list -}}
+{{- $eppFlags := include "llm-d-router.epp.flags" .root | fromYaml -}}
+{{- with index $eppFlags "feature-gates" -}}
+  {{- $gates = concat $gates (splitList "," (toString .)) -}}
+{{- end -}}
+{{- $enabled := false -}}
+{{- range $gates -}}
+  {{- $parts := splitList "=" . -}}
+  {{- if eq (first $parts) "flowControl" -}}
+    {{- $enabled = or (eq (len $parts) 1) (has (index $parts 1 | trim | lower) (list "1" "t" "true")) -}}
+  {{- end -}}
+{{- end -}}
+{{- $enabled -}}
+{{- end -}}
+
 {{/* Augment the selected config without changing its scheduling profile. */}}
 {{- define "llm-d-router.crossReplica.config" -}}
 {{- $root := .root -}}
@@ -78,6 +98,10 @@ syncCrossReplicaState: false to keep either local).
 {{- $dataLayer := $config.dataLayer | default dict -}}
 {{- if hasKey $dataLayer "crossReplica" -}}
   {{- fail "selected EPP config already configures crossReplica; configure it manually or use router.epp.crossReplica" -}}
+{{- end -}}
+{{- $flowControl := $config.flowControl | default dict -}}
+{{- if hasKey $flowControl "crossReplica" -}}
+  {{- fail "selected EPP config already configures flowControl.crossReplica; configure it manually or use router.epp.crossReplica" -}}
 {{- end -}}
 {{- if eq $type "p2p" -}}
   {{- $port := include "llm-d-router.crossReplica.p2pPort" $root -}}
@@ -142,6 +166,10 @@ syncCrossReplicaState: false to keep either local).
   {{- $_ := set $config "plugins" (append $plugins (dict "type" "redis-syncer" "parameters" $parameters)) -}}
   {{- $_ := set $dataLayer "crossReplica" (dict "syncerPluginRef" "redis-syncer" "syncInterval" $syncInterval "publishTimeout" $publishTimeout) -}}
   {{- $_ := set $config "dataLayer" $dataLayer -}}
+{{- end -}}
+{{- if eq (include "llm-d-router.crossReplica.flowControlEnabled" .) "true" -}}
+  {{- $_ := set $flowControl "crossReplica" $dataLayer.crossReplica -}}
+  {{- $_ := set $config "flowControl" $flowControl -}}
 {{- end -}}
 {{- toYaml $config -}}
 {{- end -}}

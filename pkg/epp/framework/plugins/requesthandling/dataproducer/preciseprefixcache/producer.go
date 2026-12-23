@@ -83,15 +83,17 @@ type PluginConfig struct {
 }
 
 var (
-	_ fwkrh.DataProducer          = &Producer{}
-	_ fwkrh.RequestAbandoned      = &Producer{}
-	_ fwkrh.ResponseBodyProcessor = &speculativeLifecycleReleaser{}
-	_ plugin.StateDumper          = &Producer{}
+	_ fwkrh.DataProducer                = &Producer{}
+	_ fwkrh.RequestAbandoned            = &Producer{}
+	_ fwkrh.ResponseBodyProcessor       = &speculativeLifecycleReleaser{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &speculativeLifecycleReleaser{}
+	_ plugin.StateDumper                = &Producer{}
 )
 
 // subscriberManager is the subset of kvevents.SubscriberManager the producer
 // relies on, narrowed so tests can substitute a fake.
 type subscriberManager interface {
+	srckvevents.SubscriberLookup
 	EnsureSubscriber(
 		ctx context.Context,
 		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
@@ -133,6 +135,7 @@ type Producer struct {
 	// Plugin-lifetime, not request-scoped: SubscriberManager binds each
 	// subscriber's goroutine to the ctx passed at registration.
 	subscriberCtx context.Context
+
 	// sharedEvents is the index consumer bound to the kv-events-source named
 	// by kvEventsSourceRef; nil when the producer subscribes on its own.
 	sharedEvents *kvevents.Pool
@@ -262,6 +265,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	if shared {
 		sharedEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
 		indexer.SetCacheFormats(sharedEvents.CacheFormats())
+		sharedEvents.SetEventFreshness(indexer.EventFreshness())
 	} else {
 		if kc := config.KVEventsConfig; kc.IndexSlidingWindowGroups && kc.WindowIndexConfig == nil &&
 			config.IndexerConfig.KVBlockIndexConfig != nil {
@@ -277,6 +281,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 			return nil, fmt.Errorf("failed to create KV-events pool: %w", err)
 		}
 		indexer.SetCacheFormats(pool.CacheFormats())
+		pool.SetEventFreshness(indexer.EventFreshness())
 		pool.Start(ctx)
 
 		subscribersManager = kvevents.NewSubscriberManager(pool)

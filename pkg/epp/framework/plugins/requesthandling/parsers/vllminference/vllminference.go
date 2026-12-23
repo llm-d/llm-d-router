@@ -216,8 +216,10 @@ func convertGenerateRequest(req *vllmwire.Request, stream bool) (*fwkrequest.Inf
 			CacheSalt: string(salt),
 			Features:  features,
 		},
-		MaxOutputTokens: maxTokens,
-		Stream:          stream,
+		MaxOutputTokens:      maxTokens,
+		Stream:               stream,
+		HasMedia:             req.HasMedia(),
+		TruncatePromptTokens: req.HasTruncatePromptTokens(),
 	}, nil
 }
 
