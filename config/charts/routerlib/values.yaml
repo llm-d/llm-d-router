@@ -602,7 +602,8 @@ coordinator:
 
   # The coordinator config (coordinator.yaml), rendered as YAML. See config/coordinator/coordinator.yaml
   # for every key. server.listen_addr, server.metrics_port and server.secure_serving come from the
-  # values above, gateway.auth_secret_file defaults to the router.callerAuth Secret when one is set, and
+  # values above, and server.loopback from frontend when it is enabled.
+  # gateway.auth_secret_file defaults to the router.callerAuth Secret when one is set, and
   # params.address of a render step defaults to the render Service when renderService.enabled is true.
   # gateway.address defaults to this release's proxy, port gatewayPort, in the standalone chart. The
   # gateway chart requires it.
@@ -658,3 +659,40 @@ coordinator:
   podAnnotations: {}
   podSecurityContext: {}
   securityContext: {}
+
+  # Engine frontend (the vLLM Rust server or sgl-router). Runs as a native
+  # sidecar (init container with restartPolicy: Always, Kubernetes 1.29+), so
+  # the kubelet starts it before the Coordinator and stops it after the
+  # Coordinator exits. The chart sets server.loopback in the Coordinator config
+  # from engine, port and callbackPort.
+  frontend:
+    enabled: false
+    # vllm requires config.pipeline.worker_protocol: grpc. sglang requires http,
+    # the default, and config.pipeline.kv_connector: kv-sglang.
+    engine: vllm
+    # Ports on 127.0.0.1. The chart does not pass them to the frontend: set them
+    # in args. The frontend listens on port and sends generation requests to the
+    # Coordinator on callbackPort.
+    port: 8000
+    callbackPort: 8001
+    # registry, repository and tag (or digest) are required.
+    image:
+      registry: ""
+      repository: ""
+      tag: ""
+      digest: ""
+      pullPolicy: IfNotPresent
+    command: []
+    args: []
+    # No probe by default: the kubelet cannot reach 127.0.0.1 in the pod with an
+    # httpGet, tcpSocket or grpc probe. The Coordinator starts only after
+    # startupProbe passes, so the probe must not depend on the Coordinator, as
+    # /health_generate does.
+    startupProbe: {}
+    livenessProbe: {}
+    securityContext: {}
+    resources: {}
+    env: []
+    volumeMounts: []
+    volumes: []
+    initContainers: []
