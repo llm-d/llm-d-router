@@ -33,9 +33,16 @@ import (
 // scheduling hook: the cycle fails with an internal error that names the
 // plugin, the panic is counted, and the next cycle runs normally.
 func TestSchedulePluginPanicFailsTheCycle(t *testing.T) {
-	for _, extensionPoint := range []string{filterExtensionPoint, scorerExtensionPoint, pickerExtensionPoint,
-		profilePickerExtensionPoint, processProfilesResultsExtensionPoint} {
-		t.Run(extensionPoint, func(t *testing.T) {
+	tests := []struct{ name, extensionPoint string }{
+		{"filter", filterExtensionPoint},
+		{"scorer", scorerExtensionPoint},
+		{"picker", pickerExtensionPoint},
+		{"profile_picker", profilePickerExtensionPoint},
+		{"process_profiles_results", processProfilesResultsExtensionPoint},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			extensionPoint := tt.extensionPoint
 			resetSchedulerMetrics(t)
 			plugin := &panicPlugin{panicIn: extensionPoint}
 			profile := NewSchedulerProfile().WithFilters(plugin).WithScorers(NewWeightedScorer(plugin, 1)).WithPicker(plugin)
