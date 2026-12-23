@@ -22,8 +22,9 @@ limitations under the License.
 // registry/managedqueue.go and queue/priorityqueue.go); caller- and plugin-supplied values are
 // validated at the boundary and surfaced as errors; long-lived goroutines defer
 // utilruntime.HandleCrashWithLogger so an unknown bug is logged with component context before the
-// process exits. Recover-and-continue is not used: a goroutine that panicked mid-mutation cannot
-// prove its state is consistent.
+// process exits. Recover-and-continue is limited to the ordering and eviction policies the two queues
+// call (see internal/policyguard): each call is recovered on its own, so the queue operation around it
+// completes. Elsewhere, a goroutine that panicked mid-mutation cannot prove its state is consistent.
 //
 // If SafeQueue ever becomes an injectable extension point again, queue-reported stats become
 // plugin output and accounting must move to booked-charge, settle-at-most-once validation at the

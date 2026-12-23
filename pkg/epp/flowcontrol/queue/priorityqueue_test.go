@@ -454,6 +454,64 @@ func assertHeapProperty(t *testing.T, q *priorityQueue, msgAndArgs ...any) {
 	}
 }
 
+// TestPriorityQueue_PolicyPanic lets the policy start to panic on every subset of the queued items, then reorders the
+// heap with each operation. Exactly the items of the comparisons it panicked in fail: Peek never offers them and Cleanup
+// returns them. The others are dispatched in order.
+func TestPriorityQueue_PolicyPanic(t *testing.T) {
+	t.Parallel()
+	ids := []string{"1", "2", "3", "4", "5", "6", "7"}
+	now := time.Now()
+	for _, op := range []string{"add", "remove", "cleanup"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			for subset := range 1 << len(ids) {
+				bad, wantFailed := map[string]bool{}, []string{}
+				q := New(&mocks.MockOrderingPolicy{LessFunc: func(a, b flowcontrol.QueueItemAccessor) bool {
+					idA, idB := a.OriginalRequest().ID(), b.OriginalRequest().ID()
+					if bad[idA] || bad[idB] {
+						wantFailed = append(wantFailed, idA, idB)
+						panic("no deadline")
+					}
+					return enqueueTimePolicy.Less(a, b)
+				}})
+				for i, id := range ids {
+					q.Add(itemAt(10, id, now.Add(time.Duration(i)*time.Second)))
+				}
+				for i, id := range ids {
+					bad[id] = subset>>i&1 == 1
+				}
+
+				want := ids[1:]
+				switch op {
+				case "add":
+					q.Add(itemAt(10, "0", now.Add(-time.Second)))
+					want = append([]string{"0"}, ids...)
+				case "remove":
+					_, err := q.Remove(q.Peek().Handle())
+					require.NoError(t, err)
+				case "cleanup":
+					q.Cleanup(func(item flowcontrol.QueueItemAccessor) bool { return item.OriginalRequest().ID() == "1" })
+				}
+
+				var dispatched []string
+				for head := q.Peek(); head != nil; head = q.Peek() {
+					_, err := q.Remove(head.Handle())
+					require.NoError(t, err)
+					dispatched = append(dispatched, head.OriginalRequest().ID())
+				}
+				left := q.Cleanup(func(flowcontrol.QueueItemAccessor) bool { return false })
+				failed := make([]string, len(left))
+				for i, item := range left {
+					failed[i] = item.OriginalRequest().ID()
+				}
+				require.IsIncreasing(t, dispatched, "subset %b", subset)
+				require.ElementsMatch(t, wantFailed, failed, "subset %b", subset)
+				require.ElementsMatch(t, want, append(dispatched, failed...), "subset %b", subset)
+			}
+		})
+	}
+}
+
 // TestPriorityQueue_ByteSize_BookedAtAdd verifies that byte accounting settles against the size
 // booked at Add time. A caller-implemented FlowControlRequest whose ByteSize() changes between Add
 // and removal must not be able to drift the queue's byte counter.
