@@ -33,7 +33,6 @@ import (
 	"github.com/spf13/pflag"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/leaderelection"
 	ctrl "sigs.k8s.io/controller-runtime"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -340,7 +339,7 @@ func (opts *Options) Complete() error {
 		opts.EndpointSelector = selector
 	}
 
-	opts.EndpointTargetPorts = removeDuplicatePorts(opts.EndpointTargetPorts)
+	opts.EndpointTargetPorts = engine.RemoveDuplicatePorts(opts.EndpointTargetPorts)
 
 	if opts.GRPCMaxRecvMsgSizeStr != "" {
 		s := engine.SanitizeSizeString(opts.GRPCMaxRecvMsgSizeStr)
@@ -566,19 +565,6 @@ func (opts *Options) Validate() error {
 
 	// Validate logging options.
 	return opts.LoggingOptions.Validate()
-}
-
-func removeDuplicatePorts(ports []int) []int {
-	seen := sets.NewInt()
-	unique := make([]int, 0, len(ports))
-
-	for _, val := range ports {
-		if !seen.Has(val) {
-			unique = append(unique, val)
-			seen.Insert(val)
-		}
-	}
-	return unique
 }
 
 // TLSMinVersionValue returns the parsed uint16 TLS min version.
