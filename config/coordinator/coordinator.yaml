@@ -321,6 +321,23 @@ pipeline:
   # env: COORDINATOR_PIPELINE_FORCE_STREAM_DELIVERY
   # force_stream_delivery: buffered
 
+  # decode_header_timeout bounds how long a decode or conditional-decode call
+  # waits for its response headers when the worker streams the reply: for a
+  # streaming request, and for the forced attempt of a non-streaming one (see
+  # force_stream). vLLM sends the headers when it accepts the request, so a
+  # worker that sends none in time is hung. gateway.timeout has to be longer,
+  # because it also covers the generation of a non-streaming reply.
+  # The wait includes the time that EPP holds the call in its flow-control
+  # queue. SGLang sends the headers with the first token, so the wait then
+  # includes the time to first token, and kv-sglang decode calls, which run
+  # alongside prefill, are not bounded. Neither are gRPC calls.
+  # When the time is up the client gets a 502, as on gateway.timeout. EPP's
+  # endpoint-health-filter counts the call toward ejecting the worker when its
+  # stallDuration is shorter than this timeout.
+  # The default 0 leaves the wait to gateway.timeout.
+  # env: COORDINATOR_PIPELINE_DECODE_HEADER_TIMEOUT
+  # decode_header_timeout: 0s
+
   # max_step_reruns sets how many times one request can run a failed step
   # again. The default 0 disables re-runs. The pipeline runs steps again
   # before a response byte reaches the client when a vllm.Inference gRPC
