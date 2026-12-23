@@ -113,12 +113,12 @@ type (
 		// for multi-port pools whose ranks share one scraped /metrics port.
 		FilterByRank bool `json:"filterByRank,omitempty"`
 		// EngineConfigs defines metric specifications for specific engine types.
-		// Built-in configs (vLLM, SGLang, ATOM, TokenSpeed, trtllm-serve, triton-tensorrt-llm, triton) are automatically appended if not explicitly defined.
+		// Built-in configs (vLLM, SGLang, ATOM, TokenSpeed, Glyd, trtllm-serve, triton-tensorrt-llm, triton) are automatically appended if not explicitly defined.
 		EngineConfigs []engineConfigParams `json:"engineConfigs"`
 	}
 )
 
-// Default engine configurations for vLLM, SGLang, ATOM, TokenSpeed, trtllm-serve, triton-tensorrt-llm, and triton.
+// Default engine configurations for vLLM, SGLang, ATOM, TokenSpeed, Glyd, trtllm-serve, triton-tensorrt-llm, and triton.
 var defaultEngineConfigs = []engineConfigParams{
 	{ //#nosec G101 -- CacheTotalTokensSpec names a metric, not a credential
 		Name:                 "vllm",
@@ -259,6 +259,19 @@ var defaultEngineConfigs = []engineConfigParams{
 		// TokenSpeed describes kv_cache_usage_perc as a 0-1 fraction
 		// (collector.py:190-193), which is the unit KVCacheUtilizationScorer
 		// assumes when it scores 1 - KVCacheUsagePercent.
+	},
+	{ //#nosec G101 -- CacheTotalTokensSpec names a metric, not a credential
+		Name:                "glyd",
+		QueuedRequestsSpec:  "glyd_queue_depth",
+		RunningRequestsSpec: "glyd_sequences_running",
+		KVUsageSpec:         "glyd_kv_cache_usage_ratio",
+		// Glyd exports no metric that names its loaded adapters.
+		LoRASpec: "",
+		// Both info families carry vLLM's label names. The second is present once
+		// the server holds an evicted block in host memory.
+		CacheInfoSpec:             "glyd_cache_config_info",
+		CacheTotalTokensSpec:      "glyd_kv_offload_config_info",
+		CacheTotalTokensLabelName: "cpu_kv_cache_size_tokens",
 	},
 	// "triton" defines standard Triton Inference Server metrics configuration for non-LLM workloads
 	// (e.g. classic ML/DL models serving KServe v2 protocols).

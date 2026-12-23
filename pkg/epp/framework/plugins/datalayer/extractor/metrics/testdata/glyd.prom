@@ -1,0 +1,15 @@
+# HELP glyd_queue_depth Sequences waiting for room in the scheduler.
+# TYPE glyd_queue_depth gauge
+glyd_queue_depth 10
+# HELP glyd_sequences_running Sequences the scheduler is running.
+# TYPE glyd_sequences_running gauge
+glyd_sequences_running 2
+# HELP glyd_kv_cache_usage_ratio Used pages of the KV cache over all of them (0 to 1).
+# TYPE glyd_kv_cache_usage_ratio gauge
+glyd_kv_cache_usage_ratio 0.5
+# HELP glyd_cache_config_info The KV cache's shape for a router's prefix index: block_size, a block's tokens; num_gpu_blocks, the blocks the whole cache holds.
+# TYPE glyd_cache_config_info gauge
+glyd_cache_config_info{block_size="16",num_gpu_blocks="1024"} 1
+# HELP glyd_kv_offload_config_info The host tier's room for a router: cpu_kv_cache_size_tokens, the tokens of KV blocks it holds at its limit.
+# TYPE glyd_kv_offload_config_info gauge
+glyd_kv_offload_config_info{cpu_kv_cache_size_tokens="13104"} 1
