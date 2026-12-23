@@ -108,6 +108,7 @@ func TestLoadConfig_ExampleFile(t *testing.T) {
 
 	assert.Equal(t, "kv-nixl", cfg.coordinator.Pipeline.KVConnector)
 	assert.Equal(t, "/config/default-plugins.yaml", cfg.engine.ConfigFile)
+	assert.True(t, cfg.engine.AllowExperimentalPlugins)
 	assert.Equal(t, "app=my-model-server", cfg.engine.EndpointSelector.String())
 	assert.Equal(t, []int{8000}, cfg.engine.EndpointTargetPorts)
 
@@ -120,7 +121,8 @@ func TestLoadConfig_ExampleFile(t *testing.T) {
 // file with those values set loads the same config as the file as it is.
 func TestLoadConfig_ExampleFileDefaults(t *testing.T) {
 	// The default of server.max_request_body_size depends on the memory limit.
-	t.Cleanup(func() { debug.SetMemoryLimit(debug.SetMemoryLimit(math.MaxInt64)) })
+	previous := debug.SetMemoryLimit(math.MaxInt64)
+	t.Cleanup(func() { debug.SetMemoryLimit(previous) })
 
 	want, err := loadConfig(exampleFile)
 	require.NoError(t, err)
