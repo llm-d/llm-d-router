@@ -48,7 +48,8 @@ func resetPullMetrics() {
 }
 
 // newTrackingProducer builds a producer through the factory with
-// trackInFlightPulls set and fresh gauges.
+// trackInFlightPulls set and fresh gauges, and adds pod-b, the source pull and
+// pullBlocks pull from.
 func newTrackingProducer(t *testing.T, name string) *trackingProducer {
 	t.Helper()
 	resetPullMetrics()
@@ -56,9 +57,11 @@ func newTrackingProducer(t *testing.T, name string) *trackingProducer {
 	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
 	t.Cleanup(cancel)
 	dec := json.NewDecoder(strings.NewReader(`{"trackInFlightPulls": true}`))
-	p, err := PluginFactory(name, dec, utils.NewTestHandle(ctx))
+	plug, err := PluginFactory(name, dec, utils.NewTestHandle(ctx))
 	require.NoError(t, err)
-	return p.(*trackingProducer)
+	p := plug.(*trackingProducer)
+	extract(t, p, fwkdl.EventAddOrUpdate, sourceEndpoint())
+	return p
 }
 
 // pull runs Produce and PreRequest for a request whose best source, pod-b,
@@ -338,6 +341,7 @@ func TestInFlightPulls_WithTTFTByDecision(t *testing.T) {
 	require.NoError(t, err)
 	p, ok := built.(*trackingProducer)
 	require.True(t, ok, "both options keep the pull release hooks")
+	extract(t, p, fwkdl.EventAddOrUpdate, sourceEndpoint())
 
 	received := time.Unix(1000, 0)
 	end := &fwkrh.Response{
@@ -495,6 +499,23 @@ func TestInFlightPulls_LateAcquireNotCounted(t *testing.T) {
 	requirePulls(t, "test", 1)
 	p.ResponseBody(ctx, live, chunk(true, false), nil)
 	requirePulls(t, "test", 0)
+}
+
+// A source deleted or replaced before Produce picks it from the scheduler's
+// older candidates is not counted: the pull dials an address the tracker no
+// longer holds.
+func TestInFlightPulls_StaleCandidateNotCounted(t *testing.T) {
+	p := newTrackingProducer(t, "test")
+	old := sourceEndpoint()
+	extract(t, p, fwkdl.EventAddOrUpdate, old)
+	extract(t, p, fwkdl.EventDelete, old)
+	pull(t, p.Producer, "req-deleted")
+	requireNoSeries(t)
+
+	replacement := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: fwkdl.ID{Name: "pod-b"}, Address: "10.0.0.3", Port: "8080"}, nil)
+	extract(t, p, fwkdl.EventAddOrUpdate, replacement)
+	pull(t, p.Producer, "req-replaced")
+	requireNoSeries(t)
 }
 
 // Both gauges are registered, and a second registration is not an error.
