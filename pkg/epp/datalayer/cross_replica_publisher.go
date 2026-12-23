@@ -236,8 +236,8 @@ func (p *crossReplicaPublisher) finishDelete(key types.NamespacedName, gen *endp
 }
 
 // enqueueImports queues peer snapshots for endpoints that a Set or SetBatch
-// of contributor i just published, skipping endpoints whose generation
-// changed meanwhile.
+// of contributor i just published in full or in part, skipping endpoints whose
+// generation changed meanwhile.
 func (p *crossReplicaPublisher) enqueueImports(i int, gens map[types.NamespacedName]*endpointGen, failures map[string]error) {
 	w := p.importer(i)
 	if w == nil {
@@ -247,7 +247,8 @@ func (p *crossReplicaPublisher) enqueueImports(i int, gens map[types.NamespacedN
 	defer p.mu.RUnlock()
 	for key, gen := range gens {
 		endpointID := key.String()
-		if _, failed := failures[endpointID]; failed || p.gens[key] != gen {
+		var partial *fwkdl.PartialPublishError
+		if err, failed := failures[endpointID]; (failed && !errors.As(err, &partial)) || p.gens[key] != gen {
 			continue
 		}
 		w.enqueue(endpointID, gen)
