@@ -243,24 +243,27 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRead {
 	r := io.Reader(req.Body)
 	// maxBuf bounds buffer growth: the declared length, or one byte past the
-	// size limit, whichever is smaller. A negative value is unbounded.
+	// size limit, whichever is smaller. A non-positive value is unbounded.
 	maxBuf := req.ContentLength
 	if limit := eng.MaxRequestBodySize(); limit > 0 {
 		r = io.LimitReader(r, int64(limit)+1)
-		if maxBuf < 0 || maxBuf > int64(limit)+1 {
+		if maxBuf <= 0 || maxBuf > int64(limit)+1 {
 			maxBuf = int64(limit) + 1
 		}
 	}
 	out := bodyRead{body: make([]byte, 0, min(max(req.ContentLength, 0), maxPrealloc))}
-	var probe [1]byte
+	var probe []byte
 	for {
 		dst := out.body[len(out.body):cap(out.body)]
 		if len(dst) == 0 {
-			if req.ContentLength < 0 || int64(len(out.body)) == req.ContentLength {
+			if req.ContentLength <= 0 || int64(len(out.body)) == req.ContentLength {
 				// The body may be complete, and a reader can return the last byte
 				// with a nil error and io.EOF on the next read, so look for more
 				// without growing the buffer.
-				dst = probe[:]
+				if probe == nil {
+					probe = make([]byte, 1)
+				}
+				dst = probe
 			} else {
 				out.body = growBody(out.body, maxBuf)
 				dst = out.body[len(out.body):cap(out.body)]

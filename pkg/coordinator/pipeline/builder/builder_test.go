@@ -499,3 +499,243 @@ func TestBuildAppliesMaxStepReruns(t *testing.T) {
 		})
 	}
 }
+
+// TestBuild_KVConnectorParams checks pipeline.kv_connector_params from YAML to the
+// prefill wire; kv's TestBuild_KVConnectorParams owns the decode matrix.
+func TestBuild_KVConnectorParams(t *testing.T) {
+	const prefillDecode = `
+  steps:
+    - type: prefill
+    - type: decode
+`
+	sglang := func(block string) string {
+		return "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:" + block + "\n" + prefillDecode
+	}
+	tests := []struct {
+		name     string
+		yaml     string
+		envPort  string
+		wantPort int // 0: no bootstrap_port on the prefill request
+		wantErr  string
+	}{
+		{name: "pipeline_bootstrap_port", yaml: sglang("\n    bootstrap_port: 9100"), wantPort: 9100},
+		{name: "env_overrides_yaml_port", yaml: sglang("\n    bootstrap_port: 9100"), envPort: "9200", wantPort: 9200},
+		{name: "env_port_without_params", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, envPort: "9200", wantPort: 9200},
+		{
+			name: "env_port_does_not_apply_to_step_override",
+			yaml: "pipeline:\n  kv_connector: kv-nixl\n  steps:\n" +
+				"    - type: prefill\n      params: {kv_connector: kv-sglang}\n    - type: decode\n      params: {kv_connector: kv-sglang}\n",
+			envPort: "9200", wantPort: 8998,
+		},
+		{name: "env_port_out_of_range", yaml: sglang("\n    bootstrap_port: 9100"), envPort: "65536", wantErr: "pipeline: kv_connector_params.bootstrap_port must be 1-65535"},
+		{name: "default_without_params", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, wantPort: 8998},
+		{name: "null_params_same_as_absent", yaml: sglang(""), wantPort: 8998},
+		{name: "empty_params_same_as_absent", yaml: sglang(" {}"), wantPort: 8998},
+		{
+			name: "step_with_different_connector_gets_no_params",
+			yaml: "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params: {bootstrap_port: 9100}\n  steps:\n" +
+				"    - type: prefill\n      params: {kv_connector: kv-nixl}\n    - type: decode\n      params: {kv_connector: kv-nixl}\n",
+		},
+		{name: "quoted_numeric_port", yaml: sglang("\n    bootstrap_port: \"9100\""), wantPort: 9100},
+		{
+			name:    "params_with_kv_nixl_rejected",
+			yaml:    "pipeline:\n  kv_connector: kv-nixl\n  kv_connector_params:\n    bootstrap_port: 9100\n" + prefillDecode,
+			wantErr: "kv-nixl takes no parameters, got [bootstrap_port]",
+		},
+		{
+			// Pipeline params are validated even when no step builds the connector.
+			name:    "bad_params_rejected_without_kv_steps",
+			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params:\n    bootstrap_port: 0\n  steps:\n    - type: decode\n      params:\n        kv_connector: kv-nixl\n",
+			wantErr: "pipeline: kv_connector_params.bootstrap_port must be 1-65535",
+		},
+		{
+			name:    "step_kv_connector_params_rejected",
+			yaml:    "pipeline:\n  kv_connector: kv-sglang\n  steps:\n    - type: prefill\n      params:\n        kv_connector_params: {bootstrap_port: 9200}\n    - type: decode\n",
+			wantErr: "prefill: kv_connector_params is not a step parameter; set pipeline.kv_connector_params",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("SGLANG_BOOTSTRAP_PORT", "")
+			t.Setenv("COORDINATOR_PIPELINE_KV_CONNECTOR_PARAMS_BOOTSTRAP_PORT", tt.envPort)
+
+			var mu sync.Mutex
+			var prefillKV map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhasePrefill {
+					mu.Lock()
+					prefillKV, _ = body[reqcommon.FieldKVTransferParams].(map[string]any)
+					mu.Unlock()
+				}
+				_, _ = w.Write([]byte(`{"choices":[]}`))
+			}))
+			defer srv.Close()
+
+			p, err := Build(loadYAML(t, tt.yaml), gateway.New(config.GatewayConfig{Address: srv.URL}))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Build() error = %v, want it to contain %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Build(): %v", err)
+			}
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath:     reqcommon.PathChatCompletions,
+				Body:             map[string]any{"model": "m", "messages": []any{map[string]any{"role": "user", "content": "hi"}}},
+				KVTransferParams: map[string]any{},
+				ResponseWriter:   httptest.NewRecorder(),
+			}
+			if err := p.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if prefillKV == nil {
+				t.Fatal("prefill request carried no kv_transfer_params")
+			}
+			got, present := prefillKV["bootstrap_port"]
+			switch {
+			case tt.wantPort == 0 && present:
+				t.Errorf("bootstrap_port = %v, want it absent", got)
+			case tt.wantPort != 0 && got != float64(tt.wantPort):
+				t.Errorf("bootstrap_port = %v, want %d", got, tt.wantPort)
+			}
+		})
+	}
+}
+
+type sglangStep string
+
+func (s sglangStep) Name() string                                          { return string(s) }
+func (sglangStep) KVConnectorName() string                                 { return kv.SGLang }
+func (sglangStep) Execute(context.Context, *pipeline.RequestContext) error { return nil }
+
+func TestSupportsSGLangHTTPGenerate(t *testing.T) {
+	prefill := sglangStep(steps.PrefillStepName)
+	decode := sglangStep(steps.DecodeStepName)
+	media := sglangStep(steps.ReplaceMediaURLsStepName)
+	broker := sglangStep(asyncbroker.StepName)
+	for _, tc := range []struct {
+		name  string
+		steps []pipeline.Step
+		want  bool
+	}{
+		{"media_prefix", []pipeline.Step{media, prefill, decode}, true},
+		{"async_broker", []pipeline.Step{broker, prefill, decode}, false},
+		{"non_adjacent", []pipeline.Step{prefill, media, decode}, false},
+		{"non_terminal", []pipeline.Step{prefill, decode, media}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SupportsSGLangHTTPGenerate(tc.steps, config.WorkerProtocolHTTP); got != tc.want {
+				t.Fatalf("SupportsSGLangHTTPGenerate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildRejectsIncompatibleLoopbackSteps(t *testing.T) {
+	for _, step := range []string{asyncbroker.StepName, steps.ConditionalDecodeStepName} {
+		t.Run(strings.ReplaceAll(step, "-", "_"), func(t *testing.T) {
+			cfg := &config.Config{
+				Server: config.ServerConfig{Loopback: config.FrontendLoopbackConfig{
+					Engine:       config.LoopbackEngineSGLang,
+					FrontendAddr: "127.0.0.1:30000",
+					CallbackAddr: "127.0.0.1:8081",
+				}},
+				Pipeline: config.PipelineConfig{Steps: []config.StepConfig{{Type: step}}},
+			}
+			_, err := Build(cfg, nil)
+			if err == nil || !strings.Contains(err.Error(), "server.loopback.engine") {
+				t.Fatalf("Build with Loopback and %s returned %v", step, err)
+			}
+		})
+	}
+}
+
+func TestBuildRejectsMissingLoopbackHandoff(t *testing.T) {
+	prefill := config.StepConfig{Type: steps.PrefillStepName}
+	decode := config.StepConfig{Type: steps.DecodeStepName}
+	for _, tt := range []struct {
+		name  string
+		steps []config.StepConfig
+	}{
+		{"after_decode", []config.StepConfig{prefill, decode, {Type: steps.RenderStepName, Params: map[string]any{"address": "http://127.0.0.1:8000", "max_total_tokens": 2}}}},
+		{"prefill_only", []config.StepConfig{prefill}},
+		{"decode_before_prefill", []config.StepConfig{decode, prefill}},
+		{"step_between_prefill_and_decode", []config.StepConfig{prefill, {Type: steps.EncodeStepName}, decode}},
+		{"decode_before_valid_handoff", []config.StepConfig{decode, prefill, decode}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{
+				Server: config.ServerConfig{Loopback: config.FrontendLoopbackConfig{
+					Engine:       config.LoopbackEngineSGLang,
+					FrontendAddr: "127.0.0.1:30000",
+					CallbackAddr: "127.0.0.1:8081",
+				}},
+				Pipeline: config.PipelineConfig{KVConnector: kv.SGLang, Steps: tt.steps},
+			}
+			_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+			if err == nil || !strings.Contains(err.Error(), "server.loopback requires a single") {
+				t.Fatalf("Build returned %v, want Loopback handoff error", err)
+			}
+		})
+	}
+}
+
+func TestBuildAcceptsSupportedHandoff(t *testing.T) {
+	prefill := config.StepConfig{Type: steps.PrefillStepName}
+	decode := config.StepConfig{Type: steps.DecodeStepName}
+	for _, tt := range []struct {
+		name     string
+		loopback config.FrontendLoopbackConfig
+		steps    []config.StepConfig
+	}{
+		{
+			name: "loopback_prefill_then_decode",
+			loopback: config.FrontendLoopbackConfig{
+				Engine:       config.LoopbackEngineSGLang,
+				FrontendAddr: "127.0.0.1:30000",
+				CallbackAddr: "127.0.0.1:8081",
+			},
+			steps: []config.StepConfig{prefill, decode},
+		},
+		{name: "non_loopback_prefill_only", steps: []config.StepConfig{prefill}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{
+				Server:   config.ServerConfig{Loopback: tt.loopback},
+				Pipeline: config.PipelineConfig{KVConnector: kv.SGLang, Steps: tt.steps},
+			}
+			if _, err := Build(cfg, gateway.New(config.GatewayConfig{})); err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+		})
+	}
+}
+
+func TestBuildRejectsLoopbackWithNonSGLangPrefillOverride(t *testing.T) {
+	cfg := &config.Config{
+		Server: config.ServerConfig{Loopback: config.FrontendLoopbackConfig{
+			Engine:       config.LoopbackEngineSGLang,
+			FrontendAddr: "127.0.0.1:30000",
+			CallbackAddr: "127.0.0.1:8081",
+		}},
+		Pipeline: config.PipelineConfig{
+			KVConnector: kv.SGLang,
+			Steps: []config.StepConfig{{
+				Type:   steps.PrefillStepName,
+				Params: map[string]any{steps.ParamKVConnector: kv.NIXL},
+			}},
+		},
+	}
+	_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+	if err == nil || !strings.Contains(err.Error(), "server.loopback requires") {
+		t.Fatalf("Build with Loopback and a non-SGLang prefill connector returned %v", err)
+	}
+}

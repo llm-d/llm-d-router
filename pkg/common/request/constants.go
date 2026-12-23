@@ -56,10 +56,6 @@ const (
 	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
 	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases.
 	TrustedRoutingAuthHeaderKey = "x-llm-d-trusted-routing-auth" //#nosec G101 -- HTTP header name, not a credential
-	// RenderFingerprintHeaderKey carries the render-input digest that a
-	// Loopback frontend sidecar sends on its callback calls. Workers and EPP
-	// read it, so the coordinator drops a client copy on public ingress.
-	RenderFingerprintHeaderKey = "x-render-fingerprint"
 
 	SGLangOverrideBootstrapHostHeaderKey       = "x-override-bootstrap-host"
 	SGLangOverrideBootstrapPortHeaderKey       = "x-override-bootstrap-port"
@@ -80,6 +76,8 @@ const (
 
 	// HeaderContentType names the HTTP header that carries the media type of a body.
 	HeaderContentType = "content-type"
+	// HeaderContentEncoding names the HTTP header that lists content codings applied to a body.
+	HeaderContentEncoding = "content-encoding"
 	// ContentTypeJSON is the media type of JSON bodies.
 	ContentTypeJSON = "application/json"
 	// MediaTypeEventStream is the SSE media type without optional parameters.

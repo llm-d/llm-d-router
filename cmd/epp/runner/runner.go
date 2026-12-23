@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,6 +55,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -90,6 +92,7 @@ type Runner struct {
 	// Serving dependencies must outlive SIGTERM until ext_proc finishes its streams.
 	servingCtx    context.Context
 	cancelServing context.CancelFunc
+	stopOnce      sync.Once
 	PluginHandle  fwkplugin.Handle
 	// rawConfig caches the result of parseConfigurationPhaseOne.
 	rawConfig           *configapiv1.EndpointPickerConfig
@@ -209,9 +212,6 @@ func (r *Runner) Run(ctx context.Context) error {
 		return r.runFileDiscovery(ctx, opts, rawConfig)
 	}
 
-	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
-	defer r.cancelServing()
-
 	// --- Get Kubernetes Config ---
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
@@ -219,17 +219,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 
+	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	mgr, _, err := r.setup(ctx, r.servingCtx, cfg, opts, nil)
 	if err != nil {
+		r.stopServing()
 		return err
 	}
 
-	return r.runWithGracefulShutdown(ctx, mgr, opts.EnableLeaderElection, opts.DrainTimeout)
-}
-
-// runWithGracefulShutdown runs the ext_proc and health servers on a context that
-// outlives the manager; see serveWithDrain. setup() has stashed the servers on r.
-func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, leaderElection bool, drainTimeout time.Duration) error {
 	extProc := func(c context.Context) error {
 		return r.serverRunner.AsRunnable(ctrl.Log.WithName("ext-proc")).Start(c)
 	}
@@ -239,12 +235,19 @@ func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, 
 	// Without leader election setup() sets isLeader for readiness alone, so it
 	// says nothing about a lease.
 	var elected *atomic.Bool
-	if leaderElection {
+	if opts.EnableLeaderElection {
 		elected = r.isLeader
 	}
+	return r.runWithGracefulShutdown(ctx, mgr.Start, extProc, health, elected, opts.DrainTimeout)
+}
+
+// runWithGracefulShutdown keeps serving dependencies alive until both servers stop.
+func (r *Runner) runWithGracefulShutdown(ctx context.Context, startManager, extProc, health func(context.Context) error,
+	elected *atomic.Bool, drainTimeout time.Duration) error {
+	defer r.stopServing()
 	stop := context.AfterFunc(ctx, r.drainPlugins)
 	defer stop()
-	return serveWithDrain(ctx, mgr.Start, extProc, health, r.draining, elected, drainTimeout)
+	return serveWithDrain(ctx, startManager, extProc, health, r.draining, elected, drainTimeout)
 }
 
 // drainPlugins tells every plugin that implements fwkplugin.Drainer that this
@@ -278,8 +281,41 @@ func (c extProcReadiness) CheckReady() error {
 }
 
 func (r *Runner) stopServing() {
-	if r.cancelServing != nil {
-		r.cancelServing()
+	if r.cancelServing == nil {
+		return
+	}
+	r.stopOnce.Do(func() {
+		defer r.cancelServing()
+		r.closeSyncers()
+	})
+}
+
+func (r *Runner) closeSyncers() {
+	if r.PluginHandle == nil || r.PluginHandle.Context().Err() != nil {
+		return
+	}
+	// Data layer and flow control may use separate syncers. Give both the
+	// same shutdown window even when one has an unresponsive peer.
+	ctx, cancel := context.WithTimeout(r.PluginHandle.Context(), time.Second)
+	defer cancel()
+	plugins := r.PluginHandle.GetAllPlugins()
+	done := make(chan struct{}, len(plugins))
+	pending := 0
+	for _, p := range plugins {
+		if closer, ok := p.(fwkdl.CrossReplicaCloser); ok {
+			pending++
+			go func() {
+				closer.Close(ctx)
+				done <- struct{}{}
+			}()
+		}
+	}
+	for range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
@@ -658,14 +694,16 @@ func newHealthGRPCServer(logger logr.Logger, eng *engine.Engine, isLeader, drain
 	return srv
 }
 
-// resolveEnvDefaults populates PoolNamespace and PodName from the NAMESPACE
-// and POD_NAME environment variables when not explicitly set on opts.
+// resolveEnvDefaults fills unset engine configuration fields from the environment.
 func resolveEnvDefaults(opts *runserver.Options) {
 	if opts.PoolNamespace == "" {
 		opts.PoolNamespace = os.Getenv("NAMESPACE")
 	}
 	if opts.PodName == "" {
 		opts.PodName = os.Getenv("POD_NAME")
+	}
+	if opts.StartupConfigRevision == "" {
+		opts.StartupConfigRevision = os.Getenv("EPP_STARTUP_CONFIG_REVISION")
 	}
 }
 
@@ -685,7 +723,7 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 // readiness draining. Only already-open streams finish.
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
-	defer r.cancelServing()
+	defer r.stopServing()
 
 	// The standalone metrics server serves its handlers without the
 	// metrics-endpoint authentication and authorization filters, and a
@@ -713,8 +751,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 
 	// File mode runs without a controller manager, so several Kubernetes-only
 	// features are inactive: the InferenceModelRewrite and InferenceObjective
-	// reconcilers never start, and any "k8s-notification-source" plugin cannot
-	// bind without a controller manager. Cross-replica syncing remains active.
+	// reconcilers never start, any "k8s-notification-source" plugin cannot
+	// bind without a controller manager, and peer discovery does not run.
+	// Cross-replica syncing remains active for syncers that do not consume the
+	// peer set.
 	// Surface this once at startup so operators porting a K8s config see why
 	// related behavior differs.
 	//
@@ -724,8 +764,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// EndpointPickerConfig.flowControl are honored and applied via the FlowControl
 	// layer when the feature gate is enabled.
 	setupLog.Info("file-discovery mode: Kubernetes-only features are inactive " +
-		"(InferenceModelRewrite, InferenceObjective reconciler, and any " +
-		"k8s-notification-source data layer plugins); see docs/discovery.md")
+		"(InferenceModelRewrite, InferenceObjective reconciler, peer discovery, " +
+		"and any k8s-notification-source data layer plugins); see docs/discovery.md")
 
 	eng, err := engine.New(r.servingCtx, opts.Config,
 		engine.WithLogger(ctrl.Log.WithName("engine")),

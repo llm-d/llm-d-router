@@ -524,7 +524,7 @@ type FlowControlConfig struct {
 	// levels. If this limit is exceeded, new requests will be rejected even if their specific
 	// priority band has capacity.
 	// Accepts standard Kubernetes resource quantities (e.g., "1Gi", "500M").
-	// If omitted or "0", no global byte limit is enforced.
+	// If omitted or "0", it defaults to half of the EPP's --request-body-memory-limit.
 	MaxBytes *resource.Quantity `json:"maxBytes,omitempty"`
 
 	// +optional

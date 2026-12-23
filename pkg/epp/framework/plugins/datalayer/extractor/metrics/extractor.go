@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +54,13 @@ const (
 	CacheConfigNumGPUBlocksMetricName    = "num_gpu_blocks"
 	CacheConfigPrefixMatchUnitMetricName = "prefix_match_unit"
 )
+
+var builtinScalarKeys = [...]string{
+	WaitingQueueSizeKey,
+	attrmetrics.DeferredQueueSizeKey,
+	RunningRequestsSizeKey,
+	KVCacheUsagePercentKey,
+}
 
 // Extractor implements the metrics extraction based on the model
 // server protocol standard.
@@ -97,16 +105,15 @@ var _ fwkplugin.ProducerPlugin = &Extractor{}
 // that read them.
 func (ext *Extractor) Produces() map[fwkplugin.DataKey]any {
 	produced := map[fwkplugin.DataKey]any{
-		attrmetrics.ScalarMetricDataKey(KVCacheUsagePercentKey):      attrmetrics.ScalarMetricValue(0),
-		attrmetrics.ScalarMetricDataKey(WaitingQueueSizeKey):         attrmetrics.ScalarMetricValue(0),
-		attrmetrics.DeferredQueueSizeDataKey:                         attrmetrics.ScalarMetricValue(0),
-		attrmetrics.ScalarMetricDataKey(RunningRequestsSizeKey):      attrmetrics.ScalarMetricValue(0),
 		fwkplugin.NewDataKey(ActiveModelsKey, MetricsExtractorType):  map[string]int{},
 		fwkplugin.NewDataKey(WaitingModelsKey, MetricsExtractorType): map[string]int{},
 
 		attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldWaitingQueueSize):    fwkdl.ScalarSample{},
 		attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldRunningRequestsSize): fwkdl.ScalarSample{},
 		attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldKVCacheUsagePercent): fwkdl.ScalarSample{},
+	}
+	for _, key := range builtinScalarKeys {
+		produced[attrmetrics.ScalarMetricDataKey(key)] = attrmetrics.ScalarMetricValue(0)
 	}
 	for _, mapping := range ext.registry.Mappings() {
 		for _, custom := range mapping.CustomMetrics {
@@ -206,10 +213,17 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 
 	var errs []error
 	current := ep.GetMetrics()
-	clone := current.Clone()
+	// Published maps are read-only. populateLoRAMetrics replaces both
+	// maps before writing any adapters.
+	clone := *current
 	updated := false
-	// UpdateTime and every sample this scrape observes share one timestamp.
-	scrapeTime := time.Now()
+	// UpdateTime and every sample this scrape observes share one timestamp:
+	// when the payload was fetched, which a scrape shared between endpoints
+	// (sharedScrapeTTL) puts before this extraction.
+	scrapeTime := in.ScrapeTime
+	if scrapeTime.IsZero() {
+		scrapeTime = time.Now()
+	}
 	samples := fwkdl.NewScalarSampleUpdate(clone.ScalarSamples, mapping, scrapeTime, len(mapping.CustomMetrics))
 
 	dedupShardLabel := mapping.dedupShardLabel()
@@ -219,7 +233,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			errs = append(errs, err)
 		} else {
 			clone.WaitingQueueSize = int(value)
-			putBuiltinScalarAttribute(ep, mapping, WaitingQueueSizeKey, value)
+			ext.putBuiltinScalarAttribute(ep, mapping, WaitingQueueSizeKey, value)
 			samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, value)
 			if deferred := mapping.DeferredQueuedRequests; deferred != nil {
 				deferredValue, err := deferred.aggregateSeries(families, aggregateSum, rank, dedupShardLabel)
@@ -229,7 +243,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 						trace.Info("Deferred queue series not reported", "reason", err.Error())
 					}
 				}
-				putBuiltinScalarAttribute(ep, mapping, attrmetrics.DeferredQueueSizeKey, deferredValue)
+				ext.putBuiltinScalarAttribute(ep, mapping, attrmetrics.DeferredQueueSizeKey, deferredValue)
 			}
 			updated = true
 		}
@@ -240,7 +254,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			errs = append(errs, err)
 		} else {
 			clone.RunningRequestsSize = int(value)
-			putBuiltinScalarAttribute(ep, mapping, RunningRequestsSizeKey, value)
+			ext.putBuiltinScalarAttribute(ep, mapping, RunningRequestsSizeKey, value)
 			samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, value)
 			updated = true
 		}
@@ -251,7 +265,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			errs = append(errs, err)
 		} else {
 			clone.KVCacheUsagePercent = value
-			putBuiltinScalarAttribute(ep, mapping, KVCacheUsagePercentKey, value)
+			ext.putBuiltinScalarAttribute(ep, mapping, KVCacheUsagePercentKey, value)
 			samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, value)
 			updated = true
 		}
@@ -259,7 +273,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 
 	if spec := mapping.LoraRequestInfo; spec != nil { // extract LoRA-specific metrics
 		if metric := spec.getLatestMetric(families, rank); metric != nil {
-			populateLoRAMetrics(clone, metric, &errs)
+			populateLoRAMetrics(&clone, metric, &errs)
 			updated = true
 		}
 	}
@@ -277,7 +291,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			if numBlocksLabel == "" {
 				numBlocksLabel = CacheConfigNumGPUBlocksMetricName
 			}
-			populateCacheInfoMetrics(clone, metric, blockSizeLabel, numBlocksLabel, &errs)
+			populateCacheInfoMetrics(&clone, metric, blockSizeLabel, numBlocksLabel, &errs)
 			updated = true
 		}
 	}
@@ -340,8 +354,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			}
 			continue
 		}
-		slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(custom.AttributeKey))
-		slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(value))
+		ext.putScalarAttribute(ep, custom.AttributeKey, value)
 		samples.ObserveCustom(custom.AttributeKey, value)
 		updated = true
 	}
@@ -350,6 +363,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	// nothing, so they never describe the metrics of another mapping.
 	clone.ScalarSamples = samples.Result()
 	if updated {
+		// A new observation keeps an endpoint fresh even when its values match.
 		clone.UpdateTime = scrapeTime
 		// Guarded: this runs per endpoint per scrape tick, and the logger
 		// construction, MetricNames slice, and boxed args all allocate even
@@ -358,12 +372,12 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			trace.Info("Refreshed metrics",
 				"endpoint", ep.GetMetadata().ID,
 				"metrics", mapping.MetricNames(),
-				"updated", clone,
+				"updated", &clone,
 			)
 		}
 	}
 	if updated || clone.ScalarSamples != current.ScalarSamples {
-		ep.UpdateMetrics(clone)
+		ep.UpdateMetrics(&clone)
 	}
 
 	if len(errs) != 0 {
@@ -376,12 +390,25 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 // attribute map unless a customMetrics entry owns that attributeKey. Skipping
 // the built-in write keeps a failed custom scrape from falling back to the
 // built-in value and overwriting the custom metric's last-known value.
-func putBuiltinScalarAttribute(ep fwkdl.Endpoint, mapping *Mapping, key string, value float64) {
+func (ext *Extractor) putBuiltinScalarAttribute(ep fwkdl.Endpoint, mapping *Mapping, key string, value float64) {
 	if mapping.hasCustomMetric(key) {
 		return
 	}
-	slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(key))
-	slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(value))
+	ext.putScalarAttribute(ep, key, value)
+}
+
+func (ext *Extractor) putScalarAttribute(ep fwkdl.Endpoint, key string, value float64) {
+	attrs := ep.GetAttributes()
+	dk := attrmetrics.ScalarMetricDataKey(key)
+	if prev, ok := attrmetrics.ReadScalarMetricValue(attrs, dk); ok && math.Float64bits(float64(prev)) == math.Float64bits(value) {
+		return
+	}
+	slot := ext.registry.scalarSlots[key]
+	if slot == nil {
+		// A mapping can be edited after registration. Keep the shared table read-only.
+		slot = fwkdl.NewSlot[attrmetrics.ScalarMetricValue](dk)
+	}
+	slot.Put(attrs, attrmetrics.ScalarMetricValue(value))
 }
 
 // getEngineTypeFromEndpoint extracts the engine type from endpoint metadata labels.

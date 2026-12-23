@@ -64,6 +64,16 @@ type CrossReplicaStarter interface {
 	Start(ctx context.Context) error
 }
 
+// CrossReplicaCloser lets a syncer notify peers after requests drain and
+// before the serving context ends.
+type CrossReplicaCloser interface {
+	CrossReplicaSyncer
+
+	// Close must be idempotent and safe for concurrent calls. It must tolerate
+	// an unstarted syncer and active publishers, and return when ctx expires.
+	Close(ctx context.Context)
+}
+
 // ErrCoordinationUnsupported is returned by GetOrSet from a CrossReplicaSyncer
 // that cannot provide linearizable request-level state across replicas.
 var ErrCoordinationUnsupported = errors.New("the cross-replica syncer does not support GetOrSet")
@@ -131,7 +141,11 @@ const MaxSequencedElementBytes = 1 << 20
 // value's generations keep increasing. An element bigger than
 // MaxSequencedElementBytes is a retraction of that generation. A syncer can
 // replicate such a value by sending only the elements it has not sent before.
-// Methods do not modify the receiver.
+// Methods do not modify the receiver. A producer does not modify a returned
+// value or its backing slices after Read returns it, so a syncer can retain and
+// read it from concurrent goroutines. Without an intervening Delete, a producer
+// that discards and recreates an endpoint sequence starts above every
+// generation it published for that endpoint.
 type SequencedValue interface {
 	Cloneable
 	// SequenceBase is the generation of the oldest element.

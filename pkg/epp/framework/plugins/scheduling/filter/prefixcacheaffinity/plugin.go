@@ -98,7 +98,7 @@ type Config struct {
 	// MaxTTFTPenaltyMs is the max TTFT penalty (ms) before breaking stickiness.
 	// If the best sticky endpoint's TTFT exceeds the best non-sticky endpoint's
 	// TTFT by more than this value, all endpoints are kept. Set to 0 to always
-	// stick. Default: 18000.
+	// stick. Default: 5000.
 	MaxTTFTPenaltyMs float64 `json:"maxTTFTPenaltyMs,omitempty"`
 
 	// TTFTSource selects where the load gate reads per-endpoint TTFT from.
@@ -148,7 +148,7 @@ type Config struct {
 var DefaultConfig = Config{
 	AffinityThreshold:      0.80,
 	ExplorationProbability: 0,
-	MaxTTFTPenaltyMs:       18000,
+	MaxTTFTPenaltyMs:       5000,
 	TTFTSource:             TTFTSourcePrefillThroughput,
 
 	// Calibrated for Qwen 32B on 2x H100 80GB (TP=2), vLLM 0.19; see README.
@@ -329,7 +329,7 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 				return endpoints
 			}
 			penalty := bestStickyTTFT - bestNonStickyTTFT
-			span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+			recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
 			if penalty > p.config.MaxTTFTPenaltyMs {
 				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
 					"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
@@ -350,7 +350,7 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(nonSticky)
 			if stickyOk && nonStickyOk {
 				penalty := bestStickyTTFT - bestNonStickyTTFT
-				span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+				recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
 				if penalty > p.config.MaxTTFTPenaltyMs {
 					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate break suppressed by maxColdKVCacheUsage",
 						"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
@@ -460,6 +460,18 @@ func (p *Plugin) prefixCacheScore(ep fwksched.Endpoint) float64 {
 		}
 	}
 	return 0
+}
+
+// recordTTFTPenalty sets the penalty and the two estimates it is the difference of.
+func recordTTFTPenalty(span trace.Span, sticky, nonSticky, penalty float64) {
+	if !span.IsRecording() {
+		return
+	}
+	span.SetAttributes(
+		semconv.LLMDEPPFilterStickyTTFTMs(sticky),
+		semconv.LLMDEPPFilterNonStickyTTFTMs(nonSticky),
+		semconv.LLMDEPPFilterTTFTPenaltyMs(penalty),
+	)
 }
 
 // eligibleColdTargets returns non-sticky endpoints with KV cache usage below

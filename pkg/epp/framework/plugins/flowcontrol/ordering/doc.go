@@ -23,7 +23,8 @@ limitations under the License.
 // This package implements Tier 3.
 //
 //  1. Priority (Band Selection):
-//     The system first strictly selects the highest-priority Band that has pending work.
+//     BandSelectionPolicy orders active priority bands (defaulting to strict highest-to-lowest priority)
+//     after UsageLimitPolicy gates bands by saturation ceiling.
 //
 //  2. Fairness (Flow Selection):
 //     Once a Band is selected, the FairnessPolicy (interflow) determines which Flow within that band gets the next
