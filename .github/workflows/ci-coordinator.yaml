@@ -52,6 +52,7 @@ jobs:
               - hack/**
               - test/**
               - config/coordinator/**
+              - config/router/**
               - .github/actions/docker-build-and-push/action.yml
               - .github/actions/e2e-go-image-build/action.yml
               - .github/actions/e2e-runner-setup/action.yml
