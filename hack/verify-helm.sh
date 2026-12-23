@@ -907,8 +907,8 @@ expect_reject llm-d-router-standalone 'set router.epp.flags.allow-experimental-p
 # The check reads the resolved flag: any true spelling, or the value that cross-replica sets.
 render_coordinator --set-string router.epp.flags.allow-experimental-plugins=1 > /dev/null
 render_coordinator --set-string router.epp.flags.allow-experimental-plugins=True > /dev/null
-render_coordinator --set router.epp.flags=null --set router.epp.crossReplica.enabled=true \
-  --set router.epp.crossReplica.type=p2p > /dev/null
+render_coordinator --set router.epp.flags=null --set router.epp.haMode=all-active \
+  --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p > /dev/null
 expect_reject llm-d-router-standalone 'router.coordinator.roles.render is not a role' "${coordinator_args[@]}" \
   --set router.coordinator.roles.render.enabled=true
 expect_reject llm-d-router-standalone 'router.coordinator.roles.decode must be enabled' "${coordinator_args[@]}" \
@@ -2714,11 +2714,11 @@ if ! grep -q -- 'message_timeout: 2400s$' "${envoy_timeout_output}"; then
   echo "Standalone Envoy override did not render message_timeout: 2400s"
   exit 1
 fi
-for pb in false true; do
+for pb in none gke-preferred-backends; do
   gke_timeout_output="${TEMP_DIR}/llm-d-router-gateway-gke-timeout-${pb}.yaml"
-  ${HELM} template gke-timeout ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set provider.gke.preferredBackends.enabled=${pb} --set provider.gke.backendTimeoutSec=2400 --set router.modelServers.matchLabels.app=llm-instance-gateway > "${gke_timeout_output}" || exit 1
+  ${HELM} template gke-timeout ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set router.epp.haMode=${pb} --set provider.gke.backendTimeoutSec=2400 --set router.modelServers.matchLabels.app=llm-instance-gateway > "${gke_timeout_output}" || exit 1
   if "${YQ}" -N 'select(.kind == "GCPBackendPolicy") | .spec.default.timeoutSec' "${gke_timeout_output}" | grep -qv '^2400$'; then
-    echo "GCPBackendPolicy timeoutSec override missed policies (preferredBackends=${pb})"
+    echo "GCPBackendPolicy timeoutSec override missed policies (haMode=${pb})"
     exit 1
   fi
 done
@@ -2984,6 +2984,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   reload_rewritten="${TEMP_DIR}/${chart}-reload-rewritten.yaml"
   "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" \
     --set router.epp.sharedPlugins.shared-filter.type=label-selector-filter \
+    --set router.epp.haMode=all-active \
     --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=redis \
     --set router.epp.crossReplica.redis.address=redis.example:6379 > "${reload_rewritten}" || exit 1
   reload_startup_revision "${reload_rewritten}" >/dev/null || exit 1
