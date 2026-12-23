@@ -228,6 +228,12 @@ func (r *cachedTokensUsageRewriter) observeSSEChunk(body []byte) {
 	if len(body) == 0 {
 		return
 	}
+	// The buffer never holds a newline, so a newline-free write cannot complete
+	// a line: buffer it without rescanning the partial line already held.
+	if bytes.IndexByte(body, '\n') < 0 {
+		r.streamBuffer = append(r.streamBuffer, body...)
+		return
+	}
 	if len(r.streamBuffer) == 0 && sseChunkPassThrough(body) {
 		return
 	}
@@ -248,6 +254,12 @@ func (r *cachedTokensUsageRewriter) observeSSEChunk(body []byte) {
 func (r *cachedTokensUsageRewriter) rewriteSSEChunk(body []byte) []byte {
 	if len(body) == 0 {
 		return body
+	}
+	// The buffer never holds a newline, so a newline-free write cannot complete
+	// a line: buffer it without rescanning the partial line or allocating output.
+	if bytes.IndexByte(body, '\n') < 0 {
+		r.streamBuffer = append(r.streamBuffer, body...)
+		return nil
 	}
 	if len(r.streamBuffer) == 0 && sseChunkPassThrough(body) {
 		return body

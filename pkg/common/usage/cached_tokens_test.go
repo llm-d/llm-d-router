@@ -648,6 +648,88 @@ func TestResponseWriter_SSEContentChunkAllocs(t *testing.T) {
 	}
 }
 
+// A newline-free write cannot complete an SSE line, so it must not rescan the
+// partial line already buffered or allocate an output buffer for every byte.
+func TestResponseWriter_SSENewlineFreeWritesStayLinear(t *testing.T) {
+	line := []byte(`data: {"choices":[{"delta":{"content":"` + strings.Repeat("a", 64<<10) + `"}}]}`)
+
+	tests := []struct {
+		name        string
+		passthrough bool
+	}{
+		{name: "rewrite"},
+		{name: "passthrough", passthrough: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			const maxAllocs = 100
+			allocs := testing.AllocsPerRun(1, func() {
+				sink := &discardResponseWriter{header: http.Header{}}
+				var writer http.ResponseWriter
+				if tc.passthrough {
+					writer, _ = NewResponseWriter(sink, Options{OnUsage: func(map[string]any) {}}, true)
+				} else {
+					writer, _ = NewCachedTokensResponseWriter(sink, 48, true)
+				}
+				for i := range line {
+					if _, err := writer.Write(line[i : i+1]); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+			if allocs > maxAllocs {
+				t.Errorf("allocs = %v for %d one-byte writes, want <= %d", allocs, len(line), maxAllocs)
+			}
+		})
+	}
+}
+
+func TestResponseWriter_SSESingleByteUsageFrameWrites(t *testing.T) {
+	usageIn := `{"choices":[],"usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":49}}}`
+	usageOut := `{"choices":[],"usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":7}}}`
+	chunk := "data: " + usageIn + "\n\n"
+
+	tests := []struct {
+		name         string
+		passthrough  bool
+		wantBody     string
+		wantObserved int
+	}{
+		{name: "rewrite", wantBody: "data: " + usageOut + "\n\n", wantObserved: 1},
+		{name: "passthrough", passthrough: true, wantBody: chunk, wantObserved: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			var observed int
+			opts := Options{OnUsage: func(map[string]any) { observed++ }}
+			if !tc.passthrough {
+				cached := 7
+				opts.CachedTokens = &cached
+			}
+			writer, finalize := NewResponseWriter(rec, opts, true)
+			for i := range len(chunk) {
+				n, err := writer.Write([]byte(chunk[i : i+1]))
+				if err != nil {
+					t.Fatalf("Write(%q) failed: %v", chunk[i:i+1], err)
+				}
+				if n != 1 {
+					t.Fatalf("Write(%q) = %d, want 1", chunk[i:i+1], n)
+				}
+			}
+			if err := finalize(); err != nil {
+				t.Fatalf("finalize failed: %v", err)
+			}
+			if got := rec.Body.String(); got != tc.wantBody {
+				t.Errorf("body = %q, want %q", got, tc.wantBody)
+			}
+			if observed != tc.wantObserved {
+				t.Errorf("observed = %d, want %d", observed, tc.wantObserved)
+			}
+		})
+	}
+}
+
 func TestResponseWriter_SSEContentChunkZeroCopyRecorder(t *testing.T) {
 	rec := httptest.NewRecorder()
 	rec.Body.Grow(len(benchSSEChunk))
