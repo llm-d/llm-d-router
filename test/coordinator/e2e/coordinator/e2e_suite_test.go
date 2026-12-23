@@ -126,8 +126,7 @@ var (
 	// the eppConfigLeastBusy (encode, decode) and eppConfigPrefill configs.
 	threeEPP = env.GetEnvString("E2E_EPP_TOPOLOGY", "single", ginkgo.GinkgoLogr) == "3epp"
 
-	// gatewayKind selects the gateway in front of the coordinator and EPP, or
-	// gatewayRouter for one cmd/router pod in place of all three.
+	// gatewayKind is the E2E_GATEWAY topology described in the package doc.
 	gatewayKind = env.GetEnvString("E2E_GATEWAY", gatewayEnvoy, ginkgo.GinkgoLogr)
 
 	containerRuntime = env.GetEnvString("CONTAINER_RUNTIME", "docker", ginkgo.GinkgoLogr)
@@ -205,7 +204,7 @@ var _ = ginkgo.SynchronizedBeforeSuite(func() {
 	gomega.Expect(gatewayKind).To(gomega.BeElementOf(gatewayEnvoy, gatewayAgentgateway, gatewayRouter),
 		"E2E_GATEWAY must be "+gatewayEnvoy+", "+gatewayAgentgateway+" or "+gatewayRouter)
 	gomega.Expect(threeEPP && gatewayKind != gatewayEnvoy).To(gomega.BeFalse(),
-		"the 3-EPP per-role check parses Envoy access logs; run E2E_EPP_TOPOLOGY=3epp with E2E_GATEWAY=envoy")
+		"E2E_EPP_TOPOLOGY=3epp needs E2E_GATEWAY=envoy: the router runs one engine, and the per-role check parses Envoy access logs")
 	if gatewayKind == gatewayRouter {
 		gomega.Expect(routerImage).NotTo(gomega.BeEmpty(), "ROUTER_IMAGE must be set")
 	} else {

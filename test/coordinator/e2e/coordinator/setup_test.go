@@ -414,8 +414,8 @@ func createCoordinator(nsName, config string) []string {
 
 // createRouter builds the router-config ConfigMap from the given coordinator
 // config (see routerConfigFor) and routerEPPConfig, and deploys the router
-// Deployment without waiting for readiness, returning the created object ids.
-// It appends the created ids to specWorkload.
+// Deployment without waiting for readiness, returning the created Deployment
+// object ids. It appends the ConfigMap and Deployment ids to specWorkload.
 func createRouter(nsName, coordinatorConfig string) []string {
 	routerYAML := e2eutil.SubstituteMany([]string{routerConfigFor(coordinatorConfig)}, map[string]string{
 		"${NAMESPACE}":        nsName,

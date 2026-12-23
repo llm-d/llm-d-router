@@ -95,11 +95,12 @@ The same suite runs against two Endpoint Picker topologies, selected by `E2E_EPP
 ```bash
 make -f Makefile.coord.mk test-e2e-coordinator        # single-EPP (default)
 make -f Makefile.coord.mk test-e2e-coordinator-3epp   # 3-EPP
-make -f Makefile.coord.mk test-e2e-coordinator-router # cmd/router
 ```
 
 - **single** (default): one EPP running a profile-per-phase, and one InferencePool spanning the encode, prefill, and decode workers.
 - **3epp**: one role-scoped EPP and InferencePool per phase (encode, prefill, decode), with Envoy dispatching each `x-llm-d-epp-profile` request to that role's EPP.
+
+`make -f Makefile.coord.mk test-e2e-coordinator-router` runs the single topology with `E2E_GATEWAY=router`.
 
 **Running the tests in parallel**
 
@@ -156,4 +157,4 @@ kubectl --context kind-e2e-coordinator-tests get pods
 | `K8S_CONTEXT` | _(empty)_ | Use an existing cluster context instead of creating a Kind cluster |
 | `READY_TIMEOUT` | `10m` | How long to wait for resources to become ready. The shared test helpers in `test/utils` read the same variable with a `3m` default, so an unset value gives the coordinator suite `10m` and helper waits such as namespace deletion `3m` |
 | `E2E_EPP_TOPOLOGY` | `single` | EPP topology: `single` (one EPP + one pool) or `3epp` (per-role EPP + pool). `test-e2e-coordinator-3epp` sets `3epp` |
-| `E2E_GATEWAY` | `envoy` | Gateway in front of the coordinator and EPP: `envoy` or `agentgateway`. `router` deploys one `cmd/router` pod in place of the gateway, the EPP, and the coordinator; `test-e2e-coordinator-router` sets it. `agentgateway` and `router` support only the `single` topology |
+| `E2E_GATEWAY` | `envoy` | Gateway in front of the coordinator and EPP: `envoy`, `agentgateway`, or `router`. `router` deploys one `cmd/router` pod in place of the gateway, the EPP, and the coordinator; `test-e2e-coordinator-router` sets it. `agentgateway` and `router` support only the `single` topology |

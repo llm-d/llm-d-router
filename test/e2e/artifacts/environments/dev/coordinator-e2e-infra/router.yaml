@@ -1,8 +1,6 @@
 # cmd/router manifest for the coordinator e-p-d-pool e2e test, applied when
-# E2E_GATEWAY=router. One router pod runs the coordinator pipeline and the EPP
-# engine, in place of the gateway, the EPP and the coordinator. The Service
-# lives for a spec group; the Deployment and its router-config ConfigMap are
-# created for each spec.
+# E2E_GATEWAY=router. The Service lives for a spec group; the Deployment and
+# its router-config ConfigMap are created for each spec.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

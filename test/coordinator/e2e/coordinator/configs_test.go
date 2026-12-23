@@ -23,7 +23,7 @@ import (
 
 // coordinatorConfigNIXL is the coordinator pipeline config for the e-p-d-pools topology.
 // ${NAMESPACE}, ${RENDER_NAMESPACE}, ${VLLM_RENDER_PORT}, and ${GATEWAY_SERVICE} are
-// substituted by createCoordinator or createRouter before the ConfigMap is built.
+// substituted by createCoordinator before the ConfigMap is built.
 const coordinatorConfigNIXL = `log_level: 5
 server:
   listen_addr: ":8080"
@@ -109,6 +109,10 @@ const routerEPPBlock = `epp:
   pool_name: ` + poolNameBase + `
   pool_namespace: "${NAMESPACE}"
   allow_experimental_plugins: true
+  # log_level 5 also runs the engine at TRACE, which logs every endpoint's
+  # metrics on each refresh. 250ms keeps the router log readable and still
+  # refreshes several times within the 2s metrics staleness threshold.
+  refresh_metrics_interval: 250ms
 `
 
 // routerConfigFor converts a coordinator config into a cmd/router config. It
@@ -117,7 +121,7 @@ const routerEPPBlock = `epp:
 // with an unauthenticated metrics endpoint, as the gateway and the EPP of the
 // other topologies do.
 func routerConfigFor(coordinatorConfig string) string {
-	head, rest, found := strings.Cut(coordinatorConfig, "gateway:\n")
+	head, rest, found := strings.Cut(coordinatorConfig, "\ngateway:\n")
 	if !found {
 		panic("coordinator config: no gateway section")
 	}
@@ -126,7 +130,17 @@ func routerConfigFor(coordinatorConfig string) string {
 		panic("coordinator config: no pipeline section after the gateway section")
 	}
 	head = mustReplace(head, "server:\n", "server:\n  secure_serving: false\n  metrics_endpoint_auth: false\n")
-	return head + routerEPPBlock + "\npipeline:\n" + pipeline
+	return head + "\n" + routerEPPBlock + "\npipeline:\n" + pipeline
+}
+
+// Converting every spec config at initialization makes a base-config edit
+// that breaks routerConfigFor fail every E2E_GATEWAY lane, not only the router.
+var _ = []string{
+	routerConfigFor(coordinatorConfigNIXL),
+	routerConfigFor(coordinatorConfigNIXLGenerate),
+	routerConfigFor(coordinatorConfigNIXLGenerateMMPayload),
+	routerConfigFor(coordinatorConfigTokenizeOnce),
+	routerConfigFor(coordinatorConfigPassthrough),
 }
 
 // mustReplace is strings.Replace that fails at initialization when old is

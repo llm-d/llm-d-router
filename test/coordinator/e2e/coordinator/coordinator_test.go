@@ -173,6 +173,13 @@ func runCoordinatorPipeline(path string, body []byte, expectedSteps []string, ex
 	gomega.Expect(raw).NotTo(gomega.BeEmpty(), "coordinator returned empty body")
 
 	logs := fetchCoordinatorLogs(nsName)
+	if gatewayKind == gatewayRouter {
+		// The client bodies carry no protected fields, so a drop means the engine
+		// rejected the trust token on a pipeline call.
+		ginkgo.By("Verifying the router's engine stripped no fields from the pipeline calls")
+		gomega.Expect(logHasLine(logs, "dropped client-supplied")).To(gomega.BeFalse(),
+			"the router's engine stripped fields from a pipeline call")
+	}
 	verifyCoordinatorSteps(logs, expectedSteps, expectedImages, true, true)
 	// The native generate leg, and a chat leg with OpenAI passthrough disabled,
 	// speak the generate wire format. On that leg the transfer params sit at the
@@ -215,9 +222,10 @@ type pipelineDeployment struct {
 
 // deployPipeline deploys one worker of each role, the EPP, and a coordinator,
 // or the workers and a router when E2E_GATEWAY=router, then waits until the
-// gateway reaches each phase route and the coordinator.
+// gateway reaches each phase route (skipped for the router) and the
+// coordinator.
 func deployPipeline(nsName string, d pipelineDeployment) {
-	// Pool first so the EPP can resolve its --pool-name.
+	// Pool first so the EPP, or the router's engine, can resolve it.
 	createInferencePool(nsName, true)
 	expectPoolExists()
 
@@ -233,7 +241,9 @@ func deployPipeline(nsName string, d pipelineDeployment) {
 	}
 	podsInDeploymentsReady(nsName, workloads)
 
-	// The router exposes no phase routes, and its /readyz waits for the engine.
+	// The router exposes no phase routes. Its /readyz passes once the engine's
+	// pool and discovery have synced, not once each role has an endpoint, so
+	// the engine's pod watch delivering the workers' Ready status can still lag.
 	if gatewayKind != gatewayRouter {
 		waitForPhaseRoutesReady()
 	}
