@@ -387,14 +387,18 @@ func (m *latestFrameMailbox) pop() (frames [][]byte, ok bool, err error) {
 }
 
 // subscribeOnce dials a single ZMQ SUB socket (without zmq4's built-in
-// auto-reconnect, which has known data races with Close()), drains frames
-// through a single-slot conflating mailbox, and forces a reconnect when no
-// frame arrives within idleTimeout (recovering half-open TCP connections).
-// It returns true only if at least one valid snapshot was published.
+// auto-reconnect or inner dial retries, leaving backoff to runSubscriber),
+// drains frames through a single-slot conflating mailbox, and forces a
+// reconnect when no frame arrives within idleTimeout (recovering half-open TCP
+// connections). It returns true only if at least one valid snapshot was published.
 func (s *Source) subscribeOnce(ctx context.Context, id k8stypes.NamespacedName, zmqAddr, topic string, sub *endpointSub) bool {
 	logger := log.FromContext(ctx).WithName(attrloadsnapshot.LoadSnapshotSourceType).WithValues("endpoint", id.String(), "topic", topic)
 	connCtx, connCancel := context.WithCancel(ctx)
-	sock := zmq4.NewSub(connCtx)
+	sock := zmq4.NewSub(
+		connCtx,
+		zmq4.WithDialerTimeout(s.cfg.dialTimeout),
+		zmq4.WithDialerMaxRetries(0),
+	)
 	var readerDone chan struct{}
 	defer func() {
 		connCancel()

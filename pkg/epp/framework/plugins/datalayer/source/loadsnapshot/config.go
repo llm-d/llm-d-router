@@ -27,6 +27,7 @@ import (
 const (
 	defaultStalenessTTL      = 3 * time.Second
 	defaultMinIdleTimeout    = 15 * time.Second
+	defaultDialTimeout       = 5 * time.Second
 	defaultReconnectMinDelay = 200 * time.Millisecond
 	defaultReconnectMaxDelay = 5 * time.Second
 )
@@ -56,6 +57,7 @@ type resolvedConfig struct {
 	topic        string
 	stalenessTTL time.Duration
 	idleTimeout  time.Duration
+	dialTimeout  time.Duration
 	selector     labels.Selector
 	reconnectMin time.Duration
 	reconnectMax time.Duration
@@ -66,6 +68,7 @@ func (c Config) resolve() (resolvedConfig, error) {
 		socketPort:   c.SocketPort,
 		topic:        c.Topic,
 		stalenessTTL: defaultStalenessTTL,
+		dialTimeout:  defaultDialTimeout,
 		selector:     labels.Everything(),
 		reconnectMin: defaultReconnectMinDelay,
 		reconnectMax: defaultReconnectMaxDelay,

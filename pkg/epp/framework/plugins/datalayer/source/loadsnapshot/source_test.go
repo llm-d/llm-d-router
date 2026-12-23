@@ -534,3 +534,22 @@ func TestSourceOutOfRangeZMQPortLeavesNoZombieSubscriber(t *testing.T) {
 	cancel()
 	src.wg.Wait()
 }
+
+func TestSourceDialFailsFastWithoutInnerRetries(t *testing.T) {
+	port := reserveFreeTCPPort(t) // unbound port -> ECONNREFUSED
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	src, err := NewSource(ctx, "dial-fast-fail-src", Config{SocketPort: port})
+	require.NoError(t, err)
+
+	id := k8stypes.NamespacedName{Namespace: "default", Name: "refused-ep"}
+	beforeDialErr := testutil.ToFloat64(src.metrics.reconnDialErr)
+	start := time.Now()
+	ok := src.subscribeOnce(ctx, id, fmt.Sprintf("tcp://127.0.0.1:%d", port), DefaultSGLangLoadTopic, &endpointSub{})
+	elapsed := time.Since(start)
+
+	assert.False(t, ok)
+	assert.Less(t, elapsed, time.Second, "WithDialerMaxRetries(0) must avoid zmq4 default 10x250ms inner dial retries")
+	assert.InDelta(t, beforeDialErr+1.0, testutil.ToFloat64(src.metrics.reconnDialErr), 1e-9)
+}

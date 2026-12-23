@@ -29,7 +29,7 @@ import (
 	attrloadsnapshot "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/loadsnapshot"
 )
 
-func buildLoadStatFrames(t *testing.T, seq uint64, elems []any) [][]byte {
+func buildLoadStatFrames(t testing.TB, seq uint64, elems []any) [][]byte {
 	t.Helper()
 	seqBytes := make([]byte, 8)
 	binary.BigEndian.PutUint64(seqBytes, seq)
@@ -186,4 +186,25 @@ func TestDecodeSGLangLoadStatErrorCases(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func BenchmarkDecodeSGLangLoadStat(b *testing.B) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	frames := buildLoadStatFrames(b, 42, []any{
+		"LoadStat", int64(3), int64(5), int64(12000), int64(24000), int64(0),
+		int64(4096), int64(16096), int64(64), int64(90000), int64(123456),
+		int64(0), int64(0), int64(0), int64(10), int64(20), int64(654321), int64(0),
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			snap, err := decodeSGLangLoadStat(frames, now, 3*time.Second)
+			if err != nil || snap == nil {
+				b.Errorf("unexpected decode error: %v", err)
+				return
+			}
+		}
+	})
 }

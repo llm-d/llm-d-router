@@ -62,7 +62,11 @@ func decodeSGLangLoadStat(
 	}
 	seq := binary.BigEndian.Uint64(frames[1])
 
-	dec := msgpack.NewDecoder(bytes.NewReader(frames[2]))
+	dec := msgpack.GetDecoder()
+	defer msgpack.PutDecoder(dec)
+	var reader bytes.Reader
+	reader.Reset(frames[2])
+	dec.Reset(&reader)
 	arrLen, err := dec.DecodeArrayLen()
 	if err != nil {
 		return nil, fmt.Errorf("decode LoadStat msgpack array header: %w", err)
