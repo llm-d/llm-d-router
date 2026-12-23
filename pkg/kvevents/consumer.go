@@ -51,7 +51,8 @@ type EventConsumer interface {
 	// AllBlocksCleared events.
 	ProcessEvents(ctx context.Context, source EventSource, batch EventBatch) error
 	// Reset invalidates observations from the endpoint's stream. The pool
-	// calls it on a publisher restart, on a sequence gap with snapshot
+	// calls it on a publisher restart, when a publisher's connection ends and
+	// the next connection attempt fails, on a sequence gap with snapshot
 	// recovery, before a rebuild from a snapshot, on subscriber attachment,
 	// and on endpoint removal. A dropped frame or an undecodable message
 	// without snapshot recovery does not reset.

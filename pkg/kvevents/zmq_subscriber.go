@@ -82,6 +82,10 @@ type zmqSubscriber struct {
 	// publisherID identifies the engine process behind the live stream; it
 	// changes only when the engine restarts.
 	publisherID []byte
+	// publisherLost is set when a connection to a publisher whose events are
+	// indexed ends. A failed reconnect then means the engine and its cache
+	// are gone.
+	publisherLost bool
 
 	// resync is set when a consumer dropped its state for this endpoint while
 	// the stream stayed continuous, so only a rebuild restores that state.
@@ -192,6 +196,16 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		if err := sub.Dial(z.endpoint); err != nil {
 			metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "connect").Inc()
 			logger.Error(err, "Failed to connect subscriber socket", "endpoint", z.endpoint)
+			// A stopping subscriber's dial fails too, and another subscriber
+			// can still serve the source.
+			if z.publisherLost && ctx.Err() == nil {
+				logger.Info("Publisher is gone, clearing pod state", "endpoint", z.endpoint)
+				z.publisherLost = false
+				// The next frame starts a new stream, which loads the
+				// snapshot when the publisher serves one.
+				z.hasLastSeq, z.hasLastLiveSeq = false, false
+				z.resetForSource(z.topicFilter)
+			}
 			return
 		}
 		logger.Info("Connected subscriber socket", "endpoint", z.endpoint)
@@ -202,6 +216,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		logger.Error(err, "Failed to subscribe to topic filter", "topic", z.topicFilter)
 		return
 	}
+	z.publisherLost = false
 
 	debugLogger := logger.V(logging.DEBUG)
 	for {
@@ -212,6 +227,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			}
 			metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "recv").Inc()
 			debugLogger.Error(err, "Failed to receive message from zmq subscriber", "endpoint", z.endpoint)
+			z.publisherLost = z.sourceEndpoint != "" && z.hasLastLiveSeq
 			return
 		}
 		metrics.MessagesReceived.WithLabelValues(z.podIdentifier).Inc()

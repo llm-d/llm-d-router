@@ -14,7 +14,7 @@ When integrating APIs or `/v1/responses`: forward raw payloads to engine `/rende
 When building P/D transfer params: set required keys (vLLM NIXL: `remote_request_id`, gate `do_remote_prefill` on non-empty `remote_block_ids`; SGLang 1.0 prefill: `bootstrap_host`), offset P2P `remote_port` by DP rank, use a fresh UUID for MoRI-IO `transfer_id`, never mix engine keys, and drop `ec_transfer_params` on decode.
 
 ## ZMQ KV-events sequence gaps and worker epoch resets
-When consuming ZMQ KV-events: purge stale entries before snapshot load on epoch resets (`seq < lastSeq`) or active replay/snapshot recovery; keep pod state on unrecovered forward gaps (`seq > lastSeq && seq-lastSeq > 1`). Skip unknown msgpack tags per event with a signal.
+When consuming ZMQ KV-events: purge stale entries before snapshot load on epoch resets (`seq < lastSeq`), on a lost publisher connection whose reconnect fails, or active replay/snapshot recovery; keep pod state on unrecovered forward gaps (`seq > lastSeq && seq-lastSeq > 1`) and on reconnects the publisher accepts. Skip unknown msgpack tags per event with a signal.
 
 ## vLLM and SGLang prefix-cache hit caps and hybrid residency
 When computing prefix matches or P/D residency: apply `prompt_len - 1` (before EAGLE bigrams) on match without truncating seeding; for hybrid SWA/Mamba use `CacheBlockSize`, and keep decode pods indexed by default.

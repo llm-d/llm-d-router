@@ -19,9 +19,11 @@ package kvevents //nolint:testpackage // exercises stream lifecycle internals
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
+	zmq4 "github.com/go-zeromq/zmq4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -111,6 +113,72 @@ func TestConsumerSubscriberReconnectKeepsReplayState(t *testing.T) {
 	assert.True(t, z.hasLastLiveSeq)
 	assert.Equal(t, failed, z.lastReplayFailure, "a reconnect keeps the replay cooldown")
 	assert.Equal(t, []byte{1}, z.publisherID)
+}
+
+func TestConsumerSubscriberLostPublisherRefusingReconnectResetsStream(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Concurrency = 1
+	p, err := NewConsumerPool(cfg, &sourceEndpointAdapter{}, &recordingConsumer{})
+	require.NoError(t, err)
+	t.Cleanup(func() { p.Shutdown(t.Context()) })
+	z := newZMQSubscriber(p, "pod", "serving:8000", "unreachable", "", "kv@", true)
+	z.lastSeq, z.hasLastSeq = 7, true
+	z.lastLiveSeq, z.hasLastLiveSeq = 7, true
+	z.publisherLost = true
+	z.runSubscriber(t.Context())
+	assert.Equal(t, 1, p.queues[0].Len(), "a publisher that is gone resets the consumer")
+	assert.False(t, z.hasLastSeq, "a returning publisher is rebuilt from its snapshot")
+	assert.False(t, z.hasLastLiveSeq)
+	assert.False(t, z.publisherLost)
+	z.runSubscriber(t.Context())
+	assert.Equal(t, 1, p.queues[0].Len(), "the pod is reset once")
+}
+
+func TestConsumerSubscriberLostPublisherStoppedSubscriberKeepsSource(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Concurrency = 1
+	p, err := NewConsumerPool(cfg, &sourceEndpointAdapter{}, &recordingConsumer{})
+	require.NoError(t, err)
+	t.Cleanup(func() { p.Shutdown(t.Context()) })
+	z := newZMQSubscriber(p, "pod", "serving:8000", "unreachable", "", "kv@", true)
+	z.lastLiveSeq, z.hasLastLiveSeq = 7, true
+	z.publisherLost = true
+	// Removal cancels the subscriber before retiring it, and another
+	// subscriber can still serve the same source.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	z.runSubscriber(ctx)
+	assert.Zero(t, p.queues[0].Len(), "a subscriber that is stopping does not reset the source")
+}
+
+func TestConsumerSubscriberLostPublisherAcceptingReconnectKeepsState(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Concurrency = 1
+	p, err := NewConsumerPool(cfg, &sourceEndpointAdapter{}, &recordingConsumer{})
+	require.NoError(t, err)
+	t.Cleanup(func() { p.Shutdown(t.Context()) })
+	pub := zmq4.NewPub(t.Context())
+	t.Cleanup(func() { _ = pub.Close() })
+	require.NoError(t, pub.Listen("tcp://127.0.0.1:0"))
+	z := newZMQSubscriber(p, "pod", "serving:8000", "tcp://"+pub.Addr().String(), "", "kv@", true)
+	z.lastSeq, z.hasLastSeq = 7, true
+	z.lastLiveSeq, z.hasLastLiveSeq = 7, true
+	z.publisherLost = true
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		z.runSubscriber(ctx)
+	}()
+	require.Eventually(t, func() bool {
+		return slices.Contains(pub.(zmq4.Topics).Topics(), "kv@")
+	}, 5*time.Second, 10*time.Millisecond, "the subscriber never subscribed")
+	cancel()
+	<-done
+	assert.Zero(t, p.queues[0].Len(), "a publisher that accepts the reconnect keeps the consumer's state")
+	assert.False(t, z.publisherLost)
+	assert.True(t, z.hasLastSeq)
+	assert.True(t, z.hasLastLiveSeq)
 }
 
 func TestConsumerSubscriberDetachDrainsBeforeReset(t *testing.T) {
