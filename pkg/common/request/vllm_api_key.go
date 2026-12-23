@@ -16,17 +16,21 @@ limitations under the License.
 
 package request
 
-import "os"
+import (
+	"os"
+	"strings"
+)
 
-// VLLMAPIKeyEnvVar names the EPP environment variable holding the model
-// servers' API key (vLLM or SGLang --api-key). EPP calls that have no inbound
-// request to take an Authorization header from send it as a Bearer token.
+// VLLMAPIKeyEnvVar names the EPP environment variable holding the API key the
+// model servers were started with (vLLM or SGLang --api-key).
 const VLLMAPIKeyEnvVar = "VLLM_API_KEY" //#nosec G101 -- environment variable name, not a credential value
 
 // VLLMAPIKeyAuthorization returns the Authorization header value built from
-// VLLMAPIKeyEnvVar, or "" when the variable is unset or empty.
+// VLLMAPIKeyEnvVar, or "" when the variable is unset or blank. Surrounding
+// whitespace is trimmed: a Secret loaded from a file often ends in a newline,
+// which net/http refuses in a header value.
 func VLLMAPIKeyAuthorization() string {
-	if key := os.Getenv(VLLMAPIKeyEnvVar); key != "" {
+	if key := strings.TrimSpace(os.Getenv(VLLMAPIKeyEnvVar)); key != "" {
 		return "Bearer " + key
 	}
 	return ""

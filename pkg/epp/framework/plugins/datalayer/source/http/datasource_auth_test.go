@@ -17,7 +17,6 @@ limitations under the License.
 package http
 
 import (
-	"context"
 	"io"
 	"net"
 	"net/http"
@@ -25,6 +24,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
@@ -36,13 +36,12 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
-func newStatusServer(t *testing.T, status int, gotAuth *atomic.Value) fwkdl.Endpoint {
+// newHeaderServer returns an endpoint whose server records the Authorization
+// header of each request in gotAuth.
+func newHeaderServer(t *testing.T, gotAuth *atomic.Value) fwkdl.Endpoint {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if gotAuth != nil {
-			gotAuth.Store(r.Header.Get("Authorization"))
-		}
-		w.WriteHeader(status)
+		gotAuth.Store(r.Header.Get("Authorization"))
 		_, _ = io.WriteString(w, "ok")
 	}))
 	t.Cleanup(srv.Close)
@@ -74,7 +73,7 @@ func TestHTTPDataSource_Authorization(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var gotAuth atomic.Value
-			ep := newStatusServer(t, http.StatusOK, &gotAuth)
+			ep := newHeaderServer(t, &gotAuth)
 			s, err := NewHTTPDataSource("http", "/v1/models", TLSOptions{}, "test", "auth", stringParser, tt.opts...)
 			require.NoError(t, err)
 			_, err = s.Poll(t.Context(), ep)
@@ -84,8 +83,9 @@ func TestHTTPDataSource_Authorization(t *testing.T) {
 	}
 }
 
-// A rejected credential is logged at every verbosity, once per interval per
-// source; other failures stay at the collector's debug log.
+// A poll rejected with 401 or 403 is logged at every verbosity, once per
+// authFailureLogInterval per source; other failures stay at the collector's
+// debug log.
 func TestHTTPDataSource_AuthFailureLogged(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -98,25 +98,35 @@ func TestHTTPDataSource_AuthFailureLogged(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ep := newStatusServer(t, tt.status, nil)
-			s, err := NewHTTPDataSource("http", "/v1/models", TLSOptions{}, "test", "auth-log", stringParser)
-			require.NoError(t, err)
+			synctest.Test(t, func(t *testing.T) {
+				s, err := NewHTTPDataSource("http", "/v1/models", TLSOptions{}, "test", "auth-log", stringParser)
+				require.NoError(t, err)
+				s.client = &fakeClient{err: &statusError{code: tt.status, url: "http://192.0.2.1:8000/v1/models"}}
+				ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "ep"},
+					MetricsHost: "192.0.2.1:8000",
+				}, nil)
 
-			var logs atomic.Int64
-			logger := funcr.New(func(_, args string) {
-				if strings.Contains(args, "endpoint rejected the poll") {
-					logs.Add(1)
-				}
-			}, funcr.Options{})
-			ctx := log.IntoContext(context.Background(), logger)
+				var logs atomic.Int64
+				logger := funcr.New(func(_, args string) {
+					if strings.Contains(args, "endpoint rejected the poll") {
+						logs.Add(1)
+					}
+				}, funcr.Options{})
+				ctx := log.IntoContext(t.Context(), logger)
 
-			require.Error(t, s.Dispatch(ctx, ep))
-			require.Error(t, s.Dispatch(ctx, ep))
-			assert.Equal(t, tt.wantLogs, logs.Load())
+				require.Error(t, s.Dispatch(ctx, ep))
+				require.Error(t, s.Dispatch(ctx, ep))
+				assert.Equal(t, tt.wantLogs, logs.Load())
 
-			s.authFailureLog.Interval = time.Nanosecond
-			require.Error(t, s.Dispatch(ctx, ep))
-			assert.Equal(t, 2*tt.wantLogs, logs.Load())
+				time.Sleep(authFailureLogInterval - time.Second)
+				require.Error(t, s.Dispatch(ctx, ep))
+				assert.Equal(t, tt.wantLogs, logs.Load(), "logged again before the interval passed")
+
+				time.Sleep(time.Second)
+				require.Error(t, s.Dispatch(ctx, ep))
+				assert.Equal(t, 2*tt.wantLogs, logs.Load())
+			})
 		})
 	}
 }

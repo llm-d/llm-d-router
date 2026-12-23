@@ -77,7 +77,6 @@ var (
 
 type client struct {
 	http.Client
-	// authorization, when non-empty, is sent as the Authorization header.
 	authorization string
 }
 
