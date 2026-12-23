@@ -63,7 +63,7 @@ The replicas are all active, and each one has its own engine state. To share the
 The `llm-d-router-linked` chart deploys the router and sets the items of [Several replicas](#several-replicas): the `NetworkPolicy` for the p2p port, `localCoordination`, and the startup revision.
 
 ```bash
-helm install my-router ./config/charts/llm-d-router-linked \
+helm install my-router ./config/charts/llm-d-router-linked --dependency-update \
   --set router.modelServers.matchLabels.app=my-model-server \
   --set router.linked.mode=tokenize-once \
   --set router.linked.renderAddress=http://my-model-server:8000
