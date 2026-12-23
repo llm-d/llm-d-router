@@ -2649,9 +2649,8 @@ ext_proc_15s='{clusters: [{name: ext_proc, http2_protocol_options: {connection_k
 expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 "${agentgateway[@]}"
 expect_envoy_yaml_warning no "${ext_proc_15s}" "${agentgateway[@]}"
 expect_envoy_yaml_warning v1.0.0 "${ext_proc_15s}"
-expect_envoy_yaml_warning v1.0.0 "${ext_proc_15s/15s/15.000s}"
-expect_envoy_yaml_warning no "${ext_proc_15s/15s/15.001s}"
-expect_envoy_yaml_warning no "${ext_proc_15s/15s/30s}"
+expect_envoy_yaml_warning v1.0.0 "${ext_proc_15s/15s/30s}"
+expect_envoy_yaml_warning no '{clusters: [{name: ext_proc, http2_protocol_options: {initial_stream_window_size: 65536}}]}'
 expect_envoy_yaml_warning no "${ext_proc_15s/ext_proc/other}"
 expect_envoy_yaml_warning no '{clusters: [{name: ext_proc, metadata: {filter_metadata: {x: {http2_protocol_options: {connection_keepalive: {interval: 15s}}}}}}]}'
 # Envoy accepts each field name in snake_case and in camelCase.
@@ -2659,7 +2658,7 @@ ext_proc_camel_15s='{clusters: [{name: ext_proc, typedExtensionProtocolOptions: 
 expect_envoy_yaml_warning v1.0.0 "${ext_proc_15s/connection_keepalive/connectionKeepalive}"
 expect_envoy_yaml_warning v1.0.0 '{clusters: [{name: ext_proc, http2ProtocolOptions: {connectionKeepalive: {interval: 15s}}}]}'
 static_key=staticResources expect_envoy_yaml_warning v1.0.0 "${ext_proc_camel_15s}"
-static_key=staticResources expect_envoy_yaml_warning no "${ext_proc_camel_15s/15s/30s}"
+static_key=staticResources expect_envoy_yaml_warning v1.0.0 "${ext_proc_camel_15s/15s/30s}"
 static_key=staticResources expect_envoy_yaml_warning no '{clusters: [{name: ext_proc, metadata: {filterMetadata: {x: {http2ProtocolOptions: {connectionKeepalive: {interval: 15s}}}}}}]}'
 for malformed in disabled '{clusters: disabled}' '{clusters: [null]}'; do
   expect_envoy_yaml_warning no "${malformed}"
