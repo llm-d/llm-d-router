@@ -212,7 +212,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $p2pPort }}
-    {{- with $linked.networkPolicy.extraIngress }}
+    {{- with ($linked.networkPolicy | default dict).extraIngress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 ---
