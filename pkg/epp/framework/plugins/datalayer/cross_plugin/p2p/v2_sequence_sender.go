@@ -818,7 +818,7 @@ func (t *repairTracker) addBatch(s *P2PSyncer, req *v2pb.RepairRequest, now time
 
 	t.mu.Lock()
 	t.pruneLocked(now, s.refreshInterval)
-	added := false
+	accepted := 0
 	for _, vr := range valid {
 		rk := repairKey{stateKey: key, endpointID: vr.endpointID}
 		e := t.entries[rk]
@@ -837,10 +837,15 @@ func (t *repairTracker) addBatch(s *P2PSyncer, req *v2pb.RepairRequest, now time
 			e.queued = true
 			t.queue = append(t.queue, rk)
 		}
-		added = true
+		accepted++
 	}
 	t.mu.Unlock()
-	if added {
+	if s.metricsEnabled {
+		recordRepairRequestOutcome("ignored", len(req.GetRanges())-len(valid))
+		recordRepairRequestOutcome("accepted", accepted)
+		recordRepairRequestOutcome("suppressed", len(valid)-accepted)
+	}
+	if accepted > 0 {
 		t.signal()
 	}
 }

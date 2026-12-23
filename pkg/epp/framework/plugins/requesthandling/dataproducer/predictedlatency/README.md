@@ -64,6 +64,12 @@ that, such as flow control wait. In streaming mode the `ttft` gauge therefore re
 The TTFT SLO counts from the request's arrival at the EPP, so the TTFT SLO violation metrics add
 the time before `PreRequest` to the measured TTFT.
 
+A response with a non-2xx HTTP status or a non-OK gRPC status records no latency metrics and
+adds no training data, with one exception. When a streaming 200 response reports an error only
+at end of stream (an SSE error event, SGLang gRPC error item, or a non-OK `grpc-status`
+trailer), the first chunk still sends TTFT training, and end of stream skips metrics and TPOT
+training.
+
 ## Disaggregated Serving
 
 Set `endpointRoleLabel` to the label distinguishing prefill from decode pods. TPOT is

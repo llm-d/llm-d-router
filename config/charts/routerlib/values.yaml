@@ -403,7 +403,7 @@ latencyPredictor:
     image:
       registry: ghcr.io/llm-d
       repository: llm-d-latency-predictor-training-server
-      tag: "0.9.0"
+      tag: "1.1.0"
       # Pins the image by digest; when set, the tag is ignored. See router.epp.image.digest.
       digest: ""
       pullPolicy: Always
@@ -453,7 +453,7 @@ latencyPredictor:
     image:
       registry: ghcr.io/llm-d
       repository: llm-d-latency-predictor-prediction-server
-      tag: "0.9.0"
+      tag: "1.1.0"
       # Pins the image by digest; when set, the tag is ignored. See router.epp.image.digest.
       digest: ""
       pullPolicy: Always
