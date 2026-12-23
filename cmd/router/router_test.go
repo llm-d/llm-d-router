@@ -74,13 +74,18 @@ func startWorker(t *testing.T) (string, <-chan workerCall) {
 	return writeEndpoints(t, worker.Listener.Addr().String()), calls
 }
 
-// writeEndpoints writes a file-discovery endpoints file with one pod at addr.
-func writeEndpoints(t *testing.T, addr string) string {
+// writeEndpoints writes a file-discovery endpoints file with one pod at each
+// of addrs.
+func writeEndpoints(t *testing.T, addrs ...string) string {
 	t.Helper()
-	host, port, err := net.SplitHostPort(addr)
-	require.NoError(t, err)
+	text := []byte("endpoints:\n")
+	for i, addr := range addrs {
+		host, port, err := net.SplitHostPort(addr)
+		require.NoError(t, err)
+		text = fmt.Appendf(text, "  - name: worker-%d\n    address: %q\n    port: %q\n", i, host, port)
+	}
 	path := filepath.Join(t.TempDir(), "endpoints.yaml")
-	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "endpoints:\n  - name: worker-0\n    address: %q\n    port: %q\n", host, port), 0o600))
+	require.NoError(t, os.WriteFile(path, text, 0o600))
 	return path
 }
 
@@ -215,6 +220,67 @@ epp:
 			require.NoError(t, stop())
 		})
 	}
+}
+
+// TestRunRouter_RetryAvoidsUnreachablePod sends requests to a pool where one
+// of the two pods refuses connections. A retry with the x-request-id of a
+// request that failed on that pod is served by the other one.
+func TestRunRouter_RetryAvoidsUnreachablePod(t *testing.T) {
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"cmpl-1","object":"text_completion","model":"m","choices":[{"index":0,"text":"ok","finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(worker.Close)
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, closed.Close())
+
+	eppText := strings.Replace(eppConfigText(writeEndpoints(t, worker.Listener.Addr().String(), closed.Addr().String()), `  - name: retry
+    type: retry-avoidance-filter
+    parameters:
+      sources:
+        - header: x-request-id
+`), "      - pluginRef: random-picker\n", "      - pluginRef: retry\n      - pluginRef: random-picker\n", 1)
+	cfg, err := loadConfig(writeConfig(t, `
+server:
+  secure_serving: false
+  metrics_port: 0
+  shutdown_timeout: 5s
+pipeline:
+  steps: []
+epp:
+  pool_name: pool
+  allow_experimental_plugins: true
+  config_text: |
+`+indent(eppText, 6)+"\n"))
+	require.NoError(t, err)
+	url, stop := startRouter(t, cfg)
+
+	send := func(id string) int {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url+"/v1/completions", strings.NewReader(`{"model":"m","prompt":"hi","max_tokens":1}`))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(reqcommon.RequestIDHeaderKey, id)
+		resp, err := noKeepAlive.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	failed := 0
+	for i := range 40 {
+		id := fmt.Sprintf("request-%d", i)
+		if send(id) == http.StatusOK {
+			continue
+		}
+		failed++
+		assert.Equal(t, http.StatusOK, send(id), "%s was retried on the pod that refused it", id)
+	}
+	assert.NotZero(t, failed, "no request reached the closed port")
+	require.NoError(t, stop())
 }
 
 // With no steps, server.New registers no gRPC routes, so a generate RPC

@@ -367,6 +367,15 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 			return nil, fmt.Errorf("sending request to %s: %w", target, err)
 		}
 		c.sess.RecordError(err)
+		if !d.SkipResponseProcessing {
+			// The response plugins get the status Envoy answers a failed upstream
+			// call with, so retry-avoidance-filter and endpoint-health-filter
+			// charge the pod.
+			c.sess.OnResponseHeaders(c.callCtx, engine.ResponseHeadersInput{
+				StatusCode:     http.StatusServiceUnavailable,
+				ServedEndpoint: target,
+			})
+		}
 		if c.grpc {
 			return c.grpcReply(codes.Unavailable, upstreamConnectError, nil), nil
 		}
