@@ -217,6 +217,17 @@ func (s EndpointScores) MarshalLog() interface{} {
 	return scores
 }
 
+// FilterResultsKey carries the profile's filter results in execution order.
+func FilterResultsKey(profile string) fwkplugin.DataKey {
+	return fwkplugin.NewDataKey("filter-results", profile)
+}
+
+// FilterResult identifies the endpoints a profile filter removed.
+type FilterResult struct {
+	Name    string
+	Removed []fwkdl.ID
+}
+
 // ProfileRunResult captures the profile run result.
 type ProfileRunResult struct {
 	TargetEndpoints []Endpoint

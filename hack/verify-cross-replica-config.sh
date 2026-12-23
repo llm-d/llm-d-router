@@ -230,13 +230,14 @@ EOF
     --set router.epp.crossReplica.p2p.port=9105 \
     --set router.epp.crossReplica.p2p.stateTTL=5s \
     --set router.epp.crossReplica.p2p.refreshInterval=250ms \
+    --set router.epp.crossReplica.p2p.maxEntriesPerKey=2000000 \
     --set-json 'router.epp.extraContainerPorts=[{"name":"custom-p2p","containerPort":9105,"protocol":"TCP"}]' \
     --set-json 'router.epp.env=[{"name":"POD_IP","value":"10.0.0.1"}]'
   assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | [.ports[] | select(.containerPort == 9105)] | length == 1'
   assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | [.env[] | select(.name == "POD_IP")] | length == 1'
   "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
   assert_yaml "${config}" '(.dataLayer.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": "50ms", "syncerPluginRef": "p2p-syncer"} | sort_keys(..) | to_json)'
-  assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters | sort_keys(..) | to_json) == ({"port": "9105", "refreshInterval": "250ms", "stateTTL": "5s"} | sort_keys(..) | to_json)'
+  assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters | sort_keys(..) | to_json) == ({"maxEntriesPerKey": 2000000, "port": "9105", "refreshInterval": "250ms", "stateTTL": "5s"} | sort_keys(..) | to_json)'
   assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | sort_keys(..) | to_json) == ({"includeNotReady": true, "namespace": "routing", "port": "9105", "selector": "llm-d-router-gateway=sync-test-epp"} | sort_keys(..) | to_json)'
 
   # Verify leading-zero string ports parse strictly in base 10.

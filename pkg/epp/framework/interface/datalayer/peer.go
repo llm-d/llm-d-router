@@ -58,6 +58,17 @@ type PeerSource interface {
 	// sync cycle, not on every Get. See PeerDiscovery.Ready for how complete
 	// the set is.
 	Peers() []PeerMetadata
+	// SelfID returns the ID under which peers discover this replica, or the
+	// zero value when the peer discovery does not report it. Peers never
+	// includes a non-zero SelfID.
+	SelfID() types.NamespacedName
+}
+
+// SelfIdentifier is optionally implemented by a PeerDiscovery that knows the
+// ID under which its peers discover this replica. Such a plugin never reports
+// that ID as a peer. The runtime returns it from PeerSource.SelfID.
+type SelfIdentifier interface {
+	SelfID() types.NamespacedName
 }
 
 // PeerConsumer is an optional interface for a CrossReplicaSyncer that needs the

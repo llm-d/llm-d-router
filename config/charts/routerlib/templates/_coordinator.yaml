@@ -1,4 +1,50 @@
 {{/*
+The engine frontend as a native sidecar, after the init containers it needs.
+*/}}
+{{- define "llm-d-router.coordinator.frontend.initContainers" -}}
+{{- $frontend := .Values.router.coordinator.frontend -}}
+{{- with $frontend.initContainers }}
+{{- toYaml . }}
+{{ end -}}
+- name: frontend
+  image: {{ include "llm-d-router.image" (dict "image" $frontend.image "path" "router.coordinator.frontend.image") }}
+  imagePullPolicy: {{ $frontend.image.pullPolicy | default "IfNotPresent" }}
+  restartPolicy: Always
+  {{- with $frontend.command }}
+  command:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.args }}
+  args:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.startupProbe }}
+  startupProbe:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.livenessProbe }}
+  livenessProbe:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.securityContext }}
+  securityContext:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.env }}
+  env:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.volumeMounts }}
+  volumeMounts:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end -}}
+
+{{/*
 Coordinator (router.coordinator): ConfigMap, Deployment, Service (the backend of the client requests, and
 metrics scraping), an optional render Service over the model server pods, and an optional
 PodDisruptionBudget.
@@ -11,6 +57,7 @@ PodDisruptionBudget.
 {{- $port := include "llm-d-router.coordinator.port" . | int -}}
 {{- $metricsPort := include "llm-d-router.coordinator.metricsPort" . | int -}}
 {{- $scheme := ternary "HTTPS" "HTTP" (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
+{{- $frontendEnabled := eq (include "llm-d-router.coordinator.frontend.enabled" .) "true" -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -74,6 +121,10 @@ spec:
       automountServiceAccountToken: false
       {{- end }}
       terminationGracePeriodSeconds: {{ dig "terminationGracePeriodSeconds" 70 $coord }}
+      {{- if $frontendEnabled }}
+      initContainers:
+        {{- include "llm-d-router.coordinator.frontend.initContainers" . | nindent 8 }}
+      {{- end }}
       containers:
         - name: coordinator
           image: {{ include "llm-d-router.image" (dict "image" $coord.image "path" "router.coordinator.image") }}
@@ -144,6 +195,11 @@ spec:
             name: {{ $name }}
         {{- with include "llm-d-router.callerAuth.volume" . }}
         {{- . | nindent 8 }}
+        {{- end }}
+        {{- if $frontendEnabled }}
+        {{- with $coord.frontend.volumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
         {{- end }}
       {{- with $coord.nodeSelector }}
       nodeSelector:

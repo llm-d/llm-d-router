@@ -4,10 +4,11 @@ This directory contains Helm charts for deploying the **llm-d Router** component
 
 ## Charts Overview
 
-We provide two charts depending on your deployment mode, both leveraging a shared core library chart (`routerlib`):
+We provide three charts depending on your deployment mode, all leveraging a shared core library chart (`routerlib`):
 
 *   **`llm-d-router-gateway`**: Used for **Gateway Mode**. It deploys EPP and creates an `InferencePool` resource. It integrates with the Kubernetes Gateway API (typically via `HTTPRoute` pointing to the `InferencePool`) for multi-pool, dynamic routing.
 *   **`llm-d-router-standalone`**: Used for **Standalone Mode** (Service-backed or direct pod routing). EPP can be deployed without creating an `InferencePool` resource (by setting `router.inferencePool.create=false`). It supports running a proxy (Envoy or Agentgateway) to intercept and route traffic, either as a sidecar in the EPP pod or as a separate horizontally scalable service.
+*   **`llm-d-router-linked`**: Used for **Linked Mode**. It deploys the router (`cmd/router`), which runs the Coordinator pipeline and one EPP engine in one process and sends each call to the model server pod that the engine selects. It deploys no proxy and creates no `InferencePool` resource.
 *   **`routerlib` (Library Chart)**: Encapsulates the core templates and default configurations for EPP and `InferencePool`. It is not deployable on its own.
 
 ---
@@ -112,6 +113,84 @@ helm install vllm-qwen3-32b ./config/charts/llm-d-router-gateway \
   --set router.modelServers.matchLabels.app=vllm-qwen3-32b \
   --set provider.name=gke # Options: [none, gke, istio]
 ```
+### 3. Linked Mode (`llm-d-router-linked`)
+
+Linked mode deploys the router (`cmd/router`): the Coordinator pipeline and one EPP engine in one process. The router sends each call to the model server pod that the engine selects, so the release has no proxy, no `ext_proc` connection and no `InferencePool`. The engine selects the pods by `router.modelServers.matchLabels` and `router.modelServers.targetPorts`. Clients send inference requests to the Service `<release>-router`, port `router.linked.port`.
+
+`router.linked.mode` sets the pipeline of a request:
+
+| Mode | Pipeline steps | KV connector | Requirements |
+| --- | --- | --- | --- |
+| `passthrough` (default) | none | none | none |
+| `tokenize-once` | `render`, `decode` with `forward_prompt_token_ids: true` | `kv-none` | `router.linked.renderAddress` |
+| `disaggregated` | `prefill`, `decode`, after `render` with `router.linked.renderAddress` | `kv-nixl` | `router.epp.flags.allow-experimental-plugins=true` with the built-in EPP config |
+
+```bash
+helm install my-router ./config/charts/llm-d-router-linked \
+  --set router.modelServers.matchLabels.app=my-vllm-service \
+  --set router.linked.mode=disaggregated \
+  --set router.epp.flags.allow-experimental-plugins=true
+```
+
+`router.linked.renderAddress` must be an `http` or `https` URL with a host. With `forward_prompt_token_ids: true` on a step, on text-only chat completions, Responses and Messages requests, a vLLM worker (v0.27.0 or later) uses the rendered token IDs and does not tokenize the prompt again. The `tokenize-once` mode sets the parameter. The `disaggregated` mode does not set it, because the `prefill` step rejects it with `pipeline.worker_format: tokens`. For vLLM v0.27.0 or later workers with the default `worker_format: passthrough`, set it on the two steps in the config:
+
+```yaml
+router:
+  linked:
+    mode: disaggregated
+    config:
+      pipeline:
+        steps:
+          - type: render
+            params:
+              address: http://my-render-service:8000
+          - type: prefill
+            params:
+              forward_prompt_token_ids: true
+          - type: decode
+            params:
+              forward_prompt_token_ids: true
+```
+
+In the disaggregated mode, the built-in EPP config has one scheduling profile for each enabled role of `router.coordinator.roles`, and each profile keeps the pods of its role by their `llm-d.ai/role` label. The EPP config of the other modes has no profile for a role, so the chart rejects an `encode` or `prefill` step in them.
+
+`router.linked.config` is the `cmd/router` config. Its values replace the values of the mode, for example `pipeline.steps` and `pipeline.kv_connector`. The chart sets these keys from other values and rejects them in `router.linked.config`:
+
+| Config key | Value |
+| --- | --- |
+| `server.listen_addr` | `router.linked.port` |
+| `server.secure_serving` | `router.linked.secureServing` |
+| `server.metrics_port` | `router.metricsPort` |
+| `server.metrics_endpoint_auth` | `router.monitoring.prometheus.auth.enabled` |
+| `server.http_allowed_paths` | `requestHandler.httpAllowedPaths` of the EPP config (`router.clientHTTPAdditionalPaths`) |
+| `server.grpc_allowed_methods` | `requestHandler.grpcAllowedMethods` of the EPP config (`router.epp.grpcAllowedMethods`) |
+| `server.body_fields_sanitization_policy` | `requestHandler.bodyFieldsSanitizationPolicy` of the EPP config (`router.epp.bodyFieldsSanitizationPolicy`) |
+| `tracing` | `router.tracing.enabled` |
+| `epp.config_file` | `router.epp.pluginsConfigFile` |
+| `epp.watch_config_file` | `router.epp.watchConfigFile` |
+| `epp.allow_experimental_plugins` | `router.epp.flags.allow-experimental-plugins` |
+| `epp.feature_gates` | `router.epp.flags.feature-gates` |
+| `epp.endpoint_selector` | `router.modelServers.matchLabels` |
+| `epp.endpoint_target_ports` | `router.modelServers.targetPorts` |
+
+The chart also rejects `gateway`, `server.loopback`, `epp.config_text` and `epp.pool_name`.
+
+The EPP config of the engine comes from the same values as in the other charts: `router.epp.pluginsConfigFile`, `pluginsConfig`, `pluginsCustomConfig`, `sharedPlugins`, `parsers`, `metricsDataSource`, `watchConfigFile` and `crossReplica`. The front end of the router and the engine each check the path, the gRPC method and the body fields of a request. The chart copies the three `requestHandler` settings of the EPP config to the front end, so a custom path, a gRPC method or a sanitization policy needs one setting.
+
+`router.linked` configures the router Deployment. The chart does not read `router.epp.image` and `router.epp.resources`: set `router.linked.image` and `router.linked.resources`. The chart rejects these values, which have no effect on `cmd/router`:
+
+*   Each `router.epp.flags` key other than `allow-experimental-plugins` and `feature-gates`.
+*   The other `router.epp.*` values of the EPP Deployment: `replicas`, `haMode`, `autoscaling`, `podDisruptionBudget`, `env`, `podSecurityContext`, `securityContext`, `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`, `lifecycle`, `terminationGracePeriodSeconds`, `volumes`, `volumeMounts`, `extraContainerPorts`, `deploymentStrategy` and `minReadySeconds`. The error message names the `router.linked` value to use, when there is one.
+*   `router.proxy`, `router.coordinator.enabled`, `router.coordinator.eppTopology=perRole`, `router.coordinator.roles.<role>.epp`, `router.callerAuth`, `router.latencyPredictor`, `router.tokenizer`, `router.inferenceObjectives` and `router.inferencePool.create=true`.
+
+The replicas of the router (`router.linked.replicas`) are all active. With more than one replica, set `router.epp.crossReplica` to share the endpoint state:
+
+*   With `router.epp.crossReplica.enabled=true` and `type=p2p`, the chart renders a `NetworkPolicy` for the router pods, because the p2p port has no encryption and no authentication. The policy allows the p2p port from the router pods only, and the inference port and the metrics port from each source. `router.linked.networkPolicy.extraIngress` adds ingress rules, and `router.linked.networkPolicy.enabled=false` removes the policy. The cluster network plugin must enforce `NetworkPolicy` objects.
+*   The chart sets `revisionGating.localCoordination: true` on each `disaggregatedset-rollout-screener` plugin of the EPP config that sets neither `localCoordination` nor `disableCoordination`. One router process takes every call of a request, so the revision decision does not need a syncer that supports `GetOrSet`.
+*   With `router.epp.watchConfigFile=true`, the chart pins the startup revision of the EPP config: it writes the revision in the first line of the config file and sets `EPP_STARTUP_CONFIG_REVISION` on the router pods.
+
+On Kubernetes >= 1.30, the router container has a preStop sleep of 15 seconds, so the Service drops a terminating pod before it stops taking requests. `router.linked.lifecycle` replaces the hook, and `{}` renders none. `router.linked.terminationGracePeriodSeconds` (default `70`) must exceed the preStop sleep plus `server.drain_timeout` and `server.shutdown_timeout` of the config.
+
 ---
 
 ## Migrating from gateway-api-inference-extension
@@ -351,6 +430,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.crossReplica.p2p.port` | Plaintext TCP gRPC port EPP listens on for `p2p-syncer` (1-65535). Must not conflict with `extProcPort`, `grpcHealthPort`, or `metricsPort`. Isolate with a NetworkPolicy. | `9005` |
 | `router.epp.crossReplica.p2p.stateTTL` | Expiration of each peer replica's state after its last P2P message; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.p2p.refreshInterval` | Maximum interval between resends of unchanged values and empty heartbeats in `p2p-syncer`; must be shorter than `stateTTL`. | `100ms` |
+| `router.epp.crossReplica.p2p.maxEntriesPerKey` | Maximum number of endpoints with retained peer values under one state key in `p2p-syncer`. Set it above the number of endpoints in the pool and the number of priority bands. `0` uses the plugin default of `16384`. | `0` |
 | `router.epp.crossReplica.redis.address` | External Redis `host:port`; required when `crossReplica.enabled` is true and `crossReplica.type` is `redis`. | `""` |
 | `router.epp.crossReplica.redis.db` | Redis database number. Use a separate database or server for unrelated routing pools. | `0` |
 | `router.epp.crossReplica.redis.stateTTL` | Expiration of each replica's endpoint state in Redis. Must exceed the observed successful per-endpoint refresh interval with margin for Redis latency; minimum `1ms`. | `2s` |
@@ -1249,10 +1329,15 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.renderService.targetPort` | HTTP port of the pods. Required when `router.modelServers.protocol` is `grpc`. | first `router.modelServers.targetPorts` entry |
 | `router.coordinator.upstreamIdleTimeout` | How long the proxy keeps an idle connection to a coordinator pod. Keep it below the coordinator's `server.read_timeout`. | `25s` |
 | `router.coordinator.config` | The coordinator config (`coordinator.yaml`), rendered as YAML; see [config/coordinator/coordinator.yaml](../coordinator/coordinator.yaml). `server.listen_addr`, `server.metrics_port` and `server.secure_serving` are set by the chart; `gateway.address` defaults to this release's proxy, port `gatewayPort`, in the standalone chart and is required in the gateway chart, `gateway.auth_secret_file` defaults to the `router.callerAuth` Secret when one is set, and `params.address` of a `render` step defaults to the render Service when `renderService.enabled` is `true`. | prefill and decode steps over `kv-nixl` |
-| `router.coordinator.terminationGracePeriodSeconds` | Grace period before SIGKILL. Must exceed the preStop sleep plus the coordinator's `server.drain_timeout` and `server.shutdown_timeout`. | `70` |
+| `router.coordinator.terminationGracePeriodSeconds` | Grace period before SIGKILL. Must exceed the preStop sleep plus the coordinator's `server.drain_timeout` and `server.shutdown_timeout`. With `frontend.enabled`, the chart checks this and takes the two timeouts only as a whole number of seconds, minutes or hours: `0s`, `30s`, `2m`. | `70` |
 | `router.coordinator.lifecycle` | Container lifecycle, rendered verbatim. Unset renders a 15-second preStop sleep on Kubernetes >= 1.30, so the proxy or the Gateway drops a terminating pod before it stops taking requests; `{}` renders none. | `null` |
 | `router.coordinator.deploymentStrategy`, `minReadySeconds`, `podDisruptionBudget` | As the `router.proxy.*` settings of the same names. | unset |
 | `router.coordinator.serviceAccountName`, `extraArgs`, `env`, `resources`, `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`, `podSecurityContext`, `securityContext` | Coordinator pod and container settings. Topology spread constraints select `llm-d-router-coordinator: <release>-coordinator`. | see `values.yaml` |
+| `router.coordinator.frontend.enabled` | Run a pod-local engine frontend as a native sidecar of the coordinator (Kubernetes 1.29+). The chart sets `server.loopback` from `frontend.engine`, `port` and `callbackPort`, and rejects `server.loopback` in `router.coordinator.config`. | `false` |
+| `router.coordinator.frontend.engine` | `vllm` (requires `config.pipeline.worker_protocol: grpc`) or `sglang` (requires `http`, the default, and `config.pipeline.kv_connector: kv-sglang`). | `vllm` |
+| `router.coordinator.frontend.port` / `callbackPort` | Ports on `127.0.0.1` of the frontend and of the coordinator's generation callback. They must differ from each other and from `router.coordinator.port` and `metricsPort`. Set the same ports in `frontend.args`. | `8000` / `8001` |
+| `router.coordinator.frontend.startupProbe`, `livenessProbe` | Probes of the frontend, rendered verbatim. The kubelet cannot reach `127.0.0.1` in the pod with a network probe. The coordinator starts only after `startupProbe` passes. | `{}` |
+| `router.coordinator.frontend.*` | Image and container settings of the frontend. `image.registry`, `repository` and `tag` (or `digest`) are required. | see `values.yaml` |
 
 ##### Roles and the EPP config
 

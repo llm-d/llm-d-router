@@ -1,7 +1,8 @@
 {{/*
-The env entries that the EPP engine reads, as a YAML list. Parameters: root, env (the user env of the
-container), extraEnvNames (the names of the other entries that the chart renders for the container)
-and resources (of the container).
+The env entries that the EPP engine reads, as a YAML list. root supplies router.epp.watchConfigFile and
+router.epp.crossReplica.
+Parameters: root, env (the user env of the container), extraEnvNames (other env names of the container,
+which must not include EPP_STARTUP_CONFIG_REVISION) and resources (of the container).
 */}}
 {{- define "llm-d-router.engineEnv" -}}
 {{- $root := .root -}}
@@ -57,9 +58,10 @@ and resources (of the container).
 {{- end -}}
 
 {{/*
-The OpenTelemetry env entries, as a YAML list. Empty when router.tracing.enabled is false. They refer
-to the NAMESPACE entry of llm-d-router.engineEnv, which must come first in the env list. Parameters:
-root and serviceName (the OTEL_SERVICE_NAME value).
+The OpenTelemetry env entries, as a YAML list. Empty when router.tracing.enabled is false.
+OTEL_RESOURCE_ATTRIBUTES expands $(NAMESPACE), so the NAMESPACE entry of llm-d-router.engineEnv must
+come before these entries in the env list.
+Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
 */}}
 {{- define "llm-d-router.tracingEnv" -}}
 {{- $root := .root -}}
@@ -314,9 +316,12 @@ root and serviceName (the OTEL_SERVICE_NAME value).
           env:
         {{- $predictorEnv := include "llm-d-router.latencyPredictor.env" . }}
         {{- $predictorEnvNames := list }}
+        {{- /* Only the check of the startup revision name reads the names. */}}
+        {{- if .Values.router.epp.watchConfigFile }}
         {{- /* Read the rendered names because YAML can normalize predictor keys. */}}
         {{- range $predictorEnv | fromYamlArray }}
         {{- $predictorEnvNames = append $predictorEnvNames .name }}
+        {{- end }}
         {{- end }}
         {{- include "llm-d-router.engineEnv" (dict "root" . "env" .Values.router.epp.env "extraEnvNames" $predictorEnvNames "resources" .Values.router.epp.resources) | nindent 12 }}
         {{- $predictorEnv | nindent 12 }}

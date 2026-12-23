@@ -246,6 +246,10 @@ func (p *testPeers) Peers() []fwkdl.PeerMetadata {
 	return append([]fwkdl.PeerMetadata(nil), p.peers...)
 }
 
+// SelfID implements fwkdl.PeerSource.
+// The zero value says that the discovery does not report it.
+func (p *testPeers) SelfID() types.NamespacedName { return types.NamespacedName{} }
+
 func (p *testPeers) set(peers ...fwkdl.PeerMetadata) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

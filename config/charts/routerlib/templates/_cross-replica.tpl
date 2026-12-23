@@ -131,6 +131,9 @@ entry wins, and --feature-gates entries apply after the config's featureGates.
   {{- /* A replica is sent state only once it is discovered. A standby is never Ready, and a joining active replica can wait for state before it reports Ready. */ -}}
   {{- $peerParams := dict "selector" $selector "port" (toString $port) "namespace" $root.Release.Namespace "includeNotReady" true -}}
   {{- $p2pParams := dict "port" (toString $port) "stateTTL" ($p2p.stateTTL | default "2s") "refreshInterval" ($p2p.refreshInterval | default "100ms") -}}
+  {{- with $p2p.maxEntriesPerKey -}}
+    {{- $_ := set $p2pParams "maxEntriesPerKey" (int64 .) -}}
+  {{- end -}}
   {{- $plugins = append $plugins (dict "type" "k8s-peer-discovery" "parameters" $peerParams) -}}
   {{- $plugins = append $plugins (dict "type" "p2p-syncer" "parameters" $p2pParams) -}}
   {{- $_ := set $config "plugins" $plugins -}}

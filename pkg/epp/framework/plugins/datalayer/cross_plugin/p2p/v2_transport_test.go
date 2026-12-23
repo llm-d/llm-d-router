@@ -583,6 +583,8 @@ func TestMixedRolloutOversizedV1ValueStillReachesV2Peer(t *testing.T) {
 	failures := a.syncer.SetBatch(t.Context(), spec, endpoints, time.Second)
 	require.ErrorIs(t, failures[oneMiBID], errMessageTooLarge, "v1 oversize must be reported explicitly")
 	assert.NotContains(t, failures, smallID)
+	var partial *fwkdl.PartialPublishError
+	require.ErrorAs(t, failures[oneMiBID], &partial, "the v2 peer received the value")
 
 	require.Eventually(t, func() bool {
 		vSmall, okSmall := b.syncer.cache.Load(b.syncer.cacheKey(blobKey, smallID))
@@ -600,6 +602,7 @@ func TestMixedRolloutOversizedV1ValueStillReachesV2Peer(t *testing.T) {
 	sizes[oneMiBID] = maxV2MessageBytes
 	oversized := a.syncer.SetBatch(t.Context(), spec, []string{oneMiBID}, time.Second)
 	require.ErrorIs(t, oversized[oneMiBID], errMessageTooLarge)
+	assert.False(t, errors.As(oversized[oneMiBID], &partial), "a failure on every v1 and v2 peer is not partial")
 }
 
 func TestSupersededStreamMessagesAreDiscarded(t *testing.T) {
@@ -1010,7 +1013,10 @@ func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
 		}
 		const limit = 20000
 		failures := map[string]error{}
-		packAndEnqueueSnapshotsV2(key, values, limit, failures, a.syncer.enqueueV2)
+		require.NoError(t, packAndEnqueueSnapshotsV2(key, values, limit, failures, func(frame []byte) error {
+			a.syncer.enqueueV2(frame)
+			return nil
+		}))
 		require.Empty(t, failures)
 
 		gotEndpoints := map[string]int{}
@@ -1342,6 +1348,8 @@ func TestV2AllV1FallbackReportsOversizeUntilItFits(t *testing.T) {
 		failures := a.syncer.SetBatch(t.Context(), spec, endpoints, time.Second)
 		for _, id := range endpoints {
 			require.ErrorIs(t, failures[id], errMessageTooLarge)
+			var partial *fwkdl.PartialPublishError
+			require.False(t, errors.As(failures[id], &partial), "no v2 peer received the value")
 			_, _, registered := a.syncer.PeerSnapshot(spec, id)
 			assert.False(t, registered)
 			_, got := legacy.rawValue(blobKey, id)
