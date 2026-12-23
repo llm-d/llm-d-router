@@ -437,15 +437,14 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		totalBlocks += len(hashes)
 	}
 
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
 	var scratch attrprefix.PrefixCacheMatchInfo
 	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	matchedCount := 0
 	bestAvailable := 0
 	for j, pod := range pods {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		mb := matchBlocks[j]
 		if mb > 0 {
 			matchedCount++

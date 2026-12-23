@@ -1984,6 +1984,22 @@ func TestProduceRespectsContextCancellation(t *testing.T) {
 		require.Equal(t, len(prompts), peerMergedSize(t, p, ep.GetMetadata().ID.String()))
 	})
 
+	t.Run("canceled_during_attribute_publish", func(t *testing.T) {
+		p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandle())
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+
+		ep0 := &putCancelingEndpoint{Endpoint: newEndpoint("pod-0"), cancel: cancel}
+		ep1 := newEndpoint("pod-1")
+		req := newMultiPromptReq("req-during-publish")
+		err = p.Produce(ctx, req, []fwksched.Endpoint{ep0, ep1})
+		require.ErrorIs(t, err, context.Canceled)
+		_, hasSecondAttr := ep1.Get(p.dk)
+		require.False(t, hasSecondAttr, "must stop writing remaining endpoint attributes after cancellation")
+		_, err = plugin.ReadPluginStateKey[*SchedulingContextState](p.pluginState, req.RequestID, plugin.StateKey(p.typedName.Name))
+		require.Error(t, err, "must not write plugin state after cancellation")
+	})
+
 	t.Run("canceled_before_plugin_state_write", func(t *testing.T) {
 		p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandle())
 		require.NoError(t, err)
