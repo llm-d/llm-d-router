@@ -289,11 +289,18 @@ rejection names the mode that reproduces the earlier behavior.
 | Earlier values | Earlier behavior | Set |
 | --- | --- | --- |
 | `replicas > 1`, nothing else | Leader election, one replica Ready | `haMode: leader-elected` |
-| `replicas > 1`, `flags.ha-enable-leader-election: false` | Every replica serving | `haMode: all-active`, remove the flag |
-| `crossReplica.enabled: true` | Every replica serving | `haMode: all-active` |
+| `replicas > 1`, `flags.ha-enable-leader-election: false` | Every replica serving | `haMode: all-active`; the mode sets the flag, so the flag can be removed |
+| `flags.ha-enable-leader-election: true` | Leader election, one replica Ready | `haMode: leader-elected`, remove the flag |
+| `crossReplica.enabled: true`, flag not `true` | Every replica serving | `haMode: all-active` |
 | `autoscaling.enabled: true` | Every replica serving | `haMode: all-active` |
 | `proxy.priorityRouting.enabled: true` | StatefulSet, primaries and standbys | `haMode: priority-routing`, remove `enabled` |
 | `provider.gke.preferredBackends.enabled: true` | StatefulSet, PREFERRED and DEFAULT tiers | `haMode: gke-preferred-backends`, remove `enabled` |
+
+A release that set several of these resolved to one posture, so the rejections are ordered the way
+the chart resolved them: `autoscaling.enabled: true` first, then
+`flags.ha-enable-leader-election: true`, then `crossReplica.enabled: true`, then the replica count.
+The rejection names the mode for the combination as a whole, not for the setting it happens to
+mention.
 
 Naming a mode changes the EPP pod template where the chart previously emitted no flag. `all-active`
 renders `--ha-enable-leader-election=false`, which leader election being off already meant, so a release

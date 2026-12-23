@@ -214,6 +214,26 @@ EOF
   assert_rejected 'router.epp.replicas=2 requires an explicit router.epp.haMode' --set router.epp.replicas=2
   assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
     --set router.epp.autoscaling.enabled=true
+  # With several of them set at once the rejection still names the mode that main rendered, so the
+  # checks run in main's order: autoscaling, then an explicit flag, then crossReplica, then replicas.
+  assert_rejected 'with router.epp.flags.ha-enable-leader-election=false requires router.epp.haMode=all-active' \
+    --set router.epp.replicas=2 --set router.epp.flags.ha-enable-leader-election=false
+  assert_rejected 'ha-enable-leader-election=true requires router.epp.haMode=leader-elected' \
+    --set router.epp.crossReplica.enabled=true --set router.epp.flags.ha-enable-leader-election=true
+  assert_rejected 'router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode' \
+    --set router.epp.crossReplica.enabled=true --set router.epp.replicas=2
+  assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
+    --set router.epp.autoscaling.enabled=true --set router.epp.replicas=2
+  assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
+    --set router.epp.autoscaling.enabled=true --set router.epp.flags.ha-enable-leader-election=true
+  assert_rejected 'ha-enable-leader-election=true requires router.epp.haMode=leader-elected' \
+    --set router.epp.replicas=2 --set router.epp.crossReplica.enabled=true \
+    --set router.epp.flags.ha-enable-leader-election=true
+  assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
+    --set router.epp.autoscaling.enabled=true --set router.epp.crossReplica.enabled=true
+  assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
+    --set router.epp.autoscaling.enabled=true --set router.epp.crossReplica.enabled=true \
+    --set router.epp.flags.ha-enable-leader-election=true
   # A setting that names one mode is read before the replica count and crossReplica, which name
   # another, so a release mid-migration is never pointed at the wrong mode.
   gke_legacy=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)

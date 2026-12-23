@@ -142,22 +142,29 @@ a replica count or a crossReplica that it also sets.
   {{- end -}}
 {{- end -}}
 {{- if eq $mode "none" -}}
+  {{- /*
+  Ordered by what main rendered when several of these are set at once: autoscaling ruled out leader
+  election whatever the flag said, and an explicit true then won over crossReplica and the replica
+  count. An explicit false matches what none renders, so only true contradicts it.
+  */ -}}
+  {{- if $autoscaling.enabled -}}
+    {{- fail "router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode. router.epp.haMode=all-active is what earlier releases did for this configuration." -}}
+  {{- end -}}
+  {{- if eq $explicit "true" -}}
+    {{- fail "router.epp.flags.ha-enable-leader-election=true requires router.epp.haMode=leader-elected. Set the mode and remove the flag." -}}
+  {{- end -}}
+  {{- if $crossReplica.enabled -}}
+    {{- fail "router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. router.epp.haMode=all-active is what earlier releases did for this configuration." -}}
+  {{- end -}}
   {{- if gt $replicas 1 -}}
+    {{- if eq $explicit "false" -}}
+      {{- fail (printf "router.epp.replicas=%d with router.epp.flags.ha-enable-leader-election=false requires router.epp.haMode=all-active, which is what earlier releases did for this configuration. The mode sets the flag, so the flag can be removed; it stays accepted while it agrees with the mode." $replicas) -}}
+    {{- end -}}
     {{- $options := "router.epp.haMode=leader-elected keeps one replica Ready and the rest on standby, which is what earlier releases did for this configuration. router.epp.haMode=all-active makes every replica serve." -}}
     {{- if $standalone -}}
       {{- $options = printf "%s router.epp.haMode=priority-routing with router.proxy.mode=service runs a StatefulSet behind <name>-proxy:8081, sized by router.proxy.priorityRouting.primaryReplicas and standbyReplicas." $options -}}
     {{- end -}}
     {{- fail (printf "router.epp.replicas=%d requires an explicit router.epp.haMode. %s" $replicas $options) -}}
-  {{- end -}}
-  {{- if $crossReplica.enabled -}}
-    {{- fail "router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. router.epp.haMode=all-active is what earlier releases did for this configuration." -}}
-  {{- end -}}
-  {{- if $autoscaling.enabled -}}
-    {{- fail "router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode. router.epp.haMode=all-active is what earlier releases did for this configuration." -}}
-  {{- end -}}
-  {{- /* An explicit false matches what none renders, so only true contradicts it. */ -}}
-  {{- if eq $explicit "true" -}}
-    {{- fail "router.epp.flags.ha-enable-leader-election=true requires router.epp.haMode=leader-elected. Set the mode and remove the flag." -}}
   {{- end -}}
 {{- else if eq $mode "leader-elected" -}}
   {{- if $autoscaling.enabled -}}
