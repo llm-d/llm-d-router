@@ -713,6 +713,11 @@ func TestFlowControlSettingsConfiguredIncludesCrossReplica(t *testing.T) {
 	}))
 }
 
+func TestFlowControlSettingsConfiguredIncludesEnableEviction(t *testing.T) {
+	t.Parallel()
+	assert.True(t, flowControlSettingsConfigured(&configapiv1.FlowControlConfig{EnableEviction: true}))
+}
+
 func TestBuildPriorityBandPolicyDefaults(t *testing.T) {
 	t.Parallel()
 

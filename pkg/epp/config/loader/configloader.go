@@ -245,7 +245,7 @@ func flowControlSettingsConfigured(fc *configapiv1.FlowControlConfig) bool {
 		fc.NoEndpointRequestTTL != nil || fc.DefaultPriorityBand != nil ||
 		fc.DefaultNegativePriorityBand != nil || len(fc.PriorityBands) > 0 ||
 		fc.UsageLimitPolicyPluginRef != "" || fc.BandSelectionPolicyPluginRef != "" ||
-		fc.CrossReplica != nil
+		fc.EnableEviction || fc.CrossReplica != nil
 }
 
 // decodeRawConfig decodes a configuration in any accepted apiVersion and returns
