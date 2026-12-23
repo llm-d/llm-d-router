@@ -35,6 +35,10 @@ type requestSummary struct {
 	mu          sync.Mutex
 	durations   map[string]time.Duration
 	failedStage string
+	// decoderCalled reports that the request was sent to the decoder.
+	decoderCalled bool
+	// See markRepinnedRanks.
+	prefillRepinned, decodeRepinned bool
 }
 
 type requestSummaryKey struct{}
@@ -89,18 +93,36 @@ func markStageFailed(ctx context.Context, stage string) {
 	}
 }
 
+// markDecoderCalled records that the request was sent to the decoder.
+func markDecoderCalled(ctx context.Context) {
+	if summary := requestSummaryFrom(ctx); summary != nil {
+		summary.mu.Lock()
+		summary.decoderCalled = true
+		summary.mu.Unlock()
+	}
+}
+
 // failedStageMarker returns the routing.FailedStageHeader value for a response
 // written now: the stage that failed, else whether prefill completed. Every
 // connector records the prefill stage's duration once the prefill response is
 // in, and records a prefill failure before it writes a response, so a recorded
 // prefill with no failed stage is a prefill that completed.
+//
+// With no failed stage and no call to the decoder, the response is the sidecar's
+// own failure. When decode is repinned, prefill failures are unattributed too: no
+// response could then reset the prefill endpoint's failure run.
 func (s *requestSummary) failedStageMarker() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.failedStage != "" {
+	_, prefilled := s.durations[routing.StagePrefill]
+	switch {
+	case s.failedStage == "" && !s.decoderCalled,
+		s.failedStage == routing.StagePrefill && s.prefillRepinned,
+		s.decodeRepinned:
+		return routing.StageUnattributed
+	case s.failedStage != "":
 		return s.failedStage
-	}
-	if _, ok := s.durations[routing.StagePrefill]; ok {
+	case prefilled && !s.prefillRepinned:
 		return routing.StageNonePrefilled
 	}
 	return routing.StageNone

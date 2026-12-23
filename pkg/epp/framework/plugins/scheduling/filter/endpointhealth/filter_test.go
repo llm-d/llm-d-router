@@ -209,6 +209,33 @@ func TestEncodeFailureChargesNoEndpoint(t *testing.T) {
 	assert.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)))
 }
 
+// TestUnattributedResponseLeavesFailureRuns covers a response that says nothing
+// about the endpoints the EPP picked: a failure is charged to neither, and a
+// success does not reset their failure runs.
+func TestUnattributedResponseLeavesFailureRuns(t *testing.T) {
+	for charged, stage := range map[string]string{"prefill": routing.StagePrefill, "decode": routing.StageNone} {
+		t.Run(charged, func(t *testing.T) {
+			f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), MaxEjectionPercent: uncapped})
+			decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+			prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+			request := pdRequest(decode, prefill)
+			candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+
+			for range 2 {
+				pdRespond(f, request, decode, "503", stage)
+			}
+			for range 10 {
+				pdRespond(f, request, decode, "502", routing.StageUnattributed)
+			}
+			require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)))
+
+			pdRespond(f, request, decode, "200", routing.StageUnattributed)
+			pdRespond(f, request, decode, "503", stage)
+			assert.NotContains(t, names(f.Filter(context.Background(), nil, candidates)), charged)
+		})
+	}
+}
+
 // TestDisaggregatedSuccessChargesDecodeEndpoint covers a successful response
 // for a request that ran prefill: it resets the decode endpoint's failure run,
 // as a decode-only success does. Marked StageNone, it does not reset the

@@ -628,8 +628,8 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 			return
 		}
 	default:
-		// An encode failure names no single endpoint, and an unknown stage
-		// says nothing about any of them.
+		// An encode failure names no single endpoint, and StageUnattributed or
+		// an unknown stage says nothing about any of them.
 		return
 	}
 	f.tracker.observeResponse(log.FromContext(ctx), targetEndpoint.ID, address, failed, f.now())

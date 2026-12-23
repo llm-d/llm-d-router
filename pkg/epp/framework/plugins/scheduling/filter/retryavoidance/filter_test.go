@@ -36,6 +36,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -620,6 +621,18 @@ func TestLongKeyIsHashed(t *testing.T) {
 	assert.Equal(t, []string{"b"}, filterFor(f, withKey("epp-2", key), podA, podB))
 	assert.Len(t, boundedKey(key), len("sha256:")+64)
 	assert.Equal(t, "short-key", boundedKey("short-key"))
+}
+
+func TestUnattributedFailureNotRecorded(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	first := withKey("epp-1", "req-1")
+	first.Headers[routing.PrefillEndpointHeader] = hostPort(podB)
+	first.SchedulingResult = picked(podA)
+	first.SchedulingResult.ProfileResults["prefill"] = &fwksched.ProfileRunResult{TargetEndpoints: candidates(podB)}
+	f.ResponseBody(t.Context(), first, &fwkrh.Response{RequestID: "epp-1", EndOfStream: true, Headers: map[string]string{
+		reqcommon.PseudoHeaderStatus: "502", routing.FailedStageHeader: routing.StageUnattributed}}, podA)
+
+	assert.Equal(t, []string{"a", "b"}, filterFor(f, withKey("epp-2", "req-1"), podA, podB))
 }
 
 func TestOtherRankIsNotExcluded(t *testing.T) {

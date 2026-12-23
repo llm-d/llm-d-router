@@ -806,7 +806,7 @@ func TestMooncakeBootstrapQueryFailureMarksPrefill(t *testing.T) {
 					require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
 				}
 				if clientGone {
-					require.Equal(t, routing.StageNone, rec.Header().Get(routing.FailedStageHeader))
+					require.Equal(t, routing.StageUnattributed, rec.Header().Get(routing.FailedStageHeader))
 					require.Equal(t, stageMetrics{}, delta)
 				} else {
 					require.Equal(t, routing.StagePrefill, rec.Header().Get(routing.FailedStageHeader))

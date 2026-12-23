@@ -111,6 +111,12 @@ writes the response itself, and a decode that sends no response headers within
 so only the sidecar marks stages, and the EPP strips the header before the
 response reaches the client.
 
+`unattributed` replaces these values when the outcome says nothing about the
+endpoints the EPP picked: the sidecar failed on its own before it called the
+decoder, or, with `--moriio-dp-size` above 1, it sent the stage to a
+data-parallel rank of its own choice. The EPP charges this value, like any it
+does not know, to no endpoint.
+
 When both spellings are present the sidecar reads the old one, against the usual
 preference for the current name. Sanitization was deployed under the old name,
 so an EPP that predates the rename strips a client-supplied old name but

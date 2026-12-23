@@ -95,7 +95,10 @@ const (
 	// handler sets on every response it writes, to the name of the stage that
 	// failed (StageEncode, StagePrefill, or StageDecode). When no stage failed
 	// it carries StageNonePrefilled if the prefill stage completed before the
-	// response was written, and StageNone otherwise. The EPP reads it to charge
+	// response was written, and StageNone otherwise. StageUnattributed replaces
+	// these when the outcome says nothing about the endpoints the EPP picked:
+	// the sidecar failed on its own before it called the decoder, or it sent a
+	// stage to a data-parallel rank of its own choice. The EPP reads it to charge
 	// a failure to the endpoint that ran the failed stage: a prefill failure
 	// reaches the EPP as the decode endpoint's response status, and without the
 	// header it cannot be told apart from a decode failure. StageNonePrefilled
@@ -108,20 +111,22 @@ const (
 	// the response is on the wire carries StageNone or StageNonePrefilled. A
 	// sidecar that predates the header writes no header at all, which tells the
 	// EPP it cannot attribute the status. The sidecar drops any value the model
-	// server set, so only the sidecar marks stages. The EPP strips the header
-	// before the response reaches the client. This comment and
-	// docs/disaggregation.md are the contract; other mentions point here.
+	// server set, so only the sidecar marks stages. The EPP charges a value it
+	// does not know to no endpoint, and strips the header before the response
+	// reaches the client. This comment and docs/disaggregation.md are the
+	// contract; other mentions point here.
 	FailedStageHeader = "x-llm-d-failed-stage"
 
 	// Names of the disaggregated stages, used as the sidecar's stage labels and
 	// as the values carried on FailedStageHeader. StageNone and
 	// StageNonePrefilled are the values a response carries when no stage
-	// failed.
+	// failed, StageUnattributed the one that charges no endpoint.
 	StageEncode        = "encode"
 	StagePrefill       = "prefill"
 	StageDecode        = "decode"
 	StageNone          = "none"
 	StageNonePrefilled = "none-prefilled"
+	StageUnattributed  = "unattributed"
 )
 
 // IsTCPPort reports whether port is in 1-65535.

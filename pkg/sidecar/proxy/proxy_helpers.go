@@ -268,6 +268,7 @@ type headerTimeoutTransport struct {
 }
 
 func (t headerTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	markDecoderCalled(req.Context())
 	d, ok := req.Context().Value(decodeHeaderTimeoutKey{}).(time.Duration)
 	if !ok {
 		return t.next.RoundTrip(req)

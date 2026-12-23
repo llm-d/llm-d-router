@@ -585,6 +585,11 @@ func TestDisaggregatedUntrackedHeaderCases(t *testing.T) {
 			headers: pdStreamHeaders("200", routing.StagePrefill),
 		},
 		{
+			name:    "unattributed",
+			disagg:  true,
+			headers: pdStreamHeaders("200", routing.StageUnattributed),
+		},
+		{
 			name:    "grpc_failed_status_header",
 			disagg:  true,
 			headers: grpcFailedHeaders,
