@@ -250,3 +250,4 @@ retransmits on the open connection, which can take several seconds.
 
 - [Plugins Index](../../../README.md)
 - [Peer Discovery](../../../../../../../docs/peer-discovery.md)
+- [Sequenced lag and repair metrics](../../../../../../../docs/metrics.md#p2p-syncer-v2-sequenced-lag-and-repair)

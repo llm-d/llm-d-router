@@ -126,6 +126,7 @@ type p2pConfig struct {
 // to every discovered peer on a stream of its own per peer. Received peer
 // values update the peer aggregate used by Get on arrival.
 type P2PSyncer struct {
+	metricsEnabled  bool
 	typedName       fwkplugin.TypedName
 	replicaID       string
 	podName         string
@@ -266,6 +267,7 @@ func newLinkQueue(protocol int32) *linkQueue {
 }
 
 type peerLink struct {
+	repairs       atomic.Pointer[repairTracker]
 	id            types.NamespacedName
 	address       string
 	conn          *grpc.ClientConn
@@ -377,6 +379,12 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	s := newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval)
 	s.acceptAnyAddress = cfg.AcceptAnyAddress
 	s.protocolVersion = protocolVersion
+	if handle != nil {
+		if err := registerSequencedMetrics(handle.Metrics(), s); err != nil {
+			s.close()
+			return nil, err
+		}
+	}
 	return s, nil
 }
 
@@ -1399,6 +1407,9 @@ func (s *P2PSyncer) close() {
 		// startMu orders close after a Start that already passed its context check.
 		s.startMu.Lock()
 		defer s.startMu.Unlock()
+		if s.metricsEnabled {
+			seqStateCollector.unregister(s)
+		}
 		s.stop()
 		s.server.Stop()
 		s.linksMu.Lock()

@@ -311,8 +311,12 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 				ended <- recvErr
 				return
 			}
-			if req := resp.GetRepair(); req != nil && repairsEnabled.Load() {
-				repairs.addBatch(s, req, time.Now())
+			if req := resp.GetRepair(); req != nil {
+				if repairsEnabled.Load() {
+					repairs.addBatch(s, req, time.Now())
+				} else if s.metricsEnabled {
+					recordRepairRequestOutcome("ignored", len(req.GetRanges()))
+				}
 			}
 		}
 	}()
@@ -352,10 +356,12 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 	if hasV2Capability(ack.GetCapabilities(), v2pb.Capability_CAPABILITY_SEQUENCED) &&
 		negotiated >= maxV2MessageBytes {
 		capMode = v2CapSequenced
+		link.repairs.Store(repairs)
 		repairsEnabled.Store(true)
 	}
 	link.v2Cap.Store(capMode)
 	defer func() {
+		link.repairs.Store(nil)
 		link.v2Cap.Store(v2CapUnknown)
 		link.downSince.Store(time.Now().UnixNano())
 	}()
@@ -385,7 +391,13 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 		if !ok {
 			return nil
 		}
-		return stream.SendMsg(frame)
+		if err := stream.SendMsg(frame); err != nil {
+			return err
+		}
+		if s.metricsEnabled {
+			seqRepairPagesSent.Inc()
+		}
+		return nil
 	}
 	liveSinceRepair := 0
 	for {
