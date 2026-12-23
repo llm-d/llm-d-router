@@ -768,6 +768,55 @@ func TestCloseCrossReplicaSyncers(t *testing.T) {
 	})
 }
 
+func TestNewAndValidateConfigRejectSameErrors(t *testing.T) {
+	const alphaType = "test-startup-checks-alpha"
+	fwkplugin.Register(alphaType, fwkplugin.StabilityAlpha,
+		func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return &stubDiscovery{name: fwkplugin.TypedName{Type: alphaType, Name: name}}, nil
+		})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, alphaType)
+		delete(fwkplugin.RegistryMetadata, alphaType)
+	})
+
+	for _, tc := range []struct {
+		name      string
+		plugins   string
+		dataLayer string
+		wantErr   string
+	}{
+		{
+			name:      "endpoint_discovery_wrong_plugin_type",
+			dataLayer: "dataLayer:\n  discovery:\n    endpoints:\n      pluginRef: random-picker\n",
+			wantErr:   `plugin "random-picker" does not implement EndpointDiscovery`,
+		},
+		{
+			name:    "plugin_stability",
+			plugins: "  - name: alpha\n    type: " + alphaType + "\n",
+			wantErr: "plugin stability validation failed",
+		},
+		{
+			name: "data_layer",
+			plugins: "  - name: endpoint-source\n    type: endpoint-notification-source\n" +
+				"  - name: metrics-extractor\n    type: core-metrics-extractor\n",
+			dataLayer: "dataLayer:\n  sources:\n    - pluginRef: endpoint-source\n" +
+				"      extractors:\n        - pluginRef: metrics-extractor\n",
+			wantErr: "failed to configure datalayer",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(func(c *Config) {
+				c.ConfigText = strings.Replace(minimalConfigYAML, "plugins:\n", "plugins:\n"+tc.plugins, 1) + tc.dataLayer
+				c.PoolName = "epp"
+				c.PoolNamespace = "default"
+			})
+			_, err := New(t.Context(), cfg, WithLogger(logr.Discard()))
+			require.ErrorContains(t, err, tc.wantErr)
+			require.ErrorContains(t, ValidateConfig(t.Context(), cfg, WithLogger(logr.Discard())), tc.wantErr)
+		})
+	}
+}
+
 func TestValidateConfig(t *testing.T) {
 	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o600))
