@@ -401,7 +401,9 @@ func newCoreMetricsExtractorPlugin(ctx context.Context, name string, params *mod
 	extractor.typedName.Name = name
 	extractor.filterByRank = params.FilterByRank
 	if params.SyncCrossReplicaState {
-		extractor.exchange = newExchange()
+		if extractor.exchange, err = newExchange(registry, params.FilterByRank); err != nil {
+			return nil, err
+		}
 	}
 	return extractor, nil
 }

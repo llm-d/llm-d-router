@@ -17,60 +17,379 @@ limitations under the License.
 package metrics
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
+	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/cespare/xxhash/v2"
+	"github.com/google/uuid"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 )
 
-// scrape is what an Extractor wrote to an endpoint after its replica scraped
-// it, as replicas exchange it. A peer treats it as read-only.
+const (
+	// ageRenewal is the shortest time between two encodings of one scrape.
+	ageRenewal = time.Second
+	// receiptTTL is how long an endpoint remembers a publisher it no longer
+	// hears from. It outlives any value that a syncer still holds.
+	receiptTTL = time.Minute
+)
+
+// scrape holds the last valid value of each metric that one replica scraped from
+// an endpoint, as replicas exchange it. Every duration in it was measured on the
+// publisher's clock, so clock skew between replicas does not change it. Nothing
+// but the encoding changes once a scrape is published.
 type scrape struct {
-	// Metrics is the endpoint's snapshot. Its times are on the clock of the
-	// replica that scraped, so a peer only compares UpdateTime for equality.
-	Metrics fwkdl.Metrics
-	// Scalars holds the endpoint's scalar attributes by attribute key.
-	Scalars map[string]float64
-	// Age is the time from the scrape to its publication. One clock measures it,
-	// so clock skew between replicas does not change it.
+	// Publisher names one run of an extractor. Sequence increases with each
+	// scrape it publishes, so both together identify one fetch.
+	Publisher string
+	Sequence  uint64
+	Endpoint  string
+	// Mapping identifies the engine mapping the scrape was read with.
+	Mapping uint64
+	// Age is the time from the fetch to the encoding.
 	Age time.Duration
+	// Values holds the builtinMetrics, then the custom metrics of the mapping.
+	Values []observation
+	// ActiveModels and WaitingModels belong to the adapters value.
+	ActiveModels, WaitingModels map[string]int
+
+	// fetched is the time of the fetch on this replica's clock. For a peer's
+	// scrape it is an estimate, see exchange.received.
+	fetched time.Time
+
+	encoding sync.Mutex
+	encoded  []byte
 }
 
-func (s *scrape) Clone() fwkdl.Cloneable {
-	clone := *s
-	return &clone
+// observation is the last valid value of a metric, or zero for a metric that was
+// never observed.
+type observation struct {
+	Valid bool
+	Value float64
+	// Before is the time from the observation to the fetch of the scrape.
+	Before time.Duration
 }
 
-// exchange tracks, per endpoint, which scrape an Extractor last applied.
+// builtinMetric is the index in scrape.Values of a metric that any mapping can
+// have.
+type builtinMetric int
+
+const (
+	waitingQueue builtinMetric = iota
+	deferredQueue
+	runningRequests
+	kvCacheUsage
+	adapters // MaxActiveModels, with ActiveModels and WaitingModels
+	blockSize
+	prefixMatchUnit
+	numBlocks
+	tokenCapacity
+	offloadDetected
+
+	builtinMetrics
+)
+
+var _ fwkdl.EncodedValue = (*scrape)(nil)
+
+func (s *scrape) Clone() fwkdl.Cloneable { return s }
+
+// Encoded returns the same bytes each time the scrape is published, so that
+// publishing it again is no change to a peer that has it. Only a replica that
+// first receives an old scrape needs its current age, so the age is renewed when
+// it has doubled.
+func (s *scrape) Encoded() ([]byte, error) {
+	s.encoding.Lock()
+	defer s.encoding.Unlock()
+	age := time.Since(s.fetched)
+	if s.encoded != nil && age < max(ageRenewal, 2*s.Age) {
+		return s.encoded, nil
+	}
+	s.Age = age
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(s); err != nil {
+		return nil, err
+	}
+	s.encoded = buf.Bytes()
+	return s.encoded, nil
+}
+
+// exchange shares the scrapes of one Extractor with the other replicas.
 type exchange struct {
-	mu        sync.Mutex
-	endpoints map[string]*exchangedEndpoint
+	publisher string
+	sequence  atomic.Uint64
+	// mappings identifies, across replicas, what decides the meaning of
+	// scrape.Values.
+	mappings map[*Mapping]uint64
+
+	// mu guards the registrations, not the endpoints they hold.
+	mu        sync.RWMutex
+	endpoints map[string]*sharedEndpoint
 }
 
-type exchangedEndpoint struct {
+// sharedEndpoint is one registration of an endpoint.
+type sharedEndpoint struct {
+	id       string
 	endpoint fwkdl.Endpoint
-	// scraped is the snapshot of this replica's last scrape, or nil once a newer
-	// scrape was imported. Only scraped is published, so an import never travels
-	// further.
-	scraped *fwkdl.Metrics
-	// imported is the UpdateTime of the last import, on its publisher's clock.
-	imported time.Time
+
+	// mu orders the scrapes of this replica and of its peers: each reads and
+	// writes the endpoint under it.
+	mu sync.Mutex
+	// mapping is the mapping of observed and own.
+	mapping *Mapping
+	// observed is when each value of the endpoint was observed, indexed as
+	// scrape.Values.
+	observed []time.Time
+	// own is this replica's last scrape.
+	own *scrape
+
+	// published is own, or nil once a peer's later scrape was applied.
+	published atomic.Pointer[scrape]
+
+	receiptMu sync.Mutex
+	receipts  map[string]receipt // by publisher
 }
 
-func newExchange() *exchange {
-	return &exchange{endpoints: make(map[string]*exchangedEndpoint)}
+// receipt is the last scrape received from one publisher.
+type receipt struct {
+	sequence uint64
+	fetched  time.Time
+	seen     time.Time
 }
 
-func (x *exchange) recordScrape(ep fwkdl.Endpoint, metrics *fwkdl.Metrics) {
-	id := ep.GetMetadata().GetID().String()
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if e := x.endpoints[id]; e != nil && e.endpoint == ep {
-		e.scraped = metrics
+func newExchange(registry *MappingRegistry, filterByRank bool) (*exchange, error) {
+	x := &exchange{
+		publisher: uuid.NewString(),
+		mappings:  make(map[*Mapping]uint64),
+		endpoints: make(map[string]*sharedEndpoint),
+	}
+	for _, mapping := range registry.Mappings() {
+		specs, err := json.Marshal(mapping)
+		if err != nil {
+			return nil, fmt.Errorf("identify engine mapping: %w", err)
+		}
+		x.mappings[mapping] = xxhash.Sum64String(fmt.Sprintf("%d %s %t %t", builtinMetrics, specs, mapping.dedupReplicas, filterByRank))
+	}
+	return x, nil
+}
+
+func (x *exchange) registered(id string) *sharedEndpoint {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	return x.endpoints[id]
+}
+
+// lock returns the registration of id with its lock held. It returns nil when
+// there is none, or when the endpoint was replaced during the wait: what was
+// scraped from the old endpoint must not reach the new one.
+func (x *exchange) lock(id string) *sharedEndpoint {
+	e := x.registered(id)
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	if x.registered(id) != e {
+		e.mu.Unlock()
+		return nil
+	}
+	return e
+}
+
+// lockEndpoint is lock for a scrape of ep, which may have been replaced since.
+func (x *exchange) lockEndpoint(ep fwkdl.Endpoint) *sharedEndpoint {
+	if ep.GetMetadata() == nil {
+		return nil
+	}
+	e := x.lock(ep.GetMetadata().GetID().String())
+	if e != nil && e.endpoint != ep {
+		e.mu.Unlock()
+		return nil
+	}
+	return e
+}
+
+func valueCount(mapping *Mapping) int {
+	return int(builtinMetrics) + len(mapping.CustomMetrics)
+}
+
+// use drops what was observed with another mapping. e.mu must be held.
+func (e *sharedEndpoint) use(mapping *Mapping) {
+	if e.mapping != mapping {
+		e.mapping, e.observed, e.own = mapping, make([]time.Time, valueCount(mapping)), nil
+	}
+}
+
+// publish makes the scrape that wrote m this replica's published one. values
+// holds what it observed. A metric it did not observe keeps this replica's
+// previous observation. e.mu must be held.
+func (e *sharedEndpoint) publish(x *exchange, mapping *Mapping, m *fwkdl.Metrics, values []observation) {
+	e.use(mapping)
+	if e.own != nil && e.own.fetched.Equal(m.UpdateTime) {
+		return // read again from a shared fetch
+	}
+	s := &scrape{
+		Publisher: x.publisher,
+		Sequence:  x.sequence.Add(1),
+		Endpoint:  e.id,
+		Mapping:   x.mappings[mapping],
+		Values:    values,
+		fetched:   m.UpdateTime,
+	}
+	if values[adapters].Valid {
+		s.ActiveModels, s.WaitingModels = m.ActiveModels, m.WaitingModels
+	} else if e.own != nil {
+		s.ActiveModels, s.WaitingModels = e.own.ActiveModels, e.own.WaitingModels
+	}
+	for i := range values {
+		if values[i].Valid {
+			e.observed[i] = s.fetched
+		} else if e.own != nil && e.own.Values[i].Valid {
+			values[i] = e.own.Values[i]
+			values[i].Before += s.fetched.Sub(e.own.fetched)
+		}
+	}
+	e.own = s
+	e.published.Store(s)
+}
+
+// apply merges a peer's scrape into the endpoint. Of two observations of one
+// metric the later stays, so applying a scrape twice, or after a later one,
+// changes nothing. e.mu must be held.
+func (e *sharedEndpoint) apply(ext *Extractor, mapping *Mapping, in *scrape) {
+	e.use(mapping)
+	m := *e.endpoint.GetMetrics()
+	changed := false
+	observedAt := in.fetched
+	samples := fwkdl.NewScalarSampleUpdate(m.ScalarSamples, mapping, observedAt, len(mapping.CustomMetrics))
+	for i, o := range in.Values {
+		at := in.fetched.Add(-o.Before)
+		if !o.Valid || !at.After(e.observed[i]) {
+			continue
+		}
+		e.observed[i] = at
+		changed = true
+		if !at.Equal(observedAt) {
+			observedAt = at
+			samples = fwkdl.NewScalarSampleUpdate(samples.Result(), mapping, at, len(mapping.CustomMetrics))
+		}
+		switch metric := builtinMetric(i); metric {
+		case waitingQueue:
+			m.WaitingQueueSize = int(o.Value)
+			samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, o.Value)
+			ext.putBuiltinScalarAttribute(e.endpoint, mapping, WaitingQueueSizeKey, o.Value)
+		case deferredQueue:
+			ext.putBuiltinScalarAttribute(e.endpoint, mapping, attrmetrics.DeferredQueueSizeKey, o.Value)
+		case runningRequests:
+			m.RunningRequestsSize = int(o.Value)
+			samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, o.Value)
+			ext.putBuiltinScalarAttribute(e.endpoint, mapping, RunningRequestsSizeKey, o.Value)
+		case kvCacheUsage:
+			m.KVCacheUsagePercent = o.Value
+			samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, o.Value)
+			ext.putBuiltinScalarAttribute(e.endpoint, mapping, KVCacheUsagePercentKey, o.Value)
+		case adapters:
+			m.MaxActiveModels, m.ActiveModels, m.WaitingModels = int(o.Value), in.ActiveModels, in.WaitingModels
+		case blockSize:
+			m.CacheBlockSize = int(o.Value)
+		case prefixMatchUnit:
+			m.CachePrefixMatchUnit = int(o.Value)
+		case numBlocks:
+			m.CacheNumBlocks = int(o.Value)
+		case tokenCapacity:
+			m.KvCacheMaxTokenCapacity = int(o.Value)
+		case offloadDetected:
+			m.KvCacheOffloadDetected = o.Value != 0
+		default:
+			key := mapping.CustomMetrics[metric-builtinMetrics].AttributeKey
+			samples.ObserveCustom(key, o.Value)
+			ext.putScalarAttribute(e.endpoint, key, o.Value)
+		}
+	}
+	if !changed {
+		return
+	}
+	m.ScalarSamples = samples.Result()
+	if in.fetched.After(m.UpdateTime) {
+		m.UpdateTime = in.fetched
+	}
+	e.endpoint.UpdateMetrics(&m)
+}
+
+// received returns when a peer fetched s, on this replica's clock: Age before s
+// first arrived. The estimate is later than the fetch by the time s spent in
+// transit. It is recorded per endpoint and publisher, so neither a repeated
+// arrival nor the wait for the import changes it. ok is false for a scrape that
+// arrives after a later one of its publisher.
+func (x *exchange) received(s *scrape, now time.Time) (fetched time.Time, ok bool) {
+	fetched = now.Add(-s.Age)
+	e := x.registered(s.Endpoint)
+	if e == nil {
+		return fetched, true
+	}
+	e.receiptMu.Lock()
+	defer e.receiptMu.Unlock()
+	last, known := e.receipts[s.Publisher]
+	if known && s.Sequence <= last.sequence {
+		last.seen = now
+		e.receipts[s.Publisher] = last
+		return last.fetched, s.Sequence == last.sequence
+	}
+	if !known {
+		if e.receipts == nil {
+			e.receipts = make(map[string]receipt)
+		}
+		for publisher, old := range e.receipts {
+			if now.Sub(old.seen) > receiptTTL {
+				delete(e.receipts, publisher)
+			}
+		}
+	}
+	e.receipts[s.Publisher] = receipt{sequence: s.Sequence, fetched: fetched, seen: now}
+	return fetched, true
+}
+
+// latest returns the scrape that was fetched last, or an empty one. Several
+// replicas publish an endpoint while it changes owner, and the value of a
+// replica that stopped stays until it expires. Syncers call this as soon as a
+// value arrives.
+func (x *exchange) latest(values []any) any {
+	best := &scrape{}
+	now := time.Now()
+	for _, value := range values {
+		s, ok := value.(*scrape)
+		if !ok || s.Sequence == 0 {
+			continue
+		}
+		fetched := s.fetched
+		if fetched.IsZero() {
+			if fetched, ok = x.received(s, now); !ok {
+				continue
+			}
+		}
+		if best.Sequence == 0 || fetched.After(best.fetched) {
+			best = s.fetchedAt(fetched)
+		}
+	}
+	return best
+}
+
+// fetchedAt returns s as fetched at the given time. s itself belongs to the
+// syncer that decoded it.
+func (s *scrape) fetchedAt(at time.Time) *scrape {
+	if s.fetched.Equal(at) {
+		return s
+	}
+	return &scrape{
+		Publisher: s.Publisher, Sequence: s.Sequence, Endpoint: s.Endpoint, Mapping: s.Mapping, Age: s.Age,
+		Values: s.Values, ActiveModels: s.ActiveModels, WaitingModels: s.WaitingModels,
+		fetched: at,
 	}
 }
 
@@ -115,7 +434,7 @@ func (e endpointEvents) Extract(_ context.Context, event fwkdl.EndpointEvent) er
 	switch event.Type {
 	case fwkdl.EventAddOrUpdate:
 		if !same {
-			x.endpoints[id] = &exchangedEndpoint{endpoint: event.Endpoint}
+			x.endpoints[id] = &sharedEndpoint{id: id, endpoint: event.Endpoint}
 		}
 	case fwkdl.EventDelete:
 		if same {
@@ -127,87 +446,49 @@ func (e endpointEvents) Extract(_ context.Context, event fwkdl.EndpointEvent) er
 
 // CrossReplicaState publishes the endpoints this replica scraped last.
 func (ext *Extractor) CrossReplicaState() fwkdl.CrossReplicaSpec {
+	if ext.exchange == nil {
+		return fwkdl.CrossReplicaSpec{SyncDisabled: true}
+	}
 	return fwkdl.CrossReplicaSpec{
-		StateKey:     fwkdl.StateKey("scrape:" + ext.typedName.Name),
-		Ownership:    fwkdl.OwnershipSingleOwner,
-		SyncDisabled: ext.exchange == nil,
-		Read:         ext.readScrape,
-		Aggregate:    youngest,
+		StateKey:  fwkdl.StateKey("scrape:" + ext.typedName.Name),
+		Ownership: fwkdl.OwnershipSingleOwner,
+		Read:      ext.exchange.read,
+		Aggregate: ext.exchange.latest,
 	}
 }
 
-func (ext *Extractor) readScrape(endpointID string) fwkdl.Cloneable {
-	x := ext.exchange
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	e := x.endpoints[endpointID]
-	if e == nil || e.scraped == nil {
-		return nil
-	}
-	published := &scrape{
-		Metrics: *e.scraped,
-		Scalars: make(map[string]float64, len(ext.registry.scalarSlots)),
-		Age:     time.Since(e.scraped.UpdateTime),
-	}
-	attrs := e.endpoint.GetAttributes()
-	for key, slot := range ext.registry.scalarSlots {
-		if value, ok := attrmetrics.ReadScalarMetricValue(attrs, slot.DataKey()); ok {
-			published.Scalars[key] = float64(value)
+func (x *exchange) read(endpointID string) fwkdl.Cloneable {
+	if e := x.registered(endpointID); e != nil {
+		if s := e.published.Load(); s != nil {
+			return s
 		}
 	}
-	return published
+	return nil
 }
 
-// youngest returns the scrape with the smallest age, or an empty one. Two
-// replicas publish an endpoint while it changes owner. Their ages are
-// comparable, their clocks are not.
-func youngest(values []any) any {
-	best := &scrape{}
-	for _, value := range values {
-		s, ok := value.(*scrape)
-		if ok && s.Metrics.Updated() && (!best.Metrics.Updated() || s.Age < best.Age) {
-			best = s
-		}
-	}
-	return best
-}
-
-// ImportCrossReplica applies a peer's scrape as if this replica had made it Age
-// ago on its own clock, unless this replica scraped the endpoint since. The
-// time is at most one sync interval, the longest a received value waits here,
-// later than the real scrape. An unchanged scrape is not applied again, so its
-// metrics go stale when its publisher stops scraping.
+// ImportCrossReplica applies a peer's scrape as if this replica had made it. A
+// scrape read with another mapping is ignored, as while one replica has not seen
+// a label change yet.
 func (ext *Extractor) ImportCrossReplica(_ context.Context, endpointID string, peer any) error {
 	in, ok := peer.(*scrape)
 	if !ok {
 		return fmt.Errorf("scrape of %s has unexpected type %T", endpointID, peer)
 	}
-	if !in.Metrics.Updated() {
+	if in.Sequence == 0 {
 		return nil
 	}
-	x := ext.exchange
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	e := x.endpoints[endpointID]
-	if e == nil || in.Metrics.UpdateTime.Equal(e.imported) {
+	e := ext.exchange.lock(endpointID)
+	if e == nil {
 		return nil
 	}
+	defer e.mu.Unlock()
 	mapping, ok := ext.registry.Get(getEngineTypeFromEndpoint(e.endpoint, ext.engineLabelKey))
-	if !ok {
-		return fmt.Errorf("no engine mapping for %s", endpointID)
-	}
-	e.imported = in.Metrics.UpdateTime
-	at := time.Now().Add(-in.Age)
-	if !at.After(e.endpoint.GetMetrics().UpdateTime) {
+	if !ok || in.Mapping != ext.exchange.mappings[mapping] || len(in.Values) != valueCount(mapping) {
 		return nil
 	}
-	metrics := in.Metrics
-	metrics.UpdateTime = at
-	metrics.ScalarSamples = fwkdl.RebaseScalarSamples(in.Metrics.ScalarSamples, mapping, in.Metrics.UpdateTime, at)
-	e.endpoint.UpdateMetrics(&metrics)
-	for key, value := range in.Scalars {
-		ext.putScalarAttribute(e.endpoint, key, value)
+	e.apply(ext, mapping, in)
+	if own := e.published.Load(); own != nil && in.fetched.After(own.fetched) {
+		e.published.Store(nil)
 	}
-	e.scraped = nil
 	return nil
 }

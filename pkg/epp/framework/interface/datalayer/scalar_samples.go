@@ -17,10 +17,7 @@ limitations under the License.
 package datalayer
 
 import (
-	"bytes"
-	"encoding/gob"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 )
@@ -129,62 +126,6 @@ func (s *ScalarSamples) String() string {
 	}
 	b.WriteByte('}')
 	return b.String()
-}
-
-// scalarSamplesWire is the encoded form of ScalarSamples.
-type scalarSamplesWire struct {
-	Standard []ScalarSample
-	Custom   map[string]ScalarSample
-}
-
-// GobEncode encodes the samples for another replica. The origin identifies an
-// engine mapping of this process and is left out; Rebase sets the receiver's.
-func (s *ScalarSamples) GobEncode() ([]byte, error) {
-	wire := scalarSamplesWire{Standard: s.standard[:], Custom: make(map[string]ScalarSample, len(s.custom))}
-	for _, entry := range s.custom {
-		wire.Custom[entry.attributeKey] = entry.sample
-	}
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(wire); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-// GobDecode decodes samples encoded by GobEncode.
-func (s *ScalarSamples) GobDecode(data []byte) error {
-	var wire scalarSamplesWire
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&wire); err != nil {
-		return err
-	}
-	*s = ScalarSamples{}
-	copy(s.standard[:], wire.Standard)
-	for key, sample := range wire.Custom {
-		s.custom = append(s.custom, customScalarSample{attributeKey: key, sample: sample})
-	}
-	return nil
-}
-
-// RebaseScalarSamples returns s as if the scrape at from had happened at to:
-// each sample keeps its distance to that scrape. origin identifies the engine
-// mapping that later updates of the result run under.
-func RebaseScalarSamples[T comparable](s *ScalarSamples, origin T, from, to time.Time) *ScalarSamples {
-	if s == nil {
-		return nil
-	}
-	moved := &ScalarSamples{origin: origin, standard: s.standard, custom: slices.Clone(s.custom)}
-	move := func(sample *ScalarSample) {
-		if !sample.ScrapeTime.IsZero() {
-			sample.ScrapeTime = to.Add(sample.ScrapeTime.Sub(from))
-		}
-	}
-	for i := range moved.standard {
-		move(&moved.standard[i])
-	}
-	for i := range moved.custom {
-		move(&moved.custom[i].sample)
-	}
-	return moved
 }
 
 func (s *ScalarSamples) customSample(attributeKey string) (ScalarSample, bool) {

@@ -213,12 +213,6 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		rank = rankFilter{label: mapping.RankLabel, value: strconv.Itoa(meta.RankIndex)}
 	}
 
-	var errs []error
-	current := ep.GetMetrics()
-	// Published maps are read-only. populateLoRAMetrics replaces both
-	// maps before writing any adapters.
-	clone := *current
-	updated := false
 	// UpdateTime and every sample this scrape observes share one timestamp:
 	// when the payload was fetched, which a scrape shared between endpoints
 	// (sharedScrapeTTL) puts before this extraction.
@@ -226,6 +220,29 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if scrapeTime.IsZero() {
 		scrapeTime = time.Now()
 	}
+	var shared *sharedEndpoint
+	var observed []observation
+	if ext.exchange != nil {
+		if shared = ext.exchange.lockEndpoint(ep); shared != nil {
+			defer shared.mu.Unlock()
+			if scrapeTime.Before(ep.GetMetrics().UpdateTime) {
+				return nil // a peer's later scrape was applied
+			}
+			observed = make([]observation, valueCount(mapping))
+		}
+	}
+	observe := func(metric builtinMetric, value float64) {
+		if observed != nil {
+			observed[metric] = observation{Valid: true, Value: value}
+		}
+	}
+
+	var errs []error
+	current := ep.GetMetrics()
+	// Published maps are read-only. populateLoRAMetrics replaces both
+	// maps before writing any adapters.
+	clone := *current
+	updated := false
 	samples := fwkdl.NewScalarSampleUpdate(clone.ScalarSamples, mapping, scrapeTime, len(mapping.CustomMetrics))
 
 	dedupShardLabel := mapping.dedupShardLabel()
@@ -237,6 +254,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			clone.WaitingQueueSize = int(value)
 			ext.putBuiltinScalarAttribute(ep, mapping, WaitingQueueSizeKey, value)
 			samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, value)
+			observe(waitingQueue, value)
 			if deferred := mapping.DeferredQueuedRequests; deferred != nil {
 				deferredValue, err := deferred.aggregateSeries(families, aggregateSum, rank, dedupShardLabel)
 				if err != nil {
@@ -246,6 +264,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 					}
 				}
 				ext.putBuiltinScalarAttribute(ep, mapping, attrmetrics.DeferredQueueSizeKey, deferredValue)
+				observe(deferredQueue, deferredValue)
 			}
 			updated = true
 		}
@@ -258,6 +277,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			clone.RunningRequestsSize = int(value)
 			ext.putBuiltinScalarAttribute(ep, mapping, RunningRequestsSizeKey, value)
 			samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, value)
+			observe(runningRequests, value)
 			updated = true
 		}
 	}
@@ -269,6 +289,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			clone.KVCacheUsagePercent = value
 			ext.putBuiltinScalarAttribute(ep, mapping, KVCacheUsagePercentKey, value)
 			samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, value)
+			observe(kvCacheUsage, value)
 			updated = true
 		}
 	}
@@ -276,6 +297,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if spec := mapping.LoraRequestInfo; spec != nil { // extract LoRA-specific metrics
 		if metric := spec.getLatestMetric(families, rank); metric != nil {
 			populateLoRAMetrics(&clone, metric, &errs)
+			observe(adapters, float64(clone.MaxActiveModels))
 			updated = true
 		}
 	}
@@ -294,6 +316,9 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 				numBlocksLabel = CacheConfigNumGPUBlocksMetricName
 			}
 			populateCacheInfoMetrics(&clone, metric, blockSizeLabel, numBlocksLabel, &errs)
+			observe(blockSize, float64(clone.CacheBlockSize))
+			observe(prefixMatchUnit, float64(clone.CachePrefixMatchUnit))
+			observe(numBlocks, float64(clone.CacheNumBlocks))
 			updated = true
 		}
 	}
@@ -303,6 +328,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			errs = append(errs, err)
 		} else {
 			clone.CacheBlockSize = int(extractValue(metric))
+			observe(blockSize, float64(clone.CacheBlockSize))
 			updated = true
 		}
 	}
@@ -312,6 +338,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			errs = append(errs, err)
 		} else {
 			clone.CacheNumBlocks = int(extractValue(metric))
+			observe(numBlocks, float64(clone.CacheNumBlocks))
 			updated = true
 		}
 	}
@@ -322,6 +349,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if spec := mapping.CacheTotalTokens; spec != nil {
 		if tokens, ok := spec.maxValue(families, mapping.CacheTotalTokensLabel, rank); ok {
 			clone.KvCacheMaxTokenCapacity = tokens
+			observe(tokenCapacity, float64(tokens))
 			updated = true
 		}
 	}
@@ -329,14 +357,21 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if spec := mapping.CacheOffloadDetection; spec != nil {
 		// A positive value rather than the family's presence: vLLM registers its
 		// transfer counters at zero on startup, before the capacity label exists.
-		if detected, ok := spec.hasPositiveValue(families, rank); ok && detected != clone.KvCacheOffloadDetected {
-			clone.KvCacheOffloadDetected = detected
-			updated = true
+		if detected, ok := spec.hasPositiveValue(families, rank); ok {
+			if detected {
+				observe(offloadDetected, 1)
+			} else {
+				observe(offloadDetected, 0)
+			}
+			if detected != clone.KvCacheOffloadDetected {
+				clone.KvCacheOffloadDetected = detected
+				updated = true
+			}
 		}
 	}
 
 	trace := log.FromContext(ctx).V(logutil.TRACE)
-	for _, custom := range mapping.CustomMetrics {
+	for i, custom := range mapping.CustomMetrics {
 		var value float64
 		var err error
 		if custom.Aggregation == metricAggregationSum {
@@ -358,6 +393,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		}
 		ext.putScalarAttribute(ep, custom.AttributeKey, value)
 		samples.ObserveCustom(custom.AttributeKey, value)
+		observe(builtinMetrics+builtinMetric(i), value)
 		updated = true
 	}
 
@@ -381,8 +417,8 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if updated || clone.ScalarSamples != current.ScalarSamples {
 		ep.UpdateMetrics(&clone)
 	}
-	if updated && ext.exchange != nil {
-		ext.exchange.recordScrape(ep, &clone)
+	if updated && shared != nil {
+		shared.publish(ext.exchange, mapping, &clone, observed)
 	}
 
 	if len(errs) != 0 {

@@ -102,9 +102,9 @@ Unified and decode-only workers omit both gauges without an extraction error, an
 
 ### Scrapes shared between EPP replicas
 
-With `syncCrossReplicaState: true`, each EPP publishes its last scrape of an endpoint under an `OwnershipSingleOwner` key. The other EPPs apply it as if they had scraped the endpoint themselves: the `Metrics` fields, the scalar attributes and the scalar samples. An EPP keeps its own scrape while that is newer, and never publishes an applied one.
+With `syncCrossReplicaState: true`, each EPP publishes its last scrape of an endpoint under an `OwnershipSingleOwner` key. The other EPPs apply it as if they had scraped the endpoint themselves: the `Metrics` fields, the scalar attributes and the scalar samples. Of two observations of one metric the later counts, whichever EPP made it, so a metric missing from a scrape keeps its last value and the time of that value. An EPP publishes only what it scraped itself, and stops once a later scrape of a peer was applied. A scrape read with another engine mapping is ignored.
 
-An applied scrape is dated on the receiving EPP's clock: the time of the import minus the age the scrape had when it was published. The publishing EPP measures that age, so clock skew between replicas has no effect. The date can be later than the real scrape by the time the value waited for the import, at most one `syncInterval`. A scrape that is published again is not applied again, so the metrics go stale once their publisher stops scraping.
+An applied scrape is dated on the receiving EPP's clock: its first arrival minus the age it had when it was published. The publishing EPP measures that age, so clock skew between replicas has no effect. The date is later than the real scrape by the time the value spent in transit. Publishing a scrape again does not change its date, so the metrics go stale once their publisher stops scraping. An EPP that starts after that can date an old scrape too late, by up to a second or half its age.
 
 ## Configuration
 
