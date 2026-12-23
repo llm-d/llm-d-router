@@ -15,13 +15,13 @@ limitations under the License.
 */
 
 // Package enginecapacity provides a datalayer plugin that stamps each endpoint
-// with an EngineCapacity attribute carrying the request concurrency limit the
-// serving engine was configured with.
+// with an EngineCapacity attribute carrying the request limits the serving
+// engine was configured with.
 //
-// The limit is parsed from the pod's serving container command line
-// (--max-num-seqs) at Pod notification time and cached per pod. An engine whose
-// command line does not set it yields no attribute, and consumers keep their
-// configured capacity.
+// The limits are parsed from the pod's serving container command line
+// (--max-num-seqs and the engine's queue cap) at Pod notification time and
+// cached per pod. An engine whose command line sets neither yields no
+// attribute, and consumers keep their configured capacity.
 //
 // vLLM applies --max-num-seqs to each data-parallel engine. An endpoint that
 // carries every rank behind its port (RankByHeader unset) gets --max-num-seqs
@@ -62,6 +62,18 @@ var podGVK = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
 const (
 	//#nosec G101 -- engine flag name, not a credential
 	maxNumSeqsFlag = "--max-num-seqs"
+
+	// maxNumQueuedReqsFlag is vLLM's cap on the waiting and running requests
+	// of every engine behind one API server.
+	maxNumQueuedReqsFlag = "--max-num-queued-reqs"
+	// maxQueuedRequestsFlag is SGLang's cap on the waiting queue of one
+	// data-parallel rank. A prefill or decode server, which sets
+	// disaggregationModeFlag, ignores it.
+	maxQueuedRequestsFlag  = "--max-queued-requests"
+	disaggregationModeFlag = "--disaggregation-mode"
+	// maxWaitingQueueLengthFlag is llm-d-inference-sim's cap on the waiting
+	// queue of one data-parallel rank. Each rank serves on a port of its own.
+	maxWaitingQueueLengthFlag = "--max-waiting-queue-length"
 )
 
 // vLLM data-parallel flags, each in its long and short form.
@@ -75,22 +87,38 @@ var (
 	multiPortExternalLBFlags   = []string{"--data-parallel-multi-port-external-lb", "-dpm"}
 )
 
+// SGLang data-parallel flags. A server runs one scheduler for each rank, and
+// the ranks are the product of the two sizes.
+var (
+	sglangDPSizeFlags     = []string{"--dp-size", "--data-parallel-size"}
+	sglangAttnDPSizeFlags = []string{"--attn-dp-size", "--attention-data-parallel-size"}
+)
+
 // podCapacity is the request capacity parsed from a pod's command line.
 type podCapacity struct {
-	// engine is --max-num-seqs, the limit of one data-parallel engine.
+	// engine is --max-num-seqs, the limit of one data-parallel engine. Zero
+	// when the command line does not set it.
 	engine int64
 	// port is engine times the engines behind one API server port, saturated
 	// at math.MaxInt64.
 	port int64
+	// engineQueue and portQueue are the requests that can wait on one engine
+	// and on the engines behind one API server port. Nil when the command line
+	// does not tell.
+	engineQueue, portQueue *int64
 }
 
 // forEndpoint returns the EngineCapacity of an endpoint of the pod.
 func (c podCapacity) forEndpoint(ep fwkdl.Endpoint) *attrenginecapacity.EngineCapacity {
-	seqs := c.port
+	seqs, queue := c.port, c.portQueue
 	if meta := ep.GetMetadata(); meta != nil && meta.RankByHeader {
-		seqs = c.engine
+		seqs, queue = c.engine, c.engineQueue
 	}
-	return &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs}
+	capacity := &attrenginecapacity.EngineCapacity{MaxQueuedRequests: queue}
+	if seqs > 0 {
+		capacity.MaxNumSeqs = &seqs
+	}
+	return capacity
 }
 
 // EngineCapacityExtractor stamps each endpoint with an EngineCapacity attribute.
@@ -262,10 +290,10 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	return nil
 }
 
-// parsePodEngineCapacity extracts the engine's request concurrency limit
-// (--max-num-seqs) and data-parallel layout from the pod's containers. The
-// first container whose command line sets --max-num-seqs supplies both.
-// Reports false when no container sets it.
+// parsePodEngineCapacity extracts the engine's request limits and
+// data-parallel layout from the pod's containers. The first container whose
+// command line sets a limit supplies them all. Reports false when no container
+// sets one.
 func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) {
 	containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "containers")
 	for _, c := range containers {
@@ -282,17 +310,57 @@ func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) 
 				}
 			}
 		}
-		maxNumSeqs := parseMaxNumSeqs(tokens)
-		if maxNumSeqs == nil {
-			continue
+		var capacity podCapacity
+		if maxNumSeqs := parseMaxNumSeqs(tokens); maxNumSeqs != nil {
+			capacity.engine = *maxNumSeqs
+			capacity.port = saturatingMul(*maxNumSeqs, portEngines(tokens))
 		}
-		capacity := podCapacity{engine: *maxNumSeqs, port: math.MaxInt64}
-		if engines := portEngines(tokens); *maxNumSeqs <= math.MaxInt64/engines {
-			capacity.port = *maxNumSeqs * engines
+		capacity.engineQueue, capacity.portQueue = parseQueueCap(tokens, capacity.port)
+		if capacity != (podCapacity{}) {
+			return capacity, true
 		}
-		return capacity, true
 	}
 	return podCapacity{}, false
+}
+
+// parseQueueCap returns the requests that can wait on one engine and on the
+// engines behind one API server port before the server rejects the next one,
+// or nil when the command line does not tell. portSeqs is the --max-num-seqs
+// total of the port, or zero when unknown.
+func parseQueueCap(tokens []string, portSeqs int64) (engine, port *int64) {
+	if queued := lastPositiveInt(tokens, maxQueuedRequestsFlag); queued != nil && !hasFlag(tokens, disaggregationModeFlag) {
+		total := saturatingMul(*queued, sglangRanks(tokens))
+		return queued, &total
+	}
+	if queued := lastPositiveInt(tokens, maxWaitingQueueLengthFlag); queued != nil {
+		return queued, queued
+	}
+	// The engines share vLLM's cap, so it bounds the queue of each and of all.
+	if inFlight := lastPositiveInt(tokens, maxNumQueuedReqsFlag); inFlight != nil && portSeqs > 0 {
+		waiting := max(0, *inFlight-portSeqs)
+		return &waiting, &waiting
+	}
+	return nil, nil
+}
+
+// sglangRanks returns the number of data-parallel ranks of an SGLang server,
+// each with a scheduler and waiting queue of its own.
+func sglangRanks(tokens []string) int64 {
+	ranks := int64(1)
+	for _, flags := range [][]string{sglangDPSizeFlags, sglangAttnDPSizeFlags} {
+		if size := lastPositiveInt(tokens, flags...); size != nil {
+			ranks = saturatingMul(ranks, *size)
+		}
+	}
+	return ranks
+}
+
+// saturatingMul multiplies two positive numbers, saturated at math.MaxInt64.
+func saturatingMul(a, b int64) int64 {
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
 }
 
 // normalizeFlagName rewrites underscores in the name of a "--" flag to dashes,

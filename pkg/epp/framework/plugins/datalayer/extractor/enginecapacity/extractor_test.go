@@ -25,6 +25,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -390,6 +391,56 @@ func TestDataParallelCapacity(t *testing.T) {
 // TestDataParallelCapacity_EndpointBecomesRank covers a pod annotated with
 // llm-d.ai/data-parallel-size-local while it runs: the datastore keeps the
 // endpoint's ID, updates its metadata in place and sends an update event.
+func TestMaxQueuedRequests(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		// wantPod is the cap of an endpoint that carries every rank of the pod, and wantRank that of
+		// a rank endpoint.
+		wantPod, wantRank *int64
+	}{
+		{name: "sglang", args: []string{"--max-queued-requests", "16"}, wantPod: ptr.To[int64](16), wantRank: ptr.To[int64](16)},
+		{name: "sglang_dp", args: []string{"--dp-size", "4", "--max-queued-requests=16"}, wantPod: ptr.To[int64](64), wantRank: ptr.To[int64](16)},
+		{name: "sglang_dp_attention", args: []string{"--attn-dp-size=8", "--max-queued-requests", "16"}, wantPod: ptr.To[int64](128), wantRank: ptr.To[int64](16)},
+		{name: "sglang_overflow_saturates", args: []string{"--dp-size", "4", "--attn-dp-size", strconv.FormatInt(math.MaxInt64, 10), "--max-queued-requests", "16"}, wantPod: ptr.To[int64](math.MaxInt64), wantRank: ptr.To[int64](16)},
+		{name: "sglang_ignores_cap_when_disaggregated", args: []string{"--disaggregation-mode", "decode", "--max-queued-requests", "16"}},
+		{name: "simulator_rank_on_each_port", args: []string{"--data-parallel-size", "2", "--max-num-seqs", "256", "--max-waiting-queue-length", "2048"}, wantPod: ptr.To[int64](2048), wantRank: ptr.To[int64](2048)},
+		{name: "vllm_cap_counts_running", args: []string{"--max-num-seqs", "64", "--max-num-queued-reqs", "80"}, wantPod: ptr.To[int64](16), wantRank: ptr.To[int64](16)},
+		{name: "vllm_dp_shares_cap", args: []string{"-dp", "4", "--max-num-seqs", "64", "--max-num-queued-reqs", "300"}, wantPod: ptr.To[int64](44), wantRank: ptr.To[int64](44)},
+		{name: "vllm_cap_below_running", args: []string{"--max-num-seqs", "64", "--max-num-queued-reqs", "32"}, wantPod: ptr.To[int64](0), wantRank: ptr.To[int64](0)},
+		{name: "vllm_max_num_seqs_unknown", args: []string{"--max-num-queued-reqs", "80"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, epH, podH := getHandlers(t)
+			podEndpoint, rankEndpoint := newRankEndpoint("queue-pod", 0), newRankEndpoint("queue-pod", 1)
+			rankEndpoint.GetMetadata().RankByHeader = true
+			for _, ep := range []fwkdl.Endpoint{podEndpoint, rankEndpoint} {
+				if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+					t.Fatalf("epH.Extract: %v", err)
+				}
+			}
+			pod := makePod("queue-pod", true, container(nil, tt.args))
+			if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+				t.Fatalf("podH.Extract: %v", err)
+			}
+
+			for ep, want := range map[fwkdl.Endpoint]*int64{podEndpoint: tt.wantPod, rankEndpoint: tt.wantRank} {
+				got, ok := readCapacity(ep)
+				if !ok {
+					got = &attrenginecapacity.EngineCapacity{}
+				}
+				if !equalPtr(got.MaxQueuedRequests, want) {
+					t.Errorf("%s: MaxQueuedRequests = %v, want %v", ep.GetMetadata().ID.Name, ptrStr(got.MaxQueuedRequests), ptrStr(want))
+				}
+				if !hasFlag(tt.args, maxNumSeqsFlag) && got.MaxNumSeqs != nil {
+					t.Errorf("%s: MaxNumSeqs = %d, want nil without --max-num-seqs", ep.GetMetadata().ID.Name, *got.MaxNumSeqs)
+				}
+			}
+		})
+	}
+}
+
 func TestDataParallelCapacity_EndpointBecomesRank(t *testing.T) {
 	_, epH, podH := getHandlers(t)
 

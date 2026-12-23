@@ -26,6 +26,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,6 +40,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -104,6 +107,10 @@ type Detector struct {
 	// saturation at or above 1.0, for the unpartitioned pool, the prefill stage and the decode
 	// stage.
 	lastTermLogNanos [3]atomic.Int64
+
+	// loggedQueueCaps holds the engine queue caps logged by warnQueueCap. It has one entry for each
+	// distinct cap, so endpoint churn does not grow it.
+	loggedQueueCaps sync.Map
 }
 
 // NewDetector creates a new instance of the Utilization Detector.
@@ -140,11 +147,13 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 // scrape-lag compensation and the projected KV cache growth in Saturation and Filter, but the
 // detector still functions on scraped metrics alone when no inflight-load-producer is configured.
 // DeferredQueueSize is optional too: only engine configs with a deferredRequestsSpec publish it.
+// EngineCapacity is read by warnQueueCap when an engine-capacity-extractor is configured.
 func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Optional: map[fwkplugin.DataKey]any{
-			d.inFlightLoadDataKey:                attrconcurrency.InFlightLoad{},
-			attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0),
+			d.inFlightLoadDataKey:                         attrconcurrency.InFlightLoad{},
+			attrmetrics.DeferredQueueSizeDataKey:          attrmetrics.ScalarMetricValue(0),
+			attrenginecapacity.EngineCapacityAttributeKey: attrenginecapacity.EngineCapacity{},
 		},
 	}
 }
@@ -398,6 +407,26 @@ func queueLimit(threshold int, headroom float64) float64 {
 	return limit
 }
 
+// warnQueueCap logs that the endpoint's engine rejects requests at a queue depth that Filter still
+// accepts. It logs once for each distinct cap.
+func (d *Detector) warnQueueCap(endpoint fwksched.Endpoint, qLimit float64) {
+	capacity, ok := datalayer.ReadAttribute[*attrenginecapacity.EngineCapacity](endpoint,
+		attrenginecapacity.EngineCapacityAttributeKey)
+	if !ok || capacity.MaxQueuedRequests == nil || float64(*capacity.MaxQueuedRequests) >= qLimit {
+		return
+	}
+	if _, logged := d.loggedQueueCaps.LoadOrStore(*capacity.MaxQueuedRequests, struct{}{}); logged {
+		return
+	}
+	d.logger.Info("Queue depth limit is above the engine's queue cap, so requests can go to an endpoint that rejects them; "+
+		"lower queueDepthThreshold or headroom, or raise the engine's cap",
+		"endpoint", endpoint.GetMetadata().GetID().String(),
+		"engineQueueCap", *capacity.MaxQueuedRequests,
+		"queueDepthLimit", qLimit,
+		"queueDepthThreshold", d.config.QueueDepthThreshold,
+		"headroom", d.config.Headroom)
+}
+
 // Filter blocks traffic to specific pods that are physically saturated or exceeding their safety limits.
 //
 // It applies a relaxed limit (Threshold * (1 + Headroom)) to allow for scheduling flexibility and burst tolerance.
@@ -411,6 +440,11 @@ func (d *Detector) Filter(
 ) []fwksched.Endpoint {
 	qLimit := queueLimit(d.config.QueueDepthThreshold, d.config.Headroom)
 	kvLimit := min(1.0, d.config.KVCacheUtilThreshold*(1.0+d.config.Headroom))
+
+	if len(endpoints) > 0 {
+		// One endpoint per call keeps the cost of the check independent of the pool size.
+		d.warnQueueCap(endpoints[rand.IntN(len(endpoints))], qLimit) //#nosec G404 -- sampling, not security-sensitive
+	}
 
 	// Pre-allocate assuming most endpoints will pass the filter to minimize allocations.
 	filtered := make([]fwksched.Endpoint, 0, len(endpoints))

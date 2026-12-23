@@ -20,6 +20,7 @@ package utilization
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -30,6 +31,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -39,6 +41,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -1085,6 +1088,62 @@ func TestDetector_Filter_QueueLimitExact(t *testing.T) {
 				want = []fwksched.Endpoint{endpoint, idle}
 			}
 			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestDetector_Filter_WarnsOnQueueCapBelowLimit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		headroom float64
+		// caps holds the engine queue cap of the only endpoint of each Filter call, nil when the
+		// endpoint has none.
+		caps []*int64
+		want []string
+	}{
+		{name: "cap_below_threshold", caps: []*int64{ptr.To[int64](4)}, want: []string{"ns1/ep-0 4 5"}},
+		{name: "cap_at_threshold", caps: []*int64{ptr.To[int64](5)}},
+		{name: "headroom_lifts_limit_above_cap", headroom: 0.2, caps: []*int64{ptr.To[int64](5)}, want: []string{"ns1/ep-0 5 6"}},
+		{name: "cap_unknown", caps: []*int64{nil}},
+		{
+			name: "logs_each_distinct_cap_once",
+			caps: []*int64{ptr.To[int64](4), ptr.To[int64](4), ptr.To[int64](0), ptr.To[int64](4), ptr.To[int64](0)},
+			want: []string{"ns1/ep-0 4 5", "ns1/ep-2 0 5"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var got []string
+			logger := funcr.NewJSON(func(obj string) {
+				var line struct {
+					Endpoint        string
+					EngineQueueCap  *int64
+					QueueDepthLimit float64
+				}
+				if json.Unmarshal([]byte(obj), &line) == nil && line.EngineQueueCap != nil {
+					got = append(got, fmt.Sprintf("%s %d %v", line.Endpoint, *line.EngineQueueCap, line.QueueDepthLimit))
+				}
+			}, funcr.Options{})
+			detector := NewDetector("test-detector", Config{
+				QueueDepthThreshold:       5,
+				KVCacheUtilThreshold:      0.8,
+				MetricsStalenessThreshold: time.Hour,
+				Headroom:                  tc.headroom,
+			}, logger)
+
+			for i, queueCap := range tc.caps {
+				endpoint := makeSchedulingEndpoint(fmt.Sprintf("ep-%d", i), 0, 0.1, time.Now())
+				endpoint.Put(attrenginecapacity.EngineCapacityAttributeKey,
+					&attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To[int64](1), MaxQueuedRequests: queueCap})
+				endpoints := []fwksched.Endpoint{endpoint}
+				require.Equal(t, endpoints, detector.Filter(context.Background(), nil, endpoints))
+			}
+			require.Equal(t, tc.want, got)
 		})
 	}
 }
