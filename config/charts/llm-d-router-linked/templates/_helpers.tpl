@@ -58,7 +58,7 @@ The pipeline steps: router.linked.config.pipeline.steps, or the steps of the mod
   {{- end -}}
   {{- range $type := ternary (list "prefill" "decode") (list "decode") (eq $mode "disaggregated") -}}
     {{- $step := dict "type" $type -}}
-    {{- if $linked.renderAddress -}}
+    {{- if eq $mode "tokenize-once" -}}
       {{- /* Without the token IDs, the worker tokenizes the prompt a second time. */ -}}
       {{- $_ := set $step "params" (dict "forward_prompt_token_ids" true) -}}
     {{- end -}}
