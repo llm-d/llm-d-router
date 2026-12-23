@@ -1127,6 +1127,8 @@ func TestRunPickerPlugin_ScopesThePickerDeclarations(t *testing.T) {
 	for i, target := range result.TargetEndpoints {
 		underlying := target
 		if scored, ok := target.(*fwksched.ScoredEndpoint); ok {
+			assert.NotSame(t, &storage[i], scored, "target must not keep the candidate array alive")
+			assert.Equal(t, storage[i].Score, scored.Score)
 			underlying = scored.Endpoint
 		}
 		_, ok := scores[underlying]

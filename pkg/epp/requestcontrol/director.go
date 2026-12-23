@@ -530,6 +530,13 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	if err != nil {
 		return reqCtx, err
 	}
+	// PreRequest and endpoint score metadata need the full candidate set.
+	// Response hooks only need the selected endpoints.
+	for _, profile := range result.ProfileResults {
+		if profile != nil {
+			profile.ScoredCandidates = nil
+		}
+	}
 	if reservationPending {
 		reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
 		reservationPending = false

@@ -850,14 +850,16 @@ func TestDirector_HandleRequest(t *testing.T) {
 		}, nil, nil),
 		Score: 0.12,
 	}
-	scoredScheduleResults := &fwksched.SchedulingResult{
-		ProfileResults: map[string]*fwksched.ProfileRunResult{
-			"testProfile": {
-				TargetEndpoints:  []fwksched.Endpoint{scoredEndpoint1, scoredEndpoint2},
-				ScoredCandidates: []fwksched.ScoredEndpoint{*scoredEndpoint1, *scoredEndpoint2, *scoredEndpoint3},
+	newScoredScheduleResults := func() *fwksched.SchedulingResult {
+		return &fwksched.SchedulingResult{
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"testProfile": {
+					TargetEndpoints:  []fwksched.Endpoint{scoredEndpoint1, scoredEndpoint2},
+					ScoredCandidates: []fwksched.ScoredEndpoint{*scoredEndpoint1, *scoredEndpoint2, *scoredEndpoint3},
+				},
 			},
-		},
-		PrimaryProfileName: "testProfile",
+			PrimaryProfileName: "testProfile",
+		}
 	}
 
 	rankEndpoint := func(rank int, score float64) *fwksched.ScoredEndpoint {
@@ -1129,7 +1131,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 			},
 			mockAdmissionController: &mockAdmissionController{admitErr: nil},
 			schedulerMockSetup: func(m *mockScheduler) {
-				m.scheduleResults = scoredScheduleResults
+				m.scheduleResults = newScoredScheduleResults()
 			},
 			initialTargetModelName: model,
 			emitEndpointScores:     true,
@@ -1159,7 +1161,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 			},
 			mockAdmissionController: &mockAdmissionController{admitErr: nil},
 			schedulerMockSetup: func(m *mockScheduler) {
-				m.scheduleResults = scoredScheduleResults
+				m.scheduleResults = newScoredScheduleResults()
 			},
 			initialTargetModelName: model,
 			wantReqCtx: &RequestContext{
@@ -3856,6 +3858,46 @@ func newSinglePodDirectorWith(t *testing.T, scheduler Scheduler, cfg *Config) (*
 	candidates := NewDatastoreEndpointCandidates(ds)
 	dir := NewDirectorWithConfig(ds, scheduler, &mockAdmissionController{}, candidates, cfg, "test-pool")
 	return dir, ctx
+}
+
+func TestDirector_ReleasesScoredCandidatesAfterPreRequest(t *testing.T) {
+	result := makeBenchmarkSchedulingResult(3)
+	primary := result.ProfileResults[result.PrimaryProfileName]
+	result.PrefillProfileName = "prompt"
+	result.ProfileResults[result.PrefillProfileName] = &fwksched.ProfileRunResult{
+		TargetEndpoints:  []fwksched.Endpoint{primary.ScoredCandidates[1].Endpoint},
+		ScoredCandidates: primary.ScoredCandidates,
+	}
+	result.ProfileResults["skipped"] = nil
+	dir, ctx := newSinglePodDirector(t, result)
+	var observed int
+	dir.requestControlPlugins.WithPreRequestPlugins(&mockPreRequestPlugin{
+		name: "observe-candidates",
+		modifyFn: func(req *fwksched.InferenceRequest) {
+			observed = len(req.SchedulingResult.PrefillProfile().ScoredCandidates)
+		},
+	})
+
+	reqCtx := &RequestContext{
+		Request: &Request{
+			ID:      t.Name(),
+			Headers: map[string]string{":path": reqcommon.PathCompletions},
+			RawBody: []byte(`{"model":"m","prompt":"hi","stream":true}`),
+		},
+		Parser:             openai.NewOpenAIParser(),
+		EmitEndpointScores: true,
+	}
+	parsed, err := reqCtx.Parser.ParseRequest(ctx, reqCtx.Request.RawBody, reqCtx.Request.Headers)
+	require.NoError(t, err)
+	got, err := dir.HandleRequest(ctx, reqCtx, parsed.Body)
+	require.NoError(t, err)
+	assert.Equal(t, 3, observed)
+	assert.Len(t, got.TargetEndpointScores, 3)
+	response := got.SchedulingRequest.SchedulingResult
+	assert.Nil(t, response.ProfileResults[response.PrimaryProfileName].ScoredCandidates)
+	assert.Nil(t, response.PrefillProfile().ScoredCandidates)
+	assert.Equal(t, "pod0", response.PrimaryEndpoint().GetMetadata().ID.Name)
+	assert.Equal(t, "pod1", response.PrefillProfile().FirstEndpoint().GetMetadata().ID.Name)
 }
 
 func TestDirector_ReleasesDispatchReservationAfterPreRequest(t *testing.T) {

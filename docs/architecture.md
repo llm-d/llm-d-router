@@ -80,6 +80,11 @@ Request control runs once per request before any scheduling profiles:
 6. Admission plugins may reject the request
 7. The scheduler runs the configured scheduling profiles using the filtered candidate set
 
+`PreRequest` plugins can read every scored candidate in each profile. The director releases
+`ScoredCandidates` after request preparation. Response plugins can still read the selected
+`TargetEndpoints` and their attributes. Plugins that need other scores during the response
+must save those values in `PreRequest`.
+
 A data producer runs in exactly one of steps 3 and 5. `requestHandler.dataProducers` lists the
 producers that run during request handling, in step 3:
 
