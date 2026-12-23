@@ -4,8 +4,8 @@
 
 DataProducer that owns the precise KV-block index and publishes
 per-endpoint `PrefixCacheMatchInfo`. Pairs with the generic
-[`prefix-cache-scorer`](../../../scheduling/scorer/prefix/); the scorer
-must reference this producer by name:
+[`prefix-cache-scorer`](../../../scheduling/scorer/prefix/). Consumers
+reference this producer by name:
 
 ```yaml
 - type: prefix-cache-scorer
@@ -13,8 +13,13 @@ must reference this producer by name:
     prefixMatchInfoProducerName: precise-prefix-cache-producer
 ```
 
-Without the `prefixMatchInfoProducerName` field, the scorer falls back
-to the auto-spawned approx producer.
+When this is the only prefix cache producer in the configuration,
+`prefix-cache-scorer`, `prefix-cache-affinity-filter` and
+`inflight-load-producer` also read it without `prefixMatchInfoProducerName`. To
+give them the approximate index instead, set
+`prefixMatchInfoProducerName: approx-prefix-cache-producer`. With a second prefix
+cache producer in the configuration, they read `approx-prefix-cache-producer`
+when they name none; the EPP creates it when a consumer requires it.
 
 Pipeline per request:
 - Consume `TokenizedPrompt` from `token-producer`.

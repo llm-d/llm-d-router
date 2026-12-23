@@ -849,3 +849,7 @@ func TestDumpStateConcurrentWithWrites(t *testing.T) {
 func (h *testHandle) SchedulingProfileNames() sets.Set[string] {
 	return nil
 }
+
+func (h *testHandle) DefaultProducerName(plugin.DataKey) string {
+	return ""
+}

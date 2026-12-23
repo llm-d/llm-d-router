@@ -30,6 +30,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -180,6 +181,34 @@ func TestInFlightLoadProducer_PrefixMatchInfoProducerName(t *testing.T) {
 		value, ok := endpoints[i].Get(producer.uncachedRequestTokensDk)
 		require.True(t, ok)
 		require.Equal(t, want, value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+	}
+}
+
+// TestInFlightLoadProducer_OmittedPrefixProducerName counts a prompt with 41,280 of its
+// 43,992 tokens cached, as a precise producer reports it, for a producer created without
+// parameters.
+func TestInFlightLoadProducer_OmittedPrefixProducerName(t *testing.T) {
+	t.Parallel()
+
+	key := attrprefix.PrefixCacheMatchInfoDataKey
+	preciseKey := key.WithNonEmptyProducerName("precise-prefix-cache-producer")
+	tests := []struct {
+		name string
+		opts []fwkplugin.HandleOption
+		want int64
+	}{
+		{name: "handle_names_the_precise_producer", opts: []fwkplugin.HandleOption{fwkplugin.WithDefaultProducerName(key, "precise-prefix-cache-producer")}, want: 2712},
+		{name: "handle_names_no_producer", want: 43992},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := append([]fwkplugin.HandleOption{fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())}, tt.opts...)
+			p, err := InFlightLoadProducerFactory(InFlightLoadProducerType, fwkplugin.StrictDecoder(nil), fwkplugin.NewEppHandle(t.Context(), nil, opts...))
+			require.NoError(t, err)
+			warm := newStubSchedulingEndpoint("warm")
+			warm.Put(preciseKey, attrprefix.NewPrefixCacheMatchInfo(645, 687, 64))
+			require.Equal(t, tt.want, p.(*InFlightLoadProducer).estimateRequestTokens(warm, nil, 43992))
+		})
 	}
 }
 

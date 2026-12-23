@@ -39,6 +39,10 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	reqdataprodprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix"
+	preciseproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
@@ -187,6 +191,27 @@ func makePodListFunc(ds datastore.Datastore) func() []types.NamespacedName {
 	}
 }
 
+// defaultPrefixProducer returns the producer whose PrefixCacheMatchInfo consumers read when
+// their configuration names none: a precise-prefix-cache-producer that is the only prefix
+// cache producer in plugins. It returns "" otherwise, which leaves them on the approximate
+// producer. A lone burst-prefix-cache-producer does not qualify because it reports a full
+// match on the replica it assigned, whether or not that replica holds the prefix.
+func defaultPrefixProducer(plugins []configapiv1.PluginSpec) string {
+	name := ""
+	for _, spec := range plugins {
+		switch spec.Type {
+		case preciseproducer.PluginType:
+			if name != "" {
+				return ""
+			}
+			name = spec.Name
+		case reqdataprodprefix.ApproxPrefixCachePluginType, reqdataprodprefix.MultiClusterPluginType, burstprefix.PluginType:
+			return ""
+		}
+	}
+	return name
+}
+
 // InstantiateConfig instantiates plugins, adds an optional extraDiscovery
 // plugin, creates missing data producers, orders the producer DAG, registers
 // datalayer dependencies on dlRuntime, and populates rcCfg (or creates one when
@@ -209,7 +234,8 @@ func InstantiateConfig(
 	handle := fwkplugin.NewEppHandle(ctx, makePodListFunc(ds),
 		fwkplugin.WithMetricsRecorder(ctrlmetrics.Registry),
 		fwkplugin.WithRefreshMetricsInterval(refreshMetricsInterval),
-		fwkplugin.WithSchedulingProfileNames(loader.SchedulingProfileNames(rawConfig)))
+		fwkplugin.WithSchedulingProfileNames(loader.SchedulingProfileNames(rawConfig)),
+		fwkplugin.WithDefaultProducerName(attrprefix.PrefixCacheMatchInfoDataKey, defaultPrefixProducer(rawConfig.Plugins)))
 	cfg, err := loader.InstantiateAndConfigure(rawConfig, handle, logger)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load the configuration - %w", err)

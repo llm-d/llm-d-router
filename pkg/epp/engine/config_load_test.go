@@ -28,15 +28,21 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	reqdataprodprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix"
+	preciseproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
 )
 
 const minimalConfigYAML = `apiVersion: llm-d.ai/v1
@@ -287,6 +293,35 @@ func TestLoadRawConfigConcurrent(t *testing.T) {
 	for err := range errs {
 		require.NoError(t, err)
 	}
+}
+
+// TestDefaultPrefixProducer_CountsEveryProducerType fails when an in-tree plugin type that
+// loads without parameters and produces PrefixCacheMatchInfo is missing from
+// defaultPrefixProducer.
+func TestDefaultPrefixProducer_CountsEveryProducerType(t *testing.T) {
+	RegisterInTreePlugins()
+	precise := configapiv1.PluginSpec{Name: "precise", Type: preciseproducer.PluginType}
+	require.Equal(t, "precise", defaultPrefixProducer([]configapiv1.PluginSpec{precise}))
+
+	var producerTypes []string
+	key := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("other")
+	for pluginType, factory := range fwkplugin.Registry {
+		handle := fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry()))
+		p, err := factory("other", fwkplugin.StrictDecoder(nil), handle)
+		if err != nil {
+			continue
+		}
+		if producer, ok := p.(fwkplugin.ProducerPlugin); !ok || producer.Produces()[key] == nil {
+			continue
+		}
+		producerTypes = append(producerTypes, pluginType)
+		other := configapiv1.PluginSpec{Name: "other", Type: pluginType}
+		require.Empty(t, defaultPrefixProducer([]configapiv1.PluginSpec{precise, other}), pluginType)
+	}
+	require.ElementsMatch(t, []string{
+		preciseproducer.PluginType, reqdataprodprefix.ApproxPrefixCachePluginType,
+		reqdataprodprefix.MultiClusterPluginType, burstprefix.PluginType,
+	}, producerTypes)
 }
 
 func TestInstantiateConfig(t *testing.T) {

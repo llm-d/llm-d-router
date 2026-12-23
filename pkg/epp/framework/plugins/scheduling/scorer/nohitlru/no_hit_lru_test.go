@@ -777,3 +777,7 @@ func TestDumpStateConcurrentWithPreRequest(t *testing.T) {
 func (h *fakeHandle) SchedulingProfileNames() sets.Set[string] {
 	return nil
 }
+
+func (h *fakeHandle) DefaultProducerName(plugin.DataKey) string {
+	return ""
+}
