@@ -85,6 +85,24 @@ func TestWindowMatch(t *testing.T) {
 		emit(sliding(hashes[:1]), state(hashes[:1]))
 		require.Equal(t, 32, match(64).MatchedBlocks, "retain the surviving checkpoint only")
 	})
+	t.Run("cpu_chunks_before_gpu_stores", func(t *testing.T) {
+		old := src
+		defer func() { src = old }()
+		src.Endpoint = "cpu-chunks"
+		cpu := func(ev *kvevents.BlockStoredEvent) *kvevents.BlockStoredEvent {
+			ev.DeviceTier = "CPU"
+			if ev.KVCacheSpecKind == kvevents.KVCacheSpecKindSlidingWindow {
+				ev.Tokens = nil
+			}
+			return ev
+		}
+		// vLLM stores four blocks per CPU chunk here. A window chunk lists its
+		// blocks at the engine block size and carries no tokens.
+		emit(cpu(dense(full)), cpu(dense(second)), cpu(state(hashes[63:])), cpu(sliding(hashes[60:])))
+		require.Zero(t, match(64).MatchedBlocks, "half of the window")
+		emit(cpu(sliding(hashes[56:60])))
+		require.Equal(t, 64, match(64).MatchedBlocks)
+	})
 	emit(sliding(hashes[56:]), dense(full), dense(second))
 	require.Zero(t, match(64).ConfirmedBlocks, "missing group metadata")
 	emit(state(hashes[63:]))

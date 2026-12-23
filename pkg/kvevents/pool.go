@@ -1322,16 +1322,17 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					})
 				}
 			}
-			// A snapshot can report residency before the first live store
-			// supplies the group's block size. Keep mapped hashes so they
-			// survive warmup. WindowLayout refuses credit until the size
-			// is known, and removals need the group kind in the meantime.
-			if windowed && ev.GroupIdx != nil && len(ev.Tokens) == 0 && ev.BlockSize == 0 &&
+			// A snapshot or a CPU store can report residency before the first
+			// GPU store of the group. Keep mapped hashes so they survive warmup.
+			// A CPU store that lists its blocks also gives the block size. From
+			// a placeholder it is unknown: WindowLayout refuses credit until a
+			// store supplies it, and removals need the group kind meanwhile.
+			if windowed && ev.GroupIdx != nil && len(ev.Tokens) == 0 &&
 				ev.KVCacheSpecSlidingWindowSize != nil && *ev.KVCacheSpecSlidingWindowSize > 1 {
 				g := kvblock.GroupID(*ev.GroupIdx)
-				if _, found := p.groupCatalog.Get(podIdentifier, g); !found {
+				if meta, found := p.groupCatalog.Get(podIdentifier, g); !found || (meta.BlockSize == 0 && ev.BlockSize > 0) {
 					p.groupCatalog.Learn(podIdentifier, g, kvblock.GroupMetadata{
-						Kind: string(specKind), SlidingWindowSize: ev.KVCacheSpecSlidingWindowSize,
+						Kind: string(specKind), BlockSize: ev.BlockSize, SlidingWindowSize: ev.KVCacheSpecSlidingWindowSize,
 					})
 				}
 			}
