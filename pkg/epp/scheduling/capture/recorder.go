@@ -431,7 +431,7 @@ type Status struct {
 	Duration   string     `json:"duration,omitempty"`
 	MaxBytes   int64      `json:"maxBytes,omitempty"`
 	BlockSize  int        `json:"blockSize,omitempty"`
-	// Decisions counts the scheduling decisions made while the capture ran,
+	// Decisions counts the scheduling attempts made while the capture ran,
 	// and Sampled the ones it recorded.
 	Decisions int64 `json:"decisions"`
 	Sampled   int64 `json:"sampled"`

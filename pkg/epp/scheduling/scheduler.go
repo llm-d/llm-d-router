@@ -80,8 +80,12 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	handlerName := s.profileHandler.TypedName()
 
 	scheduleStart := time.Now()
-	collector := s.decisionHistory.Begin(request.RequestID, request.TargetModel)
-	ctx = decisionhistory.ContextWithCollector(ctx, collector)
+	// A caller that needs every endpoint's scores brings its own collector.
+	collector := decisionhistory.CollectorFromContext(ctx)
+	if collector == nil {
+		collector = s.decisionHistory.Begin(request.RequestID, request.TargetModel)
+		ctx = decisionhistory.ContextWithCollector(ctx, collector)
+	}
 	var failureReason string
 	defer func() {
 		metrics.RecordSchedulerE2ELatency(ctx, time.Since(scheduleStart))

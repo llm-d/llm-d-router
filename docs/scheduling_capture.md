@@ -22,7 +22,7 @@ The endpoints are off by default. Enable them with `--enable-scheduling-capture`
 | `maxBytes` | `52428800` | The capture stops when the next decision's records would take its NDJSON past this size. No record after that is kept, so a capture has no gaps. |
 | `blockSize` | `64` | Tokens per block of the records' prompt hashes, the approximate prefix producer's default. |
 
-A capture keeps its records in memory until the next `start`. The status counts decisions sampled and records dropped because the write queue was full (`dropped`) or because the response ended after the capture stopped (`unfinished`).
+A capture keeps its records in memory until the next `start`. Scores take more space than the rest of a record when there are many candidates: with four scorers, a decision between 16 pods takes about 3 KB and one between 128 pods about 16 KB. Raise `maxBytes` or lower `sampleRate` if a capture stops at its size too early. The status counts decisions sampled and records dropped because the write queue was full (`dropped`) or because the response ended after the capture stopped (`unfinished`).
 
 ## Example
 
@@ -37,11 +37,11 @@ go run ./tools/doctor analyze --fleet-kv-blocks 20000 capture.ndjson
 
 ## What a record holds
 
-A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens a prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
+A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the type of the picker, the profile's scorers with their weights and the raw score each gave each candidate, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens a prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
 
 When a request ran prefill, the response carries the prefill worker's cached tokens, because decode's own count would include the blocks it received. The prefill record holds them, next to the prediction for the same endpoint, and the decode record has none: use `doctor analyze --profile prefill`. The count can still be decode's, which makes the prefill rate read too high, if the prefill worker reports none (vLLM needs `--enable-prompt-tokens-details`) or Mooncake runs over vLLM gRPC. Behind the coordinator, prefill and decode are separate requests, and the decode record has decode's count.
 
-A scheduling attempt that finds no endpoint has no record and is not in the status's `decisions`, so `doctor analyze` does not count it as failed. `llm_d_epp_scheduler_failures_total` counts these attempts by reason.
+A scheduling attempt that finds no endpoint has a record without one for each profile that ran, and `doctor analyze` counts it as failed.
 
 ## Access control
 

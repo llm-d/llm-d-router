@@ -489,7 +489,7 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, logger logr.Logg
 				targets[i] = endpointID(endpoint)
 			}
 		}
-		c.Picked(names, topScores, targets)
+		c.Picked(typedName.Type, names, topScores, targets)
 	}
 
 	return result

@@ -24,6 +24,7 @@ package decisionhistory
 import (
 	"context"
 	"math"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -63,6 +64,7 @@ type ProfileDecision struct {
 	Scorers                 []ScorerEntry   `json:"scorers"`
 	TopEndpoints            []EndpointScore `json:"topEndpoints"`
 	TargetEndpoints         []string        `json:"targetEndpoints"`
+	Picker                  string          `json:"picker,omitempty"`
 	Error                   string          `json:"error,omitempty"`
 }
 
@@ -126,11 +128,9 @@ func (r *Recorder) Begin(requestID, model string) *Collector {
 	if r == nil || len(r.decisions) == 0 {
 		return nil
 	}
-	return &Collector{recorder: r, decision: Decision{
-		RequestID: requestID,
-		Model:     truncateModel(model),
-		Profiles:  []ProfileDecision{},
-	}}
+	c := NewCollector(requestID, model)
+	c.topK = r.topK
+	return c
 }
 
 // Commit stores the collected decision. timestamp is recorded as the
@@ -141,6 +141,14 @@ func (r *Recorder) Commit(c *Collector, timestamp time.Time, targetEndpoint, fai
 		return
 	}
 	d := c.decision
+	if c.topK > r.topK {
+		// c came from NewCollector, and its caller still reads the profiles.
+		d.Profiles = slices.Clone(d.Profiles)
+		for i := range d.Profiles {
+			top := d.Profiles[i].TopEndpoints
+			d.Profiles[i].TopEndpoints = slices.Clone(top[:min(len(top), r.topK)])
+		}
+	}
 	d.Timestamp = timestamp.UTC()
 	d.TargetEndpoint = targetEndpoint
 	d.FailureReason = failureReason
@@ -173,9 +181,28 @@ func (r *Recorder) Snapshot() []Decision {
 // Collector accumulates one request's decision. A nil Collector is a no-op
 // for every method, so capture sites can call unconditionally.
 type Collector struct {
-	recorder *Recorder
+	topK     int
 	decision Decision
 	current  *profileCollector
+}
+
+// NewCollector returns a collector that keeps the scores of every endpoint, for
+// a caller that reads Profiles once the request is scheduled. The scheduler uses
+// it when the scheduling context carries it (see ContextWithCollector).
+func NewCollector(requestID, model string) *Collector {
+	return &Collector{topK: math.MaxInt, decision: Decision{
+		RequestID: requestID,
+		Model:     truncateModel(model),
+		Profiles:  []ProfileDecision{},
+	}}
+}
+
+// Profiles returns the profile runs collected so far, in run order.
+func (c *Collector) Profiles() []ProfileDecision {
+	if c == nil {
+		return nil
+	}
+	return c.decision.Profiles
 }
 
 // profileCollector holds the profile being collected. scorerKeys and
@@ -241,15 +268,16 @@ func (c *Collector) ScorerRan(typedName fwkplugin.TypedName, weight float64, sco
 	c.current.scorerScores = append(c.current.scorerScores, bounded)
 }
 
-// Picked finishes the profile: topNames and topScores are the highest
-// weighted scores index-aligned in descending order, and targets holds the
-// picked endpoint IDs. Per-scorer scores are kept only for the top
-// endpoints. A non-finite weighted score is recorded as 0.
-func (c *Collector) Picked(topNames []string, topScores []float64, targets []string) {
+// Picked finishes the profile: picker is the type of its picker, topNames and
+// topScores are the highest weighted scores index-aligned in descending order,
+// and targets holds the picked endpoint IDs. Per-scorer scores are kept only
+// for the top endpoints. A non-finite weighted score is recorded as 0.
+func (c *Collector) Picked(picker string, topNames []string, topScores []float64, targets []string) {
 	if c == nil || c.current == nil {
 		return
 	}
 	pc := c.current
+	pc.profile.Picker = picker
 	for i, name := range topNames {
 		weighted := topScores[i]
 		if math.IsNaN(weighted) || math.IsInf(weighted, 0) {
@@ -285,13 +313,13 @@ func (c *Collector) commitProfile() {
 	c.current = nil
 }
 
-// TopK returns the per-profile endpoint cap the recorder was configured
-// with. Zero only on a nil Collector.
+// TopK returns how many endpoints per profile the collector keeps scores
+// for. Zero only on a nil Collector.
 func (c *Collector) TopK() int {
 	if c == nil {
 		return 0
 	}
-	return c.recorder.topK
+	return c.topK
 }
 
 type collectorContextKey struct{}
