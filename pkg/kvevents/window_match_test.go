@@ -85,24 +85,36 @@ func TestWindowMatch(t *testing.T) {
 		emit(sliding(hashes[:1]), state(hashes[:1]))
 		require.Equal(t, 32, match(64).MatchedBlocks, "retain the surviving checkpoint only")
 	})
-	t.Run("cpu_chunks_before_gpu_stores", func(t *testing.T) {
-		old := src
-		defer func() { src = old }()
-		src.Endpoint = "cpu-chunks"
-		cpu := func(ev *kvevents.BlockStoredEvent) *kvevents.BlockStoredEvent {
-			ev.DeviceTier = "CPU"
-			if ev.KVCacheSpecKind == kvevents.KVCacheSpecKindSlidingWindow {
-				ev.Tokens = nil
+	for _, tc := range []struct {
+		name string
+		// firstBlockSize is the block size of the first window store. 0 is a
+		// placeholder, which adds the group before its block size is known.
+		firstBlockSize int
+	}{
+		{name: "cpu_chunks_before_gpu_stores", firstBlockSize: size},
+		{name: "cpu_placeholder_before_cpu_chunk", firstBlockSize: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := src
+			defer func() { src = old }()
+			src.Endpoint = tc.name
+			cpu := func(ev *kvevents.BlockStoredEvent) *kvevents.BlockStoredEvent {
+				ev.DeviceTier = "CPU"
+				if ev.KVCacheSpecKind == kvevents.KVCacheSpecKindSlidingWindow {
+					ev.Tokens = nil
+				}
+				return ev
 			}
-			return ev
-		}
-		// vLLM stores four blocks per CPU chunk here. A window chunk lists its
-		// blocks at the engine block size and carries no tokens.
-		emit(cpu(dense(full)), cpu(dense(second)), cpu(state(hashes[63:])), cpu(sliding(hashes[60:])))
-		require.Zero(t, match(64).MatchedBlocks, "half of the window")
-		emit(cpu(sliding(hashes[56:60])))
-		require.Equal(t, 64, match(64).MatchedBlocks)
-	})
+			// vLLM stores four blocks per CPU chunk here. A window chunk lists its
+			// blocks at the engine block size and carries no tokens.
+			first := cpu(sliding(hashes[60:]))
+			first.BlockSize = tc.firstBlockSize
+			emit(cpu(dense(full)), cpu(dense(second)), cpu(state(hashes[63:])), first)
+			require.Zero(t, match(64).MatchedBlocks, "half of the window")
+			emit(cpu(sliding(hashes[56:60])))
+			require.Equal(t, 64, match(64).MatchedBlocks)
+		})
+	}
 	emit(sliding(hashes[56:]), dense(full), dense(second))
 	require.Zero(t, match(64).ConfirmedBlocks, "missing group metadata")
 	emit(state(hashes[63:]))
