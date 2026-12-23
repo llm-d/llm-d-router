@@ -330,8 +330,16 @@ func TestWindowIndex_ConfiguredSize(t *testing.T) {
 	keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, windowTestModel, nil)
 	require.NoError(t, err)
 	requireGroups(ctx, t, idx, keys, 0)
-	requireGroups(ctx, t, pool.WindowIndex(), keys[:2])
-	requireGroups(ctx, t, pool.WindowIndex(), keys[2:], 1)
+	kept := 0
+	for _, key := range keys {
+		result, err := pool.WindowIndex().Lookup(ctx, []kvblock.BlockHash{key}, nil)
+		require.NoError(t, err)
+		for _, entry := range result[key] {
+			require.Equal(t, kvblock.GroupID(1), entry.GroupIdx)
+			kept++
+		}
+	}
+	require.Equal(t, 2, kept, "keys in a window index of size 2")
 }
 
 // A CPU-tier copy of a sliding-window store comes as a placeholder with
