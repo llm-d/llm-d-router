@@ -171,14 +171,14 @@ func TestWriteHoldsNoLockThatALookupTakes(t *testing.T) {
 
 	within(t, "LookupByTier", func() {
 		m := ix.tiers(t, Query{Keys: [][]Key{{key(1)}, {key(2)}}, Servers: []string{a}})
-		if m[a].Chunks["cpu"] != 1 {
+		if m[a].Chunks["node_cpu"] != 1 {
 			t.Errorf("lookup during the write = %+v, want 1 chunk in cpu", m[a])
 		}
 	})
 
 	close(kv.holdAdd)
 	<-applied
-	if m := ix.tiers(t, Query{Keys: [][]Key{{key(1)}, {key(2)}}, Servers: []string{a}}); m[a].Chunks["cpu"] != 2 {
+	if m := ix.tiers(t, Query{Keys: [][]Key{{key(1)}, {key(2)}}, Servers: []string{a}}); m[a].Chunks["node_cpu"] != 2 {
 		t.Errorf("lookup after the write = %+v, want 2 chunks in cpu", m[a])
 	}
 }
@@ -204,31 +204,33 @@ func TestStoreCallsAreBatched(t *testing.T) {
 		chunks[i] = []Key{keys[i]}
 	}
 	kv.lookups.Store(0)
-	if m := ix.tiers(t, Query{Keys: chunks, Servers: []string{a}}); m[a].Chunks["cpu"] != 100 {
+	if m := ix.tiers(t, Query{Keys: chunks, Servers: []string{a}}); m[a].Chunks["node_cpu"] != 100 {
 		t.Fatalf("lookup = %+v, want 100 chunks", m[a])
 	}
 	if got := kv.lookups.Load(); got != 1 {
 		t.Fatalf("a request made %d Lookup calls, want 1", got)
 	}
 
-	// a second snapshot with the same keys: the Add calls are in batches, and
-	// the check of the old keys is in batches
+	// a second snapshot with the same keys makes no call of the store
 	kv.adds.Store(0)
 	kv.lookups.Store(0)
 	ix.ApplySnapshot(snap)
-	if adds, lookups := kv.adds.Load(), kv.lookups.Load(); adds != 3 || lookups != 3 {
-		t.Fatalf("a snapshot of %d keys: %d Add calls and %d Lookup calls, want 3 and 3", n, adds, lookups)
+	if adds, evicts, lookups := kv.adds.Load(), kv.evicts.Load(), kv.lookups.Load(); adds != 0 || evicts != 0 || lookups != 0 {
+		t.Fatalf("an equal snapshot of %d keys: %d Add, %d Evict and %d Lookup calls, want 0", n, adds, evicts, lookups)
 	}
 	if st := ix.Stats(); st.Keys != n {
 		t.Fatalf("keys = %d, want %d", st.Keys, n)
 	}
 
-	// a snapshot without the first 1000 keys removes them
+	// a snapshot without the first 1000 keys removes them, in one call
 	ix.ApplySnapshot(snap[1000:])
+	if evicts, total := kv.evicts.Load(), kv.evictKeys.Load(); evicts != 1 || total != 1000 {
+		t.Fatalf("a snapshot with 1000 keys less: %d Evict calls with %d keys, want 1 call with 1000 keys", evicts, total)
+	}
 	if st := ix.Stats(); st.Keys != n-1000 {
 		t.Fatalf("keys = %d after the smaller snapshot, want %d", st.Keys, n-1000)
 	}
-	if m := ix.tiers(t, Query{Keys: [][]Key{{keys[0]}}, Servers: []string{a}}); m[a].Chunks["cpu"] != 0 {
+	if m := ix.tiers(t, Query{Keys: [][]Key{{keys[0]}}, Servers: []string{a}}); m[a].Chunks["node_cpu"] != 0 {
 		t.Fatalf("a key that the snapshot does not have stays: %+v", m[a])
 	}
 }

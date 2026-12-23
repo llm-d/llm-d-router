@@ -15,9 +15,18 @@ which says which pods can read it:
 
 | LMCache location | Entry identifier | Device tier (default) | Readers |
 |---|---|---|---|
-| Memory (L1) of the server `S` | `node:S` | `cpu` | Pods on the node of `S` |
+| Memory (L1) of the server `S` | `node:S` | `node_cpu` | Pods on the node of `S` |
 | L2 adapter `B` of the server `S`, not shared | `node:S#B` | `storage` | Pods on the node of `S` |
 | L2 adapter `B`, shared | `pool:B` | `shared_storage` | All pods of the pool |
+
+The memory of an LMCache server has the tier name `node_cpu`, not `cpu`.
+`p2p-source-producer` reads `cpu` as the CPU cache of the pod itself, which the pod can
+serve to a peer. A pod that reads the memory of an LMCache server cannot serve it to a peer.
+
+An index can limit the number of entries of one key (`podCacheSize` of the in-memory
+index, default 10) and remove the oldest entry above the limit. The plugin thus puts at
+most `entriesPerKey` placements of a chunk into one index key. A chunk with more
+placements uses more index keys, and a lookup reads them.
 
 For each request, `precise-prefix-cache-producer` calls the plugin, and the plugin does
 these steps:
@@ -50,8 +59,11 @@ number of chunks in the prompt and on the number of LMCache servers.
 
 The index has one feed: the directory snapshot. `GET /directory/keys` and `GET /instances`
 on the coordinator give all keys and all registered servers. The plugin reads the first
-snapshot in the background at start, and then one snapshot at each `pollInterval`. Each
-snapshot replaces the placements of the index.
+snapshot in the background at start, and then one snapshot at each `pollInterval`. After a
+snapshot, the index has the placements of that snapshot. The plugin writes only the
+changes: it adds the placements that are new and removes the placements that are gone. A
+chunk with no change gets no call of the index. At each `fullWriteInterval`, the plugin
+writes all placements again, because the index can evict a key when it is full.
 
 If the coordinator is not available at start, the EPP starts. Until a snapshot is
 successful, the plugin gives no tier data.
@@ -61,7 +73,7 @@ successful, the plugin gives no tier data.
 - `sharedIndexProducerRef` (string, required): Name of the `precise-prefix-cache-producer`
   instance that holds the index and publishes the result. That instance must be before
   this plugin in the configuration.
-- `tierNames` (object, optional, default: `l1: cpu`, `l2: storage`,
+- `tierNames` (object, optional, default: `l1: node_cpu`, `l2: storage`,
   `sharedL2: shared_storage`): Device tier names of the LMCache tiers in the index and in
   `CachedBlocksByTier`.
 - `coordinatorURL` (string, required): URL of the LMCache coordinator.
@@ -86,6 +98,11 @@ successful, the plugin gives no tier data.
 - `lookupTimeout` (duration, optional, default: `50ms`): Time limit of the index lookup of
   one request. The lookup also ends when the request ends. After the limit, the plugin
   gives no tier data for that request.
+- `entriesPerKey` (int, optional, default: `8`): Maximum number of placements in one index
+  key. It must not be more than the limit of entries for each key of the index
+  (`podCacheSize` of the in-memory index, default `10`).
+- `fullWriteInterval` (duration, optional, default: `1m`): Time between two full writes of
+  the placements into the index.
 
 The plugin rejects a parameter that it does not know.
 
@@ -127,11 +144,14 @@ The plugin is `Alpha`.
 
 - The chunk keys use the size limit and the eviction of the index of
   `precise-prefix-cache-producer`. An entry that the index evicts comes back with the next
-  snapshot.
+  full write (`fullWriteInterval`).
 - A prefix that changes tier in the middle is longer than the prefix of each tier. The
   counter `llm_d_epp_lmcache_residency_tier_prefix_lost_chunks_total` counts the chunks
   that no tier prefix covers.
 - The memory of an LMCache server on a different node (P2P) is not a tier.
+- A server that is not in the registry and has no placement for 10 minutes is removed from
+  the state of the plugin. When two servers are on one node, the plugin uses the server
+  that it saw last.
 - Each `pollInterval` is a full read of the directory. The read time increases with the
   number of keys. The index can be older than the directory by one `pollInterval` plus the
   read time. The plugin does not read the cache events of LMCache.

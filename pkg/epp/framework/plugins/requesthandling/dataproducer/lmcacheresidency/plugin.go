@@ -95,13 +95,24 @@ type Config struct {
 	// LookupTimeout is the time limit of the index lookup of one request.
 	// After it, the plugin gives no tier data for the request. Default 50ms.
 	LookupTimeout string `json:"lookupTimeout,omitempty"`
-	// TierNames are the device tier names of the LMCache tiers in the index. Defaults: l1 "cpu", l2 "storage", sharedL2 "shared_storage".
+	// TierNames are the device tier names of the LMCache tiers in the index. Defaults: l1 "node_cpu", l2 "storage", sharedL2 "shared_storage".
 	TierNames index.TierNames `json:"tierNames,omitempty"`
+	// EntriesPerKey is the maximum number of placements that the plugin puts
+	// into one key of the kvblock index. It must not be more than the limit
+	// of entries for each key of that index (podCacheSize of the in-memory
+	// index, default 10). A chunk with more placements uses more keys.
+	// Default 8.
+	EntriesPerKey int `json:"entriesPerKey,omitempty"`
+	// FullWriteInterval is the time between two full writes of the
+	// placements into the kvblock index. Between them, a snapshot writes
+	// only its changes. Default 1m.
+	FullWriteInterval string `json:"fullWriteInterval,omitempty"`
 }
 
 type resolved struct {
 	poll, stale time.Duration
 	lookup      time.Duration
+	fullWrite   time.Duration
 }
 
 func (c *Config) resolve() (resolved, error) {
@@ -149,6 +160,20 @@ func (c *Config) resolve() (resolved, error) {
 	}
 	if r.lookup <= 0 {
 		return r, errors.New("lookupTimeout must be > 0")
+	}
+	if c.EntriesPerKey < 0 {
+		return r, errors.New("entriesPerKey must be > 0")
+	}
+	if c.EntriesPerKey == 0 {
+		c.EntriesPerKey = index.DefaultEntriesPerKey
+	}
+	if c.FullWriteInterval == "" {
+		r.fullWrite = time.Minute
+	} else if r.fullWrite, err = time.ParseDuration(c.FullWriteInterval); err != nil {
+		return r, fmt.Errorf("fullWriteInterval: %w", err)
+	}
+	if r.fullWrite <= 0 {
+		return r, errors.New("fullWriteInterval must be > 0")
 	}
 	return r, nil
 }
@@ -244,6 +269,8 @@ func New(ctx context.Context, name string, cfg Config, reg prometheus.Registerer
 		topoKey:   host.TopologyDataKey(),
 		log:       log.FromContext(ctx).WithName(PluginType),
 	}
+	p.ix.SetEntriesPerKey(cfg.EntriesPerKey)
+	p.ix.SetFullWriteInterval(res.fullWrite)
 	for r := 0; r < cfg.WorldSize; r++ {
 		p.kvRanks = append(p.kvRanks, coord.KVRank(cfg.WorldSize, r, cfg.LocalWorldSize, r%cfg.LocalWorldSize))
 	}

@@ -113,6 +113,28 @@ func New(kv kvblock.Index, names TierNames) *Index {
 	return &Index{st: newSharedStore(kv, names), names: names, servers: map[string]*ServerState{}, now: time.Now}
 }
 
+// SetEntriesPerKey sets the maximum number of placements that the index
+// puts into one key of the kvblock index. Call it before the first snapshot.
+// n must not be more than the limit of entries for each key of that index.
+func (ix *Index) SetEntriesPerKey(n int) {
+	if n > 0 {
+		ix.st.perKey = n
+	}
+}
+
+// SetFullWriteInterval sets the time between two full writes of the
+// placements. Between them, a snapshot writes only its changes. Call it
+// before the first snapshot.
+func (ix *Index) SetFullWriteInterval(d time.Duration) {
+	if d > 0 {
+		ix.st.fullEvery = d
+	}
+}
+
+// serverRetention is the time that the index keeps a server that is not in
+// the registry and has no placement.
+const serverRetention = 10 * time.Minute
+
 func (ix *Index) server(id string) *ServerState {
 	s, ok := ix.servers[id]
 	if !ok {
@@ -170,30 +192,51 @@ func (ix *Index) SetInstances(in []coord.Instance) {
 		s.P2P = i.P2PAdvertisedURL != ""
 		s.LastSeen = now
 	}
+	// Remove the servers that left: not in the registry and with no
+	// placement for serverRetention.
+	for id, s := range ix.servers {
+		if now.Sub(s.LastSeen) > serverRetention {
+			delete(ix.servers, id)
+		}
+	}
+}
+
+// pick returns the id of the server that match accepts. When more than one
+// server matches (a server that started again with a new id, before the old
+// id is removed), it returns the server that was seen last, and for equal
+// times the smallest id. The result does not depend on the map order.
+func (ix *Index) pick(match func(*ServerState) bool) string {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	var best *ServerState
+	for _, s := range ix.servers {
+		if !match(s) {
+			continue
+		}
+		if best == nil || s.LastSeen.After(best.LastSeen) || (s.LastSeen.Equal(best.LastSeen) && s.ID < best.ID) {
+			best = s
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.ID
 }
 
 // ServerForNode returns the id of the server on the node, or "".
 func (ix *Index) ServerForNode(node string) string {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	for id, s := range ix.servers {
-		if s.Node == node && node != "" {
-			return id
-		}
+	if node == "" {
+		return ""
 	}
-	return ""
+	return ix.pick(func(s *ServerState) bool { return s.Node == node })
 }
 
 // ServerForIP returns the id of the server with the IP, or "".
 func (ix *Index) ServerForIP(ip string) string {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	for id, s := range ix.servers {
-		if s.IP == ip && ip != "" {
-			return id
-		}
+	if ip == "" {
+		return ""
 	}
-	return ""
+	return ix.pick(func(s *ServerState) bool { return s.IP == ip })
 }
 
 // ApplySnapshot replaces the placements with a snapshot of the directory.
