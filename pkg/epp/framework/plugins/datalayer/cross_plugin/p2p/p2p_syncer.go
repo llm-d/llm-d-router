@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"net"
 	"net/netip"
@@ -180,6 +181,8 @@ type P2PSyncer struct {
 	seqLimits     sequencedLimits
 	// peers includes silent replicas with retained values, up to maxPeers.
 	peers map[string]*peerState
+	// receiving is guarded by recvMu.
+	receiving map[*receivingMessage]struct{}
 	// peerStreams tracks the highest stream sequence per replica while any stream
 	// for that replica is open or an older inbound stream has not yet identified
 	// itself, so expiry cannot revive a superseded stream.
@@ -232,9 +235,27 @@ type receivedValue struct {
 	seq        *sequencedState
 }
 
+// undecodedValue is a changed value whose received.value is not set yet.
+type undecodedValue struct {
+	raw      []byte
+	received *receivedValue
+}
+
 type peerState struct {
 	pod     string
 	heardAt time.Time
+	// decoding is non-nil while a message from this peer decodes without
+	// recvMu, and is closed when that message has been applied.
+	decoding chan struct{}
+}
+
+// receivingMessage is a message that waits for its peer's decode or decodes.
+type receivingMessage struct {
+	// peer is the record marked as decoding. Leaving can drop it from s.peers.
+	peer *peerState
+	// deleted holds the cache keys that Delete removed in that time. The
+	// message's values for them are dropped, even if they were set again.
+	deleted map[[2]string]struct{}
 }
 
 type replicaStreamState struct {
@@ -427,6 +448,7 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 		seqPeerBytes:    map[string]int64{},
 		seqLimits:       defaultSequencedLimits(),
 		peers:           map[string]*peerState{},
+		receiving:       map[*receivingMessage]struct{}{},
 		peerStreams:     map[string]*replicaStreamState{},
 		queueFullLog:    rate.Sometimes{Interval: errorLogPeriod},
 		decodeLog:       rate.Sometimes{Interval: errorLogPeriod},
@@ -822,6 +844,14 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 	delete(s.sent[key], endpointID)
 	deleteMapEntry(s.seqSent, key, endpointID)
 	s.cache.Delete(s.cacheKey(key, endpointID))
+	// This covers only messages already read. One read after the endpoint is set
+	// again can still bring the old value back.
+	for msg := range s.receiving {
+		if msg.deleted == nil {
+			msg.deleted = make(map[[2]string]struct{})
+		}
+		msg.deleted[s.cacheKey(key, endpointID)] = struct{}{}
+	}
 	s.recvMu.Unlock()
 	// Queue the delete under sendMu so a later publish cannot commit and
 	// enqueue a newer epoch before this delete reaches every peer queue.
@@ -913,22 +943,158 @@ func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq ui
 	if env.Replica == s.replicaID {
 		return true, false
 	}
-	s.recvMu.Lock()
-	defer s.recvMu.Unlock()
-	accepted, active, registered := s.acceptPeerStreamLocked(env.Replica, env.Pod, streamSeq, register, now)
-	if !accepted || !active {
+	return s.applyMessage(key, env.Replica, env.Pod, maps.All(env.Values), env.Deleted, streamSeq, register, now)
+}
+
+// applyMessage applies one message of full values from a peer. It decodes
+// changed values without recvMu, so other peers do not wait for the decode.
+// Later messages of the same peer do.
+func (s *P2PSyncer) applyMessage(
+	key fwkdl.StateKey,
+	replica, pod string,
+	values iter.Seq2[string, []byte],
+	deleted []string,
+	streamSeq uint64,
+	register bool,
+	now time.Time,
+) (active, registered bool) {
+	started := time.Now()
+	msg := &receivingMessage{}
+	ks, changed, active, registered := s.changedValues(msg, key, replica, pod, values, deleted, streamSeq, register, now)
+	if !active || ks == nil {
 		return active, registered
 	}
-	ks := s.specs[key]
-	if ks == nil || (len(env.Values) == 0 && len(env.Deleted) == 0) {
+	defer s.endDecode(msg, now, started)
+	decoded := make(map[string]undecodedValue, len(changed))
+	for endpointID, candidates := range changed {
+		for _, rv := range slices.Backward(candidates) {
+			value, err := crossreplica.DecodeValue(rv.raw, ks.prototype)
+			if err != nil {
+				s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(key)) })
+				continue
+			}
+			rv.received.value = value
+			decoded[endpointID] = rv
+			break
+		}
+	}
+	if len(decoded) == 0 {
 		return true, registered
 	}
-	byEndpoint := s.ensureReceivedLocked(key)
-	for endpointID, raw := range env.Values {
-		s.applyValueLocked(key, env.Replica, ks, byEndpoint, endpointID, raw, now)
+
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	if s.peers[replica] != msg.peer {
+		// The peer sent Leaving during the decode.
+		return true, registered
 	}
-	s.applyDeletesLocked(key, env.Replica, byEndpoint, env.Deleted, now)
+	if time.Since(started) > ks.ttl {
+		clear(decoded)
+	}
+	byEndpoint := s.ensureReceivedLocked(key)
+	for endpointID, rv := range decoded {
+		if _, ok := msg.deleted[s.cacheKey(key, endpointID)]; ok {
+			continue
+		}
+		byReplica := byEndpoint[endpointID]
+		if byReplica == nil {
+			byReplica = make(map[string]*receivedValue)
+			byEndpoint[endpointID] = byReplica
+		}
+		s.releaseSequencedBytesLocked(replica, byReplica[replica])
+		byReplica[replica] = rv.received
+		s.refreshAggregateLocked(key, endpointID)
+	}
 	return true, registered
+}
+
+// changedValues records that the peer was heard, renews its unchanged values,
+// applies the deletes and returns the values to decode. An endpoint repeated in
+// the message has several candidates, and the last one that decodes applies. ks
+// is nil when there is nothing to decode; an accepted message is then already
+// applied. Otherwise the peer is marked as decoding until endDecode.
+func (s *P2PSyncer) changedValues(
+	msg *receivingMessage,
+	key fwkdl.StateKey,
+	replica, pod string,
+	values iter.Seq2[string, []byte],
+	deleted []string,
+	streamSeq uint64,
+	register bool,
+	now time.Time,
+) (ks *keySpec, changed map[string][]undecodedValue, active, registered bool) {
+	s.lockIdlePeer(replica, msg)
+	defer s.recvMu.Unlock()
+	defer func() {
+		if ks == nil {
+			delete(s.receiving, msg)
+		}
+	}()
+	accepted, active, registered := s.acceptPeerStreamLocked(replica, pod, streamSeq, register, now)
+	if !accepted || !active || s.specs[key] == nil {
+		return nil, nil, active, registered
+	}
+	changed = make(map[string][]undecodedValue)
+	for endpointID, raw := range values {
+		// The sender side creates even an empty snapshot. Only Delete removes it.
+		if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
+			continue
+		}
+		rawHash := xxhash.Sum64(raw)
+		if existing := s.received[key][endpointID][replica]; existing != nil && existing.seq == nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
+			if now.After(existing.receivedAt) {
+				existing.receivedAt = now
+			}
+			delete(changed, endpointID)
+			continue
+		}
+		changed[endpointID] = append(changed[endpointID], undecodedValue{
+			raw:      raw,
+			received: &receivedValue{rawHash: rawHash, rawLen: len(raw), receivedAt: now},
+		})
+	}
+	// Delete before the decode, so a value that expires during it still leaves
+	// its deleted epoch behind.
+	s.applyDeletesLocked(key, replica, s.received[key], deleted, now)
+	for _, endpointID := range deleted {
+		delete(changed, endpointID)
+	}
+	if len(changed) == 0 {
+		return nil, nil, true, registered
+	}
+	msg.peer = s.peers[replica]
+	msg.peer.decoding = make(chan struct{})
+	return s.specs[key], changed, true, registered
+}
+
+// lockIdlePeer locks recvMu once no message from replica is decoding, so the
+// messages of one replica apply in order. Delete marks msg from its first lock,
+// unless msg is nil.
+func (s *P2PSyncer) lockIdlePeer(replica string, msg *receivingMessage) {
+	s.recvMu.Lock()
+	if msg != nil {
+		s.receiving[msg] = struct{}{}
+	}
+	for peer := s.peers[replica]; peer != nil && peer.decoding != nil; peer = s.peers[replica] {
+		done := peer.decoding
+		s.recvMu.Unlock()
+		<-done
+		s.recvMu.Lock()
+	}
+}
+
+// endDecode lets the next message from replica proceed. It is deferred, so
+// every return path releases the replica.
+func (s *P2PSyncer) endDecode(msg *receivingMessage, now, started time.Time) {
+	s.recvMu.Lock()
+	close(msg.peer.decoding)
+	msg.peer.decoding = nil
+	delete(s.receiving, msg)
+	s.recvMu.Unlock()
+	if elapsed := time.Since(started); elapsed > s.stateTTL {
+		// expire skipped this peer during the decode.
+		s.expire(now.Add(elapsed))
+	}
 }
 
 // acceptPeerStreamLocked checks stream ordering and maxPeers capacity under
@@ -975,7 +1141,9 @@ func (s *P2PSyncer) acceptPeerStreamLocked(replica, pod string, streamSeq uint64
 		}
 	}
 	peer.pod = pod
-	peer.heardAt = now
+	if now.After(peer.heardAt) {
+		peer.heardAt = now
+	}
 	return true, true, registered
 }
 
@@ -1053,40 +1221,6 @@ func (s *P2PSyncer) ensureReceivedLocked(key fwkdl.StateKey) map[string]map[stri
 		s.received[key] = byEndpoint
 	}
 	return byEndpoint
-}
-
-func (s *P2PSyncer) applyValueLocked(
-	key fwkdl.StateKey,
-	replica string,
-	ks *keySpec,
-	byEndpoint map[string]map[string]*receivedValue,
-	endpointID string,
-	raw []byte,
-	now time.Time,
-) {
-	// recordSent creates even an empty snapshot. Delete removes it under
-	// recvMu, so this check stays valid until we finish the update.
-	if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
-		return
-	}
-	byReplica := byEndpoint[endpointID]
-	rawHash := xxhash.Sum64(raw)
-	if existing := byReplica[replica]; existing != nil && existing.seq == nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
-		existing.receivedAt = now
-		return
-	}
-	value, err := crossreplica.DecodeValue(raw, ks.prototype)
-	if err != nil {
-		s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(key)) })
-		return
-	}
-	if byReplica == nil {
-		byReplica = make(map[string]*receivedValue)
-		byEndpoint[endpointID] = byReplica
-	}
-	s.releaseSequencedBytesLocked(replica, byReplica[replica])
-	byReplica[replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
-	s.refreshAggregateLocked(key, endpointID)
 }
 
 func (s *P2PSyncer) applyDeletesLocked(key fwkdl.StateKey, replica string, byEndpoint map[string]map[string]*receivedValue, deleted []string, now time.Time) {
@@ -1199,7 +1333,7 @@ func (s *P2PSyncer) expire(now time.Time) {
 		}
 	}
 	for replica, peer := range s.peers {
-		if _, keep := retained[replica]; !keep && now.Sub(peer.heardAt) > s.stateTTL {
+		if _, keep := retained[replica]; !keep && peer.decoding == nil && now.Sub(peer.heardAt) > s.stateTTL {
 			delete(s.peers, replica)
 			s.lostPeerLog.Do(func() {
 				ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: no message from peer for stateTTL", "pod", peer.pod, "replica", replica,

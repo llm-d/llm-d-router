@@ -211,22 +211,15 @@ func (s *P2PSyncer) applySnapshotV2(
 	streamSeq uint64,
 	now time.Time,
 ) bool {
-	s.recvMu.Lock()
-	defer s.recvMu.Unlock()
-	accepted, active, _ := s.acceptPeerStreamLocked(replica, pod, streamSeq, false, now)
-	if !accepted || !active {
-		return active
+	payloads := func(yield func(string, []byte) bool) {
+		for _, ev := range values {
+			if !yield(ev.GetEndpointId(), ev.GetPayload()) {
+				return
+			}
+		}
 	}
-	ks := s.specs[key]
-	if ks == nil || (len(values) == 0 && len(deleted) == 0) {
-		return true
-	}
-	byEndpoint := s.ensureReceivedLocked(key)
-	for _, ev := range values {
-		s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now)
-	}
-	s.applyDeletesLocked(key, replica, byEndpoint, deleted, now)
-	return true
+	active, _ := s.applyMessage(key, replica, pod, payloads, deleted, streamSeq, false, now)
+	return active
 }
 
 func recvFirstV2(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResponse], timeout time.Duration) (*v2pb.SyncRequest, error) {
@@ -254,7 +247,7 @@ func recvFirstV2(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResp
 // activateStreamPeer registers a v2 peer stream as the active stream for
 // replicaID, rejecting peers past maxPeers and superseded streams.
 func (s *P2PSyncer) activateStreamPeer(replicaID, pod string, streamSeq uint64, now time.Time) error {
-	s.recvMu.Lock()
+	s.lockIdlePeer(replicaID, nil)
 	defer s.recvMu.Unlock()
 	accepted, active, _ := s.acceptPeerStreamLocked(replicaID, pod, streamSeq, true, now)
 	if !active {
