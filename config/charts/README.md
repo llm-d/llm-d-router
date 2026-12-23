@@ -282,9 +282,9 @@ Core settings for the Endpoint Picker Proxy (EPP) container and pod, including s
 > `HealthCheckPolicy` that carry `backendPreference` render only for that provider. Anything else
 > fails the render.
 >
-> Any mode can be combined with `router.epp.crossReplica.enabled: true` (`p2p` or `redis`) to keep
-> standby prefix-cache state warm before failover. The chart grants the EPP ServiceAccount the
-> namespace-scoped lease permissions that `leader-elected` requires. See
+> Any mode except `none` can be combined with `router.epp.crossReplica.enabled: true` (`p2p` or
+> `redis`) to keep standby prefix-cache state warm before failover. The chart grants the EPP
+> ServiceAccount the namespace-scoped lease permissions that `leader-elected` requires. See
 > [High Availability (HA)](../../docs/operations.md#4-high-availability-ha) for mode selection,
 > failover timing, state coverage, and how an upgrade rolls a StatefulSet mode.
 
@@ -300,8 +300,8 @@ rejection names the mode that reproduces the earlier behavior.
 | `flags.ha-enable-leader-election: true` | Leader election, one replica Ready | `haMode: leader-elected`, remove the flag |
 | `crossReplica.enabled: true`, flag not `true` | Every replica serving | `haMode: all-active` |
 | `autoscaling.enabled: true` | Every replica serving | `haMode: all-active` |
-| `proxy.priorityRouting.enabled: true` | StatefulSet, primaries and standbys | `haMode: priority-routing`, remove `enabled` |
-| `provider.gke.preferredBackends.enabled: true` | StatefulSet, PREFERRED and DEFAULT tiers | `haMode: gke-preferred-backends`, remove `enabled` |
+| `proxy.priorityRouting.enabled: true`, standalone chart | StatefulSet, primaries and standbys | `haMode: priority-routing`, remove `enabled` |
+| `provider.gke.preferredBackends.enabled: true`, gateway chart with `provider.name: gke` | StatefulSet, PREFERRED and DEFAULT tiers | `haMode: gke-preferred-backends`, remove `enabled` |
 
 A release that set several of these resolved to one posture, so the rejections are ordered the way
 the chart resolved them: `autoscaling.enabled: true` first, then
@@ -309,9 +309,16 @@ the chart resolved them: `autoscaling.enabled: true` first, then
 The rejection names the mode for the combination as a whole, not for the setting it happens to
 mention.
 
-`provider.gke.preferredBackends.enabled` has no mode to migrate to in the standalone chart, which
-renders no `GCPBackendPolicy`: remove the key. That chart's hot standby is `haMode: priority-routing`
-with `router.proxy.mode: service`, built on Envoy priority tiers rather than on backend preference.
+Each of those two keys has no mode to migrate to outside its own chart, so there the rejection says
+to remove it:
+
+*   `provider.gke.preferredBackends` in the standalone chart, which renders no `GCPBackendPolicy`.
+    That chart's hot standby is `haMode: priority-routing` with `router.proxy.mode: service`, built
+    on Envoy priority tiers rather than on backend preference.
+*   `router.proxy.priorityRouting` in the gateway chart, which renders no per-standby Services. The
+    gateway chart ran every EPP replica as serving, so `haMode: all-active` with
+    `router.epp.replicas` set to the total is the closest match; for a hot standby use
+    `haMode: gke-preferred-backends` with `provider.name: gke`, or `haMode: leader-elected`.
 
 Naming a mode changes the EPP pod template where the chart previously emitted no flag. `all-active`
 renders `--ha-enable-leader-election=false`, which leader election being off already meant, so a release

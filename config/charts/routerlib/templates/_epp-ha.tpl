@@ -131,10 +131,18 @@ a replica count or a crossReplica that it also sets.
 {{- $explicit := include "llm-d-router.epp.explicitLeaderElection" . -}}
 {{- $flagHint := "Remove router.epp.flags.ha-enable-leader-election: router.epp.haMode sets it." -}}
 {{- if ne $mode "priority-routing" -}}
+  {{- /* Only the standalone chart renders the Envoy proxy that selects the primary. */ -}}
+  {{- $gatewayAlternatives := "router.epp.haMode=priority-routing is supported only in the llm-d-router-standalone chart. Earlier releases ran every EPP replica of this chart as serving, so router.epp.haMode=all-active with router.epp.replicas set to the total is the closest match. For a hot standby, use router.epp.haMode=gke-preferred-backends with provider.name=gke, or router.epp.haMode=leader-elected." -}}
   {{- if eq (include "llm-d-router.priorityRouting.legacyEnabled" .) "true" -}}
+    {{- if not $standalone -}}
+      {{- fail (printf "router.proxy.priorityRouting.enabled=true is not supported in the llm-d-router-gateway chart, which renders no per-standby Services: remove the key. %s" $gatewayAlternatives) -}}
+    {{- end -}}
     {{- fail "router.proxy.priorityRouting.enabled=true requires router.epp.haMode=priority-routing. Set the mode and remove router.proxy.priorityRouting.enabled. An explicit false stays accepted, because helm upgrade --reuse-values carries it forward." -}}
   {{- end -}}
   {{- if eq (include "llm-d-router.priorityRouting.multiReplicaSizing" .) "true" -}}
+    {{- if not $standalone -}}
+      {{- fail (printf "router.proxy.priorityRouting.primaryReplicas or standbyReplicas above 1 is not supported in the llm-d-router-gateway chart, which renders no per-standby Services: remove the keys or leave both at 1. %s" $gatewayAlternatives) -}}
+    {{- end -}}
     {{- fail "router.proxy.priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet of router.epp.haMode=priority-routing, which no other mode renders. Set the mode, or leave both at 1." -}}
   {{- end -}}
 {{- end -}}

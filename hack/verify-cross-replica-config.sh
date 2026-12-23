@@ -254,13 +254,21 @@ EOF
   assert_rejected "${gke_sizing_message}" "${gke_sizing[@]}"
   render --set provider.name=gke --set provider.gke.preferredBackends.enabled=false
   pr_legacy=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true)
-  assert_rejected 'router.proxy.priorityRouting.enabled=true requires router.epp.haMode=priority-routing' "${pr_legacy[@]}"
-  assert_rejected 'router.proxy.priorityRouting.enabled=true requires router.epp.haMode=priority-routing' \
-    "${pr_legacy[@]}" --set router.epp.replicas=2
-  assert_rejected 'router.proxy.priorityRouting.enabled=true requires router.epp.haMode=priority-routing' \
+  pr_sizing=(--set router.proxy.mode=service --set router.proxy.priorityRouting.primaryReplicas=3
+             --set router.proxy.priorityRouting.standbyReplicas=2)
+  if [[ ${chart} == llm-d-router-standalone ]]; then
+    pr_legacy_message='router.proxy.priorityRouting.enabled=true requires router.epp.haMode=priority-routing'
+    pr_sizing_message='priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet'
+  else
+    # Only the standalone chart renders the Envoy proxy that selects the primary.
+    pr_legacy_message='router.proxy.priorityRouting.enabled=true is not supported in the llm-d-router-gateway chart'
+    pr_sizing_message='priorityRouting.primaryReplicas or standbyReplicas above 1 is not supported in the llm-d-router-gateway chart'
+  fi
+  assert_rejected "${pr_legacy_message}" "${pr_legacy[@]}"
+  assert_rejected "${pr_legacy_message}" "${pr_legacy[@]}" --set router.epp.replicas=2
+  assert_rejected "${pr_legacy_message}" \
     "${pr_legacy[@]}" --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p
-  assert_rejected 'priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet' \
-    --set router.proxy.mode=service --set router.proxy.priorityRouting.primaryReplicas=3 --set router.proxy.priorityRouting.standbyReplicas=2
+  assert_rejected "${pr_sizing_message}" "${pr_sizing[@]}"
   render --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=false
   # A mode renders only where it can deliver the topology it names.
   if [[ ${chart} == llm-d-router-gateway ]]; then
