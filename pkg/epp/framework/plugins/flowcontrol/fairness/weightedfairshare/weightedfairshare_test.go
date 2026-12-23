@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -129,6 +130,7 @@ func TestConfig_RejectsInvalid(t *testing.T) {
 		"zero flow weight":     `{"flowWeights":{"team-a":0}}`,
 		"negative flow weight": `{"flowWeights":{"team-a":-3}}`,
 		"zero default weight":  `{"defaultFlowWeight":0}`,
+		"estimate without TTL": `{"chargeEstimateAtDispatch":true,"estimateTtlSeconds":0}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := WeightedFairShareFairnessPolicyFactory("x", json.NewDecoder(bytes.NewReader([]byte(params))), nil)
@@ -588,4 +590,153 @@ func TestTwoInstances_ShareARegistry(t *testing.T) {
 	require.NoError(t, err)
 	_, err = WeightedFairShareFairnessPolicyFactory("band-b", nil, handle)
 	require.NoError(t, err)
+}
+
+const estimateParams = `{"chargeEstimateAtDispatch":true,"estimateTtlSeconds":60}`
+
+// requestQueue is a one-request queue whose head carries a request ID and a tokenized prompt.
+func requestQueue(id, requestID string, promptTokens int, enqueued time.Time) flowcontrol.FlowQueueAccessor {
+	key := flowcontrol.FlowKey{ID: id}
+	return &fwkfcmocks.MockFlowQueueAccessor{
+		LenV:     1,
+		FlowKeyV: key,
+		PeekV: &fwkfcmocks.MockQueueItemAccessor{
+			EnqueueTimeV: enqueued,
+			OriginalRequestV: &fwkfcmocks.MockFlowControlRequest{
+				FlowKeyV: key,
+				InferenceRequestV: &fwksched.InferenceRequest{
+					FairnessID: id, RequestID: requestID, Body: tokenizedBody(promptTokens),
+				},
+			},
+		},
+	}
+}
+
+// completeRequest reports the end of stream of request requestID in flow "alpha".
+func completeRequest(p *weightedFairShare, requestID string, promptTokens, completionTokens int) {
+	req := &fwksched.InferenceRequest{FairnessID: "alpha", RequestID: requestID}
+	resp := &fwkrh.Response{EndOfStream: true}
+	resp.Usage.PromptTokens = promptTokens
+	resp.Usage.CompletionTokens = completionTokens
+	p.ResponseBody(context.Background(), req, resp, nil)
+}
+
+// Pick charges the prompt plus the prior output estimate; completion leaves the actual cost.
+func TestEstimate_ChargedAtPickAndSettledAtCompletion(t *testing.T) {
+	p := newPolicy(t, estimateParams)
+
+	_, err := p.Pick(context.Background(), band(requestQueue("alpha", "r1", 100, time.Now())))
+	require.NoError(t, err)
+	assert.Equal(t, 100.0+2*priorOutputTokens, virtualService(p, "alpha"))
+
+	completeRequest(p, "r1", 100, 50)
+	assert.Equal(t, 200.0, virtualService(p, "alpha"))
+}
+
+// The output estimate follows the flow's completed requests.
+func TestEstimate_UsesMeanCompletedOutput(t *testing.T) {
+	p := newPolicy(t, estimateParams)
+	_, _ = p.Pick(context.Background(), band(requestQueue("alpha", "r1", 0, time.Now())))
+	completeRequest(p, "r1", 0, 10)
+	_, _ = p.Pick(context.Background(), band(requestQueue("alpha", "r2", 0, time.Now())))
+	completeRequest(p, "r2", 0, 30)
+	before := virtualService(p, "alpha")
+
+	_, _ = p.Pick(context.Background(), band(requestQueue("alpha", "r3", 0, time.Now())))
+
+	assert.Equal(t, 2*20.0, virtualService(p, "alpha")-before)
+}
+
+// With requests in flight and none completed, the flow just served loses the next Pick.
+func TestEstimate_InFlightDispatchCountsAgainstTheFlow(t *testing.T) {
+	now := time.Now()
+	for name, tc := range map[string]struct {
+		params string
+		want   string
+	}{
+		"estimate_on":  {params: estimateParams, want: "light"},
+		"estimate_off": {params: `{}`, want: "heavy"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPolicy(t, tc.params)
+			heavy := requestQueue("heavy", "h1", 100, now.Add(-time.Second))
+			b := band(heavy, requestQueue("light", "l1", 100, now))
+			first, err := p.Pick(context.Background(), b)
+			require.NoError(t, err)
+			require.Equal(t, "heavy", first.FlowKey().ID)
+			heavy.(*fwkfcmocks.MockFlowQueueAccessor).PeekV.(*fwkfcmocks.MockQueueItemAccessor).
+				OriginalRequestV.(*fwkfcmocks.MockFlowControlRequest).InferenceRequestV.RequestID = "h2"
+
+			second, err := p.Pick(context.Background(), b)
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, second.FlowKey().ID)
+		})
+	}
+}
+
+// A request picked again before dispatch is charged once.
+func TestEstimate_RepeatedPickChargesOnce(t *testing.T) {
+	p := newPolicy(t, estimateParams)
+	b := band(requestQueue("alpha", "r1", 100, time.Now()))
+
+	_, _ = p.Pick(context.Background(), b)
+	_, _ = p.Pick(context.Background(), b)
+
+	assert.Equal(t, 100.0+2*priorOutputTokens, virtualService(p, "alpha"))
+}
+
+// An estimate whose request never reaches end of stream is refunded after the TTL.
+func TestEstimate_RefundedAfterTTL(t *testing.T) {
+	p := newPolicy(t, estimateParams)
+	now := time.Now()
+	_, _ = p.Pick(context.Background(), band(requestQueue("alpha", "r1", 100, now)))
+
+	p.maybeExpireEstimates(now.Add(30 * time.Second))
+	assert.Equal(t, 100.0+2*priorOutputTokens, virtualService(p, "alpha"), "within the TTL")
+
+	p.maybeExpireEstimates(now.Add(61 * time.Second))
+	assert.Zero(t, virtualService(p, "alpha"))
+	completeRequest(p, "r1", 100, 0)
+	assert.Equal(t, 100.0, virtualService(p, "alpha"), "a late completion is charged once")
+}
+
+// BenchmarkPickAndComplete measures one dispatch and its completion, with and without the
+// estimate charged at Pick.
+func BenchmarkPickAndComplete(b *testing.B) {
+	for _, estimate := range []bool{false, true} {
+		for _, numQueues := range []int{1, 8, 64} {
+			b.Run(fmt.Sprintf("estimate=%t/queues=%d", estimate, numQueues), func(b *testing.B) {
+				params := fmt.Sprintf(`{"chargeEstimateAtDispatch":%t}`, estimate)
+				plugin, err := WeightedFairShareFairnessPolicyFactory("bench",
+					json.NewDecoder(bytes.NewReader([]byte(params))), nil)
+				require.NoError(b, err)
+				p := plugin.(*weightedFairShare)
+				now := time.Now()
+				heads := make([]*fwksched.InferenceRequest, numQueues)
+				queues := make([]flowcontrol.FlowQueueAccessor, numQueues)
+				for i := range numQueues {
+					id := fmt.Sprintf("flow-%d", i)
+					queues[i] = requestQueue(id, id+"-0", 100, now)
+					heads[i] = queues[i].Peek().OriginalRequest().InferenceRequest()
+				}
+				bnd := band(queues...)
+				ctx := context.Background()
+				resp := &fwkrh.Response{EndOfStream: true}
+				resp.Usage.PromptTokens, resp.Usage.CompletionTokens = 100, 50
+				n := 0
+				b.ReportAllocs()
+				for b.Loop() {
+					q, err := p.Pick(ctx, bnd)
+					if err != nil || q == nil {
+						b.Fatal(err)
+					}
+					req := q.Peek().OriginalRequest().InferenceRequest()
+					p.ResponseBody(ctx, req, resp, nil)
+					n++
+					req.RequestID = fmt.Sprintf("%s-%d", req.FairnessID, n)
+				}
+			})
+		}
+	}
 }
