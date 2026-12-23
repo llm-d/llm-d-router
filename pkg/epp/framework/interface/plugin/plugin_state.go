@@ -262,6 +262,17 @@ func (s *PluginState) cleanStaleRequests() {
 	})
 }
 
+// HasPluginState reports whether a request retains an entry of type T without extending its lifetime.
+func HasPluginState[T StateData](s *PluginState, id string) (found bool) {
+	if m, ok := s.storage.Load(id); ok {
+		m.(*sync.Map).Range(func(_, v any) bool {
+			_, found = v.(T)
+			return !found
+		})
+	}
+	return found
+}
+
 // ReadPluginStateKey retrieves data with the given key from PluginState and asserts it to type T.
 // Returns an error if the key is not found or the type assertion fails.
 func ReadPluginStateKey[T StateData](state *PluginState, requestID string, key StateKey) (T, error) {

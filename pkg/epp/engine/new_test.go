@@ -28,6 +28,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -42,8 +43,13 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attr "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
@@ -128,6 +134,71 @@ func TestNew_FileDiscoveryAndObjectives(t *testing.T) {
 	require.Equal(t, int32(-1), *engDisabled.Datastore().ObjectiveGet("batch").Spec.Priority)
 	assert.Nil(t, engDisabled.priorityBandControlPlane)
 	engDisabled.startCrossReplica()
+}
+
+func TestRunAheadEngine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("endpoints: []\n"), 0600))
+	cfg := DefaultConfig()
+	cfg.AllowExperimentalPlugins = true
+	cfg.ConfigText = strings.Replace(fileDiscoveryConfigYAML(path), "plugins:", `flowControl:
+  runAheadLimit: 2
+  saturationDetector: {pluginRef: concurrency-detector}
+plugins:
+  - type: concurrency-detector
+    parameters: {maxConcurrency: 8}`, 1)
+	ctx := t.Context()
+	require.NoError(t, ValidateConfig(ctx, cfg))
+	for _, tc := range []struct {
+		name     string
+		opts     []Option
+		capacity float64
+	}{
+		{"standalone", nil, 8}, {"scoped", []Option{WithRequestScopes()}, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := New(t.Context(), cfg, tc.opts...)
+			require.NoError(t, err)
+			defer CloseCrossReplicaSyncers(e.PluginHandle())
+			p := e.PluginHandle().Plugin("concurrency-detector")
+			require.True(t, p.(fwkfc.DispatchReservationTracker).ReserveDispatch("d"))
+			require.Equal(t, 1/tc.capacity, p.(fwkfc.SaturationDetector).Saturation(fwkfc.WithSaturationStage(t.Context(), fwkfc.SaturationStageDecode), []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}))
+			require.Equal(t, len(tc.opts) > 0, e.stageHolds != nil)
+		})
+	}
+	cfg.ConfigText = strings.Replace(cfg.ConfigText, "runAheadLimit: 2", "runAheadLimit: -1", 1)
+	require.ErrorContains(t, ValidateConfig(ctx, cfg), "runAheadLimit")
+	_, err := New(ctx, cfg)
+	require.ErrorContains(t, err, "runAheadLimit")
+}
+
+func TestRunAheadEngine_DecodeReader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("endpoints: []\n"), 0600))
+	cfg := DefaultConfig()
+	cfg.AllowExperimentalPlugins = true
+	cfg.ConfigText = strings.Replace(fileDiscoveryConfigYAML(path), "plugins:", `flowControl:
+  runAheadLimit: 0
+  saturationDetector: {pluginRef: max-saturation-detector}
+plugins:
+  - type: inflight-load-producer
+  - type: inflight-load-producer
+    name: decode-load
+  - type: concurrency-detector
+    name: prefiller
+    parameters: {maxConcurrency: 2}
+  - type: concurrency-detector
+    name: decoder
+    parameters: {maxConcurrency: 8, inFlightLoadProducerName: decode-load}
+  - type: max-saturation-detector
+    parameters:
+      detectors: [prefiller, decoder]
+      stages: {prefiller: [prefill], decoder: [decode]}`, 1)
+	require.NoError(t, ValidateConfig(t.Context(), cfg))
+	e, err := New(t.Context(), cfg, WithRequestScopes())
+	require.NoError(t, err)
+	defer CloseCrossReplicaSyncers(e.PluginHandle())
+	require.Same(t, e.PluginHandle().Plugin("decode-load"), resolveInFlightLoadProducer(e.PluginHandle(), e.PluginHandle().Plugin("decoder").(fwkfc.SaturationDetector)))
 }
 
 func TestNew_WithSpanKind(t *testing.T) {
@@ -580,4 +651,304 @@ func TestNewEndpointPoolFromOptions(t *testing.T) {
 	require.ErrorContains(t, err, "invalid port number 0")
 	_, err = NewEndpointPoolFromOptions("ns", "pool", sel, []int{65536})
 	require.ErrorContains(t, err, "invalid port number 65536")
+}
+
+func runAheadConfig(t *testing.T, detector, params, limit string) Config {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("endpoints: []\n"), 0600))
+	cfg := DefaultConfig()
+	cfg.AllowExperimentalPlugins = true
+	cfg.ConfigText = strings.Replace(fileDiscoveryConfigYAML(path), "plugins:", fmt.Sprintf(`flowControl:
+  saturationDetector: {pluginRef: %s}
+  %s
+plugins:
+%s`, detector, limit, params), 1)
+	return cfg
+}
+
+func compositeConfig(t *testing.T, children, producer string) Config {
+	t.Helper()
+	return runAheadConfig(t, "outer", fmt.Sprintf(`  - {type: inflight-load-producer, name: authoritative}
+  - {type: inflight-load-producer, name: secondary}
+  - type: concurrency-detector
+    name: wide
+    parameters: {maxConcurrency: 2, inFlightLoadProducerName: authoritative}
+  - type: concurrency-detector
+    name: tight
+    parameters: {maxConcurrency: 1, inFlightLoadProducerName: %s}
+  - type: concurrency-detector
+    name: tokens
+    parameters: {concurrencyMode: tokens, maxTokenConcurrency: 100, inFlightLoadProducerName: secondary}
+  - type: utilization-detector
+    name: util
+    parameters: {inFlightLoadProducerName: secondary}
+  - type: max-saturation-detector
+    name: inner
+    parameters: {detectors: [tight, util]}
+  - type: max-saturation-detector
+    name: outer
+    parameters: {%s}`, producer, children), "runAheadLimit: 0")
+}
+
+func requireRejectedRunAhead(t *testing.T, cfg Config, details ...string) {
+	t.Helper()
+	errs := make([]error, 1, 3)
+	errs[0] = ValidateConfig(t.Context(), cfg)
+	for _, opts := range [][]Option{nil, {WithRequestScopes()}} {
+		e, err := New(t.Context(), cfg, opts...)
+		if e != nil {
+			CloseCrossReplicaSyncers(e.PluginHandle())
+		}
+		errs = append(errs, err)
+	}
+	for _, err := range errs {
+		assert.ErrorContains(t, err, "runAheadLimit")
+		for _, detail := range details {
+			assert.ErrorContains(t, err, detail)
+		}
+	}
+}
+
+func TestRunAheadEngine_RejectDivergent(t *testing.T) {
+	for _, tc := range []struct{ name, children string }{
+		{"divergent_decode_producers_wide_first", "[wide, tight]"},
+		{"divergent_decode_producers_tight_first", "[tight, wide]"},
+		{"nested_composite_divergent_decode_producers", "[inner, wide]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireRejectedRunAhead(t, compositeConfig(t, "detectors: "+tc.children, "secondary"), "wide", "tight", "authoritative", "secondary")
+		})
+	}
+}
+
+func TestRunAheadEngine_Composites(t *testing.T) {
+	for _, tc := range []struct{ name, children, tight string }{
+		{"composite_prefill_only_different_producer", "detectors: [tight, wide], stages: {tight: [prefill], wide: [decode]}", "secondary"},
+		{"nested_prefill_subtree_different_producer", "detectors: [inner, wide], stages: {inner: [prefill], wide: [decode]}", "secondary"},
+		{"composite_shared_decode_producer_both_orders", "detectors: [wide, tight]", "authoritative"},
+		{"composite_shared_decode_producer_tight_first", "detectors: [tight, wide]", "authoritative"},
+		{"composite_with_unscoped_utilization_and_tokens_siblings", "detectors: [util, tokens, wide]", "secondary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := compositeConfig(t, tc.children, tc.tight)
+			require.NoError(t, ValidateConfig(t.Context(), cfg))
+			e, err := New(t.Context(), cfg, WithRequestScopes())
+			require.NoError(t, err)
+			defer CloseCrossReplicaSyncers(e.PluginHandle())
+			require.True(t, e.stageHolds != nil)
+			require.True(t, e.stageHolds.AcquireHold("p", fwkfc.SaturationStageDecode))
+			ctx := fwkfc.WithSaturationStage(t.Context(), fwkfc.SaturationStageDecode)
+			require.Equal(t, 0.5, e.PluginHandle().Plugin("wide").(fwkfc.SaturationDetector).Saturation(ctx, []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}))
+			require.True(t, e.stageHolds.ReleaseHold("p", fwkfc.SaturationStageDecode))
+		})
+	}
+	t.Run("no_decode_child", func(t *testing.T) {
+		requireRejectedRunAhead(t, compositeConfig(t, "detectors: [wide], stages: {wide: [prefill]}", "secondary"), "decode")
+	})
+	t.Run("only_tokens_and_utilization", func(t *testing.T) {
+		requireRejectedRunAhead(t, compositeConfig(t, "detectors: [tokens, util]", "secondary"), "tokens")
+	})
+}
+
+type endpointOnlyProducer struct {
+	fwkplugin.ProducerPlugin
+	fwkdl.LocalInFlightLoadReader
+}
+
+type holdCountingDetector interface {
+	fwksched.Filter
+	fwkfc.StageHoldTracker
+	fwkfc.SaturationDetector
+	fwkplugin.ConsumerPlugin
+}
+
+type countedLeaf struct {
+	holdCountingDetector
+	limits []int64
+}
+
+func (l *countedLeaf) SetRunAheadLimit(stage string, limit int64) error {
+	l.limits = append(l.limits, limit)
+	return l.holdCountingDetector.SetRunAheadLimit(stage, limit)
+}
+
+type innerOnly interface {
+	fwkfc.SaturationDetector
+	ChildDetectors() []fwkfc.SaturationDetector
+}
+type sliceLeaf struct {
+	holdCountingDetector
+	labels []string
+}
+
+type sliceProducer struct {
+	*inflightload.InFlightLoadProducer
+	flags []string
+}
+
+type nilChildDetector struct {
+	innerOnly
+	fwkfc.StageHoldTracker
+}
+
+func (d nilChildDetector) ChildDetectors() []fwkfc.SaturationDetector {
+	return append([]fwkfc.SaturationDetector{nil}, d.innerOnly.ChildDetectors()...)
+}
+
+func requireValidRunAhead(t *testing.T, cfg Config) {
+	t.Helper()
+	require.NoError(t, ValidateConfig(t.Context(), cfg))
+	for _, opts := range [][]Option{nil, {WithRequestScopes()}} {
+		e, err := New(t.Context(), cfg, opts...)
+		require.NoError(t, err)
+		CloseCrossReplicaSyncers(e.PluginHandle())
+	}
+}
+
+func TestRunAheadEngine_StandaloneWarning(t *testing.T) {
+	var logs strings.Builder
+	logger := funcr.New(func(_, args string) { fmt.Fprintln(&logs, args) }, funcr.Options{})
+	_, err := New(t.Context(), compositeConfig(t, "detectors: [wide, tight]", "secondary"), WithLogger(logger))
+	require.ErrorContains(t, err, "shared decode load producer")
+	require.NotContains(t, logs.String(), "and is inactive")
+	logs.Reset()
+	e, err := New(t.Context(), compositeConfig(t, "detectors: [wide, tight]", "authoritative"), WithLogger(logger))
+	require.NoError(t, err)
+	defer CloseCrossReplicaSyncers(e.PluginHandle())
+	require.Contains(t, logs.String(), "and is inactive")
+}
+
+func TestRunAheadEngine_Validation(t *testing.T) {
+	RegisterInTreePlugins()
+	t.Run("non_tracker_bridge", func(t *testing.T) {
+		key := composite.MaxSaturationDetectorType
+		orig := fwkplugin.Registry[key]
+		t.Cleanup(func() { fwkplugin.Registry[key] = orig })
+		fwkplugin.Registry[key] = func(n string, d *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			p, err := orig(n, d, h)
+			if n == "inner" && err == nil {
+				return struct{ innerOnly }{p.(innerOnly)}, nil
+			}
+			return p, err
+		}
+		requireRejectedRunAhead(t, compositeConfig(t, "detectors: [inner]", "secondary"), "decode")
+	})
+	t.Run("slice_value_detector", func(t *testing.T) {
+		key := concurrency.ConcurrencyDetectorType
+		orig := fwkplugin.Registry[key]
+		t.Cleanup(func() { fwkplugin.Registry[key] = orig })
+		fwkplugin.Registry[key] = func(n string, d *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			p, err := orig(n, d, h)
+			if n == "wide" && err == nil {
+				return sliceLeaf{p.(holdCountingDetector), []string{"wide"}}, nil
+			}
+			return p, err
+		}
+		requireValidRunAhead(t, compositeConfig(t, "detectors: [wide]", "secondary"))
+	})
+	t.Run("nil_child", func(t *testing.T) {
+		key := composite.MaxSaturationDetectorType
+		orig := fwkplugin.Registry[key]
+		t.Cleanup(func() { fwkplugin.Registry[key] = orig })
+		fwkplugin.Registry[key] = func(n string, d *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			p, err := orig(n, d, h)
+			if n == "outer" && err == nil {
+				return nilChildDetector{p.(innerOnly), p.(fwkfc.StageHoldTracker)}, nil
+			}
+			return p, err
+		}
+		requireValidRunAhead(t, compositeConfig(t, "detectors: [wide]", "secondary"))
+	})
+	t.Run("slice_value_producer", func(t *testing.T) {
+		key := inflightload.InFlightLoadProducerType
+		orig := fwkplugin.Registry[key]
+		t.Cleanup(func() { fwkplugin.Registry[key] = orig })
+		fwkplugin.Registry[key] = func(n string, d *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			p, err := orig(n, d, h)
+			if n == "authoritative" && err == nil {
+				return sliceProducer{p.(*inflightload.InFlightLoadProducer), []string{"shared"}}, nil
+			}
+			return p, err
+		}
+		requireValidRunAhead(t, compositeConfig(t, "detectors: [wide]", "authoritative"))
+		requireValidRunAhead(t, compositeConfig(t, "detectors: [wide, tight]", "authoritative"))
+		requireRejectedRunAhead(t, compositeConfig(t, "detectors: [wide, tight]", "secondary"), "shared decode load producer")
+	})
+	t.Run("endpoint_only_reader_wrapper_rejected", func(t *testing.T) {
+		key := inflightload.InFlightLoadProducerType
+		orig := fwkplugin.Registry[key]
+		t.Cleanup(func() { fwkplugin.Registry[key] = orig })
+		fwkplugin.Registry[key] = func(name string, params *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			p, err := orig(name, params, h)
+			if err != nil {
+				return nil, err
+			}
+			return &endpointOnlyProducer{p.(fwkplugin.ProducerPlugin), p.(fwkdl.LocalInFlightLoadReader)}, nil
+		}
+		requireRejectedRunAhead(t, compositeConfig(t, "detectors: [wide]", "secondary"), "HasInFlightRequest")
+	})
+	t.Run("diamond_composite_calls_set_run_ahead_limit_once", func(t *testing.T) {
+		key := concurrency.ConcurrencyDetectorType
+		orig := fwkplugin.Registry[key]
+		t.Cleanup(func() { fwkplugin.Registry[key] = orig })
+		var leaf *countedLeaf
+		fwkplugin.Registry[key] = func(name string, params *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			p, err := orig(name, params, h)
+			if err != nil || name != "tight" {
+				return p, err
+			}
+			leaf = &countedLeaf{holdCountingDetector: p.(holdCountingDetector)}
+			return leaf, nil
+		}
+		cfg := compositeConfig(t, "detectors: [inner, tight]", "authoritative")
+		cfg.ConfigText = strings.Replace(cfg.ConfigText, "runAheadLimit: 0", "runAheadLimit: 3", 1)
+		require.NoError(t, ValidateConfig(t.Context(), cfg))
+		require.Equal(t, []int64{3}, leaf.limits)
+		e, err := New(t.Context(), cfg, WithRequestScopes())
+		require.NoError(t, err)
+		defer CloseCrossReplicaSyncers(e.PluginHandle())
+		require.Equal(t, []int64{3}, leaf.limits)
+		standalone, err := New(t.Context(), cfg)
+		require.NoError(t, err)
+		defer CloseCrossReplicaSyncers(standalone.PluginHandle())
+		require.Equal(t, []int64{0}, leaf.limits)
+		require.False(t, standalone.RequestScopesEnabled())
+	})
+}
+
+func TestRunAheadEngine_NilDisabledAndUnsupportedRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name, params string
+		rejectLimit  bool
+	}{
+		{"utilization-detector", "", true},
+		{"concurrency-detector_tokens", "parameters: {concurrencyMode: tokens, maxTokenConcurrency: 100, failOpen: false, headroom: 0}", true},
+		{"concurrency-detector_requests", "parameters: {maxConcurrency: 8}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			detType := strings.Split(tc.name, "_")[0]
+			plugins := "  - type: " + detType + "\n    " + tc.params
+			cfg := runAheadConfig(t, detType, plugins, "")
+			require.NoError(t, ValidateConfig(t.Context(), cfg))
+			e, err := New(t.Context(), cfg, WithRequestScopes())
+			require.NoError(t, err)
+			defer CloseCrossReplicaSyncers(e.PluginHandle())
+			require.False(t, e.RequestScopesEnabled())
+			require.Nil(t, e.stageHolds)
+			ctx, scope := e.OpenRequestScope(t.Context())
+			require.Nil(t, scope)
+			require.Same(t, t.Context(), ctx)
+			if tc.rejectLimit {
+				requireRejectedRunAhead(t, runAheadConfig(t, detType, plugins, "runAheadLimit: 0"))
+				requireRejectedRunAhead(t, runAheadConfig(t, detType, plugins, "runAheadLimit: 2"))
+			}
+			if tc.name == "concurrency-detector_tokens" {
+				attrs := fwkdl.NewAttributes()
+				attrs.Put(attr.InFlightLoadDataKey, &attr.InFlightLoad{Tokens: 100})
+				ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, nil, attrs)
+				require.Empty(t, e.PluginHandle().Plugin(detType).(fwksched.Filter).Filter(ctx, nil, []fwksched.Endpoint{ep}))
+			}
+		})
+	}
 }

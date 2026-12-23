@@ -339,6 +339,7 @@ type RequestContext struct {
 	// stepRerunsLeft counts the StepRerunError requests that the pipeline
 	// still honors for this request. Pipeline.Execute sets it.
 	stepRerunsLeft int
+	ScopeHooks     RequestScopeHooks
 	deferred       []func()
 
 	// ResponseWriter is used by decode steps to stream the final response to the client.

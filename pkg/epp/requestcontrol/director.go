@@ -64,9 +64,11 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
@@ -137,6 +139,7 @@ type scopedResponseStreamingPlugin struct {
 // It ensures chunks are processed in order via a channel while keeping plugin execution
 // off the critical streaming path.
 type responseBodyQueue struct {
+	scope  *RequestScope
 	ch     chan responseBodyWork
 	done   chan struct{} // closed when the processing goroutine exits
 	mu     sync.Mutex
@@ -188,6 +191,7 @@ type Director struct {
 	admissionController   AdmissionController
 	endpointCandidates    contracts.EndpointCandidates
 	requestControlPlugins Config
+	localLoadReader       AuthoritativeLoadReader
 	// We just need a pointer to an int32 variable since Priority is a pointer in InferenceObjective.
 	// No need to set this in the constructor, since the value we want is the default (0)
 	// and value types cannot be nil.
@@ -436,9 +440,23 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	ctx = log.IntoContext(ctx, logger)
 
 	admitting = true
-	// Admit may block until flow control admits the request.
-	if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
-		return reqCtx, err
+	admit, continuation := true, false
+	if scope, _ := ctx.Value(scopeKey{}).(*RequestScope); scope != nil {
+		decode := isDecodeProfile(reqCtx.SchedulingRequest.Headers)
+		if admit, continuation, err = scope.enterLeg(ctx, decode); err != nil {
+			return reqCtx, err
+		}
+		reqCtx.SchedulingRequest.PutAttribute(requestScopeAttrKey, scope)
+		defer func() {
+			if err != nil {
+				scope.onLegAdmissionFailed(admit, decode, err)
+			}
+		}()
+	}
+	if admit {
+		if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
+			return reqCtx, err
+		}
 	}
 	// IsRecording guards keep the tracing-disabled path allocation-free.
 	if reqCtx.FlowControlAdmitted && span.IsRecording() {
@@ -447,7 +465,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	}
 	reservationPending := false
 	reservationReleaser, hasReservationReleaser := d.admissionController.(dispatchReservationReleaser)
-	if hasReservationReleaser {
+	if admit && hasReservationReleaser {
 		reservationPending = true
 		defer func() {
 			if reservationPending {
@@ -502,8 +520,16 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
 	inferenceRequestBody = reqCtx.SchedulingRequest.Body
 
+	scheduleCtx := ctx
+	if continuation {
+		scheduleCtx = flowcontrol.WithAdmittedDecodeContinuation(ctx)
+	}
 	// Run admit request plugins
-	if denier, denyReason := d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods); denyReason != nil {
+	denier, denyReason := fwkplugin.TypedName{}, error(nil)
+	if admit {
+		denier, denyReason = d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+	}
+	if denyReason != nil {
 		// Preserve a typed errcommon.Error from the denying Admitter so the
 		// status code it chose (e.g. ResourceExhausted for a shed) and its
 		// headers (the x-llm-d-request-dropped-reason) reach Envoy intact.
@@ -521,7 +547,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		span.SetAttributes(semconv.LLMDEPPAdmissionDecision("admitted"))
 	}
 
-	result, err := d.scheduler.Schedule(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+	result, err := d.scheduler.Schedule(scheduleCtx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
 	if err != nil {
 		// Preserve typed errcommon.Error from the scheduler so its status code
 		// (e.g. PreconditionFailed) reaches Envoy intact, even if the error
@@ -1346,7 +1372,7 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 		reqCtx.TargetEndpointScores = scores
 	}
 
-	if err := d.runPreRequestPlugins(ctx, reqCtx.SchedulingRequest, result); err != nil {
+	if err := d.runPreRequestPlugins(ctx, reqCtx, result); err != nil {
 		// Preserve a typed errcommon.Error from a single failing plugin so its
 		// status code (e.g. PreconditionFailed) reaches Envoy intact, even
 		// after the wrapping applied by runPreRequestPlugins (fmt.Errorf +
@@ -1420,6 +1446,23 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 	}
 
 	return reqCtx, nil
+}
+
+func (c *RequestContext) workerStatus() string {
+	if c.Response == nil {
+		return ""
+	}
+	return c.Response.Headers[reqcommon.PseudoHeaderStatus]
+}
+
+func (c *RequestContext) conditionalDecodeMissed() bool {
+	req := c.SchedulingRequest
+	if req == nil || !routing.IsConditionalDecode(req.Headers) {
+		return false
+	}
+	decision, handled := req.GetAttribute(fwkrh.ConditionalDecodeHandledAttributeKey)
+	return !handled || decision == fwkrh.ConditionalDecodeMiss ||
+		decision == fwkrh.ConditionalDecodeForward && (slices.Contains([]string{"204", "412"}, c.workerStatus()) || c.ResponseGRPCStatus == "9")
 }
 
 // sidecarStageHeaders are the headers that send a request through the P/D
@@ -1508,7 +1551,7 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 		reqCtx.Capture = nil
 	}
 
-	if len(d.requestControlPlugins.responseStreamingPlugins) == 0 {
+	if len(d.requestControlPlugins.responseStreamingPlugins) == 0 && (!endOfStream || requestScopeOf(reqCtx.SchedulingRequest) == nil) {
 		return reqCtx
 	}
 
@@ -1572,7 +1615,7 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 			response.Headers = headers
 		}
 		// Run the final chunk synchronously so DynamicMetadata is available for the response.
-		d.runResponseBodyPlugins(ctx, plugins, response, reqCtx.TargetPod)
+		d.runResponseBodyPlugins(ctx, plugins, response, reqCtx.TargetPod, requestScopeOf(reqCtx.SchedulingRequest), reqCtx)
 		reqCtx.Response.DynamicMetadata = response.DynamicMetadata
 	} else {
 		// Get or create the async queue for this request.
@@ -1597,6 +1640,7 @@ func (d *Director) loadOrCreateResponseBodyQueue(ctx context.Context, reqCtx *Re
 		return val.(*responseBodyQueue)
 	}
 	q := newResponseBodyQueue()
+	q.scope = requestScopeOf(reqCtx.SchedulingRequest)
 	q.plugins = d.scopeResponseStreamingPlugins(ctx, reqCtx.SchedulingRequest)
 	val, loaded := d.responseBodyQueues.LoadOrStore(reqCtx, q)
 	if loaded {
@@ -1616,17 +1660,36 @@ func (d *Director) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 	return pod.GetMetadata()
 }
 
+// SetLocalLoadReader selects the decode producer before the director serves requests.
+func (d *Director) SetLocalLoadReader(r AuthoritativeLoadReader) { d.localLoadReader = r }
+
+var requestScopeAttrKey = fwkplugin.NewDataKey("request-scope", "requestcontrol")
+
+func requestScopeOf(req *fwksched.InferenceRequest) (scope *RequestScope) {
+	if req != nil {
+		scope, _ = fwksched.ReadRequestAttribute[*RequestScope](req, requestScopeAttrKey)
+	}
+	return scope
+}
+
 // runPreRequestPlugins invokes every registered PreRequest plugin, wraps each non-nil
 // error with the plugin's typed name, and returns the joined result. Plugins are not
 // short-circuited: a failure in one does not skip the rest, so every plugin still runs
 // its side effects and the caller sees all failures.
-func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.InferenceRequest,
+func (d *Director) runPreRequestPlugins(ctx context.Context, c *RequestContext,
 	schedulingResult *fwksched.SchedulingResult) error {
+	request := c.SchedulingRequest
 	logger := log.FromContext(ctx)
 	loggerDebug := logger.V(logutil.DEBUG)
 	debugEnabled := loggerDebug.Enabled()
 	var errs []error
-	for _, plugin := range d.requestControlPlugins.preRequestPlugins {
+	plugins, scope, id, reader := d.requestControlPlugins.preRequestPlugins, requestScopeOf(request), request.RequestID, d.localLoadReader
+	prefill := schedulingResult.PrefillProfileName != "" && schedulingResult.PrimaryProfileName == schedulingResult.PrefillProfileName
+	if scope != nil && reader != nil && prefill {
+		ctx = inflightload.WithKVReleaseTransition(ctx, func(release func()) { scope.wrapMixedResponseChunk(id, reader, release) })
+	}
+	run := func(i int) {
+		plugin := plugins[i]
 		name := plugin.TypedName()
 		if debugEnabled {
 			loggerDebug.Info("Running PreRequest plugin", "plugin", name)
@@ -1643,13 +1706,25 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 				loggerDebug.Info("PreRequest plugin failed", "plugin", name, "error", err.Error())
 			}
 			errs = append(errs, fmt.Errorf("PreRequest %q failed: %w", name.String(), err))
-			continue
+			return
 		}
 		if debugEnabled {
 			loggerDebug.Info("Completed running PreRequest plugin successfully", "plugin", name)
 		}
 	}
-	prefixmetrics.RecordOutcomes(request, schedulingResult, d.requestControlPlugins.preRequestPlugins)
+	runWithLoadGroup(scope, plugins, run, func(group func()) {
+		before := len(errs)
+		if err := scope.wrapPreRequestLoad(id, isDecodeProfile(request.Headers) && !prefill, c.TargetPod, func() error {
+			group()
+			return errors.Join(errs[before:]...)
+		}); err != nil && len(errs) == before {
+			errs = append(errs, err)
+		}
+	})
+	prefixmetrics.RecordOutcomes(request, schedulingResult, plugins)
+	if errs == nil && scope != nil {
+		scope.commitLeader()
+	}
 	return errors.Join(errs...)
 }
 
@@ -1961,18 +2036,27 @@ func (d *Director) scopeResponseStreamingPlugins(ctx context.Context, request *f
 
 // runResponseBodyPlugins runs each ResponseStreaming plugin with its scoped
 // state from scopeResponseStreamingPlugins.
-func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedResponseStreamingPlugin, response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
+func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedResponseStreamingPlugin, response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata, scope *RequestScope, c *RequestContext) {
 	loggerTrace := log.FromContext(ctx).V(logutil.TRACE)
 	traceEnabled := loggerTrace.Enabled()
-	if !response.EndOfStream {
-		for _, i := range d.requestControlPlugins.perChunkResponseStreamingIdx {
-			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, d.requestControlPlugins.responseStreamingPlugins[i], scoped[i], response, targetEndpoint)
+	plugins, indices := d.requestControlPlugins.responseStreamingPlugins, d.requestControlPlugins.perChunkResponseStreamingIdx
+	if !response.EndOfStream && (scope == nil || !scope.hasMixedNonDecodeSession(response.RequestID)) {
+		for _, i := range indices {
+			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugins[i], scoped[i], response, targetEndpoint)
 		}
 		return
 	}
-	for i, plugin := range d.requestControlPlugins.responseStreamingPlugins {
-		d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugin, scoped[i], response, targetEndpoint)
-	}
+	runWithLoadGroup(scope, plugins, func(i int) {
+		if response.EndOfStream || slices.Contains(indices, i) {
+			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugins[i], scoped[i], response, targetEndpoint)
+		}
+	}, func(group func()) {
+		if response.EndOfStream {
+			scope.wrapResponseComplete(response.RequestID, c, group)
+		} else {
+			scope.wrapMixedResponseChunk(response.RequestID, d.localLoadReader, group)
+		}
+	})
 }
 
 func (d *Director) runResponseBodyPlugin(ctx context.Context, loggerTrace logr.Logger, traceEnabled bool,
@@ -1997,7 +2081,7 @@ func (d *Director) runResponseBodyPlugin(ctx context.Context, loggerTrace logr.L
 func (d *Director) processResponseBodyQueue(q *responseBodyQueue) {
 	defer close(q.done)
 	for work := range q.ch {
-		d.runResponseBodyPlugins(work.ctx, q.plugins, work.response, work.targetEndpoint)
+		d.runResponseBodyPlugins(work.ctx, q.plugins, work.response, work.targetEndpoint, q.scope, nil)
 	}
 }
 

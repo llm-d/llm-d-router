@@ -136,6 +136,7 @@ func (e *StepRerunError) Unwrap() error { return e.Cause }
 
 // Pipeline orchestrates the sequential execution of steps.
 type Pipeline struct {
+	openScope              func(context.Context) (context.Context, RequestScopeHooks)
 	steps                  []Step
 	forwardResponseHeaders map[string]struct{}
 	maxStepReruns          int
@@ -163,6 +164,19 @@ func (p *Pipeline) Close() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// RequestScopeHooks bind admission to one execution across worker calls and reruns.
+type RequestScopeHooks struct {
+	Close               func()
+	SetRerunsRemaining  func(int)
+	BeginDecodeFallback func()
+	EndDecodeFallback   func(keepScope bool)
+}
+
+// SetRequestScopeFunc installs the admission hooks before the pipeline serves requests.
+func (p *Pipeline) SetRequestScopeFunc(fn func(context.Context) (context.Context, RequestScopeHooks)) {
+	p.openScope = fn
 }
 
 // SetMaxStepReruns sets how many times one request may honor a
@@ -225,6 +239,15 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 
 	reqCtx.forwardResponseHeaders = p.forwardResponseHeaders
 	reqCtx.stepRerunsLeft = p.maxStepReruns
+	if p.openScope != nil {
+		ctx, reqCtx.ScopeHooks = p.openScope(ctx)
+		if reqCtx.ScopeHooks.Close != nil {
+			defer reqCtx.ScopeHooks.Close()
+		}
+		if reqCtx.ScopeHooks.SetRerunsRemaining != nil {
+			reqCtx.ScopeHooks.SetRerunsRemaining(reqCtx.stepRerunsLeft)
+		}
+	}
 	if reqCtx.RevisionDecisionID == "" {
 		reqCtx.RevisionDecisionID = uuid.NewString()
 	}
@@ -288,6 +311,9 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			// A client that left gets no re-run: the error takes the usual path.
 			if errors.As(err, &rerun) && reqCtx.stepRerunsLeft > 0 && ctx.Err() == nil {
 				reqCtx.stepRerunsLeft--
+				if reqCtx.ScopeHooks.SetRerunsRemaining != nil {
+					reqCtx.ScopeHooks.SetRerunsRemaining(reqCtx.stepRerunsLeft)
+				}
 				restart := p.rerunStart(idx, rerun.From)
 				failedStep := rerun.Step
 				if failedStep == "" {
