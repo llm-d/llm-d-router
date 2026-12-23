@@ -6,8 +6,9 @@
 # The log_level, tracing, server and pipeline keys are those of the
 # Coordinator, and config/coordinator/coordinator.yaml lists each of them.
 # This file lists the keys that cmd/router adds, and the Coordinator keys that
-# it rejects. Required values are uncommented; optional values are shown
-# commented with their defaults. An environment variable overrides each key:
+# it rejects. The uncommented values are an example of the disaggregated mode,
+# and some of them are the defaults. The commented values are the defaults. An
+# environment variable overrides each key:
 # COORDINATOR_ and the key path in upper case, with "_" in place of ".", for
 # example COORDINATOR_BACKEND_TIMEOUT.
 #
@@ -40,7 +41,9 @@ server:
 
   # metrics_endpoint_auth authenticates and authorizes each request to the
   # metrics server with the Kubernetes API (TokenReview and
-  # SubjectAccessReview). metrics_cert_dir requires it.
+  # SubjectAccessReview). metrics_cert_dir requires it. With file discovery,
+  # the metrics server has no authentication and metrics_cert_dir fails
+  # startup.
   # metrics_endpoint_auth: true
 
   # enable_pprof adds the pprof handlers to the metrics server.
@@ -50,13 +53,15 @@ server:
   # metrics server.
   # enable_endpoints_api: false
 
-  # trust_forwarded_headers reads the client address from the X-Forwarded-For
-  # and X-Real-IP headers. Set it only behind a proxy that overwrites them.
+  # trust_forwarded_headers reads the client address from the True-Client-IP,
+  # X-Real-IP and X-Forwarded-For headers, in this order. Set it only behind a
+  # proxy that overwrites the three headers.
   # trust_forwarded_headers: false
 
   # max_request_body_size is the limit of a client request body in MiB. The
   # default is 64, or half of epp.request_body_memory_limit when that is
-  # smaller.
+  # smaller. A value in the file must be positive and at most
+  # epp.request_body_memory_limit.
   # max_request_body_size: 64
 
 # backend configures the connections from cmd/router to the worker pods.
@@ -69,24 +74,33 @@ server:
 #   max_idle_conns: 1000
 #   max_idle_conns_per_host: 100
 #   idle_conn_timeout: 90s
-#   # insecure_skip_verify skips the verification of the pod certificate. A
-#   # ca_cert_path turns the verification on.
-#   insecure_skip_verify: true
+#   # insecure_skip_verify skips the verification of the pod certificate. It
+#   # has no effect with a ca_cert_path.
+#   insecure_skip_verify: false
 #   # ca_cert_path is a PEM file of the CA certificates for the pod
-#   # certificates. It requires scheme: https.
+#   # certificates. Empty uses the system CA certificates. It requires
+#   # scheme: https.
 #   ca_cert_path: ""
+#   # client_cert_path and client_key_path are the PEM files of the client
+#   # certificate for mTLS to the pods. Set them together. They require
+#   # scheme: https and a positive idle_conn_timeout. The router reads a
+#   # rotated certificate from the files.
+#   client_cert_path: ""
+#   client_key_path: ""
 
-# epp configures the engine. The keys are the flags of cmd/epp that do not
-# configure its ext_proc server.
+# epp configures the engine. Each key is the cmd/epp flag of the same name,
+# with "_" in place of "-".
 epp:
   # config_file is the EndpointPickerConfig file. config_text holds the same
-  # config inline. Set one of them.
+  # config inline. Set at most one of them. With neither, the engine uses its
+  # built-in default config.
   config_file: /config/default-plugins.yaml
   # config_text: ""
 
   # watch_config_file reloads the supported changes of config_file. With the
-  # EPP_STARTUP_CONFIG_REVISION environment variable, the engine becomes ready
-  # only when the file has that revision.
+  # EPP_STARTUP_CONFIG_REVISION environment variable, the router starts to
+  # serve (/healthz and /readyz included) only when the first line of the file
+  # is "# llm-d-startup-config-revision: <revision>".
   # watch_config_file: false
 
   # objectives_file holds the objectives (name, priority) with file discovery.
@@ -95,8 +109,10 @@ epp:
   # feature_gates are applied after the featureGates of the config.
   # feature_gates: []
 
-  # allow_experimental_plugins lets the config use plugins with Alpha stability.
-  # allow_experimental_plugins: false
+  # allow_experimental_plugins lets the config use plugins with Alpha
+  # stability. The default is false. The disaggregated mode needs true, because
+  # header-profile-handler has Alpha stability.
+  allow_experimental_plugins: true
 
   # The engine takes the worker pods from an InferencePool (pool_name) or from
   # a label selector (endpoint_selector with endpoint_target_ports).
@@ -152,7 +168,9 @@ epp:
 #             forward_prompt_token_ids: true
 #
 #   Disaggregated: separate pods run the prefill and decode steps. The
-#   EndpointPickerConfig needs one scheduling profile for each step type.
+#   EndpointPickerConfig needs the header-profile-handler plugin and one
+#   scheduling profile with the name of each encode, prefill and decode step.
+#   A render step calls its params.address and needs no profile.
 pipeline:
   kv_connector: kv-nixl
   steps:

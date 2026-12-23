@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Binaries | `cmd/coordinator`, a proxy (Envoy or Agentgateway), `cmd/epp` | `cmd/router` |
 | Path of a worker call | Coordinator, proxy, worker pod; the proxy asks the EPP for the pod over `ext_proc` | router, worker pod |
-| Replicas | Coordinator and proxy replicas are all active; the EPP can be active-active or leader-elected | All active; no leader election |
+| Replicas | Coordinator and proxy replicas are all active; the EPP can be active-active or leader-elected | All active |
 | Helm chart | `llm-d-router-standalone`, `llm-d-router-gateway` | `llm-d-router-linked` |
 
 ## Modes
@@ -16,10 +16,10 @@ The `pipeline` block of the config selects the mode.
 | Mode | `pipeline.steps` | `pipeline.kv_connector` | Behavior |
 | --- | --- | --- | --- |
 | Passthrough | `[]` | not set | The router selects a pod and forwards the request without a change. |
-| Tokenize once | `render`, `decode` with `forward_prompt_token_ids: true` | `kv-none` | The `render` step tokenizes the prompt, and one pod serves the request from the token IDs. Without the parameter, the pod tokenizes the prompt again. |
-| Disaggregated | `prefill`, `decode`, optionally after `render` and `encode` | `kv-nixl`, `kv-sglang`, `kv-offloading` or `kv-shared-storage` | Separate pods run the steps. See [Disaggregated Inference Serving](disaggregation.md). |
+| Tokenize once | `render`, `decode` with `forward_prompt_token_ids: true` | `kv-none` | The `render` step tokenizes the prompt, and one pod serves the request from the token IDs (vLLM v0.27.0 or later). Without the parameter, or with an earlier vLLM version, the pod tokenizes the prompt again. |
+| Disaggregated | `prefill`, `decode`, optionally after `render` and `encode` | `kv-nixl`, `kv-sglang`, `kv-offloading` or `kv-shared-storage` | Separate pods run the steps. |
 
-In the disaggregated mode, the engine needs one scheduling profile for each step type. Each pipeline call carries the `x-llm-d-epp-profile` header, and the `header-profile-handler` plugin runs the profile that the header names.
+In the disaggregated mode, the `EndpointPickerConfig` needs the `header-profile-handler` plugin and one scheduling profile with the name of each `encode`, `prefill` and `decode` step. The plugin has Alpha stability, so the config needs `epp.allow_experimental_plugins: true`. A `render` step calls its `params.address` and needs no profile. See [Per-phase scheduling profiles](coordinator_architecture.md#per-phase-scheduling-profiles).
 
 ## Configuration
 
@@ -35,9 +35,9 @@ The engine reads these environment variables, as `cmd/epp` does:
 | Variable | Use |
 | --- | --- |
 | `NAMESPACE` | The default of `epp.pool_namespace`. |
-| `POD_NAME` | The name of the router pod. |
-| `POD_IP` | The address that `k8s-peer-discovery` gives to the peers. |
-| `EPP_STARTUP_CONFIG_REVISION` | With `epp.watch_config_file`, the revision of the config file that the engine waits for at startup. |
+| `POD_NAME` | The name of the router pod. Required with `epp.endpoint_selector`: the engine derives the name of its Deployment or StatefulSet from it. |
+| `POD_IP` | The address of the router pod. `k8s-peer-discovery` uses it to leave this replica out of its peers, and falls back to the hostname when it is unset. |
+| `EPP_STARTUP_CONFIG_REVISION` | With `epp.watch_config_file`, the revision of the config file that the engine waits for at startup. The router starts to serve (`/healthz` and `/readyz` included) only when the first line of the file is `# llm-d-startup-config-revision: <revision>`. |
 
 ### Ports
 
@@ -48,7 +48,7 @@ The engine reads these environment variables, as `cmd/epp` does:
 
 ### Routing headers
 
-When the pipeline has steps and the `EndpointPickerConfig` has a `disaggregatedset-rollout-screener`, `pipeline.forward_response_headers` must list the revision header of the screener (default `x-llm-d-disagg-revision`). Without it, startup fails, because a client could set the header.
+When the pipeline has steps and the `EndpointPickerConfig` has a `disaggregatedset-rollout-screener`, `pipeline.forward_response_headers` must keep the revision header of the screener (the default list has `x-llm-d-disagg-revision`). Without it, startup fails, because a client could set the header.
 
 ## Several replicas
 
@@ -56,11 +56,11 @@ The replicas are all active, and each one has its own engine state. To share the
 
 - **`p2p-syncer`.** The router pods connect to each other on the p2p port (`9005` by convention). The port has no encryption and no authentication, so restrict it to the router pods with a `NetworkPolicy`.
 - **`disaggregatedset-rollout-screener`.** Set `revisionGating.localCoordination: true`. One router process takes every call of a request, so the revision decision does not need a syncer that supports `GetOrSet`.
-- **Config reload.** With `epp.watch_config_file: true`, pin the startup revision with `EPP_STARTUP_CONFIG_REVISION`, so that a new pod does not become ready with a config file that is older than its pod spec.
+- **Config reload.** With `epp.watch_config_file: true`, pin the startup revision with `EPP_STARTUP_CONFIG_REVISION` and the revision line of the config file, so that a new pod does not serve with a config file that is older than its pod spec.
 
 ## Helm chart
 
-The `llm-d-router-linked` chart deploys the router and sets the items of the section above: the `NetworkPolicy` for the p2p port, `localCoordination`, and the startup revision.
+The `llm-d-router-linked` chart deploys the router and sets the items of [Several replicas](#several-replicas): the `NetworkPolicy` for the p2p port, `localCoordination`, and the startup revision.
 
 ```bash
 helm install my-router ./config/charts/llm-d-router-linked \
