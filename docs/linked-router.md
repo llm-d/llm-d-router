@@ -43,7 +43,7 @@ The engine reads these environment variables, as `cmd/epp` does:
 
 | Port | Default | Serves |
 | --- | --- | --- |
-| `server.listen_addr` | `:8080` | Inference requests (HTTP and gRPC), `/healthz` and `/readyz`. TLS is on unless `server.secure_serving` is `false`. `/readyz` passes when the engine is ready. |
+| `server.listen_addr` | `:8080` | Inference requests (HTTP and gRPC), `/healthz` and `/readyz`. TLS is on unless `server.secure_serving` is `false`. `/readyz` passes when the engine is ready and the router is not draining. |
 | `server.metrics_port` | `9090` | The EPP and Coordinator metrics, and the admin handlers of the engine. |
 
 ### Routing headers
