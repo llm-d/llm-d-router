@@ -1464,27 +1464,18 @@ of the steps).
 {{- end -}}
 
 {{/*
-Seconds in a Go duration string such as "25s", "1m30s" or "500ms". A number is
-read as nanoseconds, as the Coordinator's config decoder does.
+Seconds in a server timeout of the Coordinator. Parameters: key, value and the Coordinator's default,
+which a null value takes.
 */}}
 {{- define "llm-d-router.coordinator.durationSeconds" -}}
 {{- $key := index . 0 -}}
-{{- $v := index . 1 -}}
-{{- if kindIs "string" $v -}}
-  {{- $units := dict "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "µs" 0.000001 "ns" 0.000000001 -}}
-  {{- $parts := regexFindAll "[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)" $v -1 -}}
-  {{- if and (not $parts) (ne $v "0") -}}
-    {{- fail (printf ".Values.router.coordinator.config.server.%s must be a Go duration such as 30s, got %q" $key $v) -}}
-  {{- end -}}
-  {{- $total := 0.0 -}}
-  {{- range $part := $parts -}}
-    {{- $num := regexFind "^[0-9]+(\\.[0-9]+)?" $part -}}
-    {{- $total = addf $total (mulf (float64 $num) (get $units (trimPrefix $num $part))) -}}
-  {{- end -}}
-  {{- $total -}}
-{{- else -}}
-  {{- divf (float64 $v) 1000000000.0 -}}
+{{- $duration := ternary (index . 2) (index . 1) (kindIs "invalid" (index . 1)) | toString -}}
+{{- if not (regexMatch "^[0-9]+(s|m|h)$" $duration) -}}
+  {{- fail (printf ".Values.router.coordinator.config.server.%s must be a whole number of seconds, minutes or hours such as 30s, got %q" $key $duration) -}}
 {{- end -}}
+{{- $unitSeconds := dict "s" 1.0 "m" 60.0 "h" 3600.0 -}}
+{{- $number := regexFind "^[0-9]+" $duration -}}
+{{- mulf (float64 $number) (get $unitSeconds (trimPrefix $number $duration)) -}}
 {{- end -}}
 
 {{/*
@@ -1531,8 +1522,8 @@ Coordinator frontend validations.
   {{- if hasKey $server "loopback" -}}
     {{- fail ".Values.router.coordinator.config.server.loopback is set by the chart; use router.coordinator.frontend.engine, port and callbackPort" -}}
   {{- end -}}
-  {{- $drain := include "llm-d-router.coordinator.durationSeconds" (list "drain_timeout" (dig "drain_timeout" "0" $server)) | float64 -}}
-  {{- $shutdown := include "llm-d-router.coordinator.durationSeconds" (list "shutdown_timeout" (dig "shutdown_timeout" "25s" $server)) | float64 -}}
+  {{- $drain := include "llm-d-router.coordinator.durationSeconds" (list "drain_timeout" $server.drain_timeout "0s") | float64 -}}
+  {{- $shutdown := include "llm-d-router.coordinator.durationSeconds" (list "shutdown_timeout" $server.shutdown_timeout "25s") | float64 -}}
   {{- $rendered := include "llm-d-router.containerLifecycle" (dict "root" . "lifecycle" $coord.lifecycle "reason" "") | fromYaml -}}
   {{- $preStop := index ($rendered.lifecycle | default dict) "preStop" | default dict -}}
   {{- $sleep := index ($preStop.sleep | default dict) "seconds" | default 0 | float64 -}}

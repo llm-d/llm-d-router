@@ -1168,6 +1168,21 @@ expect_reject llm-d-router-standalone 'router.coordinator.config.server.loopback
   --set router.coordinator.config.server.loopback.engine=vllm
 expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (30) must exceed' "${frontend_args[@]}" \
   --set router.coordinator.terminationGracePeriodSeconds=30 --set router.coordinator.config.server.drain_timeout=10s
+expect_reject llm-d-router-standalone 'server.shutdown_timeout (35s)' "${frontend_args[@]}" \
+  --set router.coordinator.terminationGracePeriodSeconds=35 --set router.coordinator.config.server.drain_timeout=10s \
+  --set router.coordinator.config.server.shutdown_timeout=null
+expect_reject llm-d-router-standalone 'server.shutdown_timeout (85s)' "${frontend_args[@]}" \
+  --set router.coordinator.config.server.drain_timeout=1m
+expect_reject llm-d-router-standalone 'server.shutdown_timeout (3625s)' "${frontend_args[@]}" \
+  --set router.coordinator.config.server.drain_timeout=1h
+for timeout_key in drain_timeout shutdown_timeout; do
+  for bad_timeout in -10s 10sfoo 1m30s 10; do
+    expect_reject llm-d-router-standalone "router.coordinator.config.server.${timeout_key} must be a whole number of seconds, minutes or hours such as 30s, got \"${bad_timeout}\"" \
+      "${frontend_args[@]}" --set "router.coordinator.config.server.${timeout_key}=${bad_timeout}"
+  done
+done
+render_coordinator "${frontend_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=11 \
+  --set router.coordinator.config.server.drain_timeout=10s --set router.coordinator.config.server.shutdown_timeout=0s > /dev/null
 drain_args=("${frontend_args[@]}" --kube-version 1.30.0 --set router.coordinator.config.server.drain_timeout=10s)
 expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (50) must exceed the preStop sleep plus server.drain_timeout plus server.shutdown_timeout (50s)' \
   "${drain_args[@]}" --set router.coordinator.terminationGracePeriodSeconds=50
