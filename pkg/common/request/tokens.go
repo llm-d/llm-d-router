@@ -209,7 +209,7 @@ func SkipsPrefixCache(body map[string]any, apiType APIType) bool {
 		return fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
 	case APITypeCompletions, APITypeChatCompletions:
 		// Beam search computes no prompt logprobs.
-		return !BoolFieldEnabled(body, FieldUseBeamSearch) && SkipsExternalKV(body, apiType)
+		return SkipsExternalKV(body, apiType) && !BoolFieldEnabled(body, FieldUseBeamSearch)
 	default:
 		return false
 	}
@@ -339,9 +339,11 @@ func FieldValue(body map[string]any, field string) (any, bool) {
 		return nil, false
 	}
 	if raw, isRaw := v.(json.RawMessage); isRaw {
-		if err := json.Unmarshal(raw, &v); err != nil {
+		var decoded any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
 			return nil, true
 		}
+		return decoded, decoded != nil
 	}
 	return v, v != nil
 }
