@@ -326,7 +326,7 @@ func (f *RetryAvoidanceFilter) ResponseBody(ctx context.Context, request *fwksch
 	if response == nil || !response.EndOfStream || request == nil || request.SchedulingResult == nil {
 		return
 	}
-	reason, failed := f.classifyFailure(response)
+	reason, failed := f.classifyFailure(request, response)
 	if !failed {
 		return
 	}
@@ -383,13 +383,14 @@ func prefillEndpoint(request *fwksched.InferenceRequest) (endpointRef, bool) {
 	return match, found == 1
 }
 
-func (f *RetryAvoidanceFilter) classifyFailure(response *fwkrh.Response) (string, bool) {
+func (f *RetryAvoidanceFilter) classifyFailure(request *fwksched.InferenceRequest, response *fwkrh.Response) (string, bool) {
 	code, hasStatus := responseStatus(response.Headers)
 	if hasStatus && code != http.StatusOK {
-		return reasonStatus, f.failed(code)
+		return reasonStatus, f.failed(code) || stageTimeout(request, response, code)
 	}
 	if status := response.Headers[grpcframe.HeaderStatus]; status != "" && grpcResponse(response.Headers) {
-		return reasonStatus, f.failed(grpcframe.HTTPStatus(status))
+		code = grpcframe.HTTPStatus(status)
+		return reasonStatus, f.failed(code) || stageTimeout(request, response, code)
 	}
 	return reasonDisconnect, f.cfg.recordDisconnects &&
 		response.TerminationCause == fwkrh.TerminationCauseClientDisconnect && response.FirstTokenTimestamp.IsZero()
@@ -398,6 +399,17 @@ func (f *RetryAvoidanceFilter) classifyFailure(response *fwkrh.Response) (string
 func (f *RetryAvoidanceFilter) failed(code int) bool {
 	_, ok := f.cfg.failureCodes[code]
 	return ok
+}
+
+// stageTimeout reports whether code is a timeout that the sidecar attributed
+// to the prefill or decode stage. It fails the attempt even when failureCodes
+// leaves 504 out, as in endpoint-health-filter.
+func stageTimeout(request *fwksched.InferenceRequest, response *fwkrh.Response, code int) bool {
+	if code != http.StatusGatewayTimeout || !disaggregated(request.SchedulingResult) {
+		return false
+	}
+	stage := response.Headers[routing.FailedStageHeader]
+	return stage == routing.StagePrefill || stage == routing.StageDecode
 }
 
 func (f *RetryAvoidanceFilter) recordFailure(ctx context.Context, key string, ref endpointRef, reason string) {

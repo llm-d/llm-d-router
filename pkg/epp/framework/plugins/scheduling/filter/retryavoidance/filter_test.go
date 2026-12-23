@@ -17,6 +17,7 @@ limitations under the License.
 package retryavoidance
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -426,10 +427,13 @@ func TestRecreatedEndpointIsNotExcluded(t *testing.T) {
 }
 
 func TestDisaggregatedFailureChargedToFailedStage(t *testing.T) {
+	without504 := []int{502, 503}
 	tests := []struct {
-		name  string
-		stage string // x-llm-d-failed-stage on the decode endpoint's response; "" sends none
-		want  []string
+		name         string
+		stage        string // x-llm-d-failed-stage on the decode endpoint's response; "" sends none
+		status       string // "" is 503
+		failureCodes []int
+		want         []string
 	}{
 		{name: "prefill_stage_charges_prefill_endpoint", stage: routing.StagePrefill, want: []string{"a"}},
 		{name: "decode_stage_charges_decode_endpoint", stage: routing.StageDecode, want: []string{"b"}},
@@ -437,16 +441,19 @@ func TestDisaggregatedFailureChargedToFailedStage(t *testing.T) {
 		{name: "none_prefilled_charges_decode_endpoint", stage: routing.StageNonePrefilled, want: []string{"b"}},
 		{name: "encode_stage_charges_no_endpoint", stage: routing.StageEncode, want: []string{"a", "b"}},
 		{name: "no_stage_marker_charges_no_endpoint", want: []string{"a", "b"}},
+		{name: "prefill_timeout_outside_failure_codes", stage: routing.StagePrefill, status: "504", failureCodes: without504, want: []string{"a"}},
+		{name: "decode_timeout_outside_failure_codes", stage: routing.StageDecode, status: "504", failureCodes: without504, want: []string{"b"}},
+		{name: "unattributed_504_outside_failure_codes", stage: routing.StageNone, status: "504", failureCodes: without504, want: []string{"a", "b"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newTestFilter(t, parameters{})
+			f := newTestFilter(t, parameters{FailureCodes: tc.failureCodes})
 			first := withKey("epp-1", "req-1")
 			first.Headers[routing.PrefillEndpointHeader] = hostPort(podB)
 			result := picked(podA)
 			result.ProfileResults["prefill"] = &fwksched.ProfileRunResult{TargetEndpoints: candidates(podB)}
 			first.SchedulingResult = result
-			headers := map[string]string{reqcommon.PseudoHeaderStatus: "503"}
+			headers := map[string]string{reqcommon.PseudoHeaderStatus: cmp.Or(tc.status, "503")}
 			if tc.stage != "" {
 				headers[routing.FailedStageHeader] = tc.stage
 			}
