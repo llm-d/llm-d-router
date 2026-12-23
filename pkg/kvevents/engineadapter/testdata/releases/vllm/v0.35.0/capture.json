@@ -1,0 +1,8 @@
+{
+  "engine": "vllm",
+  "version": "0.35.0",
+  "image": "vllm/vllm-openai-cpu@sha256:c3eb008c0ff31c675c057face076405c7a678fb29bb4fe27846c938b984c0511",
+  "model": "Qwen/Qwen3-0.6B",
+  "topic": "kv@capture:8000@Qwen/Qwen3-0.6B",
+  "captured": "2026-12-21T18:10:24Z"
+}

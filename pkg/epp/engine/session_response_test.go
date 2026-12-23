@@ -1801,6 +1801,71 @@ func TestSessionOnResponseBodyChunk_ModesAndTrailers(t *testing.T) {
 	})
 }
 
+// Both transports pass the trailers before the final body call, so a buffered
+// body is scanned for an SGLang error item after a non-OK grpc-status set the
+// response status.
+func TestSessionSGLangGRPCErrorItemWithTrailers(t *testing.T) {
+	t.Parallel()
+	frame := func(item *sglangapiv1.GenerateStreamItem) []byte {
+		framed, err := grpcframe.MarshalProto(item)
+		require.NoError(t, err)
+		return framed
+	}
+	output := frame(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{
+		Text: "hi",
+		MetaInfo: &sglangapiv1.GenerateMetaInfo{PromptTokens: 3, CompletionTokens: 1,
+			FinishReason: &sglangapiv1.FinishReason{Kind: &sglangapiv1.FinishReason_Length{Length: &sglangapiv1.FinishLength{Length: proto.Uint64(1)}}}},
+	}}})
+	clientError := frame(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{
+		Error: &sglangapiv1.ErrorBody{Code: 400, Message: "bad request"},
+	}}})
+
+	tests := []struct {
+		name       string
+		status     string
+		streaming  bool
+		body       []byte
+		grpcStatus string
+		evict      bool
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "buffered_error_item", status: "200", body: clientError, grpcStatus: "13", wantStatus: 400, wantCode: errcommon.ModelServerClientError},
+		{name: "streamed_error_item", status: "200", streaming: true, body: clientError, grpcStatus: "13", wantStatus: 400, wantCode: errcommon.ModelServerClientError},
+		{name: "buffered_without_error_item", status: "200", body: output, grpcStatus: "13", wantCode: errcommon.ModelServerError},
+		{name: "buffered_ok_trailers", status: "200", body: output, grpcStatus: grpcframe.StatusOK},
+		{name: "error_header_status_kept", status: "503", body: clientError, grpcStatus: "13", wantCode: errcommon.ModelServerError},
+		{name: "evicted_after_trailers", status: "200", body: clientError, grpcStatus: "13", evict: true, wantCode: errcommon.ModelServerError},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{
+				Director:       &noopDirector{},
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
+			})
+			sess.Request.Headers = map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}
+			sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+			sess.ModelServerStreaming = tc.streaming
+			sess.OnResponseHeaders(ctx, ResponseHeadersInput{Headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: tc.status,
+				reqcommon.HeaderContentType:  grpcframe.MediaType,
+			}})
+
+			sess.OnResponseBodyChunk(ctx, tc.body, false)
+			sess.OnResponseTrailers(ctx, map[string]string{grpcframe.HeaderStatus: tc.grpcStatus})
+			if tc.evict {
+				sess.evicted = true
+			}
+			sess.OnResponseBodyChunk(ctx, nil, true)
+
+			assert.Equal(t, tc.wantStatus, sess.ResponseStreamErrorStatus)
+			assert.Equal(t, tc.wantCode, sess.responseStatusCode)
+		})
+	}
+}
+
 func TestSession_ForwardedToolCallingObservation(t *testing.T) {
 	prev := otel.GetTracerProvider()
 	recorder := tracetest.NewSpanRecorder()

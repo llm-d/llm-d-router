@@ -1,7 +1,7 @@
 # Peer-to-Peer Syncer
 
 **Type:** `p2p-syncer`
-**Interface:** `CrossReplicaSyncer`, `CrossReplicaBatchSyncer`, `CrossReplicaPeerReader`, `PeerConsumer`
+**Interface:** `CrossReplicaSyncer`, `CrossReplicaBatchSyncer`, `CrossReplicaPeerReader`, `CrossReplicaCloser`, `PeerConsumer`
 
 Shares endpoint state between EPP replicas by sending it directly to each
 peer over gRPC, with no external store. Each EPP publishes its local
@@ -17,7 +17,8 @@ The plugin does not support request-level coordination: `GetOrSet` returns
 
 Enable this Alpha plugin with `--allow-experimental-plugins=true`. The plugin
 needs peer discovery to find its peers, and EPP fails at startup when
-`dataLayer.discovery.peers` is not configured.
+`dataLayer.discovery.peers` is not configured or a cluster-free discovery
+plugin, such as `file-discovery`, selects endpoints.
 
 ```yaml
 plugins:
@@ -47,9 +48,10 @@ Parameters:
 
 - `port`: TCP port this EPP listens on for peer state. Required. It must match
   the `port` of the peer discovery plugin, which tells each EPP where to send.
-- `stateTTL`: Minimum time to keep each peer value after its last refresh.
-  The default is `2s`. For each state key, the receiver uses the larger of
-  `stateTTL` and its local `CrossReplicaSpec.StateTTL`. This is the key's TTL.
+- `stateTTL`: Minimum time to keep each peer value after its last refresh,
+  unless the peer deletes it or `maxEntriesPerKey` evicts it. The default is
+  `2s`. For each state key, the receiver uses the larger of `stateTTL` and its
+  local `CrossReplicaSpec.StateTTL`. This is the key's TTL.
 - `refreshInterval`: Longest time between two sends of an unchanged value.
   Defaults to `100ms` and must be shorter than `stateTTL`.
 - `acceptAnyAddress`: Accept connections from addresses outside the peer set.
@@ -58,6 +60,24 @@ Parameters:
   source address, such as Istio in REDIRECT mode (`127.0.0.6`), or when the
   network masquerades pod traffic. Istio TPROXY mode keeps the pod IP and
   does not need it.
+- `protocolVersion`: Outbound peer sync protocol (`v1` or `v2`). Defaults to
+  `v1`. The listener accepts both `v1` and `v2`. With `v2`, a replica tries the
+  bidirectional protobuf `v2` stream first and falls back to `v1` only when the
+  peer reports `v2` is unsupported. Transport errors retry `v2` without
+  downgrading.
+- `maxEntriesPerKey`: Most endpoints with retained peer values under one state
+  key. An endpoint counts once, however many replicas sent a value for it.
+  Defaults to `16384`; `0` selects the default and a negative value is rejected.
+  Set it above the number of endpoints in the pool, and above the number of
+  priority bands when flow control shares band demand, which uses one ID per
+  band. An ID that is no longer published, but was not deleted, counts until it
+  expires. A peer that connects receives snapshot values sent up to one TTL ago
+  and times them from arrival, so leave room for up to two TTLs of such IDs.
+  Sequenced windows have no such age limit: every reconnect sends all of them
+  again until the sender deletes them, so leave room for every ID that was not
+  deleted. A key at the limit evicts old snapshot values but ignores new
+  sequenced windows; see [State Model](#state-model). An evicted band counts as
+  no peer demand, which can end the holdback of lower-priority requests early.
 
 ### Publisher timing
 
@@ -103,8 +123,75 @@ rather than removing the entry, so off-path importers observe the empty state
 while preserving already-imported local index entries across primary failover.
 `Delete` clears the snapshot so `PeerSnapshot` returns `ok=false`.
 
+`maxEntriesPerKey` works differently for the two kinds of state key.
+
+A key with snapshot values evicts. The EPP applies a whole message and then, if
+the key holds more endpoints than the limit, removes those closest to expiry,
+with the values of all their replicas. Until then the key can exceed the limit
+by the new endpoints in that one message, which the message size limit bounds.
+The endpoint whose newest value arrived first goes first, and the endpoint ID
+breaks a tie. The pass leaves the limit minus 1/16 of it, so a limit below 16
+trims to the limit itself. An evicted endpoint behaves as an expired one: `Get`
+returns the local value and `PeerSnapshot` reports an empty aggregate. Its
+version is new only if the aggregate held a peer value before.
+
+A key with sequenced windows, such as the one of `approx-prefix-cache-producer`,
+never evicts. At the limit it ignores endpoints it does not hold yet: it stores
+nothing for them and requests no repair. Endpoints it holds keep updating, from
+any peer. When an endpoint expires or this EPP deletes it, the next refresh of a
+waiting endpoint takes the slot and requests one repair from `base`.
+
+A window that a peer deleted, that a leaving peer withdrew, or that exceeded a
+storage limit leaves a small record without its data. The record stops delayed
+pages from restoring the window. It keeps the endpoint's slot until a newer
+epoch replaces it, the key's TTL expires, or this EPP deletes the endpoint. Each
+peer replica that deletes within the key's TTL leaves its own record for up to
+the limit's number of endpoints. There are at most 64 peers at a time, but peer
+restarts within one TTL can take the records past 64 per endpoint.
+
+An endpoint ignored at the limit leaves no such record. If its peer deletes it
+and a slot then opens, a delayed page can restore the deleted window for at most
+the key's TTL.
+
+While the live endpoints outnumber the limit, peer load is under-counted. Some
+endpoints count local state only. For snapshot values, which ones can change
+with every message, and an evicted endpoint returns with a later message only if
+it survives that message's pass. Peers that keep resending the same single
+message keep the same ones, with every peer's value. A retained endpoint can
+count only some peers when peers publish different endpoints or one snapshot
+spans several messages. The limit counts every ID under a key, so priority bands
+or rendezvous clusters above it are under-counted like endpoints. Evictions and
+ignored endpoints are logged at most once every 30 s across all state keys. The
+limit does not bound the values this EPP publishes itself, which stay until
+`Delete`.
+
+For an endpoint this EPP has not sent under a state key, `Get` returns the local
+value and `PeerSnapshot` returns `ok=false`.
+
 Values are encoded with `encoding/gob` and decoded into the type supplied by
-the local contributor, as with the Redis syncer. An EPP keeps a peer's value
+the local contributor, as with the Redis syncer. With `protocolVersion` set to
+`v2`, a `SequencedValue` (such as `approx-prefix-cache-producer`) uses
+incremental sync. The sender tracks changes from each window's `base` and `tip`
+without encoding the value. A `v2` peer that advertises `CAPABILITY_SEQUENCED`
+and accepts at least 1 MiB plus 64 KiB frames receives only new elements. An
+unchanged window sends an empty marker every `refreshInterval` to renew its TTL
+without prompt bytes. The sender encodes `encoding/gob` snapshots for a
+sequenced key only when a `v1` or snapshot-only `v2` link exists.
+
+Sequenced windows use a 16 MiB per-window limit with 64 bytes per slot (at most
+262,144 slots). The receiver also caps sequenced storage at 128 MiB per peer
+and 1 GiB total across peers. At 502,048 charged bytes per window (32 prompts
+totaling 500,000 bytes plus 64 bytes per slot), those limits hold 267 windows
+per peer and 2,138 windows total (21 peers of 100 endpoints).
+
+A window above 16 MiB fails to publish on the sender. On the receiver, a limit
+rejection or peer `Delete` drops that epoch until a newer epoch arrives or the
+key's TTL expires. After expiry, the next marker ahead of the cursor requests
+repair from `base`. Before `HelloAck` finishes, the sender skips queueing
+sequenced windows on that link. `Delete` still queues on the link so deletes
+survive reconnect while the link queue has room.
+
+An EPP keeps a peer's value
 only for an endpoint it has sent itself under the same state key. A value that
 arrives before that is dropped, and the peer sends it again within
 `refreshInterval`. An EPP tracks up to 64 peers. When all slots are full, it
@@ -114,17 +201,27 @@ drops messages from other peers. A silent peer releases its slot after
 ## Connections
 
 Each EPP serves one gRPC listener on `port` and keeps one client connection
-and one stream per discovered peer, on which it sends its messages; the peer
-never replies. A peer that stops reading its stream blocks only the link to
-that peer. The link queues at most 256 messages or 8 MiB and drops new ones
-beyond that; each value is resent within `refreshInterval` of the link
-draining.
+and one stream per discovered peer. On `v1`, the peer never replies. On `v2`,
+the peer replies with `HelloAck` to negotiate capabilities and frame size. It
+also sends `RepairRequest` frames on the same stream when a sequenced window
+has a gap. The sender writes repair pages directly to the stream. It sends at
+most 4 queued live frames between pending repair pages, so continuous live
+traffic cannot starve repairs. A
+peer that stops reading its stream blocks only the link to that peer. The link
+queues at most 256 messages or 8 MiB on `v1` (8.5 MiB on `v2`) and drops new
+ones beyond that. Snapshot values are resent within `refreshInterval` of the
+link draining. For sequenced windows, the next marker exposes a dropped page
+and the peer requests a repair.
 
-A message is at most 1 MiB. `SetBatch` splits the values it sends across
-messages that fit; a value whose encoding does not fit in one message is not
-sent, and its endpoint reports an error. A received message over 1 MiB ends its
-stream, and a received message that does not decode is skipped while its stream
-stays open. Each incoming connection is set up on its own with a 5 s limit, so
+A `v1` message is at most 1 MiB, and a `v2` message is at most 1 MiB plus
+64 KiB for protobuf framing headroom. `SetBatch` splits the values it sends
+across messages that fit. A non-sequenced value (or a sequenced value sent to a
+`v1` or snapshot-only `v2` peer) whose encoding does not fit in one message is
+not sent, and its endpoint reports an error. A sequenced `v2` peer receives
+windows split across multiple `SequenceBatch` frames up to the 16 MiB window
+limit. A received message over its
+protocol limit ends its stream, and a received message that does not decode is
+skipped while its stream stays open. Each incoming connection is set up on its own with a 5 s limit, so
 a client that connects and sends nothing holds only its own connection. An EPP
 accepts at most 64 connections with one stream each, so it receives at most 64
 messages at once.
@@ -141,13 +238,20 @@ the peer set; a new connection from that replica is refused.
 
 The peer set comes from peer discovery and is read every 50 ms:
 
-- A new peer gets a link, and each time a link's stream opens every value is
-  resent to all peers on the next publish.
+- A new peer gets a link. When a link's stream opens, the link first sends that
+  peer every snapshot value last sent under each state key, skipping values as
+  old as the key's TTL, and only then its queue. A sequenced `v2` link gets one
+  batch of markers in place of its sequenced keys' snapshots. Messages queued
+  while the stream was down are dropped, except Deletes, which go first. Other
+  peers get nothing extra.
 - A peer that leaves the peer set loses its link. A replica can still send
   updates while it drains after SIGTERM, on connections already accepted. It
   cannot open a new connection, so a replica that starts during the drain, or
-  loses its connection to the draining replica, does not count its values. Each
-  value expires independently.
+  loses its connection to the draining replica, does not count its values.
+- After requests drain, the replica sends a best-effort `Leaving` message on
+  each open `v2` stream. The receiver removes that replica's values across all
+  state keys and frees its peer slot immediately. On `v1`, or if the receiver
+  misses or ignores `Leaving`, each value expires independently.
 - A lost connection is redialed with backoff of at most 1 s, so a restarted
   peer on the same address gets every value within about a second.
 - A connection on which the peer acknowledges nothing for 15 s, 10 s of
@@ -191,7 +295,10 @@ can reach `port` can, and network isolation is the only control. Unless
 `acceptAnyAddress` is set, the listener refuses every source that is not a
 peer's IP, so do not point probes or debugging clients at `port`.
 
-The plugin binds `port` when it is created, so a port in use fails EPP startup.
+The plugin binds `port` when the EPP starts, even when only
+`flowControl.crossReplica` names it or no data-layer plugin contributes state.
+`--validate-config` checks the port number without binding it, so a port in
+use passes validation and fails EPP startup.
 Peers that are not reachable yet do not prevent startup: their links connect
 when the peer listens. Before the first message from a peer an EPP counts local
 state only for it.
@@ -205,3 +312,4 @@ retransmits on the open connection, which can take several seconds.
 
 - [Plugins Index](../../../README.md)
 - [Peer Discovery](../../../../../../../docs/peer-discovery.md)
+- [Sequenced lag and repair metrics](../../../../../../../docs/metrics.md#p2p-syncer-v2-sequenced-lag-and-repair)

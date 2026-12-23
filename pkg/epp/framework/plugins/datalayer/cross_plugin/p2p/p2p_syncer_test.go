@@ -21,17 +21,26 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net"
 	"net/netip"
+	"runtime"
 	"runtime/pprof"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	"weak"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -44,7 +53,9 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
 
 const (
@@ -105,6 +116,8 @@ func (p *staticPeers) Peers() []fwkdl.PeerMetadata {
 	defer p.mu.Unlock()
 	return append([]fwkdl.PeerMetadata(nil), p.peers...)
 }
+
+func (p *staticPeers) SelfID() types.NamespacedName { return types.NamespacedName{} }
 
 func (p *staticPeers) set(peers ...fwkdl.PeerMetadata) {
 	p.mu.Lock()
@@ -219,14 +232,18 @@ func TestFactoryConfiguration(t *testing.T) {
 		params               string
 		wantErr              string
 		wantAcceptAnyAddress bool
+		wantMaxEntries       int
 	}{
 		{name: "port required", params: `{}`, wantErr: "'port' parameter is required"},
 		{name: "port out of range", params: `{"port": "70000"}`, wantErr: "port must be in the range"},
 		{name: "unknown field", params: `{"port": "` + freePort + `", "address": "x"}`, wantErr: "invalid parameters"},
 		{name: "invalid stateTTL", params: `{"port": "` + freePort + `", "stateTTL": "soon"}`, wantErr: "invalid stateTTL"},
 		{name: "refresh not shorter than stateTTL", params: `{"port": "` + freePort + `", "stateTTL": "1s", "refreshInterval": "1s"}`, wantErr: "must be shorter than stateTTL"},
-		{name: "valid", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms"}`},
-		{name: "accept_any_address", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "acceptAnyAddress": true}`, wantAcceptAnyAddress: true},
+		{name: "valid", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms"}`, wantMaxEntries: defaultMaxEntriesPerKey},
+		{name: "accept_any_address", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "acceptAnyAddress": true}`, wantAcceptAnyAddress: true, wantMaxEntries: defaultMaxEntriesPerKey},
+		{name: "max_entries_per_key", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "maxEntriesPerKey": 7}`, wantMaxEntries: 7},
+		{name: "zero_max_entries_per_key", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "maxEntriesPerKey": 0}`, wantMaxEntries: defaultMaxEntriesPerKey},
+		{name: "negative_max_entries_per_key", params: `{"port": "` + freePort + `", "maxEntriesPerKey": -1}`, wantErr: "maxEntriesPerKey must not be negative"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -243,6 +260,7 @@ func TestFactoryConfiguration(t *testing.T) {
 			assert.Equal(t, 50*time.Millisecond, syncer.refreshInterval)
 			assert.Equal(t, P2PSyncerType, syncer.TypedName().Type)
 			assert.Equal(t, tt.wantAcceptAnyAddress, syncer.acceptAnyAddress)
+			assert.Equal(t, tt.wantMaxEntries, syncer.maxEntriesPerKey)
 		})
 	}
 }
@@ -339,6 +357,163 @@ func TestKeyTakesItsTypeFromTheFirstEndpointWithAValue(t *testing.T) {
 	require.NoError(t, err)
 	a.syncer.apply(testStateKey, envelope{Replica: "peer-1", Pod: "peer", Values: map[string][]byte{testEndpointID: value}}, time.Now())
 	assert.Equal(t, int64(4), a.requests(testEndpointID), "a peer value decodes into the registered type")
+}
+
+func TestSequencedDecoderReleasesFirstWindowAfterDelete(t *testing.T) {
+	for _, protocol := range []string{protocolVersionV1, protocolVersionV2} {
+		t.Run(protocol, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+			s.protocolVersion = protocol
+			var payload weak.Pointer[uint64]
+			spec := h.spec()
+			spec.Read = func(string) fwkdl.Cloneable {
+				prompt := make([]uint64, 128)
+				payload = weak.Make(&prompt[0])
+				return makePrefixSet(0, prompt)
+			}
+			require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+			_, _, ok := s.PeerSnapshot(spec, testEndpointID)
+			require.True(t, ok)
+			require.NoError(t, s.Delete(t.Context(), spec.StateKey, testEndpointID))
+			runtime.GC()
+			assert.Nil(t, payload.Value(), "the decoder retained the first prompt")
+			runtime.KeepAlive(s)
+		})
+	}
+}
+
+func TestSequencedDecoderReleasesRejectedFirstWindow(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+	s.seqLimits.window = sequencedElementOverhead
+	var payload weak.Pointer[uint64]
+	spec := h.spec()
+	spec.Read = func(string) fwkdl.Cloneable {
+		prompt := make([]uint64, 128)
+		payload = weak.Make(&prompt[0])
+		return makePrefixSet(0, prompt)
+	}
+	require.ErrorIs(t, s.Set(t.Context(), spec, testEndpointID), errSequencedWindowTooLarge)
+	_, _, ok := s.PeerSnapshot(spec, testEndpointID)
+	require.False(t, ok)
+	runtime.GC()
+	assert.Nil(t, payload.Value(), "the decoder retained the first prompt")
+	runtime.KeepAlive(s)
+}
+
+type failingSequence struct {
+	*attrprefix.PrefixHashSet
+	err error
+}
+
+func (f *failingSequence) NewSequence(uint64, [][]byte) (fwkdl.SequencedValue, error) {
+	return nil, f.err
+}
+
+func TestSequencedDecoderRegistrationFailure(t *testing.T) {
+	cases := []struct {
+		name      string
+		returnErr error
+		wantErr   error
+	}{
+		{name: "error", returnErr: io.ErrUnexpectedEOF, wantErr: io.ErrUnexpectedEOF},
+		{name: "nil_prototype", wantErr: errNilDecoderPrototype},
+	}
+	for _, protocol := range []string{protocolVersionV1, protocolVersionV2} {
+		for _, tc := range cases {
+			t.Run(protocol+"_"+tc.name, func(t *testing.T) {
+				s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+				s.protocolVersion = protocol
+				link := &peerLink{}
+				if protocol == protocolVersionV2 {
+					link = newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
+				} else {
+					link.setProtocol(linkProtocolV1)
+				}
+				q := link.queue.Load()
+				s.linkList.Store(&[]*peerLink{link})
+
+				spec := h.spec()
+				spec.Read = func(string) fwkdl.Cloneable {
+					return &failingSequence{PrefixHashSet: makePrefixSet(0, []uint64{1}), err: tc.returnErr}
+				}
+				ids := []string{"x/a", "x/b"}
+				failures := s.SetBatch(t.Context(), spec, ids, time.Second)
+				for _, id := range ids {
+					require.ErrorIs(t, failures[id], tc.wantErr)
+					_, _, ok := s.PeerSnapshot(spec, id)
+					assert.False(t, ok)
+				}
+				assert.Empty(t, q.ch, "failed registration must not publish")
+
+				spec = h.spec()
+				require.Empty(t, s.SetBatch(t.Context(), spec, ids, time.Second))
+				assert.NotEmpty(t, q.ch, "retry must publish")
+				now := time.Now()
+				if protocol == protocolVersionV2 {
+					active, _ := s.applySequenceBatchV2(spec.StateKey, "peer-1", "peer", []*v2pb.SequencePage{{
+						EndpointId: "x/a", Epoch: 1, Base: 0, Start: 0, Elements: [][]byte{encodePrompt(42)},
+					}}, 0, now)
+					require.True(t, active)
+				} else {
+					raw, err := crossreplica.EncodeValue(makePrefixSet(0, []uint64{42}))
+					require.NoError(t, err)
+					s.apply(spec.StateKey, envelope{Replica: "peer-1", Values: map[string][]byte{"x/a": raw}}, now)
+				}
+				peer, _, ok := s.PeerSnapshot(spec, "x/a")
+				require.True(t, ok, "a later publish can register x/a")
+				assert.Equal(t, [][]uint64{{42}}, peer.(*attrprefix.PrefixHashSet).Prompts)
+				_, _, ok = s.PeerSnapshot(spec, "x/b")
+				assert.True(t, ok, "a later publish can register x/b")
+			})
+		}
+	}
+}
+
+type checkedSequence struct {
+	*attrprefix.PrefixHashSet
+	onNew func()
+}
+
+func (c *checkedSequence) NewSequence(base uint64, elems [][]byte) (fwkdl.SequencedValue, error) {
+	c.onNew()
+	empty, err := c.PrefixHashSet.NewSequence(base, elems)
+	if err != nil {
+		return nil, err
+	}
+	return &checkedSequence{PrefixHashSet: empty.(*attrprefix.PrefixHashSet), onNew: c.onNew}, nil
+}
+
+func TestSequencedDecoderReusedOutsideLocks(t *testing.T) {
+	for _, protocol := range []string{protocolVersionV1, protocolVersionV2} {
+		t.Run(protocol, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+			s.protocolVersion = protocol
+			calls := 0
+			spec := h.spec()
+			spec.Read = func(string) fwkdl.Cloneable {
+				return &checkedSequence{
+					PrefixHashSet: makePrefixSet(0, []uint64{1}),
+					onNew: func() {
+						calls++
+						if s.sendMu.TryLock() {
+							s.sendMu.Unlock()
+						} else {
+							t.Error("publisher holds sendMu during NewSequence")
+						}
+						if s.recvMu.TryLock() {
+							s.recvMu.Unlock()
+						} else {
+							t.Error("publisher holds recvMu during NewSequence")
+						}
+					},
+				}
+			}
+			require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+			require.NoError(t, s.Delete(t.Context(), spec.StateKey, testEndpointID))
+			require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+			assert.Equal(t, 1, calls, "existing decoder must be reused across delete and republish")
+		})
+	}
 }
 
 type checkedValue struct {
@@ -452,7 +627,7 @@ func TestUnchangedValueIsResentOnlyAfterRefreshInterval(t *testing.T) {
 	receivedAt := func() time.Time {
 		b.syncer.recvMu.Lock()
 		defer b.syncer.recvMu.Unlock()
-		return b.syncer.received[testStateKey][testEndpointID][a.syncer.replicaID].receivedAt
+		return b.syncer.received[testStateKey][testEndpointID].byReplica[a.syncer.replicaID].receivedAt
 	}
 	first := receivedAt()
 	for range 5 {
@@ -515,6 +690,111 @@ func TestExpiryUsesTheLongerTTLPerStateKey(t *testing.T) {
 	assert.Zero(t, requests(long))
 	_, expired, _ := s.PeerSnapshot(long, testEndpointID)
 	assert.Greater(t, expired, version)
+}
+
+func TestMaxEntriesPerKeyEvictsTheEndpointClosestToExpiry(t *testing.T) {
+	apply := map[string]func(s *P2PSyncer, replica, endpointID string, raw []byte, now time.Time){
+		protocolVersionV1: func(s *P2PSyncer, replica, endpointID string, raw []byte, now time.Time) {
+			s.apply(testStateKey, envelope{Replica: replica, Values: map[string][]byte{endpointID: raw}}, now)
+		},
+		protocolVersionV2: func(s *P2PSyncer, replica, endpointID string, raw []byte, now time.Time) {
+			s.applySnapshotV2(testStateKey, replica, replica, []*v2pb.EndpointValue{{EndpointId: endpointID, Payload: raw}}, nil, 0, now)
+		},
+	}
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	for version, send := range apply {
+		t.Run(version, func(t *testing.T) {
+			s := newP2PSyncer(t.Context(), "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+			s.maxEntriesPerKey = 2
+			r := &replica{syncer: s, loads: newLoads()}
+			for _, id := range []string{"x/1", "x/2", "x/3"} {
+				r.loads.set(id, 1)
+				require.NoError(t, s.Set(t.Context(), r.loads.spec(), id))
+			}
+			now := time.Now()
+			at := func(seconds int) time.Time { return now.Add(time.Duration(seconds) * time.Second) }
+
+			send(s, "b", "x/1", raw, at(0))
+			send(s, "b", "x/2", raw, at(1))
+			send(s, "c", "x/1", raw, at(2))
+			require.Equal(t, []int64{11, 6, 1}, []int64{r.requests("x/1"), r.requests("x/2"), r.requests("x/3")},
+				"a second replica's value for an endpoint does not count toward the limit")
+			_, before, _ := s.PeerSnapshot(r.loads.spec(), "x/2")
+
+			// x/1 holds the oldest value, but its newest one outlives x/2.
+			send(s, "b", "x/3", raw, at(3))
+			assert.Len(t, s.received[testStateKey], 2)
+			assert.Equal(t, []int64{11, 1, 6}, []int64{r.requests("x/1"), r.requests("x/2"), r.requests("x/3")})
+			peer, after, ok := s.PeerSnapshot(r.loads.spec(), "x/2")
+			require.True(t, ok)
+			assert.Zero(t, peer.(*attrconcurrency.InFlightLoad).Requests)
+			assert.Greater(t, after, before, "importers see the eviction as a new version")
+
+			// The next resend brings x/2 back in place of x/1.
+			send(s, "b", "x/2", raw, at(4))
+			assert.Len(t, s.received[testStateKey], 2)
+			assert.Equal(t, []int64{1, 6, 6}, []int64{r.requests("x/1"), r.requests("x/2"), r.requests("x/3")})
+		})
+	}
+}
+
+func TestMaxEntriesPerKeyHoldsForOneMessage(t *testing.T) {
+	const limit, sent = 32, 100
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+	s.maxEntriesPerKey = limit
+	r := &replica{syncer: s, loads: newLoads()}
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	values := map[string][]byte{}
+	for i := range sent {
+		id := "x/" + strconv.Itoa(i)
+		values[id] = raw
+		require.NoError(t, s.Set(t.Context(), r.loads.spec(), id))
+	}
+	s.apply(testStateKey, envelope{Replica: "b", Values: values}, time.Now())
+
+	counted := 0
+	for id := range values {
+		if r.requests(id) == 5 {
+			counted++
+		}
+	}
+	assert.Len(t, s.received[testStateKey], counted, "only retained endpoints count peer state")
+	// One pass after the message leaves limit - limit/16 endpoints.
+	assert.Equal(t, 30, counted)
+	// All values arrived together, so the highest endpoint IDs survive.
+	for _, id := range slices.Sorted(maps.Keys(values))[sent-30:] {
+		assert.Equal(t, int64(5), r.requests(id), id)
+	}
+}
+
+func TestUnownedKeysReadAsLocalOnly(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	loads := newLoads()
+	loads.set(testEndpointID, 2)
+	owned, unregistered := loads.spec(), loads.spec()
+	unregistered.StateKey = "unregistered"
+	require.NoError(t, s.Set(t.Context(), owned, "x/other"))
+
+	for name, spec := range map[string]fwkdl.CrossReplicaSpec{
+		"unregistered_state_key":           unregistered,
+		"unsent_endpoint_under_registered": owned,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s.apply(spec.StateKey, envelope{Replica: "b", Values: map[string][]byte{testEndpointID: raw}}, time.Now())
+			value, ok, err := s.Get(t.Context(), spec, testEndpointID)
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, int64(2), value.(*attrconcurrency.InFlightLoad).Requests)
+			peer, version, ok := s.PeerSnapshot(spec, testEndpointID)
+			assert.Nil(t, peer)
+			assert.Zero(t, version)
+			assert.False(t, ok)
+		})
+	}
 }
 
 func TestRetainedValuesCountTowardPeerLimit(t *testing.T) {
@@ -588,6 +868,65 @@ func TestJoiningPeerReceivesStateBeforeRefresh(t *testing.T) {
 	c := newReplica(t, "c", 30*time.Second, 10*time.Second)
 	mesh(a, b, c)
 	publishUntil(t, func() bool { return c.requests(testEndpointID) == 3 }, a, b, c)
+}
+
+func TestJoiningAndRestartingPeerDoesNotResendToExistingPeers(t *testing.T) {
+	const sentinel = "x/sentinel"
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	mesh(a, b)
+	endpoints := []string{testEndpointID, sentinel}
+	publishBoth := func(c require.TestingT, r *replica) {
+		require.Empty(c, r.syncer.SetBatch(t.Context(), r.loads.spec(), endpoints, time.Second))
+	}
+
+	a.loads.set(testEndpointID, 5)
+	a.loads.set(sentinel, 1)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		publishBoth(c, a)
+		publishBoth(c, b)
+		assert.Equal(c, int64(5), b.requests(testEndpointID))
+		assert.Equal(c, int64(1), b.requests(sentinel))
+	}, eventually, tick)
+
+	receivedAt := func() time.Time {
+		b.syncer.recvMu.Lock()
+		defer b.syncer.recvMu.Unlock()
+		return b.syncer.received[testStateKey][testEndpointID].byReplica[a.syncer.replicaID].receivedAt
+	}
+	firstRecv := receivedAt()
+
+	// Joining peer c receives a's state without triggering a resend of testEndpointID to b.
+	c := newReplica(t, "c", 30*time.Second, 10*time.Second)
+	mesh(a, b, c)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		publishBoth(col, a)
+		publishBoth(col, c)
+		assert.Equal(col, int64(5), c.requests(testEndpointID))
+	}, eventually, tick)
+	a.loads.set(sentinel, 2)
+	publishBoth(t, a)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		assert.Equal(col, int64(2), b.requests(sentinel))
+	}, eventually, tick)
+	assert.True(t, receivedAt().Equal(firstRecv), "joining peer must not trigger a resend to an existing peer")
+
+	// Restarting peer c on the same address also leaves b without a resend.
+	addr := c.address()
+	c.syncer.close()
+	restarted := newReplicaAt(t, "c", addr, 30*time.Second, 10*time.Second)
+	restarted.peers.set(peerOf("a", a.address()), peerOf("b", b.address()))
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		publishBoth(col, a)
+		publishBoth(col, restarted)
+		assert.Equal(col, int64(5), restarted.requests(testEndpointID))
+	}, eventually, tick)
+	a.loads.set(sentinel, 3)
+	publishBoth(t, a)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		assert.Equal(col, int64(3), b.requests(sentinel))
+	}, eventually, tick)
+	assert.True(t, receivedAt().Equal(firstRecv), "restarting peer must not trigger a resend to an existing peer")
 }
 
 func TestGetOrSetReturnsCoordinationUnsupported(t *testing.T) {
@@ -969,28 +1308,279 @@ func TestBatchOverMessageLimitIsSplitAndFailsOnlyValuesThatDoNotFit(t *testing.T
 	}, eventually, tick)
 }
 
-func TestValuesQueuedWhileAStreamOpensStayDue(t *testing.T) {
-	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	a.syncer.sendMu.Lock()
-	resends := a.syncer.resends
-	a.syncer.sendMu.Unlock()
-	a.syncer.resendAll()
-	a.syncer.recordSent(testStateKey, map[string][]byte{testEndpointID: {1}}, map[string]error{}, time.Now(), resends)
+// sentFrames is a stream that records the messages syncLink sends.
+type sentFrames struct {
+	grpc.ClientStream
+	frames [][]byte
+}
 
-	a.syncer.sendMu.Lock()
-	defer a.syncer.sendMu.Unlock()
-	assert.True(t, a.syncer.sent[testStateKey][testEndpointID].sentAt.IsZero(), "the stream that opened still gets the value")
+func (f *sentFrames) SendMsg(m any) error {
+	f.frames = append(f.frames, m.([]byte))
+	return nil
+}
+
+// releasingStream records whether the first message is still in memory when the
+// third one is sent.
+type releasingStream struct {
+	grpc.ClientStream
+	sent     int
+	first    weak.Pointer[byte]
+	retained bool
+	failErr  error
+}
+
+func (r *releasingStream) SendMsg(m any) error {
+	msg := m.([]byte)
+	switch r.sent {
+	case 0:
+		r.first = weak.Make(&msg[0])
+	case 2:
+		runtime.GC()
+		r.retained = r.first.Value() != nil
+	}
+	r.sent++
+	return r.failErr
+}
+
+func decodeEnvelope(t *testing.T, msg []byte) envelope {
+	t.Helper()
+	var env envelope
+	require.NoError(t, gob.NewDecoder(bytes.NewReader(msg)).Decode(&env))
+	return env
+}
+
+func encodedLoad(t *testing.T, requests int64) []byte {
+	t.Helper()
+	value, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: requests})
+	require.NoError(t, err)
+	return value
+}
+
+func TestSyncLinkReplacesQueuedValuesOnItsLinkOnly(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.loads.set(testEndpointID, 3)
+	a.publish(t)
+	healthy, reopened := &peerLink{}, &peerLink{}
+	healthyQueue := healthy.setProtocol(linkProtocolV1)
+	reopenedQueue := reopened.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{healthy, reopened})
+	for _, requests := range []int64{4, 5} {
+		a.loads.set(testEndpointID, requests)
+		a.publish(t)
+	}
+	require.Len(t, reopenedQueue.ch, 2)
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, reopened))
+	require.Len(t, stream.frames, 1)
+	assert.Equal(t, encodedLoad(t, 5), decodeEnvelope(t, stream.frames[0]).Values[testEndpointID])
+	assert.Empty(t, reopenedQueue.ch, "values queued while the stream was down are dropped")
+	assert.Zero(t, reopenedQueue.bytes.Load())
+	assert.Len(t, healthyQueue.ch, 2, "the other link keeps its queue")
+
+	a.loads.set(testEndpointID, 6)
+	a.publish(t)
+	require.Len(t, reopenedQueue.ch, 1, "a value set after the sync is queued behind it")
+	assert.Equal(t, encodedLoad(t, 6), decodeEnvelope(t, (<-reopenedQueue.ch).data).Values[testEndpointID])
+}
+
+func TestSyncLinkReleasesEachMessageOnceSent(t *testing.T) {
+	links := map[string]*peerLink{"v1": {}, "v2": newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
+	links["v1"].setProtocol(linkProtocolV1)
+	for name, link := range links {
+		t.Run(name, func(t *testing.T) {
+			a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+			values := make(map[string][]byte)
+			for i := range 4 {
+				// Two values exceed either protocol's limit, so each message holds one.
+				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
+			}
+			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+
+			stream := &releasingStream{}
+			require.NoError(t, a.syncer.syncLink(stream, link))
+			require.Equal(t, 4, stream.sent)
+			assert.False(t, stream.retained, "a sent message is held while later ones are encoded")
+		})
+	}
+}
+
+func TestSyncLinkStopsEncodingOnSendError(t *testing.T) {
+	boom := errors.New("stream closed")
+	links := map[string]*peerLink{"v1": {}, "v2": newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
+	links["v1"].setProtocol(linkProtocolV1)
+	for name, link := range links {
+		t.Run(name, func(t *testing.T) {
+			a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+			values := make(map[string][]byte)
+			for i := range 8 {
+				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
+			}
+			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			stream := &releasingStream{failErr: boom}
+			err := a.syncer.syncLink(stream, link)
+			runtime.ReadMemStats(&after)
+			require.ErrorIs(t, err, boom)
+			require.Equal(t, 1, stream.sent)
+
+			var fullBefore, fullAfter runtime.MemStats
+			runtime.ReadMemStats(&fullBefore)
+			require.NoError(t, a.syncer.syncLink(&releasingStream{}, link))
+			runtime.ReadMemStats(&fullAfter)
+			assert.Less(t, after.TotalAlloc-before.TotalAlloc, (fullAfter.TotalAlloc-fullBefore.TotalAlloc)/2)
+		})
+	}
+}
+
+func TestSyncLinkReturnsV2SingleFrameSendError(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.publish(t)
+	link := newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)
+
+	require.ErrorIs(t, a.syncer.syncLink(&brokenStream{}, link), io.EOF)
+}
+
+func TestEncodeValuesDoesNotEncodeValuesThatCannotFit(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	failures := make(map[string]error)
+	allocated := func(values map[string][]byte) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		require.NoError(t, a.syncer.encodeValues(testStateKey, values, failures, func([]byte) error { return nil }))
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	values := make(map[string][]byte)
+	var apart uint64
+	for i := range 8 {
+		endpointID := fmt.Sprintf("x/%d", i)
+		values[endpointID] = make([]byte, maxMessageBytes*3/5)
+		apart += allocated(map[string][]byte{endpointID: values[endpointID]})
+	}
+	together := allocated(values)
+	require.Empty(t, failures)
+	assert.Less(t, together, apart*3/2, "each value is encoded once")
+}
+
+func TestSyncLinkSkipsValuesAsOldAsTheirTTL(t *testing.T) {
+	const stateTTL = 30 * time.Second
+	a := newReplica(t, "a", stateTTL, 10*time.Second)
+	const longKey = fwkdl.StateKey("long")
+	require.NoError(t, a.syncer.registerSpec(fwkdl.CrossReplicaSpec{StateKey: longKey, StateTTL: 2 * stateTTL}, &attrconcurrency.InFlightLoad{}))
+	now := time.Now()
+	none := map[string]error{}
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, none, now.Add(-stateTTL))
+	// x/recorded is recorded but not queued yet, as between recordSent and
+	// enqueue in SetBatch.
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/recorded": {2}}, none, now)
+	a.syncer.recordSent(longKey, map[string][]byte{"x/long-ttl": {3}}, none, now.Add(-stateTTL))
+	link := &peerLink{}
+	link.setProtocol(linkProtocolV1)
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	got := map[string]map[string][]byte{}
+	for _, frame := range stream.frames {
+		env := decodeEnvelope(t, frame)
+		got[env.Key] = env.Values
+	}
+	assert.Equal(t, map[string]map[string][]byte{
+		string(testStateKey): {"x/recorded": {2}},
+		string(longKey):      {"x/long-ttl": {3}},
+	}, got)
+}
+
+func TestSyncLinkSendsQueuedDeletesBeforeValues(t *testing.T) {
+	const deleted, recreated = "x/deleted", "x/recreated"
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.loads.set(deleted, 1)
+	a.loads.set(recreated, 2)
+	require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{deleted, recreated}, time.Second))
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, deleted))
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, recreated))
+	a.loads.set(recreated, 3)
+	require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{recreated}, time.Second))
+	require.Len(t, q.ch, 3)
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	require.Len(t, stream.frames, 3)
+	assert.Equal(t, []string{deleted}, decodeEnvelope(t, stream.frames[0]).Deleted)
+	assert.Equal(t, []string{recreated}, decodeEnvelope(t, stream.frames[1]).Deleted)
+	assert.Equal(t, map[string][]byte{recreated: encodedLoad(t, 3)}, decodeEnvelope(t, stream.frames[2]).Values,
+		"the value set after its Delete follows it, and the deleted one is not sent")
+	assert.Empty(t, q.ch)
+}
+
+// brokenStream fails after left messages.
+type brokenStream struct {
+	sentFrames
+	left int
+}
+
+func (b *brokenStream) SendMsg(m any) error {
+	if b.left == 0 {
+		return io.EOF
+	}
+	b.left--
+	return b.sentFrames.SendMsg(m)
+}
+
+func TestSyncLinkKeepsDeletesABrokenStreamDidNotSend(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	endpoints := []string{"x/first", "x/second", "x/third"}
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	for _, endpointID := range endpoints {
+		require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, endpointID))
+	}
+
+	require.ErrorIs(t, a.syncer.syncLink(&brokenStream{left: 1}, link), io.EOF)
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	require.Len(t, stream.frames, 2)
+	for i, endpointID := range endpoints[1:] {
+		assert.Equal(t, []string{endpointID}, decodeEnvelope(t, stream.frames[i]).Deleted)
+	}
+	assert.Zero(t, q.bytes.Load())
+}
+
+func TestSyncLinkDoesNotReplayValuesQueuedBeforeADroppedDelete(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	for requests := range int64(sendQueueLimit) {
+		a.loads.set(testEndpointID, requests+1)
+		a.publish(t)
+	}
+	require.Len(t, q.ch, sendQueueLimit)
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, testEndpointID))
+	require.Len(t, q.ch, sendQueueLimit, "the full queue drops the Delete")
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	assert.Empty(t, stream.frames, "no value queued before the Delete is replayed")
+	assert.Empty(t, q.ch)
 }
 
 func TestLinkQueueHoldsAtMostMaxQueuedBytes(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	link := &peerLink{queue: make(chan []byte, sendQueueLimit)}
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
 	a.syncer.linkList.Store(&[]*peerLink{link})
 	for range maxQueuedBytes/maxMessageBytes + 2 {
 		a.syncer.enqueue(make([]byte, maxMessageBytes))
 	}
-	assert.Len(t, link.queue, maxQueuedBytes/maxMessageBytes)
-	assert.Equal(t, int64(maxQueuedBytes), link.queuedBytes.Load())
+	assert.Len(t, q.ch, maxQueuedBytes/maxMessageBytes)
+	assert.Equal(t, int64(maxQueuedBytes), q.bytes.Load())
 }
 
 func TestReconcileAfterCloseOpensNoLinks(t *testing.T) {
@@ -1419,7 +2009,7 @@ func TestPeerSnapshotLifecycle(t *testing.T) {
 	receivedAt := func() time.Time {
 		b.syncer.recvMu.Lock()
 		defer b.syncer.recvMu.Unlock()
-		return b.syncer.received[testStateKey][testEndpointID][a.syncer.replicaID].receivedAt
+		return b.syncer.received[testStateKey][testEndpointID].byReplica[a.syncer.replicaID].receivedAt
 	}
 	firstRecv := receivedAt()
 	a.syncer.sendMu.Lock()
@@ -1506,5 +2096,184 @@ func BenchmarkSetToPeerGet(b *testing.B) {
 		for dst.requests(testEndpointID) != want {
 			src.publish(b)
 		}
+	}
+}
+
+// sendMessage applies one message from a peer, with adds in the given order for v2.
+func sendMessage(s *P2PSyncer, version, from string, adds, deletes []string, raw []byte, now time.Time) {
+	if version == protocolVersionV1 {
+		values := make(map[string][]byte, len(adds))
+		for _, id := range adds {
+			values[id] = raw
+		}
+		s.apply(testStateKey, envelope{Replica: from, Values: values, Deleted: deletes}, now)
+		return
+	}
+	values := make([]*v2pb.EndpointValue, 0, len(adds))
+	for _, id := range adds {
+		values = append(values, &v2pb.EndpointValue{EndpointId: id, Payload: raw})
+	}
+	s.applySnapshotV2(testStateKey, from, from, values, deletes, 0, now)
+}
+
+// limitedReplica publishes x/000 .. x/<local-1> with the given limit.
+func limitedReplica(ctx context.Context, t testing.TB, limit, local int) (*replica, []string) {
+	t.Helper()
+	s := newP2PSyncer(ctx, "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+	s.maxEntriesPerKey = limit
+	r := &replica{syncer: s, loads: newLoads()}
+	ids := make([]string, local)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("x/%03d", i)
+		require.NoError(t, s.Set(t.Context(), r.loads.spec(), ids[i]))
+	}
+	return r, ids
+}
+
+// Peers that resend the same full message keep every retained endpoint complete,
+// whatever the order inside the message.
+func TestMaxEntriesPerKeyKeepsAllPeersAcrossResends(t *testing.T) {
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	tests := []struct {
+		name    string
+		version string
+		limit   int
+		peers   []string
+		reverse bool
+	}{
+		{"v1_limit_2", protocolVersionV1, 2, []string{"b", "c"}, false},
+		{"v1_limit_32", protocolVersionV1, 32, []string{"b", "c"}, false},
+		{"v1_limit_32_three_peers", protocolVersionV1, 32, []string{"b", "c", "d"}, false},
+		{"v2_limit_2", protocolVersionV2, 2, []string{"b", "c"}, false},
+		{"v2_limit_2_reversed", protocolVersionV2, 2, []string{"b", "c"}, true},
+		{"v2_limit_32", protocolVersionV2, 32, []string{"b", "c"}, false},
+		{"v2_limit_32_three_peers", protocolVersionV2, 32, []string{"b", "c", "d"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, ids := limitedReplica(t.Context(), t, tt.limit, tt.limit+1)
+			adds := slices.Clone(ids)
+			if tt.reverse {
+				slices.Reverse(adds)
+			}
+			kept := tt.limit - tt.limit/16
+			now := time.Now()
+			for i := range 10 * len(tt.peers) {
+				sendMessage(r.syncer, tt.version, tt.peers[i%len(tt.peers)], adds, nil, raw, now.Add(time.Duration(i)*time.Second))
+				require.Len(t, r.syncer.received[testStateKey], kept)
+				want := int64(5 * min(i+1, len(tt.peers)))
+				for _, id := range ids[len(ids)-kept:] {
+					require.Equal(t, want, r.requests(id), "message %d, %s", i, id)
+				}
+			}
+		})
+	}
+}
+
+// The limit is applied to what a message leaves behind, not to each value in it.
+func TestMaxEntriesPerKeyAppliesToTheWholeMessage(t *testing.T) {
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	for _, version := range []string{protocolVersionV1, protocolVersionV2} {
+		for _, limit := range []int{2, 32} {
+			t.Run(fmt.Sprintf("%s_limit_%d_delete_and_add_at_the_limit", version, limit), func(t *testing.T) {
+				r, ids := limitedReplica(t.Context(), t, limit, limit+1)
+				now := time.Now()
+				for i, id := range ids[:limit] {
+					sendMessage(r.syncer, version, "b", []string{id}, nil, raw, now.Add(time.Duration(i)*time.Millisecond))
+				}
+				sendMessage(r.syncer, version, "b", ids[limit:], ids[:1], raw, now.Add(time.Second))
+				assert.Len(t, r.syncer.received[testStateKey], limit)
+				for _, id := range ids[1:] {
+					assert.Equal(t, int64(5), r.requests(id), id)
+				}
+			})
+		}
+		t.Run(version+"_trims_after_a_value_that_does_not_decode", func(t *testing.T) {
+			r, ids := limitedReplica(t.Context(), t, 2, 4)
+			values := map[string][]byte{ids[0]: raw, ids[1]: raw, ids[2]: raw, ids[3]: []byte("bad")}
+			if version == protocolVersionV1 {
+				r.syncer.apply(testStateKey, envelope{Replica: "b", Values: values}, time.Now())
+			} else {
+				evs := make([]*v2pb.EndpointValue, 0, len(ids))
+				for _, id := range ids {
+					evs = append(evs, &v2pb.EndpointValue{EndpointId: id, Payload: values[id]})
+				}
+				r.syncer.applySnapshotV2(testStateKey, "b", "b", evs, nil, 0, time.Now())
+			}
+			assert.Equal(t, ids[1:3], slices.Sorted(maps.Keys(r.syncer.received[testStateKey])))
+		})
+		// The documented limitation: an eviction drops every peer's value, so
+		// an endpoint that one peer sends again counts that peer only.
+		t.Run(version+"_counts_some_peers_only_when_they_publish_different_endpoints", func(t *testing.T) {
+			r, ids := limitedReplica(t.Context(), t, 2, 4)
+			now := time.Now()
+			sendMessage(r.syncer, version, "b", ids[:2], nil, raw, now)
+			sendMessage(r.syncer, version, "c", []string{ids[0], ids[2], ids[3]}, nil, raw, now.Add(time.Second))
+			sendMessage(r.syncer, version, "b", ids[:2], nil, raw, now.Add(2*time.Second))
+			assert.Equal(t, int64(5), r.requests(ids[0]), "both peers publish it, one counts")
+		})
+	}
+}
+
+// Readers must not see a peer value that the same message then deletes or evicts.
+func TestMaxEntriesPerKeyPublishesOnlyWhatAMessageKeeps(t *testing.T) {
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	for _, version := range []string{protocolVersionV1, protocolVersionV2} {
+		for _, tc := range []struct {
+			name              string
+			limit, sent, kept int
+			deletes           int
+		}{
+			{name: "limit_1_evicts", limit: 1, sent: 2, kept: 1},
+			{name: "limit_1_deletes", limit: 1, sent: 2, deletes: 1, kept: 1},
+			{name: "limit_32_evicts", limit: 32, sent: 33, kept: 30},
+			{name: "limit_32_deletes", limit: 32, sent: 33, deletes: 1, kept: 32},
+		} {
+			t.Run(version+"_"+tc.name, func(t *testing.T) {
+				r, ids := limitedReplica(t.Context(), t, tc.limit, tc.sent)
+				ks := r.syncer.specs[testStateKey]
+				aggregate, published := ks.aggregate, 0
+				ks.aggregate = func(values []any) any {
+					published++
+					return aggregate(values)
+				}
+				versions := func() []uint64 {
+					out := make([]uint64, len(ids))
+					for i, id := range ids {
+						_, out[i], _ = r.syncer.PeerSnapshot(r.loads.spec(), id)
+					}
+					return out
+				}
+				now := time.Now()
+				sendMessage(r.syncer, version, "b", ids, ids[:tc.deletes], raw, now)
+				assert.Equal(t, tc.kept, published)
+				assert.Len(t, r.syncer.received[testStateKey], tc.kept)
+
+				before := versions()
+				sendMessage(r.syncer, version, "b", ids, ids[:tc.deletes], raw, now.Add(time.Second))
+				assert.Equal(t, before, versions(), "an identical message changed a version")
+			})
+		}
+	}
+}
+
+// The map holds the whole message before it is trimmed. The eviction log
+// reports how many endpoints the pass removed, which gives that peak.
+func TestMaxEntriesPerKeyPeaksAtOneMessage(t *testing.T) {
+	const limit, sent = 32, 100
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	for _, version := range []string{protocolVersionV1, protocolVersionV2} {
+		t.Run(version, func(t *testing.T) {
+			var logged []string
+			logger := funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
+			r, ids := limitedReplica(logr.NewContext(t.Context(), logger), t, limit, sent)
+			sendMessage(r.syncer, version, "b", ids, nil, raw, time.Now())
+			assert.Regexp(t, fmt.Sprintf(`"evicted"=%d\b`, sent-limit+limit/16), strings.Join(logged, "\n"))
+			assert.Len(t, r.syncer.received[testStateKey], limit-limit/16)
+		})
 	}
 }

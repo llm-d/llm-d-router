@@ -1,38 +1,38 @@
 {
   "corpus": {
     "window_start": "2026-04-26",
-    "window_end": "2026-12-14",
-    "pull_requests": 2970,
-    "maintainer_pr_items": 10238,
-    "issues": 1433,
-    "maintainer_issue_items": 2357,
-    "mined_through_pr": 3587,
-    "mined_through_issue": 5281,
-    "mined_through_date": "2026-12-14"
+    "window_end": "2026-12-23",
+    "pull_requests": 3300,
+    "maintainer_pr_items": 11813,
+    "issues": 1528,
+    "maintainer_issue_items": 2801,
+    "mined_through_pr": 3691,
+    "mined_through_issue": 5926,
+    "mined_through_date": "2026-12-23"
   },
   "sections": {
     "external_wire_and_engine_contracts": {
       "title": "External wire and engine contracts",
       "kind": "failure-class",
-      "stale_after": "2027-06-14T00:00:00Z",
+      "stale_after": "2027-06-23T00:00:00Z",
       "description": "External API token semantics, engine streaming and render wire contracts, HTTP header invariants, router-built P/D transfer params, ZMQ KV-event sequence recovery, and prefix-cache hit caps and hybrid residency not visible in router Go structs."
     },
     "unencoded_runtime_hazards": {
       "title": "Unencoded runtime hazards",
       "kind": "failure-class",
-      "stale_after": "2027-06-14T00:00:00Z",
+      "stale_after": "2027-06-23T00:00:00Z",
       "description": "Non-local concurrency, Envoy ext_proc skip-path, SSE chunk-boundary accumulation, ResponseWriter wrapper, multi-worker DP endpoint-key, metric cardinality, and lock-across-network hazards not visible in local function signatures."
     },
     "governance_and_compatibility_policy": {
       "title": "Governance and compatibility policy",
       "kind": "process",
-      "stale_after": "2027-06-14T00:00:00Z",
+      "stale_after": "2027-06-23T00:00:00Z",
       "description": "Release deprecation policy, plugin graduation tiers and frozen Stable v1 fixtures, upstream engine and GIE CRD coupling rules, and shipped Helm vs local Kustomize boundaries."
     },
     "settled_architectural_boundaries": {
       "title": "Settled architectural boundaries",
       "kind": "direction",
-      "stale_after": "2027-06-14T00:00:00Z",
+      "stale_after": "2027-06-23T00:00:00Z",
       "description": "Maintainer-settled subsystem boundaries across overload shedding, pool homogeneity, session state, coordinator vs sidecar responsibilities, and ingress trust boundaries."
     }
   },
@@ -70,29 +70,30 @@
       "applies_to": [
         "pkg/common/request/**",
         "pkg/epp/handlers/**",
+        "pkg/epp/proxy/**",
         "pkg/coordinator/server/**",
         "pkg/sidecar/proxy/**"
       ],
-      "consequence": "Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, and forwarding Accept-Encoding breaks router decoding.",
-      "observed_prs": 59,
+      "consequence": "Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, forwarding Accept-Encoding breaks router decoding, and gating gRPC detection on single-map content-type alone lets grpcio requests (te: trailers without content-type) and duplicate header lines bypass allowlists or response guards.",
+      "observed_prs": 62,
       "examples": [
         {
-          "id": "pr-4988-r4816345199",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4988#discussion_r4816345199",
-          "author": "human:nilig",
-          "last_modified": "2026-12-07T14:50:44Z"
-        },
-        {
-          "id": "pr-4928-rev-6220996514",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4928#pullrequestreview-6220996514",
-          "author": "human:roytman",
-          "last_modified": "2026-12-07T12:13:29Z"
-        },
-        {
-          "id": "pr-4508-r4691940170",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4508#discussion_r4691940170",
+          "id": "pr-5158-r4977697927",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5158#discussion_r4977697927",
           "author": "human:ahg-g",
-          "last_modified": "2026-11-25T19:38:53Z"
+          "last_modified": "2026-12-18T13:00:30Z"
+        },
+        {
+          "id": "pr-5657-r4994147823",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5657#discussion_r4994147823",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-20T17:45:51Z"
+        },
+        {
+          "id": "pr-4804-r4840767819",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4804#discussion_r4840767819",
+          "author": "human:roytman",
+          "last_modified": "2026-12-08T14:38:43Z"
         }
       ],
       "decisions": [
@@ -199,29 +200,9 @@
           "last_modified": "2026-05-04T15:46:55Z"
         }
       ],
-      "open_question": {
-        "file": "open_questions/plugin_panic_isolation.md",
-        "citations": [
-          {
-            "id": "issue-2105",
-            "url": "https://github.com/llm-d/llm-d-router/issues/2105",
-            "author": "human:LukeAVanDrie",
-            "last_modified": "2026-07-21T00:25:41Z"
-          },
-          {
-            "id": "issue-2098-ic-5032265086",
-            "url": "https://github.com/llm-d/llm-d-router/issues/2098#issuecomment-5032265086",
-            "author": "human:shmuelk",
-            "last_modified": "2026-07-21T09:21:03Z"
-          },
-          {
-            "id": "issue-2098-ic-5028980468",
-            "url": "https://github.com/llm-d/llm-d-router/issues/2098#issuecomment-5028980468",
-            "author": "human:LukeAVanDrie",
-            "last_modified": "2026-07-21T00:57:58Z"
-          }
-        ]
-      }
+      "decisions": [
+        "decisions/plugin_panic_isolation.md"
+      ]
     },
     "unencoded_runtime_hazards#envoy-ext_proc-early-header-skip-metrics-and-decode-pod-filtering": {
       "applies_to": [
@@ -326,25 +307,25 @@
         "config/charts/**"
       ],
       "consequence": "Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, and uncoordinated default changes break llm-d/llm-d main guides.",
-      "observed_prs": 73,
+      "observed_prs": 75,
       "examples": [
+        {
+          "id": "pr-5887-r5029584551",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5887#discussion_r5029584551",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-23T10:07:53Z"
+        },
+        {
+          "id": "pr-5060-r4925458293",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5060#discussion_r4925458293",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-15T17:33:18Z"
+        },
         {
           "id": "pr-4676-r4810159731",
           "url": "https://github.com/llm-d/llm-d-router/pull/4676#discussion_r4810159731",
           "author": "human:ahg-g",
           "last_modified": "2026-12-05T08:59:54Z"
-        },
-        {
-          "id": "pr-4583-r4744035343",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4583#discussion_r4744035343",
-          "author": "human:vMaroon",
-          "last_modified": "2026-11-30T19:03:18Z"
-        },
-        {
-          "id": "pr-3535-r4427213643",
-          "url": "https://github.com/llm-d/llm-d-router/pull/3535#discussion_r4427213643",
-          "author": "human:ahg-g",
-          "last_modified": "2026-10-30T18:34:03Z"
         }
       ],
       "decisions": [
@@ -580,10 +561,16 @@
       ],
       "accept_examples": [
         {
-          "id": "pr-2308-rev-5453802061",
-          "url": "https://github.com/llm-d/llm-d-router/pull/2308#pullrequestreview-5453802061",
+          "id": "pr-5722",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5722",
+          "author": "human:roytman",
+          "last_modified": "2026-12-22T13:23:41Z"
+        },
+        {
+          "id": "pr-5098-r4993210280",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5098#discussion_r4993210280",
           "author": "human:elevran",
-          "last_modified": "2026-10-08T09:12:13Z"
+          "last_modified": "2026-12-20T20:42:29Z"
         },
         {
           "id": "pr-2308-rev-5483618104",
@@ -684,26 +671,26 @@
         "pkg/coordinator/**",
         "pkg/sidecar/proxy/**"
       ],
-      "consequence": "Leaving SGLang bootstrap_* or prompt_token_ids unsanitized at external text or non-text HTTP/gRPC entries or decoder-only sidecars under trustCaller enables SSRF or guardrail bypass, omitting x-llm-d-unsanitized-body leaves trustCaller passthrough unsanitized, and broad sidecar stripping clobbers EPP-populated kv_transfer_params.",
-      "observed_prs": 48,
+      "consequence": "Leaving x-override-* headers, SGLang bootstrap_* or rank fields, or prompt_token_ids unsanitized at external text or non-text Coordinator/EPP HTTP/gRPC entries or decoder-only sidecars under trustCaller enables SSRF, rank spoofing, or guardrail bypass, omitting x-llm-d-unsanitized-body leaves trustCaller passthrough unsanitized, and broad sidecar stripping clobbers EPP-populated kv_transfer_params.",
+      "observed_prs": 50,
       "examples": [
+        {
+          "id": "pr-5463-r4961638589",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5463#discussion_r4961638589",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-17T11:48:23Z"
+        },
+        {
+          "id": "pr-5576",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5576",
+          "author": "human:AsterZephyr",
+          "last_modified": "2026-12-20T13:22:14Z"
+        },
         {
           "id": "pr-4843-r4806133561",
           "url": "https://github.com/llm-d/llm-d-router/pull/4843#discussion_r4806133561",
           "author": "human:roytman",
           "last_modified": "2026-12-08T06:45:44Z"
-        },
-        {
-          "id": "pr-4347-r4767381289",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4347#discussion_r4767381289",
-          "author": "human:ahg-g",
-          "last_modified": "2026-12-02T09:28:26Z"
-        },
-        {
-          "id": "pr-4533-r4761230301",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4533#discussion_r4761230301",
-          "author": "human:vMaroon",
-          "last_modified": "2026-12-02T09:17:09Z"
         }
       ],
       "open_question": {
@@ -774,9 +761,15 @@
         "pkg/epp/framework/plugins/**",
         "pkg/epp/flowcontrol/**"
       ],
-      "consequence": "Unpinned constants collapse into other under cap exhaustion, GaugeVec overflow corrupts shared other gauges, and per-pod GaugeVec labels churn remote TSDB indexes across rollouts even with DeleteLabelValues.",
-      "observed_prs": 11,
+      "consequence": "Unpinned constants collapse into other under cap exhaustion, GaugeVec overflow corrupts shared other gauges, skipping writes without DeleteLabelValues when global capacity drops to zero leaves stale GaugeVec samples, and per-pod GaugeVec labels churn remote TSDB indexes across rollouts even with DeleteLabelValues.",
+      "observed_prs": 12,
       "examples": [
+        {
+          "id": "pr-5564-r4988484509",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5564#discussion_r4988484509",
+          "author": "human:vMaroon",
+          "last_modified": "2026-12-19T17:18:36Z"
+        },
         {
           "id": "pr-4711-r4732628607",
           "url": "https://github.com/llm-d/llm-d-router/pull/4711#discussion_r4732628607",
@@ -788,12 +781,6 @@
           "url": "https://github.com/llm-d/llm-d-router/pull/3694#discussion_r4395951470",
           "author": "human:liu-cong",
           "last_modified": "2026-11-18T15:12:25Z"
-        },
-        {
-          "id": "pr-4185-rev-5872510390",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4185#pullrequestreview-5872510390",
-          "author": "human:blacksoxx",
-          "last_modified": "2026-11-12T10:03:18Z"
         }
       ]
     },

@@ -241,7 +241,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		}
 	}()
 
-	sessDone := sess.Context().Done()
+	var sessDone <-chan struct{}
 
 	for {
 		var req *extProcPb.ProcessingRequest
@@ -370,13 +370,10 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				var decision engine.RoutingDecision
 				if buf != nil {
 					decision, err = sess.OnRequestBodyWithBaseline(bodyCtx, rawBody, inboundBody, envoy.ExtractMetadataValues(req))
-					// Keep buf out of the pool while the tool-calling snapshot references inboundBody.
-					if sess.HasInboundToolSnapshot() {
-						buf.Reset()
-					} else {
-						s.putBuffer(buf)
-						buf = nil
-					}
+					// Nothing the request phase leaves behind references inboundBody:
+					// the tool-calling snapshot keeps rawBody, which is a copy.
+					s.putBuffer(buf)
+					buf = nil
 				} else {
 					decision, err = sess.OnRequestBody(bodyCtx, rawBody, envoy.ExtractMetadataValues(req))
 				}
@@ -394,6 +391,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					sess.MarkAnswered()
 					logger.V(logutil.DEFAULT).Info("Answered request without forwarding", "status", sess.AnswerStatus, "reason", sess.AnswerReason)
 					return nil
+				}
+				if !decision.SkipResponseProcessing {
+					sessDone = sess.Context().Done()
 				}
 				st.reqHeaderResp = decisionToRequestHeaderResponse(&decision)
 				bodyToSend := decision.MutatedBody

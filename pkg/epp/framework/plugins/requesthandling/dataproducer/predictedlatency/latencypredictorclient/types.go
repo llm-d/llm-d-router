@@ -48,8 +48,8 @@ type Config struct {
 	MaxSampleSize int
 	// FlushInterval determines how often to flush training & refresh metrics.
 	FlushInterval time.Duration
-	// UseNativeXGBoost when true, attempts to use local XGBoost models for prediction.
-	// When false, falls back to HTTP calls to the Python server for XGBoost predictions.
+	// UseNativeXGBoost, when true, makes metrics refreshes try to fetch and cache XGBoost trees
+	// for GetXGBoostTrees if the training server reports XGBoost. XGBoost predictions always use HTTP.
 	UseNativeXGBoost bool
 	// HTTPTimeout is the timeout for HTTP requests to the Python server.
 	HTTPTimeout time.Duration
@@ -104,11 +104,15 @@ func ConfigFromEnv() *Config {
 
 	// Prediction URLs (comma-separated list for load balancing)
 	if urls := os.Getenv("PREDICTION_SERVER_URL"); urls != "" {
-		predictionURLs := strings.Split(urls, ",")
-		for i, url := range predictionURLs {
-			predictionURLs[i] = strings.TrimSpace(url)
+		var predictionURLs []string
+		for url := range strings.SplitSeq(urls, ",") {
+			if url = strings.TrimSpace(url); url != "" {
+				predictionURLs = append(predictionURLs, url)
+			}
 		}
-		cfg.PredictionURLs = predictionURLs
+		if len(predictionURLs) > 0 {
+			cfg.PredictionURLs = predictionURLs
+		}
 	}
 
 	if sizeStr := os.Getenv("LATENCY_MAX_SAMPLE_SIZE"); sizeStr != "" {

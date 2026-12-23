@@ -16,7 +16,7 @@ Two-stage review bundle for `llm-d-router` designed for two-pass additive code r
 
 * [Review Rules](rules/index.md) - 4 compact Stage-1 rule files housing 21 `When:`-triggered non-code review invariants.
 * [Provenance Sidecar](provenance.json) - Per-section `stale_after` timestamps and per-rule consequences, recurrence counts, and PR thread citations.
-* [Decisions](decisions/index.md) - 41 settled maintainer tradeoffs (`MVM-*`) and human-verified policy decisions.
-* [Open Questions](open_questions/index.md) - 19 unresolved architectural and operational questions (`status: draft`).
+* [Decisions](decisions/index.md) - 49 settled maintainer tradeoffs (`MVM-*`) and human-verified policy decisions.
+* [Open Questions](open_questions/index.md) - 21 unresolved architectural and operational questions (`status: draft`).
 * [References](references/index.md) - Failure-class taxonomy, maintainer roster, and conflict-class glossary.
 * [Playbooks](playbooks/index.md) - Procedures for reviewing, authoring, and maintaining this bundle.

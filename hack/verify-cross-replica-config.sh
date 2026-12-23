@@ -231,13 +231,14 @@ EOF
     --set router.epp.crossReplica.p2p.port=9105 \
     --set router.epp.crossReplica.p2p.stateTTL=5s \
     --set router.epp.crossReplica.p2p.refreshInterval=250ms \
+    --set router.epp.crossReplica.p2p.maxEntriesPerKey=2000000 \
     --set-json 'router.epp.extraContainerPorts=[{"name":"custom-p2p","containerPort":9105,"protocol":"TCP"}]' \
     --set-json 'router.epp.env=[{"name":"POD_IP","value":"10.0.0.1"}]'
   assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | [.ports[] | select(.containerPort == 9105)] | length == 1'
   assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | [.env[] | select(.name == "POD_IP")] | length == 1'
   "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
   assert_yaml "${config}" '(.dataLayer.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": "50ms", "syncerPluginRef": "p2p-syncer"} | sort_keys(..) | to_json)'
-  assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters | sort_keys(..) | to_json) == ({"port": "9105", "refreshInterval": "250ms", "stateTTL": "5s"} | sort_keys(..) | to_json)'
+  assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters | sort_keys(..) | to_json) == ({"maxEntriesPerKey": 2000000, "port": "9105", "refreshInterval": "250ms", "stateTTL": "5s"} | sort_keys(..) | to_json)'
   assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | sort_keys(..) | to_json) == ({"namespace": "routing", "port": "9105", "selector": "llm-d-router-gateway=sync-test-epp"} | sort_keys(..) | to_json)'
 
   # Verify leading-zero string ports parse strictly in base 10.
@@ -333,6 +334,64 @@ EOF
   assert_rejected 'already configures k8s-peer-discovery' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set-json 'router.epp.pluginsConfig.plugins=[{"type":"k8s-peer-discovery"}]'
   assert_rejected 'already configures dataLayer.discovery.peers' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfig.dataLayer.discovery.peers.pluginRef=manual
   assert_rejected 'already configures crossReplica' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfig.dataLayer.crossReplica.syncerPluginRef=manual
+
+  # Verify flowControl.crossReplica follows the effective flowControl feature gate for both syncers.
+  structured=(-f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml")
+  for type in redis p2p; do
+    if [[ ${type} == redis ]]; then sync_args=("${sync[@]}"); else sync_args=("${p2p[@]}"); fi
+
+    # Each case is <config featureGates JSON>|<--feature-gates flag>|<expected>. Later entries and the flag win.
+    for spec in \
+      '["flowControl"]||true' \
+      '["flowControl=true"]||true' \
+      '["flowControl= TRUE"]||true' \
+      '["flowControl=1"]||true' \
+      '["flowControl=false","flowControl"]||true' \
+      '["flowControl=false"]|flowControl|true' \
+      '[]|haPopulateNonLeaderDatastore=false,flowControl=true|true' \
+      '[]||false' \
+      '["haPopulateNonLeaderDatastore"]||false' \
+      '["flowControl=0"]||false' \
+      '["flowControl","flowControl=false"]||false' \
+      '["flowControl"]|flowControl=false|false'; do
+      IFS='|' read -r gates flag expected <<< "${spec}"
+      values=("${structured[@]}" --set-json "router.epp.pluginsConfig.featureGates=${gates}")
+      if [[ -n ${flag} ]]; then values+=(--set-json "router.epp.flags.feature-gates=\"${flag}\""); fi
+      render "${values[@]}" "${sync_args[@]}"
+      "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."structured-plugins.yaml" | from_yaml' "${output}" > "${config}"
+      if ! EXPECTED="${expected}" "${YQ}" -e '((.flowControl // {}) | has("crossReplica")) == env(EXPECTED)' "${config}" > /dev/null; then
+        echo "flowControl.crossReplica rendered incorrectly for ${type} case ${spec}" >&2
+        exit 1
+      fi
+    done
+
+    # Existing flowControl settings are preserved and both settings share the syncer and timing.
+    render "${structured[@]}" "${sync_args[@]}" \
+      --set-json 'router.epp.pluginsConfig.featureGates=["flowControl"]' \
+      --set router.epp.pluginsConfig.flowControl.maxRequests=100 \
+      --set router.epp.crossReplica.syncInterval=100ms \
+      --set router.epp.crossReplica.publishTimeout=500ms
+    "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."structured-plugins.yaml" | from_yaml' "${output}" > "${config}"
+    SYNCER="${type}-syncer" assert_yaml "${config}" '(.flowControl | sort_keys(..) | to_json) == ({"crossReplica": {"publishTimeout": "500ms", "syncInterval": "100ms", "syncerPluginRef": strenv(SYNCER)}, "maxRequests": 100} | sort_keys(..) | to_json)'
+    assert_yaml "${config}" '(.flowControl.crossReplica | sort_keys(..) | to_json) == (.dataLayer.crossReplica | sort_keys(..) | to_json)'
+    SYNCER="${type}-syncer" assert_yaml "${config}" '[.plugins[] | select(.type == strenv(SYNCER))] | length == 1'
+
+    # The flag also applies to the built-in config, with the default timing of the selected syncer.
+    render "${sync_args[@]}" --set-string router.epp.flags.feature-gates=flowControl=true
+    "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
+    interval=200ms
+    if [[ ${type} == p2p ]]; then interval=20ms; fi
+    SYNCER="${type}-syncer" INTERVAL="${interval}" assert_yaml "${config}" '(.flowControl.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": strenv(INTERVAL), "syncerPluginRef": strenv(SYNCER)} | sort_keys(..) | to_json)'
+
+    assert_rejected 'already configures flowControl.crossReplica' "${structured[@]}" "${sync_args[@]}" \
+      --set-json 'router.epp.pluginsConfig.featureGates=["flowControl"]' --set router.epp.pluginsConfig.flowControl.crossReplica.syncerPluginRef=manual
+  done
+
+  # Without router.epp.crossReplica.enabled, the chart leaves flowControl untouched.
+  render "${structured[@]}" --set-json 'router.epp.pluginsConfig.featureGates=["flowControl"]' \
+    --set router.epp.pluginsConfig.flowControl.crossReplica.syncerPluginRef=manual
+  "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."structured-plugins.yaml" | from_yaml' "${output}" > "${config}"
+  assert_yaml "${config}" '(.flowControl | to_json(0)) == ({"crossReplica": {"syncerPluginRef": "manual"}} | to_json(0))'
   echo "Cross-replica configuration checks passed for ${chart}."
 done
 

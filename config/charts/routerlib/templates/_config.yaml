@@ -21,7 +21,11 @@ bodyFieldsSanitizationPolicy: {{ . | quote }}
 trustedCallerAuth:
   secretFile: {{ include "llm-d-router.callerAuth.secretFile" . }}
 {{- end }}
-{{- with .Values.router.clientHTTPAdditionalPaths }}
+{{- $paths := .Values.router.clientHTTPAdditionalPaths | default list }}
+{{- with include "llm-d-router.coordinator.omniStagePath" . }}
+{{- $paths = append $paths . | uniq }}
+{{- end }}
+{{- with $paths }}
 httpAllowedPaths:
 {{- range . }}
 - {{ . | quote }}
@@ -65,9 +69,24 @@ grpcAllowedMethods:
     {{- else if eq $modelServerType "triton" }}
       {{- $parsers = append $parsers "passthrough-parser" }}
     {{- end }}
+    {{- /* An EPP behind the coordinator schedules its roles in place of the default profile. The roles have no effect when another config is selected. */}}
+    {{- $coordRoles := list }}
+    {{- if eq $pluginsConfigFile "default-plugins.yaml" }}
+    {{- $coordRoles = include "llm-d-router.coordinator.eppRoles" . | fromYamlArray }}
+    {{- end }}
+    {{- if and $coordRoles .Values.router.latencyPredictor.enabled }}
+    {{- fail "router.latencyPredictor.enabled is not supported with the built-in EPP config of .Values.router.coordinator.roles; set router.epp.pluginsConfig or router.epp.pluginsCustomConfig" }}
+    {{- end }}
+    {{- if $coordRoles }}
+    {{- $eppFlags := include "llm-d-router.epp.flags" . | fromYaml }}
+    {{- if not (index $eppFlags "allow-experimental-plugins") }}
+    {{- fail (printf "%s uses the header-profile-handler plugin, which has Alpha stability: set router.epp.flags.allow-experimental-plugins=true" (include "llm-d-router.coordinator.rolesOwner" .)) }}
+    {{- end }}
+    {{- end }}
     apiVersion: llm-d.ai/v1
     kind: EndpointPickerConfig
     plugins:
+    {{- if not $coordRoles }}
     - name: queue-scorer
       type: endpoint-attribute-scorer
       parameters:
@@ -87,6 +106,7 @@ grpcAllowedMethods:
               min: 0
               max: 1
     - type: prefix-cache-scorer
+    {{- end }}
     - type: metrics-data-source
       parameters:
         {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
@@ -119,7 +139,43 @@ grpcAllowedMethods:
     {{- range $p := $parsers }}
     - type: {{ $p }}
     {{- end }}
-    {{- if .Values.router.latencyPredictor.enabled }}
+    {{- if $coordRoles }}
+    {{- /* The header profile handler selects the profile of a role by the coordinator's profile header. */}}
+    {{- range $role := $coordRoles }}
+    - type: {{ $role.name }}-filter
+    {{- end }}
+    - type: header-profile-handler
+    {{- if has "prefill" (include "llm-d-router.coordinator.roleNames" . | fromYamlArray) }}
+      {{- /* The coordinator's SGLang gRPC prefill step reads the prefill pod, and its rank, from the prefill response. */}}
+      parameters:
+        prefillProfile: prefill
+        {{- if eq $modelServerType "sglang" }}
+        reportPrefillRank: true
+        {{- end }}
+    {{- end }}
+    {{- $declared := dict }}
+    {{- range $role := $coordRoles }}
+    {{- range $name, $plugin := $role.plugins }}
+    {{- if not (kindIs "invalid" $plugin) }}
+    {{- if or (not (kindIs "map" $plugin)) (not (kindIs "string" $plugin.type)) (not $plugin.type) }}
+    {{- fail (printf ".Values.router.coordinator.roles.%s.plugins.%s must be a map with a string type and optional parameters" $role.name $name) }}
+    {{- end }}
+    {{- range $key, $_ := $plugin }}
+    {{- if not (has $key (list "type" "parameters")) }}
+    {{- fail (printf ".Values.router.coordinator.roles.%s.plugins.%s.%s is not supported; set type and parameters, the map key is the plugin name" $role.name $name $key) }}
+    {{- end }}
+    {{- end }}
+    {{- $entry := merge (dict "name" $name) (pick $plugin "type" "parameters") }}
+    {{- if not (hasKey $declared $name) }}
+    {{- $_ := set $declared $name (toJson $entry) }}
+    {{- toYaml (list $entry) | nindent 4 }}
+    {{- else if ne (index $declared $name) (toJson $entry) }}
+    {{- fail (printf ".Values.router.coordinator.roles.%s.plugins.%s differs from the plugin of the same name in another role" $role.name $name) }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- else if .Values.router.latencyPredictor.enabled }}
     - type: predicted-latency-producer
     # Two-gate prefix cache affinity: strict (0.99) runs before the SLO tier
     # filter to prefer near-exact cache matches across all endpoints; loose
@@ -143,7 +199,12 @@ grpcAllowedMethods:
     - type: latency-slo-admitter
     {{- end }}
     schedulingProfiles:
-    {{- if .Values.router.latencyPredictor.enabled }}
+    {{- if $coordRoles }}
+    {{- range $role := $coordRoles }}
+    - name: {{ $role.name }}
+      plugins: {{- toYaml (prepend $role.profile (dict "pluginRef" (printf "%s-filter" $role.name))) | nindent 6 }}
+    {{- end }}
+    {{- else if .Values.router.latencyPredictor.enabled }}
     - name: default
       plugins:
       - pluginRef: strict-affinity-filter
@@ -236,6 +297,26 @@ grpcAllowedMethods:
 {{- end -}}
 {{- end -}}
 
+{{/*
+Set revisionGating.localCoordination on each disaggregatedset-rollout-screener of an EPP config that
+sets neither localCoordination nor disableCoordination. One cmd/router process takes every call of a
+request, so the revision decision needs no syncer that supports GetOrSet.
+*/}}
+{{- define "llm-d-router.revisionGating.localCoordination" -}}
+{{- range .plugins -}}
+  {{- $gating := "" -}}
+  {{- if and (kindIs "map" .) (kindIs "map" .parameters) -}}
+    {{- $gating = .parameters.revisionGating -}}
+  {{- end -}}
+  {{- if and (kindIs "map" $gating) (eq (toString .type) "disaggregatedset-rollout-screener") -}}
+    {{- if not (or (hasKey $gating "localCoordination") $gating.disableCoordination) -}}
+      {{- $_ := set $gating "localCoordination" true -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- toYaml . -}}
+{{- end -}}
+
 {{- define "llm-d-epp.router-config-map" -}}
 {{- with .root -}}
 apiVersion: v1
@@ -247,7 +328,8 @@ data:
 {{- $data := include "llm-d-epp.plugins-config-data" $ }}
 {{- $crossReplica := (.Values.router.epp.crossReplica | default dict).enabled }}
 {{- $sharedPlugins := .Values.router.epp.sharedPlugins }}
-{{- if or $crossReplica .Values.router.epp.watchConfigFile $sharedPlugins }}
+{{- $linked := eq (include "llm-d-router.isLinkedChart" .) "true" }}
+{{- if or $crossReplica .Values.router.epp.watchConfigFile $sharedPlugins $linked }}
   {{- $files := printf "%s\n" $data | fromYaml }}
   {{- $filename := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" }}
   {{- if .Values.router.epp.watchConfigFile }}
@@ -272,10 +354,17 @@ data:
     {{- $config := include "llm-d-router.crossReplica.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
     {{- $_ := set $files $filename $config }}
   {{- end }}
+  {{- if $linked }}
+    {{- if not (and .Values.router.epp.pluginsConfigFile (hasKey $files $filename)) }}
+      {{- fail ".Values.router.epp.pluginsConfigFile must name a file of the chart ConfigMap: cmd/router reads the EPP config from it" }}
+    {{- end }}
+    {{- $config := include "llm-d-router.revisionGating.localCoordination" (index $files $filename | fromYaml) }}
+    {{- $_ := set $files $filename $config }}
+  {{- end }}
   {{- if $.startupRevision }}
     {{- $_ := set $files $filename (printf "# llm-d-startup-config-revision: %s\n%s" $.startupRevision (index $files $filename)) }}
   {{- end }}
-  {{- if or $sharedPlugins $crossReplica $.startupRevision }}
+  {{- if or $sharedPlugins $crossReplica $.startupRevision $linked }}
     {{- $data = $files | toYaml | nindent 2 }}
   {{- end }}
 {{- end }}
@@ -286,7 +375,14 @@ data:
 {{- define "llm-d-epp.router-config" -}}
 {{ include "llm-d-epp.router-config-map" . }}
 ---
-{{- with .root -}}
+{{- include "llm-d-epp.proxy-config" .root }}
+---
+{{- end -}}
+
+{{/*
+The proxy ConfigMap. Empty without a proxy config.
+*/}}
+{{- define "llm-d-epp.proxy-config" -}}
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict }}
 {{- if and $proxy.enabled $proxy.configMap }}
 apiVersion: v1
@@ -297,8 +393,6 @@ metadata:
 data:
   {{- include "llm-d-router.proxyConfigMapData" . | nindent 2 }}
 {{- end }}
----
-{{- end -}}
 {{- end -}}
 
 {{/*

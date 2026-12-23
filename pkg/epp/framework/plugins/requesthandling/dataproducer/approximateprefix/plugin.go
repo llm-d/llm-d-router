@@ -180,7 +180,10 @@ func (p *dataProducer) snapshotState() prefixIndexState {
 
 // Produces returns the data produced by the plugin.
 func (p *dataProducer) Produces() map[plugin.DataKey]any {
-	out := map[plugin.DataKey]any{p.dk: attrprefix.PrefixCacheMatchInfo{}}
+	out := map[plugin.DataKey]any{
+		p.dk: attrprefix.PrefixCacheMatchInfo{},
+		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
+	}
 	if p.syncCrossReplicaState {
 		out[p.syncHashDK] = attrprefix.PrefixHashSet{}
 	}
@@ -436,7 +439,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 			matchedCount++
 			bestAvailable = max(bestAvailable, cachedTokens[j])
 		}
-		scratch.Reset(mb, totalBlocks, blockSize)
+		scratch.Reset(mb, totalBlocks, blockSize).WithCachedTokens(cachedTokens[j])
 		slot.Put(pod, &scratch)
 	}
 
@@ -750,12 +753,20 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 			bestAvailable = state.BestAvailableCachedTokens
 		}
 		modality, _ := mmobs.Summary(request)
-		prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prefixmetrics.Prediction{
+		prediction := prefixmetrics.Prediction{
 			Selected:      selected,
 			BestPredicted: bestPredicted,
 			BestAvailable: bestAvailable,
 			PromptTokens:  request.Body.TokenizedRequest.TokenCount(),
-		})
+		}
+		prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prediction)
+		o := prefixmetrics.Outcome{Prediction: prediction, BlockSize: blockSize}
+		if bestPredicted < bestAvailable {
+			for id, tokens := range state.PredictedCachedTokens {
+				o.AddHolder(datalayer.ID(id), tokens)
+			}
+		}
+		request.PutAttribute(prefixmetrics.OutcomeKey(p.typedName.Name), o)
 	}
 	return nil
 }
@@ -820,12 +831,12 @@ func (p *dataProducer) rollbackIndexUpdate(record *indexUpdateRecord) {
 // the stream ended before the model server produced a chunk: the director sets
 // StartOfStream on the final call only when no body chunk preceded it, and
 // once output exists the pod keeps the prefilled blocks, so the entries stay.
-// A response delivered in full can still carry an error status, which
-// TerminationCauseNatural does not distinguish, so the status header is read
-// as well.
+// An error status counts however the stream ended, including the status of an
+// error event or error item that followed output: the request failed, and a
+// retry of it is not routed as cached.
 func responseFailed(response *fwkrh.Response) bool {
-	if response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural {
-		return response.StartOfStream
+	if response.StartOfStream && response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural {
+		return true
 	}
 	status := response.Headers[reqcommon.PseudoHeaderStatus]
 	if status == "" {

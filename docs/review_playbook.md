@@ -24,11 +24,11 @@ When parsing or rewriting usage and `stream_options`: sum Anthropic `/v1/message
 
 ### Client JSON passthrough, Content-Length, and Connection upgrade
 
-When decoding JSON or forwarding headers: unmarshal only inspected keys (keep `kv_transfer_params` raw), reject undecodable bodies mentioning stripped keys and non-bool `stream` (Python accepts BOM/UTF-16 and coerces `stream`), update `Content-Length`/`GetBody` on rewrite, scan `Connection` for `upgrade`, and drop `Accept-Encoding` when decoding.
+When decoding JSON/headers: unmarshal only inspected keys (`kv_transfer_params` raw); reject undecodable bodies naming stripped keys and non-bool `stream` (Python takes BOM/UTF-16, coerces `stream`). Update `Content-Length`/`GetBody` on rewrite, drop `Accept-Encoding` on decode, and scan `Connection`/`te`/`content-type` lines (`upgrade`; `grpcio` `te: trailers`+pkg path).
 
-- **Why it matters:** Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, and forwarding Accept-Encoding breaks router decoding.
+- **Why it matters:** Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, forwarding Accept-Encoding breaks router decoding, and gating gRPC detection on single-map content-type alone lets grpcio requests (te: trailers without content-type) and duplicate header lines bypass allowlists or response guards.
 - **Settled decision:** [Opt-in backend request priority rewrite via PriorityRewriter interface](review/decisions/opt_in_backend_priority_rewrite.md).
-- **Examples:** Observed in 59 PRs: [#4988](https://github.com/llm-d/llm-d-router/pull/4988#discussion_r4816345199), [#4928](https://github.com/llm-d/llm-d-router/pull/4928#pullrequestreview-6220996514), [#4508](https://github.com/llm-d/llm-d-router/pull/4508#discussion_r4691940170)
+- **Examples:** Observed in 62 PRs: [#5158](https://github.com/llm-d/llm-d-router/pull/5158#discussion_r4977697927), [#5657](https://github.com/llm-d/llm-d-router/pull/5657#discussion_r4994147823), [#4804](https://github.com/llm-d/llm-d-router/pull/4804#discussion_r4840767819)
 
 ### Native engine render passthrough and stateful Responses rejection
 
@@ -70,7 +70,7 @@ Non-local concurrency, Envoy ext_proc skip-path, SSE chunk-boundary accumulation
 When writing `DataProducer` plugins around `dataProducerPluginsWithTimeout`: timeout does not join the producer, so check `ctx.Err()` before writes, replace structs instead of mutating shared `*InferenceRequestBody` or `TokenizedRequest` slices in place, and never recycle aliased `sync.Pool` buffers.
 
 - **Why it matters:** Mutating shared *InferenceRequestBody fields or shallow-copied TokenizedRequest slices after DataProducer timeout causes data races with unjoined producer goroutines.
-- **Open question:** Whether the plugin framework recovers plugin panics at the invocation boundary and reports them per request ([#2105](https://github.com/llm-d/llm-d-router/issues/2105)) or lets a panicking plugin stop the process ([#2098](https://github.com/llm-d/llm-d-router/issues/2098#issuecomment-5032265086)) ([details](review/open_questions/plugin_panic_isolation.md)).
+- **Settled decision:** [Plugin panics recovered at the call, failing the affected request](review/decisions/plugin_panic_isolation.md).
 - **Examples:** Observed in 46 PRs: [#4732](https://github.com/llm-d/llm-d-router/pull/4732#discussion_r4736740625), [#3884](https://github.com/llm-d/llm-d-router/pull/3884#discussion_r4451933613), [#822](https://github.com/llm-d/llm-d-router/pull/822#discussion_r3182740756)
 
 ### Envoy ext_proc early header-skip metrics and decode-pod filtering
@@ -100,8 +100,8 @@ When keying per-endpoint maps, prefix indexes, ZMQ sockets, allowlists, or DP ro
 
 When adding Prometheus `*Vec` labels or buckets: wrap caller-controlled values (`model_name`, `fairness_id`) in `BoundedLabel` everywhere, `Pin` known constants at init, skip `GaugeVec` writes on overflow, avoid per-pod `GaugeVec` labels, delete removed series, and cap buckets.
 
-- **Why it matters:** Unpinned constants collapse into other under cap exhaustion, GaugeVec overflow corrupts shared other gauges, and per-pod GaugeVec labels churn remote TSDB indexes across rollouts even with DeleteLabelValues.
-- **Examples:** Observed in 11 PRs: [#4711](https://github.com/llm-d/llm-d-router/pull/4711#discussion_r4732628607), [#3694](https://github.com/llm-d/llm-d-router/pull/3694#discussion_r4395951470), [#4185](https://github.com/llm-d/llm-d-router/pull/4185#pullrequestreview-5872510390)
+- **Why it matters:** Unpinned constants collapse into other under cap exhaustion, GaugeVec overflow corrupts shared other gauges, skipping writes without DeleteLabelValues when global capacity drops to zero leaves stale GaugeVec samples, and per-pod GaugeVec labels churn remote TSDB indexes across rollouts even with DeleteLabelValues.
+- **Examples:** Observed in 12 PRs: [#5564](https://github.com/llm-d/llm-d-router/pull/5564#discussion_r4988484509), [#4711](https://github.com/llm-d/llm-d-router/pull/4711#discussion_r4732628607), [#3694](https://github.com/llm-d/llm-d-router/pull/3694#discussion_r4395951470)
 
 ### No locks held across network calls
 
@@ -121,7 +121,7 @@ When changing CLI flags, config APIs/fields, plugin types, headers, or metrics: 
 - **Why it matters:** Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, and uncoordinated default changes break llm-d/llm-d main guides.
 - **Reviewers accept:** Failing closed behind an opt-in flag for a shipped security exposure ([#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4516280144), [#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4614940274)).
 - **Settled decisions:** [Two-release deprecation shims required even during pre-1.0 config refactors](review/decisions/two_release_deprecation_shims_for_pre_v1_config.md), [Delete stranded deprecation helpers in the removal pull request](review/decisions/delete_stranded_deprecation_helpers_immediately.md).
-- **Examples:** Observed in 73 PRs: [#4676](https://github.com/llm-d/llm-d-router/pull/4676#discussion_r4810159731), [#4583](https://github.com/llm-d/llm-d-router/pull/4583#discussion_r4744035343), [#3535](https://github.com/llm-d/llm-d-router/pull/3535#discussion_r4427213643)
+- **Examples:** Observed in 75 PRs: [#5887](https://github.com/llm-d/llm-d-router/pull/5887#discussion_r5029584551), [#5060](https://github.com/llm-d/llm-d-router/pull/5060#discussion_r4925458293), [#4676](https://github.com/llm-d/llm-d-router/pull/4676#discussion_r4810159731)
 
 ### Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures
 
@@ -155,7 +155,7 @@ Maintainer-settled subsystem boundaries across overload shedding, pool homogenei
 
 ### Capacity shedding in SaturationDetector or AdmissionPlugin
 
-When implementing overload shedding or scheduling filters: place shedding in `SaturationDetector`, `AdmissionPlugin` (`Admitter`), or core Flow Control capacity checks rather than `Filter` plugins or Flow Control dispatch-gate holdback plugins.
+When shedding overload or filtering candidates: place shedding in `SaturationDetector`, `AdmissionPlugin` (`Admitter`), or Flow Control capacity checks, not `Filter` or dispatch-gate holdbacks.
 
 - **Why it matters:** Filter shedding turns admitted requests into HTTP 503, and Flow Control dispatch-gate holdback plugins split queues and break fairness policies.
 - **Settled decisions:** [Scorer-internal fallback over scheduler fallback profiles](review/decisions/scorer_internal_fallback_over_fallback_profiles.md), [Pre-admission header attribute extraction via dedicated plugin extension point](review/decisions/request_header_extractor_before_admission.md), [Drop endpoint subsetting under N+2 deprecation over flow-control subset gating](review/decisions/drop_endpoint_subsetting_over_flow_control_gating.md).
@@ -163,16 +163,16 @@ When implementing overload shedding or scheduling filters: place shedding in `Sa
 
 ### Homogeneous base model and role per InferencePool
 
-When routing across models or disaggregated roles in an `InferencePool` or EPP: scope each pool and EPP to one homogeneous base model and role, routing distinct base models to separate pools via Gateway `HTTPRoute`.
+When routing models or roles in an `InferencePool` or EPP: scope each pool/EPP to one homogeneous base model and role; route distinct base models via Gateway `HTTPRoute`.
 
 - **Why it matters:** Mixing heterogeneous base models or roles in one InferencePool breaks capacity accounting, KV-cache compatibility, and scheduling assumptions.
-- **Reviewers accept:** Unioning endpoint model lists in `models-responder` on `GET /v1/models` for subset-loaded LoRA adapters ([Pool-wide /v1/models aggregation via generic Responder plugin interface](review/decisions/models_responder_generic_extension_point.md), [#2308](https://github.com/llm-d/llm-d-router/pull/2308#pullrequestreview-5453802061), [#2308](https://github.com/llm-d/llm-d-router/pull/2308#pullrequestreview-5483618104)).
+- **Reviewers accept:** Unioning LoRA models in `models-responder` (`GET /v1/models`), and `encode`/`prefill`/`decode` roles of one base model in one pool via `llm-d.ai/role`, `header-profile-handler`, and role filters (Coordinator/`cmd/router`) ([Pool-wide /v1/models aggregation via generic Responder plugin interface](review/decisions/models_responder_generic_extension_point.md), [#5722](https://github.com/llm-d/llm-d-router/pull/5722), [#5098](https://github.com/llm-d/llm-d-router/pull/5098#discussion_r4993210280), [#2308](https://github.com/llm-d/llm-d-router/pull/2308#pullrequestreview-5483618104)).
 - **Settled decision:** [Non-Kubernetes InferenceObjective file schema](review/decisions/non_kubernetes_objectives_schema.md).
 - **Examples:** Observed in 7 PRs: [#1878](https://github.com/llm-d/llm-d-router/issues/1878#issuecomment-4864624197), [#2333](https://github.com/llm-d/llm-d-router/pull/2333#issuecomment-5935642884), [#2692](https://github.com/llm-d/llm-d-router/pull/2692#issuecomment-5626620151)
 
 ### External conversation history vs bounded routing state
 
-When adding multi-turn session handling or stateful routing plugins: never store client conversation history in the router, while allowing bounded in-memory routing and session state with capacity caps and endpoint-deletion cleanup.
+When adding multi-turn or stateful routing: never store client conversation history in the router; cap in-memory routing/session state and prune on endpoint deletion.
 
 - **Why it matters:** Storing client conversation history turns the stateless router into a stateful data store, while unbounded routing caches leak memory on pod churn.
 - **Settled decisions:** [Session affinity as a shared stateless helper package](review/decisions/session_affinity_shared_helper.md), [SessionStateRegistry owns factual session state while flow-control plugins own policy state](review/decisions/session_state_registry_facts_vs_plugin_policy.md).
@@ -180,7 +180,7 @@ When adding multi-turn session handling or stateful routing plugins: never store
 
 ### Cluster orchestration in pkg/coordinator and pod proxy in pkg/sidecar
 
-When placing disaggregated multi-stage logic across `pkg/coordinator` and `pkg/sidecar`: keep cluster multi-stage orchestration in `pkg/coordinator` and keep `pkg/sidecar` scoped to the pod-local worker proxy.
+When placing disaggregated logic across `pkg/coordinator` and `pkg/sidecar`: keep cluster orchestration in `pkg/coordinator` and `pkg/sidecar` scoped to the pod-local proxy.
 
 - **Why it matters:** Placing cluster-wide stage orchestration inside the pod-local sidecar couples worker proxies to cluster routing state and control-plane watches.
 - **Open question:** Whether the disaggregation sidecar should watch `InferencePool` and `Pod` objects from every decode pod to build its SSRF allowlist ([#1145](https://github.com/llm-d/llm-d-router/pull/1145#issuecomment-4479522771)) or avoid API-server watches from workload pods ([#1145](https://github.com/llm-d/llm-d-router/pull/1145#issuecomment-4489027953)) ([details](review/open_questions/sidecar_ssrf_allowlist_watches.md)).
@@ -188,9 +188,9 @@ When placing disaggregated multi-stage logic across `pkg/coordinator` and `pkg/s
 
 ### Ingress-only header stripping
 
-When adding internal headers or sanitizing P/D fields: prefix EPP-to-sidecar headers `x-llm-d-` in `InternalRoutingHeaders`; strip spoofing headers, `kv_transfer_params`/`ec_transfer_params`, SGLang `bootstrap_*`, and `prompt_token_ids` at external text entries (and transfer/`bootstrap_*` via `StripTransferParams` on non-text routes; mark `trustCaller` passthrough `x-llm-d-unsanitized-body`). Trust internal hops; scope sidecar strips to `do_remote_*` and decoder-only HTTP SGLang `bootstrap_*` under every policy, including `trustCaller`.
+When adding internal headers or sanitizing P/D fields: prefix `x-llm-d-` headers and put internal/`x-override-*` headers in `InternalRoutingHeaders` and Coordinator ingress; strip spoofing/override headers, `kv_transfer_params`/`ec_transfer_params`, SGLang `bootstrap_*`/rank fields, and `prompt_token_ids` at external text Coordinator/EPP entries (`StripTransferParams` on non-text routes; mark `trustCaller` passthrough `x-llm-d-unsanitized-body`). Trust internal hops; scope sidecar strips to `do_remote_*` and decoder-only HTTP SGLang `bootstrap_*` under all policies, including `trustCaller`.
 
-- **Why it matters:** Leaving SGLang bootstrap_* or prompt_token_ids unsanitized at external text or non-text HTTP/gRPC entries or decoder-only sidecars under trustCaller enables SSRF or guardrail bypass, omitting x-llm-d-unsanitized-body leaves trustCaller passthrough unsanitized, and broad sidecar stripping clobbers EPP-populated kv_transfer_params.
+- **Why it matters:** Leaving x-override-* headers, SGLang bootstrap_* or rank fields, or prompt_token_ids unsanitized at external text or non-text Coordinator/EPP HTTP/gRPC entries or decoder-only sidecars under trustCaller enables SSRF, rank spoofing, or guardrail bypass, omitting x-llm-d-unsanitized-body leaves trustCaller passthrough unsanitized, and broad sidecar stripping clobbers EPP-populated kv_transfer_params.
 - **Reviewers accept:** Preserving `x-data-parallel-rank` at Coordinator ingress and forwarding caller lineage headers ([#3818](https://github.com/llm-d/llm-d-router/pull/3818#discussion_r4690879408), [#3939](https://github.com/llm-d/llm-d-router/pull/3939#discussion_r4476464970)).
 - **Open question:** Whether session affinity should be carried by a standard `Set-Cookie` response ([#28](https://github.com/llm-d/llm-d-router/issues/28)) or by a request header such as `x-session-token` ([#600](https://github.com/llm-d/llm-d-router/pull/600#discussion_r3156539950)) ([details](review/open_questions/session_affinity_cookie_vs_header.md)).
-- **Examples:** Observed in 48 PRs: [#4843](https://github.com/llm-d/llm-d-router/pull/4843#discussion_r4806133561), [#4347](https://github.com/llm-d/llm-d-router/pull/4347#discussion_r4767381289), [#4533](https://github.com/llm-d/llm-d-router/pull/4533#discussion_r4761230301)
+- **Examples:** Observed in 50 PRs: [#5463](https://github.com/llm-d/llm-d-router/pull/5463#discussion_r4961638589), [#5576](https://github.com/llm-d/llm-d-router/pull/5576), [#4843](https://github.com/llm-d/llm-d-router/pull/4843#discussion_r4806133561)

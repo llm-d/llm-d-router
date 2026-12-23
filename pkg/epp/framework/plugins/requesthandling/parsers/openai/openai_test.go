@@ -227,6 +227,12 @@ func TestOpenAIParser_RequestStreamUsage(t *testing.T) {
 			payload: request.PayloadMap{"stream": true},
 			want:    map[string]any{"stream": true},
 		},
+		{
+			name:    "responses_render",
+			path:    "/v1/responses/render",
+			payload: request.PayloadMap{"stream": true},
+			want:    map[string]any{"stream": true},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -572,6 +578,22 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 					"model":  "test",
 					"prompt": "render this",
 				},
+			},
+		},
+		{
+			name:    "responses_render_sub_path",
+			headers: map[string]string{":path": "/v1/responses/render"},
+			body: map[string]any{
+				"model": "test",
+				"input": "hi",
+			},
+		},
+		{
+			name:    "responses_render_sub_path_with_trailing_slash",
+			headers: map[string]string{":path": "/v1/responses/render/"},
+			body: map[string]any{
+				"model": "test",
+				"input": "hi",
 			},
 		},
 		{
@@ -2375,6 +2397,45 @@ func TestOpenAIParser_ResponsesWirePayloadKeepsClientBytes(t *testing.T) {
 	}
 }
 
+// A responses render request keeps string input and instructions as received,
+// also after a model rewrite makes the payload map the forwarded body.
+func TestOpenAIParser_ResponsesRenderKeepsStringFieldsRaw(t *testing.T) {
+	const (
+		input        = `"a < b && c > d \u00e9"`
+		instructions = `"use <b> & \"quotes\""`
+	)
+	body := []byte(`{"model":"test","input":` + input + `,"instructions":` + instructions + `}`)
+
+	parser := NewOpenAIParser()
+	result, err := parser.ParseRequest(context.Background(), body, map[string]string{":path": "/v1/responses/render"})
+	if err != nil {
+		t.Fatalf("ParseRequest() error = %v", err)
+	}
+	payload := result.Body.Payload.(request.PayloadMap)
+	for field, want := range map[string]string{reqcommon.FieldInput: input, reqcommon.FieldInstructions: instructions} {
+		raw, ok := payload[field].(json.RawMessage)
+		if !ok {
+			t.Fatalf("payload[%q] = %T, want json.RawMessage", field, payload[field])
+		}
+		if string(raw) != want {
+			t.Errorf("payload[%q] = %s, want %s", field, raw, want)
+		}
+	}
+
+	rewritten, err := parser.RewriteModelName(payload, "backend-model")
+	if err != nil {
+		t.Fatalf("RewriteModelName() error = %v", err)
+	}
+	got, err := reqcommon.MarshalRequestBody(rewritten.(request.PayloadMap))
+	if err != nil {
+		t.Fatalf("MarshalRequestBody() error = %v", err)
+	}
+	want := `{"input":` + input + `,"instructions":` + instructions + `,"model":"backend-model"}`
+	if string(got) != want {
+		t.Errorf("rewritten body = %s, want %s", got, want)
+	}
+}
+
 func TestOpenAIParser_RewriteModelNamePreservesTokenInput(t *testing.T) {
 	parser := NewOpenAIParser()
 	tests := []struct {
@@ -2916,6 +2977,7 @@ func TestOpenAIParser_Claims(t *testing.T) {
 			conversationsAPI,
 			chatCompletionsAPI + "/render",
 			completionsAPI + "/render",
+			responsesAPI + "/render",
 			imagesGenerationsAPI,
 			imagesEditsAPI,
 			videosAPI,

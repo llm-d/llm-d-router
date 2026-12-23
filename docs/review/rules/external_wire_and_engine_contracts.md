@@ -4,7 +4,7 @@
 When parsing or rewriting usage and `stream_options`: sum Anthropic `/v1/messages` prompt tokens as `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` (no `total_tokens`/`input_tokens_details`), and keep vLLM `continuous_usage_stats` separate from `include_usage`.
 
 ## Client JSON passthrough, Content-Length, and Connection upgrade
-When decoding JSON or forwarding headers: unmarshal only inspected keys (keep `kv_transfer_params` raw), reject undecodable bodies mentioning stripped keys and non-bool `stream` (Python accepts BOM/UTF-16 and coerces `stream`), update `Content-Length`/`GetBody` on rewrite, scan `Connection` for `upgrade`, and drop `Accept-Encoding` when decoding.
+When decoding JSON/headers: unmarshal only inspected keys (`kv_transfer_params` raw); reject undecodable bodies naming stripped keys and non-bool `stream` (Python takes BOM/UTF-16, coerces `stream`). Update `Content-Length`/`GetBody` on rewrite, drop `Accept-Encoding` on decode, and scan `Connection`/`te`/`content-type` lines (`upgrade`; `grpcio` `te: trailers`+pkg path).
 
 ## Native engine render passthrough and stateful Responses rejection
 When integrating APIs or `/v1/responses`: forward raw payloads to engine `/render` and keep response envelopes in the engine. Reject `/v1/responses` `previous_response_id`, `conversation`, `background`, and `file_id` (no external hydration); allow `store: true`.

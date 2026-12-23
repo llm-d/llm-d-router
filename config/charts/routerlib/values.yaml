@@ -15,9 +15,10 @@ clientHTTPAdditionalPaths: []
 
 # Shared HMAC-SHA256 secret for Coordinator calls. secretName names an existing
 # Secret in the release namespace whose key "secret" holds the keys, one per
-# line. The chart mounts it into the EPP, and an EPP that runs a built-in config
-# keeps the router-owned body fields of a request that the Coordinator signed
-# with one of the keys. With router.epp.pluginsConfig or
+# line. The chart mounts it into the EPP and, with router.coordinator.enabled,
+# into the Coordinator: the Coordinator signs the
+# requests it sends through the gateway, and an EPP that runs a built-in config
+# keeps the router-owned body fields of a signed request. With router.epp.pluginsConfig or
 # router.epp.pluginsCustomConfig, set requestHandler.trustedCallerAuth.secretFile
 # to /etc/llm-d/caller-auth/secret in that config. Empty mounts no Secret.
 callerAuth:
@@ -31,6 +32,8 @@ epp:
 
   # Alpha: share in-flight load and capped recent approximate prefix-cache state
   # across EPP replicas using peer-to-peer gRPC (p2p) or external Redis 7.4+ (redis).
+  # Also shares flow control priority band demand when the flowControl feature gate
+  # is enabled.
   # Defaults to all-active mode when no active-passive mode is configured, and enables
   # experimental plugins.
   crossReplica:
@@ -45,6 +48,8 @@ epp:
       port: 9005
       stateTTL: 2s
       refreshInterval: 100ms
+      # Most endpoints with peer values under one state key. 0 uses the default, 16384.
+      maxEntriesPerKey: 0
     redis:
       address: ""
       db: 0
@@ -400,7 +405,7 @@ latencyPredictor:
     image:
       registry: ghcr.io/llm-d
       repository: llm-d-latency-predictor-training-server
-      tag: "0.9.0"
+      tag: "1.1.0"
       # Pins the image by digest; when set, the tag is ignored. See router.epp.image.digest.
       digest: ""
       pullPolicy: Always
@@ -450,7 +455,7 @@ latencyPredictor:
     image:
       registry: ghcr.io/llm-d
       repository: llm-d-latency-predictor-prediction-server
-      tag: "0.9.0"
+      tag: "1.1.0"
       # Pins the image by digest; when set, the tag is ignored. See router.epp.image.digest.
       digest: ""
       pullPolicy: Always
@@ -497,3 +502,199 @@ latencyPredictor:
     LATENCY_MAX_SAMPLE_SIZE: "10000"
     LATENCY_MAX_CONCURRENT_DISPATCHES: "36"
     LATENCY_COALESCE_WINDOW_MS: "1"
+
+# Coordinator for disaggregated serving (cmd/coordinator). The coordinator splits each client request
+# into calls (for example prefill, then decode with the prefill's KV transfer parameters) and sends
+# every call to gateway.address of its config, where an EPP picks the endpoint of the call: the proxy
+# of the release in the standalone chart, the Gateway in the gateway chart.
+#
+# Each EPP that takes the calls must keep the body fields the coordinator writes: set router.callerAuth.secretName, or
+# bodyFieldsSanitizationPolicy trustCaller when only the coordinator pods can send a call to the EPP.
+# The chart fails to render when the EPP drops them.
+coordinator:
+  enabled: false
+  replicas: 2
+  image:
+    registry: ghcr.io/llm-d
+    repository: llm-d-router-coordinator
+    tag: main
+    # Pins the image by digest; when set, the tag is ignored. See router.epp.image.digest.
+    digest: ""
+    pullPolicy: Always
+
+  # Inference listener port. The chart sets server.listen_addr from it.
+  port: 8081
+  # Prometheus /metrics port. The chart sets server.metrics_port from it. 0 serves no metrics.
+  metricsPort: 9090
+  # Serve the inference listener over TLS (the coordinator's default). The chart sets
+  # server.secure_serving from it, and the probes use HTTPS. The standalone proxy connects with TLS and
+  # does not verify the certificate. The gateway chart sets false.
+  secureServing: true
+
+  # Which EPP takes a call:
+  #   single   the EPP of the release takes every call and runs the scheduling profile that the call's
+  #            x-llm-d-epp-profile header names. One pool, router.modelServers.matchLabels, holds the
+  #            pods of every role.
+  #   perRole  one EPP for each enabled role, with its objects named <release>-<role>-epp. The proxy
+  #            selects the EPP by the call's x-llm-d-epp-profile header. The pool of each EPP is
+  #            router.modelServers.matchLabels plus the matchLabels of the role. The release renders
+  #            no EPP of its own. Requires the decode role, and the role of each encode or prefill step.
+  #            Standalone chart only, and without an omni-stage step.
+  # A call without the header goes to the decode profile (single) or to the decode EPP (perRole).
+  eppTopology: single
+
+  # The roles of the pipeline: encode, prefill and decode. Each scheduling profile keeps the pods of
+  # its role by their llm-d.ai/role label. The built-in EPP config
+  # (default-plugins.yaml) has one profile for each role that the EPP schedules, uses the Alpha
+  # header-profile-handler plugin and requires router.epp.flags.allow-experimental-plugins=true, which
+  # router.epp.crossReplica.enabled sets. A config set in router.epp.pluginsConfig or pluginsCustomConfig replaces it.
+  #   matchLabels  perRole: labels added to router.modelServers.matchLabels to select the pods of the
+  #                role. A key set to null drops the default label.
+  #   epp          perRole: a map merged over router.epp for the EPP of the role (maps merge, lists and
+  #                scalars are replaced), for example replicas, resources or pluginsConfig. Rejected in
+  #                the single topology and for a role that is not enabled.
+  #   enabled      schedule the role. With the built-in EPP config, decode is required, and each
+  #                encode or prefill step in config.pipeline.steps requires its role.
+  #   plugins      plugins the role declares, as name: {type, parameters}. A plugin that two roles
+  #                declare must be equal in both. Set a name to null to drop a default.
+  #   profile      the role's scheduling profile: a list of {pluginRef, weight} that names filters,
+  #                scorers and a picker from plugins or router.epp.sharedPlugins.
+  roles:
+    encode:
+      enabled: false
+      matchLabels:
+        llm-d.ai/role: encode
+      plugins: &coordinatorRolePlugins
+        queue-scorer:
+          type: endpoint-attribute-scorer
+          parameters:
+            attributeKey: WaitingQueueSize
+            algorithm:
+              type: linear_lower_is_better
+              normalization:
+                adaptiveRange: {}
+      profile: &coordinatorRoleProfile
+        - pluginRef: queue-scorer
+    prefill:
+      enabled: true
+      matchLabels:
+        llm-d.ai/role: prefill
+      plugins: *coordinatorRolePlugins
+      profile: *coordinatorRoleProfile
+    decode:
+      enabled: true
+      matchLabels:
+        llm-d.ai/role: decode
+      plugins: *coordinatorRolePlugins
+      profile: *coordinatorRoleProfile
+
+  # Service <release>-render over the model server pods that serve the vLLM /render endpoints, for the
+  # coordinator's render step.
+  renderService:
+    enabled: false
+    # Selects the pods, added to router.modelServers.matchLabels, which has precedence on a shared key.
+    # For a pipeline without the prefill role, set the role label to decode, or to null to select every
+    # pod of router.modelServers.matchLabels.
+    matchLabels:
+      llm-d.ai/role: prefill
+    port: 8000
+    # HTTP port of the pods. Defaults to the first router.modelServers.targetPorts entry, and is
+    # required when router.modelServers.protocol is grpc.
+    # targetPort: 8000
+
+  # The coordinator config (coordinator.yaml), rendered as YAML. See config/coordinator/coordinator.yaml
+  # for every key. server.listen_addr, server.metrics_port and server.secure_serving come from the
+  # values above, and server.loopback from frontend when it is enabled.
+  # gateway.auth_secret_file defaults to the router.callerAuth Secret when one is set, and
+  # params.address of a render step defaults to the render Service when renderService.enabled is true.
+  # gateway.address defaults to this release's proxy, port gatewayPort, in the standalone chart. The
+  # gateway chart requires it.
+  config:
+    pipeline:
+      kv_connector: kv-nixl
+      steps:
+        - type: prefill
+        - type: decode
+
+  # The coordinator does not call the Kubernetes API: empty runs it as the namespace's default
+  # ServiceAccount without a mounted token.
+  serviceAccountName: ""
+  extraArgs: []
+  env: []
+  resources:
+    requests:
+      cpu: "2"
+      memory: 4Gi
+    limits:
+      memory: 16Gi
+
+  # Grace period before SIGKILL. Must exceed the preStop sleep plus the coordinator's
+  # server.drain_timeout and server.shutdown_timeout.
+  terminationGracePeriodSeconds: 70
+  # Container lifecycle, rendered verbatim. Unset renders a preStop sleep of 15 seconds on
+  # Kubernetes >= 1.30, so the proxy (DNS refreshed every second, 5 s record TTL) or the Gateway drops a
+  # terminating pod before it stops taking requests. {} renders none.
+  # lifecycle: {}
+
+  # As router.proxy.deploymentStrategy and router.proxy.minReadySeconds.
+  # deploymentStrategy:
+  #   type: RollingUpdate
+  #   rollingUpdate:
+  #     maxUnavailable: 0
+  #     maxSurge: 1
+  # minReadySeconds: 10
+
+  # As router.proxy.podDisruptionBudget.
+  # podDisruptionBudget:
+  #   enabled: true
+  #   minAvailable: 1
+
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  # Each constraint needs a labelSelector matching the coordinator pods:
+  # llm-d-router-coordinator: <release>-coordinator.
+  topologySpreadConstraints: []
+  priorityClassName: ""
+  # Extra labels added to the coordinator pod template. Chart-owned label keys are rejected.
+  podLabels: {}
+  podAnnotations: {}
+  podSecurityContext: {}
+  securityContext: {}
+
+  # Engine frontend (the vLLM Rust server or sgl-router). Runs as a native
+  # sidecar (init container with restartPolicy: Always, Kubernetes 1.29+), so
+  # the kubelet starts it before the Coordinator and stops it after the
+  # Coordinator exits. The chart sets server.loopback in the Coordinator config
+  # from engine, port and callbackPort.
+  frontend:
+    enabled: false
+    # vllm requires config.pipeline.worker_protocol: grpc. sglang requires http,
+    # the default, and config.pipeline.kv_connector: kv-sglang.
+    engine: vllm
+    # Ports on 127.0.0.1. The chart does not pass them to the frontend: set them
+    # in args. The frontend listens on port and sends generation requests to the
+    # Coordinator on callbackPort.
+    port: 8000
+    callbackPort: 8001
+    # registry, repository and tag (or digest) are required.
+    image:
+      registry: ""
+      repository: ""
+      tag: ""
+      digest: ""
+      pullPolicy: IfNotPresent
+    command: []
+    args: []
+    # No probe by default: the kubelet cannot reach 127.0.0.1 in the pod with an
+    # httpGet, tcpSocket or grpc probe. The Coordinator starts only after
+    # startupProbe passes, so the probe must not depend on the Coordinator, as
+    # /health_generate does.
+    startupProbe: {}
+    livenessProbe: {}
+    securityContext: {}
+    resources: {}
+    env: []
+    volumeMounts: []
+    volumes: []
+    initContainers: []
