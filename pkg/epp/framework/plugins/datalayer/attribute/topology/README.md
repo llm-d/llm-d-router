@@ -5,7 +5,8 @@ used by topology-aware routing plugins.
 
 ## `Topology`
 
-Carries the locality of an endpoint. Populated once at endpoint creation.
+Carries the locality of an endpoint. Populated when the endpoint is
+created and updated when the pod's labels change.
 
 - **Key**: `TopologyAttributeKey` (`Topology`)
 - **Fields**:
