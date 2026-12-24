@@ -214,6 +214,11 @@ flowControl:
   `max-saturation-detector` over stage-scoped `concurrency-detector` children.
 * `llm_d_epp_flow_control_decode_only_requests_total` counts classified probes that reached
   admission, by class and outcome (see [metrics.md](../../../docs/metrics.md)).
+* `make bench-decode-only-admission` runs a hermetic benchmark of the mode: `cmd/router` against
+  simulated prefill and decode pods, in prefill-saturated, decode-saturated and low-load regimes,
+  gated on concurrency detectors or on `utilization-detector`.
+  The header of [`decode_only_bench_test.go`](../../../cmd/router/decode_only_bench_test.go)
+  describes the model and its parameters.
 
 ### Multiple active replicas
 

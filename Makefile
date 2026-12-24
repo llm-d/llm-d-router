@@ -378,6 +378,11 @@ bench-multimodal: image-build-builder ## Run the hermetic ext_proc vs linked pro
 	@printf "\033[33;1m==== Running Multimodal Payload Benchmark ====\033[0m\n"
 	$(BUILDER_RUN) 'go test -run=^$$ -bench=BenchmarkMultimodalRequest -benchmem -benchtime=5x -timeout=15m ./test/profiling/multimodalbench/'
 
+.PHONY: bench-decode-only-admission
+bench-decode-only-admission: image-build-builder ## Run the hermetic flowControl.decodeOnlyAdmission benchmark (cmd/router against simulated prefill and decode pods)
+	@printf "\033[33;1m==== Running Decode-Only Admission Benchmark ====\033[0m\n"
+	$(BUILDER_RUN) 'go test -tags decodeonlybench -run=TestDecodeOnlyAdmissionBench -count=1 -timeout=120m -v ./cmd/router/'
+
 .PHONY: bench-smoke
 bench-smoke: image-build-builder ## Smoke-run the engine, flowcontrol, handlers, scheduling, requestcontrol, and multimodal benchmarks once (-race -short -benchtime=1x) to catch runtime rot, then run the multimodal benchmark package tests
 	@printf "\033[33;1m==== Running Benchmark Smoke ====\033[0m\n"
