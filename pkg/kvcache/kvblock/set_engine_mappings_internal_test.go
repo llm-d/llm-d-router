@@ -73,4 +73,70 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 			require.Equal(t, wantRks, gotRks, "iter %d: engine key %s", iter, ek)
 		}
 	}
+
+	// A present-but-invalid geometry must match the map build too:
+	// endsCanonicalBlock falls back to its count-ratio test and the
+	// boundary correction does not apply.
+	for _, sizes := range []EngineGeometry{
+		{BlockSize: 16, CanonicalBlockSize: 16}, // not smaller than canonical
+		{BlockSize: 0, CanonicalBlockSize: 16},  // zero engine block
+	} {
+		for _, count := range [][2]int{{8, 2}, {5, 3}, {3, 7}} {
+			engineKeys := distinctKeys(rng, count[0])
+			requestKeys := distinctKeys(rng, count[1])
+			want := engineToRequestMapping(engineKeys, requestKeys, sizes)
+			idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4096, PodCacheSize: 4})
+			require.NoError(t, err)
+			idx.setEngineMappings(engineKeys, requestKeys, sizes)
+			for ek, wantRks := range want {
+				gotRks, ok := idx.engineToRequestKeys.Peek(ek)
+				require.True(t, ok)
+				require.Equal(t, wantRks, gotRks, "invalid geometry %v e=%d r=%d",
+					sizes, count[0], count[1])
+			}
+		}
+	}
+}
+
+// TestSetEngineMappingsIndependentOfCallerBuffer requires the stored mappings
+// to survive the caller rewriting the requestKeys it passed: the walk clones
+// once per call rather than retaining subslices of the caller's array.
+func TestSetEngineMappingsIndependentOfCallerBuffer(t *testing.T) {
+	engineKeys := []BlockHash{101, 102, 103}
+	requestKeys := []BlockHash{1, 2, 3}
+	want := engineToRequestMapping(engineKeys, requestKeys)
+
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
+	require.NoError(t, err)
+	idx.setEngineMappings(engineKeys, requestKeys)
+	for i := range requestKeys {
+		requestKeys[i] = BlockHash(1000 + i)
+	}
+
+	for ek, wantRks := range want {
+		gotRks, ok := idx.engineToRequestKeys.Peek(ek)
+		require.True(t, ok, "engine key %s missing", ek)
+		require.Equal(t, wantRks, gotRks, "caller buffer rewrite reached a stored mapping")
+	}
+}
+
+// TestSetEngineMappingsRunsDoNotShareCapacity requires each stored run to be
+// capped at its length, so an append on a run returned to a caller allocates
+// instead of writing the next engine key's run.
+func TestSetEngineMappingsRunsDoNotShareCapacity(t *testing.T) {
+	engineKeys := []BlockHash{101, 102}
+	requestKeys := []BlockHash{1, 2, 3, 4, 5, 6, 7, 8}
+
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
+	require.NoError(t, err)
+	idx.setEngineMappings(engineKeys, requestKeys)
+
+	first, ok := idx.engineToRequestKeys.Peek(engineKeys[0])
+	require.True(t, ok, "engine key %s missing", engineKeys[0])
+	_ = append(first, 999)
+
+	second, ok := idx.engineToRequestKeys.Peek(engineKeys[1])
+	require.True(t, ok, "engine key %s missing", engineKeys[1])
+	require.Equal(t, []BlockHash{5, 6, 7, 8}, second,
+		"append on the first run reached the second engine key's run")
 }

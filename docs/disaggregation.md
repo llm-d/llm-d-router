@@ -84,6 +84,9 @@ omits `disagg_prefill_dp_rank` and prefill `routed_dp_rank`. Without
 `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1`), SGLang's prefill
 defaults to rank `bootstrap_room % dp_size`, and its decode reads
 `disagg_prefill_dp_rank` to find the prefill rank.
+The sidecar removes `x-override-routed-dp-rank` from a request with a prefill
+or encode stage, because SGLang applies it ahead of the body and every stage
+request is copied from the client request.
 
 The sidecar sends no `x-data-parallel-rank` to Encode Workers. The header on
 the client request is the rank of the Decode Worker.
@@ -102,8 +105,9 @@ as the decode endpoint's response status. `none-prefilled` tells the EPP the
 prefill endpoint succeeded, which a successful response alone does not, since
 decode can answer before prefill runs or completes. Only failures known before
 the response is written name their stage:
-prefill and encode failures, and the concurrent-dispatch decode abort, which
-writes the response itself. The sidecar drops any value the model server set,
+prefill and encode failures, the concurrent-dispatch decode abort, which
+writes the response itself, and a decode that sends no response headers within
+`--decode-header-timeout`. The sidecar drops any value the model server set,
 so only the sidecar marks stages, and the EPP strips the header before the
 response reaches the client.
 
@@ -478,7 +482,7 @@ PD deciders determine whether prefill should be offloaded to a separate worker, 
 The `prefix-based-pd-decider` plugin compares the request's non-cached suffix on the selected decode endpoint against a threshold. Which role the plugin fills depends on the deployment topology:
 
 - **Sidecar-based P/D deployments** wire the plugin as a `disagg-profile-handler` decider — it routes prefill remotely when the threshold is met (see [Profile Handler Configuration](#profile-handler-configuration)). Sidecar deployments do not emit `Prefer: if-available`, so the conditional-decode gate is dormant here.
-- **Coordinator-based deployments** use the default profile handler and declare the plugin at the top level. Only its `PreRequest` hook runs, enforcing the conditional-decode gate — `Prefer: if-available` requests are rejected with HTTP 412 when the same threshold would trigger remote prefill.
+- **Coordinator-based deployments** use the default profile handler and declare the plugin at the top level. Only its `PreRequest` hook runs, enforcing the conditional-decode gate: `Prefer: if-available` requests are answered with HTTP 204 and not forwarded when the same threshold would trigger remote prefill.
 
 Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declaring **two named instances** of this plugin in the same config (e.g., one wired as a decider, another as a standalone gate) with different parameters is not supported: the plugin memoizes its per-request decision keyed by plugin type, so the first instance to evaluate a given request populates the cache and the second reads that cached decision — its own parameters silently do not apply.
 
@@ -503,17 +507,17 @@ Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declarin
 
 **Parameter:**
 
-- `nonCachedTokens`: Non-cached suffix length in tokens at which the plugin's gate fires — triggering disaggregation for normal requests, or returning HTTP 412 Precondition Failed for `Prefer: if-available` requests. `0` disables both.
-- `promptTokens`: Minimum prompt length in tokens before the plugin's routing and gating logic applies. Prompts shorter than this run locally on the decode worker without remote prefill; the 412 gate honors the same shortcut. `0` disables it.
-- `prefixMatchInfoProducerName`: Name of the prefix-cache producer whose cache state the decider reads for both the disaggregation decision and the conditional-decode 412 gate. If unspecified, the `approx-prefix-cache-producer` is used.
+- `nonCachedTokens`: Non-cached suffix length in tokens at which the plugin's gate fires: it triggers disaggregation for normal requests, or answers HTTP 204 No Content for `Prefer: if-available` requests. `0` disables both.
+- `promptTokens`: Minimum prompt length in tokens before the plugin's routing and gating logic applies. Prompts shorter than this run locally on the decode worker without remote prefill; the conditional-decode gate honors the same shortcut. `0` disables it.
+- `prefixMatchInfoProducerName`: Name of the prefix-cache producer whose cache state the decider reads for both the disaggregation decision and the conditional-decode gate. If unspecified, the `approx-prefix-cache-producer` is used.
 
-**Conditional-decode 412 gate**
+**Conditional-decode gate**
 
-Requests carrying `Prefer: if-available` (used by the coordinator's speculative early-decode step, see [coordinator_architecture.md](coordinator_architecture.md)) are gated by the plugin using the same `promptTokens` / `nonCachedTokens` thresholds as the disaggregation decision: when the chosen decode endpoint's non-cached suffix would trigger remote prefill, the plugin returns HTTP 412 Precondition Failed so the coordinator restarts the pipeline at encode/prefill/decode. Cache state is read as unweighted contiguous blocks, so a RAM-cached prefix contributes its full token count.
+Requests carrying `Prefer: if-available` (used by the coordinator's speculative early-decode step, see [coordinator_architecture.md](coordinator_architecture.md)) are gated by the plugin using the same `promptTokens` / `nonCachedTokens` thresholds as the disaggregation decision: when the chosen decode endpoint's non-cached suffix would trigger remote prefill, the plugin answers HTTP 204 No Content so the coordinator continues the pipeline at encode/prefill/decode. The router does not count this answer as an error (see [metrics.md](metrics.md#request-outcomes)). Cache state is read as unweighted contiguous blocks, so a RAM-cached prefix contributes its full token count.
 
-Deployments that do not declare any conditional-decode gate plugin still reject `Prefer: if-available` requests: the director rejects unclaimed conditional-decode requests with 412 by default so a missing gate plugin surfaces as the coordinator's cache-miss fallback rather than a silent forward.
+Deployments that do not declare any conditional-decode gate plugin still reject `Prefer: if-available` requests: the director rejects unclaimed conditional-decode requests with 412 Precondition Failed by default so a missing gate plugin surfaces as the coordinator's cache-miss fallback rather than a silent forward. The router counts this 412 as an error.
 
-Envoy answers a gRPC request with HTTP 200 and a gRPC status. A `Prefer: if-available` gRPC request that the router rejects gets the status `FAILED_PRECONDITION` in place of the HTTP 412.
+Envoy answers a gRPC request with HTTP 200 and a gRPC status. A `Prefer: if-available` gRPC request that the router answers with 204 or 412 gets the status `FAILED_PRECONDITION` in place of the HTTP status.
 
 A minimal coordinator-topology configuration:
 
@@ -553,6 +557,10 @@ It always triggers disaggregation, regardless of prefix cache state or prompt ch
 > This plugin accepts no parameters.
 
 It’s useful for validating end-to-end prefill/decode splitting and comparing system performance under forced disaggregation.
+
+#### NIXL-Health PD Decider
+
+The `nixl-health-pd-decider` wraps another PD decider. It declines remote prefill for a decode endpoint whose engine reports failed NIXL KV cache transfers (`vllm:nixl_num_failed_transfers_total`) at or above a threshold within a window. For a decline period that grows while the failures continue, the decode endpoint serves requests without remote prefill. Parameters and limitations are in the [plugin README](../pkg/epp/framework/plugins/scheduling/profilehandler/disagg/README.md#nixlhealthpddecider).
 
 ### Encode Deciders
 
@@ -795,12 +803,45 @@ requests to encode and prefill workers with `max_new_tokens` set to 1. The
 decode worker receives the client method path and streams or returns the
 response.
 
-For multimodal requests, the sidecar forwards full media items on encode
-requests and on prefill requests when encode does not run. After encode runs,
-the sidecar strips pixel bytes and preprocessed kwargs from media items on
-prefill requests and on decoder-only requests. Decode requests behind a
-prefiller carry no media items because the decode worker reads KV cache from the
-prefiller.
+For raw media, the sidecar sends the client prompt and all media items in
+one encode request with `response.prompt_token_ids` and
+`response.prompt_media` enabled. The prepared prompt consists of the expanded
+`PromptInfo.token_ids` and `PromptInfo.media` with CPU-only kwargs.
+
+For preprocessed features, the sidecar sends one encode request per item
+with the first prompt token and the item's placeholder tokens. It requests
+only `response.prompt_media`, restores each returned item's original offset,
+and keeps the client's expanded token IDs.
+
+Prefill, or decode without a prefiller, receives the prepared prompt without
+`media_io_kwargs`. The sidecar falls back to the client prompt and full media
+and logs at `V(DEFAULT)` in these cases.
+
+- A raw media response lacks token IDs or media, or a per-item response
+  fails to return exactly one item of the original length.
+- `ec-nixl` lacks a non-empty descriptor for any `features.identifier`.
+  The worker receives the available descriptors and encodes the missing items.
+- `ec-mooncake` cannot match each prepared item to a transfer and a
+  non-empty descriptor by `features.identifier`. With full media, the worker
+  receives transfer parameters only if the encoders reported a non-empty
+  descriptor for every item.
+
+After prefill, decode receives no `ec_transfer_params`. In `nixlv2` pull
+mode, the sidecar treats a non-empty `remote_block_ids` list as full KV
+coverage and reuses the prepared prompt without `media_io_kwargs`. Even on
+a full KV hit, vLLM recomputes the last prompt token to sample the next
+token. If that token needs a media embedding or prefill returns no block
+IDs, the sidecar falls back to full media and logs at `V(DEFAULT)`.
+
+With MoRI-IO write mode, `mooncake`, `offloading`, or `shared-storage`,
+decode after prefill always receives the client prompt and full media.
+When encode does not run, both prefill and decode use the client input.
+
+Decode workers started with `--language-model-only --enable-mm-embeds` reject
+full media and require a prepared prompt. After prefill they also require
+`nixlv2` pull mode. The sidecar selects the prepared prompt from the encoder
+response alone. Run prefill and decode workers on a vLLM version at least as
+new as the encoder's and upgrade them before the encoder.
 
 With `shared-storage` over gRPC, the sidecar always runs prefill before decode
 because `GenerateRequest` has no `cache_hit_threshold` field. For sequential
@@ -824,6 +865,7 @@ the sidecar's outbound connections to the encode, prefill and decode stages.
 | `--tracing` | — | `true` / `false` | `false` | Enable OpenTelemetry tracing. See [Sidecar Tracing](#sidecar-tracing). |
 | `--enable-tool-calling-telemetry` | — | `true` / `false` | `false` | Observe tool-calling request fields. Traces and the metrics listener are configured separately. |
 | `--metrics-port` | — | port | `0` (disabled) | Serve Prometheus `/metrics` on this port. See [P/D sidecar metrics](metrics.md#pd-sidecar). |
+| `--health-path` | — | clean path (e.g. `/proxy/health`) | `/health` | HTTP path for the sidecar's own `GET`/`HEAD` health check (`200 OK`). Set a path other than `/health` so `GET`/`HEAD` `/health` passes through to the local decoder model server (update any Kubernetes probes on the sidecar container to match). Do not use a path the model server serves, such as `/metrics`, which the sidecar would then answer instead. The inference paths the sidecar serves are rejected. YAML: `health-path`. |
 
 ### Sidecar Tracing
 
@@ -851,6 +893,7 @@ The exporter is configured with the standard OpenTelemetry environment variables
 | `OTEL_TRACES_EXPORTER` | `otlp` | `otlp`, `console` (pretty-printed spans on stdout), or `none`. |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, or `parentbased_traceidratio`. |
 | `OTEL_TRACES_SAMPLER_ARG` | `0.1` | Sampling ratio in `[0, 1]` for the `traceidratio` samplers. |
+| `OTEL_TRACES_ENABLED_SCOPES` | unset (all scopes) | Comma-separated instrumentation scopes to trace, such as `llm-d-router/pkg/epp/handlers`. Names match exactly and case-sensitively; each package's scope name is its `TracerScope` constant under `pkg/`, such as `pkg/kvcache/constants.go`. Read once at startup. Spans from other scopes are dropped. Their children attach to the nearest enabled ancestor, which can be the remote parent from an incoming `traceparent` header, or start a new trace when there is none. The HTTP server and client spans from `otelhttp` are not filtered. `Tracer()` with no scope uses the default `llm-d-router` scope, as the sidecar NIXL parallel-leg spans do, so list it too to keep those spans. This variable is specific to llm-d-router. |
 | `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | — | Override the service name and add resource attributes such as `k8s.pod.name`. |
 
 ### SSRF Protection
@@ -958,6 +1001,7 @@ sidecar calls the prefill pods and the local engine, and egress stays open.
 | `sglang` | — | `SGLANG_BOOTSTRAP_PORT` | `8998` | Port used for the SGLang bootstrap endpoint on prefill pods. |
 | `nixlv2` | `--enable-p2p-pull` | — | `false` | Declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXLv2, i.e. the engines run `MultiConnector(NixlConnector + OffloadingConnector)`. NIXL moves KV prefill to decode while the OffloadingConnector pulls the cached prefix named by the request body's `kv_transfer_params.remote_kv_source`. Rejected at startup with any other connector; `offloading` provides the tier natively and needs no flag. |
 | `nixlv2`, `mooncake`, `sglang` | `--prefill-timeout` | — | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. `mooncake` and `sglang` send decode alongside prefill and do not retry prefill: a prefill that times out before the client response starts also cancels decode, which would otherwise wait for KV until the engine's own KV-wait timeout, and the client gets the same `504`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
+| `nixlv2` | `--decode-header-timeout` | — | `0` (no timeout) | Timeout for the decoder's response headers on a streaming HTTP request, counted from when decode is sent after prefill completes. An OpenAI-compatible server sends the headers of a streaming response when it accepts the request, before its engine produces a token, so a decoder that sends none in time is hung: the sidecar cancels decode and answers `504` with `x-llm-d-failed-stage: decode`, which `endpoint-health-filter` counts against the decode endpoint. The response body that follows the headers is not bounded. Non-streaming and gRPC requests, MoRI-IO parallel dispatch, and every request when `--decode-chunk-size` is set are not bounded. Set it above the longest time a healthy decoder takes to accept a request. |
 
 ---
 

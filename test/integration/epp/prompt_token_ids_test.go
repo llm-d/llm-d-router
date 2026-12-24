@@ -92,8 +92,24 @@ plugins:
       modelName: %s
       vllm:
         url: %s
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: openai-parser
   - type: mock-metrics-source
   - type: core-metrics-extractor
@@ -173,13 +189,7 @@ dataLayer:
 			// keys; nested objects keep their original bytes.
 			expectedBody, err := json.Marshal(tc.wantBody)
 			require.NoError(t, err)
-			wantResponses := fwkepp.NewRequestBufferedResponse("192.168.1.1:8000", expectedBody,
-				&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{Key: ":path", RawValue: []byte("/v1/chat/completions")}},
-				&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-				&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{
-					Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("test-request-id"),
-				}},
-			)
+			wantResponses := fwkepp.NewRequestBufferedResponse("192.168.1.1:8000", expectedBody)
 			if diff := cmp.Diff(wantResponses, responses,
 				protocmp.Transform(),
 				protocmp.SortRepeated(func(a, b *envoyCorev3.HeaderValueOption) bool {
@@ -219,8 +229,24 @@ plugins:
       autoTune: false
       blockSizeTokens: 4
   - type: prefix-cache-scorer
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: openai-parser
   - type: mock-metrics-source
   - type: core-metrics-extractor
@@ -326,8 +352,24 @@ plugins:
       autoTune: false
       blockSizeTokens: 4
   - type: prefix-cache-scorer
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: openai-parser
   - type: mock-metrics-source
   - type: core-metrics-extractor
@@ -473,8 +515,24 @@ plugins:
       modelName: %s
       vllm:
         url: %s
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: openai-parser
   - type: mock-metrics-source
   - type: core-metrics-extractor
@@ -543,7 +601,14 @@ plugins:
       modelName: %s
       vllm:
         url: %s
-  - type: queue-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
   - type: openai-parser
   - type: mock-metrics-source
   - type: core-metrics-extractor

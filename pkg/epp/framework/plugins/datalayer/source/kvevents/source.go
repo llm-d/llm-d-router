@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -36,6 +37,17 @@ import (
 
 const PluginType = "kv-events-source"
 
+// SubscriberLookup is the part of SubscriberManager used for rank discovery.
+type SubscriberLookup interface {
+	StartLookup(ctx context.Context, key string) context.Context
+	FinishLookup(
+		subscriberCtx, lookupCtx context.Context,
+		podIdentifier, sourceEndpoint, endpoint,
+		snapshotEndpoint, topicFilter string,
+		publishes bool,
+	) error
+}
+
 // consumer is a bound EventConsumer and the plugin that bound it.
 type consumer struct {
 	owner plugin.TypedName
@@ -47,19 +59,40 @@ type consumer struct {
 // the endpoint-notification-source and opens one subscriber per matching
 // endpoint.
 type Source struct {
-	typedName   plugin.TypedName
-	ctx         context.Context
-	config      *events.Config
-	selector    labels.Selector
-	pool        *events.Pool
-	subscribers *events.SubscriberManager
-	mu          sync.RWMutex
-	started     bool
-	consumers   []consumer
+	typedName      plugin.TypedName
+	ctx            context.Context
+	config         *events.Config
+	stampSessionID *bool
+	selector       labels.Selector
+	pool           *events.Pool
+	subscribers    *events.SubscriberManager
+	mu             sync.RWMutex
+	started        bool
+	consumers      []consumer
 	// resyncMu guards resyncs. Each endpoint's entry is read and written by
 	// the pool worker that owns the endpoint.
 	resyncMu sync.Mutex
 	resyncs  map[string]*resyncState
+}
+
+// Option configures optional behavior on a Source.
+type Option func(*Source)
+
+// WithStampSessionID overrides whether consumers bound to the source may stamp
+// a request-id session onto dispatched requests that carry no client session
+// id. When omitted, vLLM sources default to true and SGLang sources default to
+// false.
+func WithStampSessionID(enabled bool) Option {
+	return func(s *Source) {
+		v := enabled
+		s.stampSessionID = &v
+	}
+}
+
+// sourceParams extends events.Config with kv-events-source-only parameters.
+type sourceParams struct {
+	events.Config
+	StampSessionID *bool `json:"stampSessionID,omitempty"`
 }
 
 // resyncState tracks the consumers of one endpoint that dropped their state
@@ -99,16 +132,20 @@ var (
 )
 
 func Factory(name string, parameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
-	cfg := events.DefaultConfig()
+	params := sourceParams{Config: *events.DefaultConfig()}
 	if parameters != nil {
-		if err := parameters.Decode(cfg); err != nil {
+		if err := parameters.Decode(&params); err != nil {
 			return nil, fmt.Errorf("parse %s config: %w", PluginType, err)
 		}
 	}
-	return New(handle.Context(), name, cfg)
+	var opts []Option
+	if params.StampSessionID != nil {
+		opts = append(opts, WithStampSessionID(*params.StampSessionID))
+	}
+	return New(handle.Context(), name, &params.Config, opts...)
 }
 
-func New(ctx context.Context, name string, cfg *events.Config) (*Source, error) {
+func New(ctx context.Context, name string, cfg *events.Config, opts ...Option) (*Source, error) {
 	if cfg == nil || !cfg.DiscoverPods || cfg.PodDiscoveryConfig == nil || cfg.ZMQEndpoint != "" {
 		return nil, errors.New("kv-events-source requires per-endpoint pod discovery without a global zmqEndpoint")
 	}
@@ -130,6 +167,11 @@ func New(ctx context.Context, name string, cfg *events.Config) (*Source, error) 
 		return nil, err
 	}
 	s := &Source{typedName: plugin.TypedName{Type: PluginType, Name: name}, ctx: ctx, config: cfg, selector: selector}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	s.pool, err = events.NewConsumerPool(cfg, adapter, s)
 	if err != nil {
 		return nil, err
@@ -145,6 +187,27 @@ func New(ctx context.Context, name string, cfg *events.Config) (*Source, error) 
 }
 
 func (s *Source) TypedName() plugin.TypedName { return s.typedName }
+
+// EngineType returns the engine type the source decodes events for, defaulting
+// an empty configured value to vLLM to match New.
+func (s *Source) EngineType() string {
+	if s.config == nil || s.config.EngineType == "" {
+		return events.EngineTypeVLLM
+	}
+	return s.config.EngineType
+}
+
+// StampSessionID reports whether consumers may stamp a request-id session onto
+// dispatched requests that carry no client session id. When unset, vLLM
+// defaults to true (X-Session-ID header) and SGLang defaults to false (top-level
+// body session_id, which opens a radix-native session under
+// --enable-session-radix-cache).
+func (s *Source) StampSessionID() bool {
+	if s.stampSessionID != nil {
+		return *s.stampSessionID
+	}
+	return s.EngineType() != events.EngineTypeSGLang
+}
 
 // RegisterDependencies subscribes the source to endpoint lifecycle events.
 func (s *Source) RegisterDependencies(r fwkdl.Registrar) error {
@@ -228,9 +291,57 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	if meta.Address == "" {
 		return nil
 	}
+	if meta.ZMQPort == 0 && s.config.PodDiscoveryConfig.GrpcBasePort > 0 {
+		ReconcileSubscriberGRPC(s.ctx, s.subscribers, meta, s.config)
+		return nil
+	}
 	zmqEndpoint, snapshot := SubscriberEndpoints(meta, s.config.PodDiscoveryConfig)
 	return s.subscribers.EnsureSubscriber(s.ctx, key, PodIdentifier(meta),
 		zmqEndpoint, snapshot, s.config.TopicFilter, true)
+}
+
+// ReconcileSubscriberGRPC resolves the publisher rank without blocking Extract.
+func ReconcileSubscriberGRPC(
+	ctx context.Context, sm SubscriberLookup,
+	meta *fwkdl.EndpointMetadata, cfg *events.Config,
+) {
+	key := meta.ID.String()
+	lookupCtx := sm.StartLookup(ctx, key)
+	meta = meta.Clone()
+
+	go func() {
+		const maxRankRetryDelay = 30 * time.Second
+		delay := time.Second
+		logger := log.FromContext(ctx)
+		pd := cfg.PodDiscoveryConfig
+		rank, publishes, err := retrievePublisherRank(lookupCtx, meta, pd.GrpcBasePort)
+		for err != nil {
+			if lookupCtx.Err() != nil {
+				return
+			}
+			if errors.Is(err, errMissingDPRank) {
+				logger.Error(err, "Stopping KV-events rank lookup", "endpoint", key)
+				return
+			}
+			logger.Error(err, "GetServerInfo failed, retrying", "endpoint", key, "retryIn", delay)
+
+			select {
+			case <-lookupCtx.Done():
+				return
+			case <-time.After(delay):
+				rank, publishes, err = retrievePublisherRank(lookupCtx, meta, pd.GrpcBasePort)
+				delay = min(2*delay, maxRankRetryDelay)
+			}
+		}
+
+		sourceID := PodIdentifier(meta)
+		meta.RankIndex = int(rank)
+		endpoint, snapshot := SubscriberEndpoints(meta, pd)
+		if err := sm.FinishLookup(ctx, lookupCtx, key, sourceID,
+			endpoint, snapshot, cfg.TopicFilter, publishes); err != nil {
+			logger.Error(err, "Failed to ensure KV-events subscriber", "endpoint", key)
+		}
+	}()
 }
 
 // PodIdentifier returns the per-endpoint KV-block index key for pod-discovery

@@ -65,11 +65,11 @@ func fastDeploymentOverrides() testutils.DeploymentOverrides {
 }
 
 // stopPortForward stops the port-forward process and waits for it to exit, so
-// the next group on this process can rebind the same host port: a bind that
-// fails surfaces only as a waitForCoordinatorReady timeout. It sends SIGKILL if
-// SIGTERM does not stop the process within portForwardExitTimeout. It returns an
-// error if the process is still running after SIGKILL, and does not assert, so
-// the caller can finish its teardown before it fails.
+// the next port-forward on this process can rebind the same host port: a bind
+// that fails surfaces only as a waitForCoordinatorReady timeout. It sends
+// SIGKILL if SIGTERM does not stop the process within portForwardExitTimeout.
+// It returns an error if the process is still running after SIGKILL, and does
+// not assert, so the caller can finish its teardown before it fails.
 func stopPortForward(session *gexec.Session) error {
 	session.Terminate()
 	select {
@@ -88,13 +88,20 @@ func stopPortForward(session *gexec.Session) error {
 }
 
 // createEnvoy applies the active topology's Envoy routing ConfigMap plus the
-// shared Envoy Deployment and Service in nsName, or the agentgateway manifest
-// when E2E_GATEWAY=agentgateway. It appends created ids to objects without
-// waiting for Deployment readiness; callers wait via podsInDeploymentsReady.
+// shared Envoy Deployment and Service in nsName, the agentgateway manifest
+// when E2E_GATEWAY=agentgateway, or the router Service when E2E_GATEWAY=router.
+// It appends created ids to objects without waiting for Deployment readiness;
+// callers wait via podsInDeploymentsReady.
 func createEnvoy(nsName string, objects *[]string) {
 	infraSubs := map[string]string{
 		"${NAMESPACE}":       nsName,
 		"${ENVOY_NODE_PORT}": strconv.Itoa(getGatewayNodePort()),
+	}
+	if gatewayKind == gatewayRouter {
+		ginkgo.By("Applying the router Service from " + routerManifest)
+		docs := e2eutil.FilterKinds(testutils.ReadYaml(routerManifest), "Deployment")
+		createOwned(nsName, e2eutil.SubstituteMany(docs, infraSubs), objects)
+		return
 	}
 	if gatewayKind == gatewayAgentgateway {
 		infraSubs["${EPP_NAME}"] = eppName
@@ -160,7 +167,10 @@ func testWrapper(test func()) func() {
 			createEnvoy(nsName, &envoyObjects)
 			createStableInfra(nsName, &stableInfraObjects)
 			podsInDeploymentsReady(nsName, envoyObjects)
-			portForwardSession = forwardGateway(nsName)
+			// deployPipeline forwards to the router per spec.
+			if gatewayKind != gatewayRouter {
+				portForwardSession = forwardGateway(nsName)
+			}
 		})
 
 		ginkgo.AfterEach(func() {
@@ -206,11 +216,11 @@ func testWrapper(test func()) func() {
 
 // specWorkload holds the ids of the per-spec workload (InferencePool, EPPs,
 // model servers, coordinator) in creation order. The specs create it (see
-// createTracked) and the group's AfterEach deletes it. Draining after each spec
-// keeps the next spec from adopting these objects on AlreadyExists, since it
-// repeats their names. Ginkgo hands an Ordered group to one process start to
-// finish and runs its specs one at a time, so the tracker holds one spec's
-// workload.
+// createTracked and createOwned) and the group's AfterEach deletes it. Draining
+// after each spec keeps the next spec from adopting these objects on
+// AlreadyExists, since it repeats their names. Ginkgo hands an Ordered group to
+// one process start to finish and runs its specs one at a time, so the tracker
+// holds one spec's workload.
 var specWorkload []string
 
 // deleteSpecWorkload deletes the tracked per-spec objects and clears the
@@ -266,9 +276,7 @@ func createOneEndPointPicker(nsName string, e roleEPP) []string {
 	if threeEPP {
 		docs = renameEPPConfigVolume(docs, cmName)
 	}
-	if gatewayKind == gatewayAgentgateway {
-		docs = disableEPPSecureServing(docs)
-	}
+	docs = addEPPArgs(docs)
 	return createTracked(nsName, docs, &specWorkload)
 }
 
@@ -292,16 +300,21 @@ func renameEPPConfigVolume(docs []string, cmName string) []string {
 	return out
 }
 
-// disableEPPSecureServing adds --secure-serving=false to the EPP args:
-// agentgateway speaks plaintext gRPC to the EPP. The match count is asserted
-// for the same reason as in renameEPPConfigVolume.
-func disableEPPSecureServing(docs []string) []string {
+// addEPPArgs adds --enable-endpoints-api for waitForWorkerRoles. Agentgateway
+// uses plaintext gRPC and also needs --secure-serving=false. Requiring the
+// anchor to match once prevents a manifest change from silently omitting or
+// duplicating the flags.
+func addEPPArgs(docs []string) []string {
 	const anchor = "        - --allow-experimental-plugins=true\n"
+	args := anchor + "        - --enable-endpoints-api\n"
+	if gatewayKind == gatewayAgentgateway {
+		args += "        - --secure-serving=false\n"
+	}
 	out := make([]string, len(docs))
 	matches := 0
 	for i, d := range docs {
 		matches += strings.Count(d, anchor)
-		out[i] = strings.ReplaceAll(d, anchor, anchor+"        - --secure-serving=false\n")
+		out[i] = strings.ReplaceAll(d, anchor, args)
 	}
 	gomega.Expect(matches).To(gomega.Equal(1),
 		"expected 1 %q arg in the EPP Deployment; the shared manifest format may have changed", anchor)
@@ -356,12 +369,16 @@ func deletePoolIfExists(nsName, name string) {
 // createModelServers deploys the vLLM encode/prefill/decode workers from the
 // coordinator-epd kustomize environment with the given per-type replica counts
 // without waiting for readiness, returning the created object ids. It appends
-// the created ids to specWorkload.
-func createModelServers(nsName string, encodeReplicas, prefillReplicas, decodeReplicas int) []string {
+// the created ids to specWorkload. A non-empty decodeExtraArgs replaces the
+// decode workers' extra vLLM args.
+func createModelServers(nsName string, encodeReplicas, prefillReplicas, decodeReplicas int, decodeExtraArgs string) []string {
 	subs := allSubstitutions(nsName)
 	subs["${VLLM_REPLICA_COUNT_E}"] = strconv.Itoa(encodeReplicas)
 	subs["${VLLM_REPLICA_COUNT_P}"] = strconv.Itoa(prefillReplicas)
 	subs["${VLLM_REPLICA_COUNT_D}"] = strconv.Itoa(decodeReplicas)
+	if decodeExtraArgs != "" {
+		subs["${VLLM_EXTRA_ARGS_D}"] = decodeExtraArgs
+	}
 
 	docs := e2eutil.RunKustomize(epdPoolsKustomizeDir)
 	docs = e2eutil.SubstituteMany(docs, subs)
@@ -401,6 +418,32 @@ func createCoordinator(nsName, config string) []string {
 	return createTracked(nsName, docs, &specWorkload)
 }
 
+// createRouter builds the router-config ConfigMap from the given coordinator
+// config (see routerConfigFor) and routerEPPConfig, and deploys the router
+// Deployment without waiting for readiness, returning the created Deployment
+// object ids. It appends the ConfigMap and Deployment ids to specWorkload.
+func createRouter(nsName, coordinatorConfig string) []string {
+	routerYAML := e2eutil.SubstituteMany([]string{routerConfigFor(coordinatorConfig)}, map[string]string{
+		"${NAMESPACE}":        nsName,
+		"${RENDER_NAMESPACE}": baseNsName,
+		"${VLLM_RENDER_PORT}": vllmRenderPort,
+	})[0]
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "router-config",
+			Namespace: nsName,
+		},
+		Data: map[string]string{"router.yaml": routerYAML, "epp-config.yaml": routerEPPConfig},
+	}
+	gomega.Expect(testConfig.K8sClient.Create(testConfig.Context, cm)).To(gomega.Succeed(), "creating router ConfigMap")
+	specWorkload = append(specWorkload, "ConfigMap/router-config")
+
+	// Only the Deployment is created per spec (see createEnvoy).
+	docs := e2eutil.FilterKinds(testutils.ReadYaml(routerManifest), "Service")
+	docs = e2eutil.SubstituteMany(docs, map[string]string{"${ROUTER_IMAGE}": routerImage})
+	return createOwned(nsName, docs, &specWorkload)
+}
+
 // waitForCoordinatorReady polls /readyz through the gateway until it returns 200,
 // confirming the freshly recreated coordinator pod is reachable through the
 // gateway before the test sends its request. The gateway Service outlives the
@@ -434,10 +477,10 @@ func waitForPhaseRoutesReady() {
 // (stream failures, connect failures, healthy members). Envoy answers a failed
 // ext_proc call with an empty 500 that no EPP or access log line explains, so
 // these counters are what separate an unhealthy EPP from a failed connect or a
-// reset stream. agentgateway has no equivalent ext_proc counters, so it only
-// logs that none are available.
+// reset stream. agentgateway has no equivalent ext_proc counters and cmd/router
+// has no ext_proc hop, so for those it only logs that none are available.
 func dumpGWExtProcStats(nsName string) {
-	if gatewayKind == gatewayAgentgateway {
+	if gatewayKind != gatewayEnvoy {
 		ginkgo.GinkgoWriter.Printf("ext_proc stats are not available for %s\n", gatewayKind)
 		return
 	}
@@ -523,13 +566,100 @@ func createTracked(nsName string, docs []string, objects *[]string) []string {
 	})
 }
 
+// createOwned creates the router objects like createTracked, except that it
+// fails on AlreadyExists instead of adopting the existing object, appends an
+// object's id only after its create succeeds, and does not wait for the object
+// to be readable. Teardown then never deletes an object the suite did not
+// create.
+func createOwned(nsName string, docs []string, objects *[]string) []string {
+	objs := testutils.CreateUnstructuredObjs(testConfig, docs)
+	overrides := fastDeploymentOverrides()
+	ids := make([]string, 0, len(objs))
+	for _, obj := range objs {
+		id := obj.GetKind() + "/" + obj.GetName()
+		gomega.Expect(testutils.ApplyDeploymentOverrides(obj, overrides)).To(gomega.Succeed(),
+			"applying deployment overrides to %s", id)
+		obj.SetNamespace(nsName)
+		gomega.Expect(testConfig.K8sClient.Create(testConfig.Context, obj)).To(gomega.Succeed(), "creating %s", id)
+		*objects = append(*objects, id)
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+var _ = ginkgo.Describe("Coordinator e2e - router object ownership", func() {
+	ginkgo.It("fails on a pre-existing router object and leaves it in place", func() {
+		if gatewayKind != gatewayRouter {
+			ginkgo.Skip("router objects are created only with E2E_GATEWAY=" + gatewayRouter)
+		}
+		specWorkload = nil
+		nsName := nextGroupNamespace()
+		createdNamespace := testutils.SetupNamespace(testConfig, nsName)
+		if createdNamespace {
+			ginkgo.DeferCleanup(testutils.DeleteNamespace, testConfig, nsName)
+		}
+		existing := []client.Object{
+			&corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: gatewayRouter, Namespace: nsName},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 8081}}},
+			},
+			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: gatewayRouter, Namespace: nsName}},
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "router-config", Namespace: nsName}},
+		}
+		for _, obj := range existing {
+			gomega.Expect(testConfig.K8sClient.Create(testConfig.Context, obj)).To(gomega.Succeed())
+			if !createdNamespace {
+				uid := obj.GetUID()
+				ginkgo.DeferCleanup(func() {
+					err := testConfig.K8sClient.Delete(testConfig.Context, obj, client.Preconditions{UID: &uid})
+					gomega.Expect(client.IgnoreNotFound(err)).To(gomega.Succeed())
+				})
+			}
+		}
+
+		var gateway, stableInfra []string
+		gatewayErr := gomega.InterceptGomegaFailure(func() { createEnvoy(nsName, &gateway) })
+		infraErr := gomega.InterceptGomegaFailure(func() { createStableInfra(nsName, &stableInfra) })
+		routerErr := gomega.InterceptGomegaFailure(func() { createRouter(nsName, coordinatorConfigNIXL) })
+		// Teardown runs before the error assertions, so a create that failed for
+		// another reason leaves none of the objects created before it.
+		deleteSpecWorkload(nsName)
+		testutils.DeleteObjects(testConfig, stableInfra, nsName)
+		testutils.DeleteObjects(testConfig, gateway, nsName)
+		expectCollision := func(err error, what string) {
+			gomega.ExpectWithOffset(1, err).To(gomega.MatchError(gomega.And(
+				gomega.ContainSubstring("creating "+what), gomega.ContainSubstring("already exists"))))
+		}
+		expectCollision(gatewayErr, "Service/"+gatewayRouter)
+		expectCollision(infraErr, "ServiceAccount/"+gatewayRouter)
+		expectCollision(routerErr, "router ConfigMap")
+
+		for _, obj := range existing {
+			current := obj.DeepCopyObject().(client.Object)
+			gomega.Expect(testConfig.K8sClient.Get(testConfig.Context, client.ObjectKeyFromObject(obj), current)).To(gomega.Succeed(),
+				"teardown deleted the pre-existing %s", obj.GetName())
+			gomega.Expect(current.GetUID()).To(gomega.Equal(obj.GetUID()),
+				"teardown replaced the pre-existing %s", obj.GetName())
+		}
+	})
+})
+
 // createStableInfra creates the coordinator and EPP Services, ServiceAccounts,
 // and RoleBindings the group's specs bind to. The gateway reaches the Services
 // by DNS name (Envoy via STRICT_DNS clusters) and outlives the per-spec workload;
 // recreating a Service each spec would rotate its ClusterIP and force the gateway
 // to re-resolve, so only the Deployments behind them churn per spec. It appends
-// to objects as it goes (see createTracked).
+// to objects as it goes (see createTracked). When E2E_GATEWAY=router it creates
+// only the router's ServiceAccount and RBAC, which are the EPP's because the
+// router runs the EPP engine, and fails if one already exists (see createOwned).
 func createStableInfra(nsName string, objects *[]string) {
+	if gatewayKind == gatewayRouter {
+		subs := eppSubstitutionsFor(nsName, gatewayRouter, poolNameBase)
+		for _, manifest := range []string{eppRbacManifest, eppServiceAccountManifest} {
+			createOwned(nsName, e2eutil.SubstituteMany(testutils.ReadYaml(manifest), subs), objects)
+		}
+		return
+	}
 	docs := e2eutil.FilterKinds(coordinatorComponentDocs(), "ConfigMap", "Deployment")
 	docs = e2eutil.SubstituteMany(docs, coordinatorSubstitutions())
 	docs = e2eutil.RemoveEmptyArgs(docs)

@@ -1852,6 +1852,44 @@ func TestPluginFactory_GlobalZMQEndpointGuard(t *testing.T) {
 	require.True(t, p.kvEventsConfig.AllowUntrustedPublishers)
 }
 
+// A configured kvCacheBackendConfigs list replaces the defaults: an entry
+// without a weight scores 0 whatever default sits at the same index.
+func TestConfigParser_KVCacheBackendConfigsReplaceDefaults(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want []*kvcache.KVCacheBackendConfig
+	}{
+		{
+			name: "entry_without_weight_after_gpu",
+			raw:  `{"indexerConfig":{"kvCacheBackendConfigs":[{"name":"gpu","weight":1.0},{"name":"storage","tailOnly":true}]}}`,
+			want: []*kvcache.KVCacheBackendConfig{
+				{Name: "gpu", Weight: 1.0},
+				{Name: "storage", TailOnly: true},
+			},
+		},
+		{
+			name: "single_entry_without_weight",
+			raw:  `{"indexerConfig":{"kvCacheBackendConfigs":[{"name":"cpu_pinned"}]}}`,
+			want: []*kvcache.KVCacheBackendConfig{
+				{Name: "cpu_pinned"},
+			},
+		},
+		{
+			name: "field_absent_keeps_defaults",
+			raw:  `{"indexerConfig":{"kvBlockIndexConfig":{"enableMetrics":true}}}`,
+			want: kvcache.DefaultKVCacheBackendConfig(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ConfigParser(plugin.StrictDecoder(json.RawMessage(tt.raw)), nil)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.(PluginConfig).IndexerConfig.BackendConfigs)
+		})
+	}
+}
+
 // Key built from string literals so an upstream rename trips the test.
 func TestProduces_DeclaresPrefixCacheMatchInfo(t *testing.T) {
 	p := &Producer{
@@ -1968,11 +2006,48 @@ func TestNewAcceptsRegisteredKVEventEngineType(t *testing.T) {
 	assert.Equal(t, 1, built, "New builds the pool's adapter from the registry")
 }
 
+func TestNewWindowIndexDefaultsToPrefixIndexSize(t *testing.T) {
+	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+	t.Cleanup(cancel)
+
+	idxCfg, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	idxCfg.KVBlockIndexConfig.InMemoryConfig.Size = 1000
+	kvEventsCfg := kvevents.DefaultConfig()
+	kvEventsCfg.IndexSlidingWindowGroups = true
+
+	p, err := New(ctx, "window-index", PluginConfig{
+		IndexerConfig:  idxCfg,
+		KVEventsConfig: kvEventsCfg,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, idxCfg.KVBlockIndexConfig.InMemoryConfig, p.kvEventsConfig.WindowIndexConfig)
+}
+
 type fakeSubscriberManager struct {
 	ids               []string
 	sourceEndpoints   []string
 	endpoints         []string
 	snapshotEndpoints []string
+}
+
+func (*fakeSubscriberManager) StartLookup(ctx context.Context, _ string) context.Context {
+	return ctx
+}
+
+func (f *fakeSubscriberManager) FinishLookup(
+	ctx, lookupCtx context.Context,
+	id, source, endpoint, snapshot, topic string,
+	publishes bool,
+) error {
+	if lookupCtx.Err() != nil {
+		return nil
+	}
+	if !publishes {
+		f.RemoveSubscriber(ctx, id)
+		return nil
+	}
+	return f.EnsureSubscriber(ctx, id, source, endpoint, snapshot, topic, true)
 }
 
 func (f *fakeSubscriberManager) EnsureSubscriber(

@@ -16,6 +16,19 @@ package kvevents
 
 import (
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
+)
+
+// Engine types select the inference engine adapter that decodes a batch.
+// Config.EngineType carries one, and engineadapter registers its adapters
+// under them. The set is closed, which is what bounds the engine_type metric
+// label.
+const (
+	// EngineTypeVLLM selects the vLLM adapter, and is the default.
+	EngineTypeVLLM = "vllm"
+	// EngineTypeSGLang selects the SGLang adapter.
+	EngineTypeSGLang = "sglang"
 )
 
 // KVCacheSpecKind identifies vLLM KV cache group semantics.
@@ -75,6 +88,8 @@ type RawMessage struct {
 	SourceEndpoint string
 	// PodIdentifier is the subscriber key passed to EnsureSubscriber and CleanupSubscriber.
 	PodIdentifier string
+	// subscriberMetrics guards decode-error writes after the receiver exits.
+	subscriberMetrics *metrics.SubscriberMetrics
 	// reset clears the message's pod before later messages on the same queue.
 	reset bool
 	// retire marks a final reset: the source endpoint has no subscribers left.

@@ -50,8 +50,24 @@ const (
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: prefix-cache-scorer
   - type: lora-affinity-scorer
   - type: vllmgrpc-parser
@@ -135,7 +151,7 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 			requests: fwkepp.ReqGRPCLLM(eppharness.Logger(), "test2", "", fwkepp.GenerateGRPCMethodName),
 			pods: []eppharness.PodState{
 				eppharness.P(0, 6, 0.2, "foo", "bar"), // Winner (Lowest saturated)
-				eppharness.P(1, 0, 0.85, "foo"),
+				eppharness.P(1, 0, 1.0, "foo"),
 				eppharness.P(2, 10, 0.9, "foo"),
 			},
 			wantResponses: ExpectGRPCRouteTo("192.168.1.1:8000", "test2", fwkepp.GenerateGRPCMethodName),
@@ -184,10 +200,13 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 			},
 		},
 		{
-			name:               "no backend pods available",
-			requests:           fwkepp.ReqHeaderOnly(map[string]string{"content-type": "application/json"}),
+			name: "no backend pods available",
+			requests: fwkepp.ReqHeaderOnly(map[string]string{
+				"content-type":               "application/json",
+				reqcommon.RequestIDHeaderKey: "test-request-id",
+			}),
 			pods:               nil,
-			wantResponses:      ExpectRejectNoEndpoints(),
+			wantResponses:      ExpectRejectNoEndpoints("test-request-id"),
 			ignoreErrorMessage: true,
 		},
 
@@ -221,7 +240,7 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 				eppharness.P(0, 0, 0.2, "foo"),
 				eppharness.P(1, 0, 0.1, "foo", modelSQLLoraTarget),
 			},
-			wantResponses:      ExpectRejectNoEndpoints(),
+			wantResponses:      ExpectRejectNoEndpoints("test-request-id"),
 			ignoreErrorMessage: true,
 		},
 
@@ -238,7 +257,7 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 				}
 				gRPCPayload, _ := fwkepp.CreateGrpcPayload(resp)
 				return ReqRequestHeadersAndResponseGRPC(
-					map[string]string{":path": fwkepp.GenerateGRPCMethodName},
+					map[string]string{":path": fwkepp.GenerateGRPCMethodName, reqcommon.RequestIDHeaderKey: "test-request-id"},
 					map[string]string{"content-type": "application/grpc"},
 					gRPCPayload[:len(gRPCPayload)/2],
 					gRPCPayload[len(gRPCPayload)/2:],
@@ -254,18 +273,18 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 					},
 				}
 				gRPCPayload, _ := fwkepp.CreateGrpcPayload(resp)
-				return ExpectBufferResp(string(gRPCPayload), "application/grpc")
+				return ExpectBufferResp(string(gRPCPayload), "application/grpc", "test-request-id")
 			}(),
 		},
 		{
 			name: "response buffering: invalid gRPC",
 			requests: ReqRequestHeadersAndResponseGRPC(
-				map[string]string{":path": fwkepp.GenerateGRPCMethodName},
+				map[string]string{":path": fwkepp.GenerateGRPCMethodName, reqcommon.RequestIDHeaderKey: "test-request-id"},
 				map[string]string{"content-type": "application/grpc"},
 				[]byte("no healthy upstream"),
 			),
 			pods:          []eppharness.PodState{eppharness.P(0, 4, 0.2)},
-			wantResponses: ExpectBufferResp("no healthy upstream", "application/grpc"),
+			wantResponses: ExpectBufferResp("no healthy upstream", "application/grpc", "test-request-id"),
 		},
 		{
 			name: "response with token usage",
@@ -280,7 +299,7 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 				}
 				gRPCPayload, _ := fwkepp.CreateGrpcPayload(resp)
 				return ReqRequestHeadersAndResponseGRPC(
-					map[string]string{":path": fwkepp.GenerateGRPCMethodName},
+					map[string]string{":path": fwkepp.GenerateGRPCMethodName, reqcommon.RequestIDHeaderKey: "test-request-id"},
 					map[string]string{"content-type": "application/grpc"},
 					gRPCPayload[:len(gRPCPayload)/2],
 					gRPCPayload[len(gRPCPayload)/2:],
@@ -297,7 +316,7 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 					},
 				}
 				gRPCPayload, _ := fwkepp.CreateGrpcPayload(resp)
-				return ExpectBufferResp(string(gRPCPayload), "application/grpc")
+				return ExpectBufferResp(string(gRPCPayload), "application/grpc", "test-request-id")
 			}(),
 			// Labels are empty because we skipped the Request phase.
 			wantMetrics: map[string]string{},
@@ -386,8 +405,8 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 						RawValue: []byte("true"),
 					}},
 					&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-						Key:      "content-type",
-						RawValue: []byte("application/grpc"),
+						Key:      reqcommon.RequestIDHeaderKey,
+						RawValue: []byte("test-request-id"),
 					}},
 				)
 
@@ -437,8 +456,24 @@ const testConfigWithSGLangGRPCParser = `
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: prefix-cache-scorer
   - type: sglanggrpc-parser
   - type: passthrough-parser
@@ -569,15 +604,6 @@ func TestFullDuplexStreamed_SGLangGRPC(t *testing.T) {
 		wantResponses := fwkepp.NewRequestBufferedResponse(
 			"192.168.1.2:8000",
 			expectedForwardedPayload,
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.RequestIDHeaderKey,
-				RawValue: []byte("test-request-id"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      ":path",
-				RawValue: []byte(sglangapiv1.SglangService_Generate_FullMethodName),
-			}},
 		)
 		wantResponses = append(wantResponses,
 			fwkepp.NewResponseHeaders(
@@ -586,8 +612,8 @@ func TestFullDuplexStreamed_SGLangGRPC(t *testing.T) {
 					RawValue: []byte("true"),
 				}},
 				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-					Key:      reqcommon.HeaderContentType,
-					RawValue: []byte(grpcframe.MediaType),
+					Key:      reqcommon.RequestIDHeaderKey,
+					RawValue: []byte("test-request-id"),
 				}},
 			),
 			fwkepp.NewResponseStreamChunk(string(combinedResp[:splitIdx]), false),
@@ -639,21 +665,13 @@ func TestFullDuplexStreamed_SGLangGRPC(t *testing.T) {
 				"hi":                         "mom",
 				reqcommon.RequestIDHeaderKey: "test-request-id",
 				":path":                      sglangapiv1.SglangService_HealthCheck_FullMethodName,
+				reqcommon.HeaderContentType:  grpcframe.MediaType,
 			},
 			string(healthPayload),
 		)
 		wantResponses := fwkepp.NewRequestBufferedResponse(
 			"192.168.1.1:8000",
 			healthPayload,
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.RequestIDHeaderKey,
-				RawValue: []byte("test-request-id"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      ":path",
-				RawValue: []byte(sglangapiv1.SglangService_HealthCheck_FullMethodName),
-			}},
 		)
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
@@ -693,8 +711,24 @@ const testConfigWithVllmInferenceParser = `
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: prefix-cache-scorer
   - type: vllminference-parser
   - type: passthrough-parser
@@ -828,15 +862,6 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 		wantResponses := fwkepp.NewRequestBufferedResponse(
 			"192.168.1.2:8000",
 			wantForwarded,
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.RequestIDHeaderKey,
-				RawValue: []byte("test-request-id"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      ":path",
-				RawValue: []byte(vllmpb.Inference_GenerateStream_FullMethodName),
-			}},
 		)
 		wantResponses = append(wantResponses,
 			fwkepp.NewResponseHeaders(
@@ -845,8 +870,8 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 					RawValue: []byte("true"),
 				}},
 				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-					Key:      reqcommon.HeaderContentType,
-					RawValue: []byte(grpcframe.MediaType),
+					Key:      reqcommon.RequestIDHeaderKey,
+					RawValue: []byte("test-request-id"),
 				}},
 			),
 			fwkepp.NewResponseStreamChunk(string(combinedResp[:splitIdx]), false),
@@ -921,15 +946,6 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 		wantResponses := fwkepp.NewRequestBufferedResponse(
 			"192.168.1.2:8000",
 			wantForwarded,
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.RequestIDHeaderKey,
-				RawValue: []byte("test-request-id"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      ":path",
-				RawValue: []byte(vllmpb.Inference_Generate_FullMethodName),
-			}},
 		)
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
@@ -970,19 +986,6 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 		wantResponses := fwkepp.NewRequestBufferedResponse(
 			"192.168.1.1:8000",
 			ctrlPayload,
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.RequestIDHeaderKey,
-				RawValue: []byte("test-request-id"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      ":path",
-				RawValue: []byte(vllmpb.Control_GetModelInfo_FullMethodName),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key:      reqcommon.HeaderContentType,
-				RawValue: []byte(grpcframe.MediaType),
-			}},
 		)
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
@@ -1014,7 +1017,7 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 			},
 			string(ctrlPayload),
 		)
-		wantResponses := ExpectReject(envoyTypePb.StatusCode_Forbidden, "gRPC method is not allowed (request_id: test-request-id)")
+		wantResponses := ExpectReject(envoyTypePb.StatusCode_Forbidden, "gRPC method is not allowed", "test-request-id")
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
 		if diff := cmp.Diff(wantResponses, responses, protocmp.Transform()); diff != "" {
@@ -1124,18 +1127,6 @@ func TestFullDuplexStreamed_NativeGRPCTransferFields(t *testing.T) {
 			wantResponses := fwkepp.NewRequestBufferedResponse(
 				"192.168.1.1:8000",
 				wantFrame,
-				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-					Key:      reqcommon.RequestIDHeaderKey,
-					RawValue: []byte("test-request-id"),
-				}},
-				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-					Key:      ":path",
-					RawValue: []byte(tc.path),
-				}},
-				&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-					Key:      reqcommon.HeaderContentType,
-					RawValue: []byte(grpcframe.MediaType),
-				}},
 			)
 			responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 			require.NoError(t, err)

@@ -19,6 +19,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -91,6 +92,7 @@ func TestServerRouteDispatch(t *testing.T) {
 		served      = "served"
 		passthrough = "passthrough"
 		local       = "local"
+		denied      = "denied"
 	)
 	tests := []struct {
 		method   string
@@ -123,8 +125,8 @@ func TestServerRouteDispatch(t *testing.T) {
 		{http.MethodPost, "/vllm.Inference/GenerateStream/", served, "/vllm.Inference/GenerateStream"},
 		{http.MethodPost, "/vllm.Inference%2FGenerateStream", served, "/vllm.Inference/GenerateStream"},
 
-		{http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", passthrough, "/sglang.api.v1.SglangService/HealthCheck"},
-		{http.MethodPost, "/vllm.Control/GetServerInfo", passthrough, "/vllm.Control/GetServerInfo"},
+		{http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", denied, ""},
+		{http.MethodPost, "/vllm.Control/GetServerInfo", denied, ""},
 		{http.MethodPut, "/generate", passthrough, "/generate"},
 		{http.MethodPost, "/generate", passthrough, "/generate"},
 		{http.MethodPost, "/generate/", passthrough, "/generate/"},
@@ -158,6 +160,11 @@ func TestServerRouteDispatch(t *testing.T) {
 		{http.MethodGet, "/v1/requests/req_1", passthrough, "/v1/requests/req_1"},
 
 		{http.MethodGet, "/v1/chat/completions/", passthrough, "/v1/chat/completions/"},
+		{http.MethodGet, "//v1/models", passthrough, "/v1/models"},
+		{http.MethodGet, "/v1/./models", passthrough, "/v1/models"},
+		{http.MethodGet, "/v1/files/../models", passthrough, "/v1/models"},
+		{http.MethodGet, "/v1/files//file_1", passthrough, "/v1/files/file_1"},
+		{http.MethodGet, "/v1/mod%65ls", passthrough, "/v1/models"},
 
 		{http.MethodGet, "/healthz", local, ""},
 		{http.MethodGet, "/readyz", local, ""},
@@ -191,6 +198,10 @@ func TestServerRouteDispatch(t *testing.T) {
 			case passthrough:
 				if upstreamPath != tt.wantPath || pipelinePath != "" {
 					t.Fatalf("gateway path %q, pipeline path %q; want gateway path %q only", upstreamPath, pipelinePath, tt.wantPath)
+				}
+			case denied:
+				if rec.Code != http.StatusForbidden || pipelinePath != "" || upstreamPath != "" {
+					t.Fatalf("got %d, pipeline path %q, gateway path %q; want 403 with neither reached", rec.Code, pipelinePath, upstreamPath)
 				}
 			case local:
 				if rec.Code != http.StatusOK || pipelinePath != "" || upstreamPath != "" {
@@ -514,5 +525,249 @@ func TestServerDrain_HTTP2InformationalResponse(t *testing.T) {
 				t.Fatalf("informational response = %d with Connection %q, want %d without Connection", gotStatus, gotConnection, tt.status)
 			}
 		})
+	}
+}
+
+// With no steps, the inference paths reach the passthrough after path
+// cleaning.
+func TestServerNoStepsPassesInferenceThrough(t *testing.T) {
+	tests := []struct {
+		name     string
+		method   string
+		path     string
+		wantPath string
+	}{
+		{"chat_completions", http.MethodPost, "/v1/chat/completions", "/v1/chat/completions"},
+		{"completions", http.MethodPost, "/v1/completions", "/v1/completions"},
+		{"responses", http.MethodPost, "/v1/responses", "/v1/responses"},
+		{"messages", http.MethodPost, "/v1/messages", "/v1/messages"},
+		{"vllm_generate", http.MethodPost, "/inference/v1/generate", "/inference/v1/generate"},
+		{"trailing_slash_kept", http.MethodPost, "/v1/chat/completions/", "/v1/chat/completions/"},
+		{"repeated_slash_merged", http.MethodPost, "//v1/chat/completions", "/v1/chat/completions"},
+		{"models", http.MethodGet, "/v1/models", "/v1/models"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+			srv, err := New(config.ServerConfig{}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			rec := doPassthrough(t, srv, httptest.NewRequest(tt.method, tt.path, strings.NewReader(`{"model":"m"}`)))
+
+			if _, got, _, _, _ := cap.get(); rec.Code != http.StatusOK || got != tt.wantPath {
+				t.Fatalf("got %d, gateway path %q; want 200 and gateway path %q", rec.Code, got, tt.wantPath)
+			}
+		})
+	}
+}
+
+// With no steps, a gRPC inference method is not served locally: the
+// passthrough forwards it when server.grpc_allowed_methods lists it and denies
+// it otherwise.
+func TestServerNoStepsPassesGRPCInferenceThrough(t *testing.T) {
+	methods := make([]string, 0, len(grpcRoutes))
+	for _, gr := range grpcRoutes {
+		methods = append(methods, gr.path)
+	}
+	tests := []struct {
+		name    string
+		allowed []string
+	}{
+		{name: "listed_methods_forwarded", allowed: methods},
+		{name: "unlisted_methods_denied"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, receivedPath := newH2CPathRecorder(t)
+			srv, err := New(config.ServerConfig{GRPCAllowedMethods: tt.allowed}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			for _, method := range methods {
+				req := httptest.NewRequest(http.MethodPost, method, strings.NewReader("\x00\x00\x00\x00\x00"))
+				req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				rec := doPassthrough(t, srv, req)
+
+				wantPath, wantStatus := method, ""
+				if tt.allowed == nil {
+					wantPath, wantStatus = "", "7"
+				}
+				if got := receivedPath(); got != wantPath || rec.Header().Get(grpcframe.HeaderStatus) != wantStatus {
+					t.Fatalf("%s: gateway path %q, grpc-status %q; want %q, %q", method, got, rec.Header().Get(grpcframe.HeaderStatus), wantPath, wantStatus)
+				}
+			}
+		})
+	}
+}
+
+// With no steps, the probes stay local.
+func TestServerNoStepsServesProbesLocally(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{name: "healthz", path: pathHealthz},
+		{name: "readyz", path: pathReadyz},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+			srv, err := New(config.ServerConfig{}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, tt.path, nil))
+			if _, got, _, _, _ := cap.get(); rec.Code != http.StatusOK || got != "" {
+				t.Fatalf("got %d, gateway path %q; want 200 served locally", rec.Code, got)
+			}
+		})
+	}
+}
+
+func TestServerReadinessChecks(t *testing.T) {
+	errNotReady := errors.New("engine not ready")
+	tests := []struct {
+		name     string
+		checks   []func() error
+		draining bool
+		want     int
+		wantBody string
+	}{
+		{name: "no_checks", want: http.StatusOK, wantBody: "ok"},
+		{name: "nil_check_ignored", checks: []func() error{nil}, want: http.StatusOK, wantBody: "ok"},
+		{name: "passing_check", checks: []func() error{func() error { return nil }}, want: http.StatusOK, wantBody: "ok"},
+		{name: "failing_check", checks: []func() error{func() error { return errNotReady }}, want: http.StatusServiceUnavailable, wantBody: "not ready"},
+		{name: "second_check_fails", checks: []func() error{func() error { return nil }, func() error { return errNotReady }}, want: http.StatusServiceUnavailable, wantBody: "not ready"},
+		{name: "drain_checked_first", checks: []func() error{func() error { return errNotReady }}, draining: true, want: http.StatusServiceUnavailable, wantBody: "draining"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts []Option
+			for _, check := range tt.checks {
+				opts = append(opts, WithReadinessCheck(check))
+			}
+			srv, err := New(config.ServerConfig{}, pipeline.New(nil), gateway.NewWithTransport(nil, stubGatewayURL), opts...)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if tt.draining {
+				srv.StartDrain()
+			}
+			rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, pathReadyz, nil))
+			if rec.Code != tt.want || rec.Body.String() != tt.wantBody {
+				t.Fatalf("/readyz = %d %q, want %d %q", rec.Code, rec.Body.String(), tt.want, tt.wantBody)
+			}
+		})
+	}
+}
+
+func TestServerRejectsLoopbackWithGRPCWorkers(t *testing.T) {
+	cfg := config.ServerConfig{Loopback: config.FrontendLoopbackConfig{
+		Engine:       config.LoopbackEngineSGLang,
+		FrontendAddr: "127.0.0.1:30000",
+		CallbackAddr: "127.0.0.1:8081",
+	}}
+	_, err := New(cfg, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL), WithWorkerProtocol(config.WorkerProtocolGRPC))
+	if err == nil || !strings.Contains(err.Error(), "SGLang loopback requires pipeline.worker_protocol") {
+		t.Fatalf("New with Loopback and gRPC workers returned %v", err)
+	}
+}
+
+func TestServerLoopbackDispatch(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		path     string
+		body     string
+		forwards bool
+	}{
+		{"chat", reqcommon.PathChatCompletions, `{"prompt_token_ids":[1]}`, true},
+		{"text_completions", reqcommon.PathCompletions, `{"prompt":"hello"}`, true},
+		{"chat_text", reqcommon.PathChatCompletions, `{"messages":[{"role":"user","content":"hello"}]}`, true},
+		{"chat_image", reqcommon.PathChatCompletions, `{"messages":[{"role":"user","content":[{"image_url":"https://example.org/i"}]}]}`, false},
+		{"batched_text_completions", reqcommon.PathCompletions, `{"prompt":["hello","world"]}`, true},
+		{"missing_completions_prompt", reqcommon.PathCompletions, `{}`, true},
+		{"messages", reqcommon.PathMessages, `{"messages":[]}`, true},
+		{"responses", reqcommon.PathResponses, `{"input":"hello"}`, true},
+		{"token_completions", reqcommon.PathCompletions, `{"prompt":[1]}`, false},
+		{"sglang_generate", reqcommon.PathSGLangGenerate, `{"input_ids":[1]}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, capture := newCapturingUpstream(t, http.StatusCreated, "from sidecar")
+			var directPath string
+			step := stubStep{name: "record", fn: func(_ context.Context, req *pipeline.RequestContext) error {
+				directPath = req.OriginalPath
+				return nil
+			}}
+			cfg := config.ServerConfig{
+				Loopback: config.FrontendLoopbackConfig{
+					Engine:       config.LoopbackEngineSGLang,
+					FrontendAddr: upstream.Listener.Addr().String(),
+					CallbackAddr: "127.0.0.1:8081",
+				},
+			}
+			srv, err := New(cfg, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, tt.path+"?test=1", strings.NewReader(tt.body))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "invalid request ID")
+			req.Header.Set(reqcommon.EPPProfileHeaderKey, "client-profile")
+			req.Header.Set("Connection", "X-Test")
+			req.Header.Set("X-Test", "client-hop")
+			rec := httptest.NewRecorder()
+			srv.httpServer.Handler.ServeHTTP(rec, req)
+			method, path, query, headers, body := capture.get()
+
+			if !tt.forwards {
+				if method != "" || directPath != tt.path {
+					t.Fatalf("sidecar method = %q, direct path = %q, want direct dispatch to %q", method, directPath, tt.path)
+				}
+				return
+			}
+			if directPath != "" || rec.Code != http.StatusCreated || rec.Body.String() != "from sidecar" {
+				t.Fatalf("direct path = %q, response = %d %q", directPath, rec.Code, rec.Body.String())
+			}
+			if method != http.MethodPost || path != tt.path || query != "test=1" {
+				t.Errorf("sidecar request = %s %s?%s", method, path, query)
+			}
+			if !reqcommon.ValidRequestID(headers.Get(reqcommon.RequestIDHeaderKey)) {
+				t.Error("sidecar did not receive a valid request ID")
+			}
+			for _, key := range []string{reqcommon.EPPProfileHeaderKey, "X-Test"} {
+				if headers.Get(key) != "" {
+					t.Errorf("sidecar received %s", key)
+				}
+			}
+			wantBody := tt.body
+			if tt.name == "chat" {
+				wantBody = "{}"
+			}
+			if string(body) != wantBody {
+				t.Errorf("sidecar body = %s, want %s", body, wantBody)
+			}
+		})
+	}
+}
+
+func TestServerLoopbackRejectsStatefulResponses(t *testing.T) {
+	upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+	cfg := config.ServerConfig{
+		Loopback: config.FrontendLoopbackConfig{
+			Engine:       config.LoopbackEngineSGLang,
+			FrontendAddr: upstream.Listener.Addr().String(),
+			CallbackAddr: "127.0.0.1:8081",
+		},
+	}
+	srv, err := New(cfg, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gateway.NewWithTransport(nil, stubGatewayURL))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathResponses, strings.NewReader(`{"previous_response_id":"resp_1"}`))
+	srv.httpServer.Handler.ServeHTTP(rec, req)
+	method, _, _, _, _ := capture.get()
+	if rec.Code != http.StatusBadRequest || method != "" {
+		t.Fatalf("status = %d, sidecar method = %q, want local 400", rec.Code, method)
 	}
 }

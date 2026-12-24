@@ -20,9 +20,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -88,4 +91,53 @@ func TestSinglePriorityProducerAcceptedAtStartup(t *testing.T) {
 	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
 	_, err = r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	require.NoError(t, err)
+}
+
+// TestQoSContractClassPrioritiesProvisionedAsBands covers a flow-control setup that relies on the
+// default band templates: no priorityBands entry and no InferenceObjective at the qos-contract class
+// priorities. Each class priority must have a band built from the matching template, and the band
+// must survive a control-plane update that does not list it, as the InferenceObjective reconciler
+// sends when no objective uses that priority.
+func TestQoSContractClassPrioritiesProvisionedAsBands(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	opts := runserver.NewOptions()
+	opts.ConfigText = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- name: qos
+  type: qos-contract
+  parameters:
+    mode: enforce-limits
+    classes:
+    - {name: critical, priority: 100}
+    - {name: standard, priority: 10}
+    - {name: batch, priority: -10}
+    defaultTeam:
+      class: standard
+flowControl:
+  defaultNegativePriorityBand:
+    maxRequests: 7
+`
+	opts.PoolName = "qos-test-pool"
+	opts.AllowExperimentalPlugins = true
+
+	r := NewRunner()
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
+	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
+	require.NoError(t, err)
+
+	require.NotNil(t, eppConfig.FlowControlConfig, "flow control should be enabled")
+	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, logr.Discard())
+	registry.ApplyDesiredPriorities(map[int]struct{}{})
+
+	assert.ElementsMatch(t, []int{100, 10, 0, -10}, registry.AllOrderedPriorityLevels())
+	batch, err := registry.CapacitySnapshot(-10)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(7), batch.Band.CapacityRequests, "batch band should use defaultNegativePriorityBand")
 }

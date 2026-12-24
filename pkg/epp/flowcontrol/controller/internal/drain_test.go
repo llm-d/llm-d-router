@@ -506,3 +506,72 @@ func TestDrainEstimator_PrunesRemovedBands(t *testing.T) {
 	est.syncBusy([]int{0}, reg, false, t1.Add(time.Second))
 	assert.Zero(t, est.retryAfterHint(band10, 10, 100, t1.Add(time.Second)))
 }
+
+// TestDrainEstimator_SyncBusyReportsQueued pins the boolean syncBusy returns, which the Run loop
+// reads to pick the dispatch cadence. A regression on poolEmpty, anyError, or globalLen would
+// silently drop queued scaled-to-zero pools or snapshot errors to the slow idle interval.
+func TestDrainEstimator_SyncBusyReportsQueued(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1000, 0)
+	cases := []struct {
+		name       string
+		priorities []int
+		snapshots  map[int]contracts.CapacitySnapshot
+		poolEmpty  bool
+		want       bool
+	}{
+		{
+			name:       "empty_queues_report_idle",
+			priorities: []int{0},
+			snapshots:  map[int]contracts.CapacitySnapshot{0: reqSnap(0, 10, 0, 10)},
+			poolEmpty:  false,
+			want:       false,
+		},
+		{
+			name:       "band_occupancy_reports_queued",
+			priorities: []int{0},
+			snapshots:  map[int]contracts.CapacitySnapshot{0: reqSnap(2, 10, 2, 10)},
+			poolEmpty:  false,
+			want:       true,
+		},
+		{
+			name:       "empty_pool_with_queued_work_reports_queued",
+			priorities: []int{0},
+			snapshots:  map[int]contracts.CapacitySnapshot{0: reqSnap(2, 10, 2, 10)},
+			poolEmpty:  true,
+			want:       true,
+		},
+		{
+			name:       "global_only_occupancy_reports_queued",
+			priorities: []int{0},
+			snapshots:  map[int]contracts.CapacitySnapshot{0: reqSnap(0, 10, 3, 10)},
+			poolEmpty:  false,
+			want:       true,
+		},
+		{
+			name:       "snapshot_error_reports_queued",
+			priorities: []int{0, 1},
+			snapshots:  map[int]contracts.CapacitySnapshot{0: reqSnap(0, 10, 0, 10)}, // band 1 missing -> error
+			poolEmpty:  false,
+			want:       true,
+		},
+		{
+			name:       "empty_pool_and_empty_queues_report_idle",
+			priorities: []int{0},
+			snapshots:  map[int]contracts.CapacitySnapshot{0: reqSnap(0, 10, 0, 10)},
+			poolEmpty:  true,
+			want:       false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			est := newDrainEstimator()
+			reg := newFakeDrainRegistry(tc.snapshots)
+			got := est.syncBusy(tc.priorities, reg, tc.poolEmpty, now)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

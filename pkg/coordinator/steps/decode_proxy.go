@@ -39,7 +39,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// errCacheMiss signals that the conditional-decode cache probe returned 412.
+// errCacheMiss signals that the conditional-decode cache probe was a miss.
 // It flows from the proxy's ModifyResponse to its ErrorHandler, which swallows
 // it so the miss can fall through to the rest of the pipeline.
 var errCacheMiss = errors.New("cache miss")
@@ -97,7 +97,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	}
 	bodyLen := reqcommon.SetSegmentedBody(proxyReq, bodySegments)
 	proxyReq.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
-	for k, v := range reqCtx.ForwardedHeaders() {
+	for k, v := range reqCtx.PhaseRequestHeaders() {
 		proxyReq.Header.Set(k, v)
 	}
 	proxyReq.Header.Set(reqcommon.RequestIDHeaderKey, reqCtx.RequestID)
@@ -142,7 +142,7 @@ type decodeOutcome struct {
 // newDecodeProxy builds the streaming reverse proxy for a decode-phase request
 // and a decodeOutcome the caller reads after ServeHTTP returns. modifyResponse,
 // when non-nil, inspects each upstream response (the conditional cache probe
-// uses it to detect a 412) and runs after the outcome captures the status.
+// uses it to detect a miss) and runs after the outcome captures the status.
 // Transport errors are logged and answered 502, except errCacheMiss, which is
 // swallowed so the miss falls through. An upstream 5xx with no body is also
 // answered 502, but is not logged or recorded as a transport error (see
@@ -227,15 +227,13 @@ func serveDecode(logger logr.Logger, transport http.RoundTripper, w http.Respons
 		if r == nil {
 			return
 		}
-		// The proxy aborts with http.ErrAbortHandler when the body copy fails.
-		// After the client's request context ended that is the client departing:
-		// out already holds the worker's answer, so return it instead of
-		// propagating the abort. With the client present the abort propagates and
-		// the connection closes on the truncated body.
-		if r != http.ErrAbortHandler || proxyReq.Context().Err() == nil {
+		// Internal prefill cancellation must abort a response that already started.
+		var upstreamErr *pipeline.UpstreamError
+		ctx := proxyReq.Context()
+		if r != http.ErrAbortHandler || ctx.Err() == nil || errors.As(context.Cause(ctx), &upstreamErr) {
 			panic(r)
 		}
-		logger.V(logutil.VERBOSE).Info("decode proxy: client left mid-stream", "status", out.Status)
+		logger.V(logutil.VERBOSE).Info("decode proxy: request cancelled mid-stream", "status", out.Status)
 	}()
 	proxy.ServeHTTP(w, proxyReq)
 	return out

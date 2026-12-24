@@ -7,7 +7,8 @@
 `InferenceRequestBody.TokenizedRequest` for downstream consumers (scorers,
 filters, other data producers).
 
-Implements `requesthandling.DataProducer`. By default it runs after screeners,
+Implements `requesthandling.DataProducer` (and `requesthandling.ResponseBodyProcessor`
+with `ResponseBodyEndOfStreamOnly` only when `estimate.calibratePromptTokens` is `true`). By default it runs after screeners,
 before admission, filters, and scorers. It runs during request handling,
 before screeners, when listed under `requestHandler.dataProducers` or when a
 screener or another request handling producer consumes `TokenizedPrompt`, for
@@ -44,6 +45,9 @@ Backend selection:
 - **`estimate`** (default): tokenizer-free byte-packing, with no model and no service.
   EPP selects `estimate` when no backend is set, and creates it automatically when
   plugins consume `TokenizedPrompt` without declaring a `token-producer`.
+  A request whose parser reports `truncate_prompt_tokens` (including a Responses
+  `truncation` other than `"disabled"`) gets no estimated token IDs, since only
+  a render yields the tokens vLLM keeps; its multimodal features are kept.
 - **`passthrough`**: passes through exact token IDs already carried by the request
   (pre-tokenized Generate, Embeddings, token-array Completions, and
   `kv_transfer_params.prompt_token_ids`). It requires no model name and no render
@@ -198,8 +202,8 @@ EPP contract does not establish parity for them.
 | `vllm.endpointDiscovery.contextLimitLabel` | unset | Label supplying a positive context capacity, optionally bounded by probes. |
 | `vllm.prefillOnly` | `false` | Use a one-token output budget only for rendering; see [Render-only output budget](#render-only-output-budget). |
 | `vllm.omitMMKwargs` | `false` | Ask vLLM to leave processed multimodal tensors out of render responses; see [Render responses without multimodal tensors](#render-responses-without-multimodal-tensors). |
-| `vllm.timeout`             | `5s`                    | Completions timeout and minimum Chat/Messages/Responses timeout.            |
-| `vllm.mmTimeout`           | `30s`                   | Chat/Messages/Responses timeout budget, including multimodal processing.     |
+| `vllm.timeout`             | `5s`                    | Completions timeout and minimum Chat/Messages/Responses timeout. Must be a positive duration. |
+| `vllm.mmTimeout`           | `30s`                   | Chat/Messages/Responses timeout budget, including multimodal processing. Must be a positive duration. |
 | `vllm.caCertPath`          | system CA pool          | PEM CA bundle for verifying the render endpoint when using `https://`.       |
 | `vllm.clientCertPath`      | –                       | Client certificate for mTLS with the render endpoint; requires `clientKeyPath`. |
 | `vllm.clientKeyPath`       | –                       | Client private key for mTLS; requires `clientCertPath`.                      |
@@ -209,11 +213,13 @@ EPP contract does not establish parity for them.
 | `vllm.circuitBreaker.openDuration` | `10s`           | Open duration each time the circuit opens from closed.                       |
 | `vllm.circuitBreaker.maxOpenDuration` | `2m`         | Cap on the open duration, which doubles on each failed probe.                |
 
-The `estimate` backend tunes multimodal image placeholder estimation (empty uses
-the defaults below):
+The `estimate` backend tunes multimodal placeholder estimation and optional
+online prompt-token calibration (empty uses the defaults below):
 
 | Parameter                          | Default   | Description                                                                |
 | ---------------------------------- | --------- | -------------------------------------------------------------------------- |
+| `estimate.calibratePromptTokens`   | `false`   | Enable online prompt token-count calibration from completed response usage; see below. |
+| `estimate.maxMultimodalTokens`     | `32768`   | Placeholder budget for all multimodal assets in one request (0 = default, negative rejected at startup, hard ceiling `1048576`). |
 | `estimate.image.mode`              | `dynamic` | `dynamic` (width×height/factor) or `static` (a constant per-image count).  |
 | `estimate.image.defaultResolution` | 640×360   | Dynamic-mode fallback when an image's dimensions can't be decoded.         |
 | `estimate.image.dynamic.factor`    | `1024`    | Dynamic-mode pixels-per-placeholder-token divisor.                         |
@@ -242,13 +248,13 @@ apply to every video in the request.
 | `estimate.video.frames.mode`          | `sampled` | `sampled` (clamp(duration×sampleFPS, minFrames, maxFrames) / temporalPatchSize) or `strided` (clamp(duration×sourceFPS/frameStride, minFrames, maxFrames)). |
 | `estimate.video.frames.minFrames`     | –         | Sampled/strided frame floor (0 = none). Models a processor's minimum frames.                                                                                |
 | `estimate.video.frames.maxFrames`     | –         | Sampled/strided frame cap (0 = uncapped).                                                                                                                   |
-| `estimate.video.frames.sampled.sampleFPS`     | `1`       | Sampled-mode sampling rate.                                                                                                                                 |
+| `estimate.video.frames.sampled.sampleFPS`     | `2`       | Sampled-mode sampling rate.                                                                                                                                 |
 | `estimate.video.frames.sampled.temporalPatchSize` | –     | Sampled-mode: merge every N sampled frames into one token group (qwen3-vl = 2; <2 = no merge).                                                              |
 | `estimate.video.frames.strided.defaultSourceFPS` | `24`   | Strided-mode source frame rate; fallback for the `x-llm-d-video-fps` header.                                                                                |
 | `estimate.video.frames.strided.frameStride`   | `1`       | Strided-mode divisor: keep every Nth source frame.                                                                                                          |
 | `estimate.video.defaultResolution`    | 640×360   | Per-frame resolution for dynamic tokens-per-frame; fallback for the `x-llm-d-video-resolution` header.                                                      |
 | `estimate.video.defaultDuration`      | `10`      | Video length in seconds for frame counting; fallback for the `x-llm-d-video-duration-seconds` header.                                                       |
-| `estimate.video.maxVideoTokens`       | –         | Overall placeholder cap for a video (0 = uncapped).                                                                                                         |
+| `estimate.video.maxVideoTokens`       | –         | Overall placeholder cap for a video (0 = no per-video cap; negative rejected at startup; `estimate.maxMultimodalTokens` still bounds the request).                                                                                                         |
 
 Audio estimation is `min(duration × tokensPerSecond, maxAudioTokens) +
 overheadTokens`. Audio towers turn a clip into encoder frames at a fixed rate and
@@ -273,14 +279,42 @@ per 40ms of audio (`tokensPerSecond: 25`), Qwen3-Omni's encoder 13 per 1s chunk
 | `estimate.audio.overheadTokens`                 | `14`      | Constant added to every clip, modeling the prompt template and per-clip markers. |
 | `estimate.audio.defaultBytesPerSecond`          | `16000`   | Byte rate used for a non-WAV payload when the request does not declare one (~128kbps). |
 | `estimate.audio.defaultDuration`                | `10`      | Clip length in seconds when neither the header nor a payload supplies one.    |
-| `estimate.audio.maxAudioTokens`                 | –         | Cap on the tower's tokens for a clip, before `overheadTokens`; use the model's own limit, e.g. 750 for gemma4 (0 = uncapped). |
+| `estimate.audio.maxAudioTokens`                 | –         | Cap on the tower's tokens for a clip, before `overheadTokens`; use the model's own limit, e.g. 750 for gemma4 (0 = no per-clip cap; negative rejected at startup; `estimate.maxMultimodalTokens` still bounds the request). |
 
 Image sizes and the video and audio headers are declared by the client, so the
-backend bounds what they can add: placeholders stop growing a request once its
-estimated stream reaches 1,048,576 (2^20) tokens, and any further image, video,
-or audio part keeps a single placeholder. This bound applies after the
-per-modality caps above and sits above the context window of current
-multimodal models.
+backend bounds what they can add. Placeholders stop growing a request once its
+multimodal assets reach `estimate.maxMultimodalTokens` (32768 by default), and
+any further image, video, or audio part keeps a single placeholder. This bound
+applies after the per-modality caps above. Independently, the estimated stream
+never grows past 1,048,576 (2^20) tokens, which bounds the memory the placeholder
+tokens themselves occupy.
+
+When `estimate.calibratePromptTokens` is `true`, the plugin learns a per-plugin,
+per-EPP-replica scale factor (not cross-replica synced; resets on restart, so
+cross-replica load sums may briefly mix scales across replicas while warming up
+or adapting to workload shifts) as a
+token-weighted running average (warmup 10 samples, window 100, per-sample weight
+capped at 4096 pseudo-tokens) from naturally completed, successful, single-prompt
+text-only LLM responses whose raw byte-packed prompt is at least 64 pseudo-tokens
+and whose response reports positive prompt token usage with an actual-to-estimated
+ratio in `[0.5, 4.0]` (ratios outside that range are dropped). It publishes the
+learned factor on `TokenizedRequest.PromptTokenScale` while leaving `TokenIDs`
+and prefix-hash block boundaries unchanged. `inflight-load-producer` applies the
+scale to uncached prompt tokens (including `KVGrowthTokens`, so thresholds such as
+`maxTokenConcurrency` and `queueThresholdTokens` operate in calibrated engine-token
+units); other consumers (`context-length-aware`, `disagg-profile-handler`,
+`latency-reporter`, `weighted-fair-share`, `program-aware-fairness`,
+`heavy-hitter-tracker`, `predicted-latency-producer`) keep reading unscaled
+`TokenCount()`. Pre-tokenized inputs, multimodal requests, multi-prompt completions,
+non-LLM endpoints, and requests with omitted or server-side prompt fields
+(`documents`, `prompt_embeds`, `truncate_prompt_tokens`, chat
+`reasoning`/`reasoning_content`, Responses `previous_response_id`/`conversation`/
+`truncation` other than `"disabled"`/unpacked `reasoning` content, or unknown
+block types) are excluded from both observation and scaling. Streaming pools need
+response usage enabled (for example via `requestHandler.requestStreamUsage: true`
+or the engine's forced-usage flag) for streamed requests to contribute samples;
+without usage, the scale remains `1.0`. Pools mixing models with different
+tokenizers share one scale per plugin instance.
 
 ## Failure mode
 
@@ -312,9 +346,10 @@ endpoint:
   prompt still run and take their no-token path.
 - After the open duration, one request renders with its normal budget while
   the others keep skipping. A timeout opens the circuit again with twice the
-  open duration, up to `maxOpenDuration`. Any other outcome closes it, and the
-  next trip opens it for `openDuration` again. The probe is a real request
-  because it carries the client's `Authorization` header.
+  open duration, up to `maxOpenDuration`. Caller cancellation keeps the
+  circuit half-open so the next admitted request probes. Any other outcome
+  closes it, and the next trip opens it for `openDuration` again. The probe is
+  a real request because it carries the client's `Authorization` header.
 - A render call admitted before the last state change, such as one in flight
   when the circuit opened, does not change the circuit when it completes.
 
@@ -561,7 +596,7 @@ across the eligible endpoint list.
 
 Each named token producer maintains its own endpoint set and balancing state.
 Its HTTP/1.1 transport retains up to 16 idle connections per endpoint, with no
-global idle-connection cap; idle connections expire after 90 seconds.
+global idle-connection cap; idle connections expire after 4 seconds.
 Alternative algorithms can be implemented in the tokenizer package through
 `endpointLoadBalancer` and registered in `endpointLoadBalancerFactories`.
 The picker supplies an independent snapshot without holding its endpoint lock;
@@ -633,7 +668,7 @@ client sent for either field are overridden. vLLM versions without these fields
 ignore them and return the tensors. The option is false by default and works
 with `vllm.url` and `vllm.endpointDiscovery`.
 
-A deployment-shaped config that pairs this with `precise-prefix-cache-producer` and `prefix-cache-scorer` is at [`test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml`](../../../../../../../test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml); the producer subscribes to each discovered endpoint's KV-event socket. The e2e variant at [`test/e2e/artifacts/config/sim-epp-tokenizer-vllm-http-config.yaml`](../../../../../../../test/e2e/artifacts/config/sim-epp-tokenizer-vllm-http-config.yaml) instead binds one socket the simulator publishes to (`kvEventsConfig.zmqEndpoint` with `allowUntrustedPublishers`), which is not a deployment setting.
+A deployment-shaped config that pairs this with `precise-prefix-cache-producer` and `prefix-cache-scorer` is at [`test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml`](../../../../../../../test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml); the producer subscribes to each discovered endpoint's KV-event socket.
 
 ## Live verification
 

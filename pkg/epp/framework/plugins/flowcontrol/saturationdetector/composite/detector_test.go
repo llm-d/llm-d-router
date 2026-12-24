@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -152,6 +153,11 @@ func TestFactory_Errors(t *testing.T) {
 			name:    "unsupported stage",
 			params:  `{"detectors":["a"],"stages":{"a":["encode"]}}`,
 			wantErr: `stages entry a has unsupported stage "encode"`,
+		},
+		{
+			name:    "unsupported_required_stage",
+			params:  `{"detectors":["a"],"requiredStages":["encode"]}`,
+			wantErr: `requiredStages has unsupported stage "encode"`,
 		},
 		{
 			name:    "malformed parameters",
@@ -315,4 +321,133 @@ func TestPeerDemandReachesStageScopedChildren(t *testing.T) {
 	ctx := flowcontrol.WithSaturationStage(context.Background(), "decode")
 	assert.InDelta(t, 0.5, p.(flowcontrol.SaturationDetector).Saturation(ctx, []datalayer.Endpoint{decode}), 1e-9,
 		"a peer's dispatched request counts against the child's capacity")
+}
+
+func TestReservationsBoundSaturation(t *testing.T) {
+	t.Parallel()
+
+	newConcurrency := func(t *testing.T, handle fwkplugin.Handle, name, params string) fwkplugin.Plugin {
+		t.Helper()
+		p, err := concurrency.ConcurrencyDetectorFactory(name, fwkplugin.StrictDecoder([]byte(params)), handle)
+		require.NoError(t, err)
+		return p
+	}
+	newUtilization := func(t *testing.T, handle fwkplugin.Handle, name string) fwkplugin.Plugin {
+		t.Helper()
+		p, err := utilization.UtilizationDetectorFactory(name,
+			fwkplugin.StrictDecoder([]byte(`{"queueDepthThreshold":2,"kvCacheUtilThreshold":0.8}`)), handle)
+		require.NoError(t, err)
+		return p
+	}
+
+	tests := []struct {
+		name      string
+		detectors string
+		want      bool
+	}{
+		{
+			name:      "all_requests_concurrency_children",
+			detectors: `{"detectors":["req-a","req-b"]}`,
+			want:      true,
+		},
+		{
+			name:      "stage_scoped_requests_concurrency_children",
+			detectors: `{"detectors":["req-a","req-b"],"stages":{"req-a":["prefill"],"req-b":["decode"]}}`,
+			want:      true,
+		},
+		{
+			name:      "nested_all_tracking_composite",
+			detectors: `{"detectors":["nested-all-tracking","req-b"]}`,
+			want:      true,
+		},
+		{
+			name:      "mixed_concurrency_and_utilization",
+			detectors: `{"detectors":["req-a","util"]}`,
+			want:      false,
+		},
+		{
+			name:      "mixed_stage_scoped_concurrency_and_utilization",
+			detectors: `{"detectors":["req-a","util"],"stages":{"req-a":["decode"],"util":["prefill"]}}`,
+			want:      false,
+		},
+		{
+			name:      "mixed_requests_and_tokens_concurrency",
+			detectors: `{"detectors":["req-a","tokens"]}`,
+			want:      false,
+		},
+		{
+			name:      "mixed_requests_and_hybrid_concurrency",
+			detectors: `{"detectors":["req-a","hybrid"]}`,
+			want:      false,
+		},
+		{
+			name:      "utilization_only",
+			detectors: `{"detectors":["util"]}`,
+			want:      false,
+		},
+		{
+			name:      "nested_mixed_composite",
+			detectors: `{"detectors":["nested-mixed","req-b"]}`,
+			want:      false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			handle := newHandle(t)
+			handle.AddPlugin("req-a", newConcurrency(t, handle, "req-a", `{"concurrencyMode":"requests"}`))
+			handle.AddPlugin("req-b", newConcurrency(t, handle, "req-b", `{"concurrencyMode":"requests"}`))
+			handle.AddPlugin("tokens", newConcurrency(t, handle, "tokens", `{"concurrencyMode":"tokens"}`))
+			handle.AddPlugin("hybrid", newConcurrency(t, handle, "hybrid", `{"concurrencyMode":"hybrid"}`))
+			handle.AddPlugin("util", newUtilization(t, handle, "util"))
+
+			nestedAll, err := MaxSaturationDetectorFactory("nested-all-tracking",
+				fwkplugin.StrictDecoder([]byte(`{"detectors":["req-a"]}`)), handle)
+			require.NoError(t, err)
+			handle.AddPlugin("nested-all-tracking", nestedAll)
+
+			nestedMixed, err := MaxSaturationDetectorFactory("nested-mixed",
+				fwkplugin.StrictDecoder([]byte(`{"detectors":["req-a","util"]}`)), handle)
+			require.NoError(t, err)
+			handle.AddPlugin("nested-mixed", nestedMixed)
+
+			p, err := MaxSaturationDetectorFactory("combined", fwkplugin.StrictDecoder([]byte(tc.detectors)), handle)
+			require.NoError(t, err)
+
+			bounded, ok := p.(flowcontrol.ReservationBoundedDetector)
+			require.True(t, ok, "composite detector must implement ReservationBoundedDetector")
+			assert.Equal(t, tc.want, bounded.ReservationsBoundSaturation())
+		})
+	}
+}
+
+func TestReservationsBoundSaturation_EmptyComposite(t *testing.T) {
+	t.Parallel()
+
+	d := newDetector("empty", nil, nil, nil, logr.Discard())
+	assert.False(t, d.ReservationsBoundSaturation())
+}
+
+func TestFactory_RequiredStages(t *testing.T) {
+	t.Parallel()
+	h := newHandle(t)
+	h.AddPlugin("a", mockDetector("a", 0.5))
+
+	inner, err := MaxSaturationDetectorFactory("inner", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["a"],"stages":{"a":["prefill"]},"requiredStages":["decode"]}`)), h)
+	require.NoError(t, err)
+	assert.Equal(t, []string{flowcontrol.SaturationStageDecode}, inner.(flowcontrol.RequiredStagesDetector).RequiredStages(),
+		"scoping a child to a stage does not make the pool require it")
+
+	h.AddPlugin("inner", inner)
+	outer, err := MaxSaturationDetectorFactory("outer", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["a","inner"],"requiredStages":["prefill"]}`)), h)
+	require.NoError(t, err)
+	assert.Equal(t, []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode},
+		outer.(flowcontrol.RequiredStagesDetector).RequiredStages(), "a nested composite contributes its required stages")
+
+	none, err := MaxSaturationDetectorFactory("none", fwkplugin.StrictDecoder([]byte(`{"detectors":["a"]}`)), h)
+	require.NoError(t, err)
+	assert.Empty(t, none.(flowcontrol.RequiredStagesDetector).RequiredStages())
 }

@@ -789,7 +789,7 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	// alone injects (copied from the prefill response, set to select a profile,
 	// or set on the conditional-decode probe); a client-supplied value must
 	// never survive into OriginalHeaders, since a later step trusts it as
-	// coordinator-generated and EPP answers a client Prefer: if-available with 412.
+	// coordinator-generated and EPP can answer a client Prefer: if-available without forwarding it.
 	step := &capturingStep{}
 	p := pipeline.New([]pipeline.Step{step})
 	srv, err := New(config.ServerConfig{}, p, gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
@@ -945,8 +945,6 @@ func TestHandleInference_DropsClientKVTransferParams(t *testing.T) {
 }
 
 func TestRoutesRegistered(t *testing.T) {
-	// With the NotFound passthrough in place, an unregistered path no longer
-	// returns 404 — it reverse-proxies to the stub gateway and returns 502.
 	// Assert 200 to prove the path reaches its handler (stub step + handleHealth
 	// both leave the recorder at its default 200).
 	const inferenceBody = `{"model":"m","token_ids":[1,2,3]}`

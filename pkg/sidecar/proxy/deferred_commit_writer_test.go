@@ -153,4 +153,34 @@ func TestDeferredCommitWriterTrailersRelayedAcrossCommitTimings(t *testing.T) {
 		assert.Empty(t, res.Header.Get("X-Hint"))
 		assert.Equal(t, grpcframe.MediaType, res.Header.Get(reqcommon.HeaderContentType))
 	})
+
+	t.Run("commitWithFinish only runs hook of the winning commit", func(t *testing.T) {
+		dcw := newDeferredCommitWriter()
+		var firstCalled, secondCalled int
+		require.True(t, dcw.commitWithFinish(httptest.NewRecorder(), func() error {
+			firstCalled++
+			return nil
+		}))
+		require.True(t, dcw.commitWithFinish(httptest.NewRecorder(), func() error {
+			secondCalled++
+			return nil
+		}))
+
+		require.NoError(t, dcw.finishCommitted())
+		require.NoError(t, dcw.finishCommitted())
+		assert.Equal(t, 1, firstCalled)
+		assert.Equal(t, 0, secondCalled)
+	})
+
+	t.Run("commitWithFinish ignores hook after abort", func(t *testing.T) {
+		dcw := newDeferredCommitWriter()
+		require.True(t, dcw.abort())
+		called := false
+		assert.False(t, dcw.commitWithFinish(httptest.NewRecorder(), func() error {
+			called = true
+			return nil
+		}))
+		require.NoError(t, dcw.finishCommitted())
+		assert.False(t, called)
+	})
 }
