@@ -20,6 +20,7 @@ package utilization
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -30,6 +31,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -39,6 +41,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -1109,6 +1112,111 @@ func TestDetector_Filter_QueueLimitExact(t *testing.T) {
 			require.Equal(t, want, got)
 		})
 	}
+}
+
+// queueCapDetector returns a detector with a queue limit of 5 * (1 + headroom), and a function that
+// returns its warnings so far as "<endpoint> <engine queue cap> <limit>".
+func queueCapDetector(headroom float64) (*Detector, func() []string) {
+	var warnings []string
+	logger := funcr.NewJSON(func(obj string) {
+		var line struct {
+			Endpoint        string
+			EngineQueueCap  *int64
+			QueueDepthLimit float64
+		}
+		if json.Unmarshal([]byte(obj), &line) == nil && line.EngineQueueCap != nil {
+			warnings = append(warnings, fmt.Sprintf("%s %d %v", line.Endpoint, *line.EngineQueueCap, line.QueueDepthLimit))
+		}
+	}, funcr.Options{})
+	detector := NewDetector("test-detector", Config{
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      0.8,
+		MetricsStalenessThreshold: time.Hour,
+		Headroom:                  headroom,
+	}, logger)
+	return detector, func() []string { return warnings }
+}
+
+// makeQueueCapEndpoint returns an idle endpoint whose engine caps its queue at queueCap, or has no
+// known cap when queueCap is nil.
+func makeQueueCapEndpoint(name string, queueCap *int64) fwksched.Endpoint {
+	endpoint := makeSchedulingEndpoint(name, 0, 0.1, time.Now())
+	endpoint.Put(attrenginecapacity.EngineCapacityAttributeKey,
+		&attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To[int64](1), MaxQueuedRequests: queueCap})
+	return endpoint
+}
+
+func TestDetector_Filter_WarnsOnQueueCapBelowLimit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		headroom float64
+		// caps holds the engine queue cap of each endpoint, nil when it is unknown.
+		caps []*int64
+		want []string
+	}{
+		{name: "cap_below_threshold", caps: []*int64{ptr.To[int64](4)}, want: []string{"ns1/ep-0 4 5"}},
+		{name: "cap_at_threshold", caps: []*int64{ptr.To[int64](5)}},
+		{name: "headroom_lifts_limit_above_cap", headroom: 0.2, caps: []*int64{ptr.To[int64](5)}, want: []string{"ns1/ep-0 5 6"}},
+		{name: "cap_unknown", caps: []*int64{nil}},
+		{
+			name: "logs_each_distinct_cap_once",
+			caps: []*int64{ptr.To[int64](4), ptr.To[int64](4), ptr.To[int64](0), ptr.To[int64](4), ptr.To[int64](0)},
+			want: []string{"ns1/ep-0 4 5", "ns1/ep-2 0 5"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			detector, warnings := queueCapDetector(tc.headroom)
+			endpoints := make([]fwksched.Endpoint, 0, len(tc.caps))
+			for i, queueCap := range tc.caps {
+				endpoints = append(endpoints, makeQueueCapEndpoint(fmt.Sprintf("ep-%d", i), queueCap))
+			}
+			require.Equal(t, endpoints, detector.Filter(context.Background(), nil, endpoints))
+			require.Equal(t, tc.want, warnings())
+		})
+	}
+}
+
+func TestDetector_Filter_QueueCapOfEndpointWithoutMetadata(t *testing.T) {
+	t.Parallel()
+
+	detector, warnings := queueCapDetector(0)
+	endpoint := fwksched.NewEndpoint(nil, nil, nil)
+	endpoint.Put(attrenginecapacity.EngineCapacityAttributeKey,
+		&attrenginecapacity.EngineCapacity{MaxQueuedRequests: ptr.To[int64](4)})
+	detector.Filter(context.Background(), nil, []fwksched.Endpoint{endpoint})
+	require.Equal(t, []string{"/ 4 5"}, warnings())
+}
+
+// TestDetector_Filter_QueueCapCheckInterval filters the endpoints of the decode and the prefill
+// profile in turn, as a P/D request does.
+func TestDetector_Filter_QueueCapCheckInterval(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		detector, warnings := queueCapDetector(0)
+		filterRequest := func(decodeCap, prefillCap int64) {
+			detector.Filter(t.Context(), nil, []fwksched.Endpoint{makeQueueCapEndpoint("decode", &decodeCap)})
+			time.Sleep(time.Millisecond)
+			detector.Filter(t.Context(), nil, []fwksched.Endpoint{makeQueueCapEndpoint("prefill", &prefillCap)})
+		}
+
+		filterRequest(5, 4)
+		require.Equal(t, []string{"ns1/prefill 4 5"}, warnings(), "the first check covers both profiles")
+
+		time.Sleep(staleWarnInterval - 10*time.Millisecond)
+		filterRequest(3, 3)
+		require.Len(t, warnings(), 1, "no check is due before staleWarnInterval")
+
+		time.Sleep(10 * time.Millisecond)
+		filterRequest(5, 2)
+		require.Equal(t, []string{"ns1/prefill 4 5", "ns1/prefill 2 5"}, warnings(), "the next check covers both profiles")
+	})
 }
 
 // staleGaugeValue reads the llm_d_epp_flow_control_stale_endpoints series for the given detector

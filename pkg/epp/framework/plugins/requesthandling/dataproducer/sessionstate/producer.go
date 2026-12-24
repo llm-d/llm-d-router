@@ -66,8 +66,9 @@ type Parameters struct {
 	MaxIdentityBytes int `json:"maxIdentityBytes,omitempty"`
 	// PrefixProducerName selects which prefix-cache producer's
 	// PromptBlockHashes attribute to capture in PreRequest. Empty defaults to
-	// approx-prefix-cache-producer; set it to a precise-prefix-cache-producer
-	// instance name to capture precise block hashes instead.
+	// approx-prefix-cache-producer, a name a lone precise-prefix-cache-producer
+	// can also publish under; set it to a precise-prefix-cache-producer instance
+	// name to always capture precise block hashes.
 	PrefixProducerName string `json:"prefixProducerName,omitempty"`
 	// SummaryRefreshSeconds is how often per-endpoint EndpointSessionSummary
 	// rollups are refreshed off the dispatch goroutine. Zero disables the

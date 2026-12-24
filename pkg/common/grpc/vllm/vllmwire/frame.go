@@ -26,16 +26,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 )
 
-// MediaMode selects which media bytes a leg frame carries.
-type MediaMode uint8
-
-const (
-	// MediaAll forwards every media item verbatim.
-	MediaAll MediaMode = iota
-	// MediaNone drops every media item.
-	MediaNone
-)
-
 // LegOptions configures per-stage overrides when framing a GenerateRequest.
 type LegOptions struct {
 	// RequestID replaces GenerateRequest.request_id when non-empty. vLLM's
@@ -49,12 +39,10 @@ type LegOptions struct {
 	// and response.prompt_media so an encode leg returns its prepared prompt.
 	RequestPromptTokenIDs bool
 	RequestPromptMedia    bool
-	// PreparedPrompt replaces the client prompt and media. It needs both parts
-	// with MediaAll. Its token IDs hold expanded placeholders that its media
-	// offsets index; raw media would make vLLM expand the placeholders again.
+	// PreparedPrompt replaces the client prompt and media. It needs both
+	// parts. Its token IDs hold expanded placeholders that its media offsets
+	// index; raw media would make vLLM expand the placeholders again.
 	PreparedPrompt *PreparedPrompt
-	// Media selects which media bytes the frame carries.
-	Media MediaMode
 	// KVTransferParams sets kv.kv_transfer_params when non-empty.
 	KVTransferParams map[string]any
 	// ECTransferParams sets kv.ec_transfer_params when non-empty.
@@ -117,8 +105,8 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
 	}
 
 	if pp := opts.PreparedPrompt; pp != nil {
-		if len(pp.TokenIDsPacked) == 0 || len(pp.MediaBodies) == 0 || opts.Media != MediaAll {
-			return legPlan{}, errors.New("vllmwire: prepared prompt requires token IDs, media, and MediaAll")
+		if len(pp.TokenIDsPacked) == 0 || len(pp.MediaBodies) == 0 {
+			return legPlan{}, errors.New("vllmwire: prepared prompt requires token IDs and media")
 		}
 		p.packed = pp.TokenIDsPacked
 		p.mediaBodies = pp.MediaBodies
@@ -131,16 +119,10 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
 		p.tailLen += tokenIDsFieldSize(len(p.packed)) - len(p.packed)
 	} else {
 		p.base = r.base
-	}
-
-	if opts.Media == MediaAll && len(p.mediaBodies) == 0 {
 		p.mediaBodies = r.mediaBodies
 	}
-	switch {
-	case opts.Media == MediaNone:
-	case opts.Media != MediaAll:
-		return legPlan{}, fmt.Errorf("vllmwire: unknown MediaMode %d", opts.Media)
-	case len(p.mediaBodies) > 0:
+
+	if len(p.mediaBodies) > 0 {
 		for _, body := range p.mediaBodies {
 			n := mediaFieldSize(len(body))
 			if p.mediaLen > grpcframe.MaxPayloadLen-n {
@@ -148,7 +130,7 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
 			}
 			p.mediaLen += n
 		}
-	default:
+	} else {
 		p.mediaLen = r.media.bytes
 	}
 
@@ -290,16 +272,14 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 		segs = append(segs, r.responseFields)
 	}
 
-	switch {
-	case opts.Media == MediaNone:
-	case len(p.mediaBodies) == 0:
-		for i := 0; i < r.media.count; i++ {
-			segs = append(segs, r.media.at(i))
-		}
-	default:
+	if len(p.mediaBodies) > 0 {
 		mark := len(buf)
 		buf = appendMedia(buf, p.mediaBodies)
 		segs = append(segs, buf[mark:len(buf):len(buf)])
+	} else {
+		for i := 0; i < r.media.count; i++ {
+			segs = append(segs, r.media.at(i))
+		}
 	}
 
 	mark := len(buf)
