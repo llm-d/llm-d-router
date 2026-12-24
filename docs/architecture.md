@@ -283,7 +283,7 @@ dataLayer:
     publishTimeout: 2s
 ```
 
-All other shared fields keep their names, defaults, and meaning.
+All other `v1alpha1` fields keep their names, defaults, and meaning in `v1`.
 
 ### `Plugins` Configuration
 

@@ -346,9 +346,11 @@ func TestLoadRawConfiguration(t *testing.T) {
 					},
 				},
 				FlowControl: &configapiv1.FlowControlConfig{
+					MaxRequests:                  ptr.To(resource.MustParse("100")),
 					BandSelectionPolicyPluginRef: "band-selector",
+					UsageLimitPolicyPluginRef:    "usage-limit",
 					PriorityBands: []configapiv1.PriorityBandConfig{
-						{Priority: 1, MaxBytes: ptr.To(resource.MustParse("1Ki"))},
+						{Priority: 1, MaxBytes: ptr.To(resource.MustParse("1Ki")), MaxRequests: ptr.To(resource.MustParse("10"))},
 					},
 				},
 				RequestHandler: &configapiv1.RequestHandlerConfig{

@@ -213,9 +213,11 @@ dataLayer:
     syncInterval: 500ms
     publishTimeout: 2s
 flowControl:
+  maxRequests: 100
   bandSelectionPolicyPluginRef: band-selector
+  usageLimitPolicyPluginRef: usage-limit
   priorityBands:
-  - {priority: 1, maxBytes: 1Ki}
+  - {priority: 1, maxBytes: 1Ki, maxRequests: 10}
 requestHandler:
   propagatePriority: true
 `
