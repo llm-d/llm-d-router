@@ -83,15 +83,17 @@ type PluginConfig struct {
 }
 
 var (
-	_ fwkrh.DataProducer          = &Producer{}
-	_ fwkrh.RequestAbandoned      = &Producer{}
-	_ fwkrh.ResponseBodyProcessor = &speculativeLifecycleReleaser{}
-	_ plugin.StateDumper          = &Producer{}
+	_ fwkrh.DataProducer                = &Producer{}
+	_ fwkrh.RequestAbandoned            = &Producer{}
+	_ fwkrh.ResponseBodyProcessor       = &speculativeLifecycleReleaser{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &speculativeLifecycleReleaser{}
+	_ plugin.StateDumper                = &Producer{}
 )
 
 // subscriberManager is the subset of kvevents.SubscriberManager the producer
 // relies on, narrowed so tests can substitute a fake.
 type subscriberManager interface {
+	srckvevents.SubscriberLookup
 	EnsureSubscriber(
 		ctx context.Context,
 		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
@@ -133,6 +135,7 @@ type Producer struct {
 	// Plugin-lifetime, not request-scoped: SubscriberManager binds each
 	// subscriber's goroutine to the ctx passed at registration.
 	subscriberCtx context.Context
+
 	// sharedEvents is the index consumer bound to the kv-events-source named
 	// by kvEventsSourceRef; nil when the producer subscribes on its own.
 	sharedEvents *kvevents.Pool
@@ -153,6 +156,10 @@ func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	if rawParameters == nil {
 		return parameters, nil
 	}
+	// encoding/json decodes array element i into the existing pointer at
+	// index i, so a configured list decoded over the defaults would keep the
+	// fields its entries omit from the default tier at the same position.
+	indexerConfig.BackendConfigs = nil
 
 	var raw json.RawMessage
 	if err := rawParameters.Decode(&raw); err != nil {
@@ -165,6 +172,9 @@ func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	}
 	if parameters.IndexerConfig == nil {
 		return nil, errors.New("indexerConfig is required")
+	}
+	if parameters.IndexerConfig.BackendConfigs == nil {
+		parameters.IndexerConfig.BackendConfigs = kvcache.DefaultKVCacheBackendConfig()
 	}
 	if parameters.KVEventsSourceRef != "" {
 		var fields struct {
@@ -255,7 +265,13 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	if shared {
 		sharedEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
 		indexer.SetCacheFormats(sharedEvents.CacheFormats())
+		sharedEvents.SetEventFreshness(indexer.EventFreshness())
 	} else {
+		if kc := config.KVEventsConfig; kc.IndexSlidingWindowGroups && kc.WindowIndexConfig == nil &&
+			config.IndexerConfig.KVBlockIndexConfig != nil {
+			kc.WindowIndexConfig = config.IndexerConfig.KVBlockIndexConfig.InMemoryConfig
+		}
+
 		adapter, err := engineadapter.NewAdapter(config.KVEventsConfig.EngineType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create KV-events engine adapter: %w", err)
@@ -265,6 +281,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 			return nil, fmt.Errorf("failed to create KV-events pool: %w", err)
 		}
 		indexer.SetCacheFormats(pool.CacheFormats())
+		pool.SetEventFreshness(indexer.EventFreshness())
 		pool.Start(ctx)
 
 		subscribersManager = kvevents.NewSubscriberManager(pool)
@@ -381,10 +398,12 @@ func sortedCapped(in []string, limit int) []string {
 	return out
 }
 
-// Produces declares the PrefixCacheMatchInfoDataKey published per endpoint,
-// name-bound to this producer instance.
+// Produces declares the endpoint matches and the request's prefix prediction.
 func (p *Producer) Produces() map[plugin.DataKey]any {
-	return map[plugin.DataKey]any{p.dk: attrprefix.PrefixCacheMatchInfo{}}
+	return map[plugin.DataKey]any{
+		p.dk: attrprefix.PrefixCacheMatchInfo{},
+		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
+	}
 }
 
 // Consumes declares the TokenizedRequest dependency from token-producer so

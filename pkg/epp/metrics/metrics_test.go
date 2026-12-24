@@ -1305,6 +1305,39 @@ func TestFlowControlRequestsTotalMetric(t *testing.T) {
 	require.Equal(t, float64(1), val)
 }
 
+func TestFlowControlResumedMetrics(t *testing.T) {
+	Reset()
+
+	const pool = "test-resumed-pool"
+
+	IncFlowControlResumedQueueSize("-10", pool)
+	IncFlowControlResumedQueueSize("-10", pool)
+	DecFlowControlResumedQueueSize("-10", pool)
+	gaugeVal, err := testutil.GetGaugeMetricValue(llmdFlowControlResumedQueueSize.WithLabelValues("-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), gaugeVal)
+
+	IncFlowControlResumedRequestsTotal("Dispatched", "-10", pool)
+	IncFlowControlResumedRequestsTotal("RejectedCapacity", "-10", pool)
+	counterVal, err := testutil.GetCounterMetricValue(llmdFlowControlResumedRequestsTotal.WithLabelValues("Dispatched", "-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), counterVal)
+	counterVal, err = testutil.GetCounterMetricValue(llmdFlowControlResumedRequestsTotal.WithLabelValues("RejectedCapacity", "-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), counterVal)
+
+	RecordFlowControlResumedRequestQueueDuration(t.Context(), "-10", "Dispatched", pool, 150*time.Millisecond)
+	h, err := getHistogramVecLabelValues(t, llmdFlowControlResumedRequestQueueDuration, "-10", "Dispatched", pool)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), h.GetSampleCount())
+	require.InDelta(t, 0.15, h.GetSampleSum(), 1e-6)
+
+	Reset()
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedQueueSize))
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedRequestsTotal))
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedRequestQueueDuration))
+}
+
 func TestRecordRequestTTFT(t *testing.T) {
 	Reset()
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
@@ -1722,4 +1755,31 @@ func TestFlowControlReplicasGauges(t *testing.T) {
 		require.Equal(t, 1, promtestutil.CollectAndCount(gauge), "only band 60 is left")
 		require.Equal(t, want, promtestutil.ToFloat64(gauge.WithLabelValues("60", "pool")))
 	}
+}
+
+func TestDeleteSchedulerAttemptsEndpoint_EmptyLabelsKeepSharedSeries(t *testing.T) {
+	Register()
+	Reset()
+	RecordSchedulerAttempt(errors.New("no endpoints"), "modelA", nil)
+	RecordSchedulerAttempt(nil, "modelB", nil)
+
+	DeleteSchedulerAttemptsEndpoint("", "", "")
+
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdSchedulerAttemptsTotal))
+}
+
+// TestFlowControlOldestQueuedRequestAge: Record sets a band's gauge in seconds, Delete removes only that band's, and
+// Reset removes the rest.
+func TestFlowControlOldestQueuedRequestAge(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	RecordFlowControlOldestQueuedRequestAge("60", "pool", 1500*time.Millisecond)
+	RecordFlowControlOldestQueuedRequestAge("0", "pool", time.Second)
+	DeleteFlowControlOldestQueuedRequestAge("0", "pool")
+
+	require.Equal(t, 1, promtestutil.CollectAndCount(llmdFlowControlOldestQueuedRequestAge), "only band 60 is left")
+	require.Equal(t, 1.5, promtestutil.ToFloat64(llmdFlowControlOldestQueuedRequestAge.WithLabelValues("60", "pool")))
+
+	Reset()
+	require.Zero(t, promtestutil.CollectAndCount(llmdFlowControlOldestQueuedRequestAge))
 }

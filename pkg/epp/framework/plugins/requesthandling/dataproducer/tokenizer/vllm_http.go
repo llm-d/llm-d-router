@@ -240,11 +240,11 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 		}
 		endpointPicker = fixedEndpointPicker(url)
 	}
-	timeout, err := parseHTTPDuration(cfg.Timeout, defaultHTTPRenderTimeout)
+	timeout, err := parsePositiveDuration(cfg.Timeout, defaultHTTPRenderTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("invalid 'timeout': %w", err)
 	}
-	mmTimeout, err := parseHTTPDuration(cfg.MMTimeout, defaultHTTPRenderMMTimeout)
+	mmTimeout, err := parsePositiveDuration(cfg.MMTimeout, defaultHTTPRenderMMTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("invalid 'mmTimeout': %w", err)
 	}
@@ -259,13 +259,16 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 		}
 	}
 	return &vllmHTTPRenderer{
-		client: &http.Client{Transport: otelhttp.NewTransport(&renderTraceTransport{base: transport}, otelhttp.WithSpanNameFormatter(
-			// Name the outbound span after the render route instead of the
-			// transport's default "HTTP POST" so traces identify render calls.
-			func(_ string, r *http.Request) string { return "tokenize_render " + r.URL.Path },
-		), otelhttp.WithFilter(func(r *http.Request) bool {
-			return r.Context().Value(unobservedRenderCtxKey{}) == nil
-		}))},
+		client: &http.Client{
+			CheckRedirect: reqcommon.RejectRedirect,
+			Transport: otelhttp.NewTransport(&renderTraceTransport{base: transport}, otelhttp.WithSpanNameFormatter(
+				// Name the outbound span after the render route instead of the
+				// transport's default "HTTP POST" so traces identify render calls.
+				func(_ string, r *http.Request) string { return "tokenize_render " + r.URL.Path },
+			), otelhttp.WithFilter(func(r *http.Request) bool {
+				return r.Context().Value(unobservedRenderCtxKey{}) == nil
+			})),
+		},
 		endpointPicker: endpointPicker,
 		timeout:        timeout,
 		mmTimeout:      mmTimeout,

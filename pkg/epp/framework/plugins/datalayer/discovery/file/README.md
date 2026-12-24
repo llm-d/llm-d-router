@@ -26,7 +26,9 @@ datastore on each change.
 - **Reload (optional).** When `watchFile: true`, fsnotify Write / Create /
   Remove events trigger a reload. After an atomic rename or ConfigMap-style
   symlink swap (which destroys the inode being watched), the watcher is
-  re-attached so subsequent changes still fire. Reload semantics match the
+  re-attached so subsequent changes still fire. The file is also re-read every
+  10 seconds, which picks up changes the watch misses, such as the file being
+  moved aside or deleted and recreated. Reload semantics match the
   initial load: invalid entries are logged and skipped, valid entries are
   applied. Endpoints present in the previous load but absent from the new
   one are deleted via `notifier.Delete`.
@@ -47,9 +49,15 @@ endpoints:
     port: <string>              # required -- integer 1-65535 as a string
     rankIndex: <int>            # optional -- defaults to 0, must be >= 0
     rankByHeader: <bool>        # optional -- defaults to false
+    zmqPort: <int>              # optional -- KV-events socket port, 1-65535
     labels:                     # optional -- arbitrary key/value labels
       <key>: <value>
 ```
+
+Set `zmqPort` to subscribe to the endpoint's KV events on that exact port
+instead of `socketPort + rankIndex`. The endpoint then gets no snapshot
+recovery and skips `grpcBasePort` discovery. See
+[docs/discovery.md](../../../../../../../docs/discovery.md).
 
 Set `rankByHeader: true` on each entry of a model server that serves several
 data-parallel ranks behind one port. List one entry for each rank, with the
@@ -113,8 +121,8 @@ endpoints:
 - A single bad entry on initial load is logged and skipped, not fatal. If
   the entire file is not readable or fails to parse, startup fails.
 - On Docker Desktop for macOS, replacing a bind-mounted endpoints file from
-  the host with an atomic rename stops reloads until the EPP restarts. Edit
-  the file in place instead.
+  the host with an atomic rename does not reach the watch. The change is
+  picked up by the next periodic re-read, within 10 seconds.
 
 ## Related Documentation
 

@@ -1,0 +1,302 @@
+{{/*
+The engine frontend as a native sidecar, after the init containers it needs.
+*/}}
+{{- define "llm-d-router.coordinator.frontend.initContainers" -}}
+{{- $frontend := .Values.router.coordinator.frontend -}}
+{{- with $frontend.initContainers }}
+{{- toYaml . }}
+{{ end -}}
+- name: frontend
+  image: {{ include "llm-d-router.image" (dict "image" $frontend.image "path" "router.coordinator.frontend.image") }}
+  imagePullPolicy: {{ $frontend.image.pullPolicy | default "IfNotPresent" }}
+  restartPolicy: Always
+  {{- with $frontend.command }}
+  command:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.args }}
+  args:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.startupProbe }}
+  startupProbe:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.livenessProbe }}
+  livenessProbe:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.securityContext }}
+  securityContext:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.env }}
+  env:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $frontend.volumeMounts }}
+  volumeMounts:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end -}}
+
+{{/*
+Coordinator (router.coordinator): ConfigMap, Deployment, Service (the backend of the client requests, and
+metrics scraping), an optional render Service over the model server pods, and an optional
+PodDisruptionBudget.
+*/}}
+{{- define "llm-d-router.coordinator" -}}
+{{- $coord := .Values.router.coordinator | default dict -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
+{{- $name := include "llm-d-router.coordinatorName" . -}}
+{{- $config := include "llm-d-router.coordinator.config" . -}}
+{{- $port := include "llm-d-router.coordinator.port" . | int -}}
+{{- $metricsPort := include "llm-d-router.coordinator.metricsPort" . | int -}}
+{{- $scheme := ternary "HTTPS" "HTTP" (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
+{{- $frontendEnabled := eq (include "llm-d-router.coordinator.frontend.enabled" .) "true" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
+data:
+  coordinator.yaml: |
+    {{- $config | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
+spec:
+  replicas: {{ include "llm-d-router.coordinator.replicas" . }}
+  {{- if not (kindIs "invalid" $coord.minReadySeconds) }}
+  minReadySeconds: {{ $coord.minReadySeconds }}
+  {{- end }}
+  {{- with $coord.deploymentStrategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "llm-d-router.labels" . | nindent 8 }}
+        {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 8 }}
+        {{- with $coord.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ $config | sha256sum }}
+        {{- with $coord.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with $coord.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.router.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml .Values.router.imagePullSecrets | nindent 8 }}
+      {{- end }}
+      {{- with $coord.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with $coord.serviceAccountName }}
+      serviceAccountName: {{ . }}
+      {{- else }}
+      automountServiceAccountToken: false
+      {{- end }}
+      terminationGracePeriodSeconds: {{ dig "terminationGracePeriodSeconds" 70 $coord }}
+      {{- if $frontendEnabled }}
+      initContainers:
+        {{- include "llm-d-router.coordinator.frontend.initContainers" . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: coordinator
+          image: {{ include "llm-d-router.image" (dict "image" $coord.image "path" "router.coordinator.image") }}
+          imagePullPolicy: {{ $coord.image.pullPolicy | default "IfNotPresent" }}
+          args:
+            - --config
+            - /etc/coordinator/coordinator.yaml
+          {{- range $coord.extraArgs }}
+            - {{ . | quote }}
+          {{- end }}
+          {{- with $coord.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: {{ lower $scheme }}
+              containerPort: {{ $port }}
+            {{- if gt $metricsPort 0 }}
+            - name: metrics
+              containerPort: {{ $metricsPort }}
+            {{- end }}
+          # Startup gets its own budget: generating the self-signed certificate on a slow node can
+          # outlast the liveness failure threshold.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $port }}
+              scheme: {{ $scheme }}
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $port }}
+              scheme: {{ $scheme }}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: {{ $port }}
+              scheme: {{ $scheme }}
+            periodSeconds: 2
+            failureThreshold: 1
+            timeoutSeconds: 2
+          {{- with include "llm-d-router.containerLifecycle" (dict "root" . "lifecycle" $coord.lifecycle "reason" "Give the proxy or the Gateway time to drop this pod before SIGTERM.") }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          {{- with $coord.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $coord.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/coordinator
+              readOnly: true
+            {{- with include "llm-d-router.callerAuth.volumeMount" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}
+        {{- with include "llm-d-router.callerAuth.volume" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- if $frontendEnabled }}
+        {{- with $coord.frontend.volumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+      {{- with $coord.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $coord.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $coord.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $coord.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
+spec:
+  {{- if eq (include "llm-d-router.isStandaloneChart" .) "true" }}
+  # The proxy's coordinator cluster resolves this name: its DNS lists the Ready coordinator pods only.
+  clusterIP: None
+  {{- end }}
+  selector:
+    {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: {{ lower $scheme }}
+      protocol: TCP
+      port: {{ $port }}
+      targetPort: {{ $port }}
+      {{- if ne (include "llm-d-router.isStandaloneChart" .) "true" }}
+      # gRPC calls need HTTP/2 from the Gateway. The coordinator serves it in plaintext.
+      appProtocol: kubernetes.io/h2c
+      {{- end }}
+    {{- if gt $metricsPort 0 }}
+    - name: metrics
+      protocol: TCP
+      port: {{ $metricsPort }}
+      targetPort: {{ $metricsPort }}
+    {{- end }}
+---
+{{- if eq (include "llm-d-router.coordinator.renderService.enabled" .) "true" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "llm-d-router.coordinator.renderService.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "llm-d-router.coordinator.renderService.selector" . | nindent 4 }}
+  ports:
+    - name: http
+      protocol: TCP
+      port: {{ include "llm-d-router.coordinator.renderService.port" . }}
+      targetPort: {{ include "llm-d-router.coordinator.renderService.targetPort" . }}
+---
+{{- end }}
+{{- $pdb := $coord.podDisruptionBudget | default dict -}}
+{{- if $pdb.enabled }}
+{{- if and (hasKey $pdb "minAvailable") (hasKey $pdb "maxUnavailable") -}}
+{{- fail ".Values.router.coordinator.podDisruptionBudget: minAvailable and maxUnavailable are mutually exclusive, set exactly one" -}}
+{{- end -}}
+{{- if not (or (hasKey $pdb "minAvailable") (hasKey $pdb "maxUnavailable")) -}}
+{{- fail ".Values.router.coordinator.podDisruptionBudget: set minAvailable or maxUnavailable when the budget is enabled" -}}
+{{- end }}
+{{- $replicas := include "llm-d-router.coordinator.replicas" . | int -}}
+{{- if and (hasKey $pdb "minAvailable") (or (kindIs "int" $pdb.minAvailable) (kindIs "int64" $pdb.minAvailable) (kindIs "float64" $pdb.minAvailable)) (lt $replicas 2) -}}
+{{- fail (printf ".Values.router.coordinator.podDisruptionBudget: minAvailable %d requires at least 2 replicas (got %d); with a single replica the budget blocks all voluntary disruptions, including node drains" (int $pdb.minAvailable) $replicas) -}}
+{{- end }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 6 }}
+  {{- if hasKey $pdb "minAvailable" }}
+  minAvailable: {{ $pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- end }}
+---
+{{- end }}
+{{- end -}}
+{{- end -}}

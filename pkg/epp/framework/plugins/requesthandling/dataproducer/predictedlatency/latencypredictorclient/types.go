@@ -19,6 +19,7 @@ package latencypredictorclient
 import (
 	"context"
 	"log"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -47,8 +48,8 @@ type Config struct {
 	MaxSampleSize int
 	// FlushInterval determines how often to flush training & refresh metrics.
 	FlushInterval time.Duration
-	// UseNativeXGBoost when true, attempts to use local XGBoost models for prediction.
-	// When false, falls back to HTTP calls to the Python server for XGBoost predictions.
+	// UseNativeXGBoost, when true, makes metrics refreshes try to fetch and cache XGBoost trees
+	// for GetXGBoostTrees if the training server reports XGBoost. XGBoost predictions always use HTTP.
 	UseNativeXGBoost bool
 	// HTTPTimeout is the timeout for HTTP requests to the Python server.
 	HTTPTimeout time.Duration
@@ -86,6 +87,13 @@ func DefaultConfig() *Config {
 	}
 }
 
+// fitsDuration reports whether n units can be represented as a time.Duration.
+// Larger values overflow int64 and wrap to a negative duration, which makes
+// time.NewTicker panic and an http.Client time out every request at once.
+func fitsDuration(n int, unit time.Duration) bool {
+	return int64(n) <= math.MaxInt64/int64(unit)
+}
+
 func ConfigFromEnv() *Config {
 	cfg := DefaultConfig()
 
@@ -96,11 +104,15 @@ func ConfigFromEnv() *Config {
 
 	// Prediction URLs (comma-separated list for load balancing)
 	if urls := os.Getenv("PREDICTION_SERVER_URL"); urls != "" {
-		predictionURLs := strings.Split(urls, ",")
-		for i, url := range predictionURLs {
-			predictionURLs[i] = strings.TrimSpace(url)
+		var predictionURLs []string
+		for url := range strings.SplitSeq(urls, ",") {
+			if url = strings.TrimSpace(url); url != "" {
+				predictionURLs = append(predictionURLs, url)
+			}
 		}
-		cfg.PredictionURLs = predictionURLs
+		if len(predictionURLs) > 0 {
+			cfg.PredictionURLs = predictionURLs
+		}
 	}
 
 	if sizeStr := os.Getenv("LATENCY_MAX_SAMPLE_SIZE"); sizeStr != "" {
@@ -109,7 +121,7 @@ func ConfigFromEnv() *Config {
 		}
 	}
 	if intervalStr := os.Getenv("LATENCY_FLUSH_INTERVAL_SEC"); intervalStr != "" {
-		if sec, err := strconv.Atoi(intervalStr); err == nil && sec > 0 {
+		if sec, err := strconv.Atoi(intervalStr); err == nil && sec > 0 && fitsDuration(sec, time.Second) {
 			cfg.FlushInterval = time.Duration(sec) * time.Second
 		}
 	}
@@ -117,12 +129,12 @@ func ConfigFromEnv() *Config {
 		cfg.UseNativeXGBoost = strings.ToLower(nativeStr) == "true"
 	}
 	if timeoutStr := os.Getenv("LATENCY_HTTP_TIMEOUT_SEC"); timeoutStr != "" {
-		if sec, err := strconv.Atoi(timeoutStr); err == nil && sec > 0 {
+		if sec, err := strconv.Atoi(timeoutStr); err == nil && sec > 0 && fitsDuration(sec, time.Second) {
 			cfg.HTTPTimeout = time.Duration(sec) * time.Second
 		}
 	}
 	if s := os.Getenv("LATENCY_METRICS_INTERVAL_SEC"); s != "" {
-		if sec, err := strconv.Atoi(s); err == nil && sec > 0 {
+		if sec, err := strconv.Atoi(s); err == nil && sec > 0 && fitsDuration(sec, time.Second) {
 			cfg.MetricsRefreshInterval = time.Duration(sec) * time.Second
 		}
 	}
@@ -132,7 +144,7 @@ func ConfigFromEnv() *Config {
 		}
 	}
 	if msStr := os.Getenv("LATENCY_COALESCE_WINDOW_MS"); msStr != "" {
-		if ms, err := strconv.Atoi(msStr); err == nil && ms >= 0 {
+		if ms, err := strconv.Atoi(msStr); err == nil && ms >= 0 && fitsDuration(ms, time.Millisecond) {
 			cfg.CoalesceWindow = time.Duration(ms) * time.Millisecond
 		}
 	}

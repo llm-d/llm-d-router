@@ -25,16 +25,20 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
@@ -273,6 +277,101 @@ func TestConditionalDecodeStep_CompletionsFormat_RewritesPrompt(t *testing.T) {
 	}
 }
 
+func TestConditionalDecodeStep_CompletionsPrompt_CacheHitWireJSON(t *testing.T) {
+	for _, tc := range wireCompletionsPromptCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var receivedBody map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				if err := json.Unmarshal(raw, &receivedBody); err != nil {
+					t.Errorf("unmarshal request body: %v", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer srv.Close()
+
+			step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: srv.URL}), nil)
+			require.NoError(t, err)
+
+			body := map[string]any{"model": testModelName, reqcommon.FieldPrompt: tc.prompt}
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				RequestID:      "req-compl-hit",
+				OriginalPath:   reqcommon.PathCompletions,
+				Body:           body,
+				TokenIDs:       tc.tokens,
+				ResponseWriter: httptest.NewRecorder(),
+			}
+
+			err = step.Execute(t.Context(), reqCtx)
+			require.ErrorIs(t, err, pipeline.ErrPipelineDone)
+			require.Equal(t, tc.prompt, reqCtx.Body[reqcommon.FieldPrompt], "conditional-decode must not mutate reqCtx.Body")
+			if tc.wantForward {
+				want := make([]any, len(tc.tokens))
+				for i, tok := range tc.tokens {
+					want[i] = float64(tok)
+				}
+				require.Equal(t, want, receivedBody[reqcommon.FieldPrompt])
+				return
+			}
+			require.Equal(t, tc.prompt, receivedBody[reqcommon.FieldPrompt])
+		})
+	}
+}
+
+func TestConditionalDecodeStep_CompletionsPrompt_CacheMissPreservesPrompt(t *testing.T) {
+	var receivedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &receivedBody); err != nil {
+			t.Errorf("unmarshal request body: %v", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: srv.URL}), nil)
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-compl-miss",
+		OriginalPath:   reqcommon.PathCompletions,
+		Body:           map[string]any{"model": testModelName, reqcommon.FieldPrompt: "Hello", reqcommon.FieldEcho: true},
+		TokenIDs:       []uint32{1, 2345},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	require.NoError(t, step.Execute(t.Context(), reqCtx))
+	require.Equal(t, "Hello", reqCtx.Body[reqcommon.FieldPrompt], "conditional-decode must not mutate reqCtx.Body")
+	require.Equal(t, "Hello", receivedBody[reqcommon.FieldPrompt])
+}
+
+func TestConditionalDecodeStep_CompletionsPrompt_MalformedRawFieldPreservesPrompt(t *testing.T) {
+	for _, tc := range completionsPromptCases() {
+		if !tc.invalidWireJSON {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			step, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), nil)
+			require.NoError(t, err)
+
+			body := map[string]any{"model": testModelName, reqcommon.FieldPrompt: tc.prompt}
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				Body:         body,
+				TokenIDs:     tc.tokens,
+			}
+
+			prepared, err := step.(*ConditionalDecodeStep).prepareBody(reqCtx)
+			require.NoError(t, err)
+			require.Equal(t, tc.prompt, prepared[reqcommon.FieldPrompt])
+			require.Equal(t, tc.prompt, reqCtx.Body[reqcommon.FieldPrompt])
+		})
+	}
+}
+
 // TestConditionalDecodeStep_UnreachableFormat_ReturnsError verifies that a
 // request path for a format prepareBody's switch does not handle explicitly
 // (APITypeSGLangGenerate) fails through its default case, reporting an error
@@ -375,36 +474,77 @@ func TestConditionalDecodeStep_CacheHit_Streaming(t *testing.T) {
 	}
 }
 
-func TestConditionalDecodeStep_CacheMiss_412(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusPreconditionFailed)
-		_, _ = w.Write([]byte("no cache available"))
-	}))
-	defer srv.Close()
-
-	gwClient := gateway.New(config.GatewayConfig{Address: srv.URL})
-	step, _ := NewConditionalDecodeStep(gwClient, nil)
-
-	recorder := httptest.NewRecorder()
-	reqCtx := &pipeline.RequestContext{
-		RequestID:      "req-1",
-		OriginalPath:   testChatCompletionsPath,
-		Body:           map[string]any{"model": "test"},
-		ResponseWriter: recorder,
+// forEachMissStatus runs test once for each status the step handles as a cache
+// miss.
+func forEachMissStatus(t *testing.T, test func(t *testing.T, status int)) {
+	t.Helper()
+	for _, status := range []int{http.StatusNoContent, http.StatusPreconditionFailed} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) { test(t, status) })
 	}
+}
 
-	err := step.Execute(context.Background(), reqCtx)
-	if err != nil {
-		t.Fatalf("expected nil error on cache miss, got %v", err)
-	}
+// A miss continues the pipeline, writes nothing and counts as deferred. The
+// gate answers 204; 412 is the answer of an EPP without a gate plugin, which
+// the step logs as a warning.
+func TestConditionalDecodeStep_CacheMiss(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        string
+		wantWarning bool
+	}{
+		{name: "204 from the gate", status: http.StatusNoContent},
+		{name: "412 with a body", status: http.StatusPreconditionFailed, body: "no cache available", wantWarning: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				if tc.body != "" {
+					_, _ = w.Write([]byte(tc.body))
+				}
+			}))
+			defer srv.Close()
 
-	result := recorder.Result()
-	if result.StatusCode != http.StatusOK {
-		t.Fatalf("expected recorder default 200 (nothing written), got %d", result.StatusCode)
-	}
-	respBody, _ := io.ReadAll(result.Body)
-	if len(respBody) != 0 {
-		t.Fatalf("expected empty response body on cache miss, got: %s", string(respBody))
+			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+
+			gwClient := gateway.New(config.GatewayConfig{Address: srv.URL})
+			step, _ := NewConditionalDecodeStep(gwClient, nil)
+
+			recorder := httptest.NewRecorder()
+			reqCtx := &pipeline.RequestContext{
+				RequestID:      "req-1",
+				OriginalPath:   testChatCompletionsPath,
+				Body:           map[string]any{"model": "test"},
+				ResponseWriter: recorder,
+			}
+
+			capture, records := captureLogger(logutil.DEFAULT)
+
+			err := step.Execute(log.IntoContext(context.Background(), capture), reqCtx)
+			if err != nil {
+				t.Fatalf("expected nil error on cache miss, got %v", err)
+			}
+
+			result := recorder.Result()
+			if result.StatusCode != http.StatusOK {
+				t.Fatalf("expected recorder default 200 (nothing written), got %d", result.StatusCode)
+			}
+			respBody, _ := io.ReadAll(result.Body)
+			if len(respBody) != 0 {
+				t.Fatalf("expected empty response body on cache miss, got: %s", string(respBody))
+			}
+			wantWarnings := 0
+			if tc.wantWarning {
+				wantWarnings = 1
+			}
+			require.Equal(t, 1, countRecords(records(), "cache miss", fmt.Sprintf(`"status"=%d`, tc.status)),
+				"one log line for a miss, with the status as a field: %v", records())
+			require.Equal(t, wantWarnings, countRecords(records(), "cache miss", "warning: "), "log lines: %v", records())
+			require.InDelta(t, 1.0, probeCount(t, reg, coordmetrics.ProbeResultDeferred), 1e-9)
+			for _, other := range []string{coordmetrics.ProbeResultServed, coordmetrics.ProbeResultError} {
+				require.InDelta(t, 0.0, probeCount(t, reg, other), 1e-9, "a miss must not count as %q", other)
+			}
+		})
 	}
 }
 

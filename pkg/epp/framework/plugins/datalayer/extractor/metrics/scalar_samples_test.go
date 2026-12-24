@@ -20,13 +20,17 @@ import (
 	"math"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 )
@@ -324,4 +328,201 @@ func TestExtractorScalarSamplesConcurrentReads(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, float64(scrapes-1), customSample(t, ep, sampleCustomKey).Value)
 	t.Logf("%d consistent snapshot reads", reads)
+}
+
+type recordingEndpoint struct {
+	fwkdl.Endpoint
+	fwkdl.AttributeMap
+	writes int
+}
+
+func (ep *recordingEndpoint) GetAttributes() fwkdl.AttributeMap { return ep }
+
+func (ep *recordingEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
+	ep.writes++
+	ep.AttributeMap.Put(key, value)
+}
+
+func TestExtractorUnchangedScrapeFreshness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		extractor := newSampleExtractor(t)
+		server := fwkdl.NewEndpoint(nil, nil)
+		ep := &recordingEndpoint{Endpoint: server, AttributeMap: server.GetAttributes()}
+		in := fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+			Endpoint: ep,
+			Payload: sourcemetrics.PrometheusMetricMap{
+				defaultTotalQueuedRequestsMetric:    gaugeFamily(5),
+				defaultTotalRunningRequestsMetric:   gaugeFamily(2),
+				defaultKvCacheUsagePercentageMetric: gaugeFamily(0.4),
+				sampleCustomMetric:                  gaugeFamily(0),
+			},
+		}
+		require.NoError(t, extractor.Extract(t.Context(), in))
+		first := ep.GetMetrics()
+		require.Equal(t, 4, ep.writes)
+		assertScalarMetric(t, ep, sampleCustomKey, 0)
+
+		<-time.After(2 * time.Second)
+		require.Greater(t, time.Since(first.UpdateTime), time.Second)
+		ep.writes = 0
+		require.NoError(t, extractor.Extract(t.Context(), in))
+		require.Zero(t, ep.writes)
+		fresh := ep.GetMetrics()
+		require.True(t, fresh.UpdateTime.Equal(time.Now()))
+		require.True(t, fresh.UpdateTime.After(first.UpdateTime))
+		queue := scalarSample(t, ep, fwkdl.ScalarFieldWaitingQueueSize)
+		require.True(t, queue.ScrapeTime.Equal(fresh.UpdateTime))
+		require.True(t, queue.FreshWithin(time.Second))
+		require.True(t, customSample(t, ep, sampleCustomKey).FreshWithin(time.Second))
+		old, ok := first.ScalarSample(fwkdl.ScalarFieldWaitingQueueSize)
+		require.True(t, ok)
+		require.False(t, old.FreshWithin(time.Second))
+
+		in.Payload[sampleCustomMetric] = gaugeFamily(math.Copysign(0, -1))
+		require.NoError(t, extractor.Extract(t.Context(), in))
+		require.Equal(t, 1, ep.writes)
+		value, ok := attrmetrics.ReadScalarMetricValue(ep.GetAttributes(), attrmetrics.ScalarMetricDataKey(sampleCustomKey))
+		require.True(t, ok)
+		require.True(t, math.Signbit(float64(value)))
+		require.True(t, math.Signbit(customSample(t, ep, sampleCustomKey).Value))
+
+		in.Payload = nil
+		before := ep.GetMetrics()
+		require.Error(t, extractor.Extract(t.Context(), in))
+		require.Same(t, before, ep.GetMetrics())
+	})
+}
+
+func TestExtractorPreservesPublishedAdapters(t *testing.T) {
+	mapping, err := NewMapping(defaultTotalQueuedRequestsMetric, "", "", defaultLoraInfoMetric, "")
+	require.NoError(t, err)
+	registry := NewMappingRegistry()
+	require.NoError(t, registry.Register(DefaultEngineType, mapping))
+	extractor, err := NewCoreMetricsExtractor(registry, "")
+	require.NoError(t, err)
+	ep := fwkdl.NewEndpoint(nil, nil)
+	in := fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+		Endpoint: ep,
+		Payload: sourcemetrics.PrometheusMetricMap{
+			defaultTotalQueuedRequestsMetric: gaugeFamily(1),
+			defaultLoraInfoMetric:            familyOf(labeledGauge(1, LoraInfoRunningAdaptersMetricName, "a", LoraInfoWaitingAdaptersMetricName, "b")),
+		},
+	}
+	require.NoError(t, extractor.Extract(t.Context(), in))
+	first := ep.GetMetrics()
+	delete(in.Payload, defaultLoraInfoMetric)
+	require.NoError(t, extractor.Extract(t.Context(), in))
+	require.Contains(t, ep.GetMetrics().ActiveModels, "a")
+	require.Contains(t, ep.GetMetrics().WaitingModels, "b")
+
+	in.Payload[defaultLoraInfoMetric] = familyOf(labeledGauge(2, LoraInfoRunningAdaptersMetricName, "c"))
+	require.NoError(t, extractor.Extract(t.Context(), in))
+	require.Equal(t, map[string]int{"c": 0}, ep.GetMetrics().ActiveModels)
+	require.Empty(t, ep.GetMetrics().WaitingModels)
+	require.Equal(t, map[string]int{"a": 0}, first.ActiveModels)
+	require.Equal(t, map[string]int{"b": 0}, first.WaitingModels)
+}
+
+func TestExtractorPrebuildsScalarSlots(t *testing.T) {
+	extractor := newSampleExtractor(t)
+	// A successful write alone cannot detect a missing slot because of the fallback.
+	var declared []fwkplugin.DataKey
+	for key, value := range extractor.Produces() {
+		if _, ok := value.(attrmetrics.ScalarMetricValue); ok {
+			declared = append(declared, key)
+		}
+	}
+	prepared := make([]fwkplugin.DataKey, 0, len(extractor.registry.scalarSlots))
+	for key, slot := range extractor.registry.scalarSlots {
+		require.Equal(t, attrmetrics.ScalarMetricDataKey(key), slot.DataKey())
+		prepared = append(prepared, slot.DataKey())
+	}
+	assert.ElementsMatch(t, declared, prepared)
+}
+
+func TestExtractorCustomKeyChangedAfterRegistration(t *testing.T) {
+	registry := NewMappingRegistry()
+	mapping, err := NewMappingFromConfig(MappingConfig{
+		Queue:         defaultTotalQueuedRequestsMetric,
+		CustomMetrics: []CustomMetric{{AttributeKey: sampleCustomKey, Spec: mustSpec(t, sampleCustomMetric)}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, registry.Register(DefaultEngineType, mapping))
+	extractor, err := NewCoreMetricsExtractor(registry, "")
+	require.NoError(t, err)
+
+	mapping.CustomMetrics[0].AttributeKey = sampleOptionalKey
+	t.Cleanup(func() {
+		assert.NotContains(t, registry.scalarSlots, sampleOptionalKey)
+	})
+	for _, tc := range []struct {
+		name          string
+		queue, custom float64
+	}{
+		{"first_endpoint", 2, 9},
+		{"second_endpoint", 5, 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ep := fwkdl.NewEndpoint(nil, nil)
+			require.NoError(t, extractor.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+				Endpoint: ep,
+				Payload: sourcemetrics.PrometheusMetricMap{
+					defaultTotalQueuedRequestsMetric: gaugeFamily(tc.queue),
+					sampleCustomMetric:               gaugeFamily(tc.custom),
+				},
+			}))
+			assertScalarMetric(t, ep, WaitingQueueSizeKey, tc.queue)
+			assertScalarMetric(t, ep, sampleOptionalKey, tc.custom)
+			assertNoScalarMetric(t, ep, sampleCustomKey)
+		})
+	}
+}
+
+func BenchmarkExtractScalarAttributes(b *testing.B) {
+	mapping, err := NewMappingFromConfig(MappingConfig{
+		Queue:   defaultTotalQueuedRequestsMetric,
+		Running: defaultTotalRunningRequestsMetric,
+		KVUsage: defaultKvCacheUsagePercentageMetric,
+		CustomMetrics: []CustomMetric{
+			{AttributeKey: sampleCustomKey, Spec: &Spec{Name: sampleCustomMetric}},
+		},
+	})
+	require.NoError(b, err)
+	registry := NewMappingRegistry()
+	require.NoError(b, registry.Register(DefaultEngineType, mapping))
+	extractor, err := NewCoreMetricsExtractor(registry, "")
+	require.NoError(b, err)
+
+	payload := func(queue, running, usage, custom float64) sourcemetrics.PrometheusMetricMap {
+		return sourcemetrics.PrometheusMetricMap{
+			defaultTotalQueuedRequestsMetric:    gaugeFamily(queue),
+			defaultTotalRunningRequestsMetric:   gaugeFamily(running),
+			defaultKvCacheUsagePercentageMetric: gaugeFamily(usage),
+			sampleCustomMetric:                  gaugeFamily(custom),
+		}
+	}
+	first := payload(5, 2, 0.4, 9)
+	for _, tc := range []struct {
+		name string
+		next sourcemetrics.PrometheusMetricMap
+	}{
+		{"unchanged", first},
+		{"queue_changed", payload(6, 2, 0.4, 9)},
+		{"all_changed", payload(6, 3, 0.5, 10)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := log.IntoContext(b.Context(), logr.Discard())
+			in := fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Endpoint: fwkdl.NewEndpoint(nil, nil), Payload: first}
+			require.NoError(b, extractor.Extract(ctx, in))
+			next := tc.next
+			b.ReportAllocs()
+			for b.Loop() {
+				in.Payload, next = next, in.Payload
+				if err := extractor.Extract(ctx, in); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

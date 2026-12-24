@@ -39,6 +39,24 @@ const maxJSONNestingDepth = 10000
 // fn stops iteration immediately and returns (true, err) without validating
 // the remaining bytes of data.
 func VisitJSONObject(data []byte, fn func(key string, raw json.RawMessage, plainASCII bool) error) (bool, error) {
+	return visitJSONObject(data, func(quoted []byte, plain bool, raw json.RawMessage, valPlain bool) error {
+		return fn(DecodeValidJSONString(quoted, plain), raw, valPlain)
+	})
+}
+
+// VisitJSONObjectBytes follows VisitJSONObject's validation rules and passes
+// decoded keys as read-only bytes. Plain ASCII keys and values alias data.
+func VisitJSONObjectBytes(data []byte, fn func(key []byte, raw json.RawMessage) error) (bool, error) {
+	return visitJSONObject(data, func(quoted []byte, plain bool, raw json.RawMessage, _ bool) error {
+		if plain {
+			return fn(quoted[1:len(quoted)-1:len(quoted)-1], raw)
+		}
+		key := []byte(DecodeValidJSONString(quoted, false))
+		return fn(key[:len(key):len(key)], raw)
+	})
+}
+
+func visitJSONObject(data []byte, fn func(quoted []byte, keyPlain bool, raw json.RawMessage, valPlain bool) error) (bool, error) {
 	i := skipJSONSpace(data, 0)
 	if i >= len(data) || data[i] != '{' {
 		return false, nil
@@ -55,7 +73,7 @@ func VisitJSONObject(data []byte, fn func(key string, raw json.RawMessage, plain
 		if !ok {
 			return false, nil
 		}
-		key := DecodeValidJSONString(data[i:keyEnd], keyPlain)
+		key := data[i:keyEnd:keyEnd]
 		i = skipJSONSpace(data, keyEnd)
 		if i >= len(data) || data[i] != ':' {
 			return false, nil
@@ -65,7 +83,7 @@ func VisitJSONObject(data []byte, fn func(key string, raw json.RawMessage, plain
 		if !ok {
 			return false, nil
 		}
-		if err := fn(key, json.RawMessage(data[i:valueEnd:valueEnd]), valPlain); err != nil {
+		if err := fn(key, keyPlain, json.RawMessage(data[i:valueEnd:valueEnd]), valPlain); err != nil {
 			return true, err
 		}
 		i = skipJSONSpace(data, valueEnd)

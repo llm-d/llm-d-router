@@ -28,10 +28,13 @@ import (
 	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 )
 
 const (
@@ -44,6 +47,10 @@ const (
 	// 100 endpoints + 100 copy-on-write attribute overlays); a failure is a
 	// regression to investigate, not a number to raise.
 	maxAllocsToSchedulerEndpoints100 = 205
+	// maxAllocsPrepareRequestNoScores caps allocations per prepareRequest call
+	// when EmitEndpointScores is false, regardless of scored candidate count.
+	// Investigate a failure as a regression instead of raising the ceiling.
+	maxAllocsPrepareRequestNoScores = 8
 )
 
 // newStreamingDirectorFixture builds a Director with one streaming plugin and
@@ -61,12 +68,12 @@ func newStreamingDirectorFixture(name string) (*Director, *testResponseStreaming
 	return director, plugin, ctx
 }
 
-func newStreamingRequestContext(requestID string) *handlers.RequestContext {
-	return &handlers.RequestContext{
-		Request: &handlers.Request{
+func newStreamingRequestContext(requestID string) *RequestContext {
+	return &RequestContext{
+		Request: &Request{
 			Headers: map[string]string{reqcommon.RequestIDHeaderKey: requestID},
 		},
-		Response: &handlers.Response{
+		Response: &Response{
 			Headers: map[string]string{},
 		},
 		TargetPod: &fwkdl.EndpointMetadata{
@@ -77,7 +84,7 @@ func newStreamingRequestContext(requestID string) *handlers.RequestContext {
 }
 
 // streamOneResponse runs one full response and resets state for reuse.
-func streamOneResponse(ctx context.Context, director *Director, reqCtx *handlers.RequestContext, plugin *testResponseStreaming) {
+func streamOneResponse(ctx context.Context, director *Director, reqCtx *RequestContext, plugin *testResponseStreaming) {
 	for chunk := 0; chunk < benchChunksPerOp; chunk++ {
 		director.HandleResponseBody(ctx, reqCtx, false)
 	}
@@ -193,4 +200,141 @@ func makeBenchmarkDatastoreEndpoints(n, attrs int) []fwkdl.Endpoint {
 		}
 	}
 	return endpoints
+}
+
+func makeBenchmarkSchedulingResult(scoredCandidates int) *fwksched.SchedulingResult {
+	scored := make([]fwksched.ScoredEndpoint, scoredCandidates)
+	for i := range scored {
+		ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID:      types.NamespacedName{Namespace: "ns", Name: fmt.Sprintf("pod%d", i)},
+			Address: fmt.Sprintf("10.0.%d.%d", i/250, i%250+1),
+			Port:    "8000",
+		}, nil, nil)
+		scored[i] = fwksched.ScoredEndpoint{
+			Endpoint: ep,
+			Score:    float64(scoredCandidates-i) / float64(scoredCandidates),
+		}
+	}
+	return &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {
+				TargetEndpoints:  []fwksched.Endpoint{scored[0].Endpoint},
+				ScoredCandidates: scored,
+			},
+		},
+	}
+}
+
+func TestPrepareRequestAllocs(t *testing.T) {
+	director := &Director{}
+	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
+	ctx := log.IntoContext(t.Context(), logger)
+	result := makeBenchmarkSchedulingResult(100)
+	reqCtx := &RequestContext{
+		Request:           &Request{Headers: map[string]string{}},
+		SchedulingRequest: &fwksched.InferenceRequest{Headers: map[string]string{}},
+	}
+
+	avg := testing.AllocsPerRun(100, func() {
+		reqCtx.TargetEndpointScores = nil
+		if _, err := director.prepareRequest(ctx, reqCtx, result); err != nil {
+			t.Fatalf("prepareRequest failed: %v", err)
+		}
+	})
+	if reqCtx.TargetEndpointScores != nil {
+		t.Errorf("expected nil TargetEndpointScores when EmitEndpointScores is false, got %d entries", len(reqCtx.TargetEndpointScores))
+	}
+	if avg > maxAllocsPrepareRequestNoScores {
+		t.Errorf("prepareRequest allocations regressed: got %.0f, ceiling %d", avg, maxAllocsPrepareRequestNoScores)
+	}
+}
+
+// BenchmarkPrepareRequest measures Director.prepareRequest cost across scored
+// candidate counts with EmitEndpointScores disabled and enabled.
+//
+// Run:
+//
+//	go test -run='^$' -bench=BenchmarkPrepareRequest -benchmem -count=10 \
+//	    ./pkg/epp/requestcontrol/ | tee bench.out
+//	benchstat bench.out
+func BenchmarkPrepareRequest(b *testing.B) {
+	director := &Director{}
+	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
+	ctx := log.IntoContext(b.Context(), logger)
+
+	for _, emitScores := range []bool{false, true} {
+		for _, n := range []int{5, 25, 100} {
+			result := makeBenchmarkSchedulingResult(n)
+			reqCtx := &RequestContext{
+				EmitEndpointScores: emitScores,
+				Request:            &Request{Headers: map[string]string{}},
+				SchedulingRequest:  &fwksched.InferenceRequest{Headers: map[string]string{}},
+			}
+			b.Run(fmt.Sprintf("emit_scores=%t/candidates=%d", emitScores, n), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					reqCtx.TargetEndpointScores = nil
+					if _, err := director.prepareRequest(ctx, reqCtx, result); err != nil {
+						b.Fatalf("prepareRequest failed: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+type benchDataProducer struct {
+	name string
+}
+
+func (p *benchDataProducer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "bench-producer", Name: p.name}
+}
+
+func (p *benchDataProducer) Produces() map[fwkplugin.DataKey]any { return nil }
+
+func (p *benchDataProducer) Produce(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	return nil
+}
+
+// BenchmarkRunDataProducers measures Director.runDataProducers across
+// sequential DataProducer chains and candidate endpoint counts.
+//
+// Run:
+//
+//	go test -run='^$' -bench=BenchmarkRunDataProducers -benchmem -count=5 \
+//	    ./pkg/epp/requestcontrol/ | tee bench.out
+//	benchstat bench.out
+func BenchmarkRunDataProducers(b *testing.B) {
+	director := &Director{}
+	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
+	ctx := log.IntoContext(b.Context(), logger)
+
+	for _, numProducers := range []int{2, 4} {
+		plugins := make([]fwkrh.DataProducer, numProducers)
+		reg := make([]fwkplugin.Plugin, numProducers)
+		for i := range numProducers {
+			p := &benchDataProducer{name: fmt.Sprintf("p%d", i)}
+			plugins[i] = p
+			reg[i] = p
+		}
+		datalayer.RegisterScopeSpecs(reg)
+
+		for _, numEndpoints := range []int{25, 100} {
+			endpoints := director.toSchedulerEndpoints(makeBenchmarkDatastoreEndpoints(numEndpoints, 0))
+			request := &fwksched.InferenceRequest{RequestID: "bench-req"}
+			request.InitializeAttributeStore()
+			missing := map[string]struct{}{}
+
+			b.Run(fmt.Sprintf("producers=%d/endpoints=%d", numProducers, numEndpoints), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := director.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, plugins, request, endpoints, missing); err != nil {
+						b.Fatalf("runDataProducers failed: %v", err)
+					}
+				}
+			})
+		}
+	}
 }

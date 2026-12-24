@@ -190,7 +190,8 @@ func (s *EncodeStep) executeOne(
 
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending sub-request", "path", path)
-	resp, err := postToGateway(ctx, logger, s.gwClient, gatewayRequest{
+	encodeCtx := withEncodePreTokenizedPrompt(ctx, s.gwClient, reqCtx, index, body)
+	resp, err := postToGateway(encodeCtx, logger, s.gwClient, gatewayRequest{
 		logMsg:   "sub-request body",
 		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
 		upstream: coordmetrics.UpstreamEncode,
@@ -213,7 +214,7 @@ func (s *EncodeStep) executeOne(
 	defer resp.Body.Close()
 
 	var encResp encodeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&encResp); err != nil {
+	if err := decodeWorkerMetadata(resp.Body, &encResp); err != nil {
 		err = fmt.Errorf("encode[%d]: decode response: %w", index, err)
 		if !pipeline.IsClientCancellation(ctx, err) {
 			logger.Error(err, "encode fanout decode")

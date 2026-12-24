@@ -140,6 +140,8 @@ type InMemoryIndex struct {
 	entries    atomic.Int64
 	entrySlots atomic.Int64
 	truncated  atomic.Int64
+	// gaugesLeft is set by LeaveResidencyGauges.
+	gaugesLeft bool
 }
 
 // onKeyEvicted accounts a main-store LRU eviction. Remove fires the same
@@ -347,7 +349,8 @@ func (m *InMemoryIndex) internRecords(entries []PodEntry) ([]EntryRef, error) {
 // 2. An error if any occurred during the operation.
 //
 // For non-empty requestKeys, Lookup uses WalkKeys' cancellation checkpoints
-// and recency-promotion rules. It retains Lookup's empty-input error.
+// and marks keys visited as WalkKeys does.
+// It retains Lookup's empty-input error.
 func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 	podIdentifierSet sets.Set[string],
 ) (map[BlockHash][]PodEntry, error) {
@@ -359,15 +362,12 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 	podsPerKey := make(map[BlockHash][]PodEntry)
 	highestHitIdx := 0
-	visited := 0
-	// Every exit, cancellation included, refreshes what was read.
-	defer func() { m.data.Promote(requestKeys[:visited]) }()
 
 	for idx, requestKey := range requestKeys {
 		if idx&cancellationCheckMask == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		pods, found := m.data.Peek(requestKey)
+		pods, found := m.data.Get(requestKey)
 		if !found {
 			if traceLogger.Enabled() {
 				traceLogger.Info("no pods found for key, cutting search", "key", requestKey)
@@ -378,7 +378,6 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 		if pods != nil {
 			filtered, _ = pods.filteredEntries(podIdentifierSet)
 		}
-		visited = idx + 1
 		if len(filtered) == 0 {
 			if traceLogger.Enabled() {
 				traceLogger.Info("no pods found for key, cutting search", "key", requestKey)
@@ -438,21 +437,47 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 		m.setEngineMappings(engineKeys, requestKeys, geometry...)
 	}
 
-	// Store requestKey -> PodCache mappings for all request keys.
-
-	for _, requestKey := range requestKeys {
-		podCache, found := m.data.Get(requestKey)
+	// Store requestKey -> PodCache mappings for all request keys, last key
+	// first. Lookup matches a chain from its first key and stops at the first
+	// miss, and the eviction hand moves from the oldest key toward the newest,
+	// so the first key is inserted last for the hand to reach it last.
+	// keep holds eviction off the keys this call inserts, so the chain it
+	// writes is not cut before it is complete. The keys already present are
+	// peeked and marked first, as the reads of a first-to-last insert marked
+	// them, so inserting a missing tail key does not evict a resident prefix
+	// key that the loop would then re-add without its other pods. A peeked
+	// cache is used as is until an insert evicts; after that each key is
+	// looked up again, since the eviction may have dropped it.
+	var buf [walkBatchMax]peeked
+	hits := m.data.PeekInto(requestKeys, buf[:])
+	for _, h := range hits {
+		h.node.markVisited()
+	}
+	keep := m.data.Batch()
+	anyEvicted := false
+	for i := len(requestKeys) - 1; i >= 0; i-- {
+		requestKey := requestKeys[i]
+		var podCache *PodCache
+		var found bool
+		if hits[i].pc != nil {
+			if anyEvicted {
+				podCache, found = m.data.Get(requestKey)
+			} else {
+				podCache, found = hits[i].pc, true
+			}
+		}
 		if !found {
 			newPodCache := &PodCache{}
 
 			// Try to add, but use existing if another thread added it first
 			// This is a bounded retry (1) - not perfectly safe but for practical use-cases and scenarios
 			// this should be sufficient
-			contains, _ := m.data.ContainsOrAdd(requestKey, newPodCache)
+			contains, evicted := m.data.ContainsOrAdd(requestKey, newPodCache, keep)
+			anyEvicted = anyEvicted || evicted
 			if contains {
 				podCache, found = m.data.Get(requestKey)
 				if !found { // Extremely irregular workload pattern - key evicted
-					m.data.Add(requestKey, newPodCache)
+					m.data.Add(requestKey, newPodCache, keep)
 					podCache = newPodCache
 				}
 			} else {
@@ -484,29 +509,37 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 // i, so each engine key's request keys are one contiguous subslice of
 // requestKeys: a run longer than one position arises only when
 // len(requestKeys) equals n, where the subslice is exact, and every shorter
-// run takes one request key. The equal-length geometry stores subslices and
-// allocates nothing. Engine keys within one Add are distinct (per-event
-// block hashes are chained); a repeated engine key would keep only its last
-// run, where the map-based build accumulated all of them. The caller holds
-// mu.
+// run takes one request key. The mappings own their storage: requestKeys is
+// cloned once per call, so a caller reusing its buffer cannot rewrite a
+// stored mapping, and the clone replaces the per-mapping slices the
+// map-based build allocated. Each run is capped at its length, so an append
+// to a run returned to a caller allocates instead of writing the next engine
+// key's run. Engine keys within one Add are distinct
+// (per-event block hashes are chained); a repeated engine key would keep
+// only its first run, where the map-based build accumulated all of them. The
+// caller holds mu.
 func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry) {
 	e, r := len(engineKeys), len(requestKeys)
 	if e == 0 || r == 0 {
 		return
 	}
+	requestKeys = slices.Clone(requestKeys)
 	n := max(e, r)
 	var sizes EngineGeometry
 	if len(geometry) > 0 {
 		sizes = geometry[0]
 	}
-	for prev := 0; prev < n; {
-		pe := prev * e / n
-		next := prev + 1
-		for next < n && next*e/n == pe {
-			next++
+	// Runs are added last to first, as Add inserts the request keys, so the
+	// mapping LRU drops a chain's tail mappings before its head ones and an
+	// engine key stays resolvable while its request keys stay indexed.
+	for next := n; next > 0; {
+		pe := (next - 1) * e / n
+		prev := next - 1
+		for prev > 0 && (prev-1)*e/n == pe {
+			prev--
 		}
 		lo := prev * r / n
-		rks := requestKeys[lo : lo+next-prev]
+		rks := requestKeys[lo : lo+next-prev : lo+next-prev]
 		if e > r {
 			// A many:1 engine block names a request key only when it ends
 			// one, mirroring engineToRequestMapping's geometry pass.
@@ -514,11 +547,11 @@ func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, g
 				rks = append(slices.Clone(rks), EmptyBlockHash)
 			} else if sizes.valid() {
 				ri := min((pe+1)*sizes.BlockSize/sizes.CanonicalBlockSize-1, r-1)
-				rks = requestKeys[ri : ri+1]
+				rks = requestKeys[ri : ri+1 : ri+1]
 			}
 		}
 		m.engineToRequestKeys.Add(engineKeys[pe], rks)
-		prev = next
+		next = prev
 	}
 }
 
@@ -667,7 +700,7 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 
 	var emptied []BlockHash
 	for _, requestKey := range m.data.Keys() {
-		// Peek so a clear does not promote LRU recency on keys it scans.
+		// Peek so a clear does not mark the keys it scans visited.
 		podCache, found := m.data.Peek(requestKey)
 		if !found || podCache == nil {
 			continue

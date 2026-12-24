@@ -64,13 +64,14 @@ func (p *p2pPeer) String() string {
 // nil when the dispatcher left the body unread. raw is body in its JSON wire
 // form, for callers that need bytes rather than the parsed map.
 type p2pRouting struct {
-	prefill   *p2pPeer
-	source    *kvSource
-	body      map[string]any
-	raw       []byte
-	grpcReq   *vllmwire.Request
-	ecParams  map[string]any
-	encodeRan bool
+	prefill        *p2pPeer
+	source         *kvSource
+	body           map[string]any
+	raw            []byte
+	grpcReq        *vllmwire.Request
+	ecParams       map[string]any
+	encodeRan      bool
+	preparedPrompt *vllmwire.PreparedPrompt
 }
 
 // kvSource is a validated kv_transfer_params.remote_kv_source block: the peer
@@ -168,6 +169,8 @@ func (s *Server) handleP2P(w http.ResponseWriter, r *http.Request, prefillPodHos
 	// Decode request: pull KV from the prefiller's OffloadingConnector P2P tier. Original body
 	// (streaming, token limits) is preserved.
 	decodeData := maps.Clone(requestData)
+	// Only prefill reads the encoder cache; decode gets KV from prefill and a decoder without an ECConnector warns on the field.
+	delete(decodeData, reqcommon.FieldECTransferParams)
 	decodeData[reqcommon.FieldKVTransferParams] = reqcommon.RemotePrefillerParams(kvRequestID, p2p.prefill.host, p2p.prefill.port)
 	setPromptTokenIDs(decodeData[reqcommon.FieldKVTransferParams].(map[string]any), promptTokenIDs)
 
@@ -229,14 +232,16 @@ func (l *httpSequentialPDLeg) runPrefill(prefillCtx context.Context, prefillHand
 
 func (l *httpSequentialPDLeg) completePrefill(prefillCtx context.Context, w http.ResponseWriter, r *http.Request, pw *bufferedResponseWriter, prefillErr error, prefillSpan trace.Span) bool {
 	logger := log.FromContext(r.Context())
+	// A client that disconnects during prefill fails it without a prefill
+	// failure: the prefill proxy answers 502 itself before the response headers
+	// and aborts the body copy after them.
+	if prefillCtx.Err() != nil && (prefillErr != nil || isHTTPError(pw.statusCode)) {
+		logger.V(logging.DEFAULT).Info("client disconnected during prefill")
+		prefillSpan.End()
+		return false
+	}
 	if prefillErr != nil {
 		defer prefillSpan.End()
-		// The reverse proxy also aborts the prefill body copy when the client
-		// disconnects, which is not a prefill failure.
-		if prefillCtx.Err() != nil {
-			logger.V(logging.DEFAULT).Info("client disconnected during prefill")
-			return false
-		}
 		observeStageError(r.Context(), routing.StagePrefill)
 		prefillSpan.SetStatus(codes.Error, "prefill request failed")
 		logger.Error(prefillErr, "prefill request failed", "status", pw.statusCode)
@@ -305,13 +310,14 @@ func (l *httpSequentialPDLeg) serveDecode(decodeCtx context.Context, decodeWrite
 // --enable-prompt-tokens-details sends no details however many tokens were
 // cached, and the decode response is then relayed unchanged.
 func prefillCacheCounts(logger logr.Logger, body []byte) (cachedTokens, createdCacheTokens *int) {
-	var response map[string]any
+	var response struct {
+		Usage any `json:"usage"`
+	}
 	if err := json.Unmarshal(body, &response); err != nil {
-		// A type error leaves the fields decoded before it in the map.
 		logger.Error(jsonErrorForLog(err), "failed to parse prefill response; decode usage is relayed unchanged")
 		return nil, nil
 	}
-	return usage.CacheCounts(response[reqcommon.FieldUsage])
+	return usage.CacheCounts(response.Usage)
 }
 
 func (s *Server) handleP2PSequentialRequests(w http.ResponseWriter, r *http.Request, prefillBody, decodeBody []byte, prefillHost string, toolFields *toolCallingRequest, streaming bool) {

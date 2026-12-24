@@ -19,9 +19,9 @@ package requestcontrol
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 
-	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/stretchr/testify/require"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -35,7 +35,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
@@ -69,8 +68,8 @@ func TestHandleRequestSaturatedAfterFlowControlRelease(t *testing.T) {
 		map[string]fwksched.SchedulerProfile{"default": profile}))
 
 	body := []byte(`{"model":"m","prompt":"p"}`)
-	reqCtx := &handlers.RequestContext{
-		Request: &handlers.Request{
+	reqCtx := &RequestContext{
+		Request: &Request{
 			ID: "released-then-saturated",
 			Headers: map[string]string{
 				reqcommon.RequestIDHeaderKey: "released-then-saturated",
@@ -92,7 +91,7 @@ func TestHandleRequestSaturatedAfterFlowControlRelease(t *testing.T) {
 	require.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
 	require.Equal(t, string(errcommon.RequestDroppedReasonSaturated), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
 
-	resp, err := errcommon.BuildErrResponse(err, reqcommon.APITypeCompletions, "")
+	resp, err := errcommon.FormatError(err, reqcommon.APITypeCompletions, "")
 	require.NoError(t, err)
-	require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, resp.GetImmediateResponse().GetStatus().GetCode())
+	require.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
 }

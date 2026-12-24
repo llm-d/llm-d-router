@@ -366,6 +366,63 @@ func TestHandleECEncodeMetrics(t *testing.T) {
 	}
 }
 
+// A client that disconnects while an encoder holds the request makes the
+// encoder reverse proxy answer 502 itself; that 502 is not an encode failure.
+func TestHandleECEncodeClientCancel(t *testing.T) {
+	connectors := []struct {
+		name   string
+		handle func(s *Server) ecConnectorHandler
+	}{
+		{name: "ec-nixl", handle: func(s *Server) ecConnectorHandler { return s.handleECNIXL }},
+		{name: "ec-shared-storage", handle: func(s *Server) ecConnectorHandler { return s.handleECSharedStorage }},
+		{name: "ec-mooncake", handle: func(s *Server) ecConnectorHandler { return s.handleECMooncake }},
+	}
+
+	for _, c := range connectors {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			// The encoder holds the request until the client goes away.
+			encoder := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				cancel()
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
+			}))
+			defer encoder.Close()
+			encoderURL, err := url.Parse(encoder.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: encoderURL, ECMooncakePodIP: "10.0.0.9"})
+			var mu sync.Mutex
+			var logged []string
+			s.logger = funcr.New(func(prefix, args string) {
+				mu.Lock()
+				defer mu.Unlock()
+				logged = append(logged, prefix+" "+args)
+			}, funcr.Options{Verbosity: logging.TRACE})
+			s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("decode must not run after the client disconnected")
+			})
+
+			ctx, summary := withRequestSummary(ctx)
+			req := chatRequest(t, userMessageRequest(imageURLItem("https://example.com/img.jpg"))).WithContext(ctx)
+			before := snapshotStageMetrics(t)
+			c.handle(s)(httptest.NewRecorder(), withContextLogger(s, req), "", []string{encoderURL.Host}, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+			assert.Equal(t, stageMetrics{}, snapshotStageMetrics(t).delta(before))
+			assert.Empty(t, summary.failedStage)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, entry := range logged {
+				assert.NotContains(t, entry, "encoder processing failed")
+			}
+		})
+	}
+}
+
 func TestECToolCallingMetrics(t *testing.T) {
 	const fields = `"tools":[{"type":"function","function":{"name":"example","parameters":{"z":9007199254740993,"a":1}}}],"tool_choice":"auto","parallel_tool_calls":false,"response_format":{"type":"json_object"}`
 	handlers := map[string]func(*Server, http.ResponseWriter, *http.Request, string, []string, p2pRouting, reqcommon.APIType){
@@ -776,7 +833,7 @@ func TestSidecarFailureLogPrivacy(t *testing.T) {
 			s.decoderProxy = statusHandler(http.StatusOK, `{"choices":[]}`)
 			rw := httptest.NewRecorder()
 			s.runConcurrentPD(rw, withContextLogger(s, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil)),
-				[]byte(`{}`), []byte(`{}`), "prefill:8000", constants.KVConnectorSGLang, false, nil, nil)
+				[]byte(`{}`), []byte(`{}`), "prefill:8000", constants.KVConnectorSGLang, false, nil, nil, false)
 			select {
 			case <-panicLogged:
 			case <-time.After(time.Second):
@@ -821,6 +878,12 @@ func TestSidecarJSONErrorLogPrivacy(t *testing.T) {
 		for _, verbosity := range []int{logging.DEBUG, logging.TRACE} {
 			t.Run(fmt.Sprintf("%s/verbosity=%d", stage, verbosity), func(t *testing.T) {
 				badResponse := fmt.Sprintf(`{"0":{"engine_id":"engine","argument":%s}}`, numberSecret)
+				switch stage {
+				case "encoder":
+					badResponse = `{"ec_transfer_params":` + badResponse + "}"
+				case "parallel":
+					badResponse = `{"kv_transfer_params":` + badResponse + "}"
+				}
 				upstream := httptest.NewServer(statusHandler(http.StatusOK, badResponse))
 				defer upstream.Close()
 				upstreamURL, err := url.Parse(upstream.URL)
@@ -1366,7 +1429,7 @@ func TestRunConcurrentPDToolCallingMetrics(t *testing.T) {
 					done := make(chan struct{})
 					go func() {
 						defer close(done)
-						s.runConcurrentPD(rw, r, []byte(tt.prefill), []byte(tt.decode), prefillURL.Host, constants.KVConnectorSGLang, false, nil, toolFields)
+						s.runConcurrentPD(rw, r, []byte(tt.prefill), []byte(tt.decode), prefillURL.Host, constants.KVConnectorSGLang, false, nil, toolFields, false)
 					}()
 					select {
 					case <-done:
@@ -1444,7 +1507,7 @@ func TestRunConcurrentPDMetrics(t *testing.T) {
 			before := snapshotStageMetrics(t)
 			body := []byte(`{"model":"m","messages":[]}`)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(body))
-			s.runConcurrentPD(tt.client(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil)
+			s.runConcurrentPD(tt.client(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil, false)
 
 			// Prefill runs in a goroutine; wait for its sample so it cannot leak
 			// into a later test's delta.
@@ -1484,7 +1547,7 @@ func TestRunConcurrentPDDecodeAbortMetrics(t *testing.T) {
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
-		s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, toolFields)
+		s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, toolFields, false)
 	}()
 	assert.Equal(t, http.ErrAbortHandler, recovered, "abort panic must propagate")
 
@@ -1731,6 +1794,92 @@ func TestSequentialPrefillClientDisconnectMidBody(t *testing.T) {
 	}
 }
 
+// A client that disconnects before the prefill response arrives makes the
+// reverse proxy answer 502 itself; that 502 is not a prefill failure.
+func TestSequentialPrefillClientCancelBeforePrefillResponse(t *testing.T) {
+	for name, handle := range sequentialPrefillHandlers {
+		t.Run(name, func(t *testing.T) {
+			spans := tracetest.NewSpanRecorder()
+			useTracerProviderForTest(t, sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+
+			received := make(chan struct{}, 1)
+			prefill := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case received <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+			}))
+			defer prefill.Close()
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: prefillURL})
+			var mu sync.Mutex
+			var logged []string
+			s.logger = funcr.New(func(prefix, args string) {
+				mu.Lock()
+				defer mu.Unlock()
+				logged = append(logged, prefix+" "+args)
+			}, funcr.Options{Verbosity: logging.TRACE})
+			s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("decode must not run after the client disconnected")
+			})
+			handled := make(chan struct{})
+			sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(handled)
+				handle(s, w, withContextLogger(s, r), prefillURL.Host)
+			}))
+			defer sidecar.Close()
+
+			before := snapshotStageMetrics(t)
+			raw, err := json.Marshal(textChatBody())
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, sidecar.URL+reqcommon.PathChatCompletions, bytes.NewReader(raw))
+			require.NoError(t, err)
+			go func() {
+				if resp, err := sidecar.Client().Do(req); err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+
+			select {
+			case <-received:
+			case <-time.After(5 * time.Second):
+				t.Fatal("prefill did not receive the request")
+			}
+			cancel()
+			select {
+			case <-handled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("sidecar handler did not return after the client disconnected")
+			}
+
+			assert.Equal(t, stageMetrics{prefillCount: 1}, snapshotStageMetrics(t).delta(before))
+			mu.Lock()
+			defer mu.Unlock()
+			for _, entry := range logged {
+				assert.NotContains(t, entry, "prefill request failed")
+				assert.NotContains(t, entry, `"msg"="prefill failed"`)
+			}
+			// Shared storage does not start a prefill span.
+			if name == "p2p" {
+				var prefillSpan sdktrace.ReadOnlySpan
+				for _, span := range spans.Ended() {
+					if span.Name() == "prefill" {
+						prefillSpan = span
+					}
+				}
+				require.NotNil(t, prefillSpan, "the prefill span must end")
+				assert.Equal(t, codes.Unset, prefillSpan.Status().Code)
+			}
+		})
+	}
+}
+
 func TestHandleNIXLV2SerialInterruptedPrefillErrorRetry(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -1897,6 +2046,95 @@ func TestHandleNIXLV2SerialPrefillTimeout(t *testing.T) {
 			if tt.wantCode == http.StatusGatewayTimeout {
 				assert.Contains(t, rw.Body.String(), "prefill request timed out after 100ms")
 			}
+		})
+	}
+}
+
+// A decoder that accepts a streaming request and never sends its response
+// headers must not hold the request: the sidecar answers 504 marked as a decode
+// failure.
+func TestHandleNIXLV2SerialDecodeHeaderTimeout(t *testing.T) {
+	const timeout = 10 * time.Millisecond
+	prefill := httptest.NewServer(statusHandler(http.StatusOK, `{"kv_transfer_params":{}}`))
+	defer prefill.Close()
+	prefillURL, err := url.Parse(prefill.URL)
+	require.NoError(t, err)
+	// The decoder holds its headers until the sidecar cancels the request.
+	decoder := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	defer decoder.Close()
+	decoderURL, err := url.Parse(decoder.URL)
+	require.NoError(t, err)
+
+	s := NewProxy(Config{Port: "0", DecoderURL: decoderURL, DecodeHeaderTimeout: timeout})
+	s.logger = log.Log
+	s.decoderProxy = s.createDecoderProxyHandler(decoderURL, false)
+
+	before := snapshotStageMetrics(t)
+	body := textChatBody()
+	body["stream"] = true
+	req := chatRequest(t, body)
+	// The deadline ends the request only if the header timeout never fires.
+	reqCtx, cancel := context.WithTimeout(context.WithValue(req.Context(), http.ServerContextKey, &http.Server{}), 10*time.Second)
+	defer cancel()
+	ctx, summary := withRequestSummary(reqCtx)
+	req = req.WithContext(ctx)
+	rw := httptest.NewRecorder()
+	s.handleNIXLV2(stampFailedStage(rw, summary), req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+	assert.Equal(t, http.StatusGatewayTimeout, rw.Code, rw.Body.String())
+	assert.Equal(t, routing.StageDecode, rw.Header().Get(routing.FailedStageHeader))
+	assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, snapshotStageMetrics(t).delta(before))
+	assert.Contains(t, rw.Body.String(), "decode response headers timed out after 10ms")
+}
+
+// Only a streaming decode waits for its response headers under the timeout. The
+// non-streaming row runs with a 1ns timeout, so it would answer 504 if the
+// timer were armed for it.
+func TestHandleNIXLV2SerialDecodeHeaderTimeoutNotApplied(t *testing.T) {
+	tests := []struct {
+		name    string
+		stream  bool
+		timeout time.Duration
+	}{
+		{name: "streaming_headers_in_time", stream: true, timeout: time.Minute},
+		{name: "non_streaming", timeout: time.Nanosecond},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prefill := httptest.NewServer(statusHandler(http.StatusOK, `{"kv_transfer_params":{}}`))
+			defer prefill.Close()
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+			decoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			}))
+			defer decoder.Close()
+			decoderURL, err := url.Parse(decoder.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: decoderURL, DecodeHeaderTimeout: tt.timeout})
+			s.logger = log.Log
+			s.decoderProxy = s.createDecoderProxyHandler(decoderURL, false)
+
+			before := snapshotStageMetrics(t)
+			body := textChatBody()
+			body["stream"] = tt.stream
+			req := chatRequest(t, body)
+			ctx, summary := withRequestSummary(context.WithValue(req.Context(), http.ServerContextKey, &http.Server{}))
+			req = req.WithContext(ctx)
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(stampFailedStage(rw, summary), req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+			assert.Equal(t, http.StatusOK, rw.Code, rw.Body.String())
+			assert.Equal(t, routing.StageNonePrefilled, rw.Header().Get(routing.FailedStageHeader))
+			assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1}, snapshotStageMetrics(t).delta(before))
+			assert.Contains(t, rw.Body.String(), "data: [DONE]")
 		})
 	}
 }
@@ -3052,6 +3290,10 @@ func TestHandleNIXLV2ParallelToolCallingMetrics(t *testing.T) {
 			prefillStarted := make(chan struct{})
 			prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, err := io.ReadAll(r.Body)
+				if tt.missingReplica && err != nil {
+					// The failed decode cancels prefill, which can cut its request body short.
+					return
+				}
 				assert.NoError(t, err)
 				prefillBodies <- raw
 				close(prefillStarted)

@@ -35,12 +35,8 @@ import (
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 )
 
-const (
-	// PluginType is the registered type name of the token forwarding plugin.
-	PluginType = "forward-prompt-token-ids"
-
-	fieldSuffix = "suffix"
-)
+// PluginType is the registered type name of the token forwarding plugin.
+const PluginType = "forward-prompt-token-ids"
 
 var (
 	_ fwkrh.PreRequest      = &Plugin{}
@@ -222,7 +218,7 @@ func (p *Plugin) forwardChat(ctx context.Context, request *scheduling.InferenceR
 // and echo and suffix requests, whose responses or rendering depend on the prompt text.
 func (p *Plugin) forwardCompletions(body *fwkrequest.InferenceRequestBody,
 	payload fwkrequest.PayloadMap, ids []uint32) {
-	if len(body.Completions.Prompt.TokenIDs) > 0 || hasField(payload, commonrequest.FieldEcho) || hasField(payload, fieldSuffix) {
+	if len(body.Completions.Prompt.TokenIDs) > 0 || hasField(payload, commonrequest.FieldEcho) || hasField(payload, commonrequest.FieldSuffix) {
 		return
 	}
 	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {

@@ -68,10 +68,11 @@ const (
 	UpstreamOmniStage         = "omni-stage"
 )
 
-// Result label values for conditional_decode_probes_total. Served covers 2xx/3xx
-// (the worker answered the request inline). Deferred is exactly HTTP 412 (cache
-// miss, pipeline continues). Error covers any other 4xx/5xx: the worker's
-// response is still streamed to the client, but the outcome is not a hit.
+// Result label values for conditional_decode_probes_total. Deferred is a cache
+// miss, as the conditional-decode step defines it (pipeline continues). Served
+// covers any other 2xx/3xx (the worker answered the request inline). Error
+// covers any other 4xx/5xx: the worker's response is still streamed to the
+// client, but the outcome is not a hit.
 // TransportError covers a round-trip failure before headers arrive
 // (connection refused, timeout, TCP reset); no worker response was received
 // and the proxy answered the client 502.
@@ -85,7 +86,8 @@ const (
 // Result label values for force_stream_total, one per candidate outcome. The
 // forced outcome is a reassembled reply; the fallback_* outcomes and error_ceiling
 // take the non-forced pass-through; error_upstream and error_transport are also
-// classified by step_errors_total. The metric's Help string is the canonical
+// classified by step_errors_total; error_after_commit is an incremental reply
+// whose connection was aborted. The metric's Help string is the canonical
 // description of what each value means.
 const (
 	ForceStreamResultForced              = "forced"
@@ -98,6 +100,7 @@ const (
 	ForceStreamResultErrorCeiling        = "error_ceiling"
 	ForceStreamResultErrorUpstream       = "error_upstream"
 	ForceStreamResultErrorTransport      = "error_transport"
+	ForceStreamResultErrorAfterCommit    = "error_after_commit"
 )
 
 // Route label values for orchestration_overhead_seconds. These name the
@@ -136,6 +139,22 @@ const (
 // CountBuckets is a small-integer histogram ladder for per-request counts
 // (encode fan-out, media item inventory).
 var CountBuckets = []float64{0, 1, 2, 4, 8, 16, 32, 64, 128, 256}
+
+// Label values for the async-broker traffic mirroring metrics.
+const (
+	MirrorStatusMirrored         = "mirrored"
+	MirrorStatusEnqueueError     = "enqueue_error"
+	MirrorStatusSkippedStreaming = "skipped_streaming"
+	MirrorStatusSkippedSampling  = "skipped_sampling"
+
+	MirrorPoolPrimary = "primary"
+	MirrorPoolShadow  = "shadow"
+
+	MirrorStoreSuccess         = "success"
+	MirrorStoreUpstreamError   = "upstream_error"
+	MirrorStoreError           = "store_error"
+	MirrorStoreSkippedOversize = "skipped_oversize"
+)
 
 var (
 	modelLabel     = []string{"model_name"}
@@ -202,6 +221,11 @@ func allCollectors() []resettableCollector {
 		responseSize,
 		promptTokenMismatchTotal,
 		bodyFieldsSanitizedTotal,
+		mirrorRequestsTotal,
+		mirrorResultsStoredTotal,
+		mirrorShadowDuration,
+		mirrorEvalEvictedTotal,
+		mirrorInflight,
 	}
 }
 

@@ -528,6 +528,7 @@ func appendMultimodalEntry(reqCtx *pipeline.RequestContext, modality reqcommon.M
 	reqCtx.MultimodalEntries = append(reqCtx.MultimodalEntries, pipeline.MultimodalEntry{
 		Modality: modality,
 	})
+	reqCtx.PreTokenized = nil
 }
 
 func (s *ReplaceMediaURLsStep) download(ctx context.Context, rawURL string, modality reqcommon.Modality) (data []byte, contentType string, err error) {
