@@ -260,6 +260,15 @@ func TestTLSFactoryValidation(t *testing.T) {
 		assert.Nil(t, s.listener)
 	})
 
+	t.Run("new_p2p_syncer_stays_plaintext", func(t *testing.T) {
+		s := newP2PSyncer(t.Context(), "p2p-default", "epp-0", "127.0.0.1:0", freePort, 30*time.Second, 100*time.Millisecond)
+		t.Cleanup(s.close)
+		assert.Equal(t, "p2p-default", s.TypedName().Name)
+		assert.Equal(t, freePort, s.port)
+		assert.Nil(t, s.tls)
+		assert.Nil(t, s.listener)
+	})
+
 	t.Run("valid_spiffe_opens_no_port_or_watcher", func(t *testing.T) {
 		t.Setenv("NAMESPACE", testNamespace)
 		_, before := goroutineStacks()
