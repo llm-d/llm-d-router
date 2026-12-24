@@ -148,7 +148,6 @@ verify_coordinator_frontend() {
 
 # Running tests cases
 echo "Running helm template command for llm-d-router-gateway chart..."
-# Loop through the keys of the associative array
 # Fails the gateway perRole case ${key} when the rendered value of $1 is not $3.
 expect_per_role() {
   if [ "$2" != "$3" ]; then
@@ -157,6 +156,7 @@ expect_per_role() {
   fi
 }
 
+# Loop through the keys of the associative array
 for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   echo "Running test: ${key}"
   output_dir="${SCRIPT_ROOT}/bin/llm-d-router-gateway-${key}"
@@ -243,11 +243,8 @@ release-name-prefill InferencePool/release-name: x-llm-d-epp-profile=prefill${us
     expect_per_role "the Roles" "$("${YQ}" -N 'select(.kind == "Role") | .metadata.name' "${output_dir}/llm-d-router-gateway/templates/rbac.yaml" | sort | tr '\n' ' ')" "release-name-decode-epp-non-sa release-name-decode-epp-sa release-name-prefill-epp-non-sa release-name-prefill-epp-sa "
     for role in prefill decode; do
       # Each EPP watches the pool of its role and has the scheduling profile of its role only.
-      if ! "${YQ}" -N "select(.kind == \"Deployment\" and .metadata.name == \"release-name-${role}-epp\") | .spec.template.spec.containers[0].args | join(\" \")" "${epp_yaml}" | grep -Eq -- "--pool-name[ =]release-name-${role}( |$)" \
-        || [ "$("${YQ}" "select(.kind == \"ConfigMap\" and .metadata.name == \"release-name-${role}-epp\") | .data[\"default-plugins.yaml\"]" "${epp_yaml}" | "${YQ}" '.schedulingProfiles | map(.name) | join(",")')" != "${role}" ]; then
-        echo "Validation failed: the ${role} EPP does not watch the pool, or has not only the profile, of its role for test: ${key}"
-        exit 1
-      fi
+      expect_per_role "the --pool-name of the ${role} EPP" "$("${YQ}" -N "select(.kind == \"Deployment\" and .metadata.name == \"release-name-${role}-epp\") | .spec.template.spec.containers[0].args | join(\" \")" "${epp_yaml}" | grep -o -- '--pool-name[ =][^ ]*' | sed 's/.*[ =]//')" "release-name-${role}"
+      expect_per_role "the scheduling profiles of the ${role} EPP" "$("${YQ}" "select(.kind == \"ConfigMap\" and .metadata.name == \"release-name-${role}-epp\") | .data[\"default-plugins.yaml\"]" "${epp_yaml}" | "${YQ}" '.schedulingProfiles | map(.name) | join(",")')" "${role}"
     done
     # Each call goes to the pool of its role. The decode pool also takes the calls of a role that is not enabled.
     route_backends=$("${YQ}" -N 'select(.kind == "HTTPRoute") | .metadata.name + " " + .spec.rules[0].backendRefs[0].kind + "/" + .spec.rules[0].backendRefs[0].name + " [" + ([.spec.rules[0].matches[] | (.headers // []) | map(.name + "=" + .value) | join("&")] | unique | join(",")) + "]"' "${output_dir}/llm-d-router-gateway/templates/httproute.yaml" | LC_ALL=C sort)
@@ -1261,6 +1258,9 @@ expect_reject llm-d-router-gateway '.Values.router.coordinator.roles.decode.epp 
 # The gateway chart requires the labels of the model server pods also when each pool adds the label of its role.
 expect_reject llm-d-router-gateway '.Values.router.modelServers.matchLabels is required' \
   ${coordinator_gateway_flags/--set router.modelServers.matchLabels.app=llm-instance-gateway/} "${per_role_flags[@]}"
+# In the single topology, an EPP without the pool of the chart needs no labels: a discovery plugin can supply the endpoints, and the EPP rejects an --endpoint-selector with one.
+"${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" --set router.inferencePool.create=false --set router.modelServers.type=vllm > /dev/null \
+  || { echo "The single topology rejected router.inferencePool.create=false without router.modelServers.matchLabels"; exit 1; }
 # Each reader of a per-role pool uses the name of the InferencePool, which comes from the cut base name. An enabled encode role has its pool.
 per_role_pool_query='select(.kind == "HTTPRoute" and .spec.rules[0].backendRefs[0].kind == "InferencePool") | (.spec.rules[0].matches[0].headers[] | select(.name == "x-llm-d-epp-profile") | .value) + "=" + .spec.rules[0].backendRefs[0].name'
 key=coordinator-per-role-long-name
