@@ -6,7 +6,8 @@ The precise prefix producer can publish request block identities for a local
 input-capacity model. The in-flight producer tracks their reference counts from
 dispatch until stream completion or request-state eviction. First-token handling
 keeps input blocks registered during decode. Full blocks shared by requests on
-the same endpoint are counted once; each partial final block is private.
+the same endpoint are counted once; each partial final block is private. vLLM
+requests that skip prefix-cache reads count their entire input as private blocks.
 
 Enable the following parameters on the existing plugin instances:
 

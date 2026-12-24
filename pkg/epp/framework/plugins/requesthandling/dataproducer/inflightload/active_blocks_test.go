@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -79,6 +81,35 @@ func TestActiveBlocksIdleCacheAndSharedBlocks(t *testing.T) {
 	snapshot = p.observeActiveBlocks(ep, incoming)
 	require.Zero(t, snapshot.SharedInputBlocks, "hashes from distinct models cannot share capacity")
 	require.Equal(t, int64(40), snapshot.AdditionalInputBlocks)
+}
+
+func TestActiveBlocksSkipPrefixCacheChargesFullPrompt(t *testing.T) {
+	p := newTestProducer(t)
+	p.trackActiveBlockShadow = true
+	p.addEstimatedOutputTokens = false
+	ep := newStubSchedulingEndpoint("shadow")
+	ep.Put(p.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(2, 2, 16).
+		WithPromptBlocks(shadowPrompt([]kvblock.BlockHash{1, 2}, 32, 2)))
+	first := makeTokenRequest("first", 32)
+	lease := p.reserveActiveBlocks(ep.GetMetadata().ID.String(), first, ep)
+	t.Cleanup(lease.release)
+
+	incoming := makeBodyRequest("incoming", 32, reqcommon.APITypeVLLMGenerate, fwkrequest.PayloadMap{
+		reqcommon.FieldSamplingParams: map[string]any{reqcommon.FieldSkipReadingPrefixCache: true},
+	})
+	require.True(t, requestSkipsPrefixCache(incoming))
+	require.NoError(t, p.Produce(context.Background(), incoming, []fwksched.Endpoint{ep}))
+	raw, ok := ep.Get(p.uncachedRequestTokensDk)
+	require.True(t, ok)
+	impact := raw.(*attrconcurrency.UncachedRequestTokens)
+	require.Equal(t, int64(32), impact.Tokens)
+	require.Empty(t, impact.ActiveBlockShadow.Reason)
+	require.Equal(t, int64(2), impact.ActiveBlockShadow.AdditionalInputBlocks)
+	skipped := p.reserveActiveBlocks(ep.GetMetadata().ID.String(), incoming, ep)
+	t.Cleanup(skipped.release)
+	require.Equal(t, int64(4), p.observeActiveBlocks(ep, makeTokenRequest("next", 32)).ActiveInputBlocks)
+	skipped.release()
+	require.Equal(t, int64(2), p.observeActiveBlocks(ep, makeTokenRequest("next", 32)).ActiveInputBlocks)
 }
 
 func TestActiveBlocksLifecycle(t *testing.T) {

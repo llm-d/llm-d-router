@@ -190,12 +190,19 @@ func (p *InFlightLoadProducer) reserveActiveBlocks(eid string, request *fwksched
 	}
 	if blocks != nil {
 		r.blockSize = blocks.BlockSizeTokens
-		r.keys = make([]activeBlockKey, len(blocks.Keys))
-		for i, hash := range blocks.Keys {
-			r.keys[i] = activeBlockKey{request.TargetModel, blocks.BlockSizeTokens, hash}
-		}
-		if blocks.InputTokens%blocks.BlockSizeTokens != 0 {
-			r.private = 1
+		if requestSkipsPrefixCache(request) && endpointRunsVLLM(endpoint) {
+			r.private = int64(blocks.InputTokens / blocks.BlockSizeTokens)
+			if blocks.InputTokens%blocks.BlockSizeTokens != 0 {
+				r.private++
+			}
+		} else {
+			r.keys = make([]activeBlockKey, len(blocks.Keys))
+			for i, hash := range blocks.Keys {
+				r.keys[i] = activeBlockKey{request.TargetModel, blocks.BlockSizeTokens, hash}
+			}
+			if blocks.InputTokens%blocks.BlockSizeTokens != 0 {
+				r.private = 1
+			}
 		}
 	}
 	l.mu.Lock()
@@ -258,10 +265,13 @@ func (p *InFlightLoadProducer) observeActiveBlocks(endpoint fwksched.Endpoint, r
 	if blocks.InputTokens%blocks.BlockSizeTokens != 0 {
 		result.RequestInputBlocks++
 	}
-	result.CachedBlocks = int64(blocks.CachedGPUBlocks)
+	skipsCache := requestSkipsPrefixCache(request) && endpointRunsVLLM(endpoint)
+	if !skipsCache {
+		result.CachedBlocks = int64(blocks.CachedGPUBlocks)
+	}
 	result.CachedNotActiveBlocks = result.CachedBlocks
 	for i, hash := range blocks.Keys {
-		if l != nil && l.refs[activeBlockKey{request.TargetModel, blocks.BlockSizeTokens, hash}] > 0 {
+		if !skipsCache && l != nil && l.refs[activeBlockKey{request.TargetModel, blocks.BlockSizeTokens, hash}] > 0 {
 			result.SharedInputBlocks++
 			if i < blocks.CachedGPUBlocks {
 				result.CachedNotActiveBlocks--
