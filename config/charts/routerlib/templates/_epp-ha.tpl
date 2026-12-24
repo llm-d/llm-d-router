@@ -105,14 +105,12 @@ The priority-routing StatefulSet sized above its single-pod default. Each field 
 larger value is the operator's.
 */}}
 {{- define "llm-d-router.priorityRouting.multiReplicaSizing" -}}
-{{- $pr := include "llm-d-router.priorityRouting.values" . | fromYaml -}}
-{{- if or (gt ($pr.primaryReplicas | default 1 | int) 1) (gt ($pr.standbyReplicas | default 1 | int) 1) }}true{{ end -}}
+{{- if or (gt (include "llm-d-router.priorityRouting.primaryReplicas" . | int) 1) (gt (include "llm-d-router.priorityRouting.standbyReplicas" . | int) 1) }}true{{ end -}}
 {{- end -}}
 
 {{/* The GKE preferred-backends StatefulSet sized above its single-pod default. */}}
 {{- define "llm-d-router.gkePreferredBackends.multiReplicaSizing" -}}
-{{- $pb := include "llm-d-router.gkePreferredBackends.values" . | fromYaml -}}
-{{- if or (gt ($pb.preferredReplicas | default 1 | int) 1) (gt ($pb.defaultReplicas | default 1 | int) 1) }}true{{ end -}}
+{{- if or (gt (include "llm-d-router.gkePreferredBackends.preferredReplicas" . | int) 1) (gt (include "llm-d-router.gkePreferredBackends.defaultReplicas" . | int) 1) }}true{{ end -}}
 {{- end -}}
 
 {{/*
@@ -255,7 +253,9 @@ from the stored release values rather than carrying one forward into the next up
   {{- if eq $explicit "true" -}}
     {{- fail (printf "router.epp.flags.ha-enable-leader-election=true contradicts router.epp.haMode=%s. %s" $mode $flagHint) -}}
   {{- end -}}
-  {{- if ne $replicas 1 -}}
+  {{- /* int reads 1.5 and true as 1, the one count these modes accept, so the raw value decides. */ -}}
+  {{- $replicasValid := or (kindIs "invalid" $rawReplicas) (regexMatch "^[0-9]+$" (toString $rawReplicas)) -}}
+  {{- if or (not $replicasValid) (ne $replicas 1) -}}
     {{- $fields := ternary "router.proxy.priorityRouting.primaryReplicas and router.proxy.priorityRouting.standbyReplicas" "provider.gke.preferredBackends.preferredReplicas and provider.gke.preferredBackends.defaultReplicas" (eq $mode "priority-routing") -}}
     {{- /* The raw value, because a non-numeric one reads as 0 and would be reported as one. */ -}}
     {{- fail (printf "router.epp.replicas=%v does not size the EPP StatefulSet of router.epp.haMode=%s. Set %s, and remove router.epp.replicas or set it to 1 for helm upgrade --reuse-values." $rawReplicas $mode $fields) -}}

@@ -331,11 +331,20 @@ EOF
   fi
   render "${sts_mode[@]}"
   render "${sts_mode[@]}" --set router.epp.replicas=1
-  # default reads 0 as absent, so a count the operator set reaches the check as itself.
-  for sts_replicas in 0 2; do
+  "${YQ}" -n 'setpath(["router","epp","replicas"]; null)' > "${TEMP_DIR}/epp-null.yaml"
+  render "${sts_mode[@]}" -f "${TEMP_DIR}/epp-null.yaml"
+  # default reads 0 as absent, and int reads 1.5 and true as 1, so the raw value reaches the check.
+  for sts_replicas in 0 2 -1 true; do
     assert_rejected "router.epp.replicas=${sts_replicas} does not size the EPP StatefulSet" \
       "${sts_mode[@]}" --set "router.epp.replicas=${sts_replicas}"
   done
+  for sts_replicas in 1.5 abc; do
+    assert_rejected "router.epp.replicas=${sts_replicas} does not size the EPP StatefulSet" \
+      "${sts_mode[@]}" --set-string "router.epp.replicas=${sts_replicas}"
+  done
+  "${YQ}" -n 'setpath(["router","epp","replicas"]; 1.5)' > "${TEMP_DIR}/epp-float.yaml"
+  assert_rejected 'router.epp.replicas=1.5 does not size the EPP StatefulSet' \
+    "${sts_mode[@]}" -f "${TEMP_DIR}/epp-float.yaml"
   assert_rejected 'ha-enable-leader-election=true contradicts router.epp.haMode' \
     "${sts_mode[@]}" --set router.epp.flags.ha-enable-leader-election=true
   for sts_count in 0 -1 abc 1.5; do
@@ -352,6 +361,15 @@ EOF
       "${sts_mode[@]}" -f "${TEMP_DIR}/float.yaml"
   done
   render "${sts_mode[@]}" --set "${sts_primary}=2" --set "${sts_standby}=3"
+  # A mode that renders no StatefulSet still reads the sizing fields, to decide whether the release
+  # carries a size that no other mode delivers, so a count that is not one reaches the check there.
+  for sizing_field in router.proxy.priorityRouting.primaryReplicas router.proxy.priorityRouting.standbyReplicas \
+    provider.gke.preferredBackends.preferredReplicas provider.gke.preferredBackends.defaultReplicas; do
+    for sizing_count in 0 1.5; do
+      assert_rejected "${sizing_field} must be a whole number of at least 1" \
+        --set-string "${sizing_field}=${sizing_count}"
+    done
+  done
   # default reads false and 0 as absent, so the kind of haMode is checked before its value.
   for ha_mode in true false 3 0 invalid; do
     assert_rejected 'router.epp.haMode must be one of' --set "router.epp.haMode=${ha_mode}"
