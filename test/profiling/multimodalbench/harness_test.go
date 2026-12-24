@@ -17,7 +17,8 @@ limitations under the License.
 // Package multimodalbench compares Coordinator + ext_proc against linked
 // in-process proxy routing (pkg/epp/proxy) on large multimodal payloads
 // (1 MiB, 16 MiB, and 64 MiB), reporting TTFT, process CPU, allocations,
-// and the live heap while a request is in flight.
+// and the live heap while a request is in flight. It also compares them on
+// concurrent chat requests with a long streamed response.
 package multimodalbench
 
 import (
@@ -82,6 +83,8 @@ const (
 	benchMemoryLimit    = 1 << 30
 	benchBodyTimeout    = 30 * time.Second
 	benchRequestTimeout = 60 * time.Second
+
+	contentChunkInterval = 2 * time.Millisecond
 )
 
 type topologyKind string
@@ -114,6 +117,15 @@ func buildMultimodalChatBody(targetBytes int) []byte {
 	}
 	buf = append(buf, suffix...)
 	return buf
+}
+
+// buildChatBody returns a valid OpenAI /v1/chat/completions JSON body with a
+// text prompt padded to targetBytes.
+func buildChatBody(targetBytes int) []byte {
+	const prefix = `{"model":"` + benchModelName + `","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"`
+	const suffix = `"}]}`
+	text := strings.Repeat("lorem ipsum ", targetBytes/len("lorem ipsum ")+1)
+	return []byte(prefix + text[:max(targetBytes-len(prefix)-len(suffix), 1)] + suffix)
 }
 
 // benchDirector routes every scheduled request to a single mock worker pod.
@@ -149,11 +161,15 @@ func (d *benchDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 // mockWorkerStats tracks request counts and body bytes received by the worker.
 // When onBody is set, the worker calls it after it reads a request body and
 // before it answers, while the rest of the path still holds the request.
+// When contentChunks is set, the worker streams that many content chunks at
+// contentChunkInterval instead of one.
 type mockWorkerStats struct {
 	prefillHits atomic.Int64
 	decodeHits  atomic.Int64
 	lastBytes   atomic.Int64
 	onBody      atomic.Pointer[func()]
+
+	contentChunks atomic.Int64
 }
 
 func startMockWorker(tb testing.TB) (*httptest.Server, *fwkdl.EndpointMetadata, *mockWorkerStats) {
@@ -190,9 +206,14 @@ func startMockWorker(tb testing.TB) (*httptest.Server, *fwkdl.EndpointMetadata, 
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
-		_, _ = io.WriteString(w, sseChunk1)
-		if flusher != nil {
-			flusher.Flush()
+		for i := range max(stats.contentChunks.Load(), 1) {
+			if i > 0 {
+				time.Sleep(contentChunkInterval)
+			}
+			_, _ = io.WriteString(w, sseChunk1)
+			if flusher != nil {
+				flusher.Flush()
+			}
 		}
 		_, _ = io.WriteString(w, sseChunk2)
 		_, _ = io.WriteString(w, sseDone)

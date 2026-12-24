@@ -17,11 +17,17 @@ limitations under the License.
 package multimodalbench
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"net/http"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 func TestMultimodalTopologies(t *testing.T) {
@@ -56,6 +62,35 @@ func TestMultimodalTopologies(t *testing.T) {
 				}
 				if got := h.stats.lastBytes.Load(); got < int64(len(body)) {
 					t.Fatalf("worker received truncated body: got %d bytes, input was %d", got, len(body))
+				}
+			})
+		}
+	}
+}
+
+func TestStreamedChatTopologies(t *testing.T) {
+	const contentChunks = 8
+	body := buildChatBody(4 << 10)
+	for _, mode := range []routingMode{modePassthrough, modeDecode} {
+		for _, topo := range []topologyKind{topologyExtProc, topologyLinked} {
+			t.Run(string(mode)+"_"+string(topo), func(t *testing.T) {
+				h := startHarness(t, topo, mode)
+				h.stats.contentChunks.Store(contentChunks)
+				resp, err := h.client.Post(h.baseURL+reqcommon.PathChatCompletions, "application/json", bytes.NewReader(body))
+				if err != nil {
+					t.Fatalf("request failed: %v", err)
+				}
+				defer func() { _ = resp.Body.Close() }()
+				got, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatalf("read response: %v", err)
+				}
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status: got %d want %d: %s", resp.StatusCode, http.StatusOK, got)
+				}
+				// The usage chunk and the [DONE] line follow the content chunks.
+				if n, want := bytes.Count(got, []byte("data: ")), contentChunks+2; n != want {
+					t.Fatalf("SSE data lines: got %d want %d", n, want)
 				}
 			})
 		}
@@ -156,4 +191,75 @@ func liveHeapMiB(b *testing.B, h *benchHarness, body []byte) float64 {
 		return 0
 	}
 	return float64(peak-base.HeapAlloc) / (1 << 20)
+}
+
+// BenchmarkStreamedChatRequest compares ext_proc against in-process linked
+// routing on 4 KiB chat requests with a response of 128 content chunks, 16
+// requests at a time, reporting median and p99 TTFT and process CPU time per
+// request.
+func BenchmarkStreamedChatRequest(b *testing.B) {
+	const (
+		contentChunks = 128
+		concurrency   = 16
+	)
+	body := buildChatBody(4 << 10)
+
+	for _, mode := range []routingMode{modePassthrough, modeDecode} {
+		for _, topo := range []topologyKind{topologyExtProc, topologyLinked} {
+			b.Run(string(mode)+"/"+string(topo), func(b *testing.B) {
+				h := startHarness(b, topo, mode)
+				h.stats.contentChunks.Store(contentChunks)
+				// Warm up TCP/gRPC connections before timing.
+				if _, err := runStreamedChats(h, body, concurrency, concurrency); err != nil {
+					b.Fatalf("warmup requests: %v", err)
+				}
+
+				b.ReportAllocs()
+				cpuStart, cpuOK := processCPUTime()
+				b.ResetTimer()
+				ttfts, err := runStreamedChats(h, body, b.N, concurrency)
+				b.StopTimer()
+				cpuEnd, _ := processCPUTime()
+				if err != nil {
+					b.Fatalf("request failed: %v", err)
+				}
+
+				slices.Sort(ttfts)
+				b.ReportMetric(ms(ttfts[len(ttfts)/2]), "ttft-p50-ms")
+				b.ReportMetric(ms(ttfts[(len(ttfts)*99-1)/100]), "ttft-p99-ms")
+				if cpuOK {
+					b.ReportMetric(ms(cpuEnd-cpuStart)/float64(b.N), "cpu-ms/op")
+				}
+			})
+		}
+	}
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000.0 }
+
+// runStreamedChats sends n requests, at most concurrency at a time, and returns
+// the TTFT of each one and the first error.
+func runStreamedChats(h *benchHarness, body []byte, n, concurrency int) ([]time.Duration, error) {
+	ttfts := make([]time.Duration, n)
+	errs := make([]error, n)
+	next := make(chan int)
+	var wg sync.WaitGroup
+	for range min(n, concurrency) {
+		wg.Go(func() {
+			for i := range next {
+				ttfts[i], _, errs[i] = doStreamingRequest(context.Background(), h.client, h.baseURL, body)
+			}
+		})
+	}
+	for i := range n {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return ttfts, nil
 }
