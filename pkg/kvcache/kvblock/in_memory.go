@@ -140,6 +140,8 @@ type InMemoryIndex struct {
 	entries    atomic.Int64
 	entrySlots atomic.Int64
 	truncated  atomic.Int64
+	// gaugesLeft is set by LeaveResidencyGauges.
+	gaugesLeft bool
 }
 
 // onKeyEvicted accounts a main-store LRU eviction. Remove fires the same

@@ -192,6 +192,8 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 	if err != nil {
 		return fmt.Errorf("build EPP engine: %w", err)
 	}
+	defer engine.CloseCrossReplicaSyncers(eng.PluginHandle())
+
 	// Passthrough calls carry no trust token, so the engine drops a client
 	// copy of a protected routing header on them.
 	if len(cfg.coordinator.Pipeline.Steps) > 0 {

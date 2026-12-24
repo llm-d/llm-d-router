@@ -347,6 +347,13 @@ func Load(path string) (*Config, error) {
 		cfg.DeprecatedKeys = append(cfg.DeprecatedKeys, "server.write_timeout")
 	}
 
+	if cfg.Server.DrainTimeout < 0 {
+		return nil, fmt.Errorf("server.drain_timeout must be non-negative, got %s", cfg.Server.DrainTimeout)
+	}
+	if cfg.Server.ShutdownTimeout < 0 {
+		return nil, fmt.Errorf("server.shutdown_timeout must be non-negative, got %s", cfg.Server.ShutdownTimeout)
+	}
+
 	if cfg.Gateway.AuthSecretEnv != "" && cfg.Gateway.AuthSecretFile != "" {
 		return nil, errors.New("gateway.auth_secret_env and gateway.auth_secret_file cannot both be set")
 	}

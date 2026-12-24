@@ -197,7 +197,9 @@ func (s *P2PSyncer) applyLeavingV2(replica string, streamSeq uint64, now time.Ti
 	delete(s.peers, replica)
 	for key, byEndpoint := range s.received {
 		for endpointID := range byEndpoint {
-			s.applyDeletesLocked(key, replica, byEndpoint, []string{endpointID}, now)
+			if s.applyDeleteLocked(replica, byEndpoint, endpointID, now) {
+				s.refreshAggregateLocked(key, endpointID)
+			}
 		}
 	}
 	return nil
@@ -222,10 +224,16 @@ func (s *P2PSyncer) applySnapshotV2(
 		return true
 	}
 	byEndpoint := s.ensureReceivedLocked(key)
+	var ids [16]string
+	changed := ids[:0]
 	for _, ev := range values {
-		s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now)
+		if s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now) {
+			changed = append(changed, ev.GetEndpointId())
+		}
 	}
-	s.applyDeletesLocked(key, replica, byEndpoint, deleted, now)
+	changed = s.applyDeletesLocked(replica, byEndpoint, deleted, now, changed)
+	s.evictOverLimitLocked(key, byEndpoint)
+	s.refreshAggregatesLocked(key, changed)
 	return true
 }
 
@@ -525,8 +533,6 @@ func (s *P2PSyncer) encodeSnapshotsV2(
 		validateV2Sizes(key, values, v2Limit, v2Failures)
 	}
 	for endpointID, err := range v2Failures {
-		// TODO(#5662): mark snapshot-only v2 failures as partial when sequenced
-		// peers succeed so crossReplicaPublisher still imports fresh snapshots.
 		failures[endpointID] = err
 	}
 	if hasV1 {
@@ -540,9 +546,11 @@ func (s *P2PSyncer) encodeSnapshotsV2(
 		}
 		for endpointID, err := range v1Failures {
 			if _, exists := failures[endpointID]; !exists {
-				// TODO(#5662): mark v1-only failures as partial when hasV2 so
-				// crossReplicaPublisher still imports fresh v2 PeerSnapshots.
-				failures[endpointID] = err
+				if hasV2 {
+					failures[endpointID] = &fwkdl.PartialPublishError{Err: err}
+				} else {
+					failures[endpointID] = err
+				}
 			}
 			if errors.Is(err, errMessageTooLarge) {
 				s.v1OversizeLog.Do(func() {

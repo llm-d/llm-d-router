@@ -147,6 +147,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		// llm_d_epp prefix only.
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
 		metrics.Registry.MustRegister(llmdUtilizationDetectorFilterFailOpenTotal)
+		metrics.Registry.MustRegister(llmdConcurrencyDetectorFilterFailOpenTotal)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorSaturation)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorCapacity)
 		metrics.Registry.MustRegister(llmdFlowControlPoolCapacityRequests)
@@ -245,6 +246,7 @@ func Reset() {
 	llmdFlowControlPeerQueuedRequests.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
 	llmdUtilizationDetectorFilterFailOpenTotal.Reset()
+	llmdConcurrencyDetectorFilterFailOpenTotal.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
 	llmdFlowControlDetectorCapacity.Reset()
 	llmdFlowControlPoolCapacityRequests.Reset()
@@ -906,6 +908,12 @@ func RecordFlowControlStaleEndpoints(detector, stage string, count int) {
 // its input unchanged because no candidate endpoint passed.
 func RecordUtilizationDetectorFilterFailOpen(detector string) {
 	llmdUtilizationDetectorFilterFailOpenTotal.WithLabelValues(detector).Inc()
+}
+
+// RecordConcurrencyDetectorFilterFailOpen counts a concurrency detector Filter call that returned
+// all candidates because none passed.
+func RecordConcurrencyDetectorFilterFailOpen(detector string) {
+	llmdConcurrencyDetectorFilterFailOpenTotal.WithLabelValues(detector).Inc()
 }
 
 // DeleteFlowControlStaleEndpointsStage removes the stale-endpoints gauge series of every
