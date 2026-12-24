@@ -24,8 +24,10 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/go-logr/logr"
 	dto "github.com/prometheus/client_model/go"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -71,6 +73,10 @@ type Extractor struct {
 	filterByRank   bool
 	// exchange is nil unless this extractor shares its scrapes across replicas.
 	exchange *exchange
+	// skippedMetricLogged deduplicates the first V(logutil.DEFAULT) log per
+	// configured optional *Spec so missing optional metrics surface config
+	// typos without per-scrape log spam or unbounded pod-churn memory growth.
+	skippedMetricLogged sync.Map
 }
 
 // NewCoreMetricsExtractor returns a new model server protocol (MSP) metrics extractor,
@@ -246,6 +252,8 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	samples := fwkdl.NewScalarSampleUpdate(clone.ScalarSamples, mapping, scrapeTime, len(mapping.CustomMetrics))
 
 	dedupShardLabel := mapping.dedupShardLabel()
+	logger := log.FromContext(ctx)
+	trace := logger.V(logutil.TRACE)
 
 	if spec := mapping.TotalQueuedRequests; spec != nil { // extract queued requests
 		if value, err := spec.aggregateSeries(families, aggregateSum, rank, dedupShardLabel); err != nil {
@@ -259,9 +267,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 				deferredValue, err := deferred.aggregateSeries(families, aggregateSum, rank, dedupShardLabel)
 				if err != nil {
 					deferredValue = 0
-					if trace := log.FromContext(ctx).V(logutil.TRACE); trace.Enabled() {
-						trace.Info("Deferred queue series not reported", "reason", err.Error())
-					}
+					ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "DeferredQueuedRequests", deferred, err)
 				}
 				ext.putBuiltinScalarAttribute(ep, mapping, attrmetrics.DeferredQueueSizeKey, deferredValue)
 				observe(deferredQueue, deferredValue)
@@ -302,10 +308,20 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		}
 	}
 
+	// Cache capacity metrics (CacheInfo, CacheBlockSize, CacheNumBlocks) are
+	// optional across engine versions: an absent family or unmatched series
+	// leaves existing fields unchanged without emitting an extraction error
+	// (logging once at DEFAULT verbosity to aid config debugging), while
+	// malformed values (such as NaN/Inf, unsupported types, or invalid labels)
+	// still fail extraction.
 	if spec := mapping.CacheInfo; spec != nil { // extract CacheInfo-specific metrics (labels)
 		metric, err := spec.getLatestMetric(families, rank)
 		if err != nil {
-			errs = append(errs, err)
+			if !errors.Is(err, errMetricNotFound) {
+				errs = append(errs, err)
+			} else {
+				ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheInfo", spec, err)
+			}
 		} else if metric != nil {
 			blockSizeLabel := mapping.CacheBlockSizeLabel
 			if blockSizeLabel == "" {
@@ -325,7 +341,11 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 
 	if spec := mapping.CacheBlockSize; spec != nil { // extract block size as direct gauge value
 		if metric, err := spec.getLatestMetric(families, rank); err != nil {
-			errs = append(errs, err)
+			if !errors.Is(err, errMetricNotFound) {
+				errs = append(errs, err)
+			} else {
+				ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheBlockSize", spec, err)
+			}
 		} else {
 			clone.CacheBlockSize = int(extractValue(metric))
 			observe(blockSize, float64(clone.CacheBlockSize))
@@ -335,7 +355,11 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 
 	if spec := mapping.CacheNumBlocks; spec != nil { // extract num GPU blocks as direct gauge value
 		if metric, err := spec.getLatestMetric(families, rank); err != nil {
-			errs = append(errs, err)
+			if !errors.Is(err, errMetricNotFound) {
+				errs = append(errs, err)
+			} else {
+				ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheNumBlocks", spec, err)
+			}
 		} else {
 			clone.CacheNumBlocks = int(extractValue(metric))
 			observe(numBlocks, float64(clone.CacheNumBlocks))
@@ -347,17 +371,23 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	// reports them only when offloading is configured, and some only after the
 	// first request, so an absent family is neither an error nor a reset.
 	if spec := mapping.CacheTotalTokens; spec != nil {
-		if tokens, ok := spec.maxValue(families, mapping.CacheTotalTokensLabel, rank); ok {
+		if tokens, ok, skipErr := spec.maxValueReason(families, mapping.CacheTotalTokensLabel, rank); ok {
 			clone.KvCacheMaxTokenCapacity = tokens
 			observe(tokenCapacity, float64(tokens))
 			updated = true
+		} else if skipErr != nil {
+			ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheTotalTokens", spec, skipErr)
 		}
 	}
 
 	if spec := mapping.CacheOffloadDetection; spec != nil {
 		// A positive value rather than the family's presence: vLLM registers its
 		// transfer counters at zero on startup, before the capacity label exists.
-		if detected, ok := spec.hasPositiveValue(families, rank); ok {
+		detected, ok, skipErr := spec.hasPositiveValueReason(families, rank)
+		if skipErr != nil {
+			ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheOffloadDetection", spec, skipErr)
+		}
+		if ok {
 			if detected {
 				observe(offloadDetected, 1)
 			} else {
@@ -370,7 +400,6 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		}
 	}
 
-	trace := log.FromContext(ctx).V(logutil.TRACE)
 	for i, custom := range mapping.CustomMetrics {
 		var value float64
 		var err error
@@ -386,8 +415,8 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		if err != nil {
 			if !custom.Optional {
 				errs = append(errs, fmt.Errorf("customMetrics entry %q: %w", custom.AttributeKey, err))
-			} else if trace.Enabled() {
-				trace.Info("Skipped optional customMetrics entry", "attributeKey", custom.AttributeKey, "reason", err.Error())
+			} else {
+				ext.logSkippedOptionalMetric(logger, trace, ep, engineType, custom.AttributeKey, custom.Spec, err)
 			}
 			continue
 		}
@@ -429,6 +458,43 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		return errors.Join(errs...)
 	}
 	return nil
+}
+
+// logSkippedOptionalMetric logs the first skip for a given configured optional
+// *Spec at DEFAULT verbosity so config typos (metric name/label mismatches) are
+// visible without per-scrape log spam; subsequent skips log at TRACE.
+func (ext *Extractor) logSkippedOptionalMetric(
+	logger, trace logr.Logger,
+	ep fwkdl.Endpoint,
+	engineType, field string,
+	spec *Spec,
+	err error,
+) {
+	if spec != nil {
+		if _, loaded := ext.skippedMetricLogged.LoadOrStore(spec, struct{}{}); !loaded {
+			if defaultLog := logger.V(logutil.DEFAULT); defaultLog.Enabled() {
+				endpointID := ""
+				if md := ep.GetMetadata(); md != nil {
+					endpointID = md.ID.String()
+				}
+				defaultLog.Info("Optional metric not extracted; suppressing further logs at this verbosity for this spec",
+					"engine", engineType,
+					"endpoint", endpointID,
+					"field", field,
+					"spec", spec.Name,
+					"reason", err.Error(),
+				)
+			}
+			return
+		}
+	}
+	if trace.Enabled() {
+		specName := ""
+		if spec != nil {
+			specName = spec.Name
+		}
+		trace.Info("Skipped optional metric", "field", field, "spec", specName, "reason", err.Error())
+	}
 }
 
 // putBuiltinScalarAttribute writes a built-in scalar metric to the endpoint's

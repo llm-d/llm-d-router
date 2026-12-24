@@ -725,7 +725,7 @@ func BenchmarkExchangeScrape(b *testing.B) {
 // local returns a replica that shares nothing.
 func (r exchangingReplica) local(t testing.TB) exchangingReplica {
 	t.Helper()
-	extractor := *newExchangingReplica(t).Extractor
+	extractor := newExchangingReplica(t).Extractor
 	extractor.exchange = nil
-	return exchangingReplica{Extractor: &extractor, endpoint: fwkdl.NewEndpoint(r.endpoint.GetMetadata(), nil)}
+	return exchangingReplica{Extractor: extractor, endpoint: fwkdl.NewEndpoint(r.endpoint.GetMetadata(), nil)}
 }

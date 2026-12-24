@@ -486,6 +486,7 @@ Each scheduler invocation records an attempt and latency, including failures.
 | `all_filtered` | The filters of at least one scheduler profile removed every candidate, and the profile handler failed the attempt. `llm_d_epp_scheduler_filter_eliminated_total` shows which filter removed them. |
 | `no_profile_selected` | The profile handler selected no scheduler profile to run, for example a `header-profile-handler` request whose header names no configured profile. |
 | `profile_handler_error` | The profile handler failed the attempt with every profile run succeeding, or wrote a request attribute it does not declare. |
+| `plugin_panic` | A filter, scorer, picker or the profile handler panicked. `llm_d_epp_plugin_panics_total` names the plugin. |
 
 Requests rejected before scheduling, when no endpoint matches the request or screeners remove every
 candidate, are not scheduling attempts and are not counted by these metrics.
@@ -510,6 +511,7 @@ decisions.
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_plugin_duration_seconds` | Histogram | `extension_point`, `plugin_type`, `plugin_name` | Per-plugin execution time. |
+| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics the EPP recovered. Each failed the scheduling cycle it happened in with an internal error; the log line carries the stack. |
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 
@@ -1277,6 +1279,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_request_enqueue_duration_seconds` | Histogram | `fairness_id`, `priority`, `outcome` | Time spent admitting a request to the queue. |
 | `llm_d_epp_flow_control_queue_size` | Gauge | `fairness_id`, `priority`, `inference_pool`, `model_name`, `target_model_name` | Requests currently held in the queue. |
 | `llm_d_epp_flow_control_queue_bytes` | Gauge | `fairness_id`, `priority`, `inference_pool`, `model_name`, `target_model_name` | Bytes currently held in the queue. |
+| `llm_d_epp_flow_control_oldest_queued_request_age_seconds` | Gauge | `priority`, `inference_pool` | Time since the oldest request still queued in the priority band was enqueued, over every flow in the band; 0 when the band holds none. Refreshed once per second. A value that rises while the band keeps dispatching marks a request its fairness or ordering policy keeps passing over. |
 | `llm_d_epp_flow_control_peer_queued_requests` | Gauge | `priority`, `inference_pool` | Requests queued per priority band on peer EPP replicas, including dispatched ones not yet on an endpoint, as last read. |
 | `llm_d_epp_flow_control_pool_saturation` | Gauge | `inference_pool`, `stage` | Saturation signal used to gate dispatch. |
 | `llm_d_epp_flow_control_stale_endpoints` | Gauge | `detector`, `stage` | Candidate endpoints with missing or stale metrics. |
