@@ -18,11 +18,12 @@ The endpoints are off by default. Enable them with `--enable-scheduling-capture`
 | Parameter | Default | Meaning |
 |---|---|---|
 | `sampleRate` | `1` | Fraction of scheduling decisions recorded, in (0, 1]. |
-| `duration` | `5m` | The capture stops after this long. |
-| `maxBytes` | `52428800` | The capture stops when the next decision's records would take its NDJSON past this size. No record after that is kept, so a capture has no gaps. |
-| `blockSize` | `64` | Tokens per block of the records' prompt hashes, the approximate prefix producer's default. |
+| `duration` | `5m` | The capture stops after this long, at most `1h`. |
+| `maxBytes` | `52428800` | The capture stops when the next decision's records would take its NDJSON past this size. No record after that is kept, so a capture has no gaps. The default is also the maximum. |
+| `blockSize` | `64` | Tokens per block of the records' prompt hashes, at least 16. The default is the approximate prefix producer's. |
+| `prefixMatchInfoProducerName` | `approx-prefix-cache-producer` | The prefix producer whose match a record holds as the predicted cached tokens. Set it to the name the scheduling plugins use, for example `precise-prefix-cache-producer`. If no producer has this name, the records hold no prediction. |
 
-A capture keeps its records in memory until the next `start`. Scores take more space than the rest of a record when there are many candidates: with four scorers, a decision between 16 pods takes about 3 KB and one between 128 pods about 16 KB. Raise `maxBytes` or lower `sampleRate` if a capture stops at its size too early. The status counts decisions sampled and records dropped because the write queue was full (`dropped`) or because the response ended after the capture stopped (`unfinished`).
+A capture keeps its records in memory until the next `start`. Scores take more space than the rest of a record when there are many candidates: with four scorers, a decision between 16 pods takes about 3 KB and one between 128 pods about 16 KB. Lower `sampleRate` if a capture reaches `maxBytes` too early. The status counts the decisions sampled, the records dropped because the write queue was full or the capture had reached `maxBytes` (`dropped`), and those whose response ended after the capture stopped (`unfinished`).
 
 ## Example
 
@@ -37,9 +38,9 @@ go run ./tools/doctor analyze --fleet-kv-blocks 20000 capture.ndjson
 
 ## What a record holds
 
-A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the type of the picker, the profile's scorers with their weights and the raw score each gave each candidate, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens a prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
+A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the type of the picker, the profile's scorers with their weights and the raw score each gave each candidate, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens the prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
 
-When a request ran prefill, the response carries the prefill worker's cached tokens, because decode's own count would include the blocks it received. The prefill record holds them, next to the prediction for the same endpoint, and the decode record has none: use `doctor analyze --profile prefill`. The count can still be decode's, which makes the prefill rate read too high, if the prefill worker reports none (vLLM needs `--enable-prompt-tokens-details`) or Mooncake runs over vLLM gRPC. Behind the coordinator, prefill and decode are separate requests, and the decode record has decode's count.
+When a request ran prefill, the response carries the prefill worker's cached tokens, because decode's own count would include the blocks it received. The prefill record holds them, next to the prediction for the same endpoint, and the decode record has none: use `doctor analyze --profile prefill`. The count can still be decode's, which makes the prefill rate read too high, if the prefill worker reports none (vLLM needs `--enable-prompt-tokens-details`), if Mooncake runs over vLLM gRPC, or if a client sends `cache_hit_threshold` with shared storage: decode goes first then, and when it meets the threshold no prefill runs. Behind the coordinator, prefill and decode are separate requests, and the decode record has decode's count.
 
 A scheduling attempt that finds no endpoint has a record without one for each profile that ran, and `doctor analyze` counts it as failed.
 

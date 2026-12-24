@@ -33,7 +33,7 @@ import (
 )
 
 const (
-	// maxSequencedWindowBytes caps one received sequenced window, including
+	// maxSequencedWindowBytes caps one sequenced window, including
 	// sequencedElementOverhead per slot (at most 262,144 slots).
 	maxSequencedWindowBytes  int64 = 16 << 20
 	sequencedElementOverhead int64 = 64
@@ -65,10 +65,11 @@ func defaultSequencedLimits() sequencedLimits {
 }
 
 type sequencedState struct {
-	epoch   uint64
-	want    uint64
-	retryAt time.Time
-	bytes   int64
+	gapStartedAt time.Time
+	epoch        uint64
+	want         uint64
+	retryAt      time.Time
+	bytes        int64
 	// rejected blocks updates at epoch after limit rejection or peer delete until TTL expiry.
 	rejected bool
 }
@@ -133,14 +134,25 @@ func (s *P2PSyncer) applySequenceBatchV2(
 	} else if singleDirty != "" {
 		s.refreshAggregateLocked(key, singleDirty)
 	}
-	if len(repairs) > 1 || (len(repairs) == 1 && len(pages) > 1) {
+	if len(repairs) > 0 {
 		repairs = finalizeRepairsLocked(byEndpoint, replica, repairs)
+	}
+	if s.metricsEnabled {
+		for _, r := range repairs {
+			seq := byEndpoint[r.GetEndpointId()].byReplica[replica].seq
+			kind := "retry"
+			if seq.gapStartedAt.IsZero() {
+				seq.gapStartedAt = now
+				kind = "initial"
+			}
+			recordRepairRequested(string(key), kind)
+		}
 	}
 	return true, repairs
 }
 
 func finalizeRepairsLocked(
-	byEndpoint map[string]map[string]*receivedValue,
+	byEndpoint map[string]receivedEndpoint,
 	replica string,
 	repairs []*v2pb.RepairRange,
 ) []*v2pb.RepairRange {
@@ -157,7 +169,7 @@ func finalizeRepairsLocked(
 			}
 			seen[ep] = struct{}{}
 		}
-		rv := byEndpoint[ep][replica]
+		rv := byEndpoint[ep].byReplica[replica]
 		if rv == nil || rv.seq == nil || rv.seq.rejected || rv.value == nil {
 			continue
 		}
@@ -178,7 +190,7 @@ func (s *P2PSyncer) applySequencePageLocked(
 	key fwkdl.StateKey,
 	replica string,
 	protoVal fwkdl.SequencedValue,
-	byEndpoint map[string]map[string]*receivedValue,
+	byEndpoint map[string]receivedEndpoint,
 	page *v2pb.SequencePage,
 	now time.Time,
 ) (*v2pb.RepairRange, bool) {
@@ -195,7 +207,10 @@ func (s *P2PSyncer) applySequencePageLocked(
 	if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
 		return nil, false
 	}
-	byReplica := byEndpoint[endpointID]
+	byReplica := byEndpoint[endpointID].byReplica
+	if s.deferNewEndpointLocked(key, byEndpoint, endpointID) {
+		return nil, false
+	}
 	existing := byReplica[replica]
 	epoch := page.GetEpoch()
 	base := page.GetBase()
@@ -234,7 +249,7 @@ func (s *P2PSyncer) applySequencePageLocked(
 		s.releaseSequencedBytesLocked(replica, existing)
 		if byReplica == nil {
 			byReplica = make(map[string]*receivedValue)
-			byEndpoint[endpointID] = byReplica
+			byEndpoint[endpointID] = receivedEndpoint{byReplica: byReplica}
 		}
 		rv = &receivedValue{
 			value:      cur,
@@ -328,6 +343,12 @@ func (s *P2PSyncer) applySequencePageLocked(
 	if newTip > tip {
 		rv.receivedAt = now
 		if newTip >= rv.seq.want {
+			if !rv.seq.gapStartedAt.IsZero() {
+				if d := now.Sub(rv.seq.gapStartedAt); d >= 0 {
+					recordRepairDuration(string(key), d)
+				}
+				rv.seq.gapStartedAt = time.Time{}
+			}
 			rv.seq.want = 0
 			rv.seq.retryAt = time.Time{}
 		} else {
@@ -339,10 +360,10 @@ func (s *P2PSyncer) applySequencePageLocked(
 	return nil, true
 }
 
-// minSequencedBytes computes a lower bound on the post-Advance window size so
-// Advance cannot allocate past the slot or byte cap, while still allowing
-// retractions in suffix to clear earlier prompts before measureSequencedLocked
-// enforces the exact retained limits.
+// minSequencedBytes counts the overhead of retained and new slots plus the
+// suffix payloads. The receiver rejects a page before Advance if these charges
+// alone exceed a limit. A retraction can clear a retained payload, so
+// measureSequencedLocked checks the exact retained size after Advance.
 func minSequencedBytes(curBase, tip, base uint64, suffix [][]byte, limit int64) (int64, bool) {
 	if limit <= 0 {
 		return 0, false
@@ -366,23 +387,32 @@ func minSequencedBytes(curBase, tip, base uint64, suffix [][]byte, limit int64) 
 	return total, true
 }
 
-func (s *P2PSyncer) measureSequencedLocked(replica string, freed int64, v fwkdl.SequencedValue) (int64, bool) {
+func sequencedValueBytes(v fwkdl.SequencedValue, limit int64) (int64, bool) {
 	base, tip := v.SequenceBase(), v.SequenceTip()
-	if tip < base || s.seqLimits.window <= 0 {
+	if tip < base || limit <= 0 {
 		return 0, false
 	}
-	if tip-base > uint64(s.seqLimits.window/sequencedElementOverhead) {
+	if tip-base > uint64(limit/sequencedElementOverhead) {
 		return 0, false
 	}
 	var total int64
 	for gen := base; gen < tip; gen++ {
-		entry := sequencedElementOverhead + int64(v.ElementSize(gen))
-		if entry > s.seqLimits.window-total {
+		elemSize := int64(v.ElementSize(gen))
+		if elemSize < 0 {
+			return 0, false
+		}
+		entry := sequencedElementOverhead + elemSize
+		if entry > limit-total {
 			return 0, false
 		}
 		total += entry
 	}
-	if !s.fitsSequencedLimitsLocked(replica, freed, total) {
+	return total, true
+}
+
+func (s *P2PSyncer) measureSequencedLocked(replica string, freed int64, v fwkdl.SequencedValue) (int64, bool) {
+	total, ok := sequencedValueBytes(v, s.seqLimits.window)
+	if !ok || !s.fitsSequencedLimitsLocked(replica, freed, total) {
 		return 0, false
 	}
 	return total, true
@@ -406,6 +436,7 @@ func (s *P2PSyncer) clearSequencedEpochLocked(replica string, rv *receivedValue,
 	rv.value = nil
 	rv.receivedAt = now
 	rv.seq.rejected = true
+	rv.seq.gapStartedAt = time.Time{}
 	rv.seq.want = 0
 	rv.seq.retryAt = time.Time{}
 	return hadValue

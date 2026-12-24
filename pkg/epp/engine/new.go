@@ -410,6 +410,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		ctx,
 		cfg.RefreshMetricsInterval,
 		cfg.MetricsStalenessThreshold,
+		cfg.RequestBodyMemoryLimit,
 		eppConfig,
 		handle,
 		cfg.AllowExperimentalPlugins,
@@ -477,7 +478,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	eng.runMode = da.mode
 	eng.startCrossReplicaPublisher = startCrossReplicaPublisher
 	eng.ctx = ctx
-	eng.rawConfig = rawConfig
+	// The caller keeps its pointer. A reload reads this configuration again.
+	eng.rawConfig = rawConfig.DeepCopy()
+	eng.publishConfig(rawConfig)
 	eng.startupSourceConfig = startupSourceConfig
 	eng.startupConfigBytes = slices.Clone(loaded.StartupConfigBytes)
 	eng.configFile = cfg.ConfigFile

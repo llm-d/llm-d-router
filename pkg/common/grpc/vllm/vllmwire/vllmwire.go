@@ -101,7 +101,6 @@ var (
 	mediaUUID     = protoscan.FieldNum(&vllmpb.MediaItem{}, "uuid")
 	mediaFeatures = protoscan.FieldNum(&vllmpb.MediaItem{}, "features")
 
-	featKwargs     = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "kwargs")
 	featIdentifier = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "identifier")
 	featOffset     = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "offset")
 	featLength     = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "length")
@@ -734,9 +733,8 @@ func (r *Request) copyKVBody(extra int) {
 	r.kvCopied = true
 }
 
-// validateMediaItem checks a MediaItem body and its features submessage, so
-// that the MediaMetadataOnly rewrite, which re-encodes features, never meets
-// malformed bytes.
+// validateMediaItem checks the wire encoding of a MediaItem and its features
+// submessage before rewriting or forwarding the item.
 func validateMediaItem(body []byte) error {
 	return protoscan.ForEachField(body, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
 		if num == mediaFeatures && wt == protowire.BytesType {

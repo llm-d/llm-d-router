@@ -87,12 +87,14 @@ func TestSchedulingCaptureHandlers_Lifecycle(t *testing.T) {
 	response, _ = doCaptureRequest(t, server, http.MethodPost, SchedulingCaptureStopPath)
 	require.Equal(t, http.StatusNotFound, response.StatusCode)
 
-	response, body = doCaptureRequest(t, server, http.MethodPost, SchedulingCaptureStartPath+"?duration=1m&blockSize=16")
+	response, body = doCaptureRequest(t, server, http.MethodPost,
+		SchedulingCaptureStartPath+"?duration=1m&blockSize=16&prefixMatchInfoProducerName=precise-prefix-cache-producer")
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	status := decodeCaptureStatus(t, body)
 	require.Equal(t, capture.StateRunning, status.State)
 	require.Equal(t, "1m0s", status.Duration)
 	require.Equal(t, 16, status.BlockSize)
+	require.Equal(t, "precise-prefix-cache-producer", status.PrefixProducer)
 	response, _ = doCaptureRequest(t, server, http.MethodPost, SchedulingCaptureStartPath)
 	require.Equal(t, http.StatusConflict, response.StatusCode)
 
@@ -136,6 +138,10 @@ func TestSchedulingCaptureStart_RejectsBadParameters(t *testing.T) {
 		{name: "duration_without_unit", query: "duration=300"},
 		{name: "zero_max_bytes", query: "maxBytes=0"},
 		{name: "block_size_not_a_number", query: "blockSize=sixteen"},
+		{name: "duration_above_limit", query: "duration=61m"},
+		{name: "max_bytes_above_limit", query: "maxBytes=52428801"},
+		{name: "block_size_below_limit", query: "blockSize=8"},
+		{name: "empty_prefix_producer", query: "prefixMatchInfoProducerName="},
 		{name: "unknown_parameter", query: "rate=0.5"},
 	}
 	for _, tt := range tests {

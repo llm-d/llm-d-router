@@ -26,7 +26,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -91,6 +93,7 @@ type Runner struct {
 	// Serving dependencies must outlive SIGTERM until ext_proc finishes its streams.
 	servingCtx    context.Context
 	cancelServing context.CancelFunc
+	stopOnce      sync.Once
 	PluginHandle  fwkplugin.Handle
 	// rawConfig caches the result of parseConfigurationPhaseOne.
 	rawConfig           *configapiv1.EndpointPickerConfig
@@ -210,9 +213,6 @@ func (r *Runner) Run(ctx context.Context) error {
 		return r.runFileDiscovery(ctx, opts, rawConfig)
 	}
 
-	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
-	defer r.cancelServing()
-
 	// --- Get Kubernetes Config ---
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
@@ -220,17 +220,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 
+	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	mgr, _, err := r.setup(ctx, r.servingCtx, cfg, opts, nil)
 	if err != nil {
+		r.stopServing()
 		return err
 	}
 
-	return r.runWithGracefulShutdown(ctx, mgr, opts.EnableLeaderElection, opts.DrainTimeout)
-}
-
-// runWithGracefulShutdown runs the ext_proc and health servers on a context that
-// outlives the manager; see serveWithDrain. setup() has stashed the servers on r.
-func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, leaderElection bool, drainTimeout time.Duration) error {
 	extProc := func(c context.Context) error {
 		return r.serverRunner.AsRunnable(ctrl.Log.WithName("ext-proc")).Start(c)
 	}
@@ -240,12 +236,19 @@ func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, 
 	// Without leader election setup() sets isLeader for readiness alone, so it
 	// says nothing about a lease.
 	var elected *atomic.Bool
-	if leaderElection {
+	if opts.EnableLeaderElection {
 		elected = r.isLeader
 	}
+	return r.runWithGracefulShutdown(ctx, mgr.Start, extProc, health, elected, opts.DrainTimeout)
+}
+
+// runWithGracefulShutdown keeps serving dependencies alive until both servers stop.
+func (r *Runner) runWithGracefulShutdown(ctx context.Context, startManager, extProc, health func(context.Context) error,
+	elected *atomic.Bool, drainTimeout time.Duration) error {
+	defer r.stopServing()
 	stop := context.AfterFunc(ctx, r.drainPlugins)
 	defer stop()
-	return serveWithDrain(ctx, mgr.Start, extProc, health, r.draining, elected, drainTimeout)
+	return serveWithDrain(ctx, startManager, extProc, health, r.draining, elected, drainTimeout)
 }
 
 // drainPlugins tells every plugin that implements fwkplugin.Drainer that this
@@ -279,9 +282,13 @@ func (c extProcReadiness) CheckReady() error {
 }
 
 func (r *Runner) stopServing() {
-	if r.cancelServing != nil {
-		r.cancelServing()
+	if r.cancelServing == nil {
+		return
 	}
+	r.stopOnce.Do(func() {
+		defer r.cancelServing()
+		engine.CloseCrossReplicaSyncers(r.PluginHandle)
+	})
 }
 
 // serveWithDrain runs extProc and health on a context that outlives the manager.
@@ -475,6 +482,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	if opts.EnablePprof {
 		setupLog.Info("Setting pprof handlers")
+		setPprofProfileRates(opts)
 		if err = profiling.SetupPprofHandlers(mgr); err != nil {
 			setupLog.Error(err, "Failed to setup pprof handlers")
 			return nil, nil, err
@@ -483,7 +491,13 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	// --- Initialize Core EPP Components ---
 	serverRunner := runserver.NewExtProcServerRunner(opts, controllerCfg, eng)
-	if err = registerAdminHandlers(mgr, eng.AdminHandlers(), opts.EnableEndpointsAPI); err != nil {
+	adminHandlers := eng.AdminHandlers()
+	if !opts.MetricsEndpointAuth {
+		setupLog.Info("Config endpoint disabled: metrics-endpoint-auth is disabled", "path", engine.ConfigDebugPath)
+	} else {
+		adminHandlers[engine.ConfigDebugPath] = eng.ConfigDebugHandler()
+	}
+	if err = registerAdminHandlers(mgr, adminHandlers, opts.EnableEndpointsAPI); err != nil {
 		setupLog.Error(err, "Failed to setup admin handlers")
 		return nil, nil, err
 	}
@@ -671,6 +685,13 @@ func newHealthGRPCServer(logger logr.Logger, eng *engine.Engine, isLeader, drain
 	return srv
 }
 
+// setPprofProfileRates sets the process-wide mutex and block profile rates that
+// feed the /debug/pprof/mutex and /debug/pprof/block handlers.
+func setPprofProfileRates(opts *runserver.Options) {
+	runtime.SetMutexProfileFraction(opts.PprofMutexProfileFraction)
+	runtime.SetBlockProfileRate(opts.PprofBlockProfileRate)
+}
+
 // resolveEnvDefaults fills unset engine configuration fields from the environment.
 func resolveEnvDefaults(opts *runserver.Options) {
 	if opts.PoolNamespace == "" {
@@ -707,7 +728,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-scheduling-capture")
 	}
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
-	defer r.cancelServing()
+	defer r.stopServing()
 
 	// The standalone metrics server serves its handlers without the
 	// metrics-endpoint authentication and authorization filters, and a
@@ -717,6 +738,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		err := fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server serves the decision endpoint without metrics-endpoint authentication", "scheduling-decisions-history")
 		setupLog.Error(err, "Failed to start EPP")
 		return err
+	}
+
+	if opts.EnablePprof {
+		setPprofProfileRates(opts)
 	}
 
 	// On bare metal / Slurm / Ray (or any deployment without the K8s Downward

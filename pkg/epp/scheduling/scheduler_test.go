@@ -101,7 +101,7 @@ func TestSchedule(t *testing.T) {
 			input: []fwksched.Endpoint{
 				fwksched.NewEndpoint(
 					&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}},
-					&fwkdl.Metrics{
+					scrapedMetrics(&fwkdl.Metrics{
 						WaitingQueueSize:    0,
 						KVCacheUsagePercent: 0.2,
 						MaxActiveModels:     2,
@@ -110,10 +110,10 @@ func TestSchedule(t *testing.T) {
 							"bar": 1,
 						},
 						UpdateTime: scrapedAt,
-					}, nil),
+					}), nil),
 				fwksched.NewEndpoint(
 					&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}},
-					&fwkdl.Metrics{
+					scrapedMetrics(&fwkdl.Metrics{
 						WaitingQueueSize:    0,
 						KVCacheUsagePercent: 0.2,
 						MaxActiveModels:     2,
@@ -122,10 +122,10 @@ func TestSchedule(t *testing.T) {
 							"critical": 1,
 						},
 						UpdateTime: scrapedAt,
-					}, nil),
+					}), nil),
 				fwksched.NewEndpoint(
 					&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod3"}},
-					&fwkdl.Metrics{
+					scrapedMetrics(&fwkdl.Metrics{
 						WaitingQueueSize:    10,
 						KVCacheUsagePercent: 0.8,
 						MaxActiveModels:     2,
@@ -133,7 +133,7 @@ func TestSchedule(t *testing.T) {
 							"foo": 1,
 						},
 						UpdateTime: scrapedAt,
-					}, nil),
+					}), nil),
 			},
 			wantRes: &fwksched.SchedulingResult{
 				ProfileResults: map[string]*fwksched.ProfileRunResult{
@@ -142,7 +142,7 @@ func TestSchedule(t *testing.T) {
 							&fwksched.ScoredEndpoint{
 								Endpoint: fwksched.NewEndpoint(
 									&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}},
-									&fwkdl.Metrics{
+									scrapedMetrics(&fwkdl.Metrics{
 										WaitingQueueSize:    0,
 										KVCacheUsagePercent: 0.2,
 										MaxActiveModels:     2,
@@ -151,7 +151,7 @@ func TestSchedule(t *testing.T) {
 											"critical": 1,
 										},
 										UpdateTime: scrapedAt,
-									}, nil),
+									}), nil),
 								Score: 2.8,
 							},
 						},
@@ -539,4 +539,14 @@ func TestScheduleSaturationNeedsCodeAndReason(t *testing.T) {
 			assert.Equal(t, tt.wantSaturated, errors.Is(err, profileAErr), "the saturated profile error is joined only when every profile is saturated")
 		})
 	}
+}
+
+// scrapedMetrics returns m as a scrape at m.UpdateTime that reported the queue, running requests and KV cache usage.
+func scrapedMetrics(m *fwkdl.Metrics) *fwkdl.Metrics {
+	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", m.UpdateTime, 0)
+	samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, float64(m.WaitingQueueSize))
+	samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, float64(m.RunningRequestsSize))
+	samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, m.KVCacheUsagePercent)
+	m.ScalarSamples = samples.Result()
+	return m
 }

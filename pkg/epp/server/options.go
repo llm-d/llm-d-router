@@ -95,13 +95,19 @@ type Options struct {
 	//
 	// Diagnostics.
 	//
-	logging.LoggingOptions           // Logging configuration.
-	Tracing                 bool     // Enables emitting traces.
-	HealthChecking          bool     // Enables health checking.
-	MetricsPort             uint16   // The metrics port exposed by EPP.
-	MetricsBindAddress      string   // IP address the metrics server listens on. Empty listens on all interfaces.
-	GRPCHealthPort          uint16   // The port used for gRPC liveness and readiness probes.
-	EnablePprof             bool     // Enables pprof handlers.
+	logging.LoggingOptions        // Logging configuration.
+	Tracing                bool   // Enables emitting traces.
+	HealthChecking         bool   // Enables health checking.
+	MetricsPort            uint16 // The metrics port exposed by EPP.
+	MetricsBindAddress     string // IP address the metrics server listens on. Empty listens on all interfaces.
+	GRPCHealthPort         uint16 // The port used for gRPC liveness and readiness probes.
+	EnablePprof            bool   // Enables pprof handlers.
+	// PprofMutexProfileFraction is the runtime mutex profile fraction applied when EnablePprof is set.
+	// 0 disables mutex profiling.
+	PprofMutexProfileFraction int
+	// PprofBlockProfileRate is the runtime block profile rate, in nanoseconds, applied when
+	// EnablePprof is set. 0 disables block profiling.
+	PprofBlockProfileRate   int
 	EnableEndpointsAPI      bool     // Serves the read-only endpoints API on the metrics server.
 	EnableSchedulingCapture bool     // Serves the scheduling capture endpoints on the metrics server.
 	CertPath                string   // The path to the certificate for secure serving.
@@ -156,6 +162,8 @@ func NewOptions() *Options {
 		MetricsPort:                     9090,
 		GRPCHealthPort:                  9003,
 		EnablePprof:                     true,
+		PprofMutexProfileFraction:       0,
+		PprofBlockProfileRate:           0,
 		SchedulingDecisionsHistory:      0,
 		SchedulingDecisionsTopEndpoints: 5,
 		SecureServing:                   true,
@@ -274,6 +282,12 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 			"tools/doctor. Requires --metrics-endpoint-auth. Not supported in file-discovery mode. Defaults to false.")
 	fs.BoolVar(&opts.EnablePprof, "enable-pprof", opts.EnablePprof,
 		"Enables pprof handlers. Defaults to true. Set to false to disable pprof handlers.")
+	fs.IntVar(&opts.PprofMutexProfileFraction, "pprof-mutex-profile-fraction", opts.PprofMutexProfileFraction,
+		"On average 1/n of mutex contention events are reported in /debug/pprof/mutex. "+
+			"0 disables mutex profiling. Only effective when enable-pprof is true. Defaults to 0.")
+	fs.IntVar(&opts.PprofBlockProfileRate, "pprof-block-profile-rate", opts.PprofBlockProfileRate,
+		"On average one blocking event is reported in /debug/pprof/block per this many nanoseconds spent blocked. "+
+			"1 reports every event and 0 disables block profiling. Only effective when enable-pprof is true. Defaults to 0.")
 	fs.BoolVar(&opts.EnableEndpointsAPI, "enable-endpoints-api", opts.EnableEndpointsAPI,
 		"Serves a read-only list of the pool's endpoints and their labels at "+engine.EndpointsAPIPath+" on the metrics server. Defaults to false.")
 	fs.IntVar(&opts.SchedulingDecisionsHistory, "scheduling-decisions-history", opts.SchedulingDecisionsHistory,
@@ -501,6 +515,12 @@ func (opts *Options) Validate() error {
 		return err
 	}
 
+	if opts.PprofMutexProfileFraction < 0 {
+		return fmt.Errorf("flag %q must not be negative", "pprof-mutex-profile-fraction")
+	}
+	if opts.PprofBlockProfileRate < 0 {
+		return fmt.Errorf("flag %q must not be negative", "pprof-block-profile-rate")
+	}
 	if opts.SchedulingDecisionsHistory < 0 {
 		return fmt.Errorf("flag %q must not be negative", "scheduling-decisions-history")
 	}

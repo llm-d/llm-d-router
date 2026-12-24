@@ -146,7 +146,7 @@ table.
 | POST | `/inference/v1/generate` | served | served [5] | no route |
 | POST | `/v1/responses` | served | served | forwards a stateless request |
 | POST | `/v1/messages` | served | served | forwards |
-| POST | `/generate` | served | served for native SGLang HTTP [1], otherwise passthrough | no route |
+| POST | `/generate` | served | served for native SGLang HTTP or SGLang Loopback [1], otherwise passthrough | no route |
 | POST | `/sglang.api.v1.SglangService/Generate` | served when `--kv-connector=sglang`, otherwise passthrough | served | no route |
 | POST | `/sglang.api.v1.SglangService/{other}` | passthrough | passthrough [6] | no route |
 | POST | `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | served | served | no route |
@@ -173,9 +173,22 @@ table.
 | GET | `/v1/videos/{id}`, `/v1/videos/{id}/content` | passthrough | passthrough | no route |
 | any method chi recognizes | unregistered HTTP paths outside the client list | passthrough | 403 | no route |
 
-1. With [native SGLang HTTP prefill and decode](coordinator_architecture.md#native-sglang-http-prefill-and-decode),
+1. With SGLang Loopback enabled, the coordinator sends text-only chat completions,
+   completions with a string or batch of strings, text-only Messages, and
+   stateless text-only Responses to the local `sgl-router` after ingress validation.
+   Requests containing [recognized media parts](coordinator_architecture.md#pod-local-sglang-frontend),
+   token-array completions, gRPC Generate, and public and callback
+   `POST /generate` requests go directly to the existing pipeline steps.
+   Other methods on `/generate` return 405. Without SGLang Loopback,
+   when using [native SGLang HTTP prefill and decode](coordinator_architecture.md#native-sglang-http-prefill-and-decode),
    the coordinator serves `POST /generate` and returns 405 for other methods.
-   Otherwise, the request passes through to the decode pod's sidecar.
+   With neither configuration, the request passes through to the decode pod's sidecar.
+   For HTTP worker pools, the loopback callback listener serves only
+   `POST /generate`, `POST /abort_request`, and GET requests to
+   `/server_info`, `/model_info`, `/health`, and `/health_generate`.
+   The gateway must route `/server_info`, `/model_info`, and `/health_generate`
+   to an HTTP worker. The callback returns only `served_model_name` from
+   `/model_info` and `incremental_streaming_output` from `/server_info`.
 2. Stateful. Without the agentic-api gateway, the request reaches whichever
    decode pod EPP selects, and any state the engine keeps exists on that pod
    only. The router does not support these requests without the gateway.

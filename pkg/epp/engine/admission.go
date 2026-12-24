@@ -54,6 +54,7 @@ func initAdmissionControl(
 	ctx context.Context,
 	refreshMetricsInterval time.Duration,
 	metricsStalenessThreshold time.Duration,
+	requestBodyMemoryLimit int64,
 	eppConfig *config.Config,
 	handle fwkplugin.Handle,
 	allowExperimentalPlugins bool,
@@ -71,6 +72,12 @@ func initAdmissionControl(
 			nil
 	}
 	logger.Info("Initializing Flow Control layer")
+	if eppConfig.FlowControlConfig.Registry.MaxBytes == 0 {
+		if maxBytes := deriveFlowControlMaxBytes(requestBodyMemoryLimit); maxBytes > 0 {
+			eppConfig.FlowControlConfig.Registry.MaxBytes = maxBytes
+			logger.Info("Flow control maxBytes is unset, using half of request-body-memory-limit", "maxBytes", maxBytes)
+		}
+	}
 	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, logger)
 
 	deps := fccontroller.Deps{
@@ -110,7 +117,7 @@ func initAdmissionControl(
 
 // deriveEvictionConfirmationGrace computes the reclamation pacing grace from the paired saturation
 // detector's confirmation-to-visibility lag. The grace is a property of the sensor, not a
-// preference, so it is derived rather than configured (see docs/flow-control-eviction.md).
+// preference, so it is derived rather than configured.
 func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, refreshMetricsInterval, metricsStalenessThreshold time.Duration) time.Duration {
 	if detector != nil && detector.TypedName().Type == concurrency.ConcurrencyDetectorType {
 		// The concurrency detector's counters decrement when the stream terminates: the gauge leads
@@ -128,6 +135,20 @@ func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, refreshM
 		staleness = max(staleness, d.MetricsStalenessThreshold())
 	}
 	return refreshMetricsInterval + staleness + evictionEngineReclaimBudget
+}
+
+// deriveFlowControlMaxBytes returns the global flow-control byte limit used when
+// flowControl.maxBytes is unset: half of the request-body budget. Queued requests keep their
+// bodies charged to that budget, so flow control rejects at this limit, with a Retry-After hint,
+// before the budget turns requests away at intake. The other half is left for bodies that are
+// being read or are in flight.
+func deriveFlowControlMaxBytes(requestBodyMemoryLimit int64) uint64 {
+	if requestBodyMemoryLimit <= 0 {
+		return 0
+	}
+	// A limit of 1, which DefaultRequestBodyMemoryLimit returns for a tiny
+	// GOMEMLIMIT, would halve to 0 and leave maxBytes unlimited.
+	return max(uint64(requestBodyMemoryLimit)/2, 1)
 }
 
 // ensureEvictionPlugins registers the default eviction policy plugins on handle
@@ -208,7 +229,7 @@ func resolveEvictionPlugin[T fwkplugin.Plugin](handle fwkplugin.Handle, pluginTy
 
 // buildRequestEvictor assembles the in-flight eviction plumbing: the victim filter and ordering
 // policies, the ImmediateResponse eviction mechanism, and the tracking queue that ties them
-// together. See docs/flow-control-eviction.md.
+// together.
 func buildRequestEvictor(handle fwkplugin.Handle, allowExperimentalPlugins bool) (*fceviction.RequestEvictor, error) {
 	orderingPlugin, err := resolveEvictionPlugin[fwkfc.EvictionOrderingPolicy](
 		handle, evictordering.PriorityThenTimeOrderingType, evictionOrderingInterfaceName, false,

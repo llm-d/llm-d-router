@@ -86,6 +86,7 @@ func TestRecorder_StartAppliesDefaults(t *testing.T) {
 	require.Equal(t, DefaultDuration.String(), status.Duration)
 	require.Equal(t, int64(DefaultMaxBytes), status.MaxBytes)
 	require.Equal(t, DefaultBlockSize, status.BlockSize)
+	require.Equal(t, "approx-prefix-cache-producer", status.PrefixProducer)
 }
 
 func TestRecorder_StartRejectsBadBounds(t *testing.T) {
@@ -99,6 +100,9 @@ func TestRecorder_StartRejectsBadBounds(t *testing.T) {
 		{name: "negative_duration", cfg: Config{Duration: -time.Second}},
 		{name: "negative_max_bytes", cfg: Config{MaxBytes: -1}},
 		{name: "negative_block_size", cfg: Config{BlockSize: -16}},
+		{name: "duration_above_limit", cfg: Config{Duration: MaxDuration + 1}},
+		{name: "max_bytes_above_limit", cfg: Config{MaxBytes: DefaultMaxBytes + 1}},
+		{name: "block_size_below_limit", cfg: Config{BlockSize: MinBlockSize - 1}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -189,6 +193,15 @@ func TestSession_ByteCapStopsCaptureWithoutGaps(t *testing.T) {
 	require.Equal(t, StopMaxBytes, status.StopReason)
 	require.Equal(t, int64(3), status.Records)
 	require.Equal(t, 3*lineLen, status.Bytes)
+	require.Positive(t, status.Dropped)
+	require.Equal(t, int64(10), status.Records+status.Dropped+status.Unfinished)
+}
+
+func TestSession_AcceptsTheLimits(t *testing.T) {
+	var r Recorder
+	_, err := r.Start(Config{Duration: MaxDuration, MaxBytes: DefaultMaxBytes, BlockSize: MinBlockSize})
+	require.NoError(t, err)
+	r.Stop()
 }
 
 func TestSession_ByteCapHoldsUnderBurst(t *testing.T) {
@@ -214,7 +227,9 @@ func TestSession_ByteCapHoldsUnderBurst(t *testing.T) {
 	status := s.Status()
 	require.Equal(t, StopMaxBytes, status.StopReason)
 	require.LessOrEqual(t, status.Bytes, int64(maxBytes))
+	require.LessOrEqual(t, cap(s.buf), maxBytes)
 	require.Equal(t, int64(len(records)), status.Records)
+	require.Equal(t, int64(32*50), status.Records+status.Dropped+status.Unfinished)
 }
 
 func TestPending_FinishDropsWhenQueueIsFull(t *testing.T) {

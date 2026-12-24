@@ -64,7 +64,8 @@ func SetupSchedulingCaptureHandlers(registrar engine.MetricsHandlerRegistrar, re
 }
 
 // newCaptureStartHandler starts a capture. The query parameters sampleRate,
-// duration, maxBytes and blockSize replace the capture package's defaults.
+// duration, maxBytes, blockSize and prefixMatchInfoProducerName replace the
+// capture package's defaults, within its limits.
 func newCaptureStartHandler(recorder *capture.Recorder) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !captureMethodAllowed(w, r, http.MethodPost) {
@@ -170,6 +171,11 @@ func parseCaptureConfig(query url.Values) (capture.Config, error) {
 			cfg.BlockSize, err = strconv.Atoi(value)
 			if err == nil && cfg.BlockSize <= 0 {
 				err = errors.New("must be positive")
+			}
+		case "prefixMatchInfoProducerName":
+			cfg.PrefixProducer = value
+			if value == "" {
+				err = errors.New("must not be empty")
 			}
 		default:
 			err = errors.New("unknown parameter")
