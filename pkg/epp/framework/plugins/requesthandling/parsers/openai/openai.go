@@ -214,7 +214,7 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 		(apiType == responsesAPI && hasResponsesTruncation(bodyMap))
 	extractedBody.MaxOutputTokens = maxOutputTokensForAPI(apiType, bodyMap)
 	if apiType == chatCompletionsAPI {
-		if raw, ok := bodyMap[reqcommon.FieldN]; ok {
+		if raw := bodyMap[reqcommon.FieldN]; raw != nil {
 			if n, err := reqcommon.NonNegativeInt(raw); err == nil && n > 1 {
 				extractedBody.OutputChoiceCount = n
 			}
