@@ -28,6 +28,7 @@ service PeerSync {
 enum Capability {
   CAPABILITY_UNSPECIFIED = 0;
   CAPABILITY_SNAPSHOTS = 1;
+  CAPABILITY_SEQUENCED = 2;
 }
 
 message SyncRequest {
@@ -35,12 +36,15 @@ message SyncRequest {
     Hello hello = 1;
     SnapshotBatch snapshot = 2;
     Heartbeat heartbeat = 3;
+    SequenceBatch sequence = 4;
+    Leaving leaving = 5;
   }
 }
 
 message SyncResponse {
   oneof body {
     HelloAck hello_ack = 1;
+    RepairRequest repair = 2;
   }
 }
 
@@ -70,3 +74,38 @@ message SnapshotBatch {
 }
 
 message Heartbeat {}
+
+// SequencePage carries generations [start, start+len(elements)) for one
+// endpoint. A page with no elements is a marker whose start is the publisher
+// tip. Epoch starts at 1 and increases when the publisher restarts a window.
+// Epoch 0 is invalid.
+message SequencePage {
+  string endpoint_id = 1;
+  uint64 epoch = 2;
+  uint64 base = 3;
+  uint64 start = 4;
+  repeated bytes elements = 5;
+}
+
+// SequenceBatch carries one or more SequencePage entries for one state key.
+message SequenceBatch {
+  string state_key = 1;
+  repeated SequencePage pages = 2;
+}
+
+// RepairRange asks a publisher to resend generations starting at from for one
+// endpoint and epoch.
+message RepairRange {
+  string endpoint_id = 1;
+  uint64 epoch = 2;
+  uint64 from = 3;
+}
+
+// RepairRequest groups repair ranges for one state key on the reverse stream.
+message RepairRequest {
+  string state_key = 1;
+  repeated RepairRange ranges = 2;
+}
+
+// Leaving ends the stream and withdraws all state for the replica in Hello.
+message Leaving {}

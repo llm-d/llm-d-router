@@ -165,6 +165,28 @@ func TestBuildConfigDefaultsStalenessPolicy(t *testing.T) {
 	require.Equal(t, StalenessSaturated, cfg.StalenessPolicy)
 }
 
+// With kvCacheUtilThreshold unset, an endpoint's KV cache term is its KV cache usage and the
+// filter's KV cache limit is 1.0.
+func TestUtilizationDetectorFactory_DefaultKVCacheUtilThreshold(t *testing.T) {
+	t.Parallel()
+
+	plugin, err := UtilizationDetectorFactory("test-util-detector",
+		fwkplugin.StrictDecoder([]byte(`{"metricsStalenessThreshold": "1h"}`)),
+		fwkplugin.NewEppHandle(t.Context(), func() []types.NamespacedName { return nil }))
+	require.NoError(t, err)
+	detector, ok := plugin.(*Detector)
+	require.True(t, ok)
+	now := time.Now()
+
+	saturation := detector.Saturation(t.Context(), []fwkdl.Endpoint{makePodMetric("pod1", 0, 0.9, now)})
+	require.InDelta(t, 0.9, saturation, 1e-9)
+
+	almostFull := makeSchedulingEndpoint("almost-full", 0, 0.99, now)
+	full := makeSchedulingEndpoint("full", 0, 1.0, now)
+	got := detector.Filter(t.Context(), nil, []fwksched.Endpoint{almostFull, full})
+	require.Equal(t, []fwksched.Endpoint{almostFull}, got)
+}
+
 // TestDetector_TypedName provides structural assurance that initialization assigns proper types.
 func TestDetector_TypedName(t *testing.T) {
 	t.Parallel()

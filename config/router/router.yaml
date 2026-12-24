@@ -1,0 +1,178 @@
+# Router configuration (cmd/router).
+#
+# cmd/router runs the Coordinator pipeline and one EPP engine in one process.
+# It sends each pipeline call to the worker pod that the engine selects.
+#
+# The log_level, tracing, server and pipeline keys are those of the
+# Coordinator, and config/coordinator/coordinator.yaml lists each of them.
+# This file lists the keys that cmd/router adds, and the Coordinator keys that
+# it rejects. The uncommented values are an example of the disaggregated mode,
+# and some of them are the defaults. The commented values are the defaults. An
+# environment variable overrides each key:
+# COORDINATOR_ and the key path in upper case, with "_" in place of ".", for
+# example COORDINATOR_BACKEND_TIMEOUT.
+#
+# Startup fails on a top-level key other than log_level, tracing, server,
+# backend, epp and pipeline, and on a backend or epp key that is not in this
+# file. A misspelled server or pipeline key is ignored.
+
+log_level: 2
+
+# tracing: false
+
+# gateway is not supported: cmd/router has no gateway between the pipeline and
+# the worker pods. Use backend for the transport to the pods.
+
+server:
+  listen_addr: ":8080"
+
+  # loopback is not supported: a pipeline call goes to the pod that the engine
+  # selects, so a pod-local frontend has no pod to call.
+
+  # metrics_port and metrics_cert_dir configure the metrics and admin server of
+  # the engine, which also serves the Coordinator metrics. 0 turns the server
+  # off.
+  # metrics_port: 9090
+  # metrics_cert_dir: ""
+
+  # metrics_bind_address is the IP address of the metrics server, without a
+  # port. Empty binds each address.
+  # metrics_bind_address: ""
+
+  # metrics_endpoint_auth authenticates and authorizes each request to the
+  # metrics server with the Kubernetes API (TokenReview and
+  # SubjectAccessReview). metrics_cert_dir requires it. With file discovery,
+  # the metrics server has no authentication and metrics_cert_dir fails
+  # startup.
+  # metrics_endpoint_auth: true
+
+  # enable_pprof adds the pprof handlers to the metrics server.
+  # enable_pprof: false
+
+  # enable_endpoints_api adds the endpoints API (docs/endpoints_api.md) to the
+  # metrics server.
+  # enable_endpoints_api: false
+
+  # trust_forwarded_headers reads the client address from the True-Client-IP,
+  # X-Real-IP and X-Forwarded-For headers, in this order. Set it only behind a
+  # proxy that overwrites the three headers.
+  # trust_forwarded_headers: false
+
+  # max_request_body_size is the limit of a client request body in MiB. The
+  # default is 64, or half of epp.request_body_memory_limit when that is
+  # smaller. A value in the file must be positive and at most
+  # epp.request_body_memory_limit.
+  # max_request_body_size: 64
+
+# backend configures the connections from cmd/router to the worker pods.
+# backend:
+#   # scheme is http or https. With http, gRPC calls use HTTP/2 without TLS.
+#   scheme: http
+#   # timeout is the time limit for the response headers of a worker call. It
+#   # includes admission and the wait in the flow-control queue. 0 is no limit.
+#   timeout: 60s
+#   max_idle_conns: 1000
+#   max_idle_conns_per_host: 100
+#   idle_conn_timeout: 90s
+#   # insecure_skip_verify skips the verification of the pod certificate. It
+#   # has no effect with a ca_cert_path.
+#   insecure_skip_verify: false
+#   # ca_cert_path is a PEM file of the CA certificates for the pod
+#   # certificates. Empty uses the system CA certificates. It requires
+#   # scheme: https.
+#   ca_cert_path: ""
+#   # client_cert_path and client_key_path are the PEM files of the client
+#   # certificate for mTLS to the pods. Set them together. They require
+#   # scheme: https and a positive idle_conn_timeout. The router reads a
+#   # rotated certificate from the files.
+#   client_cert_path: ""
+#   client_key_path: ""
+
+# epp configures the engine. Each key is the cmd/epp flag of the same name,
+# with "_" in place of "-".
+epp:
+  # config_file is the EndpointPickerConfig file. config_text holds the same
+  # config inline. Set at most one of them. With neither, the engine uses its
+  # built-in default config.
+  config_file: /config/default-plugins.yaml
+  # config_text: ""
+
+  # watch_config_file reloads the supported changes of config_file. With the
+  # EPP_STARTUP_CONFIG_REVISION environment variable, the router starts to
+  # serve (/healthz and /readyz included) only when the first line of the file
+  # is "# llm-d-startup-config-revision: <revision>".
+  # watch_config_file: false
+
+  # objectives_file holds the objectives (name, priority) with file discovery.
+  # objectives_file: ""
+
+  # feature_gates are applied after the featureGates of the config.
+  # feature_gates: []
+
+  # allow_experimental_plugins lets the config use plugins with Alpha
+  # stability. The default is false. The disaggregated mode needs true, because
+  # header-profile-handler has Alpha stability.
+  allow_experimental_plugins: true
+
+  # The engine takes the worker pods from an InferencePool (pool_name) or from
+  # a label selector (endpoint_selector with endpoint_target_ports).
+  # pool_namespace defaults to the NAMESPACE environment variable.
+  # pool_name: ""
+  # pool_namespace: ""
+  endpoint_selector: app=my-model-server
+  endpoint_target_ports: [8000]
+
+  # data_parallel_start_rank_label: ""
+  # disable_endpoint_subset_filter: false
+
+  # refresh_metrics_interval: 50ms
+  # refresh_prometheus_metrics_interval: 5s
+  # metrics_staleness_threshold: 2s
+  # plugin_state_staleness_threshold: 5m
+
+  # request_body_memory_limit is the shared limit of the buffered request
+  # bodies, for example 1Gi. The default is one sixteenth of GOMEMLIMIT, or
+  # 256Mi when GOMEMLIMIT is not set.
+  # request_body_memory_limit: ""
+
+  # enable_tool_calling_telemetry: false
+  # trace_baggage_keys: []
+  # enable_request_id_response_header: true
+  # enable_traceparent_response_header: false
+  # fairness_id_metric_label_limit: 1000
+
+  # scheduling_decisions_history is the number of scheduling decisions that
+  # /debug/scheduling/recent keeps. 0 turns the handler off. It is not
+  # supported with file discovery.
+  # scheduling_decisions_history: 0
+  # scheduling_decisions_top_endpoints: 5
+
+# pipeline selects the mode of the router.
+#
+#   Passthrough: no step. The router selects a pod and forwards the request.
+#
+#     pipeline:
+#       steps: []
+#
+#   Tokenize once: the router tokenizes the prompt and one pod serves the
+#   request.
+#
+#     pipeline:
+#       kv_connector: kv-none
+#       steps:
+#         - type: render
+#           params:
+#             address: http://my-model-server:8000
+#         - type: decode
+#           params:
+#             forward_prompt_token_ids: true
+#
+#   Disaggregated: separate pods run the prefill and decode steps. The
+#   EndpointPickerConfig needs the header-profile-handler plugin and one
+#   scheduling profile with the name of each encode, prefill and decode step.
+#   A render step calls its params.address and needs no profile.
+pipeline:
+  kv_connector: kv-nixl
+  steps:
+    - type: prefill
+    - type: decode

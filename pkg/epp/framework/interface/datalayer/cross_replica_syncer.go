@@ -64,6 +64,16 @@ type CrossReplicaStarter interface {
 	Start(ctx context.Context) error
 }
 
+// CrossReplicaCloser lets a syncer notify peers after requests drain and
+// before the serving context ends.
+type CrossReplicaCloser interface {
+	CrossReplicaSyncer
+
+	// Close must be idempotent and safe for concurrent calls. It must tolerate
+	// an unstarted syncer and active publishers, and return when ctx expires.
+	Close(ctx context.Context)
+}
+
 // ErrCoordinationUnsupported is returned by GetOrSet from a CrossReplicaSyncer
 // that cannot provide linearizable request-level state across replicas.
 var ErrCoordinationUnsupported = errors.New("the cross-replica syncer does not support GetOrSet")
@@ -82,6 +92,15 @@ type CoordinationChecker interface {
 type CoordinationConsumer interface {
 	RequiresCoordination() bool
 }
+
+// PartialPublishError is a SetBatch failure for an endpoint whose value reached
+// some peers and not others. The failure counts as a publish error, and the
+// runtime still imports the endpoint's peer snapshot.
+type PartialPublishError struct{ Err error }
+
+func (e *PartialPublishError) Error() string { return e.Err.Error() }
+
+func (e *PartialPublishError) Unwrap() error { return e.Err }
 
 // CrossReplicaBatchSyncer is an optional interface for a CrossReplicaSyncer
 // that publishes many endpoints in one call. When the syncer implements it,
@@ -131,7 +150,17 @@ const MaxSequencedElementBytes = 1 << 20
 // value's generations keep increasing. An element bigger than
 // MaxSequencedElementBytes is a retraction of that generation. A syncer can
 // replicate such a value by sending only the elements it has not sent before.
-// Methods do not modify the receiver.
+//
+// A syncer can count all payload bytes in a suffix before it applies
+// retractions. If a later element in the same suffix retracts an earlier
+// one, the producer keeps the earlier slot but clears its payload before
+// publication.
+//
+// Methods do not modify the receiver. A producer does not modify a returned
+// value or its backing slices after Read returns it, so a syncer can retain and
+// read it from concurrent goroutines. Without an intervening Delete, a producer
+// that discards and recreates an endpoint sequence starts above every
+// generation it published for that endpoint.
 type SequencedValue interface {
 	Cloneable
 	// SequenceBase is the generation of the oldest element.
