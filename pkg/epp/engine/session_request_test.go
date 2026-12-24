@@ -42,6 +42,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc/codes"
+	grpcmetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -1894,6 +1895,88 @@ func TestSession_BaggageAttributesAndSpanRecording(t *testing.T) {
 	bag, err := baggage.New(m)
 	require.NoError(t, err)
 	assert.Nil(t, baggageAttributes(baggage.ContextWithBaggage(ctx, bag), nil))
+}
+
+// Sets the global tracer provider and propagator, so it does not run in parallel.
+func TestSessionOnRequestHeaders_TraceParent(t *testing.T) {
+	prevProvider := otel.GetTracerProvider()
+	prevProp := otel.GetTextMapPropagator()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(provider)
+	tracing.InitTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevProvider)
+		otel.SetTextMapPropagator(prevProp)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	const (
+		clientTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+		proxyTraceID  = "0af7651916cd43dd8448eb211c80319c"
+		clientSpanID  = "00f067aa0c9902b7"
+		proxySpanID   = "b7ad6b7169203331"
+	)
+	tests := []struct {
+		name        string
+		metadata    map[string]string
+		headers     http.Header
+		wantTraceID string
+		wantSpanID  string
+	}{
+		{
+			name:        "same_trace_uses_metadata_span",
+			metadata:    map[string]string{"traceparent": "00-" + clientTraceID + "-" + proxySpanID + "-01"},
+			headers:     http.Header{"Traceparent": {"00-" + clientTraceID + "-" + clientSpanID + "-01"}, "Baggage": {"tenant.id=acme"}},
+			wantTraceID: clientTraceID,
+			wantSpanID:  proxySpanID,
+		},
+		{
+			name:        "different_trace_uses_header_span",
+			metadata:    map[string]string{"traceparent": "00-" + proxyTraceID + "-" + proxySpanID + "-01"},
+			headers:     http.Header{"Traceparent": {"00-" + clientTraceID + "-" + clientSpanID + "-01"}, "Baggage": {"tenant.id=acme"}},
+			wantTraceID: clientTraceID,
+			wantSpanID:  clientSpanID,
+		},
+		{
+			name:        "no_metadata_uses_header_span",
+			headers:     http.Header{"Traceparent": {"00-" + clientTraceID + "-" + clientSpanID + "-01"}, "Baggage": {"tenant.id=acme"}},
+			wantTraceID: clientTraceID,
+			wantSpanID:  clientSpanID,
+		},
+		{
+			name:        "no_header_span_uses_metadata_span",
+			metadata:    map[string]string{"traceparent": "00-" + proxyTraceID + "-" + proxySpanID + "-01"},
+			headers:     http.Header{"Baggage": {"tenant.id=acme"}},
+			wantTraceID: proxyTraceID,
+			wantSpanID:  proxySpanID,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder.Reset()
+			ctx := tracing.ExtractGRPCMetadata(grpcmetadata.NewIncomingContext(t.Context(), grpcmetadata.New(tc.metadata)))
+			sess := NewSession(ctx, SessionDeps{
+				Director:         &mockRequestDirector{},
+				TraceBaggageKeys: []string{"tenant.id"},
+			})
+			_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:       http.MethodPost,
+				Path:         reqcommon.PathCompletions,
+				TraceHeaders: tc.headers,
+				HasBody:      true,
+			})
+			require.NoError(t, err)
+			sess.Close(ctx)
+
+			ended := recorder.Ended()
+			require.Len(t, ended, 1)
+			assert.Equal(t, tc.wantTraceID, ended[0].SpanContext().TraceID().String())
+			assert.Equal(t, tc.wantTraceID, ended[0].Parent().TraceID().String())
+			assert.Equal(t, tc.wantSpanID, ended[0].Parent().SpanID().String())
+			assert.Contains(t, ended[0].Attributes(), attribute.String("tenant.id", "acme"))
+		})
+	}
 }
 
 func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
