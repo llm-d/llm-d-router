@@ -78,6 +78,9 @@ type Config struct {
 	// of provided prefill hosts instead of always using the first one.
 	EnablePrefillerSampling bool
 
+	// PrefillMinTokens sets the sampling floor for single-token vLLM HTTP prefills over NIXLv2.
+	PrefillMinTokens int
+
 	// PrefillMaxRetries is the number of additional attempts when a prefill
 	// request fails with a 5xx error (e.g. connection reset → 502).
 	// 0 means no retries (original behavior).

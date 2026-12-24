@@ -124,6 +124,16 @@ func (l *httpNIXLSerialLeg) report(ctx context.Context) {
 	l.toolFields.report(ctx)
 }
 
+func (s *Server) capNIXLHTTPPrefill(body map[string]any, apiType reqcommon.APIType) {
+	limits := reqcommon.CapSingleToken(body, apiType)
+	if s.config.PrefillMinTokens == 1 {
+		switch apiType {
+		case reqcommon.APITypeChatCompletions, reqcommon.APITypeCompletions, reqcommon.APITypeVLLMGenerate:
+			limits[reqcommon.FieldMinTokens] = 1
+		}
+	}
+}
+
 func (l *httpNIXLSerialLeg) preparePrefill(w http.ResponseWriter, r *http.Request, _ string, prefillKV map[string]any) (func(*http.Request), int, func(trace.Span), bool) {
 	// Keeps the client's body intact for the decode request below.
 	prefillRequest := maps.Clone(l.body)
@@ -131,7 +141,7 @@ func (l *httpNIXLSerialLeg) preparePrefill(w http.ResponseWriter, r *http.Reques
 	// The EPP may forward the rendered prompt as kv_transfer_params.prompt_token_ids;
 	// both hops replace kv_transfer_params, so carry the IDs or both pods re-tokenize.
 	setPromptTokenIDs(prefillKV, l.s.clientPromptTokenIDs(l.body))
-	reqcommon.CapSingleToken(prefillRequest, l.apiType)
+	l.s.capNIXLHTTPPrefill(prefillRequest, l.apiType)
 
 	pbody, err := json.Marshal(prefillRequest)
 	if err != nil {
@@ -707,7 +717,7 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 	promptTokenIDs := s.clientPromptTokenIDs(body)
 	prefillRequest[reqcommon.FieldKVTransferParams] = prefillKV
 	setPromptTokenIDs(prefillKV, promptTokenIDs)
-	reqcommon.CapSingleToken(prefillRequest, apiType)
+	s.capNIXLHTTPPrefill(prefillRequest, apiType)
 
 	pbody, err := json.Marshal(prefillRequest)
 	if err != nil {

@@ -556,6 +556,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 		moriWrite          bool
 		moriParallel       bool
 		promptIsText       bool
+		prefillMinTokens   int
 		prefillCachedCount uint32
 		wantCachedCount    uint32
 		extraHeaders       func(prefillAddr string) map[string]string
@@ -583,6 +584,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 		{
 			name:               "nixlv2_read_text_text_zero_cached",
 			connector:          constants.KVConnectorNIXLV2,
+			prefillMinTokens:   1,
 			promptIsText:       true,
 			prefillCachedCount: 0,
 			wantCachedCount:    0,
@@ -772,6 +774,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 					Port:                       "0",
 					DecoderURL:                 decodeURL,
 					KVConnector:                tc.connector,
+					PrefillMinTokens:           tc.prefillMinTokens,
 					MooncakeBootstrapPort:      mcBootstrapPort,
 					MoRIIOWriteMode:            tc.moriWrite,
 					MoRIIOParallelDispatch:     tc.moriParallel,

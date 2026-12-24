@@ -33,6 +33,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/spf13/pflag"
+	yamlv2 "go.yaml.in/yaml/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
@@ -80,6 +81,7 @@ const (
 	inferencePool             = "inference-pool"
 	poolGroup                 = "pool-group"
 	maxIdleConnsPerHost       = "max-idle-conns-per-host"
+	prefillMinTokens          = "prefill-min-tokens" //#nosec G101 -- CLI and YAML option name
 	prefillMaxRetries         = "prefill-max-retries"
 	prefillRetryBackoff       = "prefill-retry-backoff"
 	prefillTimeout            = "prefill-timeout"
@@ -146,6 +148,7 @@ type yamlConfiguration struct {
 	InferencePool              string   `json:"inference-pool,omitempty"`
 	PoolGroup                  string   `json:"pool-group,omitempty"`
 	MaxIdleConnsPerHost        int      `json:"max-idle-conns-per-host,omitempty"`
+	PrefillMinTokens           *int     `json:"prefill-min-tokens,omitempty"`
 	PrefillMaxRetries          *int     `json:"prefill-max-retries,omitempty"`
 	PrefillRetryBackoff        string   `json:"prefill-retry-backoff,omitempty"`
 	PrefillTimeout             string   `json:"prefill-timeout,omitempty"`
@@ -386,6 +389,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&opts.inferencePool, inferencePool, opts.inferencePool, "InferencePool in namespace/name or name format (e.g., default/my-pool or my-pool). A single name implies the 'default' namespace. Can also use INFERENCE_POOL env var.")
 
 	fs.IntVar(&opts.MaxIdleConnsPerHost, "max-idle-conns-per-host", opts.MaxIdleConnsPerHost, "max idle keep-alive connections per host for reverse proxy transports; set to at least the expected concurrency")
+	fs.IntVar(&opts.PrefillMinTokens, prefillMinTokens, opts.PrefillMinTokens, "Set min_tokens=1 on NIXLv2 HTTP prefill requests for Completions, Chat Completions, and vLLM Generate. 0 omits min_tokens (default).")
 	fs.IntVar(&opts.PrefillMaxRetries, prefillMaxRetries, opts.PrefillMaxRetries, "max retry attempts when a prefill request fails with a 5xx error; 0 means no retries (default)")
 	fs.DurationVar(&opts.PrefillRetryBackoff, prefillRetryBackoff, opts.PrefillRetryBackoff, "delay between prefill retry attempts")
 	fs.DurationVar(&opts.PrefillTimeout, prefillTimeout, opts.PrefillTimeout, "timeout for the first prefill attempt and each retry separately; an attempt that times out before the response arrives is retried under --prefill-max-retries, and a timed-out last attempt answers 504; 0 means no timeout (default)")
@@ -676,6 +680,12 @@ func (opts *Options) Validate() error {
 	if _, ok := supportedKVConnectors[opts.KVConnector]; !ok {
 		return fmt.Errorf("--kv-connector must be one of: %s", supportedKVConnectorNamesStr)
 	}
+	if opts.PrefillMinTokens != 0 && opts.PrefillMinTokens != 1 {
+		return fmt.Errorf("--%s must be 0 or 1, got %d", prefillMinTokens, opts.PrefillMinTokens)
+	}
+	if opts.PrefillMinTokens == 1 && opts.KVConnector != constants.KVConnectorNIXLV2 {
+		return fmt.Errorf("--%s=1 requires --kv-connector=%s", prefillMinTokens, constants.KVConnectorNIXLV2)
+	}
 
 	// Validate EC connector if provided
 	if opts.ECConnector != "" {
@@ -847,12 +857,37 @@ func (opts *Options) extractYAMLConfiguration() error {
 		return nil
 	}
 
+	if err := validateYAMLPrefillMinTokens(yamlData); err != nil {
+		return fmt.Errorf("failed to unmarshal sidecar configuration: %w", err)
+	}
+
 	// fail on unknown YAML fields
 	if err := yaml.UnmarshalStrict(yamlData, &yamlConfiguration); err != nil {
 		return fmt.Errorf("failed to unmarshal sidecar configuration: %w", err)
 	}
 
 	opts.mergeYAMLConfiguration(yamlConfiguration)
+	return nil
+}
+
+// Use the same YAML decoder as sigs.k8s.io/yaml for merge keys and aliases.
+// JSON conversion can turn a rounded float into an integer, and decoding
+// null into *int would make it indistinguishable from an omitted option.
+func validateYAMLPrefillMinTokens(data []byte) error {
+	var fields map[any]any
+	if err := yamlv2.UnmarshalStrict(data, &fields); err != nil {
+		return err
+	}
+	for key, raw := range fields {
+		name, ok := key.(string)
+		if !ok || !strings.EqualFold(name, prefillMinTokens) {
+			continue
+		}
+		value, ok := raw.(int)
+		if !ok || (value != 0 && value != 1) {
+			return fmt.Errorf("%s must be the integer 0 or 1", prefillMinTokens)
+		}
+	}
 	return nil
 }
 
@@ -934,6 +969,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	}
 	if cfg.PoolGroup != "" && !opts.isFlagSet(poolGroup) {
 		opts.PoolGroup = cfg.PoolGroup
+	}
+	if cfg.PrefillMinTokens != nil && !opts.isFlagSet(prefillMinTokens) {
+		opts.PrefillMinTokens = *cfg.PrefillMinTokens
 	}
 	if cfg.PrefillMaxRetries != nil && !opts.isFlagSet(prefillMaxRetries) {
 		opts.PrefillMaxRetries = *cfg.PrefillMaxRetries

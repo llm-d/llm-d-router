@@ -924,6 +924,99 @@ func TestValidateDecodeHeaderTimeout(t *testing.T) {
 	require.ErrorContains(t, opts.Validate(), "--decode-header-timeout must be non-negative")
 }
 
+func TestSidecarYAMLMergeKeys(t *testing.T) {
+	const separate = "<<: {health-path: /review}\n<<: {secure-serving: false}"
+	const sequence = "<<: [{health-path: /review}, {secure-serving: false}]"
+	for _, tc := range []struct {
+		name string
+		arg  string
+	}{
+		{"separate_inline", "--configuration=" + separate},
+		{"separate_file", "--configuration-file=" + writeTempYAML(t, "separate.yaml", separate)},
+		{"sequence_inline", "--configuration=" + sequence},
+		{"sequence_file", "--configuration-file=" + writeTempYAML(t, "sequence.yaml", sequence)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, fs := newTestOptions(t)
+			require.NoError(t, fs.Parse([]string{tc.arg}))
+			require.NoError(t, opts.Complete())
+			require.NoError(t, opts.Validate())
+			require.Equal(t, "/review", opts.HealthPath)
+			require.False(t, opts.SecureServing)
+			require.Zero(t, opts.PrefillMinTokens)
+		})
+	}
+}
+
+func TestPrefillMinTokensOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"default", nil, 0},
+		{"yaml_omitted", []string{"--configuration=port: 8080"}, 0},
+		{"yaml_zero", []string{"--configuration=prefill-min-tokens: 0"}, 0},
+		{"disabled", []string{"--prefill-min-tokens=0", "--kv-connector=mooncake"}, 0},
+		{"enabled", []string{"--prefill-min-tokens=1"}, 1},
+		{"yaml_enabled", []string{"--configuration=prefill-min-tokens: 1"}, 1},
+		{"yaml_integer_alias", []string{"--configuration=data-parallel-size: &one 1\nprefill-min-tokens: *one"}, 1},
+		{"cli_overrides_yaml", []string{"--configuration=prefill-min-tokens: 1", "--prefill-min-tokens=0"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, fs := newTestOptions(t)
+			require.NoError(t, fs.Parse(tc.args))
+			require.NoError(t, opts.Complete())
+			require.NoError(t, opts.Validate())
+			require.Equal(t, tc.want, opts.PrefillMinTokens)
+		})
+	}
+}
+
+func TestInvalidPrefillMinTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"negative", []string{"--prefill-min-tokens=-1"}},
+		{"above_one", []string{"--prefill-min-tokens=2"}},
+		{"other_connector", []string{"--kv-connector=shared-storage", "--prefill-min-tokens=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, fs := newTestOptions(t)
+			require.NoError(t, fs.Parse(tc.args))
+			require.NoError(t, opts.Complete())
+			require.ErrorContains(t, opts.Validate(), "--prefill-min-tokens")
+		})
+	}
+	t.Run("non_integer", func(t *testing.T) {
+		_, fs := newTestOptions(t)
+		require.ErrorContains(t, fs.Parse([]string{"--prefill-min-tokens=1.5"}), "--prefill-min-tokens")
+	})
+}
+
+func TestInvalidYAMLPrefillMinTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"null", "null"},
+		{"empty", ""},
+		{"rounded_fraction", "1.0000000000000001"},
+		{"float", "1.0"},
+		{"fraction", "0.5"},
+		{"boolean", "true"},
+		{"quoted_integer", `"1"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, fs := newTestOptions(t)
+			file := writeTempYAML(t, "sidecar.yaml", "prefill-min-tokens: "+tc.value+"\n")
+			require.NoError(t, fs.Parse([]string{"--configuration-file=" + file}))
+			require.ErrorContains(t, opts.Complete(), prefillMinTokens)
+		})
+	}
+}
+
 func TestValidateDataParallelPortRange(t *testing.T) {
 	tests := []struct {
 		name             string
