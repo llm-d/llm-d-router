@@ -155,7 +155,10 @@ projections to read content. Prompt-affecting mutations must finish before
 token production; metadata added afterward must not affect tokenization.
 
 Native Generate requests carry final tokens and bypass
-rendering. Direct requests to the three `/render` endpoints retain model
+rendering. With `mm_payload: none` the Coordinator's Generate requests hold
+one token per media item instead; the plugin expands them from the
+`x-llm-d-mm-placeholder-spans` header, which the EPP keeps only from a
+trusted caller. Direct requests to the three `/render` endpoints retain model
 routing and pass through without local token
 production or response parsing.
 

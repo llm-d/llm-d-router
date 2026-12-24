@@ -377,7 +377,7 @@ lowercase. Steps use it as the base header set, then stamp the request ID and
 pipeline generates a coordinator-owned `x-llm-d-revision-decision-id` for every
 request. Client-provided values of the coordinator-owned headers are discarded: EPP
 routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
-`x-llm-d-peer-topology`, and `x-llm-d-pin-host-port`
+`x-llm-d-peer-topology`, `x-llm-d-mm-placeholder-spans`, and `x-llm-d-pin-host-port`
 (see [endpoint-pin-screener](../pkg/epp/framework/plugins/requesthandling/screener/endpointpin/README.md)),
 and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
 forwarding the request on any leg. The same headers are removed from the upstream response before it
@@ -535,6 +535,11 @@ values, the request profile, and the SHA-256 digest of the wire body. An unsigne
 gRPC leg, such as encode or a conditional-decode probe, still hashes its entire
 wire body when it attaches a routing proof. It continues to omit the
 body-fields signature.
+
+The proof also covers `x-llm-d-mm-placeholder-spans`, which the Coordinator sets on
+`content_parts` requests
+([Communication](communication.md#stage-4-encode-fan-out-one-per-media-entry)). The
+EPP keeps that header under the same conditions as the revision pin.
 
 On shared ingress, the EPP preserves the rollout revision pin only when
 `requestHandler.trustedCallerAuth` verifies a proof covering the configured

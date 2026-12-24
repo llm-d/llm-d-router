@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 
 	"github.com/go-logr/logr"
@@ -68,6 +69,47 @@ func gatewayHeaders(reqCtx *pipeline.RequestContext, phase string) map[string]st
 	headers[reqcommon.RequestIDHeaderKey] = reqCtx.RequestID
 	headers[reqcommon.EPPProfileHeaderKey] = phase
 	return headers
+}
+
+// maxMMPlaceholderSpansBytes caps the x-llm-d-mm-placeholder-spans header, at
+// about 200 items. The routing proof repeats the value, and a proxy in front of
+// the EPP limits the size of all headers (Envoy: 60 KiB by default).
+const maxMMPlaceholderSpansBytes = 16 << 10
+
+// setMMPlaceholderSpans adds the header that tells the EPP what the collapsed
+// token_ids of a content_parts body stand for. entries hold the spans of that
+// prompt before it was collapsed. The EPP honors the header only from a trusted
+// caller, so the value also joins the routing metadata that the gateway client
+// signs. Without the header the EPP routes on the collapsed prompt, so a value
+// that does not fit into one is left out.
+func setMMPlaceholderSpans(logger logr.Logger, headers map[string]string, entries []pipeline.MultimodalEntry) {
+	ordered := slices.Clone(entries)
+	slices.SortFunc(ordered, func(a, b pipeline.MultimodalEntry) int { return a.Placeholder.Offset - b.Placeholder.Offset })
+	spans := make([]reqcommon.MMPlaceholderSpan, len(ordered))
+	removed := 0 // tokens that collapsing the earlier spans took out of the prompt
+	for i, entry := range ordered {
+		spans[i] = reqcommon.MMPlaceholderSpan{
+			CollapsedOffset: entry.Placeholder.Offset - removed,
+			ExpandedLength:  entry.Placeholder.Length,
+			Modality:        entry.Modality,
+			Hash:            entry.Hash,
+		}
+		removed += entry.Placeholder.Length - 1
+	}
+	value, err := reqcommon.FormatMMPlaceholderSpans(spans)
+	if err == nil && len(value) > maxMMPlaceholderSpansBytes {
+		err = fmt.Errorf("%d bytes for %d spans exceed %d bytes", len(value), len(spans), maxMMPlaceholderSpansBytes)
+	}
+	if err != nil {
+		logger.V(logutil.DEFAULT).Info("sending no "+reqcommon.MMPlaceholderSpansHeaderKey, "reason", err.Error())
+		return
+	}
+	headers[reqcommon.MMPlaceholderSpansHeaderKey] = value
+	signed := url.Values{reqcommon.MMPlaceholderSpansHeaderKey: {value}}.Encode()
+	if routing := headers[reqcommon.TrustedRoutingAuthHeaderKey]; routing != "" {
+		signed = routing + "&" + signed
+	}
+	headers[reqcommon.TrustedRoutingAuthHeaderKey] = signed
 }
 
 // checkStatus returns a pipeline.UpstreamError tagged with step when the status

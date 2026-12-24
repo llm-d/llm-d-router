@@ -643,14 +643,9 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 		recordedFailure = true
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckRoutingHeaders, reason)
 	}
-	for _, screener := range d.requestControlPlugins.screeners {
-		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
-		if !ok {
-			continue
-		}
-		name := protected.TrustedRoutingHeaderName()
+	sanitize := func(name string) {
 		if name == "" || headers[name] == "" {
-			continue
+			return
 		}
 		if !unsanitized && auth != nil && !verifyAttempted {
 			verifyAttempted = true
@@ -672,6 +667,13 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 				// Also covers a valid proof signed for a different value.
 				recordFailure(metrics.TrustedCallerAuthFailureInvalid)
 			}
+		}
+	}
+	// The token-producer reads the placeholder spans, so no screener names them.
+	sanitize(reqcommon.MMPlaceholderSpansHeaderKey)
+	for _, screener := range d.requestControlPlugins.screeners {
+		if protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener); ok {
+			sanitize(protected.TrustedRoutingHeaderName())
 		}
 	}
 	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {

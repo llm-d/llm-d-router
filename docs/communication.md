@@ -668,6 +668,8 @@ When the render step omits the tensors (see [2.A](#response-with-mm_payload-none
 
 The part type is `image_url`, `audio_url` or `video_url` by modality. `url` is the media URL from the client part; an inline `input_audio` part becomes a `data:` URL. `uuid` is the entry's render hash, so the encode response keys `ec_transfer_params` by the same hash prefill looks up. The client's `cache_salt`, when set, is forwarded as well: vLLM scopes an item's hash to it (vllm-project/vllm#70850), and the prefill request carries it too.
 
+The EPP reads `token_ids`, which is far shorter here than the prompt the worker runs. The request therefore carries `x-llm-d-mm-placeholder-spans: 1:4096:image:abc123hash`, one `collapsed_offset:expanded_length:modality:hash` entry per collapsed span, with offsets into its own `token_ids`. An EPP that trusts the coordinator (see [Caller fields](coordinator_architecture.md#caller-fields)) rebuilds the expanded prompt and its multimodal features from the header; any other EPP drops it and routes on the collapsed prompt. The header never reaches the worker. The coordinator leaves it out when it would exceed 16 KiB (about 200 items) or when a hash does not fit into a header, which a client-supplied `uuid` can cause.
+
 #### Response
 
 ```json
@@ -901,7 +903,7 @@ x-llm-d-epp-profile: prefill
 
 #### Request when render omitted the tensors
 
-When the render step omits the tensors and prefill does not send `features` (see [2.A](#response-with-mm_payload-none)), the request carries one `content_parts` item per entry, in entry order, and no `features`. Each placeholder span in `token_ids` is collapsed to its first token; the worker re-expands the prompt to the token sequence render produced. The collapse relies on each span being a uniform run of one placeholder token, the shape the Qwen-VL family produces and the form validated here; a model whose parser interleaves other tokens inside a span (vLLM's `is_embed` mask, which the render response does not carry; see vllm-project/vllm#54548) fails the request rather than sending a prompt the worker would expand differently. The `features` form keeps the expanded ids and is unaffected. `ec_transfer_params` from the encode stage is sent as in the `features` form:
+When the render step omits the tensors and prefill does not send `features` (see [2.A](#response-with-mm_payload-none)), the request carries one `content_parts` item per entry, in entry order, and no `features`. Each placeholder span in `token_ids` is collapsed to its first token; the worker re-expands the prompt to the token sequence render produced. The collapse relies on each span being a uniform run of one placeholder token, the shape the Qwen-VL family produces and the form validated here; a model whose parser interleaves other tokens inside a span (vLLM's `is_embed` mask, which the render response does not carry; see vllm-project/vllm#54548) fails the request rather than sending a prompt the worker would expand differently. The `features` form keeps the expanded ids and is unaffected. `ec_transfer_params` from the encode stage is sent as in the `features` form. The request carries the `x-llm-d-mm-placeholder-spans` header of [Stage 4](#stage-4-encode-fan-out-one-per-media-entry) with one entry per item, here `1:4096:image:abc123hash,2:2048:image:def456hash`:
 
 ```json
 {

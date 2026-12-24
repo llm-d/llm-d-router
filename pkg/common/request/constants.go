@@ -54,7 +54,8 @@ const (
 	// it before preserving router-owned body fields and removes it before
 	// forwarding the request upstream.
 	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
-	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases.
+	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases
+	// and MMPlaceholderSpansHeaderKey.
 	TrustedRoutingAuthHeaderKey = "x-llm-d-trusted-routing-auth" //#nosec G101 -- HTTP header name, not a credential
 
 	SGLangOverrideBootstrapHostHeaderKey       = "x-override-bootstrap-host"

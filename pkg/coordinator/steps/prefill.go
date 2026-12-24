@@ -140,13 +140,19 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending request", "path", path)
 
+	headers := gatewayHeaders(reqCtx, gateway.PhasePrefill)
+	// Without mm_payload the content_parts are the client's own, with token_ids
+	// that no render step expanded.
+	if reqCtx.MMPayload != "" && body["content_parts"] != nil {
+		setMMPlaceholderSpans(logger, headers, reqCtx.MultimodalEntries)
+	}
 	resp, err := postToGateway(withPrefillPreTokenizedPrompt(ctx, s.gwClient, reqCtx, body), logger, s.gwClient, gatewayRequest{
 		logMsg:   "request body",
 		step:     PrefillStepName,
 		upstream: coordmetrics.UpstreamPrefill,
 		path:     path,
 		body:     bodySegments,
-		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
+		headers:  headers,
 	})
 	if err != nil {
 		return err

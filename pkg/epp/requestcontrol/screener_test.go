@@ -131,6 +131,7 @@ func TestDirectorHandleRequestRoutingTrustAtScreener(t *testing.T) {
 			headers[reqcommon.EPPProfileHeaderKey] = profile
 			headers[reqcommon.DisaggregatedRevisionHeaderKey] = revision
 			headers[customHeader] = revision
+			headers[reqcommon.MMPlaceholderSpansHeaderKey] = revision
 			headers["x-unrelated"] = "keep"
 			if tt.bodyAuth {
 				headers[reqcommon.TrustedCallerAuthHeaderKey] = auth.Sign(profile, request.RawBody)
@@ -139,6 +140,7 @@ func TestDirectorHandleRequestRoutingTrustAtScreener(t *testing.T) {
 				routing := url.Values{
 					reqcommon.DisaggregatedRevisionHeaderKey: {tt.signedRevision},
 					customHeader:                             {tt.signedRevision},
+					reqcommon.MMPlaceholderSpansHeaderKey:    {tt.signedRevision},
 				}
 				headers[reqcommon.TrustedRoutingAuthHeaderKey] = auth.SignRoutingHeaders(profile, routing.Encode(), request.RawBody)
 			}
@@ -152,10 +154,12 @@ func TestDirectorHandleRequestRoutingTrustAtScreener(t *testing.T) {
 			require.NoError(t, err)
 			for _, screener := range []*revisionScreener{defaultScreener, customScreener} {
 				require.NotNil(t, screener.seenHeaders, "%s screener did not run", screener.header)
-				if tt.want == "" {
-					assert.NotContains(t, screener.seenHeaders, screener.header, "header at screener boundary")
-				} else {
-					assert.Equal(t, tt.want, screener.seenHeaders[screener.header], "%s at screener boundary", screener.header)
+				for _, header := range []string{screener.header, reqcommon.MMPlaceholderSpansHeaderKey} {
+					if tt.want == "" {
+						assert.NotContains(t, screener.seenHeaders, header, "header at screener boundary")
+					} else {
+						assert.Equal(t, tt.want, screener.seenHeaders[header], "%s at screener boundary", header)
+					}
 				}
 				assert.Equal(t, "keep", screener.seenHeaders["x-unrelated"])
 			}
