@@ -207,10 +207,10 @@ EOF
   assert_rejected 'router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. Set router.epp.haMode=all-active to keep what earlier releases did for this configuration, or another mode to change it.' \
     --set router.epp.crossReplica.enabled=true
   if [[ ${chart} == llm-d-router-gateway ]]; then
-    assert_rejected 'router.epp.haMode=gke-preferred-backends sizes a StatefulSet' \
+    assert_rejected 'Use router.epp.haMode=all-active, with provider.gke.preferredBackends.preferredReplicas and provider.gke.preferredBackends.defaultReplicas left at 1.' \
       --set router.epp.haMode=gke-preferred-backends --set provider.name=gke --set router.epp.autoscaling.enabled=true
   else
-    assert_rejected 'router.epp.haMode=priority-routing sizes a StatefulSet' \
+    assert_rejected 'Use router.epp.haMode=all-active, with router.proxy.priorityRouting.primaryReplicas and router.proxy.priorityRouting.standbyReplicas left at 1.' \
       --set router.epp.haMode=priority-routing --set router.proxy.mode=service --set router.epp.autoscaling.enabled=true
   fi
 
@@ -244,8 +244,8 @@ EOF
   gke_sizing=(--set provider.name=gke --set provider.gke.preferredBackends.preferredReplicas=3
               --set provider.gke.preferredBackends.defaultReplicas=2)
   if [[ ${chart} == llm-d-router-gateway ]]; then
-    gke_legacy_message='router.epp.haMode=gke-preferred-backends replaces provider.gke.preferredBackends.enabled'
-    gke_sizing_message='preferredBackends.preferredReplicas or defaultReplicas above 1 sizes the EPP StatefulSet'
+    gke_legacy_message='replaces provider.gke.preferredBackends.enabled. Set router.epp.haMode=gke-preferred-backends with provider.name=gke and remove provider.gke.preferredBackends.enabled'
+    gke_sizing_message='preferredBackends.preferredReplicas or defaultReplicas above 1 sizes the EPP StatefulSet of router.epp.haMode=gke-preferred-backends, which no other mode renders. Set router.epp.haMode=gke-preferred-backends with provider.name=gke'
   else
     # The standalone chart renders no GCPBackendPolicy, so it has no mode to point these at.
     gke_legacy_message='provider.gke.preferredBackends.enabled=true is not supported in the llm-d-router-standalone chart'
@@ -282,8 +282,8 @@ EOF
     pr_sizing+=(--set router.proxy.mode=service)
     pr_disabled+=(--set router.proxy.mode=service)
     pr_mode+=(--set router.proxy.mode=service)
-    pr_legacy_message='router.epp.haMode=priority-routing replaces router.proxy.priorityRouting.enabled'
-    pr_sizing_message='priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet'
+    pr_legacy_message='replaces router.proxy.priorityRouting.enabled. Set router.epp.haMode=priority-routing with router.proxy.mode=service and remove router.proxy.priorityRouting.enabled'
+    pr_sizing_message='priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet of router.epp.haMode=priority-routing, which no other mode renders. Set router.epp.haMode=priority-routing with router.proxy.mode=service'
   else
     # Only the standalone chart renders the Envoy proxy that selects the primary.
     pr_legacy_message='router.proxy.priorityRouting.enabled=true is not supported in the llm-d-router-gateway chart'
