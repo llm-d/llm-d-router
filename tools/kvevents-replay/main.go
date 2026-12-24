@@ -158,6 +158,11 @@ func loadConfig(path string) (*replayConfig, error) {
 		}
 	}
 	cfg.KVEventsConfig.EventRecordingPath = ""
+	// The producer sizes the sliding-window index like the prefix index.
+	if kc := &cfg.KVEventsConfig; kc.IndexSlidingWindowGroups && kc.WindowIndexConfig == nil &&
+		cfg.IndexerConfig.KVBlockIndexConfig != nil {
+		kc.WindowIndexConfig = cfg.IndexerConfig.KVBlockIndexConfig.InMemoryConfig
+	}
 	return cfg, nil
 }
 

@@ -197,3 +197,28 @@ func TestRunRejectsUnknownConfigKeys(t *testing.T) {
 	err := run(context.Background(), []string{"--config", config, recording}, io.Discard)
 	require.ErrorContains(t, err, `unknown field "kvEventConfig"`)
 }
+
+// The sliding-window index takes the prefix index's size, as in the producer,
+// unless the file sizes it.
+func TestLoadConfigWindowIndexSize(t *testing.T) {
+	for _, tc := range []struct {
+		name, windowIndex string
+		want              int
+	}{
+		{"left out", "", 1000},
+		{"set", `, "windowIndexConfig": {"size": 20}`, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "replay.json")
+			require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, `{
+				"indexerConfig": {"kvBlockIndexConfig": {"inMemoryConfig": {"size": 1000}}},
+				"kvEventsConfig": {"indexSlidingWindowGroups": true%s}
+			}`, tc.windowIndex), 0o600))
+
+			cfg, err := loadConfig(path)
+			require.NoError(t, err)
+			require.NotNil(t, cfg.KVEventsConfig.WindowIndexConfig)
+			assert.Equal(t, tc.want, cfg.KVEventsConfig.WindowIndexConfig.Size)
+		})
+	}
+}
