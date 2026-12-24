@@ -570,7 +570,7 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 
 	call := coordmetrics.StartUpstreamCall(leg.upstream)
 	resp, err := reqcommon.SendWithHeaderTimeout(ctx, leg.headerTimeout, errDecodeHeaderTimeout, func(ctx context.Context) (*http.Response, error) {
-		return gwClient.PostSegments(ctx, reqCtx.OriginalPath, bodySegments, headers)
+		return gwClient.PostStreaming(ctx, reqCtx.OriginalPath, bodySegments, headers)
 	})
 	call.Done(ctx)
 	if err != nil {

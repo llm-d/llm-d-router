@@ -24,11 +24,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
@@ -79,6 +83,51 @@ func TestDecodeHeaderTimeout(t *testing.T) {
 			assert.Equal(t, tc.stream, errors.As(err, &answered), "only the proxied stream answers the client in the step")
 		})
 	}
+}
+
+// delayedBody returns the first bytes of a response body after delay, or the
+// cause that ended ctx before that.
+type delayedBody struct {
+	io.ReadCloser
+	ctx   context.Context
+	delay time.Duration
+}
+
+func (b *delayedBody) Read(p []byte) (int, error) {
+	select {
+	case <-b.ctx.Done():
+		return 0, context.Cause(b.ctx)
+	case <-time.After(b.delay):
+		b.delay = 0
+	}
+	return b.ReadCloser.Read(p)
+}
+
+// The gateway client logs response bodies at TRACE. For a forced request it
+// must not read the body before the headers have stopped the timer.
+func TestDecodeHeaderTimeoutStopsAtHeadersAtTrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const headerTimeout = time.Second
+		transport := &http.Transport{}
+		transport.RegisterProtocol("http", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			sseReply(`{"choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`)(rec, r)
+			resp := rec.Result()
+			resp.Body = &delayedBody{ReadCloser: resp.Body, ctx: r.Context(), delay: 2 * headerTimeout}
+			return resp, nil
+		}))
+		step, err := NewDecodeStep(gateway.NewWithTransport(transport, "http://worker"), nil)
+		require.NoError(t, err)
+		steps := []pipeline.Step{step}
+		require.NoError(t, EnableForceStream(steps, "", "", ""))
+		SetDecodeHeaderTimeout(steps, headerTimeout)
+
+		logger := funcr.NewJSON(func(string) {}, funcr.Options{Verbosity: logutil.TRACE})
+		recorder := httptest.NewRecorder()
+		require.NoError(t, step.Execute(log.IntoContext(t.Context(), logger), condForcedRequest(recorder)))
+		assert.Equal(t, http.StatusOK, recorder.Code)
+		assert.Contains(t, recorder.Body.String(), "hello")
+	})
 }
 
 // The 1ns timeout would end each of these calls if it applied to them.
