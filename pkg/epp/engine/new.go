@@ -53,6 +53,7 @@ type newOptions struct {
 	rawConfig            *RawConfigResult
 	requestControlConfig *requestcontrol.Config
 	decisionRecorder     *decisionhistory.Recorder
+	spanKind             trace.SpanKind
 }
 
 // Option configures optional dependencies supplied to New.
@@ -89,6 +90,13 @@ func WithRequestControlConfig(rcCfg *requestcontrol.Config) Option {
 // scheduling decisions debug handler returned by AdminHandlers.
 func WithDecisionRecorder(recorder *decisionhistory.Recorder) Option {
 	return func(o *newOptions) { o.decisionRecorder = recorder }
+}
+
+// WithSpanKind sets the kind of the request and request_orchestration spans.
+// The default is trace.SpanKindServer. A host that calls the engine under a
+// span of its own, such as an in-process proxy, sets trace.SpanKindInternal.
+func WithSpanKind(kind trace.SpanKind) Option {
+	return func(o *newOptions) { o.spanKind = kind }
 }
 
 // ValidateEndpointTargetPorts checks that ports has between 1 and 8 entries and
@@ -394,6 +402,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		ctx,
 		cfg.RefreshMetricsInterval,
 		cfg.MetricsStalenessThreshold,
+		cfg.RequestBodyMemoryLimit,
 		eppConfig,
 		handle,
 		cfg.AllowExperimentalPlugins,
@@ -408,6 +417,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	ProvisionObjectiveBands(bandControlPlane, da.objectivePriorities)
 
 	director := requestcontrol.NewDirectorWithConfig(da.datastore, scheduler, admissionController, endpointCandidates, rcCfg, da.gknn.Name)
+	director.SetSpanKind(o.spanKind)
 	var evictionLookup EvictionLookup
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
@@ -437,7 +447,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		DecisionRecorder:           o.decisionRecorder,
 		ReadinessCheckers:          checkers,
 		EndpointsReady:             EndpointsAPIReady(da.datastore, disc, da.configuredDiscovery),
-		SpanKind:                   trace.SpanKindServer,
+		SpanKind:                   o.spanKind,
 		Logger:                     logger,
 		ForwardInputControlHeaders: eppConfig.ForwardInputControlHeaders,
 	})

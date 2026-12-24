@@ -129,12 +129,13 @@ type ReusablePrefixTokens int
 // instance reached for the request in PreRequest.
 var P2PSourceDecisionDataKey = plugin.NewDataKey("P2PSourceDecisionDataKey", p2psourceconstants.P2PSourcePluginType)
 
-// P2PSourceDecision is a p2p-source-producer's decision for one request: the
-// outcome and endpoint_role it recorded in
-// llm_d_epp_p2p_source_decisions_total.
+// P2PSourceDecision associates the pull decision with its prefix prediction.
 type P2PSourceDecision struct {
-	Outcome      string
-	EndpointRole string
+	Outcome        string
+	EndpointRole   string
+	PrefixMatchKey plugin.DataKey
+	// PulledTokens is the predicted lead of a requested pull.
+	PulledTokens int
 }
 
 // SpeculativeTierKey is the CachedBlocksByTier key for speculative index

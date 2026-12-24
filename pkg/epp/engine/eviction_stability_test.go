@@ -140,6 +140,15 @@ func snapshotPluginRegistry(t *testing.T) {
 	})
 }
 
+func overrideEvictionPluginAlpha(t *testing.T, pluginType string) {
+	t.Helper()
+	snapshotPluginRegistry(t)
+	meta, ok := fwkplugin.RegistryMetadata[pluginType]
+	require.True(t, ok, "%s must be registered", pluginType)
+	meta.Stability = fwkplugin.StabilityAlpha
+	fwkplugin.RegistryMetadata[pluginType] = meta
+}
+
 func newEvictionPolicyHandle(t *testing.T) fwkplugin.Handle {
 	t.Helper()
 	handle := fwkplugin.NewEppHandle(t.Context(), nil)
@@ -154,7 +163,7 @@ func newEvictionPolicyHandle(t *testing.T) fwkplugin.Handle {
 	return handle
 }
 
-func loadAndInstantiateForTest(t *testing.T, configText string, allowAlpha bool) (*Config, *config.Config, fwkplugin.Handle, datastore.Datastore) {
+func loadAndInstantiateForTest(t *testing.T, configText string) (*Config, *config.Config, fwkplugin.Handle, datastore.Datastore) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -162,7 +171,7 @@ func loadAndInstantiateForTest(t *testing.T, configText string, allowAlpha bool)
 	cfg := testConfig(func(c *Config) {
 		c.ConfigText = configText
 		c.PoolName = "eviction-test-pool"
-		c.AllowExperimentalPlugins = allowAlpha
+		c.AllowExperimentalPlugins = false
 		c.RefreshMetricsInterval = 50 * time.Millisecond
 		c.MetricsStalenessThreshold = time.Second
 	})
@@ -177,41 +186,63 @@ func loadAndInstantiateForTest(t *testing.T, configText string, allowAlpha bool)
 }
 
 func TestInstantiateConfig_EvictionPlugins(t *testing.T) {
-	t.Run("registers_alpha_plugins_when_eviction_enabled", func(t *testing.T) {
-		_, _, handle, _ := loadAndInstantiateForTest(t, evictionEnabledConfigYAML, false)
-		err := fwkplugin.ValidatePluginStability(handle, false)
-		require.ErrorContains(t, err, errAlphaFlagMissing)
-		require.NoError(t, fwkplugin.ValidatePluginStability(handle, true))
+	t.Run("registers_beta_plugins_when_eviction_enabled", func(t *testing.T) {
+		_, _, handle, _ := loadAndInstantiateForTest(t, evictionEnabledConfigYAML)
+		for _, pluginType := range []string{
+			evictfiltering.SheddableFilterType,
+			evictordering.PriorityThenTimeOrderingType,
+		} {
+			meta, ok := fwkplugin.RegistryMetadata[pluginType]
+			require.True(t, ok, "%s must be registered", pluginType)
+			require.Equal(t, fwkplugin.StabilityBeta, meta.Stability, pluginType)
+			require.NotNil(t, handle.Plugin(pluginType), "%s must be on handle", pluginType)
+		}
+		require.NoError(t, fwkplugin.ValidatePluginStability(handle, false))
 	})
 
 	t.Run("skips_eviction_plugins_when_eviction_disabled", func(t *testing.T) {
-		_, _, handle, _ := loadAndInstantiateForTest(t, evictionDisabledConfigYAML, false)
+		_, _, handle, _ := loadAndInstantiateForTest(t, evictionDisabledConfigYAML)
+		require.Nil(t, handle.Plugin(evictfiltering.SheddableFilterType))
+		require.Nil(t, handle.Plugin(evictordering.PriorityThenTimeOrderingType))
 		require.NoError(t, fwkplugin.ValidatePluginStability(handle, false))
 	})
 
 	t.Run("skips_eviction_plugins_when_flow_control_gate_off", func(t *testing.T) {
-		_, _, handle, _ := loadAndInstantiateForTest(t, evictionFlowControlGateOffYAML, false)
+		_, _, handle, _ := loadAndInstantiateForTest(t, evictionFlowControlGateOffYAML)
+		require.Nil(t, handle.Plugin(evictfiltering.SheddableFilterType))
+		require.Nil(t, handle.Plugin(evictordering.PriorityThenTimeOrderingType))
 		require.NoError(t, fwkplugin.ValidatePluginStability(handle, false))
 	})
 
 	t.Run("preserves_colliding_user_plugin_name", func(t *testing.T) {
-		_, _, handle, _ := loadAndInstantiateForTest(t, evictionCollidingUserPluginYAML, false)
+		_, _, handle, _ := loadAndInstantiateForTest(t, evictionCollidingUserPluginYAML)
 		userPlugin := handle.Plugin(evictfiltering.SheddableFilterType)
 		require.NotNil(t, userPlugin)
 		require.Equal(t, maxscore.MaxScorePickerType, userPlugin.TypedName().Type)
 
+		evictFilter := handle.Plugin(evictfiltering.SheddableFilterType + "-default-1")
+		require.NotNil(t, evictFilter, "eviction filter must be registered under a collision-free name")
+		require.Equal(t, evictfiltering.SheddableFilterType, evictFilter.TypedName().Type)
+		evictOrdering := handle.Plugin(evictordering.PriorityThenTimeOrderingType)
+		require.NotNil(t, evictOrdering)
+		require.Equal(t, evictordering.PriorityThenTimeOrderingType, evictOrdering.TypedName().Type)
+		require.NoError(t, fwkplugin.ValidatePluginStability(handle, false))
+	})
+
+	t.Run("rejects_alpha_override_without_experimental_flag", func(t *testing.T) {
+		overrideEvictionPluginAlpha(t, evictfiltering.SheddableFilterType)
+		_, _, handle, _ := loadAndInstantiateForTest(t, evictionEnabledConfigYAML)
 		err := fwkplugin.ValidatePluginStability(handle, false)
 		require.ErrorContains(t, err, errAlphaFlagMissing)
-		require.NotContains(t, err.Error(), "does not implement")
 		require.NoError(t, fwkplugin.ValidatePluginStability(handle, true))
 	})
 }
 
-func TestBuildRequestEvictor_AllowsExperimentalFlag(t *testing.T) {
+func TestBuildRequestEvictor_AllowsDefaultBetaPlugins(t *testing.T) {
 	snapshotPluginRegistry(t)
 
-	t.Run("default_registry", func(t *testing.T) {
-		evictor, err := buildRequestEvictor(nil, true)
+	t.Run("default_registry_without_experimental_flag", func(t *testing.T) {
+		evictor, err := buildRequestEvictor(nil, false)
 		require.NoError(t, err)
 		require.NotNil(t, evictor)
 	})
@@ -223,7 +254,7 @@ func TestBuildRequestEvictor_AllowsExperimentalFlag(t *testing.T) {
 		handle.AddPlugin(spyOrdering.name, spyOrdering)
 		handle.AddPlugin(spyFilter.name, spyFilter)
 
-		evictor, err := buildRequestEvictor(handle, true)
+		evictor, err := buildRequestEvictor(handle, false)
 		require.NoError(t, err)
 		require.NotNil(t, evictor)
 
@@ -250,16 +281,16 @@ func TestBuildRequestEvictor_AllowsExperimentalFlag(t *testing.T) {
 }
 
 func TestBuildRequestEvictor_RejectsDisallowedOrInvalid(t *testing.T) {
-	t.Run("rejects_without_experimental_flag", func(t *testing.T) {
-		snapshotPluginRegistry(t)
+	t.Run("rejects_alpha_override_without_experimental_flag", func(t *testing.T) {
+		overrideEvictionPluginAlpha(t, evictfiltering.SheddableFilterType)
 
 		evictor, err := buildRequestEvictor(nil, false)
 		require.Nil(t, evictor)
 		require.ErrorContains(t, err, errAlphaFlagMissing)
 	})
 
-	t.Run("rejects_handle_plugins_without_experimental_flag", func(t *testing.T) {
-		snapshotPluginRegistry(t)
+	t.Run("rejects_handle_alpha_override_without_experimental_flag", func(t *testing.T) {
+		overrideEvictionPluginAlpha(t, evictordering.PriorityThenTimeOrderingType)
 		handle := newEvictionPolicyHandle(t)
 
 		evictor, err := buildRequestEvictor(handle, false)
@@ -299,7 +330,7 @@ func TestBuildRequestEvictor_RejectsDisallowedOrInvalid(t *testing.T) {
 			},
 		})
 
-		evictor, err := buildRequestEvictor(handle, true)
+		evictor, err := buildRequestEvictor(handle, false)
 		require.Nil(t, evictor)
 		require.ErrorContains(t, err, "does not implement")
 		require.ErrorContains(t, err, "flowcontrol.EvictionOrderingPolicy")
@@ -308,12 +339,12 @@ func TestBuildRequestEvictor_RejectsDisallowedOrInvalid(t *testing.T) {
 
 	t.Run("fails_safely_when_factory_returns_nil", func(t *testing.T) {
 		snapshotPluginRegistry(t)
-		fwkplugin.Register(evictordering.PriorityThenTimeOrderingType, fwkplugin.StabilityAlpha,
+		fwkplugin.Register(evictordering.PriorityThenTimeOrderingType, fwkplugin.StabilityBeta,
 			func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
 				return nil, nil //nolint:nilnil // exercise defensive nil-factory handling
 			})
 
-		evictor, err := buildRequestEvictor(nil, true)
+		evictor, err := buildRequestEvictor(nil, false)
 		require.Nil(t, evictor)
 		require.ErrorContains(t, err, evictordering.PriorityThenTimeOrderingType)
 		require.ErrorContains(t, err, "does not implement")
@@ -333,11 +364,12 @@ func TestBuildRequestEvictor_RejectsDisallowedOrInvalid(t *testing.T) {
 }
 
 func TestInitAdmissionControl_EvictionStabilityGate(t *testing.T) {
-	t.Run("fails_closed_without_experimental_flag", func(t *testing.T) {
-		cfg, eppConfig, handle, ds := loadAndInstantiateForTest(t, evictionEnabledConfigYAML, false)
+	t.Run("fails_closed_for_alpha_override_without_experimental_flag", func(t *testing.T) {
+		overrideEvictionPluginAlpha(t, evictfiltering.SheddableFilterType)
+		cfg, eppConfig, handle, ds := loadAndInstantiateForTest(t, evictionEnabledConfigYAML)
 		candidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds))
 		_, _, requestEvictor, _, err := initAdmissionControl(
-			t.Context(), cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold,
+			t.Context(), cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold, cfg.RequestBodyMemoryLimit,
 			eppConfig, handle, cfg.AllowExperimentalPlugins, candidates, cfg.PoolName, "", logr.Discard())
 		require.Nil(t, requestEvictor)
 		require.ErrorContains(t, err, errAlphaFlagMissing)
@@ -346,28 +378,24 @@ func TestInitAdmissionControl_EvictionStabilityGate(t *testing.T) {
 	successCases := []struct {
 		name           string
 		configText     string
-		allowAlpha     bool
 		wantEvictor    bool
 		wantController requestcontrol.AdmissionController
 	}{
 		{
-			name:           "wires_evictor_with_experimental_flag",
+			name:           "wires_evictor_without_experimental_flag",
 			configText:     evictionEnabledConfigYAML,
-			allowAlpha:     true,
 			wantEvictor:    true,
 			wantController: &requestcontrol.FlowControlAdmissionController{},
 		},
 		{
 			name:           "skips_evictor_when_flow_control_gate_disabled",
 			configText:     evictionFlowControlGateOffYAML,
-			allowAlpha:     false,
 			wantEvictor:    false,
 			wantController: &requestcontrol.LegacyAdmissionController{},
 		},
 		{
 			name:           "skips_evictor_when_eviction_disabled",
 			configText:     evictionDisabledConfigYAML,
-			allowAlpha:     false,
 			wantEvictor:    false,
 			wantController: &requestcontrol.FlowControlAdmissionController{},
 		},
@@ -375,10 +403,10 @@ func TestInitAdmissionControl_EvictionStabilityGate(t *testing.T) {
 
 	for _, tc := range successCases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, eppConfig, handle, ds := loadAndInstantiateForTest(t, tc.configText, tc.allowAlpha)
+			cfg, eppConfig, handle, ds := loadAndInstantiateForTest(t, tc.configText)
 			candidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds))
 			admissionController, _, requestEvictor, _, err := initAdmissionControl(
-				t.Context(), cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold,
+				t.Context(), cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold, cfg.RequestBodyMemoryLimit,
 				eppConfig, handle, cfg.AllowExperimentalPlugins, candidates, cfg.PoolName, "", logr.Discard())
 			require.NoError(t, err)
 			require.IsType(t, tc.wantController, admissionController)
@@ -392,7 +420,44 @@ func TestInitAdmissionControl_EvictionStabilityGate(t *testing.T) {
 }
 
 func TestEngineNew_EvictionStabilityGate(t *testing.T) {
-	t.Run("fails_closed_without_experimental_flag", func(t *testing.T) {
+	t.Run("allows_without_experimental_flag", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		eng, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = evictionEnabledConfigYAML
+			c.PoolName = "eviction-test-pool"
+			c.AllowExperimentalPlugins = false
+			c.RefreshMetricsInterval = 50 * time.Millisecond
+			c.MetricsStalenessThreshold = time.Second
+		}), WithLogger(logr.Discard()))
+		require.NoError(t, err)
+		require.NotNil(t, eng)
+	})
+
+	t.Run("colliding_user_plugin_name_allows_without_flag", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		eng, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = evictionCollidingUserPluginYAML
+			c.PoolName = "eviction-test-pool"
+			c.AllowExperimentalPlugins = false
+			c.RefreshMetricsInterval = 50 * time.Millisecond
+			c.MetricsStalenessThreshold = time.Second
+		}), WithLogger(logr.Discard()))
+		require.NoError(t, err)
+		require.NotNil(t, eng)
+		userPlugin := eng.PluginHandle().Plugin(evictfiltering.SheddableFilterType)
+		require.NotNil(t, userPlugin)
+		require.Equal(t, maxscore.MaxScorePickerType, userPlugin.TypedName().Type)
+		evictFilter := eng.PluginHandle().Plugin(evictfiltering.SheddableFilterType + "-default-1")
+		require.NotNil(t, evictFilter, "eviction filter must be registered under a collision-free name")
+		require.Equal(t, evictfiltering.SheddableFilterType, evictFilter.TypedName().Type)
+	})
+
+	t.Run("fails_closed_for_alpha_override_without_experimental_flag", func(t *testing.T) {
+		overrideEvictionPluginAlpha(t, evictfiltering.SheddableFilterType)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
@@ -405,13 +470,8 @@ func TestEngineNew_EvictionStabilityGate(t *testing.T) {
 		}), WithLogger(logr.Discard()))
 		require.Nil(t, eng)
 		require.ErrorContains(t, err, errAlphaFlagMissing)
-	})
 
-	t.Run("allows_with_experimental_flag", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-
-		eng, err := New(ctx, testConfig(func(c *Config) {
+		eng, err = New(ctx, testConfig(func(c *Config) {
 			c.ConfigText = evictionEnabledConfigYAML
 			c.PoolName = "eviction-test-pool"
 			c.AllowExperimentalPlugins = true
@@ -422,25 +482,8 @@ func TestEngineNew_EvictionStabilityGate(t *testing.T) {
 		require.NotNil(t, eng)
 	})
 
-	t.Run("colliding_user_plugin_name_allows_with_flag", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-
-		eng, err := New(ctx, testConfig(func(c *Config) {
-			c.ConfigText = evictionCollidingUserPluginYAML
-			c.PoolName = "eviction-test-pool"
-			c.AllowExperimentalPlugins = true
-			c.RefreshMetricsInterval = 50 * time.Millisecond
-			c.MetricsStalenessThreshold = time.Second
-		}), WithLogger(logr.Discard()))
-		require.NoError(t, err)
-		require.NotNil(t, eng)
-		userPlugin := eng.PluginHandle().Plugin(evictfiltering.SheddableFilterType)
-		require.NotNil(t, userPlugin)
-		require.Equal(t, maxscore.MaxScorePickerType, userPlugin.TypedName().Type)
-	})
-
-	t.Run("colliding_user_plugin_name_rejects_without_flag", func(t *testing.T) {
+	t.Run("colliding_user_plugin_name_rejects_alpha_override_without_flag", func(t *testing.T) {
+		overrideEvictionPluginAlpha(t, evictfiltering.SheddableFilterType)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 

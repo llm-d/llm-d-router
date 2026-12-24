@@ -27,10 +27,10 @@ The EPP acts as the routing intelligence engine. Its resource usage scales prima
   is authoritative. `defaultPriorityBand` sets both as a template for bands you do not list; budget
   for the sum of the per-band `maxBytes` limits of the priority levels your traffic actually uses,
   on top of the inflight-request sizing above. The global `flowControl.maxRequests` follows the same
-  live capacity when unset (unlimited when no capacity is reported), and `flowControl.maxBytes`
-  defaults to unlimited, so set a global `maxBytes` under the container memory limit: at the
-  per-band request default, a handful of bands clears the sizing guidance below before any band
-  cap engages. Lower
+  live capacity when unset (unlimited when no capacity is reported). The global `flowControl.maxBytes`
+  defaults to half of `--request-body-memory-limit`, the budget that queued request bodies stay
+  charged to, so flow control rejects at that limit, with a `Retry-After` hint, before the budget
+  turns new requests away at intake. Lower
   these limits (or set a shorter `defaultRequestTTL`) to trade queueing for earlier shedding. A
   `noEndpointRequestTTL` sized for a cold start holds bodies for that whole budget while the pool is
   empty, so the band caps, not the budget, become what bounds queue memory during a scale-from-zero.
@@ -434,7 +434,7 @@ Priority Routing is the recommended Active-Passive configuration in standalone s
    Envoy tracks outlier state by standby Service address, so a replacement can inherit an ejection. By default, successful active health checks can [end the ejection early](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/upstream/outlier) once the host meets `healthCheckHealthyThreshold`.
 
 4. **Graceful Pod Termination**: EPP pods include a native `lifecycle.preStop.sleep` hook (5 seconds) during planned deletion or rollout on Kubernetes 1.30+ with `PodLifecycleSleepAction` enabled. EPP starts draining at SIGTERM: its gRPC health port reports `NOT_SERVING` while ext_proc keeps serving for `--drain-timeout`. That drain window is what Envoy uses to detect the drain and move new streams to standby endpoints, which takes up to `healthCheckInterval` x `healthCheckUnhealthyThreshold` (10s by default). Wherever Envoy health-checks the gRPC health port, the chart sets `--drain-timeout=45s` unless `router.epp.flags.drain-timeout` is set; raise it if you raise those health check values. In all-active service mode a terminating pod also leaves the headless discovery Service, and Envoy removes it at the first DNS refresh (1s) that no longer returns it, without waiting for those health checks.
-5. **Rolling updates and failback**: With `podManagementPolicy: Parallel`, the [Kubernetes 1.31 controller](https://github.com/kubernetes/kubernetes/blob/v1.31.12/pkg/controller/statefulset/stateful_set_control.go#L621-L650) can replace the primary as soon as the standby is Ready, before it counts as available under `router.epp.minReadySeconds`. The standby Service keeps its address, so an endpoint change does not trigger an immediate Envoy probe. With traffic, Envoy schedules the next probe `healthCheckInterval` (5s by default) after a failed check completes. The five-second `preStop` sleep may end before the Service update and health check reach every proxy. If Envoy has no healthy EPP and `router.proxy.failOpen` is false, panic mode can send requests to a draining primary until the standby becomes healthy in Envoy.
+5. **Rolling updates and failback**: With `podManagementPolicy: Parallel`, the [Kubernetes 1.31 controller](https://github.com/kubernetes/kubernetes/blob/v1.31.12/pkg/controller/statefulset/stateful_set_control.go#L621-L650) can replace the primary as soon as the standby is Ready, before it counts as available under `router.epp.minReadySeconds`. The standby Service keeps its address, so an endpoint change does not trigger an immediate Envoy probe. Set `router.proxy.healthCheckUnhealthyInterval` to `"1s"` to retry failed probes sooner while keeping the default `5s` interval for healthy endpoints. The five-second `preStop` sleep may end before the Service update and health check reach every proxy. If Envoy has no healthy EPP and `router.proxy.failOpen` is false, panic mode can send requests to a draining primary until the standby becomes healthy in Envoy.
 
 #### Helm Configuration
 
@@ -462,6 +462,7 @@ router:
 | `router.proxy.healthCheckUnhealthyThreshold` | `2` | Number of failed probes before marking an endpoint unhealthy. |
 | `router.proxy.healthCheckHealthyThreshold` | `1` | Number of passing probes required before admitting recreated pods. |
 | `router.proxy.healthCheckNoTrafficInterval` | `1s` | Probe interval while the `ext_proc` cluster has not carried traffic, such as after an EPP pod starts. Empty uses `healthCheckInterval`. |
+| `router.proxy.healthCheckUnhealthyInterval` | `""` | Probe interval for unhealthy EPP endpoints after the `ext_proc` cluster has carried traffic. Empty uses `healthCheckInterval`. |
 | `router.epp.terminationGracePeriodSeconds` | `130` | Grace period (seconds) before SIGKILL on pod teardown. |
 
 ### GKE Preferred Backends (Gateway Mode)

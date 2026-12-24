@@ -100,8 +100,9 @@ var (
 	eppOwnedHeaderList        = sets.List(eppOwnedHeaders)
 	internalRoutingHeaderList = sets.List(request.InternalRoutingHeaders)
 
-	serverSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
-	sessionTracerCache  atomic.Pointer[cachedTracer]
+	serverSpanStartOpts   = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
+	internalSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
+	sessionTracerCache    atomic.Pointer[cachedTracer]
 )
 
 type cachedTracer struct {
@@ -332,7 +333,6 @@ type Session struct {
 	toolCallingForwardedPresent    bool
 	toolCallingForwardedComplete   bool
 	toolCallingResponseRecorded    bool
-	hasInboundToolSnapshot         bool
 	opaqueResponse                 bool
 	requestIsGRPC                  bool
 	responseStatusFromTrailer      bool
@@ -456,12 +456,6 @@ func (s *Session) MarkRequestSent() {
 	fairnessID, priority := s.extractFairnessAndPriority()
 	s.runningRequestsGauge = metrics.TrackRunningRequest(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority)
 	s.releaseRequestBody()
-}
-
-// HasInboundToolSnapshot reports whether the request phase captured a tool-calling
-// snapshot over the inbound request body baseline.
-func (s *Session) HasInboundToolSnapshot() bool {
-	return s.hasInboundToolSnapshot
 }
 
 // ObserveForwardedResponse feeds forwarded response body bytes to the tool-calling
@@ -658,7 +652,11 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 	ctx = tracing.BeginRequestAttribution(ctx, fairnessID)
 
 	spanOpts := serverSpanStartOpts
-	if s.deps.SpanKind != 0 && s.deps.SpanKind != trace.SpanKindServer {
+	switch s.deps.SpanKind {
+	case trace.SpanKindUnspecified, trace.SpanKindServer:
+	case trace.SpanKindInternal:
+		spanOpts = internalSpanStartOpts
+	default:
 		spanOpts = []trace.SpanStartOption{trace.WithSpanKind(s.deps.SpanKind)}
 	}
 	ctx, span := sessionTracer().Start(ctx, "request", spanOpts...)
@@ -930,8 +928,9 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 	// does not fire on eviction and race with GetReason in EvictionReply or Close.
 	directorCtx := ctx
 	if hasInboundToolSnapshot {
-		s.hasInboundToolSnapshot = true
-		directorCtx = toolcalling.WithRequestSnapshot(directorCtx, inboundBody, inboundToolSnapshot)
+		// body, not inboundBody: a caller may pool the inbound buffer once this
+		// call returns, while a data producer can still read the snapshot.
+		directorCtx = toolcalling.WithRequestSnapshot(directorCtx, body, inboundToolSnapshot)
 	}
 	s.SkipResponseProcessing = parseResult.SkipResponseProcessing
 	updated, err := s.deps.Director.HandleRequest(directorCtx, &s.RequestContext, parseResult.Body)

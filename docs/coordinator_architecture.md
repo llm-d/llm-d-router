@@ -234,6 +234,50 @@ completions prompt is already a token array). See
 | Config | [pkg/coordinator/config/](../pkg/coordinator/config/) | Viper-backed YAML + env loader. |
 | Entrypoint | [cmd/coordinator/](../cmd/coordinator/) | Wires config to the pipeline: builds each step, merges connector defaults, injects the gateway client. |
 
+### Native SGLang HTTP prefill and decode
+
+For `POST /generate`, use HTTP workers and configure a single `prefill` step
+immediately followed by a single terminal `decode` step. Both steps must use
+`kv-sglang`. Once the prefill response headers arrive, decode uses the selected
+prefill host, bootstrap room, port, and optional data-parallel rank. The
+coordinator drains the prefill stream concurrently and cancels decode if
+prefill fails.
+
+When the `render` step sets a positive `max_total_tokens`, send a flat, nonempty `input_ids`
+array. The render step cannot enforce this limit for text, embeddings, or batches.
+
+### Pod-local SGLang frontend
+
+Set `server.loopback.engine: sglang` and `pipeline.worker_protocol: http`.
+Run `sgl-router` as a separate frontend in the same pod and configure it to
+use the coordinator callback listener as its worker. Use distinct nonzero
+ports on `127.0.0.1` for the frontend
+(`frontend_addr`) and its [HTTP callback](api-routing.md#client-http-paths)
+(`callback_addr`). Only public requests increment request counters.
+Configure [native SGLang HTTP prefill and decode](#native-sglang-http-prefill-and-decode)
+for generation.
+
+Run every SGLang decode worker with `--incremental-streaming-output`.
+Do not mix flag values within a pool. At startup, `sgl-router` reads the
+setting once from one decode worker and applies it to every stream. A
+different value on another worker causes streamed text to be lost or
+repeated. With the flag off on all workers, each frame repeats all earlier
+text, so streamed bytes grow quadratically with output length.
+
+The gateway must route `/model_info`, `/server_info`, and `/health_generate`
+to an HTTP decode worker. The worker must return a nonempty `served_model_name`
+in `/model_info` and a boolean `incremental_streaming_output` in `/server_info`.
+
+**Media URLs.** Requests containing recognized media parts enter the
+coordinator pipeline directly. Configure `replace-media-urls` before `render`
+to validate media and inline remote URLs.
+
+**Cancellation.** `POST /abort_request` cancels only matching callbacks
+already registered with the coordinator. An abort that arrives while the
+`POST /generate` body is still uploading returns HTTP 200 without affecting
+that request. To cancel the upload, the frontend must close the callback
+connection.
+
 ### Pod-local vLLM frontend
 
 With `server.loopback.engine: vllm`, `pipeline.worker_protocol: grpc`, and at
@@ -269,9 +313,11 @@ scheduling, the EPP needs `vllminference-parser` to extract token IDs from
 generation requests. Allowlisting the methods alone permits passthrough
 without parsing the payload.
 
-Use the frontend's `/health_generate` as its readiness probe. It watches
-`vllm.Inference` through gRPC `Health/Watch`. The callback stays available
-until public requests finish draining.
+The coordinator's `/readyz` calls the frontend's `/health_generate` and returns
+503 unless it answers 200 within 1 second. `/healthz` does not check the
+frontend. `/health_generate` watches `vllm.Inference` through gRPC
+`Health/Watch`. The callback stays available until public requests finish
+draining.
 
 ## Request lifecycle
 

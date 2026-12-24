@@ -370,13 +370,10 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				var decision engine.RoutingDecision
 				if buf != nil {
 					decision, err = sess.OnRequestBodyWithBaseline(bodyCtx, rawBody, inboundBody, envoy.ExtractMetadataValues(req))
-					// Keep buf out of the pool while the tool-calling snapshot references inboundBody.
-					if sess.HasInboundToolSnapshot() {
-						buf.Reset()
-					} else {
-						s.putBuffer(buf)
-						buf = nil
-					}
+					// Nothing the request phase leaves behind references inboundBody:
+					// the tool-calling snapshot keeps rawBody, which is a copy.
+					s.putBuffer(buf)
+					buf = nil
 				} else {
 					decision, err = sess.OnRequestBody(bodyCtx, rawBody, envoy.ExtractMetadataValues(req))
 				}

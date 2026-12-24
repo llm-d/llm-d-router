@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 	grpccodes "google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/encoding/protowire"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -196,26 +197,10 @@ func (s *Server) buildLegSegmentsOrWriteError(
 	return segs, true
 }
 
-func mediaMode(p2p p2pRouting) vllmwire.MediaMode {
-	if p2p.encodeRan {
-		return vllmwire.MediaMetadataOnly
-	}
-	return vllmwire.MediaAll
-}
-
-// decodeAfterPrefillMediaMode returns MediaAll when no encode step ran: the
-// decode worker expands media placeholders in token_ids and derives M-RoPE
-// positions from the media to rebuild the prompt whose KV it pulls.
-func decodeAfterPrefillMediaMode(p2p p2pRouting) vllmwire.MediaMode {
-	if p2p.encodeRan {
-		return vllmwire.MediaNone
-	}
-	return vllmwire.MediaAll
-}
-
-// vllmPrefillOutcome holds the FinishInfo metadata or failure mode extracted
+// vllmPrefillOutcome holds the metadata or failure mode extracted
 // from a buffered vllm.Inference prefill or encoder response.
 type vllmPrefillOutcome struct {
+	preparedPrompt   vllmwire.PreparedPrompt
 	kvTransferParams map[string]any
 	ecTransferParams map[string]any
 	numCachedTokens  *uint32
@@ -225,8 +210,8 @@ type vllmPrefillOutcome struct {
 }
 
 // extractVLLMPrefillFinishInfo validates a buffered gRPC response from prefill
-// or encoder and scans FinishInfo from the terminal GenerateResponse frame.
-func extractVLLMPrefillFinishInfo(pw *bufferedResponseWriter, prefillErr error) (vllmPrefillOutcome, error) {
+// or encode. PromptInfo and FinishInfo can arrive in separate frames.
+func extractVLLMPrefillFinishInfo(pw *bufferedResponseWriter, prefillErr error, wantPrompt bool) (vllmPrefillOutcome, error) {
 	// Overflow clears the body, so even an upstream error cannot be relayed.
 	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
 		return vllmPrefillOutcome{}, prefillErr
@@ -257,7 +242,7 @@ func extractVLLMPrefillFinishInfo(pw *bufferedResponseWriter, prefillErr error) 
 
 	raw := pw.bodyBytes()
 	var lastFinish vllmwire.ResponseInfo
-	foundFinish := false
+	var out vllmPrefillOutcome
 	for len(raw) > 0 {
 		payload, err := grpcframe.ParsePayload(raw)
 		if err != nil {
@@ -268,26 +253,29 @@ func extractVLLMPrefillFinishInfo(pw *bufferedResponseWriter, prefillErr error) 
 		if scanErr != nil {
 			return vllmPrefillOutcome{}, scanErr
 		}
+		if wantPrompt && info.HasPromptInfo {
+			out.preparedPrompt, err = info.PreparedPrompt()
+			if err != nil {
+				return vllmPrefillOutcome{}, fmt.Errorf("decode PromptInfo: %w", err)
+			}
+			wantPrompt = false
+		}
 		if info.HasFinishInfo {
 			lastFinish = info
-			foundFinish = true
 		}
 	}
-	if !foundFinish {
+	if !lastFinish.HasFinishInfo {
 		return vllmPrefillOutcome{}, errors.New("upstream gRPC response ended without FinishInfo")
 	}
 
-	kvParams, err := lastFinish.KVTransferParams()
+	var err error
+	out.kvTransferParams, err = lastFinish.KVTransferParams()
 	if err != nil {
 		return vllmPrefillOutcome{}, fmt.Errorf("decode FinishInfo.kv_transfer_params: %w", err)
 	}
-	ecParams, err := lastFinish.ECTransferParams()
+	out.ecTransferParams, err = lastFinish.ECTransferParams()
 	if err != nil {
 		return vllmPrefillOutcome{}, fmt.Errorf("decode FinishInfo.ec_transfer_params: %w", err)
-	}
-	out := vllmPrefillOutcome{
-		kvTransferParams: kvParams,
-		ecTransferParams: ecParams,
 	}
 	if lastFinish.HasCachedTokens {
 		n := lastFinish.NumCachedTokens
@@ -479,7 +467,8 @@ func (l *vllmNIXLSerialLeg) preparePrefill(
 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
 		RequestID:        uuidStr,
 		CapSingleToken:   true,
-		Media:            mediaMode(l.p2p),
+		Media:            vllmwire.MediaAll,
+		PreparedPrompt:   l.p2p.preparedPrompt,
 		KVTransferParams: prefillKV,
 		ECTransferParams: l.p2p.ecParams,
 	})
@@ -505,7 +494,7 @@ func (l *vllmNIXLSerialLeg) extractPrefill(
 	prefillSpan trace.Span,
 ) (any, *int, *int, bool) {
 	logger := log.FromContext(r.Context())
-	outcome, extractErr := extractVLLMPrefillFinishInfo(pw, prefillErr)
+	outcome, extractErr := extractVLLMPrefillFinishInfo(pw, prefillErr, false)
 	if extractErr != nil {
 		observeStageError(r.Context(), routing.StagePrefill)
 		logger.Error(extractErr, "gRPC prefill request failed",
@@ -554,10 +543,27 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	bool,
 ) {
 	kvParams, _ := pKVTransferParams.(map[string]any)
+	// In pull mode we assume a non-empty block list covers the whole prompt.
+	// Decode still recomputes the last token, which may need the client media.
+	prepared := l.p2p.preparedPrompt
+	ids, _ := kvParams[reqcommon.FieldRemoteBlockIDs].([]any)
+	switch {
+	case prepared == nil, l.s.config.MoRIIOWriteMode:
+		prepared = nil
+	case len(ids) == 0:
+		log.FromContext(r.Context()).V(logging.DEFAULT).Info(
+			"KV-NIXL prefill returned no remote blocks, falling back to full media", "requestID", uuidStr)
+		prepared = nil
+	case prepared.LastTokenNeedsMedia():
+		log.FromContext(r.Context()).V(logging.DEFAULT).Info(
+			"last prompt token needs media, falling back to full media", "requestID", uuidStr)
+		prepared = nil
+	}
 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
 		RequestID:        uuidStr,
 		CapSingleToken:   false,
-		Media:            decodeAfterPrefillMediaMode(l.p2p),
+		Media:            vllmwire.MediaAll,
+		PreparedPrompt:   prepared,
 		KVTransferParams: kvParams,
 	})
 	if !ok {
@@ -599,7 +605,7 @@ func (l *vllmNIXLParallelLeg) prepareDecode(dreq *http.Request) int {
 func (l *vllmNIXLParallelLeg) observeDecodeSpan(trace.Span) {}
 
 func (l *vllmNIXLParallelLeg) checkPrefill(pw *bufferedResponseWriter) (bool, error) {
-	outcome, err := extractVLLMPrefillFinishInfo(pw, nil)
+	outcome, err := extractVLLMPrefillFinishInfo(pw, nil, false)
 	l.outcome = outcome
 	return err != nil, err
 }
@@ -625,7 +631,7 @@ func (l *vllmNIXLParallelLeg) relayPrefillFailure(w http.ResponseWriter, r *http
 	}
 	logger.Info("concurrent-dispatch: gRPC prefill failed, aborting decode",
 		"request_id", uuidStr, "p_status", status, logBodyBytesKey, bodyBytes)
-	outcome, _ := extractVLLMPrefillFinishInfo(pw, err)
+	outcome, _ := extractVLLMPrefillFinishInfo(pw, err, false)
 	l.s.relayVLLMPrefillFailure(w, r, pw, outcome)
 }
 
@@ -653,7 +659,8 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 		psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   true,
-			Media:            mediaMode(p2p),
+			Media:            vllmwire.MediaAll,
+			PreparedPrompt:   p2p.preparedPrompt,
 			KVTransferParams: prefillKV,
 			ECTransferParams: p2p.ecParams,
 		})
@@ -663,7 +670,7 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 		dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   false,
-			Media:            decodeAfterPrefillMediaMode(p2p),
+			Media:            vllmwire.MediaAll,
 			KVTransferParams: decodeKV,
 		})
 		if !dok {
@@ -702,7 +709,8 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 
 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   true,
-		Media:            mediaMode(p2p),
+		Media:            vllmwire.MediaAll,
+		PreparedPrompt:   p2p.preparedPrompt,
 		KVTransferParams: prefillKV,
 		ECTransferParams: p2p.ecParams,
 	})
@@ -711,7 +719,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 	}
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
-		Media:            decodeAfterPrefillMediaMode(p2p),
+		Media:            vllmwire.MediaAll,
 		KVTransferParams: decodeKV,
 	})
 	if !dok {
@@ -766,7 +774,7 @@ func (l *vllmSequentialPDLeg) completePrefill(
 		prefillSpan.End()
 		return false
 	}
-	outcome, extractErr := extractVLLMPrefillFinishInfo(pw, prefillErr)
+	outcome, extractErr := extractVLLMPrefillFinishInfo(pw, prefillErr, false)
 	if extractErr != nil {
 		observeStageError(r.Context(), routing.StagePrefill)
 		prefillSpan.SetStatus(otelcodes.Error, "prefill request failed")
@@ -819,7 +827,8 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:        reqIDOverride,
 		CapSingleToken:   true,
-		Media:            mediaMode(p2p),
+		Media:            vllmwire.MediaAll,
+		PreparedPrompt:   p2p.preparedPrompt,
 		KVTransferParams: prefillKV,
 		ECTransferParams: p2p.ecParams,
 	})
@@ -829,7 +838,7 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:        reqIDOverride,
 		CapSingleToken:   false,
-		Media:            decodeAfterPrefillMediaMode(p2p),
+		Media:            vllmwire.MediaAll,
 		KVTransferParams: decodeKV,
 	})
 	if !dok {
@@ -861,7 +870,8 @@ func (s *Server) decodeWithP2PSourceVLLMGRPC(w http.ResponseWriter, r *http.Requ
 
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
-		Media:            mediaMode(p2p),
+		Media:            vllmwire.MediaAll,
+		PreparedPrompt:   p2p.preparedPrompt,
 		KVTransferParams: decodeKV,
 		ECTransferParams: p2p.ecParams,
 	})
@@ -889,7 +899,8 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:        reqIDOverride,
 		CapSingleToken:   true,
-		Media:            mediaMode(p2p),
+		Media:            vllmwire.MediaAll,
+		PreparedPrompt:   p2p.preparedPrompt,
 		ECTransferParams: p2p.ecParams,
 	})
 	if !pok {
@@ -898,7 +909,7 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:      reqIDOverride,
 		CapSingleToken: false,
-		Media:          decodeAfterPrefillMediaMode(p2p),
+		Media:          vllmwire.MediaAll,
 	})
 	if !dok {
 		return
@@ -914,16 +925,16 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
 
 // vllmEncoderPlan holds the validated multimodal prompt layout for EC gRPC dispatch.
 type vllmEncoderPlan struct {
-	items         []vllmwire.MediaItem
-	hasFeatures   bool
-	subTokenIDs   [][]uint32
-	uuidOverrides []string
+	items          []vllmwire.MediaItem
+	hasFeatures    bool
+	promptTokenIDs []uint32
+	subTokenIDs    [][]uint32
 }
 
 // prepareVLLMEncoderPlan validates multimodal prompt requirements for gRPC EC
 // disaggregation. Preprocessed features items slice prompt token_ids using
 // offset and length. Raw media items use one full-prompt encode request.
-func prepareVLLMEncoderPlan(scanned *vllmwire.Request, uuidOverrides []string) (vllmEncoderPlan, error) {
+func prepareVLLMEncoderPlan(scanned *vllmwire.Request) (vllmEncoderPlan, error) {
 	items, err := scanned.MediaItems()
 	if err != nil {
 		return vllmEncoderPlan{}, err
@@ -950,14 +961,14 @@ func prepareVLLMEncoderPlan(scanned *vllmwire.Request, uuidOverrides []string) (
 	}
 
 	plan := vllmEncoderPlan{
-		items:         items,
-		hasFeatures:   hasFeatures,
-		uuidOverrides: uuidOverrides,
+		items:       items,
+		hasFeatures: hasFeatures,
 	}
 	if !hasFeatures {
 		return plan, nil
 	}
 
+	plan.promptTokenIDs = promptTokenIDs
 	plan.subTokenIDs = make([][]uint32, len(items))
 	for i, item := range items {
 		// EncoderSubFrame places the item at FeaturesOffset=1 after bosToken, so
@@ -975,6 +986,8 @@ func prepareVLLMEncoderPlan(scanned *vllmwire.Request, uuidOverrides []string) (
 // Preprocessed features items fan out one sub-request per item across
 // encoderHostPorts. Raw media items send one full-prompt request so models
 // with start and end markers see every placeholder paired with its media item.
+// A nil prompt without an error tells the caller to send the client prompt
+// and full media.
 func (s *Server) fanoutVLLMEncoder(
 	ctx context.Context,
 	baseReq *http.Request,
@@ -986,12 +999,12 @@ func (s *Server) fanoutVLLMEncoder(
 	prepareBatchEC func() map[string]any,
 	perItem func(idx int, outcome vllmPrefillOutcome) error,
 	onBatch func(outcome vllmPrefillOutcome) error,
-) error {
+) (*vllmwire.PreparedPrompt, error) {
 	if !plan.hasFeatures {
 		targetHost := encoderHostPorts[0]
 		encoderHandler, err := s.encoderProxyHandler(targetHost)
 		if err != nil {
-			return fmt.Errorf("create encoder handler for %s: %w", targetHost, err)
+			return nil, fmt.Errorf("create encoder handler for %s: %w", targetHost, err)
 		}
 		var ecParams map[string]any
 		if prepareBatchEC != nil {
@@ -999,13 +1012,15 @@ func (s *Server) fanoutVLLMEncoder(
 		}
 		subReqID := requestID + "-mm-0"
 		segs, err := scanned.FrameSegments(vllmwire.LegOptions{
-			RequestID:        subReqID,
-			CapSingleToken:   true,
-			Media:            vllmwire.MediaAll,
-			ECTransferParams: ecParams,
+			RequestID:             subReqID,
+			CapSingleToken:        true,
+			RequestPromptTokenIDs: true,
+			RequestPromptMedia:    true,
+			Media:                 vllmwire.MediaAll,
+			ECTransferParams:      ecParams,
 		})
 		if err != nil {
-			return fmt.Errorf("build raw media encoder frame: %w", err)
+			return nil, fmt.Errorf("build raw media encoder frame: %w", err)
 		}
 		subReq := baseReq.Clone(ctx)
 		// The rank header of the client request names a rank of the decode worker.
@@ -1017,19 +1032,29 @@ func (s *Server) fanoutVLLMEncoder(
 
 		pw := &bufferedResponseWriter{}
 		runErr := servePrefill(encoderHandler, pw, subReq)
-		outcome, extractErr := extractVLLMPrefillFinishInfo(pw, runErr)
+		outcome, extractErr := extractVLLMPrefillFinishInfo(pw, runErr, true)
 		if extractErr != nil {
-			return fmt.Errorf("encoder %s failed: %w", targetHost, extractErr)
+			return nil, fmt.Errorf("encoder %s failed: %w", targetHost, extractErr)
 		}
 		if onBatch != nil {
-			return onBatch(outcome)
+			if err := onBatch(outcome); err != nil {
+				return nil, err
+			}
 		}
-		return nil
+		h := outcome.preparedPrompt
+		// A vLLM without PromptInfo.media returns the expanded token IDs alone.
+		if len(h.TokenIDsPacked) == 0 || len(h.MediaBodies) == 0 {
+			log.FromContext(ctx).V(logging.DEFAULT).Info("encoder returned no prepared prompt, falling back to full media",
+				"requestID", requestID, "hasTokenIDs", len(h.TokenIDsPacked) > 0, "mediaItems", len(h.MediaBodies))
+			return nil, nil //nolint:nilnil
+		}
+		return &h, nil
 	}
 
 	grp, grpCtx := errgroup.WithContext(ctx)
 	numEncoders := len(encoderHostPorts)
 	one := uint64(1)
+	received := make([][]vllmwire.MediaItem, len(plan.items))
 
 	for idx, item := range plan.items {
 		grp.Go(func() error {
@@ -1042,18 +1067,14 @@ func (s *Server) fanoutVLLMEncoder(
 			if prepareItemEC != nil {
 				ecParams = prepareItemEC(idx)
 			}
-			uuidOverride := ""
-			if idx < len(plan.uuidOverrides) {
-				uuidOverride = plan.uuidOverrides[idx]
-			}
 			subReqID := fmt.Sprintf("%s-mm-%d", requestID, idx)
 			frame, err := scanned.EncoderSubFrame(vllmwire.EncoderSubFrameOptions{
-				RequestID:        subReqID,
-				TokenIDs:         plan.subTokenIDs[idx],
-				Item:             item,
-				UUIDOverride:     uuidOverride,
-				FeaturesOffset:   &one,
-				ECTransferParams: ecParams,
+				RequestID:          subReqID,
+				TokenIDs:           plan.subTokenIDs[idx],
+				Item:               item,
+				FeaturesOffset:     &one,
+				RequestPromptMedia: true,
+				ECTransferParams:   ecParams,
 			})
 			if err != nil {
 				return fmt.Errorf("build encoder frame for item %d: %w", idx, err)
@@ -1067,9 +1088,13 @@ func (s *Server) fanoutVLLMEncoder(
 
 			pw := &bufferedResponseWriter{}
 			runErr := servePrefill(encoderHandler, pw, subReq)
-			outcome, extractErr := extractVLLMPrefillFinishInfo(pw, runErr)
+			outcome, extractErr := extractVLLMPrefillFinishInfo(pw, runErr, true)
 			if extractErr != nil {
 				return fmt.Errorf("encoder %s failed for item %d: %w", targetHost, idx, extractErr)
+			}
+			received[idx], err = outcome.preparedPrompt.MediaItems()
+			if err != nil {
+				return fmt.Errorf("decode encoder media for item %d: %w", idx, err)
 			}
 			if perItem != nil {
 				return perItem(idx, outcome)
@@ -1077,7 +1102,30 @@ func (s *Server) fanoutVLLMEncoder(
 			return nil
 		})
 	}
-	return grp.Wait()
+	if err := grp.Wait(); err != nil {
+		return nil, err
+	}
+	bodies := make([][]byte, len(plan.items))
+	for i, items := range received {
+		sent := plan.items[i]
+		if len(items) != 1 || items[0].Length != sent.Length {
+			logger := log.FromContext(ctx).V(logging.DEFAULT)
+			if len(items) == 1 {
+				logger = logger.WithValues("actualLength", items[0].Length)
+			}
+			logger.Info("encoder media does not match the prompt, falling back to full media",
+				"requestID", requestID, "item", i, "mediaItems", len(items), "expectedLength", sent.Length)
+			return nil, nil //nolint:nilnil
+		}
+		bodies[i] = items[0].RewrittenBody("", &sent.Offset)
+	}
+	// Preprocessed features carry their placeholder spans, so the client
+	// token IDs are already expanded.
+	packed := make([]byte, 0, len(plan.promptTokenIDs))
+	for _, id := range plan.promptTokenIDs {
+		packed = protowire.AppendVarint(packed, uint64(id))
+	}
+	return &vllmwire.PreparedPrompt{TokenIDsPacked: packed, MediaBodies: bodies}, nil
 }
 
 // handleECSharedStorageVLLMGRPC primes the encoder cache over vllm.Inference
@@ -1099,15 +1147,15 @@ func (s *Server) handleECSharedStorageVLLMGRPC(
 		return
 	}
 
-	encodeRan := false
 	if len(encodeEndPoints) > 0 && scanned.HasMedia() {
-		plan, err := prepareVLLMEncoderPlan(scanned, nil)
+		plan, err := prepareVLLMEncoderPlan(scanned)
 		if err != nil {
 			grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
 			return
 		}
 		encodeStart := time.Now()
-		if err := s.fanoutVLLMEncoder(r.Context(), r, scanned, plan, encodeEndPoints, requestID, nil, nil, nil, nil); err != nil {
+		p2p.preparedPrompt, err = s.fanoutVLLMEncoder(r.Context(), r, scanned, plan, encodeEndPoints, requestID, nil, nil, nil, nil)
+		if err != nil {
 			// A client that disconnects during encode fails it without an
 			// encoder failure: the encoder proxy answers gRPC Unavailable itself.
 			if r.Context().Err() != nil {
@@ -1120,10 +1168,65 @@ func (s *Server) handleECSharedStorageVLLMGRPC(
 			return
 		}
 		observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
-		encodeRan = true
 	}
 
-	s.runVLLMGRPCPDPipeline(w, r, scanned, prefillEndPoint, requestID, p2p, nil, encodeRan)
+	s.runVLLMGRPCPDPipeline(w, r, scanned, prefillEndPoint, requestID, p2p)
+}
+
+// vllmECNIXLCoversPrompt reports whether params carries a descriptor for every
+// media item in prompt under features.identifier, the key the consumer reads.
+func vllmECNIXLCoversPrompt(params map[string]any, prompt *vllmwire.PreparedPrompt) bool {
+	if len(params) == 0 {
+		return false
+	}
+	items, err := prompt.MediaItems()
+	if err != nil {
+		return false
+	}
+	for _, item := range items {
+		if !hasNonEmptyMapEntry(params, string(item.Identifier)) {
+			return false
+		}
+	}
+	return true
+}
+
+// alignVLLMMooncakePrompt checks each item's descriptor and returns
+// transfers in the order of prompt.MediaBodies.
+func alignVLLMMooncakePrompt(params map[string]any, prompt *vllmwire.PreparedPrompt, items []ecMooncakeItem) ([]map[string]any, bool) {
+	if len(params) == 0 || len(items) != len(prompt.MediaBodies) {
+		return nil, false
+	}
+	promptItems, err := prompt.MediaItems()
+	if err != nil {
+		return nil, false
+	}
+	queues := make(map[string][]ecMooncakeItem, len(items))
+	for _, it := range items {
+		if it.ecMMHash != "" {
+			queues[it.ecMMHash] = append(queues[it.ecMMHash], it)
+		}
+	}
+	ordered := make([]map[string]any, 0, len(promptItems))
+	for _, item := range promptItems {
+		// The consumer resolves ec_items[].mm_hash against features.identifier.
+		key := string(item.Identifier)
+		if !hasNonEmptyMapEntry(params, key) || len(queues[key]) == 0 {
+			return nil, false
+		}
+		matched := queues[key][0]
+		queues[key] = queues[key][1:]
+		ordered = append(ordered, matched.transferItem())
+	}
+	return ordered, true
+}
+
+func hasNonEmptyMapEntry(m map[string]any, key string) bool {
+	if key == "" {
+		return false
+	}
+	desc, _ := m[key].(map[string]any)
+	return len(desc) > 0
 }
 
 // handleECNIXLVLLMGRPC dispatches encoder requests over vllm.Inference, merges
@@ -1145,34 +1248,27 @@ func (s *Server) handleECNIXLVLLMGRPC(
 		return
 	}
 
-	var mergedEC map[string]any
-	encodeRan := false
 	if len(encodeEndPoints) > 0 && scanned.HasMedia() {
-		plan, err := prepareVLLMEncoderPlan(scanned, nil)
+		plan, err := prepareVLLMEncoderPlan(scanned)
 		if err != nil {
 			grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
 			return
 		}
-		var (
-			params      = make(map[string]any)
-			paramsMu    sync.Mutex
-			contributed int
-		)
+		params := make(map[string]any)
+		var paramsMu sync.Mutex
 		collect := func(outcome vllmPrefillOutcome) error {
 			if len(outcome.ecTransferParams) == 0 {
 				return nil
 			}
 			paramsMu.Lock()
 			defer paramsMu.Unlock()
-			// Repeated items in one prompt round-robin across encoder pods and return
-			// distinct peer descriptors for the same mm_hash. Any live encoder peer
-			// that just encoded the item can serve the pull, matching fanoutEncoderCollect.
+			// For repeated features.identifier values, any encoder that
+			// encoded the item can serve the pull.
 			maps.Copy(params, outcome.ecTransferParams)
-			contributed++
 			return nil
 		}
 		encodeStart := time.Now()
-		err = s.fanoutVLLMEncoder(
+		p2p.preparedPrompt, err = s.fanoutVLLMEncoder(
 			r.Context(),
 			r,
 			scanned,
@@ -1197,16 +1293,86 @@ func (s *Server) handleECNIXLVLLMGRPC(
 			return
 		}
 		observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
-		encodeRan = true
-		if contributed > 0 {
-			mergedEC = params
-		} else {
+		switch {
+		case p2p.preparedPrompt != nil && !vllmECNIXLCoversPrompt(params, p2p.preparedPrompt):
+			logger.V(logging.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media",
+				"requestID", requestID, "items", len(plan.items))
+			// The consumer loads the covered items and encodes the rest.
+			p2p.preparedPrompt = nil
+			if len(params) > 0 {
+				p2p.ecParams = params
+			}
+		case len(params) > 0:
+			p2p.ecParams = params
+		default:
 			logger.Info("warning: no gRPC encoder response carried ec_transfer_params, forwarding without it",
 				"requestID", requestID, "items", len(plan.items))
 		}
 	}
 
-	s.runVLLMGRPCPDPipeline(w, r, scanned, prefillEndPoint, requestID, p2p, mergedEC, encodeRan)
+	s.runVLLMGRPCPDPipeline(w, r, scanned, prefillEndPoint, requestID, p2p)
+}
+
+// matchVLLMMooncakeItems records the encoder entry reported for each item and
+// leaves an item without one unmatched. Ambiguous, conflicting, or malformed
+// entries fail.
+func matchVLLMMooncakeItems(items []ecMooncakeItem, params map[string]any) error {
+	if len(params) == 0 {
+		return nil
+	}
+	byTransfer := make(map[string]string, len(params))
+	for key, value := range params {
+		entry, _ := value.(map[string]any)
+		id, _ := entry[ecMooncakeFieldTransferID].(string)
+		if id == "" {
+			continue
+		}
+		if _, exists := byTransfer[id]; exists {
+			return errors.New("ambiguous encoder transfer_id")
+		}
+		byTransfer[id] = key
+	}
+	// Duplicate raw items share a UUID and map key, so vLLM's request_finished
+	// overwrites the single entry's transfer_id with the last duplicate's ID.
+	ownerByTransfer := make(map[string]string, len(items))
+	for _, it := range items {
+		if it.transferID != "" {
+			ownerByTransfer[it.transferID] = it.uuid
+		}
+	}
+	for i := range items {
+		item := &items[i]
+		key := byTransfer[item.transferID]
+		if key == "" && item.uuid != "" {
+			for _, candidate := range []string{item.uuid, "uuid:" + item.uuid} {
+				if _, ok := params[candidate]; ok {
+					if key != "" {
+						return fmt.Errorf("ambiguous encoder UUID for item %d", i)
+					}
+					key = candidate
+				}
+			}
+		}
+		if key == "" && len(items) == 1 && len(params) == 1 {
+			for k := range params {
+				key = k
+			}
+		}
+		if key == "" {
+			continue
+		}
+		reported, ok := params[key].(map[string]any)
+		if !ok {
+			return fmt.Errorf("encoder ec_transfer_params entry for item %d is %T, want map", i, params[key])
+		}
+		if id, _ := reported[ecMooncakeFieldTransferID].(string); id != "" && id != item.transferID {
+			if item.uuid == "" || ownerByTransfer[id] != item.uuid {
+				return fmt.Errorf("conflicting encoder transfer_id for item %d", i)
+			}
+		}
+		item.ecMMHash, item.reported = key, reported
+	}
+	return nil
 }
 
 // handleECMooncakeVLLMGRPC dispatches encoder pushes over vllm.Inference for
@@ -1228,12 +1394,10 @@ func (s *Server) handleECMooncakeVLLMGRPC(
 		return
 	}
 
-	var mergedEC map[string]any
-	encodeRan := false
 	if len(encodeEndPoints) > 0 && scanned.HasMedia() {
-		rawItems, parseErr := scanned.MediaItems()
-		if parseErr != nil {
-			grpcframe.WriteError(w, grpccodes.InvalidArgument, parseErr.Error())
+		plan, err := prepareVLLMEncoderPlan(scanned)
+		if err != nil {
+			grpcframe.WriteError(w, grpccodes.InvalidArgument, err.Error())
 			return
 		}
 		consumerZMQ, zmqErr := s.ecMooncakeConsumerZMQ(prefillEndPoint)
@@ -1244,54 +1408,31 @@ func (s *Server) handleECMooncakeVLLMGRPC(
 			return
 		}
 
-		mcItems := make([]ecMooncakeItem, len(rawItems))
-		uuidOverrides := make([]string, len(rawItems))
-		needsMediaRewrite := false
-		for i, it := range rawItems {
-			mcItems[i].transferID = newUUID()
-			id := it.UUID
-			if !it.HasFeatures && id == "" {
-				id = it.ContentDigest()
-				uuidOverrides[i] = id
-				needsMediaRewrite = true
+		mcItems := make([]ecMooncakeItem, len(plan.items))
+		needsUUID := false
+		for i, item := range plan.items {
+			id := item.UUID
+			if !item.HasFeatures && id == "" {
+				id = item.ContentDigest()
+				needsUUID = true
 			}
-			mcItems[i].uuid = id
+			mcItems[i] = ecMooncakeItem{uuid: id, transferID: newUUID()}
 		}
 
-		if needsMediaRewrite {
-			rewritten := make([][]byte, len(rawItems))
-			for i, it := range rawItems {
-				rewritten[i] = it.RewrittenBody(uuidOverrides[i], nil)
+		// The encoder and full-media consumer need the same key for
+		// raw items that lack a client UUID.
+		if needsUUID {
+			rewritten := make([][]byte, len(plan.items))
+			for i, item := range plan.items {
+				rewritten[i] = item.Body
+				if item.UUID == "" {
+					rewritten[i] = item.RewrittenBody(mcItems[i].uuid, nil)
+				}
 			}
 			if err := scanned.SetMediaBodies(rewritten); err != nil {
 				grpcframe.WriteError(w, grpccodes.Internal, err.Error())
 				return
 			}
-		}
-
-		plan, planErr := prepareVLLMEncoderPlan(scanned, uuidOverrides)
-		if planErr != nil {
-			grpcframe.WriteError(w, grpccodes.InvalidArgument, planErr.Error())
-			return
-		}
-
-		matchItem := func(idx int, params map[string]any) error {
-			key := mcItems[idx].uuid
-			if _, ok := params[key]; !ok || key == "" {
-				if len(params) != 1 {
-					return fmt.Errorf("encoder metadata for item %d cannot be matched: %d entries", idx, len(params))
-				}
-				for k := range params {
-					key = k
-				}
-			}
-			reported, ok := params[key].(map[string]any)
-			if !ok {
-				return fmt.Errorf("encoder ec_transfer_params entry for item %d is %T, want map", idx, params[key])
-			}
-			mcItems[idx].ecMMHash = key
-			mcItems[idx].reported = reported
-			return nil
 		}
 
 		prepareItemEC := func(idx int) map[string]any {
@@ -1313,25 +1454,15 @@ func (s *Server) handleECMooncakeVLLMGRPC(
 			}
 		}
 		perItem := func(idx int, outcome vllmPrefillOutcome) error {
-			if len(outcome.ecTransferParams) == 0 {
-				return nil
-			}
-			return matchItem(idx, outcome.ecTransferParams)
+			return matchVLLMMooncakeItems(mcItems[idx:idx+1], outcome.ecTransferParams)
 		}
 		onBatch := func(outcome vllmPrefillOutcome) error {
-			if len(outcome.ecTransferParams) == 0 {
-				return nil
-			}
-			for i := range mcItems {
-				if err := matchItem(i, outcome.ecTransferParams); err != nil {
-					return err
-				}
-			}
-			return nil
+			return matchVLLMMooncakeItems(mcItems, outcome.ecTransferParams)
 		}
 
 		encodeStart := time.Now()
-		if err := s.fanoutVLLMEncoder(r.Context(), r, scanned, plan, encodeEndPoints, requestID, prepareItemEC, prepareBatchEC, perItem, onBatch); err != nil {
+		p2p.preparedPrompt, err = s.fanoutVLLMEncoder(r.Context(), r, scanned, plan, encodeEndPoints, requestID, prepareItemEC, prepareBatchEC, perItem, onBatch)
+		if err != nil {
 			// A client that disconnects during encode fails it without an
 			// encoder failure: the encoder proxy answers gRPC Unavailable itself.
 			if r.Context().Err() != nil {
@@ -1344,25 +1475,46 @@ func (s *Server) handleECMooncakeVLLMGRPC(
 			return
 		}
 		observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
-		encodeRan = true
 
 		params := make(map[string]any)
 		var transferItems []map[string]any
+		allReported := len(mcItems) > 0
 		for i := range mcItems {
-			if mcItems[i].ecMMHash != "" {
-				params[mcItems[i].ecMMHash] = mcItems[i].reported
+			if key := mcItems[i].ecMMHash; key != "" {
+				// Items sharing an identifier share one entry, so an empty
+				// descriptor does not replace a reported one.
+				if _, seen := params[key]; !seen || len(mcItems[i].reported) > 0 {
+					params[key] = mcItems[i].reported
+				}
 				transferItems = append(transferItems, mcItems[i].transferItem())
 			}
+			if len(mcItems[i].reported) == 0 {
+				allReported = false
+			}
 		}
-		if len(transferItems) > 0 {
+		if p2p.preparedPrompt != nil {
+			if ordered, ok := alignVLLMMooncakePrompt(params, p2p.preparedPrompt, mcItems); ok {
+				transferItems = ordered
+			} else {
+				logger.V(logging.DEFAULT).Info("EC-Mooncake descriptors do not cover the prepared prompt, falling back to full media",
+					"requestID", requestID, "items", len(plan.items))
+				p2p.preparedPrompt = nil
+			}
+		}
+		// A consumer given ec_transfer_params waits for the push of each item it
+		// has not cached, so full media carries them only when every item has a
+		// descriptor.
+		switch {
+		case p2p.preparedPrompt != nil || allReported:
 			params[ecMooncakeFieldItems] = transferItems
-		}
-		if len(params) > 0 {
-			mergedEC = params
+			p2p.ecParams = params
+		case len(transferItems) > 0:
+			logger.V(logging.DEFAULT).Info("EC-Mooncake descriptors do not cover every item, forwarding none",
+				"requestID", requestID, "items", len(plan.items), "matched", len(transferItems))
 		}
 	}
 
-	s.runVLLMGRPCPDPipeline(w, r, scanned, prefillEndPoint, requestID, p2p, mergedEC, encodeRan)
+	s.runVLLMGRPCPDPipeline(w, r, scanned, prefillEndPoint, requestID, p2p)
 }
 
 func (s *Server) newECRequestID(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -1384,22 +1536,14 @@ func (s *Server) runVLLMGRPCPDPipeline(
 	prefillEndPoint string,
 	requestID string,
 	p2p p2pRouting,
-	ecParams map[string]any,
-	encodeRan bool,
 ) {
 	pdRequest := r.Clone(r.Context())
 	pdRequest.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 
-	nextP2P := p2pRouting{
-		prefill:   p2p.prefill,
-		source:    p2p.source,
-		grpcReq:   scanned,
-		ecParams:  ecParams,
-		encodeRan: encodeRan,
-	}
+	p2p.grpcReq = scanned
 
 	if len(prefillEndPoint) > 0 {
-		s.handlePDConnector(w, pdRequest, prefillEndPoint, nextP2P, reqcommon.APITypeVLLMGenerate)
+		s.handlePDConnector(w, pdRequest, prefillEndPoint, p2p, reqcommon.APITypeVLLMGenerate)
 		return
 	}
 
@@ -1408,7 +1552,7 @@ func (s *Server) runVLLMGRPCPDPipeline(
 		decodeWriter, decodeStatus := captureResponseStatus(w)
 		decodeReturned := false
 		defer recordDecodeAbort(r.Context(), &decodeReturned, decodeStart)
-		s.decodeWithP2PSourceVLLMGRPC(decodeWriter, pdRequest, nextP2P)
+		s.decodeWithP2PSourceVLLMGRPC(decodeWriter, pdRequest, p2p)
 		decodeReturned = true
 		observeStageDuration(r.Context(), routing.StageDecode, time.Since(decodeStart))
 		if decodeStatus.failed() {
@@ -1419,8 +1563,9 @@ func (s *Server) runVLLMGRPCPDPipeline(
 
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, pdRequest, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
-		Media:            mediaMode(nextP2P),
-		ECTransferParams: ecParams,
+		Media:            vllmwire.MediaAll,
+		PreparedPrompt:   p2p.preparedPrompt,
+		ECTransferParams: p2p.ecParams,
 	})
 	if !dok {
 		return
