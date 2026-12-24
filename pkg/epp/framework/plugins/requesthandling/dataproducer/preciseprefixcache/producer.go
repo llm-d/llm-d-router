@@ -129,7 +129,8 @@ type Producer struct {
 	dk             plugin.DataKey
 	promptHashesDK plugin.DataKey
 	// aliasSlot publishes the match info under a default key as well. Nil unless
-	// EnableDefaultKeyAlias set a key.
+	// EnableDefaultKeyAlias set a key. While it is set, the prompt block hashes
+	// are published under their default key too.
 	aliasSlot *datalayer.Slot[*attrprefix.PrefixCacheMatchInfo]
 
 	pluginState       *plugin.PluginState
@@ -412,9 +413,9 @@ func sortedCapped(in []string, limit int) []string {
 	return out
 }
 
-// Produces declares the endpoint matches, under the default key as well once
-// EnableDefaultKeyAlias was called, the request's prefix prediction, and the
-// prompt block hashes published by this producer instance.
+// Produces declares the endpoint matches and the prompt block hashes, under
+// their default keys as well once EnableDefaultKeyAlias was called, and the
+// request's prefix prediction.
 func (p *Producer) Produces() map[plugin.DataKey]any {
 	produced := map[plugin.DataKey]any{
 		p.dk:             attrprefix.PrefixCacheMatchInfo{},
@@ -423,13 +424,15 @@ func (p *Producer) Produces() map[plugin.DataKey]any {
 	}
 	if p.aliasSlot != nil {
 		produced[p.aliasSlot.DataKey()] = attrprefix.PrefixCacheMatchInfo{}
+		produced[attrprefix.PromptBlockHashesDataKey] = attrprefix.PromptBlockHashes{}
 	}
 	return produced
 }
 
 // EnableDefaultKeyAlias makes the producer publish its match info under
-// defaultKey as well; the empty key turns that off. The engine calls it at
-// startup, before the first request.
+// defaultKey as well, and its prompt block hashes under
+// PromptBlockHashesDataKey; the empty key turns both off. The engine calls it
+// at startup, before the first request.
 func (p *Producer) EnableDefaultKeyAlias(defaultKey plugin.DataKey) {
 	if defaultKey == (plugin.DataKey{}) {
 		p.aliasSlot = nil
@@ -523,11 +526,15 @@ func (p *Producer) publishPromptBlockHashes(request *scheduling.InferenceRequest
 	for i, k := range keys {
 		raw[i] = uint64(k)
 	}
-	request.PutAttribute(p.promptHashesDK, attrprefix.PromptBlockHashes{
+	hashes := attrprefix.PromptBlockHashes{
 		ProducerName:    p.typedName.Name,
 		BlockSizeTokens: blockSize,
 		Hashes:          raw,
-	})
+	}
+	request.PutAttribute(p.promptHashesDK, hashes)
+	if p.aliasSlot != nil {
+		request.PutAttribute(attrprefix.PromptBlockHashesDataKey, hashes)
+	}
 }
 
 func preferCacheFormat(a, b kvblock.CacheFormat) bool {
