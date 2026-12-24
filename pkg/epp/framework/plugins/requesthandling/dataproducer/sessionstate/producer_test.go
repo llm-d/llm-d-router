@@ -117,13 +117,14 @@ func TestFactoryAndProduces(t *testing.T) {
 	consumed, ok := dependencies.Required[agentidentity.AgentIdentityKey]
 	require.True(t, ok)
 	assert.IsType(t, "", consumed)
-	optHashes, ok := dependencies.Optional[attrprefix.PromptBlockHashesDataKey]
+	optHashes, ok := dependencies.OptionalInPreRequest[attrprefix.PromptBlockHashesDataKey]
 	require.True(t, ok)
 	assert.IsType(t, attrprefix.PromptBlockHashes{}, optHashes)
+	assert.Len(t, dependencies.OptionalInPreRequest, 1)
 	optThread, ok := dependencies.Optional[agentidentity.ThreadIDKey]
 	require.True(t, ok)
 	assert.IsType(t, "", optThread)
-	assert.Len(t, dependencies.Optional, 2)
+	assert.Len(t, dependencies.Optional, 1)
 }
 
 func TestAgentIdentityIsARequiredDependency(t *testing.T) {

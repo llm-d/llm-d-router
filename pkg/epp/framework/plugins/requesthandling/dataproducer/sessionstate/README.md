@@ -33,6 +33,21 @@ plugins:
 | `evictionSweepSeconds` | `300` | Interval between idle-state scans. Must be greater than `0`. |
 | `maxSessions` | `100000` | Maximum number of tracked sessions. A new session at the bound evicts the least recently active session that has no pending or in-flight request. Set to `0` to disable the bound. |
 | `maxIdentityBytes` | `256` | Longest `agent-identity` value tracked, in bytes. A request with a longer identity gets no session state. Set to `0` to disable the limit. |
+| `prefixProducerName` | `approx-prefix-cache-producer` | Name of the prefix cache producer whose prompt block hashes are recorded per session. |
+
+### Prompt block hashes
+
+`PreRequest` records the `PromptBlockHashes` published by `prefixProducerName`,
+and residency estimates look them up in that producer's index. A
+[`precise-prefix-cache-producer`](../preciseprefixcache/) also publishes under
+the default name when it is the only prefix cache producer in `plugins:`. When
+several are configured, or an `approx-prefix-cache-producer` has another name,
+set `prefixProducerName` to the one to read.
+
+The hashes are optional and no producer is created for them. When no plugin
+publishes them under that name, the EPP logs `optional data key has no producer`
+at startup, and a residency estimate is the session's `ContextTokens` on its
+bound endpoint and zero on every other endpoint.
 
 ## Produced data
 
