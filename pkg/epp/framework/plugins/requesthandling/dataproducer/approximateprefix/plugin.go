@@ -737,12 +737,13 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 	for _, hashes := range state.PerPromptHashes {
 		total += len(hashes)
 	}
-	matchLen := state.PrefixCacheServers[ServerID(targetEndpoint.GetMetadata().ID)]
+	predictionProfile, role := prefixmetrics.PredictionTarget(schedulingResult)
+	predictionServer := ServerID(predictionProfile.TargetEndpoints[0].GetMetadata().ID)
+	matchLen := state.PrefixCacheServers[predictionServer]
 	blockSize := state.BlockSize
 	recordPrefixCacheMatch(p.typedName.Name, p.typedName.Type, matchLen*blockSize*fwkrequest.BytesPerToken, total*blockSize*fwkrequest.BytesPerToken)
 	if request.Body != nil {
-		predictionProfile, role := prefixmetrics.PredictionTarget(schedulingResult)
-		selected := state.PredictedCachedTokens[ServerID(predictionProfile.TargetEndpoints[0].GetMetadata().ID)]
+		selected := state.PredictedCachedTokens[predictionServer]
 		// A profile that reports no scored candidates leaves only the chosen
 		// endpoint to go on, so selected stands in for both maxima. That keeps
 		// the histograms on the same requests, at the cost of reading as a

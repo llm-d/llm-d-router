@@ -343,6 +343,61 @@ func TestPreRequestPredictionFollowsPrefillEndpoint(t *testing.T) {
 	assert.Equal(t, float64(0), metricSum(t, predictedCachedTokensMetric, name, prefixmetrics.RoleDecode))
 }
 
+// The hit metrics describe the endpoint that computes the prompt: the prefill
+// endpoint of a disaggregated request, and the decode endpoint of a request
+// without a prefill stage.
+func TestPreRequestPrefixHitFollowsPrefillEndpoint(t *testing.T) {
+	disableMinBlockSizeClamp(t)
+	resetMetrics()
+	t.Cleanup(resetMetrics)
+
+	const name = "approx-hit-pd"
+	p := producerForPrediction(t, name, 2)
+	prefill, decode1, decode2 := namedEndpoint("prefill"), namedEndpoint("decode-1"), namedEndpoint("decode-2")
+	endpoints := []fwksched.Endpoint{prefill, decode1, decode2}
+	disaggregated := func(decode fwksched.Endpoint) *fwksched.SchedulingResult {
+		return &fwksched.SchedulingResult{
+			PrimaryProfileName: "decode",
+			PrefillProfileName: "prefill",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"decode":  {TargetEndpoints: []fwksched.Endpoint{decode}},
+				"prefill": {TargetEndpoints: []fwksched.Endpoint{prefill}},
+			},
+		}
+	}
+	decodeOnly := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {TargetEndpoints: []fwksched.Endpoint{decode2}},
+		},
+	}
+
+	tokens := []uint32{1, 2, 3, 4}
+	promptBytes := float64(len(tokens) * fwkrequest.BytesPerToken)
+	// Each request matches against what the requests before it left in the index.
+	for _, tc := range []struct {
+		id        string
+		result    *fwksched.SchedulingResult
+		wantRatio float64
+	}{
+		{id: "cold", result: disaggregated(decode1), wantRatio: 0},
+		{id: "warm-prefill-cold-decode", result: disaggregated(decode2), wantRatio: 1},
+		{id: "decode-only", result: decodeOnly, wantRatio: 1},
+	} {
+		resetMetrics()
+		runPrediction(t, p, tc.id, tokens, endpoints, tc.result)
+
+		hitRatio, err := getHistogram(llmdPrefixCacheHitRatio, name, ApproxPrefixCachePluginType)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(1), hitRatio.GetSampleCount(), tc.id)
+		assert.Equal(t, tc.wantRatio, hitRatio.GetSampleSum(), tc.id)
+
+		hitLength, err := getHistogram(llmdPrefixCacheHitLength, name, ApproxPrefixCachePluginType)
+		require.NoError(t, err)
+		assert.Equal(t, tc.wantRatio*promptBytes, hitLength.GetSampleSum(), tc.id)
+	}
+}
+
 // The best the picker could have chosen spans every scored candidate, not just
 // the one it took, so a request routed away from the cached pod reports the hit
 // it passed up.
