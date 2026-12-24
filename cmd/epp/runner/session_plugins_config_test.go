@@ -128,11 +128,11 @@ schedulingProfiles:
 			sessions := handle.Plugin(sessionstate.SessionStateProducerType)
 			require.NotNil(t, sessions)
 
-			var read []string
-			for key := range sessions.(fwkplugin.ConsumerPlugin).Consumes().OptionalInPreRequest {
-				read = append(read, producersOf(handle, key)...)
+			keys := sessions.(fwkplugin.ConsumerPlugin).Consumes().OptionalInPreRequest
+			require.Len(t, keys, 1)
+			for key := range keys {
+				require.Equal(t, []string{tt.wantProducer}, producersOf(handle, key))
 			}
-			require.Equal(t, []string{tt.wantProducer}, read)
 		})
 	}
 }
