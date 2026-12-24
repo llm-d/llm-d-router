@@ -28,6 +28,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/dustin/go-humanize"
 	"github.com/go-logr/logr"
@@ -861,6 +862,60 @@ func initialScanBuf(frameCap int) int {
 	return forceStreamScanStartBytes
 }
 
+// Responses only needs the event type, text delta and terminal object.
+// Other shapes fold fields throughout the frame.
+func decodeForcedFrame(shape sseShape, payload []byte) (map[string]any, error) {
+	// Raw JSON bypasses encoding/json's replacement of invalid UTF-8.
+	if shape != sseShapeResponses || !utf8.Valid(payload) {
+		var frame map[string]any
+		err := json.Unmarshal(payload, &frame)
+		return frame, err
+	}
+
+	frame := make(map[string]any)
+	var response json.RawMessage
+	ok, _ := reqcommon.VisitJSONObject(payload, func(key string, raw json.RawMessage, plain bool) error {
+		switch key {
+		case reqcommon.FieldType, fieldDelta:
+			if raw[0] == '"' {
+				frame[key] = reqcommon.DecodeValidJSONString(raw, plain)
+			} else {
+				delete(frame, key)
+			}
+		case fieldResponse:
+			response = raw
+		}
+		return nil
+	})
+	if !ok {
+		var fallback map[string]any
+		err := json.Unmarshal(payload, &fallback)
+		return fallback, err
+	}
+	event, _ := frame[reqcommon.FieldType].(string)
+	if !isResponsesTerminal(event) || len(response) == 0 || response[0] != '{' {
+		return frame, nil
+	}
+
+	// The scanner reuses payload. Keep the reply's fields raw so echoed
+	// schema integers stay exact, decoding only the usage block we may edit.
+	obj, err := reqcommon.DecodeRequestBody(bytes.Clone(response), nil)
+	if err != nil {
+		return nil, err
+	}
+	if raw, ok := obj[reqcommon.FieldUsage].(json.RawMessage); ok && raw[0] == '{' {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var usage map[string]any
+		if err := dec.Decode(&usage); err != nil {
+			return nil, err
+		}
+		obj[reqcommon.FieldUsage] = usage
+	}
+	frame[fieldResponse] = obj
+	return frame, nil
+}
+
 // scanForcedResponse folds the upstream SSE frames into reassembler, enforcing
 // the per-request ceiling. A frame that cannot be parsed or a read failure is an
 // upstream fault; exceeding the ceiling returns errForceStreamCeiling; an error
@@ -903,8 +958,8 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStr
 			sawDone = true
 			break
 		}
-		var frame map[string]any
-		if err := json.Unmarshal(payload, &frame); err != nil {
+		frame, err := decodeForcedFrame(reassembler.shape, payload)
+		if err != nil {
 			return fmt.Errorf("force-stream: parse frame: %w", err)
 		}
 		// The chat, text, and generate streams follow an error frame with [DONE],

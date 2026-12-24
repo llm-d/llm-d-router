@@ -776,6 +776,34 @@ func TestForceStream_Responses_ReassemblesToJSON(t *testing.T) {
 	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "reservation must be released after the reply")
 }
 
+func TestForceStream_Responses_PreservesSchemaIntegers(t *testing.T) {
+	text := `{"format":{"type":"json_schema","name":"record","schema":{"type":"object","properties":{"id":{"type":"integer","enum":[9007199254740992,9007199254740993],"maximum":9223372036854775807}}}}}`
+	body := map[string]any{"model": "m", "input": "hi", "stream": false, "max_output_tokens": 64, "text": json.RawMessage(text)}
+
+	// A float64 decode would round the expected values too.
+	decode := func(t *testing.T, s string) map[string]any {
+		t.Helper()
+		dec := json.NewDecoder(strings.NewReader(s))
+		dec.UseNumber()
+		var obj map[string]any
+		require.NoError(t, dec.Decode(&obj))
+		return obj
+	}
+	for _, status := range []string{"completed", "incomplete", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			reply := fmt.Sprintf(`{"id":"r","status":%q,"text":%s,"output":[]}`, status, text)
+			terminal := fmt.Sprintf(`{"type":"response.%s","response":%s}`, status, reply)
+			// Late deltas force the scanner to reuse its buffer after the terminal event.
+			stream := fillStream([]string{terminal}, fmt.Sprintf(`{"type":"response.output_text.delta","delta":%q}`, fillText))
+			got := runDelivery(t, forceStreamDeliveryBuffered, reqcommon.PathResponses, body, stream)
+			require.Equal(t, map[string]float64{coordmetrics.ForceStreamResultForced: 1}, got.results)
+			require.Equal(t, strconv.Itoa(len(got.body)), got.contentLength)
+			require.True(t, json.Valid([]byte(got.body)))
+			require.Equal(t, decode(t, reply), decode(t, got.body))
+		})
+	}
+}
+
 func TestForceStream_Messages_ReassemblesToJSON(t *testing.T) {
 	// The Anthropic Messages stream: typed events, no stream_options, no [DONE]
 	// (ends on message_stop). sseServer appends a trailing [DONE] which the scanner
@@ -3741,6 +3769,13 @@ func TestForceStreamDelivery_SameReplyBeforeCommit(t *testing.T) {
 				`{"type":"response.output_text.delta","delta":"Hi"}`,
 				`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":1}}}`),
 			result: coordmetrics.ForceStreamResultForced,
+		},
+		{
+			name:   "responses_trailing_data",
+			path:   reqcommon.PathResponses,
+			body:   map[string]any{"model": "m", "stream": false, "max_output_tokens": 16, "input": "hi"},
+			stream: sse(`{"type":"response.completed","response":{"id":"r"}} {}`),
+			result: coordmetrics.ForceStreamResultFallbackUnreadable,
 		},
 		{
 			name: "empty_reply",
