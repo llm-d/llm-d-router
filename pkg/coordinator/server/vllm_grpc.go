@@ -779,7 +779,7 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 			promptTokenIDsOpt = true
 		}
 
-		for _, key := range []string{reqcommon.FieldExtraArgs, reqcommon.FieldVLLMXArgs} {
+		for _, key := range []string{reqcommon.FieldVLLMXArgs, reqcommon.FieldExtraArgs} {
 			xargs, ok, err := decodeOptionalObjectField(sp, key)
 			if err != nil {
 				return false, fmt.Errorf("sampling_params.%w", err)
@@ -812,7 +812,7 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 			}
 			if cs, ok, err := decodeOptionalStringField(xargs, reqcommon.FieldCacheSalt); err != nil {
 				return false, err
-			} else if ok && cs != "" && (key == reqcommon.FieldVLLMXArgs || cacheSalt == "") {
+			} else if ok && cs != "" && cacheSalt == "" {
 				cacheSalt = cs
 				hasKV = true
 			}
