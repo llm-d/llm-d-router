@@ -45,11 +45,11 @@ const (
 
 var mooncakeBootstrapClient = &http.Client{CheckRedirect: reqcommon.RejectRedirect}
 
-func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, apiType reqcommon.APIType) {
+func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, p2p p2pRouting, apiType reqcommon.APIType) {
 	logger := log.FromContext(r.Context())
 	logger.V(logging.DEBUG).Info("running Mooncake protocol", "url", prefillPodHostPort)
 
-	original, requestData, ok := s.readJSONBody(r, w)
+	original, requestData, ok := s.requestBody(r, w, p2p)
 	if !ok {
 		return
 	}

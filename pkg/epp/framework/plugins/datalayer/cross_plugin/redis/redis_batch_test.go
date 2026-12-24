@@ -125,6 +125,97 @@ func TestSetBatchMatchesSetAcrossChunks(t *testing.T) {
 	require.Len(t, sizes, 3)
 }
 
+func TestSingleOwnerKey(t *testing.T) {
+	server := miniredis.RunT(t)
+	a, _ := newTestSyncer(t, server, "epp-a")
+	b, _ := newTestSyncer(t, server, "epp-b")
+	owner := a
+	spec := func(s *RedisSyncer) fwkdl.CrossReplicaSpec {
+		spec := batchIntSpec()
+		spec.Ownership = fwkdl.OwnershipSingleOwner
+		spec.Read = func(string) fwkdl.Cloneable {
+			if s != owner {
+				return nil
+			}
+			return cloneableInt(4)
+		}
+		return spec
+	}
+	requireBothRead4 := func() {
+		t.Helper()
+		for _, s := range []*RedisSyncer{a, b, a} {
+			require.Empty(t, s.SetBatch(t.Context(), spec(s), []string{testEndpointID}, time.Second))
+		}
+		for _, s := range []*RedisSyncer{a, b} {
+			value, ok, err := s.Get(t.Context(), spec(s), testEndpointID)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, cloneableInt(4), value)
+		}
+		fields, err := server.HKeys(string(testStateKey) + ":" + testEndpointID)
+		require.NoError(t, err)
+		require.Equal(t, []string{owner.replicaID}, fields, "only the owner has a field")
+	}
+
+	require.NoError(t, b.Set(t.Context(), spec(b), testEndpointID))
+	_, ok, err := b.Get(t.Context(), spec(b), testEndpointID)
+	require.NoError(t, err)
+	require.False(t, ok, "no replica holds a value")
+	requireBothRead4()
+	owner = b
+	requireBothRead4()
+	_, ok = a.ActiveReplicas()
+	require.False(t, ok, "a hash with one field does not count replicas")
+}
+
+func TestSingleOwnerRemovesOnlyWhatItWrote(t *testing.T) {
+	server := miniredis.RunT(t)
+	syncer, _ := newTestSyncer(t, server, testReplicaID)
+	removals := 0
+	var execErr error // returned after the transaction ran
+	syncer.client.AddHook(batchPipelineHook{run: func(ctx context.Context, cmds []goredis.Cmder, next goredis.ProcessPipelineHook) error {
+		for _, cmd := range cmds {
+			if cmd.Name() == "hdel" {
+				removals++
+			}
+		}
+		if err := next(ctx, cmds); err != nil {
+			return err
+		}
+		return execErr
+	}})
+	held, aggregates := false, 0
+	spec := batchIntSpec()
+	spec.Ownership = fwkdl.OwnershipSingleOwner
+	spec.Read = func(string) fwkdl.Cloneable {
+		if !held {
+			return nil
+		}
+		return cloneableInt(4)
+	}
+	spec.Aggregate = func(values []any) any {
+		aggregates++
+		return sumCloneableInts(values)
+	}
+	ids := batchEndpointIDs(3)
+
+	require.Empty(t, syncer.SetBatch(t.Context(), spec, ids, time.Second))
+	assert.Zero(t, removals, "nothing to remove before the first write")
+	assert.Equal(t, 1, aggregates, "one empty value for all endpoints of a chunk")
+
+	// The write reaches Redis, but its result does not reach the syncer.
+	held, execErr = true, io.ErrUnexpectedEOF
+	require.Len(t, syncer.SetBatch(t.Context(), spec, ids, time.Second), len(ids))
+	held, execErr = false, nil
+	require.Empty(t, syncer.SetBatch(t.Context(), spec, ids, time.Second))
+	assert.Equal(t, len(ids), removals)
+	for _, id := range ids {
+		assert.False(t, server.Exists(syncer.hashKey(spec.StateKey, id)))
+	}
+	require.Empty(t, syncer.SetBatch(t.Context(), spec, ids, time.Second))
+	assert.Equal(t, len(ids), removals, "values are removed once")
+}
+
 func TestSetBatchEndpointFailures(t *testing.T) {
 	server := miniredis.RunT(t)
 	syncer, _ := newTestSyncer(t, server, testReplicaID)
