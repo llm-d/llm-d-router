@@ -533,6 +533,13 @@ func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.
 	return otelhttp.NewTransport(grpcframe.NewH2CAwareTransport(t))
 }
 
+// oneKVTransferPerRequest reports whether the connector's kv_transfer_params
+// name the KV of one prompt. vLLM applies them to every prompt of a
+// /v1/completions list, so all prompts would decode from the KV of one.
+func (s *Server) oneKVTransferPerRequest() bool {
+	return s.config.KVConnector == constants.KVConnectorNIXLV2 || s.config.KVConnector == constants.KVConnectorMooncake
+}
+
 func (s *Server) setKVConnector() {
 
 	switch s.config.KVConnector {
@@ -556,7 +563,7 @@ func (s *Server) setKVConnector() {
 				s.handleMooncakeVLLMGRPC(w, r, host, p2p)
 				return
 			}
-			s.handleMooncake(w, r, host, apiType)
+			s.handleMooncake(w, r, host, p2p, apiType)
 		}
 	case constants.KVConnectorOffloading:
 		s.handlePDConnector = func(w http.ResponseWriter, r *http.Request, host string, p2p p2pRouting, apiType reqcommon.APIType) {
