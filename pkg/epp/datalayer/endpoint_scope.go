@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -233,6 +234,9 @@ func (e *ScopedEndpoint) Clone() fwkdl.AttributeMap {
 type scopeSpec struct {
 	allowedPut map[fwkplugin.DataKey]struct{}
 	allowedGet map[fwkplugin.DataKey]struct{}
+	// preRequestGet is allowedGet plus the OptionalInPreRequest keys. It is
+	// allowedGet itself when the plugin declares none.
+	preRequestGet map[fwkplugin.DataKey]struct{}
 }
 
 // scopeSpecs maps a plugin's TypedName to the spec derived from its
@@ -294,7 +298,15 @@ func buildScopeSpec(plugin fwkplugin.Plugin) *scopeSpec {
 		for key := range deps.Optional {
 			spec.allowedGet[key] = struct{}{}
 		}
+		if len(deps.OptionalInPreRequest) > 0 {
+			spec.preRequestGet = maps.Clone(spec.allowedGet)
+			for key := range deps.OptionalInPreRequest {
+				spec.preRequestGet[key] = struct{}{}
+			}
+			return spec
+		}
 	}
+	spec.preRequestGet = spec.allowedGet
 	return spec
 }
 
@@ -339,9 +351,13 @@ func scopeSpecFor(logger logr.Logger, p fwkplugin.Plugin, typedName fwkplugin.Ty
 func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin) *invocationScope {
 	typedName := p.TypedName()
 	spec := scopeSpecFor(logger, p, typedName)
+	allowedGet := spec.allowedGet
+	if extensionPoint == fwkrh.PreRequestExtensionPoint {
+		allowedGet = spec.preRequestGet
+	}
 	return &invocationScope{
 		allowedPut:     spec.allowedPut,
-		allowedGet:     spec.allowedGet,
+		allowedGet:     allowedGet,
 		typedName:      typedName,
 		extensionPoint: extensionPoint,
 		logger:         logger,

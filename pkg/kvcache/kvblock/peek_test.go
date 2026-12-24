@@ -18,6 +18,8 @@ package kvblock
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -72,4 +74,51 @@ func TestPeekPrefix_UnwrapsInstrumentedAndTraced(t *testing.T) {
 	matched, supported = PeekPrefix(wrapped, []BlockHash{10}, "10.0.0.1:8000")
 	require.True(t, supported)
 	assert.Equal(t, 0, matched)
+}
+
+// Under -race, this fails if PeekPrefix reads index state that a writer mutates
+// in place.
+func TestInMemoryIndex_PeekPrefix_ConcurrentWithWrites(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
+	require.NoError(t, err)
+
+	const iterations = 500
+	keys := []BlockHash{1, 2, 3, 4}
+	pods := []PodEntry{
+		{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"},
+		{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu"},
+	}
+	require.NoError(t, idx.Add(ctx, nil, keys, pods))
+
+	var wg sync.WaitGroup
+	run := func(op func() error) {
+		wg.Go(func() {
+			for range iterations {
+				if err := op(); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	for _, pod := range pods {
+		run(func() error { return idx.Add(ctx, nil, keys, []PodEntry{pod}) })
+		run(func() error { return idx.Evict(ctx, RequestKey, keys, []PodEntry{pod}) })
+		run(func() error { return idx.Clear(ctx, pod.PodIdentifier) })
+		run(func() error {
+			if got := idx.PeekPrefix(keys, pod.PodIdentifier); got < 0 || got > len(keys) {
+				return fmt.Errorf("PeekPrefix returned %d blocks for %d keys", got, len(keys))
+			}
+			return nil
+		})
+	}
+	wg.Wait()
+
+	require.NoError(t, idx.Add(ctx, nil, keys, pods))
+	for _, pod := range pods {
+		assert.Equal(t, len(keys), idx.PeekPrefix(keys, pod.PodIdentifier))
+	}
 }
