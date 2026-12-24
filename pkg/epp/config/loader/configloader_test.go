@@ -228,16 +228,10 @@ func TestLoadRawConfiguration(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:       "Error - already removed Groupname",
-			configText: errorRemovedGroupText,
+			name:       "Error - unregistered apiVersion",
+			configText: strings.Replace(successConfigText, "apiVersion: llm-d.ai/v1\n", "apiVersion: other/v1\n", 1),
 			wantErr:    true,
-			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "inference.networking.x-k8s.io/v1alpha1"`,
-		},
-		{
-			name:       "Error - removed API version v1alpha1",
-			configText: strings.Replace(successConfigText, "apiVersion: llm-d.ai/v1\n", "apiVersion: llm-d.ai/v1alpha1\n", 1),
-			wantErr:    true,
-			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "llm-d.ai/v1alpha1"`,
+			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "other/v1"`,
 		},
 		{
 			name:       "Success - No Profiles",

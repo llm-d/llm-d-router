@@ -591,39 +591,6 @@ dataLayer:
 
 // --- Invalid Configurations (Syntax/Structure) ---
 
-// errorRemovedGroupText is successConfigText under apiVersion
-// inference.networking.x-k8s.io/v1alpha1, which the scheme does not register.
-// Its apiVersion alone makes it unloadable.
-const errorRemovedGroupText = `
-apiVersion: inference.networking.x-k8s.io/v1alpha1
-kind: EndpointPickerConfig
-plugins:
-- name: test1
-  type: test-plugin
-  parameters:
-    threshold: 10
-- name: profileHandler
-  type: test-profile-handler
-- type: test-scorer
-  parameters:
-    blockSize: 32
-- name: testPicker
-  type: test-picker
-schedulingProfiles:
-- name: default
-  plugins:
-  - pluginRef: test1
-  - pluginRef: test-scorer
-    weight: 50
-  - pluginRef: testPicker
-featureGates:
-- test-feature-gate
-- flowControl
-flowControl:
-  saturationDetector:
-    pluginRef: utilization-detector
-`
-
 // errorBadYamlText contains invalid YAML syntax.
 const errorBadYamlText = `
 apiVersion: llm-d.ai/v1
