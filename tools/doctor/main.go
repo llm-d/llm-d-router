@@ -17,6 +17,7 @@ limitations under the License.
 // Command doctor analyzes router profiler captures offline.
 //
 //	doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]
+//	doctor ttft [--profile NAME] [--pair-window 1s] CAPTURE.ndjson [CAPTURE.ndjson ...]
 //
 // analyze merges the captures of all router replicas in time order and prints
 // the prefix-cache hit-rate ladder: the reuse the workload allows, what the
@@ -25,6 +26,13 @@ limitations under the License.
 // rates the router predicted and the engines reported. It replays one
 // scheduling profile, since each profile picks from its own endpoints; a
 // capture with several profiles, such as prefill and decode, needs --profile.
+//
+// ttft compares the time to first token that each latency producer predicted
+// for the picked endpoint with the one measured. All producers are compared on
+// the same requests, those that every one of them has an estimate for. When
+// the same prompt went to two endpoints at about the same time, the two
+// requests also measure the difference between the endpoints, which a single
+// request cannot, and ttft prints how often each producer ranked them right.
 package main
 
 import (
@@ -42,7 +50,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
-const usage = "usage: doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]"
+const usage = `usage:
+  doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]
+  doctor ttft [--profile NAME] [--pair-window 1s] CAPTURE.ndjson [CAPTURE.ndjson ...]`
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
@@ -52,14 +62,23 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] != "analyze" {
-		return errors.New(usage)
+	if len(args) > 0 {
+		switch args[0] {
+		case "analyze":
+			return analyze(args[1:], out)
+		case "ttft":
+			return ttft(args[1:], out)
+		}
 	}
+	return errors.New(usage)
+}
+
+func analyze(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fleetBlocks := fs.Int("fleet-kv-blocks", 0, "KV-cache blocks across the profile's endpoints, in the capture's block size")
 	profile := fs.String("profile", "", "scheduling profile to replay; required when the captures hold more than one")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("%w\n%s", err, usage)
 	}
 	if fs.NArg() == 0 || *fleetBlocks < 1 {
