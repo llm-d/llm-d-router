@@ -19,6 +19,8 @@ package disaggregatedsetrollout
 import (
 	"context"
 
+	"github.com/cespare/xxhash/v2"
+
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 )
@@ -28,20 +30,28 @@ import (
 // to key on.
 //
 // The first session identifier resolved from Affinity.Sources takes
-// precedence over the text conversation prefix.
+// precedence over the text conversation prefix, which takes precedence over
+// the prompt prefix when Affinity.PromptPrefix is set.
 func (c *Screener) affinityKey(ctx context.Context, request *fwksched.InferenceRequest) (uint64, selectionSource) {
 	if c.config.RevisionGating.affinityMode() != AffinityModePrefix || request == nil {
 		return 0, sourceRandom
 	}
-	key, source := rendezvous.Key(ctx, request, c.config.RevisionGating.Affinity.Sources)
+	affinity := c.config.RevisionGating.Affinity
+	key, source := rendezvous.Key(ctx, request, affinity.Sources)
 	switch source {
 	case rendezvous.SourceSession:
 		return key, sourceSession
 	case rendezvous.SourcePrefix:
 		return key, sourcePrefix
-	default:
-		return 0, sourceRandom
 	}
+	if prompt := affinity.PromptPrefix; prompt != nil {
+		var digest xxhash.Digest
+		digest.Reset()
+		if request.Body.WritePromptPrefix(&digest, prompt.Tokens, prompt.Chars) {
+			return digest.Sum64(), sourcePromptPrefix
+		}
+	}
+	return 0, sourceRandom
 }
 
 // pickRendezvousRevision selects a revision in proportion to shares; see

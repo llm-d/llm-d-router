@@ -431,6 +431,9 @@ request. Do not add it to a scheduling profile.
 | `revisionGating.affinity.prefixCache.producerName` | string | No | | Name of the `PrefixCacheMatchInfo` producer, as in `prefix-cache-scorer`. Empty selects the default producer. |
 | `revisionGating.affinity.prefixCache.minLeadBlocks` | integer | No | `2` | Matched blocks the best revision must hold beyond every other covered revision. |
 | `revisionGating.affinity.prefixCache.shareSlack` | number | No | `0.1` | How far, from `0` to `1`, a revision's recent fraction of selections may run above its share before the cache step stops choosing it. |
+| `revisionGating.affinity.promptPrefix` | object | No | | With `prefix`, keys requests that have no session identifier or conversation prefix on the start of a single completions or generate prompt, before `prefixCache`; see [Prompt Prefix Affinity](#prompt-prefix-affinity). Set `tokens`, `chars`, or both. |
+| `revisionGating.affinity.promptPrefix.tokens` | integer | No | | Leading token IDs of a pre-tokenized prompt that key the revision choice. Unset leaves pre-tokenized prompts unkeyed. |
+| `revisionGating.affinity.promptPrefix.chars` | integer | No | | Leading characters (Unicode code points) of a text prompt that key the revision choice. Unset leaves text prompts unkeyed. |
 | `revisionGating.trafficSplit.labelKey` | string | No | `disaggregatedset.x-k8s.io/name` | Pod label whose value names a revision's class; by default each DisaggregatedSet is a class. |
 | `revisionGating.trafficSplit.percent` | map | No | | Percent of traffic per class, each within [0, 100], sum at most 100; see [Canary Testing](#canary-testing-traffic-split). |
 | `revisionGating.trafficSplit.takeOver` | boolean | No | `false` | When no unlisted revision is covered and the listed percents sum below 100, let the listed classes serve all traffic. Off: such requests get `503`. |
@@ -571,9 +574,11 @@ sets for the whole rollout.
   [`agent-identity`](../../requestheader/agentidentity/README.md) plugin, which
   keeps an agent session on one revision across context compaction. Later turns
   repeat that prefix or session identifier, so turns of a session select one
-  revision while sessions sharing only a system prompt still spread out.
+  revision while sessions sharing only a system prompt still spread out. With
+  [`promptPrefix`](#prompt-prefix-affinity) set, the start of a single
+  completions or generate prompt comes next.
 - Requests with nothing to key on fall back to the weighted random draw:
-  completions, Responses requests that set `previous_response_id` or
+  completions (unless `promptPrefix` is set), Responses requests that set `previous_response_id` or
   `conversation`, bodies without a user message, and prefixes containing tool
   calls or non-text blocks (such as images, audio, video, or E/P/D encode
   priming requests without a session identifier).
@@ -582,7 +587,8 @@ sets for the whole rollout.
   applies to them: vLLM `/inference/v1/generate`, SGLang `/generate`, tokenized
   vLLM gRPC Generate and Embed, and completions or embeddings with token-ID
   input fall back to the weighted random draw unless a source resolves.
-  Configure `sources` (for example a session header) or
+  Configure `sources` (for example a session header),
+  [`promptPrefix`](#prompt-prefix-affinity), or
   [`prefixCache`](#prefix-cache-affinity) when tokenized traffic needs revision
   affinity. vLLM gRPC Generate with text input is a completions
   request and behaves the same way. Vertex AI gRPC chat completions and
@@ -597,6 +603,38 @@ sets for the whole rollout.
 Shares apply across distinct keys. A key carrying a large fraction of traffic,
 such as a session identifier shared by many clients, sends all of that traffic
 to one revision. Leave affinity off when a few keys dominate traffic.
+
+### Prompt Prefix Affinity
+
+Completions and generate prompts carry no turn boundary, so the conversation
+prefix never keys them. `affinity.promptPrefix` keys them on the start of the
+prompt instead, for requests that resolve no session identifier:
+
+```yaml
+      affinity:
+        mode: prefix
+        promptPrefix:
+          tokens: 512                 # pre-tokenized prompts
+          chars: 2048                 # text prompts
+```
+
+- The key is `cache_salt` plus the first `tokens` token IDs of a pre-tokenized
+  prompt (completions with a token-ID prompt, generate requests with token IDs)
+  or the first `chars` characters of a text prompt (completions with a string
+  prompt or a one-string list, generate requests with text). A shorter prompt
+  is hashed in full. A limit left unset leaves that kind of prompt unkeyed.
+- Choose a length that reaches past any system prompt shared across sessions
+  but stays within the first turn. Too short, and every session behind a long
+  shared preamble gets one key, so they all select one revision. Too long, and
+  the first turn hashes differently from the turns that extend it.
+- Multi-prompt completions, prompt embeddings, generate requests with
+  multimodal features, and empty prompts are not keyed. They go on to
+  [`prefixCache`](#prefix-cache-affinity) when it is set, then the weighted
+  random draw.
+- Every EPP replica with the same shares picks the same revision for the same
+  key, and the pick does not depend on cache state, so it holds after
+  eviction. It needs no tokenizer or prefix producer during request handling.
+- These selections are counted with `source="prompt_prefix"`.
 
 ### Prefix Cache Affinity
 
@@ -781,12 +819,12 @@ never silently substitutes another revision or crosses revisions.
   requests screened onto a revision, labeled by `revision` and by `source`, the
   path that chose it: `header` (strict revision header), `coordinated`
   (revision already stored under the decision ID), `session` (affinity session
-  identifier), `prefix` (affinity conversation prefix), `cache` (prefix cache
-  affinity), `random` (affinity off or nothing to key on), or `single` (only
+  identifier), `prefix` (affinity conversation prefix), `prompt_prefix`
+  (affinity prompt prefix), `cache` (prefix cache affinity), `random` (affinity off or nothing to key on), or `single` (only
   one covered revision). Overflowed requests keep the source of their draw. A
   strict header that matches no endpoint is not counted here. The share of
-  `session`, `prefix`, and `cache` shows how much traffic revision affinity
-  covers. Set log verbosity to `4` to log the request ID, revision, and source
+  `session`, `prefix`, `prompt_prefix`, and `cache` shows how much traffic
+  revision affinity covers. Set log verbosity to `4` to log the request ID, revision, and source
   of every selection.
 
 - `llm_d_epp_disaggregatedset_revision_cache_affinity_total`:
