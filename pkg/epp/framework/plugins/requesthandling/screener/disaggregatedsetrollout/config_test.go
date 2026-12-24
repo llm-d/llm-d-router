@@ -388,3 +388,47 @@ func TestValidate_LocalCoordinationConflictsWithDisableCoordination(t *testing.T
 	cfg.RevisionGating.LocalCoordination = true
 	assertValidateError(t, cfg, "revisionGating.localCoordination and revisionGating.disableCoordination are mutually exclusive")
 }
+
+func TestRevisionGating_UnmarshalJSON_PromptPrefix(t *testing.T) {
+	raw := []byte(`{"mode":"sum","requiredRoles":["prefill","decode"],"affinity":{"mode":"prefix",` +
+		`"promptPrefix":{"tokens":512,"chars":2048}}}`)
+	var gating RevisionGating
+	if err := json.Unmarshal(raw, &gating); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got := gating.Affinity.PromptPrefix; got == nil || got.Tokens != 512 || got.Chars != 2048 {
+		t.Fatalf("promptPrefix = %+v", got)
+	}
+
+	unknown := []byte(`{"mode":"sum","requiredRoles":["prefill"],"affinity":{"mode":"prefix","promptPrefix":{"length":10}}}`)
+	if err := json.Unmarshal(unknown, &gating); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("want unknown field error, got %v", err)
+	}
+}
+
+func TestValidate_PromptPrefix(t *testing.T) {
+	for _, prompt := range []RevisionPromptPrefix{{Tokens: 512}, {Chars: 2048}, {Tokens: 512, Chars: 2048}} {
+		cfg := validConfig()
+		cfg.RevisionGating.Affinity = &RevisionAffinity{Mode: AffinityModePrefix, PromptPrefix: &prompt}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("promptPrefix %+v rejected: %v", prompt, err)
+		}
+	}
+
+	for _, test := range []struct {
+		prompt RevisionPromptPrefix
+		want   string
+	}{
+		{RevisionPromptPrefix{}, "revisionGating.affinity.promptPrefix needs tokens or chars"},
+		{RevisionPromptPrefix{Tokens: -1, Chars: 10}, "revisionGating.affinity.promptPrefix.tokens must not be negative"},
+		{RevisionPromptPrefix{Tokens: 10, Chars: -1}, "revisionGating.affinity.promptPrefix.chars must not be negative"},
+	} {
+		cfg := validConfig()
+		cfg.RevisionGating.Affinity = &RevisionAffinity{Mode: AffinityModePrefix, PromptPrefix: &test.prompt}
+		assertValidateError(t, cfg, test.want)
+	}
+
+	cfg := validConfig()
+	cfg.RevisionGating.Affinity = &RevisionAffinity{PromptPrefix: &RevisionPromptPrefix{Tokens: 512}}
+	assertValidateError(t, cfg, "revisionGating.affinity.promptPrefix requires")
+}

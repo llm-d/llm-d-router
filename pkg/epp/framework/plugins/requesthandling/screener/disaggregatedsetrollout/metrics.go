@@ -102,6 +102,9 @@ const (
 	sourceSession selectionSource = "session"
 	// sourcePrefix is affinity keyed on the text conversation prefix.
 	sourcePrefix selectionSource = "prefix"
+	// sourcePromptPrefix is affinity keyed on the start of a single
+	// completions or generate prompt.
+	sourcePromptPrefix selectionSource = "prompt_prefix"
 	// sourceCache is prefix cache affinity: the revision holding the longest
 	// cached prefix of a request with no affinity key.
 	sourceCache selectionSource = "cache"
