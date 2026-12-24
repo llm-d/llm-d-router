@@ -147,6 +147,22 @@ func createModelServersDecodeKV(replicas int) {
 	})
 }
 
+// createModelServersDecodeSGLang runs the simulator as SGLang. Each pod binds the KV-event socket that the EPP dials.
+func createModelServersDecodeSGLang(replicas int) {
+	createModelServersFromKustomize("artifacts/components/vllm-decode", map[string]string{
+		"${VLLM_REPLICA_COUNT_D}": strconv.Itoa(replicas),
+		"${DECODE_ROLE}":          "decode",
+		"${VLLM_EXTRA_ARGS_D}": testutils.VLLMExtraArgs("--engine=sglang", "--mode=echo", "--enable-metrics",
+			"--enable-kvcache", "--page-size=16",
+			`'--kv-events-config={"publisher":"zmq","endpoint":"tcp://*:5557","topic":"kv@`+simModelName+`"}'`),
+	}, func(obj *unstructured.Unstructured) {
+		if obj.GetKind() == "Deployment" {
+			gomega.Expect(unstructured.SetNestedField(obj.Object, "sglang",
+				"spec", "template", "metadata", "labels", "llm-d.ai/engine-type")).To(gomega.Succeed())
+		}
+	})
+}
+
 func createModelServersDecodeDP(replicas int) []string {
 	return createModelServersFromKustomize("artifacts/components/vllm-decode", map[string]string{
 		"${VLLM_REPLICA_COUNT_D}":    strconv.Itoa(replicas),
