@@ -51,7 +51,7 @@ above the most-loaded bucket:   the last observed slope is extended
 backwards instead would predict a draining-but-still-loaded endpoint at its idle latency, so it would
 win every decision it appeared in.
 
-**Why the curve is fitted monotone.** A bucket measuring lower latency than a less-loaded one is noise, often the least-loaded bucket while the endpoint warms up. The bucket P50s are fitted to a non-decreasing curve by weighted isotonic regression (pool-adjacent-violators) with each bucket's `Requests` as weight, so the curve reacts to load without pinning every later point to the noisiest early bucket.
+**Why the curve is fitted monotone.** A bucket measuring lower latency than a less-loaded one is noise, whether the noisy point is the less-loaded bucket (common while the endpoint warms up) or a more-loaded one. The bucket P50s are fitted to a non-decreasing curve by weighted isotonic regression (pool-adjacent-violators) with each bucket's `Requests` as weight, so the curve reacts to load without pinning every later point to one noisy bucket.
 
 **Why a narrow segment is not interpolated across.** Two buckets separated by less than
 `minInflightGap` slope on noise, so the nearer bucket's P50 stands in for the slope.
@@ -66,8 +66,10 @@ parameter of its own:
 
 - **cold**: `Floor` is zero, or `TotalRequests` is below `CalibrationThreshold`. Never observed, or
   never observed enough. Seeded optimistically at the best prediction.
-- **seed**: has a floor but publishes no bucket yet. Predicts at the floor.
-- **trusted**: has a floor and at least one bucket. The curve applies.
+- **seed**: has a floor but publishes neither a bucket nor a merged view with enough mass. Predicts
+  at the floor.
+- **trusted**: has a floor and either at least one bucket, or a merged view whose `Requests` reaches
+  `CalibrationThreshold`. The curve applies, or the merged view's P50 when there is no bucket.
 
 An endpoint whose live in-flight load cannot be read is demoted to untrusted: the curve would be
 evaluated at an unknown load, so exploration governs it instead.

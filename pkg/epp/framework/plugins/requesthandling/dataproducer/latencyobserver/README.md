@@ -139,7 +139,7 @@ accuracy a 128-bin cap turned the TTFT p50 into an 81% error once a 30 s outlier
 | Parameter | Default | Description |
 |---|---|---|
 | `intervalDuration` | `1s` | How often the window decays and publishes. Rounded to the datalayer's tick |
-| `decayHalfLife` | `2m` | Time for an observation to lose half its weight. The default matches the older window's retention only at low per-endpoint rates. **Calibrate it** to the measured per-endpoint request rate; see [The window](#the-window) |
+| `decayHalfLife` | `2m` | Time for an observation to lose half its weight. At low per-endpoint rates a two-minute half-life retains roughly the newer of the last three minutes and 100 observations. **Calibrate it** to the measured per-endpoint request rate; see [The window](#the-window) |
 | `tokensInFlightCeiling` | `65536` | Highest token edge; edges double from 1k up to it. Must be `>= 1024` |
 | `requestsInFlightCeiling` | `64` | Highest request edge; edges double from 1 up to it. Must be `>= 1` |
 | `minObservations` | `10` | Decayed mass `Overall` needs before it is published |
