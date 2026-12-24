@@ -53,8 +53,8 @@ type EventConsumer interface {
 	// Reset invalidates observations from the endpoint's stream. The pool
 	// calls it on a publisher restart, on a sequence gap with snapshot
 	// recovery, before a rebuild from a snapshot, on subscriber attachment,
-	// and on endpoint removal. A dropped frame or an undecodable message
-	// without snapshot recovery does not reset.
+	// and on endpoint removal. Live-only subscribers with WithResetOnLoss also reset on
+	// forward gaps, disconnects and malformed or undecodable messages.
 	Reset(ctx context.Context, source EventSource) error
 }
 

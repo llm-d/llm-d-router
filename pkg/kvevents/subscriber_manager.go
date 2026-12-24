@@ -28,6 +28,7 @@ import (
 // SubscriberManager manages multiple ZMQ subscribers, one per LLM engine.
 type SubscriberManager struct {
 	pool         *Pool
+	options      []SubscriberOption
 	subscribers  map[string]*subscriberEntry
 	lookups      map[string]context.CancelFunc
 	replayTimers replayTimers
@@ -46,10 +47,20 @@ type subscriberEntry struct {
 	done chan struct{}
 }
 
+// SubscriberOption configures the receivers owned by a subscriber manager.
+type SubscriberOption func(*zmqSubscriber)
+
+// WithResetOnLoss requires a single publisher with contiguous sequence
+// numbers. A live-only subscriber discards its inventory on a gap or disconnect.
+func WithResetOnLoss() SubscriberOption {
+	return func(z *zmqSubscriber) { z.resetOnLoss = z.sourceEndpoint != "" && z.snapshotEndpoint == "" }
+}
+
 // NewSubscriberManager creates a new subscriber manager.
-func NewSubscriberManager(pool *Pool) *SubscriberManager {
+func NewSubscriberManager(pool *Pool, options ...SubscriberOption) *SubscriberManager {
 	return &SubscriberManager{
 		pool:         pool,
+		options:      options,
 		subscribers:  make(map[string]*subscriberEntry),
 		lookups:      make(map[string]context.CancelFunc),
 		replayTimers: (replayTimers{}).withDefaults(),
@@ -160,6 +171,9 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 	subscriber := newZMQSubscriber(
 		sm.pool, podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, remoteSocket)
 	subscriber.replayTimers = sm.replayTimers
+	for _, opt := range sm.options {
+		opt(subscriber)
+	}
 
 	// Create a context and start subscriber
 	subCtx, cancel := context.WithCancel(ctx)
