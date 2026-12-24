@@ -58,5 +58,6 @@ config/charts/*/charts/
 config/charts/*/Chart.lock
 
 # Performance benchmark local results directory
+hack/__pycache__/
 test/perf/__pycache__/
 test/perf/results/

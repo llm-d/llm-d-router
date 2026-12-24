@@ -21,24 +21,36 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
 
 const (
@@ -100,6 +112,8 @@ func (p *staticPeers) Peers() []fwkdl.PeerMetadata {
 	return append([]fwkdl.PeerMetadata(nil), p.peers...)
 }
 
+func (p *staticPeers) SelfID() types.NamespacedName { return types.NamespacedName{} }
+
 func (p *staticPeers) set(peers ...fwkdl.PeerMetadata) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -158,6 +172,25 @@ func newReplicaAt(t testing.TB, name, listenAddress string, stateTTL, refreshInt
 	return r
 }
 
+// allowLoopbackClient adds a peer at 127.0.0.1, the address a test's own
+// client dials from, and waits until r's listener accepts it. The peer's port
+// has no listener.
+func allowLoopbackClient(t *testing.T, r *replica) {
+	t.Helper()
+	r.peers.set(peerOf("client", "127.0.0.1:1"))
+	require.Eventually(t, func() bool { return r.syncer.isPeerAddress(netip.MustParseAddr("127.0.0.1")) }, eventually, tick)
+}
+
+// isPeerAddress reports whether s's listener accepts connections from addr.
+func (s *P2PSyncer) isPeerAddress(addr netip.Addr) bool {
+	peers := s.peerAddrs.Load()
+	if peers == nil {
+		return false
+	}
+	_, ok := (*peers)[addr]
+	return ok
+}
+
 // mesh points every replica at every other one.
 func mesh(replicas ...*replica) {
 	for _, r := range replicas {
@@ -190,9 +223,10 @@ func TestFactoryConfiguration(t *testing.T) {
 	require.NoError(t, listener.Close())
 
 	tests := []struct {
-		name    string
-		params  string
-		wantErr string
+		name                 string
+		params               string
+		wantErr              string
+		wantAcceptAnyAddress bool
 	}{
 		{name: "port required", params: `{}`, wantErr: "'port' parameter is required"},
 		{name: "port out of range", params: `{"port": "70000"}`, wantErr: "port must be in the range"},
@@ -200,6 +234,7 @@ func TestFactoryConfiguration(t *testing.T) {
 		{name: "invalid stateTTL", params: `{"port": "` + freePort + `", "stateTTL": "soon"}`, wantErr: "invalid stateTTL"},
 		{name: "refresh not shorter than stateTTL", params: `{"port": "` + freePort + `", "stateTTL": "1s", "refreshInterval": "1s"}`, wantErr: "must be shorter than stateTTL"},
 		{name: "valid", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms"}`},
+		{name: "accept_any_address", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "acceptAnyAddress": true}`, wantAcceptAnyAddress: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -215,6 +250,7 @@ func TestFactoryConfiguration(t *testing.T) {
 			assert.Equal(t, 3*time.Second, syncer.stateTTL)
 			assert.Equal(t, 50*time.Millisecond, syncer.refreshInterval)
 			assert.Equal(t, P2PSyncerType, syncer.TypedName().Type)
+			assert.Equal(t, tt.wantAcceptAnyAddress, syncer.acceptAnyAddress)
 		})
 	}
 }
@@ -313,6 +349,250 @@ func TestKeyTakesItsTypeFromTheFirstEndpointWithAValue(t *testing.T) {
 	assert.Equal(t, int64(4), a.requests(testEndpointID), "a peer value decodes into the registered type")
 }
 
+func TestSequencedDecoderReleasesFirstWindowAfterDelete(t *testing.T) {
+	for _, protocol := range []string{protocolVersionV1, protocolVersionV2} {
+		t.Run(protocol, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+			s.protocolVersion = protocol
+			var payload weak.Pointer[uint64]
+			spec := h.spec()
+			spec.Read = func(string) fwkdl.Cloneable {
+				prompt := make([]uint64, 128)
+				payload = weak.Make(&prompt[0])
+				return makePrefixSet(0, prompt)
+			}
+			require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+			_, _, ok := s.PeerSnapshot(spec, testEndpointID)
+			require.True(t, ok)
+			require.NoError(t, s.Delete(t.Context(), spec.StateKey, testEndpointID))
+			runtime.GC()
+			assert.Nil(t, payload.Value(), "the decoder retained the first prompt")
+			runtime.KeepAlive(s)
+		})
+	}
+}
+
+func TestSequencedDecoderReleasesRejectedFirstWindow(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+	s.seqLimits.window = sequencedElementOverhead
+	var payload weak.Pointer[uint64]
+	spec := h.spec()
+	spec.Read = func(string) fwkdl.Cloneable {
+		prompt := make([]uint64, 128)
+		payload = weak.Make(&prompt[0])
+		return makePrefixSet(0, prompt)
+	}
+	require.ErrorIs(t, s.Set(t.Context(), spec, testEndpointID), errSequencedWindowTooLarge)
+	_, _, ok := s.PeerSnapshot(spec, testEndpointID)
+	require.False(t, ok)
+	runtime.GC()
+	assert.Nil(t, payload.Value(), "the decoder retained the first prompt")
+	runtime.KeepAlive(s)
+}
+
+type failingSequence struct {
+	*attrprefix.PrefixHashSet
+	err error
+}
+
+func (f *failingSequence) NewSequence(uint64, [][]byte) (fwkdl.SequencedValue, error) {
+	return nil, f.err
+}
+
+func TestSequencedDecoderRegistrationFailure(t *testing.T) {
+	cases := []struct {
+		name      string
+		returnErr error
+		wantErr   error
+	}{
+		{name: "error", returnErr: io.ErrUnexpectedEOF, wantErr: io.ErrUnexpectedEOF},
+		{name: "nil_prototype", wantErr: errNilDecoderPrototype},
+	}
+	for _, protocol := range []string{protocolVersionV1, protocolVersionV2} {
+		for _, tc := range cases {
+			t.Run(protocol+"_"+tc.name, func(t *testing.T) {
+				s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+				s.protocolVersion = protocol
+				link := &peerLink{}
+				if protocol == protocolVersionV2 {
+					link = newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
+				} else {
+					link.setProtocol(linkProtocolV1)
+				}
+				q := link.queue.Load()
+				s.linkList.Store(&[]*peerLink{link})
+
+				spec := h.spec()
+				spec.Read = func(string) fwkdl.Cloneable {
+					return &failingSequence{PrefixHashSet: makePrefixSet(0, []uint64{1}), err: tc.returnErr}
+				}
+				ids := []string{"x/a", "x/b"}
+				failures := s.SetBatch(t.Context(), spec, ids, time.Second)
+				for _, id := range ids {
+					require.ErrorIs(t, failures[id], tc.wantErr)
+					_, _, ok := s.PeerSnapshot(spec, id)
+					assert.False(t, ok)
+				}
+				assert.Empty(t, q.ch, "failed registration must not publish")
+
+				spec = h.spec()
+				require.Empty(t, s.SetBatch(t.Context(), spec, ids, time.Second))
+				assert.NotEmpty(t, q.ch, "retry must publish")
+				now := time.Now()
+				if protocol == protocolVersionV2 {
+					active, _ := s.applySequenceBatchV2(spec.StateKey, "peer-1", "peer", []*v2pb.SequencePage{{
+						EndpointId: "x/a", Epoch: 1, Base: 0, Start: 0, Elements: [][]byte{encodePrompt(42)},
+					}}, 0, now)
+					require.True(t, active)
+				} else {
+					raw, err := crossreplica.EncodeValue(makePrefixSet(0, []uint64{42}))
+					require.NoError(t, err)
+					s.apply(spec.StateKey, envelope{Replica: "peer-1", Values: map[string][]byte{"x/a": raw}}, now)
+				}
+				peer, _, ok := s.PeerSnapshot(spec, "x/a")
+				require.True(t, ok, "a later publish can register x/a")
+				assert.Equal(t, [][]uint64{{42}}, peer.(*attrprefix.PrefixHashSet).Prompts)
+				_, _, ok = s.PeerSnapshot(spec, "x/b")
+				assert.True(t, ok, "a later publish can register x/b")
+			})
+		}
+	}
+}
+
+type checkedSequence struct {
+	*attrprefix.PrefixHashSet
+	onNew func()
+}
+
+func (c *checkedSequence) NewSequence(base uint64, elems [][]byte) (fwkdl.SequencedValue, error) {
+	c.onNew()
+	empty, err := c.PrefixHashSet.NewSequence(base, elems)
+	if err != nil {
+		return nil, err
+	}
+	return &checkedSequence{PrefixHashSet: empty.(*attrprefix.PrefixHashSet), onNew: c.onNew}, nil
+}
+
+func TestSequencedDecoderReusedOutsideLocks(t *testing.T) {
+	for _, protocol := range []string{protocolVersionV1, protocolVersionV2} {
+		t.Run(protocol, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+			s.protocolVersion = protocol
+			calls := 0
+			spec := h.spec()
+			spec.Read = func(string) fwkdl.Cloneable {
+				return &checkedSequence{
+					PrefixHashSet: makePrefixSet(0, []uint64{1}),
+					onNew: func() {
+						calls++
+						if s.sendMu.TryLock() {
+							s.sendMu.Unlock()
+						} else {
+							t.Error("publisher holds sendMu during NewSequence")
+						}
+						if s.recvMu.TryLock() {
+							s.recvMu.Unlock()
+						} else {
+							t.Error("publisher holds recvMu during NewSequence")
+						}
+					},
+				}
+			}
+			require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+			require.NoError(t, s.Delete(t.Context(), spec.StateKey, testEndpointID))
+			require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+			assert.Equal(t, 1, calls, "existing decoder must be reused across delete and republish")
+		})
+	}
+}
+
+type checkedValue struct {
+	check func()
+}
+
+func (v *checkedValue) Clone() fwkdl.Cloneable { return &checkedValue{check: v.check} }
+
+func (v *checkedValue) GobEncode() ([]byte, error) {
+	v.check()
+	return []byte{1}, nil
+}
+
+func TestSetBatchReleasesLocksBeforeReadAndEncode(t *testing.T) {
+	// No listener or maintenance loop competes for the locks.
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	check := func() {
+		if s.sendMu.TryLock() {
+			s.sendMu.Unlock()
+		} else {
+			t.Error("publisher holds sendMu during a contributor callback")
+		}
+		if s.recvMu.TryLock() {
+			s.recvMu.Unlock()
+		} else {
+			t.Error("publisher holds recvMu during a contributor callback")
+		}
+	}
+	spec := newLoads().spec()
+	reads, encodes := 0, 0
+	spec.Read = func(string) fwkdl.Cloneable {
+		reads++
+		check()
+		return &checkedValue{check: func() {
+			encodes++
+			check()
+		}}
+	}
+	for range 2 {
+		require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	}
+	assert.Equal(t, 2, reads, "the first publish also supplies the prototype")
+	assert.Equal(t, 2, encodes)
+}
+
+func TestApplyDoesNotWaitForSendLock(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	spec := newLoads().spec()
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 7})
+	require.NoError(t, err)
+	env := envelope{Replica: "b", Values: map[string][]byte{testEndpointID: raw}}
+	done := make(chan struct{})
+	s.sendMu.Lock()
+	go func() {
+		s.apply(spec.StateKey, env, time.Now())
+		close(done)
+	}()
+	select {
+	case <-done:
+		s.sendMu.Unlock()
+	case <-time.After(eventually):
+		s.sendMu.Unlock()
+		<-done
+		t.Fatal("apply waited for sendMu")
+	}
+	peer, _, ok := s.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	assert.Equal(t, int64(7), peer.(*attrconcurrency.InFlightLoad).Requests)
+
+	require.NoError(t, s.Delete(t.Context(), spec.StateKey, testEndpointID))
+	s.apply(spec.StateKey, env, time.Now())
+	_, _, ok = s.PeerSnapshot(spec, testEndpointID)
+	assert.False(t, ok, "a late update must not recreate a deleted endpoint")
+}
+
+func TestApplyChecksTheFullEndpointKey(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	first, second := newLoads().spec(), newLoads().spec()
+	first.StateKey, second.StateKey = "load:pool", "load"
+	require.NoError(t, s.Set(t.Context(), first, "backend"))
+	require.NoError(t, s.Set(t.Context(), second, "other"))
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	s.apply(second.StateKey, envelope{Replica: "b", Values: map[string][]byte{"pool:backend": raw}}, time.Now())
+	_, _, ok := s.PeerSnapshot(second, "pool:backend")
+	assert.False(t, ok, "only (load:pool, backend) and (load, other) are registered")
+}
+
 func TestChangedValueReachesPeerBeforeRefresh(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
@@ -366,6 +646,69 @@ func TestPeerValueExpiresAfterStateTTLWhenPeerStops(t *testing.T) {
 	assert.GreaterOrEqual(t, time.Since(stopped), 250*time.Millisecond, "the value counts until stateTTL after the last message")
 }
 
+func TestExpiryUsesTheLongerTTLPerStateKey(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	now := time.Now()
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 3})
+	require.NoError(t, err)
+	env := envelope{Replica: "b", Values: map[string][]byte{testEndpointID: raw}}
+	defaults, short, long := newLoads().spec(), newLoads().spec(), newLoads().spec()
+	short.StateKey, short.StateTTL = "short", time.Second/2
+	long.StateKey, long.StateTTL = "long", 3*time.Second
+	for _, spec := range []fwkdl.CrossReplicaSpec{defaults, short, long} {
+		require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+		s.apply(spec.StateKey, env, now)
+	}
+	requests := func(spec fwkdl.CrossReplicaSpec) int64 {
+		peer, _, ok := s.PeerSnapshot(spec, testEndpointID)
+		require.True(t, ok)
+		return peer.(*attrconcurrency.InFlightLoad).Requests
+	}
+	s.expire(now.Add(750 * time.Millisecond))
+	assert.Equal(t, int64(3), requests(short), "a short TTL cannot reduce the syncer TTL")
+	_, version, _ := s.PeerSnapshot(long, testEndpointID)
+	s.expire(now.Add(2 * time.Second))
+	assert.Zero(t, requests(defaults))
+	assert.Zero(t, requests(short))
+	assert.Equal(t, int64(3), requests(long))
+	_, retained, _ := s.PeerSnapshot(long, testEndpointID)
+	assert.Equal(t, version, retained)
+
+	// Heartbeats report peer liveness without renewing individual values.
+	s.apply(heartbeatKey, envelope{Replica: "b"}, now.Add(3*time.Second))
+	s.expire(now.Add(long.StateTTL + time.Nanosecond))
+	assert.Zero(t, requests(long))
+	_, expired, _ := s.PeerSnapshot(long, testEndpointID)
+	assert.Greater(t, expired, version)
+}
+
+func TestRetainedValuesCountTowardPeerLimit(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	spec := newLoads().spec()
+	spec.StateTTL = 3 * time.Second
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 1})
+	require.NoError(t, err)
+	now := time.Now()
+	for i := range maxPeers {
+		s.apply(spec.StateKey, envelope{Replica: fmt.Sprintf("peer-%d", i), Values: map[string][]byte{testEndpointID: raw}}, now)
+	}
+	extra := envelope{Replica: "extra", Values: map[string][]byte{testEndpointID: raw}}
+	later := now.Add(2 * time.Second)
+	s.expire(later)
+	s.apply(spec.StateKey, extra, later)
+	peer, _, ok := s.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	assert.Equal(t, int64(maxPeers), peer.(*attrconcurrency.InFlightLoad).Requests)
+
+	later = now.Add(spec.StateTTL + time.Nanosecond)
+	s.expire(later)
+	s.apply(spec.StateKey, extra, later)
+	peer, _, ok = s.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	assert.Equal(t, int64(1), peer.(*attrconcurrency.InFlightLoad).Requests, "expiry frees the slots")
+}
+
 func TestDeleteRemovesValueFromPeers(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
@@ -412,6 +755,65 @@ func TestJoiningPeerReceivesStateBeforeRefresh(t *testing.T) {
 	publishUntil(t, func() bool { return c.requests(testEndpointID) == 3 }, a, b, c)
 }
 
+func TestJoiningAndRestartingPeerDoesNotResendToExistingPeers(t *testing.T) {
+	const sentinel = "x/sentinel"
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	mesh(a, b)
+	endpoints := []string{testEndpointID, sentinel}
+	publishBoth := func(c require.TestingT, r *replica) {
+		require.Empty(c, r.syncer.SetBatch(t.Context(), r.loads.spec(), endpoints, time.Second))
+	}
+
+	a.loads.set(testEndpointID, 5)
+	a.loads.set(sentinel, 1)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		publishBoth(c, a)
+		publishBoth(c, b)
+		assert.Equal(c, int64(5), b.requests(testEndpointID))
+		assert.Equal(c, int64(1), b.requests(sentinel))
+	}, eventually, tick)
+
+	receivedAt := func() time.Time {
+		b.syncer.recvMu.Lock()
+		defer b.syncer.recvMu.Unlock()
+		return b.syncer.received[testStateKey][testEndpointID][a.syncer.replicaID].receivedAt
+	}
+	firstRecv := receivedAt()
+
+	// Joining peer c receives a's state without triggering a resend of testEndpointID to b.
+	c := newReplica(t, "c", 30*time.Second, 10*time.Second)
+	mesh(a, b, c)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		publishBoth(col, a)
+		publishBoth(col, c)
+		assert.Equal(col, int64(5), c.requests(testEndpointID))
+	}, eventually, tick)
+	a.loads.set(sentinel, 2)
+	publishBoth(t, a)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		assert.Equal(col, int64(2), b.requests(sentinel))
+	}, eventually, tick)
+	assert.True(t, receivedAt().Equal(firstRecv), "joining peer must not trigger a resend to an existing peer")
+
+	// Restarting peer c on the same address also leaves b without a resend.
+	addr := c.address()
+	c.syncer.close()
+	restarted := newReplicaAt(t, "c", addr, 30*time.Second, 10*time.Second)
+	restarted.peers.set(peerOf("a", a.address()), peerOf("b", b.address()))
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		publishBoth(col, a)
+		publishBoth(col, restarted)
+		assert.Equal(col, int64(5), restarted.requests(testEndpointID))
+	}, eventually, tick)
+	a.loads.set(sentinel, 3)
+	publishBoth(t, a)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		assert.Equal(col, int64(3), b.requests(sentinel))
+	}, eventually, tick)
+	assert.True(t, receivedAt().Equal(firstRecv), "restarting peer must not trigger a resend to an existing peer")
+}
+
 func TestGetOrSetReturnsCoordinationUnsupported(t *testing.T) {
 	a := newReplica(t, "a", time.Second, 100*time.Millisecond)
 	_, _, err := a.syncer.GetOrSet(context.Background(), testStateKey, "request-1", "candidate")
@@ -452,6 +854,7 @@ func TestSetBatchGetAndReceiveRunConcurrently(t *testing.T) {
 			for ctx.Err() == nil {
 				for _, endpointID := range endpoints {
 					_, _, _ = r.syncer.Get(ctx, r.loads.spec(), endpointID)
+					_, _, _ = r.syncer.PeerSnapshot(r.loads.spec(), endpointID)
 				}
 			}
 		})
@@ -642,6 +1045,8 @@ func TestStalledPeerDoesNotDelayOtherPeers(t *testing.T) {
 	stalled := newReplica(t, "stalled", 30*time.Second, 10*time.Second)
 	toStalled := newProxy(t, stalled.address())
 	a.peers.set(peerOf("b", b.address()), peerOf("stalled", toStalled.address()))
+	b.peers.set(peerOf("a", a.address()))
+	stalled.peers.set(peerOf("a", a.address()))
 	b.publish(t)
 	stalled.publish(t)
 
@@ -779,7 +1184,8 @@ func TestBatchOverMessageLimitIsSplitAndFailsOnlyValuesThatDoNotFit(t *testing.T
 		require.Len(t, failures, 1)
 		require.ErrorContains(t, failures["x/big"], "exceeds")
 		for _, endpointID := range endpointIDs {
-			if _, ok := b.syncer.cache.Load(b.syncer.cacheKey(spec.StateKey, endpointID)); !ok {
+			cached, ok := b.syncer.cache.Load(b.syncer.cacheKey(spec.StateKey, endpointID))
+			if !ok || cached.(*aggregateCacheEntry).peers == 0 {
 				return false
 			}
 		}
@@ -787,28 +1193,279 @@ func TestBatchOverMessageLimitIsSplitAndFailsOnlyValuesThatDoNotFit(t *testing.T
 	}, eventually, tick)
 }
 
-func TestValuesQueuedWhileAStreamOpensStayDue(t *testing.T) {
-	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	a.syncer.sendMu.Lock()
-	resends := a.syncer.resends
-	a.syncer.sendMu.Unlock()
-	a.syncer.resendAll()
-	a.syncer.recordSent(testStateKey, map[string][]byte{testEndpointID: {1}}, map[string]error{}, time.Now(), resends)
+// sentFrames is a stream that records the messages syncLink sends.
+type sentFrames struct {
+	grpc.ClientStream
+	frames [][]byte
+}
 
-	a.syncer.sendMu.Lock()
-	defer a.syncer.sendMu.Unlock()
-	assert.True(t, a.syncer.sent[testStateKey][testEndpointID].sentAt.IsZero(), "the stream that opened still gets the value")
+func (f *sentFrames) SendMsg(m any) error {
+	f.frames = append(f.frames, m.([]byte))
+	return nil
+}
+
+// releasingStream records whether the first message is still in memory when the
+// third one is sent.
+type releasingStream struct {
+	grpc.ClientStream
+	sent     int
+	first    weak.Pointer[byte]
+	retained bool
+	failErr  error
+}
+
+func (r *releasingStream) SendMsg(m any) error {
+	msg := m.([]byte)
+	switch r.sent {
+	case 0:
+		r.first = weak.Make(&msg[0])
+	case 2:
+		runtime.GC()
+		r.retained = r.first.Value() != nil
+	}
+	r.sent++
+	return r.failErr
+}
+
+func decodeEnvelope(t *testing.T, msg []byte) envelope {
+	t.Helper()
+	var env envelope
+	require.NoError(t, gob.NewDecoder(bytes.NewReader(msg)).Decode(&env))
+	return env
+}
+
+func encodedLoad(t *testing.T, requests int64) []byte {
+	t.Helper()
+	value, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: requests})
+	require.NoError(t, err)
+	return value
+}
+
+func TestSyncLinkReplacesQueuedValuesOnItsLinkOnly(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.loads.set(testEndpointID, 3)
+	a.publish(t)
+	healthy, reopened := &peerLink{}, &peerLink{}
+	healthyQueue := healthy.setProtocol(linkProtocolV1)
+	reopenedQueue := reopened.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{healthy, reopened})
+	for _, requests := range []int64{4, 5} {
+		a.loads.set(testEndpointID, requests)
+		a.publish(t)
+	}
+	require.Len(t, reopenedQueue.ch, 2)
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, reopened))
+	require.Len(t, stream.frames, 1)
+	assert.Equal(t, encodedLoad(t, 5), decodeEnvelope(t, stream.frames[0]).Values[testEndpointID])
+	assert.Empty(t, reopenedQueue.ch, "values queued while the stream was down are dropped")
+	assert.Zero(t, reopenedQueue.bytes.Load())
+	assert.Len(t, healthyQueue.ch, 2, "the other link keeps its queue")
+
+	a.loads.set(testEndpointID, 6)
+	a.publish(t)
+	require.Len(t, reopenedQueue.ch, 1, "a value set after the sync is queued behind it")
+	assert.Equal(t, encodedLoad(t, 6), decodeEnvelope(t, (<-reopenedQueue.ch).data).Values[testEndpointID])
+}
+
+func TestSyncLinkReleasesEachMessageOnceSent(t *testing.T) {
+	links := map[string]*peerLink{"v1": {}, "v2": newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
+	links["v1"].setProtocol(linkProtocolV1)
+	for name, link := range links {
+		t.Run(name, func(t *testing.T) {
+			a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+			values := make(map[string][]byte)
+			for i := range 4 {
+				// Two values exceed either protocol's limit, so each message holds one.
+				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
+			}
+			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+
+			stream := &releasingStream{}
+			require.NoError(t, a.syncer.syncLink(stream, link))
+			require.Equal(t, 4, stream.sent)
+			assert.False(t, stream.retained, "a sent message is held while later ones are encoded")
+		})
+	}
+}
+
+func TestSyncLinkStopsEncodingOnSendError(t *testing.T) {
+	boom := errors.New("stream closed")
+	links := map[string]*peerLink{"v1": {}, "v2": newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
+	links["v1"].setProtocol(linkProtocolV1)
+	for name, link := range links {
+		t.Run(name, func(t *testing.T) {
+			a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+			values := make(map[string][]byte)
+			for i := range 8 {
+				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
+			}
+			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			stream := &releasingStream{failErr: boom}
+			err := a.syncer.syncLink(stream, link)
+			runtime.ReadMemStats(&after)
+			require.ErrorIs(t, err, boom)
+			require.Equal(t, 1, stream.sent)
+
+			var fullBefore, fullAfter runtime.MemStats
+			runtime.ReadMemStats(&fullBefore)
+			require.NoError(t, a.syncer.syncLink(&releasingStream{}, link))
+			runtime.ReadMemStats(&fullAfter)
+			assert.Less(t, after.TotalAlloc-before.TotalAlloc, (fullAfter.TotalAlloc-fullBefore.TotalAlloc)/2)
+		})
+	}
+}
+
+func TestSyncLinkReturnsV2SingleFrameSendError(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.publish(t)
+	link := newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)
+
+	require.ErrorIs(t, a.syncer.syncLink(&brokenStream{}, link), io.EOF)
+}
+
+func TestEncodeValuesDoesNotEncodeValuesThatCannotFit(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	failures := make(map[string]error)
+	allocated := func(values map[string][]byte) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		require.NoError(t, a.syncer.encodeValues(testStateKey, values, failures, func([]byte) error { return nil }))
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	values := make(map[string][]byte)
+	var apart uint64
+	for i := range 8 {
+		endpointID := fmt.Sprintf("x/%d", i)
+		values[endpointID] = make([]byte, maxMessageBytes*3/5)
+		apart += allocated(map[string][]byte{endpointID: values[endpointID]})
+	}
+	together := allocated(values)
+	require.Empty(t, failures)
+	assert.Less(t, together, apart*3/2, "each value is encoded once")
+}
+
+func TestSyncLinkSkipsValuesAsOldAsTheirTTL(t *testing.T) {
+	const stateTTL = 30 * time.Second
+	a := newReplica(t, "a", stateTTL, 10*time.Second)
+	const longKey = fwkdl.StateKey("long")
+	require.NoError(t, a.syncer.registerSpec(fwkdl.CrossReplicaSpec{StateKey: longKey, StateTTL: 2 * stateTTL}, &attrconcurrency.InFlightLoad{}))
+	now := time.Now()
+	none := map[string]error{}
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, none, now.Add(-stateTTL))
+	// x/recorded is recorded but not queued yet, as between recordSent and
+	// enqueue in SetBatch.
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/recorded": {2}}, none, now)
+	a.syncer.recordSent(longKey, map[string][]byte{"x/long-ttl": {3}}, none, now.Add(-stateTTL))
+	link := &peerLink{}
+	link.setProtocol(linkProtocolV1)
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	got := map[string]map[string][]byte{}
+	for _, frame := range stream.frames {
+		env := decodeEnvelope(t, frame)
+		got[env.Key] = env.Values
+	}
+	assert.Equal(t, map[string]map[string][]byte{
+		string(testStateKey): {"x/recorded": {2}},
+		string(longKey):      {"x/long-ttl": {3}},
+	}, got)
+}
+
+func TestSyncLinkSendsQueuedDeletesBeforeValues(t *testing.T) {
+	const deleted, recreated = "x/deleted", "x/recreated"
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.loads.set(deleted, 1)
+	a.loads.set(recreated, 2)
+	require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{deleted, recreated}, time.Second))
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, deleted))
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, recreated))
+	a.loads.set(recreated, 3)
+	require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{recreated}, time.Second))
+	require.Len(t, q.ch, 3)
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	require.Len(t, stream.frames, 3)
+	assert.Equal(t, []string{deleted}, decodeEnvelope(t, stream.frames[0]).Deleted)
+	assert.Equal(t, []string{recreated}, decodeEnvelope(t, stream.frames[1]).Deleted)
+	assert.Equal(t, map[string][]byte{recreated: encodedLoad(t, 3)}, decodeEnvelope(t, stream.frames[2]).Values,
+		"the value set after its Delete follows it, and the deleted one is not sent")
+	assert.Empty(t, q.ch)
+}
+
+// brokenStream fails after left messages.
+type brokenStream struct {
+	sentFrames
+	left int
+}
+
+func (b *brokenStream) SendMsg(m any) error {
+	if b.left == 0 {
+		return io.EOF
+	}
+	b.left--
+	return b.sentFrames.SendMsg(m)
+}
+
+func TestSyncLinkKeepsDeletesABrokenStreamDidNotSend(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	endpoints := []string{"x/first", "x/second", "x/third"}
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	for _, endpointID := range endpoints {
+		require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, endpointID))
+	}
+
+	require.ErrorIs(t, a.syncer.syncLink(&brokenStream{left: 1}, link), io.EOF)
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	require.Len(t, stream.frames, 2)
+	for i, endpointID := range endpoints[1:] {
+		assert.Equal(t, []string{endpointID}, decodeEnvelope(t, stream.frames[i]).Deleted)
+	}
+	assert.Zero(t, q.bytes.Load())
+}
+
+func TestSyncLinkDoesNotReplayValuesQueuedBeforeADroppedDelete(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	for requests := range int64(sendQueueLimit) {
+		a.loads.set(testEndpointID, requests+1)
+		a.publish(t)
+	}
+	require.Len(t, q.ch, sendQueueLimit)
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, testEndpointID))
+	require.Len(t, q.ch, sendQueueLimit, "the full queue drops the Delete")
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	assert.Empty(t, stream.frames, "no value queued before the Delete is replayed")
+	assert.Empty(t, q.ch)
 }
 
 func TestLinkQueueHoldsAtMostMaxQueuedBytes(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	link := &peerLink{queue: make(chan []byte, sendQueueLimit)}
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV1)
 	a.syncer.linkList.Store(&[]*peerLink{link})
 	for range maxQueuedBytes/maxMessageBytes + 2 {
 		a.syncer.enqueue(make([]byte, maxMessageBytes))
 	}
-	assert.Len(t, link.queue, maxQueuedBytes/maxMessageBytes)
-	assert.Equal(t, int64(maxQueuedBytes), link.queuedBytes.Load())
+	assert.Len(t, q.ch, maxQueuedBytes/maxMessageBytes)
+	assert.Equal(t, int64(maxQueuedBytes), q.bytes.Load())
 }
 
 func TestReconcileAfterCloseOpensNoLinks(t *testing.T) {
@@ -824,6 +1481,7 @@ func TestReconcileAfterCloseOpensNoLinks(t *testing.T) {
 
 func TestUndecodableMessageKeepsItsStreamOpen(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	allowLoopbackClient(t, a)
 	a.publish(t)
 
 	conn, err := grpc.NewClient(a.address(), grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -841,6 +1499,177 @@ func TestUndecodableMessageKeepsItsStreamOpen(t *testing.T) {
 		Key: string(testStateKey), Replica: "peer-1", Pod: "peer", Values: map[string][]byte{testEndpointID: value},
 	}))
 	require.NoError(t, stream.SendMsg(msg.Bytes()))
+	require.Eventually(t, func() bool { return a.requests(testEndpointID) == 9 }, eventually, tick)
+}
+
+// requireLoopbackAliases skips the test where only 127.0.0.1 is on loopback,
+// as on macOS; Linux routes all of 127.0.0.0/8 to it.
+func requireLoopbackAliases(t *testing.T) {
+	t.Helper()
+	for _, ip := range []string{"127.0.0.2", "127.0.0.3"} {
+		l, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+		if err != nil {
+			t.Skipf("needs %s on loopback: %v", ip, err)
+		}
+		_ = l.Close()
+	}
+}
+
+// dialFrom returns a client of address whose connections leave from the
+// loopback address from.
+func dialFrom(t *testing.T, from, address string) *grpc.ClientConn {
+	t.Helper()
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.ForceCodec(frameCodec{})),
+		// The plugin's own redial backoff, not grpc-go's 1 s to 120 s default.
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: 50 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: redialMaxDelay},
+			MinConnectTimeout: dialTimeout,
+		}),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
+			return d.DialContext(ctx, "tcp", addr)
+		}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// peerMessage is a message from replica peer-1 carrying requests for
+// testEndpointID.
+func peerMessage(t *testing.T, requests int64) []byte {
+	t.Helper()
+	value, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: requests})
+	require.NoError(t, err)
+	var msg bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&msg).Encode(envelope{
+		Key: string(testStateKey), Replica: "peer-1", Pod: "peer", Values: map[string][]byte{testEndpointID: value},
+	}))
+	return msg.Bytes()
+}
+
+func TestListenerAcceptsOnlyDiscoveredPeerAddresses(t *testing.T) {
+	requireLoopbackAliases(t)
+	tests := []struct {
+		name             string
+		acceptAnyAddress bool
+		listen           string // default 127.0.0.1:0
+		noPeerSource     bool
+		peerIPs          []string
+		from             string
+		wantAccepted     bool
+	}{
+		{name: "peer_address_accepted", peerIPs: []string{"127.0.0.2"}, from: "127.0.0.2", wantAccepted: true},
+		// A dual-stack listener reports an IPv4 peer as ::ffff:a.b.c.d.
+		{name: "dual_stack_listener_accepts_ipv4_peer", listen: ":0", peerIPs: []string{"127.0.0.2"}, from: "127.0.0.2", wantAccepted: true},
+		{name: "refused_before_first_reconcile", noPeerSource: true, peerIPs: []string{"127.0.0.2"}, from: "127.0.0.2"},
+		{name: "address_outside_set_refused", peerIPs: []string{"127.0.0.2"}, from: "127.0.0.3"},
+		{name: "empty_set_refuses_all", from: "127.0.0.2"},
+		// A non-IP address skips only that peer's address, not later peers.
+		{name: "non_ip_peer_skipped_peer_accepted", peerIPs: []string{"peer.invalid", "127.0.0.2"}, from: "127.0.0.2", wantAccepted: true},
+		{name: "non_ip_peer_skipped_other_refused", peerIPs: []string{"peer.invalid", "127.0.0.2"}, from: "127.0.0.3"},
+		{name: "check_off_accepts_any", acceptAnyAddress: true, from: "127.0.0.3", wantAccepted: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			listen := tt.listen
+			if listen == "" {
+				listen = "127.0.0.1:0"
+			}
+			syncer := newP2PSyncer(ctx, "p2p", "a", listen, "", 30*time.Second, 10*time.Second)
+			syncer.acceptAnyAddress = tt.acceptAnyAddress
+			require.NoError(t, syncer.Start(ctx))
+			a := &replica{name: "a", syncer: syncer, loads: newLoads(), peers: &staticPeers{}, cancel: cancel}
+			var peers []fwkdl.PeerMetadata
+			for i, ip := range tt.peerIPs {
+				peers = append(peers, peerOf(fmt.Sprintf("peer-%d", i), net.JoinHostPort(ip, "1")))
+			}
+			// Set the peers first, so the first published set is the full one.
+			a.peers.set(peers...)
+			a.publish(t)
+			if !tt.noPeerSource {
+				syncer.SetPeerSource(a.peers)
+				if !tt.acceptAnyAddress {
+					require.Eventually(t, func() bool { return syncer.peerAddrs.Load() != nil }, eventually, tick)
+				}
+				for i := range tt.peerIPs {
+					require.Eventually(t, func() bool { return a.link(fmt.Sprintf("peer-%d", i)) != nil }, eventually, tick,
+						"every peer gets a link, whatever its address")
+				}
+			}
+			_, port, err := net.SplitHostPort(a.address())
+			require.NoError(t, err)
+
+			// Without WaitForReady a refused connection fails the stream at once.
+			streamCtx, streamCancel := context.WithTimeout(t.Context(), eventually)
+			t.Cleanup(streamCancel)
+			stream, err := dialFrom(t, tt.from, net.JoinHostPort("127.0.0.1", port)).NewStream(
+				streamCtx, &publishStream, publishMethod, grpc.WaitForReady(tt.wantAccepted),
+			)
+			if !tt.wantAccepted {
+				require.Equal(t, codes.Unavailable, status.Code(err), "a refused connection opens no stream")
+				assert.Zero(t, a.requests(testEndpointID))
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, stream.SendMsg(peerMessage(t, 9)))
+			require.Eventually(t, func() bool { return a.requests(testEndpointID) == 9 }, eventually, tick)
+		})
+	}
+}
+
+// TestRefusedPeerConnectsOnceDiscovered checks that a replica refused before
+// discovery reports it gets through on gRPC's redial once it is in the set,
+// and that new connections from it are refused again once it leaves.
+func TestRefusedPeerConnectsOnceDiscovered(t *testing.T) {
+	requireLoopbackAliases(t)
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.peers.set(peerOf("other", "127.0.0.2:1"))
+	a.publish(t)
+	require.Eventually(t, func() bool { return a.syncer.isPeerAddress(netip.MustParseAddr("127.0.0.2")) }, eventually, tick)
+
+	conn := dialFrom(t, "127.0.0.3", a.address())
+	conn.Connect()
+	require.Eventually(t, func() bool { return conn.GetState() == connectivity.TransientFailure }, eventually, tick,
+		"the first attempt is refused")
+	a.peers.set(peerOf("late", "127.0.0.3:1"))
+
+	ctx, cancel := context.WithTimeout(t.Context(), eventually)
+	defer cancel()
+	stream, err := conn.NewStream(ctx, &publishStream, publishMethod, grpc.WaitForReady(true))
+	require.NoError(t, err)
+	require.NoError(t, stream.SendMsg(peerMessage(t, 9)))
+	require.Eventually(t, func() bool { return a.requests(testEndpointID) == 9 }, eventually, tick)
+
+	a.peers.set(peerOf("other", "127.0.0.2:1"))
+	require.Eventually(t, func() bool { return !a.syncer.isPeerAddress(netip.MustParseAddr("127.0.0.3")) }, eventually, tick)
+	refusedCtx, refusedCancel := context.WithTimeout(t.Context(), eventually)
+	defer refusedCancel()
+	_, err = dialFrom(t, "127.0.0.3", a.address()).NewStream(refusedCtx, &publishStream, publishMethod)
+	require.Equal(t, codes.Unavailable, status.Code(err), "a former peer opens no new connection")
+}
+
+func TestConnectionsFromOutsideThePeerSetHoldNoSlots(t *testing.T) {
+	requireLoopbackAliases(t)
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.peers.set(peerOf("client", "127.0.0.2:1"))
+	a.publish(t)
+	require.Eventually(t, func() bool { return a.syncer.isPeerAddress(netip.MustParseAddr("127.0.0.2")) }, eventually, tick)
+	for range maxPeers {
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.3")}}
+		idle, err := d.DialContext(t.Context(), "tcp", a.address())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = idle.Close() })
+	}
+
+	// Under handshakeTimeout, so idle connections holding every slot fail it.
+	ctx, cancel := context.WithTimeout(t.Context(), eventually)
+	defer cancel()
+	stream, err := dialFrom(t, "127.0.0.2", a.address()).NewStream(ctx, &publishStream, publishMethod, grpc.WaitForReady(true))
+	require.NoError(t, err)
+	require.NoError(t, stream.SendMsg(peerMessage(t, 9)))
 	require.Eventually(t, func() bool { return a.requests(testEndpointID) == 9 }, eventually, tick)
 }
 
@@ -871,6 +1700,7 @@ func TestValuesFromReplicasBeyondMaxPeersAreDropped(t *testing.T) {
 
 func TestConnectionHoldsAtMostMaxStreams(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	allowLoopbackClient(t, a)
 	conn, err := grpc.NewClient(a.address(), grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.ForceCodec(frameCodec{})))
 	require.NoError(t, err)
@@ -889,6 +1719,7 @@ func TestConnectionHoldsAtMostMaxStreams(t *testing.T) {
 func TestOversizedMessageOrNonGRPCBytesEndOnlyTheirConnection(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	allowLoopbackClient(t, a)
 
 	// A ZMTP greeting and a frame header that claims 2^62 bytes.
 	raw, err := net.Dial("tcp", a.address())
@@ -913,6 +1744,7 @@ func TestOversizedMessageOrNonGRPCBytesEndOnlyTheirConnection(t *testing.T) {
 func TestIdleConnectionDoesNotBlockPeers(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	allowLoopbackClient(t, a)
 	idle, err := net.Dial("tcp", a.address())
 	require.NoError(t, err)
 	defer func() { _ = idle.Close() }()
@@ -944,9 +1776,13 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
 	mesh(a, b)
+	// A value delivered in each direction shows that both links are connected
+	// and served, so the baseline includes the goroutines of the link that the
+	// loop closes and reopens.
+	a.loads.set(testEndpointID, 2)
 	b.loads.set(testEndpointID, 1)
-	publishUntil(t, func() bool { return a.requests(testEndpointID) == 1 }, a, b)
-	baseline := runtime.NumGoroutine()
+	publishUntil(t, func() bool { return a.requests(testEndpointID) == 3 && b.requests(testEndpointID) == 3 }, a, b)
+	baseline, baselineTotal := goroutineStacks()
 
 	for range 20 {
 		a.peers.set()
@@ -954,8 +1790,38 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 		a.peers.set(peerOf("b", b.address()))
 		require.Eventually(t, func() bool { l := a.link("b"); return l != nil && l.downSince.Load() == 0 }, eventually, tick)
 	}
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= baseline+2 }, eventually, 10*time.Millisecond,
-		"goroutines after 20 link closes: %d, baseline %d", runtime.NumGoroutine(), baseline)
+	drained := assert.Eventually(t, func() bool {
+		_, total := goroutineStacks()
+		return total <= baselineTotal+2
+	}, eventually, 10*time.Millisecond)
+	if !drained {
+		stacks, total := goroutineStacks()
+		var added strings.Builder
+		for stack, count := range stacks {
+			if count > baseline[stack] {
+				fmt.Fprintf(&added, "%d above baseline:\n%s\n\n", count-baseline[stack], stack)
+			}
+		}
+		t.Fatalf("goroutines after 20 link closes: %d, baseline %d\n%s", total, baselineTotal, added.String())
+	}
+}
+
+// goroutineStacks returns the number of live goroutines by stack, and their
+// total.
+func goroutineStacks() (stacks map[string]int, total int) {
+	var profile bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&profile, 1)
+	_, records, _ := strings.Cut(profile.String(), "\n")
+	stacks = map[string]int{}
+	for record := range strings.SplitSeq(records, "\n\n") {
+		header, frames, _ := strings.Cut(record, "\n")
+		var count int
+		if _, err := fmt.Sscanf(header, "%d @", &count); err == nil {
+			stacks[frames] += count
+			total += count
+		}
+	}
+	return stacks, total
 }
 
 func TestDownSinceRecordedWhenStreamEnds(t *testing.T) {
@@ -982,6 +1848,118 @@ func TestDownSinceRecordedWhenStreamEnds(t *testing.T) {
 	}, eventually, tick)
 	assert.GreaterOrEqual(t, downSince, beforeDrop,
 		"downSince must be recorded when the stream ends, not when it opened")
+}
+
+func TestPeerSnapshotLifecycle(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	mesh(a, b)
+
+	var aggregateCalls atomic.Int64
+	baseSpec := b.loads.spec()
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey: baseSpec.StateKey,
+		Read:     baseSpec.Read,
+		Aggregate: func(values []any) any {
+			aggregateCalls.Add(1)
+			return baseSpec.Aggregate(values)
+		},
+	}
+
+	// Before first SetBatch, PeerSnapshot returns ok=false.
+	_, _, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.False(t, ok)
+
+	// First SetBatch establishes an empty snapshot with ok=true and version=0.
+	require.Empty(t, b.syncer.SetBatch(context.Background(), spec, []string{testEndpointID}, time.Second))
+	peer, v0, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Zero(t, v0)
+	require.Equal(t, int64(0), peer.(*attrconcurrency.InFlightLoad).Requests)
+
+	// Peer update increments version and populates the peer-only aggregate.
+	a.loads.set(testEndpointID, 5)
+	publishUntil(t, func() bool {
+		p, v, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+		return ok && v > v0 && p.(*attrconcurrency.InFlightLoad).Requests == 5
+	}, a)
+
+	peer, v1, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Greater(t, v1, v0)
+	require.Equal(t, int64(5), peer.(*attrconcurrency.InFlightLoad).Requests)
+	aggCallsAfterFirst := aggregateCalls.Load()
+
+	// Periodic unchanged resend refreshes receivedAt without re-aggregating or bumping version.
+	receivedAt := func() time.Time {
+		b.syncer.recvMu.Lock()
+		defer b.syncer.recvMu.Unlock()
+		return b.syncer.received[testStateKey][testEndpointID][a.syncer.replicaID].receivedAt
+	}
+	firstRecv := receivedAt()
+	a.syncer.sendMu.Lock()
+	a.syncer.sent[testStateKey][testEndpointID].sentAt = time.Now().Add(-a.syncer.refreshInterval)
+	a.syncer.sendMu.Unlock()
+	a.publish(t)
+	require.Eventually(t, func() bool { return receivedAt().After(firstRecv) }, eventually, tick)
+
+	peer, vAfterResend, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Equal(t, v1, vAfterResend, "unchanged resend must not bump version")
+	require.Equal(t, int64(5), peer.(*attrconcurrency.InFlightLoad).Requests)
+	require.Equal(t, aggCallsAfterFirst, aggregateCalls.Load(), "unchanged resend must not re-run Aggregate")
+
+	// Changed payload bumps version and updates aggregate.
+	a.loads.set(testEndpointID, 9)
+	a.publish(t)
+	require.Eventually(t, func() bool {
+		p, v, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+		return ok && v > v1 && p.(*attrconcurrency.InFlightLoad).Requests == 9
+	}, eventually, tick)
+	_, v2, _ := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.Greater(t, v2, v1)
+	aggCallsBeforeNoOpDelete := aggregateCalls.Load()
+
+	// A Deleted envelope from a replica with no stored value for endpointID does
+	// not re-aggregate or bump version.
+	b.syncer.apply(testStateKey, envelope{
+		Replica: "unknown-replica",
+		Pod:     "unknown",
+		Deleted: []string{testEndpointID},
+	}, time.Now())
+	peer, vAfterNoOpDelete, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Equal(t, v2, vAfterNoOpDelete, "no-op peer delete must not bump version")
+	require.Equal(t, int64(9), peer.(*attrconcurrency.InFlightLoad).Requests)
+	require.Equal(t, aggCallsBeforeNoOpDelete, aggregateCalls.Load(), "no-op peer delete must not re-run Aggregate")
+
+	// Expiry transitions to an empty snapshot with ok=true and an incremented version.
+	b.syncer.expire(time.Now().Add(b.syncer.stateTTL + time.Second))
+	peer, v3, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok, "expired peer state must keep ok=true so importers see the empty transition")
+	require.Greater(t, v3, v2)
+	require.Equal(t, int64(0), peer.(*attrconcurrency.InFlightLoad).Requests)
+
+	// Subsequent expiry with no peers keeps version unchanged.
+	b.syncer.expire(time.Now().Add(2*b.syncer.stateTTL + time.Second))
+	_, v4, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Equal(t, v3, v4)
+
+	// Delete clears both cached snapshot and received peer state, resetting ok to false.
+	a.loads.set(testEndpointID, 11)
+	a.publish(t)
+	require.Eventually(t, func() bool {
+		p, v, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+		return ok && v > v3 && p.(*attrconcurrency.InFlightLoad).Requests == 11
+	}, eventually, tick)
+
+	require.NoError(t, b.syncer.Delete(context.Background(), testStateKey, testEndpointID))
+	_, _, ok = b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.False(t, ok, "PeerSnapshot must return ok=false after Delete")
+	b.syncer.recvMu.Lock()
+	assert.Empty(t, b.syncer.received[testStateKey][testEndpointID])
+	b.syncer.recvMu.Unlock()
 }
 
 // BenchmarkSetToPeerGet measures the time from a changed value's SetBatch on

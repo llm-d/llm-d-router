@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	configapiv1alpha1 "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
@@ -44,7 +45,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/util"
 )
@@ -169,6 +170,11 @@ func InstantiateAndConfigure(
 	if err != nil {
 		return nil, fmt.Errorf("parser registry build failed: %w", err)
 	}
+	httpPaths, err := reqcommon.NewHTTPPathAllowlist(rawConfig.RequestHandler.HTTPAllowedPaths)
+	if err != nil {
+		return nil, fmt.Errorf("requestHandler.httpAllowedPaths: %w", err)
+	}
+	parserRegistry.SetHTTPPathAllowlist(httpPaths)
 	grpcMethods, err := reqcommon.NewGRPCMethodAllowlist(rawConfig.RequestHandler.GRPCAllowedMethods)
 	if err != nil {
 		return nil, fmt.Errorf("requestHandler.grpcAllowedMethods: %w", err)
@@ -388,7 +394,15 @@ func buildSchedulerConfig(
 	for _, cfgProfile := range configProfiles {
 		fwProfile := scheduling.NewSchedulerProfile().WithName(cfgProfile.Name)
 
+		// The reload path skips validateSchedulingProfiles, so duplicates are rejected here.
+		seen := sets.New[string]()
 		for _, pluginRef := range cfgProfile.Plugins {
+			if seen.Has(pluginRef.PluginRef) {
+				return nil, fmt.Errorf("schedulingProfiles[%s] lists plugin '%s' more than once",
+					cfgProfile.Name, pluginRef.PluginRef)
+			}
+			seen.Insert(pluginRef.PluginRef)
+
 			plugin := handle.Plugin(pluginRef.PluginRef)
 			if plugin == nil { // Should be caught by validation, but defensive check.
 				return nil, fmt.Errorf(
@@ -475,7 +489,7 @@ func buildDataProducerPhases(rawConfigs []configapiv1.DataProducerConfig, handle
 	return phases, nil
 }
 
-func buildParserRegistry(rawParserConfigs []configapiv1.ParserConfig, handle fwkplugin.Handle, logger logr.Logger) (*handlers.ParserRegistry, error) {
+func buildParserRegistry(rawParserConfigs []configapiv1.ParserConfig, handle fwkplugin.Handle, logger logr.Logger) (*parsing.ParserRegistry, error) {
 	if len(rawParserConfigs) == 0 {
 		return nil, errors.New("no parsers configured")
 	}
@@ -492,7 +506,7 @@ func buildParserRegistry(rawParserConfigs []configapiv1.ParserConfig, handle fwk
 		}
 		parsers = append(parsers, v)
 	}
-	return handlers.NewParserRegistry(parsers, logger), nil
+	return parsing.NewParserRegistry(parsers, logger), nil
 }
 
 func buildDataLayerConfig(rawDataConfig *configapiv1.DataLayerConfig, handle fwkplugin.Handle) (*datalayer.Config, error) {

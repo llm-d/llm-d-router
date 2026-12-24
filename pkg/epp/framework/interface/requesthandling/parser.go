@@ -97,6 +97,17 @@ type PriorityRewriter interface {
 	RewritePriority(ctx PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error)
 }
 
+// DataParallelRankRewriter is implemented by parsers of a wire format whose
+// model server reads the data-parallel rank from the request body rather than
+// from the x-data-parallel-rank header.
+type DataParallelRankRewriter interface {
+	// RewriteDataParallelRank removes any rank field and writes rank, the rank
+	// of the endpoint the scheduler picked, into the payload. Taking and
+	// returning a MarshalablePayload guarantees the result is repackageable. The
+	// returned bool reports whether the payload was changed.
+	RewriteDataParallelRank(payload fwkrequest.MarshalablePayload, rank int) (fwkrequest.MarshalablePayload, bool, error)
+}
+
 // TransferFieldsDropper is implemented by parsers of a wire format that names
 // the peer of a KV or encoder transfer in fields that are not part of a JSON
 // payload map.
@@ -157,6 +168,9 @@ type ParseResult struct {
 	// and calls ParseResponse once, at the end of the response, with an empty body.
 	// A response the EPP already streams, such as text/event-stream, is handled as a stream.
 	OpaqueResponse bool
+	// ObserveBatchPrefill consumes complete SSE lines for one request until every
+	// prompt has produced output. A nil observer provides no per-prompt signal.
+	ObserveBatchPrefill func([]byte) bool
 }
 
 type ParsedResponse struct {

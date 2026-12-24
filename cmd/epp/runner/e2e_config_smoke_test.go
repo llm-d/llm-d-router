@@ -30,6 +30,8 @@ const e2eConfigsGlob = "../../../test/e2e/testdata/configs/*.yaml"
 var e2eArtifactSmokeConfigs = []string{
 	"../../../test/e2e/artifacts/config/pd-topology-epp-config.yaml",
 	"../../../test/e2e/artifacts/config/sim-epp-gpu-config.yaml",
+	// Beta graduation config examples (test/testdata/plugins/beta_maturity.yaml).
+	"../../../test/testdata/plugins/beta/endpoint-health-filter.yaml",
 }
 
 // inlineSmokeConfigs covers startup parse and dependency validation for
@@ -140,6 +142,51 @@ schedulingProfiles:
 `,
 	},
 	{
+		// kvConfig in test/e2e/configs_test.go: KV events in pull mode, with the
+		// producer wired as the endpoint-notification-source extractor that
+		// subscribes to each endpoint's socket.
+		name: "precise_kv_events_pull_mode",
+		yaml: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: token-producer
+  parameters:
+    modelName: Qwen/Qwen2.5-1.5B-Instruct
+    vllm:
+      url: http://localhost:9999
+- type: endpoint-notification-source
+- type: precise-prefix-cache-producer
+  parameters:
+    tokenProcessorConfig:
+      blockSizeTokens: 16
+      hashSeed: "42"
+    kvEventsConfig:
+      podDiscoveryConfig:
+        socketPort: 5557
+    indexerConfig:
+      kvBlockIndexConfig:
+        enableMetrics: false
+- type: prefix-cache-scorer
+  parameters:
+    prefixMatchInfoProducerName: precise-prefix-cache-producer
+- type: decode-filter
+- type: max-score-picker
+- type: disagg-profile-handler
+dataLayer:
+  sources:
+  - pluginRef: endpoint-notification-source
+    extractors:
+    - pluginRef: precise-prefix-cache-producer
+schedulingProfiles:
+- name: decode
+  plugins:
+  - pluginRef: decode-filter
+  - pluginRef: max-score-picker
+  - pluginRef: prefix-cache-scorer
+    weight: 10
+`,
+	},
+	{
 		name: "endpoint_attribute_builtin_metrics",
 		yaml: `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
@@ -147,7 +194,7 @@ plugins:
 - type: endpoint-attribute-filter
   name: running-requests-filter
   parameters:
-    attribute: RunningRequestsSize
+    attributeKey: RunningRequestsSize
     onMissing: Pass
     algorithm:
       type: threshold

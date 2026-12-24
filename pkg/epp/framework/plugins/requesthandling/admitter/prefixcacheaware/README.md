@@ -8,7 +8,7 @@ Stability: Alpha.
 
 Let `S` be the pool saturation reported by the referenced saturation detector, `T` the shed threshold and `H` the minimum hit ratio.
 
-Requests with priority `>= 0` are admitted. Only priority `< 0` can be shed, the same split `probabilistic-admitter` and `latency-slo-admitter` use.
+A request is sheddable when its priority is below `sheddablePriorityBelow`; the others are admitted. At the default of `0` only priority `< 0` can be shed, the same split `probabilistic-admitter` and `latency-slo-admitter` use.
 
 - `S < T`: every sheddable request is admitted.
 - `S >= T`: a sheddable request is admitted when some endpoint has a prefix cache hit ratio `>= H` for it, when the prefix attribute is present and the prompt is shorter than one KV block (`TotalBlocks == 0`), or when it adds fewer than `minUncachedTokens` uncached tokens on some endpoint (`minUncachedTokens` off at `0`). Otherwise the request is denied. A missing prefix attribute counts as cold. These checks use the pods the referenced detector's `Filter` keeps. `S` is still the full post-screener pool. When that `Filter` drops every pod and returns the original list (its fail-open), every pod counts, because the scheduler will consider them again. A detector that does not implement `Filter` contributes every post-screener pod. A profile filter that is not this detector still runs later and is not part of this decision.
@@ -35,6 +35,7 @@ Below `T` the admitter changes nothing.
 | `shedThreshold` | required | `T`, in `(0, 1]`. |
 | `minHitRatio` | required | `H`, in `[0, 1]`. An explicit `0` admits every request that has a prefix attribute. |
 | `minUncachedTokens` | `0` | Cost floor: a request that adds fewer uncached tokens than this on its cheapest endpoint is never shed, because its prefill is too small to matter for the TTFT or ITL of other requests. A fraction of the model server's prefill chunk (for example a quarter of `max_num_batched_tokens`) is a reasonable value. `0` disables. When set, `UncachedRequestTokens` becomes a required attribute; an endpoint without it is ignored, and a request with the count unknown on every endpoint is not exempted. A value larger than any prompt (for example `1000000000`) exempts everything and so acts as a kill switch without removing the plugin. |
+| `sheddablePriorityBelow` | `0` | A request with priority below this value is sheddable; priority at or above it is always admitted. Raise it to apply the shed rule to a pool whose traffic all runs at priority `>= 0`, for example `1` for a pool of default-priority requests. |
 | `shedStatusCode` | `429` | `429` or `503`. |
 | `prefixMatchInfoProducerName` | approx producer | Producer of `PrefixCacheMatchInfo`. |
 | `inFlightLoadProducerName` | in-flight load producer | Producer of `UncachedRequestTokens` when `minUncachedTokens` is set. The admitter also declares every key the referenced detector consumes, including `InFlightLoad` and `DeferredQueueSize`, under the producer name that detector uses. A `max-saturation-detector` contributes its children's keys. |
@@ -79,8 +80,8 @@ Admitters are not listed in a scheduling profile; declaring the plugin is enough
 
 | Metric | Labels | Description |
 | --- | --- | --- |
-| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | `plugin_name`, `outcome` | One per sheddable `Admit` call. Outcomes: `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `shed_cold`, `admitted_small_request`, `not_applicable`. Priority `>= 0` and a nil request return before a decision is recorded. `not_applicable` is an empty candidate list. |
-| `llm_d_epp_prefix_cache_aware_admitter_saturation` | `plugin_name` | `S` read on the last `Admit` call that had at least one endpoint, including priority `>= 0`. A nil request and an empty candidate list leave it unchanged. |
+| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | `plugin_name`, `outcome` | One per sheddable `Admit` call. Outcomes: `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `shed_cold`, `admitted_small_request`, `not_applicable`. A request that is not sheddable and a nil request return before a decision is recorded. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_saturation` | `plugin_name` | `S` read on the last `Admit` call that had at least one endpoint, including requests that are not sheddable. A nil request and an empty candidate list leave it unchanged. |
 
 ## Relation to `failOpen: false` and to flow control
 
@@ -92,6 +93,6 @@ Flow control releases a priority band only while `S` is below that band's ceilin
 
 - With more than one EPP replica, each replica sees only the in-flight load it dispatched. Share the detector limits across replicas as you do for flow control.
 - A prefix shared by every request, such as a common system prompt, counts toward the hit ratio on every endpoint. A 500-token system prompt in a 700-token first-turn request is a 71 % hit and is admitted at `H = 0.6`. That request is cheap (200 uncached tokens), so admitting it costs little; a first-turn request with substantial new content behind the same prompt (500 shared of 1800) is 28 % and is still shed. Where request slots are the binding limit and the flood consists of short first-turn requests behind a shared prompt, the plugin sheds little. Set `H` above the shared-prefix fraction in that case (for example `0.9` with the prompt above), and a hot turn with a long new message (3K cached, 1K new = 75 %) is shed too. A non-zero `minUncachedTokens` exempts those short requests; when slots are the limit, that exemption keeps the flood.
-- With `utilization-detector`, `T` is relative to that detector's own thresholds, and the same detector sets flow control's limit and the routing filter, so tune them together. At its defaults (waiting queue 5, KV 0.8) and an empty queue, `T = 0.85` starts shedding around 68% average KV use (`0.85 * 0.8`).
+- With `utilization-detector`, `T` is relative to that detector's own thresholds, and the same detector sets flow control's limit and the routing filter, so tune them together. At its defaults (waiting queue 5, KV 1.0) and an empty queue, `T = 0.85` starts shedding around 85% average KV use (`0.85 * 1.0`).
 - `utilization-detector` defaults `stalenessPolicy` to `saturated`. A metrics outage scores those endpoints as fully saturated, so this admitter sheds every cold sheddable request. `stalenessPolicy: ignore` leaves stale endpoints out of the average.
 - When this admitter and flow control share a `concurrency-detector`, flow control reserves the request at dispatch and holds that reservation until after scheduling. `Admit` therefore reads an `S` that includes the request itself, about `+1/(pods × maxConcurrency)` (3 pods at `maxConcurrency` 4 is about `+0.083`, so 0.80 reads as 0.88). `utilization-detector` does not track reservations.

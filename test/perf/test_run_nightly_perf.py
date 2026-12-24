@@ -11,6 +11,7 @@ from unittest import mock
 import yaml
 
 import run_nightly_perf as perf
+import trend
 
 
 LEGACY_HEADER = (
@@ -586,6 +587,92 @@ class TargetTests(OfflineTestCase):
         self.assertEqual(args.perf_job, str(repo / "test/perf/config/shared_prefix_job1.yaml"))
         self.assertEqual((args.sim_replicas, args.epp_replicas, args.router_machine_family), (10, 1, "e2"))
         self.assertEqual(args.epp_log_verbosity, perf.EPP_LOG_VERBOSITY)
+
+    def test_parity_target_differs_from_the_nightly_target_only_in_the_scorers(self):
+        repo = Path(perf.__file__).resolve().parents[2]
+        targets = repo / "test/perf/config/targets"
+        baseline = perf.load_target(str(targets / "optimized-baseline-job1.yaml"))
+        parity = perf.load_target(str(targets / "endpoint-attribute-parity-job1.yaml"))
+        self.assertEqual(parity["setup"].pop("router_config"), "test/perf/config/router-configs/endpoint-attribute-parity.yaml")
+        baseline["setup"].pop("router_config")
+        self.assertEqual(parity, baseline)
+
+        configs = repo / "test/perf/config/router-configs"
+        baseline = yaml.safe_load((configs / "optimized-baseline.yaml").read_text())
+        parity = yaml.safe_load((configs / "endpoint-attribute-parity.yaml").read_text())
+        baseline_plugins = yaml.safe_load(baseline["router"]["epp"].pop("pluginsCustomConfig").popitem()[1])
+        parity_plugins = yaml.safe_load(parity["router"]["epp"].pop("pluginsCustomConfig").popitem()[1])
+        baseline["router"]["epp"].pop("pluginsConfigFile")
+        parity["router"]["epp"].pop("pluginsConfigFile")
+        self.assertEqual(parity, baseline)
+
+        swapped = {"queue-scorer": "ea-queue-scorer", "kv-cache-utilization-scorer": "ea-kv-cache-scorer"}
+        self.assertEqual(
+            [p for p in parity_plugins["plugins"] if p.get("name") not in swapped.values()],
+            [p for p in baseline_plugins["plugins"] if p["type"] not in swapped],
+        )
+        for profile in baseline_plugins["schedulingProfiles"]:
+            for ref in profile["plugins"]:
+                ref["pluginRef"] = swapped.get(ref["pluginRef"], ref["pluginRef"])
+        self.assertEqual(parity_plugins["schedulingProfiles"], baseline_plugins["schedulingProfiles"])
+
+    def test_optimized_baseline_guide_multiturn_target_and_configs(self):
+        repo = Path(perf.__file__).resolve().parents[2]
+        target_path = repo / "test/perf/config/targets/optimized-baseline-guide-multiturn.yaml"
+        args = argparse.Namespace()
+        perf.apply_target(args, str(target_path), str(repo))
+        self.assertEqual(args.test_name, "optimized-baseline-guide-multiturn")
+        for key in perf.TARGET_FILE_KEYS:
+            self.assertTrue(Path(getattr(args, key)).is_file(), msg=f"missing {key}: {getattr(args, key)}")
+        self.assertEqual(
+            (args.sim_replicas, args.epp_replicas, args.epp_cpu, args.epp_memory, args.router_machine_family, args.epp_log_verbosity),
+            (10, 1, "2", "4Gi", "e2", perf.EPP_LOG_VERBOSITY),
+        )
+        self.assertEqual(trend.load_trend_config(str(target_path)).target_id, "optimized-baseline-guide-multiturn")
+
+        router_cfg = yaml.safe_load(Path(args.router_config).read_text())
+        epp = router_cfg["router"]["epp"]
+        self.assertEqual(epp["flags"]["tracing"], "false")
+        plugins_doc = yaml.safe_load(epp["pluginsCustomConfig"][epp["pluginsConfigFile"]])
+        self.assertEqual(plugins_doc["apiVersion"], "llm-d.ai/v1")
+        self.assertEqual(plugins_doc["kind"], "EndpointPickerConfig")
+        self.assertEqual(
+            [plugin["type"] for plugin in plugins_doc["plugins"]],
+            [
+                "approx-prefix-cache-producer",
+                "inflight-load-producer",
+                "prefix-cache-affinity-filter",
+                "token-load-scorer",
+            ],
+        )
+        for plugin in plugins_doc["plugins"]:
+            self.assertNotIn("parameters", plugin)
+        self.assertEqual(
+            plugins_doc["schedulingProfiles"],
+            [
+                {
+                    "name": "default",
+                    "plugins": [
+                        {"pluginRef": "prefix-cache-affinity-filter"},
+                        {"pluginRef": "token-load-scorer"},
+                    ],
+                }
+            ],
+        )
+
+        job_doc = yaml.safe_load(Path(args.perf_job).read_text())
+        self.assertEqual(job_doc["job"]["image"]["repository"], "quay.io/inference-perf/inference-perf")
+        self.assertEqual(job_doc["job"]["image"]["tag"], "29ec1d4")
+        cfg = job_doc["config"]
+        self.assertEqual(cfg["api"]["type"], "completion")
+        self.assertIs(cfg["api"]["streaming"], True)
+        self.assertIs(cfg["server"]["ignore_eos"], True)
+        self.assertEqual(cfg["data"]["type"], "shared_prefix")
+        shared_prefix = cfg["data"]["shared_prefix"]
+        self.assertIs(shared_prefix["enable_multi_turn_chat"], True)
+        self.assertEqual(shared_prefix["num_groups"] % cfg["load"]["num_workers"], 0)
+        self.assertIs(cfg["report"]["request_lifecycle"]["per_request"], True)
+        self.assertEqual(cfg["storage"]["local_storage"]["path"], "./reports")
 
     def test_target_setup_is_repository_relative(self):
         target = self.target_for(self.repo_with_target())

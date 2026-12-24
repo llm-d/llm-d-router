@@ -19,7 +19,11 @@ package kvevents //nolint:testpackage // tests use the unexported eventDedupFilt
 import (
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 func testScope(pod, tier string, group, dpRank int) blockScope {
@@ -229,6 +233,49 @@ func TestEventDedupFilter_ReleasedScopesAreDropped(t *testing.T) {
 
 	f.filterRemove(cpu, []uint64{1}, false)
 	assert.Empty(t, f.refs, "pod with no references left must be dropped")
+}
+
+// TestIndexConsumer_DedupFilterEntriesGauge drives two index consumers, as two
+// precise-prefix-cache-producer instances would, through duplicate stores,
+// suppressed and forwarded removes and resets. The gauge must follow the
+// counts both filters hold.
+func TestIndexConsumer_DedupFilterEntriesGauge(t *testing.T) {
+	_, indexA, tokenProcessor := newTestPool(t, 16)
+	_, indexB, _ := newTestPool(t, 16)
+	consumerA := NewIndexConsumer(indexA, tokenProcessor)
+	consumerB := NewIndexConsumer(indexB, tokenProcessor)
+	podA := EventSource{Endpoint: "pod-a", ModelName: "model"}
+	podB := EventSource{Endpoint: "pod-b", ModelName: "model"}
+	tokens := makeTokens(64)
+	storeA := &BlockStoredEvent{BlockHashes: []uint64{1, 2, 3, 4}, Tokens: tokens, BlockSize: 16}
+	storeB := &BlockStoredEvent{BlockHashes: []uint64{1, 2, 3}, Tokens: tokens[:48], BlockSize: 16}
+	removeA := &BlockRemovedEvent{BlockHashes: []uint64{1, 2}}
+
+	steps := []struct {
+		name     string
+		consumer *Pool
+		source   EventSource
+		event    GenericEvent // nil resets the source
+		want     float64
+	}{
+		{"store_on_a", consumerA, podA, storeA, 4},
+		{"duplicate_store_on_a", consumerA, podA, storeA, 4},
+		{"suppressed_remove_on_a", consumerA, podA, removeA, 4},
+		{"forwarded_remove_on_a", consumerA, podA, removeA, 2},
+		{"store_on_b", consumerB, podB, storeB, 5},
+		{"reset_a", consumerA, podA, nil, 3},
+		{"reset_b", consumerB, podB, nil, 0},
+	}
+	base := testutil.ToFloat64(metrics.DedupFilterEntries)
+	for _, step := range steps {
+		if step.event == nil {
+			require.NoError(t, step.consumer.Reset(t.Context(), step.source), step.name)
+		} else {
+			require.NoError(t, step.consumer.ProcessEvents(t.Context(), step.source,
+				EventBatch{Events: []GenericEvent{step.event}}), step.name)
+		}
+		assert.InDelta(t, step.want, testutil.ToFloat64(metrics.DedupFilterEntries)-base, 1e-9, step.name)
+	}
 }
 
 // TestEventDedupFilter_NilSafe verifies the nil-receiver guards so a Pool

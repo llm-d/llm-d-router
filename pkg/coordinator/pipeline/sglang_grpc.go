@@ -22,9 +22,8 @@ import (
 	"time"
 )
 
-// SGLangPrefillStream coordinates a concurrent SGLang gRPC prefill stream with
-// the decode step. PrefillStep creates it once response headers arrive; a
-// background reader records cached_tokens and any stream or trailer failure.
+// SGLangPrefillStream coordinates a concurrent SGLang prefill stream with
+// the decode step. The background reader records failures and any gRPC token counts.
 type SGLangPrefillStream struct {
 	cancel     context.CancelFunc
 	stopAfter  func() bool

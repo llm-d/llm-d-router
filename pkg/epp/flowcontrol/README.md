@@ -61,7 +61,11 @@ Tuning knobs, all under the `flowControl:` config section:
 
 * Per-band `maxRequests` / `maxBytes` — the shedding knobs. Lower them to reject excess load at the
   queue boundary instead of buffering it (for example, to approximate the legacy immediate-shed
-  behavior for sheddable traffic).
+  behavior for sheddable traffic). An unset `maxRequests` (per band, or `flowControl.maxRequests`
+  globally) follows the pool's live intake request capacity reported by the saturation detector.
+  The processor samples capacity at startup and on each dispatch tick (1ms with queued work,
+  100ms when idle). Without a reported capacity the static defaults apply (5000 per band, unlimited global).
+  An explicitly configured value is authoritative.
 * Per-band `maxRequestsPerFlow` / `maxBytesPerFlow` bound each flow's queued requests and bytes.
   Each limit is disabled when omitted or zero. Both limits must permit admission, including at the
   exact boundary; aggregate band and global limits still apply. Dispatch and cleanup release queue
@@ -85,7 +89,9 @@ Tuning knobs, all under the `flowControl:` config section:
   `EvictedNoEndpoints` and returns 503 rather than 429. Which budget applies is
   re-evaluated while a request is queued, so a pool that scales up moves its queued requests onto
   `defaultRequestTTL`. A long budget only helps if the caller waits, so pair it with a gateway request
-  timeout at least as long.
+  timeout at least as long. In a pool split by role, a stage listed in the `requiredStages` parameter
+  of [`max-saturation-detector`](../framework/plugins/flowcontrol/saturationdetector/composite/README.md)
+  that has no endpoints is handled as a pool with no endpoints.
 * The priority-holdback usage-limit policy — a gating knob, not a shedding one. It lowers the
   admission ceiling for low-priority traffic as utilization rises, so that traffic waits in queue
   rather than being rejected; it sheds only by way of the two limits above. Configure it via
@@ -104,6 +110,37 @@ flowControl:
     maxBytesPerFlow: "1Mi"
 ```
 
+### Burst drain
+
+Without burst drain, the processor dispatches at most one queued request per arrival and per 1ms
+dispatch tick, which caps backlog draining at about 1,000 requests per second per replica. Burst
+drain runs whenever the saturation detector qualifies. Each tick then runs dispatch steps until one
+of these holds:
+
+* 8 steps have run.
+* The steps have run for 0.5ms. The step that crosses the budget completes, so every burst runs at
+  least one step.
+* A step dispatches nothing because the pool is saturated or the queues are empty.
+* A new request is waiting on the enqueue channel, so it is ranked before the next dispatch.
+
+Each step is a full dispatch cycle: it re-reads saturation and re-selects the band, so priority
+order and usage limits apply to every request in the burst.
+
+Bursting takes effect only when the saturation detector's dispatch reservations bound every signal
+its saturation reports, so each step sees the previous step's reservation:
+
+* `concurrency-detector` in `requests` mode qualifies. `tokens` mode does not count reservations,
+  and `hybrid` mode reports token and per-endpoint ratios that reservations do not change.
+* `max-saturation-detector` qualifies when every child qualifies. A composite that mixes a
+  qualifying child with `utilization-detector` or a non-qualifying `concurrency-detector` keeps one
+  dispatch per tick.
+* Any other detector keeps one dispatch per tick.
+
+Reservations are pool-wide, so bursting does not change pool-level accounting. Per-endpoint load
+is published by the in-flight load producer's `PreRequest`, after the request is scheduled, so
+requests dispatched in the same tick are scheduled against the same per-endpoint counts. The 8-step
+cap bounds how many requests can be scheduled against one set of counts.
+
 ### Multiple active replicas
 
 Each active EPP replica runs its own flow controller. Queues, fairness accounting, and the queue
@@ -113,8 +150,8 @@ queue up to N times each limit.
 A replica dispatches queued requests while pool saturation, as reported by the saturation detector,
 is below the band's usage limit. `utilization-detector` reads model-server metrics, which count
 requests from every replica but lag by the scrape interval. Its
-[scrape-lag compensation](../framework/plugins/flowcontrol/saturationdetector/utilization/README.md)
-counts other replicas' requests only through a synced in-flight load producer.
+[scrape-lag compensation and projected KV cache growth](../framework/plugins/flowcontrol/saturationdetector/utilization/README.md)
+count other replicas' requests only through a synced in-flight load producer.
 `concurrency-detector` reads the in-flight load tracked by the producer named in its
 `inFlightLoadProducerName`:
 
@@ -126,7 +163,9 @@ counts other replicas' requests only through a synced in-flight load producer.
   producer, the load adds the other replicas' published values to this replica's live count. The
   other replicas' values lag by up to about two publication cycles (`syncInterval`). Requests that
   reach several replicas within that lag can be dispatched against the same free capacity, and a
-  burst that reaches every replica at once can be dispatched up to N times the pool capacity. The
+  burst that reaches every replica at once can be dispatched up to N times the pool capacity.
+  With [burst drain](#burst-drain) enabled, replicas that drain their backlogs within the same lag
+  can overshoot the same way. The
   [Redis syncer](../framework/plugins/datalayer/cross_plugin/redis/README.md) describes which peer
   values count while Redis is unreachable and when a stopped replica drops out.
 
@@ -173,6 +212,13 @@ Fixed shares have these costs:
   positive integer, so the remainder of a limit that the replica count does not divide goes unused,
   and a limit lower than the replica count cannot be enforced.
 
+`dynamicBudget: true` on `concurrency-detector` computes the request share at runtime from the live
+replica count that the cross-replica syncer reports, and compares it against each replica's own
+in-flight requests, so it needs neither a second producer nor a configuration change when the
+replica count changes. Token capacity is not divided. A replica that is draining on SIGTERM is
+excluded from the live count while its in-flight load still reaches peers. See
+[Dynamic budget](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md#dynamic-budget).
+
 #### Publishing priority band demand
 
 `flowControl.crossReplica` publishes each replica's queued requests and bytes per priority band to
@@ -216,8 +262,13 @@ the bare `<name>` (see [the metrics](../../../docs/metrics.md)). A multi-cluster
 replica and still sees the queues of all of them. When `Get` fails, the gauges keep their
 last values.
 
-The published values do not change dispatch: queues, capacity limits, and fairness stay per replica
-as described above. Publish outcomes and staleness are reported under the state key by the
+Two plugins read the published peer band demand to coordinate dispatch across replicas:
+[`peer-demand-holdback-policy`](../framework/plugins/flowcontrol/usagelimits/peerdemand/README.md)
+gates lower priority bands while any peer replica has higher-priority demand queued or recently
+dispatched, and [`concurrency-detector`](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md)
+counts peer dispatching requests as reservations against pool concurrency capacity. Queues,
+per-replica queue capacity limits, and intra-band fairness accounting remain per replica as
+described above. Publish outcomes and staleness are reported under the state key by the
 [cross-replica sync metrics](../../../docs/metrics.md#cross-replica-state-sync).
 
 ### Per-team QoS classes

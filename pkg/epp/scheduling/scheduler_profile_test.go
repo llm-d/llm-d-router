@@ -20,6 +20,7 @@ package scheduling
 import (
 	"bytes"
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -37,11 +38,13 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 )
 
 func TestSchedulePlugins(t *testing.T) {
@@ -518,6 +521,65 @@ func TestRunWithOutOfRangeScores(t *testing.T) {
 	}
 }
 
+// TestRunWithNonFiniteScores verifies that Run maps NaN and negative
+// infinity to zero and positive infinity to one before weighting.
+func TestRunWithNonFiniteScores(t *testing.T) {
+	tests := []struct {
+		name      string
+		endpoints []string
+		scores    map[string]float64
+		wantPick  string
+		wantScore float64
+	}{
+		{name: "nan_scored_endpoint_loses_to_scored_endpoint", endpoints: []string{"pod-a", "pod-b"},
+			scores: map[string]float64{"pod-a": math.NaN(), "pod-b": 0.9}, wantPick: "pod-b", wantScore: 0.9},
+		{name: "nan_score_clamped_to_zero", endpoints: []string{"pod-a"},
+			scores: map[string]float64{"pod-a": math.NaN()}, wantPick: "pod-a", wantScore: 0},
+		{name: "positive_infinity_clamped_to_one", endpoints: []string{"pod-a", "pod-b"},
+			scores: map[string]float64{"pod-a": math.Inf(1), "pod-b": 0.9}, wantPick: "pod-a", wantScore: 1},
+		{name: "negative_infinity_clamped_to_zero", endpoints: []string{"pod-a"},
+			scores: map[string]float64{"pod-a": math.Inf(-1)}, wantPick: "pod-a", wantScore: 0},
+		{name: "in_range_scores_unchanged", endpoints: []string{"pod-a", "pod-b"},
+			scores: map[string]float64{"pod-a": 0.3, "pod-b": 0.7}, wantPick: "pod-b", wantScore: 0.7},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			profile := NewSchedulerProfile().
+				WithScorers(NewWeightedScorer(&fixedScoresScorer{typedName: fwkplugin.TypedName{Type: "fixed", Name: "fixed"}, scores: test.scores}, 1)).
+				WithPicker(maxscore.NewMaxScorePicker(1))
+			input := make([]fwksched.Endpoint, 0, len(test.endpoints))
+			for _, name := range test.endpoints {
+				input = append(input, fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}}, nil, nil))
+			}
+			request := &fwksched.InferenceRequest{TargetModel: "test-model", RequestID: uuid.NewString()}
+
+			result, err := profile.Run(t.Context(), request, input)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(result.TargetEndpoints) != 1 {
+				t.Fatalf("got %d target endpoints, want 1", len(result.TargetEndpoints))
+			}
+			if got := result.TargetEndpoints[0].GetMetadata().ID.Name; got != test.wantPick {
+				t.Errorf("picked %q, want %q (scores %v)", got, test.wantPick, test.scores)
+			}
+			found := false
+			for _, c := range result.ScoredCandidates {
+				if c.GetMetadata().ID.Name != test.wantPick {
+					continue
+				}
+				found = true
+				if c.Score != test.wantScore {
+					t.Errorf("picked endpoint score = %v, want %v", c.Score, test.wantScore)
+				}
+			}
+			if !found {
+				t.Errorf("no scored candidate for %q", test.wantPick)
+			}
+		})
+	}
+}
+
 // TestFilterExecutionOrder verifies that filters execute in the order they are
 // registered in the scheduling profile. See also TestFilterExecutionOrderFromYAML
 // in pkg/epp/config/loader which verifies that YAML declaration order is preserved
@@ -980,7 +1042,8 @@ func TestRunScorer_ScopesTheWrappedPluginDeclarations(t *testing.T) {
 
 	scorer := &declaringScorer{key: key, reads: map[string]bool{}}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer})
-	scores := runScorer(context.Background(), nil, false,
+	ctx := context.Background()
+	scores := runScorer(ctx, log.FromContext(ctx), nil, false, &datalayer.ScopeBuffer{},
 		NewWeightedScorer(scorer, 1), &fwksched.InferenceRequest{}, []fwksched.Endpoint{endpoint})
 
 	assert.True(t, scorer.reads["ep-1"], "a weighted scorer must still reach the key it declares")
@@ -1032,19 +1095,27 @@ func TestRunPickerPlugin_ScopesThePickerDeclarations(t *testing.T) {
 	declared := fwkplugin.NewDataKey("declared", "some-producer")
 	undeclared := fwkplugin.NewDataKey("undeclared", "other-producer")
 
-	scores := map[fwksched.Endpoint]float64{}
-	for i, name := range []string{"ep-1", "ep-2", "ep-3"} {
+	names := []string{"ep-1", "ep-2", "ep-3"}
+	endpoints := make([]fwksched.Endpoint, len(names))
+	storage := make([]fwksched.ScoredEndpoint, len(names))
+	scores := make(map[fwksched.Endpoint]float64, len(names))
+	for i, name := range names {
 		attrs := fwkdl.NewAttributes()
 		attrs.Put(declared, testScoreAttr("declared"))
 		attrs.Put(undeclared, testScoreAttr("secret"))
 		endpoint := fwksched.NewEndpoint(
 			&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}}, &fwkdl.Metrics{}, attrs)
+		endpoints[i] = endpoint
+		storage[i].Score = float64(i)
 		scores[endpoint] = float64(i)
 	}
 
 	picker := &declaringPicker{declared: declared, undeclared: undeclared}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{picker})
-	result := NewSchedulerProfile().WithPicker(picker).runPickerPlugin(context.Background(), &fwksched.InferenceRequest{}, scores)
+	ctx := context.Background()
+	result := NewSchedulerProfile().WithPicker(picker).runPickerPlugin(
+		ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+		&fwksched.InferenceRequest{}, endpoints, storage)
 
 	assert.Equal(t, []bool{true, true, true}, picker.declaredReads, "a picker must reach the key it declares")
 	assert.Equal(t, []bool{false, false, false}, picker.undeclaredReads, "an undeclared key must read as absent")
@@ -1075,9 +1146,215 @@ func TestRunPickerPluginLogsCandidateNames(t *testing.T) {
 	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "fake-picker", Name: "log-candidates"}, selected: 1}
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{picker})
 
-	NewSchedulerProfile().WithPicker(picker).runPickerPlugin(ctx, &fwksched.InferenceRequest{}, newWeightedScores("pod1", "pod2"))
+	endpoints, storage := newWeightedScores("pod1", "pod2")
+	NewSchedulerProfile().WithPicker(picker).runPickerPlugin(
+		ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+		&fwksched.InferenceRequest{}, endpoints, storage)
 
 	// Map keys are rendered sorted, so the whole map is deterministic.
 	assert.Contains(t, buf.String(), `{"/pod1":0,"/pod2":1}`,
 		"candidate log must name each endpoint with its weighted score")
+}
+
+func TestRunPickerPlugin_MismatchedLengthsDoesNotPanic(t *testing.T) {
+	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "fake-picker", Name: "mismatch"}, selected: 1}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{picker})
+	profile := NewSchedulerProfile().WithPicker(picker)
+
+	t.Run("storage_longer_than_endpoints", func(t *testing.T) {
+		endpoints, storage := newWeightedScores("pod1", "pod2")
+		ctx := t.Context()
+		result := profile.runPickerPlugin(
+			ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+			&fwksched.InferenceRequest{}, endpoints[:1], storage)
+		if !assert.NotNil(t, result) {
+			return
+		}
+		assert.Len(t, result.ScoredCandidates, 1)
+		assert.Same(t, endpoints[0], result.ScoredCandidates[0].Endpoint)
+	})
+
+	t.Run("endpoints_longer_than_storage", func(t *testing.T) {
+		endpoints, storage := newWeightedScores("pod1", "pod2")
+		ctx := t.Context()
+		result := profile.runPickerPlugin(
+			ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), &datalayer.ScopeBuffer{},
+			&fwksched.InferenceRequest{}, endpoints, storage[:1])
+		if !assert.NotNil(t, result) {
+			return
+		}
+		assert.Len(t, result.ScoredCandidates, 1)
+		assert.Same(t, endpoints[0], result.ScoredCandidates[0].Endpoint)
+	})
+}
+
+type unscopingScorer struct {
+	name  string
+	extra fwksched.Endpoint
+}
+
+func (s *unscopingScorer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "unscoping-scorer", Name: s.name}
+}
+
+func (s *unscopingScorer) Category() fwksched.ScorerCategory { return fwksched.Distribution }
+
+func (s *unscopingScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	out := make(map[fwksched.Endpoint]float64, len(endpoints)+1)
+	for i, ep := range endpoints {
+		// Return unwrapped endpoints to exercise the non-indexed fallback path.
+		out[datalayer.UnscopeEndpoint(ep)] = float64(i+1) / float64(len(endpoints)+1)
+	}
+	if s.extra != nil {
+		out[s.extra] = 1.0
+	}
+	return out
+}
+
+type recordingScorer struct {
+	name string
+	seen []fwksched.Endpoint
+}
+
+func (s *recordingScorer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "recording-scorer", Name: s.name}
+}
+
+func (s *recordingScorer) Category() fwksched.ScorerCategory { return fwksched.Distribution }
+
+func (s *recordingScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	s.seen = datalayer.Unscope(endpoints)
+	out := make(map[fwksched.Endpoint]float64, len(endpoints))
+	for _, ep := range endpoints {
+		out[ep] = 0.5
+	}
+	return out
+}
+
+func TestSchedulerProfileRun_ScorerFallbackForUnscopedAndExtraEndpoints(t *testing.T) {
+	ep1 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}}, &fwkdl.Metrics{}, nil)
+	ep2 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}}, &fwkdl.Metrics{}, nil)
+	extra := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-extra"}}, &fwkdl.Metrics{}, nil)
+
+	scorer1 := &unscopingScorer{name: "fallback-test", extra: extra}
+	scorer2 := &recordingScorer{name: "second-scorer"}
+	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "fake-picker", Name: "fallback-picker"}, selected: 1}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer1, scorer2, picker})
+
+	candidates := make([]fwksched.Endpoint, 2, 4)
+	candidates[0], candidates[1] = ep1, ep2
+
+	profile := NewSchedulerProfile().
+		WithScorers(
+			NewWeightedScorer(scorer1, 2),
+			NewWeightedScorer(scorer2, 1),
+		).
+		WithPicker(picker)
+
+	result, err := profile.Run(t.Context(), &fwksched.InferenceRequest{}, candidates)
+	assert.NoError(t, err)
+	if !assert.NotNil(t, result) {
+		return
+	}
+	assert.Equal(t, []fwksched.Endpoint{ep1, ep2}, scorer2.seen,
+		"an extra endpoint returned by scorer 1 must not leak into scorer 2's input")
+	assert.Len(t, result.ScoredCandidates, 3)
+	gotScores := map[fwksched.Endpoint]float64{}
+	for _, c := range result.ScoredCandidates {
+		gotScores[c.Endpoint] = c.Score
+	}
+	assert.InDelta(t, 2.0/3.0+0.5, gotScores[ep1], 1e-9)
+	assert.InDelta(t, 4.0/3.0+0.5, gotScores[ep2], 1e-9)
+	assert.InDelta(t, 2.0, gotScores[extra], 1e-9)
+	// Appending extra inside the fallback must not mutate the caller's spare capacity.
+	assert.Nil(t, candidates[:3][2])
+}
+
+type foreignScopedScorer struct {
+	name   string
+	scores map[fwksched.Endpoint]float64
+}
+
+func (s *foreignScopedScorer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "foreign-scoped-scorer", Name: s.name}
+}
+
+func (s *foreignScopedScorer) Category() fwksched.ScorerCategory { return fwksched.Distribution }
+
+func (s *foreignScopedScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, _ []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	return s.scores
+}
+
+func TestSchedulerProfileRun_ScorerForeignScopedEndpointWithCollidingIndex(t *testing.T) {
+	ep1 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}}, &fwkdl.Metrics{}, nil)
+	ep2 := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}}, &fwkdl.Metrics{}, nil)
+	extra := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-extra"}}, &fwkdl.Metrics{}, nil)
+
+	scorer1 := &foreignScopedScorer{name: "foreign-scoped"}
+	scorer2 := &recordingScorer{name: "second-scorer-foreign"}
+	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "fake-picker", Name: "foreign-picker"}, selected: 1}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer1, scorer2, picker})
+
+	// Scope [ep2, ep1] and [extra] independently so their ScopedEndpoint.Index()
+	// values collide with the profile's [ep1, ep2] slots: ep2 gets index 0 (ep1's
+	// slot), ep1 gets index 1 (ep2's slot), and extra gets index 0.
+	logger := log.FromContext(t.Context())
+	swappedForeign, _ := datalayer.Scope(logger, scorerExtensionPoint, scorer1, []fwksched.Endpoint{ep2, ep1})
+	extraForeign, _ := datalayer.Scope(logger, scorerExtensionPoint, scorer1, []fwksched.Endpoint{extra})
+	scorer1.scores = map[fwksched.Endpoint]float64{
+		swappedForeign[0]: 0.9, // ep2 at foreign index 0
+		swappedForeign[1]: 0.2, // ep1 at foreign index 1
+		extraForeign[0]:   0.7, // extra at foreign index 0
+	}
+
+	profile := NewSchedulerProfile().
+		WithScorers(
+			NewWeightedScorer(scorer1, 2),
+			NewWeightedScorer(scorer2, 1),
+		).
+		WithPicker(picker)
+
+	result, err := profile.Run(t.Context(), &fwksched.InferenceRequest{}, []fwksched.Endpoint{ep1, ep2})
+	assert.NoError(t, err)
+	if !assert.NotNil(t, result) {
+		return
+	}
+	assert.Equal(t, []fwksched.Endpoint{ep1, ep2}, scorer2.seen,
+		"foreign extra endpoint must not leak into subsequent scorers")
+	assert.Len(t, result.ScoredCandidates, 3)
+
+	gotScores := map[fwksched.Endpoint]float64{}
+	for _, c := range result.ScoredCandidates {
+		gotScores[c.Endpoint] = c.Score
+	}
+	// If ScopeBuffer.Owns failed to reject foreign wrappers, ep1 would receive
+	// ep2's and extra's scores via index 0 and ep2 would receive ep1's via index 1.
+	assert.InDelta(t, 0.2*2+0.5, gotScores[ep1], 1e-9)
+	assert.InDelta(t, 0.9*2+0.5, gotScores[ep2], 1e-9)
+	assert.InDelta(t, 0.7*2, gotScores[extra], 1e-9)
+}
+
+func TestProfileFilterResults(t *testing.T) {
+	a, b, c := fwkdl.ID{Name: "a"}, fwkdl.ID{Name: "b"}, fwkdl.ID{Name: "c"}
+	candidates := make([]fwksched.Endpoint, 0, 3)
+	for _, id := range []fwkdl.ID{a, b, c} {
+		candidates = append(candidates, fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: id}, nil, nil))
+	}
+	profile := NewSchedulerProfile().WithFilters(
+		&testPlugin{typedName: fwkplugin.TypedName{Name: "role"}, FilterRes: []fwkdl.ID{b, c}},
+		&testPlugin{typedName: fwkplugin.TypedName{Name: "keep"}, FilterRes: []fwkdl.ID{b, c}},
+		&testPlugin{typedName: fwkplugin.TypedName{Name: "guard"}, FilterRes: []fwkdl.ID{c}},
+	).WithPicker(&testPlugin{PickRes: c})
+	request := &fwksched.InferenceRequest{}
+	_, err := profile.WithName("prefill").Run(t.Context(), request, candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, ok := fwksched.ReadRequestAttribute[[]fwksched.FilterResult](request, fwksched.FilterResultsKey("prefill"))
+	assert.True(t, ok)
+	assert.Equal(t, []fwksched.FilterResult{
+		{Name: "role", Removed: []fwkdl.ID{a}},
+		{Name: "keep"},
+		{Name: "guard", Removed: []fwkdl.ID{b}},
+	}, results)
 }

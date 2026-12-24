@@ -21,11 +21,16 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -56,6 +61,7 @@ import (
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/asyncbroker"
@@ -88,21 +94,67 @@ func startCoordinatorH2C(t *testing.T, cfg config.ServerConfig, p *pipeline.Pipe
 	return ln.Addr().String()
 }
 
+// sglangBootstrapPort is set in pipeline.kv_connector_params and must reach the
+// prefill request.
+const sglangBootstrapPort = 9177
+
+// newSGLangPDPipeline builds a kv-sglang prefill/decode pipeline from a
+// coordinator.yaml through the shipped config loader and builder.
 func newSGLangPDPipeline(t *testing.T, gw *gateway.Client) *pipeline.Pipeline {
 	t.Helper()
-	prefill, err := steps.NewPrefillStep(gw, map[string]any{"kv_connector": kv.SGLang})
-	if err != nil {
-		t.Fatalf("NewPrefillStep: %v", err)
+	path := filepath.Join(t.TempDir(), "coordinator.yaml")
+	yaml := "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params: {bootstrap_port: 9177}\n  steps:\n    - type: prefill\n    - type: decode\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	decode, err := steps.NewDecodeStep(gw, map[string]any{"kv_connector": kv.SGLang})
+	cfg, err := config.Load(path)
 	if err != nil {
-		t.Fatalf("NewDecodeStep: %v", err)
+		t.Fatalf("config.Load: %v", err)
 	}
-	p, err := pipeline.NewWithForwardResponseHeaders([]pipeline.Step{prefill, decode}, []string{reqcommon.DisaggregatedRevisionHeaderKey})
+	p, err := builder.Build(cfg, gw)
 	if err != nil {
-		t.Fatalf("NewWithForwardResponseHeaders: %v", err)
+		t.Fatalf("builder.Build: %v", err)
 	}
 	return p
+}
+
+// TestSGLangHTTP_ConfiguredBootstrapPortReachesPrefill sends one completions
+// request through the real server and checks prefill gets the configured
+// bootstrap_port and decode the same room.
+func TestSGLangHTTP_ConfiguredBootstrapPortReachesPrefill(t *testing.T) {
+	var mu sync.Mutex
+	kvByPhase := map[string]map[string]any{}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		kvParams, _ := body[reqcommon.FieldKVTransferParams].(map[string]any)
+		mu.Lock()
+		kvByPhase[r.Header.Get(reqcommon.EPPProfileHeaderKey)] = kvParams
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{reqcommon.FieldKVTransferParams: kvParams, "choices": []any{}})
+	}))
+	t.Cleanup(gw.Close)
+	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, newSGLangPDPipeline(t, gwClient), gwClient)
+
+	resp, err := http.Post("http://"+addr+reqcommon.PathCompletions, "application/json", strings.NewReader(`{"model":"m","prompt":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	prefill, decode := kvByPhase[gateway.PhasePrefill], kvByPhase[gateway.PhaseDecode]
+	if got := prefill[reqcommon.FieldBootstrapPort]; got != float64(sglangBootstrapPort) {
+		t.Errorf("prefill bootstrap_port = %v, want %d", got, sglangBootstrapPort)
+	}
+	if room := prefill[reqcommon.FieldBootstrapRoom]; room == nil || decode[reqcommon.FieldBootstrapRoom] != room {
+		t.Errorf("decode bootstrap_room = %v, want prefill room %v", decode[reqcommon.FieldBootstrapRoom], room)
+	}
 }
 
 func TestSGLangGRPC_ConcurrentPrefillDecodeStreamsAndRewritesCachedTokens(t *testing.T) {
@@ -305,8 +357,8 @@ func TestSGLangGRPC_ConcurrentPrefillDecodeStreamsAndRewritesCachedTokens(t *tes
 	}
 	room := prefillGenReq.GetBootstrapRoom().GetOne().GetValue()
 	port := prefillGenReq.GetBootstrapPort().GetOne().GetValue()
-	if room <= 0 || port <= 0 {
-		t.Fatalf("expected positive bootstrap room (%d) and port (%d)", room, port)
+	if room <= 0 || port != sglangBootstrapPort {
+		t.Fatalf("bootstrap room = %d, port = %d; want a positive room and port %d", room, port, sglangBootstrapPort)
 	}
 	if got := decodeGenReq.GetBootstrapHost().GetOne().GetValue(); got != "10.2.3.4" {
 		t.Fatalf("decode bootstrap_host = %q, want 10.2.3.4", got)

@@ -9,6 +9,7 @@ Plugins for disaggregated inference scheduling: a profile handler that selects t
 - [Decider Plugins](#decider-plugins)
   - [PrefixBasedPDDecider](#prefixbasedpddecider)
   - [AlwaysDisaggPDDecider](#alwaysdisaggpddecider)
+  - [NixlHealthPDDecider](#nixlhealthpddecider)
   - [AlwaysDisaggMultimodalDecider](#alwaysdisaggmultimodaldecider)
   - [KVCompatPDDecider](#kvcompatpddecider)
 - [Filter Plugins](#filter-plugins)
@@ -103,16 +104,24 @@ Decides per-request whether P/D disaggregation should run, based on prompt lengt
 
 Compares the uncached portion of the request prompt against a configurable threshold, triggering P/D disaggregation only when the uncached suffix is long enough to justify the overhead. A separate minimum prompt-length gate can skip short prompts before the prefix cache is even consulted.
 
-1. If `nonCachedTokens` is `0`, return false (the decider is disabled).
-2. Read the prompt token count as `request.Body.TokenizedPrompt.TokenCount()`.
-3. If `promptTokens` is set and the prompt is shorter than it, return false.
-4. Read `PrefixCacheMatchInfo` from the decode endpoint attributes.
-5. Compute uncached suffix length.
-6. Return true (disaggregate) if uncached tokens ≥ `nonCachedTokens`.
+1. If vLLM would compute the whole prompt on the decode endpoint (see below), return false.
+2. If `nonCachedTokens` is `0`, return false (the decider is disabled).
+3. Read the prompt token count as `request.Body.TokenizedPrompt.TokenCount()`.
+4. If `promptTokens` is set and the prompt is shorter than it, return false.
+5. Read `PrefixCacheMatchInfo` from the decode endpoint attributes.
+6. Compute uncached suffix length.
+7. Return true (disaggregate) if uncached tokens ≥ `nonCachedTokens`.
 
 #### How It Works
 
 The prompt token count is `request.Body.TokenizedPrompt.TokenCount()`, populated by a `token-producer` — auto-created with the tokenizer-free `estimate` backend when none is configured. `promptTokens` gates on this count directly: prompts shorter than it never disaggregate, regardless of cache state. Prefix cache state is read from the `PrefixCacheMatchInfo` attribute on the decode endpoint, from the prefix producer selected by `prefixMatchInfoProducerName` (the approximate-prefix producer by default). If the attribute is absent or malformed, disaggregation is skipped. Setting `nonCachedTokens: 0` disables the decider entirely (always returns false).
+
+vLLM does not load KV through its KV connector for a request that asks for prompt logprobs. It computes the whole prompt on the decode endpoint, so a prefill leg would be wasted. The decider returns false for these requests:
+
+- Completions or Chat Completions with `prompt_logprobs` set
+- Completions with `echo: true` and `logprobs` set
+- non-streaming Chat Completions with `echo: true` (vLLM derives `prompt_logprobs` from `top_logprobs`, which defaults to 0). vLLM's Python frontend derives it for a streaming request too. Its Rust frontend (`VLLM_USE_RUST_FRONTEND`) does not and loads the transferred KV, so a streaming `echo` request keeps P/D.
+- `/inference/v1/generate` whose `sampling_params` sets `prompt_logprobs`, `prompt_logprob_token_ids`, or `skip_reading_prefix_cache: true`
 
 #### Inputs consumed
 
@@ -174,6 +183,81 @@ None — ignores request content and endpoint state.
 ##### Parameters
 
 None.
+
+---
+
+### NixlHealthPDDecider
+
+**Type:** `nixl-health-pd-decider`
+
+Declines P/D disaggregation for a period for a decode endpoint whose engine reports failed NIXL KV cache transfers at or above a threshold within a window. For every other decode endpoint it returns the decision of the PD decider it wraps.
+
+#### What it does
+
+1. Read the `NixlFailedTransfers` attribute from the decode endpoint. If the endpoint does not report it, return the wrapped decider's decision.
+2. If the endpoint is in a decline period, return false. The decode endpoint serves the request without remote prefill.
+3. Record the increase of the counter since the previous evaluation of the endpoint.
+4. If the increases recorded within `window` add up to `failedTransfersThreshold` or more, start a decline period and return false.
+5. Otherwise return the wrapped decider's decision.
+
+#### How It Works
+
+vLLM increments `vllm:nixl_num_failed_transfers_total` on the engine that pulls the KV cache, which in P/D is the decode engine. The built-in `vllm` engine config of the `core-metrics-extractor` stores the counter as the `NixlFailedTransfers` endpoint attribute when the engine runs with the NixlConnector.
+
+The counter is cumulative. The decider records increases at the times it evaluates the endpoint, so failures counted before its first evaluation of an endpoint do not count toward the threshold.
+
+A decline takes the same path as a wrapped decider returning false, so the request completes on the decode endpoint instead of failing the way a required prefill stage with no endpoint does. The first decline lasts `declineDuration`. A decline that starts within `window` after the previous one ended lasts one `declineDuration` longer than it, up to `maxDeclineDuration`, so a link that stays broken is probed less often. A decline that starts later lasts `declineDuration` again.
+
+While declining, the decode endpoint makes no NIXL transfers for requests this decider routes, so an increase of the counter seen during a decline, or at the evaluation that ends it, comes from transfers that started before it and is not recorded. A decrease of the counter means the engine restarted: it ends the decline and clears the recorded failures and the decline length. The history of an endpoint that is not evaluated for one `window`, and whose last decline ended more than one `window` ago, is dropped.
+
+The plugin logs at the default level when a decline starts and when remote prefill resumes, and counts declined requests in `llm_d_epp_nixl_health_prefill_declined_total`. An evaluation that finds the counter unchanged takes a read lock and does not allocate.
+
+#### Inputs consumed
+
+- `NixlFailedTransfers`: optional endpoint attribute from the `core-metrics-extractor`, read from the decode endpoint.
+- Whatever the wrapped decider consumes.
+
+#### Configuration
+
+##### Parameters
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `decider` | `string` | Yes | | Name of the PD decider whose decision applies to decode endpoints that are not declining. It must be declared in the same configuration. |
+| `failedTransfersThreshold` | `int` | No | `5` | Failed NIXL transfers within `window` that start a decline. Must be positive. |
+| `window` | `duration` | No | `1m` | Period over which failed transfers are counted, and within which a decline that follows the previous one lasts longer. Must be positive. |
+| `declineDuration` | `duration` | No | `30s` | Length of the first decline, and the step by which consecutive declines grow. Must be positive. |
+| `maxDeclineDuration` | `duration` | No | `5m` | Upper bound on the length of a decline. Must be at least `declineDuration`. |
+
+##### Example
+```yaml
+plugins:
+  - type: prefix-based-pd-decider
+    parameters:
+      nonCachedTokens: 512
+  - type: nixl-health-pd-decider
+    parameters:
+      decider: prefix-based-pd-decider
+      failedTransfersThreshold: 5
+      window: 1m
+      declineDuration: 30s
+      maxDeclineDuration: 5m
+  - type: disagg-profile-handler
+    parameters:
+      deciders:
+        prefill: nixl-health-pd-decider
+```
+
+#### Limitations
+
+- The plugin is Alpha, so the EPP must run with `--allow-experimental-plugins`.
+- The disagg profile handler accepts a prefill decider only in the `decode-first` stage order.
+- The counter does not identify the prefill endpoint of a failed transfer. With several prefill endpoints, failures with one of them decline P/D for the decode endpoint with all of them.
+- The decider runs after the decode endpoint is picked, so a declined request is served decode-only on that endpoint and is not moved to another decode endpoint.
+- vLLM counts failed transfers, and one request can count more than one.
+- A transfer that hangs, for example on a network path that drops packets, does not increase the counter, so the decider does not decline P/D for it.
+- Increases are recorded when the decider evaluates the endpoint, so an endpoint that receives fewer requests within `window` than `failedTransfersThreshold` cannot reach the threshold.
+- The attribute holds the counter as of the last metrics scrape of the endpoint.
+- Each EPP replica keeps its own history and decline periods.
 
 ---
 

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -566,6 +567,157 @@ def run_benchmark(ns, job_values_path, chart_path, release_name, service_name=No
     print(f"Found benchmark job pod: {job_pod_name}. Waiting for completion...")
     run_cmd(f"kubectl wait --for=condition=complete job/inference-perf-job -n {ns} --timeout=60m")
     print("Benchmark job completed.")
+    res = run_cmd(
+        f"kubectl get pods -n {ns} -l app=inference-perf --field-selector=status.phase=Succeeded -o jsonpath='{{.items[0].metadata.name}}'",
+        check=False,
+    )
+    if res.returncode == 0 and (res.stdout or "").strip():
+        job_pod_name = res.stdout.strip()
+    return job_pod_name
+
+
+def collect_inference_perf_logs(ns, job_pod_name):
+    if not job_pod_name:
+        return None
+    res = run_cmd(f"kubectl logs -n {ns} {job_pod_name}", check=False)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        print(f"Warning: failed to collect inference-perf logs from pod {job_pod_name}: {detail}", file=sys.stderr)
+        return None
+    return res.stdout
+
+
+def _finite_float(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def _extract_latency_ms(latency_dict, key):
+    block = latency_dict.get(key)
+    if not isinstance(block, dict):
+        return None
+    extracted = {}
+    # inference-perf v0.6.0 emits "median" for p50, plus p90/p95/p99/mean, in seconds.
+    field_map = (
+        ("p50", ("median", "p50")),
+        ("p90", ("p90",)),
+        ("p95", ("p95",)),
+        ("p99", ("p99",)),
+        ("mean", ("mean",)),
+    )
+    for out_key, candidates in field_map:
+        for src_key in candidates:
+            if src_key in block:
+                val = _finite_float(block[src_key])
+                if val is not None:
+                    extracted[out_key] = val * 1000.0
+                    break
+    return extracted or None
+
+
+def parse_inference_perf_summary(log_text):
+    if not log_text:
+        print("Warning: inference-perf pod logs are empty; client metrics will be omitted.", file=sys.stderr)
+        return None
+    matches = re.findall(
+        r"=== START_SUMMARY ===\s*(.*?)\s*=== END_SUMMARY ===",
+        log_text,
+        flags=re.DOTALL,
+    )
+    if not matches:
+        print(
+            "Warning: inference-perf log output is missing '=== START_SUMMARY ===' report block; client metrics will be omitted.",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        summary = json.loads(matches[-1])
+    except json.JSONDecodeError as e:
+        print(f"Warning: failed to parse inference-perf summary JSON: {e}", file=sys.stderr)
+        return None
+    if not isinstance(summary, dict):
+        print(
+            f"Warning: expected dict for inference-perf summary JSON, got {type(summary).__name__}",
+            file=sys.stderr,
+        )
+        return None
+    return summary
+
+
+def extract_client_metrics(summary):
+    if not isinstance(summary, dict):
+        return None
+    successes = summary.get("successes")
+    if not isinstance(successes, dict):
+        print(
+            "Warning: inference-perf summary is missing 'successes' section; client metrics will be omitted.",
+            file=sys.stderr,
+        )
+        return None
+
+    client = {}
+    missing = []
+
+    latency = successes.get("latency") if isinstance(successes.get("latency"), dict) else {}
+    for out_name, src_name, required in (
+        ("ttft_ms", "time_to_first_token", True),
+        ("tpot_ms", "time_per_output_token", True),
+        ("itl_ms", "inter_token_latency", False),
+        ("request_latency_ms", "request_latency", False),
+    ):
+        extracted = _extract_latency_ms(latency, src_name)
+        if extracted is not None:
+            client[out_name] = extracted
+        elif required:
+            missing.append(f"successes.latency.{src_name}")
+
+    throughput_raw = successes.get("throughput") if isinstance(successes.get("throughput"), dict) else {}
+    throughput = {}
+    for key in ("requests_per_sec", "output_tokens_per_sec", "input_tokens_per_sec", "total_tokens_per_sec"):
+        val = _finite_float(throughput_raw.get(key))
+        if val is not None:
+            throughput[key] = val
+    if throughput:
+        client["throughput"] = throughput
+    for key in ("requests_per_sec", "output_tokens_per_sec"):
+        if key not in throughput:
+            missing.append(f"successes.throughput.{key}")
+
+    failures = summary.get("failures") if isinstance(summary.get("failures"), dict) else {}
+    success_count = successes.get("count")
+    failure_count = failures.get("count")
+    if isinstance(success_count, int) and not isinstance(success_count, bool) and success_count >= 0:
+        req_info = {"success_count": success_count}
+        if isinstance(failure_count, int) and not isinstance(failure_count, bool) and failure_count >= 0:
+            req_info["failure_count"] = failure_count
+            total_count = success_count + failure_count
+            if total_count > 0:
+                req_info["success_rate_pct"] = (success_count / total_count) * 100.0
+        client["requests"] = req_info
+
+    goodput_raw = successes.get("goodput_metrics")
+    if isinstance(goodput_raw, dict):
+        goodput = {}
+        for key in ("goodput_percentage", "request_goodput", "token_goodput"):
+            val = _finite_float(goodput_raw.get(key))
+            if val is not None:
+                goodput[key] = val
+        if goodput:
+            client["goodput"] = goodput
+
+    benchmark_time = _finite_float(summary.get("benchmark_time_seconds"))
+    if benchmark_time is not None:
+        client["benchmark_time_seconds"] = benchmark_time
+
+    if missing:
+        print(
+            f"Warning: inference-perf summary is missing expected client metric fields: {', '.join(missing)}",
+            file=sys.stderr,
+        )
+
+    return client or None
 
 def cleanup_namespace(ns):
     print(f"Cleaning up namespace: {ns}")
@@ -705,7 +857,7 @@ def build_target(args, repo_root):
         'setup': setup,
     }
 
-def build_run_record(test_name, started_at, ns, status, target, epp_commit, images, image_ids, idle_metrics, peak_metrics, latency):
+def build_run_record(test_name, started_at, ns, status, target, epp_commit, images, image_ids, idle_metrics, peak_metrics, latency, client_metrics=None):
     containers = {}
     for container in sorted(set(idle_metrics) | set(peak_metrics)):
         containers[container] = {
@@ -714,7 +866,7 @@ def build_run_record(test_name, started_at, ns, status, target, epp_commit, imag
             'peak_cpu_m': peak_metrics.get(container, {}).get('cpu'),
             'peak_mem_mib': peak_metrics.get(container, {}).get('mem'),
         }
-    return {
+    record = {
         'schema_version': RUN_RECORD_SCHEMA_VERSION,
         'test_name': test_name,
         'started_at': started_at,
@@ -729,6 +881,9 @@ def build_run_record(test_name, started_at, ns, status, target, epp_commit, imag
         'containers': containers,
         'scheduler_latency_ms': latency,
     }
+    if client_metrics is not None:
+        record['client_metrics'] = client_metrics
+    return record
 
 def run_record_path(results_dir, test_name, started_at):
     stamp = started_at.replace(":", "").replace("-", "")
@@ -928,6 +1083,7 @@ def main():
     peak_metrics = {}
     p50, p95, p99 = 0.0, 0.0, 0.0
     mean_latency = 0.0
+    client_metrics = None
     images = []
     image_ids = {}
     epp_commit = None
@@ -1030,13 +1186,21 @@ def main():
             profile_thread = Thread(target=collect_profiles, args=(ns, pod_name, args.results_dir, args.test_name, run_time_clean, profile_results))
             profile_thread.start()
 
+        job_pod_name = None
         try:
-            run_benchmark(ns, args.perf_job, args.perf_chart, release_name)
+            job_pod_name = run_benchmark(ns, args.perf_job, args.perf_chart, release_name)
         finally:
             stop_monitoring = True
             monitoring_thread.join()
             if profile_thread:
                 profile_thread.join()
+
+        if isinstance(job_pod_name, str) and job_pod_name:
+            perf_logs = collect_inference_perf_logs(ns, job_pod_name)
+            if perf_logs is not None:
+                client_metrics = extract_client_metrics(parse_inference_perf_summary(perf_logs))
+                if client_metrics:
+                    print(f"Client metrics captured: {client_metrics}")
 
         # Step 8: Scrape Post-Benchmark Metrics & Compute Latency
         metrics_after = scrape_scheduler_metrics(ns, pod_name)
@@ -1089,7 +1253,7 @@ def main():
             print(f"Performance results successfully written to {args.results_dir}/{args.test_name}.md")
 
             latency = {'p50': p50, 'p95': p95, 'p99': p99, 'mean': mean_latency}
-            record = build_run_record(args.test_name, started_at, ns, status, target, epp_commit, images, image_ids, idle_metrics, peak_metrics, latency)
+            record = build_run_record(args.test_name, started_at, ns, status, target, epp_commit, images, image_ids, idle_metrics, peak_metrics, latency, client_metrics=client_metrics)
             record_path = write_run_record(args.results_dir, record)
             print(f"Run record written to {record_path}")
 

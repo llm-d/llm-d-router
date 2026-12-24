@@ -35,11 +35,13 @@ import (
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/edf"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/softreflectiveceiling"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -191,8 +193,8 @@ func TestBuildRegistryConfig(t *testing.T) {
 					"Default priority band template should be initialized automatically")
 				assert.Equal(t, uint64(1_000_000_000) /* registry default: 1 GB */, cfg.DefaultPriorityBand.MaxBytes,
 					"Default template should use system default capacity")
-				assert.Equal(t, uint64(5000) /* registry default */, cfg.DefaultPriorityBand.MaxRequests,
-					"Default template should use the system default request-count capacity")
+				assert.Zero(t, cfg.DefaultPriorityBand.MaxRequests,
+					"An unset request-count capacity stays zero: it resolves from the live intake capacity at read time, falling back to 5000")
 			},
 		},
 
@@ -262,11 +264,11 @@ func TestBuildRegistryConfig(t *testing.T) {
 			},
 			assertion: func(t *testing.T, cfg *registry.Config) {
 				require.Contains(t, cfg.PriorityBands, 1)
-				assert.Equal(t, uint64(5000) /* registry default */, cfg.PriorityBands[1].MaxRequests,
-					"Omitted MaxRequests (nil) should result in the system default (5000)")
+				assert.Zero(t, cfg.PriorityBands[1].MaxRequests,
+					"Omitted MaxRequests (nil) stays zero: it resolves from the live intake capacity, falling back to 5000")
 				require.Contains(t, cfg.PriorityBands, 2)
-				assert.Equal(t, uint64(5000) /* registry default */, cfg.PriorityBands[2].MaxRequests,
-					"Explicit MaxRequests (0) should be treated as 'Use Default' (5000)")
+				assert.Zero(t, cfg.PriorityBands[2].MaxRequests,
+					"Explicit MaxRequests (0) is treated as unset: it resolves from the live intake capacity, falling back to 5000")
 				require.Contains(t, cfg.PriorityBands, 3)
 				assert.Equal(t, uint64(250), cfg.PriorityBands[3].MaxRequests,
 					"Explicit MaxRequests should be preserved")
@@ -281,8 +283,8 @@ func TestBuildRegistryConfig(t *testing.T) {
 			},
 			assertion: func(t *testing.T, cfg *registry.Config) {
 				require.NotNil(t, cfg.DefaultNegativePriorityBand)
-				assert.Equal(t, uint64(5000) /* registry default */, cfg.DefaultNegativePriorityBand.MaxRequests,
-					"Explicit 0 in the negative band template should be treated as 'Use Default', not zero capacity")
+				assert.Zero(t, cfg.DefaultNegativePriorityBand.MaxRequests,
+					"Explicit 0 in the negative band template is treated as unset: it resolves from the live intake capacity, falling back to 5000")
 			},
 		},
 
@@ -616,6 +618,45 @@ func TestBuildFlowControlConfig_Errors(t *testing.T) {
 		}, handle)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "non-existent-policy")
+	})
+}
+
+// Both policies spread dispatch opportunities over time, so pairing them is rejected at load rather
+// than silently delivering neither configured share.
+func TestBuildFlowControlConfig_IncompatiblePolicyPair(t *testing.T) {
+	t.Parallel()
+
+	softCeiling, err := softreflectiveceiling.Factory("soft-ceiling", nil, nil)
+	require.NoError(t, err)
+	crossBand, err := crossbandfairness.PolicyFactory("cross-band",
+		fwkplugin.StrictDecoder([]byte(`{"activationThreshold": 0.8}`)), nil)
+	require.NoError(t, err)
+
+	handle := newFlowControlTestHandle(t)
+	handle.AddPlugin("soft-ceiling", softCeiling)
+	handle.AddPlugin("cross-band", crossBand)
+
+	t.Run("rejected together", func(t *testing.T) {
+		t.Parallel()
+		_, err := buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			UsageLimitPolicyPluginRef:    "soft-ceiling",
+			BandSelectionPolicyPluginRef: "cross-band",
+		}, handle)
+		require.ErrorContains(t, err, softreflectiveceiling.PolicyType)
+		assert.ErrorContains(t, err, crossbandfairness.PolicyType)
+	})
+
+	t.Run("each is accepted on its own", func(t *testing.T) {
+		t.Parallel()
+		_, err := buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			UsageLimitPolicyPluginRef: "soft-ceiling",
+		}, handle)
+		require.NoError(t, err)
+
+		_, err = buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			BandSelectionPolicyPluginRef: "cross-band",
+		}, handle)
+		require.NoError(t, err)
 	})
 }
 

@@ -136,12 +136,9 @@ new weighted choice. It keeps only endpoints with that revision. The header
 revision is not checked against this EPP's own distribution: in P/D the prefill
 EPP that chose it already checked its coverage, and the decode EPP's Pod watch
 can lag behind, for example while the revision's first prefill Pod turns Ready.
-The revision header is router-internal: only an EPP should set it, and it must
-not be accepted from clients. Nothing on the EPP request path strips a
-client-supplied header today, so drop `x-llm-d-disagg-revision` at the gateway in
-front of the first-stage EPP. A client-supplied value still only narrows the
-candidates to that revision's endpoints, so such a request fails closed or runs
-on that revision alone.
+The Director removes the configured revision header unless the Coordinator
+authenticates the forwarded value or the EPP uses `trustCaller` on an isolated
+ingress. Passthrough requests marked as unsanitized still lose the header.
 
 Coordination is enabled by default and does not add a syncer round trip during
 normal operation. The plugin calls `GetOrSet` only while it observes Pods from
@@ -171,6 +168,28 @@ decode request  -> strict revision B -> no GetOrSet
 A decode request without the forwarded `x-llm-d-disagg-revision` does not implement
 the supported P/D protocol. Do not rely on `GetOrSet` to coordinate separate
 prefill and decode EPPs.
+
+On shared ingress, configure Coordinator signing and EPP
+`requestHandler.trustedCallerAuth` with the same secret. Without an EPP
+verifier, the Director drops the configured revision header under `strip` and
+`reject`, even if the Coordinator signed it. Use
+`requestHandler.bodyFieldsSanitizationPolicy: trustCaller` only on isolated
+ingress that external clients cannot reach. Unsanitized passthrough requests
+still lose the revision header.
+
+- **Coordinator first.** Revision pinning continues during the upgrade. An
+  older EPP can forward the new routing proof header to a worker when the
+  downstream path leaves that header intact.
+- **EPP first.** An upgraded EPP on shared ingress drops the revision pin from
+  an older Coordinator until that Coordinator starts sending valid proofs.
+  Prefill and decode can then select different revisions during the upgrade.
+- **Rollback.** Roll back the EPPs that receive Coordinator phase requests
+  before rolling back the Coordinator. This keeps an upgraded EPP from
+  receiving phase requests from a Coordinator that sends no proof. The same
+  worker-header exposure applies while an older EPP receives proofs.
+
+An unsigned gRPC phase still hashes the wire body when attaching a routing
+proof. See [Rollout revision proofs](../../../../../../../docs/coordinator_architecture.md#rollout-revision-proofs).
 
 For this sequential P/D protocol, coordination can be disabled. Each
 logical request makes one unpinned revision choice in prefill, and the forwarded
@@ -209,9 +228,9 @@ revision for those requests and needs an active mode with the same
 `requiredRoles` as prefill. Its `scope` must then match the Pods of every
 required role, not only the decode pool.
 
-With revision gating active and `disableCoordination` unset, EPP fails at
-startup when the configured `CrossReplicaSyncer` does not support `GetOrSet`,
-such as `p2p-syncer`.
+With revision gating active and neither `disableCoordination` nor
+`localCoordination` set, EPP fails at startup when the configured
+`CrossReplicaSyncer` does not support `GetOrSet`, such as `p2p-syncer`.
 
 ### Parallel Encode Requests (E/P/D)
 
@@ -225,6 +244,21 @@ different rollout revisions. E/P/D configurations must keep
 replicas. A single EPP process can use the local fallback. As soon as a phase
 response supplies `x-llm-d-disagg-revision`, the coordinator forwards that
 header to later requests, which use strict filtering instead of `GetOrSet`.
+
+When every request of a logical request reaches one EPP process, such as when
+EPP runs in the same process as the Coordinator, set `localCoordination` to keep
+revision decisions in that process while a `CrossReplicaSyncer` such as
+`p2p-syncer` shares other state across replicas:
+
+```yaml
+revisionGating:
+  localCoordination: true
+```
+
+`localCoordination` is not correct for EPP behind Envoy or another gateway with
+several EPP replicas. Parallel encode requests of one logical request can reach
+different replicas there, and each replica then makes its own decision, so
+those requests can select different rollout revisions.
 
 ### One EPP
 
@@ -265,6 +299,29 @@ for the deployment's traffic-limiting capacity. It is less reliable when the
 deployment changes between prefill-heavy and decode-heavy shapes or when the
 role ratios differ substantially between revisions.
 
+Set `revisionGating.shareRole` to name the weighting role instead of taking
+the largest one. Coverage still requires a Ready Pod in every role of
+`requiredRoles`:
+
+```yaml
+revisionGating:
+  mode: max-role
+  requiredRoles: [prefill, decode]
+  shareRole: prefill
+```
+
+```text
+A: 5 prefill, 7 decode
+B: 1 prefill, 2 decode
+without shareRole: decode is dominant, traffic: A 77.8%, B 22.2%
+shareRole prefill: traffic: A 83.3%, B 16.7%
+```
+
+With `shareRole: prefill`, B's share is its fraction of Ready prefill Pods.
+It does not change when a revision adds or removes decode Pods, as long as
+each revision keeps at least one Ready decode Pod. A revision with none has
+share 0.
+
 ### `sum`
 
 The weight of a revision is the total number of Ready Pods across the required
@@ -274,7 +331,7 @@ roles:
 weight(revision) = sum(Ready Pods for every required role)
 ```
 
-For the same example:
+For the 2P:10D example:
 
 ```text
 A: 2 + 9 = 11
@@ -360,10 +417,12 @@ request. Do not add it to a scheduling profile.
 | `revisionGating` | object | Yes | | Revision screening configuration. |
 | `revisionGating.mode` | string | Yes | | `sum`, `max-role`, or `disabled`. |
 | `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |
+| `revisionGating.shareRole` | string | No | | With `max-role`, the role in `requiredRoles` whose Ready Pod counts weight every revision. Omit to weight by the role with the most Ready Pods across covered revisions. |
 | `revisionGating.revisionHeaderName` | string | No | `x-llm-d-disagg-revision` | Request and response header carrying the rollout revision. A supplied value is a strict constraint. |
 | `revisionGating.revisionLabelKey` | string | No | `disaggregatedset.x-k8s.io/revision` | Label identifying a rollout revision. |
 | `revisionGating.roleLabelKey` | string | No | `disaggregatedset.x-k8s.io/role` | Label identifying a Pod role. |
 | `revisionGating.disableCoordination` | boolean | No | `false` | Disables coordination of rollout revisions across parallel requests. Set only for known sequential P/D deployments; E/P/D requires coordination. |
+| `revisionGating.localCoordination` | boolean | No | `false` | Stores revision decisions in the local process instead of the `CrossReplicaSyncer`, so a syncer without `GetOrSet` passes startup. Set only when every request of a logical request reaches one process; see [Parallel Encode Requests (E/P/D)](#parallel-encode-requests-epd). Cannot be combined with `disableCoordination`. |
 | `revisionGating.overflow.guardPluginName` | string | No | | Enables overflow: when this filter admits no endpoint of `overflow.role` in the drawn revision, the request goes to a revision where it admits one; see [Revision Overflow](#revision-overflow). A fail-closed scheduling filter. |
 | `revisionGating.overflow.role` | string | No | `prefill` | The role whose endpoints must have room; one of `requiredRoles`. |
 | `revisionGating.affinity.mode` | string | No | `none` | `none` draws each request's revision at random. `prefix` keys weighted rendezvous selection on a session identifier from `affinity.sources` or the text conversation prefix; see [Revision Affinity](#revision-affinity). |
@@ -372,6 +431,13 @@ request. Do not add it to a scheduling profile.
 | `revisionGating.affinity.prefixCache.producerName` | string | No | | Name of the `PrefixCacheMatchInfo` producer, as in `prefix-cache-scorer`. Empty selects the default producer. |
 | `revisionGating.affinity.prefixCache.minLeadBlocks` | integer | No | `2` | Matched blocks the best revision must hold beyond every other covered revision. |
 | `revisionGating.affinity.prefixCache.shareSlack` | number | No | `0.1` | How far, from `0` to `1`, a revision's recent fraction of selections may run above its share before the cache step stops choosing it. |
+| `revisionGating.trafficSplit.labelKey` | string | No | `disaggregatedset.x-k8s.io/name` | Pod label whose value names a revision's class; by default each DisaggregatedSet is a class. |
+| `revisionGating.trafficSplit.percent` | map | No | | Percent of traffic per class, each within [0, 100], sum at most 100; see [Canary Testing](#canary-testing-traffic-split). |
+| `revisionGating.trafficSplit.takeOver` | boolean | No | `false` | When no unlisted revision is covered and the listed percents sum below 100, let the listed classes serve all traffic. Off: such requests get `503`. |
+| `revisionGating.trafficSplit.routes` | array | No | | Requests to send to a class; see [Canary Testing](#canary-testing-traffic-split). |
+| `revisionGating.trafficSplit.routes[].to` | string | With the default `labelKey` | | Class to route to, such as a DisaggregatedSet name. |
+| `revisionGating.trafficSplit.routes[].header` | string | No | `x-llm-d-inference-fairness-id` | Request header to match. |
+| `revisionGating.trafficSplit.routes[].values` | array | Yes | | Header values that match. |
 
 ## Revision Overflow
 
@@ -403,8 +469,9 @@ filter then rejects the request with HTTP 429 although capacity exists.
   limits stay in the guard's config, so the two cannot drift apart. Only
   endpoints in `scope` count as room.
 - The guard must fail closed: a filter that returns every endpoint when all
-  are full never shows a full revision. A `concurrency-detector` with
-  `failOpen` unset or `true` is rejected at startup.
+  are full never shows a full revision. A `utilization-detector`, or a
+  `concurrency-detector` with `failOpen` unset or `true`, is rejected at
+  startup.
 - Nothing is stored: the next request is drawn again as usual, so only the
   overflowed request leaves the drawn revision.
 - When no revision has room, the drawn revision is kept. A strict revision
@@ -423,6 +490,55 @@ filter then rejects the request with HTTP 429 although capacity exists.
   even if it is full, so every part of the request stays on one revision.
 - `llm_d_epp_disaggregatedset_revision_overflow_total`
   counts overflows by source and target revision, once per decision.
+
+## Canary Testing (Traffic Split)
+
+A canary works without any configuration: a second DisaggregatedSet in the
+Screener's scope gets a share by its Ready Pod counts (for example 1 of 10 Pods,
+about 10%). `trafficSplit` adds control:
+
+- Send chosen tenants to the canary.
+- Give the canary a fixed percent of traffic, whatever its size.
+
+Either way, sessions keep their version, so their KV cache stays warm.
+
+```yaml
+revisionGating:
+  trafficSplit:
+    routes:
+    - to: glm53-canary                         # canary DisaggregatedSet
+      header: x-llm-d-inference-fairness-id    # default
+      values: [team-a, team-b]                 # these tenants go to the canary
+    percent:
+      glm53-canary: 5                          # optional: 5% of everyone else
+```
+
+- A class is the value of `labelKey` on a revision's Pods; by default
+  `disaggregatedset.x-k8s.io/name`, so each DisaggregatedSet is a class.
+- `routes`: a request whose `header` value is in `values` goes to `to`; the first
+  match wins. If `to` has no covered revision, the request follows `percent`.
+- `percent`: a fixed share for a class; the rest split by Ready Pod counts. A class
+  with no covered revision gives its share back. Overflow and the prefix-cache step
+  never raise a class above its percent.
+- A class that only routes target, or set to `0`, gets no other traffic.
+- If no other revision is covered, unrouted requests get `503`, unless
+  `takeOver: true` or the running listed classes' percents add up to 100 (such
+  as `{canary: 100}`).
+- An empty `trafficSplit` changes nothing.
+- A caller-supplied revision header is honored only from a trusted caller; see
+  [Rollout revision proofs](../../../../../../../docs/coordinator_architecture.md#rollout-revision-proofs).
+- The revision proof covers only the revision header, not `routes[].header`: set
+  or strip that header (and the deprecated `x-gateway-inference-fairness-id`) at
+  the gateway, or a caller can pick its route.
+
+### Live changes
+
+With `--watch-config-file`, an edit to `trafficSplit` alone applies without a
+restart. Any other edit to this plugin is refused and the running config stays.
+
+To remove a canary, set its percent to `0` and drop its routes, wait for every
+EPP replica to reload, then scale it to zero. Scaling it down while it still
+takes traffic can fail an in-flight request.
 
 ## Revision Affinity
 

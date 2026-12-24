@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -128,6 +129,44 @@ func extDelta(t *testing.T, srcType, extType string, before float64) float64 {
 func extBefore(t *testing.T, srcType, extType string) float64 {
 	t.Helper()
 	return testutil.ToFloat64(metrics.LlmdDataLayerExtractErrorsTotal.WithLabelValues(srcType, extType))
+}
+
+func TestPollSinglePathInline(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		labels map[string]string
+	}{
+		{name: "default_path"},
+		{name: "single_labeled_path", labels: map[string]string{"metricsPaths": "/custom"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pc, _, _, ok := runtime.Caller(0)
+			require.True(t, ok)
+			caller := runtime.FuncForPC(pc).Name()
+			parser := func(io.Reader) (bool, error) {
+				var pcs [32]uintptr
+				n := runtime.Callers(1, pcs[:])
+				frames := runtime.CallersFrames(pcs[:n])
+				for {
+					frame, more := frames.Next()
+					if frame.Function == caller {
+						return true, nil
+					}
+					if !more {
+						return false, nil
+					}
+				}
+			}
+			s, err := NewHTTPDataSource("http", "/metrics", TLSOptions{}, "test", "test", parser,
+				WithEndpointPaths("metricsPaths", func(parts []any, _ []string) any { return parts[0] }))
+			require.NoError(t, err)
+			s.client = &fakeClient{}
+			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Labels: tc.labels}, fwkdl.NewMetrics())
+			inline, err := s.Poll(t.Context(), ep)
+			require.NoError(t, err)
+			require.True(t, inline, "parser must run on the goroutine calling Poll")
+		})
+	}
 }
 
 func TestDispatch_PollFailure_ReturnsError(t *testing.T) {
@@ -271,6 +310,62 @@ func TestGetEndpoint_PortOverride(t *testing.T) {
 			assert.Equal(t, tc.wantHost, got.Host)
 			assert.Equal(t, "http", got.Scheme)
 			assert.Equal(t, "/metrics", got.Path)
+		})
+	}
+}
+
+// WithUseInferenceEndpoint targets Address:Port instead of MetricsHost unless
+// a port override is set or the endpoint lacks an address or port.
+func TestGetEndpoint_UseInferenceEndpoint(t *testing.T) {
+	parser := func(r io.Reader) (int, error) { return 0, nil }
+	cases := []struct {
+		name     string
+		ep       *fwkdl.EndpointMetadata
+		opts     []Option
+		wantHost string
+	}{
+		{
+			name:     "without the option MetricsHost is used",
+			ep:       &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000", MetricsHost: "10.9.9.9:9090"},
+			wantHost: "10.9.9.9:9090",
+		},
+		{
+			name:     "inference address replaces a different MetricsHost",
+			ep:       &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000", MetricsHost: "10.9.9.9:9090"},
+			opts:     []Option{WithUseInferenceEndpoint()},
+			wantHost: "10.0.0.1:8000",
+		},
+		{
+			name:     "IPv6 address is bracketed",
+			ep:       &fwkdl.EndpointMetadata{Address: "2001:db8::1", Port: "8000", MetricsHost: "10.9.9.9:9090"},
+			opts:     []Option{WithUseInferenceEndpoint()},
+			wantHost: "[2001:db8::1]:8000",
+		},
+		{
+			name:     "empty port falls back to MetricsHost",
+			ep:       &fwkdl.EndpointMetadata{Address: "10.0.0.1", MetricsHost: "10.9.9.9:9090"},
+			opts:     []Option{WithUseInferenceEndpoint()},
+			wantHost: "10.9.9.9:9090",
+		},
+		{
+			name:     "empty address falls back to MetricsHost",
+			ep:       &fwkdl.EndpointMetadata{Port: "8000", MetricsHost: "10.9.9.9:9090"},
+			opts:     []Option{WithUseInferenceEndpoint()},
+			wantHost: "10.9.9.9:9090",
+		},
+		{
+			name:     "port override wins",
+			ep:       &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000", MetricsHost: "10.9.9.9:9090"},
+			opts:     []Option{WithUseInferenceEndpoint(), WithPortOverride(8200)},
+			wantHost: "10.0.0.1:8200",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := NewHTTPDataSource("http", "/health", TLSOptions{SkipVerify: true}, "test", "test", parser, tc.opts...)
+			assert.NoError(t, err)
+			assert.Equal(t, tc.wantHost, s.getEndpoint(tc.ep).Host)
 		})
 	}
 }

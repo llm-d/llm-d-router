@@ -22,16 +22,19 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	endpointpinfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointpin"
+	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
 // TestEndpointPinFilterPinsEachProfile loads a P/D config in which each profile
 // has its own endpoint-pin-filter instance and header.
 func TestEndpointPinFilterPinsEachProfile(t *testing.T) {
-	r := validateConfigText(t, `
+	opts := runserver.NewOptions()
+	opts.ConfigText = `
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
@@ -62,15 +65,20 @@ schedulingProfiles:
   - pluginRef: decode-filter
   - pluginRef: pin-decode
   - pluginRef: max-score-picker
-`)
+`
+	opts.PoolName = "epp"
+	opts.AllowExperimentalPlugins = true
+	eng, err := engine.New(t.Context(), opts.Config)
+	require.NoError(t, err)
+	handle := eng.PluginHandle()
 
 	metadata, ok := fwkplugin.RegistryMetadata[endpointpinfilter.FilterType]
 	require.True(t, ok, "endpoint-pin-filter must be registered")
 	assert.Equal(t, fwkplugin.StabilityAlpha, metadata.Stability)
 
-	pinPrefill, ok := r.PluginHandle.Plugin("pin-prefill").(fwksched.Filter)
+	pinPrefill, ok := handle.Plugin("pin-prefill").(fwksched.Filter)
 	require.True(t, ok)
-	pinDecode, ok := r.PluginHandle.Plugin("pin-decode").(fwksched.Filter)
+	pinDecode, ok := handle.Plugin("pin-decode").(fwksched.Filter)
 	require.True(t, ok)
 
 	prefill := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Name: "prefill-0", Address: "10.0.0.5", Port: "8000"}, nil, nil)

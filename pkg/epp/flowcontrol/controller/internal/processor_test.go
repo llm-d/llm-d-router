@@ -19,6 +19,7 @@ package internal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -26,11 +27,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	testclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -45,6 +49,10 @@ import (
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -70,9 +78,11 @@ func TestMain(m *testing.M) {
 
 type mockSaturationDetector struct {
 	flowcontrol.SaturationDetector
-	SaturationFunc      func(ctx context.Context, candidatePods []fwkdl.Endpoint) float64
-	ReserveDispatchFunc func(requestID string) bool
-	ReleaseDispatchFunc func(requestID string) bool
+	SaturationFunc                  func(ctx context.Context, candidatePods []fwkdl.Endpoint) float64
+	ReserveDispatchFunc             func(requestID string) bool
+	ReleaseDispatchFunc             func(requestID string) bool
+	ReservationsBoundSaturationFunc func() bool
+	RequiredStagesV                 []string
 }
 
 func (m *mockSaturationDetector) Saturation(ctx context.Context, candidatePods []fwkdl.Endpoint) float64 {
@@ -96,10 +106,19 @@ func (m *mockSaturationDetector) ReleaseDispatch(requestID string) bool {
 	return false
 }
 
+func (m *mockSaturationDetector) ReservationsBoundSaturation() bool {
+	if m.ReservationsBoundSaturationFunc != nil {
+		return m.ReservationsBoundSaturationFunc()
+	}
+	return false
+}
+
+func (m *mockSaturationDetector) RequiredStages() []string { return m.RequiredStagesV }
+
 // testHarness provides a unified, mock-based testing environment for the Processor. It centralizes all mock state
 // and provides helper methods for setting up tests and managing the processor's lifecycle.
 type testHarness struct {
-	t *testing.T
+	t testing.TB
 	*mocks.MockRegistryDataPlane
 
 	// Concurrency and Lifecycle
@@ -125,15 +144,40 @@ type testHarness struct {
 	fairnessPolicyPick func(context.Context, flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error)
 }
 
+type harnessOption func(*harnessConfig)
+
+type harnessConfig struct {
+	saturationDetector flowcontrol.SaturationDetector
+	requiredStages     []string
+}
+
+// withRequiredStages makes the harness detector declare stages through flowcontrol.RequiredStagesDetector.
+func withRequiredStages(stages ...string) harnessOption {
+	return func(c *harnessConfig) {
+		c.requiredStages = stages
+	}
+}
+
+func withSaturationDetector(sd flowcontrol.SaturationDetector) harnessOption {
+	return func(c *harnessConfig) {
+		c.saturationDetector = sd
+	}
+}
+
 // newTestHarness creates and wires up a complete testing harness.
-func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration) *testHarness {
+func newTestHarness(t testing.TB, expiryCleanupInterval time.Duration, opts ...harnessOption) *testHarness {
 	t.Helper()
+	var cfg harnessConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
 	h := &testHarness{
 		t:                     t,
 		MockRegistryDataPlane: &mocks.MockRegistryDataPlane{},
 		clock:                 testclock.NewFakeClock(time.Now()),
 		logger:                logr.Discard(),
-		saturationDetector:    &mockSaturationDetector{},
+		saturationDetector:    &mockSaturationDetector{RequiredStagesV: cfg.requiredStages},
 		endpointCandidates:    &mocks.MockEndpointCandidates{Candidates: []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}},
 		startSignal:           make(chan struct{}),
 		queues:                make(map[flowcontrol.FlowKey]*mocks.MockManagedQueue),
@@ -147,12 +191,28 @@ func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration) *testHarn
 	h.PriorityBandAccessorFunc = h.priorityBandAccessor
 	h.FairnessPolicyFunc = h.fairnessPolicy
 
-	// Provide a default capacity snapshot that is effectively infinite.
-	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+	// Provide a default capacity snapshot that is effectively infinite but still
+	// reports real queue occupancy, so syncBusy can distinguish idle from queued.
+	h.CapacitySnapshotFunc = func(priority int) (contracts.CapacitySnapshot, error) {
+		h.mu.Lock()
+		var bandLen, globalLen uint64
+		for key, q := range h.queues {
+			n := uint64(q.Len()) //#nosec G115 -- test queue length is small
+			globalLen += n
+			if key.Priority == priority {
+				bandLen += n
+			}
+		}
+		h.mu.Unlock()
 		return contracts.CapacitySnapshot{
-			Global: contracts.CapacityDimension{CapacityBytes: 1e9},
-			Band:   contracts.CapacityDimension{CapacityBytes: 1e9},
+			Global: contracts.CapacityDimension{CapacityBytes: 1e9, Len: globalLen},
+			Band:   contracts.CapacityDimension{CapacityBytes: 1e9, Len: bandLen},
 		}, nil
+	}
+
+	sd := flowcontrol.SaturationDetector(h.saturationDetector)
+	if cfg.saturationDetector != nil {
+		sd = cfg.saturationDetector
 	}
 
 	h.processor = NewProcessor(
@@ -160,7 +220,7 @@ func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration) *testHarn
 		"test-pool",
 		h,
 		nil,
-		h.saturationDetector,
+		sd,
 		h.endpointCandidates,
 		usagelimits.DefaultPolicy(),
 		bandselection.DefaultPolicy(),
@@ -1399,6 +1459,54 @@ func TestProcessor(t *testing.T) {
 						"an unwritten order buffer should dispatch the highest priority band")
 					assert.Nil(t, low.FinalState(), "the lower band should not be reached")
 				})
+
+				// The policy tests in the plugin package drive a reimplementation of this dispatch loop.
+				// Running the real policy against the real processor is what catches the two drifting apart.
+				t.Run("should converge on weighted shares with the cross-band fairness policy",
+					func(t *testing.T) {
+						t.Parallel()
+						h := newTestHarness(t, testCleanupTick)
+
+						// Linear weights by ordinal position are 3, 2 and 1, so the schedule repeats every
+						// six opportunities and splits them 3:2:1.
+						keys := []flowcontrol.FlowKey{
+							{ID: "flow-high", Priority: 100},
+							{ID: "flow-mid", Priority: 50},
+							{ID: "flow-low", Priority: 10},
+						}
+						const (
+							queuedPerBand = 40
+							cycles        = 60
+						)
+						queues := make([]*mocks.MockManagedQueue, len(keys))
+						for i, key := range keys {
+							queues[i] = h.addQueue(key)
+							for n := range queuedPerBand {
+								item := h.newTestItem(fmt.Sprintf("item-%d-%d", key.Priority, n), key, testTTL)
+								require.NoError(t, queues[i].Add(item))
+							}
+						}
+
+						// Saturated, and the default usage limit policy holds every ceiling at 1.0, so the
+						// bands compete ungated.
+						h.saturationDetector.SaturationFunc = func(_ context.Context, _ []fwkdl.Endpoint) float64 {
+							return 0.9
+						}
+						policy, err := crossbandfairness.PolicyFactory("wfq",
+							plugin.StrictDecoder([]byte(`{"activationThreshold": 0.8}`)), nil)
+						require.NoError(t, err)
+						h.processor.bandSelectionPolicy = policy.(flowcontrol.BandSelectionPolicy)
+
+						for range cycles {
+							require.True(t, h.processor.dispatchCycle(context.Background()),
+								"every cycle has work to dispatch")
+						}
+
+						// Strict order would give the highest band all 60.
+						assert.Equal(t, 30, queuedPerBand-queues[0].Len(), "priority 100 should take 3/6")
+						assert.Equal(t, 20, queuedPerBand-queues[1].Len(), "priority 50 should take 2/6")
+						assert.Equal(t, 10, queuedPerBand-queues[2].Len(), "priority 10 should take 1/6")
+					})
 			})
 		})
 
@@ -2472,6 +2580,126 @@ func TestProcessor_QueueWaitBudget(t *testing.T) {
 	})
 }
 
+// roleEndpoints returns one endpoint per role; an empty role yields an endpoint without the role label.
+func roleEndpoints(roles ...string) []fwkdl.Endpoint {
+	endpoints := make([]fwkdl.Endpoint, 0, len(roles))
+	for _, role := range roles {
+		var meta *fwkdl.EndpointMetadata
+		if role != "" {
+			meta = &fwkdl.EndpointMetadata{Labels: map[string]string{bylabel.RoleLabel: role}}
+		}
+		endpoints = append(endpoints, fwkdl.NewEndpoint(meta, nil))
+	}
+	return endpoints
+}
+
+// Every present stage reads 0.2, so only a required stage without endpoints can gate the queued item.
+func TestProcessor_RequiredStages_Dispatch(t *testing.T) {
+	t.Parallel()
+	both := []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode}
+	for _, tc := range []struct {
+		name           string
+		required       []string
+		roles          []string
+		wantDispatched bool
+	}{
+		{"prefill_required_and_missing", both, []string{bylabel.RoleDecode}, false},
+		{"decode_required_and_missing", both, []string{bylabel.RolePrefill}, false},
+		{"prefill_missing_and_not_required", []string{flowcontrol.SaturationStageDecode}, []string{bylabel.RoleDecode}, true},
+		{"none_required_unlabeled_pool", nil, []string{""}, true},
+		{"none_required_decode_only_pool", nil, []string{bylabel.RoleDecode}, true},
+		{"both_required_and_present", both, []string{bylabel.RolePrefill, bylabel.RoleDecode}, true},
+		{"both_required_interleaved_endpoint", both, []string{bylabel.RolePrefillDecode}, true},
+		{"both_required_empty_pool_read_from_detector", both, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t, testCleanupTick, withRequiredStages(tc.required...))
+			require.NoError(t, h.addQueue(testFlow).Add(h.newTestItem("item-1", testFlow, testTTL)))
+			h.endpointCandidates.Candidates = roleEndpoints(tc.roles...)
+			h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 0.2 }
+
+			assert.Equal(t, tc.wantDispatched, h.processor.dispatchCycle(t.Context()))
+		})
+	}
+}
+
+// A request is queued on an empty pool at 0 s and a decode endpoint appears at 120 s. The detector reports 1.0, so
+// the request stays queued and only its queue-wait budget differs: defaultRequestTTL is 60 s, noEndpointRequestTTL
+// is 300 s.
+func TestProcessor_RequiredStages_QueueWaitBudget(t *testing.T) {
+	t.Parallel()
+	both := []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode}
+	for _, tc := range []struct {
+		name             string
+		required         []string
+		prefillAt150s    bool
+		wantExpiry       time.Duration
+		wantFinalOutcome types.QueueOutcome
+	}{
+		{"none_required", nil, false, 180 * time.Second, types.QueueOutcomeEvictedTTL},
+		{"prefill_required_and_missing", both, false, 300 * time.Second, types.QueueOutcomeEvictedNoEndpoints},
+		{"prefill_required_and_present_at_150s", both, true, 210 * time.Second, types.QueueOutcomeEvictedTTL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t, testCleanupTick, withRequiredStages(tc.required...))
+			h.processor.noEndpointRequestTTL = 300 * time.Second
+			h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.0 }
+			h.endpointCandidates.Candidates = nil
+			start := h.clock.Now()
+			item := h.newTestItem("queued", testFlow, 60*time.Second)
+			require.NoError(t, h.addQueue(testFlow).Add(item))
+			require.False(t, h.processor.dispatchCycle(t.Context()))
+
+			h.clock.Step(120 * time.Second)
+			h.endpointCandidates.Candidates = roleEndpoints(bylabel.RoleDecode)
+			require.False(t, h.processor.dispatchCycle(t.Context()))
+			if tc.prefillAt150s {
+				h.clock.Step(30 * time.Second)
+				h.endpointCandidates.Candidates = roleEndpoints(bylabel.RoleDecode, bylabel.RolePrefill)
+				require.False(t, h.processor.dispatchCycle(t.Context()))
+			}
+
+			h.clock.Step(tc.wantExpiry - h.clock.Since(start) - time.Millisecond)
+			h.processor.sweepFinalizedItems()
+			require.Nil(t, item.FinalState(), "the request must still be queued 1 ms before the expected expiry")
+			h.clock.Step(time.Millisecond)
+			h.processor.sweepFinalizedItems()
+			require.NotNil(t, item.FinalState())
+			assert.Equal(t, tc.wantFinalOutcome, item.FinalState().Outcome)
+		})
+	}
+}
+
+func TestProcessor_RequiredStages_CapacityRejection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		required    []string
+		wantOutcome types.QueueOutcome
+	}{
+		{"prefill_required_and_missing", []string{flowcontrol.SaturationStagePrefill}, types.QueueOutcomeRejectedNoEndpoints},
+		{"prefill_missing_and_not_required", nil, types.QueueOutcomeRejectedCapacity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t, testCleanupTick, withRequiredStages(tc.required...))
+			h.addQueue(testFlow)
+			h.endpointCandidates.Candidates = roleEndpoints(bylabel.RoleDecode)
+			h.processor.dispatchCycle(t.Context())
+			h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+				return contracts.CapacitySnapshot{Band: contracts.CapacityDimension{CapacityBytes: 50}}, nil
+			}
+
+			item := h.newTestItem("req-full-queue", testFlow, testTTL)
+			h.processor.enqueue(item)
+			require.NotNil(t, item.FinalState())
+			assert.Equal(t, tc.wantOutcome, item.FinalState().Outcome)
+		})
+	}
+}
+
 func TestProcessor_RetryAfterHintOnCapacityRejection(t *testing.T) {
 	t.Parallel()
 
@@ -2741,4 +2969,634 @@ func TestProcessor_RequestBodyRetentionLifecycle(t *testing.T) {
 		require.Zero(t, refsQueued.Load())
 		require.Zero(t, refsBuffered.Load())
 	})
+}
+
+func newConcurrencyDetectorForTest(t *testing.T, name, params string) flowcontrol.SaturationDetector {
+	t.Helper()
+	handle := plugin.NewEppHandle(t.Context(), nil, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
+	p, err := concurrency.ConcurrencyDetectorFactory(name, plugin.StrictDecoder([]byte(params)), handle)
+	require.NoError(t, err)
+	return p.(flowcontrol.SaturationDetector)
+}
+
+func newFreshEndpointForTest() fwkdl.Endpoint {
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: k8stypes.NamespacedName{Name: "pod-0", Namespace: "default"},
+	}, nil)
+	ep.UpdateMetrics(&fwkdl.Metrics{
+		UpdateTime: time.Now(),
+	})
+	return ep
+}
+
+func TestProcessor_BurstDrain(t *testing.T) {
+	t.Parallel()
+
+	t.Run("drains_until_saturated_then_resumes_as_capacity_frees", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			sd := newConcurrencyDetectorForTest(t, "conc-req", `{"concurrencyMode":"requests","maxConcurrency":5}`)
+			tracker, ok := sd.(flowcontrol.DispatchReservationTracker)
+			require.True(t, ok)
+
+			h := newTestHarness(t, time.Hour, withSaturationDetector(sd))
+			h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
+			q := h.addQueue(testFlow)
+
+			items := make([]*FlowItem, 10)
+			for i := range items {
+				items[i] = h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)
+				require.NoError(t, q.Add(items[i]))
+			}
+
+			h.Start()
+			defer h.Stop()
+			h.Go()
+			synctest.Wait()
+
+			// First tick drains up to capacity (5) and stops once pending reservations saturate the pool.
+			h.clock.Step(time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, 5, q.Len(), "one tick should drain up to detector capacity")
+			for i := range 5 {
+				require.NotNil(t, items[i].FinalState())
+				assert.Equal(t, types.QueueOutcomeDispatched, items[i].FinalState().Outcome)
+			}
+			for i := 5; i < 10; i++ {
+				assert.Nil(t, items[i].FinalState(), "item %d should remain queued while saturated", i)
+			}
+
+			// Releasing 3 real ID-keyed reservations frees 3 slots for the next tick.
+			for i := range 3 {
+				require.True(t, tracker.ReleaseDispatch(fmt.Sprintf("req-%d", i)))
+			}
+			h.clock.Step(time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, 2, q.Len(), "second tick should drain the 3 newly freed slots")
+
+			// Releasing the remaining reservations drains the rest on the next tick.
+			for i := 3; i < 8; i++ {
+				require.True(t, tracker.ReleaseDispatch(fmt.Sprintf("req-%d", i)))
+			}
+			h.clock.Step(time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, 0, q.Len(), "third tick should drain remaining items")
+		})
+	})
+
+	t.Run("caps_single_tick_burst_and_resumes_next_tick", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			det := &mockSaturationDetector{
+				ReservationsBoundSaturationFunc: func() bool { return true },
+			}
+			h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+			q := h.addQueue(testFlow)
+
+			const overflow = 5
+			const total = maxDispatchesPerTick + overflow
+			for i := range total {
+				require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+			}
+
+			h.Start()
+			defer h.Stop()
+			h.Go()
+			synctest.Wait()
+
+			h.clock.Step(time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, overflow, q.Len(), "first tick must stop at maxDispatchesPerTick")
+
+			h.clock.Step(time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, 0, q.Len(), "second tick must drain the remaining items")
+		})
+	})
+
+	t.Run("continues_past_finalized_zombie_items", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			sd := newConcurrencyDetectorForTest(t, "conc-zombie", `{"concurrencyMode":"requests","maxConcurrency":5}`)
+			h := newTestHarness(t, time.Hour, withSaturationDetector(sd))
+			h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
+			q := h.addQueue(testFlow)
+
+			items := make([]*FlowItem, 6)
+			for i := range items {
+				items[i] = h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)
+				require.NoError(t, q.Add(items[i]))
+			}
+			// Mark both the head item and a mid-queue item as externally canceled zombies.
+			items[0].Finalize(context.Canceled)
+			items[2].Finalize(context.Canceled)
+
+			h.Start()
+			defer h.Stop()
+			h.Go()
+			synctest.Wait()
+
+			h.clock.Step(time.Millisecond)
+			synctest.Wait()
+
+			assert.Equal(t, 0, q.Len(), "burst must skip finalized zombies and drain all live items in one tick")
+			for _, idx := range []int{0, 2} {
+				require.NotNil(t, items[idx].FinalState())
+				assert.Equal(t, types.QueueOutcomeEvictedContextCancelled, items[idx].FinalState().Outcome)
+			}
+			for _, idx := range []int{1, 3, 4, 5} {
+				require.NotNil(t, items[idx].FinalState())
+				assert.Equal(t, types.QueueOutcomeDispatched, items[idx].FinalState().Outcome)
+			}
+			assert.Equal(t, uint64(2), h.processor.dropCounts[types.QueueOutcomeEvictedContextCancelled].Load(),
+				"each cleared zombie must be recorded as a drop")
+		})
+	})
+
+	t.Run("preserves_priority_order_and_drain_estimator_state", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			sd := newConcurrencyDetectorForTest(t, "conc-prio", `{"concurrencyMode":"requests","maxConcurrency":5}`)
+			bandPolicy := &fakeBandSelectionPolicy{}
+			h := newTestHarness(t, time.Hour, withSaturationDetector(sd))
+			h.processor.bandSelectionPolicy = bandPolicy
+			h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
+
+			highFlow := flowcontrol.FlowKey{ID: "high", Priority: 20}
+			lowFlow := flowcontrol.FlowKey{ID: "low", Priority: 5}
+			qHigh := h.addQueue(highFlow)
+			qLow := h.addQueue(lowFlow)
+
+			h.CapacitySnapshotFunc = func(priority int) (contracts.CapacitySnapshot, error) {
+				highLen := uint64(qHigh.Len())
+				lowLen := uint64(qLow.Len())
+				bandLen := lowLen
+				if priority == highFlow.Priority {
+					bandLen = highLen
+				}
+				return contracts.CapacitySnapshot{
+					Band:   contracts.CapacityDimension{Len: bandLen, CapacityRequests: 10, CapacityBytes: 1e9},
+					Global: contracts.CapacityDimension{Len: highLen + lowLen, CapacityRequests: 20, CapacityBytes: 1e9},
+				}, nil
+			}
+
+			for i := range 3 {
+				require.NoError(t, qHigh.Add(h.newTestItem(fmt.Sprintf("high-%d", i), highFlow, testTTL)))
+				require.NoError(t, qLow.Add(h.newTestItem(fmt.Sprintf("low-%d", i), lowFlow, testTTL)))
+			}
+
+			h.Start()
+			defer h.Stop()
+			h.Go()
+			synctest.Wait()
+
+			h.clock.Step(time.Millisecond)
+			synctest.Wait()
+
+			assert.Equal(t, 0, qHigh.Len(), "high priority band should drain completely first")
+			assert.Equal(t, 1, qLow.Len(), "low priority band should dispatch remaining 2 slots")
+			assert.Equal(t, []int{20, 20, 20, 5, 5}, bandPolicy.dispatched,
+				"bandSelectionPolicy must observe every dispatch in strict priority order")
+			assert.False(t, h.processor.drain.perBand[highFlow.Priority].busy,
+				"drained high-priority band must transition to idle")
+			assert.True(t, h.processor.drain.perBand[lowFlow.Priority].busy,
+				"partially drained low-priority band must remain busy")
+		})
+	})
+
+	t.Run("yields_when_enqueue_channel_has_pending_item", func(t *testing.T) {
+		t.Parallel()
+		det := &mockSaturationDetector{
+			ReservationsBoundSaturationFunc: func() bool { return true },
+		}
+		h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+		q := h.addQueue(testFlow)
+
+		for i := range 10 {
+			require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+		}
+		h.processor.enqueueChan <- h.newTestItem("req-arriving", testFlow, testTTL)
+
+		h.processor.dispatchTick(t.Context())
+		assert.Equal(t, 9, q.Len(), "a burst must yield after one dispatch when enqueueChan is non-empty")
+	})
+
+	t.Run("stops_immediately_when_context_is_canceled", func(t *testing.T) {
+		t.Parallel()
+		det := &mockSaturationDetector{
+			ReservationsBoundSaturationFunc: func() bool { return true },
+		}
+		h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+		q := h.addQueue(testFlow)
+
+		for i := range 5 {
+			require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		h.processor.dispatchTick(ctx)
+		assert.Equal(t, 5, q.Len(), "a burst must not dispatch when context is already canceled")
+	})
+
+	t.Run("stops_mid_burst_when_context_is_canceled", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		var count int
+		det := &mockSaturationDetector{
+			ReservationsBoundSaturationFunc: func() bool { return true },
+			ReserveDispatchFunc: func(string) bool {
+				count++
+				if count == 3 {
+					cancel()
+				}
+				return true
+			},
+		}
+		h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+		q := h.addQueue(testFlow)
+
+		for i := range 10 {
+			require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+		}
+
+		h.processor.dispatchTick(ctx)
+		assert.Equal(t, 7, q.Len(), "a burst must stop after context cancellation mid-burst")
+	})
+}
+
+func TestProcessor_BurstDrain_TimeBudget(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		stepCost       time.Duration
+		wantDispatched int
+	}{
+		{name: "free_steps_stop_at_dispatch_cap", stepCost: 0, wantDispatched: maxDispatchesPerTick},
+		{name: "stops_when_budget_is_spent", stepCost: burstDrainTimeBudget / 5, wantDispatched: 5},
+		{name: "completes_step_that_crosses_budget", stepCost: burstDrainTimeBudget * 2 / 3, wantDispatched: 2},
+		{name: "dispatches_once_when_step_exceeds_budget", stepCost: 2 * burstDrainTimeBudget, wantDispatched: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			det := &mockSaturationDetector{
+				ReservationsBoundSaturationFunc: func() bool { return true },
+			}
+			h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+			det.ReserveDispatchFunc = func(string) bool {
+				h.clock.Step(tc.stepCost)
+				return true
+			}
+			q := h.addQueue(testFlow)
+
+			const total = maxDispatchesPerTick + 5
+			for i := range total {
+				require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+			}
+
+			h.processor.dispatchTick(t.Context())
+			assert.Equal(t, total-tc.wantDispatched, q.Len(),
+				"a burst must stop at the dispatch cap or after the step that spends the time budget")
+		})
+	}
+}
+
+func TestProcessor_BurstDrain_DetectorGating(t *testing.T) {
+	t.Parallel()
+
+	// Queue strictly more items than maxCapacity so bursting rows must stop on
+	// reservation-driven saturation rather than draining an empty queue.
+	const (
+		maxCapacity = 4
+		queuedItems = 6
+	)
+
+	newUtilization := func(name string) flowcontrol.SaturationDetector {
+		t.Helper()
+		handle := plugin.NewEppHandle(t.Context(), nil, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
+		p, err := utilization.UtilizationDetectorFactory(name,
+			plugin.StrictDecoder([]byte(`{"queueDepthThreshold":5,"kvCacheUtilThreshold":0.8}`)), handle)
+		require.NoError(t, err)
+		return p.(flowcontrol.SaturationDetector)
+	}
+	newComposite := func(name string, childNames []string, children []flowcontrol.SaturationDetector) flowcontrol.SaturationDetector {
+		t.Helper()
+		handle := plugin.NewEppHandle(t.Context(), nil, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
+		for i, childName := range childNames {
+			handle.AddPlugin(childName, children[i])
+		}
+		raw, err := json.Marshal(map[string][]string{"detectors": childNames})
+		require.NoError(t, err)
+		p, err := composite.MaxSaturationDetectorFactory(name, plugin.StrictDecoder(raw), handle)
+		require.NoError(t, err)
+		return p.(flowcontrol.SaturationDetector)
+	}
+
+	tests := []struct {
+		name               string
+		detector           flowcontrol.SaturationDetector
+		wantDispatchedTick int
+	}{
+		{
+			name:               "unbounded_detector_paces_one_per_tick",
+			detector:           &fwkfcmocks.MockSaturationDetector{SaturationV: 0.0},
+			wantDispatchedTick: 1,
+		},
+		{
+			name: "reservations_not_bounding_paces_one_per_tick",
+			detector: &mockSaturationDetector{
+				ReservationsBoundSaturationFunc: func() bool { return false },
+			},
+			wantDispatchedTick: 1,
+		},
+		{
+			name:               "concurrency_requests_mode_bursts_to_capacity",
+			detector:           newConcurrencyDetectorForTest(t, "conc-req", `{"concurrencyMode":"requests","maxConcurrency":4}`),
+			wantDispatchedTick: maxCapacity,
+		},
+		{
+			name:               "concurrency_tokens_mode_paces_one_per_tick",
+			detector:           newConcurrencyDetectorForTest(t, "conc-tok", `{"concurrencyMode":"tokens","maxTokenConcurrency":1000}`),
+			wantDispatchedTick: 1,
+		},
+		{
+			name:               "concurrency_hybrid_mode_paces_one_per_tick",
+			detector:           newConcurrencyDetectorForTest(t, "conc-hyb", `{"concurrencyMode":"hybrid","maxConcurrency":4,"maxTokenConcurrency":1000}`),
+			wantDispatchedTick: 1,
+		},
+		{
+			name: "composite_all_tracking_bursts_to_capacity",
+			detector: newComposite("comp-all", []string{"conc-1", "conc-2"}, []flowcontrol.SaturationDetector{
+				newConcurrencyDetectorForTest(t, "conc-1", `{"concurrencyMode":"requests","maxConcurrency":4}`),
+				newConcurrencyDetectorForTest(t, "conc-2", `{"concurrencyMode":"requests","maxConcurrency":4}`),
+			}),
+			wantDispatchedTick: maxCapacity,
+		},
+		{
+			name: "composite_mixed_paces_one_per_tick",
+			detector: newComposite("comp-mixed", []string{"conc-1", "util-1"}, []flowcontrol.SaturationDetector{
+				newConcurrencyDetectorForTest(t, "conc-1", `{"concurrencyMode":"requests","maxConcurrency":4}`),
+				newUtilization("util-1"),
+			}),
+			wantDispatchedTick: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				h := newTestHarness(t, time.Hour, withSaturationDetector(tc.detector))
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
+
+				q := h.addQueue(testFlow)
+				for i := range queuedItems {
+					require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+				}
+
+				h.Start()
+				defer h.Stop()
+				h.Go()
+				synctest.Wait()
+
+				h.clock.Step(time.Millisecond)
+				synctest.Wait()
+
+				assert.Equal(t, queuedItems-tc.wantDispatchedTick, q.Len(),
+					"dispatched count in a single tick must match the detector and capacity")
+			})
+		})
+	}
+}
+
+// capacityReporterDetector is a saturation detector that also implements flowcontrol.EndpointCapacityReporter,
+// returning fixed per-source capacity sums.
+type capacityReporterDetector struct {
+	flowcontrol.SaturationDetector
+	requests map[flowcontrol.CapacitySource]int64
+	tokens   map[flowcontrol.CapacitySource]int64
+}
+
+func (m *capacityReporterDetector) EndpointCapacity([]fwkdl.Endpoint) (map[flowcontrol.CapacitySource]int64, map[flowcontrol.CapacitySource]int64) {
+	return m.requests, m.tokens
+}
+
+// liveCapacityRegistry wraps the harness registry mock and records the live intake capacity the
+// processor publishes.
+type liveCapacityRegistry struct {
+	*mocks.MockRegistryDataPlane
+	live    atomic.Uint64
+	updates atomic.Int64
+}
+
+func (r *liveCapacityRegistry) SetLiveRequestCapacity(capacity uint64) {
+	r.live.Store(capacity)
+	r.updates.Add(1)
+}
+
+func TestProcessor_PoolCapacitySampling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sd := newConcurrencyDetectorForTest(t, "capacity-sampling", `{"concurrencyMode":"requests","maxConcurrency":10}`)
+		h := newTestHarness(t, time.Hour, withSaturationDetector(sd))
+		h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
+		reg := &liveCapacityRegistry{MockRegistryDataPlane: h.MockRegistryDataPlane}
+		h.processor.registry = reg
+		q := h.addQueue(testFlow)
+		for i := range 4 {
+			require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+		}
+
+		h.Start()
+		defer h.Stop()
+		h.Go()
+		synctest.Wait()
+		assert.EqualValues(t, 10, reg.live.Load(), "capacity must be available before the first arrival")
+
+		require.NoError(t, h.processor.Submit(h.newTestItem("arrival", testFlow, testTTL)))
+		synctest.Wait()
+		require.Equal(t, 4, q.Len())
+		assert.EqualValues(t, 1, reg.updates.Load(), "arrival must reuse the startup sample")
+
+		h.clock.Step(time.Millisecond)
+		synctest.Wait()
+		require.Zero(t, q.Len())
+		assert.EqualValues(t, 2, reg.updates.Load(), "the entire burst needs one sample")
+
+		h.endpointCandidates.Candidates = nil
+		h.clock.Step(idleDispatchInterval)
+		synctest.Wait()
+		assert.Zero(t, reg.live.Load(), "idle ticks must clear capacity when the pool scales to zero")
+		assert.EqualValues(t, 3, reg.updates.Load())
+	})
+}
+
+// poolCapacityTestPoolName is the inference pool the pool-capacity gauge test records under. A
+// unique name isolates the test's series from other tests in the package that run the real
+// concurrency detector under the harness pool name.
+const poolCapacityTestPoolName = "pool-capacity-metrics-test"
+
+// poolCapacityGaugeValue reads one series of the given flow_control_pool_capacity_* gauge for
+// poolCapacityTestPoolName and the given capacity_source. It returns -1 when the series is absent.
+func poolCapacityGaugeValue(t *testing.T, metric, source string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != metric {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["inference_pool"] == poolCapacityTestPoolName && labels["capacity_source"] == source {
+				return m.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1
+}
+
+// TestProcessor_PoolCapacityMetrics covers the flow_control_pool_capacity_* gauges: a saturation
+// detector that reports endpoint capacity produces one series per capacity source and unit, and a
+// detector that does not produce none. The subtests run sequentially because they share the
+// Prometheus registry state.
+func TestProcessor_PoolCapacityMetrics(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	t.Run("reporting detector produces one series per source", func(t *testing.T) {
+		h := newTestHarness(t, testCleanupTick)
+		h.processor.poolName = poolCapacityTestPoolName
+		h.processor.saturationDetector = &capacityReporterDetector{
+			SaturationDetector: h.saturationDetector,
+			requests: map[flowcontrol.CapacitySource]int64{
+				flowcontrol.CapacitySourceOverride: 30,
+				flowcontrol.CapacitySourceEngine:   512,
+				flowcontrol.CapacitySourceConfig:   20,
+				flowcontrol.CapacitySourceDefault:  100,
+			},
+			tokens: map[flowcontrol.CapacitySource]int64{
+				flowcontrol.CapacitySourceOverride: 3000,
+				flowcontrol.CapacitySourceEngine:   0,
+				flowcontrol.CapacitySourceConfig:   2000,
+				flowcontrol.CapacitySourceDefault:  1000000,
+			},
+		}
+
+		liveRegistry := &liveCapacityRegistry{MockRegistryDataPlane: h.MockRegistryDataPlane}
+		h.processor.registry = liveRegistry
+		h.processor.recordPoolCapacity(h.endpointCandidates.Candidates)
+
+		require.Equal(t, uint64(662), liveRegistry.live.Load(),
+			"the processor publishes the summed request capacity across all sources")
+
+		for _, source := range []string{"override", "engine", "config", "default"} {
+			require.Equalf(t, map[string]float64{
+				"override": 30,
+				"engine":   512,
+				"config":   20,
+				"default":  100,
+			}[source], poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_requests", source),
+				"requests gauge for %s", source)
+			require.Equalf(t, map[string]float64{
+				"override": 3000,
+				"engine":   0,
+				"config":   2000,
+				"default":  1000000,
+			}[source], poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_tokens", source),
+				"tokens gauge for %s", source)
+		}
+	})
+
+	t.Run("detector without capacity reporting produces no series", func(t *testing.T) {
+		metrics.Reset()
+		h := newTestHarness(t, testCleanupTick)
+		h.processor.poolName = poolCapacityTestPoolName
+
+		liveRegistry := &liveCapacityRegistry{MockRegistryDataPlane: h.MockRegistryDataPlane}
+		h.processor.registry = liveRegistry
+		h.processor.recordPoolCapacity(h.endpointCandidates.Candidates)
+
+		require.Zero(t, liveRegistry.live.Load(),
+			"a detector that does not report capacity publishes nothing")
+		require.Equal(t, -1.0, poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_requests", "config"),
+			"a detector that does not report capacity records no series")
+		require.Equal(t, -1.0, poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_tokens", "config"),
+			"a detector that does not report capacity records no series")
+	})
+}
+
+// globalUtilizationTestPoolName is the inference pool the global utilization test records
+// under. A unique name isolates the test's series from other tests in the package.
+const globalUtilizationTestPoolName = "global-utilization-gone-pool"
+
+// globalUtilizationValue reads the all-bands capacity utilization gauge for the given metric and
+// globalUtilizationTestPoolName. It returns -1 when the series is absent.
+func globalUtilizationValue(t *testing.T, metric string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != metric {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "inference_pool" && l.GetValue() == globalUtilizationTestPoolName {
+					return m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	return -1
+}
+
+// TestProcessor_GlobalCapacityUtilizationGone covers the all-bands utilization gauges when the
+// global capacity goes away, for example the live intake capacity when the pool scales to zero:
+// the series is deleted instead of keeping its last sample.
+func TestProcessor_GlobalCapacityUtilizationGone(t *testing.T) {
+	metrics.Register()
+
+	h := newTestHarness(t, testCleanupTick)
+	h.processor.poolName = globalUtilizationTestPoolName
+	h.addQueue(testFlow)
+	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+		return contracts.CapacitySnapshot{
+			Global: contracts.CapacityDimension{Len: 3, ByteSize: 50, CapacityRequests: 4, CapacityBytes: 100},
+			Band:   contracts.CapacityDimension{Len: 3, ByteSize: 50, CapacityRequests: 4, CapacityBytes: 100},
+		}, nil
+	}
+
+	h.processor.recordCapacityUtilization()
+	require.Equal(t, 0.75, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"))
+	require.Equal(t, 0.5, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"))
+
+	// The global capacity goes away: the gauges must be deleted rather than keep the last sample.
+	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+		return contracts.CapacitySnapshot{
+			Global: contracts.CapacityDimension{Len: 3, ByteSize: 50},
+			Band:   contracts.CapacityDimension{Len: 3, ByteSize: 50, CapacityRequests: 5000},
+		}, nil
+	}
+	h.processor.recordCapacityUtilization()
+	require.Equal(t, -1.0, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"),
+		"the request utilization series is deleted when the global request capacity goes away")
+	require.Equal(t, -1.0, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"),
+		"the byte utilization series is deleted when the global byte capacity goes away")
+
+	// Reinserting the series makes a second delete observable while both limits remain unset.
+	metrics.RecordFlowControlGlobalCapacityUtilizationRequests(globalUtilizationTestPoolName, 0.25)
+	metrics.RecordFlowControlGlobalCapacityUtilizationBytes(globalUtilizationTestPoolName, 0.5)
+	t.Cleanup(func() {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationRequests(globalUtilizationTestPoolName)
+		metrics.DeleteFlowControlGlobalCapacityUtilizationBytes(globalUtilizationTestPoolName)
+	})
+	h.processor.recordCapacityUtilization()
+	assert.Equal(t, 0.25, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"))
+	assert.Equal(t, 0.5, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"))
 }
