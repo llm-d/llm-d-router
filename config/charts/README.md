@@ -318,13 +318,15 @@ to remove it:
 *   `router.proxy.priorityRouting` in the gateway chart, which renders no per-standby Services. The
     gateway chart ran every EPP replica as serving, so `haMode: all-active` with
     `router.epp.replicas` set to the total is the closest match; for a hot standby use
-    `haMode: gke-preferred-backends` with `provider.name: gke`, or `haMode: leader-elected`.
+    `haMode: gke-preferred-backends` with `provider.name: gke`, or `haMode: leader-elected`. That
+    chart sized a StatefulSet for the key, and `all-active` renders a Deployment, so the upgrade
+    replaces the EPP workload object rather than rolling its Pods.
 
 Naming a mode changes the EPP pod template where the chart previously emitted no flag. `all-active`
 renders `--ha-enable-leader-election=false`, which leader election being off already meant, so a
 release moving to it from `autoscaling.enabled` alone rolls its EPP Pods once on the upgrade. A
 release that set `crossReplica.enabled: true` already carried the flag and renders the same Pods.
-Nothing else about the Pods changes.
+No other part of the pod template changes for the rows above.
 
 `helm upgrade --reuse-values` carries the stored values of the release forward, including an explicit
 `enabled: false` on `router.proxy.priorityRouting` and `provider.gke.preferredBackends`, and an
