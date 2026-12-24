@@ -871,17 +871,14 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			gomega.Expect(scaledUpPrefillPods).Should(gomega.BeEmpty())
 			gomega.Expect(scaledUpDecodePods).Should(gomega.HaveLen(2))
 
-			var scaledNsHdr, scaledPodHdr string
-			// Run inference multiple times until one is scheduled on the new pod
-			for range 30 {
-				scaledNsHdr, scaledPodHdr, _ = runCompletion(extraPrompt, simModelName)
-				gomega.Expect(scaledNsHdr).Should(gomega.Equal(nsName))
-				gomega.Expect(scaledPodHdr).Should(gomega.BeElementOf(scaledUpDecodePods))
-				if scaledPodHdr != podHdr {
-					break
-				}
-			}
-			gomega.Expect(scaledPodHdr).ShouldNot(gomega.Equal(podHdr))
+			// Wait for EPP pod discovery and initial metrics scrape past utilization-detector's staleness filter.
+			gomega.Eventually(func(g gomega.Gomega) {
+				scaledNsHdr, scaledPodHdr, _, err := tryCompletion(extraPrompt)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(scaledNsHdr).To(gomega.Equal(nsName))
+				g.Expect(scaledPodHdr).To(gomega.BeElementOf(scaledUpDecodePods))
+				g.Expect(scaledPodHdr).NotTo(gomega.Equal(podHdr))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 
 			k8s.ScaleDeployment(testConfig, nsName, modelServers, -1)
 
@@ -890,12 +887,13 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			gomega.Expect(scaledDownDecodePods).Should(gomega.HaveLen(1))
 			gomega.Expect(scaledDownDecodePods[0]).Should(gomega.BeElementOf(scaledUpDecodePods))
 
-			// Run multiple times and insure that they are scheduled on the remaining pod
-			for range 5 {
-				nsHdr, podHdr, _ = runCompletion(simplePrompt, simModelName)
-				gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-				gomega.Expect(podHdr).Should(gomega.Equal(scaledDownDecodePods[0]))
-			}
+			// Wait for EPP to process PodDelete and route consecutive requests to the remaining pod.
+			gomega.Eventually(func(g gomega.Gomega) {
+				scaledDownNsHdr, scaledDownPodHdr, _, err := tryCompletion(simplePrompt)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(scaledDownNsHdr).To(gomega.Equal(nsName))
+				g.Expect(scaledDownPodHdr).To(gomega.Equal(scaledDownDecodePods[0]))
+			}, testConfig.ReadyTimeout, testConfig.Interval).MustPassRepeatedly(5).Should(gomega.Succeed())
 		})
 	}))
 
@@ -913,34 +911,32 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			nsHdr, podHdr, portHdr := runCompletion(simplePrompt, simModelName)
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
+			gomega.Expect(portHdr).ShouldNot(gomega.BeEmpty())
 
-			var parallelNsHdr, parallelPodHdr, parallelPortHdr string
-
-			// Run inference multiple times until one is scheduled on the other port
-			for range 30 {
-				parallelNsHdr, parallelPodHdr, parallelPortHdr = runCompletion(extraPrompt, simModelName)
-				gomega.Expect(parallelNsHdr).Should(gomega.Equal(nsName))
-				gomega.Expect(parallelPodHdr).Should(gomega.Equal(decodePods[0]))
-				if parallelPortHdr != portHdr {
-					break
-				}
-			}
-			gomega.Expect(parallelPortHdr).ShouldNot(gomega.Equal(portHdr))
+			// Wait for EPP to scrape both rank endpoints past utilization-detector's staleness filter.
+			gomega.Eventually(func(g gomega.Gomega) {
+				parallelNsHdr, parallelPodHdr, parallelPortHdr, err := tryCompletion(extraPrompt)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(parallelNsHdr).To(gomega.Equal(nsName))
+				g.Expect(parallelPodHdr).To(gomega.Equal(decodePods[0]))
+				g.Expect(parallelPortHdr).NotTo(gomega.BeEmpty())
+				g.Expect(parallelPortHdr).NotTo(gomega.Equal(portHdr))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 
 			nsHdr, podHdr, portHdr = runChatCompletion(simplePrompt, simModelName)
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
+			gomega.Expect(portHdr).ShouldNot(gomega.BeEmpty())
 
-			// Run inference multiple times until one is scheduled on the other port
-			for range 30 {
-				parallelNsHdr, parallelPodHdr, parallelPortHdr = runChatCompletion(extraPrompt, simModelName)
-				gomega.Expect(parallelNsHdr).Should(gomega.Equal(nsName))
-				gomega.Expect(parallelPodHdr).Should(gomega.Equal(decodePods[0]))
-				if parallelPortHdr != portHdr {
-					break
-				}
-			}
-			gomega.Expect(parallelPortHdr).ShouldNot(gomega.Equal(portHdr))
+			// Wait for EPP to scrape both rank endpoints past utilization-detector's staleness filter.
+			gomega.Eventually(func(g gomega.Gomega) {
+				parallelNsHdr, parallelPodHdr, parallelPortHdr, err := tryChatCompletion(extraPrompt)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(parallelNsHdr).To(gomega.Equal(nsName))
+				g.Expect(parallelPodHdr).To(gomega.Equal(decodePods[0]))
+				g.Expect(parallelPortHdr).NotTo(gomega.BeEmpty())
+				g.Expect(parallelPortHdr).NotTo(gomega.Equal(portHdr))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 		})
 	}))
 })
