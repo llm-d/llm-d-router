@@ -129,6 +129,12 @@ const (
 	DownloadResultCancelled = "cancelled"
 )
 
+// Reason label values for callback_unmatched_total.
+const (
+	CallbackUnmatchedMissingID = "missing_id"
+	CallbackUnmatchedUnknownID = "unknown_id"
+)
+
 // Stream label values for response_size_bytes. Fixed boolean-like strings, not
 // the request's raw stream field.
 const (
@@ -221,6 +227,7 @@ func allCollectors() []resettableCollector {
 		responseSize,
 		promptTokenMismatchTotal,
 		bodyFieldsSanitizedTotal,
+		callbackUnmatchedTotal,
 		mirrorRequestsTotal,
 		mirrorResultsStoredTotal,
 		mirrorShadowDuration,

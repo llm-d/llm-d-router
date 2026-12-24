@@ -31,6 +31,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
@@ -241,6 +242,44 @@ func TestLoopbackIngress(t *testing.T) {
 	}
 }
 
+// The frontend answers Expect with a 1xx response, after which ReverseProxy
+// clears the response headers set so far.
+func TestLoopbackInformationalResponseKeepsRequestID(t *testing.T) {
+	for _, engine := range []string{config.LoopbackEngineVLLM, config.LoopbackEngineSGLang} {
+		t.Run(engine, func(t *testing.T) {
+			frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Empty(t, r.Header.Get("Expect"))
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusEarlyHints)
+				w.Header().Set(reqcommon.RequestIDHeaderKey, r.Header.Get(reqcommon.RequestIDHeaderKey))
+			}))
+			t.Cleanup(frontend.Close)
+			cfg := loopbackConfig(frontend.Listener.Addr().String())
+			protocol := config.WorkerProtocolGRPC
+			if engine == config.LoopbackEngineSGLang {
+				cfg.Loopback.Engine, protocol = engine, config.WorkerProtocolHTTP
+			}
+			srv, err := New(cfg, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}),
+				gateway.NewWithTransport(&http.Transport{}, stubGatewayURL), WithWorkerProtocol(protocol))
+			require.NoError(t, err)
+
+			// httptest.ResponseRecorder records a 1xx as the final status.
+			public := httptest.NewServer(srv.httpServer.Handler)
+			t.Cleanup(public.Close)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, public.URL+reqcommon.PathChatCompletions, strings.NewReader(`{"model":"m"}`))
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "client-id")
+			req.Header.Set("Expect", "100-continue")
+			resp, err := public.Client().Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, []string{"client-id"}, resp.Header.Values(reqcommon.RequestIDHeaderKey))
+		})
+	}
+}
+
 func TestLoopbackFrontendErrors(t *testing.T) {
 	const frontendBody = `{"error":"busy"}`
 	for _, tc := range []struct {
@@ -266,6 +305,7 @@ func TestLoopbackFrontendErrors(t *testing.T) {
 			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
 			lines := handlerLogLines(t, func() { srv.httpServer.Handler.ServeHTTP(rec, req) })
 			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, []string{"req-1"}, rec.Header().Values(reqcommon.RequestIDHeaderKey))
 			require.JSONEq(t, tc.wantBody, rec.Body.String())
 			requireFrontendError(t, reg, lines, "req-1", tc.wantCode, "frontend request failed")
 		})

@@ -183,6 +183,8 @@ table.
    when using [native SGLang HTTP prefill and decode](coordinator_architecture.md#native-sglang-http-prefill-and-decode),
    the coordinator serves `POST /generate` and returns 405 for other methods.
    With neither configuration, the request passes through to the decode pod's sidecar.
+   With SGLang Loopback, callback `POST /generate` returns 403 unless it
+   [matches an open client request](coordinator_architecture.md#loopback-callback-join).
    For HTTP worker pools, the loopback callback listener serves only
    `POST /generate`, `POST /abort_request`, and GET requests to
    `/server_info`, `/model_info`, `/health`, and `/health_generate`.

@@ -45,6 +45,19 @@ func (p *frontendBufferPool) Put(buf []byte) {
 	p.pool.Put(&buf)
 }
 
+// proxiedRequestIDs holds the x-request-id values of a request forwarded to the
+// frontend. They differ when the frontend receives a correlation ID.
+type proxiedRequestIDs struct {
+	frontend, client string
+}
+
+type proxiedRequestIDsKey struct{}
+
+func requestIDsOf(r *http.Request) proxiedRequestIDs {
+	ids, _ := r.Context().Value(proxiedRequestIDsKey{}).(proxiedRequestIDs)
+	return ids
+}
+
 func newFrontendProxy(frontendAddr string, transport http.RoundTripper) *httputil.ReverseProxy {
 	target := &url.URL{Scheme: "http", Host: frontendAddr}
 	return &httputil.ReverseProxy{
@@ -52,24 +65,34 @@ func newFrontendProxy(frontendAddr string, transport http.RoundTripper) *httputi
 		BufferPool: &frontendBufferPool{},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestIDsOf(pr.In).frontend)
+			// The body is already read.
+			pr.Out.Header.Del("Expect")
 			if pr.Out.Header.Get("Accept-Encoding") == "" {
 				pr.Out.Header.Set("Accept-Encoding", "identity")
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
+			// A value set on the ResponseWriter before the call would not survive:
+			// ReverseProxy clears its headers after a 1xx response.
+			resp.Header.Set(reqcommon.RequestIDHeaderKey, requestIDsOf(resp.Request).client)
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			w.Header().Set(reqcommon.RequestIDHeaderKey, requestIDsOf(r).client)
 			w.(*countingResponseWriter).transportErr = err
 		},
 	}
 }
 
-func (s *Server) forwardToFrontend(ctx context.Context, r *http.Request, req *pipeline.RequestContext) {
-	out := r.WithContext(ctx)
+// forwardToFrontend proxies req to the frontend, which receives
+// frontendRequestID in x-request-id.
+func (s *Server) forwardToFrontend(ctx context.Context, r *http.Request, req *pipeline.RequestContext, frontendRequestID string) {
+	out := r.WithContext(context.WithValue(ctx, proxiedRequestIDsKey{},
+		proxiedRequestIDs{frontend: frontendRequestID, client: req.RequestID}))
+	// Callbacks read these headers concurrently, so only the proxy's copy may change.
 	out.Header = req.OriginalHeaders
-	out.Header.Set(reqcommon.RequestIDHeaderKey, req.RequestID)
 	reqcommon.SetSegmentedBody(out, [][]byte{req.OriginalBody})
 	out.TransferEncoding = nil
 	out.Trailer = nil
