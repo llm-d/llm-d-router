@@ -338,6 +338,13 @@ EOF
         "${sts_mode[@]}" --set-string "${sts_field}=${sts_count}"
     done
   done
+  # A values file carries a real YAML float, which reads as the integer below it: 1.5 would size
+  # the StatefulSet as 1 without the check on the kind of the value.
+  for sts_field in "${sts_primary}" "${sts_standby}"; do
+    "${YQ}" -n "setpath(\"${sts_field}\" | split(\".\"); 1.5)" > "${TEMP_DIR}/float.yaml"
+    assert_rejected "${sts_field} must be a whole number of at least 1" \
+      "${sts_mode[@]}" -f "${TEMP_DIR}/float.yaml"
+  done
   render "${sts_mode[@]}" --set "${sts_primary}=2" --set "${sts_standby}=3"
   # default reads false and 0 as absent, so the kind of haMode is checked before its value.
   for ha_mode in true false 3 0 invalid; do
