@@ -850,16 +850,14 @@ func TestDirector_HandleRequest(t *testing.T) {
 		}, nil, nil),
 		Score: 0.12,
 	}
-	newScoredScheduleResults := func() *fwksched.SchedulingResult {
-		return &fwksched.SchedulingResult{
-			ProfileResults: map[string]*fwksched.ProfileRunResult{
-				"testProfile": {
-					TargetEndpoints:  []fwksched.Endpoint{scoredEndpoint1, scoredEndpoint2},
-					ScoredCandidates: []fwksched.ScoredEndpoint{*scoredEndpoint1, *scoredEndpoint2, *scoredEndpoint3},
-				},
+	scoredScheduleResults := &fwksched.SchedulingResult{
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"testProfile": {
+				TargetEndpoints:  []fwksched.Endpoint{scoredEndpoint1, scoredEndpoint2},
+				ScoredCandidates: []fwksched.ScoredEndpoint{*scoredEndpoint1, *scoredEndpoint2, *scoredEndpoint3},
 			},
-			PrimaryProfileName: "testProfile",
-		}
+		},
+		PrimaryProfileName: "testProfile",
 	}
 
 	rankEndpoint := func(rank int, score float64) *fwksched.ScoredEndpoint {
@@ -1131,7 +1129,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 			},
 			mockAdmissionController: &mockAdmissionController{admitErr: nil},
 			schedulerMockSetup: func(m *mockScheduler) {
-				m.scheduleResults = newScoredScheduleResults()
+				m.scheduleResults = scoredScheduleResults
 			},
 			initialTargetModelName: model,
 			emitEndpointScores:     true,
@@ -1161,7 +1159,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 			},
 			mockAdmissionController: &mockAdmissionController{admitErr: nil},
 			schedulerMockSetup: func(m *mockScheduler) {
-				m.scheduleResults = newScoredScheduleResults()
+				m.scheduleResults = scoredScheduleResults
 			},
 			initialTargetModelName: model,
 			wantReqCtx: &RequestContext{
@@ -3871,10 +3869,12 @@ func TestDirector_ReleasesScoredCandidatesAfterPreRequest(t *testing.T) {
 	result.ProfileResults["skipped"] = nil
 	dir, ctx := newSinglePodDirector(t, result)
 	var observed int
+	var retained *fwksched.ProfileRunResult
 	dir.requestControlPlugins.WithPreRequestPlugins(&mockPreRequestPlugin{
 		name: "observe-candidates",
 		modifyFn: func(req *fwksched.InferenceRequest) {
-			observed = len(req.SchedulingResult.PrefillProfile().ScoredCandidates)
+			retained = req.SchedulingResult.PrefillProfile()
+			observed = len(retained.ScoredCandidates)
 		},
 	})
 
@@ -3891,11 +3891,14 @@ func TestDirector_ReleasesScoredCandidatesAfterPreRequest(t *testing.T) {
 	require.NoError(t, err)
 	got, err := dir.HandleRequest(ctx, reqCtx, parsed.Body)
 	require.NoError(t, err)
-	assert.Equal(t, 3, observed)
+	require.Equal(t, 3, observed)
+	assert.Len(t, retained.ScoredCandidates, 3, "a plugin retaining the profile must still see its scores")
 	assert.Len(t, got.TargetEndpointScores, 3)
 	response := got.SchedulingRequest.SchedulingResult
 	assert.Nil(t, response.ProfileResults[response.PrimaryProfileName].ScoredCandidates)
 	assert.Nil(t, response.PrefillProfile().ScoredCandidates)
+	assert.Contains(t, response.ProfileResults, "skipped")
+	assert.Nil(t, response.ProfileResults["skipped"])
 	assert.Equal(t, "pod0", response.PrimaryEndpoint().GetMetadata().ID.Name)
 	assert.Equal(t, "pod1", response.PrefillProfile().FirstEndpoint().GetMetadata().ID.Name)
 }
@@ -5497,9 +5500,16 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req", Headers: headers},
 			}
 
+			original := tt.result.ProfileResults["decode"].TargetEndpoints
 			got, err := dir.prepareRequest(ctx, reqCtx, tt.result)
 
 			require.NoError(t, err)
+			kept := tt.result.ProfileResults["decode"].TargetEndpoints
+			require.Len(t, kept, len(tt.wantTargets))
+			assert.NotSame(t, original[0], kept[0])
+			assert.Same(t, original[0].GetMetadata(), kept[0].GetMetadata())
+			assert.NotSame(t, &original[0], &kept[0],
+				"discarded rank targets must not be retained through the original slice")
 			assert.Equal(t, tt.wantEndpoint, got.TargetEndpoint)
 			assert.Equal(t, tt.wantRank, got.SchedulingRequest.Headers[routing.DataParallelRankHeader])
 			assert.Equal(t, tt.wantOverride, got.SchedulingRequest.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey])

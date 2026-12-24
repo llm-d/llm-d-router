@@ -28,6 +28,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -1084,8 +1085,8 @@ func (p *declaringPicker) Pick(_ context.Context, scored []*fwksched.ScoredEndpo
 		_, ok = candidate.Get(p.undeclared)
 		p.undeclaredReads = append(p.undeclaredReads, ok)
 	}
-	copied := *scored[1]
-	return &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{scored[0], &copied, scored[2].Endpoint}}
+	copied := *scored[0]
+	return &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{scored[1], &copied, scored[2].Endpoint}}
 }
 
 // A picker is confined to its declarations while it picks, and what it returns
@@ -1123,16 +1124,20 @@ func TestRunPickerPlugin_ScopesThePickerDeclarations(t *testing.T) {
 	if !assert.NotNil(t, result) {
 		return
 	}
-	assert.Len(t, result.TargetEndpoints, 3)
-	for i, target := range result.TargetEndpoints {
-		underlying := target
-		if scored, ok := target.(*fwksched.ScoredEndpoint); ok {
-			assert.NotSame(t, &storage[i], scored, "target must not keep the candidate array alive")
-			assert.Equal(t, storage[i].Score, scored.Score)
-			underlying = scored.Endpoint
+	require.Len(t, result.TargetEndpoints, 3)
+	for i, index := range []int{1, 0, 2} {
+		target := result.TargetEndpoints[i]
+		if i == 2 {
+			assert.Same(t, endpoints[index], target)
+			continue
 		}
-		_, ok := scores[underlying]
-		assert.True(t, ok, "target %d must carry an endpoint the scheduler scored, not a scoped wrapper", i)
+		scored, ok := target.(*fwksched.ScoredEndpoint)
+		require.True(t, ok, "target %d must preserve the picker score", i)
+		assert.Same(t, endpoints[index], scored.Endpoint)
+		assert.Equal(t, storage[index].Score, scored.Score)
+		for j := range storage {
+			assert.NotSame(t, &storage[j], scored, "target must not keep the candidate array alive")
+		}
 	}
 	assert.Len(t, result.ScoredCandidates, 3)
 	for i, candidate := range result.ScoredCandidates {

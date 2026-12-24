@@ -53,12 +53,11 @@ const (
 var _ kvevents.EventConsumer = (*InFlightLoadProducer)(nil)
 
 // pendingPrefill is a dispatched request whose prefill completion the producer
-// awaits from the KV events of the engines that decode it. It references the
-// request's prompt token slice and scheduling result and nothing else of the
-// request.
+// awaits from the KV events of the engines that decode it.
 type pendingPrefill struct {
-	requestID string
-	result    *fwksched.SchedulingResult
+	requestID      string
+	targets        map[string]fwksched.Endpoint
+	prefillProfile string
 	// endpoints are the KV-events source endpoint identifiers whose store events
 	// complete the request: the decode engines' in disaggregated serving, the
 	// prefill engine's own when the request has no other target.
@@ -286,16 +285,16 @@ func eventEndpoint(endpoint fwksched.Endpoint) string {
 // the end of the request's prefill footprint; a single engine serving both
 // phases stores the blocks as it computes them.
 func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksched.InferenceRequest,
-	result *fwksched.SchedulingResult, stamp string, ownStamp bool, targets map[string]fwksched.Endpoint,
+	prefillProfile, stamp string, ownStamp bool, targets map[string]fwksched.Endpoint,
 ) {
 	pending := &pendingPrefill{
-		requestID: request.RequestID,
-		result:    result,
-		stamp:     stamp,
-		ownStamp:  ownStamp,
-		prompt:    request.Body.TokenizedRequest.Prompts[0].TokenIDs,
+		requestID:      request.RequestID,
+		targets:        targets,
+		prefillProfile: prefillProfile,
+		stamp:          stamp,
+		ownStamp:       ownStamp,
+		prompt:         request.Body.TokenizedRequest.Prompts[0].TokenIDs,
 	}
-	prefillProfile := result.PrefillProfileName
 	var prefillAddr string
 	if prefillProfile != "" {
 		if endpoint, ok := targets[prefillProfile]; ok {
@@ -336,7 +335,10 @@ func (p *InFlightLoadProducer) ProcessEvents(ctx context.Context, source kvevent
 		}
 		for _, pending := range p.watch.lookup(source.Endpoint, *stored.SessionID) {
 			if pending.markStored(stored.Tokens, stored.BlockSize, stored.LookaheadToken) {
-				p.onPrefillComplete(ctx, pending.requestID, pending.result, signalKVEvent)
+				p.finishWatch(ctx, pending.requestID, signalKVEvent)
+				for name, endpoint := range pending.targets {
+					p.releaseAfterPrefill(pending.requestID, name, pending.prefillProfile, endpoint)
+				}
 			}
 		}
 	}
@@ -352,30 +354,17 @@ func (p *InFlightLoadProducer) Reset(ctx context.Context, source kvevents.EventS
 	return nil
 }
 
-// onPrefillComplete frees what prefill completion frees: the prefill
-// profile's entry in full, and with output tokens excluded the other
-// profiles' tokens as well. It runs once per request; a later signal for the
-// same request finds nothing pending and changes nothing.
-func (p *InFlightLoadProducer) onPrefillComplete(ctx context.Context, requestID string,
-	result *fwksched.SchedulingResult, signal string,
-) {
+func (p *InFlightLoadProducer) finishWatch(ctx context.Context, requestID, signal string) {
 	if p.prefillFromKVEvents && p.watch.remove(requestID) {
 		prefillCompletions.WithLabelValues(p.typedName.Name, signal).Inc()
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Prefill complete", "requestID", requestID, "signal", signal)
 	}
-	for profileName, profileResult := range result.ProfileResults {
-		if profileResult == nil || len(profileResult.TargetEndpoints) == 0 {
-			continue
-		}
-		endpoint := profileResult.TargetEndpoints[0]
-		if endpoint == nil || endpoint.GetMetadata() == nil {
-			continue
-		}
-		switch {
-		case profileName == result.PrefillProfileName:
-			p.release(endpoint, requestID, profileName)
-		case !p.addEstimatedOutputTokens:
-			p.releaseTokensEarly(endpoint, requestID, profileName)
-		}
+}
+
+func (p *InFlightLoadProducer) releaseAfterPrefill(requestID, profileName, prefillProfile string, endpoint fwksched.Endpoint) {
+	if profileName == prefillProfile {
+		p.release(endpoint, requestID, profileName)
+	} else if !p.addEstimatedOutputTokens {
+		p.releaseTokensEarly(endpoint, requestID, profileName)
 	}
 }
