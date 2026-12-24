@@ -24,18 +24,32 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"maps"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
+	"runtime/debug"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/yaml"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	sourcehttp "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
 )
@@ -80,6 +94,83 @@ func TestLoadConfig_Defaults(t *testing.T) {
 	wantBody := min(64*mib, def.RequestBodyMemoryLimit/2)
 	assert.Equal(t, int(wantBody), cfg.engine.MaxRequestBodySize)
 	assert.Equal(t, wantBody/mib, cfg.coordinator.Server.MaxRequestBodySize)
+}
+
+const exampleFile = "../../config/router/router.yaml"
+
+// commentedKey matches a commented key of the example file: a key of the top
+// level, of the server and epp blocks, or of the commented backend block.
+var commentedKey = regexp.MustCompile(`(?m)^( *)# ((?:  )?[a-z_]+:.*)$`)
+
+func TestLoadConfig_ExampleFile(t *testing.T) {
+	cfg, err := loadConfig(exampleFile)
+	require.NoError(t, err)
+
+	assert.Equal(t, "kv-nixl", cfg.coordinator.Pipeline.KVConnector)
+	assert.Equal(t, "/config/default-plugins.yaml", cfg.engine.ConfigFile)
+	assert.True(t, cfg.engine.AllowExperimentalPlugins)
+	assert.Equal(t, "app=my-model-server", cfg.engine.EndpointSelector.String())
+	assert.Equal(t, []int{8000}, cfg.engine.EndpointTargetPorts)
+
+	// Build rejects a step type that does not exist.
+	_, err = builder.Build(cfg.coordinator, gateway.New(config.GatewayConfig{}))
+	require.NoError(t, err)
+}
+
+// Each commented value of the example file is the default of its key: the
+// file with those values set loads the same config as the file as it is.
+func TestLoadConfig_ExampleFileDefaults(t *testing.T) {
+	// The default of server.max_request_body_size depends on the memory limit.
+	previous := debug.SetMemoryLimit(math.MaxInt64)
+	t.Cleanup(func() { debug.SetMemoryLimit(previous) })
+
+	want, err := loadConfig(exampleFile)
+	require.NoError(t, err)
+
+	body, err := os.ReadFile(exampleFile)
+	require.NoError(t, err)
+	got, err := loadConfig(writeConfig(t, commentedKey.ReplaceAllString(string(body), "$1$2")))
+	require.NoError(t, err)
+
+	opts := []cmp.Option{
+		cmpopts.EquateEmpty(),
+		cmp.AllowUnexported(routerConfig{}),
+		// The map holds the server keys that are set in the file.
+		cmpopts.IgnoreFields(routerServerConfig{}, "Coordinator"),
+		cmp.Comparer(func(a, b labels.Selector) bool { return a.String() == b.String() }),
+	}
+	assert.Empty(t, cmp.Diff(want, got, opts...))
+}
+
+// The example file lists each backend and epp key and each server key that
+// cmd/router adds, and has no server key that no config reads.
+func TestLoadConfig_ExampleFileKeys(t *testing.T) {
+	body, err := os.ReadFile(exampleFile)
+	require.NoError(t, err)
+	var file struct {
+		Server  map[string]any `json:"server"`
+		Backend map[string]any `json:"backend"`
+		EPP     map[string]any `json:"epp"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(commentedKey.ReplaceAllString(string(body), "$1$2")), &file))
+
+	routerServerKeys := configKeys(reflect.TypeFor[routerServerConfig]())
+	serverKeys := slices.Collect(maps.Keys(file.Server))
+	assert.ElementsMatch(t, configKeys(reflect.TypeFor[backendConfig]()), slices.Collect(maps.Keys(file.Backend)))
+	assert.ElementsMatch(t, configKeys(reflect.TypeFor[eppConfig]()), slices.Collect(maps.Keys(file.EPP)))
+	assert.Subset(t, serverKeys, routerServerKeys)
+	assert.Subset(t, append(routerServerKeys, configKeys(reflect.TypeFor[config.ServerConfig]())...), serverKeys)
+}
+
+// configKeys returns the config keys of the fields of structType.
+func configKeys(structType reflect.Type) []string {
+	var keys []string
+	for i := range structType.NumField() {
+		if key, _, _ := strings.Cut(structType.Field(i).Tag.Get("mapstructure"), ","); key != "" {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 // Keys without a default need an env binding, or Unmarshal skips them.
