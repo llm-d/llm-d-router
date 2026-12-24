@@ -281,31 +281,37 @@ func TestProduceMatchesMultiplePodsAndPreRequestUpdatesPlacement(t *testing.T) {
 func TestPreRequestRecordsEncodeEndpointInDisaggregatedMode(t *testing.T) {
 	encodePod := k8stypes.NamespacedName{Namespace: "default", Name: "encode-pod"}
 	prefillPod := k8stypes.NamespacedName{Namespace: "default", Name: "prefill-pod"}
+	unusedPrefillPod := k8stypes.NamespacedName{Namespace: "default", Name: "unused-prefill-pod"}
 	decodePod := k8stypes.NamespacedName{Namespace: "default", Name: "decode-pod"}
 
 	tests := []struct {
 		name     string
-		profiles map[string]k8stypes.NamespacedName
+		profiles map[string][]k8stypes.NamespacedName
 		want     k8stypes.NamespacedName
 	}{
 		{
 			name:     "encode_decode",
-			profiles: map[string]k8stypes.NamespacedName{"encode": encodePod, "decode": decodePod},
+			profiles: map[string][]k8stypes.NamespacedName{"encode": {encodePod}, "decode": {decodePod}},
 			want:     encodePod,
 		},
 		{
 			name:     "encode_prefill_decode",
-			profiles: map[string]k8stypes.NamespacedName{"encode": encodePod, "prefill": prefillPod, "decode": decodePod},
+			profiles: map[string][]k8stypes.NamespacedName{"encode": {encodePod}, "prefill": {prefillPod}, "decode": {decodePod}},
 			want:     encodePod,
 		},
 		{
 			name:     "prefill_decode",
-			profiles: map[string]k8stypes.NamespacedName{"prefill": prefillPod, "decode": decodePod},
+			profiles: map[string][]k8stypes.NamespacedName{"prefill": {prefillPod}, "decode": {decodePod}},
+			want:     prefillPod,
+		},
+		{
+			name:     "several_prefill_endpoints",
+			profiles: map[string][]k8stypes.NamespacedName{"prefill": {prefillPod, unusedPrefillPod}, "decode": {decodePod}},
 			want:     prefillPod,
 		},
 		{
 			name:     "prefill_skipped",
-			profiles: map[string]k8stypes.NamespacedName{"decode": decodePod},
+			profiles: map[string][]k8stypes.NamespacedName{"decode": {decodePod}},
 			want:     decodePod,
 		},
 	}
@@ -318,16 +324,19 @@ func TestPreRequestRecordsEncodeEndpointInDisaggregatedMode(t *testing.T) {
 				PrefillProfileName: "prefill",
 				ProfileResults:     map[string]*scheduling.ProfileRunResult{},
 			}
-			endpoints := make([]scheduling.Endpoint, 0, len(tt.profiles))
-			for profile, pod := range tt.profiles {
-				endpoint := newEndpoint(pod)
-				endpoints = append(endpoints, endpoint)
-				result.ProfileResults[profile] = &scheduling.ProfileRunResult{TargetEndpoints: []scheduling.Endpoint{endpoint}}
+			var endpoints []scheduling.Endpoint
+			for profile, pods := range tt.profiles {
+				run := &scheduling.ProfileRunResult{}
+				for _, pod := range pods {
+					run.TargetEndpoints = append(run.TargetEndpoints, newEndpoint(pod))
+				}
+				result.ProfileResults[profile] = run
+				endpoints = append(endpoints, run.TargetEndpoints...)
 			}
 
-			require.NoError(t, producer.Produce(context.Background(), request, endpoints))
-			require.NoError(t, producer.PreRequest(context.Background(), request, result))
-			producer.ResponseBody(context.Background(), request,
+			require.NoError(t, producer.Produce(t.Context(), request, endpoints))
+			require.NoError(t, producer.PreRequest(t.Context(), request, result))
+			producer.ResponseBody(t.Context(), request,
 				&fwkrh.Response{StartOfStream: true}, newEndpoint(decodePod).GetMetadata())
 
 			cache := producer.cacheSnapshot()

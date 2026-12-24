@@ -215,8 +215,8 @@ func (p *Producer) targetEncodeEndpoints(ctx context.Context, schedulingResult *
 	}
 	profileName := experimentalDefaultEncodeProfile
 	if result := schedulingResult.ProfileResults[profileName]; result == nil {
-		if prefill := schedulingResult.PrefillProfile(); prefill.FirstEndpoint() != nil {
-			return prefill.TargetEndpoints
+		if prefill := schedulingResult.PrefillProfile().FirstEndpoint(); prefill != nil {
+			return []scheduling.Endpoint{prefill}
 		}
 		log.FromContext(ctx).V(logging.DEBUG).Info("Encode profile result missing, falling back to primary profile",
 			"encodeProfile", profileName, "primaryProfile", schedulingResult.PrimaryProfileName)
