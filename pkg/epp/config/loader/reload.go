@@ -37,6 +37,8 @@ var ErrUnsupportedReload = errors.New("unsupported configuration reload")
 type Reload struct {
 	Scheduler       *scheduling.Scheduler
 	SchedulerConfig *scheduling.SchedulerConfig
+	// SchedulingProfiles are the candidate's profiles with scheduling defaults applied.
+	SchedulingProfiles []configapiv1.SchedulingProfile
 	// Apply applies the new parameters of Reconfigurable plugins. Call it once,
 	// right before the scheduler is swapped in.
 	Apply func()
@@ -82,7 +84,7 @@ func BuildReload(
 	if err != nil {
 		return nil, err
 	}
-	return &Reload{Scheduler: scheduling.NewSchedulerWithConfig(schedulerConfig), SchedulerConfig: schedulerConfig, Apply: apply}, nil
+	return &Reload{Scheduler: scheduling.NewSchedulerWithConfig(schedulerConfig), SchedulerConfig: schedulerConfig, SchedulingProfiles: candidate.SchedulingProfiles, Apply: apply}, nil
 }
 
 // pluginSpecName is the name a plugin entry is registered under.
