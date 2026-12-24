@@ -1,6 +1,6 @@
 {{/*
-Every object of one EPP and its InferencePool: rendered one time for the release, or one time for each
-role of a coordinator in the perRole topology.
+Every object of one EPP and its InferencePool but those of rbac.yaml, istio.yaml and gke.yaml: rendered one
+time for the release, or one time for each role of a coordinator in the perRole topology.
 */}}
 {{- define "llm-d-router-gateway.epp" -}}
 {{ include "llm-d-router.validations.epp" . }}
