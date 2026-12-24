@@ -41,6 +41,9 @@ type Outcome struct {
 	BlockSize int
 	// BestHolders is populated only when filtering lowered the maximum.
 	BestHolders sets.Set[fwkdl.ID]
+	// AliasMatchKey is the default key under which the producer publishes its
+	// matches as well. Empty for a producer that publishes only its own key.
+	AliasMatchKey plugin.DataKey
 }
 
 // AddHolder tracks candidates tied for the maximum before filtering.
@@ -81,11 +84,13 @@ func RecordOutcomes(request *fwksched.InferenceRequest, result *fwksched.Schedul
 				}
 			}
 		}
-		o.record(producer, role, filter, affinity, pullDecision(request, hooks, producer, role))
+		o.record(producer, role, filter, affinity, pullDecision(request, hooks, producer, role, o.AliasMatchKey))
 	}
 }
 
-func pullDecision(request *fwksched.InferenceRequest, hooks []fwkrh.PreRequest, producer, role string) attrprefix.P2PSourceDecision {
+// pullDecision returns the decision of the P2P producer that read the matches of
+// producer, under its own key or under aliasKey unless that is empty.
+func pullDecision(request *fwksched.InferenceRequest, hooks []fwkrh.PreRequest, producer, role string, aliasKey plugin.DataKey) attrprefix.P2PSourceDecision {
 	matchKey := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(producer)
 	var decision attrprefix.P2PSourceDecision
 	for _, hook := range hooks {
@@ -95,7 +100,8 @@ func pullDecision(request *fwksched.InferenceRequest, hooks []fwkrh.PreRequest, 
 		}
 		key := attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(id.Name)
 		d, ok := fwksched.ReadRequestAttribute[attrprefix.P2PSourceDecision](request, key)
-		if ok && d.PrefixMatchKey == matchKey && d.EndpointRole == role {
+		matched := d.PrefixMatchKey == matchKey || (aliasKey != (plugin.DataKey{}) && d.PrefixMatchKey == aliasKey)
+		if ok && matched && d.EndpointRole == role {
 			decision = d
 		}
 	}
