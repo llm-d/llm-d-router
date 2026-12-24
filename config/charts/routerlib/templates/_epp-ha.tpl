@@ -22,6 +22,11 @@ before the modes were named.
 {{- $mode -}}
 {{- end -}}
 
+{{/* The flag values strconv.ParseBool reads as true. */}}
+{{- define "llm-d-router.epp.trueFlagValues" -}}
+{{- list "1" "t" "T" "true" "TRUE" "True" | toYaml -}}
+{{- end -}}
+
 {{/* Resolve the EPP arguments shared by the workload and lease RBAC. */}}
 {{- define "llm-d-router.epp.flags" -}}
 {{- $epp := .Values.router.epp -}}
@@ -36,7 +41,7 @@ before the modes were named.
 {{- range $key := $booleanFlags -}}
   {{- if hasKey $flags $key -}}
     {{- $value := toString (index $flags $key) -}}
-    {{- $trueValues := list "1" "t" "T" "true" "TRUE" "True" -}}
+    {{- $trueValues := include "llm-d-router.epp.trueFlagValues" $ | fromYamlArray -}}
     {{- $falseValues := list "0" "f" "F" "false" "FALSE" "False" -}}
     {{- if not (or (has $value $trueValues) (has $value $falseValues)) -}}
       {{- fail (printf "router.epp.flags.%s must be a boolean, got %q" $key $value) -}}
@@ -91,7 +96,7 @@ set it. router.epp.haMode owns the flag, so an operator-supplied value is only e
 {{- $flags := $epp.flags | default dict -}}
 {{- if hasKey $flags "ha-enable-leader-election" -}}
 {{- $value := toString (index $flags "ha-enable-leader-election") -}}
-{{- if has $value (list "1" "t" "T" "true" "TRUE" "True") }}true{{ else }}false{{ end -}}
+{{- if has $value (include "llm-d-router.epp.trueFlagValues" $ | fromYamlArray) }}true{{ else }}false{{ end -}}
 {{- end -}}
 {{- end -}}
 
@@ -191,7 +196,7 @@ from the stored release values rather than carrying one forward into the next up
 {{- end -}}
 {{- if eq $mode "none" -}}
   {{- /*
-  Ordered by what main rendered when several of these are set at once: autoscaling ruled out leader
+  Ordered the way earlier releases resolved several of these set at once: autoscaling ruled out leader
   election whatever the flag said, and an explicit true then won over crossReplica and the replica
   count. An explicit false matches what none renders, so only true contradicts it.
   */ -}}
