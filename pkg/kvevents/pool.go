@@ -256,8 +256,9 @@ type PodDiscoveryConfig struct {
 	// Deprecated: ReplaySocketPort is ignored. Subscribers recover from the
 	// snapshot served at SnapshotSocketPort.
 	ReplaySocketPort int `json:"replaySocketPort,omitempty"`
-	// SnapshotSocketPort is the port where vLLM pods serve KV cache snapshots,
-	// offset by rank like SocketPort. Disabled when not set (0 or negative).
+	// SnapshotSocketPort is the port where vLLM or SGLang pods serve KV cache
+	// snapshots, offset by rank like SocketPort. Disabled when not set (0 or
+	// negative).
 	SnapshotSocketPort int `json:"snapshotSocketPort,omitempty"`
 	// GrpcBasePort is the base port of the engine's per-rank GetServerInfo
 	// gRPC servers, offset by rank index like SocketPort. When set, the

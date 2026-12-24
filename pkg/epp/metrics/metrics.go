@@ -131,6 +131,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdSchedulerFailuresTotal)
 		metrics.Registry.MustRegister(llmdPluginProcessingLatencies)
 		metrics.Registry.MustRegister(llmdPluginDataScopeViolations)
+		metrics.Registry.MustRegister(llmdPluginPanics)
 		metrics.Registry.MustRegister(llmdRequestProcessingLatency)
 		metrics.Registry.MustRegister(llmdResponseProcessingLatency)
 		metrics.Registry.MustRegister(llmdInferenceExtensionInfo)
@@ -138,6 +139,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlDispatchCycleDuration)
 		metrics.Registry.MustRegister(llmdFlowControlQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlQueueBytes)
+		metrics.Registry.MustRegister(llmdFlowControlOldestQueuedRequestAge)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasRecentWait)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasLastDispatch)
@@ -230,12 +232,14 @@ func Reset() {
 	llmdSchedulerFailuresTotal.Reset()
 	llmdPluginProcessingLatencies.Reset()
 	llmdPluginDataScopeViolations.Reset()
+	llmdPluginPanics.Reset()
 	llmdRequestProcessingLatency.Reset()
 	llmdResponseProcessingLatency.Reset()
 	llmdInferenceExtensionInfo.Reset()
 	llmdFlowControlRequestQueueDuration.Reset()
 	llmdFlowControlQueueSize.Reset()
 	llmdFlowControlQueueBytes.Reset()
+	llmdFlowControlOldestQueuedRequestAge.Reset()
 	flowControlWaits.Lock()
 	flowControlWaits.totals = map[string]map[int]FlowControlWaitTotals{}
 	flowControlWaits.Unlock()
@@ -663,6 +667,7 @@ const (
 	SchedulerFailureReasonAllFiltered         = "all_filtered"
 	SchedulerFailureReasonNoProfileSelected   = "no_profile_selected"
 	SchedulerFailureReasonProfileHandlerError = "profile_handler_error"
+	SchedulerFailureReasonPluginPanic         = "plugin_panic"
 )
 
 // RecordSchedulerFailure records a failed scheduling attempt with its reason.
@@ -692,6 +697,11 @@ const (
 // because the plugin did not declare the DataKey.
 func RecordPluginDataScopeViolation(extensionPoint, pluginType, pluginName, access string) {
 	llmdPluginDataScopeViolations.WithLabelValues(extensionPoint, pluginType, pluginName, access).Inc()
+}
+
+// RecordPluginPanic records a recovered panic of a plugin at an extension point.
+func RecordPluginPanic(extensionPoint, pluginType, pluginName string) {
+	llmdPluginPanics.WithLabelValues(extensionPoint, pluginType, pluginName).Inc()
 }
 
 func RecordInferenceExtensionInfo(commitSha, buildRef string) {
@@ -879,6 +889,17 @@ func AddFlowControlQueueBytes(fairnessID, priority, inferencePool, modelName, ta
 func SubFlowControlQueueBytes(fairnessID, priority, inferencePool, modelName, targetModelName string, bytes uint64) {
 	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	llmdFlowControlQueueBytes.WithLabelValues(fairnessID, priority, inferencePool, modelName, targetModelName).Sub(float64(bytes))
+}
+
+// RecordFlowControlOldestQueuedRequestAge sets how long the oldest request still queued in a priority band has
+// waited; 0 when the band holds none.
+func RecordFlowControlOldestQueuedRequestAge(priority, inferencePool string, age time.Duration) {
+	llmdFlowControlOldestQueuedRequestAge.WithLabelValues(priority, inferencePool).Set(age.Seconds())
+}
+
+// DeleteFlowControlOldestQueuedRequestAge removes the gauge of a band that no longer exists.
+func DeleteFlowControlOldestQueuedRequestAge(priority, inferencePool string) {
+	llmdFlowControlOldestQueuedRequestAge.DeleteLabelValues(priority, inferencePool)
 }
 
 // RecordFlowControlPoolSaturation records the current saturation level for an inference pool

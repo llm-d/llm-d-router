@@ -23,9 +23,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -172,4 +174,35 @@ func TestPrecisePrefixProducer_PeekPrefixMatch_UnsupportedIndexBackendReturnsNot
 	assert.False(t, supported, "CostAwareMemoryIndex does not implement KeyPeeker and must signal unsupported")
 	assert.Zero(t, matched)
 	assert.Equal(t, 16, blockSize)
+}
+
+func TestProduce_DefaultKeyAliasPublishesPromptBlockHashes(t *testing.T) {
+	t.Parallel()
+
+	p := newProducerWithIndexer(t.Context(), &fakeKVCacheIndexer{
+		computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+			return []kvblock.BlockHash{1, 2}, nil
+		},
+		matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+			return nil, nil
+		},
+	})
+
+	p.EnableDefaultKeyAlias(attrprefix.PrefixCacheMatchInfoDataKey)
+	require.Contains(t, p.Produces(), attrprefix.PromptBlockHashesDataKey)
+	req := tokenizedRequest("alias", 2*testBlockSize)
+	require.NoError(t, p.Produce(t.Context(), req, freshEndpoints()))
+	own, ok := attrprefix.ReadPromptBlockHashes(req, p.promptHashesDK)
+	require.True(t, ok)
+	alias, ok := attrprefix.ReadPromptBlockHashes(req, attrprefix.PromptBlockHashesDataKey)
+	require.True(t, ok)
+	assert.Equal(t, []uint64{1, 2}, alias.Hashes)
+	assert.Equal(t, own, alias)
+
+	p.EnableDefaultKeyAlias(plugin.DataKey{})
+	require.NotContains(t, p.Produces(), attrprefix.PromptBlockHashesDataKey)
+	req = tokenizedRequest("no-alias", 2*testBlockSize)
+	require.NoError(t, p.Produce(t.Context(), req, freshEndpoints()))
+	_, ok = attrprefix.ReadPromptBlockHashes(req, attrprefix.PromptBlockHashesDataKey)
+	assert.False(t, ok)
 }
