@@ -253,9 +253,23 @@ func TestLogMetrics(t *testing.T) {
 		Level: slog.LevelInfo,
 	})
 	logrLogger := logr.FromSlogHandler(handler)
-	log.SetLogger(logrLogger)
 
-	ctx := context.Background()
+	// logMetrics reads the package-level metrics, which keep counting across
+	// runs in one process (-count=N). Use fresh ones for this test.
+	savedAdmissions, savedEvictions, savedRequests := Admissions, Evictions, LookupRequests
+	savedHits, savedLatency, savedMaxPod := LookupHits, LookupLatency, MaxPodHitCount
+	t.Cleanup(func() {
+		Admissions, Evictions, LookupRequests = savedAdmissions, savedEvictions, savedRequests
+		LookupHits, LookupLatency, MaxPodHitCount = savedHits, savedLatency, savedMaxPod
+	})
+	Admissions = prometheus.NewCounter(prometheus.CounterOpts{Name: "admissions"})
+	Evictions = prometheus.NewCounter(prometheus.CounterOpts{Name: "evictions"})
+	LookupRequests = prometheus.NewCounter(prometheus.CounterOpts{Name: "lookups"})
+	LookupHits = prometheus.NewCounter(prometheus.CounterOpts{Name: "hits"})
+	LookupLatency = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "latency", Buckets: prometheus.DefBuckets})
+	MaxPodHitCount = prometheus.NewCounter(prometheus.CounterOpts{Name: "max_pod_hit"})
+
+	ctx := log.IntoContext(context.Background(), logrLogger)
 
 	t.Run("no_latency", func(t *testing.T) {
 		// Reset buffer
