@@ -103,9 +103,9 @@ type Config struct {
 
 // DefaultConfig is decoded over by the factory.
 //
-// A two-minute half-life retains roughly the newer of the last three minutes and
-// 100 observations at low per-endpoint rates. At higher rates it retains more than
-// that: 1.44 x requests-per-minute x half-life effective observations.
+// Up to about 0.55 requests/s per endpoint, a 2m half-life holds about as much as
+// the last three minutes of traffic; faster than that, it holds more than 100
+// observations.
 var DefaultConfig = Config{
 	IntervalDuration:        "1s",
 	DecayHalfLife:           "2m",

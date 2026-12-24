@@ -51,7 +51,7 @@ above the most-loaded bucket:   the last observed slope is extended
 backwards instead would predict a draining-but-still-loaded endpoint at its idle latency, so it would
 win every decision it appeared in.
 
-**Why the curve is fitted monotone.** A bucket measuring lower latency than a less-loaded one is noise, whether the noisy point is the less-loaded bucket (common while the endpoint warms up) or a more-loaded one. The bucket P50s are fitted to a non-decreasing curve by weighted isotonic regression (pool-adjacent-violators) with each bucket's `Requests` as weight, so the curve reacts to load without pinning every later point to one noisy bucket.
+**Why the curve is fitted monotone.** When a bucket measures lower latency than a less-loaded one, one of the two is noise, often the less-loaded bucket while the endpoint warms up. The bucket P50s are fitted to a non-decreasing curve by weighted isotonic regression (pool-adjacent-violators) with each bucket's `Requests` as weight, so the curve reacts to load without pinning every later point to one noisy bucket.
 
 **Why a narrow segment is not interpolated across.** Two buckets separated by less than
 `minInflightGap` slope on noise, so the nearer bucket's P50 stands in for the slope.
