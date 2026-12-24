@@ -696,38 +696,50 @@ func TestProduce_PassthroughBackend(t *testing.T) {
 	})
 }
 
+// exactTokenPlugins returns a plugin for each backend that publishes the exact
+// tokens of a native generate prompt.
+func exactTokenPlugins() []*Plugin {
+	return []*Plugin{
+		{backendName: BackendPassthrough, backend: passthroughBackend{}},
+		{backendName: BackendVLLM, backend: renderBackend{tk: &mockTokenizer{
+			renderFunc: func(fwkrequest.RequestPayload) ([][]uint32, [][]tokenizerTypes.Offset, error) {
+				return [][]uint32{{1, 2, 3, 4, 5}}, nil, nil
+			},
+		}}},
+	}
+}
+
+// produceGRPC parses a gRPC generate request and returns the TokenizedRequest
+// that p attaches to it.
+func produceGRPC(t *testing.T, p *Plugin, parser fwkrh.Parser, path string, msg proto.Message) *fwkrequest.TokenizedRequest {
+	t.Helper()
+	framed, err := grpcframe.MarshalProto(msg)
+	require.NoError(t, err)
+	parsed, err := parser.ParseRequest(t.Context(), framed, map[string]string{":path": path})
+	require.NoError(t, err)
+
+	req := &scheduling.InferenceRequest{Body: parsed.Body}
+	require.NoError(t, p.Produce(t.Context(), req, nil))
+	return req.Body.TokenizedRequest
+}
+
 // TestProduce_GRPCTruncatePromptTokens asserts a gRPC generate request with
 // truncate_prompt_tokens yields no tokens on the vllm and passthrough backends:
 // vLLM serves only the last tokens of the prompt, so neither the request's token
-// IDs nor a render of its text match the prompt the engine computes. Its
-// multimodal features are kept.
+// IDs nor a render of its text match the prompt the engine computes.
 func TestProduce_GRPCTruncatePromptTokens(t *testing.T) {
-	tokenIDs := &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4, 5}}}
-	image := &vllmpb.MediaItem{
-		Modality: vllmpb.Modality_MODALITY_IMAGE,
-		Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
-			Identifier: "img-hash", Offset: 1, Length: 2,
-		}},
-	}
 	tests := map[string]struct {
 		parser fwkrh.Parser
 		path   string
 		req    proto.Message
-		// wantFeatures is the feature count of the prompt; 0 means no TokenizedRequest.
-		wantFeatures int
 	}{
 		"token_ids": {
 			parser: vllminference.NewVllmInferenceParser(),
 			path:   vllmpb.Inference_Generate_FullMethodName,
-			req:    &vllmpb.GenerateRequest{Prompt: tokenIDs, TruncatePromptTokens: 3},
-		},
-		"token_ids_image": {
-			parser: vllminference.NewVllmInferenceParser(),
-			path:   vllmpb.Inference_Generate_FullMethodName,
 			req: &vllmpb.GenerateRequest{
-				Prompt: tokenIDs, Media: []*vllmpb.MediaItem{image}, TruncatePromptTokens: 3,
+				Prompt:               &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4, 5}}},
+				TruncatePromptTokens: 3,
 			},
-			wantFeatures: 1,
 		},
 		"text": {
 			parser: vllminference.NewVllmInferenceParser(),
@@ -745,37 +757,36 @@ func TestProduce_GRPCTruncatePromptTokens(t *testing.T) {
 			},
 		},
 	}
-	backends := map[string]tokenInputProducer{
-		BackendPassthrough: passthroughBackend{},
-		BackendVLLM: renderBackend{tk: &mockTokenizer{
-			renderFunc: func(fwkrequest.RequestPayload) ([][]uint32, [][]tokenizerTypes.Offset, error) {
-				return [][]uint32{{1, 2, 3, 4, 5}}, nil, nil
-			},
-		}},
-	}
-	for backendName, backend := range backends {
+	for _, p := range exactTokenPlugins() {
 		for name, tc := range tests {
-			t.Run(backendName+"_"+name, func(t *testing.T) {
-				framed, err := grpcframe.MarshalProto(tc.req)
-				require.NoError(t, err)
-				parsed, err := tc.parser.ParseRequest(t.Context(), framed, map[string]string{":path": tc.path})
-				require.NoError(t, err)
-
-				p := &Plugin{backend: backend, backendName: backendName}
-				req := &scheduling.InferenceRequest{Body: parsed.Body}
-				require.NoError(t, p.Produce(t.Context(), req, nil))
-
-				tp := req.Body.TokenizedRequest
-				if tc.wantFeatures == 0 {
-					assert.Nil(t, tp)
-					return
-				}
-				require.NotNil(t, tp)
-				assert.Zero(t, tp.TokenCount())
-				require.Len(t, tp.Prompts, 1)
-				assert.Len(t, tp.Prompts[0].MultiModalFeatures, tc.wantFeatures)
+			t.Run(p.backendName+"_"+name, func(t *testing.T) {
+				assert.Nil(t, produceGRPC(t, p, tc.parser, tc.path, tc.req))
 			})
 		}
+	}
+}
+
+// TestProduce_GRPCTruncatePromptTokensKeepsFeatures asserts the multimodal
+// features of a truncated prompt are kept without its tokens.
+func TestProduce_GRPCTruncatePromptTokensKeepsFeatures(t *testing.T) {
+	msg := &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4, 5}}},
+		Media: []*vllmpb.MediaItem{{
+			Modality: vllmpb.Modality_MODALITY_IMAGE,
+			Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: "img-hash", Offset: 1, Length: 2,
+			}},
+		}},
+		TruncatePromptTokens: 3,
+	}
+	for _, p := range exactTokenPlugins() {
+		t.Run(p.backendName, func(t *testing.T) {
+			tp := produceGRPC(t, p, vllminference.NewVllmInferenceParser(), vllmpb.Inference_Generate_FullMethodName, msg)
+			require.NotNil(t, tp)
+			assert.Zero(t, tp.TokenCount())
+			require.Len(t, tp.Prompts, 1)
+			assert.Len(t, tp.Prompts[0].MultiModalFeatures, 1)
+		})
 	}
 }
 
