@@ -191,9 +191,9 @@ ServiceMonitor that reads it must use this helper.
 {{- .Values.router.monitoring.prometheus.auth.secretName | default (printf "%s-metrics-reader-secret" (include "llm-d-router.baseName" .)) -}}
 {{- end -}}
 
-{{/* Headless Service for Envoy endpoint discovery: active-active EPP pods, or the EPP of one coordinator role. */}}
+{{/* Headless Service for Envoy endpoint discovery: active-active EPP pods, or in the standalone chart the EPP of one coordinator role. */}}
 {{- define "llm-d-router.proxy.discoveryServiceName" -}}
-{{- if (.Values.router.coordinator | default dict).eppRole -}}
+{{- if and (.Values.router.coordinator | default dict).eppRole (eq (include "llm-d-router.isStandaloneChart" .) "true") -}}
 {{- printf "%s-discovery" (include "llm-d-router.name" .) -}}
 {{- else -}}
 {{- $proxy := .Values.router.proxy | default dict -}}
@@ -1276,9 +1276,10 @@ behind a coordinator or the llm-d-router-linked chart is in the disaggregated mo
 
 {{/*
 The per-role EPPs of the perRole topology, as a list of {role, name, cluster, host, epp}: name is the
-release name that the EPP renders under, cluster its Envoy cluster, host its discovery Service and epp its
-router.epp values. The decode EPP is the last and takes the calls without a profile header, so its cluster
-is ext_proc. Empty in the single topology.
+release name that the EPP renders under and the name of its InferencePool, cluster its Envoy cluster, host
+its discovery Service, which only the standalone chart has, and epp its router.epp values. The decode EPP is
+the last and takes the calls without a profile header, so its cluster is ext_proc. Empty in the single
+topology.
 */}}
 {{- define "llm-d-router.coordinator.roleEPPs" -}}
 {{- $out := list -}}
@@ -1286,11 +1287,13 @@ is ext_proc. Empty in the single topology.
 {{- range $role := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
   {{- /* The base is cut so that the name has at most 40 characters, the limit of llm-d-router.name. */ -}}
   {{- $name := printf "%s-%s" (include "llm-d-router.baseName" $ | trunc (int (sub 39 (len $role))) | trimSuffix "-") $role -}}
-  {{- $context := dict "Release" (dict "Name" $name) "Values" (dict "router" (dict "coordinator" (dict "eppRole" $role))) -}}
-  {{- $host := printf "%s.%s.svc.%s" (include "llm-d-router.proxy.discoveryServiceName" $context) $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local") -}}
+  {{- $router := include "llm-d-router.coordinator.roleRouter" (dict "root" $ "role" $role) | fromYaml -}}
   {{- $cluster := ternary "ext_proc" (printf "ext_proc_%s" $role) (eq $role "decode") -}}
-  {{- $epp := (include "llm-d-router.coordinator.roleRouter" (dict "root" $ "role" $role) | fromYaml).epp -}}
-  {{- $out = append $out (dict "role" $role "name" $name "cluster" $cluster "host" $host "epp" $epp) -}}
+  {{- $roleEPP := dict "role" $role "name" $name "cluster" $cluster "epp" $router.epp -}}
+  {{- with include "llm-d-router.proxy.discoveryServiceName" (dict "Release" (dict "Name" $name) "Values" (dict "router" $router)) -}}
+    {{- $_ := set $roleEPP "host" (printf "%s.%s.svc.%s" . $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local")) -}}
+  {{- end -}}
+  {{- $out = append $out $roleEPP -}}
 {{- end -}}
 {{- end -}}
 {{- toYaml $out -}}
@@ -1634,8 +1637,8 @@ Coordinator validations.
     {{- fail (printf ".Values.router.coordinator.eppTopology must be one of [single, perRole], got %q" $topology) -}}
   {{- end -}}
   {{- $perRole := eq $topology "perRole" -}}
-  {{- if and $perRole (not $standalone) -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole is supported only in the llm-d-router-standalone chart: the gateway chart renders one EPP and one InferencePool" -}}
+  {{- if and $perRole (dig "istio" "destinationRule" "host" "" (.Values.provider | default dict)) -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.istio.destinationRule.host: the chart renders one DestinationRule for each EPP" -}}
   {{- end -}}
   {{- if and $perRole (include "llm-d-router.coordinator.omniStagePath" .) -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support an omni-stage step in config.pipeline.steps: the config of a per-role EPP does not allow the path of the omni-stage calls" -}}
@@ -1644,7 +1647,7 @@ Coordinator validations.
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.proxy.priorityRouting: the proxy reaches each per-role EPP through its discovery Service" -}}
   {{- end -}}
   {{- if and $perRole (include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict).enabled -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.gke.preferredBackends: the proxy reaches each per-role EPP through its discovery Service" -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.gke.preferredBackends: the chart renders the preferred and default backends of one EPP only" -}}
   {{- end -}}
   {{- if and $perRole (dig "monitoring" "prometheus" "auth" "secretName" "" .Values.router) -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.monitoring.prometheus.auth.secretName: the chart renders one metrics Secret for each EPP" -}}

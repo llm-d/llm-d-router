@@ -20,15 +20,21 @@
 {{- /*
 Without a coordinator, one route sends every request to the pool. With a coordinator, that route sends
 the client requests to the coordinator, and one route for each profile header value sends the
-coordinator's calls to the pool. A header match has precedence over the same path without it. The
-profiles have separate routes because an HTTPRoute holds at most 128 matches.
+coordinator's calls to the pool: in the perRole topology the pool of the role, and the decode pool for a
+role that is not enabled. A header match has precedence over the same path without it. The profiles have
+separate routes because an HTTPRoute holds at most 128 matches.
 */}}
-{{- $routes := list (dict "name" .Release.Name "headers" $headerMatches) }}
+{{- $rolePools := dict }}
+{{- range include "llm-d-router.coordinator.roleEPPs" . | fromYamlArray }}
+  {{- $_ := set $rolePools .role .name }}
+{{- end }}
+{{- $defaultPool := $rolePools.decode | default .Release.Name }}
+{{- $routes := list (dict "name" .Release.Name "pool" $defaultPool "headers" $headerMatches) }}
 {{- if eq (include "llm-d-router.coordinator.enabled" .) "true" }}
   {{- $_ := set (first $routes) "service" (include "llm-d-router.coordinatorName" .) }}
   {{- $_ = set (first $routes) "port" (include "llm-d-router.coordinator.port" .) }}
   {{- range $profile := include "llm-d-router.coordinator.callProfiles" . | fromYamlArray }}
-    {{- $routes = append $routes (dict "name" (printf "%s-%s" $.Release.Name $profile) "headers" (merge (dict "x-llm-d-epp-profile" $profile) $headerMatches)) }}
+    {{- $routes = append $routes (dict "name" (printf "%s-%s" $.Release.Name $profile) "pool" (index $rolePools $profile | default $defaultPool) "headers" (merge (dict "x-llm-d-epp-profile" $profile) $headerMatches)) }}
   {{- end }}
 {{- end }}
 {{- range $route := $routes }}
@@ -58,7 +64,7 @@ spec:
     {{- else }}
     - group: inference.networking.k8s.io
       kind: InferencePool
-      name: {{ $.Release.Name }}
+      name: {{ $route.pool }}
     {{- end }}
     matches:
     {{- range $clientHTTPPaths }}

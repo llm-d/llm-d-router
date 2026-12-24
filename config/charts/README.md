@@ -1346,7 +1346,7 @@ The coordinator sets the `x-llm-d-epp-profile` header to the role of each call: 
 
 | | `single` | `perRole` |
 | :--- | :--- | :--- |
-| EPPs | The EPP of the release, `<release>-epp`. It runs the scheduling profile that the header names. | One for each enabled role, `<release>-<role>-epp`. The proxy sends a call to the EPP of the role that the header names. The release has no EPP of its own. |
+| EPPs | The EPP of the release, `<release>-epp`. It runs the scheduling profile that the header names. | One for each enabled role, `<release>-<role>-epp`. The proxy, or in the gateway chart the `HTTPRoute` of the role, sends a call to the EPP of the role that the header names. The release has no EPP of its own. |
 | Pods | One pool, `router.modelServers.matchLabels`, holds the pods of every role. | The pool of each EPP is `router.modelServers.matchLabels` plus `roles.<role>.matchLabels`. |
 | Call without the header | The `decode` profile. | The decode EPP. |
 
@@ -1354,7 +1354,7 @@ In the two topologies, each profile of the built-in EPP config keeps the pods wh
 
 The built-in decode profile also accepts pods labeled `prefill-decode` or `encode-prefill-decode`, and pods without the label, but the default `perRole` decode pool holds only pods labeled `decode`. Before you switch such a release to `perRole`, label these pods `decode`, or set `llm-d.ai/role: null` in `roles.decode.matchLabels`. The `null` puts every pod that matches `router.modelServers.matchLabels` in the decode pool, and the built-in decode profile then keeps the pods that fit the role.
 
-Each per-role EPP renders as the EPP of a release named `<release>-<role>`, with the `router` values of the release and the `epp` map of the role. The chart cuts the `<release>` part so that this name has 40 characters or fewer. The proxy resolves the EPP pods through a headless Service, `<release>-<role>-epp-discovery`. The `perRole` topology requires the role of each `encode` or `prefill` step, also with a custom EPP config. It is supported only in the standalone chart. It does not support an `omni-stage` step, `router.proxy.priorityRouting`, `provider.gke.preferredBackends` or `router.monitoring.prometheus.auth.secretName`. With `router.inferencePool.create=true`, each role has an `InferencePool` named `<release>-<role>`, and each `router.inferenceObjectives` entry renders one `llm-d.ai/v1` `InferenceObjective` whose `poolRefs` name these pools.
+Each per-role EPP renders as the EPP of a release named `<release>-<role>`, with the `router` values of the release and the `epp` map of the role. The chart cuts the `<release>` part so that this name has 40 characters or fewer. In the standalone chart, the proxy resolves the EPP pods through a headless Service, `<release>-<role>-epp-discovery`. The `perRole` topology requires the role of each `encode` or `prefill` step, also with a custom EPP config. It does not support an `omni-stage` step, `router.proxy.priorityRouting`, `provider.gke.preferredBackends`, `provider.istio.destinationRule.host` or `router.monitoring.prometheus.auth.secretName`. With `router.inferencePool.create=true`, each role has an `InferencePool` named `<release>-<role>`, and each `router.inferenceObjectives` entry renders one `llm-d.ai/v1` `InferenceObjective` whose `poolRefs` name these pools.
 
 A change of the topology on an installed release deletes the EPPs of the old topology and creates the new ones, which interrupts traffic.
 
@@ -1414,9 +1414,9 @@ With `httpRoute.create: true`, the chart renders these `HTTPRoute` objects, all 
 | `HTTPRoute` | Requests | Backend |
 | :--- | :--- | :--- |
 | `<release>` | Client requests. | The `<release>-coordinator` Service |
-| `<release>-<profile>` | Calls of the coordinator, matched by the `x-llm-d-epp-profile` header. One route for each role, and one for the `profile` of each `omni-stage` step, which must be valid in an object name. | The `InferencePool` of the release |
+| `<release>-<profile>` | Calls of the coordinator, matched by the `x-llm-d-epp-profile` header. One route for each role, and one for the `profile` of each `omni-stage` step, which must be valid in an object name. | The `InferencePool` of the release. With `eppTopology: perRole`, the pool of the role, `<release>-<role>`, and the decode pool for a role that is not enabled. |
 
-Without `httpRoute.create`, create equal routes. A call whose profile has no route matches the client route and goes back to the coordinator.
+Without `httpRoute.create`, create equal routes. With `eppTopology: perRole` and `router.inferencePool.create: false`, create an `InferencePool` named `<release>-<role>` for each enabled role. A call whose profile has no route matches the client route and goes back to the coordinator.
 
 In the two charts, an `omni-stage` step adds its path, `/v1/run`, to the built-in EPP config and to the generated routes. With a custom EPP config, add the path to `requestHandler.httpAllowedPaths`.
 

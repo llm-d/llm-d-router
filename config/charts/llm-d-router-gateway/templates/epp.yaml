@@ -1,13 +1,9 @@
-{{ include "llm-d-router.validations.epp" $ }}
+{{ include "llm-d-router.validations.coordinator" . }}
 {{ include "llm-d-router.coordinator" . }}
-{{ include "llm-d-router.inferencepool-resource" . }}
-{{ include "llm-d-epp.config" . }}
-{{ include "llm-d-epp.deployment" . }}
-{{ include "llm-d-epp.hpa" . }}
-{{ include "llm-d-epp.latency-predictor-deployment" . }}
-{{ include "llm-d-epp.latency-predictor-service" . }}
-{{ include "llm-d-epp.leader-election-rbac" . }}
-{{ include "llm-d-epp.sa-token-secret" . }}
-{{ include "llm-d-epp.service" . }}
-{{ include "llm-d-epp.service-monitor" . }}
-{{ include "llm-d-epp.pod-disruption-budget" . }}
+{{- if and (include "llm-d-router.coordinator.roleEPPs" . | fromYamlArray) (ne .Values.router.inferencePool.create false) }}
+---
+{{- /* The release has no pool of its own: its objectives name the pool of each role. */}}
+{{ include "llm-d-router.inferenceobjective-resource" . }}
+{{- end }}
+---
+{{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-gateway.epp") }}

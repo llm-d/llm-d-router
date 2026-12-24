@@ -1,4 +1,4 @@
-{{- if eq .Values.provider.name "istio" }}
+{{- define "llm-d-router-gateway.istio" -}}
 {{- $istio := (index .Values "provider" "istio") | default (dict) -}}
 {{- $dr := (index $istio "destinationRule") | default (dict) -}}
 
@@ -16,4 +16,7 @@ spec:
     connectionPool:
       {{- . | toYaml | nindent 6 }}
     {{- end }}
+{{- end -}}
+{{- if eq .Values.provider.name "istio" }}
+{{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-gateway.istio") }}
 {{- end }}
