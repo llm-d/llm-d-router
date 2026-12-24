@@ -272,7 +272,10 @@ func (s *Scorer) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoi
 		}
 	}
 
-	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
+	// Per-candidate lines are TRACE: one per candidate per request is
+	// O(endpoints) on the request path, which at a hundred endpoints is more log
+	// than the rest of the process produces.
+	if debugLogger := log.FromContext(ctx).V(logutil.TRACE); debugLogger.Enabled() {
 		for i, endpoint := range endpoints {
 			if endpoint == nil || endpoint.GetMetadata() == nil {
 				continue
