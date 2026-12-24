@@ -188,9 +188,19 @@ func TestProduce_DefaultKeyAliasPublishesPromptBlockHashes(t *testing.T) {
 		},
 	})
 
+	require.NotContains(t, p.Produces(), attrprefix.PromptBlockHashesDataKey)
+	req := tokenizedRequest("no-alias", 2*testBlockSize)
+	require.NoError(t, p.Produce(t.Context(), req, freshEndpoints()))
+	_, ok := attrprefix.ReadPromptBlockHashes(req, attrprefix.PromptBlockHashesDataKey)
+	assert.False(t, ok)
+
+	// The engine turns the match info alias off when no plugin reads it. The
+	// hashes stay readable under their default key.
 	p.EnableDefaultKeyAlias(attrprefix.PrefixCacheMatchInfoDataKey)
+	p.EnableDefaultKeyAlias(plugin.DataKey{})
+	require.NotContains(t, p.Produces(), attrprefix.PrefixCacheMatchInfoDataKey)
 	require.Contains(t, p.Produces(), attrprefix.PromptBlockHashesDataKey)
-	req := tokenizedRequest("alias", 2*testBlockSize)
+	req = tokenizedRequest("alias", 2*testBlockSize)
 	require.NoError(t, p.Produce(t.Context(), req, freshEndpoints()))
 	own, ok := attrprefix.ReadPromptBlockHashes(req, p.promptHashesDK)
 	require.True(t, ok)
@@ -198,11 +208,4 @@ func TestProduce_DefaultKeyAliasPublishesPromptBlockHashes(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []uint64{1, 2}, alias.Hashes)
 	assert.Equal(t, own, alias)
-
-	p.EnableDefaultKeyAlias(plugin.DataKey{})
-	require.NotContains(t, p.Produces(), attrprefix.PromptBlockHashesDataKey)
-	req = tokenizedRequest("no-alias", 2*testBlockSize)
-	require.NoError(t, p.Produce(t.Context(), req, freshEndpoints()))
-	_, ok = attrprefix.ReadPromptBlockHashes(req, attrprefix.PromptBlockHashesDataKey)
-	assert.False(t, ok)
 }
