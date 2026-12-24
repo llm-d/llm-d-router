@@ -138,8 +138,9 @@ publisher that reports a failed state is asked again only after it restarts
 with a new identity, and one that reports it is busy is asked again within the
 same load. A gap in the live stream clears the pod's indexed state before the
 load, so a failed load after a gap leaves the pod to rebuild from live events.
-A snapshot that loads replaces that state. `replaySocketPort` is deprecated and
-ignored.
+Once an SGLang publisher has reported a failed state, no load follows a gap, and
+the pod keeps its indexed state. A snapshot that loads replaces that state.
+`replaySocketPort` is deprecated and ignored.
 
 An SGLang subscriber loads the snapshot as soon as it connects. Once the live
 stream has been silent for 5 seconds, the subscriber also asks the snapshot

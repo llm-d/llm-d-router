@@ -83,7 +83,8 @@ const snapshotRequest = "snapshot"
 const cursorRequest = "cursor"
 
 var (
-	// Both come with the identity of the publisher that answered.
+	// Both come with the identity of the publisher that answered, and
+	// errSnapshotFailed with its cursor.
 	errSnapshotFailed = errors.New("publisher cannot serve a snapshot until it restarts")
 	errSnapshotBusy   = errors.New("snapshot publisher busy")
 )
@@ -149,7 +150,7 @@ func (z *zmqSubscriber) requestChunkedSnapshot(
 			return 0, chunk.PublisherID, nil, errSnapshotBusy
 		}
 		if chunk.Status != SnapshotOK {
-			return 0, chunk.PublisherID, nil, errSnapshotFailed
+			return chunk.Cut, chunk.PublisherID, nil, errSnapshotFailed
 		}
 		if index == 0 {
 			if chunk.Total < 1 {

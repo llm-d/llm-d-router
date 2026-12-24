@@ -104,9 +104,10 @@ type zmqSubscriber struct {
 	lastFrameAt time.Time
 	// cursorAhead is a cursor beyond lastSeq that a poll found, -1 for none.
 	cursorAhead int64
-	// countedCursor is the cursor up to which a poll last counted missed
-	// batches. Without a snapshot they stay missed.
-	countedCursor uint64
+	// countedCursor is the publisher's cursor through which batches are
+	// accounted for: counted as missed by a poll, or published before a failed
+	// publisher's first reply. -1 is none.
+	countedCursor int64
 	// cursorFailing is set from a failed cursor poll until one succeeds, so a
 	// run of failures is logged once.
 	cursorFailing bool
@@ -138,6 +139,7 @@ func newZMQSubscriber(
 		topicFilter:      topicFilter,
 		replayTimers:     (replayTimers{}).withDefaults(),
 		cursorAhead:      -1,
+		countedCursor:    -1,
 	}
 }
 
@@ -336,6 +338,9 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			z.lastReplayFailure = time.Time{}
 			snapshotAttempted = true
 			z.requestSnapshot(ctx, topic, false)
+			// Gaps in the new stream are measured from this frame. A failed
+			// reply's cursor can be past frames that are still to arrive.
+			z.countedCursor = -1
 		} else if z.takeResync() {
 			logger.Info("Rebuilding endpoint state for consumers that requested a resync",
 				"lastSeq", z.lastSeq, "lastLiveSeq", z.lastLiveSeq, "endpoint", z.endpoint)
@@ -347,6 +352,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			continue
 		}
 		prevLiveSeq, hadLiveSeq := z.lastLiveSeq, z.hasLastLiveSeq
+		seen, known := z.countedThrough()
 		z.lastLiveSeq = seq
 		z.hasLastLiveSeq = true
 
@@ -399,6 +405,10 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			if !rebuilt {
 				// Without a base the pod is indexed from live events alone,
 				// as it is without a snapshot endpoint.
+				if !snapshotAttempted && z.snapshotsFailed() && known && seq > seen+1 {
+					metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
+					metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - seen - 1))
+				}
 				z.setLiveOnly(true)
 				z.addTask(ctx, topic, seq, payload)
 				continue
@@ -546,15 +556,32 @@ func (z *zmqSubscriber) snapshotsFailed() bool {
 
 // markSnapshotFailed holds off snapshot requests to publisherID. A stream
 // whose publisher is not known yet takes this one, so a different identity
-// later shows as a restart.
-func (z *zmqSubscriber) markSnapshotFailed(publisherID []byte) {
+// later shows as a restart. Gaps in a stream without a known sequence are
+// measured from cut, the publisher's cursor.
+func (z *zmqSubscriber) markSnapshotFailed(publisherID []byte, cut int64) {
 	if z.publisherID == nil {
 		z.publisherID = bytes.Clone(publisherID)
 	}
-	if !bytes.Equal(publisherID, z.failedPublisher) {
-		z.countedCursor = 0
-	}
 	z.failedPublisher = bytes.Clone(publisherID)
+	if _, known := z.countedThrough(); !known && cut >= 0 {
+		z.countedCursor = cut
+	}
+}
+
+// countedThrough returns the sequence through which the batches of the live
+// stream's publisher are accounted for, and whether there is one.
+func (z *zmqSubscriber) countedThrough() (uint64, bool) {
+	seq, known := uint64(0), false
+	if z.countedCursor >= 0 {
+		seq, known = uint64(z.countedCursor), true
+	}
+	if z.hasLastSeq {
+		seq, known = max(seq, z.lastSeq), true
+	}
+	if z.hasLastLiveSeq {
+		seq, known = max(seq, z.lastLiveSeq), true
+	}
+	return seq, known
 }
 
 // setLiveOnly moves LiveOnlySubscribers when liveOnly changes.
@@ -605,13 +632,13 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 		z.resetForSource(topic)
 		z.lastSeq, z.hasLastSeq, z.hasLastLiveSeq = 0, false, false
 		z.publisherID = nil
-		z.cursorAhead = -1
+		z.cursorAhead, z.countedCursor = -1, -1
 		z.lastReplayFailure = time.Time{}
 		z.requestSnapshot(ctx, topic, false)
 		return false
 	}
 	if state.Status != SnapshotOK && state.Status != SnapshotBusy {
-		z.markSnapshotFailed(state.PublisherID)
+		z.markSnapshotFailed(state.PublisherID, state.Cut)
 		failed = true
 	}
 	if !failed && state.Status != SnapshotOK {
@@ -632,10 +659,10 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 		}
 		return false
 	}
-	// Without a snapshot base, gaps are measured from the last live frame.
 	seen, known := z.lastSeq, z.hasLastSeq
 	if failed {
-		seen, known = max(z.lastLiveSeq, z.countedCursor), z.hasLastLiveSeq
+		// No snapshot replaces the base, so each gap is measured from the last one.
+		seen, known = z.countedThrough()
 	}
 	if !known || state.Cut < 0 || uint64(state.Cut) <= seen {
 		z.cursorAhead = -1
@@ -646,11 +673,16 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 		return false
 	}
 	missed := uint64(state.Cut) - seen
-	z.countedCursor = uint64(state.Cut)
+	// Frames dropped in cooldown leave lastSeq behind, and the sequences up to
+	// the last of them are already counted.
+	counted, _ := z.countedThrough()
+	z.countedCursor = state.Cut
 	moved := state.Cut != z.cursorAhead
 	z.cursorAhead = -1
-	metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
-	metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(missed))
+	if uint64(state.Cut) > counted {
+		metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
+		metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(uint64(state.Cut) - counted))
+	}
 	if moved {
 		// A snapshot loaded over this connection would fall behind again.
 		logger.Info("Cursor moved while the live stream stayed silent, reconnecting",
@@ -688,7 +720,7 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 		z.resetForSource(z.snapshotTopic)
 		z.publisherID = nil
 		z.hasLastLiveSeq = false
-		z.cursorAhead = -1
+		z.cursorAhead, z.countedCursor = -1, -1
 	}
 	if err == nil && onConnect {
 		topic = z.snapshotTopic
@@ -701,7 +733,7 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 	}
 	if errors.Is(err, errSnapshotFailed) && len(publisherID) > 0 &&
 		(z.publisherID == nil || bytes.Equal(publisherID, z.publisherID)) {
-		z.markSnapshotFailed(publisherID)
+		z.markSnapshotFailed(publisherID, cut)
 		metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "snapshot").Inc()
 		logger.Error(err, "Failed to load snapshot", "snapshotEndpoint", z.snapshotEndpoint)
 		return false

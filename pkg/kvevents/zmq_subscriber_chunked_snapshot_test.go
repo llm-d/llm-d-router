@@ -592,7 +592,7 @@ func TestSGLangChunkedSnapshot_FailedPublisherIsPolledWithoutACooldown(t *testin
 		2*time.Second, 20*time.Millisecond, "the cursor of a publisher whose state failed must still be polled")
 }
 
-func TestSGLangChunkedSnapshot_FailedCursorStillCountsGaps(t *testing.T) {
+func TestSGLangChunkedSnapshot_FailedPublisherStillCountsGaps(t *testing.T) {
 	h, server := newChunkedSnapshotHarnessWithTimers(t, fastCursorPoll, func(s *chunkedSnapshotServer) {
 		s.cursor = 5
 		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
@@ -627,8 +627,107 @@ func TestSGLangChunkedSnapshot_FailedCursorStillCountsGaps(t *testing.T) {
 	require.Eventually(t, func() bool { return server.cursors.Load() >= polls+3 }, 5*time.Second, 20*time.Millisecond)
 	assert.Equal(t, gaps0+2, gaps(), "a gap is counted once")
 	assert.Equal(t, missed0+3, missed())
+
+	// The live stream continues after the cursor, then loses 12 and 13.
+	h.send(t, 11, identified(t, buildSGLangStoredPayload(t, 301), 0))
+	h.send(t, 14, identified(t, buildSGLangStoredPayload(t, 302), 0))
+	require.Eventually(t, func() bool { return resident(h, 302) }, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t, gaps0+3, gaps())
+	assert.Equal(t, missed0+5, missed())
 	assert.True(t, resident(h, 100), "without a snapshot the pod keeps its blocks")
 	assert.Equal(t, int32(1), server.requests.Load(), "a failed publisher is not asked for a snapshot")
+
+	// The engine restarts at a lower sequence, and its state fails too. Batch 5
+	// is lost.
+	server.mu.Lock()
+	server.publisher = publisherID(1)
+	server.cursor = 3
+	server.mu.Unlock()
+	require.Eventually(t, func() bool { return !resident(h, 100) }, 5*time.Second, 20*time.Millisecond)
+	h.send(t, 4, identified(t, buildSGLangStoredPayload(t, 303), 1))
+	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 304), 1))
+	require.Eventually(t, func() bool { return resident(h, 304) }, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t, gaps0+4, gaps(), "gaps after a restart are measured in the new stream")
+	assert.Equal(t, missed0+6, missed())
+}
+
+func TestSGLangChunkedSnapshot_RestartInALiveFrameMeasuresGapsInTheNewStream(t *testing.T) {
+	// The restart must show in a live frame, before the next cursor poll.
+	timers := kvevents.ReplayTimersForTest{CursorPoll: time.Second}
+	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
+		s.status = kvevents.SnapshotFailed
+		s.cursor = 5
+	})
+	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
+	require.Eventually(t, func() bool { return resident(h, 200) }, 5*time.Second, 20*time.Millisecond)
+	missed := func() float64 { return testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())) }
+	missed0 := missed()
+	server.mu.Lock()
+	server.cursor = 20
+	server.mu.Unlock()
+	require.Eventually(t, func() bool { return missed() == missed0+14 }, 5*time.Second, 20*time.Millisecond)
+
+	// The new engine has published 6 batches past the first one that arrives.
+	// Batch 5 is lost.
+	polls := server.cursors.Load()
+	server.mu.Lock()
+	server.publisher = publisherID(1)
+	server.cursor = 10
+	server.mu.Unlock()
+	h.send(t, 4, identified(t, buildSGLangStoredPayload(t, 300), 1))
+	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 301), 1))
+	require.Eventually(t, func() bool { return resident(h, 301) }, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, polls, server.cursors.Load(), "the live frame must show the restart")
+	assert.False(t, resident(h, 200))
+	assert.Equal(t, missed0+15, missed())
+}
+
+func TestSGLangChunkedSnapshot_GapCountedInCooldownIsNotCountedByAPoll(t *testing.T) {
+	timers := kvevents.ReplayTimersForTest{CursorPoll: 100 * time.Millisecond, Cooldown: time.Second}
+	anotherCursor := int64(9)
+	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
+		// The chunks do not match, so the load on connect fails.
+		s.cursor = -1
+		s.laterCursor = &anotherCursor
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
+	})
+	gaps := func() float64 { return testutil.ToFloat64(metrics.EventsSequenceGaps.WithLabelValues(t.Name())) }
+
+	// Batch 2 is lost, and batch 3 is dropped in the cooldown.
+	for _, seq := range []uint64{0, 1, 3} {
+		h.send(t, seq, identified(t, buildSGLangStoredPayload(t, 200+seq), 0))
+	}
+	require.Eventually(t, func() bool { return gaps() == 1 }, 5*time.Second, 5*time.Millisecond)
+	assert.Equal(t, int32(1), server.requests.Load())
+
+	// The engine goes idle, and a poll after the cooldown loads its snapshot.
+	server.mu.Lock()
+	server.cursor = 3
+	server.laterCursor = nil
+	server.mu.Unlock()
+	require.Eventually(t, func() bool { return resident(h, 101) }, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t, 1.0, gaps())
+	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())))
+}
+
+func TestSGLangChunkedSnapshot_GapThatFindsAFailedPublisherIsCountedOnce(t *testing.T) {
+	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
+		s.cursor = 5
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
+	})
+	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
+	require.Eventually(t, func() bool { return resident(h, 100) && resident(h, 200) }, 5*time.Second, 50*time.Millisecond)
+	gaps := testutil.ToFloat64(metrics.EventsSequenceGaps.WithLabelValues(t.Name()))
+	missed := testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name()))
+
+	server.mu.Lock()
+	server.status = kvevents.SnapshotFailed
+	server.mu.Unlock()
+	h.send(t, 8, identified(t, buildSGLangStoredPayload(t, 300), 0))
+	require.Eventually(t, func() bool { return resident(h, 300) }, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t, int32(2), server.requests.Load())
+	assert.Equal(t, gaps+1, testutil.ToFloat64(metrics.EventsSequenceGaps.WithLabelValues(t.Name())))
+	assert.Equal(t, missed+1, testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())))
 }
 
 func TestSGLangChunkedSnapshot_LiveGapReloads(t *testing.T) {
@@ -708,6 +807,89 @@ func TestSGLangChunkedSnapshot_SilentStreamWithMovingCursorReconnects(t *testing
 	close(gate)
 	require.Eventually(t, func() bool { return resident(h, 101) }, 3*time.Second, 50*time.Millisecond,
 		"the snapshot on connect must load")
+}
+
+func TestSGLangChunkedSnapshot_FailedPublisherReconnectsWithoutALiveFrame(t *testing.T) {
+	timers := fastCursorPoll
+	timers.RetryInterval = 500 * time.Millisecond
+	for name, statusWhileConnected := range map[string]kvevents.SnapshotStatus{
+		"failed_while_connected":    kvevents.SnapshotFailed,
+		"failed_while_reconnecting": kvevents.SnapshotOK,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
+				s.cursor = 5
+				s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
+			})
+			require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 20*time.Millisecond)
+			server.mu.Lock()
+			server.status = statusWhileConnected
+			server.mu.Unlock()
+
+			loseBatchesOfAFailedPublisher(t, h, server, 5)
+			assert.True(t, resident(h, 100), "without a snapshot the pod keeps its blocks")
+		})
+	}
+}
+
+func TestSGLangChunkedSnapshot_PublisherFailedOnConnectReconnectsWithoutALiveFrame(t *testing.T) {
+	timers := fastCursorPoll
+	timers.RetryInterval = 500 * time.Millisecond
+	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
+		s.status = kvevents.SnapshotFailed
+		s.cursor = 5
+	})
+	require.Eventually(t, func() bool { return server.cursors.Load() >= 3 }, 5*time.Second, 20*time.Millisecond)
+	assert.Zero(t, testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())),
+		"batches published before the first reply are not missed")
+
+	loseBatchesOfAFailedPublisher(t, h, server, 5)
+}
+
+// loseBatchesOfAFailedPublisher publishes batches after seen that never arrive,
+// and checks that the subscriber reconnects and counts each of them once.
+func loseBatchesOfAFailedPublisher(t *testing.T, h *subscriberHarness, server *chunkedSnapshotServer, seen int64) {
+	t.Helper()
+	dropConnection(t, h, server)
+	server.mu.Lock()
+	server.status = kvevents.SnapshotFailed
+	server.cursor += 3
+	cursor := server.cursor
+	server.mu.Unlock()
+	require.Eventually(t, func() bool { return connected(h) }, 3*time.Second, 10*time.Millisecond)
+
+	missed := func() float64 { return testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())) }
+	require.Eventually(t, func() bool { return missed() == float64(cursor-seen) }, 3*time.Second, 20*time.Millisecond,
+		"every lost batch must count as missed")
+	polls := server.cursors.Load()
+	require.Eventually(t, func() bool { return server.cursors.Load() >= polls+3 }, 3*time.Second, 20*time.Millisecond)
+	h.send(t, uint64(cursor)+1, identified(t, buildSGLangStoredPayload(t, 300), 0))
+	require.Eventually(t, func() bool { return resident(h, 300) }, 3*time.Second, 20*time.Millisecond)
+	assert.Equal(t, float64(cursor-seen), missed(), "a missed batch is counted once")
+}
+
+func TestSGLangChunkedSnapshot_RestartWhileReconnectingMeasuresGapsInTheNewStream(t *testing.T) {
+	timers := fastCursorPoll
+	timers.RetryInterval = 500 * time.Millisecond
+	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
+		s.cursor = 50
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
+	})
+	require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 20*time.Millisecond)
+	dropConnection(t, h, server)
+	missed := testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name()))
+
+	// The engine restarts before the subscriber connects again, and its state
+	// fails. Batch 3 is lost.
+	server.mu.Lock()
+	server.status = kvevents.SnapshotFailed
+	server.publisher = publisherID(1)
+	server.cursor = 2
+	server.mu.Unlock()
+	require.Eventually(t, func() bool { return !resident(h, 100) && connected(h) }, 3*time.Second, 10*time.Millisecond)
+	h.send(t, 4, identified(t, buildSGLangStoredPayload(t, 300), 1))
+	require.Eventually(t, func() bool { return resident(h, 300) }, 3*time.Second, 20*time.Millisecond)
+	assert.Equal(t, missed+1, testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())))
 }
 
 func TestSGLangChunkedSnapshot_RestartWhileReconnectingReloadsOnConnect(t *testing.T) {
