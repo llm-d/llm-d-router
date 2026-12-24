@@ -117,7 +117,7 @@ func initAdmissionControl(
 
 // deriveEvictionConfirmationGrace computes the reclamation pacing grace from the paired saturation
 // detector's confirmation-to-visibility lag. The grace is a property of the sensor, not a
-// preference, so it is derived rather than configured (see docs/flow-control-eviction.md).
+// preference, so it is derived rather than configured.
 func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, refreshMetricsInterval, metricsStalenessThreshold time.Duration) time.Duration {
 	if detector != nil && detector.TypedName().Type == concurrency.ConcurrencyDetectorType {
 		// The concurrency detector's counters decrement when the stream terminates: the gauge leads
@@ -229,7 +229,7 @@ func resolveEvictionPlugin[T fwkplugin.Plugin](handle fwkplugin.Handle, pluginTy
 
 // buildRequestEvictor assembles the in-flight eviction plumbing: the victim filter and ordering
 // policies, the ImmediateResponse eviction mechanism, and the tracking queue that ties them
-// together. See docs/flow-control-eviction.md.
+// together.
 func buildRequestEvictor(handle fwkplugin.Handle, allowExperimentalPlugins bool) (*fceviction.RequestEvictor, error) {
 	orderingPlugin, err := resolveEvictionPlugin[fwkfc.EvictionOrderingPolicy](
 		handle, evictordering.PriorityThenTimeOrderingType, evictionOrderingInterfaceName, false,

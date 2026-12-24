@@ -49,9 +49,15 @@ endpoints:
     port: <string>              # required -- integer 1-65535 as a string
     rankIndex: <int>            # optional -- defaults to 0, must be >= 0
     rankByHeader: <bool>        # optional -- defaults to false
+    zmqPort: <int>              # optional -- KV-events socket port, 1-65535
     labels:                     # optional -- arbitrary key/value labels
       <key>: <value>
 ```
+
+Set `zmqPort` to subscribe to the endpoint's KV events on that exact port
+instead of `socketPort + rankIndex`. The endpoint then gets no snapshot
+recovery and skips `grpcBasePort` discovery. See
+[docs/discovery.md](../../../../../../../docs/discovery.md).
 
 Set `rankByHeader: true` on each entry of a model server that serves several
 data-parallel ranks behind one port. List one entry for each rank, with the

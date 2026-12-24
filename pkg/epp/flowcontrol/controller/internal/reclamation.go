@@ -47,7 +47,6 @@ type InFlightEvictor interface {
 }
 
 // ReclamationConfig holds the tuning parameters for the ReclamationController.
-// See docs/flow-control-eviction.md for the derivation of each parameter.
 type ReclamationConfig struct {
 	// MaxRevocationsPerDecision caps how many revocations a single decision may issue. It bounds the
 	// damage from mean-footprint misestimation.
@@ -79,7 +78,7 @@ type coolingDebit struct {
 }
 
 // ReclamationController decides when in-flight eviction fires and how many leases it revokes.
-// It implements the sizing and pacing rules from docs/flow-control-eviction.md:
+// It implements these sizing and pacing rules:
 //
 //   - Sizing: deficit in saturation-gauge units against a mean-footprint credit estimate, capped by
 //     MaxRevocationsPerDecision.
@@ -130,7 +129,7 @@ func NewReclamationController(
 //
 // A sliding-window relaxation (issue while outstanding < W) was prototyped and benchmarked with no
 // measurable benefit: sizing is deficit-bound at the ceiling boundary, so the epoch rate, not the
-// gate, limits reclaim throughput. See docs/flow-control-eviction.md, Alternatives.
+// gate, limits reclaim throughput.
 func (c *ReclamationController) GateOpen(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
