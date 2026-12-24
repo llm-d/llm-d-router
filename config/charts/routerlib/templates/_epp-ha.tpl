@@ -125,7 +125,12 @@ a replica count or a crossReplica that it also sets.
 {{- $mode := include "llm-d-router.epp.haMode" . -}}
 {{- $epp := .Values.router.epp -}}
 {{- $standalone := eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
-{{- $replicas := $epp.replicas | default 1 | int -}}
+{{- /* default reads 0 as absent, so 0 would pass the StatefulSet check that accepts only 1. */ -}}
+{{- $rawReplicas := index $epp "replicas" -}}
+{{- $replicas := 1 -}}
+{{- if not (kindIs "invalid" $rawReplicas) -}}
+  {{- $replicas = $rawReplicas | int -}}
+{{- end -}}
 {{- $crossReplica := $epp.crossReplica | default dict -}}
 {{- $autoscaling := $epp.autoscaling | default dict -}}
 {{- $explicit := include "llm-d-router.epp.explicitLeaderElection" . -}}
