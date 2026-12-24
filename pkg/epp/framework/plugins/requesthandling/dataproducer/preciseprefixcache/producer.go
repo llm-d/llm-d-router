@@ -129,9 +129,11 @@ type Producer struct {
 	dk             plugin.DataKey
 	promptHashesDK plugin.DataKey
 	// aliasSlot publishes the match info under a default key as well. Nil unless
-	// EnableDefaultKeyAlias set a key. While it is set, the prompt block hashes
-	// are published under their default key too.
+	// EnableDefaultKeyAlias set a key.
 	aliasSlot *datalayer.Slot[*attrprefix.PrefixCacheMatchInfo]
+	// aliasPromptHashes publishes the prompt block hashes under
+	// PromptBlockHashesDataKey as well.
+	aliasPromptHashes bool
 
 	pluginState       *plugin.PluginState
 	endpointToPodIDMu sync.RWMutex
@@ -424,6 +426,8 @@ func (p *Producer) Produces() map[plugin.DataKey]any {
 	}
 	if p.aliasSlot != nil {
 		produced[p.aliasSlot.DataKey()] = attrprefix.PrefixCacheMatchInfo{}
+	}
+	if p.aliasPromptHashes {
 		produced[attrprefix.PromptBlockHashesDataKey] = attrprefix.PromptBlockHashes{}
 	}
 	return produced
@@ -431,14 +435,17 @@ func (p *Producer) Produces() map[plugin.DataKey]any {
 
 // EnableDefaultKeyAlias makes the producer publish its match info under
 // defaultKey as well, and its prompt block hashes under
-// PromptBlockHashesDataKey; the empty key turns both off. The engine calls it
-// at startup, before the first request.
+// PromptBlockHashesDataKey. The empty key turns the match info alias off. The
+// hashes alias stays: it costs one request attribute rather than one write per
+// endpoint, and its readers need not read the default match info key. The
+// engine calls it at startup, before the first request.
 func (p *Producer) EnableDefaultKeyAlias(defaultKey plugin.DataKey) {
 	if defaultKey == (plugin.DataKey{}) {
 		p.aliasSlot = nil
 		return
 	}
 	p.aliasSlot = datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](defaultKey)
+	p.aliasPromptHashes = true
 }
 
 // PeekPrefixMatch returns the contiguous leading block count in hashes cached
@@ -532,7 +539,7 @@ func (p *Producer) publishPromptBlockHashes(request *scheduling.InferenceRequest
 		Hashes:          raw,
 	}
 	request.PutAttribute(p.promptHashesDK, hashes)
-	if p.aliasSlot != nil {
+	if p.aliasPromptHashes {
 		request.PutAttribute(attrprefix.PromptBlockHashesDataKey, hashes)
 	}
 }
