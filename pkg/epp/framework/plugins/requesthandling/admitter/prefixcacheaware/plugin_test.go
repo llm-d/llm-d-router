@@ -387,8 +387,8 @@ func TestAdmitSheddablePriorityBelow(t *testing.T) {
 
 // TestAdmitUsesDetectorFilter checks the hit-ratio and uncached-token decisions
 // against the pods the referenced detector's Filter keeps. Saturation stays on
-// the full post-screener list. A fail-open Filter result, the original list,
-// still counts the home pod.
+// the full post-screener list. A fail-open Filter result, whether a subset or
+// the full list, counts only the pods it keeps.
 func TestAdmitUsesDetectorFilter(t *testing.T) {
 	home := makeEndpoint("home", 80, 10)
 	cold := makeEndpoint("cold", 0, 5000)
@@ -727,6 +727,40 @@ func TestFactory(t *testing.T) {
 		require.NoError(t, err)
 		require.Error(t, strict.(fwkrh.Admitter).Admit(context.Background(), sheddableRequest(), []fwksched.Endpoint{fullPrefill, idleDecode}))
 		assert.Equal(t, 1.0, testutil.ToFloat64(observedSaturation.WithLabelValues("strict")))
+	})
+
+	t.Run("fail_open_excludes_overloaded_hot_endpoint", func(t *testing.T) {
+		resetMetrics()
+		handle := fwkplugin.NewEppHandle(t.Context(), func() []types.NamespacedName { return nil })
+		det, err := concurrency.ConcurrencyDetectorFactory("concurrency-tokens",
+			fwkplugin.StrictDecoder([]byte(`{"concurrencyMode":"tokens","maxTokenConcurrency":1000}`)), handle)
+		require.NoError(t, err)
+		handle.AddPlugin("concurrency-tokens", det)
+
+		plugin, err := Factory("shed-tokens",
+			fwkplugin.StrictDecoder([]byte(`{"saturationDetectorRef":"concurrency-tokens","shedThreshold":0.85,"minHitRatio":0.6}`)),
+			handle)
+		require.NoError(t, err)
+
+		// Endpoint a holds the cache hit (90%) but is at its token limit (1000); endpoint b is
+		// cold and below limit (900), though 900+1600 exceeds the limit. Pool saturation is 0.95.
+		// Fail-open returns only b, so the sheddable request loses its only cache hit and is denied.
+		hotFull := makeEndpoint("a", 90, 160)
+		hotFull.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Tokens: 1000})
+		coldUnder := makeEndpoint("b", 0, 1600)
+		coldUnder.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Tokens: 900})
+
+		d := denial(t, plugin.(fwkrh.Admitter).Admit(t.Context(), sheddableRequest(), []fwksched.Endpoint{hotFull, coldUnder}))
+		require.NotNil(t, d)
+		assert.Equal(t, errcommon.ResourceExhausted, d.Code)
+		assert.Equal(t, string(errcommon.RequestDroppedReasonSaturated), d.Headers[errcommon.RequestDroppedReasonHeaderKey])
+
+		// Once b also reaches its limit (1000), Saturation reaches 1.0 and Filter falls back to
+		// returning both endpoints, so a request that reaches the admitter is admitted because
+		// hot a is considered again.
+		coldUnder.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Tokens: 1000})
+		require.NoError(t, plugin.(fwkrh.Admitter).Admit(t.Context(), sheddableRequest(), []fwksched.Endpoint{hotFull, coldUnder}))
+		assert.Equal(t, 1.0, testutil.ToFloat64(observedSaturation.WithLabelValues("shed-tokens")))
 	})
 
 	t.Run("missing ref", func(t *testing.T) {

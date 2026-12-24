@@ -578,7 +578,9 @@ func ratio(inflight, capacity int64) float64 {
 // to it, so an endpoint is dropped when admitting the request would take it over the limit. An endpoint with no
 // in-flight tokens always passes the token check: it is the best placement the pool can offer a request that
 // is larger than the limit. In "hybrid" mode an endpoint is also dropped when its request load reaches the limit.
-// If all endpoints are filtered out, the filter fails open and returns all endpoints, unless FailOpen is false.
+// If all endpoints are filtered out and FailOpen is true, in "tokens" and "hybrid" mode the filter returns the
+// endpoints whose current load alone is still below their limit; if none is, or in "requests" mode, it returns
+// all endpoints.
 func (d *detector) Filter(
 	_ context.Context,
 	_ *fwksched.InferenceRequest,
@@ -586,6 +588,8 @@ func (d *detector) Filter(
 ) []fwksched.Endpoint {
 	// Pre-allocate assuming most endpoints will pass the filter to minimize allocations.
 	filtered := make([]fwksched.Endpoint, 0, len(endpoints))
+	// fallback shares filtered's buffer; stop appending once len(filtered) > 0 so admitted entries are never overwritten.
+	fallback := filtered[:0]
 
 	countIncoming := d.config.mode == modeTokens || d.config.mode == modeHybrid
 	replicas := 1
@@ -602,10 +606,11 @@ func (d *detector) Filter(
 		if e == nil {
 			continue
 		}
-		reqCap, tokCap := d.requestCapacityFor(e.GetMetadata(), e, replicas, divide)
+		meta := e.GetMetadata()
+		reqCap, tokCap := d.requestCapacityFor(meta, e, replicas, divide)
 		reqLimit := burstLimit(reqCap, d.config.headroom)
 		tokLimit := burstLimit(tokCap, d.config.headroom)
-		load := d.loadFor(e.GetMetadata(), e, local)
+		load := d.loadFor(meta, e, local)
 		var incomingTokens int64
 		if countIncoming {
 			incomingTokens = d.getIncomingTokens(e)
@@ -613,12 +618,17 @@ func (d *detector) Filter(
 
 		if d.admits(load, incomingTokens, reqLimit, tokLimit) {
 			filtered = append(filtered, e)
+		} else if len(filtered) == 0 && countIncoming && !d.config.failClosed && d.admits(load, 0, reqLimit, tokLimit) {
+			fallback = append(fallback, e)
 		}
 	}
 	if len(filtered) == 0 && !d.config.failClosed {
-		for _, e := range endpoints {
-			if e != nil {
-				filtered = append(filtered, e)
+		filtered = fallback
+		if len(filtered) == 0 {
+			for _, e := range endpoints {
+				if e != nil {
+					filtered = append(filtered, e)
+				}
 			}
 		}
 		if len(filtered) > 0 {
@@ -628,8 +638,8 @@ func (d *detector) Filter(
 	return filtered
 }
 
-// FailsOpen reports whether Filter returns every endpoint when all are over
-// their limit, which hides from a caller that no endpoint has room.
+// FailsOpen reports whether Filter still returns candidates when none can admit
+// the request within its limit, which hides from a caller that no endpoint has room.
 func (d *detector) FailsOpen() bool {
 	return !d.config.failClosed
 }

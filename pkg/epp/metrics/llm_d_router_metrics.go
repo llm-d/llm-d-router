@@ -504,7 +504,8 @@ var (
 			Name:      "concurrency_detector_filter_fail_open_total",
 			Help: metricsutil.HelpMsgWithStability(
 				"Number of Filter calls in which no candidate endpoint passed the concurrency detector's limits, "+
-					"so the filter returned all candidates. Includes calls made by a prefix-cache-aware admitter "+
+					"so the filter failed open (returning candidates still under their current-load limit, or all "+
+					"candidates when none is). Includes calls made by a prefix-cache-aware admitter "+
 					"that references the detector.",
 				compbasemetrics.ALPHA),
 		},
