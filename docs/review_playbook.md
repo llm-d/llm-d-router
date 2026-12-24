@@ -139,7 +139,7 @@ When targeting engine flags, endpoints, transports, or wire formats, or GIE CRDs
 - **Why it matters:** Merging router code against unmerged upstream engine transports or wire formats creates dead or incompatible wire behavior when upstream changes before merge, and temporary config-parameter workarounds add N+2 deprecation debt.
 - **Settled decisions:** [Remote buf generation without vendoring upstream engine proto trees](review/decisions/remote_buf_proto_generation_without_vendoring.md), [vLLM Coord-Text-Tok Loopback frontend over dropped StageRPC UDS path](review/decisions/vllm_coord_text_tok_loopback_over_stage_rpc.md).
 - **Open question:** Whether unmodified upstream CRDs used by tests are fetched from GitHub on every run ([#1482](https://github.com/llm-d/llm-d-router/pull/1482#issuecomment-4633716490)) or cached in the repository to avoid rate-limited fetch failures ([#1482](https://github.com/llm-d/llm-d-router/pull/1482#issuecomment-4661288603)) ([details](review/open_questions/upstream_test_crd_caching.md)).
-- **Examples:** Observed in 27 PRs: [#4831](https://github.com/llm-d/llm-d-router/issues/4831#issuecomment-7657913608), [#4828](https://github.com/llm-d/llm-d-router/issues/4828#issuecomment-7488601113), [#4566](https://github.com/llm-d/llm-d-router/pull/4566#pullrequestreview-6070012567)
+- **Examples:** Observed in 26 PRs: [#4831](https://github.com/llm-d/llm-d-router/issues/4831#issuecomment-7657913608), [#4828](https://github.com/llm-d/llm-d-router/issues/4828#issuecomment-7488601113), [#4566](https://github.com/llm-d/llm-d-router/pull/4566#pullrequestreview-6070012567)
 
 ### Helm charts in config/charts/ and local Kustomize in test/e2e/artifacts/
 

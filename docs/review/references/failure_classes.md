@@ -8,7 +8,9 @@ status: stable
 
 # Section taxonomy
 
-The review bundle organizes 21 `When:`-triggered non-code review invariants across 4 compact Stage-1 rule files distilled from 3300 pull requests (11813 maintainer pull request items) and 1528 issues (2801 maintainer issue items) between `2026-04-26` and `2026-12-23`, after excluding contracts inferable from repository code search, [AGENTS.md](../../../AGENTS.md), [docs/architecture.md](../../architecture.md), `.golangci.yml`, and `Makefile`.
+The 4 Stage-1 files contain 21 `When:`-triggered rules. They exclude contracts reviewers can infer from repository code, [AGENTS.md](../../../AGENTS.md), [docs/architecture.md](../../architecture.md), `.golangci.yml`, and `Makefile`.
+
+[Historical counts](../provenance.json) for `2026-04-26` through `2026-12-07` cover 2,785 PRs (9,495 review items) and 1,357 issues (2,207 issue items). The [update log](../log.md#2026-12-23) reports activity through `2026-12-23` separately because the windows overlap.
 
 | Order | Section | Kind | Entries | Bundle file | Defect and review focus |
 | ---: | --- | --- | ---: | --- | --- |

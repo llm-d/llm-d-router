@@ -2,10 +2,11 @@
   "corpus": {
     "window_start": "2026-04-26",
     "window_end": "2026-12-23",
-    "pull_requests": 3300,
-    "maintainer_pr_items": 11813,
-    "issues": 1528,
-    "maintainer_issue_items": 2801,
+    "historical_counts_through": "2026-12-07",
+    "pull_requests": 2785,
+    "maintainer_pr_items": 9495,
+    "issues": 1357,
+    "maintainer_issue_items": 2207,
     "mined_through_pr": 3691,
     "mined_through_issue": 5926,
     "mined_through_date": "2026-12-23"
@@ -404,7 +405,7 @@
         "pkg/sidecar/**"
       ],
       "consequence": "Merging router code against unmerged upstream engine transports or wire formats creates dead or incompatible wire behavior when upstream changes before merge, and temporary config-parameter workarounds add N+2 deprecation debt.",
-      "observed_prs": 27,
+      "observed_prs": 26,
       "examples": [
         {
           "id": "issue-4831-ic-7657913608",

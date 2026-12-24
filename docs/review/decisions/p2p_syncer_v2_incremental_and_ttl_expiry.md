@@ -1,7 +1,7 @@
 ---
 type: Decision
-title: "p2p-syncer v2 incremental replication and TTL expiry for dropped deletes"
-description: "p2p-syncer v2 stays opt-in until recovery and B3 checks pass, uses marker-driven targeted repair without progress acks, and relies on per-value TTL expiry for queue-dropped Deletes rather than a v2 live-endpoint inventory."
+title: "p2p-syncer v2 rollout and expiry of values after dropped deletes"
+description: "p2p-syncer v2 stays opt-in until B2 is complete and mixed-version and recovery tests pass. Each peer value expires independently if a queue drops its delete."
 tags: ["project-direction", "datalayer", "p2p"]
 status: stable
 verified: { by: "human:ahg-g", at: "2026-12-22T23:11:05Z" }
@@ -14,16 +14,18 @@ sources:
 
 # Context
 
-`p2p-syncer` v1 resent full prefix windows every `refreshInterval`, saturating peer links at scale (#5585), while disconnected link queues that overflowed and dropped a `Delete` could replay older queued snapshots on reconnect (#5822).[^issue-5585-ic-7948385213][^issue-5822-ic-7971320129]
+Sending full prefix windows every `refreshInterval` consumes bandwidth even when few entries change. A disconnected peer also risks receiving stale snapshots if a full queue drops a `Delete`.[^issue-5585-ic-7948385213][^issue-5822-ic-7971320129]
 
 # Positions considered
 
-- **Position A**: Flip `protocolVersion: v2` to default immediately, add separate per-frame progress acknowledgments, and introduce a `v2` live-endpoint inventory capability to prune values whose `Delete` frame was dropped by a full queue.[^issue-5585-ic-7948385213][^issue-5822-ic-7971320129]
-- **Position B**: Keep `v2` opt-in (`default: v1`) until incremental B2/B3 and mixed-version/recovery tests pass targeting `< 5 MB/s` steady-state per directed link; use targeted `RepairRequest`s driven by periodic markers without separate progress acks; on reconnect drain queued non-delete snapshots while preserving pending `Delete`s; and rely on independent per-value `stateTTL` expiry for queue-dropped `Delete`s rather than a separate `v2` inventory.[^issue-5585-ic-7948385213][^issue-5822-ic-7971320129][^pr-5707][^pr-5849]
+- **Position A**: Make `v2` the default immediately. Acknowledge each frame and maintain a live-endpoint inventory to prune values after missed deletes.[^issue-5585-ic-7948385213][^issue-5822-ic-7971320129]
+- **Position B**: Keep `v1` as the default while validating incremental replication. Use periodic markers to trigger targeted `RepairRequest` messages without separate progress acknowledgments. Let each value expire independently after a missed delete.[^issue-5585-ic-7948385213][^issue-5822-ic-7971320129][^pr-5849]
 
 # Outcome
 
-Position B. Issue #5822 closed after PR #5707 and B2b (#5849) landed: reconnecting streams drop obsolete queued non-delete frames while keeping valid `Delete`s, and values whose `Delete` was lost to queue overflow expire independently by TTL without heartbeat extension or a `v2` inventory.[^issue-5822-ic-7971320129][^pr-5707][^pr-5849]
+Position B. Keep `v2` opt-in until B2 delivers the incremental sender and receiver and the mixed-version and recovery tests pass. The steady-state bandwidth target is under 5 MB/s per directed link.[^issue-5585-ic-7948385213]
+
+On reconnect, [syncLink](../../../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go#L1533-L1598) discards queued non-delete frames, keeps pending `Delete` frames and sends current state.[^pr-5707] If the queue dropped a `Delete`, the peer retains its copy until that value's TTL expires. A generic heartbeat cannot extend that TTL, so `v2` needs no separate inventory.[^issue-5822-ic-7971320129]
 
 [^issue-5585-ic-7948385213]: [#5585](https://github.com/llm-d/llm-d-router/issues/5585#issuecomment-7948385213) (human:ahg-g)
 [^issue-5822-ic-7971320129]: [#5822](https://github.com/llm-d/llm-d-router/issues/5822#issuecomment-7971320129) (human:ahg-g)
