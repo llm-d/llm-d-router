@@ -274,7 +274,9 @@ pipeline:
   # default (a reasoning parser that emits reasoning the request did not ask
   # for), every forced request falls back after one upstream attempt,
   # counted fallback_lossy_frame; with a one-shot KV handoff (kv-nixl,
-  # kv-offloading) each decode fallback also recomputes the prompt. Leave
+  # kv-offloading) each decode fallback also recomputes the prompt. With
+  # incremental delivery, a field that arrives only on the last chunk (the
+  # routed_experts of a vLLM generate choice) cuts the reply instead. Leave
   # force_stream off for such a model.
   # Setting these keys under decode or conditional-decode params fails
   # config load. The two sizes and the delivery below are validated with
