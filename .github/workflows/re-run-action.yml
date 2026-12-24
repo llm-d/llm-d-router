@@ -1,12 +1,15 @@
+# Triggers a full rerun of the latest completed workflow run for a PR's head
+# SHA when a collaborator with write access posts `/rerun-workflow <name>` on
+# its own line of a PR comment. Uses reRunWorkflow (all jobs) rather than
+# reRunWorkflowFailedJobs so expired upstream artifacts are rebuilt.
+
 name: Re-Run PR tests
 
 on:
   issue_comment:
     types: [created]
 
-permissions:
-  contents: read
-  actions: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.issue.number }}
@@ -15,11 +18,160 @@ concurrency:
 jobs:
   rerun_pr_tests:
     name: rerun_pr_tests
-    if: ${{ github.event.issue.pull_request }}
+    if: >-
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, '/rerun-workflow')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+      issues: write
     steps:
-    # Pinned to verified SHA; was @main which references a mutable branch.
-    - uses: estroz/rerun-actions@6660c16a6581b198ac59545c06531a6077bf7be6
-      with:
-        repo_token: ${{ secrets.GITHUB_TOKEN }}
-        comment_id: ${{ github.event.comment.id }}
+      - name: Rerun requested workflow(s)
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const body = context.payload.comment?.body ?? '';
+            const requested = [];
+            const seenNames = new Set();
+            for (const rawLine of body.split(/\r?\n/)) {
+              const line = rawLine.trim();
+              const match = /^\/rerun-workflow[ \t]+(.+)$/.exec(line);
+              if (!match) {
+                continue;
+              }
+              const target = match[1].trim();
+              const key = target.toLowerCase();
+              if (target && !seenNames.has(key)) {
+                seenNames.add(key);
+                requested.push(target);
+              }
+            }
+
+            if (requested.length === 0) {
+              core.info('No /rerun-workflow command line found in comment. Skipping.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const commenter = context.payload.comment?.user?.login;
+            if (!commenter) {
+              core.info('Comment author missing; skipping.');
+              return;
+            }
+
+            const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner,
+              repo,
+              username: commenter,
+            });
+            const level = perm.permission;
+            if (!['admin', 'write', 'maintain'].includes(level)) {
+              core.info(`User ${commenter} does not have write access (got: ${level}). Skipping.`);
+              return;
+            }
+
+            const prNumber = context.payload.issue.number;
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: prNumber,
+            });
+            if (pr.state !== 'open') {
+              core.info(`PR #${prNumber} is ${pr.state}; skipping rerun.`);
+              return;
+            }
+            const headSha = pr.head.sha;
+
+            const workflows = await github.paginate(
+              github.rest.actions.listRepoWorkflows,
+              { owner, repo, per_page: 100 },
+            );
+
+            const findWorkflow = (target) => {
+              const needle = target.toLowerCase();
+              const matches = workflows.filter((w) => {
+                const name = (w.name || '').toLowerCase();
+                const path = (w.path || '').toLowerCase();
+                const filename = path.split('/').pop();
+                return name === needle || path === needle || filename === needle;
+              });
+              return matches.find((w) => w.state === 'active') ?? matches[0];
+            };
+
+            const errors = [];
+            const seenWorkflowIds = new Set();
+            let triggered = 0;
+
+            for (const target of requested) {
+              const workflow = findWorkflow(target);
+              if (!workflow) {
+                const msg = `Workflow "${target}" not found in ${owner}/${repo}.`;
+                core.error(msg);
+                errors.push(msg);
+                continue;
+              }
+              if (seenWorkflowIds.has(workflow.id)) {
+                continue;
+              }
+              seenWorkflowIds.add(workflow.id);
+
+              const runs = await github.paginate(
+                github.rest.actions.listWorkflowRuns,
+                {
+                  owner,
+                  repo,
+                  workflow_id: workflow.id,
+                  head_sha: headSha,
+                  per_page: 100,
+                },
+              );
+
+              const sorted = [...runs].sort(
+                (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
+              );
+              const completed = sorted.filter((r) => r.status === 'completed');
+              const targetRun =
+                completed.find((r) => r.event === 'pull_request') ?? completed[0];
+
+              if (!targetRun) {
+                const activeRun = sorted[0];
+                const msg = activeRun
+                  ? `Workflow "${workflow.name}" has no completed run for ${headSha} (latest run ${activeRun.id} is ${activeRun.status}).`
+                  : `No completed run of workflow "${workflow.name}" found for head SHA ${headSha}.`;
+                core.error(msg);
+                errors.push(msg);
+                continue;
+              }
+
+              try {
+                await github.rest.actions.reRunWorkflow({
+                  owner,
+                  repo,
+                  run_id: targetRun.id,
+                });
+                core.info(
+                  `Triggered full rerun of "${workflow.name}" (run ${targetRun.id}) for PR #${prNumber} (${headSha}).`,
+                );
+                triggered += 1;
+              } catch (err) {
+                const msg = `Failed to rerun "${workflow.name}" (run ${targetRun.id}): ${err.message}`;
+                core.error(msg);
+                errors.push(msg);
+              }
+            }
+
+            if (triggered > 0 && errors.length === 0) {
+              await github.rest.reactions.createForIssueComment({
+                owner,
+                repo,
+                comment_id: context.payload.comment.id,
+                content: 'rocket',
+              });
+            }
+
+            if (errors.length > 0) {
+              core.setFailed(errors.join(' '));
+            }
