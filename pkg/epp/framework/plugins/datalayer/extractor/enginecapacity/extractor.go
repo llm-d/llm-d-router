@@ -1,0 +1,433 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package enginecapacity provides a datalayer plugin that stamps each endpoint
+// with an EngineCapacity attribute carrying the request concurrency limit the
+// serving engine was configured with.
+//
+// The limit is parsed from the pod's serving container command line
+// (--max-num-seqs) at Pod notification time and cached per pod. An engine whose
+// command line does not set it yields no attribute, and consumers keep their
+// configured capacity.
+//
+// vLLM applies --max-num-seqs to each data-parallel engine. An endpoint that
+// carries every rank behind its port (RankByHeader unset) gets --max-num-seqs
+// times the engines that port runs requests on; a rank endpoint gets
+// --max-num-seqs.
+package enginecapacity
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
+	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+)
+
+var (
+	_ fwkplugin.Plugin            = (*EngineCapacityExtractor)(nil)
+	_ fwkplugin.ProducerPlugin    = (*EngineCapacityExtractor)(nil)
+	_ fwkdl.Registrant            = (*EngineCapacityExtractor)(nil)
+	_ fwkdl.EndpointExtractor     = (*endpointHandler)(nil)
+	_ fwkdl.NotificationExtractor = (*podNotificationHandler)(nil)
+)
+
+// podGVK is the core/v1 Pod GVK watched by the pod notification handler.
+var podGVK = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
+
+const (
+	//#nosec G101 -- engine flag name, not a credential
+	maxNumSeqsFlag = "--max-num-seqs"
+)
+
+// vLLM data-parallel flags, each in its long and short form.
+var (
+	dataParallelSizeFlags      = []string{"--data-parallel-size", "-dp"}
+	dataParallelSizeLocalFlags = []string{"--data-parallel-size-local", "-dpl"}
+	dataParallelRankFlags      = []string{"--data-parallel-rank", "-dpn"}
+	dataParallelStartRankFlags = []string{"--data-parallel-start-rank", "-dpr"}
+	hybridLBFlags              = []string{"--data-parallel-hybrid-lb", "-dph"}
+	externalLBFlags            = []string{"--data-parallel-external-lb", "-dpe"}
+	multiPortExternalLBFlags   = []string{"--data-parallel-multi-port-external-lb", "-dpm"}
+)
+
+// podCapacity is the request capacity parsed from a pod's command line.
+type podCapacity struct {
+	// engine is --max-num-seqs, the limit of one data-parallel engine.
+	engine int64
+	// port is engine times the engines behind one API server port, saturated
+	// at math.MaxInt64.
+	port int64
+}
+
+// forEndpoint returns the EngineCapacity of an endpoint of the pod.
+func (c podCapacity) forEndpoint(ep fwkdl.Endpoint) *attrenginecapacity.EngineCapacity {
+	seqs := c.port
+	if meta := ep.GetMetadata(); meta != nil && meta.RankByHeader {
+		seqs = c.engine
+	}
+	return &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs}
+}
+
+// EngineCapacityExtractor stamps each endpoint with an EngineCapacity attribute.
+// It registers for both endpoint lifecycle events and Pod k8s notifications.
+type EngineCapacityExtractor struct {
+	typedName fwkplugin.TypedName
+	dk        fwkplugin.DataKey
+	// slot pins the EngineCapacity value type at construction so a future change
+	// to the declared type surfaces at the assignment boundary, not in
+	// downstream readers.
+	slot *fwkdl.Slot[*attrenginecapacity.EngineCapacity]
+
+	// mu guards endpoints and capacities.
+	mu sync.Mutex
+	// endpoints maps pod identity to all live Endpoints for that pod.
+	// Outer key: {Name, Namespace}; inner key: endpoint NamespacedName.
+	// One pod may have N rank endpoints, each with a distinct inner key.
+	endpoints map[types.NamespacedName]map[types.NamespacedName]fwkdl.Endpoint
+	// capacities caches the limits parsed from each pod's command line
+	// (ready pods only). Populated by Pod notifications; cleared on pod
+	// delete. A pod whose command line sets no limit has no entry.
+	capacities map[types.NamespacedName]podCapacity
+}
+
+// Factory is the plugin factory for engine-capacity-extractor.
+func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	if name == "" {
+		name = attrenginecapacity.EngineCapacityExtractorType
+	}
+	return &EngineCapacityExtractor{
+		typedName:  fwkplugin.TypedName{Type: attrenginecapacity.EngineCapacityExtractorType, Name: name},
+		dk:         attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(name),
+		slot:       fwkdl.NewSlot[*attrenginecapacity.EngineCapacity](attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(name)),
+		endpoints:  make(map[types.NamespacedName]map[types.NamespacedName]fwkdl.Endpoint),
+		capacities: make(map[types.NamespacedName]podCapacity),
+	}, nil
+}
+
+// TypedName returns the plugin type and name.
+func (e *EngineCapacityExtractor) TypedName() fwkplugin.TypedName {
+	return e.typedName
+}
+
+// Produces declares the EngineCapacity attribute both of this extractor's
+// handlers publish.
+func (e *EngineCapacityExtractor) Produces() map[fwkplugin.DataKey]any {
+	return map[fwkplugin.DataKey]any{e.dk: attrenginecapacity.EngineCapacity{}}
+}
+
+// RegisterDependencies wires this extractor to both an endpoint source and a Pod
+// notification source. Both sources are auto-created if absent from user config.
+func (e *EngineCapacityExtractor) RegisterDependencies(r fwkdl.Registrar) error {
+	if err := r.Register(fwkdl.PendingRegistration{
+		Owner:      e.typedName,
+		SourceType: sourcenotifications.EndpointNotificationSourceType,
+		Extractor:  &endpointHandler{ext: e},
+		DefaultSource: sourcenotifications.NewEndpointDataSource(
+			sourcenotifications.EndpointNotificationSourceType,
+			sourcenotifications.EndpointNotificationSourceType,
+		),
+	}); err != nil {
+		return err
+	}
+	return r.Register(fwkdl.PendingRegistration{
+		Owner:      e.typedName,
+		SourceType: sourcenotifications.NotificationSourceType,
+		Extractor:  &podNotificationHandler{ext: e},
+		DefaultSource: sourcenotifications.NewK8sNotificationSource(
+			sourcenotifications.NotificationSourceType,
+			e.typedName.Name+"/pod",
+			podGVK,
+		),
+	})
+}
+
+// podKey returns the pod identity key from endpoint metadata.
+// One pod may produce multiple endpoints (one per rank), all sharing the same key.
+func podKey(meta *fwkdl.EndpointMetadata) types.NamespacedName {
+	return types.NamespacedName{Name: meta.Name, Namespace: meta.ID.Namespace}
+}
+
+// endpointHandler handles endpoint lifecycle events, stamping the cached
+// engine capacity of the endpoint's pod onto the endpoint.
+type endpointHandler struct {
+	ext *EngineCapacityExtractor
+}
+
+func (h *endpointHandler) TypedName() fwkplugin.TypedName {
+	tn := h.ext.typedName
+	tn.Name += "/endpoint"
+	return tn
+}
+
+func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
+	meta := event.Endpoint.GetMetadata()
+	if meta == nil {
+		return nil
+	}
+
+	key := podKey(meta)
+	epKey := meta.GetID()
+
+	h.ext.mu.Lock()
+	defer h.ext.mu.Unlock()
+
+	if event.Type == fwkdl.EventDelete {
+		eps := h.ext.endpoints[key]
+		delete(eps, epKey)
+		if len(eps) == 0 {
+			delete(h.ext.endpoints, key)
+		}
+		return nil
+	}
+
+	if h.ext.endpoints[key] == nil {
+		h.ext.endpoints[key] = make(map[types.NamespacedName]fwkdl.Endpoint)
+	}
+	h.ext.endpoints[key][epKey] = event.Endpoint
+
+	if capacity, ok := h.ext.capacities[key]; ok {
+		h.ext.slot.Put(event.Endpoint.GetAttributes(), capacity.forEndpoint(event.Endpoint))
+	}
+	return nil
+}
+
+// podNotificationHandler handles Pod k8s notification events: it parses the
+// serving container's command line, caches the parsed limits for ready pods,
+// and stamps all current endpoints of the pod. The cache entry is evicted when
+// the pod is deleted or becomes not-ready.
+type podNotificationHandler struct {
+	ext *EngineCapacityExtractor
+}
+
+func (h *podNotificationHandler) TypedName() fwkplugin.TypedName {
+	tn := h.ext.typedName
+	tn.Name += "/pod"
+	return tn
+}
+
+func (h *podNotificationHandler) GVK() schema.GroupVersionKind {
+	return podGVK
+}
+
+func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.NotificationEvent) error {
+	obj := event.Object
+	key := types.NamespacedName{Name: obj.GetName(), Namespace: obj.GetNamespace()}
+
+	if event.Type == fwkdl.EventDelete || !isPodReady(obj) {
+		h.ext.mu.Lock()
+		delete(h.ext.capacities, key)
+		h.ext.mu.Unlock()
+		return nil
+	}
+
+	capacity, ok := parsePodEngineCapacity(obj)
+	if !ok {
+		return nil
+	}
+
+	// Stamping under the lock orders this write against the endpoint handler's,
+	// which runs after a metadata update (rank endpoint or not) and so stamps
+	// last with the endpoint's current metadata.
+	h.ext.mu.Lock()
+	defer h.ext.mu.Unlock()
+	h.ext.capacities[key] = capacity
+	for _, ep := range h.ext.endpoints[key] {
+		h.ext.slot.Put(ep.GetAttributes(), capacity.forEndpoint(ep))
+	}
+	return nil
+}
+
+// parsePodEngineCapacity extracts the engine's request concurrency limit
+// (--max-num-seqs) and data-parallel layout from the pod's containers. The
+// first container whose command line sets --max-num-seqs supplies both.
+// Reports false when no container sets it.
+func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) {
+	containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "containers")
+	for _, c := range containers {
+		container, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		var tokens []string
+		for _, field := range []string{"command", "args"} {
+			raw, _, _ := unstructured.NestedStringSlice(container, field)
+			for _, entry := range raw {
+				for _, token := range strings.Fields(entry) {
+					tokens = append(tokens, normalizeFlagName(token))
+				}
+			}
+		}
+		maxNumSeqs := parseMaxNumSeqs(tokens)
+		if maxNumSeqs == nil {
+			continue
+		}
+		capacity := podCapacity{engine: *maxNumSeqs, port: math.MaxInt64}
+		if engines := portEngines(tokens); *maxNumSeqs <= math.MaxInt64/engines {
+			capacity.port = *maxNumSeqs * engines
+		}
+		return capacity, true
+	}
+	return podCapacity{}, false
+}
+
+// normalizeFlagName rewrites underscores in the name of a "--" flag to dashes,
+// as vLLM's argument parser does, so "--max_num_seqs=64" reads as
+// "--max-num-seqs=64". Values and single-dash flags are unchanged.
+func normalizeFlagName(token string) string {
+	if !strings.HasPrefix(token, "--") {
+		return token
+	}
+	name, value, hasValue := strings.Cut(token, "=")
+	name = strings.ReplaceAll(name, "_", "-")
+	if !hasValue {
+		return name
+	}
+	return name + "=" + value
+}
+
+// parseMaxNumSeqs scans a command line for --max-num-seqs.
+func parseMaxNumSeqs(tokens []string) *int64 {
+	return lastPositiveInt(tokens, maxNumSeqsFlag)
+}
+
+// portEngines returns the number of data-parallel engines that one API server
+// port of a vllm serve command line runs requests on, resolving the flags as
+// vllm serve does: one engine in external load-balancing mode, the local
+// engines in hybrid mode, and every engine of the data-parallel group in
+// internal mode. Hybrid mode without --data-parallel-size-local returns one.
+func portEngines(tokens []string) int64 {
+	size := lastPositiveInt(tokens, dataParallelSizeFlags...)
+	if size == nil || *size == 1 {
+		return 1
+	}
+	if hasFlag(tokens, dataParallelRankFlags...) ||
+		lastBool(tokens, externalLBFlags...) || lastBool(tokens, multiPortExternalLBFlags...) {
+		return 1
+	}
+	local := lastPositiveInt(tokens, dataParallelSizeLocalFlags...)
+	hybrid := lastBool(tokens, hybridLBFlags...) || (local != nil && hasFlag(tokens, dataParallelStartRankFlags...))
+	switch {
+	case !hybrid:
+		return *size
+	case local == nil:
+		return 1
+	default:
+		return min(*local, *size)
+	}
+}
+
+// lastPositiveInt scans a command line for the flags named. Both
+// "--flag value" and "--flag=value" forms are accepted; a value must be a
+// strictly positive integer, and a flag whose value is missing or not a
+// positive integer is ignored. A later occurrence overrides an earlier one,
+// matching engine flag parsing.
+func lastPositiveInt(tokens []string, names ...string) *int64 {
+	var last *int64
+	for i := 0; i < len(tokens); i++ {
+		flag, value, hasInline := strings.Cut(tokens[i], "=")
+		if !slices.Contains(names, flag) {
+			continue
+		}
+		if parsed := flagValue(value, hasInline, func() string {
+			return nextToken(tokens, i)
+		}); parsed != nil {
+			last = parsed
+		}
+	}
+	return last
+}
+
+// hasFlag reports whether the command line sets any of the flags named.
+func hasFlag(tokens []string, names ...string) bool {
+	return slices.ContainsFunc(tokens, func(token string) bool {
+		flag, _, _ := strings.Cut(token, "=")
+		return slices.Contains(names, flag)
+	})
+}
+
+// lastBool reports the value of a boolean flag given by its long and short
+// names: true after a set, false after "--no-" plus the long name, with a later
+// occurrence overriding an earlier one.
+func lastBool(tokens []string, names ...string) bool {
+	negated := "--no-" + strings.TrimPrefix(names[0], "--")
+	value := false
+	for _, token := range tokens {
+		switch {
+		case slices.Contains(names, token):
+			value = true
+		case token == negated:
+			value = false
+		}
+	}
+	return value
+}
+
+// flagValue resolves the value of one flag occurrence: the inline value after
+// '=', or the following token. It returns nil when the value is absent or not
+// a strictly positive integer.
+func flagValue(inline string, hasInline bool, next func() string) *int64 {
+	value := inline
+	if !hasInline {
+		value = next()
+	}
+	if value == "" || strings.HasPrefix(value, "-") {
+		return nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed <= 0 {
+		return nil
+	}
+	return &parsed
+}
+
+// nextToken returns the token following index i when one exists and is not
+// itself a flag, otherwise the empty string.
+func nextToken(tokens []string, i int) string {
+	if i+1 >= len(tokens) || strings.HasPrefix(tokens[i+1], "-") {
+		return ""
+	}
+	return tokens[i+1]
+}
+
+// isPodReady returns true if the pod's Ready condition is True.
+func isPodReady(obj *unstructured.Unstructured) bool {
+	conditions, _, _ := unstructured.NestedSlice(obj.Object, "status", "conditions")
+	for _, c := range conditions {
+		cond, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		t, _, _ := unstructured.NestedString(cond, "type")
+		if t != "Ready" {
+			continue
+		}
+		s, _, _ := unstructured.NestedString(cond, "status")
+		return s == "True"
+	}
+	return false
+}

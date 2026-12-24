@@ -48,26 +48,29 @@ type EntryRef struct {
 //     position was looked up. A miss is visited with found=false and no
 //     entries; the walk continues.
 //   - entries is every unfiltered record in that generation, in an order the
-//     consumer must not rely on. It is borrowed: read-only and valid only
-//     until visit returns, after which the index may reorder or overwrite its
-//     backing array. Consumers copy what they keep.
-//   - visit must not call back into the index; the generation's lock is held
-//     for the duration of the call. If visit panics, the lock is released
-//     and the panic propagates to the caller.
-//   - A visit sees an internally consistent generation, exclusive of writers
-//     and other visits using that generation. Capacity eviction may detach it
-//     and a later Add may install a new generation of the same key while
-//     visit runs. There is no snapshot across positions: a concurrent Add,
-//     Evict, or Clear may be visible at some positions and not at others.
+//     consumer must not rely on. It is read-only: other readers share it, and
+//     a write publishes a new slice and leaves this one unchanged.
+//   - visit runs without an index lock, so it does not hold up writers or
+//     other readers.
+//   - A visit sees an internally consistent generation. Capacity eviction may
+//     detach it and a later Add may install a new generation of the same key
+//     while visit runs. There is no snapshot across positions: a concurrent
+//     Add, Evict, or Clear may be visible at some positions and not at others.
 //   - Cancellation is polled at the first position, every 256th position
 //     after it, and once more when the walk ends, so a cancelled ctx always
 //     yields ctx.Err(); visits may run between the cancellation and the
 //     next poll.
-//   - When the walk ends, for any reason, the prefix of requestKeys through
-//     the last key found is marked most recently used in position order
-//     under one acquisition, skipping keys absent by then. Positions after
-//     the last key found are not promoted. Lookup promotes the same way, so
-//     a prefix that is only read stays resident under capacity pressure.
+//   - Each key found is marked visited as the walk reaches it, before
+//     its visit, so a walk that stops early or is cancelled marks only the
+//     keys it reached.
+//     The mark lands on the generation found, so it is lost if that
+//     generation is evicted meanwhile.
+//     Eviction passes over a visited key once and clears its mark, so a
+//     prefix that is read between evictions stays resident under capacity
+//     pressure.
+//     Recency is approximate: the mark does not record when or in which
+//     position order the keys were read.
+//     Lookup marks keys the same way.
 type KeyWalker interface {
 	WalkKeys(ctx context.Context, requestKeys []BlockHash,
 		visit func(pos int, found bool, entries []EntryRef) bool) error
@@ -81,34 +84,30 @@ const (
 )
 
 // WalkKeys implements KeyWalker. Keys are peeked in batches under one
-// acquisition of the LRU's shared lock, and each key's entries are visited
-// under that key's own lock after the shared lock is released, since evicting
-// a key holds the store's lock across the key's own: the eviction callback
-// drains the key's cache under the key's lock. The visited prefix is
-// promoted in a deferred call, so every exit path refreshes what was read.
+// acquisition of the store's shared lock, and each key's entries are visited
+// after that lock is released.
+// Each key found is marked on the node the batch returned, without taking
+// the shared lock again.
 func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	visit func(pos int, found bool, entries []EntryRef) bool,
 ) error {
-	visited := 0
-	// Every exit, cancellation included, refreshes what was read.
-	defer func() { m.data.Promote(requestKeys[:visited]) }()
-	var buf [walkBatchMax]*PodCache
+	var buf [walkBatchMax]peeked
 	batch := walkBatchMin
 	for start := 0; start < len(requestKeys); {
 		end := min(start+batch, len(requestKeys))
-		for i, pc := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
+		for i, p := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
 			pos := start + i
 			if pos&cancellationCheckMask == 0 && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if pc == nil {
+			if p.pc == nil {
 				if !visit(pos, false, nil) {
 					return ctx.Err()
 				}
 				continue
 			}
-			visited = pos + 1
-			if !pc.visitEntries(pos, visit) {
+			p.node.markVisited()
+			if !visit(pos, true, p.pc.load()) {
 				return ctx.Err()
 			}
 		}
@@ -116,12 +115,6 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 		batch = min(2*batch, walkBatchMax)
 	}
 	return ctx.Err()
-}
-
-func (pc *PodCache) visitEntries(pos int, visit func(int, bool, []EntryRef) bool) bool {
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
-	return visit(pos, true, pc.entries)
 }
 
 // interner assigns dense uint32 ordinals to strings, stable for its lifetime

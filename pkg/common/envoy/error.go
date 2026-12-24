@@ -34,7 +34,15 @@ import (
 // requestID appended to the message. If the error code is not recognized, it
 // returns a gRPC error instead of an ImmediateResponse.
 func BuildErrResponse(err error, apiType reqcommon.APIType, requestID string) (*extProcPb.ProcessingResponse, error) {
-	formatted, formatErr := errcommon.FormatError(err, apiType, requestID)
+	// The headers are serialized below and not kept, so the error is formatted
+	// without them and FormatError does not copy the map.
+	var headers map[string]string
+	toFormat := err
+	if e, ok := err.(errcommon.Error); ok {
+		headers, e.Headers = e.Headers, nil
+		toFormat = e
+	}
+	formatted, formatErr := errcommon.FormatError(toFormat, apiType, requestID)
 	if errors.Is(formatErr, errcommon.ErrNoHTTPStatus) {
 		return nil, status.Errorf(status.Code(err), "failed to handle request: %v", err)
 	}
@@ -45,7 +53,7 @@ func BuildErrResponse(err error, apiType reqcommon.APIType, requestID string) (*
 	contentType := &configPb.HeaderValueOption{
 		Header: &configPb.HeaderValue{Key: reqcommon.HeaderContentType, RawValue: []byte(reqcommon.ContentTypeJSON)},
 	}
-	setHeaders := append([]*configPb.HeaderValueOption{contentType}, GenerateHeadersMutation(formatted.Headers)...)
+	setHeaders := append([]*configPb.HeaderValueOption{contentType}, GenerateHeadersMutation(headers)...)
 
 	// Envoy applies the gRPC status only to a gRPC request.
 	var grpcStatus *extProcPb.GrpcStatus

@@ -216,8 +216,10 @@ func convertGenerateRequest(req *vllmwire.Request, stream bool) (*fwkrequest.Inf
 			CacheSalt: string(salt),
 			Features:  features,
 		},
-		MaxOutputTokens: maxTokens,
-		Stream:          stream,
+		MaxOutputTokens:      maxTokens,
+		Stream:               stream,
+		HasMedia:             req.HasMedia(),
+		TruncatePromptTokens: req.HasTruncatePromptTokens(),
 	}, nil
 }
 
@@ -404,7 +406,8 @@ func (p *VllmInferenceParser) RewritePriority(_ fwkrh.PriorityRewriteContext, pa
 
 // DropTransferFields removes the client's KV and EC transfer parameter fields
 // (Struct and JSON variants), which name the pod that a worker pulls KV blocks
-// or encoder outputs from.
+// or encoder outputs from, and kv_hints, whose actions name a peer the engine
+// connects to.
 func (p *VllmInferenceParser) DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, []string, error) {
 	raw, ok := payload.(fwkrequest.PayloadBytes)
 	if !ok {

@@ -89,7 +89,8 @@ func TestNewConfig(t *testing.T) {
 				require.NotNil(t, band.FairnessPolicy)
 				assert.Equal(t, DefaultFairnessPolicyRef, band.FairnessPolicy.TypedName().Name)
 				assert.Equal(t, defaultPriorityBandMaxBytes, band.MaxBytes)
-				assert.Equal(t, defaultPriorityBandMaxRequests, band.MaxRequests)
+				assert.Zero(t, band.MaxRequests,
+					"an unset request-count capacity stays zero: it resolves from the live intake capacity at read time")
 			},
 		},
 		{
@@ -133,15 +134,15 @@ func TestNewConfig(t *testing.T) {
 				assert.Contains(t, cfg.PriorityBands, 0, "PriorityBands should contain priority 0")
 				assert.Equal(t, defaultPriorityBandMaxBytes, cfg.PriorityBands[0].MaxBytes,
 					"Auto-provisioned priority 0 band should receive the byte-size default")
-				assert.Equal(t, defaultPriorityBandMaxRequests, cfg.PriorityBands[0].MaxRequests,
-					"Auto-provisioned priority 0 band should receive the request-count default")
+				assert.Zero(t, cfg.PriorityBands[0].MaxRequests,
+					"an unset request-count capacity stays zero: it resolves from the live intake capacity at read time")
 				require.NotNil(t, cfg.DefaultPriorityBand, "DefaultPriorityBand template must be initialized")
 				assert.NotNil(t, cfg.DefaultPriorityBand.FairnessPolicy)
 				assert.Equal(t, DefaultFairnessPolicyRef, cfg.DefaultPriorityBand.FairnessPolicy.TypedName().Name)
 				assert.Equal(t, defaultPriorityBandMaxBytes, cfg.DefaultPriorityBand.MaxBytes,
 					"Dynamic provisioning template should receive the byte-size default")
-				assert.Equal(t, defaultPriorityBandMaxRequests, cfg.DefaultPriorityBand.MaxRequests,
-					"Dynamic provisioning template should receive the request-count default")
+				assert.Zero(t, cfg.DefaultPriorityBand.MaxRequests,
+					"an unset request-count capacity stays zero: it resolves from the live intake capacity at read time")
 			},
 		},
 		{
@@ -417,9 +418,10 @@ func TestNewConfig_DefaultNegativePriorityBand(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.NotNil(t, cfg.DefaultNegativePriorityBand)
-		// Zero capacity values are treated as unset: bands are always bounded, never zero-capacity.
+		// Zero capacity values are treated as unset. Bytes keep their static default; requests
+		// stay zero and resolve from the live intake capacity at read time.
 		assert.Equal(t, defaultPriorityBandMaxBytes, cfg.DefaultNegativePriorityBand.MaxBytes)
-		assert.Equal(t, defaultPriorityBandMaxRequests, cfg.DefaultNegativePriorityBand.MaxRequests)
+		assert.Zero(t, cfg.DefaultNegativePriorityBand.MaxRequests)
 	})
 
 	t.Run("ShouldCloneNegativeBandTemplate", func(t *testing.T) {
@@ -437,4 +439,37 @@ func TestNewConfig_DefaultNegativePriorityBand(t *testing.T) {
 			"Clone should have a distinct pointer for DefaultNegativePriorityBand")
 		assert.Equal(t, original.DefaultNegativePriorityBand.MaxBytes, clone.DefaultNegativePriorityBand.MaxBytes)
 	})
+}
+
+func TestNewConfig_TemplatePriorityBand(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := NewConfig(newTestPriorityBandPolicyDefaults(),
+		WithTemplatePriorityBand(100),
+		WithTemplatePriorityBand(10),
+		WithTemplatePriorityBand(-10),
+		WithDefaultPriorityBand(&PriorityBandConfig{MaxRequests: 50}),
+		WithDefaultNegativePriorityBand(&PriorityBandConfig{MaxRequests: 5}),
+		WithPriorityBand(mustBand(t, 10, WithBandMaxRequests(20))),
+	)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name            string
+		priority        int
+		wantMaxRequests uint64
+	}{
+		{name: "built from the default template", priority: 100, wantMaxRequests: 50},
+		{name: "explicit band takes precedence", priority: 10, wantMaxRequests: 20},
+		{name: "negative priority uses the negative template", priority: -10, wantMaxRequests: 5},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			band, ok := cfg.PriorityBands[tc.priority]
+			require.True(t, ok, "band %d should be configured", tc.priority)
+			assert.Equal(t, tc.priority, band.Priority)
+			assert.Equal(t, tc.wantMaxRequests, band.MaxRequests)
+		})
+	}
 }

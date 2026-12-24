@@ -17,6 +17,7 @@ limitations under the License.
 package redis
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -212,9 +213,13 @@ type batchRetryConn struct {
 	executed <-chan struct{}
 }
 
+var wireExec = []byte("$4\r\nexec\r\n")
+
 func (c batchRetryConn) Write(data []byte) (int, error) {
 	n, err := c.Conn.Write(data)
-	if err == nil && c.armed.CompareAndSwap(true, false) {
+	// Fail the write that carries EXEC, not whichever write comes next: the
+	// client may write on a new pipeline connection (HELLO) first.
+	if err == nil && bytes.Contains(data, wireExec) && c.armed.CompareAndSwap(true, false) {
 		select {
 		case <-c.executed:
 		case <-time.After(time.Second):

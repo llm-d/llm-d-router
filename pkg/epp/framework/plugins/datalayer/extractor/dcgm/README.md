@@ -76,7 +76,16 @@ plugins:
         fixedRange:
           min: 0.0
           max: 1.0
-- type: kv-cache-utilization-scorer
+- name: kv-cache-utilization-scorer
+  type: endpoint-attribute-scorer
+  parameters:
+    attributeKey: KVCacheUsagePercent
+    algorithm:
+      type: linear_lower_is_better
+      normalization:
+        fixedRange:
+          min: 0
+          max: 1
 - type: max-score-picker
 - type: single-profile-handler
 - type: decode-filter

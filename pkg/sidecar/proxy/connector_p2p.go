@@ -64,13 +64,14 @@ func (p *p2pPeer) String() string {
 // nil when the dispatcher left the body unread. raw is body in its JSON wire
 // form, for callers that need bytes rather than the parsed map.
 type p2pRouting struct {
-	prefill   *p2pPeer
-	source    *kvSource
-	body      map[string]any
-	raw       []byte
-	grpcReq   *vllmwire.Request
-	ecParams  map[string]any
-	encodeRan bool
+	prefill        *p2pPeer
+	source         *kvSource
+	body           map[string]any
+	raw            []byte
+	grpcReq        *vllmwire.Request
+	ecParams       map[string]any
+	encodeRan      bool
+	preparedPrompt *vllmwire.PreparedPrompt
 }
 
 // kvSource is a validated kv_transfer_params.remote_kv_source block: the peer
@@ -168,6 +169,8 @@ func (s *Server) handleP2P(w http.ResponseWriter, r *http.Request, prefillPodHos
 	// Decode request: pull KV from the prefiller's OffloadingConnector P2P tier. Original body
 	// (streaming, token limits) is preserved.
 	decodeData := maps.Clone(requestData)
+	// Only prefill reads the encoder cache; decode gets KV from prefill and a decoder without an ECConnector warns on the field.
+	delete(decodeData, reqcommon.FieldECTransferParams)
 	decodeData[reqcommon.FieldKVTransferParams] = reqcommon.RemotePrefillerParams(kvRequestID, p2p.prefill.host, p2p.prefill.port)
 	setPromptTokenIDs(decodeData[reqcommon.FieldKVTransferParams].(map[string]any), promptTokenIDs)
 

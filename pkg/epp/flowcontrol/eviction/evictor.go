@@ -80,13 +80,18 @@ func (e *ImmediateResponseEvictor) Evict(ctx context.Context, item *flowcontrol.
 		return fmt.Errorf("eviction item %s has no eviction channel", item.RequestID)
 	}
 
+	var cancel func()
 	once, _ := e.closeOnce.LoadOrStore(item.RequestID, &sync.Once{})
 	once.(*sync.Once).Do(func() {
 		if e.registry != nil {
-			e.registry.SetReason(item.RequestID, errcommon.RequestDroppedReasonEvicted)
+			cancel = e.registry.markEvicted(item.RequestID, errcommon.RequestDroppedReasonEvicted, item.EvictCh)
+		} else {
+			close(item.EvictCh)
 		}
-		close(item.EvictCh)
 	})
+	if cancel != nil {
+		cancel()
+	}
 
 	log.FromContext(ctx).Info("Eviction signal sent",
 		"requestID", item.RequestID,

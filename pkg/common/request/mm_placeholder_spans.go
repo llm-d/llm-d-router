@@ -1,0 +1,135 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package request
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"golang.org/x/net/http/httpguts"
+)
+
+// MMPlaceholderSpansHeaderKey describes the collapsed multimodal placeholder
+// spans of a /inference/v1/generate request whose content_parts carry raw
+// media (render with mm_payload: none). Each collapsed span is one token
+// standing for a run of copies of itself, so the EPP can rebuild the expanded
+// prompt and its multimodal features without the media. The coordinator sets
+// it on outbound calls, drops a client copy on ingress, and the EPP removes it
+// before forwarding to a model server.
+const MMPlaceholderSpansHeaderKey = "x-llm-d-mm-placeholder-spans"
+
+// MMPlaceholderSpan is one collapsed placeholder span of a prompt.
+type MMPlaceholderSpan struct {
+	// CollapsedOffset is the index of the span's single token in the
+	// collapsed token_ids.
+	CollapsedOffset int
+	// ExpandedLength is the number of tokens the span stands for once the
+	// model server expands it.
+	ExpandedLength int
+	// Modality of the item, as in the render step's mm_hashes keys.
+	Modality Modality
+	// Hash is the render step's mm_hashes value for the item, unchanged, so
+	// the KV block keys it feeds match the blocks the engine reports.
+	Hash string
+}
+
+// FormatMMPlaceholderSpans encodes spans as the header value: comma-separated
+// collapsed_offset:expanded_length:modality:hash entries in prompt order. It
+// rejects a hash that HTTP would not deliver unchanged: one that ends in a
+// space or tab, which readers trim, or holds a control character.
+func FormatMMPlaceholderSpans(spans []MMPlaceholderSpan) (string, error) {
+	size := 0
+	for i, s := range spans {
+		if strings.ContainsAny(string(s.Modality), ":,") || strings.Contains(s.Hash, ",") {
+			return "", fmt.Errorf("span %d: modality %q or hash %q holds a separator", i, s.Modality, s.Hash)
+		}
+		if strings.HasSuffix(s.Hash, " ") || strings.HasSuffix(s.Hash, "\t") || !httpguts.ValidHeaderFieldValue(s.Hash) {
+			return "", fmt.Errorf("span %d: hash %q cannot be sent in a header unchanged", i, s.Hash)
+		}
+		// Room for four separators and two numbers of up to 10 digits.
+		size += 24 + len(s.Modality) + len(s.Hash)
+	}
+	var b strings.Builder
+	b.Grow(size)
+	var digits [20]byte
+	for i, s := range spans {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.Write(strconv.AppendInt(digits[:0], int64(s.CollapsedOffset), 10))
+		b.WriteByte(':')
+		b.Write(strconv.AppendInt(digits[:0], int64(s.ExpandedLength), 10))
+		b.WriteByte(':')
+		b.WriteString(string(s.Modality))
+		b.WriteByte(':')
+		b.WriteString(s.Hash)
+	}
+	return b.String(), nil
+}
+
+// ParseMMPlaceholderSpans decodes a header value for a request whose
+// collapsed token_ids hold collapsedLen tokens. It rejects the whole value
+// when an entry is malformed, the offsets are not strictly ascending or fall
+// outside the prompt, a length is below 1, a modality or hash is empty, or
+// the expanded prompt would exceed maxExpanded tokens. The entry count is
+// checked against collapsedLen before anything is allocated.
+func ParseMMPlaceholderSpans(value string, collapsedLen, maxExpanded int) ([]MMPlaceholderSpan, error) {
+	if value == "" {
+		return nil, errors.New("empty value")
+	}
+	if collapsedLen > maxExpanded {
+		return nil, fmt.Errorf("a prompt of %d tokens exceeds %d tokens", collapsedLen, maxExpanded)
+	}
+	n := strings.Count(value, ",") + 1
+	if n > collapsedLen {
+		return nil, fmt.Errorf("%d spans for a prompt of %d tokens", n, collapsedLen)
+	}
+	spans := make([]MMPlaceholderSpan, 0, n)
+	expanded := collapsedLen
+	for entry := range strings.SplitSeq(value, ",") {
+		i := len(spans)
+		// Only the first three colons separate fields: a hash can hold colons.
+		offsetText, rest, _ := strings.Cut(entry, ":")
+		lengthText, rest, _ := strings.Cut(rest, ":")
+		modality, hash, ok := strings.Cut(rest, ":")
+		if !ok {
+			return nil, fmt.Errorf("span %d: want offset:length:modality:hash, got %q", i, entry)
+		}
+		offset, err := strconv.Atoi(offsetText)
+		if err != nil || offset < 0 || offset >= collapsedLen {
+			return nil, fmt.Errorf("span %d: offset %q outside a prompt of %d tokens", i, offsetText, collapsedLen)
+		}
+		if i > 0 && offset <= spans[i-1].CollapsedOffset {
+			return nil, fmt.Errorf("span %d: offset %d does not follow %d", i, offset, spans[i-1].CollapsedOffset)
+		}
+		length, err := strconv.Atoi(lengthText)
+		if err != nil || length < 1 {
+			return nil, fmt.Errorf("span %d: length %q is not a positive integer", i, lengthText)
+		}
+		if length-1 > maxExpanded-expanded {
+			return nil, fmt.Errorf("span %d: the expanded prompt exceeds %d tokens", i, maxExpanded)
+		}
+		expanded += length - 1
+		if modality == "" || hash == "" {
+			return nil, fmt.Errorf("span %d: empty modality or hash", i)
+		}
+		spans = append(spans, MMPlaceholderSpan{CollapsedOffset: offset, ExpandedLength: length, Modality: Modality(modality), Hash: hash})
+	}
+	return spans, nil
+}

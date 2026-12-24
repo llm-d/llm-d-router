@@ -44,7 +44,11 @@ no `TokenizedPrompt` is a no-op.
 
 Set `kvEventsConfig.engineType` to `sglang` for SGLang KV-events. It defaults
 to `vllm` when omitted. SGLang publishes the configured `topic` verbatim without
-a model suffix. In SGLang's `--kv-events-config`, set `topic` to
+a model suffix, except that a storage backend publishing under a cache owner
+appends `/owner/<sha256 hex>`, which the SGLang adapter removes from the model
+name. SGLang publishes under a cache owner only with `"format": "dynamo"` and a
+publisher bound to a reachable TCP endpoint, so use pod discovery for these
+publishers. In SGLang's `--kv-events-config`, set `topic` to
 `kv@<model-name>` for pod discovery, or `kv@<pod-id>@<model-name>` for
 `zmqEndpoint`. Keep `kvEventsConfig.topicFilter` at `kv@`. Without
 `@<model-name>`, the adapter records an empty model name and lookups miss
@@ -77,6 +81,20 @@ the exported volume. With `kvEventsSourceRef`, the `tracing` field of that
 `kv-events-source` decides instead. The EPP `--tracing` flag gates tracing as a
 whole, so this field has no effect while that is off.
 
+Set `kvEventsConfig.indexSlidingWindowGroups` to `true` to index the
+sliding-window KV cache groups of hybrid models (for example gpt-oss) once a
+group's events report its window size. Their stores and removals go to a
+separate in-memory window index, keyed by group, which scoring does not read.
+It defaults to `false`, and sliding-window stores are then skipped. With it on,
+a store whose engine blocks are larger than `blockSizeTokens` is skipped too,
+since the prefix index resolves such a block to only its last canonical block.
+`kvEventsConfig.windowIndexConfig` sizes the window index (`size` and
+`podCacheSize`, as in `inMemoryConfig`); it defaults to
+`indexerConfig.kvBlockIndexConfig.inMemoryConfig`. The residency
+gauges (`llm_d_epp_kv_cache_index_resident_keys` and
+`llm_d_epp_kv_cache_index_resident_bytes`) keep describing the prefix index;
+the memory backend's counters include the window index.
+
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
 vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)
 to warm a pod's index from its current cache state. This is experimental: it
@@ -93,6 +111,10 @@ a pod's identity from the event topic, and all ranks of a pod share one score.
 
 A rank endpoint's subscriber dials `socketPort` plus the endpoint's
 data-parallel rank, as vLLM offsets each engine's publisher and snapshot ports.
+
+For SGLang global rank discovery, set `kvEventsConfig.podDiscoveryConfig.grpcBasePort`.
+When using `kvEventsSourceRef`, configure it on the referenced source instead.
+See [KV-event discovery](../../../../../../../docs/discovery.md#per-worker-kv-events).
 
 A subscriber that joins mid-stream, sees the engine restart, or sees a gap in
 the event sequence loads the snapshot, then follows live events after the

@@ -30,6 +30,7 @@ func TestDataSourceConfigParams_UsesBuiltInDefaults(t *testing.T) {
 		Scheme:             defaultMetricsScheme,
 		Path:               defaultMetricsPath,
 		InsecureSkipVerify: defaultMetricsInsecureSkipVerify,
+		FilterByQueryParam: true,
 	}
 
 	if !reflect.DeepEqual(cfg, expected) {

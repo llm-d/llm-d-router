@@ -140,6 +140,7 @@ func (s *PrefillStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Re
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
 	reqCtx.CaptureResponseHeaders(resp.Header)
 	sglangReq.PrefillStream = ps
+	reqCtx.PrefillRan = true
 
 	// Return once response headers arrive: SGLang prefill blocks in its
 	// bootstrap queue until decode connects with the matching bootstrap_room,

@@ -28,11 +28,11 @@ import (
 // chain from any engine block of one BlockStored event whose engine blocks are
 // smaller than the canonical block.
 type anchorNode struct {
-	// tokens are the event's tokens, blockSize per engine block, and engineKeys
-	// its engine keys.
+	// tokens are the event's tokens, blockSize per engine block. Keep the raw
+	// hashes so the dedup filter can check which group holds the pages.
 	tokens     []uint32
 	blockSize  int
-	engineKeys []kvblock.BlockHash
+	pageHashes []uint64
 	// features are the event's extra features per engine block, cut after the
 	// last non-nil entry.
 	features []*kvblock.BlockExtraFeatures
@@ -48,9 +48,9 @@ type anchorNode struct {
 type residual struct {
 	// key is the request key of the canonical block ending at the boundary.
 	key kvblock.BlockHash
-	// tokens, engineKeys and features describe the run's engine blocks.
+	// tokens, pageHashes and features describe the run's engine blocks.
 	tokens     []uint32
-	engineKeys []kvblock.BlockHash
+	pageHashes []uint64
 	features   []*kvblock.BlockExtraFeatures
 }
 
@@ -82,7 +82,7 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 		return residual{
 			key:        n.keys[completed-1],
 			tokens:     slices.Clone(n.tokens[first*n.blockSize : end]),
-			engineKeys: slices.Clone(n.engineKeys[first:blocks]),
+			pageHashes: slices.Clone(n.pageHashes[first:blocks]),
 			features:   trimFeatures(featureRange(n.features, first, blocks)),
 		}
 	}
@@ -90,15 +90,15 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 		return residual{
 			key:        n.head.key,
 			tokens:     slices.Clone(n.tokens[:end]),
-			engineKeys: slices.Clone(n.engineKeys[:blocks]),
+			pageHashes: slices.Clone(n.pageHashes[:blocks]),
 			features:   trimFeatures(featureRange(n.features, 0, blocks)),
 		}
 	}
 	return residual{
 		key:        n.head.key,
 		tokens:     slices.Concat(n.head.tokens, n.tokens[:end]),
-		engineKeys: slices.Concat(n.head.engineKeys, n.engineKeys[:blocks]),
-		features: trimFeatures(joinFeatures(n.head.features, len(n.head.engineKeys),
+		pageHashes: slices.Concat(n.head.pageHashes, n.pageHashes[:blocks]),
+		features: trimFeatures(joinFeatures(n.head.features, len(n.head.pageHashes),
 			featureRange(n.features, 0, blocks), blocks)),
 	}
 }
@@ -184,16 +184,18 @@ func (a *partialBlockAnchors) lookup(podIdentifier string, engineKey kvblock.Blo
 // keeps its anchor: the same engine hash is the same position on the chain.
 // The request key node completes over its head is registered on the head's
 // engine blocks.
-func (a *partialBlockAnchors) record(podIdentifier string, node *anchorNode, canonicalBlockSize int) {
+func (a *partialBlockAnchors) record(
+	podIdentifier string, modelSeed uint64, engineKeys []kvblock.BlockHash, node *anchorNode, canonicalBlockSize int,
+) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	pod := a.pods[podIdentifier]
 	if pod == nil {
-		pod = &podAnchors{entries: make(map[kvblock.BlockHash]anchorRef, len(node.engineKeys))}
+		pod = &podAnchors{entries: make(map[kvblock.BlockHash]anchorRef, len(engineKeys))}
 		a.pods[podIdentifier] = pod
 		a.podCount.Add(1)
 	}
-	for i, key := range node.engineKeys {
+	for i, key := range engineKeys {
 		if _, ok := pod.entries[key]; !ok {
 			pod.entries[key] = anchorRef{node: node, block: int32(i)} //#nosec G115 -- bounded by the event's block count
 		}
@@ -204,7 +206,8 @@ func (a *partialBlockAnchors) record(podIdentifier string, node *anchorNode, can
 	if pod.dependents == nil {
 		pod.dependents = make(map[kvblock.BlockHash]map[kvblock.BlockHash]struct{})
 	}
-	for _, key := range node.head.engineKeys {
+	for _, hash := range node.head.pageHashes {
+		key := namespacedEngineKey(modelSeed, hash)
 		requestKeys := pod.dependents[key]
 		if requestKeys == nil {
 			requestKeys = make(map[kvblock.BlockHash]struct{}, 1)
@@ -317,8 +320,8 @@ func (a *partialBlockAnchors) remove(
 		// The request key this event completed over its head is mapped from its
 		// first engine blocks and leaves the index with them.
 		if n := ref.node; n != lastForgotten && int(ref.block) < n.headBlocks(canonicalBlockSize) {
-			for _, headKey := range n.head.engineKeys {
-				pod.forget(headKey, n.keys[0])
+			for _, hash := range n.head.pageHashes {
+				pod.forget(namespacedEngineKey(modelSeed, hash), n.keys[0])
 			}
 			lastForgotten = n
 		}
