@@ -264,6 +264,31 @@ func TestSkipsEchoAndReturnPromptText(t *testing.T) {
 	}
 }
 
+// vLLM's Rust frontend answers 400 to a beam-search request with kv_transfer_params.
+func TestSkipsBeamSearch(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		value        any
+		wantForwards bool
+	}{
+		{name: "true", value: true},
+		{name: "raw_true", value: json.RawMessage(`true`)},
+		{name: "false", value: false, wantForwards: true},
+		{name: "raw_null", value: json.RawMessage(`null`), wantForwards: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := New("fwd", Config{})
+			require.NoError(t, err)
+			payload := fwkrequest.PayloadMap{commonrequest.FieldUseBeamSearch: tt.value}
+			body := chat(payload, tokenized(1, 2))
+			run(t, p, body)
+			_, forwarded := payload[commonrequest.FieldKVTransferParams]
+			assert.Equal(t, tt.wantForwards, forwarded)
+			assert.Equal(t, tt.wantForwards, body.Mutated)
+		})
+	}
+}
+
 func TestSkips(t *testing.T) {
 	p, _ := New("fwd", Config{MinTokens: 3})
 	mm := tokenized(1, 2, 3, 4)

@@ -91,6 +91,8 @@ The plugin forwards IDs only for single-prompt, text-only requests. It skips:
   follow-up PR, pending vllm-project/vllm#64721);
 - chat requests with `echo` or `return_prompt_text` set: the former makes vLLM discard the
   forwarded IDs anyway, and the latter would return `null` prompt text on the reuse branch;
+- chat requests with `use_beam_search`: vLLM's Rust frontend answers 400 to `kv_transfer_params` with
+  beam search;
 - payloads that are not mutable JSON, or whose `kv_transfer_params` is not an object;
 - requests whose `kv_transfer_params` already carries `prompt_token_ids`: stripped by default, or
   kept as sent when `trustCallerTokenIDs` is `true` (an explicit `null` counts as absent and is replaced).
