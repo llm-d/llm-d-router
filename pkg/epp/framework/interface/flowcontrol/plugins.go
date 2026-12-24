@@ -125,6 +125,9 @@ type SaturationDetector interface {
 	// The FlowController consumes this signal to make dispatch decisions:
 	//   - If Saturation() >= 1.0: Stop dispatching and apply backpressure (buffer requests).
 	//   - If Saturation() < 1.0: Continue dispatching traffic to the pool.
+	//
+	// The endpoints slice is owned by the framework: read-only, and it MUST NOT be retained after the
+	// call returns.
 	Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64
 }
 

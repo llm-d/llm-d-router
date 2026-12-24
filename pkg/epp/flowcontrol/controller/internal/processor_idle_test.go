@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 // manualDispatchTimer is an unbuffered clock.Timer driven directly by tests.
@@ -537,4 +539,53 @@ func TestProcessor_SubmitBusyToIdleResetsTimer(t *testing.T) {
 	tickAndWait(t, timer, h.ctx.Done())
 	assert.Equal(t, idleDispatchInterval, timer.intervalNow())
 	h.Stop()
+}
+
+// interleavedEndpoints returns n endpoints that serve both the prefill and the decode stage.
+func interleavedEndpoints(n int) []fwkdl.Endpoint {
+	eps := make([]fwkdl.Endpoint, n)
+	for i := range eps {
+		eps[i] = fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+			Labels: map[string]string{bylabel.RoleLabel: bylabel.RolePrefillDecode},
+		}, nil)
+	}
+	return eps
+}
+
+// TestProcessor_PartitionEndpointsReusesBuffers is not parallel because testing.AllocsPerRun
+// panics while parallel tests run.
+func TestProcessor_PartitionEndpointsReusesBuffers(t *testing.T) {
+	p := new(Processor)
+	pool := interleavedEndpoints(100)
+	// AllocsPerRun makes one call before it counts, which sizes the buffers.
+	assert.Zero(t, testing.AllocsPerRun(100, func() { p.partitionEndpoints(pool) }))
+}
+
+func TestProcessor_DispatchCycleReleasesEndpoints(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t, testCleanupTick)
+	h.addQueue(testFlow)
+	var evaluated [][]fwkdl.Endpoint
+	h.saturationDetector.SaturationFunc = func(_ context.Context, endpoints []fwkdl.Endpoint) float64 {
+		evaluated = append(evaluated, slices.Clone(endpoints))
+		return 0
+	}
+
+	pool := interleavedEndpoints(2)
+	h.endpointCandidates.Candidates = pool
+	h.processor.dispatchCycle(t.Context())
+	h.endpointCandidates.Candidates = pool[:1]
+	h.processor.dispatchCycle(t.Context())
+
+	// One prefill and one decode evaluation per cycle.
+	require.Equal(t, [][]fwkdl.Endpoint{pool, pool, pool[:1], pool[:1]}, evaluated)
+	p := h.processor
+	for _, buf := range [][]fwkdl.Endpoint{p.prefillEndpoints, p.decodeEndpoints, p.interleavedEndpoints} {
+		buf = buf[:cap(buf)]
+		require.NotEmpty(t, buf)
+		for _, ep := range buf {
+			assert.Nil(t, ep)
+		}
+	}
 }
