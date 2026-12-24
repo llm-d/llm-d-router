@@ -336,8 +336,9 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 			return
 		}
 		status, msg := classifyPipelineError(err, reqCtx.RequestID)
+		// A 502 is the coordinator's own answer, so the upstream's Retry-After does not apply.
 		var upstream *pipeline.UpstreamError
-		if status < http.StatusInternalServerError && errors.As(err, &upstream) && upstream.StatusCode == status && upstream.RetryAfter != "" {
+		if status != http.StatusBadGateway && errors.As(err, &upstream) && upstream.RetryAfter != "" {
 			cw.Header().Set(errcommon.RetryAfterHeaderKey, upstream.RetryAfter)
 		}
 		rejectInference(logger, cw, apiType, status, msg)

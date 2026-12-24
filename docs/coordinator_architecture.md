@@ -337,7 +337,8 @@ draining.
    - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
      the render service, or an HTTP `prefill` leg got `503` or, with `kv-nixl`, finished as
      `abort` without a KV handoff; see [Step re-runs](#step-re-runs)) returns
-     `503 Service Unavailable` with a message that names the step's service;
+     `503 Service Unavailable` with a message that names the step's service, and with the
+     `Retry-After` header of a prefill `503`;
    - any other error, including any other upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.

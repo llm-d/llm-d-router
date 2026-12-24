@@ -261,7 +261,7 @@ func TestHandleInference_RetryAfterOfRejectedLeg(t *testing.T) {
 		{"http_429", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusTooManyRequests, retryAfter, http.StatusTooManyRequests, []string{"7"}},
 		{"http_429_without_the_header", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusTooManyRequests, nil, http.StatusTooManyRequests, nil},
 		{"http_502", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusBadGateway, retryAfter, http.StatusBadGateway, nil},
-		{"http_503_answered_as_502", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusServiceUnavailable, retryAfter, http.StatusBadGateway, nil},
+		{"http_503", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusServiceUnavailable, retryAfter, http.StatusServiceUnavailable, []string{"7"}},
 		{"grpc_prefill_429", config.WorkerProtocolGRPC, steps.NewPrefillStep, http.StatusTooManyRequests, retryAfter, http.StatusTooManyRequests, []string{"7"}},
 		{"grpc_prefill_resource_exhausted", config.WorkerProtocolGRPC, steps.NewPrefillStep, http.StatusOK, resourceExhausted, http.StatusTooManyRequests, []string{"7"}},
 		{"grpc_prefill_unavailable", config.WorkerProtocolGRPC, steps.NewPrefillStep, http.StatusOK, unavailable, http.StatusBadGateway, nil},
