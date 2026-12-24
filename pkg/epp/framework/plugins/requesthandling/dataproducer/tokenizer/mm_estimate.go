@@ -488,15 +488,6 @@ func (e audioEstimator) placeholderCount(data string, meta audioMetadata) int {
 	return e.tokensForDuration(e.durationSeconds(data, meta))
 }
 
-// placeholderCountUploaded estimates placeholder tokens for an uploaded audio
-// file part described by head and size. Duration resolution mirrors
-// placeholderCount: a header value wins, then the payload (exact for PCM WAV,
-// size/bytesPerSecond otherwise), then configuration, then the built-in
-// default.
-func (e audioEstimator) placeholderCountUploaded(head []byte, size int64, meta audioMetadata) int {
-	return e.tokensForDuration(e.durationSecondsUploaded(head, size, meta))
-}
-
 // tokensForDuration converts a clip's length in seconds into a placeholder
 // token count: duration*tokensPerSecond, capped, plus the model's begin/end
 // overhead. Always >= 1.
@@ -558,10 +549,21 @@ func decodeAudioHead(data string) ([]byte, int64) {
 	return head[:n], size
 }
 
-// AudioDurationSeconds returns an uploaded audio clip's duration using the
-// same precedence as the input token estimate: the duration header wins, then
+// AudioDurationSeconds returns an uploaded audio clip's duration. The duration
+// the token producer resolved for the input estimate wins, so a configured
+// estimate.audio applies to both. Without it, it uses the same precedence as
+// the input estimate with built-in defaults: the duration header wins, then
 // the PCM WAV header, then its byte rate, then the built-in default.
-func AudioDurationSeconds(head []byte, size int64, headers map[string]string) float64 {
+func AudioDurationSeconds(tokenized *fwkrequest.TokenizedRequest, head []byte, size int64, headers map[string]string) float64 {
+	if tokenized != nil {
+		for _, prompt := range tokenized.Prompts {
+			for _, f := range prompt.MultiModalFeatures {
+				if f.Modality == reqcommon.ModalityAudio && finitePositive(f.DurationSeconds) {
+					return f.DurationSeconds
+				}
+			}
+		}
+	}
 	return (audioEstimator{}).durationSecondsUploaded(head, size, parseAudioMetadataHeaders(headers))
 }
 

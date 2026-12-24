@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/png"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -2053,6 +2054,62 @@ func TestTranscriptionsEstimator_NoFilePart(t *testing.T) {
 	tp, err := estimateBackend{}.produce(context.Background(), transcriptionsBody("", fwkrequest.UploadedMedia{}))
 	require.NoError(t, err)
 	assert.Equal(t, audioTokens(defaultAudioDuration), tp.Prompts[0].MultiModalFeatures[0].Length)
+}
+
+// TestAudioDurationSeconds_MatchesConfiguredInputDuration asserts the input
+// placeholder count and the output side's duration both come from the
+// configured estimate.audio defaults.
+func TestAudioDurationSeconds_MatchesConfiguredInputDuration(t *testing.T) {
+	configured := estimateBackend{aud: newAudioEstimator(&estimateConfig{
+		Audio: &audioEstimateConfig{DefaultBytesPerSecond: 4000, DefaultDuration: 7},
+	})}
+	nonWAV := fwkrequest.UploadedMedia{SizeBytes: 40000, Head: []byte("not-a-wav-header")}
+	tests := []struct {
+		name    string
+		backend estimateBackend
+		media   fwkrequest.UploadedMedia
+		want    float64
+	}{
+		{"non_wav_uses_configured_byte_rate", configured, nonWAV, 10},
+		{"empty_payload_uses_configured_duration", configured, fwkrequest.UploadedMedia{}, 7},
+		{"unconfigured_backend_uses_default_byte_rate", estimateBackend{}, nonWAV, 2.5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tp, err := tt.backend.produce(t.Context(), transcriptionsBody("", tt.media))
+			require.NoError(t, err)
+			require.Len(t, tp.Prompts, 1)
+			require.Len(t, tp.Prompts[0].MultiModalFeatures, 1)
+			assert.Equal(t, audioTokens(tt.want), tp.Prompts[0].MultiModalFeatures[0].Length, "input placeholders")
+			assert.Equal(t, tt.want, AudioDurationSeconds(tp, tt.media.Head, tt.media.SizeBytes, nil), "output duration")
+		})
+	}
+}
+
+// TestAudioDurationSeconds_FallsBackWithoutResolvedDuration asserts a missing
+// or invalid stored duration falls back to the built-in resolution.
+func TestAudioDurationSeconds_FallsBackWithoutResolvedDuration(t *testing.T) {
+	withDuration := func(d float64) *fwkrequest.TokenizedRequest {
+		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
+			MultiModalFeatures: []fwkrequest.MultiModalFeature{{Modality: reqcommon.ModalityAudio, DurationSeconds: d}},
+		}}}
+	}
+	tests := []struct {
+		name      string
+		tokenized *fwkrequest.TokenizedRequest
+	}{
+		{"nil_tokenized_request", nil},
+		{"zero_duration", withDuration(0)},
+		{"negative_duration", withDuration(-1)},
+		{"nan_duration", withDuration(math.NaN())},
+		{"positive_infinity", withDuration(math.Inf(1))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// 40000 bytes at the built-in 16000 B/s.
+			assert.Equal(t, 2.5, AudioDurationSeconds(tt.tokenized, []byte("not-a-wav-header"), 40000, nil))
+		})
+	}
 }
 
 // TestEstimateBackend_ChatAudioWeightingDistinct asserts two clips of different
