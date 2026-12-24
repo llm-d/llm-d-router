@@ -341,6 +341,51 @@ func TestUncensoredReasoningShockDetectsBeforeCompletion(t *testing.T) {
 	require.Less(t, shockSnap.Roles["colocated"].CapacityRPS, baseCap*0.4, "per-replica RPS capacity must drop sharply on reasoning shock")
 }
 
+func TestUncensoredResidencyExcludesPreFirstTokenRequestsFromLiveOut(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DemandWindow = "20s"
+	cfg.PersistenceDuration = "0s"
+	cfg.DefaultOutputTokens = 64.0
+	cfg.TPOTBaseSeconds = 0.02
+
+	p, now := newTestProducer(t, cfg)
+	ep := makeEndpoint("vllm-wait-0", 10, 0, 0.3)
+	dlEP := makeDLEndpoint("vllm-wait-0", 10, 0.3)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dlEP}))
+
+	sched := &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+	}
+
+	// Dispatch 20 requests that are still waiting for their first token (prefill congestion).
+	reqs := make([]*fwksched.InferenceRequest, 20)
+	for i := range reqs {
+		req := makeRequest(fmt.Sprintf("prefill-wait-%d", i), 512)
+		reqs[i] = req
+		require.NoError(t, p.Produce(t.Context(), req, nil))
+		require.NoError(t, p.PreRequest(t.Context(), req, sched))
+	}
+
+	// With admittedRPS = 20 / 20s = 1.0, counting pre-first-token requests would compute
+	// liveOut = (20 / 1.0) / 0.02 = 1000 -> 750 tokens. Excluding them keeps the 64-token baseline.
+	waitSnap := p.Evaluate(*now)
+	require.InDelta(t, 64.0, waitSnap.Roles["colocated"].UncensoredOutTokens, 1e-6,
+		"requests awaiting first token must not inflate uncensored output tokens")
+
+	// Once those requests receive their first token and enter decode, the Little's Law floor engages.
+	for _, req := range reqs {
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{
+			RequestID:      req.RequestID,
+			StartOfStream:  true,
+			StreamedEvents: 1,
+		}, ep.GetMetadata())
+	}
+	decodeSnap := p.Evaluate(*now)
+	require.GreaterOrEqual(t, decodeSnap.Roles["colocated"].UncensoredOutTokens, 700.0,
+		"decoding requests past first token should engage the Little's Law floor")
+}
+
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
 	ctx := t.Context()
 

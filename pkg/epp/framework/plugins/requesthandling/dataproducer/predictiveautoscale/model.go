@@ -383,11 +383,12 @@ func (m *engineModel) outputAndLatencyMoments(
 	// (e.g., short chat -> long reasoning) BEFORE long requests complete.
 	if m.cfg.uncensoredResidency && len(active) > 0 {
 		var activeSum, activeSqSum float64
-		var activeCount int
+		var activeCount, runningCount int
 		for _, r := range active {
 			if r.firstTokenAt.IsZero() {
 				continue
 			}
+			runningCount++
 			estTok := float64(r.streamedTokens)
 			if estTok < 1 {
 				elapsed := now.Sub(r.firstTokenAt).Seconds()
@@ -420,8 +421,10 @@ func (m *engineModel) outputAndLatencyMoments(
 			}
 		}
 		// Secondary uncensored floor from Little's Law N_running / lambda_admitted.
-		if admittedRPS > 0.1 && len(active) >= 3 {
-			liveOut := (float64(len(active)) / admittedRPS) / math.Max(math.Max(obsTPOT, m.cfg.tpotBaseSeconds), 0.005)
+		// Count only requests that have received their first token (matching liveResidency)
+		// so prefill-queued requests do not inflate estimated output length.
+		if admittedRPS > 0.1 && runningCount >= 3 {
+			liveOut := (float64(runningCount) / admittedRPS) / math.Max(math.Max(obsTPOT, m.cfg.tpotBaseSeconds), 0.005)
 			if liveOut > meanOut && liveOut < 16384 {
 				meanOut = math.Max(meanOut, 0.75*liveOut)
 			}
