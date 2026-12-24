@@ -18,6 +18,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +48,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
 )
 
 // workerCall is what the fake worker pod received.
@@ -146,9 +151,9 @@ dataLayer:
 `, endpointsPath, strings.Join(plugins, ""))
 }
 
-// indent prefixes every line of s with n spaces.
-func indent(s string, n int) string {
-	pad := strings.Repeat(" ", n)
+// indent prefixes every line of s with four spaces.
+func indent(s string) string {
+	const pad = "    "
 	return pad + strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\n"+pad)
 }
 
@@ -186,7 +191,7 @@ epp:
   pool_name: pool
   allow_experimental_plugins: true
   config_text: |
-`+indent(eppConfigText(endpoints, tc.plugins...), 4)+"\n"))
+`+indent(eppConfigText(endpoints, tc.plugins...))+"\n"))
 			require.NoError(t, err)
 			url, stop := startRouter(t, cfg)
 
@@ -217,6 +222,171 @@ epp:
 	}
 }
 
+type drainTestSyncer struct {
+	*localsyncer.LocalSyncer
+	serving context.Context
+	closed  atomic.Int32
+	bounded atomic.Bool
+}
+
+func (s *drainTestSyncer) Close(ctx context.Context) {
+	_, deadline := ctx.Deadline()
+	s.bounded.Store(deadline && ctx.Err() == nil && s.serving.Err() == nil)
+	s.closed.Add(1)
+}
+
+func TestRunRouter_ClosesSyncerAfterDrain(t *testing.T) {
+	const syncerType = "router-drain-syncer"
+	syncer := &drainTestSyncer{}
+	fwkplugin.Register(syncerType, fwkplugin.StabilityBeta, func(name string, _ *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		syncer.LocalSyncer = localsyncer.NewLocalSyncer(name, "test-replica")
+		syncer.serving = handle.Context()
+		return syncer, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, syncerType)
+		delete(fwkplugin.RegistryMetadata, syncerType)
+	})
+
+	blocked, release := context.WithCancel(t.Context())
+	defer release()
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[]}\n\n")
+		_ = http.NewResponseController(w).Flush()
+		<-blocked.Done()
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(worker.Close)
+	endpoints := writeEndpoints(t, worker.Listener.Addr().String())
+	eppText := eppConfigText(endpoints, "  - type: "+syncerType+"\n") +
+		"  crossReplica:\n    syncerPluginRef: " + syncerType + "\n"
+	cfg, err := loadConfig(writeConfig(t, `
+server:
+  secure_serving: false
+  metrics_port: 0
+  shutdown_timeout: 5s
+pipeline:
+  steps: []
+epp:
+  pool_name: pool
+  config_text: |
+`+indent(eppText)+"\n"))
+	require.NoError(t, err)
+	url, stop := startRouter(t, cfg)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/completions", strings.NewReader(`{"model":"m","prompt":"hi","stream":true}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := noKeepAlive.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+	// Shutdown closes the listener before waiting for the in-flight request.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Zero(c, readyzStatus(url))
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.Zero(t, syncer.closed.Load())
+	release()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "data: [DONE]")
+	require.NoError(t, <-stopped)
+	require.Equal(t, int32(1), syncer.closed.Load())
+	require.True(t, syncer.bounded.Load())
+	require.ErrorIs(t, syncer.serving.Err(), context.Canceled)
+}
+
+// The router verifies the worker against the backend CA, authenticates with
+// the backend client certificate, and picks up a certificate rotated on disk
+// without a restart.
+func TestRunRouter_BackendClientCert(t *testing.T) {
+	v1, err := clientCertV1()
+	require.NoError(t, err)
+	v2, err := clientCertV2()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	writeClientCert(t, v1, certPath, keyPath)
+
+	// The worker answers with the common name of the client certificate.
+	worker := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"cmpl-1","object":"text_completion","model":"m","choices":[{"index":0,"text":%q,"finish_reason":"stop"}]}`,
+			r.TLS.PeerCertificates[0].Subject.CommonName)
+	}))
+	worker.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
+	worker.StartTLS()
+	t.Cleanup(worker.Close)
+
+	cfg, err := loadConfig(writeConfig(t, fmt.Sprintf(`
+server:
+  secure_serving: false
+  metrics_port: 0
+  shutdown_timeout: 5s
+pipeline:
+  steps: []
+backend:
+  scheme: https
+  ca_cert_path: %q
+  client_cert_path: %q
+  client_key_path: %q
+epp:
+  pool_name: pool
+  allow_experimental_plugins: true
+  config_text: |
+`, writePEM(t, worker.Certificate().Raw), certPath, keyPath)+indent(eppConfigText(writeEndpoints(t, worker.Listener.Addr().String())))+"\n"))
+	require.NoError(t, err)
+	url, stop := startRouter(t, cfg)
+
+	completion := func() (string, error) {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url+"/v1/completions", strings.NewReader(`{"model":"m","prompt":"hi","max_tokens":1}`))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := noKeepAlive.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return "", err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("status %d: %s", resp.StatusCode, body)
+		}
+		return string(body), nil
+	}
+	body, err := completion()
+	require.NoError(t, err)
+	require.Contains(t, body, "client-v1")
+
+	// The watcher also polls the files, so a write that lands before its
+	// watch is added is still read.
+	writeClientCert(t, v2, certPath, keyPath)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		body, err := completion()
+		if assert.NoError(c, err) {
+			assert.Contains(c, body, "client-v2")
+		}
+	}, 15*time.Second, 50*time.Millisecond)
+	require.NoError(t, stop())
+}
+
 // With no steps, server.New registers no gRPC routes, so a generate RPC
 // reaches the worker only if runRouter adds it to the passthrough allowlist.
 // The engine accepts the method because the vllm.Inference parser claims it.
@@ -241,7 +411,7 @@ pipeline:
 epp:
   pool_name: pool
   config_text: |
-`+indent(eppText, 4)+"\n"))
+`+indent(eppText)+"\n"))
 	require.NoError(t, err)
 	url, stop := startRouter(t, cfg)
 
@@ -316,7 +486,7 @@ epp:
   pool_name: pool
   allow_experimental_plugins: true
 `+tc.epp+`  config_text: |
-`+indent(eppConfigText(endpoints, tc.plugins...), 4)+"\n"))
+`+indent(eppConfigText(endpoints, tc.plugins...))+"\n"))
 			require.NoError(t, err)
 			lis, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)

@@ -49,6 +49,12 @@ func TestEstimateMediaHashIncludesPreprocessingKwargs(t *testing.T) {
 	tests := []struct{ name, path, body string }{
 		{name: "chat_completions", path: "/v1/chat/completions", body: chat},
 		{name: "responses", path: "/v1/responses", body: responses},
+		{
+			name: "responses_tool_output",
+			path: "/v1/responses",
+			body: `{"model":"m","input":[{"type":"function_call","name":"fetch","call_id":"c1","arguments":"{}"},` +
+				`{"type":"function_call_output","call_id":"c1","output":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]`,
+		},
 		{name: "chat_embeddings", path: "/v1/embeddings", body: chat},
 	}
 	for _, tc := range tests {

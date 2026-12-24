@@ -17,8 +17,6 @@ limitations under the License.
 package main
 
 import (
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"maps"
@@ -35,11 +33,13 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	sourcehttp "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
 )
 
 // routerConfig is the cmd/router configuration file. The log_level, tracing,
@@ -78,6 +78,8 @@ type backendConfig struct {
 	IdleConnTimeout     time.Duration `mapstructure:"idle_conn_timeout"`
 	InsecureSkipVerify  bool          `mapstructure:"insecure_skip_verify"`
 	CACertPath          string        `mapstructure:"ca_cert_path"`
+	ClientCertPath      string        `mapstructure:"client_cert_path"`
+	ClientKeyPath       string        `mapstructure:"client_key_path"`
 }
 
 // eppConfig maps the epp block onto engine.Config.
@@ -165,7 +167,6 @@ func loadConfig(path string) (*routerConfig, error) {
 		"backend.max_idle_conns":                  1000,
 		"backend.max_idle_conns_per_host":         100,
 		"backend.idle_conn_timeout":               90 * time.Second,
-		"backend.insecure_skip_verify":            true,
 		"epp.refresh_metrics_interval":            def.RefreshMetricsInterval,
 		"epp.refresh_prometheus_metrics_interval": def.RefreshPrometheusMetricsInterval,
 		"epp.metrics_staleness_threshold":         def.MetricsStalenessThreshold,
@@ -303,6 +304,17 @@ func (b backendConfig) validate() error {
 	if b.CACertPath != "" && b.Scheme != "https" {
 		return fmt.Errorf(`backend.ca_cert_path requires backend.scheme "https", got %q`, b.Scheme)
 	}
+	if (b.ClientCertPath == "") != (b.ClientKeyPath == "") {
+		return errors.New("backend.client_cert_path and backend.client_key_path must be set together")
+	}
+	if b.ClientCertPath != "" && b.Scheme != "https" {
+		return fmt.Errorf(`backend.client_cert_path requires backend.scheme "https", got %q`, b.Scheme)
+	}
+	// A certificate rotation closes only idle connections; one in flight at the
+	// rotation is closed by the idle timeout once it finishes.
+	if b.ClientCertPath != "" && b.IdleConnTimeout <= 0 {
+		return fmt.Errorf("backend.idle_conn_timeout must be positive when backend.client_cert_path is set, got %s", b.IdleConnTimeout)
+	}
 	return nil
 }
 
@@ -323,8 +335,9 @@ func (s routerServerConfig) validate(certDir string) error {
 // podTransport builds the transport that proxy.RoundTripper dials worker pods
 // with. The response header timeout is left to proxy.Config.HeaderTimeout,
 // which also covers admission and the flow-control queue wait. Proxy is nil
-// so pod traffic never goes through HTTP(S)_PROXY.
-func (b backendConfig) podTransport() (http.RoundTripper, error) {
+// so pod traffic never goes through HTTP(S)_PROXY. The returned certificate
+// watcher is nil without a client certificate.
+func (b backendConfig) podTransport() (http.RoundTripper, *certwatcher.CertWatcher, error) {
 	t := &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
@@ -336,25 +349,23 @@ func (b backendConfig) podTransport() (http.RoundTripper, error) {
 		IdleConnTimeout:     b.IdleConnTimeout,
 		ForceAttemptHTTP2:   true,
 	}
-	var rt http.RoundTripper = t
+	var rt http.RoundTripper
+	var cw *certwatcher.CertWatcher
 	if b.Scheme == "https" {
-		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: b.InsecureSkipVerify && b.CACertPath == ""} //#nosec G402 -- default as in metrics-data-source; a CA path enables verification
-		if b.CACertPath != "" {
-			pem, err := os.ReadFile(b.CACertPath)
-			if err != nil {
-				return nil, fmt.Errorf("backend.ca_cert_path: %w", err)
-			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(pem) {
-				return nil, fmt.Errorf("backend.ca_cert_path %s: no valid CA certificates", b.CACertPath)
-			}
-			tlsCfg.RootCAs = pool
+		var err error
+		rt, cw, err = sourcehttp.TLSTransport(t, sourcehttp.TLSOptions{
+			SkipVerify:     b.InsecureSkipVerify,
+			CACertPath:     b.CACertPath,
+			ClientCertPath: b.ClientCertPath,
+			ClientKeyPath:  b.ClientKeyPath,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("backend: %w", err)
 		}
-		t.TLSClientConfig = tlsCfg
 	} else {
 		// Plaintext gRPC calls need h2c; HTTPS negotiates h2 through ALPN.
 		rt = grpcframe.NewH2CAwareTransport(t)
 	}
 	// One client span per worker call, carrying the pod address.
-	return otelhttp.NewTransport(rt), nil
+	return otelhttp.NewTransport(rt), cw, nil
 }

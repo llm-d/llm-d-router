@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -55,13 +56,13 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
-	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 	"github.com/llm-d/llm-d-router/version"
@@ -286,37 +287,8 @@ func (r *Runner) stopServing() {
 	}
 	r.stopOnce.Do(func() {
 		defer r.cancelServing()
-		r.closeSyncers()
+		engine.CloseCrossReplicaSyncers(r.PluginHandle)
 	})
-}
-
-func (r *Runner) closeSyncers() {
-	if r.PluginHandle == nil || r.PluginHandle.Context().Err() != nil {
-		return
-	}
-	// Data layer and flow control may use separate syncers. Give both the
-	// same shutdown window even when one has an unresponsive peer.
-	ctx, cancel := context.WithTimeout(r.PluginHandle.Context(), time.Second)
-	defer cancel()
-	plugins := r.PluginHandle.GetAllPlugins()
-	done := make(chan struct{}, len(plugins))
-	pending := 0
-	for _, p := range plugins {
-		if closer, ok := p.(fwkdl.CrossReplicaCloser); ok {
-			pending++
-			go func() {
-				closer.Close(ctx)
-				done <- struct{}{}
-			}()
-		}
-	}
-	for range pending {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return
-		}
-	}
 }
 
 // serveWithDrain runs extProc and health on a context that outlives the manager.
@@ -418,11 +390,17 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		recorder = decisionhistory.NewRecorder(opts.SchedulingDecisionsHistory, opts.SchedulingDecisionsTopEndpoints)
 	}
 
+	var captureRecorder *capture.Recorder
+	if opts.EnableSchedulingCapture {
+		captureRecorder = &capture.Recorder{}
+	}
+
 	engineOpts := []engine.Option{
 		engine.WithLogger(ctrl.Log.WithName("engine")),
 		engine.WithRawConfig(r.rawConfigResult(rawConfig)),
 		engine.WithRequestControlConfig(r.requestControlConfig),
 		engine.WithDecisionRecorder(recorder),
+		engine.WithCaptureRecorder(captureRecorder),
 	}
 	// configuredDiscovery is set when a configured plugin registered with
 	// RegisterKubernetesDiscovery supplies the endpoints. Otherwise the flags
@@ -504,6 +482,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	if opts.EnablePprof {
 		setupLog.Info("Setting pprof handlers")
+		setPprofProfileRates(opts)
 		if err = profiling.SetupPprofHandlers(mgr); err != nil {
 			setupLog.Error(err, "Failed to setup pprof handlers")
 			return nil, nil, err
@@ -512,9 +491,21 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	// --- Initialize Core EPP Components ---
 	serverRunner := runserver.NewExtProcServerRunner(opts, controllerCfg, eng)
-	if err = registerAdminHandlers(mgr, eng.AdminHandlers(), opts.EnableEndpointsAPI); err != nil {
+	adminHandlers := eng.AdminHandlers()
+	if !opts.MetricsEndpointAuth {
+		setupLog.Info("Config endpoint disabled: metrics-endpoint-auth is disabled", "path", engine.ConfigDebugPath)
+	} else {
+		adminHandlers[engine.ConfigDebugPath] = eng.ConfigDebugHandler()
+	}
+	if err = registerAdminHandlers(mgr, adminHandlers, opts.EnableEndpointsAPI); err != nil {
 		setupLog.Error(err, "Failed to setup admin handlers")
 		return nil, nil, err
+	}
+	if captureRecorder != nil {
+		if err = runserver.SetupSchedulingCaptureHandlers(mgr, captureRecorder); err != nil {
+			setupLog.Error(err, "Failed to setup scheduling capture handlers")
+			return nil, nil, err
+		}
 	}
 	if err = registerLogLevelHandler(mgr, opts.MetricsEndpointAuth); err != nil {
 		setupLog.Error(err, "Failed to setup log-level handler")
@@ -694,6 +685,13 @@ func newHealthGRPCServer(logger logr.Logger, eng *engine.Engine, isLeader, drain
 	return srv
 }
 
+// setPprofProfileRates sets the process-wide mutex and block profile rates that
+// feed the /debug/pprof/mutex and /debug/pprof/block handlers.
+func setPprofProfileRates(opts *runserver.Options) {
+	runtime.SetMutexProfileFraction(opts.PprofMutexProfileFraction)
+	runtime.SetBlockProfileRate(opts.PprofBlockProfileRate)
+}
+
 // resolveEnvDefaults fills unset engine configuration fields from the environment.
 func resolveEnvDefaults(opts *runserver.Options) {
 	if opts.PoolNamespace == "" {
@@ -722,6 +720,13 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 // SIGTERM starts GracefulStop immediately, without a DrainTimeout window or
 // readiness draining. Only already-open streams finish.
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
+	// The standalone metrics server serves its handlers without the
+	// metrics-endpoint authentication and authorization filters, and the
+	// capture endpoints start captures and serve request IDs, so the flag is
+	// refused rather than served unauthenticated.
+	if opts.EnableSchedulingCapture {
+		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-scheduling-capture")
+	}
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.stopServing()
 
@@ -733,6 +738,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		err := fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server serves the decision endpoint without metrics-endpoint authentication", "scheduling-decisions-history")
 		setupLog.Error(err, "Failed to start EPP")
 		return err
+	}
+
+	if opts.EnablePprof {
+		setPprofProfileRates(opts)
 	}
 
 	// On bare metal / Slurm / Ray (or any deployment without the K8s Downward

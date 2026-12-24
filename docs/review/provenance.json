@@ -199,29 +199,9 @@
           "last_modified": "2026-05-04T15:46:55Z"
         }
       ],
-      "open_question": {
-        "file": "open_questions/plugin_panic_isolation.md",
-        "citations": [
-          {
-            "id": "issue-2105",
-            "url": "https://github.com/llm-d/llm-d-router/issues/2105",
-            "author": "human:LukeAVanDrie",
-            "last_modified": "2026-07-21T00:25:41Z"
-          },
-          {
-            "id": "issue-2098-ic-5032265086",
-            "url": "https://github.com/llm-d/llm-d-router/issues/2098#issuecomment-5032265086",
-            "author": "human:shmuelk",
-            "last_modified": "2026-07-21T09:21:03Z"
-          },
-          {
-            "id": "issue-2098-ic-5028980468",
-            "url": "https://github.com/llm-d/llm-d-router/issues/2098#issuecomment-5028980468",
-            "author": "human:LukeAVanDrie",
-            "last_modified": "2026-07-21T00:57:58Z"
-          }
-        ]
-      }
+      "decisions": [
+        "decisions/plugin_panic_isolation.md"
+      ]
     },
     "unencoded_runtime_hazards#envoy-ext_proc-early-header-skip-metrics-and-decode-pod-filtering": {
       "applies_to": [
