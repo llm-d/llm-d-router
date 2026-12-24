@@ -86,7 +86,7 @@ func TestPublish(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
 		state := p.stateFor(testEndpointID)
 		for i := range 10 {
-			p.record(testEndpointID, 0.1+float64(i)*0.01, load, time.Now())
+			p.record(context.Background(), testEndpointID, 0.1+float64(i)*0.01, load, time.Now())
 		}
 
 		flushAt(p)
@@ -113,7 +113,7 @@ func TestPublish(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
 		p.stateFor(testEndpointID)
 		for i := range 20 {
-			p.record(testEndpointID, 0.10+float64(i)*0.05, load, time.Now())
+			p.record(context.Background(), testEndpointID, 0.10+float64(i)*0.05, load, time.Now())
 		}
 		flushAt(p)
 
@@ -131,7 +131,7 @@ func TestPublish(t *testing.T) {
 	t.Run("a cold endpoint publishes no curve and no floor", func(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
 		p.stateFor(testEndpointID)
-		p.record(testEndpointID, 0.4, load, time.Now()) // below both thresholds
+		p.record(context.Background(), testEndpointID, 0.4, load, time.Now()) // below both thresholds
 
 		flushAt(p)
 
@@ -146,7 +146,7 @@ func TestPublish(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
 		state := p.stateFor(testEndpointID)
 		for range 100 {
-			p.record(testEndpointID, 0.4, load, time.Now())
+			p.record(context.Background(), testEndpointID, 0.4, load, time.Now())
 		}
 
 		flushAt(p)
@@ -172,7 +172,7 @@ func TestConcurrentRecordAndPublish(t *testing.T) {
 	go func() {
 		defer close(done)
 		for range observations {
-			p.record(testEndpointID, 0.4, loadAtDispatch{requests: 3}, time.Now())
+			p.record(context.Background(), testEndpointID, 0.4, loadAtDispatch{requests: 3}, time.Now())
 		}
 	}()
 

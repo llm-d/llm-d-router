@@ -196,7 +196,7 @@ func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, endO
 
 	now := time.Now()
 	ttft := now.Sub(dispatch.dispatchedAt).Seconds()
-	recorded := p.record(dispatch.endpointID, ttft, dispatch.load, now)
+	recorded := p.record(ctx, dispatch.endpointID, ttft, dispatch.load, now)
 
 	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
 		if !recorded {
