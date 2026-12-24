@@ -248,6 +248,11 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	for i, port := range targetPorts {
 		ports[i] = map[string]int32{"number": port}
 	}
+	// PriorityRouting sizes the StatefulSet of one mode, and HAMode wins the switch below, so a
+	// suite that set both would silently get the other mode with a single replica.
+	if cfg.PriorityRouting != nil && cfg.HAMode != "" && cfg.HAMode != HAModePriorityRouting {
+		return nil, fmt.Errorf("PriorityRouting requires HAMode %q, got %q", HAModePriorityRouting, cfg.HAMode)
+	}
 	// router.epp.haMode selects the workload kind and leader election. The StatefulSet modes
 	// size themselves and reject any other router.epp.replicas.
 	eppValues := map[string]any{

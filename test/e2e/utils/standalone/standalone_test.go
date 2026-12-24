@@ -513,6 +513,42 @@ func TestStandaloneChartStatefulSetEPP(t *testing.T) {
 	}
 }
 
+func TestStandaloneChartPriorityRoutingHAMode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		haMode  HAMode
+		wantErr bool
+	}{
+		{"unset", "", false},
+		{"matching", HAModePriorityRouting, false},
+		{"all_active", HAModeAllActive, true},
+		{"leader_elected", HAModeLeaderElected, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig("e2e-pr-hamode")
+			cfg.ProxyMode, cfg.FailOpen = ProxyModeService, ptr.To(true)
+			cfg.PriorityRouting = &PriorityRouting{PrimaryReplicas: 1, StandbyReplicas: 1}
+			cfg.HAMode = tc.haMode
+			router, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("HAMode %q with PriorityRouting must not render", tc.haMode)
+				}
+				if !strings.Contains(err.Error(), string(tc.haMode)) {
+					t.Fatalf("error must name the conflicting mode, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if router.eppWorkloadKind != testutils.KindStatefulSet {
+				t.Fatalf("EPP workload kind = %q, want %q", router.eppWorkloadKind, testutils.KindStatefulSet)
+			}
+		})
+	}
+}
+
 func TestStandaloneChartAllActiveEnvoyFailureDetection(t *testing.T) {
 	cfg := Config{
 		Namespace: "e2e-1", EPPImage: testImage, PodSelector: podSelector,
