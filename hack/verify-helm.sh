@@ -14,6 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# The test tables are associative arrays, which bash 3.2 (/bin/bash on macOS) does not support.
+if ((BASH_VERSINFO[0] < 4)); then
+  echo "hack/verify-helm.sh requires bash 4 or newer, found ${BASH_VERSION}" >&2
+  exit 1
+fi
+
 SCRIPT_ROOT=$(dirname "${BASH_SOURCE}")/..
 GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
 GKE_GATEWAY_API_VERSION="${GKE_GATEWAY_API_VERSION:-v1.4.0}"
