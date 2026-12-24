@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"slices"
 	"sort"
 	"strconv"
@@ -901,9 +902,9 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 	}
 
 	remaining := syncedHashBudget(p.config)
-	seen := make(map[string]struct{})
+	seen := aggregatePromptSet{first: make(map[uint64]int)}
+	seed := maphash.MakeSeed()
 	var scratch []byte
-	var out [][]uint64
 	// Walk each window newest first. A prompt that cannot fit ends that
 	// replica's turn for all remaining rounds, even if it is a duplicate.
 	for len(windows) > 0 && remaining > 0 {
@@ -921,11 +922,9 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 			}
 			prompt := window[last]
 			scratch = appendPromptKeyUint64(scratch[:0], prompt)
-			if _, ok := seen[string(scratch)]; ok {
+			if !seen.add(maphash.Bytes(seed, scratch), prompt) {
 				continue
 			}
-			seen[string(scratch)] = struct{}{}
-			out = append(out, slices.Clone(prompt))
 			remaining -= len(prompt)
 			if remaining == 0 {
 				break
@@ -935,8 +934,38 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 	}
 
 	// The importer inserts prompts into the LRU in slice order.
-	slices.Reverse(out)
-	return &attrprefix.PrefixHashSet{Prompts: out}
+	slices.Reverse(seen.prompts)
+	return &attrprefix.PrefixHashSet{Prompts: seen.prompts}
+}
+
+// A digest indexes exact prompt comparisons against the aggregate's copies.
+// Allocate collision buckets only when distinct prompts have the same digest.
+type aggregatePromptSet struct {
+	first      map[uint64]int
+	collisions map[uint64][]int
+	prompts    [][]uint64
+}
+
+func (s *aggregatePromptSet) add(digest uint64, prompt []uint64) bool {
+	index := len(s.prompts)
+	if first, ok := s.first[digest]; ok {
+		if slices.Equal(s.prompts[first], prompt) {
+			return false
+		}
+		for _, other := range s.collisions[digest] {
+			if slices.Equal(s.prompts[other], prompt) {
+				return false
+			}
+		}
+		if s.collisions == nil {
+			s.collisions = make(map[uint64][]int)
+		}
+		s.collisions[digest] = append(s.collisions[digest], index)
+	} else {
+		s.first[digest] = index
+	}
+	s.prompts = append(s.prompts, slices.Clone(prompt))
+	return true
 }
 
 // Extract installs a local placeholder for the sync attribute. The cross-replica

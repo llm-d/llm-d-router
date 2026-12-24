@@ -17,7 +17,9 @@ limitations under the License.
 package approximateprefix
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -531,6 +533,54 @@ func TestCrossReplicaAggregateLocalAndPeers(t *testing.T) {
 	require.Equal(t, [][]uint64{{2}, {9, 8}}, got.Prompts)
 	got.Prompts[0][0] = 0
 	require.Equal(t, [][]uint64{{1}, {3}, {2}}, peers.Prompts)
+}
+
+func TestReplicationAggregateCodecEquivalence(t *testing.T) {
+	const endpoint = "ep"
+	cfg := defaultConfig
+	cfg.AutoTune = false
+	cfg.BlockSizeTokens = defaultBlockSizeTokens
+	cfg.MaxSyncedTokens = 16 * cfg.BlockSizeTokens
+	producer, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandleWithSyncer())
+	require.NoError(t, err)
+	spec := producer.CrossReplicaState()
+	peer := newRecentWindow(16)
+	producer.recent.record(endpoint, []blockHash{1, 2})
+	producer.recent.record(endpoint, []blockHash{7, 8})
+	peer.record(endpoint, []blockHash{1, 2})
+	peer.record(endpoint, []blockHash{3, 4})
+	peer.record(endpoint, []blockHash{5, 6})
+	incremental := advancePeer(t, nil, peer.sequenced(endpoint))
+
+	peer.removePrompt(endpoint, []blockHash{3, 4})
+	peer.record(endpoint, []blockHash{9, 10})
+	published := peer.sequenced(endpoint)
+	incremental = advancePeer(t, incremental, published)
+
+	var wire bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&wire).Encode(published))
+	var full attrprefix.PrefixHashSet
+	require.NoError(t, gob.NewDecoder(&wire).Decode(&full))
+
+	local := spec.Read(endpoint)
+	gotFull := spec.Aggregate([]any{local, &full}).(*attrprefix.PrefixHashSet)
+	gotIncremental := spec.Aggregate([]any{local, incremental}).(*attrprefix.PrefixHashSet)
+	want := [][]uint64{{5, 6}, {1, 2}, {9, 10}, {7, 8}}
+	require.Equal(t, want, gotFull.Prompts)
+	require.Equal(t, want, gotIncremental.Prompts)
+}
+
+func TestAggregatePromptSetDigestCollision(t *testing.T) {
+	seen := aggregatePromptSet{first: make(map[uint64]int)}
+	const digest = 1
+	require.True(t, seen.add(digest, []uint64{1, 2}))
+	require.True(t, seen.add(digest, []uint64{1, 2, 3}))
+	require.True(t, seen.add(digest, []uint64{2, 1}))
+	require.False(t, seen.add(digest, []uint64{1, 2}))
+	require.False(t, seen.add(digest, []uint64{1, 2, 3}))
+	require.False(t, seen.add(digest, []uint64{2, 1}))
+	require.True(t, seen.add(digest, []uint64{1}))
+	require.Equal(t, [][]uint64{{1, 2}, {1, 2, 3}, {2, 1}, {1}}, seen.prompts)
 }
 
 func TestCrossReplicaDeclaresSyncHashKey(t *testing.T) {
