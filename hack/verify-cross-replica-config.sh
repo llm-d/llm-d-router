@@ -200,7 +200,7 @@ EOF
   assert_rejected 'requires an llm-d.ai/v1 EndpointPickerConfig' "${sync[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfig.apiVersion=llm-d.ai/v1alpha1
   assert_rejected 'selected pluginsConfigFile' "${sync[@]}" --set router.epp.pluginsConfigFile=missing.yaml
   # Cross-replica state sync needs a mode that runs more than one serving EPP.
-  assert_rejected 'router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode' \
+  assert_rejected 'router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. Set router.epp.haMode=all-active to keep what earlier releases did for this configuration, or another mode to change it.' \
     --set router.epp.crossReplica.enabled=true
   if [[ ${chart} == llm-d-router-gateway ]]; then
     assert_rejected 'router.epp.haMode=gke-preferred-backends sizes a StatefulSet' \
@@ -220,7 +220,7 @@ EOF
     --set router.epp.replicas=2 --set router.epp.flags.ha-enable-leader-election=false
   assert_rejected 'ha-enable-leader-election=true requires router.epp.haMode=leader-elected' \
     --set router.epp.crossReplica.enabled=true --set router.epp.flags.ha-enable-leader-election=true
-  assert_rejected 'router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode' \
+  assert_rejected 'router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. Set router.epp.haMode=all-active to keep what earlier releases did for this configuration, or another mode to change it.' \
     --set router.epp.crossReplica.enabled=true --set router.epp.replicas=2
   assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
     --set router.epp.autoscaling.enabled=true --set router.epp.replicas=2

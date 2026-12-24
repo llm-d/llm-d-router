@@ -207,7 +207,7 @@ from the stored release values rather than carrying one forward into the next up
     {{- fail "router.epp.flags.ha-enable-leader-election=true requires router.epp.haMode=leader-elected. Set the mode and remove the flag." -}}
   {{- end -}}
   {{- if $crossReplica.enabled -}}
-    {{- fail "router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. router.epp.haMode=all-active is what earlier releases did for this configuration." -}}
+    {{- fail "router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. Set router.epp.haMode=all-active to keep what earlier releases did for this configuration, or another mode to change it." -}}
   {{- end -}}
   {{- if gt $replicas 1 -}}
     {{- if eq $explicit "false" -}}

@@ -893,6 +893,10 @@ verify_epp_service_ports llm-d-router-gateway release-name-epp-backup grpc-ext-p
 # The gateway chart renders no proxy Service, so service mode drops the ports with nowhere to move.
 verify_epp_service_ports llm-d-router-gateway release-name-epp grpc-ext-proc,http-metrics \
   --set router.proxy.mode=service
+verify_epp_service_ports llm-d-router-gateway release-name-epp grpc-ext-proc,http-metrics \
+  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends --set router.proxy.mode=service
+verify_epp_service_ports llm-d-router-gateway release-name-epp-backup grpc-ext-proc,http-metrics \
+  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends --set router.proxy.mode=service
 echo "EPP Service port checks passed."
 
 echo "Verifying caller-auth validations..."
