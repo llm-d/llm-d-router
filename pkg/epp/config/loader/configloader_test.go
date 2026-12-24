@@ -235,7 +235,7 @@ func TestLoadRawConfiguration(t *testing.T) {
 		},
 		{
 			name:       "Error - removed API version v1alpha1",
-			configText: errorRemovedV1alpha1Text,
+			configText: strings.Replace(successConfigText, "apiVersion: llm-d.ai/v1\n", "apiVersion: llm-d.ai/v1alpha1\n", 1),
 			wantErr:    true,
 			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "llm-d.ai/v1alpha1"`,
 		},
