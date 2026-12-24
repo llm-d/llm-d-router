@@ -3166,6 +3166,75 @@ func TestProcessRawMessage_ReportsSkippedTags(t *testing.T) {
 	assert.Len(t, skipLogs, 4, "a new pool logs each tag again")
 }
 
+// skippedFieldsAdapter reports the same skipped fields for every message.
+type skippedFieldsAdapter struct {
+	skippedTagsAdapter
+	fields map[EventField]int
+}
+
+func (a *skippedFieldsAdapter) ParseMessage(*RawMessage) (string, string, EventBatch, error) {
+	return "pod-1", "model-1", EventBatch{SkippedFields: a.fields}, nil
+}
+
+// TestProcessRawMessage_ReportsSkippedFields verifies that every skipped field
+// is counted under its event tag and name while the log line appears once.
+func TestProcessRawMessage_ReportsSkippedFields(t *testing.T) {
+	const field = "pool_test_unread"
+	var skipLogs []string
+	ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) {
+		if strings.Contains(args, "Skipping a KV event field") {
+			skipLogs = append(skipLogs, args)
+		}
+	}, funcr.Options{}))
+	skipped := metrics.KVEventUnknownFieldsSkipped.WithLabelValues("BlockStored", field)
+	before := counterValue(t, skipped)
+
+	pool, _, _ := newTestPool(t, 4)
+	pool.adapter = &skippedFieldsAdapter{fields: map[EventField]int{{Event: EventTypeBlockStored, Name: field}: 3}}
+	msg := &RawMessage{Topic: "kv@pod-1@model-1"}
+	pool.processRawMessage(ctx, msg)
+	pool.processRawMessage(ctx, msg)
+
+	assert.Equal(t, 6.0, counterValue(t, skipped)-before)
+	require.Len(t, skipLogs, 1, "a field is logged once per pool")
+	assert.Contains(t, skipLogs[0], `"tag"="BlockStored" "field"="`+field+`" "podIdentifier"="pod-1" "modelName"="model-1"`)
+}
+
+// TestProcessEventBatch_CountsUnweightedTierStores verifies that stores the pool
+// accepts are counted when their tier has no weight, and that the tier is logged
+// once.
+func TestProcessEventBatch_CountsUnweightedTierStores(t *testing.T) {
+	var tierLogs []string
+	ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) {
+		if strings.Contains(args, "device tier without a weight") {
+			tierLogs = append(tierLogs, args)
+		}
+	}, funcr.Options{}))
+	stores := func(tier string) float64 {
+		return counterValue(t, metrics.KVEventUnweightedTierStores.WithLabelValues(tier))
+	}
+	const unweighted = "pool_test_tier"
+	before, beforeGPU := stores(unweighted), stores("gpu")
+
+	store := func(hash uint64, medium string) *BlockStoredEvent {
+		return &BlockStoredEvent{BlockHashes: []uint64{hash}, Tokens: []uint32{1, 2, 3, 4}, BlockSize: 4, DeviceTier: medium}
+	}
+	group := 1
+	windowStore := store(4, unweighted)
+	windowStore.GroupIdx, windowStore.KVCacheSpecKind = &group, KVCacheSpecKindMamba
+
+	pool, _, _ := newTestPool(t, 4)
+	pool.SetTierWeightLookup(func(tier string) bool { return tier == "gpu" })
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		store(1, "GPU"), store(2, "POOL_TEST_TIER"), store(3, unweighted), windowStore,
+	}}, "pod-1", "model-1")
+
+	assert.Equal(t, 2.0, stores(unweighted)-before, "the store skipped for its cache kind is not counted")
+	assert.Zero(t, stores("gpu")-beforeGPU)
+	require.Len(t, tierLogs, 1, "a tier is logged once per pool")
+	assert.Contains(t, tierLogs[0], `"tier"="`+unweighted+`" "podIdentifier"="pod-1" "modelName"="model-1"`)
+}
+
 // A non-positive worker count leaves no shard for AddTask to select; the
 // first event would divide by zero in the subscriber goroutine. The
 // constructor rejects such configs instead of building the pool.

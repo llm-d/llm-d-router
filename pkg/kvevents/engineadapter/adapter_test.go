@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vmihailenco/msgpack/v5"
 
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
@@ -102,4 +103,95 @@ func TestRegister_ReplacesEarlierRegistration(t *testing.T) {
 	got, err := NewAdapter("")
 	require.NoError(t, err)
 	assert.IsType(t, &fakeAdapter{}, got)
+}
+
+// orderedMap encodes key, value pairs as a MessagePack map in slice order.
+type orderedMap []any
+
+func (m orderedMap) EncodeMsgpack(enc *msgpack.Encoder) error {
+	if err := enc.EncodeMapLen(len(m) / 2); err != nil {
+		return err
+	}
+	return enc.EncodeMulti(m...)
+}
+
+func TestParseMessage_SkippedFields(t *testing.T) {
+	hashes, tokens := []uint64{1}, []uint32{2}
+	lookahead := orderedMap{
+		"type", "BlockStored", "block_hashes", hashes, "token_ids", tokens, "block_size", 1,
+		"lookahead_token_ids", [][]uint32{{3}},
+	}
+
+	for _, tc := range []struct {
+		name   string
+		engine string
+		events []any
+		want   map[kvevents.EventField]int
+	}{
+		{
+			name:   "vllm_counts_each_event",
+			engine: kvevents.EngineTypeVLLM,
+			events: []any{lookahead, lookahead},
+			want:   map[kvevents.EventField]int{{Event: kvevents.EventTypeBlockStored, Name: "lookahead_token_ids"}: 2},
+		},
+		{
+			name:   "vllm_field_before_tag",
+			engine: kvevents.EngineTypeVLLM,
+			events: []any{orderedMap{
+				"lookahead_token_ids", [][]uint32{{3}},
+				"block_hashes", hashes, "token_ids", tokens, "block_size", 1, "type", "BlockStored",
+			}},
+			want: map[kvevents.EventField]int{{Event: kvevents.EventTypeBlockStored, Name: "lookahead_token_ids"}: 1},
+		},
+		{
+			name:   "vllm_field_read_only_on_another_event",
+			engine: kvevents.EngineTypeVLLM,
+			events: []any{
+				orderedMap{"session_id", "s", "block_hashes", hashes, "type", "BlockRemoved"},
+				orderedMap{"type", "AllBlocksCleared", "medium", "GPU"},
+			},
+			want: map[kvevents.EventField]int{
+				{Event: kvevents.EventTypeBlockRemoved, Name: "session_id"}: 1,
+				{Event: kvevents.EventTypeAllBlocksCleared, Name: "medium"}: 1,
+			},
+		},
+		{
+			name:   "vllm_nil_value",
+			engine: kvevents.EngineTypeVLLM,
+			events: []any{orderedMap{"type", "AllBlocksCleared", "medium", nil}},
+		},
+		{
+			name:   "vllm_unknown_tag",
+			engine: kvevents.EngineTypeVLLM,
+			events: []any{orderedMap{"new_field", 1, "type", "SomethingNew", "other_field", 2}},
+		},
+		{
+			name:   "vllm_array_encoded",
+			engine: kvevents.EngineTypeVLLM,
+			events: []any{[]any{"AllBlocksCleared", "GPU"}},
+		},
+		{
+			name:   "sglang_ownership",
+			engine: kvevents.EngineTypeSGLang,
+			events: []any{
+				orderedMap{"type", "BlockStored", "block_hashes", hashes, "token_ids", tokens, "block_size", 1, "ownership", "mooncake"},
+				orderedMap{"type", "BlockRemoved", "block_hashes", hashes, "ownership", "mooncake"},
+			},
+			want: map[kvevents.EventField]int{
+				{Event: kvevents.EventTypeBlockStored, Name: "ownership"}:  1,
+				{Event: kvevents.EventTypeBlockRemoved, Name: "ownership"}: 1,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := msgpack.Marshal([]any{1.0, tc.events, nil})
+			require.NoError(t, err)
+			adapter, err := NewAdapter(tc.engine)
+			require.NoError(t, err)
+
+			_, _, batch, err := adapter.ParseMessage(&kvevents.RawMessage{Topic: "kv@pod-1@m", Payload: payload})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, batch.SkippedFields)
+		})
+	}
 }

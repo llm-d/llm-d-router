@@ -347,6 +347,9 @@ type Pool struct {
 	// eventFreshness is the indexer's view of how current each pod's blocks
 	// are. Nil until SetEventFreshness wires it.
 	eventFreshness *kvcache.EventFreshness
+	// hasTierWeight reports whether the indexer has a weight for a device
+	// tier. Nil until SetTierWeightLookup wires it.
+	hasTierWeight func(tier string) bool
 	// replayLimiter is shared by every subscriber of the pool, so a burst of
 	// joining pods does not load all of their snapshots at once.
 	replayLimiter   *semaphore.Weighted
@@ -363,6 +366,14 @@ type Pool struct {
 	// loggedUnknownTags holds the tag label values already logged, so each
 	// is logged once per pool.
 	loggedUnknownTags sync.Map
+
+	// loggedUnknownFields holds the EventField values already logged, under
+	// their metric label names, so each is logged once per pool.
+	loggedUnknownFields sync.Map
+
+	// loggedUnweightedTiers holds the tier label values already logged, so
+	// each is logged once per pool.
+	loggedUnweightedTiers sync.Map
 
 	// loggedSkewedPods holds the pods whose batches arrived stamped ahead of
 	// this host's clock, so that is logged once per pod rather than per batch.
@@ -509,6 +520,13 @@ func (p *Pool) addQueueDepth(delta int64) {
 // so setting it on both would record one batch twice, under two spans.
 func (p *Pool) SetEventFreshness(freshness *kvcache.EventFreshness) {
 	p.eventFreshness = freshness
+}
+
+// SetTierWeightLookup wires the indexer's report of whether a device tier has a
+// configured weight, so the pool can count stores in tiers that score 0. Like
+// SetEventFreshness, set it on the pool that indexes.
+func (p *Pool) SetTierWeightLookup(hasTierWeight func(tier string) bool) {
+	p.hasTierWeight = hasTierWeight
 }
 
 // GroupCatalog returns the KV cache group metadata learned from events.
@@ -743,6 +761,14 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		if !inMap {
 			logger.Info("Skipping KV events with an unknown tag",
 				"tag", label, "podIdentifier", podID, "modelName", modelName)
+		}
+	}
+	for field, count := range batch.SkippedFields {
+		label := metrics.RecordUnknownFieldsSkipped(string(field.Event), field.Name, count)
+		_, logged := p.loggedUnknownFields.LoadOrStore(EventField{Event: field.Event, Name: label}, struct{}{})
+		if !logged {
+			logger.Info("Skipping a KV event field the engine adapter does not read",
+				"tag", field.Event, "field", label, "podIdentifier", podID, "modelName", modelName)
 		}
 	}
 
@@ -1553,6 +1579,14 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					"numBlockHashes", len(ev.BlockHashes),
 					"blockSize", ev.BlockSize)
 				continue
+			}
+
+			if p.hasTierWeight != nil && !p.hasTierWeight(deviceTier) {
+				tier := metrics.RecordUnweightedTierStore(deviceTier)
+				if _, logged := p.loggedUnweightedTiers.LoadOrStore(tier, struct{}{}); !logged {
+					log.FromContext(ctx).Info("Indexing KV blocks in a device tier without a weight, which scores 0",
+						"tier", tier, "podIdentifier", podIdentifier, "modelName", modelName)
+				}
 			}
 
 			engineKeys := make([]kvblock.BlockHash, len(ev.BlockHashes))

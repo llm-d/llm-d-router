@@ -120,6 +120,13 @@ func (k *Indexer) EventFreshness() *EventFreshness {
 	return k.eventFreshness
 }
 
+// HasTierWeight reports whether a device tier, in lower case, has a configured
+// scoring weight. Blocks that engines report in any other tier score 0.
+func (k *Indexer) HasTierWeight(tier string) bool {
+	_, ok := k.tierScoring.weights[tier]
+	return ok
+}
+
 // KVBlockIndex returns the kvblock.Index used by the Indexer.
 func (k *Indexer) KVBlockIndex() kvblock.Index {
 	return k.kvBlockIndex

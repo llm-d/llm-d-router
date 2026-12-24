@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
 
@@ -32,6 +33,7 @@ import (
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 )
@@ -87,6 +89,29 @@ func TestKVEventsSourceRefBindsTheIndex(t *testing.T) {
 	hits, err = index.Lookup(ctx, []kvblock.BlockHash{keys[0]}, nil)
 	require.NoError(t, err)
 	require.Empty(t, hits[keys[0]])
+}
+
+// TestUnweightedTierStoresAreCounted checks that the producer hands the tiers of
+// kvCacheBackendConfigs to the pool: the listed tier is not counted.
+func TestUnweightedTierStoresAreCounted(t *testing.T) {
+	handle, _ := newHandle(t)
+	instance, err := PluginFactory("cache", plugin.StrictDecoder([]byte(
+		`{"kvEventsSourceRef":"events","indexerConfig":{"kvCacheBackendConfigs":[{"name":"GPU","weight":1}]}}`)), handle)
+	require.NoError(t, err)
+	stores := func(tier string) float64 {
+		return testutil.ToFloat64(metrics.KVEventUnweightedTierStores.WithLabelValues(tier))
+	}
+	gpu, pinned := stores("gpu"), stores("cpu_pinned")
+
+	require.NoError(t, instance.(*Producer).sharedEvents.ProcessEvents(handle.Context(),
+		kvevents.EventSource{Endpoint: "127.0.0.1:8080", ModelName: "model"},
+		kvevents.EventBatch{Events: []kvevents.GenericEvent{
+			&kvevents.BlockStoredEvent{BlockHashes: []uint64{1}, Tokens: make([]uint32, 64), BlockSize: 64, DeviceTier: "GPU"},
+			&kvevents.BlockStoredEvent{BlockHashes: []uint64{2}, Tokens: make([]uint32, 64), BlockSize: 64, DeviceTier: "CPU_PINNED"},
+		}}))
+
+	require.InDelta(t, 0, stores("gpu")-gpu, 0)
+	require.InDelta(t, 1, stores("cpu_pinned")-pinned, 0)
 }
 
 func TestKVEventsSourceRefFailsStartupWhenMisconfigured(t *testing.T) {

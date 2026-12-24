@@ -67,6 +67,7 @@ func (v *VLLMAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, kv
 		Events:           vllmBatch.events,
 		DataParallelRank: vllmBatch.dataParallelRank,
 		SkippedTags:      vllmBatch.skippedTags,
+		SkippedFields:    vllmBatch.skippedFields,
 	}, nil
 }
 

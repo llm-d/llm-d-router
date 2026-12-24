@@ -62,6 +62,8 @@ func TestCollectorsIncludesAllMetrics(t *testing.T) {
 		{"KVEventStoresSkipped", KVEventStoresSkipped},
 		{"KVEventRemovalsSkipped", KVEventRemovalsSkipped},
 		{"KVEventUnknownTagsSkipped", KVEventUnknownTagsSkipped},
+		{"KVEventUnknownFieldsSkipped", KVEventUnknownFieldsSkipped},
+		{"KVEventUnweightedTierStores", KVEventUnweightedTierStores},
 		{"SubscriberActive", SubscriberActive},
 		{"SubscriberReconnections", SubscriberReconnections},
 		{"MessagesReceived", MessagesReceived},
@@ -89,6 +91,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	kvevents := []prometheus.Collector{
 		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
+		KVEventUnknownFieldsSkipped, KVEventUnweightedTierStores,
 		SubscriberActive, SubscriberReconnections, MessagesReceived,
 		ZMQErrors, LiveOnlySubscribers, SnapshotLoadDuration, PoolQueueDepth, PoolCapacity,
 		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,
@@ -107,6 +110,8 @@ func TestKVEventsMetricNames(t *testing.T) {
 	KVEventStoresSkipped.WithLabelValues("sliding_window", "unsupported_cache_kind").Inc()
 	KVEventRemovalsSkipped.WithLabelValues("sliding_window", "unsupported_cache_kind").Inc()
 	KVEventUnknownTagsSkipped.WithLabelValues("BlockInactive").Inc()
+	RecordUnknownFieldsSkipped("BlockStored", "lookahead_token_ids", 1)
+	RecordUnweightedTierStore("nvme")
 	PoolQueueDepth.Set(3)
 	PoolCapacity.Set(4)
 	EventsSequenceGaps.WithLabelValues("pod-a").Inc()
@@ -134,6 +139,8 @@ func TestKVEventsMetricNames(t *testing.T) {
 		"llm_d_epp_kv_cache_events_stores_skipped_total",
 		"llm_d_epp_kv_cache_events_removals_skipped_total",
 		"llm_d_epp_kv_cache_events_unknown_tags_skipped_total",
+		"llm_d_epp_kv_cache_events_unknown_fields_skipped_total",
+		"llm_d_epp_kv_cache_events_unweighted_tier_stores_total",
 		"llm_d_epp_kv_cache_events_pool_queue_depth",
 		"llm_d_epp_kv_cache_events_pool_capacity",
 		"llm_d_epp_kv_cache_events_sequence_gaps_total",
@@ -221,7 +228,7 @@ func TestRecordUnknownTagSkipped(t *testing.T) {
 
 	// The cap is filled before the empty tag is recorded: an empty tag keeps
 	// its own label when the limiter folds every other new tag.
-	for i := range maxUnknownTagLabelValues {
+	for i := range maxWireLabelValues {
 		RecordUnknownTagSkipped("Tag" + strconv.Itoa(i))
 	}
 	if got := RecordUnknownTagSkipped("PastTheCap"); got != metricsutil.OverflowValue {
@@ -243,6 +250,19 @@ func TestRecordUnknownTagSkipped(t *testing.T) {
 	}
 	if got := skipped(metricsutil.OverflowValue) - overflowBefore; got != 1 {
 		t.Errorf("counter for %q rose by %v, want 1", metricsutil.OverflowValue, got)
+	}
+}
+
+func TestFieldAndTierLabelsAreCapped(t *testing.T) {
+	for i := range maxWireLabelValues {
+		RecordUnknownFieldsSkipped("BlockStored", "field_"+strconv.Itoa(i), 1)
+		RecordUnweightedTierStore("tier_" + strconv.Itoa(i))
+	}
+	if got := RecordUnknownFieldsSkipped("BlockStored", "past_the_cap", 1); got != metricsutil.OverflowValue {
+		t.Errorf("RecordUnknownFieldsSkipped() past the cap = %q, want %q", got, metricsutil.OverflowValue)
+	}
+	if got := RecordUnweightedTierStore("past_the_cap"); got != metricsutil.OverflowValue {
+		t.Errorf("RecordUnweightedTierStore() past the cap = %q, want %q", got, metricsutil.OverflowValue)
 	}
 }
 

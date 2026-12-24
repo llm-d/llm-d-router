@@ -266,6 +266,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		sharedEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
 		indexer.SetCacheFormats(sharedEvents.CacheFormats())
 		sharedEvents.SetEventFreshness(indexer.EventFreshness())
+		sharedEvents.SetTierWeightLookup(indexer.HasTierWeight)
 	} else {
 		if kc := config.KVEventsConfig; kc.IndexSlidingWindowGroups && kc.WindowIndexConfig == nil &&
 			config.IndexerConfig.KVBlockIndexConfig != nil {
@@ -282,6 +283,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		}
 		indexer.SetCacheFormats(pool.CacheFormats())
 		pool.SetEventFreshness(indexer.EventFreshness())
+		pool.SetTierWeightLookup(indexer.HasTierWeight)
 		pool.Start(ctx)
 
 		subscribersManager = kvevents.NewSubscriberManager(pool)

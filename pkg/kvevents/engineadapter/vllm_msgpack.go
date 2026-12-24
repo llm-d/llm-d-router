@@ -70,6 +70,7 @@ type msgpackTypedEventBatch struct {
 	timestamp        float64
 	events           []kvevents.GenericEvent
 	skippedTags      []string
+	skippedFields    map[kvevents.EventField]int
 	dataParallelRank *int
 }
 
@@ -101,7 +102,8 @@ func (b *msgpackTypedEventBatch) DecodeMsgpack(dec *msgpack.Decoder) error {
 	} else {
 		b.events = make([]kvevents.GenericEvent, 0, min(eventCount, maxDecodePreallocate))
 		for range eventCount {
-			event, err := decodeTypedEventFromDecoder(dec, b.schema)
+			var unknownFields []string
+			event, err := decodeTypedEventFromDecoder(dec, b.schema, &unknownFields)
 			// Skip events with tags this adapter does not know so the rest of
 			// the batch still reaches the index.
 			if unknown, ok := errors.AsType[*unknownTypedEventTagError](err); ok {
@@ -112,6 +114,12 @@ func (b *msgpackTypedEventBatch) DecodeMsgpack(dec *msgpack.Decoder) error {
 				return fmt.Errorf("failed to decode %s event: %w", engine, err)
 			}
 			b.events = append(b.events, event)
+			for _, name := range unknownFields {
+				if b.skippedFields == nil {
+					b.skippedFields = map[kvevents.EventField]int{}
+				}
+				b.skippedFields[kvevents.EventField{Event: event.Type(), Name: name}]++
+			}
 		}
 	}
 
@@ -148,10 +156,13 @@ func decodeVLLMEvent(payload []byte) (kvevents.GenericEvent, error) {
 }
 
 func decodeVLLMEventFromDecoder(dec *msgpack.Decoder) (kvevents.GenericEvent, error) {
-	return decodeTypedEventFromDecoder(dec, &vllmWireSchema)
+	return decodeTypedEventFromDecoder(dec, &vllmWireSchema, nil)
 }
 
-func decodeTypedEventFromDecoder(dec *msgpack.Decoder, schema *eventWireSchema) (kvevents.GenericEvent, error) {
+// decodeTypedEventFromDecoder appends to unknownFields, when it is not nil, the
+// name of each field that carries a value schema does not read. Array-encoded
+// events carry no names.
+func decodeTypedEventFromDecoder(dec *msgpack.Decoder, schema *eventWireSchema, unknownFields *[]string) (kvevents.GenericEvent, error) {
 	code, err := dec.PeekCode()
 	if err != nil {
 		return nil, err
@@ -161,7 +172,7 @@ func decodeTypedEventFromDecoder(dec *msgpack.Decoder, schema *eventWireSchema) 
 	case msgpcode.IsFixedArray(code) || code == msgpcode.Array16 || code == msgpcode.Array32:
 		return decodeArrayTypedEvent(dec, schema)
 	case msgpcode.IsFixedMap(code) || code == msgpcode.Map16 || code == msgpcode.Map32:
-		return decodeMapTypedEvent(dec, schema)
+		return decodeMapTypedEvent(dec, schema, unknownFields)
 	default:
 		return nil, fmt.Errorf("event is neither an array nor a map: MessagePack code %#x", code)
 	}
@@ -340,6 +351,7 @@ type typedEventFields struct {
 	groupIdx            *int
 	specKind            kvevents.KVCacheSpecKind
 	slidingWindow       *int
+	unknownFields       *[]string
 }
 
 type rawTypedMapField struct {
@@ -394,13 +406,13 @@ func decodeBoundedRaw(dec *msgpack.Decoder, name string) ([]byte, error) {
 	return recording.data, err
 }
 
-func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevents.GenericEvent, error) {
+func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema, unknownFields *[]string) (kvevents.GenericEvent, error) {
 	fieldCount, err := dec.DecodeMapLen()
 	if err != nil {
 		return nil, err
 	}
 
-	fields := typedEventFields{}
+	fields := typedEventFields{unknownFields: unknownFields}
 	// Buffer fields before the tag because the tag defines their schema.
 	var deferred []rawTypedMapField
 	for range fieldCount {
@@ -426,7 +438,7 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 			deferred = nil
 		case !fields.hasTag:
 			if _, knownField := findTypedMapFieldDecoder(eventTagBlockStored, name, schema); !knownField {
-				err = skipValue(dec)
+				err = skipUnknownField(dec, name, &fields)
 				break
 			}
 			value, decodeErr := decodeBoundedRaw(dec, name)
@@ -494,6 +506,19 @@ func decodeTypedMapField(
 ) error {
 	if field, ok := findTypedMapFieldDecoder(tag, name, schema); ok {
 		return field.decode(dec, fields)
+	}
+	return skipUnknownField(dec, name, fields)
+}
+
+// skipUnknownField skips a map field that the schema does not read, and records
+// its name unless the value is nil.
+func skipUnknownField(dec *msgpack.Decoder, name string, fields *typedEventFields) error {
+	isNil, err := decodeNil(dec)
+	if err != nil || isNil {
+		return err
+	}
+	if fields.unknownFields != nil {
+		*fields.unknownFields = append(*fields.unknownFields, name)
 	}
 	return skipValue(dec)
 }

@@ -73,6 +73,15 @@ type EventBatch struct {
 	// SkippedTags holds the tag of each event the adapter dropped because it
 	// does not know the tag.
 	SkippedTags []string
+	// SkippedFields counts the event fields that carried a value the adapter
+	// does not read. It is nil when there are none.
+	SkippedFields map[EventField]int
+}
+
+// EventField names a field of an event type as the engine sent it.
+type EventField struct {
+	Event EventType
+	Name  string
 }
 
 // RawMessage holds the raw transport-level data from a received pub/sub message.
