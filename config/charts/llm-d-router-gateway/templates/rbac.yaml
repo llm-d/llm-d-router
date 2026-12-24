@@ -30,6 +30,6 @@ roleRef:
 ---
 {{- include "llm-d-router.rbac" . -}}
 {{- end -}}
-{{- /* Helm renders this file before epp.yaml, so the validation runs here before a template reads the role values. */}}
+{{- /* Helm renders a chart's templates in reverse name order, so this file runs before the other templates that read the role values. */}}
 {{ include "llm-d-router.validations.coordinator" . }}
 {{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-gateway.rbac") }}
