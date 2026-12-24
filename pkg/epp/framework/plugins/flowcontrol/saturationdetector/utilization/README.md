@@ -28,7 +28,7 @@ The global pool saturation is the average of the endpoint scores:
 - `queueDepth`, `kvCache`, `projectedKVCache`, `staleMetrics`: the part of `saturation` each term sets. An endpoint's score counts toward the largest of its three terms in `EndpointScore`, and equal terms count toward the one that comes first there. An endpoint scored as saturated for missing or stale metrics counts toward `staleMetrics`, so the four add up to `saturation`. An endpoint whose KV cache term is the largest adds nothing to `queueDepth`, whatever its queue depth.
 - `endpointsAtQueueDepthThreshold`, `endpointsAtKVCacheThreshold`, `endpointsAtProjectedKVCacheCapacity`: the number of endpoints with fresh metrics whose queue depth is at or above `queueDepthThreshold`, the number whose KV cache usage is at or above `kvCacheUtilThreshold`, and the number whose `ProjectedKVCacheUsage` is at or above 1.0. An endpoint at several of these limits is in each of their counts.
 
-With the default thresholds (5 and 0.8), two endpoints with empty queues and 80% KV cache usage and two endpoints with a queue depth of 5 and 10% KV cache usage both read 1.0. The first pair logs `queueDepth=0 kvCache=1 endpointsAtQueueDepthThreshold=0 endpointsAtKVCacheThreshold=2` and the second logs `queueDepth=1 kvCache=0 endpointsAtQueueDepthThreshold=2 endpointsAtKVCacheThreshold=0`.
+With the default thresholds (5 and 1.0), two endpoints with empty queues and 100% KV cache usage and two endpoints with a queue depth of 5 and 10% KV cache usage both read 1.0. The first pair logs `queueDepth=0 kvCache=1 endpointsAtQueueDepthThreshold=0 endpointsAtKVCacheThreshold=2` and the second logs `queueDepth=1 kvCache=0 endpointsAtQueueDepthThreshold=2 endpointsAtKVCacheThreshold=0`.
 
 The line is logged at most once every 30 seconds for each stage. An admission plugin such as `prefix-cache-aware-admitter` evaluates the endpoints kept for one request under the same stage name, so its evaluation can log the line for that interval, with `endpoints` below the size of the stage.
 
@@ -91,6 +91,29 @@ This approach allows the Flow Controller to manage average pool load, while the 
 
 **Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits or stale), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option. Each such call increments the `utilization_detector_filter_fail_open_total` counter.
 
+### Engines with a bounded queue
+
+An engine with a cap on its waiting queue rejects a request that finds the queue full. `MaxQueueLimit` must not be above that cap: the filter would keep an endpoint whose engine rejects the request. SGLang with `--enable-priority-scheduling` can abort a waiting request of lower priority instead of the new one.
+
+| Engine | Flag | Highest `MaxQueueLimit` |
+|---|---|---|
+| SGLang | `--max-queued-requests`, a cap for each data-parallel rank, ignored with `--disaggregation-mode prefill` or `decode` | The value times the ranks behind the endpoint |
+| vLLM | `--max-num-queued-reqs`, a cap on the waiting and running requests of all engines behind the port | The value less `--max-num-seqs` times those engines |
+| `llm-d-inference-sim` | `--max-waiting-queue-length` | The value |
+
+With an `engine-capacity-extractor` configured under its default name, the filter compares `MaxQueueLimit` every 30 seconds with the cap on the command line of its candidate pods and logs a warning with both numbers, once for each distinct cap. The extractor is an Alpha plugin and needs `--allow-experimental-plugins`. This configuration keeps `MaxQueueLimit` at 6 for SGLang with `--max-queued-requests 8`:
+
+```yaml
+plugins:
+- type: engine-capacity-extractor
+- type: utilization-detector
+  parameters:
+    queueDepthThreshold: 5
+    headroom: 0.2
+```
+
+A limit within the cap does not rule out every rejection: the filter returns all candidates when none passes, the queue depth can lag the engine's queue, and one data-parallel rank can fill its queue before the others.
+
 ## Inputs consumed
 
 The plugin consumes standard metrics from endpoints:
@@ -100,14 +123,14 @@ The plugin consumes standard metrics from endpoints:
 - `CacheBlockSize` and `CacheNumBlocks` (KV cache capacity, used by the projected KV cache growth).
 - `UpdateTime` (Timestamp used to calculate metric staleness).
 
-It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-load-producer` for the scrape-lag credit and the projected KV cache growth.
+It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-load-producer` for the scrape-lag credit and the projected KV cache growth, and the `EngineCapacity` attribute of the `engine-capacity-extractor` for the check of the queue limit.
 
 ## Configuration
 
 The plugin accepts JSON parameters decoding to the following fields:
 
 - `queueDepthThreshold` (`int`): Target waiting queue depth limit. Serves as the "ideal" queue capacity for a single endpoint. Must be > 0. (Default: `5`)
-- `kvCacheUtilThreshold` (`float64`): Target KV cache memory utilization limit, expressed as a fraction. Must be in `(0.0, 1.0]`. (Default: `0.8`)
+- `kvCacheUtilThreshold` (`float64`): Target KV cache memory utilization limit, expressed as a fraction. Must be in `(0.0, 1.0]`. (Default: `1.0`)
 - `metricsStalenessThreshold` (`string` / duration): Maximum age of metrics before an endpoint is considered stale. How stale endpoints are scored is controlled by `stalenessPolicy`. Must be > 0. (Default: `"200ms"`)
 - `stalenessPolicy` (`string`): How endpoints with missing or stale metrics contribute to pool saturation: `"saturated"` scores them as fully saturated; `"ignore"` excludes them from the saturation average. (Default: `"saturated"`)
 - `headroom` (`float64`): Allowed burst capacity above the ideal thresholds, expressed as a fraction (e.g., `0.2` for 20%). Must be >= 0.0. (Default: `0.0`)

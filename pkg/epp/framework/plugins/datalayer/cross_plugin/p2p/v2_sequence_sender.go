@@ -113,7 +113,7 @@ func (s *P2PSyncer) enqueueV2WithCap(capMode int32, frame []byte) {
 		if q == nil || q.protocol != linkProtocolV2 {
 			continue
 		}
-		s.enqueueFrameToLink(link, q, maxV2QueuedBytes, frame)
+		s.enqueueFrameToLink(link, q, maxV2QueuedBytes, queuedFrame{data: frame})
 	}
 }
 
@@ -125,7 +125,7 @@ func snapshotFrameLimit(hasV2Snap bool, v2SnapLimit int) int {
 }
 
 func (s *P2PSyncer) snapshotDue(sv *sentValue, prev *sentSequence, now time.Time, limit int) bool {
-	if sv == nil || sv.sentAt.IsZero() {
+	if sv == nil {
 		return true
 	}
 	if prev.failure != nil {
@@ -220,13 +220,18 @@ func (s *P2PSyncer) setBatchSequencedV2(
 			}
 		}
 		s.sendMu.Unlock()
-		return failures
+		return s.markSequencedPartial(key, reads, hasV2Seq, failures)
 	}
 	s.sendMu.Unlock()
 
 	// Register outside sendMu because recvMu precedes sendMu in lock order.
 	if needRegister {
-		s.registerSpec(spec, firstVal)
+		if err := s.registerSpec(spec, firstVal); err != nil {
+			for _, r := range reads {
+				failures[r.endpointID] = err
+			}
+			return failures
+		}
 	}
 	for i := range reads {
 		r := &reads[i]
@@ -243,7 +248,6 @@ func (s *P2PSyncer) setBatchSequencedV2(
 	anySeqSend := false
 	anySnapSend := false
 	s.sendMu.Lock()
-	resends := s.resends
 	hasV1, hasV2Snap, hasV2Seq, v2SnapLimit = s.sequencedPeerModes()
 	needAnySnap = hasV1 || hasV2Snap
 	if !needAnySnap {
@@ -326,11 +330,38 @@ func (s *P2PSyncer) setBatchSequencedV2(
 		queued += s.enqueueSequencedPagesV2(key, reads, failures)
 	}
 	if anySnapSend {
-		queued += s.sendSequencedSnapshotsV2(key, reads, hasV1, hasV2Snap, v2SnapLimit, now, resends, failures)
+		queued += s.sendSequencedSnapshotsV2(key, reads, hasV1, hasV2Snap, v2SnapLimit, now, failures)
 	}
 
 	if v := ctrl.LoggerFrom(ctx).V(logutil.TRACE); v.Enabled() {
 		v.Info("p2p-syncer: SetBatch", "key", string(key), "sent", queued, "endpoints", len(endpointIDs))
+	}
+	return s.markSequencedPartial(key, reads, hasV2Seq, failures)
+}
+
+// markSequencedPartial wraps snapshot failures in PartialPublishError for
+// endpoints whose sequence state is committed while a sequenced v2 peer is
+// connected, so the publisher still imports their fresh peer snapshots.
+// Oversized windows and failed sequence sends have no committed state and stay
+// raw, as do errors that are already partial. cur.failure keeps the raw error.
+func (s *P2PSyncer) markSequencedPartial(key fwkdl.StateKey, reads []sequencedRead, hasV2Seq bool, failures map[string]error) map[string]error {
+	if !hasV2Seq || len(failures) == 0 {
+		return failures
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	seqByEp := s.seqSent[key]
+	for i := range reads {
+		id := reads[i].endpointID
+		err, failed := failures[id]
+		if !failed || seqByEp[id] == nil {
+			continue
+		}
+		var partial *fwkdl.PartialPublishError
+		if errors.As(err, &partial) {
+			continue
+		}
+		failures[id] = &fwkdl.PartialPublishError{Err: err}
 	}
 	return failures
 }
@@ -378,7 +409,6 @@ func (s *P2PSyncer) sendSequencedSnapshotsV2(
 	hasV1, hasV2Snap bool,
 	v2SnapLimit int,
 	now time.Time,
-	resends uint64,
 	failures map[string]error,
 ) int {
 	snapValues := make(map[string][]byte)
@@ -398,11 +428,10 @@ func (s *P2PSyncer) sendSequencedSnapshotsV2(
 		}
 		snapValues[r.endpointID] = data
 	}
+	var v2Frames, v1Msgs [][]byte
 	var recordFailures map[string]error
 	if len(snapValues) > 0 {
-		recordFailures = s.sendSnapshotsV2(key, snapValues, hasV1, hasV2Snap, v2SnapLimit, func(frame []byte) {
-			s.enqueueV2WithCap(v2CapSnapshot, frame)
-		}, failures)
+		v2Frames, v1Msgs, recordFailures = s.encodeSnapshotsV2(key, snapValues, hasV1, hasV2Snap, v2SnapLimit, failures)
 	}
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
@@ -410,9 +439,6 @@ func (s *P2PSyncer) sendSequencedSnapshotsV2(
 	keep := stillV1 || stillV2Snap
 	if !keep {
 		s.clearSentSnapshotsLocked(key)
-	}
-	if s.resends != resends {
-		now = time.Time{}
 	}
 	limit := snapshotFrameLimit(hasV2Snap, v2SnapLimit)
 	queued := 0
@@ -449,6 +475,13 @@ func (s *P2PSyncer) sendSequencedSnapshotsV2(
 			s.cache.LoadOrStore(s.cacheKey(key, id), &aggregateCacheEntry{})
 			cur.registered = true
 		}
+	}
+	// Queued after they are recorded, as in SetBatch.
+	for _, frame := range v2Frames {
+		s.enqueueV2WithCap(v2CapSnapshot, frame)
+	}
+	for _, msg := range v1Msgs {
+		s.enqueue(msg)
 	}
 	return queued
 }
@@ -496,7 +529,7 @@ func (s *P2PSyncer) enqueueSequenceMarkersTo(link *peerLink, q *linkQueue, limit
 	s.sendMu.Unlock()
 
 	emit := func(frame []byte) {
-		s.enqueueFrameToLink(link, q, maxV2QueuedBytes, frame)
+		s.enqueueFrameToLink(link, q, maxV2QueuedBytes, queuedFrame{data: frame})
 	}
 	for key, markers := range byKey {
 		packer := newSequenceFramePacker(string(key), limit, emit)
@@ -817,7 +850,7 @@ func (t *repairTracker) addBatch(s *P2PSyncer, req *v2pb.RepairRequest, now time
 
 	t.mu.Lock()
 	t.pruneLocked(now, s.refreshInterval)
-	added := false
+	accepted := 0
 	for _, vr := range valid {
 		rk := repairKey{stateKey: key, endpointID: vr.endpointID}
 		e := t.entries[rk]
@@ -836,10 +869,15 @@ func (t *repairTracker) addBatch(s *P2PSyncer, req *v2pb.RepairRequest, now time
 			e.queued = true
 			t.queue = append(t.queue, rk)
 		}
-		added = true
+		accepted++
 	}
 	t.mu.Unlock()
-	if added {
+	if s.metricsEnabled {
+		recordRepairRequestOutcome("ignored", len(req.GetRanges())-len(valid))
+		recordRepairRequestOutcome("accepted", accepted)
+		recordRepairRequestOutcome("suppressed", len(valid)-accepted)
+	}
+	if accepted > 0 {
 		t.signal()
 	}
 }

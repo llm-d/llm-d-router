@@ -35,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -174,6 +175,7 @@ func (p *SchedulerProfile) runWithLoggerAndTracer(ctx context.Context, logger lo
 // runFilterPlugins returns the endpoints left by the filters and, when none are
 // left, the filter that removed the last of them.
 func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, fwksched.Filter) {
+	results := make([]fwksched.FilterResult, 0, len(p.filters))
 	filteredEndpoints := endpoints
 	var drainedBy fwksched.Filter
 	debug := logger.V(logutil.DEBUG)
@@ -207,8 +209,15 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Log
 		scopedRequest, scoped, _ := scopeBuf.ScopeInvocation(logger, filterExtensionPoint, filter, request, filteredEndpoints)
 		candidates := len(filteredEndpoints)
 		before := time.Now()
-		filteredEndpoints = scopeBuf.Unscope(filter.Filter(ctx, scopedRequest, scoped))
+		kept := callFilter(ctx, logger, filter, typedName, scopedRequest, scoped)
 		metrics.RecordPluginProcessingLatency(filterExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
+		result := fwksched.FilterResult{Name: typedName.Name}
+		// Unscope reuses the input slice from the preceding filter.
+		if len(kept) < candidates {
+			result.Removed = removedEndpoints(filteredEndpoints, kept)
+		}
+		results = append(results, result)
+		filteredEndpoints = scopeBuf.Unscope(kept)
 		// A counter panics on a negative Add, and a filter may return more
 		// endpoints than it received.
 		if eliminated := candidates - len(filteredEndpoints); eliminated > 0 {
@@ -237,7 +246,28 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Log
 		verbose.Info("Completed running filter plugins", "remainingEndpoints", len(filteredEndpoints))
 	}
 
+	if request != nil && len(results) > 0 {
+		request.PutAttribute(fwksched.FilterResultsKey(p.name), results)
+	}
 	return filteredEndpoints, drainedBy
+}
+
+func removedEndpoints(before, kept []fwksched.Endpoint) []fwkdl.ID {
+	survivors := make(map[fwkdl.ID]struct{}, len(kept))
+	for _, ep := range kept {
+		if md := ep.GetMetadata(); md != nil {
+			survivors[md.ID] = struct{}{}
+		}
+	}
+	removed := make([]fwkdl.ID, 0, len(before)-len(kept))
+	for _, ep := range before {
+		if md := ep.GetMetadata(); md != nil {
+			if _, ok := survivors[md.ID]; !ok {
+				removed = append(removed, md.ID)
+			}
+		}
+	}
+	return removed
 }
 
 func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, []fwksched.ScoredEndpoint) {
@@ -352,7 +382,7 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 
 	if !tracingActive {
 		before := time.Now()
-		scores := scorer.Score(ctx, scopedRequest, scoped)
+		scores := callScorer(ctx, logger, scorer, typedName, scopedRequest, scoped)
 		metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 		return scores
 	}
@@ -367,7 +397,7 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 	)
 
 	before := time.Now()
-	scores := scorer.Score(ctx, scopedRequest, scoped)
+	scores := callScorer(ctx, logger, scorer, typedName, scopedRequest, scoped)
 	metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 
 	if len(scores) > 0 {
@@ -456,7 +486,7 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, logger logr.Logg
 	}
 
 	before := time.Now()
-	result := p.picker.Pick(ctx, scoredEndpoints)
+	result := callPicker(ctx, logger, p.picker, typedName, scoredEndpoints)
 	metrics.RecordPluginProcessingLatency(pickerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 	for i := range storage {
 		storage[i].Endpoint = endpoints[i]

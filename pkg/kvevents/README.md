@@ -20,7 +20,9 @@ engines.
 
 - **Subscription.** A ZMQ subscriber receives messages from the engine pods.
   `SubscriberManager` maintains one subscription per engine endpoint and tears
-  them down as pods come and go.
+  them down as pods come and go. A per-endpoint subscription attributes its
+  messages to the endpoint it dialed and drops a message whose topic names an
+  address other than the dialed host, counted as a `topic_pod_mismatch` drop.
   Subscribers sharing an identifier retain the same metric series across
   replacement, including across managers. Removal releases a receiver's metric
   reference after its receive loop exits. Queued decode failures use the

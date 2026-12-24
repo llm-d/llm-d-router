@@ -236,13 +236,6 @@ func TestValidateConfig(t *testing.T) {
 			name:       "eviction_enabled_without_allow_experimental_plugins",
 			configText: evictionConfig(true),
 			poolName:   "epp",
-			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
-		},
-		{
-			name:       "eviction_enabled_with_allow_experimental_plugins",
-			configText: evictionConfig(true),
-			poolName:   "epp",
-			allowAlpha: true,
 		},
 		{
 			name:       "eviction_enabled_with_flow_control_gate_off",
@@ -266,28 +259,7 @@ schedulingProfiles:
 flowControl:
   enableEviction: true
 `,
-			poolName:   "epp",
-			allowAlpha: true,
-		},
-		{
-			name: "eviction_enabled_with_colliding_user_plugin_name_without_flag",
-			configText: `apiVersion: llm-d.ai/v1
-kind: EndpointPickerConfig
-featureGates:
-- flowControl
-plugins:
-- name: sheddable-eviction-filter
-  type: max-score-picker
-- type: single-profile-handler
-schedulingProfiles:
-- name: default
-  plugins:
-  - pluginRef: sheddable-eviction-filter
-flowControl:
-  enableEviction: true
-`,
 			poolName: "epp",
-			wantErr:  "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
 		},
 	}
 
@@ -372,12 +344,6 @@ func TestRunValidateConfig(t *testing.T) {
 			name:       "eviction_enabled_without_allow_experimental_plugins",
 			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
 			args:       []string{"--pool-name=epp"},
-			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
-		},
-		{
-			name:       "eviction_enabled_with_allow_experimental_plugins",
-			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
-			args:       []string{"--pool-name=epp", "--allow-experimental-plugins=true"},
 		},
 	}
 

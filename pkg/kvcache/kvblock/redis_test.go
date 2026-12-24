@@ -106,6 +106,57 @@ func TestRedisClear_ConnectionFailureReturnsError(t *testing.T) {
 	require.ErrorContains(t, index.Clear(t.Context(), "target"), "clear scan failed")
 }
 
+// TestRedisClear_RemovesOrphanedEngineMappings verifies that clearing the only
+// pod holding a set of blocks leaves no engine:<hash> mapping behind, since no
+// later BlockRemoved can prune it.
+func TestRedisClear_RemovesOrphanedEngineMappings(t *testing.T) {
+	tests := []struct {
+		name        string
+		engineKeys  []BlockHash
+		requestKeys []BlockHash
+	}{
+		{name: "one_to_one", engineKeys: []BlockHash{101, 102, 103}, requestKeys: []BlockHash{1, 2, 3}},
+		{name: "one_to_many", engineKeys: []BlockHash{201}, requestKeys: []BlockHash{11, 12, 13, 14}},
+		{name: "many_to_one", engineKeys: []BlockHash{301, 302, 303, 304}, requestKeys: []BlockHash{31}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+
+			ctx := t.Context()
+			pod := PodEntry{PodIdentifier: "pod-a:8000", DeviceTier: "gpu"}
+			require.NoError(t, index.Add(ctx, tt.engineKeys, tt.requestKeys, []PodEntry{pod}))
+
+			require.NoError(t, index.Clear(ctx, pod.PodIdentifier))
+
+			got, err := index.Lookup(ctx, tt.requestKeys, nil)
+			require.NoError(t, err)
+			require.Empty(t, got)
+			require.Empty(t, server.Keys(), "Clear of the only pod must leave no keys in Redis")
+		})
+	}
+}
+
+// TestRedisClear_KeepsEngineMappingsOfOtherPods verifies that Clear keeps an
+// engine key mapping while another pod still holds one of its request keys.
+func TestRedisClear_KeepsEngineMappingsOfOtherPods(t *testing.T) {
+	index := createRedisIndexForTesting(t)
+	ctx := t.Context()
+	target := PodEntry{PodIdentifier: "target", DeviceTier: "gpu"}
+	keeper := PodEntry{PodIdentifier: "keeper", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, []BlockHash{11}, []BlockHash{21, 22}, []PodEntry{target}))
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{22}, []PodEntry{keeper}))
+
+	require.NoError(t, index.Clear(ctx, target.PodIdentifier))
+
+	got, err := index.GetRequestKey(ctx, 11)
+	require.NoError(t, err)
+	require.Equal(t, BlockHash(22), got)
+}
+
 // TestRedisIndexEvictLookupFailure verifies that a lookup failure (e.g. lost
 // connectivity) is propagated instead of being reported as a successful no-op,
 // so callers and metrics do not treat a failed eviction as completed.
@@ -213,6 +264,62 @@ func TestRedisIndexEngineEvictKeepsMappingAddedConcurrently(t *testing.T) {
 	got, err := index.GetRequestKey(ctx, engineKey)
 	require.NoError(t, err, "engine key mapping removed while pod B's entry remains")
 	require.Equal(t, requestKey, got)
+}
+
+// TestRedisIndexEngineEvictKeepsMappingChangedSinceRead verifies that an
+// engine-key eviction whose group was read before another store remapped the
+// engine key keeps the new mapping, so the later BlockRemoved for that engine
+// key still resolves it.
+func TestRedisIndexEngineEvictKeepsMappingChangedSinceRead(t *testing.T) {
+	const (
+		engineKey BlockHash = 9101
+		oldKey    BlockHash = 1
+		newKey    BlockHash = 2
+	)
+	podA := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	podB := PodEntry{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu"}
+
+	tests := []struct {
+		name       string
+		dropOldSet bool
+	}{
+		{name: "mapping_added_to_set"},
+		{name: "set_recreated_with_other_key", dropOldSet: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+			require.NoError(t, index.Add(ctx, []BlockHash{engineKey}, []BlockHash{oldKey}, []PodEntry{podA}))
+
+			// Remap the engine key after Evict has read its group and before
+			// the prune script runs.
+			remapped := make(chan error, 1)
+			var once sync.Once
+			server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+				if command == "EVALSHA" || command == "EVAL" {
+					once.Do(func() {
+						if tt.dropOldSet {
+							server.Del("engine:" + engineKey.String())
+						}
+						remapped <- index.Add(ctx, []BlockHash{engineKey}, []BlockHash{newKey}, []PodEntry{podB})
+					})
+				}
+				return false
+			})
+
+			require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{engineKey}, []PodEntry{podA}))
+			require.NoError(t, <-remapped)
+
+			require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{engineKey}, []PodEntry{podB}))
+			result, err := index.Lookup(ctx, []BlockHash{newKey}, nil)
+			require.NoError(t, err)
+			require.Empty(t, result, "pod B's BlockRemoved must resolve the engine key to its request key")
+		})
+	}
 }
 
 // TestRedisLookup_OneBadKeyDoesNotDiscardOtherMatches verifies that a single
