@@ -89,6 +89,19 @@ func requestWithBucket(bucket outlenbucket.Bucket, maxOut *int64) *fwksched.Infe
 	return req
 }
 
+// chatRequest builds a chat-completions request whose body requests the given
+// output modalities, with the outlen bucket set as the plugin would.
+func chatRequest(modalities []string, bucket outlenbucket.Bucket, maxOut *int64) *fwksched.InferenceRequest {
+	req := &fwksched.InferenceRequest{
+		Body: &fwkrequest.InferenceRequestBody{
+			ChatCompletions: &fwkrequest.ChatCompletionsRequest{Modalities: modalities},
+			MaxOutputTokens: maxOut,
+		},
+	}
+	req.PutAttribute(outlenbucket.AttributeKey, bucket)
+	return req
+}
+
 func TestSimpleTokenEstimator_EstimateInput(t *testing.T) {
 	estimator := NewSimpleTokenEstimator(nil)
 
@@ -287,6 +300,45 @@ func TestEstimateOutputFromRequest_Transcriptions(t *testing.T) {
 		// 480000 bytes at the default 16000 B/s is 30s.
 		req.Body.Transcriptions.Audio = fwkrequest.UploadedMedia{SizeBytes: 480000, Head: []byte("ID3")}
 		require.Equal(t, int64(120), e.EstimateOutputFromRequest(req))
+	})
+}
+
+// TestEstimateOutputFromRequest_ChatAudio verifies that audio output modalities
+// scale the capped text estimate, and that other modalities keep it.
+func TestEstimateOutputFromRequest_ChatAudio(t *testing.T) {
+	e := NewSimpleTokenEstimator(nil)
+
+	t.Run("long_with_audio", func(t *testing.T) {
+		require.Equal(t, int64(8192), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Long, nil)))
+	})
+
+	t.Run("unknown_with_audio", func(t *testing.T) {
+		require.Equal(t, int64(2000), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Unknown, nil)))
+	})
+
+	t.Run("short_with_audio", func(t *testing.T) {
+		require.Equal(t, int64(200), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Short, nil)))
+	})
+
+	t.Run("audio_only_modalities", func(t *testing.T) {
+		require.Equal(t, int64(2000), e.EstimateOutputFromRequest(chatRequest([]string{"audio"}, outlenbucket.Unknown, nil)))
+	})
+
+	t.Run("text_only_modalities_keep_text_estimate", func(t *testing.T) {
+		require.Equal(t, int64(4096), e.EstimateOutputFromRequest(chatRequest([]string{"text"}, outlenbucket.Long, nil)))
+	})
+
+	t.Run("absent_modalities_keep_text_estimate", func(t *testing.T) {
+		require.Equal(t, int64(4096), e.EstimateOutputFromRequest(chatRequest(nil, outlenbucket.Long, nil)))
+	})
+
+	t.Run("client_cap_bounds_tokens_before_frame_scale", func(t *testing.T) {
+		require.Equal(t, int64(4000), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Long, ptr.To(int64(2000)))))
+	})
+
+	t.Run("operator_cap_bounds_tokens_before_frame_scale", func(t *testing.T) {
+		capped := NewSimpleTokenEstimator(ptr.To(int64(200)))
+		require.Equal(t, int64(400), capped.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Long, nil)))
 	})
 }
 

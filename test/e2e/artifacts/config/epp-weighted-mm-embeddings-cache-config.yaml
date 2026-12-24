@@ -28,7 +28,14 @@ plugins:
   - type: prefix-cache-scorer
     parameters:
       prefixMatchInfoProducerName: precise-prefix-cache-producer
-  - type: queue-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
   - type: max-score-picker
   - type: single-profile-handler
   - type: decode-filter

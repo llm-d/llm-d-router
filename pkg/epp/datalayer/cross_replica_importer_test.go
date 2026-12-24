@@ -197,6 +197,19 @@ func TestImportWorker_FailedSetDoesNotEnqueue(t *testing.T) {
 	noImport(t, importer)
 }
 
+func TestImportWorker_PartialSetEnqueues(t *testing.T) {
+	err := &fwkdl.PartialPublishError{Err: errors.New("one peer rejected the value")}
+	syncer := &peerBatchSyncer{failures: map[string]error{importKey.String(): err}}
+	importer := newRecordingImporter(nil)
+	pub := newImportingPublisher(t, syncer, importer)
+	startImportWorkers(t, pub)
+	require.True(t, pub.registerEndpoint(importKey))
+
+	syncer.setPeer(importKey.String(), "v1", 1)
+	pub.publishAll(context.Background())
+	require.Equal(t, "v1", nextImport(t, importer).peer)
+}
+
 func TestImportWorker_KeepsUntakenSnapshot(t *testing.T) {
 	syncer := &peerBatchSyncer{}
 	importer := newRecordingImporter(nil)

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -30,14 +31,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
@@ -443,6 +448,101 @@ func (fx *mooncakeEngineMapTest) statusOrDefault(stage *atomic.Int32) int {
 	return http.StatusOK
 }
 
+func TestMooncakePrefillCachedTokens(t *testing.T) {
+	const decodeUsage = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49}}}`
+	const prefillUsage = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}}}`
+	const prefillUsageZero = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":0}}}`
+	const streamRequest = `{"model":"Qwen/Qwen2-0.5B","messages":[{"role":"user","content":"Hello"}],"max_tokens":50,"stream":true,"stream_options":{"include_usage":true}}`
+	const streamDecodeResponse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"total_tokens\":65,\"prompt_tokens_details\":{\"cached_tokens\":49}}}\n\n" +
+		"data: [DONE]\n"
+
+	for _, tc := range []struct {
+		name            string
+		prefillResponse string
+		decodeFirst     bool
+		streaming       bool
+		want            int
+	}{
+		{name: "prefill_first", prefillResponse: prefillUsage, want: 7},
+		{name: "zero_cached_tokens", prefillResponse: prefillUsageZero, want: 0},
+		{name: "decode_does_not_wait", prefillResponse: prefillUsage, decodeFirst: true, want: 49},
+		{name: "no_prefill_usage", prefillResponse: `{}`, want: 49},
+		{name: "stream_prefill_first", prefillResponse: prefillUsage, streaming: true, want: 7},
+		{name: "stream_decode_first", prefillResponse: prefillUsage, decodeFirst: true, streaming: true, want: 7},
+		{name: "stream_no_prefill_usage", prefillResponse: `{}`, streaming: true, want: 49},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const prefillHost = "prefill:8000"
+				decodeURL := &url.URL{Scheme: "http", Host: "decode:8000"}
+				s := NewProxy(Config{DecoderURL: decodeURL, KVConnector: constants.KVConnectorMooncake})
+				s.mooncakeEngineIDs.Add(prefillHost, map[string]string{"0": "engine"})
+
+				prefillReady, decodeReady := make(chan struct{}), make(chan struct{})
+				s.prefillerProxies.Add(prefillHost, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					<-prefillReady
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.prefillResponse)
+				}))
+				request, contentType, response := chatCompletionsRequestBody, "application/json", decodeUsage
+				if tc.streaming {
+					request, contentType, response = streamRequest, eventStreamContentType, streamDecodeResponse
+				}
+				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					<-decodeReady
+					w.Header().Set("Content-Type", contentType)
+					_, _ = io.WriteString(w, response)
+				})
+
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(request))
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					s.handleMooncake(rec, withContextLogger(s, r), prefillHost, reqcommon.APITypeChatCompletions)
+				}()
+
+				first, second := prefillReady, decodeReady
+				if tc.decodeFirst {
+					first, second = decodeReady, prefillReady
+				}
+				close(first)
+				// Let the proxy process the first response while the other handler is blocked.
+				synctest.Wait()
+				returned := false
+				select {
+				case <-done:
+					returned = true
+				default:
+				}
+				close(second)
+				<-done
+
+				require.Equal(t, tc.decodeFirst && !tc.streaming, returned, "unexpected completion while the second backend was blocked")
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				if tc.streaming {
+					require.Contains(t, rec.Body.String(), fmt.Sprintf(`"cached_tokens":%d`, tc.want))
+					if tc.want != 49 {
+						require.NotContains(t, rec.Body.String(), `"cached_tokens":49`)
+					}
+					return
+				}
+				var result struct {
+					Usage struct {
+						PromptTokensDetails struct {
+							CachedTokens *int `json:"cached_tokens"`
+						} `json:"prompt_tokens_details"`
+					} `json:"usage"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+				require.NotNil(t, result.Usage.PromptTokensDetails.CachedTokens)
+				require.Equal(t, tc.want, *result.Usage.PromptTokensDetails.CachedTokens)
+			})
+		})
+	}
+}
+
 // A failed request must drop the cached engine map: vLLM mints a new engine_id
 // at every start, so the next request has to re-query the bootstrap server and
 // name the current engine.
@@ -642,4 +742,92 @@ func TestMooncakeEngineMapKeptAfterAbandonedStreamThatDeliveredData(t *testing.T
 		_, cached := server.mooncakeEngineIDs.Get(prefillHost)
 		return !cached
 	}, 500*time.Millisecond, 20*time.Millisecond, "a stream that delivered body bytes must keep the cached engine map")
+}
+
+// The bootstrap server runs inside the prefill engine, so a bootstrap /query
+// that cannot reach it is a prefill failure: the 502 must carry the prefill
+// stage marker, or the endpoint-health filter charges it to the decode
+// endpoint. A client that disconnected cancelled the query itself, which is
+// not a prefill failure.
+func TestMooncakeBootstrapQueryFailureMarksPrefill(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	prefillHostPort := net.JoinHostPort("127.0.0.1", strconv.Itoa(closedPort))
+
+	generate, err := proto.Marshal(&vllmpb.GenerateRequest{
+		RequestId: "mc-bootstrap-fail",
+		Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+	})
+	require.NoError(t, err)
+	grpcBody, err := grpcframe.FramePayload(generate)
+	require.NoError(t, err)
+
+	newRequest := map[string]func() *http.Request{
+		"http": func() *http.Request {
+			return httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(chatCompletionsRequestBody))
+		},
+		"grpc": func() *http.Request {
+			req := httptest.NewRequest(http.MethodPost, vllmpb.Inference_Generate_FullMethodName, bytes.NewReader(grpcBody))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			return req
+		},
+	}
+	for name, newReq := range newRequest {
+		for _, clientGone := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/client_gone=%t", name, clientGone), func(t *testing.T) {
+				decodeURL, err := url.Parse("http://127.0.0.1:1")
+				require.NoError(t, err)
+				s := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorMooncake, MooncakeBootstrapPort: closedPort})
+				s.logger = log.Log
+				s.allowlistValidator = &AllowlistValidator{}
+				s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+					t.Error("decode must not run without the prefill engine_id")
+				})
+
+				req := newReq()
+				req.Header.Set(routing.PrefillEndpointHeader, prefillHostPort)
+				if clientGone {
+					ctx, cancel := context.WithCancel(req.Context())
+					cancel()
+					req = req.WithContext(ctx)
+				}
+				rec := httptest.NewRecorder()
+				before := snapshotStageMetrics(t)
+				s.disaggregatedPrefillHandler(reqcommon.APITypeChatCompletions)(rec, req)
+				delta := snapshotStageMetrics(t).delta(before)
+
+				if name == "grpc" {
+					code, ok := grpcframe.Status(rec.Header())
+					require.True(t, ok, "expected a grpc-status")
+					require.Equal(t, strconv.Itoa(int(codes.Unavailable)), code)
+				} else {
+					require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+				}
+				if clientGone {
+					require.Equal(t, routing.StageNone, rec.Header().Get(routing.FailedStageHeader))
+					require.Equal(t, stageMetrics{}, delta)
+				} else {
+					require.Equal(t, routing.StagePrefill, rec.Header().Get(routing.FailedStageHeader))
+					require.Equal(t, stageMetrics{prefillErrors: 1}, delta)
+				}
+			})
+		}
+	}
+}
+
+func TestMooncakeBootstrapRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer source.Close()
+
+	fx := newMooncakeEngineMapTest(t)
+	_, err := fx.proxy.fetchMooncakeEngineMap(t.Context(), fx.prefillHost, source.URL)
+	require.ErrorContains(t, err, "status 302")
+	_, cached := fx.proxy.mooncakeEngineIDs.Get(fx.prefillHost)
+	require.False(t, cached)
 }

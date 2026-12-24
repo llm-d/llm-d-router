@@ -449,6 +449,11 @@ type RequestHandlerConfig struct {
 	TrustedCallerAuth *TrustedCallerAuthConfig `json:"trustedCallerAuth,omitempty"`
 
 	// +optional
+	// HTTPAllowedPaths adds exact client HTTP paths to the supported API
+	// paths and the paths claimed by active parsers.
+	HTTPAllowedPaths []string `json:"httpAllowedPaths,omitempty"`
+
+	// +optional
 	// GRPCAllowedMethods names gRPC methods that a client may call in addition
 	// to the methods that a parser claims and the health checks. Each entry is
 	// a full method name, for example "/vllm.Control/GetModelInfo".
@@ -485,6 +490,9 @@ func (rhc *RequestHandlerConfig) String() string {
 	if rhc.TrustedCallerAuth != nil {
 		parts = append(parts, fmt.Sprintf("TrustedCallerAuth: %v", rhc.TrustedCallerAuth))
 	}
+	if len(rhc.HTTPAllowedPaths) > 0 {
+		parts = append(parts, fmt.Sprintf("HTTPAllowedPaths: [%s]", strings.Join(rhc.HTTPAllowedPaths, ", ")))
+	}
 	if len(rhc.GRPCAllowedMethods) > 0 {
 		parts = append(parts, fmt.Sprintf("GRPCAllowedMethods: [%s]", strings.Join(rhc.GRPCAllowedMethods, ", ")))
 	}
@@ -512,19 +520,19 @@ type ParserConfig struct {
 // FlowControlConfig configures the Flow Control layer.
 type FlowControlConfig struct {
 	// +optional
-	// MaxBytes defines the global maximum aggregate byte size of all active requests across all priority
-	// levels. If this limit is exceeded, new requests will be rejected even if their specific
-	// priority band has capacity.
+	// MaxBytes defines the global maximum aggregate byte size of all queued requests across all
+	// priority levels. A request that would exceed this limit is rejected even if its priority band
+	// has capacity.
 	// Accepts standard Kubernetes resource quantities (e.g., "1Gi", "500M").
-	// If omitted or "0", no global byte limit is enforced.
+	// If omitted or "0", it defaults to half of the EPP's --request-body-memory-limit.
 	MaxBytes *resource.Quantity `json:"maxBytes,omitempty"`
 
 	// +optional
-	// MaxRequests defines the global maximum number of concurrent requests across all priority
-	// levels. If this limit is exceeded, new requests will be rejected even if their specific
-	// priority band has capacity.
+	// MaxRequests defines the global maximum number of queued requests across all priority levels.
+	// A request that would exceed this limit is rejected even if its priority band has capacity.
 	// Accepts standard Kubernetes resource quantities (e.g., "100", "1k").
-	// If omitted or "0", no global request limit is enforced.
+	// If omitted or "0", the limit follows the pool's live request capacity reported by the
+	// saturation detector; no global request limit is enforced when no capacity is reported.
 	MaxRequests *resource.Quantity `json:"maxRequests,omitempty"`
 
 	// +optional
@@ -571,8 +579,7 @@ type FlowControlConfig struct {
 	// strictly below zero. This enables designating negative-priority traffic as sheddable by
 	// setting lower capacity limits (e.g., a small maxRequests, so that under saturation the band
 	// fills quickly and subsequent requests are rejected immediately rather than queued).
-	// Note that a value of "0" is treated as unset and receives the system default, not zero
-	// capacity.
+	// Note that a value of "0" is treated as unset, not as zero capacity.
 	// If not specified, negative priorities fall back to DefaultPriorityBand.
 	DefaultNegativePriorityBand *PriorityBandConfig `json:"defaultNegativePriorityBand,omitempty"`
 
@@ -602,8 +609,8 @@ type FlowControlConfig struct {
 	// +optional
 	// EnableEviction enables demand-driven in-flight eviction. When higher-priority requests are
 	// blocked by pool saturation, lower-priority in-flight requests (priority < 0) may be
-	// terminated to reclaim capacity. Pacing and sizing self-configure from the selected
-	// saturation detector. See docs/flow-control-eviction.md.
+	// terminated to reclaim capacity. This setting does not evict queued requests. Pacing and
+	// sizing self-configure from the selected saturation detector.
 	// Defaults to false.
 	EnableEviction bool `json:"enableEviction,omitempty"`
 }
@@ -672,17 +679,18 @@ type PriorityBandConfig struct {
 	Priority int `json:"priority"`
 
 	// +optional
-	// MaxBytes is the maximum number of bytes allowed for this priority band.
+	// MaxBytes is the maximum number of queued request bytes for this priority band.
 	// Accepts standard Kubernetes resource quantities (e.g., "1Gi", "500M").
 	// If omitted or "0", the system default (1G) is used. Per-band limits are always bounded; to
 	// effectively remove the bound, set an explicit large value.
 	MaxBytes *resource.Quantity `json:"maxBytes,omitempty"`
 
 	// +optional
-	// MaxRequests is the maximum number of concurrent requests allowed for this priority band.
+	// MaxRequests is the maximum number of queued requests for this priority band.
 	// Accepts standard Kubernetes resource quantities (e.g., "100", "1k").
-	// If omitted or "0", the system default (5000) is used. Per-band limits are always bounded; to
-	// effectively remove the bound, set an explicit large value.
+	// If omitted or "0", the limit follows the pool's live request capacity reported by the
+	// saturation detector, or is 5000 when no capacity is reported. Per-band limits are always
+	// bounded; to effectively remove the bound, set an explicit large value.
 	MaxRequests *resource.Quantity `json:"maxRequests,omitempty"`
 
 	// +optional

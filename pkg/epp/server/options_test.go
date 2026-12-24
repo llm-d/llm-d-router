@@ -167,6 +167,22 @@ func TestToolCallingTelemetryOption(t *testing.T) {
 	require.True(t, opts.EnableToolCallingTelemetry)
 }
 
+// The request ID returns to the client unless an operator turns it off, and the
+// trace context only when one turns it on.
+func TestCorrelationResponseHeaderOptions(t *testing.T) {
+	opts := NewOptions()
+	require.True(t, opts.EnableRequestIDResponseHeader)
+	require.False(t, opts.EnableTraceparentResponseHeader)
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{
+		"--enable-request-id-response-header=false",
+		"--enable-traceparent-response-header",
+	}))
+	require.False(t, opts.EnableRequestIDResponseHeader)
+	require.True(t, opts.EnableTraceparentResponseHeader)
+}
+
 func TestTraceBaggageKeysOption(t *testing.T) {
 	opts := NewOptions()
 	require.Empty(t, opts.TraceBaggageKeys)
@@ -222,6 +238,14 @@ func TestEndpointTargetPorts(t *testing.T) {
 			},
 			expectError:   true,
 			expectedPorts: []int{8080, -1},
+		},
+		{
+			name: "Invalid zero port",
+			args: []string{
+				"--endpoint-target-ports", "0",
+			},
+			expectError:   true,
+			expectedPorts: []int{0},
 		},
 		{
 			name: "Invalid over max port range",
@@ -510,6 +534,59 @@ func TestPortFlags(t *testing.T) {
 	}
 }
 
+func TestMetricsBindAddressFlag(t *testing.T) {
+	tests := []struct {
+		name         string
+		args         []string
+		expectedAddr string
+	}{
+		{name: "default", args: []string{}, expectedAddr: ":9090"},
+		{name: "ipv4_loopback", args: []string{"--metrics-bind-address", "127.0.0.1"}, expectedAddr: "127.0.0.1:9090"},
+		{name: "ipv6_loopback", args: []string{"--metrics-bind-address", "::1"}, expectedAddr: "[::1]:9090"},
+		{name: "unspecified_ipv4", args: []string{"--metrics-bind-address", "0.0.0.0"}, expectedAddr: "0.0.0.0:9090"},
+		{name: "ipv6_link_local_with_zone", args: []string{"--metrics-bind-address", "fe80::1%eth0"}, expectedAddr: "[fe80::1%eth0]:9090"},
+		{name: "ephemeral_metrics_port", args: []string{"--metrics-bind-address", "127.0.0.1", "--metrics-port", "0"}, expectedAddr: "127.0.0.1:0"},
+		{name: "explicit_empty", args: []string{"--metrics-bind-address", ""}, expectedAddr: ":9090"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := parseMetricsBindAddressFlags(t, tt.args)
+			require.NoError(t, opts.Validate())
+			require.Equal(t, tt.expectedAddr, opts.MetricsAddr())
+		})
+	}
+}
+
+func TestMetricsBindAddressFlagRejectsNonIP(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "hostname", value: "localhost"},
+		{name: "bracketed_ipv6", value: "[::1]"},
+		{name: "host_port", value: "127.0.0.1:9090"},
+		{name: "cidr", value: "127.0.0.0/8"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := parseMetricsBindAddressFlags(t, []string{"--metrics-bind-address", tt.value})
+			require.ErrorContains(t, opts.Validate(), "metrics-bind-address")
+		})
+	}
+}
+
+func parseMetricsBindAddressFlags(t *testing.T, args []string) *Options {
+	t.Helper()
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts := NewOptions()
+	opts.AddFlags(fs)
+	argv := append([]string{"--pool-name", testPoolName, "--config-file", testConfigFile}, args...)
+	require.NoError(t, fs.Parse(argv), "flag parsing failed unexpectedly")
+	return opts
+}
+
 func TestValidateDirectValues(t *testing.T) {
 	opts := NewOptions()
 	opts.PoolName = testPoolName // bypass other validations
@@ -567,6 +644,57 @@ func TestValidateRefreshMetricsIntervalFloor(t *testing.T) {
 	if err := opts.Validate(); err != nil {
 		t.Errorf("Expected Validate() to pass for RefreshMetricsInterval of 50ms, got %v", err)
 	}
+}
+
+func TestPprofProfileRateFlags(t *testing.T) {
+	tests := []struct {
+		name              string
+		args              []string
+		wantMutexFraction int
+		wantBlockRate     int
+	}{
+		{name: "defaults"},
+		{name: "explicit_zero", args: []string{"--pprof-mutex-profile-fraction=0", "--pprof-block-profile-rate=0"}},
+		{name: "mutex_only", args: []string{"--pprof-mutex-profile-fraction=100"}, wantMutexFraction: 100},
+		{name: "block_only", args: []string{"--pprof-block-profile-rate=10000"}, wantBlockRate: 10000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := parsePprofFlags(t, tt.args)
+			if err := opts.Validate(); err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+			if opts.PprofMutexProfileFraction != tt.wantMutexFraction {
+				t.Errorf("PprofMutexProfileFraction = %d, want %d", opts.PprofMutexProfileFraction, tt.wantMutexFraction)
+			}
+			if opts.PprofBlockProfileRate != tt.wantBlockRate {
+				t.Errorf("PprofBlockProfileRate = %d, want %d", opts.PprofBlockProfileRate, tt.wantBlockRate)
+			}
+		})
+	}
+}
+
+func TestPprofProfileRateFlagsRejectNegative(t *testing.T) {
+	for _, flag := range []string{"pprof-mutex-profile-fraction", "pprof-block-profile-rate"} {
+		t.Run(flag, func(t *testing.T) {
+			err := parsePprofFlags(t, []string{"--" + flag + "=-1"}).Validate()
+			if err == nil || !strings.Contains(err.Error(), flag) {
+				t.Errorf("Validate() = %v, want an error naming %q", err, flag)
+			}
+		})
+	}
+}
+
+func parsePprofFlags(t *testing.T, args []string) *Options {
+	t.Helper()
+	opts := NewOptions()
+	opts.PoolName = testPoolName
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		t.Fatalf("Parse(%v) = %v", args, err)
+	}
+	return opts
 }
 
 func TestValidateMetricsTimingFlags(t *testing.T) {
@@ -732,6 +860,35 @@ func TestValidateMetricsMTLS(t *testing.T) {
 				return
 			}
 			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestValidateSchedulingCaptureAuth(t *testing.T) {
+	tests := []struct {
+		name         string
+		capture      bool
+		endpointAuth bool
+		mTLS         bool
+		wantErr      error
+	}{
+		{name: "capture_with_endpoint_auth", capture: true, endpointAuth: true},
+		{name: "capture_without_auth", capture: true, wantErr: errSchedulingCaptureWithoutAuth},
+		{name: "capture_with_mtls_only", capture: true, mTLS: true, wantErr: errSchedulingCaptureWithoutAuth},
+		{name: "no_capture_and_no_auth"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.AddFlags(pflag.NewFlagSet(tc.name, pflag.ContinueOnError))
+			opts.PoolName = testPoolName
+			opts.EnableSchedulingCapture = tc.capture
+			opts.MetricsEndpointAuth = tc.endpointAuth
+			if tc.mTLS {
+				opts.MetricsCertDir = "tls"
+				opts.MetricsClientCAFile = "ca.crt"
+			}
+			require.ErrorIs(t, opts.Validate(), tc.wantErr)
 		})
 	}
 }

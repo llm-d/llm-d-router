@@ -100,8 +100,6 @@ func (pl *PredictedLatency) endpointInFlightLoad(endpoint fwksched.Endpoint) (*a
 	return nil, false
 }
 
-const maxDebugDumpEndpoints = 100
-
 var _ plugin.StateDumper = &PredictedLatency{}
 
 type predictedLatencyState struct {
@@ -182,7 +180,7 @@ func (pl *PredictedLatency) snapshotState() predictedLatencyState {
 	state := predictedLatencyState{
 		Endpoints:       make([]endpointPredictedLatencyState, 0, len(endpoints)),
 		TotalEndpoints:  len(endpoints),
-		MaxEndpoints:    maxDebugDumpEndpoints,
+		MaxEndpoints:    plugin.MaxDebugDumpEndpoints,
 		TrackedRequests: trackedRequests,
 	}
 	for id, a := range endpoints {
@@ -199,8 +197,8 @@ func (pl *PredictedLatency) snapshotState() predictedLatencyState {
 		}
 		return state.Endpoints[i].Endpoint < state.Endpoints[j].Endpoint
 	})
-	if len(state.Endpoints) > maxDebugDumpEndpoints {
-		state.Endpoints = state.Endpoints[:maxDebugDumpEndpoints]
+	if len(state.Endpoints) > plugin.MaxDebugDumpEndpoints {
+		state.Endpoints = state.Endpoints[:plugin.MaxDebugDumpEndpoints]
 		state.Truncated = true
 	}
 
@@ -502,12 +500,12 @@ func (pl *PredictedLatency) parseSLOHeaders(ctx context.Context, request *fwksch
 
 	predictedLatencyCtx.ttftSLO, err = parseFloatHeader(*request, TTFTSLOHeaderKey)
 	if err != nil {
-		logger.V(logutil.DEBUG).Error(errcommon.Error{Code: errcommon.BadRequest, Msg: fmt.Sprintf("%v must be a float: %v", TTFTSLOHeaderKey, err)}, "PredictedLatency: Error parsing TTFT SLO from header")
+		logger.V(logutil.DEBUG).Info("Ignoring invalid TTFT SLO header", "err", err)
 	}
 
 	predictedLatencyCtx.avgTPOTSLO, err = parseFloatHeader(*request, TPOTSLOHeaderKey)
 	if err != nil {
-		logger.V(logutil.DEBUG).Error(errcommon.Error{Code: errcommon.BadRequest, Msg: fmt.Sprintf("%v must be a float: %v", TPOTSLOHeaderKey, err)}, "PredictedLatency: Error parsing TPOT SLO from header")
+		logger.V(logutil.DEBUG).Info("Ignoring invalid TPOT SLO header", "err", err)
 	}
 }
 

@@ -1,0 +1,16 @@
+version: v2
+clean: true
+managed:
+  enabled: true
+  override:
+    - file_option: go_package
+      value: github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb
+plugins:
+  - local: protoc-gen-go
+    out: pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb
+    opt:
+      - paths=source_relative
+  - local: protoc-gen-go-grpc
+    out: pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb
+    opt:
+      - paths=source_relative

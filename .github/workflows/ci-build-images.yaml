@@ -12,6 +12,9 @@ on:
       coordinator-image-name:
         required: true
         type: string
+      router-image-name:
+        required: true
+        type: string
       tag:
         required: true
         type: string
@@ -31,6 +34,10 @@ on:
         type: string
         default: ''
       coordinator-additional-tags:
+        required: false
+        type: string
+        default: ''
+      router-additional-tags:
         required: false
         type: string
         default: ''
@@ -195,6 +202,55 @@ jobs:
           subject-digest: ${{ steps.push-coordinator.outputs.digest }}
           push-to-registry: true
 
+  build-router:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Build router AMD64 image (no push)
+        uses: ./.github/actions/docker-build-and-push
+        with:
+          docker-file: Dockerfile.router
+          tag: ${{ inputs.tag }}
+          image-name: ${{ inputs.router-image-name }}
+          registry: ghcr.io/llm-d
+          push: 'false'
+          buildx-outputs: type=docker,dest=/tmp/router-image.tar
+
+      - name: Run Trivy scan on router image on AMD64
+        uses: ./.github/actions/trivy-scan
+        with:
+          tarball: /tmp/router-image.tar
+
+      - name: Push router image for both AMD64 and ARM64
+        id: push-router
+        uses: ./.github/actions/docker-build-and-push
+        with:
+          docker-file: Dockerfile.router
+          tag: ${{ inputs.tag }}
+          image-name: ${{ inputs.router-image-name }}
+          registry: ghcr.io/llm-d
+          github-token: ${{ github.token }}
+          prerelease: ${{ inputs.prerelease }}
+          commit-sha: ${{ github.sha }}
+          push: 'true'
+          additional-tags: ${{ inputs.router-additional-tags }}
+
+      - name: Attest router image provenance
+        uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/llm-d/${{ inputs.router-image-name }}
+          subject-digest: ${{ steps.push-router.outputs.digest }}
+          push-to-registry: true
+
   # Gated on a published and attested image rather than a path filter, so a push
   # or attestation that fails or is skipped is retried on the next call instead
   # of never firing again.
@@ -296,7 +352,7 @@ jobs:
           push-to-registry: true
 
   push-helm-charts:
-    needs: [build-epp, build-sidecar, build-coordinator]
+    needs: [build-epp, build-sidecar, build-coordinator, build-router]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repo
@@ -324,5 +380,12 @@ jobs:
           extra_tag: ${{ inputs.tag }}
           chart_suffix: ${{ inputs.chart-suffix }}
           epp_image_repository: ${{ inputs.epp-image-name }}
+
+      - name: Build and Push Linked Chart
+        uses: ./.github/actions/helm-build-and-push
+        with:
+          chart_name: llm-d-router-linked
+          extra_tag: ${{ inputs.tag }}
+          chart_suffix: ${{ inputs.chart-suffix }}
 
 

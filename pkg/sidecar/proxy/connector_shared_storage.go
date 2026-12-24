@@ -17,6 +17,8 @@ limitations under the License.
 package proxy
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,7 +52,10 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	// If the decode node is below the threshold, it won't process the request and return a "cache_threshold" finish reason. In that case,
 	// we fall back to P/D disaggregation: perform prefill and then decode.
 	// For more information refer to the RFC https://github.com/vllm-project/vllm/issues/24256
-	if _, hasCacheHitThreshold := body[reqcommon.FieldCacheHitThreshold]; hasCacheHitThreshold {
+	// After an encoder ran, skip decode-first: runPDPipeline sends cache_hit_threshold=0, which a decoder
+	// never rejects, and prefill must run to consume the encoder cache.
+	_, hasCacheHitThreshold := body[reqcommon.FieldCacheHitThreshold]
+	if encodeRan, _ := r.Context().Value(encodeRanKey).(bool); hasCacheHitThreshold && !encodeRan {
 		logger.V(logging.DEBUG).Info("cache_hit_threshold field found in the request, trying to decode first")
 		decodeReq := cloneRequestWithBody(r.Context(), r, original)
 		attemptStart := time.Now()
@@ -82,12 +87,17 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	prefillRequest := maps.Clone(body)
 	cachedTokens, createdCacheTokens, err := s.prefill(w, r, prefillPodHostPort, prefillRequest, apiType, toolFields)
 	if err != nil {
-		logger.Error(err, "prefill failed")
+		// prefill already logged a client disconnect; it is not a prefill failure.
+		if r.Context().Err() == nil {
+			logger.Error(err, "prefill failed")
+		}
 		return
 	}
 
 	logger.V(logging.DEBUG).Info("forwarding to decoder after prefill")
 	body[reqcommon.FieldCacheHitThreshold] = 0
+	// Only prefill reads the encoder cache; decode gets KV from prefill and a decoder without an ECConnector warns on the field.
+	delete(body, reqcommon.FieldECTransferParams)
 	decodeRequestBody, err := json.Marshal(body)
 	if err != nil {
 		if err := errorJSONInvalid(w, r, err); err != nil {
@@ -179,6 +189,11 @@ func (s *Server) tryDecodeBuffered(w http.ResponseWriter, r *http.Request) (bool
 // to direct streaming mode if decode succeeds.
 func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request) (bool, error) {
 	logger := log.FromContext(r.Context())
+	// Derive a child context so discarding this attempt (on cache_threshold or
+	// a client flush failure) cancels the upstream decode without cancelling r.
+	decodeCtx, cancelDecode := context.WithCancel(r.Context())
+	defer cancelDecode()
+
 	// Run ServeHTTP in a goroutine so we can inspect the initial choice to determine if we need to prefill.
 	done := make(chan struct{})
 	// Written by the decode goroutine, read after done is closed.
@@ -194,16 +209,16 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 				aborted = true
 			}
 		}()
-		s.decoderProxy.ServeHTTP(w, r)
+		s.decoderProxy.ServeHTTP(w, r.WithContext(decodeCtx))
 	}()
 
 	// Wait for either:
-	// - firstChunkReady(): first body data is available in buffer
+	// - firstChunkReady(): the initial SSE events are available for inspection
 	// - done: request completed (possibly with no body, e.g., error response)
 	select {
 	case <-w.firstChunkReady():
 	case <-done:
-		logger.V(logging.DEBUG).Info("request completed without body data")
+		logger.V(logging.DEBUG).Info("decode attempt completed during inspection")
 	}
 
 	statusCode := w.getStatusCode()
@@ -216,17 +231,18 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 			flushErr = w.flushBufferAndGoDirect()
 			if flushErr != nil {
 				logger.Error(flushErr, "failed to flush buffer to client")
+				cancelDecode()
 			}
 		}
 		// The decode goroutine may still be writing. Wait for it, then replay
 		// the abort here. net/http only recovers http.ErrAbortHandler on the
 		// request goroutine.
 		<-done
-		if aborted {
-			panic(http.ErrAbortHandler)
-		}
 		if flushErr != nil {
 			return false, flushErr
+		}
+		if aborted {
+			panic(http.ErrAbortHandler)
 		}
 		return false, fmt.Errorf("decode request failed with status code: %d", statusCode)
 	}
@@ -234,6 +250,8 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 	// Check buffered SSE content for cache_threshold finish reason.
 	if s.checkBufferedResponseForCacheThreshold(logger, w.buffered()) {
 		logger.V(logging.DEBUG).Info("finish reason cache_threshold detected, needs prefill")
+		cancelDecode()
+		<-done
 		return true, nil
 	}
 
@@ -242,6 +260,8 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 	logger.V(logging.DEBUG).Info("first response for request shows success without cache_threshold finish reason")
 	if err := w.flushBufferAndGoDirect(); err != nil {
 		logger.Error(err, "failed to flush buffer to client and switch to direct mode")
+		cancelDecode()
+		<-done
 		return false, err
 	}
 	<-done
@@ -285,27 +305,33 @@ func (s *Server) hasCacheThresholdFinishReason(response map[string]any) bool {
 // checkBufferedResponseForCacheThreshold checks the buffered SSE response for cache_threshold finish reason.
 // This is only called for streaming responses, so data is always in SSE format.
 func (s *Server) checkBufferedResponseForCacheThreshold(logger logr.Logger, data string) bool {
-	// Parse SSE format: "data: {...json...}\n\ndata: {...json...}\n\n"
-	for _, line := range strings.Split(data, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		jsonData, ok := reqcommon.SSEDataPayload([]byte(line))
-		if !ok || len(jsonData) == 0 || reqcommon.SSEIsDone(jsonData) {
-			continue
+	var event []byte
+	checkEvent := func() bool {
+		if len(bytes.TrimSpace(event)) == 0 || reqcommon.SSEIsDone(event) {
+			return false
 		}
 		var response map[string]any
-		if err := json.Unmarshal(jsonData, &response); err != nil {
-			logger.V(logging.DEBUG).Info("skipping malformed SSE chunk", "chunk", string(jsonData))
-			continue
+		if err := json.Unmarshal(event, &response); err != nil {
+			logger.V(logging.DEBUG).Info("skipping malformed SSE event", logBodyBytesKey, len(event))
+			return false
 		}
+		return s.hasCacheThresholdFinishReason(response)
+	}
 
-		if s.hasCacheThresholdFinishReason(response) {
-			return true
+	// A blank line dispatches one event. Its data fields form a single payload.
+	for line := range strings.SplitSeq(data, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			if checkEvent() {
+				return true
+			}
+			event = event[:0]
+		} else if payload, ok := reqcommon.SSEDataPayload([]byte(line)); ok {
+			event = append(event, payload...)
+			event = append(event, '\n')
 		}
 	}
-	return false
+	return checkEvent()
 }
 
 // prefill routes a request to a prefill node. On success it returns the
@@ -343,13 +369,17 @@ func (s *Server) prefill(w http.ResponseWriter, r *http.Request, prefillPodHostP
 	prefillErr := servePrefill(prefillHandler, pw, preq)
 	observeStageDuration(r.Context(), routing.StagePrefill, time.Since(prefillStart))
 
-	if prefillErr != nil {
-		// The reverse proxy also aborts the prefill body copy when the client
-		// disconnects, which is not a prefill failure.
-		if preq.Context().Err() != nil {
-			logger.V(logging.DEFAULT).Info("client disconnected during prefill")
+	// A client that disconnects during prefill fails it without a prefill
+	// failure: the prefill proxy answers 502 itself before the response headers
+	// and aborts the body copy after them.
+	if ctxErr := preq.Context().Err(); ctxErr != nil && (prefillErr != nil || isHTTPError(pw.statusCode)) {
+		logger.V(logging.DEFAULT).Info("client disconnected during prefill")
+		if prefillErr != nil {
 			return nil, nil, prefillErr
 		}
+		return nil, nil, ctxErr
+	}
+	if prefillErr != nil {
 		observeStageError(r.Context(), routing.StagePrefill)
 		logger.Error(prefillErr, "prefill request failed", "status", pw.statusCode)
 		if err := errorBadGateway(w, r); err != nil {

@@ -293,7 +293,10 @@ func (s *Server) fanoutEncoder(
 			logger.V(logging.DEBUG).Info("sending encoder request", "item", idx, "to", hostPort, "requestID", requestID)
 
 			pw := &bufferedResponseWriter{}
-			encoderHandler.ServeHTTP(pw, req)
+			if err := servePrefill(encoderHandler, pw, req); err != nil {
+				logger.Error(err, "encoder fanout", "item", idx, "requestID", requestID)
+				return fmt.Errorf("encoder response for item %d: %w", idx, err)
+			}
 
 			// bufferedResponseWriter.Write back-fills 200, so statusCode 0 means
 			// the handler wrote nothing at all. isHTTPError treats it as an error.
@@ -316,6 +319,10 @@ func (s *Server) fanoutEncoder(
 	}
 	return grp.Wait()
 }
+
+// encodeRanKey marks a request whose encoder stage ran, so the P/D connector
+// sends it to prefill instead of trying decode first.
+const encodeRanKey contextKey = "encode_ran"
 
 // runPDPipeline finalizes the post-encoder request and dispatches it to the
 // configured P/D connector or directly to the decoder. The caller has already
@@ -350,8 +357,12 @@ func (s *Server) runPDPipeline(
 		return
 	}
 
-	pdRequest := cloneRequestWithBody(r.Context(), r, modifiedBody)
-	pdRequest.Header.Add(reqcommon.RequestIDHeaderKey, requestID)
+	ctx := r.Context()
+	if p2p.encodeRan {
+		ctx = context.WithValue(ctx, encodeRanKey, true)
+	}
+	pdRequest := cloneRequestWithBody(ctx, r, modifiedBody)
+	pdRequest.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 
 	destination := "decoder"
 	if len(prefillEndPoint) > 0 {

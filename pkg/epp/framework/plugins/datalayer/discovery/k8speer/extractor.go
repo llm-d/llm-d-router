@@ -36,13 +36,19 @@ type podExtractor struct {
 	plugin *Plugin
 }
 
-var _ fwkdl.NotificationExtractor = (*podExtractor)(nil)
+var _ fwkdl.InitialSyncNotificationExtractor = (*podExtractor)(nil)
 
 func (e *podExtractor) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: PluginType + "-pod-extractor", Name: e.plugin.typedName.Name + "/pod"}
 }
 
 func (e *podExtractor) GVK() schema.GroupVersionKind { return podGVK }
+
+// InitialSyncDone tells Start that it has received every initial Pod event.
+// The runtime can call this before Start runs.
+func (e *podExtractor) InitialSyncDone() {
+	e.plugin.syncedOnce.Do(func() { close(e.plugin.synced) })
+}
 
 func (e *podExtractor) Extract(ctx context.Context, event fwkdl.NotificationEvent) error {
 	if event.Object == nil {

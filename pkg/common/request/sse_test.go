@@ -178,3 +178,49 @@ func TestSSEChunkErrorStatusHealthyChunkAllocs(t *testing.T) {
 		})
 	}
 }
+
+func TestSGLangGenerateAbortStatus(t *testing.T) {
+	tests := []struct {
+		name  string
+		chunk string
+		want  int
+	}{
+		{"queue_full", "data: {\"text\":\"\",\"output_ids\":[],\"meta_info\":{\"id\":\"r\",\"finish_reason\":{\"type\":\"abort\",\"status_code\":503,\"message\":\"The request queue is full.\"},\"completion_tokens\":0}}\n\ndata: [DONE]\n\n", http.StatusServiceUnavailable},
+		{"input_over_kv_pool", "data: {\"text\":\"!\",\"output_ids\":[0],\"meta_info\":{\"id\":\"r\",\"finish_reason\":{\"type\":\"abort\",\"message\":\"Input length (6001 tokens) exceeds the maximum allowed length (4089 tokens).\",\"status_code\":400,\"err_type\":\"BadRequestError\"},\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n", http.StatusBadRequest},
+		{"abort_after_text", "data: {\"text\":\"hi\",\"output_ids\":[1],\"meta_info\":{\"id\":\"r\",\"finish_reason\":null}}\n\ndata: {\"text\":\"hi\",\"output_ids\":[],\"meta_info\":{\"id\":\"r\",\"finish_reason\":{\"type\":\"abort\",\"status_code\":500,\"message\":\"m\"}}}\n\n", http.StatusInternalServerError},
+		{"spaced_crlf", "data: {\"text\": \"\", \"meta_info\": {\"finish_reason\": {\"type\": \"abort\", \"status_code\": 503}}}\r\n\r\n", http.StatusServiceUnavailable},
+		{"batched_sample", "data: {\"text\":\"\",\"output_ids\":[],\"meta_info\":{\"id\":\"r\",\"finish_reason\":{\"type\":\"abort\",\"status_code\":503,\"message\":\"The request queue is full.\"},\"completion_tokens\":0},\"index\":1}\n\n", 0},
+		{"abort_without_status", "data: {\"text\":\"hi\",\"meta_info\":{\"finish_reason\":{\"type\":\"abort\",\"message\":\"m\"}}}\n\n", 0},
+		{"status_below_400", "data: {\"text\":\"hi\",\"meta_info\":{\"finish_reason\":{\"type\":\"abort\",\"status_code\":200}}}\n\n", 0},
+		{"status_600", "data: {\"text\":\"hi\",\"meta_info\":{\"finish_reason\":{\"type\":\"abort\",\"status_code\":600}}}\n\n", 0},
+		{"stop", "data: {\"text\":\"hi\",\"meta_info\":{\"finish_reason\":{\"type\":\"stop\",\"matched\":2}}}\n\n", 0},
+		{"generated_text_quoting_abort", "data: {\"text\":\"\\\"type\\\":\\\"abort\\\",\\\"status_code\\\":503\",\"meta_info\":{\"finish_reason\":null}}\n\n", 0},
+		{"abort_type_outside_finish_reason", "data: {\"type\":\"abort\",\"status_code\":503}\n\n", 0},
+		{"abort_outside_data_line", ": {\"meta_info\":{\"finish_reason\":{\"type\":\"abort\",\"status_code\":503}}}\n", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SGLangGenerateAbortStatus([]byte(tt.chunk)); got != tt.want {
+				t.Fatalf("SGLangGenerateAbortStatus(%q) = %d, want %d", tt.chunk, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSGLangGenerateAbortStatusHealthyChunkAllocs(t *testing.T) {
+	tests := []struct {
+		name  string
+		chunk string
+	}{
+		{"generated_text_quoting_abort", "data: {\"text\":\"he said \\\"abort\\\" twice\",\"output_ids\":[1],\"meta_info\":{\"id\":\"r\",\"finish_reason\":null}}\n\n"},
+		{"stop", "data: {\"text\":\"hi\",\"output_ids\":[1],\"meta_info\":{\"id\":\"r\",\"finish_reason\":{\"type\":\"stop\",\"matched\":2}}}\n\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chunk := []byte(tt.chunk)
+			if allocs := testing.AllocsPerRun(100, func() { SGLangGenerateAbortStatus(chunk) }); allocs != 0 {
+				t.Fatalf("SGLangGenerateAbortStatus allocated %v times, want 0", allocs)
+			}
+		})
+	}
+}
