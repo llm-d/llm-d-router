@@ -76,6 +76,7 @@ var (
 	_ flowcontrol.EndpointCapacityReporter   = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
+	_ flowcontrol.StageHoldTracker           = &detector{}
 )
 
 // detector implements a saturation detector and scheduling filter based on active request concurrency.
@@ -86,10 +87,11 @@ type detector struct {
 	inFlightLoadDataKey          fwkplugin.DataKey
 	uncachedRequestTokensDataKey fwkplugin.DataKey
 	engineCapacityDataKey        fwkplugin.DataKey
-	dispatchReservations         sync.Map
-	pendingDispatches            atomic.Int64
-	peers                        atomic.Pointer[peerSource]
-	handle                       fwkplugin.Handle
+	claims                       *stageClaims
+	// transitionMu keeps Saturation out of a WithLoadTransition call.
+	transitionMu sync.RWMutex
+	peers        atomic.Pointer[peerSource]
+	handle       fwkplugin.Handle
 	// warnedConfigFallback records that the built-in-default fallback has already been
 	// logged, so the warning is emitted once per detector.
 	warnedConfigFallback atomic.Bool
@@ -149,6 +151,7 @@ func newDetector(name string, cfg config, logger logr.Logger) *detector {
 		uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(cfg.inFlightLoadProducerName),
 		engineCapacityDataKey:        attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(cfg.engineCapacityExtractorName),
 		inFlightLoadProducerName:     producerName,
+		claims:                       newStageClaims(),
 	}
 }
 
@@ -294,14 +297,11 @@ func (d *detector) getLoad(m datalayer.AttributeMap) *attrconcurrency.InFlightLo
 // ReserveDispatch accounts for a request in the interval after flow-control dispatch and before
 // the in-flight load producer publishes it through PreRequest.
 func (d *detector) ReserveDispatch(requestID string) bool {
-	if requestID == "" {
-		return false
-	}
-	if _, loaded := d.dispatchReservations.LoadOrStore(requestID, struct{}{}); loaded {
-		return false
-	}
-	d.pendingDispatches.Add(1)
-	return true
+	return d.claims.update(requestID, func(r *claim) bool {
+		changed := !r.dispatched
+		r.dispatched = true
+		return changed
+	})
 }
 
 // SetPeerDemand implements flowcontrol.PeerDemandConsumer. Requests a peer replica released from its queue and
@@ -330,14 +330,11 @@ func (d *detector) inFlightLoadIsLocal() bool {
 
 // ReleaseDispatch removes a dispatch reservation. Duplicate and unknown releases are no-ops.
 func (d *detector) ReleaseDispatch(requestID string) bool {
-	if requestID == "" {
-		return false
-	}
-	if _, loaded := d.dispatchReservations.LoadAndDelete(requestID); !loaded {
-		return false
-	}
-	d.pendingDispatches.Add(-1)
-	return true
+	return d.claims.update(requestID, func(r *claim) bool {
+		changed := r.dispatched
+		r.dispatched = false
+		return changed
+	})
 }
 
 // ReservationsBoundSaturation is true only in requests mode: tokens mode ignores dispatch
@@ -378,6 +375,8 @@ func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 // InFlightLoadProducer increments at dispatch and decrements on request
 // completion, so the signal already reflects completions with no scrape lag.
 func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64 {
+	d.transitionMu.RLock()
+	defer d.transitionMu.RUnlock()
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	if len(endpoints) == 0 {
 		d.recordCapacity(stage, 0, 0)
@@ -396,6 +395,12 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 			local = d.resolveLocalLoadReader()
 		}
 	}
+	// A request gets its endpoint load before it gives up its claim. Reading the claims before the
+	// loads therefore never misses a request that moves between the two reads.
+	claimed, runAhead := d.claims.on(stage)
+	// Rounded down, so the shares of all replicas together stay within the limit.
+	runAhead /= int64(replicas)
+	n := int64(len(endpoints))
 	var reqInflight, reqCapacity, tokInflight, tokCapacity int64
 	var endpointCount int
 	var hybridSatSum float64
@@ -420,8 +425,9 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		// request on one endpoint does not mask available token capacity on peers.
 		clampedTokens := min(load.Tokens, tokCap)
 		tokInflight += clampedTokens
+		// Each endpoint takes an even part of the run-ahead limit: runAhead/n, scaled to integers.
 		hybridSatSum += max(
-			ratio(load.Requests, reqCap),
+			ratio(load.Requests*n, reqCap*n+runAhead),
 			ratio(clampedTokens, tokCap),
 		)
 	}
@@ -433,13 +439,15 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		// Token saturation counts no dispatches, so it skips the peer view.
 		return ratio(tokInflight, tokCapacity)
 	}
-	pendingDispatches := d.pendingDispatches.Load()
+	if reqCapacity > 0 { // a stage without capacity stays saturated
+		reqCapacity += runAhead
+	}
 	// When the request capacity is this replica's share, peer dispatches, like peer
 	// in-flight requests, do not count against it.
 	if peers := d.peers.Load(); peers != nil && !divide {
 		if dispatching, ok := peers.DispatchingRequests(); ok {
 			// Any count at or above capacity saturates the pool, so the bound changes no decision.
-			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
+			claimed += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
 		}
 	}
 
@@ -453,11 +461,11 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		// ratio never exceeds the per-endpoint average.
 		return max(
 			hybridSatSum/float64(endpointCount),
-			ratio(reqInflight+pendingDispatches, reqCapacity),
+			ratio(reqInflight+claimed, reqCapacity),
 			ratio(tokInflight, tokCapacity),
 		)
 	default:
-		return ratio(reqInflight+pendingDispatches, reqCapacity)
+		return ratio(reqInflight+claimed, reqCapacity)
 	}
 }
 

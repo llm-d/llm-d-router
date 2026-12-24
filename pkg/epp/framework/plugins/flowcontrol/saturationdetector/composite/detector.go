@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -147,6 +148,7 @@ var (
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
 	_ flowcontrol.RequiredStagesDetector     = &detector{}
+	_ flowcontrol.StageHoldTracker           = &detector{}
 )
 
 // detector combines child saturation detectors, reporting the maximum of their signals.
@@ -160,6 +162,9 @@ type detector struct {
 	// nil means every stage.
 	childStages    [][]string
 	requiredStages []string
+	// transitionMu keeps Saturation out of a WithLoadTransition call. The children's own locks stay
+	// unused, so a child that two nested composites share cannot deadlock.
+	transitionMu sync.RWMutex
 }
 
 // newDetector creates a new instance of the composite max saturation detector.
@@ -221,11 +226,13 @@ func (d *detector) RequiredStages() []string {
 // Children scoped to other stages are skipped; a stage with no child in scope reports 0 and
 // does not gate dispatch.
 func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64 {
+	d.transitionMu.RLock()
+	defer d.transitionMu.RUnlock()
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	var maxSat float64
 	evaluated := false
 	for i, child := range d.children {
-		if stage != "" && d.childStages[i] != nil && !slices.Contains(d.childStages[i], stage) {
+		if !d.inScope(i, stage) {
 			continue
 		}
 		sat := child.Saturation(ctx, endpoints)
@@ -236,6 +243,11 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		evaluated = true
 	}
 	return maxSat
+}
+
+// inScope reports whether the i-th child is evaluated for the stage.
+func (d *detector) inScope(i int, stage string) bool {
+	return stage == "" || d.childStages[i] == nil || slices.Contains(d.childStages[i], stage)
 }
 
 // ReserveDispatch forwards a flow-control dispatch reservation to every child that tracks
@@ -285,4 +297,64 @@ func (d *detector) ReservationsBoundSaturation() bool {
 		}
 	}
 	return true
+}
+
+// holdTrackers returns the children that are evaluated for the stage and can count holds.
+func (d *detector) holdTrackers(stage string) []flowcontrol.StageHoldTracker {
+	var trackers []flowcontrol.StageHoldTracker
+	for i, child := range d.children {
+		if tracker, ok := child.(flowcontrol.StageHoldTracker); ok && d.inScope(i, stage) {
+			trackers = append(trackers, tracker)
+		}
+	}
+	return trackers
+}
+
+// SetRunAheadLimit sets the limit on the children in scope for the stage. One child that counts
+// holds is enough, because the composite reports the largest child signal and that child reaches 1.0
+// at the limit.
+func (d *detector) SetRunAheadLimit(stage string, limit int64) error {
+	counted := false
+	err := fmt.Errorf("%s has no detector for the %s stage that counts holds", d.typedName, stage)
+	for _, tracker := range d.holdTrackers(stage) {
+		if childErr := tracker.SetRunAheadLimit(stage, limit); childErr != nil {
+			err = errors.Join(err, childErr)
+			continue
+		}
+		counted = true
+	}
+	if counted {
+		return nil
+	}
+	return err
+}
+
+// AcquireHold forwards the hold to the children in scope for the stage. A child scoped to another
+// stage would count it there.
+func (d *detector) AcquireHold(requestID, stage string) bool {
+	acquired := false
+	for _, tracker := range d.holdTrackers(stage) {
+		if tracker.AcquireHold(requestID, stage) {
+			acquired = true
+		}
+	}
+	return acquired
+}
+
+// ReleaseHold forwards the release to the children that AcquireHold reaches.
+func (d *detector) ReleaseHold(requestID, stage string) bool {
+	released := false
+	for _, tracker := range d.holdTrackers(stage) {
+		if tracker.ReleaseHold(requestID, stage) {
+			released = true
+		}
+	}
+	return released
+}
+
+// WithLoadTransition implements flowcontrol.StageHoldTracker.
+func (d *detector) WithLoadTransition(fn func()) {
+	d.transitionMu.Lock()
+	defer d.transitionMu.Unlock()
+	fn()
 }

@@ -12,7 +12,9 @@ Each child's signal is also exported through the `flow_control_detector_saturati
 
 The plugin also implements `DispatchReservationTracker` and forwards each dispatch reservation and release to every child that tracks reservations. Flow control finds the tracker on the configured detector, so forwarding keeps `concurrency-detector` children counting dispatched requests. Forwarding ignores `stages`: the destination is unknown at dispatch, so every tracking child counts the reservation until it is released. It forwards the peer demand view to every child that reads it in the same way. The composite qualifies for flow control's [burst drain](../../../../../flowcontrol/README.md#burst-drain) only when every child does.
 
-Beyond these two interfaces:
+The plugin implements `StageHoldTracker` as well. A stage hold, its release and the run-ahead limit go only to the children in scope for the held stage. The limit needs one child there that counts holds, such as a `concurrency-detector` in `requests` or `hybrid` mode: the composite reports the largest child signal, so that child bounds the stage. Without one, setting a limit fails.
+
+Beyond these interfaces:
 
 - It does not implement the scheduling `Filter` extension point. The config loader auto-injects a gating detector into scheduling profiles only when it implements `Filter`, so per-endpoint filtering stays with the child detectors, which are listed in profiles explicitly.
 - It does not declare data dependencies of its own. The children are configured plugins, so the framework validates their data dependencies directly. `ChildDetectors` returns those children so a caller that scopes endpoint attributes can forward each child's declarations.
