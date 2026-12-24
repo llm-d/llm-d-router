@@ -98,8 +98,24 @@ func setupParity(step, mode string, logger logr.Logger, reqCtx *pipeline.Request
 		model:        reqCtx.Model,
 		apiType:      apiType,
 		idsForwarded: idsForwardedIn(body, apiType),
-		expected:     len(reqCtx.TokenIDs),
+		expected:     expectedPromptTokens(reqCtx, body, apiType),
 	}, injected
+}
+
+// expectedPromptTokens returns the prompt token count the worker should report.
+// A completions worker cuts its prompt to truncate_prompt_tokens. Render applies
+// that limit to a text prompt but keeps a client's token array whole. A limit of
+// -1 stands for the model's own, which is not known here.
+func expectedPromptTokens(reqCtx *pipeline.RequestContext, body map[string]any, apiType reqcommon.APIType) int {
+	count := len(reqCtx.TokenIDs)
+	if apiType != reqcommon.APITypeCompletions {
+		return count
+	}
+	value, _ := reqcommon.FieldValue(body, reqcommon.FieldTruncatePromptTokens)
+	if limit, err := reqcommon.NonNegativeInt(value); err == nil {
+		return min(count, limit)
+	}
+	return count
 }
 
 // idsForwardedIn reports whether the leg's body carries the rendered token IDs,
@@ -178,7 +194,7 @@ func (p *parityCheck) onUsage(block map[string]any) {
 
 // recordPromptTokenMismatch compares got against expected and records the
 // prompt_token_mismatch_total metric and log entry when they differ. On HTTP
-// paths expected is the render step's token count. On gRPC legs it is the
+// paths expected is the count from expectedPromptTokens. On gRPC legs it is the
 // number of token IDs in the client request, or the prefill worker's count.
 func recordPromptTokenMismatch(
 	logger logr.Logger,

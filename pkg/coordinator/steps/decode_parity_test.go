@@ -30,6 +30,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -212,6 +213,48 @@ func TestDecodeStep_PromptTokenParity_OffAndNoTokensSkip(t *testing.T) {
 			}
 			if got := counterValue(t, reg, parityMetric, nil); got != 0 {
 				t.Fatalf("mismatch counter = %v, want 0", got)
+			}
+		})
+	}
+}
+
+// A completions worker cuts its prompt to truncate_prompt_tokens. Render keeps a
+// client's token array whole, so the limit is part of the expected count.
+func TestDecodeStep_PromptTokenParity_TruncatePromptTokens(t *testing.T) {
+	for name, tc := range map[string]struct {
+		path     string
+		truncate any
+		reported int
+		want     float64
+	}{
+		"cut to the limit":            {path: reqcommon.PathCompletions, truncate: 3.0, reported: 3},
+		"cut to a raw JSON limit":     {path: reqcommon.PathCompletions, truncate: json.RawMessage("3"), reported: 3},
+		"not cut to the limit":        {path: reqcommon.PathCompletions, truncate: 3.0, reported: 5, want: 1},
+		"limit longer than prompt":    {path: reqcommon.PathCompletions, truncate: 9.0, reported: 5},
+		"limit of the model":          {path: reqcommon.PathCompletions, truncate: -1.0, reported: 5},
+		"no limit":                    {path: reqcommon.PathCompletions, truncate: nil, reported: 5},
+		"chat is truncated by render": {path: testChatCompletionsPath, truncate: 3.0, reported: 3, want: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+			server := parityServer(t, tc.reported)
+			defer server.Close()
+
+			step, reqCtx, _, err := parityRequest(server, map[string]any{ParamPromptTokenParity: "error"}, []uint32{1, 2, 3, 4, 5}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqCtx.OriginalPath = tc.path
+			reqCtx.Body["prompt"] = []any{1.0, 2.0, 3.0, 4.0, 5.0}
+			reqCtx.Body["truncate_prompt_tokens"] = tc.truncate
+			if err := step.Execute(context.Background(), reqCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := counterValue(t, reg, parityMetric, nil); got != tc.want {
+				t.Fatalf("mismatch counter = %v, want %v", got, tc.want)
+			}
+			if got := counterValue(t, reg, stepErrorMetric, nil); got != tc.want {
+				t.Fatalf("step error counter = %v, want %v", got, tc.want)
 			}
 		})
 	}
