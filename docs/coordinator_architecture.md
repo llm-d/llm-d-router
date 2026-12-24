@@ -313,9 +313,11 @@ scheduling, the EPP needs `vllminference-parser` to extract token IDs from
 generation requests. Allowlisting the methods alone permits passthrough
 without parsing the payload.
 
-Use the frontend's `/health_generate` as its readiness probe. It watches
-`vllm.Inference` through gRPC `Health/Watch`. The callback stays available
-until public requests finish draining.
+The coordinator's `/readyz` calls the frontend's `/health_generate` and returns
+503 unless it answers 200 within 1 second. `/healthz` does not check the
+frontend. `/health_generate` watches `vllm.Inference` through gRPC
+`Health/Watch`. The callback stays available until public requests finish
+draining.
 
 ## Request lifecycle
 

@@ -50,6 +50,17 @@ import (
 // within Config.HeaderTimeout of RoundTrip entry.
 var ErrResponseHeaderTimeout = errors.New("timeout awaiting response headers")
 
+// inputControlKeys maps the request.InputControlHeaders to the names
+// http.Header stores them under. Header.Del would build most of them again for
+// every pod call.
+var inputControlKeys = func() map[string]string {
+	keys := make(map[string]string, request.InputControlHeaders.Len())
+	for name := range request.InputControlHeaders {
+		keys[name] = http.CanonicalHeaderKey(name)
+	}
+	return keys
+}()
+
 // errBodyReleased reports a GetBody call after the upload body was released.
 var errBodyReleased = errors.New("request body already released")
 
@@ -368,6 +379,15 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 			return nil, fmt.Errorf("sending request to %s: %w", target, err)
 		}
 		c.sess.RecordError(err)
+		if !d.SkipResponseProcessing {
+			// The response plugins get the status Envoy answers a failed upstream
+			// call with, so retry-avoidance-filter and endpoint-health-filter
+			// charge the pod.
+			c.sess.OnResponseHeaders(c.callCtx, engine.ResponseHeadersInput{
+				StatusCode:     http.StatusServiceUnavailable,
+				ServedEndpoint: target,
+			})
+		}
 		if c.grpc {
 			return c.grpcReply(codes.Unavailable, upstreamConnectError, nil), nil
 		}
@@ -417,6 +437,10 @@ func (c *call) outbound(d *engine.RoutingDecision, target string) (*http.Request
 	out.URL.Host = target
 	out.Host = ""
 	for _, k := range d.HeaderMutations.Remove {
+		if key, ok := inputControlKeys[k]; ok {
+			delete(out.Header, key)
+			continue
+		}
 		out.Header.Del(k)
 	}
 	for k, v := range d.HeaderMutations.Set {

@@ -100,8 +100,12 @@ its last write, and the next refresh drops it from the aggregate. `Get` reads
 the cache without accessing Redis and combines it with the contributor's live
 local value. If no peer value is available, `Get` returns the local value.
 
+For an `OwnershipSingleOwner` key, an EPP without a local value for an endpoint
+removes its own field from the hash and only reads the others.
+
 The syncer also reports the number of live replicas, this one included, as the
-largest live-field count among the hashes it read within `stateTTL`. A peer that
+largest live-field count among the hashes it read within `stateTTL`, except
+those of `OwnershipSingleOwner` keys, where one replica has a field. A peer that
 has published a `draining:` marker is not counted: on SIGTERM the runner calls
 `StartDrain` on plugins that implement `Drainer`, and the syncer then writes that
 marker on each publication while continuing to publish its value fields so peers

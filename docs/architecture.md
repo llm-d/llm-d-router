@@ -440,7 +440,7 @@ FlowControl:
   does, it is also appended as a filter to every scheduling profile that does not list it, whether or
   not the `flowControl` feature gate is enabled. With default parameters, `utilization-detector`
   removes endpoints whose metrics are missing or older than 200ms, whose waiting queue, less the
-  requests whose KV transfer is in progress, is 5 or more, or whose KV cache utilization is 0.8 or
+  requests whose KV transfer is in progress, is 5 or more, or whose KV cache utilization is 1.0 or
   more. When that would remove every endpoint, it keeps them all.
 
 DataLayer:
@@ -457,6 +457,9 @@ DataProducer:
   Creation is transitive, since an auto-created producer can itself require a data key with a default,
   and is bounded by the number of distinct default producers. Startup fails if a required data key is
   still unproduced when creation stops.
+- A `precise-prefix-cache-producer` that is the only configured producer of `PrefixCacheMatchInfo`
+  [also serves its default name](../pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/README.md),
+  so no `approx-prefix-cache-producer` is created.
 
 ### Available plugins
 

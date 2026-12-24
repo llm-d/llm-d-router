@@ -21,6 +21,7 @@ import (
 	"hash/fnv"
 	"math"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -214,6 +215,14 @@ type Config struct {
 	// head sampler, always-on event spans would crowd request traces out of the
 	// exported volume.
 	Tracing bool `json:"tracing,omitempty"`
+	// IndexSlidingWindowGroups, when true, indexes the stores and removals of
+	// sliding-window KV cache groups into the Pool's WindowIndex, keyed by
+	// group, once the group's window size is known. The prefix index that
+	// scoring reads never receives them.
+	IndexSlidingWindowGroups bool `json:"indexSlidingWindowGroups,omitempty"`
+	// WindowIndexConfig sizes the WindowIndex. Nil selects the in-memory index
+	// defaults.
+	WindowIndexConfig *kvblock.InMemoryIndexConfig `json:"windowIndexConfig,omitempty"`
 	// DiscoverPods enables the Kubernetes pod reconciler for automatic
 	// per-pod subscriber management. When enabled, the reconciler watches
 	// Kubernetes pods and creates/removes ZMQ subscribers dynamically.
@@ -319,6 +328,9 @@ type Pool struct {
 	consumer     EventConsumer
 	groupCatalog *kvblock.GroupCatalog
 	cacheFormats *kvblock.CacheFormatCatalog
+	// windowIndex holds sliding-window group entries; nil unless
+	// Config.IndexSlidingWindowGroups is set.
+	windowIndex kvblock.Index
 	// dedup lives in the Pool, not as an Index decorator, because its scope is
 	// built from event fields absent from the Index.Evict signature (device
 	// tier, KV-cache group, DP rank) and a store must be counted only after
@@ -418,6 +430,16 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 		p.recorder = recorder
 	}
 
+	if cfg.IndexSlidingWindowGroups {
+		windowIndex, err := kvblock.NewInMemoryIndex(cfg.WindowIndexConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create the sliding-window index: %w", err)
+		}
+		// The residency gauges are unlabeled and describe the prefix index.
+		windowIndex.LeaveResidencyGauges()
+		p.windowIndex = windowIndex
+	}
+
 	for i := 0; i < p.concurrency; i++ {
 		p.queues[i] = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*RawMessage]())
 	}
@@ -492,6 +514,38 @@ func (p *Pool) SetEventFreshness(freshness *kvcache.EventFreshness) {
 // GroupCatalog returns the KV cache group metadata learned from events.
 func (p *Pool) GroupCatalog() *kvblock.GroupCatalog {
 	return p.groupCatalog
+}
+
+// WindowIndex returns the index of sliding-window group entries, or nil
+// unless Config.IndexSlidingWindowGroups is set.
+func (p *Pool) WindowIndex() kvblock.Index {
+	return p.windowIndex
+}
+
+// windowStoreBlockSize is the engine block size of a sliding-window store. A
+// CPU-tier store comes as a placeholder with block_size 0 and no tokens; it
+// copies GPU blocks, so it takes the size the group's GPU stores reported.
+func (p *Pool) windowStoreBlockSize(podIdentifier string, ev *BlockStoredEvent) int {
+	if ev.BlockSize > 0 {
+		return ev.BlockSize
+	}
+	if ev.GroupIdx != nil {
+		if meta, found := p.groupCatalog.Get(podIdentifier, kvblock.GroupID(*ev.GroupIdx)); found && meta.BlockSize > 0 {
+			return meta.BlockSize
+		}
+	}
+	return engineBlockSize(ev)
+}
+
+// slidingWindowGroup reports whether the pod's group is a sliding-window group
+// with a known window size.
+func (p *Pool) slidingWindowGroup(podIdentifier string, groupIdx *int) bool {
+	if groupIdx == nil {
+		return false
+	}
+	meta, found := p.groupCatalog.Get(podIdentifier, kvblock.GroupID(*groupIdx))
+	return found && meta.Kind == string(KVCacheSpecKindSlidingWindow) &&
+		meta.SlidingWindowSize != nil && *meta.SlidingWindowSize > 0
 }
 
 // CacheFormats returns per-pod cache formats learned from store events.
@@ -661,6 +715,19 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	}
 
 	if msg.SourceEndpoint != "" {
+		if !topicNamesSource(podID, msg.SourceEndpoint) {
+			if msg.subscriberMetrics != nil {
+				msg.subscriberMetrics.RecordEventDropped("topic_pod_mismatch")
+			} else {
+				metrics.EventsDropped.WithLabelValues(subscriberLabel(msg), "topic_pod_mismatch").Inc()
+			}
+			if tracingActive {
+				span.SetStatus(codes.Error, "topic names another pod")
+			}
+			logger.V(logging.DEBUG).Info("Dropping KV events whose topic names another pod",
+				"topic", msg.Topic, "sourceEndpoint", msg.SourceEndpoint)
+			return
+		}
 		podID = msg.SourceEndpoint
 	}
 	if tracingActive {
@@ -723,6 +790,66 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	}
 }
 
+// topicNamesSource reports whether the pod an adapter parsed from a topic can be
+// the host a per-pod subscriber dialed. Only addresses are compared: a topic
+// that names no pod, or names the pod by name (kv@vllm-0@<model>), keeps the
+// dialed endpoint. Ports are ignored because an engine's data-parallel ranks
+// share one topic while each rank is dialed on its own port. An unbracketed
+// IPv6 topic may or may not end in a port (fd00::1:2 is that address, or
+// fd00::1 on port 2), so it matches when either reading is the dialed host.
+func topicNamesSource(topicPod, sourceEndpoint string) bool {
+	if topicPod == "" || topicPod == sourceEndpoint {
+		return true
+	}
+	sourceIP, ok := hostIP(sourceEndpoint)
+	if !ok {
+		return true
+	}
+	namesIP := false
+	for _, s := range [2]string{topicPod, endpointHost(topicPod)} {
+		if ip, ok := parseIP(s); ok {
+			if ip == sourceIP {
+				return true
+			}
+			namesIP = true
+		}
+	}
+	return !namesIP
+}
+
+// hostIP returns the IP address of an "<address>:<port>" endpoint, falling back
+// to s for bare IPv4 or single-group IPv6 addresses.
+func hostIP(s string) (netip.Addr, bool) {
+	if ip, ok := parseIP(endpointHost(s)); ok {
+		return ip, true
+	}
+	return parseIP(s)
+}
+
+func parseIP(s string) (netip.Addr, bool) {
+	ip, err := netip.ParseAddr(s)
+	if err != nil || ip.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
+}
+
+// endpointHost returns endpoint without its ":<port>" suffix or IPv6 brackets.
+// Endpoints are built as "<address>:<port>", which leaves an IPv6 address
+// unbracketed, so in an unbracketed endpoint the port follows the last colon.
+func endpointHost(endpoint string) string {
+	if strings.HasPrefix(endpoint, "[") {
+		if host, _, ok := strings.Cut(endpoint[1:], "]:"); ok {
+			return host
+		}
+		return strings.TrimSuffix(endpoint[1:], "]")
+	}
+	if i := strings.LastIndexByte(endpoint, ':'); i >= 0 {
+		return endpoint[:i]
+	}
+	return endpoint
+}
+
 // decode spans the adapter's payload decode. It wraps the call rather than the
 // EngineAdapter itself so out-of-tree adapters need no signature change.
 func (p *Pool) decode(ctx context.Context, msg *RawMessage) (string, string, EventBatch, error) {
@@ -761,6 +888,12 @@ func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) 
 	if err := p.index.Clear(ctx, podIdentifier); err != nil {
 		debugLogger.Error(err, "Failed to clear pod from index",
 			"podIdentifier", podIdentifier)
+	}
+	if p.windowIndex != nil {
+		if err := p.windowIndex.Clear(ctx, podIdentifier); err != nil {
+			debugLogger.Error(err, "Failed to clear pod from the sliding-window index",
+				"podIdentifier", podIdentifier)
+		}
 	}
 	p.dedup.clear(podIdentifier)
 	p.anchors.clear(podIdentifier)
@@ -1038,6 +1171,48 @@ func (p *Pool) mappedRequestKeys(
 	return requestKeys
 }
 
+// windowStore is a sliding-window store that processEventBatch holds for
+// addWindowStores.
+type windowStore struct {
+	hashes  []uint64
+	entries []kvblock.PodEntry
+	scope   blockScope
+}
+
+// addWindowStores adds sliding-window stores to the window index. A
+// sliding-window store holds only the blocks inside the window, so its hashes
+// need not cover its token span. Each hash goes to the request key the prefix
+// index maps it to, which the full-attention store of the same block sets.
+// vLLM publishes that store later in the batch, so processEventBatch holds the
+// sliding-window stores until the batch ends or a sliding-window removal comes.
+// Hashes the prefix index does not map are left out.
+func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIdentifier string, modelSeed uint64) {
+	for _, s := range stores {
+		var hashes []uint64
+		var engineKeys, requestKeys []kvblock.BlockHash
+		for _, hash := range s.hashes {
+			engineKey := namespacedEngineKey(modelSeed, hash)
+			rk, err := p.index.GetRequestKey(ctx, engineKey)
+			if err != nil {
+				continue
+			}
+			hashes = append(hashes, hash)
+			engineKeys = append(engineKeys, engineKey)
+			requestKeys = append(requestKeys, rk)
+		}
+		if len(requestKeys) == 0 {
+			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(KVCacheSpecKindSlidingWindow), "unresolved_window_blocks").Inc()
+			continue
+		}
+		if err := p.windowIndex.Add(ctx, engineKeys, requestKeys, s.entries); err != nil {
+			log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add sliding-window store to the window index",
+				"podIdentifier", podIdentifier)
+			continue
+		}
+		p.dedup.trackStore(s.scope, hashes)
+	}
+}
+
 // engineTypeOrDefault resolves the configured engine type the way NewAdapter
 // does, so the metric label names the adapter that actually decoded the batch.
 func engineTypeOrDefault(engineType string) string {
@@ -1267,6 +1442,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 		"eventCount", len(batch.Events))
 	modelSeed := xxhash.Sum64String(modelName)
 
+	var windowStores []windowStore
 	// Process each event in the batch
 	for _, genericEvent := range batch.Events {
 		switch ev := genericEvent.(type) {
@@ -1309,6 +1485,11 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			canAnchor := anchorableStore(ev, canonicalBlockSize)
 			digestible, reason := blockStoredEventDigestible(ev, specKind, canonicalBlockSize,
 				canAnchor && deviceTier == defaultEventSourceDeviceTier)
+			windowed := p.windowIndex != nil && specKind == KVCacheSpecKindSlidingWindow
+			if windowed && reason == "non_dense_block_span" {
+				// addWindowStores does not need a dense span.
+				reason = "unsupported_cache_kind"
+			}
 			if ev.GroupIdx != nil && len(ev.Tokens) > 0 && specKind != "" &&
 				(digestible || reason == "unsupported_cache_kind") {
 				g := kvblock.GroupID(*ev.GroupIdx)
@@ -1317,11 +1498,33 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				if groupMeta.Kind == string(specKind) && groupMeta.BlockSize > ev.BlockSize {
 					digestible, reason = false, "conflicting_block_size"
 				} else if hasExplicitKind && (len(ev.Tokens) >= canonicalBlockSize || !digestible) {
+					window := ev.KVCacheSpecSlidingWindowSize
+					if window == nil && groupMeta.Kind == string(specKind) {
+						// The window size is optional on a store; keep the one
+						// already learned for this group.
+						window = groupMeta.SlidingWindowSize
+					}
 					p.groupCatalog.Learn(podIdentifier, g, kvblock.GroupMetadata{
 						Kind:              string(specKind),
 						BlockSize:         ev.BlockSize,
-						SlidingWindowSize: ev.KVCacheSpecSlidingWindowSize,
+						SlidingWindowSize: window,
 					})
+				}
+			}
+			if windowed && reason == "unsupported_cache_kind" {
+				switch size := p.windowStoreBlockSize(podIdentifier, ev); {
+				case !p.slidingWindowGroup(podIdentifier, ev.GroupIdx):
+					reason = "unknown_sliding_window"
+				case size > 0 && size < p.tokenProcessor.BlockSize():
+					reason = "incomplete_canonical_block"
+				case size > p.tokenProcessor.BlockSize():
+					// GetRequestKey resolves an engine block to the last of the
+					// canonical blocks it covers, so a larger engine block would
+					// mark only that one.
+					reason = "engine_block_larger_than_canonical"
+				default:
+					windowStores = append(windowStores, windowStore{hashes: ev.BlockHashes, entries: podEntries, scope: storeScope})
+					continue
 				}
 			}
 			if !digestible {
@@ -1517,10 +1720,18 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 
 		case *BlockRemovedEvent:
 			deviceTier := normalizeDeviceTier(ev.DeviceTier)
+			index := p.indexFor(ctx)
 			if ev.GroupIdx != nil {
 				groupIdx := kvblock.GroupID(*ev.GroupIdx)
 				meta, found := p.groupCatalog.Get(podIdentifier, groupIdx)
-				if !found || !isPrefixIndexableSpecKind(KVCacheSpecKind(meta.Kind)) {
+				if p.windowIndex != nil && found && meta.Kind == string(KVCacheSpecKindSlidingWindow) {
+					// By kind, not by a known window size: Evict of blocks the
+					// window index never stored is a no-op. The batch's earlier
+					// sliding-window stores go in first.
+					p.addWindowStores(ctx, windowStores, podIdentifier, modelSeed)
+					windowStores = nil
+					index = p.windowIndex
+				} else if !found || !isPrefixIndexableSpecKind(KVCacheSpecKind(meta.Kind)) {
 					reason := "unsupported_cache_kind"
 					if !found {
 						reason = "unknown_group"
@@ -1582,7 +1793,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			for i, hash := range hashesToEvict {
 				engineKeys[i] = namespacedEngineKey(modelSeed, hash)
 			}
-			if err := p.indexFor(ctx).Evict(ctx, kvblock.EngineKey, engineKeys, podEntries); err != nil {
+			if err := index.Evict(ctx, kvblock.EngineKey, engineKeys, podEntries); err != nil {
 				debugLogger.Error(err, "Failed to evict engine keys from index",
 					"podIdentifier", podIdentifier, "keyCount", len(engineKeys))
 			}
@@ -1613,9 +1824,11 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					"podIdentifier", podIdentifier, "deviceTier", ev.DeviceTier)
 			}
 			p.clearPod(ctx, podIdentifier, false)
+			windowStores = nil
 
 		default:
 			debugLogger.Info("Unknown event", "podIdentifier", podIdentifier, "event", genericEvent)
 		}
 	}
+	p.addWindowStores(ctx, windowStores, podIdentifier, modelSeed)
 }
