@@ -1855,24 +1855,6 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   echo "Endpoint discovery checks passed for ${chart}."
 done
 
-# The linked chart deploys cmd/router, which reads no EndpointSlices, so a
-# selected discovery plugin grants it nothing.
-chart=llm-d-router-linked
-linked_discovery_out="${TEMP_DIR}/${chart}-discovery.yaml"
-"${HELM}" template discovery "${SCRIPT_ROOT}/config/charts/${chart}" --namespace discovery-test \
-  -f "${discovery_values}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
-  > "${linked_discovery_out}" \
-  || { echo "${chart}: endpointslice discovery render failed"; exit 1; }
-# The configuration reaches the chart, so the absent RBAC is not an ignored value.
-require 'type: endpointslice-discovery' "${linked_discovery_out}"
-forbid 'endpointslices' "${linked_discovery_out}"
-linked_discovery_rbac=$("${YQ}" -N 'select((.kind == "Role" or .kind == "RoleBinding") and (.metadata.name | test("-discovery$"))) | .kind + "/" + .metadata.name' "${linked_discovery_out}")
-if [ -n "${linked_discovery_rbac}" ]; then
-  echo "${chart}: renders discovery RBAC that cmd/router cannot use: ${linked_discovery_rbac}"
-  exit 1
-fi
-echo "Endpoint discovery checks passed for ${chart}."
-
 echo "Running llm-d-router-standalone negative validation tests..."
 standalone_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false)
 agentgateway_args=(--set router.proxy.proxyType=agentgateway "${standalone_args[@]}" --set 'router.modelServers.targetPorts[0].number=8000')
@@ -3795,6 +3777,23 @@ if ! "${KUBECTL_VALIDATE}" "${linked_render_dir}" --local-crds "${TEMP_DIR}"; th
   echo "Kubectl validation failed for the ${linked_chart} chart"
   exit 1
 fi
+
+# The linked chart deploys cmd/router, which reads no EndpointSlices, so a
+# selected discovery plugin grants it nothing.
+chart="${linked_chart}"
+linked_discovery_out="${TEMP_DIR}/${linked_chart}-discovery.yaml"
+"${HELM}" template discovery "${SCRIPT_ROOT}/config/charts/${linked_chart}" --namespace discovery-test \
+  -f "${discovery_values}" "${linked_args[@]}" > "${linked_discovery_out}" \
+  || { echo "${linked_chart}: endpointslice discovery render failed"; exit 1; }
+# The configuration reaches the chart, so the absent RBAC is not an ignored value.
+require 'type: endpointslice-discovery' "${linked_discovery_out}"
+forbid 'endpointslices' "${linked_discovery_out}"
+linked_discovery_rbac=$("${YQ}" -N 'select((.kind == "Role" or .kind == "RoleBinding") and (.metadata.name | test("-discovery$"))) | .kind + "/" + .metadata.name' "${linked_discovery_out}")
+if [ -n "${linked_discovery_rbac}" ]; then
+  echo "${linked_chart}: renders discovery RBAC that cmd/router cannot use: ${linked_discovery_rbac}"
+  exit 1
+fi
+echo "Endpoint discovery checks passed for ${linked_chart}."
 
 echo "Verifying the llm-d-router-linked chart rejects values that have no effect on cmd/router..."
 expect_reject "${linked_chart}" ".Values.router.modelServers.matchLabels is required"
