@@ -25,7 +25,7 @@ SGLang workers expose `/generate` directly, so intercepting every request would 
 
 Position B. [Coordinator registers the route](../../../pkg/coordinator/server/server.go#L368-L370) for compatible HTTP pipelines ending in `kv-sglang` prefill and decode, or for SGLang Loopback. Other pipelines keep passthrough.[^pr-5470-r5017186880] The [bootstrap port](../../coordinator_architecture.md#connector-selection) comes from `pipeline.kv_connector_params.bootstrap_port`, then `SGLANG_BOOTSTRAP_PORT`, then `8998`.
 
-[Prefill logs the stream error](../../../pkg/coordinator/steps/prefill.go#L333-L340) and signals decode. The direct HTTP path has two outcomes:
+[Prefill logs the stream error](../../../pkg/coordinator/steps/prefill.go#L344-L351) and signals decode. The direct HTTP path has two outcomes:
 
 - If `serveDecode` returns normally with `out.Cancelled` and the client request remains active, [DecodeStep returns the prefill cause](../../../pkg/coordinator/steps/decode.go#L201-L210) via `context.Cause(ctx)`.
 - If the proxy aborts a committed response because prefill failed, [serveDecode re-panics](../../../pkg/coordinator/steps/decode_proxy.go#L225-L239) with `http.ErrAbortHandler`. This bypasses the cancellation return. The [pipeline](../../../pkg/coordinator/pipeline/pipeline.go#L356-L362) and [direct HTTP handler](../../../pkg/coordinator/server/handlers.go#L85-L99) count the step and request errors as `internal`.

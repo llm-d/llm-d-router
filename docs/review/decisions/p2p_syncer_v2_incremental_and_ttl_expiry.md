@@ -25,7 +25,7 @@ Sending full prefix windows every `refreshInterval` consumes bandwidth even when
 
 Position B. Keep `v2` opt-in until B2 delivers the incremental sender and receiver and the mixed-version and recovery tests pass. The steady-state bandwidth target is under 5 MB/s per directed link.[^issue-5585-ic-7948385213]
 
-On reconnect, [syncLink](../../../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go#L1533-L1598) discards queued non-delete frames, keeps pending `Delete` frames and sends current state.[^pr-5707] If the queue dropped a `Delete`, the peer retains its copy until that value's TTL expires. A generic heartbeat cannot extend that TTL, so `v2` needs no separate inventory.[^issue-5822-ic-7971320129]
+On reconnect, [syncLink](../../../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer.go#L1590-L1684) discards queued non-delete frames, keeps pending `Delete` frames and sends current state.[^pr-5707] If the queue dropped a `Delete`, the peer retains its copy until that value's TTL expires. A generic heartbeat cannot extend that TTL, so `v2` needs no separate inventory.[^issue-5822-ic-7971320129]
 
 [^issue-5585-ic-7948385213]: [#5585](https://github.com/llm-d/llm-d-router/issues/5585#issuecomment-7948385213) (human:ahg-g)
 [^issue-5822-ic-7971320129]: [#5822](https://github.com/llm-d/llm-d-router/issues/5822#issuecomment-7971320129) (human:ahg-g)
