@@ -93,7 +93,7 @@ test_cases_llm_d_router_gateway["basic-kubernetes-1.30"]="--kube-version 1.30.0 
 coordinator_gateway_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true --set router.callerAuth.secretName=caller-auth --set router.coordinator.config.gateway.address=http://my-gateway --set router.inferencePool.failureMode=FailClose --set httpRoute.create=true"
 test_cases_llm_d_router_gateway["coordinator"]="${coordinator_gateway_flags} --set httpRoute.headerMatches.x-my-route=blue"
 test_cases_llm_d_router_gateway["coordinator-gke"]="${coordinator_gateway_flags} --set provider.name=gke"
-test_cases_llm_d_router_gateway["coordinator-per-role"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set provider.name=istio --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
+test_cases_llm_d_router_gateway["coordinator-per-role"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
 test_cases_llm_d_router_gateway["coordinator-per-role-gke"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set provider.name=gke --set router.coordinator.roles.encode.enabled=true"
 coordinator_frontend_flags="--kube-version 1.29.0 --set router.coordinator.frontend.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
 test_cases_llm_d_router_gateway["coordinator-loopback"]="${coordinator_gateway_flags} ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
@@ -227,12 +227,11 @@ release-name-prefill InferencePool/release-name: x-llm-d-epp-profile=prefill${us
 
   if [ "${key}" == "coordinator-per-role" ]; then
     epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
-    # One EPP, one pool and one DestinationRule for each enabled role, none for the release, and no Service for a proxy.
+    # One EPP and one pool for each enabled role, none for the release, and no Service for a proxy.
     if [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-decode-epp release-name-prefill-epp " ] \
       || [ "$("${YQ}" -N 'select(.kind == "Service") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-decode-epp release-name-prefill-epp " ] \
       || [ "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name + " " + (.spec.selector.matchLabels | to_entries | map(.key + "=" + .value) | sort | join("&")) + " " + .spec.endpointPickerRef.name + " " + .spec.endpointPickerRef.failureMode' "${epp_yaml}" | sort | tr '\n' ',')" != "release-name-decode app=llm-instance-gateway&llm-d.ai/role=decode release-name-decode-epp FailClose,release-name-prefill app=llm-instance-gateway&llm-d.ai/role=prefill release-name-prefill-epp FailClose," ] \
       || [ "$("${YQ}" -N 'select(.kind == "InferenceObjective") | .apiVersion + " " + ((.spec.poolRefs // []) | map(.name) | join(","))' "${epp_yaml}")" != "llm-d.ai/v1 release-name-prefill,release-name-decode" ] \
-      || [ "$("${YQ}" -N 'select(.kind == "DestinationRule") | .metadata.name + " " + .spec.host' "${output_dir}/llm-d-router-gateway/templates/istio.yaml" | sort | tr '\n' ',')" != "release-name-decode-epp release-name-decode-epp.default.svc.cluster.local,release-name-prefill-epp release-name-prefill-epp.default.svc.cluster.local," ] \
       || [ "$("${YQ}" -N 'select(.kind == "Role") | .metadata.name' "${output_dir}/llm-d-router-gateway/templates/rbac.yaml" | sort | tr '\n' ' ')" != "release-name-decode-epp-non-sa release-name-decode-epp-sa release-name-prefill-epp-non-sa release-name-prefill-epp-sa " ]; then
       echo "Validation failed: the perRole topology did not render the objects of one EPP for each role for test: ${key}"
       exit 1
@@ -1257,6 +1256,13 @@ expect_reject llm-d-router-standalone 'router.coordinator.eppTopology must be on
 # The first template that Helm renders in the gateway chart checks the values before it uses them.
 expect_reject llm-d-router-gateway '.Values.router.coordinator.roles.decode.epp must be a map' \
   ${coordinator_gateway_flags} "${per_role_flags[@]}" --set-json 'router.coordinator.roles.decode.epp=["a"]'
+# kubectl-validate has no DestinationRule schema, so the Istio provider is only in this unvalidated render.
+per_role_rules=$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set provider.name=istio \
+  | "${YQ}" -N 'select(.kind == "DestinationRule") | .metadata.name + " " + .spec.host' | sort | tr '\n' ',')
+if [ "${per_role_rules}" != "release-name-decode-epp release-name-decode-epp.default.svc.cluster.local,release-name-prefill-epp release-name-prefill-epp.default.svc.cluster.local," ]; then
+  echo "The perRole topology did not render one DestinationRule for each EPP: ${per_role_rules}"
+  exit 1
+fi
 expect_reject llm-d-router-gateway 'eppTopology=perRole does not support provider.istio.destinationRule.host' \
   ${coordinator_gateway_flags} "${per_role_flags[@]}" --set provider.name=istio --set provider.istio.destinationRule.host=my-epp.example
 expect_reject llm-d-router-standalone 'eppTopology=perRole does not support an omni-stage step' "${coordinator_args[@]}" "${per_role_flags[@]}" \
