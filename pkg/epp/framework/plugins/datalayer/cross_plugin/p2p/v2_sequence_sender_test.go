@@ -1302,6 +1302,8 @@ func TestV2SequenceSenderMixedV1B1B2LargeWindow(t *testing.T) {
 
 	failures := a.syncer.SetBatch(t.Context(), ah.spec(), []string{"ns/small", "ns/large"}, time.Second)
 	require.ErrorIs(t, failures["ns/large"], errMessageTooLarge)
+	var partial *fwkdl.PartialPublishError
+	require.ErrorAs(t, failures["ns/large"], &partial, "the sequenced peer received the value")
 	assert.NotContains(t, failures, "ns/small")
 
 	_, _, ok := a.syncer.PeerSnapshot(ah.spec(), "ns/large")
@@ -1339,11 +1341,47 @@ func TestV2SequenceSenderMixedV1B1B2LargeWindow(t *testing.T) {
 	a.syncer.sendMu.Lock()
 	wantEpoch := a.syncer.seqSent[testPrefixStateKey]["ns/large"].epoch
 	a.syncer.sendMu.Unlock()
-	_ = a.syncer.SetBatch(t.Context(), ah.spec(), []string{"ns/small", "ns/large"}, time.Second)
+	again := a.syncer.SetBatch(t.Context(), ah.spec(), []string{"ns/small", "ns/large"}, time.Second)
 	a.syncer.sendMu.Lock()
 	gotEpoch := a.syncer.seqSent[testPrefixStateKey]["ns/large"].epoch
 	a.syncer.sendMu.Unlock()
 	assert.Equal(t, wantEpoch, gotEpoch)
+	require.ErrorIs(t, again["ns/large"], errMessageTooLarge)
+	assert.ErrorAs(t, again["ns/large"], &partial, "cached failure on an unchanged tick stays partial")
+}
+
+// A v1 peer plus a sequenced v2 peer, with no snapshot-only v2 peer: the v1
+// oversize failure is partial because the sequenced peer received the value.
+func TestV2SequenceSenderMixedV1B2OversizeIsPartial(t *testing.T) {
+	v1Peer := newV1OnlyPeer(t, "127.0.0.1:0")
+	b2Peer := newV2Replica(t, "b2", "127.0.0.1:0")
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	a.peers.set(peerOf("v1", v1Peer.address()), peerOf("b2", b2Peer.address()))
+	b2Peer.peers.set(peerOf("a", a.address()))
+	waitLinkCap(t, a, "b2", v2CapSequenced)
+	require.Eventually(t, func() bool {
+		l := a.link("v1")
+		return l != nil && l.protocol() == linkProtocolV1 && l.downSince.Load() == 0
+	}, eventually, tick)
+
+	ah, bh := newPrefixHarness(), newPrefixHarness()
+	registerPrefixEndpoints(t, b2Peer.syncer, bh, "ns/small", "ns/large")
+	setHarnessPrefix(ah, "ns/small", makePrefixSet(0, []uint64{1, 2}))
+	// Two prompts of about 690 KiB when gob-encoded: above maxMessageBytes
+	// (v1 limit), well below the sequenced window limit.
+	p1 := make([]uint64, (600<<10)/8)
+	for i := range p1 {
+		p1[i] = 1<<63 | uint64(i)
+	}
+	p2 := append([]uint64(nil), p1...)
+	p2[0] = 7
+	setHarnessPrefix(ah, "ns/large", makePrefixSet(0, p1, p2))
+
+	failures := a.syncer.SetBatch(t.Context(), ah.spec(), []string{"ns/small", "ns/large"}, time.Second)
+	require.ErrorIs(t, failures["ns/large"], errMessageTooLarge)
+	var partial *fwkdl.PartialPublishError
+	require.ErrorAs(t, failures["ns/large"], &partial, "the sequenced peer received the value")
+	assert.NotContains(t, failures, "ns/small")
 }
 
 func TestV2SequenceSenderSmallFrameFallsBackToSnapshot(t *testing.T) {
@@ -1820,6 +1858,33 @@ func TestV2SequenceSenderDuplicateEndpointPreservesReadError(t *testing.T) {
 	}
 	failures := s.SetBatch(t.Context(), spec, []string{"ns/a", "ns/a"}, time.Second)
 	assert.Contains(t, failures, "ns/a")
+}
+
+func TestV2SingleOwnerKeySendsSequencedValuesWhole(t *testing.T) {
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	b := newV2Replica(t, "b", "127.0.0.1:0")
+	mesh(a, b)
+	prompts := [][]uint64{{1, 2}, {3}}
+	specOf := func(owned string) fwkdl.CrossReplicaSpec {
+		spec := newPrefixHarness().spec()
+		spec.Ownership = fwkdl.OwnershipSingleOwner
+		spec.Read = func(endpointID string) fwkdl.Cloneable {
+			if endpointID != owned {
+				return nil
+			}
+			return makePrefixSet(0, prompts...)
+		}
+		return spec
+	}
+	endpointIDs := []string{testEndpointID, "x/other"}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.Empty(c, a.syncer.SetBatch(t.Context(), specOf(testEndpointID), endpointIDs, time.Second))
+		require.Empty(c, b.syncer.SetBatch(t.Context(), specOf("x/other"), endpointIDs, time.Second))
+		value, ok, err := b.syncer.Get(t.Context(), specOf("x/other"), testEndpointID)
+		require.NoError(c, err)
+		require.True(c, ok)
+		assert.Equal(c, prompts, value.(*attrprefix.PrefixHashSet).Prompts)
+	}, eventually, tick)
 }
 
 func TestV2SequenceSenderPartialSendDoesNotSuppressHeartbeat(t *testing.T) {

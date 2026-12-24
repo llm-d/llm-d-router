@@ -40,8 +40,9 @@ type CrossReplicaSyncer interface {
 	Set(ctx context.Context, spec CrossReplicaSpec, endpointID string) error
 
 	// Get reads the live local value for endpointID and combines it with the
-	// prepared peer aggregate.
-	Get(ctx context.Context, spec CrossReplicaSpec, endpointID string) (any, bool, error)
+	// prepared peer aggregate. With OwnershipSingleOwner, ok is false and the
+	// value nil when neither this replica nor a peer holds a value.
+	Get(ctx context.Context, spec CrossReplicaSpec, endpointID string) (value any, ok bool, err error)
 
 	// Delete removes this replica's value for endpointID.
 	Delete(ctx context.Context, key StateKey, endpointID string) error
@@ -92,6 +93,15 @@ type CoordinationChecker interface {
 type CoordinationConsumer interface {
 	RequiresCoordination() bool
 }
+
+// PartialPublishError is a SetBatch failure for an endpoint whose value reached
+// some peers and not others. The failure counts as a publish error, and the
+// runtime still imports the endpoint's peer snapshot.
+type PartialPublishError struct{ Err error }
+
+func (e *PartialPublishError) Error() string { return e.Err.Error() }
+
+func (e *PartialPublishError) Unwrap() error { return e.Err }
 
 // CrossReplicaBatchSyncer is an optional interface for a CrossReplicaSyncer
 // that publishes many endpoints in one call. When the syncer implements it,
@@ -198,6 +208,22 @@ type CrossReplicaImporter interface {
 	ImportCrossReplica(ctx context.Context, endpointID string, peer any) error
 }
 
+// Ownership says which replicas hold a value for an endpoint.
+type Ownership int
+
+const (
+	// OwnershipPerReplica is the default: every replica publishes its own value
+	// for every endpoint, and Aggregate combines them.
+	OwnershipPerReplica Ownership = iota
+	// OwnershipSingleOwner is for state that one replica holds per endpoint,
+	// such as the metrics of an endpoint only that replica scrapes. Read returns
+	// nil for an endpoint this replica holds no value for. Set and SetBatch then
+	// publish nothing for it, remove the value this replica published before, and
+	// still keep the peers' values, from the first call on. Aggregate picks one
+	// value when two replicas hold one, as while an endpoint changes owner.
+	OwnershipSingleOwner
+)
+
 // CrossReplicaSpec declares what a CrossReplicaContributor publishes and where.
 type CrossReplicaSpec struct {
 	// StateKey namespaces this contributor's data in the syncer.
@@ -207,7 +233,11 @@ type CrossReplicaSpec struct {
 	// The runtime overwrites this key with a syncer-reading closure.
 	AttributeKey fwkplugin.DataKey
 
-	// Read returns the live local value for the given endpoint.
+	// Ownership is OwnershipPerReplica unless set.
+	Ownership Ownership
+
+	// Read returns the live local value for the given endpoint. It returns nil
+	// only with OwnershipSingleOwner.
 	Read func(endpointID string) Cloneable
 
 	// Aggregate combines per-replica values into a single aggregate. Its output

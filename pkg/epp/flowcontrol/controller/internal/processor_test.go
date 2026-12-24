@@ -2700,6 +2700,76 @@ func TestProcessor_RequiredStages_CapacityRejection(t *testing.T) {
 	}
 }
 
+// TestProcessor_OldestQueuedRequestAge verifies the gauge the cleanup sweep exports per priority band: the wait of the
+// oldest item the sweep leaves queued in any of the band's flows, 0 for a band that holds none, and no series for a
+// band the registry removed.
+func TestProcessor_OldestQueuedRequestAge(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	h := newTestHarness(t, testCleanupTick)
+	// The gauge is keyed by pool, and every other harness in the package records under the default pool name.
+	h.processor.poolName = t.Name()
+
+	flowB := flowcontrol.FlowKey{ID: "flow-b", Priority: testFlow.Priority}
+	flowC := flowcontrol.FlowKey{ID: "flow-c", Priority: testFlow.Priority}
+	lowFlow := flowcontrol.FlowKey{ID: "flow-low", Priority: 5}
+	qA, qB, qC, qLow := h.addQueue(testFlow), h.addQueue(flowB), h.addQueue(flowC), h.addQueue(lowFlow)
+
+	enqueue := func(q *mocks.MockManagedQueue, age, ttl time.Duration) *FlowItem {
+		req := fwkfcmocks.NewMockFlowControlRequest(100, "req", q.FlowKeyV)
+		item := NewItem(t.Context(), req, ttl, h.clock.Now().Add(-age), h.clock, logr.Discard())
+		require.NoError(t, q.Add(item))
+		return item
+	}
+	enqueue(qA, 5*time.Second, testTTL)
+	enqueue(qB, 9*time.Second, testTTL).Finalize(context.Canceled) // Swept: already finalized.
+	enqueue(qB, 9*time.Second, testShortTTL)                       // Swept: its queue-wait budget is spent.
+	enqueue(qB, 2*time.Second, testTTL)
+	// The oldest left in band 10: between newer items of its own queue, in the flow scanned between the other two.
+	enqueue(qB, 7*time.Second, testTTL)
+	enqueue(qB, 4*time.Second, testTTL)
+	enqueue(qC, 6*time.Second, testTTL)
+	enqueue(qLow, 3*time.Second, testTTL)
+
+	h.processor.sweepFinalizedItems()
+	assert.Equal(t, map[string]float64{"10": 7, "5": 3}, oldestQueuedRequestAges(t, t.Name()),
+		"a band should report its oldest live item, wherever it sits in its queue and whichever flow holds it")
+
+	qA.Drain()
+	qB.Drain()
+	qC.Drain()
+	h.AllOrderedPriorityLevelsFunc = func() []int { return []int{testFlow.Priority} }
+
+	h.processor.sweepFinalizedItems()
+	assert.Equal(t, map[string]float64{"10": 0}, oldestQueuedRequestAges(t, t.Name()),
+		"a drained band should read 0 and a removed band should lose its series")
+}
+
+// oldestQueuedRequestAges returns the llm_d_epp_flow_control_oldest_queued_request_age_seconds gauge of every
+// priority band recorded for inferencePool, keyed by the priority label.
+func oldestQueuedRequestAges(t *testing.T, inferencePool string) map[string]float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	ages := map[string]float64{}
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_oldest_queued_request_age_seconds" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["inference_pool"] == inferencePool {
+				ages[labels["priority"]] = m.GetGauge().GetValue()
+			}
+		}
+	}
+	return ages
+}
+
 func TestProcessor_RetryAfterHintOnCapacityRejection(t *testing.T) {
 	t.Parallel()
 

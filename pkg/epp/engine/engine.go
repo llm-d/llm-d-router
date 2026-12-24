@@ -18,6 +18,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -110,6 +111,7 @@ type Engine struct {
 	featureGates                     []string
 	watchConfigFile                  bool
 	started                          atomic.Bool
+	configSnapshot                   atomic.Pointer[json.RawMessage] // redacted; set by New and after each applied reload
 }
 
 // NewWithDependencies wraps already-assembled Endpoint Picker dependencies in an Engine.
@@ -408,6 +410,7 @@ func (e *Engine) runConfigWatcher(ctx context.Context) error {
 		PluginHandle:        e.PluginHandle(),
 		Scheduler:           e.reloadableScheduler,
 		DecisionRecorder:    e.decisionRecorder,
+		OnReload:            e.publishReloadedConfig,
 	})
 }
 

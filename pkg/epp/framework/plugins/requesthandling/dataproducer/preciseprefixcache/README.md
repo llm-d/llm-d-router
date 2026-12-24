@@ -4,17 +4,25 @@
 
 DataProducer that owns the precise KV-block index and publishes
 per-endpoint `PrefixCacheMatchInfo`. Pairs with the generic
-[`prefix-cache-scorer`](../../../scheduling/scorer/prefix/); the scorer
-must reference this producer by name:
+[`prefix-cache-scorer`](../../../scheduling/scorer/prefix/) and the other
+consumers of that data.
+
+When it is the only plugin in `plugins:` that produces `PrefixCacheMatchInfo`
+and a consumer reads the default name, `approx-prefix-cache-producer`, it also
+publishes under that name. Consumers then read it without naming it, and the EPP
+does not create an approximate producer. A consumer that names
+`approx-prefix-cache-producer` explicitly reads it too. A startup log line
+reports the second name.
+
+To run the approximate producer beside it, list `approx-prefix-cache-producer`
+in `plugins:`. With a second producer of `PrefixCacheMatchInfo` in the
+configuration, consumers must reference this one by name:
 
 ```yaml
 - type: prefix-cache-scorer
   parameters:
     prefixMatchInfoProducerName: precise-prefix-cache-producer
 ```
-
-Without the `prefixMatchInfoProducerName` field, the scorer falls back
-to the auto-spawned approx producer.
 
 Pipeline per request:
 - Consume `TokenizedPrompt` from `token-producer`.
@@ -96,9 +104,11 @@ gauges (`llm_d_epp_kv_cache_index_resident_keys` and
 the memory backend's counters include the window index.
 
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
-vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)
-to warm a pod's index from its current cache state. This is experimental: it
-requires a vLLM build with
+the engine serves KV-event snapshots (offset by data-parallel rank like
+`socketPort`) to warm a pod's index from its current cache state. This is
+experimental: it requires an SGLang build that includes
+[sgl-project/sglang#54706](https://github.com/sgl-project/sglang/pull/54706) or
+a vLLM build with
 [vllm-project/vllm#57789](https://github.com/vllm-project/vllm/pull/57789),
 whose wire format can still change.
 
@@ -110,7 +120,8 @@ ranks of one pod are scored separately. Without pod discovery, the index learns
 a pod's identity from the event topic, and all ranks of a pod share one score.
 
 A rank endpoint's subscriber dials `socketPort` plus the endpoint's
-data-parallel rank, as vLLM offsets each engine's publisher and snapshot ports.
+data-parallel rank, as vLLM and SGLang offset each engine's publisher and
+snapshot ports.
 
 For SGLang global rank discovery, set `kvEventsConfig.podDiscoveryConfig.grpcBasePort`.
 When using `kvEventsSourceRef`, configure it on the referenced source instead.
@@ -119,13 +130,34 @@ See [KV-event discovery](../../../../../../../docs/discovery.md#per-worker-kv-ev
 A subscriber that joins mid-stream, sees the engine restart, or sees a gap in
 the event sequence loads the snapshot, then follows live events after the
 snapshot's sequence number. A restart shows as a sequence that moves backwards
-or as a new publisher identity, which vLLM sends with every batch and snapshot.
-While the snapshot fails, is unavailable or comes from another publisher
-identity, the pod is indexed from live events alone and the load is retried
-after a 30-second cooldown. A sequence gap clears the pod's indexed state
-before the load, so a failed load after a gap leaves the pod to rebuild from
-live events. A snapshot that loads replaces that state. `replaySocketPort` is
-deprecated and ignored.
+or as a new publisher identity, which a vLLM or SGLang publisher that serves
+snapshots sends with every batch and snapshot. While the snapshot fails, is
+unavailable or comes from another publisher identity, the pod is indexed from
+live events alone and the load is retried after a 30-second cooldown. An SGLang
+publisher that reports a failed state is asked again only after it restarts
+with a new identity, and one that reports it is busy is asked again within the
+same load. A gap in the live stream clears the pod's indexed state before the
+load, so a failed load after a gap leaves the pod to rebuild from live events.
+Once an SGLang publisher has reported a failed state, no load follows a gap, and
+the pod keeps its indexed state. A snapshot that loads replaces that state.
+`replaySocketPort` is deprecated and ignored.
+
+An SGLang subscriber loads the snapshot as soon as it connects. Once the live
+stream has been silent for 5 seconds, the subscriber also asks the snapshot
+port every 5 seconds for the engine's last sequence number and publisher
+identity, so it sees a restart or a gap while the engine is idle. Unlike a gap
+in the live stream, a gap found this way keeps the pod's indexed state until a
+snapshot loads. A sequence number that keeps moving while no live frame arrives
+means the connection delivers nothing, so the subscriber reconnects and loads
+the snapshot on connect. The pod keeps its indexed state through the reconnect.
+If that load fails and its reply does not show a restart, the state stays, with
+live events added to it, until a later load replaces it.
+
+Every SGLang reply names the engine's topic. When the topic does not start with
+`topicFilter`, which drops all of that engine's live events, the subscriber logs
+an error with both values and does not load the snapshot. It keeps asking for
+the sequence number, and loads a snapshot once the engine restarts with a
+matching topic.
 
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait

@@ -158,8 +158,8 @@ func (s *P2PSyncer) snapshotSequencedState() (map[fwkdl.StateKey]sequenceCounts,
 			continue
 		}
 		var n sequenceCounts
-		for _, byReplica := range s.received[key] {
-			for _, rv := range byReplica {
+		for _, ep := range s.received[key] {
+			for _, rv := range ep.byReplica {
 				if rv.seq == nil || rv.seq.want == 0 {
 					continue
 				}
