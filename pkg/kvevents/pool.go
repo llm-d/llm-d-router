@@ -906,9 +906,16 @@ func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) 
 // clearTier drops what the pod holds on one device tier. The pod's other tiers
 // stay in the index, so its recorded freshness stays too.
 func (p *Pool) clearTier(ctx context.Context, podIdentifier, deviceTier string, modelSeed uint64) {
+	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 	if err := p.index.Clear(ctx, podIdentifier, deviceTier); err != nil {
-		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to clear device tier from index",
+		debugLogger.Error(err, "Failed to clear device tier from index",
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
+	}
+	if p.windowIndex != nil {
+		if err := p.windowIndex.Clear(ctx, podIdentifier, deviceTier); err != nil {
+			debugLogger.Error(err, "Failed to clear device tier from the sliding-window index",
+				"podIdentifier", podIdentifier, "deviceTier", deviceTier)
+		}
 	}
 	hasAnchors := p.anchors.hasPod(podIdentifier)
 	released := p.dedup.clearTier(podIdentifier, deviceTier, hasAnchors)
@@ -1833,7 +1840,11 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			// (e.g. after an RLHF weight update), so drop every entry for this pod
 			// across all tiers. vLLM and SGLang both emit it with no tier annotation.
 			if ev.DeviceTier != "" {
-				p.clearTier(ctx, podIdentifier, normalizeDeviceTier(ev.DeviceTier), modelSeed)
+				tier := normalizeDeviceTier(ev.DeviceTier)
+				p.clearTier(ctx, podIdentifier, tier, modelSeed)
+				windowStores = slices.DeleteFunc(windowStores, func(s windowStore) bool {
+					return s.scope.deviceTier == tier
+				})
 				continue
 			}
 			p.clearPod(ctx, podIdentifier, false)
