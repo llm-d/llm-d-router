@@ -685,6 +685,7 @@ jobs:
           output-tar: ${{ runner.temp }}/e2e-images/llm-d-router-endpoint-picker.tar
           commit-sha: ${{ github.sha }}
           build-ref: ${{ github.head_ref || github.ref_name }}
+          restore-mod-cache: 'false'
 
       - name: Rebuild sidecar image (Dockerfile fallback)
         if: ${{ steps.download-sidecar.outcome == 'failure' && needs.check-changes.outputs.dockerfile-sidecar == 'true' }}
@@ -714,6 +715,7 @@ jobs:
           output-tar: ${{ runner.temp }}/e2e-images/llm-d-router-disagg-sidecar.tar
           commit-sha: ${{ github.sha }}
           build-ref: ${{ github.head_ref || github.ref_name }}
+          restore-mod-cache: 'false'
 
       - name: Load e2e images
         shell: bash

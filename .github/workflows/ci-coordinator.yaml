@@ -410,6 +410,7 @@ jobs:
           output-tar: ${{ runner.temp }}/e2e-images/llm-d-coordinator.tar
           commit-sha: ${{ github.sha }}
           build-ref: ${{ github.head_ref || github.ref_name }}
+          restore-mod-cache: 'false'
 
       - name: Rebuild EPP image (Dockerfile fallback)
         if: ${{ steps.download-epp.outcome == 'failure' && needs.check-changes.outputs.dockerfile-epp == 'true' }}
@@ -439,6 +440,7 @@ jobs:
           output-tar: ${{ runner.temp }}/e2e-images/llm-d-router-endpoint-picker.tar
           commit-sha: ${{ github.sha }}
           build-ref: ${{ github.head_ref || github.ref_name }}
+          restore-mod-cache: 'false'
 
       - name: Rebuild router image (Dockerfile fallback)
         if: ${{ steps.download-router.outcome == 'failure' && needs.check-changes.outputs.dockerfile-router == 'true' }}
@@ -468,6 +470,7 @@ jobs:
           output-tar: ${{ runner.temp }}/e2e-images/llm-d-router.tar
           commit-sha: ${{ github.sha }}
           build-ref: ${{ github.head_ref || github.ref_name }}
+          restore-mod-cache: 'false'
 
       - name: Load e2e images
         shell: bash

@@ -48,6 +48,14 @@ inputs:
     required: false
     description: Save the shared CGO_ENABLED=0 Go build cache after building (honored only on push to main)
     default: 'false'
+  restore-mod-cache:
+    required: false
+    description: Restore the Go module cache before building (set to 'false' when a prior step such as e2e-runner-setup already restored it)
+    default: 'true'
+  build-cache-path:
+    required: false
+    description: Optional Go build cache directory override (defaults to $HOME/.cache/llm-d-gobuildcache-images, isolated from e2e-runner-setup's test build cache)
+    default: ''
 
 runs:
   using: "composite"
@@ -60,16 +68,46 @@ runs:
 
     # Use the exact same module cache path as CI - Test / test so
     # actions/cache/restore extracts gomod-* into the directory Go reads.
+    # Isolate the image build cache in llm-d-gobuildcache-images so fallback
+    # builds in e2e jobs share the same gobuild-e2e-images-* cache path without
+    # colliding with e2e-runner-setup's llm-d-gobuildcache test cache.
     - name: Resolve Go cache paths
       id: go-cache
       shell: bash
+      env:
+        BUILD_CACHE_PATH: ${{ inputs.build-cache-path }}
       run: |
-        mkdir -p "$HOME/.cache/llm-d-gomodcache" "$HOME/.cache/llm-d-gobuildcache"
-        echo "mod=$HOME/.cache/llm-d-gomodcache" >> "$GITHUB_OUTPUT"
-        echo "build=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_OUTPUT"
+        set -euo pipefail
+        mod_cache="$HOME/.cache/llm-d-gomodcache"
+        build_cache="${BUILD_CACHE_PATH:-$HOME/.cache/llm-d-gobuildcache-images}"
+        if [[ "${build_cache}" == *$'\n'* ]]; then
+          echo "::error::build-cache-path must not contain newlines" >&2
+          exit 1
+        fi
+        if [[ "${build_cache}" == "~" ]]; then
+          build_cache="$HOME"
+        elif [[ "${build_cache}" == "~/"* ]]; then
+          build_cache="$HOME/${build_cache#\~/}"
+        fi
+        mkdir -p "${mod_cache}" "${build_cache}"
+        if [[ -n "$(ls -A "${mod_cache}")" ]]; then
+          mod_populated=true
+        else
+          mod_populated=false
+        fi
+        if [[ -n "$(ls -A "${build_cache}")" ]]; then
+          build_populated=true
+        else
+          build_populated=false
+        fi
+        echo "mod=${mod_cache}" >> "$GITHUB_OUTPUT"
+        echo "build=${build_cache}" >> "$GITHUB_OUTPUT"
+        echo "mod_populated=${mod_populated}" >> "$GITHUB_OUTPUT"
+        echo "build_populated=${build_populated}" >> "$GITHUB_OUTPUT"
         echo "goversion=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
 
     - name: Restore Go modules
+      if: inputs.restore-mod-cache == 'true' && steps.go-cache.outputs.mod_populated != 'true'
       uses: actions/cache/restore@v6
       with:
         path: ${{ steps.go-cache.outputs.mod }}
@@ -79,6 +117,7 @@ runs:
 
     - name: Restore Go build cache
       id: go-build-cache
+      if: steps.go-cache.outputs.build_populated != 'true'
       uses: actions/cache/restore@v6
       with:
         path: ${{ steps.go-cache.outputs.build }}
@@ -157,7 +196,7 @@ runs:
           "${EMPTY_CTX}"
 
     - name: Save Go build cache (main branch only)
-      if: inputs.save-cache == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.go-build-cache.outputs.cache-hit != 'true'
+      if: inputs.save-cache == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.go-build-cache.outputs.cache-hit != 'true' && steps.go-build-cache.outputs.cache-primary-key != ''
       uses: actions/cache/save@v6
       with:
         path: ${{ steps.go-cache.outputs.build }}
