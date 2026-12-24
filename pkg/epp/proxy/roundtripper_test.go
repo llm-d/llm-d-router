@@ -561,6 +561,9 @@ func TestRoundTrip_HeaderTimeoutWaitingOnPod(t *testing.T) {
 		resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)) //nolint:bodyclose // a timeout returns no response
 
 		require.ErrorIs(t, err, ErrResponseHeaderTimeout)
+		var timeoutErr interface{ Timeout() bool }
+		require.ErrorAs(t, err, &timeoutErr)
+		assert.True(t, timeoutErr.Timeout(), "a caller recognizes the timeout as it does the one of net/http")
 		assert.Nil(t, resp)
 		assert.Equal(t, timeout, time.Since(start))
 		ends, cause := d.ended()

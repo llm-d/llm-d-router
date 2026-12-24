@@ -148,6 +148,9 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		body:     bodySegments,
 		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
 	})
+	if rerun := rerunOnCallFailure(ctx, s.gwClient, PrefillStepName, reqCtx, err); rerun != nil {
+		return rerun
+	}
 	if err != nil {
 		return err
 	}
@@ -167,6 +170,9 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, reqcommon.FieldKVTransferParams)
 	reqCtx.PrefillRan = true
+	// A re-run of this step must not keep the counts of the earlier attempt.
+	reqCtx.PrefillCachedTokens = nil
+	reqCtx.PrefillCreatedCacheTokens = nil
 	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
 	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
