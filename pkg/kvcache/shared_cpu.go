@@ -35,35 +35,45 @@ type SharedCPUReader struct {
 	MinLoadBlocks int
 }
 
-// MatchBlockKeysWithSharedCPU matches a single servable prompt for an explicit
-// candidate set. An empty set matches nothing. Each binding applies to one
-// candidate for this request. The caller verifies the single-group layout,
-// membership and pool generation before supplying a binding.
-func (k *Indexer) MatchBlockKeysWithSharedCPU(ctx context.Context, keys []kvblock.BlockHash,
+// MatchBlockKeysWithSharedCPU uses every complete prompt key to verify CPU
+// chunks, but credits at most servable blocks across all tiers. The last key
+// can complete a chunk even when the engine recomputes the last prompt token.
+// An empty candidate set matches nothing. The caller verifies the single-group
+// layout, membership and pool generation before supplying a binding.
+func (k *Indexer) MatchBlockKeysWithSharedCPU(ctx context.Context, keys []kvblock.BlockHash, servable int,
 	candidates sets.Set[string], readers map[string]SharedCPUReader,
 ) (map[string]PodMatch, error) {
 	if len(candidates) == 0 {
 		return map[string]PodMatch{}, nil
 	}
-	return k.matchBlockKeys(ctx, keys, candidates, readers)
+	return k.matchBlockKeys(ctx, keys, min(servable, len(keys)), candidates, readers)
 }
 
 // blockRun is a half-open interval of consecutive positions in one prompt.
 type blockRun struct{ start, end int }
 
-type residency map[kvblock.PodEntry][]blockRun
+type residency struct {
+	runs       map[kvblock.PodEntry][]blockRun
+	privateEnd map[string]int
+	loadEnd    map[string]int
+}
 
 func (r residency) add(start, end int, entry kvblock.PodEntry) {
 	// Single-group events may omit group zero. Keep other groups distinct.
 	if entry.GroupIdx == 0 {
 		entry.HasGroup = false
 	}
-	runs := r[entry]
+	// Both index readers visit runs in prompt order. A private prefix can
+	// cross tiers, but a speculative block cannot close a gap.
+	if pod := entry.PodIdentifier; !entry.Speculative && start <= r.privateEnd[pod] {
+		r.privateEnd[pod] = max(r.privateEnd[pod], end)
+	}
+	runs := r.runs[entry]
 	if n := len(runs); n > 0 && runs[n-1].end >= start {
 		runs[n-1].end = end
 		return
 	}
-	r[entry] = append(runs, blockRun{start, end})
+	r.runs[entry] = append(runs, blockRun{start, end})
 }
 
 // A chunk that overlaps the GPU prefix still needs every block, including
@@ -88,7 +98,7 @@ func (reader SharedCPUReader) eligible(pod string, candidates sets.Set[string]) 
 		reader.BlocksPerChunk > 0 && reader.MinLoadBlocks > 0
 }
 
-func (k *Indexer) matchSharedCPU(ctx context.Context, keys []kvblock.BlockHash,
+func (k *Indexer) matchSharedCPU(ctx context.Context, keys []kvblock.BlockHash, servable int,
 	candidates sets.Set[string], readers map[string]SharedCPUReader, hints map[string]int,
 ) (map[string]PodMatch, error) {
 	filter := candidates.Clone()
@@ -99,7 +109,11 @@ func (k *Indexer) matchSharedCPU(ctx context.Context, keys []kvblock.BlockHash,
 	}
 	// Delay scoring until the last block of each retrieval unit is known.
 	// Keep one copy of each pool run regardless of its reader count.
-	observed := make(residency)
+	observed := residency{
+		runs:       make(map[kvblock.PodEntry][]blockRun),
+		privateEnd: make(map[string]int),
+		loadEnd:    make(map[string]int),
+	}
 	if err := k.readResidency(ctx, keys, filter, observed, hints); err != nil {
 		return nil, err
 	}
@@ -108,40 +122,42 @@ func (k *Indexer) matchSharedCPU(ctx context.Context, keys []kvblock.BlockHash,
 		if !reader.eligible(pod, candidates) {
 			continue
 		}
-		pool := observed[kvblock.PodEntry{PodIdentifier: reader.Pool, DeviceTier: CPUTier}]
-		if len(pool) == 0 {
-			continue
-		}
-		gpuEntry := kvblock.PodEntry{PodIdentifier: pod, DeviceTier: GPUTier}
-		gpuRuns := observed[gpuEntry]
-		gpu := 0
-		if len(gpuRuns) > 0 && gpuRuns[0].start == 0 {
-			gpu = gpuRuns[0].end
-		}
-		end := reader.loadEnd(gpu, pool)
-		if end > gpu {
-			// A CPU load cannot resume the GPU prefix past a GPU miss.
-			if gpu > 0 {
-				observed[gpuEntry] = gpuRuns[:1]
-			} else {
-				delete(observed, gpuEntry)
-			}
-			observed[kvblock.PodEntry{PodIdentifier: pod, DeviceTier: NodeCPUTier}] = []blockRun{{gpu, end}}
-		}
-		// The independent tier prefix can overlap GPU blocks that score
-		// only on the GPU, or be empty even when a suffix loads.
-		if prefix := min(reader.loadEnd(0, pool), end-end%reader.BlocksPerChunk); prefix > 0 {
+		if prefix := observed.bindReader(pod, reader, servable); prefix > 0 {
 			prefixes[pod] = prefix
 		}
 	}
-	matches, err := observed.match(ctx, len(keys), k.tierScoring, candidates, hints)
-	if err != nil {
-		return nil, err
+	return observed.match(ctx, servable, k.tierScoring, candidates, hints, prefixes)
+}
+
+// bindReader projects a legal CPU suffix onto the reader. The tier prefix
+// starts at zero and can overlap GPU hits or be empty for a suffix-only load.
+func (r residency) bindReader(pod string, reader SharedCPUReader, servable int) int {
+	pool := r.runs[kvblock.PodEntry{PodIdentifier: reader.Pool, DeviceTier: NodeCPUTier}]
+	if len(pool) == 0 {
+		return 0
 	}
-	for pod, n := range prefixes {
-		matches[pod].BlocksByTier[NodeCPUTier] = n
+	gpuEntry := kvblock.PodEntry{PodIdentifier: pod, DeviceTier: GPUTier}
+	runs := r.runs[gpuEntry]
+	gpu := 0
+	if len(runs) > 0 && runs[0].start == 0 {
+		gpu = runs[0].end
 	}
-	return matches, nil
+
+	// A final block can complete a retrieval unit even when it cannot score.
+	end := reader.loadEnd(gpu, pool)
+	// Keep private scoring on a tie. Compare the two independently usable
+	// prefixes before allowing a pool hit to displace private GPU runs.
+	if min(end, servable) > r.privateEnd[pod] {
+		r.loadEnd[pod] = end
+		// A CPU load cannot resume a GPU prefix past its first miss.
+		if gpu > 0 {
+			r.runs[gpuEntry] = runs[:1]
+		} else {
+			delete(r.runs, gpuEntry)
+		}
+		r.runs[kvblock.PodEntry{PodIdentifier: pod, DeviceTier: NodeCPUTier}] = []blockRun{{gpu, end}}
+	}
+	return min(servable, reader.loadEnd(0, pool), end-end%reader.BlocksPerChunk)
 }
 
 func (k *Indexer) readResidency(ctx context.Context, keys []kvblock.BlockHash,
@@ -225,7 +241,7 @@ func sameResidency(a, b []kvblock.EntryRef) bool {
 
 // Feed the existing scorer at each change of residency or hint coverage.
 func (r residency) match(ctx context.Context, n int, ts tierScoring,
-	candidates sets.Set[string], hints map[string]int,
+	candidates sets.Set[string], hints, prefixes map[string]int,
 ) (map[string]PodMatch, error) {
 	acc := acquireAccumulator(ts, candidates, hints)
 	defer releaseAccumulator(acc)
@@ -241,17 +257,24 @@ func (r residency) match(ctx context.Context, n int, ts tierScoring,
 		}
 		next = n
 		refs = refs[:0]
-		for entry, runs := range r {
+		for entry, runs := range r.runs {
 			if !candidates.Has(entry.PodIdentifier) {
 				continue
+			}
+			// A shared load cannot make a later private suffix reachable.
+			if limit := r.loadEnd[entry.PodIdentifier]; limit > 0 && !entry.Speculative {
+				if pos >= limit {
+					continue
+				}
+				next = min(next, limit)
 			}
 			if runs[0].end <= pos {
 				runs = runs[1:]
 				if len(runs) == 0 {
-					delete(r, entry)
+					delete(r.runs, entry)
 					continue
 				}
-				r[entry] = runs
+				r.runs[entry] = runs
 			}
 			if runs[0].start > pos {
 				next = min(next, runs[0].start)
@@ -271,5 +294,5 @@ func (r residency) match(ctx context.Context, n int, ts tierScoring,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return acc.result(), nil
+	return acc.result(prefixes), nil
 }

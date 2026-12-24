@@ -19,6 +19,7 @@ package kvevents_test
 import (
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -26,6 +27,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 // Synthetic vLLM events represent one pool with two attached readers.
@@ -60,7 +62,7 @@ func TestSharedCPUReaders(t *testing.T) {
 			var first []uint64
 			for start := 0; start < len(tokens); start += unit {
 				hash := uint64(1000 + start)
-				stored := kvcrBlockStored([]uint64{hash}, parent, tokens[start:start+unit], unit, "CPU", "")
+				stored := kvcrBlockStored([]uint64{hash}, parent, tokens[start:start+unit], unit, kvcache.NodeCPUTier, "")
 				if !tt.grouped {
 					delete(stored, "group_idx")
 					delete(stored, "kv_cache_spec_kind")
@@ -74,7 +76,7 @@ func TestSharedCPUReaders(t *testing.T) {
 			require.Equal(t, 32, h.matches(t, ctx, tokens)[owner].ConfirmedBlocks)
 			check := func(wantA, wantB int) {
 				t.Helper()
-				got, err := h.indexer.MatchBlockKeysWithSharedCPU(ctx, keys, candidates, readers)
+				got, err := h.indexer.MatchBlockKeysWithSharedCPU(ctx, keys, len(keys), candidates, readers)
 				require.NoError(t, err)
 				require.NotContains(t, got, owner)
 				require.Equal(t, 16, got["c"].ConfirmedBlocks)
@@ -83,7 +85,7 @@ func TestSharedCPUReaders(t *testing.T) {
 			}
 			check(32, 32)
 
-			removed := kvcrBlockRemoved(first, "CPU", "")
+			removed := kvcrBlockRemoved(first, kvcache.NodeCPUTier, "")
 			if !tt.grouped {
 				delete(removed, "group_idx")
 			}
@@ -101,4 +103,15 @@ func TestSharedCPUReaders(t *testing.T) {
 			check(16, 0)
 		})
 	}
+}
+
+func TestSharedCPUUnresolvedParent(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	h := newKVCRHarness(t, ctx)
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues("full_attention", "unresolved_pool_parent")
+	before := testutil.ToFloat64(skipped)
+	for _, tier := range []string{kvcache.CPUTier, kvcache.NodeCPUTier} {
+		h.publish(t, ctx, "pool-N", kvcrBlockStored([]uint64{2}, uint64(1), kvcrTokens(256), 256, tier, ""))
+	}
+	require.Equal(t, before+1, testutil.ToFloat64(skipped))
 }
