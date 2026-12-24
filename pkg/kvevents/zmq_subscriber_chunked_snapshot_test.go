@@ -203,13 +203,22 @@ func newChunkedSnapshotHarnessWithTopic(
 	topicFilter, topic string, configure func(*chunkedSnapshotServer),
 ) (*subscriberHarness, *chunkedSnapshotServer) {
 	t.Helper()
+	return newChunkedSnapshotHarnessWithTimeout(t, timers, 0, topicFilter, topic, configure)
+}
+
+func newChunkedSnapshotHarnessWithTimeout(
+	t *testing.T, timers kvevents.ReplayTimersForTest, snapshotTimeout time.Duration,
+	topicFilter, topic string, configure func(*chunkedSnapshotServer),
+) (*subscriberHarness, *chunkedSnapshotServer) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 
 	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
 	require.NoError(t, err)
 	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
 	require.NoError(t, err)
-	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewSGLangAdapter())
+	pool, err := kvevents.NewPoolWithSnapshotTimeoutForTest(
+		kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewSGLangAdapter(), snapshotTimeout)
 	require.NoError(t, err)
 	pool.Start(ctx)
 
@@ -745,6 +754,60 @@ func TestSGLangChunkedSnapshot_RestartWhileReconnectingReloadsOnConnect(t *testi
 	server.mu.Unlock()
 	require.Eventually(t, func() bool { return !resident(h, 900) && resident(h, 901) },
 		3*time.Second, 20*time.Millisecond, "the snapshot on connect must replace a restarted publisher's state")
+}
+
+// dropConnection moves the cursor while the stream stays silent, until the
+// subscriber disconnects to connect again.
+func dropConnection(t *testing.T, h *subscriberHarness, server *chunkedSnapshotServer) {
+	t.Helper()
+	server.mu.Lock()
+	server.cursorStep = 1
+	server.mu.Unlock()
+	require.Eventually(t, func() bool { return !connected(h) }, 3*time.Second, 10*time.Millisecond,
+		"a moving cursor on a silent stream must reconnect")
+	server.mu.Lock()
+	server.cursorStep = 0
+	server.mu.Unlock()
+}
+
+// connected runs in the goroutine of require.Eventually, so it cannot fail the
+// test. The harness has checked that the publisher lists its topics.
+func connected(h *subscriberHarness) bool {
+	topics, ok := h.pub.(zmq4.Topics)
+	return ok && len(topics.Topics()) > 0
+}
+
+func TestSGLangChunkedSnapshot_RestartWhileReconnectingClearsBlocksWhenTheLoadFails(t *testing.T) {
+	timers := fastCursorPoll
+	timers.RetryInterval = 500 * time.Millisecond
+	for name, tc := range map[string]struct {
+		busyReplies, sent int
+		hangUp            bool
+	}{
+		"busy_until_the_timeout": {busyReplies: 100},
+		"reply_cut_short":        {sent: 1, hangUp: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, server := newChunkedSnapshotHarnessWithTimeout(t, timers, time.Second, "kv@", sglangTestTopic,
+				func(s *chunkedSnapshotServer) {
+					s.cursor = 5
+					s.batches = [][]byte{buildSGLangStoredPayload(t, 900)}
+				})
+			require.Eventually(t, func() bool { return resident(h, 900) }, 5*time.Second, 20*time.Millisecond)
+			dropConnection(t, h, server)
+
+			// The engine restarts before the subscriber connects again.
+			server.mu.Lock()
+			server.publisher = publisherID(1)
+			server.cursor = 2
+			server.batches = [][]byte{buildSGLangStoredPayload(t, 901), buildSGLangStoredPayload(t, 902)}
+			server.busyReplies, server.sent, server.hangUp = tc.busyReplies, tc.sent, tc.hangUp
+			server.mu.Unlock()
+			require.Eventually(t, func() bool { return !resident(h, 900) }, 5*time.Second, 20*time.Millisecond,
+				"a reply on connect must clear a restarted publisher's old blocks")
+			assert.False(t, resident(h, 901), "a snapshot is loaded only when every chunk is in")
+		})
+	}
 }
 
 func TestSGLangChunkedSnapshot_HeaderWithoutTopicIsRejected(t *testing.T) {

@@ -55,6 +55,7 @@ const (
 	// snapshot until it restarts, with a new publisher identity.
 	SnapshotFailed SnapshotStatus = 1
 	// SnapshotBusy is a publisher with too many snapshot requests waiting.
+	// SGLang answers cursor requests at once, never with this status.
 	SnapshotBusy SnapshotStatus = 2
 )
 
@@ -82,8 +83,7 @@ const snapshotRequest = "snapshot"
 const cursorRequest = "cursor"
 
 var (
-	// errSnapshotFailed comes with the identity of the publisher whose state
-	// failed.
+	// Both come with the identity of the publisher that answered.
 	errSnapshotFailed = errors.New("publisher cannot serve a snapshot until it restarts")
 	errSnapshotBusy   = errors.New("snapshot publisher busy")
 )
@@ -109,7 +109,7 @@ func (z *zmqSubscriber) fetchChunkedSnapshot(
 		select {
 		case <-time.After(wait):
 		case <-ctx.Done():
-			return 0, nil, nil, fmt.Errorf("%w: %w", err, ctx.Err())
+			return 0, publisherID, nil, fmt.Errorf("%w: %w", err, ctx.Err())
 		}
 	}
 }
@@ -132,7 +132,7 @@ func (z *zmqSubscriber) requestChunkedSnapshot(
 	for index := 0; ; index++ {
 		msg, err := dealer.Recv()
 		if err != nil {
-			return 0, nil, nil, fmt.Errorf("receiving snapshot chunk %d: %w", index, err)
+			return 0, first.PublisherID, nil, fmt.Errorf("receiving snapshot chunk %d: %w", index, err)
 		}
 		frames := msg.Frames
 		if len(frames) > 0 && len(frames[0]) == 0 {
@@ -146,7 +146,7 @@ func (z *zmqSubscriber) requestChunkedSnapshot(
 			return 0, chunk.PublisherID, nil, err
 		}
 		if chunk.Status == SnapshotBusy {
-			return 0, nil, nil, errSnapshotBusy
+			return 0, chunk.PublisherID, nil, errSnapshotBusy
 		}
 		if chunk.Status != SnapshotOK {
 			return 0, chunk.PublisherID, nil, errSnapshotFailed
