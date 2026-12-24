@@ -395,6 +395,8 @@ type endpointDebugState struct {
 	Observations         int64   `json:"observations"`
 	RequestBuckets       int     `json:"requestBuckets"`
 	TokenBuckets         int     `json:"tokenBuckets"`
+	RequestMass          float64 `json:"requestMass"`
+	TokenMass            float64 `json:"tokenMass"`
 }
 
 // DumpState implements [fwkplugin.StateDumper] for /debug/plugins/state.
@@ -422,6 +424,8 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 		}
 		state.mu.Unlock()
 
+		entry.RequestMass = state.byRequests.mass()
+		entry.TokenMass = state.byTokens.mass()
 		if snapshot := state.publishedByRequests.Load(); snapshot != nil {
 			entry.RequestBuckets = len(snapshot.Buckets)
 		}

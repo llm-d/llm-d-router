@@ -62,6 +62,8 @@ func (p *Observer) publish(ctx context.Context, id string, state *endpointState)
 	// would square the factor and make the window half as long as configured.
 	state.byRequests.decay(p.cfg.decayFactor)
 	state.byTokens.decay(p.cfg.decayFactor)
+	requestMass := state.byRequests.mass()
+	tokenMass := state.byTokens.mass()
 	byRequests := state.byRequests.snapshot(attrlatency.LoadAxisRequests, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations)
 	byTokens := state.byTokens.snapshot(attrlatency.LoadAxisTokens, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations)
 	state.mu.Unlock()
@@ -71,11 +73,33 @@ func (p *Observer) publish(ctx context.Context, id string, state *endpointState)
 
 	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
 		for _, snapshot := range []*attrlatency.LoadBuckets{byRequests, byTokens} {
+			// An endpoint holding no evidence has nothing to report. Logging it
+			// anyway costs two lines per second per endpoint, which on a hundred
+			// endpoints is the bulk of this process's output.
+			if snapshot.TotalRequests == 0 {
+				continue
+			}
+			// observedMass is the evidence the curve currently rests on. It
+			// plateaus under a steady arrival rate while totalRequests keeps
+			// climbing, which is what decay is supposed to do.
+			mass := requestMass
+			if snapshot.Axis == attrlatency.LoadAxisTokens {
+				mass = tokenMass
+			}
 			debugLogger.Info("ttft-percentiles published",
 				"endpoint", id, "axis", string(snapshot.Axis),
-				"buckets", len(snapshot.Buckets), "totalRequests", snapshot.TotalRequests)
+				"buckets", len(snapshot.Buckets), "totalRequests", snapshot.TotalRequests,
+				"observedMass", mass)
+			// Per-bucket lines are TRACE, not DEBUG: at 100 endpoints a bucket
+			// list per axis per flush per second is an order of magnitude more log
+			// than the rest of the process produces, which makes DEBUG unusable on
+			// a real fleet.
+			traceLogger := log.FromContext(ctx).V(logutil.TRACE)
+			if !traceLogger.Enabled() {
+				continue
+			}
 			for _, bucket := range snapshot.Buckets {
-				debugLogger.Info("ttft-bucket",
+				traceLogger.Info("ttft-bucket",
 					"endpoint", id, "axis", string(snapshot.Axis),
 					"loadMin", bucket.LoadMin, "loadMax", bucket.LoadMax,
 					"meanLoad", bucket.MeanLoad, "requests", bucket.Requests,
