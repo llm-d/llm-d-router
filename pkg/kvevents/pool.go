@@ -1118,23 +1118,96 @@ func (p *Pool) handleDeviceTierUpdate(
 // addToMappedRequestKeys adds podEntries to the request keys the index already
 // maps from the engine keys of a store from another tier, and reports whether
 // it handled the store. Such a store's tokens can arrive without the extra
-// keys of the first store, and recomputing would remap the blocks.
+// keys of the first store, and recomputing would remap the blocks. It returns
+// the request keys it added podEntries to, none when the index rejected them.
 func (p *Pool) addToMappedRequestKeys(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 	podEntries []kvblock.PodEntry, scope blockScope, format kvblock.CacheFormat,
-) bool {
+) ([]kvblock.BlockHash, bool) {
 	requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
 	if requestKeys == nil {
-		return false
+		return nil, false
 	}
 	if err := p.indexFor(ctx).Add(ctx, nil, requestKeys, podEntries); err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
-		return true
+		return nil, true
 	}
 	p.cacheFormats.Learn(scope.podIdentifier, format)
 	p.dedup.trackStore(scope, ev.BlockHashes)
-	return true
+	return requestKeys, true
+}
+
+// anchorMappedStore anchors the engine blocks of a sub-canonical store that
+// addToMappedRequestKeys indexed under requestKeys, so that a later store can
+// chain from one that ends mid canonical block. A store whose parent ends mid
+// canonical block completes that block, which the index maps from the engine
+// block that ends it: podEntries are added to it as well, as the token path
+// does. Such a store carries no extra keys, so the extra features of its
+// blocks are unknown and its anchor is marked mapped. The store stays
+// unanchored when its parent, or that block, does not resolve.
+func (p *Pool) anchorMappedStore(
+	ctx context.Context, ev *BlockStoredEvent, engineKeys, requestKeys []kvblock.BlockHash,
+	podEntries []kvblock.PodEntry, scope blockScope, modelSeed uint64, allowIndex bool,
+) {
+	if len(requestKeys) == 0 {
+		return
+	}
+	canonical := p.tokenProcessor.BlockSize()
+	size := engineBlockSize(ev)
+
+	var head residual
+	if ev.ParentHash != 0 {
+		var resolved bool
+		head, resolved = p.resumeParent(ctx, scope, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical, allowIndex)
+		if !resolved {
+			return
+		}
+	}
+	if len(head.tokens) > 0 {
+		last := (canonical-len(head.tokens))/size - 1
+		if last >= len(engineKeys) {
+			return
+		}
+		completed, err := p.index.GetRequestKey(ctx, engineKeys[last])
+		if err != nil {
+			return
+		}
+		if err := p.indexFor(ctx).Add(ctx, nil, []kvblock.BlockHash{completed}, podEntries); err != nil {
+			log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
+				"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
+			return
+		}
+		requestKeys = append([]kvblock.BlockHash{completed}, requestKeys...)
+	}
+	// An anchor resumes from the request key of each canonical block the store
+	// completes, so the mapped keys have to account for all of them.
+	if len(requestKeys) != (len(head.tokens)+len(ev.Tokens))/canonical {
+		return
+	}
+	p.anchors.record(scope.podIdentifier, modelSeed, engineKeys, &anchorNode{
+		tokens:        ev.Tokens,
+		blockSize:     size,
+		pageHashes:    ev.BlockHashes,
+		head:          head,
+		keys:          requestKeys,
+		mapped:        true,
+		indexedBlocks: p.indexedEngineBlocks(ctx, engineKeys),
+	}, canonical)
+}
+
+// indexedEngineBlocks reports, per engine key, whether the index maps it to a
+// request key.
+func (p *Pool) indexedEngineBlocks(ctx context.Context, engineKeys []kvblock.BlockHash) []bool {
+	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
+	if err != nil {
+		return nil
+	}
+	indexed := make([]bool, len(groups))
+	for i, requestKeys := range groups {
+		indexed[i] = len(requestKeys) > 0
+	}
+	return indexed
 }
 
 // mappedRequestKeys returns the request keys the index maps engineKeys to, for
@@ -1291,6 +1364,9 @@ func (p *Pool) anchoredStore(
 	podIdentifier := scope.podIdentifier
 	canonical := p.tokenProcessor.BlockSize()
 	size := engineBlockSize(ev)
+	// Short auxiliary streams must not probe the backing index.
+	allowIndex := ev.GroupIdx == nil || len(ev.Tokens) >= canonical ||
+		(groupMeta.Kind == string(specKind) && groupMeta.BlockSize == size)
 
 	var features []*kvblock.BlockExtraFeatures
 	switch {
@@ -1311,9 +1387,12 @@ func (p *Pool) anchoredStore(
 		// first store of its blocks. An anchored block keeps the features it
 		// was first stored with.
 		recovered, anchored := p.anchors.features(podIdentifier, engineKeys)
-		if !anchored && p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, scope,
-			kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens}) {
-			return
+		if !anchored {
+			if requestKeys, handled := p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, scope,
+				kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens}); handled {
+				p.anchorMappedStore(ctx, ev, engineKeys, requestKeys, podEntries, scope, modelSeed, allowIndex)
+				return
+			}
 		}
 		features = trimFeatures(recovered)
 	}
@@ -1321,23 +1400,10 @@ func (p *Pool) anchoredStore(
 	var head residual
 	tokens := ev.Tokens
 	if ev.ParentHash != 0 {
-		// Short auxiliary streams must not probe the backing index.
-		allowIndex := ev.GroupIdx == nil || len(ev.Tokens) >= canonical ||
-			(groupMeta.Kind == string(specKind) && groupMeta.BlockSize == size)
 		var resolved bool
 		head, resolved = p.resumeParent(ctx, scope, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical, allowIndex)
 		if !resolved {
-			metrics.KVEventStoresSkipped.WithLabelValues(
-				cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
-			log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
-				"podIdentifier", podIdentifier,
-				"groupIdx", ev.GroupIdx,
-				"cacheKind", specKind,
-				"reason", reasonUnresolvedSubCanonicalParent,
-				"parentHash", ev.ParentHash,
-				"numTokens", len(ev.Tokens),
-				"numBlockHashes", len(ev.BlockHashes),
-				"blockSize", ev.BlockSize)
+			logUnresolvedSubCanonicalParent(ctx, ev, specKind, podIdentifier)
 			return
 		}
 		if len(head.tokens) > 0 {
@@ -1354,6 +1420,19 @@ func (p *Pool) anchoredStore(
 		debugLogger.Error(err, "Failed to generate request keys",
 			"podIdentifier", podIdentifier, "effectiveModelName", modelName)
 		return
+	}
+	if head.unverified && len(requestKeys) > 0 {
+		// The residual may hold extra features its store did not carry. The
+		// first request key is wrong when the index already maps the engine
+		// block that completes it to another one. When the index mapped the
+		// residual's blocks at anchor time and has since lost the mapping,
+		// there is nothing left to check the key against.
+		last := (canonical-len(head.tokens))/size - 1
+		mapped, err := p.index.GetRequestKey(ctx, engineKeys[last])
+		if (err == nil && mapped != requestKeys[0]) || (err != nil && head.indexed) {
+			logUnresolvedSubCanonicalParent(ctx, ev, specKind, podIdentifier)
+			return
+		}
 	}
 
 	if len(requestKeys) > 0 {
@@ -1404,6 +1483,24 @@ func (p *Pool) anchoredStore(
 		keys:       requestKeys,
 	}, canonical)
 	p.dedup.trackStore(scope, ev.BlockHashes)
+}
+
+// logUnresolvedSubCanonicalParent counts and logs a store skipped because the
+// canonical hash chain cannot continue from its parent.
+func logUnresolvedSubCanonicalParent(
+	ctx context.Context, ev *BlockStoredEvent, specKind KVCacheSpecKind, podIdentifier string,
+) {
+	metrics.KVEventStoresSkipped.WithLabelValues(
+		cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
+	log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
+		"podIdentifier", podIdentifier,
+		"groupIdx", ev.GroupIdx,
+		"cacheKind", specKind,
+		"reason", reasonUnresolvedSubCanonicalParent,
+		"parentHash", ev.ParentHash,
+		"numTokens", len(ev.Tokens),
+		"numBlockHashes", len(ev.BlockHashes),
+		"blockSize", ev.BlockSize)
 }
 
 // resumeParent returns the residual a store of engine block size size chains
@@ -1573,9 +1670,10 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				format.BlockSize = ev.BlockSize
 			}
 
-			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
-				p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, storeScope, format) {
-				continue
+			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 {
+				if _, handled := p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, storeScope, format); handled {
+					continue
+				}
 			}
 
 			parentRequestKey := kvblock.EmptyBlockHash

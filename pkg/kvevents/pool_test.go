@@ -2989,12 +2989,16 @@ func TestBlockStoredEvent_SubCanonicalTierStoreWithoutAnchorsKeepsMappedKeys(t *
 
 	restarted, err := NewPool(DefaultConfig(), idx, tp, nil)
 	require.NoError(t, err)
-	restarted.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
-		BlockHashes: hashes,
-		Tokens:      tokens,
-		BlockSize:   engineBlockSize,
-		DeviceTier:  "CPU",
-	}}}, "pod-a", "test-model")
+	// The store is sent twice: the first one anchors its blocks, and the
+	// second one must still take the mapped keys.
+	for range 2 {
+		restarted.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes: hashes,
+			Tokens:      tokens,
+			BlockSize:   engineBlockSize,
+			DeviceTier:  "CPU",
+		}}}, "pod-a", "test-model")
+	}
 
 	image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
 	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model",

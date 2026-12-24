@@ -41,6 +41,13 @@ type anchorNode struct {
 	head residual
 	// keys are the request keys of the canonical blocks completed by head and tokens.
 	keys []kvblock.BlockHash
+	// mapped marks the anchor of a store that was indexed under the request
+	// keys the index maps its engine keys to. The extra features of its blocks
+	// are unknown, not empty.
+	mapped bool
+	// indexedBlocks marks, for a mapped anchor, the engine blocks the index
+	// mapped to a request key when the store was anchored.
+	indexedBlocks []bool
 }
 
 // residual is a run of engine blocks that follows a canonical boundary and
@@ -52,6 +59,14 @@ type residual struct {
 	tokens     []uint32
 	pageHashes []uint64
 	features   []*kvblock.BlockExtraFeatures
+	// unverified is set when a mapped store holds part of the run, whose extra
+	// features are then unknown. A request key computed over the run yields to
+	// the one the index maps the same engine blocks to.
+	unverified bool
+	// indexed is set when the index mapped an engine block of the run when a
+	// mapped store anchored it. A request key computed over the run is then
+	// unverifiable once the completing block has no mapping.
+	indexed bool
 }
 
 // headBlocks returns how many of the event's leading engine blocks fall in the
@@ -84,6 +99,8 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 			tokens:     slices.Clone(n.tokens[first*n.blockSize : end]),
 			pageHashes: slices.Clone(n.pageHashes[first:blocks]),
 			features:   trimFeatures(featureRange(n.features, first, blocks)),
+			unverified: n.mapped && first < blocks,
+			indexed:    n.anyIndexed(first, blocks),
 		}
 	}
 	if len(n.head.tokens) == 0 {
@@ -92,6 +109,8 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 			tokens:     slices.Clone(n.tokens[:end]),
 			pageHashes: slices.Clone(n.pageHashes[:blocks]),
 			features:   trimFeatures(featureRange(n.features, 0, blocks)),
+			unverified: n.mapped,
+			indexed:    n.anyIndexed(0, blocks),
 		}
 	}
 	return residual{
@@ -100,7 +119,15 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 		pageHashes: slices.Concat(n.head.pageHashes, n.pageHashes[:blocks]),
 		features: trimFeatures(joinFeatures(n.head.features, len(n.head.pageHashes),
 			featureRange(n.features, 0, blocks), blocks)),
+		unverified: n.head.unverified || n.mapped,
+		indexed:    n.head.indexed || n.anyIndexed(0, blocks),
 	}
+}
+
+// anyIndexed reports whether the index mapped any engine block in [from, to)
+// when the node was anchored.
+func (n *anchorNode) anyIndexed(from, to int) bool {
+	return slices.Contains(n.indexedBlocks[min(from, len(n.indexedBlocks)):min(to, len(n.indexedBlocks))], true)
 }
 
 // featureRange returns features[from:to] padded with nil to to-from entries,
@@ -181,7 +208,8 @@ func (a *partialBlockAnchors) lookup(podIdentifier string, engineKey kvblock.Blo
 }
 
 // record anchors the engine blocks of node. A block that is already anchored
-// keeps its anchor: the same engine hash is the same position on the chain.
+// keeps its anchor: the same engine hash is the same position on the chain. Only
+// the anchor of a mapped store gives way, to a store that knows the features.
 // The request key node completes over its head is registered on the head's
 // engine blocks.
 func (a *partialBlockAnchors) record(
@@ -196,7 +224,7 @@ func (a *partialBlockAnchors) record(
 		a.podCount.Add(1)
 	}
 	for i, key := range engineKeys {
-		if _, ok := pod.entries[key]; !ok {
+		if ref, ok := pod.entries[key]; !ok || (ref.node.mapped && !node.mapped) {
 			pod.entries[key] = anchorRef{node: node, block: int32(i)} //#nosec G115 -- bounded by the event's block count
 		}
 	}
@@ -247,7 +275,9 @@ func (a *partialBlockAnchors) hasAny(podIdentifier string, engineKeys []kvblock.
 }
 
 // features returns the extra features recorded for each of engineKeys, nil
-// when none carries any, and whether any of the keys is anchored.
+// when none carries any, and whether any of the keys is anchored. A key
+// anchored by a mapped store, whose features are unknown, makes the keys
+// count as not anchored.
 func (a *partialBlockAnchors) features(
 	podIdentifier string, engineKeys []kvblock.BlockHash,
 ) ([]*kvblock.BlockExtraFeatures, bool) {
@@ -266,6 +296,11 @@ func (a *partialBlockAnchors) features(
 		ref, ok := pod.entries[key]
 		if !ok {
 			continue
+		}
+		if ref.node.mapped {
+			// The features of this block are unknown, so the store has to
+			// take the mapped request keys again.
+			return nil, false
 		}
 		anchored = true
 		if block := int(ref.block); block < len(ref.node.features) && ref.node.features[block] != nil {
