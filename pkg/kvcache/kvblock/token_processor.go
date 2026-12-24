@@ -212,10 +212,10 @@ const (
 	fnv64Prime  = 1099511628211
 )
 
-// hashCBORFNVBlock returns hash(parent, tokens, nil). It feeds the canonical
-// CBOR encoding of [parent, tokens, null] to FNV-64a byte by byte instead of
+// hashCBORFNVBlock returns hash(parent, tokens, extras). It feeds the canonical
+// CBOR encoding of [parent, tokens, extras] to FNV-64a byte by byte instead of
 // marshaling it.
-func hashCBORFNVBlock(parent uint64, tokens []uint32) uint64 {
+func hashCBORFNVBlock(parent uint64, tokens []uint32, extras []MMHash) uint64 {
 	h := fnvByte(fnv64Offset, 0x83) // array of 3
 	h = fnvCBORHead(h, 0, parent)
 	if tokens == nil {
@@ -226,7 +226,16 @@ func hashCBORFNVBlock(parent uint64, tokens []uint32) uint64 {
 			h = fnvCBORHead(h, 0, uint64(t))
 		}
 	}
-	return fnvByte(h, 0xf6) // null
+	if extras == nil {
+		return fnvByte(h, 0xf6) // null
+	}
+	h = fnvCBORHead(h, 4, uint64(len(extras)))
+	for _, mm := range extras {
+		h = fnvByte(h, 0xa1) // map of 1, keyed by the MMHash field name
+		h = fnvCBORText(h, "Hash")
+		h = fnvCBORText(h, mm.Hash)
+	}
+	return h
 }
 
 func fnvByte(h uint64, b byte) uint64 {
@@ -254,6 +263,14 @@ func fnvCBORHead(h uint64, major byte, arg uint64) uint64 {
 	binary.BigEndian.PutUint64(buf[:], arg)
 	for _, b := range buf[8-n:] {
 		h = fnvByte(h, b)
+	}
+	return h
+}
+
+func fnvCBORText(h uint64, s string) uint64 {
+	h = fnvCBORHead(h, 3, uint64(len(s)))
+	for i := 0; i < len(s); i++ {
+		h = fnvByte(h, s[i])
 	}
 	return h
 }
@@ -313,13 +330,10 @@ func (db *chunkedTokenDatabase) prefixHashes(
 				}
 			}
 		}
-		switch {
-		case digest != nil:
+		if digest != nil {
 			prefix = hashXXH64(digest, prefix, chunk, extras)
-		case extras == nil:
-			prefix = hashCBORFNVBlock(prefix, chunk)
-		default:
-			prefix = db.hash(prefix, chunk, extras)
+		} else {
+			prefix = hashCBORFNVBlock(prefix, chunk, extras)
 		}
 		hashes[i] = BlockHash(prefix)
 	}
