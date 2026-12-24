@@ -74,6 +74,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -204,6 +205,10 @@ type Director struct {
 	// spanKind is the kind of the request_orchestration span. Zero selects
 	// trace.SpanKindServer.
 	spanKind trace.SpanKind
+
+	// captureRecorder samples scheduling decisions for the scheduling capture
+	// endpoints; nil when they are disabled.
+	captureRecorder *capture.Recorder
 
 	// poolName is the inference_pool label on per-request metrics. It must match the name the
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
@@ -522,6 +527,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	}
 
 	reqCtx.SchedulingRequest.SchedulingResult = result
+	reqCtx.Capture = d.captureDecision(ctx, reqCtx.SchedulingRequest, result)
 
 	// Prepare Request (Populates RequestContext and call PreRequest plugins)
 	// Insert target endpoint to instruct Envoy to route requests to the specified target pod and attach the port number.
@@ -1486,6 +1492,11 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 			EndOfStream:      true,
 			TerminationCause: cause,
 		}, reqCtx.TargetPod)
+	}
+
+	if endOfStream && reqCtx.Capture != nil {
+		reqCtx.Capture.Finish(engineCachedTokens(reqCtx.Usage))
+		reqCtx.Capture = nil
 	}
 
 	if len(d.requestControlPlugins.responseStreamingPlugins) == 0 {
