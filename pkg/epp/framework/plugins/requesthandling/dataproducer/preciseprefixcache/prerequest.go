@@ -200,6 +200,9 @@ func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.Inf
 	}
 	prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prediction)
 	o := prefixmetrics.Outcome{Prediction: prediction, BlockSize: info.BlockSizeTokens()}
+	if p.aliasSlot != nil {
+		o.AliasMatchKey = p.aliasSlot.DataKey()
+	}
 	if bestPredicted < bestAvailable {
 		for id, pred := range state.predictions {
 			o.AddHolder(id, pred.predicted)

@@ -7,11 +7,12 @@ per-endpoint `PrefixCacheMatchInfo`. Pairs with the generic
 [`prefix-cache-scorer`](../../../scheduling/scorer/prefix/) and the other
 consumers of that data.
 
-When it is the only plugin in `plugins:` that produces `PrefixCacheMatchInfo`,
-it also publishes under the default name, `approx-prefix-cache-producer`.
-Consumers then read it without naming it, and the EPP does not create an
-approximate producer. A consumer that names `approx-prefix-cache-producer`
-explicitly reads it too. A startup log line reports the second name.
+When it is the only plugin in `plugins:` that produces `PrefixCacheMatchInfo`
+and a consumer reads the default name, `approx-prefix-cache-producer`, it also
+publishes under that name. Consumers then read it without naming it, and the EPP
+does not create an approximate producer. A consumer that names
+`approx-prefix-cache-producer` explicitly reads it too. A startup log line
+reports the second name.
 
 To run the approximate producer beside it, list `approx-prefix-cache-producer`
 in `plugins:`. With a second producer of `PrefixCacheMatchInfo` in the

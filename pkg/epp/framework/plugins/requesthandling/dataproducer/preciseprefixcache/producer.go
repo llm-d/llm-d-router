@@ -123,7 +123,7 @@ type Producer struct {
 
 	dk plugin.DataKey
 	// aliasSlot publishes the match info under a default key as well. Nil unless
-	// EnableDefaultKeyAlias was called.
+	// EnableDefaultKeyAlias set a key.
 	aliasSlot *datalayer.Slot[*attrprefix.PrefixCacheMatchInfo]
 
 	pluginState *plugin.PluginState
@@ -417,8 +417,13 @@ func (p *Producer) Produces() map[plugin.DataKey]any {
 }
 
 // EnableDefaultKeyAlias makes the producer publish its match info under
-// defaultKey as well. The engine calls it at startup, before the first request.
+// defaultKey as well; the empty key turns that off. The engine calls it at
+// startup, before the first request.
 func (p *Producer) EnableDefaultKeyAlias(defaultKey plugin.DataKey) {
+	if defaultKey == (plugin.DataKey{}) {
+		p.aliasSlot = nil
+		return
+	}
 	p.aliasSlot = datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](defaultKey)
 }
 

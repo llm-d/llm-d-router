@@ -70,25 +70,7 @@ schedulingProfiles:
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			text := fmt.Sprintf(config, tt.producers)
-			validateConfigText(t, text)
-
-			opts := runserver.NewOptions()
-			opts.ConfigText = text
-			opts.PoolName = "epp"
-			opts.AllowExperimentalPlugins = true
-			eng, err := engine.New(t.Context(), opts.Config)
-			require.NoError(t, err)
-
-			handle := eng.PluginHandle()
-			var producers []string
-			for _, p := range handle.GetAllPlugins() {
-				if producer, ok := p.(fwkplugin.ProducerPlugin); ok {
-					if _, ok := producer.Produces()[attrprefix.PrefixCacheMatchInfoDataKey]; ok {
-						producers = append(producers, p.TypedName().Name)
-					}
-				}
-			}
+			handle, producers := defaultPrefixProducers(t, fmt.Sprintf(config, tt.producers))
 			require.Equal(t, []string{tt.want}, producers)
 			require.Equal(t, tt.want == approx, handle.Plugin(approx) != nil, "approximate producer")
 
@@ -97,4 +79,68 @@ schedulingProfiles:
 			require.Contains(t, handle.Plugin("inflight-load-producer").(fwkplugin.ConsumerPlugin).Consumes().Optional, attrprefix.PrefixCacheMatchInfoDataKey)
 		})
 	}
+}
+
+// TestDefaultPrefixProducer_ExplicitNames checks that a lone precise producer publishes
+// under the default key only when a plugin reads that key.
+func TestDefaultPrefixProducer_ExplicitNames(t *testing.T) {
+	const config = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: token-producer
+  parameters:
+    modelName: test-model
+    vllm:
+      url: http://localhost:9999
+- {type: precise-prefix-cache-producer, name: kv-index}
+- type: prefix-cache-scorer
+  parameters: {prefixMatchInfoProducerName: kv-index}
+- type: %[1]s
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: prefix-cache-scorer
+  - pluginRef: %[1]s
+`
+	for _, tt := range []struct {
+		name   string
+		scorer string
+		want   []string
+	}{
+		{name: "no_default_consumer", scorer: "queue-scorer"},
+		// The EPP creates an inflight-load-producer for this scorer. It has no parameters,
+		// so it reads the default key.
+		{name: "auto_created_default_consumer", scorer: "token-load-scorer", want: []string{"kv-index"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			handle, producers := defaultPrefixProducers(t, fmt.Sprintf(config, tt.scorer))
+			require.Equal(t, tt.want, producers)
+			require.Nil(t, handle.Plugin(approxprefixconstants.ApproxPrefixCachePluginType))
+		})
+	}
+}
+
+// defaultPrefixProducers starts an engine with the config and returns its plugins, and
+// the names of those that publish the default PrefixCacheMatchInfo key.
+func defaultPrefixProducers(t *testing.T, configText string) (fwkplugin.Handle, []string) {
+	t.Helper()
+	validateConfigText(t, configText)
+
+	opts := runserver.NewOptions()
+	opts.ConfigText = configText
+	opts.PoolName = "epp"
+	opts.AllowExperimentalPlugins = true
+	eng, err := engine.New(t.Context(), opts.Config)
+	require.NoError(t, err)
+
+	handle := eng.PluginHandle()
+	var producers []string
+	for _, p := range handle.GetAllPlugins() {
+		if producer, ok := p.(fwkplugin.ProducerPlugin); ok {
+			if _, ok := producer.Produces()[attrprefix.PrefixCacheMatchInfoDataKey]; ok {
+				producers = append(producers, p.TypedName().Name)
+			}
+		}
+	}
+	return handle, producers
 }

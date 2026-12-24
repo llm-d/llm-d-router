@@ -1941,6 +1941,17 @@ func TestProduce_DefaultKeyAlias(t *testing.T) {
 				require.True(t, ok)
 				require.Equal(t, own, alias)
 			}
+
+			p.EnableDefaultKeyAlias(plugin.DataKey{})
+			require.NotContains(t, p.Produces(), defaultKey)
+			endpoints = freshEndpoints()
+			require.NoError(t, p.Produce(ctx, tokenizedRequest("no-alias", 2*testBlockSize+1), endpoints))
+			for _, endpoint := range endpoints {
+				_, ok := endpoint.Get(p.dk)
+				require.True(t, ok)
+				_, ok = endpoint.Get(defaultKey)
+				require.False(t, ok)
+			}
 		})
 	}
 }
