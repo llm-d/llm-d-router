@@ -234,6 +234,12 @@ func TestLoadRawConfiguration(t *testing.T) {
 			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "other/v1"`,
 		},
 		{
+			name:       "Error - v1alpha1 apiVersion",
+			configText: strings.Replace(successConfigText, "apiVersion: llm-d.ai/v1\n", "apiVersion: llm-d.ai/v1alpha1\n", 1),
+			wantErr:    true,
+			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "llm-d.ai/v1alpha1"`,
+		},
+		{
 			name:       "Success - No Profiles",
 			configText: successNoProfilesText,
 			want: &configapiv1.EndpointPickerConfig{
