@@ -1282,16 +1282,30 @@ func detachRankScores(targets []fwksched.Endpoint) {
 // responseResult keeps the targets without mutating profiles that PreRequest
 // plugins may still read asynchronously.
 func responseResult(result *fwksched.SchedulingResult) *fwksched.SchedulingResult {
-	response := *result
-	response.ProfileResults = make(map[string]*fwksched.ProfileRunResult, len(result.ProfileResults))
+	var response *fwksched.SchedulingResult
 	for name, profile := range result.ProfileResults {
-		if profile == nil {
-			response.ProfileResults[name] = nil
+		// Even a slice clipped to zero capacity can keep its array alive.
+		if profile == nil || profile.ScoredCandidates == nil {
+			continue
+		}
+		if response == nil {
+			// Store the first profile with the result to save an allocation.
+			first := &struct {
+				fwksched.SchedulingResult
+				profile fwksched.ProfileRunResult
+			}{SchedulingResult: *result}
+			response = &first.SchedulingResult
+			response.ProfileResults = maps.Clone(result.ProfileResults)
+			first.profile.TargetEndpoints = profile.TargetEndpoints
+			response.ProfileResults[name] = &first.profile
 			continue
 		}
 		response.ProfileResults[name] = &fwksched.ProfileRunResult{TargetEndpoints: profile.TargetEndpoints}
 	}
-	return &response
+	if response == nil {
+		return result
+	}
+	return response
 }
 
 // prepareRequest populates the RequestContext and calls the registered PreRequest plugins
