@@ -69,7 +69,7 @@ type Config struct {
 	// MaxCoalescedRows caps the total number of rows in one coalesced mega-batch,
 	// causing an early dispatch before the window expires.
 	// This is separate from MaxBulkSize (the per-caller row limit).
-	// Default 0 means no row cap (window-only dispatch).
+	// Default 0 leaves only the cap of serverMaxBulkSize.
 	MaxCoalescedRows int
 	// MaxConcurrentDispatches limits how many coalesced HTTP calls can be
 	// in-flight to the prediction server simultaneously. Defaults to 36.
