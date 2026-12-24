@@ -103,9 +103,10 @@ type Config struct {
 
 // DefaultConfig is decoded over by the factory.
 //
-// The defaults reproduce the retention the ring buffer it replaced provided: an
-// exponential window with a two-minute half-life holds roughly the last three
-// minutes of traffic, which a ten-observation floor then gates on.
+// The two-minute half-life matches the older window's retention at low
+// per-endpoint rates: that window held the newer of a three-minute age bound and
+// 100 observations, so at high rates it covered far less time and this window
+// holds more.
 var DefaultConfig = Config{
 	IntervalDuration:        "1s",
 	DecayHalfLife:           "2m",
@@ -317,10 +318,10 @@ func (p *Observer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 	return nil
 }
 
-// cloneableOrNil keeps an absent snapshot absent. Returning a nil *LoadBuckets as
-// a Cloneable would give a non-nil interface holding a nil pointer, which reads
-// as present to every caller that checks the boolean.
-// Absent, not an empty struct, so the endpoint reads as cold.
+// cloneableOrNil keeps an absent snapshot absent, so an endpoint with no snapshot
+// reads as cold. Returning a nil *LoadBuckets as a Cloneable would give a
+// non-nil interface holding a nil pointer, which reads as present to every
+// caller that checks the boolean.
 func cloneableOrNil(snapshot *attrlatency.LoadBuckets) fwkdl.Cloneable {
 	var out fwkdl.Cloneable
 	if snapshot != nil {

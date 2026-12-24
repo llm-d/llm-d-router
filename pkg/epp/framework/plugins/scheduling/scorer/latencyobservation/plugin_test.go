@@ -110,36 +110,37 @@ func TestPredict(t *testing.T) {
 		wantHasBaseline bool
 	}{
 		// cold: nothing known, so the caller seeds it at the best prediction
-		{"zero value", &pct{}, 5, 0, false, false},
-		{"cumulative count below the threshold", with(func(m *pct) { m.TotalRequests = 9 }), 5, 0, false, false},
-		{"no floor recorded", with(func(m *pct) { m.Floor = 0 }), 5, 0, false, false},
+		{"zero_value", &pct{}, 5, 0, false, false},
+		{"cumulative_count_below_the_threshold", with(func(m *pct) { m.TotalRequests = 9 }), 5, 0, false, false},
+		{"no_floor_recorded", with(func(m *pct) { m.Floor = 0 }), 5, 0, false, false},
 
 		// a floor but no curve: predicts at the floor
-		{"no buckets", with(func(m *pct) { m.Buckets = nil }), 5, 0.20, true, false},
-		{"one bucket is trusted on its p50", with(func(m *pct) { m.Buckets = m.Buckets[:1] }), 5, 0.35, true, true},
+		{"no_buckets_trusted_on_the_merged_view", with(func(m *pct) { m.Buckets = nil }), 5, 0.55, true, true},
+		{"no_buckets_below_the_merged_threshold", with(func(m *pct) { m.Buckets = nil; m.Overall.Requests = 5 }), 5, 0.20, true, false},
+		{"one_bucket_is_trusted_on_its_p50", with(func(m *pct) { m.Buckets = m.Buckets[:1] }), 5, 0.35, true, true},
 
 		// calibrated: two segments joined at the floor
-		{"idle predicts the floor", trusted(), 0, 0.20, true, true},
-		{"below the first bucket joins the floor to it", trusted(), 2, 0.275, true, true},
-		{"at the first bucket reproduces it", trusted(), 4, 0.35, true, true},
-		{"between buckets interpolates", trusted(), 6.5, 0.45, true, true},
-		{"at the last bucket reproduces it", trusted(), 9, 0.55, true, true},
-		{"beyond the last bucket extends the last slope", trusted(), 20, 0.99, true, true},
+		{"idle_predicts_the_floor", trusted(), 0, 0.20, true, true},
+		{"below_the_first_bucket_joins_the_floor_to_it", trusted(), 2, 0.275, true, true},
+		{"at_the_first_bucket_reproduces_it", trusted(), 4, 0.35, true, true},
+		{"between_buckets_interpolates", trusted(), 6.5, 0.45, true, true},
+		{"at_the_last_bucket_reproduces_it", trusted(), 9, 0.55, true, true},
+		{"beyond_the_last_bucket_extends_the_last_slope", trusted(), 20, 0.99, true, true},
 
 		// a curve that measures faster at higher load is flattened, so an idle
 		// endpoint is never predicted slower than a loaded one
-		{"decreasing buckets are flattened", with(func(m *pct) {
+		{"decreasing_buckets_are_pooled", with(func(m *pct) {
 			m.Floor = 0.01
 			m.Buckets = []attrlatency.BucketPercentiles{bucket(0.5, 0.069), bucket(1.5, 0.039)}
-		}), 1.0, 0.069, true, true},
+		}), 1.0, 0.054, true, true},
 
 		// a separation too narrow to slope falls back to the nearer bucket
-		{"narrow separation uses the nearer bucket", with(func(m *pct) {
+		{"narrow_separation_uses_the_nearer_bucket", with(func(m *pct) {
 			m.Buckets = []attrlatency.BucketPercentiles{bucket(8, 0.50), bucket(9, 0.55)}
 		}), 8.7, 0.55, true, true},
 
 		// a prediction never falls below the endpoint's own floor
-		{"floor above the curve clamps the prediction", with(func(m *pct) { m.Floor = 0.90 }), 4, 0.90, true, true},
+		{"floor_above_the_curve_clamps_the_prediction", with(func(m *pct) { m.Floor = 0.90 }), 4, 0.90, true, true},
 	}
 
 	for _, tc := range tests {
@@ -183,8 +184,8 @@ func TestPredictIsMonotoneInLoad(t *testing.T) {
 		profile *pct
 	}{
 		{"rising", trusted()},
-		{"decreasing buckets", decreasing},
-		{"segments narrower than minInflightGap", closelySpaced},
+		{"decreasing_buckets", decreasing},
+		{"segments_narrower_than_mininflightgap", closelySpaced},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -263,7 +264,8 @@ func TestScore(t *testing.T) {
 		calibrated := newEndpoint(trusted(), inflightPtr(20))    // pred 0.99
 		fastCalibrated := newEndpoint(trusted(), inflightPtr(0)) // pred 0.20, would win
 		uncalibrated := newEndpoint(with(func(m *pct) {
-			m.Buckets = nil // has a floor, but no curve
+			m.Buckets = nil        // has a floor, but no curve
+			m.Overall.Requests = 5 // and the merged view is below the threshold
 		}), inflightPtr(50))
 
 		scores := s.Score(ctx, nil, []fwksched.Endpoint{calibrated, fastCalibrated, uncalibrated})
@@ -278,7 +280,7 @@ func TestScore(t *testing.T) {
 
 		for range 200 {
 			calibrated := newEndpoint(trusted(), inflightPtr(20))
-			uncalibrated := newEndpoint(with(func(m *pct) { m.Buckets = nil }), inflightPtr(50))
+			uncalibrated := newEndpoint(with(func(m *pct) { m.Buckets = nil; m.Overall.Requests = 5 }), inflightPtr(50))
 
 			scores := s.Score(ctx, nil, []fwksched.Endpoint{calibrated, uncalibrated})
 			require.Equal(t, 0.0, scores[uncalibrated])

@@ -92,14 +92,13 @@ type LoadBuckets struct {
 	BucketThreshold float64
 }
 
-// Clone returns an independent copy.
+// Clone returns a copy that shares the bucket slice.
 //
-// The bucket slice is shared rather than copied. A published snapshot is never
-// mutated: the producer replaces the whole snapshot on each flush, so a caller
-// holding an earlier one still sees the values it read. The slice is capped at its
-// length so an append by a caller allocates instead of writing into shared
-// memory. Copying it would cost one allocation per candidate per scheduling
-// decision, which at a hundred endpoints is measurable.
+// A published snapshot is never mutated: the producer replaces the whole snapshot
+// on each flush, so a caller holding an earlier one still sees the values it read.
+// The slice is capped at its length so an append by a caller allocates instead of
+// writing into shared memory. Copying it would cost one allocation per candidate
+// per scheduling decision, which at a hundred endpoints is measurable.
 func (b *LoadBuckets) Clone() fwkdl.Cloneable {
 	if b == nil {
 		return nil
