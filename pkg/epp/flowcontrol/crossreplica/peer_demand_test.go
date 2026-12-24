@@ -193,7 +193,7 @@ func TestPeerDemand_SaturatesQueuedPlusDispatching(t *testing.T) {
 	assert.Equal(t, uint64(math.MaxUint64), queued)
 }
 
-func peerQueuedGauge(t *testing.T, priority, scope string) float64 {
+func peerQueuedGauge(t *testing.T, priority, poolName string) float64 {
 	t.Helper()
 	families, err := crmetrics.Registry.Gather()
 	require.NoError(t, err)
@@ -206,28 +206,28 @@ func peerQueuedGauge(t *testing.T, priority, scope string) float64 {
 			for _, label := range m.GetLabel() {
 				labels[label.GetName()] = label.GetValue()
 			}
-			if labels["priority"] == priority && labels["inference_pool"] == scope {
+			if labels["priority"] == priority && labels["inference_pool"] == poolName {
 				return m.GetGauge().GetValue()
 			}
 		}
 	}
-	require.FailNow(t, "no peer queued requests series", "priority %s, scope %s", priority, scope)
+	require.FailNow(t, "no peer queued requests series", "priority %s, pool %s", priority, poolName)
 	return 0
 }
 
 func TestPeerDemand_GaugeReadsZeroForABandWithoutAValue(t *testing.T) {
 	t.Parallel()
 	metrics.Register()
-	const scope = "ns/gauge-reset"
+	const poolName = "gauge-reset"
 	syncer := &peerAggregateSyncer{fakeDemandSyncer: newFakeDemandSyncer(), peer: map[string]*bandDemand{}}
-	p := NewPublisher(syncer, twoBands(), scope, "pool", 20*time.Millisecond, time.Second, clocktesting.NewFakeClock(time.Unix(0, 0)))
+	p := NewPublisher(syncer, twoBands(), "ns/"+poolName, poolName, 20*time.Millisecond, time.Second, clocktesting.NewFakeClock(time.Unix(0, 0)))
 	syncer.peer["100"] = &bandDemand{Requests: 5}
 	require.NoError(t, p.view.refresh(context.Background()))
-	require.InDelta(t, 5, peerQueuedGauge(t, "100", scope), 0)
+	require.InDelta(t, 5, peerQueuedGauge(t, "100", poolName), 0)
 
 	syncer.noValue = map[string]bool{"100": true}
 	require.NoError(t, p.view.refresh(context.Background()))
-	assert.Zero(t, peerQueuedGauge(t, "100", scope))
+	assert.Zero(t, peerQueuedGauge(t, "100", poolName))
 }
 
 // blockedGetSyncer holds every Get until its context ends.

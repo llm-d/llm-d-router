@@ -40,7 +40,7 @@ type peerDemandView struct {
 	// spec is the band demand spec with a zero local value, so Get returns the peer aggregate alone.
 	spec     fwkdl.CrossReplicaSpec
 	registry bandOccupancy
-	scope    string
+	poolName string
 	clock    clock.PassiveClock
 	interval time.Duration
 	maxAge   time.Duration
@@ -59,7 +59,7 @@ func newPeerDemandView(
 	syncer fwkdl.CrossReplicaSyncer,
 	source *crossReplicaSource,
 	registry bandOccupancy,
-	scope string,
+	poolName string,
 	interval time.Duration,
 	clk clock.PassiveClock,
 ) *peerDemandView {
@@ -69,7 +69,7 @@ func newPeerDemandView(
 		syncer:   syncer,
 		spec:     spec,
 		registry: registry,
-		scope:    scope,
+		poolName: poolName,
 		clock:    clk,
 		interval: interval,
 		maxAge:   peerDemandMaxAgeIntervals * interval,
@@ -94,7 +94,7 @@ func (v *peerDemandView) refresh(ctx context.Context) error {
 	v.current.Store(&peerDemandSnapshot{at: v.clock.Now(), queued: queued, dispatching: dispatching})
 	// Every band is recorded, so a band the peers stopped reporting reads 0.
 	for _, priority := range priorities {
-		metrics.RecordFlowControlPeerQueuedRequests(strconv.Itoa(priority), v.scope, float64(queued[priority]))
+		metrics.RecordFlowControlPeerQueuedRequests(strconv.Itoa(priority), v.poolName, float64(queued[priority]))
 	}
 	return nil
 }

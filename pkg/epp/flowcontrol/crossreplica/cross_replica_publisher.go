@@ -63,8 +63,8 @@ type Publisher struct {
 
 // NewPublisher returns a publisher of the queued work per priority band, and of a snapshot of every
 // band with its queued requests and recent wait, which it also exports summed over the replicas as
-// the llm_d_epp_flow_control_replicas_* gauges labeled with poolName. Values are shared only with
-// replicas using the same scope. Non-positive durations fall back to their defaults.
+// the llm_d_epp_flow_control_replicas_* gauges. Its gauges are labeled with poolName. Values are shared
+// only with replicas using the same scope. Non-positive durations fall back to their defaults.
 func NewPublisher(
 	syncer fwkdl.CrossReplicaSyncer,
 	registry bandOccupancy,
@@ -77,7 +77,7 @@ func NewPublisher(
 	snapshot := newPriorityBandSnapshotSource(registry, scope, recentWaitTotals, clk.Now)
 	p := newPublisher(syncer, []*crossReplicaSource{demand, snapshot}, interval, publishTimeout, clk)
 	p.dispatching = dispatching
-	p.view = newPeerDemandView(syncer, demand, registry, scope, p.interval, clk)
+	p.view = newPeerDemandView(syncer, demand, registry, poolName, p.interval, clk)
 	demand.afterPublish = p.view.refresh
 	p.exporter = &replicasExporter{syncer: syncer, snapshot: snapshot.spec, poolName: poolName,
 		record: metrics.RecordFlowControlReplicas, remove: metrics.DeleteFlowControlReplicas}
