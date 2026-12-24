@@ -1637,7 +1637,7 @@ Coordinator validations.
     {{- fail (printf ".Values.router.coordinator.eppTopology must be one of [single, perRole], got %q" $topology) -}}
   {{- end -}}
   {{- $perRole := eq $topology "perRole" -}}
-  {{- if and $perRole (dig "istio" "destinationRule" "host" "" (.Values.provider | default dict)) -}}
+  {{- if and $perRole (eq (toString (.Values.provider | default dict).name) "istio") (dig "istio" "destinationRule" "host" "" (.Values.provider | default dict)) -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.istio.destinationRule.host: the chart renders one DestinationRule for each EPP" -}}
   {{- end -}}
   {{- if and $perRole (include "llm-d-router.coordinator.omniStagePath" .) -}}
