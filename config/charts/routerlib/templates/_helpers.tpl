@@ -706,98 +706,93 @@ EPP resource validations
 {{- $_ := required ".Values.router.epp.resources.requests.memory is required. EPP is a critical component that must have memory requests set." .Values.router.epp.resources.requests.memory }}
 {{- end -}}
 
+{{/* The preferredBackends block of the values, before router.epp.haMode decides the mode. */}}
+{{- define "llm-d-router.gkePreferredBackends.values" -}}
+{{- $gke := index (.Values.provider | default dict) "gke" | default dict -}}
+{{- index $gke "preferredBackends" | default dict | toYaml -}}
+{{- end -}}
+
 {{/*
 Helper to retrieve GKE preferredBackends configuration safely across chart contexts.
 */}}
 {{- define "llm-d-router.gkePreferredBackends" -}}
-{{- $provider := .Values.provider | default dict -}}
-{{- $gke := index $provider "gke" | default dict -}}
-{{- $pb := deepCopy (index $gke "preferredBackends" | default dict) -}}
+{{- $_ := include "llm-d-router.gkePreferredBackends.legacyEnabled" . -}}
+{{- $pb := deepCopy (include "llm-d-router.gkePreferredBackends.values" . | fromYaml) -}}
 {{- $_ := set $pb "enabled" (eq (include "llm-d-router.epp.haMode" .) "gke-preferred-backends") -}}
 {{- $pb | toYaml -}}
 {{- end -}}
 
 {{/* The preferredBackends.enabled of the values, before router.epp.haMode decides the mode. */}}
 {{- define "llm-d-router.gkePreferredBackends.legacyEnabled" -}}
-{{- $provider := .Values.provider | default dict -}}
-{{- $gke := index $provider "gke" | default dict -}}
-{{- $pb := index $gke "preferredBackends" | default dict -}}
-{{- $enabled := index $pb "enabled" -}}
+{{- $enabled := index (include "llm-d-router.gkePreferredBackends.values" . | fromYaml) "enabled" -}}
 {{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
 {{- fail (printf "preferredBackends.enabled must be a boolean, got %q" (toString $enabled)) -}}
 {{- end -}}
 {{- if and (kindIs "bool" $enabled) $enabled }}true{{ end -}}
 {{- end -}}
 
-{{- define "llm-d-router.gkePreferredBackends.totalReplicas" -}}
-{{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
-{{- $preferred := $gkePB.preferredReplicas | default 1 | int -}}
-{{- $default := $gkePB.defaultReplicas | default 1 | int -}}
-{{- add $preferred $default -}}
+{{- define "llm-d-router.gkePreferredBackends.preferredReplicas" -}}
+{{- include "llm-d-router.epp.replicaCount" (dict
+  "values" (include "llm-d-router.gkePreferredBackends.values" . | fromYaml)
+  "key" "preferredReplicas"
+  "name" "provider.gke.preferredBackends.preferredReplicas"
+  "fallback" 1) -}}
 {{- end -}}
 
-{{/*
-EPP generic validations
-*/}}
-{{- define "llm-d-router.validations.epp.preferredBackends" -}}
-{{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
-{{- if $gkePB.enabled }}
-  {{- $preferredReplicas := $gkePB.preferredReplicas | default 1 | int }}
-  {{- $defaultReplicas := $gkePB.defaultReplicas | default 1 | int }}
-  {{- if lt $preferredReplicas 1 }}
-    {{- fail ".Values.provider.gke.preferredBackends.preferredReplicas must be at least 1 when preferredBackends.enabled is true" }}
-  {{- end }}
-  {{- if lt $defaultReplicas 1 }}
-    {{- fail ".Values.provider.gke.preferredBackends.defaultReplicas must be at least 1 when preferredBackends.enabled is true" }}
-  {{- end }}
-{{- end }}
-{{- end }}
+{{- define "llm-d-router.gkePreferredBackends.defaultReplicas" -}}
+{{- include "llm-d-router.epp.replicaCount" (dict
+  "values" (include "llm-d-router.gkePreferredBackends.values" . | fromYaml)
+  "key" "defaultReplicas"
+  "name" "provider.gke.preferredBackends.defaultReplicas"
+  "fallback" 1) -}}
+{{- end -}}
+
+{{- define "llm-d-router.gkePreferredBackends.totalReplicas" -}}
+{{- add (include "llm-d-router.gkePreferredBackends.preferredReplicas" . | int) (include "llm-d-router.gkePreferredBackends.defaultReplicas" . | int) -}}
+{{- end -}}
+
+{{/* The priorityRouting block of the values, wherever the chart context puts the proxy block. */}}
+{{- define "llm-d-router.priorityRouting.values" -}}
+{{- $proxy := index (.Values.router | default dict) "proxy" | default dict -}}
+{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
+{{- index $proxy "priorityRouting" | default dict | toYaml -}}
+{{- end -}}
 
 {{/*
 Helper to check if priorityRouting is enabled across chart contexts.
 */}}
 {{- define "llm-d-router.priorityRouting.enabled" -}}
-{{- $router := .Values.router | default dict -}}
-{{- $proxy := index $router "proxy" | default dict -}}
-{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
-{{- $pr := index $proxy "priorityRouting" | default dict -}}
-{{- $enabled := index $pr "enabled" -}}
-{{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
-{{- fail (printf "priorityRouting.enabled must be a boolean, got %q" (toString $enabled)) -}}
-{{- end -}}
+{{- $_ := include "llm-d-router.priorityRouting.legacyEnabled" . -}}
 {{- if eq (include "llm-d-router.epp.haMode" .) "priority-routing" }}true{{ end -}}
 {{- end -}}
 
 {{/* The priorityRouting.enabled of the values, before router.epp.haMode decides the mode. */}}
 {{- define "llm-d-router.priorityRouting.legacyEnabled" -}}
-{{- $router := .Values.router | default dict -}}
-{{- $proxy := index $router "proxy" | default dict -}}
-{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
-{{- $pr := index $proxy "priorityRouting" | default dict -}}
-{{- $enabled := index $pr "enabled" -}}
+{{- $enabled := index (include "llm-d-router.priorityRouting.values" . | fromYaml) "enabled" -}}
+{{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
+{{- fail (printf "priorityRouting.enabled must be a boolean, got %q" (toString $enabled)) -}}
+{{- end -}}
 {{- if and (kindIs "bool" $enabled) $enabled }}true{{ end -}}
 {{- end -}}
 
 {{- define "llm-d-router.priorityRouting.primaryReplicas" -}}
-{{- $router := .Values.router | default dict -}}
-{{- $proxy := index $router "proxy" | default dict -}}
-{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
-{{- $pr := index $proxy "priorityRouting" | default dict -}}
-{{- index $pr "primaryReplicas" | default 1 | int -}}
+{{- include "llm-d-router.epp.replicaCount" (dict
+  "values" (include "llm-d-router.priorityRouting.values" . | fromYaml)
+  "key" "primaryReplicas"
+  "name" "router.proxy.priorityRouting.primaryReplicas"
+  "fallback" 1) -}}
 {{- end -}}
 
 {{- define "llm-d-router.priorityRouting.standbyReplicas" -}}
-{{- $router := .Values.router | default dict -}}
-{{- $proxy := index $router "proxy" | default dict -}}
-{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
-{{- $pr := index $proxy "priorityRouting" | default dict -}}
-{{- index $pr "standbyReplicas" | default 1 | int -}}
+{{- include "llm-d-router.epp.replicaCount" (dict
+  "values" (include "llm-d-router.priorityRouting.values" . | fromYaml)
+  "key" "standbyReplicas"
+  "name" "router.proxy.priorityRouting.standbyReplicas"
+  "fallback" 1) -}}
 {{- end -}}
 
 {{- define "llm-d-router.priorityRouting.totalReplicas" -}}
-{{- $primary := include "llm-d-router.priorityRouting.primaryReplicas" . | int -}}
-{{- $standby := include "llm-d-router.priorityRouting.standbyReplicas" . | int -}}
-{{- add $primary $standby -}}
+{{- add (include "llm-d-router.priorityRouting.primaryReplicas" . | int) (include "llm-d-router.priorityRouting.standbyReplicas" . | int) -}}
 {{- end -}}
 
 {{- define "llm-d-router.epp.statefulSetReplicas" -}}
@@ -869,7 +864,6 @@ true
 {{- include "llm-d-router.validations.epp.inferenceObjectives" . }}
 {{- include "llm-d-router.validations.epp.tokenizer" . }}
 {{- include "llm-d-router.validations.epp.latencyPredictor" . }}
-{{- include "llm-d-router.validations.epp.preferredBackends" . }}
 {{- include "llm-d-router.validations.epp.autoscaling" . }}
 {{- include "llm-d-router.validations.epp.podLabels" . }}
 {{- include "llm-d-router.validations.epp.requestHandler" . }}

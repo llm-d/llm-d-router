@@ -100,18 +100,36 @@ The priority-routing StatefulSet sized above its single-pod default. Each field 
 larger value is the operator's.
 */}}
 {{- define "llm-d-router.priorityRouting.multiReplicaSizing" -}}
-{{- $router := .Values.router | default dict -}}
-{{- $proxy := index $router "proxy" | default dict -}}
-{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
-{{- $pr := index $proxy "priorityRouting" | default dict -}}
+{{- $pr := include "llm-d-router.priorityRouting.values" . | fromYaml -}}
 {{- if or (gt ($pr.primaryReplicas | default 1 | int) 1) (gt ($pr.standbyReplicas | default 1 | int) 1) }}true{{ end -}}
 {{- end -}}
 
 {{/* The GKE preferred-backends StatefulSet sized above its single-pod default. */}}
 {{- define "llm-d-router.gkePreferredBackends.multiReplicaSizing" -}}
-{{- $gke := index (.Values.provider | default dict) "gke" | default dict -}}
-{{- $pb := index $gke "preferredBackends" | default dict -}}
+{{- $pb := include "llm-d-router.gkePreferredBackends.values" . | fromYaml -}}
 {{- if or (gt ($pb.preferredReplicas | default 1 | int) 1) (gt ($pb.defaultReplicas | default 1 | int) 1) }}true{{ end -}}
+{{- end -}}
+
+{{/*
+A replica count of the values: the fallback when the key is unset or null, and otherwise the value,
+which the mode that renders the workload it sizes requires to be a whole number of at least 1.
+default reads 0 as absent, so reaching an operator's 0 takes a test for the key.
+Arguments: values, key, name, fallback.
+*/}}
+{{- define "llm-d-router.epp.replicaCount" -}}
+{{- $raw := index .values .key -}}
+{{- if kindIs "invalid" $raw -}}
+{{- .fallback -}}
+{{- else -}}
+{{- if not (regexMatch "^[0-9]+$" (toString $raw)) -}}
+{{- fail (printf "%s must be a whole number of at least 1, got %q" .name (toString $raw)) -}}
+{{- end -}}
+{{- $count := $raw | int -}}
+{{- if lt $count 1 -}}
+{{- fail (printf "%s must be a whole number of at least 1, got %d" .name $count) -}}
+{{- end -}}
+{{- $count -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
