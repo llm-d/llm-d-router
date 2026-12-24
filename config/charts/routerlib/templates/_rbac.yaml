@@ -73,7 +73,7 @@ roleRef:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ printf "%s-discovery" (include "llm-d-router.name" .) }}
+  name: {{ include "llm-d-router.epp.endpointDiscovery.rbacName" . }}
   namespace: {{ $k8sDiscovery.namespace }}
   labels:
     {{- include "llm-d-router.labels" . | nindent 4 }}
@@ -86,7 +86,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ printf "%s-discovery" (include "llm-d-router.name" .) }}
+  name: {{ include "llm-d-router.epp.endpointDiscovery.rbacName" . }}
   namespace: {{ $k8sDiscovery.namespace }}
 subjects:
 - kind: ServiceAccount
@@ -95,7 +95,7 @@ subjects:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ printf "%s-discovery" (include "llm-d-router.name" .) }}
+  name: {{ include "llm-d-router.epp.endpointDiscovery.rbacName" . }}
 {{- end }}
 ---
 apiVersion: v1

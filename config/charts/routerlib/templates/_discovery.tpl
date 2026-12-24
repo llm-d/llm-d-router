@@ -79,6 +79,16 @@ llm-d-router.sharedPlugins.config appends to them.
 {{- end -}}
 
 {{/*
+Name of the Role and RoleBinding that let the EPP ServiceAccount read the objects
+the plugin watches. They live in the watched namespace, which releases in several
+namespaces can share, so the name carries the release namespace the way the
+cluster-scoped RBAC name does.
+*/}}
+{{- define "llm-d-router.epp.endpointDiscovery.rbacName" -}}
+{{- printf "%s-discovery" (include "llm-d-router.rbac-unique-name" .) -}}
+{{- end -}}
+
+{{/*
 Endpoint discovery validations
 */}}
 {{- define "llm-d-router.validations.epp.endpointDiscovery" -}}

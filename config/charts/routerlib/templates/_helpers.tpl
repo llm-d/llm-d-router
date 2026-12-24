@@ -37,18 +37,26 @@ Router deployment name
 {{- end -}}
 
 {{/*
-Cluster RBAC unique name
+RBAC name that stays unique when releases of the same name run in different
+namespaces. Callers that render a quoted name use llm-d-router.cluster-rbac-name.
 */}}
-{{- define "llm-d-router.cluster-rbac-name" -}}
+{{- define "llm-d-router.rbac-unique-name" -}}
 {{- $release := include "llm-d-router.baseName" . }}
 {{- $ns := .Release.Namespace | default "default" | lower | trim }}
 {{- if and (le (len $release) 40) (le (len $ns) 40) }}
-{{- printf "%s-%s-epp" $release $ns | quote }}
+{{- printf "%s-%s-epp" $release $ns }}
 {{- else }}
-{{- /* Truncating alone would let two namespaces share one cluster-scoped name. */ -}}
+{{- /* Truncating alone would let two namespaces share one name. */ -}}
 {{- $hash := printf "%s/%s" $release $ns | sha256sum | trunc 8 }}
-{{- printf "%s-%s-%s-epp" ($release | trunc 40) ($ns | trunc 40) $hash | quote }}
+{{- printf "%s-%s-%s-epp" ($release | trunc 40) ($ns | trunc 40) $hash }}
 {{- end }}
+{{- end -}}
+
+{{/*
+Cluster RBAC unique name
+*/}}
+{{- define "llm-d-router.cluster-rbac-name" -}}
+{{- include "llm-d-router.rbac-unique-name" . | quote }}
 {{- end -}}
 
 {{/*

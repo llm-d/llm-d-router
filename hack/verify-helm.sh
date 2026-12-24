@@ -995,13 +995,13 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   forbid '--endpoint-target-ports' "${discovery_out}"
   require 'pluginRef: slice-discovery' "${discovery_out}"
   require 'type: endpointslice-discovery' "${discovery_out}"
-  require 'name: discovery-epp-discovery' "${discovery_out}"
+  require 'name: discovery-discovery-test-epp-discovery' "${discovery_out}"
   require 'resources: \["endpointslices"\]' "${discovery_out}"
   require 'resources: \["pods"\]' "${discovery_out}"
   forbid 'kind: InferencePool' "${discovery_out}"
   forbid 'kind: InferenceObjective' "${discovery_out}"
   # The plugin watches one namespace, so the Role and its binding belong there.
-  if ! awk 'BEGIN{RS="---"} /name: discovery-epp-discovery/ && !/namespace: model-servers/ {bad=1} END{exit bad}' "${discovery_out}"; then
+  if ! awk 'BEGIN{RS="---"} /name: discovery-discovery-test-epp-discovery/ && !/namespace: model-servers/ {bad=1} END{exit bad}' "${discovery_out}"; then
     echo "${chart}: the discovery Role and RoleBinding must live in the watched namespace"
     exit 1
   fi
@@ -1060,6 +1060,24 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   # Without the watched namespace the chart cannot scope the Role.
   expect_discovery_fail -f "${discovery_values}" \
     --set router.epp.pluginsConfig.plugins[0].parameters.namespace=null
+
+  # Two releases of the same name in different namespaces watch the same
+  # namespace, so the Role and RoleBinding they put there need distinct names.
+  for release_ns in collide-a collide-b; do
+    collide_out="${TEMP_DIR}/${chart}-discovery-${release_ns}.yaml"
+    "${HELM}" template router "${SCRIPT_ROOT}/config/charts/${chart}" --namespace "${release_ns}" \
+      -f "${discovery_values}" > "${collide_out}" \
+      || { echo "${chart}: discovery render for release namespace ${release_ns} failed"; exit 1; }
+    collide_name="router-${release_ns}-epp-discovery"
+    role_ns=$(NAME="${collide_name}" "${YQ}" -N 'select(.kind == "Role" and .metadata.name == strenv(NAME)) | .metadata.namespace' "${collide_out}")
+    binding=$(NAME="${collide_name}" "${YQ}" -N 'select(.kind == "RoleBinding" and .metadata.name == strenv(NAME)) | .metadata.namespace + " " + .roleRef.name + " " + .subjects[0].name + "@" + .subjects[0].namespace' "${collide_out}")
+    if [ "${role_ns}" != "model-servers" ] || [ "${binding}" != "model-servers ${collide_name} router-epp@${release_ns}" ]; then
+      echo "${chart}: discovery RBAC for release namespace ${release_ns} is wrong (Role namespace '${role_ns}', RoleBinding '${binding}')"
+      exit 1
+    fi
+    # The name that omits the release namespace collides with the other release.
+    forbid 'name: router-epp-discovery' "${collide_out}"
+  done
 
   echo "Endpoint discovery checks passed for ${chart}."
 done
