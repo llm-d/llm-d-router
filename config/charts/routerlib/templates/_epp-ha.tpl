@@ -252,7 +252,8 @@ from the stored release values rather than carrying one forward into the next up
   {{- end -}}
   {{- if ne $replicas 1 -}}
     {{- $fields := ternary "router.proxy.priorityRouting.primaryReplicas and router.proxy.priorityRouting.standbyReplicas" "provider.gke.preferredBackends.preferredReplicas and provider.gke.preferredBackends.defaultReplicas" (eq $mode "priority-routing") -}}
-    {{- fail (printf "router.epp.replicas=%d does not size the EPP StatefulSet of router.epp.haMode=%s. Set %s, and remove router.epp.replicas or set it to 1 for helm upgrade --reuse-values." $replicas $mode $fields) -}}
+    {{- /* The raw value, because a non-numeric one reads as 0 and would be reported as one. */ -}}
+    {{- fail (printf "router.epp.replicas=%v does not size the EPP StatefulSet of router.epp.haMode=%s. Set %s, and remove router.epp.replicas or set it to 1 for helm upgrade --reuse-values." $rawReplicas $mode $fields) -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}
