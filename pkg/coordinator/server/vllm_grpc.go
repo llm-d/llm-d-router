@@ -669,7 +669,7 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 			}
 			if cs, ok, err := decodeOptionalStringField(xargs, reqcommon.FieldCacheSalt); err != nil {
 				return false, err
-			} else if ok && cs != "" {
+			} else if ok && cs != "" && cacheSalt == "" {
 				cacheSalt = cs
 				hasKV = true
 			}
