@@ -126,6 +126,7 @@ var (
 	_ fwkplugin.Plugin                       = (*Screener)(nil)
 	_ fwkplugin.ConsumerPlugin               = (*Screener)(nil)
 	_ fwkrh.Screener                         = (*Screener)(nil)
+	_ fwkrh.ScreenPreviewer                  = (*Screener)(nil)
 	_ fwkrh.TrustedRoutingHeaderScreener     = (*Screener)(nil)
 	_ fwkrh.ResponseHeaderProcessor          = (*Screener)(nil)
 	_ fwkrh.ImmediateResponseHeaderProcessor = (*Screener)(nil)

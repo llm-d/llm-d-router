@@ -92,6 +92,16 @@ type Screener interface {
 	Screen(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint
 }
 
+// ScreenPreviewer is an optional interface for a Screener whose filtering can be previewed before the request is
+// admitted, when only the request's headers and the endpoints are known. PreviewScreen returns a subset of
+// endpoints that contains every endpoint Screen would keep, and must have no side effects: it records nothing, draws
+// nothing and stores nothing, because Screen still runs for the request after admission. A screener whose choice
+// depends on state it changes (for example a weighted draw) previews only the part that does not, or returns
+// endpoints unchanged.
+type ScreenPreviewer interface {
+	PreviewScreen(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint
+}
+
 // PreRequest is called by the director after a getting result from scheduling layer and
 // before a request is sent to the selected model server.
 // A non-nil error indicates the plugin could not complete its work; the director runs

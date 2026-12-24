@@ -1303,6 +1303,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Requests by terminal outcome. |
 | `llm_d_epp_flow_control_resumed_queue_size` | Gauge | `priority`, `inference_pool` | Resumed requests currently held in the queue. |
 | `llm_d_epp_flow_control_resumed_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Resumed requests by terminal outcome. |
+| `llm_d_epp_flow_control_decode_only_requests_total` | Counter | `class`, `outcome`, `inference_pool` | Conditional-decode probes submitted on decode capacity alone by `flowControl.decodeOnlyAdmission`. |
 | `llm_d_epp_flow_control_resumed_request_queue_duration_seconds` | Histogram | `priority`, `outcome`, `inference_pool` | Time resumed requests spend from queue entry to terminal outcome. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_flow_control_revocations_issued_total` | Counter | `priority`, `inference_pool` | In-flight revocations issued. |
 | `llm_d_epp_flow_control_revocations_total` | Counter | `outcome`, `inference_pool` | In-flight revocations by terminal outcome. |
@@ -1543,6 +1544,18 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Usage:** Measures resume dispatch rate vs. capacity rejections and TTL expiries. Rising
     `outcome="RejectedCapacity"` or `outcome="EvictedTTL"` indicates resumed traffic is saturating
     its band before capacity reopens.
+
+#### `llm_d_epp_flow_control_decode_only_requests_total`
+
+*   **Type:** Counter
+*   **Labels:** `class` (`short` or `cache_hit`), `outcome`, `inference_pool`
+*   **Description:** Conditional-decode probes that `flowControl.decodeOnlyAdmission` submitted to
+    Flow Control on decode capacity alone, incremented once per probe when the EPP finishes handling
+    it. `outcome` is `served` (forwarded to a decode worker), `miss` (answered as a cache miss, so the
+    request continues to prefill), `rejected` (not dispatched by Flow Control) or `error`.
+*   **Usage:** `outcome="miss"` measures misclassification: a probe admitted ahead of prefill that
+    still needed prefill. A high miss share for `class="cache_hit"` means the prefix estimate is
+    stale or the scheduler often picks an endpoint other than the one holding the prefix.
 
 #### `llm_d_epp_flow_control_resumed_request_queue_duration_seconds`
 

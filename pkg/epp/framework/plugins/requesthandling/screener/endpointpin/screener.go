@@ -36,7 +36,10 @@ import (
 // PluginType is the type of this plugin.
 const PluginType = "endpoint-pin-screener"
 
-var _ fwkrh.Screener = (*Screener)(nil)
+var (
+	_ fwkrh.Screener        = (*Screener)(nil)
+	_ fwkrh.ScreenPreviewer = (*Screener)(nil)
+)
 
 // Screener keeps only the endpoint whose <ip:port> equals the request's
 // x-llm-d-pin-host-port header.
@@ -63,6 +66,11 @@ func (s *Screener) WithName(name string) *Screener {
 // TypedName returns the typed name of the screener.
 func (s *Screener) TypedName() plugin.TypedName {
 	return s.typedName
+}
+
+// PreviewScreen implements fwkrh.ScreenPreviewer: Screen reads only the request's pin and has no side effects.
+func (s *Screener) PreviewScreen(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	return s.Screen(ctx, request, endpoints)
 }
 
 // Screen returns every endpoint when the request carries no pin. With a pin it

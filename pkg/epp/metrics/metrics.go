@@ -165,6 +165,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlRequestsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlResumedQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlResumedRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlDecodeOnlyRequestsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlResumedRequestQueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsIssuedTotal)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsTotal)
@@ -267,6 +268,7 @@ func Reset() {
 	llmdFlowControlRequestsTotal.Reset()
 	llmdFlowControlResumedQueueSize.Reset()
 	llmdFlowControlResumedRequestsTotal.Reset()
+	llmdFlowControlDecodeOnlyRequestsTotal.Reset()
 	llmdFlowControlResumedRequestQueueDuration.Reset()
 	llmdFlowControlRevocationsIssuedTotal.Reset()
 	llmdFlowControlRevocationsTotal.Reset()
@@ -1056,6 +1058,25 @@ func DecFlowControlResumedQueueSize(priority, inferencePool string) {
 // IncFlowControlResumedRequestsTotal increments the resumed request counter for a given outcome.
 func IncFlowControlResumedRequestsTotal(outcome, priority, inferencePool string) {
 	llmdFlowControlResumedRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
+}
+
+// Outcomes of IncFlowControlDecodeOnlyRequests.
+const (
+	// DecodeOnlyOutcomeServed is a probe forwarded to a decode worker.
+	DecodeOnlyOutcomeServed = "served"
+	// DecodeOnlyOutcomeMiss is a probe answered with a cache miss (204, or 412 without a gate plugin): its request
+	// continues to prefill.
+	DecodeOnlyOutcomeMiss = "miss"
+	// DecodeOnlyOutcomeRejected is a probe that Flow Control did not dispatch.
+	DecodeOnlyOutcomeRejected = "rejected"
+	// DecodeOnlyOutcomeError is a probe that failed after dispatch for another reason.
+	DecodeOnlyOutcomeError = "error"
+)
+
+// IncFlowControlDecodeOnlyRequests counts a conditional-decode probe submitted to Flow Control on decode capacity
+// alone, by its class and outcome.
+func IncFlowControlDecodeOnlyRequests(class, outcome, inferencePool string) {
+	llmdFlowControlDecodeOnlyRequestsTotal.WithLabelValues(class, outcome, inferencePool).Inc()
 }
 
 // RecordFlowControlResumedRequestQueueDuration records the queue residency duration of a resumed request.

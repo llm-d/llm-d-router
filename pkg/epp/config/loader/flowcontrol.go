@@ -76,6 +76,17 @@ func buildFlowControlConfig(
 	}
 
 	cfg := flowcontrol.NewConfig(ctrlCfg, registryConfig, usageLimitPolicy, bandSelectionPolicy)
+	if apiConfig != nil && apiConfig.DecodeOnlyAdmission != nil {
+		// The detector is resolved, and a missing one reported, with the rest of the configuration.
+		var detector fwkfc.SaturationDetector
+		if apiConfig.SaturationDetector != nil {
+			detector, _ = resolvePlugin[fwkfc.SaturationDetector](handle, apiConfig.SaturationDetector.PluginRef)
+		}
+		cfg.DecodeOnlyAdmission, err = buildDecodeOnlyAdmission(apiConfig.DecodeOnlyAdmission, handle, detector, usageLimitPolicy)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if apiConfig != nil && apiConfig.CrossReplica != nil {
 		cfg.CrossReplica, err = buildFlowControlCrossReplica(apiConfig.CrossReplica, handle)
 		if err != nil {

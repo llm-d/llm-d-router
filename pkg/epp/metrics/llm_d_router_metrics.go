@@ -714,6 +714,16 @@ var (
 		[]string{"outcome", "priority", "inference_pool"},
 	)
 
+	llmdFlowControlDecodeOnlyRequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_decode_only_requests_total",
+			Help: metricsutil.HelpMsgWithStability("Total number of conditional-decode probes submitted to Flow Control on decode capacity alone, "+
+				"by class and outcome.", compbasemetrics.ALPHA),
+		},
+		[]string{"class", "outcome", "inference_pool"},
+	)
+
 	llmdFlowControlResumedRequestQueueDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

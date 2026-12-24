@@ -517,6 +517,8 @@ Requests carrying `Prefer: if-available` (used by the coordinator's speculative 
 
 Deployments that do not declare any conditional-decode gate plugin still reject `Prefer: if-available` requests: the director rejects unclaimed conditional-decode requests with 412 Precondition Failed by default so a missing gate plugin surfaces as the coordinator's cache-miss fallback rather than a silent forward. The router counts this 412 as an error.
 
+With flow control on, a probe waits for admission like any other request, so it can wait while only the prefill stage is saturated even when the gate would forward it. `flowControl.decodeOnlyAdmission` (alpha, off by default) admits probes that are short, or that the prefix index estimates as cached, on decode capacity alone. It reads this plugin's `nonCachedTokens`, `promptTokens` and `prefixMatchInfoProducerName`; see the [flow control README](../pkg/epp/flowcontrol/README.md#decode-only-admission-of-conditional-decode-probes).
+
 Envoy answers a gRPC request with HTTP 200 and a gRPC status. A `Prefer: if-available` gRPC request that the router answers with 204 or 412 gets the status `FAILED_PRECONDITION` in place of the HTTP status.
 
 A minimal coordinator-topology configuration:
