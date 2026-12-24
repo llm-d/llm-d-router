@@ -27,10 +27,10 @@ import (
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 )
 
-// This file replays an observation stream through the scorer's prediction and
-// through the anchor scheme it replaced, and measures each against the median
-// latency observed at that load. The anchors are reconstructed here from the
-// deleted algorithm, over the same newest-100 window the observer used to keep.
+// This file compares the scorer's prediction with an anchor-style predictor: a
+// floor plus a P25 and a P50 latency, each carrying the mean load of the band
+// around it. Both are evaluated over the newest 100 observations and each
+// prediction is measured against the median latency observed at that load.
 
 type paritySample struct {
 	value float64
@@ -59,8 +59,8 @@ func parityTraffic(random *rand.Rand, n int, convex bool) []paritySample {
 	return out
 }
 
-// parityAnchors is the replaced scheme: floor, then P25 and P50 latency each with
-// the mean load of the band around it.
+// parityAnchors is the anchor-style predictor: floor, then P25 and P50 latency
+// each with the mean load of the band around it.
 type parityAnchors struct {
 	floor, lowValue, typicalValue float64
 	lowLoad, typicalLoad          float64
@@ -90,7 +90,7 @@ func parityReferenceAnchors(observations []paritySample) parityAnchors {
 	}
 }
 
-// parityPredictAnchors reproduces the deleted predictor: floor at zero load, a
+// parityPredictAnchors is the anchor-style predictor: floor at zero load, a
 // segment to the low anchor, then one to the typical anchor, extended past it.
 func parityPredictAnchors(a parityAnchors, cur float64) float64 {
 	useLow := a.typicalLoad-a.lowLoad >= 2.0 && a.typicalValue > a.lowValue && a.lowValue > a.floor && a.lowLoad > 0
@@ -177,12 +177,12 @@ func TestCurveParityWithAnchors(t *testing.T) {
 	tests := []struct {
 		name   string
 		convex bool
-		// tolerance bounds the mean relative difference from the anchor scheme on
-		// linear latency, where the two describe the same curve.
-		maxDelta float64
+		// maxAnchorDelta bounds the mean relative difference from the anchor
+		// predictor on linear latency, where the two describe the same curve.
+		maxAnchorDelta float64
 	}{
 		{"linear_latency", false, 0.10},
-		{"convex_latency", true, math.NaN()},
+		{"convex_latency", true, 0},
 	}
 
 	for _, tt := range tests {
@@ -218,7 +218,7 @@ func TestCurveParityWithAnchors(t *testing.T) {
 				delta*100, oldError*100, newError*100, compared)
 
 			if !tt.convex {
-				assert.Less(t, delta, tt.maxDelta, "mean prediction difference from the anchors on linear latency")
+				assert.Less(t, delta, tt.maxAnchorDelta, "mean prediction difference from the anchors on linear latency")
 				assert.Less(t, newError, 0.15, "bucket error against ground truth on linear latency")
 				assert.Less(t, oldError, 0.15, "anchor error against ground truth on linear latency")
 				return

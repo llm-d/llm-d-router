@@ -51,7 +51,7 @@ above the most-loaded bucket:   the last observed slope is extended
 backwards instead would predict a draining-but-still-loaded endpoint at its idle latency, so it would
 win every decision it appeared in.
 
-**Why the curve is flattened where it would fall.** A bucket measuring lower latency than a less-loaded one is noise, so its P50 is raised to the previous point before interpolating. Without this a real run's 0-1 bucket at 69 ms against a 1-2 bucket at 39 ms made an idle endpoint score 0 and one with a request in flight score 1.
+**Why the curve is fitted monotone.** A bucket measuring lower latency than a less-loaded one is noise, often the least-loaded bucket while the endpoint warms up. The bucket P50s are fitted to a non-decreasing curve by weighted isotonic regression (pool-adjacent-violators) with each bucket's `Requests` as weight, so the curve reacts to load without pinning every later point to the noisiest early bucket.
 
 **Why a narrow segment is not interpolated across.** Two buckets separated by less than
 `minInflightGap` slope on noise, so the nearer bucket's P50 stands in for the slope.

@@ -81,19 +81,20 @@ workload never reaches cost nothing: the sketch is allocated on first use.
 `MeanLoad` of 6, and the scorer interpolates on that, not on the nominal range.
 
 **Decay replaces timestamps.** Every flush multiplies each bucket's mass and sketch counts by
-`0.5^(intervalDuration / decayHalfLife)`, so recent traffic dominates without storing a timestamp per
+`0.5^(elapsed / decayHalfLife)`, so recent traffic dominates without storing a timestamp per
 observation. A bucket whose mass falls below the prune floor is released. The half-life is the one
 parameter that must come from the deployment: the effective observation count of a decayed window is
 roughly `1.44 x requests-per-minute-per-endpoint x halfLife`, so a half-life that is too short leaves
 every bucket below the publish threshold.
 
-**Nothing is lost on a sparse endpoint.** Buckets divide the same traffic, so a window too sparse to
-fill any single bucket can still answer from `Overall`, the merged view of every observation. It is
-gated at `minObservations`, the threshold a window without buckets would have used, so an endpoint
-that calibrated before still calibrates.
+**A sparse endpoint answers from `Overall`.** Buckets divide the same traffic, so a window too sparse
+to fill any single bucket can still answer from `Overall`, the merged view of every observation. It is
+gated at `minObservations`; an endpoint whose merged view has that much mass is trusted on its P50.
 
-**The floor is long-term.** Each flush that publishes an `Overall` adds its P10 to a bounded history,
-and the published `Floor` is a low percentile of that history. It outlives a lull in which the window
+**The floor is long-term.** Each flush that publishes an `Overall` contributes its P10 to a bounded
+history, at most one sample per 10 seconds, and the published `Floor` is a low percentile of that
+history. The oldest sample is dropped once 128 are held, so the floor reaches back about twenty
+minutes and follows an endpoint that becomes permanently slower. It outlives a lull in which the window
 itself decays: an endpoint that has already calibrated does not read cold again after going briefly
 idle.
 
@@ -138,7 +139,7 @@ accuracy a 128-bin cap turned the TTFT p50 into an 81% error once a 30 s outlier
 | Parameter | Default | Description |
 |---|---|---|
 | `intervalDuration` | `1s` | How often the window decays and publishes. Rounded to the datalayer's tick |
-| `decayHalfLife` | `2m` | Time for an observation to lose half its weight. The default reproduces the three-minute retention a fixed window provided. **Calibrate it** to the measured per-endpoint request rate; see [The window](#the-window) |
+| `decayHalfLife` | `2m` | Time for an observation to lose half its weight. The default matches the older window's retention only at low per-endpoint rates. **Calibrate it** to the measured per-endpoint request rate; see [The window](#the-window) |
 | `tokensInFlightCeiling` | `65536` | Highest token edge; edges double from 1k up to it. Must be `>= 1024` |
 | `requestsInFlightCeiling` | `64` | Highest request edge; edges double from 1 up to it. Must be `>= 1` |
 | `minObservations` | `10` | Decayed mass `Overall` needs before it is published |

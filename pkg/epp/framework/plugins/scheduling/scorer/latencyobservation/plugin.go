@@ -181,18 +181,18 @@ type eval struct {
 // independent of any prediction.
 //
 // One published bucket counts as a baseline: an endpoint whose load stays inside
-// one doubling bucket is trusted on that bucket's P50, which is what the anchor
-// scheme did once an endpoint had enough recent observations.
+// one doubling bucket is trusted on that bucket's P50. An endpoint whose buckets
+// are all below BucketThreshold is trusted on the merged view when that view has
+// enough mass.
 //
 // The floor is the snapshot's long-term service floor, gated on the cumulative
 // observation count so an endpoint that has already calibrated does not read cold
-// again after a brief lull. The curve is trusted once two buckets are published,
-// since one bucket cannot express a slope.
+// again after a brief lull.
 func calibration(m *attrlatency.LoadBuckets) (floor float64, hasFloor, hasBaseline bool) {
 	if m == nil || m.Floor <= 0 || float64(m.TotalRequests) < m.CalibrationThreshold {
 		return 0, false, false
 	}
-	return m.Floor, true, len(m.Buckets) >= 1
+	return m.Floor, true, len(m.Buckets) >= 1 || m.Overall.Requests >= m.CalibrationThreshold
 }
 
 // Score ranks endpoints by predicted TTFT, min-max normalized so the lowest
@@ -324,16 +324,15 @@ func (s *Scorer) read(endpoint fwksched.Endpoint) (percentiles *attrlatency.Load
 // The curve's points are the (MeanLoad, P50) pairs the buckets publish, so a
 // bucket whose observations arrived unevenly contributes the load it actually saw
 // rather than its nominal range. A single bucket has no slope, and an endpoint with
-// no buckets is predicted from the merged view, which is the shape this scorer
-// consumed before the observer bucketed.
+// no published bucket is predicted from the merged view.
 func (s *Scorer) predict(m *attrlatency.LoadBuckets, floor, cur float64) (pred float64) {
-	// The curve must not predict a faster endpoint as load rises: a bucket
-	// measuring lower latency than a less-loaded one is noise, so its value is
-	// raised to the previous point. Without this a real run's 0-1 bucket at 69 ms
-	// against a 1-2 bucket at 39 ms made an idle endpoint score 0 and one with a
-	// request in flight score 1.
+	// The curve must not predict a faster endpoint as load rises. A noisy bucket,
+	// often the least-loaded one while the endpoint warms up, is fitted by
+	// weighted isotonic regression over the bucket P50s so the curve stays
+	// non-decreasing without pinning every later point to the noisiest early one.
 	var scratch [16]attrlatency.BucketPercentiles
-	curve := monotoneCurve(m.Buckets, scratch[:0])
+	var blocks [16]pavBlock
+	curve := isotonicCurve(m.Buckets, scratch[:0], blocks[:0])
 	if len(curve) == 0 {
 		return max(m.Overall.P50, floor)
 	}
@@ -365,21 +364,57 @@ func (s *Scorer) predict(m *attrlatency.LoadBuckets, floor, cur float64) (pred f
 	return max(s.interpolate(curve[last-1], curve[last], cur), floor)
 }
 
-// monotoneCurve returns the curve with P50 made non-decreasing in load, dropping a
-// bucket whose mean load is not above the previous one's. out is a scratch slice so
-// the hot path does not allocate.
-func monotoneCurve(buckets []attrlatency.BucketPercentiles, out []attrlatency.BucketPercentiles) []attrlatency.BucketPercentiles {
+// pavBlock is one pooled block of the isotonic regression: the weighted sum of
+// P50, the weight, and how many buckets it covers.
+type pavBlock struct {
+	sumWeighted float64
+	sumWeight   float64
+	count       int
+}
+
+// isotonicCurve fits the bucket P50s to a non-decreasing curve in load by
+// weighted isotonic regression (pool-adjacent-violators), with each bucket's
+// Requests as its weight. A bucket whose mean load is not above the previous
+// one's is dropped. out and blocks are scratch slices so the hot path does not
+// allocate.
+func isotonicCurve(buckets []attrlatency.BucketPercentiles, out []attrlatency.BucketPercentiles, blocks []pavBlock) []attrlatency.BucketPercentiles {
+	out = out[:0]
 	for _, bucket := range buckets {
-		if len(out) > 0 {
-			prev := out[len(out)-1]
-			if bucket.MeanLoad <= prev.MeanLoad {
-				continue
-			}
-			if bucket.P50 < prev.P50 {
-				bucket.P50 = prev.P50
-			}
+		if len(out) > 0 && bucket.MeanLoad <= out[len(out)-1].MeanLoad {
+			continue
 		}
 		out = append(out, bucket)
+	}
+
+	blocks = blocks[:0]
+	for _, bucket := range out {
+		weight := bucket.Requests
+		if weight <= 0 {
+			weight = 1
+		}
+		blocks = append(blocks, pavBlock{sumWeighted: weight * bucket.P50, sumWeight: weight, count: 1})
+		for len(blocks) >= 2 {
+			last := blocks[len(blocks)-1]
+			prev := blocks[len(blocks)-2]
+			if prev.sumWeighted/prev.sumWeight <= last.sumWeighted/last.sumWeight {
+				break
+			}
+			blocks = blocks[:len(blocks)-2]
+			blocks = append(blocks, pavBlock{
+				sumWeighted: prev.sumWeighted + last.sumWeighted,
+				sumWeight:   prev.sumWeight + last.sumWeight,
+				count:       prev.count + last.count,
+			})
+		}
+	}
+
+	index := 0
+	for _, block := range blocks {
+		mean := block.sumWeighted / block.sumWeight
+		for range block.count {
+			out[index].P50 = mean
+			index++
+		}
 	}
 	return out
 }

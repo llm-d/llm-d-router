@@ -39,10 +39,10 @@ func TestGeometricEdges(t *testing.T) {
 		ceiling int64
 		want    []int64
 	}{
-		{"request axis doubles from one", 1, 64, []int64{0, 1, 2, 4, 8, 16, 32, 64}},
-		{"token axis doubles from one thousand", 1024, 65536, []int64{0, 1024, 2048, 4096, 8192, 16384, 32768, 65536}},
-		{"ceiling equal to the first step", 1, 1, []int64{0, 1}},
-		{"ceiling below the first step collapses to the origin", 1024, 512, []int64{0}},
+		{"request_axis_doubles_from_one", 1, 64, []int64{0, 1, 2, 4, 8, 16, 32, 64}},
+		{"token_axis_doubles_from_one_thousand", 1024, 65536, []int64{0, 1024, 2048, 4096, 8192, 16384, 32768, 65536}},
+		{"ceiling_equal_to_the_first_step", 1, 1, []int64{0, 1}},
+		{"ceiling_below_the_first_step_collapses_to_the_origin", 1024, 512, []int64{0}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -59,12 +59,12 @@ func TestLoadWindowIndexOf(t *testing.T) {
 		load int64
 		want int
 	}{
-		{"zero load takes the first bucket", 0, 0},
-		{"negative load takes the first bucket", -5, 0},
-		{"on an edge belongs to the bucket above it", 1, 1},
-		{"between edges takes the lower bucket", 3, 2},
-		{"on the ceiling belongs to the last bucket", 16, 5},
-		{"above the ceiling belongs to the open last bucket", 1000, 5},
+		{"zero_load_takes_the_first_bucket", 0, 0},
+		{"negative_load_takes_the_first_bucket", -5, 0},
+		{"on_an_edge_belongs_to_the_bucket_above_it", 1, 1},
+		{"between_edges_takes_the_lower_bucket", 3, 2},
+		{"on_the_ceiling_belongs_to_the_last_bucket", 16, 5},
+		{"above_the_ceiling_belongs_to_the_open_last_bucket", 1000, 5},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

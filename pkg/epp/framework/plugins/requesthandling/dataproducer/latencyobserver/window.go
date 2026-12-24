@@ -53,14 +53,11 @@ const (
 
 	// floorHistorySize bounds the P10 samples the service floor is drawn from.
 	// The oldest sample is dropped when full, so the history spans a fixed time
-	// window and the floor follows an endpoint that became permanently slower
-	// instead of holding the best minute it ever saw.
+	// window and the floor follows an endpoint that becomes permanently slower.
 	floorHistorySize = 128
 
 	// floorHistoryInterval is the shortest spacing between two floor-history
-	// samples. Sampling every flush filled the history in about a minute at one
-	// flush per second, after which the floor froze at the best minute ever seen
-	// and could not follow an endpoint that became slower. One sample per ten
+	// samples, so the history spans time rather than flushes. One sample per ten
 	// seconds gives a history of about twenty minutes.
 	floorHistoryInterval = 10 * time.Second
 
@@ -218,10 +215,9 @@ func (w *loadWindow) snapshot(axis attrlatency.LoadAxis, minMass, bucketMin floa
 	return snapshot
 }
 
-// recordFloor adds one flush's P10 to the floor history, dropping the slowest
-// sample once the history is full so the floor tracks the endpoint at its best.
-// A sample is taken at most once per floorHistoryInterval, so the history spans
-// time rather than flushes.
+// recordFloor adds one flush's P10 to the floor history, dropping the oldest
+// sample once the history is full. A sample is taken at most once per
+// floorHistoryInterval, so the history spans time rather than flushes.
 func (w *loadWindow) recordFloor(p10 float64, now time.Time) {
 	if p10 <= 0 {
 		return

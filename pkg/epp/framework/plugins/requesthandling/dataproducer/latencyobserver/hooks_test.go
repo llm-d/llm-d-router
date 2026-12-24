@@ -149,8 +149,8 @@ func TestRequestAbandoned(t *testing.T) {
 		name    string
 		produce bool
 	}{
-		{name: "releases the pin written by Produce", produce: true},
-		{name: "is safe when Produce never ran", produce: false},
+		{name: "releases_the_pin_written_by_produce", produce: true},
+		{name: "is_safe_when_produce_never_ran", produce: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
