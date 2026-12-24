@@ -676,6 +676,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	}()
 
 	prefill, decode, interleaved := partitionEndpoints(pool)
+	prefillOnly := prefill
 
 	// Interleaved pods serve both stages, so they contribute capacity to both pools,
 	// mirroring how the scheduling filters route requests.
@@ -704,7 +705,11 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			}
 			continue
 		}
-		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
+		stageCtx := flowcontrol.WithSaturationStage(ctx, part.name)
+		if part.name == flowcontrol.SaturationStageDecode {
+			stageCtx = flowcontrol.WithUpstreamEndpoints(stageCtx, prefillOnly)
+		}
+		stageSat := p.saturationDetector.Saturation(stageCtx, part.endpoints)
 		metrics.RecordFlowControlPoolSaturation(p.poolName, part.name, stageSat)
 		if stageSat > saturation {
 			saturation = stageSat

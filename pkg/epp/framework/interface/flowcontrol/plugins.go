@@ -179,6 +179,21 @@ func SaturationStageFromContext(ctx context.Context) string {
 	return stage
 }
 
+type upstreamEndpointsKey struct{}
+
+// WithUpstreamEndpoints returns a context carrying the endpoints that serve only the stage before
+// the one a SaturationDetector.Saturation call evaluates. For the decode stage these are the
+// prefill-only endpoints. Endpoints that serve both stages are part of the evaluated endpoints.
+func WithUpstreamEndpoints(ctx context.Context, endpoints []datalayer.Endpoint) context.Context {
+	return context.WithValue(ctx, upstreamEndpointsKey{}, endpoints)
+}
+
+// UpstreamEndpointsFromContext returns the endpoints set by WithUpstreamEndpoints, or nil.
+func UpstreamEndpointsFromContext(ctx context.Context) []datalayer.Endpoint {
+	endpoints, _ := ctx.Value(upstreamEndpointsKey{}).([]datalayer.Endpoint)
+	return endpoints
+}
+
 // DispatchReservationTracker closes the observation gap between flow-control dispatch and the
 // request lifecycle hooks that publish in-flight load. A reservation is created immediately
 // before a request is released from the flow-control queue and removed after PreRequest hooks
