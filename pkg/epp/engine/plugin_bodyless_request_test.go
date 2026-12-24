@@ -20,6 +20,8 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -103,6 +105,12 @@ func (h inTreeHandle) Plugin(name string) fwkplugin.Plugin {
 func TestInTreePluginsHandleBodylessRequest(t *testing.T) {
 	// k8s-peer-discovery rejects a namespace parameter that differs from NAMESPACE.
 	t.Setenv("NAMESPACE", "default")
+	// predicted-latency-producer sends requests to its servers when it is built,
+	// whatever predictInProduce is.
+	predictor := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(predictor.Close)
+	t.Setenv("TRAINING_SERVER_URL", predictor.URL)
+	t.Setenv("PREDICTION_SERVER_URL", predictor.URL)
 	pluginTypes := slices.Sorted(maps.Keys(snapshotInTreeRegistryMetadata(t)))
 	require.Subset(t, pluginTypes, slices.Collect(maps.Keys(bodylessTestParameters)))
 
