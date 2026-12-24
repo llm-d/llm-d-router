@@ -458,5 +458,5 @@ func BenchmarkPeerDeparture(b *testing.B) {
 func joinPeer(s *P2PSyncer, replica string, now time.Time) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	s.acceptPeerStreamLocked(replica, replica, 1, true, now)
+	s.acceptPeerStreamLocked(linkProtocolV2, replica, replica, 1, true, now)
 }

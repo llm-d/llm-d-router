@@ -614,6 +614,31 @@ histogram_quantile(0.99, sum by (le) (rate(llm_d_epp_cross_replica_publish_cycle
 These metrics cover the publish side only. How old the peer values a replica reads are depends
 on the syncer and is not reported.
 
+#### P2P syncer traffic, drops and links
+
+The Alpha metrics below cover the links from this replica to its peers and what it drops on
+receive. `protocol` is `v1` or `v2`. Every counter series starts at zero when the plugin loads.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_p2p_syncer_sent_messages_total` | Counter | `protocol` | Messages sent to peers, including heartbeats, resends and repair pages. The `v2` `Hello` and `Leaving` are not counted. |
+| `llm_d_epp_p2p_syncer_sent_bytes_total` | Counter | `protocol` | Bytes of those messages. |
+| `llm_d_epp_p2p_syncer_drops_total` | Counter | `protocol`, `reason` | `queue_full`: a message not queued for one peer because its send queue is full. `max_peers`: a message or `v2` stream from a replica beyond the tracked peers. `endpoint_limit`: a received endpoint that `maxEntriesPerKey` evicted from a state key or kept out of a full one, again with each refresh. `sequence_window_limit`, `sequence_peer_limit` and `sequence_total_limit`: a received `v2` window over the per-window, per-peer or total memory limit. |
+| `llm_d_epp_p2p_syncer_resends_total` | Counter | `protocol` | Resends of the published state to one peer, one each time its link connects. |
+| `llm_d_epp_p2p_syncer_peer_links` | Gauge | `state` | Links to discovered peers. `state` is `connected` (stream open) or `disconnected`. |
+| `llm_d_epp_p2p_syncer_max_peer_queued_bytes` | Gauge | none | Most bytes queued for one peer. |
+
+The [plugin README](../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/README.md) lists the
+limits. The log line of a drop names the peer, or for `endpoint_limit` the state key.
+
+A full queue does not fail the publish: `llm_d_epp_cross_replica_publishes_total` counts it as
+`success`. The queue of a disconnected peer fills too, and the resend replaces those messages when
+the link connects, so read `queue_full` together with `peer_links`.
+
+```promql
+sum by (pod, reason) (rate(llm_d_epp_p2p_syncer_drops_total[5m])) > 0
+```
+
 #### P2P syncer v2 sequenced lag and repair
 
 The Alpha metrics below cover windows exchanged over links that negotiate

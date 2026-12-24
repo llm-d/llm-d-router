@@ -50,7 +50,9 @@ func gatherSequenced(t *testing.T, reg *prometheus.Registry) map[string]float64 
 	values := map[string]float64{}
 	for _, family := range families {
 		name, ok := strings.CutPrefix(family.GetName(), "llm_d_epp_p2p_syncer_sequenced_")
-		require.True(t, ok)
+		if !ok {
+			continue
+		}
 		for _, metric := range family.GetMetric() {
 			if name == "repair_pages_sent_total" {
 				require.Empty(t, metric.GetLabel())

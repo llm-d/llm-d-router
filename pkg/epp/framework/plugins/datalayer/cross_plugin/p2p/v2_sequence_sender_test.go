@@ -1390,7 +1390,7 @@ func TestV2SequenceSenderSmallFrameFallsBackToSnapshot(t *testing.T) {
 	srv := newRecordingV2Server(t, "small", 4096,
 		v2pb.Capability_CAPABILITY_SNAPSHOTS, v2pb.Capability_CAPABILITY_SEQUENCED)
 	a := newV2Replica(t, "a", "127.0.0.1:0")
-	require.NoError(t, registerSequencedMetrics(prometheus.NewRegistry(), a.syncer))
+	require.NoError(t, registerMetrics(prometheus.NewRegistry(), a.syncer))
 	a.peers.set(peerOf("small", srv.address()))
 	waitLinkCap(t, a, "small", v2CapSnapshot)
 

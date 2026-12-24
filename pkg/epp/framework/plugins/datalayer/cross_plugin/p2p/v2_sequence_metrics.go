@@ -72,11 +72,15 @@ var (
 	}
 )
 
-func registerSequencedMetrics(reg prometheus.Registerer, s *P2PSyncer) error {
+func registerMetrics(reg prometheus.Registerer, s *P2PSyncer) error {
 	if reg == nil {
 		return nil
 	}
-	for _, collector := range []prometheus.Collector{seqRepairDuration, seqRepairsRequested, seqRepairRequestsHandled, seqRepairPagesSent, seqStateCollector} {
+	createSeries()
+	for _, collector := range []prometheus.Collector{
+		sentMessages, sentBytes, drops, resends, linkCollector,
+		seqRepairDuration, seqRepairsRequested, seqRepairRequestsHandled, seqRepairPagesSent, seqStateCollector,
+	} {
 		if err := reg.Register(collector); err != nil {
 			var registered prometheus.AlreadyRegisteredError
 			if errors.As(err, &registered) && registered.ExistingCollector == collector {
@@ -113,6 +117,12 @@ func (c *sequencedStateCollector) unregister(s *P2PSyncer) {
 	c.mu.Unlock()
 }
 
+func (c *sequencedStateCollector) live() []*P2PSyncer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Collect(maps.Keys(c.syncers))
+}
+
 func (c *sequencedStateCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.laggingDesc
 	ch <- c.maxLagDesc
@@ -126,12 +136,9 @@ type sequenceCounts struct {
 }
 
 func (c *sequencedStateCollector) Collect(ch chan<- prometheus.Metric) {
-	c.mu.Lock()
-	live := slices.Collect(maps.Keys(c.syncers))
-	c.mu.Unlock()
 	totals := map[fwkdl.StateKey]sequenceCounts{}
 	largest := 0
-	for _, s := range live {
+	for _, s := range c.live() {
 		counts, peak := s.snapshotSequencedState()
 		largest = max(largest, peak)
 		for key, n := range counts {

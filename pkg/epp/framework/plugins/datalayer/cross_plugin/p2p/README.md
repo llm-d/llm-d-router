@@ -312,4 +312,5 @@ retransmits on the open connection, which can take several seconds.
 
 - [Plugins Index](../../../README.md)
 - [Peer Discovery](../../../../../../../docs/peer-discovery.md)
+- [Traffic, drop and link metrics](../../../../../../../docs/metrics.md#p2p-syncer-traffic-drops-and-links)
 - [Sequenced lag and repair metrics](../../../../../../../docs/metrics.md#p2p-syncer-v2-sequenced-lag-and-repair)

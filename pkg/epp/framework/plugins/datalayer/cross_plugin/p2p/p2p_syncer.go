@@ -418,7 +418,7 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 		s.maxEntriesPerKey = cfg.MaxEntriesPerKey
 	}
 	if handle != nil {
-		if err := registerSequencedMetrics(handle.Metrics(), s); err != nil {
+		if err := registerMetrics(handle.Metrics(), s); err != nil {
 			s.close()
 			return nil, err
 		}
@@ -803,6 +803,7 @@ func (s *P2PSyncer) enqueueFrameToLink(link *peerLink, q *linkQueue, maxBytes in
 }
 
 func (s *P2PSyncer) logQueueFull(link *peerLink) {
+	s.countDrops(link.protocol(), dropQueueFull, 1)
 	s.queueFullLog.Do(func() {
 		ctrl.LoggerFrom(s.ctx).Error(errors.New("send queue full"), "p2p-syncer: dropped a message", "peer", link.id.String())
 	})
@@ -942,7 +943,7 @@ func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq ui
 	}
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	accepted, active, registered := s.acceptPeerStreamLocked(env.Replica, env.Pod, streamSeq, register, now)
+	accepted, active, registered := s.acceptPeerStreamLocked(linkProtocolV1, env.Replica, env.Pod, streamSeq, register, now)
 	if !accepted || !active {
 		return active, registered
 	}
@@ -955,12 +956,12 @@ func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq ui
 	var ids [16]string
 	changed := ids[:0]
 	for endpointID, raw := range env.Values {
-		if s.applyValueLocked(key, env.Replica, ks, byEndpoint, endpointID, raw, now) {
+		if s.applyValueLocked(linkProtocolV1, key, env.Replica, ks, byEndpoint, endpointID, raw, now) {
 			changed = append(changed, endpointID)
 		}
 	}
 	changed = s.applyDeletesLocked(env.Replica, byEndpoint, env.Deleted, now, changed)
-	s.evictOverLimitLocked(key, byEndpoint)
+	s.evictOverLimitLocked(linkProtocolV1, key, byEndpoint)
 	s.refreshAggregatesLocked(key, changed)
 	return true, registered
 }
@@ -968,7 +969,7 @@ func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq ui
 // acceptPeerStreamLocked checks stream ordering and maxPeers capacity under
 // recvMu. It returns active=false when streamSeq is superseded, and
 // accepted=false when the peer is dropped due to maxPeers.
-func (s *P2PSyncer) acceptPeerStreamLocked(replica, pod string, streamSeq uint64, register bool, now time.Time) (accepted, active, registered bool) {
+func (s *P2PSyncer) acceptPeerStreamLocked(protocol int32, replica, pod string, streamSeq uint64, register bool, now time.Time) (accepted, active, registered bool) {
 	if streamSeq > 0 {
 		watermark := s.evictedStreamSeq
 		if st := s.peerStreams[replica]; st != nil {
@@ -981,6 +982,7 @@ func (s *P2PSyncer) acceptPeerStreamLocked(replica, pod string, streamSeq uint64
 	peer, ok := s.peers[replica]
 	if !ok {
 		if len(s.peers) >= maxPeers {
+			s.countDrops(protocol, dropMaxPeers, 1)
 			s.peerLimitLog.Do(func() {
 				ctrl.LoggerFrom(s.ctx).Error(fmt.Errorf("more than %d peer replicas", maxPeers),
 					"p2p-syncer: dropped a message", "pod", pod, "replica", replica)
@@ -1093,6 +1095,7 @@ func (s *P2PSyncer) ensureReceivedLocked(key fwkdl.StateKey) map[string]received
 // refreshes the aggregate after deletes and eviction, so that readers never
 // see a value the same message removes.
 func (s *P2PSyncer) applyValueLocked(
+	protocol int32,
 	key fwkdl.StateKey,
 	replica string,
 	ks *keySpec,
@@ -1116,7 +1119,7 @@ func (s *P2PSyncer) applyValueLocked(
 		}
 		return false
 	}
-	if _, sequenced := ks.prototype.(fwkdl.SequencedValue); sequenced && s.deferNewEndpointLocked(key, byEndpoint, endpointID) {
+	if _, sequenced := ks.prototype.(fwkdl.SequencedValue); sequenced && s.deferNewEndpointLocked(protocol, key, byEndpoint, endpointID) {
 		return false
 	}
 	value, err := crossreplica.DecodeValue(raw, ks.prototype)
@@ -1142,13 +1145,14 @@ func (s *P2PSyncer) applyValueLocked(
 // refresh of an evicted window would request a repair from its base. The peer's
 // next refresh is admitted once an endpoint expires or is deleted. recvMu must
 // be held.
-func (s *P2PSyncer) deferNewEndpointLocked(key fwkdl.StateKey, byEndpoint map[string]receivedEndpoint, endpointID string) bool {
+func (s *P2PSyncer) deferNewEndpointLocked(protocol int32, key fwkdl.StateKey, byEndpoint map[string]receivedEndpoint, endpointID string) bool {
 	if len(byEndpoint) < s.maxEntriesPerKey {
 		return false
 	}
 	if _, held := byEndpoint[endpointID]; held {
 		return false
 	}
+	s.countDrops(protocol, dropEndpointLimit, 1)
 	s.entryLimitLog.Do(func() {
 		ctrl.LoggerFrom(s.ctx).Error(fmt.Errorf("already %d endpoints under one state key", s.maxEntriesPerKey),
 			"p2p-syncer: deferred a new endpoint", "key", string(key), "endpoint", endpointID)
@@ -1162,7 +1166,7 @@ func (s *P2PSyncer) deferNewEndpointLocked(key fwkdl.StateKey, byEndpoint map[st
 // frees 1/16 of the limit, so that values arriving at the limit do not each
 // scan the whole map. Sequenced keys never exceed the limit, so the evicted
 // values hold no sequenced bytes to release. recvMu must be held.
-func (s *P2PSyncer) evictOverLimitLocked(key fwkdl.StateKey, byEndpoint map[string]receivedEndpoint) {
+func (s *P2PSyncer) evictOverLimitLocked(protocol int32, key fwkdl.StateKey, byEndpoint map[string]receivedEndpoint) {
 	if len(byEndpoint) <= s.maxEntriesPerKey {
 		return
 	}
@@ -1183,6 +1187,7 @@ func (s *P2PSyncer) evictOverLimitLocked(key fwkdl.StateKey, byEndpoint map[stri
 		delete(byEndpoint, c.endpointID)
 		s.refreshAggregateLocked(key, c.endpointID)
 	}
+	s.countDrops(protocol, dropEndpointLimit, len(evicted))
 	s.entryLimitLog.Do(func() {
 		ctrl.LoggerFrom(s.ctx).Error(fmt.Errorf("more than %d endpoints under one state key", s.maxEntriesPerKey),
 			"p2p-syncer: evicted peer values", "key", string(key), "evicted", len(evicted))
@@ -1433,6 +1438,7 @@ func (s *P2PSyncer) dial(id types.NamespacedName, address string, now time.Time)
 			grpc.MaxCallSendMsgSize(maxV2MessageBytes),
 			grpc.MaxCallRecvMsgSize(maxV2MessageBytes),
 		),
+		grpc.WithStreamInterceptor(s.countSends),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: keepaliveTime, Timeout: keepaliveTimeout, PermitWithoutStream: true}),
 		grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff:           backoff.Config{BaseDelay: 50 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: redialMaxDelay},
@@ -1534,6 +1540,9 @@ func (s *P2PSyncer) syncLink(stream grpc.ClientStream, link *peerLink) error {
 	q := link.queue.Load()
 	if q.protocol == linkProtocolV2 && s.isLeaving() {
 		return nil
+	}
+	if s.metricsEnabled {
+		resends.WithLabelValues(protocolLabels[q.protocol]).Inc()
 	}
 	now := time.Now()
 	var deletes [][]byte
