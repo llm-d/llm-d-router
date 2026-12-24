@@ -393,8 +393,8 @@ func (s *Session) write(records []Record) {
 		return
 	}
 	if size > cap(s.buf) {
-		// append could leave a capacity above MaxBytes.
-		grown := make([]byte, len(s.buf), max(size, min(2*cap(s.buf), int(s.cfg.MaxBytes))))
+		// append could leave a capacity above DefaultMaxBytes.
+		grown := make([]byte, len(s.buf), max(size, min(2*cap(s.buf), DefaultMaxBytes)))
 		copy(grown, s.buf)
 		s.buf = grown
 	}
