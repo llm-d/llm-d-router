@@ -28,6 +28,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	approxprefixconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/constants"
 )
 
 // HashSchemePrefixHash names block hashes computed by
@@ -38,11 +40,23 @@ const HashSchemePrefixHash = "prefixhash"
 const (
 	DefaultSampleRate = 1.0
 	DefaultDuration   = 5 * time.Minute
-	DefaultMaxBytes   = 50 << 20
+	// DefaultMaxBytes is also the most a capture may hold.
+	DefaultMaxBytes = 50 << 20
 	// DefaultBlockSize is the approximate prefix producer's default block
 	// size, so that with the producer's defaults a record holds the hashes
 	// the producer matched.
 	DefaultBlockSize = 64
+	// DefaultPrefixProducer is the producer that plugins read when they name
+	// none.
+	DefaultPrefixProducer = approxprefixconstants.ApproxPrefixCachePluginType
+)
+
+// Limits on what one start request can ask for.
+const (
+	MaxDuration = time.Hour
+	// MinBlockSize is vLLM's default block size. Each block of a prompt costs
+	// a hash on the request path.
+	MinBlockSize = 16
 )
 
 // Reasons a capture stops, as Status reports them.
@@ -71,14 +85,18 @@ var ErrRunning = errors.New("a capture is running")
 type Config struct {
 	// SampleRate is the fraction of scheduling decisions recorded, in (0, 1].
 	SampleRate float64
-	// Duration stops the capture once it has run this long.
+	// Duration stops the capture once it has run this long, at most
+	// MaxDuration.
 	Duration time.Duration
 	// MaxBytes stops the capture when the next decision's records would take
-	// its NDJSON past this many bytes.
+	// its NDJSON past this many bytes, at most DefaultMaxBytes.
 	MaxBytes int64
 	// BlockSize is the length, in tokens, of the prompt blocks the records'
-	// hashes cover.
+	// hashes cover, at least MinBlockSize.
 	BlockSize int
+	// PrefixProducer names the prefix producer whose match on the picked
+	// endpoint a record holds as its predicted cached tokens.
+	PrefixProducer string
 }
 
 func (c Config) withDefaults() (Config, error) {
@@ -94,15 +112,18 @@ func (c Config) withDefaults() (Config, error) {
 	if c.BlockSize == 0 {
 		c.BlockSize = DefaultBlockSize
 	}
+	if c.PrefixProducer == "" {
+		c.PrefixProducer = DefaultPrefixProducer
+	}
 	switch {
 	case math.IsNaN(c.SampleRate) || c.SampleRate <= 0 || c.SampleRate > 1:
 		return c, fmt.Errorf("sample rate %v is not in (0, 1]", c.SampleRate)
-	case c.Duration < 0:
-		return c, fmt.Errorf("duration %v is negative", c.Duration)
-	case c.MaxBytes < 0:
-		return c, fmt.Errorf("max bytes %d is negative", c.MaxBytes)
-	case c.BlockSize < 0:
-		return c, fmt.Errorf("block size %d is negative", c.BlockSize)
+	case c.Duration < 0 || c.Duration > MaxDuration:
+		return c, fmt.Errorf("duration %v is not in (0, %v]", c.Duration, MaxDuration)
+	case c.MaxBytes < 0 || c.MaxBytes > DefaultMaxBytes:
+		return c, fmt.Errorf("max bytes %d is not in (0, %d]", c.MaxBytes, DefaultMaxBytes)
+	case c.BlockSize < MinBlockSize:
+		return c, fmt.Errorf("block size %d is below %d tokens", c.BlockSize, MinBlockSize)
 	}
 	return c, nil
 }
@@ -234,6 +255,12 @@ func (s *Session) BlockSize() int {
 	return s.cfg.BlockSize
 }
 
+// PrefixProducer names the prefix producer whose match the capture's records
+// hold.
+func (s *Session) PrefixProducer() string {
+	return s.cfg.PrefixProducer
+}
+
 // Done is closed when the capture stops.
 func (s *Session) Done() <-chan struct{} {
 	return s.done
@@ -250,16 +277,17 @@ func (s *Session) Hold(records []Record, measuredProfile string) *Pending {
 func (s *Session) Status() Status {
 	start := s.start
 	st := Status{
-		State:      StateRunning,
-		StartTime:  &start,
-		SampleRate: s.cfg.SampleRate,
-		Duration:   s.cfg.Duration.String(),
-		MaxBytes:   s.cfg.MaxBytes,
-		BlockSize:  s.cfg.BlockSize,
-		Decisions:  s.decisions.Load(),
-		Sampled:    s.sampled.Load(),
-		Dropped:    s.dropped.Load(),
-		Unfinished: s.unfinished.Load(),
+		State:          StateRunning,
+		StartTime:      &start,
+		SampleRate:     s.cfg.SampleRate,
+		Duration:       s.cfg.Duration.String(),
+		MaxBytes:       s.cfg.MaxBytes,
+		BlockSize:      s.cfg.BlockSize,
+		PrefixProducer: s.cfg.PrefixProducer,
+		Decisions:      s.decisions.Load(),
+		Sampled:        s.sampled.Load(),
+		Dropped:        s.dropped.Load(),
+		Unfinished:     s.unfinished.Load(),
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -343,8 +371,9 @@ func (s *Session) run(timer *time.Timer) {
 	}
 }
 
-// write appends one decision's records to buf, or stops the capture when
-// they do not fit in MaxBytes.
+// write appends one decision's records to buf. When they do not fit in
+// MaxBytes it stops the capture, and counts these records and all later ones
+// as dropped.
 func (s *Session) write(records []Record) {
 	var lines bytes.Buffer
 	encoder := json.NewEncoder(&lines)
@@ -355,15 +384,19 @@ func (s *Session) write(records []Record) {
 		}
 	}
 	s.mu.Lock()
-	if s.full {
-		s.mu.Unlock()
-		return
-	}
-	if int64(len(s.buf)+lines.Len()) > s.cfg.MaxBytes {
+	size := len(s.buf) + lines.Len()
+	if s.full || int64(size) > s.cfg.MaxBytes {
 		s.full = true
 		s.mu.Unlock()
+		s.dropped.Add(int64(len(records)))
 		s.stop(StopMaxBytes)
 		return
+	}
+	if size > cap(s.buf) {
+		// append could leave a capacity above MaxBytes.
+		grown := make([]byte, len(s.buf), max(size, min(2*cap(s.buf), int(s.cfg.MaxBytes))))
+		copy(grown, s.buf)
+		s.buf = grown
 	}
 	s.buf = append(s.buf, lines.Bytes()...)
 	s.records += int64(len(records))
@@ -431,6 +464,9 @@ type Status struct {
 	Duration   string     `json:"duration,omitempty"`
 	MaxBytes   int64      `json:"maxBytes,omitempty"`
 	BlockSize  int        `json:"blockSize,omitempty"`
+	// PrefixProducer names the prefix producer whose match the records hold as
+	// predicted cached tokens.
+	PrefixProducer string `json:"prefixMatchInfoProducerName,omitempty"`
 	// Decisions counts the scheduling decisions made while the capture ran,
 	// and Sampled the ones it recorded.
 	Decisions int64 `json:"decisions"`
@@ -438,7 +474,8 @@ type Status struct {
 	// Records and Bytes are what the capture holds.
 	Records int64 `json:"records"`
 	Bytes   int64 `json:"bytes"`
-	// Dropped counts records lost because the write queue was full.
+	// Dropped counts records lost because the write queue was full, or because
+	// the capture had reached MaxBytes.
 	Dropped int64 `json:"dropped"`
 	// Unfinished counts records of sampled decisions whose response ended
 	// after the capture stopped.

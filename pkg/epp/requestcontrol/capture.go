@@ -24,6 +24,8 @@ import (
 	"time"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
@@ -44,7 +46,8 @@ func (d *Director) captureDecision(ctx context.Context, request *fwksched.Infere
 	if session == nil {
 		return nil
 	}
-	records := decisionRecords(ctx, request, result, session.BlockSize(), time.Now())
+	matchKey := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(session.PrefixProducer())
+	records := decisionRecords(ctx, request, result, session.BlockSize(), matchKey, time.Now())
 	return session.Hold(records, cachedTokensProfile(result))
 }
 
@@ -60,9 +63,10 @@ func cachedTokensProfile(result *fwksched.SchedulingResult) string {
 }
 
 // decisionRecords returns one record per profile of result, in profile name
-// order. A profile whose run failed has a record without an endpoint.
+// order, with the prefix match under matchKey as the prediction. A profile
+// whose run failed has a record without an endpoint.
 func decisionRecords(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult,
-	blockSize int, now time.Time) []capture.Record {
+	blockSize int, matchKey fwkplugin.DataKey, now time.Time) []capture.Record {
 	hashes, promptTokens := captureBlockHashes(ctx, request, blockSize)
 	names := slices.Sorted(maps.Keys(result.ProfileResults))
 	records := make([]capture.Record, 0, len(names))
@@ -80,7 +84,7 @@ func decisionRecords(ctx context.Context, request *fwksched.InferenceRequest, re
 			record.Candidates = candidateIDs(run.ScoredCandidates)
 			if picked := run.FirstEndpoint(); picked != nil {
 				record.Endpoint = endpointID(picked)
-				record.PredictedCachedTokens = predictedCachedTokens(picked, promptTokens)
+				record.PredictedCachedTokens = predictedCachedTokens(picked, matchKey, promptTokens)
 			}
 		}
 		records = append(records, record)
@@ -105,27 +109,12 @@ func captureBlockHashes(ctx context.Context, request *fwksched.InferenceRequest,
 	return hashes, promptTokens[0]
 }
 
-// predictedCachedTokens returns the prefix, in tokens, that a prefix producer
-// found cached on endpoint, bounded by the prompt's tokens when they are
-// known, or nil when no producer published a match. With several producers,
-// the one whose data key sorts first counts.
-func predictedCachedTokens(endpoint fwksched.Endpoint, promptTokens int) *int {
-	var match *attrprefix.PrefixCacheMatchInfo
-	matchKey := ""
-	for _, key := range endpoint.Keys() {
-		value, ok := endpoint.Get(key)
-		if !ok {
-			continue
-		}
-		info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
-		if !ok || info == nil {
-			continue
-		}
-		if k := key.String(); match == nil || k < matchKey {
-			match, matchKey = info, k
-		}
-	}
-	if match == nil {
+// predictedCachedTokens returns the prefix, in tokens, that the match under
+// matchKey says is cached on endpoint, bounded by the prompt's tokens when
+// they are known, or nil when endpoint has no such match.
+func predictedCachedTokens(endpoint fwksched.Endpoint, matchKey fwkplugin.DataKey, promptTokens int) *int {
+	match, ok := fwkdl.ReadAttribute[*attrprefix.PrefixCacheMatchInfo](endpoint, matchKey)
+	if !ok || match == nil {
 		return nil
 	}
 	tokens := match.CachedBlockCount() * match.BlockSizeTokens()

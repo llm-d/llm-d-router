@@ -130,7 +130,7 @@ func TestRunUsageErrors(t *testing.T) {
 
 func TestRunAnalyzeReadsRecorderCapture(t *testing.T) {
 	var recorder capture.Recorder
-	session, err := recorder.Start(capture.Config{BlockSize: 4})
+	session, err := recorder.Start(capture.Config{})
 	require.NoError(t, err)
 	for i, hashes := range [][]uint64{{10, 11, 1}, {10, 11, 2}} {
 		r := record(i, both[i], both, hashes...)
