@@ -1835,6 +1835,21 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
       || { echo "${chart}: agentgateway discovery render failed"; exit 1; }
     require 'destinationMode: passthrough' "${discovery_out}"
     forbid '--endpoint-selector' "${discovery_out}"
+
+    # With router.modelServers left out the chart's own default target port
+    # reaches the backend reference and the logical service that declares it.
+    render_discovery -f "${discovery_values}" --set router.proxy.proxyType=agentgateway \
+      || { echo "${chart}: agentgateway discovery render without modelServers failed"; exit 1; }
+    forbid '--endpoint-selector' "${discovery_out}"
+    agentgateway_config="${TEMP_DIR}/${chart}-discovery-agentgateway-config.yaml"
+    "${YQ}" -N 'select(.kind == "ConfigMap" and (.data | has("config.yaml"))) | .data["config.yaml"]' \
+      "${discovery_out}" > "${agentgateway_config}"
+    backend_port=$("${YQ}" -N '.binds[0].listeners[0].routes[0].backends[0].service.port' "${agentgateway_config}")
+    service_ports=$("${YQ}" -N '.services[0].ports | keys | map(tostring) | join(",")' "${agentgateway_config}")
+    if [ "${backend_port}" != "8000" ] || [ "${service_ports}" != "8000" ]; then
+      echo "${chart}: agentgateway discovery without modelServers must carry the default target port (backend port '${backend_port}', service ports '${service_ports}')"
+      exit 1
+    fi
   fi
 
   echo "Endpoint discovery checks passed for ${chart}."
