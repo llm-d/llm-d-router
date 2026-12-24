@@ -253,6 +253,10 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	if cfg.PriorityRouting != nil && cfg.HAMode != "" && cfg.HAMode != HAModePriorityRouting {
 		return nil, fmt.Errorf("PriorityRouting requires HAMode %q, got %q", HAModePriorityRouting, cfg.HAMode)
 	}
+	// The mode's own fields carry the size, so a count here is a size the render would drop.
+	if cfg.PriorityRouting != nil && replicas > 1 {
+		return nil, fmt.Errorf("PriorityRouting sizes the EPP StatefulSet from primaryReplicas and standbyReplicas, got replicas %d", replicas)
+	}
 	// router.epp.haMode selects the workload kind and leader election. The StatefulSet modes
 	// size themselves and reject any other router.epp.replicas.
 	eppValues := map[string]any{
@@ -268,6 +272,7 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 		eppValues["haMode"] = string(HAModeLeaderElected)
 	}
 	if cfg.PriorityRouting != nil {
+		// The chart takes router.epp.replicas only as 1 under this mode.
 		eppValues["replicas"] = 1
 	}
 	routerValues := map[string]any{

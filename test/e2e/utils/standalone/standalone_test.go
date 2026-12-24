@@ -513,29 +513,31 @@ func TestStandaloneChartStatefulSetEPP(t *testing.T) {
 	}
 }
 
-func TestStandaloneChartPriorityRoutingHAMode(t *testing.T) {
+func TestStandaloneChartPriorityRoutingConflicts(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		haMode  HAMode
-		wantErr bool
+		name     string
+		haMode   HAMode
+		replicas int
+		wantErr  string
 	}{
-		{"unset", "", false},
-		{"matching", HAModePriorityRouting, false},
-		{"all_active", HAModeAllActive, true},
-		{"leader_elected", HAModeLeaderElected, true},
+		{"unset", "", 1, ""},
+		{"matching", HAModePriorityRouting, 1, ""},
+		{"all_active", HAModeAllActive, 1, string(HAModeAllActive)},
+		{"leader_elected", HAModeLeaderElected, 1, string(HAModeLeaderElected)},
+		{"replicas_above_one", "", 2, "replicas 2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig("e2e-pr-hamode")
 			cfg.ProxyMode, cfg.FailOpen = ProxyModeService, ptr.To(true)
 			cfg.PriorityRouting = &PriorityRouting{PrimaryReplicas: 1, StandbyReplicas: 1}
 			cfg.HAMode = tc.haMode
-			router, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000})
-			if tc.wantErr {
+			router, err := renderRouter(context.Background(), cfg, simpleConfig, tc.replicas, []int32{8000})
+			if tc.wantErr != "" {
 				if err == nil {
-					t.Fatalf("HAMode %q with PriorityRouting must not render", tc.haMode)
+					t.Fatalf("HAMode %q with %d replicas and PriorityRouting must not render", tc.haMode, tc.replicas)
 				}
-				if !strings.Contains(err.Error(), string(tc.haMode)) {
-					t.Fatalf("error must name the conflicting mode, got %v", err)
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error must name %q, got %v", tc.wantErr, err)
 				}
 				return
 			}
