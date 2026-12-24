@@ -653,26 +653,34 @@ func TestMooncakePrefillDPRankGlobalResolvesRegistryKey(t *testing.T) {
 func TestMooncakePrefillDPRankGlobalModeHeader(t *testing.T) {
 	tests := []struct {
 		name            string
+		bootstrapBody   string
 		eppRank         string
 		wantPrefillRank string
 		wantEngineID    string
 	}{
 		{
-			name:            "epp_rank_six_sends_suffix_rank",
+			name: "epp_rank_six_sends_suffix_rank",
+			// Pod started with --data-parallel-start-rank 6: local keys,
+			// global suffixes.
+			bootstrapBody:   `{"0": {"engine_id": "engine-abc_dp6"}, "1": {"engine_id": "engine-abc_dp7"}}`,
 			eppRank:         "6",
 			wantPrefillRank: "6",
 			wantEngineID:    "engine-abc_dp6",
 		},
 		{
-			name:            "auto_picked_engine_sends_its_suffix_rank",
-			eppRank:         "",
-			wantPrefillRank: "6",
-			wantEngineID:    "engine-abc_dp6",
+			// No EPP rank: the sidecar auto-picks a bootstrap entry, and Go map
+			// order makes the pick random across two engines. The invariant is
+			// that the header equals the picked engine's suffix rank, checked
+			// against the engine_id decode received.
+			name:          "auto_picked_engine_sends_its_suffix_rank",
+			bootstrapBody: `{"0": {"engine_id": "engine-abc_dp6"}, "1": {"engine_id": "engine-abc_dp7"}}`,
+			eppRank:       "",
+			wantEngineID:  "",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			bootstrap := startMooncakeBootstrapStub(t, `{"0": {"engine_id": "engine-abc_dp6"}, "1": {"engine_id": "engine-abc_dp7"}}`)
+			bootstrap := startMooncakeBootstrapStub(t, tc.bootstrapBody)
 			path := startPrefillRankTestProxy(t, constants.KVConnectorMooncake, false, bootstrap.port)
 			path.srv.config.MooncakeDPRankHeaderMode = dpRankHeaderModeGlobal
 
@@ -687,8 +695,15 @@ func TestMooncakePrefillDPRankGlobalModeHeader(t *testing.T) {
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			waitForCompletionCount(t, path.prefill, 1)
 
-			require.Equal(t, tc.wantPrefillRank, path.prefill.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
-			require.Equal(t, tc.wantEngineID, decodeRemoteEngineID(t, path.decode, 0))
+			gotEngineID := decodeRemoteEngineID(t, path.decode, 0)
+			if tc.wantEngineID != "" {
+				require.Equal(t, tc.wantEngineID, gotEngineID)
+				require.Equal(t, tc.wantPrefillRank, path.prefill.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
+				return
+			}
+			wantRank, ok := mooncakeGlobalRank(gotEngineID)
+			require.True(t, ok, "engine_id %q has no dp suffix", gotEngineID)
+			require.Equal(t, wantRank, path.prefill.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
 		})
 	}
 }

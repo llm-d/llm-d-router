@@ -110,10 +110,7 @@ const (
 	// defaultECMooncakePort matches the ec_port default of vLLM's ECTransferConfig.
 	defaultECMooncakePort = 14579
 
-	// DP rank header spaces accepted by vLLM frontends. The Python
-	// input_processor validates X-data-parallel-rank against dp_size_local
-	// under local_engines_only; the Rust engine-core client validates it
-	// against the connected engines' global ranks.
+	// DP rank header spaces; see docs/data-parallel-ranks.md.
 	dpRankHeaderModeLocal  = "local"
 	dpRankHeaderModeGlobal = "global"
 
@@ -322,10 +319,9 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&opts.MooncakeBootstrapPort, mooncakeBootstrapPortFlag, opts.MooncakeBootstrapPort,
 		"the port used to query the Mooncake bootstrap endpoint on prefill pods (only used with --kv-connector=mooncake)")
 	fs.StringVar(&opts.MooncakeDPRankHeaderMode, dpRankHeaderModeFlag, opts.MooncakeDPRankHeaderMode,
-		"the rank space the prefill X-data-parallel-rank header addresses (only used with --kv-connector=mooncake). "+
-			"'local' sends the resolved engine's bootstrap registry key: the Python input_processor validates the header "+
-			"against dp_size_local under local_engines_only. 'global' sends the engine's dp rank from the engine_id _dpN "+
-			"suffix: the Rust engine-core client validates the header against the connected engines' global ranks")
+		"the rank space the prefill X-data-parallel-rank header addresses (only used with --kv-connector=mooncake): "+
+			"'local' sends the engine's bootstrap registry key, 'global' sends its _dpN engine_id suffix rank. "+
+			"See docs/data-parallel-ranks.md")
 	fs.IntVar(&opts.ECMooncakePort, ecMooncakePortFlag, opts.ECMooncakePort,
 		"the ec_port the EC consumer (prefiller, or the local decoder without a prefiller) listens on for Mooncake EC control (only used with --ec-connector=ec-mooncake)")
 	fs.StringVar(&opts.ECMooncakePodIP, ecMooncakePodIPFlag, opts.ECMooncakePodIP,
