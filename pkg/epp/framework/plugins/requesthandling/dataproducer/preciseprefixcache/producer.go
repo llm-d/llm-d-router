@@ -213,7 +213,7 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 		}
 	}
 
-	var pools *srckvevents.Source
+	var pools *srckvevents.SharedCPU
 	if ref := parameters.SharedCPUEventsSourceRef; ref != "" {
 		if source == nil {
 			cfg := parameters.KVEventsConfig
@@ -221,7 +221,7 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 				return nil, errors.New("sharedCPUEventsSourceRef requires per-endpoint engine discovery")
 			}
 		}
-		if pools, err = plugin.PluginByType[*srckvevents.Source](handle, ref); err != nil {
+		if pools, err = plugin.PluginByType[*srckvevents.SharedCPU](handle, ref); err != nil {
 			return nil, fmt.Errorf("sharedCPUEventsSourceRef: %w", err)
 		}
 	}
@@ -229,16 +229,20 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 	if err != nil {
 		return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
 	}
+	if pools != nil && parameters.SpeculativeIndexing && pools.MinLoadTokens() > p.blockSizeTokens {
+		return nil, errors.New("speculativeIndexing requires a shared CPU minimum load of at most one router block")
+	}
 	if source != nil {
 		if err := source.AddConsumer(p.TypedName(), p.sharedEvents); err != nil {
 			return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
 		}
 	}
 	if pools != nil {
-		p.sharedCPU, err = pools.AddSharedCPUConsumer(p.TypedName(), p.poolEvents, p.blockSizeTokens)
+		err = pools.AddConsumer(p.TypedName(), p.poolEvents, p.blockSizeTokens)
 		if err != nil {
 			return nil, fmt.Errorf("bind shared CPU source: %w", err)
 		}
+		p.sharedCPU = pools
 	}
 	if p.speculative != nil && p.speculativeLifecycleRelease {
 		return &speculativeLifecycleReleaser{Producer: p}, nil
@@ -693,16 +697,15 @@ func (p *Producer) matchPrompts(ctx context.Context, span trace.Span,
 	// pod.
 	var agg formatMatchAggregate
 	for i, blockKeys := range perPromptKeys {
-		// Match only the blocks the engine can serve; the total still counts
-		// every block of the prompt.
 		agg.totalBlocks += len(blockKeys)
 		var promptMatches map[string]kvcache.PodMatch
-		if servable := blockKeys[:perPromptServable[i]]; len(servable) > 0 {
+		if servable := perPromptServable[i]; servable > 0 {
 			var err error
 			if len(readers) > 0 {
-				promptMatches, err = p.kvCacheIndexer.MatchBlockKeysWithSharedCPU(ctx, servable, endpointSet, readers)
+				// The last key can complete a CPU chunk even when it cannot score.
+				promptMatches, err = p.kvCacheIndexer.MatchBlockKeysWithSharedCPU(ctx, blockKeys, servable, endpointSet, readers)
 			} else {
-				promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, servable, endpointSet)
+				promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, blockKeys[:servable], endpointSet)
 			}
 			if err != nil {
 				span.SetStatus(codes.Error, err.Error())

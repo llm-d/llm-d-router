@@ -42,13 +42,18 @@ import (
 // A and C have a GPU prefix. Only A and B can read the pool.
 func TestSharedCPUDiscoveryAndProduce(t *testing.T) {
 	for _, tt := range []struct {
-		name               string
-		grouped            bool
-		minimum, gpu, want int
+		name                               string
+		grouped                            bool
+		minimum, gpu, prompt, wantA, wantB int
 	}{
-		{"offload_aligned", true, 0, 16, 32},
-		{"offload_sub_chunk", true, 256, 17, 17},
-		{"mp_sub_chunk", false, 1, 17, 32},
+		{"offload_aligned", true, 0, 16, 513, 32, 32},
+		{"offload_sub_chunk", true, 256, 17, 513, 17, 32},
+		{"mp_sub_chunk", false, 1, 17, 513, 32, 32},
+		{"offload_aligned_boundary", true, 0, 16, 512, 31, 31},
+		{"offload_sub_chunk_boundary", true, 256, 17, 512, 17, 31},
+		{"mp_sub_chunk_boundary", false, 1, 17, 512, 31, 31},
+		{"offload_two_chunk_boundary", true, 256, 17, 768, 47, 47},
+		{"mp_two_chunk_boundary", false, 1, 17, 768, 47, 47},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			handle, engines := newHandle(t)
@@ -59,19 +64,19 @@ func TestSharedCPUDiscoveryAndProduce(t *testing.T) {
 			port := pub.Addr().(*net.TCPAddr).Port
 			cfg := fmt.Sprintf(`{
       "podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":%d},
-      "sharedCPU":{"modelName":"model","chunkSizeTokens":256,"minLoadTokens":%d}
+      "modelName":"model","chunkSizeTokens":256,"minLoadTokens":%d
     }`, port, tt.minimum)
-			source, err := srckvevents.Factory("pools", json.NewDecoder(strings.NewReader(cfg)), handle)
+			source, err := srckvevents.SharedCPUFactory("pools", json.NewDecoder(strings.NewReader(cfg)), handle)
 			require.NoError(t, err)
 			handle.AddPlugin("pools", source)
-			pools := source.(*srckvevents.Source)
+			pools := source.(*srckvevents.SharedCPU)
 			instance, err := PluginFactory("cache", json.NewDecoder(strings.NewReader(`{
       "kvEventsSourceRef":"events","sharedCPUEventsSourceRef":"pools",
       "tokenProcessorConfig":{"blockSizeTokens":16}
     }`)), handle)
 			require.NoError(t, err)
 			producer := instance.(*Producer)
-			req := tokenizedRequest("shared", 513)
+			req := tokenizedRequest("shared", tt.prompt)
 			req.TargetModel = "model"
 			tokens := req.Body.TokenizedRequest.Prompts[0].TokenIDs
 			endpoints := make([]scheduling.Endpoint, 0, 3)
@@ -115,6 +120,10 @@ func TestSharedCPUDiscoveryAndProduce(t *testing.T) {
 				}
 				return event
 			}
+			stores := []any{store(101, nil, 0), store(102, int64(101), 256)}
+			if tt.prompt == 768 {
+				stores = append(stores, store(103, int64(102), 512))
+			}
 			check := func(c require.TestingT, wantA, wantB, wantC int) {
 				require.NoError(c, producer.Produce(ctx, req, endpoints))
 				for i, want := range []int{wantA, wantB, wantC} {
@@ -122,25 +131,43 @@ func TestSharedCPUDiscoveryAndProduce(t *testing.T) {
 					require.True(c, ok)
 					info := raw.(*attrprefix.PrefixCacheMatchInfo)
 					require.Equal(c, want, info.ConfirmedCachedBlockCount(), "candidate %d", i)
+					require.Equal(c, want, info.CachedBlockCount())
+					require.Equal(c, tt.prompt/16, info.TotalBlocks())
 					require.NotContains(c, info.CachedBlocksByTier(), kvcache.CPUTier)
 				}
 			}
-			require.EventuallyWithT(t, func(c *assert.CollectT) {
-				send(c, store(101, nil, 0), store(102, int64(101), 256))
-				check(c, tt.want, 32, tt.gpu)
-			}, 5*time.Second, 20*time.Millisecond)
+			warm := func(wantB int) {
+				t.Helper()
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
+					send(c, stores...)
+					check(c, tt.wantA, wantB, tt.gpu)
+				}, 5*time.Second, 20*time.Millisecond)
+			}
+			warm(tt.wantB)
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				eviction := map[string]any{"type": "BlockRemoved", "block_hashes": []int64{101}, "medium": "CPU"}
 				if tt.grouped {
 					eviction["group_idx"] = 0
 				}
 				send(c, eviction)
-				check(c, tt.want, 0, tt.gpu)
+				check(c, tt.wantA, 0, tt.gpu)
 			}, 5*time.Second, 20*time.Millisecond)
 			require.NoError(t, pools.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: fwkdl.NewEndpoint(endpoints[1].GetMetadata(), nil)}))
-			check(t, tt.want, 0, tt.gpu)
+			check(t, tt.wantA, 0, tt.gpu)
+			// A lost eviction invalidates the remaining suffix. Private GPU entries survive.
+			seq += 5
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				send(c, map[string]any{"type": "BlockRemoved", "block_hashes": []int64{999}, "medium": "CPU"})
+				check(c, tt.gpu, 0, tt.gpu)
+			}, 5*time.Second, 20*time.Millisecond)
+			warm(0)
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				send(c, map[string]any{"type": "AllBlocksCleared"})
+				check(c, tt.gpu, 0, tt.gpu)
+			}, 5*time.Second, 20*time.Millisecond)
+			warm(0)
+			require.NoError(t, pub.Close())
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				check(c, tt.gpu, 0, tt.gpu)
 			}, 5*time.Second, 20*time.Millisecond)
 			require.NoError(t, pools.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: fwkdl.NewEndpoint(endpoints[0].GetMetadata(), nil)}))
@@ -153,21 +180,37 @@ func TestSharedCPUDiscoveryAndProduce(t *testing.T) {
 
 func TestSharedCPURejectsAmbiguousEngineIdentity(t *testing.T) {
 	handle, _ := newHandle(t)
-	pools, err := srckvevents.Factory("pools", json.NewDecoder(strings.NewReader(`{
+	pools, err := srckvevents.SharedCPUFactory("pools", json.NewDecoder(strings.NewReader(`{
         "podDiscoveryConfig":{"podLabelSelector":"cache=blue"},
-        "sharedCPU":{"modelName":"model","chunkSizeTokens":256}
+        "modelName":"model","chunkSizeTokens":256
     }`)), handle)
 	require.NoError(t, err)
 	handle.AddPlugin("pools", pools)
 	for _, tt := range []struct{ name, raw, want string }{
+		{"speculative_multi_block_minimum", `{"kvEventsSourceRef":"events","sharedCPUEventsSourceRef":"pools","speculativeIndexing":true,"tokenProcessorConfig":{"blockSizeTokens":16}}`, "speculativeIndexing"},
 		{"global", `{"kvEventsConfig":{"zmqEndpoint":"tcp://127.0.0.1:0"},"sharedCPUEventsSourceRef":"pools"}`, "per-endpoint"},
 		{"disabled_discovery", `{"kvEventsConfig":{"discoverPods":false},"sharedCPUEventsSourceRef":"pools"}`, "per-endpoint"},
-		{"engine_source_as_pool", `{"sharedCPUEventsSourceRef":"events"}`, "configured with sharedCPU"},
-		{"pool_as_engine_source", `{"kvEventsSourceRef":"pools"}`, "requires sharedCPUEventsSourceRef"},
+		{"engine_source_as_pool", `{"sharedCPUEventsSourceRef":"events"}`, "not an instance of *kvevents.SharedCPU"},
+		{"pool_as_engine_source", `{"kvEventsSourceRef":"pools"}`, "not an instance of *kvevents.Source"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := PluginFactory("precise", json.NewDecoder(strings.NewReader(tt.raw)), handle)
 			require.ErrorContains(t, err, tt.want)
 		})
 	}
+}
+
+func TestSharedCPUSpeculativeSingleBlockMinimum(t *testing.T) {
+	handle, _ := newHandle(t)
+	pools, err := srckvevents.SharedCPUFactory("pools", json.NewDecoder(strings.NewReader(`{
+		"podDiscoveryConfig":{"podLabelSelector":"cache=blue"},
+		"modelName":"model","chunkSizeTokens":256,"minLoadTokens":16
+	}`)), handle)
+	require.NoError(t, err)
+	handle.AddPlugin("pools", pools)
+	_, err = PluginFactory("precise", json.NewDecoder(strings.NewReader(`{
+		"kvEventsSourceRef":"events","sharedCPUEventsSourceRef":"pools",
+		"speculativeIndexing":true,"tokenProcessorConfig":{"blockSizeTokens":16}
+	}`)), handle)
+	require.NoError(t, err)
 }

@@ -64,7 +64,6 @@ type Source struct {
 	config         *events.Config
 	stampSessionID *bool
 	selector       labels.Selector
-	sharedCPU      *SharedCPU
 	pool           *events.Pool
 	subscribers    *events.SubscriberManager
 	mu             sync.RWMutex
@@ -93,8 +92,7 @@ func WithStampSessionID(enabled bool) Option {
 // sourceParams extends events.Config with kv-events-source-only parameters.
 type sourceParams struct {
 	events.Config
-	SharedCPU      *sharedCPUConfig `json:"sharedCPU,omitempty"`
-	StampSessionID *bool            `json:"stampSessionID,omitempty"`
+	StampSessionID *bool `json:"stampSessionID,omitempty"`
 }
 
 // resyncState tracks the consumers of one endpoint that dropped their state
@@ -141,16 +139,6 @@ func Factory(name string, parameters *json.Decoder, handle plugin.Handle) (plugi
 		}
 	}
 	var opts []Option
-	if params.SharedCPU != nil {
-		readers, err := newSharedCPU(*params.SharedCPU, &params.Config)
-		if err != nil {
-			return nil, err
-		}
-		opts = append(opts, func(s *Source) {
-			readers.selector = s.selector
-			s.sharedCPU = readers
-		})
-	}
 	if params.StampSessionID != nil {
 		opts = append(opts, WithStampSessionID(*params.StampSessionID))
 	}
@@ -158,11 +146,25 @@ func Factory(name string, parameters *json.Decoder, handle plugin.Handle) (plugi
 }
 
 func New(ctx context.Context, name string, cfg *events.Config, opts ...Option) (*Source, error) {
+	s := &Source{typedName: plugin.TypedName{Type: PluginType, Name: name}, ctx: ctx, config: cfg}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if err := s.start(s); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Source) start(consumer events.EventConsumer, opts ...events.SubscriberOption) error {
+	ctx, cfg := s.ctx, s.config
 	if cfg == nil || !cfg.DiscoverPods || cfg.PodDiscoveryConfig == nil || cfg.ZMQEndpoint != "" {
-		return nil, errors.New("kv-events-source requires per-endpoint pod discovery without a global zmqEndpoint")
+		return fmt.Errorf("%s requires per-endpoint pod discovery without a global zmqEndpoint", s.typedName.Type)
 	}
 	if cfg.PodDiscoveryConfig.SocketPort <= 0 {
-		return nil, fmt.Errorf("kv-events-source socketPort must be positive, got %d", cfg.PodDiscoveryConfig.SocketPort)
+		return fmt.Errorf("%s socketPort must be positive, got %d", s.typedName.Type, cfg.PodDiscoveryConfig.SocketPort)
 	}
 	//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
 	if port := cfg.PodDiscoveryConfig.ReplaySocketPort; port > 0 {
@@ -172,30 +174,25 @@ func New(ctx context.Context, name string, cfg *events.Config, opts ...Option) (
 	}
 	selector, err := labels.Parse(cfg.PodDiscoveryConfig.PodLabelSelector)
 	if err != nil {
-		return nil, fmt.Errorf("parse pod label selector: %w", err)
+		return fmt.Errorf("parse pod label selector: %w", err)
 	}
 	adapter, err := engineadapter.NewAdapter(cfg.EngineType)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	s := &Source{typedName: plugin.TypedName{Type: PluginType, Name: name}, ctx: ctx, config: cfg, selector: selector}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
-	s.pool, err = events.NewConsumerPool(cfg, adapter, s)
+	s.selector = selector
+	s.pool, err = events.NewConsumerPool(cfg, adapter, consumer)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	s.subscribers = events.NewSubscriberManager(s.pool)
+	s.subscribers = events.NewSubscriberManager(s.pool, opts...)
 	s.pool.Start(ctx)
 	go func() {
 		<-ctx.Done()
 		s.subscribers.Shutdown(ctx)
 		s.pool.Shutdown(ctx)
 	}()
-	return s, nil
+	return nil
 }
 
 func (s *Source) TypedName() plugin.TypedName { return s.typedName }
@@ -223,10 +220,14 @@ func (s *Source) StampSessionID() bool {
 
 // RegisterDependencies subscribes the source to endpoint lifecycle events.
 func (s *Source) RegisterDependencies(r fwkdl.Registrar) error {
+	return s.register(r, s)
+}
+
+func (s *Source) register(r fwkdl.Registrar, extractor fwkdl.EndpointExtractor) error {
 	return r.Register(fwkdl.PendingRegistration{
 		Owner:      s.typedName,
 		SourceType: sourcenotifications.EndpointNotificationSourceType,
-		Extractor:  s,
+		Extractor:  extractor,
 		DefaultSource: sourcenotifications.NewEndpointDataSource(
 			sourcenotifications.EndpointNotificationSourceType, sourcenotifications.EndpointNotificationSourceType),
 	})
@@ -236,13 +237,6 @@ func (s *Source) RegisterDependencies(r fwkdl.Registrar) error {
 // before endpoint discovery starts; owner names the binding plugin in errors
 // and in the state dump.
 func (s *Source) AddConsumer(owner plugin.TypedName, c events.EventConsumer) error {
-	if s.sharedCPU != nil {
-		return errors.New("sharedCPU source requires sharedCPUEventsSourceRef")
-	}
-	return s.addConsumer(owner, c)
-}
-
-func (s *Source) addConsumer(owner plugin.TypedName, c events.EventConsumer) error {
 	if c == nil {
 		return fmt.Errorf("%s bound a nil KV event consumer", owner)
 	}
@@ -285,9 +279,7 @@ func (s *Source) DumpState() (json.RawMessage, error) {
 	})
 }
 
-// Extract opens a subscriber for an endpoint that matches the selector and
-// removes it when the endpoint is deleted or stops matching.
-func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
+func (s *Source) sealConsumers() {
 	// Consumers run under the read lock, so only the first event takes the
 	// write lock.
 	s.mu.RLock()
@@ -298,12 +290,15 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 		s.started = true
 		s.mu.Unlock()
 	}
+}
+
+// Extract opens a subscriber for an endpoint that matches the selector and
+// removes it when the endpoint is deleted or stops matching.
+func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
+	s.sealConsumers()
 	meta := event.Endpoint.GetMetadata()
 	if meta == nil || meta.ID.Name == "" {
 		return nil
-	}
-	if s.sharedCPU != nil {
-		return s.updateReader(ctx, meta, event.Type == fwkdl.EventDelete)
 	}
 	key := meta.ID.String()
 	if event.Type == fwkdl.EventDelete || !s.selector.Matches(labels.Set(meta.Labels)) {
@@ -402,19 +397,6 @@ func SubscriberEndpoints(meta *fwkdl.EndpointMetadata, cfg *events.PodDiscoveryC
 func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, batch events.EventBatch) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.sharedCPU != nil {
-		if source.ModelName != s.sharedCPU.config.ModelName {
-			return nil
-		}
-		var cleared bool
-		batch, cleared = s.sharedCPU.filter(batch)
-		if len(batch.Events) == 0 {
-			return nil
-		}
-		if cleared {
-			defer s.sharedCPU.version.Add(1)
-		}
-	}
 	state := s.resyncState(source.Endpoint, false)
 	for i, c := range s.consumers {
 		if !state.delivers(i, source) {
@@ -444,9 +426,6 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.sharedCPU != nil {
-		defer s.sharedCPU.version.Add(1)
-	}
 	var targets map[int]bool
 	if source.Resync {
 		state := s.resyncState(source.Endpoint, true)

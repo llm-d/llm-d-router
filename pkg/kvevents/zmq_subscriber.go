@@ -68,6 +68,7 @@ type zmqSubscriber struct {
 	replayTimers      replayTimers
 	queueMu           sync.Mutex
 	retired           bool
+	resetOnLoss       bool
 	subscriberMetrics *metrics.SubscriberMetrics
 
 	// Stream state persists across reconnections within subscriber lifetime.
@@ -155,6 +156,11 @@ func (z *zmqSubscriber) Start(ctx context.Context) {
 			// We run the subscriber in a separate function to handle socket
 			// setup/teardown and connection retries cleanly.
 			z.runSubscriber(ctx)
+			if z.resetOnLoss && z.hasLastLiveSeq && ctx.Err() == nil {
+				// A replacement publisher can resume at the expected sequence.
+				z.resetForSource("")
+				z.hasLastLiveSeq = false
+			}
 			// wait before retrying, unless the context has been canceled.
 			select {
 			case <-time.After(retryInterval):
@@ -218,6 +224,10 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		topic, seq, payload, ok := parseEventFrame(msg.Frames)
 		if !ok {
 			metrics.EventsDropped.WithLabelValues(z.podIdentifier, "malformed_frame").Inc()
+			if z.resetOnLoss {
+				z.resetForSource("")
+				z.hasLastLiveSeq = false
+			}
 			debugLogger.Error(nil, "Malformed event frame",
 				"frameCount", len(msg.Frames), "endpoint", z.endpoint)
 			continue
@@ -228,7 +238,11 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			// sequence means the engine restarted with an empty cache. The bound
 			// global socket interleaves many publishers, so its sequences move
 			// backwards without a restart.
-			if z.sourceEndpoint != "" && z.hasLastLiveSeq && seq < z.lastLiveSeq {
+			if z.resetOnLoss && z.hasLastLiveSeq && seq > z.lastLiveSeq+1 {
+				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
+				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - z.lastLiveSeq - 1))
+				z.resetForSource(topic)
+			} else if z.sourceEndpoint != "" && z.hasLastLiveSeq && seq < z.lastLiveSeq {
 				logger.Info("Detected event sequence reset, clearing pod state",
 					"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
 					"endpoint", z.endpoint)
@@ -366,13 +380,14 @@ func (z *zmqSubscriber) enqueueTask(ctx context.Context, topic string, seq uint6
 	}
 
 	msg := &RawMessage{
-		Topic:          topic,
-		Sequence:       seq,
-		Payload:        payload,
-		SourceEndpoint: z.sourceEndpoint,
-		PodIdentifier:  z.podIdentifier,
-		resync:         z.resyncing,
-		replayed:       replayed,
+		Topic:              topic,
+		Sequence:           seq,
+		Payload:            payload,
+		SourceEndpoint:     z.sourceEndpoint,
+		PodIdentifier:      z.podIdentifier,
+		resync:             z.resyncing,
+		replayed:           replayed,
+		resetOnDecodeError: z.resetOnLoss,
 	}
 	// carried is bound inside the branch on purpose. Taking &sc directly makes
 	// sc escape, so it heap-allocates on every message including the ones the

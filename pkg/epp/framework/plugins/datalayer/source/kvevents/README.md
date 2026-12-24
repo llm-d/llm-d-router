@@ -77,13 +77,17 @@ an active subscriber and the plugins with a bound consumer.
 
 ## Shared CPU event publishers
 
-A dedicated `kv-events-source` with `sharedCPU` follows a node-local pool.
+A `shared-cpu-events-source` follows a node-local pool. Each instance describes
+one model and connector configuration. A precise producer reads one pool
+source, and a prefix scorer uses one producer. Use a single shared backend
+per scoring profile. Combining two scorers can count private GPU hits twice.
 The `podLabelSelector` selects **engine pods** whose deployment declares
 that they read the same pool on their node. Kubernetes pod discovery supplies
 `NodeAddress` from the host IP. All selected ranks on that node share one
 subscriber at `NodeAddress:socketPort`. The pool socket has no rank offset.
-Removing the last reader retires the subscription. Reattachment uses a new
-index owner so queued events from a retired subscription cannot grant hits.
+The subscriber name identifies the source and node. A subscription gets its
+own index key so events queued before the last reader detaches cannot grant
+hits to a later subscription. Stores and removals use the `node_cpu` tier.
 
 Use one model, one full-attention group and one compatible KV layout per
 stream. The operator must verify that selected engines attach to that pool,
@@ -112,16 +116,15 @@ plugins:
   parameters:
     podDiscoveryConfig:
       socketPort: 5557
-- type: kv-events-source
+- type: shared-cpu-events-source
   name: pool-events
   parameters:
     podDiscoveryConfig:
       podLabelSelector: cache=blue
       socketPort: 15557
-    sharedCPU:
-      modelName: test-model
-      chunkSizeTokens: 256
-      minLoadTokens: 256
+    modelName: test-model
+    chunkSizeTokens: 256
+    minLoadTokens: 256
 - type: precise-prefix-cache-producer
   parameters:
     kvEventsSourceRef: engine-events
@@ -158,15 +161,38 @@ one chunk for vLLM offloading. Set it to 1 for a reader that can load any
 positive suffix, rounded up to a router block. Only unsalted text requests
 with matching block geometry use the shared matcher. The event source
 requires complete CPU stores with token IDs. It ignores hash-only stores.
+A nonzero cache group or a store with an unsupported attention kind disables
+the affected pool until its last reader detaches. A stream that omits group
+metadata still requires a single-group deployment.
 
-Use a single authoritative feed for a pool. An LMCache MP adapter can use
-the same bindings and minimum-load rule when it provides compatible pool
-events. Per-engine CPU relays can duplicate shared entries as private hits.
+Use a single authoritative feed per pool. LMCache MP L1 requires an adapter
+that publishes compatible events. For the tested 0.5.9 configuration, set
+`minLoadTokens: 1` and disable `lmcache.mp.eager_prefetch` so lookup starts at
+the reader's GPU prefix. The adapter must signal upstream event loss and
+publisher changes even if it generates its own sequence numbers.
+Per-engine CPU relays can duplicate shared entries as private hits.
 Disable overlapping relays for this trial. The LMCache coordinator directory
 uses native keys and requires a separate adapter.
 
-The source learns live stores after subscription. A missed eviction can leave
-a stale hit until a reset. The daemon's replay endpoint cannot serve the
-router's snapshot protocol. Leave `snapshotSocketPort` unset. Compare router
-predictions with engine loads in a test deployment before using these scores
-for production routing.
+The producer rejects `speculativeIndexing` when `minLoadTokens` exceeds
+one router block. An unconfirmed GPU prefix can leave fewer blocks than
+the connector's minimum load. Leave speculation disabled for the trial.
+
+The matcher compares the confirmed private prefix with the confirmed GPU
+prefix followed by a legal pool load. It keeps private scoring on a tie.
+A pool load cannot bridge a gap to a later private CPU or GPU suffix.
+
+Use one publisher per socket with contiguous sequence numbers. Keep the
+default `kv@` topic filter so every numbered batch reaches the subscriber.
+Model filtering happens after sequence checking. A gap,
+backwards sequence, detected disconnect or undecodable message clears that
+pool's entries. Private engine entries and other pools survive. A missing last
+event can go undetected until another message or a disconnect.
+
+The source learns live stores after subscription. Recovery does not restore
+warm inventory. A store whose parent is unavailable increments
+`llm_d_epp_kv_cache_events_stores_skipped_total` with
+`reason="unresolved_pool_parent"`. It needs replay after the parent arrives.
+The daemon's replay endpoint cannot serve the router's snapshot protocol.
+Leave `snapshotSocketPort` unset. Compare router predictions with engine loads
+in a test deployment before using these scores for production routing.

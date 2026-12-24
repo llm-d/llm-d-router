@@ -83,7 +83,7 @@ func (f *fakeKVCacheIndexer) MatchBlockKeys(ctx context.Context, keys []kvblock.
 	return map[string]kvcache.PodMatch{}, nil
 }
 
-func (f *fakeKVCacheIndexer) MatchBlockKeysWithSharedCPU(context.Context, []kvblock.BlockHash, sets.Set[string], map[string]kvcache.SharedCPUReader) (map[string]kvcache.PodMatch, error) {
+func (f *fakeKVCacheIndexer) MatchBlockKeysWithSharedCPU(context.Context, []kvblock.BlockHash, int, sets.Set[string], map[string]kvcache.SharedCPUReader) (map[string]kvcache.PodMatch, error) {
 	panic("unexpected shared CPU lookup")
 }
 
