@@ -85,8 +85,7 @@ schedulingProfiles:
   sources:
   - pluginRef: health
 `
-	// The source alone, so the stability error names it rather than the
-	// endpoint-health-filter, which is Alpha too.
+	// The source alone, so the stability error names it.
 	const sourceOnly = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
@@ -98,12 +97,28 @@ dataLayer:
   sources:
   - pluginRef: health
 `
+	// The filter alone on the default metrics data source. It is Beta, so it
+	// loads without --allow-experimental-plugins.
+	const filterOnly = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: endpoint-health-filter
+- type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: endpoint-health-filter
+  - pluginRef: max-score-picker
+`
 	for name, tc := range map[string]struct {
 		config            string
 		allowExperimental bool
+		wantPollSource    string
 		wantErr           string
 	}{
-		"loads":                  {config: withSource, allowExperimental: true},
+		"loads":                  {config: withSource, allowExperimental: true, wantPollSource: "health"},
+		"beta filter loads":      {config: filterOnly, wantPollSource: sourcemetrics.MetricsDataSourceType},
 		"alpha plugins disabled": {config: sourceOnly, wantErr: "(type: 'health-data-source') has Alpha stability"},
 		"source not listed": {config: plugins, allowExperimental: true,
 			wantErr: "no default producer found for missing data key poll-status/health"},
@@ -134,7 +149,7 @@ dataLayer:
 			want := datalayer.NewPollStatusProducer(nil).TypedName().Name
 			producer, ok := r.PluginHandle.Plugin(want).(fwkplugin.ProducerPlugin)
 			require.True(t, ok, "the poll status producer is registered on the plugin handle")
-			assert.Contains(t, producer.Produces(), fwkdl.PollStatusDataKey("health"))
+			assert.Contains(t, producer.Produces(), fwkdl.PollStatusDataKey(tc.wantPollSource))
 		})
 	}
 }
