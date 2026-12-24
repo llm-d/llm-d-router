@@ -227,13 +227,13 @@ func TestDecodeStep_PromptTokenParity_TruncatePromptTokens(t *testing.T) {
 		reported int
 		want     float64
 	}{
-		"cut to the limit":            {path: reqcommon.PathCompletions, truncate: 3.0, reported: 3},
-		"cut to a raw JSON limit":     {path: reqcommon.PathCompletions, truncate: json.RawMessage("3"), reported: 3},
-		"not cut to the limit":        {path: reqcommon.PathCompletions, truncate: 3.0, reported: 5, want: 1},
-		"limit longer than prompt":    {path: reqcommon.PathCompletions, truncate: 9.0, reported: 5},
-		"limit of the model":          {path: reqcommon.PathCompletions, truncate: -1.0, reported: 5},
-		"no limit":                    {path: reqcommon.PathCompletions, truncate: nil, reported: 5},
-		"chat is truncated by render": {path: testChatCompletionsPath, truncate: 3.0, reported: 3, want: 1},
+		"cut_to_the_limit":            {path: reqcommon.PathCompletions, truncate: 3.0, reported: 3},
+		"cut_to_a_raw_json_limit":     {path: reqcommon.PathCompletions, truncate: json.RawMessage("3"), reported: 3},
+		"not_cut_to_the_limit":        {path: reqcommon.PathCompletions, truncate: 3.0, reported: 5, want: 1},
+		"limit_longer_than_prompt":    {path: reqcommon.PathCompletions, truncate: 9.0, reported: 5},
+		"limit_of_the_model":          {path: reqcommon.PathCompletions, truncate: -1.0, reported: 5},
+		"no_limit":                    {path: reqcommon.PathCompletions, truncate: nil, reported: 5},
+		"chat_is_truncated_by_render": {path: testChatCompletionsPath, truncate: 3.0, reported: 3, want: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
@@ -247,7 +247,7 @@ func TestDecodeStep_PromptTokenParity_TruncatePromptTokens(t *testing.T) {
 			reqCtx.OriginalPath = tc.path
 			reqCtx.Body["prompt"] = []any{1.0, 2.0, 3.0, 4.0, 5.0}
 			reqCtx.Body["truncate_prompt_tokens"] = tc.truncate
-			if err := step.Execute(context.Background(), reqCtx); err != nil {
+			if err := step.Execute(t.Context(), reqCtx); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			if got := counterValue(t, reg, parityMetric, nil); got != tc.want {
