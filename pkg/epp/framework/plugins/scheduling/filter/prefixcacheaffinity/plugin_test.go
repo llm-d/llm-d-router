@@ -789,3 +789,83 @@ func TestFactory_DefaultsToFullEstimate(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "ttftEstimate must be")
 }
+
+func TestFactory_DefaultMaxTTFTPenaltyMs(t *testing.T) {
+	assert.Equal(t, float64(5000), DefaultConfig.MaxTTFTPenaltyMs)
+
+	plugin, err := Factory("test", fwkplugin.StrictDecoder(nil), nil)
+	if assert.NoError(t, err) {
+		assert.Equal(t, float64(5000), plugin.(*Plugin).config.MaxTTFTPenaltyMs)
+	}
+
+	plugin, err = Factory("test", fwkplugin.StrictDecoder([]byte("{}")), nil)
+	if assert.NoError(t, err) {
+		p := plugin.(*Plugin)
+		assert.Equal(t, float64(5000), p.config.MaxTTFTPenaltyMs)
+		consumed := p.Consumes()
+		assert.Contains(t, consumed.Required, p.inFlightLoadDataKey)
+		assert.Contains(t, consumed.Required, p.uncachedRequestDataKey)
+		assert.Contains(t, consumed.Optional, attrmetrics.DeferredQueueSizeDataKey)
+	}
+
+	plugin, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"maxTTFTPenaltyMs": 0}`)), nil)
+	if assert.NoError(t, err) {
+		p := plugin.(*Plugin)
+		assert.Zero(t, p.config.MaxTTFTPenaltyMs)
+		consumed := p.Consumes()
+		assert.NotContains(t, consumed.Required, p.inFlightLoadDataKey)
+		assert.NotContains(t, consumed.Required, p.uncachedRequestDataKey)
+		assert.NotContains(t, consumed.Optional, attrmetrics.DeferredQueueSizeDataKey)
+	}
+
+	_, err = Factory("test", fwkplugin.StrictDecoder([]byte(`{"maxTTFTPenaltyMs": -1}`)), nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "maxTTFTPenaltyMs must be >= 0")
+}
+
+func TestFilter_DefaultMaxTTFTPenaltyMs(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		params       string
+		stickyTokens int64
+		want         []string
+	}{
+		{
+			name:         "default_breaks_stickiness_above_5000ms",
+			params:       `{"peakPrefillThroughput": 1000}`,
+			stickyTokens: 6500,
+			want:         []string{"a", "b"},
+		},
+		{
+			name:         "default_keeps_stickiness_at_exact_5000ms",
+			params:       `{"peakPrefillThroughput": 1000}`,
+			stickyTokens: 5500,
+			want:         []string{"a"},
+		},
+		{
+			name:         "default_keeps_stickiness_within_5000ms",
+			params:       `{"peakPrefillThroughput": 1000}`,
+			stickyTokens: 5000,
+			want:         []string{"a"},
+		},
+		{
+			name:         "explicit_zero_disables_gate",
+			params:       `{"peakPrefillThroughput": 1000, "maxTTFTPenaltyMs": 0}`,
+			stickyTokens: 6500,
+			want:         []string{"a"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin, err := Factory("test", fwkplugin.StrictDecoder([]byte(tc.params)), nil)
+			if !assert.NoError(t, err) {
+				return
+			}
+			endpoints := []fwksched.Endpoint{
+				makeEndpoint("a", 90, -1, tc.stickyTokens, 0),
+				makeEndpoint("b", 10, -1, 0, 500),
+			}
+			got := plugin.(*Plugin).Filter(t.Context(), nil, endpoints)
+			assert.Equal(t, tc.want, endpointNames(got))
+		})
+	}
+}

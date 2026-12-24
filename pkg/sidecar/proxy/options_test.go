@@ -67,6 +67,7 @@ max-idle-conns-per-host: 300
 prefill-max-retries: 3
 prefill-retry-backoff: "500ms"
 prefill-timeout: "5s"
+decode-header-timeout: "20s"
 decode-chunk-size: 128
 mooncake-bootstrap-port: 9000
 tracing: true
@@ -112,6 +113,7 @@ func TestSidecarConfiguration(t *testing.T) {
 		prefill-max-retries: 2,
 		prefill-retry-backoff: '300ms',
 		prefill-timeout: '150ms',
+		decode-header-timeout: '250ms',
 		decode-chunk-size: 256,
 		mooncake-bootstrap-port: 9001,
 		tracing: true,
@@ -172,6 +174,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 2
 				o.PrefillRetryBackoff = 300 * time.Millisecond
 				o.PrefillTimeout = 150 * time.Millisecond
+				o.DecodeHeaderTimeout = 250 * time.Millisecond
 
 				o.DecodeChunkSize = 256
 				o.Tracing = true
@@ -223,6 +226,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 3
 				o.PrefillRetryBackoff = 500 * time.Millisecond
 				o.PrefillTimeout = 5 * time.Second
+				o.DecodeHeaderTimeout = 20 * time.Second
 
 				o.DecodeChunkSize = 128
 				o.Tracing = true
@@ -288,6 +292,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 2
 				o.PrefillRetryBackoff = 300 * time.Millisecond
 				o.PrefillTimeout = 150 * time.Millisecond
+				o.DecodeHeaderTimeout = 250 * time.Millisecond
 
 				o.DecodeChunkSize = 256
 				o.Tracing = true
@@ -367,6 +372,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 3
 				o.PrefillRetryBackoff = 500 * time.Millisecond
 				o.PrefillTimeout = 5 * time.Second
+				o.DecodeHeaderTimeout = 20 * time.Second
 
 				o.DecodeChunkSize = 128
 				o.Tracing = true
@@ -556,6 +562,7 @@ func compareOptions(t *testing.T, expected, actual *Options) {
 	assertEqual(prefillMaxRetries, expected.PrefillMaxRetries, actual.PrefillMaxRetries)
 	assertEqual(prefillRetryBackoff, expected.PrefillRetryBackoff, actual.PrefillRetryBackoff)
 	assertEqual(prefillTimeout, expected.PrefillTimeout, actual.PrefillTimeout)
+	assertEqual(decodeHeaderTimeout, expected.DecodeHeaderTimeout, actual.DecodeHeaderTimeout)
 
 	assertEqual(decodeChunkSize, expected.DecodeChunkSize, actual.DecodeChunkSize)
 	assertEqual(tracingFlag, expected.Tracing, actual.Tracing)
@@ -908,6 +915,13 @@ func TestValidatePrefillTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateDecodeHeaderTimeout(t *testing.T) {
+	opts := NewOptions()
+	opts.DecodeHeaderTimeout = -time.Second
+	_ = opts.Complete()
+	require.ErrorContains(t, opts.Validate(), "--decode-header-timeout must be non-negative")
 }
 
 func TestValidateDataParallelPortRange(t *testing.T) {

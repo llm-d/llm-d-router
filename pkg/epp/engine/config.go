@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
@@ -56,6 +57,7 @@ type Config struct {
 	ConfigFile               string   // Path to the configuration file.
 	ConfigText               string   // Configuration specified as text, in lieu of a file.
 	WatchConfigFile          bool     // Watches ConfigFile and reloads supported changes.
+	StartupConfigRevision    string   // Expected revision of the watched file at startup. Empty disables revision checks.
 	ObjectivesFile           string   // Objectives (name, priority) loaded in file-discovery mode.
 	FeatureGates             []string // Feature gates applied on top of the configuration's featureGates.
 	AllowExperimentalPlugins bool     // Allows loading of experimental Alpha plugins.
@@ -116,6 +118,16 @@ func DefaultMaxRequestBodySizeForLimit(bodyLimit int64) int {
 		}
 	}
 	return DefaultMaxRequestBodySize
+}
+
+// SanitizeSizeString trims s and drops one trailing B or b, so that
+// resource.ParseQuantity accepts sizes such as 1GiB or 512MB.
+func SanitizeSizeString(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 1 && (s[len(s)-1] == 'B' || s[len(s)-1] == 'b') {
+		return s[:len(s)-1]
+	}
+	return s
 }
 
 // DefaultConfig returns a Config initialized with transport-neutral defaults.

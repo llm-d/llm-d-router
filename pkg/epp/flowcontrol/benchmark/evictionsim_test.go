@@ -388,10 +388,13 @@ func setupEvictionBenchHarness(
 		EvictionConfirmationTimeout: 10 * time.Second,
 	}
 
+	// One candidate, because the controller does not reclaim for an empty pool.
+	candidates := []fwkdl.Endpoint{fwkdl.NewEndpoint(pool.epMeta, fwkdl.NewMetrics())}
+
 	deps := controller.Deps{
 		Registry:            reg,
 		SaturationDetector:  pool,
-		EndpointCandidates:  &mocks.MockEndpointCandidates{},
+		EndpointCandidates:  &mocks.MockEndpointCandidates{Candidates: candidates},
 		UsageLimitPolicy:    usagelimits.NewConstPolicy("evict-bench", sc.hpCeiling),
 		BandSelectionPolicy: bandselection.DefaultPolicy(),
 	}

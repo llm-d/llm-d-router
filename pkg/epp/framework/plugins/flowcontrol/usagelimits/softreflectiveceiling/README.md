@@ -34,7 +34,7 @@ where `N = len(priorities)`. Band 0 receives `ceiling[0] = 1.0` and dispatches w
 
     so that, on average, each gated band's ceiling is open on 1 out of every `period` calls. Higher saturation lengthens the gated intervals; the effective dispatch rate approximates `(1 - saturation) / saturation`.
 
-All gated bands share a single policy-wide tick, so on any given call either every gated band's ceiling is open or every gated band's ceiling is closed. That monotonicity across ranks is required because the Flow Controller's dispatch loop aborts at the first band whose ceiling gates. The shared tick is bounded state used only to spread dispatch evenly across calls; signal conditioning (smoothing, hysteresis, trend detection) is delegated to the Saturation Detector layer per the `UsageLimitPolicy` contract.
+All gated bands share a single policy-wide tick, so on any given call either every gated band's ceiling is open or every gated band's ceiling is closed. That monotonicity keeps open bands as a prefix in priority order so lower bands cannot dispatch while a higher band is gated (`Processor.dispatchStep` skips gated bands per band with `continue`). The shared tick is bounded state used only to spread dispatch evenly across calls; signal conditioning (smoothing, hysteresis, trend detection) is delegated to the Saturation Detector layer per the `UsageLimitPolicy` contract.
 
 ## Inputs consumed
 
