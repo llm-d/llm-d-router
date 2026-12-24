@@ -94,6 +94,15 @@ type CoordinationConsumer interface {
 	RequiresCoordination() bool
 }
 
+// PartialPublishError is a SetBatch failure for an endpoint whose value reached
+// some peers and not others. The failure counts as a publish error, and the
+// runtime still imports the endpoint's peer snapshot.
+type PartialPublishError struct{ Err error }
+
+func (e *PartialPublishError) Error() string { return e.Err.Error() }
+
+func (e *PartialPublishError) Unwrap() error { return e.Err }
+
 // CrossReplicaBatchSyncer is an optional interface for a CrossReplicaSyncer
 // that publishes many endpoints in one call. When the syncer implements it,
 // the data layer publisher calls SetBatch once per contributor per cycle in

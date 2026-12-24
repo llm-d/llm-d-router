@@ -56,7 +56,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
-	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -287,37 +286,8 @@ func (r *Runner) stopServing() {
 	}
 	r.stopOnce.Do(func() {
 		defer r.cancelServing()
-		r.closeSyncers()
+		engine.CloseCrossReplicaSyncers(r.PluginHandle)
 	})
-}
-
-func (r *Runner) closeSyncers() {
-	if r.PluginHandle == nil || r.PluginHandle.Context().Err() != nil {
-		return
-	}
-	// Data layer and flow control may use separate syncers. Give both the
-	// same shutdown window even when one has an unresponsive peer.
-	ctx, cancel := context.WithTimeout(r.PluginHandle.Context(), time.Second)
-	defer cancel()
-	plugins := r.PluginHandle.GetAllPlugins()
-	done := make(chan struct{}, len(plugins))
-	pending := 0
-	for _, p := range plugins {
-		if closer, ok := p.(fwkdl.CrossReplicaCloser); ok {
-			pending++
-			go func() {
-				closer.Close(ctx)
-				done <- struct{}{}
-			}()
-		}
-	}
-	for range pending {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return
-		}
-	}
 }
 
 // serveWithDrain runs extProc and health on a context that outlives the manager.
@@ -514,7 +484,13 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	// --- Initialize Core EPP Components ---
 	serverRunner := runserver.NewExtProcServerRunner(opts, controllerCfg, eng)
-	if err = registerAdminHandlers(mgr, eng.AdminHandlers(), opts.EnableEndpointsAPI); err != nil {
+	adminHandlers := eng.AdminHandlers()
+	if !opts.MetricsEndpointAuth {
+		setupLog.Info("Config endpoint disabled: metrics-endpoint-auth is disabled", "path", engine.ConfigDebugPath)
+	} else {
+		adminHandlers[engine.ConfigDebugPath] = eng.ConfigDebugHandler()
+	}
+	if err = registerAdminHandlers(mgr, adminHandlers, opts.EnableEndpointsAPI); err != nil {
 		setupLog.Error(err, "Failed to setup admin handlers")
 		return nil, nil, err
 	}
