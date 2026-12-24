@@ -330,8 +330,8 @@ func TestLoadRawConfiguration(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:       "Success - Cross-replica and policy keys",
-			configText: successCrossReplicaAndPolicyKeysText,
+			name:       "Success - Pinned v1 keys",
+			configText: successPinnedV1KeysText,
 			want: &configapiv1.EndpointPickerConfig{
 				TypeMeta: metav1.TypeMeta{
 					Kind:       "EndpointPickerConfig",
@@ -339,6 +339,10 @@ func TestLoadRawConfiguration(t *testing.T) {
 				},
 				FeatureGates: configapiv1.FeatureGates{},
 				DataLayer: &configapiv1.DataLayerConfig{
+					Discovery: &configapiv1.DiscoveryConfig{
+						Endpoints: &configapiv1.EndpointDiscoveryConfig{PluginRef: "endpoint-discovery"},
+						Peers:     &configapiv1.PeerDiscoveryConfig{PluginRef: "peer-discovery"},
+					},
 					CrossReplica: &configapiv1.CrossReplicaConfig{
 						SyncerPluginRef: "syncer",
 						SyncInterval:    &metav1.Duration{Duration: 500 * time.Millisecond},
@@ -347,6 +351,7 @@ func TestLoadRawConfiguration(t *testing.T) {
 				},
 				FlowControl: &configapiv1.FlowControlConfig{
 					MaxRequests:                  ptr.To(resource.MustParse("100")),
+					EnableEviction:               true,
 					BandSelectionPolicyPluginRef: "band-selector",
 					UsageLimitPolicyPluginRef:    "usage-limit",
 					PriorityBands: []configapiv1.PriorityBandConfig{

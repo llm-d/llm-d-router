@@ -203,17 +203,23 @@ featureGates:
 - test-feature-gate=false
 `
 
-// successCrossReplicaAndPolicyKeysText pins the v1 JSON names of the fields it sets.
-const successCrossReplicaAndPolicyKeysText = `
+// successPinnedV1KeysText pins the v1 JSON names of the fields it sets.
+const successPinnedV1KeysText = `
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: endpoint-discovery
+    peers:
+      pluginRef: peer-discovery
   crossReplica:
     syncerPluginRef: syncer
     syncInterval: 500ms
     publishTimeout: 2s
 flowControl:
   maxRequests: 100
+  enableEviction: true
   bandSelectionPolicyPluginRef: band-selector
   usageLimitPolicyPluginRef: usage-limit
   priorityBands:
