@@ -362,7 +362,7 @@ func (p *Observer) lookup(endpointID string) (*endpointState, bool) {
 // record stores one TTFT observation for an endpoint and reports whether the
 // endpoint is still tracked. The value enters both load windows: they summarise
 // the same observation along different axes.
-func (p *Observer) record(endpointID string, ttftSeconds float64, load loadAtDispatch, at time.Time) bool {
+func (p *Observer) record(ctx context.Context, endpointID string, ttftSeconds float64, load loadAtDispatch, at time.Time) bool {
 	state, ok := p.lookup(endpointID)
 	if !ok {
 		return false
@@ -370,10 +370,10 @@ func (p *Observer) record(endpointID string, ttftSeconds float64, load loadAtDis
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if err := state.byRequests.add(load.requests, ttftSeconds); err != nil {
-		log.Log.WithName("latencyobserver").Error(err, "Recording TTFT observation", "endpoint", endpointID, "axis", "requests")
+		log.FromContext(ctx).Error(err, "Recording TTFT observation", "endpoint", endpointID, "axis", attrlatency.LoadAxisRequests)
 	}
 	if err := state.byTokens.add(load.tokens, ttftSeconds); err != nil {
-		log.Log.WithName("latencyobserver").Error(err, "Recording TTFT observation", "endpoint", endpointID, "axis", "tokens")
+		log.FromContext(ctx).Error(err, "Recording TTFT observation", "endpoint", endpointID, "axis", attrlatency.LoadAxisTokens)
 	}
 	state.lastTTFT, state.lastInflightAtDispatch = ttftSeconds, load
 	state.observations++

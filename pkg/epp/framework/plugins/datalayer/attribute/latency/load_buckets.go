@@ -92,19 +92,6 @@ type LoadBuckets struct {
 	BucketThreshold float64
 }
 
-// Bucket returns the bucket containing load.
-func (b *LoadBuckets) Bucket(load float64) (BucketPercentiles, bool) {
-	if b == nil {
-		return BucketPercentiles{}, false
-	}
-	for _, bucket := range b.Buckets {
-		if load >= float64(bucket.LoadMin) && (bucket.LoadMax == 0 || load < float64(bucket.LoadMax)) {
-			return bucket, true
-		}
-	}
-	return BucketPercentiles{}, false
-}
-
 // Clone returns an independent copy.
 func (b *LoadBuckets) Clone() fwkdl.Cloneable {
 	if b == nil {

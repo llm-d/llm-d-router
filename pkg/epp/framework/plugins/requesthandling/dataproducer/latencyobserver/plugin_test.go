@@ -168,7 +168,7 @@ func TestExtractEndpointLifecycle(t *testing.T) {
 		p := newObserver(t)
 		endpoint := newDataEndpoint()
 		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint}))
-		p.record("default/a", 0.5, loadAtDispatch{requests: 3}, time.Now())
+		p.record(context.Background(), "default/a", 0.5, loadAtDispatch{requests: 3}, time.Now())
 		require.Len(t, p.snapshotDebugState().Endpoints, 1)
 
 		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: endpoint}))
@@ -196,7 +196,7 @@ func TestConcurrentRecording(t *testing.T) {
 			defer wg.Done()
 			seen[i] = p.stateFor("default/a")
 			for range perGoroutine {
-				p.record("default/a", 0.5, loadAtDispatch{requests: 3, tokens: 100}, time.Now())
+				p.record(context.Background(), "default/a", 0.5, loadAtDispatch{requests: 3, tokens: 100}, time.Now())
 			}
 		}()
 	}
@@ -219,10 +219,10 @@ func TestDumpState(t *testing.T) {
 	p.stateFor("default/busy")
 	p.stateFor("default/quiet")
 	for range 6 {
-		p.record("default/busy", 0.5, loadAtDispatch{requests: 3, tokens: 2048}, time.Now())
+		p.record(context.Background(), "default/busy", 0.5, loadAtDispatch{requests: 3, tokens: 2048}, time.Now())
 	}
-	p.record("default/busy", 0.6, loadAtDispatch{requests: 3, tokens: 2048}, time.Now())
-	p.record("default/quiet", 0.2, loadAtDispatch{requests: 0}, time.Now())
+	p.record(context.Background(), "default/busy", 0.6, loadAtDispatch{requests: 3, tokens: 2048}, time.Now())
+	p.record(context.Background(), "default/quiet", 0.2, loadAtDispatch{requests: 0}, time.Now())
 	p.publish(context.Background(), "default/busy", p.stateFor("default/busy"))
 
 	raw, err := p.DumpState()

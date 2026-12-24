@@ -182,7 +182,8 @@ func clampValue(value float64) float64 {
 // snapshot summarises the window as a curve plus the merged view of the same
 // observations. Buckets below bucketMin and an overall below minMass are
 // withheld, since a percentile over a handful of observations describes nothing.
-// Caller must hold the endpoint's lock, as the bucket reads require it.
+// It also folds the merged view's P10 into the floor history, so it mutates the
+// window; caller must hold the endpoint's lock.
 func (w *loadWindow) snapshot(axis attrlatency.LoadAxis, minMass, bucketMin float64, total int64) *attrlatency.LoadBuckets {
 	snapshot := &attrlatency.LoadBuckets{
 		Axis:                 axis,
@@ -191,10 +192,8 @@ func (w *loadWindow) snapshot(axis attrlatency.LoadAxis, minMass, bucketMin floa
 		BucketThreshold:      bucketMin,
 	}
 
-	var merged *ddsketch.DDSketch
 	if w.mass() >= minMass {
-		merged = w.merged()
-		snapshot.Overall = percentilesOf(merged)
+		snapshot.Overall = percentilesOf(w.merged())
 		w.recordFloor(snapshot.Overall.P10)
 	}
 	snapshot.Floor = w.floor()

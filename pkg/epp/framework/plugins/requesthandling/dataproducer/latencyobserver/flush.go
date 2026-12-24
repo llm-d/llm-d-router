@@ -58,8 +58,8 @@ func (p *Observer) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
 // view of the curve in file-discovery mode, which serves no StateDumper.
 func (p *Observer) publish(ctx context.Context, id string, state *endpointState) {
 	state.mu.Lock()
-	// One decay per tick for the endpoint, not one per axis: applying it twice
-	// would square the factor and make the window half as long as configured.
+	// Decay applies once for both axes. Running it per axis would square the
+	// factor and halve the configured half-life.
 	state.byRequests.decay(p.cfg.decayFactor)
 	state.byTokens.decay(p.cfg.decayFactor)
 	requestMass := state.byRequests.mass()
@@ -72,6 +72,7 @@ func (p *Observer) publish(ctx context.Context, id string, state *endpointState)
 	state.publishedByTokens.Store(byTokens)
 
 	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
+		traceLogger := log.FromContext(ctx).V(logutil.TRACE)
 		for _, snapshot := range []*attrlatency.LoadBuckets{byRequests, byTokens} {
 			// An endpoint holding no evidence has nothing to report. Logging it
 			// anyway costs two lines per second per endpoint, which on a hundred
@@ -90,11 +91,9 @@ func (p *Observer) publish(ctx context.Context, id string, state *endpointState)
 				"endpoint", id, "axis", string(snapshot.Axis),
 				"buckets", len(snapshot.Buckets), "totalRequests", snapshot.TotalRequests,
 				"observedMass", mass)
-			// Per-bucket lines are TRACE, not DEBUG: at 100 endpoints a bucket
-			// list per axis per flush per second is an order of magnitude more log
-			// than the rest of the process produces, which makes DEBUG unusable on
-			// a real fleet.
-			traceLogger := log.FromContext(ctx).V(logutil.TRACE)
+			// Per-bucket detail sits at TRACE. At a hundred endpoints a bucket list
+			// per axis per flush per second is an order of magnitude more log than
+			// the rest of the process produces, which makes DEBUG unusable.
 			if !traceLogger.Enabled() {
 				continue
 			}
