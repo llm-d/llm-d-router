@@ -39,6 +39,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 // StepName is the step's type string in the pipeline config.
@@ -268,9 +269,13 @@ func (s *Step) passthrough(ctx context.Context, reqCtx *pipeline.RequestContext,
 	_, tier := s.cfg.route(reqCtx.Model, tenant)
 	// Identity headers are step-owned: strip client-supplied values
 	// unconditionally so priority cannot be self-assigned, even for tiers
-	// without a configured objective mapping.
-	reqCtx.OriginalHeaders.Del(s.cfg.ObjectiveHeader)
-	reqCtx.OriginalHeaders.Del(s.cfg.FairnessHeader)
+	// without a configured objective mapping. EPP also reads the deprecated
+	// names.
+	for _, header := range []string{s.cfg.ObjectiveHeader, s.cfg.FairnessHeader} {
+		for _, name := range metadata.HeaderNames(header) {
+			reqCtx.OriginalHeaders.Del(name)
+		}
+	}
 	if pair, ok := s.cfg.Objectives[tier]; ok {
 		objective := pair.Reserved
 		if classification == asyncClassificationOverflow {
