@@ -237,20 +237,10 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	}
 
 	tp, err := b.estimate(ctx, body)
-	if err != nil || !hasTruncatePromptTokens(body) {
-		return tp, err
+	if err != nil {
+		return nil, err
 	}
-	// vLLM truncates the prompt when truncate_prompt_tokens is set, and only a
-	// render yields the tokens it keeps, so drop the estimated tokens. The
-	// multimodal features and prompt boundaries are kept so consumers still see
-	// the media items of each prompt.
-	if !hasMultiModalFeatures(tp) {
-		return nil, errUnsupportedBody
-	}
-	for i := range tp.Prompts {
-		tp.Prompts[i].TokenIDs = nil
-	}
-	return tp, nil
+	return dropTruncatedTokens(body, tp)
 }
 
 func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {

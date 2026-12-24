@@ -48,6 +48,8 @@ Backend selection:
   A request whose parser reports `truncate_prompt_tokens` (including a Responses
   `truncation` other than `"disabled"`) gets no estimated token IDs, since only
   a render yields the tokens vLLM keeps; its multimodal features are kept.
+  The `passthrough` and `vllm` backends do the same for a native generate
+  request, which is never rendered with its truncation.
 - **`passthrough`**: passes through exact token IDs already carried by the request
   (pre-tokenized Generate, Embeddings, token-array Completions, and
   `kv_transfer_params.prompt_token_ids`). It requires no model name and no render

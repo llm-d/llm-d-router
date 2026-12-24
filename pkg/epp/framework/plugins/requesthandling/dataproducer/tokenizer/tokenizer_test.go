@@ -27,11 +27,19 @@ import (
 	tokenizerTypes "github.com/llm-d/llm-d-router/pkg/kvcache/tokenization/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+	"k8s.io/utils/ptr"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc"
+	pb "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc/api/gen"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
@@ -686,6 +694,89 @@ func TestProduce_PassthroughBackend(t *testing.T) {
 		require.NoError(t, p.Produce(ctx, req, nil))
 		assert.Nil(t, req.Body.TokenizedRequest)
 	})
+}
+
+// TestProduce_GRPCTruncatePromptTokens asserts a gRPC generate request with
+// truncate_prompt_tokens yields no tokens on the vllm and passthrough backends:
+// vLLM serves only the last tokens of the prompt, so neither the request's token
+// IDs nor a render of its text match the prompt the engine computes. Its
+// multimodal features are kept.
+func TestProduce_GRPCTruncatePromptTokens(t *testing.T) {
+	tokenIDs := &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3, 4, 5}}}
+	image := &vllmpb.MediaItem{
+		Modality: vllmpb.Modality_MODALITY_IMAGE,
+		Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+			Identifier: "img-hash", Offset: 1, Length: 2,
+		}},
+	}
+	tests := map[string]struct {
+		parser fwkrh.Parser
+		path   string
+		req    proto.Message
+		// wantFeatures is the feature count of the prompt; 0 means no TokenizedRequest.
+		wantFeatures int
+	}{
+		"token_ids": {
+			parser: vllminference.NewVllmInferenceParser(),
+			path:   vllmpb.Inference_Generate_FullMethodName,
+			req:    &vllmpb.GenerateRequest{Prompt: tokenIDs, TruncatePromptTokens: 3},
+		},
+		"token_ids_image": {
+			parser: vllminference.NewVllmInferenceParser(),
+			path:   vllmpb.Inference_Generate_FullMethodName,
+			req: &vllmpb.GenerateRequest{
+				Prompt: tokenIDs, Media: []*vllmpb.MediaItem{image}, TruncatePromptTokens: 3,
+			},
+			wantFeatures: 1,
+		},
+		"text": {
+			parser: vllminference.NewVllmInferenceParser(),
+			path:   vllmpb.Inference_Generate_FullMethodName,
+			req: &vllmpb.GenerateRequest{
+				Prompt: &vllmpb.GenerateRequest_Text{Text: "hello world"}, TruncatePromptTokens: 3,
+			},
+		},
+		"legacy_text": {
+			parser: vllmgrpc.NewVllmGRPCParser(),
+			path:   "/vllm.grpc.engine.VllmEngine/Generate",
+			req: &pb.GenerateRequest{
+				Input:          &pb.GenerateRequest_Text{Text: "hello world"},
+				SamplingParams: &pb.SamplingParams{TruncatePromptTokens: ptr.To(int32(3))},
+			},
+		},
+	}
+	backends := map[string]tokenInputProducer{
+		BackendPassthrough: passthroughBackend{},
+		BackendVLLM: renderBackend{tk: &mockTokenizer{
+			renderFunc: func(fwkrequest.RequestPayload) ([][]uint32, [][]tokenizerTypes.Offset, error) {
+				return [][]uint32{{1, 2, 3, 4, 5}}, nil, nil
+			},
+		}},
+	}
+	for backendName, backend := range backends {
+		for name, tc := range tests {
+			t.Run(backendName+"_"+name, func(t *testing.T) {
+				framed, err := grpcframe.MarshalProto(tc.req)
+				require.NoError(t, err)
+				parsed, err := tc.parser.ParseRequest(t.Context(), framed, map[string]string{":path": tc.path})
+				require.NoError(t, err)
+
+				p := &Plugin{backend: backend, backendName: backendName}
+				req := &scheduling.InferenceRequest{Body: parsed.Body}
+				require.NoError(t, p.Produce(t.Context(), req, nil))
+
+				tp := req.Body.TokenizedRequest
+				if tc.wantFeatures == 0 {
+					assert.Nil(t, tp)
+					return
+				}
+				require.NotNil(t, tp)
+				assert.Zero(t, tp.TokenCount())
+				require.Len(t, tp.Prompts, 1)
+				assert.Len(t, tp.Prompts[0].MultiModalFeatures, tc.wantFeatures)
+			})
+		}
+	}
 }
 
 // TestPluginFactory_ValidatesEstimateCaps rejects cap settings that would hide
