@@ -150,78 +150,83 @@ func (pl *PredictedLatency) ResponseBody(ctx context.Context, request *fwksched.
 		return
 	}
 
+	// The handler reports a stream or trailer error only at end of stream.
+	failed := response.EndOfStream && response.IsErrorResponse()
+
 	if predictedLatencyCtx.ttft == 0 {
-		if pl.config.StreamingMode && !response.EndOfStream {
+		if pl.config.StreamingMode && !response.EndOfStream && !response.IsErrorResponse() {
 			processFirstTokenForLatencyPrediction(ctx, pl.latencypredictor, pl.config.StreamingMode, pl.config.EndpointRoleLabel, predictedLatencyCtx, now)
 		}
-	} else if !completionOnly {
+	} else if !completionOnly && !failed {
 		processTokenForLatencyPrediction(ctx, predictedLatencyCtx, now)
 	}
 
 	if response.EndOfStream {
-		if !pl.config.StreamingMode && !completionOnly {
-			processFirstTokenForLatencyPrediction(ctx, pl.latencypredictor, pl.config.StreamingMode, pl.config.EndpointRoleLabel, predictedLatencyCtx, now)
-		}
-
-		if predictedLatencyCtx.ttft > 0 {
-			// In non-streaming mode, TTFT represents full e2e latency.
-			logger.V(logutil.TRACE).Info("Averages calculated", "avgActualTTFT", predictedLatencyCtx.ttft, "avgPredictedTTFT", predictedLatencyCtx.predictedTTFT)
-			recordRequestTTFT(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, predictedLatencyCtx.ttft/1000)
-			recordRequestPredictedTTFT(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, predictedLatencyCtx.predictedTTFT/1000)
-			if predictedLatencyCtx.ttftSLO > 0 {
-				// requestReceivedTimestamp is the PreRequest time, where ttft starts. The SLO
-				// counts from the request's arrival at the EPP.
-				ttftSinceReceived := predictedLatencyCtx.ttft + msSinceReceived(request, predictedLatencyCtx.requestReceivedTimestamp)
-				recordRequestTTFTWithSLO(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, ttftSinceReceived, predictedLatencyCtx.ttftSLO)
-			}
-		}
-
-		if predictedLatencyCtx.ttft > 0 && predictedLatencyCtx.generatedTokenCount > 1 {
-			e2eMs := float64(predictedLatencyCtx.lastTokenTimestamp.Sub(predictedLatencyCtx.requestReceivedTimestamp).Milliseconds())
-			// A chunk can carry several tokens, so the token count reported when the
-			// model server ends the stream replaces the chunk count.
-			// Without it, the count of stream data events is a closer
-			// approximation than the chunks.
-			decodeSteps := predictedLatencyCtx.generatedTokenCount - 1
-			switch {
-			case response.TerminationCause == fwkrh.TerminationCauseNatural && response.Usage.CompletionTokens > 1:
-				decodeSteps = response.Usage.CompletionTokens - 1
-			case response.StreamedEvents > 1:
-				decodeSteps = response.StreamedEvents - 1
-			}
-			predictedLatencyCtx.avgTPOT = (e2eMs - predictedLatencyCtx.ttft) / float64(decodeSteps)
-		}
-
-		if predictedLatencyCtx.avgTPOT > 0 {
-			logger.V(logutil.TRACE).Info("Averages calculated", "avgActualTPOT", predictedLatencyCtx.avgTPOT, "avgPredictedTPOT", predictedLatencyCtx.avgPredictedTPOT)
-			recordRequestTPOT(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, predictedLatencyCtx.avgTPOT/1000)
-			recordRequestPredictedTPOT(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, predictedLatencyCtx.avgPredictedTPOT/1000)
-			if predictedLatencyCtx.avgTPOTSLO > 0 {
-				recordRequestTPOTWithSLO(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, predictedLatencyCtx.avgTPOT, predictedLatencyCtx.avgTPOTSLO)
+		if !failed {
+			if !pl.config.StreamingMode && !completionOnly {
+				processFirstTokenForLatencyPrediction(ctx, pl.latencypredictor, pl.config.StreamingMode, pl.config.EndpointRoleLabel, predictedLatencyCtx, now)
 			}
 
-			if m, err := getLatestMetricsForProfile(predictedLatencyCtx, ""); err == nil {
-				entry := buildTrainingEntry(
-					pl.config.EndpointRoleLabel,
-					targetMetadata,
-					m,
-					predictedLatencyCtx.inputTokenCount,
-					0,
-					predictedLatencyCtx.avgTPOT,
-					now,
-					0,
-					0,
-					0,
-					0,
-					trainingEntryOptions{PredictedTPOT: predictedLatencyMSPtr(predictedLatencyCtx.avgPredictedTPOT)},
-				)
-				entry.PrefillTokensInFlight = predictedLatencyCtx.prefillTokensAtDispatch
-				entry.DecodeTokensInFlight = predictedLatencyCtx.decodeTokensAtDispatch
-				entry.NumRequestRunning = predictedLatencyCtx.requestsAtDispatch
-				// Request-average actual TPOT is paired with the scheduling-time
-				// selected decode/primary prediction (avgPredictedTPOT).
-				if err := pl.latencypredictor.AddTrainingDataBulk([]latencypredictor.TrainingEntry{entry}); err != nil {
-					logger.V(logutil.DEBUG).Error(err, "record TPOT training failed")
+			if predictedLatencyCtx.ttft > 0 {
+				// In non-streaming mode, TTFT represents full e2e latency.
+				logger.V(logutil.TRACE).Info("Averages calculated", "avgActualTTFT", predictedLatencyCtx.ttft, "avgPredictedTTFT", predictedLatencyCtx.predictedTTFT)
+				recordRequestTTFT(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, predictedLatencyCtx.ttft/1000)
+				recordRequestPredictedTTFT(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, predictedLatencyCtx.predictedTTFT/1000)
+				if predictedLatencyCtx.ttftSLO > 0 {
+					// requestReceivedTimestamp is the PreRequest time, where ttft starts. The SLO
+					// counts from the request's arrival at the EPP.
+					ttftSinceReceived := predictedLatencyCtx.ttft + msSinceReceived(request, predictedLatencyCtx.requestReceivedTimestamp)
+					recordRequestTTFTWithSLO(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, ttftSinceReceived, predictedLatencyCtx.ttftSLO)
+				}
+			}
+
+			if predictedLatencyCtx.ttft > 0 && predictedLatencyCtx.generatedTokenCount > 1 {
+				e2eMs := float64(predictedLatencyCtx.lastTokenTimestamp.Sub(predictedLatencyCtx.requestReceivedTimestamp).Milliseconds())
+				// A chunk can carry several tokens, so the token count reported when the
+				// model server ends the stream replaces the chunk count.
+				// Without it, the count of stream data events is a closer
+				// approximation than the chunks.
+				decodeSteps := predictedLatencyCtx.generatedTokenCount - 1
+				switch {
+				case response.TerminationCause == fwkrh.TerminationCauseNatural && response.Usage.CompletionTokens > 1:
+					decodeSteps = response.Usage.CompletionTokens - 1
+				case response.StreamedEvents > 1:
+					decodeSteps = response.StreamedEvents - 1
+				}
+				predictedLatencyCtx.avgTPOT = (e2eMs - predictedLatencyCtx.ttft) / float64(decodeSteps)
+			}
+
+			if predictedLatencyCtx.avgTPOT > 0 {
+				logger.V(logutil.TRACE).Info("Averages calculated", "avgActualTPOT", predictedLatencyCtx.avgTPOT, "avgPredictedTPOT", predictedLatencyCtx.avgPredictedTPOT)
+				recordRequestTPOT(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, predictedLatencyCtx.avgTPOT/1000)
+				recordRequestPredictedTPOT(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, predictedLatencyCtx.avgPredictedTPOT/1000)
+				if predictedLatencyCtx.avgTPOTSLO > 0 {
+					recordRequestTPOTWithSLO(ctx, pl.typedName.Name, pl.typedName.Type, predictedLatencyCtx.incomingModelName, request.TargetModel, predictedLatencyCtx.avgTPOT, predictedLatencyCtx.avgTPOTSLO)
+				}
+
+				if m, err := getLatestMetricsForProfile(predictedLatencyCtx, ""); err == nil {
+					entry := buildTrainingEntry(
+						pl.config.EndpointRoleLabel,
+						targetMetadata,
+						m,
+						predictedLatencyCtx.inputTokenCount,
+						0,
+						predictedLatencyCtx.avgTPOT,
+						now,
+						0,
+						0,
+						0,
+						0,
+						trainingEntryOptions{PredictedTPOT: predictedLatencyMSPtr(predictedLatencyCtx.avgPredictedTPOT)},
+					)
+					entry.PrefillTokensInFlight = predictedLatencyCtx.prefillTokensAtDispatch
+					entry.DecodeTokensInFlight = predictedLatencyCtx.decodeTokensAtDispatch
+					entry.NumRequestRunning = predictedLatencyCtx.requestsAtDispatch
+					// Request-average actual TPOT is paired with the scheduling-time
+					// selected decode/primary prediction (avgPredictedTPOT).
+					if err := pl.latencypredictor.AddTrainingDataBulk([]latencypredictor.TrainingEntry{entry}); err != nil {
+						logger.V(logutil.DEBUG).Error(err, "record TPOT training failed")
+					}
 				}
 			}
 		}

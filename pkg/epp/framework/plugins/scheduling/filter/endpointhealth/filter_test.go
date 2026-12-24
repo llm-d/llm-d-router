@@ -121,6 +121,11 @@ func respond(f *EndpointHealthFilter, name string, status string) {
 
 func intPtr(v int) *int { return &v }
 
+// uncapped lifts the ejection cap for the two-endpoint PD tests: with the
+// default cap, ejecting one endpoint blocks the other, so a check that the
+// other endpoint stays healthy would pass whatever it was charged.
+var uncapped = intPtr(100)
+
 // pdRequest returns a request whose scheduling picked decode as the primary
 // target and prefill as the prefill target, named on the prefill routing
 // header the way the disagg profile handler sets it.
@@ -155,7 +160,7 @@ func pdRespond(f *EndpointHealthFilter, request *fwksched.InferenceRequest,
 // the decode endpoint: the marker names the prefill stage, so the failure run
 // is charged to the prefill endpoint and the decode endpoint stays healthy.
 func TestPrefillFailureChargesPrefillEndpoint(t *testing.T) {
-	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3)})
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), MaxEjectionPercent: uncapped})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
 	request := pdRequest(decode, prefill)
@@ -311,7 +316,7 @@ func TestPrefilledSuccessResetsPrefillBackoff(t *testing.T) {
 // completed: the failure is charged to the decode endpoint, and the prefill
 // endpoint's failure run still resets.
 func TestPrefilledDecodeFailureChargesBothEndpoints(t *testing.T) {
-	f, _ := newTestFilter(t, parameters{})
+	f, _ := newTestFilter(t, parameters{MaxEjectionPercent: uncapped})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
 	request := pdRequest(decode, prefill)
@@ -336,7 +341,7 @@ func TestPrefilledDecodeFailureChargesBothEndpoints(t *testing.T) {
 // encode failures always marked, an unmarked-by-stage failure is the decode
 // endpoint's, so it is charged to the picked endpoint.
 func TestNoneMarkerChargesDecodeEndpoint(t *testing.T) {
-	f, _ := newTestFilter(t, parameters{})
+	f, _ := newTestFilter(t, parameters{MaxEjectionPercent: uncapped})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
 	request := pdRequest(decode, prefill)
@@ -354,7 +359,7 @@ func TestNoneMarkerChargesDecodeEndpoint(t *testing.T) {
 // timeout produce: it is charged to the picked endpoint like an unmarked decode
 // failure.
 func TestDecodeStageMarkerChargesDecodeEndpoint(t *testing.T) {
-	f, _ := newTestFilter(t, parameters{})
+	f, _ := newTestFilter(t, parameters{MaxEjectionPercent: uncapped})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
 	request := pdRequest(decode, prefill)
@@ -398,7 +403,7 @@ func TestMarkedResponseOutsideFailureCodesResetsNothing(t *testing.T) {
 // is outside responseFailureCodes, while non-PD 504s and 504s that name no
 // failed stage still follow responseFailureCodes.
 func TestPrefillTimeoutChargesPrefillEndpoint(t *testing.T) {
-	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3)})
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), MaxEjectionPercent: uncapped})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
 	request := pdRequest(decode, prefill)
@@ -533,7 +538,7 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes:     map[int]struct{}{502: {}, 503: {}},
 				ejectionDuration:         30 * time.Second,
 				maxEjectionDuration:      5 * time.Minute,
-				maxEjectionPercent:       100,
+				maxEjectionPercent:       10,
 				stallMinRequests:         2,
 			},
 		},
@@ -565,7 +570,7 @@ func TestFactory(t *testing.T) {
 				pollFailureDuration:  10 * time.Second,
 				responseFailureCodes: map[int]struct{}{502: {}, 503: {}},
 				maxEjectionDuration:  5 * time.Minute,
-				maxEjectionPercent:   100,
+				maxEjectionPercent:   10,
 				stallMinRequests:     2,
 			},
 		},
@@ -578,7 +583,7 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes: map[int]struct{}{},
 				ejectionDuration:     30 * time.Second,
 				maxEjectionDuration:  5 * time.Minute,
-				maxEjectionPercent:   100,
+				maxEjectionPercent:   10,
 				stallDuration:        5 * time.Second,
 				stallMinRequests:     2,
 			},
@@ -594,7 +599,7 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes:     map[int]struct{}{502: {}, 503: {}},
 				ejectionDuration:         30 * time.Second,
 				maxEjectionDuration:      5 * time.Minute,
-				maxEjectionPercent:       100,
+				maxEjectionPercent:       10,
 			},
 		},
 		{name: "malformed", params: `{"pollFailureThreshold": "three"}`, wantErr: "failed to parse"},
@@ -1321,8 +1326,11 @@ func TestOneCallerCannotEjectMostOfThePool(t *testing.T) {
 		return names(f.Filter(context.Background(), nil, candidates))
 	}
 
-	f, _ := newTestFilter(t, parameters{ResponseFailureCodes: codes})
+	f, _ := newTestFilter(t, parameters{ResponseFailureCodes: codes, MaxEjectionPercent: intPtr(100)})
 	require.Equal(t, []string{"c"}, failAAndB(f), "without a cap two of three endpoints are ejected")
+
+	f, _ = newTestFilter(t, parameters{ResponseFailureCodes: codes})
+	require.Equal(t, []string{"b", "c"}, failAAndB(f), "the default of 10% of three endpoints caps the ejections at one")
 
 	f, clock := newTestFilter(t, parameters{ResponseFailureCodes: codes, MaxEjectionPercent: intPtr(50)})
 	require.Equal(t, []string{"b", "c"}, failAAndB(f), "50% of three endpoints caps the ejections at one")
@@ -1359,6 +1367,98 @@ func TestMaxEjectionPercentIgnoresPollHealth(t *testing.T) {
 	}
 	assert.Equal(t, []string{"d"}, names(f.Filter(context.Background(), nil, candidates)),
 		"an endpoint marked unhealthy by poll health does not count toward the cap")
+}
+
+// failFive delivers five 502 responses in a row from the endpoint name.
+func failFive(f *EndpointHealthFilter, name string) {
+	for range 5 {
+		respond(f, name, "502")
+	}
+}
+
+func TestEjectionCapReopensWhenAnEjectionEnds(t *testing.T) {
+	for _, filterFirst := range []bool{false, true} {
+		name := "before the filter runs"
+		if filterFirst {
+			name = "after the filter readmits the endpoint"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, clock := newTestFilter(t, parameters{})
+			candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+			f.Filter(context.Background(), nil, candidates)
+			failFive(f, "a")
+			failFive(f, "b")
+			require.Equal(t, []string{"b"}, names(f.Filter(context.Background(), nil, candidates)),
+				"the cap of one holds b back while a is ejected")
+
+			clock.advance(30 * time.Second)
+			if filterFirst {
+				require.Len(t, f.Filter(context.Background(), nil, candidates), 2)
+			}
+			respond(f, "b", "502")
+			assert.Equal(t, []string{"a"}, names(f.Filter(context.Background(), nil, candidates)),
+				"once a's ejection ends, b's next failure ejects it")
+		})
+	}
+}
+
+// The cap tests below keep a marked unhealthy by poll health: it counts as
+// excluded but not toward the cap, so the excluded count alone cannot tell
+// whether the cap is still reached.
+
+func TestEjectionCapCountsAgainAfterPrune(t *testing.T) {
+	f, clock := newTestFilter(t, parameters{MaxEjectionPercent: intPtr(50)})
+	since := clock.now().Add(-time.Minute)
+	f.Filter(context.Background(), nil, []fwksched.Endpoint{
+		endpoint("a", failing(5, since)), endpoint("b", nil), endpoint("c", nil), endpoint("d", nil), endpoint("e", nil),
+	})
+	failFive(f, "b")
+	failFive(f, "c")
+	failFive(f, "d") // held back: b and c fill the cap of two
+
+	f.tracker.prune([]fwkdl.ID{id("a"), id("c"), id("d"), id("e")})
+	respond(f, "d", "502")
+	assert.Equal(t, []string{"e"}, names(f.Filter(context.Background(), nil, []fwksched.Endpoint{
+		endpoint("a", failing(5, since)), endpoint("c", nil), endpoint("d", nil), endpoint("e", nil),
+	})), "with b gone only c is ejected, so d's next failure ejects it")
+}
+
+func TestEjectionCapCountsAgainWhenAnEndpointJoins(t *testing.T) {
+	f, clock := newTestFilter(t, parameters{MaxEjectionPercent: intPtr(50)})
+	since := clock.now().Add(-time.Minute)
+	f.Filter(context.Background(), nil, []fwksched.Endpoint{endpoint("a", failing(5, since)), endpoint("b", nil), endpoint("c", nil)})
+	failFive(f, "b")
+	failFive(f, "c") // held back: b fills the cap of one
+
+	candidates := []fwksched.Endpoint{endpoint("a", failing(5, since)), endpoint("b", nil), endpoint("c", nil), endpoint("d", nil)}
+	f.Filter(context.Background(), nil, candidates)
+	respond(f, "c", "502")
+	assert.Equal(t, []string{"d"}, names(f.Filter(context.Background(), nil, candidates)),
+		"d raises the cap to two, so c's next failure ejects it")
+}
+
+func TestEjectionCapCountsAgainWhenAnEndpointIsRecreated(t *testing.T) {
+	f, clock := newTestFilter(t, parameters{MaxEjectionPercent: intPtr(50)})
+	since := clock.now().Add(-time.Minute)
+	f.Filter(context.Background(), nil, []fwksched.Endpoint{
+		endpoint("a", failing(5, since)), endpointAt("b", "10.0.0.2"), endpointAt("c", "10.0.0.3"),
+		endpointAt("d", "10.0.0.4"), endpointAt("e", "10.0.0.5"),
+	})
+	// d is held back: b and c fill the cap of two.
+	for _, ep := range []struct{ name, address string }{{"b", "10.0.0.2"}, {"c", "10.0.0.3"}, {"d", "10.0.0.4"}} {
+		for range 5 {
+			failFrom(f, ep.name, ep.address, "")
+		}
+	}
+
+	recreated := []fwksched.Endpoint{
+		endpoint("a", failing(5, since)), endpointAt("b", "10.0.0.9"), endpointAt("c", "10.0.0.3"),
+		endpointAt("d", "10.0.0.4"), endpointAt("e", "10.0.0.5"),
+	}
+	f.Filter(context.Background(), nil, recreated)
+	failFrom(f, "d", "10.0.0.4", "")
+	assert.Equal(t, []string{"b", "e"}, names(f.Filter(context.Background(), nil, recreated)),
+		"b's new instance is not ejected, so d's next failure ejects it")
 }
 
 func TestEndpointAddressIs(t *testing.T) {

@@ -50,6 +50,17 @@ import (
 // within Config.HeaderTimeout of RoundTrip entry.
 var ErrResponseHeaderTimeout = errors.New("timeout awaiting response headers")
 
+// inputControlKeys maps the request.InputControlHeaders to the names
+// http.Header stores them under. Header.Del would build most of them again for
+// every pod call.
+var inputControlKeys = func() map[string]string {
+	keys := make(map[string]string, request.InputControlHeaders.Len())
+	for name := range request.InputControlHeaders {
+		keys[name] = http.CanonicalHeaderKey(name)
+	}
+	return keys
+}()
+
 // errBodyReleased reports a GetBody call after the upload body was released.
 var errBodyReleased = errors.New("request body already released")
 
@@ -413,6 +424,10 @@ func (c *call) outbound(d *engine.RoutingDecision, target string) (*http.Request
 	out.URL.Host = target
 	out.Host = ""
 	for _, k := range d.HeaderMutations.Remove {
+		if key, ok := inputControlKeys[k]; ok {
+			delete(out.Header, key)
+			continue
+		}
 		out.Header.Del(k)
 	}
 	for k, v := range d.HeaderMutations.Set {

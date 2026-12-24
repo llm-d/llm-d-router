@@ -151,7 +151,7 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 			requests: fwkepp.ReqGRPCLLM(eppharness.Logger(), "test2", "", fwkepp.GenerateGRPCMethodName),
 			pods: []eppharness.PodState{
 				eppharness.P(0, 6, 0.2, "foo", "bar"), // Winner (Lowest saturated)
-				eppharness.P(1, 0, 0.85, "foo"),
+				eppharness.P(1, 0, 1.0, "foo"),
 				eppharness.P(2, 10, 0.9, "foo"),
 			},
 			wantResponses: ExpectGRPCRouteTo("192.168.1.1:8000", "test2", fwkepp.GenerateGRPCMethodName),

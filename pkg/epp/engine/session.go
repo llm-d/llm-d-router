@@ -333,7 +333,6 @@ type Session struct {
 	toolCallingForwardedPresent    bool
 	toolCallingForwardedComplete   bool
 	toolCallingResponseRecorded    bool
-	hasInboundToolSnapshot         bool
 	opaqueResponse                 bool
 	requestIsGRPC                  bool
 	responseStatusFromTrailer      bool
@@ -457,12 +456,6 @@ func (s *Session) MarkRequestSent() {
 	fairnessID, priority := s.extractFairnessAndPriority()
 	s.runningRequestsGauge = metrics.TrackRunningRequest(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority)
 	s.releaseRequestBody()
-}
-
-// HasInboundToolSnapshot reports whether the request phase captured a tool-calling
-// snapshot over the inbound request body baseline.
-func (s *Session) HasInboundToolSnapshot() bool {
-	return s.hasInboundToolSnapshot
 }
 
 // ObserveForwardedResponse feeds forwarded response body bytes to the tool-calling
@@ -935,8 +928,9 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 	// does not fire on eviction and race with GetReason in EvictionReply or Close.
 	directorCtx := ctx
 	if hasInboundToolSnapshot {
-		s.hasInboundToolSnapshot = true
-		directorCtx = toolcalling.WithRequestSnapshot(directorCtx, inboundBody, inboundToolSnapshot)
+		// body, not inboundBody: a caller may pool the inbound buffer once this
+		// call returns, while a data producer can still read the snapshot.
+		directorCtx = toolcalling.WithRequestSnapshot(directorCtx, body, inboundToolSnapshot)
 	}
 	s.SkipResponseProcessing = parseResult.SkipResponseProcessing
 	updated, err := s.deps.Director.HandleRequest(directorCtx, &s.RequestContext, parseResult.Body)
@@ -1180,7 +1174,18 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 			mixedCase = append(mixedCase, k)
 		}
 	}
-	remove := make([]string, 0, len(eppOwnedHeaderList))
+	var extraBuf [8]string
+	extras := extraBuf[:0]
+	for key := range inbound {
+		if strings.HasPrefix(key, ":") || key == "host" {
+			continue
+		}
+		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, mixedCase, key) {
+			extras = append(extras, key)
+		}
+	}
+	// The destination header is always set, so it never needs a slot.
+	remove := make([]string, 0, len(eppOwnedHeaderList)-1+len(extras))
 	for _, key := range eppOwnedHeaderList {
 		if hasSetHeader(setHeaders, mixedCase, key) {
 			continue
@@ -1192,17 +1197,8 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 		}
 		remove = append(remove, key)
 	}
-	addedDeleted := false
-	for key := range inbound {
-		if strings.HasPrefix(key, ":") || key == "host" {
-			continue
-		}
-		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, mixedCase, key) {
-			remove = append(remove, key)
-			addedDeleted = true
-		}
-	}
-	if addedDeleted {
+	if len(extras) > 0 {
+		remove = append(remove, extras...)
 		slices.Sort(remove)
 	}
 	return remove

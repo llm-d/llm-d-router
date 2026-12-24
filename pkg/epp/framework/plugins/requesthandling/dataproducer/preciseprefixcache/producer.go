@@ -272,6 +272,11 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		indexer.SetCacheFormats(sharedEvents.CacheFormats())
 		sharedEvents.SetEventFreshness(indexer.EventFreshness())
 	} else {
+		if kc := config.KVEventsConfig; kc.IndexSlidingWindowGroups && kc.WindowIndexConfig == nil &&
+			config.IndexerConfig.KVBlockIndexConfig != nil {
+			kc.WindowIndexConfig = config.IndexerConfig.KVBlockIndexConfig.InMemoryConfig
+		}
+
 		adapter, err := engineadapter.NewAdapter(config.KVEventsConfig.EngineType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create KV-events engine adapter: %w", err)
@@ -398,11 +403,13 @@ func sortedCapped(in []string, limit int) []string {
 	return out
 }
 
-// Produces declares the PrefixCacheMatchInfoDataKey published per endpoint,
-// name-bound to this producer instance, and the default key once
-// EnableDefaultKeyAlias was called.
+// Produces declares the endpoint matches, under the default key as well once
+// EnableDefaultKeyAlias was called, and the request's prefix prediction.
 func (p *Producer) Produces() map[plugin.DataKey]any {
-	produced := map[plugin.DataKey]any{p.dk: attrprefix.PrefixCacheMatchInfo{}}
+	produced := map[plugin.DataKey]any{
+		p.dk: attrprefix.PrefixCacheMatchInfo{},
+		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
+	}
 	if p.aliasSlot != nil {
 		produced[p.aliasSlot.DataKey()] = attrprefix.PrefixCacheMatchInfo{}
 	}
