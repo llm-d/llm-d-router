@@ -83,6 +83,9 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateO
 		return nil, err
 	}
 	for _, consumer := range consumers {
+		if _, ok := consumer.(fwkrh.PreRequest); !ok && len(consumer.Consumes().OptionalInPreRequest) > 0 {
+			return nil, fmt.Errorf("plugin %s declares OptionalInPreRequest keys but does not implement PreRequest", consumer.TypedName())
+		}
 		if err := reg.ValidateConsumer(consumer); err != nil {
 			return nil, err
 		}
@@ -196,8 +199,12 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 	producedKeys := producedKeySet(handle)
 	for _, p := range handle.GetAllPlugins() {
 		if consumer, ok := p.(plugin.ConsumerPlugin); ok {
-			for key := range consumer.Consumes().Optional {
-				if !producedKeys[key.String()] {
+			deps := consumer.Consumes()
+			for _, optional := range []map[plugin.DataKey]any{deps.Optional, deps.OptionalInPreRequest} {
+				for key := range optional {
+					if producedKeys[key.String()] {
+						continue
+					}
 					kv := []any{"plugin", p.TypedName().Name, "dataKey", key.String()}
 					// A producer of the same data type under another name usually means the
 					// consumer's producer name parameter is unset or names the wrong plugin.
@@ -242,7 +249,7 @@ type defaultedKey struct {
 	consumer string
 }
 
-// consumedByOther reports whether a plugin other than p declares key as Required or Optional.
+// consumedByOther reports whether a plugin other than p declares key in Consumes().
 func consumedByOther(handle plugin.Handle, p plugin.Plugin, key plugin.DataKey) bool {
 	for _, other := range handle.GetAllPlugins() {
 		if other.TypedName() == p.TypedName() {
@@ -254,6 +261,9 @@ func consumedByOther(handle plugin.Handle, p plugin.Plugin, key plugin.DataKey) 
 				return true
 			}
 			if _, ok := deps.Optional[key]; ok {
+				return true
+			}
+			if _, ok := deps.OptionalInPreRequest[key]; ok {
 				return true
 			}
 		}
@@ -305,6 +315,9 @@ const (
 	RequestControlLayer = 4
 	SchedulingLayer     = 5
 	DefaultLayer        = -1 // For plugins that don't fit into a known layer
+
+	// preRequestLayer validates the keys a plugin reads only in PreRequest.
+	preRequestLayer = RequestControlLayer
 )
 
 func pluginToLayerExecutionOrder(plugin plugin.Plugin, producerPhases map[string]fwkrh.DataProducerPhase) int {
@@ -338,7 +351,7 @@ func pluginToLayerExecutionOrder(plugin plugin.Plugin, producerPhases map[string
 		return RequestControlLayer
 	}
 	if _, ok := plugin.(fwkrh.PreRequest); ok {
-		return RequestControlLayer
+		return preRequestLayer
 	}
 	if _, ok := plugin.(fwkrh.ResponseHeaderProcessor); ok {
 		return RequestControlLayer
@@ -380,11 +393,19 @@ func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]p
 				continue
 			}
 			dependencies := consumer.Consumes()
+			dependent := false
 			if producer.Produces() != nil {
 				for producedKey, producedData := range producer.Produces() {
 					consumedData, ok := dependencies.Required[producedKey]
 					if !ok {
 						consumedData, ok = dependencies.Optional[producedKey]
+					}
+					consumerLayer := pluginToLayerExecutionOrder(consumer, producerPhases)
+					if !ok {
+						// Only PreRequest reads the key, so earlier extension points of
+						// the consumer do not limit when it is produced.
+						consumedData, ok = dependencies.OptionalInPreRequest[producedKey]
+						consumerLayer = preRequestLayer
 					}
 					if ok {
 						// Check types are same. A nil witness declares no type, matching the
@@ -396,7 +417,6 @@ func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]p
 							return nil, errors.New("data type mismatch between produced and consumed data for key: " + producedKey.String())
 						}
 						producerLayer := pluginToLayerExecutionOrder(producer, producerPhases)
-						consumerLayer := pluginToLayerExecutionOrder(consumer, producerPhases)
 						if producerLayer > consumerLayer {
 							msg := "invalid plugin layer execution order: producer " + pName + " needs to be executed before consumer " + cName
 							if _, ok := producer.(fwkrh.DataProducer); ok && (consumerLayer == RequestHandlingProducerLayer || consumerLayer == ScreenerLayer) {
@@ -404,11 +424,13 @@ func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]p
 							}
 							return nil, errors.New(msg)
 						}
-						// Consumer depends on producer, so add an edge from consumer to producer.
-						dag[cName] = append(dag[cName], pName)
-						break
+						dependent = true
 					}
 				}
+			}
+			if dependent {
+				// Consumer depends on producer, so add an edge from consumer to producer.
+				dag[cName] = append(dag[cName], pName)
 			}
 		}
 	}
