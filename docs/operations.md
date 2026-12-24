@@ -70,10 +70,12 @@ prefix state. Use leader election when one active EPP has sufficient capacity an
 the scheduling profile relies on local state that the syncer does not cover, such
 as flow-control queues.
 
-In the official charts, set `router.epp.crossReplica.enabled: true` and configure
-an external Redis address. This disables leader election, enables the Alpha
-`redis-syncer` plugin, and supports both `router.epp.replicas > 1` and
-`router.epp.autoscaling`. Redis **7.4 or newer** must be provisioned separately;
+In the official charts, set `router.epp.haMode: all-active` with
+`router.epp.crossReplica.enabled: true` and configure an external Redis address.
+The mode disables leader election, the key enables the Alpha `redis-syncer`
+plugin, and both `router.epp.replicas > 1` and `router.epp.autoscaling` are
+supported. `crossReplica.enabled` selects no mode: without one the render
+fails. Redis **7.4 or newer** must be provisioned separately;
 the chart does not deploy it. For values and Secret-based authentication, see
 [Active-active with Redis synchronization](../config/charts/README.md#active-active-with-redis-synchronization-alpha).
 
@@ -630,6 +632,7 @@ EPP supports horizontal pod autoscaling through Kubernetes HorizontalPodAutoscal
 ```yaml
 router:
   epp:
+    haMode: all-active
     autoscaling:
       enabled: true
       minReplicas: 1

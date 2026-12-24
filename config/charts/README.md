@@ -321,9 +321,10 @@ to remove it:
     `haMode: gke-preferred-backends` with `provider.name: gke`, or `haMode: leader-elected`.
 
 Naming a mode changes the EPP pod template where the chart previously emitted no flag. `all-active`
-renders `--ha-enable-leader-election=false`, which leader election being off already meant, so a release
-moving to it from `crossReplica.enabled` or `autoscaling.enabled` rolls its EPP Pods once on the
-upgrade. Nothing else about the Pods changes.
+renders `--ha-enable-leader-election=false`, which leader election being off already meant, so a
+release moving to it from `autoscaling.enabled` alone rolls its EPP Pods once on the upgrade. A
+release that set `crossReplica.enabled: true` already carried the flag and renders the same Pods.
+Nothing else about the Pods changes.
 
 `helm upgrade --reuse-values` carries the stored values of the release forward, including an explicit
 `enabled: false` on `router.proxy.priorityRouting` and `provider.gke.preferredBackends`, and an
@@ -335,10 +336,12 @@ Under `priority-routing` and `gke-preferred-backends` the StatefulSet takes its 
 `provider.gke.preferredBackends.preferredReplicas` and `defaultReplicas`. Remove
 `router.epp.replicas`, or set it to `1` when `--reuse-values` keeps it in the stored values.
 
-Set the mode before removing the legacy `enabled`. A sizing field above `1` without its mode fails
-the render, but both fields default to `1`, so a release sized `1` primary and `1` standby is
-indistinguishable from a release that never configured the mode: dropping `enabled` without adding
-`haMode` renders a single-replica EPP Deployment with no standby and no error.
+Set the mode and remove `enabled` in the same upgrade: `true` is rejected under every mode,
+including the one that replaces it, so neither change renders on its own. A sizing field above `1`
+without its mode also fails the render, but both fields default to `1`, so a release sized `1`
+primary and `1` standby is indistinguishable from a release that never configured the mode: dropping
+`enabled` without adding `haMode` renders a single-replica EPP Deployment with no standby and no
+error.
 
 #### Cross-replica state synchronization (Alpha)
 
@@ -1247,7 +1250,7 @@ Configures routing policies, target Gateway interfaces, and priority objectives 
 | `provider.istio.destinationRule.host` | Custom host value for Istio DestinationRule. | `""` |
 | `provider.istio.destinationRule.trafficPolicy.connectionPool` | Connection pool settings for Istio DestinationRule. | `{}` |
 | `provider.gke.backendTimeoutSec` | `timeoutSec` of the `GCPBackendPolicy`. Raise it above the longest time EPP can hold a request in its flow-control queue. | `300` |
-| `provider.gke.preferredBackends.enabled` | Superseded by `router.epp.haMode=gke-preferred-backends`, which selects the mode. A `true` value fails the render unless that mode is set; `false` stays accepted, because `helm upgrade --reuse-values` carries it forward. | `false` |
+| `provider.gke.preferredBackends.enabled` | Superseded by `router.epp.haMode=gke-preferred-backends`, which selects the mode. A `true` value fails the render, including under that mode; `false` stays accepted, because `helm upgrade --reuse-values` carries it forward. | `false` |
 | `provider.gke.preferredBackends.preferredReplicas` | Replica count for primary active pod ordinals pinned to PREFERRED tier. | `1` |
 | `provider.gke.preferredBackends.defaultReplicas` | Replica count for standby backup pod ordinals pinned to DEFAULT tier. | `1` |
 | `provider.gke.preferredBackends.balancingMode` | Load balancing calculation mode (`RATE`, `UTILIZATION`, `CONNECTION`). | `RATE` |
@@ -1261,11 +1264,13 @@ Configures routing policies, target Gateway interfaces, and priority objectives 
 #### Complete Gateway Example
 
 ```yaml
+router:
+  epp:
+    haMode: gke-preferred-backends # Selects the hot-standby mode
 provider:
   name: gke # Use GKE gateway implementation
   gke:
     preferredBackends:
-      enabled: true
       preferredReplicas: 1
       defaultReplicas: 1
       balancingMode: RATE
@@ -1318,7 +1323,7 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.extProcMessageTimeout` | Envoy `ext_proc` `message_timeout`: how long Envoy waits for each EPP response. Raise it above the longest time EPP can hold a request in its flow-control queue. Applies to `proxyType=envoy` only. | `1000s` |
 | `router.proxy.upstreamIdleTimeout` | How long Envoy keeps an idle connection to a model server. Keep it below the model server's HTTP keep-alive: when the server closes first, a request sent on the connection as it closes fails with a 503. Empty uses Envoy's default (1h). Applies to `proxyType=envoy` only. | `""` |
 | `router.proxy.extraRoutes` | Envoy routes matched before the default route, rendered verbatim. Envoy sends a route's requests to EPP unless the route disables the `envoy.filters.http.ext_proc` filter. Applies to `proxyType=envoy` only. | `[]` |
-| `router.proxy.priorityRouting.enabled` | Superseded by `router.epp.haMode=priority-routing`, which selects the mode. A `true` value fails the render unless that mode is set; `false` stays accepted, because `helm upgrade --reuse-values` carries it forward. See [Priority Routing](../../docs/operations.md#priority-routing-standalone-service-mode). | `false` |
+| `router.proxy.priorityRouting.enabled` | Superseded by `router.epp.haMode=priority-routing`, which selects the mode. A `true` value fails the render, including under that mode; `false` stays accepted, because `helm upgrade --reuse-values` carries it forward. See [Priority Routing](../../docs/operations.md#priority-routing-standalone-service-mode). | `false` |
 | `router.proxy.priorityRouting.primaryReplicas` | Number of active EPP pod ordinals in Priority 0 under `router.epp.haMode=priority-routing`. | `1` |
 | `router.proxy.priorityRouting.standbyReplicas` | Number of Priority 1 EPP pods. Envoy uses one ClusterIP Service per standby ordinal. | `1` |
 | `router.proxy.priorityRouting.connectTimeout` | Connection timeout for the `ext_proc` cluster under `router.epp.haMode=priority-routing`. | `"0.250s"` |
