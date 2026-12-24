@@ -308,6 +308,7 @@ When running multiple EPP replicas, plugins differ in whether and how they share
 | `session-state-producer` | Local only | Maintains `SessionStateRegistry` factual history for `agent-identity` sessions in process memory. |
 | `session-affinity-filter` and `session-affinity-scorer` with `strategy: session_id` | Local only | Maintains server-side TTL session-to-pod binding maps in process memory. (`session-id-producer` only extracts the session identifier attribute per request.) |
 | `latency-observer-producer-hub` | Local only | Keeps a rolling TTFT percentile window from responses observed by that hub replica. |
+| `self-calibrating-latency-producer` | Local only | Calibrates per-endpoint prefill throughput (`C_max`), request rate (`R_req`), and fixed overhead (`T_prep`) locally from optional pushed `LoadSnapshot` frames (`load-snapshot-source`), independently scraped model-server metrics, and observed streaming responses. |
 | `burst-prefix-cache-producer` | Local only | Tracks in-flight prompt-sharing burst windows in process memory. |
 | `mm-embeddings-cache-producer` | Local only | Tracks multimodal embeddings cache matches in process memory. |
 | `no-hit-lru-scorer` | Local only | Maintains the cold-request pod LRU ordering in process memory. |
