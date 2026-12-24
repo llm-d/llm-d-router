@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -33,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -372,6 +374,19 @@ func TestRespond_AnswersModelList(t *testing.T) {
 	assert.Equal(t, []string{"base"}, modelIDs(unmarshalModelResponse(t, resp.Body).Data))
 }
 
+func TestRespond_EmptyModelList(t *testing.T) {
+	t.Parallel()
+
+	empty := endpointWithModels(attrmodels.ModelDataCollection{}...)
+	req := &fwkrh.RequestLine{Method: http.MethodGet, Path: reqcommon.PathModels}
+	resp, err := New().Respond(t.Context(), req, []fwkdl.Endpoint{empty})
+
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.JSONEq(t, `{"object":"list","data":[]}`, string(resp.Body))
+}
+
 func TestRespond_SkipsModelEntriesWithoutID(t *testing.T) {
 	t.Parallel()
 
@@ -428,8 +443,13 @@ func TestRespond_Declines(t *testing.T) {
 func TestRespond_UnavailableBeforeFirstScrape(t *testing.T) {
 	t.Parallel()
 
-	// Registered but unscraped endpoints must not produce an empty 200.
-	endpoints := []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}
+	// Both a missing attribute and a dynamic attribute returning a nil list
+	// must leave the endpoint unreported.
+	pending := fwkdl.NewEndpoint(nil, nil)
+	fwkdl.NewSlot[*fwkdl.DynamicAttribute](attrmodels.ModelsAttributeKey).Put(pending.GetAttributes(), &fwkdl.DynamicAttribute{
+		Get: func() fwkdl.Cloneable { return attrmodels.ModelDataCollection(nil) },
+	})
+	endpoints := []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil), pending}
 
 	resp, err := New().Respond(context.Background(),
 		&fwkrh.RequestLine{Method: http.MethodGet, Path: "/v1/models"}, endpoints)
@@ -515,6 +535,39 @@ func (e *countingPeekEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, boo
 	return e.Endpoint.Get(key)
 }
 
+type endpointWithAttributes struct {
+	fwkdl.Endpoint
+	attrs fwkdl.AttributeMap
+}
+
+func (e endpointWithAttributes) GetAttributes() fwkdl.AttributeMap { return e.attrs }
+
+func TestRespondModelAttributeAccess(t *testing.T) {
+	t.Parallel()
+
+	type getOnlyAttrs struct{ fwkdl.AttributeMap }
+	listed := &countingPeekEndpoint{Endpoint: scheduledEndpoint("pod-a", attrmodels.ModelData{ID: "base"})}
+	missing := &countingPeekEndpoint{Endpoint: scheduledEndpoint("pod-b")}
+	fallback := &countingPeekEndpoint{Endpoint: scheduledEndpoint("pod-c", attrmodels.ModelData{ID: "adapter", Parent: "base"})}
+	endpoints := []fwkdl.Endpoint{
+		endpointWithAttributes{fwkdl.NewEndpoint(listed.GetMetadata(), nil), listed},
+		endpointWithAttributes{fwkdl.NewEndpoint(missing.GetMetadata(), nil), missing},
+		endpointWithAttributes{fwkdl.NewEndpoint(fallback.GetMetadata(), nil), getOnlyAttrs{fallback}},
+	}
+
+	req := &fwkrh.RequestLine{Method: http.MethodGet, Path: reqcommon.PathModels}
+	resp, err := New().Respond(t.Context(), req, endpoints)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, []string{"adapter", "base"}, modelIDs(unmarshalModelResponse(t, resp.Body).Data))
+	for _, ep := range []*countingPeekEndpoint{listed, missing} {
+		assert.Equal(t, 1, ep.peeks, "Peek calls for %s", ep.GetMetadata().ID.Name)
+		assert.Zero(t, ep.gets, "Get calls for %s", ep.GetMetadata().ID.Name)
+	}
+	assert.Equal(t, 1, fallback.gets)
+	assert.Zero(t, fallback.peeks)
+}
+
 func TestScreenModelAttributeAccess(t *testing.T) {
 	screener := New().WithName("screen-attribute-access")
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{screener})
@@ -583,6 +636,53 @@ type fakeRegistrar struct {
 func (f *fakeRegistrar) Register(reg fwkdl.PendingRegistration) error {
 	f.registered = append(f.registered, reg)
 	return nil
+}
+
+func BenchmarkRespond(b *testing.B) {
+	for _, tc := range []struct {
+		endpoints, shared, unique int
+	}{
+		{8, 1, 0},
+		{512, 1, 0},
+		{512, 64, 0},
+		{512, 56, 8},
+		{512, 0, 64},
+	} {
+		name := fmt.Sprintf("endpoints_%d_shared_%d_unique_%d", tc.endpoints, tc.shared, tc.unique)
+		b.Run(name, func(b *testing.B) {
+			endpoints := make([]fwkdl.Endpoint, tc.endpoints)
+			order := rand.New(rand.NewPCG(1, 2)).Perm(tc.endpoints)
+			for i, pod := range order {
+				models := make([]attrmodels.ModelData, tc.shared+tc.unique)
+				for j := range models {
+					id := j
+					if j >= tc.shared {
+						id += pod * tc.unique
+					}
+					models[j] = attrmodels.ModelData{
+						ID:      fmt.Sprintf("model-%05d", id),
+						Object:  "model",
+						Created: 1699999999,
+						OwnedBy: "vllm",
+					}
+				}
+				endpoints[i] = endpointWithIDAndModels(fmt.Sprintf("pod-%04d", pod), models...)
+			}
+
+			responder := New()
+			req := &fwkrh.RequestLine{Method: http.MethodGet, Path: reqcommon.PathModels}
+			b.ReportAllocs()
+			for b.Loop() {
+				resp, err := responder.Respond(b.Context(), req, endpoints)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if resp == nil || resp.StatusCode != http.StatusOK {
+					b.Fatal("expected a successful model list response")
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkScreen(b *testing.B) {
