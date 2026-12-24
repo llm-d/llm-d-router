@@ -60,14 +60,9 @@ type Record struct {
 	// Scores are index-aligned with Candidates, and each entry with Scorers:
 	// Scores[i][j] is the score Scorers[j] gave Candidates[i] before the
 	// scheduler clamps it to [0, 1], or 0 when that scorer did not score it.
-	// A candidate whose entry is empty has a weighted score no higher than
-	// any candidate with scores.
 	Scores [][]float64 `json:"scores,omitempty"`
 	// Picker is the type of the profile's picker.
 	Picker string `json:"picker,omitempty"`
-	// CandidatesCut is true when Candidates holds only part of the endpoints
-	// the picker chose from.
-	CandidatesCut bool `json:"candidatesCut,omitempty"`
 }
 
 // Scorer is a scorer of a scheduling profile and its weight.

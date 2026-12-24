@@ -401,7 +401,7 @@ func TestHandleRequest_CapturesNoPromptHeadersOrSessionID(t *testing.T) {
 	allowed := []string{
 		"schemaVersion", "time", "requestID", "profile", "candidates", "endpoint",
 		"hashScheme", "blockSize", "blockHashes", "predictedCachedTokens", "engineCachedTokens",
-		"scorers", "scores", "picker", "candidatesCut",
+		"scorers", "scores", "picker",
 	}
 	for name := range fields {
 		require.Contains(t, allowed, name)
