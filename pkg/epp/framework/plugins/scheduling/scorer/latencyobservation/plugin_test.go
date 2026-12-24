@@ -281,3 +281,40 @@ func TestConsumesRequestAxis(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, plugin.(*Scorer).percentilesDataKey.String(), "TTFTPercentilesByRequests")
 }
+
+// BenchmarkScore measures the per-request scoring cost across a hundred
+// candidates: the hot path a rewrite of the prediction could regress.
+func BenchmarkScore(b *testing.B) {
+	ctx := context.Background()
+	s := NewScorer(DefaultConfig).WithExplorationRate(0)
+	endpoints := make([]fwksched.Endpoint, 100)
+	for i := range endpoints {
+		load := int64(i % 24)
+		endpoints[i] = newEndpoint(trusted(), &load)
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		s.Score(ctx, nil, endpoints)
+	}
+}
+
+// BenchmarkScoreEightBuckets is the same measurement with a fully populated
+// curve, which is what a calibrated endpoint publishes.
+func BenchmarkScoreEightBuckets(b *testing.B) {
+	ctx := context.Background()
+	s := NewScorer(DefaultConfig).WithExplorationRate(0)
+	full := trusted()
+	full.Buckets = nil
+	for i := range 8 {
+		full.Buckets = append(full.Buckets, bucket(float64(i*4), 0.2+float64(i)*0.05))
+	}
+	endpoints := make([]fwksched.Endpoint, 100)
+	for i := range endpoints {
+		load := int64(i % 24)
+		endpoints[i] = newEndpoint(full, &load)
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		s.Score(ctx, nil, endpoints)
+	}
+}

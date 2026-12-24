@@ -41,12 +41,12 @@ func newDataEndpoint() fwkdl.Endpoint {
 	}, nil)
 }
 
-func newObserver(t *testing.T) *Observer {
+func newObserver(t testing.TB) *Observer {
 	t.Helper()
 	return newObserverWithConfig(t, DefaultConfig)
 }
 
-func newObserverWithConfig(t *testing.T, cfg Config) *Observer {
+func newObserverWithConfig(t testing.TB, cfg Config) *Observer {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -246,4 +246,17 @@ func TestDumpState(t *testing.T) {
 
 	assert.Equal(t, "default/quiet", dump.Endpoints[1].Endpoint)
 	assert.Equal(t, int64(1), dump.Endpoints[1].Observations)
+}
+
+// BenchmarkRecord measures the per-request observer cost: one TTFT observation
+// into both load windows.
+func BenchmarkRecord(b *testing.B) {
+	ctx := context.Background()
+	p := newObserver(b)
+	p.stateFor("default/a")
+	load := loadAtDispatch{requests: 3, tokens: 2048}
+	b.ResetTimer()
+	for b.Loop() {
+		p.record(ctx, "default/a", 0.25, load, time.Now())
+	}
 }
