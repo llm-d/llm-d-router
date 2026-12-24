@@ -30,6 +30,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -1746,6 +1747,126 @@ func TestInFlightLoadProducerFactory_MaxEstimatedOutputTokens(t *testing.T) {
 		_, err := newProducer(t, Config{AddEstimatedOutputTokens: true, MaxEstimatedOutputTokens: ptr.To(int64(-1))})
 		require.Error(t, err)
 	})
+}
+
+// newImageEstimateProducer builds a producer from raw JSON parameters with the
+// strict decoder the config loader uses.
+func newImageEstimateProducer(t *testing.T, params string) (*InFlightLoadProducer, error) {
+	t.Helper()
+	p, err := InFlightLoadProducerFactory(InFlightLoadProducerType,
+		fwkplugin.StrictDecoder(json.RawMessage(params)),
+		fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())))
+	if err != nil {
+		return nil, err
+	}
+	return p.(*InFlightLoadProducer), nil
+}
+
+func TestInFlightLoadProducerFactory_ImageEstimate(t *testing.T) {
+	// Not parallel: the factory registers the package-level metrics.
+	tests := []struct {
+		name       string
+		params     string
+		size       string
+		steps      *int64
+		n          *int64
+		layers     *int64
+		resolution *int64
+		want       int64
+	}{
+		{name: "no_image_estimate_keeps_defaults", params: `{}`, size: "", want: 5243},
+		{name: "default_steps_apply_when_steps_omitted", params: `{"imageEstimate":{"defaultInferenceSteps":4}}`, size: "1024x1024", want: 420},
+		{name: "request_steps_override_default_steps", params: `{"imageEstimate":{"defaultInferenceSteps":4}}`, size: "1024x1024", steps: ptr.To(int64(20)), want: 2098},
+		{name: "default_size_applies_when_size_omitted", params: `{"imageEstimate":{"defaultSize":"512x512"}}`, size: "", want: 1311},
+		{name: "layered_request_ignores_default_size", params: `{"imageEstimate":{"defaultSize":"512x512"}}`, size: "", layers: ptr.To(int64(4)), want: 10240},
+		{name: "layered_resolution_overrides_default_size", params: `{"imageEstimate":{"defaultSize":"512x512"}}`, size: "", layers: ptr.To(int64(4)), resolution: ptr.To(int64(768)), want: 14746},
+		{name: "request_size_overrides_default_size", params: `{"imageEstimate":{"defaultSize":"512x512"}}`, size: "768x768", want: 2950},
+		{name: "unparsable_size_uses_default_size", params: `{"imageEstimate":{"defaultSize":"512x512"}}`, size: "auto", want: 1311},
+		{name: "max_images_clamps_n", params: `{"imageEstimate":{"maxImages":2}}`, size: "1024x1024", n: ptr.To(int64(5)), want: 10486},
+		{name: "max_images_raises_default_cap", params: `{"imageEstimate":{"maxImages":12}}`, size: "1024x1024", n: ptr.To(int64(100)), want: 62915},
+		{name: "work_scale_divides_pixel_steps", params: `{"imageEstimate":{"workScale":20000}}`, size: "1024x1024", want: 2622},
+		{name: "zero_values_keep_defaults", params: `{"imageEstimate":{"defaultInferenceSteps":0,"defaultSize":"","maxImages":0,"workScale":0}}`, size: "", n: ptr.To(int64(12)), want: 52429},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := newImageEstimateProducer(t, tc.params)
+			require.NoError(t, err)
+			req := imagesRequest(tc.size, tc.steps, tc.n)
+			req.Body.Images.Layers = tc.layers
+			req.Body.Images.Resolution = tc.resolution
+			require.Equal(t, tc.want, p.tokenEstimator.EstimateOutputFromRequest(req))
+		})
+	}
+}
+
+func TestInFlightLoadProducerFactory_ImageEstimateRejectsInvalid(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		params  string
+		wantErr string
+	}{
+		{name: "negative_default_steps", params: `{"imageEstimate":{"defaultInferenceSteps":-1}}`, wantErr: "imageEstimate.defaultInferenceSteps"},
+		{name: "default_steps_above_max", params: `{"imageEstimate":{"defaultInferenceSteps":201}}`, wantErr: "imageEstimate.defaultInferenceSteps"},
+		{name: "negative_max_images", params: `{"imageEstimate":{"maxImages":-1}}`, wantErr: "imageEstimate.maxImages"},
+		{name: "max_images_above_limit", params: `{"imageEstimate":{"maxImages":1001}}`, wantErr: "imageEstimate.maxImages"},
+		{name: "negative_work_scale", params: `{"imageEstimate":{"workScale":-1}}`, wantErr: "imageEstimate.workScale"},
+		{name: "work_scale_below_one", params: `{"imageEstimate":{"workScale":0.5}}`, wantErr: "imageEstimate.workScale"},
+		{name: "malformed_default_size", params: `{"imageEstimate":{"defaultSize":"abc"}}`, wantErr: "imageEstimate.defaultSize"},
+		{name: "zero_dimension_default_size", params: `{"imageEstimate":{"defaultSize":"0x512"}}`, wantErr: "imageEstimate.defaultSize"},
+		{name: "oversized_default_size", params: `{"imageEstimate":{"defaultSize":"8192x8192"}}`, wantErr: "imageEstimate.defaultSize"},
+		{name: "unknown_field", params: `{"imageEstimate":{"defaultInferenceStep":4}}`, wantErr: `unknown field "defaultInferenceStep"`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := newImageEstimateProducer(t, tc.params)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// TestInFlightLoadProducer_ImageEstimateLoad checks that a pool's imageEstimate
+// reaches the load the producer publishes and tracks, and is released at the
+// end of the response.
+func TestInFlightLoadProducer_ImageEstimateLoad(t *testing.T) {
+	// Not parallel: the factory registers the package-level metrics.
+	const configured = `"imageEstimate":{"defaultInferenceSteps":4,"defaultSize":"512x512","maxImages":12,"workScale":20000}`
+	for _, tc := range []struct {
+		name   string
+		params string
+		want   int64
+	}{
+		// 4 steps x 512x512 x 12 images / 20000.
+		{name: "configured", params: `{"addEstimatedOutputTokens":true,` + configured + `}`, want: 630},
+		// 50 steps x 1024x1024 x 10 images (default cap) / 10000.
+		{name: "default", params: `{"addEstimatedOutputTokens":true}`, want: 52429},
+		{name: "output_estimate_disabled", params: `{` + configured + `}`, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			producer, err := newImageEstimateProducer(t, tc.params)
+			require.NoError(t, err)
+			ep := newStubSchedulingEndpoint(tc.name)
+			req := makeTokenRequest("image-"+tc.name, 0)
+			req.Body.Images = &fwkrequest.ImagesGenerationsRequest{N: ptr.To(int64(12))}
+			endpoints := []fwksched.Endpoint{ep}
+
+			require.NoError(t, producer.Produce(t.Context(), req, endpoints))
+			value, ok := ep.Get(producer.uncachedRequestTokensDk)
+			require.True(t, ok)
+			require.Equal(t, tc.want, value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+
+			req.SchedulingResult = makeSchedulingResult(tc.name)
+			require.NoError(t, producer.PreRequest(t.Context(), req, req.SchedulingResult))
+			id := ep.GetMetadata().ID.String()
+			require.Equal(t, tc.want, producer.tokenTracker.get(id))
+			producer.ResponseBody(t.Context(), req, &fwkrh.Response{EndOfStream: true}, nil)
+			require.Zero(t, producer.tokenTracker.get(id))
+		})
+	}
 }
 
 // newStubSchedulingEndpointWithRole creates a stub endpoint carrying the given

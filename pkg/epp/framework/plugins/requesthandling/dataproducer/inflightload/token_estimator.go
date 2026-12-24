@@ -18,6 +18,7 @@ limitations under the License.
 package inflightload
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"sync"
@@ -66,9 +67,9 @@ const (
 
 	// Image output is diffusion work: steps x output pixels x images, scaled
 	// to token-equivalent work. The defaults match the common Qwen-Image
-	// deployment. A request that omits size, num_inference_steps, or n is
-	// estimated with these defaults even when the serving model's own defaults
-	// differ (for example a 4-step FLUX-schnell).
+	// deployment. The producer's imageEstimate parameters override them for a
+	// pool that serves a model with other defaults (for example a 4-step
+	// FLUX-schnell).
 	imageDefaultInferenceSteps int64 = 50
 	imageDefaultPixels         int64 = 1024 * 1024
 	imageMaxInferenceSteps     int64 = 200
@@ -113,6 +114,9 @@ type SimpleTokenEstimator struct {
 	// regardless of the client-requested cap. nil means no cap. Image work is
 	// not capped.
 	MaxEstimatedOutputTokens *int64
+	// imageEstimate overrides the image defaults for the model this pool
+	// serves. Only the factory sets it, after validating it.
+	imageEstimate ImageEstimateConfig
 
 	mu         sync.Mutex // guards unknownAvg and unknownN
 	unknownAvg float64
@@ -171,7 +175,7 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 	// Image output is diffusion work expressed in token-equivalent units, not a
 	// text output length, so the text-token client and operator caps do not apply.
 	if images := request.Body.Images; images != nil {
-		return imageOutputWork(images)
+		return imageOutputWork(images, e.imageEstimate)
 	}
 
 	// Transcription and translation output length follows the uploaded audio,
@@ -233,16 +237,16 @@ func ttsOutputFrames(tts *fwkrequest.TextToSpeechRequest, clientCap *int64) int6
 // imageOutputWork estimates the diffusion work an image request will perform:
 // num_inference_steps x output pixels x image count, with layered requests
 // additionally denoising the origin frame plus one frame per requested layer.
-// One work unit is 10,000 pixel-steps, so a 1024x1024, 50-step, single-image
-// request is about 5,243.
-func imageOutputWork(images *fwkrequest.ImagesGenerationsRequest) int64 {
-	steps := imageDefaultInferenceSteps
+// One work unit is 10,000 pixel-steps unless the pool sets workScale, so a
+// 1024x1024, 50-step, single-image request is about 5,243.
+func imageOutputWork(images *fwkrequest.ImagesGenerationsRequest, cfg ImageEstimateConfig) int64 {
+	steps := cmp.Or(cfg.DefaultInferenceSteps, imageDefaultInferenceSteps)
 	if images.NumInferenceSteps != nil && *images.NumInferenceSteps > 0 {
 		steps = min(*images.NumInferenceSteps, imageMaxInferenceSteps)
 	}
 	n := int64(1)
 	if images.N != nil && *images.N > 0 {
-		n = min(*images.N, imageMaxImages)
+		n = min(*images.N, cmp.Or(cfg.MaxImages, imageMaxImages))
 	}
 
 	layers := int64(1)
@@ -258,6 +262,9 @@ func imageOutputWork(images *fwkrequest.ImagesGenerationsRequest) int64 {
 	}
 
 	pixels := imageDefaultPixels
+	if w, h := fwkrequest.ParseResolution(cfg.DefaultSize); w > 0 && h > 0 {
+		pixels = w * h
+	}
 	if w, h := fwkrequest.ParseResolution(images.Size); w > 0 && h > 0 {
 		// Divide before multiplying so an oversized dimension cannot overflow.
 		if w > imageMaxPixels/h {
@@ -277,7 +284,7 @@ func imageOutputWork(images *fwkrequest.ImagesGenerationsRequest) int64 {
 		}
 	}
 
-	work := int64(math.Ceil(float64(steps*n*layers*pixels) / imageWorkScale))
+	work := int64(math.Ceil(float64(steps*n*layers*pixels) / cmp.Or(cfg.WorkScale, imageWorkScale)))
 	return max(work, 1)
 }
 
