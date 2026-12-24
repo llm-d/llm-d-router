@@ -21,7 +21,9 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,10 +39,15 @@ import (
 const (
 	// ageRenewal is the shortest time between two encodings of one scrape.
 	ageRenewal = time.Second
-	// receiptTTL is how long an endpoint remembers a publisher it no longer
-	// hears from. It outlives any value that a syncer still holds.
+	// receiptTTL is how long an endpoint remembers a publisher that no syncer
+	// value names any more. A syncer's stateTTL has no upper bound, so a value
+	// that is still held keeps its receipt, whatever its age.
 	receiptTTL = time.Minute
 )
+
+// errEndpointNotReady is returned by ImportCrossReplica for an endpoint whose
+// add event has not reached Extract yet; the runtime retries the import.
+var errEndpointNotReady = errors.New("core-metrics-extractor: endpoint not registered yet")
 
 // scrape holds the last valid value of each metric that one replica scraped from
 // an endpoint, as replicas exchange it. Every duration in it was measured on the
@@ -219,10 +226,12 @@ func valueCount(mapping *Mapping) int {
 	return int(builtinMetrics) + len(mapping.CustomMetrics)
 }
 
-// use drops what was observed with another mapping. e.mu must be held.
+// use drops what was observed with another mapping, and withdraws it from the
+// other replicas. e.mu must be held.
 func (e *sharedEndpoint) use(mapping *Mapping) {
 	if e.mapping != mapping {
 		e.mapping, e.observed, e.own = mapping, make([]time.Time, valueCount(mapping)), nil
+		e.published.Store(nil)
 	}
 }
 
@@ -326,8 +335,9 @@ func (e *sharedEndpoint) apply(ext *Extractor, mapping *Mapping, in *scrape) {
 // first arrived. The estimate is later than the fetch by the time s spent in
 // transit. It is recorded per endpoint and publisher, so neither a repeated
 // arrival nor the wait for the import changes it. ok is false for a scrape that
-// arrives after a later one of its publisher.
-func (x *exchange) received(s *scrape, now time.Time) (fetched time.Time, ok bool) {
+// arrives after a later one of its publisher. held are all values the syncer
+// holds for the endpoint, s among them.
+func (x *exchange) received(s *scrape, held []any, now time.Time) (fetched time.Time, ok bool) {
 	fetched = now.Add(-s.Age)
 	e := x.registered(s.Endpoint)
 	if e == nil {
@@ -346,13 +356,21 @@ func (x *exchange) received(s *scrape, now time.Time) (fetched time.Time, ok boo
 			e.receipts = make(map[string]receipt)
 		}
 		for publisher, old := range e.receipts {
-			if now.Sub(old.seen) > receiptTTL {
+			if now.Sub(old.seen) > receiptTTL && !publishedBy(publisher, held) {
 				delete(e.receipts, publisher)
 			}
 		}
 	}
 	e.receipts[s.Publisher] = receipt{sequence: s.Sequence, fetched: fetched, seen: now}
 	return fetched, true
+}
+
+// publishedBy reports whether any of the values is a scrape of publisher.
+func publishedBy(publisher string, values []any) bool {
+	return slices.ContainsFunc(values, func(value any) bool {
+		s, ok := value.(*scrape)
+		return ok && s.Publisher == publisher
+	})
 }
 
 // latest returns the scrape that was fetched last, or an empty one. Several
@@ -369,7 +387,7 @@ func (x *exchange) latest(values []any) any {
 		}
 		fetched := s.fetched
 		if fetched.IsZero() {
-			if fetched, ok = x.received(s, now); !ok {
+			if fetched, ok = x.received(s, values, now); !ok {
 				continue
 			}
 		}
@@ -479,7 +497,7 @@ func (ext *Extractor) ImportCrossReplica(_ context.Context, endpointID string, p
 	}
 	e := ext.exchange.lock(endpointID)
 	if e == nil {
-		return nil
+		return errEndpointNotReady
 	}
 	defer e.mu.Unlock()
 	mapping, ok := ext.registry.Get(getEngineTypeFromEndpoint(e.endpoint, ext.engineLabelKey))

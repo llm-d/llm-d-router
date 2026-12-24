@@ -417,8 +417,12 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if updated || clone.ScalarSamples != current.ScalarSamples {
 		ep.UpdateMetrics(&clone)
 	}
-	if updated && shared != nil {
-		shared.publish(ext.exchange, mapping, &clone, observed)
+	if shared != nil {
+		if updated {
+			shared.publish(ext.exchange, mapping, &clone, observed)
+		} else if clone.ScalarSamples != current.ScalarSamples {
+			shared.use(mapping)
+		}
 	}
 
 	if len(errs) != 0 {

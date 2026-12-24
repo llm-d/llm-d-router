@@ -19,7 +19,9 @@ package metrics
 import (
 	"bytes"
 	"encoding/gob"
+	"maps"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -113,31 +115,53 @@ func (r exchangingReplica) scrape(t testing.TB, queue float64, optional ...float
 	require.NoError(t, r.poll(t, scraped(queue, optional...)))
 }
 
-// hear takes what peer publishes now and prepares the aggregate of all peers, as
-// a syncer does on arrival. It decodes every value again, as the redis-syncer
+// receive takes what peer publishes now and prepares the aggregate of all peers,
+// as a syncer does on arrival. It decodes every value again, as the redis-syncer
 // does when any of them changed.
-func (r exchangingReplica) hear(t testing.TB, peer exchangingReplica) any {
-	t.Helper()
-	state := r.CrossReplicaState()
+func (r exchangingReplica) receive(peer exchangingReplica) (any, error) {
 	if value := peer.CrossReplicaState().Read(exchangedID); value == nil {
 		delete(r.held, peer.Extractor)
 	} else {
 		data, err := value.(fwkdl.EncodedValue).Encoded()
-		require.NoError(t, err)
+		if err != nil {
+			return nil, err
+		}
 		r.held[peer.Extractor] = data
 	}
-	values := make([]any, 0, len(r.held))
-	for _, data := range r.held {
+	return r.aggregate(slices.Collect(maps.Keys(r.held))...)
+}
+
+// aggregate combines the values held of the peers, in that order.
+func (r exchangingReplica) aggregate(peers ...*Extractor) (any, error) {
+	state := r.CrossReplicaState()
+	values := make([]any, 0, len(peers))
+	for _, peer := range peers {
 		value := state.Aggregate(nil)
-		require.NoError(t, gob.NewDecoder(bytes.NewReader(data)).Decode(value))
+		if err := gob.NewDecoder(bytes.NewReader(r.held[peer])).Decode(value); err != nil {
+			return nil, err
+		}
 		values = append(values, value)
 	}
-	return state.Aggregate(values)
+	return state.Aggregate(values), nil
+}
+
+func (r exchangingReplica) hear(t testing.TB, peer exchangingReplica) any {
+	t.Helper()
+	aggregate, err := r.receive(peer)
+	require.NoError(t, err)
+	return aggregate
 }
 
 func (r exchangingReplica) sync(t testing.TB, peer exchangingReplica) {
 	t.Helper()
 	require.NoError(t, r.ImportCrossReplica(t.Context(), exchangedID, r.hear(t, peer)))
+}
+
+// label moves the endpoint to the mapping of another engine.
+func (r exchangingReplica) label(engine string) {
+	metadata := *r.endpoint.GetMetadata()
+	metadata.Labels = map[string]string{DefaultEngineTypeLabelKey: engine}
+	r.endpoint.UpdateMetadata(&metadata)
 }
 
 func (r exchangingReplica) queue() int { return r.endpoint.GetMetrics().WaitingQueueSize }
@@ -342,6 +366,25 @@ func TestRestartedPublisherIsANewOne(t *testing.T) {
 	})
 }
 
+func TestHeldScrapeOfAStoppedOwnerStaysOld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stopped, owner, reader := newExchangingReplica(t), newExchangingReplica(t), newExchangingReplica(t)
+		stopped.scrape(t, 1)
+		reader.sync(t, stopped)
+		time.Sleep(2 * receiptTTL) // a stateTTL has no upper bound
+		owner.scrape(t, 2)
+		time.Sleep(time.Millisecond)
+		data, err := owner.CrossReplicaState().Read(exchangedID).(fwkdl.EncodedValue).Encoded()
+		require.NoError(t, err)
+		reader.held[owner.Extractor] = data
+
+		peers, err := reader.aggregate(owner.Extractor, stopped.Extractor)
+		require.NoError(t, err)
+		require.NoError(t, reader.ImportCrossReplica(t.Context(), exchangedID, peers))
+		assert.Equal(t, 2, reader.queue())
+	})
+}
+
 func TestLateArrivalOfAnEarlierScrapeIsIgnored(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		owner, reader := newExchangingReplica(t), newExchangingReplica(t)
@@ -422,13 +465,46 @@ func TestScrapeOfAnotherMappingIsIgnored(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		owner, reader := newExchangingReplica(t), newExchangingReplica(t)
 		owner.scrape(t, 5, 7)
-		metadata := *reader.endpoint.GetMetadata()
-		metadata.Labels = map[string]string{DefaultEngineTypeLabelKey: "vllm-omni"}
-		reader.endpoint.UpdateMetadata(&metadata)
+		reader.label("vllm-omni")
 		reader.sync(t, owner)
 		assert.False(t, reader.endpoint.GetMetrics().Updated())
 		assert.Empty(t, reader.endpoint.GetAttributes().Keys())
 	})
+}
+
+func TestMappingSwitchWithdrawsTheScrape(t *testing.T) {
+	omni := sourcemetrics.PrometheusMetricMap{"vllm_omni:num_requests_waiting": gaugeFamily(7), "vllm_omni:num_requests_running": gaugeFamily(1)}
+	for name, seen := range map[string]func(t *testing.T, r, peer exchangingReplica){
+		"by an import":     func(t *testing.T, r, peer exchangingReplica) { r.sync(t, peer) },
+		"by a failed poll": func(t *testing.T, r, _ exchangingReplica) { require.Error(t, r.poll(t, nil)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, peer := newExchangingReplica(t), newExchangingReplica(t)
+				peer.label("vllm-omni")
+				require.NoError(t, peer.poll(t, omni))
+				time.Sleep(time.Millisecond)
+				r.scrape(t, 1) // later than the peer's
+				require.True(t, r.publishes())
+				r.label("vllm-omni")
+				seen(t, r, peer)
+				assert.False(t, r.publishes(), "a scrape of the previous mapping")
+			})
+		})
+	}
+}
+
+func TestImportBeforeTheEndpointEventIsRetried(t *testing.T) {
+	r, peer := newExchangingReplica(t), newExchangingReplica(t)
+	peer.scrape(t, 1)
+	arrived := r.hear(t, peer)
+	events := endpointEvents{r.Extractor}
+	require.NoError(t, events.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: r.endpoint}))
+	require.ErrorIs(t, r.ImportCrossReplica(t.Context(), exchangedID, arrived), errEndpointNotReady)
+
+	require.NoError(t, events.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: r.endpoint}))
+	require.NoError(t, r.ImportCrossReplica(t.Context(), exchangedID, arrived))
+	assert.Equal(t, 1, r.queue())
 }
 
 func TestMappingIdentityFollowsTheConfiguration(t *testing.T) {
@@ -529,12 +605,19 @@ func TestScrapesAndImportsRunConcurrently(t *testing.T) {
 		local, peer := pair[0], pair[1]
 		wg.Go(func() {
 			for i := range 300 {
-				local.scrape(t, float64(i), float64(i))
+				if err := local.poll(t, scraped(float64(i), float64(i))); err != nil {
+					t.Error(err)
+				}
 			}
 		})
 		wg.Go(func() {
 			for range 300 {
-				in := local.hear(t, peer).(*scrape)
+				peers, err := local.receive(peer)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				in := peers.(*scrape)
 				if in.Sequence != 0 && in.Values[waitingQueue].Value != in.Values[builtinMetrics].Value {
 					t.Errorf("a scrape mixes two polls: %+v", in.Values)
 				}
