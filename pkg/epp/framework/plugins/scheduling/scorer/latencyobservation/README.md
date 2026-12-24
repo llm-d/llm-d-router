@@ -51,11 +51,13 @@ above the most-loaded bucket:   the last observed slope is extended
 backwards instead would predict a draining-but-still-loaded endpoint at its idle latency, so it would
 win every decision it appeared in.
 
+**Why the curve is flattened where it would fall.** A bucket measuring lower latency than a less-loaded one is noise, so its P50 is raised to the previous point before interpolating. Without this a real run's 0-1 bucket at 69 ms against a 1-2 bucket at 39 ms made an idle endpoint score 0 and one with a request in flight score 1.
+
 **Why a narrow segment is not interpolated across.** Two buckets separated by less than
 `minInflightGap` slope on noise, so the nearer bucket's P50 stands in for the slope.
 
-**Why a single bucket is not extrapolated.** One point has no slope, so its P50 stands alone and the
-endpoint is treated as untrusted rather than predicted from a fabricated trend.
+**Why a single bucket is not extrapolated.** One point has no slope, so its P50 stands alone; the
+endpoint is trusted on that value rather than predicted from a fabricated trend.
 
 ## Endpoint states
 
@@ -64,9 +66,8 @@ parameter of its own:
 
 - **cold**: `Floor` is zero, or `TotalRequests` is below `CalibrationThreshold`. Never observed, or
   never observed enough. Seeded optimistically at the best prediction.
-- **seed**: has a floor but publishes fewer than two buckets, so there is no slope. Predicts at the
-  floor.
-- **trusted**: has a floor and at least two buckets. The curve applies.
+- **seed**: has a floor but publishes no bucket yet. Predicts at the floor.
+- **trusted**: has a floor and at least one bucket. The curve applies.
 
 An endpoint whose live in-flight load cannot be read is demoted to untrusted: the curve would be
 evaluated at an unknown load, so exploration governs it instead.
@@ -137,8 +138,9 @@ dataLayer:
 
 Both plugins are Alpha, so the EPP must run with `--allow-experimental-plugins`.
 
-Debug logging at `--v 4` emits one `latency-observation score` line per candidate with its
-`predictedTTFT`, `score` and `hasBaseline`.
+Debug logging at `--v 5` (TRACE) emits one `latency-observation score` line per candidate with its
+`predictedTTFT`, `score` and `hasBaseline`. The line is per candidate, so it sits above DEBUG: at a
+hundred endpoints it is the bulk of the process output.
 
 See the [observer README](../../../requesthandling/dataproducer/latencyobserver/README.md) for how the
 buckets are measured, and why two load axes are published.

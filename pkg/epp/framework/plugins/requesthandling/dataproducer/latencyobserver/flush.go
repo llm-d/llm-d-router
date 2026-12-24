@@ -19,6 +19,7 @@ package latencyobserver
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -50,22 +51,32 @@ func (p *Observer) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
 	if !ok {
 		return nil
 	}
-	p.publish(ctx, id, state)
+	p.publish(ctx, id, state, time.Now())
 	return nil
 }
 
 // publish decays both windows and swaps in their snapshots. The log is the only
 // view of the curve in file-discovery mode, which serves no StateDumper.
-func (p *Observer) publish(ctx context.Context, id string, state *endpointState) {
+func (p *Observer) publish(ctx context.Context, id string, state *endpointState, now time.Time) {
 	state.mu.Lock()
+	// Decay from the time elapsed since the previous flush. The datalayer rounds
+	// the interval to its base tick, so a factor computed per call would make the
+	// real half-life follow the tick rather than decayHalfLife.
+	factor := 1.0
+	if !state.lastDecay.IsZero() {
+		if elapsed := now.Sub(state.lastDecay); elapsed > 0 {
+			factor = math.Pow(0.5, float64(elapsed)/float64(p.cfg.halfLife))
+		}
+	}
+	state.lastDecay = now
 	// Decay applies once for both axes. Running it per axis would square the
 	// factor and halve the configured half-life.
-	state.byRequests.decay(p.cfg.decayFactor)
-	state.byTokens.decay(p.cfg.decayFactor)
+	state.byRequests.decay(factor)
+	state.byTokens.decay(factor)
 	requestMass := state.byRequests.mass()
 	tokenMass := state.byTokens.mass()
-	byRequests := state.byRequests.snapshot(attrlatency.LoadAxisRequests, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations)
-	byTokens := state.byTokens.snapshot(attrlatency.LoadAxisTokens, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations)
+	byRequests := state.byRequests.snapshot(attrlatency.LoadAxisRequests, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations, now)
+	byTokens := state.byTokens.snapshot(attrlatency.LoadAxisTokens, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations, now)
 	state.mu.Unlock()
 
 	state.publishedByRequests.Store(byRequests)

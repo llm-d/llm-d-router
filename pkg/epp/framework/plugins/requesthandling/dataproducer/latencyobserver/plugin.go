@@ -28,7 +28,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -120,7 +119,7 @@ var DefaultConfig = Config{
 // resolvedConfig is Config after parsing and validation.
 type resolvedConfig struct {
 	interval              time.Duration
-	decayFactor           float64
+	halfLife              time.Duration
 	tokenEdges            []int64
 	requestEdges          []int64
 	minObservations       float64
@@ -139,7 +138,7 @@ func (c Config) resolve() (resolvedConfig, error) {
 	if err != nil {
 		return out, err
 	}
-	out.decayFactor = math.Pow(0.5, float64(out.interval)/float64(halfLife))
+	out.halfLife = halfLife
 
 	switch {
 	// A ceiling below the first edge collapses the axis to a single bucket, which
@@ -212,6 +211,9 @@ type endpointState struct {
 	observations           int64
 	lastTTFT               float64
 	lastInflightAtDispatch loadAtDispatch
+	// lastDecay is when the windows last aged, so the decay factor follows the
+	// time elapsed rather than the number of flushes.
+	lastDecay time.Time
 
 	// Read by the scorer through the DynamicAttribute closure. Nil until the
 	// first flush, which reads as cold.
@@ -303,27 +305,28 @@ func (p *Observer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 	case fwkdl.EventAddOrUpdate:
 		state := p.stateFor(id)
 		fwkdl.NewSlot[*fwkdl.DynamicAttribute](p.percentilesByRequestsDataKey).Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
-			Get: func() fwkdl.Cloneable {
-				if snapshot := state.publishedByRequests.Load(); snapshot != nil {
-					return snapshot
-				}
-				// Absent, not an empty struct, so the endpoint reads as cold.
-				return nil
-			},
+			Get: func() fwkdl.Cloneable { return cloneableOrNil(state.publishedByRequests.Load()) },
 		})
 		fwkdl.NewSlot[*fwkdl.DynamicAttribute](p.percentilesByTokensDataKey).Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
-			Get: func() fwkdl.Cloneable {
-				if snapshot := state.publishedByTokens.Load(); snapshot != nil {
-					return snapshot
-				}
-				return nil
-			},
+			Get: func() fwkdl.Cloneable { return cloneableOrNil(state.publishedByTokens.Load()) },
 		})
 		logger.Info("Attached TTFT percentiles attributes", "endpoints", id,
 			"byRequests", p.percentilesByRequestsDataKey.String(),
 			"byTokens", p.percentilesByTokensDataKey.String())
 	}
 	return nil
+}
+
+// cloneableOrNil keeps an absent snapshot absent. Returning a nil *LoadBuckets as
+// a Cloneable would give a non-nil interface holding a nil pointer, which reads
+// as present to every caller that checks the boolean.
+// Absent, not an empty struct, so the endpoint reads as cold.
+func cloneableOrNil(snapshot *attrlatency.LoadBuckets) fwkdl.Cloneable {
+	var out fwkdl.Cloneable
+	if snapshot != nil {
+		out = snapshot
+	}
+	return out
 }
 
 // stateFor returns the endpoint's state, creating it if absent.
@@ -362,7 +365,7 @@ func (p *Observer) lookup(endpointID string) (*endpointState, bool) {
 // record stores one TTFT observation for an endpoint and reports whether the
 // endpoint is still tracked. The value enters both load windows: they summarise
 // the same observation along different axes.
-func (p *Observer) record(ctx context.Context, endpointID string, ttftSeconds float64, load loadAtDispatch, at time.Time) bool {
+func (p *Observer) record(ctx context.Context, endpointID string, ttftSeconds float64, load loadAtDispatch) bool {
 	state, ok := p.lookup(endpointID)
 	if !ok {
 		return false
@@ -421,11 +424,12 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 			LastInflightRequests: state.lastInflightAtDispatch.requests,
 			LastInflightTokens:   state.lastInflightAtDispatch.tokens,
 			Observations:         state.observations,
+			// Mass is read under the lock: the buckets it sums mutate on every
+			// record and decay.
+			RequestMass: state.byRequests.mass(),
+			TokenMass:   state.byTokens.mass(),
 		}
 		state.mu.Unlock()
-
-		entry.RequestMass = state.byRequests.mass()
-		entry.TokenMass = state.byTokens.mass()
 		if snapshot := state.publishedByRequests.Load(); snapshot != nil {
 			entry.RequestBuckets = len(snapshot.Buckets)
 		}

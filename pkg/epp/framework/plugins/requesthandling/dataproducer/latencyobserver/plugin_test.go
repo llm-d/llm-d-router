@@ -83,26 +83,26 @@ func TestLatencyObserverFactory(t *testing.T) {
 		assert.Contains(t, p.percentilesByTokensDataKey.String(), "observer")
 	})
 
-	t.Run("selects a named in-flight producer", func(t *testing.T) {
+	t.Run("selects_a_named_in_flight_producer", func(t *testing.T) {
 		params := json.NewDecoder(strings.NewReader(`{"inFlightLoadProducerName":"load-b"}`))
 		plugin, err := LatencyObserverFactory("observer", params, handle)
 		require.NoError(t, err)
 		assert.Contains(t, plugin.(*Observer).inFlightLoadDataKey.String(), "load-b")
 	})
 
-	t.Run("rejects malformed parameters", func(t *testing.T) {
+	t.Run("rejects_malformed_parameters", func(t *testing.T) {
 		params := json.NewDecoder(strings.NewReader(`{"inFlightLoadProducerName":5}`))
 		_, err := LatencyObserverFactory("observer", params, handle)
 		require.Error(t, err)
 	})
 
-	t.Run("rejects an invalid window configuration", func(t *testing.T) {
+	t.Run("rejects_an_invalid_window_configuration", func(t *testing.T) {
 		params := json.NewDecoder(strings.NewReader(`{"relativeAccuracy":2}`))
 		_, err := LatencyObserverFactory("observer", params, handle)
 		require.Error(t, err)
 	})
 
-	t.Run("requires a handle", func(t *testing.T) {
+	t.Run("requires_a_handle", func(t *testing.T) {
 		_, err := LatencyObserverFactory("observer", nil, nil)
 		require.Error(t, err)
 	})
@@ -134,7 +134,7 @@ func TestProduces(t *testing.T) {
 func TestExtractEndpointLifecycle(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("add attaches both attributes, each reading cold until a snapshot exists", func(t *testing.T) {
+	t.Run("add_attaches_both_attributes_each_reading_cold_until_a_snapshot_exists", func(t *testing.T) {
 		p := newObserver(t)
 		endpoint := newDataEndpoint()
 
@@ -164,18 +164,18 @@ func TestExtractEndpointLifecycle(t *testing.T) {
 		assert.Equal(t, attrlatency.LoadAxisTokens, raw.(*attrlatency.LoadBuckets).Axis)
 	})
 
-	t.Run("delete drops the endpoint's state", func(t *testing.T) {
+	t.Run("delete_drops_the_endpoint_s_state", func(t *testing.T) {
 		p := newObserver(t)
 		endpoint := newDataEndpoint()
 		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint}))
-		p.record(context.Background(), "default/a", 0.5, loadAtDispatch{requests: 3}, time.Now())
+		p.record(context.Background(), "default/a", 0.5, loadAtDispatch{requests: 3})
 		require.Len(t, p.snapshotDebugState().Endpoints, 1)
 
 		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: endpoint}))
 		assert.Empty(t, p.snapshotDebugState().Endpoints)
 	})
 
-	t.Run("tolerates events without an endpoint", func(t *testing.T) {
+	t.Run("tolerates_events_without_an_endpoint", func(t *testing.T) {
 		p := newObserver(t)
 		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate}))
 		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete}))
@@ -196,7 +196,7 @@ func TestConcurrentRecording(t *testing.T) {
 			defer wg.Done()
 			seen[i] = p.stateFor("default/a")
 			for range perGoroutine {
-				p.record(context.Background(), "default/a", 0.5, loadAtDispatch{requests: 3, tokens: 100}, time.Now())
+				p.record(context.Background(), "default/a", 0.5, loadAtDispatch{requests: 3, tokens: 100})
 			}
 		}()
 	}
@@ -219,11 +219,11 @@ func TestDumpState(t *testing.T) {
 	p.stateFor("default/busy")
 	p.stateFor("default/quiet")
 	for range 6 {
-		p.record(context.Background(), "default/busy", 0.5, loadAtDispatch{requests: 3, tokens: 2048}, time.Now())
+		p.record(context.Background(), "default/busy", 0.5, loadAtDispatch{requests: 3, tokens: 2048})
 	}
-	p.record(context.Background(), "default/busy", 0.6, loadAtDispatch{requests: 3, tokens: 2048}, time.Now())
-	p.record(context.Background(), "default/quiet", 0.2, loadAtDispatch{requests: 0}, time.Now())
-	p.publish(context.Background(), "default/busy", p.stateFor("default/busy"))
+	p.record(context.Background(), "default/busy", 0.6, loadAtDispatch{requests: 3, tokens: 2048})
+	p.record(context.Background(), "default/quiet", 0.2, loadAtDispatch{requests: 0})
+	p.publish(context.Background(), "default/busy", p.stateFor("default/busy"), time.Now())
 
 	raw, err := p.DumpState()
 	require.NoError(t, err)
@@ -257,6 +257,30 @@ func BenchmarkRecord(b *testing.B) {
 	load := loadAtDispatch{requests: 3, tokens: 2048}
 	b.ResetTimer()
 	for b.Loop() {
-		p.record(ctx, "default/a", 0.25, load, time.Now())
+		p.record(ctx, "default/a", 0.25, load)
 	}
+}
+
+// TestConcurrentRecordAndDump runs the two paths that touch an endpoint's
+// buckets from different goroutines: the observation write and the debug dump.
+// Run under -race; the earlier version read the window mass after releasing the
+// endpoint lock.
+func TestConcurrentRecordAndDump(t *testing.T) {
+	p := newObserver(t)
+	p.stateFor("default/a")
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				p.record(context.Background(), "default/a", 0.4, loadAtDispatch{requests: 1, tokens: 100})
+				if _, err := p.DumpState(); err != nil {
+					t.Errorf("DumpState: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

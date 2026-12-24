@@ -183,7 +183,7 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 //
 // A response whose first chunk is also its last is discarded: its latency is
 // end-to-end, which includes decode and sits far above the real TTFT, so
-// recording it would corrupt both the floor and the load anchors.
+// recording it would corrupt the floor and every bucket it landed in.
 func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, endOfStream bool) {
 	if endOfStream {
 		return
@@ -196,7 +196,7 @@ func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, endO
 
 	now := time.Now()
 	ttft := now.Sub(dispatch.dispatchedAt).Seconds()
-	recorded := p.record(ctx, dispatch.endpointID, ttft, dispatch.load, now)
+	recorded := p.record(ctx, dispatch.endpointID, ttft, dispatch.load)
 
 	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
 		if !recorded {
