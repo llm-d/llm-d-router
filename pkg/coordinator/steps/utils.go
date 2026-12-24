@@ -105,6 +105,9 @@ func postToGateway(ctx context.Context, logger logr.Logger, gwClient *gateway.Cl
 	resp, err := gwClient.PostSegments(ctx, req.path, req.body, req.headers)
 	call.Done(ctx)
 	if err != nil {
+		if !pipeline.IsClientCancellation(ctx, err) && coordmetrics.IsTransportTimeout(err) {
+			return nil, fmt.Errorf("%w: %w", &pipeline.UpstreamError{Step: req.step}, err)
+		}
 		return nil, fmt.Errorf("%s: request: %w", req.step, err)
 	}
 	if err := checkStatus(req.step, resp); err != nil {

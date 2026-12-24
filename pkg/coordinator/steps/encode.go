@@ -203,7 +203,7 @@ func (s *EncodeStep) executeOne(
 		// A cancelled fan-out is reported once by the handler.
 		if !pipeline.IsClientCancellation(ctx, err) {
 			var upstream *pipeline.UpstreamError
-			if errors.As(err, &upstream) {
+			if errors.As(err, &upstream) && upstream.StatusCode != 0 {
 				logger.Error(err, "encode fanout status", "status", upstream.StatusCode)
 			} else {
 				logger.Error(err, "encode fanout request", "path", path)

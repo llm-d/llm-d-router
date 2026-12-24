@@ -24,8 +24,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -55,6 +57,7 @@ import (
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
 
 type stubStep struct {
@@ -1017,6 +1020,115 @@ func TestHandleInference_UpstreamErrorRecordsErrorCode(t *testing.T) {
 		promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_request_error_total", map[string]string{"model_name": "m", "error_code": coordmetrics.ErrorCodeUpstream5xx})),
 		1e-9,
 	)
+}
+
+func TestHandleInference_GatewayTransportErrors(t *testing.T) {
+	networkTimeout := fmt.Errorf("wrapped: %w", &net.DNSError{IsTimeout: true})
+	for _, tc := range []struct {
+		name       string
+		newStep    pipeline.StepFactory
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{"decode_timeout", steps.NewDecodeStep, backendTimeoutErr{}, http.StatusGatewayTimeout, coordmetrics.ErrorCodeUpstreamTimeout},
+		{"conditional_decode_timeout", steps.NewConditionalDecodeStep, networkTimeout, http.StatusGatewayTimeout, coordmetrics.ErrorCodeUpstreamTimeout},
+		{"prefill_timeout", steps.NewPrefillStep, fmt.Errorf("wrapped: %w", context.DeadlineExceeded), http.StatusGatewayTimeout, coordmetrics.ErrorCodeUpstreamTimeout},
+		{"prefill_network_timeout", steps.NewPrefillStep, networkTimeout, http.StatusGatewayTimeout, coordmetrics.ErrorCodeUpstreamTimeout},
+		{"decode_connection_failure", steps.NewDecodeStep, errors.New("connection refused"), http.StatusBadGateway, coordmetrics.ErrorCodeUpstreamTransport},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			gw := gateway.NewWithTransport(&http.Transport{
+				DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, tc.err },
+			}, stubGatewayURL)
+			step, err := tc.newStep(gw, nil)
+			require.NoError(t, err)
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gw)
+			require.NoError(t, err)
+
+			rec := postInferenceWithRequestID(t, srv, "req-1")
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.JSONEq(t, fmt.Sprintf(`{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":%d}}`, tc.wantStatus), rec.Body.String())
+			for family, labels := range map[string]map[string]string{
+				"llm_d_coordinator_request_error_total": {"model_name": "m", "error_code": tc.wantCode},
+				"llm_d_coordinator_step_errors_total":   {"step": step.Name(), "error_code": tc.wantCode},
+			} {
+				require.Equal(t, 1, seriesCount(t, reg, family))
+				require.InDelta(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, family, labels)), 1e-9)
+			}
+		})
+	}
+}
+
+func TestHandleInference_RenderDialTimeout(t *testing.T) {
+	reg := newMetricsRegistry(t)
+	step := stubStep{name: steps.RenderStepName, err: fmt.Errorf("render request failed: %w: %w: %w",
+		pipeline.ErrServiceUnavailable, &pipeline.UpstreamError{Step: steps.RenderStepName},
+		&net.OpError{Op: "dial", Err: context.DeadlineExceeded})}
+	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+	require.NoError(t, err)
+
+	rec := postInferenceWithRequestID(t, srv, "req-1")
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.JSONEq(t, `{"error":{"message":"render service unavailable (request_id: req-1)","type":"server_error","code":503}}`, rec.Body.String())
+	for family, labels := range map[string]map[string]string{
+		"llm_d_coordinator_request_error_total": {"model_name": "m", "error_code": coordmetrics.ErrorCodeUpstreamTransport},
+		"llm_d_coordinator_step_errors_total":   {"step": step.Name(), "error_code": coordmetrics.ErrorCodeUpstreamTransport},
+	} {
+		require.Equal(t, 1, seriesCount(t, reg, family))
+		require.InDelta(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, family, labels)), 1e-9)
+	}
+}
+
+func TestHandleInference_InternalDeadline(t *testing.T) {
+	reg := newMetricsRegistry(t)
+	rec := postInference(t, newTestServer(fmt.Errorf("local operation: %w", context.DeadlineExceeded)))
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.InDelta(t, 1.0,
+		promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_request_error_total", map[string]string{"model_name": "m", "error_code": coordmetrics.ErrorCodeInternal})), 1e-9)
+	require.InDelta(t, 1.0,
+		promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_step_errors_total", map[string]string{"step": "stub", "error_code": coordmetrics.ErrorCodeInternal})), 1e-9)
+}
+
+func TestHandleInference_ClientWriteTimeout(t *testing.T) {
+	reg := newMetricsRegistry(t)
+	step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+		rc.ResponseWriter.WriteHeader(http.StatusOK)
+		_, _ = rc.ResponseWriter.Write([]byte("partial"))
+		return &pipeline.ResponseWrittenError{Step: "decode", StatusCode: http.StatusOK, Cause: os.ErrDeadlineExceeded}
+	}}
+	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+	require.NoError(t, err)
+
+	rec := postInference(t, srv)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "partial", rec.Body.String())
+	require.InDelta(t, 1.0,
+		promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_request_error_total", map[string]string{"model_name": "m", "error_code": coordmetrics.ErrorCodeInternal})), 1e-9)
+	require.InDelta(t, 1.0,
+		promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_step_errors_total", map[string]string{"step": "decode", "error_code": coordmetrics.ErrorCodeInternal})), 1e-9)
+}
+
+func TestHandleInference_ClientDeadlineDuringStep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := newMetricsRegistry(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		step := stubStep{name: "prefill", fn: func(ctx context.Context, _ *pipeline.RequestContext) error {
+			<-ctx.Done()
+			return fmt.Errorf("prefill: %w", ctx.Err())
+		}}
+		srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(`{"model":"m"}`))
+		rec := httptest.NewRecorder()
+		srv.handleInference(rec, req)
+
+		require.Empty(t, rec.Body.String())
+		require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
+		require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_step_errors_total"))
+	})
 }
 
 func TestHandleInference_StreamedUpstreamErrorClassifiedAndNotOverwritten(t *testing.T) {
