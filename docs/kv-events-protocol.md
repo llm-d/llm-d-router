@@ -16,8 +16,9 @@ or `discoverPods` in `kvEventsConfig`). The deprecated bound socket
 ## Socket and frames
 
 The publisher MUST bind a ZMQ PUB socket on the port the EPP dials:
-`podDiscoveryConfig.socketPort` plus the endpoint's data-parallel rank, or the
-endpoint's `zmqPort` under file discovery. Every message MUST have three frames:
+`podDiscoveryConfig.socketPort` plus the endpoint's data-parallel rank (the
+global rank with `grpcBasePort`), or the endpoint's `zmqPort` under file
+discovery. Every message MUST have three frames:
 
 | Frame | Content |
 |-------|---------|
@@ -35,7 +36,8 @@ The topic MUST be `kv@<model>` or `kv@<pod>@<model>`, and MUST start with
   `@`.
 - The EPP attributes every message to the endpoint it dialed, so the topic
   needs no pod. When present, `<pod>` MUST name that pod: its address, with or
-  without a port, or its name.
+  without a port, or its name. The EPP drops a message whose topic names
+  another address.
 
 ## Sequence numbers
 
@@ -48,9 +50,9 @@ batch, with no gap and no repeat.
   stores them again or a snapshot restores them.
 - The EPP does not request replay; `replaySocketPort` is ignored. Without
   `snapshotSocketPort` the EPP cannot recover a lost batch.
-- With `snapshotSocketPort` set, the EPP rebuilds the pod from the publisher's
-  snapshot after a gap or a restart, using vLLM's snapshot protocol, which this
-  document does not cover. Serving snapshots is optional.
+- With `snapshotSocketPort` set, the EPP loads the publisher's snapshot when it
+  joins mid-stream and after a gap or a restart, using vLLM's snapshot protocol,
+  which this document does not cover. Serving snapshots is optional.
 
 ## Batch
 
@@ -58,7 +60,7 @@ The payload is a MessagePack array:
 
 | Index | Field | Type | Rule |
 |-------|-------|------|------|
-| 0 | `ts` | float | MUST. Seconds since the Unix epoch; read only for the processing-lag metric. |
+| 0 | `ts` | float | MUST. Seconds since the Unix epoch. Read only to measure how far the index lags behind the engine. |
 | 1 | `events` | array of events | MUST. MAY be empty. |
 | 2 | `data_parallel_rank` | int or nil | MAY. Not read: each rank is its own endpoint. |
 | 3 | `publisher_id` | 16-byte binary | MAY. Read only with `snapshotSocketPort`, where a new value marks a restart. |
@@ -88,14 +90,15 @@ the batch.
 | 7 | `lora_name` | string or nil | no | Replaces `<model>` in the request keys of these blocks. |
 | 8 | `extra_keys` | array or nil | no | Per block, nil or vLLM's extra keys (multimodal hashes, cache salt). |
 | 9 | `group_idx` | int or nil | no | KV-cache group; MUST NOT be negative. |
-| 10 | `kv_cache_spec_kind` | string or nil | no | The group's cache kind, such as `full_attention`. The EPP remembers it per pod and group. |
+| 10 | `kv_cache_spec_kind` | string or nil | no | The group's cache kind, such as `full_attention`. The EPP remembers it per pod and group; [Prefix index admission](../pkg/kvevents/engineadapter/README.md#prefix-index-admission) lists the kinds it indexes. |
 | 11 | `kv_cache_spec_sliding_window` | int or nil | no | The group's window, in tokens. |
 | 12 | `locality` | string or nil | no | Not read. |
 | 13 | `ownership` | string or nil | no | Not read. |
 | 14 | `session_id` | string or nil | no | Read by the in-flight load producer. |
 
 `token_ids` MUST be empty or hold `block_size` tokens for each hash in
-`block_hashes`.
+`block_hashes`. Only a sliding-window store may list fewer hashes: those of the
+blocks still inside the window.
 
 ### BlockRemoved
 
@@ -161,7 +164,7 @@ The EPP reads the fields in the last column and skips the others.
 | Key format | `lookahead_token_ids`: per block, the tokens after the block that its hash covers | `token_ids` as `[token, next]` pairs | SGLang's pairs, as a lookahead token |
 | Tier | `medium`: `GPU`, `CPU` or `STORAGE`; `locality`: `LOCAL` or `REMOTE` | `medium`: `GPU`, `CPU_PINNED`, `DISK` or `EXTERNAL` | `medium`, lowercased |
 | KV group | `group_idx`, `kv_cache_spec_kind`, `kv_cache_spec_sliding_window` | none | all three; a store without `group_idx` is indexed without a kind check |
-| Owner | `ownership` | `ownership` | none |
+| Owner | `ownership` | `ownership`, and an `/owner/<digest>` suffix on the topic | none; the SGLang adapter strips the suffix from the model |
 
 The SGLang adapter reads `block_hashes`, `parent_block_hash`, `token_ids`,
 `block_size`, `lora_id`, `medium`, `cache_salt`, `session_id` and `lora_name`
@@ -173,7 +176,8 @@ fields it does not list.
 
 - A message with another frame count or a sequence frame shorter than 8 bytes
   is dropped and counted as `reason="malformed_frame"` in
-  `llm_d_epp_kv_cache_events_dropped_total`.
+  `llm_d_epp_kv_cache_events_dropped_total`. One whose topic names another
+  pod's address is dropped as `reason="topic_pod_mismatch"`.
 - A payload that does not decode drops the whole batch, events before the error
   included (`reason="decode_error"`): a payload that is not an array of at least
   two elements, an event that is neither an array nor a map, a map without
@@ -195,14 +199,10 @@ _, _, batch, err := engineadapter.NewVLLMAdapter().ParseMessage(
 ```
 
 A conforming payload returns no error and an empty `batch.SkippedTags`.
+`TestReleaseCaptures` runs the same check in CI on batches recorded from engine
+releases with [`hack/engine-capture`](../hack/engine-capture/README.md).
 
 To check a running stream, set `kvEventsConfig.eventRecordingPath` for a capture
 session ([Per-worker KV events](discovery.md#per-worker-kv-events)): the EPP
 appends every event message it receives to that file, and `Pool.ReplayFile`
 feeds the recording back through a pool.
-
-The conformance corpus in
-[#5025](https://github.com/llm-d/llm-d-router/pull/5025) replays fixture batches
-through the adapter and a fresh pool, and checks the index state each fixture's
-sidecar declares. A translator's recordings fit it as fixtures with
-`engine: vllm` and `provenance: captured`.
