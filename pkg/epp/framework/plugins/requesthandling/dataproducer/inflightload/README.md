@@ -46,6 +46,17 @@ Endpoint departure events (pod removed from the pool) are handled via the `Endpo
 | `engineLoadAttributeKey` | `string` | No | _(none)_ | Optional `core-metrics-extractor` custom metric `attributeKey` carrying engine-reported pending prompt token load. When fresh within `engineLoadMaxAge`, finite, and non-negative, anchors `InFlightLoad.Tokens` on eligible endpoints to `round(sample.Value) + postScrapeLocalTokens`; falls back to router-tracked tokens otherwise. |
 | `kvGrowthMaxOutputTokens` | `int` | No | _(none)_ | Output length per sequence assumed for a request that sets no lower limit of its own. Setting it enables `KVGrowthTokens`. Must be non-negative; `0` disables it. |
 | `engineLoadMaxAge` | `duration` | No | `2s` (when key is set) | Maximum age of `engineLoadAttributeKey`'s `CustomScalarSample` before falling back to router-tracked tokens (e.g. `"2s"`). Must be positive and requires `engineLoadAttributeKey`. |
+| `ttftPredictionMetrics.peakPrefillThroughput` | `float` | No | _(unset: off)_ | Enables TTFT prediction and cached-token check metrics using this prefill throughput `R` in tokens/s. Must be finite and `> 0` unless `ttftEstimator` is also configured (when `0`, only `pwl_ledger` is recorded). Match `prefix-cache-affinity-filter`'s `peakPrefillThroughput` to measure the estimate that filter acts on. |
+| `ttftEstimator.prefillCostCurve` | `object` | Required when `ttftEstimator` is set | _(unset: off)_ | Piecewise-linear prefill cost curve `tau(u, c)` with offline-fitted coefficients (`overheadSeconds >= 0`, `secondsPerToken > 0`, strictly ascending `knots`, `slopeIncrements >= 0` of matching length, `cachedContextSecondsPerTokenPair >= 0`, `cachedSecondsPerToken >= 0`). |
+| `ttftEstimator.startTime` | `string` | No | `dispatch` | Earliest start source for pending prefills in each endpoint's ledger: `dispatch` (dispatch time, re-anchored on earlier first chunks) or `engineQueue` (also reconciles scraped engine `num_requests_running` and `num_requests_waiting`). |
+| `ttftEstimator.engineStepTokens` | `int` | No | `2048` | Model server per-step token budget (vLLM `max_num_batched_tokens`). Overdue entries and entries ahead of a first chunk are held one step (`tau` of this many tokens) from done. |
+| `ttftEstimator.maxScrapeAgeMs` | `int` | No | `250` | Maximum scrape age in ms applied under `startTime: engineQueue`. |
+| `ttftEstimator.transitDelayMs` | `int` | No | `0` | Dispatch-to-engine transit delay in ms; requests dispatched within this window before a scrape are not classified against that scrape under `startTime: engineQueue`. |
+| `ttftEstimator.restoreMs` | `float` | No | `0` | Optional off-GPU KV restore latency in ms, charged once per request on endpoints whose confirmed cached prefix includes non-GPU blocks (for example, CPU RAM in tiered KV deployments). Must be finite and `>= 0`. |
+| `ttftEstimator.handoffMs` | `float` | No | `0` | Optional post-prefill handoff latency in ms (for example, KV transfer in disaggregated Prefill/Decode serving). Added to each request's predicted TTFT without multiplying across the serial prefill queue. Must be finite and `>= 0`. |
+| `ttftEstimator.scoreboard` | `object` | No | _(unset: off)_ | Extends the TTFT ledger with sequence-slot admission modeling, below-cap decode contention, and KV-pressure steering. See [Sequence slots (`scoreboard`)](#sequence-slots-scoreboard). |
+| `ttftEstimator.publishEstimatedTTFT` | `bool` | No | `false` | Publishes each candidate endpoint's estimated TTFT in seconds as attribute `EstimatedTTFT` (consumed by `token-load-scorer` with `scoreBy: estimatedTTFT`). |
+| `ttftEstimator.publishLatencyPredictionInfo` | `bool` | No | `false` | Publishes the same TTFT estimate (in ms) as attribute `LatencyPredictionInfo` under this producer's instance name (consumed by `latency-scorer` and `prefix-cache-affinity-filter` with `ttftSource: latencyPredictor`). |
 
 When `addEstimatedOutputTokens` is true, a text request's estimated output is determined
 by the output-length bucket published by the `outlen-bucket` plugin:
@@ -77,6 +88,125 @@ as text-only, although vLLM-Omni defaults it to include audio. The scale assumes
 includes them would charge the frames twice.
 When the `outlen-bucket` plugin is not enabled, every request reads as UNKNOWN and the producer
 logs a one-time warning.
+
+### TTFT prediction metrics
+
+`ttftPredictionMetrics` measures how accurately in-flight token TTFT estimates predict observed time to first token. It records metrics only and changes no counters or routing decisions.
+
+At `PreRequest` for the primary profile's target endpoint, the producer records:
+- `T`: the endpoint's in-flight tokens before adding this request;
+- `u`: the request's uncached prompt tokens on that endpoint (excluding estimated output tokens);
+- prompt length and dispatch timestamp.
+
+On the first chunk of a streamed response, the producer observes TTFT once and compares it against `inflight` (`T / R`) and `inflight_plus_request` (`(T + u) / R`). Single-chunk responses (`EndOfStream` on the first chunk) are skipped because non-streaming latency includes decode.
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `llm_d_epp_ttft_prediction_observed_seconds` | `producer_name` | Observed TTFT |
+| `llm_d_epp_ttft_prediction_predicted_seconds` | `producer_name`, `estimator` | Predicted TTFT |
+| `llm_d_epp_ttft_prediction_ratio` | `producer_name`, `estimator`, `prompt_bucket` | Observed / predicted (skipped when prediction is 0) |
+| `llm_d_epp_ttft_prediction_error_seconds` | `producer_name`, `estimator`, `prompt_bucket` | Observed minus predicted |
+
+`prompt_bucket` is one of `lt512`, `512-2k`, `2k-8k`, `8k-32k`, `ge32k`. At log verbosity `DEBUG`, each observation is also logged as `ttft-prediction`.
+
+The same setting enables a cached-token check at response completion when `usage.prompt_tokens_details.cached_tokens` is present (for example, vLLM `--enable-prompt-tokens-details`):
+- `llm_d_epp_ttft_prediction_cached_check_{prompt,predicted,actual}_tokens_total`
+- `llm_d_epp_ttft_prediction_cached_check_requests_total` (`outcome` in `match` within 64 tokens, `over`, `under`)
+- `llm_d_epp_ttft_prediction_cached_fraction_error` (`(predicted - actual) / prompt_tokens`)
+
+Each check is also logged at `DEBUG` as `cached-tokens-check`.
+
+When `ttftEstimator` is also configured, TTFT prediction metrics record an additional `estimator="pwl_ledger"` series using the progress-aware prefill ledger below.
+
+### TTFT estimator (`ttftEstimator`)
+
+When `ttftEstimator` is set, the producer maintains a per-endpoint prefill ledger of requests dispatched to that endpoint that have not yet streamed a first chunk, ordered by dispatch time. Each entry carries its predicted prefill cost `w = tau(u, c)` from the convex piecewise-linear cost curve:
+
+```text
+tau(u, c) = overheadSeconds
+          + secondsPerToken * u
+          + sum_j slopeIncrements[j] * max(0, u - knots[j])
+          + cachedContextSecondsPerTokenPair * u * c
+          + cachedSecondsPerToken * c
+```
+
+Here `u` is the request's uncached prompt tokens (at least 1 for a non-empty prompt, since serving engines always compute the final token) and `c` is its cached prefix tokens on that endpoint.
+
+Pending prefills run first come, first served under a per-step token budget:
+
+```text
+start(i)  = max(floor(i), finish(i - 1))
+finish(i) = min(start(i) + w(i), cap(i))
+```
+
+Each entry's `floor` starts at dispatch time and tightens from runtime observations:
+- **First chunk** of a streamed request `k` at `t`: removes `k`, caps earlier pending entries to `t + step`, and re-anchors later pending entries to `t` (unless a scrape saw an entry running earlier).
+- **Non-streaming completion or abort**: removes the entry without shifting later floors.
+- **Overdue floor**: an entry past its predicted finish without a first chunk is held `min(step, w)` from completion until its first chunk arrives.
+- **`startTime: engineQueue`**: reconciles each fresh scrape (`num_requests_running`, `num_requests_waiting`, younger than `maxScrapeAgeMs`) against pending requests. The oldest `running - decoding` pending requests are marked admitted (all but the newest capped at `scrapeTime + step`), and the rest are marked queued (`floor >= scrapeTime`). Waiting requests beyond those tracked by this replica are exported via `llm_d_epp_ttft_estimator_external_waiting_requests`.
+
+The ledger is local to each EPP replica.
+
+#### Sequence slots (`scoreboard`)
+
+Serving engines gate admission by both the per-step prefill token budget (modeled by the ledger) and sequence slots (`max_num_seqs`): a waiting request is admitted only while fewer than `C` requests are running, and each request holds its slot from admission until its final generated token. When `ttftEstimator.scoreboard` is set, the ledger also tracks active decoding requests (`D`) and projects each candidate endpoint with a min-heap of slot release times:
+
+```text
+heap   = slot free times of D: t_first_chunk + (out - 1) * poolTPOT, floored at now + poolTPOT
+stream = now
+for k in pending + [new], in dispatch order:
+  slot   = now if len(heap) < C or k is admitted, else heap.pop()
+  start  = max(slot, stream)
+  ft_k   = start + remaining_k
+  stream = ft_k
+  heap.push(ft_k + (out_k - 1) * poolTPOT)
+estimate = (ft_new - now) + decodeContention + kvPenalty
+```
+
+`out` comes from the producer's token estimator (output-length bucket or running mean, bounded by client `max_tokens`); `poolTPOT` starts at `tpotMs` and tracks a pool-wide EMA of completed requests' `(last_chunk - first_chunk) / (completion_tokens - 1)`. Slots are released on `EndOfStream`, client disconnect, or janitor eviction.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `scoreboard.slots` | `int` | `0` | Per-endpoint sequence slot limit `C` (vLLM `max_num_seqs`); `0` means unlimited unless `observeSlots` infers a cap. |
+| `scoreboard.observeSlots` | `bool` | `false` | Infers `C` from engine scrapes (requires `startTime: engineQueue`): largest `running` across confirmed admission-stall episodes (`waiting > 0`, `running > 0`, no tracked prefill admitted, `kvUsage < 0.75`, and no first chunk completing across scrapes spanning at least one engine step, over the last 64 episodes), raised by any higher post-stall `running` count and shared to sibling endpoints without a local stall yet. When `slots` is also set, the smaller value wins. |
+| `scoreboard.tpotMs` | `float` | `15` | Initial time per output token in ms. |
+| `scoreboard.overdueHoldFraction` | `float` | `0` | Fraction in `[0, 1]` of `hold(out)` retained as the minimum remaining slot hold for an overdue decode not capped at or below `out` by client `max_tokens` (capped at `max_tokens` completion when `max_tokens > out`). `0` floors overdue decodes to one `poolTPOT`. |
+| `scoreboard.decodeContentionFactor` | `float` | `0` | Scales below-cap decode-batch interference on TTFT when `busy > 0` (`steps = decodeContentionFactor * min(busy, C)`): adds `(0.5 + steps) * poolTPOT` for `steps <= 1.0`, else `1.5 * poolTPOT + (steps - 1.0) * baseTPOT`. |
+| `scoreboard.kvHighWater` | `float` | `0` | When in `(0, 1)` (requires `startTime: engineQueue`), adds `min((kvUsage - kvHighWater) / (1 - kvHighWater), 1) * max(2*poolTPOT, 2*step)` when fresh scrapes report `kvUsage >= kvHighWater` and `busy > 0`. |
+
+#### Publishing estimated TTFT for routing
+
+Set `publishEstimatedTTFT: true` and/or `publishLatencyPredictionInfo: true` inside `ttftEstimator` to expose the estimate to downstream filters and scorers:
+
+```yaml
+plugins:
+  - type: inflight-load-producer
+    name: inflight-load
+    parameters:
+      prefixMatchInfoProducerName: precise-prefix-cache-producer
+      ttftEstimator:
+        prefillCostCurve:
+          overheadSeconds: 0.012
+          secondsPerToken: 0.0000368
+          knots: [2048, 8192]
+          slopeIncrements: [0.0000041, 0.0000102]
+          cachedContextSecondsPerTokenPair: 0.0000000009
+          cachedSecondsPerToken: 0.000007
+        startTime: engineQueue
+        publishEstimatedTTFT: true
+        publishLatencyPredictionInfo: true
+        scoreboard:
+          slots: 256
+          observeSlots: true
+          overdueHoldFraction: 0.5
+          decodeContentionFactor: 0.25
+          kvHighWater: 0.85
+  - type: token-load-scorer
+    name: ttft-scorer
+    parameters:
+      inFlightLoadProducerName: inflight-load
+      scoreBy: estimatedTTFT
+```
 
 ---
 

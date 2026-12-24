@@ -122,6 +122,63 @@ func TestFilterSpanRecordsTTFTEstimates(t *testing.T) {
 			wantSticky:    500,
 			wantNonSticky: 50,
 		},
+		{
+			name: "cold_target_guard_with_estimated_ttft_and_zero_peak_throughput",
+			config: Config{
+				AffinityThreshold:         0.80,
+				MaxTTFTPenaltyMs:          0,
+				MaxTTFTRelativePenalty:    0.75,
+				CacheSavingsPenaltyFactor: 0.5,
+				DecodeExternalityFactor:   0.75,
+				TTFTSource:                TTFTSourceEstimatedTTFT,
+				PeakPrefillThroughput:     0,
+				MaxColdKVCacheUsage:       0.85,
+			},
+			endpoints: []fwksched.Endpoint{
+				makeEstimatedEndpointWithKV("a", 99, 400.0, 18.0, 16, 0.5),
+				makeEstimatedEndpointWithKV("cold", 0, 41.0, 41.0, 15, 0.90),
+			},
+			wantDecision:  outcomeColdTargetGuard,
+			wantSticky:    400,
+			wantNonSticky: 41,
+		},
+		{
+			name: "estimated_ttft_cold_ceiling_with_blocked_pairwise_gate_records_sticky",
+			config: Config{
+				AffinityThreshold:         0.80,
+				MaxTTFTPenaltyMs:          0,
+				MaxTTFTRelativePenalty:    0.75,
+				CacheSavingsPenaltyFactor: 0.5,
+				DecodeExternalityFactor:   0.75,
+				TTFTSource:                TTFTSourceEstimatedTTFT,
+				PeakPrefillThroughput:     0,
+				MaxColdKVCacheUsage:       0.85,
+			},
+			endpoints: []fwksched.Endpoint{
+				makeEstimatedEndpointWithKV("a", 99, 160.0, 18.0, 16, 0.5),
+				makeEstimatedEndpointWithKV("cold", 0, 75.0, 41.0, 15, 0.90),
+			},
+			wantDecision:  OutcomeSticky,
+			wantSticky:    160,
+			wantNonSticky: 75,
+		},
+		{
+			name: "scalar_relative_penalty_blocks_cold_target_guard_under_symmetric_saturation",
+			config: Config{
+				AffinityThreshold:      0.80,
+				MaxTTFTPenaltyMs:       50,
+				MaxTTFTRelativePenalty: 0.50,
+				TTFTSource:             TTFTSourceLatencyPredictor,
+				MaxColdKVCacheUsage:    0.85,
+			},
+			endpoints: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 95, 2906, 0, -1, 0.5),
+				makeEndpointWithKV("cold", 0, 2853, 0, -1, 0.90),
+			},
+			wantDecision:  OutcomeSticky,
+			wantSticky:    2906,
+			wantNonSticky: 2853,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
