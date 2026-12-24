@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-24
+
+* **Update**: Dropped the `llm-d.ai/v1` migration clause from the N+2 deprecation rule in [governance_and_compatibility_policy.md](rules/governance_and_compatibility_policy.md) and the `v1alpha1` test clause from its consequence in [`provenance.json`](provenance.json), and regenerated [`docs/review_playbook.md`](../review_playbook.md) when removing the `llm-d.ai/v1alpha1` EndpointPickerConfig apiVersion (`#5723`).
+
 ## 2026-12-22
 
 * **Update**: Settled [Plugin panics recovered at the call, failing the affected request](decisions/plugin_panic_isolation.md) with Position A, as decided in `#5567`: moved it from `open_questions/` to `decisions/` and updated [unencoded_runtime_hazards.md](rules/unencoded_runtime_hazards.md), [open_questions/index.md](open_questions/index.md) and [decisions/index.md](decisions/index.md) (`#2105`).

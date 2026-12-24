@@ -61,6 +61,20 @@ func TestLocalSyncerReturnsLiveLocalValue(t *testing.T) {
 	assert.Zero(t, aggregateCalls)
 }
 
+func TestLocalSyncerWithoutValue(t *testing.T) {
+	syncer := NewLocalSyncer("test", "replica-a")
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey:  "load",
+		Ownership: fwkdl.OwnershipSingleOwner,
+		Read:      func(string) fwkdl.Cloneable { return nil },
+	}
+
+	value, ok, err := syncer.Get(t.Context(), spec, "default/backend-0")
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Nil(t, value)
+}
+
 func TestLocalSyncerConcurrentStateOperations(t *testing.T) {
 	syncer := NewLocalSyncer("test", "replica-a")
 	spec := fwkdl.CrossReplicaSpec{

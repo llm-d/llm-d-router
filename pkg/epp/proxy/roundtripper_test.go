@@ -83,16 +83,17 @@ type director struct {
 	waitQueue     bool
 	evictions     *eviction.EvictionRegistry
 
-	mu         sync.Mutex
-	trusted    bool
-	headers    map[string]string
-	item       *fwkfc.EvictionItem
-	queueDone  bool
-	ends       int
-	cause      fwkrh.TerminationCause
-	grpcStatus string
-	traceID    string
-	baggage    string
+	mu          sync.Mutex
+	trusted     bool
+	headers     map[string]string
+	item        *fwkfc.EvictionItem
+	queueDone   bool
+	ends        int
+	cause       fwkrh.TerminationCause
+	respHeaders map[string]string
+	grpcStatus  string
+	traceID     string
+	baggage     string
 }
 
 func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
@@ -147,6 +148,7 @@ func (d *director) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.
 		d.mu.Lock()
 		d.ends++
 		d.cause = reqCtx.TerminationCause
+		d.respHeaders = maps.Clone(reqCtx.Response.Headers)
 		d.grpcStatus = reqCtx.ResponseGRPCStatus
 		d.mu.Unlock()
 	}
@@ -363,11 +365,16 @@ func TestRoundTrip_DialError(t *testing.T) {
 	require.NoError(t, ln.Close())
 
 	tests := []struct {
-		name string
-		grpc bool
+		name      string
+		grpc      bool
+		websocket bool
+		// wantHeaders are the response headers the plugins see at end of stream.
+		wantHeaders map[string]string
+		wantCause   fwkrh.TerminationCause
 	}{
-		{name: "http_returns_error"},
-		{name: "grpc_returns_unavailable", grpc: true},
+		{name: "http_returns_error", wantHeaders: map[string]string{reqcommon.PseudoHeaderStatus: "503"}, wantCause: fwkrh.TerminationCauseError},
+		{name: "grpc_returns_unavailable", grpc: true, wantHeaders: map[string]string{reqcommon.PseudoHeaderStatus: "503"}, wantCause: fwkrh.TerminationCauseError},
+		{name: "skipped_response_stays_unobserved", websocket: true, wantCause: fwkrh.TerminationCauseNotObserved},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -375,8 +382,13 @@ func TestRoundTrip_DialError(t *testing.T) {
 			d := &director{pod: podEndpoint(t, addr)}
 			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: h2cTransport(t)})
 			req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
-			if tc.grpc {
+			switch {
+			case tc.grpc:
 				req = newGRPCRequest(t.Context(), t)
+			case tc.websocket:
+				req = newRequest(t.Context(), t, http.MethodGet, wsPath+"?model=m", nil)
+				req.Header.Set("Upgrade", "websocket")
+				req.Header.Set("Connection", "Upgrade")
 			}
 			resp, err := rt.RoundTrip(req)
 			if resp != nil {
@@ -385,7 +397,8 @@ func TestRoundTrip_DialError(t *testing.T) {
 
 			ends, cause := d.ended()
 			assert.Equal(t, 1, ends)
-			assert.Equal(t, fwkrh.TerminationCauseError, cause)
+			assert.Equal(t, tc.wantCause, cause)
+			assert.Equal(t, tc.wantHeaders, d.respHeaders)
 			if !tc.grpc {
 				var opErr *net.OpError
 				require.ErrorAs(t, err, &opErr)
@@ -566,6 +579,26 @@ func TestRoundTrip_HeaderTimeoutWaitingOnPod(t *testing.T) {
 		ends, cause := d.ended()
 		assert.Equal(t, 1, ends)
 		assert.Equal(t, fwkrh.TerminationCauseError, cause, "a hung pod is not a client disconnect")
+		assert.Empty(t, d.respHeaders, "the timeout also covers the queue wait, so it is not the pod's 503")
+	})
+}
+
+func TestRoundTrip_CallerCancelWaitingOnPod(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+		rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: blockingTransport{}})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		resp, err := rt.RoundTrip(newRequest(ctx, t, http.MethodPost, chatPath, chatBody)) //nolint:bodyclose // a cancelled call returns no response
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Nil(t, resp)
+		ends, cause := d.ended()
+		assert.Equal(t, 1, ends)
+		assert.Equal(t, fwkrh.TerminationCauseClientDisconnect, cause)
+		assert.Empty(t, d.respHeaders, "a caller that left does not count against the pod")
 	})
 }
 
@@ -710,6 +743,7 @@ func TestRoundTrip_EvictionBeforeResponseHeaders(t *testing.T) {
 			}
 			_, cause := d.ended()
 			assert.Equal(t, fwkrh.TerminationCauseEvicted, cause)
+			assert.Empty(t, d.respHeaders, "an evicted request does not count against the pod")
 		})
 	}
 }
