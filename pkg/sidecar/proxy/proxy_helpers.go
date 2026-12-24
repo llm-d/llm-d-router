@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
@@ -174,7 +175,7 @@ func (s *Server) startHTTP(ctx context.Context) error {
 // Passthrough decoder handler
 func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureSkipVerify bool) *httputil.ReverseProxy {
 	decoderProxy := httputil.NewSingleHostReverseProxy(decoderURL)
-	decoderProxy.Transport = s.newProxyTransport(decoderURL.Scheme, decoderInsecureSkipVerify)
+	decoderProxy.Transport = headerTimeoutTransport{next: s.newProxyTransport(decoderURL.Scheme, decoderInsecureSkipVerify)}
 	decoderProxy.ErrorHandler = func(res http.ResponseWriter, r *http.Request, err error) {
 
 		// Log errors from the decoder proxy
@@ -200,6 +201,14 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			res.WriteHeader(prefillErr.response.statusCode)
 			_, writeError = res.Write(prefillErr.response.bodyBytes())
 
+		case errors.Is(err, errDecodeHeaderTimeout):
+			// Marked before the 504 is written, so that the EPP charges it to
+			// this decode endpoint.
+			markStageFailed(r.Context(), routing.StageDecode)
+			logger.Error(err, "decoder sent no response headers in time",
+				"decoderURL", decoderURL.String())
+			writeError = sendError(res, r, http.StatusGatewayTimeout, err.Error())
+
 		case errors.Is(err, syscall.ECONNREFUSED):
 			// The engine name matches the configured connector's engine.
 			engine := "vLLM"
@@ -221,6 +230,82 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 		}
 	}
 	return decoderProxy
+}
+
+// decodeHeaderTimeoutFor returns how long the decoder has to send the response
+// headers of the decode request that follows the completed prefill of r, or 0
+// when they are not bounded. A streaming OpenAI-compatible server sends its
+// headers when it accepts a request, before its engine produces a token, so
+// headers that do not arrive mean a hung decoder. A non-streaming server sends
+// them only after generation, a gRPC server can hold them until its first
+// message, and chunked decode sends each chunk without streaming.
+func (s *Server) decodeHeaderTimeoutFor(r *http.Request, streaming bool) time.Duration {
+	if !streaming || isGRPCRequest(r) || s.config.DecodeChunkSize > 0 {
+		return 0
+	}
+	return s.config.DecodeHeaderTimeout
+}
+
+// decodeHeaderTimeoutKey is the context key of a decode request's header
+// timeout.
+type decodeHeaderTimeoutKey struct{}
+
+// withDecodeHeaderTimeout returns ctx carrying d, the time the decoder has to
+// send the response headers of a request made with ctx. ctx is returned
+// unchanged when d is not positive.
+func withDecodeHeaderTimeout(ctx context.Context, d time.Duration) context.Context {
+	if d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, decodeHeaderTimeoutKey{}, d)
+}
+
+// headerTimeoutTransport cancels a request whose context carries a decode
+// header timeout when its response headers do not arrive in time. The timer
+// stops at the headers, so the body that follows is not bounded.
+type headerTimeoutTransport struct {
+	next http.RoundTripper
+}
+
+func (t headerTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	d, ok := req.Context().Value(decodeHeaderTimeoutKey{}).(time.Duration)
+	if !ok {
+		return t.next.RoundTrip(req)
+	}
+	ctx, cancel := context.WithCancelCause(req.Context())
+	timer := time.AfterFunc(d, func() { cancel(errDecodeHeaderTimeout) })
+	resp, err := t.next.RoundTrip(req.WithContext(ctx))
+	if !timer.Stop() {
+		// The timer fired before the headers arrived.
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		// A caller that went away as the timer fired is not a decode timeout.
+		// The transport returns the cause of ctx, errDecodeHeaderTimeout once
+		// the timer fired, so the caller's error is returned instead of err.
+		if parentErr := req.Context().Err(); parentErr != nil {
+			return nil, parentErr
+		}
+		return nil, fmt.Errorf("%w after %v", errDecodeHeaderTimeout, d)
+	}
+	if err != nil {
+		cancel(nil)
+		return nil, err
+	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
+}
+
+// cancelOnClose releases the context of a response when its body is closed.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelCauseFunc
+}
+
+func (b *cancelOnClose) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel(nil)
+	return err
 }
 
 func bodyAsJSON(r *http.Request) ([]byte, map[string]any, error) {

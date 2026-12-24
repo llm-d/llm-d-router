@@ -9,11 +9,11 @@ The Models Data Source polls inference server pods for model information and pas
 1. Iterates over every ready endpoint associated with the `InferencePool`.
 2. Issues a `GET <scheme>://<endpoint-ip>:<port>/<path>` request to each endpoint.
 3. Parses the `/v1/models` response.
-4. Returns the parsed response to the datalayer runtime, which forwards it to any extractors wired to this source via `data: sources:`.
+4. Dispatches the parsed response directly to any extractors wired to this source via `dataLayer: sources:`.
 
 ## Inputs consumed
 
-- Pod list from the `InferencePool` (polled individually on each scheduling cycle).
+- Pod list from the `InferencePool` (each endpoint is polled periodically on the collector's polling interval via `--refresh-metrics-interval` and `interval`).
 
 ## Configuration
 

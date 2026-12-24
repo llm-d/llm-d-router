@@ -531,6 +531,30 @@ func TestPluginFactory_HTTPBackend_BadTimeout(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid 'timeout'")
 }
 
+func TestPluginFactory_HTTPBackend_RejectsNonPositiveTimeouts(t *testing.T) {
+	tests := []struct {
+		name    string
+		vllm    string
+		wantErr string
+	}{
+		{name: "rejects_zero_timeout", vllm: `{"timeout": "0s"}`, wantErr: "invalid 'timeout'"},
+		{name: "rejects_negative_timeout", vllm: `{"timeout": "-1s"}`, wantErr: "invalid 'timeout'"},
+		{name: "rejects_zero_mm_timeout", vllm: `{"mmTimeout": "0s"}`, wantErr: "invalid 'mmTimeout'"},
+		{name: "rejects_negative_mm_timeout", vllm: `{"mmTimeout": "-5s"}`, wantErr: "invalid 'mmTimeout'"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			params := `{"modelName": "m", "vllm": ` + tt.vllm + `}`
+			handle := plugin.NewEppHandle(t.Context(), nil)
+			p, err := PluginFactory("test", plugin.StrictDecoder(json.RawMessage(params)), handle)
+			require.Error(t, err)
+			assert.Nil(t, p)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Contains(t, err.Error(), "must be a positive duration")
+		})
+	}
+}
+
 // The render transport must inject W3C trace context so the vLLM pod shares
 // the same trace id as the EPP request.
 func TestVLLMHTTPRenderer_RenderPropagatesTraceContext(t *testing.T) {

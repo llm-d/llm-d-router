@@ -1,4 +1,20 @@
-# Running Requests Size Scorer Plugin
+# Running Requests Size Scorer Plugin (Deprecated)
+
+> [!WARNING]
+> `running-requests-size-scorer` is deprecated in `v1.2.0` and scheduled for removal in `v1.4.0`. Use [`endpoint-attribute-scorer`](../endpointattribute/README.md) with the configuration below. It scores endpoints the same way as long as `core-metrics-extractor` publishes `RunningRequestsSize`:
+>
+> ```yaml
+> - name: running-requests-size-scorer
+>   type: endpoint-attribute-scorer
+>   parameters:
+>     attributeKey: RunningRequestsSize
+>     algorithm:
+>       type: linear_lower_is_better
+>       normalization:
+>         adaptiveRange: {}
+> ```
+>
+> `running-requests-size-scorer` declares `RunningRequestsSize` as required, so a configuration without `core-metrics-extractor` fails to load. `endpoint-attribute-scorer` declares it as optional: the same configuration loads, logs `optional data key has no producer`, and every endpoint scores 0. The EPP injects `metrics-data-source` and `core-metrics-extractor` by default, but not when `dataLayer.injectDefaults` is `false` or `dataLayer.sources` already lists a `metrics-data-source` or `multicluster-metrics-data-source`; in that case, list `core-metrics-extractor` under the source's `extractors`.
 
 **Type:** `running-requests-size-scorer`
 
@@ -18,9 +34,9 @@ So:
 - most running requests → score `0.0`
 - others are linearly scaled between them
 
-If all endpoints with written metrics have the same running request count, those endpoints receive a neutral score of `1.0`.
+If all endpoints that reported the metric have the same running request count, those endpoints receive a neutral score of `1.0`.
 
-Endpoints with no written metrics (nil metrics, or a zero `UpdateTime`) are left unscored and do not participate in the min-max range.
+Endpoints whose latest scrape did not report the running requests size (nil metrics, never scraped, or a scrape that reported other metrics only) are left unscored and do not participate in the min-max range.
 The scheduler treats an omitted score as a zero contribution from this plugin.
 An endpoint that has reported a running-request count of 0 still scores as the least busy.
 

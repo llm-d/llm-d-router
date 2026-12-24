@@ -21,11 +21,13 @@ import (
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -48,7 +50,7 @@ func TestProcessMissingMessage(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{tt.req}}
-			server := NewStreamingServer(nil, &mockDirector{}, nil, 0)
+			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
 			require.Equal(t, codes.InvalidArgument, status.Code(server.Process(srv)))
 			require.Empty(t, srv.sentResponses)
 			require.Zero(t, requestErrorCount(t, errcommon.Unknown))
@@ -72,7 +74,7 @@ func TestProcessOmittedFields(t *testing.T) {
 				{Request: &extProcPb.ProcessingRequest_ResponseHeaders{ResponseHeaders: tt.headers}},
 				{Request: &extProcPb.ProcessingRequest_ResponseBody{}},
 			}}
-			server := NewStreamingServer(nil, &mockDirector{}, nil, 0)
+			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
 			require.NoError(t, server.Process(srv))
 			require.Len(t, srv.sentResponses, 1)
 			require.NotNil(t, srv.sentResponses[0].GetResponseHeaders())
@@ -81,8 +83,12 @@ func TestProcessOmittedFields(t *testing.T) {
 }
 
 func TestHandleNilHeaders(t *testing.T) {
-	server := NewStreamingServer(nil, &mockDirector{}, nil, 0)
-	ctx := &RequestContext{Request: &Request{}, Response: &Response{}}
-	require.NoError(t, server.HandleRequestHeaders(t.Context(), ctx, nil))
-	require.Same(t, ctx, server.HandleResponseHeaders(t.Context(), ctx, nil))
+	var reqIn inboundRequest
+	reqIn.populate(nil)
+	require.Nil(t, reqIn.headers)
+
+	var respIn inboundResponse
+	meta := respIn.populate(nil, logr.Discard())
+	require.Empty(t, respIn.headers)
+	require.Empty(t, meta.grpcStatus)
 }

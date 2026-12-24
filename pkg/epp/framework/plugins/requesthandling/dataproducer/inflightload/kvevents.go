@@ -25,6 +25,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -32,7 +35,6 @@ import (
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
-	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 )
 
 const (
@@ -55,7 +57,7 @@ var _ kvevents.EventConsumer = (*InFlightLoadProducer)(nil)
 
 // pendingPrefill is a dispatched request whose prefill completion the producer
 // awaits from the KV events of the engines that decode it. It references the
-// request's prompt token slices and scheduling result and nothing else of the
+// request's prompt token slice and scheduling result and nothing else of the
 // request.
 type pendingPrefill struct {
 	requestID string
@@ -75,86 +77,38 @@ type pendingPrefill struct {
 	// blockSize == 1 cannot disambiguate repeated tokens or bigrams.
 	disaggregated bool
 
-	mu      sync.Mutex
-	prompts [][]uint32
-	done    []bool
+	prompt []uint32
 }
 
-// markStored records a store event for the request and reports whether its
-// prefill is complete: every prompt with at least one full block has had its
-// last full block stored, or, under the producer's own stamp, the engine
-// stored a block that belongs to no prompt. Such a block holds the prompt's
-// tail and generated tokens, which the engine produces only once it has read
-// the prompt; it is the signal for a prompt the engine already held in full
-// and stored nothing new for. A client-chosen stamp may be shared with other
-// requests, whose blocks must not complete this one. Prompts shorter than
-// the engine block store no prompt block; a request made only of such
-// prompts never completes from events. With a lookahead token (SGLang bigram
-// events), a block of blockSize cached positions spans blockSize+1 tokens
-// ending at *lookahead. Single-engine requests ignore events at blockSize 1 and
-// complete at StartOfStream, since per-chunk stores carry no token offset to
-// disambiguate repeated single-token or bigram pages.
+// markStored matches the final full block or, for a private stamp, a block
+// containing generated tokens. Bigram events include one lookahead token.
 func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *uint32) bool {
-	if blockSize <= 0 || len(tokens) < blockSize {
+	if blockSize <= 0 || len(tokens) < blockSize || (blockSize == 1 && !p.disaggregated) {
 		return false
 	}
-	if blockSize == 1 && !p.disaggregated {
-		return false
-	}
-	tail := tokens[len(tokens)-blockSize:]
-	minTokens := blockSize
+	end := len(p.prompt)
 	if lookahead != nil {
-		minTokens = blockSize + 1
+		end--
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	complete, hasFullBlock := true, false
-	for i, prompt := range p.prompts {
-		if len(prompt) < minTokens {
-			continue
-		}
-		hasFullBlock = true
-		if !p.done[i] {
-			if lookahead != nil {
-				end := (len(prompt) - 1) / blockSize * blockSize
-				p.done[i] = slices.Equal(prompt[end-blockSize:end], tail) && prompt[end] == *lookahead
-			} else {
-				end := len(prompt) / blockSize * blockSize
-				p.done[i] = slices.Equal(prompt[end-blockSize:end], tail)
-			}
-		}
-		if !p.done[i] {
-			complete = false
-		}
-	}
-	if !hasFullBlock {
+	if end < blockSize {
 		return false
 	}
-	if complete || !p.ownStamp {
-		return complete
+	end = end / blockSize * blockSize
+	tail := tokens[len(tokens)-blockSize:]
+	if slices.Equal(p.prompt[end-blockSize:end], tail) && (lookahead == nil || p.prompt[end] == *lookahead) {
+		return true
 	}
-	return !p.promptBlock(tail, blockSize, lookahead)
-}
-
-// promptBlock reports whether tail (and lookahead, when set) is one of the
-// prompts' full blocks.
-func (p *pendingPrefill) promptBlock(tail []uint32, blockSize int, lookahead *uint32) bool {
-	for _, prompt := range p.prompts {
-		if lookahead != nil {
-			for start := 0; start+blockSize < len(prompt); start += blockSize {
-				if slices.Equal(prompt[start:start+blockSize], tail) && prompt[start+blockSize] == *lookahead {
-					return true
-				}
-			}
-			continue
-		}
-		for start := 0; start+blockSize <= len(prompt); start += blockSize {
-			if slices.Equal(prompt[start:start+blockSize], tail) {
-				return true
-			}
+	if !p.ownStamp {
+		return false
+	}
+	// A client-supplied stamp may refer to other requests. Only a private
+	// stamp can identify generation from a block outside this prompt.
+	for start := 0; start < end; start += blockSize {
+		if slices.Equal(p.prompt[start:start+blockSize], tail) && (lookahead == nil || p.prompt[start+blockSize] == *lookahead) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // prefillWatch indexes pending requests by event endpoint and stamp, and by
@@ -258,13 +212,22 @@ func (w *prefillWatch) reset(endpoint string) int {
 //
 // For vLLM, sessionStamp follows vLLM's precedence: body session_id, then the
 // session header, then vllm_xargs.session_id. With none present and allowStamp
-// true, it sets the header to the request id and reports own.
+// true, it sets the header to the request id and reports own. vLLM's HTTP
+// generate API reads only the header. vllm.Inference Generate and
+// GenerateStream read only GenerateRequest.session_id, so without one there
+// is no stamp and ok is false.
 func sessionStamp(request *fwksched.InferenceRequest, engineType string, allowStamp bool) (stamp string, own, ok bool) {
-	if engineType == engineadapter.EngineTypeSGLang {
+	if engineType == kvevents.EngineTypeSGLang {
 		return sglangSessionStamp(request, allowStamp)
 	}
+	path := fwkrequest.GetRequestPath(request.Headers)
+	if fwkrequest.MatchPathSuffix(path, vllmpb.Inference_Generate_FullMethodName) ||
+		fwkrequest.MatchPathSuffix(path, vllmpb.Inference_GenerateStream_FullMethodName) {
+		id := generateSessionID(request.Body)
+		return id, false, id != ""
+	}
 	var payload fwkrequest.PayloadMap
-	if request.Body != nil {
+	if request.Body != nil && !fwkrequest.MatchPathSuffix(path, reqcommon.PathVLLMGenerate) {
 		payload, _ = request.Body.Payload.(fwkrequest.PayloadMap)
 	}
 	if s, found := payload[sessionIDField].(string); found && s != "" {
@@ -316,6 +279,27 @@ func sglangSessionStamp(request *fwksched.InferenceRequest, allowStamp bool) (st
 	return request.RequestID, true, true
 }
 
+// generateSessionID reads session_id from a framed vllm.Inference
+// GenerateRequest body.
+func generateSessionID(body *fwkrequest.InferenceRequestBody) string {
+	if body == nil {
+		return ""
+	}
+	raw, ok := body.Payload.(fwkrequest.PayloadBytes)
+	if !ok {
+		return ""
+	}
+	msg, err := grpcframe.ParsePayload(raw)
+	if err != nil {
+		return ""
+	}
+	req, err := vllmwire.ScanGenerateRequest(msg)
+	if err != nil {
+		return ""
+	}
+	return req.SessionID()
+}
+
 // eventEndpoint is the endpoint identity under which the KV events source
 // delivers an engine's events.
 func eventEndpoint(endpoint fwksched.Endpoint) string {
@@ -337,19 +321,12 @@ func eventEndpoint(endpoint fwksched.Endpoint) string {
 func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksched.InferenceRequest,
 	result *fwksched.SchedulingResult, stamp string, ownStamp bool, targets map[string]fwksched.Endpoint,
 ) {
-	tokenized := request.Body.TokenizedRequest
-	if tokenized == nil {
-		return
-	}
 	pending := &pendingPrefill{
 		requestID: request.RequestID,
 		result:    result,
 		stamp:     stamp,
 		ownStamp:  ownStamp,
-		done:      make([]bool, len(tokenized.Prompts)),
-	}
-	for _, prompt := range tokenized.Prompts {
-		pending.prompts = append(pending.prompts, prompt.TokenIDs)
+		prompt:    request.Body.TokenizedRequest.Prompts[0].TokenIDs,
 	}
 	prefillProfile := result.PrefillProfileName
 	var prefillAddr string
@@ -383,7 +360,7 @@ func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksch
 // ProcessEvents implements kvevents.EventConsumer. A store event stamped with
 // a watched request's session id on one of its endpoints completes the
 // request's prefill when it carries the prompt's last full block or, under
-// the producer's own stamp, a block beyond the prompt.
+// the producer's own stamp for a single prompt, a block beyond the prompt.
 func (p *InFlightLoadProducer) ProcessEvents(ctx context.Context, source kvevents.EventSource, batch kvevents.EventBatch) error {
 	for _, event := range batch.Events {
 		stored, ok := event.(*kvevents.BlockStoredEvent)

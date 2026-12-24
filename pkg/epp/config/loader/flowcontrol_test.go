@@ -193,8 +193,8 @@ func TestBuildRegistryConfig(t *testing.T) {
 					"Default priority band template should be initialized automatically")
 				assert.Equal(t, uint64(1_000_000_000) /* registry default: 1 GB */, cfg.DefaultPriorityBand.MaxBytes,
 					"Default template should use system default capacity")
-				assert.Equal(t, uint64(5000) /* registry default */, cfg.DefaultPriorityBand.MaxRequests,
-					"Default template should use the system default request-count capacity")
+				assert.Zero(t, cfg.DefaultPriorityBand.MaxRequests,
+					"An unset request-count capacity stays zero: it resolves from the live intake capacity at read time, falling back to 5000")
 			},
 		},
 
@@ -264,11 +264,11 @@ func TestBuildRegistryConfig(t *testing.T) {
 			},
 			assertion: func(t *testing.T, cfg *registry.Config) {
 				require.Contains(t, cfg.PriorityBands, 1)
-				assert.Equal(t, uint64(5000) /* registry default */, cfg.PriorityBands[1].MaxRequests,
-					"Omitted MaxRequests (nil) should result in the system default (5000)")
+				assert.Zero(t, cfg.PriorityBands[1].MaxRequests,
+					"Omitted MaxRequests (nil) stays zero: it resolves from the live intake capacity, falling back to 5000")
 				require.Contains(t, cfg.PriorityBands, 2)
-				assert.Equal(t, uint64(5000) /* registry default */, cfg.PriorityBands[2].MaxRequests,
-					"Explicit MaxRequests (0) should be treated as 'Use Default' (5000)")
+				assert.Zero(t, cfg.PriorityBands[2].MaxRequests,
+					"Explicit MaxRequests (0) is treated as unset: it resolves from the live intake capacity, falling back to 5000")
 				require.Contains(t, cfg.PriorityBands, 3)
 				assert.Equal(t, uint64(250), cfg.PriorityBands[3].MaxRequests,
 					"Explicit MaxRequests should be preserved")
@@ -283,8 +283,8 @@ func TestBuildRegistryConfig(t *testing.T) {
 			},
 			assertion: func(t *testing.T, cfg *registry.Config) {
 				require.NotNil(t, cfg.DefaultNegativePriorityBand)
-				assert.Equal(t, uint64(5000) /* registry default */, cfg.DefaultNegativePriorityBand.MaxRequests,
-					"Explicit 0 in the negative band template should be treated as 'Use Default', not zero capacity")
+				assert.Zero(t, cfg.DefaultNegativePriorityBand.MaxRequests,
+					"Explicit 0 in the negative band template is treated as unset: it resolves from the live intake capacity, falling back to 5000")
 			},
 		},
 

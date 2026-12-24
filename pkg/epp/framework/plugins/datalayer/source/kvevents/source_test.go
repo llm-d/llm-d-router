@@ -35,7 +35,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	events "github.com/llm-d/llm-d-router/pkg/kvevents"
-	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 )
 
 type recordingRegistrar struct{ registrations []fwkdl.PendingRegistration }
@@ -58,9 +57,9 @@ func TestSourceRegistersForEndpointEvents(t *testing.T) {
 }
 
 func TestSourceEngineType(t *testing.T) {
-	require.Equal(t, engineadapter.EngineTypeVLLM, (&Source{}).EngineType())
-	require.Equal(t, engineadapter.EngineTypeVLLM, (&Source{config: &events.Config{}}).EngineType())
-	require.Equal(t, engineadapter.EngineTypeSGLang, (&Source{config: &events.Config{EngineType: engineadapter.EngineTypeSGLang}}).EngineType())
+	require.Equal(t, events.EngineTypeVLLM, (&Source{}).EngineType())
+	require.Equal(t, events.EngineTypeVLLM, (&Source{config: &events.Config{}}).EngineType())
+	require.Equal(t, events.EngineTypeSGLang, (&Source{config: &events.Config{EngineType: events.EngineTypeSGLang}}).EngineType())
 }
 
 func TestSourceStampSessionID(t *testing.T) {
@@ -69,13 +68,13 @@ func TestSourceStampSessionID(t *testing.T) {
 		wantEngine string
 		wantStamp  bool
 	}{
-		"vllm_default":         {raw: ``, wantEngine: engineadapter.EngineTypeVLLM, wantStamp: true},
-		"vllm_explicit_true":   {raw: `{"engineType":"vllm","stampSessionID":true}`, wantEngine: engineadapter.EngineTypeVLLM, wantStamp: true},
-		"vllm_explicit_false":  {raw: `{"engineType":"vllm","stampSessionID":false}`, wantEngine: engineadapter.EngineTypeVLLM, wantStamp: false},
-		"sglang_default":       {raw: `{"engineType":"sglang"}`, wantEngine: engineadapter.EngineTypeSGLang, wantStamp: false},
-		"sglang_explicit_true": {raw: `{"engineType":"sglang","stampSessionID":true}`, wantEngine: engineadapter.EngineTypeSGLang, wantStamp: true},
+		"vllm_default":         {raw: ``, wantEngine: events.EngineTypeVLLM, wantStamp: true},
+		"vllm_explicit_true":   {raw: `{"engineType":"vllm","stampSessionID":true}`, wantEngine: events.EngineTypeVLLM, wantStamp: true},
+		"vllm_explicit_false":  {raw: `{"engineType":"vllm","stampSessionID":false}`, wantEngine: events.EngineTypeVLLM, wantStamp: false},
+		"sglang_default":       {raw: `{"engineType":"sglang"}`, wantEngine: events.EngineTypeSGLang, wantStamp: false},
+		"sglang_explicit_true": {raw: `{"engineType":"sglang","stampSessionID":true}`, wantEngine: events.EngineTypeSGLang, wantStamp: true},
 		"sglang_explicit_false": {
-			raw: `{"engineType":"sglang","stampSessionID":false}`, wantEngine: engineadapter.EngineTypeSGLang, wantStamp: false,
+			raw: `{"engineType":"sglang","stampSessionID":false}`, wantEngine: events.EngineTypeSGLang, wantStamp: false,
 		},
 	}
 	for name, tc := range cases {
@@ -108,7 +107,7 @@ func TestSourceWithStampSessionIDOption(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cfg := events.DefaultConfig()
-	cfg.EngineType = engineadapter.EngineTypeSGLang
+	cfg.EngineType = events.EngineTypeSGLang
 	defaultSrc, err := New(ctx, "default-sglang", cfg)
 	require.NoError(t, err)
 	require.False(t, defaultSrc.StampSessionID())
@@ -535,4 +534,39 @@ func TestSourceRankEndpointUsesRankOffsetAndRankIdentifier(t *testing.T) {
 	rec.mu.Lock()
 	require.Contains(t, rec.operations, "batch:127.0.0.1:8000/rank-3")
 	rec.mu.Unlock()
+}
+
+func TestSourceExtractCancelsGRPCRetryOnDelete(t *testing.T) {
+	info, port := startRetryServer(t)
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	cfg.PodDiscoveryConfig.GrpcBasePort = port - 1
+	s, err := New(t.Context(), "events", cfg)
+	require.NoError(t, err)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:        types.NamespacedName{Namespace: "ns", Name: "pod-a-rank-1"},
+		Address:   "127.0.0.1",
+		Port:      "30001",
+		RankIndex: 1,
+	}, nil)
+
+	queryCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, s.Extract(queryCtx, fwkdl.EndpointEvent{
+		Type: fwkdl.EventAddOrUpdate, Endpoint: ep,
+	}))
+	info.waitForRetry(t)
+	_, endpoints := s.subscribers.GetActiveSubscribers()
+	require.Empty(t, endpoints)
+
+	require.NoError(t, s.Extract(t.Context(), fwkdl.EndpointEvent{
+		Type: fwkdl.EventDelete, Endpoint: ep,
+	}))
+	select {
+	case <-info.retryCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("gRPC retry was not cancelled")
+	}
+	ids, _ := s.subscribers.GetActiveSubscribers()
+	require.Empty(t, ids)
 }

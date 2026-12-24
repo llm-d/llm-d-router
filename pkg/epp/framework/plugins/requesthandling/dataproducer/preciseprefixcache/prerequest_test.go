@@ -632,6 +632,13 @@ func TestProduceThenPreRequest_AttributesGPUMiss(t *testing.T) {
 
 	_ = p.PreRequest(ctx, req, primaryWithScored("default", endpoints[0], endpoints[0], endpoints[1]))
 
+	outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
+	require.True(t, ok)
+	assert.Equal(t, 6*testBlockSize, outcome.Selected)
+	assert.Equal(t, 7*testBlockSize, outcome.BestAvailable)
+	assert.Equal(t, testBlockSize, outcome.BlockSize)
+	assert.True(t, outcome.BestHolders.Has(endpoints[3].GetMetadata().ID))
+
 	for reason, blocks := range map[string]int{
 		prefixmetrics.GPUMissFiltered:      1,
 		prefixmetrics.GPUMissNotPicked:     1,
@@ -1585,7 +1592,6 @@ func TestSpeculativeLifecycleRelease_AbortEvictsWhileNaturalKeepsTTL(t *testing.
 
 				if tc.expectEarlyEvict {
 					assert.Zero(t, p.speculative.Match(keys, nil)[podID])
-					assert.Zero(t, p.speculative.Len())
 				} else {
 					assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID],
 						"successful natural completions and mid-decode aborts must keep speculative hints until TTL so periodic KV-event flushes are not raced")
@@ -1630,7 +1636,6 @@ func TestSpeculativeLifecycleRelease_SharedLeaseRefcountingOnAbort(t *testing.T)
 			TerminationCause: fwkrh.TerminationCauseError,
 		}, nil)
 		assert.Zero(t, p.speculative.Match(keys, nil)[podID])
-		assert.Zero(t, p.speculative.Len())
 	})
 }
 

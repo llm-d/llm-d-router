@@ -44,7 +44,14 @@ plugins:
   - type: header-profile-handler
   - type: prefill-filter
   - type: decode-filter
-  - type: queue-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
   - type: max-score-picker
   - type: mock-metrics-source
 requestHandler:
@@ -121,7 +128,8 @@ func TestEndpointPin_NoEndpoint(t *testing.T) {
 				routing.EndpointPinHeader:     tt.pin,
 				reqcommon.RequestIDHeaderKey:  requestID,
 			}), 1)
-			want := ExpectRejectWithDropReason(envoyTypePb.StatusCode_ServiceUnavailable, reqcommon.WithRequestID(tt.wantMsg, requestID), errcommon.RequestDroppedReasonNoEndpoints)
+			want := ExpectRejectWithDropReason(envoyTypePb.StatusCode_ServiceUnavailable, tt.wantMsg,
+				errcommon.RequestDroppedReasonNoEndpoints, requestID)
 			if diff := cmp.Diff(want, responses, protocmp.Transform()); diff != "" {
 				t.Fatalf("the EPP must answer the request and not route it (-want +got):\n%s", diff)
 			}

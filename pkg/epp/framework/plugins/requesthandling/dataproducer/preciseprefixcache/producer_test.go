@@ -2123,11 +2123,48 @@ func TestNewAcceptsRegisteredKVEventEngineType(t *testing.T) {
 	assert.Equal(t, 1, built, "New builds the pool's adapter from the registry")
 }
 
+func TestNewWindowIndexDefaultsToPrefixIndexSize(t *testing.T) {
+	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+	t.Cleanup(cancel)
+
+	idxCfg, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	idxCfg.KVBlockIndexConfig.InMemoryConfig.Size = 1000
+	kvEventsCfg := kvevents.DefaultConfig()
+	kvEventsCfg.IndexSlidingWindowGroups = true
+
+	p, err := New(ctx, "window-index", PluginConfig{
+		IndexerConfig:  idxCfg,
+		KVEventsConfig: kvEventsCfg,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, idxCfg.KVBlockIndexConfig.InMemoryConfig, p.kvEventsConfig.WindowIndexConfig)
+}
+
 type fakeSubscriberManager struct {
 	ids               []string
 	sourceEndpoints   []string
 	endpoints         []string
 	snapshotEndpoints []string
+}
+
+func (*fakeSubscriberManager) StartLookup(ctx context.Context, _ string) context.Context {
+	return ctx
+}
+
+func (f *fakeSubscriberManager) FinishLookup(
+	ctx, lookupCtx context.Context,
+	id, source, endpoint, snapshot, topic string,
+	publishes bool,
+) error {
+	if lookupCtx.Err() != nil {
+		return nil
+	}
+	if !publishes {
+		f.RemoveSubscriber(ctx, id)
+		return nil
+	}
+	return f.EnsureSubscriber(ctx, id, source, endpoint, snapshot, topic, true)
 }
 
 func (f *fakeSubscriberManager) EnsureSubscriber(
