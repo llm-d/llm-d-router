@@ -726,7 +726,7 @@ Helper to retrieve GKE preferredBackends configuration safely across chart conte
 {{- define "llm-d-router.gkePreferredBackends.legacyEnabled" -}}
 {{- $enabled := index (include "llm-d-router.gkePreferredBackends.values" . | fromYaml) "enabled" -}}
 {{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
-{{- fail (printf "preferredBackends.enabled must be a boolean, got %q" (toString $enabled)) -}}
+{{- fail (printf "provider.gke.preferredBackends.enabled must be a boolean, got %q" (toString $enabled)) -}}
 {{- end -}}
 {{- if and (kindIs "bool" $enabled) $enabled }}true{{ end -}}
 {{- end -}}
@@ -770,7 +770,7 @@ Helper to check if priorityRouting is enabled across chart contexts.
 {{- define "llm-d-router.priorityRouting.legacyEnabled" -}}
 {{- $enabled := index (include "llm-d-router.priorityRouting.values" . | fromYaml) "enabled" -}}
 {{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
-{{- fail (printf "priorityRouting.enabled must be a boolean, got %q" (toString $enabled)) -}}
+{{- fail (printf "router.proxy.priorityRouting.enabled must be a boolean, got %q" (toString $enabled)) -}}
 {{- end -}}
 {{- if and (kindIs "bool" $enabled) $enabled }}true{{ end -}}
 {{- end -}}

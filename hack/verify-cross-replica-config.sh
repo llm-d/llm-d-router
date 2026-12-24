@@ -240,7 +240,7 @@ EOF
   gke_sizing=(--set provider.name=gke --set provider.gke.preferredBackends.preferredReplicas=3
               --set provider.gke.preferredBackends.defaultReplicas=2)
   if [[ ${chart} == llm-d-router-gateway ]]; then
-    gke_legacy_message='provider.gke.preferredBackends.enabled=true requires router.epp.haMode=gke-preferred-backends'
+    gke_legacy_message='router.epp.haMode=gke-preferred-backends replaces provider.gke.preferredBackends.enabled'
     gke_sizing_message='preferredBackends.preferredReplicas or defaultReplicas above 1 sizes the EPP StatefulSet'
   else
     # The standalone chart renders no GCPBackendPolicy, so it has no mode to point these at.
@@ -252,12 +252,26 @@ EOF
   assert_rejected "${gke_legacy_message}" \
     "${gke_legacy[@]}" --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p
   assert_rejected "${gke_sizing_message}" "${gke_sizing[@]}"
+  # The superseded key is rejected with the mode it names set, so the upgrade that sets the mode
+  # leaves no stale key in the stored release values.
+  assert_rejected "${gke_legacy_message}" "${gke_legacy[@]}" --set router.epp.haMode=gke-preferred-backends
+  # The kind of the key is checked before any mode decides what it means.
+  for pb_enabled in yes 1 0; do
+    assert_rejected 'provider.gke.preferredBackends.enabled must be a boolean' \
+      --set provider.name=gke --set-string "provider.gke.preferredBackends.enabled=${pb_enabled}"
+    assert_rejected 'provider.gke.preferredBackends.enabled must be a boolean' \
+      --set provider.name=gke --set-string "provider.gke.preferredBackends.enabled=${pb_enabled}" \
+      --set router.epp.haMode=gke-preferred-backends
+    assert_rejected 'provider.gke.preferredBackends.enabled must be a boolean' \
+      --set provider.name=gke --set-string "provider.gke.preferredBackends.enabled=${pb_enabled}" \
+      --set router.epp.replicas=2
+  done
   render --set provider.name=gke --set provider.gke.preferredBackends.enabled=false
   pr_legacy=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true)
   pr_sizing=(--set router.proxy.mode=service --set router.proxy.priorityRouting.primaryReplicas=3
              --set router.proxy.priorityRouting.standbyReplicas=2)
   if [[ ${chart} == llm-d-router-standalone ]]; then
-    pr_legacy_message='router.proxy.priorityRouting.enabled=true requires router.epp.haMode=priority-routing'
+    pr_legacy_message='router.epp.haMode=priority-routing replaces router.proxy.priorityRouting.enabled'
     pr_sizing_message='priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet'
   else
     # Only the standalone chart renders the Envoy proxy that selects the primary.
@@ -269,6 +283,16 @@ EOF
   assert_rejected "${pr_legacy_message}" \
     "${pr_legacy[@]}" --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p
   assert_rejected "${pr_sizing_message}" "${pr_sizing[@]}"
+  assert_rejected "${pr_legacy_message}" "${pr_legacy[@]}" --set router.epp.haMode=priority-routing
+  for pr_enabled in yes 1 0; do
+    assert_rejected 'router.proxy.priorityRouting.enabled must be a boolean' \
+      --set-string "router.proxy.priorityRouting.enabled=${pr_enabled}"
+    assert_rejected 'router.proxy.priorityRouting.enabled must be a boolean' \
+      --set-string "router.proxy.priorityRouting.enabled=${pr_enabled}" \
+      --set router.proxy.mode=service --set router.epp.haMode=priority-routing
+    assert_rejected 'router.proxy.priorityRouting.enabled must be a boolean' \
+      --set-string "router.proxy.priorityRouting.enabled=${pr_enabled}" --set router.epp.replicas=2
+  done
   render --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=false
   # A mode renders only where it can deliver the topology it names.
   if [[ ${chart} == llm-d-router-gateway ]]; then
