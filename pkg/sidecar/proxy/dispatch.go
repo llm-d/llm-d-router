@@ -214,18 +214,58 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			p2p.raw = raw
 			r = cloneRequestWithBody(r.Context(), r, raw)
 		}
-		if prefillHostPort != "" && apiType == reqcommon.APITypeCompletions && s.oneKVTransferPerRequest() {
+
+		encoderHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.EncoderEndpointsHeader)
+		if len(encoderHostPorts) == 1 {
+			encoderHostPorts = strings.Split(encoderHostPorts[0], ",")
+		}
+
+		sendsKVParams := prefillHostPort != "" && s.sendsKVTransferParams()
+		sendsECParams := len(encoderHostPorts) > 0 && s.sendsECTransferParams()
+		if (apiType == reqcommon.APITypeChatCompletions || apiType == reqcommon.APITypeCompletions) && !isGRPCRequest(r) &&
+			(sendsKVParams || sendsECParams || p2p.source != nil) {
 			raw, parsed, ok := s.requestBody(r, w, p2p)
 			if !ok {
 				return
 			}
+			beamSearch := reqcommon.BoolFieldEnabled(parsed, reqcommon.FieldUseBeamSearch)
+			if _, ok := parsed[reqcommon.FieldKVTransferParams]; ok && beamSearch {
+				// The connectors replace a caller's kv_transfer_params, so
+				// skipping them must not let the field through.
+				delete(parsed, reqcommon.FieldKVTransferParams)
+				var err error
+				if raw, err = json.Marshal(parsed); err != nil {
+					if err := errorJSONInvalid(w, r, err); err != nil {
+						logger.Error(err, "failed to send error response to client")
+					}
+					return
+				}
+			}
 			p2p.raw, p2p.body = raw, parsed
 			r = cloneRequestWithBody(r.Context(), r, raw)
-			if n := reqcommon.PromptCount(parsed); n > 1 {
-				logger.V(logging.DEBUG).Info("skip disaggregated prefill: one KV transfer cannot serve several prompts", "prompts", n)
+
+			skipReason := ""
+			if beamSearch {
+				// vLLM's beam search ignores transfer params or rejects the request.
+				logger.V(logging.DEBUG).Info("skip disaggregation for beam search", "prefill", sendsKVParams, "encode", sendsECParams)
+				p2p.source = nil
+				if sendsECParams {
+					encoderHostPorts = nil
+					span.SetAttributes(semconv.LLMDECProxyEncodeDisaggregationUsed(false))
+				}
+				if sendsKVParams {
+					skipReason = "beam_search"
+				}
+			} else if apiType == reqcommon.APITypeCompletions && sendsKVParams && s.oneKVTransferPerRequest() {
+				if n := reqcommon.PromptCount(parsed); n > 1 {
+					logger.V(logging.DEBUG).Info("skip disaggregated prefill: one KV transfer cannot serve several prompts", "prompts", n)
+					skipReason = "multiple_prompts"
+				}
+			}
+			if skipReason != "" {
 				span.SetAttributes(
 					semconv.LLMDPDProxyDisaggregationUsed(false),
-					semconv.LLMDPDProxyReason("multiple_prompts"),
+					semconv.LLMDPDProxyReason(skipReason),
 				)
 				// The EPP chose the pull source for the prefill pod.
 				p2p.source = nil
@@ -239,10 +279,6 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			span.SetAttributes(semconv.LLMDPDProxyKVCacheSource(p2p.source.String()))
 		}
 
-		encoderHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.EncoderEndpointsHeader)
-		if len(encoderHostPorts) == 1 {
-			encoderHostPorts = strings.Split(encoderHostPorts[0], ",")
-		}
 		// Every stage request is cloned from r, and SGLang applies the override
 		// ahead of the body, so a copy would send the prefill and encode
 		// requests to the decode rank. The SGLang connector writes the rank of

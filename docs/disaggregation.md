@@ -693,6 +693,11 @@ Specifies which KV transfer protocol the sidecar uses to coordinate prefill/deco
 With `nixlv2` and `mooncake`, `kv_transfer_params` name the KV of one prompt, so the
 sidecar sends a `/v1/completions` request with several prompts to the decoder only.
 
+vLLM's beam search uses no transfer params, and vLLM's Rust frontend, which serves beam
+search from v0.36.0 on, answers 400 to a request that has them. For a request with
+`use_beam_search`, the sidecar skips prefill with `nixlv2`, `mooncake` and `offloading`,
+skips encode with `ec-nixl` and `ec-mooncake`, and drops a KV cache pull source.
+
 With `offloading`, the sidecar dispatches prefill and decode concurrently. It
 injects role-keyed `kv_transfer_params`, each key named for the remote party it
 describes: the prefiller receives `{"remote_decoder": {"kv_request_id": <id>}}`

@@ -270,9 +270,10 @@ func (c Config) String() string {
 type pdConnectorHandler func(http.ResponseWriter, *http.Request, string, p2pRouting, reqcommon.APIType)
 
 // ecConnectorHandler handles an encoder disaggregation request. p2pRouting
-// carries the prefill pod's P2P tier address and the pull source for the
-// stage that follows the encoder stage; the encoder stage rebuilds the body,
-// so the body fields are not forwarded.
+// carries the body when the dispatcher parsed it, and the prefill pod's P2P
+// tier address and the pull source for the stage that follows the encoder
+// stage; the encoder stage rebuilds the body, so the body fields are not
+// forwarded.
 type ecConnectorHandler func(http.ResponseWriter, *http.Request, string, []string, p2pRouting, reqcommon.APIType)
 
 // Server is the reverse proxy server
@@ -531,6 +532,19 @@ func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.
 		return otelhttp.NewTransport(t)
 	}
 	return otelhttp.NewTransport(grpcframe.NewH2CAwareTransport(t))
+}
+
+// sendsKVTransferParams reports whether the connector hands KV over through
+// kv_transfer_params. Shared storage finds KV by block hash, and SGLang uses
+// its bootstrap fields.
+func (s *Server) sendsKVTransferParams() bool {
+	return s.oneKVTransferPerRequest() || s.config.KVConnector == constants.KVConnectorOffloading
+}
+
+// sendsECTransferParams reports whether the connector hands encoder outputs
+// over through ec_transfer_params.
+func (s *Server) sendsECTransferParams() bool {
+	return s.config.ECConnector == constants.ECConnectorNIXL || s.config.ECConnector == constants.ECConnectorMooncake
 }
 
 // oneKVTransferPerRequest reports whether the connector's kv_transfer_params

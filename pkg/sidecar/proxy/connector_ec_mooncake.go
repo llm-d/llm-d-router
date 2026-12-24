@@ -369,7 +369,7 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 	logger := log.FromContext(r.Context())
 	logger.V(logging.DEBUG).Info("running EC-Mooncake protocol", "prefiller", prefillEndPoint, "encoderCount", len(encodeEndPoints))
 
-	_, body, ok := s.readJSONBody(r, w)
+	_, body, ok := s.requestBody(r, w, p2p)
 	if !ok {
 		return
 	}

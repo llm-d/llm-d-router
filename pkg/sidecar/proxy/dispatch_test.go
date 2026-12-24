@@ -25,11 +25,15 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	grpccodes "google.golang.org/grpc/codes"
 	"k8s.io/utils/set"
 
@@ -37,6 +41,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
@@ -308,6 +313,151 @@ func TestServer_completionsPromptListSkipsPrefill(t *testing.T) {
 			}
 		})
 	}
+}
+
+// engineCall is one request that a stub engine of sendThroughSidecar received.
+type engineCall struct{ stage, body string }
+
+// sendThroughSidecar posts body to a sidecar with one stub engine per stage and
+// returns the requests that the engines have received so far. Each routing
+// header in headers names the engine of its stage, or a pull source.
+func sendThroughSidecar(t *testing.T, cfg Config, path string, headers []string, body string) func() []engineCall {
+	t.Helper()
+	var mu sync.Mutex
+	var calls []engineCall
+	startEngine := func(stage string) *url.URL {
+		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			received, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			mu.Lock()
+			calls = append(calls, engineCall{stage, string(received)})
+			mu.Unlock()
+			w.Header().Set(reqcommon.HeaderContentType, "application/json")
+			_, _ = io.WriteString(w, `{"choices":[]}`)
+		}))
+		t.Cleanup(engine.Close)
+		engineURL, err := url.Parse(engine.URL)
+		require.NoError(t, err)
+		return engineURL
+	}
+	targets := map[string]string{
+		routing.EncoderEndpointsHeader: startEngine("encode").Host,
+		routing.PrefillEndpointHeader:  startEngine("prefill").Host,
+		routing.KVCacheSourceHeader:    "10.0.0.9:7777",
+	}
+	cfg.Port = "0"
+	cfg.DecoderURL = startEngine("decode")
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, startTestSidecar(t, cfg)+path, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set(reqcommon.HeaderContentType, "application/json")
+	for _, header := range headers {
+		req.Header.Set(header, targets[header])
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	return func() []engineCall {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(calls)
+	}
+}
+
+func TestServer_BeamSearchGoesToDecoderAlone(t *testing.T) {
+	const (
+		imageChat       = `"messages":[{"content":[{"image_url":{"url":"http://images.test/a.png"},"type":"image_url"}],"role":"user"}],"model":"m"`
+		beam            = `{` + imageChat + `,"use_beam_search":true}`
+		beamWithIDs     = `{"kv_transfer_params":{"prompt_token_ids":[1,2]},` + imageChat + `,"use_beam_search":true}`
+		beamWithSource  = `{"kv_transfer_params":{"prompt_token_ids":[1,2],"remote_kv_source":{"kv_request_id":"k","remote_host":"10.0.0.9","remote_port":7777}},` + imageChat + `,"use_beam_search":true}`
+		beamCompletions = `{"model":"m","prompt":"a","use_beam_search":true}`
+	)
+	prefill := []string{routing.PrefillEndpointHeader}
+	encode := []string{routing.EncoderEndpointsHeader}
+	encodePrefill := []string{routing.EncoderEndpointsHeader, routing.PrefillEndpointHeader}
+	tests := []struct {
+		name     string
+		cfg      Config
+		path     string
+		headers  []string
+		body     string
+		wantBody string
+	}{
+		{name: "nixlv2", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathChatCompletions, headers: prefill, body: beam, wantBody: beam},
+		{name: "nixlv2_completions", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathCompletions, headers: prefill, body: beamCompletions, wantBody: beamCompletions},
+		{name: "nixlv2_with_caller_token_ids", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathChatCompletions, headers: prefill, body: beamWithIDs, wantBody: beam},
+		{name: "mooncake", cfg: Config{KVConnector: constants.KVConnectorMooncake}, path: reqcommon.PathChatCompletions, headers: prefill, body: beam, wantBody: beam},
+		{name: "offloading", cfg: Config{KVConnector: constants.KVConnectorOffloading}, path: reqcommon.PathChatCompletions, headers: prefill, body: beam, wantBody: beam},
+		{name: "pull_source_for_prefill", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, EnableP2PPull: true}, path: reqcommon.PathChatCompletions, headers: []string{routing.PrefillEndpointHeader, routing.KVCacheSourceHeader}, body: beamWithSource, wantBody: beam},
+		{name: "pull_source_for_decode", cfg: Config{KVConnector: constants.KVConnectorOffloading}, path: reqcommon.PathChatCompletions, headers: []string{routing.KVCacheSourceHeader}, body: beamWithSource, wantBody: beam},
+		{name: "ec_nixl", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECConnectorNIXL}, path: reqcommon.PathChatCompletions, headers: encodePrefill, body: beam, wantBody: beam},
+		{name: "ec_nixl_without_prefiller", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECConnectorNIXL}, path: reqcommon.PathChatCompletions, headers: encode, body: beam, wantBody: beam},
+		{name: "ec_mooncake", cfg: Config{KVConnector: constants.KVConnectorMooncake, ECConnector: constants.ECConnectorMooncake}, path: reqcommon.PathChatCompletions, headers: encodePrefill, body: beam, wantBody: beam},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := sendThroughSidecar(t, tt.cfg, tt.path, tt.headers, tt.body)
+
+			assert.Equal(t, []engineCall{{"decode", tt.wantBody}}, calls())
+		})
+	}
+}
+
+func TestServer_StagesThatBeamSearchKeeps(t *testing.T) {
+	const (
+		imageChat = `"messages":[{"content":[{"image_url":{"url":"http://images.test/a.png"},"type":"image_url"}],"role":"user"}],"model":"m"`
+		beam      = `{` + imageChat + `,"use_beam_search":true}`
+		beamOff   = `{` + imageChat + `,"use_beam_search":false}`
+		beamNull  = `{` + imageChat + `,"use_beam_search":null}`
+	)
+	tests := []struct {
+		name string
+		cfg  Config
+		body string
+		want []string
+	}{
+		{name: "shared_storage_keeps_prefill", cfg: Config{KVConnector: constants.KVConnectorSharedStorage, ECConnector: constants.ECConnectorNIXL}, body: beam, want: []string{"decode", "prefill"}},
+		{name: "sglang_keeps_prefill", cfg: Config{KVConnector: constants.KVConnectorSGLang, ECConnector: constants.ECConnectorNIXL}, body: beam, want: []string{"decode", "prefill"}},
+		{name: "ec_example_keeps_encode", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECExampleConnector}, body: beam, want: []string{"decode", "encode"}},
+		{name: "beam_search_off_keeps_both", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECConnectorNIXL}, body: beamOff, want: []string{"decode", "encode", "prefill"}},
+		{name: "beam_search_null_keeps_both", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECConnectorNIXL}, body: beamNull, want: []string{"decode", "encode", "prefill"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := sendThroughSidecar(t, tt.cfg, reqcommon.PathChatCompletions, []string{routing.EncoderEndpointsHeader, routing.PrefillEndpointHeader}, tt.body)
+
+			// SGLang answers from decode while its prefill can still be on the way.
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				var stages []string
+				for _, call := range calls() {
+					stages = append(stages, call.stage)
+				}
+				slices.Sort(stages)
+				assert.Equal(c, tt.want, slices.Compact(stages))
+			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestServer_BeamSearchSkipIsTraced(t *testing.T) {
+	recorder := recordSpans(t)
+	sendThroughSidecar(t, Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECConnectorNIXL}, reqcommon.PathChatCompletions,
+		[]string{routing.EncoderEndpointsHeader, routing.PrefillEndpointHeader}, `{"messages":[],"model":"m","use_beam_search":true}`)
+
+	// The client can have the reply before the handler ends its span.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		spans := newSpanTree(t, recorder.Ended()).byName["forward_request"]
+		require.Len(c, spans, 1)
+		assert.Subset(c, spans[0].Attributes(), []attribute.KeyValue{
+			semconv.LLMDPDProxyDisaggregationUsed(false),
+			semconv.LLMDPDProxyReason("beam_search"),
+			semconv.LLMDECProxyEncodeDisaggregationUsed(false),
+		})
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestServer_responsesHandler(t *testing.T) {
