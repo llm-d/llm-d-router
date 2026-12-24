@@ -337,7 +337,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		}
 		status, msg := classifyPipelineError(err, reqCtx.RequestID)
 		var upstream *pipeline.UpstreamError
-		if errors.As(err, &upstream) && upstream.RetryAfter != "" && upstream.StatusCode == status {
+		if status < http.StatusInternalServerError && errors.As(err, &upstream) && upstream.StatusCode == status && upstream.RetryAfter != "" {
 			cw.Header().Set(errcommon.RetryAfterHeaderKey, upstream.RetryAfter)
 		}
 		rejectInference(logger, cw, apiType, status, msg)

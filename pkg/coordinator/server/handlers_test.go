@@ -46,6 +46,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -245,27 +246,38 @@ func TestHandleInference_UpstreamRejectionCarriesOneRequestID(t *testing.T) {
 
 // The client of a rejected leg learns from Retry-After how long to wait.
 func TestHandleInference_RetryAfterOfRejectedLeg(t *testing.T) {
+	retryAfter := http.Header{"Retry-After": {"7"}}
+	resourceExhausted := http.Header{"Grpc-Status": {"8"}, "Retry-After": {"7"}}
+	unavailable := http.Header{"Grpc-Status": {"14"}, "Retry-After": {"7"}}
 	for _, tc := range []struct {
 		name       string
+		protocol   string
+		newStep    func(*gateway.Client, map[string]any) (pipeline.Step, error)
 		status     int
 		header     http.Header
 		wantStatus int
 		want       []string
 	}{
-		{"429", http.StatusTooManyRequests, http.Header{"Retry-After": {"7"}}, http.StatusTooManyRequests, []string{"7"}},
-		{"429 without the header", http.StatusTooManyRequests, nil, http.StatusTooManyRequests, nil},
-		{"503 answered as 502", http.StatusServiceUnavailable, http.Header{"Retry-After": {"7"}}, http.StatusBadGateway, nil},
+		{"http_429", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusTooManyRequests, retryAfter, http.StatusTooManyRequests, []string{"7"}},
+		{"http_429_without_the_header", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusTooManyRequests, nil, http.StatusTooManyRequests, nil},
+		{"http_502", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusBadGateway, retryAfter, http.StatusBadGateway, nil},
+		{"http_503_answered_as_502", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusServiceUnavailable, retryAfter, http.StatusBadGateway, nil},
+		{"grpc_prefill_429", config.WorkerProtocolGRPC, steps.NewPrefillStep, http.StatusTooManyRequests, retryAfter, http.StatusTooManyRequests, []string{"7"}},
+		{"grpc_prefill_resource_exhausted", config.WorkerProtocolGRPC, steps.NewPrefillStep, http.StatusOK, resourceExhausted, http.StatusTooManyRequests, []string{"7"}},
+		{"grpc_prefill_unavailable", config.WorkerProtocolGRPC, steps.NewPrefillStep, http.StatusOK, unavailable, http.StatusBadGateway, nil},
+		{"grpc_decode_429", config.WorkerProtocolGRPC, steps.NewDecodeStep, http.StatusTooManyRequests, retryAfter, http.StatusTooManyRequests, []string{"7"}},
+		{"grpc_decode_resource_exhausted", config.WorkerProtocolGRPC, steps.NewDecodeStep, http.StatusOK, resourceExhausted, http.StatusTooManyRequests, []string{"7"}},
+		{"grpc_decode_unavailable", config.WorkerProtocolGRPC, steps.NewDecodeStep, http.StatusOK, unavailable, http.StatusBadGateway, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstream := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				maps.Copy(w.Header(), tc.header)
 				w.WriteHeader(tc.status)
 			}))
-			t.Cleanup(upstream.Close)
-			gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
-			prefill, err := steps.NewPrefillStep(gw, map[string]any{})
+			gw := gateway.New(config.GatewayConfig{Address: upstream.URL})
+			step, err := tc.newStep(gw, map[string]any{})
 			require.NoError(t, err)
-			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{prefill}), gw)
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gw, WithWorkerProtocol(tc.protocol))
 			require.NoError(t, err)
 
 			rec := httptest.NewRecorder()

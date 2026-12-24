@@ -113,32 +113,6 @@ func TestCheckGRPCLegHeaders(t *testing.T) {
 	}
 }
 
-// A client that speaks HTTP to a gRPC worker gets the Retry-After header of a
-// rejected leg, whether the gateway answers with an HTTP or a gRPC status.
-func TestGRPCLegHeaders_RetryAfter(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		resp *http.Response
-	}{
-		{"HTTP status", grpcResponse(http.StatusTooManyRequests, hdr("Retry-After", "7"))},
-		{"gRPC status", grpcResponse(http.StatusOK, hdr(grpcframe.HeaderStatus, "8", "Retry-After", "7"))},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			defer func() { _ = tc.resp.Body.Close() }()
-			reqCtx := &pipeline.RequestContext{GRPC: &pipeline.VLLMGRPCRequest{HTTP: &pipeline.HTTPGenerateReply{}}}
-			for leg, err := range map[string]error{
-				PrefillStepName: checkGRPCLegHeaders(PrefillStepName, reqCtx, tc.resp),
-				DecodeStepName:  checkGRPCDecodeHeaders(reqCtx, tc.resp),
-			} {
-				upstreamErr, ok := errors.AsType[*pipeline.UpstreamError](err)
-				require.True(t, ok, leg)
-				require.Equal(t, http.StatusTooManyRequests, upstreamErr.StatusCode, leg)
-				require.Equal(t, "7", upstreamErr.RetryAfter, leg)
-			}
-		})
-	}
-}
-
 func TestCheckGRPCDecodeHeaders(t *testing.T) {
 	reqCtx, _ := nativeGRPCReqCtx()
 	resp := grpcResponse(http.StatusOK, hdr(reqcommon.PeerTopologyHeaderKey, "host=spoofed"))
