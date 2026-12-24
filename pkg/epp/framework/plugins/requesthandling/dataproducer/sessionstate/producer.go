@@ -65,8 +65,7 @@ type Parameters struct {
 	// PrefixProducerName selects which prefix-cache producer's
 	// PromptBlockHashes attribute to capture in PreRequest. Empty defaults to
 	// approx-prefix-cache-producer, a name a lone precise-prefix-cache-producer
-	// can also publish under; set it to a precise-prefix-cache-producer instance
-	// name to always capture precise block hashes.
+	// also publishes under. Set it when several prefix producers are configured.
 	PrefixProducerName string `json:"prefixProducerName,omitempty"`
 }
 
@@ -166,11 +165,13 @@ func (p *Producer) Produces() map[fwkplugin.DataKey]any {
 
 // Consumes declares agent identity as a required input. The agent-identity
 // plugin is intentionally not a default producer, so operators must enable an
-// identity provider explicitly rather than having one auto-created.
+// identity provider explicitly rather than having one auto-created. The prompt
+// block hashes come from a DataProducer, which runs after RequestHeader, and
+// are read only in PreRequest.
 func (p *Producer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
-		Required: map[fwkplugin.DataKey]any{agentidentity.AgentIdentityKey: ""},
-		Optional: map[fwkplugin.DataKey]any{p.promptHashesDK: attrprefix.PromptBlockHashes{}},
+		Required:             map[fwkplugin.DataKey]any{agentidentity.AgentIdentityKey: ""},
+		OptionalInPreRequest: map[fwkplugin.DataKey]any{p.promptHashesDK: attrprefix.PromptBlockHashes{}},
 	}
 }
 

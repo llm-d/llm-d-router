@@ -20,10 +20,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
@@ -73,7 +75,9 @@ func TestProducerCapturesPromptBlockHashesLastCompletionAndVisitedEndpoints(t *t
 		Hashes:          []uint64{101, 102, 103},
 	})
 	require.NoError(t, producer.RequestHeader(ctx, req1))
-	require.NoError(t, producer.PreRequest(ctx, req1, resultWithNamedEndpoint("pod-a")))
+	// The director hands the plugin a request confined to its declared keys.
+	scoped, _ := datalayer.ScopeRequest(logr.Discard(), fwkrh.PreRequestExtensionPoint, producer, req1)
+	require.NoError(t, producer.PreRequest(ctx, scoped, resultWithNamedEndpoint("pod-a")))
 	producer.ResponseBody(ctx, req1, finalResponse(fwkrh.TerminationCauseNatural, 192, 48), nil)
 
 	state, ok := ReadSessionState(req1)

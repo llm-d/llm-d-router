@@ -161,12 +161,14 @@ func (r *Registry) ValidateConsumer(c plugin.ConsumerPlugin) error {
 			return err
 		}
 	}
-	for dk, val := range deps.Optional {
-		if !r.Has(dk) {
-			continue
-		}
-		if err := r.checkKey(name, dk, val); err != nil {
-			return err
+	for _, optional := range []map[plugin.DataKey]any{deps.Optional, deps.OptionalInPreRequest} {
+		for dk, val := range optional {
+			if !r.Has(dk) {
+				continue
+			}
+			if err := r.checkKey(name, dk, val); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
