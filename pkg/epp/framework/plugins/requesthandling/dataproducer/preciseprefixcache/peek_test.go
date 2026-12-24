@@ -184,7 +184,7 @@ func TestProduce_DefaultKeyAliasPublishesPromptBlockHashes(t *testing.T) {
 			return []kvblock.BlockHash{1, 2}, nil
 		},
 		matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
-			return nil, nil
+			return map[string]kvcache.PodMatch{}, nil
 		},
 	})
 
