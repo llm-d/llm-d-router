@@ -486,6 +486,19 @@ var (
 		[]string{"detector"},
 	)
 
+	llmdConcurrencyDetectorFilterFailOpenTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "concurrency_detector_filter_fail_open_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Number of Filter calls in which no candidate endpoint passed the concurrency detector's limits, "+
+					"so the filter returned all candidates. Includes calls made by a prefix-cache-aware admitter "+
+					"that references the detector.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
 	llmdFlowControlStaleEndpoints = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

@@ -123,6 +123,19 @@ type ResponseHeaderProcessor interface {
 	ResponseHeader(ctx context.Context, request *fwksched.InferenceRequest, response *Response, targetEndpoint *datalayer.EndpointMetadata)
 }
 
+// ImmediateResponseHeaderProcessor is an optional interface a
+// ResponseHeaderProcessor may implement to stamp headers on responses the EPP
+// sends itself after scheduling picks a target pod (such as conditional-decode
+// 204 answers and post-scheduling 412 rejections) without forwarding to the
+// model server.
+//
+// Unlike ResponseHeader, this hook runs when no upstream pod served the
+// request, so plugins that assume an upstream response (such as health
+// tracking or session affinity) do not implement it.
+type ImmediateResponseHeaderProcessor interface {
+	ImmediateResponseHeader(ctx context.Context, request *fwksched.InferenceRequest, headers map[string]string, targetEndpoint *datalayer.EndpointMetadata)
+}
+
 // ResponseBodyProcessor is the primary hook for processing response data.
 // It is called by the director for every data chunk in a streaming response, or exactly once
 // for non-streaming responses.
@@ -163,6 +176,8 @@ type ResponseBodyEndOfStreamOnly interface {
 // Produce implementations must treat request.Headers and request.Body.Payload as
 // read-only. Producers publish data through declared attributes; PreRequest
 // plugins edit headers and payloads for forwarding.
+// Do not retain the pods slice or its Endpoint elements after Produce returns.
+// The framework may reuse them across invocations.
 type DataProducer interface {
 	plugin.ProducerPlugin
 	Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error

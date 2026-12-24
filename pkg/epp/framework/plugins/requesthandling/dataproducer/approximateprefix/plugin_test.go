@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -42,6 +43,8 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
 )
 
 func testHandle() plugin.Handle {
@@ -313,6 +316,22 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 
 		assert.Equal(t, []int{3, 3}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
 			"a client disconnect after the first chunk leaves the prefilled prefix indexed")
+	})
+
+	t.Run("error_status_after_first_chunk_removes_the_entries", func(t *testing.T) {
+		p, _ := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{
+			RequestID:        req.RequestID,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseError,
+			Headers:          map[string]string{reqcommon.PseudoHeaderStatus: "502"},
+		}, nil)
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"an error status removes the entries even after the first chunk")
 	})
 
 	t.Run("rollback keeps blocks an earlier request contributed", func(t *testing.T) {
@@ -1771,6 +1790,61 @@ func TestProduce_ExceedsStackCandidateLimitAndColdCache(t *testing.T) {
 				assert.Equal(t, want, info.MatchBlocks(), "endpoint %d match blocks", i)
 				assert.Equal(t, 4, info.TotalBlocks())
 			}
+		})
+	}
+}
+
+func TestBatchedPromptPrefillDecision(t *testing.T) {
+	p := producerForPrediction(t, ApproxPrefixCachePluginType, 64)
+	tokens, err := tokenizer.PluginFactory(tokenizer.PluginType, nil, testHandle())
+	require.NoError(t, err)
+	decider, err := disagg.NewPrefixBasedPDDecider(disagg.PrefixBasedPDDeciderConfig{
+		NonCachedTokens: 32, PrefixMatchInfoProducerName: p.TypedName().Name,
+	})
+	require.NoError(t, err)
+
+	endpoints := []fwksched.Endpoint{namedEndpoint("short"), namedEndpoint("long")}
+	prompts := [][]uint32{{7}, make([]uint32, 64)}
+	produce := func(t *testing.T, id string, prompts [][]uint32) *fwksched.InferenceRequest {
+		t.Helper()
+		req := &fwksched.InferenceRequest{
+			RequestID: id, TargetModel: "m",
+			Headers: map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			Body: &fwkrequest.InferenceRequestBody{
+				ParsedPath:  reqcommon.PathCompletions,
+				Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{TokenIDs: prompts}},
+			},
+		}
+		require.NoError(t, tokens.(*tokenizer.Plugin).Produce(t.Context(), req, endpoints))
+		require.NoError(t, p.Produce(t.Context(), req, endpoints))
+		return req
+	}
+	for i, endpoint := range endpoints {
+		req := produce(t, "seed-"+endpoint.GetMetadata().ID.Name, [][]uint32{prompts[i]})
+		require.NoError(t, p.PreRequest(t.Context(), req, resultWith(endpoint)))
+		p.wg.Wait()
+	}
+	for i, want := range []fwkrh.ConditionalDecodeDecision{fwkrh.ConditionalDecodeMiss, fwkrh.ConditionalDecodeForward} {
+		endpoint := endpoints[i]
+		t.Run(endpoint.GetMetadata().ID.Name, func(t *testing.T) {
+			req := produce(t, t.Name(), prompts)
+			require.Equal(t, 65, req.Body.TokenizedRequest.TokenCount())
+			raw, ok := endpoint.Get(p.dk)
+			require.True(t, ok)
+			info := raw.(*attrprefix.PrefixCacheMatchInfo)
+			assert.Equal(t, len(prompts[i]), info.CachedTokens())
+			assert.Equal(t, 1, info.MatchBlocks())
+			assert.Equal(t, 2, info.TotalBlocks())
+			result := resultWith(endpoint)
+			handler := disagg.NewDisaggProfileHandler(result.PrimaryProfileName, fwksched.DefaultPrefillProfile, "", decider, nil)
+			profiles := map[string]fwksched.SchedulerProfile{fwksched.DefaultPrefillProfile: nil}
+			next := handler.Pick(t.Context(), req, profiles, result.ProfileResults)
+			_, prefill := next[fwksched.DefaultPrefillProfile]
+			assert.Equal(t, want == fwkrh.ConditionalDecodeMiss, prefill)
+			require.NoError(t, decider.PreRequest(t.Context(), req, result))
+			got, ok := req.GetAttribute(fwkrh.ConditionalDecodeHandledAttributeKey)
+			require.True(t, ok)
+			assert.Equal(t, want, got)
 		})
 	}
 }

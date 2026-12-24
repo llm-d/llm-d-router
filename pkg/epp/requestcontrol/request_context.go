@@ -45,6 +45,10 @@ type RequestContext struct {
 	// AnswerReason says why the EPP answers. It is the reason label of the
 	// deferred outcome on llm_d_epp_request_outcome_total.
 	AnswerReason string
+	// AnswerHeaders carries plugin-stamped headers for a HasAnswer immediate
+	// response (for example the rollout revision selected for a conditional-decode
+	// probe). Nil when no plugin stamped headers.
+	AnswerHeaders map[string]string
 
 	TargetPod      *fwkdl.EndpointMetadata
 	TargetEndpoint string
@@ -117,9 +121,10 @@ type RequestContext struct {
 	// a gRPC stream by its final status.
 	ResponseGRPCStatus string
 	// ResponseStreamErrorStatus is the HTTP status named by the error event
-	// that a 2xx event-stream response carried, or 0. The director writes it
-	// as the status on the end-of-stream response headers, so response
-	// plugins classify the request as they would a response with that status.
+	// that a 2xx event-stream response carried, or by the error item of an
+	// SGLang gRPC stream, or 0. The director writes it as the status on the
+	// end-of-stream response headers, so response plugins classify the
+	// request as they would a response with that status.
 	ResponseStreamErrorStatus int
 	// ObserveBatchPrefill updates the parser's per-request batch prefill progress.
 	// The handler sets it from ParseResult.ObserveBatchPrefill and drives it via

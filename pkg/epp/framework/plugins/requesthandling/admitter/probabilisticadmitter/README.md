@@ -165,9 +165,9 @@ for critical traffic.
 
 ### Empirical Results
 
-Benchmarked against the baseline binary saturation gate (`utilization-detector` at default
-thresholds) on Qwen3-14B with five workload profiles (chatbot, w1, w2, codecompletion,
-blindspot) at two load levels (under, mid).
+Benchmarked against the baseline binary saturation gate (`utilization-detector` with
+`queueDepthThreshold: 5` and `kvCacheUtilThreshold: 0.8`) on Qwen3-14B with five workload
+profiles (chatbot, w1, w2, codecompletion, blindspot) at two load levels (under, mid).
 
 **Critical traffic protection:** 0% error rate in 9/10 scenarios (one had 0.01% - 1 error
 out of 8,013 requests). Baseline also achieves 0% for critical traffic, so the probabilistic

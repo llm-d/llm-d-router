@@ -259,10 +259,7 @@ func (d *PrefixBasedPDDecider) needsRemotePrefill(ctx context.Context, request *
 }
 
 // computeNeedsRemotePrefill is the uncached implementation of
-// needsRemotePrefill. It reads the endpoint's unweighted cached-block count —
-// not the tier-weighted match score — so a RAM-cached prefix contributes its
-// full token count, otherwise the non-cached suffix is overestimated and large
-// local-RAM hits are misrouted to remote prefill.
+// needsRemotePrefill.
 func (d *PrefixBasedPDDecider) computeNeedsRemotePrefill(ctx context.Context, request *scheduling.InferenceRequest, endpoint scheduling.Endpoint) (bool, error) {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
@@ -295,7 +292,7 @@ func (d *PrefixBasedPDDecider) computeNeedsRemotePrefill(ctx context.Context, re
 		return false, fmt.Errorf("prefix cache match info from %s has unexpected type: %T",
 			d.prefixMatchInfoDK, prefixInfoRaw)
 	}
-	hitPrefixTokens := info.CachedBlockCount() * info.BlockSizeTokens()
+	hitPrefixTokens := info.CachedTokens()
 	nonCachedTokens := inputTokens - hitPrefixTokens
 	debugLogger.Info("Computed non-cached suffix",
 		"hitPrefixTokens", hitPrefixTokens, "inputTokens", inputTokens,

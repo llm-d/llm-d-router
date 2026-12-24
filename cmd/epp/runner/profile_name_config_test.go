@@ -89,27 +89,38 @@ plugins:
 	}
 }
 
-func TestTopologyStampProfileNameConfigLoad(t *testing.T) {
+func TestPluginProfileNameConfigLoad(t *testing.T) {
 	const config = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-- type: topology-stamp-handler
+- type: %s
   parameters:
-    profileName: %s
+    %s: %s
 - type: max-score-picker
-- type: single-profile-handler
 schedulingProfiles:
 - name: prefill
   plugins:
   - pluginRef: max-score-picker
 `
 	tests := []struct {
-		name    string
-		profile string
-		wantErr string
+		name       string
+		pluginType string
+		param      string
+		profile    string
+		wantErr    string
 	}{
-		{name: "defined profile", profile: "prefill"},
-		{name: "undefined profile", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
+		{name: "topology_stamp_profile_name_defined", pluginType: "topology-stamp-handler", param: "profileName", profile: "prefill"},
+		{name: "topology_stamp_profile_name_undefined", pluginType: "topology-stamp-handler", param: "profileName", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
+		{name: "header_profile_default_profile_defined", pluginType: "header-profile-handler", param: "defaultProfile", profile: "prefill"},
+		{name: "header_profile_default_profile_undefined", pluginType: "header-profile-handler", param: "defaultProfile", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
+		{name: "header_profile_prefill_profile_defined", pluginType: "header-profile-handler", param: "prefillProfile", profile: "prefill"},
+		{name: "header_profile_prefill_profile_undefined", pluginType: "header-profile-handler", param: "prefillProfile", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
+		{name: "header_profile_prefill_profile_name_defined", pluginType: "header-profile-handler", param: "prefillProfileName", profile: "prefill"},
+		{name: "header_profile_prefill_profile_name_undefined", pluginType: "header-profile-handler", param: "prefillProfileName", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
+		{name: "p2p_source_prefill_profile_name_defined", pluginType: "p2p-source-producer", param: "prefillProfileName", profile: "prefill"},
+		{name: "p2p_source_prefill_profile_name_undefined", pluginType: "p2p-source-producer", param: "prefillProfileName", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
+		{name: "latency_reporter_prefill_profile_name_defined", pluginType: "latency-reporter", param: "prefillProfileName", profile: "prefill"},
+		{name: "latency_reporter_prefill_profile_name_undefined", pluginType: "latency-reporter", param: "prefillProfileName", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -117,7 +128,7 @@ schedulingProfiles:
 			defer cancel()
 
 			opts := runserver.NewOptions()
-			opts.ConfigText = fmt.Sprintf(config, tt.profile)
+			opts.ConfigText = fmt.Sprintf(config, tt.pluginType, tt.param, tt.profile)
 			opts.PoolName = "profile-name-test-pool"
 
 			r := NewRunner()
