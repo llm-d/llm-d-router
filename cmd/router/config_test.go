@@ -79,7 +79,7 @@ func TestLoadConfig_Defaults(t *testing.T) {
 		Timeout:             60 * time.Second,
 		MaxIdleConns:        1000,
 		MaxIdleConnsPerHost: 100,
-		IdleConnTimeout:     90 * time.Second,
+		IdleConnTimeout:     4 * time.Second,
 	}, cfg.backend)
 	assert.Equal(t, routerServerConfig{MetricsEndpointAuth: true}, cfg.server)
 	assert.Equal(t, 0, cfg.decisionsHistory)

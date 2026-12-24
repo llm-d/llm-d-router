@@ -69,6 +69,11 @@ type routerServerConfig struct {
 	Coordinator map[string]any `mapstructure:",remain"`
 }
 
+// defaultBackendIdleConnTimeout is below vLLM's default HTTP keep-alive timeout
+// (VLLM_HTTP_TIMEOUT_KEEP_ALIVE, 5s), so the router closes an idle connection
+// before the pod closes it under a request.
+const defaultBackendIdleConnTimeout = 4 * time.Second
+
 // backendConfig configures the transport from cmd/router to the worker pods.
 type backendConfig struct {
 	Scheme              string        `mapstructure:"scheme"`
@@ -166,7 +171,7 @@ func loadConfig(path string) (*routerConfig, error) {
 		"backend.timeout":                         60 * time.Second,
 		"backend.max_idle_conns":                  1000,
 		"backend.max_idle_conns_per_host":         100,
-		"backend.idle_conn_timeout":               90 * time.Second,
+		"backend.idle_conn_timeout":               defaultBackendIdleConnTimeout,
 		"epp.refresh_metrics_interval":            def.RefreshMetricsInterval,
 		"epp.refresh_prometheus_metrics_interval": def.RefreshPrometheusMetricsInterval,
 		"epp.metrics_staleness_threshold":         def.MetricsStalenessThreshold,
