@@ -18,7 +18,6 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -40,7 +39,7 @@ var (
 )
 
 // scored builds the i-th decision of a trace, picked by the max-score picker
-// from candidates e1, e2, ... with the given scores, nil for none.
+// from candidates e1, e2, ... with the given scores.
 func scored(i int, pick string, scorers []capture.Scorer, scores ...[]float64) capture.Record {
 	r := record(i, pick, nil, 1)
 	r.Scorers = scorers
@@ -65,31 +64,25 @@ func TestCounterfactualKnownThresholds(t *testing.T) {
 	// queue would need 4x to let e2 pass.
 	d := replay(t, scored(0, "e1", twoScorers, []float64{1, 0}, []float64{0, 0.25}))
 
-	sure, bound := d.spans(0)
-	require.Equal(t, span{lo: 0.25, hi: math.Inf(1)}, sure)
-	require.Equal(t, sure, bound)
-	sure, _ = d.spans(1)
-	require.Equal(t, span{lo: math.Inf(-1), hi: 4}, sure)
-
-	require.Equal(t, held, d.alone(0))
-	require.Equal(t, flipped, d.alone(1))
+	require.Equal(t, span{lo: 0.25, hi: math.Inf(1)}, d.span(0))
+	require.Equal(t, span{lo: math.Inf(-1), hi: 4}, d.span(1))
+	require.True(t, d.holdsAlone(0))
+	require.False(t, d.holdsAlone(1))
 }
 
 func TestCounterfactualTieAtFactorIsFlip(t *testing.T) {
 	// At 2x queue, e2 sums to 1 like e1, and the picker rotates among ties.
 	d := replay(t, scored(0, "e1", twoScorers, []float64{1, 0}, []float64{0, 0.5}))
-	sure, bound := d.spans(1)
-	require.Equal(t, flipped, outcome(sure, bound, 2))
-	require.Equal(t, held, outcome(sure, bound, 1.99))
+	require.False(t, d.span(1).holds(2))
+	require.True(t, d.span(1).holds(1.99))
 }
 
 func TestCounterfactualEqualScoresNeverFlip(t *testing.T) {
 	// queue gives every candidate 0.5, so no weight of it changes a pick, and
 	// alone it ties them all.
 	d := replay(t, scored(0, "e2", twoScorers, []float64{0, 0.5}, []float64{1, 0.5}, []float64{0.5, 0.5}))
-	sure, _ := d.spans(1)
-	require.Equal(t, span{lo: math.Inf(-1), hi: math.Inf(1)}, sure)
-	require.Equal(t, flipped, d.alone(1))
+	require.Equal(t, span{lo: math.Inf(-1), hi: math.Inf(1)}, d.span(1))
+	require.False(t, d.holdsAlone(1))
 }
 
 func TestCounterfactualClampsScores(t *testing.T) {
@@ -103,40 +96,28 @@ func TestCounterfactualTiedPick(t *testing.T) {
 	_, tied, skip := newDecision(&r)
 	require.Empty(t, skip)
 	require.True(t, tied)
-
-	partial := scored(0, "e1", twoScorers, []float64{1, 0}, nil)
-	_, tied, skip = newDecision(&partial)
-	require.Empty(t, skip)
-	require.True(t, tied, "a candidate without scores can sum as high as the only scored one")
 }
 
 func TestCounterfactualSkips(t *testing.T) {
 	failed := scored(0, "", twoScorers, []float64{1, 0}, []float64{0, 1})
-	cut := scored(0, "e1", twoScorers, []float64{1, 0}, []float64{0, 0.5})
-	cut.CandidatesCut = true
 	random := scored(0, "e1", twoScorers, []float64{1, 0}, []float64{0, 0.5})
 	random.Picker = "random-picker"
 	notPerCandidate := scored(0, "e1", twoScorers, []float64{1, 0}, []float64{0, 0.5})
 	notPerCandidate.Scores = notPerCandidate.Scores[:1]
 	notPerScorer := scored(0, "e1", twoScorers, []float64{1, 0}, []float64{0})
-	pickWithoutScores := scored(0, "e1", twoScorers, nil, []float64{0, 0.5})
-	negative := scored(0, "e1", []capture.Scorer{prefixScorer, {Name: "q", Weight: -1}}, []float64{1, 0}, []float64{0, 0.5}, nil)
 
 	for name, tc := range map[string]struct {
 		record capture.Record
 		reason string
 	}{
-		"failed":                      {failed, "failed"},
-		"without_scores":              {record(0, "e1", both, 1), "without scores"},
-		"cut_candidates":              {cut, "with a cut candidate list"},
-		"other_picker":                {random, `with picker "random-picker"`},
-		"one_candidate":               {scored(0, "e1", twoScorers, []float64{1, 0}), "with one candidate"},
-		"scores_not_per_candidate":    {notPerCandidate, "malformed"},
-		"scores_not_per_scorer":       {notPerScorer, "malformed"},
-		"pick_without_scores":         {pickWithoutScores, "malformed"},
-		"pick_not_a_candidate":        {scored(0, "e9", twoScorers, []float64{1, 0}, []float64{0, 0.5}), "malformed"},
-		"pick_below_another":          {scored(0, "e1", twoScorers, []float64{0, 0}, []float64{0, 0.5}), "with the pick below another candidate"},
-		"negative_weight_and_partial": {negative, "with a negative weight and missing scores"},
+		"failed":                   {failed, "failed"},
+		"without_scores":           {record(0, "e1", both, 1), "without scores"},
+		"other_picker":             {random, `with picker "random-picker"`},
+		"one_candidate":            {scored(0, "e1", twoScorers, []float64{1, 0}), "with one candidate"},
+		"scores_not_per_candidate": {notPerCandidate, "malformed"},
+		"scores_not_per_scorer":    {notPerScorer, "malformed"},
+		"pick_not_a_candidate":     {scored(0, "e9", twoScorers, []float64{1, 0}, []float64{0, 0.5}), "malformed"},
+		"pick_below_another":       {scored(0, "e1", twoScorers, []float64{0, 0}, []float64{0, 0.5}), "with the pick below another candidate"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, _, skip := newDecision(&tc.record)
@@ -193,69 +174,29 @@ func trace(n int) []capture.Record {
 	return records
 }
 
-// topK keeps the scores of the k candidates of r with the highest sums.
-func topK(r capture.Record, k int) capture.Record {
-	order := make([]int, len(r.Scores))
-	for c := range order {
-		order[c] = c
-	}
-	sum := func(c int) float64 { return 3*r.Scores[c][0] + r.Scores[c][1] + 0.5*r.Scores[c][2] }
-	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(sum(b), sum(a)) })
-	partial := r
-	partial.Scores = make([][]float64, len(r.Scores))
-	for _, c := range order[:k] {
-		partial.Scores[c] = r.Scores[c]
-	}
-	return partial
-}
-
 func TestCounterfactualMatchesBruteForce(t *testing.T) {
-	ks := []float64{0, 0.25, 0.5, 0.75, 1.5, 2, 3}
-	replayed, mayFlips := 0, 0
-	for _, full := range trace(400) {
-		d, tied, skip := newDecision(&full)
+	replayed := 0
+	for _, r := range trace(400) {
+		d, tied, skip := newDecision(&r)
 		require.Empty(t, skip)
 		if tied {
 			continue
 		}
 		replayed++
-		partial := topK(full, 3)
-		p, partialTied, skip := newDecision(&partial)
-		require.Empty(t, skip)
-		for s := range full.Scorers {
-			sure, bound := d.spans(s)
-			require.Equal(t, sure, bound)
-			for _, k := range ks {
-				want := bruteForce(full, s, k, false)
-				require.Equal(t, want, outcome(sure, bound, k) == held, fmt.Sprintf("record %s scorer %d at %vx", full.Time, s, k))
-				if partialTied {
-					continue
-				}
-				partialSure, partialBound := p.spans(s)
-				switch outcome(partialSure, partialBound, k) {
-				case held:
-					require.True(t, want, "top 3 held where all scores flip")
-				case flipped:
-					require.False(t, want, "top 3 flipped where all scores hold")
-				default:
-					mayFlips++
-				}
+		for s := range r.Scorers {
+			for _, k := range []float64{0, 0.25, 0.5, 0.75, 1.5, 2, 3} {
+				require.Equal(t, bruteForce(r, s, k, false), d.span(s).holds(k), "record %s scorer %d at %vx", r.Time, s, k)
 			}
-			require.Equal(t, bruteForce(full, s, 1, true), d.alone(s) == held)
-			if !partialTied && p.alone(s) != mayFlip {
-				require.Equal(t, bruteForce(full, s, 1, true), p.alone(s) == held)
-			}
+			require.Equal(t, bruteForce(r, s, 1, true), d.holdsAlone(s), "record %s scorer %d alone", r.Time, s)
 		}
 	}
 	require.Greater(t, replayed, 300)
-	require.Greater(t, mayFlips, 0)
-	require.Less(t, mayFlips, replayed*len(ks))
 }
 
 func TestCounterfactualBandHoldsAtMostFivePercent(t *testing.T) {
 	var r scorerReport
-	for _, full := range trace(400) {
-		d, tied, skip := newDecision(&full)
+	for _, record := range trace(400) {
+		d, tied, skip := newDecision(&record)
 		require.Empty(t, skip)
 		if !tied {
 			r.add(d, 1)
@@ -282,7 +223,7 @@ func TestRunCounterfactualPrintsEachProfile(t *testing.T) {
 		scored(1, "e2", twoScorers, []float64{0, 0.25}, []float64{1, 0.5}),
 		scored(2, "e1", twoScorers, []float64{1, 0}, []float64{1, 0}),
 		record(3, "e1", both, 1),
-		scored(4, "e1", twoScorers, []float64{1, 0.5}, []float64{0.5, 0}, nil),
+		scored(4, "e1", twoScorers, []float64{1, 0.5}, []float64{0.5, 0}),
 	}
 	for i := range records {
 		records[i].Profile = "decode"
@@ -299,10 +240,9 @@ func TestRunCounterfactualPrintsEachProfile(t *testing.T) {
 		`  queue/queue-scorer               1         0.0%  0.0%  0.0%  50.0%  0.00-4.00  dead`,
 		`records: 4 (2 replayed, 1 tied, 1 skipped: 1 without scores)`,
 		`COUNTERFACTUAL profile "prefill" (one scorer's weight scaled at a time)`,
-		`  scorer                      weight  flips at 0x  0.5x    2x        alone  95% hold`,
-		`  prefix/prefix-cache-scorer       1  0.0%+100.0%  0.0%  0.0%         0.0%  0.00-inf  dominant`,
-		`  queue/queue-scorer               1         0.0%  0.0%  0.0%  0.0%+100.0%  0.00-inf  dead`,
-		`  +N%: picks that may flip; their records lack the scores of some candidates`,
+		`  scorer                      weight  flips at 0x  0.5x    2x  alone  95% hold`,
+		`  prefix/prefix-cache-scorer       1         0.0%  0.0%  0.0%   0.0%  0.00-inf  dead  dominant`,
+		`  queue/queue-scorer               1         0.0%  0.0%  0.0%   0.0%  0.00-inf  dead  dominant`,
 		`records: 1 (1 replayed, 0 tied)`,
 		``,
 	}, "\n"), out.String())

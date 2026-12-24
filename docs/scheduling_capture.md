@@ -36,6 +36,16 @@ go run ./tools/doctor analyze --fleet-kv-blocks 20000 capture.ndjson
 
 `records` returns when the capture stops. With several router replicas, capture each and pass all files to `doctor analyze`, which merges them by time. `--fleet-kv-blocks` counts KV-cache blocks of the capture's block size.
 
+## Testing scorer weights
+
+`doctor counterfactual` prints, for each profile and scorer, how many picks change when that scorer's weight changes:
+
+```shell
+go run ./tools/doctor counterfactual capture.ndjson
+```
+
+It scales one weight at a time to 0x, 0.5x and 2x, then sets every other weight to 0 (`alone`), and prints the range of factors over which 95% of the picks stay the same. A scorer is `dead` when no pick changes at any factor from 0x to 2x, and `dominant` when no pick changes with the other scorers at 0. Only decisions of the `max-score-picker` are replayed. The scores of later requests stay as recorded when a pick changes, so the table does not predict the hit rate under a new weight.
+
 ## What a record holds
 
 A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens the prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
