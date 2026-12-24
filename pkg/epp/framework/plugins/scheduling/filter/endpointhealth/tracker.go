@@ -155,6 +155,11 @@ type tracker struct {
 	endpoints map[fwkdl.ID]*endpointState
 	// excluded counts the endpoints whose state is excluded.
 	excluded int
+	// capUntil is the earliest end of the ejections that filled the ejection
+	// cap when ejectionCapReached last counted them, so the cap stays reached
+	// until then without a new count. Zero when unknown. An expired
+	// ejection and an endpoint that leaves, joins or is recreated reset it.
+	capUntil time.Time
 }
 
 func newTracker(cfg config, pluginName string) *tracker {
@@ -224,6 +229,7 @@ func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address endpointAddr
 
 	if st.ejected() && !now.Before(st.ejectedUntil) {
 		st.ejectedUntil = time.Time{}
+		t.capUntil = time.Time{}
 		st.pending = nil
 		st.clearSilentStalls()
 		readmissions.WithLabelValues(t.pluginName, st.ejectionReason).Inc()
@@ -468,13 +474,31 @@ func (t *tracker) ejectionCapReached(now time.Time) bool {
 	if t.cfg.maxEjectionPercent >= 100 {
 		return false
 	}
+	limit := max(1, len(t.endpoints)*t.cfg.maxEjectionPercent/100)
+	// Every ejected endpoint is excluded, so fewer exclusions than the limit
+	// cannot fill the cap.
+	if t.excluded < limit {
+		return false
+	}
+	if !t.capUntil.IsZero() && now.Before(t.capUntil) {
+		return true
+	}
 	ejected := 0
+	var earliest time.Time
 	for _, st := range t.endpoints {
 		if st.ejected() && now.Before(st.ejectedUntil) {
 			ejected++
+			if earliest.IsZero() || st.ejectedUntil.Before(earliest) {
+				earliest = st.ejectedUntil
+			}
 		}
 	}
-	return ejected >= max(1, len(t.endpoints)*t.cfg.maxEjectionPercent/100)
+	if ejected < limit {
+		t.capUntil = time.Time{}
+		return false
+	}
+	t.capUntil = earliest
+	return true
 }
 
 // prune drops the state of endpoints that are no longer in the pool.
@@ -492,6 +516,7 @@ func (t *tracker) prune(active []fwkdl.ID) {
 		}
 		t.updateExcluded(st.excluded(), false)
 		delete(t.endpoints, id)
+		t.capUntil = time.Time{}
 	}
 }
 
@@ -508,6 +533,7 @@ func (t *tracker) state(id fwkdl.ID, address endpointAddress) *endpointState {
 	}
 	st = &endpointState{address: address}
 	t.endpoints[id] = st
+	t.capUntil = time.Time{}
 	return st
 }
 

@@ -92,7 +92,7 @@ func TestInMemoryStatsLifecycle(t *testing.T) {
 		stats := idx.Stats()
 		require.Equal(t, 1, stats.ResidentKeys)
 		require.Equal(t, 2, int(idx.entries.Load()))
-		// The shift-in-place truncation keeps the slice capacity at 2.
+		// The slice that replaces the truncated one has capacity 2 as well.
 		require.Equal(t, int64(2), idx.entrySlots.Load())
 		require.Equal(t, int64(1), stats.TruncatedEntries)
 		require.Equal(t, truncatedBefore+1, testutil.ToFloat64(metrics.IndexTruncatedEntries))
@@ -110,6 +110,7 @@ func TestInMemoryStatsLifecycle(t *testing.T) {
 		stats := idx.Stats()
 		require.Equal(t, 1, stats.ResidentKeys)
 		require.Equal(t, 1, int(idx.entries.Load()))
+		require.Equal(t, int64(1), idx.entrySlots.Load())
 		require.Equal(t, clearDur+1, clearDurationCount(t))
 		// podB remains, so the key survives and nothing is counted yet.
 		require.Equal(t, clearBefore, evictions("clear"))

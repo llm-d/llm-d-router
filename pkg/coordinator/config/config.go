@@ -55,6 +55,9 @@ type DeprecatedAlias struct {
 // BytesPerMB is the number of bytes in one megabyte.
 const BytesPerMB = 1024 * 1024
 
+// DefaultServerReadTimeout bounds server reads when no timeout is configured.
+const DefaultServerReadTimeout = 30 * time.Second
+
 // DefaultMaxRequestBodySize is the default cap for server.max_request_body_size,
 // in megabytes. It is generous enough to accommodate multimodal requests that
 // inline images as data: URIs; text-only deployments can lower it.
@@ -78,6 +81,8 @@ type ServerConfig struct {
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
 }
 
+const LoopbackEngineSGLang = "sglang"
+
 const LoopbackEngineVLLM = "vllm"
 
 const loopbackHost = "127.0.0.1"
@@ -96,11 +101,17 @@ func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
 	if l == (FrontendLoopbackConfig{}) {
 		return nil
 	}
-	if l.Engine != LoopbackEngineVLLM {
-		return fmt.Errorf("server.loopback.engine must be %q, got %q", LoopbackEngineVLLM, l.Engine)
-	}
-	if workerProtocol != WorkerProtocolGRPC {
-		return fmt.Errorf("vLLM loopback requires pipeline.worker_protocol %q", WorkerProtocolGRPC)
+	switch l.Engine {
+	case LoopbackEngineVLLM:
+		if workerProtocol != WorkerProtocolGRPC {
+			return fmt.Errorf("vLLM loopback requires pipeline.worker_protocol %q", WorkerProtocolGRPC)
+		}
+	case LoopbackEngineSGLang:
+		if workerProtocol != WorkerProtocolHTTP {
+			return fmt.Errorf("SGLang loopback requires pipeline.worker_protocol %q", WorkerProtocolHTTP)
+		}
+	default:
+		return fmt.Errorf("server.loopback.engine must be %q or %q, got %q", LoopbackEngineVLLM, LoopbackEngineSGLang, l.Engine)
 	}
 	frontend, err := loopbackPort(l.FrontendAddr)
 	if err != nil {
@@ -240,6 +251,34 @@ type StepConfig struct {
 	Params map[string]any `mapstructure:"params"`
 }
 
+// PrepareSections stores an empty map for each section that v's config file
+// leaves out or leaves with no children ("gateway:"). Such a section reads as
+// null, which hides its env overrides from Unmarshal. It rejects a section
+// that is a scalar or list, which Unmarshal can miss when an env var sets a
+// key under it. A section names at most one nested level, such as
+// "server.loopback". Call it after ReadInConfig and before AutomaticEnv, so
+// the checks see only the file.
+func PrepareSections(v *viper.Viper, sections ...string) error {
+	for _, section := range sections {
+		if v.InConfig(section) {
+			if _, ok := v.Get(section).(map[string]any); !ok {
+				return fmt.Errorf("reading config: %s must be a mapping", section)
+			}
+			continue
+		}
+		empty := map[string]any{}
+		if parent, child, nested := strings.Cut(section, "."); nested {
+			empty[parent] = map[string]any{child: map[string]any{}}
+		} else {
+			empty[section] = map[string]any{}
+		}
+		if err := v.MergeConfigMap(empty); err != nil {
+			return fmt.Errorf("reading config: %w", err)
+		}
+	}
+	return nil
+}
+
 func Load(path string) (*Config, error) {
 	v := viper.New()
 	v.SetConfigFile(path)
@@ -258,7 +297,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.cert_path", "")
 	v.SetDefault("server.tls_min_version", "")
 	v.SetDefault("server.tls_cipher_suites", []string{})
-	v.SetDefault("server.read_timeout", 30*time.Second)
+	v.SetDefault("server.read_timeout", DefaultServerReadTimeout)
 	v.SetDefault("server.shutdown_timeout", 25*time.Second)
 	v.SetDefault("server.drain_timeout", 0)
 	v.SetDefault("server.max_request_body_size", DefaultMaxRequestBodySize)
@@ -290,26 +329,8 @@ func Load(path string) (*Config, error) {
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
-	// A section with no children ("gateway:") reads as null, which hides the
-	// section's env overrides from Unmarshal. Store an empty map in its place.
-	// Reject a scalar or list here: Unmarshal can miss it when an env var sets
-	// a key under the section.
-	for _, section := range []string{"server", "server.loopback", "gateway", "pipeline", "pipeline.kv_connector_params"} {
-		if v.InConfig(section) {
-			if _, ok := v.Get(section).(map[string]any); !ok {
-				return nil, fmt.Errorf("reading config: %s must be a mapping", section)
-			}
-			continue
-		}
-		empty := map[string]any{}
-		if parent, child, nested := strings.Cut(section, "."); nested {
-			empty[parent] = map[string]any{child: map[string]any{}}
-		} else {
-			empty[section] = map[string]any{}
-		}
-		if err := v.MergeConfigMap(empty); err != nil {
-			return nil, fmt.Errorf("reading config: %w", err)
-		}
+	if err := PrepareSections(v, "server", "server.loopback", "gateway", "pipeline", "pipeline.kv_connector_params"); err != nil {
+		return nil, err
 	}
 	// Enabled after the section checks, which must see only the file.
 	v.AutomaticEnv()
@@ -324,6 +345,13 @@ func Load(path string) (*Config, error) {
 	}
 	if v.IsSet("server.write_timeout") {
 		cfg.DeprecatedKeys = append(cfg.DeprecatedKeys, "server.write_timeout")
+	}
+
+	if cfg.Server.DrainTimeout < 0 {
+		return nil, fmt.Errorf("server.drain_timeout must be non-negative, got %s", cfg.Server.DrainTimeout)
+	}
+	if cfg.Server.ShutdownTimeout < 0 {
+		return nil, fmt.Errorf("server.shutdown_timeout must be non-negative, got %s", cfg.Server.ShutdownTimeout)
 	}
 
 	if cfg.Gateway.AuthSecretEnv != "" && cfg.Gateway.AuthSecretFile != "" {

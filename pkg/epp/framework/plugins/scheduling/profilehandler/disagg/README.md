@@ -50,10 +50,11 @@ The handler is invoked repeatedly by the framework until all stages are complete
 ##### Parameters
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
+| `stageOrder` | `string` | No | `"decode-first"` | Order of the stages: `decode-first` runs decode, then encode, then prefill, and the prefill decider inspects the picked decode endpoint. `prefill-first` runs prefill, then encode, then decode, runs prefill for every request on a P/D route when the prefill profile is configured (other routes run decode only), and does not accept a prefill decider. |
 | `profiles.decode` | `string` | No | `"decode"` | Name of the decode scheduling profile. |
 | `profiles.prefill` | `string` | No | `"prefill"` | Name of the prefill scheduling profile. |
 | `profiles.encode` | `string` | No | `"encode"` | Name of the encode scheduling profile. |
-| `deciders.prefill` | `string` | No | — | Name of the prefill decider plugin. When set, enables P/D disaggregation. |
+| `deciders.prefill` | `string` | No | — | Name of the prefill decider plugin. When set, enables P/D disaggregation (`decode-first` only). |
 | `deciders.encode` | `string` | No | — | Name of the encode decider plugin. When set, enables E disaggregation. |
 | `reportPrefillRank` | `bool` | No | `false` | Send the prefill endpoint `RankIndex` in `x-llm-d-prefiller-data-parallel-rank` even when `RankByHeader` is false. Set to `true` for multi-port SGLang prefill pools so the sidecar sets `disagg_prefill_dp_rank` on both legs. |
 
@@ -88,7 +89,7 @@ plugins:
 
 - Without a configured decider, the corresponding stage is disabled for all requests — this is a static decision at startup, not per-request.
 - The names in `deciders.prefill` and `deciders.encode` must match plugin names declared earlier in the same configuration.
-- P/D disaggregation consumes `PrefixCacheMatchInfo` from a prefix-cache data producer rather than a scheduling-profile plugin. When `prefixMatchInfoProducerName` is unset and no default producer is configured, the framework auto-creates `approx-prefix-cache-producer`; a custom `prefixMatchInfoProducerName` must be configured in `plugins`.
+- P/D disaggregation consumes `PrefixCacheMatchInfo` from a prefix-cache data producer rather than a scheduling-profile plugin. When `prefixMatchInfoProducerName` is unset, a lone configured `precise-prefix-cache-producer` also serves the default key; otherwise, if no default producer is configured, the framework auto-creates `approx-prefix-cache-producer`. A custom `prefixMatchInfoProducerName` must be configured in `plugins`.
 
 ---
 
@@ -114,7 +115,7 @@ Compares the uncached portion of the request prompt against a configurable thres
 
 #### How It Works
 
-The prompt token count is `request.Body.TokenizedRequest.TokenCount()`, populated by a `token-producer` — auto-created with the tokenizer-free `estimate` backend when none is configured. `promptTokens` gates on this count directly: prompts shorter than it never disaggregate, regardless of cache state. Prefix cache state is read from the `PrefixCacheMatchInfo` attribute on the decode endpoint, from the prefix producer selected by `prefixMatchInfoProducerName` (the approximate-prefix producer by default). If the attribute is absent or malformed, disaggregation is skipped. Setting `nonCachedTokens: 0` disables the decider entirely (always returns false).
+The prompt token count is `request.Body.TokenizedRequest.TokenCount()`, populated by a `token-producer` (auto-created with the tokenizer-free `estimate` backend when none is configured). `promptTokens` gates on this count directly: prompts shorter than it never disaggregate, regardless of cache state. Prefix cache state is read from the `PrefixCacheMatchInfo` attribute on the decode endpoint, from the prefix producer selected by `prefixMatchInfoProducerName` (the default prefix producer when unset). If the attribute is absent or malformed, disaggregation is skipped. Setting `nonCachedTokens: 0` disables the decider entirely (always returns false).
 
 vLLM does not load KV through its KV connector for a request that asks for prompt logprobs. It computes the whole prompt on the decode endpoint, so a prefill leg would be wasted. The decider returns false for these requests:
 
@@ -126,7 +127,7 @@ vLLM does not load KV through its KV connector for a request that asks for promp
 #### Inputs consumed
 
 - `PrefixCacheMatchInfo` — endpoint attribute from the prefix producer named by `prefixMatchInfoProducerName` (approximate by default), read from the decode endpoint.
-- `request.Body.TokenizedRequest` — token data from a `token-producer` plugin; `TokenCount()` is the prompt token count.
+- `request.Body.TokenizedRequest`: token data from a `token-producer` plugin; `TokenCount()` is the prompt token count.
 
 #### Configuration
 

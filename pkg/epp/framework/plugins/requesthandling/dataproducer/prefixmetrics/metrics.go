@@ -106,6 +106,28 @@ const (
 	GPUMissUncached = "uncached"
 )
 
+var outcomeRequests = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+		Name:      "prefix_cache_outcome_requests_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Requests by predicted prefix-cache outcome, reason for missing the best prefix and P2P recovery.",
+			compbasemetrics.ALPHA),
+	},
+	[]string{"plugin_name", "endpoint_role", "outcome", "reason", "recovery"},
+)
+
+var outcomeTokens = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+		Name:      "prefix_cache_outcome_tokens_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Prompt tokens by prefix-cache outcome and predicted reuse (hit, pulled, lost or uncached).",
+			compbasemetrics.ALPHA),
+	},
+	[]string{"plugin_name", "endpoint_role", "outcome", "reason", "recovery", "part"},
+)
+
 var gpuMissTokens = prometheus.NewCounterVec(
 	prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
@@ -148,7 +170,8 @@ var registerOnce sync.Once
 func Register() {
 	registerOnce.Do(func() {
 		metrics.Registry.MustRegister(predictedCachedTokens, bestPredictedCachedTokens,
-			bestAvailableCachedTokens, promptTokens, gpuMissTokens, mmPredictedCachedTokens, mmPromptTokens)
+			bestAvailableCachedTokens, promptTokens, gpuMissTokens, outcomeRequests, outcomeTokens,
+			mmPredictedCachedTokens, mmPromptTokens)
 	})
 }
 

@@ -632,6 +632,13 @@ func TestProduceThenPreRequest_AttributesGPUMiss(t *testing.T) {
 
 	_ = p.PreRequest(ctx, req, primaryWithScored("default", endpoints[0], endpoints[0], endpoints[1]))
 
+	outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
+	require.True(t, ok)
+	assert.Equal(t, 6*testBlockSize, outcome.Selected)
+	assert.Equal(t, 7*testBlockSize, outcome.BestAvailable)
+	assert.Equal(t, testBlockSize, outcome.BlockSize)
+	assert.True(t, outcome.BestHolders.Has(endpoints[3].GetMetadata().ID))
+
 	for reason, blocks := range map[string]int{
 		prefixmetrics.GPUMissFiltered:      1,
 		prefixmetrics.GPUMissNotPicked:     1,
@@ -662,6 +669,30 @@ func TestPreRequest_GPUMissWithoutProduceState(t *testing.T) {
 	assert.Equal(t, float64(3*testBlockSize), gpuMissTokens(t, name, prefixmetrics.GPUMissLowerTier))
 	assert.Equal(t, float64(4*testBlockSize), gpuMissTokens(t, name, prefixmetrics.GPUMissUncached))
 	assert.Zero(t, gpuMissTokens(t, name, prefixmetrics.GPUMissFiltered))
+}
+
+// The outcome names the default key that the producer publishes under, so that a pull
+// decided from that key counts for this producer.
+func TestPreRequest_OutcomeAliasMatchKey(t *testing.T) {
+	for name, key := range map[string]plugin.DataKey{
+		"precise-aliased": attrprefix.PrefixCacheMatchInfoDataKey,
+		"precise-own-key": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
+			p.EnableDefaultKeyAlias(key)
+
+			endpoint := freshEndpoints()[0]
+			endpoint.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(1, 2, testBlockSize))
+			req := tokenizedRequest("req-alias-match-key", 2*testBlockSize)
+			require.NoError(t, p.PreRequest(ctx, req, primaryWithScored("default", endpoint, endpoint)))
+
+			outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
+			require.True(t, ok)
+			assert.Equal(t, key, outcome.AliasMatchKey)
+		})
+	}
 }
 
 func TestProduceThenPreRequest_ReadsOnlySelectedMatchInfo(t *testing.T) {

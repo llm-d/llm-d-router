@@ -47,7 +47,6 @@ type InFlightEvictor interface {
 }
 
 // ReclamationConfig holds the tuning parameters for the ReclamationController.
-// See docs/flow-control-eviction.md for the derivation of each parameter.
 type ReclamationConfig struct {
 	// MaxRevocationsPerDecision caps how many revocations a single decision may issue. It bounds the
 	// damage from mean-footprint misestimation.
@@ -79,7 +78,7 @@ type coolingDebit struct {
 }
 
 // ReclamationController decides when in-flight eviction fires and how many leases it revokes.
-// It implements the sizing and pacing rules from docs/flow-control-eviction.md:
+// It implements these sizing and pacing rules:
 //
 //   - Sizing: deficit in saturation-gauge units against a mean-footprint credit estimate, capped by
 //     MaxRevocationsPerDecision.
@@ -130,7 +129,7 @@ func NewReclamationController(
 //
 // A sliding-window relaxation (issue while outstanding < W) was prototyped and benchmarked with no
 // measurable benefit: sizing is deficit-bound at the ceiling boundary, so the epoch rate, not the
-// gate, limits reclaim throughput. See docs/flow-control-eviction.md, Alternatives.
+// gate, limits reclaim throughput.
 func (c *ReclamationController) GateOpen(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -315,7 +314,7 @@ func (p *Processor) maybeReclaim(
 		if err != nil {
 			continue
 		}
-		if !bandHasQueuedItems(band) {
+		if !bandHasWaitingRequests(band) {
 			continue
 		}
 		p.reclamation.Reclaim(ctx, saturation, ceilings[j], priorities[j])
@@ -323,15 +322,24 @@ func (p *Processor) maybeReclaim(
 	}
 }
 
-// bandHasQueuedItems reports whether any flow queue in the band is non-empty.
-func bandHasQueuedItems(band flowcontrol.PriorityBandAccessor) bool {
+// bandHasWaitingRequests reports whether any flow queue in the band has a request still waiting at its head.
+// A request finalized while queued (client disconnect or caller deadline) stays in its queue until the cleanup
+// sweep or the next dispatch removes it, and nothing is waiting for it, so it is not demand. Only the head is
+// checked: a live request behind a finalized head counts once that head is removed.
+func bandHasWaitingRequests(band flowcontrol.PriorityBandAccessor) bool {
 	found := false
 	band.IterateQueues(func(q flowcontrol.FlowQueueAccessor) bool {
-		if q.Len() > 0 {
-			found = true
-			return false
+		// Not guarded by Len: a cleanup sweep can drain the queue while Len is still nonzero, and Peek then
+		// returns nil.
+		head := q.Peek()
+		if head == nil {
+			return true
 		}
-		return true
+		if item, ok := head.(*FlowItem); ok && item.FinalState() != nil {
+			return true
+		}
+		found = true
+		return false
 	})
 	return found
 }

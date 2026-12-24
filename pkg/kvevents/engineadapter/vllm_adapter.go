@@ -21,6 +21,7 @@ import (
 
 	"github.com/vmihailenco/msgpack/v5"
 
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
@@ -31,7 +32,7 @@ var vllmWireSchema = eventWireSchema{
 	minimumRemovedFields: 2,
 	storedFields:         vllmBlockStoredFieldDecoders,
 	removedFields:        vllmBlockRemovedFieldDecoders,
-	storedEvent:          (*typedEventFields).blockStoredEvent,
+	storedEvent:          (*typedEventFields).cacheSaltBlockStoredEvent,
 	skipUnknownTags:      true,
 }
 
@@ -44,7 +45,7 @@ func NewVLLMAdapter() *VLLMAdapter {
 }
 
 func init() {
-	Register(EngineTypeVLLM, func() kvevents.EngineAdapter { return NewVLLMAdapter() })
+	Register(kvevents.EngineTypeVLLM, func() kvevents.EngineAdapter { return NewVLLMAdapter() })
 }
 
 // ShardingKey extracts the pod ID from a vLLM message topic.
@@ -68,6 +69,26 @@ func (v *VLLMAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, kv
 		DataParallelRank: vllmBatch.dataParallelRank,
 		SkippedTags:      vllmBatch.skippedTags,
 	}, nil
+}
+
+// cacheSaltBlockStoredEvent types the cache salt in extra_keys. Events with group_idx (vLLM v0.20.0+) report
+// multimodal items as tuples, so a bare string is the LoRA name, always first, or the cache salt.
+// Older events can report multimodal items as bare strings too and are left as they are.
+func (f *typedEventFields) cacheSaltBlockStoredEvent() *kvevents.BlockStoredEvent {
+	event := f.blockStoredEvent()
+	if event.GroupIdx == nil {
+		return event
+	}
+	for _, blockKeys := range event.ExtraKeys {
+		for i, key := range blockKeys {
+			salt, ok := key.(string)
+			if !ok || (i == 0 && event.LoraName != nil && salt == *event.LoraName) {
+				continue
+			}
+			blockKeys[i] = kvblock.CacheSaltKey(salt)
+		}
+	}
+	return event
 }
 
 func (v *VLLMAdapter) decodeVLLMEvent(payload []byte) (kvevents.GenericEvent, error) {
