@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +48,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
 )
 
 // workerCall is what the fake worker pod received.
@@ -221,6 +225,89 @@ epp:
 			require.NoError(t, stop())
 		})
 	}
+}
+
+type drainTestSyncer struct {
+	*localsyncer.LocalSyncer
+	serving context.Context
+	closed  atomic.Int32
+	bounded atomic.Bool
+}
+
+func (s *drainTestSyncer) Close(ctx context.Context) {
+	_, deadline := ctx.Deadline()
+	s.bounded.Store(deadline && ctx.Err() == nil && s.serving.Err() == nil)
+	s.closed.Add(1)
+}
+
+func TestRunRouter_ClosesSyncerAfterDrain(t *testing.T) {
+	const syncerType = "router-drain-syncer"
+	syncer := &drainTestSyncer{}
+	fwkplugin.Register(syncerType, fwkplugin.StabilityBeta, func(name string, _ *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		syncer.LocalSyncer = localsyncer.NewLocalSyncer(name, "test-replica")
+		syncer.serving = handle.Context()
+		return syncer, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, syncerType)
+		delete(fwkplugin.RegistryMetadata, syncerType)
+	})
+
+	blocked, release := context.WithCancel(t.Context())
+	defer release()
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[]}\n\n")
+		_ = http.NewResponseController(w).Flush()
+		<-blocked.Done()
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(worker.Close)
+	endpoints := writeEndpoints(t, worker.Listener.Addr().String())
+	eppText := eppConfigText(endpoints, "  - type: "+syncerType+"\n") +
+		"  crossReplica:\n    syncerPluginRef: " + syncerType + "\n"
+	cfg, err := loadConfig(writeConfig(t, `
+server:
+  secure_serving: false
+  metrics_port: 0
+  shutdown_timeout: 5s
+pipeline:
+  steps: []
+epp:
+  pool_name: pool
+  config_text: |
+`+indent(eppText)+"\n"))
+	require.NoError(t, err)
+	url, stop := startRouter(t, cfg)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/completions", strings.NewReader(`{"model":"m","prompt":"hi","stream":true}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := noKeepAlive.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+	// Shutdown closes the listener before waiting for the in-flight request.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Zero(c, readyzStatus(url))
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.Zero(t, syncer.closed.Load())
+	release()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "data: [DONE]")
+	require.NoError(t, <-stopped)
+	require.Equal(t, int32(1), syncer.closed.Load())
+	require.True(t, syncer.bounded.Load())
+	require.ErrorIs(t, syncer.serving.Err(), context.Canceled)
 }
 
 // TestRunRouter_RetryAvoidsUnreachablePod sends requests to a pool where one

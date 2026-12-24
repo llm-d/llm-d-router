@@ -226,7 +226,12 @@ func (s *P2PSyncer) setBatchSequencedV2(
 
 	// Register outside sendMu because recvMu precedes sendMu in lock order.
 	if needRegister {
-		s.registerSpec(spec, firstVal)
+		if err := s.registerSpec(spec, firstVal); err != nil {
+			for _, r := range reads {
+				failures[r.endpointID] = err
+			}
+			return failures
+		}
 	}
 	for i := range reads {
 		r := &reads[i]
