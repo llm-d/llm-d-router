@@ -486,6 +486,7 @@ Each scheduler invocation records an attempt and latency, including failures.
 | `all_filtered` | The filters of at least one scheduler profile removed every candidate, and the profile handler failed the attempt. `llm_d_epp_scheduler_filter_eliminated_total` shows which filter removed them. |
 | `no_profile_selected` | The profile handler selected no scheduler profile to run, for example a `header-profile-handler` request whose header names no configured profile. |
 | `profile_handler_error` | The profile handler failed the attempt with every profile run succeeding, or wrote a request attribute it does not declare. |
+| `plugin_panic` | A filter, scorer, picker or the profile handler panicked. `llm_d_epp_plugin_panics_total` names the plugin. |
 
 Requests rejected before scheduling, when no endpoint matches the request or screeners remove every
 candidate, are not scheduling attempts and are not counted by these metrics.
@@ -510,6 +511,7 @@ decisions.
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_plugin_duration_seconds` | Histogram | `extension_point`, `plugin_type`, `plugin_name` | Per-plugin execution time. |
+| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics the EPP recovered. Each failed the scheduling cycle it happened in with an internal error; the log line carries the stack. |
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 
@@ -604,7 +606,7 @@ To alert on a syncer that is failing for this replica (`timeout` points at a slo
 sum by (pod, state_key) (rate(llm_d_epp_cross_replica_publishes_total{outcome=~"error|timeout"}[5m])) > 0
 ```
 
-A publish cycle that takes longer than `crossReplicaSyncInterval` delays the next one, so
+A publish cycle that takes longer than `dataLayer.crossReplica.syncInterval` delays the next one, so
 peers see older state than the interval suggests. Compare the cycle duration with the interval:
 
 ```promql
@@ -1277,6 +1279,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_request_enqueue_duration_seconds` | Histogram | `fairness_id`, `priority`, `outcome` | Time spent admitting a request to the queue. |
 | `llm_d_epp_flow_control_queue_size` | Gauge | `fairness_id`, `priority`, `inference_pool`, `model_name`, `target_model_name` | Requests currently held in the queue. |
 | `llm_d_epp_flow_control_queue_bytes` | Gauge | `fairness_id`, `priority`, `inference_pool`, `model_name`, `target_model_name` | Bytes currently held in the queue. |
+| `llm_d_epp_flow_control_oldest_queued_request_age_seconds` | Gauge | `priority`, `inference_pool` | Time since the oldest request still queued in the priority band was enqueued, over every flow in the band; 0 when the band holds none. Refreshed once per second. A value that rises while the band keeps dispatching marks a request its fairness or ordering policy keeps passing over. |
 | `llm_d_epp_flow_control_peer_queued_requests` | Gauge | `priority`, `inference_pool` | Requests queued per priority band on peer EPP replicas, including dispatched ones not yet on an endpoint, as last read. |
 | `llm_d_epp_flow_control_pool_saturation` | Gauge | `inference_pool`, `stage` | Saturation signal used to gate dispatch. |
 | `llm_d_epp_flow_control_stale_endpoints` | Gauge | `detector`, `stage` | Candidate endpoints with missing or stale metrics. |
@@ -1699,12 +1702,12 @@ opts in.
 | `llm_d_epp_kv_cache_events_active_subscribers` | Gauge | - | ZMQ subscribers currently managed. |
 | `llm_d_epp_kv_cache_events_subscriber_reconnections_total` | Counter | `pod_identifier` | ZMQ subscriber reconnection attempts. |
 | `llm_d_epp_kv_cache_events_messages_received_total` | Counter | `pod_identifier` | Messages received from ZMQ subscribers. |
-| `llm_d_epp_kv_cache_events_zmq_errors_total` | Counter | `pod_identifier`, `operation` | ZMQ subscriber errors. |
+| `llm_d_epp_kv_cache_events_zmq_errors_total` | Counter | `pod_identifier`, `operation` | ZMQ subscriber errors. Failed cursor polls, and polls that find the publisher's topic outside the topic filter, are counted with `operation="cursor"`. |
 | `llm_d_epp_kv_cache_events_live_only_subscribers` | Gauge | - | ZMQ subscribers indexing from live events only after a failed snapshot load, until they follow a complete event sequence again or are removed. The failed load is logged with the pod identifier. |
 | `llm_d_epp_kv_cache_events_snapshot_load_duration_seconds` | Histogram | - | Successful snapshot loads, from the request until the batches are queued for indexing. Failed and unavailable snapshots are counted in `llm_d_epp_kv_cache_events_zmq_errors_total` with `operation="snapshot"`. |
 | `llm_d_epp_kv_cache_events_pool_queue_depth` | Gauge | - | Messages queued across event-pool workers. |
 | `llm_d_epp_kv_cache_events_pool_capacity` | Gauge | - | Event-pool worker capacity. |
-| `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream. Each gap counts once, also when later frames are dropped during the snapshot cooldown. |
+| `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream or by a cursor poll that finds the publisher ahead of the stream. Each gap counts once, also when later frames are dropped during the snapshot cooldown. |
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
 | `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`, `topic_pod_mismatch`: a per-pod subscription received a topic that names an address other than the dialed host). Decode failures and topic mismatches without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
 | `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` is the subscriber key, the identity whose series are removed with the subscriber, and a batch that arrived without one reports `pod_identifier="unknown"`. This is the router's only per-pod histogram: one pod and engine is 17 series, so the count follows the fleet size. |

@@ -307,7 +307,7 @@
         "pkg/coordinator/config/**",
         "config/charts/**"
       ],
-      "consequence": "Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, and uncoordinated default changes break llm-d/llm-d main guides.",
+      "consequence": "Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, and uncoordinated default changes break llm-d/llm-d main guides.",
       "observed_prs": 75,
       "examples": [
         {
@@ -355,7 +355,7 @@
         "pkg/epp/framework/plugins/**",
         "test/testdata/plugins/**"
       ],
-      "consequence": "Putting Alpha fields in apix/config/v1/, expanding deprecated v1alpha1/ with feature fields, shipping no-op params or missing beta_maturity.yaml artifacts for Beta plugins, or adding required methods to Beta/Stable interfaces causes premature N+2 lock-in or breaks out-of-tree implementations, while demanding Alpha for sibling parsers causes false-positive review friction.",
+      "consequence": "Putting Alpha fields in apix/config/v1/, shipping no-op params or missing beta_maturity.yaml artifacts for Beta plugins, or adding required methods to Beta/Stable interfaces causes premature N+2 lock-in or breaks out-of-tree implementations, while demanding Alpha for sibling parsers causes false-positive review friction.",
       "observed_prs": 20,
       "examples": [
         {

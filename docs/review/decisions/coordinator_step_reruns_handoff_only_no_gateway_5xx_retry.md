@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: "Coordinator step reruns scoped to engine handoff failures rather than Gateway HTTP 5xx retries"
-description: "Coordinator max_step_reruns stays scoped to engine-signaled retryable handoff errors on gRPC routes, leaving HTTP 502/503/504 and transport retries to Gateway retry policy."
+description: "Coordinator max_step_reruns stays scoped to engine-signaled retryable handoff errors (gRPC routes and HTTP kv-nixl aborted prefill), leaving HTTP 502/503/504 and transport retries to Gateway retry policy."
 tags: ["project-direction", "coordinator", "gateway"]
 status: stable
 verified: { by: "human:roytman", at: "2026-12-08T14:38:05Z" }
@@ -13,7 +13,7 @@ sources:
 
 # Context
 
-The decode sidecar retries HTTP 502, 503, 504, and timed-out prefill attempts (`--prefill-max-retries`), whereas Coordinator `PrefillStep` (`pkg/coordinator/steps/prefill.go`) returns HTTP `UpstreamError` directly and limits `pipeline.max_step_reruns` (`StepRerunError`) to gRPC routes (vLLM `UNAVAILABLE`, SGLang `retryable: true`).[^issue-3156-ic-7520369042] Issue #3156 evaluated mirroring the sidecar's 502/503/504/transport retries in HTTP `PrefillStep` (and pre-first-byte HTTP decode).[^issue-3156-ic-7496179705][^issue-3156-ic-7520369042]
+The decode sidecar retries HTTP 502, 503, 504, and timed-out prefill attempts (`--prefill-max-retries`), whereas Coordinator `PrefillStep` (`pkg/coordinator/steps/prefill.go`) leaves Gateway HTTP `5xx` and transport retries out of `StepRerunError`: `StepRerunError` (`pipeline.max_step_reruns`) runs only on engine-signaled handoff failures (gRPC vLLM `UNAVAILABLE` and SGLang `retryable: true`, plus `#5873` HTTP `kv-nixl` `prefill` `200` `finish_reason: "abort"` without `kv_transfer_params.remote_block_ids`, which re-runs from `encode` when `encode` ran and returns `503` via `ErrServiceUnavailable` once reruns are exhausted or disabled), while HTTP `prefill` `503` passes through as `503` without re-running.[^issue-3156-ic-7520369042] Issue #3156 evaluated mirroring the sidecar's 502/503/504/transport retries in HTTP `PrefillStep` (and pre-first-byte HTTP decode).[^issue-3156-ic-7496179705][^issue-3156-ic-7520369042]
 
 # Positions considered
 
@@ -22,7 +22,7 @@ The decode sidecar retries HTTP 502, 503, 504, and timed-out prefill attempts (`
 
 # Outcome
 
-Position B. The sidecar talks to a fixed EPP-selected pod where retrying a 502/503/504 mitigates a full accept queue, whereas the Coordinator talks only to the Gateway and cannot tell a worker 5xx from Envoy errors or Gateway load-shedding.[^issue-3156-ic-7520369042] Re-running from the Coordinator on Gateway 5xx would amplify shedding load; `max_step_reruns` remains scoped to repairing failed phase handoffs signaled by the engine, and transport retries belong in Gateway policy.[^issue-3156-ic-7520369042][^issue-3156-ic-7551527158]
+Position B. The sidecar talks to a fixed EPP-selected pod where retrying a 502/503/504 mitigates a full accept queue, whereas the Coordinator talks only to the Gateway and cannot tell a worker 5xx from Envoy errors or Gateway load-shedding.[^issue-3156-ic-7520369042] Re-running from the Coordinator on Gateway 5xx would amplify shedding load; `max_step_reruns` remains scoped to repairing failed phase handoffs signaled by the engine (gRPC `UNAVAILABLE`/`retryable: true` and HTTP `kv-nixl` aborted prefill without `remote_block_ids`), and transport and HTTP `5xx` retries belong in Gateway policy.[^issue-3156-ic-7520369042][^issue-3156-ic-7551527158]
 
 [^issue-3156-ic-7496179705]: [#3156](https://github.com/llm-d/llm-d-router/issues/3156#issuecomment-7496179705) (human:chalshik)
 [^issue-3156-ic-7520369042]: [#3156](https://github.com/llm-d/llm-d-router/issues/3156#issuecomment-7520369042) (human:roytman)

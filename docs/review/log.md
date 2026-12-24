@@ -1,5 +1,10 @@
 # Update Log
 
+## 2026-12-24
+
+* **Update**: Dropped the `llm-d.ai/v1` migration clause from the N+2 deprecation rule in [governance_and_compatibility_policy.md](rules/governance_and_compatibility_policy.md) and the `v1alpha1` test clause from its consequence in [`provenance.json`](provenance.json), and regenerated [`docs/review_playbook.md`](../review_playbook.md) when removing the `llm-d.ai/v1alpha1` EndpointPickerConfig apiVersion (`#5723`).
+* **Update**: Reconciled stale `v1alpha1/` references in [governance_and_compatibility_policy.md](rules/governance_and_compatibility_policy.md), [`provenance.json`](provenance.json), and [failure_classes.md](references/failure_classes.md) (`#5723`), updated [coordinator_step_reruns_handoff_only_no_gateway_5xx_retry.md](decisions/coordinator_step_reruns_handoff_only_no_gateway_5xx_retry.md) (`#5873`), [multimodal_epd_failure_recovery.md](open_questions/multimodal_epd_failure_recovery.md) (`#5899`), and [plugin_panic_isolation.md](decisions/plugin_panic_isolation.md) (`#5872`) against `origin/main`, and regenerated [`docs/review_playbook.md`](../review_playbook.md).
+
 ## 2026-12-23
 
 * **Activity from 2026-12-07 through 2026-12-23**: 515 PRs had review activity: 1,537 new or updated inline threads and 781 top-level reviews. Of those PRs, 340 had new inline threads. The window also included 594 comments on 171 issues.
