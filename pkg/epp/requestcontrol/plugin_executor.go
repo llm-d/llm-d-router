@@ -28,6 +28,7 @@ import (
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -53,7 +54,7 @@ func executePluginsAsDAG(ctx context.Context, plugins []fwkrh.DataProducer, requ
 func runProducer(ctx context.Context, extensionPoint string, plugin fwkrh.DataProducer,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, violations *datalayer.Violations) error {
 	before := time.Now()
-	err := produce(ctx, plugin, request, endpoints)
+	err := produce(ctx, extensionPoint, plugin, request, endpoints)
 	name := plugin.TypedName()
 	metrics.RecordPluginProcessingLatency(extensionPoint, name.Type, name.Name, time.Since(before))
 	if err != nil {
@@ -65,18 +66,32 @@ func runProducer(ctx context.Context, extensionPoint string, plugin fwkrh.DataPr
 	return nil
 }
 
-// produce calls p.Produce and returns a panic as an error, with its stack in
-// the log, so a producer that assumes a request body (a WebSocket upgrade has
-// none) fails like any other producer instead of crashing the EPP: Produce
-// runs on a goroutine with no other recover. runRecoveredExtractor in the
-// datalayer runtime does the same for extractors.
-func produce(ctx context.Context, p fwkrh.DataProducer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (err error) {
+// producerPanicError is the error of a producer that panicked. Unlike the error
+// a producer returns, it fails the request, which is answered with err.
+type producerPanicError struct {
+	err errcommon.Error
+}
+
+func (e *producerPanicError) Error() string { return e.err.Error() }
+
+// produce calls p.Produce. A panic is logged with its stack, counted in
+// plugin_panics_total and returned as a *producerPanicError, which does not
+// carry the panic value because the client gets its message.
+func produce(ctx context.Context, extensionPoint string, p fwkrh.DataProducer,
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (err error) {
 	defer func() {
-		if r := recover(); r != nil {
-			log.FromContext(ctx).Error(fmt.Errorf("%v", r), "DataProducer panicked",
-				"plugin", p.TypedName().String(), "stack", string(debug.Stack()))
-			err = fmt.Errorf("panicked: %v", r)
+		r := recover()
+		if r == nil {
+			return
 		}
+		name := p.TypedName()
+		metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
+		log.FromContext(ctx).Error(fmt.Errorf("%v", r), "Plugin panicked",
+			"extensionPoint", extensionPoint, "plugin", name, "stack", string(debug.Stack()))
+		err = &producerPanicError{err: errcommon.Error{
+			Code: errcommon.Internal,
+			Msg:  fmt.Sprintf("%s plugin %s panicked", extensionPoint, name),
+		}}
 	}()
 	return p.Produce(ctx, request, endpoints)
 }
