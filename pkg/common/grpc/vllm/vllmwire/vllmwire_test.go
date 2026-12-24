@@ -669,6 +669,7 @@ func TestScanGenerateRequestMalformed(t *testing.T) {
 		"kv varint":               protowire.AppendVarint(protowire.AppendTag(nil, reqKV, protowire.VarintType), 1),
 		"request_id varint":       protowire.AppendVarint(protowire.AppendTag(nil, reqRequestID, protowire.VarintType), 1),
 		"model varint":            protowire.AppendVarint(protowire.AppendTag(nil, reqModel, protowire.VarintType), 1),
+		"session_id varint":       protowire.AppendVarint(protowire.AppendTag(nil, reqSession, protowire.VarintType), 1),
 		"text varint":             protowire.AppendVarint(protowire.AppendTag(nil, reqText, protowire.VarintType), 1),
 		"token_ids varint":        protowire.AppendVarint(protowire.AppendTag(nil, reqTokenIDs, protowire.VarintType), 1),
 		"media varint":            protowire.AppendVarint(protowire.AppendTag(nil, reqMedia, protowire.VarintType), 1),
