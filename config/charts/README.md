@@ -537,7 +537,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.image.pullPolicy` | EPP container image pull policy. | `Always` |
 | `router.epp.env` | Extra environment variables for EPP container. | `[]` |
 | `router.epp.extraContainerPorts` | Extra ports to expose on the EPP container. | `[]` |
-| `router.extraServicePorts` | Extra ports to expose on the EPP Service, for the proxy that `router.proxy.mode: sidecar` runs in the EPP pod. Under `router.proxy.mode: service` the EPP Service omits them, because no container in that pod listens on them: the standalone chart exposes the proxy at `<name>-proxy` on the same ports, and the gateway chart renders no proxy Service. | `[]` |
+| `router.extraServicePorts` | Extra ports to expose on the EPP Service. | `[]` |
 | `router.clusterDomain` | Kubernetes cluster DNS domain used to build in-cluster Service FQDNs. | `cluster.local` |
 | `router.imagePullSecrets` | Secrets holding credentials for pulling images from private registries. | `[]` |
 | `router.callerAuth.secretName` | Existing Secret whose key `secret` holds the shared key for Coordinator calls. Empty mounts no Secret. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |

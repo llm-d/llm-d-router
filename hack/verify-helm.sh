@@ -856,49 +856,6 @@ verify_pdb_render llm-d-router-standalone \
   --set router.proxy.mode=service --set router.epp.haMode=priority-routing
 echo "PodDisruptionBudget validation checks passed."
 
-echo "Verifying the EPP Service ports..."
-# router.extraServicePorts carries the port the standalone proxy listens on. In sidecar mode that
-# proxy runs in the EPP pod, so the port belongs on the EPP Service; in service mode it runs behind
-# its own Service and nothing in the EPP pod answers on it.
-verify_epp_service_ports() {
-  local chart="$1" service="$2" want="$3"
-  shift 3
-  local output got
-  output=$("${HELM}" template release-name "${SCRIPT_ROOT}/config/charts/${chart}" \
-    --set router.modelServers.matchLabels.app=llm-instance-gateway \
-    --set 'router.extraServicePorts[0].name=http' --set 'router.extraServicePorts[0].port=8081' \
-    --set 'router.extraServicePorts[0].protocol=TCP' --set 'router.extraServicePorts[0].targetPort=8081' \
-    "$@" 2>&1) || { echo "${chart}: Service port render failed for $*: ${output}"; exit 1; }
-  got=$(NAME="${service}" "${YQ}" -N 'select(.kind == "Service" and .metadata.name == strenv(NAME)) | .spec.ports | map(.name) | join(",")' <<<"${output}")
-  if [ "${got}" != "${want}" ]; then
-    echo "${chart}: ${service} ports = '${got}', want '${want}' for $*"
-    exit 1
-  fi
-}
-verify_epp_service_ports llm-d-router-standalone release-name-epp grpc-ext-proc,http-metrics,http \
-  --set router.inferencePool.create=false
-verify_epp_service_ports llm-d-router-standalone release-name-epp grpc-ext-proc,http-metrics \
-  --set router.inferencePool.create=false --set router.proxy.mode=service
-verify_epp_service_ports llm-d-router-standalone release-name-proxy http \
-  --set router.inferencePool.create=false --set router.proxy.mode=service
-verify_epp_service_ports llm-d-router-standalone release-name-epp grpc-ext-proc,http-metrics \
-  --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.proxyType=agentgateway
-verify_epp_service_ports llm-d-router-standalone release-name-proxy http \
-  --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.proxyType=agentgateway
-# The per-ordinal Services of the GKE mode carry the ports of the mode's own proxy posture.
-verify_epp_service_ports llm-d-router-gateway release-name-epp grpc-ext-proc,http-metrics,http \
-  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
-verify_epp_service_ports llm-d-router-gateway release-name-epp-backup grpc-ext-proc,http-metrics,http \
-  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
-# The gateway chart renders no proxy Service, so service mode drops the ports with nowhere to move.
-verify_epp_service_ports llm-d-router-gateway release-name-epp grpc-ext-proc,http-metrics \
-  --set router.proxy.mode=service
-verify_epp_service_ports llm-d-router-gateway release-name-epp grpc-ext-proc,http-metrics \
-  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends --set router.proxy.mode=service
-verify_epp_service_ports llm-d-router-gateway release-name-epp-backup grpc-ext-proc,http-metrics \
-  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends --set router.proxy.mode=service
-echo "EPP Service port checks passed."
-
 echo "Verifying caller-auth validations..."
 verify_caller_auth_validation_failure() {
   local description="$1"

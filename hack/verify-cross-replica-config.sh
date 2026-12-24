@@ -267,10 +267,17 @@ EOF
       --set router.epp.replicas=2
   done
   render --set provider.name=gke --set provider.gke.preferredBackends.enabled=false
-  pr_legacy=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true)
-  pr_sizing=(--set router.proxy.mode=service --set router.proxy.priorityRouting.primaryReplicas=3
+  pr_legacy=(--set router.proxy.priorityRouting.enabled=true)
+  pr_sizing=(--set router.proxy.priorityRouting.primaryReplicas=3
              --set router.proxy.priorityRouting.standbyReplicas=2)
+  pr_disabled=(--set router.proxy.priorityRouting.enabled=false)
+  pr_mode=(--set router.epp.haMode=priority-routing)
   if [[ ${chart} == llm-d-router-standalone ]]; then
+    # Only this chart renders the proxy that router.proxy.mode selects.
+    pr_legacy+=(--set router.proxy.mode=service)
+    pr_sizing+=(--set router.proxy.mode=service)
+    pr_disabled+=(--set router.proxy.mode=service)
+    pr_mode+=(--set router.proxy.mode=service)
     pr_legacy_message='router.epp.haMode=priority-routing replaces router.proxy.priorityRouting.enabled'
     pr_sizing_message='priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet'
   else
@@ -288,12 +295,11 @@ EOF
     assert_rejected 'router.proxy.priorityRouting.enabled must be a boolean' \
       --set-string "router.proxy.priorityRouting.enabled=${pr_enabled}"
     assert_rejected 'router.proxy.priorityRouting.enabled must be a boolean' \
-      --set-string "router.proxy.priorityRouting.enabled=${pr_enabled}" \
-      --set router.proxy.mode=service --set router.epp.haMode=priority-routing
+      --set-string "router.proxy.priorityRouting.enabled=${pr_enabled}" "${pr_mode[@]}"
     assert_rejected 'router.proxy.priorityRouting.enabled must be a boolean' \
       --set-string "router.proxy.priorityRouting.enabled=${pr_enabled}" --set router.epp.replicas=2
   done
-  render --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=false
+  render "${pr_disabled[@]}"
   # A mode renders only where it can deliver the topology it names.
   if [[ ${chart} == llm-d-router-gateway ]]; then
     assert_rejected 'router.epp.haMode=gke-preferred-backends requires provider.name=gke' \
