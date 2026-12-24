@@ -326,12 +326,14 @@ pipeline:
   # before a response byte reaches the client when a vllm.Inference gRPC
   # prefill or decode leg returns UNAVAILABLE, when an sglang.api.v1 gRPC
   # prefill or decode leg sends a GenerateStreamItem.error with retryable=true,
-  # or when an HTTP prefill leg finishes as abort without remote_block_ids.
+  # or when a vLLM HTTP prefill leg with kv-nixl finishes as abort without
+  # remote_block_ids.
   # On vLLM, a failed decode runs prefill and decode again, and a failed
   # prefill runs encode and prefill again. On SGLang, the coordinator cancels
   # the peer leg and runs prefill and decode again with a new bootstrap_room.
   # After the last re-run, the client gets the error. A gateway that sheds load
   # can also return UNAVAILABLE on vLLM routes, and each re-run then adds load.
+  # An aborted HTTP prefill with no re-run left answers 503.
   # env: COORDINATOR_PIPELINE_MAX_STEP_RERUNS
   # max_step_reruns: 0
 
