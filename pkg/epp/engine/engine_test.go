@@ -291,6 +291,7 @@ func TestEngine_AdminHandlers(t *testing.T) {
 	ctx := t.Context()
 
 	assert.Empty(t, NewWithDependencies(Dependencies{}).AdminHandlers())
+	assert.Nil(t, NewWithDependencies(Dependencies{}).ConfigDebugHandler())
 
 	ds := datastore.NewDatastore(ctx, nil)
 	ready := false

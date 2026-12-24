@@ -48,6 +48,8 @@ epp:
       port: 9005
       stateTTL: 2s
       refreshInterval: 100ms
+      # Most endpoints with peer values under one state key. 0 uses the default, 16384.
+      maxEntriesPerKey: 0
     redis:
       address: ""
       db: 0
