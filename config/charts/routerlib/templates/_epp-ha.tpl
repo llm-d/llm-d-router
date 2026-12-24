@@ -166,13 +166,13 @@ from the stored release values rather than carrying one forward into the next up
 */ -}}
 {{- if eq (include "llm-d-router.priorityRouting.legacyEnabled" .) "true" -}}
   {{- if not $standalone -}}
-    {{- fail (printf "router.proxy.priorityRouting.enabled=true is not supported in the llm-d-router-gateway chart, which renders no per-standby Services: remove the key. %s" $gatewayAlternatives) -}}
+    {{- fail (printf "router.proxy.priorityRouting.enabled=true is not supported in the llm-d-router-gateway chart, which renders no per-standby Services: remove the router.proxy.priorityRouting block. %s" $gatewayAlternatives) -}}
   {{- end -}}
   {{- fail "router.epp.haMode=priority-routing replaces router.proxy.priorityRouting.enabled. Set router.epp.haMode=priority-routing and remove router.proxy.priorityRouting.enabled (or set it to false with helm upgrade --reuse-values)." -}}
 {{- end -}}
 {{- if eq (include "llm-d-router.gkePreferredBackends.legacyEnabled" .) "true" -}}
   {{- if $standalone -}}
-    {{- fail (printf "provider.gke.preferredBackends.enabled=true is not supported in the llm-d-router-standalone chart, which renders no GCPBackendPolicy: remove the key. router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart. %s" $standaloneHotStandby) -}}
+    {{- fail (printf "provider.gke.preferredBackends.enabled=true is not supported in the llm-d-router-standalone chart, which renders no GCPBackendPolicy: remove the provider.gke.preferredBackends block. router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart. %s" $standaloneHotStandby) -}}
   {{- end -}}
   {{- fail "router.epp.haMode=gke-preferred-backends replaces provider.gke.preferredBackends.enabled. Set router.epp.haMode=gke-preferred-backends and remove provider.gke.preferredBackends.enabled (or set it to false with helm upgrade --reuse-values)." -}}
 {{- end -}}
@@ -213,7 +213,7 @@ from the stored release values rather than carrying one forward into the next up
     {{- end -}}
     {{- $options := "router.epp.haMode=leader-elected keeps one replica Ready and the rest on standby, which is what earlier releases did for this configuration. router.epp.haMode=all-active makes every replica serve." -}}
     {{- if $standalone -}}
-      {{- $options = printf "%s router.epp.haMode=priority-routing with router.proxy.mode=service runs a StatefulSet behind <name>-proxy:8081, sized by router.proxy.priorityRouting.primaryReplicas and standbyReplicas." $options -}}
+      {{- $options = printf "%s router.epp.haMode=priority-routing with router.proxy.mode=service runs a StatefulSet behind <name>-proxy:8081, sized by router.proxy.priorityRouting.primaryReplicas and standbyReplicas with router.epp.replicas removed." $options -}}
     {{- end -}}
     {{- fail (printf "router.epp.replicas=%d requires an explicit router.epp.haMode. %s" $replicas $options) -}}
   {{- end -}}
