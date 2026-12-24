@@ -86,10 +86,9 @@ built-in Pod discovery and with the `InferenceObjective` and
 leader election lease, metrics and flow control scope use `--pool-name` when it
 is set, as a logical name only (no `InferencePool` is read). Otherwise they use
 the name of the EPP's Deployment or StatefulSet, derived from the `POD_NAME`
-environment variable. The Helm chart does not support this plugin yet (see
-[#5154](https://github.com/llm-d/llm-d-router/issues/5154)). The manager connects to the API server with
-the same client config as the Kubernetes discovery modes (`ctrl.GetConfig()`):
-the EPP's `--kubeconfig` flag, then `$KUBECONFIG`, then the in-cluster config.
+environment variable. The manager connects to the API server with the same
+client config as the Kubernetes discovery modes (`ctrl.GetConfig()`): the EPP's
+`--kubeconfig` flag, then `$KUBECONFIG`, then the in-cluster config.
 
 ### Deployment requirements
 
