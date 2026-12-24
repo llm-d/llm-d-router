@@ -77,20 +77,20 @@ func newEndpoint(percentiles *pct, inflight *int64) fwksched.Endpoint {
 func inflightPtr(v int64) *int64 { return &v }
 
 func TestScorerFactory(t *testing.T) {
-	t.Run("selects a named producer", func(t *testing.T) {
+	t.Run("selects_a_named_producer", func(t *testing.T) {
 		params := json.NewDecoder(strings.NewReader(`{"ttftPercentilesProducerName":"obs-b"}`))
 		plugin, err := ScorerFactory("scorer", params, nil)
 		require.NoError(t, err)
 		assert.Contains(t, plugin.(*Scorer).percentilesDataKey.String(), "obs-b")
 	})
 
-	t.Run("rejects an out-of-range exploration rate", func(t *testing.T) {
+	t.Run("rejects_an_out_of_range_exploration_rate", func(t *testing.T) {
 		params := json.NewDecoder(strings.NewReader(`{"explorationRate":1.5}`))
 		_, err := ScorerFactory("scorer", params, nil)
 		require.Error(t, err)
 	})
 
-	t.Run("declares both inputs as required", func(t *testing.T) {
+	t.Run("declares_both_inputs_as_required", func(t *testing.T) {
 		s := NewScorer(DefaultConfig)
 		required := s.Consumes().Required
 		assert.Contains(t, required, s.percentilesDataKey)
@@ -116,7 +116,7 @@ func TestPredict(t *testing.T) {
 
 		// a floor but no curve: predicts at the floor
 		{"no buckets", with(func(m *pct) { m.Buckets = nil }), 5, 0.20, true, false},
-		{"one bucket has no slope", with(func(m *pct) { m.Buckets = m.Buckets[:1] }), 5, 0.20, true, false},
+		{"one bucket is trusted on its p50", with(func(m *pct) { m.Buckets = m.Buckets[:1] }), 5, 0.35, true, true},
 
 		// calibrated: two segments joined at the floor
 		{"idle predicts the floor", trusted(), 0, 0.20, true, true},
@@ -125,6 +125,13 @@ func TestPredict(t *testing.T) {
 		{"between buckets interpolates", trusted(), 6.5, 0.45, true, true},
 		{"at the last bucket reproduces it", trusted(), 9, 0.55, true, true},
 		{"beyond the last bucket extends the last slope", trusted(), 20, 0.99, true, true},
+
+		// a curve that measures faster at higher load is flattened, so an idle
+		// endpoint is never predicted slower than a loaded one
+		{"decreasing buckets are flattened", with(func(m *pct) {
+			m.Floor = 0.01
+			m.Buckets = []attrlatency.BucketPercentiles{bucket(0.5, 0.069), bucket(1.5, 0.039)}
+		}), 1.0, 0.069, true, true},
 
 		// a separation too narrow to slope falls back to the nearer bucket
 		{"narrow separation uses the nearer bucket", with(func(m *pct) {
@@ -164,21 +171,40 @@ func TestPredict(t *testing.T) {
 // predict a faster response, or the most loaded endpoint wins.
 func TestPredictIsMonotoneInLoad(t *testing.T) {
 	s := NewScorer(DefaultConfig)
-	floor, _, hasBaseline := calibration(trusted())
-	require.True(t, hasBaseline)
+	decreasing := with(func(m *pct) {
+		m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.069), bucket(2, 0.039), bucket(4, 0.02), bucket(8, 0.5)}
+	})
+	closelySpaced := with(func(m *pct) {
+		m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.03), bucket(2, 0.09), bucket(3, 0.15), bucket(4, 0.30)}
+	})
 
-	prev := 0.0
-	for cur := 0.0; cur <= 50; cur += 0.5 {
-		pred := s.predict(trusted(), floor, cur)
-		assert.GreaterOrEqual(t, pred, prev, "prediction dropped at in-flight %v", cur)
-		prev = pred
+	tests := []struct {
+		name    string
+		profile *pct
+	}{
+		{"rising", trusted()},
+		{"decreasing buckets", decreasing},
+		{"segments narrower than minInflightGap", closelySpaced},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			floor, _, hasBaseline := calibration(tt.profile)
+			require.True(t, hasBaseline)
+
+			prev := 0.0
+			for cur := 0.0; cur <= 50; cur += 0.5 {
+				pred := s.predict(tt.profile, floor, cur)
+				assert.GreaterOrEqual(t, pred, prev, "prediction dropped at in-flight %v", cur)
+				prev = pred
+			}
+		})
 	}
 }
 
 func TestScore(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("all cold score equally so the picker spreads traffic", func(t *testing.T) {
+	t.Run("all_cold_score_equally_so_the_picker_spreads_traffic", func(t *testing.T) {
 		s := NewScorer(DefaultConfig).WithExplorationRate(0)
 		endpoints := []fwksched.Endpoint{
 			newEndpoint(nil, inflightPtr(0)),
@@ -192,7 +218,7 @@ func TestScore(t *testing.T) {
 		}
 	})
 
-	t.Run("lowest predicted TTFT scores 1.0", func(t *testing.T) {
+	t.Run("lowest_predicted_ttft_scores_1_0", func(t *testing.T) {
 		s := NewScorer(DefaultConfig).WithExplorationRate(0)
 
 		// loaded: 20 in flight on the trusted curve -> 0.99s
@@ -215,7 +241,7 @@ func TestScore(t *testing.T) {
 		assert.InDelta(t, 1.0, scores[idle], 1e-9)
 	})
 
-	t.Run("roundTTFTStep makes near-ties actual ties", func(t *testing.T) {
+	t.Run("roundttftstep_makes_near_ties_actual_ties", func(t *testing.T) {
 		fast := newEndpoint(trusted(), inflightPtr(19)) // 0.95s
 		slow := newEndpoint(trusted(), inflightPtr(20)) // 0.99s
 
@@ -231,7 +257,7 @@ func TestScore(t *testing.T) {
 		assert.Equal(t, 1.0, scores[slow])
 	})
 
-	t.Run("exploration always probes an uncalibrated endpoint at rate 1", func(t *testing.T) {
+	t.Run("exploration_always_probes_an_uncalibrated_endpoint_at_rate_1", func(t *testing.T) {
 		s := NewScorer(DefaultConfig).WithExplorationRate(1.0)
 
 		calibrated := newEndpoint(trusted(), inflightPtr(20))    // pred 0.99
@@ -244,7 +270,7 @@ func TestScore(t *testing.T) {
 		assert.Equal(t, 1.0, scores[uncalibrated], "probe must be forced to the top score")
 	})
 
-	t.Run("exploration suppresses an uncalibrated endpoint when a calibrated one exists", func(t *testing.T) {
+	t.Run("exploration_suppresses_an_uncalibrated_endpoint_when_a_calibrated_one_exists", func(t *testing.T) {
 		// A rate this small makes a probe on any given call effectively
 		// impossible (~1e-9 per iteration), so the suppression branch is what
 		// runs. Repeated to catch an accidental inversion of the coin.
@@ -260,7 +286,23 @@ func TestScore(t *testing.T) {
 		}
 	})
 
-	t.Run("a missing in-flight reading demotes an endpoint to uncalibrated", func(t *testing.T) {
+	t.Run("a_decreasing_curve_never_prefers_a_loaded_endpoint_over_an_idle_one", func(t *testing.T) {
+		s := NewScorer(DefaultConfig).WithExplorationRate(0)
+		// Run 6's real buckets: load 0-1 at 69 ms, load 1-2 at 39 ms.
+		decreasing := with(func(m *pct) {
+			m.Floor = 0.02
+			m.Buckets = []attrlatency.BucketPercentiles{bucket(0.5, 0.069), bucket(1.5, 0.039)}
+		})
+		// Two copies of the same snapshot: one idle, one carrying one request.
+		idle := newEndpoint(decreasing, inflightPtr(0))
+		loaded := newEndpoint(decreasing, inflightPtr(1))
+
+		scores := s.Score(ctx, nil, []fwksched.Endpoint{idle, loaded})
+
+		assert.GreaterOrEqual(t, scores[idle], scores[loaded], "the idle copy must not lose to the loaded copy")
+	})
+
+	t.Run("a_missing_in_flight_reading_demotes_an_endpoint_to_uncalibrated", func(t *testing.T) {
 		s := NewScorer(DefaultConfig).WithExplorationRate(1e-9)
 
 		calibrated := newEndpoint(trusted(), inflightPtr(20))

@@ -21,12 +21,16 @@ import (
 	"math/rand"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 )
+
+// parityAccuracy is the configured sketch accuracy the parity test asserts against.
+const parityAccuracy = 0.01
 
 func TestGeometricEdges(t *testing.T) {
 	tests := []struct {
@@ -95,7 +99,7 @@ func TestLoadWindowClampsValues(t *testing.T) {
 }
 
 func TestLoadWindowDecayAndPrune(t *testing.T) {
-	t.Run("decay halves mass and preserves the mean", func(t *testing.T) {
+	t.Run("decay_halves_mass_and_preserves_the_mean", func(t *testing.T) {
 		window := newLoadWindow(geometricEdges(1, 8), 0.01)
 		for range 100 {
 			require.NoError(t, window.add(2, 0.4))
@@ -109,7 +113,7 @@ func TestLoadWindowDecayAndPrune(t *testing.T) {
 		assert.InDelta(t, 0.4, percentilesOf(bucket.sketch).P50, 0.01)
 	})
 
-	t.Run("a bucket beneath the prune floor is released", func(t *testing.T) {
+	t.Run("a_bucket_beneath_the_prune_floor_is_released", func(t *testing.T) {
 		window := newLoadWindow(geometricEdges(1, 8), 0.01)
 		require.NoError(t, window.add(2, 0.4)) // mass 1
 
@@ -120,7 +124,7 @@ func TestLoadWindowDecayAndPrune(t *testing.T) {
 		assert.Nil(t, bucket.sketch)
 	})
 
-	t.Run("an out-of-range factor is ignored", func(t *testing.T) {
+	t.Run("an_out_of_range_factor_is_ignored", func(t *testing.T) {
 		window := newLoadWindow(geometricEdges(1, 8), 0.01)
 		require.NoError(t, window.add(2, 0.4))
 		before := window.buckets[window.indexOf(2)].mass
@@ -141,8 +145,8 @@ func TestLoadWindowSnapshotThresholds(t *testing.T) {
 		require.NoError(t, window.add(int64([]int{0, 1, 2, 4}[i%4]), 0.1+float64(i)*0.01))
 	}
 
-	t.Run("buckets below their threshold are withheld while the merged view publishes", func(t *testing.T) {
-		snapshot := window.snapshot(attrlatency.LoadAxisRequests, 10, 10, 30)
+	t.Run("buckets_below_their_threshold_are_withheld_while_the_merged_view_publishes", func(t *testing.T) {
+		snapshot := window.snapshot(attrlatency.LoadAxisRequests, 10, 10, 30, time.Now())
 
 		assert.Empty(t, snapshot.Buckets, "no bucket holds enough mass on its own")
 		assert.Greater(t, snapshot.Overall.Requests, 0.0, "the merged view keeps the endpoint calibrated")
@@ -151,8 +155,8 @@ func TestLoadWindowSnapshotThresholds(t *testing.T) {
 		assert.Equal(t, 10.0, snapshot.BucketThreshold)
 	})
 
-	t.Run("a lower bucket threshold publishes the curve", func(t *testing.T) {
-		snapshot := window.snapshot(attrlatency.LoadAxisRequests, 10, 5, 30)
+	t.Run("a_lower_bucket_threshold_publishes_the_curve", func(t *testing.T) {
+		snapshot := window.snapshot(attrlatency.LoadAxisRequests, 10, 5, 30, time.Now())
 
 		require.Len(t, snapshot.Buckets, 4)
 		for _, bucket := range snapshot.Buckets {
@@ -169,14 +173,14 @@ func TestLoadWindowFloorSurvivesIdle(t *testing.T) {
 		require.NoError(t, window.add(1, 0.2))
 	}
 
-	first := window.snapshot(attrlatency.LoadAxisTokens, 10, 5, 20)
+	first := window.snapshot(attrlatency.LoadAxisTokens, 10, 5, 20, time.Now())
 	require.Greater(t, first.Floor, 0.0)
 
 	// Let the window decay far below the publish threshold, as a quiet endpoint would.
 	for range 20 {
 		window.decay(0.5)
 	}
-	idle := window.snapshot(attrlatency.LoadAxisTokens, 10, 5, 20)
+	idle := window.snapshot(attrlatency.LoadAxisTokens, 10, 5, 20, time.Now())
 
 	assert.Empty(t, idle.Buckets)
 	assert.Zero(t, idle.Overall.Requests, "the window has aged out")
@@ -188,9 +192,8 @@ func TestLoadWindowFloorSurvivesIdle(t *testing.T) {
 // same observations. A sort-based reference stands in for the histogram a bucket
 // summarises, so the sketch's approximation is the only difference measured.
 func TestSnapshotMatchesExactPercentiles(t *testing.T) {
-	const accuracy = 0.01
 	random := rand.New(rand.NewSource(20261220))
-	window := newLoadWindow(geometricEdges(1, 64), accuracy)
+	window := newLoadWindow(geometricEdges(1, 64), parityAccuracy)
 
 	// load -> exact values, mirroring what the window records.
 	reference := map[int64][]float64{}
@@ -201,20 +204,20 @@ func TestSnapshotMatchesExactPercentiles(t *testing.T) {
 		reference[load] = append(reference[load], value)
 	}
 
-	snapshot := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, 4000)
+	snapshot := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, 4000, time.Now())
 	require.NotEmpty(t, snapshot.Buckets)
 
 	for _, bucket := range snapshot.Buckets {
 		exact := exactPercentiles(t, reference, bucket.LoadMin, bucket.LoadMax)
-		assertWithin(t, exact[0], bucket.P10, accuracy, "P10 load=[%d,%d)", bucket.LoadMin, bucket.LoadMax)
-		assertWithin(t, exact[1], bucket.P50, accuracy, "P50 load=[%d,%d)", bucket.LoadMin, bucket.LoadMax)
-		assertWithin(t, exact[2], bucket.P90, accuracy, "P90 load=[%d,%d)", bucket.LoadMin, bucket.LoadMax)
-		assertWithin(t, exact[3], bucket.P95, accuracy, "P95 load=[%d,%d)", bucket.LoadMin, bucket.LoadMax)
+		assertWithin(t, exact[0], bucket.P10, "P10 load=[%d,%d)", bucket.LoadMin, bucket.LoadMax)
+		assertWithin(t, exact[1], bucket.P50, "P50 load=[%d,%d)", bucket.LoadMin, bucket.LoadMax)
+		assertWithin(t, exact[2], bucket.P90, "P90 load=[%d,%d)", bucket.LoadMin, bucket.LoadMax)
+		assertWithin(t, exact[3], bucket.P95, "P95 load=[%d,%d)", bucket.LoadMin, bucket.LoadMax)
 	}
 
 	all := exactPercentiles(t, reference, 0, 0)
-	assertWithin(t, all[1], snapshot.Overall.P50, accuracy, "merged P50")
-	assertWithin(t, all[3], snapshot.Overall.P95, accuracy, "merged P95")
+	assertWithin(t, all[1], snapshot.Overall.P50, "merged P50")
+	assertWithin(t, all[3], snapshot.Overall.P95, "merged P95")
 }
 
 // exactPercentiles returns P10/P50/P90/P95 of the reference values whose load falls
@@ -234,11 +237,42 @@ func exactPercentiles(t *testing.T, reference map[int64][]float64, lo, hi int64)
 	return []float64{at(0.10), at(0.50), at(0.90), at(0.95)}
 }
 
-func assertWithin(t *testing.T, want, got, accuracy float64, format string, args ...any) {
+func assertWithin(t *testing.T, want, got float64, format string, args ...any) {
 	t.Helper()
 	if want == 0 {
 		return
 	}
 	error := math.Abs(got-want) / want
-	assert.LessOrEqualf(t, error, accuracy, "relative error %v: "+format, append([]any{error}, args...)...)
+	assert.LessOrEqualf(t, error, parityAccuracy, "relative error %v: "+format, append([]any{error}, args...)...)
+}
+
+// TestFloorFollowsAnEndpointThatSlows guards the floor history's sampling cadence:
+// sampling every flush filled the 64-entry history in about a minute, after which
+// the floor froze at the best minute ever seen and could not rise.
+func TestFloorFollowsAnEndpointThatSlows(t *testing.T) {
+	const halfLife = 2 * time.Minute
+	perSecondFactor := math.Pow(0.5, float64(time.Second)/float64(halfLife))
+	window := newLoadWindow(geometricEdges(1, 64), 0.01)
+	now := time.Now()
+
+	// Two minutes at 50 ms, decaying as the observer does: one flush per second.
+	for i := range 120 {
+		require.NoError(t, window.add(1, 0.05))
+		window.decay(perSecondFactor)
+		window.snapshot(attrlatency.LoadAxisTokens, 1, 1, int64(i+1), now.Add(time.Duration(i)*time.Second))
+	}
+	early := window.floor()
+	require.Greater(t, early, 0.0)
+
+	// An hour at 500 ms: the endpoint has become permanently slower.
+	start := now.Add(2 * time.Minute)
+	for i := range 3600 {
+		require.NoError(t, window.add(1, 0.5))
+		window.decay(perSecondFactor)
+		window.snapshot(attrlatency.LoadAxisTokens, 1, 1, int64(120+i+1), start.Add(time.Duration(i)*time.Second))
+	}
+	slower := window.snapshot(attrlatency.LoadAxisTokens, 1, 1, 3720, start.Add(time.Hour))
+
+	t.Logf("floor before=%v after=%v overall p10=%v", early, slower.Floor, slower.Overall.P10)
+	assert.Greater(t, slower.Floor, 0.2, "the floor must follow an endpoint that became slower")
 }

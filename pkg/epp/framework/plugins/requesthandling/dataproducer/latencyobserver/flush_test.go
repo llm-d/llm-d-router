@@ -18,6 +18,7 @@ package latencyobserver
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -42,7 +43,13 @@ func flushConfig() Config {
 
 // flushAt recomputes and publishes the endpoint's snapshot.
 func flushAt(p *Observer) {
-	p.publish(context.Background(), testEndpointID, p.stateFor(testEndpointID))
+	p.publish(context.Background(), testEndpointID, p.stateFor(testEndpointID), time.Now())
+}
+
+// flushAtTime publishes at a controlled instant, so elapsed-time decay can be
+// asserted exactly.
+func flushAtTime(p *Observer, now time.Time) {
+	p.publish(context.Background(), testEndpointID, p.stateFor(testEndpointID), now)
 }
 
 func TestResolveConfig(t *testing.T) {
@@ -53,21 +60,20 @@ func TestResolveConfig(t *testing.T) {
 	assert.Len(t, resolved.requestEdges, 8, "0,1,2,4,8,16,32,64")
 	assert.Len(t, resolved.tokenEdges, 8, "0,1k,...,64k")
 	assert.InDelta(t, 0.01, resolved.relativeAccuracy, 1e-9)
-	// A 2m half-life at a 1s tick: f = 0.5^(1/120).
-	assert.InDelta(t, 0.99424, resolved.decayFactor, 1e-4)
+	assert.Equal(t, 2*time.Minute, resolved.halfLife)
 
 	invalid := map[string]func(*Config){
-		"zero interval":                     func(c *Config) { c.IntervalDuration = "0s" },
-		"unparsable half-life":              func(c *Config) { c.DecayHalfLife = "soon" },
-		"zero token ceiling":                func(c *Config) { c.TokensInFlightCeiling = 0 },
-		"token ceiling below step":          func(c *Config) { c.TokensInFlightCeiling = 512 },
-		"request ceiling below step":        func(c *Config) { c.RequestsInFlightCeiling = 0 },
-		"zero min observations":             func(c *Config) { c.MinObservations = 0 },
-		"zero min bucket mass":              func(c *Config) { c.MinBucketObservations = 0 },
-		"bucket mass below the prune floor": func(c *Config) { c.MinBucketObservations = 0.1 },
-		"bucket mass above overall":         func(c *Config) { c.MinBucketObservations = c.MinObservations + 1 },
-		"accuracy above one":                func(c *Config) { c.RelativeAccuracy = 1.5 },
-		"accuracy zero":                     func(c *Config) { c.RelativeAccuracy = 0 },
+		"zero_interval":                     func(c *Config) { c.IntervalDuration = "0s" },
+		"unparsable_half_life":              func(c *Config) { c.DecayHalfLife = "soon" },
+		"zero_token_ceiling":                func(c *Config) { c.TokensInFlightCeiling = 0 },
+		"token_ceiling_below_step":          func(c *Config) { c.TokensInFlightCeiling = 512 },
+		"request_ceiling_below_step":        func(c *Config) { c.RequestsInFlightCeiling = 0 },
+		"zero_min_observations":             func(c *Config) { c.MinObservations = 0 },
+		"zero_min_bucket_mass":              func(c *Config) { c.MinBucketObservations = 0 },
+		"bucket_mass_below_the_prune_floor": func(c *Config) { c.MinBucketObservations = 0.1 },
+		"bucket_mass_above_overall":         func(c *Config) { c.MinBucketObservations = c.MinObservations + 1 },
+		"accuracy_above_one":                func(c *Config) { c.RelativeAccuracy = 1.5 },
+		"accuracy_zero":                     func(c *Config) { c.RelativeAccuracy = 0 },
 	}
 	for name, mutate := range invalid {
 		t.Run(name, func(t *testing.T) {
@@ -82,11 +88,11 @@ func TestResolveConfig(t *testing.T) {
 func TestPublish(t *testing.T) {
 	load := loadAtDispatch{tokens: 2048, requests: 3}
 
-	t.Run("publishes both axes from the same observations", func(t *testing.T) {
+	t.Run("publishes_both_axes_from_the_same_observations", func(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
 		state := p.stateFor(testEndpointID)
 		for i := range 10 {
-			p.record(context.Background(), testEndpointID, 0.1+float64(i)*0.01, load, time.Now())
+			p.record(context.Background(), testEndpointID, 0.1+float64(i)*0.01, load)
 		}
 
 		flushAt(p)
@@ -109,11 +115,11 @@ func TestPublish(t *testing.T) {
 		assert.InDelta(t, 2048, byTokens.Buckets[0].MeanLoad, 1e-9)
 	})
 
-	t.Run("percentiles are ordered and the floor is set", func(t *testing.T) {
+	t.Run("percentiles_are_ordered_and_the_floor_is_set", func(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
 		p.stateFor(testEndpointID)
 		for i := range 20 {
-			p.record(context.Background(), testEndpointID, 0.10+float64(i)*0.05, load, time.Now())
+			p.record(context.Background(), testEndpointID, 0.10+float64(i)*0.05, load)
 		}
 		flushAt(p)
 
@@ -128,10 +134,10 @@ func TestPublish(t *testing.T) {
 		assert.Greater(t, snapshot.Floor, 0.0)
 	})
 
-	t.Run("a cold endpoint publishes no curve and no floor", func(t *testing.T) {
+	t.Run("a_cold_endpoint_publishes_no_curve_and_no_floor", func(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
 		p.stateFor(testEndpointID)
-		p.record(context.Background(), testEndpointID, 0.4, load, time.Now()) // below both thresholds
+		p.record(context.Background(), testEndpointID, 0.4, load) // below both thresholds
 
 		flushAt(p)
 
@@ -142,21 +148,25 @@ func TestPublish(t *testing.T) {
 		assert.Zero(t, snapshot.Floor)
 	})
 
-	t.Run("each flush decays the window once", func(t *testing.T) {
-		p := newObserverWithConfig(t, flushConfig())
+	t.Run("decay_follows_elapsed_time_not_the_flush_count", func(t *testing.T) {
+		p := newObserverWithConfig(t, flushConfig()) // half-life 2s
 		state := p.stateFor(testEndpointID)
 		for range 100 {
-			p.record(context.Background(), testEndpointID, 0.4, load, time.Now())
+			p.record(context.Background(), testEndpointID, 0.4, load)
 		}
 
-		flushAt(p)
+		start := time.Now()
+		flushAtTime(p, start) // first flush starts the clock
 		first := state.publishedByRequests.Load().Overall.Requests
-		flushAt(p)
-		second := state.publishedByRequests.Load().Overall.Requests
+		flushAtTime(p, start.Add(p.cfg.halfLife))
+		half := state.publishedByRequests.Load().Overall.Requests
+		flushAtTime(p, start.Add(p.cfg.halfLife+time.Second))
+		later := state.publishedByRequests.Load().Overall.Requests
 
-		// Two axes, one decay each: a second flush applies the factor once more,
-		// not twice more.
-		require.InDelta(t, first*p.cfg.decayFactor, second, 1e-6)
+		// One half-life halves the mass regardless of how many flushes happened
+		// in between; a second more only removes a further half-life's worth.
+		require.InDelta(t, first*0.5, half, first*1e-6)
+		require.InDelta(t, half*math.Pow(0.5, 0.5), later, half*1e-6)
 	})
 }
 
@@ -172,7 +182,7 @@ func TestConcurrentRecordAndPublish(t *testing.T) {
 	go func() {
 		defer close(done)
 		for range observations {
-			p.record(context.Background(), testEndpointID, 0.4, loadAtDispatch{requests: 3}, time.Now())
+			p.record(context.Background(), testEndpointID, 0.4, loadAtDispatch{requests: 3})
 		}
 	}()
 

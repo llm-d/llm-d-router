@@ -53,14 +53,15 @@ var (
 	_ fwkplugin.ConsumerPlugin = &Scorer{}
 )
 
-// Config holds the scorer's tunables. The percentiles and the minRequests
-// threshold belong to the latency-observer-producer-hub and arrive in its snapshot.
+// Config holds the scorer's tunables. The percentiles and the calibration
+// thresholds belong to the latency-observer-producer-hub and arrive in its snapshot.
 // See README.md for what each field does.
 type Config struct {
 	// Probability that an under-observed endpoint is probed. Range [0, 1].
 	ExplorationRate float64 `json:"explorationRate,omitempty"`
-	// Minimum in-flight separation for the low-load anchor to be usable as
-	// a curve anchor; below it their slope is noise. Must be > 0.
+	// Minimum in-flight separation between two buckets before the segment
+	// between them is interpolated; below it the nearer bucket's P50 is used.
+	// Must be > 0.
 	MinInflightGap float64 `json:"minInflightGap,omitempty"`
 	// Quantization step in seconds, so endpoints closer together than this tie
 	// rather than one winning on a meaningless difference. Must be >= 0.
@@ -172,12 +173,16 @@ func (s *Scorer) Consumes() fwkplugin.DataDependencies {
 // eval is the per-endpoint working state for one Score call.
 type eval struct {
 	pred        float64
-	hasBaseline bool // load anchors usable, so the full curve applies
+	hasBaseline bool // a published bucket curve applies
 	hasFloor    bool // has a service floor, i.e. is not cold
 }
 
 // calibration reports what the snapshot alone says is known about an endpoint,
 // independent of any prediction.
+//
+// One published bucket counts as a baseline: an endpoint whose load stays inside
+// one doubling bucket is trusted on that bucket's P50, which is what the anchor
+// scheme did once an endpoint had enough recent observations.
 //
 // The floor is the snapshot's long-term service floor, gated on the cumulative
 // observation count so an endpoint that has already calibrated does not read cold
@@ -187,7 +192,7 @@ func calibration(m *attrlatency.LoadBuckets) (floor float64, hasFloor, hasBaseli
 	if m == nil || m.Floor <= 0 || float64(m.TotalRequests) < m.CalibrationThreshold {
 		return 0, false, false
 	}
-	return m.Floor, true, len(m.Buckets) >= 2
+	return m.Floor, true, len(m.Buckets) >= 1
 }
 
 // Score ranks endpoints by predicted TTFT, min-max normalized so the lowest
@@ -322,15 +327,18 @@ func (s *Scorer) read(endpoint fwksched.Endpoint) (percentiles *attrlatency.Load
 // no buckets is predicted from the merged view, which is the shape this scorer
 // consumed before the observer bucketed.
 func (s *Scorer) predict(m *attrlatency.LoadBuckets, floor, cur float64) (pred float64) {
-	if len(m.Buckets) == 0 {
-		pred = m.Overall.P50
-		if pred <= 0 {
-			pred = floor
-		}
-		return max(pred, floor)
+	// The curve must not predict a faster endpoint as load rises: a bucket
+	// measuring lower latency than a less-loaded one is noise, so its value is
+	// raised to the previous point. Without this a real run's 0-1 bucket at 69 ms
+	// against a 1-2 bucket at 39 ms made an idle endpoint score 0 and one with a
+	// request in flight score 1.
+	var scratch [16]attrlatency.BucketPercentiles
+	curve := monotoneCurve(m.Buckets, scratch[:0])
+	if len(curve) == 0 {
+		return max(m.Overall.P50, floor)
 	}
 
-	first := m.Buckets[0]
+	first := curve[0]
 	// Below the least-loaded bucket the curve joins the floor at zero load. Chaining
 	// the first segment's slope backwards instead would predict a draining but still
 	// loaded endpoint at its idle latency, so it would win every decision it appeared
@@ -341,20 +349,39 @@ func (s *Scorer) predict(m *attrlatency.LoadBuckets, floor, cur float64) (pred f
 		}
 		return max(floor+cur*(first.P50-floor)/first.MeanLoad, floor)
 	}
-	if len(m.Buckets) == 1 {
+	if len(curve) == 1 {
 		return max(first.P50, floor)
 	}
 
-	for i := 0; i+1 < len(m.Buckets); i++ {
-		if cur <= m.Buckets[i+1].MeanLoad {
-			return max(s.interpolate(m.Buckets[i], m.Buckets[i+1], cur), floor)
+	for i := 0; i+1 < len(curve); i++ {
+		if cur <= curve[i+1].MeanLoad {
+			return max(s.interpolate(curve[i], curve[i+1], cur), floor)
 		}
 	}
 
 	// Above the most-loaded bucket the last observed slope is extended, which is the
 	// only segment the data supports past its end.
-	last := len(m.Buckets) - 1
-	return max(s.interpolate(m.Buckets[last-1], m.Buckets[last], cur), floor)
+	last := len(curve) - 1
+	return max(s.interpolate(curve[last-1], curve[last], cur), floor)
+}
+
+// monotoneCurve returns the curve with P50 made non-decreasing in load, dropping a
+// bucket whose mean load is not above the previous one's. out is a scratch slice so
+// the hot path does not allocate.
+func monotoneCurve(buckets []attrlatency.BucketPercentiles, out []attrlatency.BucketPercentiles) []attrlatency.BucketPercentiles {
+	for _, bucket := range buckets {
+		if len(out) > 0 {
+			prev := out[len(out)-1]
+			if bucket.MeanLoad <= prev.MeanLoad {
+				continue
+			}
+			if bucket.P50 < prev.P50 {
+				bucket.P50 = prev.P50
+			}
+		}
+		out = append(out, bucket)
+	}
+	return out
 }
 
 // interpolate reads the curve between two buckets at cur. A separation narrower

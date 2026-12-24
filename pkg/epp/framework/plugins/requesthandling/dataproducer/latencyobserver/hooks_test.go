@@ -65,7 +65,7 @@ func resultFor(endpoint fwksched.Endpoint) *fwksched.SchedulingResult {
 func TestProduce(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("captures every candidate's live load on both axes", func(t *testing.T) {
+	t.Run("captures_every_candidate_s_live_load_on_both_axes", func(t *testing.T) {
 		p := newObserver(t)
 		endpoints := []fwksched.Endpoint{
 			newSchedEndpoint("a", loadPtr(7, 4096)),
@@ -81,7 +81,7 @@ func TestProduce(t *testing.T) {
 	// The reading rides in PluginState, not on the endpoint, so it survives a
 	// profile handler that rebuilds endpoints with empty attribute maps - which
 	// data-parallel and disaggregated both do.
-	t.Run("the pin survives a rebuilt endpoint", func(t *testing.T) {
+	t.Run("the_pin_survives_a_rebuilt_endpoint", func(t *testing.T) {
 		p := newObserver(t)
 		require.NoError(t, p.Produce(ctx, newRequest(), []fwksched.Endpoint{
 			newSchedEndpoint("a", loadPtr(5, 1000)),
@@ -95,7 +95,7 @@ func TestProduce(t *testing.T) {
 		assert.Equal(t, loadAtDispatch{requests: 5, tokens: 1000}, dispatch.load)
 	})
 
-	t.Run("tolerates nil endpoints and requests", func(t *testing.T) {
+	t.Run("tolerates_nil_endpoints_and_requests", func(t *testing.T) {
 		p := newObserver(t)
 		require.NoError(t, p.Produce(ctx, newRequest(), []fwksched.Endpoint{nil}))
 		require.NoError(t, p.Produce(ctx, nil, []fwksched.Endpoint{newSchedEndpoint("a", loadPtr(1, 10))}))
@@ -105,7 +105,7 @@ func TestProduce(t *testing.T) {
 func TestPreRequest(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("records only the winning endpoint", func(t *testing.T) {
+	t.Run("records_only_the_winning_endpoint", func(t *testing.T) {
 		p := newObserver(t)
 		winner := newSchedEndpoint("winner", loadPtr(4, 800))
 		loser := newSchedEndpoint("loser", loadPtr(11, 9000))
@@ -120,10 +120,10 @@ func TestPreRequest(t *testing.T) {
 		assert.False(t, dispatch.dispatchedAt.IsZero())
 	})
 
-	t.Run("writes nothing when there is no usable dispatch", func(t *testing.T) {
+	t.Run("writes_nothing_when_there_is_no_usable_dispatch", func(t *testing.T) {
 		tests := map[string]*fwksched.SchedulingResult{
-			"nil result":                 nil,
-			"primary picked no endpoint": {PrimaryProfileName: testProfile, ProfileResults: map[string]*fwksched.ProfileRunResult{testProfile: {}}},
+			"nil_result":                 nil,
+			"primary_picked_no_endpoint": {PrimaryProfileName: testProfile, ProfileResults: map[string]*fwksched.ProfileRunResult{testProfile: {}}},
 		}
 		for name, result := range tests {
 			t.Run(name, func(t *testing.T) {
@@ -173,7 +173,7 @@ func TestRequestAbandoned(t *testing.T) {
 		})
 	}
 
-	t.Run("tolerates a nil request", func(t *testing.T) {
+	t.Run("tolerates_a_nil_request", func(t *testing.T) {
 		var plugin any = newObserver(t)
 		abandoner, ok := plugin.(fwkrh.RequestAbandoned)
 		require.True(t, ok)
@@ -193,7 +193,7 @@ func TestResponseBody(t *testing.T) {
 		})
 	}
 
-	t.Run("the first chunk of a stream becomes a TTFT observation on both axes", func(t *testing.T) {
+	t.Run("the_first_chunk_of_a_stream_becomes_a_ttft_observation_on_both_axes", func(t *testing.T) {
 		p := newObserver(t)
 		dispatch(p, time.Now().Add(-250*time.Millisecond))
 
@@ -215,7 +215,7 @@ func TestResponseBody(t *testing.T) {
 	// StartOfStream and EndOfStream together: the whole body arrived at once, so
 	// its latency is end-to-end, not a TTFT. Recording it would corrupt the floor
 	// and every bucket it landed in.
-	t.Run("a single-chunk response is discarded", func(t *testing.T) {
+	t.Run("a_single_chunk_response_is_discarded", func(t *testing.T) {
 		p := newObserver(t)
 		dispatch(p, time.Now().Add(-2*time.Second))
 
@@ -229,7 +229,7 @@ func TestResponseBody(t *testing.T) {
 
 	// The endpoint is deleted while the request is in flight: its first chunk
 	// must not bring the endpoint's state back.
-	t.Run("a first chunk after the endpoint was deleted is dropped", func(t *testing.T) {
+	t.Run("a_first_chunk_after_the_endpoint_was_deleted_is_dropped", func(t *testing.T) {
 		p := newObserver(t)
 		dispatch(p, time.Now().Add(-250*time.Millisecond))
 		endpoint := newDataEndpoint()
@@ -241,7 +241,7 @@ func TestResponseBody(t *testing.T) {
 		assert.Empty(t, p.snapshotDebugState().Endpoints, "the deleted endpoint must stay gone")
 	})
 
-	t.Run("middle chunks are ignored and end of stream releases the record", func(t *testing.T) {
+	t.Run("middle_chunks_are_ignored_and_end_of_stream_releases_the_record", func(t *testing.T) {
 		p := newObserver(t)
 		dispatch(p, time.Now())
 
