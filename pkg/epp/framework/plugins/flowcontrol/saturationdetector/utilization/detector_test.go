@@ -1092,14 +1092,45 @@ func TestDetector_Filter_QueueLimitExact(t *testing.T) {
 	}
 }
 
+// queueCapDetector returns a detector with a queue limit of 5 * (1 + headroom), and a function that
+// returns its warnings so far as "<endpoint> <engine queue cap> <limit>".
+func queueCapDetector(headroom float64) (*Detector, func() []string) {
+	var warnings []string
+	logger := funcr.NewJSON(func(obj string) {
+		var line struct {
+			Endpoint        string
+			EngineQueueCap  *int64
+			QueueDepthLimit float64
+		}
+		if json.Unmarshal([]byte(obj), &line) == nil && line.EngineQueueCap != nil {
+			warnings = append(warnings, fmt.Sprintf("%s %d %v", line.Endpoint, *line.EngineQueueCap, line.QueueDepthLimit))
+		}
+	}, funcr.Options{})
+	detector := NewDetector("test-detector", Config{
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      0.8,
+		MetricsStalenessThreshold: time.Hour,
+		Headroom:                  headroom,
+	}, logger)
+	return detector, func() []string { return warnings }
+}
+
+// makeQueueCapEndpoint returns an idle endpoint whose engine caps its queue at queueCap, or has no
+// known cap when queueCap is nil.
+func makeQueueCapEndpoint(name string, queueCap *int64) fwksched.Endpoint {
+	endpoint := makeSchedulingEndpoint(name, 0, 0.1, time.Now())
+	endpoint.Put(attrenginecapacity.EngineCapacityAttributeKey,
+		&attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To[int64](1), MaxQueuedRequests: queueCap})
+	return endpoint
+}
+
 func TestDetector_Filter_WarnsOnQueueCapBelowLimit(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name     string
 		headroom float64
-		// caps holds the engine queue cap of the only endpoint of each Filter call, nil when the
-		// endpoint has none.
+		// caps holds the engine queue cap of each endpoint, nil when it is unknown.
 		caps []*int64
 		want []string
 	}{
@@ -1118,34 +1149,52 @@ func TestDetector_Filter_WarnsOnQueueCapBelowLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var got []string
-			logger := funcr.NewJSON(func(obj string) {
-				var line struct {
-					Endpoint        string
-					EngineQueueCap  *int64
-					QueueDepthLimit float64
-				}
-				if json.Unmarshal([]byte(obj), &line) == nil && line.EngineQueueCap != nil {
-					got = append(got, fmt.Sprintf("%s %d %v", line.Endpoint, *line.EngineQueueCap, line.QueueDepthLimit))
-				}
-			}, funcr.Options{})
-			detector := NewDetector("test-detector", Config{
-				QueueDepthThreshold:       5,
-				KVCacheUtilThreshold:      0.8,
-				MetricsStalenessThreshold: time.Hour,
-				Headroom:                  tc.headroom,
-			}, logger)
-
+			detector, warnings := queueCapDetector(tc.headroom)
+			endpoints := make([]fwksched.Endpoint, 0, len(tc.caps))
 			for i, queueCap := range tc.caps {
-				endpoint := makeSchedulingEndpoint(fmt.Sprintf("ep-%d", i), 0, 0.1, time.Now())
-				endpoint.Put(attrenginecapacity.EngineCapacityAttributeKey,
-					&attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To[int64](1), MaxQueuedRequests: queueCap})
-				endpoints := []fwksched.Endpoint{endpoint}
-				require.Equal(t, endpoints, detector.Filter(context.Background(), nil, endpoints))
+				endpoints = append(endpoints, makeQueueCapEndpoint(fmt.Sprintf("ep-%d", i), queueCap))
 			}
-			require.Equal(t, tc.want, got)
+			require.Equal(t, endpoints, detector.Filter(context.Background(), nil, endpoints))
+			require.Equal(t, tc.want, warnings())
 		})
 	}
+}
+
+func TestDetector_Filter_QueueCapOfEndpointWithoutMetadata(t *testing.T) {
+	t.Parallel()
+
+	detector, warnings := queueCapDetector(0)
+	endpoint := fwksched.NewEndpoint(nil, nil, nil)
+	endpoint.Put(attrenginecapacity.EngineCapacityAttributeKey,
+		&attrenginecapacity.EngineCapacity{MaxQueuedRequests: ptr.To[int64](4)})
+	detector.Filter(context.Background(), nil, []fwksched.Endpoint{endpoint})
+	require.Equal(t, []string{"/ 4 5"}, warnings())
+}
+
+// TestDetector_Filter_QueueCapCheckInterval filters the endpoints of the decode and the prefill
+// profile in turn, as a P/D request does.
+func TestDetector_Filter_QueueCapCheckInterval(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		detector, warnings := queueCapDetector(0)
+		filterRequest := func(decodeCap, prefillCap int64) {
+			detector.Filter(t.Context(), nil, []fwksched.Endpoint{makeQueueCapEndpoint("decode", &decodeCap)})
+			time.Sleep(time.Millisecond)
+			detector.Filter(t.Context(), nil, []fwksched.Endpoint{makeQueueCapEndpoint("prefill", &prefillCap)})
+		}
+
+		filterRequest(5, 4)
+		require.Equal(t, []string{"ns1/prefill 4 5"}, warnings(), "the first check covers both profiles")
+
+		time.Sleep(staleWarnInterval - 10*time.Millisecond)
+		filterRequest(3, 3)
+		require.Len(t, warnings(), 1, "no check is due before staleWarnInterval")
+
+		time.Sleep(10 * time.Millisecond)
+		filterRequest(5, 2)
+		require.Equal(t, []string{"ns1/prefill 4 5", "ns1/prefill 2 5"}, warnings(), "the next check covers both profiles")
+	})
 }
 
 // staleGaugeValue reads the llm_d_epp_flow_control_stale_endpoints series for the given detector

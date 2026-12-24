@@ -35,13 +35,15 @@ The following plugins produce this attribute:
   As in vLLM, a long flag may spell its name with underscores
   (`--max_num_seqs`).
   The queue cap comes from one of these flags:
-  - SGLang's `--max-queued-requests` caps the queue of each rank, so any
-    endpoint but a rank endpoint gets it times `--dp-size` and
-    `--attn-dp-size`. With `--disaggregation-mode`, SGLang ignores the cap and
-    the attribute carries none.
+  - SGLang's `--max-queued-requests` caps the queue of each rank. The only
+    endpoint of a pod gets it times `--dp-size` and `--attn-dp-size`. Each of
+    several endpoints, one per rank behind a header or on a port of its own,
+    gets the value itself. With `--disaggregation-mode prefill` or `decode`,
+    SGLang ignores the cap and the attribute carries none.
   - vLLM's `--max-num-queued-reqs` counts the waiting and running requests of
     every engine behind the port. The cap is what it leaves when each engine
-    runs `--max-num-seqs` requests, and unknown without `--max-num-seqs`.
+    runs `--max-num-seqs` requests. Without `--max-num-seqs` it is unknown,
+    unless the flag is 0.
   - `llm-d-inference-sim`'s `--max-waiting-queue-length` is used as is.
 
   An engine whose command line sets neither limit yields no attribute.

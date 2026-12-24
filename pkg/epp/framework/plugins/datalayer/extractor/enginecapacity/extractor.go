@@ -67,10 +67,12 @@ const (
 	// of every engine behind one API server.
 	maxNumQueuedReqsFlag = "--max-num-queued-reqs"
 	// maxQueuedRequestsFlag is SGLang's cap on the waiting queue of one
-	// data-parallel rank. A prefill or decode server, which sets
-	// disaggregationModeFlag, ignores it.
-	maxQueuedRequestsFlag  = "--max-queued-requests"
+	// data-parallel rank. A prefill or decode server ignores it.
+	maxQueuedRequestsFlag = "--max-queued-requests"
+	// disaggregationModeFlag makes an SGLang server a prefill or a decode
+	// server. Its default, disaggregationModeNull, is unified serving.
 	disaggregationModeFlag = "--disaggregation-mode"
+	disaggregationModeNull = "null"
 	// maxWaitingQueueLengthFlag is llm-d-inference-sim's cap on the waiting
 	// queue of one data-parallel rank. Each rank serves on a port of its own.
 	maxWaitingQueueLengthFlag = "--max-waiting-queue-length"
@@ -103,14 +105,20 @@ type podCapacity struct {
 	// at math.MaxInt64.
 	port int64
 	// engineQueue and portQueue are the requests that can wait on one engine
-	// and on the engines behind one API server port. Nil when the command line
-	// does not tell.
+	// and on the engines of the pod behind a single port. Nil when the command
+	// line does not tell.
 	engineQueue, portQueue *int64
 }
 
-// forEndpoint returns the EngineCapacity of an endpoint of the pod.
-func (c podCapacity) forEndpoint(ep fwkdl.Endpoint) *attrenginecapacity.EngineCapacity {
+// forEndpoint returns the EngineCapacity of an endpoint of a pod that has
+// podEndpoints of them. Each of several endpoints has the queue of one engine:
+// the ranks share a port behind a header or, as with SGLang's Rust server, have
+// a port each, which the command line does not show.
+func (c podCapacity) forEndpoint(ep fwkdl.Endpoint, podEndpoints int) *attrenginecapacity.EngineCapacity {
 	seqs, queue := c.port, c.portQueue
+	if podEndpoints > 1 {
+		queue = c.engineQueue
+	}
 	if meta := ep.GetMetadata(); meta != nil && meta.RankByHeader {
 		seqs, queue = c.engine, c.engineQueue
 	}
@@ -194,6 +202,19 @@ func (e *EngineCapacityExtractor) RegisterDependencies(r fwkdl.Registrar) error 
 	})
 }
 
+// stampLocked writes the pod's cached capacity to its endpoints. The caller
+// holds mu.
+func (e *EngineCapacityExtractor) stampLocked(pod types.NamespacedName) {
+	capacity, ok := e.capacities[pod]
+	if !ok {
+		return
+	}
+	endpoints := e.endpoints[pod]
+	for _, ep := range endpoints {
+		e.slot.Put(ep.GetAttributes(), capacity.forEndpoint(ep, len(endpoints)))
+	}
+}
+
 // podKey returns the pod identity key from endpoint metadata.
 // One pod may produce multiple endpoints (one per rank), all sharing the same key.
 func podKey(meta *fwkdl.EndpointMetadata) types.NamespacedName {
@@ -201,7 +222,8 @@ func podKey(meta *fwkdl.EndpointMetadata) types.NamespacedName {
 }
 
 // endpointHandler handles endpoint lifecycle events, stamping the cached
-// engine capacity of the endpoint's pod onto the endpoint.
+// engine capacity of the endpoint's pod onto the pod's endpoints: a new
+// endpoint can change the capacity of the ones before it.
 type endpointHandler struct {
 	ext *EngineCapacityExtractor
 }
@@ -237,10 +259,7 @@ func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) 
 		h.ext.endpoints[key] = make(map[types.NamespacedName]fwkdl.Endpoint)
 	}
 	h.ext.endpoints[key][epKey] = event.Endpoint
-
-	if capacity, ok := h.ext.capacities[key]; ok {
-		h.ext.slot.Put(event.Endpoint.GetAttributes(), capacity.forEndpoint(event.Endpoint))
-	}
+	h.ext.stampLocked(key)
 	return nil
 }
 
@@ -284,9 +303,7 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	h.ext.mu.Lock()
 	defer h.ext.mu.Unlock()
 	h.ext.capacities[key] = capacity
-	for _, ep := range h.ext.endpoints[key] {
-		h.ext.slot.Put(ep.GetAttributes(), capacity.forEndpoint(ep))
-	}
+	h.ext.stampLocked(key)
 	return nil
 }
 
@@ -328,15 +345,18 @@ func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) 
 // or nil when the command line does not tell. portSeqs is the --max-num-seqs
 // total of the port, or zero when unknown.
 func parseQueueCap(tokens []string, portSeqs int64) (engine, port *int64) {
-	if queued := lastPositiveInt(tokens, maxQueuedRequestsFlag); queued != nil && !hasFlag(tokens, disaggregationModeFlag) {
+	mode := lastValue(tokens, disaggregationModeFlag)
+	unified := mode == "" || mode == disaggregationModeNull
+	if queued := lastNonNegativeInt(tokens, maxQueuedRequestsFlag); queued != nil && unified {
 		total := saturatingMul(*queued, sglangRanks(tokens))
 		return queued, &total
 	}
-	if queued := lastPositiveInt(tokens, maxWaitingQueueLengthFlag); queued != nil {
+	if queued := lastNonNegativeInt(tokens, maxWaitingQueueLengthFlag); queued != nil {
 		return queued, queued
 	}
 	// The engines share vLLM's cap, so it bounds the queue of each and of all.
-	if inFlight := lastPositiveInt(tokens, maxNumQueuedReqsFlag); inFlight != nil && portSeqs > 0 {
+	// A cap of 0 leaves no room for a waiting request, whatever --max-num-seqs.
+	if inFlight := lastNonNegativeInt(tokens, maxNumQueuedReqsFlag); inFlight != nil && (portSeqs > 0 || *inFlight == 0) {
 		waiting := max(0, *inFlight-portSeqs)
 		return &waiting, &waiting
 	}
@@ -355,7 +375,8 @@ func sglangRanks(tokens []string) int64 {
 	return ranks
 }
 
-// saturatingMul multiplies two positive numbers, saturated at math.MaxInt64.
+// saturatingMul multiplies a, which is not negative, by a positive b, saturated
+// at math.MaxInt64.
 func saturatingMul(a, b int64) int64 {
 	if a > math.MaxInt64/b {
 		return math.MaxInt64
@@ -409,25 +430,39 @@ func portEngines(tokens []string) int64 {
 	}
 }
 
-// lastPositiveInt scans a command line for the flags named. Both
-// "--flag value" and "--flag=value" forms are accepted; a value must be a
-// strictly positive integer, and a flag whose value is missing or not a
-// positive integer is ignored. A later occurrence overrides an earlier one,
-// matching engine flag parsing.
+// lastPositiveInt returns the last value of the flags named that is a strictly
+// positive integer.
 func lastPositiveInt(tokens []string, names ...string) *int64 {
+	return lastInt(tokens, 1, names...)
+}
+
+// lastNonNegativeInt returns the last value of the flags named that is an
+// integer of 0 or more, for a cap that an engine accepts as 0.
+func lastNonNegativeInt(tokens []string, names ...string) *int64 {
+	return lastInt(tokens, 0, names...)
+}
+
+// lastInt returns the last value of the flags named that is an integer of at
+// least minimum; any other value is ignored. A later occurrence overrides an
+// earlier one, matching engine flag parsing.
+func lastInt(tokens []string, minimum int64, names ...string) *int64 {
 	var last *int64
-	for i := 0; i < len(tokens); i++ {
-		flag, value, hasInline := strings.Cut(tokens[i], "=")
-		if !slices.Contains(names, flag) {
-			continue
-		}
-		if parsed := flagValue(value, hasInline, func() string {
-			return nextToken(tokens, i)
-		}); parsed != nil {
-			last = parsed
+	for _, value := range flagValues(tokens, names...) {
+		if parsed, err := strconv.ParseInt(value, 10, 64); err == nil && parsed >= minimum {
+			last = &parsed
 		}
 	}
 	return last
+}
+
+// lastValue returns the last value of the flag named, or an empty string when
+// the command line does not set it.
+func lastValue(tokens []string, name string) string {
+	values := flagValues(tokens, name)
+	if len(values) == 0 {
+		return ""
+	}
+	return values[len(values)-1]
 }
 
 // hasFlag reports whether the command line sets any of the flags named.
@@ -455,22 +490,22 @@ func lastBool(tokens []string, names ...string) bool {
 	return value
 }
 
-// flagValue resolves the value of one flag occurrence: the inline value after
-// '=', or the following token. It returns nil when the value is absent or not
-// a strictly positive integer.
-func flagValue(inline string, hasInline bool, next func() string) *int64 {
-	value := inline
-	if !hasInline {
-		value = next()
+// flagValues returns the value of each occurrence of the flags named, in both
+// the "--flag value" and the "--flag=value" form. A missing value is an empty
+// string.
+func flagValues(tokens []string, names ...string) []string {
+	var values []string
+	for i, token := range tokens {
+		flag, value, hasInline := strings.Cut(token, "=")
+		if !slices.Contains(names, flag) {
+			continue
+		}
+		if !hasInline {
+			value = nextToken(tokens, i)
+		}
+		values = append(values, value)
 	}
-	if value == "" || strings.HasPrefix(value, "-") {
-		return nil
-	}
-	parsed, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || parsed <= 0 {
-		return nil
-	}
-	return &parsed
+	return values
 }
 
 // nextToken returns the token following index i when one exists and is not

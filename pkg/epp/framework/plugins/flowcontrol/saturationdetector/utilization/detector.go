@@ -26,7 +26,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +52,10 @@ const (
 	// metrics. Saturation is evaluated every dispatch cycle (~1ms), so the condition must be logged
 	// on a time budget, never per evaluation.
 	staleWarnInterval = 30 * time.Second
+
+	// queueCapCheckWindow is how long a check of the engine queue caps stays due once it starts (see
+	// queueCapCheckDue).
+	queueCapCheckWindow = 100 * time.Millisecond
 )
 
 // UtilizationDetectorFactory instantiates the detector plugin using the provided JSON parameters.
@@ -107,6 +110,10 @@ type Detector struct {
 	// saturation at or above 1.0, for the unpartitioned pool, the prefill stage and the decode
 	// stage.
 	lastTermLogNanos [3]atomic.Int64
+
+	// lastQueueCapCheckNanos is the wall-clock time (UnixNano) at which the most recent check of the
+	// engine queue caps started.
+	lastQueueCapCheckNanos atomic.Int64
 
 	// loggedQueueCaps holds the engine queue caps logged by warnQueueCap. It has one entry for each
 	// distinct cap, so endpoint churn does not grow it.
@@ -407,6 +414,17 @@ func queueLimit(threshold int, headroom float64) float64 {
 	return limit
 }
 
+// queueCapCheckDue reports whether Filter compares the engine queue caps with its limit now. A check
+// starts staleWarnInterval after the last one and stays due for queueCapCheckWindow, which covers
+// every profile of a request. The prefill and decode profiles share the detector, and if one call
+// used up the check, the profile that runs first would take nearly all of them.
+func (d *Detector) queueCapCheckDue(now time.Time) bool {
+	last := d.lastQueueCapCheckNanos.Load()
+	elapsed := now.UnixNano() - last
+	return elapsed < int64(queueCapCheckWindow) ||
+		elapsed >= int64(staleWarnInterval) && d.lastQueueCapCheckNanos.CompareAndSwap(last, now.UnixNano())
+}
+
 // warnQueueCap logs that the endpoint's engine rejects requests at a queue depth that Filter still
 // accepts. It logs once for each distinct cap.
 func (d *Detector) warnQueueCap(endpoint fwksched.Endpoint, qLimit float64) {
@@ -420,7 +438,7 @@ func (d *Detector) warnQueueCap(endpoint fwksched.Endpoint, qLimit float64) {
 	}
 	d.logger.Info("Queue depth limit is above the engine's queue cap, so requests can go to an endpoint that rejects them; "+
 		"lower queueDepthThreshold or headroom, or raise the engine's cap",
-		"endpoint", endpoint.GetMetadata().GetID().String(),
+		"endpoint", endpoint.GetMetadata().GetNamespacedName().String(),
 		"engineQueueCap", *capacity.MaxQueuedRequests,
 		"queueDepthLimit", qLimit,
 		"queueDepthThreshold", d.config.QueueDepthThreshold,
@@ -441,9 +459,11 @@ func (d *Detector) Filter(
 	qLimit := queueLimit(d.config.QueueDepthThreshold, d.config.Headroom)
 	kvLimit := min(1.0, d.config.KVCacheUtilThreshold*(1.0+d.config.Headroom))
 
-	if len(endpoints) > 0 {
-		// One endpoint per call keeps the cost of the check independent of the pool size.
-		d.warnQueueCap(endpoints[rand.IntN(len(endpoints))], qLimit) //#nosec G404 -- sampling, not security-sensitive
+	now := time.Now()
+	if len(endpoints) > 0 && d.queueCapCheckDue(now) {
+		for _, endpoint := range endpoints {
+			d.warnQueueCap(endpoint, qLimit)
+		}
 	}
 
 	// Pre-allocate assuming most endpoints will pass the filter to minimize allocations.
@@ -451,7 +471,7 @@ func (d *Detector) Filter(
 
 	for _, endpoint := range endpoints {
 		podMetrics := endpoint.GetMetrics()
-		if podMetrics == nil || time.Since(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold {
+		if podMetrics == nil || now.Sub(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold {
 			continue
 		}
 
