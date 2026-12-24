@@ -32,4 +32,5 @@ roleRef:
 {{- end -}}
 {{- /* Helm renders a chart's templates in reverse name order, so this file runs before the other templates that read the role values. */}}
 {{ include "llm-d-router.validations.coordinator" . }}
+{{ include "llm-d-router.validations.gateway.common" . }}
 {{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-gateway.rbac") }}

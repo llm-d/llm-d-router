@@ -1276,10 +1276,10 @@ behind a coordinator or the llm-d-router-linked chart is in the disaggregated mo
 
 {{/*
 The per-role EPPs of the perRole topology, as a list of {role, name, cluster, host, epp}: name is the
-release name that the EPP renders under and the name of its InferencePool, cluster its Envoy cluster, host
-its discovery Service, which only the standalone chart has, and epp its router.epp values. The decode EPP is
-the last and takes the calls without a profile header, so its cluster is ext_proc. Empty in the single
-topology.
+release name that the EPP renders under and the name of its InferencePool, and epp its router.epp values.
+cluster and host are for the proxy of the standalone chart: the Envoy cluster of the EPP and its discovery
+Service. The decode EPP is the last and takes the proxy's calls without a profile header, so its cluster is
+ext_proc. Empty in the single topology.
 */}}
 {{- define "llm-d-router.coordinator.roleEPPs" -}}
 {{- $out := list -}}
@@ -1475,7 +1475,7 @@ calls), required, steps (the pipeline steps) and stepsPath (the values path of t
 {{- /* The profiles of the built-in EPP config and the per-role EPPs exist only for the enabled roles. */ -}}
 {{- if $rolesRequired -}}
   {{- if not (has "decode" $roleNames) -}}
-    {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls without a profile header" -}}
+    {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls that name no other enabled role" -}}
   {{- end -}}
   {{- range $step := $.steps -}}
     {{- $stepType := toString (index $step "type") -}}
@@ -1644,10 +1644,10 @@ Coordinator validations.
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support an omni-stage step in config.pipeline.steps: the config of a per-role EPP does not allow the path of the omni-stage calls" -}}
   {{- end -}}
   {{- if and $perRole (eq (include "llm-d-router.priorityRouting.enabled" .) "true") -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.proxy.priorityRouting: the proxy reaches each per-role EPP through its discovery Service" -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.proxy.priorityRouting: the chart renders priority routing only for the EPP of the release" -}}
   {{- end -}}
   {{- if and $perRole (include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict).enabled -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.gke.preferredBackends: the chart renders the preferred and default backends of one EPP only" -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.gke.preferredBackends" -}}
   {{- end -}}
   {{- if and $perRole (dig "monitoring" "prometheus" "auth" "secretName" "" .Values.router) -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.monitoring.prometheus.auth.secretName: the chart renders one metrics Secret for each EPP" -}}

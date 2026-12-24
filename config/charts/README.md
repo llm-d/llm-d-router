@@ -1346,7 +1346,7 @@ The coordinator sets the `x-llm-d-epp-profile` header to the role of each call: 
 
 | | `single` | `perRole` |
 | :--- | :--- | :--- |
-| EPPs | The EPP of the release, `<release>-epp`. It runs the scheduling profile that the header names. | One for each enabled role, `<release>-<role>-epp`. The proxy, or in the gateway chart the `HTTPRoute` of the role, sends a call to the EPP of the role that the header names. The release has no EPP of its own. |
+| EPPs | The EPP of the release, `<release>-epp`. It runs the scheduling profile that the header names. | One for each enabled role, `<release>-<role>-epp`. The proxy sends a call to the EPP of the role that the header names. The release has no EPP of its own. |
 | Pods | One pool, `router.modelServers.matchLabels`, holds the pods of every role. | The pool of each EPP is `router.modelServers.matchLabels` plus `roles.<role>.matchLabels`. |
 | Call without the header | The `decode` profile. | The decode EPP. |
 

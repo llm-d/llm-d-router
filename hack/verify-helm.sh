@@ -149,6 +149,14 @@ verify_coordinator_frontend() {
 # Running tests cases
 echo "Running helm template command for llm-d-router-gateway chart..."
 # Loop through the keys of the associative array
+# Fails the gateway perRole case ${key} when the rendered value of $1 is not $3.
+expect_per_role() {
+  if [ "$2" != "$3" ]; then
+    echo "Validation failed: the perRole topology rendered $1 as '$2' for test: ${key}"
+    exit 1
+  fi
+}
+
 for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   echo "Running test: ${key}"
   output_dir="${SCRIPT_ROOT}/bin/llm-d-router-gateway-${key}"
@@ -228,14 +236,11 @@ release-name-prefill InferencePool/release-name: x-llm-d-epp-profile=prefill${us
   if [ "${key}" == "coordinator-per-role" ]; then
     epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
     # One EPP and one pool for each enabled role, none for the release, and no Service for a proxy.
-    if [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-decode-epp release-name-prefill-epp " ] \
-      || [ "$("${YQ}" -N 'select(.kind == "Service") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-decode-epp release-name-prefill-epp " ] \
-      || [ "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name + " " + (.spec.selector.matchLabels | to_entries | map(.key + "=" + .value) | sort | join("&")) + " " + .spec.endpointPickerRef.name + " " + .spec.endpointPickerRef.failureMode' "${epp_yaml}" | sort | tr '\n' ',')" != "release-name-decode app=llm-instance-gateway&llm-d.ai/role=decode release-name-decode-epp FailClose,release-name-prefill app=llm-instance-gateway&llm-d.ai/role=prefill release-name-prefill-epp FailClose," ] \
-      || [ "$("${YQ}" -N 'select(.kind == "InferenceObjective") | .apiVersion + " " + ((.spec.poolRefs // []) | map(.name) | join(","))' "${epp_yaml}")" != "llm-d.ai/v1 release-name-prefill,release-name-decode" ] \
-      || [ "$("${YQ}" -N 'select(.kind == "Role") | .metadata.name' "${output_dir}/llm-d-router-gateway/templates/rbac.yaml" | sort | tr '\n' ' ')" != "release-name-decode-epp-non-sa release-name-decode-epp-sa release-name-prefill-epp-non-sa release-name-prefill-epp-sa " ]; then
-      echo "Validation failed: the perRole topology did not render the objects of one EPP for each role for test: ${key}"
-      exit 1
-    fi
+    expect_per_role "the Deployments" "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" "release-name-coordinator release-name-decode-epp release-name-prefill-epp "
+    expect_per_role "the Services" "$("${YQ}" -N 'select(.kind == "Service") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" "release-name-coordinator release-name-decode-epp release-name-prefill-epp "
+    expect_per_role "the InferencePools" "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name + " " + (.spec.selector.matchLabels | to_entries | map(.key + "=" + .value) | sort | join("&")) + " " + .spec.endpointPickerRef.name + " " + .spec.endpointPickerRef.failureMode' "${epp_yaml}" | sort | tr '\n' ',')" "release-name-decode app=llm-instance-gateway&llm-d.ai/role=decode release-name-decode-epp FailClose,release-name-prefill app=llm-instance-gateway&llm-d.ai/role=prefill release-name-prefill-epp FailClose,"
+    expect_per_role "the InferenceObjective" "$("${YQ}" -N 'select(.kind == "InferenceObjective") | .apiVersion + " " + ((.spec.poolRefs // []) | map(.name) | join(","))' "${epp_yaml}")" "llm-d.ai/v1 release-name-prefill,release-name-decode"
+    expect_per_role "the Roles" "$("${YQ}" -N 'select(.kind == "Role") | .metadata.name' "${output_dir}/llm-d-router-gateway/templates/rbac.yaml" | sort | tr '\n' ' ')" "release-name-decode-epp-non-sa release-name-decode-epp-sa release-name-prefill-epp-non-sa release-name-prefill-epp-sa "
     for role in prefill decode; do
       # Each EPP watches the pool of its role and has the scheduling profile of its role only.
       if ! "${YQ}" -N "select(.kind == \"Deployment\" and .metadata.name == \"release-name-${role}-epp\") | .spec.template.spec.containers[0].args | join(\" \")" "${epp_yaml}" | grep -Eq -- "--pool-name[ =]release-name-${role}( |$)" \
@@ -258,10 +263,7 @@ release-name-prefill InferencePool/release-name-prefill [x-llm-d-epp-profile=pre
 
   if [ "${key}" == "coordinator-per-role-gke" ]; then
     # Each pool has its GKE policies.
-    if [ "$("${YQ}" -N 'select(.spec.targetRef.kind == "InferencePool") | .kind + "/" + .metadata.name + ">" + .spec.targetRef.name' "${output_dir}/llm-d-router-gateway/templates/gke.yaml" | sort | tr '\n' ' ')" != "GCPBackendPolicy/release-name-decode>release-name-decode GCPBackendPolicy/release-name-encode>release-name-encode GCPBackendPolicy/release-name-prefill>release-name-prefill HealthCheckPolicy/release-name-decode>release-name-decode HealthCheckPolicy/release-name-encode>release-name-encode HealthCheckPolicy/release-name-prefill>release-name-prefill " ]; then
-      echo "Validation failed: the perRole topology did not render the GKE policies of each pool for test: ${key}"
-      exit 1
-    fi
+    expect_per_role "the GKE policies of the pools" "$("${YQ}" -N 'select(.spec.targetRef.kind == "InferencePool") | .kind + "/" + .metadata.name + ">" + .spec.targetRef.name' "${output_dir}/llm-d-router-gateway/templates/gke.yaml" | sort | tr '\n' ' ')" "GCPBackendPolicy/release-name-decode>release-name-decode GCPBackendPolicy/release-name-encode>release-name-encode GCPBackendPolicy/release-name-prefill>release-name-prefill HealthCheckPolicy/release-name-decode>release-name-decode HealthCheckPolicy/release-name-encode>release-name-encode HealthCheckPolicy/release-name-prefill>release-name-prefill "
   fi
 
   if [[ "${key}" == coordinator-per-role* ]]; then
@@ -1256,6 +1258,34 @@ expect_reject llm-d-router-standalone 'router.coordinator.eppTopology must be on
 # The first template that Helm renders in the gateway chart checks the values before it uses them.
 expect_reject llm-d-router-gateway '.Values.router.coordinator.roles.decode.epp must be a map' \
   ${coordinator_gateway_flags} "${per_role_flags[@]}" --set-json 'router.coordinator.roles.decode.epp=["a"]'
+# The gateway chart requires the labels of the model server pods also when each pool adds the label of its role.
+expect_reject llm-d-router-gateway '.Values.router.modelServers.matchLabels is required' \
+  ${coordinator_gateway_flags/--set router.modelServers.matchLabels.app=llm-instance-gateway/} "${per_role_flags[@]}"
+# Each reader of a per-role pool uses the name of the InferencePool, which comes from the cut base name. An enabled encode role has its pool.
+per_role_pool_query='select(.kind == "HTTPRoute" and .spec.rules[0].backendRefs[0].kind == "InferencePool") | (.spec.rules[0].matches[0].headers[] | select(.name == "x-llm-d-epp-profile") | .value) + "=" + .spec.rules[0].backendRefs[0].name'
+key=coordinator-per-role-long-name
+output=$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set router.coordinator.roles.encode.enabled=true \
+  --set router.fullnameOverride=a-release-name-of-40-characters-abcdefgh --set 'router.inferenceObjectives[0].name=batch' --set 'router.inferenceObjectives[0].priority=1') || exit 1
+per_role_pools="a-release-name-of-40-characters-a-decode,a-release-name-of-40-characters-a-encode,a-release-name-of-40-characters-prefill,"
+expect_per_role "the InferencePools" "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name' <<<"${output}" | sort | tr '\n' ',')" "${per_role_pools}"
+expect_per_role "the poolRefs of the InferenceObjective" "$("${YQ}" -N 'select(.kind == "InferenceObjective") | .spec.poolRefs[].name' <<<"${output}" | sort | tr '\n' ',')" "${per_role_pools}"
+expect_per_role "the --pool-name of the EPPs" "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "*-epp") | .spec.template.spec.containers[0].args | join(" ")' <<<"${output}" | grep -o -- '--pool-name[ =][^ ]*' | sed 's/.*[ =]//' | sort | tr '\n' ',')" "${per_role_pools}"
+expect_per_role "the pools of the HTTPRoutes" "$("${YQ}" -N "${per_role_pool_query}" <<<"${output}" | sort | tr '\n' ',')" \
+  "decode=a-release-name-of-40-characters-a-decode,encode=a-release-name-of-40-characters-a-encode,prefill=a-release-name-of-40-characters-prefill,"
+# Without the pools of the chart, the routes name the pools that the user creates, and each EPP selects the pods of its role.
+key=coordinator-per-role-no-pool
+output=$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set router.inferencePool.create=false) || exit 1
+expect_per_role "the InferencePools" "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name' <<<"${output}")" ""
+expect_per_role "the --endpoint-selector of the EPPs" "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "*-epp") | .spec.template.spec.containers[0].args | join(" ")' <<<"${output}" | grep -o -- '--endpoint-selector[ =][^ ]*' | sed 's/^--endpoint-selector[ =]//' | sort | tr '\n' ' ')" "app=llm-instance-gateway,llm-d.ai/role=decode app=llm-instance-gateway,llm-d.ai/role=prefill "
+expect_per_role "the pools of the HTTPRoutes" "$("${YQ}" -N "${per_role_pool_query}" <<<"${output}" | sort | tr '\n' ',')" "decode=release-name-decode,encode=release-name-decode,prefill=release-name-prefill,"
+# A host of another provider is not a DestinationRule host.
+"${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set provider.name=gke --set provider.istio.destinationRule.host=my-epp.example > /dev/null \
+  || { echo "eppTopology=perRole rejected provider.istio.destinationRule.host without the Istio provider"; exit 1; }
+# The reasons of the rejections hold in the gateway chart, which has no proxy.
+expect_reject llm-d-router-gateway 'does not support router.proxy.priorityRouting: the chart renders priority routing only for the EPP of the release' \
+  ${coordinator_gateway_flags} "${per_role_flags[@]}" --set router.proxy.priorityRouting.enabled=true
+expect_reject llm-d-router-gateway 'roles.decode must be enabled: the decode role takes the calls that name no other enabled role' \
+  ${coordinator_gateway_flags} "${per_role_flags[@]}" --set router.coordinator.roles.decode.enabled=false
 # kubectl-validate has no DestinationRule schema, so the Istio provider is only in this unvalidated render.
 per_role_rules=$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set provider.name=istio \
   | "${YQ}" -N 'select(.kind == "DestinationRule") | .metadata.name + " " + .spec.host' | sort | tr '\n' ',')
