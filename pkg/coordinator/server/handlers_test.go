@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -55,6 +56,7 @@ import (
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
 
 type stubStep struct {
@@ -239,6 +241,39 @@ func TestHandleInference_UpstreamRejectionCarriesOneRequestID(t *testing.T) {
 	newTestServer(stepErr).handleInference(rec, req)
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
 	require.JSONEq(t, eppBody, rec.Body.String())
+}
+
+// The client of a rejected leg learns from Retry-After how long to wait.
+func TestHandleInference_RetryAfterOfRejectedLeg(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		header     http.Header
+		wantStatus int
+		want       []string
+	}{
+		{"429", http.StatusTooManyRequests, http.Header{"Retry-After": {"7"}}, http.StatusTooManyRequests, []string{"7"}},
+		{"429 without the header", http.StatusTooManyRequests, nil, http.StatusTooManyRequests, nil},
+		{"503 answered as 502", http.StatusServiceUnavailable, http.Header{"Retry-After": {"7"}}, http.StatusBadGateway, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				maps.Copy(w.Header(), tc.header)
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(upstream.Close)
+			gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
+			prefill, err := steps.NewPrefillStep(gw, map[string]any{})
+			require.NoError(t, err)
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{prefill}), gw)
+			require.NoError(t, err)
+
+			rec := httptest.NewRecorder()
+			srv.handleInference(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathVLLMGenerate, strings.NewReader(`{"model":"m","token_ids":[1,2,3]}`)))
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, tc.want, rec.Header().Values("Retry-After"))
+		})
+	}
 }
 
 func TestHandleInference_Upstream5xxDoesNotForwardErrorMessage(t *testing.T) {

@@ -26,6 +26,7 @@ import (
 
 	"github.com/go-logr/logr"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -58,8 +59,14 @@ func decodeWorkerMetadata(body io.Reader, dst any) error {
 
 // upstreamError builds a pipeline.UpstreamError tagged with the step name so the
 // server can map an upstream 4xx to a client error and a 5xx to a gateway fault.
-func upstreamError(step string, statusCode int, body []byte) error {
-	return &pipeline.UpstreamError{Step: step, StatusCode: statusCode, Body: string(body)}
+// It consumes up to maxErrorBodySize of the body of resp.
+func upstreamError(step string, resp *http.Response) error {
+	return &pipeline.UpstreamError{
+		Step:       step,
+		StatusCode: resp.StatusCode,
+		Body:       string(readErrorBody(resp.Body)),
+		RetryAfter: resp.Header.Get(errcommon.RetryAfterHeaderKey),
+	}
 }
 
 // gatewayHeaders returns a fresh map per call, so the caller may modify it.
@@ -77,7 +84,7 @@ func checkStatus(step string, resp *http.Response) error {
 	if resp.StatusCode == http.StatusOK {
 		return nil
 	}
-	return upstreamError(step, resp.StatusCode, readErrorBody(resp.Body))
+	return upstreamError(step, resp)
 }
 
 // gatewayRequest is the parameter of a POST that a step sends to the gateway.

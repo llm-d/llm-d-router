@@ -30,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -335,6 +336,10 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 			return
 		}
 		status, msg := classifyPipelineError(err, reqCtx.RequestID)
+		var upstream *pipeline.UpstreamError
+		if errors.As(err, &upstream) && upstream.RetryAfter != "" && upstream.StatusCode == status {
+			cw.Header().Set(errcommon.RetryAfterHeaderKey, upstream.RetryAfter)
+		}
 		rejectInference(logger, cw, apiType, status, msg)
 	}
 }

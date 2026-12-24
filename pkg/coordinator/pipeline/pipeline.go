@@ -56,11 +56,13 @@ var ErrServiceUnavailable = errors.New("service unavailable")
 // (the request was the root cause) and treats 5xx as a 502 gateway fault.
 // Body holds the upstream response and stays out of Error() (which may be
 // logged), since it can carry prompt or user data. For a 4xx the client gets
-// only the message of a JSON error envelope in Body.
+// only the message of a JSON error envelope in Body. RetryAfter is the
+// Retry-After header of the response, which the client gets with the status.
 type UpstreamError struct {
 	Step       string
 	StatusCode int
 	Body       string
+	RetryAfter string
 }
 
 func (e *UpstreamError) Error() string {
