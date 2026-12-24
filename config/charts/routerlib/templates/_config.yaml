@@ -80,7 +80,7 @@ grpcAllowedMethods:
     {{- if $coordRoles }}
     {{- $eppFlags := include "llm-d-router.epp.flags" . | fromYaml }}
     {{- if not (index $eppFlags "allow-experimental-plugins") }}
-    {{- fail ".Values.router.coordinator.enabled uses the header-profile-handler plugin, which has Alpha stability: set router.epp.flags.allow-experimental-plugins=true" }}
+    {{- fail (printf "%s uses the header-profile-handler plugin, which has Alpha stability: set router.epp.flags.allow-experimental-plugins=true" (include "llm-d-router.coordinator.rolesOwner" .)) }}
     {{- end }}
     {{- end }}
     apiVersion: llm-d.ai/v1
@@ -297,6 +297,26 @@ grpcAllowedMethods:
 {{- end -}}
 {{- end -}}
 
+{{/*
+Set revisionGating.localCoordination on each disaggregatedset-rollout-screener of an EPP config that
+sets neither localCoordination nor disableCoordination. One cmd/router process takes every call of a
+request, so the revision decision needs no syncer that supports GetOrSet.
+*/}}
+{{- define "llm-d-router.revisionGating.localCoordination" -}}
+{{- range .plugins -}}
+  {{- $gating := "" -}}
+  {{- if and (kindIs "map" .) (kindIs "map" .parameters) -}}
+    {{- $gating = .parameters.revisionGating -}}
+  {{- end -}}
+  {{- if and (kindIs "map" $gating) (eq (toString .type) "disaggregatedset-rollout-screener") -}}
+    {{- if not (or (hasKey $gating "localCoordination") $gating.disableCoordination) -}}
+      {{- $_ := set $gating "localCoordination" true -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- toYaml . -}}
+{{- end -}}
+
 {{- define "llm-d-epp.router-config-map" -}}
 {{- with .root -}}
 apiVersion: v1
@@ -308,7 +328,8 @@ data:
 {{- $data := include "llm-d-epp.plugins-config-data" $ }}
 {{- $crossReplica := (.Values.router.epp.crossReplica | default dict).enabled }}
 {{- $sharedPlugins := .Values.router.epp.sharedPlugins }}
-{{- if or $crossReplica .Values.router.epp.watchConfigFile $sharedPlugins }}
+{{- $linked := eq (include "llm-d-router.isLinkedChart" .) "true" }}
+{{- if or $crossReplica .Values.router.epp.watchConfigFile $sharedPlugins $linked }}
   {{- $files := printf "%s\n" $data | fromYaml }}
   {{- $filename := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" }}
   {{- if .Values.router.epp.watchConfigFile }}
@@ -333,10 +354,17 @@ data:
     {{- $config := include "llm-d-router.crossReplica.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
     {{- $_ := set $files $filename $config }}
   {{- end }}
+  {{- if $linked }}
+    {{- if not (and .Values.router.epp.pluginsConfigFile (hasKey $files $filename)) }}
+      {{- fail ".Values.router.epp.pluginsConfigFile must name a file of the chart ConfigMap: cmd/router reads the EPP config from it" }}
+    {{- end }}
+    {{- $config := include "llm-d-router.revisionGating.localCoordination" (index $files $filename | fromYaml) }}
+    {{- $_ := set $files $filename $config }}
+  {{- end }}
   {{- if $.startupRevision }}
     {{- $_ := set $files $filename (printf "# llm-d-startup-config-revision: %s\n%s" $.startupRevision (index $files $filename)) }}
   {{- end }}
-  {{- if or $sharedPlugins $crossReplica $.startupRevision }}
+  {{- if or $sharedPlugins $crossReplica $.startupRevision $linked }}
     {{- $data = $files | toYaml | nindent 2 }}
   {{- end }}
 {{- end }}

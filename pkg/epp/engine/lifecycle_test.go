@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -63,6 +64,7 @@ type lifecycleSyncer struct {
 	fwkdl.CrossReplicaSyncer
 	typedName            fwkplugin.TypedName
 	started              atomic.Bool
+	closed               atomic.Bool
 	startCount           atomic.Int32
 	startErr             error
 	publishedBeforeStart chan string
@@ -71,6 +73,8 @@ type lifecycleSyncer struct {
 	peerSource           fwkdl.PeerSource
 	setPeerCount         atomic.Int32
 }
+
+var _ fwkdl.CrossReplicaCloser = (*lifecycleSyncer)(nil)
 
 func newLifecycleSyncer(pluginType, name string) *lifecycleSyncer {
 	return &lifecycleSyncer{
@@ -82,6 +86,8 @@ func newLifecycleSyncer(pluginType, name string) *lifecycleSyncer {
 }
 
 func (s *lifecycleSyncer) TypedName() fwkplugin.TypedName { return s.typedName }
+
+func (s *lifecycleSyncer) Close(context.Context) { s.closed.Store(true) }
 
 func (s *lifecycleSyncer) Start(context.Context) error {
 	s.startCount.Add(1)
@@ -710,6 +716,45 @@ flowControl:
 			return curSyncer.hasBandDemand("prod/pool-a")
 		}, 2*time.Second, 10*time.Millisecond)
 		assert.Empty(t, curSyncer.publishedBeforeStart)
+	})
+}
+
+func TestCloseCrossReplicaSyncers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil_handle", func(t *testing.T) {
+		require.NotPanics(t, func() { CloseCrossReplicaSyncers(nil) })
+	})
+
+	newHandle := func(ctx context.Context) (fwkplugin.Handle, *lifecycleSyncer) {
+		handle := fwkplugin.NewEppHandle(ctx, nil)
+		syncer := newLifecycleSyncer(localsyncer.LocalSyncerType, "syncer")
+		handle.AddPlugin(syncer.TypedName().Name, syncer)
+		return handle, syncer
+	}
+
+	t.Run("nil_context", func(t *testing.T) {
+		handle, syncer := newHandle(nil)
+		require.NotPanics(t, func() { CloseCrossReplicaSyncers(handle) })
+		assert.False(t, syncer.closed.Load())
+	})
+
+	t.Run("canceled_context", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			handle, syncer := newHandle(ctx)
+			CloseCrossReplicaSyncers(handle)
+			// Without the cancellation guard, the helper can return before Close runs.
+			synctest.Wait()
+			assert.False(t, syncer.closed.Load())
+		})
+	})
+
+	t.Run("live_context", func(t *testing.T) {
+		handle, syncer := newHandle(t.Context())
+		CloseCrossReplicaSyncers(handle)
+		assert.True(t, syncer.closed.Load())
 	})
 }
 

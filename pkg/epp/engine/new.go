@@ -39,6 +39,7 @@ import (
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
@@ -53,6 +54,7 @@ type newOptions struct {
 	rawConfig            *RawConfigResult
 	requestControlConfig *requestcontrol.Config
 	decisionRecorder     *decisionhistory.Recorder
+	captureRecorder      *capture.Recorder
 	spanKind             trace.SpanKind
 }
 
@@ -90,6 +92,12 @@ func WithRequestControlConfig(rcCfg *requestcontrol.Config) Option {
 // scheduling decisions debug handler returned by AdminHandlers.
 func WithDecisionRecorder(recorder *decisionhistory.Recorder) Option {
 	return func(o *newOptions) { o.decisionRecorder = recorder }
+}
+
+// WithCaptureRecorder has the director sample scheduling decisions into
+// recorder for the scheduling capture endpoints. Nil leaves capture off.
+func WithCaptureRecorder(recorder *capture.Recorder) Option {
+	return func(o *newOptions) { o.captureRecorder = recorder }
 }
 
 // WithSpanKind sets the kind of the request and request_orchestration spans.
@@ -418,6 +426,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 
 	director := requestcontrol.NewDirectorWithConfig(da.datastore, scheduler, admissionController, endpointCandidates, rcCfg, da.gknn.Name)
 	director.SetSpanKind(o.spanKind)
+	if o.captureRecorder != nil {
+		director.SetCaptureRecorder(o.captureRecorder)
+	}
 	var evictionLookup EvictionLookup
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
@@ -467,7 +478,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	eng.runMode = da.mode
 	eng.startCrossReplicaPublisher = startCrossReplicaPublisher
 	eng.ctx = ctx
-	eng.rawConfig = rawConfig
+	// The caller keeps its pointer. A reload reads this configuration again.
+	eng.rawConfig = rawConfig.DeepCopy()
+	eng.publishConfig(rawConfig)
 	eng.startupSourceConfig = startupSourceConfig
 	eng.startupConfigBytes = slices.Clone(loaded.StartupConfigBytes)
 	eng.configFile = cfg.ConfigFile

@@ -220,13 +220,18 @@ func (s *P2PSyncer) setBatchSequencedV2(
 			}
 		}
 		s.sendMu.Unlock()
-		return failures
+		return s.markSequencedPartial(key, reads, hasV2Seq, failures)
 	}
 	s.sendMu.Unlock()
 
 	// Register outside sendMu because recvMu precedes sendMu in lock order.
 	if needRegister {
-		s.registerSpec(spec, firstVal)
+		if err := s.registerSpec(spec, firstVal); err != nil {
+			for _, r := range reads {
+				failures[r.endpointID] = err
+			}
+			return failures
+		}
 	}
 	for i := range reads {
 		r := &reads[i]
@@ -330,6 +335,33 @@ func (s *P2PSyncer) setBatchSequencedV2(
 
 	if v := ctrl.LoggerFrom(ctx).V(logutil.TRACE); v.Enabled() {
 		v.Info("p2p-syncer: SetBatch", "key", string(key), "sent", queued, "endpoints", len(endpointIDs))
+	}
+	return s.markSequencedPartial(key, reads, hasV2Seq, failures)
+}
+
+// markSequencedPartial wraps snapshot failures in PartialPublishError for
+// endpoints whose sequence state is committed while a sequenced v2 peer is
+// connected, so the publisher still imports their fresh peer snapshots.
+// Oversized windows and failed sequence sends have no committed state and stay
+// raw, as do errors that are already partial. cur.failure keeps the raw error.
+func (s *P2PSyncer) markSequencedPartial(key fwkdl.StateKey, reads []sequencedRead, hasV2Seq bool, failures map[string]error) map[string]error {
+	if !hasV2Seq || len(failures) == 0 {
+		return failures
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	seqByEp := s.seqSent[key]
+	for i := range reads {
+		id := reads[i].endpointID
+		err, failed := failures[id]
+		if !failed || seqByEp[id] == nil {
+			continue
+		}
+		var partial *fwkdl.PartialPublishError
+		if errors.As(err, &partial) {
+			continue
+		}
+		failures[id] = &fwkdl.PartialPublishError{Err: err}
 	}
 	return failures
 }
@@ -818,7 +850,7 @@ func (t *repairTracker) addBatch(s *P2PSyncer, req *v2pb.RepairRequest, now time
 
 	t.mu.Lock()
 	t.pruneLocked(now, s.refreshInterval)
-	added := false
+	accepted := 0
 	for _, vr := range valid {
 		rk := repairKey{stateKey: key, endpointID: vr.endpointID}
 		e := t.entries[rk]
@@ -837,10 +869,15 @@ func (t *repairTracker) addBatch(s *P2PSyncer, req *v2pb.RepairRequest, now time
 			e.queued = true
 			t.queue = append(t.queue, rk)
 		}
-		added = true
+		accepted++
 	}
 	t.mu.Unlock()
-	if added {
+	if s.metricsEnabled {
+		recordRepairRequestOutcome("ignored", len(req.GetRanges())-len(valid))
+		recordRepairRequestOutcome("accepted", accepted)
+		recordRepairRequestOutcome("suppressed", len(valid)-accepted)
+	}
+	if accepted > 0 {
 		t.signal()
 	}
 }

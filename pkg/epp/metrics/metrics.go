@@ -138,6 +138,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlDispatchCycleDuration)
 		metrics.Registry.MustRegister(llmdFlowControlQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlQueueBytes)
+		metrics.Registry.MustRegister(llmdFlowControlOldestQueuedRequestAge)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasRecentWait)
 		metrics.Registry.MustRegister(llmdFlowControlReplicasLastDispatch)
@@ -147,6 +148,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		// llm_d_epp prefix only.
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
 		metrics.Registry.MustRegister(llmdUtilizationDetectorFilterFailOpenTotal)
+		metrics.Registry.MustRegister(llmdConcurrencyDetectorFilterFailOpenTotal)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorSaturation)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorCapacity)
 		metrics.Registry.MustRegister(llmdFlowControlPoolCapacityRequests)
@@ -235,6 +237,7 @@ func Reset() {
 	llmdFlowControlRequestQueueDuration.Reset()
 	llmdFlowControlQueueSize.Reset()
 	llmdFlowControlQueueBytes.Reset()
+	llmdFlowControlOldestQueuedRequestAge.Reset()
 	flowControlWaits.Lock()
 	flowControlWaits.totals = map[string]map[int]FlowControlWaitTotals{}
 	flowControlWaits.Unlock()
@@ -245,6 +248,7 @@ func Reset() {
 	llmdFlowControlPeerQueuedRequests.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
 	llmdUtilizationDetectorFilterFailOpenTotal.Reset()
+	llmdConcurrencyDetectorFilterFailOpenTotal.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
 	llmdFlowControlDetectorCapacity.Reset()
 	llmdFlowControlPoolCapacityRequests.Reset()
@@ -879,6 +883,17 @@ func SubFlowControlQueueBytes(fairnessID, priority, inferencePool, modelName, ta
 	llmdFlowControlQueueBytes.WithLabelValues(fairnessID, priority, inferencePool, modelName, targetModelName).Sub(float64(bytes))
 }
 
+// RecordFlowControlOldestQueuedRequestAge sets how long the oldest request still queued in a priority band has
+// waited; 0 when the band holds none.
+func RecordFlowControlOldestQueuedRequestAge(priority, inferencePool string, age time.Duration) {
+	llmdFlowControlOldestQueuedRequestAge.WithLabelValues(priority, inferencePool).Set(age.Seconds())
+}
+
+// DeleteFlowControlOldestQueuedRequestAge removes the gauge of a band that no longer exists.
+func DeleteFlowControlOldestQueuedRequestAge(priority, inferencePool string) {
+	llmdFlowControlOldestQueuedRequestAge.DeleteLabelValues(priority, inferencePool)
+}
+
 // RecordFlowControlPoolSaturation records the current saturation level for an inference pool
 // partitioned by pipeline stage ("prefill", "decode", or "effective").
 func RecordFlowControlPoolSaturation(inferencePool, stage string, saturation float64) {
@@ -906,6 +921,12 @@ func RecordFlowControlStaleEndpoints(detector, stage string, count int) {
 // its input unchanged because no candidate endpoint passed.
 func RecordUtilizationDetectorFilterFailOpen(detector string) {
 	llmdUtilizationDetectorFilterFailOpenTotal.WithLabelValues(detector).Inc()
+}
+
+// RecordConcurrencyDetectorFilterFailOpen counts a concurrency detector Filter call that returned
+// all candidates because none passed.
+func RecordConcurrencyDetectorFilterFailOpen(detector string) {
+	llmdConcurrencyDetectorFilterFailOpenTotal.WithLabelValues(detector).Inc()
 }
 
 // DeleteFlowControlStaleEndpointsStage removes the stale-endpoints gauge series of every

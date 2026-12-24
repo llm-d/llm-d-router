@@ -194,6 +194,27 @@ func SkipsExternalKV(body map[string]any, apiType APIType) bool {
 	}
 }
 
+// SkipsPrefixCache reports whether to assume vLLM skips prefix cache reads.
+func SkipsPrefixCache(body map[string]any, apiType APIType) bool {
+	switch apiType {
+	case APITypeVLLMGenerate:
+		v, _ := FieldValue(body, FieldSamplingParams)
+		sp, _ := v.(map[string]any)
+		// An explicit false allows cache reads even with prompt logprobs on
+		// vLLM through v0.33. Later versions limit reuse to prompt_logprob_start.
+		skip, _ := FieldValue(sp, FieldSkipReadingPrefixCache)
+		if b, ok := skip.(bool); ok {
+			return b
+		}
+		return fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
+	case APITypeCompletions, APITypeChatCompletions:
+		// Beam search computes no prompt logprobs.
+		return SkipsExternalKV(body, apiType) && !BoolFieldEnabled(body, FieldUseBeamSearch)
+	default:
+		return false
+	}
+}
+
 func fieldSet(body map[string]any, field string) bool {
 	_, set := FieldValue(body, field)
 	return set
@@ -318,9 +339,11 @@ func FieldValue(body map[string]any, field string) (any, bool) {
 		return nil, false
 	}
 	if raw, isRaw := v.(json.RawMessage); isRaw {
-		if err := json.Unmarshal(raw, &v); err != nil {
+		var decoded any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
 			return nil, true
 		}
+		return decoded, decoded != nil
 	}
 	return v, v != nil
 }
