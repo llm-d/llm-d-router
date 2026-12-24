@@ -37,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -412,6 +413,11 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 	res, err := readUnaryVLLMResponse(ctx, logger, PrefillStepName, reqCtx, resp, false)
 	if err != nil {
 		return err
+	}
+	if s.kv.Name() == kv.NIXL && res.info.FinishReason == vllmpb.FinishInfo_ABORTED && !reqcommon.NIXLHasRemoteBlockIDs(res.kvParams) {
+		logger.Info("worker finished prefill as abort without a KV handoff",
+			"endpoint", routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillEndpointHeader))
+		return prefillAborted(reqCtx)
 	}
 
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)

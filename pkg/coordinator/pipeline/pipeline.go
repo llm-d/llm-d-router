@@ -48,7 +48,7 @@ var ErrBadRequest = errors.New("bad request")
 
 // ErrServiceUnavailable marks a step failure as caused by an upstream service
 // that cannot serve the request now: no connection could reach it, it answered
-// an HTTP prefill with 503, or it aborted that prefill. Steps wrap it together
+// an HTTP prefill with 503, or it aborted a prefill. Steps wrap it together
 // with an UpstreamError naming the step, and the server answers 503 naming that
 // step's service.
 var ErrServiceUnavailable = errors.New("service unavailable")

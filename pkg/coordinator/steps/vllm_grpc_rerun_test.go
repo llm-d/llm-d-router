@@ -23,19 +23,23 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
@@ -141,6 +145,18 @@ func writeStatusInTrailers(w http.ResponseWriter, code codes.Code) {
 	w.WriteHeader(http.StatusOK)
 	_ = http.NewResponseController(w).Flush()
 	grpctest.WriteStatusTrailer(w, code, "leg failed")
+}
+
+// writeAborted answers a leg the way vLLM answers a request that it finished as
+// abort: an OK status and the given kv_transfer_params, usually none.
+func writeAborted(t *testing.T, w http.ResponseWriter, kvParams *structpb.Struct) {
+	t.Helper()
+	grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
+		Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{
+			FinishReason: vllmpb.FinishInfo_ABORTED, KvTransferParams: kvParams,
+		}},
+	})
 }
 
 // failFirst answers the first attempt of the failing phase with fail, and
@@ -312,6 +328,7 @@ func TestVLLMGRPCRerun_PrefillUnavailable(t *testing.T) {
 	}{
 		{name: "status in headers", fail: func(w http.ResponseWriter) { writeStatusInHeaders(w, codes.Unavailable) }},
 		{name: "status in trailers", fail: func(w http.ResponseWriter) { writeStatusInTrailers(w, codes.Unavailable) }},
+		{name: "aborted", fail: func(w http.ResponseWriter) { writeAborted(t, w, nil) }},
 	}
 	for _, failure := range failures {
 		t.Run(failure.name, func(t *testing.T) {
@@ -340,6 +357,57 @@ func TestVLLMGRPCRerun_PrefillUnavailable(t *testing.T) {
 
 			require.Equal(t, grpcframe.StatusOK, rec.Header().Get(http.TrailerPrefix+grpcframe.HeaderStatus))
 			require.InDelta(t, 1.0, counterValue(t, reg, stepRerunMetric, map[string]string{"step": PrefillStepName}), 1e-9)
+		})
+	}
+}
+
+func TestVLLMGRPCRerun_AbortedPrefillLogsTheEndpoint(t *testing.T) {
+	gwClient, _ := newRerunGateway(t, func(w http.ResponseWriter, _ string, _ int) {
+		w.Header().Set(routing.PrefillEndpointHeader, "192.0.2.1:8000")
+		writeAborted(t, w, nil)
+	})
+	reqCtx, _ := newRerunRequest(t, nil, true)
+	var logs strings.Builder
+	ctx := log.IntoContext(rerunTestContext(t), funcr.New(func(_, args string) { logs.WriteString(args) }, funcr.Options{}))
+
+	err := newPrefillOnlyPipeline(t, gwClient, 0).Execute(ctx, reqCtx)
+
+	require.ErrorIs(t, err, pipeline.ErrServiceUnavailable)
+	require.Contains(t, logs.String(), `"endpoint"="192.0.2.1:8000"`)
+}
+
+// An abort fails the leg only when kv-nixl gets no remote_block_ids. The other
+// connectors do not report whether decode can load the KV blocks.
+func TestVLLMGRPCRerun_KeepsAbortedPrefillThatDecodeCanUse(t *testing.T) {
+	handoff, err := structpb.NewStruct(map[string]any{"remote_block_ids": []any{7}, "remote_host": "kept"})
+	require.NoError(t, err)
+	tests := []struct {
+		name           string
+		connector      string
+		kvParams       *structpb.Struct
+		wantRemoteHost any
+	}{
+		{name: "nixl_with_remote_block_ids", connector: kv.NIXL, kvParams: handoff, wantRemoteHost: "kept"},
+		{name: "shared_storage", connector: kv.SharedStorage},
+		{name: "offloading", connector: kv.Offloading},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gwClient, gw := newRerunGateway(t, func(w http.ResponseWriter, _ string, _ int) {
+				w.Header().Set(routing.KVCachePrefillHeader, "192.0.2.1:5555") // kv-offloading fails without it
+				writeAborted(t, w, tt.kvParams)
+			})
+			step, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: tt.connector})
+			require.NoError(t, err)
+			p := pipeline.New([]pipeline.Step{step})
+			p.SetMaxStepReruns(1)
+			reqCtx, _ := newRerunRequest(t, nil, true)
+
+			require.NoError(t, p.Execute(rerunTestContext(t), reqCtx))
+
+			require.Len(t, gw.requests(gateway.PhasePrefill), 1)
+			require.True(t, reqCtx.PrefillRan)
+			require.Equal(t, tt.wantRemoteHost, reqCtx.KVTransferParams["remote_host"])
 		})
 	}
 }
