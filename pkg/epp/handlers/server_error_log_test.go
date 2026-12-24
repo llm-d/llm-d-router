@@ -84,6 +84,38 @@ func (m *replayProcessServer) Recv() (*extProcPb.ProcessingRequest, error) {
 
 func (m *replayProcessServer) Context() context.Context { return m.ctx }
 
+func BenchmarkProcessRejectedRequestEviction(b *testing.B) {
+	for _, tc := range []struct {
+		name   string
+		lookup engine.EvictionLookup
+	}{
+		{name: "disabled"},
+		{name: "enabled", lookup: &closedEvictLookup{}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       &rejectingDirector{err: errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "queue full"}},
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				EvictionLookup: tc.lookup,
+			})
+			ctx := log.IntoContext(b.Context(), logr.Discard())
+			body := []byte(`{"model":"m","prompt":"hi"}`)
+			reqs := requestMessages("/v1/completions", body, len(body))
+			b.ReportAllocs()
+			for b.Loop() {
+				reqs[1].GetRequestBody().Body = body
+				stream := &replayProcessServer{ctx: ctx, reqs: reqs}
+				if err := server.Process(stream); err != nil {
+					b.Fatal(err)
+				}
+				if len(stream.sentResponses) != 1 || stream.sentResponses[0].GetImmediateResponse().GetStatus().GetCode() != envoyTypePb.StatusCode_TooManyRequests {
+					b.Fatal("expected admission to reject the request with HTTP 429")
+				}
+			}
+		})
+	}
+}
+
 func TestProcessLogsRequestErrorOnce(t *testing.T) {
 	const validBody = `{"model":"m","prompt":"hi"}`
 

@@ -87,6 +87,15 @@ func (fds *MetricsDataSource) Dispatch(_ context.Context, ep fwkdl.Endpoint) err
 	if metrics, ok := fds.metrics[nn]; ok {
 		clone := metrics.Clone()
 		clone.UpdateTime = time.Now()
+		if clone.ScalarSamples == nil {
+			// Record the samples a real scrape of these fields writes, so scorers that
+			// require a sample from the latest scrape score the endpoint.
+			samples := fwkdl.NewScalarSampleUpdate(nil, "mock", clone.UpdateTime, 0)
+			samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, float64(clone.WaitingQueueSize))
+			samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, float64(clone.RunningRequestsSize))
+			samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, clone.KVCacheUsagePercent)
+			clone.ScalarSamples = samples.Result()
+		}
 		ep.UpdateMetrics(clone)
 		attrs := ep.GetAttributes()
 		attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.WaitingQueueSizeKey), attrmetrics.ScalarMetricValue(float64(clone.WaitingQueueSize)))

@@ -225,15 +225,25 @@ type timestampedAdapter struct{ stubAdapter }
 
 func (a timestampedAdapter) ParseMessage(msg *RawMessage) (string, string, EventBatch, error) {
 	pod, model, batch, err := a.stubAdapter.ParseMessage(msg)
-	batch.Timestamp = float64(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())
+	// Engines emit the batch timestamp as seconds since the epoch, so a date in
+	// the past has to be set in seconds to read as the past.
+	batch.Timestamp = float64(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).Unix())
 	return pod, model, batch, err
 }
 
 func processingLagCount(t *testing.T) uint64 {
 	t.Helper()
-	var m dto.Metric
-	require.NoError(t, metrics.EventsProcessingLag.(prometheus.Metric).Write(&m))
-	return m.GetHistogram().GetSampleCount()
+	// The metric is per engine and pod, so the count comes from every child.
+	ch := make(chan prometheus.Metric, 64)
+	metrics.EventsProcessingLag.Collect(ch)
+	close(ch)
+	var count uint64
+	for metric := range ch {
+		var m dto.Metric
+		require.NoError(t, metric.Write(&m))
+		count += m.GetHistogram().GetSampleCount()
+	}
+	return count
 }
 
 // Replayed batches carry the recording's original timestamps, and the

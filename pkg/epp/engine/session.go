@@ -49,6 +49,7 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
@@ -99,8 +100,9 @@ var (
 	eppOwnedHeaderList        = sets.List(eppOwnedHeaders)
 	internalRoutingHeaderList = sets.List(request.InternalRoutingHeaders)
 
-	serverSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
-	sessionTracerCache  atomic.Pointer[cachedTracer]
+	serverSpanStartOpts   = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
+	internalSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
+	sessionTracerCache    atomic.Pointer[cachedTracer]
 )
 
 type cachedTracer struct {
@@ -238,8 +240,10 @@ type BodyMode int
 
 const (
 	BodyModeStream BodyMode = iota // process each chunk (SSE, gRPC)
-	BodyModeBuffer                 // the engine needs the full body
-	BodyModeOpaque                 // forward with no copy and no parse
+	// BodyModeBuffer means the session buffers chunks until endOfStream.
+	// The adapter withholds output until io.EOF only when LengthChanges is true.
+	BodyModeBuffer
+	BodyModeOpaque // forward with no copy and no parse
 )
 
 // ResponseHeaderAction describes header mutations and body handling for a response.
@@ -329,9 +333,9 @@ type Session struct {
 	toolCallingForwardedPresent    bool
 	toolCallingForwardedComplete   bool
 	toolCallingResponseRecorded    bool
-	hasInboundToolSnapshot         bool
 	opaqueResponse                 bool
 	requestIsGRPC                  bool
+	responseStatusFromTrailer      bool
 	responseRewriteState           uint8
 }
 
@@ -349,19 +353,13 @@ func NewSession(ctx context.Context, deps SessionDeps) *Session {
 // newSession creates a Session that reads deps in place. The caller must not
 // change deps afterwards.
 func newSession(ctx context.Context, deps *SessionDeps) *Session {
-	sessCtx := ctx
-	var cancelCause context.CancelCauseFunc
-	if deps.EvictionLookup != nil {
-		sessCtx, cancelCause = context.WithCancelCause(ctx)
-	}
 	s := &Session{
 		RequestContext: requestcontrol.RequestContext{
 			EmitEndpointScores: deps.EmitEndpointScores,
 		},
-		deps:        deps,
-		ctx:         sessCtx,
-		cancelCause: cancelCause,
-		apiSurface:  reqcommon.APISurfaceUnknown,
+		deps:       deps,
+		ctx:        ctx,
+		apiSurface: reqcommon.APISurfaceUnknown,
 	}
 	s.Request = &s.req
 	s.Response = &s.resp
@@ -372,7 +370,20 @@ func newSession(ctx context.Context, deps *SessionDeps) *Session {
 // engine cancels it on eviction while response processing is active, or when
 // Close runs. Otherwise Context returns the parent context passed to NewSession.
 func (s *Session) Context() context.Context {
+	if s.deps.EvictionLookup != nil {
+		s.ensureEvictionContext()
+	}
 	return s.ctx
+}
+
+// An adapter can request Context before admission and keep it through eviction.
+func (s *Session) ensureEvictionContext() {
+	if s.cancelCause == nil {
+		s.ctx, s.cancelCause = context.WithCancelCause(s.ctx)
+		if s.closed {
+			s.cancelCause(nil)
+		}
+	}
 }
 
 // CallContext returns the context enriched by OnRequestHeaders with the request
@@ -445,12 +456,6 @@ func (s *Session) MarkRequestSent() {
 	fairnessID, priority := s.extractFairnessAndPriority()
 	s.runningRequestsGauge = metrics.TrackRunningRequest(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority)
 	s.releaseRequestBody()
-}
-
-// HasInboundToolSnapshot reports whether the request phase captured a tool-calling
-// snapshot over the inbound request body baseline.
-func (s *Session) HasInboundToolSnapshot() bool {
-	return s.hasInboundToolSnapshot
 }
 
 // ObserveForwardedResponse feeds forwarded response body bytes to the tool-calling
@@ -647,7 +652,11 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 	ctx = tracing.BeginRequestAttribution(ctx, fairnessID)
 
 	spanOpts := serverSpanStartOpts
-	if s.deps.SpanKind != 0 && s.deps.SpanKind != trace.SpanKindServer {
+	switch s.deps.SpanKind {
+	case trace.SpanKindUnspecified, trace.SpanKindServer:
+	case trace.SpanKindInternal:
+		spanOpts = internalSpanStartOpts
+	default:
 		spanOpts = []trace.SpanStartOption{trace.WithSpanKind(s.deps.SpanKind)}
 	}
 	ctx, span := sessionTracer().Start(ctx, "request", spanOpts...)
@@ -919,8 +928,9 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 	// does not fire on eviction and race with GetReason in EvictionReply or Close.
 	directorCtx := ctx
 	if hasInboundToolSnapshot {
-		s.hasInboundToolSnapshot = true
-		directorCtx = toolcalling.WithRequestSnapshot(directorCtx, inboundBody, inboundToolSnapshot)
+		// body, not inboundBody: a caller may pool the inbound buffer once this
+		// call returns, while a data producer can still read the snapshot.
+		directorCtx = toolcalling.WithRequestSnapshot(directorCtx, body, inboundToolSnapshot)
 	}
 	s.SkipResponseProcessing = parseResult.SkipResponseProcessing
 	updated, err := s.deps.Director.HandleRequest(directorCtx, &s.RequestContext, parseResult.Body)
@@ -955,7 +965,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 			LocalReply: &LocalReply{
 				StatusCode: s.AnswerStatus,
 				GRPCCode:   codes.FailedPrecondition,
-				Headers:    s.withCorrelationHeaders(nil),
+				Headers:    s.withCorrelationHeaders(s.AnswerHeaders),
 			},
 		}, nil
 	}
@@ -967,6 +977,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 			// custom Director registered an entry anyway, without binding cancel.
 			s.deps.EvictionLookup.Deregister(s.Request.ID)
 		} else {
+			s.ensureEvictionContext()
 			s.evictionBound = true
 			s.deps.EvictionLookup.BindCancel(s.Request.ID, s.cancelOnEviction)
 		}
@@ -1410,7 +1421,11 @@ func (s *Session) OnResponseTrailers(_ context.Context, trailers map[string]stri
 	if grpcStatus := trailers[grpcframe.HeaderStatus]; grpcStatus != "" {
 		s.ResponseGRPCStatus = grpcStatus
 		if grpcStatus != grpcframe.StatusOK {
+			wasEmpty := s.responseStatusCode == ""
 			s.setGRPCStatusError(grpcStatus)
+			if wasEmpty {
+				s.responseStatusFromTrailer = s.responseStatusCode != ""
+			}
 		}
 	}
 }
@@ -1470,6 +1485,19 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		}
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
+		// SGLang's gRPC stream reports a failure after its headers in a
+		// GenerateStreamItem error item, and its grpc-status can stay OK.
+		// vLLM's gRPC messages reuse the item's field numbers, so only SGLang
+		// streams are scanned. A buffered body is parsed after the trailers, so
+		// the item's status replaces the one a grpc-status trailer set.
+		if s.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() && len(parseBytes) > 0 &&
+			(s.responseStatusCode == "" || (s.responseStatusFromTrailer && !s.evicted)) {
+			if status := sglangwire.StreamErrorStatus(parseBytes); status != 0 {
+				s.ResponseStreamErrorStatus = status
+				s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+				s.responseStatusFromTrailer = false
+			}
+		}
 	}
 
 	if err != nil {

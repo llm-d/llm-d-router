@@ -45,6 +45,9 @@ Backend selection:
 - **`estimate`** (default): tokenizer-free byte-packing, with no model and no service.
   EPP selects `estimate` when no backend is set, and creates it automatically when
   plugins consume `TokenizedPrompt` without declaring a `token-producer`.
+  A request whose parser reports `truncate_prompt_tokens` (including a Responses
+  `truncation` other than `"disabled"`) gets no estimated token IDs, since only
+  a render yields the tokens vLLM keeps; its multimodal features are kept.
 - **`passthrough`**: passes through exact token IDs already carried by the request
   (pre-tokenized Generate, Embeddings, token-array Completions, and
   `kv_transfer_params.prompt_token_ids`). It requires no model name and no render
