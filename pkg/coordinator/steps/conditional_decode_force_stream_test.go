@@ -48,7 +48,7 @@ var condForcedFrames = []string{
 
 // condLossyFrame carries a field the reassembler drops, so a forced attempt
 // that streams it falls back.
-const condLossyFrame = `{"id":"c","choices":[{"index":0,"delta":{"reasoning":"think"}}]}`
+const condLossyFrame = `{"id":"c","choices":[{"index":0,"delta":{"refusal":"no"}}]}`
 
 // condCall records one request the conditional-decode upstream received.
 type condCall struct {

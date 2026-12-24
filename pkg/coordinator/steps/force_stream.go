@@ -102,6 +102,8 @@ const (
 // error_ceiling) rather than failing a conforming reply.
 var errForceStreamCeiling = errors.New("force-stream: buffered response exceeded its reserved budget")
 
+var errForceStreamBudget = errors.New("force-stream: no buffer space for additional chat fields")
+
 // errForceStreamOversize marks a Responses forced reply whose terminal frame did
 // not fit even the reservation plus the request body size, the allowance that
 // covers the generated text plus the request fields (tools, instructions, schema,
@@ -125,16 +127,8 @@ var errForceStreamUnreadable = errors.New("force-stream: upstream stream unreada
 // than return a truncated reply as a 200. It is handled like errForceStreamUnreadable.
 var errForceStreamTruncated = errors.New("force-stream: upstream stream ended before a terminal marker")
 
-// errForceStreamLossyFrame marks a stream that carried data the reassembler does
-// not fold: a chat delta field beyond role and content (reasoning, tool_calls,
-// refusal), a choice or frame field outside the folded set (token_ids returned
-// alongside text, routed_experts, prompt_token_ids), a non-text Messages block, or
-// a choice index past the declared n. forceStreamLossy diverts a request that
-// declares such a feature up front, but a server-side default (a reasoning parser,
-// routed experts) emits these with no request-side signal. Detecting it on the
-// frame falls back to the pass-through, which preserves the data, rather than
-// dropping it from a forced reply. Nothing has reached the client, so it is
-// handled like errForceStreamUnreadable.
+// errForceStreamLossyFrame marks a stream carrying data the reassembler
+// cannot preserve, such as tool calls or server-enabled routed experts.
 var errForceStreamLossyFrame = errors.New("force-stream: stream carried data the reassembler drops; falling back to pass-through")
 
 // errForceStreamAborted marks an incremental reply that failed after it began
@@ -372,12 +366,9 @@ func (b *forceStreamBudget) reservationFor(n, tokenLimit int64, hasLimit bool) (
 	return n*perChoice + forceStreamBaseOverheadBytes, true
 }
 
-// holdsOneFrame reports whether an incremental reply of shape with n choices
-// sends all its content as it folds, holding at most one frame
-// (forceStreamFrameBytes) of it: a single-choice chat, text, or generate reply,
-// and a Messages reply. With several choices the choices after the first are
-// held until the stream ends, and a Responses reply arrives whole in its
-// terminal frame, so those reserve the buffered estimate.
+// holdsOneFrame reports whether incremental delivery can start with one frame.
+// Extra chat fields reserve space as they arrive. Later choices and the
+// terminal Responses object require the buffered estimate up front.
 func holdsOneFrame(shape sseShape, n int) bool {
 	switch shape {
 	case sseShapeMessages:
@@ -389,7 +380,7 @@ func holdsOneFrame(shape sseShape, n int) bool {
 	}
 }
 
-// frameReservation is what an incremental reply that holds one frame reserves:
+// frameReservation is the initial reservation for an incremental reply:
 // the content it accumulates before sending, up to forceStreamFrameBytes, and the
 // fold state kept beside it (the reply envelope and usage block, and the streamed
 // choice's overhead). The reply never holds more than a buffered one would, so a
@@ -451,8 +442,7 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	// would let a stream of small frames relay without bound. The buffered
 	// estimate is that bound. A declared estimate past the per-request cap,
 	// which buffered delivery refuses as fallback_unbounded, is instead bounded
-	// by the cap: an incremental reply holds one frame rather than the body, so
-	// it can serve within the cap.
+	// by the cap for incremental delivery.
 	ceiling := generated
 	if !ok {
 		ceiling = budget.perRequestMax
@@ -463,8 +453,6 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	if incremental {
 		n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
 		if incremental = holdsOneFrame(shape, n); incremental {
-			// The reply sends its first content as it folds and a frame at a time after
-			// that, so it holds at most one frame of content whatever its token limit.
 			generated, ok = budget.frameReservation(generated, ok), true
 		}
 	}
@@ -506,6 +494,8 @@ func forceStreamFallbackResult(err error) (result string, ok bool) {
 		return "", false
 	case errors.Is(err, errForceStreamOversize):
 		return coordmetrics.ForceStreamResultFallbackOversize, true
+	case errors.Is(err, errForceStreamBudget):
+		return coordmetrics.ForceStreamResultFallbackBudget, true
 	case errors.Is(err, errForceStreamUnreadable):
 		return coordmetrics.ForceStreamResultFallbackUnreadable, true
 	case errors.Is(err, errForceStreamLossyFrame):
@@ -533,6 +523,20 @@ type forceStreamSizes struct {
 	ceiling  int64
 }
 
+// The first chat string can drain as it arrives. Interleaved fields wait
+// until that string closes, so reserve their space in frame-sized steps.
+func (s *forceStreamSizes) reserveChatBuffer(budget *forceStreamBudget, step string, held int64) error {
+	if held <= s.reserved || s.reserved >= s.ceiling {
+		return nil
+	}
+	extra := min(s.ceiling-s.reserved, max(forceStreamFrameBytes, held-s.reserved))
+	if !budget.tryReserve(step, extra) {
+		return errForceStreamBudget
+	}
+	s.reserved += extra
+	return nil
+}
+
 // executeForceStream sends the forced body upstream, reassembles the streamed
 // frames into one non-streaming reply, and writes that reply to the client. It
 // releases sizes.reserved, the whole reservation, on every exit; sizes.ceiling
@@ -552,7 +556,7 @@ type forceStreamSizes struct {
 // a failure, not a forced success (see writeForcedResponse).
 func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, budget *forceStreamBudget, incremental bool,
 	sizes forceStreamSizes, leg forceStreamLeg, reqCtx *pipeline.RequestContext, shape sseShape, bodySegments [][]byte, parity *parityCheck) error {
-	defer budget.release(leg.step, sizes.reserved)
+	defer func() { budget.release(leg.step, sizes.reserved) }()
 
 	headers := forceStreamHeaders(reqCtx)
 	for k, v := range leg.headers {
@@ -608,13 +612,11 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 	upstreamHeader := resp.Header
 	var reply *incrementalReply
 	var onFrame func() error
-	// The caller decided incremental: only a reply that holds one frame is
-	// delivered incrementally, since with several choices the later ones are
-	// held until the stream ends and an early send would commit the response
-	// without lowering the reservation.
 	if incremental {
 		reply = newIncrementalReply(reqCtx.ResponseWriter, upstreamHeader, reassembler)
-		onFrame = reply.flush
+		onFrame = func() error {
+			return reply.flush(budget, leg.step, &sizes)
+		}
 	}
 	err = scanForcedResponse(resp.Body, reassembler, sizes, onFrame)
 	if reply != nil && reply.committed {
@@ -634,6 +636,8 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 			// serves the reply rather than failing a conforming request; nothing
 			// reached the client, so the fallback is available here as it is for
 			// oversize.
+		case errors.Is(err, errForceStreamBudget):
+			// The additional fields exceeded the remaining shared budget.
 		case errors.Is(err, errForceStreamOversize):
 			// The step records fallback_oversize and runs its pass-through.
 		case errors.Is(err, errForceStreamLossyFrame):
@@ -670,18 +674,8 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 // thinking off; enabled and adaptive both let the model emit thinking blocks.
 const thinkingTypeDisabled = "disabled"
 
-// forceStreamLossy reports whether a request should not be force-streamed: its
-// reply would carry fields the reassembler does not fold, or the forced streaming
-// request would not be served as the client's request is. The chat and text
-// shapes fold only generated text, so a request that may produce tool calls,
-// function calls, logprobs, returned token ids, or chat reasoning content takes
-// the pass-through to keep them, as does one with prompt_logprobs or beam search. The Messages shape folds
-// only text content blocks, so a request declaring tools or turning thinking on
-// takes the pass-through to keep its tool_use or thinking blocks (a server-side
-// block the request does not declare is caught on the frame instead). The generate
-// shape folds only token ids and finish reasons, so it is lossy when
-// sampling_params requests logprobs or prompt_logprobs. The responses shape emits
-// the upstream object verbatim, keeping those fields, so it is not lossy.
+// forceStreamLossy reports whether the request asks for fields the reassembler
+// cannot preserve or options the engine handles differently when streaming.
 func forceStreamLossy(shape sseShape, body map[string]any) bool {
 	if shape == sseShapeMessages {
 		if tools, ok := reqcommon.FieldValue(body, reqcommon.FieldTools); ok {
@@ -738,7 +732,7 @@ func forceStreamLossy(shape sseShape, body map[string]any) bool {
 	}
 	// Resolve each field through reqcommon.FieldValue, not a bare type assertion:
 	// the coordinator decodes only an allow-list of request fields and leaves the
-	// rest (tools, logprobs, reasoning) as json.RawMessage, which an assertion would
+	// rest (tools, logprobs) as json.RawMessage, which an assertion would
 	// miss, defeating the gate.
 	if tools, ok := reqcommon.FieldValue(body, reqcommon.FieldTools); ok {
 		if arr, ok := tools.([]any); ok && len(arr) > 0 {
@@ -760,27 +754,6 @@ func forceStreamLossy(shape sseShape, body map[string]any) bool {
 			// On the legacy Completions API logprobs is a count, and the field's
 			// presence (including the value 0) requests the sampled token's logprob.
 			return true
-		}
-	}
-	// vLLM emits chat reasoning as delta.reasoning, folded into
-	// message.reasoning, which the reassembler drops. The mode is
-	// activated by chat_template_kwargs.enable_thinking (or a boolean thinking,
-	// for the DeepSeek V3.1 and Granite 3.2 templates) or by reasoning_effort,
-	// so a chat request carrying either keeps its reasoning via the pass-through.
-	if shape == sseShapeChat {
-		if kw, ok := reqcommon.FieldValue(body, reqcommon.FieldChatTemplateKwargs); ok {
-			if kwargs, ok := kw.(map[string]any); ok {
-				for _, field := range []string{reqcommon.FieldEnableThinking, reqcommon.FieldChatTemplateThinking} {
-					if thinking, ok := kwargs[field].(bool); ok && thinking {
-						return true
-					}
-				}
-			}
-		}
-		if effort, ok := reqcommon.FieldValue(body, reqcommon.FieldReasoningEffort); ok {
-			if s, ok := effort.(string); ok && s != "" {
-				return true
-			}
 		}
 	}
 	return false
@@ -1039,22 +1012,27 @@ func newIncrementalReply(w http.ResponseWriter, upstreamHeader http.Header, r *s
 
 // flush sends the first content piece as soon as it folds, and later pieces
 // once a frame of content has accumulated.
-func (ir *incrementalReply) flush() error {
+func (ir *incrementalReply) flush(budget *forceStreamBudget, step string, sizes *forceStreamSizes) error {
 	// Encode every frame so the bytes the reply holds sit in the buffer. The gate
 	// measures the encoded bytes: encoding/json escapes <, > and & to six bytes
 	// each, so the decoded content would understate what the reply holds and the
 	// reservation accounts for.
 	ir.stream.drain(false)
-	if len(ir.stream.e.buf) == 0 {
-		return nil
+	n := len(ir.stream.e.buf)
+	send := n > 0 && (!ir.committed || n >= forceStreamFrameBytes)
+	if c := ir.stream.r.choices[0]; c != nil && len(c.otherFields) > 0 {
+		held := ir.stream.r.bufferedBytes()
+		if !send {
+			held += int64(n)
+		}
+		if err := sizes.reserveChatBuffer(budget, step, held); err != nil {
+			return err
+		}
 	}
-	// The first piece goes out as soon as it folds, so the client sees the reply
-	// start at the first content byte rather than after a whole frame; later
-	// pieces wait for a frame.
-	if ir.committed && len(ir.stream.e.buf) < forceStreamFrameBytes {
-		return nil
+	if send {
+		return ir.write()
 	}
-	return ir.write()
+	return nil
 }
 
 // finish encodes the rest of a committed reply after a complete stream and

@@ -268,12 +268,11 @@ pipeline:
   # server has no local-prefill path, so a fallback could not recompute the
   # prompt, and every request takes the pass-through, counted
   # fallback_unsupported.
-  # Warning: when the model server adds a field the reassembler drops by
-  # default (a reasoning parser that emits reasoning the request did not ask
-  # for), every forced request falls back after one upstream attempt,
-  # counted fallback_lossy_frame; with a one-shot KV handoff (kv-nixl,
-  # kv-offloading) each decode fallback also recomputes the prompt. Leave
-  # force_stream off for such a model.
+  # Leave force_stream off for models that always send unsupported fields
+  # such as routed_experts. A field detected before the response commits
+  # triggers a second upstream attempt (fallback_lossy_frame). With a
+  # one-shot KV handoff (kv-nixl, kv-offloading), each decode fallback also
+  # recomputes the prompt.
   # Setting these keys under decode or conditional-decode params fails
   # config load. The two sizes and the delivery below are validated with
   # force_stream off too, so an invalid value fails config load either way.
@@ -298,11 +297,10 @@ pipeline:
   # force_stream_delivery selects how a forced reply reaches the client. It
   # applies to HTTP replies; the gRPC vllm.Inference GenerateStream merge
   # returns one response and cannot deliver incrementally, so that path
-  # ignores it. Only a reply that holds one frame is delivered
-  # incrementally: a single-choice chat, completions or generate reply, or a
-  # Messages reply. A reply with several choices holds its later choices
-  # until the stream ends, and a Responses reply arrives whole, so both are
-  # written as buffered delivery writes them.
+  # ignores it. Single-choice chat, completions and generate replies and
+  # Messages replies can stream incrementally. Replies with several choices
+  # hold their later choices until the stream ends. A Responses reply
+  # arrives whole. Both use buffered delivery.
   # buffered (default) holds the whole reply and writes it once the
   # upstream stream ends, with its Content-Length. incremental sends the
   # first content as soon as it folds, so the client sees the reply start at
@@ -313,11 +311,13 @@ pipeline:
   # connection is aborted and the request is counted error_after_commit.
   # Both deliveries write the same bytes for a reply within buffered
   # delivery's estimate.
-  # A reply delivered incrementally reserves one frame (16KiB) and its
-  # envelope from the buffer, whatever its token limit, and is never
-  # refused as fallback_unbounded. The scanner accepts upstream lines up to
-  # the relayed-content ceiling, as buffered delivery does; a frame past the
-  # ceiling falls back before the commit and aborts the connection after it.
+  # Incremental delivery initially reserves up to one frame (16KiB) and
+  # its envelope. Chat streams the first non-empty string among content,
+  # reasoning and reasoning_content. Other strings wait until the stream
+  # ends and reserve additional buffer space as needed.
+  # The scanner accepts upstream lines up to the relayed-content ceiling.
+  # A frame past the ceiling triggers a fallback before the commit and
+  # aborts the connection after it.
   # env: COORDINATOR_PIPELINE_FORCE_STREAM_DELIVERY
   # force_stream_delivery: buffered
 

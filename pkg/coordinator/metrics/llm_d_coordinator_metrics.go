@@ -234,7 +234,7 @@ var (
 					"fallback_unbounded (the reply estimate exceeds the per-request cap: a declared token limit too large for it, or an n whose per-choice overhead alone exceeds it; an incremental reply that holds one frame reserves that frame instead and is not refused this way), "+
 					"fallback_unsupported (declined before any upstream call: the request declares a field the reassembler drops, the engine would not serve it as a stream, "+
 					"or, on the decode step, the kv-sglang connector, whose decode server cannot recompute a prompt on fallback), "+
-					"fallback_lossy_frame (a streamed frame carried a field the reassembler drops, such as reasoning from a server-side parser, so the request is re-sent after one upstream attempt; "+
+					"fallback_lossy_frame (a streamed frame carried a field the reassembler drops, such as routed_experts, so the request is re-sent after one upstream attempt; "+
 					"with a one-shot KV handoff the decode pod recomputes the prompt), "+
 					"fallback_oversize (Responses completed frame larger than the reservation plus the request body), "+
 					"fallback_unreadable (upstream 200 but a stream it could not parse), "+
