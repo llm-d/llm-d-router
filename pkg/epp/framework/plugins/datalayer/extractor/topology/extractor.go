@@ -92,7 +92,8 @@ type TopologyExtractor struct {
 	// downstream readers.
 	slot *fwkdl.Slot[*attrtopology.Topology]
 
-	// mu guards endpoints and hostnames.
+	// mu guards endpoints and hostnames. Both handlers hold it across Topology
+	// writes so that neither overwrites the other's update with stale values.
 	mu sync.Mutex
 	// endpoints maps pod identity to all live Endpoints for that pod.
 	// Outer key: {Name, Namespace}; inner key: endpoint NamespacedName.
@@ -185,9 +186,10 @@ func podKey(meta *fwkdl.EndpointMetadata) types.NamespacedName {
 
 // endpointHandler handles endpoint lifecycle events.
 //
-// With hostnameLabel set: extracts the label value and writes the Topology attribute.
-// Without hostnameLabel: maintains the endpoint map for Pod notification lookups,
-// and stamps the attribute immediately if a hostname is already cached.
+// With hostnameLabel set: extracts the label value, writes the Topology attribute,
+// and drops the endpoint from the map used for Pod notification lookups.
+// Without hostnameLabel: adds the endpoint to that map, and stamps the attribute
+// immediately if a hostname is already cached.
 type endpointHandler struct {
 	ext *TopologyExtractor
 }
@@ -218,8 +220,6 @@ func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) 
 	epKey := meta.GetID()
 	attrs := event.Endpoint.GetAttributes()
 
-	// Held across the attribute write so that a concurrent Pod notification
-	// cannot overwrite it with values derived from the previous labels.
 	h.ext.mu.Lock()
 	defer h.ext.mu.Unlock()
 
