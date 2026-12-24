@@ -21,10 +21,10 @@ import (
 	"maps"
 )
 
-// InjectIncludeUsage asks a streamed chat or completions request for the
-// trailing usage frame when the client did not. It reports whether it added the
-// option; the caller then drops that frame from the response so the client's
-// stream stays as requested. invalid is true when the client sent a
+// InjectIncludeUsage asks a streamed chat, completions or vLLM generate request
+// for the trailing usage frame when the client did not. It reports whether it
+// added the option; the caller then drops that frame from the response so the
+// client's stream stays as requested. invalid is true when the client sent a
 // stream_options that is not an object: the body is left as it is for the
 // worker to judge, and nothing is injected. Responses and Messages streams carry
 // usage on their own terminal events.
@@ -33,7 +33,7 @@ func InjectIncludeUsage(body map[string]any, stream bool, apiType APIType) (inje
 		return false, false
 	}
 	switch apiType {
-	case APITypeChatCompletions, APITypeCompletions:
+	case APITypeChatCompletions, APITypeCompletions, APITypeVLLMGenerate:
 	default:
 		return false, false
 	}
@@ -41,19 +41,15 @@ func InjectIncludeUsage(body map[string]any, stream bool, apiType APIType) (inje
 	if present && !ok {
 		return false, true
 	}
-	// vLLM coerces non-boolean values such as "true" or 1, so a value that is
-	// not a JSON bool is left for the worker to read rather than overwritten.
-	if include, ok := options[FieldIncludeUsage]; ok && include != nil {
-		if include, isBool := include.(bool); !isBool || include {
-			return false, false
-		}
+	if BoolFieldEnabled(options, FieldIncludeUsage) {
+		return false, false
 	}
 	// vLLM reports usage on every chunk when include_usage and
 	// continuous_usage_stats are both set. A client that sent only the latter
 	// gets no usage; adding include_usage would put a usage block in each of
 	// its content chunks, which cannot be dropped, so nothing is injected
 	// rather than reshaping the stream.
-	if continuous, ok := options[FieldContinuousUsageStats]; ok && continuous != nil && continuous != false {
+	if BoolFieldEnabled(options, FieldContinuousUsageStats) {
 		return false, false
 	}
 	// A copy, since the client's stream_options object can be shared with

@@ -91,6 +91,14 @@ func TestInjectIncludeUsage(t *testing.T) {
 			wantOptions: map[string]any{FieldContinuousUsageStats: true},
 		},
 		{
+			name:         "vllm_generate_without_stream_options",
+			body:         map[string]any{},
+			stream:       true,
+			apiType:      APITypeVLLMGenerate,
+			wantInjected: true,
+			wantOptions:  map[string]any{FieldIncludeUsage: true},
+		},
+		{
 			name:        "include_usage_the_worker_coerces_is_left_alone",
 			body:        map[string]any{FieldStreamOptions: map[string]any{FieldIncludeUsage: "true"}},
 			stream:      true,
@@ -111,6 +119,14 @@ func TestInjectIncludeUsage(t *testing.T) {
 			apiType:      APITypeChatCompletions,
 			wantInjected: true,
 			wantOptions:  map[string]any{FieldIncludeUsage: true, FieldContinuousUsageStats: false},
+		},
+		{
+			name:         "null_continuous_usage",
+			body:         map[string]any{FieldStreamOptions: map[string]any{FieldContinuousUsageStats: nil}},
+			stream:       true,
+			apiType:      APITypeChatCompletions,
+			wantInjected: true,
+			wantOptions:  map[string]any{FieldIncludeUsage: true, FieldContinuousUsageStats: nil},
 		},
 		{
 			name:    "non-streaming request",

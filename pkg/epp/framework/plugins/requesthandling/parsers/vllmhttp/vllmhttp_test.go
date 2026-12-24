@@ -563,17 +563,31 @@ func TestVllmHTTPParser_RequestStreamUsage(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			requester, ok := fwkrh.Parser(NewVllmHTTPParser()).(fwkrh.StreamUsageRequester)
-			if !ok {
-				t.Fatal("VllmHTTPParser does not implement StreamUsageRequester")
-			}
-			got, changed := requester.RequestStreamUsage(tt.path, tt.payload)
+			got, changed := NewVllmHTTPParser().RequestStreamUsage(tt.path, tt.payload)
 			if changed != tt.wantChanged {
 				t.Errorf("RequestStreamUsage() changed = %v, want %v", changed, tt.wantChanged)
 			}
-			if diff := cmp.Diff(tt.want, map[string]any(got.(fwkrequest.PayloadMap))); diff != "" {
+			m, ok := got.(fwkrequest.PayloadMap)
+			if !ok {
+				t.Fatalf("RequestStreamUsage() payload = %T, want PayloadMap", got)
+			}
+			if diff := cmp.Diff(tt.want, map[string]any(m)); diff != "" {
 				t.Errorf("RequestStreamUsage() payload mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestVllmHTTPParser_ParseResponse_GenerateStreamUsage(t *testing.T) {
+	chunk := []byte("data: {\"request_id\":\"r\",\"output_mode\":\"tokens\",\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}\n\ndata: [DONE]\n\n")
+	got, err := NewVllmHTTPParser().ParseResponse(context.Background(), chunk, map[string]string{"content-type": "text/event-stream"}, true)
+	if err != nil {
+		t.Fatalf("ParseResponse() error = %v", err)
+	}
+	if got == nil || got.Usage == nil {
+		t.Fatal("ParseResponse() did not read usage from the final generate frame")
+	}
+	if got.Usage.PromptTokens != 2 || got.Usage.CompletionTokens != 1 {
+		t.Errorf("ParseResponse() usage = %+v, want 2 prompt and 1 completion tokens", got.Usage)
 	}
 }

@@ -143,8 +143,7 @@ func (p *VllmHTTPParser) RequestStreamUsage(requestPath string, payload request.
 	if err != nil {
 		return payload, false
 	}
-	// The generate stream ends with the same usage-only frame as completions.
-	injected, _ := reqcommon.InjectIncludeUsage(m, stream, reqcommon.APITypeCompletions)
+	injected, _ := reqcommon.InjectIncludeUsage(m, stream, reqcommon.APITypeVLLMGenerate)
 	return m, injected
 }
 
