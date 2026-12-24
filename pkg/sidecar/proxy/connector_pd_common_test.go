@@ -123,7 +123,7 @@ func TestConcurrentPDCancellation(t *testing.T) {
 			body := []byte(`{"input_ids":[1]}`)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, bytes.NewReader(body)).WithContext(ctx)
 			before := snapshotStageMetrics(t)
-			s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil, false)
+			s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil, pdResponsePassthrough)
 			require.NotErrorIs(t, ctx.Err(), context.DeadlineExceeded, "decode must not wait for the client deadline")
 
 			// net/http cancels the request context after the handler returns.
@@ -225,7 +225,7 @@ func TestRunConcurrentPDRelaysPrefillError(t *testing.T) {
 			body := []byte(`{"input_ids":[1]}`)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, bytes.NewReader(body)).WithContext(ctx)
 			rec := httptest.NewRecorder()
-			s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil, false)
+			s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil, pdResponsePassthrough)
 
 			require.NoError(t, ctx.Err(), "decode must be cancelled before the client deadline")
 			assert.Equal(t, tt.status, rec.Code)
@@ -313,7 +313,7 @@ func TestRunConcurrentPDPrefillTimeout(t *testing.T) {
 			rec := httptest.NewRecorder()
 			before := snapshotStageMetrics(t)
 			s.runConcurrentPD(stampFailedStage(rec, summary), req, body, body, prefillHost,
-				constants.KVConnectorMooncake, tt.streaming, nil, nil, false)
+				constants.KVConnectorMooncake, tt.streaming, nil, nil, pdResponsePassthrough)
 
 			require.NoError(t, ctx.Err(), "decode must not wait for the client deadline")
 			assert.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
@@ -388,7 +388,7 @@ func runConcurrentPDAgainst(ctx context.Context, t *testing.T, prefill *heldPref
 	before := snapshotStageMetrics(t)
 	func() {
 		defer func() { require.Equal(t, wantPanic, recover()) }()
-		s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefill.host(), constants.KVConnectorMooncake, false, nil, nil, false)
+		s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefill.host(), constants.KVConnectorMooncake, false, nil, nil, pdResponsePassthrough)
 	}()
 
 	prefill.requireCancelled(t)
@@ -527,7 +527,7 @@ func TestRunConcurrentPDDiscardsSuccessfulHTTPPrefill(t *testing.T) {
 			})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathSGLangGenerate, nil)
-			s.runConcurrentPD(rec, req, nil, nil, "prefill:8000", constants.KVConnectorSGLang, streaming, nil, nil, false)
+			s.runConcurrentPD(rec, req, nil, nil, "prefill:8000", constants.KVConnectorSGLang, streaming, nil, nil, pdResponsePassthrough)
 			require.NoError(t, ctx.Err())
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.Equal(t, "decode", rec.Body.String())
@@ -564,7 +564,7 @@ func TestRunConcurrentPDRejectsOversizedHTTPError(t *testing.T) {
 			}))
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathSGLangGenerate, nil)
-			s.runConcurrentPD(rec, req, nil, nil, "prefill:8000", constants.KVConnectorSGLang, streaming, nil, nil, false)
+			s.runConcurrentPD(rec, req, nil, nil, "prefill:8000", constants.KVConnectorSGLang, streaming, nil, nil, pdResponsePassthrough)
 			require.NoError(t, ctx.Err())
 			require.Equal(t, http.StatusBadGateway, rec.Code)
 			require.NotContains(t, rec.Body.String(), "upstream")
@@ -615,7 +615,7 @@ func TestConcurrentPDNonStreamingUsageHoldWriteFailure(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					s.runConcurrentPD(errWriter{}, req, body, body, prefillHost, constants.KVConnectorMooncake, false, nil, nil, true)
+					s.runConcurrentPD(errWriter{}, req, body, body, prefillHost, constants.KVConnectorMooncake, false, nil, nil, pdResponseCachedTokens)
 				}()
 
 				close(prefillReady)

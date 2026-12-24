@@ -733,7 +733,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
 		reqcommon.SetSegmentedBody(prefillReq, psegs)
 		reqcommon.SetSegmentedBody(decodeReq, dsegs)
-	}, nil, false)
+	}, nil, pdResponsePassthrough)
 }
 
 type vllmSequentialPDLeg struct {
