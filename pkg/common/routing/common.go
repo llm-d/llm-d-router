@@ -102,14 +102,15 @@ const (
 	// tells the EPP the prefill endpoint succeeded, which a successful response
 	// alone does not: decode can answer before prefill runs or completes. Only
 	// failures known before the response is written name their stage: prefill
-	// and encode failures, and the concurrent-dispatch decode abort, which
-	// writes the response itself. A decode failure observed after the response
-	// is on the wire carries StageNone or StageNonePrefilled. A sidecar that
-	// predates the header writes no header at all, which tells the EPP it
-	// cannot attribute the status. The sidecar drops any value the model server
-	// set, so only the sidecar marks stages. The EPP strips the header before
-	// the response reaches the client. This comment and docs/disaggregation.md
-	// are the contract; other mentions point here.
+	// and encode failures, the concurrent-dispatch decode abort, which writes
+	// the response itself, and a decode that sends no response headers within
+	// the sidecar's --decode-header-timeout. A decode failure observed after
+	// the response is on the wire carries StageNone or StageNonePrefilled. A
+	// sidecar that predates the header writes no header at all, which tells the
+	// EPP it cannot attribute the status. The sidecar drops any value the model
+	// server set, so only the sidecar marks stages. The EPP strips the header
+	// before the response reaches the client. This comment and
+	// docs/disaggregation.md are the contract; other mentions point here.
 	FailedStageHeader = "x-llm-d-failed-stage"
 
 	// Names of the disaggregated stages, used as the sidecar's stage labels and

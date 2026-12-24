@@ -129,12 +129,24 @@ groups:
         stability: development
         annotations:
           go.name: LLMDEPPFilterFilteredEndpoints
+      - id: llm_d.epp.filter.non_sticky_ttft_ms
+        type: double
+        brief: "The lowest estimated TTFT among the endpoints below the affinity threshold and below maxColdKVCacheUsage, or among all endpoints below the affinity threshold when none is below maxColdKVCacheUsage, in milliseconds."
+        stability: development
+        annotations:
+          go.name: LLMDEPPFilterNonStickyTTFTMs
       - id: llm_d.epp.filter.sticky_endpoints
         type: int
         brief: "The number of endpoints meeting the affinity threshold."
         stability: development
         annotations:
           go.name: LLMDEPPFilterStickyEndpoints
+      - id: llm_d.epp.filter.sticky_ttft_ms
+        type: double
+        brief: "The lowest estimated TTFT among the endpoints meeting the affinity threshold, in milliseconds."
+        stability: development
+        annotations:
+          go.name: LLMDEPPFilterStickyTTFTMs
       - id: llm_d.epp.filter.ttft_penalty_ms
         type: double
         brief: "The TTFT penalty the load gate measured, in milliseconds."
@@ -365,6 +377,12 @@ groups:
         stability: development
         annotations:
           go.name: LLMDKVCacheBlocksFound
+      - id: llm_d.kv_cache.events.apply_lag_seconds
+        type: double
+        brief: "Seconds between the engine creating a KV event batch and the indexer applying it."
+        stability: development
+        annotations:
+          go.name: LLMDKVCacheEventsApplyLagSeconds
       - id: llm_d.kv_cache.events.event_count
         type: int
         brief: "KV cache event batch count."
@@ -454,6 +472,18 @@ groups:
         stability: development
         annotations:
           go.name: LLMDKVCacheIndexEvictPodEntryCount
+      - id: llm_d.kv_cache.index.freshness.max_age_seconds
+        type: double
+        brief: "Age in seconds of the newest applied KV event for the least recently updated candidate pod."
+        stability: development
+        annotations:
+          go.name: LLMDKVCacheIndexFreshnessMaxAgeSeconds
+      - id: llm_d.kv_cache.index.freshness.top_pod_age_seconds
+        type: double
+        brief: "Age in seconds of the newest applied KV event for the top-scoring pod."
+        stability: development
+        annotations:
+          go.name: LLMDKVCacheIndexFreshnessTopPodAgeSeconds
       - id: llm_d.kv_cache.index.lookup.block_count
         type: int
         brief: "KV cache index lookup block count."

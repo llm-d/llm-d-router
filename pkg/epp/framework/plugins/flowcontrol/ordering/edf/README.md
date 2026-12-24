@@ -25,12 +25,9 @@ This policy inspects the following attributes of the request item:
 - **Logical Enqueue Time**: Used as the arrival timestamp and as a tie-breaker.
 - **Effective TTL**: Used to calculate the absolute deadline.
 
-## Behavior and Queue Pairing
+## Queue Ordering
 
-Unlike FCFS, this policy **requires** specific queue capabilities to function correctly.
-
-- **Required Capability:** `CapabilityPriorityConfigurable` (e.g., a heap-based priority queue).
-- This policy cannot be paired with a simple FIFO list queue because it must maintain items in a sorted order that changes as new items arrive with different deadlines.
+All flows use the `container/heap`-backed `PriorityQueue`, which places resumed items (`FlowControlRequest.Resumed() == true`) ahead of fresh items and orders items within each tier using `edf-ordering-policy`.
 
 ## Configuration
 

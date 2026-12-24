@@ -67,6 +67,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
@@ -203,6 +204,10 @@ type Director struct {
 	// See docs/flow-control-eviction.md.
 	requestEvictor *eviction.RequestEvictor
 
+	// spanKind is the kind of the request_orchestration span. Zero selects
+	// trace.SpanKindServer.
+	spanKind trace.SpanKind
+
 	// poolName is the inference_pool label on per-request metrics. It must match the name the
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
 	poolName string
@@ -238,7 +243,11 @@ func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *RequestCon
 // It always returns the requestContext even in the error case, as the request context is used in error handling.
 func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (_ *RequestContext, err error) {
 	tracer := tracing.Tracer("llm-d-router/pkg/epp/requestcontrol")
-	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(trace.SpanKindServer))
+	spanKind := d.spanKind
+	if spanKind == trace.SpanKindUnspecified {
+		spanKind = trace.SpanKindServer
+	}
+	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(spanKind))
 	// An error while admitting (admission controller, candidate lookup, screeners, Admitter plugins)
 	// is the admission rejection. Later failures leave the decision as admitted.
 	admitting := false
@@ -1340,10 +1349,10 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 		if u, ok := err.(interface{ Unwrap() []error }); ok && len(u.Unwrap()) == 1 {
 			var e errcommon.Error
 			if errors.As(err, &e) {
-				return reqCtx, e
+				return reqCtx, d.withImmediateResponseHeaders(ctx, reqCtx, e)
 			}
 		}
-		return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: err.Error()}
+		return reqCtx, d.withImmediateResponseHeaders(ctx, reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: err.Error()})
 	}
 
 	if primaryRankByHeader {
@@ -1380,15 +1389,16 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 	if routing.IsConditionalDecode(reqCtx.SchedulingRequest.Headers) {
 		decision, handled := reqCtx.SchedulingRequest.GetAttribute(fwkrh.ConditionalDecodeHandledAttributeKey)
 		if !handled {
-			return reqCtx, errcommon.Error{
+			return reqCtx, d.withImmediateResponseHeaders(ctx, reqCtx, errcommon.Error{
 				Code: errcommon.PreconditionFailed,
 				Msg:  "conditional-decode request received but no gate plugin is configured",
-			}
+			})
 		}
 		if decision == fwkrh.ConditionalDecodeMiss {
 			// An answered request is not forwarded, so it is not tracked for eviction.
 			reqCtx.AnswerStatus = http.StatusNoContent
 			reqCtx.AnswerReason = AnswerReasonCacheMiss
+			reqCtx.AnswerHeaders = d.collectImmediateResponseHeaders(ctx, reqCtx.SchedulingRequest, reqCtx.TargetPod)
 			return reqCtx, nil
 		}
 	}
@@ -1422,6 +1432,12 @@ func sidecarRouted(headers map[string]string) bool {
 // Must be called before the Director serves traffic.
 func (d *Director) SetRequestEvictor(re *eviction.RequestEvictor) {
 	d.requestEvictor = re
+}
+
+// SetSpanKind sets the kind of the request_orchestration span. Must be called
+// before the Director serves traffic.
+func (d *Director) SetSpanKind(kind trace.SpanKind) {
+	d.spanKind = kind
 }
 
 func (d *Director) toSchedulerEndpoints(endpoints []fwkdl.Endpoint) []fwksched.Endpoint {
@@ -1619,6 +1635,7 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 			loggerDebug.Info("Completed running PreRequest plugin successfully", "plugin", name)
 		}
 	}
+	prefixmetrics.RecordOutcomes(request, schedulingResult, d.requestControlPlugins.preRequestPlugins)
 	return errors.Join(errs...)
 }
 
@@ -1697,6 +1714,8 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 	// their own keys count as missing in turn. The errors are returned joined.
 	// Once the request's context is done, no further producer is started.
 	var errs []error
+	logger := log.FromContext(ctx)
+	var scopeBuf datalayer.ScopeBuffer
 	markMissing := func(p fwkrh.DataProducer) {
 		for key := range p.Produces() {
 			missing[key.String()] = struct{}{}
@@ -1712,7 +1731,7 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 			markMissing(p)
 			continue
 		}
-		if err := dataProducerPluginsWithTimeout(ctx, extensionPoint, producerTimeout(p), []fwkrh.DataProducer{p}, request, endpoints); err != nil {
+		if err := dataProducerPluginsWithTimeout(ctx, logger, extensionPoint, producerTimeout(p), &scopeBuf, []fwkrh.DataProducer{p}, request, endpoints); err != nil {
 			errs = append(errs, err)
 			if ctx.Err() != nil {
 				break
@@ -1845,6 +1864,46 @@ func (d *Director) runResponseHeaderPlugins(ctx context.Context, request *fwksch
 			loggerDebug.Info("Completed running ResponseReceived plugin successfully", "plugin", name)
 		}
 	}
+}
+
+// collectImmediateResponseHeaders invokes every ResponseHeaderProcessor that
+// opts into ImmediateResponseHeaderProcessor to stamp headers for a response
+// the EPP sends itself after scheduling picks targetEndpoint.
+func (d *Director) collectImmediateResponseHeaders(ctx context.Context, request *fwksched.InferenceRequest, targetEndpoint *fwkdl.EndpointMetadata) map[string]string {
+	if targetEndpoint == nil || len(d.requestControlPlugins.responseReceivedPlugins) == 0 {
+		return nil
+	}
+	var headers map[string]string
+	logger := log.FromContext(ctx)
+	for _, plugin := range d.requestControlPlugins.responseReceivedPlugins {
+		processor, ok := plugin.(fwkrh.ImmediateResponseHeaderProcessor)
+		if !ok {
+			continue
+		}
+		if headers == nil {
+			headers = make(map[string]string)
+		}
+		// Violations dropped: ImmediateResponseHeader has no error return.
+		scopedRequest, _ := datalayer.ScopeRequest(logger, fwkrh.ResponseReceivedExtensionPoint, plugin, request)
+		processor.ImmediateResponseHeader(ctx, scopedRequest, headers, targetEndpoint)
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
+}
+
+// withImmediateResponseHeaders merges headers stamped by opt-in
+// ImmediateResponseHeaderProcessor plugins into e without overwriting the
+// error's own headers or mutating e.Headers in place.
+func (d *Director) withImmediateResponseHeaders(ctx context.Context, reqCtx *RequestContext, e errcommon.Error) errcommon.Error {
+	stamped := d.collectImmediateResponseHeaders(ctx, reqCtx.SchedulingRequest, reqCtx.TargetPod)
+	if len(stamped) == 0 {
+		return e
+	}
+	maps.Copy(stamped, e.Headers)
+	e.Headers = stamped
+	return e
 }
 
 // releaseProducerState calls RequestAbandoned on every DataProducer and RequestHeaderProcessor
