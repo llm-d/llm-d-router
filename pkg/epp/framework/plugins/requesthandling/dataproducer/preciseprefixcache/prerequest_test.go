@@ -671,6 +671,30 @@ func TestPreRequest_GPUMissWithoutProduceState(t *testing.T) {
 	assert.Zero(t, gpuMissTokens(t, name, prefixmetrics.GPUMissFiltered))
 }
 
+// The outcome names the default key that the producer publishes under, so that a pull
+// decided from that key counts for this producer.
+func TestPreRequest_OutcomeAliasMatchKey(t *testing.T) {
+	for name, key := range map[string]plugin.DataKey{
+		"precise-aliased": attrprefix.PrefixCacheMatchInfoDataKey,
+		"precise-own-key": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
+			p.EnableDefaultKeyAlias(key)
+
+			endpoint := freshEndpoints()[0]
+			endpoint.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(1, 2, testBlockSize))
+			req := tokenizedRequest("req-alias-match-key", 2*testBlockSize)
+			require.NoError(t, p.PreRequest(ctx, req, primaryWithScored("default", endpoint, endpoint)))
+
+			outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
+			require.True(t, ok)
+			assert.Equal(t, key, outcome.AliasMatchKey)
+		})
+	}
+}
+
 func TestProduceThenPreRequest_ReadsOnlySelectedMatchInfo(t *testing.T) {
 	for _, scenario := range []string{"decode", "prefill", "no-scored-candidates", "missing-selected-match"} {
 		t.Run(scenario, func(t *testing.T) {

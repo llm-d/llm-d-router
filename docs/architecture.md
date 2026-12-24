@@ -457,6 +457,9 @@ DataProducer:
   Creation is transitive, since an auto-created producer can itself require a data key with a default,
   and is bounded by the number of distinct default producers. Startup fails if a required data key is
   still unproduced when creation stops.
+- A `precise-prefix-cache-producer` that is the only configured producer of `PrefixCacheMatchInfo`
+  [also serves its default name](../pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/README.md),
+  so no `approx-prefix-cache-producer` is created.
 
 ### Available plugins
 
