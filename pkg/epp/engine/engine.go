@@ -18,6 +18,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -110,6 +111,7 @@ type Engine struct {
 	featureGates                     []string
 	watchConfigFile                  bool
 	started                          atomic.Bool
+	configSnapshot                   atomic.Pointer[json.RawMessage] // redacted; set by New and after each applied reload
 }
 
 // NewWithDependencies wraps already-assembled Endpoint Picker dependencies in an Engine.
@@ -359,6 +361,41 @@ func (e *Engine) startCrossReplica() {
 	}
 }
 
+// CloseCrossReplicaSyncers gives syncers up to one second to notify peers.
+// Call it after requests drain and before canceling the serving context.
+func CloseCrossReplicaSyncers(handle fwkplugin.Handle) {
+	if handle == nil {
+		return
+	}
+	servingCtx := handle.Context()
+	if servingCtx == nil || servingCtx.Err() != nil {
+		return
+	}
+	// Data layer and flow control may use separate syncers. Give both the
+	// same shutdown window even when one has an unresponsive peer.
+	ctx, cancel := context.WithTimeout(servingCtx, time.Second)
+	defer cancel()
+	plugins := handle.GetAllPlugins()
+	done := make(chan struct{}, len(plugins))
+	pending := 0
+	for _, p := range plugins {
+		if closer, ok := p.(fwkdl.CrossReplicaCloser); ok {
+			pending++
+			go func() {
+				closer.Close(ctx)
+				done <- struct{}{}
+			}()
+		}
+	}
+	for range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 func (e *Engine) runConfigWatcher(ctx context.Context) error {
 	var profiles []configapiv1.SchedulingProfile
 	if e.rawConfig != nil {
@@ -373,6 +410,7 @@ func (e *Engine) runConfigWatcher(ctx context.Context) error {
 		PluginHandle:        e.PluginHandle(),
 		Scheduler:           e.reloadableScheduler,
 		DecisionRecorder:    e.decisionRecorder,
+		OnReload:            e.publishReloadedConfig,
 	})
 }
 

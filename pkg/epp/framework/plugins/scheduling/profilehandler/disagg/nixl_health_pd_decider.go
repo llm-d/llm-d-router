@@ -301,13 +301,23 @@ func (d *NixlHealthPDDecider) declining(ctx context.Context, endpoint scheduling
 		return declining
 	}
 	d.mu.RUnlock()
-	return d.observe(ctx, id, float64(value), now)
+	return d.observe(ctx, endpoint, now)
 }
 
 // observe records a changed counter value, or the end of a decline, and
 // reports whether remote prefill is declined for the endpoint.
-func (d *NixlHealthPDDecider) observe(ctx context.Context, id fwkdl.ID, value float64, now time.Time) bool {
+func (d *NixlHealthPDDecider) observe(ctx context.Context, endpoint scheduling.Endpoint, now time.Time) bool {
+	id := endpoint.GetMetadata().ID
 	d.mu.Lock()
+	// A value read before the lock can be older than the value another request
+	// recorded, and would be taken for a restart, or after a restart for new
+	// failures.
+	counter, ok := attrmetrics.ReadScalarMetricValue(endpoint, attrmetrics.NixlFailedTransfersDataKey)
+	if !ok {
+		d.mu.Unlock()
+		return false
+	}
+	value := float64(counter)
 	f, seen := d.endpoints[id]
 	if !seen {
 		f = &transferFailures{lastValue: value}

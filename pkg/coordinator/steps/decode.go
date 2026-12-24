@@ -250,7 +250,11 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 	case reqcommon.APITypeVLLMGenerate:
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeCompletions:
-		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
+		if reqCtx.SGLangHTTPPrefillStream != nil && s.kv.Name() == kv.SGLang {
+			maps.Copy(reqCtx.Body, kvParams)
+		} else {
+			reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
+		}
 		if forwardsCompletionsTokenIDs(reqCtx) {
 			reqCtx.Body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}

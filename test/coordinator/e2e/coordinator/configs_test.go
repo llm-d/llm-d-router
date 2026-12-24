@@ -74,6 +74,75 @@ var coordinatorConfigNIXLGenerateMMPayload = mustReplace(
 	coordinatorConfigNIXLGenerate, "timeout: 60s\n    - type: encode",
 	"timeout: 60s\n        mm_payload: none\n    - type: encode")
 
+// coordinatorConfigTokenizeOnce is the non-disaggregated tokenize-once
+// pipeline: render tokenizes the request and decode sends the rendered token
+// IDs to one pod with no KV transfer.
+var coordinatorConfigTokenizeOnce = withPipeline(`  kv_connector: kv-none
+  steps:
+    - type: render
+      params:
+        address: "http://vllm-render.${RENDER_NAMESPACE}.svc:${VLLM_RENDER_PORT}"
+        timeout: 60s
+    - type: decode
+      params:
+        forward_prompt_token_ids: true
+`)
+
+// coordinatorConfigPassthrough has no steps, so the coordinator registers no
+// inference route and forwards every request to a decode pod.
+var coordinatorConfigPassthrough = withPipeline("  steps: []\n")
+
+// withPipeline returns coordinatorConfigNIXL with its pipeline section
+// replaced by body.
+func withPipeline(body string) string {
+	head, _, found := strings.Cut(coordinatorConfigNIXL, "pipeline:\n")
+	if !found {
+		panic("coordinator config: base no longer contains a pipeline section")
+	}
+	return head + "pipeline:\n" + body
+}
+
+// routerEPPBlock is the cmd/router epp block. The engine reads routerEPPConfig
+// from the router-config ConfigMap that createRouter builds.
+const routerEPPBlock = `epp:
+  config_file: /etc/router/epp-config.yaml
+  pool_name: ` + poolNameBase + `
+  pool_namespace: "${NAMESPACE}"
+  allow_experimental_plugins: true
+  # log_level 5 also runs the engine at TRACE, which logs every endpoint's
+  # metrics on each refresh. 250ms keeps the router log readable and still
+  # refreshes several times within the 2s metrics staleness threshold.
+  refresh_metrics_interval: 250ms
+`
+
+// routerConfigFor converts a coordinator config into a cmd/router config. It
+// removes the gateway block, which cmd/router rejects because it dials the
+// worker pods itself, and adds routerEPPBlock. The router serves plain HTTP
+// with an unauthenticated metrics endpoint, as the gateway and the EPP of the
+// other topologies do.
+func routerConfigFor(coordinatorConfig string) string {
+	head, rest, found := strings.Cut(coordinatorConfig, "\ngateway:\n")
+	if !found {
+		panic("coordinator config: no gateway section")
+	}
+	_, pipeline, found := strings.Cut(rest, "\npipeline:\n")
+	if !found {
+		panic("coordinator config: no pipeline section after the gateway section")
+	}
+	head = mustReplace(head, "server:\n", "server:\n  secure_serving: false\n  metrics_endpoint_auth: false\n  enable_endpoints_api: true\n")
+	return head + "\n" + routerEPPBlock + "\npipeline:\n" + pipeline
+}
+
+// Converting every spec config at initialization makes a base-config edit
+// that breaks routerConfigFor fail every E2E_GATEWAY lane, not only the router.
+var _ = []string{
+	routerConfigFor(coordinatorConfigNIXL),
+	routerConfigFor(coordinatorConfigNIXLGenerate),
+	routerConfigFor(coordinatorConfigNIXLGenerateMMPayload),
+	routerConfigFor(coordinatorConfigTokenizeOnce),
+	routerConfigFor(coordinatorConfigPassthrough),
+}
+
 // mustReplace is strings.Replace that fails at initialization when old is
 // absent from s, so a base-config edit cannot silently turn a derived config
 // into the base and leave a spec exercising the wrong pipeline.
@@ -144,6 +213,12 @@ schedulingProfiles:
     weight: 1
   - pluginRef: max-score-picker
 `
+
+// routerEPPConfig is eppConfig with the default strip sanitization policy. Under
+// strip, the transfer params and the rendered token IDs reach the workers only
+// when the engine accepts the trust token that cmd/router stamps on every
+// pipeline call.
+var routerEPPConfig = mustReplace(eppConfig, "  bodyFieldsSanitizationPolicy: trustCaller\n", "")
 
 // The 3-EPP topology (E2E_EPP_TOPOLOGY=3epp) runs one role-scoped EPP per phase,
 // each backing its own role-scoped InferencePool. Because a role-scoped EPP only

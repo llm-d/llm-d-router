@@ -214,6 +214,27 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			p2p.raw = raw
 			r = cloneRequestWithBody(r.Context(), r, raw)
 		}
+		if prefillHostPort != "" && apiType == reqcommon.APITypeCompletions && s.oneKVTransferPerRequest() {
+			raw, parsed, ok := s.requestBody(r, w, p2p)
+			if !ok {
+				return
+			}
+			p2p.raw, p2p.body = raw, parsed
+			r = cloneRequestWithBody(r.Context(), r, raw)
+			if n := reqcommon.PromptCount(parsed); n > 1 {
+				logger.V(logging.DEBUG).Info("skip disaggregated prefill: one KV transfer cannot serve several prompts", "prompts", n)
+				span.SetAttributes(
+					semconv.LLMDPDProxyDisaggregationUsed(false),
+					semconv.LLMDPDProxyReason("multiple_prompts"),
+				)
+				// The EPP chose the pull source for the prefill pod.
+				p2p.source = nil
+				prefillHostPort = ""
+				route.path = metricsutil.DisaggPathDecodeOnly
+				route.prefiller = ""
+			}
+		}
+
 		if p2p.source != nil {
 			span.SetAttributes(semconv.LLMDPDProxyKVCacheSource(p2p.source.String()))
 		}

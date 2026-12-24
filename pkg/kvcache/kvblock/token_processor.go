@@ -28,8 +28,6 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/fxamacker/cbor/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-
-	"github.com/llm-d/llm-d-router/pkg/common/collections"
 )
 
 // defaultBlockSize is the default number of tokens per block.
@@ -289,20 +287,30 @@ func hashXXH64(h *xxhash.Digest, parent uint64, tokens []uint32, extras []MMHash
 	return h.Sum64()
 }
 
-// prefixHashes returns a slice of uint64 hashes.
-// extraFeatures must be the same length as tokenChunks (callers guarantee this).
+// prefixHashes returns one block hash per chunk. Chunk i is
+// tokens[i*stride : i*stride+chunkLen], so callers never need to materialize
+// the intermediate [][]uint32. A nil tokens slice with numChunks > 0 hashes
+// an empty chunk, used for the bigram format separator. A nil extraFeatures
+// slice means every chunk has no features; a non-nil one must have at least
+// numChunks entries (callers validate the exact length).
 func (db *chunkedTokenDatabase) prefixHashes(
-	parentHash uint64, tokenChunks [][]uint32, extraFeatures []*BlockExtraFeatures,
-	digest *xxhash.Digest,
-) []uint64 {
+	parentHash uint64, tokens []uint32, numChunks, chunkLen, stride int,
+	extraFeatures []*BlockExtraFeatures, digest *xxhash.Digest,
+) []BlockHash {
 	prefix := parentHash
-	hashes := make([]uint64, len(tokenChunks))
-	for i, chunk := range tokenChunks {
+	hashes := make([]BlockHash, numChunks)
+	for i := 0; i < numChunks; i++ {
+		var chunk []uint32
+		if tokens != nil {
+			chunk = tokens[i*stride : i*stride+chunkLen]
+		}
 		var extras []MMHash
-		if f := extraFeatures[i]; f != nil {
-			extras = f.MMHashes
-			if f.CacheSalt != "" {
-				extras = append(slices.Clip(extras), MMHash{Hash: f.CacheSalt})
+		if extraFeatures != nil {
+			if f := extraFeatures[i]; f != nil {
+				extras = f.MMHashes
+				if f.CacheSalt != "" {
+					extras = append(slices.Clip(extras), MMHash{Hash: f.CacheSalt})
+				}
 			}
 		}
 		switch {
@@ -313,7 +321,7 @@ func (db *chunkedTokenDatabase) prefixHashes(
 		default:
 			prefix = db.hash(prefix, chunk, extras)
 		}
-		hashes[i] = prefix
+		hashes[i] = BlockHash(prefix)
 	}
 	return hashes
 }
@@ -323,31 +331,16 @@ func (db *chunkedTokenDatabase) BlockSize() int {
 	return db.BlockSizeTokens
 }
 
-// chunkTokens splits the input slice of tokens into chunks of size blockSize.
-func (db *chunkedTokenDatabase) chunkTokens(tokens []uint32) [][]uint32 {
-	bs := db.BlockSizeTokens
-	var chunks [][]uint32
-	for i := 0; i < len(tokens); i += bs {
-		end := i + bs
-		if end > len(tokens) {
-			break // no partial blocks
-		}
-
-		chunks = append(chunks, tokens[i:end])
-	}
-
-	return chunks
-}
-
 // TokensToKVBlockKeys converts tokens into kv_block.Keys.
 func (db *chunkedTokenDatabase) TokensToKVBlockKeys(
 	parentKey BlockHash, tokens []uint32, modelName string,
 	extraFeatures []*BlockExtraFeatures,
 ) ([]BlockHash, error) {
-	chunks := db.chunkTokens(tokens)
-	keys, err := db.chunksToKVBlockKeys(parentKey, chunks, modelName, extraFeatures, 0)
+	bs := db.BlockSizeTokens
+	keys, err := db.chunksToKVBlockKeys(
+		parentKey, tokens, len(tokens)/bs, bs, bs, modelName, extraFeatures, 0)
 	if err != nil {
-		return nil, fmt.Errorf("%w (blockSizeTokens=%d, tokens=%d)", err, db.BlockSizeTokens, len(tokens))
+		return nil, fmt.Errorf("%w (blockSizeTokens=%d, tokens=%d)", err, bs, len(tokens))
 	}
 	return keys, nil
 }
@@ -360,11 +353,9 @@ func (db *chunkedTokenDatabase) TokensToBigramKVBlockKeys(
 	if blockSize <= 0 {
 		return nil, fmt.Errorf("bigram block size must be greater than 0, got %d", blockSize)
 	}
-	chunks := make([][]uint32, 0, max(0, (len(tokens)-1)/blockSize))
-	for i := 0; blockSize < len(tokens)-i; i += blockSize {
-		chunks = append(chunks, tokens[i:i+blockSize+1])
-	}
-	keys, err := db.chunksToKVBlockKeys(parentKey, chunks, modelName, extraFeatures, blockSize)
+	keys, err := db.chunksToKVBlockKeys(
+		parentKey, tokens, max(0, (len(tokens)-1)/blockSize), blockSize+1, blockSize,
+		modelName, extraFeatures, blockSize)
 	if err != nil {
 		return nil, fmt.Errorf("%w (blockSizeTokens=%d, tokens=%d)", err, blockSize, len(tokens))
 	}
@@ -372,10 +363,10 @@ func (db *chunkedTokenDatabase) TokensToBigramKVBlockKeys(
 }
 
 func (db *chunkedTokenDatabase) chunksToKVBlockKeys(
-	parentKey BlockHash, chunks [][]uint32, modelName string,
-	extraFeatures []*BlockExtraFeatures, bigramBlockSize int,
+	parentKey BlockHash, tokens []uint32, numChunks, chunkLen, stride int,
+	modelName string, extraFeatures []*BlockExtraFeatures, bigramBlockSize int,
 ) ([]BlockHash, error) {
-	if len(chunks) == 0 {
+	if numChunks == 0 {
 		return nil, nil
 	}
 
@@ -395,20 +386,15 @@ func (db *chunkedTokenDatabase) chunksToKVBlockKeys(
 				{Hash: "sglang-bigram"},
 				{Hash: strconv.Itoa(bigramBlockSize)},
 			}}}
-			currentParentHash = db.prefixHashes(currentParentHash, [][]uint32{nil}, format, digest)[0]
+			currentParentHash = uint64(db.prefixHashes(
+				currentParentHash, nil, 1, 0, 0, format, digest)[0])
 		}
 	}
 
-	if extraFeatures == nil {
-		extraFeatures = make([]*BlockExtraFeatures, len(chunks))
-	} else if len(extraFeatures) != len(chunks) {
+	if extraFeatures != nil && len(extraFeatures) != numChunks {
 		return nil, fmt.Errorf("extraFeatures length %d does not match token chunk count %d",
-			len(extraFeatures), len(chunks))
+			len(extraFeatures), numChunks)
 	}
 
-	ph := db.prefixHashes(currentParentHash, chunks, extraFeatures, digest)
-
-	return collections.SliceMap(ph, func(hashVal uint64) BlockHash {
-		return BlockHash(hashVal)
-	}), nil
+	return db.prefixHashes(currentParentHash, tokens, numChunks, chunkLen, stride, extraFeatures, digest), nil
 }

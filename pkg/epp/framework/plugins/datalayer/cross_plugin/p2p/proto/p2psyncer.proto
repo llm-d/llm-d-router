@@ -37,6 +37,7 @@ message SyncRequest {
     SnapshotBatch snapshot = 2;
     Heartbeat heartbeat = 3;
     SequenceBatch sequence = 4;
+    Leaving leaving = 5;
   }
 }
 
@@ -105,3 +106,6 @@ message RepairRequest {
   string state_key = 1;
   repeated RepairRange ranges = 2;
 }
+
+// Leaving ends the stream and withdraws all state for the replica in Hello.
+message Leaving {}
