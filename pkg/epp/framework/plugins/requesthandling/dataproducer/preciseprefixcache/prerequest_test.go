@@ -53,7 +53,7 @@ import (
 var nameSeq atomic.Int64
 
 // uniqueName returns a plugin name no earlier test run has used, so tests that
-// read the process-wide prediction metrics start from empty series under -count.
+// read the process-wide prefix metrics start from empty series under -count.
 func uniqueName(base string) string {
 	return fmt.Sprintf("%s-%d", base, nameSeq.Add(1))
 }
