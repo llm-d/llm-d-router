@@ -109,8 +109,8 @@ type BlockExtraFeatures struct {
 	CacheSalt string
 }
 
-// CacheSaltKey marks an extra-keys entry as the request cache salt, for engines
-// whose events report the salt apart from multimodal items.
+// CacheSaltKey marks an extra-keys entry as the request cache salt. An engine
+// adapter sets it when it can tell the salt from a multimodal identifier.
 type CacheSaltKey string
 
 // MMContinuation reports whether a block's first MM entry continues the item
