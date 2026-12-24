@@ -120,7 +120,8 @@ func newDetector(name string, cfg config, logger logr.Logger) *detector {
 		"failOpen", !cfg.failClosed,
 		"endpointOverrides", len(cfg.endpointOverrides),
 		"engineCapacityExtractorName", cfg.engineCapacityExtractorName,
-		"dynamicBudget", cfg.dynamicBudget)
+		"dynamicBudget", cfg.dynamicBudget,
+		"countUpstreamRequests", cfg.countUpstreamRequests)
 
 	if cfg.headroom > 1.0 {
 		pluginLogger.Info("Unusually high headroom configured; verify value is a fraction, not a percentage",
@@ -374,6 +375,9 @@ func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 // either dimension is reflected in the pool signal; the aggregate ratios cover
 // endpoints whose capacity exceeds the average.
 //
+// With countUpstreamRequests, the aggregate request ratio also counts the requests in
+// flight on the endpoints set by flowcontrol.WithUpstreamEndpoints.
+//
 // The inflight counts are read from the InFlightLoad attribute, which the
 // InFlightLoadProducer increments at dispatch and decrements on request
 // completion, so the signal already reflects completions with no scrape lag.
@@ -443,21 +447,30 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		}
 	}
 
+	reqTotal := reqInflight + pendingDispatches
+	if d.config.countUpstreamRequests {
+		for _, e := range flowcontrol.UpstreamEndpointsFromContext(ctx) {
+			if e != nil {
+				reqTotal += d.getLoad(e.GetAttributes()).Requests
+			}
+		}
+	}
+
 	switch d.config.mode {
 	case modeHybrid:
 		if endpointCount == 0 {
 			return 1.0
 		}
 		// The aggregate ratios cover endpoints whose capacity exceeds the average, and the
-		// request ratio also counts pending dispatches. With uniform capacities the token
-		// ratio never exceeds the per-endpoint average.
+		// request ratio also counts pending dispatches and upstream requests. With uniform
+		// capacities the token ratio never exceeds the per-endpoint average.
 		return max(
 			hybridSatSum/float64(endpointCount),
-			ratio(reqInflight+pendingDispatches, reqCapacity),
+			ratio(reqTotal, reqCapacity),
 			ratio(tokInflight, tokCapacity),
 		)
 	default:
-		return ratio(reqInflight+pendingDispatches, reqCapacity)
+		return ratio(reqTotal, reqCapacity)
 	}
 }
 

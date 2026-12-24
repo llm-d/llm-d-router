@@ -1527,11 +1527,13 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleEncodePrefillDecode}),
 				}
 
-				prefill, decode := new(Processor).partitionEndpoints(endpoints)
+				prefill, decode, prefillOnly := new(Processor).partitionEndpoints(endpoints)
 				assert.Equal(t, []fwkdl.Endpoint{endpoints[0], endpoints[1], endpoints[3], endpoints[4]}, prefill,
 					"prefill should contain RolePrefill, RoleEncodePrefill, RolePrefillDecode and RoleEncodePrefillDecode")
 				assert.Equal(t, []fwkdl.Endpoint{endpoints[2], endpoints[3], endpoints[4]}, decode,
 					"decode should contain RoleDecode, RolePrefillDecode and RoleEncodePrefillDecode")
+				assert.Equal(t, []fwkdl.Endpoint{endpoints[0], endpoints[1]}, prefillOnly,
+					"prefillOnly should contain RolePrefill and RoleEncodePrefill")
 			})
 
 			t.Run("interleaved_endpoints_come_last_in_each_bucket", func(t *testing.T) {
@@ -1545,7 +1547,7 @@ func TestProcessor(t *testing.T) {
 				// A detector that adds float64 ratios in slice order depends on this order.
 				// utilization-detector at queue depth threshold 5 reports 1.0 for depths 3, 7, 7, 3
 				// and 0.9999999999999999 for 3, 3, 7, 7.
-				prefill, decode := new(Processor).partitionEndpoints(endpoints)
+				prefill, decode, _ := new(Processor).partitionEndpoints(endpoints)
 				assert.Equal(t, []fwkdl.Endpoint{endpoints[1], endpoints[0]}, prefill)
 				assert.Equal(t, []fwkdl.Endpoint{endpoints[2], endpoints[0]}, decode)
 			})
@@ -1559,7 +1561,7 @@ func TestProcessor(t *testing.T) {
 					fwkdl.NewEndpoint(nil, nil),                       // nil metadata gets defaulted by NewEndpoint
 				}
 
-				prefill, decode := new(Processor).partitionEndpoints(endpoints)
+				prefill, decode, _ := new(Processor).partitionEndpoints(endpoints)
 				assert.Empty(t, prefill)
 				assert.Len(t, decode, 4, "all unlabeled endpoints should land in decode")
 			})
@@ -1572,7 +1574,7 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: ""}),
 				}
 
-				prefill, decode := new(Processor).partitionEndpoints(endpoints)
+				prefill, decode, _ := new(Processor).partitionEndpoints(endpoints)
 				assert.Empty(t, prefill)
 				assert.Empty(t, decode)
 			})
@@ -1583,7 +1585,7 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleEncode}),
 				}
 
-				prefill, decode := new(Processor).partitionEndpoints(endpoints)
+				prefill, decode, _ := new(Processor).partitionEndpoints(endpoints)
 				assert.Empty(t, prefill)
 				assert.Empty(t, decode)
 			})
@@ -1595,14 +1597,14 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RolePrefill}),
 				}
 
-				prefill, decode := new(Processor).partitionEndpoints(endpoints)
+				prefill, decode, _ := new(Processor).partitionEndpoints(endpoints)
 				assert.Len(t, prefill, 1)
 				assert.Empty(t, decode)
 			})
 
 			t.Run("should return empty slices for empty input", func(t *testing.T) {
 				t.Parallel()
-				prefill, decode := new(Processor).partitionEndpoints(nil)
+				prefill, decode, _ := new(Processor).partitionEndpoints(nil)
 				assert.Empty(t, prefill)
 				assert.Empty(t, decode)
 			})
@@ -1828,13 +1830,18 @@ func TestProcessor(t *testing.T) {
 
 				// Track which endpoints each Saturation call receives.
 				var calls [][]string
+				var upstream [][]string
 				var stages []string
-				h.saturationDetector.SaturationFunc = func(ctx context.Context, endpoints []fwkdl.Endpoint) float64 {
+				rolesOf := func(endpoints []fwkdl.Endpoint) []string {
 					roles := make([]string, 0, len(endpoints))
 					for _, ep := range endpoints {
 						roles = append(roles, ep.GetMetadata().Labels[bylabel.RoleLabel])
 					}
-					calls = append(calls, roles)
+					return roles
+				}
+				h.saturationDetector.SaturationFunc = func(ctx context.Context, endpoints []fwkdl.Endpoint) float64 {
+					calls = append(calls, rolesOf(endpoints))
+					upstream = append(upstream, rolesOf(flowcontrol.UpstreamEndpointsFromContext(ctx)))
 					stages = append(stages, flowcontrol.SaturationStageFromContext(ctx))
 					return 0.2
 				}
@@ -1847,6 +1854,8 @@ func TestProcessor(t *testing.T) {
 				assert.ElementsMatch(t, []string{bylabel.RolePrefill, bylabel.RolePrefillDecode}, calls[0])
 				// Decode pool: decode + interleaved
 				assert.ElementsMatch(t, []string{bylabel.RoleDecode, bylabel.RolePrefillDecode}, calls[1])
+				assert.Equal(t, [][]string{{}, {bylabel.RolePrefill}}, upstream,
+					"only the decode call should carry upstream endpoints, without the interleaved ones")
 			})
 
 			t.Run("should behave like monolithic when no role labels exist", func(t *testing.T) {

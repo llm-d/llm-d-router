@@ -61,12 +61,13 @@ func (f *filteringDetector) Filter(_ context.Context, _ *fwksched.InferenceReque
 }
 
 // fakeDetector returns a fixed saturation, or a per-stage one when byStage is
-// set, and records the pool size and stage of every call.
+// set, and records the pool size, stage and upstream endpoints of every call.
 type fakeDetector struct {
 	saturation float64
 	byStage    map[string]float64
 	poolSizes  []int
 	stages     []string
+	upstream   [][]string
 }
 
 func (f *fakeDetector) TypedName() fwkplugin.TypedName {
@@ -77,6 +78,12 @@ func (f *fakeDetector) Saturation(ctx context.Context, endpoints []fwkdl.Endpoin
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	f.poolSizes = append(f.poolSizes, len(endpoints))
 	f.stages = append(f.stages, stage)
+	upstreamEndpoints := flowcontrol.UpstreamEndpointsFromContext(ctx)
+	upstream := make([]string, 0, len(upstreamEndpoints))
+	for _, ep := range upstreamEndpoints {
+		upstream = append(upstream, ep.GetMetadata().ID.Name)
+	}
+	f.upstream = append(f.upstream, upstream)
 	if v, ok := f.byStage[stage]; ok {
 		return v
 	}
@@ -466,6 +473,16 @@ func TestPoolSaturationByStage(t *testing.T) {
 	decode := withRole(makeEndpoint("d1", 0, 9000), bylabel.RoleDecode)
 	both := withRole(makeEndpoint("pd1", 0, 9000), bylabel.RolePrefillDecode)
 	encode := withRole(makeEndpoint("e1", 0, 9000), bylabel.RoleEncode)
+
+	t.Run("only the decode stage carries the prefill-only endpoints as upstream", func(t *testing.T) {
+		resetMetrics()
+		det := &fakeDetector{saturation: 0.1}
+		p := mustNew(t, validConfig(), det)
+
+		require.NoError(t, p.Admit(context.Background(), sheddableRequest(), []fwksched.Endpoint{prefill, decode, both}))
+		assert.Equal(t, []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode}, det.stages)
+		assert.Equal(t, [][]string{{}, {"p1"}}, det.upstream)
+	})
 
 	t.Run("saturated prefill tier sheds despite idle decode tier", func(t *testing.T) {
 		resetMetrics()

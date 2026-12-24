@@ -157,6 +157,21 @@ func TestConcurrencyDetectorFactory(t *testing.T) {
 			wantError:  true,
 		},
 		{
+			name:       "valid count upstream requests",
+			configJSON: []byte(`{"countUpstreamRequests": true}`),
+			wantError:  false,
+		},
+		{
+			name:       "count upstream requests rejected in tokens mode",
+			configJSON: []byte(`{"concurrencyMode": "tokens", "countUpstreamRequests": true}`),
+			wantError:  true,
+		},
+		{
+			name:       "count upstream requests rejected with dynamic budget",
+			configJSON: []byte(`{"dynamicBudget": true, "countUpstreamRequests": true}`),
+			wantError:  true,
+		},
+		{
 			name:       "dynamic budget rejected in tokens mode",
 			configJSON: []byte(`{"concurrencyMode": "tokens", "dynamicBudget": true}`),
 			wantError:  true,
@@ -487,6 +502,70 @@ func TestDetector_DispatchReservations(t *testing.T) {
 		detector.ReserveDispatch("token-only")
 		require.InDelta(t, 0.0, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
 	})
+}
+
+func TestDetector_CountUpstreamRequests(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		mode    concurrencyMode
+		enabled bool
+		want    float64
+	}{
+		{name: "requests_mode_off", mode: modeRequests, want: 4.0 / 20},
+		{name: "requests_mode_on", mode: modeRequests, enabled: true, want: 10.0 / 20},
+		{name: "hybrid_mode_off", mode: modeHybrid, want: 4.0 / 20},
+		{name: "hybrid_mode_on", mode: modeHybrid, enabled: true, want: 10.0 / 20},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := newLocalRegistry()
+			reg.update(fullEndpointName("decode-0"), func(l *attrconcurrency.InFlightLoad) { l.Requests = 3 })
+			reg.update(fullEndpointName("prefill-0"), func(l *attrconcurrency.InFlightLoad) { l.Requests = 4 })
+			reg.update(fullEndpointName("prefill-1"), func(l *attrconcurrency.InFlightLoad) { l.Requests = 2 })
+			decode := []datalayer.Endpoint{newFakeEndpoint(reg, "decode-0"), newFakeEndpoint(reg, "decode-1")}
+			prefill := []datalayer.Endpoint{newFakeEndpoint(reg, "prefill-0"), nil, newFakeEndpoint(reg, "prefill-1")}
+			d := newDetector("test", config{
+				mode:                  tc.mode,
+				maxConcurrency:        10,
+				maxTokenConcurrency:   100,
+				countUpstreamRequests: tc.enabled,
+			}, logr.Discard())
+			d.ReserveDispatch("pending")
+
+			require.InDelta(t, tc.want, d.Saturation(flowcontrol.WithUpstreamEndpoints(t.Context(), prefill), decode), 1e-6)
+			require.InDelta(t, 4.0/20, d.Saturation(t.Context(), decode), 1e-6, "no upstream endpoints in the context")
+		})
+	}
+}
+
+// A request holds one unit of decode capacity while it is dispatched, in prefill and in decode.
+func TestDetector_CountUpstreamRequestsAcrossStages(t *testing.T) {
+	t.Parallel()
+	reg := newLocalRegistry()
+	decode := []datalayer.Endpoint{newFakeEndpoint(reg, "decode-0"), newFakeEndpoint(reg, "decode-1")}
+	ctx := flowcontrol.WithUpstreamEndpoints(t.Context(), []datalayer.Endpoint{newFakeEndpoint(reg, "prefill-0")})
+	d := newDetector("test", config{mode: modeRequests, maxConcurrency: 10, countUpstreamRequests: true}, logr.Discard())
+	addRequests := func(endpoint string, n int64) {
+		reg.update(fullEndpointName(endpoint), func(l *attrconcurrency.InFlightLoad) { l.Requests += n })
+	}
+
+	for i := range 10 {
+		d.ReserveDispatch(fmt.Sprintf("req-%d", i))
+	}
+	require.InDelta(t, 0.5, d.Saturation(ctx, decode), 1e-6, "dispatched")
+
+	addRequests("prefill-0", 10)
+	for i := range 10 {
+		d.ReleaseDispatch(fmt.Sprintf("req-%d", i))
+	}
+	require.InDelta(t, 0.5, d.Saturation(ctx, decode), 1e-6, "in prefill")
+
+	addRequests("prefill-0", -10)
+	addRequests("decode-0", 10)
+	require.InDelta(t, 0.5, d.Saturation(ctx, decode), 1e-6, "in decode")
 }
 
 type fakePeers struct {

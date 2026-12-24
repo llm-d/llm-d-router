@@ -367,6 +367,7 @@ func (p *Plugin) smallestUncached(endpoints []fwksched.Endpoint) (smallest int64
 // evaluated whole. Mirrors pkg/epp/flowcontrol/controller/internal/processor.go.
 func (p *Plugin) poolSaturation(ctx context.Context, endpoints []fwksched.Endpoint) float64 {
 	prefill, decode, interleaved := partitionByStage(endpoints)
+	prefillOnly := prefill
 	prefill = append(prefill, interleaved...)
 	decode = append(decode, interleaved...)
 
@@ -381,7 +382,11 @@ func (p *Plugin) poolSaturation(ctx context.Context, endpoints []fwksched.Endpoi
 		if len(stage.endpoints) == 0 {
 			continue
 		}
-		saturation = max(saturation, p.detector.Saturation(flowcontrol.WithSaturationStage(ctx, stage.name), stage.endpoints))
+		stageCtx := flowcontrol.WithSaturationStage(ctx, stage.name)
+		if stage.name == flowcontrol.SaturationStageDecode {
+			stageCtx = flowcontrol.WithUpstreamEndpoints(stageCtx, prefillOnly)
+		}
+		saturation = max(saturation, p.detector.Saturation(stageCtx, stage.endpoints))
 	}
 	if saturation < 0 {
 		return p.detector.Saturation(ctx, asPool(endpoints))

@@ -76,6 +76,29 @@ The plugin accepts JSON parameters decoding to the following fields:
 - `dynamicBudget` (`bool`): Divide each endpoint's request capacity across the live EPP replicas and compare the share against this replica's own in-flight requests. See [Dynamic budget](#dynamic-budget). (Default: `false`)
 - `budgetOversubscription` (`float64`): Multiplier on each replica's share when `dynamicBudget` is set. Must be > 0. (Default: `1.0`)
 - `expectedReplicas` (`int`): Replica count `dynamicBudget` divides by before the cross-replica syncer reports one. Must be >= 0; `0` keeps the full capacity until a count is known. (Default: `0`)
+- `countUpstreamRequests` (`bool`): Count the requests in flight on prefill-only endpoints toward decode saturation. See [Upstream requests](#upstream-requests). Rejected in `tokens` mode and with `dynamicBudget`. (Default: `false`)
+
+## Upstream requests
+
+With the coordinator and one EPP per role, the prefill EPP can gate dispatch on decode load, but a request adds load to a decode endpoint only when the decode EPP places it. A burst admitted while decode has room can therefore reach decode together after prefill and exceed its capacity. With `countUpstreamRequests: true` the aggregate request ratio of the decode stage is:
+
+    (Decode Inflight + Prefill Inflight + Pending Dispatches) / Decode Capacity
+
+The count is pool-wide, like dispatch reservations, because no decode endpoint has been chosen for these requests. Endpoints that serve both roles count once, as decode endpoints. The per-endpoint `Filter` is unchanged.
+
+- Set it only in the EPP that schedules prefill. In the decode EPP it would hold requests whose prefill has finished and whose KV blocks are waiting on the prefill endpoint. An EPP that places prefill and decode together would count each request twice.
+- The prefill EPP must see decode load through a cross-replica syncer that covers both EPPs, such as `p2p-syncer`.
+- It applies where saturation is evaluated by flow control or by the `prefix-cache-aware-admitter`. The sheddable-request check used without flow control does not count upstream requests.
+- A request is not counted between the end of its prefill call and the arrival of the decode EPP's updated load. That interval covers the coordinator hop, any time in a decode EPP flow-control queue, and the syncer delay after placement: up to one `syncInterval` with `p2p-syncer` and about two with `redis-syncer`.
+- `maxConcurrency` covers requests on decode and requests headed there, so decode runs below `maxConcurrency` by the number of requests in prefill.
+
+```yaml
+- type: concurrency-detector
+  name: decode-concurrency
+  parameters:
+    maxConcurrency: 20
+    countUpstreamRequests: true
+```
 
 ## Dynamic budget
 
