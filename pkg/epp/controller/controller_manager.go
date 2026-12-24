@@ -103,6 +103,7 @@ func defaultManagerOptions(cfg ControllerConfig, gknn common.GKNN, metricsServer
 					},
 				},
 			},
+			DefaultTransform: cache.TransformStripManagedFields(),
 		},
 		Metrics: metricsServerOptions,
 	}

@@ -62,6 +62,7 @@ dataLayer:
 Implement `NotificationExtractor` (`Extractor[NotificationEvent]`) to process events from a
 `k8s-notification-source`. The framework calls `Extract` with a `NotificationEvent` for every add,
 update, and delete event on the watched GVK, and `GVK()` must match the watched resource.
+The manager cache strips `metadata.managedFields`, so event objects do not carry it.
 
 ```go
 package myplugin
