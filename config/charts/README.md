@@ -749,6 +749,9 @@ names a plugin that the EPP runs under its controller manager, such as
 The EPP derives its leader election lease, metrics and flow control scope from
 the name of its Deployment in this mode.
 
+The `llm-d-router-linked` chart deploys `cmd/router`, which reads none of these
+resources, so it ignores the selection and renders no `Role` for it.
+
 `router.modelServers` selects pods, which the plugin does not report, so it has
 no effect on endpoint discovery. The standalone Envoy fail-open fallback route
 needs it and is left out: that route resolves a `Service` that selects the model

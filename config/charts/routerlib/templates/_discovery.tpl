@@ -28,8 +28,12 @@ configure no discovery.
 The referenced plugin is looked up where the ConfigMap takes it from: the
 file's own plugins and router.epp.sharedPlugins, which
 llm-d-router.sharedPlugins.config appends to them.
+
+The linked chart selects none: it deploys cmd/router, which reads none of these
+resources, so there is nothing for the chart to configure or grant access to.
 */}}
 {{- define "llm-d-router.epp.endpointDiscovery.kubernetesPlugin" -}}
+{{- if ne (include "llm-d-router.isLinkedChart" .) "true" -}}
 {{- $filename := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
 {{- $pluginsConfig := .Values.router.epp.pluginsConfig | default dict -}}
 {{- $custom := .Values.router.epp.pluginsCustomConfig | default dict -}}
@@ -75,6 +79,7 @@ llm-d-router.sharedPlugins.config appends to them.
 {{- end -}}
 {{- if $selected.type -}}
 {{- toYaml $selected -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
