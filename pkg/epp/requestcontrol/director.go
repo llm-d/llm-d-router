@@ -531,6 +531,12 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		return reqCtx, err
 	}
 	reqCtx.SchedulingRequest.SchedulingResult = responseResult(result)
+	if d.requestEvictor != nil && !reqCtx.SkipResponseProcessing && !reqCtx.HasAnswer() {
+		// A tracking failure only costs evictability, so the request still proceeds.
+		if err := d.requestEvictor.PreRequest(ctx, reqCtx.SchedulingRequest, reqCtx.SchedulingRequest.SchedulingResult); err != nil {
+			log.FromContext(ctx).Error(err, "Failed to track request for in-flight eviction")
+		}
+	}
 	if reservationPending {
 		reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
 		reservationPending = false
@@ -539,12 +545,6 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// An answered request is not forwarded, so its body is not rewritten.
 	if reqCtx.HasAnswer() {
 		return reqCtx, nil
-	}
-	if d.requestEvictor != nil && !reqCtx.SkipResponseProcessing {
-		// A tracking failure only costs evictability, so the request still proceeds.
-		if err := d.requestEvictor.PreRequest(ctx, reqCtx.SchedulingRequest, reqCtx.SchedulingRequest.SchedulingResult); err != nil {
-			log.FromContext(ctx).Error(err, "Failed to track request for in-flight eviction")
-		}
 	}
 
 	if err := d.priorityRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {

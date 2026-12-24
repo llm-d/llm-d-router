@@ -72,11 +72,14 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fccontractmocks "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
@@ -3917,10 +3920,19 @@ func TestDirector_ReleasesDispatchReservationAfterPreRequest(t *testing.T) {
 	}
 	dir, ctx := newSinglePodDirector(t, result)
 
+	evictor := eviction.NewRequestEvictor(
+		&ordering.PriorityThenTimeOrdering{},
+		&filtering.SheddableFilter{},
+		eviction.NewImmediateResponseEvictor(),
+	)
+	dir.SetRequestEvictor(evictor)
+
 	released := false
 	dir.admissionController = &mockAdmissionController{releaseDispatch: func(requestID string) {
 		require.Equal(t, "test-reservation", requestID)
 		require.False(t, released, "reservation must be released exactly once")
+		inFlight, _ := evictor.Stats()
+		require.Equal(t, 1, inFlight, "eviction tracking must start before reservation release")
 		released = true
 	}}
 	dir.requestControlPlugins = *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{
