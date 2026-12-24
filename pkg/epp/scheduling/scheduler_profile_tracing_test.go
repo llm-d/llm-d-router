@@ -172,6 +172,7 @@ func TestScheduleNestsFilterSpansUnderNamedProfiles(t *testing.T) {
 }
 
 func TestScheduleEndsProfileSpanWhenFilterPanics(t *testing.T) {
+	resetSchedulerMetrics(t)
 	recorder := setupSpanRecorder(t)
 	endpoints := newTestEndpoints("pod1")
 	picker := &testPlugin{
@@ -185,14 +186,18 @@ func TestScheduleEndsProfileSpanWhenFilterPanics(t *testing.T) {
 	))
 
 	ctx, root := otel.Tracer("test").Start(context.Background(), "root")
-	recovered := func() (value any) {
-		defer func() { value = recover() }()
-		_, _ = scheduler.Schedule(ctx, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints)
-		return nil
-	}()
+	_, err := scheduler.Schedule(ctx, &fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, endpoints)
 	root.End()
-	if recovered != "filter panic" {
-		t.Fatalf("recovered panic = %v, want filter panic", recovered)
+	// The scheduler recovers the panic, counts it and fails the cycle.
+	if err == nil {
+		t.Fatal("Schedule returned no error for a cycle whose filter panicked")
+	}
+	var panics float64
+	for _, n := range counterSeries(t, "llm_d_epp_plugin_panics_total") {
+		panics += n
+	}
+	if panics != 1 {
+		t.Fatalf("plugin panics counted = %v, want 1", panics)
 	}
 
 	profileSpans := findSpans(recorder.Ended(), "run_scheduler_profile")

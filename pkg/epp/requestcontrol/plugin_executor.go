@@ -22,11 +22,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime/debug"
 	"time"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -52,7 +54,7 @@ func executePluginsAsDAG(ctx context.Context, plugins []fwkrh.DataProducer, requ
 func runProducer(ctx context.Context, extensionPoint string, plugin fwkrh.DataProducer,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, violations *datalayer.Violations) error {
 	before := time.Now()
-	err := plugin.Produce(ctx, request, endpoints)
+	err := produce(ctx, extensionPoint, plugin, request, endpoints)
 	name := plugin.TypedName()
 	metrics.RecordPluginProcessingLatency(extensionPoint, name.Type, name.Name, time.Since(before))
 	if err != nil {
@@ -62,6 +64,36 @@ func runProducer(ctx context.Context, extensionPoint string, plugin fwkrh.DataPr
 		return fmt.Errorf("DataProducer %q failed: %w", name.String(), err)
 	}
 	return nil
+}
+
+// producerPanicError is the error of a producer that panicked. Unlike the error
+// a producer returns, it fails the request, which is answered with err.
+type producerPanicError struct {
+	err errcommon.Error
+}
+
+func (e *producerPanicError) Error() string { return e.err.Error() }
+
+// produce calls p.Produce. A panic is logged with its stack, counted in
+// plugin_panics_total and returned as a *producerPanicError, which does not
+// carry the panic value because the client gets its message.
+func produce(ctx context.Context, extensionPoint string, p fwkrh.DataProducer,
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (err error) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		name := p.TypedName()
+		metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
+		log.FromContext(ctx).Error(fmt.Errorf("%v", r), "Plugin panicked",
+			"extensionPoint", extensionPoint, "plugin", name, "stack", string(debug.Stack()))
+		err = &producerPanicError{err: errcommon.Error{
+			Code: errcommon.Internal,
+			Msg:  fmt.Sprintf("%s plugin %s panicked", extensionPoint, name),
+		}}
+	}()
+	return p.Produce(ctx, request, endpoints)
 }
 
 // producerTimeout returns the producer's declared timeout when it implements
