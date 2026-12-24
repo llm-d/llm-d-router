@@ -186,11 +186,12 @@ func responsesNeedsRender(body *fwkrequest.InferenceRequestBody) bool {
 
 // isTextPartType reports whether a chat or Responses content part of this type
 // counts as text for the prompt_token_ids check. The set matches vLLM's
-// TEXT_PART_TYPES. The ContentBlock decoder types an untyped part by its media
-// field, so an untyped media part is not text here.
+// _TEXT_CONTENT_PART_TYPES. The ContentBlock decoder types an untyped part by its
+// media field, so an untyped media part is not text here.
 func isTextPartType(partType string) bool {
 	switch partType {
-	case reqcommon.PartTypeText, reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText, reqcommon.PartTypeRefusal, blockTypeThinking:
+	case reqcommon.PartTypeText, reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText, reqcommon.PartTypeRefusal,
+		reqcommon.PartTypeToolReference, blockTypeThinking:
 		return true
 	}
 	return false

@@ -234,6 +234,9 @@ func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
 			{Type: reqcommon.PartTypeOutputText, Text: "a"},
 			{Type: blockTypeThinking},
 		}}}})},
+		"chat tool reference part": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "tool", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+			{Type: reqcommon.PartTypeToolReference},
+		}}}})},
 		"messages text block": {Messages: &fwkrequest.MessagesRequest{
 			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
 				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}},
