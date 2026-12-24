@@ -81,6 +81,10 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   assert_rejected 'cannot be combined with router.epp.autoscaling.enabled=true' \
     --set router.epp.haMode=leader-elected --set router.epp.autoscaling.enabled=true
   assert_rejected 'ha-enable-leader-election must be a boolean' --set-string router.epp.flags.ha-enable-leader-election=invalid
+  # The kind of the flag is read before the mode chain, so a replica count never reports a flag
+  # value that int read out of one the operator never set.
+  assert_rejected 'ha-enable-leader-election must be a boolean' \
+    --set-string router.epp.flags.ha-enable-leader-election=invalid --set router.epp.replicas=2
   # haMode=none renders no flag of its own, so an explicit false agrees with it.
   render --set router.epp.replicas=1 --set router.epp.flags.ha-enable-leader-election=false
   assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=false"])'
