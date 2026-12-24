@@ -605,9 +605,12 @@ The EPP derives its leader election lease, metrics and flow control scope from
 the name of its Deployment in this mode.
 
 `router.modelServers` selects pods, which the plugin does not report, so it has
-no effect here. The standalone Envoy fail-open fallback route needs it and is
-left out: that route resolves a `Service` that selects the model server pods by
-label. An Alpha plugin also needs
+no effect on endpoint discovery. The standalone Envoy fail-open fallback route
+needs it and is left out: that route resolves a `Service` that selects the model
+server pods by label. The standalone agentgateway proxy reads
+`router.modelServers.targetPorts` for the port its logical service backend
+declares, so that value stays required with
+`router.proxy.proxyType: agentgateway`. An Alpha plugin also needs
 `router.epp.flags.allow-experimental-plugins: true`.
 
 ```yaml

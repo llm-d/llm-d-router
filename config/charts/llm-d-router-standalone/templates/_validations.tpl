@@ -56,6 +56,12 @@ standalone validations
     {{- if ne .Values.router.inferencePool.create false -}}
       {{- fail ".Values.router.inferencePool.create=false is required when proxyType=agentgateway; standalone agentgateway currently supports only service-backed routing" -}}
     {{- end -}}
+    {{- /* The logical service backend declares a port and the route resolves against it. A
+    Kubernetes-backed discovery plugin reports endpoints without one, and no longer requires
+    matchLabels, so modelServers can be absent by the time the proxy config is rendered. */ -}}
+    {{- if not (.Values.router.modelServers | default dict).targetPorts -}}
+      {{- fail ".Values.router.modelServers.targetPorts must name at least one port when proxyType=agentgateway: the agentgateway logical service backend declares the port the route resolves against" -}}
+    {{- end -}}
     {{- $listenerPort := include "llm-d-router.standaloneProxyListenerPort" . -}}
     {{- $flags := .Values.router.epp.flags | default dict -}}
     {{- if and (hasKey $flags "secure-serving") (ne (toString (index $flags "secure-serving")) "false") -}}

@@ -1079,6 +1079,24 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     forbid 'name: router-epp-discovery' "${collide_out}"
   done
 
+  # The agentgateway logical service backend declares a port, which the endpoints
+  # the plugin reports do not carry, so the chart names the value to set. The
+  # ports are nulled rather than left out, because a discovery-mode release
+  # reaches this config whenever the chart's own default for them is absent.
+  if [ "${chart}" == "llm-d-router-standalone" ]; then
+    if ! render_discovery -f "${discovery_values}" --set router.proxy.proxyType=agentgateway \
+      --set router.modelServers.targetPorts=null 2>&1 \
+      | grep -q 'router.modelServers.targetPorts must name at least one port when proxyType=agentgateway'; then
+      echo "${chart}: agentgateway discovery without modelServers must name router.modelServers.targetPorts"
+      exit 1
+    fi
+    render_discovery -f "${discovery_values}" --set router.proxy.proxyType=agentgateway \
+      --set 'router.modelServers.targetPorts[0].number=8000' \
+      || { echo "${chart}: agentgateway discovery render failed"; exit 1; }
+    require 'destinationMode: passthrough' "${discovery_out}"
+    forbid '--endpoint-selector' "${discovery_out}"
+  fi
+
   echo "Endpoint discovery checks passed for ${chart}."
 done
 
