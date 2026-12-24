@@ -577,7 +577,7 @@ func TestRerunOnUnavailable(t *testing.T) {
 			require.Equal(t, tc.wantFrom, rerun.From)
 			var upstream *pipeline.UpstreamError
 			require.ErrorAs(t, got, &upstream)
-			require.Equal(t, http.StatusBadGateway, upstream.StatusCode)
+			require.Equal(t, http.StatusServiceUnavailable, upstream.StatusCode)
 		})
 	}
 }

@@ -149,12 +149,6 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
 	})
 	if err != nil {
-		var upstream *pipeline.UpstreamError
-		if errors.As(err, &upstream) && upstream.StatusCode == http.StatusServiceUnavailable {
-			// No re-run: a Gateway that sheds load answers 503 too, and the
-			// coordinator cannot tell that from a worker's 503.
-			return fmt.Errorf("prefill: %w: %w", pipeline.ErrServiceUnavailable, err)
-		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -554,7 +548,7 @@ func prefillAborted(reqCtx *pipeline.RequestContext) error {
 		from, _ := rerunFrom(PrefillStepName, reqCtx.PrefillRan, reqCtx.EncodeFanout > 0)
 		return &pipeline.StepRerunError{Step: PrefillStepName, From: from, Cause: cause}
 	}
-	return fmt.Errorf("prefill: %w: %w", pipeline.ErrServiceUnavailable, cause)
+	return fmt.Errorf("prefill: %w", cause)
 }
 
 // copyPrefillCacheFields copies the client fields a fresh prefill body needs:
