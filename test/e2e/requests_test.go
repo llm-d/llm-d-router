@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -161,6 +162,10 @@ func runCompletionWithModelRewrite(prompt, incomingModel, targetModel string) st
 	return resp.Model
 }
 
+// tryRequestTimeout caps each individual probe in tryCompletion and tryChatCompletion
+// so a stalled request cannot consume an outer Eventually budget without retrying.
+const tryRequestTimeout = 10 * time.Second
+
 // tryCompletion is like runCompletion for simModelName but returns an error instead
 // of asserting, intended for use inside Eventually blocks where transient failures are acceptable.
 func tryCompletion(prompt string) (string, string, string, error) {
@@ -173,7 +178,9 @@ func tryCompletion(prompt string) (string, string, string, error) {
 		testConfig.Context,
 		completionParams,
 		option.WithResponseInto(&httpResp),
-		option.WithRequestTimeout(readyTimeout),
+		// Disable client retries so Eventually/MustPassRepeatedly observe every 5xx failure.
+		option.WithMaxRetries(0),
+		option.WithRequestTimeout(min(tryRequestTimeout, readyTimeout)),
 	)
 	if err != nil {
 		return "", "", "", err
@@ -265,7 +272,9 @@ func tryChatCompletion(prompt string) (string, string, string, error) {
 		testConfig.Context,
 		params,
 		option.WithResponseInto(&httpResp),
-		option.WithRequestTimeout(readyTimeout),
+		// Disable client retries so Eventually/MustPassRepeatedly observe every 5xx failure.
+		option.WithMaxRetries(0),
+		option.WithRequestTimeout(min(tryRequestTimeout, readyTimeout)),
 	)
 	if err != nil {
 		return "", "", "", err
