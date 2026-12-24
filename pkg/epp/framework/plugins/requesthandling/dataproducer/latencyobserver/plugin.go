@@ -103,10 +103,9 @@ type Config struct {
 
 // DefaultConfig is decoded over by the factory.
 //
-// The two-minute half-life matches the older window's retention at low
-// per-endpoint rates: that window held the newer of a three-minute age bound and
-// 100 observations, so at high rates it covered far less time and this window
-// holds more.
+// A two-minute half-life retains roughly the newer of the last three minutes and
+// 100 observations at low per-endpoint rates. At higher rates it retains more than
+// that: 1.44 x requests-per-minute x half-life effective observations.
 var DefaultConfig = Config{
 	IntervalDuration:        "1s",
 	DecayHalfLife:           "2m",

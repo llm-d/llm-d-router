@@ -114,10 +114,21 @@ func TestPredict(t *testing.T) {
 		{"cumulative_count_below_the_threshold", with(func(m *pct) { m.TotalRequests = 9 }), 5, 0, false, false},
 		{"no_floor_recorded", with(func(m *pct) { m.Floor = 0 }), 5, 0, false, false},
 
-		// a floor but no curve: predicts at the floor
+		// no bucket: the merged view answers when it has enough mass, otherwise the floor does
 		{"no_buckets_trusted_on_the_merged_view", with(func(m *pct) { m.Buckets = nil }), 5, 0.55, true, true},
 		{"no_buckets_below_the_merged_threshold", with(func(m *pct) { m.Buckets = nil; m.Overall.Requests = 5 }), 5, 0.20, true, false},
 		{"one_bucket_is_trusted_on_its_p50", with(func(m *pct) { m.Buckets = m.Buckets[:1] }), 5, 0.35, true, true},
+
+		// isotonic pooling is weighted by each bucket's Requests: a sparse warmup
+		// bucket must not pull the curve up. (0.5, 0.069, n=5) and (1.5, 0.039, n=45)
+		// pool to 0.042; unweighted they would pool to 0.054.
+		{"unequal_weights_pool_by_request_count", with(func(m *pct) {
+			m.Floor = 0.01
+			m.Buckets = []attrlatency.BucketPercentiles{
+				{LoadMin: 0, LoadMax: 1, MeanLoad: 0.5, Percentiles: attrlatency.Percentiles{Requests: 5, P50: 0.069}},
+				{LoadMin: 1, LoadMax: 2, MeanLoad: 1.5, Percentiles: attrlatency.Percentiles{Requests: 45, P50: 0.039}},
+			}
+		}), 1.0, 0.042, true, true},
 
 		// calibrated: two segments joined at the floor
 		{"idle_predicts_the_floor", trusted(), 0, 0.20, true, true},
