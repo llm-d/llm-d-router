@@ -17,8 +17,8 @@ The Core Metrics Extractor is a data layer plugin responsible for extracting mod
     -   **Running Requests Size**: Number of requests currently being processed.
     -   **KV Cache Usage**: Percentage of KV cache currently utilized.
     -   **LoRA Adapters**: Information about active and waiting LoRA adapters.
-    -   **Cache Configuration**: Block size and total number of GPU blocks.
-    -   **Offload-extended KV cache capacity** (optional): The token capacity of a host-memory KV cache tier (`cacheTotalTokensSpec`, read from a label when `cacheTotalTokensLabelName` is set) and whether the engine has offloaded KV cache at all (`cacheOffloadDetectionSpec`, true while the metric is above zero). The built-in configs read SGLang's `sglang:hicache_host_total_tokens` and vLLM's `cpu_kv_cache_size_tokens` label on `vllm:kv_offload_config_info`, and detect vLLM offloading from `vllm:kv_offload_total_bytes_total`. A scrape without these families is not an extraction error. See [TotalKVCacheTokens](../../../../../../../docs/plugin-metric-protocol.md#totalkvcachetokens-optional).
+    -   **Cache Configuration** (optional): Block size and total number of GPU blocks. Absent families or unmatched series for `cacheInfoSpec`, `cacheBlockSizeSpec`, or `cacheNumBlocksSpec` leave existing fields unchanged without emitting an extraction error (logged once at default verbosity and at `TRACE` thereafter), while malformed values (`NaN`/`Inf`, unsupported types, or non-integer labels) still fail extraction.
+    -   **Offload-extended KV cache capacity** (optional): The token capacity of a host-memory KV cache tier (`cacheTotalTokensSpec`, read from a label when `cacheTotalTokensLabelName` is set) and whether the engine has offloaded KV cache at all (`cacheOffloadDetectionSpec`, true while the metric is above zero). The built-in configs read SGLang's `sglang:hicache_host_total_tokens` and vLLM's `cpu_kv_cache_size_tokens` label on `vllm:kv_offload_config_info`, and detect vLLM offloading from `vllm:kv_offload_total_bytes_total`. A scrape without these families is not an extraction error (logged once at default verbosity and at `TRACE` thereafter). See [TotalKVCacheTokens](../../../../../../../docs/plugin-metric-protocol.md#totalkvcachetokens-optional).
     -   **Tiered Offloading** (optional): vLLM KV cache tiering metrics (`kv_offload_tiering_*`, vLLM 0.28.0 or later) when vLLM is configured with `TieringOffloadingSpec`. Skipped without an extraction error on non-tiering deployments.
 5.  Stores these values as attributes on the endpoint, making them available to scheduling plugins.
 
@@ -117,7 +117,7 @@ The plugin config supports:
     or leaves it unset if no value has been extracted.
     A source metric missing from the scrape is an extraction error unless its
     `customMetrics` entry sets `optional: true`, which skips that entry for
-    the scrape.
+    the scrape (logging once at default verbosity and at `TRACE` thereafter).
     A selector supports exact matches (`label="value"`) and exclusions (`label!="value"`).
     As in PromQL, a value may be double-, single- or backtick-quoted, and a quoted value may contain `,`, `=` or `}`. Double- and single-quoted values take Go escape sequences (so `"C:\\temp"` is needed for a literal backslash) and cannot span lines; backtick-quoted values are raw. An unquoted value that starts with `=` or `~` must be quoted.
     Configuration fails to load if a selector repeats the same label and operator with different values.
