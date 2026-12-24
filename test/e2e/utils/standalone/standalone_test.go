@@ -513,6 +513,50 @@ func TestStandaloneChartStatefulSetEPP(t *testing.T) {
 	}
 }
 
+func TestStandaloneChartEPPDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		drain       bool
+		wantTimeout string
+		wantPreStop bool
+	}{
+		{"disabled_by_default", false, "0", false},
+		{"enabled_keeps_chart_defaults", true, "45s", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig("e2e-drain")
+			cfg.EPPDrain = tc.drain
+
+			router, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var workload *unstructured.Unstructured
+			for _, obj := range router.objects {
+				if obj.GetName() == eppName && (obj.GetKind() == testutils.KindDeployment || obj.GetKind() == testutils.KindStatefulSet) {
+					workload = obj
+				}
+			}
+			template := decodeStandalonePodTemplate(t, workload)
+			epp := containerByName(t, template.Spec.Containers, "epp")
+
+			var timeout string
+			for _, arg := range epp.Args {
+				if value, found := strings.CutPrefix(arg, "--drain-timeout="); found {
+					timeout = value
+				}
+			}
+			if timeout != tc.wantTimeout {
+				t.Errorf("--drain-timeout = %q, want %q", timeout, tc.wantTimeout)
+			}
+			hasPreStop := epp.Lifecycle != nil && epp.Lifecycle.PreStop != nil
+			if hasPreStop != tc.wantPreStop {
+				t.Errorf("preStop hook present = %t, want %t", hasPreStop, tc.wantPreStop)
+			}
+		})
+	}
+}
+
 func TestStandaloneChartPriorityRoutingConflicts(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -47,6 +47,11 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
+// EPPMetricsPort is the chart's default EPP metrics port. The chart resolves the
+// port from router.epp.flags.metrics-port, then router.metricsPort, so a release
+// that sets either serves metrics elsewhere.
+const EPPMetricsPort = 9090
+
 // Chart and values paths resolve from this source file because callers run
 // with different working directories (the e2e suite runs from test/e2e, unit
 // tests from this package).
@@ -84,6 +89,11 @@ type Config struct {
 	// (EPP and, in service mode, proxy) in memory before creation. Zero leaves
 	// chart defaults unchanged.
 	DeploymentOverrides testutils.DeploymentOverrides
+	// EPPDrain keeps the chart's graceful EPP stop: a drain-timeout that outlasts
+	// Envoy's health-check ejection, and the preStop hook. False renders neither,
+	// so the EPP exits on SIGTERM while Envoy still counts it healthy, which
+	// ends a test case sooner but drops the requests in flight.
+	EPPDrain bool
 	// PriorityRouting selects router.epp.haMode=priority-routing when non-nil and
 	// sizes the EPP StatefulSet. The chart rejects it outside ProxyModeService.
 	PriorityRouting *PriorityRouting
@@ -178,7 +188,7 @@ func Create(cfg Config, plugins string, replicas int, targetPorts ...int32) *Rou
 		waitForReadyPods(cfg, router.ProxySelector, router.proxyReplicas)
 	}
 	if cfg.K8sContext != "" {
-		httpPort, metricsPort := fmt.Sprintf("%d:8081", cfg.HTTPPort), fmt.Sprintf("%d:9090", cfg.MetricsPort)
+		httpPort, metricsPort := fmt.Sprintf("%d:8081", cfg.HTTPPort), fmt.Sprintf("%d:%d", cfg.MetricsPort, EPPMetricsPort)
 		if router.ProxySelector == nil {
 			stopForwards = append(stopForwards, startPortForward(cfg, router.Selector, eppStatefulSet, httpPort, metricsPort))
 		} else {
@@ -274,6 +284,10 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	if cfg.PriorityRouting != nil {
 		// The chart takes router.epp.replicas only as 1 under this mode.
 		eppValues["replicas"] = 1
+	}
+	if !cfg.EPPDrain {
+		eppValues["lifecycle"] = map[string]any{}
+		eppValues["flags"] = map[string]any{"drain-timeout": "0"}
 	}
 	routerValues := map[string]any{
 		"modelServers": map[string]any{"matchLabels": cfg.PodSelector, "targetPorts": ports},
@@ -404,8 +418,8 @@ func imageValues(image string) (map[string]string, error) {
 // service mode HTTP goes to the proxy Pods and metrics to the EPP Pods, so each
 // gets its own Service.
 func (r *Router) accessServices(namespace string, httpPort, metricsPort int) []*corev1.Service {
-	httpServicePort := corev1.ServicePort{Name: "http", Port: 8081, TargetPort: intstr.FromInt32(8081), NodePort: int32(httpPort)}          //#nosec G115 -- test-controlled port, always small
-	metricsServicePort := corev1.ServicePort{Name: "metrics", Port: 9090, TargetPort: intstr.FromInt32(9090), NodePort: int32(metricsPort)} //#nosec G115 -- test-controlled port, always small
+	httpServicePort := corev1.ServicePort{Name: "http", Port: 8081, TargetPort: intstr.FromInt32(8081), NodePort: int32(httpPort)}                              //#nosec G115 -- test-controlled port, always small
+	metricsServicePort := corev1.ServicePort{Name: "metrics", Port: EPPMetricsPort, TargetPort: intstr.FromInt32(EPPMetricsPort), NodePort: int32(metricsPort)} //#nosec G115 -- test-controlled port, always small
 	if r.ProxySelector == nil {
 		return []*corev1.Service{accessService(namespace, "router-access", r.Selector, httpServicePort, metricsServicePort)}
 	}
