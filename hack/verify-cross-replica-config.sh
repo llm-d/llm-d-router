@@ -307,7 +307,38 @@ EOF
     assert_rejected 'router.epp.haMode=priority-routing requires router.proxy.proxyType=envoy' \
       --set router.epp.haMode=priority-routing --set router.proxy.mode=service \
       --set router.proxy.proxyType=agentgateway --set router.inferencePool.create=false
+    assert_rejected 'router.epp.haMode=priority-routing requires router.proxy.mode=service' \
+      --set router.epp.haMode=priority-routing
   fi
+  # Each StatefulSet mode sizes itself, and its own fields are the only size it takes.
+  if [[ ${chart} == llm-d-router-gateway ]]; then
+    sts_mode=(--set provider.name=gke --set router.epp.haMode=gke-preferred-backends)
+    sts_primary=provider.gke.preferredBackends.preferredReplicas
+    sts_standby=provider.gke.preferredBackends.defaultReplicas
+    assert_rejected 'router.epp.haMode=priority-routing is supported only in the llm-d-router-standalone chart' \
+      --set router.epp.haMode=priority-routing
+  else
+    sts_mode=(--set router.inferencePool.create=false --set router.proxy.mode=service
+              --set router.epp.haMode=priority-routing)
+    sts_primary=router.proxy.priorityRouting.primaryReplicas
+    sts_standby=router.proxy.priorityRouting.standbyReplicas
+  fi
+  render "${sts_mode[@]}"
+  render "${sts_mode[@]}" --set router.epp.replicas=1
+  # default reads 0 as absent, so a count the operator set reaches the check as itself.
+  for sts_replicas in 0 2; do
+    assert_rejected "router.epp.replicas=${sts_replicas} does not size the EPP StatefulSet" \
+      "${sts_mode[@]}" --set "router.epp.replicas=${sts_replicas}"
+  done
+  assert_rejected 'ha-enable-leader-election=true contradicts router.epp.haMode' \
+    "${sts_mode[@]}" --set router.epp.flags.ha-enable-leader-election=true
+  for sts_count in 0 -1 abc 1.5; do
+    for sts_field in "${sts_primary}" "${sts_standby}"; do
+      assert_rejected "${sts_field} must be a whole number of at least 1" \
+        "${sts_mode[@]}" --set-string "${sts_field}=${sts_count}"
+    done
+  done
+  render "${sts_mode[@]}" --set "${sts_primary}=2" --set "${sts_standby}=3"
   # default reads false and 0 as absent, so the kind of haMode is checked before its value.
   for ha_mode in true false 3 0 invalid; do
     assert_rejected 'router.epp.haMode must be one of' --set "router.epp.haMode=${ha_mode}"
