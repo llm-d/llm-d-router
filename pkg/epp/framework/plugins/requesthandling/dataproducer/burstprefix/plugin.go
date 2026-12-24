@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -143,6 +144,10 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	e := &entry{hashes: hashes, candidates: snapshotCandidates(pods), enqueued: time.Now()}
 
 	p.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
 	if p.batch == nil {
 		p.batch = &batch{sealed: make(chan struct{})}
 		b := p.batch
@@ -158,8 +163,16 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 
 	select {
 	case <-b.sealed:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	case <-ctx.Done():
-		// Timed out or cancelled before the batch sealed; leave no affinity.
+		p.mu.Lock()
+		// Once sealed, assign owns the entries outside the lock.
+		if !b.closed {
+			b.entries = slices.DeleteFunc(b.entries, func(candidate *entry) bool { return candidate == e })
+		}
+		p.mu.Unlock()
 		return ctx.Err()
 	}
 
@@ -173,6 +186,9 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		if e.assigned != nil && pod.GetMetadata().ID == *e.assigned {
 			matchLen = total
 			matched = true
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		slot.Put(pod, attrprefix.NewPrefixCacheMatchInfo(matchLen, total, p.config.BlockSizeTokens))
 	}
