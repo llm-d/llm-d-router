@@ -18,6 +18,7 @@ limitations under the License.
 package flowcontrol
 
 import (
+	"slices"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -78,6 +79,45 @@ type FlowControlRequest interface {
 
 	// TargetModelName returns the name of the specific adapter or traffic target (e.g., "finance-lora-v1").
 	TargetModelName() string
+}
+
+// StageDemander is an optional interface for a FlowControlRequest that needs only some of the pipeline stages
+// named by WithSaturationStage (SaturationStagePrefill, SaturationStageDecode). A request that does not implement
+// it, or whose StageDemand is empty or names a stage other than those two, needs every stage, which is how every
+// request is gated by default.
+//
+// The flow controller gates a priority band on the highest stage saturation. While the decode stage is below a
+// band's ceiling and only the prefill stage holds the band back, the controller may still dispatch the band's
+// queued requests that need decode but not prefill, picking among their flows with the band's fairness policy. A
+// request's demand must not change while it is queued.
+type StageDemander interface {
+	// StageDemand returns the stages the request needs.
+	StageDemand() []string
+}
+
+// NeedsStage reports whether req needs stage. It is true unless req implements StageDemander with a non-empty
+// demand made only of SaturationStagePrefill and SaturationStageDecode that omits stage: a demand naming any other
+// stage, a misspelled one included, is unknown and needs every stage.
+func NeedsStage(req FlowControlRequest, stage string) bool {
+	d, ok := req.(StageDemander)
+	if !ok {
+		return true
+	}
+	demand := d.StageDemand()
+	if len(demand) == 0 {
+		return true
+	}
+	for _, s := range demand {
+		if s != SaturationStagePrefill && s != SaturationStageDecode {
+			return true
+		}
+	}
+	return slices.Contains(demand, stage)
+}
+
+// PrefillFree reports whether req needs the decode stage and not the prefill stage, per NeedsStage.
+func PrefillFree(req FlowControlRequest) bool {
+	return !NeedsStage(req, SaturationStagePrefill) && NeedsStage(req, SaturationStageDecode)
 }
 
 // QueueItemHandle is an opaque handle to an item that has been successfully added to a SafeQueue. It acts as a key,

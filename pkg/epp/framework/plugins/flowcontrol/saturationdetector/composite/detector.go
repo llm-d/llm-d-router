@@ -143,12 +143,14 @@ func MaxSaturationDetectorFactory(
 // to the data graph's layer-order check, which places a plugin implementing no scheduling or
 // requesthandling interface before every producer and rejects the configuration.
 var (
-	_ flowcontrol.SaturationDetector         = &detector{}
-	_ flowcontrol.DispatchReservationTracker = &detector{}
-	_ flowcontrol.PeerDemandConsumer         = &detector{}
-	_ flowcontrol.ReservationBoundedDetector = &detector{}
-	_ flowcontrol.RequiredStagesDetector     = &detector{}
-	_ flowcontrol.MetricsStalenessReporter   = &detector{}
+	_ flowcontrol.SaturationDetector            = &detector{}
+	_ flowcontrol.DispatchReservationTracker    = &detector{}
+	_ flowcontrol.PeerDemandConsumer            = &detector{}
+	_ flowcontrol.ReservationBoundedDetector    = &detector{}
+	_ flowcontrol.RequiredStagesDetector        = &detector{}
+	_ flowcontrol.MetricsStalenessReporter      = &detector{}
+	_ flowcontrol.StageScopedReservationTracker = &detector{}
+	_ flowcontrol.StageCoverageReporter         = &detector{}
 )
 
 // detector combines child saturation detectors, reporting the maximum of their signals.
@@ -216,6 +218,21 @@ func (d *detector) RequiredStages() []string {
 	return stages
 }
 
+// CoversStage implements flowcontrol.StageCoverageReporter: a stage is covered when a child without a stage scope,
+// or one whose scope includes the stage, evaluates it, and that child covers it in turn.
+func (d *detector) CoversStage(stage string) bool {
+	for i, child := range d.children {
+		if d.childStages[i] != nil && !slices.Contains(d.childStages[i], stage) {
+			continue
+		}
+		if reporter, ok := child.(flowcontrol.StageCoverageReporter); ok && !reporter.CoversStage(stage) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // MetricsStalenessThreshold implements flowcontrol.MetricsStalenessReporter with the largest
 // threshold of the children that report one, or zero when none does.
 func (d *detector) MetricsStalenessThreshold() time.Duration {
@@ -259,6 +276,31 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 func (d *detector) ReserveDispatch(requestID string) bool {
 	reserved := false
 	for _, child := range d.children {
+		if tracker, ok := child.(flowcontrol.DispatchReservationTracker); ok && tracker.ReserveDispatch(requestID) {
+			reserved = true
+		}
+	}
+	return reserved
+}
+
+// ReserveDispatchForStages implements flowcontrol.StageScopedReservationTracker: it forwards the reservation only to
+// the children whose stage scope includes one of stages, or that have no scope. A child that can scope its own
+// reservations is asked to; any other child, unscoped ones included, counts it as an ordinary reservation.
+// ReleaseDispatch releases it from every child alike.
+func (d *detector) ReserveDispatchForStages(requestID string, stages []string) bool {
+	reserved := false
+	for i, child := range d.children {
+		if d.childStages[i] != nil && !slices.ContainsFunc(stages, func(stage string) bool {
+			return slices.Contains(d.childStages[i], stage)
+		}) {
+			continue
+		}
+		if scoped, ok := child.(flowcontrol.StageScopedReservationTracker); ok {
+			if scoped.ReserveDispatchForStages(requestID, stages) {
+				reserved = true
+			}
+			continue
+		}
 		if tracker, ok := child.(flowcontrol.DispatchReservationTracker); ok && tracker.ReserveDispatch(requestID) {
 			reserved = true
 		}

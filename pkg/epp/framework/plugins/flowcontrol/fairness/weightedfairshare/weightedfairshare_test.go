@@ -525,6 +525,35 @@ func TestPick_PublishesRaise(t *testing.T) {
 	assert.Positive(t, floor)
 }
 
+// filtered is a band view that offers Pick only some of a band's flows, as the flow controller does while a stage
+// gate holds the others back.
+type filtered struct {
+	*fwkfcmocks.MockPriorityBandAccessor
+	whole flowcontrol.PriorityBandAccessor
+}
+
+func (f filtered) Unfiltered() flowcontrol.PriorityBandAccessor { return f.whole }
+
+// A pick over a filtered view serves the flow by its own virtual service but does not move the floor: the flows the
+// view hides are still backlogged and keep the credit they hold while they wait.
+func TestPick_FilteredViewKeepsFloor(t *testing.T) {
+	p := newPolicy(t, "")
+	now := time.Now()
+	complete(p, "ahead", 0, 1000, 0) // "ahead" has used more than "held".
+	whole := band(queue("held", 0, now, nil), queue("ahead", 0, now, nil))
+	view := filtered{MockPriorityBandAccessor: band(queue("ahead", 0, now, nil)), whole: whole}
+
+	got, err := p.Pick(context.Background(), view)
+	require.NoError(t, err)
+	require.Equal(t, "ahead", got.FlowKey().ID)
+	assert.Zero(t, p.floorFor(0).virtualService, "a filtered pick does not raise the floor")
+
+	got, err = p.Pick(context.Background(), whole)
+	require.NoError(t, err)
+	assert.Equal(t, "held", got.FlowKey().ID, "the held flow keeps its credit once the band is whole")
+	assert.Zero(t, virtualService(p, "held"))
+}
+
 // Raising a flow to the minimum never lowers one that is ahead of it.
 func TestCatchUp_NeverLowers(t *testing.T) {
 	s := &flowState{}

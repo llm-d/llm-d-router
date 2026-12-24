@@ -76,6 +76,10 @@ type FairnessPolicy interface {
 	// State may also be updated out-of-band (e.g., from monitoring a metrics server, from integrating with request
 	// lifecycle hooks, etc.).
 	//
+	// flowGroup may be a FilteredBand: a view holding only the requests a stage gate does not hold back. Its flows
+	// keep their FlowKeys, and the returned flow is one of its flows. State that must cover every backlogged flow is
+	// read through UnfilteredBand.
+	//
 	// Returns:
 	//   - flow: The Flow to service next. Returns nil if no valid candidate is found (e.g., all queues empty).
 	//   - err: Only returned for unrecoverable internal errors. Policies should generally return (nil, nil) if simply
@@ -194,6 +198,24 @@ func SaturationStageFromContext(ctx context.Context) string {
 type DispatchReservationTracker interface {
 	ReserveDispatch(requestID string) bool
 	ReleaseDispatch(requestID string) bool
+}
+
+// StageScopedReservationTracker is an optional interface for a DispatchReservationTracker that can count a
+// reservation against only some pipeline stages. The flow controller reserves a request whose stage demand
+// (StageDemander) needs decode but not prefill through ReserveDispatchForStages with the stages it needs, so the
+// reservation does not saturate a stage the request never uses. ReleaseDispatch, which the embedded
+// DispatchReservationTracker requires, releases it as any other reservation.
+type StageScopedReservationTracker interface {
+	DispatchReservationTracker
+	ReserveDispatchForStages(requestID string, stages []string) bool
+}
+
+// StageCoverageReporter is an optional interface for a SaturationDetector whose signal covers only some pipeline
+// stages, such as a composite whose children are each scoped to a stage. CoversStage reports whether any part of
+// the detector evaluates stage; a detector that does not implement it covers every stage. A stage the detector does
+// not cover reads as unsaturated whatever its load.
+type StageCoverageReporter interface {
+	CoversStage(stage string) bool
 }
 
 // ReservationBoundedDetector is an optional interface for a SaturationDetector whose
@@ -329,8 +351,22 @@ type BandSelectionParameters struct {
 
 	// Ceilings holds the ceilings computed by the UsageLimitPolicy for this cycle, indexed in step with
 	// Priorities. A band whose ceiling is at or below Saturation is gated and is skipped wherever it is
-	// ranked.
+	// ranked, unless Eligible says it can still dispatch.
 	Ceilings []float64
+
+	// Eligible, when non-nil, reports per band, in step with Priorities, whether the band can dispatch this
+	// cycle. It refines the gate Ceilings describe: a band whose ceiling is at or below Saturation, the highest
+	// stage saturation, may still dispatch the requests whose stage demand (StageDemander) avoids the saturated
+	// stage. A nil Eligible means Saturation < Ceilings[i]. Read it through BandEligible.
+	Eligible []bool
+}
+
+// BandEligible reports whether the band at index i of Priorities can dispatch this cycle.
+func (p BandSelectionParameters) BandEligible(i int) bool {
+	if p.Eligible != nil {
+		return p.Eligible[i]
+	}
+	return p.Saturation < p.Ceilings[i]
 }
 
 // BandSelectionPolicy governs the order in which priority bands are offered a dispatch opportunity.

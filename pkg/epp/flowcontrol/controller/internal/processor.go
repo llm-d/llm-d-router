@@ -144,6 +144,20 @@ type Processor struct {
 	// queue-capacity rejections. Only accessed from the Run goroutine.
 	drain *drainEstimator
 
+	// lanes indexes the queued items that need decode but not prefill, so a band that prefill alone gates can
+	// still dispatch them. Only accessed from the Run goroutine.
+	lanes laneIndex
+
+	// eligible is the reusable buffer of per-band dispatch eligibility handed to the BandSelectionPolicy.
+	// Only accessed from the Run goroutine.
+	eligible []bool
+
+	// prefillGated holds the priorities that the most recent dispatch cycle found gated with their decode stage
+	// open: the bands in which a request's stage demand changes when it dispatches. Written by the Run goroutine
+	// only when the set changes; gatedScratch is its reusable working buffer.
+	prefillGated atomic.Pointer[[]int]
+	gatedScratch []int
+
 	// queued reports whether the most recent dispatch cycle left work in a queue. The Run
 	// loop reads it to pick the next dispatch timer interval; see idleDispatchInterval.
 	// Only accessed from the Run goroutine.
@@ -176,6 +190,19 @@ type regimeSample struct {
 	empty bool
 	// since is the wall-clock time at which empty last changed value, or the zero time if it has never changed.
 	since time.Time
+	// decodeEmpty and decodeSince are the same observation for a request that needs only the decode stage: the pool
+	// is empty or has no endpoint that serves decode. A pool that lost only its prefill endpoints is unavailable to
+	// every other request, but not to these.
+	decodeEmpty bool
+	decodeSince time.Time
+}
+
+// unavailable returns the regime in force for item: whether it can reach no endpoint, and since when.
+func (r *regimeSample) unavailable(item *FlowItem) (bool, time.Time) {
+	if item.lane != laneNone {
+		return r.decodeEmpty, r.decodeSince
+	}
+	return r.empty, r.since
 }
 
 // NewProcessor creates a new Processor instance.
@@ -213,6 +240,7 @@ func NewProcessor(
 		enqueueChan:          make(chan *FlowItem, enqueueChannelBufferSize),
 		reclamation:          reclamation,
 		drain:                newDrainEstimator(),
+		lanes:                newLaneIndex(),
 	}
 	// Seeded so readers never handle a nil sample. The pool reads as non-empty until the first dispatch cycle observes
 	// otherwise, which keeps a request that arrives before that cycle on the saturation budget.
@@ -341,6 +369,7 @@ func (p *Processor) Run(ctx context.Context) {
 		case <-ctx.Done():
 			p.shutdown()
 			p.wg.Wait()
+			p.lanes = newLaneIndex()
 			return
 		case item, ok := <-p.enqueueChan:
 			if !ok { // Should not happen in practice, but is a clean shutdown signal.
@@ -392,6 +421,7 @@ func (p *Processor) enqueue(item *FlowItem) {
 	key := req.FlowKey()
 	priorityStr := strconv.Itoa(key.Priority)
 	outcome := item.FinalState()
+	item.lane = laneOf(req)
 
 	startTime := p.clock.Now()
 
@@ -417,7 +447,8 @@ func (p *Processor) enqueue(item *FlowItem) {
 	// The active queue-wait budget includes time spent in the processor's enqueue buffer.
 	regime := p.regime.Load()
 	if isExpired(item, p.clock.Now(), regime, p.noEndpointRequestTTL) {
-		p.finalizeAndRecordDrop(item, expiryError(regime.empty))
+		empty, _ := regime.unavailable(item)
+		p.finalizeAndRecordDrop(item, expiryError(empty))
 		return
 	}
 
@@ -445,7 +476,7 @@ func (p *Processor) enqueue(item *FlowItem) {
 	if !ok {
 		// When the pool has no endpoints, the queue is acting as a scale-from-zero waiting room. A capacity rejection in
 		// that state reflects genuine unavailability (surfaced as 503), not backpressure against a contended pool (429).
-		if p.regime.Load().empty {
+		if empty, _ := p.regime.Load().unavailable(item); empty {
 			p.logger.V(logutil.DEBUG).Info("Rejecting request, queue at capacity with no endpoints",
 				"flowKey", key, "requestID", req.ID(), "reqByteSize", req.ByteSize(),
 				"bandLen", stats.Band.Len, "bandCapacityRequests", stats.Band.CapacityRequests,
@@ -487,6 +518,9 @@ func (p *Processor) enqueue(item *FlowItem) {
 		return
 	}
 	queued = true
+	if item.lane != laneNone {
+		p.lanes.add(item, flowQueue)
+	}
 	p.logger.V(logutil.TRACE).Info("Item enqueued.",
 		"flowKey", key, "requestID", req.ID())
 }
@@ -674,6 +708,9 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	defer func() {
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
 	}()
+	// Entries of items finalized off the Run goroutine leave the lane index within one sweep interval, whether or
+	// not a band view reaches them first.
+	p.lanes.maybePrune(dispatchCycleStart, p.cleanupSweepInterval)
 
 	prefill, decode, interleaved := partitionEndpoints(pool)
 
@@ -683,6 +720,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	decode = append(decode, interleaved...)
 
 	saturation := -1.0
+	stages := stageSaturations{decode: -1, decodeServable: len(decode) > 0}
 	unavailable := len(pool) == 0
 	for _, part := range []struct {
 		name      string
@@ -706,6 +744,9 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		}
 		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
 		metrics.RecordFlowControlPoolSaturation(p.poolName, part.name, stageSat)
+		if part.name == flowcontrol.SaturationStageDecode {
+			stages.decode = stageSat
+		}
 		if stageSat > saturation {
 			saturation = stageSat
 		}
@@ -721,8 +762,15 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	}
 
 	// Run is the sole writer, so the load and the store cannot interleave with another write.
-	if unavailable != p.regime.Load().empty {
-		p.regime.Store(&regimeSample{empty: unavailable, since: p.clock.Now()})
+	if regime := p.regime.Load(); unavailable != regime.empty || !stages.decodeServable != regime.decodeEmpty {
+		next := *regime
+		if unavailable != regime.empty {
+			next.empty, next.since = unavailable, p.clock.Now()
+		}
+		if !stages.decodeServable != regime.decodeEmpty {
+			next.decodeEmpty, next.decodeSince = !stages.decodeServable, p.clock.Now()
+		}
+		p.regime.Store(&next)
 	}
 
 	metrics.RecordFlowControlPoolSaturation(p.poolName, "effective", saturation)
@@ -746,30 +794,64 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			break
 		}
 	}
+	// A band is eligible when it is ungated, or when its gate leaves the decode stage open and it holds requests
+	// that need only decode. Band selection ranks on the same eligibility the loop below dispatches on.
+	eligible := p.eligibleBuffer(len(priorities))
+	gated := p.gatedScratch[:0]
+	for i, priority := range priorities {
+		switch {
+		case saturation < ceilings[i]:
+			eligible[i] = true
+		case stages.decodeOpen(ceilings[i]):
+			gated = append(gated, priority)
+			eligible[i] = p.lanes.has(priority)
+		}
+	}
+	p.gatedScratch = gated
+	if prev := p.prefillGated.Load(); prev == nil || !slices.Equal(*prev, gated) {
+		next := slices.Clone(gated)
+		p.prefillGated.Store(&next)
+	}
 
 	order := p.orderBuffer(len(priorities))
 	p.bandSelectionPolicy.Rank(ctx, flowcontrol.BandSelectionParameters{
 		Saturation: saturation,
 		Priorities: priorities,
 		Ceilings:   ceilings,
+		Eligible:   eligible,
 	}, order)
 
 	for _, i := range order {
 		priority := priorities[i]
 		// Gating is per band, so a gated band is skipped wherever it is ranked rather than ending the cycle.
-		if saturation >= ceilings[i] {
+		// A gated band whose decode stage is below its ceiling stays open to the requests that need only decode
+		// (eligible): prefill, or a missing prefill stage, is then the whole of the gate.
+		if !eligible[i] {
 			// A gated band may still hold queued work behind the gate; syncBusy
 			// reads queue occupancy after the cycle.
 			continue
 		}
+		gated := saturation >= ceilings[i]
 
 		originalBand, err := p.registry.PriorityBandAccessor(priority)
 		if err != nil {
 			p.logger.Error(err, "Failed to get PriorityBandAccessor, skipping band", "priority", priority)
 			continue
 		}
+		// The fairness policy picks only among what can dispatch: past a gate, the flows holding requests that
+		// need only decode; with no decode endpoint, the flows whose head is not such a request.
+		band := originalBand
+		switch {
+		case gated:
+			band = p.lanes.view(originalBand)
+		case !stages.decodeServable && p.lanes.has(priority):
+			band = servableView(originalBand)
+		}
+		if band == nil {
+			continue
+		}
 
-		item, err := p.selectItem(ctx, originalBand)
+		item, err := p.selectItem(ctx, band)
 		if err != nil {
 			p.logger.Error(err, "Failed to select item, skipping priority band for this cycle",
 				"priority", priority)
@@ -778,10 +860,14 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		if item == nil {
 			continue
 		}
+		// Defensive: a view never offers these, but a policy could return an item outside it.
+		if lane := laneOfItem(item); (gated && lane == laneNone) || (!stages.decodeServable && lane != laneNone) {
+			continue
+		}
 
 		// --- Dispatch ---
 		req := item.OriginalRequest()
-		dispatched, err := p.dispatchItem(item)
+		dispatched, err := p.dispatchItemPaced(item, !gated)
 		if err != nil {
 			p.logger.Error(err, "Failed to dispatch item, skipping priority band for this cycle",
 				"flowKey", req.FlowKey(), "requestID", req.ID())
@@ -792,22 +878,36 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			// before any lower-ranked band is offered the slot.
 			return dispatchStepProgressed
 		}
+		// A request that passed a gated band is charged to its band as any other: the band was eligible, so band
+		// selection offered it the opportunity in ranked order, after every band ranked ahead of it found nothing
+		// to dispatch.
 		p.bandSelectionPolicy.RecordDispatch(ctx, priority)
+		if gated {
+			// The gate still holds the band's other requests back, so the dispatch does not relieve the blocking.
+			p.reclaimForBlocked(ctx, saturation, priorities, ceilings, breakIdx, unavailable, stages)
+		}
 		return dispatchStepDispatched
 	}
 
-	// The cycle dispatched nothing. When a band is gated, the break is where head-of-line blocking bit, and
-	// reclamation is evaluated there to recover capacity for the work it holds back.
-	if breakIdx < len(priorities) {
-		p.logger.V(logutil.DEBUG).Info("Priority band is saturated; enforcing HoL blocking.",
-			"priority", priorities[breakIdx], "saturation", saturation, "usageLimit", ceilings[breakIdx])
-		// A pool that is empty or has no endpoints for a required stage cannot dispatch the blocked work
-		// until an endpoint appears, so revoking in-flight requests would free nothing it can use.
-		if p.reclamation != nil && !unavailable {
-			p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx)
-		}
-	}
+	p.reclaimForBlocked(ctx, saturation, priorities, ceilings, breakIdx, unavailable, stages)
 	return dispatchStepBlocked
+}
+
+// reclaimForBlocked evaluates reclamation when a band is gated: the break (breakIdx) is where head-of-line blocking
+// bit, and reclamation recovers capacity there for the work the gate holds back. The cycle either dispatched nothing
+// or dispatched only past a gate, which leaves the blocked work where it was.
+func (p *Processor) reclaimForBlocked(ctx context.Context, saturation float64, priorities []int, ceilings []float64,
+	breakIdx int, unavailable bool, stages stageSaturations) {
+	if breakIdx >= len(priorities) {
+		return
+	}
+	p.logger.V(logutil.DEBUG).Info("Priority band is saturated; enforcing HoL blocking.",
+		"priority", priorities[breakIdx], "saturation", saturation, "usageLimit", ceilings[breakIdx])
+	// A pool that is empty or has no endpoints for a required stage cannot dispatch the blocked work
+	// until an endpoint appears, so revoking in-flight requests would free nothing it can use.
+	if p.reclamation != nil && !unavailable {
+		p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx, stages)
+	}
 }
 
 // ceilingsBuffer returns the reusable ceilings buffer sized to n, every element reset to 1.0 (no
@@ -822,6 +922,16 @@ func (p *Processor) ceilingsBuffer(n int) []float64 {
 		buf[i] = 1.0
 	}
 	return buf
+}
+
+// eligibleBuffer returns the reusable band eligibility buffer sized to n, every element reset to false.
+func (p *Processor) eligibleBuffer(n int) []bool {
+	if cap(p.eligible) < n {
+		p.eligible = make([]bool, n)
+	}
+	p.eligible = p.eligible[:n]
+	clear(p.eligible)
+	return p.eligible
 }
 
 // orderBuffer returns the reusable band order buffer sized to n, reset to the identity permutation.
@@ -898,8 +1008,19 @@ func (p *Processor) selectItem(
 // dispatchItem handles the final steps of dispatching an item: removing it from the queue and finalizing its outcome.
 // It reports whether the item was actually dispatched.
 func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, error) {
+	return p.dispatchItemPaced(itemAcc, true)
+}
+
+// dispatchItemPaced is dispatchItem. paced reports whether the dispatch counts toward the drain estimate behind the
+// Retry-After hint: a dispatch past a gate that holds the rest of its band back does not drain that work, and counting
+// it would project a shorter wait than the held requests face.
+func (p *Processor) dispatchItemPaced(itemAcc flowcontrol.QueueItemAccessor, paced bool) (bool, error) {
 	req := itemAcc.OriginalRequest()
 	key := req.FlowKey()
+	if item, ok := itemAcc.(*FlowItem); ok {
+		// The item leaves its queue here or has already left it, so its lane entry goes now.
+		p.lanes.remove(item)
+	}
 	managedQ, err := p.registry.ManagedQueue(key)
 	if err != nil {
 		return false, fmt.Errorf("failed to get ManagedQueue for flow %s: %w", key, err)
@@ -928,7 +1049,7 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 	}
 
 	reservationTracker, tracksReservations := p.saturationDetector.(flowcontrol.DispatchReservationTracker)
-	reserved := tracksReservations && reservationTracker.ReserveDispatch(req.ID())
+	reserved := tracksReservations && p.reserveDispatch(reservationTracker, removedItem)
 	p.logger.V(logutil.TRACE).Info("Item dispatched.", "flowKey", req.FlowKey(), "requestID", req.ID())
 	removedItem.FinalizeWithError(nil)
 	if outcome := removedItem.FinalState().Outcome; outcome != types.QueueOutcomeDispatched {
@@ -938,8 +1059,41 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 		p.recordDrop(outcome)
 		return false, nil
 	}
-	p.drain.recordDispatch(key.Priority, p.clock.Now())
+	if paced {
+		p.drain.recordDispatch(key.Priority, p.clock.Now())
+	}
 	return true, nil
+}
+
+// reserveDispatch takes the dispatch reservation of item. A tracker that can scope a reservation to stages charges an
+// item that needs only decode to decode alone, so it does not count against a prefill stage it never uses.
+func (p *Processor) reserveDispatch(tracker flowcontrol.DispatchReservationTracker, item *FlowItem) bool {
+	req := item.OriginalRequest()
+	if item.lane != laneNone {
+		if scoped, ok := tracker.(flowcontrol.StageScopedReservationTracker); ok {
+			return scoped.ReserveDispatchForStages(req.ID(), decodeStage)
+		}
+	}
+	return tracker.ReserveDispatch(req.ID())
+}
+
+var decodeStage = []string{flowcontrol.SaturationStageDecode}
+
+// PrefillGated reports whether the most recent dispatch cycle found the band of priority gated with its decode stage
+// open: the state in which a request of the band that needs only decode dispatches ahead of the band's requests that
+// need prefill. A priority that is not a band reports whether any band was. Before the first cycle it reports true.
+func (p *Processor) PrefillGated(priority int) bool {
+	gated := p.prefillGated.Load()
+	if gated == nil {
+		return true
+	}
+	if slices.Contains(*gated, priority) {
+		return true
+	}
+	if _, err := p.registry.PriorityBandAccessor(priority); err != nil {
+		return len(*gated) > 0
+	}
+	return false
 }
 
 // runCleanupSweep starts a background goroutine that periodically scans all queues for externally finalized items
@@ -975,7 +1129,6 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 func (p *Processor) sweepFinalizedItems() {
 	now := p.clock.Now()
 	regime := p.regime.Load()
-	expiryErr := expiryError(regime.empty)
 
 	// oldest is the earliest enqueue time the sweep leaves queued in each priority band, merged across its workers.
 	var oldestMu sync.Mutex
@@ -1001,10 +1154,11 @@ func (p *Processor) sweepFinalizedItems() {
 			// Finalizing here rather than in a separate pass keeps expiry to a single scan. Finalization is
 			// idempotent, and an item finalized but not removed is the same zombie state the sweep already
 			// tolerates, so a queue that declines the removal costs nothing beyond a later sweep.
-			item.FinalizeWithError(expiryErr)
+			empty, _ := regime.unavailable(item)
+			item.FinalizeWithError(expiryError(empty))
 			logger.V(logutil.TRACE).Info("Evicted item, queue-wait budget exhausted.",
 				"requestID", item.OriginalRequest().ID(), "outcome", item.FinalState().Outcome,
-				"poolEmpty", regime.empty)
+				"poolEmpty", empty)
 			return true
 		}
 		removedItems := managedQ.Cleanup(predicate)
@@ -1067,7 +1221,8 @@ func isExpired(
 	noEndpointRequestTTL time.Duration,
 ) bool {
 	budget := item.EffectiveTTL()
-	if regime.empty {
+	empty, since := regime.unavailable(item)
+	if empty {
 		budget = noEndpointRequestTTL
 	}
 	if budget <= 0 {
@@ -1075,8 +1230,8 @@ func isExpired(
 	}
 
 	chargeFrom := item.EnqueueTime()
-	if regime.since.After(chargeFrom) {
-		chargeFrom = regime.since
+	if since.After(chargeFrom) {
+		chargeFrom = since
 	}
 	return !now.Before(chargeFrom.Add(budget))
 }

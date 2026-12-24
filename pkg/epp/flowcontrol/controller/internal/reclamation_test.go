@@ -343,7 +343,7 @@ func TestBandHasWaitingRequests_DrainedQueueWithNilHead(t *testing.T) {
 			callback(drained)
 		},
 	}
-	assert.False(t, bandHasWaitingRequests(band), "a queue with no head has no waiting request")
+	assert.False(t, bandHasBlockedRequests(band, true), "a queue with no head has no waiting request")
 }
 
 func TestDispatchCycle_VictimNotStrictlyLower_NoReclamation(t *testing.T) {
@@ -410,11 +410,11 @@ func TestMaybeReclaim_ZeroCeilingBand_NotEligibleDemand(t *testing.T) {
 
 	// A zero-ceiling band is permanently blocked by policy; no amount of reclamation can unblock
 	// it, so its queue must not count as eviction demand.
-	h.processor.maybeReclaim(h.ctx, 1.0, []int{testFlow.Priority}, []float64{0}, 0)
+	h.processor.maybeReclaim(h.ctx, 1.0, []int{testFlow.Priority}, []float64{0}, 0, stageSaturations{decode: 1.0, decodeServable: true})
 	assert.Empty(t, evictor.totalEvictCalls(), "a zero-ceiling band must not trigger reclamation")
 
 	// Positive control: the same demand against an attainable ceiling reclaims.
-	h.processor.maybeReclaim(h.ctx, 1.0, []int{testFlow.Priority}, []float64{0.9}, 0)
+	h.processor.maybeReclaim(h.ctx, 1.0, []int{testFlow.Priority}, []float64{0.9}, 0, stageSaturations{decode: 1.0, decodeServable: true})
 	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "an attainable blocked ceiling must reclaim")
 }
 
