@@ -41,6 +41,11 @@ type Config struct {
 	// Defaults to 4194304 if unset.
 	QueueThresholdTokens     int64  `json:"queueThresholdTokens"`
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
+	// RestoreCostFactor is the load one RestoreRequestTokens token adds, as a
+	// fraction of an uncached prompt token: the engine's time to load a cached
+	// token into GPU memory over its time to prefill one. Must be
+	// non-negative. Defaults to 0, which ignores restores.
+	RestoreCostFactor float64 `json:"restoreCostFactor,omitempty"`
 }
 
 // compile-time type assertion
@@ -51,6 +56,8 @@ type TokenLoadScorer struct {
 	queueThresholdTokens         float64
 	inFlightLoadDataKey          fwkplugin.DataKey
 	uncachedRequestTokensDataKey fwkplugin.DataKey
+	restoreRequestTokensDataKey  fwkplugin.DataKey
+	restoreCostFactor            float64
 }
 
 func TokenLoadScorerFactory(name string, params *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
@@ -65,12 +72,17 @@ func TokenLoadScorerFactory(name string, params *json.Decoder, _ fwkplugin.Handl
 	if cfg.QueueThresholdTokens <= 0 {
 		cfg.QueueThresholdTokens = tokenQueueThresholdDefault
 	}
+	if cfg.RestoreCostFactor < 0 {
+		return nil, fmt.Errorf("restoreCostFactor must be non-negative, got %v", cfg.RestoreCostFactor)
+	}
 
 	return &TokenLoadScorer{
 		typedName:                    fwkplugin.TypedName{Type: TokenLoadScorerType, Name: name},
 		queueThresholdTokens:         float64(cfg.QueueThresholdTokens),
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
 		uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
+		restoreRequestTokensDataKey:  attrconcurrency.RestoreRequestTokensDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
+		restoreCostFactor:            cfg.RestoreCostFactor,
 	}, nil
 }
 
@@ -83,12 +95,18 @@ func (s *TokenLoadScorer) Category() fwksched.ScorerCategory {
 }
 
 func (s *TokenLoadScorer) Consumes() fwkplugin.DataDependencies {
-	return fwkplugin.DataDependencies{
+	deps := fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
 			s.inFlightLoadDataKey:          attrconcurrency.InFlightLoad{},
 			s.uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokens{},
 		},
 	}
+	if s.restoreCostFactor > 0 {
+		deps.Optional = map[fwkplugin.DataKey]any{
+			s.restoreRequestTokensDataKey: attrconcurrency.RestoreRequestTokens{},
+		}
+	}
+	return deps
 }
 
 func (s *TokenLoadScorer) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
@@ -115,6 +133,13 @@ func (s *TokenLoadScorer) Score(ctx context.Context, _ *fwksched.InferenceReques
 			}
 		}
 		tokenLoad = float64(tokens)
+		if s.restoreCostFactor > 0 {
+			if val, ok := endpoint.Get(s.restoreRequestTokensDataKey); ok {
+				if restore, ok := val.(*attrconcurrency.RestoreRequestTokens); ok && restore != nil {
+					tokenLoad += s.restoreCostFactor * float64(restore.Tokens)
+				}
+			}
+		}
 
 		score := 0.0
 		if tokenLoad <= 0 {

@@ -51,6 +51,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -1164,6 +1165,200 @@ func TestInFlightLoadProducer_PrefixCacheDiscount_PerEndpoint(t *testing.T) {
 	require.Equal(t, int64(0), producer.tokenTracker.get(idB))
 	require.Equal(t, int64(0), producer.requestTracker.get(idA))
 	require.Equal(t, int64(0), producer.requestTracker.get(idB))
+}
+
+// tieredMatchInfo describes a 100-token prompt in ten 10-token blocks, nine of
+// them cached on the endpoint.
+func tieredMatchInfo(confirmed int, tiers map[string]int) *attrprefix.PrefixCacheMatchInfo {
+	return attrprefix.NewPrefixCacheMatchInfo(9, 10, 10).
+		WithConfirmedCachedBlockCount(confirmed).
+		WithCachedBlocksByTier(tiers)
+}
+
+func TestInFlightLoadProducer_RestoreRequestTokens(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		info        *attrprefix.PrefixCacheMatchInfo
+		role        string
+		addOutput   bool
+		wantRestore int64
+	}{
+		{
+			name:        "cpu_chain_past_gpu_chain",
+			info:        tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 4, kvcache.CPUTier: 9}),
+			wantRestore: 50,
+		},
+		{
+			name:        "cpu_copy_starting_past_block_zero",
+			info:        tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 4}),
+			wantRestore: 50,
+		},
+		{
+			name:        "cpu_only",
+			info:        tieredMatchInfo(9, map[string]int{kvcache.CPUTier: 9}),
+			wantRestore: 90,
+		},
+		{
+			name:        "tier_outside_inline_storage",
+			info:        tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 2, kvcache.CPUTier: 4, "storage": 9}),
+			wantRestore: 70,
+		},
+		{
+			name:        "speculative_chain_shorter_than_confirmed",
+			info:        tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 1, kvcache.CPUTier: 9, attrprefix.SpeculativeTierKey: 2}),
+			wantRestore: 70,
+		},
+		{
+			name:        "speculative_blocks_starting_past_block_zero",
+			info:        tieredMatchInfo(4, map[string]int{kvcache.GPUTier: 2, kvcache.CPUTier: 4}),
+			wantRestore: 20,
+		},
+		{
+			name:        "prefill_only_endpoint",
+			info:        tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 4, kvcache.CPUTier: 9}),
+			role:        bylabel.RolePrefill,
+			addOutput:   true,
+			wantRestore: 50,
+		},
+		{
+			name:        "decode_only_endpoint_charged_input",
+			info:        tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 4, kvcache.CPUTier: 9}),
+			role:        bylabel.RoleDecode,
+			wantRestore: 50,
+		},
+		{
+			name: "no_tier_data",
+			info: attrprefix.NewPrefixCacheMatchInfo(9, 10, 10),
+		},
+		{
+			name: "gpu_chain_covers_confirmed",
+			info: tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 9, kvcache.CPUTier: 9}),
+		},
+		{
+			name: "speculative_blocks_past_confirmed",
+			info: tieredMatchInfo(4, map[string]int{kvcache.GPUTier: 4, attrprefix.SpeculativeTierKey: 9}),
+		},
+		{
+			name: "speculative_chain_covers_cpu_copies",
+			info: tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 4, kvcache.CPUTier: 9, attrprefix.SpeculativeTierKey: 9}),
+		},
+		{
+			name:      "decode_only_endpoint_charged_output_only",
+			info:      tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 4, kvcache.CPUTier: 9}),
+			role:      bylabel.RoleDecode,
+			addOutput: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw, err := json.Marshal(Config{AddEstimatedOutputTokens: tt.addOutput})
+			require.NoError(t, err)
+			plugin, err := InFlightLoadProducerFactory(tt.name, json.NewDecoder(bytes.NewReader(raw)), testutils.NewTestHandle(t.Context()))
+			require.NoError(t, err)
+			p := plugin.(*InFlightLoadProducer)
+			baseline := newStubSchedulingEndpoint("baseline")
+			baseline.metadata.Labels = map[string]string{bylabel.RoleLabel: tt.role}
+			baseline.Put(p.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(9, 10, 10))
+			endpoint := newStubSchedulingEndpoint("tiered")
+			endpoint.metadata.Labels = map[string]string{bylabel.RoleLabel: tt.role}
+			endpoint.Put(p.prefixMatchInfoDK, tt.info)
+			scoped, violations := datagraph.Scope(logr.Discard(), "Produce", p, []fwksched.Endpoint{baseline, endpoint})
+
+			require.NoError(t, p.Produce(t.Context(), makeTokenRequest("req-restore", 100), scoped))
+			require.NoError(t, violations.Write())
+
+			var gotRestore int64
+			if restore, ok := endpoint.Get(p.restoreRequestTokensDk); ok {
+				gotRestore = restore.(*attrconcurrency.RestoreRequestTokens).Tokens
+			}
+			require.Equal(t, tt.wantRestore, gotRestore)
+
+			wantUncached, ok := baseline.Get(p.uncachedRequestTokensDk)
+			require.True(t, ok)
+			gotUncached, ok := endpoint.Get(p.uncachedRequestTokensDk)
+			require.True(t, ok)
+			require.Equal(t, wantUncached, gotUncached, "tier data must not change the uncached projection")
+		})
+	}
+}
+
+func TestInFlightLoadProducer_RestoreRequestTokensByRequest(t *testing.T) {
+	t.Parallel()
+
+	embeddings := makeTokenRequest("req-embeddings", 100)
+	embeddings.Body.Embeddings = &fwkrequest.EmbeddingsRequest{}
+
+	tests := []struct {
+		name        string
+		request     *fwksched.InferenceRequest
+		role        string
+		addOutput   bool
+		wantRestore int64
+	}{
+		{
+			name:        "prompt_token_scale_applies",
+			request:     makeScaledTokenRequest("req-scaled", 100, 2.5),
+			wantRestore: 125,
+		},
+		{
+			name:        "embeddings_on_decode_only_endpoint",
+			request:     embeddings,
+			role:        bylabel.RoleDecode,
+			addOutput:   true,
+			wantRestore: 50,
+		},
+		{
+			name: "request_skips_cache_reads",
+			request: makeBodyRequest("req-skip", 100, reqcommon.APITypeCompletions,
+				fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: 0}),
+		},
+		{
+			name: "request_skips_cache_reads_on_prefill_only_endpoint",
+			request: makeBodyRequest("req-skip-prefill", 100, reqcommon.APITypeCompletions,
+				fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: 0}),
+			role:        bylabel.RolePrefill,
+			wantRestore: 50,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := newEngineLoadTestProducer(t.Context(), t, Config{AddEstimatedOutputTokens: tt.addOutput})
+			endpoint := newStubSchedulingEndpoint("tiered")
+			endpoint.metadata.Labels = map[string]string{bylabel.RoleLabel: tt.role}
+			endpoint.Put(p.prefixMatchInfoDK, tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 4, kvcache.CPUTier: 9}))
+
+			require.NoError(t, p.Produce(t.Context(), tt.request, []fwksched.Endpoint{endpoint}))
+
+			var gotRestore int64
+			if raw, ok := endpoint.Get(p.restoreRequestTokensDk); ok {
+				gotRestore = raw.(*attrconcurrency.RestoreRequestTokens).Tokens
+			}
+			require.Equal(t, tt.wantRestore, gotRestore)
+		})
+	}
+}
+
+func TestInFlightLoadProducer_RestoreTokensNotCommitted(t *testing.T) {
+	t.Parallel()
+
+	p := newEngineLoadTestProducer(t.Context(), t, Config{})
+	res := makeSchedulingResult("tiered")
+	endpoint := res.ProfileResults["default"].TargetEndpoints[0]
+	endpoint.Put(p.prefixMatchInfoDK, tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 4, kvcache.CPUTier: 9}))
+	req := makeTokenRequest("req-commit", 100)
+	require.NoError(t, p.Produce(t.Context(), req, []fwksched.Endpoint{endpoint}))
+	_, ok := endpoint.Get(p.restoreRequestTokensDk)
+	require.True(t, ok)
+
+	require.NoError(t, p.PreRequest(t.Context(), req, res))
+
+	require.Equal(t, int64(10), p.GetTokens(endpoint.GetMetadata().ID.String()))
 }
 
 // TestInFlightLoadProducer_BalancedAddRelease_MultipleProfilesSameEndpoint verifies that

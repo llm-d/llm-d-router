@@ -52,6 +52,7 @@ import (
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -227,6 +228,8 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
 		uncachedRequestTokensDk:   attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name),
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
+		restoreRequestTokensDk:    attrconcurrency.RestoreRequestTokensDataKey.WithNonEmptyProducerName(name),
+		restoreRequestTokensSlot:  datalayer.NewSlot[*attrconcurrency.RestoreRequestTokens](attrconcurrency.RestoreRequestTokensDataKey.WithNonEmptyProducerName(name)),
 		syncCrossReplicaState:     syncCrossReplicaState,
 		ttftPrediction:            cfg.TTFTPredictionMetrics,
 		now:                       time.Now,
@@ -282,6 +285,8 @@ type InFlightLoadProducer struct {
 	// so a future drift surfaces at the assignment boundary, not when a
 	// scorer tries to read it.
 	uncachedRequestTokensSlot *datalayer.Slot[*attrconcurrency.UncachedRequestTokens]
+	restoreRequestTokensDk    fwkplugin.DataKey
+	restoreRequestTokensSlot  *datalayer.Slot[*attrconcurrency.RestoreRequestTokens]
 	syncCrossReplicaState     bool
 	// ttftPrediction is nil unless TTFT prediction metrics are configured.
 	ttftPrediction *TTFTPredictionMetricsConfig
@@ -659,6 +664,11 @@ func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.Infe
 			p.uncachedRequestTokensSlot.Put(e, &attrconcurrency.UncachedRequestTokens{
 				Tokens: tokens,
 			})
+			if restore := p.restoreRequestTokens(e, request, skipsCache); restore > 0 {
+				p.restoreRequestTokensSlot.Put(e, &attrconcurrency.RestoreRequestTokens{
+					Tokens: restore,
+				})
+			}
 		}
 	}
 	return nil
@@ -846,7 +856,7 @@ func (p *InFlightLoadProducer) scaledUncachedInputTokens(endpoint fwksched.Endpo
 // the client's request skips cache reads.
 func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache bool) int64 {
 	prefillOnly := endpointHasPrefillOnlyRole(endpoint)
-	recomputesPrompt := skipsCache && !prefillOnly && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
+	recomputesPrompt := endpointRecomputesPrompt(endpoint, skipsCache)
 	var adjustedInput int64
 	if recomputesPrompt {
 		adjustedInput = scalePromptTokens(nonNeg(inputTokens), requestPromptTokenScale(request))
@@ -881,6 +891,44 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 		return adjustedInput + output
 	}
 	return adjustedInput
+}
+
+// endpointRecomputesPrompt reports whether endpoint computes the whole prompt
+// for a request that skips cache reads.
+func endpointRecomputesPrompt(endpoint fwksched.Endpoint, skipsCache bool) bool {
+	return skipsCache && !endpointHasPrefillOnlyRole(endpoint) && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
+}
+
+// restoreRequestTokens returns the RestoreRequestTokens count for the request
+// on endpoint. It is zero where estimateRequestTokens applies no prefix cache
+// discount.
+func (p *InFlightLoadProducer) restoreRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, skipsCache bool) int64 {
+	if endpointRecomputesPrompt(endpoint, skipsCache) {
+		return 0
+	}
+	embeddings := request != nil && request.Body != nil && request.Body.Embeddings != nil
+	if p.addEstimatedOutputTokens && endpointHasDecodeOnlyRole(endpoint) && !embeddings {
+		return 0
+	}
+	return scalePromptTokens(lowerTierCachedTokens(endpoint, p.prefixMatchInfoDK), requestPromptTokenScale(request))
+}
+
+// lowerTierCachedTokens returns the endpoint's confirmed cached prefix past
+// the longer of its GPU and speculative chains, or zero without per-tier
+// counts.
+func lowerTierCachedTokens(endpoint fwksched.Endpoint, prefixMatchInfoKey fwkplugin.DataKey) int64 {
+	raw, ok := attrprefix.PeekAttribute(endpoint, prefixMatchInfoKey)
+	if !ok {
+		return 0
+	}
+	info, ok := raw.(*attrprefix.PrefixCacheMatchInfo)
+	if !ok || info == nil || info.BlockSizeTokens() <= 0 || !info.HasTierData() {
+		return 0
+	}
+	gpu, _ := info.CachedBlocksForTier(kvcache.GPUTier)
+	speculative, _ := info.CachedBlocksForTier(attrprefix.SpeculativeTierKey)
+	blocks := info.ConfirmedCachedBlockCount() - max(gpu, speculative)
+	return nonNeg(int64(blocks)) * int64(info.BlockSizeTokens())
 }
 
 func requestSkipsPrefixCache(request *fwksched.InferenceRequest) bool {
@@ -1214,7 +1262,7 @@ func uncachedInputTokens(endpoint fwksched.Endpoint, inputTokens int64, prefixMa
 	if endpoint == nil {
 		return nonNeg(inputTokens)
 	}
-	raw, ok := endpoint.Get(prefixMatchInfoKey)
+	raw, ok := attrprefix.PeekAttribute(endpoint, prefixMatchInfoKey)
 	if !ok {
 		return nonNeg(inputTokens)
 	}
@@ -1284,6 +1332,7 @@ func (p *InFlightLoadProducer) Produces() map[fwkplugin.DataKey]any {
 	out := map[fwkplugin.DataKey]any{
 		p.dk:                      attrconcurrency.InFlightLoad{},
 		p.uncachedRequestTokensDk: attrconcurrency.UncachedRequestTokens{},
+		p.restoreRequestTokensDk:  attrconcurrency.RestoreRequestTokens{},
 	}
 	if p.engineLedger != nil && p.syncCrossReplicaState {
 		out[p.syncDK] = attrconcurrency.InFlightLoad{}
