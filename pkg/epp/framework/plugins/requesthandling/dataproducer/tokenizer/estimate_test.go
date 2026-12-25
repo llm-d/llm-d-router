@@ -38,6 +38,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
@@ -463,6 +464,152 @@ func TestEstimateBackend_UnsupportedBody(t *testing.T) {
 	})
 	require.ErrorIs(t, err, errUnsupportedBody)
 	assert.Nil(t, tp)
+}
+
+// TestEstimateBackend_TruncatePromptTokensProducesNoTokens asserts a request
+// with truncate_prompt_tokens yields no tokens, since vLLM serves only the
+// truncated prompt and the estimate cannot tell which tokens it keeps. Its
+// multimodal features are kept.
+func TestEstimateBackend_TruncatePromptTokensProducesNoTokens(t *testing.T) {
+	truncate := fwkrequest.PayloadMap{reqcommon.FieldTruncatePromptTokens: float64(1)}
+	imageConv := []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+		{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
+	}}}}
+	tests := map[string]struct {
+		body *fwkrequest.InferenceRequestBody
+		// wantFeatures holds the feature count of each prompt; empty means no prompt.
+		wantFeatures []int
+	}{
+		"chat": {body: &fwkrequest.InferenceRequestBody{
+			ChatCompletions: &fwkrequest.ChatCompletionsRequest{Messages: []fwkrequest.Message{
+				{Role: "user", Content: fwkrequest.Content{Raw: strings.Repeat("hello world ", 40)}},
+			}},
+			Payload: truncate,
+		}},
+		"chat_image": {body: &fwkrequest.InferenceRequestBody{
+			ChatCompletions: &fwkrequest.ChatCompletionsRequest{Messages: []fwkrequest.Message{{
+				Role: "user",
+				Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+					{Type: "text", Text: "describe this"},
+					{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
+				}},
+			}}},
+			Payload: truncate,
+		}, wantFeatures: []int{1}},
+		"embeddings_image_batch": {body: &fwkrequest.InferenceRequestBody{
+			Embeddings: &fwkrequest.EmbeddingsRequest{Messages: fwkrequest.EmbeddingsMessages{
+				imageConv, imageConv, imageConv,
+			}},
+			Payload: truncate,
+		}, wantFeatures: []int{1, 1, 1}},
+		"completions_text": {body: &fwkrequest.InferenceRequestBody{
+			Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Raw: strings.Repeat("hello world ", 40)}},
+			Payload:     truncate,
+		}},
+		"completions_token_ids": {body: &fwkrequest.InferenceRequestBody{
+			Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{TokenIDs: [][]uint32{{1, 2, 3, 4}}}},
+			Payload:     truncate,
+		}},
+		"embeddings_token_ids": {body: &fwkrequest.InferenceRequestBody{
+			Embeddings: &fwkrequest.EmbeddingsRequest{Input: fwkrequest.EmbeddingsInput{TokenIDs: [][]uint32{{1, 2, 3, 4}}}},
+			Payload:    truncate,
+		}},
+		// Parsers that keep a proto or byte payload report the field via the flag.
+		"parsed_flag_without_payload_map": {body: &fwkrequest.InferenceRequestBody{
+			Completions:          &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Raw: strings.Repeat("hello world ", 40)}},
+			TruncatePromptTokens: true,
+		}},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			tp, err := estimateBackend{}.produce(t.Context(), tc.body)
+			if len(tc.wantFeatures) == 0 {
+				require.ErrorIs(t, err, errUnsupportedBody)
+				assert.Nil(t, tp)
+				return
+			}
+			require.NoError(t, err)
+			assert.Zero(t, tp.TokenCount())
+			require.Len(t, tp.Prompts, len(tc.wantFeatures))
+			for i, want := range tc.wantFeatures {
+				assert.Len(t, tp.Prompts[i].MultiModalFeatures, want)
+			}
+		})
+	}
+}
+
+// TestProduce_EstimateTruncatePromptTokens runs parsed OpenAI requests through
+// Plugin.Produce: a set truncate_prompt_tokens stores no tokens, an image part
+// keeps its feature, and an explicit null estimates the whole prompt.
+func TestProduce_EstimateTruncatePromptTokens(t *testing.T) {
+	p := &Plugin{typedName: plugin.TypedName{Type: PluginType, Name: "test"}, backend: estimateBackend{}}
+	imageContent := `[{"type":"text","text":"describe this"},{"type":"image_url","image_url":{"url":"` + pngBase64DataURL + `"}}]`
+	tests := map[string]struct {
+		path         string
+		raw          string
+		wantTokens   bool
+		wantFeatures int
+		wantNil      bool
+	}{
+		"chat_truncated": {
+			path:    "/v1/chat/completions",
+			raw:     `{"model":"m","truncate_prompt_tokens":8,"messages":[{"role":"user","content":"hello world hello world"}]}`,
+			wantNil: true,
+		},
+		"chat_image_truncated": {
+			path:         "/v1/chat/completions",
+			raw:          `{"model":"m","truncate_prompt_tokens":8,"messages":[{"role":"user","content":` + imageContent + `}]}`,
+			wantFeatures: 1,
+		},
+		"completions_truncated": {
+			path:    "/v1/completions",
+			raw:     `{"model":"m","truncate_prompt_tokens":8,"prompt":"hello world hello world"}`,
+			wantNil: true,
+		},
+		"responses_truncation_auto": {
+			path:    "/v1/responses",
+			raw:     `{"model":"m","truncation":"auto","input":"hello world hello world"}`,
+			wantNil: true,
+		},
+		"responses_truncation_disabled": {
+			path:       "/v1/responses",
+			raw:        `{"model":"m","truncation":"disabled","input":"hello world hello world"}`,
+			wantTokens: true,
+		},
+		"completions_null": {
+			path:       "/v1/completions",
+			raw:        `{"model":"m","truncate_prompt_tokens":null,"prompt":"hello world hello world"}`,
+			wantTokens: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			parsed, err := openai.NewOpenAIParser().ParseRequest(t.Context(), []byte(tc.raw), map[string]string{":path": tc.path})
+			require.NoError(t, err)
+			req := &fwksched.InferenceRequest{Body: parsed.Body}
+			require.NoError(t, p.Produce(t.Context(), req, nil))
+			tp := req.Body.TokenizedRequest
+			if tc.wantNil {
+				assert.Nil(t, tp)
+				return
+			}
+			require.NotNil(t, tp)
+			assert.Equal(t, tc.wantTokens, tp.TokenCount() > 0)
+			require.Len(t, tp.Prompts, 1)
+			assert.Len(t, tp.Prompts[0].MultiModalFeatures, tc.wantFeatures)
+		})
+	}
+}
+
+// TestEstimateBackend_NullTruncatePromptTokensEstimates asserts a null
+// truncate_prompt_tokens leaves the prompt estimated in full.
+func TestEstimateBackend_NullTruncatePromptTokensEstimates(t *testing.T) {
+	tp, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+		Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{TokenIDs: [][]uint32{{1, 2, 3, 4}}}},
+		Payload:     fwkrequest.PayloadMap{reqcommon.FieldTruncatePromptTokens: nil},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []uint32{1, 2, 3, 4}, tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_GeneratePassthrough asserts pre-tokenized input is kept
@@ -956,6 +1103,45 @@ func TestEstimateBackend_ResponsesImageFeature(t *testing.T) {
 	f := tp.Prompts[0].MultiModalFeatures[0]
 	assert.Equal(t, reqcommon.ModalityImage, f.Modality)
 	assert.Equal(t, strconv.FormatUint(xxhash.Sum64String(pngBase64DataURL), 16), f.Hash)
+}
+
+func TestEstimateBackend_ResponsesToolOutputImages(t *testing.T) {
+	b := estimateBackend{
+		img:         imageEstimator{mode: imageModeStatic, staticToken: 7},
+		maxMMTokens: 17,
+	}
+	first := map[string]any{"type": reqcommon.PartTypeInputImage, reqcommon.FieldImageURL: "https://example.com/a.png"}
+	second := map[string]any{"type": reqcommon.PartTypeInputImage, reqcommon.FieldImageURL: "https://example.com/b.png"}
+	body := &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
+		Input: []any{
+			map[string]any{"role": "user", "content": []any{first}},
+			map[string]any{"type": "function_call_output", "call_id": "call_1", "output": []any{
+				map[string]any{"text": "abc"},
+				second,
+				map[string]any{"type": "input_text", "text": "next"},
+				first,
+			}},
+		},
+	}}
+
+	tp, err := b.produce(t.Context(), body)
+	require.NoError(t, err)
+	require.Len(t, tp.Prompts, 1)
+	prompt := tp.Prompts[0]
+	require.Len(t, prompt.MultiModalFeatures, 3)
+	features := prompt.MultiModalFeatures
+	// The message uses seven of the 17 image tokens. Each text part
+	// takes one token and the last image gets the remaining three.
+	assert.Equal(t, reqcommon.ModalityImage, features[1].Modality)
+	assert.NotEqual(t, features[0].Hash, features[1].Hash)
+	assert.Equal(t, features[0].Hash, features[2].Hash)
+	assert.Equal(t, 9, features[1].Offset)
+	assert.Equal(t, 7, features[1].Length)
+	assert.Equal(t, 17, features[2].Offset)
+	assert.Equal(t, 3, features[2].Length)
+	require.Len(t, prompt.TokenIDs, 20)
+	assert.Equal(t, referencePack([]byte("abc")), prompt.TokenIDs[8:9])
+	assert.Equal(t, referencePack([]byte("next")), prompt.TokenIDs[16:17])
 }
 
 //nolint:goconst // "role"/"content"/"type" JSON keys read clearly inline; not worth naming

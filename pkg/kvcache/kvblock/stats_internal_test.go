@@ -92,7 +92,7 @@ func TestInMemoryStatsLifecycle(t *testing.T) {
 		stats := idx.Stats()
 		require.Equal(t, 1, stats.ResidentKeys)
 		require.Equal(t, 2, int(idx.entries.Load()))
-		// The shift-in-place truncation keeps the slice capacity at 2.
+		// The slice that replaces the truncated one has capacity 2 as well.
 		require.Equal(t, int64(2), idx.entrySlots.Load())
 		require.Equal(t, int64(1), stats.TruncatedEntries)
 		require.Equal(t, truncatedBefore+1, testutil.ToFloat64(metrics.IndexTruncatedEntries))
@@ -110,6 +110,7 @@ func TestInMemoryStatsLifecycle(t *testing.T) {
 		stats := idx.Stats()
 		require.Equal(t, 1, stats.ResidentKeys)
 		require.Equal(t, 1, int(idx.entries.Load()))
+		require.Equal(t, int64(1), idx.entrySlots.Load())
 		require.Equal(t, clearDur+1, clearDurationCount(t))
 		// podB remains, so the key survives and nothing is counted yet.
 		require.Equal(t, clearBefore, evictions("clear"))
@@ -124,6 +125,30 @@ func TestInMemoryStatsLifecycle(t *testing.T) {
 		require.Equal(t, 1, stats.EngineMappings)
 		require.Equal(t, clearBefore+1, evictions("clear"))
 		require.Equal(t, emptyBefore, evictions("empty"))
+	})
+
+	t.Run("clear_of_one_tier_keeps_the_others_accounted", func(t *testing.T) {
+		idx := newStatsTestIndex(t, 100, 10)
+		podACPU := PodEntry{PodIdentifier: podA.PodIdentifier, DeviceTier: "cpu"}
+		require.NoError(t, idx.Add(ctx, []BlockHash{10}, []BlockHash{1}, []PodEntry{podA, podACPU}))
+		require.NoError(t, idx.Add(ctx, []BlockHash{11}, []BlockHash{2}, []PodEntry{podA}))
+
+		clearBefore := evictions("clear")
+		require.NoError(t, idx.Clear(ctx, podA.PodIdentifier, "gpu"))
+
+		// Key 2 was held on the cleared tier alone, so it leaves the index.
+		stats := idx.Stats()
+		require.Equal(t, 1, stats.ResidentKeys)
+		require.Equal(t, 1, int(idx.entries.Load()))
+		require.Equal(t, clearBefore+1, evictions("clear"))
+		require.Equal(t, float64(1), testutil.ToFloat64(metrics.IndexResidentKeys))
+		require.Equal(t, float64(stats.ResidentBytes), testutil.ToFloat64(metrics.IndexResidentBytes))
+
+		require.NoError(t, idx.Clear(ctx, podA.PodIdentifier, "cpu"))
+		require.Equal(t, 0, idx.Stats().ResidentKeys)
+		require.Equal(t, 0, int(idx.entries.Load()))
+		require.Equal(t, int64(0), idx.entrySlots.Load())
+		require.Equal(t, clearBefore+2, evictions("clear"))
 	})
 
 	t.Run("main-store capacity eviction counts and decrements", func(t *testing.T) {

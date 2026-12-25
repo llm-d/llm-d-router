@@ -489,7 +489,7 @@ func TestServePrefillRejectsOversizedResponse(t *testing.T) {
 			require.ErrorIs(t, err, errPrefillResponseTooLarge)
 			require.Empty(t, pw.bodyBytes())
 			if isVLLMGRPCRequest(req) {
-				outcome, extractErr := extractVLLMPrefillFinishInfo(pw, err)
+				outcome, extractErr := extractVLLMPrefillFinishInfo(pw, err, false)
 				require.ErrorIs(t, extractErr, errPrefillResponseTooLarge)
 				require.False(t, outcome.relayError)
 			}

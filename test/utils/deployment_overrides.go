@@ -20,10 +20,18 @@ import (
 	"fmt"
 	"math"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
+)
+
+// Workload kinds carrying a spec.template that ApplyDeploymentOverrides mutates.
+// The router chart renders the EPP as a StatefulSet for priorityRouting or
+// gkePreferredBackends and as a Deployment otherwise.
+const (
+	KindDeployment  = "Deployment"
+	KindStatefulSet = "StatefulSet"
 )
 
 const (
@@ -32,9 +40,11 @@ const (
 	defaultProbeFailureThreshold int32 = 3
 )
 
-// DeploymentOverrides configures test-only mutations applied to Deployment
+var overridableKinds = sets.New(KindDeployment, KindStatefulSet)
+
+// DeploymentOverrides configures test-only mutations applied to workload
 // objects before creation so E2E suites do not modify manifests shared with dev
-// environments. Zero-valued fields leave the corresponding Deployment fields
+// environments. Zero-valued fields leave the corresponding pod template fields
 // unchanged.
 type DeploymentOverrides struct {
 	// TerminationGracePeriodSeconds, when non-nil, sets
@@ -49,8 +59,9 @@ type DeploymentOverrides struct {
 	ProbePeriodSeconds int32
 }
 
-// ApplyDeploymentOverrides mutates obj in place when obj is a Deployment.
-// Non-Deployment objects and nil inputs are left unchanged.
+// ApplyDeploymentOverrides mutates obj in place when obj carries a pod template
+// this package can override, which is a Deployment or a StatefulSet. Other kinds
+// and nil inputs are left unchanged.
 func ApplyDeploymentOverrides(obj *unstructured.Unstructured, overrides DeploymentOverrides) error {
 	if overrides.TerminationGracePeriodSeconds != nil && *overrides.TerminationGracePeriodSeconds < 0 {
 		return fmt.Errorf("terminationGracePeriodSeconds must be non-negative, got %d", *overrides.TerminationGracePeriodSeconds)
@@ -61,25 +72,36 @@ func ApplyDeploymentOverrides(obj *unstructured.Unstructured, overrides Deployme
 	if overrides.TerminationGracePeriodSeconds == nil && overrides.ProbePeriodSeconds == 0 {
 		return nil
 	}
-	if obj == nil || obj.GetKind() != "Deployment" {
+	if obj == nil || !overridableKinds.Has(obj.GetKind()) {
 		return nil
 	}
-	var deploy appsv1.Deployment
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &deploy); err != nil {
-		return fmt.Errorf("decode deployment %q: %w", obj.GetName(), err)
+	// Deployment and StatefulSet expose the same spec.template, so overrides act
+	// on that subtree rather than on a kind-specific workload type.
+	rawTemplate, found, err := unstructured.NestedMap(obj.Object, "spec", "template")
+	if err != nil {
+		return fmt.Errorf("read pod template of %s %q: %w", obj.GetKind(), obj.GetName(), err)
+	}
+	if !found {
+		return fmt.Errorf("%s %q has no spec.template", obj.GetKind(), obj.GetName())
+	}
+	var template corev1.PodTemplateSpec
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(rawTemplate, &template); err != nil {
+		return fmt.Errorf("decode pod template of %s %q: %w", obj.GetKind(), obj.GetName(), err)
 	}
 	if overrides.TerminationGracePeriodSeconds != nil {
-		deploy.Spec.Template.Spec.TerminationGracePeriodSeconds = overrides.TerminationGracePeriodSeconds
+		template.Spec.TerminationGracePeriodSeconds = overrides.TerminationGracePeriodSeconds
 	}
 	if overrides.ProbePeriodSeconds > 0 {
-		tightenContainerProbes(deploy.Spec.Template.Spec.Containers, overrides.ProbePeriodSeconds)
-		tightenContainerProbes(deploy.Spec.Template.Spec.InitContainers, overrides.ProbePeriodSeconds)
+		tightenContainerProbes(template.Spec.Containers, overrides.ProbePeriodSeconds)
+		tightenContainerProbes(template.Spec.InitContainers, overrides.ProbePeriodSeconds)
 	}
-	updated, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&deploy)
+	updated, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&template)
 	if err != nil {
-		return fmt.Errorf("encode deployment %q: %w", obj.GetName(), err)
+		return fmt.Errorf("encode pod template of %s %q: %w", obj.GetKind(), obj.GetName(), err)
 	}
-	obj.Object = updated
+	if err := unstructured.SetNestedMap(obj.Object, updated, "spec", "template"); err != nil {
+		return fmt.Errorf("set pod template of %s %q: %w", obj.GetKind(), obj.GetName(), err)
+	}
 	return nil
 }
 

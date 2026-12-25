@@ -1,0 +1,73 @@
+# cmd/router manifest for the coordinator e-p-d-pool e2e test, applied when
+# E2E_GATEWAY=router. The Service lives for a spec group; the Deployment and
+# its router-config ConfigMap are created for each spec.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: router
+  labels:
+    app: router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: router
+  template:
+    metadata:
+      labels:
+        app: router
+    spec:
+      serviceAccountName: router
+      containers:
+      - name: router
+        image: ${ROUTER_IMAGE}
+        imagePullPolicy: IfNotPresent
+        args:
+        - --config
+        - /etc/router/router.yaml
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: metrics
+          containerPort: 9090
+        startupProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          periodSeconds: 5
+          failureThreshold: 60
+          timeoutSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8080
+          periodSeconds: 10
+        volumeMounts:
+        - name: config
+          mountPath: /etc/router
+      volumes:
+      - name: config
+        configMap:
+          name: router-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: router
+  labels:
+    app: router
+spec:
+  type: NodePort
+  selector:
+    app: router
+  ports:
+  - name: http-8081
+    port: 8081
+    protocol: TCP
+    targetPort: 8080
+    nodePort: ${ENVOY_NODE_PORT}

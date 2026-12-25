@@ -52,6 +52,7 @@ const (
 	PluginType = p2psourceconstants.P2PSourcePluginType
 
 	defaultMinCachedTokenDelta = 1
+	outcomeNoLead              = "no-lead"
 
 	// defaultP2PConnectorPort is the port of the vLLM OffloadingConnector P2P
 	// tier on data parallel rank 0; rank r listens on defaultP2PConnectorPort+r.
@@ -428,7 +429,7 @@ type bestMatchPeer struct {
 	// decision line. 0 without TrackInFlightPulls.
 	pullTokens int
 	// endpoint is the pull tracker's endpoint under id at Produce time. Nil
-	// without TrackInFlightPulls.
+	// without TrackInFlightPulls, or when the source was already gone.
 	endpoint fwkdl.Endpoint
 }
 
@@ -559,7 +560,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 				pullTokens:   candidates[chosen].pullTokens,
 			}
 			if p.pulls != nil {
-				best.endpoint = p.pulls.endpoint(md.ID)
+				best.endpoint = p.pulls.endpoint(md.ID, md.Address)
 			}
 		}
 	}
@@ -648,6 +649,7 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 	dlog := log.FromContext(ctx).WithName(p.typedName.String()).V(logging.DEFAULT)
 	logDecision := dlog.Enabled()
 	outcome := "no-best-match"
+	pulledTokens := 0
 	costMargin := costMarginNone
 	var kv []any
 	if logDecision {
@@ -656,7 +658,10 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 	_, role := prefixmetrics.PredictionTarget(schedulingResult)
 	defer func() {
 		recordDecision(p.typedName.Name, role, outcome)
-		request.PutAttribute(p.decisionDataKey, attrprefix.P2PSourceDecision{Outcome: outcome, EndpointRole: role})
+		request.PutAttribute(p.decisionDataKey, attrprefix.P2PSourceDecision{
+			Outcome: outcome, EndpointRole: role,
+			PrefixMatchKey: p.prefixMatchDataKey, PulledTokens: pulledTokens,
+		})
 		if p.pluginState != nil && request.RequestID != "" {
 			p.pluginState.Write(request.RequestID, decisionStateKey,
 				&decisionState{role: role, outcome: outcome, costMargin: costMargin})
@@ -734,11 +739,13 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		return nil
 	}
 	delta := best.cachedTokens - computingCached
+	if delta <= 0 {
+		outcome = outcomeNoLead
+		return nil
+	}
 	if delta < p.minCachedTokenDelta {
-		outcome = "below-floor"
-		if delta > 0 {
-			recordUnpulledTokens(p.typedName.Name, role, outcome, delta)
-		}
+		outcome = p2psourceconstants.OutcomeBelowFloor
+		recordUnpulledTokens(p.typedName.Name, role, outcome, delta)
 		return nil
 	}
 	params := kvTransferParams(request.Body)
@@ -753,7 +760,7 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		}
 		costMargin = costMarginBucket(gain - cost)
 		if gain <= cost {
-			outcome = "declined"
+			outcome = p2psourceconstants.OutcomeDeclined
 			recordUnpulledTokens(p.typedName.Name, role, outcome, delta)
 			return nil
 		}
@@ -768,14 +775,15 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		outcome = "unparsed-body"
 		return nil
 	}
-	outcome = "pulled"
+	outcome = p2psourceconstants.OutcomePulled
+	pulledTokens = delta
 	recordPredictedPulledTokens(p.typedName.Name, role, delta)
 	routing.SetRoutingHeader(request.Headers, routing.KVCacheSourceHeader, net.JoinHostPort(best.address, strconv.Itoa(best.p2pPort)))
 	if logDecision {
 		kv = append(kv, "p2pPort", best.p2pPort)
 	}
 	if p.pulls != nil {
-		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, delta, waitingQueueSize(endpoint) == 0)
+		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, best.rankIndex, delta, waitingQueueSize(endpoint) == 0)
 	}
 	return nil
 }

@@ -134,6 +134,7 @@ func (p *OpenAIParser) Claims() fwkrh.Claims {
 			conversationsAPI,
 			chatCompletionsAPI + "/render",
 			completionsAPI + "/render",
+			responsesAPI + "/render",
 			imagesGenerationsAPI,
 			imagesEditsAPI,
 			videosAPI,
@@ -160,7 +161,8 @@ func (p *OpenAIParser) WithName(name string) *OpenAIParser {
 // ParseRequest parses the request body and headers and returns a map representation.
 func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
-	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") {
+	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") ||
+		request.MatchPathSuffix(path, responsesAPI+"/render") {
 		return parserutil.ParseRenderRequest(body)
 	}
 	apiType := determineAPITypeFromPath(path)
@@ -211,6 +213,13 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	extractedBody.TruncatePromptTokens = bodyMap[reqcommon.FieldTruncatePromptTokens] != nil ||
 		(apiType == responsesAPI && hasResponsesTruncation(bodyMap))
 	extractedBody.MaxOutputTokens = maxOutputTokensForAPI(apiType, bodyMap)
+	if apiType == chatCompletionsAPI {
+		if raw := bodyMap[reqcommon.FieldN]; raw != nil {
+			if n, err := reqcommon.NonNegativeInt(raw); err == nil && n > 1 {
+				extractedBody.OutputChoiceCount = n
+			}
+		}
+	}
 	stream, err := isStreamingRequest(apiType, bodyMap)
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s stream field: %w", apiType, err)
@@ -287,7 +296,8 @@ func (p *OpenAIParser) RewriteModelName(payload request.MarshalablePayload, mode
 func (p *OpenAIParser) RequestStreamUsage(requestPath string, payload request.MarshalablePayload) (request.MarshalablePayload, bool) {
 	m, ok := payload.(request.PayloadMap)
 	if !ok || request.MatchPathSuffix(requestPath, chatCompletionsAPI+"/render") ||
-		request.MatchPathSuffix(requestPath, completionsAPI+"/render") {
+		request.MatchPathSuffix(requestPath, completionsAPI+"/render") ||
+		request.MatchPathSuffix(requestPath, responsesAPI+"/render") {
 		return payload, false
 	}
 	var apiType reqcommon.APIType

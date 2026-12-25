@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -173,4 +174,48 @@ func TestRunDataProducerPluginsWithoutFailures(t *testing.T) {
 	require.NoError(t, runSchedulingProducers(context.Background(), newDirectorWithProducers(a, b)))
 	assert.True(t, a.ran.Load())
 	assert.True(t, b.ran.Load())
+}
+
+// A producer that panics fails the request in either phase: no later producer
+// runs, and the client gets an internal error without the panic value. After a
+// producer that returns an error, the request goes on.
+func TestDirector_ProducerPanicFailsRequest(t *testing.T) {
+	failing := &chainProducer{name: "failing", err: errors.New("unsupported body")}
+	for _, tt := range []struct {
+		name     string
+		phase    fwkrh.DataProducerPhase
+		producer fwkrh.DataProducer
+		wantMsg  string
+	}{
+		{"request_handling_panic", fwkrh.DataProducerPhaseRequestHandling, &panickingPlugin{},
+			"RequestHandlingDataProducer plugin panicking/mock panicked"},
+		{"scheduling_panic", fwkrh.DataProducerPhaseScheduling, &panickingPlugin{},
+			"DataProducer plugin panicking/mock panicked"},
+		{"request_handling_error", fwkrh.DataProducerPhaseRequestHandling, failing, ""},
+		{"scheduling_error", fwkrh.DataProducerPhaseScheduling, failing, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			later := &chainProducer{name: "later", produces: fwkplugin.NewDataKey("later", "later")}
+			cfg := NewConfig()
+			if tt.phase == fwkrh.DataProducerPhaseRequestHandling {
+				cfg.WithRequestHandlingDataProducers(tt.producer, later)
+			} else {
+				cfg.WithDataProducerPlugins(tt.producer, later)
+			}
+			dir, ctx := newSinglePodDirectorWith(t, &mockScheduler{scheduleResults: singlePodSchedulingResult()}, cfg)
+			reqCtx, request := requestHandlingTestRequest(t, "producer-panic")
+			parsed, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+			require.NoError(t, err)
+
+			_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
+
+			if tt.wantMsg == "" {
+				require.NoError(t, err)
+				assert.True(t, later.ran.Load(), "a producer error skips only its consumers")
+				return
+			}
+			assert.Equal(t, errcommon.Error{Code: errcommon.Internal, Msg: tt.wantMsg}, err)
+			assert.False(t, later.ran.Load(), "no producer runs after a panic")
+		})
+	}
 }

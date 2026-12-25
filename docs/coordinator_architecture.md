@@ -246,6 +246,38 @@ prefill fails.
 When the `render` step sets a positive `max_total_tokens`, send a flat, nonempty `input_ids`
 array. The render step cannot enforce this limit for text, embeddings, or batches.
 
+### Pod-local SGLang frontend
+
+Set `server.loopback.engine: sglang` and `pipeline.worker_protocol: http`.
+Run `sgl-router` as a separate frontend in the same pod and configure it to
+use the coordinator callback listener as its worker. Use distinct nonzero
+ports on `127.0.0.1` for the frontend
+(`frontend_addr`) and its [HTTP callback](api-routing.md#client-http-paths)
+(`callback_addr`). Only public requests increment request counters.
+Configure [native SGLang HTTP prefill and decode](#native-sglang-http-prefill-and-decode)
+for generation.
+
+Run every SGLang decode worker with `--incremental-streaming-output`.
+Do not mix flag values within a pool. At startup, `sgl-router` reads the
+setting once from one decode worker and applies it to every stream. A
+different value on another worker causes streamed text to be lost or
+repeated. With the flag off on all workers, each frame repeats all earlier
+text, so streamed bytes grow quadratically with output length.
+
+The gateway must route `/model_info`, `/server_info`, and `/health_generate`
+to an HTTP decode worker. The worker must return a nonempty `served_model_name`
+in `/model_info` and a boolean `incremental_streaming_output` in `/server_info`.
+
+**Media URLs.** Requests containing recognized media parts enter the
+coordinator pipeline directly. Configure `replace-media-urls` before `render`
+to validate media and inline remote URLs.
+
+**Cancellation.** `POST /abort_request` cancels only matching callbacks
+already registered with the coordinator. An abort that arrives while the
+`POST /generate` body is still uploading returns HTTP 200 without affecting
+that request. To cancel the upload, the frontend must close the callback
+connection.
+
 ### Pod-local vLLM frontend
 
 With `server.loopback.engine: vllm`, `pipeline.worker_protocol: grpc`, and at
@@ -281,9 +313,11 @@ scheduling, the EPP needs `vllminference-parser` to extract token IDs from
 generation requests. Allowlisting the methods alone permits passthrough
 without parsing the payload.
 
-Use the frontend's `/health_generate` as its readiness probe. It watches
-`vllm.Inference` through gRPC `Health/Watch`. The callback stays available
-until public requests finish draining.
+The coordinator's `/readyz` calls the frontend's `/health_generate` and returns
+503 unless it answers 200 within 1 second. `/healthz` does not check the
+frontend. `/health_generate` watches `vllm.Inference` through gRPC
+`Health/Watch`. The callback stays available until public requests finish
+draining.
 
 ## Request lifecycle
 
@@ -300,9 +334,10 @@ until public requests finish draining.
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
      the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
    - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
-     the render service) returns `503 Service Unavailable` with a message that names the
-     step's service;
-   - any other error, including an upstream `5xx`, returns `502 Bad Gateway`.
+     the render service, or an HTTP `prefill` leg got `503` or, with `kv-nixl`, finished as
+     `abort` without a KV handoff; see [Step re-runs](#step-re-runs)) returns
+     `503 Service Unavailable` with a message that names the step's service;
+   - any other error, including any other upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.
 
@@ -1218,6 +1253,8 @@ conditions is true:
 - A `vllm.Inference` gRPC `prefill` or `decode` leg returns the gRPC status `UNAVAILABLE`.
 - An `sglang.api.v1` gRPC `prefill` or `decode` leg sends a `GenerateStreamItem.error`
   with `retryable: true`.
+- With `kv-nixl`, a vLLM HTTP `prefill` leg returns `200` with a choice whose
+  `finish_reason` is `abort` and no `kv_transfer_params.remote_block_ids`.
 
 vLLM returns `UNAVAILABLE` for an error that the engine marks as retryable.
 [vllm-project/vllm#67430](https://github.com/vllm-project/vllm/issues/67430) proposes to
@@ -1226,6 +1263,15 @@ reports retryable KV transfer and internal stream failures in `GenerateStreamIte
 with `retryable: true` while the gRPC status stays `OK`. On SGLang, the coordinator
 cancels the peer leg and starts both `prefill` and `decode` again with a new
 `bootstrap_room`.
+
+A vLLM engine that drains for shutdown answers a new request `503`
+([vllm-project/vllm#75328](https://github.com/vllm-project/vllm/pull/75328)) and finishes a
+request still running at the deadline as `abort`, with HTTP `200` and no KV handoff.
+The coordinator does not re-run an HTTP leg on `503` or another `5xx`: a Gateway that
+sheds load answers `5xx` too, and the coordinator cannot tell that from a worker's `5xx`.
+An HTTP `prefill` leg that gets `503` answers the client `503`. SGLang's native `/generate`
+leg, which also carries `/v1/completions` with [loopback](#pod-local-sglang-frontend) and
+`kv-sglang`, keeps its own error handling: a `503` answers `502`, and it never runs again.
 
 The failed step cannot use the output of the step before it, so the re-run starts at
 that earlier step:
@@ -1236,11 +1282,13 @@ that earlier step:
 | `vllm.Inference` | `decode`, when `prefill` did not run | `encode`, `decode` |
 | `vllm.Inference` | `prefill` | `encode`, `prefill` |
 | `sglang.api.v1` | `prefill` or `decode` | `prefill`, `decode` |
+| vLLM HTTP, `kv-nixl` | `prefill` | `encode`, `prefill` |
 
 When the earlier step did not run for the request, only the failed step runs again. The
 gateway schedules each leg of a re-run, so a leg can reach a different worker. After the
-last re-run, the client gets the error of the worker. The `step_reruns_total` metric counts
-the re-runs.
+last re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg
+answers the client `503`, also when re-runs are disabled. The `step_reruns_total` metric
+counts the re-runs.
 
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.

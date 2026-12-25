@@ -1931,7 +1931,6 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		invalidTools := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":"bad"}`)
 		_, err = sess.OnRequestBodyWithBaseline(sess.CallContext(), invalidTools, invalidTools, nil)
 		assert.Equal(t, errcommon.BadRequest, errcommon.CanonicalCode(err))
-		assert.False(t, sess.HasInboundToolSnapshot())
 	})
 
 	t.Run("director_error_records_span_and_error", func(t *testing.T) {
@@ -1954,7 +1953,6 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[]}`)
 		_, err = sess.OnRequestBodyWithBaseline(sess.CallContext(), body, body, nil)
 		assert.Equal(t, errcommon.ServiceUnavailable, errcommon.CanonicalCode(err))
-		assert.True(t, sess.HasInboundToolSnapshot())
 	})
 
 	t.Run("has_answer_local_reply_and_mark_answered", func(t *testing.T) {
@@ -2032,7 +2030,6 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, `{"model":"rewritten","prompt":"hi"}`, string(decision.MutatedBody))
 		assert.True(t, sess.ModelServerStreaming)
-		assert.True(t, sess.HasInboundToolSnapshot())
 
 		sess.MarkRequestSent()
 		assert.Nil(t, sess.Request.RawBody)

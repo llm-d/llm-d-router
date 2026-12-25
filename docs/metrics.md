@@ -199,18 +199,22 @@ gauge releases each request when it completes or its ext_proc stream closes.
 `llm_d_epp_request_cached_tokens`, `llm_d_epp_request_ntpot_seconds`,
 `llm_d_epp_request_streaming_tpot_seconds` and the `latency-reporter` plugin's
 `llm_d_epp_latency_tpot_seconds` take their token counts from the `usage` block of the response.
-vLLM includes `usage` in a chat completions or completions stream only when the request sets
-`stream_options.include_usage` or the server runs with `--enable-force-include-usage`. A stream
-without it adds no observation to these metrics, but `llm_d_epp_request_total` and
-`llm_d_epp_request_ttft_seconds` still count it. To cover every stream, set
-`requestHandler.requestStreamUsage: true` in the EndpointPickerConfig. The EPP then adds
-`stream_options.include_usage` to a stream that does not ask for usage and removes the final chunk
-with an empty `choices` list from the response. vLLM sends `system_fingerprint` on that chunk
-instead of the last content chunk when `include_usage` is set, so the client receives the stream
-without `system_fingerprint`. A stream that sets only `stream_options.continuous_usage_stats` is
-forwarded unchanged. Running vLLM with `--enable-force-include-usage` also covers every stream, but
-clients then receive `usage` in every chat completions and completions stream, including that final
-chunk. Messages and Responses streams carry `usage` without either setting.
+vLLM includes `usage` in a chat completions, completions or `/inference/v1/generate` stream only
+when the request sets `stream_options.include_usage` or the server runs with
+`--enable-force-include-usage`. A stream without it adds no observation to these metrics, but
+`llm_d_epp_request_total` and `llm_d_epp_request_ttft_seconds` still count it. To cover every
+stream, set `requestHandler.requestStreamUsage: true` in the EndpointPickerConfig. The EPP then
+adds `stream_options.include_usage` to a stream that does not ask for usage and removes the final
+chunk with an empty `choices` list from the response. In a chat completions or completions stream,
+vLLM sends `system_fingerprint` on that chunk instead of the last content chunk when
+`include_usage` is set, so the client receives the stream without `system_fingerprint`. A stream is
+forwarded unchanged when it sets `stream_options.continuous_usage_stats` to anything other than
+null or false, or sets `include_usage` to a non-null value other than a JSON boolean. vLLM coerces
+such a value or rejects the request, so the stream reports `usage` only when vLLM reads
+`include_usage` as true. Running vLLM with `--enable-force-include-usage` also covers every stream,
+but clients then receive `usage` in every chat completions, completions and
+`/inference/v1/generate` stream, including that final chunk. Messages and Responses streams carry
+`usage` without either setting.
 
 Per-surface p95 latency uses the histogram buckets:
 
@@ -486,6 +490,7 @@ Each scheduler invocation records an attempt and latency, including failures.
 | `all_filtered` | The filters of at least one scheduler profile removed every candidate, and the profile handler failed the attempt. `llm_d_epp_scheduler_filter_eliminated_total` shows which filter removed them. |
 | `no_profile_selected` | The profile handler selected no scheduler profile to run, for example a `header-profile-handler` request whose header names no configured profile. |
 | `profile_handler_error` | The profile handler failed the attempt with every profile run succeeding, or wrote a request attribute it does not declare. |
+| `plugin_panic` | A filter, scorer, picker or the profile handler panicked. `llm_d_epp_plugin_panics_total` names the plugin. |
 
 Requests rejected before scheduling, when no endpoint matches the request or screeners remove every
 candidate, are not scheduling attempts and are not counted by these metrics.
@@ -510,6 +515,7 @@ decisions.
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_plugin_duration_seconds` | Histogram | `extension_point`, `plugin_type`, `plugin_name` | Per-plugin execution time. |
+| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics the EPP recovered. Each failed the scheduling cycle it happened in with an internal error; the log line carries the stack. |
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 
@@ -559,6 +565,17 @@ All three `outcome` series and the duration histogram are created at zero when a
 starts for a source type, so a first `error` or `timeout` after a healthy run is a 0 to 1
 increment that `rate()` and `increase()` can see, not a series that first appears at `1`.
 
+### Load snapshot source
+
+These alpha metrics are registered and recorded by `load-snapshot-source` when configured.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_load_snapshot_source_active_subscribers` | Gauge | `plugin_name` | Number of endpoints with an active ZMQ load-snapshot subscriber. |
+| `llm_d_epp_load_snapshot_source_frames_received_total` | Counter | `plugin_name` | Total valid ZMQ load-snapshot frames received and published. |
+| `llm_d_epp_load_snapshot_source_frames_dropped_total` | Counter | `plugin_name`, `reason` | Dropped frames by reason (`decode_error`, `duplicate_sequence`, `conflated`). |
+| `llm_d_epp_load_snapshot_source_reconnects_total` | Counter | `plugin_name`, `reason` | Subscriber reconnect attempts by reason (`dial_error`, `recv_error`, `idle_timeout`). |
+
 ### Cross-replica state sync
 
 These metrics are emitted only when a cross-replica syncer is configured and at least one
@@ -593,7 +610,7 @@ To alert on a syncer that is failing for this replica (`timeout` points at a slo
 sum by (pod, state_key) (rate(llm_d_epp_cross_replica_publishes_total{outcome=~"error|timeout"}[5m])) > 0
 ```
 
-A publish cycle that takes longer than `crossReplicaSyncInterval` delays the next one, so
+A publish cycle that takes longer than `dataLayer.crossReplica.syncInterval` delays the next one, so
 peers see older state than the interval suggests. Compare the cycle duration with the interval:
 
 ```promql
@@ -602,6 +619,32 @@ histogram_quantile(0.99, sum by (le) (rate(llm_d_epp_cross_replica_publish_cycle
 
 These metrics cover the publish side only. How old the peer values a replica reads are depends
 on the syncer and is not reported.
+
+#### P2P syncer v2 sequenced lag and repair
+
+The Alpha metrics below cover windows exchanged over links that negotiate
+sequenced v2 updates. Only locally registered keys appear in `state_key`.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_p2p_syncer_sequenced_lagging_windows` | Gauge | `state_key` | Receive windows awaiting generations advertised by a publisher. |
+| `llm_d_epp_p2p_syncer_sequenced_max_generation_lag` | Gauge | `state_key` | Largest gap between the advertised tip and the applied cursor. |
+| `llm_d_epp_p2p_syncer_sequenced_repair_duration_seconds` | Histogram | `state_key` | Time from the first request until the cursor catches up. Expired or rejected windows contribute no sample. |
+| `llm_d_epp_p2p_syncer_sequenced_repairs_requested_total` | Counter | `state_key`, `kind` | Requested ranges by `initial` or `retry`. |
+| `llm_d_epp_p2p_syncer_sequenced_repair_requests_handled_total` | Counter | `outcome` | Incoming ranges accepted for repair, suppressed as duplicates, or ignored when invalid or unsupported. |
+| `llm_d_epp_p2p_syncer_sequenced_repair_pages_sent_total` | Counter | none | Repair frames sent successfully. |
+| `llm_d_epp_p2p_syncer_sequenced_active_repairs` | Gauge | `state_key` | Pending repair ranges across outbound streams. |
+| `llm_d_epp_p2p_syncer_sequenced_max_peer_active_repairs` | Gauge | none | Most pending ranges on one outbound stream. |
+
+Compare the largest generation gap per key with the 99th percentile of completed repair times.
+
+```promql
+max by (state_key) (llm_d_epp_p2p_syncer_sequenced_max_generation_lag)
+```
+
+```promql
+histogram_quantile(0.99, sum by (state_key, le) (rate(llm_d_epp_p2p_syncer_sequenced_repair_duration_seconds_bucket[5m])))
+```
 
 ### Endpoint health
 
@@ -673,6 +716,8 @@ match data but is not instrumented here. Requests that reach no endpoint are not
 | `llm_d_epp_prefix_best_predicted_cached_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role`, `modality` | Highest such prediction among the endpoints the scheduler selected from. |
 | `llm_d_epp_prefix_best_available_cached_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role`, `modality` | Highest such prediction among the request's candidate endpoints before filtering. |
 | `llm_d_epp_prefix_prompt_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role`, `modality` | Prompt tokens the predictions were measured against. |
+| `llm_d_epp_prefix_cache_outcome_requests_total` | Counter | `plugin_name`, `endpoint_role`, `outcome`, `reason`, `recovery` | Requests by prefix placement and P2P recovery. |
+| `llm_d_epp_prefix_cache_outcome_tokens_total` | Counter | `plugin_name`, `endpoint_role`, `outcome`, `reason`, `recovery`, `part` | Prompt tokens for the same requests, split by predicted reuse. |
 | `llm_d_epp_prefix_gpu_miss_tokens_total` | Counter | `plugin_name`, `plugin_type`, `endpoint_role`, `reason` | Prompt tokens the chosen endpoint does not hold in GPU memory, by where the index holds them. Precise prefix-cache producer only. |
 | `llm_d_epp_prefix_mm_predicted_cached_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role` | Multimodal prompt tokens predicted to hit the chosen endpoint's prefix cache. |
 | `llm_d_epp_prefix_mm_prompt_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role` | Multimodal prompt tokens the multimodal prediction was measured against. |
@@ -725,6 +770,35 @@ question. Dividing `llm_d_epp_prefix_best_predicted_cached_tokens_sum` by
 filter may be right to reduce when it is shedding load away from a saturated endpoint holding the
 prefix. A profile that reports no scored candidates leaves only the chosen endpoint to go on, so both
 maxima fall back to the prediction for it and the ratios read as 1.
+
+Each prefix producer counts one outcome per prediction across all cache tiers. A request is
+`cold` when the best available prediction is zero. Otherwise it is `best` when the chosen
+endpoint is within one block of that prediction, including an exact one-block gap. Both use
+`none` for `reason` and `recovery`. A zero block size requires an exact match.
+
+For a larger gap, `outcome="missed_best"` carries the reason the profile missed the best prefix.
+A filter that removes the last best holder takes precedence. Otherwise the last affinity gate
+in the selected profile supplies the decision. A shared instance reporting `multiple` counts
+as `not_picked:other`.
+
+| Reason | Meaning |
+|---|---|
+| `filtered:<name>` | The named filter removed the last endpoint tied for the best prefix. |
+| `not_picked:sticky` | The picker chose a less cached endpoint in the warm set. |
+| `not_picked:no_match` | No endpoint met the affinity threshold. |
+| `not_picked:load_override` | The TTFT gate reopened the candidate set. |
+| `not_picked:other` | All other decisions, including exploration, missing signals and profiles without affinity. |
+
+For a miss, `recovery` reports the matching P2P producer's decision. A requested pull is
+`pulled`, a positive lead below the minimum is `below_floor`, and a cost-model rejection is
+`declined`. Other decisions with no usable pull count as `no_pullable_lead`. A producer without
+a matching P2P decision reports `none`.
+
+The token counter assigns each prompt token to one `part`. The chosen prefix counts as `hit`.
+Of the gap to the best available prefix, `pulled` counts the predicted peer lead up to the gap
+and `lost` counts the remainder. Tokens beyond the best prefix count as `uncached`. This split
+includes gaps within the one-block tolerance. Pulls measure routing intent, so a failed transfer
+still counts as a pull.
 
 `llm_d_epp_prefix_gpu_miss_tokens_total` splits the prompt tokens the chosen endpoint lacks in GPU
 memory by where the index holds them, so the reasons of a request sum to its prompt minus its GPU
@@ -789,7 +863,8 @@ A request records the first outcome in this table that applies to it.
 | `no-best-match` | No candidate held a cached prefix to pull. |
 | `no-endpoint` | No computing endpoint is available, or the selected endpoint has no metadata. |
 | `self` | The best-cached endpoint is one of the endpoints selected to compute the prefix. |
-| `below-floor` | The source holds fewer than `minCachedTokenDelta` tokens beyond the computing endpoint. |
+| `no-lead` | The selected peer holds at most as many pullable tokens as the computing endpoint already holds. |
+| `below-floor` | The peer leads by at least one token and fewer than `minCachedTokenDelta` tokens. |
 | `decode-request` | The body already pulls from a prefill pod (`kv_transfer_params.remote_prefiller`). |
 | `declined` | The cost model priced the pull at or above the prefill time it saves. |
 | `unparsed-body` | The body was kept as raw bytes and cannot carry the source. |
@@ -833,7 +908,7 @@ the producer's `outcome` and `endpoint_role` (see [P2P KV-cache source](#p2p-kv-
 is empty. A likely cause is a `p2pSourceProducerName` that names no configured `p2p-source-producer`,
 which startup accepts because the dependency is optional.
 
-`self` and `below-floor` occur whether or not the selected endpoint is in the filter's sticky set,
+`self`, `no-lead` and `below-floor` occur whether or not the selected endpoint is in the filter's sticky set,
 so `p2p_outcome` does not show whether a `load_override` moved the request off it.
 
 ### Token producer render
@@ -1208,10 +1283,12 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_request_enqueue_duration_seconds` | Histogram | `fairness_id`, `priority`, `outcome` | Time spent admitting a request to the queue. |
 | `llm_d_epp_flow_control_queue_size` | Gauge | `fairness_id`, `priority`, `inference_pool`, `model_name`, `target_model_name` | Requests currently held in the queue. |
 | `llm_d_epp_flow_control_queue_bytes` | Gauge | `fairness_id`, `priority`, `inference_pool`, `model_name`, `target_model_name` | Bytes currently held in the queue. |
+| `llm_d_epp_flow_control_oldest_queued_request_age_seconds` | Gauge | `priority`, `inference_pool` | Time since the oldest request still queued in the priority band was enqueued, over every flow in the band; 0 when the band holds none. Refreshed once per second. A value that rises while the band keeps dispatching marks a request its fairness or ordering policy keeps passing over. |
 | `llm_d_epp_flow_control_peer_queued_requests` | Gauge | `priority`, `inference_pool` | Requests queued per priority band on peer EPP replicas, including dispatched ones not yet on an endpoint, as last read. |
 | `llm_d_epp_flow_control_pool_saturation` | Gauge | `inference_pool`, `stage` | Saturation signal used to gate dispatch. |
 | `llm_d_epp_flow_control_stale_endpoints` | Gauge | `detector`, `stage` | Candidate endpoints with missing or stale metrics. |
 | `llm_d_epp_utilization_detector_filter_fail_open_total` | Counter | `detector` | Utilization detector `Filter` calls that returned their input unchanged because no endpoint passed. |
+| `llm_d_epp_concurrency_detector_filter_fail_open_total` | Counter | `detector` | Concurrency detector `Filter` calls that returned all candidates because no endpoint passed. |
 | `llm_d_epp_flow_control_detector_saturation` | Gauge | `detector`, `stage` | Saturation reported by each child of a `max-saturation-detector`, from its most recent evaluation. `stage` is `prefill`, `decode`, or empty when the pool has no endpoints. |
 | `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Defined only when flow control is enabled. With `dynamicBudget`, the `requests` unit sums each endpoint's per-replica share. |
 | `llm_d_epp_flow_control_pool_capacity_requests` | Gauge | `inference_pool`, `capacity_source` | Live intake request capacity of the pool, summed across endpoints and grouped by the source of each limit. See `llm_d_epp_flow_control_pool_capacity_tokens` for the bucket semantics. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
@@ -1311,6 +1388,18 @@ These metrics are owned by the EPP Flow Control layer.
     It also counts calls from a `prefix-cache-aware` admitter that references the detector. Recorded
     with flow control on or off; emitted under the `llm_d_epp` prefix only.
 *   **Usage:** A rising value means requests are being routed although no candidate had room.
+
+#### `llm_d_epp_concurrency_detector_filter_fail_open_total`
+
+*   **Type:** Counter
+*   **Labels:** `detector`
+*   **Description:** Number of `concurrency-detector` `Filter` calls in which no candidate endpoint
+    passed the configured limits, so the filter returned all candidates. Calls with
+    `failOpen: false` are not counted. Recorded with flow control on or off; emitted under the
+    `llm_d_epp` prefix only.
+*   **Usage:** A rising value means requests reach the filter while no candidate has room. The filter
+    runs once per scheduling profile, and a `prefix-cache-aware` admitter that references the
+    detector can also call it, so one request can be counted more than once.
 
 #### `llm_d_epp_flow_control_stale_endpoints`
 
@@ -1536,6 +1625,37 @@ load reported for a replacement endpoint with the same labels.
 *   **Description:** Tokens currently in flight on each endpoint — uncached prompt tokens, optionally plus estimated output tokens when the producer's `addEstimatedOutputTokens` is set.
 *   **Usage:** Per-replica token pressure, a finer load signal than request count when request sizes vary widely.
 
+#### TTFT prediction
+
+Recorded only when `inflight-load-producer` has `ttftPredictionMetrics` configured (see the
+[producer README](../pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/README.md#ttft-prediction-metrics)).
+For each streamed request, the producer compares the observed time to first token with the TTFT
+predicted at dispatch from the primary target's in-flight tokens `T` and configured
+`peakPrefillThroughput` `R`: `estimator="inflight"` is `T / R` and
+`estimator="inflight_plus_request"` is `(T + u) / R`, where `u` is the request's uncached prompt
+tokens. All labels are bounded: `prompt_bucket` is one of `lt512`, `512-2k`, `2k-8k`, `8k-32k`,
+`ge32k`.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_ttft_prediction_observed_seconds` | Histogram | `producer_name` | Observed TTFT. |
+| `llm_d_epp_ttft_prediction_predicted_seconds` | Histogram | `producer_name`, `estimator` | Predicted TTFT. |
+| `llm_d_epp_ttft_prediction_ratio` | Histogram | `producer_name`, `estimator`, `prompt_bucket` | Observed / predicted; requests with a zero prediction are skipped. |
+| `llm_d_epp_ttft_prediction_error_seconds` | Histogram | `producer_name`, `estimator`, `prompt_bucket` | Observed minus predicted; negative values indicate overprediction. |
+| `llm_d_epp_ttft_prediction_cached_check_prompt_tokens_total` | Counter | `producer_name`, `prompt_bucket` | Prompt tokens reported by the model server for requests in the cached-token check. |
+| `llm_d_epp_ttft_prediction_cached_check_predicted_tokens_total` | Counter | `producer_name`, `prompt_bucket` | Cached prefix tokens predicted by the prefix producer at dispatch. |
+| `llm_d_epp_ttft_prediction_cached_check_actual_tokens_total` | Counter | `producer_name`, `prompt_bucket` | Cached prompt tokens reported by the model server (`usage.prompt_tokens_details.cached_tokens`). |
+| `llm_d_epp_ttft_prediction_cached_check_requests_total` | Counter | `producer_name`, `prompt_bucket`, `outcome` | Requests by outcome: `match` (within 64 tokens), `over`, or `under`. |
+| `llm_d_epp_ttft_prediction_cached_fraction_error` | Histogram | `producer_name`, `prompt_bucket` | `(predicted - actual) / prompt_tokens`. |
+
+*   **Release Stage:** ALPHA
+*   **Usage:** Prediction-error distribution of the in-flight-token TTFT model by prompt length and
+    cache hit, e.g. `histogram_quantile(0.5, sum by (le, estimator, prompt_bucket)
+    (rate(llm_d_epp_ttft_prediction_ratio_bucket[5m])))`.
+*   **Cached-token check:** At the end of each response whose usage includes
+    `prompt_tokens_details.cached_tokens` (vLLM `--enable-prompt-tokens-details`), the producer
+    compares the cached prefix predicted at dispatch against the server's count.
+
 ### P2P KV cache pulls
 
 These metrics belong to `p2p-source-producer`. They are registered only when the producer sets
@@ -1617,15 +1737,15 @@ opts in.
 | `llm_d_epp_kv_cache_events_active_subscribers` | Gauge | - | ZMQ subscribers currently managed. |
 | `llm_d_epp_kv_cache_events_subscriber_reconnections_total` | Counter | `pod_identifier` | ZMQ subscriber reconnection attempts. |
 | `llm_d_epp_kv_cache_events_messages_received_total` | Counter | `pod_identifier` | Messages received from ZMQ subscribers. |
-| `llm_d_epp_kv_cache_events_zmq_errors_total` | Counter | `pod_identifier`, `operation` | ZMQ subscriber errors. |
+| `llm_d_epp_kv_cache_events_zmq_errors_total` | Counter | `pod_identifier`, `operation` | ZMQ subscriber errors. Failed cursor polls, and polls that find the publisher's topic outside the topic filter, are counted with `operation="cursor"`. |
 | `llm_d_epp_kv_cache_events_live_only_subscribers` | Gauge | - | ZMQ subscribers indexing from live events only after a failed snapshot load, until they follow a complete event sequence again or are removed. The failed load is logged with the pod identifier. |
 | `llm_d_epp_kv_cache_events_snapshot_load_duration_seconds` | Histogram | - | Successful snapshot loads, from the request until the batches are queued for indexing. Failed and unavailable snapshots are counted in `llm_d_epp_kv_cache_events_zmq_errors_total` with `operation="snapshot"`. |
 | `llm_d_epp_kv_cache_events_pool_queue_depth` | Gauge | - | Messages queued across event-pool workers. |
 | `llm_d_epp_kv_cache_events_pool_capacity` | Gauge | - | Event-pool worker capacity. |
-| `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream. Each gap counts once, also when later frames are dropped during the snapshot cooldown. |
+| `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream or by a cursor poll that finds the publisher ahead of the stream. Each gap counts once, also when later frames are dropped during the snapshot cooldown. |
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
-| `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`). Decode failures without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
-| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | - | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to event-pool processing for live batches, clamped at zero under clock skew. Snapshot rebuild batches are excluded. |
+| `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`, `topic_pod_mismatch`: a per-pod subscription received a topic that names an address other than the dialed host). Decode failures and topic mismatches without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
+| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` is the subscriber key, the identity whose series are removed with the subscriber, and a batch that arrived without one reports `pod_identifier="unknown"`. This is the router's only per-pod histogram: one pod and engine is 17 series, so the count follows the fleet size. |
 | `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
 | `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |
 | `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |
@@ -1642,6 +1762,36 @@ first event with that tag is skipped. The EPP also logs
 `Skipping KV events with an unknown tag` at INFO level the first time it skips each `tag` value,
 with the pod and model of that event. A rising count for a tag means the engine sends an event type
 that this router version ignores.
+
+An engine whose clock runs ahead of the router stamps every batch in the future, which leaves the
+lag series empty and the freshness attributes below absent for that pod. The EPP logs
+`KV event batch is stamped ahead of this host's clock` at INFO level the first time it sees such a
+batch from a pod, with how far ahead the stamp is, so an empty series can be told apart from a pod
+that has published nothing.
+
+#### Explaining a routing decision from a trace
+
+`llm_d_epp_kv_cache_events_processing_lag_seconds` reports how far behind the index runs across all
+pods. To see what the index looked like for one request, the `match_block_keys` span carries
+`llm_d.kv_cache.index.freshness.max_age_seconds`, the age of the newest applied event for the
+stalest pod it was asked to match. Every caller reaches the index through that span, including the
+EPP request path, which matches block keys without scoring tokens. A `score_tokens` call adds
+`llm_d.kv_cache.index.freshness.top_pod_age_seconds` for the pod that scored highest, which is
+known only once the scores are in. Either is absent when the pods it covers have applied no event,
+which is the state of a router whose engines have not published yet; an age of zero would instead
+read as a current index. A batch stamped ahead of the router's clock does not count as applied for
+either attribute, on the same terms as for the lag histogram above. These need neither event
+tracing nor `enableMetrics`.
+
+With event tracing on (`kvEventsConfig.tracing`), `match_block_keys` also links to the
+`events_process` spans that last updated the pods it matched against, and those spans carry
+`llm_d.kv_cache.events.apply_lag_seconds`. KV events are not owned by one request, so the relation
+is a span link rather than a parent: following it from a request trace in Jaeger or Tempo reaches
+the batch that filled the index for that decision. Links are capped per span, and a pod's entry is
+dropped when its blocks leave the index.
+
+Engine KV events carry no request ID or `traceparent` today, so an `events_process` span cannot be
+linked back to the request that produced the blocks. That direction needs an engine-side change.
 
 ### P/D sidecar request and stage metrics
 

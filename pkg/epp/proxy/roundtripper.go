@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -49,6 +50,17 @@ import (
 // ErrResponseHeaderTimeout reports that the response headers did not arrive
 // within Config.HeaderTimeout of RoundTrip entry.
 var ErrResponseHeaderTimeout = errors.New("timeout awaiting response headers")
+
+// inputControlKeys maps the request.InputControlHeaders to the names
+// http.Header stores them under. Header.Del would build most of them again for
+// every pod call.
+var inputControlKeys = func() map[string]string {
+	keys := make(map[string]string, request.InputControlHeaders.Len())
+	for name := range request.InputControlHeaders {
+		keys[name] = http.CanonicalHeaderKey(name)
+	}
+	return keys
+}()
 
 // errBodyReleased reports a GetBody call after the upload body was released.
 var errBodyReleased = errors.New("request body already released")
@@ -196,6 +208,24 @@ func (c *call) run() (*http.Response, error) {
 	return c.send(&decision)
 }
 
+// loadSegmentedBody reserves the declared length of an in-memory body that
+// reqcommon.SegmentedBody returned and uses its segments without reading
+// req.Body: a single non-empty segment in place, several joined into one
+// buffer.
+func (c *call) loadSegmentedBody(segs [][]byte) error {
+	total := c.req.ContentLength
+	if total > math.MaxInt {
+		return errcommon.Error{Code: errcommon.PayloadTooLarge, Msg: "request body too large"}
+	}
+	added, err := c.rt.engine.ReserveRequestBodyChunk(0, int(total))
+	if err != nil {
+		return err
+	}
+	c.reserved = added
+	c.body = reqcommon.JoinSegments(segs)
+	return nil
+}
+
 // bodyRead is the result of readBody. engineErr is a limit the engine answers;
 // readErr is a failed read.
 type bodyRead struct {
@@ -207,9 +237,22 @@ type bodyRead struct {
 // awaitBody reads the request body on its own goroutine, so the header timer
 // and a client disconnect end a stalled upload. When c.ctx ends first, it
 // closes the body to unblock the read and returns err; the unbuffered channel
-// leaves the reservation with the read goroutine, which releases it.
+// leaves the reservation with the read goroutine, which releases it. An
+// in-memory body from reqcommon.SegmentedBody is loaded on the calling
+// goroutine, with c.ctx checked before and after the load.
 func (c *call) awaitBody() (engineErr, readErr, err error) {
 	c.bodyRead = true
+	if segs, ok := reqcommon.SegmentedBody(c.req); ok {
+		defer c.closeReqBody()
+		if c.ctx.Err() != nil {
+			return nil, context.Cause(c.ctx), nil
+		}
+		engineErr = c.loadSegmentedBody(segs)
+		if c.ctx.Err() != nil {
+			return nil, context.Cause(c.ctx), nil
+		}
+		return engineErr, nil, nil
+	}
 	done := make(chan bodyRead)
 	budget := c.rt.engine.RequestBodyBudget()
 	go func() {
@@ -367,6 +410,15 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 			return nil, fmt.Errorf("sending request to %s: %w", target, err)
 		}
 		c.sess.RecordError(err)
+		if !d.SkipResponseProcessing {
+			// The response plugins get the status Envoy answers a failed upstream
+			// call with, so retry-avoidance-filter and endpoint-health-filter
+			// charge the pod.
+			c.sess.OnResponseHeaders(c.callCtx, engine.ResponseHeadersInput{
+				StatusCode:     http.StatusServiceUnavailable,
+				ServedEndpoint: target,
+			})
+		}
 		if c.grpc {
 			return c.grpcReply(codes.Unavailable, upstreamConnectError, nil), nil
 		}
@@ -413,6 +465,10 @@ func (c *call) outbound(d *engine.RoutingDecision, target string) (*http.Request
 	out.URL.Host = target
 	out.Host = ""
 	for _, k := range d.HeaderMutations.Remove {
+		if key, ok := inputControlKeys[k]; ok {
+			delete(out.Header, key)
+			continue
+		}
 		out.Header.Del(k)
 	}
 	for k, v := range d.HeaderMutations.Set {
