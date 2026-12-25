@@ -38,11 +38,11 @@ func seqHelp(msg string) string {
 }
 
 func seqGauge(name, help string, labels ...string) *prometheus.Desc {
-	return prometheus.NewDesc(prometheus.BuildFQName("", metricsutil.LLMDRouterEndpointPickerSubsystem, seqMetricPrefix+name), seqHelp(help), labels, nil)
+	return newGaugeDesc(seqMetricPrefix+name, help, labels...)
 }
 
 func seqCounter(name, help string, labels ...string) *prometheus.CounterVec {
-	return prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricsutil.LLMDRouterEndpointPickerSubsystem, Name: seqMetricPrefix + name, Help: seqHelp(help)}, labels)
+	return newCounter(seqMetricPrefix+name, help, labels...)
 }
 
 func newRepairPagesSentCounter() prometheus.Counter {
@@ -76,7 +76,7 @@ func registerMetrics(reg prometheus.Registerer, s *P2PSyncer) error {
 	if reg == nil {
 		return nil
 	}
-	createSeries()
+	counters := createSeries()
 	for _, collector := range []prometheus.Collector{
 		sentMessages, sentBytes, drops, resends, linkCollector,
 		seqRepairDuration, seqRepairsRequested, seqRepairRequestsHandled, seqRepairPagesSent, seqStateCollector,
@@ -94,6 +94,7 @@ func registerMetrics(reg prometheus.Registerer, s *P2PSyncer) error {
 	defer s.startMu.Unlock()
 	if s.ctx.Err() == nil {
 		s.metricsEnabled = true
+		s.dropCounters = counters
 		seqStateCollector.register(s)
 	}
 	return nil

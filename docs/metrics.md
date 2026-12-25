@@ -617,14 +617,15 @@ on the syncer and is not reported.
 #### P2P syncer traffic, drops and links
 
 The Alpha metrics below cover the links from this replica to its peers and what it drops on
-receive. `protocol` is `v1` or `v2`. Every counter series starts at zero when the plugin loads.
+receive. `protocol` is `v1` or `v2`. Counters start at zero when the plugin first registers them
+and keep their values when the plugin is reloaded in the same process.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_p2p_syncer_sent_messages_total` | Counter | `protocol` | Messages sent to peers, including heartbeats, resends and repair pages. The `v2` `Hello` and `Leaving` are not counted. |
 | `llm_d_epp_p2p_syncer_sent_bytes_total` | Counter | `protocol` | Bytes of those messages. |
-| `llm_d_epp_p2p_syncer_drops_total` | Counter | `protocol`, `reason` | `queue_full`: a message not queued for one peer because its send queue is full. `max_peers`: a message or `v2` stream from a replica beyond the tracked peers. `endpoint_limit`: a received endpoint that `maxEntriesPerKey` evicted from a state key or kept out of a full one, again with each refresh. `sequence_window_limit`, `sequence_peer_limit` and `sequence_total_limit`: a received `v2` window over the per-window, per-peer or total memory limit. |
-| `llm_d_epp_p2p_syncer_resends_total` | Counter | `protocol` | Resends of the published state to one peer, one each time its link connects. |
+| `llm_d_epp_p2p_syncer_drops_total` | Counter | `protocol`, `reason` | `queue_full`: a message not queued for one peer because its send queue is full. `max_peers`: a message or `v2` stream from a replica beyond the tracked peers. `endpoint_limit`: each endpoint that `maxEntriesPerKey` evicted from a state key, and each snapshot value or sequence page that a full key rejected. One endpoint can count several times, so this is not a number of distinct endpoints. `sequence_window_limit`, `sequence_peer_limit` and `sequence_total_limit`: a received `v2` window over the per-window, per-peer or total memory limit. |
+| `llm_d_epp_p2p_syncer_resends_total` | Counter | `protocol` | Attempts to resend the published state to one peer, one each time its link connects. Attempts that fail or have nothing to send count too. |
 | `llm_d_epp_p2p_syncer_peer_links` | Gauge | `state` | Links to discovered peers. `state` is `connected` (stream open) or `disconnected`. |
 | `llm_d_epp_p2p_syncer_max_peer_queued_bytes` | Gauge | none | Most bytes queued for one peer. |
 

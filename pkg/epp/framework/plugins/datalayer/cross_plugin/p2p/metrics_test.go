@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
@@ -71,30 +72,56 @@ func gatherNonzero(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 	return values
 }
 
+func TestMetricsStartAtZero(t *testing.T) {
+	const want = `
+# HELP llm_d_epp_p2p_syncer_drops_total [ALPHA] Messages, endpoints, snapshot values, sequence pages and sequenced windows dropped at a limit, by reason.
+# TYPE llm_d_epp_p2p_syncer_drops_total counter
+llm_d_epp_p2p_syncer_drops_total{protocol="v1",reason="endpoint_limit"} 0
+llm_d_epp_p2p_syncer_drops_total{protocol="v1",reason="max_peers"} 0
+llm_d_epp_p2p_syncer_drops_total{protocol="v1",reason="queue_full"} 0
+llm_d_epp_p2p_syncer_drops_total{protocol="v2",reason="endpoint_limit"} 0
+llm_d_epp_p2p_syncer_drops_total{protocol="v2",reason="max_peers"} 0
+llm_d_epp_p2p_syncer_drops_total{protocol="v2",reason="queue_full"} 0
+llm_d_epp_p2p_syncer_drops_total{protocol="v2",reason="sequence_peer_limit"} 0
+llm_d_epp_p2p_syncer_drops_total{protocol="v2",reason="sequence_total_limit"} 0
+llm_d_epp_p2p_syncer_drops_total{protocol="v2",reason="sequence_window_limit"} 0
+# HELP llm_d_epp_p2p_syncer_max_peer_queued_bytes [ALPHA] Largest number of bytes queued for any single peer.
+# TYPE llm_d_epp_p2p_syncer_max_peer_queued_bytes gauge
+llm_d_epp_p2p_syncer_max_peer_queued_bytes 0
+# HELP llm_d_epp_p2p_syncer_peer_links [ALPHA] Links to discovered peers, by whether their stream is open.
+# TYPE llm_d_epp_p2p_syncer_peer_links gauge
+llm_d_epp_p2p_syncer_peer_links{state="connected"} 0
+llm_d_epp_p2p_syncer_peer_links{state="disconnected"} 0
+# HELP llm_d_epp_p2p_syncer_resends_total [ALPHA] Attempts to resend the published state to a peer whose link connected.
+# TYPE llm_d_epp_p2p_syncer_resends_total counter
+llm_d_epp_p2p_syncer_resends_total{protocol="v1"} 0
+llm_d_epp_p2p_syncer_resends_total{protocol="v2"} 0
+# HELP llm_d_epp_p2p_syncer_sent_bytes_total [ALPHA] Bytes of the messages sent to peers.
+# TYPE llm_d_epp_p2p_syncer_sent_bytes_total counter
+llm_d_epp_p2p_syncer_sent_bytes_total{protocol="v1"} 0
+llm_d_epp_p2p_syncer_sent_bytes_total{protocol="v2"} 0
+# HELP llm_d_epp_p2p_syncer_sent_messages_total [ALPHA] Messages sent to peers.
+# TYPE llm_d_epp_p2p_syncer_sent_messages_total counter
+llm_d_epp_p2p_syncer_sent_messages_total{protocol="v1"} 0
+llm_d_epp_p2p_syncer_sent_messages_total{protocol="v2"} 0
+`
+	resetMetrics(t)
+	reg := prometheus.NewRegistry()
+	newMetricsSyncer(t, reg)
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(want),
+		"llm_d_epp_p2p_syncer_drops_total",
+		"llm_d_epp_p2p_syncer_max_peer_queued_bytes",
+		"llm_d_epp_p2p_syncer_peer_links",
+		"llm_d_epp_p2p_syncer_resends_total",
+		"llm_d_epp_p2p_syncer_sent_bytes_total",
+		"llm_d_epp_p2p_syncer_sent_messages_total",
+	))
+}
+
 func TestMetricsQueueDropsAndLinks(t *testing.T) {
 	resetMetrics(t)
 	reg := prometheus.NewRegistry()
 	s, other := newMetricsSyncer(t, reg), newMetricsSyncer(t, reg)
-	require.Equal(t, map[string]float64{
-		"sent_messages_total/v1":               0,
-		"sent_messages_total/v2":               0,
-		"sent_bytes_total/v1":                  0,
-		"sent_bytes_total/v2":                  0,
-		"drops_total/v1/queue_full":            0,
-		"drops_total/v1/max_peers":             0,
-		"drops_total/v1/endpoint_limit":        0,
-		"drops_total/v2/queue_full":            0,
-		"drops_total/v2/max_peers":             0,
-		"drops_total/v2/endpoint_limit":        0,
-		"drops_total/v2/sequence_window_limit": 0,
-		"drops_total/v2/sequence_peer_limit":   0,
-		"drops_total/v2/sequence_total_limit":  0,
-		"resends_total/v1":                     0,
-		"resends_total/v2":                     0,
-		"peer_links/connected":                 0,
-		"peer_links/disconnected":              0,
-		"max_peer_queued_bytes":                0,
-	}, gatherMetrics(t, reg))
 
 	link := func(protocol int32, queued int64) *peerLink {
 		l := &peerLink{}
@@ -124,6 +151,60 @@ func TestMetricsQueueDropsAndLinks(t *testing.T) {
 		"peer_links/disconnected":   1,
 		"max_peer_queued_bytes":     maxQueuedBytes,
 	}, gatherNonzero(t, reg))
+}
+
+// Negotiation can switch the link to a new queue after a publish loaded the
+// full one.
+func TestMetricsQueueFullAfterProtocolSwitch(t *testing.T) {
+	fills := map[string]func(*linkQueue){
+		"bytes": func(q *linkQueue) { q.bytes.Store(maxQueuedBytes) },
+		"slots": func(q *linkQueue) {
+			for range sendQueueLimit {
+				q.ch <- queuedFrame{}
+			}
+		},
+	}
+	for _, tt := range []struct{ from, to int32 }{
+		{from: linkProtocolV1, to: linkProtocolV2},
+		{from: linkProtocolV2, to: linkProtocolV1},
+	} {
+		for limit, fill := range fills {
+			t.Run(protocolLabels[tt.from]+"_"+limit, func(t *testing.T) {
+				resetMetrics(t)
+				reg := prometheus.NewRegistry()
+				s := newMetricsSyncer(t, reg)
+				link := &peerLink{}
+				q := link.setProtocol(tt.from)
+				fill(q)
+				link.setProtocol(tt.to)
+				s.enqueueFrameToLink(link, q, maxQueuedBytes, queuedFrame{data: make([]byte, 4)})
+				require.Equal(t, map[string]float64{
+					"drops_total/" + protocolLabels[tt.from] + "/queue_full": 1,
+				}, gatherNonzero(t, reg))
+			})
+		}
+	}
+}
+
+// A v2 peer without a stream takes no messages, so removals fill its queue.
+func TestMetricsDeletesForDisconnectedPeer(t *testing.T) {
+	resetMetrics(t)
+	reg := prometheus.NewRegistry()
+	s := newMetricsSyncer(t, reg)
+	link := &peerLink{}
+	link.setProtocol(linkProtocolV2)
+	link.downSince.Store(1)
+	s.linkList.Store(&[]*peerLink{link})
+	for i := range sendQueueLimit + 1 {
+		require.NoError(t, s.Delete(t.Context(), testStateKey, "x/"+strconv.Itoa(i)))
+	}
+	got := gatherNonzero(t, reg)
+	require.Positive(t, got["max_peer_queued_bytes"])
+	delete(got, "max_peer_queued_bytes")
+	require.Equal(t, map[string]float64{
+		"drops_total/v2/queue_full": 1,
+		"peer_links/disconnected":   1,
+	}, got)
 }
 
 func TestMetricsMaxPeersDrops(t *testing.T) {
@@ -213,10 +294,16 @@ func TestMetricsSequenceLimitDrops(t *testing.T) {
 			apply(2, 0, encodePrompt(1))
 			require.Equal(t, map[string]float64{"drops_total/v2/" + tt.reason: 1}, gatherNonzero(t, reg))
 
+			// The same epoch counts again once its rejected record expired.
+			now = now.Add(2 * s.stateTTL)
+			s.expire(now)
+			apply(2, 0, encodePrompt(1), encodePrompt(2))
+			require.Equal(t, map[string]float64{"drops_total/v2/" + tt.reason: 2}, gatherNonzero(t, reg))
+
 			// The second page exceeds the limit only together with the stored prompt.
 			apply(3, 0, encodePrompt(1))
 			apply(3, 1, encodePrompt(2))
-			require.Equal(t, map[string]float64{"drops_total/v2/" + tt.reason: 2}, gatherNonzero(t, reg))
+			require.Equal(t, map[string]float64{"drops_total/v2/" + tt.reason: 3}, gatherNonzero(t, reg))
 		})
 	}
 }
@@ -234,7 +321,8 @@ func TestMetricsSendsAndResends(t *testing.T) {
 	resetMetrics(t)
 	reg := prometheus.NewRegistry()
 	a := newV2ReplicaWithTimers(t, "a", 2*time.Hour, time.Hour)
-	b := newV2ReplicaWithTimers(t, "b", 2*time.Hour, time.Hour)
+	b := newRecordingV2Server(t, "b", maxV2MessageBytes,
+		v2pb.Capability_CAPABILITY_SNAPSHOTS, v2pb.Capability_CAPABILITY_SEQUENCED)
 	legacy := newV1OnlyPeer(t, "127.0.0.1:0")
 	require.NoError(t, registerMetrics(reg, a.syncer))
 	t.Cleanup(a.syncer.close)
@@ -242,34 +330,46 @@ func TestMetricsSendsAndResends(t *testing.T) {
 		// No heartbeat falls due during the test.
 		a.syncer.lastSend[i].Store(time.Now().UnixNano())
 	}
-	b.publish(t)
-	// No link is open, so only the resend on connect carries this value.
+	received := func(n int) {
+		t.Helper()
+		require.Eventually(t, func() bool { return len(b.received()) == n }, eventually, tick)
+	}
+
+	// No link is open yet, so b gets the load and the window's position on connect.
 	a.loads.set(testEndpointID, 5)
 	a.publish(t)
-	b.peers.set(peerOf("a", a.address()))
+	prefixes := newPrefixHarness()
+	setHarnessPrefix(prefixes, testEndpointID, makePrefixSet(0, []uint64{1}))
+	registerPrefixEndpoints(t, a.syncer, prefixes, testEndpointID)
 	a.peers.set(peerOf("b", b.address()))
-	require.Eventually(t, func() bool { return b.requests(testEndpointID) == 5 }, eventually, tick)
-	a.loads.set(testEndpointID, 6)
-	a.publish(t)
-	require.Eventually(t, func() bool { return b.requests(testEndpointID) == 6 }, eventually, tick)
+	received(2)
+	b.sendRepair(&v2pb.RepairRequest{
+		StateKey: string(testPrefixStateKey),
+		Ranges:   []*v2pb.RepairRange{{EndpointId: testEndpointID, Epoch: 1}},
+	})
+	received(3)
+	require.NoError(t, a.syncer.Delete(t.Context(), testPrefixStateKey, testEndpointID))
+	received(4)
+	a.syncer.sendHeartbeat()
+	received(5)
 	a.peers.set(peerOf("b", b.address()), peerOf("legacy", legacy.address()))
-	require.Eventually(t, func() bool { return legacy.requests() == 6 }, eventually, tick)
 
-	// A send is counted after SendMsg returns, so a peer can apply it first.
+	v2Bytes := 0
+	for _, req := range b.received() {
+		v2Bytes += proto.Size(req)
+	}
+	v1Message, err := a.syncer.encodeMessage(testStateKey, envelope{Values: map[string][]byte{testEndpointID: encodeLoad(t, 5)}})
+	require.NoError(t, err)
+	// A send is counted after SendMsg returns, so a peer can receive it first.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, 2., testutil.ToFloat64(sentMessages.WithLabelValues("v2")))
-		assert.Equal(c, 1., testutil.ToFloat64(sentMessages.WithLabelValues("v1")))
+		assert.Equal(c, map[string]float64{
+			"sent_messages_total/v2": 5,
+			"sent_bytes_total/v2":    float64(v2Bytes),
+			"sent_messages_total/v1": 1,
+			"sent_bytes_total/v1":    float64(len(v1Message)),
+			"resends_total/v2":       1,
+			"resends_total/v1":       1,
+			"peer_links/connected":   2,
+		}, gatherNonzero(t, reg))
 	}, eventually, tick)
-	got := gatherNonzero(t, reg)
-	require.Greater(t, got["sent_bytes_total/v2"], 2.)
-	require.Greater(t, got["sent_bytes_total/v1"], 1.)
-	delete(got, "sent_bytes_total/v2")
-	delete(got, "sent_bytes_total/v1")
-	require.Equal(t, map[string]float64{
-		"sent_messages_total/v2": 2,
-		"sent_messages_total/v1": 1,
-		"resends_total/v2":       1,
-		"resends_total/v1":       1,
-		"peer_links/connected":   2,
-	}, got)
 }

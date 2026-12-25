@@ -129,6 +129,7 @@ type recordingV2Server struct {
 	replicaID   string
 	streamCount int
 	hellos      []*v2pb.Hello
+	requests    []*v2pb.SyncRequest
 	seqBatches  []*v2pb.SequenceBatch
 	snapshots   []*v2pb.SnapshotBatch
 	events      []recordedEvent
@@ -193,6 +194,13 @@ func (r *recordingV2Server) unblock() {
 		close(r.releaseRecv)
 	}
 	r.mu.Unlock()
+}
+
+// received returns the requests that followed the Hello of each stream.
+func (r *recordingV2Server) received() []*v2pb.SyncRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]*v2pb.SyncRequest(nil), r.requests...)
 }
 
 func (r *recordingV2Server) sendRepair(req *v2pb.RepairRequest) {
@@ -298,6 +306,7 @@ func (r *recordingV2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncReques
 				return nil
 			}
 			r.mu.Lock()
+			r.requests = append(r.requests, item.req)
 			switch body := item.req.GetBody().(type) {
 			case *v2pb.SyncRequest_Sequence:
 				cloned := proto.CloneOf(body.Sequence)

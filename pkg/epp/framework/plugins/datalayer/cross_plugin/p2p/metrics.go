@@ -44,8 +44,8 @@ var protocolLabels = [...]string{linkProtocolV1: protocolVersionV1, linkProtocol
 var (
 	sentMessages  = newCounter("p2p_syncer_sent_messages_total", "Messages sent to peers.", "protocol")
 	sentBytes     = newCounter("p2p_syncer_sent_bytes_total", "Bytes of the messages sent to peers.", "protocol")
-	drops         = newCounter("p2p_syncer_drops_total", "Messages, received endpoints and received sequenced windows dropped at a limit, by reason.", "protocol", "reason")
-	resends       = newCounter("p2p_syncer_resends_total", "Resends of the published state to a peer whose link connected.", "protocol")
+	drops         = newCounter("p2p_syncer_drops_total", "Messages, endpoints, snapshot values, sequence pages and sequenced windows dropped at a limit, by reason.", "protocol", "reason")
+	resends       = newCounter("p2p_syncer_resends_total", "Attempts to resend the published state to a peer whose link connected.", "protocol")
 	linkCollector = &peerLinkCollector{
 		linksDesc:     newGaugeDesc("p2p_syncer_peer_links", "Links to discovered peers, by whether their stream is open.", "state"),
 		maxQueuedDesc: newGaugeDesc("p2p_syncer_max_peer_queued_bytes", "Largest number of bytes queued for any single peer."),
@@ -66,25 +66,34 @@ func newGaugeDesc(name, help string, labels ...string) *prometheus.Desc {
 		metricsutil.HelpMsgWithStability(help, compbasemetrics.ALPHA), labels, nil)
 }
 
-// createSeries starts every counter at zero, so that rate and increase see its
-// first count.
-func createSeries() {
-	for _, protocol := range protocolLabels {
+// dropCounters holds the drops counters of each protocol by reason.
+type dropCounters [len(protocolLabels)]map[string]prometheus.Counter
+
+// createSeries creates every counter, so that rate and increase see its first
+// count, and returns the drops counters.
+func createSeries() dropCounters {
+	reasons := [...][]string{
+		linkProtocolV1: {dropQueueFull, dropMaxPeers, dropEndpointLimit},
+		linkProtocolV2: {dropQueueFull, dropMaxPeers, dropEndpointLimit, dropSequenceWindow, dropSequencePeer, dropSequenceTotal},
+	}
+	var counters dropCounters
+	for i, protocol := range protocolLabels {
 		sentMessages.WithLabelValues(protocol)
 		sentBytes.WithLabelValues(protocol)
 		resends.WithLabelValues(protocol)
-		drops.WithLabelValues(protocol, dropQueueFull)
-		drops.WithLabelValues(protocol, dropMaxPeers)
-		drops.WithLabelValues(protocol, dropEndpointLimit)
+		counters[i] = map[string]prometheus.Counter{}
+		for _, reason := range reasons[i] {
+			counters[i][reason] = drops.WithLabelValues(protocol, reason)
+		}
 	}
-	for _, reason := range []string{dropSequenceWindow, dropSequencePeer, dropSequenceTotal} {
-		drops.WithLabelValues(protocolVersionV2, reason)
-	}
+	return counters
 }
 
+// countDrops runs under recvMu for received data, so it uses the counters that
+// createSeries looked up. There are none without a registry.
 func (s *P2PSyncer) countDrops(protocol int32, reason string, n int) {
-	if s.metricsEnabled {
-		drops.WithLabelValues(protocolLabels[protocol], reason).Add(float64(n))
+	if counter := s.dropCounters[protocol][reason]; counter != nil {
+		counter.Add(float64(n))
 	}
 }
 

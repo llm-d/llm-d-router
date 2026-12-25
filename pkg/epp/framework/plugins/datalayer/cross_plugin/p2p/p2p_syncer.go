@@ -143,6 +143,7 @@ type p2pConfig struct {
 // values update the peer aggregate used by Get on arrival.
 type P2PSyncer struct {
 	metricsEnabled  bool
+	dropCounters    dropCounters
 	typedName       fwkplugin.TypedName
 	replicaID       string
 	podName         string
@@ -791,19 +792,21 @@ func (s *P2PSyncer) enqueueFrameToLink(link *peerLink, q *linkQueue, maxBytes in
 	size := int64(len(frame.data))
 	if q.bytes.Add(size) > maxBytes {
 		q.bytes.Add(-size)
-		s.logQueueFull(link)
+		s.logQueueFull(link, q.protocol)
 		return
 	}
 	select {
 	case q.ch <- frame:
 	default:
 		q.bytes.Add(-size)
-		s.logQueueFull(link)
+		s.logQueueFull(link, q.protocol)
 	}
 }
 
-func (s *P2PSyncer) logQueueFull(link *peerLink) {
-	s.countDrops(link.protocol(), dropQueueFull, 1)
+// logQueueFull takes the protocol of the full queue, because the link may have
+// switched to another queue since the caller loaded it.
+func (s *P2PSyncer) logQueueFull(link *peerLink, protocol int32) {
+	s.countDrops(protocol, dropQueueFull, 1)
 	s.queueFullLog.Do(func() {
 		ctrl.LoggerFrom(s.ctx).Error(errors.New("send queue full"), "p2p-syncer: dropped a message", "peer", link.id.String())
 	})
