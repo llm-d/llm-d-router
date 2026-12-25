@@ -123,11 +123,28 @@ func attributionFromContext(ctx context.Context) *requestAttribution {
 	return state
 }
 
+// conversationIDForAttribution returns a gen_ai.conversation.id when the
+// fairness identity is a session (header, agent_identity, or derived_root).
+// Tenant keys and the default sentinel are not conversations; OTel GenAI
+// leaves the attribute unset when no conversation identifier is available.
+func conversationIDForAttribution(id, source string) string {
+	switch source {
+	case AttributionSourceHeader, AttributionSourceAgentIdentity, AttributionSourceDerivedRoot:
+		return id
+	default:
+		return ""
+	}
+}
+
 func attributionAttributes(id, source string) []attribute.KeyValue {
-	return []attribute.KeyValue{
+	attrs := []attribute.KeyValue{
 		semconv.LLMDEPPFairnessID(id),
 		semconv.LLMDEPPFairnessSource(source),
 	}
+	if conversationID := conversationIDForAttribution(id, source); conversationID != "" {
+		attrs = append(attrs, semconv.GenAIConversationID(conversationID))
+	}
+	return attrs
 }
 
 // AttributeRequest refreshes a span that was opened before fairness resolved.

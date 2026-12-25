@@ -42,6 +42,12 @@ func TestGenAISemanticConventions(t *testing.T) {
 			wantType: attribute.STRING,
 		},
 		{
+			name:     "GenAIConversationID",
+			got:      GenAIConversationID("conv_5j66UpCpwteGg4YSxUnt7lPY"),
+			wantKey:  "gen_ai.conversation.id",
+			wantType: attribute.STRING,
+		},
+		{
 			name:     "GenAIUsageInputTokens",
 			got:      GenAIUsageInputTokens(100),
 			wantKey:  "gen_ai.usage.input_tokens",

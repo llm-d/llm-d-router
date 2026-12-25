@@ -80,6 +80,93 @@ func endedAttribution(t *testing.T, recorder *tracetest.SpanRecorder, name strin
 	return "", "", false
 }
 
+func endedConversationID(t *testing.T, recorder *tracetest.SpanRecorder, name string) (id string, present bool) {
+	t.Helper()
+
+	for _, span := range recorder.Ended() {
+		if span.Name() != name {
+			continue
+		}
+		for _, attr := range span.Attributes() {
+			if attr.Key == semconv.GenAIConversationIDKey {
+				return attr.Value.AsString(), true
+			}
+		}
+		return "", false
+	}
+
+	t.Fatalf("no ended span named %q; recorded %d spans", name, len(recorder.Ended()))
+	return "", false
+}
+
+func TestConversationIDForAttribution(t *testing.T) {
+	tests := []struct {
+		name   string
+		id     string
+		source string
+		want   string
+	}{
+		{name: "header", id: "session-a", source: AttributionSourceHeader, want: "session-a"},
+		{name: "agent identity", id: "agent-7", source: AttributionSourceAgentIdentity, want: "agent-7"},
+		{name: "derived root", id: "root-9", source: AttributionSourceDerivedRoot, want: "root-9"},
+		{name: "tenant key omitted", id: "tenant-a", source: AttributionSourceTenantKey, want: ""},
+		{name: "default omitted", id: reqcommon.DefaultFairnessID, source: AttributionSourceDefault, want: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := conversationIDForAttribution(tc.id, tc.source); got != tc.want {
+				t.Errorf("conversationIDForAttribution(%q, %q) = %q, want %q", tc.id, tc.source, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSpanProcessorSetsConversationIDForSessionSources(t *testing.T) {
+	recorder := installAttributionRecorder(t)
+	tracer := Tracer("attribution-test")
+
+	ctx := BeginRequestAttribution(context.Background(), "session-a")
+	ctx, span := tracer.Start(ctx, "request")
+	span.End()
+
+	id, present := endedConversationID(t, recorder, "request")
+	if !present || id != "session-a" {
+		t.Errorf("gen_ai.conversation.id = (%q, %v), want (session-a, true)", id, present)
+	}
+}
+
+func TestSpanProcessorOmitsConversationIDForTenantKey(t *testing.T) {
+	recorder := installAttributionRecorder(t)
+	tracer := Tracer("attribution-test")
+
+	ctx := BeginRequestAttribution(context.Background(), "")
+	SetRequestAttribution(ctx, "tenant-a", AttributionSourceTenantKey)
+	ctx, span := tracer.Start(ctx, "request")
+	span.End()
+
+	if id, present := endedConversationID(t, recorder, "request"); present {
+		t.Errorf("gen_ai.conversation.id = %q, want omitted for tenant_key", id)
+	}
+}
+
+func TestAttributeRequestSetsConversationIDOnRefresh(t *testing.T) {
+	recorder := installAttributionRecorder(t)
+	tracer := Tracer("attribution-test")
+
+	ctx := BeginRequestAttribution(context.Background(), "")
+	ctx, span := tracer.Start(ctx, "request")
+
+	SetRequestAttribution(ctx, "agent-7", AttributionSourceAgentIdentity)
+	AttributeRequest(ctx, span)
+	span.End()
+
+	id, present := endedConversationID(t, recorder, "request")
+	if !present || id != "agent-7" {
+		t.Errorf("gen_ai.conversation.id = (%q, %v), want (agent-7, true)", id, present)
+	}
+}
+
 func TestRequestAttributionResolution(t *testing.T) {
 	tests := []struct {
 		name       string
