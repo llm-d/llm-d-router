@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"slices"
 	"sort"
 	"strconv"
@@ -902,9 +901,8 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 	}
 
 	remaining := syncedHashBudget(p.config)
-	seen := aggregatePromptSet{first: make(map[uint64]int)}
-	seed := maphash.MakeSeed()
-	var scratch []byte
+	firstByHash := make(map[uint64]int)
+	var seen aggregatePromptSet
 	// Walk each window newest first. A prompt that cannot fit ends that
 	// replica's turn for all remaining rounds, even if it is a duplicate.
 	for len(windows) > 0 && remaining > 0 {
@@ -921,8 +919,7 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 				next = append(next, window[:last])
 			}
 			prompt := window[last]
-			scratch = appendPromptKeyUint64(scratch[:0], prompt)
-			if !seen.add(maphash.Bytes(seed, scratch), prompt) {
+			if !seen.add(firstByHash, prompt) {
 				continue
 			}
 			remaining -= len(prompt)
@@ -938,31 +935,30 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 	return &attrprefix.PrefixHashSet{Prompts: seen.prompts}
 }
 
-// A digest indexes exact prompt comparisons against the aggregate's copies.
-// Allocate collision buckets only when distinct prompts have the same digest.
+// The final block hash includes the preceding blocks. Check exact equality
+// on a match and encode only distinct prompts that share a final hash.
 type aggregatePromptSet struct {
-	first      map[uint64]int
-	collisions map[uint64][]int
+	collisions map[string]struct{}
+	scratch    []byte
 	prompts    [][]uint64
 }
 
-func (s *aggregatePromptSet) add(digest uint64, prompt []uint64) bool {
-	index := len(s.prompts)
-	if first, ok := s.first[digest]; ok {
+func (s *aggregatePromptSet) add(firstByHash map[uint64]int, prompt []uint64) bool {
+	last := prompt[len(prompt)-1]
+	if first, ok := firstByHash[last]; ok {
 		if slices.Equal(s.prompts[first], prompt) {
 			return false
 		}
-		for _, other := range s.collisions[digest] {
-			if slices.Equal(s.prompts[other], prompt) {
-				return false
-			}
+		s.scratch = appendPromptKeyUint64(s.scratch[:0], prompt)
+		if _, ok := s.collisions[string(s.scratch)]; ok {
+			return false
 		}
 		if s.collisions == nil {
-			s.collisions = make(map[uint64][]int)
+			s.collisions = make(map[string]struct{})
 		}
-		s.collisions[digest] = append(s.collisions[digest], index)
+		s.collisions[string(s.scratch)] = struct{}{}
 	} else {
-		s.first[digest] = index
+		firstByHash[last] = len(s.prompts)
 	}
 	s.prompts = append(s.prompts, slices.Clone(prompt))
 	return true

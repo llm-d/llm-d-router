@@ -472,6 +472,15 @@ func TestCrossReplicaAggregate(t *testing.T) {
 			want: [][]uint64{{4, 5}, {1}, {2, 3}},
 		},
 		{
+			name:   "distinct_prompts_with_same_final_hash",
+			budget: 10,
+			replicas: [][][]uint64{
+				{{9}, {3, 1}, {2, 1}, {1}},
+				{{4, 3, 1}, {3, 1}, {2, 1}, {1}},
+			},
+			want: [][]uint64{{4, 3, 1}, {9}, {3, 1}, {2, 1}, {1}},
+		},
+		{
 			name:     "overlapping_prompts_fit",
 			budget:   6,
 			replicas: [][][]uint64{nil, {{1, 2, 3}}, {{3, 4}}},
@@ -568,19 +577,6 @@ func TestReplicationAggregateCodecEquivalence(t *testing.T) {
 	want := [][]uint64{{5, 6}, {1, 2}, {9, 10}, {7, 8}}
 	require.Equal(t, want, gotFull.Prompts)
 	require.Equal(t, want, gotIncremental.Prompts)
-}
-
-func TestAggregatePromptSetDigestCollision(t *testing.T) {
-	seen := aggregatePromptSet{first: make(map[uint64]int)}
-	const digest = 1
-	require.True(t, seen.add(digest, []uint64{1, 2}))
-	require.True(t, seen.add(digest, []uint64{1, 2, 3}))
-	require.True(t, seen.add(digest, []uint64{2, 1}))
-	require.False(t, seen.add(digest, []uint64{1, 2}))
-	require.False(t, seen.add(digest, []uint64{1, 2, 3}))
-	require.False(t, seen.add(digest, []uint64{2, 1}))
-	require.True(t, seen.add(digest, []uint64{1}))
-	require.Equal(t, [][]uint64{{1, 2}, {1, 2, 3}, {2, 1}, {1}}, seen.prompts)
 }
 
 func TestCrossReplicaDeclaresSyncHashKey(t *testing.T) {
