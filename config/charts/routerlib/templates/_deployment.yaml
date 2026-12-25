@@ -1,3 +1,96 @@
+{{/*
+The env entries that the EPP engine reads, as a YAML list. root supplies router.epp.watchConfigFile and
+router.epp.crossReplica.
+Parameters: root, env (the user env of the container), extraEnvNames (other env names of the container,
+which must not include EPP_STARTUP_CONFIG_REVISION) and resources (of the container).
+*/}}
+{{- define "llm-d-router.engineEnv" -}}
+{{- $root := .root -}}
+{{- $envNames := list -}}
+{{- range .env -}}
+  {{- $envNames = append $envNames .name -}}
+{{- end -}}
+{{- $crossReplicaType := include "llm-d-router.crossReplica.activeType" $root -}}
+- name: NAMESPACE
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.namespace
+- name: POD_NAME
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.name
+{{- if $root.Values.router.epp.watchConfigFile }}
+  {{- $revisionEnvName := "EPP_STARTUP_CONFIG_REVISION" }}
+  {{- if has $revisionEnvName (concat $envNames (.extraEnvNames | default list)) }}
+    {{- fail (printf "%s is reserved when router.epp.watchConfigFile is enabled" $revisionEnvName) }}
+  {{- end }}
+- name: {{ $revisionEnvName }}
+  value: {{ include "llm-d-epp.startup-config-revision" $root | quote }}
+{{- end }}
+{{- if and (dig "limits" "memory" "" (.resources | default dict)) (not (has "GOMEMLIMIT" $envNames)) }}
+# Without a soft limit the Go GC lets garbage grow to twice the live heap,
+# which can pass the container limit and get the EPP OOM-killed.
+- name: GOMEMLIMIT
+  valueFrom:
+    resourceFieldRef:
+      resource: limits.memory
+      divisor: "1"
+{{- end }}
+{{- if and (eq $crossReplicaType "p2p") (not (has "POD_IP" $envNames)) }}
+- name: POD_IP
+  valueFrom:
+    fieldRef:
+      fieldPath: status.podIP
+{{- end }}
+{{- if eq $crossReplicaType "redis" }}
+{{- with ($root.Values.router.epp.crossReplica.redis | default dict).passwordSecretRef }}
+  {{- $passwordEnvName := include "llm-d-router.crossReplica.passwordEnv" $root }}
+  {{- if has $passwordEnvName $envNames }}
+    {{- fail (printf "%s is reserved for router.epp.crossReplica.redis.passwordSecretRef" $passwordEnvName) }}
+  {{- end }}
+- name: {{ $passwordEnvName }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ .name | quote }}
+      key: {{ .key | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{/*
+The OpenTelemetry env entries, as a YAML list. Empty when router.tracing.enabled is false.
+OTEL_RESOURCE_ATTRIBUTES expands $(NAMESPACE), so the NAMESPACE entry of llm-d-router.engineEnv must
+come before these entries in the env list.
+Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
+*/}}
+{{- define "llm-d-router.tracingEnv" -}}
+{{- $root := .root -}}
+{{- if $root.Values.router.tracing.enabled -}}
+- name: OTEL_SERVICE_NAME
+  value: {{ .serviceName | quote }}
+- name: OTEL_EXPORTER_OTLP_ENDPOINT
+  value: {{ $root.Values.router.tracing.otelExporterEndpoint | quote }}
+- name: OTEL_TRACES_EXPORTER
+  value: "otlp"
+- name: OTEL_RESOURCE_ATTRIBUTES_NODE_NAME
+  valueFrom:
+    fieldRef:
+      apiVersion: v1
+      fieldPath: spec.nodeName
+- name: OTEL_RESOURCE_ATTRIBUTES_POD_NAME
+  valueFrom:
+    fieldRef:
+      apiVersion: v1
+      fieldPath: metadata.name
+- name: OTEL_RESOURCE_ATTRIBUTES
+  value: 'k8s.namespace.name=$(NAMESPACE),k8s.node.name=$(OTEL_RESOURCE_ATTRIBUTES_NODE_NAME),k8s.pod.name=$(OTEL_RESOURCE_ATTRIBUTES_POD_NAME)'
+- name: OTEL_TRACES_SAMPLER
+  value: {{ $root.Values.router.tracing.sampling.sampler | quote }}
+- name: OTEL_TRACES_SAMPLER_ARG
+  value: {{ $root.Values.router.tracing.sampling.samplerArg | quote }}
+{{- end -}}
+{{- end -}}
+
 {{- define "llm-d-epp.deployment-pod-spec" -}}
       {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict }}
       {{- $proxyType := include "llm-d-router.proxyType" . | trim }}
@@ -117,15 +210,7 @@
           {{- /* 3. Mode Specific Flags */ -}}
           {{- if not $useInferencePool }}
               - --endpoint-selector
-              {{- $selector := "" }}
-              {{- if and .Values.router.modelServers .Values.router.modelServers.matchLabels }}
-                {{- $labels := list }}
-                {{- range $k, $v := .Values.router.modelServers.matchLabels }}
-                  {{- $labels = append $labels (printf "%s=%s" $k $v) }}
-                {{- end }}
-                {{- $selector = join "," $labels }}
-              {{- end }}
-              - {{ $selector | quote }}
+              - {{ include "llm-d-router.labelSelector" (.Values.router.modelServers | default dict).matchLabels | quote }}
               - --endpoint-target-ports
               - {{ include "llm-d-router.standaloneEndpointTargetPorts" . | quote }}
           {{- else }}
@@ -181,12 +266,7 @@
               containerPort: {{ $grpcHealthPort }}
             - name: metrics
               containerPort: {{ $metricsPort }}
-        {{- $crossReplica := .Values.router.epp.crossReplica | default dict }}
-        {{- $crossReplicaType := "" }}
-        {{- if $crossReplica.enabled }}
-          {{- $crossReplicaType = include "llm-d-router.crossReplica.type" . }}
-        {{- end }}
-        {{- if eq $crossReplicaType "p2p" }}
+        {{- if eq (include "llm-d-router.crossReplica.activeType" .) "p2p" }}
           {{- $p2pPort := include "llm-d-router.crossReplica.p2pPort" . | int }}
           {{- $hasP2PPort := false }}
           {{- range .Values.router.epp.extraContainerPorts }}
@@ -234,80 +314,19 @@
                 seconds: 5
           {{- end }}
           env:
-            - name: NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-        {{- $eppEnvNames := list }}
-        {{- range .Values.router.epp.env }}
-        {{- $eppEnvNames = append $eppEnvNames .name }}
-        {{- end }}
         {{- $predictorEnv := include "llm-d-router.latencyPredictor.env" . }}
+        {{- $predictorEnvNames := list }}
+        {{- /* Only the check of the startup revision name reads the names. */}}
         {{- if .Values.router.epp.watchConfigFile }}
-          {{- $revisionEnvName := "EPP_STARTUP_CONFIG_REVISION" }}
-          {{- $userEnvNames := $eppEnvNames }}
-          {{- /* Check the rendered names because YAML can normalize predictor keys. */}}
-          {{- range $predictorEnv | fromYamlArray }}
-            {{- $userEnvNames = append $userEnvNames .name }}
-          {{- end }}
-          {{- if has $revisionEnvName $userEnvNames }}
-            {{- fail (printf "%s is reserved when router.epp.watchConfigFile is enabled" $revisionEnvName) }}
-          {{- end }}
-            - name: {{ $revisionEnvName }}
-              value: {{ include "llm-d-epp.startup-config-revision" . | quote }}
-        {{- end }}
-        {{- if and (dig "limits" "memory" "" (.Values.router.epp.resources | default dict)) (not (has "GOMEMLIMIT" $eppEnvNames)) }}
-            # Without a soft limit the Go GC lets garbage grow to twice the live heap,
-            # which can pass the container limit and get the EPP OOM-killed.
-            - name: GOMEMLIMIT
-              valueFrom:
-                resourceFieldRef:
-                  resource: limits.memory
-                  divisor: "1"
-        {{- end }}
-        {{- if and (eq $crossReplicaType "p2p") (not (has "POD_IP" $eppEnvNames)) }}
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-        {{- end }}
-        {{- if eq $crossReplicaType "redis" }}
-        {{- with ($crossReplica.redis | default dict).passwordSecretRef }}
-            - name: {{ include "llm-d-router.crossReplica.passwordEnv" $ }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .name | quote }}
-                  key: {{ .key | quote }}
+        {{- /* Read the rendered names because YAML can normalize predictor keys. */}}
+        {{- range $predictorEnv | fromYamlArray }}
+        {{- $predictorEnvNames = append $predictorEnvNames .name }}
         {{- end }}
         {{- end }}
+        {{- include "llm-d-router.engineEnv" (dict "root" . "env" .Values.router.epp.env "extraEnvNames" $predictorEnvNames "resources" .Values.router.epp.resources) | nindent 12 }}
         {{- $predictorEnv | nindent 12 }}
-        {{- if .Values.router.tracing.enabled }}
-            - name: OTEL_SERVICE_NAME
-              value: "llm-d-router/epp"
-            - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: {{ .Values.router.tracing.otelExporterEndpoint | quote }}
-            - name: OTEL_TRACES_EXPORTER
-              value: "otlp"
-            - name: OTEL_RESOURCE_ATTRIBUTES_NODE_NAME
-              valueFrom:
-                fieldRef:
-                  apiVersion: v1
-                  fieldPath: spec.nodeName
-            - name: OTEL_RESOURCE_ATTRIBUTES_POD_NAME
-              valueFrom:
-                fieldRef:
-                  apiVersion: v1
-                  fieldPath: metadata.name
-            - name: OTEL_RESOURCE_ATTRIBUTES
-              value: 'k8s.namespace.name=$(NAMESPACE),k8s.node.name=$(OTEL_RESOURCE_ATTRIBUTES_NODE_NAME),k8s.pod.name=$(OTEL_RESOURCE_ATTRIBUTES_POD_NAME)'
-            - name: OTEL_TRACES_SAMPLER
-              value: {{ .Values.router.tracing.sampling.sampler | quote }}
-            - name: OTEL_TRACES_SAMPLER_ARG
-              value: {{ .Values.router.tracing.sampling.samplerArg | quote }}
+        {{- with include "llm-d-router.tracingEnv" (dict "root" . "serviceName" "llm-d-router/epp") }}
+        {{- . | nindent 12 }}
         {{- end }}
         {{- if .Values.router.epp.env }}
         {{- toYaml .Values.router.epp.env | nindent 12 }}

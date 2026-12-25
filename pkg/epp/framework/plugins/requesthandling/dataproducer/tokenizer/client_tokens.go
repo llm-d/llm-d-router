@@ -94,7 +94,7 @@ func kvPromptTokenIDs(payload fwkrequest.PayloadMap) (any, bool) {
 		return ids, ok
 	case json.RawMessage:
 		// Decode to raw values so the id array stays as bytes for
-		// ParseCanonicalTokenIDs.
+		// ParseTokenIDList.
 		var params map[string]json.RawMessage
 		if err := parserutil.Unmarshal(v, &params); err != nil {
 			return nil, false
@@ -139,10 +139,15 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 		return true
 	case body.Responses != nil:
 		items, _ := body.Responses.Input.([]any)
+		hasReasoningText, hasEncryptedContent := false, false
 		for _, item := range items {
 			itemMap, ok := item.(map[string]any)
 			if !ok {
 				continue
+			}
+			// vLLM rejects a reasoning item that carries encrypted_content.
+			if hasNonEmptyResponsesField(itemMap["encrypted_content"]) {
+				hasEncryptedContent = true
 			}
 			for _, array := range reqcommon.ItemPartArrays(itemMap, reqcommon.APITypeResponses) {
 				for _, part := range array.Parts {
@@ -150,15 +155,33 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 					if !ok {
 						continue
 					}
-					if partType, _ := partMap[reqcommon.FieldType].(string); !isTextPartType(partType) {
+					partType, _ := partMap[reqcommon.FieldType].(string)
+					// vLLM reads a reasoning item's text without checking the part type,
+					// but rejects reasoning_text in a user message.
+					if partType == "reasoning_text" && itemMap[reqcommon.FieldType] == responsesItemTypeReasoning {
+						hasReasoningText = true
+						continue
+					}
+					if !isTextPartType(partType) {
 						return false
 					}
 				}
 			}
 		}
-		return true
+		return !hasReasoningText || (!hasEncryptedContent && !responsesNeedsRender(body))
 	}
 	return false
+}
+
+// responsesNeedsRender reports whether vLLM may render a Responses request
+// instead of using the client's IDs: it does so to return the prompt text or
+// echo, and when the stored turn behind previous_response_id carries media,
+// which the request does not show.
+func responsesNeedsRender(body *fwkrequest.InferenceRequestBody) bool {
+	payload, _ := body.Payload.(fwkrequest.PayloadMap)
+	return body.Responses.PreviousResponseID != "" ||
+		reqcommon.BoolFieldEnabled(payload, reqcommon.FieldReturnPromptText) ||
+		reqcommon.BoolFieldEnabled(payload, reqcommon.FieldEcho)
 }
 
 // isTextPartType reports whether a chat or Responses content part of this type
@@ -185,14 +208,11 @@ func parseTokenIDList(value any) []uint32 {
 			return v
 		}
 	case json.RawMessage:
-		if ids, ok := fwkrequest.ParseCanonicalTokenIDs(v); ok {
-			return ids
-		}
-		var decoded []any
-		if err := parserutil.Unmarshal(v, &decoded); err != nil {
-			return nil
-		}
-		return parseTokenIDList(decoded)
+		// Reads every number form the decoded paths below read: the
+		// canonical integers, whole decimals, and exponents. Returns nil for
+		// an empty, trailing, or malformed value, which they refuse too.
+		ids, _ := fwkrequest.ParseTokenIDList(v)
+		return ids
 	case []any:
 		ids, err := reqcommon.ParseTokenIDs(v)
 		if err != nil {

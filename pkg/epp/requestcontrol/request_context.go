@@ -26,6 +26,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
 // AnswerReasonCacheMiss is the AnswerReason of a conditional-decode request
@@ -96,6 +97,9 @@ type RequestContext struct {
 	Response               *Response
 	Parser                 fwkrh.Parser
 	SchedulingRequest      *fwksched.InferenceRequest
+	// Capture holds the records of a scheduling decision that a running
+	// scheduling capture sampled, until the response ends; nil otherwise.
+	Capture *capture.Pending
 
 	// TerminationCause is set only when the stream ends without completing; the end-of-stream
 	// response record defaults an unset cause to a natural completion.
@@ -121,9 +125,10 @@ type RequestContext struct {
 	// a gRPC stream by its final status.
 	ResponseGRPCStatus string
 	// ResponseStreamErrorStatus is the HTTP status named by the error event
-	// that a 2xx event-stream response carried, or 0. The director writes it
-	// as the status on the end-of-stream response headers, so response
-	// plugins classify the request as they would a response with that status.
+	// that a 2xx event-stream response carried, or by the error item of an
+	// SGLang gRPC stream, or 0. The director writes it as the status on the
+	// end-of-stream response headers, so response plugins classify the
+	// request as they would a response with that status.
 	ResponseStreamErrorStatus int
 	// ObserveBatchPrefill updates the parser's per-request batch prefill progress.
 	// The handler sets it from ParseResult.ObserveBatchPrefill and drives it via

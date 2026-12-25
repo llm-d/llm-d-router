@@ -368,6 +368,48 @@ func TestWalkCapabilityThroughDecorators(t *testing.T) {
 	}
 }
 
+// Readers share the slice a visit receives, so no later write may change it.
+func TestWalkKeysEntriesSurviveLaterWrites(t *testing.T) {
+	podA := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	podB := PodEntry{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu"}
+	podC := PodEntry{PodIdentifier: "10.0.0.3:8000", DeviceTier: "gpu"}
+	keys := []BlockHash{10}
+
+	tests := []struct {
+		name  string
+		write func(ctx context.Context, index *InMemoryIndex) error
+	}{
+		{name: "refresh", write: func(ctx context.Context, index *InMemoryIndex) error {
+			return index.Add(ctx, nil, keys, []PodEntry{podA})
+		}},
+		{name: "overflow", write: func(ctx context.Context, index *InMemoryIndex) error {
+			return index.Add(ctx, nil, keys, []PodEntry{podC})
+		}},
+		{name: "evict", write: func(ctx context.Context, index *InMemoryIndex) error {
+			return index.Evict(ctx, RequestKey, keys, []PodEntry{podA})
+		}},
+		{name: "clear", write: func(ctx context.Context, index *InMemoryIndex) error {
+			return index.Clear(ctx, podA.PodIdentifier)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := logging.NewTestLoggerIntoContext(t.Context())
+			index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 1, PodCacheSize: 2})
+			require.NoError(t, err)
+			require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{podA, podB}))
+
+			var visited []EntryRef
+			require.NoError(t, index.WalkKeys(ctx, keys, func(_ int, _ bool, entries []EntryRef) bool {
+				visited = entries
+				return true
+			}))
+			require.NoError(t, tt.write(ctx, index))
+			assert.Equal(t, []PodEntry{podA, podB}, podEntries(visited))
+		})
+	}
+}
+
 // Concurrent walks and writes on one index must each see complete per-key
 // entries.
 func TestWalkKeysConcurrentReadersAndWriters(t *testing.T) {
@@ -413,8 +455,12 @@ func TestWalkKeysConcurrentReadersAndWriters(t *testing.T) {
 			for range iterations {
 				var visitErr error
 				err := index.WalkKeys(ctx, keys, func(pos int, found bool, entries []EntryRef) bool {
-					if !found || len(entries) != numPods {
-						visitErr = fmt.Errorf("position %d: found=%v entries=%d, want %d", pos, found, len(entries), numPods)
+					pods := map[string]bool{}
+					for _, entry := range entries {
+						pods[entry.PodIdentifier] = true
+					}
+					if !found || len(entries) != numPods || len(pods) != numPods {
+						visitErr = fmt.Errorf("position %d: found=%v entries=%d pods=%d, want %d", pos, found, len(entries), len(pods), numPods)
 						return false
 					}
 					return true

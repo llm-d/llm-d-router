@@ -134,6 +134,7 @@ func (p *OpenAIParser) Claims() fwkrh.Claims {
 			conversationsAPI,
 			chatCompletionsAPI + "/render",
 			completionsAPI + "/render",
+			responsesAPI + "/render",
 			imagesGenerationsAPI,
 			imagesEditsAPI,
 			videosAPI,
@@ -158,9 +159,18 @@ func (p *OpenAIParser) WithName(name string) *OpenAIParser {
 }
 
 // ParseRequest parses the request body and headers and returns a map representation.
+//
+// Some parsed values point into body instead of copying it: the json.RawMessage
+// values in the payload map and, for /v1/chat/completions, the Tools and
+// Documents elements and plain-ASCII media strings (image_url, audio_url, and
+// video_url URLs and input_audio data). Callers must leave body unchanged while
+// any of these values is in use. A plugin that keeps one beyond the request must
+// copy it with strings.Clone or bytes.Clone, because a view keeps the whole body
+// in memory.
 func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
-	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") {
+	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") ||
+		request.MatchPathSuffix(path, responsesAPI+"/render") {
 		return parserutil.ParseRenderRequest(body)
 	}
 	apiType := determineAPITypeFromPath(path)
@@ -176,31 +186,41 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	if apiType == request.DecisionsPathSuffix {
 		return parseDecisionsRequest(body)
 	}
-	extractedBody, err := extractRequestBody(apiType, body)
-	if err != nil {
-		return nil, fmt.Errorf("error extracting request body: %w", err)
-	}
-
+	var extractedBody *request.InferenceRequestBody
 	var bodyMap request.PayloadMap
-	if rawFields, ok := envelopeRawFields[apiType]; ok {
-		var payload map[string]any
-		payload, err = parserutil.UnmarshalEnvelope(body, rawFields...)
-		bodyMap = request.PayloadMap(payload)
-		extractedBody.RawBody = body
-	} else if rawField := tokenInputField(extractedBody); rawField == "" {
-		bodyMap = make(request.PayloadMap)
-		err = parserutil.Unmarshal(body, &bodyMap)
-	} else {
-		var payload map[string]any
-		payload, err = parserutil.UnmarshalMapWithRawField(body, rawField)
-		bodyMap = request.PayloadMap(payload)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("error unmarshaling request bodyMap: %w", err)
-	}
-	if apiType == completionsAPI {
-		if err := decodeCompletionsPrompt(extractedBody.Completions, bodyMap); err != nil {
+	var err error
+	if apiType == chatCompletionsAPI {
+		extractedBody, bodyMap, err = parseChatCompletionsBodyAndEnvelope(body)
+		if err != nil {
 			return nil, fmt.Errorf("error extracting request body: %w", err)
+		}
+		extractedBody.RawBody = body
+	} else {
+		extractedBody, err = extractRequestBody(apiType, body)
+		if err != nil {
+			return nil, fmt.Errorf("error extracting request body: %w", err)
+		}
+
+		if rawFields, ok := envelopeRawFields[apiType]; ok {
+			var payload map[string]any
+			payload, err = parserutil.UnmarshalEnvelope(body, rawFields...)
+			bodyMap = request.PayloadMap(payload)
+			extractedBody.RawBody = body
+		} else if rawField := tokenInputField(extractedBody); rawField == "" {
+			bodyMap = make(request.PayloadMap)
+			err = parserutil.Unmarshal(body, &bodyMap)
+		} else {
+			var payload map[string]any
+			payload, err = parserutil.UnmarshalMapWithRawField(body, rawField)
+			bodyMap = request.PayloadMap(payload)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("error unmarshaling request bodyMap: %w", err)
+		}
+		if apiType == completionsAPI {
+			if err := decodeCompletionsPrompt(extractedBody.Completions, bodyMap); err != nil {
+				return nil, fmt.Errorf("error extracting request body: %w", err)
+			}
 		}
 	}
 
@@ -211,6 +231,13 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	extractedBody.TruncatePromptTokens = bodyMap[reqcommon.FieldTruncatePromptTokens] != nil ||
 		(apiType == responsesAPI && hasResponsesTruncation(bodyMap))
 	extractedBody.MaxOutputTokens = maxOutputTokensForAPI(apiType, bodyMap)
+	if apiType == chatCompletionsAPI {
+		if raw := bodyMap[reqcommon.FieldN]; raw != nil {
+			if n, err := reqcommon.NonNegativeInt(raw); err == nil && n > 1 {
+				extractedBody.OutputChoiceCount = n
+			}
+		}
+	}
 	stream, err := isStreamingRequest(apiType, bodyMap)
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s stream field: %w", apiType, err)
@@ -287,7 +314,8 @@ func (p *OpenAIParser) RewriteModelName(payload request.MarshalablePayload, mode
 func (p *OpenAIParser) RequestStreamUsage(requestPath string, payload request.MarshalablePayload) (request.MarshalablePayload, bool) {
 	m, ok := payload.(request.PayloadMap)
 	if !ok || request.MatchPathSuffix(requestPath, chatCompletionsAPI+"/render") ||
-		request.MatchPathSuffix(requestPath, completionsAPI+"/render") {
+		request.MatchPathSuffix(requestPath, completionsAPI+"/render") ||
+		request.MatchPathSuffix(requestPath, responsesAPI+"/render") {
 		return payload, false
 	}
 	var apiType reqcommon.APIType
@@ -518,7 +546,8 @@ func determineAPITypeFromPath(path string) string {
 }
 
 // extractRequestBody extracts the InferenceRequestBody from the given raw body
-// for the already-resolved API type.
+// for the already-resolved API type. Chat completions are parsed by
+// parseChatCompletionsBodyAndEnvelope instead.
 func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceRequestBody, error) {
 	switch apiType {
 	case conversationsAPI:
@@ -620,17 +649,6 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 		return &request.InferenceRequestBody{
 			AudioGenerate: &request.AudioGenerateRequest{Input: *generateRequest.Input, NegativePrompt: generateRequest.NegativePrompt},
 		}, nil
-
-	case chatCompletionsAPI:
-		validationErr := errors.New("invalid chat completions request: must have valid messages field")
-		var chatCompletions request.ChatCompletionsRequest
-		if err := request.UnmarshalExactCase(rawBody, &chatCompletions); err != nil {
-			return nil, requestBodyDecodeError(err, "chat completions", validationErr)
-		}
-		if err := validateChatCompletionsMessages(chatCompletions.Messages); err != nil {
-			return nil, validationErr
-		}
-		return &request.InferenceRequestBody{ChatCompletions: &chatCompletions}, nil
 
 	case completionsAPI:
 		// Prompt is decoded after UnmarshalEnvelope from exact-case bodyMap["prompt"]

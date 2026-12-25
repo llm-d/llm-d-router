@@ -44,6 +44,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genproto/googleapis/api/httpbody"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
@@ -1039,6 +1040,23 @@ func TestDirector_HandleRequest(t *testing.T) {
 				"stream_options": map[string]any{"include_usage": true},
 			},
 			inferenceObjectiveName: objectiveName,
+		},
+		{
+			name:                    "streamed vLLM generate request asks for usage when requestStreamUsage is enabled",
+			reqBodyMap:              map[string]any{"token_ids": []any{1, 2, 3}, "stream": true},
+			requestPath:             "/inference/v1/generate",
+			parser:                  vllmhttp.NewVllmHTTPParser(),
+			mockAdmissionController: &mockAdmissionController{},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			requestStreamUsage: true,
+			wantUsageRequested: true,
+			wantMutatedBody: map[string]any{
+				"token_ids":      []any{float64(1), float64(2), float64(3)},
+				"stream":         true,
+				"stream_options": map[string]any{"include_usage": true},
+			},
 		},
 		{
 			name: "streamed chat request is forwarded unchanged when requestStreamUsage is disabled",
@@ -4134,6 +4152,7 @@ func TestDirector_ReleasesProducerStateOnEarlyReturn(t *testing.T) {
 	tests := []struct {
 		name           string
 		flowControlErr error
+		producerPanic  bool
 		admitError     error
 		scheduleError  error
 		preRequestErr  error
@@ -4144,6 +4163,11 @@ func TestDirector_ReleasesProducerStateOnEarlyReturn(t *testing.T) {
 			name:           "flow-control rejection releases state through RequestAbandoned",
 			flowControlErr: errors.New("request rejected by flow control"),
 			wantAbandoned:  1,
+		},
+		{
+			name:          "producer panic releases state through RequestAbandoned",
+			producerPanic: true,
+			wantAbandoned: 1,
 		},
 		{
 			name:          "admission denial releases state through RequestAbandoned",
@@ -4177,13 +4201,17 @@ func TestDirector_ReleasesProducerStateOnEarlyReturn(t *testing.T) {
 				dir.admissionController = &mockAdmissionController{admitErr: tt.flowControlErr}
 			}
 			producer := newRequestStateProducer("state")
+			producers := []fwkrh.DataProducer{producer}
+			if tt.producerPanic {
+				producers = append(producers, &panickingPlugin{})
+			}
 			preRequest := []fwkrh.PreRequest{producer}
 			if tt.preRequestErr != nil {
 				preRequest = append(preRequest, &mockPreRequestPlugin{name: "fail-pre-request", err: tt.preRequestErr})
 			}
 			dir.requestControlPlugins = *NewConfig().
 				WithAdmissionPlugins(newMockAdmissionPlugin("admit", tt.admitError)).
-				WithDataProducerPlugins(producer).
+				WithDataProducerPlugins(producers...).
 				WithPreRequestPlugins(preRequest...)
 
 			body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
@@ -4203,7 +4231,7 @@ func TestDirector_ReleasesProducerStateOnEarlyReturn(t *testing.T) {
 			require.NoError(t, err)
 
 			_, handleErr := dir.HandleRequest(ctx, reqCtx, parseResult.Body)
-			if tt.flowControlErr != nil || tt.admitError != nil || tt.scheduleError != nil || tt.preRequestErr != nil {
+			if tt.flowControlErr != nil || tt.producerPanic || tt.admitError != nil || tt.scheduleError != nil || tt.preRequestErr != nil {
 				require.Error(t, handleErr)
 			} else {
 				require.NoError(t, handleErr)
@@ -4555,6 +4583,63 @@ func TestDirector_AgentIdentityPublishIdentity(t *testing.T) {
 				assert.Equal(t, tc.wantSource, source.AsString())
 			}
 			require.True(t, found, "request orchestration span must exist")
+		})
+	}
+}
+
+func TestDirector_SpanKind(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		set  trace.SpanKind
+		want trace.SpanKind
+	}{
+		{name: "unset_is_server", want: trace.SpanKindServer},
+		{name: "internal", set: trace.SpanKindInternal, want: trace.SpanKindInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{
+				PrimaryProfileName: "default",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+				},
+			})
+			dir.requestControlPlugins = *NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil))
+			dir.SetSpanKind(tc.set)
+
+			recorder := tracetest.NewSpanRecorder()
+			previousProvider := otel.GetTracerProvider()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			otel.SetTracerProvider(provider)
+			t.Cleanup(func() { otel.SetTracerProvider(previousProvider); _ = provider.Shutdown(context.Background()) })
+
+			reqCtx := &RequestContext{
+				Request: &Request{
+					ID:      "req-" + tc.name,
+					Headers: map[string]string{":path": "/v1/completions"},
+					RawBody: body,
+				},
+				Parser: openai.NewOpenAIParser(),
+			}
+			parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+			require.NoError(t, err)
+			_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+			require.NoError(t, err)
+
+			var kinds []trace.SpanKind
+			for _, span := range recorder.Ended() {
+				if span.Name() == "request_orchestration" {
+					kinds = append(kinds, span.SpanKind())
+				}
+			}
+			assert.Equal(t, []trace.SpanKind{tc.want}, kinds)
 		})
 	}
 }

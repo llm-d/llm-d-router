@@ -145,13 +145,13 @@ type InferenceRequestBody struct {
 	RawBody []byte `json:"-"`
 	// RenderRequest bypasses token production while retaining model routing.
 	RenderRequest bool `json:"-"`
-	// TokenizedRequest contains parser-derived tokenization results when available.
-	// It is nil when the request was not already tokenized.
-	TokenizedRequest *TokenizedRequest `json:"-"`
-
 	// Stream indicates whether the request specifies a streaming response (e.g., via a stream field).
 	// This typically implies the model server's response will be streamed.
 	Stream bool `json:"-"`
+
+	// TokenizedRequest contains parser-derived tokenization results when available.
+	// It is nil when the request was not already tokenized.
+	TokenizedRequest *TokenizedRequest `json:"-"`
 
 	// MaxOutputTokens is the client-requested cap on generated output tokens,
 	// normalized across APIs (OpenAI max_tokens / max_completion_tokens, Anthropic
@@ -159,6 +159,10 @@ type InferenceRequestBody struct {
 	// It is nil when the client did not specify a cap. Consumers such as output
 	// token estimators use it as an upper bound. Derived, not round-tripped.
 	MaxOutputTokens *int64 `json:"-"`
+
+	// OutputChoiceCount is the number of parallel chat completions. Zero
+	// means a single completion. MaxOutputTokens applies to each choice.
+	OutputChoiceCount int `json:"-"`
 
 	// Model is the incoming client-facing model name extracted by the parser, empty
 	// if absent. Not round-tripped; the forwarded model lives in Payload.
@@ -217,10 +221,11 @@ func (b *InferenceRequestBody) MutatePayloadMap(fn func(PayloadMap)) {
 // left out unless it is added here.
 func (b *InferenceRequestBody) ResponsePhaseView() *InferenceRequestBody {
 	return &InferenceRequestBody{
-		TokenizedRequest: b.TokenizedRequest,
-		Stream:           b.Stream,
-		MaxOutputTokens:  b.MaxOutputTokens,
-		Model:            b.Model,
+		TokenizedRequest:  b.TokenizedRequest,
+		Stream:            b.Stream,
+		MaxOutputTokens:   b.MaxOutputTokens,
+		OutputChoiceCount: b.OutputChoiceCount,
+		Model:             b.Model,
 	}
 }
 
@@ -379,9 +384,16 @@ func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 
 func (p *Prompt) UnmarshalJSON(data []byte) error {
 	*p = Prompt{}
-	if tokenIDs, ok := parseCanonicalTokenIDArrays(data); ok {
+	tokenIDs, ok, err := parseCanonicalTokenIDArrays(data)
+	if ok {
 		p.TokenIDs = tokenIDs
 		return nil
+	}
+	if err != nil {
+		// The scanner read far enough to know data opens with a number:
+		// the []any decode below rejects the same element with this error, so
+		// return it without the decode's per-token allocation.
+		return fmt.Errorf("prompt: %w", err)
 	}
 
 	var raw any
@@ -656,9 +668,15 @@ type EmbeddingsInput struct {
 
 func (e *EmbeddingsInput) UnmarshalJSON(data []byte) error {
 	*e = EmbeddingsInput{}
-	if tokenIDs, ok := parseCanonicalTokenIDArrays(data); ok {
+	tokenIDs, ok, err := parseCanonicalTokenIDArrays(data)
+	if ok {
 		e.TokenIDs = tokenIDs
 		return nil
+	}
+	if err != nil {
+		// As in Prompt.UnmarshalJSON: the []any decode below rejects the
+		// same element with this error.
+		return fmt.Errorf("embeddings input: %w", err)
 	}
 
 	var raw any
@@ -1048,12 +1066,20 @@ type generateRequestCanonicalTokenIDs struct {
 
 func (t *generateRequestCanonicalTokenIDs) UnmarshalJSON(data []byte) error {
 	t.Seen = true
-	tokenIDs, ok := ParseCanonicalTokenIDs(data)
-	if !ok {
-		return errNonCanonicalTokenIDs
+	tokenIDs, ok, err := parseCanonicalTokenIDs(data, true)
+	if ok {
+		t.Values = tokenIDs
+		return nil
 	}
-	t.Values = tokenIDs
-	return nil
+	if err != nil {
+		// An array that opens with a number holds no other shape; the
+		// fallback rejects the same element with this error.
+		return fmt.Errorf("token_ids: %w", err)
+	}
+	// token_ids is one list, so an array of arrays is not a value this field
+	// holds even when its numbers are readable; an empty array and a payload
+	// of another shape are the fallback's to read.
+	return errNonCanonicalTokenIDs
 }
 
 type generateRequestFastWire struct {
@@ -1089,11 +1115,21 @@ func (r *GenerateRequest) String() string {
 
 func (r *GenerateRequest) UnmarshalJSON(data []byte) error {
 	var raw generateRequestFastWire
-	if err := json.Unmarshal(data, &raw); err == nil && raw.TokenIDs.Seen {
+	err := json.Unmarshal(data, &raw)
+	if err == nil && raw.TokenIDs.Seen {
 		r.CacheSalt = raw.CacheSalt
 		r.TokenIDs = raw.TokenIDs.Values
 		r.setGenerateRequestFeatures(raw.Features)
 		return nil
+	}
+	// A token_ids array that opens with a number and holds an invalid element
+	// is rejected the way the fallback rejects it. Return the error without
+	// the []any fallback, keeping the cache_salt the decode read beside it;
+	// every other error keeps the fallback.
+	var invalid *invalidTokenIDsError
+	if errors.As(err, &invalid) {
+		r.CacheSalt = raw.CacheSalt
+		return err
 	}
 	return r.unmarshalJSONFallback(data)
 }

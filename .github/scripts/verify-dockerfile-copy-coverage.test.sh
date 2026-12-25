@@ -53,6 +53,7 @@ assert_fail_contains() {
 assert_pass "Dockerfile.epp" "${REPO_ROOT}" Dockerfile.epp go-builder cmd/epp/main.go
 assert_pass "Dockerfile.sidecar" "${REPO_ROOT}" Dockerfile.sidecar builder cmd/pd-sidecar/main.go
 assert_pass "Dockerfile.coordinator" "${REPO_ROOT}" Dockerfile.coordinator builder ./cmd/coordinator/...
+assert_pass "Dockerfile.router" "${REPO_ROOT}" Dockerfile.router go-builder ./cmd/router
 
 # 2. Removing a single-file COPY from Dockerfile.sidecar catches command-line-arguments main.go.
 grep -v 'cmd/pd-sidecar/main.go' "${REPO_ROOT}/Dockerfile.sidecar" > "${TMP_DIR}/Dockerfile.sidecar.nomain"

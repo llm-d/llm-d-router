@@ -17,22 +17,29 @@ limitations under the License.
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/llm-d/llm-d-router/pkg/common"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -123,6 +130,53 @@ func TestNew_FileDiscoveryAndObjectives(t *testing.T) {
 	engDisabled.startCrossReplica()
 }
 
+func TestNew_WithSpanKind(t *testing.T) {
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+	for _, tc := range []struct {
+		name string
+		opts []Option
+		want trace.SpanKind
+	}{
+		{name: "default_is_server", want: trace.SpanKindServer},
+		{name: "internal", opts: []Option{WithSpanKind(trace.SpanKindInternal)}, want: trace.SpanKindInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			previousProvider := otel.GetTracerProvider()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			otel.SetTracerProvider(provider)
+			t.Cleanup(func() { otel.SetTracerProvider(previousProvider); _ = provider.Shutdown(context.Background()) })
+
+			ctx := t.Context()
+			eng, err := New(ctx, testConfig(func(c *Config) {
+				c.ConfigText = fileDiscoveryConfigYAML(endpointsPath)
+				c.FeatureGates = []string{"flowControl=false"}
+			}), append(tc.opts, WithLogger(logr.Discard()))...)
+			require.NoError(t, err)
+
+			sess := eng.NewSession(ctx)
+			_, err = sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:  http.MethodPost,
+				Path:    reqcommon.PathCompletions,
+				Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions, "content-type": "application/json"},
+				HasBody: true,
+			})
+			require.NoError(t, err)
+			// With no endpoints the request is rejected after both spans start.
+			_, _ = sess.OnRequestBody(ctx, []byte(`{"model":"m","prompt":"p"}`), nil)
+			sess.Close(ctx)
+
+			kinds := map[string]trace.SpanKind{}
+			for _, span := range recorder.Ended() {
+				kinds[span.Name()] = span.SpanKind()
+			}
+			assert.Equal(t, tc.want, kinds["request"])
+			assert.Equal(t, tc.want, kinds["request_orchestration"])
+		})
+	}
+}
+
 func TestNew_WithEndpointDiscovery(t *testing.T) {
 	t.Run("plain_discovery", func(t *testing.T) {
 		ctx := t.Context()
@@ -179,6 +233,18 @@ func TestNew_WithEndpointDiscovery(t *testing.T) {
 		}
 		assert.True(t, hasRuntimeChecker)
 	})
+
+	t.Run("inference_pool_rejects_objectives_file", func(t *testing.T) {
+		cfg := testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.PoolName = "pool"
+			c.ObjectivesFile = writeObjectivesFile(t, "objectives: []\n")
+		})
+		disc, err := NewKubernetesDiscovery(&cfg)
+		require.NoError(t, err)
+		_, err = New(t.Context(), cfg, WithEndpointDiscovery(disc))
+		require.ErrorIs(t, err, errUnsupportedObjectivesFile)
+	})
 }
 
 func TestNew_KubernetesDiscoveryFromConfig(t *testing.T) {
@@ -199,6 +265,8 @@ func TestNew_KubernetesDiscoveryFromConfig(t *testing.T) {
 		ctx := t.Context()
 		eng, err := New(ctx, testConfig(func(c *Config) {
 			c.ConfigText = minimalConfigYAML
+			c.FeatureGates = []string{"flowControl"}
+			c.ObjectivesFile = writeObjectivesFile(t, "objectives:\n  - name: interactive\n    priority: 80\n")
 			c.PoolNamespace = "prod"
 			c.PodName = "epp-7d9f8b6c5-x2k4p"
 			c.EndpointSelector = labels.SelectorFromSet(labels.Set{"app": "vllm"})
@@ -208,6 +276,12 @@ func TestNew_KubernetesDiscoveryFromConfig(t *testing.T) {
 		assert.Equal(t, RunModeK8s, eng.RunMode())
 		assert.Equal(t, types.NamespacedName{Namespace: "prod", Name: "epp"}, eng.GKNN().NamespacedName)
 		assert.True(t, eng.Datastore().PoolHasSynced())
+		objective := eng.Datastore().ObjectiveGet("interactive")
+		require.NotNil(t, objective)
+		require.Equal(t, int32(80), *objective.Spec.Priority)
+		registry, ok := eng.priorityBandControlPlane.(*fcregistry.FlowRegistry)
+		require.True(t, ok)
+		require.Contains(t, registry.AllOrderedPriorityLevels(), 80)
 	})
 
 	t.Run("k8s_plugin_without_notification_source_rejected", func(t *testing.T) {
@@ -337,6 +411,19 @@ func TestNew_ValidationErrors(t *testing.T) {
 			c.ObjectivesFile = filepath.Join(t.TempDir(), "missing.yaml")
 		}), WithEndpointDiscovery(disc))
 		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("flow_control_p2p_syncer_with_file_discovery", func(t *testing.T) {
+		endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+		require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+		cfgText := strings.Replace(fileDiscoveryConfigYAML(endpointsPath), "  - name: random-picker\n",
+			"  - name: p2p\n    type: p2p-syncer\n    parameters:\n      port: \"9010\"\n  - name: random-picker\n", 1) +
+			"flowControl:\n  crossReplica:\n    syncerPluginRef: p2p\n"
+		_, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = cfgText
+			c.AllowExperimentalPlugins = true
+		}), WithLogger(logr.Discard()))
+		require.ErrorContains(t, err, `cross-replica syncer "p2p" consumes the peer set, but peer discovery needs Kubernetes discovery`)
 	})
 
 	t.Run("alpha_plugin_blocked_by_default", func(t *testing.T) {

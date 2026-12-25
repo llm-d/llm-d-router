@@ -33,7 +33,7 @@ var ErrTrailingData = errors.New("unexpected trailing data after JSON value")
 
 // ParseRenderRequest reads only the envelope required for model routing.
 func ParseRenderRequest(data []byte) (*fwkrh.ParseResult, error) {
-	payload, err := UnmarshalEnvelope(data, "prompt", "system")
+	payload, err := UnmarshalEnvelope(data, "prompt", "system", reqcommon.FieldInput, reqcommon.FieldInstructions)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +58,7 @@ func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error)
 			result[key] = raw
 			return nil
 		}
-		result[key] = decodeValidScalar(raw, plainASCII)
+		result[key] = DecodeValidScalar(raw, plainASCII)
 		return nil
 	})
 	if ok {
@@ -93,9 +93,9 @@ func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error)
 	return fallback, nil
 }
 
-// decodeValidScalar decodes a validated JSON scalar token (string, boolean,
+// DecodeValidScalar decodes a validated JSON scalar token (string, boolean,
 // null, or number) without constructing a json.Decoder per field.
-func decodeValidScalar(raw []byte, plainASCII bool) any {
+func DecodeValidScalar(raw []byte, plainASCII bool) any {
 	switch raw[0] {
 	case '"':
 		return reqcommon.DecodeValidJSONString(raw, plainASCII)
