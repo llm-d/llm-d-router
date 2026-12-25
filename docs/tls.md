@@ -42,6 +42,9 @@ them. Which sources supply its value differs: see
 The metrics listener enforces TLS 1.2 and the `crypto/tls` default cipher suites in all three
 components. `--tls-min-version` and `--tls-cipher-suites` apply to the serving listener only.
 
+In file-discovery mode the EPP does not apply `--metrics-endpoint-auth`; set
+`--metrics-client-ca-file` to authenticate metrics clients.
+
 ## Configuration file keys
 
 | Component | Keys | Precedence |
