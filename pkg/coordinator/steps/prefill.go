@@ -489,6 +489,10 @@ func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipelin
 		// entirely.
 		if features := buildPrefillMMFeatures(entries, ecParams); features != nil {
 			body["features"] = features
+		} else if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate {
+			if parts, ok := reqCtx.Body["content_parts"]; ok {
+				body["content_parts"] = parts
+			}
 		}
 		return nil
 	}
