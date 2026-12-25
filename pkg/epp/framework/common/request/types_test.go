@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
@@ -1050,6 +1052,20 @@ func TestPayloadMap_MarshalEdgeCases(t *testing.T) {
 
 	_, err = PayloadMap{"a": json.RawMessage("")}.Marshal()
 	require.Error(t, err)
+}
+
+func TestResponsesRequestRawInputConcurrentRead(t *testing.T) {
+	r := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`[{"role":"user","n":1}]`))
+	want := []any{map[string]any{"role": "user", "n": 1.0}}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff(want, r.Input()); diff != "" {
+				t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestResponsesRequestHasTools(t *testing.T) {

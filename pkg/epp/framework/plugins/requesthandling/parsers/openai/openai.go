@@ -28,6 +28,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -161,12 +162,12 @@ func (p *OpenAIParser) WithName(name string) *OpenAIParser {
 // ParseRequest parses the request body and headers and returns a map representation.
 //
 // Some parsed values point into body instead of copying it: the json.RawMessage
-// values in the payload map and, for /v1/chat/completions, the Tools and
-// Documents elements and plain-ASCII media strings (image_url, audio_url, and
-// video_url URLs and input_audio data). Callers must leave body unchanged while
-// any of these values is in use. A plugin that keeps one beyond the request must
-// copy it with strings.Clone or bytes.Clone, because a view keeps the whole body
-// in memory.
+// values in the payload map; for /v1/responses, Tools and the undecoded input;
+// and, for /v1/chat/completions, the Tools and Documents elements and
+// plain-ASCII media strings (image_url, audio_url, and video_url URLs and
+// input_audio data). Callers must leave body unchanged while any of these values
+// is in use. A plugin that keeps one beyond the request must copy it with
+// strings.Clone or bytes.Clone, because a view keeps the whole body in memory.
 func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
 	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") ||
@@ -201,7 +202,10 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 			return nil, fmt.Errorf("error extracting request body: %w", err)
 		}
 
-		if rawFields, ok := envelopeRawFields[apiType]; ok {
+		if payload, ok := extractedBody.Payload.(request.PayloadMap); ok {
+			bodyMap = payload
+			extractedBody.RawBody = body
+		} else if rawFields, ok := envelopeRawFields[apiType]; ok {
 			var payload map[string]any
 			payload, err = parserutil.UnmarshalEnvelope(body, rawFields...)
 			bodyMap = request.PayloadMap(payload)
@@ -563,11 +567,14 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 
 	case responsesAPI:
 		validationErr := errors.New("invalid responses request: must have input field")
+		if body, ok := parseResponsesEnvelope(rawBody); ok {
+			return body, nil
+		}
 		var responses request.ResponsesRequest
 		if err := json.Unmarshal(rawBody, &responses); err != nil {
 			return nil, requestBodyDecodeError(err, "responses", validationErr)
 		}
-		if responses.Input == nil {
+		if responses.Input() == nil {
 			return nil, validationErr
 		}
 		return &request.InferenceRequestBody{Responses: &responses}, nil
@@ -692,6 +699,64 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	default:
 		return nil, errors.New("unsupported API endpoint")
 	}
+}
+
+// responsesFields lists the JSON names of the ResponsesRequest fields.
+var responsesFields = []string{
+	reqcommon.FieldInput, reqcommon.FieldInstructions, reqcommon.FieldTools,
+	reqcommon.FieldCacheSalt, reqcommon.FieldPreviousResponseID, reqcommon.FieldConversation,
+}
+
+// parseResponsesEnvelope builds a /v1/responses body and its payload from the
+// request envelope, and leaves input undecoded until ResponsesRequest.Input is
+// called. It returns false when the result could differ from decoding rawBody
+// with encoding/json, which matches keys in any case, merges repeated keys, and
+// rejects numbers outside the float64 range. The caller then runs that decode,
+// which also produces the error for an invalid body.
+func parseResponsesEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody, envelopeRawFields[responsesAPI]...)
+	if !ok || payload[reqcommon.FieldInput] == nil {
+		return nil, false
+	}
+	responses := &request.ResponsesRequest{}
+	for key, value := range payload {
+		raw, isRaw := value.(json.RawMessage)
+		var ok bool
+		switch key {
+		case reqcommon.FieldInput:
+			ok = raw[0] != 'n'
+			responses.WithRawInput(raw)
+		case reqcommon.FieldInstructions:
+			ok = json.Unmarshal(raw, &responses.Instructions) == nil
+		case reqcommon.FieldTools:
+			ok = isRaw
+			responses.Tools = raw
+		case reqcommon.FieldCacheSalt:
+			responses.CacheSalt, ok = stringOrNull(value)
+		case reqcommon.FieldPreviousResponseID:
+			responses.PreviousResponseID, ok = stringOrNull(value)
+		case reqcommon.FieldConversation:
+			if isRaw {
+				ok = json.Unmarshal(raw, &responses.Conversation) == nil
+				break
+			}
+			// The envelope keeps a number as json.Number.
+			_, isNumber := value.(json.Number)
+			ok = !isNumber
+			responses.Conversation = value
+		default:
+			ok = !slices.ContainsFunc(responsesFields, func(field string) bool { return strings.EqualFold(key, field) })
+		}
+		if !ok {
+			return nil, false
+		}
+	}
+	return &request.InferenceRequestBody{Responses: responses, Payload: request.PayloadMap(payload)}, true
+}
+
+func stringOrNull(value any) (string, bool) {
+	s, ok := value.(string)
+	return s, ok || value == nil
 }
 
 // parseDecisionsRequest reads the routing envelope of a /v1/decisions request.

@@ -460,23 +460,20 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 		{
 			name: "responses_plain_string_input",
 			body: fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{
+				Responses: (&fwkrequest.ResponsesRequest{
 					Instructions: "sys",
-					Input:        longText,
-				},
+				}).WithInput(longText),
 			},
 		},
 		{
 			name: "responses_text_and_empty_reasoning_fields",
 			body: fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{
-					Input: []any{
-						map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": longText}}},
-						map[string]any{"type": "function_call", "name": "f", "arguments": `{}`},
-						map[string]any{"type": "function_call_output", "output": "done"},
-						map[string]any{"type": "reasoning", "encrypted_content": "", "content": []any{}, "summary": []any{map[string]any{"type": "summary_text", "text": "brief"}}},
-					},
-				},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+					map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": longText}}},
+					map[string]any{"type": "function_call", "name": "f", "arguments": `{}`},
+					map[string]any{"type": "function_call_output", "output": "done"},
+					map[string]any{"type": "reasoning", "encrypted_content": "", "content": []any{}, "summary": []any{map[string]any{"type": "summary_text", "text": "brief"}}},
+				}),
 			},
 		},
 		{
@@ -683,65 +680,57 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 		{
 			name: "responses_with_previous_response_id",
 			body: fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{
+				Responses: (&fwkrequest.ResponsesRequest{
 					PreviousResponseID: "resp_123",
-					Input:              longText,
-				},
+				}).WithInput(longText),
 			},
 		},
 		{
 			name: "responses_with_conversation",
 			body: fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{
+				Responses: (&fwkrequest.ResponsesRequest{
 					Conversation: "conv_123",
-					Input:        longText,
-				},
+				}).WithInput(longText),
 			},
 		},
 		{
 			name: "responses_with_unknown_item_type",
 			body: fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{
-					Input: []any{
-						map[string]any{"type": "message", "role": "user", "content": longText},
-						map[string]any{"type": "web_search_call"},
-					},
-				},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+					map[string]any{"type": "message", "role": "user", "content": longText},
+					map[string]any{"type": "web_search_call"},
+				}),
 			},
 		},
 		{
 			name: "responses_with_encrypted_reasoning",
 			body: fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{
-					Input: []any{
-						map[string]any{"type": "message", "role": "user", "content": longText},
-						map[string]any{"type": "reasoning", "encrypted_content": "opaque"},
-					},
-				},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+					map[string]any{"type": "message", "role": "user", "content": longText},
+					map[string]any{"type": "reasoning", "encrypted_content": "opaque"},
+				}),
 			},
 		},
 		{
 			name: "responses_with_reasoning_content",
 			body: fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{
-					Input: []any{
-						map[string]any{"type": "message", "role": "user", "content": longText},
-						map[string]any{"type": "reasoning", "summary": []any{}, "content": []any{map[string]any{"type": "reasoning_text", "text": "thinking"}}},
-					},
-				},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+					map[string]any{"type": "message", "role": "user", "content": longText},
+					map[string]any{"type": "reasoning", "summary": []any{}, "content": []any{map[string]any{"type": "reasoning_text", "text": "thinking"}}},
+				}),
 			},
 		},
 		{
 			name: "responses_with_truncation_auto",
 			body: fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: longText},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput(longText),
 				Payload:   fwkrequest.PayloadMap{"truncation": "auto"},
 			},
 		},
 		{
 			name: "responses_with_truncation_null",
 			body: fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: longText},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput(longText),
 				Payload:   fwkrequest.PayloadMap{"truncation": nil},
 			},
 		},

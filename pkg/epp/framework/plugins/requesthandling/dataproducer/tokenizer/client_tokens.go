@@ -138,7 +138,7 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 		}
 		return true
 	case body.Responses != nil:
-		items, _ := body.Responses.Input.([]any)
+		items, _ := body.Responses.Input().([]any)
 		hasReasoningText, hasEncryptedContent := false, false
 		for _, item := range items {
 			itemMap, ok := item.(map[string]any)

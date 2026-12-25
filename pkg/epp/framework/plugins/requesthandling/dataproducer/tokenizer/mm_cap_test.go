@@ -104,12 +104,10 @@ func TestEstimateBackend_CapsClientDeclaredPlaceholders(t *testing.T) {
 		{
 			name: "responses image declares a huge size",
 			ctx:  t.Context(),
-			body: &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
-				Input: []any{map[string]any{
-					"role":    "user",
-					"content": []any{map[string]any{"type": "input_image", "image_url": "data:image/png;base64," + hugePNG}},
-				}},
-			}},
+			body: &fwkrequest.InferenceRequestBody{Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{
+				"role":    "user",
+				"content": []any{map[string]any{"type": "input_image", "image_url": "data:image/png;base64," + hugePNG}},
+			}})},
 		},
 		{
 			name: "images edits fake png declares a huge size",

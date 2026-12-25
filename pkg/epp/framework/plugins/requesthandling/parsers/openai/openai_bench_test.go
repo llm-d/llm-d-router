@@ -143,11 +143,15 @@ func benchWireBytes(result *fwkrh.ParseResult) ([]byte, error) {
 	}
 }
 
-var benchmarkWireBytes []byte
+var (
+	benchmarkWireBytes      []byte
+	benchmarkResponsesInput any
+)
 
 // BenchmarkOpenAIParser_Responses measures /v1/responses parsing on the text and
 // agentic workloads of BenchmarkOpenAIParser_ChatCompletions, converted to input
-// items. Wire adds producing the bytes the tokenizer renders and the director forwards.
+// items. ParseRequestAndReadInput adds the
+// first read of the input, as the estimate tokenizer does. Wire adds producing the bytes the tokenizer renders and the director forwards.
 func BenchmarkOpenAIParser_Responses(b *testing.B) {
 	workloads := []struct {
 		name string
@@ -158,6 +162,10 @@ func BenchmarkOpenAIParser_Responses(b *testing.B) {
 		{name: "Text/ISL32K-32turns", body: benchResponsesBody(b, benchResponsesInput(openaibench.Conversation(32*1024, 32)), nil)},
 		{name: "Agentic/ISL32K-20tools-8calls", body: benchResponsesBody(b, benchResponsesInput(openaibench.AgenticConversation(32*1024, 8)),
 			map[string]any{"tools": benchResponsesTools(20)})},
+		{name: "EscapedToolCall/128KiB", body: benchResponsesBody(b, []any{map[string]any{
+			"type": "function_call", "call_id": "call_0", "name": "write_file",
+			"arguments": strings.Repeat(`{"a":1}`+"\n", 128*1024/11),
+		}}, nil)},
 	}
 
 	parser := NewOpenAIParser()
@@ -171,6 +179,14 @@ func BenchmarkOpenAIParser_Responses(b *testing.B) {
 			result, err := parser.ParseRequest(ctx, body, headers)
 			benchmarkChatParseResult = result
 			return err
+		}},
+		{name: "ParseRequestAndReadInput", run: func(body []byte) error {
+			result, err := parser.ParseRequest(ctx, body, headers)
+			if err != nil {
+				return err
+			}
+			benchmarkResponsesInput = result.Body.Responses.Input()
+			return nil
 		}},
 		{name: "Wire", run: func(body []byte) error {
 			result, err := parser.ParseRequest(ctx, body, headers)

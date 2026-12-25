@@ -42,7 +42,7 @@ import (
 )
 
 func TestResponsesPayloadWire_StringInput(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{Input: "hello there"}
+	r := (&fwkrequest.ResponsesRequest{}).WithInput("hello there")
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
 	body, err := got.Marshal()
@@ -51,13 +51,12 @@ func TestResponsesPayloadWire_StringInput(t *testing.T) {
 }
 
 func TestResponsesPayloadWire_InstructionsAndMessages(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
+	r := (&fwkrequest.ResponsesRequest{
 		Instructions: "be terse",
-		Input: []any{
-			map[string]any{"role": "user", "content": "hi"},
-			map[string]any{"type": "message", "role": "assistant", "content": "assistant-reply"},
-		},
-	}
+	}).WithInput([]any{
+		map[string]any{"role": "user", "content": "hi"},
+		map[string]any{"type": "message", "role": "assistant", "content": "assistant-reply"},
+	})
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
 	body, err := got.Marshal()
@@ -74,13 +73,11 @@ func TestResponsesPayloadWire_InstructionsAndMessages(t *testing.T) {
 // the unsupported items would tokenize a prompt shorter than the one vLLM
 // serves, so the whole conversion fails instead.
 func TestResponsesPayloadWire_ComplexInputItemsFailClosed(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
-		Input: []any{
-			map[string]any{"role": "user", "content": "before"},
-			map[string]any{"type": "web_search_call", "id": "ws_1", "status": "completed"},
-			map[string]any{"role": "user", "content": "after"},
-		},
-	}
+	r := (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+		map[string]any{"role": "user", "content": "before"},
+		map[string]any{"type": "web_search_call", "id": "ws_1", "status": "completed"},
+		map[string]any{"role": "user", "content": "after"},
+	})
 	_, err := responsesPayload(r)
 	assert.ErrorContains(t, err, `"web_search_call"`)
 	assert.ErrorContains(t, err, "not supported")
@@ -91,13 +88,11 @@ func TestResponsesPayloadWire_ComplexInputItemsFailClosed(t *testing.T) {
 // assistant message carrying tool_calls, and the function_call_output the
 // tool message answering it.
 func TestResponsesPayloadWire_ToolCallTurn(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
-		Input: []any{
-			map[string]any{"role": "user", "content": "what is the weather"},
-			map[string]any{"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": `{"city":"Paris"}`},
-			map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "sunny"},
-		},
-	}
+	r := (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+		map[string]any{"role": "user", "content": "what is the weather"},
+		map[string]any{"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": `{"city":"Paris"}`},
+		map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "sunny"},
+	})
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
 	body, err := got.Marshal()
@@ -117,23 +112,21 @@ func TestResponsesPayloadWire_ToolCallTurn(t *testing.T) {
 // folds them the same way, and an output given as content parts converts
 // like message content.
 func TestResponsesPayloadWire_AssistantTurnFolds(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
-		Input: []any{
-			map[string]any{"role": "user", "content": "plan a trip"},
-			map[string]any{"type": "reasoning", "id": "rs_1", "summary": []any{
-				map[string]any{"type": "summary_text", "text": "compare two cities"},
-			}},
-			map[string]any{"type": "message", "role": "assistant", "content": []any{
-				map[string]any{"type": "output_text", "text": "Checking both."},
-			}},
-			map[string]any{"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": `{"city":"Paris"}`},
-			map[string]any{"type": "function_call", "call_id": "call_2", "name": "get_weather", "arguments": `{"city":"Rome"}`},
-			map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "sunny"},
-			map[string]any{"type": "function_call_output", "call_id": "call_2", "output": []any{
-				map[string]any{"type": "input_text", "text": "rain"},
-			}},
-		},
-	}
+	r := (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+		map[string]any{"role": "user", "content": "plan a trip"},
+		map[string]any{"type": "reasoning", "id": "rs_1", "summary": []any{
+			map[string]any{"type": "summary_text", "text": "compare two cities"},
+		}},
+		map[string]any{"type": "message", "role": "assistant", "content": []any{
+			map[string]any{"type": "output_text", "text": "Checking both."},
+		}},
+		map[string]any{"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": `{"city":"Paris"}`},
+		map[string]any{"type": "function_call", "call_id": "call_2", "name": "get_weather", "arguments": `{"city":"Rome"}`},
+		map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "sunny"},
+		map[string]any{"type": "function_call_output", "call_id": "call_2", "output": []any{
+			map[string]any{"type": "input_text", "text": "rain"},
+		}},
+	})
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
 	body, err := got.Marshal()
@@ -154,20 +147,18 @@ func TestResponsesPayloadWire_AssistantTurnFolds(t *testing.T) {
 // follows an assistant message already carrying reasoning starts a new
 // assistant message instead of overwriting it.
 func TestResponsesPayloadWire_ReasoningPlacement(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
-		Input: []any{
-			map[string]any{"role": "user", "content": "q"},
-			map[string]any{"type": "reasoning", "id": "rs_1",
-				"content": []any{map[string]any{"type": "reasoning_text", "text": "full thought"}},
-				"summary": []any{map[string]any{"type": "summary_text", "text": "short"}},
-			},
-			map[string]any{"type": "message", "role": "assistant", "content": "a"},
-			map[string]any{"type": "reasoning", "id": "rs_2", "summary": []any{
-				map[string]any{"type": "summary_text", "text": "second thought"},
-			}},
-			map[string]any{"type": "function_call", "call_id": "call_1", "name": "run", "arguments": "{}"},
+	r := (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+		map[string]any{"role": "user", "content": "q"},
+		map[string]any{"type": "reasoning", "id": "rs_1",
+			"content": []any{map[string]any{"type": "reasoning_text", "text": "full thought"}},
+			"summary": []any{map[string]any{"type": "summary_text", "text": "short"}},
 		},
-	}
+		map[string]any{"type": "message", "role": "assistant", "content": "a"},
+		map[string]any{"type": "reasoning", "id": "rs_2", "summary": []any{
+			map[string]any{"type": "summary_text", "text": "second thought"},
+		}},
+		map[string]any{"type": "function_call", "call_id": "call_1", "name": "run", "arguments": "{}"},
+	})
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
 	body, err := got.Marshal()
@@ -193,7 +184,7 @@ func TestResponsesPayloadWire_ReplayedOutputItems(t *testing.T) {
 		{"id":"fc_1","arguments":"{\"city\": \"Paris\"}","call_id":"call_1","name":"get_weather","type":"function_call","async":null,"caller":null,"namespace":null,"status":"completed"},
 		{"type":"function_call_output","call_id":"call_1","output":"sunny"}
 	]`), &input))
-	got, err := responsesPayload(&fwkrequest.ResponsesRequest{Input: input})
+	got, err := responsesPayload((&fwkrequest.ResponsesRequest{}).WithInput(input))
 	require.NoError(t, err)
 	body, err := got.Marshal()
 	require.NoError(t, err)
@@ -231,26 +222,24 @@ func TestResponsesPayloadWire_ItemsFailClosed(t *testing.T) {
 		{"unknown item type", map[string]any{"type": "web_search_call", "id": "ws_1"}, `"web_search_call"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := responsesPayload(&fwkrequest.ResponsesRequest{Input: []any{
+			_, err := responsesPayload((&fwkrequest.ResponsesRequest{}).WithInput([]any{
 				map[string]any{"role": "user", "content": "q"},
 				tc.item,
-			}})
+			}))
 			assert.ErrorContains(t, err, tc.want)
 		})
 	}
 }
 
 func TestResponsesPayloadWire_ArrayContentTextParts(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
-		Input: []any{
-			map[string]any{"role": "user", "content": []any{
-				map[string]any{"type": "input_text", "text": "hi"},
-			}},
-			map[string]any{"type": "message", "role": "assistant", "content": []any{
-				map[string]any{"type": "output_text", "text": "hello back"},
-			}},
-		},
-	}
+	r := (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+		map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "input_text", "text": "hi"},
+		}},
+		map[string]any{"type": "message", "role": "assistant", "content": []any{
+			map[string]any{"type": "output_text", "text": "hello back"},
+		}},
+	})
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
 	body, err := got.Marshal()
@@ -263,14 +252,12 @@ func TestResponsesPayloadWire_ArrayContentTextParts(t *testing.T) {
 }
 
 func TestResponsesPayloadWire_ArrayContentMultipleTextParts(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
-		Input: []any{
-			map[string]any{"role": "user", "content": []any{
-				map[string]any{"type": "input_text", "text": "part one"},
-				map[string]any{"type": "input_text", "text": "part two"},
-			}},
-		},
-	}
+	r := (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+		map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "input_text", "text": "part one"},
+			map[string]any{"type": "input_text", "text": "part two"},
+		}},
+	})
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
 	body, err := got.Marshal()
@@ -288,19 +275,17 @@ func TestResponsesPayloadWire_ArrayContentMultipleTextParts(t *testing.T) {
 // {"image_url": {"url": ...}} shape, and it converts alongside text parts in
 // the same message rather than failing the conversion.
 func TestResponsesPayloadWire_ImageContent(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
-		Input: []any{
-			map[string]any{"role": "user", "content": []any{
-				map[string]any{"type": "input_image", "image_url": "http://example.com/x.png"},
-				map[string]any{"type": "input_text", "text": "describe this"},
-			}},
-			// an image-only message converts too, collapsing to Structured
-			// with a single block rather than Raw (Raw only collapses text).
-			map[string]any{"role": "user", "content": []any{
-				map[string]any{"type": "input_image", "image_url": "http://example.com/y.png"},
-			}},
-		},
-	}
+	r := (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+		map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "input_image", "image_url": "http://example.com/x.png"},
+			map[string]any{"type": "input_text", "text": "describe this"},
+		}},
+		// an image-only message converts too, collapsing to Structured
+		// with a single block rather than Raw (Raw only collapses text).
+		map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "input_image", "image_url": "http://example.com/y.png"},
+		}},
+	})
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
 	body, err := got.Marshal()
@@ -322,22 +307,19 @@ func TestResponsesPayloadWire_ImageContent(t *testing.T) {
 // the conversion fails even when a text part sits alongside it in the same
 // message.
 func TestResponsesPayloadWire_ArrayContentNonTextPartsFailClosed(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
-		Input: []any{
-			map[string]any{"role": "user", "content": []any{
-				map[string]any{"type": "input_audio", "data": "AAAA", "format": "wav"},
-				map[string]any{"type": "input_text", "text": "describe this"},
-			}},
-		},
-	}
+	r := (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+		map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "input_audio", "data": "AAAA", "format": "wav"},
+			map[string]any{"type": "input_text", "text": "describe this"},
+		}},
+	})
 	_, err := responsesPayload(r)
 	assert.ErrorContains(t, err, `"input_audio"`)
 	assert.ErrorContains(t, err, "not supported")
 }
 
 func TestResponsesPayloadWire_Tools(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
-		Input: "hi",
+	r := (&fwkrequest.ResponsesRequest{
 		// The second tool is already nested and the third is not a function
 		// tool; both pass through unchanged.
 		Tools: json.RawMessage(`[
@@ -345,7 +327,7 @@ func TestResponsesPayloadWire_Tools(t *testing.T) {
 			{"type":"function","function":{"name":"nested"}},
 			{"type":"web_search"}
 		]`),
-	}
+	}).WithInput("hi")
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
 	body, err := got.Marshal()
@@ -363,10 +345,9 @@ func TestResponsesPayloadWire_Tools(t *testing.T) {
 // A tool schema number that does not fit a float64 is kept verbatim in the
 // render request instead of dropping the tools.
 func TestResponsesPayloadWire_ToolsKeepOutOfRangeNumbers(t *testing.T) {
-	r := &fwkrequest.ResponsesRequest{
-		Input: "hi",
+	r := (&fwkrequest.ResponsesRequest{
 		Tools: json.RawMessage(`[{"type":"function","name":"f","parameters":{"type":"number","maximum":1e400}}]`),
-	}
+	}).WithInput("hi")
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
 	body, err := got.Marshal()
@@ -380,7 +361,7 @@ func TestResponsesPayloadWire_ToolsKeepOutOfRangeNumbers(t *testing.T) {
 // dropped from it, which would undercount the prompt.
 func TestResponsesPayloadWire_UndecodableToolsError(t *testing.T) {
 	for _, tools := range []string{`[{"type":"function",}]`, `[] []`, `[] }`, `[] ]`} {
-		_, err := responsesPayload(&fwkrequest.ResponsesRequest{Input: "hi", Tools: json.RawMessage(tools)})
+		_, err := responsesPayload((&fwkrequest.ResponsesRequest{Tools: json.RawMessage(tools)}).WithInput("hi"))
 		assert.ErrorContains(t, err, "responses tools", "tools %s", tools)
 	}
 }
@@ -389,23 +370,19 @@ func TestResponsesPayloadWire_EmptyInputErrors(t *testing.T) {
 	_, err := responsesPayload(&fwkrequest.ResponsesRequest{})
 	assert.ErrorContains(t, err, "no renderable input")
 
-	_, err = responsesPayload(&fwkrequest.ResponsesRequest{Input: []any{}})
+	_, err = responsesPayload((&fwkrequest.ResponsesRequest{}).WithInput([]any{}))
 	assert.ErrorContains(t, err, "no renderable input")
 
 	// An unsupported item or content part fails closed with its own error
 	// rather than "no renderable input": see
 	// TestResponsesPayloadWire_ComplexInputItemsFailClosed and
 	// TestResponsesPayloadWire_ArrayContentNonTextPartsFailClosed.
-	_, err = responsesPayload(&fwkrequest.ResponsesRequest{
-		Input: []any{map[string]any{"type": "function_call", "call_id": "call_1"}},
-	})
+	_, err = responsesPayload((&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "function_call", "call_id": "call_1"}}))
 	assert.ErrorContains(t, err, `"function_call"`)
 
-	_, err = responsesPayload(&fwkrequest.ResponsesRequest{
-		Input: []any{map[string]any{"role": "user", "content": []any{
-			map[string]any{"type": "input_audio", "data": "AAAA", "format": "wav"},
-		}}},
-	})
+	_, err = responsesPayload((&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
+		map[string]any{"type": "input_audio", "data": "AAAA", "format": "wav"},
+	}}}))
 	assert.ErrorContains(t, err, `"input_audio"`)
 }
 
@@ -428,7 +405,7 @@ func TestProduce_ResponsesPopulatesTokenizedRequest(t *testing.T) {
 
 	req := &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			Responses: &fwkrequest.ResponsesRequest{Input: "hi", CacheSalt: "tenant-a"},
+			Responses: (&fwkrequest.ResponsesRequest{CacheSalt: "tenant-a"}).WithInput("hi"),
 			Payload:   fwkrequest.PayloadMap{},
 		},
 	}
@@ -451,7 +428,7 @@ func TestProduce_ResponsesTokenizerError(t *testing.T) {
 	p := newTestPlugin(tok)
 	req := &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+			Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 			Payload:   fwkrequest.PayloadMap{},
 		},
 	}
@@ -475,10 +452,8 @@ func TestProduce_ResponsesUnsupportedInputErrors(t *testing.T) {
 	p.backend = renderBackend{tk: tok, legacyResponses: legacyResponsesForced()}
 	req := &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			Responses: &fwkrequest.ResponsesRequest{
-				Input: []any{map[string]any{"type": "web_search_call", "id": "ws_1"}},
-			},
-			Payload: fwkrequest.PayloadMap{},
+			Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "web_search_call", "id": "ws_1"}}),
+			Payload:   fwkrequest.PayloadMap{},
 		},
 	}
 	// The director logs and continues on a producer error (see
@@ -664,7 +639,7 @@ func TestResponsesAutoDiscoveryFallsBackOnUnsupportedStatus(t *testing.T) {
 			p.backend = backend
 			req := &scheduling.InferenceRequest{
 				Body: &fwkrequest.InferenceRequestBody{
-					Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+					Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 					Payload:   fwkrequest.PayloadMap{},
 				},
 			}
@@ -744,7 +719,7 @@ func TestLiveLegacyDiscoveryProbesUnobserved(t *testing.T) {
 			} else {
 				nativePath = responsesRenderPath
 				backend.legacyResponses = &legacyResponsesMode{discovery: make(chan struct{}, 1)}
-				body.Responses = &fwkrequest.ResponsesRequest{Input: "hi"}
+				body.Responses = (&fwkrequest.ResponsesRequest{}).WithInput("hi")
 				body.Payload = fwkrequest.PayloadMap{"input": "hi"}
 			}
 			p := newTestPlugin(renderer)

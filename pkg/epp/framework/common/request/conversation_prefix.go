@@ -119,7 +119,7 @@ func (r *ResponsesRequest) WriteConversationPrefix(w PrefixWriter) bool {
 	default:
 		return false
 	}
-	switch input := r.Input.(type) {
+	switch input := r.Input().(type) {
 	case string:
 		writePrefixField(w, reqcommon.RoleUser)
 		writePrefixField(w, input)

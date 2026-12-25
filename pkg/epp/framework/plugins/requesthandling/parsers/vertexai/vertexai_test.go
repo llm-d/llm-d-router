@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/protobuf/testing/protocmp"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
@@ -114,9 +115,7 @@ func TestParseRequest(t *testing.T) {
 			},
 			wantResult: &fwkrh.ParseResult{
 				Body: &fwkrequest.InferenceRequestBody{
-					Responses: &fwkrequest.ResponsesRequest{
-						Input: "Hello from stream raw predict",
-					},
+					Responses:  (&fwkrequest.ResponsesRequest{}).WithInput("Hello from stream raw predict"),
 					Payload:    fwkrequest.PayloadProto{Message: streamRawPredictReqMsg},
 					RawBody:    streamRawPredictReqMsg.GetHttpBody().GetData(),
 					ParsedPath: reqcommon.PathResponses,
@@ -133,9 +132,7 @@ func TestParseRequest(t *testing.T) {
 			},
 			wantResult: &fwkrh.ParseResult{
 				Body: &fwkrequest.InferenceRequestBody{
-					Responses: &fwkrequest.ResponsesRequest{
-						Input: "Hello from raw predict",
-					},
+					Responses:  (&fwkrequest.ResponsesRequest{}).WithInput("Hello from raw predict"),
 					Payload:    fwkrequest.PayloadProto{Message: rawPredictReqMsg},
 					RawBody:    rawPredictReqMsg.GetHttpBody().GetData(),
 					ParsedPath: reqcommon.PathResponses,
@@ -196,8 +193,13 @@ func TestParseRequest(t *testing.T) {
 				t.Fatalf("ParseRequest failed: %v", err)
 			}
 
-			if diff := cmp.Diff(tc.wantResult, res, protocmp.Transform()); diff != "" {
+			if diff := cmp.Diff(tc.wantResult, res, protocmp.Transform(), cmpopts.IgnoreUnexported(fwkrequest.ResponsesRequest{})); diff != "" {
 				t.Errorf("ParseResult mismatch (-want +got):\n%s", diff)
+			}
+			if want := tc.wantResult.Body.Responses; want != nil {
+				if diff := cmp.Diff(want.Input(), res.Body.Responses.Input()); diff != "" {
+					t.Errorf("input mismatch (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}

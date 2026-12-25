@@ -838,7 +838,7 @@ func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesReques
 			p.nonCalibratable = true
 		}
 	}
-	return b.appendResponsesInput(p, nil, r.Input)
+	return b.appendResponsesInput(p, nil, r.Input())
 }
 
 // appendResponsesInput flattens the Responses Input field: a plain string, or

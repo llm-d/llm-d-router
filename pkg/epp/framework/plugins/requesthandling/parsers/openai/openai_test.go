@@ -30,6 +30,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"k8s.io/utils/ptr"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
@@ -1035,10 +1036,9 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"instructions": "You are a coding assistant that talks like a pirate.",
 			},
 			want: &request.InferenceRequestBody{
-				Responses: &request.ResponsesRequest{
-					Input:        "How do I check if a Python object is an instance of a class?",
+				Responses: (&request.ResponsesRequest{
 					Instructions: "You are a coding assistant that talks like a pirate.",
-				},
+				}).WithInput("How do I check if a Python object is an instance of a class?"),
 				Payload: request.PayloadMap{
 					"model":        "gpt-4o",
 					"input":        "How do I check if a Python object is an instance of a class?",
@@ -1055,10 +1055,9 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"cache_salt": "abc123",
 			},
 			want: &request.InferenceRequestBody{
-				Responses: &request.ResponsesRequest{
-					Input:     "test input",
+				Responses: (&request.ResponsesRequest{
 					CacheSalt: "abc123",
-				},
+				}).WithInput("test input"),
 				Payload: request.PayloadMap{
 					"model":      "gpt-4o",
 					"input":      "test input",
@@ -1780,12 +1779,21 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 			// Model is extracted from the request body's "model" field.
 			tt.want.Model, _ = tt.body["model"].(string)
 
-			if diff := cmp.Diff(tt.want, got.Body); diff != "" {
+			if diff := cmp.Diff(tt.want, got.Body, ignoreResponsesInput); diff != "" {
 				t.Errorf("ParseRequest() mismatch (-want +got):\n%s", diff)
+			}
+			if tt.want.Responses != nil {
+				if diff := cmp.Diff(tt.want.Responses.Input(), got.Body.Responses.Input()); diff != "" {
+					t.Errorf("ParseRequest() input mismatch (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}
 }
+
+// ignoreResponsesInput lets cmp compare a ResponsesRequest without its input,
+// which tests compare through Input.
+var ignoreResponsesInput = cmpopts.IgnoreUnexported(request.ResponsesRequest{})
 
 // wantEnvelopeRawFields returns the string fields an envelope-only payload keeps
 // opaque for the API the expected body belongs to, or nil for a fully decoded payload.
@@ -2291,6 +2299,39 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 			wantErr:   "invalid responses request: input.0.maximum: cannot unmarshal number 1e400 into float64",
 		},
 		{
+			name: "responses_long_number_out_of_range", path: reqcommon.PathResponses, body: `{"input":[` + strings.Repeat("9", 400) + `]}`, wantField: "input",
+			wantErr: "invalid responses request: input.0: cannot unmarshal number " + strings.Repeat("9", 400) + " into float64",
+		},
+		{
+			name: "responses_number_out_of_range_after_escaped_quote", path: reqcommon.PathResponses, body: `{"input":["\\\"","\\\\",1e400]}`, wantField: "input",
+			wantErr: "invalid responses request: input.2: cannot unmarshal number 1e400 into float64",
+		},
+		{
+			name: "responses_number_out_of_range_in_repeated_input", path: reqcommon.PathResponses, body: `{"input":[1e400],"input":"b"}`, wantField: "input",
+			wantErr: "invalid responses request: input.0: cannot unmarshal number 1e400 into float64",
+		},
+		{
+			name: "responses_instructions_out_of_range", path: reqcommon.PathResponses, body: `{"input":"a","instructions":[1e400]}`, wantField: "instructions",
+			wantErr: "invalid responses request: instructions.0: cannot unmarshal number 1e400 into float64",
+		},
+		{
+			name: "responses_cache_salt_type", path: reqcommon.PathResponses, body: `{"input":"a","cache_salt":1}`, wantField: "cache_salt",
+			wantErr: "invalid responses request: cache_salt: cannot unmarshal number into string",
+		},
+		{
+			name: "responses_first_of_two_errors", path: reqcommon.PathResponses, body: `{"previous_response_id":{},"input":[1e400]}`, wantField: "previous_response_id",
+			wantErr: "invalid responses request: previous_response_id: cannot unmarshal object into string",
+		},
+		{
+			name: "responses_field_error_before_missing_input", path: reqcommon.PathResponses, body: `{"cache_salt":1}`, wantField: "cache_salt",
+			wantErr: "invalid responses request: cache_salt: cannot unmarshal number into string",
+		},
+		{name: "responses_missing_input", path: reqcommon.PathResponses, body: `{"model":"m"}`, wantErr: "invalid responses request: must have input field"},
+		{name: "responses_null_input", path: reqcommon.PathResponses, body: `{"input":null}`, wantErr: "invalid responses request: must have input field"},
+		{name: "responses_input_reset_by_case_variant", path: reqcommon.PathResponses, body: `{"input":"a","Input":null}`, wantErr: "invalid responses request: must have input field"},
+		{name: "responses_malformed_JSON", path: reqcommon.PathResponses, body: `{"input":[`, wantErr: "unexpected end of JSON input"},
+		{name: "responses_trailing_data", path: reqcommon.PathResponses, body: `{"input":"a"} {}`, wantErr: "invalid character '{' after top-level value"},
+		{
 			name: "completions string field from number", path: reqcommon.PathCompletions, body: `{"prompt":"hi","cache_salt":1}`, wantField: "cache_salt",
 			wantErr: "invalid completions request: cache_salt: cannot unmarshal number into string",
 		},
@@ -2409,6 +2450,94 @@ func TestOpenAIParser_RepackagePreservesLargeJSONInteger(t *testing.T) {
 	}
 	if string(got["seed"]) != seed.String() {
 		t.Errorf("repackaged seed = %s, want %s", got["seed"], seed)
+	}
+}
+
+// The typed Responses fields hold what encoding/json gives for the client body,
+// which differs from the exact-case, last-key-wins payload map for some bodies.
+func TestOpenAIParser_ResponsesTypedFields(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		body      string
+		wantInput any
+		want      request.ResponsesRequest
+	}{
+		{name: "string", body: `{"input":"h\u00e9\n"}`, wantInput: "h\u00e9\n"},
+		{name: "empty_string", body: `{"input":""}`, wantInput: ""},
+		{name: "scalar", body: `{"input":7}`, wantInput: 7.0},
+		{
+			name:      "items_with_numbers",
+			body:      `{"input":[{"role":"user","content":"1e400"},1.5,-2e3,9007199254740993,true,null]}`,
+			wantInput: []any{map[string]any{"role": "user", "content": "1e400"}, 1.5, -2000.0, 9007199254740992.0, true, nil},
+		},
+		{name: "repeated_key_in_item", body: `{"input":[{"a":1,"a":2}]}`, wantInput: []any{map[string]any{"a": 2.0}}},
+		{name: "invalid_utf8", body: "{\"input\":\"a\xffb\"}", wantInput: "a\ufffdb"},
+		{name: "case_variant_only", body: `{"INPUT":"a"}`, wantInput: "a"},
+		{name: "case_variant_after_exact", body: `{"input":"a","Input":"b"}`, wantInput: "b"},
+		{name: "unicode_case_variant", body: `{"input":"a","in\u017ftructions":"b"}`, wantInput: "a", want: request.ResponsesRequest{Instructions: "b"}},
+		{name: "repeated_input", body: `{"input":"a","input":["b"]}`, wantInput: []any{"b"}},
+		{name: "null_after_string_field", body: `{"input":"a","cache_salt":"s","cache_salt":null}`, wantInput: "a", want: request.ResponsesRequest{CacheSalt: "s"}},
+		{
+			name:      "all_fields",
+			body:      `{"input":"a","instructions":"i","tools":[ {"z":1e400} ],"cache_salt":"s","previous_response_id":"p","conversation":{"id":1}}`,
+			wantInput: "a",
+			want: request.ResponsesRequest{
+				Instructions: "i", Tools: json.RawMessage(`[ {"z":1e400} ]`), CacheSalt: "s",
+				PreviousResponseID: "p", Conversation: map[string]any{"id": 1.0},
+			},
+		},
+		{
+			name:      "null_fields",
+			body:      `{"input":"a","instructions":null,"tools":null,"cache_salt":null,"previous_response_id":null,"conversation":null}`,
+			wantInput: "a", want: request.ResponsesRequest{Tools: json.RawMessage(`null`)},
+		},
+		{
+			name:      "scalar_instructions_and_tools",
+			body:      `{"input":"a","instructions":5,"tools":"t"}`,
+			wantInput: "a", want: request.ResponsesRequest{Instructions: 5.0, Tools: json.RawMessage(`"t"`)},
+		},
+		{name: "number_conversation", body: `{"input":"a","conversation":5}`, wantInput: "a", want: request.ResponsesRequest{Conversation: 5.0}},
+		{name: "string_conversation", body: `{"input":"a","conversation":"c"}`, wantInput: "a", want: request.ResponsesRequest{Conversation: "c"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := NewOpenAIParser().ParseRequest(t.Context(), []byte(tt.body), map[string]string{":path": reqcommon.PathResponses})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if diff := cmp.Diff(tt.wantInput, got.Body.Responses.Input()); diff != "" {
+				t.Errorf("input mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(&tt.want, got.Body.Responses, ignoreResponsesInput); diff != "" {
+				t.Errorf("fields mismatch (-want +got):\n%s", diff)
+			}
+			if string(got.Body.RawBody) != tt.body {
+				t.Errorf("RawBody = %s, want the client body", got.Body.RawBody)
+			}
+		})
+	}
+}
+
+// Parsing must not decode input: its allocations do not depend on the number of
+// input items, unlike those of the first Input call.
+func TestOpenAIParser_ResponsesInputDecodedOnFirstRead(t *testing.T) {
+	allocations := func(items int, read bool) float64 {
+		item := `{"type":"message","role":"user","content":"say \"hi\""}`
+		body := []byte(`{"model":"m","input":[` + strings.Repeat(item+",", items-1) + item + `]}`)
+		return testing.AllocsPerRun(20, func() {
+			result, err := NewOpenAIParser().ParseRequest(t.Context(), body, map[string]string{":path": reqcommon.PathResponses})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if read && len(result.Body.Responses.Input().([]any)) != items {
+				t.Fatal("wrong item count")
+			}
+		})
+	}
+	if one, many := allocations(1, false), allocations(1000, false); many > one+5 {
+		t.Errorf("ParseRequest allocations = %v for 1000 items, %v for one", many, one)
+	}
+	if unread, read := allocations(1000, false), allocations(1000, true); read < unread+1000 {
+		t.Errorf("allocations with a read = %v, without = %v; want input decoded by the read", read, unread)
 	}
 }
 

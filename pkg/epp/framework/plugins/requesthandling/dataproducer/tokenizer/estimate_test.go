@@ -1087,15 +1087,13 @@ func TestEstimateBackend_ChatImageFeature(t *testing.T) {
 // disagg profile handler selects the encode profile from
 // MultiModalFeatures alone.
 func TestEstimateBackend_ResponsesImageFeature(t *testing.T) {
-	body := &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
-		Input: []any{map[string]any{
-			"role": "user",
-			"content": []any{
-				map[string]any{"type": "input_text", "text": "Describe what you see."},
-				map[string]any{"type": "input_image", "image_url": pngBase64DataURL},
-			},
-		}},
-	}}
+	body := &fwkrequest.InferenceRequestBody{Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{
+		"role": "user",
+		"content": []any{
+			map[string]any{"type": "input_text", "text": "Describe what you see."},
+			map[string]any{"type": "input_image", "image_url": pngBase64DataURL},
+		},
+	}})}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
@@ -1112,17 +1110,15 @@ func TestEstimateBackend_ResponsesToolOutputImages(t *testing.T) {
 	}
 	first := map[string]any{"type": reqcommon.PartTypeInputImage, reqcommon.FieldImageURL: "https://example.com/a.png"}
 	second := map[string]any{"type": reqcommon.PartTypeInputImage, reqcommon.FieldImageURL: "https://example.com/b.png"}
-	body := &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
-		Input: []any{
-			map[string]any{"role": "user", "content": []any{first}},
-			map[string]any{"type": "function_call_output", "call_id": "call_1", "output": []any{
-				map[string]any{"text": "abc"},
-				second,
-				map[string]any{"type": "input_text", "text": "next"},
-				first,
-			}},
-		},
-	}}
+	body := &fwkrequest.InferenceRequestBody{Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+		map[string]any{"role": "user", "content": []any{first}},
+		map[string]any{"type": "function_call_output", "call_id": "call_1", "output": []any{
+			map[string]any{"text": "abc"},
+			second,
+			map[string]any{"type": "input_text", "text": "next"},
+			first,
+		}},
+	})}
 
 	tp, err := b.produce(t.Context(), body)
 	require.NoError(t, err)
@@ -1146,9 +1142,7 @@ func TestEstimateBackend_ResponsesToolOutputImages(t *testing.T) {
 
 //nolint:goconst // "role"/"content"/"type" JSON keys read clearly inline; not worth naming
 func TestEstimateBackend_ResponsesTextOnlyNoFeatures(t *testing.T) {
-	body := &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
-		Input: []any{map[string]any{"role": "user", "content": "hello there"}},
-	}}
+	body := &fwkrequest.InferenceRequestBody{Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": "hello there"}})}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
@@ -1160,7 +1154,7 @@ func TestEstimateBackend_ResponsesTextOnlyNoFeatures(t *testing.T) {
 // returns its token count, for comparing how much a field contributes.
 func responsesTokenCount(t *testing.T, item map[string]any) int {
 	t.Helper()
-	body := &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{Input: []any{item}}}
+	body := &fwkrequest.InferenceRequestBody{Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{item})}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
 	return len(tp.Prompts[0].TokenIDs)
@@ -1205,10 +1199,9 @@ func TestEstimateBackend_ResponsesAgenticItemsCounted(t *testing.T) {
 // the same as an absent one.
 func TestEstimateBackend_ResponsesTools(t *testing.T) {
 	build := func(tools string) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
-			Input: "hello world",
+		return &fwkrequest.InferenceRequestBody{Responses: (&fwkrequest.ResponsesRequest{
 			Tools: json.RawMessage(tools),
-		}}
+		}).WithInput("hello world")}
 	}
 	produce := func(tools string) []uint32 {
 		tp, err := estimateBackend{}.produce(context.Background(), build(tools))
@@ -1232,12 +1225,10 @@ func TestEstimateBackend_ResponsesTools(t *testing.T) {
 // have known shapes and contribute their text-bearing fields (see
 // TestEstimateBackend_ResponsesAgenticItemsCounted).
 func TestEstimateBackend_ResponsesSkipsUnrecognizedItems(t *testing.T) {
-	body := &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
-		Input: []any{
-			map[string]any{"type": "some_future_item_type", "payload": strings.Repeat("x", 4000)},
-			map[string]any{"role": "user", "content": "hi"},
-		},
-	}}
+	body := &fwkrequest.InferenceRequestBody{Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+		map[string]any{"type": "some_future_item_type", "payload": strings.Repeat("x", 4000)},
+		map[string]any{"role": "user", "content": "hi"},
+	})}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
 	assert.Empty(t, tp.Prompts[0].MultiModalFeatures)

@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -526,10 +527,12 @@ func (r *ChatCompletionsRequest) String() string {
 	return fmt.Sprintf("{MessagesLength: %d}", messagesLen)
 }
 
-// ResponsesRequest represents the OpenAI /v1/responses request body structure
+// ResponsesRequest represents the OpenAI /v1/responses request body structure.
+// The OpenAI parser fills it from the request envelope, so a new field needs a
+// case in parseResponsesEnvelope.
 type ResponsesRequest struct {
-	// Input can be either a string or an array of conversation items
-	Input any `json:"input,omitempty"`
+	// input backs Input. json.Marshal omits it.
+	input func() any
 	// Instructions provides optional system-level guidance
 	Instructions any `json:"instructions,omitempty"`
 	// Tools holds the function calling tools as the raw JSON the client sent,
@@ -545,6 +548,48 @@ type ResponsesRequest struct {
 	// earlier turns, which Input then omits.
 	PreviousResponseID string `json:"previous_response_id,omitempty"`
 	Conversation       any    `json:"conversation,omitempty"`
+}
+
+// Input returns the request's input: a string, an array of conversation items,
+// or nil if it is not set. It is safe for concurrent use. All calls share one
+// value, so callers must not modify it.
+func (r *ResponsesRequest) Input() any {
+	if r.input == nil {
+		return nil
+	}
+	return r.input()
+}
+
+// WithInput sets the value that Input returns.
+func (r *ResponsesRequest) WithInput(input any) *ResponsesRequest {
+	r.input = func() any { return input }
+	return r
+}
+
+// WithRawInput makes the first call to Input decode raw. raw must be valid JSON
+// with every number in the float64 range, and must not change afterwards.
+func (r *ResponsesRequest) WithRawInput(raw json.RawMessage) *ResponsesRequest {
+	r.input = sync.OnceValue(func() any {
+		var input any
+		_ = json.Unmarshal(raw, &input)
+		return input
+	})
+	return r
+}
+
+// UnmarshalJSON decodes every field, including input.
+func (r *ResponsesRequest) UnmarshalJSON(data []byte) error {
+	type fields ResponsesRequest
+	var decoded struct {
+		fields
+		Input any `json:"input"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*r = ResponsesRequest(decoded.fields)
+	r.WithInput(decoded.Input)
+	return nil
 }
 
 // HasTools reports whether the request's tools field is a JSON array with at
@@ -568,7 +613,7 @@ func (r *ResponsesRequest) String() string {
 	if r == nil {
 		return nilStr
 	}
-	return fmt.Sprintf("{InputType: %T, InstructionsType: %T}", r.Input, r.Instructions)
+	return fmt.Sprintf("{InputType: %T, InstructionsType: %T}", r.Input(), r.Instructions)
 }
 
 // TextToSpeechRequest represents the fields parsed from an OpenAI /v1/audio/speech request.

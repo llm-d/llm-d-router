@@ -461,7 +461,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses with tools -> SHORT",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi", Tools: proofToolRaw},
+				Responses: (&fwkrequest.ResponsesRequest{Tools: proofToolRaw}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "tools": proofTool},
 			},
 			want: Short,
@@ -469,7 +469,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses with empty tools -> UNKNOWN",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi", Tools: json.RawMessage(`[ ]`)},
+				Responses: (&fwkrequest.ResponsesRequest{Tools: json.RawMessage(`[ ]`)}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "tools": []any{}},
 			},
 			want: Unknown,
@@ -477,7 +477,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses with null tools -> UNKNOWN",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi", Tools: json.RawMessage(`null`)},
+				Responses: (&fwkrequest.ResponsesRequest{Tools: json.RawMessage(`null`)}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "tools": nil},
 			},
 			want: Unknown,
@@ -485,7 +485,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses with non-array tools -> UNKNOWN",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi", Tools: json.RawMessage(`{"type":"function"}`)},
+				Responses: (&fwkrequest.ResponsesRequest{Tools: json.RawMessage(`{"type":"function"}`)}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "tools": map[string]any{"type": "function"}},
 			},
 			want: Unknown,
@@ -493,7 +493,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses with nil tools -> UNKNOWN",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi"},
 			},
 			want: Unknown,
@@ -501,7 +501,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses reasoning.effort=high -> LONG",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "reasoning": map[string]any{"effort": "high"}},
 			},
 			want: Long,
@@ -509,7 +509,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses reasoning.effort=high as raw JSON -> LONG",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": json.RawMessage(`"hi"`), "reasoning": json.RawMessage(`{"effort":"high"}`)},
 			},
 			want: Long,
@@ -517,7 +517,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses reasoning.effort=medium -> LONG",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "reasoning": map[string]any{"effort": "medium"}},
 			},
 			want: Long,
@@ -525,7 +525,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses reasoning.effort=low -> LONG",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "reasoning": map[string]any{"effort": "low"}},
 			},
 			want: Long,
@@ -533,7 +533,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses reasoning.effort=none -> UNKNOWN",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "reasoning": map[string]any{"effort": "none"}},
 			},
 			want: Unknown,
@@ -541,7 +541,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses reasoning.effort=none + tools -> SHORT",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi", Tools: proofToolRaw},
+				Responses: (&fwkrequest.ResponsesRequest{Tools: proofToolRaw}).WithInput("hi"),
 				Payload: fwkrequest.PayloadMap{
 					"input":     "hi",
 					"tools":     proofTool,
@@ -553,7 +553,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses reasoning.effort=high + tools -> LONG (thinking overrides)",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi", Tools: proofToolRaw},
+				Responses: (&fwkrequest.ResponsesRequest{Tools: proofToolRaw}).WithInput("hi"),
 				Payload: fwkrequest.PayloadMap{
 					"input":     "hi",
 					"tools":     proofTool,
@@ -565,7 +565,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses enable_thinking=true as decoded map -> LONG",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi", Tools: proofToolRaw},
+				Responses: (&fwkrequest.ResponsesRequest{Tools: proofToolRaw}).WithInput("hi"),
 				Payload: fwkrequest.PayloadMap{
 					"chat_template_kwargs": map[string]any{"enable_thinking": true},
 					"reasoning":            map[string]any{"effort": "none"},
@@ -576,7 +576,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses enable_thinking=false as decoded map -> SHORT",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi", Tools: proofToolRaw},
+				Responses: (&fwkrequest.ResponsesRequest{Tools: proofToolRaw}).WithInput("hi"),
 				Payload: fwkrequest.PayloadMap{
 					"chat_template_kwargs": map[string]any{"enable_thinking": false},
 					"reasoning":            map[string]any{"effort": "high"},
@@ -587,7 +587,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses reasoning.effort=high + max_output=100 -> SHORT (ceiling vetoes LONG)",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses:       &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses:       (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:         fwkrequest.PayloadMap{"input": "hi", "reasoning": map[string]any{"effort": "high"}},
 				MaxOutputTokens: ptr.To(int64(100)),
 			},
@@ -596,7 +596,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses reasoning.effort=high + max_output=1500 -> UNKNOWN (ceiling vetoes LONG)",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses:       &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses:       (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:         fwkrequest.PayloadMap{"input": "hi", "reasoning": map[string]any{"effort": "high"}},
 				MaxOutputTokens: ptr.To(int64(1500)),
 			},
@@ -605,7 +605,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses tools + tool_choice=none -> UNKNOWN (veto)",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi", Tools: proofToolRaw},
+				Responses: (&fwkrequest.ResponsesRequest{Tools: proofToolRaw}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "tools": proofTool, "tool_choice": "none"},
 			},
 			want: Unknown,
@@ -613,7 +613,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses tools + tool_choice=required -> SHORT",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi", Tools: proofToolRaw},
+				Responses: (&fwkrequest.ResponsesRequest{Tools: proofToolRaw}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "tools": proofTool, "tool_choice": "required"},
 			},
 			want: Short,
@@ -621,7 +621,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses malformed reasoning (scalar) -> UNKNOWN",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "reasoning": "invalid"},
 			},
 			want: Unknown,
@@ -629,7 +629,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses malformed reasoning (number) -> UNKNOWN",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "reasoning": 42},
 			},
 			want: Unknown,
@@ -637,7 +637,7 @@ func TestEstimateOutlen_ResponsesSignals(t *testing.T) {
 		{
 			name: "responses empty reasoning map -> UNKNOWN",
 			body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 				Payload:   fwkrequest.PayloadMap{"input": "hi", "reasoning": map[string]any{}},
 			},
 			want: Unknown,

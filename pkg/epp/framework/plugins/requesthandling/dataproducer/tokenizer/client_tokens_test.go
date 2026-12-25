@@ -186,40 +186,28 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 				}},
 			}}},
 		}},
-		"responses input image": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{map[string]any{"role": "user", "content": []any{
+		"responses input image": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
+		}}})},
+		"responses image in function call output": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "function_call_output", "output": []any{
+			map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
+		}}})},
+		"responses_image_after_reasoning_text": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+			reasoningTextItem(),
+			map[string]any{"role": "user", "content": []any{
 				map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
-			}}},
-		}},
-		"responses image in function call output": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{map[string]any{"type": "function_call_output", "output": []any{
-				map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
-			}}},
-		}},
-		"responses_image_after_reasoning_text": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{
-				reasoningTextItem(),
-				map[string]any{"role": "user", "content": []any{
-					map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
-				}},
-			},
-		}},
-		"responses_image_in_reasoning_item": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{map[string]any{"type": "reasoning", "content": []any{
-				map[string]any{"type": "reasoning_text", "text": "thinking"},
-				map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
-			}}},
-		}},
-		"responses_reasoning_text_in_user_message": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{map[string]any{"role": "user", "content": []any{
-				map[string]any{"type": "reasoning_text", "text": "thinking"},
-			}}},
-		}},
-		"responses_reasoning_text_in_function_call_output": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{map[string]any{"type": "function_call_output", "output": []any{
-				map[string]any{"type": "reasoning_text", "text": "thinking"},
-			}}},
-		}},
+			}},
+		})},
+		"responses_image_in_reasoning_item": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "reasoning", "content": []any{
+			map[string]any{"type": "reasoning_text", "text": "thinking"},
+			map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
+		}}})},
+		"responses_reasoning_text_in_user_message": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "reasoning_text", "text": "thinking"},
+		}}})},
+		"responses_reasoning_text_in_function_call_output": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "function_call_output", "output": []any{
+			map[string]any{"type": "reasoning_text", "text": "thinking"},
+		}}})},
 		"chat_reasoning_text_part": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
 			Messages: []fwkrequest.Message{{Role: "assistant", Content: fwkrequest.Content{
 				Structured: []fwkrequest.ContentBlock{{Type: "reasoning_text", Text: "thinking"}},
@@ -261,31 +249,23 @@ func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
 				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}},
 			}}},
 		}},
-		"responses input text": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{map[string]any{"role": "user", "content": []any{
-				map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
-			}}},
-		}},
-		"responses_reasoning_text": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{reasoningTextItem()},
-		}},
-		"responses_reasoning_summary_only": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{map[string]any{"type": "reasoning", "summary": []any{
+		"responses input text": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
+		}}})},
+		"responses_reasoning_text": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{reasoningTextItem()})},
+		"responses_reasoning_summary_only": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "reasoning", "summary": []any{
+			map[string]any{"type": "summary_text", "text": "brief"},
+		}}})},
+		"responses_reasoning_text_with_summary_and_input_text": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+			map[string]any{"type": "reasoning", "content": []any{
+				map[string]any{"type": "reasoning_text", "text": "thinking"},
+			}, "summary": []any{
 				map[string]any{"type": "summary_text", "text": "brief"},
-			}}},
-		}},
-		"responses_reasoning_text_with_summary_and_input_text": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{
-				map[string]any{"type": "reasoning", "content": []any{
-					map[string]any{"type": "reasoning_text", "text": "thinking"},
-				}, "summary": []any{
-					map[string]any{"type": "summary_text", "text": "brief"},
-				}},
-				map[string]any{"role": "user", "content": []any{
-					map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
-				}},
-			},
-		}},
+			}},
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
+			}},
+		})},
 	}
 	for name, body := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -359,7 +339,7 @@ func TestProduce_KVPromptTokenIDsWithReasoningTextOptions(t *testing.T) {
 			}
 			maps.Copy(payload, tc.payload)
 			req := &scheduling.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: []any{item, tc.nextItem}, PreviousResponseID: tc.previousResponseID},
+				Responses: (&fwkrequest.ResponsesRequest{PreviousResponseID: tc.previousResponseID}).WithInput([]any{item, tc.nextItem}),
 				Payload:   payload,
 			}}
 			render := &mockTokenizer{
