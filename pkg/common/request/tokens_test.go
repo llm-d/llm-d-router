@@ -1097,6 +1097,113 @@ func TestRejectStatefulResponsesFields(t *testing.T) {
 			name: "an absent input is accepted",
 			body: map[string]any{FieldModel: "m"},
 		},
+		{
+			name: "raw_null_input",
+			body: map[string]any{FieldInput: json.RawMessage(" null ")},
+		},
+		{
+			name:      "raw_empty_input",
+			body:      map[string]any{FieldInput: json.RawMessage("")},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_whitespace_input",
+			body:      map[string]any{FieldInput: json.RawMessage("   \t\n ")},
+			wantField: FieldInput,
+		},
+		{
+			name: "raw_string_with_escapes_and_file_id_text",
+			body: map[string]any{FieldInput: json.RawMessage(`"say \"file_id\": \"file-123\" and \u0066ile_id"`)},
+		},
+		{
+			name:      "raw_string_unterminated",
+			body:      map[string]any{FieldInput: json.RawMessage(`"hello`)},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_string_invalid_escape",
+			body:      map[string]any{FieldInput: json.RawMessage(`"hello\x"`)},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_string_trailing_data",
+			body:      map[string]any{FieldInput: json.RawMessage(`"hello" "world"`)},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_null_trailing_data",
+			body:      map[string]any{FieldInput: json.RawMessage(`null 1`)},
+			wantField: FieldInput,
+		},
+		{
+			name: "raw_array_empty",
+			body: map[string]any{FieldInput: json.RawMessage(`[]`)},
+		},
+		{
+			name:      "raw_array_trailing_data",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"role":"user"}] {}`)},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_array_trailing_data_with_file_id",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":"file-123"}] trailing`)},
+			wantField: FieldInput,
+		},
+		{
+			name: "raw_array_null_file_id_served",
+			body: map[string]any{FieldInput: json.RawMessage(`[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png","file_id": null}]}]`)},
+		},
+		{
+			name:      "raw_array_null_file_id_then_non_null_file_id",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":null},{"type":"input_file","file_id":"file-123"}]`)},
+			wantField: FieldFileID,
+		},
+		{
+			name:      "raw_array_file_id_literal_null_string",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":"null"}]`)},
+			wantField: FieldFileID,
+		},
+		{
+			name:      "raw_array_file_id_whitespace_colon",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id" : "file-123"}]`)},
+			wantField: FieldFileID,
+		},
+		{
+			name:      "raw_array_file_id_unicode_escaped_key",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","\u0066ile_id":"file-123"}]`)},
+			wantField: FieldFileID,
+		},
+		{
+			name: "raw_array_file_id_as_string_value_not_key",
+			body: map[string]any{FieldInput: json.RawMessage(`[{"type":"input_text","text":"file_id"}]`)},
+		},
+		{
+			name:      "raw_array_file_id_value_then_key",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_text","text":"file_id"},{"type":"input_image","file_id":"file-123"}]`)},
+			wantField: FieldFileID,
+		},
+		{
+			name: "raw_array_file_id_escaped_in_text",
+			body: map[string]any{FieldInput: json.RawMessage(`[{"type":"input_text","text":"pass \"file_id\": \"file-123\""}]`)},
+		},
+		{
+			name:      "raw_array_malformed_null_file_id",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":nullx}]`)},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_array_malformed_after_null_file_id",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":null},{"broken":`)},
+			wantField: FieldInput,
+		},
+		{
+			name: "raw_array_replayed_file_citation_served",
+			body: map[string]any{FieldInput: json.RawMessage(`[{"role":"assistant","content":[{"type":"output_text","text":"see chart","annotations":[{"type":"file_citation","file_id":"file-123"}]}]}]`)},
+		},
+		{
+			name: "raw_array_duplicate_file_id_last_null_served",
+			body: map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":"file-123","file_id":null}]`)},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1110,6 +1217,32 @@ func TestRejectStatefulResponsesFields(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.wantField) {
 				t.Fatalf("got error %v, want it to name field %q", err, tt.wantField)
+			}
+		})
+	}
+}
+
+func TestRejectStatefulResponsesFields_RawInputZeroAllocs(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{"raw_string", `"Summarize the distributed systems latency budget."`},
+		{"raw_null", `null`},
+		{"raw_array_text", `[{"role":"user","content":[{"type":"input_text","text":"hello\nworld"}]}]`},
+		{"raw_array_null_file_id", `[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png","file_id":null}]}]`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := map[string]any{FieldModel: "m", FieldInput: json.RawMessage(tt.raw)}
+			allocs := testing.AllocsPerRun(100, func() {
+				if err := RejectStatefulResponsesFields(body); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("allocs = %v, want 0", allocs)
 			}
 		})
 	}
@@ -1222,6 +1355,50 @@ func TestSkipsPrefixCache_CapSingleToken(t *testing.T) {
 			CapSingleToken(body, tt.api)
 			if SkipsPrefixCache(body, tt.api) {
 				t.Fatal("capped body: got true, want false")
+			}
+		})
+	}
+}
+
+func BenchmarkRejectStatefulResponsesFields(b *testing.B) {
+	textChunk := strings.Repeat("Summarize the distributed systems latency budget and tail behavior across replication groups. ", 350)
+	imageData := strings.Repeat("A", 1<<20)
+
+	tests := []struct {
+		name    string
+		raw     string
+		wantErr bool
+	}{
+		{
+			name: "string_32kib",
+			raw:  `"` + textChunk + `"`,
+		},
+		{
+			name: "array_text_32kib",
+			raw:  `[{"role":"system","content":[{"type":"input_text","text":"You are a helpful assistant."}]},{"role":"user","content":[{"type":"input_text","text":"` + textChunk + `"}]}]`,
+		},
+		{
+			name: "array_multimodal_1mib_null_file_id",
+			raw:  `[{"role":"user","content":[{"type":"input_text","text":"Describe this image."},{"type":"input_image","image_url":"data:image/png;base64,` + imageData + `","file_id":null}]}]`,
+		},
+		{
+			name:    "array_with_file_id",
+			raw:     `[{"role":"user","content":[{"type":"input_text","text":"Read this file."},{"type":"input_file","file_id":"file-123"}]}]`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		raw := json.RawMessage(tt.raw)
+		body := map[string]any{FieldModel: "m", FieldInput: raw}
+		b.Run(tt.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			for b.Loop() {
+				err := RejectStatefulResponsesFields(body)
+				if (err != nil) != tt.wantErr {
+					b.Fatalf("RejectStatefulResponsesFields() err = %v, wantErr = %v", err, tt.wantErr)
+				}
 			}
 		})
 	}
