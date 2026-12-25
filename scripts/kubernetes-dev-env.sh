@@ -78,6 +78,10 @@ export GATEWAY_HOST_PORT="${GATEWAY_HOST_PORT:-30080}"
 # Inference pool name to register model-serving pods under
 export POOL_NAME="${POOL_NAME:-${MODEL_NAME_SAFE}-inference-pool}"
 
+# InferencePool target ports, as a YAML fragment substituted into inference-pools.yaml. It must start with a
+# newline, and each item must be indented with exactly 2 spaces to match the targetPorts field there.
+export TARGET_PORTS="${TARGET_PORTS:-
+  - number: 8000}"
 
 # -----------------------------------------------------------------------------
 # EPP Configuration
@@ -175,7 +179,7 @@ if [[ "$CLEAN" == "true" ]]; then
   # Delete inference schedulare and gateway resources.
   kubectl kustomize test/e2e/artifacts/environments/dev/kubernetes-kgateway | envsubst | kubectl -n "${NAMESPACE}" delete --ignore-not-found=true -f -
   # Delete vllm resources.
-  helm uninstall vllm --namespace ${NAMESPACE} --ignore-not-found
+  helm uninstall "${VLLM_HELM_RELEASE_NAME}" --namespace ${NAMESPACE} --ignore-not-found
   exit 0
 fi
 
