@@ -2057,6 +2057,39 @@ func TestOpenAIParser_ParseRequestCompletionsPromptEmbeds(t *testing.T) {
 	}
 }
 
+func TestOpenAIParser_OutputChoiceCount(t *testing.T) {
+	parser := NewOpenAIParser()
+	for _, tt := range []struct {
+		name string
+		path string
+		body string
+		want int
+	}{
+		{name: "omitted", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "null", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":null}`},
+		{name: "zero", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":0}`},
+		{name: "one", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":1}`},
+		{name: "negative", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":-1}`},
+		{name: "fractional", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":1.5}`},
+		{name: "string", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":"4"}`},
+		{name: "overflow", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":1e20}`},
+		{name: "uppercase", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"N":4}`},
+		{name: "integer", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":4}`, want: 4},
+		{name: "integral_float", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":4.0}`, want: 4},
+		{name: "completions", path: reqcommon.PathCompletions, body: `{"model":"m","prompt":"hi","n":4}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(t.Context(), []byte(tt.body), map[string]string{":path": tt.path})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if got.Body.OutputChoiceCount != tt.want {
+				t.Errorf("OutputChoiceCount = %d, want %d", got.Body.OutputChoiceCount, tt.want)
+			}
+		})
+	}
+}
+
 func TestOpenAIParser_ParseRequestCompletionsExactCasePrompt(t *testing.T) {
 	parser := NewOpenAIParser()
 	headers := map[string]string{":path": "/v1/completions"}

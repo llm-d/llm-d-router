@@ -47,13 +47,16 @@ var ErrPipelineDone = errors.New("pipeline done")
 var ErrBadRequest = errors.New("bad request")
 
 // ErrServiceUnavailable marks a step failure as caused by an upstream service
-// that no connection could reach. Steps wrap it together with an UpstreamError
-// naming the step, and the server answers 503 naming that step's service.
+// that cannot serve the request now: no connection could reach it, it answered
+// an HTTP prefill with 503, or it aborted that prefill. Steps wrap it together
+// with an UpstreamError naming the step, and the server answers 503 naming that
+// step's service.
 var ErrServiceUnavailable = errors.New("service unavailable")
 
 // UpstreamError carries the HTTP status a step received from an upstream
 // service (render, gateway). The server forwards a 4xx status to the client
-// (the request was the root cause) and treats 5xx as a 502 gateway fault.
+// (the request was the root cause) and treats 5xx as a 502 gateway fault, unless
+// the step also wraps ErrServiceUnavailable.
 // Body holds the upstream response and stays out of Error() (which may be
 // logged), since it can carry prompt or user data. For a 4xx the client gets
 // only the message of a JSON error envelope in Body.
