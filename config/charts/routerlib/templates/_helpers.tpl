@@ -349,13 +349,13 @@ port: {{ trimPrefix ":" $port | default "4317" }}
 
 {{/*
 Return "true" if EPP is configured with secure (TLS) serving, "false" if
-router.epp.flags.secure-serving is explicitly set to false. Defaults to true
+router.epp.flags.secure-serving is a false value of a Go flag. Defaults to true
 so that the Envoy ext_proc cluster uses TLS by default.
 */}}
 {{- define "llm-d-router.proxy.eppSecureServing" -}}
 {{- $flags := .Values.router.epp.flags | default dict -}}
 {{- $secureServing := index $flags "secure-serving" -}}
-{{- if and (not (kindIs "invalid" $secureServing)) (eq (toString $secureServing) "false") -}}
+{{- if has (toString $secureServing) (list "0" "f" "F" "false" "FALSE" "False") -}}
 false
 {{- else -}}
 true

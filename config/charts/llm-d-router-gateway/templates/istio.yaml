@@ -1,19 +1,33 @@
 {{- if eq .Values.provider.name "istio" }}
 {{- $istio := (index .Values "provider" "istio") | default (dict) -}}
 {{- $dr := (index $istio "destinationRule") | default (dict) -}}
-
+{{- $secure := eq (include "llm-d-router.proxy.eppSecureServing" .) "true" }}
+{{- $connectionPool := index ((index $dr "trafficPolicy") | default (dict)) "connectionPool" }}
+{{- /* A rule with only a host sets nothing and can hide a user's wildcard rule. */}}
+{{- if or $secure $connectionPool }}
 apiVersion: networking.istio.io/v1beta1
 kind: DestinationRule
 metadata:
   name: {{ include "llm-d-router.name" . }}
 spec:
-  host: {{ (index $dr "host") | default (printf "%s.%s.svc.cluster.local" (include "llm-d-router.name" .) .Release.Namespace) }}
+  host: {{ (index $dr "host") | default (printf "%s.%s.svc.%s" (include "llm-d-router.name" .) .Release.Namespace (.Values.router.clusterDomain | default "cluster.local")) }}
   trafficPolicy:
-    tls:
-      mode: SIMPLE
-      insecureSkipVerify: true
-    {{- with (index (index $dr "trafficPolicy") "connectionPool") }}
+    {{- with $connectionPool }}
     connectionPool:
       {{- . | toYaml | nindent 6 }}
     {{- end }}
+    {{- if $secure }}
+    {{- /* The metrics port serves plain HTTP by default. Port settings do not inherit the connection pool above. */}}
+    portLevelSettings:
+    - port:
+        number: {{ include "llm-d-router.epp.extProcPort" . }}
+      tls:
+        mode: SIMPLE
+        insecureSkipVerify: true
+      {{- with $connectionPool }}
+      connectionPool:
+        {{- . | toYaml | nindent 8 }}
+      {{- end }}
+    {{- end }}
+{{- end }}
 {{- end }}
