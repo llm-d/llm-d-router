@@ -20,6 +20,22 @@ spec:
     connectionPool:
       {{- . | toYaml | nindent 6 }}
     {{- end }}
+    {{- /* The metrics port serves TLS only when metrics-cert-dir is set. A port entry does not inherit the connection pool. */}}
+    {{- $flags := .Values.router.epp.flags | default dict }}
+    portLevelSettings:
+    - port:
+        number: {{ include "llm-d-router.epp.metricsPort" . }}
+      tls:
+        {{- if and (hasKey $flags "metrics-cert-dir") (ne (toString (index $flags "metrics-cert-dir")) "") }}
+        mode: SIMPLE
+        insecureSkipVerify: true
+        {{- else }}
+        mode: DISABLE
+        {{- end }}
+      {{- with (index (index $dr "trafficPolicy") "connectionPool") }}
+      connectionPool:
+        {{- . | toYaml | nindent 8 }}
+      {{- end }}
 {{- end -}}
 {{- if eq .Values.provider.name "istio" }}
 {{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-gateway.istio") }}
