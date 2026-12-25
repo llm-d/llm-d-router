@@ -106,17 +106,18 @@ func newPullTracker(ctx context.Context, producerName string) *pullTracker {
 
 // acquire counts a pull from source for the request and adds its tokens to
 // the source's load. selected is the endpoint the tracker held under source
-// when Produce chose it; if that endpoint has been deleted or replaced since,
-// the pull is not counted, so it neither brings back a deleted source's series
-// nor lands on a replacement's load. A second acquire for the same request is
-// ignored. ctx keeps the janitor from releasing the pull while the request is
-// alive.
-func (t *pullTracker) acquire(ctx context.Context, requestID string, source fwkdl.ID, selected fwkdl.Endpoint, tokens int) {
+// when Produce chose it, and rank is the data parallel rank the pull dials. If
+// there was no endpoint, or it was deleted, replaced or given another rank
+// since, the pull is not counted, so it neither brings back a deleted source's
+// series nor lands on another server's load. A second acquire for the same
+// request is ignored. ctx keeps the janitor from releasing the pull while the
+// request is alive.
+func (t *pullTracker) acquire(ctx context.Context, requestID string, source fwkdl.ID, selected fwkdl.Endpoint, rank, tokens int) {
 	if requestID == "" {
 		return
 	}
 	// Count before the entry is stored, so a release can't run before the count.
-	load := t.add(source, selected, tokens)
+	load := t.add(source, selected, rank, tokens)
 	if load == nil {
 		return
 	}
@@ -135,21 +136,26 @@ func (t *pullTracker) release(requestID string) {
 	t.state.Delete(requestID)
 }
 
-// endpoint returns the endpoint the tracker holds under id, or nil when it
-// holds none.
-func (t *pullTracker) endpoint(id fwkdl.ID) fwkdl.Endpoint {
+// endpoint returns the endpoint the tracker holds under id at address, or nil
+// when it holds none: the source at address has then been deleted or replaced.
+func (t *pullTracker) endpoint(id fwkdl.ID, address string) fwkdl.Endpoint {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.endpoints[id]
+	ep := t.endpoints[id]
+	if ep == nil || ep.GetMetadata().Address != address {
+		return nil
+	}
+	return ep
 }
 
 // add counts a pull of tokens against source and returns the load it was
-// counted in, for the pull's release, or nil without counting when selected
-// is no longer the endpoint under source.
-func (t *pullTracker) add(source fwkdl.ID, selected fwkdl.Endpoint, tokens int) *pullLoad {
+// counted in, for the pull's release, or nil without counting when selected is
+// nil or is no longer the endpoint under source. The datastore changes a rank in
+// place, on the same endpoint, so the rank is compared too.
+func (t *pullTracker) add(source fwkdl.ID, selected fwkdl.Endpoint, rank, tokens int) *pullLoad {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.endpoints[source] != selected {
+	if selected == nil || t.endpoints[source] != selected || selected.GetMetadata().GetRankIndex() != rank {
 		return nil
 	}
 	load := t.loads[source]
