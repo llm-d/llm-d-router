@@ -1,4 +1,4 @@
-{{- if eq (lower .Values.provider.name) "gke" }}
+{{- define "llm-d-router-gateway.gke" -}}
 ---
 kind: HealthCheckPolicy
 apiVersion: networking.gke.io/v1
@@ -163,4 +163,7 @@ spec:
 {{- end }}
 {{- end }}
 {{- include "llm-d-router.gke" . -}}
+{{- end -}}
+{{- if eq (lower .Values.provider.name) "gke" }}
+{{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-gateway.gke") }}
 {{- end }}
