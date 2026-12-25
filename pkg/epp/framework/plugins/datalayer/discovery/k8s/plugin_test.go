@@ -35,10 +35,12 @@ import (
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	podutil "github.com/llm-d/llm-d-router/pkg/epp/util/pod"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
 	fwkgaie "github.com/llm-d/llm-d-router/test/framework/gaie"
 	fwkk8s "github.com/llm-d/llm-d-router/test/framework/k8s"
@@ -236,6 +238,115 @@ func TestPodExtractor_ErrorsOnRegistrationDrop(t *testing.T) {
 	event := addOrUpdateNotification(t, fwkk8s.FromBase(basePod1).Labels(matchingLabels).ReadyCondition().ObjRef())
 	require.Error(t, ext.Extract(t.Context(), event))
 	assert.Empty(t, endpointNames(ds))
+}
+
+func TestPodExtractor_DataParallelReplacementOrders(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		lws                bool
+		newBeforeOld       bool
+		useEventDelete     bool
+		wantDuringOverlap  map[string]string
+		wantFinalAddresses map[string]string
+	}{
+		{
+			name:               "lws_new_before_old_deletion_timestamp",
+			lws:                true,
+			newBeforeOld:       true,
+			wantDuringOverlap:  map[string]string{"old-w1": "10.0.0.1"},
+			wantFinalAddresses: map[string]string{"new-w1": "10.0.0.2"},
+		},
+		{
+			name:               "lws_new_before_old_event_delete",
+			lws:                true,
+			newBeforeOld:       true,
+			useEventDelete:     true,
+			wantDuringOverlap:  map[string]string{"old-w1": "10.0.0.1"},
+			wantFinalAddresses: map[string]string{"new-w1": "10.0.0.2"},
+		},
+		{
+			name:               "lws_old_deletion_timestamp_before_new",
+			lws:                true,
+			newBeforeOld:       false,
+			wantDuringOverlap:  map[string]string{},
+			wantFinalAddresses: map[string]string{"new-w1": "10.0.0.2"},
+		},
+		{
+			name:               "non_lws_new_before_old_deletion_timestamp",
+			lws:                false,
+			newBeforeOld:       true,
+			wantDuringOverlap:  map[string]string{"old-w1": "10.0.0.1", "new-w1": "10.0.0.2"},
+			wantFinalAddresses: map[string]string{"new-w1": "10.0.0.2"},
+		},
+		{
+			name:               "non_lws_old_deletion_timestamp_before_new",
+			lws:                false,
+			newBeforeOld:       false,
+			wantDuringOverlap:  map[string]string{},
+			wantFinalAddresses: map[string]string{"new-w1": "10.0.0.2"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reader := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
+			ds := datastore.NewDatastore(t.Context(), datalayer.NewTestRuntime(t, time.Second)).
+				WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel)
+			require.NoError(t, ds.PoolSet(t.Context(), reader, newStaticSelectorPool()))
+
+			p := NewStaticSelectorDiscovery(StaticSelectorPluginType, poolGKNN)
+			p.Bind(ds, reader)
+			ext := &podExtractor{discovery: &p.discovery}
+
+			lbls := map[string]string{
+				"app":                       "vllm_v1",
+				podutil.LWSWorkerIndexLabel: "1",
+			}
+			if tc.lws {
+				lbls[podutil.LWSNameLabel] = "prefill"
+				lbls[podutil.LWSGroupIndexLabel] = "0"
+			}
+			makeDPPod := func(name, ip string) *corev1.Pod {
+				pod := fwkk8s.MakePod(name).Namespace(testNamespace).IP(ip).Labels(lbls).ReadyCondition().ObjRef()
+				pod.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}
+				return pod
+			}
+			oldPod := makeDPPod("old-w1", "10.0.0.1")
+			newPod := makeDPPod("new-w1", "10.0.0.2")
+
+			require.NoError(t, ext.Extract(t.Context(), addOrUpdateNotification(t, oldPod)))
+			require.Len(t, ds.PodList(datastore.AllPodsPredicate), 2)
+
+			removeOld := func() {
+				if tc.useEventDelete {
+					require.NoError(t, ext.Extract(t.Context(), deleteNotification(podGVK, testNamespace, oldPod.Name)))
+					return
+				}
+				termOld := fwkk8s.FromBase(oldPod).DeletionTimestamp().ReadyCondition().ObjRef()
+				require.NoError(t, ext.Extract(t.Context(), addOrUpdateNotification(t, termOld)))
+			}
+
+			if tc.newBeforeOld {
+				require.NoError(t, ext.Extract(t.Context(), addOrUpdateNotification(t, newPod)))
+				assert.Equal(t, tc.wantDuringOverlap, podAddresses(ds))
+				removeOld()
+			} else {
+				removeOld()
+				assert.Equal(t, tc.wantDuringOverlap, podAddresses(ds))
+				require.NoError(t, ext.Extract(t.Context(), addOrUpdateNotification(t, newPod)))
+			}
+
+			eps := ds.PodList(datastore.AllPodsPredicate)
+			assert.Len(t, eps, 2)
+			assert.Equal(t, tc.wantFinalAddresses, podAddresses(ds))
+			for _, ep := range eps {
+				assert.Equal(t, routing.DataParallelRankSpaceGlobal, ep.GetMetadata().RankSpace)
+			}
+		})
+	}
 }
 
 func TestPoolExtractor(t *testing.T) {

@@ -738,7 +738,9 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 		routing.KVCacheSourceHeader,
 		routing.LegacyKVCacheSourceHeaders[0],
 		routing.LegacyKVCacheSourceHeaders[1],
+		routing.DataParallelRankSpaceHeader,
 		routing.PrefillDataParallelRankHeader,
+		routing.PrefillDataParallelRankSpaceHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
 		routing.EndpointPinHeader,
@@ -770,7 +772,9 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 				routing.LegacyPrefillEndpointHeader: "10.0.0.1:8000",
 			},
 			wantRemoved: []string{
+				routing.DataParallelRankSpaceHeader,
 				routing.PrefillDataParallelRankHeader,
+				routing.PrefillDataParallelRankSpaceHeader,
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,
@@ -784,16 +788,19 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 		{
 			name: "prefill_rank_set_with_prefill_target",
 			headers: map[string]string{
-				routing.PrefillEndpointHeader:         "10.0.0.1:8000",
-				routing.LegacyPrefillEndpointHeader:   "10.0.0.1:8000",
-				routing.PrefillDataParallelRankHeader: "1",
+				routing.PrefillEndpointHeader:              "10.0.0.1:8000",
+				routing.LegacyPrefillEndpointHeader:        "10.0.0.1:8000",
+				routing.PrefillDataParallelRankHeader:      "1",
+				routing.PrefillDataParallelRankSpaceHeader: string(routing.DataParallelRankSpaceGlobal),
 			},
 			wantSet: map[string]string{
-				routing.PrefillEndpointHeader:         "10.0.0.1:8000",
-				routing.LegacyPrefillEndpointHeader:   "10.0.0.1:8000",
-				routing.PrefillDataParallelRankHeader: "1",
+				routing.PrefillEndpointHeader:              "10.0.0.1:8000",
+				routing.LegacyPrefillEndpointHeader:        "10.0.0.1:8000",
+				routing.PrefillDataParallelRankHeader:      "1",
+				routing.PrefillDataParallelRankSpaceHeader: string(routing.DataParallelRankSpaceGlobal),
 			},
 			wantRemoved: []string{
+				routing.DataParallelRankSpaceHeader,
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,
@@ -810,7 +817,9 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 			wantSet: map[string]string{routing.LegacyPrefillEndpointHeader: "10.0.0.1:8000"},
 			wantRemoved: []string{
 				routing.PrefillEndpointHeader,
+				routing.DataParallelRankSpaceHeader,
 				routing.PrefillDataParallelRankHeader,
+				routing.PrefillDataParallelRankSpaceHeader,
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
 				routing.DataParallelEndpointHeader,
@@ -1099,21 +1108,54 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 	t.Run("data_parallel_rank_header", func(t *testing.T) {
 		t.Parallel()
 		tests := []struct {
-			name     string
-			endpoint *fwkdl.EndpointMetadata
-			wantRank string
-			wantSet  bool
+			name           string
+			endpoint       *fwkdl.EndpointMetadata
+			inboundHeaders map[string]string
+			wantRank       string
+			wantSet        bool
+			wantRankSpace  string
+			wantRemove     bool
 		}{
 			{
-				name: "rank_by_header_sets_rank",
+				name: "rank_by_header_global_rank_space",
+				endpoint: &fwkdl.EndpointMetadata{
+					Address:      "10.0.0.1",
+					Port:         "8000",
+					RankIndex:    3,
+					RankByHeader: true,
+					RankSpace:    routing.DataParallelRankSpaceGlobal,
+				},
+				wantRank:      "3",
+				wantSet:       true,
+				wantRankSpace: string(routing.DataParallelRankSpaceGlobal),
+			},
+			{
+				name: "rank_by_header_local_rank_space",
+				endpoint: &fwkdl.EndpointMetadata{
+					Address:      "10.0.0.1",
+					Port:         "8000",
+					RankIndex:    1,
+					RankByHeader: true,
+					RankSpace:    routing.DataParallelRankSpaceLocal,
+				},
+				wantRank:      "1",
+				wantSet:       true,
+				wantRankSpace: string(routing.DataParallelRankSpaceLocal),
+			},
+			{
+				name: "rank_by_header_empty_rank_space",
 				endpoint: &fwkdl.EndpointMetadata{
 					Address:      "10.0.0.1",
 					Port:         "8000",
 					RankIndex:    3,
 					RankByHeader: true,
 				},
-				wantRank: "3",
-				wantSet:  true,
+				inboundHeaders: map[string]string{
+					routing.DataParallelRankSpaceHeader: string(routing.DataParallelRankSpaceGlobal),
+				},
+				wantRank:   "3",
+				wantSet:    true,
+				wantRemove: true,
 			},
 			{
 				name: "without_marker_leaves_rank_unset",
@@ -1122,7 +1164,11 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 					Port:      "8001",
 					RankIndex: 1,
 				},
-				wantSet: false,
+				inboundHeaders: map[string]string{
+					routing.DataParallelRankSpaceHeader: string(routing.DataParallelRankSpaceLocal),
+				},
+				wantSet:    false,
+				wantRemove: true,
 			},
 		}
 
@@ -1133,10 +1179,12 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 				sess := NewSession(ctx, SessionDeps{Director: &mockRequestDirector{endpoint: tc.endpoint}})
 				defer sess.Close(ctx)
 
+				headers := map[string]string{":method": http.MethodGet, ":path": reqcommon.PathModels}
+				maps.Copy(headers, tc.inboundHeaders)
 				action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
 					Method:  http.MethodGet,
 					Path:    reqcommon.PathModels,
-					Headers: map[string]string{":method": http.MethodGet, ":path": reqcommon.PathModels},
+					Headers: headers,
 				})
 				require.NoError(t, err)
 				require.NotNil(t, action.Decision)
@@ -1147,6 +1195,13 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 				if tc.wantSet {
 					assert.Equal(t, tc.wantRank, gotRank)
 					assert.Equal(t, tc.wantRank, gotOverride)
+				}
+				if tc.wantRankSpace != "" {
+					assert.Equal(t, tc.wantRankSpace, action.Decision.HeaderMutations.Set[routing.DataParallelRankSpaceHeader])
+					assert.NotContains(t, action.Decision.HeaderMutations.Remove, routing.DataParallelRankSpaceHeader)
+				} else {
+					assert.NotContains(t, action.Decision.HeaderMutations.Set, routing.DataParallelRankSpaceHeader)
+					assert.Equal(t, tc.wantRemove, slices.Contains(action.Decision.HeaderMutations.Remove, routing.DataParallelRankSpaceHeader))
 				}
 			})
 		}

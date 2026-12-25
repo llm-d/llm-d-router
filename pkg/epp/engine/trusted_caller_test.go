@@ -172,10 +172,12 @@ func TestSessionTrustedCaller_EndToEndBodyAndRoutingHeaders(t *testing.T) {
 			defer sess.Close(ctx)
 
 			headers := map[string]string{
-				":method":                                http.MethodPost,
-				":path":                                  reqcommon.PathChatCompletions,
-				reqcommon.DisaggregatedRevisionHeaderKey: revision,
-				routing.PrefillEndpointHeader:            "10.9.9.9:8000",
+				":method":                                  http.MethodPost,
+				":path":                                    reqcommon.PathChatCompletions,
+				reqcommon.DisaggregatedRevisionHeaderKey:   revision,
+				routing.PrefillEndpointHeader:              "10.9.9.9:8000",
+				routing.DataParallelRankSpaceHeader:        string(routing.DataParallelRankSpaceGlobal),
+				routing.PrefillDataParallelRankSpaceHeader: string(routing.DataParallelRankSpaceLocal),
 			}
 			if tc.unsanitized {
 				headers[reqcommon.UnsanitizedBodyHeaderKey] = "true"
@@ -199,6 +201,10 @@ func TestSessionTrustedCaller_EndToEndBodyAndRoutingHeaders(t *testing.T) {
 			require.NotNil(t, screener.seenHeaders)
 			assert.NotContains(t, screener.seenHeaders, routing.PrefillEndpointHeader)
 			assert.Contains(t, decision.HeaderMutations.Remove, routing.PrefillEndpointHeader)
+			assert.NotContains(t, screener.seenHeaders, routing.DataParallelRankSpaceHeader)
+			assert.Contains(t, decision.HeaderMutations.Remove, routing.DataParallelRankSpaceHeader)
+			assert.NotContains(t, screener.seenHeaders, routing.PrefillDataParallelRankSpaceHeader)
+			assert.Contains(t, decision.HeaderMutations.Remove, routing.PrefillDataParallelRankSpaceHeader)
 
 			if tc.wantBodyPreserved {
 				assert.Nil(t, decision.MutatedBody)

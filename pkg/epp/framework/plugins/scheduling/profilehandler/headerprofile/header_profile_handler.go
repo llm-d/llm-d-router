@@ -310,5 +310,8 @@ func (h *HeaderProfileHandler) ResponseHeader(_ context.Context, request *fwksch
 	if targetEndpoint != nil && (served == "" || served == targetHostPort) &&
 		(targetEndpoint.RankByHeader || h.reportPrefillRank) && targetEndpoint.RankIndex >= 0 {
 		response.Headers[routing.PrefillDataParallelRankHeader] = strconv.Itoa(targetEndpoint.RankIndex)
+		if targetEndpoint.RankByHeader && targetEndpoint.RankSpace != "" {
+			response.Headers[routing.PrefillDataParallelRankSpaceHeader] = string(targetEndpoint.RankSpace)
+		}
 	}
 }

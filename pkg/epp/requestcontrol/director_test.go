@@ -5570,6 +5570,90 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 		assert.Equal(t, "kept", got.Request.Headers["x-plugin-header"])
 	})
 
+	t.Run("rank_space_header_emitted_and_tamper_resistant", func(t *testing.T) {
+		endpointWithSpace := func(name string, rank int, byHeader bool, space routing.DataParallelRankSpace) fwksched.Endpoint {
+			meta := &fwkdl.EndpointMetadata{
+				ID:           types.NamespacedName{Name: name, Namespace: "default"},
+				Address:      "10.0.0.1",
+				Port:         "8000",
+				RankIndex:    rank,
+				RankByHeader: byHeader,
+				RankSpace:    space,
+			}
+			return &fwksched.ScoredEndpoint{Endpoint: fwksched.NewEndpoint(meta, nil, nil)}
+		}
+		tests := []struct {
+			name      string
+			ep        fwksched.Endpoint
+			pluginMod func(*fwksched.InferenceRequest)
+			wantSpace string
+		}{
+			{
+				name:      "global_rank_space",
+				ep:        endpointWithSpace("pod-rank-0", 2, true, routing.DataParallelRankSpaceGlobal),
+				wantSpace: string(routing.DataParallelRankSpaceGlobal),
+			},
+			{
+				name:      "local_rank_space",
+				ep:        endpointWithSpace("pod-rank-1", 1, true, routing.DataParallelRankSpaceLocal),
+				wantSpace: string(routing.DataParallelRankSpaceLocal),
+			},
+			{
+				name: "plugin_override_reverted_by_director",
+				ep:   endpointWithSpace("pod-rank-0", 2, true, routing.DataParallelRankSpaceGlobal),
+				pluginMod: func(r *fwksched.InferenceRequest) {
+					r.Headers[routing.DataParallelRankSpaceHeader] = string(routing.DataParallelRankSpaceLocal)
+				},
+				wantSpace: string(routing.DataParallelRankSpaceGlobal),
+			},
+			{
+				name: "plugin_delete_restored_by_director",
+				ep:   endpointWithSpace("pod-rank-1", 1, true, routing.DataParallelRankSpaceLocal),
+				pluginMod: func(r *fwksched.InferenceRequest) {
+					delete(r.Headers, routing.DataParallelRankSpaceHeader)
+				},
+				wantSpace: string(routing.DataParallelRankSpaceLocal),
+			},
+			{
+				name: "empty_rank_space_removes_header",
+				ep:   endpointWithSpace("pod-rank-1", 1, true, ""),
+				pluginMod: func(r *fwksched.InferenceRequest) {
+					r.Headers[routing.DataParallelRankSpaceHeader] = string(routing.DataParallelRankSpaceGlobal)
+				},
+				wantSpace: "",
+			},
+			{
+				name: "non_rank_endpoint_removes_header",
+				ep:   endpointWithSpace("plain", 0, false, ""),
+				pluginMod: func(r *fwksched.InferenceRequest) {
+					r.Headers[routing.DataParallelRankSpaceHeader] = string(routing.DataParallelRankSpaceGlobal)
+				},
+				wantSpace: "",
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := NewConfig()
+				if tc.pluginMod != nil {
+					cfg = cfg.WithPreRequestPlugins(&mockPreRequestPlugin{name: "tamper", modifyFn: tc.pluginMod})
+				}
+				dir := &Director{requestControlPlugins: *cfg}
+				headers := map[string]string{}
+				reqCtx := &RequestContext{
+					Request:           &Request{Headers: headers},
+					SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req", Headers: headers},
+				}
+				got, err := dir.prepareRequest(ctx, reqCtx, result(tc.ep))
+				require.NoError(t, err)
+				if tc.wantSpace == "" {
+					assert.NotContains(t, got.Request.Headers, routing.DataParallelRankSpaceHeader)
+				} else {
+					assert.Equal(t, tc.wantSpace, got.Request.Headers[routing.DataParallelRankSpaceHeader])
+				}
+			})
+		}
+	})
+
 	// Secondary profiles (such as encode fan-out) must not repeat the same host:port
 	// when multiple ranks of one pod are selected.
 	t.Run("secondary profile deduplicates colocated rank endpoints by address", func(t *testing.T) {

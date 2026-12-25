@@ -57,12 +57,20 @@ const (
 	// for a model server that runs several ranks behind one port.
 	DataParallelRankHeader = "x-data-parallel-rank"
 
+	// DataParallelRankSpaceHeader declares the coordinate space ("local" or "global")
+	// of the rank carried by DataParallelRankHeader.
+	DataParallelRankSpaceHeader = "x-llm-d-data-parallel-rank-space"
+
 	// PrefillDataParallelRankHeader carries the data-parallel rank of the Prefill worker
 	// in PrefillEndpointHeader: on requests to the sidecar when the Prefill worker is a
 	// rank endpoint (or port-per-rank with reportPrefillRank enabled), or NoDataParallelRank
 	// when only the Decode worker is a rank endpoint; and on prefill responses to the
 	// coordinator so it can set disagg_prefill_dp_rank on the decode request.
 	PrefillDataParallelRankHeader = "x-llm-d-prefiller-data-parallel-rank"
+
+	// PrefillDataParallelRankSpaceHeader declares the coordinate space ("local" or "global")
+	// of the rank carried by PrefillDataParallelRankHeader.
+	PrefillDataParallelRankSpaceHeader = "x-llm-d-prefiller-data-parallel-rank-space"
 
 	// NoDataParallelRank tells the sidecar to remove DataParallelRankHeader from
 	// the prefill request when only the decode worker is a rank endpoint.
@@ -149,6 +157,32 @@ func ParseHostPort(value string) (string, int, bool) {
 func RankPort(base, rank int) (int, bool) {
 	port := base + rank
 	return port, rank >= 0 && IsTCPPort(port)
+}
+
+// DataParallelRankSpace identifies the coordinate space of a data-parallel rank
+// carried by DataParallelRankHeader or PrefillDataParallelRankHeader.
+type DataParallelRankSpace string
+
+const (
+	// DataParallelRankSpaceLocal indicates pod-local ranks [0, data_parallel_size_local),
+	// assigned when the EPP starts every pod at rank 0 (no start-rank label).
+	DataParallelRankSpaceLocal DataParallelRankSpace = "local"
+
+	// DataParallelRankSpaceGlobal indicates group-wide global ranks [startRank, startRank+N),
+	// assigned when the EPP derives startRank from a start-rank label or explicit global config.
+	DataParallelRankSpaceGlobal DataParallelRankSpace = "global"
+)
+
+// ParseDataParallelRankSpace parses a trimmed, case-insensitive rank space token.
+func ParseDataParallelRankSpace(raw string) (DataParallelRankSpace, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(DataParallelRankSpaceLocal):
+		return DataParallelRankSpaceLocal, true
+	case string(DataParallelRankSpaceGlobal):
+		return DataParallelRankSpaceGlobal, true
+	default:
+		return "", false
+	}
 }
 
 // ParseDataParallelRank parses a non-negative integer data-parallel rank from

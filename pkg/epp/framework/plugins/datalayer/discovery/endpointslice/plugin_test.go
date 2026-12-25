@@ -34,9 +34,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	podutil "github.com/llm-d/llm-d-router/pkg/epp/util/pod"
 )
 
 const (
@@ -557,8 +559,8 @@ func TestDataParallelRanks(t *testing.T) {
 		if m.Address != "2001:db8::20" || m.Port != "9080" || m.MetricsHost != "[2001:db8::20]:9080" {
 			t.Errorf("rank %d: unexpected address/port/metricsHost: %+v", rank, m)
 		}
-		if m.RankIndex != rank || !m.RankByHeader {
-			t.Errorf("rank %d: got RankIndex=%d RankByHeader=%v, want %d/true", rank, m.RankIndex, m.RankByHeader, rank)
+		if m.RankIndex != rank || !m.RankByHeader || m.RankSpace != routing.DataParallelRankSpaceLocal {
+			t.Errorf("rank %d: got RankIndex=%d RankByHeader=%v RankSpace=%q, want %d/true/%q", rank, m.RankIndex, m.RankByHeader, m.RankSpace, rank, routing.DataParallelRankSpaceLocal)
 		}
 		if m.Labels["llm-d.ai/role"] != "decode" {
 			t.Errorf("rank %d: labels = %v", rank, m.Labels)
@@ -693,8 +695,8 @@ func TestDataParallelStartRankLabel(t *testing.T) {
 			t.Errorf("localRank %d: Name = %q, want %q", localRank, m.Name, testService+".d1")
 		}
 		wantRank := 4 + localRank
-		if m.RankIndex != wantRank || !m.RankByHeader {
-			t.Errorf("localRank %d: got RankIndex=%d RankByHeader=%v, want %d/true", localRank, m.RankIndex, m.RankByHeader, wantRank)
+		if m.RankIndex != wantRank || !m.RankByHeader || m.RankSpace != routing.DataParallelRankSpaceGlobal {
+			t.Errorf("localRank %d: got RankIndex=%d RankByHeader=%v RankSpace=%q, want %d/true/%q", localRank, m.RankIndex, m.RankByHeader, m.RankSpace, wantRank, routing.DataParallelRankSpaceGlobal)
 		}
 	}
 
@@ -769,6 +771,225 @@ func TestDataParallelStartRankLabelSkipsMultiEndpointSlice(t *testing.T) {
 	h.apply(sOneUsable)
 	if got := h.n.len(); got != 4 {
 		t.Fatalf("single usable endpoint remaining: endpoints = %d, want 4", got)
+	}
+}
+
+func TestDataParallelStartRankOverlapSameGroup(t *testing.T) {
+	p := testParams
+	p.DataParallelStartRankLabel = podutil.LWSWorkerIndexLabel
+	h := start(t, p)
+
+	sA := slice("model-server-a", "d0", "2001:db8::20", true, map[string]string{
+		podutil.LWSNameLabel:        "prefill",
+		podutil.LWSGroupIndexLabel:  "0",
+		podutil.LWSWorkerIndexLabel: "0",
+	})
+	sA.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "4"}
+
+	// worker-index=1 * 2 = 2..3, overlapping sA's 0..3 in the same LWS group.
+	sB := slice("model-server-b", "d1", "2001:db8::21", true, map[string]string{
+		podutil.LWSNameLabel:        "prefill",
+		podutil.LWSGroupIndexLabel:  "0",
+		podutil.LWSWorkerIndexLabel: "1",
+	})
+	sB.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}
+
+	h.apply(sA)
+	h.apply(sB)
+	if got := h.n.len(); got != 4 {
+		t.Fatalf("overlapping same-group slices: endpoints = %d, want 4", got)
+	}
+}
+
+func TestDataParallelStartRankIndependentLWSGroups(t *testing.T) {
+	p := testParams
+	p.DataParallelStartRankLabel = podutil.LWSWorkerIndexLabel
+	h := start(t, p)
+
+	sA := slice("model-server-g0", "g0-w0", "2001:db8::20", true, map[string]string{
+		podutil.LWSNameLabel:        "prefill",
+		podutil.LWSGroupIndexLabel:  "0",
+		podutil.LWSWorkerIndexLabel: "0",
+	})
+	sA.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "4"}
+
+	sB := slice("model-server-g1", "g1-w0", "2001:db8::21", true, map[string]string{
+		podutil.LWSNameLabel:        "prefill",
+		podutil.LWSGroupIndexLabel:  "1",
+		podutil.LWSWorkerIndexLabel: "0",
+	})
+	sB.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "4"}
+
+	h.apply(sA)
+	h.apply(sB)
+	if got := h.n.len(); got != 8 {
+		t.Fatalf("independent LWS groups: endpoints = %d, want 8", got)
+	}
+}
+
+func TestDataParallelStartRankNonLWSAllowsIdenticalStartRank(t *testing.T) {
+	t.Parallel()
+	p := testParams
+	p.DataParallelStartRankLabel = "dp-index"
+	h := start(t, p)
+
+	sA := slice("model-server-a", "d0", "2001:db8::20", true, map[string]string{"dp-index": "1"})
+	sA.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}
+	sB := slice("model-server-b", "d1", "2001:db8::21", true, map[string]string{"dp-index": "1"})
+	sB.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}
+
+	h.apply(sA, sB)
+	if got := h.n.len(); got != 4 {
+		t.Fatalf("non-LWS identical start-rank slices: endpoints = %d, want 4", got)
+	}
+	for _, host := range []string{"d0", "d1"} {
+		for localRank := range 2 {
+			id := types.NamespacedName{Namespace: testNamespace, Name: fmt.Sprintf("%s.%s-rank-%d", testService, host, localRank)}
+			m := h.n.get(id)
+			if m == nil || m.RankSpace != routing.DataParallelRankSpaceGlobal {
+				t.Fatalf("endpoint %s = %+v, want global rank space", id, m)
+			}
+		}
+	}
+}
+
+type eventOrderNotifier struct {
+	mu     sync.Mutex
+	state  map[types.NamespacedName]*fwkdl.EndpointMetadata
+	events []string
+	dups   []int
+}
+
+func (n *eventOrderNotifier) Upsert(m *fwkdl.EndpointMetadata) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.state[m.ID] = m
+	n.events = append(n.events, "upsert:"+m.ID.Name)
+	seen := make(map[int]struct{}, len(n.state))
+	for _, ep := range n.state {
+		if !ep.RankByHeader || ep.RankSpace != routing.DataParallelRankSpaceGlobal {
+			continue
+		}
+		if _, dup := seen[ep.RankIndex]; dup {
+			n.dups = append(n.dups, ep.RankIndex)
+		}
+		seen[ep.RankIndex] = struct{}{}
+	}
+}
+
+func (n *eventOrderNotifier) Delete(id types.NamespacedName) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	delete(n.state, id)
+	n.events = append(n.events, "delete:"+id.Name)
+}
+
+func TestDataParallelStartRankHandoffDeletesBeforeUpserts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		terminate bool
+	}{
+		{name: "event_delete", terminate: false},
+		{name: "terminating_update", terminate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := testParams
+			p.DataParallelStartRankLabel = podutil.LWSWorkerIndexLabel
+			d, err := newEndpointSliceDiscovery("test", p)
+			if err != nil {
+				t.Fatalf("newEndpointSliceDiscovery: %v", err)
+			}
+			reg := &recordingRegistrar{}
+			if err := d.RegisterDependencies(reg); err != nil {
+				t.Fatalf("RegisterDependencies: %v", err)
+			}
+			ext := reg.registrations[0].Extractor.(fwkdl.NotificationExtractor)
+			n := &eventOrderNotifier{state: make(map[types.NamespacedName]*fwkdl.EndpointMetadata)}
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			go func() { _ = d.Start(ctx, n) }()
+			<-d.started
+
+			send := func(kind fwkdl.EventType, s *discoveryv1.EndpointSlice) {
+				obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(s)
+				if err != nil {
+					t.Fatalf("ToUnstructured: %v", err)
+				}
+				if err := ext.Extract(t.Context(), fwkdl.NotificationEvent{Type: kind, Object: &unstructured.Unstructured{Object: obj}}); err != nil {
+					t.Fatalf("Extract: %v", err)
+				}
+			}
+
+			lbls := map[string]string{
+				podutil.LWSNameLabel:        "prefill",
+				podutil.LWSGroupIndexLabel:  "0",
+				podutil.LWSWorkerIndexLabel: "1",
+			}
+			mOld := slice("model-server-m-old", "m-old", "2001:db8::20", true, lbls)
+			mOld.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}
+			zNew := slice("model-server-z-new", "z-new", "2001:db8::21", true, lbls)
+			zNew.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}
+
+			send(fwkdl.EventAddOrUpdate, mOld)
+			send(fwkdl.EventAddOrUpdate, zNew)
+
+			n.mu.Lock()
+			n.events = nil
+			n.dups = nil
+			n.mu.Unlock()
+
+			if tc.terminate {
+				term := mOld.DeepCopy()
+				term.Endpoints[0].Conditions.Terminating = ptr.To(true)
+				send(fwkdl.EventAddOrUpdate, term)
+			} else {
+				send(fwkdl.EventDelete, mOld)
+			}
+
+			n.mu.Lock()
+			events := append([]string(nil), n.events...)
+			dups := append([]int(nil), n.dups...)
+			finalLen := len(n.state)
+			n.mu.Unlock()
+
+			if len(dups) != 0 {
+				t.Fatalf("observed duplicate global ranks during handoff: %v", dups)
+			}
+			if finalLen != 2 {
+				t.Fatalf("final endpoints = %d, want 2", finalLen)
+			}
+			wantEvents := []string{
+				"delete:" + testService + ".m-old-rank-0",
+				"delete:" + testService + ".m-old-rank-1",
+				"upsert:" + testService + ".z-new-rank-0",
+				"upsert:" + testService + ".z-new-rank-1",
+			}
+			if len(events) != len(wantEvents) {
+				t.Fatalf("events = %v, want %v", events, wantEvents)
+			}
+			for i := range wantEvents {
+				if events[i] != wantEvents[i] {
+					t.Fatalf("events = %v, want %v", events, wantEvents)
+				}
+			}
+		})
+	}
+}
+
+func TestSameEndpoint_DetectsRankSpaceChange(t *testing.T) {
+	a := &fwkdl.EndpointMetadata{
+		Name: "svc.d0", Address: "10.0.0.1", Port: "8000", MetricsHost: "10.0.0.1:8000",
+		RankIndex: 0, RankByHeader: true, RankSpace: routing.DataParallelRankSpaceLocal,
+	}
+	b := a.Clone()
+	if !sameEndpoint(a, b) {
+		t.Fatal("identical endpoints compared unequal")
+	}
+	b.RankSpace = routing.DataParallelRankSpaceGlobal
+	if sameEndpoint(a, b) {
+		t.Fatal("endpoints with different RankSpace compared equal")
 	}
 }
 
