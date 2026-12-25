@@ -48,9 +48,14 @@ type lookaheadHarness struct {
 
 func newLookaheadHarness(t *testing.T, ctx context.Context) *lookaheadHarness {
 	t.Helper()
+	return newLookaheadHarnessWithCanonicalBlock(t, ctx, lookaheadBlockSize)
+}
+
+func newLookaheadHarnessWithCanonicalBlock(t *testing.T, ctx context.Context, canonicalBlockSize int) *lookaheadHarness {
+	t.Helper()
 
 	tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
-		BlockSizeTokens: lookaheadBlockSize,
+		BlockSizeTokens: canonicalBlockSize,
 		HashSeed:        "test",
 	})
 	require.NoError(t, err)
@@ -259,4 +264,46 @@ func TestVLLMWithoutLookaheadKeepsPlainKeys(t *testing.T) {
 	plain, err := h.tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, seqTokens(1, 8), lookaheadModel, nil)
 	require.NoError(t, err)
 	require.Equal(t, 2, h.matchedBlocks(t, ctx, plain))
+}
+
+// vLLM sends group_idx on every store. A lookahead block smaller than the
+// canonical block is still a whole bigram page, so its store is indexed and
+// its children resolve their parent.
+func TestVLLMLookaheadGroupStoreSmallerThanCanonicalBlock(t *testing.T) {
+	ctx := context.Background()
+	h := newLookaheadHarnessWithCanonicalBlock(t, ctx, 4*lookaheadBlockSize)
+
+	parent := lookaheadStored([]uint64{100}, nil, seqTokens(1, 4), [][]uint32{{5}})
+	child := lookaheadStored([]uint64{101}, uint64(100), seqTokens(5, 8), [][]uint32{{9}})
+	for _, event := range []map[string]any{parent, child} {
+		event["group_idx"] = 0
+		event["kv_cache_spec_kind"] = "full_attention"
+	}
+	h.publish(t, ctx, parent, child)
+
+	require.True(t, h.indexer.CacheFormat(lookaheadPod).LookaheadHashed)
+	keys := h.requestKeys(t, ctx, seqTokens(1, 9), nil)
+	require.Len(t, keys, 2)
+	require.Equal(t, 2, h.matchedBlocks(t, ctx, keys))
+}
+
+// LMCache's connectors publish stores without lookahead_token_ids. One of them
+// on a pod whose engine hashes lookahead tokens leaves the pod's format alone,
+// so the engine's own blocks keep matching.
+func TestVLLMLookaheadFormatSurvivesPlainStore(t *testing.T) {
+	ctx := context.Background()
+	h := newLookaheadHarness(t, ctx)
+
+	h.publish(t, ctx, lookaheadStored([]uint64{100, 101}, nil, seqTokens(1, 8), [][]uint32{{5}, {9}}))
+	for i, medium := range []string{"CPU", "GPU"} {
+		plain := lookaheadStored([]uint64{uint64(900 + i)}, nil, seqTokens(201, 204), nil)
+		delete(plain, "lookahead_token_ids")
+		plain["medium"] = medium
+		h.publish(t, ctx, plain)
+	}
+
+	require.True(t, h.indexer.CacheFormat(lookaheadPod).LookaheadHashed)
+	keys := h.requestKeys(t, ctx, seqTokens(1, 9), nil)
+	require.Len(t, keys, 2)
+	require.Equal(t, 2, h.matchedBlocks(t, ctx, keys))
 }
