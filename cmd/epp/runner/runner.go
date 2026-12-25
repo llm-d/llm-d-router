@@ -707,11 +707,29 @@ func resolveEnvDefaults(opts *runserver.Options) {
 
 func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
 	resolveEnvDefaults(opts)
-	return engine.ValidateConfig(ctx, opts.Config,
+	if err := engine.ValidateConfig(ctx, opts.Config,
 		engine.WithLogger(setupLog),
 		engine.WithRawConfig(r.rawConfigResult(rawConfig)),
 		engine.WithRequestControlConfig(r.requestControlConfig),
-	)
+	); err != nil {
+		return err
+	}
+	if _, mode, err := engine.SelectDiscovery(&opts.Config, rawConfig); err == nil && mode == engine.RunModeNonK8s {
+		return validateFileDiscoveryFlags(opts)
+	}
+	return nil
+}
+
+// validateFileDiscoveryFlags rejects flags whose HTTP endpoints would be served
+// without metrics-endpoint authentication by the standalone metrics server.
+func validateFileDiscoveryFlags(opts *runserver.Options) error {
+	if opts.EnableSchedulingCapture {
+		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-scheduling-capture")
+	}
+	if opts.SchedulingDecisionsHistory > 0 {
+		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server serves the decision endpoint without metrics-endpoint authentication", "scheduling-decisions-history")
+	}
+	return nil
 }
 
 // runWithFileDiscovery runs the EPP in engine.RunModeNonK8s: it builds the EPP
@@ -720,25 +738,11 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 // SIGTERM starts GracefulStop immediately, without a DrainTimeout window or
 // readiness draining. Only already-open streams finish.
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
-	// The standalone metrics server serves its handlers without the
-	// metrics-endpoint authentication and authorization filters, and the
-	// capture endpoints start captures and serve request IDs, so the flag is
-	// refused rather than served unauthenticated.
-	if opts.EnableSchedulingCapture {
-		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-scheduling-capture")
+	if err := validateFileDiscoveryFlags(opts); err != nil {
+		return err
 	}
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.stopServing()
-
-	// The standalone metrics server serves its handlers without the
-	// metrics-endpoint authentication and authorization filters, and a
-	// scheduling decision exposes request IDs and model names, so decision
-	// history is refused here rather than served unauthenticated.
-	if opts.SchedulingDecisionsHistory > 0 {
-		err := fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server serves the decision endpoint without metrics-endpoint authentication", "scheduling-decisions-history")
-		setupLog.Error(err, "Failed to start EPP")
-		return err
-	}
 
 	if opts.EnablePprof {
 		setPprofProfileRates(opts)
