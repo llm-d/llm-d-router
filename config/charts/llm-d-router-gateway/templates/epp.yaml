@@ -1,4 +1,4 @@
-{{- /* Called on each side of validations.epp: a non-map router.proxy reaches a raw index error inside it, and a map has to reach the priorityRouting migration there first. */ -}}
+{{- /* validations.epp cannot read a router.proxy that is not a map, so reject that first. A map is checked after it, so priorityRouting migration errors come first. */ -}}
 {{- if not (kindIs "map" ((.Values.router | default dict).proxy | default dict)) }}
 {{ include "llm-d-router.validations.gateway.proxy" $ }}
 {{- end }}

@@ -193,9 +193,7 @@ ServiceMonitor that reads it must use this helper.
 
 {{/*
 Headless Service for Envoy endpoint discovery: active-active EPP pods, or the EPP of one coordinator
-role. Only the standalone chart renders the Envoy proxy that reads it, so the Envoy case is scoped to
-that chart and reads router.proxy from the values, because llm-d-router.proxy merges the preset and
-round-trips YAML to answer for one key.
+role. Reads router.proxy directly, because llm-d-router.proxy merges the whole preset.
 */}}
 {{- define "llm-d-router.proxy.discoveryServiceName" -}}
 {{- if (.Values.router.coordinator | default dict).eppRole -}}

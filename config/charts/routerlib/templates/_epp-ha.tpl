@@ -178,8 +178,8 @@ from the stored release values rather than carrying one forward into the next up
 {{- end -}}
 {{- if ne $mode "priority-routing" -}}
   {{- /*
-  A chart that takes no count for these reads them without multiReplicaSizing, which asks for a whole
-  number of at least 1: a count it accepted would be rejected as an unsupported key anyway.
+  The gateway chart supports no count here, so skip multiReplicaSizing: it would ask for a count of
+  at least 1, which the chart then rejects.
   */ -}}
   {{- if not $standalone -}}
     {{- $pr := include "llm-d-router.priorityRouting.values" . | fromYaml -}}
