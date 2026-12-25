@@ -90,6 +90,7 @@ var (
 	_ flowcontrol.SaturationDetector         = &Detector{}
 	_ flowcontrol.DispatchReservationTracker = &Detector{}
 	_ flowcontrol.PeerDemandConsumer         = &Detector{}
+	_ flowcontrol.MetricsStalenessReporter   = &Detector{}
 	_ fwkplugin.ConsumerPlugin               = &Detector{}
 )
 
