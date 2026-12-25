@@ -106,6 +106,19 @@ With `syncCrossReplicaState: true`, each EPP publishes its last scrape of an end
 
 An applied scrape is dated on the receiving EPP's clock: its first arrival minus the age it had when it was published. The publishing EPP measures that age, so clock skew between replicas has no effect. The date is later than the real scrape by the time the value spent in transit. Publishing a scrape again does not change its date, so the metrics go stale once their publisher stops scraping. An EPP that starts after that can date an old scrape too late, by up to a second or half its age.
 
+### One scrape per endpoint
+
+With `syncCrossReplicaState: true` and peer discovery (`dataLayer.discovery.peers`), the EPPs also split the scrapes between them: one EPP scrapes each `/metrics` URL, instead of all of them. A rendezvous hash of the URL ranks the EPPs, and the first one scrapes it. Every other EPP leaves the URL to those that rank before it, until the last scrape it got from them is older than the fallback time:
+
+    max(2 * scrape interval, scrape interval + 2 * dataLayer.crossReplica.syncInterval)
+
+That is 450ms at the default intervals (50ms and 200ms), and 100ms at the `20ms` that the Helm charts set for `p2p-syncer`. When the first EPP dies, the second one replaces it at the full rate, and the others follow the second. An EPP that gets nothing from those before it scrapes for itself, for example while the replicas run different engine configs.
+
+-   All extractors of the data source have to share their scrapes. If another extractor is bound to it, every EPP scrapes every endpoint.
+-   Startup and `--validate-config` fail if `--metrics-staleness-threshold`, or the `metricsStalenessThreshold` of a `utilization-detector` or `utilization-filter`, is not above the fallback time. `utilization-detector` defaults to `200ms`. Leave some room above it: a scrape that arrives is applied at the next sync, so metrics get about as old as the fallback time while nothing fails, and one scrape interval older when an EPP dies.
+-   Only the EPP that scrapes an engine sees at once that it stops answering. The others poll it after the fallback time, and an `endpoint-health-filter` whose `pollSource` is this source counts their failures from then on.
+-   `llm_d_epp_datalayer_polls_total` counts the polls that an EPP made itself.
+
 ## Configuration
 
 The plugin config supports:
@@ -113,7 +126,7 @@ The plugin config supports:
 -   `engineLabelKey`: The Pod label key used to identify the engine type. Defaults to `llm-d.ai/engine-type`.
 -   `defaultEngine`: The engine type to use if the label is missing. Defaults to `vllm`.
 -   `filterByRank`: Filter scraped families to each endpoint's `RankIndex` by `rankLabelName`, even when endpoints use distinct ports. Defaults to `false`. Set to `true` when multi-port ranks share one scraped `/metrics` port.
--   `syncCrossReplicaState`: Publish the metrics this replica scrapes to the other EPP replicas and apply theirs, when `dataLayer.crossReplica` names a syncer. Defaults to `false`. See [Scrapes shared between EPP replicas](#scrapes-shared-between-epp-replicas).
+-   `syncCrossReplicaState`: Publish the metrics this replica scrapes to the other EPP replicas and apply theirs, when `dataLayer.crossReplica` names a syncer. With peer discovery, one replica scrapes each endpoint. Defaults to `false`. See [Scrapes shared between EPP replicas](#scrapes-shared-between-epp-replicas) and [One scrape per endpoint](#one-scrape-per-endpoint).
 -   `engineConfigs`: A list of engine-specific metric specifications.
     Each engineConfig can set `rankLabelName`, the label naming the data-parallel rank of a series (see [Families with several series](#families-with-several-series)).
     Each engineConfig can include `customMetrics` entries.

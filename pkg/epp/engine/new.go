@@ -32,6 +32,7 @@ import (
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
+	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -361,8 +362,14 @@ func instantiateAndCheckConfig(
 		if eppConfig.FlowControlConfig != nil {
 			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
 		}
-		if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
+		peers, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer)
+		if err != nil {
 			return nil, err
+		}
+		if peers != nil {
+			if err := loader.ValidateScrapeSharding(handle, eppConfig.DataConfig, cfg.MetricsStalenessThreshold); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if da.mode == RunModeNonK8s {

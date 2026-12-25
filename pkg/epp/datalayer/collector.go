@@ -165,6 +165,12 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 				if ctx.Err() != nil {
 					return
 				}
+				if errors.Is(err, fwkdl.ErrPollSkipped) {
+					// No poll to count. The endpoint answers another replica, so an
+					// earlier failure run of this one is over.
+					statuses[i].record(ep, nil, end)
+					continue
+				}
 				tn := disp.TypedName()
 				metrics.RecordDataLayerPoll(tn.Type, pollOutcome(err, timedOut), end.Sub(start))
 				if err != nil {

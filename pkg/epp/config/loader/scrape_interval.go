@@ -17,15 +17,21 @@ limitations under the License.
 package loader
 
 import (
+	"cmp"
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/go-logr/logr"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 )
 
@@ -63,4 +69,48 @@ func warnStaleScrapeIntervals(handle fwkplugin.Handle, dataConfig *datalayer.Con
 
 func isCoreMetricsExtractor(p fwkplugin.Plugin) bool {
 	return p.TypedName().Type == extractormetrics.MetricsExtractorType
+}
+
+// chartSyncInterval is the syncInterval that the Helm charts set for p2p-syncer.
+const chartSyncInterval = 20 * time.Millisecond
+
+// ValidateScrapeSharding rejects staleness thresholds that are not above the
+// fallback time of a sharded source. Up to that age a replica relies on the
+// scrapes of its peers, so a lower threshold would mark healthy endpoints stale,
+// and by default utilization-detector counts those as saturated. Call it when
+// peer discovery is configured: a replica without peers scrapes every endpoint.
+func ValidateScrapeSharding(handle fwkplugin.Handle, dataConfig *datalayer.Config, metricsStalenessThreshold time.Duration) error {
+	sharded := datalayer.ShardedSources(dataConfig, handle.RefreshMetricsInterval())
+	if len(sharded) == 0 {
+		return nil
+	}
+	src := slices.MaxFunc(sharded, func(a, b datalayer.ShardedSource) int { return cmp.Compare(a.Fallback(), b.Fallback()) })
+	var errs []error
+	check := func(setting string, threshold time.Duration) {
+		if threshold > src.Fallback() {
+			return
+		}
+		fix := fmt.Sprintf("raise the threshold above %s", src.Fallback())
+		faster := src
+		faster.SyncInterval = chartSyncInterval
+		if threshold > faster.Fallback() {
+			fix = fmt.Sprintf("lower dataLayer.crossReplica.syncInterval (%s gives %s) or %s", faster.SyncInterval, faster.Fallback(), fix)
+		}
+		errs = append(errs, fmt.Errorf("%s is %s, but an EPP replica relies on its peers' scrapes until they are %s old "+
+			"(source %s polls every %s, crossReplica.syncInterval is %s): %s",
+			setting, threshold, src.Fallback(), src.Name, src.Interval, src.SyncInterval, fix))
+	}
+	check("--metrics-staleness-threshold", metricsStalenessThreshold)
+	plugins := handle.GetAllPluginsWithNames()
+	for _, name := range slices.Sorted(maps.Keys(plugins)) {
+		// max-saturation-detector repeats a threshold of its children, and each child is a plugin of its own here.
+		if plugins[name].TypedName().Type == composite.MaxSaturationDetectorType {
+			continue
+		}
+		// utilization-detector and utilization-filter.
+		if p, ok := plugins[name].(fwkfc.MetricsStalenessReporter); ok && p.MetricsStalenessThreshold() > 0 {
+			check("metricsStalenessThreshold of plugin "+name, p.MetricsStalenessThreshold())
+		}
+	}
+	return errors.Join(errs...)
 }
