@@ -290,6 +290,48 @@ func TestWindowIndex_ClearLaterInBatch(t *testing.T) {
 	requireGroups(ctx, t, pool.WindowIndex(), keys)
 }
 
+// A clear that names a tier drops the pod's window entries on that tier alone.
+// Within a batch, it drops only that tier's sliding-window stores before it.
+func TestWindowIndex_ClearedTier(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	window := 128
+	tokens := makeTokens(64)
+	engineKeys := makeEngineKeys(4, 4400)
+	group := 1
+	full := groupStore(0, KVCacheSpecKindFullAttention, nil, tokens, engineKeys, 0)
+	onGPU := groupStore(1, KVCacheSpecKindSlidingWindow, &window, tokens, engineKeys, 0)
+	onCPU := &BlockStoredEvent{
+		BlockHashes: engineKeys, GroupIdx: &group, KVCacheSpecKind: KVCacheSpecKindSlidingWindow, DeviceTier: "CPU",
+	}
+	clearCPU := &AllBlocksClearedEvent{DeviceTier: "CPU"}
+	for _, tc := range []struct {
+		name    string
+		batches [][]GenericEvent
+	}{
+		{"stores in an earlier batch", [][]GenericEvent{{full, onGPU, onCPU}, {clearCPU}}},
+		{"stores in the same batch", [][]GenericEvent{{full, onGPU, onCPU, clearCPU}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, idx, tp := newWindowTestPool(t)
+			for _, events := range tc.batches {
+				process(ctx, pool, events...)
+			}
+
+			keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, windowTestModel, nil)
+			require.NoError(t, err)
+			require.Len(t, keys, 4)
+			requireGroups(ctx, t, idx, keys, 0)
+			for _, key := range keys {
+				result, err := pool.WindowIndex().Lookup(ctx, []kvblock.BlockHash{key}, nil)
+				require.NoError(t, err)
+				require.Equal(t, []kvblock.PodEntry{
+					{PodIdentifier: windowTestPod, DeviceTier: "gpu", HasGroup: true, GroupIdx: 1},
+				}, result[key], "key %v", key)
+			}
+		})
+	}
+}
+
 // A sliding-window store whose blocks the prefix index does not map is skipped.
 func TestWindowIndex_UnresolvedStoreSkipped(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(context.Background())

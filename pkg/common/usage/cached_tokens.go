@@ -66,9 +66,9 @@ type Options struct {
 	// OnUsage is called with each usage block the response carries, decoded,
 	// before any rewrite. Streamed responses can carry more than one.
 	OnUsage func(block map[string]any)
-	// DropUsageOnlyFrame drops a streamed chat or completions chunk that
-	// carries usage and no choices, for a stream whose include_usage the
-	// coordinator added itself so the client never asked for that frame.
+	// DropUsageOnlyFrame drops a streamed chat, completions or vLLM generate
+	// chunk that carries usage and no choices, for a stream whose include_usage
+	// the coordinator added itself so the client never asked for that frame.
 	DropUsageOnlyFrame bool
 }
 
@@ -622,9 +622,9 @@ func marshalWithUsage(response map[string]json.RawMessage, wrapper string, block
 	return updated
 }
 
-// hasEmptyChoices reports whether a streamed chat or completions chunk is the
-// trailing usage frame vLLM sends for stream_options.include_usage: an empty
-// choices list beside the usage block.
+// hasEmptyChoices reports whether a streamed chat, completions or vLLM generate
+// chunk is the trailing usage frame vLLM sends for stream_options.include_usage:
+// an empty choices list beside the usage block.
 func hasEmptyChoices(response map[string]json.RawMessage) bool {
 	raw, ok := response[reqcommon.FieldChoices]
 	if !ok {
@@ -635,8 +635,8 @@ func hasEmptyChoices(response map[string]json.RawMessage) bool {
 }
 
 // UsageOnlyFrame reports whether an SSE line is the trailing usage frame of a
-// chat or completions stream: a data line with a top-level usage block beside
-// an empty choices list. A trailing line ending is ignored.
+// chat, completions or vLLM generate stream: a data line with a top-level usage
+// block beside an empty choices list. A trailing line ending is ignored.
 func UsageOnlyFrame(line []byte) bool {
 	data, ok := reqcommon.SSEDataPayload(bytes.TrimRight(line, "\r\n"))
 	if !ok || !bytes.Contains(data, usageKey) {

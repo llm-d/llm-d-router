@@ -42,8 +42,8 @@ engines.
   example) can store a block whose parent ends mid canonical block. The pool
   keeps, per pod and engine block, the request key of the last completed
   canonical block and the tokens after it, so such a store continues the chain
-  from those tokens. An anchor lives until the engine removes the block on
-  every device tier that announced it, or the pod is cleared. A store whose
+  from those tokens. An anchor lives until the block is removed or cleared on
+  every device tier that announced it. A store whose
   parent has no anchor, such as one stored before the pool started on a
   persisted index, resumes from the request key the index maps the parent
   to. The index maps one only to an engine block that ends a canonical block,

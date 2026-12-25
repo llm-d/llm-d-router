@@ -685,13 +685,14 @@ pipeline:
       #   service and the worker disagree (tokenizer, chat template, processor
       #   version, chat_template_kwargs). Prefill's KV cache then does not
       #   match and decode recomputes the prompt. The request still succeeds.
-      #   On HTTP legs, streamed chat and completions requests are asked for
-      #   include_usage when the client did not, and that trailing frame is
-      #   dropped from the client's stream. A client that set
-      #   continuous_usage_stats is left alone and not checked. On Messages
-      #   the cached part of the prompt (cache_read_input_tokens,
-      #   cache_creation_input_tokens) counts toward the prompt. The response
-      #   is never changed otherwise.
+      #   On HTTP legs, streamed chat, completions and vLLM generate requests
+      #   are asked for include_usage when the client did not, and that trailing
+      #   frame is dropped from the client's stream. A client that set
+      #   continuous_usage_stats is left alone and not checked, as is a vLLM
+      #   generate request with content_parts, whose placeholders the worker
+      #   expands. On Messages the cached part of the prompt
+      #   (cache_read_input_tokens, cache_creation_input_tokens) counts toward
+      #   the prompt. The response is never changed otherwise.
       #     off   - no check
       #     warn  - count (prompt_token_mismatch_total) and log   (default)
       #     error - also record a decode step error
