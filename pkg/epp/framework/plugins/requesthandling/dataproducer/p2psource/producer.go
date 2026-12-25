@@ -404,7 +404,7 @@ type bestMatchPeer struct {
 	// by the cost model in PreRequest.
 	waitingQueue int
 	// endpoint is the pull tracker's endpoint under id at Produce time. Nil
-	// without TrackInFlightPulls.
+	// without TrackInFlightPulls, or when the source was already gone.
 	endpoint fwkdl.Endpoint
 }
 
@@ -527,7 +527,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 				waitingQueue: waitingQueueSize(candidates[chosen].ep),
 			}
 			if p.pulls != nil {
-				best.endpoint = p.pulls.endpoint(md.ID)
+				best.endpoint = p.pulls.endpoint(md.ID, md.Address)
 			}
 		}
 	}
@@ -738,7 +738,7 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		kv = append(kv, "p2pPort", best.p2pPort)
 	}
 	if p.pulls != nil {
-		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, delta)
+		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, best.rankIndex, delta)
 	}
 	return nil
 }

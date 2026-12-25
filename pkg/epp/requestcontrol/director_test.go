@@ -1068,6 +1068,23 @@ func TestDirector_HandleRequest(t *testing.T) {
 			inferenceObjectiveName: objectiveName,
 		},
 		{
+			name:                    "streamed vLLM generate request asks for usage when requestStreamUsage is enabled",
+			reqBodyMap:              map[string]any{"token_ids": []any{1, 2, 3}, "stream": true},
+			requestPath:             "/inference/v1/generate",
+			parser:                  vllmhttp.NewVllmHTTPParser(),
+			mockAdmissionController: &mockAdmissionController{},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			requestStreamUsage: true,
+			wantUsageRequested: true,
+			wantMutatedBody: map[string]any{
+				"token_ids":      []any{float64(1), float64(2), float64(3)},
+				"stream":         true,
+				"stream_options": map[string]any{"include_usage": true},
+			},
+		},
+		{
 			name: "streamed chat request is forwarded unchanged when requestStreamUsage is disabled",
 			reqBodyMap: map[string]any{
 				"model":    model,

@@ -116,7 +116,7 @@ func (f *fakeKVBlockIndex) GetRequestKeys(_ context.Context, _ []kvblock.BlockHa
 	return nil, nil
 }
 
-func (f *fakeKVBlockIndex) Clear(ctx context.Context, podIdentifier string) error {
+func (f *fakeKVBlockIndex) Clear(ctx context.Context, podIdentifier string, _ ...string) error {
 	if f.clearFn != nil {
 		return f.clearFn(ctx, podIdentifier)
 	}
