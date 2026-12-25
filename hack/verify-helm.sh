@@ -3376,7 +3376,7 @@ data:
   proxy: {{ include "llm-d-router.proxy" . | quote }}
 PROBE
   for proxy_case in "" "${proxy_probe_cases[@]}"; do
-    # shellcheck disable=SC2086 -- each case is a list of helm flags
+    # shellcheck disable=SC2086 # each case is a list of helm flags.
     proxy_render=$("${HELM}" template proxy-isolation "${proxy_probe}" --show-only templates/test-proxy.yaml \
       "${proxy_args[@]}" ${proxy_case}) || exit 1
     proxy_resolved=$("${YQ}" -r '.data.proxy' <<<"${proxy_render}")
@@ -3387,7 +3387,7 @@ PROBE
   done
   proxy_plain=$("${HELM}" template proxy-isolation "${SCRIPT_ROOT}/config/charts/${proxy_chart}" "${proxy_args[@]}") || exit 1
   for proxy_case in "--set router.proxy=null" "--set router.proxy.enabled=false --set router.proxy.mode="; do
-    # shellcheck disable=SC2086 -- each case is a list of helm flags
+    # shellcheck disable=SC2086 # each case is a list of helm flags.
     proxy_set=$("${HELM}" template proxy-isolation "${SCRIPT_ROOT}/config/charts/${proxy_chart}" "${proxy_args[@]}" ${proxy_case}) || exit 1
     if [ "${proxy_plain}" != "${proxy_set}" ]; then
       echo "router.proxy changed the ${proxy_chart} render for ${proxy_case}:"
@@ -3400,24 +3400,68 @@ echo "Verifying the llm-d-router-gateway chart rejects router.proxy settings..."
 gw_proxy_args=(--set router.modelServers.matchLabels.app=x)
 # A value that carries no setting is accepted, so a release that stored one keeps rendering.
 "${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" > /dev/null || exit 1
-for gw_proxy_ok in "router.proxy=null" "router.proxy.enabled=null" "router.proxy.enabled=false" \
-    "router.proxy.mode=" "router.proxy.priorityRouting.enabled=false" "router.proxy.extraRoutes=null"; do
+for gw_proxy_ok in "router.proxy=null" "router.proxy=" "router.proxy.enabled=null" "router.proxy.enabled=false" \
+    "router.proxy.mode=" "router.proxy.priorityRouting.enabled=false" "router.proxy.extraRoutes=null" \
+    "router.proxy.priorityRouting.primaryReplicas="; do
   "${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" \
     --set "${gw_proxy_ok}" > /dev/null || { echo "The gateway chart rejected ${gw_proxy_ok}, which carries no setting"; exit 1; }
 done
+# An empty map and an empty list carry no setting either, and no --set flag writes them.
+cat > "${TEMP_DIR}/proxy-empty-map.yaml" <<EOF
+router:
+  proxy: {}
+EOF
+cat > "${TEMP_DIR}/proxy-empty-list.yaml" <<EOF
+router:
+  proxy: []
+EOF
+for gw_proxy_empty in proxy-empty-map proxy-empty-list; do
+  "${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" \
+    -f "${TEMP_DIR}/${gw_proxy_empty}.yaml" > /dev/null || { echo "The gateway chart rejected ${gw_proxy_empty}, which carries no setting"; exit 1; }
+done
 # Sprig empty reads false and 0 as unset, so a check built on it would drop these in silence.
-for gw_proxy_bad in "router.proxy.enabled=true" "router.proxy.enabled=0" "router.proxy.mode=service" \
-    "router.proxy.replicas=0" "router.proxy.replicas=5" "router.proxy.failOpen=false" \
-    "router.proxy.autoscaling.enabled=false" "router.proxy.futureKey=true"; do
-  expect_reject llm-d-router-gateway "${gw_proxy_bad} is not supported in the llm-d-router-gateway chart" \
-    "${gw_proxy_args[@]}" --set "${gw_proxy_bad}"
+# Each case is the flag and the value the message carries, which toJson quotes for a string.
+for gw_proxy_bad in "router.proxy.enabled=true|true" "router.proxy.enabled=0|0" \
+    "router.proxy.mode=service|\"service\"" "router.proxy.replicas=0|0" "router.proxy.replicas=5|5" \
+    "router.proxy.failOpen=false|false" "router.proxy.autoscaling.enabled=false|false" \
+    "router.proxy.futureKey=true|true"; do
+  gw_proxy_flag="${gw_proxy_bad%%|*}"
+  expect_reject llm-d-router-gateway \
+    "${gw_proxy_flag%%=*}=${gw_proxy_bad##*|} is not supported in the llm-d-router-gateway chart" \
+    "${gw_proxy_args[@]}" --set "${gw_proxy_flag}"
 done
 # A non-map value under the block reports the key rather than a template type error.
-expect_reject llm-d-router-gateway 'router.proxy.priorityRouting=abc is not supported in the llm-d-router-gateway chart' \
+expect_reject llm-d-router-gateway 'router.proxy.priorityRouting="abc" is not supported in the llm-d-router-gateway chart' \
   "${gw_proxy_args[@]}" --set-string router.proxy.priorityRouting=abc
+# A non-map router.proxy itself reaches the validations of the EPP first, so the check runs ahead of
+# them too: without it the render ends on a raw index error.
+expect_reject llm-d-router-gateway 'router.proxy=true is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set router.proxy=true
+expect_reject llm-d-router-gateway 'router.proxy="abc" is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set-string router.proxy=abc
+expect_reject llm-d-router-gateway 'router.proxy=123 is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set router.proxy=123
+expect_reject llm-d-router-gateway 'router.proxy is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set 'router.proxy={a}'
+# A value file decodes a YAML number as a float and a quoted boolean as a string, which the value in
+# the message has to keep: the key is rejected because the chart renders no proxy, not for its type.
+cat > "${TEMP_DIR}/proxy-enabled-string.yaml" <<EOF
+router:
+  proxy:
+    enabled: "false"
+EOF
+expect_reject llm-d-router-gateway 'router.proxy.enabled="false" is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" -f "${TEMP_DIR}/proxy-enabled-string.yaml"
+cat > "${TEMP_DIR}/proxy-replicas.yaml" <<EOF
+router:
+  proxy:
+    replicas: 1000000
+EOF
+expect_reject llm-d-router-gateway 'router.proxy.replicas=1000000 is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" -f "${TEMP_DIR}/proxy-replicas.yaml"
 # A null renders on a fresh install. Clearing a key that a release already stored needs
 # helm upgrade --reset-then-reuse-values, which no render reaches.
-expect_reject llm-d-router-gateway 'router.proxy.mode=service is not supported' "${gw_proxy_args[@]}" --set router.proxy.mode=service
+expect_reject llm-d-router-gateway 'router.proxy.mode="service" is not supported' "${gw_proxy_args[@]}" --set router.proxy.mode=service
 "${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" \
   --set router.proxy.mode=null > /dev/null || exit 1
 # The priorityRouting migration of router.epp.haMode names a mode, so it has to come first.
@@ -3427,12 +3471,22 @@ expect_reject llm-d-router-gateway 'router.proxy.priorityRouting.enabled=true is
 # chart takes no value for them, so an explicit 1 is rejected as well.
 expect_reject llm-d-router-gateway 'standbyReplicas above 1 is not supported in the llm-d-router-gateway chart, which renders no per-standby Services: remove the keys.' \
   "${gw_proxy_args[@]}" --set router.proxy.priorityRouting.primaryReplicas=2
-expect_reject llm-d-router-gateway 'router.proxy.priorityRouting.primaryReplicas=1 is not supported in the llm-d-router-gateway chart' \
-  "${gw_proxy_args[@]}" --set router.proxy.priorityRouting.primaryReplicas=1
+for gw_sizing_field in primaryReplicas standbyReplicas; do
+  for gw_sizing_count in 0 1; do
+    expect_reject llm-d-router-gateway \
+      "router.proxy.priorityRouting.${gw_sizing_field}=${gw_sizing_count} is not supported in the llm-d-router-gateway chart" \
+      "${gw_proxy_args[@]}" --set "router.proxy.priorityRouting.${gw_sizing_field}=${gw_sizing_count}"
+    if grep -Fq -- "must be a whole number of at least 1" "${TEMP_DIR}/reject.log"; then
+      echo "router.proxy.priorityRouting.${gw_sizing_field}=${gw_sizing_count} asked for a count this chart takes no value for:"
+      cat "${TEMP_DIR}/reject.log"
+      exit 1
+    fi
+  done
+done
 
 # Only the standalone chart owns router.proxy.podLabels, so only it checks them: in the
 # gateway chart the chart-owned label of a proxy it never renders is beside the point.
-expect_reject llm-d-router-gateway 'router.proxy.podLabels.llm-d-router-proxy=x is not supported in the llm-d-router-gateway chart' \
+expect_reject llm-d-router-gateway 'router.proxy.podLabels.llm-d-router-proxy="x" is not supported in the llm-d-router-gateway chart' \
   "${gw_proxy_args[@]}" --set 'router.proxy.podLabels.llm-d-router-proxy=x'
 expect_reject llm-d-router-standalone 'router.proxy.podLabels must not set chart-owned label' \
   --set router.modelServers.matchLabels.app=x --set router.proxy.mode=service \

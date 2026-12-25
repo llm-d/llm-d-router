@@ -177,10 +177,16 @@ from the stored release values rather than carrying one forward into the next up
   {{- fail "router.epp.haMode=gke-preferred-backends replaces provider.gke.preferredBackends.enabled. Set router.epp.haMode=gke-preferred-backends with provider.name=gke and remove provider.gke.preferredBackends.enabled (or set it to false with helm upgrade --reuse-values)." -}}
 {{- end -}}
 {{- if ne $mode "priority-routing" -}}
-  {{- if eq (include "llm-d-router.priorityRouting.multiReplicaSizing" .) "true" -}}
-    {{- if not $standalone -}}
+  {{- /*
+  A chart that takes no count for these reads them without multiReplicaSizing, which asks for a whole
+  number of at least 1: a count it accepted would be rejected as an unsupported key anyway.
+  */ -}}
+  {{- if not $standalone -}}
+    {{- $pr := include "llm-d-router.priorityRouting.values" . | fromYaml -}}
+    {{- if or (gt (int (index $pr "primaryReplicas" | default 0)) 1) (gt (int (index $pr "standbyReplicas" | default 0)) 1) -}}
       {{- fail (printf "router.proxy.priorityRouting.primaryReplicas or standbyReplicas above 1 is not supported in the llm-d-router-gateway chart, which renders no per-standby Services: remove the keys. %s" $gatewayAlternatives) -}}
     {{- end -}}
+  {{- else if eq (include "llm-d-router.priorityRouting.multiReplicaSizing" .) "true" -}}
     {{- fail "router.proxy.priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet of router.epp.haMode=priority-routing, which no other mode renders. Set router.epp.haMode=priority-routing with router.proxy.mode=service, or leave both at 1." -}}
   {{- end -}}
 {{- end -}}

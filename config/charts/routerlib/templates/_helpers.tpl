@@ -191,12 +191,17 @@ ServiceMonitor that reads it must use this helper.
 {{- .Values.router.monitoring.prometheus.auth.secretName | default (printf "%s-metrics-reader-secret" (include "llm-d-router.baseName" .)) -}}
 {{- end -}}
 
-{{/* Headless Service for Envoy endpoint discovery: active-active EPP pods, or the EPP of one coordinator role. */}}
+{{/*
+Headless Service for Envoy endpoint discovery: active-active EPP pods, or the EPP of one coordinator
+role. Only the standalone chart renders the Envoy proxy that reads it, so the Envoy case is scoped to
+that chart and reads router.proxy from the values, because llm-d-router.proxy merges the preset and
+round-trips YAML to answer for one key.
+*/}}
 {{- define "llm-d-router.proxy.discoveryServiceName" -}}
 {{- if (.Values.router.coordinator | default dict).eppRole -}}
 {{- printf "%s-discovery" (include "llm-d-router.name" .) -}}
-{{- else -}}
-{{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict -}}
+{{- else if eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
+{{- $proxy := .Values.router.proxy | default dict -}}
 {{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
 {{- if and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service") (ne (include "llm-d-router.priorityRouting.enabled" .) "true") (not $gkePB.enabled) -}}
   {{- if eq (include "llm-d-router.epp.allActive" .) "true" -}}

@@ -106,9 +106,9 @@ helm install vllm-qwen3-32b ./config/charts/llm-d-router-gateway \
 ```
 
 The chart renders no proxy, so it rejects `router.proxy` settings with an error that names the key.
-`enabled: false` and empty values are accepted. To clear keys that a release already stored, upgrade
-with `--reset-then-reuse-values --set router.proxy=null` (Helm 3.14 or later). With
-`--reuse-values`, a `null` does not clear a stored key.
+`enabled: false`, `priorityRouting.enabled: false` and empty values are accepted. To clear keys that a
+release already stored, upgrade with `--reset-then-reuse-values --set router.proxy=null` (Helm 3.14 or
+later). With `--reuse-values`, a `null` does not clear a stored key.
 
 #### Install with a Specific Provider (GKE or Istio)
 To deploy provider-specific resources (like health check policies or destination rules), specify the provider name:

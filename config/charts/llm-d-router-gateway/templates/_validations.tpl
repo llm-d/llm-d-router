@@ -49,6 +49,6 @@ old ones. Clearing a stored key takes --reset-then-reuse-values.
 {{- else if and (kindIs "string" $value) (eq $value "") -}}
 {{- else if and (kindIs "bool" $value) (not $value) (or (eq $path "router.proxy.enabled") (eq $path "router.proxy.priorityRouting.enabled")) -}}
 {{- else -}}
-  {{- fail (printf "%s=%v is not supported in the llm-d-router-gateway chart, which renders no proxy: %s" $path $value $hint) -}}
+  {{- fail (printf "%s=%s is not supported in the llm-d-router-gateway chart, which renders no proxy: %s" $path (toJson $value) $hint) -}}
 {{- end -}}
 {{- end -}}
