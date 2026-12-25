@@ -21,6 +21,8 @@ The `[min, max]` range comes from the configured normalization strategy:
 
 In both strategies, an endpoint missing the attribute receives score `0.0` (and, for `adaptiveRange`, does not participate in the range computation).
 
+The built-in attributes `WaitingQueueSize`, `RunningRequestsSize`, and `KVCacheUsagePercent` also count as missing when the endpoint's latest scrape did not report the metric, or reported it as NaN or infinite. Other attributes keep their last value, and so does a built-in one that a `customMetrics` entry overrides.
+
 The attribute is expected to be a numeric metric produced by the core metrics extractor (see the [metrics extractor](../../../datalayer/extractor/metrics/README.md)), either a built-in scalar metric (`WaitingQueueSize`, `RunningRequestsSize`, `KVCacheUsagePercent`) or a configured `customMetrics` entry, stored as a `ScalarMetricValue` endpoint attribute.
 
 ## Scheduling intent
@@ -32,6 +34,7 @@ The scorer returns category `Distribution`, helping spread requests according to
 The plugin consumes:
 
 - the configured `attributeKey` (`ScalarMetricValue`)
+- for a built-in attribute, its `ScalarSample`
 
 ## Configuration
 

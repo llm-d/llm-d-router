@@ -18,6 +18,7 @@ package endpointattribute
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 	"time"
 
@@ -368,4 +369,149 @@ func TestEndToEndExtractionParityAndFilteringWithoutCustomMetrics(t *testing.T) 
 	kept := datalayer.Unscope(runningFilter.Filter(ctx, nil, scopedForFilter))
 	require.NoError(t, filterViolations.Write())
 	assert.Equal(t, []fwksched.Endpoint{schedEndpoints[0], schedEndpoints[1]}, kept)
+}
+
+const (
+	waitingFamily = "vllm:num_requests_waiting"
+	runningFamily = "vllm:num_requests_running"
+	kvCacheFamily = "vllm:kv_cache_usage_perc"
+)
+
+// newCoreMetricsExtractor returns a core-metrics-extractor with the given
+// parameters, or with its defaults when params is empty.
+func newCoreMetricsExtractor(t *testing.T, params string) *extractormetrics.Extractor {
+	t.Helper()
+	var decoder *json.Decoder
+	if params != "" {
+		decoder = fwkplugin.StrictDecoder(json.RawMessage(params))
+	}
+	raw, err := extractormetrics.CoreMetricsExtractorFactory(extractormetrics.MetricsExtractorType, decoder, nil)
+	require.NoError(t, err)
+	extractor, ok := raw.(*extractormetrics.Extractor)
+	require.True(t, ok)
+	return extractor
+}
+
+func newVLLMEndpoint() *fwkdl.ModelServer {
+	return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		Labels: map[string]string{extractormetrics.DefaultEngineTypeLabelKey: "vllm"},
+	}, nil)
+}
+
+func scrapeAt(at time.Time, ep fwkdl.Endpoint, gauges map[string]float64) fwkdl.PollInput[sourcemetrics.PrometheusMetricMap] {
+	payload := make(sourcemetrics.PrometheusMetricMap, len(gauges))
+	for name, value := range gauges {
+		payload[name] = gaugeMetricFamily(value)
+	}
+	return fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: payload, Endpoint: ep, ScrapeTime: at}
+}
+
+func schedulingEndpoint(ep fwkdl.Endpoint) fwksched.Endpoint {
+	return fwksched.NewEndpointFromSnapshot(ep.GetMetadata(), ep.GetMetrics(), ep.GetAttributes())
+}
+
+// TestParityWhenLatestScrapeLacksMetric verifies that an endpoint whose latest
+// scrape reported other metrics but not the scored one gets no score
+// contribution and stays out of the adaptive range, as with the legacy scorers.
+func TestParityWhenLatestScrapeLacksMetric(t *testing.T) {
+	queueParams := adaptiveParams(extractormetrics.WaitingQueueSizeKey)
+	runningParams := adaptiveParams(extractormetrics.RunningRequestsSizeKey)
+	kvCacheParams := fixedParams(extractormetrics.KVCacheUsagePercentKey, 0.0, 1.0)
+
+	tests := []struct {
+		name   string
+		legacy fwksched.Scorer
+		params parameters
+		latest map[string]float64
+	}{
+		{"waiting_missing", queuedepth.NewQueueScorer(), queueParams,
+			map[string]float64{runningFamily: 0, kvCacheFamily: 0}},
+		{"waiting_nan", queuedepth.NewQueueScorer(), queueParams,
+			map[string]float64{waitingFamily: math.NaN(), runningFamily: 0, kvCacheFamily: 0}},
+		{"running_missing", runningrequests.NewRunningRequestsSizeScorer(), runningParams,
+			map[string]float64{waitingFamily: 0, kvCacheFamily: 0}},
+		{"kv_cache_missing", kvcacheutilization.NewKVCacheUtilizationScorer(), kvCacheParams,
+			map[string]float64{waitingFamily: 0, runningFamily: 0}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			extractor := newCoreMetricsExtractor(t, "")
+			scorer, err := NewEndpointAttributeScorer("ea", test.params)
+			require.NoError(t, err)
+
+			first, latest := time.Now(), time.Now().Add(time.Second)
+			partial, light, heavy := newVLLMEndpoint(), newVLLMEndpoint(), newVLLMEndpoint()
+			require.NoError(t, extractor.Extract(t.Context(), scrapeAt(first, partial,
+				map[string]float64{waitingFamily: 0, runningFamily: 0, kvCacheFamily: 0})))
+			require.Error(t, extractor.Extract(t.Context(), scrapeAt(latest, partial, test.latest)))
+			require.NoError(t, extractor.Extract(t.Context(), scrapeAt(latest, light,
+				map[string]float64{waitingFamily: 4, runningFamily: 4, kvCacheFamily: 0.4})))
+			require.NoError(t, extractor.Extract(t.Context(), scrapeAt(latest, heavy,
+				map[string]float64{waitingFamily: 8, runningFamily: 8, kvCacheFamily: 0.8})))
+			require.Equal(t, latest, partial.GetMetrics().UpdateTime, "the partial scrape keeps the endpoint fresh")
+
+			endpoints := []fwksched.Endpoint{schedulingEndpoint(partial), schedulingEndpoint(light), schedulingEndpoint(heavy)}
+			want := test.legacy.Score(t.Context(), nil, endpoints)
+			got := scorer.Score(t.Context(), nil, endpoints)
+
+			require.NotContains(t, want, endpoints[0], "the legacy scorer leaves the endpoint unscored")
+			for i, endpoint := range endpoints {
+				assert.InDelta(t, want[endpoint], got[endpoint], 1e-9, "score of endpoint %d", i)
+			}
+		})
+	}
+}
+
+// TestBuiltinAttributeFromPreviousEngineMapping verifies that a value observed
+// under another engine mapping is not scored: a mapping change discards the
+// samples and leaves the attributes.
+func TestBuiltinAttributeFromPreviousEngineMapping(t *testing.T) {
+	extractor := newCoreMetricsExtractor(t, "")
+	scorer, err := NewEndpointAttributeScorer("ea", adaptiveParams(extractormetrics.WaitingQueueSizeKey))
+	require.NoError(t, err)
+
+	first := time.Now()
+	ep := newVLLMEndpoint()
+	require.NoError(t, extractor.Extract(t.Context(), scrapeAt(first, ep,
+		map[string]float64{waitingFamily: 0, runningFamily: 0, kvCacheFamily: 0})))
+	ep.UpdateMetadata(&fwkdl.EndpointMetadata{
+		Labels: map[string]string{extractormetrics.DefaultEngineTypeLabelKey: "sglang"},
+	})
+	require.Error(t, extractor.Extract(t.Context(), scrapeAt(first.Add(time.Second), ep,
+		map[string]float64{"sglang:token_usage": 0.5})))
+
+	endpoint := schedulingEndpoint(ep)
+	_, hasValue := attrmetrics.ReadScalarMetricValue(endpoint, attrmetrics.ScalarMetricDataKey(extractormetrics.WaitingQueueSizeKey))
+	require.True(t, hasValue, "the attribute keeps the value of the previous mapping")
+	assert.InDelta(t, 0.0, scorer.Score(t.Context(), nil, []fwksched.Endpoint{endpoint})[endpoint], 0)
+}
+
+// TestCustomMetricOverridingBuiltinAttribute verifies that a customMetrics
+// entry named after a built-in attribute is scored on its own metric, whether
+// or not the scrape reports the built-in one, and keeps its last value.
+func TestCustomMetricOverridingBuiltinAttribute(t *testing.T) {
+	extractor := newCoreMetricsExtractor(t, `{"engineConfigs":[{"name":"vllm",
+		"queuedRequestsSpec":"vllm:num_requests_waiting",
+		"runningRequestsSpec":"vllm:num_requests_running",
+		"customMetrics":[{"attributeKey":"WaitingQueueSize","metricSpec":"custom:queue","optional":true}]}]}`)
+	scorer, err := NewEndpointAttributeScorer("ea", fixedParams(extractormetrics.WaitingQueueSizeKey, 2, 10))
+	require.NoError(t, err)
+	score := func(ep fwkdl.Endpoint) float64 {
+		endpoint := schedulingEndpoint(ep)
+		return scorer.Score(t.Context(), nil, []fwksched.Endpoint{endpoint})[endpoint]
+	}
+
+	first := time.Now()
+	ep := newVLLMEndpoint()
+	require.NoError(t, extractor.Extract(t.Context(), scrapeAt(first, ep,
+		map[string]float64{waitingFamily: 0, runningFamily: 0, "custom:queue": 8})))
+	assert.InDelta(t, 0.25, score(ep), 1e-9)
+
+	require.Error(t, extractor.Extract(t.Context(), scrapeAt(first.Add(time.Second), ep,
+		map[string]float64{runningFamily: 0, "custom:queue": 4})))
+	assert.InDelta(t, 0.75, score(ep), 1e-9, "only the custom metric is reported")
+
+	require.Error(t, extractor.Extract(t.Context(), scrapeAt(first.Add(2*time.Second), ep,
+		map[string]float64{runningFamily: 0})))
+	assert.InDelta(t, 0.75, score(ep), 1e-9, "the custom metric keeps its last value")
 }
