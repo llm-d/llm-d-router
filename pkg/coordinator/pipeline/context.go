@@ -65,6 +65,7 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.RevisionDecisionIDHeaderKey: true,
 	reqcommon.PeerTopologyHeaderKey:       true,
 	reqcommon.UnsanitizedBodyHeaderKey:    true,
+	reqcommon.MMPlaceholderSpansHeaderKey: true,
 	reqcommon.TrustedCallerAuthHeaderKey:  true,
 	reqcommon.TrustedRoutingAuthHeaderKey: true,
 	routing.EndpointPinHeader:             true,
@@ -81,6 +82,16 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.SGLangOverrideDisaggPrefillDPRankHeaderKey: true,
 }
 
+// internalForwardingKeys are the internalForwardingHeaders as http.Header
+// stores them. Header.Del would build these names again on every call.
+var internalForwardingKeys = func() []string {
+	keys := make([]string, 0, len(internalForwardingHeaders))
+	for name := range internalForwardingHeaders {
+		keys = append(keys, http.CanonicalHeaderKey(name))
+	}
+	return keys
+}()
+
 func isForwardableHeader(name string) bool {
 	// accept-encoding: http.Transport decompresses only the gzip it negotiated itself.
 	return !hopByHopHeaders[name] && !internalForwardingHeaders[name] && name != "content-length" && name != "host" && name != "content-type" && name != "accept-encoding"
@@ -92,8 +103,8 @@ func isForwardableHeader(name string) bool {
 // response before it is copied to the client, so a value stamped by an EPP
 // plugin is not exposed.
 func StripInternalHeaders(headers http.Header) {
-	for key := range internalForwardingHeaders {
-		headers.Del(key)
+	for _, key := range internalForwardingKeys {
+		delete(headers, key)
 	}
 }
 

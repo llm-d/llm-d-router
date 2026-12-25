@@ -444,6 +444,18 @@ var (
 		append([]string{"fairness_id", "priority", "inference_pool"}, modelLabels...),
 	)
 
+	llmdFlowControlOldestQueuedRequestAge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_oldest_queued_request_age_seconds",
+			Help: metricsutil.HelpMsgWithStability(
+				"Time since the oldest request still held in a priority band's Flow Control queues was enqueued, "+
+					"as of the most recent queue scan; 0 when the band holds none.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
 	llmdFlowControlPeerQueuedRequests = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

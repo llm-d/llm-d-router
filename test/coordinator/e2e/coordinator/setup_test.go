@@ -276,9 +276,7 @@ func createOneEndPointPicker(nsName string, e roleEPP) []string {
 	if threeEPP {
 		docs = renameEPPConfigVolume(docs, cmName)
 	}
-	if gatewayKind == gatewayAgentgateway {
-		docs = disableEPPSecureServing(docs)
-	}
+	docs = addEPPArgs(docs)
 	return createTracked(nsName, docs, &specWorkload)
 }
 
@@ -302,16 +300,21 @@ func renameEPPConfigVolume(docs []string, cmName string) []string {
 	return out
 }
 
-// disableEPPSecureServing adds --secure-serving=false to the EPP args:
-// agentgateway speaks plaintext gRPC to the EPP. The match count is asserted
-// for the same reason as in renameEPPConfigVolume.
-func disableEPPSecureServing(docs []string) []string {
+// addEPPArgs adds --enable-endpoints-api for waitForWorkerRoles. Agentgateway
+// uses plaintext gRPC and also needs --secure-serving=false. Requiring the
+// anchor to match once prevents a manifest change from silently omitting or
+// duplicating the flags.
+func addEPPArgs(docs []string) []string {
 	const anchor = "        - --allow-experimental-plugins=true\n"
+	args := anchor + "        - --enable-endpoints-api\n"
+	if gatewayKind == gatewayAgentgateway {
+		args += "        - --secure-serving=false\n"
+	}
 	out := make([]string, len(docs))
 	matches := 0
 	for i, d := range docs {
 		matches += strings.Count(d, anchor)
-		out[i] = strings.ReplaceAll(d, anchor, anchor+"        - --secure-serving=false\n")
+		out[i] = strings.ReplaceAll(d, anchor, args)
 	}
 	gomega.Expect(matches).To(gomega.Equal(1),
 		"expected 1 %q arg in the EPP Deployment; the shared manifest format may have changed", anchor)

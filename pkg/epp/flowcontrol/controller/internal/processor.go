@@ -115,7 +115,6 @@ type Processor struct {
 	logger               logr.Logger
 
 	// reclamation, when non-nil, enables demand-driven in-flight eviction on HoL blocking.
-	// See docs/flow-control-eviction.md.
 	reclamation *ReclamationController
 
 	// lifecycleCtx controls the processor's lifetime. Monitored by Submit* methods for safe shutdown.
@@ -163,6 +162,10 @@ type Processor struct {
 	// Written by both the main Run goroutine (enqueue, shutdown) and the runCleanupSweep goroutine (sweep),
 	// so each slot is an atomic to avoid a data race.
 	dropCounts [types.NumQueueOutcomes]atomic.Uint64
+
+	// ageGaugePriorities are the priority bands whose oldest queued request age gauge the last cleanup sweep set.
+	// Only accessed from the runCleanupSweep goroutine.
+	ageGaugePriorities []int
 }
 
 // regimeSample is one observation of the unavailability regime: whether the candidate pool was empty or had no
@@ -963,7 +966,8 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 }
 
 // sweepFinalizedItems performs a single scan of all queues, evicting items that have exhausted the queue-wait budget in
-// force and removing finalized items in batch, releasing their memory.
+// force and removing finalized items in batch, releasing their memory. The scan also finds the oldest item left queued
+// in each priority band, which an ordering policy need not keep at the head of its queue.
 //
 // Expiry is evaluated here rather than at admission because the budget depends on the unavailability regime, which the
 // request outlives: a pool that scales from zero moves its queued requests from the no-endpoint budget onto the
@@ -973,7 +977,12 @@ func (p *Processor) sweepFinalizedItems() {
 	regime := p.regime.Load()
 	expiryErr := expiryError(regime.empty)
 
+	// oldest is the earliest enqueue time the sweep leaves queued in each priority band, merged across its workers.
+	var oldestMu sync.Mutex
+	oldest := make(map[int]time.Time)
+
 	processFn := func(managedQ contracts.ManagedQueue, logger logr.Logger) {
+		var queueOldest time.Time
 		predicate := func(itemAcc flowcontrol.QueueItemAccessor) bool {
 			item, ok := itemAcc.(*FlowItem)
 			if !ok {
@@ -984,6 +993,9 @@ func (p *Processor) sweepFinalizedItems() {
 				return true
 			}
 			if !isExpired(item, now, regime, p.noEndpointRequestTTL) {
+				if t := item.EnqueueTime(); queueOldest.IsZero() || t.Before(queueOldest) {
+					queueOldest = t
+				}
 				return false
 			}
 			// Finalizing here rather than in a separate pass keeps expiry to a single scan. Finalization is
@@ -1008,8 +1020,37 @@ func (p *Processor) sweepFinalizedItems() {
 			logger.V(logutil.TRACE).Info("Swept finalized items and released capacity.",
 				"count", len(removedItems))
 		}
+		if !queueOldest.IsZero() {
+			priority := managedQ.FlowQueueAccessor().FlowKey().Priority
+			oldestMu.Lock()
+			if t, ok := oldest[priority]; !ok || queueOldest.Before(t) {
+				oldest[priority] = queueOldest
+			}
+			oldestMu.Unlock()
+		}
 	}
 	p.processAllQueuesConcurrently("sweepFinalizedItems", processFn)
+	p.recordOldestQueuedAge(oldest)
+}
+
+// recordOldestQueuedAge exports how long the oldest item left queued in each priority band has waited, 0 for a band
+// that holds none, and deletes the series of a band the registry removed since the last sweep. The registry does not
+// delete it on removal because a sweep that had already listed the band would write the series back.
+func (p *Processor) recordOldestQueuedAge(oldest map[int]time.Time) {
+	priorities := p.registry.AllOrderedPriorityLevels()
+	for _, priority := range priorities {
+		var age time.Duration
+		if enqueued, ok := oldest[priority]; ok {
+			age = p.clock.Since(enqueued)
+		}
+		metrics.RecordFlowControlOldestQueuedRequestAge(strconv.Itoa(priority), p.poolName, age)
+	}
+	for _, priority := range p.ageGaugePriorities {
+		if !slices.Contains(priorities, priority) {
+			metrics.DeleteFlowControlOldestQueuedRequestAge(strconv.Itoa(priority), p.poolName)
+		}
+	}
+	p.ageGaugePriorities = priorities
 }
 
 // isExpired reports whether item has exhausted the queue-wait budget in force. A zero budget disables eviction in

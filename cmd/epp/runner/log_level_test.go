@@ -66,6 +66,26 @@ func writeMetricsClientCA(t *testing.T) string {
 	return path
 }
 
+func setupMetricsOptions(t *testing.T, auth bool, clientCA string) metricsserver.Options {
+	t.Helper()
+	server, _ := newDrainTestBackend(t, &atomic.Bool{})
+	opts := newDrainTestOptions(server)
+	opts.MetricsEndpointAuth = auth
+	if clientCA != "" {
+		opts.MetricsCertDir = filepath.Dir(clientCA)
+		opts.MetricsClientCAFile = clientCA
+	}
+	var metrics metricsserver.Options
+	setupDrainTestRunnerWithManager(t.Context(), t, opts, func(o *ctrl.Options) {
+		o.Metrics.BindAddress = "127.0.0.1:0"
+		if o.Metrics.ExtraHandlers == nil {
+			o.Metrics.ExtraHandlers = make(map[string]http.Handler)
+		}
+		metrics = o.Metrics
+	})
+	return metrics
+}
+
 func doLogLevelRequest(t *testing.T, method, url, body string) (int, []byte) {
 	t.Helper()
 
@@ -180,21 +200,7 @@ func TestSetup_LogLevelRegistration(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server, _ := newDrainTestBackend(t, &atomic.Bool{})
-			opts := newDrainTestOptions(server)
-			opts.MetricsEndpointAuth = tt.auth
-			if tt.clientCA != "" {
-				opts.MetricsCertDir = filepath.Dir(tt.clientCA)
-				opts.MetricsClientCAFile = tt.clientCA
-			}
-			var metrics metricsserver.Options
-			setupDrainTestRunnerWithManager(t.Context(), t, opts, func(o *ctrl.Options) {
-				o.Metrics.BindAddress = "127.0.0.1:0"
-				if o.Metrics.ExtraHandlers == nil {
-					o.Metrics.ExtraHandlers = make(map[string]http.Handler)
-				}
-				metrics = o.Metrics
-			})
+			metrics := setupMetricsOptions(t, tt.auth, tt.clientCA)
 			require.Equal(t, tt.auth, metrics.FilterProvider != nil)
 			require.Equal(t, tt.clientCA != "", metrics.SecureServing)
 			require.Equal(t, tt.clientCA != "", len(metrics.TLSOpts) > 0)
