@@ -18,14 +18,14 @@ It relies on a "roofline model", evaluating both the queue depth and the KV cach
 
     EndpointScore = max(QueueDepth / QueueThreshold, KVCacheUsage / KVCacheThreshold, ProjectedKVCacheUsage)
 
-The global pool saturation is the average of the endpoint scores:
+With no pending dispatches, pool saturation is the average of the endpoint scores:
 
     PoolSaturation = Average(EndpointScore)
 
 **Which term sets the saturation:** when an evaluation of a non-empty candidate list reads 1.0 or more, the detector logs `Saturation is at or above 1.0` with these keys:
 
 - `stage`, `endpoints`, `saturation`: the stage evaluated, the number of candidate endpoints and the value returned.
-- `queueDepth`, `kvCache`, `projectedKVCache`, `staleMetrics`: the part of `saturation` each term sets. An endpoint's score counts toward the largest of its three terms in `EndpointScore`, and equal terms count toward the one that comes first there. An endpoint scored as saturated for missing or stale metrics counts toward `staleMetrics`, so the four add up to `saturation`. An endpoint whose KV cache term is the largest adds nothing to `queueDepth`, whatever its queue depth.
+- `queueDepth`, `kvCache`, `projectedKVCache`, `staleMetrics`: the part of `saturation` each term sets. An endpoint's score counts toward the largest of its three terms in `EndpointScore`, and equal terms count toward the one that comes first there. An endpoint scored as saturated for missing or stale metrics counts toward `staleMetrics`, so the four add up to `saturation`. An endpoint whose KV cache term is the largest adds nothing to `queueDepth`, whatever its queue depth. When requests waiting for placement raise the saturation, `queueDepth` is the queue estimate that includes them, and `kvCache` and `projectedKVCache` count only the endpoints the scheduling filter excludes on a KV cache term.
 - `endpointsAtQueueDepthThreshold`, `endpointsAtKVCacheThreshold`, `endpointsAtProjectedKVCacheCapacity`: the number of endpoints with fresh metrics whose queue depth is at or above `queueDepthThreshold`, the number whose KV cache usage is at or above `kvCacheUtilThreshold`, and the number whose `ProjectedKVCacheUsage` is at or above 1.0. An endpoint at several of these limits is in each of their counts.
 
 With the default thresholds (5 and 1.0), two endpoints with empty queues and 100% KV cache usage and two endpoints with a queue depth of 5 and 10% KV cache usage both read 1.0. The first pair logs `queueDepth=0 kvCache=1 endpointsAtQueueDepthThreshold=0 endpointsAtKVCacheThreshold=2` and the second logs `queueDepth=1 kvCache=0 endpointsAtQueueDepthThreshold=2 endpointsAtKVCacheThreshold=0`.
@@ -61,7 +61,17 @@ the last known score for a bounded window) can be added later.
 
 With the `flowControl` gate on and this detector gating dispatch, directly or as a child of a `max-saturation-detector`, the EPP adds the default `inflight-load-producer` when the detector reads it and it is not configured. A configuration whose `inFlightLoadProducerName` names a producer that is not configured is then rejected.
 
-`InFlightRequests` is the producer's per-endpoint counter, incremented at dispatch and decremented on request completion, so the correction already accounts for requests that returned since the last scrape. Endpoints without the attribute contribute zero credit. `DeferredQueueSize` is the `core-metrics-extractor` attribute for the queued requests that wait on a KV transfer in progress; endpoints whose engine config names no `deferredRequestsSpec` carry no such attribute, and a deferred count above the waiting queue (series scraped out of step) leaves the queue term unchanged.
+`InFlightRequests` is the producer's per-endpoint counter, incremented in `PreRequest` and decremented on request completion, so the correction already accounts for requests that returned since the last scrape. Endpoints without the attribute contribute zero credit. `DeferredQueueSize` is the `core-metrics-extractor` attribute for the queued requests that wait on a KV transfer in progress; endpoints whose engine config names no `deferredRequestsSpec` carry no such attribute, and a deferred count above the waiting queue (series scraped out of step) leaves the queue term unchanged.
+
+**Requests waiting for placement.** A request released by flow control appears in no engine metric until it is placed, so the EPP replica that released it holds a reservation for it. The director releases the reservation after the `PreRequest` hooks finish. By then the configured in-flight producer has published the request to its endpoints; without a producer, the next engine scrape updates the queue. An error before placement also releases the reservation. Active EPP replicas keep independent reservations.
+
+The detector adds the reservations above their recent average to the queue estimate. While requests are placed at a steady rate, each placement is matched by a completion at an engine, so the reservations held at any moment do not lengthen the engine queues. Requests released faster than that do. For example, with four endpoints, a threshold of five and empty queues, a pool that usually has 30 requests awaiting placement dispatches until 50 are, and a pool that has had none dispatches 20 and then waits for a placement. The average covers about the last 16 releases. Each release contributes the number of reservations it leaves. When a reservation is made after none has been held, and the pool has read below saturation, for `metricsStalenessThreshold`, the average restarts at zero, so a burst after a pause counts in full. A pause in which fresh endpoint metrics held dispatch keeps the average, because the engines kept completing requests. An empty pool, or under `stalenessPolicy: saturated` one whose metrics are all stale, holds dispatch without measuring an engine and does not keep it.
+
+If a possible destination has a higher KV score, measured or projected, than queue score, its queue can grow to that score before its saturation increases. The pool score rises when the counted reservations exceed that difference, summed over the fresh endpoints the scheduling filter keeps. When fresh endpoints exist but the filter keeps none, it returns its original list and the detector sums the difference over all fresh endpoints.
+
+The detector reads pending dispatches before it samples the endpoints. From the in-flight producer's `PreRequest` until the director's release, a request can appear in both readings. Dispatch and optional in-flight eviction use the resulting saturation sample.
+
+In a disaggregated pool, the controller evaluates prefill and decode separately and gates on the higher score. Each stage uses the same pending count and its own endpoints. Interleaved endpoints count in both stages. With `stalenessPolicy: ignore`, the denominator is the number of fresh endpoints in that stage.
 
 The correction rests on these assumptions:
 

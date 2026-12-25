@@ -56,6 +56,10 @@ const (
 	// queueCapCheckWindow is how long a check of the engine queue caps stays due once it starts (see
 	// queueCapCheckDue).
 	queueCapCheckWindow = 100 * time.Millisecond
+
+	// reservationAverageWeight is the share one release contributes to reservationAverage.
+	// The average follows a change in load within about 16 releases.
+	reservationAverageWeight = 1.0 / 16
 )
 
 // UtilizationDetectorFactory instantiates the detector plugin using the provided JSON parameters.
@@ -86,9 +90,10 @@ func UtilizationDetectorFactory(
 }
 
 var (
-	_ fwksched.Filter                = &Detector{}
-	_ flowcontrol.SaturationDetector = &Detector{}
-	_ fwkplugin.ConsumerPlugin       = &Detector{}
+	_ fwksched.Filter                        = &Detector{}
+	_ flowcontrol.SaturationDetector         = &Detector{}
+	_ flowcontrol.DispatchReservationTracker = &Detector{}
+	_ fwkplugin.ConsumerPlugin               = &Detector{}
 )
 
 // Detector determines system saturation based on metrics of the given candidate pods.
@@ -118,6 +123,59 @@ type Detector struct {
 	// loggedQueueCaps holds the engine queue caps logged by warnQueueCap. It has one entry for each
 	// distinct cap, so endpoint churn does not grow it.
 	loggedQueueCaps sync.Map
+
+	// dispatchReservations holds requests released by flow control and awaiting PreRequest.
+	reservationMu        sync.Mutex
+	dispatchReservations map[string]struct{}
+	// reservationAverage is the number of reservations left when one is released, averaged
+	// over recent releases. In a steady stream each placement is matched by a completion at
+	// an engine, so this many reservations do not lengthen the engine queues.
+	reservationAverage float64
+	// lastRelease is when a reservation was last released.
+	lastRelease time.Time
+	// lastSaturated is when Saturation last read 1.0 or more from endpoints with fresh metrics.
+	lastSaturated time.Time
+}
+
+// ReserveDispatch counts a request from its release by flow control. Neither the scrape nor the
+// in-flight credit covers it until PreRequest has run.
+func (d *Detector) ReserveDispatch(requestID string) bool {
+	if requestID == "" {
+		return false
+	}
+	d.reservationMu.Lock()
+	defer d.reservationMu.Unlock()
+	if _, exists := d.dispatchReservations[requestID]; exists {
+		return false
+	}
+	if d.dispatchReservations == nil {
+		d.dispatchReservations = make(map[string]struct{})
+	}
+	if len(d.dispatchReservations) == 0 && time.Since(d.lastRelease) > d.config.MetricsStalenessThreshold &&
+		time.Since(d.lastSaturated) > d.config.MetricsStalenessThreshold {
+		// Nothing has been in placement, and the pool has read below saturation, since before the
+		// oldest fresh scrape. No steady stream of placements is running or held at the gate, so
+		// this reservation starts a new one.
+		d.reservationAverage = 0
+	}
+	d.dispatchReservations[requestID] = struct{}{}
+	return true
+}
+
+// ReleaseDispatch removes a dispatch reservation. Duplicate and unknown releases are no-ops.
+func (d *Detector) ReleaseDispatch(requestID string) bool {
+	if requestID == "" {
+		return false
+	}
+	d.reservationMu.Lock()
+	defer d.reservationMu.Unlock()
+	if _, exists := d.dispatchReservations[requestID]; !exists {
+		return false
+	}
+	delete(d.dispatchReservations, requestID)
+	d.lastRelease = time.Now()
+	d.reservationAverage += (float64(len(d.dispatchReservations)) - d.reservationAverage) * reservationAverageWeight
+	return true
 }
 
 // NewDetector creates a new instance of the Utilization Detector.
@@ -151,9 +209,9 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 }
 
 // Consumes declares InFlightLoad as an optional dependency: it supplies the
-// scrape-lag compensation and the projected KV cache growth in Saturation and Filter, but the
-// detector still functions on scraped metrics alone when no inflight-load-producer is configured.
-// DeferredQueueSize is optional too: only engine configs with a deferredRequestsSpec publish it.
+// scrape-lag compensation and the projected KV cache growth in Saturation and Filter. Without a
+// producer, Saturation still counts pending dispatches and both methods use scraped endpoint
+// metrics. Only engine configs with a deferredRequestsSpec publish DeferredQueueSize.
 // EngineCapacity is read by warnQueueCap when an engine-capacity-extractor is configured.
 func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
@@ -233,16 +291,18 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 
 // Saturation calculates the saturation level of the pool.
 //
-// It returns an aggregate saturation signal where:
-//
-//	Saturation = Average(PodSaturationScore)
-//
 // For each pod, the score is determined by the most constrained resource (Compute or Memory):
 //
 //	PodScore = Max(WaitingQueue / QueueThreshold, KVCacheUsage / KVCacheThreshold, ProjectedKVCacheUsage)
 //
 // WaitingQueue is WaitingQueueSize less the DeferredQueueSize attribute when the extractor
 // publishes one.
+//
+// Each dispatch reservation above reservationAverage adds one request to the pool's estimated
+// queue. On a routing candidate whose KV term exceeds its queue ratio, queued work can fit
+// below the existing KV score. Only counted reservations beyond that difference across routing
+// candidates raise the sum of pod scores. If no endpoint passes the routing limits, Filter
+// returns the original pool and all fresh endpoints are considered for placement.
 //
 // Pods with missing or stale metrics contribute 1.0 under the saturated policy, or are excluded
 // from the average under the ignore policy.
@@ -253,8 +313,8 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // controller's dispatch loop runs at ~1ms, so between two scrapes the queue term
 // is stale-low and the gate would let the controller over-dispatch. When an
 // inflight-load-producer is configured, the detector corrects for this using the
-// producer's per-endpoint in-flight request count, which is incremented at
-// dispatch and decremented on request completion (so it already accounts for
+// producer's per-endpoint in-flight request count, which is incremented in
+// PreRequest and decremented on request completion (so it already accounts for
 // requests that returned since the last scrape). The lag is the tracked
 // in-flight requests the scrape does not yet reflect:
 //
@@ -276,17 +336,48 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // The term reaches 1.0 when the projected need equals the cache capacity;
 // KVCacheThreshold applies to the measured usage only.
 func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoint) float64 {
+	saturation, fresh := d.saturation(ctx, candidates)
+	if fresh > 0 && saturation >= 1.0 {
+		// While this reading holds dispatch, the engines are full and keep completing requests,
+		// so the reservation average still applies when dispatch resumes. A reading with no fresh
+		// endpoint holds dispatch without measuring an engine.
+		d.reservationMu.Lock()
+		d.lastSaturated = time.Now()
+		d.reservationMu.Unlock()
+	}
+	return saturation
+}
+
+// saturation returns the pool's saturation and the number of candidates with fresh metrics.
+func (d *Detector) saturation(ctx context.Context, candidates []datalayer.Endpoint) (float64, int) {
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	if len(candidates) == 0 {
 		// No candidates means no stale endpoints. Keeping the gauge current here prevents a stale
 		// reading from a previous evaluation misattributing an empty-pool stall to a metrics
 		// collection failure.
 		metrics.RecordFlowControlStaleEndpoints(d.typedName.Name, stage, 0)
-		return 1.0
+		return 1.0, 0
+	}
+
+	// The director releases a reservation after PreRequest has published the request's endpoint
+	// load. Sampling reservations first keeps a request released during this evaluation in at
+	// least one of the two counts.
+	d.reservationMu.Lock()
+	pending := max(0, len(d.dispatchReservations)-int(d.reservationAverage))
+	d.reservationMu.Unlock()
+	queueThreshold := float64(d.config.QueueDepthThreshold)
+	var qLimit, kvLimit float64
+	if pending > 0 {
+		qLimit, kvLimit = d.routingLimits()
 	}
 
 	var totalScore, queueScore, kvScore, projectedScore, staleScore float64
 	var staleCount, atQueueThreshold, atKVThreshold, atProjectedCapacity int
+	// With pending dispatches, routableQueueDepth sums the queues the pending requests can join,
+	// and blockedKVScore and blockedProjectedScore sum the KV terms of the endpoints Filter
+	// excludes for a KV term above their queue ratio.
+	var routableQueueDepth, blockedQueueDepth, blockedKVScore, blockedProjectedScore float64
+	var hasRoutableEndpoint bool
 	for _, e := range candidates {
 		podMetrics := e.GetMetrics()
 
@@ -306,7 +397,8 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 
 		attrs := e.GetAttributes()
 		load := d.inFlightLoad(attrs)
-		qRatio := queueDepth(podMetrics, attrs, load) / float64(d.config.QueueDepthThreshold)
+		depth := queueDepth(podMetrics, attrs, load)
+		qRatio := depth / queueThreshold
 		kvRatio := podMetrics.KVCacheUsagePercent / d.config.KVCacheUtilThreshold
 		projected := d.projectedKVCacheUsage(podMetrics, load)
 
@@ -329,6 +421,34 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		if projected >= 1.0 {
 			atProjectedCapacity++
 		}
+		if pending > 0 {
+			routable := withinRoutingLimits(depth, podMetrics.KVCacheUsagePercent, projected, qLimit, kvLimit)
+			hasRoutableEndpoint = hasRoutableEndpoint || routable
+			switch {
+			case routable || qRatio >= max(kvRatio, projected):
+				routableQueueDepth += depth
+			case kvRatio >= projected:
+				blockedKVScore += kvRatio
+				blockedQueueDepth += depth
+			default:
+				blockedProjectedScore += projected
+				blockedQueueDepth += depth
+			}
+		}
+	}
+
+	if pending > 0 && staleCount < len(candidates) {
+		if !hasRoutableEndpoint {
+			// Filter returns the original candidates when all would be excluded.
+			routableQueueDepth += blockedQueueDepth
+			blockedKVScore, blockedProjectedScore = 0, 0
+		}
+		// Sum queue units before dividing so a full queue reaches the dispatch ceiling exactly.
+		pendingQueueScore := (routableQueueDepth + float64(pending)) / queueThreshold
+		if withPending := staleScore + blockedKVScore + blockedProjectedScore + pendingQueueScore; withPending > totalScore {
+			totalScore = withPending
+			queueScore, kvScore, projectedScore = pendingQueueScore, blockedKVScore, blockedProjectedScore
+		}
 	}
 
 	metrics.RecordFlowControlStaleEndpoints(d.typedName.Name, stage, staleCount)
@@ -342,7 +462,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	if d.config.StalenessPolicy == StalenessIgnore {
 		scored -= float64(staleCount)
 		if scored == 0 {
-			return 0.0
+			return 0.0, 0
 		}
 	}
 
@@ -365,7 +485,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 				"endpointsAtProjectedKVCacheCapacity", atProjectedCapacity)
 		}
 	}
-	return saturation
+	return saturation, len(candidates) - staleCount
 }
 
 // termLogDue reports whether staleWarnInterval has passed since the last log of saturation terms
@@ -414,6 +534,17 @@ func queueLimit(threshold int, headroom float64) float64 {
 	return limit
 }
 
+// routingLimits returns the queue depth and the KV cache usage at which Filter excludes an endpoint.
+func (d *Detector) routingLimits() (qLimit, kvLimit float64) {
+	return queueLimit(d.config.QueueDepthThreshold, d.config.Headroom),
+		min(1.0, d.config.KVCacheUtilThreshold*(1.0+d.config.Headroom))
+}
+
+// withinRoutingLimits reports whether Filter keeps an endpoint with these readings.
+func withinRoutingLimits(queueDepth, kvUsage, projectedKVUsage, qLimit, kvLimit float64) bool {
+	return queueDepth < qLimit && kvUsage < kvLimit && projectedKVUsage < 1.0
+}
+
 // queueCapCheckDue reports whether Filter compares the engine queue caps with its limit now. A check
 // starts staleWarnInterval after the last one and stays due for queueCapCheckWindow, which covers
 // every profile of a request. The prefill and decode profiles share the detector, and if one call
@@ -456,8 +587,7 @@ func (d *Detector) Filter(
 	_ *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint,
 ) []fwksched.Endpoint {
-	qLimit := queueLimit(d.config.QueueDepthThreshold, d.config.Headroom)
-	kvLimit := min(1.0, d.config.KVCacheUtilThreshold*(1.0+d.config.Headroom))
+	qLimit, kvLimit := d.routingLimits()
 
 	now := time.Now()
 	if len(endpoints) > 0 && d.queueCapCheckDue(now) {
@@ -476,8 +606,8 @@ func (d *Detector) Filter(
 		}
 
 		load := d.inFlightLoad(endpoint)
-		if queueDepth(podMetrics, endpoint, load) < qLimit && podMetrics.KVCacheUsagePercent < kvLimit &&
-			d.projectedKVCacheUsage(podMetrics, load) < 1.0 {
+		if withinRoutingLimits(queueDepth(podMetrics, endpoint, load), podMetrics.KVCacheUsagePercent,
+			d.projectedKVCacheUsage(podMetrics, load), qLimit, kvLimit) {
 			filtered = append(filtered, endpoint)
 		}
 	}
