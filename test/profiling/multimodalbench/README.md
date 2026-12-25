@@ -21,9 +21,9 @@ Reports `ns/op`, `ttft-ms/op`, `cpu-ms/op`, `B/op`, `allocs/op`, and `live-heap-
 
 ## Streamed chat
 
-`BenchmarkStreamedChatRequest` runs the `passthrough` and `decode` pipelines on 4 KiB chat requests, 16 at a time. The mock worker streams 128 content chunks per response, 2 ms apart, and flushes each one, so `ext_proc` carries every chunk to the EPP and back.
+`BenchmarkStreamedChatRequest` runs the `passthrough` and `decode` pipelines on 4 KiB chat requests, 16 at a time. The mock worker streams 128 content chunks per response, 2 ms apart, and flushes each one, so `ext_proc` carries every chunk to the EPP and back. `disagg_pd` is not covered here: its prefill phase returns a non-streamed JSON response, and the streamed comparison isolates `ext_proc`-vs-linked overhead on the decode SSE path, which `passthrough` and `decode` already exercise.
 
-It reports `ttft-p50-ms`, `ttft-p99-ms`, `cpu-ms/op`, `B/op`, and `allocs/op` per request. `ns/op` is the wall time divided by the number of requests, and the chunk interval dominates it. `cpu-ms/op` includes the client and the mock worker, which cost the same in both topologies, so the relative difference between the routers is larger than the one reported.
+It reports `ttft-p50-ms`, `ttft-p99-ms`, `cpu-ms/op`, `B/op`, and `allocs/op` per request. `ns/op` is the wall time divided by the number of requests, and the chunk interval dominates it. `cpu-ms/op` includes the client and mock worker in both topologies, and it also includes the fake Go gateway in `ext_proc`. `B/op` and `allocs/op` of `ext_proc` likewise include the fake gateway and overstate the Go memory of a real Envoy deployment.
 
 ## Run
 

@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -88,9 +89,11 @@ func TestStreamedChatTopologies(t *testing.T) {
 				if resp.StatusCode != http.StatusOK {
 					t.Fatalf("status: got %d want %d: %s", resp.StatusCode, http.StatusOK, got)
 				}
-				// The usage chunk and the [DONE] line follow the content chunks.
-				if n, want := bytes.Count(got, []byte("data: ")), contentChunks+2; n != want {
-					t.Fatalf("SSE data lines: got %d want %d", n, want)
+				// The content chunks arrive in order, then the usage chunk and
+				// the [DONE] line; the body reaches the client byte for byte.
+				want := strings.Repeat(sseChunk1, contentChunks) + sseChunk2 + sseDone
+				if string(got) != want {
+					t.Fatalf("unexpected SSE stream:\ngot:  %q\nwant: %q", got, want)
 				}
 			})
 		}
@@ -210,14 +213,14 @@ func BenchmarkStreamedChatRequest(b *testing.B) {
 				h := startHarness(b, topo, mode)
 				h.stats.contentChunks.Store(contentChunks)
 				// Warm up TCP/gRPC connections before timing.
-				if _, err := runStreamedChats(h, body, concurrency, concurrency); err != nil {
+				if _, err := runStreamedChats(b.Context(), h, body, concurrency, concurrency); err != nil {
 					b.Fatalf("warmup requests: %v", err)
 				}
 
 				b.ReportAllocs()
 				cpuStart, cpuOK := processCPUTime()
 				b.ResetTimer()
-				ttfts, err := runStreamedChats(h, body, b.N, concurrency)
+				ttfts, err := runStreamedChats(b.Context(), h, body, b.N, concurrency)
 				b.StopTimer()
 				cpuEnd, _ := processCPUTime()
 				if err != nil {
@@ -238,21 +241,31 @@ func BenchmarkStreamedChatRequest(b *testing.B) {
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000.0 }
 
 // runStreamedChats sends n requests, at most concurrency at a time, and returns
-// the TTFT of each one and the first error.
-func runStreamedChats(h *benchHarness, body []byte, n, concurrency int) ([]time.Duration, error) {
+// the TTFT of each one and the first error. The first failure cancels the
+// context so the remaining requests are not dispatched or left in flight.
+func runStreamedChats(parent context.Context, h *benchHarness, body []byte, n, concurrency int) ([]time.Duration, error) {
 	ttfts := make([]time.Duration, n)
 	errs := make([]error, n)
 	next := make(chan int)
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
 	var wg sync.WaitGroup
 	for range min(n, concurrency) {
 		wg.Go(func() {
 			for i := range next {
-				ttfts[i], _, errs[i] = doStreamingRequest(context.Background(), h.client, h.baseURL, body)
+				if ttfts[i], _, errs[i] = doStreamingRequest(ctx, h.client, h.baseURL, body); errs[i] != nil {
+					cancel()
+				}
 			}
 		})
 	}
+dispatch:
 	for i := range n {
-		next <- i
+		select {
+		case next <- i:
+		case <-ctx.Done():
+			break dispatch
+		}
 	}
 	close(next)
 	wg.Wait()
@@ -260,6 +273,9 @@ func runStreamedChats(h *benchHarness, body []byte, n, concurrency int) ([]time.
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return ttfts, nil
 }
