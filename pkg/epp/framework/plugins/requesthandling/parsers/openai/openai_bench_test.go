@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"strings"
 	"testing"
 
 	commonrequest "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -199,9 +200,15 @@ func BenchmarkOpenAIParser_Responses(b *testing.B) {
 	}
 }
 
+// benchUserText returns one user message that repeats unit to at least n bytes.
+func benchUserText(unit string, n int) []any {
+	return []any{map[string]any{"role": "user", "content": strings.Repeat(unit, n/len(unit)+1)}}
+}
+
 // BenchmarkOpenAIParser_ChatCompletions measures /v1/chat/completions parsing across
 // text-only, multi-turn, agentic, and multimodal workloads. Each workload reports the
-// full ParseRequest and its two decode stages: the typed body and the routing envelope.
+// full ParseRequest and, as references, the two decoders ParseRequest falls back to:
+// the typed body (UnmarshalExactCase) and the routing envelope (UnmarshalEnvelope).
 //
 // Run:
 //
@@ -220,6 +227,8 @@ func BenchmarkOpenAIParser_ChatCompletions(b *testing.B) {
 		{name: "Text/ISL128K", body: openaibench.ChatBody(b, openaibench.Conversation(128*1024, 1), nil)},
 		{name: "Text/ISL32K-32turns", body: openaibench.ChatBody(b, openaibench.Conversation(32*1024, 32), nil)},
 		{name: "Text/ISL128K-64turns", body: openaibench.ChatBody(b, openaibench.Conversation(128*1024, 64), nil)},
+		{name: "Text/ISL32K-CJK", body: openaibench.ChatBody(b, benchUserText("路由器把请求发送到负载最低的节点。", 32*1024*openaibench.BytesPerToken), nil)},
+		{name: "Text/ISL32K-EscapedJSON", body: openaibench.ChatBody(b, benchUserText(`{"tool":"search","args":{"q":"pods","n":3}}`+"\n", 32*1024*openaibench.BytesPerToken), nil)},
 		{name: "Agentic/ISL32K-20tools-8calls", body: openaibench.AgenticChat32K(b, nil)},
 		{name: "MM/ImageURLx4-ISL1K", body: openaibench.ChatBody(b, []any{benchMultimodalMessage(openaibench.Text(shortPrompt),
 			benchImageURL(0), benchImageURL(1), benchImageURL(2), benchImageURL(3))}, nil)},
@@ -248,9 +257,12 @@ func BenchmarkOpenAIParser_ChatCompletions(b *testing.B) {
 			return err
 		}},
 		{name: "TypedBody", run: func(body []byte) error {
-			result, err := extractRequestBody(chatCompletionsAPI, body)
-			benchmarkChatBody = result
-			return err
+			var chat fwkrequest.ChatCompletionsRequest
+			if err := fwkrequest.UnmarshalExactCase(body, &chat); err != nil {
+				return err
+			}
+			benchmarkChatBody = &fwkrequest.InferenceRequestBody{ChatCompletions: &chat}
+			return validateChatCompletionsMessages(chat.Messages)
 		}},
 		{name: "Envelope", run: func(body []byte) error {
 			result, err := parserutil.UnmarshalEnvelope(body, commonrequest.FieldPrompt)
@@ -275,4 +287,29 @@ func BenchmarkOpenAIParser_ChatCompletions(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkOpenAIParser_VisionChat10MiB measures parsing a 10 MiB inline base64
+// vision chat completions request.
+func BenchmarkOpenAIParser_VisionChat10MiB(b *testing.B) {
+	const visionImageBase64Bytes = 10 << 20
+	body := openaibench.ChatBody(b, []any{
+		benchMultimodalMessage("what is in this image?", benchImageData(visionImageBase64Bytes*3/4)),
+	}, map[string]any{
+		"stream_options": map[string]any{"include_usage": true},
+	})
+	parser := NewOpenAIParser()
+	headers := map[string]string{":path": "/v1/chat/completions"}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		result, err := parser.ParseRequest(ctx, body, headers)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkChatParseResult = result
+	}
+	b.ReportMetric(float64(len(body))/1024, "body-KiB")
 }
