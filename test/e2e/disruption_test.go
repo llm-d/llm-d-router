@@ -181,7 +181,7 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 			targetPod := decodePods[0]
 
 			ginkgo.By("Force-deleting decode pod " + targetPod)
-			deletePodByName(targetPod, 0)
+			deletePodByName(targetPod)
 
 			ginkgo.By("Waiting for killed pod to be replaced")
 			gomega.Eventually(podGone(targetPod, nsName, 1), podRemovalTimeout, 1*time.Second).Should(gomega.BeTrue())
@@ -242,7 +242,7 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 				"streaming request failed to connect")
 
 			ginkgo.By(fmt.Sprintf("Force-deleting decode pod %s during the stream", targetPod))
-			deletePodByName(targetPod, 0)
+			deletePodByName(targetPod)
 
 			err := <-errCh
 			if err != nil {
@@ -327,7 +327,7 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 			eppPodName := eppPods[0].Name
 
 			ginkgo.By("Force-deleting EPP pod " + eppPodName)
-			deletePodByName(eppPodName, 0)
+			deletePodByName(eppPodName)
 
 			ginkgo.By("Verifying requests fail while EPP is down")
 			gomega.Eventually(func() bool {
@@ -576,14 +576,15 @@ func runTrafficLoop(ctx context.Context, tc *trafficCounter, httpClient *http.Cl
 	}
 }
 
-// deletePodByName force-deletes a pod by name with the given grace period (0 = immediate).
-func deletePodByName(podName string, gracePeriodSeconds int64) {
+// deletePodByName force-deletes a pod by name, so the pod gets no graceful shutdown.
+func deletePodByName(podName string) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
 			Namespace: getNamespace(),
 		},
 	}
+	gracePeriodSeconds := int64(0)
 	opts := &client.DeleteOptions{
 		GracePeriodSeconds: &gracePeriodSeconds,
 	}

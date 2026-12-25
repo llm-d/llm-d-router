@@ -401,7 +401,7 @@ var _ = ginkgo.Describe("Priority-routing EPP", func() {
 			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 
 			ginkgo.By("Force-deleting the primary EPP pod " + primaryName)
-			deletePodByName(primaryName, 0)
+			deletePodByName(primaryName)
 			deletedAt := time.Now()
 
 			ginkgo.By("Verifying the standby EPP serves while the primary is gone")
