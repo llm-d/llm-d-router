@@ -95,9 +95,10 @@ func TestMultiClusterMetricsDataSourceFactoryFiltersFamilies(t *testing.T) {
 // path fails the poll. A cluster without the label is scraped on the source's path.
 func TestMultiClusterMetricsDataSourceEndpointPaths(t *testing.T) {
 	bodies := map[string]string{"/metrics": `held{inference_pool="one"} 3`,
-		"/metrics/prefill": `held 1`, "/metrics/decode": `held 7`} // no inference_pool: pools are named by path
+		"/metrics/prefill": `held 1`, "/metrics/decode": `held 7`, // no inference_pool: pools are named by path
+		"/metrics?pool=prefill": `held 2`, "/metrics?pool=decode": `held 8`, "/metrics%3Fpool=prefill": `held 5`}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if body, ok := bodies[r.URL.Path]; ok {
+		if body, ok := bodies[r.RequestURI]; ok {
 			_, _ = w.Write([]byte("# TYPE held gauge\n" + body + "\n"))
 			return
 		}
@@ -114,13 +115,28 @@ func TestMultiClusterMetricsDataSourceEndpointPaths(t *testing.T) {
 			Labels: map[string]string{MetricsPathsLabel: paths}}, nil))
 		pools := map[string]float64{}
 		for _, m := range got["held"].GetMetric() {
-			l := m.GetLabel()
-			pools[l[len(l)-1].GetValue()] = m.GetGauge().GetValue()
+			pool := ""
+			for _, l := range m.GetLabel() {
+				if l.GetName() == MetricsPathSeriesLabel || (pool == "" && l.GetName() == "inference_pool") {
+					pool = l.GetValue()
+				}
+			}
+			require.NotContains(t, pools, pool, "two series named one pool")
+			pools[pool] = m.GetGauge().GetValue()
 		}
 		return pools, err
 	}
 
 	pools, err := poll("/metrics/prefill, /metrics/decode")
+	require.NoError(t, err)
+	require.Equal(t, map[string]float64{"/metrics/prefill": 1, "/metrics/decode": 7}, pools)
+	pools, err = poll("/metrics?pool=prefill,/metrics?pool=decode") // pools told apart by query string
+	require.NoError(t, err)
+	require.Equal(t, map[string]float64{"/metrics?pool=prefill": 2, "/metrics?pool=decode": 8}, pools)
+	pools, err = poll("/metrics?pool=prefill,/metrics%3Fpool=prefill") // an escaped "?" is part of the path
+	require.NoError(t, err)
+	require.Equal(t, map[string]float64{"/metrics?pool=prefill": 2, "/metrics%3Fpool=prefill": 5}, pools)
+	pools, err = poll("/metrics/prefill,/metrics/decode,/metrics/decode?") // an empty query is the same request
 	require.NoError(t, err)
 	require.Equal(t, map[string]float64{"/metrics/prefill": 1, "/metrics/decode": 7}, pools)
 	pools, err = poll("")

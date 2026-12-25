@@ -247,6 +247,13 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle fwkplugin.Ha
 // TypedName returns the type and name tuple of this plugin instance.
 func (p *Plugin) TypedName() fwkplugin.TypedName { return p.typedName }
 
+var _ fwkrh.ResponseBodyEndOfStreamOnly = (*Plugin)(nil)
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (p *Plugin) ResponseBodyEndOfStreamOnly() bool {
+	return true
+}
+
 // ResponseBody charges the request's cost to its user at end of stream, for every termination
 // cause, with the token counts fwkrh.Response.ChargedTokens reports.
 func (p *Plugin) ResponseBody(

@@ -60,17 +60,18 @@ func (p *p2pPeer) String() string {
 // routing.KVCachePrefillHeader, nil when the header is absent or malformed; a
 // prefill request without it fails. source is the request body's
 // kv_transfer_params.remote_kv_source block, nil when absent or rejected. body
-// is the parsed request body the source was taken from, without the source;
-// nil when the dispatcher left the body unread. raw is body in its JSON wire
+// is the request body the dispatcher parsed, without the source; nil when the
+// dispatcher left the body unread. raw is body in its JSON wire
 // form, for callers that need bytes rather than the parsed map.
 type p2pRouting struct {
-	prefill   *p2pPeer
-	source    *kvSource
-	body      map[string]any
-	raw       []byte
-	grpcReq   *vllmwire.Request
-	ecParams  map[string]any
-	encodeRan bool
+	prefill        *p2pPeer
+	source         *kvSource
+	body           map[string]any
+	raw            []byte
+	grpcReq        *vllmwire.Request
+	ecParams       map[string]any
+	encodeRan      bool
+	preparedPrompt *vllmwire.PreparedPrompt
 }
 
 // kvSource is a validated kv_transfer_params.remote_kv_source block: the peer
@@ -101,8 +102,8 @@ func (p p2pRouting) pullSource(logger logr.Logger) *kvSource {
 }
 
 // requestBody returns the request body as raw bytes and as the parsed map:
-// the ones the dispatcher read for the pull source, or r's body read here
-// when the dispatcher left it unread.
+// the ones the dispatcher read, or r's body read here when the dispatcher left
+// it unread.
 func (s *Server) requestBody(r *http.Request, w http.ResponseWriter, p2p p2pRouting) ([]byte, map[string]any, bool) {
 	if p2p.body != nil {
 		return p2p.raw, p2p.body, true
@@ -168,6 +169,8 @@ func (s *Server) handleP2P(w http.ResponseWriter, r *http.Request, prefillPodHos
 	// Decode request: pull KV from the prefiller's OffloadingConnector P2P tier. Original body
 	// (streaming, token limits) is preserved.
 	decodeData := maps.Clone(requestData)
+	// Only prefill reads the encoder cache; decode gets KV from prefill and a decoder without an ECConnector warns on the field.
+	delete(decodeData, reqcommon.FieldECTransferParams)
 	decodeData[reqcommon.FieldKVTransferParams] = reqcommon.RemotePrefillerParams(kvRequestID, p2p.prefill.host, p2p.prefill.port)
 	setPromptTokenIDs(decodeData[reqcommon.FieldKVTransferParams].(map[string]any), promptTokenIDs)
 

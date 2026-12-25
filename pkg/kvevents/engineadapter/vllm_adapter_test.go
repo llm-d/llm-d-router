@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -307,6 +308,25 @@ func TestVLLMParseMessage_ModelOnlyTopic(t *testing.T) {
 	assert.Equal(t, "llama-2-7b", modelName)
 }
 
+// TestVLLMParseMessage_OwnerLikeModelUnchanged tests that only the SGLang
+// adapter strips SGLang's owner suffix; vLLM publishes its topic as configured.
+func TestVLLMParseMessage_OwnerLikeModelUnchanged(t *testing.T) {
+	const model = "m/owner/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	payload, err := msgpack.Marshal([]any{
+		1234567890.0,
+		[]any{[]any{"BlockStored", []any{uint64(100)}, uint64(99), []uint32{1, 2, 3}, 16, nil, "gpu", nil, nil}},
+	})
+	require.NoError(t, err)
+
+	podID, modelName, _, err := NewVLLMAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic:   "kv@pod-1@" + model,
+		Payload: payload,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "pod-1", podID)
+	assert.Equal(t, model, modelName)
+}
+
 // TestVLLMParseMessage_BatchExtraTrailingFields tests a batch from a publisher
 // that serves snapshots, which appends its publisher_id to every batch.
 func TestVLLMParseMessage_BatchExtraTrailingFields(t *testing.T) {
@@ -561,15 +581,15 @@ func TestDecodeVLLMEvent_BlockStoredExtraTrailingFields(t *testing.T) {
 		nil,
 		"gpu",
 		"my-lora",
-		[]any{[]any{"extra", "keys"}}, // [8] extra_keys
-		uint64(0),                     // [9] group_idx
-		"full_attention",              // [10] kv_cache_spec_kind
-		nil,                           // [11] kv_cache_spec_sliding_window
-		nil,                           // [12] locality
-		nil,                           // [13] ownership
-		nil,                           // [14] session_id
-		nil,                           // [15] lookahead_token_ids
-		"completely-unknown-field",    // [16] future unknown field
+		[]any{[]any{"my-lora", "salt"}}, // [8] extra_keys
+		uint64(0),                       // [9] group_idx
+		"full_attention",                // [10] kv_cache_spec_kind
+		nil,                             // [11] kv_cache_spec_sliding_window
+		nil,                             // [12] locality
+		nil,                             // [13] ownership
+		nil,                             // [14] session_id
+		nil,                             // [15] lookahead_token_ids
+		"completely-unknown-field",      // [16] future unknown field
 	}
 
 	rawBytes, err := msgpack.Marshal(vllmEvent)
@@ -588,7 +608,7 @@ func TestDecodeVLLMEvent_BlockStoredExtraTrailingFields(t *testing.T) {
 	require.NotNil(t, blockStored.LoraName)
 	assert.Equal(t, "my-lora", *blockStored.LoraName)
 	require.NotNil(t, blockStored.ExtraKeys)
-	assert.Equal(t, [][]any{{"extra", "keys"}}, blockStored.ExtraKeys)
+	assert.Equal(t, [][]any{{"my-lora", kvblock.CacheSaltKey("salt")}}, blockStored.ExtraKeys)
 	require.NotNil(t, blockStored.GroupIdx)
 	assert.Equal(t, 0, *blockStored.GroupIdx)
 	assert.Equal(t, kvevents.KVCacheSpecKindFullAttention, blockStored.KVCacheSpecKind)
@@ -737,6 +757,44 @@ func TestDecodeVLLMEvent_BlockRemovedInvalidGroupIdx(t *testing.T) {
 
 func intPtr(v int) *int {
 	return &v
+}
+
+func TestVLLMBlockStored_CacheSalt(t *testing.T) {
+	image := []any{"img", int8(4)}
+	salt := kvblock.CacheSaltKey("salt")
+	for _, tt := range []struct {
+		name     string
+		loraName any
+		groupIdx any
+		raw      []any
+		want     [][]any
+	}{
+		{name: "text_only", groupIdx: 0, raw: []any{[]any{"salt"}, nil}, want: [][]any{{salt}, nil}},
+		{name: "after_an_image", groupIdx: 0, raw: []any{[]any{image, "salt"}, nil}, want: [][]any{{image, salt}, nil}},
+		{
+			name: "after_the_lora_name", loraName: "adapter", groupIdx: 0,
+			raw: []any{[]any{"adapter", "salt"}, []any{"adapter"}}, want: [][]any{{"adapter", salt}, {"adapter"}},
+		},
+		{
+			name: "equal_to_the_lora_name", loraName: "salt", groupIdx: 0,
+			raw: []any{[]any{"salt", "salt"}, []any{"salt"}}, want: [][]any{{"salt", salt}, {"salt"}},
+		},
+		{name: "before_a_prompt_embeds_digest", groupIdx: 1, raw: []any{[]any{"salt", []byte{1}}}, want: [][]any{{salt, []byte{1}}}},
+		{name: "no_group_idx_keeps_bare_strings", raw: []any{[]any{"img", "salt"}, nil}, want: [][]any{{"img", "salt"}, nil}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payload, err := msgpack.Marshal(map[string]any{
+				"type": "BlockStored", "block_hashes": []uint64{1}, "token_ids": []uint32{1}, "block_size": 16,
+				"lora_name": tt.loraName, "extra_keys": tt.raw, "group_idx": tt.groupIdx,
+			})
+			require.NoError(t, err)
+			event, err := decodeVLLMEvent(payload)
+			require.NoError(t, err)
+			stored, ok := event.(*kvevents.BlockStoredEvent)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, stored.ExtraKeys)
+		})
+	}
 }
 
 // TestVLLMBlockStoredInvalidExtraKeys tests invalid extra_keys type.

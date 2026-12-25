@@ -1949,7 +1949,7 @@ func TestNIXLV2LegsReplayDispatchedBody(t *testing.T) {
 
 			// The KV-cache-source path hands the connector a request whose
 			// GetBody replays the client body.
-			client := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+			client := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"logprobs":true,"logprob_token_ids":[32,33]}`)
 			inbound := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil)
 			r := cloneRequestWithBody(t.Context(), inbound, client)
 			rw := httptest.NewRecorder()
@@ -1962,6 +1962,13 @@ func TestNIXLV2LegsReplayDispatchedBody(t *testing.T) {
 				require.NotEmpty(t, sent[leg], "%s leg did not run", leg)
 				require.Equal(t, string(sent[leg]), string(replays[leg]), "%s GetBody must replay the dispatched body", leg)
 			}
+			var prefill, decode map[string]any
+			require.NoError(t, json.Unmarshal(sent["prefill"], &prefill))
+			require.NoError(t, json.Unmarshal(sent["decode"], &decode))
+			require.NotContains(t, prefill, reqcommon.FieldLogprobs)
+			require.NotContains(t, prefill, reqcommon.FieldLogprobTokenIDs)
+			require.Equal(t, true, decode[reqcommon.FieldLogprobs])
+			require.Equal(t, []any{float64(32), float64(33)}, decode[reqcommon.FieldLogprobTokenIDs])
 		})
 	}
 }

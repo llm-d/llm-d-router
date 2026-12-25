@@ -28,6 +28,8 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
+	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 )
 
 var (
@@ -71,7 +73,9 @@ func (fds *MetricsDataSource) SetErrors(errors map[types.NamespacedName]error) {
 
 // Dispatch satisfies PollingDispatcher. It returns the error configured for
 // the endpoint without touching its metrics; otherwise it writes the metrics
-// configured for the endpoint, if any.
+// configured for the endpoint, if any, and the WaitingQueueSize,
+// RunningRequestsSize and KVCacheUsagePercent scalar attributes that
+// core-metrics-extractor publishes from them.
 func (fds *MetricsDataSource) Dispatch(_ context.Context, ep fwkdl.Endpoint) error {
 	atomic.AddInt64(&fds.CallCount, 1)
 	fds.mu.RLock()
@@ -83,7 +87,20 @@ func (fds *MetricsDataSource) Dispatch(_ context.Context, ep fwkdl.Endpoint) err
 	if metrics, ok := fds.metrics[nn]; ok {
 		clone := metrics.Clone()
 		clone.UpdateTime = time.Now()
+		if clone.ScalarSamples == nil {
+			// Record the samples a real scrape of these fields writes, so scorers that
+			// require a sample from the latest scrape score the endpoint.
+			samples := fwkdl.NewScalarSampleUpdate(nil, "mock", clone.UpdateTime, 0)
+			samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, float64(clone.WaitingQueueSize))
+			samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, float64(clone.RunningRequestsSize))
+			samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, clone.KVCacheUsagePercent)
+			clone.ScalarSamples = samples.Result()
+		}
 		ep.UpdateMetrics(clone)
+		attrs := ep.GetAttributes()
+		attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.WaitingQueueSizeKey), attrmetrics.ScalarMetricValue(float64(clone.WaitingQueueSize)))
+		attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.RunningRequestsSizeKey), attrmetrics.ScalarMetricValue(float64(clone.RunningRequestsSize)))
+		attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.KVCacheUsagePercentKey), attrmetrics.ScalarMetricValue(clone.KVCacheUsagePercent))
 	}
 	return nil
 }

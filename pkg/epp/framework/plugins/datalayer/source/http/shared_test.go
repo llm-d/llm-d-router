@@ -185,6 +185,125 @@ func TestSharedScrape_RefetchesAfterTTL(t *testing.T) {
 	assert.Equal(t, 2, cl.count(sharedTestURL))
 }
 
+// inputRecorder is an extractor that keeps the last input Dispatch gave it.
+type inputRecorder[T any] struct {
+	last fwkdl.PollInput[T]
+}
+
+func (r *inputRecorder[T]) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "input-recorder", Name: "input-recorder"}
+}
+
+func (r *inputRecorder[T]) Extract(_ context.Context, in fwkdl.PollInput[T]) error {
+	r.last = in
+	return nil
+}
+
+// clockedClient advances clock before each request, so every fetch a shared
+// scrape stores gets its own time.
+type clockedClient struct {
+	Client
+	clock *fakeClock
+	step  time.Duration
+}
+
+func (c clockedClient) Get(ctx context.Context, target *url.URL, ep Addressable,
+	parser func(io.Reader) (any, error)) (any, error) {
+	c.clock.Advance(c.step)
+	return c.Client.Get(ctx, target, ep, parser)
+}
+
+func TestSharedScrape_KeepsFetchTime(t *testing.T) {
+	cl := newCountingClient()
+	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+	rec := &inputRecorder[int]{}
+	require.NoError(t, ds.AppendExtractor(rec))
+	eps := rankEndpoints("10.0.0.1:9080", 2)
+	fetched := clock.Now()
+
+	require.NoError(t, ds.Dispatch(t.Context(), eps[0]))
+	got := rec.last.ScrapeTime
+	assert.True(t, got.Equal(fetched), "ScrapeTime %v, want %v", got, fetched)
+
+	clock.Advance(40 * time.Millisecond)
+	require.NoError(t, ds.Dispatch(t.Context(), eps[1]))
+	assert.Equal(t, 1, cl.count(sharedTestURL), "the second rank reads the cached scrape")
+	got = rec.last.ScrapeTime
+	assert.True(t, got.Equal(fetched), "a cached result keeps its fetch time: ScrapeTime %v, want %v", got, fetched)
+
+	clock.Advance(500 * time.Millisecond)
+	require.NoError(t, ds.Dispatch(t.Context(), eps[1]))
+	assert.Equal(t, 2, cl.count(sharedTestURL))
+	got = rec.last.ScrapeTime
+	assert.True(t, got.Equal(clock.Now()), "a refetch after the TTL has its own time: ScrapeTime %v, want %v", got, clock.Now())
+}
+
+func TestSharedScrape_KeepsEarliestFetchTimeOfPaths(t *testing.T) {
+	cl := newCountingClient()
+	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+	ds.pathsLabel = "metricsPaths"
+	ds.merge = func(parts []any, _ []string) any { return parts[0] }
+	rec := &inputRecorder[int]{}
+	require.NoError(t, ds.AppendExtractor(rec))
+	endpoint := func(name, paths string) fwkdl.Endpoint {
+		return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID:          types.NamespacedName{Namespace: "ns", Name: name},
+			MetricsHost: "10.0.0.1:9080",
+			Labels:      map[string]string{"metricsPaths": paths},
+		}, fwkdl.NewMetrics())
+	}
+	fetchedA := clock.Now()
+	require.NoError(t, ds.Dispatch(t.Context(), endpoint("a", "/a")))
+
+	// /a comes from the cache and /b is fetched now, so the merged payload is as old as /a.
+	clock.Advance(40 * time.Millisecond)
+	require.NoError(t, ds.Dispatch(t.Context(), endpoint("a-and-b", "/a,/b")))
+	assert.Equal(t, 1, cl.count("http://10.0.0.1:9080/a"))
+	assert.Equal(t, 1, cl.count("http://10.0.0.1:9080/b"))
+	got := rec.last.ScrapeTime
+	assert.True(t, got.Equal(fetchedA), "ScrapeTime %v, want the /a fetch at %v", got, fetchedA)
+}
+
+func TestSharedScrape_FilterFallbackKeepsFetchTime(t *testing.T) {
+	const step = 40 * time.Millisecond // each request advances the clock: filtered fetch at step, retry at 2*step
+	boom := errors.New("500")
+	tests := []struct {
+		name       string
+		unfiltered map[string]int
+		retryErr   error
+		wantAt     time.Duration // ScrapeTime as an offset from the clock's start
+	}{
+		{name: "partial_answer_kept_when_retry_fails", retryErr: boom, wantAt: step},
+		{name: "partial_answer_kept_when_retry_is_empty", unfiltered: map[string]int{}, wantAt: step},
+		{name: "partial_answer_replaced_when_retry_is_complete", unfiltered: map[string]int{"need": 1, "also": 1}, wantAt: 2 * step},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &fakeClock{now: time.Unix(1_000_000, 0)}
+			start := clock.Now()
+			cl := clockedClient{
+				Client: scriptedClient{filtered: map[string]int{"need": 1}, unfiltered: tc.unfiltered, unfilteredErr: tc.retryErr},
+				clock:  clock,
+				step:   step,
+			}
+			ds := newFilterTestDS(cl,
+				WithSharedScrape(500*time.Millisecond),
+				WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+				WithRetryUnfilteredOnEmpty(requiredOf("need", "also")),
+			)
+			ds.shared.now = clock.Now
+			rec := &inputRecorder[map[string]int]{}
+			require.NoError(t, ds.AppendExtractor(rec))
+			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
+
+			require.NoError(t, ds.Dispatch(t.Context(), ep))
+			want := start.Add(tc.wantAt)
+			got := rec.last.ScrapeTime
+			assert.True(t, got.Equal(want), "ScrapeTime %v, want %v", got, want)
+		})
+	}
+}
+
 func TestSharedScrape_SharesErrorsAndRecovers(t *testing.T) {
 	cl := newCountingClient()
 	cl.err = errors.New("unexpected status code: 503")

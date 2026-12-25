@@ -52,23 +52,29 @@ const (
 // Field numbers come from the generated descriptors, so a renumbered field
 // fails at init instead of silently corrupting messages.
 var (
-	reqRequestID = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "request_id")
-	reqModel     = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "model")
-	reqText      = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "text")
-	reqTokenIDs  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "token_ids")
-	reqSampling  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "sampling")
-	reqStopping  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "stopping")
-	reqKV        = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "kv")
-	reqTruncate  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "truncate_prompt_tokens")
-	reqPriority  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "priority")
-	reqMedia     = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "media")
-	reqLoraName  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "lora_name")
-	reqResponse  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "response")
+	reqRequestID     = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "request_id")
+	reqModel         = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "model")
+	reqText          = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "text")
+	reqTokenIDs      = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "token_ids")
+	reqSampling      = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "sampling")
+	reqStopping      = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "stopping")
+	reqKV            = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "kv")
+	reqTruncate      = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "truncate_prompt_tokens")
+	reqPriority      = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "priority")
+	reqMedia         = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "media")
+	reqMediaIOKwargs = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "media_io_kwargs")
+	reqLoraName      = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "lora_name")
+	reqResponse      = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "response")
+	reqKVHints       = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "kv_hints")
+	reqSession       = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "session_id")
 
-	// respPerTokenFields are the ResponseOptions fields that add per-token or
-	// per-prompt-token data to the reply.
+	respOptPromptTokenIDs = protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_token_ids")
+	respOptPromptMedia    = protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_media")
+
+	// respPerTokenFields add per-token data or prompt media to the reply.
 	respPerTokenFields = []protowire.Number{
-		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_token_ids"),
+		respOptPromptTokenIDs,
+		respOptPromptMedia,
 		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_logprobs"),
 		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_candidates"),
 		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "output_logprobs"),
@@ -96,7 +102,6 @@ var (
 	mediaUUID     = protoscan.FieldNum(&vllmpb.MediaItem{}, "uuid")
 	mediaFeatures = protoscan.FieldNum(&vllmpb.MediaItem{}, "features")
 
-	featKwargs     = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "kwargs")
 	featIdentifier = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "identifier")
 	featOffset     = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "offset")
 	featLength     = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "length")
@@ -106,6 +111,8 @@ var (
 	respOutputs    = protoscan.FieldNum(&vllmpb.GenerateResponse{}, "outputs")
 
 	promptNumTokens = protoscan.FieldNum(&vllmpb.PromptInfo{}, "num_prompt_tokens")
+	promptTokenIDs  = protoscan.FieldNum(&vllmpb.PromptInfo{}, "token_ids")
+	promptMedia     = protoscan.FieldNum(&vllmpb.PromptInfo{}, "media")
 
 	seqFinishInfo = protoscan.FieldNum(&vllmpb.SequenceOutput{}, "finish_info")
 
@@ -125,6 +132,10 @@ var (
 		{num: ecTransferParamsJSON, name: "kv.ec_transfer_params_json"},
 	}
 )
+
+// kvHintsName is the canonical name of GenerateRequest.kv_hints, whose
+// actions name a peer the engine connects to.
+const kvHintsName = "kv_hints"
 
 type clientTransferField struct {
 	num  protowire.Number
@@ -155,6 +166,9 @@ type spanList struct {
 }
 
 func (l *spanList) add(span []byte) {
+	if len(span) == 0 {
+		return
+	}
 	l.bytes += len(span)
 	if l.count < inlineSpans {
 		l.inline[l.count] = span
@@ -195,6 +209,7 @@ type Request struct {
 	requestID      []byte
 	model          []byte
 	loraName       []byte
+	sessionID      []byte
 	text           []byte
 
 	tokenIDsFirst  []byte // first TokenIds message body
@@ -242,6 +257,9 @@ type Request struct {
 	kvBody   []byte // client kv body without kv_transfer_params{_json} and ec_transfer_params{_json}
 	kvCopied bool
 }
+
+// SessionID returns GenerateRequest.session_id (empty when omitted).
+func (r *Request) SessionID() string { return string(r.sessionID) }
 
 // RequestID returns GenerateRequest.request_id (empty when omitted).
 func (r *Request) RequestID() string { return string(r.requestID) }
@@ -342,7 +360,7 @@ func (r *Request) MaxNewTokens() (uint32, bool) { return r.maxNewTokens, r.hasMa
 func (r *Request) NumSequences() (uint32, bool) { return r.numSequences, r.hasNumSequences }
 
 // RequestsPerTokenExtras reports whether response options ask for prompt token
-// ids, prompt or output logprobs, or candidates. A field present with a zero
+// ids, prompt media, logprobs, or candidates. A field present with a zero
 // value counts too.
 func (r *Request) RequestsPerTokenExtras() bool { return r.perTokenExtras }
 
@@ -490,20 +508,13 @@ func ScanGenerateRequest(payload []byte) (Request, error) {
 		}
 
 		if carve {
-			req.addBase(payload[spanStart:pos])
+			req.base.add(payload[spanStart:pos])
 			spanStart = end
 		}
 		pos = end
 	}
-	req.addBase(payload[spanStart:])
+	req.base.add(payload[spanStart:])
 	return req, nil
-}
-
-func (r *Request) addBase(span []byte) {
-	if len(span) == 0 {
-		return
-	}
-	r.base.add(span)
 }
 
 // scanBaseField records the fields that stay in the base spans.
@@ -519,6 +530,11 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 			return ErrMalformed
 		}
 		r.loraName = value
+	case reqSession:
+		if wt != protowire.BytesType {
+			return ErrMalformed
+		}
+		r.sessionID = value
 	case reqText:
 		if wt != protowire.BytesType {
 			return ErrMalformed
@@ -727,9 +743,8 @@ func (r *Request) copyKVBody(extra int) {
 	r.kvCopied = true
 }
 
-// validateMediaItem checks a MediaItem body and its features submessage, so
-// that the MediaMetadataOnly rewrite, which re-encodes features, never meets
-// malformed bytes.
+// validateMediaItem checks the wire encoding of a MediaItem and its features
+// submessage before rewriting or forwarding the item.
 func validateMediaItem(body []byte) error {
 	return protoscan.ForEachField(body, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
 		if num == mediaFeatures && wt == protowire.BytesType {

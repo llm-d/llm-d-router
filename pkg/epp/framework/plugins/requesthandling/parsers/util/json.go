@@ -33,7 +33,7 @@ var ErrTrailingData = errors.New("unexpected trailing data after JSON value")
 
 // ParseRenderRequest reads only the envelope required for model routing.
 func ParseRenderRequest(data []byte) (*fwkrh.ParseResult, error) {
-	payload, err := UnmarshalEnvelope(data, "prompt", "system")
+	payload, err := UnmarshalEnvelope(data, "prompt", "system", reqcommon.FieldInput, reqcommon.FieldInstructions)
 	if err != nil {
 		return nil, err
 	}

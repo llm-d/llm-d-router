@@ -78,7 +78,7 @@ func NewSGLangAdapter() *SGLangAdapter {
 }
 
 func init() {
-	Register(EngineTypeSGLang, func() kvevents.EngineAdapter { return NewSGLangAdapter() })
+	Register(kvevents.EngineTypeSGLang, func() kvevents.EngineAdapter { return NewSGLangAdapter() })
 }
 
 // ShardingKey extracts the pod-id segment from a SGLang raw message topic.
@@ -93,6 +93,7 @@ func (s *SGLangAdapter) ShardingKey(msg *kvevents.RawMessage) string {
 // and decodes the msgpack payload into an EventBatch.
 func (s *SGLangAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, kvevents.EventBatch, error) {
 	podID, modelName := topicIdentity(msg)
+	modelName = stripOwnerSuffix(modelName)
 
 	batch := msgpackTypedEventBatch{schema: &sglangWireSchema}
 	if err := msgpack.Unmarshal(msg.Payload, &batch); err != nil {
@@ -105,6 +106,29 @@ func (s *SGLangAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, 
 	}
 
 	return podID, modelName, eventBatch, nil
+}
+
+// SGLang appends ownerSuffix and a lowercase hex SHA-256 digest of the cache
+// owner to the configured topic when a storage backend publishes under a cache
+// owner. The digest changes with each engine incarnation.
+const (
+	ownerSuffix    = "/owner/"
+	ownerDigestLen = 64 // hex length of a SHA-256 digest
+)
+
+// stripOwnerSuffix removes a trailing SGLang owner suffix from a model name.
+// Only that exact shape is removed, and never down to an empty model.
+func stripOwnerSuffix(model string) string {
+	cut := len(model) - len(ownerSuffix) - ownerDigestLen
+	if cut <= 0 || model[cut:cut+len(ownerSuffix)] != ownerSuffix {
+		return model
+	}
+	for _, c := range model[cut+len(ownerSuffix):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return model
+		}
+	}
+	return model[:cut]
 }
 
 type sglangMMRoutingSpan struct {
@@ -178,9 +202,36 @@ func decodeSGLangCacheSalt(dec *msgpack.Decoder, fields *typedEventFields) error
 	if err != nil {
 		return err
 	}
-	if msgpcode.IsFixedMap(code) || code == msgpcode.Map16 || code == msgpcode.Map32 {
-		return skipValue(dec)
+	if !fields.hasTag && (msgpcode.IsFixedMap(code) || code == msgpcode.Map16 || code == msgpcode.Map32) {
+		return decodeSGLangPositionalMetadata(dec, fields)
 	}
+	return decodeSGLangSaltString(dec, fields)
+}
+
+// SGLang v0.5.18 and v0.5.19 put cache_salt inside the positional metadata slot.
+func decodeSGLangPositionalMetadata(dec *msgpack.Decoder, fields *typedEventFields) error {
+	count, err := dec.DecodeMapLen()
+	if err != nil {
+		return err
+	}
+	for range count {
+		name, err := decodeString(dec)
+		if err != nil {
+			return err
+		}
+		if name == "cache_salt" {
+			err = decodeSGLangSaltString(dec, fields)
+		} else {
+			err = skipValueWithDepth(dec, maxDecodeDepth-1)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decodeSGLangSaltString(dec *msgpack.Decoder, fields *typedEventFields) error {
 	value, err := decodeOptionalString(dec)
 	if err != nil {
 		return fmt.Errorf("cache_salt is not a string: %w", err)

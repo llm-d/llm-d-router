@@ -467,7 +467,7 @@ retryLoop:
 	)
 	decodeStart := time.Now()
 
-	dreq := r.Clone(dCtx)
+	dreq := r.Clone(withDecodeHeaderTimeout(dCtx, s.decodeHeaderTimeoutFor(r, streamingEnabled)))
 	dreq.Header.Set(reqcommon.RequestIDHeaderKey, uuidStr)
 
 	decodeLocalRank, err := s.prepareNIXLV2SerialDecodeKVParams(ctx, logger, pKVTransferParams, uuidStr, transferKey, prefillPodHostPort, globalDPRank, localDPRank)

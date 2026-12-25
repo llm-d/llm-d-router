@@ -44,9 +44,11 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
@@ -149,12 +151,12 @@ func TestInFlightLoadProducer_PrefixMatchInfoProducerName(t *testing.T) {
 	// (indexed 2*4=8, matched 1*4=4 -> uncached 4).
 	hit := newStubSchedulingEndpoint("ep-hit")
 	hit.Put(preciseKey, attrprefix.NewPrefixCacheMatchInfo(1, 2, 4))
-	require.Equal(t, int64(4), producer.estimateRequestTokens(hit, nil, 5))
+	require.Equal(t, int64(4), producer.estimateRequestTokens(hit, nil, 5, false))
 
 	// Data under the approx (default) key is ignored, so it falls back to inputTokens.
 	miss := newStubSchedulingEndpoint("ep-miss")
 	miss.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(1, 2, 4))
-	require.Equal(t, int64(5), producer.estimateRequestTokens(miss, nil, 5))
+	require.Equal(t, int64(5), producer.estimateRequestTokens(miss, nil, 5, false))
 
 	// Exercise the real dependency sorter and current-request projection. The
 	// selected owner has 41,280 of 43,992 input tokens cached; charging the full
@@ -285,6 +287,22 @@ func TestInFlightLoadProducer_Extract(t *testing.T) {
 	load2 := val2.(*attrconcurrency.InFlightLoad)
 	require.Equal(t, int64(5), load2.Requests)
 	require.Equal(t, int64(500), load2.Tokens)
+}
+
+func TestInFlightLoadProducer_LocalInFlightLoadExcludesPeers(t *testing.T) {
+	t.Parallel()
+	producer := newTestProducer(t)
+	endpointID := fullEndpointName("local-endpoint")
+	producer.requestTracker.add(endpointID, 2)
+	producer.tokenTracker.add(endpointID, 20)
+
+	spec := producer.CrossReplicaState()
+	aggregate := spec.Aggregate([]any{spec.Read(endpointID), &attrconcurrency.InFlightLoad{Requests: 3, Tokens: 30}})
+	require.Equal(t, int64(5), aggregate.(*attrconcurrency.InFlightLoad).Requests)
+
+	requests, tokens := producer.LocalInFlightLoad(endpointID)
+	require.Equal(t, int64(2), requests)
+	require.Equal(t, int64(20), tokens)
 }
 
 func TestInFlightLoadProducer_Lifecycle(t *testing.T) {
@@ -1739,6 +1757,52 @@ func newStubSchedulingEndpointWithRole(name, role string) *stubSchedulingEndpoin
 	return ep
 }
 
+func TestInFlightLoadProducer_EmbeddingLoad(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		role         string
+		cachedBlocks int
+		want         int64
+	}{
+		{name: "unlabeled", want: 32},
+		{name: "decode", role: bylabel.RoleDecode, want: 32},
+		{name: "combined", role: bylabel.RolePrefillDecode, cachedBlocks: 1, want: 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			producer := newTestProducer(t)
+			ep := newStubSchedulingEndpoint(tc.name)
+			if tc.role != "" {
+				ep.metadata.Labels = map[string]string{bylabel.RoleLabel: tc.role}
+			}
+			if tc.cachedBlocks > 0 {
+				ep.Put(producer.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(tc.cachedBlocks, 2, 16))
+			}
+			req := makeTokenRequest("embedding", 32)
+			req.Body.Embeddings = &fwkrequest.EmbeddingsRequest{}
+			endpoints := []fwksched.Endpoint{ep}
+
+			require.NoError(t, producer.Produce(t.Context(), req, endpoints))
+			value, ok := ep.Get(producer.uncachedRequestTokensDk)
+			require.True(t, ok)
+			require.Equal(t, tc.want, value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+
+			req.SchedulingResult = &fwksched.SchedulingResult{
+				PrimaryProfileName: "default",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"default": {TargetEndpoints: endpoints},
+				},
+			}
+			require.NoError(t, producer.PreRequest(t.Context(), req, req.SchedulingResult))
+			id := ep.GetMetadata().ID.String()
+			require.Equal(t, tc.want, producer.tokenTracker.get(id))
+			producer.ResponseBody(t.Context(), req, &fwkrh.Response{EndOfStream: true}, nil)
+			require.Zero(t, producer.tokenTracker.get(id))
+		})
+	}
+}
+
 // TestInFlightLoadProducer_PDRoleAwareLoad verifies that estimateRequestTokens
 // applies a role-based load split in P/D deployments:
 //   - prefill-only endpoint: input tokens only   (output is the decode pod's cost)
@@ -1761,7 +1825,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("prefill-pod", bylabel.RolePrefill)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(inputTok), got)
 	})
 
@@ -1769,7 +1833,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("enc-prefill-pod", bylabel.RoleEncodePrefill)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(inputTok), got)
 	})
 
@@ -1777,7 +1841,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("decode-pod", bylabel.RoleDecode)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(outputTok), got)
 	})
 
@@ -1786,7 +1850,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		producer := newTestProducer(t)
 		producer.addEstimatedOutputTokens = false
 		ep := newStubSchedulingEndpointWithRole("decode-pod", bylabel.RoleDecode)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(inputTok), got, "without output estimation there is no output-length signal; input tokens are the only proxy")
 	})
 
@@ -1794,7 +1858,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpoint("mono-pod") // no role label
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(inputTok+outputTok), got)
 	})
 
@@ -1802,7 +1866,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("combined-pod", "prefill-decode")
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
 		require.Equal(t, int64(inputTok+outputTok), got)
 	})
 }
@@ -1870,6 +1934,11 @@ func TestInFlightLoadProducer_WarnsOnceOnMissingOutlenBucket(t *testing.T) {
 	ctx := log.IntoContext(context.Background(), logger)
 
 	res := makeSchedulingResult("warn-endpoint")
+	embedding := makeTokenRequest("embedding", 4)
+	embedding.Body.Embeddings = &fwkrequest.EmbeddingsRequest{}
+	require.NoError(t, producer.PreRequest(ctx, embedding, res))
+	require.Zero(t, warnings)
+
 	// makeTokenRequest sets no outlen-bucket attribute, so each PreRequest hits the
 	// missing-attribute branch; the sync.Once must collapse them to one warning.
 	require.NoError(t, producer.PreRequest(ctx, makeTokenRequest("w1", 4), res))
@@ -2146,4 +2215,208 @@ func TestInFlightLoadProducer_CrossReplicaState(t *testing.T) {
 	require.Equal(t, int64(300), total.Tokens)
 	require.Equal(t, int64(3), total.PendingRequests)
 	require.InDelta(t, 0.75, total.CompletionsPerSecond, 1e-9)
+}
+
+// makeBodyRequest returns a request of inputTokens prompt tokens whose JSON
+// body is payload, parsed as a request of the given API.
+func makeBodyRequest(requestID string, inputTokens int, api reqcommon.APIType, payload fwkrequest.PayloadMap) *fwksched.InferenceRequest {
+	req := makeTokenRequest(requestID, inputTokens)
+	req.Headers = map[string]string{":path": api.Path()}
+	req.Body.Payload = payload
+	switch api {
+	case reqcommon.APITypeChatCompletions:
+		req.Body.ChatCompletions = &fwkrequest.ChatCompletionsRequest{}
+	case reqcommon.APITypeVLLMGenerate, reqcommon.APITypeSGLangGenerate:
+		req.Body.Generate = &fwkrequest.GenerateRequest{}
+	default:
+		req.Body.Completions = &fwkrequest.CompletionsRequest{}
+	}
+	return req
+}
+
+// A request that asks vLLM for prompt logprobs is charged its whole prompt. The
+// prompt has 32,768 tokens in 512 blocks of 64, and the endpoint has 480 of the
+// blocks cached, so a request that reads the cache computes 2,048.
+func TestInFlightLoadProducer_PromptLogprobs(t *testing.T) {
+	t.Parallel()
+
+	const (
+		inputTok    = 32768
+		uncachedTok = 2048
+	)
+	promptLogprobs := fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: json.Number("0")}
+	generatePromptLogprobs := fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: map[string]any{
+		reqcommon.FieldPromptLogprobs: json.Number("1"),
+	}}
+	tests := []struct {
+		name      string
+		role      string
+		engine    string
+		addOutput bool
+		api       reqcommon.APIType
+		payload   fwkrequest.PayloadMap
+		want      int64
+	}{
+		{"monolithic_plain", "", "", false, reqcommon.APITypeCompletions, fwkrequest.PayloadMap{}, uncachedTok},
+		{"monolithic_prompt_logprobs", "", "", false, reqcommon.APITypeCompletions, promptLogprobs, inputTok},
+		{"monolithic_prompt_logprobs_with_output", "", "", true, reqcommon.APITypeCompletions, promptLogprobs, inputTok + LongOutputTokens},
+		{"monolithic_chat_echo", "", "", false, reqcommon.APITypeChatCompletions, fwkrequest.PayloadMap{reqcommon.FieldEcho: true}, inputTok},
+		{"monolithic_generate_prompt_logprobs", "", "", false, reqcommon.APITypeVLLMGenerate, generatePromptLogprobs, inputTok},
+		{"monolithic_sglang_generate_ignored", "", "", false, reqcommon.APITypeSGLangGenerate, generatePromptLogprobs, uncachedTok},
+		{"combined_prompt_logprobs", bylabel.RolePrefillDecode, "", false, reqcommon.APITypeCompletions, promptLogprobs, inputTok},
+		{"prefill_only_prompt_logprobs", bylabel.RolePrefill, "", false, reqcommon.APITypeCompletions, promptLogprobs, uncachedTok},
+		{"encode_prefill_prompt_logprobs", bylabel.RoleEncodePrefill, "", false, reqcommon.APITypeCompletions, promptLogprobs, uncachedTok},
+		{"encode_only_prompt_logprobs", bylabel.RoleEncode, "", false, reqcommon.APITypeCompletions, promptLogprobs, uncachedTok},
+		{"decode_only_prompt_logprobs", bylabel.RoleDecode, "", false, reqcommon.APITypeCompletions, promptLogprobs, inputTok},
+		{"decode_only_prompt_logprobs_with_output", bylabel.RoleDecode, "", true, reqcommon.APITypeCompletions, promptLogprobs, inputTok + LongOutputTokens},
+		{"decode_only_sglang_prompt_logprobs_with_output", bylabel.RoleDecode, "sglang", true, reqcommon.APITypeCompletions, promptLogprobs, LongOutputTokens},
+		{"labeled_vllm_prompt_logprobs", "", "vLLM", false, reqcommon.APITypeCompletions, promptLogprobs, inputTok},
+		{"sglang_prompt_logprobs", "", "sglang", false, reqcommon.APITypeCompletions, promptLogprobs, uncachedTok},
+		{"sglang_chat_echo", "", "sglang", false, reqcommon.APITypeChatCompletions, fwkrequest.PayloadMap{reqcommon.FieldEcho: true}, uncachedTok},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			producer := newTestProducer(t)
+			producer.addEstimatedOutputTokens = tt.addOutput
+			ep := newStubSchedulingEndpointWithRole("pod", tt.role)
+			ep.metadata.Labels[fwkplugins.EngineTypeLabelKey] = tt.engine
+			ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(480, 512, 64))
+			req := makeBodyRequest("r", inputTok, tt.api, tt.payload)
+			req.PutAttribute(outlenbucket.AttributeKey, outlenbucket.Long)
+			require.NoError(t, producer.Produce(t.Context(), req, []fwksched.Endpoint{ep}))
+			value, ok := ep.Get(producer.uncachedRequestTokensDk)
+			require.True(t, ok)
+			require.Equal(t, tt.want, value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+		})
+	}
+}
+
+// A single-profile request that asks for prompt logprobs is charged its whole
+// prompt at dispatch.
+func TestInFlightLoadProducer_PromptLogprobs_PreRequest(t *testing.T) {
+	t.Parallel()
+
+	producer := newTestProducer(t)
+	producer.addEstimatedOutputTokens = false
+	res := makeSchedulingResult("pod")
+	ep := res.ProfileResults["default"].TargetEndpoints[0].(*stubSchedulingEndpoint)
+	ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(480, 512, 64))
+	req := makeBodyRequest("req-prompt-logprobs", 32768, reqcommon.APITypeCompletions,
+		fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: json.Number("0")})
+
+	require.NoError(t, producer.PreRequest(t.Context(), req, res))
+	require.Equal(t, int64(32768), producer.tokenTracker.get(fullEndpointName("pod")))
+}
+
+// With every stage on combined-role workers, the encode and prefill profiles'
+// requests are capped and read the cache; the primary profile's request asks
+// for prompt logprobs and computes the whole prompt. Produce runs before the
+// profiles pick and charges every endpoint the whole prompt.
+func TestInFlightLoadProducer_PromptLogprobs_StageProfiles(t *testing.T) {
+	t.Parallel()
+
+	producer := newTestProducer(t)
+	producer.addEstimatedOutputTokens = false
+	ctx := t.Context()
+
+	encodeEP := newStubSchedulingEndpointWithRole("encode-pod", bylabel.RoleEncodePrefillDecode)
+	prefillEP := newStubSchedulingEndpointWithRole("prefill-pod", bylabel.RolePrefillDecode)
+	decodeEP := newStubSchedulingEndpointWithRole("decode-pod", bylabel.RolePrefillDecode)
+	endpoints := []*stubSchedulingEndpoint{encodeEP, prefillEP, decodeEP}
+	for _, ep := range endpoints {
+		ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(480, 512, 64))
+	}
+
+	req := makeBodyRequest("req-prompt-logprobs-pd", 32768, reqcommon.APITypeCompletions,
+		fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: json.Number("1")})
+	require.NoError(t, producer.Produce(ctx, req, []fwksched.Endpoint{encodeEP, prefillEP, decodeEP}))
+	for _, ep := range endpoints {
+		value, ok := ep.Get(producer.uncachedRequestTokensDk)
+		require.True(t, ok)
+		require.Equal(t, int64(32768), value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+	}
+
+	res := pdResult(prefillEP, decodeEP)
+	res.ProfileResults["encode"] = &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{encodeEP}}
+	require.NoError(t, producer.PreRequest(ctx, req, res))
+	require.Equal(t, int64(2048), producer.tokenTracker.get(fullEndpointName("encode-pod")))
+	require.Equal(t, int64(2048), producer.tokenTracker.get(fullEndpointName("prefill-pod")))
+	require.Equal(t, int64(32768), producer.tokenTracker.get(fullEndpointName("decode-pod")))
+}
+
+// A single chat request can produce several completions. Only output work
+// scales with n, and the final usage covers all choices together.
+func TestChatChoiceLoad(t *testing.T) {
+	ctx := t.Context()
+	parser := openai.NewOpenAIParser()
+	parsed, err := parser.ParseRequest(ctx, []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"n":4,"max_completion_tokens":256}`), map[string]string{":path": "/v1/chat/completions"})
+	require.NoError(t, err)
+	p := newTestProducer(t)
+	req := makeTokenRequest("choices", 32)
+	parsed.Body.TokenizedRequest = req.Body.TokenizedRequest
+	req.Body = parsed.Body
+	require.NotNil(t, req.Body.MaxOutputTokens)
+	require.Equal(t, int64(256), *req.Body.MaxOutputTokens)
+	req.SchedulingResult = makeSchedulingResult("pod")
+	id := fullEndpointName("pod")
+	require.NoError(t, p.PreRequest(ctx, req, req.SchedulingResult))
+	require.Equal(t, int64(1), p.requestTracker.get(id))
+	require.Equal(t, int64(1056), p.tokenTracker.get(id))
+	req.Body = req.Body.ResponsePhaseView()
+	p.ResponseBody(ctx, req, &fwkrh.Response{
+		StartOfStream: true, EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural,
+		Usage: fwkrequest.Usage{CompletionTokens: 1024},
+	}, nil)
+	require.Zero(t, p.tokenTracker.get(id))
+	require.Zero(t, p.requestTracker.get(id))
+	require.Equal(t, int64(256), p.tokenEstimator.EstimateOutputFromRequest(makeTokenRequest("next", 32)))
+}
+
+// A single SSE read can contain per-choice progress and the final aggregate.
+// Only the aggregate should train the estimator, once per request.
+func TestChatChoiceStreamingUsage(t *testing.T) {
+	ctx := t.Context()
+	parser := openai.NewOpenAIParser()
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"n":4,"stream":true,
+        "stream_options":{"include_usage":true,"continuous_usage_stats":true}}`)
+	parsed, err := parser.ParseRequest(ctx, body, map[string]string{":path": "/v1/chat/completions"})
+	require.NoError(t, err)
+
+	p := newTestProducer(t)
+	req := makeTokenRequest("streaming-choices", 32)
+	parsed.Body.TokenizedRequest = req.Body.TokenizedRequest
+	req.Body = parsed.Body
+	req.SchedulingResult = makeSchedulingResult("pod")
+	require.NoError(t, p.PreRequest(ctx, req, req.SchedulingResult))
+	req.Body = req.Body.ResponsePhaseView()
+
+	headers := map[string]string{"content-type": "text/event-stream"}
+	progress := []byte("data: " + `{"choices":[{"index":0,"delta":{"content":"a"}}],"usage":{"completion_tokens":128}}` + "\n\n")
+	first, err := parser.ParseResponse(ctx, progress, headers, false)
+	require.NoError(t, err)
+	require.NotNil(t, first.Usage)
+	p.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true, Usage: *first.Usage}, nil)
+	next := makeTokenRequest("next", 32)
+	require.Equal(t, UnknownOutputTokens, p.tokenEstimator.EstimateOutputFromRequest(next))
+
+	final := []byte(`data: {"choices":[{"index":3,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":320}}
+
+data: {"choices":[],"usage":{"prompt_tokens":32,"completion_tokens":1024,"total_tokens":1056}}
+
+data: [DONE]
+
+`)
+	last, err := parser.ParseResponse(ctx, final, headers, true)
+	require.NoError(t, err)
+	require.NotNil(t, last.Usage)
+	require.Equal(t, 1024, last.Usage.CompletionTokens)
+	p.ResponseBody(ctx, req, &fwkrh.Response{
+		EndOfStream:      true,
+		TerminationCause: fwkrh.TerminationCauseNatural,
+		Usage:            *last.Usage,
+	}, nil)
+	require.Equal(t, int64(256), p.tokenEstimator.EstimateOutputFromRequest(next))
+	require.Equal(t, int64(1024), p.tokenEstimator.EstimateOutputFromRequest(req))
+	require.Zero(t, p.tokenTracker.get(fullEndpointName("pod")))
 }

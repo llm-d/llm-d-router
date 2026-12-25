@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
@@ -126,7 +127,7 @@ func TestSetupPeerDiscoveryConnectsStoreToSyncer(t *testing.T) {
 	r := runnerWithPeerPlugins(t, disc, syncer)
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("my-peers"), "pool-ns"))
+	require.NoError(t, engine.SetupPeerDiscovery(mgr, r.PluginHandle, peersConfigRef("my-peers"), "pool-ns", setupLog))
 	require.Len(t, mgr.added, 1, "discovery runs as a manager runnable")
 	require.NotNil(t, syncer.source, "the syncer was given the peer set")
 	assert.Empty(t, syncer.source.Peers())
@@ -159,7 +160,7 @@ func TestSetupPeerDiscoveryLeavesNonConsumingSyncer(t *testing.T) {
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), &externalStoreSyncer{})
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("my-peers"), "pool-ns"))
+	require.NoError(t, engine.SetupPeerDiscovery(mgr, r.PluginHandle, peersConfigRef("my-peers"), "pool-ns", setupLog))
 	assert.Len(t, mgr.added, 1)
 }
 
@@ -168,7 +169,7 @@ func TestSetupPeerDiscoveryWithoutSyncer(t *testing.T) {
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), nil)
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("my-peers"), "pool-ns"))
+	require.NoError(t, engine.SetupPeerDiscovery(mgr, r.PluginHandle, peersConfigRef("my-peers"), "pool-ns", setupLog))
 	assert.Len(t, mgr.added, 1)
 }
 
@@ -177,7 +178,7 @@ func TestSetupPeerDiscoveryDisabled(t *testing.T) {
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), &externalStoreSyncer{})
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, &configapiv1.EndpointPickerConfig{}, "pool-ns"))
+	require.NoError(t, engine.SetupPeerDiscovery(mgr, r.PluginHandle, &configapiv1.EndpointPickerConfig{}, "pool-ns", setupLog))
 	assert.Empty(t, mgr.added)
 }
 
@@ -186,19 +187,19 @@ func TestSetupPeerDiscoveryRequiredByPeerConsumingSyncer(t *testing.T) {
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), &peerConsumingSyncer{})
 	mgr := &addOnlyManager{}
 
-	err := r.setupPeerDiscovery(mgr, &configapiv1.EndpointPickerConfig{}, "pool-ns")
+	err := engine.SetupPeerDiscovery(mgr, r.PluginHandle, &configapiv1.EndpointPickerConfig{}, "pool-ns", setupLog)
 	assert.ErrorContains(t, err, "dataLayer.discovery.peers")
 	assert.Empty(t, mgr.added)
 }
 
 func TestSetupPeerDiscoveryPluginRefNotFound(t *testing.T) {
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), nil)
-	err := r.setupPeerDiscovery(&addOnlyManager{}, peersConfigRef("missing"), "pool-ns")
+	err := engine.SetupPeerDiscovery(&addOnlyManager{}, r.PluginHandle, peersConfigRef("missing"), "pool-ns", setupLog)
 	assert.ErrorContains(t, err, "missing")
 }
 
 func TestSetupPeerDiscoveryNotPeerDiscovery(t *testing.T) {
 	r := runnerWithPeerPlugins(t, &externalStoreSyncer{}, nil)
-	err := r.setupPeerDiscovery(&addOnlyManager{}, peersConfigRef("my-peers"), "pool-ns")
+	err := engine.SetupPeerDiscovery(&addOnlyManager{}, r.PluginHandle, peersConfigRef("my-peers"), "pool-ns", setupLog)
 	assert.ErrorContains(t, err, "PeerDiscovery")
 }

@@ -17,8 +17,8 @@ The Core Metrics Extractor is a data layer plugin responsible for extracting mod
     -   **Running Requests Size**: Number of requests currently being processed.
     -   **KV Cache Usage**: Percentage of KV cache currently utilized.
     -   **LoRA Adapters**: Information about active and waiting LoRA adapters.
-    -   **Cache Configuration**: Block size and total number of GPU blocks.
-    -   **Offload-extended KV cache capacity** (optional): The token capacity of a host-memory KV cache tier (`cacheTotalTokensSpec`, read from a label when `cacheTotalTokensLabelName` is set) and whether the engine has offloaded KV cache at all (`cacheOffloadDetectionSpec`, true while the metric is above zero). The built-in configs read SGLang's `sglang:hicache_host_total_tokens` and vLLM's `cpu_kv_cache_size_tokens` label on `vllm:kv_offload_config_info`, and detect vLLM offloading from `vllm:kv_offload_total_bytes_total`. A scrape without these families is not an extraction error. See [TotalKVCacheTokens](../../../../../../../docs/plugin-metric-protocol.md#totalkvcachetokens-optional).
+    -   **Cache Configuration** (optional): Block size and total number of GPU blocks. Absent families or unmatched series for `cacheInfoSpec`, `cacheBlockSizeSpec`, or `cacheNumBlocksSpec` leave existing fields unchanged without emitting an extraction error (logged once at default verbosity and at `TRACE` thereafter), while malformed values (`NaN`/`Inf`, unsupported types, or non-integer labels) still fail extraction.
+    -   **Offload-extended KV cache capacity** (optional): The token capacity of a host-memory KV cache tier (`cacheTotalTokensSpec`, read from a label when `cacheTotalTokensLabelName` is set) and whether the engine has offloaded KV cache at all (`cacheOffloadDetectionSpec`, true while the metric is above zero). The built-in configs read SGLang's `sglang:hicache_host_total_tokens` and vLLM's `cpu_kv_cache_size_tokens` label on `vllm:kv_offload_config_info`, and detect vLLM offloading from `vllm:kv_offload_total_bytes_total`. A scrape without these families is not an extraction error (logged once at default verbosity and at `TRACE` thereafter). See [TotalKVCacheTokens](../../../../../../../docs/plugin-metric-protocol.md#totalkvcachetokens-optional).
     -   **Tiered Offloading** (optional): vLLM KV cache tiering metrics (`kv_offload_tiering_*`, vLLM 0.28.0 or later) when vLLM is configured with `TieringOffloadingSpec`. Skipped without an extraction error on non-tiering deployments.
 5.  Stores these values as attributes on the endpoint, making them available to scheduling plugins.
 
@@ -31,7 +31,7 @@ A model server that runs several engines in one Pod exposes one series per engin
 -   `KvCacheMaxTokenCapacity` is the maximum over the matching series, in line with the block count, which is read from one series: each engine's offload tier is sized for that engine, and the prefix cache index is sized per engine's cache.
 -   The tiered offloading attributes are the sum over the matching series, so they cover every engine rank of the Pod. Series of the primary tier (`tier="0:primary"`) are never included.
 -   The NIXL failure counters are the sum over the matching series, so they cover every engine of the Pod.
--   The SGLang decode prealloc queue attribute (`sglang_decode_prealloc_queue_reqs`) is the sum over the matching series, so it covers every engine rank of the Pod.
+-   The SGLang disaggregated queue attributes (`sglang_decode_prealloc_queue_reqs`, `sglang_prefill_bootstrap_queue_reqs`, and `sglang_prefill_inflight_queue_reqs`) are the sum over the matching series, so they cover every engine rank of the Pod. Under `--enable-metrics-for-all-schedulers` with intra-shard parallelism (`TP > 1` or `PP > 1`), custom metrics use plain `sum` aggregation rather than intra-shard replica deduplication.
 
 An endpoint that is one of several data-parallel ranks behind its Pod's port (see [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)) reads only its own rank's series. The extractor drops every series whose rank label names a different rank than the endpoint's data-parallel rank, then applies the rules above to the series left, which is the rank's own value for each per-engine family. Series without the rank label are kept. The engine config's `rankLabelName` sets the rank label; the built-in `vllm` config uses `engine` and the `sglang` config uses `dp_rank`, and the other built-in configs set none, so their rank endpoints read the combined Pod values.
 
@@ -91,6 +91,21 @@ The built-in `vllm` config stores the number of open WebSocket connections as th
 
 The built-in `sglang` config stores the number of decode requests waiting on KV preallocation as the `sglang_decode_prealloc_queue_reqs` scalar attribute (`SGLangDecodePreallocQueueReqsDataKey`), read from `sglang:num_decode_prealloc_queue_reqs{priority=""}` with `aggregation: sum` and `optional: true`. SGLang reports this metric only on disaggregated decode workers; unified and prefill-only workers omit it without an extraction error, and an endpoint that has never reported it has no `sglang_decode_prealloc_queue_reqs` attribute. Consumers can read it via `endpoint-attribute-scorer` (`attributeKey: sglang_decode_prealloc_queue_reqs`) or `endpoint-attribute-filter` (`attribute: sglang_decode_prealloc_queue_reqs`).
 
+Similarly, the built-in `sglang` config stores two disaggregated prefill queue gauges as optional scalar attributes (both with `aggregation: sum` and `optional: true`):
+
+| Attribute | SGLang metric | Reported on |
+|---|---|---|
+| `sglang_prefill_bootstrap_queue_reqs` | `sglang:num_prefill_bootstrap_queue_reqs{priority=""}` | Disaggregated prefill workers (bootstrap handshake queue). |
+| `sglang_prefill_inflight_queue_reqs` | `sglang:num_prefill_inflight_queue_reqs{priority=""}` | Disaggregated prefill workers (in-flight KV transfer queue). |
+
+Unified and decode-only workers omit both gauges without an extraction error, and an endpoint that has never reported them carries neither attribute. Consumers can read them via `endpoint-attribute-scorer` or `endpoint-attribute-filter`.
+
+### Scrapes shared between EPP replicas
+
+With `syncCrossReplicaState: true`, each EPP publishes its last scrape of an endpoint under an `OwnershipSingleOwner` key. The other EPPs apply it as if they had scraped the endpoint themselves: the `Metrics` fields, the scalar attributes and the scalar samples. Of two observations of one metric the later counts, whichever EPP made it, so a metric missing from a scrape keeps its last value and the time of that value. An EPP publishes only what it scraped itself, and stops once a later scrape of a peer was applied. A scrape read with another engine mapping is ignored.
+
+An applied scrape is dated on the receiving EPP's clock: its first arrival minus the age it had when it was published. The publishing EPP measures that age, so clock skew between replicas has no effect. The date is later than the real scrape by the time the value spent in transit. Publishing a scrape again does not change its date, so the metrics go stale once their publisher stops scraping. An EPP that starts after that can date an old scrape too late, by up to a second or half its age.
+
 ## Configuration
 
 The plugin config supports:
@@ -98,6 +113,7 @@ The plugin config supports:
 -   `engineLabelKey`: The Pod label key used to identify the engine type. Defaults to `llm-d.ai/engine-type`.
 -   `defaultEngine`: The engine type to use if the label is missing. Defaults to `vllm`.
 -   `filterByRank`: Filter scraped families to each endpoint's `RankIndex` by `rankLabelName`, even when endpoints use distinct ports. Defaults to `false`. Set to `true` when multi-port ranks share one scraped `/metrics` port.
+-   `syncCrossReplicaState`: Publish the metrics this replica scrapes to the other EPP replicas and apply theirs, when `dataLayer.crossReplica` names a syncer. Defaults to `false`. See [Scrapes shared between EPP replicas](#scrapes-shared-between-epp-replicas).
 -   `engineConfigs`: A list of engine-specific metric specifications.
     Each engineConfig can set `rankLabelName`, the label naming the data-parallel rank of a series (see [Families with several series](#families-with-several-series)).
     Each engineConfig can include `customMetrics` entries.
@@ -108,8 +124,9 @@ The plugin config supports:
     or leaves it unset if no value has been extracted.
     A source metric missing from the scrape is an extraction error unless its
     `customMetrics` entry sets `optional: true`, which skips that entry for
-    the scrape.
+    the scrape (logging once at default verbosity and at `TRACE` thereafter).
     A selector supports exact matches (`label="value"`) and exclusions (`label!="value"`).
+    As in PromQL, a value may be double-, single- or backtick-quoted, and a quoted value may contain `,`, `=` or `}`. Double- and single-quoted values take Go escape sequences (so `"C:\\temp"` is needed for a literal backslash) and cannot span lines; backtick-quoted values are raw. An unquoted value that starts with `=` or `~` must be quoted.
     Configuration fails to load if a selector repeats the same label and operator with different values.
     As in PromQL, a series without the label has the value `""`, so `label=""` selects it.
     Without `aggregation`, the extractor reads the latest matching series.

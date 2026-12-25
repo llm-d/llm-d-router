@@ -20,6 +20,17 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
+// Engine types select the inference engine adapter that decodes a batch.
+// Config.EngineType carries one, and engineadapter registers its adapters
+// under them. The set is closed, which is what bounds the engine_type metric
+// label.
+const (
+	// EngineTypeVLLM selects the vLLM adapter, and is the default.
+	EngineTypeVLLM = "vllm"
+	// EngineTypeSGLang selects the SGLang adapter.
+	EngineTypeSGLang = "sglang"
+)
+
 // KVCacheSpecKind identifies vLLM KV cache group semantics.
 type KVCacheSpecKind string
 
@@ -173,6 +184,7 @@ func (e *BlockRemovedEvent) Type() EventType {
 
 // AllBlocksClearedEvent represents all blocks being cleared from a pod's cache.
 type AllBlocksClearedEvent struct {
+	// DeviceTier limits the clear to one tier. Empty clears every tier.
 	DeviceTier string
 }
 

@@ -102,6 +102,26 @@ func TestSubscriberManager_RemoveSubscriber(t *testing.T) {
 	assert.Len(t, identifiers, 0)
 }
 
+func TestSubscriberManager_FinishLookupIgnoresResultAfterDelete(t *testing.T) {
+	ctx := t.Context()
+	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), nil, nil, nil)
+	require.NoError(t, err)
+	defer pool.Shutdown(ctx)
+	sm := kvevents.NewSubscriberManager(pool)
+	defer sm.Shutdown(ctx)
+
+	podID := "default/test-pod-0"
+	lookupCtx := sm.StartLookup(ctx, podID)
+	sm.RemoveSubscriber(ctx, podID)
+	require.ErrorIs(t, lookupCtx.Err(), context.Canceled)
+
+	err = sm.FinishLookup(ctx, lookupCtx, podID, "127.0.0.1:8000",
+		"tcp://127.0.0.1:5557", "", "kv@", true)
+	require.NoError(t, err)
+	ids, _ := sm.GetActiveSubscribers()
+	require.Empty(t, ids)
+}
+
 func TestSubscriberManager_MultipleSubscribers(t *testing.T) {
 	ctx := context.Background()
 

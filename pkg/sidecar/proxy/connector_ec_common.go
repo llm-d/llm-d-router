@@ -320,6 +320,10 @@ func (s *Server) fanoutEncoder(
 	return grp.Wait()
 }
 
+// encodeRanKey marks a request whose encoder stage ran, so the P/D connector
+// sends it to prefill instead of trying decode first.
+const encodeRanKey contextKey = "encode_ran"
+
 // runPDPipeline finalizes the post-encoder request and dispatches it to the
 // configured P/D connector or directly to the decoder. The caller has already
 // generated requestID and merged any encoder-side metadata into
@@ -353,7 +357,11 @@ func (s *Server) runPDPipeline(
 		return
 	}
 
-	pdRequest := cloneRequestWithBody(r.Context(), r, modifiedBody)
+	ctx := r.Context()
+	if p2p.encodeRan {
+		ctx = context.WithValue(ctx, encodeRanKey, true)
+	}
+	pdRequest := cloneRequestWithBody(ctx, r, modifiedBody)
 	pdRequest.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 
 	destination := "decoder"
