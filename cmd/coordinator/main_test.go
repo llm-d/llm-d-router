@@ -36,12 +36,14 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
@@ -310,6 +312,37 @@ func TestRun_MetricsPortCollision_DrainsCoordinatorServer(t *testing.T) {
 	}
 }
 
+// A bind failure of the coordinator server must stop the metrics server too;
+// otherwise run would never return.
+func TestRun_ListenAddrCollision_StopsMetricsServer(t *testing.T) {
+	blocker, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = blocker.Close() })
+	listenAddr := blocker.Addr().String()
+	metricsPort, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+
+	cfg := config.ServerConfig{
+		ListenAddr:      listenAddr,
+		ShutdownTimeout: time.Second,
+		ReadTimeout:     time.Second,
+		MetricsPort:     metricsPort,
+	}
+	srv := newTestServer(t, listenAddr)
+
+	done := make(chan error, 1)
+	go func() { done <- run(context.Background(), srv, cfg, nil) }()
+
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "coordinator server:")
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not return within 5s")
+	}
+	_, err = scrapeMetrics(metricsPort)
+	require.Error(t, err, "metrics server must be shut down before run returns")
+}
+
 func TestRun_InvalidMetricsTLSDrainsCoordinatorServer(t *testing.T) {
 	// The metrics server fails loading its TLS cert/key before ever binding
 	// metricsPort, so a bare port number carries no bind race for it.
@@ -407,6 +440,183 @@ func TestRun_DrainTimeout_ServesWithConnectionCloseThenShutsDown(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not return within 5s after cancel")
 	}
+}
+
+// scrapeMetrics returns the /metrics body served on port.
+func scrapeMetrics(port int) (string, error) {
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Get("http://127.0.0.1:" + strconv.Itoa(port) + "/metrics")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("status %d: %s", resp.StatusCode, body)
+	}
+	return string(body), nil
+}
+
+// stepFunc is a pipeline step that answers the request itself.
+type stepFunc func(ctx context.Context, reqCtx *pipeline.RequestContext) error
+
+func (stepFunc) Name() string { return "test" }
+
+func (f stepFunc) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
+	return f(ctx, reqCtx)
+}
+
+// A request served in the drain window is counted like any other, so /metrics
+// must stay scrapeable for as long as the coordinator accepts requests.
+func TestRun_DrainTimeout_ExportsMetricsOfRequestsServedWhileDraining(t *testing.T) {
+	require.NoError(t, coordmetrics.Register(ctrlmetrics.Registry))
+	coordmetrics.Reset()
+	t.Cleanup(coordmetrics.Reset)
+
+	lis, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	listenAddr := lis.Addr().String()
+	metricsPort, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+
+	cfg := config.ServerConfig{
+		ListenAddr:      listenAddr,
+		ShutdownTimeout: time.Second,
+		DrainTimeout:    2 * time.Second,
+		ReadTimeout:     time.Second,
+		MetricsPort:     metricsPort,
+	}
+	step := stepFunc(func(_ context.Context, reqCtx *pipeline.RequestContext) error {
+		reqCtx.ResponseWriter.WriteHeader(http.StatusOK)
+		return nil
+	})
+	srv, err := server.New(cfg, pipeline.New([]pipeline.Step{step}),
+		gateway.NewWithTransport(nil, "http://gateway-stub.invalid"))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, srv, cfg, lis) }()
+	waitForHealthz(t, listenAddr, 5*time.Second)
+	require.Eventually(t, func() bool {
+		_, err := scrapeMetrics(metricsPort)
+		return err == nil
+	}, 2*time.Second, 20*time.Millisecond, "metrics server never came up")
+
+	cancel()
+	client := &http.Client{Timeout: 2 * time.Second}
+	require.Eventually(t, func() bool {
+		resp, err := client.Get("http://" + listenAddr + "/readyz")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusServiceUnavailable
+	}, 2*time.Second, 10*time.Millisecond, "coordinator never started draining")
+
+	resp, err := client.Post("http://"+listenAddr+reqcommon.PathCompletions, "application/json",
+		strings.NewReader(`{"model":"drain-model","prompt":"hi"}`))
+	require.NoError(t, err, "listener must stay open during the drain window")
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	metrics, err := scrapeMetrics(metricsPort)
+	require.NoError(t, err, "/metrics must stay up while the coordinator serves the drain window")
+	require.Contains(t, metrics, `llm_d_coordinator_request_total{model_name="drain-model"} 1`)
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not return within 5s after cancel")
+	}
+	_, err = scrapeMetrics(metricsPort)
+	require.Error(t, err, "metrics server must be shut down before run returns")
+}
+
+// With no drain window, Shutdown still waits up to ShutdownTimeout for
+// in-flight requests, and /metrics must outlast that wait.
+func TestRun_MetricsStayUpWhileInFlightRequestsFinish(t *testing.T) {
+	lis, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	listenAddr := lis.Addr().String()
+	metricsPort, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+
+	cfg := config.ServerConfig{
+		ListenAddr:      listenAddr,
+		ShutdownTimeout: 10 * time.Second,
+		ReadTimeout:     time.Second,
+		MetricsPort:     metricsPort,
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	step := stepFunc(func(ctx context.Context, reqCtx *pipeline.RequestContext) error {
+		close(started)
+		select {
+		case <-release:
+			reqCtx.ResponseWriter.WriteHeader(http.StatusOK)
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	srv, err := server.New(cfg, pipeline.New([]pipeline.Step{step}),
+		gateway.NewWithTransport(nil, "http://gateway-stub.invalid"))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, srv, cfg, lis) }()
+	waitForHealthz(t, listenAddr, 5*time.Second)
+	require.Eventually(t, func() bool {
+		_, err := scrapeMetrics(metricsPort)
+		return err == nil
+	}, 2*time.Second, 20*time.Millisecond, "metrics server never came up")
+
+	reqDone := make(chan error, 1)
+	go func() {
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Post("http://"+listenAddr+reqcommon.PathCompletions, "application/json",
+			strings.NewReader(`{"model":"m","prompt":"hi"}`))
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				err = fmt.Errorf("status %d", resp.StatusCode)
+			}
+		}
+		reqDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request never reached the pipeline")
+	}
+
+	cancel()
+	require.Eventually(t, func() bool {
+		conn, err := net.Dial("tcp", listenAddr)
+		if err != nil {
+			return true
+		}
+		_ = conn.Close()
+		return false
+	}, 2*time.Second, 10*time.Millisecond, "coordinator never closed its listener")
+
+	_, scrapeErr := scrapeMetrics(metricsPort)
+	close(release)
+	require.NoError(t, <-reqDone, "in-flight request must complete during shutdown")
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not return within 5s after the last request finished")
+	}
+	require.NoError(t, scrapeErr, "/metrics must stay up while in-flight requests finish")
 }
 
 func TestNewGatewayClient_TrustedCallerAuth(t *testing.T) {
