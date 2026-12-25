@@ -79,6 +79,7 @@ var bodylessTestParameters = map[string]string{
 	"retry-avoidance-filter":            `{"sources": [{"header": "x-retry-id"}]}`,
 	"selective-kv-policy":               `{"loadPolicy": "disable"}`,
 	"session-id-producer":               `{"headerName": "x-session-id"}`,
+	"tier-ttft-scorer":                  `{"prefixMatchInfoProducerName": "precise-prefix-cache-producer", "kvBytesPerToken": 147456, "bandwidthBytesPerSec": {"cpu": 17e9}, "peakPrefillThroughput": 19000}`,
 	"utilization-filter":                `{"conditions": [{"metric": "waiting-queue", "maxValue": 10}]}`,
 }
 
