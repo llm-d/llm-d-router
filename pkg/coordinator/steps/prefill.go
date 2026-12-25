@@ -478,9 +478,10 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 
 // applyGenerateMMInputs sets the multimodal input on a generate prefill body:
 // features when the entries carry tensors, or when the tensors were omitted but
-// every entry has mm_metadata and EC coverage; otherwise the client's media as
-// content_parts with the collapsed token_ids. The two forms are exclusive on
-// the wire; see docs/communication.md stage 5.
+// every entry has mm_metadata and EC coverage. An original Generate request can
+// also preserve content_parts: current vLLM leaves feature ranges expanded and
+// processes the raw parts after the last range. A generated payload that cannot
+// use features falls back to content_parts with collapsed token_ids.
 func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipeline.RequestContext, ecParams map[string]any, body map[string]any) error {
 	entries := reqCtx.MultimodalEntries
 	if reqCtx.MMPayload == "" {
@@ -489,10 +490,9 @@ func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipelin
 		// entirely.
 		if features := buildPrefillMMFeatures(entries, ecParams); features != nil {
 			body["features"] = features
-		} else if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate {
-			if parts, ok := reqCtx.Body["content_parts"]; ok {
-				body["content_parts"] = parts
-			}
+		}
+		if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate {
+			copyGenerateContentParts(body, reqCtx.Body)
 		}
 		return nil
 	}
@@ -601,7 +601,23 @@ func copyCompletionsPromptFields(dst, src map[string]any) {
 // generate; without it, prefill sends the prompt fields decode forwards so its
 // KV matches.
 func copyGeneratePromptFields(dst, src map[string]any) {
-	for _, field := range []string{"token_ids", "features", "content_parts"} {
+	for _, field := range []string{"token_ids", "features"} {
+		if v, ok := src[field]; ok {
+			dst[field] = v
+		}
+	}
+	copyGenerateContentParts(dst, src)
+}
+
+// copyGenerateContentParts copies the client's raw content parts and the
+// processor overrides vLLM applies while parsing them.
+func copyGenerateContentParts(dst, src map[string]any) {
+	parts, ok := src["content_parts"]
+	if !ok {
+		return
+	}
+	dst["content_parts"] = parts
+	for _, field := range []string{reqcommon.FieldMMProcessorKwargs, reqcommon.FieldMediaIOKwargs} {
 		if v, ok := src[field]; ok {
 			dst[field] = v
 		}

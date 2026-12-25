@@ -1714,9 +1714,19 @@ func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
 	}{
 		{"unrendered_text_only", nil, map[string]any{"token_ids": []any{101.0, 102.0, 103.0}}},
 		{"unrendered_features", nil, map[string]any{"token_ids": []any{1.0, 9.0, 9.0, 9.0, 2.0}, "features": features}},
-		{"unrendered_content_parts", nil, map[string]any{"token_ids": []any{1.0, 9.0, 2.0}, "content_parts": json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`)}},
+		{"unrendered_content_parts", nil, map[string]any{
+			"token_ids":                      []any{1.0, 9.0, 2.0},
+			"content_parts":                  json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`),
+			reqcommon.FieldMMProcessorKwargs: map[string]any{"num_crops": 4.0},
+			reqcommon.FieldMediaIOKwargs:     map[string]any{"image": map[string]any{"mode": "RGB"}},
+		}},
 		{"rendered_text_only", []uint32{101, 102, 103}, map[string]any{"token_ids": []any{101.0, 102.0, 103.0}}},
-		{"rendered_content_parts", []uint32{1, 9, 2}, map[string]any{"token_ids": []any{1.0, 9.0, 2.0}, "content_parts": json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`)}},
+		{"rendered_content_parts", []uint32{1, 9, 2}, map[string]any{
+			"token_ids":                      []any{1.0, 9.0, 2.0},
+			"content_parts":                  json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`),
+			reqcommon.FieldMMProcessorKwargs: map[string]any{"num_crops": 4.0},
+			reqcommon.FieldMediaIOKwargs:     map[string]any{"image": map[string]any{"mode": "RGB"}},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			newReqCtx := func() *pipeline.RequestContext {
@@ -1741,7 +1751,13 @@ func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
 			}
 			// Compared as JSON: prefill may hold rendered []uint32 where decode
 			// holds the client's decoded numbers.
-			for _, field := range []string{"token_ids", "features", "content_parts"} {
+			for _, field := range []string{
+				"token_ids",
+				"features",
+				"content_parts",
+				reqcommon.FieldMMProcessorKwargs,
+				reqcommon.FieldMediaIOKwargs,
+			} {
 				got, inPrefill := prefillBody[field]
 				want, inDecode := decodeCtx.Body[field]
 				gotJSON, err := json.Marshal(got)
@@ -1760,6 +1776,71 @@ func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
 	}
 }
 
+func TestPrefillStep_GenerateMixedFeaturesAndContentPartsMatchesDecode(t *testing.T) {
+	prefill, err := NewPrefillStep(gateway.New(config.GatewayConfig{}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode, err := NewDecodeStep(gateway.New(config.GatewayConfig{}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-gen-mixed",
+		OriginalPath: reqcommon.PathVLLMGenerate,
+		Model:        "test",
+		TokenIDs:     []uint32{1, 9, 9, 9, 2},
+		Body: map[string]any{
+			"model":     "test",
+			"token_ids": []any{1.0, 9.0, 9.0, 9.0, 2.0},
+			"features": map[string]any{
+				"mm_hashes":       map[string]any{"image": []any{"hash-a"}},
+				"mm_placeholders": map[string]any{"image": []any{map[string]any{"offset": 1.0, "length": 3.0}}},
+				"kwargs_data":     map[string]any{"image": []any{testKwargsA}},
+				"mm_metadata":     map[string]any{"image": []any{nil}},
+			},
+			"content_parts":                  json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`),
+			reqcommon.FieldMMProcessorKwargs: map[string]any{"num_crops": 4.0},
+			reqcommon.FieldMediaIOKwargs:     map[string]any{"image": map[string]any{"mode": "RGB"}},
+		},
+		MultimodalEntries: []pipeline.MultimodalEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
+		},
+		KVTransferParams: make(map[string]any),
+	}
+
+	prefillBody, err := prefill.(*PrefillStep).buildPrefillBody(t.Context(), reqCtx, reqcommon.APITypeVLLMGenerate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decode.(*DecodeStep).prepareDecodeBody(t.Context(), reqCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, field := range []string{
+		"token_ids",
+		"features",
+		"content_parts",
+		reqcommon.FieldMMProcessorKwargs,
+		reqcommon.FieldMediaIOKwargs,
+	} {
+		got, inPrefill := prefillBody[field]
+		want, inDecode := reqCtx.Body[field]
+		gotJSON, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantJSON, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inPrefill != inDecode || string(gotJSON) != string(wantJSON) {
+			t.Errorf("%s: prefill has %s (present=%v), decode has %s (present=%v)", field, gotJSON, inPrefill, wantJSON, inDecode)
+		}
+	}
+}
+
 func TestPrefillStep_TokensFormatDoesNotCopyChatContentParts(t *testing.T) {
 	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{}), map[string]any{
 		config.ParamWorkerFormat: config.WorkerFormatTokens,
@@ -1774,9 +1855,11 @@ func TestPrefillStep_TokensFormatDoesNotCopyChatContentParts(t *testing.T) {
 		Model:        "test",
 		TokenIDs:     []uint32{1, 9, 2},
 		Body: map[string]any{
-			"model":         "test",
-			"messages":      json.RawMessage(`[{"role":"user","content":"hello"}]`),
-			"content_parts": json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`),
+			"model":                          "test",
+			"messages":                       json.RawMessage(`[{"role":"user","content":"hello"}]`),
+			"content_parts":                  json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`),
+			reqcommon.FieldMMProcessorKwargs: map[string]any{"num_crops": 4.0},
+			reqcommon.FieldMediaIOKwargs:     map[string]any{"image": map[string]any{"mode": "RGB"}},
 		},
 		KVTransferParams: make(map[string]any),
 	}
@@ -1790,8 +1873,14 @@ func TestPrefillStep_TokensFormatDoesNotCopyChatContentParts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parts, ok := body["content_parts"]; ok {
-		t.Fatalf("generate prefill body copied Chat Completions content_parts: %s", parts)
+	for _, field := range []string{
+		"content_parts",
+		reqcommon.FieldMMProcessorKwargs,
+		reqcommon.FieldMediaIOKwargs,
+	} {
+		if value, ok := body[field]; ok {
+			t.Errorf("generate prefill body copied Chat Completions %s: %v", field, value)
+		}
 	}
 }
 
