@@ -19,8 +19,10 @@ package scripts
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -182,5 +184,117 @@ func TestKindDevEnvExtraArgs(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// manifest holds the fields of a PodMonitor and of a Deployment that decide which container ports are scraped.
+type manifest struct {
+	Kind     string `json:"kind"`
+	Metadata struct {
+		Name string `json:"name"`
+	} `json:"metadata"`
+	Spec struct {
+		Selector struct {
+			MatchLabels map[string]string `json:"matchLabels"`
+		} `json:"selector"`
+		PodMetricsEndpoints []struct {
+			Port string `json:"port"`
+			Path string `json:"path"`
+		} `json:"podMetricsEndpoints"`
+		Template struct {
+			Metadata struct {
+				Labels map[string]string `json:"labels"`
+			} `json:"metadata"`
+			Spec struct {
+				InitContainers []container `json:"initContainers"`
+				Containers     []container `json:"containers"`
+			} `json:"spec"`
+		} `json:"template"`
+	} `json:"spec"`
+}
+
+type container struct {
+	Ports []struct {
+		Name string `json:"name"`
+	} `json:"ports"`
+}
+
+// kustomize renders the manifests of one kind from a kustomization under test/e2e/artifacts.
+func kustomize(t *testing.T, dir, kind string) []manifest {
+	t.Helper()
+	cmd := exec.Command("kubectl", "kustomize", "../test/e2e/artifacts/"+dir)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("kubectl kustomize %s: %v\n%s", dir, err, stderr.String())
+	}
+	var found []manifest
+	for _, doc := range strings.Split(string(out), "\n---\n") {
+		var m manifest
+		if err := yaml.Unmarshal([]byte(doc), &m); err != nil {
+			t.Fatalf("%s is not valid YAML: %v\n%s", dir, err, doc)
+		}
+		if m.Kind == kind {
+			found = append(found, m)
+		}
+	}
+	return found
+}
+
+// scrapedPorts lists what the PodMonitors scrape on a Deployment's pods, as port name plus path.
+func scrapedPorts(monitors []manifest, deployment manifest) []string {
+	pod := deployment.Spec.Template
+	var scraped []string
+	for _, m := range monitors {
+		selected := true
+		for k, v := range m.Spec.Selector.MatchLabels {
+			selected = selected && pod.Metadata.Labels[k] == v
+		}
+		if !selected {
+			continue
+		}
+		for _, e := range m.Spec.PodMetricsEndpoints {
+			for _, c := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
+				for _, p := range c.Ports {
+					if p.Name == e.Port {
+						scraped = append(scraped, p.Name+e.Path)
+					}
+				}
+			}
+		}
+	}
+	return scraped
+}
+
+// No scraped port means a pod's metrics are missed. Two means they are collected twice, because the routing sidecar
+// forwards /metrics to the vLLM container in the same pod. The data-parallel rank ports are not scraped.
+func TestKindDevEnvPodMonitorScrapesEachModelServerOnce(t *testing.T) {
+	if _, err := exec.LookPath("kubectl"); err != nil {
+		t.Skip("kubectl is not installed")
+	}
+	// go test does not see the files kubectl reads. Walking them here stops it reusing a cached pass after they change.
+	if err := filepath.WalkDir("../test/e2e/artifacts", func(_ string, _ os.DirEntry, err error) error { return err }); err != nil {
+		t.Fatal(err)
+	}
+	monitors := kustomize(t, "components/monitoring", "PodMonitor")
+	for _, tc := range []struct {
+		mode string
+		want map[string][]string
+	}{
+		{mode: "epd", want: map[string][]string{"vllm-d": {"http/metrics"}}},
+		{mode: "p-d", want: map[string][]string{"vllm-d": {"http/metrics"}, "vllm-p": {"prefill-http/metrics"}}},
+		{mode: "e-pd", want: map[string][]string{"vllm-d": {"http/metrics"}, "vllm-e": {"encode-http/metrics"}}},
+		{mode: "e-p-d", want: map[string][]string{"vllm-d": {"http/metrics"}, "vllm-e": {"encode-http/metrics"}, "vllm-p": {"prefill-http/metrics"}}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			got := map[string][]string{}
+			for _, d := range kustomize(t, "environments/dev/"+tc.mode, "Deployment") {
+				got[d.Metadata.Name] = scrapedPorts(monitors, d)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("scraped ports per Deployment %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
