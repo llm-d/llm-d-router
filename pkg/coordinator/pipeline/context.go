@@ -19,6 +19,7 @@ package pipeline
 import (
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strings"
 	"time"
 
@@ -55,8 +56,8 @@ var canonicalHopByHopHeaders = []string{
 // or stamped by EPP or the gateway and read by the coordinator from a phase
 // response; a client copy is dropped, and so is a value of
 // forward_response_headers under these names. EPP routes on epp-profile and
-// x-llm-d-pin-host-port, and answers Prefer: if-available, the
-// conditional-decode probe's signal, with 412 on any other leg. The prefill
+// x-llm-d-pin-host-port, and can answer Prefer: if-available, the
+// conditional-decode probe's signal, without forwarding the request on any leg. The prefill
 // P2P address and prefill endpoint headers name the prefill pod a decode
 // request pulls from, so a client cannot choose them.
 var internalForwardingHeaders = map[string]bool{
@@ -64,14 +65,32 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.RevisionDecisionIDHeaderKey: true,
 	reqcommon.PeerTopologyHeaderKey:       true,
 	reqcommon.UnsanitizedBodyHeaderKey:    true,
+	reqcommon.MMPlaceholderSpansHeaderKey: true,
 	reqcommon.TrustedCallerAuthHeaderKey:  true,
+	reqcommon.TrustedRoutingAuthHeaderKey: true,
 	routing.EndpointPinHeader:             true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
+
+	reqcommon.SGLangOverrideBootstrapHostHeaderKey:       true,
+	reqcommon.SGLangOverrideBootstrapPortHeaderKey:       true,
+	reqcommon.SGLangOverrideBootstrapRoomHeaderKey:       true,
+	reqcommon.SGLangOverrideRoutedDPRankHeaderKey:        true,
+	reqcommon.SGLangOverrideDisaggPrefillDPRankHeaderKey: true,
 }
+
+// internalForwardingKeys are the internalForwardingHeaders as http.Header
+// stores them. Header.Del would build these names again on every call.
+var internalForwardingKeys = func() []string {
+	keys := make([]string, 0, len(internalForwardingHeaders))
+	for name := range internalForwardingHeaders {
+		keys = append(keys, http.CanonicalHeaderKey(name))
+	}
+	return keys
+}()
 
 func isForwardableHeader(name string) bool {
 	// accept-encoding: http.Transport decompresses only the gzip it negotiated itself.
@@ -84,8 +103,8 @@ func isForwardableHeader(name string) bool {
 // response before it is copied to the client, so a value stamped by an EPP
 // plugin is not exposed.
 func StripInternalHeaders(headers http.Header) {
-	for key := range internalForwardingHeaders {
-		headers.Del(key)
+	for _, key := range internalForwardingKeys {
+		delete(headers, key)
 	}
 }
 
@@ -136,6 +155,24 @@ func (rc *RequestContext) ForwardedHeaders() map[string]string {
 		out[reqcommon.RevisionDecisionIDHeaderKey] = rc.RevisionDecisionID
 	}
 	return out
+}
+
+// PhaseRequestHeaders is for the gateway client, which replaces the captured
+// routing metadata with its signed proof or removes it when signing is disabled.
+func (rc *RequestContext) PhaseRequestHeaders() map[string]string {
+	headers := rc.ForwardedHeaders()
+	routing := make(url.Values, len(rc.downstreamHeaders))
+	for name, value := range rc.downstreamHeaders {
+		// Match ForwardedHeaders so the proof covers only headers that are sent.
+		if !isForwardableHeader(name) {
+			continue
+		}
+		routing.Set(name, value)
+	}
+	if len(routing) > 0 {
+		headers[reqcommon.TrustedRoutingAuthHeaderKey] = routing.Encode()
+	}
+	return headers
 }
 
 // CaptureResponseHeaders records configured response headers for subsequent
@@ -220,6 +257,11 @@ type RequestContext struct {
 
 	TokenIDs          []uint32
 	MultimodalEntries []MultimodalEntry
+	// PreTokenized caches the immutable full-prompt PromptTokens built from
+	// TokenIDs and MultimodalEntries so conditional-decode, prefill, and decode
+	// share one value across outbound calls. Steps that overwrite TokenIDs or
+	// MultimodalEntries (render, replace-media-urls) clear this cache.
+	PreTokenized *reqcommon.PromptTokens
 	// MMPayload is the render step's mm_payload when render returned no
 	// kwargs_data for the entries: "none". Empty when the entries
 	// carry kwargs_data or render did not populate them.
@@ -234,10 +276,19 @@ type RequestContext struct {
 	// decode step. Populated by PrefillStep from the prefill response; consumed
 	// by the KV connector when building the decode request.
 	KVTransferParams map[string]any
+	// PrefillRan reports whether PrefillStep ran on this request,
+	// distinguishing P/D handoff from decode-only or encode->decode.
+	PrefillRan bool
 	// OmniStageInput is the opaque handoff token the previous omni-stage step
 	// returned; the next omni-stage step sends it as stage_input. Empty before
 	// the first downstream stage.
 	OmniStageInput string
+
+	// SGLangHTTPPrefillStream tracks the concurrent native HTTP prefill leg.
+	SGLangHTTPPrefillStream *SGLangPrefillStream
+	// SGLangInputTokens is nil when render could not count native input IDs.
+	SGLangInputTokens *int
+
 	// PrefillCachedTokens is the prompt-cache hit count the prefill worker
 	// reported, read from the details object its route documents:
 	// usage.prompt_tokens_details.cached_tokens, or
@@ -288,6 +339,7 @@ type RequestContext struct {
 	// stepRerunsLeft counts the StepRerunError requests that the pipeline
 	// still honors for this request. Pipeline.Execute sets it.
 	stepRerunsLeft int
+	deferred       []func()
 
 	// ResponseWriter is used by decode steps to stream the final response to the client.
 	ResponseWriter http.ResponseWriter
@@ -357,12 +409,11 @@ type VLLMGRPCRequest struct {
 	// HTTP is non-nil when Req was translated from an inbound HTTP POST
 	// /inference/v1/generate request rather than a native gRPC RPC.
 	HTTP *HTTPGenerateReply
-	// EncodeRan reports whether EncodeStep ran on this request, so downstream
-	// legs strip preprocessed media bytes to metadata-only.
+	// EncodeRan reports whether EncodeStep completed, even without a prepared prompt.
 	EncodeRan bool
-	// PrefillRan reports whether PrefillStep ran on this request,
-	// distinguishing P/D handoff from decode-only or encode->decode.
-	PrefillRan bool
+	// PreparedPrompt owns the expanded token IDs and media from EncodeStep.
+	// It is nil when encode did not run or either field was empty.
+	PreparedPrompt *vllmwire.PreparedPrompt
 	// PrefillPromptTokens holds prefill's PromptInfo.num_prompt_tokens when
 	// reported, so DecodeStep can run the prompt_token_parity check.
 	PrefillPromptTokens *uint32
@@ -392,8 +443,33 @@ func (rc *RequestContext) CanRerunStep() bool {
 
 // ClosePrefillStream cancels and releases any active concurrent prefill stream.
 func (rc *RequestContext) ClosePrefillStream() {
-	if rc != nil && rc.GRPC != nil {
+	if rc == nil {
+		return
+	}
+	if rc.SGLangHTTPPrefillStream != nil {
+		rc.SGLangHTTPPrefillStream.Close()
+		rc.SGLangHTTPPrefillStream = nil
+	}
+	if rc.GRPC != nil {
 		rc.GRPC.closeStream()
+	}
+}
+
+// Defer registers a callback to run once pipeline execution finishes (in LIFO
+// order), allowing early pipeline steps such as async-broker to finalize
+// post-response recording after terminal steps complete.
+func (rc *RequestContext) Defer(fn func()) {
+	if fn != nil {
+		rc.deferred = append(rc.deferred, fn)
+	}
+}
+
+// RunDeferred executes and clears all callbacks registered via Defer in LIFO order.
+func (rc *RequestContext) RunDeferred() {
+	fns := rc.deferred
+	rc.deferred = nil
+	for i := len(fns) - 1; i >= 0; i-- {
+		fns[i]()
 	}
 }
 

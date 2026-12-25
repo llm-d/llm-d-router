@@ -1,0 +1,13 @@
+# Pre-policy StabilityStable plugins grandfathered from Alpha-to-Beta manifest backfill.
+# Frozen v1 configs in test/testdata/plugins/stable/v*/<plugin-type>.yaml are still
+# required and verified by TestStablePluginConfigs and TestPluginMaturity.
+# Remove an entry if the plugin is removed; never add new entries here.
+fcfs-ordering-policy
+global-strict-fairness-policy
+label-selector-filter
+max-score-picker
+models-data-extractor
+models-data-source
+random-picker
+single-profile-handler
+weighted-random-picker

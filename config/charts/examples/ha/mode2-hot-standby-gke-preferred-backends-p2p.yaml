@@ -1,0 +1,25 @@
+# Mode 2a (GKE): Hot standby with peer-to-peer (P2P) state sync using GKE
+# Gateway preferred backends. Primary EPP pods serve the PREFERRED tier and
+# standby pods serve the DEFAULT tier while receiving prefix-cache state over
+# gRPC port 9005.
+#
+# Isolate TCP port 9005 to EPP pods with a Kubernetes NetworkPolicy.
+#
+# Install with the llm-d-router-gateway chart:
+#   helm install my-router config/charts/llm-d-router-gateway \
+#     -f config/charts/examples/ha/mode2-hot-standby-gke-preferred-backends-p2p.yaml
+provider:
+  name: gke
+  gke:
+    preferredBackends:
+      enabled: true
+      preferredReplicas: 1
+      defaultReplicas: 1
+router:
+  modelServers:
+    matchLabels:
+      app: vllm
+  epp:
+    crossReplica:
+      enabled: true
+      type: p2p

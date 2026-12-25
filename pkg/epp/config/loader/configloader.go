@@ -34,7 +34,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
-	configapiv1alpha1 "github.com/llm-d/llm-d-router/apix/config/v1alpha1"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
@@ -45,7 +44,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/util"
 )
@@ -58,8 +57,6 @@ var (
 
 func init() {
 	utilruntime.Must(configapiv1.Install(scheme))
-	// TODO: remove together with the v1alpha1 types.
-	utilruntime.Must(configapiv1alpha1.Install(scheme))
 }
 
 // RegisterFeatureGate registers a feature gate name for validation purposes.
@@ -75,7 +72,7 @@ func LoadRawConfig(configBytes []byte, logger logr.Logger, extraGates ...string)
 	var rawConfig *configapiv1.EndpointPickerConfig
 	var err error
 	if len(configBytes) != 0 {
-		rawConfig, err = decodeRawConfig(logger, configBytes)
+		rawConfig, err = decodeRawConfig(configBytes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -248,10 +245,8 @@ func flowControlSettingsConfigured(fc *configapiv1.FlowControlConfig) bool {
 		fc.CrossReplica != nil
 }
 
-// decodeRawConfig decodes a configuration in any accepted apiVersion and returns
-// it as v1, which is the only version the rest of the EPP reads. Configurations
-// in an older apiVersion are converted and logged as deprecated.
-func decodeRawConfig(logger logr.Logger, configBytes []byte) (*configapiv1.EndpointPickerConfig, error) {
+// decodeRawConfig strictly decodes an llm-d.ai/v1 EndpointPickerConfig and rejects any other apiVersion or kind.
+func decodeRawConfig(configBytes []byte) (*configapiv1.EndpointPickerConfig, error) {
 	codecs := serializer.NewCodecFactory(scheme, serializer.EnableStrict)
 	obj, gvk, err := codecs.UniversalDeserializer().Decode(configBytes, nil, nil)
 	if err != nil {
@@ -261,10 +256,6 @@ func decodeRawConfig(logger logr.Logger, configBytes []byte) (*configapiv1.Endpo
 	switch cfg := obj.(type) {
 	case *configapiv1.EndpointPickerConfig:
 		return cfg, nil
-	case *configapiv1alpha1.EndpointPickerConfig:
-		logger.Info("DEPRECATION: apiVersion "+gvk.GroupVersion().String()+"/EndpointPickerConfig is deprecated and is removed in a later release",
-			"replacement", configapiv1.GroupVersion.String()+"/EndpointPickerConfig")
-		return convertV1alpha1ToV1(logger, cfg), nil
 	default:
 		return nil, fmt.Errorf("unsupported configuration type %T for apiVersion %s", obj, gvk.GroupVersion())
 	}
@@ -489,7 +480,7 @@ func buildDataProducerPhases(rawConfigs []configapiv1.DataProducerConfig, handle
 	return phases, nil
 }
 
-func buildParserRegistry(rawParserConfigs []configapiv1.ParserConfig, handle fwkplugin.Handle, logger logr.Logger) (*handlers.ParserRegistry, error) {
+func buildParserRegistry(rawParserConfigs []configapiv1.ParserConfig, handle fwkplugin.Handle, logger logr.Logger) (*parsing.ParserRegistry, error) {
 	if len(rawParserConfigs) == 0 {
 		return nil, errors.New("no parsers configured")
 	}
@@ -506,7 +497,7 @@ func buildParserRegistry(rawParserConfigs []configapiv1.ParserConfig, handle fwk
 		}
 		parsers = append(parsers, v)
 	}
-	return handlers.NewParserRegistry(parsers, logger), nil
+	return parsing.NewParserRegistry(parsers, logger), nil
 }
 
 func buildDataLayerConfig(rawDataConfig *configapiv1.DataLayerConfig, handle fwkplugin.Handle) (*datalayer.Config, error) {

@@ -105,6 +105,41 @@ func TestDatasource(t *testing.T) {
 	assert.NotNil(t, err, "expected dispatch to fail (no real HTTP target)")
 }
 
+// models-data-source targets the inference address (Address:Port), not a
+// MetricsHost that points elsewhere, as multicluster-file-discovery sets it.
+func TestModelsDataSourceQueriesInferenceAddress(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		assert.Equal(t, "/v1/models", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"llama-3-8b"}]}`)
+	}))
+	defer srv.Close()
+
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+
+	// MetricsHost answers nothing; polling succeeds only on Address:Port.
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:          types.NamespacedName{Namespace: "default", Name: "ep"},
+		Address:     host,
+		Port:        port,
+		MetricsHost: net.JoinHostPort(host, "1"),
+	}, nil)
+
+	factoryPlugin, err := ModelDataSourceFactory("models", fwkplugin.StrictDecoder(json.RawMessage(`{}`)), nil)
+	require.NoError(t, err)
+	factorySrc := factoryPlugin.(fwkdl.PollingDispatcher)
+	assert.NoError(t, factorySrc.Dispatch(t.Context(), ep))
+
+	directSrc, err := NewHTTPModelsDataSource("http", "/v1/models", "models")
+	require.NoError(t, err)
+	assert.NoError(t, directSrc.Dispatch(t.Context(), ep))
+
+	defaultSrc, err := NewDefaultHTTPModelsDataSource("models")
+	require.NoError(t, err)
+	assert.NoError(t, defaultSrc.Dispatch(t.Context(), ep))
+}
+
 // sharedScrapeTTL reaches the HTTP source: endpoints that resolve to the same
 // URL share one fetch per TTL, and invalid values are rejected.
 func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {

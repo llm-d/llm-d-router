@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"math"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
@@ -71,7 +72,8 @@ func (s *QueueScorer) Category() fwksched.ScorerCategory {
 func (s *QueueScorer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
-			attrmetrics.ScalarMetricDataKey(metrics.WaitingQueueSizeKey): attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarMetricDataKey(metrics.WaitingQueueSizeKey):       attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldWaitingQueueSize): fwkdl.ScalarSample{},
 		},
 	}
 }
@@ -85,8 +87,8 @@ func (s *QueueScorer) WithName(name string) *QueueScorer {
 const stackEndpointLimit = 128
 
 // Score scores each endpoint by waiting-queue depth, min-max normalized across
-// endpoints that have written metrics: the shortest queue scores 1, the longest
-// 0, and equal queues score a neutral 1. Endpoints with no written metrics are
+// endpoints whose latest scrape reported the queue size: the shortest queue scores 1, the longest
+// 0, and equal queues score a neutral 1. Other endpoints are
 // left unscored and do not participate in the range.
 func (s *QueueScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	var stackQueues [stackEndpointLimit]int
@@ -107,7 +109,10 @@ func (s *QueueScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, end
 
 	for i, endpoint := range endpoints {
 		podMetrics := endpoint.GetMetrics()
-		if !podMetrics.Updated() {
+		// A scrape that reported other metrics still advances UpdateTime and leaves this field at zero or its
+		// last value, so require a sample from the latest scrape.
+		sample, ok := podMetrics.ScalarSample(fwkdl.ScalarFieldWaitingQueueSize)
+		if !ok || !sample.ScrapeTime.Equal(podMetrics.UpdateTime) {
 			continue
 		}
 		queueSize := podMetrics.WaitingQueueSize

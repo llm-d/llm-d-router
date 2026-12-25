@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,9 +29,13 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
@@ -40,6 +45,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 var (
@@ -127,6 +133,98 @@ func (p *lateAttributePlugin) Produces() map[fwkplugin.DataKey]any {
 	return map[fwkplugin.DataKey]any{p.key: 0}
 }
 
+// panickingPlugin panics in Produce, as a producer that reads the body of a
+// bodyless request (a WebSocket upgrade, #4990) would.
+type panickingPlugin struct{}
+
+func (*panickingPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "mock", Name: "panicking"}
+}
+
+func (*panickingPlugin) Produce(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	panic("runtime error: invalid memory address or nil pointer dereference")
+}
+
+func (*panickingPlugin) Produces() map[fwkplugin.DataKey]any { return nil }
+
+// producerPanics returns plugin_panics_total by its labels.
+func producerPanics(t *testing.T) map[string]float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	got := map[string]float64{}
+	for _, family := range families {
+		if family.GetName() != "llm_d_epp_plugin_panics_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			var labels []string
+			for _, label := range metric.GetLabel() {
+				labels = append(labels, label.GetName()+"="+label.GetValue())
+			}
+			got[strings.Join(labels, ",")] = metric.GetCounter().GetValue()
+		}
+	}
+	return got
+}
+
+// TestDataProducerPluginsWithTimeout_RecoversProducerPanic runs a producer that
+// panics, on the producer goroutine and on the caller's (executePluginsAsDAG).
+// Expects a typed error without the panic value, one count in
+// plugin_panics_total and one log line with the stack, not a crashed process.
+func TestDataProducerPluginsWithTimeout_RecoversProducerPanic(t *testing.T) {
+	metrics.Register()
+	t.Cleanup(metrics.Reset)
+	producers := []fwkrh.DataProducer{&panickingPlugin{}}
+	for _, tt := range []struct {
+		name           string
+		extensionPoint string
+		run            func(ctx context.Context) error
+	}{
+		{
+			name:           "producer_goroutine",
+			extensionPoint: fwkrh.RequestHandlingDataProducerExtensionPoint,
+			run: func(ctx context.Context) error {
+				return dataProducerPluginsWithTimeout(ctx, log.FromContext(ctx), fwkrh.RequestHandlingDataProducerExtensionPoint,
+					time.Second, &datalayer.ScopeBuffer{}, producers, &fwksched.InferenceRequest{}, nil)
+			},
+		},
+		{
+			name:           "caller_goroutine",
+			extensionPoint: fwkrh.DataProducerExtensionPoint,
+			run: func(ctx context.Context) error {
+				return executePluginsAsDAG(ctx, producers, &fwksched.InferenceRequest{}, nil)
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			metrics.Reset()
+			var logs []string
+			logger := funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{})
+
+			err := tt.run(log.IntoContext(t.Context(), logger))
+
+			var panicked *producerPanicError
+			require.ErrorAs(t, err, &panicked)
+			assert.Equal(t, errcommon.Error{
+				Code: errcommon.Internal,
+				Msg:  tt.extensionPoint + " plugin panicking/mock panicked",
+			}, panicked.err)
+			assert.ErrorContains(t, err, `DataProducer "panicking/mock" failed`)
+			assert.NotContains(t, err.Error(), "nil pointer")
+
+			assert.Equal(t, map[string]float64{
+				"extension_point=" + tt.extensionPoint + ",plugin_name=panicking,plugin_type=mock": 1,
+			}, producerPanics(t))
+
+			require.Len(t, logs, 1)
+			assert.Contains(t, logs[0], `"extensionPoint"="`+tt.extensionPoint+`"`)
+			assert.Contains(t, logs[0], "nil pointer")
+			assert.Contains(t, logs[0], "(*panickingPlugin).Produce", "stack")
+		})
+	}
+}
+
 // TestDataProducerPluginsWithTimeout_CancelsPluginContext verifies that the
 // child context passed to plugins is cancelled with DeadlineExceeded when the
 // timeout fires. Without this cancellation, a slow plugin would continue
@@ -139,8 +237,10 @@ func TestDataProducerPluginsWithTimeout_CancelsPluginContext(t *testing.T) {
 
 	err := dataProducerPluginsWithTimeout(
 		context.Background(),
+		logr.Discard(),
 		fwkrh.DataProducerExtensionPoint,
 		20*time.Millisecond,
+		&datalayer.ScopeBuffer{},
 		[]fwkrh.DataProducer{plugin},
 		&fwksched.InferenceRequest{},
 		nil,
@@ -166,8 +266,10 @@ func TestDataProducerPluginsWithTimeout_LateAttributeWriteIsSafe(t *testing.T) {
 
 	err := dataProducerPluginsWithTimeout(
 		context.Background(),
+		logr.Discard(),
 		fwkrh.DataProducerExtensionPoint,
 		20*time.Millisecond,
+		&datalayer.ScopeBuffer{},
 		[]fwkrh.DataProducer{plugin},
 		request,
 		nil,
@@ -212,8 +314,10 @@ func TestDataProducerPluginsWithTimeout_ScopesBeforeLaunch(t *testing.T) {
 
 	err := dataProducerPluginsWithTimeout(
 		context.Background(),
+		logr.Discard(),
 		fwkrh.DataProducerExtensionPoint,
 		20*time.Millisecond,
+		&datalayer.ScopeBuffer{},
 		[]fwkrh.DataProducer{plugin},
 		request,
 		nil,
@@ -271,8 +375,10 @@ func TestDataProducerPluginsWithTimeout_LateHeaderReadIsIsolated(t *testing.T) {
 
 	err := dataProducerPluginsWithTimeout(
 		context.Background(),
+		logr.Discard(),
 		fwkrh.DataProducerExtensionPoint,
 		plugin.ProduceTimeout(),
+		&datalayer.ScopeBuffer{},
 		[]fwkrh.DataProducer{plugin},
 		request,
 		nil,
@@ -303,8 +409,10 @@ func TestDataProducerPluginsWithTimeoutRetainsRequestBodyUntilExit(t *testing.T)
 
 	err := dataProducerPluginsWithTimeout(
 		ctx,
+		logr.Discard(),
 		fwkrh.DataProducerExtensionPoint,
 		20*time.Millisecond,
+		&datalayer.ScopeBuffer{},
 		[]fwkrh.DataProducer{plugin},
 		request,
 		nil,
@@ -384,8 +492,10 @@ func TestDataProducerPluginsWithTimeout_LateBodyReadIsIsolated(t *testing.T) {
 
 	err := dataProducerPluginsWithTimeout(
 		t.Context(),
+		logr.Discard(),
 		fwkrh.DataProducerExtensionPoint,
 		plugin.ProduceTimeout(),
+		&datalayer.ScopeBuffer{},
 		[]fwkrh.DataProducer{plugin},
 		request,
 		nil,
@@ -491,8 +601,10 @@ func TestDataProducerPluginsWithTimeout_LateTokenizedWriteIsIsolated(t *testing.
 
 		err := dataProducerPluginsWithTimeout(
 			t.Context(),
+			logr.Discard(),
 			fwkrh.DataProducerExtensionPoint,
 			plugin.ProduceTimeout(),
+			&datalayer.ScopeBuffer{},
 			[]fwkrh.DataProducer{plugin},
 			request,
 			nil,
@@ -533,8 +645,10 @@ func TestDataProducerPluginsWithTimeout_LateTokenizedWriteIsIsolated(t *testing.
 
 		err := dataProducerPluginsWithTimeout(
 			t.Context(),
+			logr.Discard(),
 			fwkrh.DataProducerExtensionPoint,
 			plugin.ProduceTimeout(),
+			&datalayer.ScopeBuffer{},
 			[]fwkrh.DataProducer{plugin},
 			request,
 			nil,
@@ -572,8 +686,10 @@ func TestDataProducerPluginsWithTimeout_LateTokenizedWriteIsIsolated(t *testing.
 
 		err := dataProducerPluginsWithTimeout(
 			t.Context(),
+			logr.Discard(),
 			fwkrh.DataProducerExtensionPoint,
 			plugin.ProduceTimeout(),
+			&datalayer.ScopeBuffer{},
 			[]fwkrh.DataProducer{plugin},
 			request,
 			nil,
@@ -604,8 +720,10 @@ func TestDataProducerPluginsWithTimeout_LateTokenizedWriteIsIsolated(t *testing.
 
 			err := dataProducerPluginsWithTimeout(
 				t.Context(),
+				logr.Discard(),
 				fwkrh.DataProducerExtensionPoint,
 				plugin.ProduceTimeout(),
+				&datalayer.ScopeBuffer{},
 				[]fwkrh.DataProducer{plugin},
 				request,
 				nil,
@@ -633,8 +751,10 @@ func TestDataProducerPluginsWithTimeout_BodyLifecycle(t *testing.T) {
 
 		err := dataProducerPluginsWithTimeout(
 			t.Context(),
+			logr.Discard(),
 			fwkrh.DataProducerExtensionPoint,
 			plugin.ProduceTimeout(),
+			&datalayer.ScopeBuffer{},
 			[]fwkrh.DataProducer{plugin},
 			request,
 			nil,
@@ -660,8 +780,10 @@ func TestDataProducerPluginsWithTimeout_BodyLifecycle(t *testing.T) {
 
 		err := dataProducerPluginsWithTimeout(
 			t.Context(),
+			logr.Discard(),
 			fwkrh.DataProducerExtensionPoint,
 			time.Second,
+			&datalayer.ScopeBuffer{},
 			[]fwkrh.DataProducer{plugin},
 			request,
 			nil,
@@ -821,7 +943,7 @@ func TestDataProducerPluginsWithTimeout(t *testing.T) {
 			ctx, cancel := tc.ctxFn()
 			defer cancel()
 
-			err := dataProducerPluginsWithTimeout(ctx, fwkrh.DataProducerExtensionPoint, tc.timeout, tc.plugins, &fwksched.InferenceRequest{}, nil)
+			err := dataProducerPluginsWithTimeout(ctx, logr.Discard(), fwkrh.DataProducerExtensionPoint, tc.timeout, &datalayer.ScopeBuffer{}, tc.plugins, &fwksched.InferenceRequest{}, nil)
 
 			if tc.expectSuccess {
 				assert.NoError(t, err)
@@ -1070,5 +1192,199 @@ func TestExecutePluginsAsDAG_EnforcesProducesDeclaration(t *testing.T) {
 		assert.Contains(t, err.Error(), "undeclared")
 		_, ok := endpoint.Get(undeclared)
 		assert.False(t, ok)
+	})
+}
+
+type scopeInspectProducer struct {
+	name     string
+	produces map[fwkplugin.DataKey]any
+	consumes fwkplugin.DataDependencies
+	timeout  time.Duration
+	fn       func(ctx context.Context, endpoints []fwksched.Endpoint) error
+}
+
+func (p *scopeInspectProducer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "scope-inspect", Name: p.name}
+}
+
+func (p *scopeInspectProducer) Produces() map[fwkplugin.DataKey]any  { return p.produces }
+func (p *scopeInspectProducer) Consumes() fwkplugin.DataDependencies { return p.consumes }
+func (p *scopeInspectProducer) ProduceTimeout() time.Duration        { return p.timeout }
+func (p *scopeInspectProducer) Produce(ctx context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
+	return p.fn(ctx, endpoints)
+}
+
+func TestRunDataProducers_ReusesScopeBuffer(t *testing.T) {
+	keyA := fwkplugin.NewDataKey("reuse_a", "scope-inspect")
+	keyB := fwkplugin.NewDataKey("reuse_b", "scope-inspect")
+	endpoints := []fwksched.Endpoint{
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{}, fwkdl.NewAttributes()),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{}, fwkdl.NewAttributes()),
+	}
+
+	var p1Wrapper, p2Wrapper, p3Wrapper *datalayer.ScopedEndpoint
+	var p2SawA, p3SawA bool
+
+	p1 := &scopeInspectProducer{
+		name:     "p1",
+		produces: map[fwkplugin.DataKey]any{keyA: nil},
+		fn: func(_ context.Context, eps []fwksched.Endpoint) error {
+			p1Wrapper = eps[0].(*datalayer.ScopedEndpoint)
+			for _, ep := range eps {
+				ep.Put(keyA, testCloneable("a"))
+			}
+			return nil
+		},
+	}
+	p2 := &scopeInspectProducer{
+		name:     "p2",
+		produces: map[fwkplugin.DataKey]any{keyB: nil},
+		consumes: fwkplugin.DataDependencies{Required: map[fwkplugin.DataKey]any{keyA: nil}},
+		fn: func(_ context.Context, eps []fwksched.Endpoint) error {
+			p2Wrapper = eps[0].(*datalayer.ScopedEndpoint)
+			_, p2SawA = eps[0].Get(keyA)
+			for _, ep := range eps {
+				ep.Put(keyB, testCloneable("b"))
+			}
+			return nil
+		},
+	}
+	p3 := &scopeInspectProducer{
+		name: "p3",
+		fn: func(_ context.Context, eps []fwksched.Endpoint) error {
+			p3Wrapper = eps[0].(*datalayer.ScopedEndpoint)
+			_, p3SawA = eps[0].Get(keyA)
+			return nil
+		},
+	}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{p1, p2, p3})
+
+	d := &Director{}
+	err := d.runDataProducers(t.Context(), fwkrh.DataProducerExtensionPoint,
+		[]fwkrh.DataProducer{p1, p2, p3}, &fwksched.InferenceRequest{}, endpoints, map[string]struct{}{})
+	require.NoError(t, err)
+
+	require.NotNil(t, p1Wrapper)
+	assert.Same(t, p1Wrapper, p2Wrapper, "sequential producers must reuse ScopedEndpoint wrappers")
+	assert.Same(t, p1Wrapper, p3Wrapper, "sequential producers must reuse ScopedEndpoint wrappers")
+	assert.True(t, p2SawA, "consumer declaring keyA must read keyA")
+	assert.False(t, p3SawA, "reused wrapper must confine undeclared producer from reading keyA")
+	for _, ep := range endpoints {
+		_, okA := ep.Get(keyA)
+		_, okB := ep.Get(keyB)
+		assert.True(t, okA)
+		assert.True(t, okB)
+	}
+}
+
+func TestRunDataProducers_DetachesScopeBufferOnFailure(t *testing.T) {
+	t.Run("abandoned_goroutine_reads_endpoints_after_timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			keyA := fwkplugin.NewDataKey("detach_a", "scope-inspect")
+			keyB := fwkplugin.NewDataKey("detach_b", "scope-inspect")
+			endpoints := []fwksched.Endpoint{
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{}, fwkdl.NewAttributes()),
+			}
+
+			var p1Wrapper, p2Wrapper *datalayer.ScopedEndpoint
+			release := make(chan struct{})
+			p1Done := make(chan struct{})
+			p1 := &scopeInspectProducer{
+				name:     "slow-reader",
+				produces: map[fwkplugin.DataKey]any{keyA: nil},
+				timeout:  20 * time.Millisecond,
+				fn: func(ctx context.Context, eps []fwksched.Endpoint) error {
+					defer close(p1Done)
+					p1Wrapper = eps[0].(*datalayer.ScopedEndpoint)
+					<-ctx.Done()
+					for range 100 {
+						_ = eps[0].GetMetadata()
+						_, _ = eps[0].Get(keyA)
+					}
+					<-release
+					return ctx.Err()
+				},
+			}
+			p2 := &scopeInspectProducer{
+				name:     "next-producer",
+				produces: map[fwkplugin.DataKey]any{keyB: nil},
+				fn: func(_ context.Context, eps []fwksched.Endpoint) error {
+					p2Wrapper = eps[0].(*datalayer.ScopedEndpoint)
+					eps[0].Put(keyB, testCloneable("b"))
+					return nil
+				},
+			}
+			datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{p1, p2})
+
+			d := &Director{}
+			err := d.runDataProducers(t.Context(), fwkrh.DataProducerExtensionPoint,
+				[]fwkrh.DataProducer{p1, p2}, &fwksched.InferenceRequest{}, endpoints, map[string]struct{}{})
+			close(release)
+			<-p1Done
+
+			require.ErrorContains(t, err, "DataProducer execution timed out")
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.NotNil(t, p1Wrapper)
+			require.NotNil(t, p2Wrapper)
+			assert.NotSame(t, p1Wrapper, p2Wrapper, "timed-out producer must detach ScopeBuffer before next producer runs")
+			_, okB := endpoints[0].Get(keyB)
+			assert.True(t, okB)
+		})
+	})
+
+	t.Run("producer_error_detaches_scope_buffer", func(t *testing.T) {
+		keyB := fwkplugin.NewDataKey("detach_err_b", "scope-inspect")
+		endpoints := []fwksched.Endpoint{
+			fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{}, fwkdl.NewAttributes()),
+		}
+
+		errBoom := errors.New("producer failed")
+		release := make(chan struct{})
+		readerDone := make(chan struct{})
+		var p1Wrapper, p2Wrapper *datalayer.ScopedEndpoint
+
+		p1 := &scopeInspectProducer{
+			name:    "error-retainer",
+			timeout: time.Second,
+			fn: func(_ context.Context, eps []fwksched.Endpoint) error {
+				p1Wrapper = eps[0].(*datalayer.ScopedEndpoint)
+				go func() {
+					defer close(readerDone)
+					<-release
+					for range 100 {
+						_ = eps[0].GetMetadata()
+					}
+				}()
+				return errBoom
+			},
+		}
+		p2 := &scopeInspectProducer{
+			name:     "post-error-producer",
+			produces: map[fwkplugin.DataKey]any{keyB: nil},
+			fn: func(_ context.Context, eps []fwksched.Endpoint) error {
+				p2Wrapper = eps[0].(*datalayer.ScopedEndpoint)
+				eps[0].Put(keyB, testCloneable("b"))
+				return nil
+			},
+		}
+		datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{p1, p2})
+
+		var scopeBuf datalayer.ScopeBuffer
+		req := &fwksched.InferenceRequest{}
+		err := dataProducerPluginsWithTimeout(t.Context(), logr.Discard(), fwkrh.DataProducerExtensionPoint,
+			p1.ProduceTimeout(), &scopeBuf, []fwkrh.DataProducer{p1}, req, endpoints)
+		require.ErrorIs(t, err, errBoom)
+
+		close(release)
+		err = dataProducerPluginsWithTimeout(t.Context(), logr.Discard(), fwkrh.DataProducerExtensionPoint,
+			time.Second, &scopeBuf, []fwkrh.DataProducer{p2}, req, endpoints)
+		<-readerDone
+
+		require.NoError(t, err)
+		require.NotNil(t, p1Wrapper)
+		require.NotNil(t, p2Wrapper)
+		assert.NotSame(t, p1Wrapper, p2Wrapper, "producer error must detach ScopeBuffer")
+		_, okB := endpoints[0].Get(keyB)
+		assert.True(t, okB)
 	})
 }

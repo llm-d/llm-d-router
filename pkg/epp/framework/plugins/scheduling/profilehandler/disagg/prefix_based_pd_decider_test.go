@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
-	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -561,6 +561,72 @@ func TestDisaggregateWithNamedProducer(t *testing.T) {
 	assert.True(t, decider.disaggregate(ctx, makeRequestWithTokens(10), ep))
 }
 
+// An uncached prompt above the threshold stays decode-only when the decode
+// engine would compute the whole prompt instead of loading the transferred KV.
+func TestDisaggregate_DecodeSkipsExternalKV(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+
+	tests := []struct {
+		name               string
+		path               string
+		parsedPath         string
+		payload            fwkrequest.PayloadMap
+		expectDisaggregate bool
+	}{
+		{
+			name:               "completions_logprobs",
+			path:               reqcommon.PathCompletions,
+			payload:            fwkrequest.PayloadMap{reqcommon.FieldLogprobs: float64(1)},
+			expectDisaggregate: true,
+		},
+		{
+			name:    "completions_echo_logprobs",
+			path:    reqcommon.PathCompletions,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldEcho: true, reqcommon.FieldLogprobs: float64(1)},
+		},
+		{
+			name:    "chat_prompt_logprobs",
+			path:    reqcommon.PathChatCompletions,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: float64(1)},
+		},
+		{
+			name:    "chat_echo",
+			path:    reqcommon.PathChatCompletions,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldEcho: true},
+		},
+		{
+			name:    "vllm_generate_prompt_logprobs",
+			path:    reqcommon.PathVLLMGenerate,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage(`{"prompt_logprobs":0}`)},
+		},
+		{
+			name:               "sglang_generate_prompt_logprobs",
+			path:               reqcommon.PathSGLangGenerate,
+			payload:            fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage(`{"prompt_logprobs":0}`)},
+			expectDisaggregate: true,
+		},
+		{
+			name:       "envelope_chat_prompt_logprobs",
+			path:       "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions",
+			parsedPath: reqcommon.PathChatCompletions,
+			payload:    fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: float64(0)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			decider, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{NonCachedTokens: 5})
+			require.NoError(t, err)
+			req := makeRequestWithTokens(10)
+			req.Headers = map[string]string{":path": tt.path}
+			req.Body.ParsedPath = tt.parsedPath
+			req.Body.Payload = tt.payload
+
+			assert.Equal(t, tt.expectDisaggregate, decider.disaggregate(ctx, req, makeTestEndpoint(0)))
+		})
+	}
+}
+
 func TestWithName(t *testing.T) {
 	decider, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{NonCachedTokens: 0})
 	require.NoError(t, err)
@@ -776,14 +842,8 @@ func TestPreRequest_ConditionalDecodeGate(t *testing.T) {
 			require.NoError(t, err)
 
 			req := withHeaders(tt.request, tt.headers)
-			err = decider.PreRequest(ctx, req, tt.result)
-			if !tt.wantReject {
-				assert.NoError(t, err)
-				return
-			}
-			var e errcommon.Error
-			require.ErrorAs(t, err, &e)
-			assert.Equal(t, errcommon.PreconditionFailed, e.Code)
+			require.NoError(t, decider.PreRequest(ctx, req, tt.result))
+			assert.Equal(t, tt.wantReject, markedCacheMiss(req))
 		})
 	}
 }
@@ -824,20 +884,28 @@ func TestPreRequest_UsesUnweightedCachedBlockCount(t *testing.T) {
 
 	fixed := newEndpoint(attrprefix.NewPrefixCacheMatchInfo(ramWeightedScore, totalBlocks, blockSize).
 		WithCachedBlockCount(cachedBlocks))
-	assert.NoError(t, decider.PreRequest(ctx, newRequest(), resultWithEndpoint(fixed)),
+	fixedReq := newRequest()
+	require.NoError(t, decider.PreRequest(ctx, fixedReq, resultWithEndpoint(fixed)))
+	assert.False(t, markedCacheMiss(fixedReq),
 		"RAM-cached prefix must forward when the unweighted cached-block count is used")
 
 	weightedOnly := newEndpoint(attrprefix.NewPrefixCacheMatchInfo(ramWeightedScore, totalBlocks, blockSize))
-	err = decider.PreRequest(ctx, newRequest(), resultWithEndpoint(weightedOnly))
-	var e errcommon.Error
-	require.ErrorAs(t, err, &e, "the tier-weighted score alone undercounts cached blocks and misroutes")
-	assert.Equal(t, errcommon.PreconditionFailed, e.Code)
+	weightedReq := newRequest()
+	require.NoError(t, decider.PreRequest(ctx, weightedReq, resultWithEndpoint(weightedOnly)))
+	assert.True(t, markedCacheMiss(weightedReq), "the tier-weighted score alone undercounts cached blocks and misroutes")
+}
+
+// markedCacheMiss reports whether PreRequest marked req as a conditional-decode
+// cache miss, which the director answers with 204.
+func markedCacheMiss(req *scheduling.InferenceRequest) bool {
+	decision, _ := req.GetAttribute(fwkrh.ConditionalDecodeHandledAttributeKey)
+	return decision == fwkrh.ConditionalDecodeMiss
 }
 
 // TestNeedsRemotePrefill_MemoizesOnRequest pins the guarantee that PreRequest
 // reuses the decision disaggregate made during scheduling: after disaggregate
 // records "no remote prefill", PreRequest returns nil even against an endpoint
-// whose cache state would otherwise trip the 412 gate.
+// whose cache state would otherwise trip the gate.
 func TestNeedsRemotePrefill_MemoizesOnRequest(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 
@@ -853,7 +921,8 @@ func TestNeedsRemotePrefill_MemoizesOnRequest(t *testing.T) {
 	// A follow-up PreRequest with an endpoint that would fail the gate on its
 	// own (0 cached blocks → non-cached suffix 10 >= 5) must still forward,
 	// proving PreRequest reused the memoized decision.
-	assert.NoError(t, decider.PreRequest(ctx, req, resultWithEndpoint(makeTestEndpoint(0))))
+	require.NoError(t, decider.PreRequest(ctx, req, resultWithEndpoint(makeTestEndpoint(0))))
+	assert.False(t, markedCacheMiss(req))
 }
 
 // TestPreRequest_ClaimsConditionalDecodeAttribute pins the contract with the

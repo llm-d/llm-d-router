@@ -63,6 +63,15 @@ type FlowRegistryBackground interface {
 	ExecuteGCCycle()
 }
 
+// DynamicCapacityReceiver is an optional interface on the FlowRegistry that receives the pool's
+// live intake request capacity from the Processor at startup and on each dispatch tick.
+// Registry capacity limits left unset follow this value.
+type DynamicCapacityReceiver interface {
+	// SetLiveRequestCapacity publishes the latest sample. Zero clears the published capacity,
+	// so unset limits fall back to their static defaults.
+	SetLiveRequestCapacity(capacity uint64)
+}
+
 // FlowRegistryDataPlane defines the high-throughput, request-path interface for the registry.
 type FlowRegistryDataPlane interface {
 	// WithConnection manages a scoped, leased session for a given flow.

@@ -74,9 +74,13 @@ func clientPromptTokenIDs(body *fwkrequest.InferenceRequestBody) (ids [][]uint32
 	return nil, "malformed or empty"
 }
 
-// hasTruncatePromptTokens reports whether the request payload carries a
-// non-null truncate_prompt_tokens parameter.
+// hasTruncatePromptTokens reports whether the request carries a non-null
+// truncate_prompt_tokens parameter, either parsed onto InferenceRequestBody or
+// present in a PayloadMap.
 func hasTruncatePromptTokens(body *fwkrequest.InferenceRequestBody) bool {
+	if body.TruncatePromptTokens {
+		return true
+	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	return ok && payload[reqcommon.FieldTruncatePromptTokens] != nil
 }
@@ -90,7 +94,7 @@ func kvPromptTokenIDs(payload fwkrequest.PayloadMap) (any, bool) {
 		return ids, ok
 	case json.RawMessage:
 		// Decode to raw values so the id array stays as bytes for
-		// ParseCanonicalTokenIDs.
+		// ParseTokenIDList.
 		var params map[string]json.RawMessage
 		if err := parserutil.Unmarshal(v, &params); err != nil {
 			return nil, false
@@ -181,14 +185,11 @@ func parseTokenIDList(value any) []uint32 {
 			return v
 		}
 	case json.RawMessage:
-		if ids, ok := fwkrequest.ParseCanonicalTokenIDs(v); ok {
-			return ids
-		}
-		var decoded []any
-		if err := parserutil.Unmarshal(v, &decoded); err != nil {
-			return nil
-		}
-		return parseTokenIDList(decoded)
+		// Reads every number form the decoded paths below read: the
+		// canonical integers, whole decimals, and exponents. Returns nil for
+		// an empty, trailing, or malformed value, which they refuse too.
+		ids, _ := fwkrequest.ParseTokenIDList(v)
+		return ids
 	case []any:
 		ids, err := reqcommon.ParseTokenIDs(v)
 		if err != nil {

@@ -59,16 +59,19 @@ func (s *MultiClusterScorer) Consumes() fwkplugin.DataDependencies {
 		Required: map[fwkplugin.DataKey]any{
 			attrmetrics.MultiClusterKVCacheUtilizationDataKey: attrmetrics.ScalarMetricValue(0),
 		},
+		Optional: map[fwkplugin.DataKey]any{
+			attrmetrics.MultiClusterReadyEndpointsDataKey: attrmetrics.ScalarMetricValue(0),
+		},
 	}
 }
 
 // Score scores each cluster endpoint as 1 - its pool KV-cache utilization.
-// Endpoints without the attribute are left unscored.
+// Endpoints without the attribute, or whose pool reports no ready pods, are left unscored.
 func (s *MultiClusterScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
 	for _, ep := range endpoints {
 		util, ok := attrmetrics.ReadScalarMetricValue(ep, attrmetrics.MultiClusterKVCacheUtilizationDataKey)
-		if !ok {
+		if !ok || attrmetrics.MultiClusterNoReadyEndpoints(ep) {
 			continue
 		}
 		scores[ep] = 1 - float64(util)

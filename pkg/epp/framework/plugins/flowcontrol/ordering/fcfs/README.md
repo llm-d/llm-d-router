@@ -22,17 +22,9 @@ The FCFS policy compares requests by their **Logical Enqueue Time**—the timest
 This policy inspects the following attributes of the request item:
 - **Logical Enqueue Time**: Used as the arrival timestamp to determine order.
 
-## Behavior and Queue Pairing
+## Queue Ordering
 
-The behavioral guarantees of this policy are critically dependent on the capabilities of the `SafeQueue` it is paired with in the configuration.
-
-1. **Strict FCFS (High Accuracy, Lower Throughput):**
-   - Paired with a `CapabilityPriorityConfigurable` queue (e.g., a heap-based queue).
-   - Requests are strictly ordered by their logical enqueue time.
-2. **Approximate FCFS (High Throughput, Lower Accuracy):**
-   - Paired with a `CapabilityFIFO` queue (e.g., a list-based queue).
-   - Requests are ordered by their *physical* arrival time at the specific queue shard.
-   - This is the **default** behavior because it avoids the overhead of maintaining a min-heap across shards, yielding better performance for high-throughput workloads.
+All flows use the `container/heap`-backed `PriorityQueue`, which places resumed items (`FlowControlRequest.Resumed() == true`) ahead of fresh items and orders items within each tier by logical enqueue time using `fcfs-ordering-policy`.
 
 ## Configuration
 
