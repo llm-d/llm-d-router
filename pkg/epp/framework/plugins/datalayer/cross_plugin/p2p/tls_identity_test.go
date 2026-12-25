@@ -128,6 +128,13 @@ func TestExtractPeerIdentitySuccess(t *testing.T) {
 			want:              peerIdentity{Namespace: "router", Pod: "epp-prod-1", Kind: peerIdentitySPIFFE},
 		},
 		{
+			name:              "spiffe_ns_dotted_sa_pod",
+			rawURIs:           []string{"spiffe://cluster.local/ns/router/sa/epp.prod/pod/epp-a"},
+			spiffeTrustDomain: "cluster.local",
+			clusterDomain:     "cluster.local",
+			want:              peerIdentity{Namespace: "router", Pod: "epp-a", Kind: peerIdentitySPIFFE},
+		},
+		{
 			name:              "spiffe_preferred_over_conflicting_dns_and_ip",
 			rawURIs:           []string{"spiffe://mesh.example/ns/router/pod/epp-a"},
 			dnsNames:          []string{"epp-b.other.pod.cluster.local"},
@@ -344,6 +351,12 @@ func TestExtractPeerIdentityRejected(t *testing.T) {
 			clusterDomain:     "cluster.local",
 		},
 		{
+			name:              "spiffe_invalid_sa_double_dot",
+			rawURIs:           []string{"spiffe://cluster.local/ns/router/sa/epp..prod/pod/epp-0"},
+			spiffeTrustDomain: "cluster.local",
+			clusterDomain:     "cluster.local",
+		},
+		{
 			name:              "spiffe_uppercase_pod_label",
 			rawURIs:           []string{"spiffe://cluster.local/ns/router/pod/EPP-0"},
 			spiffeTrustDomain: "cluster.local",
@@ -453,7 +466,7 @@ func TestExtractPeerIdentityDirectURLValidation(t *testing.T) {
 }
 
 func TestParseReplicaPod(t *testing.T) {
-	validUUID := uuid.NewString()
+	const validUUID = "550e8400-e29b-41d4-a716-446655440000"
 	tests := []struct {
 		name    string
 		replica string

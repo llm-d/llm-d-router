@@ -44,6 +44,33 @@ dataLayer:
     syncInterval: 20ms
 ```
 
+Optional TLS configuration under `p2p-syncer` `parameters`:
+
+```yaml
+  - type: p2p-syncer
+    name: p2p
+    parameters:
+      port: "9005"
+      stateTTL: 2s
+      refreshInterval: 100ms
+      tls:
+        certPath: /etc/p2p-tls/tls.crt
+        keyPath: /etc/p2p-tls/tls.key
+        caCertPath: /etc/p2p-tls/ca.crt
+        mtls: true
+        spiffeTrustDomain: cluster.local
+        clusterDomain: cluster.local
+        minVersion: VersionTLS12
+        namespace: my-namespace
+```
+
+Helm's `router.epp.crossReplica` block does not expose `tls` and rejects a
+manual `p2p-syncer` definition alongside the generated one. To enable TLS with
+Helm, keep `router.epp.crossReplica.enabled: false` and define both
+`p2p-syncer` and `k8s-peer-discovery` manually in `router.epp.pluginsConfig` or
+`router.epp.pluginsCustomConfig` with
+`router.epp.flags.allow-experimental-plugins: true`.
+
 Parameters:
 
 - `port`: TCP port this EPP listens on for peer state. Required. It must match
@@ -112,11 +139,16 @@ Parameters:
     when set, or to the local certificate's namespace when both `tls.namespace`
     and `NAMESPACE` are empty; fails startup if both are set and differ.
 
-When `tls` is configured, local certificate identity (and namespace when set)
-is validated at startup for both TLS-only and mTLS modes, and `Start` rejects a
-local pod hostname that does not match the certificate pod identity before
-opening the listener. When `mtls: true`, `Start` also requires the local pod
-hostname to be a valid DNS-1123 label. SPIFFE URI SANs take precedence over DNS
+When `tls` is configured, `p2p-syncer` uses `POD_NAME` as the local pod
+identity when set and falls back to the OS hostname otherwise (matching
+`k8s-peer-discovery`). Because `p2p-syncer` uses the same certificate for
+inbound and outbound connections, an mTLS leaf certificate with restricted
+Extended Key Usage (EKU) must allow both server authentication and client
+authentication. Local certificate identity (and namespace when set) is validated
+at startup for both TLS-only and mTLS modes, and `Start` rejects a local pod
+identity that does not match the certificate pod identity before opening the
+listener. When `mtls: true`, `Start` also requires the local pod identity to
+be a valid DNS-1123 label. SPIFFE URI SANs take precedence over DNS
 SANs with no fallback to DNS if a SPIFFE URI SAN is present and invalid or
 mismatched. IP SANs are ignored. Certificate verification rejects untrusted
 chains, wrong identities, and wildcard identities on both initial and resumed

@@ -17,6 +17,7 @@ limitations under the License.
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -59,8 +60,10 @@ type p2pTLS struct {
 	certPath          string
 	keyPath           string
 	caPool            *x509.CertPool
-	initialCert       atomic.Pointer[tls.Certificate]
+	activeCert        atomic.Pointer[tls.Certificate]
 	watcher           atomic.Pointer[certwatcher.CertWatcher]
+	reloadMu          sync.Mutex
+	rejectedReloads   atomic.Uint64
 
 	mu      sync.Mutex
 	started bool
@@ -147,6 +150,7 @@ func newP2PTLS(cfg *p2pTLSConfig) (*p2pTLS, error) {
 		if err != nil {
 			return nil, fmt.Errorf("p2p-syncer: parse local TLS certificate: %w", err)
 		}
+		pair.Leaf = leaf
 	}
 
 	id, err := extractPeerIdentity(leaf, spiffeTrustDomain, clusterDomain)
@@ -171,15 +175,38 @@ func newP2PTLS(cfg *p2pTLSConfig) (*p2pTLS, error) {
 		keyPath:           cfg.KeyPath,
 		caPool:            caPool,
 	}
-	t.initialCert.Store(&pair)
+	t.activeCert.Store(&pair)
 	return t, nil
 }
 
-func (t *p2pTLS) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	if w := t.watcher.Load(); w != nil {
-		return w.GetCertificate(hello)
+func (t *p2pTLS) validateLocalPair(pair tls.Certificate) (*tls.Certificate, error) {
+	if len(pair.Certificate) == 0 {
+		return nil, errors.New("p2p-syncer: local TLS certificate chain is empty")
 	}
-	return t.initialCert.Load(), nil
+	leaf := pair.Leaf
+	if leaf == nil {
+		var err error
+		leaf, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("p2p-syncer: parse local TLS certificate: %w", err)
+		}
+		pair.Leaf = leaf
+	}
+	id, err := t.extractIdentity(leaf)
+	if err != nil {
+		return nil, fmt.Errorf("p2p-syncer: invalid local TLS certificate identity: %w", err)
+	}
+	if id.Namespace != t.namespace {
+		return nil, fmt.Errorf("p2p-syncer: local TLS certificate namespace %q does not match %q", id.Namespace, t.namespace)
+	}
+	if id.Pod != t.localPod {
+		return nil, fmt.Errorf("p2p-syncer: local TLS certificate pod %q does not match %q", id.Pod, t.localPod)
+	}
+	return &pair, nil
+}
+
+func (t *p2pTLS) getCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return t.activeCert.Load(), nil
 }
 
 func (t *p2pTLS) extractIdentity(leaf *x509.Certificate) (peerIdentity, error) {
@@ -191,6 +218,10 @@ func (t *p2pTLS) verifyEnvelope(auth peerIdentity, boundReplica string, env enve
 }
 
 func (t *p2pTLS) serverCredentials() credentials.TransportCredentials {
+	return credentials.NewTLS(t.serverTLSConfig())
+}
+
+func (t *p2pTLS) serverTLSConfig() *tls.Config {
 	cfg := &tls.Config{
 		MinVersion:     tls.VersionTLS12,
 		NextProtos:     []string{"h2"},
@@ -205,7 +236,7 @@ func (t *p2pTLS) serverCredentials() credentials.TransportCredentials {
 		cfg.ClientCAs = t.caPool
 		cfg.VerifyConnection = t.verifyClientConnection
 	}
-	return credentials.NewTLS(cfg)
+	return cfg
 }
 
 func (t *p2pTLS) verifyClientConnection(cs tls.ConnectionState) error {
@@ -289,6 +320,41 @@ func (t *p2pTLS) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("p2p-syncer: load TLS certificate watcher: %w", err)
 	}
+	closeWatcher := func() {
+		closeCtx, closeCancel := context.WithCancel(context.Background())
+		closeCancel()
+		_ = w.Start(closeCtx)
+	}
+	rawFirst, err := w.GetCertificate(nil)
+	if err != nil || rawFirst == nil {
+		closeWatcher()
+		if err != nil {
+			return fmt.Errorf("p2p-syncer: read initial TLS certificate from watcher: %w", err)
+		}
+		return errors.New("p2p-syncer: initial TLS certificate from watcher is empty")
+	}
+	validatedFirst, err := t.validateLocalPair(*rawFirst)
+	if err != nil {
+		closeWatcher()
+		return err
+	}
+	t.activeCert.Store(validatedFirst)
+	logger := ctrl.LoggerFrom(ctx)
+	w.RegisterCallback(func(cert tls.Certificate) {
+		t.reloadMu.Lock()
+		defer t.reloadMu.Unlock()
+		cur := t.activeCert.Load()
+		if cur != nil && len(cur.Certificate) > 0 && len(cert.Certificate) > 0 && bytes.Equal(cur.Certificate[0], cert.Certificate[0]) {
+			return
+		}
+		validated, err := t.validateLocalPair(cert)
+		if err != nil {
+			t.rejectedReloads.Add(1)
+			logger.Error(err, "p2p-syncer: rejected reloaded TLS certificate")
+			return
+		}
+		t.activeCert.Store(validated)
+	})
 	t.watcher.Store(w)
 	watcherCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})

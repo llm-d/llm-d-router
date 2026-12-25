@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 )
 
 type peerIdentityKind string
@@ -293,7 +294,7 @@ func validateSPIFFEComponents(raw, host, path, trustDomain string) (peerIdentity
 	case len(parts) == 4 && parts[0] == "ns" && parts[2] == "pod":
 		ns, pod = parts[1], parts[3]
 	case len(parts) == 6 && parts[0] == "ns" && parts[2] == "sa" && parts[4] == "pod":
-		if !isDNS1123Label(parts[3]) {
+		if len(apivalidation.ValidateServiceAccountName(parts[3], false)) != 0 {
 			return peerIdentity{}, fmt.Errorf("p2p-syncer: invalid service account label %q in SPIFFE URI %q", parts[3], raw)
 		}
 		ns, pod = parts[1], parts[5]

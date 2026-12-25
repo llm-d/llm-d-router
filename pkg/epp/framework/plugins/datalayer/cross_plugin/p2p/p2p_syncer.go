@@ -374,6 +374,8 @@ func parseDuration(name, raw string, defaultValue time.Duration) (time.Duration,
 	return d, nil
 }
 
+var currentHostname = os.Hostname
+
 func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	var cfg p2pConfig
 	if params != nil {
@@ -420,7 +422,10 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	if cfg.AcceptAnyAddress && tlsCfg != nil && !tlsCfg.mtls {
 		ctrl.LoggerFrom(ctx).Info("p2p-syncer: acceptAnyAddress is enabled without mTLS; inbound peer identity is not bound to a client certificate")
 	}
-	podName, _ := os.Hostname()
+	podName := os.Getenv("POD_NAME")
+	if podName == "" {
+		podName, _ = currentHostname()
+	}
 	if podName == "" {
 		podName = "unknown"
 	}

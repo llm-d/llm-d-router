@@ -191,18 +191,7 @@ func dnsSpec(ns, pod string) leafSpec {
 
 func newTLSReplica(t *testing.T, name string, cfg *p2pTLSConfig) *replica {
 	t.Helper()
-	tlsCfg, err := newP2PTLS(cfg)
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(context.Background())
-	syncer := newP2PSyncerWithTLS(ctx, "p2p", name, "127.0.0.1:0", "", 30*time.Second, 100*time.Millisecond, tlsCfg)
-	require.NoError(t, syncer.Start(ctx))
-	r := &replica{name: name, syncer: syncer, loads: newLoads(), peers: &staticPeers{}, cancel: cancel}
-	syncer.SetPeerSource(r.peers)
-	t.Cleanup(func() {
-		cancel()
-		syncer.close()
-	})
-	return r
+	return newTLSReplicaWithProtocol(t, name, protocolVersionV1, cfg)
 }
 
 func encodeEnvelopeMsg(t *testing.T, env envelope) []byte {
@@ -226,6 +215,7 @@ func hasGoroutineMatching(substrs ...string) bool {
 
 func TestTLSFactoryValidation(t *testing.T) {
 	t.Setenv("NAMESPACE", "")
+	t.Setenv("POD_NAME", "epp-0")
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	certPath, keyPath, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-0"))
@@ -366,6 +356,7 @@ func TestTLSFactoryValidation(t *testing.T) {
 }
 
 func TestMTLSStartRejectsInvalidPodName(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	certPath, keyPath, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-0"))
@@ -388,6 +379,7 @@ func TestMTLSStartRejectsInvalidPodName(t *testing.T) {
 }
 
 func TestTLSStartRejectsMismatchedPodName(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	certPath, keyPath, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-a"))
@@ -424,6 +416,7 @@ func TestTLSStartRejectsMismatchedPodName(t *testing.T) {
 }
 
 func TestTLSStartClosesListenerWhenWatcherFails(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	certPath, keyPath, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-0"))
@@ -457,7 +450,140 @@ func TestTLSStartClosesListenerWhenWatcherFails(t *testing.T) {
 	require.NoError(t, rebind.Close())
 }
 
+func atomicReplaceCert(t *testing.T, certPath, keyPath string, certPEM, keyPEM []byte) {
+	t.Helper()
+	dir := filepath.Dir(certPath)
+	tmpCert := filepath.Join(dir, "tls.crt.new")
+	tmpKey := filepath.Join(dir, "tls.key.new")
+	require.NoError(t, os.WriteFile(tmpCert, certPEM, 0o600))
+	require.NoError(t, os.WriteFile(tmpKey, keyPEM, 0o600))
+	require.NoError(t, os.Rename(tmpCert, certPath))
+	require.NoError(t, os.Rename(tmpKey, keyPath))
+}
+
+func TestTLSStartRejectsReplacedCertAndClosesListener(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
+	ca := primaryTestCA()
+	caPath := ca.writeCAPEM(t)
+	otherCertPEM, otherKeyPEM, _ := ca.issuePEM(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-b"))
+
+	for _, tc := range []struct {
+		name string
+		mtls bool
+	}{
+		{name: "tls_only", mtls: false},
+		{name: "mtls", mtls: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			certPath, keyPath, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-a"))
+			tlsCfg, err := newP2PTLS(&p2pTLSConfig{
+				CertPath:          certPath,
+				KeyPath:           keyPath,
+				CACertPath:        caPath,
+				MTLS:              tc.mtls,
+				SPIFFETrustDomain: "cluster.local",
+				Namespace:         testNamespace,
+			})
+			require.NoError(t, err)
+
+			probe, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			addr := probe.Addr().String()
+			_, port, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			require.NoError(t, probe.Close())
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := newP2PSyncerWithTLS(ctx, "p2p", "epp-a", addr, port, 30*time.Second, 100*time.Millisecond, tlsCfg)
+			t.Cleanup(s.close)
+
+			atomicReplaceCert(t, certPath, keyPath, otherCertPEM, otherKeyPEM)
+
+			err = s.Start(ctx)
+			require.ErrorContains(t, err, "epp-b")
+			assert.Nil(t, s.listener)
+			assert.False(t, s.tls.started)
+			assert.Nil(t, s.tls.watcher.Load())
+
+			rebind, err := net.Listen("tcp", addr)
+			require.NoError(t, err)
+			require.NoError(t, rebind.Close())
+
+			assert.Eventually(t, func() bool {
+				return !hasGoroutineMatching("certwatcher", "fsnotify")
+			}, eventually, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestTLSFactoryPodNameResolution(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
+	origHostname := currentHostname
+	t.Cleanup(func() { currentHostname = origHostname })
+
+	ca := primaryTestCA()
+	caPath := ca.writeCAPEM(t)
+	dottedSACert, dottedSAKey, _ := ca.issueFiles(t, leafSpec{
+		uris: []*url.URL{spiffeURL(t, "spiffe://cluster.local/ns/"+testNamespace+"/sa/epp.prod/pod/epp-a")},
+	})
+	hostCert, hostKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-host"))
+
+	freePort := func(t *testing.T) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		_, port, err := net.SplitHostPort(ln.Addr().String())
+		require.NoError(t, err)
+		require.NoError(t, ln.Close())
+		return port
+	}
+
+	tests := []struct {
+		name      string
+		mtls      bool
+		envPod    string
+		hostname  string
+		certPath  string
+		keyPath   string
+		wantError bool
+	}{
+		{name: "tls_only_pod_name_env_overrides_hostname", mtls: false, envPod: "epp-a", hostname: "different-spec-hostname", certPath: dottedSACert, keyPath: dottedSAKey},
+		{name: "mtls_pod_name_env_overrides_hostname", mtls: true, envPod: "epp-a", hostname: "different-spec-hostname", certPath: dottedSACert, keyPath: dottedSAKey},
+		{name: "tls_only_pod_name_env_mismatch_rejected", mtls: false, envPod: "epp-b", hostname: "epp-a", certPath: dottedSACert, keyPath: dottedSAKey, wantError: true},
+		{name: "mtls_pod_name_env_mismatch_rejected", mtls: true, envPod: "epp-b", hostname: "epp-a", certPath: dottedSACert, keyPath: dottedSAKey, wantError: true},
+		{name: "tls_only_empty_pod_name_falls_back_to_hostname", mtls: false, envPod: "", hostname: "epp-host", certPath: hostCert, keyPath: hostKey},
+		{name: "mtls_empty_pod_name_falls_back_to_hostname", mtls: true, envPod: "", hostname: "epp-host", certPath: hostCert, keyPath: hostKey},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("POD_NAME", tt.envPod)
+			currentHostname = func() (string, error) { return tt.hostname, nil }
+			port := freePort(t)
+			params := fmt.Sprintf(`{"port": %q, "tls": {"certPath": %q, "keyPath": %q, "caCertPath": %q, "mtls": %t, "spiffeTrustDomain": "cluster.local"}}`,
+				port, tt.certPath, tt.keyPath, caPath, tt.mtls)
+			plugin, err := P2PSyncerFactory("p2p", json.NewDecoder(strings.NewReader(params)), nil)
+			require.NoError(t, err)
+			s := plugin.(*P2PSyncer)
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(func() {
+				cancel()
+				s.close()
+			})
+			err = s.Start(ctx)
+			if tt.wantError {
+				require.Error(t, err)
+				assert.Nil(t, s.listener)
+				return
+			}
+			require.NoError(t, err)
+			assert.NotNil(t, s.listener)
+		})
+	}
+}
+
 func TestTLS12HandshakeVersion(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	srvCert, srvKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-server"))
@@ -484,6 +610,7 @@ func TestTLS12HandshakeVersion(t *testing.T) {
 }
 
 func TestTLSExpiredServerCertRejected(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	cliCert, cliKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-client"))
@@ -520,6 +647,7 @@ func TestTLSExpiredServerCertRejected(t *testing.T) {
 }
 
 func TestTLSMeshSyncSPIFFEAndDNS(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	aSPIFFECert, aSPIFFEKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-a"))
@@ -568,6 +696,7 @@ func TestTLSMeshSyncSPIFFEAndDNS(t *testing.T) {
 }
 
 func TestTLSOnlyRejectsInvalidServerCertificates(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	otherCA := otherTestCA()
@@ -650,6 +779,7 @@ func TestTLSOnlyRejectsInvalidServerCertificates(t *testing.T) {
 }
 
 func TestMTLSRejectsInvalidClientCertificates(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	otherCA := otherTestCA()
@@ -762,6 +892,7 @@ func TestMTLSRejectsInvalidClientCertificates(t *testing.T) {
 }
 
 func TestMTLSSpoofedEnvelopeRejectedAndAcceptAnyAddressEnforcesMTLS(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	srvCert, srvKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-server"))
@@ -867,6 +998,7 @@ func TestMTLSSpoofedEnvelopeRejectedAndAcceptAnyAddressEnforcesMTLS(t *testing.T
 }
 
 func TestTLSSessionResumptionRunsVerifyConnection(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	srvCert, srvKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-server"))
@@ -879,16 +1011,13 @@ func TestTLSSessionResumptionRunsVerifyConnection(t *testing.T) {
 	require.NoError(t, err)
 
 	var srvVerifyCalls atomic.Int64
-	srvCfg := &tls.Config{
-		MinVersion:     tls.VersionTLS13,
-		NextProtos:     []string{"h2"},
-		GetCertificate: srvTLS.getCertificate,
-		ClientAuth:     tls.RequireAndVerifyClientCert,
-		ClientCAs:      srvTLS.caPool,
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			srvVerifyCalls.Add(1)
-			return srvTLS.verifyClientConnection(cs)
-		},
+	srvCfg := srvTLS.serverTLSConfig()
+	srvCfg.MinVersion = tls.VersionTLS13
+	require.NotNil(t, srvCfg.VerifyConnection)
+	origSrvVC := srvCfg.VerifyConnection
+	srvCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		srvVerifyCalls.Add(1)
+		return origSrvVC(cs)
 	}
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", srvCfg)
 	require.NoError(t, err)
@@ -919,21 +1048,14 @@ func TestTLSSessionResumptionRunsVerifyConnection(t *testing.T) {
 
 	var cliVerifyCalls atomic.Int64
 	expected := types.NamespacedName{Namespace: testNamespace, Name: "epp-server"}
-	verifySrv := cliTLS.verifyServerConnection(expected)
-	cache := tls.NewLRUClientSessionCache(8)
-	cliCfg := &tls.Config{
-		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{"h2"},
-		ClientSessionCache: cache,
-		RootCAs:            cliTLS.caPool,
-		InsecureSkipVerify: true,
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			return cliTLS.getCertificate(nil)
-		},
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			cliVerifyCalls.Add(1)
-			return verifySrv(cs)
-		},
+	cliCfg := cliTLS.clientTLSConfigWithCustomVerification(expected)
+	cliCfg.MinVersion = tls.VersionTLS13
+	cliCfg.ClientSessionCache = tls.NewLRUClientSessionCache(8)
+	require.NotNil(t, cliCfg.VerifyConnection)
+	origCliVC := cliCfg.VerifyConnection
+	cliCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		cliVerifyCalls.Add(1)
+		return origCliVC(cs)
 	}
 
 	c1, err := tls.Dial("tcp", ln.Addr().String(), cliCfg)
@@ -956,64 +1078,161 @@ func TestTLSSessionResumptionRunsVerifyConnection(t *testing.T) {
 }
 
 func TestCertWatcherHotReloadAndCleanStop(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
-	certPath, keyPath, serial1 := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-server"))
 	cliCert, cliKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-client"))
+	otherCertPEM, otherKeyPEM, _ := ca.issuePEM(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-other"))
 
-	srv := newTLSReplica(t, "epp-server", &p2pTLSConfig{
-		CertPath: certPath, KeyPath: keyPath, CACertPath: caPath,
-		MTLS: true, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace,
-	})
-	allowLoopbackClient(t, srv)
+	for _, tc := range []struct {
+		name string
+		mtls bool
+	}{
+		{name: "tls_only", mtls: false},
+		{name: "mtls", mtls: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			certPath, keyPath, serial1 := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-server"))
+			srv := newTLSReplica(t, "epp-server", &p2pTLSConfig{
+				CertPath: certPath, KeyPath: keyPath, CACertPath: caPath,
+				MTLS: tc.mtls, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace,
+			})
+			allowLoopbackClient(t, srv)
 
-	cliTLS, err := newP2PTLS(&p2pTLSConfig{
-		CertPath: cliCert, KeyPath: cliKey, CACertPath: caPath,
-		MTLS: true, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace,
-	})
-	require.NoError(t, err)
+			cliTLS, err := newP2PTLS(&p2pTLSConfig{
+				CertPath: cliCert, KeyPath: cliKey, CACertPath: caPath,
+				MTLS: tc.mtls, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace,
+			})
+			require.NoError(t, err)
 
-	handshakeSerial := func() *big.Int {
-		conn, err := tls.Dial("tcp", srv.address(), &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			NextProtos:         []string{"h2"},
-			RootCAs:            cliTLS.caPool,
-			InsecureSkipVerify: true,
-			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-				return cliTLS.getCertificate(nil)
-			},
-			VerifyConnection: cliTLS.verifyServerConnection(types.NamespacedName{Namespace: testNamespace, Name: "epp-server"}),
+			handshakeSerial := func() (*big.Int, error) {
+				cfg := cliTLS.clientTLSConfigWithCustomVerification(types.NamespacedName{Namespace: testNamespace, Name: "epp-server"})
+				conn, err := tls.Dial("tcp", srv.address(), cfg)
+				if err != nil {
+					return nil, err
+				}
+				defer func() { _ = conn.Close() }()
+				return conn.ConnectionState().PeerCertificates[0].SerialNumber, nil
+			}
+
+			got, err := handshakeSerial()
+			require.NoError(t, err)
+			assert.Equal(t, 0, serial1.Cmp(got))
+
+			atomicReplaceCert(t, certPath, keyPath, otherCertPEM, otherKeyPEM)
+			require.Eventually(t, func() bool {
+				return srv.syncer.tls.rejectedReloads.Load() == 1
+			}, 5*time.Second, 25*time.Millisecond)
+
+			got, err = handshakeSerial()
+			require.NoError(t, err)
+			assert.Equal(t, 0, serial1.Cmp(got))
+
+			certPEM2, keyPEM2, serial2 := ca.issuePEM(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-server"))
+			atomicReplaceCert(t, certPath, keyPath, certPEM2, keyPEM2)
+			require.Eventually(t, func() bool {
+				cur := srv.syncer.tls.activeCert.Load()
+				return cur != nil && cur.Leaf != nil && serial2.Cmp(cur.Leaf.SerialNumber) == 0
+			}, 5*time.Second, 25*time.Millisecond)
+
+			got, err = handshakeSerial()
+			require.NoError(t, err)
+			assert.Equal(t, 0, serial2.Cmp(got))
+
+			srv.cancel()
+			srv.syncer.close()
+			assert.Nil(t, srv.syncer.tls.watcher.Load())
+			assert.Eventually(t, func() bool {
+				return !hasGoroutineMatching("certwatcher", "fsnotify")
+			}, eventually, 10*time.Millisecond)
 		})
+	}
+}
+
+func TestMTLSClientCertHotReloadAndSyncAfterReconnect(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
+	ca := primaryTestCA()
+	caPath := ca.writeCAPEM(t)
+	aCertPath, aKeyPath, cliSerial1 := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-a"))
+	bCertPath, bKeyPath, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-b"))
+	cCertPath, cKeyPath, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-c"))
+
+	a := newTLSReplica(t, "epp-a", &p2pTLSConfig{
+		CertPath: aCertPath, KeyPath: aKeyPath, CACertPath: caPath,
+		MTLS: true, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace,
+	})
+	b := newTLSReplica(t, "epp-b", &p2pTLSConfig{
+		CertPath: bCertPath, KeyPath: bKeyPath, CACertPath: caPath,
+		MTLS: true, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace,
+	})
+	mesh(a, b)
+	a.loads.set(testEndpointID, 5)
+	b.loads.set(testEndpointID, 3)
+	publishUntil(t, func() bool {
+		return a.requests(testEndpointID) == 8 && b.requests(testEndpointID) == 8
+	}, a, b)
+
+	seenSerial := make(chan *big.Int, 4)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", b.syncer.tls.serverTLSConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				tlsConn := c.(*tls.Conn)
+				if err := tlsConn.Handshake(); err == nil && len(tlsConn.ConnectionState().PeerCertificates) > 0 {
+					seenSerial <- tlsConn.ConnectionState().PeerCertificates[0].SerialNumber
+				}
+			}(conn)
+		}
+	}()
+
+	probeClientSerial := func() *big.Int {
+		t.Helper()
+		cfg := a.syncer.tls.clientTLSConfigWithCustomVerification(types.NamespacedName{Namespace: testNamespace, Name: "epp-b"})
+		conn, err := tls.Dial("tcp", ln.Addr().String(), cfg)
 		require.NoError(t, err)
-		defer func() { _ = conn.Close() }()
-		return conn.ConnectionState().PeerCertificates[0].SerialNumber
+		require.NoError(t, conn.Close())
+		select {
+		case s := <-seenSerial:
+			return s
+		case <-time.After(eventually):
+			t.Fatal("timed out waiting for client certificate serial")
+			return nil
+		}
 	}
 
-	assert.Equal(t, 0, serial1.Cmp(handshakeSerial()))
+	assert.Equal(t, 0, cliSerial1.Cmp(probeClientSerial()))
 
-	certPEM2, keyPEM2, serial2 := ca.issuePEM(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-server"))
-	dir := filepath.Dir(certPath)
-	tmpCert := filepath.Join(dir, "tls.crt.new")
-	tmpKey := filepath.Join(dir, "tls.key.new")
-	require.NoError(t, os.WriteFile(tmpCert, certPEM2, 0o600))
-	require.NoError(t, os.WriteFile(tmpKey, keyPEM2, 0o600))
-	require.NoError(t, os.Rename(tmpCert, certPath))
-	require.NoError(t, os.Rename(tmpKey, keyPath))
-
+	certPEM2, keyPEM2, cliSerial2 := ca.issuePEM(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-a"))
+	atomicReplaceCert(t, aCertPath, aKeyPath, certPEM2, keyPEM2)
 	require.Eventually(t, func() bool {
-		return serial2.Cmp(handshakeSerial()) == 0
+		cur := a.syncer.tls.activeCert.Load()
+		return cur != nil && cur.Leaf != nil && cliSerial2.Cmp(cur.Leaf.SerialNumber) == 0
 	}, 5*time.Second, 25*time.Millisecond)
 
-	srv.cancel()
-	srv.syncer.close()
-	assert.Nil(t, srv.syncer.tls.watcher.Load())
-	assert.Eventually(t, func() bool {
-		return !hasGoroutineMatching("certwatcher", "fsnotify")
-	}, eventually, 10*time.Millisecond)
+	assert.Equal(t, 0, cliSerial2.Cmp(probeClientSerial()))
+
+	c := newTLSReplica(t, "epp-c", &p2pTLSConfig{
+		CertPath: cCertPath, KeyPath: cKeyPath, CACertPath: caPath,
+		MTLS: true, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace,
+	})
+	mesh(a, c)
+	a.loads.set(testEndpointID, 19)
+	c.loads.set(testEndpointID, 2)
+	publishUntil(t, func() bool {
+		return a.link("epp-c") != nil && c.requests(testEndpointID) == 21
+	}, a, c)
 }
 
 func newTLSReplicaWithProtocol(t *testing.T, name, protocolVersion string, cfg *p2pTLSConfig) *replica {
 	t.Helper()
+	t.Setenv("NAMESPACE", testNamespace)
 	tlsCfg, err := newP2PTLS(cfg)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1030,6 +1249,7 @@ func newTLSReplicaWithProtocol(t *testing.T, name, protocolVersion string, cfg *
 }
 
 func TestV2TLSMeshSync(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	aSPIFFECert, aSPIFFEKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-a"))
@@ -1073,6 +1293,12 @@ func TestV2TLSMeshSync(t *testing.T) {
 			cfgB:  &p2pTLSConfig{CertPath: bSPIFFECert, KeyPath: bSPIFFEKey, CACertPath: caPath, MTLS: true, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace},
 		},
 	}
+	wantProto := func(v string) int32 {
+		if v == protocolVersionV2 {
+			return linkProtocolV2
+		}
+		return linkProtocolV1
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			a := newTLSReplicaWithProtocol(t, "epp-a", tt.protA, tt.cfgA)
@@ -1081,13 +1307,17 @@ func TestV2TLSMeshSync(t *testing.T) {
 			a.loads.set(testEndpointID, 7)
 			b.loads.set(testEndpointID, 4)
 			publishUntil(t, func() bool {
-				return a.requests(testEndpointID) == 11 && b.requests(testEndpointID) == 11
+				return a.link("epp-b") != nil && b.link("epp-a") != nil &&
+					a.requests(testEndpointID) == 11 && b.requests(testEndpointID) == 11
 			}, a, b)
+			assert.Equal(t, wantProto(tt.protA), a.link("epp-b").protocol())
+			assert.Equal(t, wantProto(tt.protB), b.link("epp-a").protocol())
 		})
 	}
 }
 
 func TestV2MTLSSpoofedHelloAndMidStreamHello(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	srvCert, srvKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-server"))
@@ -1214,6 +1444,7 @@ func TestV2MTLSSpoofedHelloAndMidStreamHello(t *testing.T) {
 }
 
 func TestV2ToV1FallbackOverMTLS(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
 	aCert, aKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-a"))
