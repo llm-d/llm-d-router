@@ -26,11 +26,55 @@ import (
 )
 
 // intervalDispatcher wraps a PollingDispatcher and only forwards Dispatch
-// every `period` ticks. On non-firing ticks Dispatch returns nil immediately.
+// every `period` ticks. When clock is set, at most one tick of its grid counts.
+// On non-firing ticks Dispatch returns nil immediately.
 type intervalDispatcher struct {
 	fwkdl.PollingDispatcher
 	period    int // number of base ticks between dispatches (e.g. 20 = once per second at 50ms base)
 	remaining int // countdown: decremented each tick, fires and resets to period when it hits 0
+
+	clock *intervalDispatcher // the sharing dispatcher whose grid counts; nil: every tick counts
+	next  time.Time           // ticks before next do not count
+
+	// Set only for sharing sources.
+	peers    *scrapePeers
+	host     func() string    // host the source scrapes for the endpoint
+	peer     scrapePeer       // what peers counts the endpoint as
+	grid     tickGrid         // base ticks of the endpoints on host
+	ticks    int64            // base ticks in a scrape interval
+	slot     fwkdl.ScrapeSlot // the interval of the last poll, numbered by its first base tick
+	seen     int64            // base tick of the last tick
+	unshared time.Time        // when the next poll is due without sharing
+	overran  bool             // the last poll ended after the next one was due
+	shared   bool             // another endpoint can read the scrape of this poll
+}
+
+// start joins the endpoints polled on the same host. The dispatcher that is the
+// clock of others starts first.
+func (d *intervalDispatcher) start(now time.Time) {
+	if d.peers != nil {
+		d.join(now)
+	}
+	if d.clock != nil {
+		tick := d.clock.grid.at(now)
+		d.seen, d.next, d.unshared = tick.Index, tick.End, tick.End // not on another host's tick
+	}
+}
+
+func (d *intervalDispatcher) join(now time.Time) {
+	d.peer = scrapePeer{source: d.TypedName(), host: d.host()}
+	d.grid = d.peers.join(d.peer, d.grid, now)
+}
+
+func (d *intervalDispatcher) leave() {
+	if d.peers != nil {
+		d.peers.leave(d.peer)
+	}
+}
+
+// polled records when a poll ended.
+func (d *intervalDispatcher) polled(end time.Time) {
+	d.overran = d.peers != nil && !end.Before(d.next)
 }
 
 // newIntervalDispatcher wraps d so that its Dispatch fires once every period
@@ -47,20 +91,60 @@ func newIntervalDispatcher(d fwkdl.PollingDispatcher, period int) fwkdl.PollingD
 }
 
 func (d *intervalDispatcher) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
-	if !d.due() {
+	if !d.due(time.Now()) {
 		return nil
 	}
 	return d.PollingDispatcher.Dispatch(ctx, ep)
 }
 
-// due advances the countdown by one base tick and reports whether the wrapped
-// dispatcher fires on this tick.
-func (d *intervalDispatcher) due() bool {
+// due records the base tick that came at now and reports whether the wrapped
+// dispatcher fires on it.
+func (d *intervalDispatcher) due(now time.Time) bool {
+	if d.clock != nil {
+		if d.peers != nil {
+			now = time.Now() // the slot is that of the poll, which a slow source can delay
+		}
+		if d.peers != nil && d.host() != d.peer.host {
+			d.leave()
+			d.join(now)
+		}
+		tick := d.clock.grid.at(now)
+		if d.peers != nil {
+			// Without sharing, ticks missed during any source's poll delay the
+			// next poll. This poll waits as long.
+			if missed := tick.Index - d.seen - 1; missed > 0 {
+				d.unshared = d.unshared.Add(time.Duration(missed) * d.grid.base)
+				d.next = d.unshared
+			}
+			d.seen = tick.Index
+		}
+		if now.Before(d.next) {
+			return false
+		}
+		d.next = tick.End
+		if d.peers != nil {
+			d.unshared = tick.End.Add(time.Duration(d.ticks-1) * d.grid.base)
+			first := d.slot.End.IsZero()
+			// A lone endpoint fetches in its own poll, which costs less than a
+			// shared fetch, and needs no slots.
+			d.slot.Index, d.shared = d.peers.intervalStart(d.peer, tick.Index, d.ticks)
+			d.slot.End = d.unshared.Add(time.Duration(d.slot.Index-tick.Index) * d.grid.base)
+			d.next = d.slot.End
+			// A first poll reads only scrapes of its own base tick: earlier ones
+			// can be from before the endpoint existed, when another server had
+			// the address.
+			if first {
+				d.slot.Index = tick.Index
+			}
+		}
+	}
 	d.remaining--
 	if d.remaining > 0 {
 		return false
 	}
 	d.remaining = d.period
+	d.slot.Fresh = d.overran
+	d.overran = false
 	return true
 }
 

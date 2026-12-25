@@ -140,8 +140,42 @@ func TestMetricsDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
 		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
 		`{"sharedScrapeTTL":"500ms"}`,
+		`{"sharedScrapeTTL":"AUTO"}`,
+		`{"sharedScrapeTTL":"-1s"}`,
+		`{"sharedScrapeTTL":true}`,
 	} {
 		_, err := MetricsDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
 		assert.Error(t, err, params)
+	}
+}
+
+func TestMetricsDataSourceFactory_AutoSharedScrape(t *testing.T) {
+	tests := []struct {
+		name, params string
+		want         bool
+	}{
+		{name: "no_parameters", want: true},
+		{name: "missing", params: `{}`, want: true},
+		{name: "missing_with_interval", params: `{"interval":"1s"}`, want: true},
+		{name: "null", params: `{"sharedScrapeTTL":null}`, want: true},
+		{name: "auto", params: `{"sharedScrapeTTL":"auto"}`, want: true},
+		{name: "empty", params: `{"sharedScrapeTTL":""}`},
+		{name: "zero", params: `{"sharedScrapeTTL":"0s"}`},
+		{name: "ttl", params: `{"interval":"1s","sharedScrapeTTL":"500ms"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var params *json.Decoder
+			if tc.params != "" {
+				params = fwkplugin.StrictDecoder(json.RawMessage(tc.params))
+			}
+			p, err := MetricsDataSourceFactory("metrics", params, nil)
+			require.NoError(t, err)
+			host, got := p.(*http.HTTPDataSource[PrometheusMetricMap]).ScrapeHost(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:8000"})
+			assert.Equal(t, tc.want, got)
+			if tc.want {
+				assert.Equal(t, "10.0.0.1", host)
+			}
+		})
 	}
 }

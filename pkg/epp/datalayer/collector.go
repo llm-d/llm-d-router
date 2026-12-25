@@ -105,7 +105,13 @@ func (c *Collector) Start(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint,
 	for _, d := range dispatchers {
 		metrics.InitDataLayerPollMetrics(d.TypedName().Type)
 	}
-	go c.run(ctx, ticker, ep, dispatchers)
+	now := time.Now()
+	for _, d := range dispatchers {
+		if interval, ok := d.(*intervalDispatcher); ok {
+			interval.start(now)
+		}
+	}
+	go c.run(ctx, ticker, ep, dispatchers, pollAddresses(ep.GetMetadata()))
 	return nil
 }
 
@@ -120,8 +126,18 @@ func (c *Collector) Stop() {
 	}
 }
 
-func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, dispatchers []fwkdl.PollingDispatcher) {
+// pollAddresses returns the addresses in meta that a source can poll.
+func pollAddresses(meta *fwkdl.EndpointMetadata) [4]string {
+	return [4]string{meta.GetMetricsHost(), meta.GetNodeAddress(), meta.GetIPAddress(), meta.GetPort()}
+}
+
+func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, dispatchers []fwkdl.PollingDispatcher, addresses [4]string) {
 	defer func() {
+		for _, d := range dispatchers {
+			if interval, ok := d.(*intervalDispatcher); ok {
+				interval.leave()
+			}
+		}
 		close(c.done)
 		ticker.Stop()
 	}()
@@ -132,31 +148,52 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 		statuses[i].slot = fwkdl.NewSlot[*fwkdl.PollStatus](fwkdl.PollStatusDataKey(disp.TypedName().Name))
 	}
 
+	// The addresses each dispatcher last polled, or the first ones.
+	lastPolled := make([][4]string, len(dispatchers))
+	for i := range lastPolled {
+		lastPolled[i] = addresses
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.Channel():
+			ticked := time.Now()
 			for i, disp := range dispatchers {
 				if ctx.Err() != nil {
 					return
 				}
 				// Only polls that run are recorded, so a source with a longer
 				// interval does not report a success on the ticks it skips.
-				if interval, ok := disp.(*intervalDispatcher); ok {
-					if !interval.due() {
+				interval, ok := disp.(*intervalDispatcher)
+				if ok {
+					if !interval.due(ticked) {
 						continue
 					}
-					// due has advanced the countdown for this tick, and the
-					// wrapper's Dispatch would advance it again.
+					// due has recorded this tick, and the wrapper's Dispatch
+					// would record it again.
 					disp = interval.PollingDispatcher
 				}
 				dispCtx, cancel := context.WithTimeout(ctx, defaultCollectionTimeout)
+				// The first poll after a change of address does not share,
+				// because the last scrape can be from the server that had the
+				// address before.
+				meta := ep.GetMetadata()
+				addresses := pollAddresses(meta)
+				if ok && lastPolled[i] == addresses && interval.shared {
+					slot := interval.slot
+					slot.Metadata = meta
+					dispCtx = fwkdl.WithScrapeSlot(dispCtx, slot)
+				}
+				lastPolled[i] = addresses
 				deadline, _ := dispCtx.Deadline()
 				start := time.Now()
 				err := disp.Dispatch(dispCtx, ep)
 				end := time.Now()
 				cancel()
+				if ok {
+					interval.polled(end)
+				}
 				// Classified against the same instant the duration uses, so a
 				// deadline that passes after Dispatch returned is not charged
 				// to this poll.

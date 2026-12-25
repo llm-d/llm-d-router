@@ -40,15 +40,31 @@ The plugin config supports:
     base tick. When the source runs `core-metrics-extractor`, keep the period at or below the
     `metricsStalenessThreshold` of the
     [utilization detector](../../../flowcontrol/saturationdetector/utilization/README.md).
--   `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same scrape URL
-    share one scrape per TTL (e.g. `"500ms"`), and coalesces concurrent scrapes of that URL.
-    Use it on a data-parallel pool with several ranks behind one port (see
-    [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)),
-    so the model server is scraped once per TTL instead of once per rank; each rank still
-    reads its own series from the shared payload, with the time of that scrape as the sample
-    time. Requires `interval` and must be shorter
-    than it; `interval` is rounded to the base tick, so leave headroom. Omit to scrape every
-    endpoint separately.
+-   `sharedScrapeTTL` (string, optional, default `"auto"`): Lets endpoints that resolve to the
+    same scrape URL share one scrape, as on a data-parallel pool with several ranks behind one
+    port (see
+    [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)).
+    Each rank still reads its own series from the shared payload, with the time of that scrape
+    as the sample time. A failed shared scrape counts as a failed poll for every rank on the
+    URL. If `pollFailureThreshold` and `pollFailureDuration` of the
+    [endpoint health filter](../../../scheduling/filter/endpointhealth/README.md) are set low,
+    those ranks can be marked unhealthy together. Set `sharedScrapeTTL: "0s"` to poll each rank
+    independently.
+    -   `"auto"`: the endpoints of one host are polled at the same time, and share the scrape of
+        each URL in each scrape period, rounded as described for `interval`. Works with or
+        without `interval`. An endpoint that is alone on its host scrapes for itself, as with
+        `"0s"`. Ranks that are added within one base tick share their first scrape, and their
+        second poll follows within one period. When a poll of a rank ends at or after the end of
+        its period, its next poll scrapes the URL again instead of reading a result from before
+        it. Each rank whose poll overran can scrape again, so with a 50ms
+        period the number of scrapes can come close to the number without sharing. When the
+        scrape address of an existing endpoint changes, one gap between its scrapes can be up to
+        about one period longer.
+    -   A duration (e.g. `"500ms"`): each URL is scraped once per TTL. Requires `interval` and
+        must be shorter than it; `interval` is rounded to the base tick, so leave headroom. A
+        new server that gets the address of a removed one can read the removed server's last
+        result until the TTL ends.
+    -   `""` or `"0s"`: every endpoint is scraped separately.
 -   `families` (list of strings, optional): Metric families to keep in addition to the ones
     the source's extractors declare. Every other line of the response is dropped before
     parsing, which cuts the scrape's CPU and allocations when the model server exposes far

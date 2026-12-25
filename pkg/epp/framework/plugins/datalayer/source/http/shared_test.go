@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -306,10 +307,13 @@ func TestSharedScrape_FilterFallbackKeepsFetchTime(t *testing.T) {
 
 func TestSharedScrape_SharesErrorsAndRecovers(t *testing.T) {
 	cl := newCountingClient()
-	cl.err = errors.New("unexpected status code: 503")
 	ds, clock := newSharedDS(cl, 500*time.Millisecond)
 	eps := rankEndpoints("10.0.0.1:9080", 8)
 
+	_, err := ds.Poll(context.Background(), eps[0])
+	require.NoError(t, err)
+	cl.err = errors.New("unexpected status code: 503")
+	clock.Advance(500 * time.Millisecond)
 	for i, ep := range eps {
 		_, err := ds.Poll(context.Background(), ep)
 		require.ErrorContains(t, err, "503")
@@ -319,7 +323,7 @@ func TestSharedScrape_SharesErrorsAndRecovers(t *testing.T) {
 			assert.NotContains(t, err.Error(), eps[0].GetMetadata().GetID().String())
 		}
 	}
-	assert.Equal(t, 1, cl.count(sharedTestURL), "a failing server is not fetched once per rank")
+	assert.Equal(t, 2, cl.count(sharedTestURL), "a failing server is not fetched once per rank")
 
 	cl.mu.Lock()
 	cl.err = nil
@@ -329,7 +333,7 @@ func TestSharedScrape_SharesErrorsAndRecovers(t *testing.T) {
 		_, err := ds.Poll(context.Background(), ep)
 		require.NoError(t, err)
 	}
-	assert.Equal(t, 2, cl.count(sharedTestURL))
+	assert.Equal(t, 3, cl.count(sharedTestURL))
 }
 
 func TestSharedScrape_CoalescesConcurrentMisses(t *testing.T) {
@@ -434,6 +438,146 @@ func TestSharedScrape_SweepsExpiredEntries(t *testing.T) {
 	assert.Equal(t, 1, ds.shared.len())
 }
 
+// newSlotDS returns a source that shares scrapes per slot.
+func newSlotDS(cl Client) (*HTTPDataSource[int], *fakeClock) {
+	ds, clock := newSharedDS(cl, 0)
+	ds.shared = newSharedScrape(0)
+	ds.shared.now = clock.Now
+	return ds, clock
+}
+
+func TestSlotSharedScrape_SharesWithinSlot(t *testing.T) {
+	const slotLen = 100 * time.Millisecond
+	type poll struct {
+		at   int // milliseconds since the epoch
+		slot int64
+		host string
+		want int // number of the fetch to its host that the poll reads; 0 for an error
+	}
+	const a, b = "10.0.0.1:9080", "10.0.0.2:9080"
+	tests := []struct {
+		name  string
+		polls []poll
+		fresh int   // index of a poll that follows an overrun; 0 for none
+		down  []int // indexes of the polls during which the servers fail
+	}{
+		{name: "polls_of_one_slot", polls: []poll{{0, 0, a, 1}, {40, 0, a, 1}, {99, 0, a, 1}}},
+		{name: "next_slot_fetches_again", polls: []poll{{90, 0, a, 1}, {100, 1, a, 2}, {110, 1, a, 2}}},
+		{name: "early_poll_of_the_next_slot_fetches_again", polls: []poll{{0, 0, a, 1}, {99, 1, a, 2}}},
+		{name: "late_poll_reads_the_newer_result", polls: []poll{{0, 0, a, 1}, {100, 1, a, 2}, {110, 0, a, 2}}},
+		{name: "late_poll_after_its_slot_fetches_again", polls: []poll{{0, 0, a, 1}, {100, 0, a, 2}}},
+		{name: "poll_after_an_overrun_fetches_again_for_the_rest_of_the_slot", polls: []poll{{0, 0, a, 1}, {40, 0, a, 2}, {99, 0, a, 2}}, fresh: 1},
+		{
+			name:  "failed_poll_after_an_overrun_keeps_the_result_of_the_slot",
+			polls: []poll{{0, 0, a, 1}, {40, 0, a, 0}, {60, 0, a, 1}, {100, 1, a, 0}, {110, 1, a, 0}, {200, 2, a, 4}},
+			fresh: 1, down: []int{1, 3},
+		},
+		{
+			name:  "failed_poll_after_an_overrun_is_shared_without_a_result_of_the_slot",
+			polls: []poll{{0, 0, a, 1}, {100, 1, a, 0}, {110, 1, a, 0}, {200, 2, a, 3}},
+			fresh: 1, down: []int{1},
+		},
+		{name: "slots_before_the_epoch", polls: []poll{{-200, -2, a, 1}, {-150, -2, a, 1}, {-100, -1, a, 2}}},
+		{name: "two_servers", polls: []poll{{0, 0, a, 1}, {0, 0, b, 1}, {10, 0, a, 1}, {10, 0, b, 1}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cl := newCountingClient()
+			ds, clock := newSlotDS(cl)
+			epoch := clock.Now()
+			for i, p := range tc.polls {
+				cl.err = nil
+				if slices.Contains(tc.down, i) {
+					cl.err = errors.New("503")
+				}
+				clock.Advance(epoch.Add(time.Duration(p.at) * time.Millisecond).Sub(clock.Now()))
+				slot := fwkdl.ScrapeSlot{Index: p.slot, End: epoch.Add(time.Duration(p.slot+1) * slotLen), Fresh: i > 0 && i == tc.fresh}
+				got, err := ds.Poll(fwkdl.WithScrapeSlot(t.Context(), slot), rankEndpoints(p.host, 1)[0])
+				assert.Equal(t, p.want == 0, err != nil, "poll %d: %v", i, err)
+				assert.Equal(t, p.want, got, "poll %d", i)
+			}
+		})
+	}
+}
+
+func TestSlotSharedScrape_PollWithoutSlotIsNotShared(t *testing.T) {
+	cl := newCountingClient()
+	ds, _ := newSlotDS(cl)
+	for i, ep := range rankEndpoints("10.0.0.1:9080", 3) {
+		got, at, err := ds.poll(t.Context(), ep)
+		require.NoError(t, err)
+		assert.Equal(t, i+1, got)
+		assert.Zero(t, at)
+	}
+}
+
+// slotGateClient answers its nth request when gates[n-1] is closed.
+type slotGateClient struct {
+	mu    sync.Mutex
+	calls int
+	gates []chan struct{}
+}
+
+func (c *slotGateClient) Get(ctx context.Context, _ *url.URL, _ Addressable, _ func(io.Reader) (any, error)) (any, error) {
+	c.mu.Lock()
+	c.calls++
+	n := c.calls
+	c.mu.Unlock()
+	select {
+	case <-c.gates[n-1]:
+		return n, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestSlotSharedScrape_SlowFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cl := &slotGateClient{gates: []chan struct{}{make(chan struct{}), make(chan struct{}), make(chan struct{})}}
+		close(cl.gates[2])
+		ds, clock := newSlotDS(cl)
+		slots := []fwkdl.ScrapeSlot{
+			{Index: 0, End: clock.Now().Add(100 * time.Millisecond)},
+			{Index: 1, End: clock.Now().Add(200 * time.Millisecond)},
+			{Index: 1, End: clock.Now().Add(200 * time.Millisecond), Fresh: true},
+		}
+		eps := rankEndpoints("10.0.0.1:9080", 3)
+		type result struct {
+			val int
+			err error
+		}
+		start := func(ctx context.Context, slot int, ep fwkdl.Endpoint) chan result {
+			done := make(chan result, 1)
+			go func() {
+				v, err := ds.Poll(fwkdl.WithScrapeSlot(ctx, slots[slot]), ep)
+				done <- result{v, err}
+			}()
+			synctest.Wait()
+			return done
+		}
+
+		cancelled, cancel := context.WithCancel(t.Context())
+		leader := start(cancelled, 0, eps[0])
+		waiter := start(t.Context(), 0, eps[1])
+		cancel()
+		assert.ErrorIs(t, (<-leader).err, context.Canceled)
+		assert.Equal(t, 1, cl.calls, "ranks of one slot wait for one fetch")
+
+		// The next slot starts while the first fetch is still in flight.
+		clock.Advance(100 * time.Millisecond)
+		next := start(t.Context(), 1, eps[0])
+		assert.Equal(t, 2, cl.calls, "a poll does not wait for an earlier slot's fetch")
+		afterOverrun := start(t.Context(), 2, eps[2])
+		close(cl.gates[1])
+		assert.Equal(t, result{val: 2}, <-next)
+		assert.Equal(t, result{val: 2}, <-afterOverrun, "a poll after an overrun joins the fetch of its slot")
+
+		close(cl.gates[0])
+		assert.Equal(t, result{val: 1}, <-waiter, "a cancelled poll does not fail the others")
+		assert.Equal(t, result{val: 2}, <-start(t.Context(), 1, eps[2]), "a late result does not replace a newer one")
+	})
+}
+
 func TestNewHTTPDataSource_SharedScrapeValidation(t *testing.T) {
 	parser := func(io.Reader) (int, error) { return 0, nil }
 	newDS := func(opts ...Option) error {
@@ -445,6 +589,9 @@ func TestNewHTTPDataSource_SharedScrapeValidation(t *testing.T) {
 	require.Error(t, newDS(WithInterval(time.Second), WithSharedScrape(time.Second)))
 	require.Error(t, newDS(WithInterval(time.Second), WithSharedScrape(2*time.Second)))
 	require.Error(t, newDS(WithSharedScrape(-time.Second)))
+	require.NoError(t, newDS(WithAutoSharedScrape()), "automatic sharing needs no interval")
+	require.NoError(t, newDS(WithSharedScrape(500*time.Millisecond), WithAutoSharedScrape()), "automatic sharing ignores the ttl")
+	require.NoError(t, newDS(WithAutoSharedScrape(), WithSharedScrape(500*time.Millisecond)), "automatic sharing ignores the ttl")
 
 	_, err := ParseSharedScrapeOption("bogus")
 	require.Error(t, err)
