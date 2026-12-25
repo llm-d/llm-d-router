@@ -51,10 +51,13 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
 
 type stubStep struct {
@@ -1915,4 +1918,40 @@ func TestHandleInference_KnownContentLengthReadErrorRecordsPartialRequestSize(t 
 
 	require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_request_size_bytes", map[string]string{"model_name": coordmetrics.ModelUnknown}))
 	require.InDelta(t, float64(len(partial)), histogramSum(t, reg, "llm_d_coordinator_request_size_bytes", map[string]string{"model_name": coordmetrics.ModelUnknown}), 1e-9)
+}
+
+func TestHandleInference_CompletionsPromptListRunsDecodeAlone(t *testing.T) {
+	reg := newMetricsRegistry(t)
+	var phases []string
+	var decodeBody string
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		phases = append(phases, phase)
+		if phase == gateway.PhasePrefill {
+			_, _ = io.WriteString(w, `{"kv_transfer_params":{"remote_block_ids":[1]}}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		decodeBody = string(body)
+		_, _ = io.WriteString(w, `{"choices":[]}`)
+	}))
+	defer worker.Close()
+
+	gw := gateway.New(config.GatewayConfig{Address: worker.URL})
+	p, err := builder.Build(&config.Config{Pipeline: config.PipelineConfig{KVConnector: kv.NIXL, Steps: []config.StepConfig{
+		{Type: steps.PrefillStepName}, {Type: steps.DecodeStepName},
+	}}}, gw)
+	require.NoError(t, err)
+	srv, err := New(config.ServerConfig{}, p, gw)
+	require.NoError(t, err)
+
+	rec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathCompletions,
+		strings.NewReader(`{"model":"m","prompt":["first prompt","second prompt"]}`)))
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, []string{gateway.PhaseDecode}, phases)
+	require.JSONEq(t, `{"model":"m","prompt":["first prompt","second prompt"],"kv_transfer_params":{}}`, decodeBody)
+	require.InDelta(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_execution_path_total",
+		map[string]string{"model_name": "m", "path": "decode-only"})), 1e-9)
 }
