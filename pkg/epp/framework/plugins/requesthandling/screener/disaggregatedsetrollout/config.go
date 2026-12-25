@@ -446,7 +446,7 @@ func (p *RevisionPromptPrefix) validate() error {
 		return fmt.Errorf("revisionGating.affinity.promptPrefix.chars must not be negative, got %d", p.Chars)
 	}
 	if p.Tokens == 0 && p.Chars == 0 {
-		return fmt.Errorf("revisionGating.affinity.promptPrefix needs tokens or chars greater than 0")
+		return errors.New("revisionGating.affinity.promptPrefix needs tokens or chars greater than 0")
 	}
 	return nil
 }
