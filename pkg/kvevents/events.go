@@ -172,6 +172,7 @@ func (e *BlockRemovedEvent) Type() EventType {
 
 // AllBlocksClearedEvent represents all blocks being cleared from a pod's cache.
 type AllBlocksClearedEvent struct {
+	// DeviceTier limits the clear to one tier. Empty clears every tier.
 	DeviceTier string
 }
 

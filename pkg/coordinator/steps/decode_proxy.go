@@ -95,7 +95,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	if err != nil {
 		return nil, fmt.Errorf("%s: creating request: %w", step, err)
 	}
-	bodyLen := reqcommon.SetSegmentedBody(proxyReq, bodySegments)
+	bodyLen := gwClient.SetSegmentedBody(proxyReq, bodySegments)
 	proxyReq.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
 	for k, v := range reqCtx.PhaseRequestHeaders() {
 		proxyReq.Header.Set(k, v)

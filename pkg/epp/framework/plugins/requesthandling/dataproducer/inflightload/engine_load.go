@@ -97,8 +97,37 @@ func (e *endpointEngineLoad) add(tokens int64, maxAge time.Duration) *dispatchNo
 	defer e.mu.Unlock()
 
 	now := time.Now()
-	// Bound list length on endpoints that never report the engine metric or
-	// whose scrapes have stalled beyond maxAge.
+	pruned := e.pruneExpiredLocked(now, maxAge)
+	return e.appendLocked(tokens, now, pruned)
+}
+
+// reconcileAndAdd reconciles sample (when hasSample is true) to capture the
+// endpoint's anchored token load immediately before adding this dispatch, then
+// appends the dispatch under the same mutex acquisition so concurrent
+// dispatches observe strictly sequential pre-add totals without duplicates.
+func (e *endpointEngineLoad) reconcileAndAdd(
+	sample datalayer.ScalarSample,
+	hasSample bool,
+	tokens int64,
+	maxAge time.Duration,
+) (*dispatchNode, int64, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	now := time.Now()
+	pruned := e.pruneExpiredLocked(now, maxAge)
+	var priorTotal int64
+	var anchored bool
+	if hasSample {
+		priorTotal, anchored = e.reconcileLocked(sample, now, maxAge)
+	}
+	node := e.appendLocked(tokens, now, pruned)
+	return node, priorTotal, anchored
+}
+
+// pruneExpiredLocked drops unreleased dispatches older than maxAge so the list
+// stays bounded when an endpoint stops reporting the engine metric.
+func (e *endpointEngineLoad) pruneExpiredLocked(now time.Time, maxAge time.Duration) bool {
 	pruned := false
 	for e.head != nil && now.Sub(e.head.ts) > maxAge {
 		old := e.head
@@ -106,11 +135,18 @@ func (e *endpointEngineLoad) add(tokens int64, maxAge time.Duration) *dispatchNo
 		e.post = nonNeg(e.post - old.tokens)
 		pruned = true
 	}
-	// Skip dispatches whose timestamp precedes an already-anchored ScrapeTime
-	// (possible only under synthetic future ScrapeTime or clock skew); equal
-	// timestamps acquired after reconcile causally follow that scrape and stay
-	// in post until a newer scrape advances ScrapeTime.
-	if e.hasAnchor && now.Before(e.lastScrapeTime) {
+	return pruned
+}
+
+// appendLocked inserts a new dispatch node under e.mu and republishes the
+// cached view whenever e.post changed (from pruning or insertion).
+func (e *endpointEngineLoad) appendLocked(tokens int64, now time.Time, pruned bool) *dispatchNode {
+	// Skip zero-token dispatches and dispatches whose timestamp precedes an
+	// already-anchored ScrapeTime (possible only under synthetic future
+	// ScrapeTime or clock skew); equal timestamps acquired after reconcile
+	// causally follow that scrape and stay in post until a newer scrape
+	// advances ScrapeTime.
+	if tokens <= 0 || (e.hasAnchor && now.Before(e.lastScrapeTime)) {
 		if pruned {
 			e.publishViewLocked()
 		}
@@ -162,8 +198,20 @@ func (e *endpointEngineLoad) reconcile(sample datalayer.ScalarSample, now time.T
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if view := e.view.Load(); view != nil && view.rawValue == v && view.scrapeTime.Equal(sample.ScrapeTime) {
-		return view.total, true
+	return e.reconcileLocked(sample, now, maxAge)
+}
+
+func (e *endpointEngineLoad) reconcileLocked(sample datalayer.ScalarSample, now time.Time, maxAge time.Duration) (int64, bool) {
+	if sample.ScrapeTime.IsZero() || now.Sub(sample.ScrapeTime) > maxAge {
+		return 0, false
+	}
+	v := sample.Value
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v >= float64(math.MaxInt64) {
+		return 0, false
+	}
+
+	if e.hasAnchor && sample.ScrapeTime.Equal(e.lastScrapeTime) && e.rawValue == v {
+		return checkedAddInt64(e.base, e.post)
 	}
 	if e.hasAnchor && sample.ScrapeTime.Before(e.lastScrapeTime) {
 		if now.Sub(e.lastScrapeTime) <= maxAge {
