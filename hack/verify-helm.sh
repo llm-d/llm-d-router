@@ -3353,6 +3353,8 @@ echo "Verifying router.proxy reaches no workload outside the standalone chart...
 for proxy_chart in llm-d-router-gateway llm-d-router-linked; do
   proxy_args=(--set router.modelServers.matchLabels.app=x)
   if [ "${proxy_chart}" == "llm-d-router-linked" ]; then
+    # Its dependency is not built until the linked section below.
+    ${HELM} dependency ${DEP_CMD} "${SCRIPT_ROOT}/config/charts/${proxy_chart}" > /dev/null || exit 1
     # The linked chart rejects router.epp.haMode: every replica of the router is active.
     proxy_args+=(--set router.linked.image.registry=ghcr.io/llm-d --set router.linked.image.repository=router --set router.linked.image.tag=dev)
     # It takes every router.proxy key but enabled, so the probe can carry real settings.
@@ -3375,8 +3377,9 @@ data:
 PROBE
   for proxy_case in "" "${proxy_probe_cases[@]}"; do
     # shellcheck disable=SC2086 -- each case is a list of helm flags
-    proxy_resolved=$("${HELM}" template proxy-isolation "${proxy_probe}" --show-only templates/test-proxy.yaml \
-      "${proxy_args[@]}" ${proxy_case} | "${YQ}" -r '.data.proxy') || exit 1
+    proxy_render=$("${HELM}" template proxy-isolation "${proxy_probe}" --show-only templates/test-proxy.yaml \
+      "${proxy_args[@]}" ${proxy_case}) || exit 1
+    proxy_resolved=$("${YQ}" -r '.data.proxy' <<<"${proxy_render}")
     if [ "${proxy_resolved}" != "enabled: false" ]; then
       echo "llm-d-router.proxy of the ${proxy_chart} chart resolved to '${proxy_resolved}' for '${proxy_case}', want 'enabled: false'"
       exit 1
