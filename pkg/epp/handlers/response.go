@@ -87,6 +87,33 @@ func actionToResponseHeaderResponse(action engine.ResponseHeaderAction) *extProc
 	}
 }
 
+// responseBodyEnvelope holds the proto messages for one single-frame response
+// body chunk. The stream reuses it for each chunk: gRPC Send serializes the
+// message before returning, so fields can be overwritten afterwards. An
+// envelope belongs to one stream and is never shared.
+type responseBodyEnvelope struct {
+	resp     *extProcPb.ProcessingResponse
+	bodyResp *extProcPb.BodyResponse
+	common   *extProcPb.CommonResponse
+	mutation *extProcPb.BodyMutation
+	streamed *extProcPb.StreamedBodyResponse
+}
+
+// message fills the envelope for one chunk whose body fits in a single frame.
+func (e *responseBodyEnvelope) message(body []byte, setEoS bool, dynamicMetadata *structpb.Struct) *extProcPb.ProcessingResponse {
+	if e.resp == nil {
+		e.streamed = &extProcPb.StreamedBodyResponse{}
+		e.mutation = &extProcPb.BodyMutation{Mutation: &extProcPb.BodyMutation_StreamedResponse{StreamedResponse: e.streamed}}
+		e.common = &extProcPb.CommonResponse{BodyMutation: e.mutation}
+		e.bodyResp = &extProcPb.BodyResponse{Response: e.common}
+		e.resp = &extProcPb.ProcessingResponse{Response: &extProcPb.ProcessingResponse_ResponseBody{ResponseBody: e.bodyResp}}
+	}
+	e.streamed.Body = body
+	e.streamed.EndOfStream = setEoS
+	e.resp.DynamicMetadata = dynamicMetadata
+	return e.resp
+}
+
 func generateResponseBodyResponses(responseBodyBytes []byte, setEoS bool, dynamicMetadata *structpb.Struct) []*extProcPb.ProcessingResponse {
 	commonResponses := envoy.BuildChunkedBodyResponses(responseBodyBytes, setEoS)
 	responses := make([]*extProcPb.ProcessingResponse, 0, len(commonResponses))
