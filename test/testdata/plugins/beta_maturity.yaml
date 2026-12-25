@@ -16,6 +16,11 @@ plugins:
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
     user_guide: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/README.md
     config_example: test/e2e/artifacts/config/flow-control-eviction-epp-config.yaml
+  - type: retry-avoidance-filter
+    benchmark: pkg/epp/framework/plugins/scheduling/filter/retryavoidance/filter_test.go
+    behavioral_test: pkg/epp/framework/plugins/scheduling/filter/retryavoidance/filter_test.go
+    user_guide: pkg/epp/framework/plugins/scheduling/filter/retryavoidance/README.md
+    config_example: test/testdata/plugins/beta/retry-avoidance-filter.yaml
   - type: sheddable-eviction-filter
     benchmark: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/sheddable_test.go
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/sheddable_test.go
