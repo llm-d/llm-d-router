@@ -31,12 +31,20 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // writeChunks writes each chunk and flushes it, so the caller reads the
@@ -250,6 +258,168 @@ func TestResponseBody_ClientDisconnect(t *testing.T) {
 	ends, cause := d.ended()
 	assert.Equal(t, 1, ends)
 	assert.Equal(t, fwkrh.TerminationCauseClientDisconnect, cause)
+}
+
+// TestResponseBody_InterruptedStreamMarksSpan ends an event stream before the pod
+// finishes it. It sets the global tracer provider, so it does not run in parallel.
+func TestResponseBody_InterruptedStreamMarksSpan(t *testing.T) {
+	tests := []struct {
+		name            string
+		clientCancel    bool
+		wantDescription string
+	}{
+		{name: "client_cancels", clientCancel: true, wantDescription: engine.OutcomeCancelled},
+		{name: "pod_aborts", wantDescription: engine.OutcomeFailed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			prev := otel.GetTracerProvider()
+			tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+			otel.SetTracerProvider(tp)
+			t.Cleanup(func() {
+				otel.SetTracerProvider(prev)
+				_ = tp.Shutdown(context.Background())
+			})
+
+			firstRead := make(chan struct{})
+			pod := newH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				writeChunks(w, "text/event-stream", "data: {\"choices\":[]}\n\n")
+				if tt.clientCancel {
+					<-r.Context().Done()
+					return
+				}
+				select {
+				case <-firstRead:
+					panic(http.ErrAbortHandler)
+				case <-r.Context().Done():
+				}
+			}))
+			d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: h2cTransport(t)})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			resp, err := rt.RoundTrip(newRequest(ctx, t, http.MethodPost, chatPath, chatBody))
+			require.NoError(t, err)
+			_, err = resp.Body.Read(make([]byte, 64))
+			require.NoError(t, err)
+			close(firstRead)
+			if tt.clientCancel {
+				cancel()
+			}
+			_, err = io.ReadAll(resp.Body)
+			require.Error(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			var statuses []sdktrace.Status
+			for _, span := range recorder.Ended() {
+				if span.Name() == "request" {
+					statuses = append(statuses, span.Status())
+					// The request does not ask for a stream, although the pod sends one.
+					require.Contains(t, span.Attributes(), semconv.GenAIRequestStream(false))
+				}
+			}
+			require.Equal(t, []sdktrace.Status{{Code: otelcodes.Error, Description: tt.wantDescription}}, statuses)
+		})
+	}
+}
+
+// The router instruments its pod transport, which hides http.NoBody. A response
+// to HEAD and a 304 carry no body, whatever length they declare.
+func TestResponseBody_DisconnectAfterHeaderOnlyResponseLeavesSpanUnset(t *testing.T) {
+	plain := func(rt http.RoundTripper) http.RoundTripper { return rt }
+	instrumented := func(rt http.RoundTripper) http.RoundTripper { return otelhttp.NewTransport(rt) }
+	unset := sdktrace.Status{Code: otelcodes.Unset}
+	tests := []struct {
+		name           string
+		wrap           func(http.RoundTripper) http.RoundTripper
+		method         string
+		path           string
+		status         int
+		declaredLength string
+		wantStatus     sdktrace.Status
+		wantOutcome    string
+	}{
+		{name: "plain_transport", wrap: plain, method: http.MethodPost, path: chatPath, status: http.StatusOK, wantStatus: unset, wantOutcome: engine.OutcomeCancelled},
+		{name: "instrumented_transport", wrap: instrumented, method: http.MethodPost, path: chatPath, status: http.StatusOK, wantStatus: unset, wantOutcome: engine.OutcomeCancelled},
+		{name: "plain_transport_opaque_response", wrap: plain, method: http.MethodPost, path: opaquePath, status: http.StatusOK, wantStatus: unset, wantOutcome: engine.OutcomeCompleted},
+		{name: "instrumented_transport_opaque_response", wrap: instrumented, method: http.MethodPost, path: opaquePath, status: http.StatusOK, wantStatus: unset, wantOutcome: engine.OutcomeCancelled},
+		{name: "head", wrap: instrumented, method: http.MethodHead, path: chatPath, status: http.StatusOK, declaredLength: "12", wantStatus: unset, wantOutcome: engine.OutcomeCancelled},
+		{name: "head_no_declared_length", wrap: instrumented, method: http.MethodHead, path: chatPath, status: http.StatusOK, wantStatus: unset, wantOutcome: engine.OutcomeCancelled},
+		{name: "not_modified", wrap: instrumented, method: http.MethodPost, path: chatPath, status: http.StatusNotModified, declaredLength: "12", wantStatus: unset, wantOutcome: engine.OutcomeCancelled},
+		{
+			name: "control_declared_body_never_arrives", wrap: instrumented, method: http.MethodPost, path: chatPath, status: http.StatusOK, declaredLength: "12",
+			wantStatus:  sdktrace.Status{Code: otelcodes.Error, Description: engine.OutcomeCancelled},
+			wantOutcome: engine.OutcomeCancelled,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eppmetrics.Register()
+			eppmetrics.Reset()
+			t.Cleanup(eppmetrics.Reset)
+			recorder := tracetest.NewSpanRecorder()
+			prev := otel.GetTracerProvider()
+			tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+			otel.SetTracerProvider(tp)
+			t.Cleanup(func() {
+				otel.SetTracerProvider(prev)
+				_ = tp.Shutdown(context.Background())
+			})
+
+			pod := newH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tt.declaredLength != "" {
+					w.Header().Set("Content-Length", tt.declaredLength)
+				}
+				w.WriteHeader(tt.status)
+				if tt.wantStatus.Code == otelcodes.Error {
+					_ = http.NewResponseController(w).Flush()
+					<-r.Context().Done()
+				}
+			}))
+			d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: tt.wrap(h2cTransport(t))})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			resp, err := rt.RoundTrip(newRequest(ctx, t, tt.method, tt.path, chatBody))
+			require.NoError(t, err)
+			cancel()
+			_ = resp.Body.Close()
+
+			var statuses []sdktrace.Status
+			for _, span := range recorder.Ended() {
+				if span.Name() == "request" {
+					statuses = append(statuses, span.Status())
+				}
+			}
+			require.Equal(t, []sdktrace.Status{tt.wantStatus}, statuses)
+			require.Equal(t, []string{tt.wantOutcome}, requestOutcomes(t))
+		})
+	}
+}
+
+func requestOutcomes(t *testing.T) []string {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var outcomes []string
+	for _, family := range families {
+		if family.GetName() != "llm_d_epp_request_outcome_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "outcome" {
+					outcomes = append(outcomes, label.GetValue())
+				}
+			}
+		}
+	}
+	return outcomes
 }
 
 func TestResponseBody_EvictionAfterResponseHeaders(t *testing.T) {
