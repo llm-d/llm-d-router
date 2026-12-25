@@ -253,10 +253,6 @@ func deployHAPipeline(nsName string) {
 		workloads = append(workloads, createCoordinator(nsName, coordinatorConfigNIXL)...)
 	}
 	podsInDeploymentsReady(nsName, workloads)
-
-	if gatewayKind != gatewayRouter {
-		waitForPhaseRoutesReady()
-	}
 	waitForCoordinatorReady()
 
 	for _, role := range []string{bylabel.RoleEncode, bylabel.RolePrefill, bylabel.RoleDecode} {
