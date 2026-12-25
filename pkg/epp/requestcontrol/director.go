@@ -653,7 +653,7 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 				recordFailure(metrics.TrustedCallerAuthFailureMissing)
 			} else {
 				var err error
-				verified, err = auth.VerifyRoutingHeaders(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.RawBody)
+				verified, err = auth.VerifyRoutingHeadersDigest(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.rawBodyDigest())
 				if err != nil {
 					recordFailure(trustedCallerAuthFailureReason(err))
 					verified = nil
@@ -690,10 +690,10 @@ func (d *Director) verifyTrustedCaller(reqCtx *RequestContext) (bool, error) {
 	if auth == nil || hasUnsanitizedBodyHeader(reqCtx.Request.Headers) {
 		return false, nil
 	}
-	err := auth.Verify(
+	err := auth.VerifyDigest(
 		reqCtx.Request.Headers[reqcommon.TrustedCallerAuthHeaderKey],
 		reqCtx.Request.Headers[reqcommon.EPPProfileHeaderKey],
-		reqCtx.Request.RawBody,
+		reqCtx.Request.rawBodyDigest(),
 	)
 	if err != nil {
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckBodyFields, trustedCallerAuthFailureReason(err))

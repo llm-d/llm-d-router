@@ -36,8 +36,12 @@ import (
 // trusted. Returns nil when there is nothing to expand. A header that does not
 // describe token_ids is ignored, and the request is routed on the prompt as sent.
 func expandedGeneratePrompt(ctx context.Context, request *scheduling.InferenceRequest) *fwkrequest.TokenizedRequest {
-	generate, value := request.Body.Generate, request.Headers[reqcommon.MMPlaceholderSpansHeaderKey]
-	if value == "" || generate == nil || len(generate.TokenIDs) == 0 || generate.Features != nil {
+	generate := request.Body.Generate
+	if generate == nil || len(generate.TokenIDs) == 0 || generate.Features != nil || !hasContentParts(request.Body) {
+		return nil
+	}
+	value := request.Headers[reqcommon.MMPlaceholderSpansHeaderKey]
+	if value == "" {
 		return nil
 	}
 	spans, err := reqcommon.ParseMMPlaceholderSpans(value, len(generate.TokenIDs), maxEstimatedPromptTokens)
@@ -49,6 +53,14 @@ func expandedGeneratePrompt(ctx context.Context, request *scheduling.InferenceRe
 		Prompts:   []fwkrequest.PromptTokens{reqcommon.ExpandMMPlaceholderSpans(generate.TokenIDs, spans)},
 		CacheSalt: CacheSaltFromBody(request.Body),
 	}
+}
+
+// hasContentParts reports whether body carries media as content_parts, which
+// only vLLM's HTTP generate API has.
+func hasContentParts(body *fwkrequest.InferenceRequestBody) bool {
+	payload, _ := body.Payload.(fwkrequest.PayloadMap)
+	parts, _ := payload["content_parts"].([]any)
+	return len(parts) > 0
 }
 
 // clientPromptTokenIDs returns the prompt token IDs a request already carries:

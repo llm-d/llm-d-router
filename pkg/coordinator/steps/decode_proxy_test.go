@@ -1050,7 +1050,7 @@ func TestPrefillStep_LargeRawFieldUsesSegmentedBody(t *testing.T) {
 	}
 	probe := newReqCtx()
 	format := resolveFormat(step.workerFormat, probe.OriginalPath)
-	expectedBody, err := step.buildPrefillBody(context.Background(), probe, format)
+	expectedBody, _, err := step.buildPrefillBody(context.Background(), probe, format)
 	require.NoError(t, err)
 	want, err := reqcommon.MarshalRequestBody(expectedBody)
 	require.NoError(t, err)

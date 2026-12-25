@@ -31,7 +31,7 @@ func TestMMPlaceholderSpansRoundTrip(t *testing.T) {
 		{CollapsedOffset: 3, ExpandedLength: 4096, Modality: ModalityImage, Hash: "9f2c"},
 		{CollapsedOffset: 7, ExpandedLength: 1, Modality: ModalityAudio, Hash: "uuid:a:b"},
 	}
-	value, err := FormatMMPlaceholderSpans(spans)
+	value, err := FormatMMPlaceholderSpans(spans, 100)
 	require.NoError(t, err)
 	assert.Equal(t, "3:4096:image:9f2c,7:1:audio:uuid:a:b", value)
 
@@ -40,13 +40,30 @@ func TestMMPlaceholderSpansRoundTrip(t *testing.T) {
 	assert.Equal(t, spans, got)
 }
 
+func TestFormatMMPlaceholderSpansLimit(t *testing.T) {
+	spans := []MMPlaceholderSpan{
+		{CollapsedOffset: 9, ExpandedLength: 10, Modality: ModalityImage, Hash: "h0"},
+		{CollapsedOffset: 1234, ExpandedLength: 99999, Modality: ModalityAudio, Hash: "h1"},
+	}
+	const want = "9:10:image:h0,1234:99999:audio:h1"
+	value, err := FormatMMPlaceholderSpans(spans, len(want))
+	require.NoError(t, err)
+	assert.Equal(t, want, value)
+	_, err = FormatMMPlaceholderSpans(spans, len(want)-1)
+	require.EqualError(t, err, "2 spans need more than 32 bytes")
+
+	value, err = FormatMMPlaceholderSpans(nil, 0)
+	require.NoError(t, err)
+	assert.Empty(t, value)
+}
+
 // The reader of the header gets every hash as the render step returned it.
 func TestMMPlaceholderSpansHTTPRoundTrip(t *testing.T) {
 	spans := []MMPlaceholderSpan{
 		{CollapsedOffset: 0, ExpandedLength: 2, Modality: ModalityImage, Hash: " frame 1"},
 		{CollapsedOffset: 1, ExpandedLength: 3, Modality: ModalityVideo, Hash: "frame\t2 é"},
 	}
-	value, err := FormatMMPlaceholderSpans(spans)
+	value, err := FormatMMPlaceholderSpans(spans, 100)
 	require.NoError(t, err)
 	sent, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://epp/", nil)
 	require.NoError(t, err)
@@ -78,7 +95,7 @@ func TestFormatMMPlaceholderSpansRejects(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := FormatMMPlaceholderSpans([]MMPlaceholderSpan{{CollapsedOffset: 0, ExpandedLength: 2, Modality: tc.modality, Hash: tc.hash}})
+			_, err := FormatMMPlaceholderSpans([]MMPlaceholderSpan{{CollapsedOffset: 0, ExpandedLength: 2, Modality: tc.modality, Hash: tc.hash}}, 100)
 			require.Error(t, err)
 		})
 	}

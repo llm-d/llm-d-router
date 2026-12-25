@@ -161,24 +161,61 @@ func (a *TrustedCallerAuth) GoString() string {
 	return a.String()
 }
 
+// BodyDigest is the SHA-256 of a request body, computed on first use. The body
+// proof and the routing proof of one request share it, so a large body is
+// scanned once per hop. It is not safe for concurrent use.
+type BodyDigest struct {
+	segments [][]byte
+	sum      [sha256.Size]byte
+	done     bool
+}
+
+// NewBodyDigest returns the digest of the concatenation of bodySegments. Their
+// bytes must not change while the digest is in use.
+func NewBodyDigest(bodySegments ...[]byte) *BodyDigest {
+	return &BodyDigest{segments: bodySegments}
+}
+
+func (d *BodyDigest) value() [sha256.Size]byte {
+	if !d.done {
+		d.sum, d.done = computeBodyDigest(d.segments...), true
+	}
+	return d.sum
+}
+
 // Sign computes the x-llm-d-trusted-caller-auth header value for eppProfile and
 // the concatenation of bodySegments at the current wall-clock time.
 func (a *TrustedCallerAuth) Sign(eppProfile string, bodySegments ...[]byte) string {
 	return a.SignAt(eppProfile, time.Now(), bodySegments...)
 }
 
+// SignDigest is Sign for a body whose digest another proof shares.
+func (a *TrustedCallerAuth) SignDigest(eppProfile string, body *BodyDigest) string {
+	return a.signAt(eppProfile, time.Now(), "", body)
+}
+
 // SignAt computes the x-llm-d-trusted-caller-auth header value at timestamp now.
 func (a *TrustedCallerAuth) SignAt(eppProfile string, now time.Time, bodySegments ...[]byte) string {
-	return a.signAt(eppProfile, now, "", bodySegments...)
+	return a.signAt(eppProfile, now, "", NewBodyDigest(bodySegments...))
 }
 
 // SignRoutingHeaders authenticates URL-encoded routing headers, the profile, and the wire body.
 func (a *TrustedCallerAuth) SignRoutingHeaders(eppProfile, routingHeaders string, bodySegments ...[]byte) string {
-	return routingHeaders + ";" + a.signAt(eppProfile, time.Now(), routingHeaders, bodySegments...)
+	return a.SignRoutingHeadersDigest(eppProfile, routingHeaders, NewBodyDigest(bodySegments...))
+}
+
+// SignRoutingHeadersDigest is SignRoutingHeaders for a body whose digest another proof shares.
+func (a *TrustedCallerAuth) SignRoutingHeadersDigest(eppProfile, routingHeaders string, body *BodyDigest) string {
+	return routingHeaders + ";" + a.signAt(eppProfile, time.Now(), routingHeaders, body)
 }
 
 // VerifyRoutingHeaders returns the authenticated routing headers for this request.
 func (a *TrustedCallerAuth) VerifyRoutingHeaders(proof, eppProfile string, body []byte) (url.Values, error) {
+	return a.VerifyRoutingHeadersDigest(proof, eppProfile, NewBodyDigest(body))
+}
+
+// VerifyRoutingHeadersDigest is VerifyRoutingHeaders for a body whose digest another proof shares.
+func (a *TrustedCallerAuth) VerifyRoutingHeadersDigest(proof, eppProfile string, body *BodyDigest) (url.Values, error) {
 	headers, signature, ok := strings.Cut(proof, ";")
 	if !ok || headers == "" {
 		return nil, ErrTrustedCallerAuthMalformed
@@ -189,10 +226,9 @@ func (a *TrustedCallerAuth) VerifyRoutingHeaders(proof, eppProfile string, body 
 	return url.ParseQuery(headers)
 }
 
-func (a *TrustedCallerAuth) signAt(eppProfile string, now time.Time, routingHeaders string, bodySegments ...[]byte) string {
+func (a *TrustedCallerAuth) signAt(eppProfile string, now time.Time, routingHeaders string, body *BodyDigest) string {
 	ts := now.Unix()
-	bodyDigest := computeBodyDigest(bodySegments...)
-	mac := computeTrustedCallerMAC(a.keys[0], ts, eppProfile, bodyDigest, routingHeaders)
+	mac := computeTrustedCallerMAC(a.keys[0], ts, eppProfile, body.value(), routingHeaders)
 	var out strings.Builder
 	out.Grow(len(trustedCallerAuthVersionPrefix) + 20 + 1 + hex.EncodedLen(len(mac)))
 	out.WriteString(trustedCallerAuthVersionPrefix)
@@ -207,12 +243,17 @@ func (a *TrustedCallerAuth) Verify(headerValue, eppProfile string, body []byte) 
 	return a.VerifyAt(headerValue, eppProfile, body, time.Now())
 }
 
-// VerifyAt validates headerValue against eppProfile and body at timestamp now.
-func (a *TrustedCallerAuth) VerifyAt(headerValue, eppProfile string, body []byte, now time.Time) error {
-	return a.verifyAt(headerValue, eppProfile, body, now, "")
+// VerifyDigest is Verify for a body whose digest another proof shares.
+func (a *TrustedCallerAuth) VerifyDigest(headerValue, eppProfile string, body *BodyDigest) error {
+	return a.verifyAt(headerValue, eppProfile, body, time.Now(), "")
 }
 
-func (a *TrustedCallerAuth) verifyAt(headerValue, eppProfile string, body []byte, now time.Time, routingHeaders string) error {
+// VerifyAt validates headerValue against eppProfile and body at timestamp now.
+func (a *TrustedCallerAuth) VerifyAt(headerValue, eppProfile string, body []byte, now time.Time) error {
+	return a.verifyAt(headerValue, eppProfile, NewBodyDigest(body), now, "")
+}
+
+func (a *TrustedCallerAuth) verifyAt(headerValue, eppProfile string, body *BodyDigest, now time.Time, routingHeaders string) error {
 	trimmed := strings.TrimSpace(headerValue)
 	if trimmed == "" {
 		return ErrTrustedCallerAuthMissing
@@ -243,9 +284,7 @@ func (a *TrustedCallerAuth) verifyAt(headerValue, eppProfile string, body []byte
 		return ErrTrustedCallerAuthExpired
 	}
 
-	// Hash the body once so multi-key verification during rotation does not
-	// rescan large payloads per key.
-	bodyDigest := sha256.Sum256(body)
+	bodyDigest := body.value()
 	for _, key := range a.keys {
 		expected := computeTrustedCallerMAC(key, ts, eppProfile, bodyDigest, routingHeaders)
 		if hmac.Equal(gotMAC, expected) {

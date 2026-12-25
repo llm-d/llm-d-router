@@ -22,6 +22,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/structpb"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -140,6 +141,22 @@ type Request struct {
 	Headers  map[string]string
 	RawBody  []byte // Updated when request body is modified (e.g. model mutation in requestBody)
 	Metadata map[string]any
+
+	// bodyDigest is the digest of digestedBody, which was RawBody when a
+	// trusted-caller proof was first verified.
+	bodyDigest   *reqcommon.BodyDigest
+	digestedBody []byte
+}
+
+// rawBodyDigest returns the digest that the body proof and the routing proof of
+// this request share. A rewrite replaces RawBody instead of changing its bytes,
+// so another slice gets a digest of its own.
+func (r *Request) rawBodyDigest() *reqcommon.BodyDigest {
+	same := len(r.RawBody) == len(r.digestedBody) && (len(r.RawBody) == 0 || &r.RawBody[0] == &r.digestedBody[0])
+	if r.bodyDigest == nil || !same {
+		r.bodyDigest, r.digestedBody = reqcommon.NewBodyDigest(r.RawBody), r.RawBody
+	}
+	return r.bodyDigest
 }
 
 // Response carries transport-neutral outgoing response headers and dynamic metadata.

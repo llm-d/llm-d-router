@@ -150,13 +150,20 @@ func (c *Client) IsInProcess() bool {
 // routing metadata when present. With an in-process trust token it stamps the
 // token instead. Without either it removes both auth headers.
 func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
-	c.signRoutingHeaders(req, bodySegments...)
+	body := reqcommon.NewBodyDigest(bodySegments...)
+	c.signRoutingHeaders(req, body)
 	if c.trustToken != "" || c.trustedCallerAuth == nil {
 		c.setTrustToken(req)
 		return
 	}
 	profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
-	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.Sign(profile, bodySegments...))
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.SignDigest(profile, body))
+}
+
+// SignsRoutingHeaders reports whether c turns the routing metadata of a request
+// into a signed proof. Without it, metadata that a step prepares is discarded.
+func (c *Client) SignsRoutingHeaders() bool {
+	return c != nil && c.trustedCallerAuth != nil
 }
 
 // setTrustToken replaces x-llm-d-trusted-caller-auth with the in-process trust
@@ -169,14 +176,14 @@ func (c *Client) setTrustToken(req *http.Request) {
 	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustToken)
 }
 
-func (c *Client) signRoutingHeaders(req *http.Request, bodySegments ...[]byte) {
+func (c *Client) signRoutingHeaders(req *http.Request, body *reqcommon.BodyDigest) {
 	routing := req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey)
 	req.Header.Del(reqcommon.TrustedRoutingAuthHeaderKey)
 	// url.Values.Encode escapes ';', so a ';' marks a caller-supplied proof
 	// rather than routing metadata from PhaseRequestHeaders.
 	if c.trustedCallerAuth != nil && routing != "" && !strings.Contains(routing, ";") {
 		profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
-		req.Header.Set(reqcommon.TrustedRoutingAuthHeaderKey, c.trustedCallerAuth.SignRoutingHeaders(profile, routing, bodySegments...))
+		req.Header.Set(reqcommon.TrustedRoutingAuthHeaderKey, c.trustedCallerAuth.SignRoutingHeadersDigest(profile, routing, body))
 	}
 }
 
@@ -318,7 +325,7 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 		c.SignRequest(req, segments...)
 	} else {
 		c.setTrustToken(req)
-		c.signRoutingHeaders(req, segments...)
+		c.signRoutingHeaders(req, reqcommon.NewBodyDigest(segments...))
 	}
 
 	req.Header.Set("TE", "trailers")

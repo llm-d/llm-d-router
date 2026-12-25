@@ -431,18 +431,23 @@ func TestProduce_ExpandsPlaceholderSpans(t *testing.T) {
 	}
 	var logs strings.Builder
 	ctx := log.IntoContext(context.Background(), logging.NewTestLoggerWithWriter(&logs))
-	produce := func(t *testing.T, p *Plugin, spans string, ids []uint32, features *tokenization.MultiModalFeatures) *fwkrequest.TokenizedRequest {
+	contentParts := fwkrequest.PayloadMap{"content_parts": []any{map[string]any{"type": "image_url"}, map[string]any{"type": "audio_url"}}}
+	produceWithPayload := func(t *testing.T, p *Plugin, payload fwkrequest.RequestPayload, spans string, ids []uint32, features *tokenization.MultiModalFeatures) *fwkrequest.TokenizedRequest {
 		t.Helper()
 		logs.Reset()
 		req := &scheduling.InferenceRequest{
 			Headers: map[string]string{reqcommon.MMPlaceholderSpansHeaderKey: spans},
-			Body: &fwkrequest.InferenceRequestBody{Generate: &fwkrequest.GenerateRequest{
+			Body: &fwkrequest.InferenceRequestBody{Payload: payload, Generate: &fwkrequest.GenerateRequest{
 				TokenIDs: ids, Features: features, CacheSalt: "tenant-a",
 			}},
 		}
 		require.NoError(t, p.Produce(ctx, req, nil))
 		require.NotNil(t, req.Body.TokenizedRequest)
 		return req.Body.TokenizedRequest
+	}
+	produce := func(t *testing.T, p *Plugin, spans string, ids []uint32, features *tokenization.MultiModalFeatures) *fwkrequest.TokenizedRequest {
+		t.Helper()
+		return produceWithPayload(t, p, contentParts, spans, ids, features)
 	}
 	collapsed, expanded := []uint32{1, 9, 7, 8, 2}, []uint32{1, 9, 9, 9, 7, 8, 8, 2}
 	for name, p := range backends {
@@ -465,6 +470,18 @@ func TestProduce_ExpandsPlaceholderSpans(t *testing.T) {
 			assert.NotContains(t, logs.String(), reqcommon.MMPlaceholderSpansHeaderKey)
 			assert.Equal(t, want, produce(t, p, spans, collapsed, nil))
 			assert.Equal(t, 1, strings.Count(logs.String(), "ignoring "+reqcommon.MMPlaceholderSpansHeaderKey))
+		})
+	}
+	// Only a body with content_parts holds collapsed spans.
+	for name, payload := range map[string]fwkrequest.RequestPayload{
+		"vllm_token_ids":      fwkrequest.PayloadMap{"token_ids": []any{1.0, 9.0, 7.0, 8.0, 2.0}},
+		"empty_content_parts": fwkrequest.PayloadMap{"content_parts": []any{}},
+		"sglang_input_ids":    fwkrequest.RawPayload(`{"input_ids":[1,9,7,8,2]}`),
+	} {
+		t.Run(name+"_ignores_the_header", func(t *testing.T) {
+			got := produceWithPayload(t, p, payload, "1:3:image:h-img,3:2:audio:h-aud", collapsed, nil)
+			assert.Equal(t, collapsed, got.Prompts[0].TokenIDs)
+			assert.Empty(t, got.Prompts[0].MultiModalFeatures)
 		})
 	}
 	t.Run("wire_features_win", func(t *testing.T) {

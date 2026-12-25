@@ -192,11 +192,14 @@ func (s *EncodeStep) executeOne(
 	logger.V(logutil.DEFAULT).Info("sending sub-request", "path", path)
 	encodeCtx := withEncodePreTokenizedPrompt(ctx, s.gwClient, reqCtx, index, body)
 	headers := gatewayHeaders(reqCtx, gateway.PhaseEncode)
-	if body["content_parts"] != nil {
-		// The sub-request's own prompt is BOS plus the entry's span.
-		entry := reqCtx.MultimodalEntries[index]
-		entry.Placeholder.Offset = 1
-		setMMPlaceholderSpans(logger, headers, []pipeline.MultimodalEntry{entry})
+	if format == reqcommon.APITypeVLLMGenerate && body["content_parts"] != nil {
+		entry := &reqCtx.MultimodalEntries[index]
+		setMMPlaceholderSpans(logger, s.gwClient, headers, []reqcommon.MMPlaceholderSpan{{
+			CollapsedOffset: 1, // The sub-request's prompt is BOS plus the entry's token.
+			ExpandedLength:  entry.Placeholder.Length,
+			Modality:        entry.Modality,
+			Hash:            entry.Hash,
+		}})
 	}
 	resp, err := postToGateway(encodeCtx, logger, s.gwClient, gatewayRequest{
 		logMsg:   "sub-request body",

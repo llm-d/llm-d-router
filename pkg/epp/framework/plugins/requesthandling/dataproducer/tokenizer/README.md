@@ -155,8 +155,10 @@ projections to read content. Prompt-affecting mutations must finish before
 token production; metadata added afterward must not affect tokenization.
 
 Native Generate requests carry final tokens and bypass
-rendering. With `mm_payload: none` the Coordinator's Generate requests hold
-one token per media item instead; the plugin expands them from the
+rendering. A Generate request that carries its media as `content_parts` holds
+one token per media item instead. The Coordinator sends such requests with
+`mm_payload: none`, unless complete encoder cache metadata lets prefill send
+`features` with the expanded prompt. The plugin expands them from the
 `x-llm-d-mm-placeholder-spans` header, which the EPP keeps only from a
 trusted caller. Direct requests to the three `/render` endpoints retain model
 routing and pass through without local token
