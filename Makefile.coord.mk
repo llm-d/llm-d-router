@@ -17,8 +17,13 @@ COORDINATOR_IMAGE    ?= $(IMAGE_REGISTRY)/llm-d-coordinator:$(COORDINATOR_TAG)
 EPP_IMAGE            ?= $(IMAGE_REGISTRY)/llm-d-router-endpoint-picker:$(EPP_TAG)
 ROUTER_IMAGE         ?= $(IMAGE_REGISTRY)/llm-d-router:$(ROUTER_TAG)
 
+# make 4.4 and later pass MAKEFLAGS to $(shell); clearing it keeps flags such
+# as -n out of the nested make.
 ifndef VLLM_IMAGE
-VLLM_IMAGE := $(shell $(MAKE) -s --no-print-directory -f Makefile print-vllm-image IMAGE_REGISTRY=$(IMAGE_REGISTRY) 2>/dev/null)
+VLLM_IMAGE := $(shell MAKEFLAGS= $(MAKE) -s --no-print-directory -f Makefile print-vllm-image IMAGE_REGISTRY=$(IMAGE_REGISTRY) 2>/dev/null)
+ifeq ($(VLLM_IMAGE),)
+$(error could not read VLLM_IMAGE from 'make print-vllm-image'; run from the repository root or set VLLM_IMAGE)
+endif
 endif
 
 # vllm-render defaults to the same simulator image as the other vLLM roles,

@@ -26,6 +26,7 @@ SIDECAR_TAG="${SIDECAR_TAG:-dev}"
 
 export EPP_IMAGE="${EPP_IMAGE:-ghcr.io/llm-d/llm-d-router-endpoint-picker:${EPP_TAG}}"
 export VLLM_IMAGE="${VLLM_IMAGE:-$(make -s --no-print-directory -C "$(dirname "$0")/.." print-vllm-image 2>/dev/null)}"
+: "${VLLM_IMAGE:?could not read VLLM_IMAGE from 'make print-vllm-image'; set VLLM_IMAGE}"
 export SIDECAR_IMAGE="${SIDECAR_IMAGE:-ghcr.io/llm-d/llm-d-router-disagg-sidecar:${SIDECAR_TAG}}"
 export VLLM_RENDER_IMAGE="${VLLM_RENDER_IMAGE:-${VLLM_IMAGE}}"
 # CI e2e jobs load image artifacts before invoking make. These toggles keep
