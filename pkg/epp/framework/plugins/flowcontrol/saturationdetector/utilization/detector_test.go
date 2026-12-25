@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -1083,6 +1084,71 @@ func TestDetector_Saturation_DispatchReservationStaleEndpoints(t *testing.T) {
 				"four unplaced requests fill the fresh endpoint's queue under either policy")
 		})
 	}
+}
+
+type fakePeers struct {
+	dispatching uint64
+	current     bool
+}
+
+func (f *fakePeers) QueuedRequests(int) (uint64, bool)   { return 0, f.current }
+func (f *fakePeers) DispatchingRequests() (uint64, bool) { return f.dispatching, f.current }
+func (f *fakePeers) SyncInterval() time.Duration         { return 20 * time.Millisecond }
+
+var _ flowcontrol.PeerDemand = &fakePeers{}
+
+func newDetectorWithLocalReservations(local int) *Detector {
+	d := NewDetector("test-detector", Config{
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      1,
+		MetricsStalenessThreshold: time.Minute,
+	}, logr.Discard())
+	for i := range local {
+		d.ReserveDispatch(strconv.Itoa(i))
+	}
+	return d
+}
+
+func TestDetector_Saturation_PeerDispatches(t *testing.T) {
+	t.Parallel()
+
+	// Two endpoints with a queue threshold of 5 each.
+	now := time.Now()
+	pool := []fwkdl.Endpoint{makePodMetric("pod1", 0, 0, now), makePodMetric("pod2", 0, 0, now)}
+	tests := []struct {
+		name  string
+		local int
+		peers *fakePeers
+		want  float64
+	}{
+		{name: "peer_dispatches_count_as_pending", local: 2,
+			peers: &fakePeers{dispatching: 3, current: true}, want: 0.5},
+		{name: "peer_dispatches_count_without_local_reservations",
+			peers: &fakePeers{dispatching: 3, current: true}, want: 0.3},
+		{name: "stale_peer_view_is_ignored", local: 2,
+			peers: &fakePeers{dispatching: 3}, want: 0.2},
+		{name: "peer_count_above_the_queue_thresholds_saturates_without_overflowing", local: 2,
+			peers: &fakePeers{dispatching: math.MaxUint64, current: true}, want: 1.2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newDetectorWithLocalReservations(tc.local)
+			d.SetPeerDemand(tc.peers)
+			require.InDelta(t, tc.want, d.Saturation(t.Context(), pool), 1e-6)
+		})
+	}
+}
+
+func TestDetector_Saturation_NilPeerViewClearsThePeers(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	pool := []fwkdl.Endpoint{makePodMetric("pod1", 0, 0, now), makePodMetric("pod2", 0, 0, now)}
+	d := newDetectorWithLocalReservations(2)
+	d.SetPeerDemand(&fakePeers{dispatching: 3, current: true})
+	d.SetPeerDemand(nil)
+	require.InDelta(t, 0.2, d.Saturation(t.Context(), pool), 1e-6)
 }
 
 func TestDetector_Filter(t *testing.T) {

@@ -89,6 +89,7 @@ var (
 	_ fwksched.Filter                        = &Detector{}
 	_ flowcontrol.SaturationDetector         = &Detector{}
 	_ flowcontrol.DispatchReservationTracker = &Detector{}
+	_ flowcontrol.PeerDemandConsumer         = &Detector{}
 	_ fwkplugin.ConsumerPlugin               = &Detector{}
 )
 
@@ -124,7 +125,13 @@ type Detector struct {
 	// published. pendingDispatches is their count.
 	dispatchReservations sync.Map
 	pendingDispatches    atomic.Int64
+
+	// peers reports the requests the other EPP replicas released that are not on an endpoint yet.
+	// It is nil unless flowControl.crossReplica publishes band demand.
+	peers atomic.Pointer[peerSource]
 }
+
+type peerSource struct{ flowcontrol.PeerDemand }
 
 // ReserveDispatch counts a request from its release by flow control. Neither the scrape nor the
 // in-flight credit covers it until PreRequest has run.
@@ -149,6 +156,16 @@ func (d *Detector) ReleaseDispatch(requestID string) bool {
 	}
 	d.pendingDispatches.Add(-1)
 	return true
+}
+
+// SetPeerDemand implements flowcontrol.PeerDemandConsumer. A request a peer replica released and
+// has not placed yet is in no engine metric either, so Saturation counts it with the reservations.
+func (d *Detector) SetPeerDemand(peers flowcontrol.PeerDemand) {
+	if peers == nil {
+		d.peers.Store(nil)
+		return
+	}
+	d.peers.Store(&peerSource{peers})
 }
 
 // NewDetector creates a new instance of the Utilization Detector.
@@ -276,11 +293,11 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // WaitingQueue is WaitingQueueSize less the DeferredQueueSize attribute when the extractor
 // publishes one.
 //
-// A pending dispatch is a request that flow control released and PreRequest has not published
-// yet. Each one adds one request to the queues of the pods Filter keeps. A pod whose KV term is
-// above its queue ratio can take requests before its score rises, so only the pending dispatches
-// beyond that room raise the saturation. When Filter would exclude every pod it returns them all,
-// and the pending dispatches then count against every fresh pod.
+// A pending dispatch is a request that flow control released, on this EPP replica or a peer, and
+// PreRequest has not published yet. Each one adds one request to the queues of the pods Filter
+// keeps. A pod whose KV term is above its queue ratio can take requests before its score rises, so
+// only the pending dispatches beyond that room raise the saturation. When Filter would exclude
+// every pod it returns them all, and the pending dispatches then count against every fresh pod.
 //
 // Pods with missing or stale metrics contribute 1.0 under the saturated policy, or are excluded
 // from the average under the ignore policy.
@@ -327,6 +344,13 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	// load. Reading the reservations before the endpoints counts a request whose reservation is
 	// released during this evaluation at least once.
 	pending := d.pendingDispatches.Load()
+	if peers := d.peers.Load(); peers != nil {
+		if dispatching, ok := peers.DispatchingRequests(); ok {
+			// queueDepthThreshold x endpoints pending requests saturate the pool on their own, so
+			// the bound changes no dispatch decision.
+			pending += int64(min(dispatching, uint64(d.config.QueueDepthThreshold*len(candidates)))) //#nosec G115 -- the product is positive and bounds the value
+		}
+	}
 	queueThreshold := float64(d.config.QueueDepthThreshold)
 	var qLimit, kvLimit float64
 	if pending > 0 {
