@@ -455,17 +455,17 @@ func redisEngineKey(engineKey BlockHash) string {
 	return redisEngineKeyPrefix + engineKey.String()
 }
 
-// Clear removes every hash field for the pod across all request-key hashes and
-// device tiers. Each field is a JSON-encoded PodEntry, so matching decodes the
-// field and compares PodIdentifier — catching every tier, group, and speculative
+// Clear removes every hash field for the pod on deviceTiers, or on every device
+// tier when none is given, across all request-key hashes. Each field is a
+// JSON-encoded PodEntry, so matching decodes the field, whatever its group or
 // variant. It pages the keyspace with SCAN (skipping non-hash keys) and HDELs
 // the pod's fields, then prunes the engine key mappings whose request keys are
 // all empty: no BlockRemoved follows for the cleared blocks, so Evict would
 // never prune them. O(keyspace), but Clear is rare and
 // off the Lookup/Add hot path. Because it deletes from the shared store, it is
 // correct for multi-replica deployments with no cross-process coordination.
-func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
-	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Clear")
+func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
+	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Clear").WithValues("deviceTiers", deviceTiers)
 
 	const scanBatch int64 = 1024
 	removed := 0
@@ -483,7 +483,7 @@ func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
 
 			var stale []string
 			for _, field := range fields {
-				if entry, ok := decodeRedisPodField(field); ok && entry.PodIdentifier == podIdentifier {
+				if entry, ok := decodeRedisPodField(field); ok && entry.PodIdentifier == podIdentifier && entry.onTiers(deviceTiers) {
 					stale = append(stale, field)
 				}
 			}
