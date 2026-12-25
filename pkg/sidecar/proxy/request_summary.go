@@ -35,7 +35,7 @@ type requestSummary struct {
 	mu          sync.Mutex
 	durations   map[string]time.Duration
 	failedStage string
-	// decoderCalled reports that the request was sent to the decoder.
+	// decoderCalled is set on entry to RoundTrip, so a refused dial counts.
 	decoderCalled bool
 	// See markRepinnedRanks.
 	prefillRepinned, decodeRepinned bool

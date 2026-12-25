@@ -383,6 +383,18 @@ func pdStreamHeaders(status, stage string) map[string]string {
 	return h
 }
 
+func TestUnattributedOutputIsNotProgress(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	dispatch(t, f, "r1", podA)
+	dispatch(t, f, "r2", podA)
+	clock.advance(stallDuration - time.Millisecond)
+	f.ResponseBody(t.Context(), pdRequest(podA, podB),
+		&fwkrh.Response{RequestID: "r3", Headers: pdStreamHeaders("200", routing.StageUnattributed)}, podA)
+
+	clock.advance(time.Millisecond)
+	assert.Equal(t, []string{"b"}, kept(t, f))
+}
+
 func TestDisaggregatedStreamingHandoffStallEjectsDecode(t *testing.T) {
 	f, clock := newStallFilter(t, parameters{})
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}

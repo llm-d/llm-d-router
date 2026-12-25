@@ -246,6 +246,8 @@ func TestStampFailedStageRank(t *testing.T) {
 		{"write_parallel_decode_failure", 2, false, true, "1", "1", ok, down, routing.StageUnattributed},
 		{"read_prefill_failure", 2, true, false, "1", "1", down, ok, routing.StageUnattributed},
 		{"read_keeps_the_picked_decode_rank", 2, true, false, "1", "1", ok, down, routing.StageNone},
+		{"read_prefill_failure_decode_rank_only", 2, true, false, routing.NoDataParallelRank, "1", down, ok, routing.StagePrefill},
+		{"read_success_decode_rank_only", 2, true, false, routing.NoDataParallelRank, "1", ok, ok, routing.StageNonePrefilled},
 		{"write_prefill_failure_decode_rank_only", 2, false, false, routing.NoDataParallelRank, "1", down, ok, routing.StageUnattributed},
 		{"write_decode_failure_prefill_rank_only", 2, false, false, "1", "", ok, down, routing.StageNone},
 		{"no_rank_endpoint_client_sets_a_rank", 2, false, false, "", "1", down, ok, routing.StagePrefill},
