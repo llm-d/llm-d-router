@@ -24,6 +24,8 @@ import (
 	"errors"
 	"reflect"
 	"time"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
 const (
@@ -35,10 +37,14 @@ const (
 	DefaultStateTTL = 2 * time.Second
 )
 
-// EncodeValue gob-encodes a contributor value.
+// EncodeValue gob-encodes a contributor value, or returns the encoding that the
+// value keeps.
 func EncodeValue(value any) ([]byte, error) {
 	if value == nil {
 		return nil, errors.New("cannot encode nil value")
+	}
+	if encoded, ok := value.(fwkdl.EncodedValue); ok {
+		return encoded.Encoded()
 	}
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(value); err != nil {
