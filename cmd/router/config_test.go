@@ -173,6 +173,17 @@ func configKeys(structType reflect.Type) []string {
 	return keys
 }
 
+func TestLoadConfig_RemovesDuplicateTargetPorts(t *testing.T) {
+	cfg, err := loadConfig(writeConfig(t, `
+epp:
+  config_text: "{}"
+  endpoint_selector: app=vllm
+  endpoint_target_ports: [8001, 8000, 8001]
+`))
+	require.NoError(t, err)
+	assert.Equal(t, []int{8001, 8000}, cfg.engine.EndpointTargetPorts)
+}
+
 // Keys without a default need an env binding, or Unmarshal skips them.
 func TestLoadConfig_EnvOverrides(t *testing.T) {
 	t.Setenv("COORDINATOR_EPP_POOL_NAME", "env-pool")

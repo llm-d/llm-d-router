@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -48,6 +49,14 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
+
+var nameSeq atomic.Int64
+
+// uniqueName returns a plugin name no earlier test run has used, so tests that
+// read the process-wide prefix metrics start from empty series under -count.
+func uniqueName(base string) string {
+	return fmt.Sprintf("%s-%d", base, nameSeq.Add(1))
+}
 
 func newProducerForPreRequest(ctx context.Context, speculativeEnabled bool, idx *fakeKVBlockIndex) *Producer {
 	return newNamedProducerForPreRequest(ctx, "test", speculativeEnabled, idx)
@@ -479,7 +488,7 @@ func TestProduceThenPreRequest_RecordsBothMaxima(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	prefixmetrics.Register()
 
-	const name = "precise-produce-to-prerequest"
+	name := uniqueName("precise-produce-to-prerequest")
 	const chosenBlocks, warmerBlocks, promptBlocks = 2, 5, 8
 
 	idx := &fakeKVCacheIndexer{
@@ -594,7 +603,7 @@ func TestProduceThenPreRequest_AttributesGPUMiss(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	prefixmetrics.Register()
 
-	const name = "precise-gpu-miss"
+	name := uniqueName("precise-gpu-miss")
 	const promptBlocks = 8
 
 	idx := &fakeKVCacheIndexer{
@@ -657,7 +666,7 @@ func TestPreRequest_GPUMissWithoutProduceState(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	prefixmetrics.Register()
 
-	const name = "precise-gpu-miss-no-state"
+	name := uniqueName("precise-gpu-miss-no-state")
 	p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
 
 	endpoint := freshEndpoints()[0]
@@ -671,13 +680,37 @@ func TestPreRequest_GPUMissWithoutProduceState(t *testing.T) {
 	assert.Zero(t, gpuMissTokens(t, name, prefixmetrics.GPUMissFiltered))
 }
 
+// The outcome names the default key that the producer publishes under, so that a pull
+// decided from that key counts for this producer.
+func TestPreRequest_OutcomeAliasMatchKey(t *testing.T) {
+	for name, key := range map[string]plugin.DataKey{
+		"precise-aliased": attrprefix.PrefixCacheMatchInfoDataKey,
+		"precise-own-key": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
+			p.EnableDefaultKeyAlias(key)
+
+			endpoint := freshEndpoints()[0]
+			endpoint.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(1, 2, testBlockSize))
+			req := tokenizedRequest("req-alias-match-key", 2*testBlockSize)
+			require.NoError(t, p.PreRequest(ctx, req, primaryWithScored("default", endpoint, endpoint)))
+
+			outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
+			require.True(t, ok)
+			assert.Equal(t, key, outcome.AliasMatchKey)
+		})
+	}
+}
+
 func TestProduceThenPreRequest_ReadsOnlySelectedMatchInfo(t *testing.T) {
 	for _, scenario := range []string{"decode", "prefill", "no-scored-candidates", "missing-selected-match"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := utils.NewTestContext(t)
 			prefixmetrics.Register()
 
-			name := "precise-prediction-reads-" + scenario
+			name := uniqueName("precise-prediction-reads-" + scenario)
 			const chosenBlocks, scoredBlocks, filteredBlocks, promptBlocks = 1, 5, 7, 8
 			idx := &fakeKVCacheIndexer{
 				computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
@@ -754,7 +787,7 @@ func TestProduceThenPreRequest_NoScoredCandidates_BothMaximaFallBack(t *testing.
 	ctx := utils.NewTestContext(t)
 	prefixmetrics.Register()
 
-	const name = "precise-produce-no-scored"
+	name := uniqueName("precise-produce-no-scored")
 	const chosenBlocks, warmerBlocks, promptBlocks = 1, 6, 8
 
 	idx := &fakeKVCacheIndexer{

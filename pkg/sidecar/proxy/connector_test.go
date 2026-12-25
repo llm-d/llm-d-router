@@ -432,7 +432,7 @@ var _ = Describe("Unreadable request body", func() {
 			}),
 		Entry("mooncake", Config{Port: "0", KVConnector: constants.KVConnectorMooncake},
 			func(s *Server, w http.ResponseWriter, r *http.Request) {
-				s.handleMooncake(w, r, "10.0.0.1:8080", reqcommon.APITypeChatCompletions)
+				s.handleMooncake(w, r, "10.0.0.1:8080", p2pRouting{}, reqcommon.APITypeChatCompletions)
 			}),
 		Entry("p2p", Config{Port: "0", KVConnector: constants.KVConnectorOffloading},
 			func(s *Server, w http.ResponseWriter, r *http.Request) {
@@ -578,7 +578,7 @@ var _ = Describe("Stateful Responses fields", func() {
 			}),
 		Entry("mooncake", Config{Port: "0", KVConnector: constants.KVConnectorMooncake},
 			func(s *Server, w http.ResponseWriter, r *http.Request, upstream string) {
-				s.handleMooncake(w, r, upstream, reqcommon.APITypeResponses)
+				s.handleMooncake(w, r, upstream, p2pRouting{}, reqcommon.APITypeResponses)
 			}),
 		Entry("p2p", Config{Port: "0", KVConnector: constants.KVConnectorOffloading},
 			func(s *Server, w http.ResponseWriter, r *http.Request, upstream string) {
