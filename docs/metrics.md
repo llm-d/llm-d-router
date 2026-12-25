@@ -199,18 +199,22 @@ gauge releases each request when it completes or its ext_proc stream closes.
 `llm_d_epp_request_cached_tokens`, `llm_d_epp_request_ntpot_seconds`,
 `llm_d_epp_request_streaming_tpot_seconds` and the `latency-reporter` plugin's
 `llm_d_epp_latency_tpot_seconds` take their token counts from the `usage` block of the response.
-vLLM includes `usage` in a chat completions or completions stream only when the request sets
-`stream_options.include_usage` or the server runs with `--enable-force-include-usage`. A stream
-without it adds no observation to these metrics, but `llm_d_epp_request_total` and
-`llm_d_epp_request_ttft_seconds` still count it. To cover every stream, set
-`requestHandler.requestStreamUsage: true` in the EndpointPickerConfig. The EPP then adds
-`stream_options.include_usage` to a stream that does not ask for usage and removes the final chunk
-with an empty `choices` list from the response. vLLM sends `system_fingerprint` on that chunk
-instead of the last content chunk when `include_usage` is set, so the client receives the stream
-without `system_fingerprint`. A stream that sets only `stream_options.continuous_usage_stats` is
-forwarded unchanged. Running vLLM with `--enable-force-include-usage` also covers every stream, but
-clients then receive `usage` in every chat completions and completions stream, including that final
-chunk. Messages and Responses streams carry `usage` without either setting.
+vLLM includes `usage` in a chat completions, completions or `/inference/v1/generate` stream only
+when the request sets `stream_options.include_usage` or the server runs with
+`--enable-force-include-usage`. A stream without it adds no observation to these metrics, but
+`llm_d_epp_request_total` and `llm_d_epp_request_ttft_seconds` still count it. To cover every
+stream, set `requestHandler.requestStreamUsage: true` in the EndpointPickerConfig. The EPP then
+adds `stream_options.include_usage` to a stream that does not ask for usage and removes the final
+chunk with an empty `choices` list from the response. In a chat completions or completions stream,
+vLLM sends `system_fingerprint` on that chunk instead of the last content chunk when
+`include_usage` is set, so the client receives the stream without `system_fingerprint`. A stream is
+forwarded unchanged when it sets `stream_options.continuous_usage_stats` to anything other than
+null or false, or sets `include_usage` to a non-null value other than a JSON boolean. vLLM coerces
+such a value or rejects the request, so the stream reports `usage` only when vLLM reads
+`include_usage` as true. Running vLLM with `--enable-force-include-usage` also covers every stream,
+but clients then receive `usage` in every chat completions, completions and
+`/inference/v1/generate` stream, including that final chunk. Messages and Responses streams carry
+`usage` without either setting.
 
 Per-surface p95 latency uses the histogram buckets:
 
@@ -1620,6 +1624,37 @@ load reported for a replacement endpoint with the same labels.
 *   **Release Stage:** ALPHA
 *   **Description:** Tokens currently in flight on each endpoint — uncached prompt tokens, optionally plus estimated output tokens when the producer's `addEstimatedOutputTokens` is set.
 *   **Usage:** Per-replica token pressure, a finer load signal than request count when request sizes vary widely.
+
+#### TTFT prediction
+
+Recorded only when `inflight-load-producer` has `ttftPredictionMetrics` configured (see the
+[producer README](../pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/README.md#ttft-prediction-metrics)).
+For each streamed request, the producer compares the observed time to first token with the TTFT
+predicted at dispatch from the primary target's in-flight tokens `T` and configured
+`peakPrefillThroughput` `R`: `estimator="inflight"` is `T / R` and
+`estimator="inflight_plus_request"` is `(T + u) / R`, where `u` is the request's uncached prompt
+tokens. All labels are bounded: `prompt_bucket` is one of `lt512`, `512-2k`, `2k-8k`, `8k-32k`,
+`ge32k`.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_ttft_prediction_observed_seconds` | Histogram | `producer_name` | Observed TTFT. |
+| `llm_d_epp_ttft_prediction_predicted_seconds` | Histogram | `producer_name`, `estimator` | Predicted TTFT. |
+| `llm_d_epp_ttft_prediction_ratio` | Histogram | `producer_name`, `estimator`, `prompt_bucket` | Observed / predicted; requests with a zero prediction are skipped. |
+| `llm_d_epp_ttft_prediction_error_seconds` | Histogram | `producer_name`, `estimator`, `prompt_bucket` | Observed minus predicted; negative values indicate overprediction. |
+| `llm_d_epp_ttft_prediction_cached_check_prompt_tokens_total` | Counter | `producer_name`, `prompt_bucket` | Prompt tokens reported by the model server for requests in the cached-token check. |
+| `llm_d_epp_ttft_prediction_cached_check_predicted_tokens_total` | Counter | `producer_name`, `prompt_bucket` | Cached prefix tokens predicted by the prefix producer at dispatch. |
+| `llm_d_epp_ttft_prediction_cached_check_actual_tokens_total` | Counter | `producer_name`, `prompt_bucket` | Cached prompt tokens reported by the model server (`usage.prompt_tokens_details.cached_tokens`). |
+| `llm_d_epp_ttft_prediction_cached_check_requests_total` | Counter | `producer_name`, `prompt_bucket`, `outcome` | Requests by outcome: `match` (within 64 tokens), `over`, or `under`. |
+| `llm_d_epp_ttft_prediction_cached_fraction_error` | Histogram | `producer_name`, `prompt_bucket` | `(predicted - actual) / prompt_tokens`. |
+
+*   **Release Stage:** ALPHA
+*   **Usage:** Prediction-error distribution of the in-flight-token TTFT model by prompt length and
+    cache hit, e.g. `histogram_quantile(0.5, sum by (le, estimator, prompt_bucket)
+    (rate(llm_d_epp_ttft_prediction_ratio_bucket[5m])))`.
+*   **Cached-token check:** At the end of each response whose usage includes
+    `prompt_tokens_details.cached_tokens` (vLLM `--enable-prompt-tokens-details`), the producer
+    compares the cached prefix predicted at dispatch against the server's count.
 
 ### P2P KV cache pulls
 
