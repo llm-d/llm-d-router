@@ -9,15 +9,17 @@ IMAGE_REGISTRY ?= ghcr.io/llm-d
 
 # Image tags
 COORDINATOR_TAG      ?= dev
-VLLM_SIMULATOR_TAG   ?= v1.1.0
 EPP_TAG              ?= dev
 ROUTER_TAG           ?= dev
 
 # Full image references (derived; override only if you need a non-standard repo)
 COORDINATOR_IMAGE    ?= $(IMAGE_REGISTRY)/llm-d-coordinator:$(COORDINATOR_TAG)
-VLLM_IMAGE           ?= $(IMAGE_REGISTRY)/llm-d-inference-sim:$(VLLM_SIMULATOR_TAG)
 EPP_IMAGE            ?= $(IMAGE_REGISTRY)/llm-d-router-endpoint-picker:$(EPP_TAG)
 ROUTER_IMAGE         ?= $(IMAGE_REGISTRY)/llm-d-router:$(ROUTER_TAG)
+
+ifndef VLLM_IMAGE
+VLLM_IMAGE := $(shell $(MAKE) -s --no-print-directory -f Makefile print-vllm-image IMAGE_REGISTRY=$(IMAGE_REGISTRY) 2>/dev/null)
+endif
 
 # vllm-render defaults to the same simulator image as the other vLLM roles,
 # matching the router e2e suite (Makefile, test-e2e-run).
@@ -30,7 +32,7 @@ epp_IMAGE         = $(EPP_IMAGE)
 router_IMAGE      = $(ROUTER_IMAGE)
 
 # Export all dev-env image references so the e2e suite sees them.
-export IMAGE_REGISTRY COORDINATOR_TAG VLLM_SIMULATOR_TAG EPP_TAG ROUTER_TAG
+export IMAGE_REGISTRY COORDINATOR_TAG EPP_TAG ROUTER_TAG
 export COORDINATOR_IMAGE VLLM_IMAGE EPP_IMAGE ROUTER_IMAGE VLLM_RENDER_IMAGE VLLM_RENDER_PORT
 
 # A locally edited Dockerfile.builder hashes to a tag that
