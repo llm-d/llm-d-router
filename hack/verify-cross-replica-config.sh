@@ -126,7 +126,11 @@ EOF
   # Helm cannot resolve the dependencies of custom EPP plugins.
   for values_file in "" "${SCRIPT_ROOT}/test/perf/config/router-configs/optimized-baseline.yaml"; do
     values=(--set router.epp.pluginsConfigFile=default-plugins.yaml)
-    if [[ -n ${values_file} ]]; then values=(-f "${values_file}"); fi
+    if [[ -n ${values_file} ]]; then
+      values=(-f "${values_file}")
+      # The profile configures a standalone release, and only that chart takes router.proxy.
+      if [[ ${chart} == llm-d-router-gateway ]]; then values+=(--set router.proxy=null); fi
+    fi
     render_notes "${values[@]}" "${sync[@]}"
     grep -Fq 'WARNING: Redis configuration alone does not enable shared in-flight load.' "${TEMP_DIR}/notes.txt"
     grep -Fq 'default and optimized-baseline profiles do not consume in-flight load' "${TEMP_DIR}/notes.txt"

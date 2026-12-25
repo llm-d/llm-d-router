@@ -1102,9 +1102,12 @@ expect_reject llm-d-router-gateway 'router.coordinator.secureServing must be fal
   ${coordinator_gateway_flags} --set router.coordinator.secureServing=true
 expect_reject llm-d-router-gateway 'router.coordinator.roles.prefill is not enabled' \
   ${coordinator_gateway_flags} --set router.coordinator.roles.prefill.enabled=false
-# The proxy settings do not apply: the ports of the standalone proxy are free in this chart, and the chart does not check the other values.
+# The ports of the standalone proxy are free in this chart, which renders no proxy.
 "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
-  --set router.coordinator.gatewayPort=0 --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster' > /dev/null || exit 1
+  --set router.coordinator.gatewayPort=0 > /dev/null || exit 1
+expect_reject llm-d-router-gateway 'router.proxy.extraRoutes is not supported in the llm-d-router-gateway chart, which renders no proxy' \
+  ${coordinator_gateway_flags} --set router.coordinator.gatewayPort=0 \
+  --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster'
 "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
   --set router.coordinator.gatewayPort=8081 --set 'router.extraServicePorts[0].name=gateway' \
   --set 'router.extraServicePorts[0].port=8081' > /dev/null || exit 1
@@ -3340,6 +3343,131 @@ for invalid_case in \
     echo "Expected invalid metrics port (${invalid_case}) to fail rendering"
     exit 1
   fi
+done
+
+echo "Verifying router.proxy reaches no workload outside the standalone chart..."
+# The proxy is rendered only by llm-d-router-standalone, so the shared helper resolves to
+# a disabled proxy elsewhere. The probe reads the resolved value, because every reader
+# checks enabled first and would keep an unresolved proxy out of the render until a reader
+# without that check is added.
+for proxy_chart in llm-d-router-gateway llm-d-router-linked; do
+  proxy_args=(--set router.modelServers.matchLabels.app=x)
+  if [ "${proxy_chart}" == "llm-d-router-linked" ]; then
+    # The linked chart rejects router.epp.haMode: every replica of the router is active.
+    proxy_args+=(--set router.linked.image.registry=ghcr.io/llm-d --set router.linked.image.repository=router --set router.linked.image.tag=dev)
+    # It takes every router.proxy key but enabled, so the probe can carry real settings.
+    proxy_probe_cases=("--set router.proxy.mode=service" "--set router.proxy.replicas=5" "--set router.proxy.failOpen=false")
+  else
+    # all-active is where an unresolved proxy added an endpoint-discovery Service.
+    proxy_args+=(--set router.epp.haMode=all-active)
+    proxy_probe_cases=("--set router.proxy=null" "--set router.proxy.enabled=false --set router.proxy.mode=")
+  fi
+  proxy_probe="${TEMP_DIR}/${proxy_chart}-proxy-probe"
+  rm -rf "${proxy_probe}"
+  cp -R "${SCRIPT_ROOT}/config/charts/${proxy_chart}" "${proxy_probe}"
+  cat > "${proxy_probe}/templates/test-proxy.yaml" <<'PROBE'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test-proxy
+data:
+  proxy: {{ include "llm-d-router.proxy" . | quote }}
+PROBE
+  for proxy_case in "" "${proxy_probe_cases[@]}"; do
+    # shellcheck disable=SC2086 -- each case is a list of helm flags
+    proxy_resolved=$("${HELM}" template proxy-isolation "${proxy_probe}" --show-only templates/test-proxy.yaml \
+      "${proxy_args[@]}" ${proxy_case} | "${YQ}" -r '.data.proxy') || exit 1
+    if [ "${proxy_resolved}" != "enabled: false" ]; then
+      echo "llm-d-router.proxy of the ${proxy_chart} chart resolved to '${proxy_resolved}' for '${proxy_case}', want 'enabled: false'"
+      exit 1
+    fi
+  done
+  proxy_plain=$("${HELM}" template proxy-isolation "${SCRIPT_ROOT}/config/charts/${proxy_chart}" "${proxy_args[@]}") || exit 1
+  for proxy_case in "--set router.proxy=null" "--set router.proxy.enabled=false --set router.proxy.mode="; do
+    # shellcheck disable=SC2086 -- each case is a list of helm flags
+    proxy_set=$("${HELM}" template proxy-isolation "${SCRIPT_ROOT}/config/charts/${proxy_chart}" "${proxy_args[@]}" ${proxy_case}) || exit 1
+    if [ "${proxy_plain}" != "${proxy_set}" ]; then
+      echo "router.proxy changed the ${proxy_chart} render for ${proxy_case}:"
+      diff <(echo "${proxy_plain}") <(echo "${proxy_set}") | head -20
+      exit 1
+    fi
+  done
+done
+echo "Verifying the llm-d-router-gateway chart rejects router.proxy settings..."
+gw_proxy_args=(--set router.modelServers.matchLabels.app=x)
+# A value that carries no setting is accepted, so a release that stored one keeps rendering.
+"${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" > /dev/null || exit 1
+for gw_proxy_ok in "router.proxy=null" "router.proxy.enabled=null" "router.proxy.enabled=false" \
+    "router.proxy.mode=" "router.proxy.priorityRouting.enabled=false" "router.proxy.extraRoutes=null"; do
+  "${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" \
+    --set "${gw_proxy_ok}" > /dev/null || { echo "The gateway chart rejected ${gw_proxy_ok}, which carries no setting"; exit 1; }
+done
+# Sprig empty reads false and 0 as unset, so a check built on it would drop these in silence.
+for gw_proxy_bad in "router.proxy.enabled=true" "router.proxy.enabled=0" "router.proxy.mode=service" \
+    "router.proxy.replicas=0" "router.proxy.replicas=5" "router.proxy.failOpen=false" \
+    "router.proxy.autoscaling.enabled=false" "router.proxy.futureKey=true"; do
+  expect_reject llm-d-router-gateway "${gw_proxy_bad} is not supported in the llm-d-router-gateway chart" \
+    "${gw_proxy_args[@]}" --set "${gw_proxy_bad}"
+done
+# A non-map value under the block reports the key rather than a template type error.
+expect_reject llm-d-router-gateway 'router.proxy.priorityRouting=abc is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set-string router.proxy.priorityRouting=abc
+# A null renders on a fresh install. Clearing a key that a release already stored needs
+# helm upgrade --reset-then-reuse-values, which no render reaches.
+expect_reject llm-d-router-gateway 'router.proxy.mode=service is not supported' "${gw_proxy_args[@]}" --set router.proxy.mode=service
+"${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" \
+  --set router.proxy.mode=null > /dev/null || exit 1
+# The priorityRouting migration of router.epp.haMode names a mode, so it has to come first.
+expect_reject llm-d-router-gateway 'router.proxy.priorityRouting.enabled=true is not supported in the llm-d-router-gateway chart, which renders no per-standby Services' \
+  "${gw_proxy_args[@]}" --set router.proxy.priorityRouting.enabled=true --set router.proxy.mode=service
+# That migration also rejects the sizing keys, and removal is its only remedy here: this
+# chart takes no value for them, so an explicit 1 is rejected as well.
+expect_reject llm-d-router-gateway 'standbyReplicas above 1 is not supported in the llm-d-router-gateway chart, which renders no per-standby Services: remove the keys.' \
+  "${gw_proxy_args[@]}" --set router.proxy.priorityRouting.primaryReplicas=2
+expect_reject llm-d-router-gateway 'router.proxy.priorityRouting.primaryReplicas=1 is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set router.proxy.priorityRouting.primaryReplicas=1
+
+# Only the standalone chart owns router.proxy.podLabels, so only it checks them: in the
+# gateway chart the chart-owned label of a proxy it never renders is beside the point.
+expect_reject llm-d-router-gateway 'router.proxy.podLabels.llm-d-router-proxy=x is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set 'router.proxy.podLabels.llm-d-router-proxy=x'
+expect_reject llm-d-router-standalone 'router.proxy.podLabels must not set chart-owned label' \
+  --set router.modelServers.matchLabels.app=x --set router.proxy.mode=service \
+  --set 'router.proxy.podLabels.llm-d-router-proxy=x'
+
+echo "Verifying router.extraServicePorts stay with the workload that answers on them..."
+# In service mode the standalone proxy has its own Service, and a per-role EPP runs no
+# proxy, so the EPP Service drops the extra ports there. It keeps them in every other case.
+extra_ports_args=(--set 'router.extraServicePorts[0].name=http' --set 'router.extraServicePorts[0].port=8081'
+  --set 'router.extraServicePorts[0].protocol=TCP' --set 'router.extraServicePorts[0].targetPort=8081')
+expect_service_ports() { # want, chart, service, extra helm flags...
+  local want="$1" chart="$2" service="$3"
+  shift 3
+  local render got
+  render=$("${HELM}" template extra-ports "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --set router.modelServers.matchLabels.app=x "${extra_ports_args[@]}" "$@") || exit 1
+  got=$(SERVICE="${service}" "${YQ}" -N \
+    'select(.kind == "Service" and .metadata.name == strenv(SERVICE)) | .spec.ports | map(.name) | join(",")' <<<"${render}")
+  if [ "${got}" != "${want}" ]; then
+    echo "Service ${service} of ${chart} has ports [${got}], want [${want}] for: $*"
+    exit 1
+  fi
+}
+expect_service_ports 'grpc-ext-proc,http-metrics,http' llm-d-router-standalone extra-ports-epp
+# With no proxy at all nothing moved, so the ports stay where the release put them.
+expect_service_ports 'grpc-ext-proc,http-metrics,http' llm-d-router-standalone extra-ports-epp --set router.proxy.enabled=false
+expect_service_ports 'grpc-ext-proc,http-metrics' llm-d-router-standalone extra-ports-epp --set router.proxy.mode=service
+expect_service_ports 'http' llm-d-router-standalone extra-ports-proxy --set router.proxy.mode=service
+# roleRouter disables the proxy and leaves the mode at sidecar, so the mode alone would
+# keep a port that no proxy answers on.
+for extra_ports_role in prefill decode; do
+  expect_service_ports 'grpc-ext-proc,http-metrics' llm-d-router-standalone "extra-ports-${extra_ports_role}-epp" \
+    "${coordinator_args[@]}" "${per_role_flags[@]}"
+done
+expect_service_ports 'grpc-ext-proc,http-metrics,http' llm-d-router-gateway extra-ports-epp
+for extra_ports_service in extra-ports-epp extra-ports-epp-backup; do
+  expect_service_ports 'grpc-ext-proc,http-metrics,http' llm-d-router-gateway "${extra_ports_service}" \
+    --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
 done
 
 echo "Verifying the llm-d-router-linked chart..."

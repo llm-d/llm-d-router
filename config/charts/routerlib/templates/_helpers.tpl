@@ -196,7 +196,7 @@ ServiceMonitor that reads it must use this helper.
 {{- if (.Values.router.coordinator | default dict).eppRole -}}
 {{- printf "%s-discovery" (include "llm-d-router.name" .) -}}
 {{- else -}}
-{{- $proxy := .Values.router.proxy | default dict -}}
+{{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict -}}
 {{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
 {{- if and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service") (ne (include "llm-d-router.priorityRouting.enabled" .) "true") (not $gkePB.enabled) -}}
   {{- if eq (include "llm-d-router.epp.allActive" .) "true" -}}
@@ -538,41 +538,43 @@ falling back to llm-d-router.baseName if not set.
 {{- end -}}
 
 {{/*
-Return the resolved proxy configuration for the current chart.
-Standalone uses proxy presets merged with explicit proxy overrides.
+Return the resolved proxy configuration for the current chart: the proxy presets merged
+with the explicit overrides in the standalone chart, and a disabled proxy elsewhere.
+Only the standalone chart renders a proxy, so resolving it as disabled keeps every
+reader from acting on settings its chart ignores.
 */}}
 {{- define "llm-d-router.proxy" -}}
+{{- if ne (include "llm-d-router.isStandaloneChart" .) "true" -}}
+{{- toYaml (dict "enabled" false) -}}
+{{- else -}}
 {{- $proxy := deepCopy (.Values.router.proxy | default dict) -}}
-{{- $resolved := $proxy -}}
-{{- if eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
-  {{- $proxyType := include "llm-d-router.proxyType" . -}}
-  {{- $presets := index $proxy "presets" | default dict -}}
-  {{- $preset := deepCopy ((index $presets $proxyType) | default dict) -}}
-  {{- $userArgs := index $proxy "args" | default list -}}
-  {{- $presetArgs := index $preset "args" | default list -}}
-  {{- if and (eq $proxyType "envoy") (hasKey $proxy "livenessProbe") -}}
-    {{- if kindIs "invalid" $proxy.livenessProbe -}}
-      {{- $_ := unset $proxy "livenessProbe" -}}
-    {{- else -}}
-      {{- /* Merging probe handlers can leave both httpGet and a user-supplied handler. */ -}}
-      {{- $_ := unset $preset "livenessProbe" -}}
+{{- $proxyType := include "llm-d-router.proxyType" . -}}
+{{- $presets := index $proxy "presets" | default dict -}}
+{{- $preset := deepCopy ((index $presets $proxyType) | default dict) -}}
+{{- $userArgs := index $proxy "args" | default list -}}
+{{- $presetArgs := index $preset "args" | default list -}}
+{{- if and (eq $proxyType "envoy") (hasKey $proxy "livenessProbe") -}}
+  {{- if kindIs "invalid" $proxy.livenessProbe -}}
+    {{- $_ := unset $proxy "livenessProbe" -}}
+  {{- else -}}
+    {{- /* Merging probe handlers can leave both httpGet and a user-supplied handler. */ -}}
+    {{- $_ := unset $preset "livenessProbe" -}}
+  {{- end -}}
+{{- end -}}
+{{- $resolved := mergeOverwrite $preset $proxy -}}
+{{- if empty $userArgs -}}
+  {{- $_ := set $resolved "args" $presetArgs -}}
+{{- end -}}
+{{- if eq $proxyType "agentgateway" -}}
+  {{- $listenerPort := include "llm-d-router.standaloneProxyListenerPort" . | int -}}
+  {{- $ports := index $resolved "ports" | default list -}}
+  {{- $resolvedPorts := list (dict "containerPort" $listenerPort "name" "http") -}}
+  {{- range $index, $port := $ports -}}
+    {{- if gt $index 0 -}}
+      {{- $resolvedPorts = append $resolvedPorts $port -}}
     {{- end -}}
   {{- end -}}
-  {{- $resolved = mergeOverwrite $preset $proxy -}}
-  {{- if empty $userArgs -}}
-    {{- $_ := set $resolved "args" $presetArgs -}}
-  {{- end -}}
-  {{- if eq $proxyType "agentgateway" -}}
-    {{- $listenerPort := include "llm-d-router.standaloneProxyListenerPort" . | int -}}
-    {{- $ports := index $resolved "ports" | default list -}}
-    {{- $resolvedPorts := list (dict "containerPort" $listenerPort "name" "http") -}}
-    {{- range $index, $port := $ports -}}
-      {{- if gt $index 0 -}}
-        {{- $resolvedPorts = append $resolvedPorts $port -}}
-      {{- end -}}
-    {{- end -}}
-    {{- $_ := set $resolved "ports" $resolvedPorts -}}
-  {{- end -}}
+  {{- $_ := set $resolved "ports" $resolvedPorts -}}
 {{- end -}}
 {{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
   {{- $gatewayPort := include "llm-d-router.coordinator.gatewayPort" . | int -}}
@@ -589,6 +591,7 @@ Standalone uses proxy presets merged with explicit proxy overrides.
 {{- end -}}
 {{- $resolved = omit $resolved "agentgateway" "presets" "proxyType" -}}
 {{- toYaml $resolved -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -972,10 +975,12 @@ podLabels validations: a key that duplicates a chart-owned pod label breaks the 
 {{- fail (printf ".Values.router.epp.podLabels must not set chart-owned label %q" $k) -}}
 {{- end -}}
 {{- end -}}
+{{- if eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
 {{- $proxyLabels := merge (include "llm-d-router.labels" . | fromYaml) (include "llm-d-router.proxySelectorLabels" . | fromYaml) -}}
 {{- range $k, $_ := dig "podLabels" dict (.Values.router.proxy | default dict) -}}
 {{- if hasKey $proxyLabels $k -}}
 {{- fail (printf ".Values.router.proxy.podLabels must not set chart-owned label %q" $k) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
