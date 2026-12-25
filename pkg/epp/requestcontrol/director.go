@@ -67,12 +67,14 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -198,8 +200,15 @@ type Director struct {
 	responseBodyQueues sync.Map
 
 	// requestEvictor, when set, tracks dispatched requests for demand-driven in-flight eviction.
-	// See docs/flow-control-eviction.md.
 	requestEvictor *eviction.RequestEvictor
+
+	// spanKind is the kind of the request_orchestration span. Zero selects
+	// trace.SpanKindServer.
+	spanKind trace.SpanKind
+
+	// captureRecorder samples scheduling decisions for the scheduling capture
+	// endpoints; nil when they are disabled.
+	captureRecorder *capture.Recorder
 
 	// poolName is the inference_pool label on per-request metrics. It must match the name the
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
@@ -236,7 +245,11 @@ func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *RequestCon
 // It always returns the requestContext even in the error case, as the request context is used in error handling.
 func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (_ *RequestContext, err error) {
 	tracer := tracing.Tracer("llm-d-router/pkg/epp/requestcontrol")
-	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(trace.SpanKindServer))
+	spanKind := d.spanKind
+	if spanKind == trace.SpanKindUnspecified {
+		spanKind = trace.SpanKindServer
+	}
+	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(spanKind))
 	// An error while admitting (admission controller, candidate lookup, screeners, Admitter plugins)
 	// is the admission rejection. Later failures leave the decision as admitted.
 	admitting := false
@@ -316,9 +329,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// Producers may hold per-request state between RequestHeader or Produce and
 	// PreRequest, where they normally release it. Release it here for every path
 	// that leaves HandleRequest before prepareRequest succeeds, including a
-	// RequestHeader error, a flow-control rejection, no endpoint candidates,
-	// screeners eliminating every candidate, an Admitter denial, a scheduler
-	// error, or a prepareRequest failure even after PreRequest plugins ran.
+	// RequestHeader error, a flow-control rejection, no endpoint candidates, a
+	// producer panic, screeners eliminating every candidate, an Admitter denial,
+	// a scheduler error, or a prepareRequest failure even after PreRequest
+	// plugins ran.
 	reachedPreRequest := false
 	defer func() {
 		if !reachedPreRequest {
@@ -457,7 +471,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	missingKeys := map[string]struct{}{}
 	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
 		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
+		var panicked *producerPanicError
+		if errors.As(err, &panicked) {
+			return reqCtx, panicked.err
+		}
+		// Don't fail the request if DataProducer plugins return an error.
 		logger.Error(err, "failed to prepare request handling data")
 	}
 	snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
@@ -471,7 +489,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// Prepare per request data by running DataProducer plugins.
 	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
 		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
+		var panicked *producerPanicError
+		if errors.As(err, &panicked) {
+			return reqCtx, panicked.err
+		}
+		// Don't fail the request if DataProducer plugins return an error.
 		logger.Error(err, "failed to prepare per request data")
 	}
 
@@ -514,6 +536,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	}
 
 	reqCtx.SchedulingRequest.SchedulingResult = result
+	reqCtx.Capture = d.captureDecision(ctx, reqCtx.SchedulingRequest, result)
 
 	// Prepare Request (Populates RequestContext and call PreRequest plugins)
 	// Insert target endpoint to instruct Envoy to route requests to the specified target pod and attach the port number.
@@ -1420,6 +1443,12 @@ func (d *Director) SetRequestEvictor(re *eviction.RequestEvictor) {
 	d.requestEvictor = re
 }
 
+// SetSpanKind sets the kind of the request_orchestration span. Must be called
+// before the Director serves traffic.
+func (d *Director) SetSpanKind(kind trace.SpanKind) {
+	d.spanKind = kind
+}
+
 func (d *Director) toSchedulerEndpoints(endpoints []fwkdl.Endpoint) []fwksched.Endpoint {
 	result := make([]fwksched.Endpoint, len(endpoints))
 	for i, endpoint := range endpoints {
@@ -1472,6 +1501,11 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 			EndOfStream:      true,
 			TerminationCause: cause,
 		}, reqCtx.TargetPod)
+	}
+
+	if endOfStream && reqCtx.Capture != nil {
+		reqCtx.Capture.Finish(engineCachedTokens(reqCtx.Usage))
+		reqCtx.Capture = nil
 	}
 
 	if len(d.requestControlPlugins.responseStreamingPlugins) == 0 {
@@ -1619,6 +1653,7 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 			loggerDebug.Info("Completed running PreRequest plugin successfully", "plugin", name)
 		}
 	}
+	prefixmetrics.RecordOutcomes(request, schedulingResult, d.requestControlPlugins.preRequestPlugins)
 	return errors.Join(errs...)
 }
 
@@ -1695,6 +1730,7 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 	// budget of the others. A failed producer does not stop the ones after it;
 	// only producers that require a key it would have produced are skipped, and
 	// their own keys count as missing in turn. The errors are returned joined.
+	// A producer that panicked fails the request, so its error is returned at once.
 	// Once the request's context is done, no further producer is started.
 	var errs []error
 	logger := log.FromContext(ctx)
@@ -1715,6 +1751,10 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 			continue
 		}
 		if err := dataProducerPluginsWithTimeout(ctx, logger, extensionPoint, producerTimeout(p), &scopeBuf, []fwkrh.DataProducer{p}, request, endpoints); err != nil {
+			var panicked *producerPanicError
+			if errors.As(err, &panicked) {
+				return err
+			}
 			errs = append(errs, err)
 			if ctx.Err() != nil {
 				break

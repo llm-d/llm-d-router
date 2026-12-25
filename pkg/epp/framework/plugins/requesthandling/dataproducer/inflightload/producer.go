@@ -42,6 +42,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
@@ -121,6 +122,11 @@ type Config struct {
 	// output length per sequence assumed for a request that sets no smaller
 	// limit of its own. Must be non-negative. Unset or zero disables it.
 	KVGrowthMaxOutputTokens int64 `json:"kvGrowthMaxOutputTokens,omitempty"`
+	// TTFTPredictionMetrics, when set, records how the observed time to first
+	// token of each streamed request compares with the TTFT predicted at
+	// dispatch, and compares predicted vs engine-reported cached prefix tokens.
+	// Unset (the default) records nothing and changes nothing.
+	TTFTPredictionMetrics *TTFTPredictionMetricsConfig `json:"ttftPredictionMetrics,omitempty"`
 }
 
 func defaultConfig() Config {
@@ -176,6 +182,9 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 	if cfg.KVGrowthMaxOutputTokens > 0 {
 		kvGrowth = newKVGrowthTracker(cfg.KVGrowthMaxOutputTokens)
 	}
+	if err := cfg.TTFTPredictionMetrics.validate(); err != nil {
+		return nil, err
+	}
 
 	if cfg.EngineLoadAttributeKey != "" {
 		trimmed := strings.TrimSpace(cfg.EngineLoadAttributeKey)
@@ -230,10 +239,13 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
 		syncDK:                    syncDK,
+		syncStateKey:              datalayer.StateKey("inflight:" + name),
 		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
 		uncachedRequestTokensDk:   attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name),
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
 		syncCrossReplicaState:     syncCrossReplicaState,
+		ttftPrediction:            cfg.TTFTPredictionMetrics,
+		now:                       time.Now,
 		PluginState:               fwkplugin.NewPluginState(ctx),
 		prefillFromKVEvents:       source != nil,
 		kvEventsEngineType:        kvEventsEngineType,
@@ -280,6 +292,7 @@ type InFlightLoadProducer struct {
 	// reconciliation is enabled, preventing crossReplicaPublisher from
 	// overwriting p.dk while preserving synced counters and stale fallback.
 	syncDK                  fwkplugin.DataKey
+	syncStateKey            datalayer.StateKey
 	prefixMatchInfoDK       fwkplugin.DataKey
 	uncachedRequestTokensDk fwkplugin.DataKey
 	// uncachedRequestTokensSlot pins the UncachedRequestTokens value type
@@ -287,7 +300,11 @@ type InFlightLoadProducer struct {
 	// scorer tries to read it.
 	uncachedRequestTokensSlot *datalayer.Slot[*attrconcurrency.UncachedRequestTokens]
 	syncCrossReplicaState     bool
-	registeredEndpoints       sync.Map // key: string (NamespacedName), value: datalayer.Endpoint
+	// ttftPrediction is nil unless TTFT prediction metrics are configured.
+	ttftPrediction *TTFTPredictionMetricsConfig
+	// now is the clock for TTFT measurements; tests replace it.
+	now                 func() time.Time
+	registeredEndpoints sync.Map // key: string (NamespacedName), value: datalayer.Endpoint
 	// outlenBucketMissingWarn gates a single warning when AddEstimatedOutputTokens is
 	// enabled but no outlen-bucket attribute is present on requests (the outlen-bucket
 	// plugin is not configured or is ordered after this producer).
@@ -568,6 +585,43 @@ func (p *InFlightLoadProducer) RegisterDependencies(r datalayer.Registrar) error
 	})
 }
 
+func zeroInFlightLoad(string) datalayer.Cloneable {
+	return &attrconcurrency.InFlightLoad{}
+}
+
+func (p *InFlightLoadProducer) aggregateInFlightLoad(values []any) any {
+	total := &attrconcurrency.InFlightLoad{}
+	for _, v := range values {
+		if ifl, ok := v.(*attrconcurrency.InFlightLoad); ok && ifl != nil {
+			total.Requests += ifl.Requests
+			total.Tokens += ifl.Tokens
+			total.PendingRequests += ifl.PendingRequests
+			total.CompletionsPerSecond += ifl.CompletionsPerSecond
+			// Without kvGrowthMaxOutputTokens the value stays zero on this replica,
+			// whatever its peers report.
+			if p.kvGrowth != nil {
+				total.KVGrowthTokens += ifl.KVGrowthTokens
+			}
+		}
+	}
+	return total
+}
+
+func (p *InFlightLoadProducer) stateKey() datalayer.StateKey {
+	if p.syncStateKey != "" {
+		return p.syncStateKey
+	}
+	return datalayer.StateKey("inflight:" + p.typedName.Name)
+}
+
+func (p *InFlightLoadProducer) peerReadSpec() datalayer.CrossReplicaSpec {
+	return datalayer.CrossReplicaSpec{
+		StateKey:  p.stateKey(),
+		Read:      zeroInFlightLoad,
+		Aggregate: p.aggregateInFlightLoad,
+	}
+}
+
 // CrossReplicaState declares the cross-EPP state this plugin contributes.
 func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 	attrKey := p.dk
@@ -575,7 +629,7 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 		attrKey = p.syncDK
 	}
 	return datalayer.CrossReplicaSpec{
-		StateKey:     datalayer.StateKey("inflight:" + p.typedName.Name),
+		StateKey:     p.stateKey(),
 		AttributeKey: attrKey,
 		SyncDisabled: !p.syncCrossReplicaState,
 		Read: func(endpointID string) datalayer.Cloneable {
@@ -587,23 +641,7 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 				KVGrowthTokens:       p.kvGrowthTokens(endpointID, time.Now()),
 			}
 		},
-		Aggregate: func(values []any) any {
-			total := &attrconcurrency.InFlightLoad{}
-			for _, v := range values {
-				if ifl, ok := v.(*attrconcurrency.InFlightLoad); ok {
-					total.Requests += ifl.Requests
-					total.Tokens += ifl.Tokens
-					total.PendingRequests += ifl.PendingRequests
-					total.CompletionsPerSecond += ifl.CompletionsPerSecond
-					// Without kvGrowthMaxOutputTokens the value stays zero on this replica,
-					// whatever its peers report.
-					if p.kvGrowth != nil {
-						total.KVGrowthTokens += ifl.KVGrowthTokens
-					}
-				}
-			}
-			return total
-		},
+		Aggregate: p.aggregateInFlightLoad,
 	}
 }
 
@@ -707,8 +745,10 @@ func peekAttribute(attrs datalayer.AttributeMap, key fwkplugin.DataKey) (datalay
 
 func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	var inputTokens int64
+	var skipsCache bool
 	if request != nil {
 		inputTokens = p.tokenEstimator.EstimateInput(request)
+		skipsCache = requestSkipsPrefixCache(request)
 	}
 
 	for _, e := range endpoints {
@@ -716,7 +756,7 @@ func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.Infe
 			continue
 		}
 		if request != nil {
-			tokens := p.estimateRequestTokens(e, request, inputTokens)
+			tokens := p.estimateRequestTokens(e, request, inputTokens, skipsCache)
 			p.uncachedRequestTokensSlot.Put(e, &attrconcurrency.UncachedRequestTokens{
 				Tokens: tokens,
 			})
@@ -746,6 +786,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 	}
 
 	inputTokens := p.tokenEstimator.EstimateInput(request)
+	skipsCache := requestSkipsPrefixCache(request)
 	// Bound the fairness_id label so a large number of distinct client IDs cannot grow this
 	// plugin's series set. The bounded value is stored on the entry, so the eviction-time
 	// decrement uses the same label as the increment here.
@@ -783,6 +824,16 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 	}
 
+	// Record TTFT prediction on the endpoint that actually executes prefill:
+	// the prefill profile target in disaggregated P/D, otherwise the primary
+	// (monolithic) profile target.
+	ttftProfileName := result.PrimaryProfileName
+	if result.PrefillProfileName != "" {
+		if pr := result.ProfileResults[result.PrefillProfileName]; pr != nil && len(pr.TargetEndpoints) > 0 {
+			ttftProfileName = result.PrefillProfileName
+		}
+	}
+
 	reqEntry := &requestLoadEntry{
 		profiles: make(map[string]*addedTokensEntry, len(result.ProfileResults)),
 	}
@@ -805,9 +856,10 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		// Prefer the prefix producer's view (real tokens) when available so the
 		// match-length and the input length are in the same units; fall back to
 		// the (estimated) input tokens otherwise.
-		tokens := p.estimateRequestTokens(endpoint, request, inputTokens)
+		// Only the primary profile's endpoint receives the client's request.
+		tokens := p.estimateRequestTokens(endpoint, request, inputTokens, skipsCache && profileName == result.PrimaryProfileName)
 
-		tokenCounter := p.tokenTracker.add(eid, tokens)
+		tokenCounter, localPreAdd := p.tokenTracker.add(eid, tokens)
 		pendingCounter := p.pendingTracker.inc(eid)
 
 		requestGauge := inflightRequests.WithLabelValues(name, namespace, p.typedName.Name, fairnessID, priority)
@@ -815,9 +867,30 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		requestGauge.Inc()
 		tokenGauge.Add(float64(tokens))
 
+		trackTTFT := p.ttftPredictionEnabled() && profileName == ttftProfileName
 		var postScrape *dispatchNode
-		if p.engineLedger != nil && tokens > 0 && p.engineLoadEligible(endpoint) {
-			postScrape = p.engineLedger.getOrCreate(eid).add(tokens, p.engineLoadMaxAge)
+		var enginePreAdd int64
+		var engineAnchored bool
+		if p.engineLedger != nil && p.engineLoadEligible(endpoint) {
+			if trackTTFT {
+				var sample datalayer.ScalarSample
+				var hasSample bool
+				if m := endpoint.GetMetrics(); m != nil {
+					sample, hasSample = m.CustomScalarSample(p.engineLoadAttributeKey)
+				}
+				postScrape, enginePreAdd, engineAnchored = p.engineLedger.getOrCreate(eid).reconcileAndAdd(
+					sample, hasSample, tokens, p.engineLoadMaxAge,
+				)
+			} else if tokens > 0 {
+				postScrape = p.engineLedger.getOrCreate(eid).add(tokens, p.engineLoadMaxAge)
+			}
+		}
+		if trackTTFT {
+			preAddTokens := enginePreAdd
+			if !engineAnchored {
+				preAddTokens = p.preAddNonEngineTokens(ctx, eid, localPreAdd)
+			}
+			p.recordTTFTDispatch(request, endpoint, preAddTokens, inputTokens)
 		}
 
 		entry := &addedTokensEntry{
@@ -877,8 +950,18 @@ func (p *InFlightLoadProducer) scaledUncachedInputTokens(endpoint fwksched.Endpo
 	return scalePromptTokens(uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK), requestPromptTokenScale(request))
 }
 
-func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64) int64 {
-	adjustedInput := p.scaledUncachedInputTokens(endpoint, request, inputTokens)
+// estimateRequestTokens returns the tokens the request adds to endpoint.
+// Encode and prefill-only workers keep the prefix cache discount even when
+// the client's request skips cache reads.
+func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache bool) int64 {
+	prefillOnly := endpointHasPrefillOnlyRole(endpoint)
+	recomputesPrompt := skipsCache && !prefillOnly && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
+	var adjustedInput int64
+	if recomputesPrompt {
+		adjustedInput = scalePromptTokens(nonNeg(inputTokens), requestPromptTokenScale(request))
+	} else {
+		adjustedInput = p.scaledUncachedInputTokens(endpoint, request, inputTokens)
+	}
 
 	// Embeddings bypass separate prefill, so even a decode pod processes the input.
 	if request != nil && request.Body != nil && request.Body.Embeddings != nil {
@@ -888,10 +971,11 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 	// In P/D disaggregation the load is role-specific:
 	//   prefill-only endpoint -> input tokens (it processes the prompt, not the output)
 	//   decode-only endpoint  -> estimated output tokens (it generates the output; the
-	//                            input was already handled by the prefill worker)
+	//                            input was already handled by the prefill worker, unless
+	//                            the endpoint recomputes the prompt)
 	//   monolithic / combined -> input + estimated output (existing behavior, no P/D split)
 	// The split is derived from the pod-role label and only activates with known roles.
-	if endpointHasPrefillOnlyRole(endpoint) {
+	if prefillOnly {
 		return adjustedInput
 	}
 
@@ -899,15 +983,47 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 		// Estimated output comes from the output-length bucket the outlen-bucket
 		// plugin published; an absent bucket is estimated as UNKNOWN (see PreRequest,
 		// which warns once when that happens with this option enabled).
-		if endpointHasDecodeOnlyRole(endpoint) {
-			// Decode-only endpoint: the input tokens were already accounted for by
-			// the prefill worker, so charge only the estimated output it will generate.
-			return p.tokenEstimator.EstimateOutputFromRequest(request)
+		output := p.tokenEstimator.EstimateOutputFromRequest(request)
+		if endpointHasDecodeOnlyRole(endpoint) && !recomputesPrompt {
+			return output
 		}
-		// Monolithic or combined-role: include both input and estimated output.
-		return adjustedInput + p.tokenEstimator.EstimateOutputFromRequest(request)
+		return adjustedInput + output
 	}
 	return adjustedInput
+}
+
+func requestSkipsPrefixCache(request *fwksched.InferenceRequest) bool {
+	if request == nil || request.Body == nil {
+		return false
+	}
+	payload, ok := request.Body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return false
+	}
+	switch {
+	case request.Body.ChatCompletions != nil:
+		return reqcommon.SkipsPrefixCache(payload, reqcommon.APITypeChatCompletions)
+	case request.Body.Completions != nil:
+		return reqcommon.SkipsPrefixCache(payload, reqcommon.APITypeCompletions)
+	case request.Body.Generate != nil:
+		// SGLang's /generate shares the Generate body.
+		apiType, ok := reqcommon.MatchAPIType(fwkrequest.GetRequestPath(request.Headers))
+		return ok && apiType == reqcommon.APITypeVLLMGenerate &&
+			reqcommon.SkipsPrefixCache(payload, reqcommon.APITypeVLLMGenerate)
+	default:
+		return false
+	}
+}
+
+// endpointRunsVLLM reports whether endpoint runs vLLM. An endpoint without an
+// engine type label counts as vLLM, as in the metrics extractor's default
+// configuration.
+func endpointRunsVLLM(endpoint fwksched.Endpoint) bool {
+	if endpoint == nil || endpoint.GetMetadata() == nil {
+		return true
+	}
+	engine := endpoint.GetMetadata().Labels[fwkplugins.EngineTypeLabelKey]
+	return engine == "" || strings.EqualFold(engine, "vllm")
 }
 
 // endpointHasPrefillOnlyRole reports whether the endpoint is labeled as a
@@ -919,6 +1035,15 @@ func endpointHasPrefillOnlyRole(endpoint fwksched.Endpoint) bool {
 	}
 	role := endpoint.GetMetadata().Labels[bylabel.RoleLabel]
 	return role == bylabel.RolePrefill || role == bylabel.RoleEncodePrefill
+}
+
+// endpointHasEncodeOnlyRole reports whether the endpoint is labeled as an
+// encode-only worker.
+func endpointHasEncodeOnlyRole(endpoint fwksched.Endpoint) bool {
+	if endpoint == nil || endpoint.GetMetadata() == nil {
+		return false
+	}
+	return endpoint.GetMetadata().Labels[bylabel.RoleLabel] == bylabel.RoleEncode
 }
 
 // endpointHasDecodeOnlyRole reports whether the endpoint is labeled as a
@@ -995,12 +1120,16 @@ func (p *InFlightLoadProducer) ResponseBody(
 		return
 	}
 
+	observed := resp.TerminationCause != fwkrh.TerminationCauseNotObserved
+	if observed && p.ttftPredictionEnabled() && resp.StartOfStream {
+		p.observeTTFT(ctx, request.RequestID, resp.EndOfStream)
+	}
+
 	result := request.SchedulingResult
 	if result == nil {
 		return
 	}
 
-	observed := resp.TerminationCause != fwkrh.TerminationCauseNotObserved
 	if prefillComplete(request.Body, resp) {
 		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrefillProfileName]); observed && ok && !usedByOtherProfile(result, eid) {
 			p.completionTracker.record(eid, time.Now())
@@ -1028,13 +1157,21 @@ func (p *InFlightLoadProducer) ResponseBody(
 	if resp.EndOfStream {
 		if observed {
 			p.recordEndOfStreamCompletions(result)
+			if p.ttftPredictionEnabled() {
+				p.observeCachedTokens(ctx, request.RequestID, resp.Usage)
+			}
 		}
 		// TTS, transcription, and image completion counts are not text
 		// output-length samples; they must not train the text UNKNOWN average.
 		if request.Body != nil && !isTextToSpeech(request) && !isTranscription(request) && !isImageGeneration(request) &&
 			resp.TerminationCause == fwkrh.TerminationCauseNatural && resp.Usage.CompletionTokens > 0 {
 			bucket, ok := fwksched.ReadRequestAttribute[outlenbucket.Bucket](request, outlenbucket.AttributeKey)
-			p.tokenEstimator.ObserveOutput(bucket, int64(resp.Usage.CompletionTokens))
+			// Chat usage sums all choices. Keep one per-choice sample per request.
+			tokens := resp.Usage.CompletionTokens
+			if n := request.Body.OutputChoiceCount; n > 1 {
+				tokens /= n
+			}
+			p.tokenEstimator.ObserveOutput(bucket, int64(tokens))
 			if ok {
 				log.FromContext(ctx).V(logutil.VERBOSE).Info("outlen actual",
 					"requestID", request.RequestID,
@@ -1423,35 +1560,35 @@ func (t *concurrencyTracker) snapshot() map[string]int64 {
 }
 
 func (t *concurrencyTracker) inc(endpointID string) *atomic.Int64 {
-	return t.add(endpointID, 1)
+	counter, _ := t.add(endpointID, 1)
+	return counter
 }
 
 // add applies delta to the endpoint's counter, creating it if absent, and returns the exact
-// *atomic.Int64 instance that was mutated. Callers retain the returned pointer so the matching
-// decrement always lands on this same instance, even if the endpoint is later deleted (flap) and a
-// new counter is created under the same ID. See addedTokensEntry.
-func (t *concurrencyTracker) add(endpointID string, delta int64) *atomic.Int64 {
+// *atomic.Int64 instance that was mutated along with the counter's value immediately before
+// delta was applied. Callers retain the returned pointer so the matching decrement always
+// lands on this same instance, even if the endpoint is later deleted (flap) and a new
+// counter is created under the same ID. See addedTokensEntry.
+func (t *concurrencyTracker) add(endpointID string, delta int64) (*atomic.Int64, int64) {
 	t.mu.RLock()
 	counter, exists := t.counts[endpointID]
 	t.mu.RUnlock()
 
 	if exists {
-		counter.Add(delta)
-		return counter
+		return counter, counter.Add(delta) - delta
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if counter, exists = t.counts[endpointID]; exists {
-		counter.Add(delta)
-		return counter
+		return counter, counter.Add(delta) - delta
 	}
 
 	counter = &atomic.Int64{}
 	counter.Store(delta)
 	t.counts[endpointID] = counter
-	return counter
+	return counter, 0
 }
 
 // decrementClamped subtracts delta from counter with a hard floor at zero, following the canonical

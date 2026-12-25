@@ -47,6 +47,11 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
+// EPPMetricsPort is the chart's default EPP metrics port. The chart resolves the
+// port from router.epp.flags.metrics-port, then router.metricsPort, so a release
+// that sets either serves metrics elsewhere.
+const EPPMetricsPort = 9090
+
 // Chart and values paths resolve from this source file because callers run
 // with different working directories (the e2e suite runs from test/e2e, unit
 // tests from this package).
@@ -80,11 +85,40 @@ type Config struct {
 	FailOpen                     *bool
 	HealthCheckInterval          string
 	HealthCheckNoTrafficInterval string
-	// DeploymentOverrides mutates rendered router Deployments (EPP and, in
-	// service mode, proxy) in memory before creation. Zero leaves chart
-	// defaults unchanged.
+	// DeploymentOverrides mutates the rendered router workloads' pod templates
+	// (EPP and, in service mode, proxy) in memory before creation. Zero leaves
+	// chart defaults unchanged.
 	DeploymentOverrides testutils.DeploymentOverrides
+	// EPPDrain keeps the chart's graceful EPP stop: a drain-timeout that outlasts
+	// Envoy's health-check ejection, and the preStop hook. False renders neither,
+	// so the EPP exits on SIGTERM while Envoy still counts it healthy, which
+	// ends a test case sooner but drops the requests in flight.
+	EPPDrain bool
+	// PriorityRouting selects router.epp.haMode=priority-routing when non-nil and
+	// sizes the EPP StatefulSet. The chart rejects it outside ProxyModeService.
+	PriorityRouting *PriorityRouting
+	// HAMode overrides router.epp.haMode. Empty leaves it to the replica count:
+	// leader-elected for more than one replica, the chart default otherwise.
+	HAMode HAMode
 }
+
+// PriorityRouting is the subset of router.proxy.priorityRouting the suite sets.
+type PriorityRouting struct {
+	PrimaryReplicas int
+	StandbyReplicas int
+}
+
+// HAMode is the chart's router.epp.haMode.
+type HAMode string
+
+const (
+	// HAModeLeaderElected keeps one EPP Pod Ready and the rest on standby.
+	HAModeLeaderElected HAMode = "leader-elected"
+	// HAModeAllActive makes every EPP Pod serve traffic.
+	HAModeAllActive HAMode = "all-active"
+	// HAModePriorityRouting renders the EPP as a StatefulSet behind the proxy.
+	HAModePriorityRouting HAMode = "priority-routing"
+)
 
 // ProxyMode is the chart's router.proxy.mode.
 type ProxyMode string
@@ -101,7 +135,7 @@ const proxySelectorKey = "llm-d-router-proxy"
 
 // Router describes the router one test case rendered and created.
 type Router struct {
-	// Selector is the EPP Deployment's pod selector. In sidecar mode those Pods
+	// Selector is the EPP workload's pod selector. In sidecar mode those Pods
 	// also run Envoy.
 	Selector map[string]string
 	// ProxySelector is the proxy Deployment's pod selector in service mode, and
@@ -110,10 +144,15 @@ type Router struct {
 	// PoolName is the rendered InferencePool's name.
 	PoolName string
 
-	eppDeployment string
-	proxyReplicas int
-	objects       []*unstructured.Unstructured
-	cfg           Config
+	// eppWorkload and eppWorkloadKind name the rendered EPP workload, and
+	// eppReplicas is its spec.replicas. The chart renders a StatefulSet for
+	// priorityRouting or gkePreferredBackends and a Deployment otherwise.
+	eppWorkload     string
+	eppWorkloadKind string
+	eppReplicas     int
+	proxyReplicas   int
+	objects         []*unstructured.Unstructured
+	cfg             Config
 }
 
 // Create renders the standalone chart for one test case, creates all objects,
@@ -137,37 +176,50 @@ func Create(cfg Config, plugins string, replicas int, targetPorts ...int32) *Rou
 	})
 	ginkgo.By("Creating router resources from " + chartPath)
 	gomega.Expect(resources.Create(ctx, router.objects)).To(gomega.Succeed())
-	WaitForReadyLeader(cfg, replicas, cfg.Namespace, router.Selector)
+	// The StatefulSet modes run without leader election, so every EPP Pod
+	// becomes Ready and the count comes from the rendered workload.
+	eppStatefulSet := router.eppWorkloadKind == testutils.KindStatefulSet
+	if eppStatefulSet {
+		waitForReadyPods(cfg, router.Selector, router.eppReplicas)
+	} else {
+		WaitForReadyLeader(cfg, replicas, cfg.Namespace, router.Selector)
+	}
 	if router.ProxySelector != nil {
 		waitForReadyPods(cfg, router.ProxySelector, router.proxyReplicas)
 	}
 	if cfg.K8sContext != "" {
-		httpPort, metricsPort := fmt.Sprintf("%d:8081", cfg.HTTPPort), fmt.Sprintf("%d:9090", cfg.MetricsPort)
+		httpPort, metricsPort := fmt.Sprintf("%d:8081", cfg.HTTPPort), fmt.Sprintf("%d:%d", cfg.MetricsPort, EPPMetricsPort)
 		if router.ProxySelector == nil {
-			stopForwards = append(stopForwards, startPortForward(cfg, router.Selector, false, httpPort, metricsPort))
+			stopForwards = append(stopForwards, startPortForward(cfg, router.Selector, eppStatefulSet, httpPort, metricsPort))
 		} else {
-			// In service mode any proxy Pod serves traffic, and only the EPP leader serves metrics.
+			// In service mode any proxy Pod serves traffic, and metrics come from
+			// one Ready EPP Pod: the leader, or any of them for a StatefulSet.
 			stopForwards = append(stopForwards,
 				startPortForward(cfg, router.ProxySelector, true, httpPort),
-				startPortForward(cfg, router.Selector, false, metricsPort))
+				startPortForward(cfg, router.Selector, eppStatefulSet, metricsPort))
 		}
 	}
 	router.WaitForRouting()
 	return router
 }
 
-// ScaleEPP sets the EPP Deployment's replica count. Scaling to 0 blocks until
-// every EPP Pod is gone, so the proxy can no longer reach EPP.
+// ScaleEPP sets the EPP workload's replica count. Scaling to 0 blocks until
+// every EPP Pod is gone, so the proxy can no longer reach EPP. Pod deletion
+// order differs between a Deployment and a StatefulSet, so the only
+// post-condition asserted is that no Pod matches the EPP selector.
 func (r *Router) ScaleEPP(replicas int32) {
 	cfg := r.cfg.TestConfig
-	ginkgo.By(fmt.Sprintf("Scaling EPP Deployment %s to %d replicas", r.eppDeployment, replicas))
+	ginkgo.By(fmt.Sprintf("Scaling EPP %s %s to %d replicas", r.eppWorkloadKind, r.eppWorkload, replicas))
 	gomega.Eventually(func() error {
-		deployment := &appsv1.Deployment{}
-		if err := cfg.K8sClient.Get(cfg.Context, types.NamespacedName{Namespace: r.cfg.Namespace, Name: r.eppDeployment}, deployment); err != nil {
+		workload := &unstructured.Unstructured{}
+		workload.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind(r.eppWorkloadKind))
+		if err := cfg.K8sClient.Get(cfg.Context, types.NamespacedName{Namespace: r.cfg.Namespace, Name: r.eppWorkload}, workload); err != nil {
 			return err
 		}
-		deployment.Spec.Replicas = &replicas
-		return cfg.K8sClient.Update(cfg.Context, deployment)
+		if err := unstructured.SetNestedField(workload.Object, int64(replicas), "spec", "replicas"); err != nil {
+			return err
+		}
+		return cfg.K8sClient.Update(cfg.Context, workload)
 	}, cfg.ReadyTimeout, cfg.Interval).Should(gomega.Succeed())
 	if replicas != 0 {
 		return
@@ -206,12 +258,40 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	for i, port := range targetPorts {
 		ports[i] = map[string]int32{"number": port}
 	}
+	// PriorityRouting sizes the StatefulSet of one mode, and HAMode wins the switch below, so a
+	// suite that set both would silently get the other mode with a single replica.
+	if cfg.PriorityRouting != nil && cfg.HAMode != "" && cfg.HAMode != HAModePriorityRouting {
+		return nil, fmt.Errorf("PriorityRouting requires HAMode %q, got %q", HAModePriorityRouting, cfg.HAMode)
+	}
+	// The mode's own fields carry the size, so a count here is a size the render would drop.
+	if cfg.PriorityRouting != nil && replicas > 1 {
+		return nil, fmt.Errorf("PriorityRouting sizes the EPP StatefulSet from primaryReplicas and standbyReplicas, got replicas %d", replicas)
+	}
+	// router.epp.haMode selects the workload kind and leader election. The StatefulSet modes
+	// size themselves and reject any other router.epp.replicas.
+	eppValues := map[string]any{
+		"image": imageValues, "replicas": replicas,
+		"pluginsCustomConfig": map[string]string{"epp-config.yaml": plugins},
+	}
+	switch {
+	case cfg.HAMode != "":
+		eppValues["haMode"] = string(cfg.HAMode)
+	case cfg.PriorityRouting != nil:
+		eppValues["haMode"] = string(HAModePriorityRouting)
+	case replicas > 1:
+		eppValues["haMode"] = string(HAModeLeaderElected)
+	}
+	if cfg.PriorityRouting != nil {
+		// The chart takes router.epp.replicas only as 1 under this mode.
+		eppValues["replicas"] = 1
+	}
+	if !cfg.EPPDrain {
+		eppValues["lifecycle"] = map[string]any{}
+		eppValues["flags"] = map[string]any{"drain-timeout": "0"}
+	}
 	routerValues := map[string]any{
 		"modelServers": map[string]any{"matchLabels": cfg.PodSelector, "targetPorts": ports},
-		"epp": map[string]any{
-			"image": imageValues, "replicas": replicas,
-			"pluginsCustomConfig": map[string]string{"epp-config.yaml": plugins},
-		},
+		"epp":          eppValues,
 	}
 	proxyValues := map[string]any{}
 	if cfg.ProxyMode != "" {
@@ -225,6 +305,12 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	}
 	if cfg.HealthCheckNoTrafficInterval != "" {
 		proxyValues["healthCheckNoTrafficInterval"] = cfg.HealthCheckNoTrafficInterval
+	}
+	if pr := cfg.PriorityRouting; pr != nil {
+		proxyValues["priorityRouting"] = map[string]any{
+			"primaryReplicas": pr.PrimaryReplicas,
+			"standbyReplicas": pr.StandbyReplicas,
+		}
 	}
 	if len(proxyValues) > 0 {
 		routerValues["proxy"] = proxyValues
@@ -252,13 +338,19 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	router := &Router{objects: objects, cfg: cfg}
 	for _, obj := range objects {
 		switch obj.GetKind() {
-		case "Deployment":
+		// The chart renders the EPP as a StatefulSet for priorityRouting or
+		// gkePreferredBackends and the proxy as a Deployment, so the proxy
+		// selector still discriminates.
+		case testutils.KindDeployment, testutils.KindStatefulSet:
 			if err := testutils.ApplyDeploymentOverrides(obj, cfg.DeploymentOverrides); err != nil {
-				return nil, fmt.Errorf("apply deployment overrides to %s: %w", obj.GetName(), err)
+				return nil, fmt.Errorf("apply deployment overrides to %s %s: %w", obj.GetKind(), obj.GetName(), err)
 			}
 			selector, _, err := unstructured.NestedStringMap(obj.Object, "spec", "selector", "matchLabels")
 			if err != nil {
 				return nil, err
+			}
+			if len(selector) == 0 {
+				return nil, fmt.Errorf("%s %s has no spec.selector.matchLabels", obj.GetKind(), obj.GetName())
 			}
 			if _, isProxy := selector[proxySelectorKey]; isProxy {
 				if router.ProxySelector != nil {
@@ -272,9 +364,17 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 				continue
 			}
 			if router.Selector != nil {
-				return nil, errors.New("standalone chart must have one EPP Deployment")
+				return nil, errors.New("standalone chart must have one EPP workload")
 			}
-			router.Selector, router.eppDeployment = selector, obj.GetName()
+			eppReplicas, found, err := unstructured.NestedInt64(obj.Object, "spec", "replicas")
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				eppReplicas = 1
+			}
+			router.Selector, router.eppWorkload, router.eppWorkloadKind = selector, obj.GetName(), obj.GetKind()
+			router.eppReplicas = int(eppReplicas)
 		case "InferencePool":
 			router.PoolName = obj.GetName()
 		}
@@ -318,8 +418,8 @@ func imageValues(image string) (map[string]string, error) {
 // service mode HTTP goes to the proxy Pods and metrics to the EPP Pods, so each
 // gets its own Service.
 func (r *Router) accessServices(namespace string, httpPort, metricsPort int) []*corev1.Service {
-	httpServicePort := corev1.ServicePort{Name: "http", Port: 8081, TargetPort: intstr.FromInt32(8081), NodePort: int32(httpPort)}          //#nosec G115 -- test-controlled port, always small
-	metricsServicePort := corev1.ServicePort{Name: "metrics", Port: 9090, TargetPort: intstr.FromInt32(9090), NodePort: int32(metricsPort)} //#nosec G115 -- test-controlled port, always small
+	httpServicePort := corev1.ServicePort{Name: "http", Port: 8081, TargetPort: intstr.FromInt32(8081), NodePort: int32(httpPort)}                              //#nosec G115 -- test-controlled port, always small
+	metricsServicePort := corev1.ServicePort{Name: "metrics", Port: EPPMetricsPort, TargetPort: intstr.FromInt32(EPPMetricsPort), NodePort: int32(metricsPort)} //#nosec G115 -- test-controlled port, always small
 	if r.ProxySelector == nil {
 		return []*corev1.Service{accessService(namespace, "router-access", r.Selector, httpServicePort, metricsServicePort)}
 	}

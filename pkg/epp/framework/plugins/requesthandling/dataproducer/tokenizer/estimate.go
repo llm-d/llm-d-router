@@ -236,6 +236,24 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 		b.mmSalt = mmKwargsSalt(body.Payload)
 	}
 
+	tp, err := b.estimate(ctx, body)
+	if err != nil || !hasTruncatePromptTokens(body) {
+		return tp, err
+	}
+	// vLLM truncates the prompt when truncate_prompt_tokens is set, and only a
+	// render yields the tokens it keeps, so drop the estimated tokens. The
+	// multimodal features and prompt boundaries are kept so consumers still see
+	// the media items of each prompt.
+	if !hasMultiModalFeatures(tp) {
+		return nil, errUnsupportedBody
+	}
+	for i := range tp.Prompts {
+		tp.Prompts[i].TokenIDs = nil
+	}
+	return tp, nil
+}
+
+func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
 	// Pre-tokenized inputs are already real tokens; pass them through unchanged
 	// rather than byte-estimating. Token-ID inputs are valid for generate,
 	// /v1/completions, and /v1/embeddings.
@@ -842,8 +860,8 @@ func (b estimateBackend) appendResponsesInput(p *tokenPacker, features []fwkrequ
 // appendResponsesItem flattens one Input item. An item shaped like a plain chat
 // message ({"role": ..., "content": ...}, with an optional "type": "message")
 // flattens through content. function_call, function_call_output, and reasoning
-// items flatten their own text-bearing fields rather than contributing
-// nothing: an agentic Responses turn is mostly these item types, and
+// items contribute their text fields. Tool outputs also contribute images.
+// An agentic Responses turn is mostly these item types, and
 // undercounting their length feeds a too-short estimate into the P/D
 // disaggregation decider, context-length admission, and prefix-hash scoring,
 // all of which read this backend's token count. An item of any other type
@@ -876,7 +894,7 @@ func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkreque
 			}
 		}
 	case responsesItemTypeFunctionCallOutput:
-		appendResponsesOutputText(p, m["output"])
+		return b.appendResponsesOutput(p, features, m["output"])
 	case responsesItemTypeReasoning:
 		if hasNonEmptyResponsesField(m["encrypted_content"]) || hasNonEmptyResponsesField(m["content"]) {
 			p.nonCalibratable = true
@@ -904,10 +922,9 @@ func hasNonEmptyResponsesField(v any) bool {
 	}
 }
 
-// appendResponsesOutputText flattens a function_call_output item's "output"
-// field: a plain string, or an array of content parts shaped like
-// {"type": "output_text", "text": ...}.
-func appendResponsesOutputText(p *tokenPacker, output any) {
+// appendResponsesOutput handles a tool result as a string or an array of parts.
+// Tool results can carry untyped text parts that the message content handler skips.
+func (b estimateBackend) appendResponsesOutput(p *tokenPacker, features []fwkrequest.MultiModalFeature, output any) []fwkrequest.MultiModalFeature {
 	switch v := output.(type) {
 	case nil:
 	case string:
@@ -920,6 +937,10 @@ func appendResponsesOutputText(p *tokenPacker, output any) {
 				continue
 			}
 			partType, typeOK := m["type"].(string)
+			if partType == reqcommon.PartTypeInputImage {
+				features = b.appendResponsesContentPart(p, features, m)
+				continue
+			}
 			text, textOK := m["text"].(string)
 			if textOK {
 				p.WriteString(text)
@@ -931,6 +952,7 @@ func appendResponsesOutputText(p *tokenPacker, output any) {
 	default:
 		p.nonCalibratable = true
 	}
+	return features
 }
 
 // appendResponsesSummaryText flattens a reasoning item's "summary" field: an
@@ -998,7 +1020,7 @@ func (b estimateBackend) appendResponsesContentPart(p *tokenPacker, features []f
 		} else {
 			p.nonCalibratable = true
 		}
-	case "input_image":
+	case reqcommon.PartTypeInputImage:
 		p.nonCalibratable = true
 		if url, ok := m["image_url"].(string); ok && url != "" {
 			features = appendMMAsset(p, features, reqcommon.ModalityImage, url, b.img.placeholderCount(url))

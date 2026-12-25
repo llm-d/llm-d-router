@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
@@ -520,6 +522,72 @@ func TestNixlHealthPDDecider_ConcurrentRequests(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// pausingEndpoint pauses the first Get after pause is set, once the value is
+// read, until resume is closed. The decider must read through it outside its
+// lock, or the other request in the test waits on that lock forever.
+type pausingEndpoint struct {
+	scheduling.Endpoint
+	pause  atomic.Bool
+	read   chan struct{}
+	resume chan struct{}
+}
+
+func (e *pausingEndpoint) Get(key plugin.DataKey) (fwkdl.Cloneable, bool) {
+	value, ok := e.Endpoint.Get(key)
+	if e.pause.CompareAndSwap(true, false) {
+		close(e.read)
+		<-e.resume
+	}
+	return value, ok
+}
+
+// A request that read the counter before a scrape can reach the decider after
+// another request recorded the scraped value. Only a counter that went down in
+// a newer scrape is a restart. Each request gets its own endpoint over the
+// shared attributes, as the director builds them.
+func TestNixlHealthPDDecider_StaleCounterRead(t *testing.T) {
+	tests := []struct {
+		name string
+		// scraped is the counter of the scrape that lands while the first
+		// request holds the value 1000.
+		scraped float64
+		allow   bool
+	}{
+		{name: "newer_scrape_reports_one_failure", scraped: 1001, allow: true},
+		{name: "newer_scrape_reports_a_restart", scraped: 6, allow: false},
+		{name: "newer_scrape_reports_a_restart_below_the_threshold", scraped: 2, allow: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			d, clock := newTestNixlHealthDecider(t, &countingPDDecider{allow: true}, nixlHealthConfig(5))
+			meta := &fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "default", Name: "pod1"}, Address: "10.0.0.1", Port: testPodPort}
+			live := fwkdl.NewAttributes()
+			endpoint := func() scheduling.Endpoint { return scheduling.NewEndpointFromSnapshot(meta, fwkdl.NewMetrics(), live) }
+			scrape := func(value float64) {
+				live.Put(attrmetrics.NixlFailedTransfersDataKey, attrmetrics.ScalarMetricValue(value))
+			}
+			req := completionsRequest(testLongPrompt)
+			scrape(1000)
+			require.True(t, d.disaggregate(ctx, req, endpoint()), "baseline")
+
+			clock.Step(time.Second)
+			slow := &pausingEndpoint{Endpoint: endpoint(), read: make(chan struct{}), resume: make(chan struct{})}
+			slow.pause.Store(true)
+			stale := make(chan bool)
+			go func() { stale <- d.disaggregate(ctx, req, slow) }()
+			<-slow.read
+			scrape(tt.scraped)
+			assert.Equal(t, tt.allow, d.disaggregate(ctx, req, endpoint()), "the request that read %v", tt.scraped)
+			close(slow.resume)
+			assert.Equal(t, tt.allow, <-stale, "the request that read 1000")
+
+			clock.Step(time.Second)
+			assert.Equal(t, tt.allow, d.disaggregate(ctx, req, endpoint()), "the next request")
+		})
+	}
 }
 
 func TestNixlHealthPDDecider_DataDeclarations(t *testing.T) {

@@ -85,7 +85,6 @@ type Config struct {
 	// EnableEviction enables demand-driven in-flight eviction: when higher-priority requests are
 	// blocked by pool saturation, lower-priority in-flight requests may be terminated to reclaim
 	// capacity. Requires the eviction plumbing to be wired (see Deps.InFlightEvictor).
-	// See docs/flow-control-eviction.md.
 	// Optional: Defaults to false.
 	EnableEviction bool
 

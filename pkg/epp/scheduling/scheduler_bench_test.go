@@ -139,13 +139,13 @@ func makeBenchmarkEndpoints(n int) []fwksched.Endpoint {
 			&fwkdl.EndpointMetadata{
 				ID: k8stypes.NamespacedName{Name: fmt.Sprintf("pod%d", i)},
 			},
-			&fwkdl.Metrics{
+			scrapedMetrics(&fwkdl.Metrics{
 				WaitingQueueSize:    i % 8,              // 0..7
 				KVCacheUsagePercent: float64(i%10) / 10, // 0.0..0.9
 				MaxActiveModels:     2,
 				ActiveModels:        active,
 				UpdateTime:          scrapedAt,
-			},
+			}),
 			fwkdl.NewAttributes(),
 		)
 	}
