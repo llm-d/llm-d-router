@@ -10,6 +10,7 @@
   - [Ordering contract](#ordering-contract)
   - [PeerStore](#peerstore)
 - [In-tree plugin: k8s-peer-discovery](#in-tree-plugin-k8s-peer-discovery)
+- [In-tree plugin: dns-peer-discovery](#in-tree-plugin-dns-peer-discovery)
 - [Selecting a peer discovery plugin in the EPP config](#selecting-a-peer-discovery-plugin-in-the-epp-config)
 - [Writing a peer discovery plugin](#writing-a-peer-discovery-plugin)
 
@@ -201,6 +202,30 @@ dataLayer:
     peers:
       pluginRef: peer-disc
 ```
+
+---
+
+## In-tree plugin: dns-peer-discovery
+
+The `dns-peer-discovery` plugin
+(`pkg/epp/framework/plugins/datalayer/discovery/dnspeer`) resolves a DNS name
+that has one address per EPP replica, every 5 seconds. It needs no access to the
+Kubernetes API. The peers are the addresses in the last answer, without this
+replica's own. A failed lookup keeps the peer set.
+
+In Kubernetes, point it at a headless Service (`clusterIP: None`) that selects
+the EPP Pods. Set `publishNotReadyAddresses: true` on that Service for
+leader-elected standby replicas, which are not `Ready`.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `hostname` | `string` | yes | DNS name of the EPP replicas, e.g. `my-epp-peers.my-namespace.svc.cluster.local`. |
+| `port` | `string` | yes | Port peer replicas listen on for state sync, in the range 1 through 65535. |
+
+`POD_IP` must hold the IP address of this replica (`status.podIP` in the
+Downward API); `Start` fails without it. The plugin looks up addresses of the
+same IP family and reports the address as `SelfID`. A replica that leaves stays
+in the peer set for up to the TTL of its DNS record plus 5 seconds.
 
 ---
 
