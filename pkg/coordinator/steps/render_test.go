@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -1020,6 +1021,134 @@ func TestRenderStep_CompletionsTextPrompt_CallsRender(t *testing.T) {
 	}
 	if len(promptTokens) != 3 || promptTokens[0] != 1 {
 		t.Fatalf("unexpected prompt tokens: %v", promptTokens)
+	}
+}
+
+func TestRenderStep_CompletionsTextPrompt_PreservesPrompt(t *testing.T) {
+	for _, tc := range wireCompletionsPromptCases() {
+		promptText, isString := tc.prompt.(string)
+		if !isString || len(tc.tokens) == 0 {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != reqcommon.PathCompletions+"/render" {
+					t.Errorf("unexpected path: %s", r.URL.Path)
+				}
+				calls.Add(1)
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"token_ids": tc.tokens},
+				})
+			}))
+			defer server.Close()
+
+			step, err := NewRenderStep(nil, map[string]any{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			step.(*RenderStep).SetServiceAddress(server.URL)
+
+			body := map[string]any{"model": "test", reqcommon.FieldPrompt: promptText}
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				Body:         body,
+			}
+
+			if err := step.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("render calls = %d, want 1", got)
+			}
+			if !slices.Equal(reqCtx.TokenIDs, tc.tokens) {
+				t.Fatalf("TokenIDs = %v, want %v", reqCtx.TokenIDs, tc.tokens)
+			}
+			if tc.wantForward {
+				got, ok := reqCtx.Body[reqcommon.FieldPrompt].([]uint32)
+				if !ok || !slices.Equal(got, tc.tokens) {
+					t.Fatalf("prompt = %#v, want []uint32 %v", reqCtx.Body[reqcommon.FieldPrompt], tc.tokens)
+				}
+				return
+			}
+			got, ok := reqCtx.Body[reqcommon.FieldPrompt].(string)
+			if !ok || got != promptText {
+				t.Fatalf("prompt = %#v, want %q", reqCtx.Body[reqcommon.FieldPrompt], promptText)
+			}
+		})
+	}
+}
+
+func TestRenderStep_CompletionsTokenArray_EchoTrueSkipsRender(t *testing.T) {
+	var calls atomic.Int32
+	server := renderStubCountingCalls(t, &calls)
+
+	step, err := NewRenderStep(nil, map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.(*RenderStep).SetServiceAddress(server.URL)
+
+	origPrompt := []any{float64(4), float64(5)}
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathCompletions,
+		Body: map[string]any{
+			"model":               "test",
+			reqcommon.FieldPrompt: origPrompt,
+			reqcommon.FieldEcho:   true,
+		},
+	}
+
+	if err := step.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("render calls = %d, want 0", got)
+	}
+	if !slices.Equal(reqCtx.TokenIDs, []uint32{4, 5}) {
+		t.Fatalf("TokenIDs = %v, want [4 5]", reqCtx.TokenIDs)
+	}
+	got, ok := reqCtx.Body[reqcommon.FieldPrompt].([]any)
+	if !ok || !slices.Equal(got, origPrompt) {
+		t.Fatalf("prompt = %#v, want %#v", reqCtx.Body[reqcommon.FieldPrompt], origPrompt)
+	}
+}
+
+func TestRenderStep_CompletionsEcho_EnforcesMaxTotalTokens(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"token_ids": []int{1, 2, 3, 4, 5}},
+		})
+	}))
+	defer server.Close()
+
+	step, err := NewRenderStep(nil, map[string]any{"max_total_tokens": 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.(*RenderStep).SetServiceAddress(server.URL)
+
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathCompletions,
+		Body: map[string]any{
+			"model":               "test",
+			reqcommon.FieldPrompt: "hello",
+			reqcommon.FieldEcho:   true,
+		},
+	}
+
+	err = step.Execute(t.Context(), reqCtx)
+	if !errors.Is(err, pipeline.ErrBadRequest) {
+		t.Fatalf("err = %v, want ErrBadRequest", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("render calls = %d, want 1", got)
+	}
+	if got := reqCtx.Body[reqcommon.FieldPrompt]; got != "hello" {
+		t.Fatalf("prompt = %#v, want %q", got, "hello")
 	}
 }
 

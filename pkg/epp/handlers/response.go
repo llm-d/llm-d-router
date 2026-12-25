@@ -18,8 +18,6 @@ limitations under the License.
 package handlers
 
 import (
-	"context"
-
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr"
@@ -29,7 +27,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
-	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
 type responseHeaderMeta struct {
@@ -37,7 +34,7 @@ type responseHeaderMeta struct {
 	hasGRPCStatus bool
 }
 
-func (in *inboundResponse) populate(r *requestcontrol.Response, resp *extProcPb.ProcessingRequest_ResponseHeaders, traceLogger logr.Logger) responseHeaderMeta {
+func (in *inboundResponse) populate(resp *extProcPb.ProcessingRequest_ResponseHeaders, traceLogger logr.Logger) responseHeaderMeta {
 	var meta responseHeaderMeta
 	if in.populated {
 		return meta
@@ -46,13 +43,6 @@ func (in *inboundResponse) populate(r *requestcontrol.Response, resp *extProcPb.
 	var rawHeaders []*configPb.HeaderValue
 	if resp != nil {
 		rawHeaders = resp.ResponseHeaders.GetHeaders().GetHeaders()
-	}
-	if r != nil {
-		if len(r.Headers) == 0 {
-			r.Headers = make(map[string]string, len(rawHeaders))
-		} else {
-			clear(r.Headers)
-		}
 	}
 	in.headers = make(map[string]string, len(rawHeaders))
 	in.duplicates = nil
@@ -66,9 +56,6 @@ func (in *inboundResponse) populate(r *requestcontrol.Response, resp *extProcPb.
 			traceLogger.Info("header", "key", header.Key, "value", val)
 		}
 		prevLen := len(in.headers)
-		if r != nil {
-			r.Headers[header.Key] = val
-		}
 		in.headers[header.Key] = val
 		if len(in.headers) == prevLen {
 			if in.duplicates == nil {
@@ -82,34 +69,6 @@ func (in *inboundResponse) populate(r *requestcontrol.Response, resp *extProcPb.
 		}
 	}
 	return meta
-}
-
-func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *RequestContext, resp *extProcPb.ProcessingRequest_ResponseHeaders) *RequestContext {
-	var meta responseHeaderMeta
-	if !reqCtx.respInbound.populated {
-		meta = reqCtx.respInbound.populate(reqCtx.Response, resp, logr.Discard())
-	}
-	sess := reqCtx.ensureSession(ctx, s)
-	var reqMeta map[string]any
-	if reqCtx.Request != nil {
-		reqMeta = reqCtx.Request.Metadata
-	}
-	sess.OnResponseHeaders(ctx, engine.ResponseHeadersInput{
-		Headers:       reqCtx.respInbound.headers,
-		Duplicates:    reqCtx.respInbound.duplicates,
-		GRPCStatus:    meta.grpcStatus,
-		HasGRPCStatus: meta.hasGRPCStatus,
-		Metadata:      reqMeta,
-	})
-	reqCtx.RequestContext = sess.RequestContext
-	return reqCtx
-}
-
-func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *RequestContext, responseBytes []byte, endOfStream bool) *RequestContext {
-	sess := reqCtx.ensureSession(ctx, s)
-	sess.HandleResponseBody(ctx, responseBytes, endOfStream)
-	reqCtx.RequestContext = sess.RequestContext
-	return reqCtx
 }
 
 func actionToResponseHeaderResponse(action engine.ResponseHeaderAction) *extProcPb.ProcessingResponse {
@@ -126,28 +85,6 @@ func actionToResponseHeaderResponse(action engine.ResponseHeaderAction) *extProc
 		},
 		DynamicMetadata: action.DynamicMetadata,
 	}
-}
-
-func (s *StreamingServer) generateResponseHeaderResponse(reqCtx *RequestContext) *extProcPb.ProcessingResponse {
-	sess := reqCtx.ensureSession(context.Background(), s)
-	mutations := sess.BuildResponseHeaderMutations(reqCtx.respInbound.headers, reqCtx.respInbound.duplicates)
-	return &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_ResponseHeaders{
-			ResponseHeaders: &extProcPb.HeadersResponse{
-				Response: &extProcPb.CommonResponse{
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders:    envoy.GenerateHeadersMutation(mutations.Set),
-						RemoveHeaders: mutations.Remove,
-					},
-				},
-			},
-		},
-	}
-}
-
-func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*configPb.HeaderValueOption {
-	sess := reqCtx.ensureSession(context.Background(), s)
-	return envoy.GenerateHeadersMutation(sess.BuildResponseHeaderMutations(reqCtx.respInbound.headers, reqCtx.respInbound.duplicates).Set)
 }
 
 func generateResponseBodyResponses(responseBodyBytes []byte, setEoS bool, dynamicMetadata *structpb.Struct) []*extProcPb.ProcessingResponse {

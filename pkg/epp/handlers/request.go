@@ -18,41 +18,29 @@ limitations under the License.
 package handlers
 
 import (
-	"context"
-	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 
-	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
-	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
-	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
-func (in *inboundRequest) populate(r *requestcontrol.Request, req *extProcPb.ProcessingRequest_RequestHeaders) {
+func (in *inboundRequest) populate(req *extProcPb.ProcessingRequest_RequestHeaders) {
 	if in.populated {
 		return
 	}
 	in.populated = true
 	if req == nil || req.RequestHeaders == nil || req.RequestHeaders.Headers == nil {
-		if r != nil && r.Headers == nil {
-			r.Headers = make(map[string]string)
-		}
 		return
 	}
 
 	rawHeaders := req.RequestHeaders.Headers.Headers
-	if r != nil && len(r.Headers) == 0 {
-		r.Headers = make(map[string]string, len(rawHeaders))
-	}
 	in.headers = make(map[string]string, len(rawHeaders))
 
 	toWebSocket := false
@@ -94,9 +82,6 @@ func (in *inboundRequest) populate(r *requestcontrol.Request, req *extProcPb.Pro
 			continue
 		}
 		prevLen := len(in.headers)
-		if r != nil {
-			r.Headers[key] = val
-		}
 		in.headers[key] = val
 		if len(in.headers) == prevLen {
 			if in.duplicates == nil {
@@ -125,53 +110,9 @@ func (in *inboundRequest) toEngineInput(endOfStream bool) engine.RequestHeadersI
 		HasBody:      !endOfStream,
 		IsWebSocket:  in.webSocketUpgrade,
 		IsGRPC:       isGRPC,
-	}
-}
 
-func (s *StreamingServer) checkRequestBodyHeaderLimits(headers map[string]string) error {
-	if s.maxRequestBodySize <= 0 && s.requestBodyBudget == nil {
-		return nil
+		OmitRoutingTargets: true,
 	}
-	if cl, ok := headers["content-length"]; ok {
-		if n, parseErr := strconv.ParseInt(strings.TrimSpace(cl), 10, 64); parseErr == nil {
-			if n == 0 {
-				return nil
-			}
-			if s.maxRequestBodySize > 0 && n > int64(s.maxRequestBodySize) {
-				return errcommon.Error{
-					Code: errcommon.PayloadTooLarge,
-					Msg:  fmt.Sprintf("request body exceeds the %d-byte limit", s.maxRequestBodySize),
-				}
-			}
-			if s.requestBodyBudget != nil && n > 0 && !s.requestBodyBudget.CanFit(n) {
-				return engine.RejectRequestBodyBudget()
-			}
-		}
-	}
-	if s.requestBodyBudget != nil && s.requestBodyBudget.IsFull() {
-		return engine.RejectRequestBodyBudget()
-	}
-	return nil
-}
-
-func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) error {
-	if req == nil {
-		return nil
-	}
-	reqCtx.reqInbound.populate(reqCtx.Request, req)
-	sess := reqCtx.ensureSession(ctx, s)
-	action, err := sess.HandleRequestHeadersWithoutSpan(ctx, reqCtx.reqInbound.toEngineInput(req.RequestHeaders.GetEndOfStream()))
-	reqCtx.RequestContext = sess.RequestContext
-	if err != nil {
-		return err
-	}
-	if !action.NeedBody && action.Decision != nil {
-		applyHeaderDecision(&reqCtx.streamState, action.Decision)
-		reqCtx.reqInbound.headers = nil
-		reqCtx.reqInbound.duplicates = nil
-		return nil
-	}
-	return s.checkRequestBodyHeaderLimits(reqCtx.Request.Headers)
 }
 
 func applyHeaderDecision(st *streamState, decision *engine.RoutingDecision) {
@@ -185,22 +126,6 @@ func applyHeaderDecision(st *streamState, decision *engine.RoutingDecision) {
 			st.requestState = requestResponseProcessingSkipped
 		}
 	}
-}
-
-func (s *StreamingServer) fallbackToRandomEndpoint(ctx context.Context, reqCtx *RequestContext, requestSize int) error {
-	sess := reqCtx.ensureSession(ctx, s)
-	decision, err := sess.FallbackToRandomEndpoint(ctx, requestSize)
-	reqCtx.RequestContext = sess.RequestContext
-	if err != nil {
-		return err
-	}
-	reqCtx.reqHeaderResp = decisionToRequestHeaderResponse(&decision)
-	reqCtx.reqInbound.headers = nil
-	reqCtx.reqInbound.duplicates = nil
-	if requestSize > 0 {
-		reqCtx.reqBodyResp = envoy.GenerateRequestBodyResponses(reqCtx.Request.RawBody, true)
-	}
-	return nil
 }
 
 func decisionToRequestHeaderResponse(decision *engine.RoutingDecision) *extProcPb.ProcessingResponse {
@@ -218,28 +143,4 @@ func decisionToRequestHeaderResponse(decision *engine.RoutingDecision) *extProcP
 		},
 		DynamicMetadata: decision.DynamicMetadata,
 	}
-}
-
-func (s *StreamingServer) generateRequestHeaderResponse(ctx context.Context, reqCtx *RequestContext) *extProcPb.ProcessingResponse {
-	sess := reqCtx.ensureSession(ctx, s)
-	mutations := sess.BuildRequestHeaderMutations(ctx, reqCtx.reqInbound.headers, reqCtx.reqInbound.duplicates)
-	return &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_RequestHeaders{
-			RequestHeaders: &extProcPb.HeadersResponse{
-				Response: &extProcPb.CommonResponse{
-					ClearRouteCache: true,
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders:    envoy.GenerateHeadersMutation(mutations.Set),
-						RemoveHeaders: mutations.Remove,
-					},
-				},
-			},
-		},
-		DynamicMetadata: sess.BuildRequestDynamicMetadata(),
-	}
-}
-
-func (s *StreamingServer) generateHeaders(ctx context.Context, reqCtx *RequestContext) []*configPb.HeaderValueOption {
-	sess := reqCtx.ensureSession(ctx, s)
-	return envoy.GenerateHeadersMutation(sess.BuildRequestHeaderMutations(ctx, reqCtx.reqInbound.headers, reqCtx.reqInbound.duplicates).Set)
 }

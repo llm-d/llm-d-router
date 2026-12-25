@@ -18,10 +18,12 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -197,6 +199,41 @@ func TestConfigFileRejectsFailedReloads(t *testing.T) {
 	}
 }
 
+// reloadTestKnob is a Reconfigurable plugin whose level changes on reload.
+type reloadTestKnob struct {
+	level atomic.Int64
+}
+
+func (k *reloadTestKnob) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "reload-test-knob", Name: "knob"}
+}
+
+func (k *reloadTestKnob) PrepareReconfigure(parameters *json.Decoder) (func(), error) {
+	var p struct {
+		Level int64 `json:"level"`
+	}
+	if err := parameters.Decode(&p); err != nil {
+		return nil, err
+	}
+	return func() { k.level.Store(p.Level) }, nil
+}
+
+// TestConfigFileReloadAppliesReconfigurablePlugin checks that the watcher
+// applies a Reconfigurable plugin's new parameters along with the scheduler.
+func TestConfigFileReloadAppliesReconfigurablePlugin(t *testing.T) {
+	configText := strings.Replace(reloadTestConfig, "- name: handler\n",
+		"- name: knob\n  type: reload-test-knob\n  parameters:\n    level: 1\n- name: handler\n", 1)
+	knob := &reloadTestKnob{}
+	knob.level.Store(1)
+	r, path, _ := runConfigWatcherWithConfig(t, configText, map[string]fwkplugin.Plugin{"knob": knob})
+
+	candidate := strings.Replace(configText, "level: 1", "level: 7", 1)
+	require.NoError(t, os.WriteFile(path+".new", []byte(candidate), 0o600))
+	require.NoError(t, os.Rename(path+".new", path))
+	require.Eventually(t, func() bool { return r.reloadableScheduler.Generation() == 2 }, 3*time.Second, 10*time.Millisecond)
+	require.Equal(t, int64(7), knob.level.Load())
+}
+
 func reloadCounter(t *testing.T, result string) float64 {
 	t.Helper()
 	families, err := ctrlmetrics.Registry.Gather()
@@ -218,9 +255,16 @@ func reloadCounter(t *testing.T, result string) float64 {
 
 func runConfigWatcherForTest(t *testing.T) (*Runner, string, func() string) {
 	t.Helper()
+	return runConfigWatcherWithConfig(t, reloadTestConfig, nil)
+}
+
+// runConfigWatcherWithConfig starts the watcher on configText, with extra
+// plugins registered in the handle by name.
+func runConfigWatcherWithConfig(t *testing.T, configText string, extra map[string]fwkplugin.Plugin) (*Runner, string, func() string) {
+	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte(reloadTestConfig), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte(configText), 0o600))
 
 	watchReady := make(chan struct{})
 	logger := funcr.New(func(_, args string) {
@@ -229,7 +273,7 @@ func runConfigWatcherForTest(t *testing.T) (*Runner, string, func() string) {
 		}
 	}, funcr.Options{})
 	ctx := log.IntoContext(t.Context(), logger)
-	r, opts, selectedEndpoint := newConfigWatcherTestRunner(ctx, t, path)
+	r, opts, selectedEndpoint := newConfigWatcherTestRunnerWithConfig(ctx, t, path, configText, extra)
 	done := make(chan error, 1)
 	go func() {
 		done <- r.runConfigWatcher(ctx, opts)
@@ -252,7 +296,13 @@ func runConfigWatcherForTest(t *testing.T) (*Runner, string, func() string) {
 
 func newConfigWatcherTestRunner(ctx context.Context, t *testing.T, path string) (*Runner, *runserver.Options, func() string) {
 	t.Helper()
-	startup, _, err := loader.LoadRawConfig([]byte(reloadTestConfig), logging.NewTestLogger())
+	return newConfigWatcherTestRunnerWithConfig(ctx, t, path, reloadTestConfig, nil)
+}
+
+func newConfigWatcherTestRunnerWithConfig(ctx context.Context, t *testing.T, path, configText string,
+	extra map[string]fwkplugin.Plugin) (*Runner, *runserver.Options, func() string) {
+	t.Helper()
+	startup, _, err := loader.LoadRawConfig([]byte(configText), logging.NewTestLogger())
 	require.NoError(t, err)
 	pickerA := &reloadTestPicker{name: "picker-a", target: "endpoint-a"}
 	pickerB := &reloadTestPicker{name: "picker-b", target: "endpoint-b"}
@@ -261,6 +311,9 @@ func newConfigWatcherTestRunner(ctx context.Context, t *testing.T, path string) 
 	handle.AddPlugin("picker-b", pickerB)
 	profileHandler := single.NewSingleProfileHandler()
 	handle.AddPlugin("handler", profileHandler)
+	for name, plugin := range extra {
+		handle.AddPlugin(name, plugin)
+	}
 	initialProfile := scheduling.NewSchedulerProfile().WithPicker(pickerA)
 	recorder := decisionhistory.NewRecorder(8, 1)
 	initial := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(profileHandler,
@@ -268,7 +321,7 @@ func newConfigWatcherTestRunner(ctx context.Context, t *testing.T, path string) 
 	r := &Runner{
 		rawConfig:           startup,
 		startupSourceConfig: startup.DeepCopy(),
-		startupConfigBytes:  []byte(reloadTestConfig),
+		startupConfigBytes:  []byte(configText),
 		PluginHandle:        handle,
 		decisionRecorder:    recorder,
 	}

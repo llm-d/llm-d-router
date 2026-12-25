@@ -95,8 +95,8 @@ func (s blockScope) podScope() podScope {
 // matched by a remove when the engine evicts the block (vLLM's offload tracker
 // pops on eviction and emits BlockRemoved), so the map tracks the engine's
 // offload-pool capacity and drains in steady state; an entry is also reclaimed
-// the moment its count returns to zero, and clear() drops a whole pod on
-// AllBlocksCleared. The only growth paths are lost ZMQ removes or an
+// the moment its count returns to zero, and AllBlocksCleared drops a whole pod
+// or one tier of it. The only growth paths are lost ZMQ removes or an
 // index-internal eviction with no matching wire remove, both of which leave a
 // harmless over-estimate (see above) rather than a correctness error. This
 // mirrors the bounded-by-the-wire behavior of Dynamo's EventDedupFilter.
@@ -145,6 +145,19 @@ func (f *eventDedupFilter) trackStore(scope blockScope, blockHashes []uint64) {
 		counts[h]++
 	}
 	addHeldEntries(len(counts) - held)
+}
+
+// holds reports whether every page still has a store in this scope.
+func (f *eventDedupFilter) holds(scope blockScope, hashes []uint64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	counts := f.refs[scope.podIdentifier][scope.podScope()]
+	for _, hash := range hashes {
+		if counts[hash] == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // filterRemove decrements the reference count for each removed block hash and
@@ -225,6 +238,41 @@ func (f *eventDedupFilter) clear(podIdentifier string) {
 	}
 	delete(f.refs, podIdentifier)
 	addHeldEntries(-held)
+}
+
+// clearTier drops a pod's reference counts on one device tier, in lockstep with
+// the index's clear of that tier. With podWide, it returns the hashes that no
+// other scope of the pod references.
+func (f *eventDedupFilter) clearTier(podIdentifier, deviceTier string, podWide bool) (released []uint64) {
+	if f == nil {
+		return nil
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	pod := f.refs[podIdentifier]
+	var cleared []map[uint64]int
+	for ps, counts := range pod {
+		if ps.deviceTier == deviceTier {
+			cleared = append(cleared, counts)
+			delete(pod, ps)
+		}
+	}
+	if len(pod) == 0 {
+		delete(f.refs, podIdentifier)
+	}
+	for _, counts := range cleared {
+		addHeldEntries(-len(counts))
+		if !podWide {
+			continue
+		}
+		for h := range counts {
+			if !referenced(pod, h) {
+				released = append(released, h)
+			}
+		}
+	}
+	return released
 }
 
 // addHeldEntries adds a filter's change in held counts to the gauge. Each

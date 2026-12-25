@@ -108,6 +108,7 @@ func (s *fakeSyncer) GetOrSet(_ context.Context, _ fwkdl.StateKey, _ string, can
 // echoes the endpoint ID, so tests can assert routing to the right key.
 type fakeContributor struct {
 	key          fwkdl.StateKey
+	attribute    fwkplugin.DataKey
 	syncDisabled bool
 }
 
@@ -270,6 +271,7 @@ func (c fakeContributor) TypedName() fwkplugin.TypedName {
 func (c fakeContributor) CrossReplicaState() fwkdl.CrossReplicaSpec {
 	return fwkdl.CrossReplicaSpec{
 		StateKey:     c.key,
+		AttributeKey: c.attribute,
 		SyncDisabled: c.syncDisabled,
 		Read:         func(id string) fwkdl.Cloneable { return fakeCloneable{id: id} },
 		Aggregate:    func(values []any) any { return len(values) },
@@ -323,6 +325,19 @@ func TestStartCrossReplicaSync_ReturnsStartError(t *testing.T) {
 
 	err := r.StartCrossReplicaSync(context.Background())
 	require.ErrorContains(t, err, "address already in use")
+}
+
+func TestStartCrossReplicaSync_StartsSyncerWithoutContributors(t *testing.T) {
+	syncer := &startingSyncer{}
+	r := &Runtime{crossReplicaSyncer: syncer}
+	require.Nil(t, r.crossReplicaPub)
+
+	require.NoError(t, r.StartCrossReplicaSync(t.Context()))
+	assert.Equal(t, 1, syncer.started)
+
+	failing := &startingSyncer{startErr: errors.New("address already in use")}
+	rFail := &Runtime{crossReplicaSyncer: failing}
+	require.ErrorContains(t, rFail.StartCrossReplicaSync(t.Context()), "address already in use")
 }
 
 func TestCrossReplicaPublisher_PublishesForEndpoint(t *testing.T) {

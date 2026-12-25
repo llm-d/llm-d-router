@@ -2982,3 +2982,140 @@ var SglangService_ServiceDesc = grpc.ServiceDesc{
 	},
 	Metadata: "sglang/api/v1/service.proto",
 }
+
+const (
+	KvEvents_SubscribeKvEvents_FullMethodName = "/sglang.api.v1.KvEvents/SubscribeKvEvents"
+)
+
+// KvEventsClient is the client API for KvEvents service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// The scheduler's KV cache events (kv_events.proto), with the sequence
+// numbers of its ZMQ publisher.
+type KvEventsClient interface {
+	// Each Rust listener serves its own data-parallel rank's events.
+	//
+	// Batches arrive in increasing sequence-number order, each number at most
+	// once; a missed batch leaves a gap in the numbers, which the stream does
+	// not report. The stream is live only: it starts with the next batch the
+	// server forwards.
+	//
+	// Each batch is one message, however large; raise the client's receive
+	// limit above gRPC's default 4 MiB for long prompts.
+	//
+	// FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ,
+	// or its relay socket could not be set up (see the scheduler log).
+	// UNAVAILABLE: the relay stopped, or the server is shutting down.
+	SubscribeKvEvents(ctx context.Context, in *SubscribeKvEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[KvEventBatch], error)
+}
+
+type kvEventsClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewKvEventsClient(cc grpc.ClientConnInterface) KvEventsClient {
+	return &kvEventsClient{cc}
+}
+
+func (c *kvEventsClient) SubscribeKvEvents(ctx context.Context, in *SubscribeKvEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[KvEventBatch], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &KvEvents_ServiceDesc.Streams[0], KvEvents_SubscribeKvEvents_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SubscribeKvEventsRequest, KvEventBatch]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type KvEvents_SubscribeKvEventsClient = grpc.ServerStreamingClient[KvEventBatch]
+
+// KvEventsServer is the server API for KvEvents service.
+// All implementations must embed UnimplementedKvEventsServer
+// for forward compatibility.
+//
+// The scheduler's KV cache events (kv_events.proto), with the sequence
+// numbers of its ZMQ publisher.
+type KvEventsServer interface {
+	// Each Rust listener serves its own data-parallel rank's events.
+	//
+	// Batches arrive in increasing sequence-number order, each number at most
+	// once; a missed batch leaves a gap in the numbers, which the stream does
+	// not report. The stream is live only: it starts with the next batch the
+	// server forwards.
+	//
+	// Each batch is one message, however large; raise the client's receive
+	// limit above gRPC's default 4 MiB for long prompts.
+	//
+	// FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ,
+	// or its relay socket could not be set up (see the scheduler log).
+	// UNAVAILABLE: the relay stopped, or the server is shutting down.
+	SubscribeKvEvents(*SubscribeKvEventsRequest, grpc.ServerStreamingServer[KvEventBatch]) error
+	mustEmbedUnimplementedKvEventsServer()
+}
+
+// UnimplementedKvEventsServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedKvEventsServer struct{}
+
+func (UnimplementedKvEventsServer) SubscribeKvEvents(*SubscribeKvEventsRequest, grpc.ServerStreamingServer[KvEventBatch]) error {
+	return status.Errorf(codes.Unimplemented, "method SubscribeKvEvents not implemented")
+}
+func (UnimplementedKvEventsServer) mustEmbedUnimplementedKvEventsServer() {}
+func (UnimplementedKvEventsServer) testEmbeddedByValue()                  {}
+
+// UnsafeKvEventsServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to KvEventsServer will
+// result in compilation errors.
+type UnsafeKvEventsServer interface {
+	mustEmbedUnimplementedKvEventsServer()
+}
+
+func RegisterKvEventsServer(s grpc.ServiceRegistrar, srv KvEventsServer) {
+	// If the following call pancis, it indicates UnimplementedKvEventsServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&KvEvents_ServiceDesc, srv)
+}
+
+func _KvEvents_SubscribeKvEvents_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(SubscribeKvEventsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(KvEventsServer).SubscribeKvEvents(m, &grpc.GenericServerStream[SubscribeKvEventsRequest, KvEventBatch]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type KvEvents_SubscribeKvEventsServer = grpc.ServerStreamingServer[KvEventBatch]
+
+// KvEvents_ServiceDesc is the grpc.ServiceDesc for KvEvents service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var KvEvents_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "sglang.api.v1.KvEvents",
+	HandlerType: (*KvEventsServer)(nil),
+	Methods:     []grpc.MethodDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "SubscribeKvEvents",
+			Handler:       _KvEvents_SubscribeKvEvents_Handler,
+			ServerStreams: true,
+		},
+	},
+	Metadata: "sglang/api/v1/service.proto",
+}

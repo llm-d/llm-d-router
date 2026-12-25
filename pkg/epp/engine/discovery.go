@@ -19,7 +19,6 @@ package engine
 import (
 	"errors"
 	"fmt"
-	"os"
 	"regexp"
 
 	"k8s.io/apimachinery/pkg/labels"
@@ -228,7 +227,7 @@ type KubernetesDiscovery interface {
 // selected by cfg: inference-pool-discovery for PoolName and
 // static-selector-discovery for EndpointSelector.
 func NewKubernetesDiscovery(cfg *Config) (KubernetesDiscovery, error) {
-	gknn, err := extractGKNN(cfg.PoolName, cfg.PoolGroup, cfg.PoolNamespace, cfg.EndpointSelector)
+	gknn, err := extractGKNN(cfg.PoolName, cfg.PoolGroup, cfg.PoolNamespace, cfg.PodName, cfg.EndpointSelector)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +269,7 @@ func extractWorkloadName(podName string) (string, schema.GroupKind, error) {
 	return "", schema.GroupKind{}, fmt.Errorf("failed to parse a Deployment or StatefulSet name from pod name %s", podName)
 }
 
-func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector labels.Selector) (*common.GKNN, error) {
+func extractGKNN(poolName, poolGroup, poolNamespace, podName string, endpointSelector labels.Selector) (*common.GKNN, error) {
 	if poolName != "" {
 		resolvedPoolNamespace := ResolvePoolNamespace(poolNamespace)
 		poolNamespacedName := types.NamespacedName{
@@ -288,12 +287,12 @@ func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector lab
 	}
 
 	if endpointSelector != nil {
-		// --pool-name cannot be combined with --endpoint-selector, so POD_NAME
+		// pool-name cannot be combined with endpoint-selector, so PodName
 		// is the only way to name the EPP.
-		gknn, err := eppWorkloadGKNN(poolNamespace)
+		gknn, err := eppWorkloadGKNN(podName, poolNamespace)
 		if err != nil {
-			return nil, fmt.Errorf("%w; with --endpoint-selector the EPP is named after its Deployment or StatefulSet: "+
-				"run it as one and set POD_NAME from metadata.name with the Downward API", err)
+			return nil, fmt.Errorf("%w; with endpoint-selector the EPP is named after its Deployment or StatefulSet: "+
+				"run it as one and set PodName (or POD_NAME from metadata.name with the Downward API)", err)
 		}
 		return gknn, nil
 	}
@@ -301,16 +300,15 @@ func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector lab
 }
 
 // eppWorkloadGKNN identifies the EPP by its own Deployment or StatefulSet,
-// whose name is derived from the POD_NAME environment variable. Discovery that
-// serves no InferencePool uses it, so the leader election lease, metrics and
-// flow control scope use the name of the EPP workload. Callers add the hint
-// that fits their discovery mode to its errors.
-func eppWorkloadGKNN(poolNamespace string) (*common.GKNN, error) {
-	eppPodNameEnv := os.Getenv("POD_NAME")
-	if eppPodNameEnv == "" {
-		return nil, errors.New("failed to get environment variable POD_NAME")
+// whose name is derived from podName. Discovery that serves no InferencePool
+// uses it, so the leader election lease, metrics and flow control scope use
+// the name of the EPP workload. Callers add the hint that fits their discovery
+// mode to its errors.
+func eppWorkloadGKNN(podName, poolNamespace string) (*common.GKNN, error) {
+	if podName == "" {
+		return nil, errors.New("pod name is required to derive the EPP workload name")
 	}
-	eppName, kind, err := extractWorkloadName(eppPodNameEnv)
+	eppName, kind, err := extractWorkloadName(podName)
 	if err != nil {
 		return nil, err
 	}
@@ -324,28 +322,24 @@ func eppWorkloadGKNN(poolNamespace string) (*common.GKNN, error) {
 // supplies the endpoints. No InferencePool is read: poolName, when set, is a
 // logical name, as in file-discovery mode, so that replicas of different
 // workloads (such as a blue-green pair) share one name. Otherwise the name of
-// the EPP's Deployment or StatefulSet is derived from POD_NAME.
-func PluginDiscoveryGKNN(poolName, poolNamespace string) (*common.GKNN, error) {
+// the EPP's Deployment or StatefulSet is derived from podName.
+func PluginDiscoveryGKNN(poolName, poolNamespace, podName string) (*common.GKNN, error) {
 	if poolName != "" {
 		return &common.GKNN{
 			NamespacedName: types.NamespacedName{Namespace: ResolvePoolNamespace(poolNamespace), Name: poolName},
 		}, nil
 	}
-	gknn, err := eppWorkloadGKNN(poolNamespace)
+	gknn, err := eppWorkloadGKNN(podName, poolNamespace)
 	if err != nil {
-		return nil, fmt.Errorf("%w; set --pool-name to name the EPP", err)
+		return nil, fmt.Errorf("%w; set pool-name to name the EPP", err)
 	}
 	return gknn, nil
 }
 
-// ResolvePoolNamespace returns poolNamespace, or the NAMESPACE environment
-// variable, or DefaultPoolNamespace when both are empty.
+// ResolvePoolNamespace returns poolNamespace, or DefaultPoolNamespace when empty.
 func ResolvePoolNamespace(poolNamespace string) string {
 	if poolNamespace != "" {
 		return poolNamespace
-	}
-	if nsEnv := os.Getenv("NAMESPACE"); nsEnv != "" {
-		return nsEnv
 	}
 	return DefaultPoolNamespace
 }
@@ -353,6 +347,9 @@ func ResolvePoolNamespace(poolNamespace string) string {
 // ResolveEndpointDiscovery returns the discovery plugin identified by
 // rawConfig.DataLayer.Discovery.Endpoints.PluginRef from handle.
 func ResolveEndpointDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig) (fwkdl.EndpointDiscovery, error) {
+	if !endpointDiscoveryConfigured(rawConfig) {
+		return nil, errors.New("discovery: no endpoint discovery plugin configured")
+	}
 	ref := rawConfig.DataLayer.Discovery.Endpoints.PluginRef
 	p := handle.Plugin(ref)
 	if p == nil {

@@ -17,6 +17,7 @@ limitations under the License.
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -713,4 +714,190 @@ func TestSharedStorageStreamingProbeLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.flushBufferAndGoDirect())
 	require.Equal(t, comment+"\n\n", dst.Body.String())
+}
+
+// failingFlushWriter simulates a client connection whose Write fails when the
+// buffered prefix is flushed.
+type failingFlushWriter struct {
+	header http.Header
+	err    error
+}
+
+func (w *failingFlushWriter) Header() http.Header       { return w.header }
+func (w *failingFlushWriter) WriteHeader(int)           {}
+func (w *failingFlushWriter) Flush()                    {}
+func (w *failingFlushWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestSharedStorage_StreamingThresholdCancelsFirstDecode(t *testing.T) {
+	const (
+		roleEvent      = `data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}` + "\n\n"
+		stopEvent      = `data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}` + "\n\n"
+		thresholdEvent = `data: {"choices":[{"delta":{},"finish_reason":"cache_threshold"}]}` + "\n\n"
+	)
+
+	t.Run("try_decode_waits_for_exit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var decodeCanceled, decodeExited atomic.Bool
+			srv := &Server{
+				decoderProxy: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer decodeExited.Store(true)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, roleEvent+thresholdEvent)
+					<-r.Context().Done()
+					decodeCanceled.Store(true)
+					// Delay exit on the fake clock so returning without waiting on done
+					// observes decodeExited == false deterministically.
+					time.Sleep(time.Millisecond)
+					panic(http.ErrAbortHandler)
+				}),
+			}
+
+			dst := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(streamingDecodeFirstBody))
+			needsPrefill, err := srv.tryDecodeStreaming(newResponseWriterWithBuffer(dst), req)
+
+			require.NoError(t, err)
+			require.True(t, needsPrefill)
+			require.True(t, decodeCanceled.Load(), "first decode context was not cancelled")
+			require.True(t, decodeExited.Load(), "tryDecodeStreaming returned before first decode exited")
+			require.NoError(t, req.Context().Err(), "cancelling the first decode must not cancel the client request")
+			require.Empty(t, dst.Body.String())
+		})
+	})
+
+	t.Run("in_process_exits_before_prefill", func(t *testing.T) {
+		var firstDecodeCanceled, firstDecodeExited, exitedBeforePrefill atomic.Bool
+		var decodeCalls atomic.Int32
+
+		prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			exitedBeforePrefill.Store(firstDecodeExited.Load())
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer prefill.Close()
+
+		decodeURL, err := url.Parse("http://decoder:8000")
+		require.NoError(t, err)
+		srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSharedStorage})
+		srv.logger = log.Log
+		srv.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			if decodeCalls.Add(1) == 1 {
+				defer firstDecodeExited.Store(true)
+				_, _ = io.WriteString(w, roleEvent+thresholdEvent)
+				<-r.Context().Done()
+				firstDecodeCanceled.Store(true)
+				// Mirror httputil.ReverseProxy aborting on cancelled copy.
+				panic(http.ErrAbortHandler)
+			}
+			_, _ = io.WriteString(w, roleEvent+stopEvent)
+		})
+
+		req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(streamingDecodeFirstBody))
+		recorder := httptest.NewRecorder()
+		srv.handleSharedStorage(recorder, req, strings.TrimPrefix(prefill.URL, "http://"), reqcommon.APITypeChatCompletions)
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, roleEvent+stopEvent, recorder.Body.String())
+		require.True(t, firstDecodeCanceled.Load(), "first decode context was not cancelled")
+		require.True(t, exitedBeforePrefill.Load(), "prefill started before first decode exited")
+		require.NoError(t, req.Context().Err(), "cancelling the first decode must not cancel the client request")
+	})
+
+	t.Run("reverse_proxy_cancels_open_upstream_stream", func(t *testing.T) {
+		var prefillCalls, decodeCalls atomic.Int32
+		firstCanceled := make(chan struct{})
+
+		prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			prefillCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer prefill.Close()
+
+		decoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if decodeCalls.Add(1) == 1 {
+				_, _ = io.WriteString(w, roleEvent+thresholdEvent)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				close(firstCanceled)
+				return
+			}
+			_, _ = io.WriteString(w, roleEvent+stopEvent)
+		}))
+		defer decoder.Close()
+
+		decodeURL, err := url.Parse(decoder.URL)
+		require.NoError(t, err)
+		srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSharedStorage})
+		srv.logger = log.Log
+		srv.decoderProxy = srv.createDecoderProxyHandler(decodeURL, false)
+
+		prefillHostPort := strings.TrimPrefix(prefill.URL, "http://")
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv.handleSharedStorage(w, r, prefillHostPort, reqcommon.APITypeChatCompletions)
+		}))
+		defer front.Close()
+
+		resp, err := http.Post(front.URL+reqcommon.PathChatCompletions, "application/json", strings.NewReader(streamingDecodeFirstBody))
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, int32(1), prefillCalls.Load())
+		require.Equal(t, roleEvent+stopEvent, string(got))
+		select {
+		case <-firstCanceled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("upstream first decode stream was not cancelled after cache_threshold")
+		}
+	})
+}
+
+func TestSharedStorage_StreamingFlushErrorCancelsDecode(t *testing.T) {
+	const (
+		roleEvent    = `data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}` + "\n\n"
+		contentEvent = `data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}` + "\n\n"
+	)
+
+	tests := []struct {
+		name   string
+		status int
+	}{
+		{name: "ok_status", status: http.StatusOK},
+		{name: "error_status", status: http.StatusServiceUnavailable},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				flushErr := errors.New("client write failed")
+				var decodeCanceled, decodeExited atomic.Bool
+				srv := &Server{
+					decoderProxy: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						defer decodeExited.Store(true)
+						w.WriteHeader(tt.status)
+						_, _ = io.WriteString(w, roleEvent+contentEvent)
+						<-r.Context().Done()
+						decodeCanceled.Store(true)
+						time.Sleep(time.Millisecond)
+						panic(http.ErrAbortHandler)
+					}),
+				}
+
+				dst := &failingFlushWriter{header: make(http.Header), err: flushErr}
+				req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(streamingDecodeFirstBody))
+				needsPrefill, err := srv.tryDecodeStreaming(newResponseWriterWithBuffer(dst), req)
+
+				require.ErrorIs(t, err, flushErr)
+				require.False(t, needsPrefill)
+				require.True(t, decodeCanceled.Load(), "decode context was not cancelled on flush error")
+				require.True(t, decodeExited.Load(), "tryDecodeStreaming returned before decode goroutine exited")
+			})
+		})
+	}
 }

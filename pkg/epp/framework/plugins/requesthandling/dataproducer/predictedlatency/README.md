@@ -13,6 +13,7 @@ DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, Reques
 - Bulk predictions during `Produce` (writes `LatencyPredictionInfo` to endpoint attributes; endpoints whose metrics have never been scraped get none)
 - SLO headroom calculation per endpoint: `headroom = SLO - predicted_latency` (used by downstream scorer and admission plugins)
   - TTFT headroom also subtracts the time from the request's arrival at the EPP until its predictions return
+  - In streaming mode, a request that sets only one SLO header gets the other dimension valid with headroom 0. With only `x-llm-d-slo-ttft-ms`, TPOT stays bound by the TPOT SLOs of the requests running on the endpoint. With only `x-llm-d-slo-tpot-ms`, only endpoints that serve decode (no role label, or a role `decode-filter` accepts) get the valid TTFT
 - TTFT training data collection on first token / EOS
 - TPOT training data collection at EOS (streaming mode)
 - Per-endpoint running request queue tracking (TPOT SLO priority queue)
@@ -21,6 +22,10 @@ DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, Reques
   (opt-in via `useEncoderCacheFeatures`)
 - TPOT neutralization for prefill endpoints in disaggregated serving
 - E2E latency metrics when `streamingMode=false`
+
+## Limitations
+
+The latency predictor does not suit agentic pools with a high prefix cache hit rate.
 
 ## Config
 
@@ -34,8 +39,8 @@ DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, Reques
 | `endpointRoleLabel` | `""` | Label key for disaggregated serving roles |
 | `predictInProduce` | `true` | Enable/disable bulk predictions. Set false for training-only mode |
 | `useEncoderCacheFeatures` | `false` | Feed multimodal encoder-cache sizes (`encoder_input_size`, `encoder_matched_size`) to the predictor. Requires (and auto-creates) a multimodal encoder-cache producer |
-| `prefixMatchInfoProducerName` | `""` | Prefix cache producer to read `PrefixCacheMatchInfo` from. Empty reads the default producer |
-| `inFlightLoadProducerName` | `""` | `inflight-load-producer` to read the in-flight load from. Empty defaults to the auto-created producer |
+| `prefixMatchInfoProducerName` | `""` | Prefix cache producer to read `PrefixCacheMatchInfo` from. Empty reads `approx-prefix-cache-producer` (auto-created when absent) |
+| `inFlightLoadProducerName` | `""` | `inflight-load-producer` to read the in-flight load from. Empty reads `inflight-load-producer` (auto-created when absent) |
 | `encoderCacheMatchInfoProducerName` | `""` | Multimodal encoder-cache producer to read match data from. Empty defaults to the auto-created producer |
 
 ## Default Behavior (`streamingMode: false`)
@@ -62,6 +67,12 @@ that, such as flow control wait. In streaming mode the `ttft` gauge therefore re
 
 The TTFT SLO counts from the request's arrival at the EPP, so the TTFT SLO violation metrics add
 the time before `PreRequest` to the measured TTFT.
+
+A response with a non-2xx HTTP status or a non-OK gRPC status records no latency metrics and
+adds no training data, with one exception. When a streaming 200 response reports an error only
+at end of stream (an SSE error event, SGLang gRPC error item, or a non-OK `grpc-status`
+trailer), the first chunk still sends TTFT training, and end of stream skips metrics and TPOT
+training.
 
 ## Disaggregated Serving
 

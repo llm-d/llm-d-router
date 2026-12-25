@@ -134,6 +134,7 @@ func (p *OpenAIParser) Claims() fwkrh.Claims {
 			conversationsAPI,
 			chatCompletionsAPI + "/render",
 			completionsAPI + "/render",
+			responsesAPI + "/render",
 			imagesGenerationsAPI,
 			imagesEditsAPI,
 			videosAPI,
@@ -160,7 +161,8 @@ func (p *OpenAIParser) WithName(name string) *OpenAIParser {
 // ParseRequest parses the request body and headers and returns a map representation.
 func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
-	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") {
+	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") ||
+		request.MatchPathSuffix(path, responsesAPI+"/render") {
 		return parserutil.ParseRenderRequest(body)
 	}
 	apiType := determineAPITypeFromPath(path)
@@ -208,7 +210,16 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	if model, ok := bodyMap[reqcommon.FieldModel].(string); ok {
 		extractedBody.Model = model
 	}
+	extractedBody.TruncatePromptTokens = bodyMap[reqcommon.FieldTruncatePromptTokens] != nil ||
+		(apiType == responsesAPI && hasResponsesTruncation(bodyMap))
 	extractedBody.MaxOutputTokens = maxOutputTokensForAPI(apiType, bodyMap)
+	if apiType == chatCompletionsAPI {
+		if raw := bodyMap[reqcommon.FieldN]; raw != nil {
+			if n, err := reqcommon.NonNegativeInt(raw); err == nil && n > 1 {
+				extractedBody.OutputChoiceCount = n
+			}
+		}
+	}
 	stream, err := isStreamingRequest(apiType, bodyMap)
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s stream field: %w", apiType, err)
@@ -232,6 +243,18 @@ var envelopeRawFields = map[string][]string{
 	// can be a large inline data URI, and the object and array conditioning
 	// fields stay raw on their own shape.
 	audioSpeechAPI: {reqcommon.FieldInput, reqcommon.FieldInstructions, "ref_audio", "ref_audio_2"},
+}
+
+// hasResponsesTruncation reports whether a Responses payload sets "truncation"
+// to anything other than "disabled" (including explicit null, which vLLM treats
+// as automatic truncation).
+func hasResponsesTruncation(bodyMap request.PayloadMap) bool {
+	val, present := bodyMap["truncation"]
+	if !present {
+		return false
+	}
+	s, ok := val.(string)
+	return !ok || s != "disabled"
 }
 
 // isStreamingRequest also reports streaming for a speech request whose
@@ -273,7 +296,8 @@ func (p *OpenAIParser) RewriteModelName(payload request.MarshalablePayload, mode
 func (p *OpenAIParser) RequestStreamUsage(requestPath string, payload request.MarshalablePayload) (request.MarshalablePayload, bool) {
 	m, ok := payload.(request.PayloadMap)
 	if !ok || request.MatchPathSuffix(requestPath, chatCompletionsAPI+"/render") ||
-		request.MatchPathSuffix(requestPath, completionsAPI+"/render") {
+		request.MatchPathSuffix(requestPath, completionsAPI+"/render") ||
+		request.MatchPathSuffix(requestPath, responsesAPI+"/render") {
 		return payload, false
 	}
 	var apiType reqcommon.APIType
@@ -610,7 +634,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case chatCompletionsAPI:
 		validationErr := errors.New("invalid chat completions request: must have valid messages field")
 		var chatCompletions request.ChatCompletionsRequest
-		if err := json.Unmarshal(rawBody, &chatCompletions); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &chatCompletions); err != nil {
 			return nil, requestBodyDecodeError(err, "chat completions", validationErr)
 		}
 		if err := validateChatCompletionsMessages(chatCompletions.Messages); err != nil {
@@ -626,7 +650,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			CacheSalt string          `json:"cache_salt,omitempty"`
 			Echo      json.RawMessage `json:"echo,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &completions); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &completions); err != nil {
 			return nil, requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
 		}
 		return &request.InferenceRequestBody{
@@ -904,7 +928,12 @@ func decodeCompletionsPrompt(req *request.CompletionsRequest, bodyMap request.Pa
 			return requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
 		}
 	}
-	if req.Prompt.IsEmpty() && bodyMap["prompt_embeds"] == nil {
+	embeds := bodyMap["prompt_embeds"]
+	req.HasPromptEmbeds = embeds != nil
+	if raw, ok := embeds.(json.RawMessage); ok && len(raw) >= 2 && raw[0] == '[' {
+		req.HasPromptEmbeds = len(bytes.TrimSpace(raw[1:len(raw)-1])) > 0
+	}
+	if req.Prompt.IsEmpty() && !req.HasPromptEmbeds {
 		return errInvalidCompletionsPrompt
 	}
 	return nil

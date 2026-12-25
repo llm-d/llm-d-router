@@ -43,6 +43,18 @@ type AppProtocolSupporter interface {
 	Claims() fwkrh.Claims
 }
 
+// PluginReadinessCheckers returns the subset of plugins implementing
+// fwkplugin.ReadinessChecker.
+func PluginReadinessCheckers(plugins []fwkplugin.Plugin) []fwkplugin.ReadinessChecker {
+	checkers := make([]fwkplugin.ReadinessChecker, 0)
+	for _, p := range plugins {
+		if checker, ok := p.(fwkplugin.ReadinessChecker); ok {
+			checkers = append(checkers, checker)
+		}
+	}
+	return checkers
+}
+
 // CheckPluginReadiness returns the first readiness error from checkers.
 func CheckPluginReadiness(checkers []fwkplugin.ReadinessChecker) error {
 	for _, checker := range checkers {
@@ -128,11 +140,10 @@ func EndpointsAPIReady(ds datastore.Datastore, disc fwkdl.EndpointDiscovery, con
 	return func() bool { return DiscoveryReadiness{EndpointDiscovery: disc}.CheckReady() == nil }
 }
 
-// Ready checks the engine's pool sync, required request-handling dependencies,
-// parser protocol compatibility, and registered readiness checkers (plugins,
-// data layer runtime, and discovery). Process-level state such as leadership
-// and drain stays in the binary.
-func (e *Engine) Ready() error {
+// CheckLiveness checks the engine's pool sync, required request-handling
+// dependencies, and parser protocol compatibility without evaluating plugin,
+// data layer, or discovery readiness checkers.
+func (e *Engine) CheckLiveness() error {
 	if e.datastore == nil || !e.datastore.PoolHasSynced() {
 		return errPoolNotSynced
 	}
@@ -144,6 +155,16 @@ func (e *Engine) Ready() error {
 	}
 	if !CheckProtocolSupport(e.logger, e.datastore, e.protocolSupporters) {
 		return errProtocolUnsupported
+	}
+	return nil
+}
+
+// Ready checks CheckLiveness and registered readiness checkers (plugins, data
+// layer runtime, and discovery). Process-level state such as leadership and
+// drain stays in the binary.
+func (e *Engine) Ready() error {
+	if err := e.CheckLiveness(); err != nil {
+		return err
 	}
 	return CheckPluginReadiness(e.readinessCheckers)
 }

@@ -20,13 +20,14 @@ A request that leaves before it is dispatched (a flow-control rejection, a clien
 | How the request ended | Charge |
 |---|---|
 | Error status (non-2xx) from the model server, no usage | Nothing |
+| Streamed with no completion usage, over a request that batches output (`stream_interval` above 1, top-level or in `sampling_params` of a native generate request) | The reservation |
 | Usage reported or events streamed, however the stream ended | `input + outputTokenWeight * output`: `input` is `promptTokens`, else the prompt estimate; `output` is `completionTokens`, else the streamed events |
 | Stream cut short (`client-disconnect`, `evicted`, `error`), no usage and nothing streamed | Nothing |
 | Answered by the EPP without forwarding (`answered`), such as a conditional-decode cache miss | Nothing |
 | Natural end, no usage and nothing streamed | The reservation |
 | Response not observed (the route skips response processing) | The reservation |
 
-A streamed event approximates one output token. Usage can be partial: an Anthropic stream reports input tokens in `message_start` and output tokens only in the final `message_delta`, so a stream cut between them is charged its streamed events as output. A streaming response carries usage only when the request sets `stream_options.include_usage` or the model server forces it (vLLM: `--enable-force-include-usage`).
+A streamed event approximates one output token. Usage can be partial: an Anthropic stream reports input tokens in `message_start` and output tokens only in the final `message_delta`, so a stream cut between them is charged its streamed events as output. A streaming response carries usage only when the request sets `stream_options.include_usage` or the model server forces it (vLLM: `--enable-force-include-usage`). A client that sets `stream_interval` above 1 asks the engine to put several tokens in one event, which breaks the one-event-per-token assumption, so a stream over such a request that reports no usage is charged its reservation; set `requestHandler.requestStreamUsage: true` or run the engine with `--enable-force-include-usage` to charge it by its reported usage instead.
 
 Until settlement, output is charged at its cap, not at a running estimate, because usage is reported only at end of stream. Reserving the cap keeps requests that stay within their caps from together spending more than the budget. The cost is that in-flight requests hold more of the budget than they will use, so near the end of the budget a request can be downgraded while reservations that will be partly refunded hold the rest.
 
@@ -123,7 +124,7 @@ plugins:
 | `teams[].maxUncachedTokensPerSec` | `0` | Committed rate of prompt tokens not served from the prefix cache, a bucket like `maxInputTokensPerSec`. Needs the model server to report cached tokens. See [Token Rates](#token-rates). `0` is unlimited. |
 | `teams[].rateWindow` | plugin `rateWindow` | Sliding window for this team's `maxReqsPerSec`, and the burst of its token rates. Setting this field requires `maxReqsPerSec`, `maxInputTokensPerSec` or `maxUncachedTokensPerSec`. A longer window allows larger bursts at the same average rate. |
 
-Configure a flow-control priority band for each class priority, or rely on dynamic band provisioning from the default band templates.
+In `enforce-limits` mode, flow control provisions a priority band for each class priority at startup. A class priority listed in `flowControl.priorityBands` uses that band; any other class priority gets a band built from `defaultPriorityBand`, or from `defaultNegativePriorityBand` when the priority is below zero.
 
 ## Interaction with agent-lineage
 

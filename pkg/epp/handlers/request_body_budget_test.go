@@ -253,17 +253,10 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 		require.True(t, server.requestBodyBudget.TryReserve(1024))
 		defer server.requestBodyBudget.Release(1024)
 
-		reqCtx := &RequestContext{
-			RequestContext: requestcontrol.RequestContext{
-				Request:  &requestcontrol.Request{Headers: make(map[string]string), Metadata: make(map[string]any)},
-				Response: &requestcontrol.Response{Headers: make(map[string]string)},
-			},
-		}
-		headers := newRequestHeaders(map[string]string{
+		require.NoError(t, server.engine.CheckRequestBodyHeaderLimits(map[string]string{
 			":path":          reqcommon.PathCompletions,
 			"content-length": "0",
-		}).Request.(*extProcPb.ProcessingRequest_RequestHeaders)
-		require.NoError(t, server.HandleRequestHeaders(context.Background(), reqCtx, headers))
+		}))
 
 		// A peer that sends non-empty body bytes despite Content-Length: 0 is still rejected at chunk reservation.
 		stream := &replayProcessServer{
@@ -777,6 +770,31 @@ func TestNewStreamingServerWithEngineSharesBudgetAndLimits(t *testing.T) {
 	require.Len(t, dir.releases, 1)
 	require.Equal(t, int64(len(body)), eng.RequestBodyBudget().UsedBytes())
 	dir.releases[0]()
+	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
+}
+
+func TestNewStreamingServerWithEngineEnforcesRequestBodyTimeout(t *testing.T) {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Config: engine.Config{
+			MaxRequestBodySize:     32,
+			RequestBodyMemoryLimit: 64,
+		},
+		Director:       &budgetRetainingDirector{},
+		ParserRegistry: registry,
+	})
+	timedServer := NewStreamingServerWithEngine(eng, 64<<10, 30*time.Millisecond)
+	body := []byte(`{"model":"m","prompt":"hi"}`)
+	timeoutCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	stalled := &stallingProcessServer{
+		replayProcessServer: replayProcessServer{
+			ctx:  timeoutCtx,
+			reqs: requestMessages(reqcommon.PathCompletions, body, 8)[:2],
+		},
+	}
+	require.NoError(t, timedServer.Process(stalled))
+	require.Equal(t, envoyTypePb.StatusCode_RequestTimeout, immediateStatus(stalled.sentResponses))
 	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
 }
 

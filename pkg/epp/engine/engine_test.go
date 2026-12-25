@@ -23,12 +23,14 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
@@ -97,6 +99,80 @@ func (d *recordingDatastore) PoolGet() (*datalayer.EndpointPool, error) {
 	return d.Datastore.PoolGet()
 }
 
+// refreshRecord is one metrics refresh: when it ran and how many endpoints
+// had fresh metrics.
+type refreshRecord struct {
+	elapsed time.Duration
+	fresh   int
+}
+
+// agingDatastore holds one endpoint whose metrics were last updated at start,
+// and records every metrics refresh.
+type agingDatastore struct {
+	datastore.Datastore
+	start    time.Time
+	endpoint fwkdl.Endpoint
+	mu       sync.Mutex
+	records  []refreshRecord
+}
+
+func (d *agingDatastore) PoolGet() (*datalayer.EndpointPool, error) {
+	return datalayer.NewEndpointPool("default", "pool"), nil
+}
+
+func (d *agingDatastore) PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.Endpoint {
+	var fresh []fwkdl.Endpoint
+	if predicate(d.endpoint) {
+		fresh = append(fresh, d.endpoint)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.records = append(d.records, refreshRecord{elapsed: time.Since(d.start), fresh: len(fresh)})
+	return fresh
+}
+
+// The engine refreshes pool metrics every RefreshPrometheusMetricsInterval and
+// counts an endpoint as fresh for MetricsStalenessThreshold. The two values
+// differ, so the test fails if the engine swaps them. The threshold falls
+// between two refreshes, so the test does not depend on whether it is inclusive.
+//
+// Start sets process-wide metric state, so the test is not parallel.
+func TestEngineStart_RefreshIntervalAndStalenessThreshold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		endpointMetrics := fwkdl.NewMetrics()
+		endpointMetrics.UpdateTime = start
+		ds := &agingDatastore{
+			start:    start,
+			endpoint: fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{}, endpointMetrics),
+		}
+		eng := NewWithDependencies(Dependencies{
+			Config: Config{
+				RefreshPrometheusMetricsInterval: 10 * time.Second,
+				MetricsStalenessThreshold:        25 * time.Second,
+			},
+			Datastore: ds,
+			Logger:    logr.Discard(),
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- eng.Start(ctx) }()
+
+		time.Sleep(35 * time.Second)
+		synctest.Wait()
+		cancel()
+		require.NoError(t, <-done)
+
+		ds.mu.Lock()
+		defer ds.mu.Unlock()
+		assert.Equal(t, []refreshRecord{
+			{elapsed: 10 * time.Second, fresh: 1},
+			{elapsed: 20 * time.Second, fresh: 1},
+			{elapsed: 30 * time.Second, fresh: 0},
+		}, ds.records)
+	})
+}
+
 func TestEngine_NewWithDependenciesAndSession(t *testing.T) {
 	t.Parallel()
 
@@ -132,6 +208,9 @@ func TestEngine_NewWithDependenciesAndSession(t *testing.T) {
 	sess := eng.NewSession(ctx)
 	defer sess.Close(ctx)
 	assert.Equal(t, ctx, sess.Context())
+	// The session shares the engine's dependencies; a copy would cost every
+	// request 128 bytes.
+	assert.Same(t, &eng.sessionDeps, sess.deps)
 	assert.True(t, sess.EmitEndpointScores)
 	assert.True(t, sess.deps.ToolCallingTelemetryEnabled)
 	assert.True(t, sess.deps.ForwardInputControlHeaders)
@@ -212,6 +291,7 @@ func TestEngine_AdminHandlers(t *testing.T) {
 	ctx := t.Context()
 
 	assert.Empty(t, NewWithDependencies(Dependencies{}).AdminHandlers())
+	assert.Nil(t, NewWithDependencies(Dependencies{}).ConfigDebugHandler())
 
 	ds := datastore.NewDatastore(ctx, nil)
 	ready := false
@@ -247,10 +327,46 @@ func TestEngine_AdminHandlers(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 }
 
+func gatherMetric(t require.TestingT, name string, labels map[string]string) (float64, bool) {
+	if h, ok := t.(interface{ Helper() }); ok {
+		h.Helper()
+	}
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var total float64
+	var found bool
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			matched := 0
+			for _, lp := range m.GetLabel() {
+				if want, ok := labels[lp.GetName()]; ok && lp.GetValue() == want {
+					matched++
+				}
+			}
+			if matched != len(labels) {
+				continue
+			}
+			found = true
+			switch {
+			case m.GetCounter() != nil:
+				total += m.GetCounter().GetValue()
+			case m.GetGauge() != nil:
+				total += m.GetGauge().GetValue()
+			}
+		}
+	}
+	return total, found
+}
+
 func TestEngine_StartAndSetupWithManager(t *testing.T) {
+	metrics.Register()
 	t.Cleanup(func() { metrics.SetRequestBodyBufferedBytesProvider(nil) })
 
-	// Nil datastore and zero refresh interval must not panic.
+	// Nil datastore and zero refresh interval must not panic, and Start must wire
+	// the engine's request-body budget into llm_d_epp_request_body_buffered_bytes.
 	eng := NewWithDependencies(Dependencies{
 		Config: Config{RequestBodyMemoryLimit: 128},
 		Logger: logr.Discard(),
@@ -260,10 +376,25 @@ func TestEngine_StartAndSetupWithManager(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- eng.Start(ctx) }()
+
+	require.True(t, eng.RequestBodyBudget().TryReserve(48))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		val, ok := gatherMetric(c, "llm_d_epp_request_body_buffered_bytes", nil)
+		assert.True(c, ok)
+		assert.Equal(c, float64(48), val)
+	}, 2*time.Second, 5*time.Millisecond, "buffered-bytes gauge should reflect active engine reservations")
+	eng.RequestBodyBudget().Release(48)
+	val, ok := gatherMetric(t, "llm_d_epp_request_body_buffered_bytes", nil)
+	require.True(t, ok)
+	require.Zero(t, val)
+
 	cancel()
 	require.NoError(t, <-done)
 
-	// Start refreshes pool metrics on the configured interval and blocks until canceled.
+	// Start with an unlimited budget clears the previous provider, refreshes pool
+	// metrics on the configured interval, and blocks until canceled.
+	require.True(t, eng.RequestBodyBudget().TryReserve(32))
+	defer eng.RequestBodyBudget().Release(32)
 	refreshed := make(chan struct{})
 	ds := &recordingDatastore{
 		Datastore: datastore.NewDatastore(t.Context(), nil).WithEndpointPool(datalayer.NewEndpointPool("default", "pool")),
@@ -289,6 +420,9 @@ func TestEngine_StartAndSetupWithManager(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for metrics refresh")
 	}
+	val, ok = gatherMetric(t, "llm_d_epp_request_body_buffered_bytes", nil)
+	require.True(t, ok)
+	require.Zero(t, val)
 	select {
 	case err := <-mDone:
 		t.Fatalf("Start returned before context cancellation: %v", err)

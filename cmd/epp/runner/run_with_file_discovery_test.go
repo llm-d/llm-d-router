@@ -116,6 +116,8 @@ func TestRunWithFileDiscovery_Smoke(t *testing.T) {
 
 	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
+featureGates:
+  - flowControl
 plugins:
   - name: file-discovery
     type: file-discovery
@@ -138,6 +140,12 @@ schedulingProfiles:
   - name: default
     plugins:
       - pluginRef: random-picker
+flowControl:
+  priorityBands:
+    - priority: 0
+  crossReplica:
+    syncerPluginRef: recording-syncer
+    syncInterval: 5ms
 dataLayer:
   injectDefaults: false
   crossReplica:
@@ -269,6 +277,9 @@ dataLayer:
 	require.Eventually(t, func() bool {
 		return syncer.hasSet("inflight:inflight-load-producer", "test-ns/stub")
 	}, 2*time.Second, 10*time.Millisecond, "file-discovery endpoint should publish cross-replica state")
+	require.Eventually(t, func() bool {
+		return syncer.hasSet("flowcontrol-priorityband-demand:test-ns/"+testPoolName, "0")
+	}, 2*time.Second, 10*time.Millisecond, "file-discovery mode should publish flow-control band demand")
 
 	cancel()
 	select {
@@ -298,7 +309,7 @@ func TestRunWithFileDiscovery_ListenerTakesPrecedenceOverPort(t *testing.T) {
 	endpointsPath := filepath.Join(dir, "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
 
-	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
   - name: file-discovery
@@ -321,7 +332,8 @@ schedulingProfiles:
 dataLayer:
   injectDefaults: false
   discovery:
-    pluginRef: file-discovery
+    endpoints:
+      pluginRef: file-discovery
   sources:
     - pluginRef: metrics-source
       extractors:
@@ -423,7 +435,7 @@ func TestRunWithFileDiscovery_LogsDataLayerError(t *testing.T) {
 
 	// injectDefaults: false with no sources makes dlRuntime.Configure fail
 	// with "data layer enabled but no data sources configured".
-	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
   - name: file-discovery
@@ -488,7 +500,7 @@ func TestRunWithFileDiscovery_LogsRunnableError(t *testing.T) {
 	endpointsPath := filepath.Join(dir, "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
 
-	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
   - name: file-discovery
@@ -511,7 +523,8 @@ schedulingProfiles:
 dataLayer:
   injectDefaults: false
   discovery:
-    pluginRef: file-discovery
+    endpoints:
+      pluginRef: file-discovery
   sources:
     - pluginRef: metrics-source
       extractors:
@@ -762,7 +775,9 @@ dataLayer:
 
 func TestRunWithFileDiscovery_AlphaPluginBlockedByDefault(t *testing.T) {
 	const alphaType = "alpha-test-plugin"
-	fwkplugin.Register(alphaType, fwkplugin.StabilityAlpha, func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	var pluginHandle fwkplugin.Handle
+	fwkplugin.Register(alphaType, fwkplugin.StabilityAlpha, func(name string, _ *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		pluginHandle = h
 		return &dummyAlphaPlugin{name: name, pluginType: alphaType}, nil
 	})
 
@@ -805,7 +820,10 @@ dataLayer:
 	require.Contains(t, err.Error(), "has Alpha stability level, but command line flag --allow-experimental-plugins is not set")
 	require.NotNil(t, r.servingCtx)
 	require.ErrorIs(t, r.servingCtx.Err(), context.Canceled, "serving dependencies must stop on startup failure")
-	require.ErrorIs(t, r.PluginHandle.Context().Err(), context.Canceled, "plugin dependencies must stop on startup failure")
+	require.NotNil(t, pluginHandle)
+	require.Same(t, r.servingCtx, pluginHandle.Context())
+	require.ErrorIs(t, pluginHandle.Context().Err(), context.Canceled, "plugin dependencies must stop on startup failure")
+	require.Nil(t, r.PluginHandle)
 }
 
 func TestRunWithFileDiscovery_AlphaPluginAllowedWithFlag(t *testing.T) {
@@ -1075,7 +1093,7 @@ func (d *blockingDiscovery) Start(ctx context.Context, _ fwkdl.DiscoveryNotifier
 	return nil
 }
 
-func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool) (string, *blockingDiscovery, func()) {
+func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool, overrides ...func(*runserver.Options)) (string, *blockingDiscovery, func()) {
 	t.Helper()
 	const discType = "endpoints-api-blocking-discovery"
 	disc := &blockingDiscovery{readyDiscovery: &readyDiscovery{ready: make(chan struct{})}}
@@ -1093,6 +1111,9 @@ func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool) (s
 	opts.MetricsBindAddress = "127.0.0.1"
 	opts.MetricsPort = uint16(metricsPort) //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 	opts.EnableEndpointsAPI = enableEndpointsAPI
+	for _, override := range overrides {
+		override(opts)
+	}
 	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:

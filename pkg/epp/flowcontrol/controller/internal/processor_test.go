@@ -118,7 +118,7 @@ func (m *mockSaturationDetector) RequiredStages() []string { return m.RequiredSt
 // testHarness provides a unified, mock-based testing environment for the Processor. It centralizes all mock state
 // and provides helper methods for setting up tests and managing the processor's lifecycle.
 type testHarness struct {
-	t *testing.T
+	t testing.TB
 	*mocks.MockRegistryDataPlane
 
 	// Concurrency and Lifecycle
@@ -165,7 +165,7 @@ func withSaturationDetector(sd flowcontrol.SaturationDetector) harnessOption {
 }
 
 // newTestHarness creates and wires up a complete testing harness.
-func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration, opts ...harnessOption) *testHarness {
+func newTestHarness(t testing.TB, expiryCleanupInterval time.Duration, opts ...harnessOption) *testHarness {
 	t.Helper()
 	var cfg harnessConfig
 	for _, opt := range opts {
@@ -191,11 +191,22 @@ func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration, opts ...h
 	h.PriorityBandAccessorFunc = h.priorityBandAccessor
 	h.FairnessPolicyFunc = h.fairnessPolicy
 
-	// Provide a default capacity snapshot that is effectively infinite.
-	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+	// Provide a default capacity snapshot that is effectively infinite but still
+	// reports real queue occupancy, so syncBusy can distinguish idle from queued.
+	h.CapacitySnapshotFunc = func(priority int) (contracts.CapacitySnapshot, error) {
+		h.mu.Lock()
+		var bandLen, globalLen uint64
+		for key, q := range h.queues {
+			n := uint64(q.Len()) //#nosec G115 -- test queue length is small
+			globalLen += n
+			if key.Priority == priority {
+				bandLen += n
+			}
+		}
+		h.mu.Unlock()
 		return contracts.CapacitySnapshot{
-			Global: contracts.CapacityDimension{CapacityBytes: 1e9},
-			Band:   contracts.CapacityDimension{CapacityBytes: 1e9},
+			Global: contracts.CapacityDimension{CapacityBytes: 1e9, Len: globalLen},
+			Band:   contracts.CapacityDimension{CapacityBytes: 1e9, Len: bandLen},
 		}, nil
 	}
 
@@ -2689,6 +2700,76 @@ func TestProcessor_RequiredStages_CapacityRejection(t *testing.T) {
 	}
 }
 
+// TestProcessor_OldestQueuedRequestAge verifies the gauge the cleanup sweep exports per priority band: the wait of the
+// oldest item the sweep leaves queued in any of the band's flows, 0 for a band that holds none, and no series for a
+// band the registry removed.
+func TestProcessor_OldestQueuedRequestAge(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	h := newTestHarness(t, testCleanupTick)
+	// The gauge is keyed by pool, and every other harness in the package records under the default pool name.
+	h.processor.poolName = t.Name()
+
+	flowB := flowcontrol.FlowKey{ID: "flow-b", Priority: testFlow.Priority}
+	flowC := flowcontrol.FlowKey{ID: "flow-c", Priority: testFlow.Priority}
+	lowFlow := flowcontrol.FlowKey{ID: "flow-low", Priority: 5}
+	qA, qB, qC, qLow := h.addQueue(testFlow), h.addQueue(flowB), h.addQueue(flowC), h.addQueue(lowFlow)
+
+	enqueue := func(q *mocks.MockManagedQueue, age, ttl time.Duration) *FlowItem {
+		req := fwkfcmocks.NewMockFlowControlRequest(100, "req", q.FlowKeyV)
+		item := NewItem(t.Context(), req, ttl, h.clock.Now().Add(-age), h.clock, logr.Discard())
+		require.NoError(t, q.Add(item))
+		return item
+	}
+	enqueue(qA, 5*time.Second, testTTL)
+	enqueue(qB, 9*time.Second, testTTL).Finalize(context.Canceled) // Swept: already finalized.
+	enqueue(qB, 9*time.Second, testShortTTL)                       // Swept: its queue-wait budget is spent.
+	enqueue(qB, 2*time.Second, testTTL)
+	// The oldest left in band 10: between newer items of its own queue, in the flow scanned between the other two.
+	enqueue(qB, 7*time.Second, testTTL)
+	enqueue(qB, 4*time.Second, testTTL)
+	enqueue(qC, 6*time.Second, testTTL)
+	enqueue(qLow, 3*time.Second, testTTL)
+
+	h.processor.sweepFinalizedItems()
+	assert.Equal(t, map[string]float64{"10": 7, "5": 3}, oldestQueuedRequestAges(t, t.Name()),
+		"a band should report its oldest live item, wherever it sits in its queue and whichever flow holds it")
+
+	qA.Drain()
+	qB.Drain()
+	qC.Drain()
+	h.AllOrderedPriorityLevelsFunc = func() []int { return []int{testFlow.Priority} }
+
+	h.processor.sweepFinalizedItems()
+	assert.Equal(t, map[string]float64{"10": 0}, oldestQueuedRequestAges(t, t.Name()),
+		"a drained band should read 0 and a removed band should lose its series")
+}
+
+// oldestQueuedRequestAges returns the llm_d_epp_flow_control_oldest_queued_request_age_seconds gauge of every
+// priority band recorded for inferencePool, keyed by the priority label.
+func oldestQueuedRequestAges(t *testing.T, inferencePool string) map[string]float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	ages := map[string]float64{}
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_oldest_queued_request_age_seconds" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["inference_pool"] == inferencePool {
+				ages[labels["priority"]] = m.GetGauge().GetValue()
+			}
+		}
+	}
+	return ages
+}
+
 func TestProcessor_RetryAfterHintOnCapacityRejection(t *testing.T) {
 	t.Parallel()
 
@@ -3166,8 +3247,8 @@ func TestProcessor_BurstDrain(t *testing.T) {
 		}
 		h.processor.enqueueChan <- h.newTestItem("req-arriving", testFlow, testTTL)
 
-		h.processor.drainBurst(t.Context())
-		assert.Equal(t, 9, q.Len(), "drainBurst must yield after one dispatch when enqueueChan is non-empty")
+		h.processor.dispatchTick(t.Context())
+		assert.Equal(t, 9, q.Len(), "a burst must yield after one dispatch when enqueueChan is non-empty")
 	})
 
 	t.Run("stops_immediately_when_context_is_canceled", func(t *testing.T) {
@@ -3184,8 +3265,8 @@ func TestProcessor_BurstDrain(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		h.processor.drainBurst(ctx)
-		assert.Equal(t, 5, q.Len(), "drainBurst must not dispatch when context is already canceled")
+		h.processor.dispatchTick(ctx)
+		assert.Equal(t, 5, q.Len(), "a burst must not dispatch when context is already canceled")
 	})
 
 	t.Run("stops_mid_burst_when_context_is_canceled", func(t *testing.T) {
@@ -3209,8 +3290,8 @@ func TestProcessor_BurstDrain(t *testing.T) {
 			require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
 		}
 
-		h.processor.drainBurst(ctx)
-		assert.Equal(t, 7, q.Len(), "drainBurst must stop after context cancellation mid-burst")
+		h.processor.dispatchTick(ctx)
+		assert.Equal(t, 7, q.Len(), "a burst must stop after context cancellation mid-burst")
 	})
 }
 
@@ -3246,9 +3327,9 @@ func TestProcessor_BurstDrain_TimeBudget(t *testing.T) {
 				require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
 			}
 
-			h.processor.drainBurst(t.Context())
+			h.processor.dispatchTick(t.Context())
 			assert.Equal(t, total-tc.wantDispatched, q.Len(),
-				"drainBurst must stop at the dispatch cap or after the step that spends the time budget")
+				"a burst must stop at the dispatch cap or after the step that spends the time budget")
 		})
 	}
 }
@@ -3359,4 +3440,233 @@ func TestProcessor_BurstDrain_DetectorGating(t *testing.T) {
 			})
 		})
 	}
+}
+
+// capacityReporterDetector is a saturation detector that also implements flowcontrol.EndpointCapacityReporter,
+// returning fixed per-source capacity sums.
+type capacityReporterDetector struct {
+	flowcontrol.SaturationDetector
+	requests map[flowcontrol.CapacitySource]int64
+	tokens   map[flowcontrol.CapacitySource]int64
+}
+
+func (m *capacityReporterDetector) EndpointCapacity([]fwkdl.Endpoint) (map[flowcontrol.CapacitySource]int64, map[flowcontrol.CapacitySource]int64) {
+	return m.requests, m.tokens
+}
+
+// liveCapacityRegistry wraps the harness registry mock and records the live intake capacity the
+// processor publishes.
+type liveCapacityRegistry struct {
+	*mocks.MockRegistryDataPlane
+	live    atomic.Uint64
+	updates atomic.Int64
+}
+
+func (r *liveCapacityRegistry) SetLiveRequestCapacity(capacity uint64) {
+	r.live.Store(capacity)
+	r.updates.Add(1)
+}
+
+func TestProcessor_PoolCapacitySampling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sd := newConcurrencyDetectorForTest(t, "capacity-sampling", `{"concurrencyMode":"requests","maxConcurrency":10}`)
+		h := newTestHarness(t, time.Hour, withSaturationDetector(sd))
+		h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
+		reg := &liveCapacityRegistry{MockRegistryDataPlane: h.MockRegistryDataPlane}
+		h.processor.registry = reg
+		q := h.addQueue(testFlow)
+		for i := range 4 {
+			require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+		}
+
+		h.Start()
+		defer h.Stop()
+		h.Go()
+		synctest.Wait()
+		assert.EqualValues(t, 10, reg.live.Load(), "capacity must be available before the first arrival")
+
+		require.NoError(t, h.processor.Submit(h.newTestItem("arrival", testFlow, testTTL)))
+		synctest.Wait()
+		require.Equal(t, 4, q.Len())
+		assert.EqualValues(t, 1, reg.updates.Load(), "arrival must reuse the startup sample")
+
+		h.clock.Step(time.Millisecond)
+		synctest.Wait()
+		require.Zero(t, q.Len())
+		assert.EqualValues(t, 2, reg.updates.Load(), "the entire burst needs one sample")
+
+		h.endpointCandidates.Candidates = nil
+		h.clock.Step(idleDispatchInterval)
+		synctest.Wait()
+		assert.Zero(t, reg.live.Load(), "idle ticks must clear capacity when the pool scales to zero")
+		assert.EqualValues(t, 3, reg.updates.Load())
+	})
+}
+
+// poolCapacityTestPoolName is the inference pool the pool-capacity gauge test records under. A
+// unique name isolates the test's series from other tests in the package that run the real
+// concurrency detector under the harness pool name.
+const poolCapacityTestPoolName = "pool-capacity-metrics-test"
+
+// poolCapacityGaugeValue reads one series of the given flow_control_pool_capacity_* gauge for
+// poolCapacityTestPoolName and the given capacity_source. It returns -1 when the series is absent.
+func poolCapacityGaugeValue(t *testing.T, metric, source string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != metric {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["inference_pool"] == poolCapacityTestPoolName && labels["capacity_source"] == source {
+				return m.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1
+}
+
+// TestProcessor_PoolCapacityMetrics covers the flow_control_pool_capacity_* gauges: a saturation
+// detector that reports endpoint capacity produces one series per capacity source and unit, and a
+// detector that does not produce none. The subtests run sequentially because they share the
+// Prometheus registry state.
+func TestProcessor_PoolCapacityMetrics(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	t.Run("reporting detector produces one series per source", func(t *testing.T) {
+		h := newTestHarness(t, testCleanupTick)
+		h.processor.poolName = poolCapacityTestPoolName
+		h.processor.saturationDetector = &capacityReporterDetector{
+			SaturationDetector: h.saturationDetector,
+			requests: map[flowcontrol.CapacitySource]int64{
+				flowcontrol.CapacitySourceOverride: 30,
+				flowcontrol.CapacitySourceEngine:   512,
+				flowcontrol.CapacitySourceConfig:   20,
+				flowcontrol.CapacitySourceDefault:  100,
+			},
+			tokens: map[flowcontrol.CapacitySource]int64{
+				flowcontrol.CapacitySourceOverride: 3000,
+				flowcontrol.CapacitySourceEngine:   0,
+				flowcontrol.CapacitySourceConfig:   2000,
+				flowcontrol.CapacitySourceDefault:  1000000,
+			},
+		}
+
+		liveRegistry := &liveCapacityRegistry{MockRegistryDataPlane: h.MockRegistryDataPlane}
+		h.processor.registry = liveRegistry
+		h.processor.recordPoolCapacity(h.endpointCandidates.Candidates)
+
+		require.Equal(t, uint64(662), liveRegistry.live.Load(),
+			"the processor publishes the summed request capacity across all sources")
+
+		for _, source := range []string{"override", "engine", "config", "default"} {
+			require.Equalf(t, map[string]float64{
+				"override": 30,
+				"engine":   512,
+				"config":   20,
+				"default":  100,
+			}[source], poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_requests", source),
+				"requests gauge for %s", source)
+			require.Equalf(t, map[string]float64{
+				"override": 3000,
+				"engine":   0,
+				"config":   2000,
+				"default":  1000000,
+			}[source], poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_tokens", source),
+				"tokens gauge for %s", source)
+		}
+	})
+
+	t.Run("detector without capacity reporting produces no series", func(t *testing.T) {
+		metrics.Reset()
+		h := newTestHarness(t, testCleanupTick)
+		h.processor.poolName = poolCapacityTestPoolName
+
+		liveRegistry := &liveCapacityRegistry{MockRegistryDataPlane: h.MockRegistryDataPlane}
+		h.processor.registry = liveRegistry
+		h.processor.recordPoolCapacity(h.endpointCandidates.Candidates)
+
+		require.Zero(t, liveRegistry.live.Load(),
+			"a detector that does not report capacity publishes nothing")
+		require.Equal(t, -1.0, poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_requests", "config"),
+			"a detector that does not report capacity records no series")
+		require.Equal(t, -1.0, poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_tokens", "config"),
+			"a detector that does not report capacity records no series")
+	})
+}
+
+// globalUtilizationTestPoolName is the inference pool the global utilization test records
+// under. A unique name isolates the test's series from other tests in the package.
+const globalUtilizationTestPoolName = "global-utilization-gone-pool"
+
+// globalUtilizationValue reads the all-bands capacity utilization gauge for the given metric and
+// globalUtilizationTestPoolName. It returns -1 when the series is absent.
+func globalUtilizationValue(t *testing.T, metric string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != metric {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "inference_pool" && l.GetValue() == globalUtilizationTestPoolName {
+					return m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	return -1
+}
+
+// TestProcessor_GlobalCapacityUtilizationGone covers the all-bands utilization gauges when the
+// global capacity goes away, for example the live intake capacity when the pool scales to zero:
+// the series is deleted instead of keeping its last sample.
+func TestProcessor_GlobalCapacityUtilizationGone(t *testing.T) {
+	metrics.Register()
+
+	h := newTestHarness(t, testCleanupTick)
+	h.processor.poolName = globalUtilizationTestPoolName
+	h.addQueue(testFlow)
+	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+		return contracts.CapacitySnapshot{
+			Global: contracts.CapacityDimension{Len: 3, ByteSize: 50, CapacityRequests: 4, CapacityBytes: 100},
+			Band:   contracts.CapacityDimension{Len: 3, ByteSize: 50, CapacityRequests: 4, CapacityBytes: 100},
+		}, nil
+	}
+
+	h.processor.recordCapacityUtilization()
+	require.Equal(t, 0.75, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"))
+	require.Equal(t, 0.5, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"))
+
+	// The global capacity goes away: the gauges must be deleted rather than keep the last sample.
+	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+		return contracts.CapacitySnapshot{
+			Global: contracts.CapacityDimension{Len: 3, ByteSize: 50},
+			Band:   contracts.CapacityDimension{Len: 3, ByteSize: 50, CapacityRequests: 5000},
+		}, nil
+	}
+	h.processor.recordCapacityUtilization()
+	require.Equal(t, -1.0, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"),
+		"the request utilization series is deleted when the global request capacity goes away")
+	require.Equal(t, -1.0, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"),
+		"the byte utilization series is deleted when the global byte capacity goes away")
+
+	// Reinserting the series makes a second delete observable while both limits remain unset.
+	metrics.RecordFlowControlGlobalCapacityUtilizationRequests(globalUtilizationTestPoolName, 0.25)
+	metrics.RecordFlowControlGlobalCapacityUtilizationBytes(globalUtilizationTestPoolName, 0.5)
+	t.Cleanup(func() {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationRequests(globalUtilizationTestPoolName)
+		metrics.DeleteFlowControlGlobalCapacityUtilizationBytes(globalUtilizationTestPoolName)
+	})
+	h.processor.recordCapacityUtilization()
+	assert.Equal(t, 0.25, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"))
+	assert.Equal(t, 0.5, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"))
 }

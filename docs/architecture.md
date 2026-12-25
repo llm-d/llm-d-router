@@ -140,6 +140,14 @@ requestHandler:
 SGLang OpenAI routes give the `x-data-parallel-rank` header precedence over
 `routed_dp_rank` in the body. The Coordinator strips the header from incoming
 HTTP requests unless its `server.body_fields_sanitization_policy` is `trustCaller`.
+SGLang also reads `x-override-bootstrap-host`, `x-override-bootstrap-port`,
+`x-override-bootstrap-room`, `x-override-routed-dp-rank`, and
+`x-override-disagg-prefill-dp-rank` ahead of the matching body fields. The EPP
+drops client copies of these headers at ingress and removes them from the
+forwarded request under every sanitization policy, and the standalone chart's
+fail-open route removes them too. The EPP sets `x-override-routed-dp-rank` itself
+on a request to a [data-parallel rank endpoint](data-parallel-ranks.md#rank-endpoints)
+that does not go through the P/D sidecar.
 
 To trust an internal caller such as the Coordinator while still sanitizing
 direct client traffic, configure `requestHandler.trustedCallerAuth` with a
@@ -239,14 +247,12 @@ The first two lines of the configuration are constant and must appear as is.
 
 ### API versions
 
-The EPP accepts two configuration API versions:
-
 | `apiVersion` | Status |
 |---|---|
 | `llm-d.ai/v1` | Current. |
-| `llm-d.ai/v1alpha1` | Deprecated, reported on startup. Support ends in a later release. |
+| `llm-d.ai/v1alpha1` | Rejected. |
 
-The deprecated version is read as `v1` and yields the same configuration as the equivalent `v1` document for shared fields. `metrics`, `requestHandler.dataProducers`, and `flowControl.crossReplica` exist only in `llm-d.ai/v1` and are rejected by strict decoding under `llm-d.ai/v1alpha1`. The field placements that differ are all under `dataLayer`:
+The field placements that differ between `v1alpha1` and `v1` are all under `dataLayer`:
 
 | `v1alpha1` | `v1` |
 |---|---|
@@ -255,7 +261,7 @@ The deprecated version is read as `v1` and yields the same configuration as the 
 | `crossReplicaPublishTimeout` | `crossReplica.publishTimeout` |
 | `discovery.pluginRef` | `discovery.endpoints.pluginRef` |
 
-Moving a configuration to `v1` means changing the `apiVersion` line, and, where these fields are set, writing them in their `v1` placement:
+Moving a `v1alpha1` configuration to `v1` means changing the `apiVersion` line, and, where these fields are set, writing them in their `v1` placement:
 
 ```yaml
 # v1alpha1
@@ -277,7 +283,7 @@ dataLayer:
     publishTimeout: 2s
 ```
 
-All other shared fields keep their names, defaults, and meaning.
+All other `v1alpha1` fields keep their names, defaults, and meaning in `v1`.
 
 ### `Plugins` Configuration
 
@@ -382,7 +388,11 @@ Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
 Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
 supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
 and all fields outside `schedulingProfiles` are set at startup; changes to them are rejected
-and the last valid configuration remains active. `--config-text` cannot be watched.
+and the last valid configuration remains active. The one exception is the `parameters` of a
+plugin that implements `Reconfigurable`: the plugin validates the new parameters, refuses any it
+can only take at startup, and applies them only once the whole reload is accepted. For example,
+the `disaggregatedset-rollout-screener` takes a new `revisionGating.trafficSplit` this way.
+`--config-text` cannot be watched.
 If EPP cannot start the file watcher, it logs the setup error and polls the file every 30 seconds.
 
 Watched configuration files have a 1 MiB limit. Mount the ConfigMap as a directory and point
@@ -428,7 +438,7 @@ FlowControl:
   does, it is also appended as a filter to every scheduling profile that does not list it, whether or
   not the `flowControl` feature gate is enabled. With default parameters, `utilization-detector`
   removes endpoints whose metrics are missing or older than 200ms, whose waiting queue, less the
-  requests whose KV transfer is in progress, is 5 or more, or whose KV cache utilization is 0.8 or
+  requests whose KV transfer is in progress, is 5 or more, or whose KV cache utilization is 1.0 or
   more. When that would remove every endpoint, it keeps them all.
 
 DataLayer:
@@ -445,6 +455,9 @@ DataProducer:
   Creation is transitive, since an auto-created producer can itself require a data key with a default,
   and is bounded by the number of distinct default producers. Startup fails if a required data key is
   still unproduced when creation stops.
+- A `precise-prefix-cache-producer` that is the only configured producer of `PrefixCacheMatchInfo`
+  [also serves its default name](../pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/README.md),
+  so no `approx-prefix-cache-producer` is created.
 
 ### Available plugins
 

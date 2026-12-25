@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
@@ -62,10 +64,10 @@ func TestNotificationCacheOverride(t *testing.T) {
 		Scheme: scheme,
 		Cache:  cache.Options{ByObject: map[client.Object]cache.ByObject{&corev1.Pod{}: managerPodScope}},
 	}
-	notificationCacheOverride(map[client.Object]cache.ByObject{
+	engine.NotificationCacheOverride(map[client.Object]cache.ByObject{
 		unstructuredOf(sliceGVK): {Namespaces: map[string]cache.Config{"models": {LabelSelector: sel}}},
 		unstructuredOf(podGVK):   {Label: sel},
-	})(opts)
+	}, setupLog)(opts)
 
 	byGVK := map[schema.GroupVersionKind][]cache.ByObject{}
 	for obj, scope := range opts.Cache.ByObject {
@@ -80,7 +82,7 @@ func TestNotificationCacheOverride(t *testing.T) {
 	require.Equal(t, []cache.ByObject{managerPodScope}, byGVK[podGVK], "the manager's Pod scope is kept")
 
 	empty := &ctrl.Options{}
-	notificationCacheOverride(nil)(empty)
+	engine.NotificationCacheOverride(nil, setupLog)(empty)
 	require.Nil(t, empty.Cache.ByObject)
 }
 
@@ -176,6 +178,47 @@ func TestRegisterAdminHandlers_EndpointsAPI(t *testing.T) {
 		require.Equal(t, http.StatusOK, getStatus(mux, engine.EndpointsAPIPath))
 		require.Equal(t, http.StatusOK, getStatus(mux, engine.PluginStateDebugPath))
 		require.Equal(t, http.StatusOK, getStatus(mux, engine.SchedulingDecisionsDebugPath))
+	})
+}
+
+func TestSetup_KubernetesDiscoveryLeaderElectionID(t *testing.T) {
+	server, _ := newDrainTestBackend(t, &atomic.Bool{})
+	base := newDrainTestOptions(server)
+	base.PoolName = ""
+	base.PoolNamespace = "models"
+	base.EndpointSelector = nil
+	base.ConfigText = kubernetesDiscoveryConfig(t)
+	base.AllowExperimentalPlugins = true
+	base.EnableLeaderElection = true
+
+	for _, tc := range []struct{ name, podName, wantID string }{
+		{"deployment", "router-blue-7d9f8b6c5-x2k4p", "epp-models-router-blue.llm-d.ai"},
+		{"statefulset", "router-green-2", "epp-models-router-green.llm-d.ai"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("POD_NAME", tc.podName)
+			opts := *base
+			var electionID string
+			setupDrainTestRunnerWithManager(t.Context(), t, &opts, func(o *ctrl.Options) {
+				require.True(t, o.LeaderElection)
+				require.Equal(t, opts.PoolNamespace, o.LeaderElectionNamespace)
+				electionID = o.LeaderElectionID
+
+				// The manager has its election options. Skip the runner's wait on
+				// mgr.Elected() because this test never starts the manager.
+				opts.EnableLeaderElection = false
+				o.NewCache = func(*rest.Config, cache.Options) (cache.Cache, error) {
+					return &informertest.FakeInformers{}, nil
+				}
+			})
+			require.Equal(t, tc.wantID, electionID)
+		})
+	}
+
+	t.Run("missing_pod_name", func(t *testing.T) {
+		t.Setenv("POD_NAME", "")
+		_, _, err := NewRunner().setup(t.Context(), t.Context(), &rest.Config{Host: "https://127.0.0.1:1"}, base, nil)
+		require.ErrorContains(t, err, "pod name is required")
 	})
 }
 

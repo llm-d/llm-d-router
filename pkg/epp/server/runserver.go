@@ -123,9 +123,8 @@ func NewDefaultExtProcServerRunner() *ExtProcServerRunner {
 	return NewExtProcServerRunner(opts, controller.NewDefaultControllerConfig(), eng)
 }
 
-// SetupWithManager registers the InferenceObjective and InferenceModelRewrite
-// reconcilers when the EPP serves an InferencePool. The endpoint discovery
-// plugin watches the pool and its Pods.
+// SetupWithManager registers the engine's manager runnables and Kubernetes
+// reconcilers on mgr.
 func (r *ExtProcServerRunner) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Engine == nil {
 		return errEngineNotConfigured

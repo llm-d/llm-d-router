@@ -69,15 +69,6 @@ func (r *EvictionRegistry) Get(requestID string) chan struct{} {
 	return v.(*evictionEntry).ch
 }
 
-// SetReason records the eviction reason for a request before the channel is closed.
-func (r *EvictionRegistry) SetReason(requestID string, reason errcommon.RequestDroppedReason) {
-	v, ok := r.entries.Load(requestID)
-	if !ok {
-		return
-	}
-	v.(*evictionEntry).reason.Store(reason)
-}
-
 // GetReason returns the eviction reason for a request, or empty string if not found.
 func (r *EvictionRegistry) GetReason(requestID string) errcommon.RequestDroppedReason {
 	v, ok := r.entries.Load(requestID)

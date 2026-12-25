@@ -15,18 +15,25 @@ limitations under the License.
 */
 
 // Package enginecapacity provides a datalayer plugin that stamps each endpoint
-// with an EngineCapacity attribute carrying the request concurrency limit the
-// serving engine was configured with.
+// with an EngineCapacity attribute carrying the request limits the serving
+// engine was configured with.
 //
-// The limit is parsed from the pod's serving container command line
-// (--max-num-seqs) at Pod notification time and cached per pod. An engine whose
-// command line does not set it yields no attribute, and consumers keep their
-// configured capacity.
+// The limits are parsed from the pod's serving container command line
+// (--max-num-seqs and the engine's queue cap) at Pod notification time and
+// cached per pod. An engine whose command line sets neither yields no
+// attribute, and consumers keep their configured capacity.
+//
+// vLLM applies --max-num-seqs to each data-parallel engine. An endpoint that
+// carries every rank behind its port (RankByHeader unset) gets --max-num-seqs
+// times the engines that port runs requests on; a rank endpoint gets
+// --max-num-seqs.
 package enginecapacity
 
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,7 +62,72 @@ var podGVK = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
 const (
 	//#nosec G101 -- engine flag name, not a credential
 	maxNumSeqsFlag = "--max-num-seqs"
+
+	// maxNumQueuedReqsFlag is vLLM's cap on the waiting and running requests
+	// of every engine behind one API server.
+	maxNumQueuedReqsFlag = "--max-num-queued-reqs"
+	// maxQueuedRequestsFlag is SGLang's cap on the waiting queue of one
+	// data-parallel rank. A prefill or decode server ignores it.
+	maxQueuedRequestsFlag = "--max-queued-requests"
+	// disaggregationModeFlag makes an SGLang server a prefill or a decode
+	// server. Its default, disaggregationModeNull, is unified serving.
+	disaggregationModeFlag = "--disaggregation-mode"
+	disaggregationModeNull = "null"
+	// maxWaitingQueueLengthFlag is llm-d-inference-sim's cap on the waiting
+	// queue of one data-parallel rank. Each rank serves on a port of its own.
+	maxWaitingQueueLengthFlag = "--max-waiting-queue-length"
 )
+
+// vLLM data-parallel flags, each in its long and short form.
+var (
+	dataParallelSizeFlags      = []string{"--data-parallel-size", "-dp"}
+	dataParallelSizeLocalFlags = []string{"--data-parallel-size-local", "-dpl"}
+	dataParallelRankFlags      = []string{"--data-parallel-rank", "-dpn"}
+	dataParallelStartRankFlags = []string{"--data-parallel-start-rank", "-dpr"}
+	hybridLBFlags              = []string{"--data-parallel-hybrid-lb", "-dph"}
+	externalLBFlags            = []string{"--data-parallel-external-lb", "-dpe"}
+	multiPortExternalLBFlags   = []string{"--data-parallel-multi-port-external-lb", "-dpm"}
+)
+
+// SGLang data-parallel flags. A server runs one scheduler for each rank, and
+// the ranks are the product of the two sizes.
+var (
+	sglangDPSizeFlags     = []string{"--dp-size", "--data-parallel-size"}
+	sglangAttnDPSizeFlags = []string{"--attn-dp-size", "--attention-data-parallel-size"}
+)
+
+// podCapacity is the request capacity parsed from a pod's command line.
+type podCapacity struct {
+	// engine is --max-num-seqs, the limit of one data-parallel engine. Zero
+	// when the command line does not set it.
+	engine int64
+	// port is engine times the engines behind one API server port, saturated
+	// at math.MaxInt64.
+	port int64
+	// engineQueue and portQueue are the requests that can wait on one engine
+	// and on the engines of the pod behind a single port. Nil when the command
+	// line does not tell.
+	engineQueue, portQueue *int64
+}
+
+// forEndpoint returns the EngineCapacity of an endpoint of a pod that has
+// podEndpoints of them. Each of several endpoints has the queue of one engine:
+// the ranks share a port behind a header or, as with SGLang's Rust server, have
+// a port each, which the command line does not show.
+func (c podCapacity) forEndpoint(ep fwkdl.Endpoint, podEndpoints int) *attrenginecapacity.EngineCapacity {
+	seqs, queue := c.port, c.portQueue
+	if podEndpoints > 1 {
+		queue = c.engineQueue
+	}
+	if meta := ep.GetMetadata(); meta != nil && meta.RankByHeader {
+		seqs, queue = c.engine, c.engineQueue
+	}
+	capacity := &attrenginecapacity.EngineCapacity{MaxQueuedRequests: queue}
+	if seqs > 0 {
+		capacity.MaxNumSeqs = &seqs
+	}
+	return capacity
+}
 
 // EngineCapacityExtractor stamps each endpoint with an EngineCapacity attribute.
 // It registers for both endpoint lifecycle events and Pod k8s notifications.
@@ -75,8 +147,8 @@ type EngineCapacityExtractor struct {
 	endpoints map[types.NamespacedName]map[types.NamespacedName]fwkdl.Endpoint
 	// capacities caches the limits parsed from each pod's command line
 	// (ready pods only). Populated by Pod notifications; cleared on pod
-	// delete. A pod whose command line sets neither limit has no entry.
-	capacities map[types.NamespacedName]*attrenginecapacity.EngineCapacity
+	// delete. A pod whose command line sets no limit has no entry.
+	capacities map[types.NamespacedName]podCapacity
 }
 
 // Factory is the plugin factory for engine-capacity-extractor.
@@ -89,7 +161,7 @@ func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplug
 		dk:         attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(name),
 		slot:       fwkdl.NewSlot[*attrenginecapacity.EngineCapacity](attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(name)),
 		endpoints:  make(map[types.NamespacedName]map[types.NamespacedName]fwkdl.Endpoint),
-		capacities: make(map[types.NamespacedName]*attrenginecapacity.EngineCapacity),
+		capacities: make(map[types.NamespacedName]podCapacity),
 	}, nil
 }
 
@@ -130,6 +202,19 @@ func (e *EngineCapacityExtractor) RegisterDependencies(r fwkdl.Registrar) error 
 	})
 }
 
+// stampLocked writes the pod's cached capacity to its endpoints. The caller
+// holds mu.
+func (e *EngineCapacityExtractor) stampLocked(pod types.NamespacedName) {
+	capacity, ok := e.capacities[pod]
+	if !ok {
+		return
+	}
+	endpoints := e.endpoints[pod]
+	for _, ep := range endpoints {
+		e.slot.Put(ep.GetAttributes(), capacity.forEndpoint(ep, len(endpoints)))
+	}
+}
+
 // podKey returns the pod identity key from endpoint metadata.
 // One pod may produce multiple endpoints (one per rank), all sharing the same key.
 func podKey(meta *fwkdl.EndpointMetadata) types.NamespacedName {
@@ -137,7 +222,8 @@ func podKey(meta *fwkdl.EndpointMetadata) types.NamespacedName {
 }
 
 // endpointHandler handles endpoint lifecycle events, stamping the cached
-// engine capacity of the endpoint's pod onto the endpoint.
+// engine capacity of the endpoint's pod onto the pod's endpoints: a new
+// endpoint can change the capacity of the ones before it.
 type endpointHandler struct {
 	ext *EngineCapacityExtractor
 }
@@ -173,10 +259,7 @@ func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) 
 		h.ext.endpoints[key] = make(map[types.NamespacedName]fwkdl.Endpoint)
 	}
 	h.ext.endpoints[key][epKey] = event.Endpoint
-
-	if capacity, ok := h.ext.capacities[key]; ok {
-		h.ext.slot.Put(event.Endpoint.GetAttributes(), capacity)
-	}
+	h.ext.stampLocked(key)
 	return nil
 }
 
@@ -209,30 +292,26 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 		return nil
 	}
 
-	maxNumSeqs := parsePodEngineCapacity(obj)
-	if maxNumSeqs == nil {
+	capacity, ok := parsePodEngineCapacity(obj)
+	if !ok {
 		return nil
 	}
 
+	// Stamping under the lock orders this write against the endpoint handler's,
+	// which runs after a metadata update (rank endpoint or not) and so stamps
+	// last with the endpoint's current metadata.
 	h.ext.mu.Lock()
-	h.ext.capacities[key] = &attrenginecapacity.EngineCapacity{MaxNumSeqs: maxNumSeqs}
-	eps := make([]fwkdl.Endpoint, 0, len(h.ext.endpoints[key]))
-	for _, ep := range h.ext.endpoints[key] {
-		eps = append(eps, ep)
-	}
-	h.ext.mu.Unlock()
-
-	for _, ep := range eps {
-		h.ext.slot.Put(ep.GetAttributes(), &attrenginecapacity.EngineCapacity{MaxNumSeqs: maxNumSeqs})
-	}
+	defer h.ext.mu.Unlock()
+	h.ext.capacities[key] = capacity
+	h.ext.stampLocked(key)
 	return nil
 }
 
-// parsePodEngineCapacity extracts the engine's request concurrency limit
-// (--max-num-seqs) from the pod's containers. The first container whose
-// command line sets it supplies the value. Returns nil when no container sets
-// it.
-func parsePodEngineCapacity(obj *unstructured.Unstructured) *int64 {
+// parsePodEngineCapacity extracts the engine's request limits and
+// data-parallel layout from the pod's containers. The first container whose
+// command line sets a limit supplies them all. Reports false when no container
+// sets one.
+func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) {
 	containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "containers")
 	for _, c := range containers {
 		container, ok := c.(map[string]any)
@@ -243,53 +322,190 @@ func parsePodEngineCapacity(obj *unstructured.Unstructured) *int64 {
 		for _, field := range []string{"command", "args"} {
 			raw, _, _ := unstructured.NestedStringSlice(container, field)
 			for _, entry := range raw {
-				tokens = append(tokens, strings.Fields(entry)...)
+				for _, token := range strings.Fields(entry) {
+					tokens = append(tokens, normalizeFlagName(token))
+				}
 			}
 		}
+		var capacity podCapacity
 		if maxNumSeqs := parseMaxNumSeqs(tokens); maxNumSeqs != nil {
-			return maxNumSeqs
+			capacity.engine = *maxNumSeqs
+			capacity.port = saturatingMul(*maxNumSeqs, portEngines(tokens))
+		}
+		capacity.engineQueue, capacity.portQueue = parseQueueCap(tokens, capacity.port)
+		if capacity != (podCapacity{}) {
+			return capacity, true
 		}
 	}
-	return nil
+	return podCapacity{}, false
 }
 
-// parseMaxNumSeqs scans a command line for --max-num-seqs. Both
-// "--flag value" and "--flag=value" forms are accepted; a value must be a
-// strictly positive integer, and a flag whose value is missing or not a
-// positive integer is ignored. A later occurrence overrides an earlier one,
-// matching engine flag parsing.
+// parseQueueCap returns the requests that can wait on one engine and on the
+// engines behind one API server port before the server rejects the next one,
+// or nil when the command line does not tell. portSeqs is the --max-num-seqs
+// total of the port, or zero when unknown.
+func parseQueueCap(tokens []string, portSeqs int64) (engine, port *int64) {
+	mode := lastValue(tokens, disaggregationModeFlag)
+	unified := mode == "" || mode == disaggregationModeNull
+	if queued := lastNonNegativeInt(tokens, maxQueuedRequestsFlag); queued != nil && unified {
+		total := saturatingMul(*queued, sglangRanks(tokens))
+		return queued, &total
+	}
+	if queued := lastNonNegativeInt(tokens, maxWaitingQueueLengthFlag); queued != nil {
+		return queued, queued
+	}
+	// The engines share vLLM's cap, so it bounds the queue of each and of all.
+	// A cap of 0 leaves no room for a waiting request, whatever --max-num-seqs.
+	if inFlight := lastNonNegativeInt(tokens, maxNumQueuedReqsFlag); inFlight != nil && (portSeqs > 0 || *inFlight == 0) {
+		waiting := max(0, *inFlight-portSeqs)
+		return &waiting, &waiting
+	}
+	return nil, nil
+}
+
+// sglangRanks returns the number of data-parallel ranks of an SGLang server,
+// each with a scheduler and waiting queue of its own.
+func sglangRanks(tokens []string) int64 {
+	ranks := int64(1)
+	for _, flags := range [][]string{sglangDPSizeFlags, sglangAttnDPSizeFlags} {
+		if size := lastPositiveInt(tokens, flags...); size != nil {
+			ranks = saturatingMul(ranks, *size)
+		}
+	}
+	return ranks
+}
+
+// saturatingMul multiplies a, which is not negative, by a positive b, saturated
+// at math.MaxInt64.
+func saturatingMul(a, b int64) int64 {
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+// normalizeFlagName rewrites underscores in the name of a "--" flag to dashes,
+// as vLLM's argument parser does, so "--max_num_seqs=64" reads as
+// "--max-num-seqs=64". Values and single-dash flags are unchanged.
+func normalizeFlagName(token string) string {
+	if !strings.HasPrefix(token, "--") {
+		return token
+	}
+	name, value, hasValue := strings.Cut(token, "=")
+	name = strings.ReplaceAll(name, "_", "-")
+	if !hasValue {
+		return name
+	}
+	return name + "=" + value
+}
+
+// parseMaxNumSeqs scans a command line for --max-num-seqs.
 func parseMaxNumSeqs(tokens []string) *int64 {
-	var maxNumSeqs *int64
-	for i := 0; i < len(tokens); i++ {
-		flag, value, hasInline := strings.Cut(tokens[i], "=")
-		if flag != maxNumSeqsFlag {
+	return lastPositiveInt(tokens, maxNumSeqsFlag)
+}
+
+// portEngines returns the number of data-parallel engines that one API server
+// port of a vllm serve command line runs requests on, resolving the flags as
+// vllm serve does: one engine in external load-balancing mode, the local
+// engines in hybrid mode, and every engine of the data-parallel group in
+// internal mode. Hybrid mode without --data-parallel-size-local returns one.
+func portEngines(tokens []string) int64 {
+	size := lastPositiveInt(tokens, dataParallelSizeFlags...)
+	if size == nil || *size == 1 {
+		return 1
+	}
+	if hasFlag(tokens, dataParallelRankFlags...) ||
+		lastBool(tokens, externalLBFlags...) || lastBool(tokens, multiPortExternalLBFlags...) {
+		return 1
+	}
+	local := lastPositiveInt(tokens, dataParallelSizeLocalFlags...)
+	hybrid := lastBool(tokens, hybridLBFlags...) || (local != nil && hasFlag(tokens, dataParallelStartRankFlags...))
+	switch {
+	case !hybrid:
+		return *size
+	case local == nil:
+		return 1
+	default:
+		return min(*local, *size)
+	}
+}
+
+// lastPositiveInt returns the last value of the flags named that is a strictly
+// positive integer.
+func lastPositiveInt(tokens []string, names ...string) *int64 {
+	return lastInt(tokens, 1, names...)
+}
+
+// lastNonNegativeInt returns the last value of the flags named that is an
+// integer of 0 or more, for a cap that an engine accepts as 0.
+func lastNonNegativeInt(tokens []string, names ...string) *int64 {
+	return lastInt(tokens, 0, names...)
+}
+
+// lastInt returns the last value of the flags named that is an integer of at
+// least minimum; any other value is ignored. A later occurrence overrides an
+// earlier one, matching engine flag parsing.
+func lastInt(tokens []string, minimum int64, names ...string) *int64 {
+	var last *int64
+	for _, value := range flagValues(tokens, names...) {
+		if parsed, err := strconv.ParseInt(value, 10, 64); err == nil && parsed >= minimum {
+			last = &parsed
+		}
+	}
+	return last
+}
+
+// lastValue returns the last value of the flag named, or an empty string when
+// the command line does not set it.
+func lastValue(tokens []string, name string) string {
+	values := flagValues(tokens, name)
+	if len(values) == 0 {
+		return ""
+	}
+	return values[len(values)-1]
+}
+
+// hasFlag reports whether the command line sets any of the flags named.
+func hasFlag(tokens []string, names ...string) bool {
+	return slices.ContainsFunc(tokens, func(token string) bool {
+		flag, _, _ := strings.Cut(token, "=")
+		return slices.Contains(names, flag)
+	})
+}
+
+// lastBool reports the value of a boolean flag given by its long and short
+// names: true after a set, false after "--no-" plus the long name, with a later
+// occurrence overriding an earlier one.
+func lastBool(tokens []string, names ...string) bool {
+	negated := "--no-" + strings.TrimPrefix(names[0], "--")
+	value := false
+	for _, token := range tokens {
+		switch {
+		case slices.Contains(names, token):
+			value = true
+		case token == negated:
+			value = false
+		}
+	}
+	return value
+}
+
+// flagValues returns the value of each occurrence of the flags named, in both
+// the "--flag value" and the "--flag=value" form. A missing value is an empty
+// string.
+func flagValues(tokens []string, names ...string) []string {
+	var values []string
+	for i, token := range tokens {
+		flag, value, hasInline := strings.Cut(token, "=")
+		if !slices.Contains(names, flag) {
 			continue
 		}
-		if parsed := flagValue(value, hasInline, func() string {
-			return nextToken(tokens, i)
-		}); parsed != nil {
-			maxNumSeqs = parsed
+		if !hasInline {
+			value = nextToken(tokens, i)
 		}
+		values = append(values, value)
 	}
-	return maxNumSeqs
-}
-
-// flagValue resolves the value of one flag occurrence: the inline value after
-// '=', or the following token. It returns nil when the value is absent or not
-// a strictly positive integer.
-func flagValue(inline string, hasInline bool, next func() string) *int64 {
-	value := inline
-	if !hasInline {
-		value = next()
-	}
-	if value == "" || strings.HasPrefix(value, "-") {
-		return nil
-	}
-	parsed, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || parsed <= 0 {
-		return nil
-	}
-	return &parsed
+	return values
 }
 
 // nextToken returns the token following index i when one exists and is not
