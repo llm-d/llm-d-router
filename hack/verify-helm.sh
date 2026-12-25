@@ -1658,11 +1658,10 @@ if ! grep -q -- '--secure-serving=false' "${flag_render_output}"; then
   exit 1
 fi
 
-echo "Verifying router.epp.metricsDataSource.insecureSkipVerify renders the configured value..."
+echo "Verifying router.epp.metricsDataSource.insecureSkipVerify renders the configured value into both built-in configs..."
 for chart in llm-d-router-gateway llm-d-router-standalone; do
-  for skip_verify_case in "default:true" "true:true" "false:false"; do
-    skip_verify_set="${skip_verify_case%%:*}"
-    skip_verify_want="${skip_verify_case##*:}"
+  for skip_verify_case in "default:true:1" "true:true:1" "false:false:2"; do
+    IFS=: read -r skip_verify_set skip_verify_want skip_verify_count <<< "${skip_verify_case}"
     skip_verify_args=""
     if [ "${skip_verify_set}" != "default" ]; then
       skip_verify_args="--set router.epp.metricsDataSource.insecureSkipVerify=${skip_verify_set}"
@@ -1671,8 +1670,9 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     skip_verify_render_command="${HELM} template ${SCRIPT_ROOT}/config/charts/${chart} --set router.modelServers.matchLabels.app=llm-instance-gateway ${skip_verify_args} > ${skip_verify_render_output}"
     echo "Executing: ${skip_verify_render_command}"
     eval "${skip_verify_render_command}"
-    if ! grep -Eq -- "^[[:space:]]+insecureSkipVerify: ${skip_verify_want}$" "${skip_verify_render_output}"; then
-      echo "${chart} did not render insecureSkipVerify: ${skip_verify_want} for router.epp.metricsDataSource.insecureSkipVerify=${skip_verify_set}"
+    skip_verify_got=$(grep -Ec -- "^[[:space:]]+insecureSkipVerify: ${skip_verify_want}$" "${skip_verify_render_output}" || true)
+    if [ "${skip_verify_got}" != "${skip_verify_count}" ]; then
+      echo "${chart} rendered insecureSkipVerify: ${skip_verify_want} ${skip_verify_got} times, expected ${skip_verify_count}, for router.epp.metricsDataSource.insecureSkipVerify=${skip_verify_set}"
       exit 1
     fi
   done
@@ -1694,12 +1694,13 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
         echo "${chart} unexpectedly rendered metrics-data-source port for router.epp.metricsDataSource.port=${metrics_port_set}"
         exit 1
       fi
-    elif ! awk -v want="${metrics_port_want}" '/- type: metrics-data-source/{m=1; next} m && /^    - /{m=0} m && $1 == "port:" && $2 == want {found=1} END{exit !found}' "${metrics_port_render_output}"; then
-      echo "${chart} did not render port: ${metrics_port_want} under metrics-data-source for router.epp.metricsDataSource.port=${metrics_port_set}"
+    elif ! awk -v want="${metrics_port_want}" '/- type: metrics-data-source/{m=1; next} m && /^    - /{m=0} m && $1 == "port:" && $2 == want {n++} END{exit n != 2}' "${metrics_port_render_output}"; then
+      echo "${chart} did not render port: ${metrics_port_want} under metrics-data-source in both built-in configs for router.epp.metricsDataSource.port=${metrics_port_set}"
       exit 1
     fi
   done
-  for bad_metrics_port in 0 -1 65536 abc; do
+  # --set keeps a value with a leading zero as a string, which int reads as octal.
+  for bad_metrics_port in 0 -1 65536 abc 010000 070000 08000; do
     expect_reject "${chart}" 'router.epp.metricsDataSource.port must be' \
       --set router.modelServers.matchLabels.app=llm-instance-gateway --set "router.epp.metricsDataSource.port=${bad_metrics_port}"
   done
@@ -1731,6 +1732,42 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     fi
     echo "${chart} did not reject non-boolean ${bad_filter_args}"
     exit 1
+  done
+done
+
+echo "Verifying payload-agnostic.yaml follows router.epp.metricsDataSource and router.modelServers.type..."
+# A router.epp.sharedPlugins entry replaces the generated plugin of the same name, but conflicts with it when
+# filterByQueryParam is set. A null entry is skipped.
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  for payload_case in \
+    'default|{}|vllm|{}|[]' \
+    'engine|{}|SGLang|{}|[{"parameters":{"defaultEngine":"sglang"},"type":"core-metrics-extractor"}]' \
+    'port|{"port":8000}|vllm|{}|[{"parameters":{"insecureSkipVerify":true,"path":"/metrics","port":8000,"scheme":"http"},"type":"metrics-data-source"}]' \
+    'https|{"scheme":"https","path":"/m","insecureSkipVerify":false}|SGLang|{}|[{"parameters":{"insecureSkipVerify":false,"path":"/m","scheme":"https"},"type":"metrics-data-source"},{"parameters":{"defaultEngine":"sglang"},"type":"core-metrics-extractor"}]' \
+    'shared-source|{"port":8000}|SGLang|{"metrics-data-source":{"type":"metrics-data-source","parameters":{"path":"/shared"}}}|[{"parameters":{"defaultEngine":"sglang"},"type":"core-metrics-extractor"},{"name":"metrics-data-source","parameters":{"path":"/shared"},"type":"metrics-data-source"}]' \
+    'shared-extractor|{"port":8000}|SGLang|{"metrics-data-source":null,"core-metrics-extractor":{"type":"core-metrics-extractor","parameters":{"defaultEngine":"vllm"}}}|[{"parameters":{"insecureSkipVerify":true,"path":"/metrics","port":8000,"scheme":"http"},"type":"metrics-data-source"},{"name":"core-metrics-extractor","parameters":{"defaultEngine":"vllm"},"type":"core-metrics-extractor"}]'; do
+    IFS='|' read -r payload_name payload_source payload_engine payload_shared payload_want <<< "${payload_case}"
+    payload_output="${TEMP_DIR}/${chart}-payload-agnostic-${payload_name}-render.yaml"
+    ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" \
+      --set router.modelServers.matchLabels.app=llm-instance-gateway \
+      --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
+      --set "router.modelServers.type=${payload_engine}" \
+      --set-json "router.epp.metricsDataSource=${payload_source}" \
+      --set-json "router.epp.sharedPlugins=${payload_shared}" > "${payload_output}" || exit 1
+    payload_got=$("${YQ}" -N 'select(.kind == "ConfigMap" and (.data | has("payload-agnostic.yaml"))) | .data."payload-agnostic.yaml"' "${payload_output}" \
+      | "${YQ}" -o=json -I=0 '[.plugins[] | select(.type == "metrics-data-source" or .type == "core-metrics-extractor")] | sort_keys(..)') || exit 1
+    if [ "${payload_got}" != "${payload_want}" ]; then
+      echo "${chart} (${payload_name}): expected payload-agnostic.yaml metrics plugins ${payload_want}, got ${payload_got}"
+      exit 1
+    fi
+  done
+  for conflict_source in '{"filterByQueryParam":false}' '{"filterByQueryParam":true}' \
+    '{"filterByQueryParam":false,"scheme":"https","path":"/m","port":8000,"insecureSkipVerify":false}'; do
+    expect_reject "${chart}" 'router.epp.sharedPlugins.metrics-data-source conflicts with a plugin of the same name' \
+      --set router.modelServers.matchLabels.app=llm-instance-gateway \
+      --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
+      --set-json "router.epp.metricsDataSource=${conflict_source}" \
+      --set-json 'router.epp.sharedPlugins={"metrics-data-source":{"type":"metrics-data-source","parameters":{"scheme":"https"}}}'
   done
 done
 
