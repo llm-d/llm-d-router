@@ -137,7 +137,7 @@ func TestServeVLLMGRPC_SanitizesOriginalBodyAndLogsFieldNamesOnly(t *testing.T) 
 
 			vllmReq, ok := step.captured.GRPC.(*pipeline.VLLMGRPCRequest)
 			require.True(t, ok)
-			built, buildErr := vllmReq.Req.Frame(vllmwire.LegOptions{Media: vllmwire.MediaAll})
+			built, buildErr := vllmReq.Req.Frame(vllmwire.LegOptions{})
 			require.NoError(t, buildErr)
 			var gotBuilt vllmpb.GenerateRequest
 			require.NoError(t, proto.Unmarshal(built[grpcframe.HeaderLen:], &gotBuilt))

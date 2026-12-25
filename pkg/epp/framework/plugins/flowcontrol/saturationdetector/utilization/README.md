@@ -91,6 +91,29 @@ This approach allows the Flow Controller to manage average pool load, while the 
 
 **Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits or stale), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option. Each such call increments the `utilization_detector_filter_fail_open_total` counter.
 
+### Engines with a bounded queue
+
+An engine with a cap on its waiting queue rejects a request that finds the queue full. `MaxQueueLimit` must not be above that cap: the filter would keep an endpoint whose engine rejects the request. SGLang with `--enable-priority-scheduling` can abort a waiting request of lower priority instead of the new one.
+
+| Engine | Flag | Highest `MaxQueueLimit` |
+|---|---|---|
+| SGLang | `--max-queued-requests`, a cap for each data-parallel rank, ignored with `--disaggregation-mode prefill` or `decode` | The value times the ranks behind the endpoint |
+| vLLM | `--max-num-queued-reqs`, a cap on the waiting and running requests of all engines behind the port | The value less `--max-num-seqs` times those engines |
+| `llm-d-inference-sim` | `--max-waiting-queue-length` | The value |
+
+With an `engine-capacity-extractor` configured under its default name, the filter compares `MaxQueueLimit` every 30 seconds with the cap on the command line of its candidate pods and logs a warning with both numbers, once for each distinct cap. The extractor is an Alpha plugin and needs `--allow-experimental-plugins`. This configuration keeps `MaxQueueLimit` at 6 for SGLang with `--max-queued-requests 8`:
+
+```yaml
+plugins:
+- type: engine-capacity-extractor
+- type: utilization-detector
+  parameters:
+    queueDepthThreshold: 5
+    headroom: 0.2
+```
+
+A limit within the cap does not rule out every rejection: the filter returns all candidates when none passes, the queue depth can lag the engine's queue, and one data-parallel rank can fill its queue before the others.
+
 ## Inputs consumed
 
 The plugin consumes standard metrics from endpoints:
@@ -100,7 +123,7 @@ The plugin consumes standard metrics from endpoints:
 - `CacheBlockSize` and `CacheNumBlocks` (KV cache capacity, used by the projected KV cache growth).
 - `UpdateTime` (Timestamp used to calculate metric staleness).
 
-It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-load-producer` for the scrape-lag credit and the projected KV cache growth.
+It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-load-producer` for the scrape-lag credit and the projected KV cache growth, and the `EngineCapacity` attribute of the `engine-capacity-extractor` for the check of the queue limit.
 
 ## Configuration
 

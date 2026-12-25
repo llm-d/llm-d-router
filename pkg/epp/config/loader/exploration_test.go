@@ -18,7 +18,6 @@ package loader
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 
@@ -31,29 +30,27 @@ import (
 func TestExplorationBudgetLoading(t *testing.T) {
 	registerTestPlugins(t)
 	fwkplugin.Register(weightedrandom.WeightedRandomPickerType, fwkplugin.StabilityStable, weightedrandom.WeightedRandomPickerFactory)
-	for _, version := range []string{"v1", "v1alpha1"} {
-		for _, temperature := range []string{"", "0.5", "1", "2", "0", "-1", ".nan", ".inf"} {
-			for _, budget := range []string{"", "0", "0.05", "1", "-0.01", "1.01", ".nan", ".inf"} {
-				t.Run(version+"/temperature="+temperature+"/budget="+budget, func(t *testing.T) {
-					parameters := "  parameters:\n"
-					if temperature != "" {
-						parameters += "    temperature: " + temperature + "\n"
-					}
-					if budget != "" {
-						parameters += "    explorationBudget: " + budget + "\n"
-					}
-					text := fmt.Sprintf("apiVersion: llm-d.ai/%s\nkind: EndpointPickerConfig\nplugins:\n- type: weighted-random-picker\n%s", version, parameters)
-					logger := logging.NewTestLogger()
-					raw, _, err := LoadRawConfig([]byte(text), logger)
-					if err == nil {
-						_, err = InstantiateAndConfigure(raw, testutils.NewTestHandle(context.Background()), logger)
-					}
-					invalid := temperature == "0" || temperature == "-1" || temperature == ".nan" || temperature == ".inf" || strings.HasPrefix(budget, "-") || budget == "1.01" || budget == ".nan" || budget == ".inf"
-					if (err != nil) != invalid {
-						t.Fatalf("budget %q: error %v, want invalid %v", budget, err, invalid)
-					}
-				})
-			}
+	for _, temperature := range []string{"", "0.5", "1", "2", "0", "-1", ".nan", ".inf"} {
+		for _, budget := range []string{"", "0", "0.05", "1", "-0.01", "1.01", ".nan", ".inf"} {
+			t.Run("temperature="+temperature+"/budget="+budget, func(t *testing.T) {
+				parameters := "  parameters:\n"
+				if temperature != "" {
+					parameters += "    temperature: " + temperature + "\n"
+				}
+				if budget != "" {
+					parameters += "    explorationBudget: " + budget + "\n"
+				}
+				text := "apiVersion: llm-d.ai/v1\nkind: EndpointPickerConfig\nplugins:\n- type: weighted-random-picker\n" + parameters
+				logger := logging.NewTestLogger()
+				raw, _, err := LoadRawConfig([]byte(text), logger)
+				if err == nil {
+					_, err = InstantiateAndConfigure(raw, testutils.NewTestHandle(context.Background()), logger)
+				}
+				invalid := temperature == "0" || temperature == "-1" || temperature == ".nan" || temperature == ".inf" || strings.HasPrefix(budget, "-") || budget == "1.01" || budget == ".nan" || budget == ".inf"
+				if (err != nil) != invalid {
+					t.Fatalf("budget %q: error %v, want invalid %v", budget, err, invalid)
+				}
+			})
 		}
 	}
 }

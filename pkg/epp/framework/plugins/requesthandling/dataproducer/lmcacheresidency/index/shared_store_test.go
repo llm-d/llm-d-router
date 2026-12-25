@@ -18,6 +18,8 @@ package index
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -71,15 +73,15 @@ func TestSharedStore(t *testing.T) {
 	}
 
 	// the index holds the entries with a scope
-	found, err := kv.Lookup(context.Background(), []kvblock.BlockHash{chunkKeyHash(key(1))}, sets.New[string]())
+	found, err := kv.Lookup(context.Background(), []kvblock.BlockHash{chunkKeyHash(key(1), 0)}, sets.New[string]())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ids := map[string]string{}
-	for _, e := range found[chunkKeyHash(key(1))] {
+	for _, e := range found[chunkKeyHash(key(1), 0)] {
 		ids[e.PodIdentifier] = e.DeviceTier
 	}
-	if ids["node:ns:e:a"] != "cpu" || ids["pool:fs_native"] != "shared_storage" {
+	if ids["node:ns:e:a"] != "node_cpu" || ids["pool:fs_native"] != "shared_storage" {
 		t.Errorf("index entries = %v", ids)
 	}
 
@@ -125,7 +127,7 @@ func TestSharedStoreNoCollisionWithBlockKeys(t *testing.T) {
 		t.Errorf("block key lookup = %+v", found)
 	}
 	// a pod filter does not return the scoped entry of a chunk key
-	found, err = kv.Lookup(ctx, []kvblock.BlockHash{chunkKeyHash(key(1))}, sets.New("10.0.0.5:8000"))
+	found, err = kv.Lookup(ctx, []kvblock.BlockHash{chunkKeyHash(key(1), 0)}, sets.New("10.0.0.5:8000"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,19 +157,19 @@ func TestLookupByTier(t *testing.T) {
 
 	q := Query{Keys: [][]Key{{key(1)}, {key(2)}, {key(3)}, {key(4)}}, Servers: []string{a, b}, L2Order: []string{"fs_native"}}
 	got := ix.tiers(t, q)
-	if m := got[a]; m.Chunks["cpu"] != 3 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
+	if m := got[a]; m.Chunks["node_cpu"] != 3 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
 		t.Errorf("prompt 1, server a: %+v", m)
 	}
-	if m := got[b]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
+	if m := got[b]; m.Chunks["node_cpu"] != 0 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
 		t.Errorf("prompt 1, server b: %+v", m)
 	}
 
 	q.Keys = [][]Key{{key(11)}, {key(12)}, {key(13)}, {key(14)}}
 	got = ix.tiers(t, q)
-	if m := got[a]; m.Chunks["cpu"] != 2 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 4 {
+	if m := got[a]; m.Chunks["node_cpu"] != 2 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 4 {
 		t.Errorf("prompt 2, server a: %+v", m)
 	}
-	if m := got[b]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 0 {
+	if m := got[b]; m.Chunks["node_cpu"] != 0 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 0 {
 		t.Errorf("prompt 2, server b: %+v", m)
 	}
 
@@ -187,5 +189,158 @@ func TestLookupByTier(t *testing.T) {
 	}
 	if m := ix.tiers(t, Query{Keys: q.Keys, Servers: []string{"ns:e:none"}})["ns:e:none"]; !m.Unknown {
 		t.Errorf("server that is not known: %+v", m)
+	}
+}
+
+// countKV counts the calls and the keys of the changes of an index.
+type countKV struct {
+	kvblock.Index
+	addKeys, evictKeys int
+	failAdd, failEvict bool
+}
+
+func (c *countKV) Add(ctx context.Context, engineKeys, requestKeys []kvblock.BlockHash, entries []kvblock.PodEntry, g ...kvblock.EngineGeometry) error {
+	if c.failAdd {
+		return errors.New("add failed")
+	}
+	c.addKeys += len(requestKeys)
+	return c.Index.Add(ctx, engineKeys, requestKeys, entries, g...)
+}
+
+func (c *countKV) Evict(ctx context.Context, keyType kvblock.KeyType, keys []kvblock.BlockHash, entries []kvblock.PodEntry) error {
+	if c.failEvict {
+		return errors.New("evict failed")
+	}
+	c.evictKeys += len(keys)
+	return c.Index.Evict(ctx, keyType, keys, entries)
+}
+
+// A chunk with more placements than the limit of entries for each key of
+// the index keeps all its placements, also after many snapshots.
+func TestSharedStoreKeepsMorePlacementsThanTheKeyLimit(t *testing.T) {
+	kv, err := kvblock.NewInMemoryIndex(nil) // 10 entries for each key
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSharedStore(kv, TierNames{})
+	s.fullEvery = time.Nanosecond // each snapshot writes all entries again
+	const servers = 37
+	ps := make([]Placement, 0, 2*servers+1)
+	for i := range servers {
+		id := fmt.Sprintf("ns:e:n%02d", i)
+		ps = append(ps, Placement{Server: id, Tier: coord.TierL1}, Placement{Server: id, Tier: coord.TierL2, Backend: "disk"})
+	}
+	ps = append(ps, Placement{Tier: coord.TierL2, Backend: "fs_native", Shared: true})
+	for range 5 {
+		s.replaceAll(map[Key][]Placement{key(1): ps, key(2): ps[:3]})
+	}
+	got := s.getMany([]Key{key(1), key(2)})
+	if len(got[0]) != len(ps) {
+		t.Fatalf("key 1 has %d placements, want %d", len(got[0]), len(ps))
+	}
+	l1 := map[string]bool{}
+	for _, p := range got[0] {
+		if p.Tier == coord.TierL1 {
+			l1[p.Server] = true
+		}
+	}
+	if len(l1) != servers {
+		t.Errorf("key 1 has an L1 placement for %d servers, want %d", len(l1), servers)
+	}
+	if len(got[1]) != 3 {
+		t.Errorf("key 2 has %d placements, want 3", len(got[1]))
+	}
+	if s.len() != 2 {
+		t.Errorf("len = %d, want 2", s.len())
+	}
+	// a prefix lookup reads the pages of all keys
+	pre, err := s.getPrefix(context.Background(), []Key{key(1), key(2), key(9)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pre[0]) != len(ps) || len(pre[1]) != 3 || pre[2] != nil {
+		t.Errorf("getPrefix = %d, %d, %v placements", len(pre[0]), len(pre[1]), pre[2])
+	}
+	// fewer placements: the pages that are not necessary go
+	s.replaceAll(map[Key][]Placement{key(1): ps[:2]})
+	if got := s.getMany([]Key{key(1), key(2)}); len(got[0]) != 2 || got[1] != nil {
+		t.Errorf("after the smaller snapshot: %+v", got)
+	}
+	if n := len(s.known); n != 1 {
+		t.Errorf("the store records %d index keys, want 1", n)
+	}
+}
+
+// A snapshot writes only its changes. A full write comes at each fullEvery.
+func TestSharedStoreWritesOnlyChanges(t *testing.T) {
+	kv := &countKV{Index: newKV(t)}
+	s := newSharedStore(kv, TierNames{})
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+	snap := map[Key][]Placement{}
+	for i := range 100 {
+		snap[key(byte(i))] = []Placement{{Server: "ns:e:a", Tier: coord.TierL1}}
+	}
+	s.replaceAll(snap)
+	if kv.addKeys != 100 || kv.evictKeys != 0 {
+		t.Fatalf("first snapshot: %d keys added, %d removed, want 100 and 0", kv.addKeys, kv.evictKeys)
+	}
+	kv.addKeys = 0
+	s.replaceAll(snap)
+	if kv.addKeys != 0 || kv.evictKeys != 0 {
+		t.Fatalf("equal snapshot: %d keys added, %d removed, want 0 and 0", kv.addKeys, kv.evictKeys)
+	}
+	// one key gets a placement, one key loses its placement, one key goes
+	snap[key(1)] = append(snap[key(1)], Placement{Server: "ns:e:b", Tier: coord.TierL1})
+	snap[key(2)] = []Placement{{Server: "ns:e:b", Tier: coord.TierL1}}
+	delete(snap, key(3))
+	s.replaceAll(snap)
+	if kv.addKeys != 2 || kv.evictKeys != 2 {
+		t.Fatalf("changed snapshot: %d keys added, %d removed, want 2 and 2", kv.addKeys, kv.evictKeys)
+	}
+	got := s.getMany([]Key{key(1), key(2), key(3), key(4)})
+	if len(got[0]) != 2 || len(got[1]) != 1 || got[1][0].Server != "ns:e:b" || got[2] != nil || len(got[3]) != 1 {
+		t.Errorf("after the changed snapshot: %+v", got)
+	}
+	// after fullEvery, all entries are written again
+	kv.addKeys, kv.evictKeys = 0, 0
+	now = now.Add(s.fullEvery)
+	s.replaceAll(snap)
+	if kv.addKeys != 99 || kv.evictKeys != 0 {
+		t.Fatalf("full write: %d keys added, %d removed, want 99 and 0", kv.addKeys, kv.evictKeys)
+	}
+}
+
+// A change that the index refuses is made again by the next snapshot.
+func TestSharedStoreRepeatsAFailedChange(t *testing.T) {
+	kv := &countKV{Index: newKV(t)}
+	s := newSharedStore(kv, TierNames{})
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+	a := []Placement{{Server: "ns:e:a", Tier: coord.TierL1}}
+	b := []Placement{{Server: "ns:e:b", Tier: coord.TierL1}}
+
+	kv.failAdd = true
+	s.replaceAll(map[Key][]Placement{key(1): a})
+	kv.failAdd = false
+	if got := s.getMany([]Key{key(1)}); got[0] != nil {
+		t.Fatalf("the add failed but the key has %+v", got[0])
+	}
+	s.replaceAll(map[Key][]Placement{key(1): a})
+	if got := s.getMany([]Key{key(1)}); len(got[0]) != 1 {
+		t.Fatalf("the add was not made again: %+v", got[0])
+	}
+	now = now.Add(time.Second)
+	s.replaceAll(map[Key][]Placement{key(1): a}) // the first full write that has no failure
+
+	kv.failEvict = true
+	s.replaceAll(map[Key][]Placement{key(1): b})
+	kv.failEvict = false
+	if got := s.getMany([]Key{key(1)}); len(got[0]) != 2 {
+		t.Fatalf("the removal failed: want the old and the new placement, got %+v", got[0])
+	}
+	s.replaceAll(map[Key][]Placement{key(1): b})
+	if got := s.getMany([]Key{key(1)}); len(got[0]) != 1 || got[0][0].Server != "ns:e:b" {
+		t.Fatalf("the removal was not made again: %+v", got[0])
 	}
 }

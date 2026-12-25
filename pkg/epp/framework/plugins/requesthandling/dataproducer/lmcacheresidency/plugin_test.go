@@ -152,12 +152,12 @@ func TestTierPrefixTokens(t *testing.T) {
 	got := p.TierPrefixTokens(t.Context(), request(toks), eps)
 	for _, ep := range []fwksched.Endpoint{a1, a2} { // both pods on nodeA read the same server
 		tiers := got[ep.GetMetadata().ID]
-		if tiers["cpu"] != 256 || tiers["shared_storage"] != 512 || tiers["storage"] != 0 {
+		if tiers["node_cpu"] != 256 || tiers["shared_storage"] != 512 || tiers["storage"] != 0 {
 			t.Errorf("%s: %v, want cpu 256, shared_storage 512", ep.GetMetadata().ID.Name, tiers)
 		}
 	}
 	for _, ep := range []fwksched.Endpoint{b1, d} {
-		if tiers := got[ep.GetMetadata().ID]; tiers["cpu"] != 0 || tiers["shared_storage"] != 512 {
+		if tiers := got[ep.GetMetadata().ID]; tiers["node_cpu"] != 0 || tiers["shared_storage"] != 512 {
 			t.Errorf("%s: %v, want cpu 0, shared_storage 512", ep.GetMetadata().ID.Name, tiers)
 		}
 	}
@@ -192,7 +192,7 @@ func TestPlacementsAreInTheIndexOfTheHost(t *testing.T) {
 	}
 	got := p.TierPrefixTokens(t.Context(), request(toks), []fwksched.Endpoint{endpoint("a1", "nodeA")})
 	for _, tiers := range got {
-		if tiers["cpu"] != 0 || tiers["shared_storage"] != 512 {
+		if tiers["node_cpu"] != 0 || tiers["shared_storage"] != 512 {
 			t.Errorf("after a clear of the L1 entries in the index of the host: %v, want cpu 0, shared_storage 512", tiers)
 		}
 	}

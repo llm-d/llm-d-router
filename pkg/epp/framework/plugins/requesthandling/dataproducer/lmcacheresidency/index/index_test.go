@@ -84,20 +84,16 @@ func (ix *Index) tiers(t *testing.T, q Query) map[string]TierMatch {
 	return m
 }
 
-// getMany returns the placements of every key, in the order of keys.
+// getMany returns the placements of every key, in the order of keys. It
+// reads each key by itself, so a key with no entry does not stop the read.
 func (s *sharedStore) getMany(keys []Key) [][]Placement {
-	hashes := hashesOf(keys)
-	found, err := s.lookupAll(context.Background(), hashes)
-	if err != nil {
-		panic(err)
-	}
 	out := make([][]Placement, len(keys))
-	for i, h := range hashes {
-		for _, e := range found[h] {
-			if p, ok := s.placementFrom(e); ok {
-				out[i] = append(out[i], p)
-			}
+	for i, k := range keys {
+		ps, err := s.getPrefix(context.Background(), []Key{k})
+		if err != nil {
+			panic(err)
 		}
+		out[i] = ps[0]
 	}
 	return out
 }
@@ -111,11 +107,11 @@ func TestLookupNeedsEveryRankAndGroup(t *testing.T) {
 	r1 := coord.KeyPlacements{Key: coord.ObjectKey{ChunkHashHex: digest(0).Hex(), ModelName: model, KVRank: k0r1.KVRank}, Placements: []coord.Placement{onL1(s)}}
 	ix.ApplySnapshot([]coord.KeyPlacements{r0})
 	q := Query{Keys: [][]Key{{k0r0, k0r1}}, Servers: []string{s}}
-	if got := ix.tiers(t, q)[s]; got.Chunks["cpu"] != 0 || got.ReadOrder != 0 {
+	if got := ix.tiers(t, q)[s]; got.Chunks["node_cpu"] != 0 || got.ReadOrder != 0 {
 		t.Fatalf("one rank missing: chunk must not count, got %+v", got)
 	}
 	ix.ApplySnapshot([]coord.KeyPlacements{r0, r1})
-	if got := ix.tiers(t, q)[s]; got.Chunks["cpu"] != 1 || got.ReadOrder != 1 {
+	if got := ix.tiers(t, q)[s]; got.Chunks["node_cpu"] != 1 || got.ReadOrder != 1 {
 		t.Fatalf("both ranks present: chunk must count, got %+v", got)
 	}
 }
@@ -154,7 +150,7 @@ func TestStaleServer(t *testing.T) {
 	s := "ns:eng:node1"
 	ix.ApplySnapshot([]coord.KeyPlacements{held(0, onL1(s))})
 	q := Query{Keys: [][]Key{{key(0)}}, Servers: []string{s}, StaleAfter: 30 * time.Second}
-	if m := ix.tiers(t, q)[s]; m.Unknown || m.Chunks["cpu"] != 1 {
+	if m := ix.tiers(t, q)[s]; m.Unknown || m.Chunks["node_cpu"] != 1 {
 		t.Fatalf("fresh server: %+v", m)
 	}
 	*now = now.Add(time.Minute)
@@ -180,5 +176,33 @@ func TestNodeFromInstance(t *testing.T) {
 	}
 	if got := ix.ServerForIP("10.0.0.2"); got != "other" {
 		t.Fatalf("ServerForIP = %q", got)
+	}
+}
+
+// Two ids on one node: the lookup by node returns the server seen last, and
+// the result is the same for each call. A server that left is removed.
+func TestServerForNodeWithTwoIDs(t *testing.T) {
+	ix := New(newKV(t), TierNames{})
+	now := time.Unix(1000, 0)
+	ix.now = func() time.Time { return now }
+	oldID, newID := "ns:old:n1", "ns:new:n1"
+	ix.SetInstances([]coord.Instance{{InstanceID: oldID, IP: "10.0.0.1"}})
+	now = now.Add(time.Minute)
+	ix.SetInstances([]coord.Instance{{InstanceID: newID, IP: "10.0.0.1"}})
+	for range 50 {
+		if got := ix.ServerForNode("n1"); got != newID {
+			t.Fatalf("ServerForNode = %q, want %q", got, newID)
+		}
+		if got := ix.ServerForIP("10.0.0.1"); got != newID {
+			t.Fatalf("ServerForIP = %q, want %q", got, newID)
+		}
+	}
+	now = now.Add(serverRetention)
+	ix.SetInstances([]coord.Instance{{InstanceID: newID, IP: "10.0.0.1"}})
+	if ix.Server(oldID) != nil {
+		t.Errorf("the server %q left but stays in the index", oldID)
+	}
+	if ix.Server(newID) == nil {
+		t.Errorf("the server %q is in the registry but was removed", newID)
 	}
 }
