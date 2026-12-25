@@ -529,7 +529,7 @@ type prefillResponse struct {
 // for a request it finished as abort, such as one still running at its shutdown
 // deadline. Responses and Messages bodies do not report the abort.
 func (r prefillResponse) abortedWithoutHandoff() bool {
-	if params, _ := r.KVTransferParams.(map[string]any); kv.NIXLHasRemoteBlockIDs(params) {
+	if params, _ := r.KVTransferParams.(map[string]any); reqcommon.NIXLHasRemoteBlockIDs(params) {
 		return false
 	}
 	choices, _ := r.Choices.([]any)
