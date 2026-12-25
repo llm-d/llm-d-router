@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -202,24 +203,31 @@ func (p *ContextLengthAware) Filter(ctx context.Context, request *scheduling.Inf
 	contextLength := p.getContextLength(request)
 	logger.V(logging.TRACE).Info("Filtering endpoints by context length", "contextLength", contextLength)
 
+	filtered := p.filterEndpoints(logger, contextLength, endpoints)
+	logger.V(logging.TRACE).Info("Filtered endpoints", "originalCount", len(endpoints),
+		"filteredCount", len(filtered))
+	return filtered
+}
+
+func (p *ContextLengthAware) filterEndpoints(logger logr.Logger, contextLength int, endpoints []scheduling.Endpoint) []scheduling.Endpoint {
+	escapeEnabled := p.escapeProbability > 0
 	filteredEndpoints := []scheduling.Endpoint{}
 	matchedEndpoints := []scheduling.Endpoint{}
 	fallbackEndpoints := []scheduling.Endpoint{}
 
 	for _, endpoint := range endpoints {
 		metadata := endpoint.GetMetadata()
-		if metadata == nil {
-			// Endpoints without metadata are included (treated as no-label).
-			filteredEndpoints = append(filteredEndpoints, endpoint)
-			fallbackEndpoints = append(fallbackEndpoints, endpoint)
-			continue
+		var labels map[string]string
+		if metadata != nil {
+			labels = metadata.Labels
 		}
-
-		rangeStr, hasLabel := metadata.Labels[p.labelName]
+		rangeStr, hasLabel := labels[p.labelName]
 		if !hasLabel {
-			// Endpoints without the label are included (they accept any context length).
+			// Endpoints without the label accept any context length.
 			filteredEndpoints = append(filteredEndpoints, endpoint)
-			fallbackEndpoints = append(fallbackEndpoints, endpoint)
+			if escapeEnabled {
+				fallbackEndpoints = append(fallbackEndpoints, endpoint)
+			}
 			continue
 		}
 
@@ -229,24 +237,25 @@ func (p *ContextLengthAware) Filter(ctx context.Context, request *scheduling.Inf
 			continue
 		}
 
-		if contextLength < r.min {
+		if escapeEnabled && contextLength < r.min {
 			fallbackEndpoints = append(fallbackEndpoints, endpoint)
 		}
 		if contextLength >= r.min && contextLength <= r.max {
 			filteredEndpoints = append(filteredEndpoints, endpoint)
-			matchedEndpoints = append(matchedEndpoints, endpoint)
+			if escapeEnabled {
+				matchedEndpoints = append(matchedEndpoints, endpoint)
+			}
 		}
 	}
 
-	if p.escapeProbability > 0 {
+	if escapeEnabled {
 		if len(matchedEndpoints) != 0 {
-			filteredEndpoints = matchedEndpoints
-		} else if rand.Float64() < p.escapeProbability { //#nosec G404 -- routing exploration, not security-sensitive
-			filteredEndpoints = fallbackEndpoints
+			return matchedEndpoints
+		}
+		if rand.Float64() < p.escapeProbability { //#nosec G404 -- routing exploration, not security-sensitive
+			return fallbackEndpoints
 		}
 	}
-	logger.V(logging.TRACE).Info("Filtered endpoints", "originalCount", len(endpoints),
-		"filteredCount", len(filteredEndpoints))
 	return filteredEndpoints
 }
 

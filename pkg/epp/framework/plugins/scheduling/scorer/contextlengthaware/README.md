@@ -27,10 +27,12 @@ Scoring rules:
 When `enableFiltering` is `true`, pods whose range does not contain the
 request's routing length are also filtered out.
 
-With a positive `escapeProbability` and filtering enabled, labeled in-range
-candidates are preferred exclusively. If none remain, one random draw permits
-longer ranges with the configured probability. Requests cannot escape to shorter
-ranges. Zero preserves default filtering and one always permits upward escape.
+With filtering enabled and a positive `escapeProbability`, the filter keeps
+only labeled matches when any remain. If none remain, the scheduling profile's
+single escape-enabled filter draws once for that run to decide whether to admit
+all available endpoints in longer ranges. Draws are independent across profiles.
+Requests cannot escape to shorter ranges. Zero preserves default filtering and
+one always permits upward escape.
 Unlabeled endpoints and endpoints without metadata retain their general-purpose
 behavior when no labeled match remains, including when escape is not selected.
 Invalid range labels are excluded. Escape is not restricted to an adjacent range.
@@ -356,6 +358,9 @@ request fits in accelerator memory. Use `enableFiltering: false` when the ranges
 express a preference instead of a strict eligibility rule.
 
 ### Probabilistic upward escape
+
+This example uses the Alpha `utilization-filter` plugin. Start the EPP with
+`--allow-experimental-plugins` to enable it.
 
 ```yaml
 plugins:
