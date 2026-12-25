@@ -240,8 +240,10 @@ type BodyMode int
 
 const (
 	BodyModeStream BodyMode = iota // process each chunk (SSE, gRPC)
-	// BodyModeBuffer means the session buffers chunks until endOfStream.
-	// The adapter withholds output until io.EOF only when LengthChanges is true.
+	// BodyModeBuffer means the session buffers chunks until endOfStream, or
+	// until they exceed maxBufferedResponseBytes: it then returns the buffered
+	// bytes and each later chunk. The adapter withholds output until the session
+	// returns it only when LengthChanges is true.
 	BodyModeBuffer
 	BodyModeOpaque // forward with no copy and no parse
 )
@@ -1393,6 +1395,10 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 		s.responseProcessingDuration += time.Since(respBodyStart)
 		return chunk, s.Response.DynamicMetadata
 	default:
+		// ResponseSize stays zero while the response is buffered.
+		if s.ResponseSize+len(s.respBody)+len(chunk) > maxBufferedResponseBytes {
+			return s.forwardOversizedResponse(ctx, chunk, endOfStream), s.Response.DynamicMetadata
+		}
 		if !endOfStream {
 			s.respBody = append(s.respBody, chunk...)
 			return nil, nil
@@ -1846,6 +1852,10 @@ func (s *Session) observeToolCallingResponse(body []byte, endOfStream, forwarded
 			return
 		}
 		*detector = responseDetector
+	}
+	if !s.toolCallingResponseEventStream && s.ResponseSize > maxBufferedResponseBytes {
+		(*detector).Discard()
+		return
 	}
 	*present = (*detector).Observe(body, endOfStream)
 }
