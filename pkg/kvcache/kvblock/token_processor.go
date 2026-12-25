@@ -396,6 +396,7 @@ func (db *chunkedTokenDatabase) SetBlockSize(blockSize int) error {
 	db.blockSize.Store(int64(blockSize))
 	return nil
 }
+
 // TokensToKVBlockKeys converts tokens into kv_block.Keys.
 func (db *chunkedTokenDatabase) TokensToKVBlockKeys(
 	parentKey BlockHash, tokens []uint32, modelName string,
