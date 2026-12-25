@@ -73,7 +73,7 @@ func waitForWorkerRoles(epps []roleEPP) {
 				return fmt.Errorf("waiting for one active %s pod", e.eppName)
 			}
 			name := list.Items[0].Name
-			data, err := pods.ProxyGet("http", name, "9090", engine.EndpointsAPIPath, nil).DoRaw(ctx)
+			data, err := fetchEndpoints(ctx, name)
 			if err != nil {
 				return fmt.Errorf("listing endpoints for %s: %w", name, err)
 			}
@@ -85,12 +85,37 @@ func waitForWorkerRoles(epps []roleEPP) {
 	}, readyTimeout, defaultInterval).Should(gomega.Succeed())
 }
 
+type endpointSnapshot struct {
+	Endpoints []struct {
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels"`
+	} `json:"endpoints"`
+}
+
+func fetchEndpoints(ctx context.Context, pod string) ([]byte, error) {
+	pods := testConfig.KubeCli.CoreV1().Pods(getNamespace())
+	return pods.ProxyGet("http", pod, "9090", engine.EndpointsAPIPath, nil).DoRaw(ctx)
+}
+
+// A successful request alone can pass by chance if both workers were discovered.
+func waitForRouterEndpoint(worker string) {
+	ginkgo.By("Waiting for the router to discover only " + worker)
+	routers := getPodNames(map[string]string{"app": gatewayRouter})
+	gomega.Expect(routers).To(gomega.HaveLen(1))
+	gomega.Eventually(func(g gomega.Gomega) {
+		ctx, cancel := context.WithTimeout(testConfig.Context, 5*time.Second)
+		defer cancel()
+		data, err := fetchEndpoints(ctx, routers[0])
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		var snapshot endpointSnapshot
+		g.Expect(json.Unmarshal(data, &snapshot)).To(gomega.Succeed())
+		g.Expect(snapshot.Endpoints).To(gomega.HaveLen(1))
+		g.Expect(snapshot.Endpoints[0].Name).To(gomega.Equal(worker))
+	}, readyTimeout, defaultInterval).Should(gomega.Succeed())
+}
+
 func checkEndpointRoles(data []byte, role string) error {
-	var snapshot struct {
-		Endpoints []struct {
-			Labels map[string]string `json:"labels"`
-		} `json:"endpoints"`
-	}
+	var snapshot endpointSnapshot
 	if err := json.Unmarshal(data, &snapshot); err != nil {
 		return err
 	}
