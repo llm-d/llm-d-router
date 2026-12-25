@@ -220,7 +220,7 @@ func (s *P2PSyncer) setBatchSequencedV2(
 			}
 		}
 		s.sendMu.Unlock()
-		return failures
+		return s.markSequencedPartial(key, reads, hasV2Seq, failures)
 	}
 	s.sendMu.Unlock()
 
@@ -335,6 +335,33 @@ func (s *P2PSyncer) setBatchSequencedV2(
 
 	if v := ctrl.LoggerFrom(ctx).V(logutil.TRACE); v.Enabled() {
 		v.Info("p2p-syncer: SetBatch", "key", string(key), "sent", queued, "endpoints", len(endpointIDs))
+	}
+	return s.markSequencedPartial(key, reads, hasV2Seq, failures)
+}
+
+// markSequencedPartial wraps snapshot failures in PartialPublishError for
+// endpoints whose sequence state is committed while a sequenced v2 peer is
+// connected, so the publisher still imports their fresh peer snapshots.
+// Oversized windows and failed sequence sends have no committed state and stay
+// raw, as do errors that are already partial. cur.failure keeps the raw error.
+func (s *P2PSyncer) markSequencedPartial(key fwkdl.StateKey, reads []sequencedRead, hasV2Seq bool, failures map[string]error) map[string]error {
+	if !hasV2Seq || len(failures) == 0 {
+		return failures
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	seqByEp := s.seqSent[key]
+	for i := range reads {
+		id := reads[i].endpointID
+		err, failed := failures[id]
+		if !failed || seqByEp[id] == nil {
+			continue
+		}
+		var partial *fwkdl.PartialPublishError
+		if errors.As(err, &partial) {
+			continue
+		}
+		failures[id] = &fwkdl.PartialPublishError{Err: err}
 	}
 	return failures
 }
