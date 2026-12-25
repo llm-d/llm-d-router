@@ -40,6 +40,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	uberzap "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -57,6 +58,8 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
@@ -2156,4 +2159,57 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 			})
 		})
 	}
+}
+
+// streamStarts records the StartOfStream flag of every response body call.
+type streamStarts struct{ flags []bool }
+
+func (*streamStarts) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "stream-starts", Name: "stream-starts"}
+}
+
+func (s *streamStarts) ResponseBody(_ context.Context, _ *fwksched.InferenceRequest, response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
+	s.flags = append(s.flags, response.StartOfStream)
+}
+
+// vLLM with --enable-prefill-progress sends frames before the first output that hold only the number
+// of prompt tokens left to compute (GenerateResponse.prefill_progress, field 3).
+func TestSessionPrefillProgressIsNotOutput(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	frame := func(message *vllmpb.GenerateResponse) []byte {
+		framed, err := grpcframe.MarshalProto(message)
+		require.NoError(t, err)
+		return framed
+	}
+	progress := &vllmpb.GenerateResponse{}
+	progress.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 3, protowire.BytesType),
+		protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 4096)))
+	output := &vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 8192}, Outputs: &vllmpb.SequenceOutput{Text: "hi", NumTokens: 1}}
+
+	starts := &streamStarts{}
+	director := requestcontrol.NewDirectorWithConfig(nil, nil, nil, nil, requestcontrol.NewConfig().WithResponseStreamingPlugins(starts), "pool")
+	sess := NewSession(ctx, SessionDeps{
+		Director:       director,
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
+	})
+	sess.Request.Headers = map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}
+	sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+	sess.ModelServerStreaming = true
+	sess.OnResponseHeaders(ctx, ResponseHeadersInput{Headers: map[string]string{
+		reqcommon.PseudoHeaderStatus: "200",
+		reqcommon.HeaderContentType:  grpcframe.MediaType,
+	}})
+
+	for range 2 {
+		out, _ := sess.OnResponseBodyChunk(ctx, frame(progress), false)
+		assert.Equal(t, frame(progress), out, "the client still gets the frame")
+	}
+	assert.True(t, sess.FirstTokenTimestamp.IsZero(), "no token yet")
+	assert.True(t, sess.lastChunkReceivedTimestamp.IsZero(), "no inter-token latency yet")
+	sess.OnResponseBodyChunk(ctx, frame(output), false)
+	assert.False(t, sess.FirstTokenTimestamp.IsZero())
+	sess.OnResponseBodyChunk(ctx, nil, true)
+	assert.Equal(t, []bool{true, false}, starts.flags, "the plugins see the output and the end")
+	assert.Equal(t, 8192, sess.Usage.PromptTokens)
 }

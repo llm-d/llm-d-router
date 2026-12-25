@@ -1627,6 +1627,35 @@ func TestScanGenerateResponse(t *testing.T) {
 	require.ErrorIs(t, err, ErrMalformed)
 }
 
+func TestOnlyPrefillProgress(t *testing.T) {
+	frame := func(resp *vllmpb.GenerateResponse) []byte {
+		framed, err := grpcframe.MarshalProto(resp)
+		require.NoError(t, err)
+		return framed
+	}
+	message := &vllmpb.GenerateResponse{}
+	message.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, respPrefillProgress, protowire.BytesType), []byte{8, 1}))
+	progress := frame(message)
+	output := frame(&vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{NumTokens: 1}})
+
+	tests := []struct {
+		name string
+		body []byte
+		want bool
+	}{
+		{name: "progress_frames", body: slices.Concat(progress, progress), want: true},
+		{name: "progress_then_output", body: slices.Concat(progress, output)},
+		{name: "prompt_info", body: frame(&vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 3}})},
+		{name: "cut_frame", body: progress[:len(progress)-1]},
+		{name: "empty_message", body: frame(&vllmpb.GenerateResponse{})},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, OnlyPrefillProgress(tc.body))
+		})
+	}
+}
+
 func TestScanGenerateResponseTransferParamsJSON(t *testing.T) {
 	successCases := []struct {
 		name   string

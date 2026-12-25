@@ -50,6 +50,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
@@ -1438,6 +1439,15 @@ func (s *Session) handleResponseBody(ctx context.Context, responseBytes []byte, 
 	s.handleResponseBodyAt(ctx, responseBytes, endOfStream, time.Now())
 }
 
+// isPrefillProgress reports whether a chunk received before the first output holds only vLLM's
+// prefill progress frames.
+func (s *Session) isPrefillProgress(chunk []byte) bool {
+	return s.FirstTokenTimestamp.IsZero() && len(chunk) > 0 &&
+		s.apiSurface == reqcommon.APITypeVLLMGenerate.Surface() &&
+		grpcframe.IsContentType(s.Response.Headers[reqcommon.HeaderContentType]) &&
+		vllmwire.OnlyPrefillProgress(chunk)
+}
+
 func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte, endOfStream bool, now time.Time) {
 	if s.apiSurface == reqcommon.APISurfaceUnknown && !s.headersReceived && s.Request != nil {
 		if path := s.Request.Headers[":path"]; path != "" {
@@ -1450,6 +1460,10 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 
 	s.ResponseSize += len(responseBytes)
+	if !endOfStream && s.isPrefillProgress(responseBytes) {
+		// The prefill is still running, so neither the metrics nor the plugins see a response yet.
+		return
+	}
 	if s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
 		s.FirstTokenTimestamp = now
 	}
