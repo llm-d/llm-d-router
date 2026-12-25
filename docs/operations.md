@@ -42,9 +42,9 @@ The EPP acts as the routing intelligence engine. Its resource usage scales prima
   `noEndpointRequestTTL` sized for a cold start holds bodies for that whole budget while the pool is
   empty, so the band caps, not the budget, become what bounds queue memory during a scale-from-zero.
 - **Sizing Guidelines**:
-  - With 100k-token prompts, peak EPP memory grew by about **2 to 2.5 MiB per inflight request**, measured with about 60 to 640 inflight requests.
-  - Estimate inflight requests as the request rate multiplied by the average response time. For example, 50 requests/second with a 60-second response time is about 3,000 inflight requests, or roughly **7.3 GiB** before headroom. This example extrapolates beyond the measured range.
-  - The simulated model servers finish a 1k-token response in about 1.8 seconds and a 10k-token response in about 13 seconds. Slower model servers keep more requests inflight and need more memory than the [reference benchmarks](#performance-reference-data) show.
+  - With 100k-token prompts, allow about **2.5 MiB per inflight request**. Peak EPP memory grew by about 2 to 2.5 MiB per inflight request with about 60 to 640 inflight requests, and by about 1.5 MiB with about 3,150.
+  - Estimate inflight requests as the request rate multiplied by the average response time. For example, 50 requests/second with a 60-second response time is about 3,000 inflight requests, or roughly **7.3 GiB** before headroom. A benchmark with about 3,150 inflight requests peaked at **4.79 GiB**.
+  - With a 1 ms inter-token latency, the simulated model servers finish a 1k-token response in about 1.8 seconds and a 10k-token response in about 13 seconds. Slower model servers keep more requests inflight and need more memory: at 50 requests/second with 5k output tokens, raising the inter-token latency from 1 ms to 12 ms raised peak EPP memory from 0.71 to 4.79 GiB.
 
 #### Scaling Modes (Active-Active vs. Active-Passive)
 The EPP's scaling behavior and effectiveness are highly dependent on the configured high availability (HA) mode (see [Section 4. High Availability (HA)](#4-high-availability-ha) for configuration details):
@@ -191,8 +191,9 @@ The following tables present empirical benchmark results for EPP running with ll
 | Envoy | `envoyproxy/envoy:distroless-v1.40.2`, `--concurrency 32` |
 | EPP plugins | `queue-scorer`, `kv-cache-utilization-scorer`, `approx-prefix-cache-producer`, `prefix-cache-scorer`, `no-hit-lru-scorer` |
 | EPP flags | `--v=1`, `--tracing=false`, default `--refresh-metrics-interval` (50 ms) |
-| Model servers | `llm-d-inference-sim:v1.1.0`, 1 ms inter-token latency |
-| Load generator | `inference-perf:v0.6.0`, streaming completions at a constant rate for 300 seconds after a 15-second warm-up |
+| Router values | [`optimized-baseline.yaml`](https://github.com/llm-d/llm-d-router/blob/e61feabb02b93397db092aef4b7d02971ad968b7/test/perf/config/router-configs/optimized-baseline.yaml) with `v: 1`, EPP requests of 64 CPU / 64 GiB with a 128 GiB memory limit, and `maxPrefixTokensToMatch` from the tables below |
+| Model servers | `llm-d-inference-sim:v1.1.0` from [`llm-d-sim-deployment.yaml`](https://github.com/llm-d/llm-d-router/blob/e61feabb02b93397db092aef4b7d02971ad968b7/test/perf/config/llm-d-sim-deployment.yaml) without the `vllm-render` container. Inter-token latency is 1 ms unless a table says otherwise, and prefill latency is 5 ms plus 4 us per token |
+| Load generator | `inference-perf:v0.6.0`, based on [`shared_prefix_100k-1k-10qps.yaml`](https://github.com/llm-d/llm-d-router/blob/e61feabb02b93397db092aef4b7d02971ad968b7/test/perf/config/shared_prefix_100k-1k-10qps.yaml): streaming completions at a constant rate for 300 seconds after a 15-second warm-up, with `ignore_eos: true` |
 | Prompts | 95k shared system tokens and 5k question tokens, 150 prefix groups with 5 prompts each |
 
 Each row is one run. Peak CPU and memory are the highest `kubectl top` readings, sampled every 10 seconds. All requests in these runs succeeded.
@@ -208,16 +209,17 @@ This table shows peak CPU and memory utilization for EPP under a 100k token work
 | Large Prefix Match | 100 | 100 | 100000 | 7.48 | 0.41 | 0.0002 |
 
 #### Output Length and Prefix Matching Complexity
-This table shows EPP peak resource usage at a constant request rate of 50 requests/second across 50 model-serving pods with a 100k input token workload, varying the output token length and the `maxPrefixTokensToMatch` configuration.
+This table shows EPP peak resource usage at a constant request rate of 50 requests/second across 50 model-serving pods with a 100k input token workload, varying the output token length, the inter-token latency of the model servers, and the `maxPrefixTokensToMatch` configuration. The 12 ms run held about 3,150 inflight requests.
 
-| Input Tokens | Output Tokens | maxPrefixTokensToMatch | Peak CPU (Cores) | Peak Memory (GiB) |
-| :--- | :--- | :--- | :--- | :--- |
-| 100k | 500 | 4096 | 2.88 | 0.21 |
-| 100k | 500 | 32768 | 2.76 | 0.19 |
-| 100k | 1000 | 4096 | 3.70 | 0.24 |
-| 100k | 1000 | 32768 | 3.72 | 0.25 |
-| 100k | 5000 | 16384 | 14.96 | 0.71 |
-| 100k | 10000 | 8192 | 22.29 | 1.24 |
+| Input Tokens | Output Tokens | Inter-Token Latency (ms) | maxPrefixTokensToMatch | Peak CPU (Cores) | Peak Memory (GiB) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 100k | 500 | 1 | 4096 | 2.88 | 0.21 |
+| 100k | 500 | 1 | 32768 | 2.76 | 0.19 |
+| 100k | 1000 | 1 | 4096 | 3.70 | 0.24 |
+| 100k | 1000 | 1 | 32768 | 3.72 | 0.25 |
+| 100k | 5000 | 1 | 16384 | 14.96 | 0.71 |
+| 100k | 5000 | 12 | 16384 | 13.99 | 4.79 |
+| 100k | 10000 | 1 | 8192 | 22.29 | 1.24 |
 
 ---
 
@@ -237,7 +239,7 @@ Sizing each Envoy proxy container depends primarily on the request throughput ha
 ### Sizing Recommendations
 
 #### CPU Allocation
-- **Scaling Behavior**: Envoy's CPU usage scales with the number of output tokens streamed per second. With 100k-token prompts and about one token per streamed chunk, peak usage was about **0.05 cores per 1,000 output tokens/second**.
+- **Scaling Behavior**: Envoy's CPU usage scales with the number of output tokens streamed per second. With 100k-token prompts and about one token per streamed chunk, peak usage was about **0.05 to 0.065 cores per 1,000 output tokens/second**.
 - **Sizing Guidelines**:
   - For lower throughput (e.g., 10 requests/second or less with 100k/1k tokens), **1 to 2 CPU cores** is sufficient (peak usage observed at **0.51 cores**).
   - For higher throughput of large contexts (e.g., 100 requests/second with 100k/1k tokens), allocate at least **8 CPU cores** (peak usage observed at **5.15 cores**).
@@ -245,20 +247,20 @@ Sizing each Envoy proxy container depends primarily on the request throughput ha
 - **Worker Threads**: The standalone chart starts Envoy with `--concurrency 8`, which limits request processing to about 8 cores. To use more in one container, set a higher `--concurrency` in `router.proxy.args`. This setting replaces the full argument list, so include the other default arguments.
 
 #### Memory Allocation
-- **Sizing Guidelines**: Envoy's memory footprint is primarily influenced by the number of concurrent active connections and buffer sizes. Allocate at least **2 GiB of memory**. Peak usage was **0.2 GiB or less** in the 100k-token runs and **1.4 GiB** in the 892 requests/second run with version 0.9.0.
+- **Sizing Guidelines**: Envoy's memory footprint is primarily influenced by the number of concurrent active connections and buffer sizes. Allocate at least **2 GiB of memory**. In the 100k-token runs, peak usage was **0.2 GiB or less** with a 1 ms inter-token latency and **0.41 GiB** with about 3,150 inflight requests.
 
 ### Performance Reference Data
 
-The following table presents empirical benchmark results for the Envoy proxy container in Standalone Mode under different workloads. Rows for `e61feabb` use the setup in [Section 1](#1-endpoint-picker-epp-sizing). Where two runs differ only in `maxPrefixTokensToMatch`, the row shows the higher value. The 0.9.0 row comes from a different setup and does not follow the per-token ratio in [CPU Allocation](#cpu-allocation-1).
+The following table presents empirical benchmark results for the Envoy proxy container in Standalone Mode under different workloads. The rows come from the same runs as the [EPP tables](#performance-reference-data), plus one run at 10 requests/second. Where two runs differ only in `maxPrefixTokensToMatch`, the row shows the higher value.
 
-| Version | Input Tokens | Output Tokens | Throughput (Req/s) | Peak CPU (Cores) | Peak Memory (GiB) |
+| Input Tokens | Output Tokens | Inter-Token Latency (ms) | Throughput (Req/s) | Peak CPU (Cores) | Peak Memory (GiB) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `e61feabb` | 100k | 1k | 10 | 0.51 | 0.10 |
-| `e61feabb` | 100k | 1k | 50 | 2.54 | 0.12 |
-| `e61feabb` | 100k | 1k | 100 | 5.15 | 0.17 |
-| `e61feabb` | 100k | 5k | 50 | 13.97 | 0.15 |
-| `e61feabb` | 100k | 10k | 50 | 22.78 | 0.19 |
-| 0.9.0 | 10k | 1k | 892 | 8.78 | 1.40 |
+| 100k | 1k | 1 | 10 | 0.51 | 0.10 |
+| 100k | 1k | 1 | 50 | 2.54 | 0.12 |
+| 100k | 1k | 1 | 100 | 5.15 | 0.17 |
+| 100k | 5k | 1 | 50 | 13.97 | 0.15 |
+| 100k | 5k | 12 | 50 | 16.00 | 0.41 |
+| 100k | 10k | 1 | 50 | 22.78 | 0.19 |
 
 ---
 
