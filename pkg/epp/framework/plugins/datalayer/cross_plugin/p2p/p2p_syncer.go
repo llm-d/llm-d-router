@@ -1373,8 +1373,8 @@ func (s *P2PSyncer) checkValueLocked(
 	return rawHash, valueChanged
 }
 
-// lockIdlePeer locks recvMu once no message from replica is decoding, so the
-// messages of one replica apply in order. If it had to wait, it returns the
+// lockIdlePeer locks recvMu once no message from in's replica is decoding, so
+// the messages of one replica apply in order. If it had to wait, it returns the
 // record that Delete marked meanwhile; the caller removes it from s.receiving.
 func (s *P2PSyncer) lockIdlePeer(in *fullMessage) (waited *receivingMessage) {
 	s.recvMu.Lock()

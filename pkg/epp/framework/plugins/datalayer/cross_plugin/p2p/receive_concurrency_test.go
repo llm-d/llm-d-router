@@ -469,6 +469,35 @@ func TestDeleteWhileMessageWaits(t *testing.T) {
 	})
 }
 
+// TestDeletesDuringDecodeKeepNoUnrelatedRecords checks that deletes of other
+// endpoints do not add up while a message decodes and further ones wait.
+func TestDeletesDuringDecodeKeepNoUnrelatedRecords(t *testing.T) {
+	testReceivePaths(t, func(t *testing.T, path string, apply applyFunc) {
+		s := newGatedSyncer(t, gatedSpec())
+		finish := startDecode(t, s, apply, valueFrom("peer", encodeGated(t, gatedPayload)))
+		waiting := applyWaiting(s, path, encodeGated(t, "waiting"))
+		reconnected := make(chan error, 1)
+		go func() { reconnected <- s.activateStreamPeer("peer", "peer", 2, time.Now()) }()
+		synctest.Wait()
+		for i := range 1000 {
+			id := strconv.Itoa(i)
+			require.NoError(t, s.Set(t.Context(), gatedSpec(), id))
+			require.NoError(t, s.Delete(t.Context(), testStateKey, id))
+		}
+		deleteThenSet(t.Context(), s, gatedSpec())
+		require.Len(t, s.receiving, 3)
+		records := 0
+		for msg := range s.receiving {
+			records += len(msg.deleted)
+		}
+		assert.Equal(t, 2, records, "want one record for each message with a value of the deleted endpoint")
+		finish()
+		<-waiting
+		require.NoError(t, <-reconnected)
+		assert.Empty(t, peerData(s, testEndpointID))
+	})
+}
+
 // TestSnapshotReplacesSequence checks that a full value replaces the peer's
 // sequenced value and releases the bytes counted for it.
 func TestSnapshotReplacesSequence(t *testing.T) {
@@ -801,6 +830,55 @@ func TestDecodesExceedTheEntryLimitByOneEach(t *testing.T) {
 					finish()
 				}
 				assert.LessOrEqual(t, len(s.received[testStateKey]), limit, "still over the limit after the last decode")
+			})
+		})
+	}
+}
+
+// TestWaitingMessagesDoNotRaiseTheEntryLimit checks that only the message that
+// decodes lets a key exceed its limit, not the ones that wait for it. The empty
+// key equals the key of a message without one.
+func TestWaitingMessagesDoNotRaiseTheEntryLimit(t *testing.T) {
+	const limit = 64
+	for _, key := range []fwkdl.StateKey{"", testStateKey} {
+		t.Run("key="+string(key), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				spec := gatedSpec()
+				spec.StateKey = key
+				s := newP2PSyncer(t.Context(), "p2p", "dst", "", "", time.Hour, time.Hour)
+				s.maxEntriesPerKey = limit
+				store := func(i int) int {
+					id := strconv.Itoa(i)
+					require.NoError(t, s.Set(t.Context(), spec, id))
+					s.applyEnvelope(key, envelope{Replica: "peer", Values: map[string][]byte{id: encodeGated(t, "stored")}}, 1, false, time.Now())
+					time.Sleep(time.Second)
+					return len(s.received[key])
+				}
+				for i := range limit {
+					store(i)
+				}
+				applyKey := func(s *P2PSyncer, env envelope, streamSeq uint64) bool {
+					active, _ := s.applyEnvelope(key, env, streamSeq, false, time.Now())
+					return active
+				}
+				slow := envelope{Replica: "slow", Values: map[string][]byte{"0": encodeGated(t, gatedPayload)}}
+				for i := 1; i < 20; i++ {
+					slow.Values[strconv.Itoa(i)] = encodeGated(t, "changed")
+				}
+				finish := startDecode(t, s, applyKey, slow)
+				for range 5 {
+					go applyKey(s, envelope{Replica: "slow", Values: map[string][]byte{"0": encodeGated(t, "waiting")}}, 1)
+				}
+				synctest.Wait()
+				require.Len(t, s.receiving, 6)
+				most := 0
+				for i := range 100 {
+					most = max(most, store(limit+i))
+				}
+				assert.Equal(t, limit+1, most, "most endpoints held during the decode")
+				finish()
+				synctest.Wait()
+				assert.LessOrEqual(t, len(s.received[key]), limit)
 			})
 		})
 	}
