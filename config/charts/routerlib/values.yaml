@@ -26,16 +26,31 @@ callerAuth:
 
 epp:
   replicas: 1
-  # Empty preserves automatic leader election for fixed replica counts > 1.
-  # Explicit modes: leader-elected or all-active.
-  haMode: ""
+  # The high-availability posture of the EPP. One of:
+  #   none                    one Deployment replica, no leader election. Rejects replicas > 1,
+  #                           crossReplica.enabled, autoscaling.enabled and
+  #                           flags.ha-enable-leader-election: true. An explicit false is accepted,
+  #                           because it matches what this mode renders.
+  #   leader-elected          Deployment, leader election on: one replica Ready, the rest standby.
+  #   all-active              Deployment, leader election off: every replica serves.
+  #   priority-routing        StatefulSet sized by router.proxy.priorityRouting.primaryReplicas and
+  #                           standbyReplicas. Standalone chart only, and requires
+  #                           router.proxy.mode=service with router.proxy.proxyType=envoy: the
+  #                           per-standby Services and the priority levels that reach them are
+  #                           rendered only in the Envoy proxy config.
+  #   gke-preferred-backends  StatefulSet sized by provider.gke.preferredBackends.preferredReplicas
+  #                           and defaultReplicas. Gateway chart only, and requires provider.name=gke:
+  #                           the GCPBackendPolicy and HealthCheckPolicy that carry backendPreference
+  #                           render only for that provider.
+  # An empty value resolves to none. crossReplica, autoscaling and router.proxy.mode never change
+  # the mode; they are only checked against it.
+  haMode: none
 
   # Alpha: share in-flight load and capped recent approximate prefix-cache state
   # across EPP replicas using peer-to-peer gRPC (p2p) or external Redis 7.4+ (redis).
   # Also shares flow control priority band demand when the flowControl feature gate
   # is enabled.
-  # Defaults to all-active mode when no active-passive mode is configured, and enables
-  # experimental plugins.
+  # Requires any router.epp.haMode other than none, and enables experimental plugins.
   crossReplica:
     enabled: false
     # Syncer backend: "redis" (default for backwards compatibility) or "p2p"
@@ -82,8 +97,8 @@ epp:
   # Overrides the EPP Deployment's spec.strategy. All-active mode and autoscaling
   # default to RollingUpdate (maxUnavailable: 0, maxSurge: 1); otherwise Recreate.
   #
-  # With replicas > 1 the chart enables leader election, and standby replicas stay
-  # NotReady by design, so a `Recreate` Deployment never reports Available=True and
+  # Under router.epp.haMode=leader-elected, standby replicas stay NotReady by
+  # design, so a `Recreate` Deployment never reports Available=True and
   # `helm --wait` blocks until it times out. Setting a RollingUpdate strategy whose
   # maxUnavailable covers the standbys lets Helm consider the release ready while
   # keeping standbys out of the Service (they are still NotReady, so they are not
@@ -208,8 +223,8 @@ epp:
 
   # Autoscaling configuration for the EPP Deployment.
   # When enabled, a HorizontalPodAutoscaler (HPA) resource is created targeting the EPP Deployment.
-  # Note: EPP autoscaling requires Active-Active mode (ha-enable-leader-election must not be true)
-  # and is incompatible with StatefulSet deployments (such as priority routing or GKE preferred backends).
+  # Note: EPP autoscaling requires router.epp.haMode=all-active. The StatefulSet modes
+  # (priority-routing, gke-preferred-backends) reject it.
   # router.epp.replicas is ignored when autoscaling is enabled; use minReplicas and maxReplicas.
   autoscaling:
     enabled: false
