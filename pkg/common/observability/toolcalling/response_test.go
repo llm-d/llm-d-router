@@ -160,7 +160,7 @@ func TestResponseDetectorJSON(t *testing.T) {
 		{
 			name:    "unicode escape in text is not a tool call",
 			surface: reqcommon.APITypeChatCompletions,
-			body:    `{"choices":[{"delta":{"content":"caf\u00e9"}}]}`,
+			body:    `{"choices":[{"delta":{"content":"text\u00e9"}}]}`,
 		},
 		{
 			name:    "invalid utf8 in skipped content is complete",
