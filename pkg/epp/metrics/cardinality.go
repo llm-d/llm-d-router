@@ -63,7 +63,7 @@ func boundModel(modelName string) string {
 
 // BoundModelName caps a request-derived model-name label with the same limiter
 // as the EPP request metrics. Plugins that emit a model_name label call this so
-// their series share one cap and keep the names pinned by PreAdmitModelLabels.
+// their series share one cap and keep pinned names.
 func BoundModelName(modelName string) string {
 	return modelLabelLimiter.Bound(modelName)
 }
