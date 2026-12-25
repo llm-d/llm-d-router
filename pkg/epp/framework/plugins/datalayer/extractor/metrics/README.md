@@ -100,6 +100,12 @@ Similarly, the built-in `sglang` config stores two disaggregated prefill queue g
 
 Unified and decode-only workers omit both gauges without an extraction error, and an endpoint that has never reported them carries neither attribute. Consumers can read them via `endpoint-attribute-scorer` or `endpoint-attribute-filter`.
 
+### Scrapes shared between EPP replicas
+
+With `syncCrossReplicaState: true`, each EPP publishes its last scrape of an endpoint under an `OwnershipSingleOwner` key. The other EPPs apply it as if they had scraped the endpoint themselves: the `Metrics` fields, the scalar attributes and the scalar samples. Of two observations of one metric the later counts, whichever EPP made it, so a metric missing from a scrape keeps its last value and the time of that value. An EPP publishes only what it scraped itself, and stops once a later scrape of a peer was applied. A scrape read with another engine mapping is ignored.
+
+An applied scrape is dated on the receiving EPP's clock: its first arrival minus the age it had when it was published. The publishing EPP measures that age, so clock skew between replicas has no effect. The date is later than the real scrape by the time the value spent in transit. Publishing a scrape again does not change its date, so the metrics go stale once their publisher stops scraping. An EPP that starts after that can date an old scrape too late, by up to a second or half its age.
+
 ## Configuration
 
 The plugin config supports:
@@ -107,6 +113,7 @@ The plugin config supports:
 -   `engineLabelKey`: The Pod label key used to identify the engine type. Defaults to `llm-d.ai/engine-type`.
 -   `defaultEngine`: The engine type to use if the label is missing. Defaults to `vllm`.
 -   `filterByRank`: Filter scraped families to each endpoint's `RankIndex` by `rankLabelName`, even when endpoints use distinct ports. Defaults to `false`. Set to `true` when multi-port ranks share one scraped `/metrics` port.
+-   `syncCrossReplicaState`: Publish the metrics this replica scrapes to the other EPP replicas and apply theirs, when `dataLayer.crossReplica` names a syncer. Defaults to `false`. See [Scrapes shared between EPP replicas](#scrapes-shared-between-epp-replicas).
 -   `engineConfigs`: A list of engine-specific metric specifications.
     Each engineConfig can set `rankLabelName`, the label naming the data-parallel rank of a series (see [Families with several series](#families-with-several-series)).
     Each engineConfig can include `customMetrics` entries.

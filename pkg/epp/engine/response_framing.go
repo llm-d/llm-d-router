@@ -143,8 +143,8 @@ func (s *Session) dropRequestedUsageFrame(chunk []byte, endOfStream bool) []byte
 	return s.usageFrames.filter(chunk, endOfStream)
 }
 
-// usageFrameFilter removes the usage-only frame from a chat or completions
-// event stream, together with the blank line that ends its event.
+// usageFrameFilter removes the usage-only frame from a chat, completions or
+// vLLM generate event stream, together with the blank line that ends its event.
 type usageFrameFilter struct {
 	carry     []byte
 	passing   bool

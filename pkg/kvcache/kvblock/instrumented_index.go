@@ -98,8 +98,8 @@ func (m *instrumentedIndex) GetRequestKeys(ctx context.Context, engineKeys []Blo
 	return m.next.GetRequestKeys(ctx, engineKeys)
 }
 
-func (m *instrumentedIndex) Clear(ctx context.Context, podIdentifier string) error {
-	return m.next.Clear(ctx, podIdentifier)
+func (m *instrumentedIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
+	return m.next.Clear(ctx, podIdentifier, deviceTiers...)
 }
 
 func (m *instrumentedIndex) Unwrap() Index {
