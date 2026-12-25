@@ -256,8 +256,9 @@ type PodDiscoveryConfig struct {
 	// Deprecated: ReplaySocketPort is ignored. Subscribers recover from the
 	// snapshot served at SnapshotSocketPort.
 	ReplaySocketPort int `json:"replaySocketPort,omitempty"`
-	// SnapshotSocketPort is the port where vLLM pods serve KV cache snapshots,
-	// offset by rank like SocketPort. Disabled when not set (0 or negative).
+	// SnapshotSocketPort is the port where vLLM or SGLang pods serve KV cache
+	// snapshots, offset by rank like SocketPort. Disabled when not set (0 or
+	// negative).
 	SnapshotSocketPort int `json:"snapshotSocketPort,omitempty"`
 	// GrpcBasePort is the base port of the engine's per-rank GetServerInfo
 	// gRPC servers, offset by rank index like SocketPort. When set, the
@@ -900,6 +901,29 @@ func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) 
 	if retire {
 		p.groupCatalog.Clear(podIdentifier)
 		p.cacheFormats.Clear(podIdentifier)
+	}
+}
+
+// clearTier drops what the pod holds on one device tier. The pod's other tiers
+// stay in the index, so its recorded freshness stays too.
+func (p *Pool) clearTier(ctx context.Context, podIdentifier, deviceTier string, modelSeed uint64) {
+	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
+	if err := p.index.Clear(ctx, podIdentifier, deviceTier); err != nil {
+		debugLogger.Error(err, "Failed to clear device tier from index",
+			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
+	}
+	if p.windowIndex != nil {
+		if err := p.windowIndex.Clear(ctx, podIdentifier, deviceTier); err != nil {
+			debugLogger.Error(err, "Failed to clear device tier from the sliding-window index",
+				"podIdentifier", podIdentifier, "deviceTier", deviceTier)
+		}
+	}
+	hasAnchors := p.anchors.hasPod(podIdentifier)
+	released := p.dedup.clearTier(podIdentifier, deviceTier, hasAnchors)
+	if hasAnchors {
+		// The index clear took the request keys that later stores completed over
+		// these blocks, so there are no dependents to evict.
+		p.anchors.remove(podIdentifier, modelSeed, released, nil, p.tokenProcessor.BlockSize())
 	}
 }
 
@@ -1812,16 +1836,17 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				"deviceTier", ev.DeviceTier,
 				"modelName", modelName)
 
+			// An event that names a tier clears that tier alone. Without one,
 			// AllBlocksCleared is pod-wide: vLLM reset its entire prefix cache
 			// (e.g. after an RLHF weight update), so drop every entry for this pod
 			// across all tiers. vLLM and SGLang both emit it with no tier annotation.
-			// Index.Clear cannot scope by tier, so if an engine ever starts setting
-			// DeviceTier (a tier-scoped reset), this would over-wipe the other tiers.
-			// Surface that here so the regression does not pass silently.
 			if ev.DeviceTier != "" {
-				debugLogger.Info("AllBlocksCleared carried a device tier; clearing all tiers "+
-					"anyway (tier-scoped clear is not supported)",
-					"podIdentifier", podIdentifier, "deviceTier", ev.DeviceTier)
+				tier := normalizeDeviceTier(ev.DeviceTier)
+				p.clearTier(ctx, podIdentifier, tier, modelSeed)
+				windowStores = slices.DeleteFunc(windowStores, func(s windowStore) bool {
+					return s.scope.deviceTier == tier
+				})
+				continue
 			}
 			p.clearPod(ctx, podIdentifier, false)
 			windowStores = nil

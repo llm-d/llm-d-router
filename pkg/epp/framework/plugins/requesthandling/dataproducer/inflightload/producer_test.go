@@ -48,6 +48,7 @@ import (
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
@@ -2342,4 +2343,80 @@ func TestInFlightLoadProducer_PromptLogprobs_StageProfiles(t *testing.T) {
 	require.Equal(t, int64(2048), producer.tokenTracker.get(fullEndpointName("encode-pod")))
 	require.Equal(t, int64(2048), producer.tokenTracker.get(fullEndpointName("prefill-pod")))
 	require.Equal(t, int64(32768), producer.tokenTracker.get(fullEndpointName("decode-pod")))
+}
+
+// A single chat request can produce several completions. Only output work
+// scales with n, and the final usage covers all choices together.
+func TestChatChoiceLoad(t *testing.T) {
+	ctx := t.Context()
+	parser := openai.NewOpenAIParser()
+	parsed, err := parser.ParseRequest(ctx, []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"n":4,"max_completion_tokens":256}`), map[string]string{":path": "/v1/chat/completions"})
+	require.NoError(t, err)
+	p := newTestProducer(t)
+	req := makeTokenRequest("choices", 32)
+	parsed.Body.TokenizedRequest = req.Body.TokenizedRequest
+	req.Body = parsed.Body
+	require.NotNil(t, req.Body.MaxOutputTokens)
+	require.Equal(t, int64(256), *req.Body.MaxOutputTokens)
+	req.SchedulingResult = makeSchedulingResult("pod")
+	id := fullEndpointName("pod")
+	require.NoError(t, p.PreRequest(ctx, req, req.SchedulingResult))
+	require.Equal(t, int64(1), p.requestTracker.get(id))
+	require.Equal(t, int64(1056), p.tokenTracker.get(id))
+	req.Body = req.Body.ResponsePhaseView()
+	p.ResponseBody(ctx, req, &fwkrh.Response{
+		StartOfStream: true, EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural,
+		Usage: fwkrequest.Usage{CompletionTokens: 1024},
+	}, nil)
+	require.Zero(t, p.tokenTracker.get(id))
+	require.Zero(t, p.requestTracker.get(id))
+	require.Equal(t, int64(256), p.tokenEstimator.EstimateOutputFromRequest(makeTokenRequest("next", 32)))
+}
+
+// A single SSE read can contain per-choice progress and the final aggregate.
+// Only the aggregate should train the estimator, once per request.
+func TestChatChoiceStreamingUsage(t *testing.T) {
+	ctx := t.Context()
+	parser := openai.NewOpenAIParser()
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"n":4,"stream":true,
+        "stream_options":{"include_usage":true,"continuous_usage_stats":true}}`)
+	parsed, err := parser.ParseRequest(ctx, body, map[string]string{":path": "/v1/chat/completions"})
+	require.NoError(t, err)
+
+	p := newTestProducer(t)
+	req := makeTokenRequest("streaming-choices", 32)
+	parsed.Body.TokenizedRequest = req.Body.TokenizedRequest
+	req.Body = parsed.Body
+	req.SchedulingResult = makeSchedulingResult("pod")
+	require.NoError(t, p.PreRequest(ctx, req, req.SchedulingResult))
+	req.Body = req.Body.ResponsePhaseView()
+
+	headers := map[string]string{"content-type": "text/event-stream"}
+	progress := []byte("data: " + `{"choices":[{"index":0,"delta":{"content":"a"}}],"usage":{"completion_tokens":128}}` + "\n\n")
+	first, err := parser.ParseResponse(ctx, progress, headers, false)
+	require.NoError(t, err)
+	require.NotNil(t, first.Usage)
+	p.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true, Usage: *first.Usage}, nil)
+	next := makeTokenRequest("next", 32)
+	require.Equal(t, UnknownOutputTokens, p.tokenEstimator.EstimateOutputFromRequest(next))
+
+	final := []byte(`data: {"choices":[{"index":3,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":320}}
+
+data: {"choices":[],"usage":{"prompt_tokens":32,"completion_tokens":1024,"total_tokens":1056}}
+
+data: [DONE]
+
+`)
+	last, err := parser.ParseResponse(ctx, final, headers, true)
+	require.NoError(t, err)
+	require.NotNil(t, last.Usage)
+	require.Equal(t, 1024, last.Usage.CompletionTokens)
+	p.ResponseBody(ctx, req, &fwkrh.Response{
+		EndOfStream:      true,
+		TerminationCause: fwkrh.TerminationCauseNatural,
+		Usage:            *last.Usage,
+	}, nil)
+	require.Equal(t, int64(256), p.tokenEstimator.EstimateOutputFromRequest(next))
+	require.Equal(t, int64(1024), p.tokenEstimator.EstimateOutputFromRequest(req))
+	require.Zero(t, p.tokenTracker.get(fullEndpointName("pod")))
 }

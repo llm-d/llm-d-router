@@ -678,6 +678,9 @@ Specifies which KV transfer protocol the sidecar uses to coordinate prefill/deco
 | `mooncake` | `MooncakeConnector` | [Mooncake](https://github.com/kvcache-ai/Mooncake) KV transfer using RDMA |
 | `offloading` | `OffloadingConnector` | KV transfer over the vLLM CPU offloading tier. The decoder pulls KV from the prefiller via the `p2p` secondary tier. |
 
+With `nixlv2` and `mooncake`, `kv_transfer_params` name the KV of one prompt, so the
+sidecar sends a `/v1/completions` request with several prompts to the decoder only.
+
 With `offloading`, the sidecar dispatches prefill and decode concurrently. It
 injects role-keyed `kv_transfer_params`, each key named for the remote party it
 describes: the prefiller receives `{"remote_decoder": {"kv_request_id": <id>}}`

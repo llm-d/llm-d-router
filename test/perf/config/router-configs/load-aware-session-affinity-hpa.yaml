@@ -8,6 +8,7 @@ router:
       targetPort: 8081
 
   epp:
+    haMode: all-active
     autoscaling:
       enabled: true
       minReplicas: 1
@@ -25,7 +26,6 @@ router:
       v: 4
       enable-pprof: "true"
       tracing: "false"
-      ha-enable-leader-election: "false"
       allow-experimental-plugins: "true"
     pluginsConfigFile: "optimized-baseline-plugins.yaml"
     pluginsCustomConfig:

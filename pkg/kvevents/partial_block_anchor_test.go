@@ -310,6 +310,32 @@ func TestSubCanonicalStores_BlockHeldOnAnotherTier(t *testing.T) {
 	assert.Equal(t, total, indexed)
 }
 
+// Clearing one device tier releases the anchors only that tier held. A store on
+// the tier that keeps the parent still chains from it.
+func TestSubCanonicalStores_ClearedTier(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 16)
+	conversation := makeTokens(180)
+	offloaded := radixNodeStore(conversation, 0, 100, 1, trunkHashBase)
+	offloaded.DeviceTier = "CPU"
+	processStores(t, pool,
+		radixNodeStore(conversation, 0, 100, 1, trunkHashBase),
+		offloaded,
+		radixNodeStore(conversation, 100, 180, 1, trunkHashBase),
+		&AllBlocksClearedEvent{DeviceTier: "GPU"},
+	)
+	anchors := pool.anchors.pods["pod-a"]
+	require.NotNil(t, anchors)
+	assert.Len(t, anchors.entries, 100)
+	indexed, _ := indexedPrefixBlocks(t, idx, tp, conversation, nil)
+	assert.Equal(t, 6, indexed, "the first node stays indexed on the CPU tier")
+
+	child := radixNodeStore(conversation, 100, 180, 1, trunkHashBase)
+	child.DeviceTier = "CPU"
+	processStores(t, pool, child)
+	indexed, total := indexedPrefixBlocks(t, idx, tp, conversation, nil)
+	assert.Equal(t, total, indexed)
+}
+
 // A device-tier update announces blocks without tokens. It holds their anchors
 // the same way a store with tokens does.
 func TestSubCanonicalStores_BlockHeldByDeviceTierUpdate(t *testing.T) {

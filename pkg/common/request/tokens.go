@@ -194,6 +194,50 @@ func SkipsExternalKV(body map[string]any, apiType APIType) bool {
 	}
 }
 
+// errTokenIDList stops the scan of a flat token-ID list at its first element.
+var errTokenIDList = errors.New("flat token-ID list")
+
+// PromptCount returns the number of prompts vLLM reads from a /v1/completions
+// body. A string, a flat token-ID list, and a single embedding are one prompt
+// each, and prompt_embeds add to prompt.
+func PromptCount(body map[string]any) int {
+	return countPrompts(body[FieldPrompt]) + countPrompts(body[FieldPromptEmbeds])
+}
+
+func countPrompts(v any) int {
+	switch p := v.(type) {
+	case nil:
+		return 0
+	case json.RawMessage:
+		if string(bytes.TrimSpace(p)) == "null" {
+			return 0
+		}
+		n := 0
+		isArray, err := VisitJSONArrayElements(p, func(elem json.RawMessage) error {
+			if elem[0] != '"' && elem[0] != '[' {
+				return errTokenIDList
+			}
+			n++
+			return nil
+		})
+		if !isArray || err != nil {
+			return 1
+		}
+		return n
+	case []any:
+		if len(p) > 0 {
+			switch p[0].(type) {
+			case string, []any:
+			default:
+				return 1
+			}
+		}
+		return len(p)
+	default:
+		return 1
+	}
+}
+
 // SkipsPrefixCache reports whether to assume vLLM skips prefix cache reads.
 func SkipsPrefixCache(body map[string]any, apiType APIType) bool {
 	switch apiType {

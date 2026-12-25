@@ -18,6 +18,7 @@ limitations under the License.
 package inflightload
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -201,6 +202,32 @@ func TestEstimateOutputFromRequest_Buckets(t *testing.T) {
 		req := &fwksched.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{}}
 		require.Equal(t, int64(1000), e.EstimateOutputFromRequest(req))
 	})
+}
+
+func TestEstimateOutputFromRequest_Choices(t *testing.T) {
+	tests := []struct {
+		name             string
+		bucket           outlenbucket.Bucket
+		choices          int
+		client, operator *int64
+		want             int64
+	}{
+		{name: "single", choices: 1, want: UnknownOutputTokens},
+		{name: "short_per_choice", bucket: outlenbucket.Short, choices: 4, want: 400},
+		{name: "long_client_limit", bucket: outlenbucket.Long, choices: 3, client: ptr.To(int64(256)), want: 768},
+		{name: "operator_limit_on_total", choices: 4, client: ptr.To(int64(256)), operator: ptr.To(int64(800)), want: 800},
+		{name: "zero_operator_limit", choices: 4, operator: ptr.To(int64(0)), want: 0},
+		{name: "zero_client_limit", choices: 2, client: ptr.To(int64(0)), want: 2000},
+		{name: "oversized_choice_count", bucket: outlenbucket.Long, choices: math.MaxInt, want: maxEstimatedChoices * LongOutputTokens},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := requestWithBucket(tc.bucket, tc.client)
+			req.Body.OutputChoiceCount = tc.choices
+			e := NewSimpleTokenEstimator(tc.operator)
+			require.Equal(t, tc.want, e.EstimateOutputFromRequest(req))
+		})
+	}
 }
 
 func TestEstimateOutputFromRequest_Images(t *testing.T) {
