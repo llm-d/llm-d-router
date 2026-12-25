@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -434,4 +435,40 @@ func TestOmitMMKwargsAppliesToRawPayload(t *testing.T) {
 	assert.Equal(t, `"none"`, string(seen["mm_payload"]))
 	assert.Equal(t, "1", string(seen["max_tokens"]))
 	assert.Equal(t, `[{"role":"user","content":"hi"}]`, string(seen["messages"]))
+}
+
+func TestOmitMMKwargsCap(t *testing.T) {
+	t.Run("valid_sizes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			payloadLen int
+			wantCap    int
+		}{
+			{"zero", 0, len(omitMMKwargsFields) + 1},
+			{"small", 16, 16 + len(omitMMKwargsFields) + 1},
+			{"max_allowed", maxOmitMMKwargsPayloadBytes, math.MaxInt},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := omitMMKwargsCap(tc.payloadLen)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantCap, got)
+			})
+		}
+	})
+	t.Run("invalid_sizes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			payloadLen int
+		}{
+			{"one_over_max", maxOmitMMKwargsPayloadBytes + 1},
+			{"max_int", math.MaxInt},
+			{"negative", -1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := omitMMKwargsCap(tc.payloadLen)
+				require.Error(t, err)
+				assert.Zero(t, got)
+			})
+		}
+	})
 }

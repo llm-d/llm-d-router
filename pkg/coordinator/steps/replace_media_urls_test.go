@@ -1788,6 +1788,232 @@ func TestAddressGuard_CheckedProxyKeepsDirectTransport(t *testing.T) {
 	}
 }
 
+func TestReplaceMediaURLsStep_ProxyRequiresAllowedDomains(t *testing.T) {
+	pngBytes := []byte("\x89PNG\r\n\x1a\n")
+	t.Run("rejects_unrestricted_and_blocked_proxy_targets", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			params          map[string]any
+			withCreds       bool
+			redirectTo      string
+			lookupIPs       [][]net.IP
+			wantErr         error
+			notWantErr      error
+			forbidSubstring string
+			wantProxyHits   int64
+			wantLookups     int64
+		}{
+			{
+				name:          "empty_allowed_domains_dns_rebind",
+				params:        map[string]any{"download_timeout": "2s"},
+				lookupIPs:     [][]net.IP{{net.ParseIP("93.184.216.34")}, {net.ParseIP("169.254.169.254")}},
+				wantErr:       errProxyRequiresAllowedDomains,
+				wantProxyHits: 0,
+				wantLookups:   0,
+			},
+			{
+				name:          "explicit_empty_allowed_domains",
+				params:        map[string]any{"download_timeout": "2s", "allowed_domains": []any{}},
+				lookupIPs:     [][]net.IP{{net.ParseIP("93.184.216.34")}},
+				wantErr:       errProxyRequiresAllowedDomains,
+				wantProxyHits: 0,
+				wantLookups:   0,
+			},
+			{
+				name:          "allow_private_networks_without_allowed_domains",
+				params:        map[string]any{"download_timeout": "2s", "allow_private_networks": true},
+				lookupIPs:     [][]net.IP{{net.ParseIP("10.0.0.5")}},
+				wantErr:       errProxyRequiresAllowedDomains,
+				wantProxyHits: 0,
+				wantLookups:   0,
+			},
+			{
+				name:            "credentialed_proxy_rejected_without_leak",
+				params:          map[string]any{"download_timeout": "2s"},
+				withCreds:       true,
+				lookupIPs:       [][]net.IP{{net.ParseIP("93.184.216.34")}},
+				wantErr:         errProxyRequiresAllowedDomains,
+				forbidSubstring: "secretpass",
+				wantProxyHits:   0,
+				wantLookups:     0,
+			},
+			{
+				name:          "allowed_domain_blocked_ip",
+				params:        map[string]any{"download_timeout": "2s", "allowed_domains": []any{"media.example.test"}},
+				lookupIPs:     [][]net.IP{{net.ParseIP("169.254.169.254")}},
+				wantErr:       errBlockedAddress,
+				notWantErr:    errProxyRequiresAllowedDomains,
+				wantProxyHits: 0,
+				wantLookups:   1,
+			},
+			{
+				name:          "allowed_domain_redirect_to_disallowed_domain",
+				params:        map[string]any{"download_timeout": "2s", "allowed_domains": []any{"media.example.test"}},
+				redirectTo:    "http://other.example.test/x.png",
+				lookupIPs:     [][]net.IP{{net.ParseIP("93.184.216.34")}},
+				wantErr:       pipeline.ErrBadRequest,
+				notWantErr:    errProxyRequiresAllowedDomains,
+				wantProxyHits: 1,
+				wantLookups:   1,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var proxyHits atomic.Int64
+				proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					proxyHits.Add(1)
+					if tc.redirectTo != "" {
+						http.Redirect(w, r, tc.redirectTo, http.StatusFound)
+						return
+					}
+					w.Header().Set("Content-Type", testImagePNGMIME)
+					_, _ = w.Write(pngBytes)
+				}))
+				defer proxy.Close()
+
+				proxyURL, err := url.Parse(proxy.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.withCreds {
+					proxyURL.User = url.UserPassword("secretuser", "secretpass")
+				}
+
+				orig := http.DefaultTransport
+				withProxy := orig.(*http.Transport).Clone()
+				withProxy.Proxy = http.ProxyURL(proxyURL)
+				http.DefaultTransport = withProxy
+				t.Cleanup(func() { http.DefaultTransport = orig })
+
+				rmu := newLoopbackStep(t, tc.params)
+				var lookupCalls atomic.Int64
+				rmu.guard.lookupIP = func(_ context.Context, _, _ string) ([]net.IP, error) {
+					idx := int(lookupCalls.Add(1)) - 1
+					if idx >= len(tc.lookupIPs) {
+						idx = len(tc.lookupIPs) - 1
+					}
+					return tc.lookupIPs[idx], nil
+				}
+
+				_, _, err = rmu.download(t.Context(), "http://media.example.test/image.png", reqcommon.ModalityImage)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("expected error %v, got %v", tc.wantErr, err)
+				}
+				if !errors.Is(err, pipeline.ErrBadRequest) {
+					t.Fatalf("expected pipeline.ErrBadRequest, got %v", err)
+				}
+				if tc.notWantErr != nil && errors.Is(err, tc.notWantErr) {
+					t.Fatalf("unexpected error %v in %v", tc.notWantErr, err)
+				}
+				if tc.forbidSubstring != "" && strings.Contains(err.Error(), tc.forbidSubstring) {
+					t.Fatalf("error leaked %q: %v", tc.forbidSubstring, err)
+				}
+				if got := proxyHits.Load(); got != tc.wantProxyHits {
+					t.Fatalf("expected %d proxy hits, got %d", tc.wantProxyHits, got)
+				}
+				if got := lookupCalls.Load(); got != tc.wantLookups {
+					t.Fatalf("expected %d lookup calls, got %d", tc.wantLookups, got)
+				}
+			})
+		}
+	})
+
+	t.Run("allowed_domain_public_ip_succeeds", func(t *testing.T) {
+		var proxyHits atomic.Int64
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			proxyHits.Add(1)
+			w.Header().Set("Content-Type", testImagePNGMIME)
+			_, _ = w.Write(pngBytes)
+		}))
+		defer proxy.Close()
+
+		proxyURL, err := url.Parse(proxy.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		orig := http.DefaultTransport
+		withProxy := orig.(*http.Transport).Clone()
+		withProxy.Proxy = http.ProxyURL(proxyURL)
+		http.DefaultTransport = withProxy
+		t.Cleanup(func() { http.DefaultTransport = orig })
+
+		rmu := newLoopbackStep(t, map[string]any{
+			"download_timeout": "2s",
+			"allowed_domains":  []any{"media.example.test"},
+		})
+		var lookupCalls atomic.Int64
+		rmu.guard.lookupIP = func(_ context.Context, _, _ string) ([]net.IP, error) {
+			lookupCalls.Add(1)
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		}
+
+		data, contentType, err := rmu.download(t.Context(), "http://media.example.test/image.png", reqcommon.ModalityImage)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := proxyHits.Load(); got != 1 {
+			t.Fatalf("expected 1 proxy hit, got %d", got)
+		}
+		if got := lookupCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 lookup call, got %d", got)
+		}
+		if contentType != testImagePNGMIME {
+			t.Fatalf("expected content type %q, got %q", testImagePNGMIME, contentType)
+		}
+		if !bytes.Equal(data, pngBytes) {
+			t.Fatalf("expected body %q, got %q", pngBytes, data)
+		}
+		ct, b64, err := parseDataURI(encodeDataURI(contentType, data))
+		if err != nil {
+			t.Fatalf("invalid data URI: %v", err)
+		}
+		if ct != testImagePNGMIME {
+			t.Fatalf("expected data URI media type %q, got %q", testImagePNGMIME, ct)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil || !bytes.Equal(decoded, pngBytes) {
+			t.Fatalf("unexpected decoded data URI payload: err=%v data=%q", err, decoded)
+		}
+	})
+
+	t.Run("direct_no_proxy_empty_allowed_domains", func(t *testing.T) {
+		var directHits atomic.Int64
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			directHits.Add(1)
+			w.Header().Set("Content-Type", testImagePNGMIME)
+			_, _ = w.Write(pngBytes)
+		}))
+		defer origin.Close()
+
+		orig := http.DefaultTransport
+		noProxy := orig.(*http.Transport).Clone()
+		noProxy.Proxy = http.ProxyURL(nil)
+		http.DefaultTransport = noProxy
+		t.Cleanup(func() { http.DefaultTransport = orig })
+
+		rmu := newLoopbackStep(t, map[string]any{"download_timeout": "2s"})
+		var lookupCalls atomic.Int64
+		rmu.guard.lookupIP = func(_ context.Context, _, _ string) ([]net.IP, error) {
+			lookupCalls.Add(1)
+			return nil, errors.New("unexpected lookup")
+		}
+
+		data, contentType, err := rmu.download(t.Context(), origin.URL+"/image.png", reqcommon.ModalityImage)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := directHits.Load(); got != 1 {
+			t.Fatalf("expected 1 direct hit, got %d", got)
+		}
+		if got := lookupCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 lookup calls, got %d", got)
+		}
+		if contentType != testImagePNGMIME || !bytes.Equal(data, pngBytes) {
+			t.Fatalf("unexpected response: type=%q body=%q", contentType, data)
+		}
+	})
+}
+
 func TestReplaceMediaURLsStep_CapsRedirects(t *testing.T) {
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

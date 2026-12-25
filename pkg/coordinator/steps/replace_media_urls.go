@@ -560,10 +560,11 @@ func (s *ReplaceMediaURLsStep) download(ctx context.Context, rawURL string, moda
 		return nil, "", err
 	}
 	call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamReplaceMediaURLs)
-	// rawURL's host is checked against allowed_domains above, and s.client's
-	// dialer (addressGuard.dialControl) blocks the resolved IP if it is
-	// loopback, link-local, CGNAT, or private, closing the DNS-rebinding gap
-	// a hostname check alone would miss.
+	// Direct and NO_PROXY downloads are guarded by addressGuard.dialControl
+	// against loopback, link-local, CGNAT, and private IPs. Proxied downloads
+	// cannot prevent the proxy from re-resolving the target host, so
+	// addressGuard.checkedProxy requires a non-empty allowed_domains list
+	// (not waived by allow_private_networks) in addition to the pre-proxy IP check.
 	// codeql[go/request-forgery]
 	resp, err := s.client.Do(req)
 	call.Done(ctx)
@@ -940,6 +941,7 @@ func parseDataURI(uri string) (contentType, b64 string, err error) {
 type addressGuard struct {
 	allowPrivate   bool
 	allowedDomains map[string]struct{}
+	lookupIP       func(ctx context.Context, network, host string) ([]net.IP, error)
 
 	// allowLoopback relaxes the loopback block for in-package tests, whose
 	// httptest servers bind to 127.0.0.1. Never set in production.
@@ -951,6 +953,7 @@ type addressGuard struct {
 // (wrapped in *url.Error/*net.OpError, both of which Unwrap) classifies as a
 // client 4xx rather than a 502.
 var errBlockedAddress = fmt.Errorf("address resolves to a blocked range: %w", pipeline.ErrBadRequest)
+var errProxyRequiresAllowedDomains = fmt.Errorf("proxied media downloads require allowed_domains: %w", pipeline.ErrBadRequest)
 
 // cgnatBlock is the RFC 6598 carrier-grade NAT range, which net.IP has no
 // dedicated predicate for.
@@ -992,10 +995,13 @@ func (g *addressGuard) newClient(timeout time.Duration) *http.Client {
 	}
 }
 
-// checkedProxy wraps proxy so that a request sent through a proxy has its
-// target resolved and checked first: dialControl only sees the proxy's address.
-// The proxy resolves the host again, so a DNS-rebinding target can
-// still differ from the checked IP; allowed_domains closes that if needed.
+// checkedProxy wraps proxy so that a request sent through a proxy requires
+// a non-empty allowed_domains list (not waived by allow_private_networks)
+// before its target is resolved and checked: dialControl only sees the
+// proxy's address, and the proxy resolves the target host again, so a
+// DNS-rebinding target could otherwise differ from the checked IP.
+// NO_PROXY and direct downloads return a nil proxyURL and remain guarded by
+// dialControl.
 func (g *addressGuard) checkedProxy(proxy func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
 	if proxy == nil {
 		return nil
@@ -1005,7 +1011,14 @@ func (g *addressGuard) checkedProxy(proxy func(*http.Request) (*url.URL, error))
 		if err != nil || proxyURL == nil {
 			return proxyURL, err
 		}
-		ips, err := net.DefaultResolver.LookupIP(r.Context(), "ip", r.URL.Hostname())
+		if len(g.allowedDomains) == 0 {
+			return nil, errProxyRequiresAllowedDomains
+		}
+		lookup := g.lookupIP
+		if lookup == nil {
+			lookup = net.DefaultResolver.LookupIP
+		}
+		ips, err := lookup(r.Context(), "ip", r.URL.Hostname())
 		if err != nil {
 			return nil, err
 		}
