@@ -36,7 +36,7 @@ type TokenEstimator interface {
 	EstimateInput(request *fwksched.InferenceRequest) int64
 	// EstimateOutputFromRequest returns the estimated output work for a request.
 	EstimateOutputFromRequest(request *fwksched.InferenceRequest) int64
-	// ObserveOutput records the completion tokens a finished request produced.
+	// ObserveOutput records the mean output length per choice of a finished request.
 	ObserveOutput(bucket outlenbucket.Bucket, completionTokens int64)
 }
 
@@ -57,6 +57,10 @@ const (
 	// observation weighs at least 1/unknownOutputWindow and the estimate follows
 	// workload shifts.
 	unknownOutputWindow = 100
+
+	// Bound untrusted n before multiplication and accumulation. This matches
+	// vLLM's default VLLM_MAX_N_SEQUENCES.
+	maxEstimatedChoices = 16_384
 
 	// TTS output is codec frames at 12.5 frames/s. At a typical speaking rate
 	// that is about one frame per spoken character; using request bytes also
@@ -140,13 +144,11 @@ func (e *SimpleTokenEstimator) EstimateInput(request *fwksched.InferenceRequest)
 // EstimateOutputFromRequest returns the estimated output work for a request:
 // diffusion work for images, audio-duration work for transcriptions and
 // translations, otherwise a text estimate from the output-length bucket
-// published by the outlen-bucket plugin, scaled when a chat-completions request
-// asks for audio output. The text estimate maps LONG (reasoning) to a flat
-// 4096-token estimate, SHORT (tool-call) to 100, and UNKNOWN to the running
-// average of observed UNKNOWN completion tokens (1000 before the first one),
-// kept within [SHORT, LONG] to preserve the ranking SHORT <= UNKNOWN <= LONG.
-// Text estimates are bounded by the client-requested cap and the estimator's
-// operator cap; image work is not.
+// published by the outlen-bucket plugin. LONG (reasoning) maps to 4096 tokens,
+// SHORT (tool-call) to 100, and UNKNOWN to the running average of tokens per
+// choice for UNKNOWN requests (1000 before the first one), kept within
+// [SHORT, LONG]. The client cap applies per choice and the operator cap to
+// the combined text estimate. Chat audio output scales the capped estimate.
 //
 // Ordering dependency: the bucket comes from an attribute that the outlen-bucket
 // plugin publishes in its RequestHeader hook, which this method reads. The read is
@@ -165,7 +167,7 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 	// output-length bucket (which the outlen-bucket plugin leaves UNKNOWN for
 	// speech).
 	if tts := request.Body.TextToSpeech; tts != nil {
-		return e.clampOutput(ttsOutputFrames(tts, request.Body.MaxOutputTokens), request.Body.MaxOutputTokens)
+		return e.clampOutput(ttsOutputFrames(tts, request.Body.MaxOutputTokens))
 	}
 
 	// Image output is diffusion work expressed in token-equivalent units, not a
@@ -177,7 +179,7 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 	// Transcription and translation output length follows the uploaded audio,
 	// not a text prompt.
 	if tr := request.Body.Transcriptions; tr != nil {
-		return e.clampOutput(transcriptionOutputTokens(tr, request.Body.MaxOutputTokens, request.Headers), nil)
+		return e.clampOutput(transcriptionOutputTokens(tr, request.Body.MaxOutputTokens, request.Headers))
 	}
 
 	// An absent attribute reads as the zero value (Unknown) and is handled by the
@@ -196,7 +198,14 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 			est = UnknownOutputTokens
 		}
 	}
-	est = e.clampOutput(est, request.Body.MaxOutputTokens)
+	// The client limits each completion. The operator limits the entire request.
+	if limit := request.Body.MaxOutputTokens; limit != nil && *limit > 0 {
+		est = min(est, *limit)
+	}
+	if n := request.Body.OutputChoiceCount; n > 1 {
+		est *= int64(min(n, maxEstimatedChoices))
+	}
+	est = e.clampOutput(est)
 	if chat := request.Body.ChatCompletions; chat != nil && slices.Contains(chat.Modalities, string(reqcommon.ModalityAudio)) {
 		est = int64(math.Ceil(float64(est) * chatAudioWorkFactor))
 	}
@@ -316,16 +325,8 @@ func transcriptionOutputTokens(tr *fwkrequest.TranscriptionRequest, maxCompletio
 	return max(expected, 1)
 }
 
-// clampOutput bounds est by the client-requested cap and the operator cap.
-// Client cap applies only when positive (> 0): MaxOutputTokens=0 is treated as
-// "no cap", matching the outlen-bucket classifier's convention. This intentionally
-// diverges from the prior ratio-based estimator (which used >= 0 and clamped to 0)
-// and from InferenceRequestBody.MaxOutputTokens's contract elsewhere. Operator cap
-// uses >= 0, so MaxEstimatedOutputTokens=0 still clamps to 0.
-func (e *SimpleTokenEstimator) clampOutput(est int64, clientCap *int64) int64 {
-	if clientCap != nil && *clientCap > 0 && *clientCap < est {
-		est = *clientCap
-	}
+// clampOutput applies the operator's per-request cap, including zero.
+func (e *SimpleTokenEstimator) clampOutput(est int64) int64 {
 	if e.MaxEstimatedOutputTokens != nil && *e.MaxEstimatedOutputTokens >= 0 && *e.MaxEstimatedOutputTokens < est {
 		est = *e.MaxEstimatedOutputTokens
 	}

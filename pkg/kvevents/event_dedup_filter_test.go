@@ -250,6 +250,8 @@ func TestIndexConsumer_DedupFilterEntriesGauge(t *testing.T) {
 	storeA := &BlockStoredEvent{BlockHashes: []uint64{1, 2, 3, 4}, Tokens: tokens, BlockSize: 16}
 	storeB := &BlockStoredEvent{BlockHashes: []uint64{1, 2, 3}, Tokens: tokens[:48], BlockSize: 16}
 	removeA := &BlockRemovedEvent{BlockHashes: []uint64{1, 2}}
+	storeCPUOnA := &BlockStoredEvent{BlockHashes: []uint64{1, 2}, Tokens: tokens[:32], BlockSize: 16, DeviceTier: "CPU"}
+	clearGPUOnA := &AllBlocksClearedEvent{DeviceTier: "GPU"}
 
 	steps := []struct {
 		name     string
@@ -263,6 +265,8 @@ func TestIndexConsumer_DedupFilterEntriesGauge(t *testing.T) {
 		{"suppressed_remove_on_a", consumerA, podA, removeA, 4},
 		{"forwarded_remove_on_a", consumerA, podA, removeA, 2},
 		{"store_on_b", consumerB, podB, storeB, 5},
+		{"cpu_store_on_a", consumerA, podA, storeCPUOnA, 7},
+		{"gpu_clear_on_a", consumerA, podA, clearGPUOnA, 5},
 		{"reset_a", consumerA, podA, nil, 3},
 		{"reset_b", consumerB, podB, nil, 0},
 	}
@@ -286,6 +290,7 @@ func TestEventDedupFilter_NilSafe(t *testing.T) {
 
 	assert.NotPanics(t, func() { f.trackStore(s, []uint64{1}) })
 	assert.NotPanics(t, func() { f.clear("pod-a") })
+	assert.NotPanics(t, func() { f.clearTier("pod-a", "gpu", true) })
 	assert.Equal(t, []uint64{1}, forwarded(f.filterRemove(s, []uint64{1}, false)),
 		"nil filter must forward removes unchanged")
 }
