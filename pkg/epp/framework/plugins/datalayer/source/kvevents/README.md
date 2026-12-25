@@ -28,6 +28,10 @@ Per-endpoint discovery is required; global socket mode is unsupported. Live and
 snapshot ports are offset by the endpoint's rank. `replaySocketPort` is
 deprecated and ignored.
 
+For SGLang deployments with node-local rank numbering, set
+`podDiscoveryConfig.grpcBasePort` to the gRPC port of local rank zero.
+See [KV-event discovery](../../../../../../../docs/discovery.md#per-worker-kv-events).
+
 `stampSessionID` (`bool`, optional) controls whether consumers bound to the
 source, such as `inflight-load-producer`, stamp a request-id session onto
 dispatched requests that carry no client session id. It defaults to `true` for

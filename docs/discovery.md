@@ -471,11 +471,18 @@ dataLayer:
         - pluginRef: precise-prefix-cache-producer
 ```
 
-The producer dials `tcp://<address>:<socketPort + rankIndex>`. An entry whose
-socket is on another port sets `zmqPort`, which is used as the exact port.
-`snapshotSocketPort` uses the configured port plus `rankIndex`, so a `zmqPort`
-entry runs without snapshot and indexes live events only. `podLabelSelector`
+By default, the producer dials `tcp://<address>:<socketPort + rankIndex>`
+and adds `rankIndex` to `snapshotSocketPort` if configured. `podLabelSelector`
 filters endpoints by their `labels`.
+
+In multi-node SGLang deployments, rank numbering can restart on each node
+while KV-event publishers use global data-parallel ranks. Set
+`podDiscoveryConfig.grpcBasePort` to query `GetServerInfo` at
+`grpcBasePort + rankIndex` and use the reported global rank to offset the
+KV-event and snapshot ports. The default (`0`) disables gRPC discovery.
+
+An explicit `zmqPort` skips gRPC discovery and uses that exact port for
+live events only, without snapshots.
 
 ```yaml
 endpoints:
@@ -582,6 +589,9 @@ cluster-free discovery plugins such as `file-discovery`:
   [Kubernetes-backed discovery plugin](#kubernetes-backed-discovery-plugins)
   notification sources are bound to the controller manager as in the default
   Kubernetes mode.
+- **Peer discovery**, with cluster-free discovery plugins only. The EPP rejects
+  a cross-replica syncer that consumes the peer set, such as `p2p-syncer`; see
+  [Consuming the peer set](peer-discovery.md#consuming-the-peer-set).
 
 If you copy a Kubernetes EPP config into a discovery-plugin deployment, expect
 behavior tied to these features to differ. The runner emits a one-time log
@@ -670,7 +680,15 @@ plugins:
       watchFile: true
 
   - name: kv-cache-scorer
-    type: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
 
   - name: random-picker
     type: random-picker
@@ -716,6 +734,13 @@ Kubernetes object.
 
 The EPP logs `EPP starting (file discovery mode)` on startup, and
 `watching endpoints file for changes` when `watchFile` is `true`.
+
+In file-discovery mode, the gRPC health server (`--grpc-health-port`,
+default `9003`) accepts HTTP/2 keepalive pings without an active stream
+(`PermitWithoutStream: true`). Space client pings at least 10 seconds apart.
+With idle pings every 11 seconds, the connection stays ready for health
+checks without a `GOAWAY` (`too_many_pings`) on the third ping at about
+33 seconds.
 
 ### 4. Envoy config
 

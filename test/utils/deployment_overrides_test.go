@@ -49,6 +49,37 @@ func makeDeployment(t *testing.T, grace *int64, containers, initContainers []cor
 	return &unstructured.Unstructured{Object: raw}
 }
 
+func makeStatefulSet(t *testing.T, grace *int64, containers, initContainers []corev1.Container) *unstructured.Unstructured {
+	t.Helper()
+	sts := &appsv1.StatefulSet{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: KindStatefulSet},
+		ObjectMeta: metav1.ObjectMeta{Name: "sts"},
+		Spec: appsv1.StatefulSetSpec{
+			ServiceName: "sts-headless",
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					TerminationGracePeriodSeconds: grace,
+					Containers:                    containers,
+					InitContainers:                initContainers,
+				},
+			},
+		},
+	}
+	raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(sts)
+	require.NoError(t, err)
+	return &unstructured.Unstructured{Object: raw}
+}
+
+func decodePodTemplate(t *testing.T, obj *unstructured.Unstructured) corev1.PodTemplateSpec {
+	t.Helper()
+	rawTemplate, found, err := unstructured.NestedMap(obj.Object, "spec", "template")
+	require.NoError(t, err)
+	require.True(t, found)
+	var template corev1.PodTemplateSpec
+	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(rawTemplate, &template))
+	return template
+}
+
 func decodeDeployment(t *testing.T, obj *unstructured.Unstructured) appsv1.Deployment {
 	t.Helper()
 	var deploy appsv1.Deployment
@@ -70,6 +101,24 @@ func makeMalformedDeploymentObj() *unstructured.Unstructured {
 		"kind":       "Deployment",
 		"metadata":   map[string]any{"name": "bad"},
 		"spec":       "not-an-object",
+	}}
+}
+
+func makeMalformedStatefulSetObj() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       KindStatefulSet,
+		"metadata":   map[string]any{"name": "bad"},
+		"spec":       map[string]any{"template": "not-an-object"},
+	}}
+}
+
+func makeTemplatelessWorkloadObj(kind string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       kind,
+		"metadata":   map[string]any{"name": "no-template"},
+		"spec":       map[string]any{"replicas": int64(1)},
 	}}
 }
 
@@ -227,6 +276,43 @@ func TestApplyDeploymentOverrides_Probes(t *testing.T) {
 	}
 }
 
+// TestApplyDeploymentOverrides_StatefulSet asserts the shape the chart renders
+// for priorityRouting receives the same pod template overrides as a Deployment.
+func TestApplyDeploymentOverrides_StatefulSet(t *testing.T) {
+	t.Parallel()
+
+	containers := []corev1.Container{{
+		Name:           "epp",
+		ReadinessProbe: &corev1.Probe{PeriodSeconds: 10, FailureThreshold: 3},
+		StartupProbe:   &corev1.Probe{PeriodSeconds: 10, FailureThreshold: 30},
+		LivenessProbe:  &corev1.Probe{PeriodSeconds: 10, FailureThreshold: 3},
+	}}
+	initContainers := []corev1.Container{{
+		Name:           "wait",
+		ReadinessProbe: &corev1.Probe{PeriodSeconds: 10, FailureThreshold: 2},
+	}}
+	obj := makeStatefulSet(t, int64Ptr(130), containers, initContainers)
+
+	require.NoError(t, ApplyDeploymentOverrides(obj, DeploymentOverrides{
+		TerminationGracePeriodSeconds: int64Ptr(1),
+		ProbePeriodSeconds:            1,
+	}))
+
+	template := decodePodTemplate(t, obj)
+	require.Equal(t, int64Ptr(1), template.Spec.TerminationGracePeriodSeconds)
+	require.Equal(t, &corev1.Probe{PeriodSeconds: 1, FailureThreshold: 30}, template.Spec.Containers[0].ReadinessProbe)
+	require.Equal(t, &corev1.Probe{PeriodSeconds: 1, FailureThreshold: 300}, template.Spec.Containers[0].StartupProbe)
+	require.Equal(t, &corev1.Probe{PeriodSeconds: 10, FailureThreshold: 3}, template.Spec.Containers[0].LivenessProbe)
+	require.Equal(t, &corev1.Probe{PeriodSeconds: 1, FailureThreshold: 20}, template.Spec.InitContainers[0].ReadinessProbe)
+
+	// Fields outside the pod template survive the rewrite.
+	serviceName, found, err := unstructured.NestedString(obj.Object, "spec", "serviceName")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "sts-headless", serviceName)
+	require.Equal(t, KindStatefulSet, obj.GetKind())
+}
+
 func TestApplyDeploymentOverrides_Errors(t *testing.T) {
 	t.Parallel()
 
@@ -238,6 +324,9 @@ func TestApplyDeploymentOverrides_Errors(t *testing.T) {
 		{name: "negative_grace_period", obj: makeDeployment(t, nil, nil, nil), overrides: DeploymentOverrides{TerminationGracePeriodSeconds: int64Ptr(-1)}},
 		{name: "negative_probe_period", obj: makeDeployment(t, nil, nil, nil), overrides: DeploymentOverrides{ProbePeriodSeconds: -1}},
 		{name: "malformed_deployment_spec", obj: makeMalformedDeploymentObj(), overrides: DeploymentOverrides{TerminationGracePeriodSeconds: int64Ptr(1)}},
+		{name: "malformed_statefulset_template", obj: makeMalformedStatefulSetObj(), overrides: DeploymentOverrides{TerminationGracePeriodSeconds: int64Ptr(1)}},
+		{name: "deployment_without_pod_template", obj: makeTemplatelessWorkloadObj(KindDeployment), overrides: DeploymentOverrides{TerminationGracePeriodSeconds: int64Ptr(1)}},
+		{name: "statefulset_without_pod_template", obj: makeTemplatelessWorkloadObj(KindStatefulSet), overrides: DeploymentOverrides{TerminationGracePeriodSeconds: int64Ptr(1)}},
 	}
 
 	for _, tc := range cases {

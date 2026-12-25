@@ -46,14 +46,14 @@ const (
 // cacheRevision returns the covered revision whose in-scope endpoints hold the
 // most matched prefix blocks, or "" when prefix cache affinity is off, the
 // revision does not lead every other covered revision by MinLeadBlocks, or it
-// is over its share budget.
+// is over its share budget or capped.
 func (c *Screener) cacheRevision(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
-	shares map[string]float64) string {
+	shares map[string]float64, capped map[string]struct{}) string {
 	if c.prefixCache == nil {
 		return ""
 	}
 	matched, found := c.matchedBlocks(endpoints, shares)
-	revision, outcome := c.cacheDecision(matched, found, shares)
+	revision, outcome := c.cacheDecision(matched, found, shares, capped)
 	recordCacheOutcome(c.typedName.Name, outcome)
 	if logger := log.FromContext(ctx).V(logging.DEBUG); logger.Enabled() {
 		logger.Info("Rollout revision prefix cache lookup", "requestID", request.RequestID,
@@ -97,7 +97,7 @@ func (c *Screener) matchedBlocks(endpoints []fwksched.Endpoint, shares map[strin
 	return matched, found
 }
 
-func (c *Screener) cacheDecision(matched map[string]int, found bool, shares map[string]float64) (string, cacheOutcome) {
+func (c *Screener) cacheDecision(matched map[string]int, found bool, shares map[string]float64, capped map[string]struct{}) (string, cacheOutcome) {
 	if !found {
 		return "", cacheMissingMatchInfo
 	}
@@ -117,6 +117,11 @@ func (c *Screener) cacheDecision(matched map[string]int, found bool, shares map[
 	// Without the budget, a prefix shared by many sessions (such as a system
 	// prompt) cached only on the old revision would keep the new revision from
 	// ever receiving that traffic.
+	// A listed class is never chosen by cache: the lagging budget would raise
+	// it above its percent.
+	if _, isCapped := capped[best]; isCapped {
+		return "", cacheOverBudget
+	}
 	if c.selections.fraction(best) > shares[best]+*c.prefixCache.ShareSlack {
 		return "", cacheOverBudget
 	}

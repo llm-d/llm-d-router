@@ -45,8 +45,10 @@ type ConditionalDecodeStep struct {
 	gwClient          *gateway.Client
 	promptTokenParity string
 	forwardTokenIDs   bool
-	// budget is set when the pipeline enables force-streaming.
-	budget *forceStreamBudget
+	// budget is set when the pipeline enables force-streaming, with the
+	// delivery its forced replies take.
+	budget   *forceStreamBudget
+	delivery forceStreamDelivery
 }
 
 func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
@@ -72,7 +74,9 @@ func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (
 
 func (s *ConditionalDecodeStep) Name() string { return ConditionalDecodeStepName }
 
-func (s *ConditionalDecodeStep) enableForceStream(budget *forceStreamBudget) { s.budget = budget }
+func (s *ConditionalDecodeStep) enableForceStream(budget *forceStreamBudget, delivery forceStreamDelivery) {
+	s.budget, s.delivery = budget, delivery
+}
 
 func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
@@ -108,6 +112,8 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 		return nil
 	}
 
+	callCtx := withPreTokenizedPrompt(ctx, s.gwClient, reqCtx)
+
 	// A non-streaming request the worker serves is force-streamed as decode
 	// would serve it. A decline or a fallback re-sends body through the probe
 	// below; the probe body names no KV handoff, so the re-send is safe. Its
@@ -127,7 +133,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 					return deferOnCacheMiss(reqCtx, resp)
 				},
 			}
-			result, _, err := tryForceStream(ctx, logger, s.gwClient, s.budget, leg, reqCtx, body, shape, parity)
+			result, _, err := tryForceStream(callCtx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, body, shape, parity)
 			if errors.Is(err, errCacheMiss) {
 				logCacheMiss(logger, forcedStatus)
 				return nil
@@ -136,6 +142,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 				if probe := forcedProbeResult(forcedStatus, err); probe != "" {
 					coordmetrics.IncConditionalDecodeProbes(probe)
 				}
+				abortCommitted(err)
 				if err != nil {
 					return err
 				}
@@ -148,7 +155,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath)
 
-	proxyReq, err := newDecodeProxyRequest(ctx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
+	proxyReq, err := newDecodeProxyRequest(callCtx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
 	if err != nil {
 		return err
 	}
@@ -251,7 +258,7 @@ func (s *ConditionalDecodeStep) prepareBody(reqCtx *pipeline.RequestContext) (ma
 			body[reqcommon.FieldKVTransferParams] = map[string]any{reqcommon.FieldPromptTokenIDs: reqCtx.TokenIDs}
 		}
 	case reqcommon.APITypeCompletions:
-		if len(reqCtx.TokenIDs) > 0 {
+		if forwardsCompletionsTokenIDs(reqCtx) {
 			body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}
 	case reqcommon.APITypeVLLMGenerate:

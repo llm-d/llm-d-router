@@ -199,29 +199,9 @@
           "last_modified": "2026-05-04T15:46:55Z"
         }
       ],
-      "open_question": {
-        "file": "open_questions/plugin_panic_isolation.md",
-        "citations": [
-          {
-            "id": "issue-2105",
-            "url": "https://github.com/llm-d/llm-d-router/issues/2105",
-            "author": "human:LukeAVanDrie",
-            "last_modified": "2026-07-21T00:25:41Z"
-          },
-          {
-            "id": "issue-2098-ic-5032265086",
-            "url": "https://github.com/llm-d/llm-d-router/issues/2098#issuecomment-5032265086",
-            "author": "human:shmuelk",
-            "last_modified": "2026-07-21T09:21:03Z"
-          },
-          {
-            "id": "issue-2098-ic-5028980468",
-            "url": "https://github.com/llm-d/llm-d-router/issues/2098#issuecomment-5028980468",
-            "author": "human:LukeAVanDrie",
-            "last_modified": "2026-07-21T00:57:58Z"
-          }
-        ]
-      }
+      "decisions": [
+        "decisions/plugin_panic_isolation.md"
+      ]
     },
     "unencoded_runtime_hazards#envoy-ext_proc-early-header-skip-metrics-and-decode-pod-filtering": {
       "applies_to": [
@@ -325,7 +305,7 @@
         "pkg/coordinator/config/**",
         "config/charts/**"
       ],
-      "consequence": "Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, and uncoordinated default changes break llm-d/llm-d main guides.",
+      "consequence": "Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, and uncoordinated default changes break llm-d/llm-d main guides.",
       "observed_prs": 73,
       "examples": [
         {
@@ -369,7 +349,7 @@
     "governance_and_compatibility_policy#plugin-alpha-beta-and-stable-graduation-and-frozen-v1-fixtures": {
       "applies_to": [
         "pkg/epp/framework/plugins/**",
-        "test/testdata/plugins/stable/**"
+        "test/testdata/plugins/**"
       ],
       "consequence": "Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, and demanding Alpha for sibling parsers causes false-positive review friction.",
       "observed_prs": 18,

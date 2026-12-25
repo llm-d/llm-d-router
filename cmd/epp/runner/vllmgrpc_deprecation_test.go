@@ -24,6 +24,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
@@ -31,7 +32,7 @@ import (
 )
 
 func TestVllmGRPCParserDeprecatedRegistration(t *testing.T) {
-	NewRunner().registerInTreePlugins()
+	engine.RegisterInTreePlugins()
 
 	meta, ok := fwkplugin.RegistryMetadata[vllmgrpc.VllmGRPCParserType] //nolint:staticcheck // verifying deprecation metadata (#4800)
 	require.True(t, ok, "vllmgrpc-parser must be registered")

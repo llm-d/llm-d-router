@@ -39,7 +39,6 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 )
 
 func TestHandleRequestRecordsAdmissionDecision(t *testing.T) {
@@ -159,8 +158,8 @@ func TestHandleRequestRecordsAdmissionDecision(t *testing.T) {
 			tc.setup(dir)
 
 			body := []byte(`{"model":"m","prompt":"p"}`)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{
+			reqCtx := &RequestContext{
+				Request: &Request{
 					ID: "admission-test",
 					Headers: map[string]string{
 						reqcommon.RequestIDHeaderKey: "admission-test",

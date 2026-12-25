@@ -23,11 +23,10 @@ hub replica, and shared with the other hub replicas when the data layer has a `C
 A cluster has room when it has ready pods, its metrics are at most `maxMetricsAgeSeconds` (default 30 s) old, and
 the room check does not mark it full. The default room check (replaced by `guardPluginName`):
 
-- **With flow control** (`llm_d_epp_flow_control_*`): a cluster is full when a band of the
-  request's priority or higher has a mean wait
-  (last 30 s, over requests dispatched, expired or cancelled while queued) above `maxWaitSeconds`, held requests
-  with no dispatch for that long, or a predicted wait for a new request (requests held divided by
-  requests dispatched per second) above `maxWaitSeconds`.
+- **With flow control** (`llm_d_epp_flow_control_*`): a cluster is full when a band of the request's priority or higher has any of:
+  - a mean wait (last 30 s, over requests dispatched, expired or cancelled while queued) above `maxWaitSeconds`
+  - held requests with no dispatch for `maxWaitSeconds`
+  - a predicted wait for a new request (requests held divided by requests dispatched per second) above `maxWaitSeconds`
 - **Without flow control**: full when the average vLLM queue per pod reaches `maxQueue`.
 
 Also:
@@ -35,8 +34,8 @@ Also:
 - Ready-pod changes are held before they apply, per hub replica; see the
   [extractor README](../../../datalayer/extractor/metrics/README.md#multi-cluster-support).
 - The scrape interval (default 50 ms) must stay well below `maxWaitSeconds`.
-- `maxWaitSeconds` must stay below the spokes' flow control queue TTL.
-  An expired request counts as a wait of about its TTL, so with a lower TTL the mean wait never goes above `maxWaitSeconds`.
+- `maxWaitSeconds` must stay below the spokes' flow control queue TTL and any client or gateway request timeout.
+  An expired or cancelled request counts as a wait of about its TTL or timeout, so with a lower one the mean-wait check never fires and only the no-dispatch and predicted-wait checks can mark the cluster full.
 - A cluster EPP with several replicas behind one Service is read one replica at a time. When the scrape
   connection moves to another replica, the predicted wait can read low for up to 30 s.
 - `multicluster-metrics-extractor` is required, or the config fails at startup.
@@ -46,7 +45,8 @@ Also:
 - Give the hub the clusters' objectives with `--objectives-file`; otherwise every request is priority 0.
 - With active-active replicas, set `dataLayer.crossReplica` so the replicas share the moved table. Each replica
   publishes, per cluster, its entries for that cluster with their last use, and copies newer entries from the
-  others, off the request path with the `redis` syncer, else at most once a second on it. The newest entry for a conversation wins, and a moved conversation that goes back home
+  others, off the request path with the `redis` syncer, else at most once a second on it. The hub runs no peer
+  discovery, so the EPP rejects `p2p-syncer` at startup. The newest entry for a conversation wins, and a moved conversation that goes back home
   keeps an entry that outranks the move. Without a syncer the table is per replica, and a spilled conversation
   can return home on another replica (measured: 30-60% of spilled sessions); then run one replica, or
   active-passive (chart `router.proxy.mode: service` with `router.proxy.priorityRouting.enabled: true`; measured: 0%).

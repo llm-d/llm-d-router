@@ -89,10 +89,8 @@ spec:
 {{- end }}
 {{- if $isPriorityRouting }}
 ---
-# Headless Service is required for Priority Routing to provide deterministic, per-pod DNS records
-# (<pod-name>.<service-name>-headless.<namespace>.svc) for each StatefulSet replica.
-# publishNotReadyAddresses allows Envoy active gRPC health checking to probe newly created pods
-# before they are marked Ready by Kubernetes.
+# Publish primary pod addresses before Kubernetes marks them Ready so Envoy
+# can start probing their gRPC health ports during startup.
 apiVersion: v1
 kind: Service
 metadata:
@@ -110,6 +108,32 @@ spec:
       protocol: TCP
       port: {{ include "llm-d-router.epp.extProcPort" . }}
       appProtocol: kubernetes.io/h2c
+{{- if and (eq (include "llm-d-router.isStandaloneChart" .) "true") (eq (include "llm-d-router.proxyType" .) "envoy") }}
+{{- $primary := include "llm-d-router.priorityRouting.primaryReplicas" . | int }}
+{{- $total := include "llm-d-router.priorityRouting.totalReplicas" . | int }}
+{{- range $i := untilStep $primary $total 1 }}
+---
+# Keep the standby address stable across pod replacement so failover does
+# not depend on expiry of the old pod's DNS record.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-standby-%d" (include "llm-d-router.name" $) $i }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" $ | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    statefulset.kubernetes.io/pod-name: {{ printf "%s-%d" (include "llm-d-router.name" $) $i }}
+  ports:
+    - name: grpc-ext-proc
+      port: {{ include "llm-d-router.epp.extProcPort" $ }}
+      appProtocol: kubernetes.io/h2c
+    - name: grpc-health
+      port: {{ $.Values.router.epp.grpcHealthPort | default 9003 }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

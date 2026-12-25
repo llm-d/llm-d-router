@@ -162,6 +162,8 @@ func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return err
 	}
 
+	// A re-run of this step replaces the outputs of the earlier attempt.
+	reqCtx.ECTransferParams = nil
 	for _, r := range results {
 		s.ec.MergeEncodeResponse(ctx, reqCtx, r)
 	}
@@ -190,7 +192,8 @@ func (s *EncodeStep) executeOne(
 
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending sub-request", "path", path)
-	resp, err := postToGateway(ctx, logger, s.gwClient, gatewayRequest{
+	encodeCtx := withEncodePreTokenizedPrompt(ctx, s.gwClient, reqCtx, index, body)
+	resp, err := postToGateway(encodeCtx, logger, s.gwClient, gatewayRequest{
 		logMsg:   "sub-request body",
 		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
 		upstream: coordmetrics.UpstreamEncode,

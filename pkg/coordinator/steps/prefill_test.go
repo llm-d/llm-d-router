@@ -17,6 +17,7 @@ limitations under the License.
 package steps
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,9 +28,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -41,6 +45,131 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
+
+func TestSGLangHTTPPrefillRan(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(routing.PrefillEndpointHeader, "127.0.0.1:8000")
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	defer close(release)
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{ParamKVConnector: kv.SGLang})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &pipeline.RequestContext{OriginalPath: reqcommon.PathSGLangGenerate, Body: map[string]any{}}
+	defer req.ClosePrefillStream()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	logger := funcr.NewJSON(func(string) {}, funcr.Options{Verbosity: logutil.TRACE})
+	if err := step.Execute(log.IntoContext(ctx, logger), req); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("prefill waited for the response body at TRACE")
+	}
+	if !req.PrefillRan {
+		t.Fatal("expected PrefillRan after successful SGLang HTTP prefill")
+	}
+}
+
+func TestSGLangHTTPPrefillResponseErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"upstream_failure", http.StatusServiceUnavailable},
+		{"missing_endpoint", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &http.Transport{}
+			transport.RegisterProtocol("http", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(tc.status)
+				return rec.Result(), nil
+			}))
+			step, err := NewPrefillStep(gateway.NewWithTransport(transport, "http://worker"), map[string]any{ParamKVConnector: kv.SGLang})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &pipeline.RequestContext{OriginalPath: reqcommon.PathSGLangGenerate, Body: map[string]any{}}
+			err = step.Execute(t.Context(), req)
+			if req.PrefillRan {
+				t.Fatal("unexpected PrefillRan after failed SGLang HTTP prefill")
+			}
+			if err == nil || req.SGLangHTTPPrefillStream != nil {
+				t.Fatalf("unexpected prefill result: %v", err)
+			}
+			var upstream *pipeline.UpstreamError
+			if tc.status != http.StatusOK && (!errors.As(err, &upstream) || upstream.StatusCode != tc.status) {
+				t.Fatalf("expected upstream status %d, got %v", tc.status, err)
+			}
+		})
+	}
+}
+
+func TestSGLangHTTPPrefillGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &http.Transport{}
+		transport.RegisterProtocol("http", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			rec := httptest.NewRecorder()
+			_, _ = io.WriteString(rec, `{"text":"ok"}`)
+			return rec.Result(), nil
+		}))
+		step, err := NewDecodeStep(gateway.NewWithTransport(transport, "http://worker"), map[string]any{ParamKVConnector: kv.SGLang})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		prefill, closePrefill := context.WithCancel(t.Context())
+		defer closePrefill()
+		req := &pipeline.RequestContext{
+			OriginalPath: reqcommon.PathSGLangGenerate, Body: map[string]any{}, ResponseWriter: httptest.NewRecorder(),
+			SGLangHTTPPrefillStream: pipeline.NewSGLangPrefillStream(closePrefill, context.AfterFunc(ctx, closePrefill)),
+		}
+		if err := step.Execute(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		time.Sleep(sglangPrefillGrace - time.Nanosecond)
+		if prefill.Err() != nil {
+			t.Fatal("prefill closed before grace expired")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if prefill.Err() == nil {
+			t.Fatal("prefill still open after grace expired")
+		}
+	})
+}
+
+func TestSGLangPrefillOversizedLine(t *testing.T) {
+	line := strings.Repeat("x", reqcommon.MaxPrefillResponseBytes+1)
+	err := drainSGLangPrefill(strings.NewReader(line))
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("expected line size error, got %v", err)
+	}
+}
+
+func TestSGLangPrefillMissingDone(t *testing.T) {
+	if err := drainSGLangPrefill(strings.NewReader("data: {}\n\n")); err == nil {
+		t.Fatal("accepted EOF without [DONE]")
+	}
+}
 
 func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 	var prefillBody map[string]any
@@ -1131,34 +1260,41 @@ func TestPrefillStep_OtherConnectors_IgnorePrefillResponseHeaders(t *testing.T) 
 	}
 }
 
+// A 503 is not run again, also with a re-run left, and the client gets the 503.
 func TestPrefillStep_GatewayError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte("overloaded"))
-	}))
-	defer server.Close()
-
-	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-
-	step, _ := NewPrefillStep(gwClient, map[string]any{})
-
-	reqCtx := &pipeline.RequestContext{
-		RequestID:    "req-1",
-		Model:        "test",
-		OriginalPath: reqcommon.PathVLLMGenerate,
-		TokenIDs:     []uint32{1, 2345},
-		MultimodalEntries: []pipeline.MultimodalEntry{
-			{Modality: reqcommon.ModalityImage, Hash: "h1", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
-		},
-		ECTransferParams: []map[string]any{
-			{"h1": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
-		},
-		KVTransferParams: make(map[string]any),
+	const drainRejectBody = `{"error":{"message":"Server is shutting down. Please retry on another instance.","type":"ServiceUnavailableError","code":503}}`
+	tests := []struct {
+		name      string
+		maxReruns int
+	}{
+		{name: "reruns_disabled", maxReruns: 0},
+		{name: "rerun_left", maxReruns: 1},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gwClient, attempts := newPrefillGateway(t, 1, http.StatusServiceUnavailable, drainRejectBody)
+			reqCtx := &pipeline.RequestContext{
+				RequestID:    "req-1",
+				Model:        "test",
+				OriginalPath: reqcommon.PathVLLMGenerate,
+				TokenIDs:     []uint32{1, 2345},
+				MultimodalEntries: []pipeline.MultimodalEntry{
+					{Modality: reqcommon.ModalityImage, Hash: "h1", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
+				},
+				ECTransferParams: []map[string]any{
+					{"h1": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
+				},
+				KVTransferParams: make(map[string]any),
+			}
 
-	err := step.Execute(context.Background(), reqCtx)
-	if err == nil {
-		t.Fatal("expected error for 503 response")
+			err := newPrefillOnlyPipeline(t, gwClient, tt.maxReruns).Execute(rerunTestContext(t), reqCtx)
+
+			require.ErrorIs(t, err, pipeline.ErrServiceUnavailable)
+			var upstream *pipeline.UpstreamError
+			require.ErrorAs(t, err, &upstream)
+			require.Equal(t, http.StatusServiceUnavailable, upstream.StatusCode)
+			require.EqualValues(t, 1, attempts.Load())
+		})
 	}
 }
 
@@ -1547,6 +1683,100 @@ func TestPrefillStep_CompletionsTokenizesPromptLikeDecode(t *testing.T) {
 				if inPrefill != inDecode || got != want {
 					t.Errorf("%s: prefill has %v (present=%v), decode has %v (present=%v)", field, got, inPrefill, want, inDecode)
 				}
+			}
+		})
+	}
+}
+
+// TestPrefillStep_GenerateSendsPromptLikeDecode checks that the generate
+// prefill body carries the prompt fields decode forwards, with or without a
+// render step: decode pulls the prefill KV, so a prefill built from another
+// prompt hands decode KV for the wrong token sequence.
+func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
+	prefill, err := NewPrefillStep(gateway.New(config.GatewayConfig{}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode, err := NewDecodeStep(gateway.New(config.GatewayConfig{}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	features := map[string]any{
+		"mm_hashes":       map[string]any{"image": []any{"hash-a"}},
+		"mm_placeholders": map[string]any{"image": []any{map[string]any{"offset": float64(1), "length": float64(3)}}},
+		"kwargs_data":     map[string]any{"image": []any{testKwargsA}},
+	}
+	for _, tc := range []struct {
+		name     string
+		tokenIDs []uint32
+		body     map[string]any
+	}{
+		{"unrendered_text_only", nil, map[string]any{"token_ids": []any{101.0, 102.0, 103.0}}},
+		{"unrendered_features", nil, map[string]any{"token_ids": []any{1.0, 9.0, 9.0, 9.0, 2.0}, "features": features}},
+		{"unrendered_content_parts", nil, map[string]any{"token_ids": []any{1.0, 9.0, 2.0}, "content_parts": json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`)}},
+		{"rendered_text_only", []uint32{101, 102, 103}, map[string]any{"token_ids": []any{101.0, 102.0, 103.0}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newReqCtx := func() *pipeline.RequestContext {
+				body := map[string]any{"model": "test", "sampling_params": map[string]any{"max_tokens": 16.0}}
+				maps.Copy(body, tc.body)
+				return &pipeline.RequestContext{
+					RequestID:        "req-gen",
+					OriginalPath:     reqcommon.PathVLLMGenerate,
+					Model:            "test",
+					TokenIDs:         tc.tokenIDs,
+					Body:             body,
+					KVTransferParams: make(map[string]any),
+				}
+			}
+			prefillBody, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeVLLMGenerate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decodeCtx := newReqCtx()
+			if err := decode.(*DecodeStep).prepareDecodeBody(context.Background(), decodeCtx); err != nil {
+				t.Fatal(err)
+			}
+			// Compared as JSON: prefill may hold rendered []uint32 where decode
+			// holds the client's decoded numbers.
+			for _, field := range []string{"token_ids", "features", "content_parts"} {
+				got, inPrefill := prefillBody[field]
+				want, inDecode := decodeCtx.Body[field]
+				gotJSON, err := json.Marshal(got)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantJSON, err := json.Marshal(want)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if inPrefill != inDecode || string(gotJSON) != string(wantJSON) {
+					t.Errorf("%s: prefill has %s (present=%v), decode has %s (present=%v)", field, gotJSON, inPrefill, wantJSON, inDecode)
+				}
+			}
+		})
+	}
+}
+
+func TestSGLangPrefillEventStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, event string
+		status      int
+	}{
+		{"long_line", `{"text":"` + strings.Repeat("x", 1<<20) + `"}`, 0},
+		{"abort", `{"meta_info":{"finish_reason":{"type":"abort","status_code":400}}}`, 400},
+		{"error", `{"error":{"code":422}}`, 422},
+		{"batch", `{"index":0,"meta_info":{"finish_reason":{"type":"abort","status_code":400}}}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := drainSGLangPrefill(strings.NewReader("data: " + tc.event + "\n\ndata: [DONE]\n\n"))
+			if tc.status == 0 && err == nil {
+				return
+			}
+			var upstream *pipeline.UpstreamError
+			if !errors.As(err, &upstream) || upstream.StatusCode != tc.status {
+				t.Fatalf("got %v, want status %d", err, tc.status)
 			}
 		})
 	}

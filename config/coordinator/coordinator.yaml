@@ -39,6 +39,19 @@ server:
   # listen_addr is the address:port the coordinator binds to.
   listen_addr: ":8080"
 
+  # Enable a pod-local vLLM Rust frontend for text requests with
+  # pipeline.worker_protocol: grpc. For sgl-router, use engine: sglang,
+  # pipeline.worker_protocol: http for request lowering. Generation
+  # requires native SGLang HTTP prefill and decode support.
+  # Both addresses must use 127.0.0.1
+  # and distinct ports reserved for the frontend and generation callback.
+  # env: COORDINATOR_SERVER_LOOPBACK_ENGINE, COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR,
+  #      COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR
+  # loopback:
+  #   engine: vllm
+  #   frontend_addr: "127.0.0.1:8000"
+  #   callback_addr: "127.0.0.1:8081"
+
   # metrics_port is the port for the Prometheus /metrics endpoint. Default 9090.
   # Non-positive disables the endpoint entirely. The --metrics-port CLI flag
   # overrides this.
@@ -82,6 +95,8 @@ server:
 
   # read_timeout caps how long the server waits for the full request body.
   # Long enough for HD images inlined as data URLs (~hundreds of KB).
+  # With SGLang HTTP loopback, read_timeout also limits worker metadata and
+  # health probe GETs. Nonpositive values select 30s for probes.
   read_timeout: 30s
 
   # drain_timeout is how long the coordinator keeps serving after SIGTERM before
@@ -190,7 +205,16 @@ pipeline:
   #   kv-shared-storage - shared filesystem / object store (default)
   #   kv-sglang         - SGLang-style KV bootstrap
   #   kv-offloading     - vLLM OffloadingConnector P2P tier
+  #   kv-none           - no KV transfer (non-disaggregated, e.g. [render, decode])
+  # For native HTTP POST /generate, use kv-sglang for both prefill and
+  # decode and end the pipeline with those two steps in that order.
   kv_connector: kv-shared-storage
+
+  # kv_connector_params configures kv_connector; only kv-sglang takes any, and
+  # a non-empty map with another connector fails startup. It is a pipeline
+  # setting only (one port per pipeline); steps cannot set it.
+  # kv_connector_params:
+  #   bootstrap_port: 8998   # kv-sglang, 1-65535; unset reads SGLANG_BOOTSTRAP_PORT, then 8998
 
   # ec_connector picks the protocol used to ship encoded multimodal embedding
   # tensors from encoder pods to prefill pods.
@@ -217,7 +241,7 @@ pipeline:
   #   http (default) - forward HTTP JSON to /inference/v1/generate on workers.
   #   grpc           - translate HTTP /inference/v1/generate to vllm.Inference gRPC.
   # With grpc, the coordinator still requires a render step when worker_format
-  # is tokens because OpenAI text routes continue to call HTTP workers.
+  # is tokens for requests that run directly through the pipeline.
   # Native gRPC paths always use gRPC upstream regardless of this setting.
   # env: COORDINATOR_PIPELINE_WORKER_PROTOCOL
   # worker_protocol: http
@@ -251,8 +275,8 @@ pipeline:
   # kv-offloading) each decode fallback also recomputes the prompt. Leave
   # force_stream off for such a model.
   # Setting these keys under decode or conditional-decode params fails
-  # config load. The two sizes below are validated with force_stream off
-  # too, so an invalid size fails config load either way.
+  # config load. The two sizes and the delivery below are validated with
+  # force_stream off too, so an invalid value fails config load either way.
   # env: COORDINATOR_PIPELINE_FORCE_STREAM
   # force_stream: true
 
@@ -271,16 +295,45 @@ pipeline:
   # env: COORDINATOR_PIPELINE_FORCE_STREAM_MAX_REQUEST_SIZE
   # force_stream_max_request_size: 256KiB
 
+  # force_stream_delivery selects how a forced reply reaches the client. It
+  # applies to HTTP replies; the gRPC vllm.Inference GenerateStream merge
+  # returns one response and cannot deliver incrementally, so that path
+  # ignores it. Only a reply that holds one frame is delivered
+  # incrementally: a single-choice chat, completions or generate reply, or a
+  # Messages reply. A reply with several choices holds its later choices
+  # until the stream ends, and a Responses reply arrives whole, so both are
+  # written as buffered delivery writes them.
+  # buffered (default) holds the whole reply and writes it once the
+  # upstream stream ends, with its Content-Length. incremental sends the
+  # first content as soon as it folds, so the client sees the reply start at
+  # the first token, then each further 16KiB as it accumulates, without a
+  # Content-Length, and the rest when the stream ends.
+  # The response commits with the first piece sent. Before that a fault
+  # falls back or forwards the upstream error as buffered does; after it the
+  # connection is aborted and the request is counted error_after_commit.
+  # Both deliveries write the same bytes for a reply within buffered
+  # delivery's estimate.
+  # A reply delivered incrementally reserves one frame (16KiB) and its
+  # envelope from the buffer, whatever its token limit, and is never
+  # refused as fallback_unbounded. The scanner accepts upstream lines up to
+  # the relayed-content ceiling, as buffered delivery does; a frame past the
+  # ceiling falls back before the commit and aborts the connection after it.
+  # env: COORDINATOR_PIPELINE_FORCE_STREAM_DELIVERY
+  # force_stream_delivery: buffered
+
   # max_step_reruns sets how many times one request can run a failed step
   # again. The default 0 disables re-runs. The pipeline runs steps again
   # before a response byte reaches the client when a vllm.Inference gRPC
-  # prefill or decode leg returns UNAVAILABLE, or when an sglang.api.v1 gRPC
-  # prefill or decode leg sends a GenerateStreamItem.error with retryable=true.
+  # prefill or decode leg returns UNAVAILABLE, when an sglang.api.v1 gRPC
+  # prefill or decode leg sends a GenerateStreamItem.error with retryable=true,
+  # or when a vLLM HTTP prefill leg with kv-nixl finishes as abort without
+  # remote_block_ids.
   # On vLLM, a failed decode runs prefill and decode again, and a failed
   # prefill runs encode and prefill again. On SGLang, the coordinator cancels
   # the peer leg and runs prefill and decode again with a new bootstrap_room.
   # After the last re-run, the client gets the error. A gateway that sheds load
   # can also return UNAVAILABLE on vLLM routes, and each re-run then adds load.
+  # An aborted HTTP prefill with no re-run left answers 503.
   # env: COORDINATOR_PIPELINE_MAX_STEP_RERUNS
   # max_step_reruns: 0
 
@@ -336,6 +389,12 @@ pipeline:
     # inline input_audio items, and seeds MultimodalEntries for every recognized
     # media part. All modalities feed the encode step's fanout, so the encoder
     # pod must accept audio/video content-part types.
+    #
+    # Required ahead of render for chat completions, Responses and Messages
+    # requests that can carry media. Such a request that reaches render without
+    # passing through this step fails with a 5xx error before the render
+    # service is called. The step can be omitted when the pipeline only serves
+    # text-only traffic, /v1/completions, token-in generate or gRPC requests.
     # -------------------------------------------------------------------
     - type: replace-media-urls
       params:
@@ -607,6 +666,7 @@ pipeline:
     - type: decode
       # params:
       #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
+      #   ec_connector: ec-nixl     # overrides pipeline.ec_connector
       #
       #   prompt_token_parity compares the prompt token count the decode
       #   worker reports with the expected count. On HTTP worker legs, it
@@ -625,13 +685,14 @@ pipeline:
       #   service and the worker disagree (tokenizer, chat template, processor
       #   version, chat_template_kwargs). Prefill's KV cache then does not
       #   match and decode recomputes the prompt. The request still succeeds.
-      #   On HTTP legs, streamed chat and completions requests are asked for
-      #   include_usage when the client did not, and that trailing frame is
-      #   dropped from the client's stream. A client that set
-      #   continuous_usage_stats is left alone and not checked. On Messages
-      #   the cached part of the prompt (cache_read_input_tokens,
-      #   cache_creation_input_tokens) counts toward the prompt. The response
-      #   is never changed otherwise.
+      #   On HTTP legs, streamed chat, completions and vLLM generate requests
+      #   are asked for include_usage when the client did not, and that trailing
+      #   frame is dropped from the client's stream. A client that set
+      #   continuous_usage_stats is left alone and not checked, as is a vLLM
+      #   generate request with content_parts, whose placeholders the worker
+      #   expands. On Messages the cached part of the prompt
+      #   (cache_read_input_tokens, cache_creation_input_tokens) counts toward
+      #   the prompt. The response is never changed otherwise.
       #     off   - no check
       #     warn  - count (prompt_token_mismatch_total) and log   (default)
       #     error - also record a decode step error
