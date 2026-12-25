@@ -29,7 +29,15 @@ import (
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-const vllmServedModelExposition = `# TYPE vllm:num_requests_waiting gauge
+// Junk request names fill both the model-name limit and the label-combination
+// limit through the call FlowController.EnqueueAndWait makes on admission.
+func TestExtractorPinsServedModelName(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	const servedModel = "fake-model"
+	_, err := scrapeText(t, "vllm", `# TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{engine="0",model_name="fake-model"} 0
 # TYPE vllm:num_requests_running gauge
 vllm:num_requests_running{engine="0",model_name="fake-model"} 0
@@ -37,31 +45,18 @@ vllm:num_requests_running{engine="0",model_name="fake-model"} 0
 vllm:kv_cache_usage_perc{engine="0",model_name="fake-model"} 0
 # TYPE vllm:cache_config_info gauge
 vllm:cache_config_info{engine="0",model_name="fake-model",block_size="16",num_gpu_blocks="1024"} 1
-`
-
-// A model server reports its served model on its metrics. The extractor pins
-// that name so a flood of request-body names cannot fold the served model to
-// other and hide its queue and running series.
-func TestExtractorPinsServedModelName(t *testing.T) {
-	eppmetrics.Register()
-	eppmetrics.Reset()
-	t.Cleanup(eppmetrics.Reset)
-
-	const servedModel = "fake-model"
-	_, err := scrapeText(t, "vllm", vllmServedModelExposition, nil)
+`, nil)
 	require.NoError(t, err)
 
-	for i := 0; ; i++ {
-		if eppmetrics.BoundModelName(fmt.Sprintf("junk-%d", i)) == metricsutil.OverflowValue {
-			break
-		}
+	for i := range 2000 {
+		junk := fmt.Sprintf("junk-%d", i)
+		eppmetrics.TrackFlowControlQueue("default-flow", "0", "pool", junk, junk, 16).Stop()
 	}
+	require.Equal(t, metricsutil.OverflowValue, eppmetrics.BoundModelName("junk-1999"), "the flood must fill the cap")
 
-	queue := eppmetrics.TrackFlowControlQueue("default-flow", "0", "pool", servedModel, servedModel, 16)
+	queue := eppmetrics.TrackFlowControlQueue("tenant", "0", "pool", servedModel, servedModel, 16)
 	t.Cleanup(queue.Stop)
-	running := eppmetrics.TrackRunningRequest(servedModel, servedModel, reqcommon.APISurfaceUnknown, "default-flow", "0")
-	require.NotNil(t, running)
-	t.Cleanup(running.Dec)
+	eppmetrics.IncRunningRequests(servedModel, servedModel, reqcommon.APISurfaceUnknown, "tenant", "0")
 
 	families, err := ctrlmetrics.Registry.Gather()
 	require.NoError(t, err)

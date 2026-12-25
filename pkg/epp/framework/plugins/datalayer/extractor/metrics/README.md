@@ -21,7 +21,7 @@ The Core Metrics Extractor is a data layer plugin responsible for extracting mod
     -   **Offload-extended KV cache capacity** (optional): The token capacity of a host-memory KV cache tier (`cacheTotalTokensSpec`, read from a label when `cacheTotalTokensLabelName` is set) and whether the engine has offloaded KV cache at all (`cacheOffloadDetectionSpec`, true while the metric is above zero). The built-in configs read SGLang's `sglang:hicache_host_total_tokens` and vLLM's `cpu_kv_cache_size_tokens` label on `vllm:kv_offload_config_info`, and detect vLLM offloading from `vllm:kv_offload_total_bytes_total`. A scrape without these families is not an extraction error. See [TotalKVCacheTokens](../../../../../../../docs/plugin-metric-protocol.md#totalkvcachetokens-optional).
     -   **Tiered Offloading** (optional): vLLM KV cache tiering metrics (`kv_offload_tiering_*`, vLLM 0.28.0 or later) when vLLM is configured with `TieringOffloadingSpec`. Skipped without an extraction error on non-tiering deployments.
 5.  Stores these values as attributes on the endpoint, making them available to scheduling plugins.
-6.  Pins the `model_name` label values it reads so the EPP's model-name label cap cannot fold a served model to `other`.
+6.  Pins the `model_name` label values of the queued and running request metrics, so the served model keeps its own label on EPP metrics.
 
 ### Families with several series
 

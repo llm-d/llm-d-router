@@ -140,25 +140,14 @@ func validLabelValue(v string) bool {
 // Pin marks v as always admitted without consuming a cap slot. Pins are never
 // removed: a value deconfigured at runtime keeps emitting its real label,
 // which matches Prometheus semantics (its existing series persist regardless)
-// and keeps paired gauge calls balanced. Empty, overflow, non-UTF-8, and
-// oversized values are ignored. It reports whether v was newly pinned.
-func (b *BoundedLabel) Pin(v string) bool {
-	if v == "" || v == OverflowValue || !validLabelValue(v) {
-		return false
-	}
-	b.mu.RLock()
-	_, pinned := b.pinned[v]
-	b.mu.RUnlock()
-	if pinned {
-		return false
+// and keeps paired gauge calls balanced.
+func (b *BoundedLabel) Pin(v string) {
+	if v == "" {
+		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, pinned := b.pinned[v]; pinned {
-		return false
-	}
 	b.pinned[v] = struct{}{}
-	return true
 }
 
 // Fairness IDs are populated from a client request header (or an agent-identity

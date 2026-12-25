@@ -29,22 +29,14 @@ import (
 //
 // Names configured through InferenceModelRewrite rules (exact-match sources and
 // rewrite targets) and names reported by model servers are pinned: they always
-// emit their real label and do not count against the cap, so a flood of
-// unconfigured names cannot displace a served model into the overflow bucket.
-// Model-server-reported names are pinned up to maxServedModelLabels.
+// emit their real label and do not count against the cap, so a flood of other
+// names cannot displace them into the overflow bucket.
 const maxModelLabelValues = 1000
-
-// Pinned names are exempt from the cap; bound the names reported by model
-// servers separately so a server reporting many distinct names cannot grow the
-// pinned set without limit.
-const maxServedModelLabels = 1000
 
 var modelLabelLimiter = metricsutil.NewBoundedLabel(maxModelLabelValues)
 
-var servedModelPins struct {
-	sync.Mutex
-	count int
-}
+// Pins are never removed, so the names model servers report have their own cap.
+var servedModelLimiter = metricsutil.NewBoundedLabel(maxModelLabelValues)
 
 // PreAdmitModelLabels pins the given model names so they always emit their real
 // label value on model-labeled metrics, regardless of how many unconfigured
@@ -56,16 +48,11 @@ func PreAdmitModelLabels(names ...string) {
 	}
 }
 
-// PreAdmitServedModelLabels pins model names reported by model servers, up to
-// maxServedModelLabels distinct names. Names pinned through PreAdmitModelLabels
-// are not limited by this cap.
-func PreAdmitServedModelLabels(names ...string) {
-	for _, n := range names {
-		servedModelPins.Lock()
-		if servedModelPins.count < maxServedModelLabels && modelLabelLimiter.Pin(n) {
-			servedModelPins.count++
-		}
-		servedModelPins.Unlock()
+// PreAdmitServedModelLabel pins a model name reported by a model server, for up
+// to maxModelLabelValues distinct names.
+func PreAdmitServedModelLabel(name string) {
+	if _, overflow := servedModelLimiter.BoundWithOverflow(name); !overflow {
+		modelLabelLimiter.Pin(name)
 	}
 }
 

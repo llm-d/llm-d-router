@@ -191,45 +191,18 @@ func mappingFamilies(mapping *Mapping) []string {
 	return names
 }
 
-// pinServedModels pins the model names reported on the engine's metrics so the
-// EPP's model_name label cap cannot fold a served model to other. Engine
-// metrics carry the served model name in the model_name label.
-func pinServedModels(families sourcemetrics.PrometheusMetricMap, mapping *Mapping, rank rankFilter) {
-	var names []string
-	add := func(spec *Spec) {
+// pinServedModels pins the model names on the engine's load metrics, so that
+// request-derived names cannot fold them to the overflow label.
+func pinServedModels(families sourcemetrics.PrometheusMetricMap, mapping *Mapping) {
+	for _, spec := range []*Spec{mapping.TotalQueuedRequests, mapping.TotalRunningRequests} {
 		if spec == nil {
-			return
+			continue
 		}
-		family, ok := families[spec.Name]
-		if !ok {
-			return
-		}
-		for _, metric := range family.GetMetric() {
-			if !rank.matches(metric) || !spec.labelsMatch(metric.GetLabel()) {
-				continue
-			}
-			if model, ok := labelValue(metric, "model_name"); ok && model != "" {
-				names = append(names, model)
+		for _, metric := range families[spec.Name].GetMetric() {
+			if name, ok := labelValue(metric, "model_name"); ok {
+				eppmetrics.PreAdmitServedModelLabel(name)
 			}
 		}
-	}
-	add(mapping.TotalQueuedRequests)
-	add(mapping.DeferredQueuedRequests)
-	add(mapping.TotalRunningRequests)
-	add(mapping.KVCacheUtilization)
-	add(mapping.CacheInfo)
-	add(mapping.CacheBlockSize)
-	add(mapping.CacheNumBlocks)
-	add(mapping.CacheTotalTokens)
-	add(mapping.CacheOffloadDetection)
-	if mapping.LoraRequestInfo != nil {
-		add(mapping.LoraRequestInfo.Spec)
-	}
-	for _, custom := range mapping.CustomMetrics {
-		add(custom.Spec)
-	}
-	if len(names) > 0 {
-		eppmetrics.PreAdmitServedModelLabels(names...)
 	}
 }
 
@@ -247,7 +220,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if meta := ep.GetMetadata(); meta != nil && (meta.RankByHeader || ext.filterByRank) && mapping.RankLabel != "" {
 		rank = rankFilter{label: mapping.RankLabel, value: strconv.Itoa(meta.RankIndex)}
 	}
-	pinServedModels(families, mapping, rank)
+	pinServedModels(families, mapping)
 
 	var errs []error
 	current := ep.GetMetrics()

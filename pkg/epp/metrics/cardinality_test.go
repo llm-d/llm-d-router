@@ -134,31 +134,29 @@ func TestPreAdmitModelLabelsSurvivesFlood(t *testing.T) {
 		"configured target emits its real label after the flood")
 }
 
-// PreAdmitServedModelLabels ignores values the cap cannot emit, bounds the
-// number of served names it pins, and does not limit configured names.
-func TestPreAdmitServedModelLabelsBoundsPins(t *testing.T) {
-	Reset()
-	t.Cleanup(Reset)
+// Model servers report names at runtime, so the pinned set needs its own bound.
+func TestPreAdmitServedModelLabelBoundsPins(t *testing.T) {
+	const testCap = 5
+	oldModels, oldServed := modelLabelLimiter, servedModelLimiter
+	modelLabelLimiter = metricsutil.NewBoundedLabel(0)
+	servedModelLimiter = metricsutil.NewBoundedLabel(testCap)
+	t.Cleanup(func() { modelLabelLimiter, servedModelLimiter = oldModels, oldServed })
 
-	for i := 0; i < maxServedModelLabels+10; i++ {
-		PreAdmitServedModelLabels(fmt.Sprintf("bad-%d\xff", i))
+	PreAdmitServedModelLabel("")
+	PreAdmitServedModelLabel("invalid\xff")
+	for i := range testCap + 1 {
+		PreAdmitServedModelLabel(fmt.Sprintf("served-%d", i))
+		PreAdmitServedModelLabel("served-0")
 	}
-	PreAdmitServedModelLabels("served")
-	require.Equal(t, "served", modelLabelLimiter.Bound("served"), "invalid names do not consume the pin cap")
 
-	for i := 0; ; i++ {
-		if modelLabelLimiter.Bound(fmt.Sprintf("junk-%d", i)) == metricsutil.OverflowValue {
-			break
-		}
+	for i := range testCap {
+		name := fmt.Sprintf("served-%d", i)
+		require.Equal(t, name, boundModel(name))
 	}
-	for i := 0; i < maxServedModelLabels-1; i++ {
-		PreAdmitServedModelLabels(fmt.Sprintf("served-%d", i))
-	}
-	PreAdmitServedModelLabels(fmt.Sprintf("served-%d", maxServedModelLabels-1))
-	require.Equal(t, "served-0", modelLabelLimiter.Bound("served-0"))
-	require.Equal(t, metricsutil.OverflowValue, modelLabelLimiter.Bound(fmt.Sprintf("served-%d", maxServedModelLabels-1)))
+	require.Equal(t, metricsutil.OverflowValue, boundModel(fmt.Sprintf("served-%d", testCap)))
+
 	PreAdmitModelLabels("configured")
-	require.Equal(t, "configured", modelLabelLimiter.Bound("configured"), "configured names are not capped by served pins")
+	require.Equal(t, "configured", boundModel("configured"), "served names do not use up room for configured names")
 }
 
 // RecordRequestCounter draws its model_name label from the request body, so a

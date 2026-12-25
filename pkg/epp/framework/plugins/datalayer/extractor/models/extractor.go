@@ -72,10 +72,10 @@ func ModelServerExtractorFactory(name string, _ *json.Decoder, _ fwkplugin.Handl
 }
 
 // Extract stores the model list as an endpoint attribute and pins the model
-// names so the EPP's model_name label cap cannot fold a served model to other.
+// names, so that request-derived names cannot fold them to the overflow label.
 func (me *ModelExtractor) Extract(_ context.Context, in fwkdl.PollInput[*ModelResponse]) error {
 	for _, model := range in.Payload.Data {
-		eppmetrics.PreAdmitServedModelLabels(model.ID)
+		eppmetrics.PreAdmitServedModelLabel(model.ID)
 	}
 	me.slot.Put(in.Endpoint.GetAttributes(), attrmodels.ModelDataCollection(in.Payload.Data))
 	return nil

@@ -10,7 +10,7 @@ The Models Data Extractor converts the response from a `models-data-source` into
 2. Converts it into a `ModelDataCollection`. See the
    [Models Attributes](../../attribute/models/README.md) documentation for its fields.
 3. Stores the collection as an attribute on the corresponding endpoint.
-4. Pins the model IDs so the EPP's model-name label cap cannot fold a served model to `other`.
+4. Pins the model IDs, so each served model keeps its own `model_name` label on EPP metrics.
 
 ## Attributes produced
 

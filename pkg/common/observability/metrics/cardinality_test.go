@@ -61,10 +61,8 @@ func TestBoundedLabelRejectsInvalidAndOversizedValues(t *testing.T) {
 	require.Equal(t, "a", b.Bound("a"), "rejected values did not consume a cap slot")
 	require.Equal(t, OverflowValue, b.Bound("c"), "cap is now full")
 
-	require.False(t, b.Pin(invalid), "non-UTF-8 value is not pinned")
+	b.Pin(invalid)
 	require.Equal(t, OverflowValue, b.Bound(invalid), "pinning does not admit a non-UTF-8 value")
-	require.False(t, b.Pin(oversized), "oversized value is not pinned")
-	require.False(t, b.Pin(OverflowValue), "overflow value is not pinned")
 }
 
 // Pinned names model operator-configured values (for example EPP's
