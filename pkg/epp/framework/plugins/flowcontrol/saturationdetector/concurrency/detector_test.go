@@ -2145,21 +2145,67 @@ func TestDetector_EndpointCapacity(t *testing.T) {
 		require.Zero(t, tokensBySource[flowcontrol.CapacitySourceDefault])
 	})
 
-	t.Run("tokens mode reports no request capacity", func(t *testing.T) {
+	t.Run("tokens_mode_reports_no_request_capacity", func(t *testing.T) {
 		t.Parallel()
 		mode := modeTokens
 		cfg, err := buildConfig(&apiConfig{
 			ConcurrencyMode:     &mode,
 			MaxTokenConcurrency: ptr.To[int64](1000),
+			EndpointOverrides: []apiEndpointOverride{{
+				LabelSelector:       metav1.LabelSelector{MatchLabels: map[string]string{"gpu": "big"}},
+				MaxConcurrency:      ptr.To[int64](30),
+				MaxTokenConcurrency: ptr.To[int64](3000),
+			}},
 		})
 		require.NoError(t, err)
 		d := newDetector("capacity-reporter-tokens", *cfg, logr.Discard())
 
-		requests, tokensBySource := d.EndpointCapacity([]datalayer.Endpoint{newFakeEndpoint(newLocalRegistry(), "plain")})
-		for _, sum := range requests {
-			require.Zero(t, sum, "tokens mode evaluates no request limit")
+		reg := newLocalRegistry()
+		overrideEp := &liveEndpoint{
+			metadata: &datalayer.EndpointMetadata{
+				ID:     types.NamespacedName{Name: "big", Namespace: "default"},
+				Labels: map[string]string{"gpu": "big"},
+			},
+			reg: reg,
+			id:  fullEndpointName("big"),
 		}
-		require.Equal(t, int64(1000), tokensBySource[flowcontrol.CapacitySourceConfig])
+		engineEp := &liveEndpoint{
+			metadata:       &datalayer.EndpointMetadata{ID: types.NamespacedName{Name: "engine", Namespace: "default"}},
+			reg:            reg,
+			id:             fullEndpointName("engine"),
+			engineCapacity: &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs},
+		}
+
+		requests, tokensBySource := d.EndpointCapacity([]datalayer.Endpoint{overrideEp, engineEp, newFakeEndpoint(reg, "plain")})
+		for source, sum := range requests {
+			require.Zero(t, sum, "tokens mode evaluates no request limit (source %q)", source)
+		}
+		require.Equal(t, int64(3000), tokensBySource[flowcontrol.CapacitySourceOverride])
+		require.Equal(t, int64(2000), tokensBySource[flowcontrol.CapacitySourceConfig])
+	})
+
+	t.Run("hybrid_mode_reports_request_capacity", func(t *testing.T) {
+		t.Parallel()
+		mode := modeHybrid
+		cfg, err := buildConfig(&apiConfig{
+			ConcurrencyMode:     &mode,
+			MaxTokenConcurrency: ptr.To[int64](1000),
+		})
+		require.NoError(t, err)
+		d := newDetector("capacity-reporter-hybrid", *cfg, logr.Discard())
+
+		reg := newLocalRegistry()
+		engineEp := &liveEndpoint{
+			metadata:       &datalayer.EndpointMetadata{ID: types.NamespacedName{Name: "engine", Namespace: "default"}},
+			reg:            reg,
+			id:             fullEndpointName("engine"),
+			engineCapacity: &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs},
+		}
+
+		requests, tokensBySource := d.EndpointCapacity([]datalayer.Endpoint{engineEp, newFakeEndpoint(reg, "plain")})
+		require.Equal(t, int64(256), requests[flowcontrol.CapacitySourceEngine])
+		require.Equal(t, int64(100), requests[flowcontrol.CapacitySourceDefault])
+		require.Equal(t, int64(2000), tokensBySource[flowcontrol.CapacitySourceConfig])
 	})
 
 	t.Run("empty pool reports zero for every source", func(t *testing.T) {
