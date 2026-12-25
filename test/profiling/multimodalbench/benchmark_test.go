@@ -21,10 +21,12 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,6 +99,28 @@ func TestStreamedChatTopologies(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRunStreamedChatsReturnsFirstError(t *testing.T) {
+	const n, failAt = 1000, 10
+	var seen atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if seen.Add(1) == failAt {
+			http.Error(w, "planted failure", http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, sseChunk1+sseDone)
+	}))
+	defer srv.Close()
+
+	h := &benchHarness{client: srv.Client(), baseURL: srv.URL}
+	_, err := runStreamedChats(t.Context(), h, nil, n, 16)
+	if err == nil || !strings.Contains(err.Error(), "planted failure") {
+		t.Fatalf("error: got %v, want the planted failure", err)
+	}
+	if got := seen.Load(); got >= n {
+		t.Fatalf("requests after the failure were not canceled: %d of %d sent", got, n)
 	}
 }
 
@@ -241,21 +265,23 @@ func BenchmarkStreamedChatRequest(b *testing.B) {
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000.0 }
 
 // runStreamedChats sends n requests, at most concurrency at a time, and returns
-// the TTFT of each one and the first error. The first failure cancels the
-// context so the remaining requests are not dispatched or left in flight.
+// the TTFT of each one. The first failure cancels the requests in flight, stops
+// the dispatch, and is the error returned.
 func runStreamedChats(parent context.Context, h *benchHarness, body []byte, n, concurrency int) ([]time.Duration, error) {
 	ttfts := make([]time.Duration, n)
-	errs := make([]error, n)
 	next := make(chan int)
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
 	var wg sync.WaitGroup
 	for range min(n, concurrency) {
 		wg.Go(func() {
 			for i := range next {
-				if ttfts[i], _, errs[i] = doStreamingRequest(ctx, h.client, h.baseURL, body); errs[i] != nil {
-					cancel()
+				ttft, _, err := doStreamingRequest(ctx, h.client, h.baseURL, body)
+				if err != nil {
+					cancel(err)
+					return
 				}
+				ttfts[i] = ttft
 			}
 		})
 	}
@@ -269,12 +295,7 @@ dispatch:
 	}
 	close(next)
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
 	return ttfts, nil
