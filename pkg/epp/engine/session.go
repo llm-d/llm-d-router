@@ -855,6 +855,12 @@ func (s *Session) OnRequestBodyWithBaseline(ctx context.Context, body, baseline 
 	return s.onRequestBody(ctx, body, baseline, reqMetadata)
 }
 
+// NeedsRequestBodyBaseline reports whether request bodies need an unmodified
+// baseline copy for tool-calling request telemetry.
+func (s *Session) NeedsRequestBodyBaseline() bool {
+	return s != nil && s.deps.ToolCallingTelemetryEnabled
+}
+
 func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, reqMetadata map[string]any) (RoutingDecision, error) {
 	ctx = s.activeContext(ctx)
 	logger := s.sessionLogger(ctx)
