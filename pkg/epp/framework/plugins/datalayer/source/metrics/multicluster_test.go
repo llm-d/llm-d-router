@@ -91,6 +91,14 @@ func TestMultiClusterMetricsDataSourceFactoryFiltersFamilies(t *testing.T) {
 	require.Equal(t, []string{"selected"}, sortedKeys(got))
 }
 
+// A cluster is one endpoint, so its source has no scrape to share.
+func TestMultiClusterMetricsDataSourceDoesNotShareScrapes(t *testing.T) {
+	p, err := MultiClusterMetricsDataSourceFactory("mc", json.NewDecoder(strings.NewReader(`{}`)), nil)
+	require.NoError(t, err)
+	_, sharing := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap]).ScrapeHost(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:8000"})
+	require.False(t, sharing)
+}
+
 // A cluster's metricsPaths label lists one path per pool, scraped into one payload; one failing
 // path fails the poll. A cluster without the label is scraped on the source's path.
 func TestMultiClusterMetricsDataSourceEndpointPaths(t *testing.T) {
