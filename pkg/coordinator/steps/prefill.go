@@ -441,6 +441,10 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
 		copyCompletionsPromptFields(body, reqCtx.Body)
+		// Rendered IDs already include the suffix. vLLM rejects suffix with a token prompt.
+		if suffix, ok := reqCtx.Body[reqcommon.FieldSuffix]; ok && len(reqCtx.TokenIDs) == 0 {
+			body[reqcommon.FieldSuffix] = suffix
+		}
 		reqcommon.CapSingleToken(body, format)
 		// Completions never carries multimodal entries (see render.executeCompletions).
 		if len(ecParams) > 0 {
