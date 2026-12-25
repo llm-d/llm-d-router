@@ -15,16 +15,35 @@
 # limitations under the License.
 
 # Installs the previous llm-d-router release on a disposable kind cluster,
-# upgrades it to the chart and EPP image in the checkout while sending requests,
-# and rolls it back. Asserts that the release serves at each of the three
-# points and reports how many requests the upgrade dropped.
+# upgrades it to the chart in the checkout while sending requests, and rolls it
+# back. Asserts that the release serves at each of the three points and reports
+# how many requests the upgrade dropped.
+#
+# MODE selects which EPP image the upgraded release runs:
+#   upgrade  the image in EPP_IMAGE, so chart and EPP move together.
+#   skew     the previous release's image, covering an operator who upgrades
+#            the chart ahead of the workload image.
 
 set -euo pipefail
 
 : "${K8S_CONTEXT:?Set K8S_CONTEXT to the disposable kind cluster}"
-: "${EPP_IMAGE:?Set EPP_IMAGE to a tagged image with a registry, e.g. localhost/epp:upgrade}"
 [[ "$K8S_CONTEXT" == kind-* ]]
-[[ "$EPP_IMAGE" == */*:* && "$EPP_IMAGE" != *@* ]]
+
+mode="${MODE:-upgrade}"
+case "$mode" in
+upgrade)
+    : "${EPP_IMAGE:?Set EPP_IMAGE to a tagged image with a registry, e.g. localhost/epp:upgrade}"
+    [[ "$EPP_IMAGE" == */*:* && "$EPP_IMAGE" != *@* ]]
+    ;;
+skew)
+    # The upgraded release runs the previous image, so the checkout's own image
+    # is never installed and is not required.
+    ;;
+*)
+    echo "MODE must be upgrade or skew, got $mode" >&2
+    exit 1
+    ;;
+esac
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 current_chart="$root/config/charts/llm-d-router-standalone"
@@ -40,6 +59,22 @@ release_tag="${PREVIOUS_RELEASE:-$(git -C "$root" tag --list 'v*' --sort=-v:refn
     awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found = 1 }')}"
 [[ -n "$release_tag" ]] || { echo "No release tag found; set PREVIOUS_RELEASE" >&2; exit 1; }
 previous_image="${PREVIOUS_EPP_IMAGE:-ghcr.io/llm-d/llm-d-router-endpoint-picker:$release_tag}"
+
+# The probe-path allowlist is a field only the checkout's EPP accepts, so it
+# travels with the checkout's image and is withheld when skew keeps the
+# previous one.
+if [[ "$mode" == skew ]]; then
+    target_image="$previous_image"
+    target_allows_probe_path=false
+    # Both installs then carry the same image and the same EPP config, so the
+    # pod template can hash identically and leave the running pods in place
+    # with nothing exercised. An inert annotation makes the rollout happen.
+    target_marker=skew
+else
+    target_image="$EPP_IMAGE"
+    target_allows_probe_path=true
+    target_marker=
+fi
 
 namespace="epp-helm-upgrade-${RANDOM}"
 release=router
@@ -94,7 +129,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "Upgrading from $release_tag ($previous_image) to the checkout ($EPP_IMAGE)"
+echo "Upgrading from the $release_tag chart to the checkout's, in $mode mode"
+echo "  EPP image before: $previous_image"
+echo "  EPP image after:  $target_image"
 mkdir -p "$work/previous"
 git -C "$root" archive "$release_tag" config/charts | tar -x -C "$work/previous"
 [[ -d "$previous_chart" ]] || { echo "No standalone chart at $release_tag" >&2; exit 1; }
@@ -126,13 +163,21 @@ namespace_created=true
 # checkout understands. The previous release strict-decodes
 # EndpointPickerConfig and exits on an unknown field, so the EPP config has to
 # travel with the release it belongs to rather than be shared across both.
+# A non-empty fourth argument annotates the EPP pods, which the EPP itself
+# never reads and which only serves to make the pod template differ.
 install_release() {
-    local chart=$1 image=$2 allow_probe_path=${3:-false} repository=${2#*/} request_handler=
+    local chart=$1 image=$2 allow_probe_path=${3:-false} marker=${4:-}
+    local repository=${2#*/} request_handler= pod_annotations=
     if [[ "$allow_probe_path" == true ]]; then
         request_handler="
       requestHandler:
         httpAllowedPaths:
           - $probe_path"
+    fi
+    if [[ -n "$marker" ]]; then
+        pod_annotations="
+    podAnnotations:
+      llm-d.ai/upgrade-test: $marker"
     fi
     helm upgrade --install "$release" "$chart" --kube-context "$K8S_CONTEXT" \
         --namespace "$namespace" --wait --timeout "${timeout}s" -f - <<VALUES
@@ -149,7 +194,7 @@ router:
   # at once and the same run drops roughly half its requests.
   epp:
     replicas: 2
-    haMode: all-active
+    haMode: all-active${pod_annotations}
     image:
       registry: ${image%%/*}
       repository: "${repository%:*}"
@@ -327,7 +372,7 @@ echo "== Upgrading to the checkout under traffic"
 : >"$work/traffic-failures.log"
 traffic &
 traffic_pid=$!
-install_release "$current_chart" "$EPP_IMAGE" true
+install_release "$current_chart" "$target_image" "$target_allows_probe_path" "$target_marker"
 stop_traffic
 upgraded_pods="$(pods)"
 report_traffic Upgrade
@@ -348,4 +393,4 @@ report_traffic Rollback
 assert_serving blue
 assert_replaced Rollback "$upgraded_pods" "$rolled_back_pods"
 
-echo "== $release_tag upgraded to the checkout and rolled back, serving at each point"
+echo "== $release_tag upgraded to the checkout in $mode mode and rolled back, serving at each point"

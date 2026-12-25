@@ -35,6 +35,31 @@ K8S_CONTEXT=kind-helm-reload EPP_IMAGE=localhost/epp:reload \
   test/scripts/test-helm-config-reload.sh
 ```
 
+## Helm upgrade and rollback test
+
+The upgrade test installs the previous release's chart from its git tag, upgrades
+to the chart in the checkout while a client pod sends requests, and rolls back.
+It asserts that the release serves at each of the three points, that both EPP
+pods are replaced without restarting in place, and that no request is dropped.
+
+`MODE` selects which EPP image the upgraded release runs:
+
+- `upgrade` (the default) uses `EPP_IMAGE`, so the chart and the EPP move together.
+- `skew` keeps the previous release's image, covering an operator who upgrades the
+  chart ahead of the workload image. `EPP_IMAGE` is unused in this mode.
+
+The previous release is the highest `vX.Y.Z` tag, so the checkout needs the release
+tags: a shallow clone fails with `No release tag found`. Override the release with
+`PREVIOUS_RELEASE`, and its image with `PREVIOUS_EPP_IMAGE`.
+
+```sh
+K8S_CONTEXT=kind-helm-upgrade EPP_IMAGE=localhost/epp:upgrade \
+  test/scripts/test-helm-upgrade-rollback.sh
+
+K8S_CONTEXT=kind-helm-upgrade MODE=skew \
+  test/scripts/test-helm-upgrade-rollback.sh
+```
+
 ## Prerequisites
 
 - Docker or Podman to run the builder container, which includes Go, kubectl, Kind, and Helm.
