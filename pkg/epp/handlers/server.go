@@ -72,6 +72,22 @@ func newStreamingServerWithEngine(eng *engine.Engine, maxPoolBufferSize int, req
 	return s
 }
 
+// joinChunks copies chunks into a single contiguous slice of size bytes.
+func joinChunks(chunks [][]byte, size int) []byte {
+	body := make([]byte, size)
+	off := 0
+	for _, chunk := range chunks {
+		off += copy(body[off:], chunk)
+	}
+	return body
+}
+
+// maxBufferedChunks bounds the per-chunk references collected before a request
+// body switches to the pooled bytes.Buffer. Normal gRPC frames are large, so
+// only uploads split into hundreds of tiny chunks reach it; bounding them keeps
+// slice headers from outgrowing the body itself.
+const maxBufferedChunks = 512
+
 // StreamingServer implements the Envoy external processing server as a thin
 // adapter over engine.Session.
 type StreamingServer struct {
@@ -176,6 +192,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	loggerTrace.Info("Processing")
 
 	sess := s.newSession(ctx)
+	// Tool-calling telemetry compares the forwarded body with an unmodified
+	// baseline, so those streams keep a separate copy of the collected chunks.
+	needsBaseline := sess.NeedsRequestBodyBaseline()
 
 	var buf *bytes.Buffer
 	defer func() {
@@ -183,6 +202,12 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			s.putBuffer(buf)
 		}
 	}()
+	// Request body chunks are collected as references and assembled once at end
+	// of stream, instead of growing a contiguous bytes.Buffer as chunks arrive.
+	// The inline array keeps the usual few-chunk stream allocation-free.
+	var chunkScratch [8][]byte
+	chunks := chunkScratch[:0]
+	var chunksSize int
 	var reserved int64
 	var reservation *engine.RequestBodyReservation
 	releaseBody := func() {
@@ -332,17 +357,34 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			if loggerTrace.Enabled() {
 				loggerTrace.Info("Incoming body chunk", "EoS", req.GetRequestBody().GetEndOfStream(), "trailers", trailers)
 			}
-			if buf == nil {
-				buf = s.bufferPool.Get().(*bytes.Buffer)
-				buf.Reset()
+			buffered := chunksSize
+			if buf != nil {
+				buffered = buf.Len()
 			}
 			var added int64
-			if added, err = s.engine.ReserveRequestBodyChunk(buf.Len(), len(chunk)); err != nil {
+			if added, err = s.engine.ReserveRequestBodyChunk(buffered, len(chunk)); err != nil {
 				sess.RecordError(err)
 				break
 			}
 			reserved += added
-			buf.Write(chunk)
+			if buf == nil {
+				chunks = append(chunks, chunk)
+				chunksSize += len(chunk)
+				if len(chunks) > maxBufferedChunks {
+					// Many tiny chunks: continue in the pooled buffer so the
+					// slice headers stay bounded.
+					buf = s.bufferPool.Get().(*bytes.Buffer)
+					buf.Reset()
+					for _, c := range chunks {
+						buf.Write(c)
+					}
+					clear(chunks)
+					chunks = nil
+					chunksSize = 0
+				}
+			} else {
+				buf.Write(chunk)
+			}
 			if rb := req.GetRequestBody(); rb != nil {
 				rb.Body = nil
 			}
@@ -351,18 +393,48 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				requestEnded = true
 				stopBodyTimer()
 				loggerTrace.Info("decoding")
-				inboundBody := buf.Bytes()
-				// Parsers may return strings that point into rawBody without
-				// copying, so rawBody must not go back to the pool or be modified
-				// while the request is live: an oversized buffer leaves the pool,
-				// and a pooled buffer is copied.
+				var inboundBody []byte
+				var baseline []byte
 				var rawBody []byte
-				if !s.poolKeeps(buf) {
-					rawBody = inboundBody
-					buf = nil
+				if buf != nil {
+					// Parsers may return strings that point into rawBody without
+					// copying, so rawBody must not go back to the pool or be modified
+					// while the request is live: an oversized buffer leaves the pool,
+					// and a pooled buffer is copied.
+					inboundBody = buf.Bytes()
+					if !s.poolKeeps(buf) {
+						rawBody = inboundBody
+						buf = nil
+					} else {
+						rawBody = make([]byte, len(inboundBody))
+						copy(rawBody, inboundBody)
+					}
 				} else {
-					rawBody = make([]byte, len(inboundBody))
-					copy(rawBody, inboundBody)
+					switch len(chunks) {
+					case 0:
+						rawBody = []byte{}
+					case 1:
+						if needsBaseline {
+							// Keep the chunk as the unmodified baseline; the
+							// request gets its own copy to mutate or release.
+							baseline = chunks[0]
+							rawBody = bytes.Clone(chunks[0])
+						} else {
+							rawBody = chunks[0]
+						}
+					default:
+						rawBody = joinChunks(chunks, chunksSize)
+						if needsBaseline {
+							baseline = joinChunks(chunks, chunksSize)
+						}
+					}
+					if baseline != nil {
+						inboundBody = baseline
+					} else {
+						inboundBody = rawBody
+					}
+					clear(chunks)
+					chunks = nil
 				}
 
 				bodyCtx := ctx
@@ -372,13 +444,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					bodyCtx = fwkrequest.WithRequestBodyRetention(bodyCtx, reservation.Retain)
 				}
 				var decision engine.RoutingDecision
-				if buf != nil {
+				switch {
+				case buf != nil:
 					decision, err = sess.OnRequestBodyWithBaseline(bodyCtx, rawBody, inboundBody, envoy.ExtractMetadataValues(req))
 					// Nothing the request phase leaves behind references inboundBody:
 					// the tool-calling snapshot keeps rawBody, which is a copy.
 					s.putBuffer(buf)
 					buf = nil
-				} else {
+				case baseline != nil:
+					decision, err = sess.OnRequestBodyWithBaseline(bodyCtx, rawBody, baseline, envoy.ExtractMetadataValues(req))
+				default:
 					decision, err = sess.OnRequestBody(bodyCtx, rawBody, envoy.ExtractMetadataValues(req))
 				}
 				if err != nil {

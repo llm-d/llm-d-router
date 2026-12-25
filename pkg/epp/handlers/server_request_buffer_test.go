@@ -180,8 +180,10 @@ func TestProcessToolCallingSnapshotSurvivesBufferReuse(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-	first := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"first"}]}`)
-	second := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"other"}]}`)
+	// Bodies larger than maxBufferedChunks bytes, split one byte per frame,
+	// exercise the pooled buffer fallback whose buffer is reused below.
+	first := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"first ` + strings.Repeat("a", maxBufferedChunks) + `"}]}`)
+	second := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"other ` + strings.Repeat("b", maxBufferedChunks) + `"}]}`)
 
 	// The race detector drops some pool Puts. Each try uses a new server, whose
 	// pool can hand the second request no buffer but the first request's.
@@ -198,11 +200,11 @@ func TestProcessToolCallingSnapshotSurvivesBufferReuse(t *testing.T) {
 			return bytes.NewBuffer(make([]byte, 0, max(len(first), len(second))))
 		}
 
-		srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, first, len(first)))
+		srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, first, 1))
 		srv.start(t, server)
 		firstCtx := director.ctx
 		// The second request runs while the first stream is open.
-		next := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, second, len(second)))
+		next := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, second, 1))
 		next.start(t, server)
 		require.NoError(t, next.finish())
 		if created != 1 {
@@ -397,7 +399,7 @@ func TestProcessRawBodyUsesBufferAbovePoolCap(t *testing.T) {
 				return bytes.NewBuffer(backing)
 			}
 
-			srv := newInFlightProcessServer(requestMessages(reqcommon.PathCompletions, body, 16<<10))
+			srv := newInFlightProcessServer(requestMessages(reqcommon.PathCompletions, body, len(body)/(maxBufferedChunks+2)))
 			srv.start(t, server)
 			require.Equal(t, body, director.rawBody)
 			require.Equal(t, tt.wantSharesBuf, &director.rawBody[0] == &backing[:1][0],
@@ -426,7 +428,7 @@ func TestProcessToolCallingSnapshotWithBufferAbovePoolCap(t *testing.T) {
 		return bytes.NewBuffer(backing)
 	}
 
-	srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, body, 16<<10))
+	srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, body, len(body)/(maxBufferedChunks+2)))
 	srv.start(t, server)
 	require.Equal(t, body, director.rawBody)
 	require.Same(t, &backing[:1][0], &director.rawBody[0], "RawBody shares the request buffer's memory")
@@ -555,4 +557,114 @@ func BenchmarkProcessInFlightRetainedHeap(b *testing.B) {
 			b.ReportMetric(allocated/float64(b.N*streams), "alloc-B/stream")
 		})
 	}
+}
+
+// requestBodyPieces returns request headers and body frames with the given
+// chunk boundaries, marking the last frame as end of stream.
+func requestBodyPieces(path string, body []byte, sizes ...int) []*extProcPb.ProcessingRequest {
+	reqs := make([]*extProcPb.ProcessingRequest, 0, 1+len(sizes))
+	reqs = append(reqs, newRequestHeaders(map[string]string{":path": path}))
+	offset := 0
+	for i, size := range sizes {
+		end := min(offset+size, len(body))
+		reqs = append(reqs, &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: body[offset:end], EndOfStream: i == len(sizes)-1 && end == len(body)},
+			},
+		})
+		offset = end
+	}
+	return reqs
+}
+
+func TestProcessAssemblesChunkedRequestBody(t *testing.T) {
+	body := chatCompletionsBody(1024)
+	sizes := []int{1, 7, 13, 64, 100, 255, len(body) - 1 - 7 - 13 - 64 - 100 - 255}
+	for _, tt := range []struct {
+		name string
+		reqs func() []*extProcPb.ProcessingRequest
+	}{
+		{name: "single frame", reqs: func() []*extProcPb.ProcessingRequest {
+			return requestMessages(reqcommon.PathChatCompletions, body, len(body))
+		}},
+		{name: "one-byte frames", reqs: func() []*extProcPb.ProcessingRequest {
+			return requestMessages(reqcommon.PathChatCompletions, body, 1)
+		}},
+		{name: "mixed frames", reqs: func() []*extProcPb.ProcessingRequest {
+			return requestBodyPieces(reqcommon.PathChatCompletions, body, sizes...)
+		}},
+		{name: "mixed frames with trailing empty frame", reqs: func() []*extProcPb.ProcessingRequest {
+			reqs := requestBodyPieces(reqcommon.PathChatCompletions, body, sizes...)
+			last := reqs[len(reqs)-1].GetRequestBody()
+			last.EndOfStream = false
+			reqs = append(reqs, &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{EndOfStream: true},
+				},
+			})
+			return reqs
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			director := &rawBodyDirector{}
+			server := newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry})
+			srv := newInFlightProcessServer(tt.reqs())
+			srv.start(t, server)
+			require.Equal(t, body, director.rawBody)
+			require.NoError(t, srv.finish())
+		})
+	}
+}
+
+func TestProcessRequestBufferFallbackBoundary(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		chunks   int
+		wantPool bool
+	}{
+		{name: "at chunk limit stays unpooled", chunks: maxBufferedChunks},
+		{name: "above chunk limit uses pooled buffer", chunks: maxBufferedChunks + 1, wantPool: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := chatCompletionsBody(tt.chunks)
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			director := &rawBodyDirector{}
+			server := newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry})
+			poolUsed := false
+			server.bufferPool.New = func() any {
+				poolUsed = true
+				return new(bytes.Buffer)
+			}
+			srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, body, 1))
+			srv.start(t, server)
+			require.Equal(t, body, director.rawBody)
+			require.Equal(t, tt.wantPool, poolUsed)
+			require.NoError(t, srv.finish())
+		})
+	}
+}
+
+func TestProcessSingleChunkBodyKeepsBaselineForTelemetry(t *testing.T) {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	director := &rawBodyDirector{}
+	server := newTestStreamingServer(engine.Dependencies{
+		Config:         engine.Config{EnableToolCallingTelemetry: true},
+		Director:       director,
+		ParserRegistry: registry,
+	})
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}]}`)
+	chunk := bytes.Clone(body)
+	reqs := []*extProcPb.ProcessingRequest{
+		newRequestHeaders(map[string]string{":path": reqcommon.PathChatCompletions}),
+		{Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: chunk, EndOfStream: true},
+		}},
+	}
+	srv := newInFlightProcessServer(reqs)
+	srv.start(t, server)
+	require.Equal(t, body, director.rawBody)
+	require.NotSame(t, &chunk[0], &director.rawBody[0],
+		"the telemetry baseline keeps the inbound chunk, so the request body must be a separate copy")
+	require.NoError(t, srv.finish())
 }
