@@ -40,8 +40,9 @@ type CrossReplicaSyncer interface {
 	Set(ctx context.Context, spec CrossReplicaSpec, endpointID string) error
 
 	// Get reads the live local value for endpointID and combines it with the
-	// prepared peer aggregate.
-	Get(ctx context.Context, spec CrossReplicaSpec, endpointID string) (any, bool, error)
+	// prepared peer aggregate. With OwnershipSingleOwner, ok is false and the
+	// value nil when neither this replica nor a peer holds a value.
+	Get(ctx context.Context, spec CrossReplicaSpec, endpointID string) (value any, ok bool, err error)
 
 	// Delete removes this replica's value for endpointID.
 	Delete(ctx context.Context, key StateKey, endpointID string) error
@@ -64,6 +65,16 @@ type CrossReplicaStarter interface {
 	Start(ctx context.Context) error
 }
 
+// CrossReplicaCloser lets a syncer notify peers after requests drain and
+// before the serving context ends.
+type CrossReplicaCloser interface {
+	CrossReplicaSyncer
+
+	// Close must be idempotent and safe for concurrent calls. It must tolerate
+	// an unstarted syncer and active publishers, and return when ctx expires.
+	Close(ctx context.Context)
+}
+
 // ErrCoordinationUnsupported is returned by GetOrSet from a CrossReplicaSyncer
 // that cannot provide linearizable request-level state across replicas.
 var ErrCoordinationUnsupported = errors.New("the cross-replica syncer does not support GetOrSet")
@@ -82,6 +93,15 @@ type CoordinationChecker interface {
 type CoordinationConsumer interface {
 	RequiresCoordination() bool
 }
+
+// PartialPublishError is a SetBatch failure for an endpoint whose value reached
+// some peers and not others. The failure counts as a publish error, and the
+// runtime still imports the endpoint's peer snapshot.
+type PartialPublishError struct{ Err error }
+
+func (e *PartialPublishError) Error() string { return e.Err.Error() }
+
+func (e *PartialPublishError) Unwrap() error { return e.Err }
 
 // CrossReplicaBatchSyncer is an optional interface for a CrossReplicaSyncer
 // that publishes many endpoints in one call. When the syncer implements it,
@@ -120,6 +140,16 @@ type CrossReplicaPeerReader interface {
 	PeerSnapshot(spec CrossReplicaSpec, endpointID string) (peer any, version uint64, ok bool)
 }
 
+// EncodedValue is an optional interface for a Read value that keeps its own
+// encoding. A syncer publishes these bytes instead of encoding the value on every
+// Set, and peers tell from them whether the value changed.
+type EncodedValue interface {
+	Cloneable
+	// Encoded returns a gob stream that decodes into the value's type. Callers
+	// keep the bytes, so neither side modifies them.
+	Encoded() ([]byte, error)
+}
+
 // MaxSequencedElementBytes is the largest encoded element payload a sequenced
 // value publishes, excluding transport framing added by a syncer. A larger
 // element is a retraction of its own generation.
@@ -131,7 +161,17 @@ const MaxSequencedElementBytes = 1 << 20
 // value's generations keep increasing. An element bigger than
 // MaxSequencedElementBytes is a retraction of that generation. A syncer can
 // replicate such a value by sending only the elements it has not sent before.
-// Methods do not modify the receiver.
+//
+// A syncer can count all payload bytes in a suffix before it applies
+// retractions. If a later element in the same suffix retracts an earlier
+// one, the producer keeps the earlier slot but clears its payload before
+// publication.
+//
+// Methods do not modify the receiver. A producer does not modify a returned
+// value or its backing slices after Read returns it, so a syncer can retain and
+// read it from concurrent goroutines. Without an intervening Delete, a producer
+// that discards and recreates an endpoint sequence starts above every
+// generation it published for that endpoint.
 type SequencedValue interface {
 	Cloneable
 	// SequenceBase is the generation of the oldest element.
@@ -178,16 +218,37 @@ type CrossReplicaImporter interface {
 	ImportCrossReplica(ctx context.Context, endpointID string, peer any) error
 }
 
+// Ownership says which replicas hold a value for an endpoint.
+type Ownership int
+
+const (
+	// OwnershipPerReplica is the default: every replica publishes its own value
+	// for every endpoint, and Aggregate combines them.
+	OwnershipPerReplica Ownership = iota
+	// OwnershipSingleOwner is for state that one replica holds per endpoint,
+	// such as the metrics of an endpoint only that replica scrapes. Read returns
+	// nil for an endpoint this replica holds no value for. Set and SetBatch then
+	// publish nothing for it, remove the value this replica published before, and
+	// still keep the peers' values, from the first call on. Aggregate picks one
+	// value when two replicas hold one, as while an endpoint changes owner.
+	OwnershipSingleOwner
+)
+
 // CrossReplicaSpec declares what a CrossReplicaContributor publishes and where.
 type CrossReplicaSpec struct {
 	// StateKey namespaces this contributor's data in the syncer.
 	StateKey StateKey
 
 	// AttributeKey is the attribute map key the plugin installs in Extract.
-	// The runtime overwrites this key with a syncer-reading closure.
+	// The runtime overwrites this key with a syncer-reading closure. Zero
+	// installs none, for a CrossReplicaImporter that writes the endpoint itself.
 	AttributeKey fwkplugin.DataKey
 
-	// Read returns the live local value for the given endpoint.
+	// Ownership is OwnershipPerReplica unless set.
+	Ownership Ownership
+
+	// Read returns the live local value for the given endpoint. It returns nil
+	// only with OwnershipSingleOwner.
 	Read func(endpointID string) Cloneable
 
 	// Aggregate combines per-replica values into a single aggregate. Its output

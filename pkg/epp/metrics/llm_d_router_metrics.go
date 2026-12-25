@@ -314,6 +314,16 @@ var (
 		[]string{"extension_point", "plugin_type", "plugin_name", "access"},
 	)
 
+	llmdPluginPanics = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "plugin_panics_total",
+			Help: metricsutil.HelpMsgWithStability("Total number of plugin panics recovered, by extension point, "+
+				"plugin type and plugin name. Each one failed the scheduling cycle it happened in.", compbasemetrics.ALPHA),
+		},
+		[]string{"extension_point", "plugin_type", "plugin_name"},
+	)
+
 	llmdRequestProcessingLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -434,6 +444,18 @@ var (
 		append([]string{"fairness_id", "priority", "inference_pool"}, modelLabels...),
 	)
 
+	llmdFlowControlOldestQueuedRequestAge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_oldest_queued_request_age_seconds",
+			Help: metricsutil.HelpMsgWithStability(
+				"Time since the oldest request still held in a priority band's Flow Control queues was enqueued, "+
+					"as of the most recent queue scan; 0 when the band holds none.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
 	llmdFlowControlPeerQueuedRequests = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -471,6 +493,19 @@ var (
 				"Number of Filter calls in which no candidate endpoint passed the utilization detector's limits and "+
 					"freshness check, so the filter returned its input unchanged. Includes calls made by a "+
 					"prefix-cache-aware admitter that references the detector.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
+	llmdConcurrencyDetectorFilterFailOpenTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "concurrency_detector_filter_fail_open_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Number of Filter calls in which no candidate endpoint passed the concurrency detector's limits, "+
+					"so the filter returned all candidates. Includes calls made by a prefix-cache-aware admitter "+
+					"that references the detector.",
 				compbasemetrics.ALPHA),
 		},
 		[]string{"detector"},

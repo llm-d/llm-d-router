@@ -98,6 +98,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 		return nil, err
 	}
 	if handle != nil {
+		if err := plugin.ValidateProfileName(handle, params.PrefillProfileName); err != nil {
+			return nil, fmt.Errorf("%s plugin %q: invalid prefillProfileName: %w", PluginType, name, err)
+		}
 		if err := registerMetrics(handle.Metrics()); err != nil {
 			return nil, err
 		}
