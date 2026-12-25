@@ -1716,6 +1716,7 @@ func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
 		{"unrendered_features", nil, map[string]any{"token_ids": []any{1.0, 9.0, 9.0, 9.0, 2.0}, "features": features}},
 		{"unrendered_content_parts", nil, map[string]any{"token_ids": []any{1.0, 9.0, 2.0}, "content_parts": json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`)}},
 		{"rendered_text_only", []uint32{101, 102, 103}, map[string]any{"token_ids": []any{101.0, 102.0, 103.0}}},
+		{"rendered_content_parts", []uint32{1, 9, 2}, map[string]any{"token_ids": []any{1.0, 9.0, 2.0}, "content_parts": json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			newReqCtx := func() *pipeline.RequestContext {
@@ -1756,6 +1757,41 @@ func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPrefillStep_TokensFormatDoesNotCopyChatContentParts(t *testing.T) {
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{}), map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-chat",
+		OriginalPath: reqcommon.PathChatCompletions,
+		Model:        "test",
+		TokenIDs:     []uint32{1, 9, 2},
+		Body: map[string]any{
+			"model":         "test",
+			"messages":      json.RawMessage(`[{"role":"user","content":"hello"}]`),
+			"content_parts": json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`),
+		},
+		KVTransferParams: make(map[string]any),
+	}
+
+	prefill := step.(*PrefillStep)
+	format := resolveFormat(prefill.workerFormat, reqCtx.OriginalPath)
+	if format != reqcommon.APITypeVLLMGenerate {
+		t.Fatalf("expected tokens worker format to resolve Chat Completions to generate, got %v", format)
+	}
+	body, err := prefill.buildPrefillBody(context.Background(), reqCtx, format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parts, ok := body["content_parts"]; ok {
+		t.Fatalf("generate prefill body copied Chat Completions content_parts: %s", parts)
 	}
 }
 
