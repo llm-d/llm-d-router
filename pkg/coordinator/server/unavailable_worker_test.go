@@ -63,19 +63,30 @@ func requireUnavailable(t *testing.T, addr, path, body, step string) {
 	require.Contains(t, string(got), step+" service unavailable (request_id: req-1)")
 }
 
-func TestUnavailableEncodeWorkerMapsTo503(t *testing.T) {
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	t.Cleanup(worker.Close)
-	gw := gateway.New(config.GatewayConfig{Address: worker.URL})
-	encode, err := steps.NewEncodeStep(gw, nil)
-	require.NoError(t, err)
-	addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{imageStep{}, encode}), gw)
+func TestUnavailableHTTPWorkerMapsTo503(t *testing.T) {
+	for _, tc := range []struct {
+		newStep func(*gateway.Client, map[string]any) (pipeline.Step, error)
+		before  []pipeline.Step
+		name    string
+	}{
+		{name: steps.EncodeStepName + "[0]", newStep: steps.NewEncodeStep, before: []pipeline.Step{imageStep{}}},
+		{name: steps.DecodeStepName, newStep: steps.NewDecodeStep},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			t.Cleanup(worker.Close)
+			gw := gateway.New(config.GatewayConfig{Address: worker.URL})
+			step, err := tc.newStep(gw, nil)
+			require.NoError(t, err)
+			addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New(append(tc.before, step)), gw)
 
-	requireUnavailable(t, addr, reqcommon.PathChatCompletions,
-		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://images/a.png"}}]}]}`,
-		steps.EncodeStepName+"[0]")
+			requireUnavailable(t, addr, reqcommon.PathChatCompletions,
+				`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://images/a.png"}}]}]}`,
+				tc.name)
+		})
+	}
 }
 
 func TestUnavailableGRPCWorkerMapsTo503(t *testing.T) {
