@@ -179,6 +179,22 @@ func SaturationStageFromContext(ctx context.Context) string {
 	return stage
 }
 
+type withoutStageHoldsKey struct{}
+
+// WithoutStageHolds returns a context for which SaturationDetector.Saturation leaves out the holds
+// and the run-ahead limit of a StageHoldTracker: load and dispatch reservations against the plain
+// capacity. It answers whether a request that already holds the stage can start there now. A
+// detector that counts no holds returns what it always returns.
+func WithoutStageHolds(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutStageHoldsKey{}, true)
+}
+
+// StageHoldsExcluded reports whether the context comes from WithoutStageHolds.
+func StageHoldsExcluded(ctx context.Context) bool {
+	excluded, _ := ctx.Value(withoutStageHoldsKey{}).(bool)
+	return excluded
+}
+
 // DispatchReservationTracker closes the observation gap between flow-control dispatch and the
 // request lifecycle hooks that publish in-flight load. A reservation is created immediately
 // before a request is released from the flow-control queue and removed after PreRequest hooks
@@ -224,6 +240,9 @@ type ReservationBoundedDetector interface {
 //
 // A hold has no timeout. The caller releases it on every path that ends the request.
 //
+// The decode call of a request that holds decode must not wait for that hold. A caller that makes
+// such a call wait for room reads Saturation with WithoutStageHolds.
+//
 // Implementations MUST be goroutine-safe.
 type StageHoldTracker interface {
 	DispatchReservationTracker
@@ -262,6 +281,19 @@ type RequiredStagesDetector interface {
 	// RequiredStages returns the required stages, each SaturationStagePrefill or
 	// SaturationStageDecode.
 	RequiredStages() []string
+}
+
+// MetricsStalenessReporter is an optional interface for a SaturationDetector that treats endpoint
+// metrics older than a threshold as stale.
+//
+// The wait between a confirmed eviction and the next eviction decision covers the reported
+// threshold, to give Saturation time to reflect the freed capacity. A metrics source with a longer
+// scrape interval can still be stale when the wait ends. The threshold is read at startup, so it
+// must not change afterwards.
+type MetricsStalenessReporter interface {
+	// MetricsStalenessThreshold returns how old an endpoint's metrics can be before the detector
+	// treats them as stale, or zero when no threshold is known.
+	MetricsStalenessThreshold() time.Duration
 }
 
 // UsageLimitPolicy computes the usage limit of a priority band dynamically.

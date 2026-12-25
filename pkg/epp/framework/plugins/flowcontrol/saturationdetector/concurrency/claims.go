@@ -49,10 +49,14 @@ func newStageClaims() *stageClaims {
 }
 
 // on returns the requests that count against the stage, and the stage's run-ahead limit. Endpoints
-// that are not split by stage serve every stage, so each request counts there.
-func (c *stageClaims) on(stage string) (requests, runAhead int64) {
+// that are not split by stage serve every stage, so each request counts there. Without holds, only
+// dispatch reservations count and there is no run-ahead.
+func (c *stageClaims) on(stage string, withoutHolds bool) (requests, runAhead int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if withoutHolds {
+		return c.dispatched, 0
+	}
 	if stage == "" {
 		return int64(len(c.requests)), 0
 	}

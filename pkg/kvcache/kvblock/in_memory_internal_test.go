@@ -171,16 +171,21 @@ func TestInMemoryIndexConcurrentWritersMatchSequentialModel(t *testing.T) {
 		engine bool
 		// clear lets the writer clear its pod, which also removes the pod's
 		// speculative entries, so it is only set when no speculative writer runs.
-		clear   bool
-		present [keys]bool
+		clear bool
+		// clearTiers limits that clear to the writer's own tier when another
+		// writer holds the pod's entries on a second tier.
+		clearTiers []string
+		present    [keys]bool
 	}
 
 	tests := []struct {
 		name        string
 		speculative bool
+		twoTiers    bool
 	}{
 		{name: "engine and speculative writers", speculative: true},
 		{name: "engine writers with clear"},
+		{name: "engine_writers_on_two_tiers_with_tier_clear", twoTiers: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -192,6 +197,14 @@ func TestInMemoryIndexConcurrentWritersMatchSequentialModel(t *testing.T) {
 				var writers []*writer
 				for p := range pods {
 					id := fmt.Sprintf("10.0.0.%d:8000", p+1)
+					if tc.twoTiers {
+						for _, tier := range []string{"gpu", "cpu"} {
+							writers = append(writers, &writer{
+								entry: PodEntry{PodIdentifier: id, DeviceTier: tier}, engine: true, clear: true, clearTiers: []string{tier},
+							})
+						}
+						continue
+					}
 					writers = append(writers, &writer{
 						entry: PodEntry{PodIdentifier: id, DeviceTier: "gpu"}, engine: true, clear: !tc.speculative,
 					})
@@ -222,7 +235,7 @@ func TestInMemoryIndexConcurrentWritersMatchSequentialModel(t *testing.T) {
 								_ = idx.Evict(ctx, EngineKey, []BlockHash{engineKey(k)}, entries)
 								w.present[k] = false
 							case op == 3 && w.clear:
-								_ = idx.Clear(ctx, w.entry.PodIdentifier)
+								_ = idx.Clear(ctx, w.entry.PodIdentifier, w.clearTiers...)
 								w.present = [keys]bool{}
 							default:
 								_ = idx.Evict(ctx, RequestKey, []BlockHash{requestKey(k)}, entries)

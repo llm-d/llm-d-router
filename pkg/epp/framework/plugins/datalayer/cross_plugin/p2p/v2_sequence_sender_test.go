@@ -1860,6 +1860,33 @@ func TestV2SequenceSenderDuplicateEndpointPreservesReadError(t *testing.T) {
 	assert.Contains(t, failures, "ns/a")
 }
 
+func TestV2SingleOwnerKeySendsSequencedValuesWhole(t *testing.T) {
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	b := newV2Replica(t, "b", "127.0.0.1:0")
+	mesh(a, b)
+	prompts := [][]uint64{{1, 2}, {3}}
+	specOf := func(owned string) fwkdl.CrossReplicaSpec {
+		spec := newPrefixHarness().spec()
+		spec.Ownership = fwkdl.OwnershipSingleOwner
+		spec.Read = func(endpointID string) fwkdl.Cloneable {
+			if endpointID != owned {
+				return nil
+			}
+			return makePrefixSet(0, prompts...)
+		}
+		return spec
+	}
+	endpointIDs := []string{testEndpointID, "x/other"}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.Empty(c, a.syncer.SetBatch(t.Context(), specOf(testEndpointID), endpointIDs, time.Second))
+		require.Empty(c, b.syncer.SetBatch(t.Context(), specOf("x/other"), endpointIDs, time.Second))
+		value, ok, err := b.syncer.Get(t.Context(), specOf("x/other"), testEndpointID)
+		require.NoError(c, err)
+		require.True(c, ok)
+		assert.Equal(c, prompts, value.(*attrprefix.PrefixHashSet).Prompts)
+	}, eventually, tick)
+}
+
 func TestV2SequenceSenderPartialSendDoesNotSuppressHeartbeat(t *testing.T) {
 	s, h := newSequenceTestSyncer(t, 30*time.Second, 10*time.Second)
 	snap := newSenderTestLink(v2CapSnapshot, 4096)

@@ -5,7 +5,7 @@
 # max-saturation-detector composite reports the larger signal. Both children
 # are also listed as filters in both scheduling profiles, so endpoints past
 # their per-endpoint limits are dropped from candidate sets during routing.
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 featureGates:
 - flowControl

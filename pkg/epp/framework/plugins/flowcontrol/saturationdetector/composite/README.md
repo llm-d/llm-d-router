@@ -14,6 +14,8 @@ The plugin also implements `DispatchReservationTracker` and forwards each dispat
 
 The plugin implements `StageHoldTracker` as well. A stage hold, its release and the run-ahead limit go only to the children in scope for the held stage. The limit needs one child there that counts holds, such as a `concurrency-detector` in `requests` or `hybrid` mode: the composite reports the largest child signal, so that child bounds the stage. Without one, setting a limit fails.
 
+The composite implements `MetricsStalenessReporter` with the largest `metricsStalenessThreshold` of its children. The wait between a confirmed eviction and the next eviction decision covers that threshold.
+
 Beyond these interfaces:
 
 - It does not implement the scheduling `Filter` extension point. The config loader auto-injects a gating detector into scheduling profiles only when it implements `Filter`, so per-endpoint filtering stays with the child detectors, which are listed in profiles explicitly.

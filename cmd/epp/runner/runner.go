@@ -62,6 +62,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 	"github.com/llm-d/llm-d-router/version"
@@ -389,11 +390,17 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		recorder = decisionhistory.NewRecorder(opts.SchedulingDecisionsHistory, opts.SchedulingDecisionsTopEndpoints)
 	}
 
+	var captureRecorder *capture.Recorder
+	if opts.EnableSchedulingCapture {
+		captureRecorder = &capture.Recorder{}
+	}
+
 	engineOpts := []engine.Option{
 		engine.WithLogger(ctrl.Log.WithName("engine")),
 		engine.WithRawConfig(r.rawConfigResult(rawConfig)),
 		engine.WithRequestControlConfig(r.requestControlConfig),
 		engine.WithDecisionRecorder(recorder),
+		engine.WithCaptureRecorder(captureRecorder),
 	}
 	// configuredDiscovery is set when a configured plugin registered with
 	// RegisterKubernetesDiscovery supplies the endpoints. Otherwise the flags
@@ -493,6 +500,12 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	if err = registerAdminHandlers(mgr, adminHandlers, opts.EnableEndpointsAPI); err != nil {
 		setupLog.Error(err, "Failed to setup admin handlers")
 		return nil, nil, err
+	}
+	if captureRecorder != nil {
+		if err = runserver.SetupSchedulingCaptureHandlers(mgr, captureRecorder); err != nil {
+			setupLog.Error(err, "Failed to setup scheduling capture handlers")
+			return nil, nil, err
+		}
 	}
 	if err = registerLogLevelHandler(mgr, opts.MetricsEndpointAuth); err != nil {
 		setupLog.Error(err, "Failed to setup log-level handler")
@@ -707,6 +720,13 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 // SIGTERM starts GracefulStop immediately, without a DrainTimeout window or
 // readiness draining. Only already-open streams finish.
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
+	// The standalone metrics server serves its handlers without the
+	// metrics-endpoint authentication and authorization filters, and the
+	// capture endpoints start captures and serve request IDs, so the flag is
+	// refused rather than served unauthenticated.
+	if opts.EnableSchedulingCapture {
+		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-scheduling-capture")
+	}
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.stopServing()
 

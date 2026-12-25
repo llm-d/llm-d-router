@@ -122,6 +122,47 @@ func TestDetector_RunAheadLimit(t *testing.T) {
 	}
 }
 
+func TestDetector_SaturationWithoutStageHolds(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		mode         concurrencyMode
+		load         int
+		reservations int
+		limit        int64
+		holds        int
+		withHolds    float64
+		want         float64
+	}{
+		{name: "holds_do_not_block_their_own_decode_calls", mode: modeRequests, holds: 8, withHolds: 1, want: 0},
+		{name: "last_free_slot_is_held", mode: modeRequests, load: 7, holds: 1, withHolds: 1, want: 7.0 / 8},
+		{name: "full_stage_has_no_room", mode: modeRequests, load: 8, limit: 2, holds: 1, withHolds: 0.9, want: 1},
+		{name: "reservations_take_room", mode: modeRequests, load: 7, reservations: 1, limit: 2, holds: 1, withHolds: 0.9, want: 1},
+		{name: "hybrid_holds", mode: modeHybrid, holds: 8, withHolds: 1, want: 0},
+		{name: "hybrid_full_stage", mode: modeHybrid, load: 8, limit: 2, holds: 1, withHolds: 0.9, want: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newDetector(t.Name(), config{mode: tc.mode, maxConcurrency: 8, maxTokenConcurrency: 100}, logr.Discard())
+			require.NoError(t, d.SetRunAheadLimit(decodeStage, tc.limit))
+			reg := newLocalRegistry()
+			endpoints := []datalayer.Endpoint{newFakeEndpoint(reg, "a")}
+			driveLoad(t.Context(), reg, d, "a", tc.load)
+			for i := range tc.reservations {
+				require.True(t, d.ReserveDispatch(string(rune('A'+i))))
+			}
+			for i := range tc.holds {
+				require.True(t, d.AcquireHold(string(rune('a'+i)), decodeStage))
+			}
+
+			decode := flowcontrol.WithSaturationStage(t.Context(), decodeStage)
+			require.InDelta(t, tc.withHolds, d.Saturation(decode, endpoints), 1e-9)
+			require.InDelta(t, tc.want, d.Saturation(flowcontrol.WithoutStageHolds(decode), endpoints), 1e-9)
+		})
+	}
+}
+
 func TestDetector_RunAheadLimitPerReplica(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -149,6 +150,7 @@ var (
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
 	_ flowcontrol.RequiredStagesDetector     = &detector{}
 	_ flowcontrol.StageHoldTracker           = &detector{}
+	_ flowcontrol.MetricsStalenessReporter   = &detector{}
 )
 
 // detector combines child saturation detectors, reporting the maximum of their signals.
@@ -219,6 +221,18 @@ func (d *detector) RequiredStages() []string {
 	return stages
 }
 
+// MetricsStalenessThreshold implements flowcontrol.MetricsStalenessReporter with the largest
+// threshold of the children that report one, or zero when none does.
+func (d *detector) MetricsStalenessThreshold() time.Duration {
+	var threshold time.Duration
+	for _, child := range d.children {
+		if reporter, ok := child.(flowcontrol.MetricsStalenessReporter); ok {
+			threshold = max(threshold, reporter.MetricsStalenessThreshold())
+		}
+	}
+	return threshold
+}
+
 // Saturation returns the maximum saturation reported by the child detectors for the given
 // candidate endpoints, so the pool gates as saturated when any single signal is exhausted.
 // Each child's value is also exported through the per-detector saturation gauge, labeled by
@@ -236,7 +250,10 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 			continue
 		}
 		sat := child.Saturation(ctx, endpoints)
-		metrics.RecordFlowControlDetectorSaturation(d.childLabels[i], stage, sat)
+		// The gauge keeps the value that gates new requests.
+		if !flowcontrol.StageHoldsExcluded(ctx) {
+			metrics.RecordFlowControlDetectorSaturation(d.childLabels[i], stage, sat)
+		}
 		if !evaluated || sat > maxSat {
 			maxSat = sat
 		}

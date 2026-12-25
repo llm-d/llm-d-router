@@ -162,6 +162,8 @@ func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return err
 	}
 
+	// A re-run of this step replaces the outputs of the earlier attempt.
+	reqCtx.ECTransferParams = nil
 	for _, r := range results {
 		s.ec.MergeEncodeResponse(ctx, reqCtx, r)
 	}

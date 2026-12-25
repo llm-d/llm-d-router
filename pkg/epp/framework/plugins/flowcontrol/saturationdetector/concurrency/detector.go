@@ -397,7 +397,7 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 	}
 	// A request gets its endpoint load before it gives up its claim. Reading the claims before the
 	// loads therefore never misses a request that moves between the two reads.
-	claimed, runAhead := d.claims.on(stage)
+	claimed, runAhead := d.claims.on(stage, flowcontrol.StageHoldsExcluded(ctx))
 	// Rounded down, so the shares of all replicas together stay within the limit.
 	runAhead /= int64(replicas)
 	n := int64(len(endpoints))

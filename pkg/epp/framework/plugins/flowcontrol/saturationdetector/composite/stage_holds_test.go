@@ -18,11 +18,14 @@ package composite
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -32,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 const (
@@ -87,6 +91,36 @@ func TestStageHoldsReachChildrenInScope(t *testing.T) {
 	require.True(t, outer.ReleaseHold("r1", decodeStage))
 	require.False(t, outer.ReleaseHold("r1", decodeStage))
 	requireSaturation(0, 0)
+}
+
+func TestSaturationWithoutStageHoldsLeavesTheGauge(t *testing.T) {
+	metrics.Register()
+	handle := newHandle(t)
+	addConcurrencyDetector(t, handle, "held-decode", `{"maxConcurrency":4}`)
+	d := newComposite(t, handle, "max", `{"detectors":["held-decode"]}`)
+	gauge := func() float64 {
+		t.Helper()
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() != "llm_d_epp_flow_control_detector_saturation" {
+				continue
+			}
+			for _, m := range family.GetMetric() {
+				if slices.ContainsFunc(m.GetLabel(), func(l *dto.LabelPair) bool { return l.GetValue() == "held-decode" }) {
+					return m.GetGauge().GetValue()
+				}
+			}
+		}
+		return -1
+	}
+
+	decode := flowcontrol.WithSaturationStage(t.Context(), decodeStage)
+	pods := []datalayer.Endpoint{newPod("a")}
+	require.True(t, d.AcquireHold("r1", decodeStage))
+	require.InDelta(t, 1.0/4, d.Saturation(decode, pods), 1e-9)
+	require.Zero(t, d.Saturation(flowcontrol.WithoutStageHolds(decode), pods))
+	require.InDelta(t, 1.0/4, gauge(), 1e-9, "the gauge shows what gates new requests")
 }
 
 func TestSetRunAheadLimitNeedsADetectorThatCountsHolds(t *testing.T) {
