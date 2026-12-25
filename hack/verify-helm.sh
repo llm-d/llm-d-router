@@ -2693,6 +2693,40 @@ for probe in '{"tcpSocket":{"port":8081}}' \
   esac
 done
 
+echo "Verifying latency predictor prediction server probes..."
+# A string renders as the YAML value it holds. "abc" is not a number, so the API server rejects it.
+for c in sidecar:1:8001 sidecar:2:8002 service:1:8001; do
+  IFS=: read -r mode ordinal port <<< "${c}"
+  probe_output="${TEMP_DIR}/predictor-probes-${mode}.yaml"
+  "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.latencyPredictor.enabled=true \
+    --set "router.latencyPredictor.mode=${mode}" \
+    --set router.latencyPredictor.predictionServers.count=2 \
+    --set router.latencyPredictor.predictionServers.livenessProbe.terminationGracePeriodSeconds=20 \
+    --set router.latencyPredictor.predictionServers.livenessProbe.tcpSocket.port=9998 \
+    --set-string 'router.latencyPredictor.predictionServers.livenessProbe.httpGet.path="/healthz"' \
+    --set-string router.latencyPredictor.predictionServers.livenessProbe.periodSeconds=17 \
+    --set-string router.latencyPredictor.predictionServers.readinessProbe.timeoutSeconds=abc \
+    --set-string router.latencyPredictor.predictionServers.readinessProbe.failureThreshold=08 \
+    --set router.latencyPredictor.predictionServers.readinessProbe.httpGet.host=example.com \
+    --set router.latencyPredictor.predictionServers.readinessProbe.httpGet.port=9999 \
+    --set router.latencyPredictor.predictionServers.readinessProbe.tcpSocket.port=9998 \
+    --set router.latencyPredictor.predictionServers.readinessProbe.httpGet.scheme=HTTPS \
+    --set router.latencyPredictor.predictionServers.readinessProbe.successThreshold=2 > "${probe_output}" || exit 1
+  expect_container_probe "${probe_output}" "prediction-server-${ordinal}" .livenessProbe \
+    '{"failureThreshold":5,"httpGet":{"path":"/healthz","port":'"${port}"'},"initialDelaySeconds":15,"periodSeconds":17,"terminationGracePeriodSeconds":20,"timeoutSeconds":5}'
+  expect_container_probe "${probe_output}" "prediction-server-${ordinal}" .readinessProbe \
+    '{"failureThreshold":8,"httpGet":{"path":"/readyz","port":'"${port}"',"scheme":"HTTPS"},"initialDelaySeconds":10,"periodSeconds":10,"successThreshold":2,"timeoutSeconds":"abc"}'
+done
+for c in :null null:null +8:8 0x8:8 8.0:8; do
+  "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.latencyPredictor.enabled=true \
+    --set-string "router.latencyPredictor.predictionServers.livenessProbe.periodSeconds=${c%%:*}" > "${probe_output}" || exit 1
+  expect_container_probe "${probe_output}" prediction-server-1 .livenessProbe.periodSeconds "${c#*:}"
+done
+
 echo "Verifying llm-d-router-standalone Envoy ext_proc HTTP/2 keepalive..."
 # #4203: without PING keepalive a killed EPP hangs in-flight streamed responses until message_timeout.
 for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_output}"; do
