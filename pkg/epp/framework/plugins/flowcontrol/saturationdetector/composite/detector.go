@@ -133,6 +133,15 @@ func MaxSaturationDetectorFactory(
 
 	d := newDetector(name, cfg.Detectors, children, childStages, log.FromContext(handle.Context()))
 	d.requiredStages = cfg.RequiredStages
+	var reporters []flowcontrol.EndpointCapacityReporter
+	for _, child := range children {
+		if reporter, ok := child.(flowcontrol.EndpointCapacityReporter); ok {
+			reporters = append(reporters, reporter)
+		}
+	}
+	if len(reporters) > 0 {
+		return &capacityReportingDetector{detector: d, reporters: reporters}, nil
+	}
 	return d, nil
 }
 
@@ -147,6 +156,7 @@ var (
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
 	_ flowcontrol.RequiredStagesDetector     = &detector{}
+	_ flowcontrol.EndpointCapacityReporter   = &capacityReportingDetector{}
 )
 
 // detector combines child saturation detectors, reporting the maximum of their signals.
@@ -285,4 +295,51 @@ func (d *detector) ReservationsBoundSaturation() bool {
 		}
 	}
 	return true
+}
+
+// capacityReportingDetector is a composite with at least one child that reports endpoint capacity.
+// It is a separate type because flow control publishes pool capacity whenever the configured
+// detector implements flowcontrol.EndpointCapacityReporter, and a composite whose children report
+// none must leave unset queue limits at their static defaults.
+type capacityReportingDetector struct {
+	*detector
+	reporters []flowcontrol.EndpointCapacityReporter
+}
+
+// EndpointCapacity implements flowcontrol.EndpointCapacityReporter. For each unit it returns the
+// breakdown of the reporting child with the smallest nonzero total, the first one on a tie, since the
+// composite saturates when its most constrained child does. A child whose total is zero, such as
+// one that evaluates no request limit, does not bound the unit. Stages are ignored: flow control
+// samples capacity for the whole pool.
+func (d *capacityReportingDetector) EndpointCapacity(endpoints []datalayer.Endpoint) (map[flowcontrol.CapacitySource]int64, map[flowcontrol.CapacitySource]int64) {
+	var requests, tokens map[flowcontrol.CapacitySource]int64
+	for _, reporter := range d.reporters {
+		childRequests, childTokens := reporter.EndpointCapacity(endpoints)
+		requests = smallerCapacity(requests, childRequests)
+		tokens = smallerCapacity(tokens, childTokens)
+	}
+	return requests, tokens
+}
+
+// smallerCapacity returns the breakdown with the smaller nonzero total, preferring current on a tie.
+func smallerCapacity(current, candidate map[flowcontrol.CapacitySource]int64) map[flowcontrol.CapacitySource]int64 {
+	if current == nil {
+		return candidate
+	}
+	candidateTotal := capacityTotal(candidate)
+	if candidateTotal == 0 {
+		return current
+	}
+	if currentTotal := capacityTotal(current); currentTotal == 0 || candidateTotal < currentTotal {
+		return candidate
+	}
+	return current
+}
+
+func capacityTotal(bySource map[flowcontrol.CapacitySource]int64) int64 {
+	var total int64
+	for _, capacity := range bySource {
+		total += capacity
+	}
+	return total
 }

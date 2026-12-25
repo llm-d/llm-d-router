@@ -18,6 +18,8 @@ package composite
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -450,4 +452,127 @@ func TestFactory_RequiredStages(t *testing.T) {
 	none, err := MaxSaturationDetectorFactory("none", fwkplugin.StrictDecoder([]byte(`{"detectors":["a"]}`)), h)
 	require.NoError(t, err)
 	assert.Empty(t, none.(flowcontrol.RequiredStagesDetector).RequiredStages())
+}
+
+// fixedCapacityDetector reports the same capacity sums for any endpoints.
+type fixedCapacityDetector struct {
+	*fwkfcmocks.MockSaturationDetector
+	requests, tokens map[flowcontrol.CapacitySource]int64
+}
+
+func (d *fixedCapacityDetector) EndpointCapacity([]datalayer.Endpoint) (map[flowcontrol.CapacitySource]int64, map[flowcontrol.CapacitySource]int64) {
+	return maps.Clone(d.requests), maps.Clone(d.tokens)
+}
+
+// capacityBySource returns a capacity breakdown with every source present.
+func capacityBySource(config, def int64) map[flowcontrol.CapacitySource]int64 {
+	return map[flowcontrol.CapacitySource]int64{
+		flowcontrol.CapacitySourceOverride: 0,
+		flowcontrol.CapacitySourceEngine:   0,
+		flowcontrol.CapacitySourceConfig:   config,
+		flowcontrol.CapacitySourceDefault:  def,
+	}
+}
+
+func TestEndpointCapacity(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		detectors    string
+		endpoints    int
+		wantRequests map[flowcontrol.CapacitySource]int64
+		wantTokens   map[flowcontrol.CapacitySource]int64
+	}{
+		{
+			name:         "single_reporting_child_passes_through",
+			detectors:    `["conc-32","queue"]`,
+			endpoints:    2,
+			wantRequests: capacityBySource(64, 0),
+			wantTokens:   capacityBySource(0, 2000000),
+		},
+		{
+			name:         "smallest_total_per_unit",
+			detectors:    `["conc-32","hybrid-64"]`,
+			endpoints:    2,
+			wantRequests: capacityBySource(64, 0),
+			wantTokens:   capacityBySource(2000, 0),
+		},
+		{
+			name:         "nested_composite_reports",
+			detectors:    `["conc-32","inner"]`,
+			endpoints:    2,
+			wantRequests: capacityBySource(16, 0),
+			wantTokens:   capacityBySource(0, 2000000),
+		},
+		{
+			name:         "zero_total_does_not_bound",
+			detectors:    `["no-request-limit","conc-32"]`,
+			endpoints:    2,
+			wantRequests: capacityBySource(64, 0),
+			wantTokens:   capacityBySource(500, 0),
+		},
+		{
+			name:         "empty_pool_reports_zero",
+			detectors:    `["conc-32","conc-8"]`,
+			endpoints:    0,
+			wantRequests: capacityBySource(0, 0),
+			wantTokens:   capacityBySource(0, 0),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newHandle(t)
+			for name, params := range map[string]string{
+				"conc-32":   `{"concurrencyMode":"requests","maxConcurrency":32}`,
+				"conc-8":    `{"concurrencyMode":"requests","maxConcurrency":8}`,
+				"hybrid-64": `{"concurrencyMode":"hybrid","maxConcurrency":64,"maxTokenConcurrency":1000}`,
+			} {
+				p, err := concurrency.ConcurrencyDetectorFactory(name, fwkplugin.StrictDecoder([]byte(params)), h)
+				require.NoError(t, err)
+				h.AddPlugin(name, p)
+			}
+			queue, err := utilization.UtilizationDetectorFactory("queue", fwkplugin.StrictDecoder([]byte(
+				`{"queueDepthThreshold":2,"kvCacheUtilThreshold":1.0}`)), h)
+			require.NoError(t, err)
+			h.AddPlugin("queue", queue)
+			h.AddPlugin("no-request-limit", &fixedCapacityDetector{
+				MockSaturationDetector: mockDetector("no-request-limit", 0),
+				requests:               capacityBySource(0, 0),
+				tokens:                 capacityBySource(500, 0),
+			})
+			inner, err := MaxSaturationDetectorFactory("inner", fwkplugin.StrictDecoder([]byte(`{"detectors":["conc-8"]}`)), h)
+			require.NoError(t, err)
+			h.AddPlugin("inner", inner)
+
+			p, err := MaxSaturationDetectorFactory("combined", fwkplugin.StrictDecoder([]byte(
+				`{"detectors":`+tc.detectors+`}`)), h)
+			require.NoError(t, err)
+			// Flow control discovers the reporter by asserting on the configured detector.
+			reporter, ok := p.(flowcontrol.EndpointCapacityReporter)
+			require.True(t, ok, "flow control must see a capacity reporter through the composite")
+
+			endpoints := make([]datalayer.Endpoint, 0, tc.endpoints)
+			for i := range tc.endpoints {
+				endpoints = append(endpoints, datalayer.NewEndpoint(&datalayer.EndpointMetadata{
+					ID: types.NamespacedName{Name: fmt.Sprintf("e%d", i), Namespace: "ns"},
+				}, nil))
+			}
+			requests, tokens := reporter.EndpointCapacity(endpoints)
+			assert.Equal(t, tc.wantRequests, requests)
+			assert.Equal(t, tc.wantTokens, tokens)
+		})
+	}
+}
+
+func TestEndpointCapacity_NoReportingChild(t *testing.T) {
+	t.Parallel()
+	h := newHandle(t)
+	h.AddPlugin("a", mockDetector("a", 0.5))
+
+	p, err := MaxSaturationDetectorFactory("combined", fwkplugin.StrictDecoder([]byte(`{"detectors":["a"]}`)), h)
+	require.NoError(t, err)
+	_, ok := p.(flowcontrol.EndpointCapacityReporter)
+	assert.False(t, ok, "a composite without a reporting child must not publish a zero pool capacity")
 }
