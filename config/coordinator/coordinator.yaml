@@ -331,7 +331,7 @@ pipeline:
   # the peer leg and runs prefill and decode again with a new bootstrap_room.
   # In cmd/router, a vLLM HTTP prefill or decode call that fails before its
   # response headers, such as a refused connection, runs again as the vLLM gRPC
-  # legs do.
+  # legs do. If no worker got a connection for decode, only decode runs again.
   # After the last re-run, the client gets the error. A gateway that sheds load
   # can also return UNAVAILABLE on vLLM routes, and each re-run then adds load.
   # env: COORDINATOR_PIPELINE_MAX_STEP_RERUNS

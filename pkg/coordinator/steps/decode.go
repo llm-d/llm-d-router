@@ -106,6 +106,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		body := reqCtx.Body
 		reqCtx.Body = maps.Clone(body)
 		defer func() { reqCtx.Body = body }()
+		ctx = trackHandoffUse(ctx, reqCtx)
 	}
 	requestCtx := ctx
 	ps := reqCtx.SGLangHTTPPrefillStream

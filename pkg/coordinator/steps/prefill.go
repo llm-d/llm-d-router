@@ -26,6 +26,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -170,6 +171,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, reqcommon.FieldKVTransferParams)
 	reqCtx.PrefillRan = true
+	reqCtx.KVHandoffAt = time.Now()
 	// A re-run of this step must not keep the counts of the earlier attempt.
 	reqCtx.PrefillCachedTokens = nil
 	reqCtx.PrefillCreatedCacheTokens = nil

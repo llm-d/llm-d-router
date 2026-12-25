@@ -268,6 +268,10 @@ type RequestContext struct {
 	// PrefillRan reports whether PrefillStep ran on this request,
 	// distinguishing P/D handoff from decode-only or encode->decode.
 	PrefillRan bool
+	// KVHandoffAt is when prefill returned KVTransferParams over HTTP. It is
+	// zero again once a decode call got a connection, since the worker may
+	// have read the KV blocks from then on.
+	KVHandoffAt time.Time
 	// OmniStageInput is the opaque handoff token the previous omni-stage step
 	// returned; the next omni-stage step sends it as stage_input. Empty before
 	// the first downstream stage.

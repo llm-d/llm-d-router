@@ -1261,6 +1261,13 @@ the pod, and the re-run follows the `vllm.Inference` rows below. Behind a gatewa
 coordinator cannot tell a failure of the pod from one of the gateway, so it does not run the
 step again.
 
+One HTTP case keeps the finished `prefill`: when no `decode` call got a connection to a worker
+since `prefill` returned, such as after a refused connection, no worker has read the KV blocks,
+and only `decode` runs again. This holds for 15 seconds after `prefill`, half of the default
+`kv_lease_duration` of vLLM. A shorter lease can expire before the second `decode` call. Once a
+call got a connection, the worker may have read the blocks, also when it reset the connection
+before any response header.
+
 vLLM returns `UNAVAILABLE` for an error that the engine marks as retryable.
 [vllm-project/vllm#67430](https://github.com/vllm-project/vllm/issues/67430) proposes to
 add a failed load of the KV blocks or of the encoder cache to these errors. SGLang
@@ -1277,6 +1284,7 @@ that earlier step:
 | `vllm.Inference` | `decode` | `prefill`, `decode` |
 | `vllm.Inference` | `decode`, when `prefill` did not run | `encode`, `decode` |
 | `vllm.Inference` | `prefill` | `encode`, `prefill` |
+| vLLM HTTP in `cmd/router` | `decode`, when no worker got a connection | `decode` |
 | `sglang.api.v1` | `prefill` or `decode` | `prefill`, `decode` |
 
 When the earlier step did not run for the request, only the failed step runs again. The

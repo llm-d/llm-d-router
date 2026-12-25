@@ -19,18 +19,22 @@ package steps
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"slices"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -49,8 +53,12 @@ const (
 		`data: {"id":"r","choices":[],"usage":{"prompt_tokens":3}}` + "\n\n" + "data: [DONE]\n\n"
 )
 
-// errRefused is the error of a call to a pod that refuses the connection.
-var errRefused = &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+var (
+	// errRefused is the error of a call to a pod that refuses the connection.
+	errRefused = &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	// errReset is the error of a call whose connection the pod closed.
+	errReset = &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
+)
 
 // httpRerunGateway is an in-process gateway that records the body of each
 // worker leg.
@@ -62,7 +70,7 @@ type httpRerunGateway struct {
 // newHTTPRerunGateway returns a client whose calls end in process. For each
 // worker leg it records the body, then calls respond with the phase and the
 // attempt number of that phase. An error from respond fails the call before
-// its response headers.
+// its response headers. Every call but one that fails to dial gets a connection.
 func newHTTPRerunGateway(respond func(w http.ResponseWriter, phase string, attempt int) error) (*gateway.Client, *httpRerunGateway) {
 	gw := &httpRerunGateway{bodies: map[string][]map[string]any{}}
 	return gateway.NewWithRoundTripper(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -76,7 +84,12 @@ func newHTTPRerunGateway(respond func(w http.ResponseWriter, phase string, attem
 		attempt := len(gw.bodies[phase])
 		gw.mu.Unlock()
 		rec := httptest.NewRecorder()
-		if err := respond(rec, phase, attempt); err != nil {
+		err := respond(rec, phase, attempt)
+		var socket *net.OpError
+		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.GotConn != nil && (!errors.As(err, &socket) || socket.Op != "dial") {
+			trace.GotConn(httptrace.GotConnInfo{})
+		}
+		if err != nil {
 			return nil, err
 		}
 		resp := rec.Result()
@@ -107,9 +120,13 @@ func writeHTTPLegOK(w http.ResponseWriter, phase string, attempt int, decodeRepl
 // refuseFirst refuses the first attempt of the failing phase, and answers
 // every other leg with success.
 func refuseFirst(failing, decodeReply string) func(http.ResponseWriter, string, int) error {
+	return failFirstCall(failing, errRefused, decodeReply)
+}
+
+func failFirstCall(failing string, err error, decodeReply string) func(http.ResponseWriter, string, int) error {
 	return func(w http.ResponseWriter, phase string, attempt int) error {
 		if phase == failing && attempt == 1 {
-			return errRefused
+			return err
 		}
 		writeHTTPLegOK(w, phase, attempt, decodeReply)
 		return nil
@@ -170,8 +187,14 @@ func withoutKV(body map[string]any) map[string]any {
 	return out
 }
 
-// The client gets the reply it gets when the first decode is served.
-func TestHTTPRerun_RefusedDecode(t *testing.T) {
+func TestHTTPRerun_RefusedDecode(t *testing.T) { testFailedDecode(t, errRefused, 1) }
+
+func TestHTTPRerun_ResetDecode(t *testing.T) { testFailedDecode(t, errReset, 2) }
+
+// testFailedDecode fails the first decode with err. The client gets the reply
+// it gets when the first decode is served.
+func testFailedDecode(t *testing.T, err error, wantPrefills int) {
+	t.Helper()
 	tests := []struct {
 		name  string
 		path  string
@@ -190,8 +213,8 @@ func TestHTTPRerun_RefusedDecode(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			run := func(refused string) (*httptest.ResponseRecorder, *httpRerunGateway) {
-				gwClient, gw := newHTTPRerunGateway(refuseFirst(refused, tt.reply))
+			run := func(failing string) (*httptest.ResponseRecorder, *httpRerunGateway) {
+				gwClient, gw := newHTTPRerunGateway(failFirstCall(failing, err, tt.reply))
 				p := newRerunPipeline(t, gwClient, 1)
 				if tt.force {
 					require.NoError(t, EnableForceStream(p.Steps(), "1GiB", "", ""))
@@ -210,19 +233,121 @@ func TestHTTPRerun_RefusedDecode(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.Equal(t, want.Body.String(), rec.Body.String())
 			prefills, decodes := gw.requests(gateway.PhasePrefill), gw.requests(gateway.PhaseDecode)
-			require.Len(t, prefills, 2)
+			require.Len(t, prefills, wantPrefills)
 			require.Len(t, decodes, 2)
-			require.LessOrEqual(t, len(gw.requests(gateway.PhaseEncode)), 1, "the re-run starts at prefill")
-			require.Equal(t, prefills[0], prefills[1], "the edits of the first decode do not reach the second prefill")
+			require.LessOrEqual(t, len(gw.requests(gateway.PhaseEncode)), 1, "encode does not run again")
+			require.Equal(t, prefills[0], prefills[len(prefills)-1], "the edits of the first decode do not reach the second prefill")
 			require.Equal(t, withoutKV(decodes[0]), withoutKV(decodes[1]))
-			require.Equal(t, attemptHost(gateway.PhasePrefill, 2), kvHost(decodes[1]),
-				"the second decode loads the KV blocks of the second prefill")
+			require.Equal(t, attemptHost(gateway.PhasePrefill, wantPrefills), kvHost(decodes[1]),
+				"the second decode loads the KV blocks of the last prefill")
 			require.InDelta(t, 1.0, counterValue(t, reg, stepRerunMetric, map[string]string{"step": DecodeStepName}), 1e-9)
 			require.Zero(t, counterValue(t, reg, stepErrorMetric, map[string]string{"step": DecodeStepName}))
 			if tt.force {
 				require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 				require.Zero(t, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorTransport), "the request did not fail")
 			}
+		})
+	}
+}
+
+// Decode goes over real connections to a first worker, and once a call to it
+// failed, to a second one. Prefill runs again only if the first worker may have
+// read the KV blocks, or if they are too old.
+func TestHTTPRerun_UnusedHandoff(t *testing.T) {
+	drop := func(w http.ResponseWriter) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if assert.NoError(t, err) {
+			_ = conn.Close()
+		}
+	}
+	stopEarly := func(w http.ResponseWriter) {
+		w.Header().Set("Connection", "close")
+		_, _ = io.WriteString(w, `data: {"id":"r","choices":[{"index":0,"delta":{"content":"o"}}]}`+"\n\n")
+	}
+	tests := []struct {
+		name         string
+		force        bool
+		header       http.Header
+		answer       func(w http.ResponseWriter) // nil refuses every connection
+		handoffAge   time.Duration
+		wantPrefills int
+	}{
+		{name: "refused", wantPrefills: 1},
+		{name: "refused_forced_stream", force: true, wantPrefills: 1},
+		{name: "refused_with_old_handoff", handoffAge: maxUnusedHandoffAge, wantPrefills: 2},
+		{name: "refused_after_forced_stream", force: true, answer: stopEarly, wantPrefills: 2},
+		// net/http sends the request again after the drop, and only that dial is refused.
+		{name: "refused_after_replay", header: http.Header{"Idempotency-Key": {"k"}}, answer: drop, wantPrefills: 2},
+		{name: "dropped", answer: drop, wantPrefills: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var first *httptest.Server
+			first = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.Method == http.MethodPost {
+					_ = first.Listener.Close()
+					tt.answer(w)
+				}
+			}))
+			defer first.Close()
+			decoded := make(chan map[string]any, 4)
+			second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				decoded <- body
+				reply := rerunChatReply
+				if body[reqcommon.FieldStream] == true {
+					reply = rerunStreamReply
+				}
+				_, _ = io.WriteString(w, reply)
+			}))
+			defer second.Close()
+			transport := &http.Transport{}
+			defer transport.CloseIdleConnections()
+			// If the worker is still up, the first decode reuses this connection.
+			resp, err := (&http.Client{Transport: transport}).Get(first.URL)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			if tt.answer == nil {
+				first.Close()
+				transport.CloseIdleConnections()
+			}
+
+			reqCtx, rec := newHTTPRerunRequest(reqcommon.PathChatCompletions, rerunChatBody(false))
+			reqCtx.OriginalHeaders = tt.header
+			prefills, target := 0, first.Listener.Addr().String()
+			var failed error
+			gwClient := gateway.NewWithRoundTripper(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhasePrefill {
+					prefills++
+					rec := httptest.NewRecorder()
+					writeHTTPLegOK(rec, gateway.PhasePrefill, prefills, "")
+					return rec.Result(), nil
+				}
+				if failed == nil {
+					reqCtx.KVHandoffAt = reqCtx.KVHandoffAt.Add(-tt.handoffAge)
+				}
+				out := r.Clone(r.Context())
+				out.URL.Host = target
+				resp, err := transport.RoundTrip(out)
+				if err != nil {
+					failed, target = err, second.Listener.Addr().String()
+				}
+				return resp, err
+			}), "http://gateway")
+			p := newRerunPipeline(t, gwClient, 1, PrefillStepName, DecodeStepName)
+			if tt.force {
+				require.NoError(t, EnableForceStream(p.Steps(), "1GiB", "", ""))
+			}
+
+			require.NoError(t, p.Execute(rerunTestContext(t), reqCtx))
+
+			require.Contains(t, rec.Body.String(), `"ok"`)
+			require.Equal(t, tt.name != "dropped", errors.Is(failed, syscall.ECONNREFUSED), failed)
+			require.Equal(t, tt.wantPrefills, prefills)
+			require.Len(t, decoded, 1)
+			require.Equal(t, attemptHost(gateway.PhasePrefill, tt.wantPrefills), kvHost(<-decoded))
 		})
 	}
 }
@@ -405,7 +530,7 @@ func TestHTTPRerun_PrefillRerunReplacesCounts(t *testing.T) {
 	gwClient, _ := newHTTPRerunGateway(func(w http.ResponseWriter, phase string, attempt int) error {
 		switch {
 		case phase == gateway.PhaseDecode && attempt == 1:
-			return errRefused
+			return errReset
 		case phase == gateway.PhaseDecode:
 			_, _ = io.WriteString(w, `{"usage":{"prompt_tokens":3,"prompt_tokens_details":{"cached_tokens":7,"created_cache_tokens":8}}}`)
 		case attempt == 1:
@@ -429,7 +554,7 @@ func TestHTTPRerun_FailuresBeforeHeaders(t *testing.T) {
 		err  error
 	}{
 		{name: "dial_timeout", err: &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}},
-		{name: "reset", err: &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}},
+		{name: "reset", err: errReset},
 		{name: "closed", err: io.EOF},
 	}
 	for _, phase := range []string{gateway.PhasePrefill, gateway.PhaseDecode} {
