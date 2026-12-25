@@ -19,13 +19,16 @@ package loader
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -34,6 +37,7 @@ import (
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
+	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
@@ -157,6 +161,91 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 			for name, want := range test.wantScores {
 				assert.InDelta(t, want, gotScores[name], 1e-9, "score of %s", name)
 			}
+		})
+	}
+}
+
+// TestScheduleDefaultProfileIgnoresMetricMissingFromLatestScrape runs the
+// default scheduling profile on endpoints scraped by core-metrics-extractor. A
+// load metric that the latest scrape of pod1 lacks must not be scored on the
+// value of the previous one.
+func TestScheduleDefaultProfileIgnoresMetricMissingFromLatestScrape(t *testing.T) {
+	registerTestPlugins(t)
+	fwkplugin.Register(utilization.UtilizationDetectorType, fwkplugin.StabilityStable, utilization.UtilizationDetectorFactory)
+	fwkplugin.Register(endpointattribute.EndpointAttributeScorerType, fwkplugin.StabilityBeta, endpointattribute.EndpointAttributeScorerFactory)
+
+	logger := logging.NewTestLogger()
+	rawConfig, _, err := LoadRawConfig(nil, logger)
+	require.NoError(t, err)
+	cfg, err := InstantiateAndConfigure(rawConfig, testutils.NewTestHandle(t.Context()), logger)
+	require.NoError(t, err)
+	scheduler := scheduling.NewSchedulerWithConfig(cfg.SchedulerConfig)
+
+	rawExtractor, err := extractormetrics.CoreMetricsExtractorFactory(extractormetrics.MetricsExtractorType, nil, nil)
+	require.NoError(t, err)
+	extractor, ok := rawExtractor.(*extractormetrics.Extractor)
+	require.True(t, ok)
+
+	scrape := func(ep fwkdl.Endpoint, at time.Time, waiting, kvCache float64) error {
+		payload := sourcemetrics.PrometheusMetricMap{}
+		for name, value := range map[string]float64{
+			"vllm:num_requests_waiting": waiting,
+			"vllm:num_requests_running": 1,
+			"vllm:kv_cache_usage_perc":  kvCache,
+		} {
+			payload[name] = &dto.MetricFamily{
+				Type:   dto.MetricType_GAUGE.Enum(),
+				Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: ptr.To(value)}}},
+			}
+		}
+		return extractor.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+			Payload: payload, Endpoint: ep, ScrapeTime: at,
+		})
+	}
+	newEndpoint := func(name string) *fwkdl.ModelServer {
+		return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID:     k8stypes.NamespacedName{Name: name},
+			Labels: map[string]string{extractormetrics.DefaultEngineTypeLabelKey: "vllm"},
+		}, nil)
+	}
+
+	tests := []struct {
+		name          string
+		latestWaiting float64
+		latestKVCache float64
+	}{
+		{name: "waiting_queue", latestWaiting: math.NaN(), latestKVCache: 0},
+		{name: "kv_cache_usage", latestWaiting: 0, latestKVCache: math.NaN()},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			first := time.Now()
+			latest := first.Add(50 * time.Millisecond)
+			pod1, pod2 := newEndpoint("pod1"), newEndpoint("pod2")
+			require.NoError(t, scrape(pod1, first, 0, 0))
+			require.Error(t, scrape(pod1, latest, test.latestWaiting, test.latestKVCache))
+			require.NoError(t, scrape(pod2, latest, 0, 0.2))
+
+			result, err := scheduler.Schedule(t.Context(), &fwksched.InferenceRequest{
+				RequestID:   uuid.NewString(),
+				TargetModel: "any-model",
+			}, []fwksched.Endpoint{
+				fwksched.NewEndpointFromSnapshot(pod1.GetMetadata(), pod1.GetMetrics(), pod1.GetAttributes()),
+				fwksched.NewEndpointFromSnapshot(pod2.GetMetadata(), pod2.GetMetrics(), pod2.GetAttributes()),
+			})
+			require.NoError(t, err)
+
+			profileResult := result.ProfileResults["default"]
+			require.NotNil(t, profileResult)
+			require.Len(t, profileResult.TargetEndpoints, 1)
+			assert.Equal(t, "pod2", profileResult.TargetEndpoints[0].GetMetadata().ID.Name)
+			scores := make(map[string]float64, len(profileResult.ScoredCandidates))
+			for _, candidate := range profileResult.ScoredCandidates {
+				scores[candidate.GetMetadata().ID.Name] = candidate.Score
+			}
+			assert.InDelta(t, 2.0, scores["pod1"], 1e-9, "only the reported metric counts")
+			assert.InDelta(t, 3.6, scores["pod2"], 1e-9)
 		})
 	}
 }
