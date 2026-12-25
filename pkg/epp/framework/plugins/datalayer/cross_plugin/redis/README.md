@@ -73,9 +73,6 @@ not acquire the publisher mutex.
 controls how long the stored value is retained. Redis connection, read, and
 write timeouts use the client library's defaults and have no plugin parameters.
 
-The `v1alpha1` field names are listed in the
-[configuration API migration guide](../../../../../../../docs/architecture.md#api-versions).
-
 ### Redis requirements
 
 TLS and Redis ACL usernames are not supported. Connections use unencrypted TCP.

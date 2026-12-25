@@ -103,7 +103,8 @@ epp:
   # is "# llm-d-startup-config-revision: <revision>".
   # watch_config_file: false
 
-  # objectives_file holds the objectives (name, priority) with file discovery.
+  # objectives_file holds the objectives (name, priority) loaded at startup
+  # with endpoint_selector or file discovery.
   # objectives_file: ""
 
   # feature_gates are applied after the featureGates of the config.

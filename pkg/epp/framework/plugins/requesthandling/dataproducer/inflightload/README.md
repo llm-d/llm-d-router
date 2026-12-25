@@ -46,6 +46,7 @@ Endpoint departure events (pod removed from the pool) are handled via the `Endpo
 | `engineLoadAttributeKey` | `string` | No | _(none)_ | Optional `core-metrics-extractor` custom metric `attributeKey` carrying engine-reported pending prompt token load. When fresh within `engineLoadMaxAge`, finite, and non-negative, anchors `InFlightLoad.Tokens` on eligible endpoints to `round(sample.Value) + postScrapeLocalTokens`; falls back to router-tracked tokens otherwise. |
 | `kvGrowthMaxOutputTokens` | `int` | No | _(none)_ | Output length per sequence assumed for a request that sets no lower limit of its own. Setting it enables `KVGrowthTokens`. Must be non-negative; `0` disables it. |
 | `engineLoadMaxAge` | `duration` | No | `2s` (when key is set) | Maximum age of `engineLoadAttributeKey`'s `CustomScalarSample` before falling back to router-tracked tokens (e.g. `"2s"`). Must be positive and requires `engineLoadAttributeKey`. |
+| `ttftPredictionMetrics.peakPrefillThroughput` | `float` | No | _(unset: off)_ | Enables TTFT prediction and cached-token check metrics using this prefill throughput `R` in tokens/s. Must be finite and `> 0`. Match `prefix-cache-affinity-filter`'s `peakPrefillThroughput` to measure the estimate that filter acts on. |
 
 When `addEstimatedOutputTokens` is true, a text request's estimated output is determined
 by the output-length bucket published by the `outlen-bucket` plugin:
@@ -56,9 +57,22 @@ by the output-length bucket published by the `outlen-bucket` plugin:
 | `SHORT` (tool-call JSON) | 100 |
 | `UNKNOWN` (no reliable signal) | running average of the completion tokens of finished UNKNOWN requests, weighted toward roughly the last 100 (1 000 until the first one) |
 
-For text requests, the estimate is then bounded by the client-requested cap
-(`max_output_tokens` / `max_tokens`) and `maxEstimatedOutputTokens`. The UNKNOWN
-average is kept within [100, 4 096], so SHORT <= UNKNOWN <= LONG.
+For text requests, a positive client cap limits the estimate per completion.
+For OpenAI Chat Completions, the producer counts the prompt once and
+multiplies the per-completion estimate by `n`. The operator setting
+`maxEstimatedOutputTokens` limits the total estimated output per request.
+
+To bound the load attributed to a single request, the estimator uses at most
+16,384 choices, the default value of vLLM's `VLLM_MAX_N_SEQUENCES`. This
+local limit applies only to estimation. The router forwards the original `n`.
+If the engine accepts more choices, the estimate can undercount output work
+above this limit.
+
+For naturally completed UNKNOWN chat requests, the producer divides the
+final aggregate `usage.completion_tokens` by the requested `n` to obtain
+one sample per request. Intermediate streaming usage does not train the
+average. The UNKNOWN estimate stays within [100, 4 096] per completion.
+
 Image requests are estimated as diffusion work (`num_inference_steps` x output
 pixels x `n`, in token-equivalent units); they are not read from the bucket and
 are not bounded by these caps. Layered image requests denoise `layers + 1`
@@ -77,6 +91,33 @@ as text-only, although vLLM-Omni defaults it to include audio. The scale assumes
 includes them would charge the frames twice.
 When the `outlen-bucket` plugin is not enabled, every request reads as UNKNOWN and the producer
 logs a one-time warning.
+
+### TTFT prediction metrics
+
+`ttftPredictionMetrics` measures how accurately in-flight token TTFT estimates predict observed time to first token. It records metrics only and changes no counters or routing decisions.
+
+At `PreRequest` for the primary profile's target endpoint, the producer records:
+- `T`: the endpoint's in-flight tokens before adding this request;
+- `u`: the request's uncached prompt tokens on that endpoint (excluding estimated output tokens);
+- prompt length and dispatch timestamp.
+
+On the first chunk of a streamed response, the producer observes TTFT once and compares it against `inflight` (`T / R`) and `inflight_plus_request` (`(T + u) / R`). Single-chunk responses (`EndOfStream` on the first chunk) are skipped because non-streaming latency includes decode.
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `llm_d_epp_ttft_prediction_observed_seconds` | `producer_name` | Observed TTFT |
+| `llm_d_epp_ttft_prediction_predicted_seconds` | `producer_name`, `estimator` | Predicted TTFT |
+| `llm_d_epp_ttft_prediction_ratio` | `producer_name`, `estimator`, `prompt_bucket` | Observed / predicted (skipped when prediction is 0) |
+| `llm_d_epp_ttft_prediction_error_seconds` | `producer_name`, `estimator`, `prompt_bucket` | Observed minus predicted |
+
+`prompt_bucket` is one of `lt512`, `512-2k`, `2k-8k`, `8k-32k`, `ge32k`. At log verbosity `DEBUG`, each observation is also logged as `ttft-prediction`.
+
+The same setting enables a cached-token check at response completion when `usage.prompt_tokens_details.cached_tokens` is present (for example, vLLM `--enable-prompt-tokens-details`):
+- `llm_d_epp_ttft_prediction_cached_check_{prompt,predicted,actual}_tokens_total`
+- `llm_d_epp_ttft_prediction_cached_check_requests_total` (`outcome` in `match` within 64 tokens, `over`, `under`)
+- `llm_d_epp_ttft_prediction_cached_fraction_error` (`(predicted - actual) / prompt_tokens`)
+
+Each check is also logged at `DEBUG` as `cached-tokens-check`.
 
 ---
 

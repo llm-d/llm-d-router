@@ -657,3 +657,29 @@ func TestParseAndComputeProduceSameFeatures(t *testing.T) {
 		}
 	}
 }
+
+// With lookahead, an item that starts at a block boundary also taints the
+// block before it; without lookahead (plain and SGLang bigram pages) it does not.
+func TestComputeBlockExtraFeaturesWithLookahead_BoundaryItem(t *testing.T) {
+	hashes := map[string][]string{"image": {"img"}}
+	ranges := map[string][]kvblock.PlaceholderRange{"image": {{Offset: 4, Length: 4}}}
+
+	plain := kvblock.ComputeBlockExtraFeaturesWithLookahead(hashes, ranges, 4, 12, 0)
+	assert.Equal(t, kvblock.ComputeBlockExtraFeatures(hashes, ranges, 4, 12), plain)
+	assert.Len(t, plain, 3)
+	assert.Nil(t, plain[0])
+	assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, plain[1].MMHashes)
+	assert.Nil(t, plain[2])
+
+	lookahead := kvblock.ComputeBlockExtraFeaturesWithLookahead(hashes, ranges, 4, 12, 1)
+	assert.Len(t, lookahead, 3)
+	assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, lookahead[0].MMHashes, "block 0 is hashed over token 4")
+	assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, lookahead[1].MMHashes)
+	assert.Nil(t, lookahead[2], "the image ends at 8, so block 2's window [8, 13) does not overlap it")
+
+	// An item that starts one token past the window is not listed.
+	late := kvblock.ComputeBlockExtraFeaturesWithLookahead(hashes,
+		map[string][]kvblock.PlaceholderRange{"image": {{Offset: 5, Length: 3}}}, 4, 12, 1)
+	assert.Nil(t, late[0])
+	assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, late[1].MMHashes)
+}

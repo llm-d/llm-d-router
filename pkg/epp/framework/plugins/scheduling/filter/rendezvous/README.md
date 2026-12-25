@@ -49,7 +49,7 @@ Also:
   discovery, so the EPP rejects `p2p-syncer` at startup. The newest entry for a conversation wins, and a moved conversation that goes back home
   keeps an entry that outranks the move. Without a syncer the table is per replica, and a spilled conversation
   can return home on another replica (measured: 30-60% of spilled sessions); then run one replica, or
-  active-passive (chart `router.proxy.mode: service` with `router.proxy.priorityRouting.enabled: true`; measured: 0%).
+  active-passive (chart `router.epp.haMode: priority-routing` with `router.proxy.mode: service`; measured: 0%).
 
 ## Parameters
 
