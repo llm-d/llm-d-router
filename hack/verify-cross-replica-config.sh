@@ -58,30 +58,45 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   config="${TEMP_DIR}/config.yaml"
   "${HELM}" dependency build "${chart_path}"
 
-  render --set router.epp.replicas=3
+  leader=(--set router.epp.haMode=leader-elected --set router.epp.replicas=3)
+  render "${leader[@]}"
   cp "${output}" "${TEMP_DIR}/baseline.yaml"
-  render --set router.epp.replicas=3 --set router.epp.crossReplica.enabled=false
+  render "${leader[@]}" --set router.epp.crossReplica.enabled=false
   diff -u "${TEMP_DIR}/baseline.yaml" "${output}"
 
-  render --set router.epp.replicas=3 --set router.epp.haMode=all-active
+  active=(--set router.epp.haMode=all-active --set router.epp.replicas=3)
+  render "${active[@]}"
   cp "${output}" "${TEMP_DIR}/all-active.yaml"
+  # router.epp.haMode owns the flag, so an explicit value only renders where it agrees.
   for value in 0 f F false FALSE False; do
-    render --set router.epp.replicas=3 --set-string "router.epp.flags.ha-enable-leader-election=${value}"
+    render "${active[@]}" --set-string "router.epp.flags.ha-enable-leader-election=${value}"
     diff -u "${TEMP_DIR}/all-active.yaml" "${output}"
-    render --set router.epp.replicas=1 --set-string "router.epp.flags.ha-enable-leader-election=${value}"
-    assert_yaml "${deployment}" '.spec.strategy.type == "Recreate"'
   done
   for value in 1 t T true TRUE True; do
-    render --set router.epp.replicas=3 --set-string "router.epp.flags.ha-enable-leader-election=${value}"
+    render "${leader[@]}" --set-string "router.epp.flags.ha-enable-leader-election=${value}"
     diff -u "${TEMP_DIR}/baseline.yaml" "${output}"
-    assert_rejected 'requires active-active' --set router.epp.autoscaling.enabled=true --set-string "router.epp.flags.ha-enable-leader-election=${value}"
   done
+  render --set router.epp.replicas=1
+  assert_yaml "${deployment}" '.spec.strategy.type == "Recreate"'
+  assert_rejected 'cannot be combined with router.epp.autoscaling.enabled=true' \
+    --set router.epp.haMode=leader-elected --set router.epp.autoscaling.enabled=true
   assert_rejected 'ha-enable-leader-election must be a boolean' --set-string router.epp.flags.ha-enable-leader-election=invalid
-  render --set router.epp.replicas=3 --set router.epp.flags.ha-enable-leader-election=false --set router.epp.deploymentStrategy.type=Recreate
+  # The kind of the flag is read before the mode chain, so a replica count never reports a flag
+  # value that int read out of one the operator never set.
+  assert_rejected 'ha-enable-leader-election must be a boolean' \
+    --set-string router.epp.flags.ha-enable-leader-election=invalid --set router.epp.replicas=2
+  # haMode=none renders no flag of its own, so an explicit false agrees with it.
+  render --set router.epp.replicas=1 --set router.epp.flags.ha-enable-leader-election=false
+  assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=false"])'
+  assert_yaml "${output}" '[select((.kind == "Role" or .kind == "RoleBinding") and (.metadata.name | test("leader-election")))] | length == 0'
+  assert_rejected 'ha-enable-leader-election=true requires router.epp.haMode=leader-elected' \
+    --set router.epp.haMode=none --set router.epp.flags.ha-enable-leader-election=true
+  render "${active[@]}" --set router.epp.deploymentStrategy.type=Recreate
   assert_yaml "${deployment}" '.spec.strategy.type == "Recreate"'
 
   sync=(--set router.epp.crossReplica.enabled=true
         --set router.epp.crossReplica.redis.address=redis.example:6379
+        --set router.epp.haMode=all-active
         --set router.epp.replicas=3)
   render "${sync[@]}"
   assert_yaml "${deployment}" '.spec.replicas == 3 and .spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0 and .spec.strategy.rollingUpdate.maxSurge == 1'
@@ -111,7 +126,11 @@ EOF
   # Helm cannot resolve the dependencies of custom EPP plugins.
   for values_file in "" "${SCRIPT_ROOT}/test/perf/config/router-configs/optimized-baseline.yaml"; do
     values=(--set router.epp.pluginsConfigFile=default-plugins.yaml)
-    if [[ -n ${values_file} ]]; then values=(-f "${values_file}"); fi
+    if [[ -n ${values_file} ]]; then
+      values=(-f "${values_file}")
+      # The profile configures a standalone release, and only that chart takes router.proxy.
+      if [[ ${chart} == llm-d-router-gateway ]]; then values+=(--set router.proxy=null); fi
+    fi
     render_notes "${values[@]}" "${sync[@]}"
     grep -Fq 'WARNING: Redis configuration alone does not enable shared in-flight load.' "${TEMP_DIR}/notes.txt"
     grep -Fq 'default and optimized-baseline profiles do not consume in-flight load' "${TEMP_DIR}/notes.txt"
@@ -173,11 +192,11 @@ EOF
   assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election") | .kind == "Role"'
 
   assert_rejected 'router.epp.haMode must be' --set router.epp.haMode=invalid
-  assert_rejected 'conflicts with router.epp.haMode' "${sync[@]}" --set router.epp.haMode=all-active --set router.epp.flags.ha-enable-leader-election=true
-  assert_rejected 'conflicts with router.epp.haMode' "${sync[@]}" --set router.epp.haMode=leader-elected --set router.epp.flags.ha-enable-leader-election=false
-  assert_rejected 'requires active-active' --set router.epp.haMode=leader-elected --set router.epp.autoscaling.enabled=true
+  assert_rejected 'contradicts router.epp.haMode=all-active' "${sync[@]}" --set router.epp.haMode=all-active --set router.epp.flags.ha-enable-leader-election=true
+  assert_rejected 'contradicts router.epp.haMode=leader-elected' "${sync[@]}" --set router.epp.haMode=leader-elected --set router.epp.flags.ha-enable-leader-election=false
+  assert_rejected 'cannot be combined with router.epp.autoscaling.enabled=true' --set router.epp.haMode=leader-elected --set router.epp.autoscaling.enabled=true
   assert_rejected 'requires allow-experimental-plugins' "${sync[@]}" --set router.epp.flags.allow-experimental-plugins=false
-  assert_rejected 'redis.address is required' --set router.epp.crossReplica.enabled=true
+  assert_rejected 'redis.address is required' --set router.epp.haMode=all-active --set router.epp.crossReplica.enabled=true
   assert_rejected 'passwordSecretRef requires name and key' "${sync[@]}" --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth
   assert_rejected 'plaintext password' "${sync[@]}" --set router.epp.crossReplica.redis.password=never-inline
   assert_rejected 'reserved' "${sync[@]}" --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set-json 'router.epp.env=[{"name":"EPP_REDIS_PASSWORD","value":"collision"}]'
@@ -186,17 +205,214 @@ EOF
   done
   assert_rejected 'already configures crossReplica' "${sync[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfig.dataLayer.crossReplica.syncerPluginRef=manual
   assert_rejected 'already configures redis-syncer' "${sync[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set-json 'router.epp.pluginsConfig.plugins=[{"type":"redis-syncer"}]'
-  assert_rejected 'requires an llm-d.ai/v1 EndpointPickerConfig' "${sync[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfig.apiVersion=llm-d.ai/v1alpha1
+  assert_rejected 'requires an llm-d.ai/v1 EndpointPickerConfig' "${sync[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfig.apiVersion=other/v1
   assert_rejected 'selected pluginsConfigFile' "${sync[@]}" --set router.epp.pluginsConfigFile=missing.yaml
+  # Cross-replica state sync needs a mode that runs more than one serving EPP.
+  assert_rejected 'router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. Set router.epp.haMode=all-active to keep what earlier releases did for this configuration, or another mode to change it.' \
+    --set router.epp.crossReplica.enabled=true
   if [[ ${chart} == llm-d-router-gateway ]]; then
-    assert_rejected 'incompatible with priority routing and GKE preferredBackends' --set router.epp.haMode=all-active --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+    assert_rejected 'Use router.epp.haMode=all-active, with provider.gke.preferredBackends.preferredReplicas and provider.gke.preferredBackends.defaultReplicas left at 1.' \
+      --set router.epp.haMode=gke-preferred-backends --set provider.name=gke --set router.epp.autoscaling.enabled=true
   else
-    assert_rejected 'incompatible with priority routing and GKE preferredBackends' --set router.epp.haMode=all-active --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
+    assert_rejected 'Use router.epp.haMode=all-active, with router.proxy.priorityRouting.primaryReplicas and router.proxy.priorityRouting.standbyReplicas left at 1.' \
+      --set router.epp.haMode=priority-routing --set router.proxy.mode=service --set router.epp.autoscaling.enabled=true
+  fi
+
+  # No setting selects a mode on its own any more; each rejection names the mode to set.
+  assert_rejected 'router.epp.replicas=2 requires an explicit router.epp.haMode' --set router.epp.replicas=2
+  assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
+    --set router.epp.autoscaling.enabled=true
+  # With several of them set at once the rejection still names the mode that main rendered, so the
+  # checks run in main's order: autoscaling, then an explicit flag, then crossReplica, then replicas.
+  assert_rejected 'with router.epp.flags.ha-enable-leader-election=false requires router.epp.haMode=all-active' \
+    --set router.epp.replicas=2 --set router.epp.flags.ha-enable-leader-election=false
+  assert_rejected 'ha-enable-leader-election=true requires router.epp.haMode=leader-elected' \
+    --set router.epp.crossReplica.enabled=true --set router.epp.flags.ha-enable-leader-election=true
+  assert_rejected 'router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. Set router.epp.haMode=all-active to keep what earlier releases did for this configuration, or another mode to change it.' \
+    --set router.epp.crossReplica.enabled=true --set router.epp.replicas=2
+  assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
+    --set router.epp.autoscaling.enabled=true --set router.epp.replicas=2
+  assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
+    --set router.epp.autoscaling.enabled=true --set router.epp.flags.ha-enable-leader-election=true
+  assert_rejected 'ha-enable-leader-election=true requires router.epp.haMode=leader-elected' \
+    --set router.epp.replicas=2 --set router.epp.crossReplica.enabled=true \
+    --set router.epp.flags.ha-enable-leader-election=true
+  assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
+    --set router.epp.autoscaling.enabled=true --set router.epp.crossReplica.enabled=true
+  assert_rejected 'router.epp.autoscaling.enabled=true requires an explicit router.epp.haMode' \
+    --set router.epp.autoscaling.enabled=true --set router.epp.crossReplica.enabled=true \
+    --set router.epp.flags.ha-enable-leader-election=true
+  # A setting that names one mode is read before the replica count and crossReplica, which name
+  # another, so a release mid-migration is never pointed at the wrong mode.
+  gke_legacy=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+  gke_sizing=(--set provider.name=gke --set provider.gke.preferredBackends.preferredReplicas=3
+              --set provider.gke.preferredBackends.defaultReplicas=2)
+  if [[ ${chart} == llm-d-router-gateway ]]; then
+    gke_legacy_message='replaces provider.gke.preferredBackends.enabled. Set router.epp.haMode=gke-preferred-backends with provider.name=gke and remove provider.gke.preferredBackends.enabled'
+    gke_sizing_message='preferredBackends.preferredReplicas or defaultReplicas above 1 sizes the EPP StatefulSet of router.epp.haMode=gke-preferred-backends, which no other mode renders. Set router.epp.haMode=gke-preferred-backends with provider.name=gke'
+  else
+    # The standalone chart renders no GCPBackendPolicy, so it has no mode to point these at.
+    gke_legacy_message='provider.gke.preferredBackends.enabled=true is not supported in the llm-d-router-standalone chart'
+    gke_sizing_message='preferredBackends.preferredReplicas or defaultReplicas above 1 is not supported in the llm-d-router-standalone chart'
+  fi
+  assert_rejected "${gke_legacy_message}" "${gke_legacy[@]}"
+  assert_rejected "${gke_legacy_message}" "${gke_legacy[@]}" --set router.epp.replicas=2
+  assert_rejected "${gke_legacy_message}" \
+    "${gke_legacy[@]}" --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p
+  assert_rejected "${gke_sizing_message}" "${gke_sizing[@]}"
+  # The superseded key is rejected with the mode it names set, so the upgrade that sets the mode
+  # leaves no stale key in the stored release values.
+  assert_rejected "${gke_legacy_message}" "${gke_legacy[@]}" --set router.epp.haMode=gke-preferred-backends
+  # The kind of the key is checked before any mode decides what it means.
+  for pb_enabled in yes 1 0; do
+    assert_rejected 'provider.gke.preferredBackends.enabled must be a boolean' \
+      --set provider.name=gke --set-string "provider.gke.preferredBackends.enabled=${pb_enabled}"
+    assert_rejected 'provider.gke.preferredBackends.enabled must be a boolean' \
+      --set provider.name=gke --set-string "provider.gke.preferredBackends.enabled=${pb_enabled}" \
+      --set router.epp.haMode=gke-preferred-backends
+    assert_rejected 'provider.gke.preferredBackends.enabled must be a boolean' \
+      --set provider.name=gke --set-string "provider.gke.preferredBackends.enabled=${pb_enabled}" \
+      --set router.epp.replicas=2
+  done
+  render --set provider.name=gke --set provider.gke.preferredBackends.enabled=false
+  pr_legacy=(--set router.proxy.priorityRouting.enabled=true)
+  pr_sizing=(--set router.proxy.priorityRouting.primaryReplicas=3
+             --set router.proxy.priorityRouting.standbyReplicas=2)
+  pr_disabled=(--set router.proxy.priorityRouting.enabled=false)
+  pr_mode=(--set router.epp.haMode=priority-routing)
+  if [[ ${chart} == llm-d-router-standalone ]]; then
+    # Only this chart renders the proxy that router.proxy.mode selects.
+    pr_legacy+=(--set router.proxy.mode=service)
+    pr_sizing+=(--set router.proxy.mode=service)
+    pr_disabled+=(--set router.proxy.mode=service)
+    pr_mode+=(--set router.proxy.mode=service)
+    pr_legacy_message='replaces router.proxy.priorityRouting.enabled. Set router.epp.haMode=priority-routing with router.proxy.mode=service and remove router.proxy.priorityRouting.enabled'
+    pr_sizing_message='priorityRouting.primaryReplicas or standbyReplicas above 1 sizes the EPP StatefulSet of router.epp.haMode=priority-routing, which no other mode renders. Set router.epp.haMode=priority-routing with router.proxy.mode=service'
+  else
+    # Only the standalone chart renders the Envoy proxy that selects the primary.
+    pr_legacy_message='router.proxy.priorityRouting.enabled=true is not supported in the llm-d-router-gateway chart'
+    pr_sizing_message='priorityRouting.primaryReplicas or standbyReplicas above 1 is not supported in the llm-d-router-gateway chart'
+  fi
+  assert_rejected "${pr_legacy_message}" "${pr_legacy[@]}"
+  assert_rejected "${pr_legacy_message}" "${pr_legacy[@]}" --set router.epp.replicas=2
+  assert_rejected "${pr_legacy_message}" \
+    "${pr_legacy[@]}" --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p
+  assert_rejected "${pr_sizing_message}" "${pr_sizing[@]}"
+  assert_rejected "${pr_legacy_message}" "${pr_legacy[@]}" --set router.epp.haMode=priority-routing
+  for pr_enabled in yes 1 0; do
+    assert_rejected 'router.proxy.priorityRouting.enabled must be a boolean' \
+      --set-string "router.proxy.priorityRouting.enabled=${pr_enabled}"
+    assert_rejected 'router.proxy.priorityRouting.enabled must be a boolean' \
+      --set-string "router.proxy.priorityRouting.enabled=${pr_enabled}" "${pr_mode[@]}"
+    assert_rejected 'router.proxy.priorityRouting.enabled must be a boolean' \
+      --set-string "router.proxy.priorityRouting.enabled=${pr_enabled}" --set router.epp.replicas=2
+  done
+  render "${pr_disabled[@]}"
+  # A mode renders only where it can deliver the topology it names.
+  if [[ ${chart} == llm-d-router-gateway ]]; then
+    assert_rejected 'router.epp.haMode=gke-preferred-backends requires provider.name=gke' \
+      --set router.epp.haMode=gke-preferred-backends
+    render --set provider.name=GKE --set router.epp.haMode=gke-preferred-backends
+  else
+    assert_rejected 'router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart' \
+      --set router.epp.haMode=gke-preferred-backends
+    assert_rejected 'router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart' \
+      --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
+    assert_rejected 'router.epp.haMode=priority-routing requires router.proxy.proxyType=envoy' \
+      --set router.epp.haMode=priority-routing --set router.proxy.mode=service \
+      --set router.proxy.proxyType=agentgateway --set router.inferencePool.create=false
+    assert_rejected 'router.epp.haMode=priority-routing requires router.proxy.mode=service' \
+      --set router.epp.haMode=priority-routing
+  fi
+  # Each StatefulSet mode sizes itself, and its own fields are the only size it takes.
+  if [[ ${chart} == llm-d-router-gateway ]]; then
+    sts_mode=(--set provider.name=gke --set router.epp.haMode=gke-preferred-backends)
+    sts_primary=provider.gke.preferredBackends.preferredReplicas
+    sts_standby=provider.gke.preferredBackends.defaultReplicas
+    assert_rejected 'router.epp.haMode=priority-routing is supported only in the llm-d-router-standalone chart' \
+      --set router.epp.haMode=priority-routing
+  else
+    sts_mode=(--set router.inferencePool.create=false --set router.proxy.mode=service
+              --set router.epp.haMode=priority-routing)
+    sts_primary=router.proxy.priorityRouting.primaryReplicas
+    sts_standby=router.proxy.priorityRouting.standbyReplicas
+  fi
+  render "${sts_mode[@]}"
+  render "${sts_mode[@]}" --set router.epp.replicas=1
+  "${YQ}" -n 'setpath(["router","epp","replicas"]; null)' > "${TEMP_DIR}/epp-null.yaml"
+  render "${sts_mode[@]}" -f "${TEMP_DIR}/epp-null.yaml"
+  # default reads 0 as absent, and int reads 1.5 and true as 1, so the raw value reaches the check.
+  for sts_replicas in 0 2 -1 true; do
+    assert_rejected "router.epp.replicas=${sts_replicas} does not size the EPP StatefulSet" \
+      "${sts_mode[@]}" --set "router.epp.replicas=${sts_replicas}"
+  done
+  for sts_replicas in 1.5 abc; do
+    assert_rejected "router.epp.replicas=${sts_replicas} does not size the EPP StatefulSet" \
+      "${sts_mode[@]}" --set-string "router.epp.replicas=${sts_replicas}"
+  done
+  "${YQ}" -n 'setpath(["router","epp","replicas"]; 1.5)' > "${TEMP_DIR}/epp-float.yaml"
+  assert_rejected 'router.epp.replicas=1.5 does not size the EPP StatefulSet' \
+    "${sts_mode[@]}" -f "${TEMP_DIR}/epp-float.yaml"
+  assert_rejected 'ha-enable-leader-election=true contradicts router.epp.haMode' \
+    "${sts_mode[@]}" --set router.epp.flags.ha-enable-leader-election=true
+  for sts_count in 0 -1 abc 1.5; do
+    for sts_field in "${sts_primary}" "${sts_standby}"; do
+      assert_rejected "${sts_field} must be a whole number of at least 1" \
+        "${sts_mode[@]}" --set-string "${sts_field}=${sts_count}"
+    done
+  done
+  # A values file carries a real YAML float, which reads as the integer below it: 1.5 would size
+  # the StatefulSet as 1 without the check on the kind of the value.
+  for sts_field in "${sts_primary}" "${sts_standby}"; do
+    "${YQ}" -n "setpath(\"${sts_field}\" | split(\".\"); 1.5)" > "${TEMP_DIR}/float.yaml"
+    assert_rejected "${sts_field} must be a whole number of at least 1" \
+      "${sts_mode[@]}" -f "${TEMP_DIR}/float.yaml"
+  done
+  render "${sts_mode[@]}" --set "${sts_primary}=2" --set "${sts_standby}=3"
+  # A mode that renders no StatefulSet still reads the sizing fields, to decide whether the release
+  # carries a size that no other mode delivers, so a count that is not one reaches the check there.
+  for sizing_field in router.proxy.priorityRouting.primaryReplicas router.proxy.priorityRouting.standbyReplicas \
+    provider.gke.preferredBackends.preferredReplicas provider.gke.preferredBackends.defaultReplicas; do
+    for sizing_count in 0 1.5; do
+      if [[ ${chart} == llm-d-router-gateway && ${sizing_field} == router.proxy.* ]]; then
+        # This chart renders no proxy, so it takes no count for these and names the key instead.
+        assert_rejected "${sizing_field}=\"${sizing_count}\" is not supported in the llm-d-router-gateway chart" \
+          --set-string "${sizing_field}=${sizing_count}"
+      else
+        assert_rejected "${sizing_field} must be a whole number of at least 1" \
+          --set-string "${sizing_field}=${sizing_count}"
+      fi
+    done
+  done
+  # default reads false and 0 as absent, so the kind of haMode is checked before its value.
+  for ha_mode in true false 3 0 invalid; do
+    assert_rejected 'router.epp.haMode must be one of' --set "router.epp.haMode=${ha_mode}"
+  done
+  render --set-string router.epp.haMode=""
+  if [[ ${chart} == llm-d-router-standalone ]]; then
+    # A per-role EPP is reached through its own discovery Service, so neither StatefulSet mode
+    # applies to one. router.epp.haMode is per-role overridable, so the role context checks it too.
+    per_role=(--set router.inferencePool.create=false --set router.proxy.mode=service
+              --set router.proxy.failOpen=false --set router.coordinator.enabled=true
+              --set router.callerAuth.secretName=caller-auth
+              --set router.epp.flags.allow-experimental-plugins=true
+              --set router.coordinator.eppTopology=perRole)
+    assert_rejected 'router.epp.haMode=gke-preferred-backends is not supported for the decode EPP of router.coordinator.eppTopology=perRole' \
+      "${per_role[@]}" --set router.coordinator.roles.decode.epp.haMode=gke-preferred-backends
+    assert_rejected 'router.epp.haMode=priority-routing is not supported for the decode EPP of router.coordinator.eppTopology=perRole' \
+      "${per_role[@]}" --set router.coordinator.roles.decode.epp.haMode=priority-routing
+    assert_rejected 'eppTopology=perRole does not support router.epp.haMode=gke-preferred-backends' \
+      "${per_role[@]}" --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
+    assert_rejected 'router.epp.replicas=2 requires an explicit router.epp.haMode' \
+      "${per_role[@]}" --set router.coordinator.roles.decode.epp.replicas=2
+    render "${per_role[@]}" --set router.coordinator.roles.decode.epp.haMode=all-active \
+      --set router.coordinator.roles.decode.epp.replicas=2
   fi
 
   # Verify P2P active-active configuration.
   p2p=(--set router.epp.crossReplica.enabled=true
        --set router.epp.crossReplica.type=p2p
+       --set router.epp.haMode=all-active
        --set router.epp.replicas=3)
   render "${p2p[@]}" --set router.epp.crossReplica.redis.passwordSecretRef.name=stale-secret --set router.epp.crossReplica.redis.passwordSecretRef.key=password
   assert_yaml "${deployment}" '.spec.replicas == 3 and .spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0 and .spec.strategy.rollingUpdate.maxSurge == 1'
@@ -253,27 +469,23 @@ EOF
   done
 
   # Verify Mode 2 (hot standby + state sync): leader-elected with P2P and Redis.
-  for le_flag in "--set router.epp.haMode=leader-elected" "--set router.epp.flags.ha-enable-leader-election=true"; do
-    # shellcheck disable=SC2086
-    render "${p2p[@]}" --set router.epp.replicas=2 ${le_flag}
-    assert_yaml "${deployment}" '.spec.replicas == 2 and .spec.strategy.type == "Recreate"'
-    assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=true", "--allow-experimental-plugins=true"])'
-    assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election") | .kind == "Role"'
-    assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election-binding") | .kind == "RoleBinding"'
-    "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
-    assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | .parameters.includeNotReady == true'
+  render "${p2p[@]}" --set router.epp.replicas=2 --set router.epp.haMode=leader-elected
+  assert_yaml "${deployment}" '.spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+  assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=true", "--allow-experimental-plugins=true"])'
+  assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election") | .kind == "Role"'
+  assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election-binding") | .kind == "RoleBinding"'
+  "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
+  assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | .parameters.includeNotReady == true'
 
-    # shellcheck disable=SC2086
-    render "${sync[@]}" --set router.epp.replicas=2 ${le_flag}
-    assert_yaml "${deployment}" '.spec.replicas == 2 and .spec.strategy.type == "Recreate"'
-    assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=true", "--allow-experimental-plugins=true"])'
-    assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election") | .kind == "Role"'
-    assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "redis-syncer") | .parameters.address == "redis.example:6379"'
-  done
+  render "${sync[@]}" --set router.epp.replicas=2 --set router.epp.haMode=leader-elected
+  assert_yaml "${deployment}" '.spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+  assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=true", "--allow-experimental-plugins=true"])'
+  assert_yaml "${output}" 'select(.metadata.name == "sync-test-epp-leader-election") | .kind == "Role"'
+  assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "redis-syncer") | .parameters.address == "redis.example:6379"'
 
   # Verify Mode 2 (hot standby + state sync): StatefulSet topologies (priorityRouting / GKE preferredBackends).
   if [[ ${chart} == llm-d-router-gateway ]]; then
-    render "${p2p[@]}" --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+    render "${p2p[@]}" --set provider.name=gke --set router.epp.haMode=gke-preferred-backends --set router.epp.replicas=1
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2'
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "p2p") | .containerPort == 9005'
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .env[] | select(.name == "POD_IP") | .valueFrom.fieldRef.fieldPath == "status.podIP"'
@@ -281,11 +493,11 @@ EOF
     "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-discovery" or .kind == "Deployment")' "${output}" > "${TEMP_DIR}/unexpected-gke.yaml"
     test ! -s "${TEMP_DIR}/unexpected-gke.yaml"
 
-    render "${sync[@]}" --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+    render "${sync[@]}" --set provider.name=gke --set router.epp.haMode=gke-preferred-backends --set router.epp.replicas=1
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2'
     assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "redis-syncer") | .parameters.address == "redis.example:6379"'
   else
-    render "${p2p[@]}" --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
+    render "${p2p[@]}" --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.haMode=priority-routing --set router.epp.replicas=1
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2'
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--allow-experimental-plugins=true"])'
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "p2p") | .containerPort == 9005'
@@ -294,7 +506,7 @@ EOF
     "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-discovery")' "${output}" > "${TEMP_DIR}/unexpected-pr.yaml"
     test ! -s "${TEMP_DIR}/unexpected-pr.yaml"
 
-    render "${sync[@]}" --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
+    render "${sync[@]}" --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.haMode=priority-routing --set router.epp.replicas=1
     assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2'
     assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "redis-syncer") | .parameters.address == "redis.example:6379"'
     "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-discovery")' "${output}" > "${TEMP_DIR}/unexpected-pr-redis.yaml"
@@ -321,7 +533,7 @@ EOF
   assert_rejected 'already configures k8s-peer-discovery' "${p2p[@]}" --set router.epp.sharedPlugins.k8s-peer-discovery.type=k8s-peer-discovery
 
   # Verify P2P negative validations.
-  assert_rejected 'router.epp.crossReplica.type must be' --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=invalid
+  assert_rejected 'router.epp.crossReplica.type must be' --set router.epp.haMode=all-active --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=invalid
   for bad_port in 0 65536 abc -1; do
     assert_rejected 'router.epp.crossReplica.p2p.port must be' "${p2p[@]}" --set "router.epp.crossReplica.p2p.port=${bad_port}"
   done
@@ -400,10 +612,10 @@ chart_path="${SCRIPT_ROOT}/config/charts/llm-d-router-standalone"
 args=(--set router.modelServers.matchLabels.app=llm-instance-gateway
       --set router.inferencePool.create=false --set router.proxy.mode=service)
 
-render --set router.epp.replicas=3
+render --set router.epp.haMode=all-active --set router.epp.replicas=3
 "${YQ}" -o=json 'select(.kind == "Service" and .metadata.name == "sync-test-epp") | .spec' "${output}" > "${TEMP_DIR}/service-before.json"
 
-for mode in redis redis-single p2p p2p-single all-active all-active-single flag autoscaling; do
+for mode in redis redis-single p2p p2p-single all-active all-active-single autoscaling; do
   case "${mode}" in
     redis) mode_args=("${sync[@]}") ;;
     redis-single) mode_args=("${sync[@]}" --set router.epp.replicas=1) ;;
@@ -411,8 +623,7 @@ for mode in redis redis-single p2p p2p-single all-active all-active-single flag 
     p2p-single) mode_args=("${p2p[@]}" --set router.epp.replicas=1) ;;
     all-active) mode_args=(--set router.epp.replicas=3 --set router.epp.haMode=all-active) ;;
     all-active-single) mode_args=(--set router.epp.replicas=1 --set router.epp.haMode=all-active) ;;
-    flag) mode_args=(--set router.epp.replicas=3 --set router.epp.flags.ha-enable-leader-election=false) ;;
-    autoscaling) mode_args=(--set router.epp.autoscaling.enabled=true) ;;
+    autoscaling) mode_args=(--set router.epp.haMode=all-active --set router.epp.autoscaling.enabled=true) ;;
   esac
   render "${mode_args[@]}"
   assert_yaml "${deployment}" '.spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0'
@@ -435,25 +646,26 @@ assert_rejected 'health-checking must be a boolean' "${sync[@]}" --set-string ro
 render "${sync[@]}" --namespace routing --set router.clusterDomain=example.internal
 assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp-discovery.routing.svc.example.internal"'
 
-for mode in default leader flag single single-flag-off sidecar disabled priority gke agentgateway p2p-leader p2p-priority; do
+assert_rejected 'router.epp.haMode=gke-preferred-backends is supported only in the llm-d-router-gateway chart' \
+  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends \
+  --set router.epp.flags.ha-enable-leader-election=false
+
+for mode in default leader single sidecar disabled priority agentgateway p2p-leader p2p-priority; do
   case "${mode}" in
-    default) mode_args=(--set router.epp.replicas=3) ;;
-    leader) mode_args=(--set router.epp.haMode=leader-elected) ;;
-    flag) mode_args=(--set router.epp.flags.ha-enable-leader-election=true) ;;
+    default) mode_args=(--set router.epp.haMode=none) ;;
+    leader) mode_args=(--set router.epp.haMode=leader-elected --set router.epp.replicas=3) ;;
     single) mode_args=(--set router.epp.replicas=1) ;;
-    single-flag-off) mode_args=(--set router.epp.replicas=1 --set-string router.epp.flags.ha-enable-leader-election=False) ;;
     sidecar) mode_args=("${sync[@]}" --set router.proxy.mode=sidecar) ;;
     disabled) mode_args=("${sync[@]}" --set router.proxy.mode=sidecar --set router.proxy.enabled=false) ;;
-    priority) mode_args=(--set router.proxy.priorityRouting.enabled=true) ;;
-    gke) mode_args=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true --set router.epp.flags.ha-enable-leader-election=false) ;;
+    priority) mode_args=(--set router.epp.haMode=priority-routing) ;;
     agentgateway) mode_args=("${sync[@]}" --set router.proxy.proxyType=agentgateway) ;;
     p2p-leader) mode_args=("${p2p[@]}" --set router.epp.replicas=2 --set router.epp.haMode=leader-elected) ;;
-    p2p-priority) mode_args=("${p2p[@]}" --set router.proxy.priorityRouting.enabled=true) ;;
+    p2p-priority) mode_args=("${p2p[@]}" --set router.epp.haMode=priority-routing --set router.epp.replicas=1) ;;
   esac
   render "${mode_args[@]}"
   "${YQ}" eval-all -e '[select(.kind == "Service" and .metadata.name == "sync-test-epp-discovery")] | length == 0' "${output}" > /dev/null
   case "${mode}" in
-    default|leader|flag|single|single-flag-off|gke|p2p-leader)
+    default|leader|single|p2p-leader)
       assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.connect_timeout == "86400s" and (has("dns_refresh_rate") | not) and (has("ignore_health_on_host_removal") | not) and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp.default.svc.cluster.local")'
       ;;
     priority|p2p-priority)

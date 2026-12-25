@@ -1,8 +1,14 @@
 {{- define "llm-d-epp.service" -}}
 {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
 {{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
+{{- /*
+In the standalone chart router.extraServicePorts reach the proxy, which answers on its
+own Service in service mode, and on none at all for a per-role EPP.
+*/ -}}
+{{- $eppRole := (.Values.router.coordinator | default dict).eppRole -}}
+{{- $extraPortsOnEPP := not (and (eq (include "llm-d-router.isStandaloneChart" .) "true") (or $eppRole (eq (include "llm-d-router.proxyMode" .) "service"))) -}}
 {{- if $gkePB.enabled }}
-{{- $preferredReplicas := $gkePB.preferredReplicas | default 1 | int }}
+{{- $preferredReplicas := include "llm-d-router.gkePreferredBackends.preferredReplicas" . | int }}
 {{- $totalReplicas := include "llm-d-router.gkePreferredBackends.totalReplicas" . | int }}
 {{- range $i := untilStep 0 (int $totalReplicas) 1 }}
 {{- $serviceName := printf "%s-preferred-%d" (include "llm-d-router.name" $) (int $i) }}
@@ -62,8 +68,10 @@ spec:
     - name: http-metrics
       protocol: TCP
       port: {{ include "llm-d-router.epp.metricsPort" . }}
+    {{- if $extraPortsOnEPP }}
     {{- with .Values.router.extraServicePorts }}
     {{- . | toYaml | nindent 4 }}
+    {{- end }}
     {{- end }}
   type: ClusterIP
 {{- $discoveryServiceName := include "llm-d-router.proxy.discoveryServiceName" . }}

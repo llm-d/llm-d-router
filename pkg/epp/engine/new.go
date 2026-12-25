@@ -31,6 +31,7 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -188,6 +189,18 @@ type discoveryAssembly struct {
 	objectivePriorities map[int]struct{}
 }
 
+func (da discoveryAssembly) withObjectivesFile(path string) (discoveryAssembly, error) {
+	if path == "" {
+		return da, nil
+	}
+	priorities, err := LoadObjectivesFile(path, da.datastore)
+	if err != nil {
+		return discoveryAssembly{}, fmt.Errorf("failed to load objectives file %q: %w", path, err)
+	}
+	da.objectivePriorities = priorities
+	return da, nil
+}
+
 func assembleKubernetesFlagDiscovery(
 	ctx context.Context,
 	cfg *Config,
@@ -195,7 +208,12 @@ func assembleKubernetesFlagDiscovery(
 	k8sDisc KubernetesDiscovery,
 ) (discoveryAssembly, error) {
 	gknn := k8sDisc.PoolGKNN()
-	startCrdReconcilers := k8sDisc.TypedName().Type == k8sdiscovery.InferencePoolPluginType
+	discoveryType := k8sDisc.TypedName().Type
+	// WithEndpointDiscovery bypasses SelectDiscovery's flag checks.
+	if cfg.ObjectivesFile != "" && discoveryType != k8sdiscovery.StaticSelectorPluginType {
+		return discoveryAssembly{}, errUnsupportedObjectivesFile
+	}
+	startCrdReconcilers := discoveryType == k8sdiscovery.InferencePoolPluginType
 	ds, err := setupDatastore(ctx, dlRuntime, startCrdReconcilers,
 		gknn.Namespace, gknn.Name, cfg.EndpointSelector, cfg.EndpointTargetPorts)
 	if err != nil {
@@ -207,7 +225,7 @@ func assembleKubernetesFlagDiscovery(
 		gknn:           gknn,
 		datastore:      ds,
 		extraDiscovery: k8sDisc,
-	}, nil
+	}.withObjectivesFile(cfg.ObjectivesFile)
 }
 
 func assembleNonK8sDiscovery(
@@ -218,18 +236,13 @@ func assembleNonK8sDiscovery(
 ) (discoveryAssembly, error) {
 	gknn := defaultPoolGKNN(cfg.PoolNamespace, cfg.PoolName)
 	ds := datastore.NewDatastore(ctx, dlRuntime).WithEndpointPool(datalayer.NewEndpointPool(gknn.Namespace, gknn.Name))
-	priorities, err := LoadObjectivesFile(cfg.ObjectivesFile, ds)
-	if err != nil {
-		return discoveryAssembly{}, fmt.Errorf("failed to load objectives file %q: %w", cfg.ObjectivesFile, err)
-	}
 	return discoveryAssembly{
 		mode:                RunModeNonK8s,
 		gknn:                gknn,
 		datastore:           ds,
 		extraDiscovery:      extraDiscovery,
 		configuredDiscovery: true,
-		objectivePriorities: priorities,
-	}, nil
+	}.withObjectivesFile(cfg.ObjectivesFile)
 }
 
 func assembleDiscovery(
@@ -308,6 +321,78 @@ func assembleDiscovery(
 	return assembleKubernetesFlagDiscovery(ctx, cfg, dlRuntime, k8sDisc)
 }
 
+type checkedConfig struct {
+	eppConfig            *config.Config
+	handle               fwkplugin.Handle
+	requestControlConfig *requestcontrol.Config
+	endpointDiscovery    fwkdl.EndpointDiscovery
+}
+
+// instantiateAndCheckConfig instantiates the configured plugins and runs every
+// check that follows instantiation. New and ValidateConfig both call it, so a
+// check added here applies to a real start and to offline validation.
+func instantiateAndCheckConfig(
+	ctx context.Context,
+	cfg *Config,
+	rawConfig *configapiv1.EndpointPickerConfig,
+	dlRuntime *datalayer.Runtime,
+	da discoveryAssembly,
+	o *newOptions,
+	logger logr.Logger,
+) (*checkedConfig, error) {
+	eppConfig, handle, rcCfg, err := InstantiateConfig(ctx, rawConfig, da.datastore, dlRuntime, cfg.RefreshMetricsInterval, o.requestControlConfig, da.extraDiscovery)
+	if err != nil {
+		return nil, err
+	}
+
+	disc := o.endpointDiscovery
+	if disc == nil {
+		if da.configuredDiscovery {
+			disc, err = ResolveEndpointDiscovery(handle, rawConfig)
+			if err != nil {
+				return nil, fmt.Errorf("failed to resolve discovery plugin: %w", err)
+			}
+		} else {
+			disc = da.extraDiscovery
+		}
+	}
+	if da.mode == RunModeK8s {
+		var fcSyncer fwkplugin.Plugin
+		if eppConfig.FlowControlConfig != nil {
+			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
+		}
+		if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
+			return nil, err
+		}
+	}
+	if da.mode == RunModeNonK8s {
+		if err := rejectPeerConsumer(handle, eppConfig); err != nil {
+			return nil, err
+		}
+	}
+
+	if eppConfig.SchedulerConfig == nil {
+		return nil, ErrSchedulerConfigMissing
+	}
+	if err := fwkplugin.ValidatePluginStability(handle, cfg.AllowExperimentalPlugins); err != nil {
+		return nil, fmt.Errorf("plugin stability validation failed: %w", err)
+	}
+	if err := dlRuntime.Configure(eppConfig.DataConfig, logger); err != nil {
+		return nil, fmt.Errorf("failed to configure datalayer: %w", err)
+	}
+	if da.mode == RunModeK8s && da.configuredDiscovery && o.endpointDiscovery == nil {
+		if err := CheckKubernetesDiscoveryNotificationSource(dlRuntime, disc); err != nil {
+			return nil, err
+		}
+	}
+	return &checkedConfig{
+		eppConfig:            eppConfig,
+		handle:               handle,
+		requestControlConfig: rcCfg,
+		endpointDiscovery:    disc,
+	}, nil
+}
+
 // New loads and validates configuration, instantiates plugins, configures the
 // data layer, builds admission control and the director, and returns an Engine.
 // New starts no listeners and builds no controller manager. In Kubernetes mode,
@@ -364,42 +449,11 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 
 	cfg.ApplyProcessSettings()
 
-	eppConfig, handle, rcCfg, err := InstantiateConfig(ctx, rawConfig, da.datastore, dlRuntime, cfg.RefreshMetricsInterval, o.requestControlConfig, da.extraDiscovery)
+	checked, err := instantiateAndCheckConfig(ctx, &cfg, rawConfig, dlRuntime, da, &o, logger)
 	if err != nil {
 		return nil, err
 	}
-
-	disc := o.endpointDiscovery
-	if disc == nil {
-		if da.configuredDiscovery {
-			disc, err = ResolveEndpointDiscovery(handle, rawConfig)
-			if err != nil {
-				return nil, fmt.Errorf("failed to resolve discovery plugin: %w", err)
-			}
-		} else {
-			disc = da.extraDiscovery
-		}
-	}
-	if da.mode == RunModeNonK8s {
-		if err := rejectPeerConsumer(handle, eppConfig); err != nil {
-			return nil, err
-		}
-	}
-
-	if eppConfig.SchedulerConfig == nil {
-		return nil, ErrSchedulerConfigMissing
-	}
-	if err := fwkplugin.ValidatePluginStability(handle, cfg.AllowExperimentalPlugins); err != nil {
-		return nil, fmt.Errorf("plugin stability validation failed: %w", err)
-	}
-	if err := dlRuntime.Configure(eppConfig.DataConfig, logger); err != nil {
-		return nil, fmt.Errorf("failed to configure datalayer: %w", err)
-	}
-	if da.mode == RunModeK8s && da.configuredDiscovery && o.endpointDiscovery == nil {
-		if err := CheckKubernetesDiscoveryNotificationSource(dlRuntime, disc); err != nil {
-			return nil, err
-		}
-	}
+	eppConfig, handle, rcCfg, disc := checked.eppConfig, checked.handle, checked.requestControlConfig, checked.endpointDiscovery
 	logger.Info("parsed config", "scheduler-config", eppConfig.SchedulerConfig)
 	scheduler, reloadable := NewRuntimeScheduler(cfg.WatchConfigFile,
 		scheduling.NewSchedulerWithConfig(eppConfig.SchedulerConfig).WithDecisionRecorder(o.decisionRecorder))
@@ -490,8 +544,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 }
 
 // ValidateConfig runs the configuration checks of a real start against an
-// empty datastore: discovery selection, the objectives file in non-Kubernetes
-// mode, plugin instantiation, endpoint and peer discovery resolution, plugin
+// empty datastore: discovery selection, the optional objectives file,
+// plugin instantiation, endpoint and peer discovery resolution, plugin
 // stability, data layer configuration, and scheduler presence. It requires no
 // Kubernetes cluster, modifies no process-wide settings, and starts no servers
 // or data sources.
@@ -532,44 +586,6 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 		return err
 	}
 
-	eppConfig, handle, _, err := InstantiateConfig(ctx, rawConfig, da.datastore, dlRuntime, cfg.RefreshMetricsInterval, o.requestControlConfig, da.extraDiscovery)
-	if err != nil {
-		return err
-	}
-	disc := o.endpointDiscovery
-	if disc == nil && da.configuredDiscovery {
-		disc, err = ResolveEndpointDiscovery(handle, rawConfig)
-		if err != nil {
-			return fmt.Errorf("failed to resolve discovery plugin: %w", err)
-		}
-	}
-	if da.mode == RunModeK8s {
-		var fcSyncer fwkplugin.Plugin
-		if eppConfig.FlowControlConfig != nil && eppConfig.FlowControlConfig.CrossReplica.Syncer != nil {
-			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
-		}
-		if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
-			return err
-		}
-	}
-	if da.mode == RunModeNonK8s {
-		if err := rejectPeerConsumer(handle, eppConfig); err != nil {
-			return err
-		}
-	}
-	if err := fwkplugin.ValidatePluginStability(handle, cfg.AllowExperimentalPlugins); err != nil {
-		return err
-	}
-	if err := dlRuntime.Configure(eppConfig.DataConfig, logger); err != nil {
-		return fmt.Errorf("failed to configure datalayer: %w", err)
-	}
-	if da.mode == RunModeK8s && da.configuredDiscovery && o.endpointDiscovery == nil {
-		if err := CheckKubernetesDiscoveryNotificationSource(dlRuntime, disc); err != nil {
-			return err
-		}
-	}
-	if eppConfig.SchedulerConfig == nil {
-		return ErrSchedulerConfigMissing
-	}
-	return nil
+	_, err = instantiateAndCheckConfig(ctx, &cfg, rawConfig, dlRuntime, da, &o, logger)
+	return err
 }

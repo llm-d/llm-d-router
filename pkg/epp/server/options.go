@@ -33,7 +33,6 @@ import (
 	"github.com/spf13/pflag"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/leaderelection"
 	ctrl "sigs.k8s.io/controller-runtime"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -323,7 +322,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&opts.ConfigFile, "config-file", opts.ConfigFile, "The path to the configuration file.")
 	fs.StringVar(&opts.ConfigText, "config-text", opts.ConfigText, "The configuration specified as text, in lieu of a file.")
 	fs.StringVar(&opts.ObjectivesFile, "objectives-file", opts.ObjectivesFile,
-		"YAML file of objectives (name, priority) loaded at startup. File-discovery mode only.")
+		"YAML file of objectives (name, priority) loaded at startup with file discovery or --endpoint-selector.")
 	fs.BoolVar(&opts.WatchConfigFile, "watch-config-file", opts.WatchConfigFile, "Watches --config-file and reloads supported scheduling profile changes.")
 	fs.StringSliceVar(&opts.FeatureGates, "feature-gates", opts.FeatureGates,
 		"Comma-separated list of feature gates to enable or disable, in kubelet style "+
@@ -344,7 +343,7 @@ func (opts *Options) Complete() error {
 		opts.EndpointSelector = selector
 	}
 
-	opts.EndpointTargetPorts = removeDuplicatePorts(opts.EndpointTargetPorts)
+	opts.EndpointTargetPorts = engine.RemoveDuplicatePorts(opts.EndpointTargetPorts)
 
 	if opts.GRPCMaxRecvMsgSizeStr != "" {
 		s := engine.SanitizeSizeString(opts.GRPCMaxRecvMsgSizeStr)
@@ -576,19 +575,6 @@ func (opts *Options) Validate() error {
 
 	// Validate logging options.
 	return opts.LoggingOptions.Validate()
-}
-
-func removeDuplicatePorts(ports []int) []int {
-	seen := sets.NewInt()
-	unique := make([]int, 0, len(ports))
-
-	for _, val := range ports {
-		if !seen.Has(val) {
-			unique = append(unique, val)
-			seen.Insert(val)
-		}
-	}
-	return unique
 }
 
 // TLSMinVersionValue returns the parsed uint16 TLS min version.

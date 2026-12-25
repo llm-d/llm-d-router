@@ -117,9 +117,9 @@ func (m orderedMap) EncodeMsgpack(enc *msgpack.Encoder) error {
 
 func TestParseMessage_SkippedFields(t *testing.T) {
 	hashes, tokens := []uint64{1}, []uint32{2}
-	lookahead := orderedMap{
+	chunked := orderedMap{
 		"type", "BlockStored", "block_hashes", hashes, "token_ids", tokens, "block_size", 1,
-		"lookahead_token_ids", [][]uint32{{3}},
+		"chunk_size", 64,
 	}
 
 	for _, tc := range []struct {
@@ -131,17 +131,17 @@ func TestParseMessage_SkippedFields(t *testing.T) {
 		{
 			name:   "vllm_counts_each_event",
 			engine: kvevents.EngineTypeVLLM,
-			events: []any{lookahead, lookahead},
-			want:   map[kvevents.EventField]int{{Event: kvevents.EventTypeBlockStored, Name: "lookahead_token_ids"}: 2},
+			events: []any{chunked, chunked},
+			want:   map[kvevents.EventField]int{{Event: kvevents.EventTypeBlockStored, Name: "chunk_size"}: 2},
 		},
 		{
 			name:   "vllm_field_before_tag",
 			engine: kvevents.EngineTypeVLLM,
 			events: []any{orderedMap{
-				"lookahead_token_ids", [][]uint32{{3}},
+				"chunk_size", 64,
 				"block_hashes", hashes, "token_ids", tokens, "block_size", 1, "type", "BlockStored",
 			}},
-			want: map[kvevents.EventField]int{{Event: kvevents.EventTypeBlockStored, Name: "lookahead_token_ids"}: 1},
+			want: map[kvevents.EventField]int{{Event: kvevents.EventTypeBlockStored, Name: "chunk_size"}: 1},
 		},
 		{
 			name:   "vllm_field_read_only_on_another_event",

@@ -259,6 +259,9 @@ func (p *PrefixCacheMatchInfo) WithCachedTokens(tokens int) *PrefixCacheMatchInf
 	return p
 }
 
+// HasCachedTokens reports whether the producer supplied a token estimate, including zero.
+func (p *PrefixCacheMatchInfo) HasCachedTokens() bool { return p.hasCachedTokens }
+
 // CachedTokens returns the producer's estimate, or the unweighted block count
 // in tokens when the producer supplies only block counts.
 func (p *PrefixCacheMatchInfo) CachedTokens() int {

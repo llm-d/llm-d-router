@@ -552,14 +552,15 @@ The plugin fails at startup (before `Start` returns an error) if:
 With any configured discovery plugin the EPP serves no `InferencePool`, so
 the features that target an `InferencePool` are inactive. This applies to
 Kubernetes-backed discovery plugins such as `endpointslice-discovery` too:
-they run under the controller manager, but with these reconcilers off. `--objectives-file` is supported only with
-cluster-free discovery plugins such as `file-discovery`:
+they run under the controller manager, but with these reconcilers off.
 
 - **`InferenceModelRewrite`** (model name rewriting for traffic split or
   canary). The reconciler is not started; `ds.ModelRewriteGet` returns nil
   for every request. There is no file-mode equivalent today.
 - **`InferenceObjective`** (per-request SLO objectives). The reconciler is
-  not started. Without `--objectives-file`, objective lookups return nil
+  not started. The EPP accepts `--objectives-file` with `--endpoint-selector`
+  or a cluster-free discovery plugin such as `file-discovery`.
+  Without `--objectives-file`, objective lookups return nil
   and every request gets priority 0. With it, objectives are loaded from
   the file once at startup:
 
@@ -574,9 +575,8 @@ cluster-free discovery plugins such as `file-discovery`:
 
   - The `x-llm-d-inference-objective` header value must equal an
     objective's `name`. Any other value runs at priority 0 without an error.
-  - Every objective applies to this EPP; pool targeting is not evaluated.
-    In Kubernetes mode an objective that does not target the served pool
-    is dropped.
+  - Every objective in the file applies to this EPP. With `InferencePool`
+    discovery, the reconciler drops objectives that do not target the served pool.
   - With the `flowControl` feature gate, a band is provisioned for each
     priority before the EPP serves. With the gate off there are no bands,
     but priority < 0 is still sheddable under the legacy admission

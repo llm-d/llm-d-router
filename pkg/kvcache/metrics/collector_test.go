@@ -110,7 +110,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 	KVEventStoresSkipped.WithLabelValues("sliding_window", "unsupported_cache_kind").Inc()
 	KVEventRemovalsSkipped.WithLabelValues("sliding_window", "unsupported_cache_kind").Inc()
 	KVEventUnknownTagsSkipped.WithLabelValues("BlockInactive").Inc()
-	RecordUnknownFieldsSkipped("BlockStored", "lookahead_token_ids", 1)
+	RecordUnknownFieldsSkipped("BlockStored", "chunk_size", 1)
 	RecordUnweightedTierStore("nvme")
 	PoolQueueDepth.Set(3)
 	PoolCapacity.Set(4)

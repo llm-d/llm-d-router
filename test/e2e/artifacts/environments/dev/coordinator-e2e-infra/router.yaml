@@ -25,6 +25,11 @@ spec:
         args:
         - --config
         - /etc/router/router.yaml
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
         ports:
         - name: http
           containerPort: 8080

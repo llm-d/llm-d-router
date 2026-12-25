@@ -2484,6 +2484,49 @@ func TestAllBlocksCleared_Dispatch(t *testing.T) {
 	}
 }
 
+// TestAllBlocksCleared_NamedTier verifies AllBlocksCleared with a device tier
+// drops the pod's entries and reference counts on that tier and keeps both on
+// its other tiers.
+func TestAllBlocksCleared_NamedTier(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 16)
+	tokens := makeTokens(64)
+	engineKeys := makeEngineKeys(4, 700)
+	canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+
+	store := func(tier string) GenericEvent {
+		return &BlockStoredEvent{BlockHashes: engineKeys, Tokens: tokens, DeviceTier: tier}
+	}
+	remove := func(tier string) GenericEvent {
+		return &BlockRemovedEvent{BlockHashes: engineKeys, DeviceTier: tier}
+	}
+	steps := []struct {
+		name   string
+		events []GenericEvent
+		want   []string // tiers holding every block
+	}{
+		{"duplicate stores on two tiers", []GenericEvent{store("GPU"), store("GPU"), store("CPU"), store("CPU")}, []string{"gpu", "cpu"}},
+		{"clear of one tier", []GenericEvent{&AllBlocksClearedEvent{DeviceTier: "GPU"}}, []string{"cpu"}},
+		{"store on the cleared tier", []GenericEvent{store("GPU")}, []string{"gpu", "cpu"}},
+		{"one remove on the cleared tier", []GenericEvent{remove("GPU")}, []string{"cpu"}},
+		{"first of two removes on the kept tier", []GenericEvent{remove("CPU")}, []string{"cpu"}},
+		{"second remove on the kept tier", []GenericEvent{remove("CPU")}, nil},
+	}
+	for _, step := range steps {
+		pool.processEventBatch(ctx, &EventBatch{Events: step.events}, "pod-a", "test-model")
+		for _, ck := range canonicalKeys {
+			result, err := idx.Lookup(ctx, []kvblock.BlockHash{ck}, nil)
+			require.NoError(t, err)
+			var tiers []string
+			for _, entry := range result[ck] {
+				tiers = append(tiers, entry.DeviceTier)
+			}
+			require.ElementsMatch(t, step.want, tiers, "%s: key %s", step.name, ck)
+		}
+	}
+}
+
 // TestPool_RetireResetDropsGroupCatalog verifies the two reset flavors differ
 // in what per-pod state they keep:
 //   - an in-stream reset (engine cache rebuild or snapshot reload) keeps

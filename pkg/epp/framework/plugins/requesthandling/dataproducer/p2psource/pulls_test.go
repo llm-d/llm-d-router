@@ -48,7 +48,8 @@ func resetPullMetrics() {
 }
 
 // newTrackingProducer builds a producer through the factory with
-// trackInFlightPulls set and fresh gauges.
+// trackInFlightPulls set and fresh gauges, and adds pod-b, the source pull and
+// pullBlocks pull from.
 func newTrackingProducer(t *testing.T, name string) *trackingProducer {
 	t.Helper()
 	resetPullMetrics()
@@ -56,9 +57,11 @@ func newTrackingProducer(t *testing.T, name string) *trackingProducer {
 	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
 	t.Cleanup(cancel)
 	dec := json.NewDecoder(strings.NewReader(`{"trackInFlightPulls": true}`))
-	p, err := PluginFactory(name, dec, utils.NewTestHandle(ctx))
+	plug, err := PluginFactory(name, dec, utils.NewTestHandle(ctx))
 	require.NoError(t, err)
-	return p.(*trackingProducer)
+	p := plug.(*trackingProducer)
+	extract(t, p, fwkdl.EventAddOrUpdate, sourceEndpoint())
+	return p
 }
 
 // pull runs Produce and PreRequest for a request whose best source, pod-b,
@@ -338,6 +341,7 @@ func TestInFlightPulls_WithTTFTByDecision(t *testing.T) {
 	require.NoError(t, err)
 	p, ok := built.(*trackingProducer)
 	require.True(t, ok, "both options keep the pull release hooks")
+	extract(t, p, fwkdl.EventAddOrUpdate, sourceEndpoint())
 
 	received := time.Unix(1000, 0)
 	end := &fwkrh.Response{
@@ -495,6 +499,56 @@ func TestInFlightPulls_LateAcquireNotCounted(t *testing.T) {
 	requirePulls(t, "test", 1)
 	p.ResponseBody(ctx, live, chunk(true, false), nil)
 	requirePulls(t, "test", 0)
+}
+
+// A source deleted or replaced before Produce picks it from the scheduler's
+// older candidates is not counted: the pull dials an address the tracker no
+// longer holds.
+func TestInFlightPulls_StaleCandidateNotCounted(t *testing.T) {
+	p := newTrackingProducer(t, "test")
+	old := sourceEndpoint()
+	extract(t, p, fwkdl.EventAddOrUpdate, old)
+	extract(t, p, fwkdl.EventDelete, old)
+	pull(t, p.Producer, "req-deleted")
+	requireNoSeries(t)
+
+	replacement := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: fwkdl.ID{Name: "pod-b"}, Address: "10.0.0.3", Port: "8080"}, nil)
+	extract(t, p, fwkdl.EventAddOrUpdate, replacement)
+	pull(t, p.Producer, "req-replaced")
+	requireNoSeries(t)
+}
+
+// The datastore changes an endpoint's data parallel rank in place. A pull that
+// dials the old rank's port is not counted against the endpoint's new rank.
+func TestInFlightPulls_RankChangeNotCounted(t *testing.T) {
+	changeRank := func(ep fwkdl.Endpoint) {
+		md := ep.GetMetadata().Clone()
+		md.RankIndex = 4
+		ep.UpdateMetadata(md)
+	}
+
+	t.Run("before_produce", func(t *testing.T) {
+		p := newTrackingProducer(t, "test")
+		source := sourceEndpoint()
+		extract(t, p, fwkdl.EventAddOrUpdate, source)
+		changeRank(source)
+		pull(t, p.Producer, "req")
+		requireNoSeries(t)
+	})
+
+	t.Run("between_produce_and_pre_request", func(t *testing.T) {
+		ctx := utils.NewTestContext(t)
+		p := newTrackingProducer(t, "test")
+		source := sourceEndpoint()
+		extract(t, p, fwkdl.EventAddOrUpdate, source)
+		computing := endpoint(p.Producer, "pod-a", "10.0.0.1", 1)
+		req := &scheduling.InferenceRequest{RequestID: "req", Headers: map[string]string{}, Body: bodyWith(map[string]any{})}
+		require.NoError(t, p.Produce(ctx, req, []scheduling.Endpoint{computing, endpoint(p.Producer, "pod-b", "10.0.0.2", 3)}))
+		changeRank(source)
+		require.NoError(t, p.PreRequest(ctx, req, decodeOnly(computing)))
+		assertSource(t, req, "10.0.0.2", defaultP2PConnectorPort)
+		requireNoSeries(t)
+	})
 }
 
 // Both gauges are registered, and a second registration is not an error.

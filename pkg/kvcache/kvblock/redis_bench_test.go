@@ -62,3 +62,49 @@ func benchmarkRedisLookup(b *testing.B, requestKeyCount, populatedKeyCount int) 
 		}
 	}
 }
+
+func BenchmarkRedisAdd(b *testing.B) {
+	b.Run("with_engine_keys_16", func(b *testing.B) {
+		benchmarkRedisAdd(b, 16, true)
+	})
+	b.Run("with_engine_keys_64", func(b *testing.B) {
+		benchmarkRedisAdd(b, 64, true)
+	})
+	b.Run("with_engine_keys_256", func(b *testing.B) {
+		benchmarkRedisAdd(b, 256, true)
+	})
+	b.Run("request_keys_only_64", func(b *testing.B) {
+		benchmarkRedisAdd(b, 64, false)
+	})
+}
+
+func benchmarkRedisAdd(b *testing.B, keyCount int, withEngineKeys bool) {
+	server := miniredis.RunT(b)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(b, err)
+	redisIndex := index.(*RedisIndex)
+	b.Cleanup(func() {
+		require.NoError(b, redisIndex.RedisClient.Close())
+	})
+
+	reqKeys := make([]BlockHash, keyCount)
+	for i := range reqKeys {
+		reqKeys[i] = BlockHash(i + 1)
+	}
+	var engKeys []BlockHash
+	if withEngineKeys {
+		engKeys = make([]BlockHash, keyCount)
+		for i := range engKeys {
+			engKeys[i] = BlockHash(100_000 + i + 1)
+		}
+	}
+	entries := []PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}}
+
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := index.Add(ctx, engKeys, reqKeys, entries); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
