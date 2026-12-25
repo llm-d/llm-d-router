@@ -37,8 +37,8 @@ ROUTER_IMAGE_TAG_BASE ?= $(IMAGE_REGISTRY)/$(ROUTER_IMAGE_NAME)
 ROUTER_TAG ?= dev
 export ROUTER_IMAGE ?= $(ROUTER_IMAGE_TAG_BASE):$(ROUTER_TAG)
 
-# The only place the simulator image for CI and the e2e suites is set.
-# Makefile.coord.mk, the scripts and CI read it through print-vllm-image.
+# Simulator image for the e2e suites and their CI jobs. Set it only here:
+# other makefiles, scripts and workflows read it through print-vllm-image.
 # Release branches pin a simulator release.
 export VLLM_IMAGE ?= $(IMAGE_REGISTRY)/llm-d-inference-sim-dev:latest
 

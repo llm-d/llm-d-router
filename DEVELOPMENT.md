@@ -87,6 +87,7 @@ Creates a new `kind` cluster (or reuses an existing one) in the `default` namesp
 > docker pull "$(make -s print-vllm-image)"
 > docker pull vllm/vllm-openai-cpu:v0.31.0
 > ```
+> On `main` the simulator image is a `:latest` tag, and the scripts reuse a cached copy, so pull it again to test against the build CI uses. To reproduce a CI run, set `VLLM_IMAGE=ghcr.io/llm-d/llm-d-inference-sim-dev:<short commit>`, where the commit is the `revision=` value the `Pull simulator image` CI step prints.
 
 ### Accessing the Gateway
 

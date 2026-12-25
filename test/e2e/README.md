@@ -144,9 +144,10 @@ with Chat Completions checks for regressions and separate API attribution.
 They verify model rewriting, native Messages events, token usage
 against EPP metrics, separate API surfaces, and parser/backend errors. Each API and response
 format has a separate case for each topology. Request trace attribution is covered by handler
-unit tests. The e2e specs use the pinned simulator; real-model tool/thinking behavior and SDK
+unit tests. The e2e specs use the simulator; real-model tool/thinking behavior and SDK
 compatibility require separate product runs.
-With the suite's images and builder environment prepared, select them with:
+With the suite's images prepared, select them from `make builder-e2e-shell`, which forwards
+`VLLM_IMAGE` and the other image variables:
 
 ```sh
 ginkgo run --procs=1 --focus='Messages API' ./test/e2e
