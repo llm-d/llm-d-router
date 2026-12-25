@@ -21,7 +21,6 @@ PROJECT_NAME ?= llm-d-router
 EPP_IMAGE_NAME ?= llm-d-router-endpoint-picker
 SIDECAR_IMAGE_NAME ?= llm-d-router-disagg-sidecar
 ROUTER_IMAGE_NAME ?= llm-d-router
-VLLM_SIMULATOR_IMAGE_NAME ?= llm-d-inference-sim
 SIDECAR_NAME ?= pd-sidecar
 BUILDER_IMAGE_NAME ?= llm-d-builder
 IMAGE_REGISTRY ?= ghcr.io/llm-d
@@ -38,9 +37,10 @@ ROUTER_IMAGE_TAG_BASE ?= $(IMAGE_REGISTRY)/$(ROUTER_IMAGE_NAME)
 ROUTER_TAG ?= dev
 export ROUTER_IMAGE ?= $(ROUTER_IMAGE_TAG_BASE):$(ROUTER_TAG)
 
-VLLM_SIMULATOR_TAG ?= v1.1.0
-VLLM_SIMULATOR_TAG_BASE ?= $(IMAGE_REGISTRY)/$(VLLM_SIMULATOR_IMAGE_NAME)
-export VLLM_IMAGE ?= $(VLLM_SIMULATOR_TAG_BASE):$(VLLM_SIMULATOR_TAG)
+# The only place the simulator image for CI and the e2e suites is set.
+# Makefile.coord.mk, the scripts and CI read it through print-vllm-image.
+# Release branches pin a simulator release.
+export VLLM_IMAGE ?= $(IMAGE_REGISTRY)/llm-d-inference-sim-dev:latest
 
 # CPU-only vLLM image that exposes `vllm launch render` for the token-producer
 # plugin's HTTP backend. The dev renderer manifest overrides the image's command
@@ -570,7 +570,6 @@ env: ## Print environment variables
 	@echo "SIDECAR_TAG=$(SIDECAR_TAG)"
 	@echo "SIDECAR_IMAGE=$(SIDECAR_IMAGE)"
 	@echo "ROUTER_IMAGE=$(ROUTER_IMAGE)"
-	@echo "VLLM_SIMULATOR_TAG=$(VLLM_SIMULATOR_TAG)"
 	@echo "VLLM_IMAGE=$(VLLM_IMAGE)"
 	@echo "VLLM_RENDER_IMAGE=$(VLLM_RENDER_IMAGE)"
 	@echo "BUILDER_IMAGE=$(BUILDER_IMAGE)"
@@ -586,6 +585,10 @@ print-project-name: ## Print the current project name
 .PHONY: print-builder-tag
 print-builder-tag: ## Print the builder image tag (content hash of Dockerfile.builder)
 	@echo "$(BUILDER_TAG)"
+
+.PHONY: print-vllm-image
+print-vllm-image: ## Print the simulator image the e2e suites run
+	@echo "$(VLLM_IMAGE)"
 
 ##@ Deprecated aliases for backwards compatibility
 .PHONY: install-docker
