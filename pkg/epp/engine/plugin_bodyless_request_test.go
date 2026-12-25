@@ -62,6 +62,7 @@ var bodylessTestParameters = map[string]string{
 	"kv-compat-filter":                  `{"decider": "kv-compat-pd-decider"}`,
 	"kv-compat-pd-decider":              `{"decider": "always-disagg-pd-decider"}`,
 	"label-producer":                    `{"labels": [{"label": "topology.kubernetes.io/zone", "attributeKey": "zone"}]}`,
+	"lmcache-residency-producer":        `{"sharedIndexProducerRef": "precise-prefix-cache-producer", "coordinatorURL": "http://127.0.0.1:1"}`,
 	"load-snapshot-source":              `{"socketPort": 5557}`,
 	"lora-residency-scorer":             `{"baseModels": ["llama"]}`,
 	"max-saturation-detector":           `{"detectors": ["utilization-detector"]}`,
