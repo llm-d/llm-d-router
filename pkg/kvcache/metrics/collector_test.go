@@ -18,6 +18,7 @@ package metrics
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
@@ -254,20 +256,20 @@ func TestLogMetrics(t *testing.T) {
 	})
 	logrLogger := logr.FromSlogHandler(handler)
 
-	// logMetrics reads the package-level metrics, which keep counting across
-	// runs in one process (-count=N). Use fresh ones for this test.
-	savedAdmissions, savedEvictions, savedRequests := Admissions, Evictions, LookupRequests
-	savedHits, savedLatency, savedMaxPod := LookupHits, LookupLatency, MaxPodHitCount
-	t.Cleanup(func() {
-		Admissions, Evictions, LookupRequests = savedAdmissions, savedEvictions, savedRequests
-		LookupHits, LookupLatency, MaxPodHitCount = savedHits, savedLatency, savedMaxPod
-	})
-	Admissions = prometheus.NewCounter(prometheus.CounterOpts{Name: "admissions"})
-	Evictions = prometheus.NewCounter(prometheus.CounterOpts{Name: "evictions"})
-	LookupRequests = prometheus.NewCounter(prometheus.CounterOpts{Name: "lookups"})
-	LookupHits = prometheus.NewCounter(prometheus.CounterOpts{Name: "hits"})
-	LookupLatency = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "latency", Buckets: prometheus.DefBuckets})
-	MaxPodHitCount = prometheus.NewCounter(prometheus.CounterOpts{Name: "max_pod_hit"})
+	// logMetrics logs package-level totals, which keep growing across runs in one
+	// process (-count=N). Expect the starting values plus what this test adds.
+	admissions, evictions := testutil.ToFloat64(Admissions), testutil.ToFloat64(Evictions)
+	lookups, hits := testutil.ToFloat64(LookupRequests), testutil.ToFloat64(LookupHits)
+	maxPodHits := testutil.ToFloat64(MaxPodHitCount)
+	var latency dto.Metric
+	if err := LookupLatency.Write(&latency); err != nil {
+		t.Fatalf("Write() failed: %v", err)
+	}
+	latencyCount, latencySum := latency.GetHistogram().GetSampleCount(), latency.GetHistogram().GetSampleSum()
+	latencyAvg := 0.0
+	if latencyCount > 0 {
+		latencyAvg = latencySum / float64(latencyCount)
+	}
 
 	ctx := log.IntoContext(context.Background(), logrLogger)
 
@@ -289,13 +291,13 @@ func TestLogMetrics(t *testing.T) {
 
 		// Verify that the log contains expected key-value pairs
 		expectedParts := []string{
-			"admissions=1",
-			"evictions=2",
-			"lookups=10",
-			"hits=5",
-			"latency_count=0",
-			"latency_sum=0",
-			"latency_avg=0",
+			fmt.Sprintf("admissions=%v ", admissions+1),
+			fmt.Sprintf("evictions=%v ", evictions+2),
+			fmt.Sprintf("lookups=%v ", lookups+10),
+			fmt.Sprintf(" hits=%v ", hits+5),
+			fmt.Sprintf("latency_count=%d ", latencyCount),
+			fmt.Sprintf("latency_sum=%v ", latencySum),
+			fmt.Sprintf("latency_avg=%v\n", latencyAvg),
 		}
 
 		for _, part := range expectedParts {
@@ -309,17 +311,18 @@ func TestLogMetrics(t *testing.T) {
 		// Reset buffer
 		buf.Reset()
 
-		LookupLatency.Observe(0.1) // Observe latency
-		LookupLatency.Observe(0.2) // Another observation
+		// Binary fractions keep the running sum exact.
+		LookupLatency.Observe(0.125)
+		LookupLatency.Observe(0.25)
 
 		logMetrics(ctx)
 		// Get the logged output
 		output := buf.String()
 		// Verify that the log contains expected key-value pairs
 		expectedParts := []string{
-			"latency_count=2",
-			"latency_sum=0.3",
-			"latency_avg=0.15",
+			fmt.Sprintf("latency_count=%d ", latencyCount+2),
+			fmt.Sprintf("latency_sum=%v ", latencySum+0.375),
+			fmt.Sprintf("latency_avg=%v\n", (latencySum+0.375)/float64(latencyCount+2)),
 		}
 
 		for _, part := range expectedParts {
@@ -337,8 +340,9 @@ func TestLogMetrics(t *testing.T) {
 		logMetrics(ctx)
 
 		output := buf.String()
-		if !strings.Contains(output, "max_pod_hit_count=42") {
-			t.Errorf("Expected 'max_pod_hit_count=42' in log output, but it was not found. Full output: %s", output)
+		expected := fmt.Sprintf("max_pod_hit_count=%v ", maxPodHits+42)
+		if !strings.Contains(output, expected) {
+			t.Errorf("Expected '%s' in log output, but it was not found. Full output: %s", expected, output)
 		}
 	})
 }
