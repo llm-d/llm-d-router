@@ -451,3 +451,37 @@ func TestFactory_RequiredStages(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, none.(flowcontrol.RequiredStagesDetector).RequiredStages())
 }
+
+func TestMetricsStalenessThreshold(t *testing.T) {
+	t.Parallel()
+
+	silent := mockDetector("silent", 0.5)
+	short := utilization.NewDetector("short",
+		utilization.Config{MetricsStalenessThreshold: 200 * time.Millisecond}, logr.Discard())
+	long := utilization.NewDetector("long",
+		utilization.Config{MetricsStalenessThreshold: 5 * time.Second}, logr.Discard())
+	nested := newDetector("nested", []string{"silent", "long"},
+		[]flowcontrol.SaturationDetector{silent, long}, [][]string{nil, {flowcontrol.SaturationStageDecode}}, logr.Discard())
+
+	tests := []struct {
+		name     string
+		children []flowcontrol.SaturationDetector
+		want     time.Duration
+	}{
+		{name: "no_children", want: 0},
+		{name: "no_reporting_child", children: []flowcontrol.SaturationDetector{silent}, want: 0},
+		{name: "one_child", children: []flowcontrol.SaturationDetector{short}, want: 200 * time.Millisecond},
+		{name: "reporting_child_after_silent_child", children: []flowcontrol.SaturationDetector{silent, short}, want: 200 * time.Millisecond},
+		{name: "largest_first", children: []flowcontrol.SaturationDetector{long, short}, want: 5 * time.Second},
+		{name: "largest_last", children: []flowcontrol.SaturationDetector{short, long}, want: 5 * time.Second},
+		{name: "nested_composite_with_stage_scoped_child", children: []flowcontrol.SaturationDetector{short, nested}, want: 5 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newDetector("combined", make([]string, len(tc.children)), tc.children,
+				make([][]string, len(tc.children)), logr.Discard())
+			assert.Equal(t, tc.want, d.MetricsStalenessThreshold())
+		})
+	}
+}

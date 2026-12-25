@@ -173,7 +173,7 @@ func validateKubernetesDiscoveryPluginFlags(cfg *Config) error {
 		return errors.New("endpoint-selector cannot be set when a discovery plugin supplies the endpoints")
 	}
 	if cfg.ObjectivesFile != "" {
-		return errObjectivesFileRequiresFileDiscovery
+		return errUnsupportedObjectivesFile
 	}
 	// Only the built-in Pod discovery reads this flag. A discovery plugin takes
 	// its own setting, so a leftover flag would silently start every rank at 0.
@@ -193,15 +193,13 @@ func validateKubernetesDiscoveryFlags(cfg *Config) error {
 	if cfg.PoolName == "" && cfg.EndpointSelector == nil {
 		return errors.New("either pool-name or endpoint-selector must be set")
 	}
-	if cfg.ObjectivesFile != "" {
-		return errObjectivesFileRequiresFileDiscovery
+	if cfg.PoolName != "" && cfg.ObjectivesFile != "" {
+		return errUnsupportedObjectivesFile
 	}
 	return nil
 }
 
-// errObjectivesFileRequiresFileDiscovery is returned by both Kubernetes-mode
-// validators: --objectives-file is read only in file-discovery mode.
-var errObjectivesFileRequiresFileDiscovery = errors.New("objectives-file requires file discovery")
+var errUnsupportedObjectivesFile = errors.New("objectives-file requires file discovery or endpoint-selector")
 
 // flagDiscoverySource returns the discovery source selected by cfg without
 // validating it: EndpointSelector, when set, takes precedence over PoolName.

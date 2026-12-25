@@ -375,15 +375,16 @@ To check a configuration before deploying it, add `--validate-config`. The EPP t
 
 Pass the same flags as the real start, since validation checks them as well. A configuration
  without a discovery plugin runs in Kubernetes mode, which needs `--pool-name` or
- `--endpoint-selector` and rejects `--objectives-file`:
+ `--endpoint-selector`.
 
 ```bash
 epp --validate-config --config-file epp-config.yaml --pool-name my-pool
 ```
 
 Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
- `either pool-name or endpoint-selector must be set`, as a real start would. With file discovery,
- `--objectives-file` is loaded and checked too.
+ `either pool-name or endpoint-selector must be set`, as a real start would. Validation loads
+ and checks `--objectives-file` with `--endpoint-selector` or file discovery.
+ `InferencePool` discovery rejects `--objectives-file`.
 
 Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
 supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names

@@ -293,16 +293,21 @@ func BenchmarkDecodeRequestBody(b *testing.B) {
 		FieldECTransferParams: {},
 		FieldSamplingParams:   {},
 	}
+	const english = "Summarize the distributed systems latency budget and tail behavior across replication groups. "
 	for _, tc := range []struct {
 		name string
+		// unit is repeated to fill the system prompt; it is already JSON-escaped.
+		unit string
 		size int
 	}{
-		{name: "Chat1KiB", size: 1 << 10},
-		{name: "Chat64KiB", size: 64 << 10},
-		{name: "Chat512KiB", size: 512 << 10},
+		{name: "Chat1KiB", unit: english, size: 1 << 10},
+		{name: "Chat64KiB", unit: english, size: 64 << 10},
+		{name: "Chat512KiB", unit: english, size: 512 << 10},
+		{name: "EscapedJSON1MiB", unit: `{\"tool\":\"search\",\"args\":{\"q\":\"pods\",\"n\":3}}\n`, size: 1 << 20},
+		{name: "CJK1MiB", unit: "路由器把请求发送到负载最低的节点。", size: 1 << 20},
 	} {
 		raw := []byte(`{"model":"Qwen/Qwen3-32B","stream":true,"stream_options":{"include_usage":true},"temperature":0.2,"top_p":0.95,"max_tokens":256,"messages":[{"role":"system","content":"` +
-			strings.Repeat("Summarize the distributed systems latency budget and tail behavior across replication groups. ", tc.size/94+1) +
+			strings.Repeat(tc.unit, tc.size/len(tc.unit)+1) +
 			`"},{"role":"user","content":"Provide a concise summary."}]}`)
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
