@@ -351,6 +351,7 @@ func registerInTreePlugins() {
 	fwkplugin.Register(sglanggrpc.SGLangGRPCParserType, fwkplugin.StabilityBeta, sglanggrpc.SGLangGRPCParserPluginFactory)
 	fwkplugin.Register(sglanghttp.SGLangHTTPParserType, fwkplugin.StabilityBeta, sglanghttp.SGLangHTTPParserPluginFactory)
 	fwkplugin.Register(vertexai.VertexAIParserType, fwkplugin.StabilityBeta, vertexai.VertexAIParserPluginFactory)
+	fwkplugin.Register(vertexai.VertexAIRESTParserType, fwkplugin.StabilityAlpha, vertexai.VertexAIRESTParserPluginFactory)
 
 	// register saturation detector plugins
 	// Beta

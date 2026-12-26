@@ -142,9 +142,18 @@ type SSEUsageSalvager interface {
 }
 
 // Claims defines the matching criteria for a parser.
+//
+// The registry resolves a request path in a fixed order, independent of claim
+// length or registration order across kinds: a PathSegments claim first, then
+// the longest matching Paths suffix, then the fallback parser.
 type Claims struct {
-	Paths     []string         // path patterns this parser claims (e.g., "chat/completions")
-	Protocols []v1.AppProtocol // protocols this parser supports (e.g., "h2c")
+	Paths []string // path suffixes this parser claims (e.g., "chat/completions")
+	// PathSegments claims every path that contains "/<segment>/" followed by
+	// anything at all, e.g. "invoke" claims ".../endpoints/E/invoke/v1/generate".
+	// Use it for APIs that forward an arbitrary, caller-defined sub-path, where
+	// matching on a suffix is meaningless. Each entry is a single path segment.
+	PathSegments []string
+	Protocols    []v1.AppProtocol // protocols this parser supports (e.g., "h2c")
 }
 
 // ParseResult contains the result of parsing the request.
