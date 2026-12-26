@@ -19,6 +19,11 @@ Hugging Face. The default model is `Qwen/Qwen3-0.6B`.
 
 ## vLLM (CPU)
 
+`.github/workflows/capture-engine-releases.yaml` runs every Monday. It takes the
+newest release that has a CPU image, captures it unless it is in testdata or
+proposed already, and opens a pull request. Started by hand, it also takes a
+version. To capture a release on your own host:
+
 ```sh
 ENGINE_ARGS="--dtype float32" EXPECT_VERSION=0.35.0 \
   hack/engine-capture/capture.sh vllm vllm/vllm-openai-cpu:v0.35.0-arm64
