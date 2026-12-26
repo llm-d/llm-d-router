@@ -80,6 +80,13 @@ func isPrefixIndexableSpecKind(kind KVCacheSpecKind) bool {
 	}
 }
 
+// isWindowIndexedSpecKind reports whether a hit needs only the last blocks of a
+// group of this kind: the window for a sliding-window group, and for a Mamba
+// group the one block that holds the state to resume from.
+func isWindowIndexedSpecKind(kind KVCacheSpecKind) bool {
+	return kind == KVCacheSpecKindSlidingWindow || kind == KVCacheSpecKindMamba
+}
+
 // maxCacheKindLabelValues caps the distinct cache_kind label values beyond the
 // pinned known kinds. The kind is read from the KV event payload, so it can be
 // any byte string.
@@ -220,9 +227,9 @@ type Config struct {
 	// exported volume.
 	Tracing bool `json:"tracing,omitempty"`
 	// IndexSlidingWindowGroups, when true, indexes the stores and removals of
-	// sliding-window KV cache groups into the Pool's WindowIndex, keyed by
-	// group, once the group's window size is known. The prefix index that
-	// scoring reads never receives them.
+	// sliding-window and Mamba KV cache groups into the Pool's WindowIndex,
+	// keyed by group. A sliding-window group is indexed once its window size is
+	// known. The prefix index that scoring reads never receives them.
 	IndexSlidingWindowGroups bool `json:"indexSlidingWindowGroups,omitempty"`
 	// WindowIndexConfig sizes the WindowIndex. Nil selects the in-memory index
 	// defaults.
@@ -521,13 +528,13 @@ func (p *Pool) GroupCatalog() *kvblock.GroupCatalog {
 	return p.groupCatalog
 }
 
-// WindowIndex returns the index of sliding-window group entries, or nil
+// WindowIndex returns the index of sliding-window and Mamba group entries, or nil
 // unless Config.IndexSlidingWindowGroups is set.
 func (p *Pool) WindowIndex() kvblock.Index {
 	return p.windowIndex
 }
 
-// windowStoreBlockSize is the engine block size of a sliding-window store. A
+// windowStoreBlockSize is the engine block size of a window index store. A
 // CPU-tier store comes as a placeholder with block_size 0 and no tokens; it
 // copies GPU blocks, so it takes the size the group's GPU stores reported.
 func (p *Pool) windowStoreBlockSize(podIdentifier string, ev *BlockStoredEvent) int {
@@ -542,15 +549,24 @@ func (p *Pool) windowStoreBlockSize(podIdentifier string, ev *BlockStoredEvent) 
 	return engineBlockSize(ev)
 }
 
-// slidingWindowGroup reports whether the pod's group is a sliding-window group
-// with a known window size.
-func (p *Pool) slidingWindowGroup(podIdentifier string, groupIdx *int) bool {
+// windowGroup reports whether the window index can hold the pod's group: a
+// sliding-window group with a known window size, or a Mamba group.
+func (p *Pool) windowGroup(podIdentifier string, groupIdx *int) bool {
 	if groupIdx == nil {
 		return false
 	}
 	meta, found := p.groupCatalog.Get(podIdentifier, kvblock.GroupID(*groupIdx))
-	return found && meta.Kind == string(KVCacheSpecKindSlidingWindow) &&
-		meta.SlidingWindowSize != nil && *meta.SlidingWindowSize > 0
+	if !found {
+		return false
+	}
+	switch KVCacheSpecKind(meta.Kind) {
+	case KVCacheSpecKindMamba:
+		return true
+	case KVCacheSpecKindSlidingWindow:
+		return meta.SlidingWindowSize != nil && *meta.SlidingWindowSize > 0
+	default:
+		return false
+	}
 }
 
 // CacheFormats returns per-pod cache formats learned from store events.
@@ -1212,17 +1228,19 @@ func (p *Pool) mappedRequestKeys(
 // windowStore is a sliding-window store that processEventBatch holds for
 // addWindowStores.
 type windowStore struct {
+	kind    KVCacheSpecKind
 	hashes  []uint64
 	entries []kvblock.PodEntry
 	scope   blockScope
 }
 
-// addWindowStores adds sliding-window stores to the window index. A
-// sliding-window store holds only the blocks inside the window, so its hashes
-// need not cover its token span. Each hash goes to the request key the prefix
+// addWindowStores adds sliding-window and Mamba stores to the window index. A
+// sliding-window store holds only the blocks inside the window, and a Mamba
+// store only the block that ends where the state was saved, so the hashes need
+// not cover the token span. Each hash goes to the request key the prefix
 // index maps it to, which the full-attention store of the same block sets.
-// vLLM publishes that store later in the batch, so processEventBatch holds the
-// sliding-window stores until the batch ends or a sliding-window removal comes.
+// vLLM publishes that store later in the batch, so processEventBatch holds
+// these stores until the batch ends or a removal from such a group comes.
 // Hashes the prefix index does not map are left out.
 func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIdentifier string, modelSeed uint64) {
 	for _, s := range stores {
@@ -1239,7 +1257,7 @@ func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIde
 			requestKeys = append(requestKeys, rk)
 		}
 		if len(requestKeys) == 0 {
-			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(KVCacheSpecKindSlidingWindow), "unresolved_window_blocks").Inc()
+			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(s.kind), "unresolved_window_blocks").Inc()
 			continue
 		}
 		if err := p.windowIndex.Add(ctx, engineKeys, requestKeys, s.entries); err != nil {
@@ -1523,7 +1541,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			canAnchor := anchorableStore(ev, canonicalBlockSize)
 			digestible, reason := blockStoredEventDigestible(ev, specKind, canonicalBlockSize,
 				canAnchor && deviceTier == defaultEventSourceDeviceTier)
-			windowed := p.windowIndex != nil && specKind == KVCacheSpecKindSlidingWindow
+			windowed := p.windowIndex != nil && isWindowIndexedSpecKind(specKind)
 			if windowed && reason == "non_dense_block_span" {
 				// addWindowStores does not need a dense span.
 				reason = "unsupported_cache_kind"
@@ -1551,7 +1569,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 			if windowed && reason == "unsupported_cache_kind" {
 				switch size := p.windowStoreBlockSize(podIdentifier, ev); {
-				case !p.slidingWindowGroup(podIdentifier, ev.GroupIdx):
+				case !p.windowGroup(podIdentifier, ev.GroupIdx):
 					reason = "unknown_sliding_window"
 				case size > 0 && size < p.tokenProcessor.BlockSize():
 					reason = "incomplete_canonical_block"
@@ -1561,7 +1579,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// mark only that one.
 					reason = "engine_block_larger_than_canonical"
 				default:
-					windowStores = append(windowStores, windowStore{hashes: ev.BlockHashes, entries: podEntries, scope: storeScope})
+					windowStores = append(windowStores, windowStore{kind: specKind, hashes: ev.BlockHashes, entries: podEntries, scope: storeScope})
 					continue
 				}
 			}
@@ -1767,10 +1785,10 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			if ev.GroupIdx != nil {
 				groupIdx := kvblock.GroupID(*ev.GroupIdx)
 				meta, found := p.groupCatalog.Get(podIdentifier, groupIdx)
-				if p.windowIndex != nil && found && meta.Kind == string(KVCacheSpecKindSlidingWindow) {
+				if p.windowIndex != nil && found && isWindowIndexedSpecKind(KVCacheSpecKind(meta.Kind)) {
 					// By kind, not by a known window size: Evict of blocks the
 					// window index never stored is a no-op. The batch's earlier
-					// sliding-window stores go in first.
+					// window stores go in first.
 					p.addWindowStores(ctx, windowStores, podIdentifier, modelSeed)
 					windowStores = nil
 					index = p.windowIndex
