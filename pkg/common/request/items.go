@@ -115,7 +115,7 @@ func decodeJSONValue(data []byte, i, depth int) (value any, end int, ok bool) {
 		}
 		return DecodeValidJSONString(data[i:end], plain), end, true
 	default:
-		end, ok := scanJSONPrimitive(data, i)
+		end, ok := scanJSONPrimitive(data, i, nil)
 		if !ok {
 			return nil, 0, false
 		}

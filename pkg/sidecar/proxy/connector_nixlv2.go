@@ -354,6 +354,7 @@ func (s *Server) runNIXLV2Serial(
 		s.config.MoRIIODPSizeLocal,
 	)
 	if s.config.MoRIIODPSize > 1 {
+		s.markRepinnedRanks(r)
 		preq.Header.Set(routing.DataParallelRankHeader, strconv.Itoa(localDPRank))
 	} else {
 		// The sidecar picks no rank, so the KV metadata names the rank the
@@ -781,6 +782,7 @@ func (s *Server) executeNIXLV2WriteParallel(
 	setPrefillDPRank(preq)
 	preq.Header.Set(reqcommon.RequestIDHeaderKey, uuidStr)
 	if s.config.MoRIIODPSize > 1 {
+		s.markRepinnedRanks(r)
 		preq.Header.Set(routing.DataParallelRankHeader, strconv.Itoa(dpRank))
 	}
 	pbodyLen := leg.preparePrefill(preq, prefillSpan)
@@ -1021,6 +1023,23 @@ func (s *Server) executeNIXLV2WriteParallel(
 			logger.Error(err, "failed to send decode abort error to client (concurrent-dispatch)")
 		}
 	}
+}
+
+// markRepinnedRanks records which stages of r run on a data-parallel rank the
+// sidecar picks in place of the EPP's: prefill, and decode in WRITE mode. A stage
+// whose endpoint has no rank is left out, because that endpoint covers every
+// rank of its pod. Without prefillDPRankKey neither endpoint has a rank, and a
+// rank header on r is the client's.
+func (s *Server) markRepinnedRanks(r *http.Request) {
+	prefillRank, ranked := r.Context().Value(prefillDPRankKey).(string)
+	summary := requestSummaryFrom(r.Context())
+	if !ranked || summary == nil {
+		return
+	}
+	summary.mu.Lock()
+	defer summary.mu.Unlock()
+	summary.prefillRepinned = prefillRank != ""
+	summary.decodeRepinned = s.config.MoRIIOWriteMode && r.Header.Get(routing.DataParallelRankHeader) != ""
 }
 
 func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, transferKey string, globalDPRank int, source *kvSource) map[string]any {

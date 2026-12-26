@@ -51,9 +51,9 @@ The handler is invoked repeatedly by the framework until all stages are complete
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
 | `stageOrder` | `string` | No | `"decode-first"` | Order of the stages: `decode-first` runs decode, then encode, then prefill, and the prefill decider inspects the picked decode endpoint. `prefill-first` runs prefill, then encode, then decode, runs prefill for every request on a P/D route when the prefill profile is configured (other routes run decode only), and does not accept a prefill decider. |
-| `profiles.decode` | `string` | No | `"decode"` | Name of the decode scheduling profile. |
-| `profiles.prefill` | `string` | No | `"prefill"` | Name of the prefill scheduling profile. |
-| `profiles.encode` | `string` | No | `"encode"` | Name of the encode scheduling profile. |
+| `profiles.decode` | `string` | No | `"decode"` | Name of the decode scheduling profile. An explicit name must match a configured scheduling profile. |
+| `profiles.prefill` | `string` | No | `"prefill"` | Name of the prefill scheduling profile. An explicit name must match a configured scheduling profile. |
+| `profiles.encode` | `string` | No | `"encode"` | Name of the encode scheduling profile. An explicit name must match a configured scheduling profile. |
 | `deciders.prefill` | `string` | No | — | Name of the prefill decider plugin. When set, enables P/D disaggregation (`decode-first` only). |
 | `deciders.encode` | `string` | No | — | Name of the encode decider plugin. When set, enables E disaggregation. |
 | `reportPrefillRank` | `bool` | No | `false` | Send the prefill endpoint `RankIndex` in `x-llm-d-prefiller-data-parallel-rank` even when `RankByHeader` is false. Set to `true` for multi-port SGLang prefill pools so the sidecar sets `disagg_prefill_dp_rank` on both legs. |

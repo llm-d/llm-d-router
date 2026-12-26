@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -489,8 +490,11 @@ func (r *CompletionsRequest) String() string {
 // This struct includes fields usable for plugins and scheduling decisions - and not the entire
 // API spec.
 type ChatCompletionsRequest struct {
+	// messages and loadMessages back Messages, which calls loadMessages if it is
+	// set. json.Marshal omits both.
+	messages     []Message
+	loadMessages func() []Message
 	/* parameters from the official OpenAI chat-completions API */
-	Messages []Message `json:"messages,omitempty"`
 	// Tools holds each tool definition as the raw JSON the client sent. The
 	// EPP only checks tools for presence or forwards them, so their nested
 	// JSON Schema is not decoded. A non-array tools value is rejected.
@@ -514,22 +518,65 @@ type ChatCompletionsRequest struct {
 	CacheSalt string `json:"cache_salt,omitempty"`
 }
 
+// Messages returns the request's messages, or nil if they are not set. It is
+// safe for concurrent use. All calls share one slice, so callers must not
+// modify it.
+func (r *ChatCompletionsRequest) Messages() []Message {
+	if r.loadMessages != nil {
+		return r.loadMessages()
+	}
+	return r.messages
+}
+
+// WithMessages sets the value that Messages returns.
+func (r *ChatCompletionsRequest) WithMessages(messages []Message) *ChatCompletionsRequest {
+	r.messages, r.loadMessages = messages, nil
+	return r
+}
+
+// WithLazyMessages makes the first call to Messages run load, once, and return
+// its result.
+func (r *ChatCompletionsRequest) WithLazyMessages(load func() []Message) *ChatCompletionsRequest {
+	r.messages, r.loadMessages = nil, sync.OnceValue(load)
+	return r
+}
+
+// UnmarshalJSON decodes every field, including messages, with the key matching
+// of UnmarshalExactCase.
+func (r *ChatCompletionsRequest) UnmarshalJSON(data []byte) error {
+	type fields ChatCompletionsRequest
+	var decoded struct {
+		fields
+		Messages []Message `json:"messages"`
+	}
+	if err := UnmarshalExactCase(data, &decoded); err != nil {
+		return err
+	}
+	*r = ChatCompletionsRequest(decoded.fields)
+	r.WithMessages(decoded.Messages)
+	return nil
+}
+
 func (r *ChatCompletionsRequest) String() string {
 	if r == nil {
 		return nilStr
 	}
 
 	messagesLen := 0
-	for _, msg := range r.Messages {
+	for _, msg := range r.Messages() {
 		messagesLen += len(msg.Content.PlainText())
 	}
 	return fmt.Sprintf("{MessagesLength: %d}", messagesLen)
 }
 
-// ResponsesRequest represents the OpenAI /v1/responses request body structure
+// ResponsesRequest represents the OpenAI /v1/responses request body structure.
+// The OpenAI parser fills it from the request envelope, so a new field needs a
+// case in parseResponsesEnvelope.
 type ResponsesRequest struct {
-	// Input can be either a string or an array of conversation items
-	Input any `json:"input,omitempty"`
+	// input and loadInput back Input, which calls loadInput if it is set.
+	// json.Marshal omits both.
+	input     any
+	loadInput func() any
 	// Instructions provides optional system-level guidance
 	Instructions any `json:"instructions,omitempty"`
 	// Tools holds the function calling tools as the raw JSON the client sent,
@@ -545,6 +592,49 @@ type ResponsesRequest struct {
 	// earlier turns, which Input then omits.
 	PreviousResponseID string `json:"previous_response_id,omitempty"`
 	Conversation       any    `json:"conversation,omitempty"`
+}
+
+// Input returns the request's input: a string, an array of conversation items,
+// or nil if it is not set. It is safe for concurrent use. All calls share one
+// value, so callers must not modify it.
+func (r *ResponsesRequest) Input() any {
+	if r.loadInput != nil {
+		return r.loadInput()
+	}
+	return r.input
+}
+
+// WithInput sets the value that Input returns.
+func (r *ResponsesRequest) WithInput(input any) *ResponsesRequest {
+	r.input, r.loadInput = input, nil
+	return r
+}
+
+// WithRawInput makes the first call to Input decode raw. raw must be valid JSON
+// with every number in the float64 range, and must not change afterwards.
+func (r *ResponsesRequest) WithRawInput(raw json.RawMessage) *ResponsesRequest {
+	r.input, r.loadInput = nil, sync.OnceValue(func() any {
+		var input any
+		_ = json.Unmarshal(raw, &input)
+		return input
+	})
+	return r
+}
+
+// UnmarshalJSON decodes every field, including input, with the key matching of
+// UnmarshalExactCase.
+func (r *ResponsesRequest) UnmarshalJSON(data []byte) error {
+	type fields ResponsesRequest
+	var decoded struct {
+		fields
+		Input any `json:"input"`
+	}
+	if err := UnmarshalExactCase(data, &decoded); err != nil {
+		return err
+	}
+	*r = ResponsesRequest(decoded.fields)
+	r.WithInput(decoded.Input)
+	return nil
 }
 
 // HasTools reports whether the request's tools field is a JSON array with at
@@ -568,7 +658,7 @@ func (r *ResponsesRequest) String() string {
 	if r == nil {
 		return nilStr
 	}
-	return fmt.Sprintf("{InputType: %T, InstructionsType: %T}", r.Input, r.Instructions)
+	return fmt.Sprintf("{InputType: %T, InstructionsType: %T}", r.Input(), r.Instructions)
 }
 
 // TextToSpeechRequest represents the fields parsed from an OpenAI /v1/audio/speech request.

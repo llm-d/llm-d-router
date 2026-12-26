@@ -23,15 +23,21 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
-const e2eConfigsGlob = "../../../test/e2e/testdata/configs/*.yaml"
+const (
+	e2eConfigsGlob         = "../../../test/e2e/testdata/configs/*.yaml"
+	betaConfigExamplesGlob = "../../../test/testdata/plugins/beta/*.yaml"
+)
 
 var e2eArtifactSmokeConfigs = []string{
 	"../../../test/e2e/artifacts/config/pd-topology-epp-config.yaml",
 	"../../../test/e2e/artifacts/config/sim-epp-gpu-config.yaml",
 	// Beta graduation config examples (test/testdata/plugins/beta_maturity.yaml).
 	"../../../test/testdata/plugins/beta/endpoint-health-filter.yaml",
+	"../../../test/testdata/plugins/beta/retry-avoidance-filter.yaml",
 }
 
 // inlineSmokeConfigs covers startup parse and dependency validation for
@@ -261,6 +267,34 @@ func TestE2EConfigs_StartupParseSmoke(t *testing.T) {
 	for _, tc := range inlineSmokeConfigs {
 		t.Run(tc.name, func(t *testing.T) {
 			validateConfigText(t, tc.yaml)
+		})
+	}
+}
+
+// TestBetaConfigExamplesLoadWithoutExperimentalPlugins loads the config examples
+// of the Beta plugins without --allow-experimental-plugins, so an Alpha plugin
+// or dependency in one of them fails here. The smoke test above sets the flag.
+func TestBetaConfigExamplesLoadWithoutExperimentalPlugins(t *testing.T) {
+	files, err := filepath.Glob(betaConfigExamplesGlob)
+	require.NoError(t, err, "failed to glob the Beta config examples")
+	require.NotEmpty(t, files, "no Beta config examples found at %s", betaConfigExamplesGlob)
+
+	for _, file := range files {
+		name := strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".yaml"), "-", "_")
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile(file)
+			require.NoError(t, err, "failed to read %s", file)
+
+			opts := runserver.NewOptions()
+			opts.ConfigText = string(data)
+			opts.PoolName = "epp"
+			opts.ValidateConfig = true
+			opts.AllowExperimentalPlugins = false
+
+			r := NewRunner()
+			rawConfig, err := r.parseConfigurationPhaseOne(t.Context(), opts)
+			require.NoError(t, err)
+			require.NoError(t, r.validateConfig(t.Context(), opts, rawConfig))
 		})
 	}
 }

@@ -105,8 +105,7 @@ const (
 // errMessageTooLarge reports a message over maxMessageBytes.
 var errMessageTooLarge = errors.New("message exceeds the size limit")
 
-// errSyncLeaving stops snapshot encoding when a v2 syncer is leaving.
-var errSyncLeaving = errors.New("sync stopped while leaving")
+var errSendQueueFull = errors.New("send queue full")
 
 // errNilDecoderPrototype reports NewSequence returning nil without an error.
 var errNilDecoderPrototype = errors.New("nil decoder prototype")
@@ -143,6 +142,7 @@ type p2pConfig struct {
 // to every discovered peer on a stream of its own per peer. Received peer
 // values update the peer aggregate used by Get on arrival.
 type P2PSyncer struct {
+	outbound        outboundScheduler
 	metricsEnabled  bool
 	dropCounters    dropCounters
 	typedName       fwkplugin.TypedName
@@ -289,6 +289,21 @@ type queuedFrame struct {
 }
 
 type linkQueue struct {
+	ready           chan *dispatch
+	prio, bulk      transferLane
+	index           map[transferKey]queueSlot
+	deletes         int
+	deleteBytes     int64
+	hbQueued        atomic.Bool
+	repair          *transfer
+	liveSinceRepair int
+	inFlight        *transfer
+	grantBytes      int64
+	grantRefill     time.Time
+	opening         bool
+	sendingHB       bool // Guarded by outbound.mu.
+	deleteDrops     uint64
+
 	protocol int32
 	ch       chan queuedFrame
 	bytes    atomic.Int64
@@ -296,6 +311,7 @@ type linkQueue struct {
 
 func newLinkQueue(protocol int32) *linkQueue {
 	return &linkQueue{
+		ready:    make(chan *dispatch, 1),
 		protocol: protocol,
 		ch:       make(chan queuedFrame, sendQueueLimit),
 	}
@@ -707,11 +723,12 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	// it at the next refresh.
 	var queued int
 	if s.protocolVersion == protocolVersionV2 {
-		v2Frames, v1Msgs, recordFailures := s.encodeValuesV2(spec.StateKey, values, failures)
-		queued = s.recordSent(spec.StateKey, values, recordFailures, now)
-		for _, frame := range v2Frames {
-			s.enqueueV2(frame)
-		}
+		jobs, v1Msgs, recordFailures := s.encodeValuesV2(spec.StateKey, values, failures)
+		// A delete must see the snapshot in both sent and the v2 queues.
+		s.sendMu.Lock()
+		queued = s.recordSentLocked(spec.StateKey, values, recordFailures, now)
+		s.queueTransfersV2(0, jobs)
+		s.sendMu.Unlock()
 		for _, msg := range v1Msgs {
 			s.enqueue(msg)
 		}
@@ -737,6 +754,10 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, now time.Time) int {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
+	return s.recordSentLocked(key, values, failures, now)
+}
+
+func (s *P2PSyncer) recordSentLocked(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, now time.Time) int {
 	if s.sent[key] == nil {
 		s.sent[key] = make(map[string]*sentValue)
 	}
@@ -809,7 +830,7 @@ func (s *P2PSyncer) broadcastDeleteV1(key fwkdl.StateKey, endpointIDs ...string)
 	if err != nil {
 		return err
 	}
-	s.enqueueDelete(linkProtocolV1, msg)
+	s.enqueueProtocol(linkProtocolV1, maxQueuedBytes, queuedFrame{data: msg, deletes: true})
 	return nil
 }
 
@@ -833,17 +854,6 @@ func (s *P2PSyncer) enqueue(msg []byte) {
 	s.enqueueProtocol(linkProtocolV1, maxQueuedBytes, queuedFrame{data: msg})
 }
 
-// enqueueDelete queues msg, which removes values, for every peer link on
-// protocol.
-func (s *P2PSyncer) enqueueDelete(protocol int32, msg []byte) {
-	frame := queuedFrame{data: msg, deletes: true}
-	if protocol == linkProtocolV2 {
-		s.enqueueProtocol(linkProtocolV2, maxV2QueuedBytes, frame)
-		return
-	}
-	s.enqueueProtocol(linkProtocolV1, maxQueuedBytes, frame)
-}
-
 func (s *P2PSyncer) enqueueProtocol(protocol int32, maxBytes int64, frame queuedFrame) {
 	s.lastSend[protocol].Store(time.Now().UnixNano())
 	for _, link := range *s.linkList.Load() {
@@ -856,18 +866,29 @@ func (s *P2PSyncer) enqueueProtocol(protocol int32, maxBytes int64, frame queued
 }
 
 func (s *P2PSyncer) enqueueFrameToLink(link *peerLink, q *linkQueue, maxBytes int64, frame queuedFrame) {
-	size := int64(len(frame.data))
-	if q.bytes.Add(size) > maxBytes {
-		q.bytes.Add(-size)
-		s.logQueueFull(link, q.protocol)
+	heartbeat := q.protocol == linkProtocolV2 && bytes.Equal(frame.data, v2HeartbeatFrame)
+	if heartbeat && q.hbQueued.Swap(true) {
 		return
 	}
-	select {
-	case q.ch <- frame:
-	default:
-		q.bytes.Add(-size)
-		s.logQueueFull(link, q.protocol)
+	size := int64(len(frame.data))
+	if q.bytes.Add(size) <= maxBytes {
+		select {
+		case q.ch <- frame:
+			return
+		default:
+		}
 	}
+	q.bytes.Add(-size)
+	if heartbeat {
+		q.hbQueued.Store(false)
+	}
+	s.logQueueFull(link, q.protocol)
+}
+
+func (s *P2PSyncer) logDeleteDrops(err error, total uint64) {
+	s.queueFullLog.Do(func() {
+		ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: dropped a delete batch", "deleteDrops", total)
+	})
 }
 
 // logQueueFull takes the protocol of the full queue, because the link may have
@@ -875,7 +896,7 @@ func (s *P2PSyncer) enqueueFrameToLink(link *peerLink, q *linkQueue, maxBytes in
 func (s *P2PSyncer) logQueueFull(link *peerLink, protocol int32) {
 	s.countDrops(protocol, dropQueueFull, 1)
 	s.queueFullLog.Do(func() {
-		ctrl.LoggerFrom(s.ctx).Error(errors.New("send queue full"), "p2p-syncer: dropped a message", "peer", link.id.String())
+		ctrl.LoggerFrom(s.ctx).Error(errSendQueueFull, "p2p-syncer: dropped a message", "peer", link.id.String())
 	})
 }
 
@@ -1415,6 +1436,9 @@ func (s *P2PSyncer) maintain() {
 			s.expire(now)
 			s.reconcileLinks(now)
 			s.sendHeartbeatsDue(now)
+			if s.protocolVersion == protocolVersionV2 {
+				s.schedule(now)
+			}
 		}
 	}
 }
@@ -1660,13 +1684,6 @@ func (s *P2PSyncer) stream(ctx context.Context, link *peerLink, q *linkQueue) er
 	}
 }
 
-// syncLink sends the peer of a stream that just opened the snapshot values last
-// sent under each state key, so a joining or restarting peer gets the state
-// without a resend to other peers. A value whose age reaches the key's TTL is
-// skipped: its publisher stopped sending it without a Delete. Sequenced keys are
-// skipped on a sequenced link, which gets their markers instead. The sync
-// replaces the messages the link queued while it was down, except Deletes. Those
-// go first, so a value deleted and then set again ends set.
 func (s *P2PSyncer) syncLink(stream grpc.ClientStream, link *peerLink) error {
 	q := link.queue.Load()
 	if q.protocol == linkProtocolV2 && s.isLeaving() {
@@ -1687,6 +1704,9 @@ drain:
 		select {
 		case frame := <-q.ch:
 			q.bytes.Add(-int64(len(frame.data)))
+			if q.protocol == linkProtocolV2 && bytes.Equal(frame.data, v2HeartbeatFrame) {
+				q.hbQueued.Store(false)
+			}
 			if frame.deletes {
 				deletes = append(deletes, frame.data)
 			}
@@ -1694,6 +1714,8 @@ drain:
 			break drain
 		}
 	}
+	var replay []*transfer
+	limit := cmp.Or(int(link.v2MaxFrame.Load()), maxV2MessageBytes)
 	for key, sent := range s.sent {
 		if s.seqSent[key] != nil && link.v2Cap.Load() == v2CapSequenced {
 			continue
@@ -1703,35 +1725,55 @@ drain:
 			ttl = ks.ttl
 		}
 		var values map[string][]byte
+		var ev v2pb.EndpointValue
 		for endpointID, sv := range sent {
 			// data is nil for a sequenced window that fits no snapshot frame.
-			if sv.data != nil && now.Sub(sv.sentAt) < ttl {
-				if values == nil {
-					values = make(map[string][]byte, len(sent))
-				}
-				values[endpointID] = sv.data
+			if sv.data == nil || now.Sub(sv.sentAt) >= ttl {
+				continue
 			}
+			if q.protocol == linkProtocolV2 {
+				ev.EndpointId, ev.Payload = endpointID, sv.data
+				if v2SnapshotFrameSize(v2SnapshotBaseSize(string(key))+v2EndpointEntrySize(&ev)) <= limit {
+					replay = append(replay, &transfer{id: s.cacheKey(key, endpointID), payload: sv.data, priority: isPriorityStateKey(key)})
+				}
+				continue
+			}
+			if values == nil {
+				values = make(map[string][]byte, len(sent))
+			}
+			values[endpointID] = sv.data
 		}
 		if values != nil {
 			snapshot[key] = values
 		}
 	}
+	// Queue the replay under sendMu so a newer publication replaces it.
+	if q.protocol == linkProtocolV2 {
+		s.outbound.mu.Lock()
+		q.discardGrants(&s.outbound)
+		// Replay and later renewals must follow all surviving removals.
+		for _, job := range q.prio.entries[q.prio.head:] {
+			if job != nil && !job.protected {
+				q.protect(job)
+			}
+		}
+		for _, j := range replay {
+			q.offer(j, false)
+		}
+		q.opening = false
+		s.outbound.mu.Unlock()
+	}
 	s.sendMu.Unlock()
 	s.recvMu.Unlock()
 
+	if q.protocol == linkProtocolV2 {
+		return nil
+	}
 	for i, msg := range deletes {
-		// Leave the stream open for the final Leaving frame.
-		if q.protocol == linkProtocolV2 && s.isLeaving() {
-			return nil
-		}
 		if err := stream.SendMsg(msg); err != nil {
 			// Keep the unsent Deletes for the next stream's sync.
-			maxBytes := int64(maxQueuedBytes)
-			if q.protocol == linkProtocolV2 {
-				maxBytes = maxV2QueuedBytes
-			}
 			for _, msg := range deletes[i:] {
-				s.enqueueFrameToLink(link, q, maxBytes, queuedFrame{data: msg, deletes: true})
+				s.enqueueFrameToLink(link, q, maxQueuedBytes, queuedFrame{data: msg, deletes: true})
 			}
 			return err
 		}
@@ -1741,27 +1783,10 @@ drain:
 	// together do not each hold a full copy of the state. A value that does not
 	// fit this peer's message limit is skipped, as it was when it was queued.
 	failures := make(map[string]error)
-	send := func(msg []byte) error {
-		// Leave the stream open for the final Leaving frame.
-		if q.protocol == linkProtocolV2 && s.isLeaving() {
-			return errSyncLeaving
-		}
-		return stream.SendMsg(msg)
-	}
 	for key, values := range snapshot {
-		var err error
-		if q.protocol == linkProtocolV2 {
-			if s.isLeaving() {
-				return nil
-			}
-			err = packAndEnqueueSnapshotsV2(key, values, int(link.v2MaxFrame.Load()), failures, send)
-		} else {
-			err = s.encodeValues(key, values, failures, send)
-		}
-		if errors.Is(err, errSyncLeaving) {
-			return nil
-		}
-		if err != nil {
+		if err := s.encodeValues(key, values, failures, func(msg []byte) error {
+			return stream.SendMsg(msg)
+		}); err != nil {
 			return err
 		}
 	}
