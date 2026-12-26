@@ -145,6 +145,9 @@ func (s *Server) serveMetrics(ctx context.Context) error {
 
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(crmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
+	if s.drain != nil {
+		mux.HandleFunc("POST /drain", s.drain.serve)
+	}
 	server := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,

@@ -277,6 +277,7 @@ type ecConnectorHandler func(http.ResponseWriter, *http.Request, string, []strin
 
 // Server is the reverse proxy server
 type Server struct {
+	drain              *drainState
 	logger             logr.Logger
 	addr               net.Addr      // the proxy TCP address
 	readyCh            chan struct{} // closed once addr is set and server is listening
@@ -412,6 +413,9 @@ func NewProxy(config Config) *Server {
 		nixlRequestIDFn:         newNIXLV2RequestID,
 	}
 
+	if config.MetricsPort > 0 {
+		server.drain = &drainState{done: make(chan struct{})}
+	}
 	server.setKVConnector()
 	if config.UseTLSForPrefiller {
 		server.prefillerURLPrefix = "https://"
@@ -481,6 +485,7 @@ func (s *Server) Start(ctx context.Context) error {
 // callers initialize them after setting the clone's serving and decoder addresses.
 func (s *Server) Clone() *Server {
 	return &Server{
+		drain:                   s.drain,
 		addr:                    s.addr,
 		readyCh:                 make(chan struct{}),
 		allowlistValidator:      s.allowlistValidator,
@@ -657,7 +662,11 @@ func (s *Server) createRoutes() http.Handler {
 
 	mux.Handle("/", s.decoderProxy)
 
-	return redirectEncodedInferencePath(mux, routing.PDHTTPPaths, grpcPaths)
+	handler := redirectEncodedInferencePath(mux, routing.PDHTTPPaths, grpcPaths)
+	if s.drain != nil {
+		return s.drain.wrap(handler)
+	}
+	return handler
 }
 
 // createProxyHandler creates a reverse proxy handler for the given host:port.
