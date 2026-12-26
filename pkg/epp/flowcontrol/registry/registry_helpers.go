@@ -107,10 +107,9 @@ func (b *priorityBand) setQueueActivity(mq *managedQueue, active bool) {
 }
 
 // initPriorityBand constructs the runtime state for a single priority level and registers it within the registry.
-// This is used during registry initialization and by addPriorityBand (dynamic provisioning).
+// This is used during registry initialization and by addPriorityBandLocked (dynamic provisioning).
 // The caller MUST hold fr.mu (Write Lock) as this method republishes the orderedPriorityLevels slice.
-func (fr *FlowRegistry) initPriorityBand(bandConfig *PriorityBandConfig) {
-	policyState := callFairnessNewState(fr.logger, bandConfig.FairnessPolicy)
+func (fr *FlowRegistry) initPriorityBand(bandConfig *PriorityBandConfig, policyState any) {
 	band := &priorityBand{
 		config:         *bandConfig,
 		queues:         make(map[string]*managedQueue),
@@ -128,19 +127,21 @@ func (fr *FlowRegistry) initPriorityBand(bandConfig *PriorityBandConfig) {
 	fr.orderedPriorityLevels.Store(&updated)
 }
 
-// callFairnessNewState guards dynamic and startup band initialization while
-// fr.mu is held. On panic it returns nil so the lock releases cleanly and Pick
-// rejects the missing state.
-func callFairnessNewState(logger logr.Logger, policy flowcontrol.FairnessPolicy) (state any) {
+// callFairnessNewState guards dynamic band initialization while fr.mu is held.
+// On panic it logs the stack, increments plugin_panics_total, and returns an
+// error so the caller leaves the band unprovisioned and retries later.
+func callFairnessNewState(logger logr.Logger, policy flowcontrol.FairnessPolicy) (state any, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			name := policy.TypedName()
 			metrics.RecordPluginPanic(contracts.FairnessPolicyExtensionPoint, name.Type, name.Name)
 			logger.Error(fmt.Errorf("%v", r), "Plugin panicked",
 				"extensionPoint", contracts.FairnessPolicyExtensionPoint, "plugin", name, "stack", string(debug.Stack()))
+			state = nil
+			err = fmt.Errorf("%s plugin %s panicked", contracts.FairnessPolicyExtensionPoint, name)
 		}
 	}()
-	return policy.NewState(context.Background())
+	return policy.NewState(context.Background()), nil
 }
 
 // addPriorityBand dynamically provisions a new priority band.
@@ -148,14 +149,23 @@ func callFairnessNewState(logger logr.Logger, policy flowcontrol.FairnessPolicy)
 // (see provisionPriorityBandLocked).
 // addPriorityBand must be called with the registry mutex acquired for writing
 func (fr *FlowRegistry) addPriorityBand(priority int) {
+	_ = fr.addPriorityBandLocked(priority)
+}
+
+func (fr *FlowRegistry) addPriorityBandLocked(priority int) error {
 	// Idempotency check.
 	if _, ok := fr.priorityBands.Load(priority); ok {
-		return
+		return nil
 	}
 
 	bandConfig := fr.config.PriorityBands[priority]
-	fr.initPriorityBand(bandConfig)
+	policyState, err := callFairnessNewState(fr.logger, bandConfig.FairnessPolicy)
+	if err != nil {
+		return err
+	}
+	fr.initPriorityBand(bandConfig, policyState)
 	fr.logger.V(logging.DEFAULT).Info("Dynamically added priority band", "priority", priority)
+	return nil
 }
 
 func (fr *FlowRegistry) priorityBandDefaultRequestTTL(priority int) (time.Duration, bool) {
