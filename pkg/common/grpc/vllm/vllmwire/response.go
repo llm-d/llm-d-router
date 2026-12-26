@@ -184,6 +184,26 @@ func (info *ResponseInfo) ECTransferParams() (map[string]any, error) {
 	return protoscan.DecodeStruct(info.ecTransferRaw)
 }
 
+// respPrefillProgress is GenerateResponse.prefill_progress. vllmpb is generated from an older proto.
+const respPrefillProgress protowire.Number = 3
+
+// OnlyPrefillProgress reports whether body is a sequence of complete frames that carry nothing but
+// GenerateResponse.prefill_progress. A vLLM server that runs with --enable-prefill-progress streams
+// them before the first output.
+func OnlyPrefillProgress(body []byte) bool {
+	fields := 0
+	only := true
+	err := grpcframe.ForEachPayload(body, func(payload []byte) {
+		err := protoscan.ForEachField(payload, func(num protowire.Number, _ protowire.Type, _, _ []byte) error {
+			fields++
+			only = only && num == respPrefillProgress
+			return nil
+		})
+		only = only && err == nil
+	})
+	return err == nil && only && fields > 0
+}
+
 // ScanGenerateResponse reads the routing-relevant fields from a
 // GenerateResponse payload without a full decode.
 func ScanGenerateResponse(payload []byte) (ResponseInfo, error) {
