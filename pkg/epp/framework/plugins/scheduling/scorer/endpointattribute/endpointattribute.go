@@ -23,9 +23,11 @@ import (
 	"fmt"
 	"math"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 )
 
 const (
@@ -42,6 +44,14 @@ var (
 	_ fwksched.Scorer          = &EndpointAttributeScorer{}
 	_ fwkplugin.ConsumerPlugin = &EndpointAttributeScorer{}
 )
+
+// builtinSampleFields maps the built-in scalar attributes of the core metrics
+// extractor to the samples that record when each was last observed.
+var builtinSampleFields = map[fwkplugin.DataKey]fwkdl.ScalarField{
+	attrmetrics.ScalarMetricDataKey(metrics.WaitingQueueSizeKey):    fwkdl.ScalarFieldWaitingQueueSize,
+	attrmetrics.ScalarMetricDataKey(metrics.RunningRequestsSizeKey): fwkdl.ScalarFieldRunningRequestsSize,
+	attrmetrics.ScalarMetricDataKey(metrics.KVCacheUsagePercentKey): fwkdl.ScalarFieldKVCacheUsagePercent,
+}
 
 // fixedRangeParameters normalizes the attribute value against a fixed
 // [min, max] range (e.g. kv-cache utilization, which is always in [0, 1]).
@@ -123,9 +133,14 @@ func NewEndpointAttributeScorer(name string, params parameters) (*EndpointAttrib
 		return nil, err
 	}
 
+	sampleField, builtin := builtinSampleFields[dataKey]
+
 	return &EndpointAttributeScorer{
 		typedName:     fwkplugin.TypedName{Type: EndpointAttributeScorerType, Name: name},
+		attributeKey:  params.AttributeKey,
 		dataKey:       dataKey,
+		builtin:       builtin,
+		sampleField:   sampleField,
 		lowerIsBetter: params.Algorithm.Type == AlgorithmLinearLowerIsBetter,
 		fixedRange:    normalization.FixedRange,
 	}, nil
@@ -136,8 +151,13 @@ func NewEndpointAttributeScorer(name string, params parameters) (*EndpointAttrib
 // linearly normalized against either a fixed [min, max] range or an adaptive
 // range computed across the candidates.
 type EndpointAttributeScorer struct {
-	typedName     fwkplugin.TypedName
-	dataKey       fwkplugin.DataKey
+	typedName    fwkplugin.TypedName
+	attributeKey string
+	dataKey      fwkplugin.DataKey
+	// builtin reports whether dataKey is a built-in scalar attribute, whose
+	// sample is sampleField.
+	builtin       bool
+	sampleField   fwkdl.ScalarField
 	lowerIsBetter bool
 	// fixedRange selects fixed-range normalization when set; adaptive-range
 	// normalization is used otherwise.
@@ -154,17 +174,45 @@ func (s *EndpointAttributeScorer) Category() fwksched.ScorerCategory {
 	return fwksched.Distribution
 }
 
-// Consumes returns the list of data that is consumed by the plugin.
+// Consumes returns the list of data that is consumed by the plugin. The
+// CustomScalarSample that readValue checks is left out: it has a producer only
+// when a customMetrics entry overrides the attribute, and startup logs a warning
+// for every declared key without one.
 func (s *EndpointAttributeScorer) Consumes() fwkplugin.DataDependencies {
-	return fwkplugin.DataDependencies{
-		Optional: map[fwkplugin.DataKey]any{
-			s.dataKey: attrmetrics.ScalarMetricValue(0),
-		},
+	optional := map[fwkplugin.DataKey]any{
+		s.dataKey: attrmetrics.ScalarMetricValue(0),
 	}
+	if s.builtin {
+		optional[attrmetrics.ScalarSampleDataKey(s.sampleField)] = fwkdl.ScalarSample{}
+	}
+	return fwkplugin.DataDependencies{Optional: optional}
+}
+
+// readValue returns the endpoint's value of the configured attribute. The
+// extractor keeps the last value of an attribute when a later scrape lacks the
+// metric, so a built-in attribute also needs a sample from the latest scrape.
+// Custom metrics may keep their last value, including one whose attributeKey
+// overrides a built-in attribute.
+func (s *EndpointAttributeScorer) readValue(endpoint fwksched.Endpoint) (float64, bool) {
+	value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
+	if !ok {
+		return 0, false
+	}
+	if s.builtin {
+		podMetrics := endpoint.GetMetrics()
+		sample, sampled := podMetrics.ScalarSample(s.sampleField)
+		if !sampled || !sample.ScrapeTime.Equal(podMetrics.UpdateTime) {
+			if _, overridden := podMetrics.CustomScalarSample(s.attributeKey); !overridden {
+				return 0, false
+			}
+		}
+	}
+	return float64(value), true
 }
 
 // Score returns the scoring result for the given list of endpoints based on the
-// configured endpoint attribute. Endpoints missing the attribute score 0.
+// configured endpoint attribute. Endpoints missing the attribute, or whose
+// latest scrape did not report a built-in one, score 0.
 func (s *EndpointAttributeScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	if s.fixedRange != nil {
 		return s.scoreFixedRange(endpoints)
@@ -177,12 +225,12 @@ func (s *EndpointAttributeScorer) Score(_ context.Context, _ *fwksched.Inference
 func (s *EndpointAttributeScorer) scoreFixedRange(endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
 	for _, endpoint := range endpoints {
-		value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
+		value, ok := s.readValue(endpoint)
 		if !ok {
 			scores[endpoint] = 0.0
 			continue
 		}
-		normalized := (float64(value) - s.fixedRange.Min) / (s.fixedRange.Max - s.fixedRange.Min)
+		normalized := (value - s.fixedRange.Min) / (s.fixedRange.Max - s.fixedRange.Min)
 		normalized = math.Max(0.0, math.Min(1.0, normalized))
 		if s.lowerIsBetter {
 			normalized = 1.0 - normalized
@@ -202,17 +250,16 @@ func (s *EndpointAttributeScorer) scoreAdaptiveRange(endpoints []fwksched.Endpoi
 	maxValue := math.Inf(-1)
 
 	for _, endpoint := range endpoints {
-		value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
+		value, ok := s.readValue(endpoint)
 		if !ok {
 			continue
 		}
-		floatValue := float64(value)
-		values[endpoint] = floatValue
-		if floatValue < minValue {
-			minValue = floatValue
+		values[endpoint] = value
+		if value < minValue {
+			minValue = value
 		}
-		if floatValue > maxValue {
-			maxValue = floatValue
+		if value > maxValue {
+			maxValue = value
 		}
 	}
 

@@ -21,11 +21,14 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 )
@@ -117,6 +120,51 @@ func TestEndpointAttributeScorerFactory(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, EndpointAttributeScorerType, plugin.TypedName().Type)
 			assert.Equal(t, "test-scorer", plugin.TypedName().Name)
+		})
+	}
+}
+
+func TestEndpointAttributeScorerConsumes(t *testing.T) {
+	tests := []struct {
+		name         string
+		attributeKey string
+		producer     *string
+		want         map[fwkplugin.DataKey]any
+	}{
+		{
+			name:         "builtin_attribute",
+			attributeKey: "WaitingQueueSize",
+			want: map[fwkplugin.DataKey]any{
+				attrmetrics.ScalarMetricDataKey("WaitingQueueSize"):                attrmetrics.ScalarMetricValue(0),
+				attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldWaitingQueueSize): fwkdl.ScalarSample{},
+			},
+		},
+		{
+			name:         "custom_attribute",
+			attributeKey: testAttributeKey,
+			want: map[fwkplugin.DataKey]any{
+				attrmetrics.ScalarMetricDataKey(testAttributeKey): attrmetrics.ScalarMetricValue(0),
+			},
+		},
+		{
+			name:         "builtin_name_from_another_producer",
+			attributeKey: "WaitingQueueSize",
+			producer:     ptr.To("other-extractor"),
+			want: map[fwkplugin.DataKey]any{
+				fwkplugin.NewDataKey("WaitingQueueSize", "other-extractor"): attrmetrics.ScalarMetricValue(0),
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			scorer, err := NewEndpointAttributeScorer("test-scorer", parameters{
+				AttributeKey: test.attributeKey,
+				Producer:     test.producer,
+				Algorithm:    algorithmParameters{Type: AlgorithmLinearLowerIsBetter},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, fwkplugin.DataDependencies{Optional: test.want}, scorer.Consumes())
 		})
 	}
 }
@@ -330,6 +378,32 @@ func TestEndpointAttributeScorerScoreFixedRange(t *testing.T) {
 				assert.InDelta(t, test.expectedScores[i], scores[endpoint], 0.0001,
 					"endpoint %d should have score %f", i, test.expectedScores[i])
 			}
+		})
+	}
+}
+
+func TestEndpointAttributeScorerNeedsBuiltinSample(t *testing.T) {
+	scorer, err := NewEndpointAttributeScorer("test-scorer", parameters{
+		AttributeKey: "WaitingQueueSize",
+		Algorithm:    algorithmParameters{Type: AlgorithmLinearLowerIsBetter},
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		metrics *fwkdl.Metrics
+	}{
+		{name: "nil_metrics", metrics: nil},
+		{name: "never_scraped", metrics: &fwkdl.Metrics{}},
+		{name: "scrape_without_samples", metrics: &fwkdl.Metrics{UpdateTime: time.Now()}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			attrs := fwkdl.NewAttributes()
+			attrs.Put(attrmetrics.ScalarMetricDataKey("WaitingQueueSize"), attrmetrics.ScalarMetricValue(0))
+			endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, test.metrics, attrs)
+			assert.InDelta(t, 0.0, scorer.Score(t.Context(), nil, []fwksched.Endpoint{endpoint})[endpoint], 0)
 		})
 	}
 }
