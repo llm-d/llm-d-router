@@ -28,6 +28,7 @@ import (
 	"k8s.io/utils/ptr"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -575,6 +576,38 @@ func TestVllmHTTPParser_Claims(t *testing.T) {
 
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("Claims() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestVllmHTTPParser_ParseResponse_FinishReasonAndToolCalls(t *testing.T) {
+	t.Parallel()
+
+	parser := NewVllmHTTPParser()
+
+	nonStream, err := parser.ParseResponse(
+		context.Background(),
+		[]byte(`{"choices":[{"index":0,"message":{"tool_calls":[{"id":"c1"}]},"finish_reason":"tool_calls"}]}`),
+		map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+		true,
+	)
+	if err != nil {
+		t.Fatalf("non-streaming ParseResponse() error = %v", err)
+	}
+	if nonStream.FinishReason != reqcommon.FinishReasonToolCalls || !nonStream.HasToolCalls {
+		t.Errorf("non-streaming got FinishReason=%q HasToolCalls=%v, want tool_calls/true", nonStream.FinishReason, nonStream.HasToolCalls)
+	}
+
+	stream, err := parser.ParseResponse(
+		context.Background(),
+		[]byte("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"),
+		map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream},
+		true,
+	)
+	if err != nil {
+		t.Fatalf("streaming ParseResponse() error = %v", err)
+	}
+	if stream.FinishReason != reqcommon.FinishReasonLength || stream.HasToolCalls {
+		t.Errorf("streaming got FinishReason=%q HasToolCalls=%v, want length/false", stream.FinishReason, stream.HasToolCalls)
 	}
 }
 

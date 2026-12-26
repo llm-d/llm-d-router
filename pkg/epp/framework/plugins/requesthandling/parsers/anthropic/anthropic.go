@@ -154,11 +154,15 @@ func (p *AnthropicParser) ParseResponse(_ context.Context, body []byte, headers 
 		return parseStreamResponse(body), nil
 	}
 
-	usage, err := extractUsage(body)
+	usage, finishReason, hasToolCalls, err := extractResponse(body)
 	if err != nil {
 		return nil, err
 	}
-	return &fwkrh.ParsedResponse{Usage: usage}, nil
+	return &fwkrh.ParsedResponse{
+		Usage:        usage,
+		FinishReason: finishReason,
+		HasToolCalls: hasToolCalls,
+	}, nil
 }
 
 func isEventStream(headers map[string]string) bool {
@@ -174,25 +178,40 @@ func isEventStream(headers map[string]string) bool {
 	return false
 }
 
-func extractUsage(responseBytes []byte) (*request.Usage, error) {
-	var responseBody map[string]any
-	if err := json.Unmarshal(responseBytes, &responseBody); err != nil {
-		return nil, err
+func extractResponse(responseBytes []byte) (usage *request.Usage, finishReason string, hasToolCalls bool, err error) {
+	var body struct {
+		Usage      map[string]any `json:"usage"`
+		StopReason string         `json:"stop_reason"`
+		Content    []struct {
+			Type string `json:"type"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(responseBytes, &body); err != nil {
+		return nil, "", false, err
 	}
 
-	usg, ok := responseBody[reqcommon.FieldUsage].(map[string]any)
-	if !ok {
-		return nil, nil //nolint:nilnil
+	finishReason = body.StopReason
+	hasToolCalls = finishReason == reqcommon.StopReasonToolUse
+	if !hasToolCalls {
+		for i := range body.Content {
+			if body.Content[i].Type == reqcommon.BlockTypeToolUse {
+				hasToolCalls = true
+				break
+			}
+		}
 	}
 
-	var tokens inputTokens
-	tokens.add(usg)
-	var usage request.Usage
-	tokens.apply(&usage)
-	usage.CompletionTokens, _ = usagecommon.Count(usg[reqcommon.FieldOutputTokens])
-	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	if body.Usage != nil {
+		var tokens inputTokens
+		tokens.add(body.Usage)
+		var u request.Usage
+		tokens.apply(&u)
+		u.CompletionTokens, _ = usagecommon.Count(body.Usage[reqcommon.FieldOutputTokens])
+		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+		usage = &u
+	}
 
-	return &usage, nil
+	return usage, finishReason, hasToolCalls, nil
 }
 
 // inputTokens accumulates the three Messages API input counts across the events
@@ -252,6 +271,12 @@ func (t inputTokens) apply(usage *request.Usage) {
 //
 //	event: message_stop
 //	data: {"type":"message_stop"}
+var (
+	usageBytes      = []byte(reqcommon.FieldUsage)
+	stopReasonBytes = []byte(reqcommon.FieldStopReason)
+	toolUseBytes    = []byte(reqcommon.BlockTypeToolUse)
+)
+
 func parseStreamResponse(chunk []byte) *fwkrh.ParsedResponse {
 	resp := &fwkrh.ParsedResponse{}
 	var tokens inputTokens
@@ -263,8 +288,9 @@ func parseStreamResponse(chunk []byte) *fwkrh.ParsedResponse {
 			continue
 		}
 		resp.StreamedEvents++
-		// Safe because only message_start/message_delta carry usage, both with a literal "usage" key.
-		if !bytes.Contains(content, []byte(reqcommon.FieldUsage)) {
+		if !bytes.Contains(content, usageBytes) &&
+			!bytes.Contains(content, stopReasonBytes) &&
+			!bytes.Contains(content, toolUseBytes) {
 			continue
 		}
 
@@ -273,6 +299,12 @@ func parseStreamResponse(chunk []byte) *fwkrh.ParsedResponse {
 			Message struct {
 				Usage map[string]any `json:"usage"`
 			} `json:"message"`
+			Delta struct {
+				StopReason string `json:"stop_reason"`
+			} `json:"delta"`
+			ContentBlock struct {
+				Type string `json:"type"`
+			} `json:"content_block"`
 			Usage map[string]any `json:"usage"`
 		}
 		if err := json.Unmarshal(content, &event); err != nil {
@@ -286,7 +318,17 @@ func parseStreamResponse(chunk []byte) *fwkrh.ParsedResponse {
 				tokens = inputTokens{}
 				tokens.add(event.Message.Usage)
 			}
+		case reqcommon.MessageEventContentBlockStart:
+			if event.ContentBlock.Type == reqcommon.BlockTypeToolUse {
+				resp.HasToolCalls = true
+			}
 		case reqcommon.MessageEventDelta:
+			if event.Delta.StopReason != "" {
+				resp.FinishReason = event.Delta.StopReason
+				if event.Delta.StopReason == reqcommon.StopReasonToolUse {
+					resp.HasToolCalls = true
+				}
+			}
 			if event.Usage != nil {
 				hasUsage = true
 				tokens.add(event.Usage)

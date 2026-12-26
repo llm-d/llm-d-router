@@ -101,3 +101,7 @@ func (m *instrumentedIndex) GetRequestKeys(ctx context.Context, engineKeys []Blo
 func (m *instrumentedIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
 	return m.next.Clear(ctx, podIdentifier, deviceTiers...)
 }
+
+func (m *instrumentedIndex) Unwrap() Index {
+	return m.next
+}
