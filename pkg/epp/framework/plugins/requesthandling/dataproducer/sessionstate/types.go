@@ -212,11 +212,10 @@ func ReadSessionState(r *fwksched.InferenceRequest) (SessionState, bool) {
 // refreshed off the dispatch goroutine and published as a DynamicAttribute so
 // fairness pickers read it in O(1) without scanning sessions.
 type EndpointSessionSummary struct {
-	Sessions       sets.Set[string]
-	ActingTokens   int64
-	IdleTokens     int64
-	ArchivedTokens int64
-	RefreshedAt    time.Time
+	Sessions     sets.Set[string]
+	ActingTokens int64
+	IdleTokens   int64
+	RefreshedAt  time.Time
 }
 
 // Clone implements datalayer.Cloneable.
@@ -229,11 +228,10 @@ func (s *EndpointSessionSummary) Clone() fwkdl.Cloneable {
 		sessions = s.Sessions.Clone()
 	}
 	return &EndpointSessionSummary{
-		Sessions:       sessions,
-		ActingTokens:   s.ActingTokens,
-		IdleTokens:     s.IdleTokens,
-		ArchivedTokens: s.ArchivedTokens,
-		RefreshedAt:    s.RefreshedAt,
+		Sessions:     sessions,
+		ActingTokens: s.ActingTokens,
+		IdleTokens:   s.IdleTokens,
+		RefreshedAt:  s.RefreshedAt,
 	}
 }
 

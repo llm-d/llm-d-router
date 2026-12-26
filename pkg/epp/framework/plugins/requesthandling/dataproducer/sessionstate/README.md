@@ -66,9 +66,8 @@ copies every session bound to the endpoint.
 
 Each endpoint also carries a `sessionstate.EndpointSessionSummary` under
 `EndpointSessionSummaryDataKey`, recomputed every `summaryRefreshSeconds`. It
-holds the IDs of the sessions present on the endpoint and their
-`ActingTokens`, `IdleTokens`, and `ArchivedTokens`, counting a prefix block
-shared by several sessions once. `sessionstate.PeekEndpointSessionSummary`
+holds the IDs of the sessions present on the endpoint and their `ActingTokens`
+and `IdleTokens`, counting a prefix block shared by several sessions once. `sessionstate.PeekEndpointSessionSummary`
 returns the latest snapshot, or `false` before the first refresh and after the
 endpoint leaves the pool.
 

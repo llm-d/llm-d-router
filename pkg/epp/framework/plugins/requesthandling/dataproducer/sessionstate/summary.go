@@ -32,20 +32,17 @@ type summaryBlockKey struct {
 
 // summaryStatusPriority orders lifecycle statuses from highest to lowest
 // activity so a prefix block shared across sessions is attributed once to the
-// most active status referencing it and never double-counted in idle or
-// archived totals.
+// most active status referencing it and never double-counted in idle totals.
 var summaryStatusPriority = [...]LifecycleStatus{
 	LifecycleStatusRunning,
 	LifecycleStatusActing,
 	LifecycleStatusIdle,
-	LifecycleStatusArchived,
 }
 
 // ComputeEndpointSessionSummary computes the block-deduplicated session rollup
 // for endpointID across sessions. Shared prefix blocks are credited at most
-// once in priority order: running, acting, idle, archived. Running sessions
-// claim shared blocks so they are not counted as acting, idle, or archived
-// capacity. Sessions whose issuing prefix producer is absent or unsupported
+// once in priority order: running, acting, idle. Running sessions claim shared
+// blocks so they are not counted as acting or idle capacity. Sessions whose issuing prefix producer is absent or unsupported
 // fall back to ContextTokens on their bound endpoint.
 func ComputeEndpointSessionSummary(
 	endpointID string,
@@ -129,11 +126,9 @@ func computeEndpointSessionSummary(
 				summary.ActingTokens += tokens
 			case LifecycleStatusIdle:
 				summary.IdleTokens += tokens
-			case LifecycleStatusArchived:
-				summary.ArchivedTokens += tokens
 			case LifecycleStatusRunning, LifecycleStatusNew:
 				// Running sessions claim shared blocks in seenBlocks so lower
-				// tiers do not count active blocks as acting, idle, or archived.
+				// tiers do not count active blocks as acting or idle.
 			}
 		}
 	}

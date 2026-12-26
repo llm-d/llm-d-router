@@ -98,20 +98,13 @@ func setupSummaryBenchmark(b *testing.B, numSessions, numEndpoints int) (*Produc
 			BlockSizeTokens: 64,
 			Hashes:          hashes,
 		})
-		switch i % 4 {
+		switch i % 3 {
 		case 0:
 			// Leave running.
 		case 1:
 			producer.registry.RecordResponse(identity, reqID, true, TurnUsage{InputTokens: 512, OutputTokens: 32, TotalTokens: 544}, ResponseSignal{FinishReason: reqcommon.FinishReasonToolCalls, HasToolCalls: true})
 		case 2:
 			producer.registry.RecordResponse(identity, reqID, true, TurnUsage{InputTokens: 512, OutputTokens: 32, TotalTokens: 544}, ResponseSignal{FinishReason: reqcommon.FinishReasonStop})
-		case 3:
-			producer.registry.RecordResponse(identity, reqID, true, TurnUsage{InputTokens: 512, OutputTokens: 32, TotalTokens: 544}, ResponseSignal{FinishReason: reqcommon.FinishReasonStop})
-			producer.registry.mu.Lock()
-			rec := producer.registry.sessions[identity]
-			rec.state.Status = LifecycleStatusArchived
-			rec.publishLocked()
-			producer.registry.mu.Unlock()
 		}
 	}
 
@@ -135,7 +128,7 @@ func BenchmarkEndpointSessionSummary_PickRead(b *testing.B) {
 				if !ok {
 					b.Fatal("expected EndpointSessionSummary")
 				}
-				sink += summary.ActingTokens + summary.IdleTokens + summary.ArchivedTokens + int64(summary.Sessions.Len())
+				sink += summary.ActingTokens + summary.IdleTokens + int64(summary.Sessions.Len())
 				if summary.Sessions.Has("sess-0000") {
 					sink++
 				}

@@ -291,7 +291,6 @@ func TestEndpointSessionSummary_BlockDeduplicationAcrossStatuses(t *testing.T) {
 				20: {}, // acting unique
 				30: {}, // shared between acting & idle
 				40: {}, // idle unique
-				50: {}, // archived unique
 			},
 		},
 	}
@@ -341,37 +340,18 @@ func TestEndpointSessionSummary_BlockDeduplicationAcrossStatuses(t *testing.T) {
 		ResponseSignal{FinishReason: reqcommon.FinishReasonStop},
 	)
 
-	// 4. Archived session has [1, 2, 40, 50] and 10 completion tokens.
-	// [1, 2] claimed by running, [40] claimed by idle -> archived claims [50] = 1*64 + 10 = 74.
-	producer.registry.RecordDispatch("s-archived", "req-arch", "default/pod-a", 256, hashes(1, 2, 40, 50))
-	producer.registry.RecordResponse(
-		"s-archived",
-		"req-arch",
-		true,
-		TurnUsage{InputTokens: 256, OutputTokens: 10, TotalTokens: 266},
-		ResponseSignal{FinishReason: reqcommon.FinishReasonStop},
-	)
-	// Set archived status directly on the record to verify summary bucketing before M2-A adds Archive().
-	producer.registry.mu.Lock()
-	rec := producer.registry.sessions["s-archived"]
-	rec.state.Status = LifecycleStatusArchived
-	rec.publishLocked()
-	producer.registry.mu.Unlock()
-
 	producer.RefreshEndpointSummaries()
 
 	summary, ok := PeekEndpointSessionSummary(epA)
 	require.True(t, ok)
 	wantKeys := sets.New(
 		"s-acting",
-		"s-archived",
 		"s-idle",
 		"s-running",
 	)
 	assert.True(t, summary.Sessions.Equal(wantKeys), "got %v, want %v", summary.Sessions, wantKeys)
 	assert.Equal(t, int64(2*64+15), summary.ActingTokens)
 	assert.Equal(t, int64(1*64+20), summary.IdleTokens)
-	assert.Equal(t, int64(1*64+10), summary.ArchivedTokens)
 	assert.False(t, summary.RefreshedAt.IsZero())
 
 	// Attributes.Get returns a deep clone: mutating Sessions does not corrupt the published snapshot.
@@ -523,7 +503,7 @@ func TestEndpointSessionSummary_BackgroundRefreshConcurrentSafe(t *testing.T) {
 		defer wg.Done()
 		for range 100 {
 			if summary, ok := PeekEndpointSessionSummary(epA); ok {
-				_ = summary.ActingTokens + summary.IdleTokens + summary.ArchivedTokens
+				_ = summary.ActingTokens + summary.IdleTokens
 			}
 		}
 	}()
@@ -595,7 +575,6 @@ func TestEndpointSessionSummary_EmptyAndDirectCompute(t *testing.T) {
 	assert.Nil(t, emptySummary.Sessions)
 	assert.Zero(t, emptySummary.ActingTokens)
 	assert.Zero(t, emptySummary.IdleTokens)
-	assert.Zero(t, emptySummary.ArchivedTokens)
 	assert.False(t, emptySummary.RefreshedAt.IsZero())
 
 	now := time.Unix(1700000000, 0)
