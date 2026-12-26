@@ -139,6 +139,45 @@ func TestLadderPerfectRoutingPicksLongestPrefix(t *testing.T) {
 	require.Equal(t, rung{hits: 1, blocks: 8}, l.routed)
 }
 
+func TestLadderLosses(t *testing.T) {
+	guarded := record(2, "e3", []string{"e2", "e3"}, 1, 2, 3, 4)
+	guarded.Filters = []capture.Filter{{Name: "role", Removed: []string{"other"}}, {Name: "guard", Removed: []string{"e1"}}}
+	covered := record(3, "e3", []string{"e3"}, 1, 2, 3, 4)
+	covered.Filters = []capture.Filter{{Name: "guard", Removed: []string{"e1", "e2"}}}
+	all := []string{"e1", "e2", "e3"}
+	l, err := computeLadder([]capture.Record{
+		record(0, "e1", all, 1, 2, 3, 4),
+		// e1 holds both blocks and stays a candidate.
+		record(1, "e2", all, 1, 2),
+		// The guard removes e1 with four blocks, e2 has two, and the pick has none.
+		guarded,
+		// The guard removes e1 again, but the pick holds as much.
+		covered,
+	}, 100)
+	require.NoError(t, err)
+	require.Equal(t, rung{hits: 4, blocks: 14}, l.routed)
+	require.Equal(t, map[string]*loss{pickLoss: {blocks: 4, records: 2}, "guard": {blocks: 2, records: 1}}, l.lost)
+}
+
+// TestLadderLossesInFilterOrder checks that each filter is charged only for the
+// drop across it, whatever the filters after it remove.
+func TestLadderLossesInFilterOrder(t *testing.T) {
+	last := record(3, "e4", []string{"e4"}, 1, 2, 3)
+	last.Filters = []capture.Filter{
+		{Name: "first", Removed: []string{"e1"}},
+		{Name: "second", Removed: []string{"e2"}},
+		{Name: "third", Removed: []string{"e3"}},
+	}
+	l, err := computeLadder([]capture.Record{
+		record(0, "e1", []string{"e1", "e2", "e3", "e4"}, 1, 2, 3),
+		record(1, "e2", []string{"e2"}, 1),
+		record(2, "e3", []string{"e3"}, 1, 2),
+		last,
+	}, 100)
+	require.NoError(t, err)
+	require.Equal(t, map[string]*loss{"first": {blocks: 1, records: 1}, "third": {blocks: 2, records: 1}}, l.lost)
+}
+
 func TestLadderObservedRungs(t *testing.T) {
 	r0 := record(0, "e1", both, 1, 2)
 	r0.PredictedCachedTokens = ptr(20) // more than the prompt holds

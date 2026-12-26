@@ -22,7 +22,9 @@ limitations under the License.
 // the prefix-cache hit-rate ladder: the reuse the workload allows, what the
 // fleet's KV capacity keeps of it, what perfect routing over per-endpoint
 // caches keeps, and what the router's own picks keep, followed by the hit
-// rates the router predicted and the engines reported. It replays one
+// rates the router predicted and the engines reported. Below it, the cached
+// prefixes that the picks gave up are charged to the filter that removed their
+// endpoint, or to the scorers and the picker. It replays one
 // scheduling profile, since each profile picks from its own endpoints; a
 // capture with several profiles, such as prefill and decode, needs --profile.
 package main

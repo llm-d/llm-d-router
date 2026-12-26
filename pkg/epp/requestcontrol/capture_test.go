@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -165,6 +166,30 @@ func TestHandleRequest_CapturesEachProfile(t *testing.T) {
 	require.Equal(t, wantHashes, prefillRecord.BlockHashes)
 	require.Nil(t, prefillRecord.PredictedCachedTokens)
 	require.Equal(t, ptr.To(32), prefillRecord.EngineCachedTokens)
+}
+
+// A profile whose run failed names its filters too: one of them removed the
+// last endpoint.
+func TestDecisionRecords_NameTheFiltersThatRemovedEndpoints(t *testing.T) {
+	podA, podB, podC := captureTestEndpoint("pod-a"), captureTestEndpoint("pod-b"), captureTestEndpoint("pod-c")
+	request := captureTestRequest(16)
+	request.PutAttribute(fwksched.FilterResultsKey("default"), []fwksched.FilterResult{
+		{Name: "health"},
+		{Name: "guard", Removed: []fwkdl.ID{podC.GetMetadata().ID, podB.GetMetadata().ID}},
+	})
+	request.PutAttribute(fwksched.FilterResultsKey("failed"), []fwksched.FilterResult{
+		{Name: "role", Removed: []fwkdl.ID{podA.GetMetadata().ID}},
+	})
+	result := singleProfileResult(podA, podA)
+	result.ProfileResults["failed"] = nil
+	result.ProfileResults["unfiltered"] = result.ProfileResults["default"]
+
+	records := decisionRecords(t.Context(), request, result, 16, attrprefix.PrefixCacheMatchInfoDataKey, time.Now())
+	require.Len(t, records, 3)
+	require.Equal(t, []capture.Filter{{Name: "guard", Removed: []string{"ns/pod-b", "ns/pod-c"}}}, records[0].Filters)
+	require.Equal(t, []capture.Filter{{Name: "role", Removed: []string{"ns/pod-a"}}}, records[1].Filters)
+	require.Empty(t, records[1].Endpoint)
+	require.Nil(t, records[2].Filters)
 }
 
 func TestHandleRequest_CapturesPredictionBoundedByPrompt(t *testing.T) {
