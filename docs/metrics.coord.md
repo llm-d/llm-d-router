@@ -182,6 +182,33 @@ Recorded by the decode and conditional-decode steps when `pipeline.force_stream`
 *   **Labels:** `step` (`decode` or `conditional-decode`)
 *   **Description:** Bytes currently reserved against the shared `force_stream_buffer_size` budget by in-flight forced requests of each step. Both steps reserve from one budget, so the sum over `step` is what the budget bounds. A request reserves for its generated reply and, on the Responses API, also its own body size, since the reply echoes the request fields. Under incremental delivery (`pipeline.force_stream_delivery: incremental`), a single-choice chat, completions or generate reply, or a Messages reply, sends its first content as soon as it folds and each further 16KiB as it accumulates, so it reserves one frame and its envelope instead. It returns to 0 when no forced request is in flight. It counts wire bytes, not process memory.
 
+### Request shape and overhead
+
+Each metric carries its own label.
+
+| Name | Type | Notes |
+|---|---|---|
+| `encode_subrequests` | Histogram | Encode sub-requests produced by one request; `0` when encode does not run. Label `route`; buckets 0 to 256. |
+| `orchestration_overhead_seconds` | Histogram | Coordinator wall time outside request parsing and pipeline steps; `GeneralLatencyBuckets` (5 ms to 1 h). Label `route`. |
+| `media_items` | Histogram | Media items of one type in one request. Label `media_type` (`image` or `other`); buckets 0 to 256. |
+| `media_download_duration_seconds` | Histogram | One media download attempt, including failed and cancelled ones; `GeneralLatencyBuckets` (5 ms to 1 h). Label `result` (`success`, `error`, `cancelled`). |
+| `response_size_bytes` | Histogram | Bytes written to the client, including partial writes on a disconnect; `ResponseSizeBuckets` (16 B to 64 MiB). Label `stream` (`true` or `false`). |
+
+`route` is `chat_completions`, `completions`, `responses`, `messages`, `generate`, or `unknown`.
+
+### Traffic mirroring
+
+Recorded by the `async-broker` step when `mirroring_config` is set. See
+[Shadow traffic mirroring](coordinator_async_broker.md#shadow-traffic-mirroring-mirroring_config).
+
+| Name | Type | Notes |
+|---|---|---|
+| `mirror_requests_total` | Counter | Mirroring decisions. Labels `model_name`, `mode` (`passthrough`, `enqueue`, `wait`), and `status` (`mirrored`, `enqueue_error`, `skipped_streaming`, `skipped_sampling`). |
+| `mirror_results_stored_total` | Counter | Responses handled for the evaluation queues. Labels `pool` (`primary` or `shadow`) and `status` (`success`, `upstream_error`, `store_error`, `skipped_oversize`). |
+| `mirror_shadow_duration_seconds` | Histogram | Time from shadow enqueue to the stored shadow evaluation record; `GeneralLatencyBuckets` (5 ms to 1 h). Label `model_name`. |
+| `mirror_eval_evicted_total` | Counter | Unread evaluation records evicted when a queue exceeds `max_entries`. Label `pool`. |
+| `mirror_inflight` | Gauge | Mirrored requests queued or in flight for shadow submission. No labels. |
+
 ## Relationship to EPP metrics
 
 | Coordinator metric | EPP counterpart | Difference |
@@ -198,20 +225,20 @@ Recorded by the decode and conditional-decode steps when `pipeline.force_stream`
 
 The coordinator emits no output or cached token-count metrics. Those values live in the vLLM `usage` block, and reading them means parsing the streamed SSE response. The decode step parses the usage frame only on a disaggregated request, and only to rewrite the cached-token count, in the schema the route documents, to the prefill worker's; every other frame is proxied straight to the client and no count is extracted. A force-streamed request is parsed whole to reassemble it, but its usage block is passed to the client without recording a count. Input tokens are recorded (see [`request_input_tokens`](#request-family)): the renderer returns the token IDs, so the count is in hand after render, with no response parsing and no dependency on EPP.
 
-### Per-request image visibility
+### Per-request image size
 
-Neither the coordinator nor EPP tracks per-request image count or size. Image count is only visible in aggregate via `upstream_request_total{upstream="encode"}`. Size is available but unrecorded: `replace-media-urls` downloads each URL image and base64-encodes it, so every entry, inline or fetched, carries its payload through the coordinator.
+`media_items{media_type="image"}` records the image count of a request. Image size is available but unrecorded: `replace-media-urls` downloads each URL image and base64-encodes it, so every entry, inline or fetched, carries its payload through the coordinator.
 
 *Future candidates:* 
-*   `request_images`: Histogram of multimodal entries per request.
 *   `image_bytes`: Histogram of decoded payload size per entry.
 *   `image_placeholder_tokens`: Histogram of placeholder length per entry, the token-space counterpart to `image_bytes`.
 
 ## Cardinality
 
-`model_name` labels every request-family metric, `execution_path_total`, and `force_stream_total`,
-which together are every metric that carries it. The handler takes the value straight from the request body without
-validation. Each distinct value creates its own set of series, and a histogram multiplies that by
+`model_name` labels the request family (except `body_fields_sanitized_total`), `execution_path_total`,
+`prompt_token_mismatch_total`, `force_stream_total`, `mirror_requests_total`, and
+`mirror_shadow_duration_seconds`, which together are every metric that carries it. The handler
+takes the value straight from the request body without validation. Each distinct value creates its own set of series, and a histogram multiplies that by
 its bucket count, so a client looping over invented model names grows the coordinator's memory
 without bound. This is reachable by any client, and it is a mitigation the implementation has to
 carry.
