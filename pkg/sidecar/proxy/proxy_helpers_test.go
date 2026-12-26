@@ -376,7 +376,7 @@ var _ = Describe("readJSONBody", func() {
 })
 
 var _ = Describe("createDecoderProxyHandler", func() {
-	DescribeTable("answers a refused decoder connection with a 503 in the request's error envelope",
+	DescribeTable("answers a refused decoder connection with a 502 in the request's error envelope",
 		func(path, want string) {
 			decoder := httptest.NewServer(http.NotFoundHandler())
 			decoderURL, err := url.Parse(decoder.URL)
@@ -390,14 +390,14 @@ var _ = Describe("createDecoderProxyHandler", func() {
 			proxy.createDecoderProxyHandler(decoderURL, false).ServeHTTP(w, r)
 
 			resp := w.Result()
-			Expect(resp.StatusCode).To(Equal(http.StatusServiceUnavailable))
+			Expect(resp.StatusCode).To(Equal(http.StatusBadGateway))
 			Expect(resp.Header.Get("Content-Type")).To(Equal("application/json"))
 			Expect(w.Body.String()).To(MatchJSON(want))
 		},
 		Entry("chat completions", reqcommon.PathChatCompletions,
-			`{"error":{"message":"The decode node is not ready. Please check that the vLLM service is running and the port configuration is correct.","type":"server_error","code":503}}`),
+			`{"error":{"message":"The decode node is not ready. Please check that the vLLM service is running and the port configuration is correct.","type":"server_error","code":502}}`),
 		Entry("messages", reqcommon.PathMessages,
-			`{"type":"error","error":{"type":"overloaded_error","message":"The decode node is not ready. Please check that the vLLM service is running and the port configuration is correct."}}`),
+			`{"type":"error","error":{"type":"api_error","message":"The decode node is not ready. Please check that the vLLM service is running and the port configuration is correct."}}`),
 	)
 
 	// The catch-all route reaches the decoder without the inference handler,
@@ -452,7 +452,7 @@ var _ = Describe("createDecoderProxyHandler", func() {
 		proxy.createDecoderProxyHandler(decoderURL, false).ServeHTTP(w, r)
 
 		resp := w.Result()
-		Expect(resp.StatusCode).To(Equal(http.StatusServiceUnavailable))
+		Expect(resp.StatusCode).To(Equal(http.StatusBadGateway))
 		Expect(w.Body.String()).To(ContainSubstring("the SGLang service is running"))
 		Expect(w.Body.String()).ToNot(ContainSubstring("vLLM"))
 		Expect(*logged).To(ContainElement(ContainSubstring("failed to connect to SGLang decoder")))
