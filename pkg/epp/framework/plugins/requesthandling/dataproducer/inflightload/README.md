@@ -43,10 +43,18 @@ Endpoint departure events (pod removed from the pool) are handled via the `Endpo
 | `prefixMatchInfoProducerName` | `string` | No | _(none)_ | Optional `prefix-cache producer` name to read to find cached prefix discount. Unset reads `approx-prefix-cache-producer`, which can be a [name of the precise producer](../preciseprefixcache/README.md). |
 | `syncCrossReplicaState` | `bool` | No | `true` | When a `CrossReplicaSyncer` is configured, publishes this producer's per-endpoint load and adds the other replicas' published load to the value its consumers read. Set `false` to count only this replica's requests (when `engineLoadAttributeKey` is active and fresh, anchored `Tokens` still reflects the whole engine backlog across replicas). See [Multiple active replicas](../../../../../flowcontrol/README.md#multiple-active-replicas). |
 | `kvEventsSourceRef` | `string` | No | _(none)_ | Name of the `kv-events-source` covering the engines that decode the requests (the decode engines in disaggregated serving). With it set, the producer matches requests by the session id the engine reads on that route, stamps one where that route allows it, and completes their prefill accounting from those engines' `BlockStored` events. Requires a `token-producer` that emits exact engine tokens (`exact_tokens: "true"`, provided by `backend: vllm` or `backend: passthrough`): the match compares the request's token ids with the event's, so the producer requires that capability on the tokenized request and startup rejects `backend: estimate`. The engines have to run prefix caching with KV cache events enabled and echo the session id on `BlockStored`; requests without matching events use the response signals described under Token Release Timing. |
+| `trackActiveBlockShadow` | `bool` | No | `false` | Tracks full input-block commitments through stream completion for capacity shadow observations. Requires `syncCrossReplicaState: false`. |
 | `engineLoadAttributeKey` | `string` | No | _(none)_ | Optional `core-metrics-extractor` custom metric `attributeKey` carrying engine-reported pending prompt token load. When fresh within `engineLoadMaxAge`, finite, and non-negative, anchors `InFlightLoad.Tokens` on eligible endpoints to `round(sample.Value) + postScrapeLocalTokens`; falls back to router-tracked tokens otherwise. |
 | `kvGrowthMaxOutputTokens` | `int` | No | _(none)_ | Output length per sequence assumed for a request that sets no lower limit of its own. Setting it enables `KVGrowthTokens`. Must be non-negative; `0` disables it. |
 | `engineLoadMaxAge` | `duration` | No | `2s` (when key is set) | Maximum age of `engineLoadAttributeKey`'s `CustomScalarSample` before falling back to router-tracked tokens (e.g. `"2s"`). Must be positive and requires `engineLoadAttributeKey`. |
 | `ttftPredictionMetrics.peakPrefillThroughput` | `float` | No | _(unset: off)_ | Enables TTFT prediction and cached-token check metrics using this prefill throughput `R` in tokens/s. Must be finite and `> 0`. Match `prefix-cache-affinity-filter`'s `peakPrefillThroughput` to measure the estimate that filter acts on. |
+
+Active-block tracking is separate from uncached compute-token accounting.
+Shared full input blocks on an endpoint are counted once; partial final blocks
+are private. Input commitments remain registered after the first token during
+decode and are released on completion or request-state eviction. See
+[capacity shadow](../../../../../../../docs/plugin_debug.md#active-input-block-capacity-shadow)
+for supported deployments, configuration, and observation limitations.
 
 When `addEstimatedOutputTokens` is true, a text request's estimated output is determined
 by the output-length bucket published by the `outlen-bucket` plugin:

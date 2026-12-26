@@ -55,6 +55,7 @@ const PluginType = "precise-prefix-cache-producer"
 
 // PluginConfig configures the precise-prefix-cache-producer.
 type PluginConfig struct {
+	PublishBlockKeys bool `json:"publishBlockKeys,omitempty"`
 	// KVEventsSourceRef names the kv-events-source whose decoded batches this
 	// producer indexes in place of its own subscriptions. kvEventsConfig is
 	// rejected alongside it: the source owns the transport.
@@ -134,7 +135,8 @@ type Producer struct {
 	speculativeLifecycleRelease bool
 	seedDecode                  bool
 
-	blockSizeTokens int
+	blockSizeTokens  int
+	publishBlockKeys bool
 
 	// Plugin-lifetime, not request-scoped: SubscriberManager binds each
 	// subscriber's goroutine to the ctx passed at registration.
@@ -335,6 +337,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
 		seedDecode:                  config.SeedDecodeWhenDisaggregated,
 		blockSizeTokens:             tokenProcessor.BlockSize(),
+		publishBlockKeys:            config.PublishBlockKeys,
 		subscriberCtx:               ctx,
 	}
 	if subscribersManager != nil {
@@ -740,6 +743,28 @@ func populateMatchInfo(info *attrprefix.PrefixCacheMatchInfo, podKey string, agg
 	}
 }
 
+func (p *Producer) publishPromptBlocks(info *attrprefix.PrefixCacheMatchInfo, request *scheduling.InferenceRequest,
+	perPromptKeys [][]kvblock.BlockHash, format kvblock.CacheFormat, match kvcache.PodMatch,
+) {
+	if !p.publishBlockKeys {
+		return
+	}
+	blocks := &attrprefix.PromptBlocks{BlockSizeTokens: format.BlockSize}
+	tp := request.Body.TokenizedRequest
+	switch {
+	case format.Bigram || tp.LegacyTranslated || len(tp.Prompts) != 1 ||
+		len(tp.Prompts[0].MultiModalFeatures) != 0:
+		blocks.Reason = "unsupported_prompt_format"
+	case match.MatchedBlocks != match.ConfirmedBlocks || match.BlocksByTier[kvcache.GPUTier] != match.MatchedBlocks:
+		blocks.Reason = "non_gpu_or_speculative_cache"
+	default:
+		blocks.Keys = perPromptKeys[0]
+		blocks.InputTokens = len(tp.Prompts[0].TokenIDs)
+		blocks.CachedGPUBlocks = match.MatchedBlocks
+	}
+	info.WithPromptBlocks(blocks)
+}
+
 func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
@@ -767,6 +792,7 @@ func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 			continue
 		}
 		populateMatchInfo(&scratch, candidate.podID, &agg)
+		p.publishPromptBlocks(&scratch, request, perPromptKeys, format, agg.matches[candidate.podID])
 		slot.Put(ep, &scratch)
 		if p.aliasSlot != nil {
 			p.aliasSlot.Put(ep, &scratch)
@@ -803,6 +829,7 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 		}
 		info := &attrprefix.PrefixCacheMatchInfo{}
 		populateMatchInfo(info, candidate.podID, &agg)
+		p.publishPromptBlocks(info, request, perPromptKeys, format, agg.matches[candidate.podID])
 		results = append(results, endpointResult{endpoint: ep, info: info})
 	}
 	if v := log.FromContext(ctx).V(logging.TRACE); v.Enabled() {

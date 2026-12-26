@@ -472,7 +472,13 @@ func (d *Detector) Filter(
 
 	for _, endpoint := range endpoints {
 		podMetrics := endpoint.GetMetrics()
-		if podMetrics == nil || now.Sub(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold {
+		if podMetrics == nil {
+			filtered = append(filtered, endpoint)
+			continue
+		}
+		age := now.Sub(podMetrics.UpdateTime)
+		if age < 0 || age > d.config.MetricsStalenessThreshold {
+			filtered = append(filtered, endpoint)
 			continue
 		}
 
@@ -491,8 +497,8 @@ func (d *Detector) Filter(
 	return filtered
 }
 
-// FailsOpen reports that Filter returns every endpoint when all are over their
-// limit or stale, which hides from a caller that no endpoint has room.
+// FailsOpen reports that Filter returns every endpoint when all candidates
+// exceed their limits; endpoints with stale metrics remain eligible.
 func (d *Detector) FailsOpen() bool {
 	return true
 }

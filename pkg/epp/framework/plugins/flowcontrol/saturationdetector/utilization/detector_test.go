@@ -975,10 +975,42 @@ func TestDetector_Filter(t *testing.T) {
 			wantLen: 2,
 		},
 		{
-			name: "Pass - all stale (Fail open at pool level)",
+			name: "Pass - all stale without evaluating old load",
 			endpoints: []fwksched.Endpoint{
 				makeSchedulingEndpoint("pod1", 1, 0.1, baseTime.Add(-2*time.Hour)),
 				makeSchedulingEndpoint("pod2", 1, 0.1, baseTime.Add(-2*time.Hour)),
+			},
+			wantLen: 2,
+		},
+		{
+			name: "Pass - future metrics are unknown alongside healthy endpoint",
+			endpoints: []fwksched.Endpoint{
+				makeSchedulingEndpoint("future", 100, 1, baseTime.Add(time.Hour)),
+				makeSchedulingEndpoint("fresh", 0, 0.1, baseTime),
+			},
+			wantLen: 2,
+		},
+		{
+			name: "Pass - stale high load is unknown alongside healthy endpoint",
+			endpoints: []fwksched.Endpoint{
+				makeSchedulingEndpoint("stale", 100, 1, baseTime.Add(-2*time.Hour)),
+				makeSchedulingEndpoint("fresh", 0, 0.1, baseTime),
+			},
+			wantLen: 2,
+		},
+		{
+			name: "Unknown endpoint remains while fresh overloaded endpoint is removed",
+			endpoints: []fwksched.Endpoint{
+				makeSchedulingEndpoint("stale", 100, 1, baseTime.Add(-2*time.Hour)),
+				makeSchedulingEndpoint("fresh", 100, 1, baseTime),
+			},
+			wantLen: 1,
+		},
+		{
+			name: "Missing metrics remain alongside healthy endpoint",
+			endpoints: []fwksched.Endpoint{
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "missing"}}, nil, nil),
+				makeSchedulingEndpoint("fresh", 0, 0.1, baseTime),
 			},
 			wantLen: 2,
 		},
@@ -1021,7 +1053,7 @@ func TestDetector_Filter_FailOpenCounter(t *testing.T) {
 	stale := []fwksched.Endpoint{makeSchedulingEndpoint("stale", 1, 0.1, now.Add(-2*time.Hour))}
 	mixed := append([]fwksched.Endpoint{makeSchedulingEndpoint("ok", 1, 0.1, now)}, over...)
 
-	// Counters outlive a test run, so compare against the value at the start (-count=2).
+	// Counters outlive a test run, so compare against the value at the start.
 	start := failOpenCount(t, detectorName)
 
 	require.Len(t, detector.Filter(context.Background(), nil, mixed), 1)
@@ -1030,7 +1062,7 @@ func TestDetector_Filter_FailOpenCounter(t *testing.T) {
 
 	require.Len(t, detector.Filter(context.Background(), nil, over), 2)
 	require.Len(t, detector.Filter(context.Background(), nil, stale), 1)
-	require.Equal(t, start+2, failOpenCount(t, detectorName), "one count per call that returns its input unchanged")
+	require.Equal(t, start+1, failOpenCount(t, detectorName), "only filtering every endpoint triggers fail-open")
 }
 
 // failOpenCount returns the fail-open counter of a detector, or 0 while the series is absent.
