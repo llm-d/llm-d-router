@@ -302,7 +302,7 @@ func (p *Plugin) classify(endpoints []fwksched.Endpoint) (hot int, bestHit float
 			continue
 		}
 		sawBlocks = true
-		ratio := float64(info.MatchBlocks()) / float64(info.TotalBlocks())
+		ratio := float64(info.CachedBlockCount()) / float64(info.TotalBlocks())
 		bestHit = max(bestHit, ratio)
 		if ratio >= p.config.MinHitRatio {
 			hot++
