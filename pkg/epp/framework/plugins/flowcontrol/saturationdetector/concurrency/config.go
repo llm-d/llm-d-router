@@ -124,6 +124,15 @@ type apiConfig struct {
 	// Defaults to 0 if unset.
 	ExpectedReplicas *int `json:"expectedReplicas,omitempty"`
 
+	// CountUpstreamRequests adds the requests in flight on prefill-only endpoints to the decode
+	// stage's request count, so a request holds decode capacity from dispatch until it leaves
+	// decode. It is for an EPP that schedules only the prefill call of a request. An EPP that
+	// places both calls at once already counts the request on its decode endpoint. The scheduling
+	// filter does not read it.
+	//
+	// Defaults to false if unset.
+	CountUpstreamRequests *bool `json:"countUpstreamRequests,omitempty"`
+
 	// EndpointOverrides sets MaxConcurrency and MaxTokenConcurrency for endpoints whose pod
 	// labels match a selector, so a pool that mixes hardware classes can give each class its
 	// own capacity. Entries are evaluated in order and the first match applies; endpoints
@@ -204,6 +213,8 @@ type config struct {
 	dynamicBudget          bool
 	budgetOversubscription float64
 	expectedReplicas       int
+	// countUpstreamRequests adds in-flight prefill requests to decode saturation.
+	countUpstreamRequests bool
 }
 
 // endpointOverride is a resolved EndpointOverrides entry. A nil limit is not set by the
@@ -264,6 +275,7 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 		dynamicBudget:               ptr.Deref(safeCfg.DynamicBudget, false),
 		budgetOversubscription:      *safeCfg.BudgetOversubscription,
 		expectedReplicas:            ptr.Deref(safeCfg.ExpectedReplicas, 0),
+		countUpstreamRequests:       ptr.Deref(safeCfg.CountUpstreamRequests, false),
 	}, nil
 }
 
@@ -313,6 +325,16 @@ func validateConfig(cfg *apiConfig) error {
 	mode := ptr.Deref(cfg.ConcurrencyMode, defaultConcurrencyMode)
 	if ptr.Deref(cfg.DynamicBudget, false) && mode == modeTokens {
 		errs = append(errs, fmt.Errorf("dynamicBudget has no effect in %q mode because token capacity is not divided", mode))
+	}
+	if ptr.Deref(cfg.CountUpstreamRequests, false) {
+		if mode == modeTokens {
+			errs = append(errs, fmt.Errorf("countUpstreamRequests has no effect in %q mode because it counts requests", mode))
+		}
+		// dynamicBudget reads this replica's own load, and an EPP that schedules only prefill has
+		// none on decode endpoints.
+		if ptr.Deref(cfg.DynamicBudget, false) {
+			errs = append(errs, errors.New("countUpstreamRequests cannot be combined with dynamicBudget"))
+		}
 	}
 
 	if cfg.ConcurrencyMode != nil {

@@ -43,11 +43,13 @@ func (n *notADetector) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: "not-a-detector", Name: "not-a-detector"}
 }
 
-// stageRecorder is a saturation detector that records the stage of every evaluation.
+// stageRecorder is a saturation detector that records the stage and the number of upstream
+// endpoints of every evaluation.
 type stageRecorder struct {
 	name       string
 	saturation float64
 	stages     []string
+	upstream   []int
 }
 
 func (r *stageRecorder) TypedName() fwkplugin.TypedName {
@@ -56,6 +58,7 @@ func (r *stageRecorder) TypedName() fwkplugin.TypedName {
 
 func (r *stageRecorder) Saturation(ctx context.Context, _ []datalayer.Endpoint) float64 {
 	r.stages = append(r.stages, flowcontrol.SaturationStageFromContext(ctx))
+	r.upstream = append(r.upstream, len(flowcontrol.UpstreamEndpointsFromContext(ctx)))
 	return r.saturation
 }
 
@@ -203,6 +206,21 @@ func TestSaturation_StageScopedChildren(t *testing.T) {
 	assert.Equal(t, []string{"decode", ""}, decodeConcurrency.stages)
 	assert.Equal(t, []string{"prefill", ""}, prefillQueue.stages)
 	assert.Equal(t, []string{"prefill", "decode", ""}, unscoped.stages)
+}
+
+func TestSaturation_ForwardsUpstreamEndpoints(t *testing.T) {
+	handle := newHandle(t)
+	child := &stageRecorder{name: "decode-concurrency"}
+	handle.AddPlugin(child.name, child)
+
+	p, err := MaxSaturationDetectorFactory("combined", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["decode-concurrency"],"stages":{"decode-concurrency":["decode"]}}`)), handle)
+	require.NoError(t, err)
+
+	ctx := flowcontrol.WithSaturationStage(context.Background(), flowcontrol.SaturationStageDecode)
+	ctx = flowcontrol.WithUpstreamEndpoints(ctx, []datalayer.Endpoint{datalayer.NewEndpoint(nil, nil)})
+	p.(flowcontrol.SaturationDetector).Saturation(ctx, nil)
+	assert.Equal(t, []int{1}, child.upstream)
 }
 
 func TestSaturation_StageWithoutChildrenInScope(t *testing.T) {

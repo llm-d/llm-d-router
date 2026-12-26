@@ -1816,13 +1816,18 @@ func TestProcessor(t *testing.T) {
 
 				// Track which endpoints each Saturation call receives.
 				var calls [][]string
+				var upstream [][]string
 				var stages []string
-				h.saturationDetector.SaturationFunc = func(ctx context.Context, endpoints []fwkdl.Endpoint) float64 {
+				rolesOf := func(endpoints []fwkdl.Endpoint) []string {
 					roles := make([]string, 0, len(endpoints))
 					for _, ep := range endpoints {
 						roles = append(roles, ep.GetMetadata().Labels[bylabel.RoleLabel])
 					}
-					calls = append(calls, roles)
+					return roles
+				}
+				h.saturationDetector.SaturationFunc = func(ctx context.Context, endpoints []fwkdl.Endpoint) float64 {
+					calls = append(calls, rolesOf(endpoints))
+					upstream = append(upstream, rolesOf(flowcontrol.UpstreamEndpointsFromContext(ctx)))
 					stages = append(stages, flowcontrol.SaturationStageFromContext(ctx))
 					return 0.2
 				}
@@ -1835,6 +1840,8 @@ func TestProcessor(t *testing.T) {
 				assert.ElementsMatch(t, []string{bylabel.RolePrefill, bylabel.RolePrefillDecode}, calls[0])
 				// Decode pool: decode + interleaved
 				assert.ElementsMatch(t, []string{bylabel.RoleDecode, bylabel.RolePrefillDecode}, calls[1])
+				assert.Equal(t, [][]string{{}, {bylabel.RolePrefill}}, upstream,
+					"only the decode call should carry upstream endpoints, without the interleaved ones")
 			})
 
 			t.Run("should behave like monolithic when no role labels exist", func(t *testing.T) {
