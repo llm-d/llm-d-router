@@ -19,6 +19,7 @@ package runner
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sync"
@@ -47,6 +49,7 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/internal/runnable"
+	"github.com/llm-d/llm-d-router/pkg/common"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/profiling"
@@ -770,6 +773,14 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		"(InferenceModelRewrite, InferenceObjective reconciler, peer discovery, " +
 		"and any k8s-notification-source data layer plugins); see docs/discovery.md")
 
+	var metricsTLS *tls.Config
+	if opts.MetricsCertDir != "" {
+		var err error
+		if metricsTLS, err = metricsTLSConfig(ctx, opts); err != nil {
+			return err
+		}
+	}
+
 	eng, err := engine.New(r.servingCtx, opts.Config,
 		engine.WithLogger(ctrl.Log.WithName("engine")),
 		engine.WithRawConfig(r.rawConfigResult(rawConfig)),
@@ -833,7 +844,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		if opts.EnableEndpointsAPI {
 			endpointsAPI = serverRunner.Engine.AdminHandlers()[engine.EndpointsAPIPath]
 		}
-		return serveMetrics(ctx, opts.MetricsAddr(), opts.EnablePprof, r.PluginHandle, endpointsAPI)
+		return serveMetrics(ctx, opts.MetricsAddr(), metricsTLS, opts.EnablePprof, r.PluginHandle, endpointsAPI)
 	})
 	// A canceled context is the normal shutdown. Any other error ends the
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
@@ -884,14 +895,43 @@ func registerLogLevelHandler(registrar engine.MetricsHandlerRegistrar, authEnabl
 // scraper holding a connection at process exit cannot block termination.
 const metricsShutdownTimeout = 5 * time.Second
 
-// serveMetrics starts a standalone Prometheus metrics HTTP server.
+// metricsTLSConfig returns the TLS config of the standalone metrics server. It
+// applies the same settings as the controller-runtime metrics server. A changed
+// key pair in --metrics-cert-dir is reloaded until ctx ends.
+func metricsTLSConfig(ctx context.Context, opts *runserver.Options) (*tls.Config, error) {
+	var mo metricsserver.Options
+	if err := runserver.ConfigureMetricsTLS(opts, &mo); err != nil {
+		return nil, err
+	}
+	cert, err := tls.LoadX509KeyPair(filepath.Join(mo.CertDir, "tls.crt"), filepath.Join(mo.CertDir, "tls.key"))
+	if err != nil {
+		return nil, fmt.Errorf("metrics TLS: load key pair from %q: %w", mo.CertDir, err)
+	}
+	reloader, err := common.NewCertReloader(ctx, mo.CertDir, &cert)
+	if err != nil {
+		return nil, fmt.Errorf("metrics TLS: start certificate reloader: %w", err)
+	}
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return reloader.Get(), nil
+		},
+	}
+	for _, opt := range mo.TLSOpts {
+		opt(cfg)
+	}
+	return cfg, nil
+}
+
+// serveMetrics starts a standalone Prometheus metrics server. It serves HTTPS
+// with tlsConfig when non-nil and plain HTTP otherwise.
 //
 // EPP metrics are registered with controller-runtime's registry (see
 // pkg/epp/metrics.Register), not the prometheus default registry. The handler
 // must serve ctrlmetrics.Registry directly; promhttp.Handler() would expose only
 // Go runtime/process metrics and silently omit every EPP metric.
 // endpointsAPI is served at engine.EndpointsAPIPath when non-nil.
-func serveMetrics(ctx context.Context, addr string, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
+func serveMetrics(ctx context.Context, addr string, tlsConfig *tls.Config, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if enablePprof {
@@ -903,14 +943,18 @@ func serveMetrics(ctx context.Context, addr string, enablePprof bool, plugins fw
 	if endpointsAPI != nil {
 		mux.Handle(engine.EndpointsAPIPath, endpointsAPI)
 	}
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: mux, TLSConfig: tlsConfig, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsShutdownTimeout)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	listenAndServe := srv.ListenAndServe
+	if tlsConfig != nil {
+		listenAndServe = func() error { return srv.ListenAndServeTLS("", "") }
+	}
+	if err := listenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("metrics server: %w", err)
 	}
 	return nil
