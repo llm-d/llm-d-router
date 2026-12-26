@@ -277,6 +277,7 @@ type ecConnectorHandler func(http.ResponseWriter, *http.Request, string, []strin
 
 // Server is the reverse proxy server
 type Server struct {
+	drain              *drainGate // shared by all data parallel ranks
 	logger             logr.Logger
 	addr               net.Addr      // the proxy TCP address
 	readyCh            chan struct{} // closed once addr is set and server is listening
@@ -410,6 +411,7 @@ func NewProxy(config Config) *Server {
 		forwardDataParallel:     true,
 		prefillSamplerFn:        rand.IntN,
 		nixlRequestIDFn:         newNIXLV2RequestID,
+		drain:                   &drainGate{},
 	}
 
 	server.setKVConnector()
@@ -481,6 +483,7 @@ func (s *Server) Start(ctx context.Context) error {
 // callers initialize them after setting the clone's serving and decoder addresses.
 func (s *Server) Clone() *Server {
 	return &Server{
+		drain:                   s.drain,
 		addr:                    s.addr,
 		readyCh:                 make(chan struct{}),
 		allowlistValidator:      s.allowlistValidator,
@@ -626,7 +629,7 @@ func (s *Server) createRoutes() http.Handler {
 
 	// Intercept inference requests for disaggregated prefill.
 	registerInferenceRoute := func(routePath string, apiType reqcommon.APIType) {
-		handler := s.disaggregatedPrefillHandler(apiType)
+		handler := s.drain.track(s.disaggregatedPrefillHandler(apiType))
 		mux.HandleFunc("POST "+routePath, handler)
 		mux.HandleFunc("POST "+routePath+"/{$}", func(w http.ResponseWriter, r *http.Request) {
 			r = r.Clone(r.Context())

@@ -9,7 +9,7 @@ This document describes the architecture and request lifecycle for enabling **di
 - **E/PD** (Encode/Prefill-Decode) – offloads multimodal encoding to dedicated workers while a single worker handles prefill and decode.
 - **E/P/D** (Encode/Prefill/Decode) – the full three-stage pipeline where each stage runs on a specialized worker.
 
-> [!NOTE] 
+> [!NOTE]
 > The Encode (E) stage is only relevant for requests with multimodal content (images, video, or audio). For text-only requests, the encode stage is skipped regardless of the configured topology.
 
 > [!WARNING]
@@ -32,14 +32,14 @@ All topologies are driven by the unified `disagg-profile-handler` plugin, which 
 
 ## Key Components
 
-| Component            | Role                                                                         |
-|----------------------|------------------------------------------------------------------------------|
-| **Encode Worker**    | Handles multimodal encoding (images, video, audio) for E/PD and E/P/D       |
+| Component            | Role                                                                                                          |
+| -------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Encode Worker**    | Handles multimodal encoding (images, video, audio) for E/PD and E/P/D                                         |
 | **Prefill Worker**   | Handles prefill stage using vLLM engine; in EP/D configuration, also handles encoding for multimodal requests |
-| **Decode Worker**    | Handles decode stage and contains the sidecar for coordination               |
-| **Sidecar (Decode)** | Orchestrates communication with encode/prefill workers and manages lifecycle |
-| **Envoy Proxy**      | Accepts OpenAI-style requests and forwards them to EPP                       |
-| **EPP**              | Endpoint Picker, makes scheduling decisions                                  |
+| **Decode Worker**    | Handles decode stage and contains the sidecar for coordination                                                |
+| **Sidecar (Decode)** | Orchestrates communication with encode/prefill workers and manages lifecycle                                  |
+| **Envoy Proxy**      | Accepts OpenAI-style requests and forwards them to EPP                                                        |
+| **EPP**              | Endpoint Picker, makes scheduling decisions                                                                   |
 
 ---
 
@@ -265,6 +265,42 @@ sequenceDiagram
 
 ---
 
+### Draining before the Decode engine stops
+
+vLLM's `--shutdown-timeout` covers only requests the engine has received. A request
+still waiting for prefill in the sidecar is not one of them, so the engine can exit
+first. To prevent that, start the sidecar with `--metrics-port` and have the model
+server's `preStop` hook call `POST /drain` on that port. The call is accepted only
+over loopback. It returns once the sidecar has no active inference request, and new
+inference requests get a 503 while it is open.
+
+```yaml
+terminationGracePeriodSeconds: 200 # >= sleep + --max-time + --shutdown-timeout + buffer
+containers:
+  - name: vllm
+    args: ["--shutdown-timeout=45"] # add to your existing args
+    lifecycle:
+      preStop:
+        exec:
+          command:
+            - /bin/sh
+            - -c
+            # sleep lets the pod leave the InferencePool before requests are rejected
+            - sleep 15; curl -sS --max-time 110 -X POST http://127.0.0.1:9090/drain || true
+```
+
+With `--metrics-cert-dir` set, use `curl -k https://...`. The hook needs `curl` in
+the model server image.
+
+The `sleep` narrows the window before the engine stops, and
+`terminationGracePeriodSeconds` leaves time for the drain to finish. Neither removes
+the window: admission reopens when `/drain` returns, so a request arriving before
+vLLM stops can still fail.
+
+Run the sidecar as a native sidecar (an init container with `restartPolicy: Always`).
+A regular container gets SIGTERM during the `sleep` and closes the metrics port
+before `/drain` is called.
+
 ## Worker Selection Logic
 
 - **Decode Worker**: Prefer longest prefix match / kv-cache utilization (depends on available scorers) and low load
@@ -272,15 +308,16 @@ sequenceDiagram
 - **Encode Worker**: Selected when multimodal content is detected in the request
 
 > **Skip prefill** when:
+>
 > - Prefix match / kv-cache hit is high
 > - Prompt is very short
 
 > **Skip encode** when:
+>
 > - Request contains no multimodal content (text-only)
 > - Encode decider rejects the request
 
 ---
-
 
 ## Drawbacks & Limitations
 
@@ -315,6 +352,7 @@ The llm-d Router supports integration with external disaggregated encode/prefill
 ### Labeling Convention Flexibility
 
 By default, llm-d uses the label key `llm-d.ai/role` with values:
+
 - `"encode"` → encode-only pods (multimodal encoding)
 - `"prefill"` → prefill-only pods
 - `"decode"` → decode-capable pods
@@ -324,6 +362,7 @@ By default, llm-d uses the label key `llm-d.ai/role` with values:
 - `"encode-prefill-decode"` → pods capable of all three stages
 
 However, external systems may use alternative labels like:
+
 ```yaml
 role: encode
 role: prefill
@@ -469,6 +508,7 @@ schedulingProfiles:
 TODO: add E/P/D diagram
 
 ---
+
 ## Deciders
 
 Deciders are handler plugins responsible for determining whether a disaggregated stage should be executed for a given request.
@@ -489,6 +529,7 @@ Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declarin
 **SGLang is not supported.** An SGLang decode server cannot prefill locally: it rejects a request that carries no bootstrap room id with HTTP 400. Every request this plugin keeps local, and every `Prefer: if-available` request its gate forwards, reaches the decode server alone and fails. With the default `nonCachedTokens: 0` the decider never selects prefill, so every request fails. Use `always-disagg-pd-decider` with SGLang. The cost is that SGLang deployments run remote prefill and a KV transfer for every request, including short prompts and prompts already cached on the decode worker, which adds latency that a local prefill would avoid.
 
 **How It Works**
+
 - Once a decode pod is selected, the decider checks how many tokens from the incoming prompt have already been sent to this pod
 
 - If the prompt length is shorter than the configured prompt length threshold (promptTokens), the full request runs locally on the decode worker without remote prefill
@@ -498,6 +539,7 @@ Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declarin
 - If the non-cached suffix is shorter than the threshold, the full request runs locally on the decode worker without remote prefill
 
 **Configuration**
+
 ```yaml
 - type: prefix-based-pd-decider
   parameters:
@@ -544,6 +586,7 @@ The plugin declares `PrefixCacheMatchInfo` and `TokenizedPrompt` as required dep
 Full P/D and E/P/D configurations that combine the decider and gate roles are in [Configuration Examples](#configuration-examples).
 
 #### Always-Disagg PD Decider
+
 The `always-disagg-pd-decider` is a simpler alternative used mainly for testing or benchmarking.
 It always triggers disaggregation, regardless of prefix cache state or prompt characteristics.
 
@@ -670,13 +713,13 @@ The decode sidecar proxy is responsible for coordinating KV cache transfers betw
 
 Specifies which KV transfer protocol the sidecar uses to coordinate prefill/decode disaggregation. This flag corresponds to the vLLM-side `kv_connector` value set in `--kv-transfer-config` on the serving pods, but uses its own naming convention.
 
-| `--kv-connector` value | vLLM `kv_connector` | Description |
-|---|---|---|
-| `nixlv2` (default) | `NixlConnector` | NIXL-based KV transfer using RDMA/GPU-direct |
-| `shared-storage` | `ExampleConnector` (named `SharedStorageConnector` before vllm-project/vllm#30201) | KV transfer via shared filesystem |
-| `sglang` | — | SGLang disaggregation protocol |
-| `mooncake` | `MooncakeConnector` | [Mooncake](https://github.com/kvcache-ai/Mooncake) KV transfer using RDMA |
-| `offloading` | `OffloadingConnector` | KV transfer over the vLLM CPU offloading tier. The decoder pulls KV from the prefiller via the `p2p` secondary tier. |
+| `--kv-connector` value | vLLM `kv_connector`                                                                | Description                                                                                                          |
+| ---------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `nixlv2` (default)     | `NixlConnector`                                                                    | NIXL-based KV transfer using RDMA/GPU-direct                                                                         |
+| `shared-storage`       | `ExampleConnector` (named `SharedStorageConnector` before vllm-project/vllm#30201) | KV transfer via shared filesystem                                                                                    |
+| `sglang`               | —                                                                                  | SGLang disaggregation protocol                                                                                       |
+| `mooncake`             | `MooncakeConnector`                                                                | [Mooncake](https://github.com/kvcache-ai/Mooncake) KV transfer using RDMA                                            |
+| `offloading`           | `OffloadingConnector`                                                              | KV transfer over the vLLM CPU offloading tier. The decoder pulls KV from the prefiller via the `p2p` secondary tier. |
 
 With `nixlv2` and `mooncake`, `kv_transfer_params` name the KV of one prompt, so the
 sidecar sends a `/v1/completions` request with several prompts to the decoder only.
@@ -858,17 +901,17 @@ The sidecar's serving TLS flags are shared with the EPP and the coordinator and 
 documented in [TLS](tls.md). `--enable-tls` and `--tls-insecure-skip-verify` configure
 the sidecar's outbound connections to the encode, prefill and decode stages.
 
-| Flag | Env var | Values | Default | Description |
-|---|---|---|---|---|
-| `--enable-tls` | — | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none | Enable TLS for the specified stages. Example: `--enable-tls=prefiller,decoder` |
-| `--tls-insecure-skip-verify` | — | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none | Skip TLS certificate verification for the specified stages. Example: `--tls-insecure-skip-verify=prefiller` |
-| `--enable-prefiller-sampling` | `ENABLE_PREFILLER_SAMPLING` | `true` / `false` | `false` | If true, the prefill instance is selected randomly from the provided prefill host values. |
-| `--prefiller-path-rewrite` | — | `exact:<from>=<to>` or `prefix:<from>=<to>`, repeatable | none | Rewrite the path of prefill requests, for a prefill endpoint behind a proxy that routes only its own paths. `exact` matches only the path `<from>` and replaces it with `<to>`; `prefix` matches `<from>` and every path under it, by path element (`/v1` matches `/v1/chat/completions` but not `/v10`), and replaces that prefix with `<to>`. The types follow the Kubernetes Ingress `pathType`. `<from>` and `<to>` are decoded paths: `<from>` is compared with the request's decoded path and `<to>` is percent-encoded where needed when the request is sent, so write both without percent-encoding (`/` rather than `%2F`); neither may contain `?` or `#`. Rules apply in order and the first match wins, so list specific rules before broader ones; a rule that an earlier one always matches is accepted but never applies. A request no rule matches keeps its path, the query string is kept, and decode requests are unchanged. YAML: `prefiller-path-rewrites: [{type: Exact, from: ..., to: ...}]`. Example: `--prefiller-path-rewrite=exact:/v1/chat/completions=/v1/projects/P/locations/L/endpoints/E/chat/completions`. |
-| `--enable-ssrf-protection` | — | `true` / `false` | `false` | Enable SSRF protection using InferencePool allowlisting. See [SSRF Protection](#ssrf-protection). |
-| `--tracing` | — | `true` / `false` | `false` | Enable OpenTelemetry tracing. See [Sidecar Tracing](#sidecar-tracing). |
-| `--enable-tool-calling-telemetry` | — | `true` / `false` | `false` | Observe tool-calling request fields. Traces and the metrics listener are configured separately. |
-| `--metrics-port` | — | port | `0` (disabled) | Serve Prometheus `/metrics` on this port. See [P/D sidecar metrics](metrics.md#pd-sidecar). |
-| `--health-path` | — | clean path (e.g. `/proxy/health`) | `/health` | HTTP path for the sidecar's own `GET`/`HEAD` health check (`200 OK`). Set a path other than `/health` so `GET`/`HEAD` `/health` passes through to the local decoder model server (update any Kubernetes probes on the sidecar container to match). Do not use a path the model server serves, such as `/metrics`, which the sidecar would then answer instead. The inference paths the sidecar serves are rejected. YAML: `health-path`. |
+| Flag                              | Env var                     | Values                                                          | Default        | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------------------- | --------------------------- | --------------------------------------------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--enable-tls`                    | —                           | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none           | Enable TLS for the specified stages. Example: `--enable-tls=prefiller,decoder`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `--tls-insecure-skip-verify`      | —                           | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none           | Skip TLS certificate verification for the specified stages. Example: `--tls-insecure-skip-verify=prefiller`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `--enable-prefiller-sampling`     | `ENABLE_PREFILLER_SAMPLING` | `true` / `false`                                                | `false`        | If true, the prefill instance is selected randomly from the provided prefill host values.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `--prefiller-path-rewrite`        | —                           | `exact:<from>=<to>` or `prefix:<from>=<to>`, repeatable         | none           | Rewrite the path of prefill requests, for a prefill endpoint behind a proxy that routes only its own paths. `exact` matches only the path `<from>` and replaces it with `<to>`; `prefix` matches `<from>` and every path under it, by path element (`/v1` matches `/v1/chat/completions` but not `/v10`), and replaces that prefix with `<to>`. The types follow the Kubernetes Ingress `pathType`. `<from>` and `<to>` are decoded paths: `<from>` is compared with the request's decoded path and `<to>` is percent-encoded where needed when the request is sent, so write both without percent-encoding (`/` rather than `%2F`); neither may contain `?` or `#`. Rules apply in order and the first match wins, so list specific rules before broader ones; a rule that an earlier one always matches is accepted but never applies. A request no rule matches keeps its path, the query string is kept, and decode requests are unchanged. YAML: `prefiller-path-rewrites: [{type: Exact, from: ..., to: ...}]`. Example: `--prefiller-path-rewrite=exact:/v1/chat/completions=/v1/projects/P/locations/L/endpoints/E/chat/completions`. |
+| `--enable-ssrf-protection`        | —                           | `true` / `false`                                                | `false`        | Enable SSRF protection using InferencePool allowlisting. See [SSRF Protection](#ssrf-protection).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `--tracing`                       | —                           | `true` / `false`                                                | `false`        | Enable OpenTelemetry tracing. See [Sidecar Tracing](#sidecar-tracing).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `--enable-tool-calling-telemetry` | —                           | `true` / `false`                                                | `false`        | Observe tool-calling request fields. Traces and the metrics listener are configured separately.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `--metrics-port`                  | —                           | port                                                            | `0` (disabled) | Serve Prometheus `/metrics` on this port. See [P/D sidecar metrics](metrics.md#pd-sidecar).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `--health-path`                   | —                           | clean path (e.g. `/proxy/health`)                               | `/health`      | HTTP path for the sidecar's own `GET`/`HEAD` health check (`200 OK`). Set a path other than `/health` so `GET`/`HEAD` `/health` passes through to the local decoder model server (update any Kubernetes probes on the sidecar container to match). Do not use a path the model server serves, such as `/metrics`, which the sidecar would then answer instead. The inference paths the sidecar serves are rejected. YAML: `health-path`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 ### Sidecar Tracing
 
@@ -889,15 +932,15 @@ sampled traces.
 
 The exporter is configured with the standard OpenTelemetry environment variables:
 
-| Env var | Default | Description |
-|---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Plaintext `localhost:4317` (gRPC) or `localhost:4318` (HTTP) | Collector endpoint. The loopback default applies only when no endpoint, insecure, or certificate variable is set. |
-| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `grpc` | `grpc` or `http/protobuf`. |
-| `OTEL_TRACES_EXPORTER` | `otlp` | `otlp`, `console` (pretty-printed spans on stdout), or `none`. |
-| `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, or `parentbased_traceidratio`. |
-| `OTEL_TRACES_SAMPLER_ARG` | `0.1` | Sampling ratio in `[0, 1]` for the `traceidratio` samplers. |
-| `OTEL_TRACES_ENABLED_SCOPES` | unset (all scopes) | Comma-separated instrumentation scopes to trace, such as `llm-d-router/pkg/epp/handlers`. Names match exactly and case-sensitively; each package's scope name is its `TracerScope` constant under `pkg/`, such as `pkg/kvcache/constants.go`. Read once at startup. Spans from other scopes are dropped. Their children attach to the nearest enabled ancestor, which can be the remote parent from an incoming `traceparent` header, or start a new trace when there is none. The HTTP server and client spans from `otelhttp` are not filtered. `Tracer()` with no scope uses the default `llm-d-router` scope, as the sidecar NIXL parallel-leg spans do, so list it too to keep those spans. This variable is specific to llm-d-router. |
-| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | — | Override the service name and add resource attributes such as `k8s.pod.name`. |
+| Env var                                                             | Default                                                      | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Plaintext `localhost:4317` (gRPC) or `localhost:4318` (HTTP) | Collector endpoint. The loopback default applies only when no endpoint, insecure, or certificate variable is set.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `grpc`                                                       | `grpc` or `http/protobuf`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `OTEL_TRACES_EXPORTER`                                              | `otlp`                                                       | `otlp`, `console` (pretty-printed spans on stdout), or `none`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `OTEL_TRACES_SAMPLER`                                               | `parentbased_traceidratio`                                   | `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, or `parentbased_traceidratio`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `OTEL_TRACES_SAMPLER_ARG`                                           | `0.1`                                                        | Sampling ratio in `[0, 1]` for the `traceidratio` samplers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `OTEL_TRACES_ENABLED_SCOPES`                                        | unset (all scopes)                                           | Comma-separated instrumentation scopes to trace, such as `llm-d-router/pkg/epp/handlers`. Names match exactly and case-sensitively; each package's scope name is its `TracerScope` constant under `pkg/`, such as `pkg/kvcache/constants.go`. Read once at startup. Spans from other scopes are dropped. Their children attach to the nearest enabled ancestor, which can be the remote parent from an incoming `traceparent` header, or start a new trace when there is none. The HTTP server and client spans from `otelhttp` are not filtered. `Tracer()` with no scope uses the default `llm-d-router` scope, as the sidecar NIXL parallel-leg spans do, so list it too to keep those spans. This variable is specific to llm-d-router. |
+| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`                     | —                                                            | Override the service name and add resource attributes such as `k8s.pod.name`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 ### SSRF Protection
 
@@ -938,12 +981,12 @@ Enabling the flag requires:
   metadata:
     name: pd-sidecar-ssrf-protection
   rules:
-  - apiGroups: ["inference.networking.k8s.io"]
-    resources: ["inferencepools"]
-    verbs: ["list", "watch"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["list", "watch"]
+    - apiGroups: ["inference.networking.k8s.io"]
+      resources: ["inferencepools"]
+      verbs: ["list", "watch"]
+    - apiGroups: [""]
+      resources: ["pods"]
+      verbs: ["list", "watch"]
   ```
 
   Without the `inferencepools` permissions the sidecar does not start serving.
@@ -976,19 +1019,18 @@ spec:
       llm-d.ai/role: decode
   policyTypes: ["Ingress"]
   ingress:
-  - from:
-    - namespaceSelector:
-        matchLabels:
-          kubernetes.io/metadata.name: <gateway namespace>
-      podSelector:
-        matchLabels:
-          <gateway data plane pod label>
-    - podSelector:
-        matchLabels:
-          llm-d-router-gateway: <router release name>
-    ports:
-    - port: 8000
-      protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <gateway namespace>
+          podSelector:
+            matchLabels: <gateway data plane pod label>
+        - podSelector:
+            matchLabels:
+              llm-d-router-gateway: <router release name>
+      ports:
+        - port: 8000
+          protocol: TCP
 ```
 
 The prefill pods do not call the decode sidecar, so they need no entry. The
@@ -996,19 +1038,20 @@ sidecar calls the prefill pods and the local engine, and egress stays open.
 
 ### Connector-Specific Flags
 
-| Connector | Flag | Env var | Default | Description |
-|---|---|---|---|---|
-| `mooncake` | `--mooncake-bootstrap-port` | `MOONCAKE_BOOTSTRAP_PORT` | `8998` | Port used to query the Mooncake bootstrap endpoint on prefill pods. Corresponds to vLLM's `VLLM_MOONCAKE_BOOTSTRAP_PORT`. |
-| `ec-mooncake` | `--ec-mooncake-port` | `EC_MOONCAKE_PORT` | `14579` | Port the EC consumer (the prefiller, or the local decoder when the request has no prefiller) listens on for Mooncake EC control messages. Corresponds to `ec_port` in vLLM's `ECTransferConfig`. `--data-parallel-size > 1` is rejected. |
-| `ec-mooncake` | `--ec-mooncake-pod-ip` | `POD_IP` | — | Address of the local decoder as encoder pods reach it, named to the encoders as the EC consumer when a request has no prefiller. |
-| `sglang` | — | `SGLANG_BOOTSTRAP_PORT` | `8998` | Port used for the SGLang bootstrap endpoint on prefill pods. |
-| `nixlv2` | `--enable-p2p-pull` | — | `false` | Declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXLv2, i.e. the engines run `MultiConnector(NixlConnector + OffloadingConnector)`. NIXL moves KV prefill to decode while the OffloadingConnector pulls the cached prefix named by the request body's `kv_transfer_params.remote_kv_source`. Rejected at startup with any other connector; `offloading` provides the tier natively and needs no flag. |
-| `nixlv2`, `mooncake`, `sglang` | `--prefill-timeout` | — | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. `mooncake` and `sglang` send decode alongside prefill and do not retry prefill: a prefill that times out before the client response starts also cancels decode, which would otherwise wait for KV until the engine's own KV-wait timeout, and the client gets the same `504`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
-| `nixlv2` | `--decode-header-timeout` | — | `0` (no timeout) | Timeout for the decoder's response headers on a streaming HTTP request, counted from when decode is sent after prefill completes. An OpenAI-compatible server sends the headers of a streaming response when it accepts the request, before its engine produces a token, so a decoder that sends none in time is hung: the sidecar cancels decode and answers `504` with `x-llm-d-failed-stage: decode`, which `endpoint-health-filter` counts against the decode endpoint. The response body that follows the headers is not bounded. Non-streaming and gRPC requests, MoRI-IO parallel dispatch, and every request when `--decode-chunk-size` is set are not bounded. Set it above the longest time a healthy decoder takes to accept a request. |
+| Connector                      | Flag                        | Env var                   | Default          | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------ | --------------------------- | ------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mooncake`                     | `--mooncake-bootstrap-port` | `MOONCAKE_BOOTSTRAP_PORT` | `8998`           | Port used to query the Mooncake bootstrap endpoint on prefill pods. Corresponds to vLLM's `VLLM_MOONCAKE_BOOTSTRAP_PORT`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `ec-mooncake`                  | `--ec-mooncake-port`        | `EC_MOONCAKE_PORT`        | `14579`          | Port the EC consumer (the prefiller, or the local decoder when the request has no prefiller) listens on for Mooncake EC control messages. Corresponds to `ec_port` in vLLM's `ECTransferConfig`. `--data-parallel-size > 1` is rejected.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `ec-mooncake`                  | `--ec-mooncake-pod-ip`      | `POD_IP`                  | —                | Address of the local decoder as encoder pods reach it, named to the encoders as the EC consumer when a request has no prefiller.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `sglang`                       | —                           | `SGLANG_BOOTSTRAP_PORT`   | `8998`           | Port used for the SGLang bootstrap endpoint on prefill pods.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `nixlv2`                       | `--enable-p2p-pull`         | —                         | `false`          | Declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXLv2, i.e. the engines run `MultiConnector(NixlConnector + OffloadingConnector)`. NIXL moves KV prefill to decode while the OffloadingConnector pulls the cached prefix named by the request body's `kv_transfer_params.remote_kv_source`. Rejected at startup with any other connector; `offloading` provides the tier natively and needs no flag.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `nixlv2`, `mooncake`, `sglang` | `--prefill-timeout`         | —                         | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. `mooncake` and `sglang` send decode alongside prefill and do not retry prefill: a prefill that times out before the client response starts also cancels decode, which would otherwise wait for KV until the engine's own KV-wait timeout, and the client gets the same `504`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
+| `nixlv2`                       | `--decode-header-timeout`   | —                         | `0` (no timeout) | Timeout for the decoder's response headers on a streaming HTTP request, counted from when decode is sent after prefill completes. An OpenAI-compatible server sends the headers of a streaming response when it accepts the request, before its engine produces a token, so a decoder that sends none in time is hung: the sidecar cancels decode and answers `504` with `x-llm-d-failed-stage: decode`, which `endpoint-health-filter` counts against the decode endpoint. The response body that follows the headers is not bounded. Non-streaming and gRPC requests, MoRI-IO parallel dispatch, and every request when `--decode-chunk-size` is set are not bounded. Set it above the longest time a healthy decoder takes to accept a request.                                                                                                                                                                                                                                                                                                                                                       |
 
 ---
 
 ## References
+
 - vLLM: [Disaggregated Prefill](https://docs.vllm.ai/en/latest/features/disagg_prefill/)
 - vLLM: [Encode Prefill Decode Disaggregation Design](https://docs.google.com/document/d/1aed8KtC6XkXtdoV87pWT0a8OJlZ-CpnuLLzmR8l9BAE/edit?tab=t.0#heading=h.9xkkijtnbbje)
 - vLLM: [Disaggregated Encoder](https://docs.vllm.ai/en/latest/features/disagg_encoder/)
