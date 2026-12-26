@@ -236,7 +236,7 @@ func (s *P2PSyncer) applySnapshotV2(
 ) bool {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	accepted, active, _ := s.acceptPeerStreamLocked(replica, pod, streamSeq, false, now)
+	accepted, active, _ := s.acceptPeerStreamLocked(linkProtocolV2, replica, pod, streamSeq, false, now)
 	if !accepted || !active {
 		return active
 	}
@@ -248,12 +248,12 @@ func (s *P2PSyncer) applySnapshotV2(
 	var ids [16]string
 	changed := ids[:0]
 	for _, ev := range values {
-		if s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now) {
+		if s.applyValueLocked(linkProtocolV2, key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now) {
 			changed = append(changed, ev.GetEndpointId())
 		}
 	}
 	changed = s.applyDeletesLocked(replica, byEndpoint, deleted, now, changed)
-	s.evictOverLimitLocked(key, byEndpoint)
+	s.evictOverLimitLocked(linkProtocolV2, key, byEndpoint)
 	s.refreshAggregatesLocked(key, changed)
 	return true
 }
@@ -285,7 +285,7 @@ func recvFirstV2(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResp
 func (s *P2PSyncer) activateStreamPeer(replicaID, pod string, streamSeq uint64, now time.Time) error {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	accepted, active, _ := s.acceptPeerStreamLocked(replicaID, pod, streamSeq, true, now)
+	accepted, active, _ := s.acceptPeerStreamLocked(linkProtocolV2, replicaID, pod, streamSeq, true, now)
 	if !active {
 		return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
 	}
