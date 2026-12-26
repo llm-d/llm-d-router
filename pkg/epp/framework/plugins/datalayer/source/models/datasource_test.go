@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -176,4 +177,59 @@ func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 		_, err := ModelDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
 		assert.Error(t, err, params)
 	}
+}
+
+// Every constructor sends VLLM_API_KEY as a Bearer token, as vLLM and SGLang
+// started with --api-key require on /v1/models.
+func TestModelsDataSourceSendsVLLMAPIKey(t *testing.T) {
+	t.Setenv(reqcommon.VLLMAPIKeyEnvVar, "secret")
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			w.WriteHeader(nethttp.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
+	}))
+	defer srv.Close()
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:      types.NamespacedName{Namespace: "default", Name: "ep"},
+		Address: host,
+		Port:    port,
+	}, nil)
+
+	factoryPlugin, err := ModelDataSourceFactory("models", fwkplugin.StrictDecoder(json.RawMessage(`{}`)), nil)
+	require.NoError(t, err)
+	assert.NoError(t, factoryPlugin.(fwkdl.PollingDispatcher).Dispatch(t.Context(), ep))
+
+	directSrc, err := NewHTTPModelsDataSource("http", "/v1/models", "models")
+	require.NoError(t, err)
+	assert.NoError(t, directSrc.Dispatch(t.Context(), ep))
+
+	defaultSrc, err := NewDefaultHTTPModelsDataSource("models")
+	require.NoError(t, err)
+	assert.NoError(t, defaultSrc.Dispatch(t.Context(), ep))
+}
+
+func TestModelsDataSourceWithoutVLLMAPIKey(t *testing.T) {
+	t.Setenv(reqcommon.VLLMAPIKeyEnvVar, "")
+	var gotAuth atomic.Value
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		gotAuth.Store(r.Header.Values("Authorization"))
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
+	}))
+	defer srv.Close()
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:      types.NamespacedName{Namespace: "default", Name: "ep"},
+		Address: host,
+		Port:    port,
+	}, nil)
+
+	src, err := NewDefaultHTTPModelsDataSource("models")
+	require.NoError(t, err)
+	require.NoError(t, src.Dispatch(t.Context(), ep))
+	assert.Empty(t, gotAuth.Load())
 }

@@ -53,6 +53,29 @@ The data source expects responses in the OpenAI-compatible format:
 }
 ```
 
+## Authentication
+
+When `VLLM_API_KEY` is set on the EPP container, every scrape sends
+`Authorization: Bearer $VLLM_API_KEY`. This applies to a declared source and to the one
+`models-responder` creates. Set it when the model servers start with `--api-key`, which on vLLM
+and SGLang also covers `/v1/models`. Without it those servers answer 401 and `models-responder`
+leaves out their models, returning 503 when no endpoint has been scraped. The variable is read
+when the source is created. The
+[token-producer](../../../requesthandling/dataproducer/tokenizer/README.md) reads the same
+variable, so a render endpoint that requires a key must accept the same one. Rejected scrapes
+are logged as described in the [HTTP data source](../http/README.md).
+
+```yaml
+containers:
+- name: epp
+  env:
+  - name: VLLM_API_KEY
+    valueFrom:
+      secretKeyRef:
+        name: vllm-api-key # the Secret the model servers read --api-key from
+        key: api-key
+```
+
 ## Complete Configuration Example
 
 ```yaml
