@@ -194,7 +194,8 @@ func TestRunScreenersIntersectsIndependentSubsets(t *testing.T) {
 	)
 	director := &Director{requestControlPlugins: *config}
 
-	result := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	result, err := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	require.NoError(t, err)
 
 	require.Len(t, secondInput, 3)
 	assert.Equal(t, "a", secondInput[0].GetMetadata().Name)
@@ -217,7 +218,8 @@ func TestRunScreenersAllObserveOriginalSetAfterEmptyResult(t *testing.T) {
 	)
 	director := &Director{requestControlPlugins: *config}
 
-	result := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	result, err := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	require.NoError(t, err)
 
 	assert.True(t, secondCalled)
 	assert.Empty(t, result)
@@ -238,7 +240,8 @@ func TestRunScreenersIsolatesPluginInputs(t *testing.T) {
 	)
 	director := &Director{requestControlPlugins: *config}
 
-	director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	_, err := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	require.NoError(t, err)
 
 	require.Len(t, secondInput, 2)
 	assert.Equal(t, "a", secondInput[0].GetMetadata().Name)
