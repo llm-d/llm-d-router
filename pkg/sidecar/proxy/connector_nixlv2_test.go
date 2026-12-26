@@ -1973,6 +1973,137 @@ func TestNIXLV2LegsReplayDispatchedBody(t *testing.T) {
 	}
 }
 
+func TestNIXLV2PrefillMinTokens(t *testing.T) {
+	const prefillKV = `{"do_remote_prefill":true,"remote_engine_id":"prefiller","remote_block_ids":[17],"last_token_id":42}`
+	capture := func(reply string) (*httptest.Server, chan map[string]any) {
+		requests := make(chan map[string]any, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			select {
+			case requests <- body:
+			default:
+				http.Error(w, "unexpected additional request", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, reply)
+		}))
+		t.Cleanup(server.Close)
+		return server, requests
+	}
+	prefill, prefillRequests := capture(`{"kv_transfer_params":` + prefillKV + `}`)
+	decode, decodeRequests := capture(`{"choices":[]}`)
+	decodeURL, err := url.Parse(decode.URL)
+	require.NoError(t, err)
+
+	for _, mode := range []struct {
+		name     string
+		enabled  bool
+		parallel bool
+	}{
+		{"serial_default", false, false},
+		{"serial_enabled", true, false},
+		{"parallel_default", false, true},
+		{"parallel_enabled", true, true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			opts, fs := newTestOptions(t)
+			args := []string{"--model-server-port=" + decodeURL.Port(), "--secure-serving=false"}
+			if mode.enabled {
+				args = append(args, "--configuration=prefill-min-tokens: 1")
+			}
+			if mode.parallel {
+				args = append(args, "--moriio-write-mode", "--moriio-parallel-dispatch", "--moriio-local-pod-ip=127.0.0.1")
+			}
+			require.NoError(t, fs.Parse(args))
+			require.NoError(t, opts.Complete())
+			require.NoError(t, opts.Validate())
+			opts.Port = "0"
+			base := startTestSidecar(t, opts.Config)
+			for _, tc := range []struct {
+				api       reqcommon.APIType
+				body      string
+				wantFloor bool
+				stopField string
+			}{
+				{reqcommon.APITypeChatCompletions, `{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":19,"stop":["end"],"stream":true,"stream_options":{"include_usage":true}}`, true, "stop"},
+				{reqcommon.APITypeCompletions, `{"prompt":"hi","max_tokens":16,"min_tokens":0,"stop_token_ids":[42],"stream":false}`, true, "stop_token_ids"},
+				{reqcommon.APITypeVLLMGenerate, `{"token_ids":[1,2],"sampling_params":{"max_tokens":16,"min_tokens":5,"stop_token_ids":[42]}}`, true, "stop_token_ids"},
+				{reqcommon.APITypeResponses, `{"input":"hi","max_output_tokens":16}`, false, ""},
+			} {
+				t.Run(tc.api.String(), func(t *testing.T) {
+					send := func(remote bool) {
+						t.Helper()
+						req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+tc.api.Path(), strings.NewReader(tc.body))
+						require.NoError(t, err)
+						req.Header.Set("Content-Type", "application/json")
+						if remote {
+							req.Header.Set(routing.PrefillEndpointHeader, prefill.Listener.Addr().String())
+						}
+						resp, err := http.DefaultClient.Do(req)
+						require.NoError(t, err)
+						defer resp.Body.Close()
+						body, err := io.ReadAll(resp.Body)
+						require.NoError(t, err)
+						require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+					}
+					send(true)
+					require.Len(t, prefillRequests, 1)
+					require.Len(t, decodeRequests, 1)
+					p, d := <-prefillRequests, <-decodeRequests
+					pkv := p[reqcommon.FieldKVTransferParams].(map[string]any)
+					dkv := d[reqcommon.FieldKVTransferParams].(map[string]any)
+					require.Equal(t, true, pkv[reqcommon.FieldDoRemoteDecode])
+					if mode.parallel {
+						require.NotEmpty(t, pkv[requestFieldTransferID])
+						require.Equal(t, pkv[requestFieldTransferID], dkv[requestFieldTransferID])
+						require.Equal(t, true, dkv[reqcommon.FieldDoRemotePrefill])
+						require.NotContains(t, dkv, "last_token_id")
+					} else {
+						got, err := json.Marshal(dkv)
+						require.NoError(t, err)
+						require.JSONEq(t, prefillKV, string(got))
+					}
+					delete(d, reqcommon.FieldKVTransferParams)
+					var original map[string]any
+					require.NoError(t, json.Unmarshal([]byte(tc.body), &original))
+					require.Equal(t, original, d)
+					require.Equal(t, false, p[reqcommon.FieldStream])
+					require.NotContains(t, p, reqcommon.FieldStreamOptions)
+					limits := p
+					clientLimits := original
+					if tc.api == reqcommon.APITypeVLLMGenerate {
+						require.NotContains(t, p, reqcommon.FieldMinTokens)
+						limits = p[reqcommon.FieldSamplingParams].(map[string]any)
+						clientLimits = original[reqcommon.FieldSamplingParams].(map[string]any)
+					}
+					if tc.wantFloor {
+						require.Contains(t, clientLimits, tc.stopField)
+						require.Equal(t, clientLimits[tc.stopField], limits[tc.stopField])
+						require.Equal(t, float64(1), limits[reqcommon.FieldMaxTokens])
+					}
+					if tc.api == reqcommon.APITypeChatCompletions {
+						require.Equal(t, float64(1), p[reqcommon.FieldMaxCompletionTokens])
+					}
+					if mode.enabled && tc.wantFloor {
+						require.Equal(t, float64(1), limits[reqcommon.FieldMinTokens])
+					} else {
+						require.NotContains(t, limits, reqcommon.FieldMinTokens)
+					}
+					send(false)
+					require.Empty(t, prefillRequests)
+					require.Len(t, decodeRequests, 1)
+					require.Equal(t, original, <-decodeRequests)
+				})
+			}
+		})
+	}
+}
+
 func TestNIXLV2OversizedPrefill(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
