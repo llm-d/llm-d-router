@@ -142,7 +142,7 @@ func profileRecords(records []capture.Record, profile string) ([]capture.Record,
 
 // readCapture reads one NDJSON capture. Blank lines are skipped.
 func readCapture(path string) ([]capture.Record, error) {
-	f, err := os.Open(filepath.Clean(path))
+	f, err := os.Open(filepath.Clean(path)) //#nosec G703 -- the user names the captures on the command line
 	if err != nil {
 		return nil, err
 	}
