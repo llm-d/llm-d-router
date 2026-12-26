@@ -27,28 +27,14 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/sessionstate"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 )
 
-// seedTurns advances a program to the given turn depth, leaving nothing in flight
-// and the last completion at completedAt.
-func seedTurns(turns int, completedAt time.Time) *ProgramMetrics {
-	m := &ProgramMetrics{}
-	for range turns {
-		m.RecordDispatched(time.Time{})
-		m.RecordCompletion(completedAt)
-	}
-	return m
-}
-
-func turnInfo(id string, metrics *ProgramMetrics, headEnqueue time.Time) (string, QueueInfo) {
-	return id, QueueInfo{
-		Queue:   makeQueue(id, 1, headEnqueue),
-		Metrics: metrics,
-		Len:     1,
-	}
+func turnInfoWithSession(id string, headEnqueue time.Time, state sessionstate.SessionState) (string, QueueInfo) {
+	return sessionTurnInfo(id, headEnqueue, fixedSession(state))
 }
 
 func TestTurnPriority_Name(t *testing.T) {
@@ -56,11 +42,11 @@ func TestTurnPriority_Name(t *testing.T) {
 }
 
 func TestTurnPriority_PrefersDeeperSession(t *testing.T) {
-	s := &turnPriorityStrategy{timeWeight: 0}
+	s := &turnPriorityStrategy{timeWeight: 0, sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
-	idA, qA := turnInfo("shallow", seedTurns(1, now), now)
-	idB, qB := turnInfo("deep", seedTurns(20, now), now)
+	idA, qA := turnInfoWithSession("shallow", now, sessionstate.SessionState{TurnsTaken: 1, LastResponseAt: now})
+	idB, qB := turnInfoWithSession("deep", now, sessionstate.SessionState{TurnsTaken: 20, LastResponseAt: now})
 
 	got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
 	require.NotNil(t, got)
@@ -68,11 +54,11 @@ func TestTurnPriority_PrefersDeeperSession(t *testing.T) {
 }
 
 func TestTurnPriority_PrefersLongerWaitWhenTimeWeighted(t *testing.T) {
-	s := &turnPriorityStrategy{timeWeight: 1.0}
+	s := &turnPriorityStrategy{timeWeight: 1.0, sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
-	idA, qA := turnInfo("deep", seedTurns(20, now), now)
-	idB, qB := turnInfo("waiting", seedTurns(1, now), now.Add(-30*time.Second))
+	idA, qA := turnInfoWithSession("deep", now, sessionstate.SessionState{TurnsTaken: 20, LastResponseAt: now})
+	idB, qB := turnInfoWithSession("waiting", now.Add(-30*time.Second), sessionstate.SessionState{TurnsTaken: 1, LastResponseAt: now})
 
 	got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
 	require.NotNil(t, got)
@@ -84,11 +70,11 @@ func TestTurnPriority_PrefersLongerWaitWhenTimeWeighted(t *testing.T) {
 // bound is 0.05*60 = 3 turn-equivalents.
 func TestTurnPriority_WaitOvercomesShallowDepthWithinRequestTTL(t *testing.T) {
 	cfg := DefaultConfig()
-	s := &turnPriorityStrategy{timeWeight: cfg.TurnPriorityTimeWeight}
+	s := &turnPriorityStrategy{timeWeight: cfg.TurnPriorityTimeWeight, sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
-	idA, qA := turnInfo("deep", seedTurns(2, now), now)
-	idB, qB := turnInfo("starving", seedTurns(1, now), now.Add(-50*time.Second))
+	idA, qA := turnInfoWithSession("deep", now, sessionstate.SessionState{TurnsTaken: 2, LastResponseAt: now})
+	idB, qB := turnInfoWithSession("starving", now.Add(-50*time.Second), sessionstate.SessionState{TurnsTaken: 1, LastResponseAt: now})
 
 	got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
 	require.NotNil(t, got)
@@ -99,11 +85,11 @@ func TestTurnPriority_WaitOvercomesShallowDepthWithinRequestTTL(t *testing.T) {
 // newcomer is shed rather than dispatched.
 func TestTurnPriority_DeepSessionHoldsSlotBeyondTTLBound(t *testing.T) {
 	cfg := DefaultConfig()
-	s := &turnPriorityStrategy{timeWeight: cfg.TurnPriorityTimeWeight}
+	s := &turnPriorityStrategy{timeWeight: cfg.TurnPriorityTimeWeight, sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
-	idA, qA := turnInfo("deep", seedTurns(20, now), now)
-	idB, qB := turnInfo("newcomer", seedTurns(1, now), now.Add(-60*time.Second))
+	idA, qA := turnInfoWithSession("deep", now, sessionstate.SessionState{TurnsTaken: 20, LastResponseAt: now})
+	idB, qB := turnInfoWithSession("newcomer", now.Add(-60*time.Second), sessionstate.SessionState{TurnsTaken: 1, LastResponseAt: now})
 
 	got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
 	require.NotNil(t, got)
@@ -111,11 +97,11 @@ func TestTurnPriority_DeepSessionHoldsSlotBeyondTTLBound(t *testing.T) {
 }
 
 func TestTurnPriority_SingleWaitingFlowBypassesScoring(t *testing.T) {
-	s := &turnPriorityStrategy{timeWeight: 0.5}
+	s := &turnPriorityStrategy{timeWeight: 0.5, sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
-	id, qi := turnInfo("only", seedTurns(1, now), now)
-	empty := QueueInfo{Queue: makeQueue("idle", 0, time.Time{}), Metrics: &ProgramMetrics{}, Len: 0}
+	id, qi := turnInfoWithSession("only", now, sessionstate.SessionState{TurnsTaken: 1, LastResponseAt: now})
+	empty := QueueInfo{Queue: makeQueue("idle", 0, time.Time{}), Len: 0}
 
 	got := s.Pick(0, map[string]QueueInfo{id: qi, "idle": empty})
 	require.NotNil(t, got)
@@ -125,7 +111,7 @@ func TestTurnPriority_SingleWaitingFlowBypassesScoring(t *testing.T) {
 func TestTurnPriority_NoWaitingFlows(t *testing.T) {
 	s := &turnPriorityStrategy{timeWeight: 0.5}
 	queues := map[string]QueueInfo{
-		"idle": {Queue: makeQueue("idle", 0, time.Time{}), Metrics: &ProgramMetrics{}, Len: 0},
+		"idle": {Queue: makeQueue("idle", 0, time.Time{}), Len: 0},
 	}
 	assert.Nil(t, s.Pick(0, queues))
 	assert.Nil(t, s.Pick(0, map[string]QueueInfo{}))
@@ -134,16 +120,16 @@ func TestTurnPriority_NoWaitingFlows(t *testing.T) {
 // A positive Len with a nil head can appear when a queue drains between
 // iteration and scoring.
 func TestTurnPriority_SkipsNilHead(t *testing.T) {
-	s := &turnPriorityStrategy{timeWeight: 0.5}
+	s := &turnPriorityStrategy{timeWeight: 0.5, sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
 	drained := makeQueue("drained", 1, now)
 	drained.PeekV = nil
 
-	idA, qA := turnInfo("live", seedTurns(1, now), now)
+	idA, qA := turnInfoWithSession("live", now, sessionstate.SessionState{TurnsTaken: 1, LastResponseAt: now})
 	queues := map[string]QueueInfo{
 		idA:       qA,
-		"drained": {Queue: drained, Metrics: &ProgramMetrics{}, Len: 1},
+		"drained": {Queue: drained, Len: 1},
 	}
 
 	got := s.Pick(0, queues)
@@ -151,14 +137,14 @@ func TestTurnPriority_SkipsNilHead(t *testing.T) {
 	assert.Equal(t, "live", got.FlowKey().ID)
 }
 
-func TestTurnPriority_NilMetricsCountsAsFirstTurn(t *testing.T) {
-	s := &turnPriorityStrategy{timeWeight: 0}
+func TestTurnPriority_AbsentSessionStateCountsAsFirstTurn(t *testing.T) {
+	s := &turnPriorityStrategy{timeWeight: 0, sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
-	idA, qA := turnInfo("deep", seedTurns(5, now), now)
+	idA, qA := turnInfoWithSession("deep", now, sessionstate.SessionState{TurnsTaken: 5, LastResponseAt: now})
 	queues := map[string]QueueInfo{
 		idA:      qA,
-		"absent": {Queue: makeQueue("absent", 1, now), Metrics: nil, Len: 1},
+		"absent": {Queue: makeQueue("absent", 1, now), Len: 1},
 	}
 
 	got := s.Pick(0, queues)
@@ -170,11 +156,8 @@ func TestTurnPriority_InactivityResetsTurnCount(t *testing.T) {
 	s := &turnPriorityStrategy{inactivitySeconds: 60}
 	now := time.Now()
 
-	idle := seedTurns(30, now.Add(-10*time.Minute))
-	assert.Equal(t, int64(1), s.turnNumberFor(idle, now))
-
-	active := seedTurns(30, now)
-	assert.Equal(t, int64(31), s.turnNumberFor(active, now))
+	assert.Equal(t, int64(1), s.turnNumber(30, 0, now.Add(-10*time.Minute), now))
+	assert.Equal(t, int64(31), s.turnNumber(30, 0, now, now))
 }
 
 // The idle gap runs from the previous completion to the head's arrival, so a head
@@ -183,38 +166,34 @@ func TestTurnPriority_QueueWaitDoesNotTriggerReset(t *testing.T) {
 	s := &turnPriorityStrategy{inactivitySeconds: 120}
 	now := time.Now()
 
-	m := seedTurns(40, now.Add(-130*time.Second))
+	lastCompletion := now.Add(-130 * time.Second)
 	headEnqueue := now.Add(-129 * time.Second)
 
-	assert.Equal(t, int64(41), s.turnNumberFor(m, headEnqueue))
+	assert.Equal(t, int64(41), s.turnNumber(40, 0, lastCompletion, headEnqueue))
 }
 
-// An in-flight request means the program is active regardless of how old its last
+// An in-flight request means the session is active regardless of how old its last
 // completion is.
 func TestTurnPriority_InFlightSuppressesReset(t *testing.T) {
 	s := &turnPriorityStrategy{inactivitySeconds: 60}
 
-	m := seedTurns(5, time.Now().Add(-10*time.Minute))
-	m.RecordDispatched(time.Time{})
-
-	assert.Equal(t, int64(7), s.turnNumberFor(m, time.Now()))
+	assert.Equal(t, int64(7), s.turnNumber(6, 1, time.Now().Add(-10*time.Minute), time.Now()))
 }
 
 func TestTurnPriority_ZeroInactivityDisablesReset(t *testing.T) {
 	s := &turnPriorityStrategy{inactivitySeconds: 0}
-	m := seedTurns(9, time.Now().Add(-24*time.Hour))
-	assert.Equal(t, int64(10), s.turnNumberFor(m, time.Now()))
+	assert.Equal(t, int64(10), s.turnNumber(9, 0, time.Now().Add(-24*time.Hour), time.Now()))
 }
 
 // With depth alone, equal-depth flows fall back to arrival order rather than map
 // iteration order.
 func TestTurnPriority_EqualDepthBreaksTieOnHeadWait(t *testing.T) {
-	s := &turnPriorityStrategy{timeWeight: 0}
+	s := &turnPriorityStrategy{timeWeight: 0, sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
 	for range 20 {
-		idA, qA := turnInfo("earlier", seedTurns(3, now), now.Add(-10*time.Second))
-		idB, qB := turnInfo("later", seedTurns(3, now), now.Add(-2*time.Second))
+		idA, qA := turnInfoWithSession("earlier", now.Add(-10*time.Second), sessionstate.SessionState{TurnsTaken: 3, LastResponseAt: now})
+		idB, qB := turnInfoWithSession("later", now.Add(-2*time.Second), sessionstate.SessionState{TurnsTaken: 3, LastResponseAt: now})
 
 		got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
 		require.NotNil(t, got)
@@ -224,10 +203,10 @@ func TestTurnPriority_EqualDepthBreaksTieOnHeadWait(t *testing.T) {
 
 // sessionTurnInfo builds a flow whose head request carries session state the way
 // session-state-producer publishes it, resolved on every read.
-func sessionTurnInfo(id string, metrics *ProgramMetrics, headEnqueue time.Time, state func() sessionstate.SessionState) (string, QueueInfo) {
+func sessionTurnInfo(id string, headEnqueue time.Time, state func() sessionstate.SessionState) (string, QueueInfo) {
 	req := &fwksched.InferenceRequest{FairnessID: id}
 	req.PutAttribute(sessionstate.SessionStateDataKey, &fwksched.DynamicRequestAttribute{Get: func() any { return state() }})
-	return headTurnInfo(id, metrics, headEnqueue, req)
+	return headTurnInfo(id, headEnqueue, req)
 }
 
 // producedTurnInfo builds a flow for one session whose head request was observed
@@ -242,12 +221,17 @@ func producedTurnInfo(t *testing.T, producer *sessionstate.Producer, session str
 		return req
 	}
 	for i := range turns {
-		require.NoError(t, producer.PreRequest(ctx, observe(fmt.Sprintf("%s-%d", session, i)), nil))
+		req := observe(fmt.Sprintf("%s-%d", session, i))
+		require.NoError(t, producer.PreRequest(ctx, req, nil))
+		producer.ResponseBody(ctx, req, &fwkrh.Response{
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseNatural,
+		}, nil)
 	}
-	return headTurnInfo(session, &ProgramMetrics{}, headEnqueue, observe(session+"-head"))
+	return headTurnInfo(session, headEnqueue, observe(session+"-head"))
 }
 
-func headTurnInfo(id string, metrics *ProgramMetrics, headEnqueue time.Time, req *fwksched.InferenceRequest) (string, QueueInfo) {
+func headTurnInfo(id string, headEnqueue time.Time, req *fwksched.InferenceRequest) (string, QueueInfo) {
 	q := &fwkfcmocks.MockFlowQueueAccessor{
 		LenV:     1,
 		FlowKeyV: flowcontrol.FlowKey{ID: id},
@@ -256,7 +240,7 @@ func headTurnInfo(id string, metrics *ProgramMetrics, headEnqueue time.Time, req
 			OriginalRequestV: &fwkfcmocks.MockFlowControlRequest{InferenceRequestV: req},
 		},
 	}
-	return id, QueueInfo{Queue: q, Metrics: metrics, Len: 1}
+	return id, QueueInfo{Queue: q, Len: 1}
 }
 
 func fixedSession(state sessionstate.SessionState) func() sessionstate.SessionState {
@@ -267,9 +251,9 @@ func TestTurnPriority_ReadsDepthFromSessionState(t *testing.T) {
 	s := &turnPriorityStrategy{sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
-	idA, qA := sessionTurnInfo("a", seedTurns(20, now), now,
+	idA, qA := sessionTurnInfo("a", now,
 		fixedSession(sessionstate.SessionState{TurnsTaken: 1, LastResponseAt: now}))
-	idB, qB := sessionTurnInfo("b", seedTurns(1, now), now,
+	idB, qB := sessionTurnInfo("b", now,
 		fixedSession(sessionstate.SessionState{TurnsTaken: 10, LastResponseAt: now}))
 
 	got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
@@ -277,17 +261,24 @@ func TestTurnPriority_ReadsDepthFromSessionState(t *testing.T) {
 	assert.Equal(t, "b", got.FlowKey().ID, "session state supplies the depth when the head carries it")
 }
 
-func TestTurnPriority_FallsBackToProgramMetricsWithoutSessionState(t *testing.T) {
+func TestTurnPriority_DefaultsToTurnOneWithoutSessionState(t *testing.T) {
 	s := &turnPriorityStrategy{sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
-	idA, qA := sessionTurnInfo("session", &ProgramMetrics{}, now,
+	idA, qA := sessionTurnInfo("session", now,
 		fixedSession(sessionstate.SessionState{TurnsTaken: 5, LastResponseAt: now}))
-	idB, qB := turnInfo("program", seedTurns(10, now), now)
+	idB, qB := headTurnInfo("anonymous", now.Add(-time.Second), &fwksched.InferenceRequest{FairnessID: "anonymous"})
 
 	got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
 	require.NotNil(t, got)
-	assert.Equal(t, "program", got.FlowKey().ID)
+	assert.Equal(t, "session", got.FlowKey().ID)
+
+	// A turn-0 session has depth 1, matching an anonymous head, so longer wait breaks the tie.
+	idC, qC := sessionTurnInfo("turn-zero", now,
+		fixedSession(sessionstate.SessionState{TurnsTaken: 0}))
+	got = s.Pick(0, map[string]QueueInfo{idC: qC, idB: qB})
+	require.NotNil(t, got)
+	assert.Equal(t, "anonymous", got.FlowKey().ID)
 }
 
 // One flow can carry several sessions, for example sessions sharing a tenant
@@ -298,9 +289,9 @@ func TestTurnPriority_SharedFlowScoresHeadSession(t *testing.T) {
 	s := &turnPriorityStrategy{sessionStateKey: sessionstate.SessionStateDataKey}
 	now := time.Now()
 
-	idA, qA := sessionTurnInfo("tenant", seedTurns(40, now), now,
+	idA, qA := sessionTurnInfo("tenant", now,
 		fixedSession(sessionstate.SessionState{TurnsTaken: 2, LastResponseAt: now}))
-	idB, qB := sessionTurnInfo("solo", seedTurns(5, now), now,
+	idB, qB := sessionTurnInfo("solo", now,
 		fixedSession(sessionstate.SessionState{TurnsTaken: 5, LastResponseAt: now}))
 
 	got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
@@ -314,9 +305,9 @@ func TestTurnPriority_SessionStateInactivityResetsTurnCount(t *testing.T) {
 
 	// The idle flow is deeper, so without the reset it would win.
 	idle := sessionstate.SessionState{TurnsTaken: 30, LastResponseAt: now.Add(-10 * time.Minute)}
-	idA, qA := sessionTurnInfo("idle", &ProgramMetrics{}, now.Add(-time.Second),
+	idA, qA := sessionTurnInfo("idle", now.Add(-time.Second),
 		func() sessionstate.SessionState { return idle })
-	idB, qB := sessionTurnInfo("active", &ProgramMetrics{}, now,
+	idB, qB := sessionTurnInfo("active", now,
 		fixedSession(sessionstate.SessionState{TurnsTaken: 5, LastResponseAt: now}))
 	queues := map[string]QueueInfo{idA: qA, idB: qB}
 
@@ -337,9 +328,9 @@ func TestTurnPriority_ReadsLiveSessionStateWhileQueued(t *testing.T) {
 	now := time.Now()
 
 	live := sessionstate.SessionState{TurnsTaken: 2, LastResponseAt: now}
-	idA, qA := sessionTurnInfo("growing", &ProgramMetrics{}, now,
+	idA, qA := sessionTurnInfo("growing", now,
 		func() sessionstate.SessionState { return live })
-	idB, qB := sessionTurnInfo("steady", &ProgramMetrics{}, now,
+	idB, qB := sessionTurnInfo("steady", now,
 		fixedSession(sessionstate.SessionState{TurnsTaken: 4, LastResponseAt: now}))
 	queues := map[string]QueueInfo{idA: qA, idB: qB}
 
@@ -380,4 +371,45 @@ func TestTurnPriority_ReadsConfiguredSessionStateProducer(t *testing.T) {
 	got = unnamed.Pick(0, queues)
 	require.NotNil(t, got)
 	assert.Equal(t, "new", got.FlowKey().ID, "state from another producer instance is not read")
+}
+
+// TestTurnPriority_PluginParityWithSessionStateProducer verifies end-to-end
+// ProgramAwarePlugin behavior with session-state-producer: Pick selects the
+// deeper session via SessionState, stashes enqueue time, PreRequest records
+// wait stats without a private turn ledger, and ResponseBody keeps turn-priority
+// stateless.
+func TestTurnPriority_PluginParityWithSessionStateProducer(t *testing.T) {
+	plg, err := sessionstate.Factory(sessionstate.SessionStateProducerType, nil, nil)
+	require.NoError(t, err)
+	producer := plg.(*sessionstate.Producer)
+
+	rawPolicy, err := ProgramAwarePluginFactory("tp", decoder(`{"strategy":"turn-priority","turnPriorityTimeWeight":0,"evictionTtlSeconds":0}`), nil)
+	require.NoError(t, err)
+	policy := rawPolicy.(*ProgramAwarePlugin)
+
+	now := time.Now()
+	_, qA := producedTurnInfo(t, producer, "shallow", 1, now.Add(-50*time.Millisecond))
+	_, qB := producedTurnInfo(t, producer, "deep", 4, now.Add(-20*time.Millisecond))
+
+	band := &fwkfcmocks.MockPriorityBandAccessor{
+		IterateQueuesFunc: func(cb func(flowcontrol.FlowQueueAccessor) bool) {
+			if cb(qA.Queue) {
+				cb(qB.Queue)
+			}
+		},
+	}
+
+	got, err := policy.Pick(t.Context(), band)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "deep", got.FlowKey().ID)
+
+	req := got.Peek().OriginalRequest().InferenceRequest()
+	require.NoError(t, policy.PreRequest(t.Context(), req, nil))
+	w := policy.getOrCreateWaitStats("deep")
+	_, waitCount, _ := w.snapshot()
+	assert.Equal(t, int64(1), waitCount)
+
+	policy.ResponseBody(t.Context(), req, &fwkrh.Response{EndOfStream: true}, nil)
+	assert.Equal(t, 1.0, policy.computeFairnessIndex())
 }

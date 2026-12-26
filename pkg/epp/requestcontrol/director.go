@@ -1532,6 +1532,10 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 		response.TerminationCause = cause
 		response.ResponseSizeBytes = reqCtx.ResponseSize
 		response.Completion = reqCtx.Completion
+		if sig := reqCtx.ResponseSignals; sig != nil {
+			response.FinishReason = sig.FinishReason
+			response.HasToolCalls = sig.HasToolCalls
+		}
 		response.ReceivedTimestamp = reqCtx.RequestReceivedTimestamp
 		response.FirstTokenTimestamp = reqCtx.FirstTokenTimestamp
 		response.CompleteTimestamp = reqCtx.ResponseCompleteTimestamp

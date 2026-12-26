@@ -1519,6 +1519,17 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 	if parsedResp != nil {
 		s.StreamedEvents += parsedResp.StreamedEvents
+		if parsedResp.FinishReason != "" || parsedResp.HasToolCalls {
+			if s.ResponseSignals == nil {
+				s.ResponseSignals = &requestcontrol.ResponseSignals{}
+			}
+			if parsedResp.FinishReason != "" {
+				s.ResponseSignals.FinishReason = parsedResp.FinishReason
+			}
+			if parsedResp.HasToolCalls {
+				s.ResponseSignals.HasToolCalls = true
+			}
+		}
 	}
 	if parsedResp != nil && parsedResp.Usage != nil {
 		mergeUsage(&s.Usage, *parsedResp.Usage)
