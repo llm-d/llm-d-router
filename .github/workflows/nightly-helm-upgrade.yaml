@@ -1,0 +1,109 @@
+name: Nightly - Helm Upgrade and Rollback
+
+on:
+  schedule:
+    - cron: '37 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time: each mode builds a kind cluster and pulls the previous
+# release's EPP image.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  helm-upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+          # The chart and the EPP image move together.
+          - upgrade
+          # The chart moves and the EPP image stays on the previous release.
+          - skew
+    name: helm-upgrade (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # The previous release is resolved from the release tags, which are cut on
+      # release branches and are not ancestors of main.
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Versions match Dockerfile.builder, which is where the script runs
+      # locally. The runner image carries Helm 3, which renders the chart
+      # differently.
+      - name: Install kind and Helm
+        shell: bash
+        env:
+          KIND_VERSION: v0.33.0
+          HELM_VERSION: v4.3.2
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/bin"
+          cd "${RUNNER_TEMP}/bin"
+          curl -sSfL -o kind \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          chmod +x kind
+          curl -sSfLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -sSfLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz.sha256sum"
+          sha256sum -c "helm-${HELM_VERSION}-linux-amd64.tar.gz.sha256sum"
+          tar -xzf "helm-${HELM_VERSION}-linux-amd64.tar.gz" --strip-components=1 linux-amd64/helm
+          rm "helm-${HELM_VERSION}-linux-amd64.tar.gz" "helm-${HELM_VERSION}-linux-amd64.tar.gz.sha256sum"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      - name: Report the tool versions
+        shell: bash
+        run: |
+          kind version
+          helm version
+          kubectl version --client
+
+      - name: Create the kind cluster
+        shell: bash
+        run: kind create cluster --name helm-upgrade --wait 120s
+
+      - name: Build the EPP image
+        if: ${{ matrix.mode == 'upgrade' }}
+        uses: ./.github/actions/e2e-go-image-build
+        with:
+          docker-file: Dockerfile.epp
+          builder-stage: go-builder
+          go-package: cmd/epp/main.go
+          binary-name: epp
+          version-package: github.com/llm-d/llm-d-router/version
+          image-name: llm-d-router-endpoint-picker
+          tag: dev
+          registry: ghcr.io/llm-d
+          output-tar: ${{ runner.temp }}/llm-d-router-endpoint-picker.tar
+          commit-sha: ${{ github.sha }}
+          build-ref: ${{ github.ref_name }}
+
+      # The release values pin pullPolicy to IfNotPresent, so the loaded image is
+      # what the upgraded release runs.
+      - name: Load the EPP image into the cluster
+        if: ${{ matrix.mode == 'upgrade' }}
+        shell: bash
+        run: |
+          kind load image-archive "${RUNNER_TEMP}/llm-d-router-endpoint-picker.tar" \
+            --name helm-upgrade
+
+      # The script dumps pods, EPP logs, and the Helm history itself when a step
+      # fails, then deletes its namespace.
+      - name: Run the upgrade and rollback test
+        shell: bash
+        env:
+          K8S_CONTEXT: kind-helm-upgrade
+          MODE: ${{ matrix.mode }}
+          EPP_IMAGE: ghcr.io/llm-d/llm-d-router-endpoint-picker:dev
+        run: test/scripts/test-helm-upgrade-rollback.sh
+
+      - name: Delete the kind cluster
+        if: always()
+        shell: bash
+        run: kind delete cluster --name helm-upgrade
