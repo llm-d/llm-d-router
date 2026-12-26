@@ -61,3 +61,14 @@ A run reports how far behind its own schedule the sender ran, and warns past
 responds more slowly also delays the sender, so it receives less load than the
 schedule asks for and reads better than it is. Treat a run that exceeds the
 budget as not comparable.
+
+## Tests
+
+```
+cd test/perf/replay && PYTHONPATH=. python -m unittest test_load
+```
+
+They cover the schedule rather than the measurements taken from it: that a seed
+replays, that the burst window and the rate reach the arrivals, and that prompts
+diverge early enough that the prefix cache cannot serve one request from
+another's blocks.

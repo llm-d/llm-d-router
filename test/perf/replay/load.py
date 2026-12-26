@@ -12,8 +12,6 @@ import random
 import re
 import time
 
-import aiohttp
-
 
 def arrivals(rate, burst_rate, burst_start, burst_len, duration, seed):
     """Poisson arrival times, with a burst window at a higher rate.
@@ -40,6 +38,8 @@ def prompt_for(index, prompt_tokens):
 
 
 async def one(session, url, model, index, prompt_tokens, output_tokens, timeout, out, scheduled, start):
+    import aiohttp
+
     body = {
         "model": model,
         "prompt": prompt_for(index, prompt_tokens),
@@ -83,6 +83,7 @@ async def one(session, url, model, index, prompt_tokens, output_tokens, timeout,
 
 
 async def drive(args):
+    import aiohttp
     schedule = arrivals(args.rate, args.burst_rate, args.burst_start,
                         args.burst_len, args.duration, args.seed)
     url = f"{args.base_url}/v1/completions"
