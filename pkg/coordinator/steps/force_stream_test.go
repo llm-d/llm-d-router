@@ -34,6 +34,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -802,6 +803,18 @@ func TestForceStream_Responses_PreservesSchemaIntegers(t *testing.T) {
 			require.Equal(t, decode(t, reply), decode(t, got.body))
 		})
 	}
+}
+
+func TestForceStream_Responses_ReplacesInvalidUTF8(t *testing.T) {
+	body := map[string]any{"model": "m", "stream": false, "max_output_tokens": 16, "input": "hi"}
+	stream := sse(`{"type":"response.completed","response":{"instructions":"a` + "\xff" + `b"}}`)
+	got := runDelivery(t, forceStreamDeliveryBuffered, reqcommon.PathResponses, body, stream)
+
+	require.Equal(t, http.StatusOK, got.status)
+	require.EqualValues(t, 1, got.calls)
+	// JSONEq replaces invalid UTF-8 while decoding the reply.
+	require.True(t, utf8.ValidString(got.body))
+	require.JSONEq(t, `{"instructions":"a\ufffdb"}`, got.body)
 }
 
 func TestForceStream_Messages_ReassemblesToJSON(t *testing.T) {
