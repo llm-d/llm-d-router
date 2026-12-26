@@ -34,6 +34,7 @@ plugins:
 | `maxSessions` | `100000` | Maximum number of tracked sessions. A new session at the bound evicts the least recently active session that has no pending or in-flight request. Set to `0` to disable the bound. |
 | `maxIdentityBytes` | `256` | Longest `agent-identity` value tracked, in bytes. A request with a longer identity gets no session state. Set to `0` to disable the limit. |
 | `prefixProducerName` | `approx-prefix-cache-producer` | Name of the prefix cache producer whose prompt block hashes are recorded per session. |
+| `summaryRefreshSeconds` | `1` | Interval between refreshes of the per-endpoint `EndpointSessionSummary`. Set to `0` to disable the refresh, which leaves the summary unpublished. |
 
 ### Prompt block hashes
 
@@ -62,6 +63,14 @@ read-only `sessionstate.EndpointSessions` view under `EndpointSessionsDataKey`
 on each endpoint. `sessionstate.PeekEndpointSessions` returns the live view
 (total context tokens, per-session lookup, and cached session slice) without
 copying.
+
+Each endpoint also carries a `sessionstate.EndpointSessionSummary` under
+`EndpointSessionSummaryDataKey`, recomputed every `summaryRefreshSeconds`. It
+holds the IDs of the sessions present on the endpoint and their
+`ActingTokens`, `IdleTokens`, and `ArchivedTokens`, counting a prefix block
+shared by several sessions once. `sessionstate.PeekEndpointSessionSummary`
+returns the latest snapshot, or `false` before the first refresh and after the
+endpoint leaves the pool.
 
 ## Session events
 

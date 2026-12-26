@@ -17,6 +17,9 @@ limitations under the License.
 package sessionstate
 
 import (
+	"maps"
+	"slices"
+
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 )
@@ -151,8 +154,11 @@ func (p *Producer) resolveLoadReader() inflightload.RequestLoadReader {
 			return reader
 		}
 	}
-	for _, plg := range p.handle.GetAllPlugins() {
-		if reader, ok := plg.(inflightload.RequestLoadReader); ok {
+	// Plugin iteration order is random, so several custom-named producers are
+	// tried in name order.
+	all := p.handle.GetAllPluginsWithNames()
+	for _, name := range slices.Sorted(maps.Keys(all)) {
+		if reader, ok := all[name].(inflightload.RequestLoadReader); ok {
 			return reader
 		}
 	}
