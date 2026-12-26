@@ -475,7 +475,8 @@ func (d *detector) recordCapacity(stage string, reqCapacity, tokCapacity int64) 
 // request and token capacity of the given endpoints, bucketed by the source each limit
 // resolved from. Every source is present in the returned maps, so consumers can record a
 // zero for a source no endpoint resolved from. The engine source can only be nonzero for the
-// request unit: the token limit never resolves from the engine.
+// request unit: the token limit never resolves from the engine. In tokens mode no request
+// limit is evaluated, so the request buckets stay zero.
 func (d *detector) EndpointCapacity(endpoints []datalayer.Endpoint) (map[flowcontrol.CapacitySource]int64, map[flowcontrol.CapacitySource]int64) {
 	requests := newCapacityBySource()
 	tokens := newCapacityBySource()
@@ -484,7 +485,9 @@ func (d *detector) EndpointCapacity(endpoints []datalayer.Endpoint) (map[flowcon
 			continue
 		}
 		reqCap, tokCap, reqSource, tokSource := d.capacityFor(e.GetMetadata(), e.GetAttributes())
-		requests[reqSource] += reqCap
+		if d.config.mode != modeTokens {
+			requests[reqSource] += reqCap
+		}
 		tokens[tokSource] += tokCap
 	}
 	return requests, tokens

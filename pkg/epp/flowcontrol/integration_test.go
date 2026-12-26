@@ -43,6 +43,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
@@ -2252,4 +2253,59 @@ func TestResumedOrdering_Metrics(t *testing.T) {
 	require.Equal(t, float64(1), rejectedCnt)
 	require.Equal(t, uint64(1), dispatchedDurCnt)
 	require.Equal(t, uint64(1), rejectedDurCnt)
+}
+
+// TestTokensModeQueueCapsIgnoreUnevaluatedRequestLimit covers the queue limits left unset under a
+// tokens-mode concurrency detector. Tokens mode evaluates no request limit, so the unset band and
+// global maxRequests do not follow one: requests beyond 100 per endpoint still queue.
+func TestTokensModeQueueCapsIgnoreUnevaluatedRequestLimit(t *testing.T) {
+	t.Parallel()
+
+	handle := testutils.NewTestHandle(context.Background())
+	detectorPlugin, err := concurrency.ConcurrencyDetectorFactory(t.Name(),
+		fwkplugin.StrictDecoder([]byte(`{"concurrencyMode": "tokens", "maxTokenConcurrency": 1000}`)), handle)
+	require.NoError(t, err)
+
+	// Both endpoints are at their token capacity, so the pool is saturated and requests queue.
+	names := []string{"pod-1", "pod-2"}
+	endpoints := make([]datalayer.Endpoint, 0, len(names))
+	for _, name := range names {
+		ep := datalayer.NewEndpoint(&datalayer.EndpointMetadata{
+			ID: types.NamespacedName{Name: name, Namespace: "default"},
+		}, datalayer.NewMetrics())
+		ep.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Tokens: 1000})
+		endpoints = append(endpoints, ep)
+	}
+	h := newHarness(t, harnessOpts{
+		detector:           detectorPlugin.(flowcontrol.SaturationDetector),
+		endpointCandidates: &contractmocks.MockEndpointCandidates{Candidates: endpoints},
+	})
+
+	key := flowcontrol.FlowKey{ID: "flow-a", Priority: 0}
+	const count = 200
+	release := h.fillQueue(t, key, count, 100, func() bool {
+		return h.reg.Stats().Global.Len == count
+	})
+	defer release()
+
+	overflowCtx, overflowCancel := context.WithCancel(h.ctx)
+	defer overflowCancel()
+	overflow := make(chan dispatchResult, 1)
+	go func() {
+		req := &testRequest{id: "overflow-req", key: key, byteSize: 100, ttl: 5 * time.Minute}
+		outcome, err := h.fc.EnqueueAndWait(overflowCtx, req)
+		overflow <- dispatchResult{id: "overflow-req", outcome: outcome, err: err}
+	}()
+	require.Eventually(t, func() bool {
+		return h.reg.Stats().Global.Len == count+1 || len(overflow) == 1
+	}, 5*time.Second, time.Millisecond)
+	if len(overflow) == 1 {
+		snapshot, err := h.reg.CapacitySnapshot(0)
+		require.NoError(t, err)
+		r := <-overflow
+		require.NotEqual(t, fcTypes.QueueOutcomeRejectedCapacity, r.outcome,
+			"request %d was rejected for capacity (band cap %d, global cap %d)",
+			count+1, snapshot.Band.CapacityRequests, snapshot.Global.CapacityRequests)
+	}
+	require.Equal(t, uint64(count+1), h.reg.Stats().Global.Len)
 }
