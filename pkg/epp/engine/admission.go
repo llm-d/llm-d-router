@@ -106,8 +106,15 @@ func initAdmissionControl(
 			"confirmationGrace", grace)
 	}
 
+	if decodeOnly := eppConfig.FlowControlConfig.DecodeOnlyAdmission; decodeOnly != nil {
+		if err := decodeOnly.Validate(); err != nil {
+			return nil, nil, nil, nil, err
+		}
+	}
+
 	fc := fccontroller.NewFlowController(ctx, poolName, eppConfig.FlowControlConfig.Controller, deps)
-	return requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates),
+	return requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates,
+			requestcontrol.WithDecodeOnlyAdmission(eppConfig.FlowControlConfig.DecodeOnlyAdmission)),
 		registry,
 		requestEvictor,
 		fc.StartCrossReplicaPublisher,

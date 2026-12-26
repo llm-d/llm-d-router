@@ -83,6 +83,21 @@ func (a *ThunderAgent) Pick(ctx context.Context, band fwkfc.PriorityBandAccessor
 
 	var candidates []*candidate
 	queued := map[string]bool{}
+	// A filtered view offers only the turns a stage gate does not hold back. The turns it hides are still queued, so
+	// their sessions must not be paused.
+	if full, filtered := fwkfc.UnfilteredBand(band); filtered {
+		full.IterateQueues(func(queue fwkfc.FlowQueueAccessor) bool {
+			if queue == nil || queue.Len() == 0 {
+				return true
+			}
+			if head := queue.Peek(); head != nil {
+				if id := headSessionID(head); id != "" {
+					queued[id] = true
+				}
+			}
+			return true
+		})
+	}
 	band.IterateQueues(func(queue fwkfc.FlowQueueAccessor) bool {
 		if queue == nil || queue.Len() == 0 {
 			return true

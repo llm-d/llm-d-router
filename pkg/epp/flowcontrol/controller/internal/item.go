@@ -67,6 +67,13 @@ type FlowItem struct {
 	// span is the request's trace span, kept for the queue duration exemplar because finalization can run on a
 	// goroutine that has no request context.
 	span trace.Span
+	// lane is the dispatch lane the processor indexed the item under. Set by the Run goroutine before the item is
+	// added to its queue, and read by whoever removes it.
+	lane dispatchLane
+	// laneFlow and laneIdx locate the item's entry in the processor's lane index (nil when it has none), so the
+	// entry can be removed with the item. Only the Run goroutine touches them.
+	laneFlow *flowLane
+	laneIdx  int
 
 	// --- Synchronized State ---
 

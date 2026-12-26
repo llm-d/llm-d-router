@@ -110,7 +110,7 @@ func NewDirectorWithConfig(
 	config *Config,
 	poolName string,
 ) *Director {
-	return &Director{
+	d := &Director{
 		datastore:             datastore,
 		scheduler:             scheduler,
 		admissionController:   admissionController,
@@ -119,6 +119,26 @@ func NewDirectorWithConfig(
 		defaultPriority:       0, // define default priority explicitly
 		poolName:              poolName,
 	}
+	if user, ok := admissionController.(screenPreviewUser); ok {
+		user.usePreviewScreen(d.previewScreen)
+	}
+	return d
+}
+
+// screenPreviewUser is implemented by an AdmissionController that narrows candidate endpoints before admission.
+type screenPreviewUser interface {
+	usePreviewScreen(func(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) []fwksched.Endpoint)
+}
+
+// previewScreen narrows endpoints by the screeners that can preview their filtering before admission
+// (fwkrh.ScreenPreviewer), in screener order. The others run only after admission, in runScreeners.
+func (d *Director) previewScreen(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	for _, screener := range d.requestControlPlugins.screeners {
+		if previewer, ok := screener.(fwkrh.ScreenPreviewer); ok && len(endpoints) > 0 {
+			endpoints = previewer.PreviewScreen(ctx, request, endpoints)
+		}
+	}
+	return endpoints
 }
 
 // responseBodyWork represents a unit of work to be processed by the async response body queue.
@@ -253,6 +273,8 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// An error while admitting (admission controller, candidate lookup, screeners, Admitter plugins)
 	// is the admission rejection. Later failures leave the decision as admitted.
 	admitting := false
+	// admissionRan reports that the admission controller was called, whatever it decided.
+	admissionRan := false
 	// untypedDenier is the type of an Admitter whose untyped denial is returned as Internal.
 	var untypedDenier string
 	defer func() {
@@ -271,6 +293,12 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 			}
 		}
 		span.End()
+	}()
+	defer func() {
+		// Counted once admission ran, so an earlier failure is not reported against the class.
+		if admissionRan && reqCtx.DecodeOnlyAdmissionClass != DecodeOnlyClassNone {
+			metrics.IncFlowControlDecodeOnlyRequests(reqCtx.DecodeOnlyAdmissionClass.String(), decodeOnlyOutcome(reqCtx, err), d.poolName)
+		}
 	}()
 
 	logger := log.FromContext(ctx)
@@ -436,6 +464,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	ctx = log.IntoContext(ctx, logger)
 
 	admitting = true
+	admissionRan = true
 	// Admit may block until flow control admits the request.
 	if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
 		return reqCtx, err
@@ -575,6 +604,22 @@ func (d *Director) callerTrusted(reqCtx *RequestContext) bool {
 		return false
 	}
 	return !hasUnsanitizedBodyHeader(reqCtx.Request.Headers)
+}
+
+// decodeOnlyOutcome is the outcome label of a conditional-decode probe submitted to flow control on decode capacity
+// alone, once HandleRequest returned err for it. A miss is the cache-miss answer, or the 412 of a probe no gate
+// plugin claimed; either way the coordinator sends the request on to prefill.
+func decodeOnlyOutcome(reqCtx *RequestContext, err error) string {
+	if !reqCtx.FlowControlAdmitted {
+		return metrics.DecodeOnlyOutcomeRejected
+	}
+	if reqCtx.AnswerReason == AnswerReasonCacheMiss || errcommon.CanonicalCode(err) == errcommon.PreconditionFailed {
+		return metrics.DecodeOnlyOutcomeMiss
+	}
+	if err != nil {
+		return metrics.DecodeOnlyOutcomeError
+	}
+	return metrics.DecodeOnlyOutcomeServed
 }
 
 // sanitizeClientFields removes request fields that only a trusted caller may

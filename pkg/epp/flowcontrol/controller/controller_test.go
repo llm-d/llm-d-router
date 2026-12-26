@@ -377,6 +377,25 @@ func TestCreateRequestContextPreservesEarlierParentDeadline(t *testing.T) {
 	assert.Equal(t, time.Second, effectiveTTL)
 }
 
+type stageDemandTestRequest struct {
+	*fwkfcmocks.MockFlowControlRequest
+}
+
+func (stageDemandTestRequest) StageDemand() []string {
+	return []string{flowcontrol.SaturationStageDecode}
+}
+
+// A request demoted to priority 0 keeps its stage demand.
+func TestFallbackRequestForwardsStageDemand(t *testing.T) {
+	t.Parallel()
+	plain := fallbackRequest{FlowControlRequest: newTestRequest(defaultFlowKey)}
+	assert.True(t, flowcontrol.NeedsStage(plain, flowcontrol.SaturationStagePrefill))
+
+	decodeOnly := fallbackRequest{FlowControlRequest: stageDemandTestRequest{newTestRequest(defaultFlowKey)}}
+	assert.False(t, flowcontrol.NeedsStage(decodeOnly, flowcontrol.SaturationStagePrefill))
+	assert.True(t, flowcontrol.NeedsStage(decodeOnly, flowcontrol.SaturationStageDecode))
+}
+
 // --- Test Cases ---
 
 // TestFlowController_EnqueueAndWait covers the primary API entry point, focusing on validation, distribution logic,

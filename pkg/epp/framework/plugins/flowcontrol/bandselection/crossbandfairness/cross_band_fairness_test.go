@@ -175,6 +175,10 @@ type sim struct {
 	busy       map[int]bool
 	counts     map[int]int
 	lastOrder  []int
+	// eligible, when non-nil, is passed as BandSelectionParameters.Eligible: the bands that can dispatch
+	// although the gate the ceilings describe holds them, as the processor reports bands that hold requests
+	// whose stage demand avoids the saturated stage.
+	eligible []bool
 }
 
 func newSim(t *testing.T, cfg string, priorities ...int) *sim {
@@ -207,15 +211,17 @@ func (s *sim) dispatch() int {
 	for i := range order {
 		order[i] = i
 	}
-	s.policy.Rank(context.Background(), flowcontrol.BandSelectionParameters{
+	params := flowcontrol.BandSelectionParameters{
 		Saturation: s.saturation,
 		Priorities: s.priorities,
 		Ceilings:   s.ceilings,
-	}, order)
+		Eligible:   s.eligible,
+	}
+	s.policy.Rank(context.Background(), params, order)
 	s.lastOrder = order
 
 	for _, i := range order {
-		if s.saturation >= s.ceilings[i] {
+		if !params.BandEligible(i) {
 			continue
 		}
 		priority := s.priorities[i]
@@ -486,6 +492,34 @@ func TestRank_GatedBandsRankLast(t *testing.T) {
 
 	require.Len(t, s.lastOrder, 3)
 	assert.Equal(t, 2, s.lastOrder[0], "the only ungated band must rank first")
+}
+
+// Bands the processor reports eligible past their gate compete by weight as ungated bands do, and the
+// shares carry over unchanged when the gate lifts.
+func TestRank_EligiblePastTheGateSharesByWeight(t *testing.T) {
+	t.Parallel()
+
+	s := newSim(t, `{"activationThreshold": 0.0}`, 10, 0)
+	s.saturation = 1.0 // Every band is at its ceiling.
+	assert.Equal(t, -1, s.dispatch(), "without eligibility no gated band dispatches")
+
+	s.eligible = []bool{true, true}
+	s.dispatchN(300)
+	assert.Equal(t, 200, s.counts[10], "linear weights give the higher band 2 of 3 opportunities")
+	assert.Equal(t, 100, s.counts[0])
+
+	s.eligible = nil
+	s.saturation = 0.5
+	seq := s.sequence(30)
+	high := 0
+	for _, p := range seq {
+		if p == 10 {
+			high++
+		}
+	}
+	assert.Equal(t, 20, high, "no band carries a claim or a debt out of the gated period")
+	assert.LessOrEqual(t, longestRun(seq, 10), 2)
+	assert.LessOrEqual(t, longestRun(seq, 0), 1)
 }
 
 // A band held back by the usage limit policy banks no claim while it waits: when it is released it
