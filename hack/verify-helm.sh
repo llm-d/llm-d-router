@@ -23,6 +23,7 @@ fi
 SCRIPT_ROOT=$(dirname "${BASH_SOURCE}")/..
 GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
 GKE_GATEWAY_API_VERSION="${GKE_GATEWAY_API_VERSION:-v1.4.0}"
+AGENTGATEWAY_VERSION="${AGENTGATEWAY_VERSION:-v1.8.1}"
 GIE_VERSION="${GIE_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api-inference-extension" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
 : "${GATEWAY_API_VERSION:?not set and not found in go.mod}" "${GIE_VERSION:?not set and not found in go.mod}"
 HELM="${HELM:-${SCRIPT_ROOT}/bin/helm}"
@@ -52,6 +53,8 @@ fetch_crds "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/refs/t
 # GKE CRD
 fetch_crds "https://raw.githubusercontent.com/GoogleCloudPlatform/gke-gateway-api/refs/tags/${GKE_GATEWAY_API_VERSION}/config/crd/networking.gke.io_gcpbackendpolicies.yaml"
 fetch_crds "https://raw.githubusercontent.com/GoogleCloudPlatform/gke-gateway-api/refs/tags/${GKE_GATEWAY_API_VERSION}/config/crd/networking.gke.io_healthcheckpolicies.yaml"
+# agentgateway CRD
+fetch_crds "https://raw.githubusercontent.com/agentgateway/agentgateway/refs/tags/${AGENTGATEWAY_VERSION}/controller/install/helm/agentgateway-crds/files/crds/agentgateway.dev_agentgatewaypolicies.yaml"
 
 # Read the first argument, default to "ci" if not provided
 MODE=${1:-ci}
@@ -115,6 +118,8 @@ test_cases_llm_d_router_gateway["tokenizer-python"]="--set router.modelServers.m
 test_cases_llm_d_router_gateway["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 test_cases_llm_d_router_gateway["image-digest"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model --set router.tokenizer.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.latencyPredictor.enabled=true --set router.latencyPredictor.trainingServer.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.latencyPredictor.predictionServers.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 test_cases_llm_d_router_gateway["caller-auth"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.callerAuth.secretName=caller-auth"
+test_cases_llm_d_router_gateway["agentgateway-provider"]="--set provider.name=agentgateway --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["agentgateway-provider-timeout"]="--set provider.name=agentgateway --set provider.agentgateway.endpointPickerTimeout=900s --set router.modelServers.matchLabels.app=llm-instance-gateway"
 
 # Run the install command in case this script runs from a different bash
 # source (such as in the verify-all script)
@@ -177,6 +182,25 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   if [ "${key}" == "basic" ]; then
     verify_caller_auth "${output_dir}/llm-d-router-gateway/templates/epp.yaml" "" "${key}"
   fi
+
+  agw_yaml="${output_dir}/llm-d-router-gateway/templates/agentgateway.yaml"
+  case "${key}" in
+    agentgateway-provider|agentgateway-provider-timeout)
+      want_timeout=300s
+      [ "${key}" == "agentgateway-provider-timeout" ] && want_timeout=900s
+      if ! grep -q "kind: AgentgatewayPolicy" "${agw_yaml}" || ! grep -q "requestTimeout: \"${want_timeout}\"" "${agw_yaml}" \
+        || [ "$(${YQ} '.spec.targetRefs[0].name' "${agw_yaml}")" != "$(${YQ} 'select(.kind == "InferencePool") | .spec.endpointPickerRef.name' "${output_dir}/llm-d-router-gateway/templates/epp.yaml")" ]; then
+        echo "Validation failed: AgentgatewayPolicy with requestTimeout ${want_timeout} on the InferencePool's endpoint picker Service not rendered for test: ${key}"
+        exit 1
+      fi
+      ;;
+    *)
+      if [ -e "${agw_yaml}" ]; then
+        echo "Validation failed: AgentgatewayPolicy rendered without provider.name=agentgateway for test: ${key}"
+        exit 1
+      fi
+      ;;
+  esac
 
   if [ "${key}" == "vllm-grpc-gke" ]; then
     epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
@@ -373,6 +397,18 @@ echo "Verifying an invalid image digest fails the render..."
 for bad_digest in "sha256:abc" "sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef" "not-a-digest"; do
   expect_reject llm-d-router-gateway "router.epp.image.digest must be" \
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.image.digest="${bad_digest}"
+done
+
+echo "Verifying an invalid agentgateway endpoint picker timeout fails the render..."
+for bad_timeout in "" "300" "1.5h" "five minutes"; do
+  expect_reject llm-d-router-gateway "provider.agentgateway.endpointPickerTimeout must be a duration" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set provider.name=agentgateway \
+    --set-string provider.agentgateway.endpointPickerTimeout="${bad_timeout}"
+done
+for bad_timeout in "0s" "0m0s"; do
+  expect_reject llm-d-router-gateway "provider.agentgateway.endpointPickerTimeout must be greater than zero" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set provider.name=agentgateway \
+    --set-string provider.agentgateway.endpointPickerTimeout="${bad_timeout}"
 done
 
 echo "Verifying latency predictor service mode keeps EPP config checksum and scheduling..."
