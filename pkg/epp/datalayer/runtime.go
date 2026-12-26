@@ -286,6 +286,11 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	if cfg != nil {
 		r.crossReplicaSyncer = cfg.Syncer
 		r.crossReplicaPub = newCrossReplicaPublisher(cfg.Syncer, r.extractors, cfg.SyncInterval, cfg.PublishTimeout)
+		for _, src := range ShardedSources(cfg, r.pollingInterval) {
+			for _, ext := range src.extractors {
+				ext.SetScrapeTiming(src.Interval, src.Fallback())
+			}
+		}
 	} else {
 		r.crossReplicaSyncer = nil
 		r.crossReplicaPub = nil

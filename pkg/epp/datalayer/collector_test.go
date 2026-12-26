@@ -319,6 +319,7 @@ func TestCollectorErrorMetrics(t *testing.T) {
 // toggleSource is a PollingDispatcher whose polls fail while failing is set.
 type toggleSource struct {
 	failing   atomic.Bool
+	skipping  atomic.Bool
 	CallCount int64
 }
 
@@ -327,6 +328,9 @@ func (s *toggleSource) TypedName() fwkplugin.TypedName {
 }
 func (s *toggleSource) Dispatch(_ context.Context, _ fwkdl.Endpoint) error {
 	atomic.AddInt64(&s.CallCount, 1)
+	if s.skipping.Load() {
+		return fwkdl.ErrPollSkipped
+	}
 	if s.failing.Load() {
 		return errors.New("poll failed")
 	}
@@ -436,6 +440,37 @@ func TestCollectorPollStatusIgnoresSkippedTicks(t *testing.T) {
 		return ok && status.ConsecutiveFailures == 3
 	}, time.Second, 2*time.Millisecond)
 	assert.Equal(t, int64(3), atomic.LoadInt64(&src.CallCount))
+}
+
+// TestCollectorPollLeftToAnotherReplica confirms that such a poll is not counted
+// and ends the failure run of the endpoint, which answers the other replica.
+func TestCollectorPollLeftToAnotherReplica(t *testing.T) {
+	polls := func() float64 {
+		return testutil.ToFloat64(metrics.LlmdDataLayerPollsTotal.WithLabelValues("toggle-type", metrics.DataLayerPollOutcomeSuccess))
+	}
+	before := polls()
+	src := &toggleSource{}
+	src.failing.Store(true)
+	ep := defaultEndpoint()
+	c := NewCollector()
+	ticker := mocks.NewTicker()
+	require.NoError(t, c.Start(t.Context(), ticker, ep, []fwkdl.PollingDispatcher{src}))
+	defer c.Stop()
+
+	ticker.Tick()
+	require.Eventually(t, func() bool {
+		status, ok := readPollStatus(ep)
+		return ok && status.ConsecutiveFailures == 1
+	}, time.Second, 2*time.Millisecond)
+
+	src.skipping.Store(true)
+	ticker.Tick()
+	require.Eventually(t, func() bool {
+		status, ok := readPollStatus(ep)
+		return ok && status.ConsecutiveFailures == 0
+	}, time.Second, 2*time.Millisecond)
+	c.Stop()
+	assert.InDelta(t, before, polls(), 0)
 }
 
 // blockingSource is a PollingDispatcher whose poll blocks until its context

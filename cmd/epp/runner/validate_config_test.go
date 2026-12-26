@@ -109,6 +109,13 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: ` + ref + "\n"
 	}
 
+	sharedScrapesConfig := func(syncInterval string) string {
+		return strings.Replace(peersConfig("peers"), "plugins:\n",
+			"plugins:\n- type: metrics-data-source\n- type: core-metrics-extractor\n  parameters:\n    syncCrossReplicaState: true\n- "+p2pSyncerPlugin+"\n", 1) +
+			"  crossReplica:\n    syncerPluginRef: p2p-syncer\n    syncInterval: " + syncInterval +
+			"\n  sources:\n  - pluginRef: metrics-data-source\n    extractors:\n    - pluginRef: core-metrics-extractor\n"
+	}
+
 	k8sDiscoveryConfig := kubernetesDiscoveryConfig(t)
 
 	evictionConfig := func(enableFlowControlGate bool) string {
@@ -232,6 +239,21 @@ func TestValidateConfig(t *testing.T) {
 			poolName:      "epp",
 			poolNamespace: "pool-ns",
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
+		},
+		{
+			name:          "shared scrapes at the sync interval of the chart",
+			configText:    sharedScrapesConfig("20ms"),
+			poolName:      "epp",
+			poolNamespace: "peer-ns",
+			allowAlpha:    true,
+		},
+		{
+			name:          "shared scrapes older than the staleness threshold",
+			configText:    sharedScrapesConfig("200ms"),
+			poolName:      "epp",
+			poolNamespace: "peer-ns",
+			allowAlpha:    true,
+			wantErr:       "metricsStalenessThreshold of plugin utilization-detector is 200ms",
 		},
 		{
 			// A Kubernetes-backed discovery plugin runs under the controller

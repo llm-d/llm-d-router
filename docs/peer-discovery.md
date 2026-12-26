@@ -146,7 +146,9 @@ With a cluster-free discovery plugin, such as `file-discovery` or
 
 A syncer backed by its own store, such as `redis-syncer`, does not implement
 `PeerConsumer`. Peer discovery then still runs and the set is left unread; the
-runner logs that nothing consumes it.
+runner logs that nothing consumes it. The exception is `core-metrics-extractor`
+with `syncCrossReplicaState: true`, which reads the set so that
+[one replica scrapes each endpoint](../pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md#one-scrape-per-endpoint).
 
 See the `PeerDiscovery.Ready` godoc for how complete the peer set is.
 

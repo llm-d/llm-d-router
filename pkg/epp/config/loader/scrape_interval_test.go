@@ -17,19 +17,24 @@ limitations under the License.
 package loader
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrgpu "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/gpu"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p"
 	extdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/dcgm"
 	srcdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/dcgm"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	filterutilization "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/utilization"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -194,4 +199,112 @@ func scrapeIntervalWarnings(t *testing.T, configText string, handle fwkplugin.Ha
 	_, err = InstantiateAndConfigure(rawConfig, handle, logger)
 	require.NoError(t, err)
 	return warnings
+}
+
+func TestValidateScrapeSharding(t *testing.T) {
+	// Not parallel because it modifies the global plugin registry.
+	registerTestPlugins(t)
+	fwkplugin.Register(utilization.UtilizationDetectorType, fwkplugin.StabilityStable, utilization.UtilizationDetectorFactory)
+	fwkplugin.Register(composite.MaxSaturationDetectorType, fwkplugin.StabilityAlpha, composite.MaxSaturationDetectorFactory)
+	fwkplugin.Register(filterutilization.UtilizationFilterType, fwkplugin.StabilityAlpha, filterutilization.Factory)
+	fwkplugin.Register(p2p.P2PSyncerType, fwkplugin.StabilityAlpha, p2p.P2PSyncerFactory)
+
+	const configText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: metrics-data-source
+  parameters:
+    interval: "%s"
+- type: core-metrics-extractor
+  parameters:
+    syncCrossReplicaState: %t
+- type: p2p-syncer
+  parameters:
+    port: "9010"
+%s
+dataLayer:
+  crossReplica:
+    syncerPluginRef: p2p-syncer
+    %s
+  sources:
+  - pluginRef: metrics-data-source
+    extractors:
+    - pluginRef: core-metrics-extractor
+`
+	detector := func(name, threshold string) string {
+		return "- type: utilization-detector\n  name: " + name + "\n  parameters:\n    metricsStalenessThreshold: " + threshold + "\n"
+	}
+	const (
+		fastSync   = "syncInterval: 20ms"
+		explainErr = "until they are 450ms old (source metrics-data-source polls every 50ms, crossReplica.syncInterval is 200ms): "
+		bothFixes  = "lower dataLayer.crossReplica.syncInterval (20ms gives 100ms) or raise the threshold above 450ms"
+	)
+	tests := []struct {
+		name     string
+		off      bool
+		interval string
+		sync     string
+		plugins  string
+		flag     time.Duration // default 2s
+		wantErrs []string      // one per rejected threshold
+	}{
+		{
+			name:     "defaults",
+			wantErrs: []string{"metricsStalenessThreshold of plugin utilization-detector is 200ms, but an EPP replica relies on its peers' scrapes " + explainErr + bothFixes},
+		},
+		{name: "defaults_without_sharing", off: true},
+		{name: "sync_interval_of_the_chart", sync: fastSync},
+		{name: "threshold_above_fallback", plugins: detector("utilization-detector", "451ms")},
+		{
+			name:     "threshold_equals_fallback",
+			plugins:  detector("utilization-detector", "450ms"),
+			wantErrs: []string{"plugin utilization-detector is 450ms"},
+		},
+		{
+			name: "detector_inside_max_saturation_detector",
+			plugins: detector("utilization-detector", "1s") + detector("nested", "300ms") +
+				"- type: max-saturation-detector\n  parameters:\n    detectors: [nested]\n",
+			wantErrs: []string{"plugin nested is 300ms"},
+		},
+		{
+			name: "utilization_filter",
+			plugins: detector("utilization-detector", "1s") +
+				"- type: utilization-filter\n  parameters:\n    metricsStalenessThreshold: 300ms\n    conditions:\n    - metric: kv-cache-utilization\n      maxValue: 0.9\n",
+			wantErrs: []string{"plugin utilization-filter is 300ms"},
+		},
+		{
+			name:     "flag",
+			plugins:  detector("utilization-detector", "1s"),
+			flag:     400 * time.Millisecond,
+			wantErrs: []string{"--metrics-staleness-threshold is 400ms"},
+		},
+		{
+			// Twice the source's own interval, which no sync interval shortens.
+			name:     "slow_source",
+			interval: "1s",
+			sync:     fastSync,
+			plugins:  detector("utilization-detector", "3s"),
+			wantErrs: []string{"--metrics-staleness-threshold is 2s", "polls every 1s", "crossReplica.syncInterval is 20ms): raise the threshold above 2s"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rawConfig, _, err := LoadRawConfig(fmt.Appendf(nil, configText, tc.interval, !tc.off, tc.plugins, tc.sync), logr.Discard())
+			require.NoError(t, err)
+			handle := testutils.NewTestHandle(t.Context())
+			cfg, err := InstantiateAndConfigure(rawConfig, handle, logr.Discard())
+			require.NoError(t, err)
+
+			err = ValidateScrapeSharding(handle, cfg.DataConfig, cmp.Or(tc.flag, 2*time.Second))
+			if len(tc.wantErrs) == 0 {
+				require.NoError(t, err)
+				return
+			}
+			for _, want := range tc.wantErrs {
+				require.ErrorContains(t, err, want)
+			}
+			require.NotContains(t, err.Error(), "\n", "one threshold is rejected")
+		})
+	}
 }

@@ -94,9 +94,7 @@ func newCrossReplicaPublisher(syncer fwkdl.CrossReplicaSyncer, extractors *extra
 	if len(contributors) == 0 {
 		return nil
 	}
-	if interval <= 0 {
-		interval = defaultCrossReplicaSyncInterval
-	}
+	interval = effectiveSyncInterval(interval)
 	if publishTimeout <= 0 {
 		publishTimeout = defaultCrossReplicaPublishTimeout
 	}

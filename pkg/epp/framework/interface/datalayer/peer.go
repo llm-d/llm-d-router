@@ -73,7 +73,8 @@ type SelfIdentifier interface {
 
 // PeerConsumer is an optional interface for a CrossReplicaSyncer that needs the
 // discovered peer set, such as a peer-to-peer syncer with no external store. A
-// syncer backed by its own store, such as Redis, does not implement it.
+// syncer backed by its own store, such as Redis, does not implement it. A
+// ScrapeSharer gets the peer set in the same way.
 type PeerConsumer interface {
 	// SetPeerSource supplies the source of the live peer set. The runtime calls
 	// it once during startup, before serving begins, and only when peer

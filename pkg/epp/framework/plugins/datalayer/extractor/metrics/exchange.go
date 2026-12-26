@@ -59,6 +59,8 @@ type scrape struct {
 	Publisher string
 	Sequence  uint64
 	Endpoint  string
+	// Replica is the peer discovery ID of the publisher, empty if it has none.
+	Replica string
 	// Mapping identifies the engine mapping the scrape was read with.
 	Mapping uint64
 	// Age is the time from the fetch to the encoding.
@@ -135,6 +137,7 @@ type exchange struct {
 	// mappings identifies, across replicas, what decides the meaning of
 	// scrape.Values.
 	mappings map[*Mapping]uint64
+	replicas replicaSet
 
 	// mu guards the registrations, not the endpoints they hold.
 	mu        sync.RWMutex
@@ -145,6 +148,7 @@ type exchange struct {
 type sharedEndpoint struct {
 	id       string
 	endpoint fwkdl.Endpoint
+	added    time.Time
 
 	// mu orders the scrapes of this replica and of its peers: each reads and
 	// writes the endpoint under it.
@@ -166,6 +170,8 @@ type sharedEndpoint struct {
 
 // receipt is the last scrape received from one publisher.
 type receipt struct {
+	replica  string
+	mapping  uint64
 	sequence uint64
 	fetched  time.Time
 	seen     time.Time
@@ -185,6 +191,13 @@ func newExchange(registry *MappingRegistry, filterByRank bool) (*exchange, error
 		x.mappings[mapping] = xxhash.Sum64String(fmt.Sprintf("%d %s %t %t", builtinMetrics, specs, mapping.dedupReplicas, filterByRank))
 	}
 	return x, nil
+}
+
+// mappingID identifies the mapping this replica reads the endpoint with. ok is
+// false when it has none for the endpoint's engine.
+func (ext *Extractor) mappingID(ep fwkdl.Endpoint) (id uint64, ok bool) {
+	mapping, ok := ext.registry.Get(getEngineTypeFromEndpoint(ep, ext.engineLabelKey))
+	return ext.exchange.mappings[mapping], ok
 }
 
 func (x *exchange) registered(id string) *sharedEndpoint {
@@ -247,6 +260,7 @@ func (e *sharedEndpoint) publish(x *exchange, mapping *Mapping, m *fwkdl.Metrics
 		Publisher: x.publisher,
 		Sequence:  x.sequence.Add(1),
 		Endpoint:  e.id,
+		Replica:   x.replicas.id(),
 		Mapping:   x.mappings[mapping],
 		Values:    values,
 		fetched:   m.UpdateTime,
@@ -361,7 +375,7 @@ func (x *exchange) received(s *scrape, held []any, now time.Time) (fetched time.
 			}
 		}
 	}
-	e.receipts[s.Publisher] = receipt{sequence: s.Sequence, fetched: fetched, seen: now}
+	e.receipts[s.Publisher] = receipt{replica: s.Replica, mapping: s.Mapping, sequence: s.Sequence, fetched: fetched, seen: now}
 	return fetched, true
 }
 
@@ -375,9 +389,11 @@ func publishedBy(publisher string, values []any) bool {
 
 // latest returns the scrape that was fetched last, or an empty one. Several
 // replicas publish an endpoint while it changes owner, and the value of a
-// replica that stopped stays until it expires. Syncers call this as soon as a
-// value arrives.
-func (x *exchange) latest(values []any) any {
+// replica that stopped stays until it expires. A replica that reads the endpoint
+// with another mapping scrapes it as well, and its scrapes are left out here.
+// Syncers call this as soon as a value arrives.
+func (ext *Extractor) latest(values []any) any {
+	x := ext.exchange
 	best := &scrape{}
 	now := time.Now()
 	for _, value := range values {
@@ -388,6 +404,11 @@ func (x *exchange) latest(values []any) any {
 		fetched := s.fetched
 		if fetched.IsZero() {
 			if fetched, ok = x.received(s, values, now); !ok {
+				continue
+			}
+		}
+		if e := x.registered(s.Endpoint); e != nil {
+			if id, ok := ext.mappingID(e.endpoint); !ok || id != s.Mapping {
 				continue
 			}
 		}
@@ -405,7 +426,7 @@ func (s *scrape) fetchedAt(at time.Time) *scrape {
 		return s
 	}
 	return &scrape{
-		Publisher: s.Publisher, Sequence: s.Sequence, Endpoint: s.Endpoint, Mapping: s.Mapping, Age: s.Age,
+		Publisher: s.Publisher, Sequence: s.Sequence, Endpoint: s.Endpoint, Replica: s.Replica, Mapping: s.Mapping, Age: s.Age,
 		Values: s.Values, ActiveModels: s.ActiveModels, WaitingModels: s.WaitingModels,
 		fetched: at,
 	}
@@ -452,7 +473,7 @@ func (e endpointEvents) Extract(_ context.Context, event fwkdl.EndpointEvent) er
 	switch event.Type {
 	case fwkdl.EventAddOrUpdate:
 		if !same {
-			x.endpoints[id] = &sharedEndpoint{id: id, endpoint: event.Endpoint}
+			x.endpoints[id] = &sharedEndpoint{id: id, endpoint: event.Endpoint, added: time.Now()}
 		}
 	case fwkdl.EventDelete:
 		if same {
@@ -471,7 +492,7 @@ func (ext *Extractor) CrossReplicaState() fwkdl.CrossReplicaSpec {
 		StateKey:  fwkdl.StateKey("scrape:" + ext.typedName.Name),
 		Ownership: fwkdl.OwnershipSingleOwner,
 		Read:      ext.exchange.read,
-		Aggregate: ext.exchange.latest,
+		Aggregate: ext.latest,
 	}
 }
 

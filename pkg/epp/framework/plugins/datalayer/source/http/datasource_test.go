@@ -603,3 +603,43 @@ func TestDispatchClosesStalledTLSHandshake(t *testing.T) {
 	_, err = io.Copy(io.Discard, conn)
 	require.NoError(t, err, "expected EOF from the client before the peer read deadline")
 }
+
+// sharingExtractor is a stubExtractor that shares its scrapes with other replicas.
+type sharingExtractor struct {
+	*stubExtractor
+	needs bool
+	urls  []string
+}
+
+func (*sharingExtractor) SharesScrapes() bool                { return true }
+func (*sharingExtractor) SetPeerSource(fwkdl.PeerSource)     {}
+func (*sharingExtractor) SetScrapeTiming(_, _ time.Duration) {}
+func (e *sharingExtractor) NeedsScrape(_ fwkdl.Endpoint, url string) bool {
+	e.urls = append(e.urls, url)
+	return e.needs
+}
+
+func TestDispatchLeavesEndpointToAnotherReplica(t *testing.T) {
+	src := newDS(t, "http", &fakeClient{value: 1})
+	first, second := &sharingExtractor{stubExtractor: newStubExtractor("first")}, &sharingExtractor{stubExtractor: newStubExtractor("second")}
+	require.NoError(t, src.AppendExtractor(first))
+	require.NoError(t, src.AppendExtractor(second))
+	rank := func(name string) fwkdl.Endpoint {
+		return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: fwkdl.ID{Namespace: "ns", Name: name}, MetricsHost: "10.0.0.1:8000"}, nil)
+	}
+
+	require.ErrorIs(t, src.Dispatch(t.Context(), rank("pod-rank-0")), fwkdl.ErrPollSkipped)
+	require.ErrorIs(t, src.Dispatch(t.Context(), rank("pod-rank-1")), fwkdl.ErrPollSkipped)
+	assert.Zero(t, first.calls())
+	assert.Equal(t, []string{"http://10.0.0.1:8000/test", "http://10.0.0.1:8000/test"}, first.urls, "ranks behind one port have one URL")
+
+	second.needs = true
+	require.NoError(t, src.Dispatch(t.Context(), rank("pod-rank-0")))
+	assert.Equal(t, 1, first.calls(), "one extractor that needs the scrape is enough, and all get it")
+
+	second.needs = false
+	local := newStubExtractor("local")
+	require.NoError(t, src.AppendExtractor(local))
+	require.NoError(t, src.Dispatch(t.Context(), rank("pod-rank-0")))
+	assert.Equal(t, 1, local.calls(), "an extractor that does not share needs every scrape")
+}
