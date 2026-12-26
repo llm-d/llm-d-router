@@ -739,9 +739,10 @@ func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeaders
 }
 
 // lowerHeaders converts h into lowercase keys with the last value of a
-// repeated header, and the set of repeated keys.
+// repeated header, and the set of repeated keys. The map has room for
+// HeaderEnvoyUpstreamServiceTime, which the caller adds.
 func lowerHeaders(h http.Header) (map[string]string, sets.Set[string]) {
-	out := make(map[string]string, len(h))
+	out := make(map[string]string, len(h)+1)
 	var duplicates sets.Set[string]
 	for k, vals := range h {
 		if len(vals) == 0 {
