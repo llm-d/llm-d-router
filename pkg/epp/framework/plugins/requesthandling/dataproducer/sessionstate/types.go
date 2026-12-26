@@ -98,7 +98,8 @@ const (
 	DefaultThreadWorkingSetWindow = 3 * time.Minute
 
 	// MaxThreadsPerSession bounds per-session tracked threads against
-	// unbounded client-supplied thread identifiers.
+	// unbounded client-supplied thread identifiers. Threads with a request in
+	// flight are kept above the bound until they settle.
 	MaxThreadsPerSession = 64
 
 	// MaxThreadIDBytes bounds client-supplied thread identifiers before they

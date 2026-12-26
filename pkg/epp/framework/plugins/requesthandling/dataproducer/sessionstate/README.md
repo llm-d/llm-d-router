@@ -122,7 +122,7 @@ The `sessionstate.SessionState` value contains:
   leaves the pool.
 - `ContextTokens`: sum of committed context token footprints across active threads in the session's active working-set window.
 - `InFlightTokens`: sum of prompt token estimates for turns currently in flight across all threads.
-- `WorkingSetTokens`: active-clock working-set footprint `sum max(c_a, i_a)` across active and in-flight threads (3m active-time window, capped at 64 threads).
+- `WorkingSetTokens`: active-clock working-set footprint `sum max(c_a, i_a)` across active and in-flight threads (3m active-time window). A session keeps at most 64 threads, plus any above that with a request in flight.
 - `Threads`: per-thread committed and in-flight token footprints keyed by `thread-id` (falling back to `SessionID` when absent or longer than 256 bytes). Nil while the session's only tracked thread is the `SessionID` thread.
 - `PromptHashesThread`: the thread whose prompt produced `PromptBlockHashes`, `LastCompletionTokens`, and `LastCompletionEndpoint`. A thread replaces the hashes only when no larger thread owns them, so a small subagent turn does not replace the main thread's prefix. Residency estimates add the working set of the other active threads on the bound endpoint.
 
