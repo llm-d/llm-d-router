@@ -6,6 +6,8 @@
 
 Enforces per-team QoS contracts ahead of flow control. Until `mode: enforce-limits` is set it only records the downgrades and rejections it would make and leaves every request as it arrived; see [Report-Only Mode](#report-only-mode). Each team is committed to a service class, and each class is a flow-control priority band. A team's contract is its size limits (`maxPromptTokens`, `maxOutputTokens`) and its commits: its concurrency (`maxConcurrency`), its daily weighted-token budget (`dailyTokens`), its request rate (`maxReqsPerSec`) and its prompt-token rates (`maxInputTokensPerSec`, `maxUncachedTokensPerSec`). Traffic within the contract is served at the team's class. Traffic outside it moves one class down, and is rejected when no lower class exists: `400` above a size limit, `429` above a commit.
 
+A team can also have a latency `promise` (TTFT, TPOT, ITL) for its traffic within the contract. The plugin validates it against the latency metrics this EPP records, and reports whether it is met without changing any decision; see [SLO Validation](#slo-validation).
+
 ## What It Does
 
 The plugin runs in the RequestHeader phase, before flow control queues the request. For each request it:
@@ -63,14 +65,93 @@ Successful responses carry:
 |---|---|
 | `x-llm-d-qos-class` | Class that served the request |
 | `x-llm-d-qos-concurrency-remaining` | Unused concurrency slots |
+| `x-llm-d-qos-slo-status` | Team's promise status at admission; see [SLO Validation](#slo-validation) |
 
-The concurrency header is present only for a team with a `maxConcurrency` commit.
+The concurrency header is present only for a team with a `maxConcurrency` commit, and the SLO status header only for a request within the contract of a team with a `promise`.
 
 A `429` adds `retry-after` (seconds: `1` for concurrency, until the next UTC day for the daily budget, until the oldest request leaves the rate window for the request rate, until the bucket refills to the request's estimate, or to full for a request larger than the burst, for a token rate) and `x-llm-d-request-dropped-reason: rejected-over-quota`, and reports the team's committed class in `x-llm-d-qos-class`. A `400` reports `rejected-size-limit` and the team's committed class.
 
 ## Report-Only Mode
 
 The plugin starts in `mode: report-only` (the default). It only records: every decision is computed and recorded in `llm_d_epp_qos_contract_decisions_total{mode="report-only"}`, but the plugin leaves every request as it arrived. A request keeps the priority its InferenceObjective set and its fairness ID, so a sheddable objective stays sheddable. No request is moved down a class or rejected, and the plugin adds no response headers. Class priorities, and the team as the fairness ID, apply only in `enforce-limits` mode. Commits are counted as they would be when enforced: a request recorded as `within_contract` holds a concurrency slot and a daily charge until it completes, takes a place in the rate window and takes its tokens from the token-rate buckets, and one recorded as `downgraded` or `rejected_*` does none of these. Use it to compare commits against real traffic, then set `mode: enforce-limits` to apply the decisions.
+
+## SLO Validation
+
+`RequestHeader` has two entry points, run in order for the request's team:
+
+1. **Limits enforcement** decides the class from the team's limits and commits, as described above.
+2. **SLO validation** checks whether the team's latency promise is met. It runs only for a request served within the contract, the traffic the promise covers, and changes no decision.
+
+A team's `promise` sets any of three latency objectives, each a percentile and a threshold, held while the team stays within its limits:
+
+| Objective | Validated against | Notes |
+|---|---|---|
+| `ttft` | `llm_d_epp_request_ttft_seconds{streaming="true"}` | Receipt at the EPP to first token, including flow-control queue wait. Non-streaming TTFT is end-to-end latency, so it is excluded. |
+| `tpot` | `llm_d_epp_request_streaming_tpot_seconds` | Mean time per output token of each streamed request. |
+| `itl` | `llm_d_epp_request_streaming_itl_seconds` | Time between consecutive streamed chunks. |
+
+The metrics are read in-process, from the registry this EPP serves on `/metrics`; no Prometheus server is involved. A background loop validates every promise each `interval` and caches the result, so a request only reads the cached status. For each objective the loop sums the team's series into two histograms:
+
+- **guaranteed**: the team's traffic at its committed class, `fairness_id` = the team and `priority` = the committed class priority. The promise is validated on it.
+- **all**: all of the team's traffic, at any class, for comparison. Traffic moved down a class carries the lower priority, so it falls in `all` only.
+
+The histograms are cumulative from process start, so the loop keeps the readings of the last `window` and subtracts the reading at the start of the window from the current one. The window starts at the newest reading at or before `window` ago, so it covers between `window` and `window + interval`. Until the loop has run for a full window, it covers everything since the EPP started. The percentile is estimated as PromQL `histogram_quantile` does: by linear interpolation within the bucket that holds it.
+
+The verdict is the same as this query over the EPP's own series would give:
+
+```promql
+histogram_quantile(0.95, sum by (le) (increase(llm_d_epp_request_ttft_seconds_bucket{fairness_id=~"(team-a)(/.*)?",priority="100",streaming="true"}[5m])))
+```
+
+An objective is `met` when the latency at its percentile is at most `thresholdMs`, `violated` when above, `insufficient_data` when the window holds fewer than `minRequests` guaranteed requests, and `unknown` when the metrics could not be read. A team's status is the most severe of its objectives, in the order `violated`, `unknown`, `insufficient_data`, `met`. A status older than three intervals reads as `unknown`, so a stalled loop is not reported as a current verdict.
+
+At admission, SLO validation records the team's current status in `llm_d_epp_qos_contract_slo_admissions_total` and, in `enforce-limits` mode, returns it in `x-llm-d-qos-slo-status`.
+
+The fairness ID pattern also matches a composed `<team>/<program>` fairness ID. The default team's promise covers every fairness ID the contract does not list.
+
+```yaml
+plugins:
+- type: qos-contract
+  parameters:
+    mode: enforce-limits
+    classes:
+    - {name: critical, priority: 100}
+    - {name: standard, priority: 10}
+    defaultTeam:
+      class: standard
+    teams:
+    - id: team-a
+      class: critical
+      maxConcurrency: 20
+      maxPromptTokens: 8192
+      maxOutputTokens: 4096
+      promise:
+        ttft: {percentile: p95, thresholdMs: 2000}
+        tpot: {percentile: p95, thresholdMs: 33}
+        itl:  {percentile: p95, thresholdMs: 50}
+    sloValidation:      # optional; these are the defaults
+      interval: 1m
+      window: 5m
+      minRequests: 20
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `teams[].promise.ttft`, `.tpot`, `.itl` | none | `{percentile, thresholdMs}`. `percentile` is `p95`, `p99.9` and so on. At least one is required in a `promise`. `defaultTeam` may have a promise too. |
+| `sloValidation.interval` | `1m` | How often promises are validated. |
+| `sloValidation.window` | `5m` | Stretch of recent traffic a promise is evaluated over. At least `interval`. Accepts `s`, `m`, `h`, `d` and `w`. |
+| `sloValidation.minRequests` | `20` | Fewest guaranteed requests in the window for a verdict. |
+
+A promise requires `teamHeader` to be the fairness ID header, because the series are labeled by fairness ID.
+
+Limitations:
+
+- **Per EPP replica.** Each replica validates its own share of the team's traffic, as it enforces its own share of the limits. With active-active replicas and even load balancing the verdicts agree closely; with uneven balancing they can differ. Take `max` of `llm_d_epp_qos_contract_slo_status` across replicas to read "violated on any replica". After an active-passive failover the new active replica starts with an empty window, and reports `insufficient_data` until it has served `minRequests`.
+- The percentile is interpolated within a bucket, and a percentile in the `+Inf` bucket is capped at the largest finite bound, so a threshold above that bound can never be violated. Choose thresholds within the histogram's buckets; the TPOT and ITL buckets are set by EPP flags.
+- Each validation reads the whole EPP metrics registry once, as a `/metrics` scrape does. Keep `interval` at or above the scrape interval.
+- In `report-only` mode no request is moved down a class, and each keeps the priority its InferenceObjective set. `guaranteed` then holds the team's traffic whose objective priority equals its committed class priority, would-be downgrades included. When no objective sets that priority it is empty, and the status stays `insufficient_data`; `all` still reports the team's latency.
+- With `composeFairnessIDs`, each program is its own fairness ID, and programs past the fairness ID label cap are folded into the overflow value, which matches no team.
+- A client-supplied fairness ID header names the team, as for the limits; authenticate it upstream.
 
 ## Configuration
 
@@ -146,6 +227,13 @@ In `enforce-limits` mode, flow control provisions a priority band for each class
 | `llm_d_epp_qos_contract_decisions_total` | Counter | `team`, `class`, `served_class`, `decision`, `reason`, `mode` | Decisions: `within_contract`, `downgraded`, `rejected_concurrency`, `rejected_size`, `rejected_daily`, `rejected_rate`, `rejected_input_rate`, `rejected_uncached_rate`, and the limit that caused each downgrade or rejection. |
 | `llm_d_epp_qos_contract_charged_tokens_total` | Counter | `team`, `served_class` | Weighted tokens consumed after refunds, including downgraded traffic. A rejected request, and in report-only mode a would-be rejection, is not counted. Showback. |
 | `llm_d_epp_qos_contract_inflight_requests` | Gauge | `team` | Requests counted against the concurrency commit. |
+| `llm_d_epp_qos_contract_slo_status` | Gauge | `team`, `class`, `slo`, `status` | Last validation of each objective: `1` for the current `status` (`met`, `violated`, `insufficient_data`, `unknown`), `0` for the others. |
+| `llm_d_epp_qos_contract_slo_observed_seconds` | Gauge | `team`, `class`, `slo`, `scope` | Latency at the promised percentile over the window, for `scope="guaranteed"` and `scope="all"`. Absent when there is no data. |
+| `llm_d_epp_qos_contract_slo_window_requests` | Gauge | `team`, `class`, `slo` | Guaranteed requests in the window the objective was validated on. |
+| `llm_d_epp_qos_contract_slo_validation_errors_total` | Counter | - | Validation cycles that failed to read the EPP latency metrics. |
+| `llm_d_epp_qos_contract_slo_admissions_total` | Counter | `team`, `class`, `status` | Requests within the contract, by the team's promise status at admission. |
+
+The SLO gauges describe each replica's own traffic. Take `max` of `llm_d_epp_qos_contract_slo_status` and `llm_d_epp_qos_contract_slo_observed_seconds` across replicas for the worst replica, rather than `sum`. The admissions counter is per replica; sum it.
 
 The `team` label takes only the team IDs in the configuration and the `defaultTeam` ID, so the configuration bounds its cardinality.
 
