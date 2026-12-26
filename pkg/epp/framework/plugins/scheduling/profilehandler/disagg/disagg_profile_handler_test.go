@@ -1704,7 +1704,7 @@ func TestHandler_PreRequest_PrefillDataParallelRank(t *testing.T) {
 	t.Run("reportPrefillRank sends multi-port prefill rank including rank 0", func(t *testing.T) {
 		parsed, err := DisaggProfileHandlerConfigParser(
 			json.NewDecoder(strings.NewReader(`{"reportPrefillRank":true}`)),
-			nil,
+			plugin.NewEppHandle(ctx, nil),
 		)
 		assert.NoError(t, err)
 		params, ok := parsed.(DisaggProfileHandlerParameters)

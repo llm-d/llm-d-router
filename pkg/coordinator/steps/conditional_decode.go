@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"time"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -49,6 +50,8 @@ type ConditionalDecodeStep struct {
 	// delivery its forced replies take.
 	budget   *forceStreamBudget
 	delivery forceStreamDelivery
+	// headerTimeout is pipeline.decode_header_timeout (see SetDecodeHeaderTimeout).
+	headerTimeout time.Duration
 }
 
 func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
@@ -132,6 +135,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 					forcedStatus = resp.StatusCode
 					return deferOnCacheMiss(reqCtx, resp)
 				},
+				headerTimeout: s.headerTimeout,
 			}
 			result, _, err := tryForceStream(callCtx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, body, shape, parity)
 			if errors.Is(err, errCacheMiss) {
@@ -155,7 +159,11 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath)
 
-	proxyReq, err := newDecodeProxyRequest(callCtx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
+	sendCtx := callCtx
+	if reqCtx.Stream {
+		sendCtx = withDecodeHeaderTimeout(callCtx, s.headerTimeout)
+	}
+	proxyReq, err := newDecodeProxyRequest(sendCtx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
 	if err != nil {
 		return err
 	}

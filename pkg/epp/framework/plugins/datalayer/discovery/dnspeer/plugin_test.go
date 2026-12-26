@@ -105,17 +105,11 @@ func TestStartFollowsTheLookups(t *testing.T) {
 	})
 }
 
-func TestStartUsesTheSystemResolver(t *testing.T) {
+func TestResolveUsesTheSystemResolver(t *testing.T) {
 	t.Setenv("POD_IP", "127.0.0.2")
-	p := newPlugin(t, `{"hostname":"localhost","port":"9002"}`)
-	store := statesync.NewMemoryPeerStore()
-	go func() { _ = p.Start(t.Context(), fwkdl.NewPeerNotifier(store)) }()
-	select {
-	case <-p.Ready():
-	case <-time.After(10 * time.Second):
-		t.Fatal("localhost was not resolved")
-	}
-	require.Equal(t, []string{"127.0.0.1:9002"}, addresses(store))
+	found, err := newPlugin(t, `{"hostname":"localhost","port":"9002"}`).resolve(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, map[netip.Addr]struct{}{netip.MustParseAddr("127.0.0.1"): {}}, found)
 }
 
 func TestIPv6ReplicaLooksUpIPv6(t *testing.T) {

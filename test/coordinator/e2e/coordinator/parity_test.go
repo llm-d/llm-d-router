@@ -74,9 +74,13 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 			})
 
 			body := textChatBody()
-			status, raw, _ := postToGateway(reqcommon.PathChatCompletions, body)
+			status, header, raw, _ := postToGatewayWithHeader(reqcommon.PathChatCompletions, body)
 			gomega.Expect(status).To(gomega.Equal(http.StatusOK), "coordinator returned non-200: body=%s", string(raw))
 			gomega.Expect(raw).NotTo(gomega.BeEmpty(), "coordinator returned empty body")
+			if gatewayKind == gatewayEnvoy {
+				ginkgo.By("Verifying the client got both values of the header that the Envoy manifest repeats")
+				gomega.Expect(header.Values("x-e2e-repeated")).To(gomega.Equal([]string{"first", "last"}))
+			}
 
 			logs := fetchCoordinatorLogs(nsName)
 			ginkgo.By("Verifying the request took the passthrough")

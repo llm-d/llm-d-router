@@ -224,6 +224,10 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 		}
 	}
 
+	if err := applyExtraKeyCacheSalt(apiType, extractedBody, bodyMap); err != nil {
+		return nil, fmt.Errorf("error composing cache salt: %w", err)
+	}
+
 	extractedBody.Payload = bodyMap
 	if model, ok := bodyMap[reqcommon.FieldModel].(string); ok {
 		extractedBody.Model = model
@@ -553,7 +557,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case conversationsAPI:
 		validationErr := errors.New("invalid conversations request: must have items field")
 		var conversations request.ConversationsRequest
-		if err := json.Unmarshal(rawBody, &conversations); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &conversations); err != nil {
 			return nil, requestBodyDecodeError(err, "conversations", validationErr)
 		}
 		if len(conversations.Items) == 0 {
@@ -564,7 +568,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case responsesAPI:
 		validationErr := errors.New("invalid responses request: must have input field")
 		var responses request.ResponsesRequest
-		if err := json.Unmarshal(rawBody, &responses); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &responses); err != nil {
 			return nil, requestBodyDecodeError(err, "responses", validationErr)
 		}
 		if responses.Input == nil {
@@ -590,7 +594,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			SpeakerEmbedding json.RawMessage `json:"speaker_embedding,omitempty"`
 			XVectorOnlyMode  *bool           `json:"x_vector_only_mode,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &speechRequest); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &speechRequest); err != nil {
 			return nil, requestBodyDecodeError(err, "text to speech", errors.New("invalid text to speech request: input, instructions, ref_text, and cache_salt must be strings and x_vector_only_mode a boolean"))
 		}
 		if speechRequest.Input == nil {
@@ -640,7 +644,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			Input          *string `json:"input"`
 			NegativePrompt string  `json:"negative_prompt,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &generateRequest); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &generateRequest); err != nil {
 			return nil, requestBodyDecodeError(err, "audio generate", errors.New("invalid audio generate request: input and negative_prompt must be strings"))
 		}
 		if generateRequest.Input == nil {
@@ -671,7 +675,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case embeddingsAPI:
 		validationErr := errors.New("invalid embeddings request: must have input or messages field")
 		var embeddings request.EmbeddingsRequest
-		if err := json.Unmarshal(rawBody, &embeddings); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &embeddings); err != nil {
 			return nil, requestBodyDecodeError(err, "embeddings", validationErr)
 		}
 		if embeddings.IsEmpty() {
@@ -682,7 +686,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case imagesGenerationsAPI:
 		validationErr := errors.New("invalid images generations request: must have prompt field")
 		var images request.ImagesGenerationsRequest
-		if err := json.Unmarshal(rawBody, &images); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &images); err != nil {
 			return nil, requestBodyDecodeError(err, "images generations", validationErr)
 		}
 		if images.Prompt == "" {
@@ -1275,4 +1279,29 @@ func parseFormBool(value []byte) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("invalid boolean %q", value)
+}
+
+// applyExtraKeyCacheSalt combines SGLang's extra_key with cache_salt on OpenAI
+// chat and completions routes so prefix-cache identity matches sglanghttp-parser.
+// The wire payload fields remain unchanged.
+func applyExtraKeyCacheSalt(apiType string, body *request.InferenceRequestBody, bodyMap request.PayloadMap) error {
+	extraKey, ok := bodyMap[reqcommon.FieldExtraKey].(string)
+	if !ok || extraKey == "" {
+		return nil
+	}
+	switch apiType {
+	case chatCompletionsAPI:
+		composed, err := parsers.ComposeSGLangCacheSalt(extraKey, body.ChatCompletions.CacheSalt)
+		if err != nil {
+			return err
+		}
+		body.ChatCompletions.CacheSalt = composed
+	case completionsAPI:
+		composed, err := parsers.ComposeSGLangCacheSalt(extraKey, body.Completions.CacheSalt)
+		if err != nil {
+			return err
+		}
+		body.Completions.CacheSalt = composed
+	}
+	return nil
 }

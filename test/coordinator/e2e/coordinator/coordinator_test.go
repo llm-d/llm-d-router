@@ -263,6 +263,13 @@ func deployPipeline(nsName string, d pipelineDeployment) map[string][]string {
 // postToGateway posts a JSON body to path through the gateway and returns the
 // response status, the response body, and the X-Request-Id it sent.
 func postToGateway(path string, body []byte) (int, []byte, string) {
+	status, _, raw, reqID := postToGatewayWithHeader(path, body)
+	return status, raw, reqID
+}
+
+// postToGatewayWithHeader is postToGateway for a spec that reads the response
+// headers.
+func postToGatewayWithHeader(path string, body []byte) (int, http.Header, []byte, string) {
 	req, err := http.NewRequest(http.MethodPost,
 		gatewayBaseURL()+path,
 		bytes.NewReader(body))
@@ -284,7 +291,7 @@ func postToGateway(path string, body []byte) (int, []byte, string) {
 
 	raw, err := io.ReadAll(resp.Body)
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-	return resp.StatusCode, raw, reqID
+	return resp.StatusCode, resp.Header, raw, reqID
 }
 
 // verifyCoordinatorSteps asserts that the coordinator logs show every expected

@@ -96,7 +96,7 @@ func mmMetadataFromEC(metadata map[string]any) (string, error) {
 func entriesWithECMetadata(entries []pipeline.MultimodalEntry, ecParams map[string]any) ([]pipeline.MultimodalEntry, error) {
 	out := make([]pipeline.MultimodalEntry, len(entries))
 	for i, entry := range entries {
-		desc, ok := ecDescriptor(ecParams, entry.Hash)
+		desc, ok := reqcommon.ECDescriptor(ecParams, entry.Hash)
 		if !ok {
 			return nil, fmt.Errorf("entry %d (mm_hash %s): no ec_transfer_params descriptor", i, entry.Hash)
 		}
@@ -111,17 +111,6 @@ func entriesWithECMetadata(entries []pipeline.MultimodalEntry, ecParams map[stri
 		out[i] = entry
 	}
 	return out, nil
-}
-
-// ecDescriptor returns the transfer descriptor ecParams carries for hash. ok
-// is false when there is none the worker could load the encoder output
-// through: a missing key, a non-object value, or an empty object.
-func ecDescriptor(ecParams map[string]any, hash string) (map[string]any, bool) {
-	desc, _ := ecParams[hash].(map[string]any)
-	if len(desc) == 0 {
-		return nil, false
-	}
-	return desc, true
 }
 
 // int64Values reads a JSON array of integers, as decoded into []any.
