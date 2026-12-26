@@ -45,8 +45,8 @@ meantime. Read it with `sessionstate.ReadSessionState`. `Produce` is a no-op.
 The producer also subscribes to `endpoint-notification-source` and attaches a
 read-only `sessionstate.EndpointSessions` view under `EndpointSessionsDataKey`
 on each endpoint. `sessionstate.PeekEndpointSessions` returns the live view
-(total context tokens, per-session lookup, and cached session slice) without
-copying.
+(total context tokens, per-session lookup, and session list). `Sessions()`
+copies every session bound to the endpoint.
 
 The `sessionstate.SessionState` value contains:
 
@@ -71,7 +71,8 @@ The `sessionstate.SessionState` value contains:
 - `Endpoint`: `NamespacedName` string of the primary profile's picked endpoint
   from the latest dispatched turn, or `""` before dispatch or after that endpoint
   leaves the pool.
-- `ContextTokens`: context token footprint of the latest finished turn.
+- `ContextTokens`: context token footprint of the latest turn the model server
+  served. With `n > 1` it covers the prompt once plus every completion.
 - `InFlightTokens`: sum of prompt token estimates for turns currently in flight.
 
 `SessionState.ContextSize()` returns `max(ContextTokens, InFlightTokens)`.
@@ -88,7 +89,9 @@ for every termination cause. On natural completion, `ContextTokens` updates to
 zero), falling back to the turn's prompt estimate when it exceeds `ContextTokens`;
 abnormal terminations only raise `ContextTokens` to the prompt estimate when it
 exceeds the stored value, and do not contribute to `CompletedRequests` or the
-cumulative token totals because their usage may be incomplete.
+cumulative token totals because their usage may be incomplete. A turn the model
+server answered with an error status, or that was never forwarded to it, leaves
+`ContextTokens` unchanged.
 
 When `endpoint-notification-source` delivers `EventDelete` for the active
 endpoint object (or `EventAddOrUpdate` replaces it with a new endpoint object),
@@ -109,4 +112,4 @@ rejected before dispatch is released through
 The session identity comes from client headers, so a client that sends a new
 identity on every request adds one session per request. `maxSessions` and
 `maxIdentityBytes` bound the memory such traffic holds; each tracked session
-holds about 400 bytes plus its identity.
+holds up to roughly 1 KiB, including an identity of the default maximum length.

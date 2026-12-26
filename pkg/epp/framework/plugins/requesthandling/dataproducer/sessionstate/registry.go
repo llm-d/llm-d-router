@@ -70,7 +70,6 @@ type endpointBucket struct {
 	records     map[string]*sessionRecord // guarded by registry.mu
 	byID        sync.Map                  // sessionID -> *sessionRecord
 	totalTokens atomic.Int64
-	cached      atomic.Pointer[[]SessionState]
 	alive       atomic.Bool
 }
 
@@ -102,23 +101,12 @@ func (b *endpointBucket) session(id string) (SessionState, bool) {
 }
 
 func (b *endpointBucket) sessions() []SessionState {
-	if !b.alive.Load() {
-		return nil
-	}
-	if cached := b.cached.Load(); cached != nil {
-		return *cached
-	}
 	b.registry.mu.Lock()
 	defer b.registry.mu.Unlock()
 	if !b.alive.Load() {
 		return nil
 	}
-	if cached := b.cached.Load(); cached != nil {
-		return *cached
-	}
-	out := b.snapshotLocked()
-	b.cached.Store(&out)
-	return out
+	return b.snapshotLocked()
 }
 
 func (b *endpointBucket) snapshotLocked() []SessionState {
@@ -312,7 +300,8 @@ type TurnUsage struct {
 // naturally completed responses contribute completion, token totals,
 // LastFinishReason, and LastTurnHadToolCall. When the last in-flight turn
 // settles, status becomes acting only if that settling turn completed naturally
-// with a tool call, and idle otherwise. Calls with an empty identity or
+// with a tool call, and idle otherwise. A rejected turn leaves ContextTokens
+// unchanged. Calls with an empty identity or
 // requestID, or for an untracked requestID, are ignored.
 func (r *SessionStateRegistry) RecordResponse(identity, requestID string, naturallyCompleted bool, usage TurnUsage, signal ResponseSignal) {
 	if identity == "" || requestID == "" {
@@ -335,6 +324,8 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 	record.state.LastResponseAt = now
 
 	switch {
+	case signal.Rejected:
+		// The model server allocated no KV for the turn.
 	case naturallyCompleted && usage.TotalTokens > 0:
 		record.state.ContextTokens = usage.TotalTokens
 	case naturallyCompleted && usage.InputTokens+usage.OutputTokens > 0:
@@ -486,7 +477,6 @@ func (r *SessionStateRegistry) syncRecordLocked(identity string, record *session
 		delete(old.records, identity)
 		old.byID.Delete(identity)
 		old.totalTokens.Add(-record.accountedTokens)
-		old.cached.Store(nil)
 		if len(old.records) == 0 && (r.registeredEndpoints == nil || r.registeredEndpoints[old.id] == nil) && r.byEndpoint[old.id] == old {
 			old.alive.Store(false)
 			delete(r.byEndpoint, old.id)
@@ -513,7 +503,6 @@ func (r *SessionStateRegistry) syncRecordLocked(identity string, record *session
 		target.totalTokens.Add(newTokens - record.accountedTokens)
 		record.accountedTokens = newTokens
 	}
-	target.cached.Store(nil)
 }
 
 func (r *SessionStateRegistry) getOrCreate(identity string, now time.Time) *sessionRecord {
