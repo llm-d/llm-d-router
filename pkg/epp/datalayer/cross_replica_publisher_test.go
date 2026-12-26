@@ -108,6 +108,7 @@ func (s *fakeSyncer) GetOrSet(_ context.Context, _ fwkdl.StateKey, _ string, can
 // echoes the endpoint ID, so tests can assert routing to the right key.
 type fakeContributor struct {
 	key          fwkdl.StateKey
+	attribute    fwkplugin.DataKey
 	syncDisabled bool
 }
 
@@ -270,6 +271,7 @@ func (c fakeContributor) TypedName() fwkplugin.TypedName {
 func (c fakeContributor) CrossReplicaState() fwkdl.CrossReplicaSpec {
 	return fwkdl.CrossReplicaSpec{
 		StateKey:     c.key,
+		AttributeKey: c.attribute,
 		SyncDisabled: c.syncDisabled,
 		Read:         func(id string) fwkdl.Cloneable { return fakeCloneable{id: id} },
 		Aggregate:    func(values []any) any { return len(values) },

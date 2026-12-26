@@ -33,7 +33,6 @@ import (
 	evictfiltering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
 	evictordering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
@@ -126,12 +125,12 @@ func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, refreshM
 	}
 	// Scraped sensors (utilization detector, or any custom detector, conservatively): the freed
 	// capacity is visible only after the engine reclaims it and the next non-stale scrape lands.
-	// The utilization detector's staleness window is its metricsStalenessThreshold parameter. For
-	// any other detector the window is unknown, so the grace uses metricsStalenessThreshold.
+	// A detector that implements MetricsStalenessReporter states its staleness window. For any
+	// other detector the window is unknown, so the grace uses metricsStalenessThreshold.
 	// The grace takes the larger of the two, so raising the detector's threshold above the
 	// configured value lengthens the grace and the default is unchanged.
 	staleness := metricsStalenessThreshold
-	if d, ok := detector.(*utilization.Detector); ok {
+	if d, ok := detector.(fwkfc.MetricsStalenessReporter); ok {
 		staleness = max(staleness, d.MetricsStalenessThreshold())
 	}
 	return refreshMetricsInterval + staleness + evictionEngineReclaimBudget

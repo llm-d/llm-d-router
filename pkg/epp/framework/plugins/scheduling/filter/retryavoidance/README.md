@@ -10,7 +10,7 @@ Configure at least one source for a key that stays the same across attempts. At 
 
 An attempt fails when:
 
-- **Status:** The final status is in `failureCodes`. The EPP reports the status of an SSE error event even when the stream opened with `200`. The filter maps gRPC statuses to HTTP.
+- **Status:** The final status is in `failureCodes`. The EPP reports the status of an SSE error event even when the stream opened with `200`. The filter maps gRPC statuses to HTTP. In `cmd/router`, a call that fails before the response headers, such as a refused connection, has the status `503`.
 - **Disconnect:** With `recordDisconnects` enabled, the EPP observes a disconnect before any response body bytes, with no gRPC status and either no HTTP status or a `200`.
 
 A client timeout only triggers the disconnect rule if the proxy tears down the stream. A proxy restart, drain or upstream reset can produce the same signal, so disconnect tracking is opt-in.
@@ -81,7 +81,7 @@ The health filter removes a failing endpoint for every request once it has enoug
 
 ## Disaggregated requests
 
-An attempt that ran disaggregated prefill or encode in the same scheduling result is not recorded: the decode endpoint relays every stage's outcome, so its failure does not say which endpoint failed. When a coordinator schedules each stage as a separate request, each stage is an attempt of its own and is recorded against the endpoint that served it.
+When an attempt ran disaggregated prefill or encode in the same scheduling result, the decode endpoint relays every stage's outcome, so the filter reads the stage from the response's `x-llm-d-failed-stage` header, as `endpoint-health-filter` does: a `prefill` failure is recorded against the prefill endpoint the request's prefill header names, and a `decode`, `none` or `none-prefilled` failure against the decode endpoint. A `504` marked `prefill` or `decode` is that stage's timeout, so it is recorded even when `failureCodes` leaves `504` out. A failure without the header, from a sidecar that predates it, and an `encode` failure are not recorded. When a coordinator schedules each stage as a separate request, each stage is an attempt of its own and is recorded against the endpoint that served it.
 
 ## Multiple EPP replicas
 

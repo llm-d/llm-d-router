@@ -305,3 +305,120 @@ func TestVisitJSONArrayElements(t *testing.T) {
 		}
 	}
 }
+
+func TestScanJSONString_SWARAllBytesAndOffsets(t *testing.T) {
+	t.Parallel()
+
+	// Test every possible byte value (0x00..0xff) at every lane offset (0..15)
+	// inside a string longer than 8 bytes to cover every SWAR word alignment.
+	for b := 0; b <= 0xff; b++ {
+		for offset := range 16 {
+			var buf []byte
+			buf = append(buf, '"')
+			for range offset {
+				buf = append(buf, 'A')
+			}
+			buf = append(buf, byte(b))
+			if byte(b) == '\\' {
+				buf = append(buf, 'n')
+			}
+			for range 16 {
+				buf = append(buf, 'B')
+			}
+			buf = append(buf, '"')
+
+			end, plain, ok := ScanJSONString(buf, 0)
+			switch {
+			case b < 0x20:
+				if ok {
+					t.Fatalf("byte 0x%02x at offset %d: ScanJSONString ok = true, want false", b, offset)
+				}
+			case b == '"':
+				wantEnd := 1 + offset + 1
+				if !ok || !plain || end != wantEnd {
+					t.Fatalf("quote at offset %d: got (end=%d, plain=%v, ok=%v), want (%d, true, true)", offset, end, plain, ok, wantEnd)
+				}
+			case b == '\\':
+				if !ok || plain || end != len(buf) {
+					t.Fatalf("backslash at offset %d: got (end=%d, plain=%v, ok=%v), want (%d, false, true)", offset, end, plain, ok, len(buf))
+				}
+			case b >= 0x80:
+				if !ok || plain || end != len(buf) {
+					t.Fatalf("non-ASCII 0x%02x at offset %d: got (end=%d, plain=%v, ok=%v), want (%d, false, true)", b, offset, end, plain, ok, len(buf))
+				}
+			default:
+				if !ok || !plain || end != len(buf) {
+					t.Fatalf("plain ASCII 0x%02x at offset %d: got (end=%d, plain=%v, ok=%v), want (%d, true, true)", b, offset, end, plain, ok, len(buf))
+				}
+			}
+		}
+	}
+}
+
+// scanJSONStringByteByByte is scanJSONString without the eight-byte scan.
+func scanJSONStringByteByByte(data []byte, i int) (int, bool, bool) {
+	if i >= len(data) || data[i] != '"' {
+		return 0, false, false
+	}
+	plain := true
+	for i++; i < len(data); {
+		c := data[i]
+		switch {
+		case c == '"':
+			return i + 1, plain, true
+		case c < 0x20:
+			return 0, false, false
+		case c >= 0x80:
+			plain = false
+			i++
+		case c != '\\':
+			i++
+		case i+1 >= len(data):
+			return 0, false, false
+		default:
+			plain = false
+			switch data[i+1] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i += 2
+			case 'u':
+				if i+5 >= len(data) || !isHexDigit(data[i+2]) || !isHexDigit(data[i+3]) ||
+					!isHexDigit(data[i+4]) || !isHexDigit(data[i+5]) {
+					return 0, false, false
+				}
+				i += 6
+			default:
+				return 0, false, false
+			}
+		}
+	}
+	return 0, false, false
+}
+
+// TestScanJSONString_BytePairsAtEveryOffset checks every pair of byte values at
+// every offset within an eight-byte word against a byte-by-byte scan and
+// json.Valid, covering how the word scan resumes after each kind of byte.
+func TestScanJSONString_BytePairsAtEveryOffset(t *testing.T) {
+	t.Parallel()
+
+	buf := make([]byte, 0, 32)
+	for offset := range 8 {
+		for pair := range 1 << 16 {
+			buf = append(buf[:0], '"')
+			buf = append(buf, strings.Repeat("A", offset)...)
+			buf = append(buf, byte(pair>>8), byte(pair))
+			buf = append(buf, "BBBBBBBBB\""...)
+
+			end, plain, ok := ScanJSONString(buf, 0)
+			wantEnd, wantPlain, wantOK := scanJSONStringByteByByte(buf, 0)
+			if end != wantEnd || plain != wantPlain || ok != wantOK {
+				t.Fatalf("ScanJSONString(%q) = (%d, %v, %v), want (%d, %v, %v)", buf, end, plain, ok, wantEnd, wantPlain, wantOK)
+			}
+			if ok && end == len(buf) && !json.Valid(buf) {
+				t.Fatalf("ScanJSONString(%q) accepted a string json.Valid rejects", buf)
+			}
+			if !ok && json.Valid(buf) {
+				t.Fatalf("ScanJSONString(%q) rejected a string json.Valid accepts", buf)
+			}
+		}
+	}
+}

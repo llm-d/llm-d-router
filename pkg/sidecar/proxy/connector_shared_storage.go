@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -188,6 +189,11 @@ func (s *Server) tryDecodeBuffered(w http.ResponseWriter, r *http.Request) (bool
 // to direct streaming mode if decode succeeds.
 func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request) (bool, error) {
 	logger := log.FromContext(r.Context())
+	// Derive a child context so discarding this attempt (on cache_threshold or
+	// a client flush failure) cancels the upstream decode without cancelling r.
+	decodeCtx, cancelDecode := context.WithCancel(r.Context())
+	defer cancelDecode()
+
 	// Run ServeHTTP in a goroutine so we can inspect the initial choice to determine if we need to prefill.
 	done := make(chan struct{})
 	// Written by the decode goroutine, read after done is closed.
@@ -203,7 +209,7 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 				aborted = true
 			}
 		}()
-		s.decoderProxy.ServeHTTP(w, r)
+		s.decoderProxy.ServeHTTP(w, r.WithContext(decodeCtx))
 	}()
 
 	// Wait for either:
@@ -225,17 +231,18 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 			flushErr = w.flushBufferAndGoDirect()
 			if flushErr != nil {
 				logger.Error(flushErr, "failed to flush buffer to client")
+				cancelDecode()
 			}
 		}
 		// The decode goroutine may still be writing. Wait for it, then replay
 		// the abort here. net/http only recovers http.ErrAbortHandler on the
 		// request goroutine.
 		<-done
-		if aborted {
-			panic(http.ErrAbortHandler)
-		}
 		if flushErr != nil {
 			return false, flushErr
+		}
+		if aborted {
+			panic(http.ErrAbortHandler)
 		}
 		return false, fmt.Errorf("decode request failed with status code: %d", statusCode)
 	}
@@ -243,6 +250,8 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 	// Check buffered SSE content for cache_threshold finish reason.
 	if s.checkBufferedResponseForCacheThreshold(logger, w.buffered()) {
 		logger.V(logging.DEBUG).Info("finish reason cache_threshold detected, needs prefill")
+		cancelDecode()
+		<-done
 		return true, nil
 	}
 
@@ -251,6 +260,8 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 	logger.V(logging.DEBUG).Info("first response for request shows success without cache_threshold finish reason")
 	if err := w.flushBufferAndGoDirect(); err != nil {
 		logger.Error(err, "failed to flush buffer to client and switch to direct mode")
+		cancelDecode()
+		<-done
 		return false, err
 	}
 	<-done

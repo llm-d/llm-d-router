@@ -321,16 +321,36 @@ pipeline:
   # env: COORDINATOR_PIPELINE_FORCE_STREAM_DELIVERY
   # force_stream_delivery: buffered
 
+  # decode_header_timeout bounds how long a decode or conditional-decode call
+  # waits for its response headers when the worker streams the reply: for a
+  # streaming request, and for the forced attempt of a non-streaming one (see
+  # force_stream). vLLM sends the headers when it accepts the request, so a
+  # worker that sends none in time is hung. gateway.timeout has to be longer,
+  # because it also covers the generation of a non-streaming reply.
+  # The wait includes the time that EPP holds the call in its flow-control
+  # queue. SGLang sends the headers with the first token, so the wait then
+  # includes the time to first token, and kv-sglang decode calls, which run
+  # alongside prefill, are not bounded. Neither are gRPC calls.
+  # When the time is up the client gets a 502, as on gateway.timeout. EPP's
+  # endpoint-health-filter counts the call toward ejecting the worker when its
+  # stallDuration is shorter than this timeout.
+  # The default 0 leaves the wait to gateway.timeout.
+  # env: COORDINATOR_PIPELINE_DECODE_HEADER_TIMEOUT
+  # decode_header_timeout: 0s
+
   # max_step_reruns sets how many times one request can run a failed step
   # again. The default 0 disables re-runs. The pipeline runs steps again
   # before a response byte reaches the client when a vllm.Inference gRPC
-  # prefill or decode leg returns UNAVAILABLE, or when an sglang.api.v1 gRPC
-  # prefill or decode leg sends a GenerateStreamItem.error with retryable=true.
+  # prefill or decode leg returns UNAVAILABLE, when an sglang.api.v1 gRPC
+  # prefill or decode leg sends a GenerateStreamItem.error with retryable=true,
+  # or when a vLLM HTTP prefill leg with kv-nixl finishes as abort without
+  # remote_block_ids.
   # On vLLM, a failed decode runs prefill and decode again, and a failed
   # prefill runs encode and prefill again. On SGLang, the coordinator cancels
   # the peer leg and runs prefill and decode again with a new bootstrap_room.
   # After the last re-run, the client gets the error. A gateway that sheds load
   # can also return UNAVAILABLE on vLLM routes, and each re-run then adds load.
+  # An aborted HTTP prefill with no re-run left answers 503.
   # env: COORDINATOR_PIPELINE_MAX_STEP_RERUNS
   # max_step_reruns: 0
 
@@ -682,13 +702,14 @@ pipeline:
       #   service and the worker disagree (tokenizer, chat template, processor
       #   version, chat_template_kwargs). Prefill's KV cache then does not
       #   match and decode recomputes the prompt. The request still succeeds.
-      #   On HTTP legs, streamed chat and completions requests are asked for
-      #   include_usage when the client did not, and that trailing frame is
-      #   dropped from the client's stream. A client that set
-      #   continuous_usage_stats is left alone and not checked. On Messages
-      #   the cached part of the prompt (cache_read_input_tokens,
-      #   cache_creation_input_tokens) counts toward the prompt. The response
-      #   is never changed otherwise.
+      #   On HTTP legs, streamed chat, completions and vLLM generate requests
+      #   are asked for include_usage when the client did not, and that trailing
+      #   frame is dropped from the client's stream. A client that set
+      #   continuous_usage_stats is left alone and not checked, as is a vLLM
+      #   generate request with content_parts, whose placeholders the worker
+      #   expands. On Messages the cached part of the prompt
+      #   (cache_read_input_tokens, cache_creation_input_tokens) counts toward
+      #   the prompt. The response is never changed otherwise.
       #     off   - no check
       #     warn  - count (prompt_token_mismatch_total) and log   (default)
       #     error - also record a decode step error
