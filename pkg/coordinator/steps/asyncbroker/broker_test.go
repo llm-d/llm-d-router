@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -781,6 +782,36 @@ func TestAsyncBrokerPassthroughStampsAndClassifies(t *testing.T) {
 	require.NoError(t, step.Execute(t.Context(), reqCtx4))
 	assert.Equal(t, "interactive-reserved", reqCtx4.OriginalHeaders.Get("x-llm-d-inference-objective"))
 	assert.Equal(t, "team-free", reqCtx4.OriginalHeaders.Get("x-llm-d-inference-fairness-id"))
+}
+
+func TestAsyncBrokerPassthroughStripsClientObjective(t *testing.T) {
+	tests := []struct {
+		name       string
+		header     string
+		objectives map[string]any
+	}{
+		{name: "current_name_unmapped_tier", header: metadata.ObjectiveKey},
+		{name: "deprecated_name_unmapped_tier", header: metadata.OldObjectiveKey},
+		{
+			name:       "deprecated_name_unmapped_classification",
+			header:     metadata.OldObjectiveKey,
+			objectives: map[string]any{"interactive": map[string]any{"overflow": "interactive-overflow"}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			step, _ := newAsyncTestStep(t, map[string]any{"objectives": tc.objectives})
+			reqCtx, _ := asyncReqCtx(t, `{"model":"test-model"}`, map[string]string{
+				defaultModeHeader:   "passthrough",
+				defaultTenantHeader: "team-a",
+				tc.header:           "self-assigned",
+			})
+			require.NoError(t, step.Execute(t.Context(), reqCtx))
+			// The lookup EPP runs on the forwarded request.
+			objective, _ := metadata.GetLowerCaseHeaderValue(reqCtx.ForwardedHeaders(), metadata.ObjectiveKey)
+			assert.Empty(t, objective)
+		})
+	}
 }
 
 func TestAsyncBrokerRoutes(t *testing.T) {
