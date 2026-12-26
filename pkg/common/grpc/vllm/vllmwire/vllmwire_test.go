@@ -2198,6 +2198,33 @@ func TestPreparedPromptLastTokenNeedsMedia(t *testing.T) {
 	}
 }
 
+func TestPreparedPromptCoveredByECDescriptors(t *testing.T) {
+	item := func(identifier string) []byte {
+		return mustMarshal(t, &vllmpb.MediaItem{Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+			Identifier: identifier, MmHash: proto.String("hash-" + identifier),
+		}}})
+	}
+	desc := map[string]any{"peer_host": "h"}
+	tests := []struct {
+		name   string
+		bodies [][]byte
+		params map[string]any
+		want   bool
+	}{
+		{name: "all_items", bodies: [][]byte{item("a"), item("b")}, params: map[string]any{"a": desc, "b": desc}, want: true},
+		{name: "missing_last_item", bodies: [][]byte{item("a"), item("b")}, params: map[string]any{"a": desc}},
+		{name: "keyed_by_mm_hash", bodies: [][]byte{item("a")}, params: map[string]any{"hash-a": desc}},
+		{name: "empty_identifier", bodies: [][]byte{item("")}, params: map[string]any{"": desc}},
+		{name: "malformed_media", bodies: [][]byte{{0x12, 0x05, 'a'}}, params: map[string]any{"a": desc}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared := &PreparedPrompt{MediaBodies: tc.bodies}
+			require.Equal(t, tc.want, prepared.CoveredByECDescriptors(tc.params))
+		})
+	}
+}
+
 func TestPreparedPromptMediaItemsMalformed(t *testing.T) {
 	prepared := &PreparedPrompt{MediaBodies: [][]byte{{0x12, 0x05, 'a'}}}
 	_, err := prepared.MediaItems()

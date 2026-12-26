@@ -392,7 +392,7 @@ func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, k
 	// engines (< v0.29.0) silently drop top-level transfer params on this route,
 	// which is the most common cause. Empty params are not a failure for the
 	// other connectors: kv-shared-storage carries no wire fields at all.
-	decodeRecomputesPrompt := kvName == kv.NIXL && !kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
+	decodeRecomputesPrompt := kvName == kv.NIXL && !reqcommon.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
 	if decodeRecomputesPrompt {
 		logger.Info("prefill returned no kv_transfer_params.remote_block_ids; decode will recompute the prompt",
 			"kvConnector", kvName, "path", path)
@@ -529,7 +529,7 @@ type prefillResponse struct {
 // for a request it finished as abort, such as one still running at its shutdown
 // deadline. Responses and Messages bodies do not report the abort.
 func (r prefillResponse) abortedWithoutHandoff() bool {
-	if params, _ := r.KVTransferParams.(map[string]any); kv.NIXLHasRemoteBlockIDs(params) {
+	if params, _ := r.KVTransferParams.(map[string]any); reqcommon.NIXLHasRemoteBlockIDs(params) {
 		return false
 	}
 	choices, _ := r.Choices.([]any)

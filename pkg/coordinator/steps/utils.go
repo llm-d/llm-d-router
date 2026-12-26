@@ -224,7 +224,7 @@ func buildPrefillMMFeatures(entries []pipeline.MultimodalEntry, ecTransferParams
 			"offset": entry.Placeholder.Offset,
 			"length": entry.Placeholder.Length,
 		})
-		if _, ok := ecDescriptor(ecTransferParams, entry.Hash); ok && entry.MMMetadata != "" {
+		if _, ok := reqcommon.ECDescriptor(ecTransferParams, entry.Hash); ok && entry.MMMetadata != "" {
 			kwargsByMod[mod] = append(kwargsByMod[mod], nil)
 			metadataByMod[mod] = append(metadataByMod[mod], kwargsSentinel(entry.MMMetadata))
 		} else {
