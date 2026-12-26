@@ -132,6 +132,40 @@ func TestProduce_ClientPromptTokenIDsOnEveryChatShapedAPI(t *testing.T) {
 	}
 }
 
+// TestProduce_ClientPromptTokenIDsKeptWithoutReturnPromptText checks that a
+// false or null return_prompt_text keeps the supplied IDs, as does a Messages
+// request, which vLLM converts without the field.
+func TestProduce_ClientPromptTokenIDsKeptWithoutReturnPromptText(t *testing.T) {
+	ids := json.RawMessage(`{"prompt_token_ids":[3,4]}`)
+	for name, body := range map[string]*fwkrequest.InferenceRequestBody{
+		"chat_false": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: false, reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_raw_false": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: json.RawMessage(`false`), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_null": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: nil, reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_raw_null": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: json.RawMessage(`null`), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"messages_true": {Messages: &fwkrequest.MessagesRequest{}, Payload: fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: true, reqcommon.FieldKVTransferParams: ids,
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPlugin(failingTokenizer(t))
+			req := &scheduling.InferenceRequest{Body: body}
+
+			require.NoError(t, p.Produce(context.Background(), req, nil))
+
+			require.NotNil(t, req.Body.TokenizedRequest)
+			assert.Equal(t, []uint32{3, 4}, req.Body.TokenizedRequest.Prompts[0].TokenIDs)
+		})
+	}
+}
+
 // TestProduce_KVPromptTokenIDsIgnoredOffChatPath checks that a request outside
 // vLLM's chat path ignores kv_transfer_params.prompt_token_ids and keeps its
 // own tokens and features.
@@ -517,6 +551,25 @@ func TestProduce_ClientPromptTokenIDsFallsBackToBackend(t *testing.T) {
 			reqcommon.FieldEcho:             true,
 			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
 		}),
+		"return_prompt_text_true": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: true,
+			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
+		}),
+		"return_prompt_text_string": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: "true",
+			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
+		}),
+		"return_prompt_text_raw_number": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: json.RawMessage(`1`),
+			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
+		}),
+		"return_prompt_text_responses": {
+			Responses: &fwkrequest.ResponsesRequest{},
+			Payload: fwkrequest.PayloadMap{
+				reqcommon.FieldReturnPromptText: true,
+				reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
+			},
+		},
 		"raw payload": chatBodyWithPayload(fwkrequest.RawPayload(`{}`)),
 		"completions text prompt": {
 			Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Raw: "hi"}},
