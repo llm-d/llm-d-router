@@ -955,6 +955,10 @@ func (p *Pool) clearTier(ctx context.Context, podIdentifier, deviceTier string, 
 // canonical block are dropped. The cache salt goes to the canonical block holding
 // its engine block.
 //
+// When neither block size divides the other, items carrying offsets and lengths
+// (SGLang) are placed by their token spans instead, since an engine block then
+// straddles a canonical boundary.
+//
 // When all entries are nil (text-only prompts), this simply produces a nil-filled
 // slice of the correct length.
 func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonicalBlockSize, numTokens int) []*kvblock.BlockExtraFeatures {
@@ -963,7 +967,16 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 	if canonicalBlockCount == 0 {
 		return nil
 	}
-	if engineBlockCount == 0 || engineBlockCount == canonicalBlockCount {
+	if engineBlockCount == 0 {
+		return engineFeatures
+	}
+	if size := numTokens / engineBlockCount; size*engineBlockCount == numTokens &&
+		size%canonicalBlockSize != 0 && canonicalBlockSize%size != 0 {
+		if spanned, ok := realignBySpan(engineFeatures, size, canonicalBlockSize, canonicalBlockCount); ok {
+			return spanned
+		}
+	}
+	if engineBlockCount == canonicalBlockCount {
 		return engineFeatures
 	}
 
@@ -1019,6 +1032,53 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 	}
 
 	return canonical
+}
+
+// realignBySpan tags each canonical block with the MM items whose token spans overlap it, once per item,
+// and puts each engine block's cache salt on the canonical block holding its first token.
+// ok is false unless every item has a usable offset and a length.
+func realignBySpan(engineFeatures []*kvblock.BlockExtraFeatures, engineBlockSize, canonicalBlockSize, canonicalBlockCount int) ([]*kvblock.BlockExtraFeatures, bool) {
+	canonical := make([]*kvblock.BlockExtraFeatures, canonicalBlockCount)
+	lastItem := make([]int, canonicalBlockCount)
+	for c := range lastItem {
+		lastItem[c] = -1
+	}
+	item := -1
+	for e, ef := range engineFeatures {
+		if ef == nil {
+			continue
+		}
+		if !offsetsUsable(ef, engineBlockSize) || len(ef.MMLengths) != len(ef.MMHashes) {
+			return nil, false
+		}
+		blockStart := e * engineBlockSize
+		for k, hash := range ef.MMHashes {
+			if ef.MMOffsets[k] >= 0 || item < 0 {
+				item++
+			}
+			start, end := itemSpan(ef, k, engineBlockSize)
+			last := min((blockStart+end-1)/canonicalBlockSize, canonicalBlockCount-1)
+			for c := (blockStart + start) / canonicalBlockSize; start < end && c <= last; c++ {
+				if lastItem[c] != item {
+					lastItem[c] = item
+					features := featuresAt(canonical, c)
+					features.MMHashes = append(features.MMHashes, hash)
+				}
+			}
+		}
+		if c := blockStart / canonicalBlockSize; ef.CacheSalt != "" && c < canonicalBlockCount {
+			featuresAt(canonical, c).CacheSalt = ef.CacheSalt
+		}
+	}
+	return canonical, true
+}
+
+// featuresAt returns canonical[c], creating it when nil.
+func featuresAt(canonical []*kvblock.BlockExtraFeatures, c int) *kvblock.BlockExtraFeatures {
+	if canonical[c] == nil {
+		canonical[c] = &kvblock.BlockExtraFeatures{}
+	}
+	return canonical[c]
 }
 
 // continuesFromPrevBlock reports whether first continues the last item of prev
@@ -1682,7 +1742,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// Tokens don't fill a complete canonical block; no realignment needed
 					// since TokensToKVBlockKeys will produce zero keys anyway.
 					extraFeatures = nil
-				} else if len(extraFeatures) != canonicalBlockCount {
+				} else {
 					extraFeatures = realignExtraFeatures(extraFeatures, p.tokenProcessor.BlockSize(), len(ev.Tokens))
 				}
 			}
