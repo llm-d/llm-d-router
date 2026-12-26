@@ -41,6 +41,9 @@ type sessionRecord struct {
 	// inflight maps a dispatched requestID to its charged prompt token estimate
 	// until RecordResponse settles it. Guarded by SessionStateRegistry.mu.
 	inflight map[string]int64
+	// restingStatus is the status the session takes when its last in-flight turn
+	// settles. Guarded by SessionStateRegistry.mu.
+	restingStatus LifecycleStatus
 	// published is replaced after every write so request-path and endpoint-view
 	// lookups do not take the registry lock.
 	published atomic.Pointer[SessionState]
@@ -268,6 +271,12 @@ func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint stri
 	if record.inflight == nil {
 		record.inflight = make(map[string]int64)
 	}
+	if len(record.inflight) == 0 {
+		record.restingStatus = LifecycleStatusIdle
+		if record.state.Status == LifecycleStatusActing {
+			record.restingStatus = LifecycleStatusActing
+		}
+	}
 	record.inflight[requestID] = max(promptEstimate, 0)
 	if endpoint != "" && (r.registeredEndpoints == nil || r.registeredEndpoints[endpoint] != nil) {
 		record.state.Endpoint = endpoint
@@ -297,12 +306,12 @@ type TurnUsage struct {
 
 // RecordResponse records the end of a dispatched request's response lifecycle.
 // Charged in-flight estimates are settled regardless of termination cause; only
-// naturally completed responses contribute completion, token totals,
-// LastFinishReason, and LastTurnHadToolCall. When the last in-flight turn
-// settles, status becomes acting only if that settling turn completed naturally
-// with a tool call, and idle otherwise. A rejected turn leaves ContextTokens
-// unchanged. Calls with an empty identity or
-// requestID, or for an untracked requestID, are ignored.
+// naturally completed responses contribute completion and token totals. Only a
+// served turn that completed naturally sets LastFinishReason and
+// LastTurnHadToolCall, and with them the status the session takes when its last
+// in-flight turn settles. A rejected turn leaves ContextTokens unchanged. Calls
+// with an empty identity or requestID, or for an untracked requestID, are
+// ignored.
 func (r *SessionStateRegistry) RecordResponse(identity, requestID string, naturallyCompleted bool, usage TurnUsage, signal ResponseSignal) {
 	if identity == "" || requestID == "" {
 		return
@@ -334,23 +343,22 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 		record.state.ContextTokens = estimate
 	}
 
-	turnHadToolCall := false
 	if naturallyCompleted {
 		record.state.CompletedRequests++
 		record.state.TotalInputTokens += usage.InputTokens
 		record.state.TotalOutputTokens += usage.OutputTokens
 		record.state.TotalCachedTokens += usage.CachedTokens
-		turnHadToolCall = signal.isToolCall()
-		record.state.LastFinishReason = signal.FinishReason
-		record.state.LastTurnHadToolCall = turnHadToolCall
 	}
-	switch {
-	case len(record.inflight) > 0:
-		setLifecycleStatusLocked(record, LifecycleStatusRunning, now)
-	case naturallyCompleted && turnHadToolCall:
-		setLifecycleStatusLocked(record, LifecycleStatusActing, now)
-	default:
-		setLifecycleStatusLocked(record, LifecycleStatusIdle, now)
+	if naturallyCompleted && !signal.Rejected {
+		record.state.LastFinishReason = signal.FinishReason
+		record.state.LastTurnHadToolCall = signal.isToolCall()
+		record.restingStatus = LifecycleStatusIdle
+		if record.state.LastTurnHadToolCall {
+			record.restingStatus = LifecycleStatusActing
+		}
+	}
+	if len(record.inflight) == 0 {
+		setLifecycleStatusLocked(record, record.restingStatus, now)
 	}
 	r.syncRecordLocked(identity, record)
 	r.refreshIdleLocked(record)

@@ -74,6 +74,17 @@ The `sessionstate.SessionState` value contains:
 - `ContextTokens`: context token footprint of the latest turn the model server
   served. With `n > 1` it covers the prompt once plus every completion.
 - `InFlightTokens`: sum of prompt token estimates for turns currently in flight.
+- `Status`: `new` before the first dispatch, `running` while a turn is in
+  flight, then `acting` when the last served turn requested a client-side tool
+  call and `idle` otherwise.
+- `LastStateChangeAt`: time `Status` last changed.
+- `LastFinishReason`: finish reason of the last served turn, from the choice with
+  index `0` when the turn has several.
+- `LastTurnHadToolCall`: whether any choice of the last served turn called a tool.
+
+A served turn is one the model server completed with a success status. A turn
+that ends any other way returns the session to the `Status` it had before the
+turn and keeps `LastFinishReason` and `LastTurnHadToolCall`.
 
 `SessionState.ContextSize()` returns `max(ContextTokens, InFlightTokens)`.
 `EstimatePromptTokens(requestSizeBytes)` converts a raw request size in bytes

@@ -50,13 +50,11 @@ const (
 	LifecycleStatusNew LifecycleStatus = "new"
 	// LifecycleStatusRunning marks a session with at least one in-flight turn.
 	LifecycleStatusRunning LifecycleStatus = "running"
-	// LifecycleStatusActing marks a quiescent session whose last settled turn
-	// completed naturally and requested a client-side tool call.
+	// LifecycleStatusActing marks a quiescent session whose last served turn
+	// requested a client-side tool call.
 	LifecycleStatusActing LifecycleStatus = "acting"
 	// LifecycleStatusIdle marks a quiescent session not waiting on a tool call.
 	LifecycleStatusIdle LifecycleStatus = "idle"
-	// LifecycleStatusArchived marks a session whose cached state has been archived.
-	LifecycleStatusArchived LifecycleStatus = "archived"
 )
 
 // ResponseSignal carries end-of-stream response facts other than token usage.

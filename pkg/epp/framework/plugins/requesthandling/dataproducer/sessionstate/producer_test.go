@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	eppdatalayer "github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -420,6 +421,54 @@ func TestRejectedTurnKeepsFootprint(t *testing.T) {
 			assert.Zero(t, state.InFlightTokens)
 			assert.Zero(t, state.InFlightRequests)
 			assert.Equal(t, tc.wantCompleted, state.CompletedRequests)
+		})
+	}
+}
+
+// A turn that ends without a served response leaves the last served turn's
+// outcome in place, so a session waiting on a tool call keeps waiting.
+func TestUnservedTurnKeepsLifecycle(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		cause   fwkrh.TerminationCause
+		headers map[string]string
+	}{
+		"server_error":      {cause: fwkrh.TerminationCauseNatural, headers: map[string]string{":status": "503"}},
+		"grpc_error":        {cause: fwkrh.TerminationCauseError, headers: map[string]string{":status": "200", "grpc-status": "8"}},
+		"answered_by_epp":   {cause: fwkrh.TerminationCauseAnswered},
+		"client_disconnect": {cause: fwkrh.TerminationCauseClientDisconnect, headers: map[string]string{":status": "200"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			producer := newTestProducer(t)
+			toolCall := finalResponse(fwkrh.TerminationCauseNatural, 100, 20)
+			toolCall.FinishReason = reqcommon.FinishReasonToolCalls
+			toolCall.HasToolCalls = true
+			unserved := finalResponse(tc.cause, 0, 0)
+			unserved.Headers = tc.headers
+
+			first := requestWithAgentIdentity("session-a")
+			require.NoError(t, producer.PreRequest(t.Context(), first, resultWithProfiles(1)))
+			producer.ResponseBody(t.Context(), first, toolCall, nil)
+			failed := requestWithAgentIdentity("session-a")
+			require.NoError(t, producer.PreRequest(t.Context(), failed, resultWithProfiles(1)))
+			assert.Equal(t, LifecycleStatusRunning, producer.registry.GetState("session-a").Status)
+			producer.ResponseBody(t.Context(), failed, unserved, nil)
+
+			state := producer.registry.GetState("session-a")
+			assert.Equal(t, LifecycleStatusActing, state.Status)
+			assert.Equal(t, reqcommon.FinishReasonToolCalls, state.LastFinishReason)
+			assert.True(t, state.LastTurnHadToolCall)
+
+			// The failed turn settles after a concurrent turn that called a tool.
+			slow, fast := requestWithAgentIdentity("session-b"), requestWithAgentIdentity("session-b")
+			require.NoError(t, producer.PreRequest(t.Context(), slow, resultWithProfiles(1)))
+			require.NoError(t, producer.PreRequest(t.Context(), fast, resultWithProfiles(1)))
+			producer.ResponseBody(t.Context(), fast, toolCall, nil)
+			producer.ResponseBody(t.Context(), slow, unserved, nil)
+			assert.Equal(t, LifecycleStatusActing, producer.registry.GetState("session-b").Status)
 		})
 	}
 }
