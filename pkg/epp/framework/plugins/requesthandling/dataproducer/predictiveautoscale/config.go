@@ -1,0 +1,252 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package predictiveautoscale
+
+import (
+	"fmt"
+	"time"
+)
+
+// Config configures the predictive-autoscaler-producer plugin.
+type Config struct {
+	// PoolName labels exported metrics. Defaults to the plugin name when empty.
+	PoolName string `json:"poolName,omitempty"`
+	// PrefixMatchInfoProducerName selects which prefix-cache producer's match info to read.
+	PrefixMatchInfoProducerName string `json:"prefixMatchInfoProducerName,omitempty"`
+
+	// EvaluationInterval controls how often gauges are recomputed (e.g., "5s").
+	EvaluationInterval string `json:"evaluationInterval,omitempty"`
+	// DemandWindow is the trailing window for pre-admission arrival rate Lambda(t) (e.g., "20s").
+	DemandWindow string `json:"demandWindow,omitempty"`
+	// WorkloadWindow is the trailing window for prompt/output/latency moments (e.g., "120s").
+	WorkloadWindow string `json:"workloadWindow,omitempty"`
+	// PersistenceDuration requires raw excess demand to persist this long before
+	// raising required_replicas (e.g., "65s"). Set "0s" to disable persistence filtering.
+	PersistenceDuration string `json:"persistenceDuration,omitempty"`
+
+	// MinReplicas and MaxReplicas bound exported required_replicas.
+	MinReplicas int `json:"minReplicas,omitempty"`
+	MaxReplicas int `json:"maxReplicas,omitempty"`
+
+	// TargetTTFTSeconds and TargetTPOTSeconds are the SLO operating points.
+	TargetTTFTSeconds float64 `json:"targetTTFTSeconds,omitempty"`
+	TargetTPOTSeconds float64 `json:"targetTPOTSeconds,omitempty"`
+
+	// HeadroomRPS is declared arrival-rate headroom H added to Lambda(t).
+	HeadroomRPS float64 `json:"headroomRPS,omitempty"`
+	// InitialEta is the utilization efficiency factor eta in (0, 1].
+	InitialEta float64 `json:"initialEta,omitempty"`
+
+	// Hardware capacity priors.
+	// PeakPrefillThroughput is uncached prefill speed V_P in tokens/sec.
+	PeakPrefillThroughput float64 `json:"peakPrefillThroughput,omitempty"`
+	// PrefillBaseSeconds is fixed per-request prefill overhead t_pf_base.
+	PrefillBaseSeconds float64 `json:"prefillBaseSeconds,omitempty"`
+	// AttentionQuadCoeff is rho_attn in W_pf = u + rho_attn*(c*u + 0.5*u^2).
+	AttentionQuadCoeff float64 `json:"attentionQuadCoeff,omitempty"`
+
+	// Decode three-wall capacity parameters.
+	// MaxNumSeqs is the engine slot cap S_cfg.
+	MaxNumSeqs int `json:"maxNumSeqs,omitempty"`
+	// KVCacheTokenBudget is the fallback KV token capacity B_kv when vLLM does not report blocks.
+	KVCacheTokenBudget float64 `json:"kvCacheTokenBudget,omitempty"`
+	// KVReserveFraction is the growth reserve fraction G / B_kv (default 0.10).
+	KVReserveFraction float64 `json:"kvReserveFraction,omitempty"`
+	// SystemPrefixTokens is shared non-request KV budget c_sys.
+	SystemPrefixTokens float64 `json:"systemPrefixTokens,omitempty"`
+	// TPOTBaseSeconds, TPOTStepSlope, TPOTMemSlope define
+	// TPOT(n, m_bar) = t_base + alpha_step*n + alpha_mem*n*m_bar.
+	TPOTBaseSeconds float64 `json:"tpotBaseSeconds,omitempty"`
+	TPOTStepSlope   float64 `json:"tpotStepSlope,omitempty"`
+	TPOTMemSlope    float64 `json:"tpotMemSlope,omitempty"`
+
+	// Workload fallback priors used before enough requests complete.
+	DefaultPromptTokens float64 `json:"defaultPromptTokens,omitempty"`
+	DefaultOutputTokens float64 `json:"defaultOutputTokens,omitempty"`
+	DefaultOutputCV2    float64 `json:"defaultOutputCV2,omitempty"`
+
+	// UncensoredResidency enables active-stream right-censoring correction.
+	UncensoredResidency *bool `json:"uncensoredResidency,omitempty"`
+}
+
+// DefaultConfig holds conservative production defaults.
+func DefaultConfig() Config {
+	t := true
+	return Config{
+		EvaluationInterval:    "5s",
+		DemandWindow:          "20s",
+		WorkloadWindow:        "120s",
+		PersistenceDuration:   "65s",
+		MinReplicas:           1,
+		MaxReplicas:           16,
+		TargetTTFTSeconds:     2.0,
+		TargetTPOTSeconds:     0.08,
+		HeadroomRPS:           0.0,
+		InitialEta:            0.80,
+		PeakPrefillThroughput: 10000.0,
+		PrefillBaseSeconds:    0.015,
+		AttentionQuadCoeff:    0.0,
+		MaxNumSeqs:            64,
+		KVCacheTokenBudget:    65536.0,
+		KVReserveFraction:     0.10,
+		SystemPrefixTokens:    0.0,
+		TPOTBaseSeconds:       0.015,
+		TPOTStepSlope:         0.001,
+		TPOTMemSlope:          1e-6,
+		DefaultPromptTokens:   512.0,
+		DefaultOutputTokens:   128.0,
+		DefaultOutputCV2:      0.25,
+		UncensoredResidency:   &t,
+	}
+}
+
+type resolvedConfig struct {
+	poolName                    string
+	prefixMatchInfoProducerName string
+	evaluationInterval          time.Duration
+	demandWindow                time.Duration
+	workloadWindow              time.Duration
+	persistenceDuration         time.Duration
+	minReplicas                 int
+	maxReplicas                 int
+	targetTTFTSeconds           float64
+	targetTPOTSeconds           float64
+	headroomRPS                 float64
+	initialEta                  float64
+	peakPrefillThroughput       float64
+	prefillBaseSeconds          float64
+	attentionQuadCoeff          float64
+	maxNumSeqs                  int
+	kvCacheTokenBudget          float64
+	kvReserveFraction           float64
+	systemPrefixTokens          float64
+	tpotBaseSeconds             float64
+	tpotStepSlope               float64
+	tpotMemSlope                float64
+	defaultPromptTokens         float64
+	defaultOutputTokens         float64
+	defaultOutputCV2            float64
+	uncensoredResidency         bool
+}
+
+func (c Config) resolve(pluginName string) (resolvedConfig, error) {
+	out := resolvedConfig{
+		poolName:                    c.PoolName,
+		prefixMatchInfoProducerName: c.PrefixMatchInfoProducerName,
+		minReplicas:                 c.MinReplicas,
+		maxReplicas:                 c.MaxReplicas,
+		targetTTFTSeconds:           c.TargetTTFTSeconds,
+		targetTPOTSeconds:           c.TargetTPOTSeconds,
+		headroomRPS:                 c.HeadroomRPS,
+		initialEta:                  c.InitialEta,
+		peakPrefillThroughput:       c.PeakPrefillThroughput,
+		prefillBaseSeconds:          c.PrefillBaseSeconds,
+		attentionQuadCoeff:          c.AttentionQuadCoeff,
+		maxNumSeqs:                  c.MaxNumSeqs,
+		kvCacheTokenBudget:          c.KVCacheTokenBudget,
+		kvReserveFraction:           c.KVReserveFraction,
+		systemPrefixTokens:          c.SystemPrefixTokens,
+		tpotBaseSeconds:             c.TPOTBaseSeconds,
+		tpotStepSlope:               c.TPOTStepSlope,
+		tpotMemSlope:                c.TPOTMemSlope,
+		defaultPromptTokens:         c.DefaultPromptTokens,
+		defaultOutputTokens:         c.DefaultOutputTokens,
+		defaultOutputCV2:            c.DefaultOutputCV2,
+	}
+	if out.poolName == "" {
+		out.poolName = pluginName
+	}
+	var err error
+	if out.evaluationInterval, err = parsePositiveDuration("evaluationInterval", c.EvaluationInterval); err != nil {
+		return out, err
+	}
+	if out.demandWindow, err = parsePositiveDuration("demandWindow", c.DemandWindow); err != nil {
+		return out, err
+	}
+	if out.workloadWindow, err = parsePositiveDuration("workloadWindow", c.WorkloadWindow); err != nil {
+		return out, err
+	}
+	if out.persistenceDuration, err = parseNonNegDuration("persistenceDuration", c.PersistenceDuration); err != nil {
+		return out, err
+	}
+	if out.minReplicas < 0 || out.maxReplicas < 1 || out.minReplicas > out.maxReplicas {
+		return out, fmt.Errorf("invalid replica bounds: min=%d max=%d", out.minReplicas, out.maxReplicas)
+	}
+	if out.targetTTFTSeconds <= 0 || out.targetTPOTSeconds <= 0 {
+		return out, fmt.Errorf("SLO targets must be positive: ttft=%v tpot=%v", out.targetTTFTSeconds, out.targetTPOTSeconds)
+	}
+	if out.initialEta <= 0 || out.initialEta > 1.0 {
+		return out, fmt.Errorf("initialEta must be in (0, 1], got %v", out.initialEta)
+	}
+	if out.peakPrefillThroughput <= 0 {
+		return out, fmt.Errorf("peakPrefillThroughput must be > 0, got %v", out.peakPrefillThroughput)
+	}
+	if out.maxNumSeqs <= 0 {
+		return out, fmt.Errorf("maxNumSeqs must be > 0, got %d", out.maxNumSeqs)
+	}
+	if out.kvCacheTokenBudget <= 0 {
+		return out, fmt.Errorf("kvCacheTokenBudget must be > 0, got %v", out.kvCacheTokenBudget)
+	}
+	if out.kvReserveFraction < 0 || out.kvReserveFraction >= 1.0 {
+		return out, fmt.Errorf("kvReserveFraction must be in [0, 1), got %v", out.kvReserveFraction)
+	}
+	if out.headroomRPS < 0 {
+		return out, fmt.Errorf("headroomRPS must be >= 0, got %v", out.headroomRPS)
+	}
+	if out.prefillBaseSeconds < 0 {
+		return out, fmt.Errorf("prefillBaseSeconds must be >= 0, got %v", out.prefillBaseSeconds)
+	}
+	if out.attentionQuadCoeff < 0 {
+		return out, fmt.Errorf("attentionQuadCoeff must be >= 0, got %v", out.attentionQuadCoeff)
+	}
+	if out.systemPrefixTokens < 0 {
+		return out, fmt.Errorf("systemPrefixTokens must be >= 0, got %v", out.systemPrefixTokens)
+	}
+	if out.tpotBaseSeconds < 0 || out.tpotStepSlope < 0 || out.tpotMemSlope < 0 {
+		return out, fmt.Errorf("TPOT parameters must be >= 0: base=%v step=%v mem=%v", out.tpotBaseSeconds, out.tpotStepSlope, out.tpotMemSlope)
+	}
+	if out.defaultPromptTokens <= 0 || out.defaultOutputTokens <= 0 || out.defaultOutputCV2 < 0 {
+		return out, fmt.Errorf("invalid default workload priors: prompt=%v output=%v cv2=%v", out.defaultPromptTokens, out.defaultOutputTokens, out.defaultOutputCV2)
+	}
+	out.uncensoredResidency = c.UncensoredResidency == nil || *c.UncensoredResidency
+	return out, nil
+}
+
+func parsePositiveDuration(name, raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", name, raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be > 0, got %v", name, d)
+	}
+	return d, nil
+}
+
+func parseNonNegDuration(name, raw string) (time.Duration, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", name, raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s must be >= 0, got %v", name, d)
+	}
+	return d, nil
+}
