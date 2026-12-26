@@ -147,14 +147,14 @@ func (*panickingPlugin) Produce(context.Context, *fwksched.InferenceRequest, []f
 
 func (*panickingPlugin) Produces() map[fwkplugin.DataKey]any { return nil }
 
-// producerPanics returns plugin_panics_total by its labels.
-func producerPanics(t *testing.T) map[string]float64 {
+// counterSeries returns the series of the counter called name by their labels.
+func counterSeries(t *testing.T, name string) map[string]float64 {
 	t.Helper()
 	families, err := ctrlmetrics.Registry.Gather()
 	require.NoError(t, err)
 	got := map[string]float64{}
 	for _, family := range families {
-		if family.GetName() != "llm_d_epp_plugin_panics_total" {
+		if family.GetName() != name {
 			continue
 		}
 		for _, metric := range family.GetMetric() {
@@ -215,7 +215,7 @@ func TestDataProducerPluginsWithTimeout_RecoversProducerPanic(t *testing.T) {
 
 			assert.Equal(t, map[string]float64{
 				"extension_point=" + tt.extensionPoint + ",plugin_name=panicking,plugin_type=mock": 1,
-			}, producerPanics(t))
+			}, counterSeries(t, "llm_d_epp_plugin_panics_total"))
 
 			require.Len(t, logs, 1)
 			assert.Contains(t, logs[0], `"extensionPoint"="`+tt.extensionPoint+`"`)

@@ -1731,7 +1731,10 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 	var errs []error
 	logger := log.FromContext(ctx)
 	var scopeBuf datalayer.ScopeBuffer
-	markMissing := func(p fwkrh.DataProducer) {
+	// markMissing counts a failure of p and records its keys as missing.
+	markMissing := func(p fwkrh.DataProducer, reason string) {
+		name := p.TypedName()
+		metrics.RecordDataProducerFailure(extensionPoint, name.Type, name.Name, reason)
 		for key := range p.Produces() {
 			missing[key.String()] = struct{}{}
 		}
@@ -1743,7 +1746,7 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 		}
 		if key, ok := missingRequiredInput(p, missing); ok {
 			errs = append(errs, fmt.Errorf("DataProducer %q skipped: required input %s was not produced", p.TypedName().String(), key))
-			markMissing(p)
+			markMissing(p, metrics.DataProducerFailureSkipped)
 			continue
 		}
 		if err := dataProducerPluginsWithTimeout(ctx, logger, extensionPoint, producerTimeout(p), &scopeBuf, []fwkrh.DataProducer{p}, request, endpoints); err != nil {
@@ -1755,7 +1758,13 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 			if ctx.Err() != nil {
 				break
 			}
-			markMissing(p)
+			// A producer that observes its deadline can return the context error
+			// before the executor reports the timeout; both are timeouts.
+			reason := metrics.DataProducerFailureError
+			if errors.Is(err, context.DeadlineExceeded) {
+				reason = metrics.DataProducerFailureTimeout
+			}
+			markMissing(p, reason)
 		}
 	}
 	return errors.Join(errs...)

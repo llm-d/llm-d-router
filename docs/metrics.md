@@ -516,6 +516,7 @@ decisions.
 |---|---|---|---|
 | `llm_d_epp_plugin_duration_seconds` | Histogram | `extension_point`, `plugin_type`, `plugin_name` | Per-plugin execution time. |
 | `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics the EPP recovered. Each failed the scheduling cycle it happened in with an internal error; the log line carries the stack. |
+| `llm_d_epp_data_producer_failures_total` | Counter | `extension_point`, `plugin_type`, `plugin_name`, `reason` | Data producers whose data is missing from a request that went on without it. `reason` is `error`, `timeout` (the producer returned a deadline error or exceeded its time limit), or `skipped` (a required input was not produced). Panics are counted in `llm_d_epp_plugin_panics_total` instead, and a request cancelled while a producer runs is not counted. |
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 

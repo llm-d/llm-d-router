@@ -31,7 +31,10 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
+
+const dataProducerFailuresMetric = "llm_d_epp_data_producer_failures_total"
 
 type chainProducer struct {
 	name     string
@@ -101,6 +104,9 @@ func runSchedulingProducers(ctx context.Context, d *Director) error {
 // or through another skipped producer; independent producers and producers that
 // only optionally consume its output still run.
 func TestRunDataProducerPluginsContinuesPastFailure(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
 	keyA, keyB, keyC := fwkplugin.NewDataKey("a", "a"), fwkplugin.NewDataKey("b", "b"), fwkplugin.NewDataKey("c", "c")
 	a := &chainProducer{name: "a", produces: keyA, err: errors.New("unsupported body")}
 	b := &chainProducer{name: "b", produces: keyB}
@@ -121,11 +127,19 @@ func TestRunDataProducerPluginsContinuesPastFailure(t *testing.T) {
 	assert.False(t, d.ran.Load(), "d requires the output of c, which was skipped")
 	assert.True(t, e.ran.Load(), "e requires only b's output")
 	assert.True(t, f.ran.Load(), "f only optionally consumes a's output")
+	assert.Equal(t, map[string]float64{
+		"extension_point=DataProducer,plugin_name=a,plugin_type=chain,reason=error":   1,
+		"extension_point=DataProducer,plugin_name=c,plugin_type=chain,reason=skipped": 1,
+		"extension_point=DataProducer,plugin_name=d,plugin_type=chain,reason=skipped": 1,
+	}, counterSeries(t, dataProducerFailuresMetric))
 }
 
 // A producer that times out counts as failed: the producers that require its
 // output are skipped and the others still run.
 func TestRunDataProducerPluginsContinuesPastTimeout(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
 	keyA := fwkplugin.NewDataKey("a", "a")
 	a := &chainProducer{name: "a", produces: keyA, hang: true, timeout: 20 * time.Millisecond}
 	b := &chainProducer{name: "b", produces: fwkplugin.NewDataKey("b", "b")}
@@ -134,14 +148,22 @@ func TestRunDataProducerPluginsContinuesPastTimeout(t *testing.T) {
 	err := runSchedulingProducers(context.Background(), newDirectorWithProducers(a, b, c))
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorContains(t, err, `"a/chain"`)
 	assert.ErrorContains(t, err, `DataProducer "c/chain" skipped: required input a/a was not produced`)
 	assert.True(t, b.ran.Load(), "b does not depend on a")
 	assert.False(t, c.ran.Load(), "c requires a's output")
+	assert.Equal(t, map[string]float64{
+		"extension_point=DataProducer,plugin_name=a,plugin_type=chain,reason=timeout": 1,
+		"extension_point=DataProducer,plugin_name=c,plugin_type=chain,reason=skipped": 1,
+	}, counterSeries(t, dataProducerFailuresMetric))
 }
 
 // Once the request's context is done, no further producer is started, and the
 // cancellation is reported once.
 func TestRunDataProducerPluginsStopsWhenRequestIsDone(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
 	t.Run("done before the first producer", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -163,10 +185,14 @@ func TestRunDataProducerPluginsStopsWhenRequestIsDone(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		assert.Equal(t, 1, strings.Count(err.Error(), context.Canceled.Error()))
 		assert.False(t, b.ran.Load(), "no producer starts after the request is done")
+		assert.Empty(t, counterSeries(t, dataProducerFailuresMetric), "a cancelled request is not a producer failure")
 	})
 }
 
 func TestRunDataProducerPluginsWithoutFailures(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
 	keyA := fwkplugin.NewDataKey("a", "a")
 	a := &chainProducer{name: "a", produces: keyA}
 	b := &chainProducer{name: "b", produces: fwkplugin.NewDataKey("b", "b"), requires: []fwkplugin.DataKey{keyA}}
@@ -174,12 +200,15 @@ func TestRunDataProducerPluginsWithoutFailures(t *testing.T) {
 	require.NoError(t, runSchedulingProducers(context.Background(), newDirectorWithProducers(a, b)))
 	assert.True(t, a.ran.Load())
 	assert.True(t, b.ran.Load())
+	assert.Empty(t, counterSeries(t, dataProducerFailuresMetric))
 }
 
 // A producer that panics fails the request in either phase: no later producer
 // runs, and the client gets an internal error without the panic value. After a
 // producer that returns an error, the request goes on.
 func TestDirector_ProducerPanicFailsRequest(t *testing.T) {
+	metrics.Register()
+	t.Cleanup(metrics.Reset)
 	failing := &chainProducer{name: "failing", err: errors.New("unsupported body")}
 	for _, tt := range []struct {
 		name     string
@@ -195,6 +224,7 @@ func TestDirector_ProducerPanicFailsRequest(t *testing.T) {
 		{"scheduling_error", fwkrh.DataProducerPhaseScheduling, failing, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			metrics.Reset()
 			later := &chainProducer{name: "later", produces: fwkplugin.NewDataKey("later", "later")}
 			cfg := NewConfig()
 			if tt.phase == fwkrh.DataProducerPhaseRequestHandling {
@@ -216,6 +246,7 @@ func TestDirector_ProducerPanicFailsRequest(t *testing.T) {
 			}
 			assert.Equal(t, errcommon.Error{Code: errcommon.Internal, Msg: tt.wantMsg}, err)
 			assert.False(t, later.ran.Load(), "no producer runs after a panic")
+			assert.Empty(t, counterSeries(t, dataProducerFailuresMetric), "a panic is counted in plugin_panics_total only")
 		})
 	}
 }
