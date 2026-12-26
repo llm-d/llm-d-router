@@ -57,7 +57,7 @@ func BuildReload(
 	if len(configBytes) == 0 {
 		return nil, errors.New("configuration file is empty")
 	}
-	candidate, _, err := LoadRawConfig(configBytes, logr.Discard(), extraGates...)
+	candidate, featureGates, err := LoadRawConfig(configBytes, logr.Discard(), extraGates...)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +80,15 @@ func BuildReload(
 		return nil, err
 	}
 
-	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, handle)
+	var shadowProfiles []configapiv1.ShadowProfile
+	if featureGates[scheduling.ShadowProfilesFeatureGate] {
+		if err := validateShadowProfilePlugins(candidate, handle); err != nil {
+			return nil, fmt.Errorf("shadow profile validation failed: %w", err)
+		}
+		shadowProfiles = candidate.ShadowProfiles
+	}
+
+	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, shadowProfiles, handle)
 	if err != nil {
 		return nil, err
 	}
