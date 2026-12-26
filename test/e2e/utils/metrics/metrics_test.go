@@ -17,13 +17,49 @@ limitations under the License.
 package metrics
 
 import (
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/onsi/gomega"
+
+	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
+
+func TestWaitForEPPToDiscoverPods(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"decode_only", 1},
+		{"prefill_and_decode", 2},
+		{"prefill_and_two_decoders", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := gomega.Default
+			gomega.Default = gomega.NewWithT(t)
+			t.Cleanup(func() { gomega.Default = previous })
+
+			var scrapes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintln(w, `llm_d_epp_ready_endpoints{name="other"} 3`)
+				_, _ = fmt.Fprintln(w, `llm_d_epp_ready_endpoints{name="pool"}`, scrapes.Add(1))
+			}))
+			t.Cleanup(srv.Close)
+
+			cfg := &testutils.TestConfig{ReadyTimeout: 5 * time.Second, Interval: time.Millisecond}
+			WaitForEPPToDiscoverPods(cfg, srv.Listener.Addr().(*net.TCPAddr).Port, "pool", tc.want)
+			if got := int(scrapes.Load()); got != tc.want {
+				t.Fatalf("wait returned after %d scrapes, want %d", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestGetMetricsReturnsBoilerplateHTTP200(t *testing.T) {
 	const boilerplate = "controller_runtime_active_workers 0\ncertwatcher_read_errors_total 0\n"

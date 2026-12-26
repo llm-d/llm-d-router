@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
+	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/lifecycle"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/manifest"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/metrics"
@@ -246,7 +247,13 @@ func (r *Router) WaitForRouting() {
 		body, err := io.ReadAll(resp.Body)
 		return err == nil && (resp.StatusCode == http.StatusOK || len(body) > 0)
 	}, r.cfg.TestConfig.ReadyTimeout, time.Second).Should(gomega.BeTrue())
-	metrics.WaitForEPPToDiscoverPods(r.cfg.TestConfig, r.cfg.MetricsPort, r.PoolName)
+
+	// Model server deployments are ready before router creation. In a P/D
+	// pool, the decode Pod alone can serve a request without running prefill.
+	pods := k8s.GetPods(r.cfg.TestConfig, r.cfg.PodSelector, r.cfg.Namespace)
+	want := max(1, len(pods))
+	ginkgo.By(fmt.Sprintf("Waiting for EPP to discover %d model server Pods", want))
+	metrics.WaitForEPPToDiscoverPods(r.cfg.TestConfig, r.cfg.MetricsPort, r.PoolName, want)
 }
 
 func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int, targetPorts []int32) (*Router, error) {
