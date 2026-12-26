@@ -152,7 +152,7 @@ config keys that the chart or cmd/router owns.
   "router.coordinator.eppTopology" (list (ne (toString (($router.coordinator | default dict).eppTopology | default "single")) "single") "one engine schedules every role")
   "router.latencyPredictor.enabled" (list (dig "enabled" false ($router.latencyPredictor | default dict)) $noSidecar)
   "router.tokenizer.enabled" (list (dig "enabled" false ($router.tokenizer | default dict)) $noSidecar)
-  "router.epp.haMode" (list $epp.haMode "the replicas of the router are all active: use router.linked.replicas and router.epp.crossReplica")
+  "router.epp.haMode" (list (ne (include "llm-d-router.epp.haMode" .) "none") "the replicas of the router are all active: use router.linked.replicas and router.epp.crossReplica")
   "router.epp.autoscaling.enabled" (list (dig "enabled" false ($epp.autoscaling | default dict)) "use router.linked.replicas")
   "router.epp.podDisruptionBudget.enabled" (list (dig "enabled" false ($epp.podDisruptionBudget | default dict)) "the chart renders no PodDisruptionBudget")
   "router.epp.replicas" (list (ne (toString $epp.replicas) "1") "use router.linked.replicas")

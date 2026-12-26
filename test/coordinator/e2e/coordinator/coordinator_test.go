@@ -222,8 +222,8 @@ type pipelineDeployment struct {
 }
 
 // deployPipeline deploys one worker of each role, the EPP, and a coordinator,
-// or the workers and a router when E2E_GATEWAY=router, then waits until the
-// gateway reaches each phase route and the coordinator. For the router it skips
+// or the workers and a router when E2E_GATEWAY=router. It waits for gateway
+// connectivity and discovery of each worker role. For the router it skips
 // the phase routes and, on an existing cluster, forwards the gateway port to
 // the router pod until the spec ends. It returns the pod names of each role.
 func deployPipeline(nsName string, d pipelineDeployment) map[string][]string {
@@ -235,23 +235,13 @@ func deployPipeline(nsName string, d pipelineDeployment) map[string][]string {
 	var workloads []string
 	if gatewayKind == gatewayRouter {
 		workloads = createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)
-		workloads = append(workloads, createRouter(nsName, d.coordinatorConfig)...)
+		workloads = append(workloads, createRouter(nsName, routerConfigFor(d.coordinatorConfig))...)
 	} else {
 		workloads = createEndPointPickers(nsName)
 		workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)...)
 		workloads = append(workloads, createCoordinator(nsName, d.coordinatorConfig)...)
 	}
 	podsInDeploymentsReady(nsName, workloads)
-
-	// The router exposes no phase routes, and its /readyz does not check that
-	// the engine has an endpoint of each role (#5917).
-	if gatewayKind != gatewayRouter {
-		waitForPhaseRoutesReady()
-	} else if session := forwardGateway(nsName); session != nil {
-		// A port-forward binds to the pod it resolves at start, and the router
-		// pod lives for one spec.
-		ginkgo.DeferCleanup(stopPortForward, session)
-	}
 	waitForCoordinatorReady()
 
 	rolePods := map[string][]string{
@@ -262,6 +252,11 @@ func deployPipeline(nsName string, d pipelineDeployment) map[string][]string {
 	gomega.Expect(rolePods["encode"]).Should(gomega.HaveLen(encodeReplicas))
 	gomega.Expect(rolePods["prefill"]).Should(gomega.HaveLen(prefillReplicas))
 	gomega.Expect(rolePods["decode"]).Should(gomega.HaveLen(decodeReplicas))
+	if gatewayKind == gatewayRouter {
+		waitForWorkerRoles([]roleEPP{{eppName: gatewayRouter}})
+	} else {
+		waitForWorkerRoles(eppsToCreate())
+	}
 	return rolePods
 }
 

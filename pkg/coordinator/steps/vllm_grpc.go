@@ -217,10 +217,7 @@ type vllmUnaryResult struct {
 func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
 	logger := log.FromContext(ctx).WithName(ConditionalDecodeStepName)
 
-	// A served probe is the final answer, so it carries the media.
-	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
-		Media: vllmwire.MediaAll,
-	})
+	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{})
 	if err != nil {
 		return fmt.Errorf("%s: build GenerateRequest: %w", ConditionalDecodeStepName, err)
 	}
@@ -324,7 +321,6 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 
 	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
 		CapSingleToken:        true,
-		Media:                 vllmwire.MediaAll,
 		RequestPromptTokenIDs: true,
 		RequestPromptMedia:    true,
 	})
@@ -400,7 +396,7 @@ func ecConsumerLegOptions(ctx context.Context, logger logr.Logger, reqCtx *pipel
 		logger.V(logutil.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media")
 		prompt = nil
 	}
-	return vllmwire.LegOptions{Media: vllmwire.MediaAll, PreparedPrompt: prompt, ECTransferParams: params}, nil
+	return vllmwire.LegOptions{PreparedPrompt: prompt, ECTransferParams: params}, nil
 }
 
 func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
@@ -475,7 +471,7 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 		return fmt.Errorf("decode: vLLM gRPC Generate does not support %s connector", kv.SGLang)
 	}
 
-	opts := vllmwire.LegOptions{Media: vllmwire.MediaAll}
+	var opts vllmwire.LegOptions
 	if reqCtx.PrefillRan {
 		// Do not attach ec_transfer_params: kv-offloading uses remote_prefiller
 		// rather than do_remote_prefill and would otherwise also run EC lookup.

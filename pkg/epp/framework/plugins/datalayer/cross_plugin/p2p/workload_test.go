@@ -110,7 +110,7 @@ func TestReplicationWorkload(t *testing.T) {
 					require.Empty(t, link.peer.repairs.Load().queue)
 				}
 				for id, window := range w.windows {
-					rv := link.dst.received[workloadKey][id][w.sender.replicaID]
+					rv := link.dst.received[workloadKey][id].byReplica[w.sender.replicaID]
 					require.NotNil(t, rv)
 					got := rv.value.(*attrprefix.PrefixHashSet)
 					require.Equal(t, window.value.Base, got.Base)
@@ -662,7 +662,7 @@ func (w *workload) join(t testing.TB, stats *workloadStats) {
 	w.collectSequence(t, stats, time.Time{})
 	for _, l := range w.links {
 		for id, window := range w.windows {
-			rv := l.dst.received[workloadKey][id][s.replicaID]
+			rv := l.dst.received[workloadKey][id].byReplica[s.replicaID]
 			if rv == nil || rv.value.(fwkdl.SequencedValue).SequenceTip() != window.value.SequenceTip() {
 				t.Fatalf("incomplete join for %s", id)
 			}

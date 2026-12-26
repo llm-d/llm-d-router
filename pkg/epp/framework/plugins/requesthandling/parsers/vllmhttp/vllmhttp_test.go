@@ -513,3 +513,81 @@ func TestVllmHTTPParser_Claims(t *testing.T) {
 		t.Errorf("Claims() mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestVllmHTTPParser_RequestStreamUsage(t *testing.T) {
+	includeUsage := map[string]any{"include_usage": true}
+	tests := []struct {
+		name        string
+		path        string
+		payload     fwkrequest.MarshalablePayload
+		want        map[string]any
+		wantChanged bool
+	}{
+		{
+			name:        "generate_stream",
+			path:        "/inference/v1/generate",
+			payload:     fwkrequest.PayloadMap{"token_ids": []any{1, 2}, "stream": true},
+			want:        map[string]any{"token_ids": []any{1, 2}, "stream": true, "stream_options": includeUsage},
+			wantChanged: true,
+		},
+		{
+			name:    "generate_without_stream",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"token_ids": []any{1, 2}},
+			want:    map[string]any{"token_ids": []any{1, 2}},
+		},
+		{
+			name:    "continuous_usage_only",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"stream": true, "stream_options": map[string]any{"continuous_usage_stats": true}},
+			want:    map[string]any{"stream": true, "stream_options": map[string]any{"continuous_usage_stats": true}},
+		},
+		{
+			name:    "stream_options_not_an_object",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"stream": true, "stream_options": "x"},
+			want:    map[string]any{"stream": true, "stream_options": "x"},
+		},
+		{
+			name:    "other_path",
+			path:    "/v1/completions",
+			payload: fwkrequest.PayloadMap{"stream": true},
+			want:    map[string]any{"stream": true},
+		},
+		{
+			name:    "client_asked_for_usage",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"stream": true, "stream_options": map[string]any{"include_usage": true}},
+			want:    map[string]any{"stream": true, "stream_options": map[string]any{"include_usage": true}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, changed := NewVllmHTTPParser().RequestStreamUsage(tt.path, tt.payload)
+			if changed != tt.wantChanged {
+				t.Errorf("RequestStreamUsage() changed = %v, want %v", changed, tt.wantChanged)
+			}
+			m, ok := got.(fwkrequest.PayloadMap)
+			if !ok {
+				t.Fatalf("RequestStreamUsage() payload = %T, want PayloadMap", got)
+			}
+			if diff := cmp.Diff(tt.want, map[string]any(m)); diff != "" {
+				t.Errorf("RequestStreamUsage() payload mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestVllmHTTPParser_ParseResponse_GenerateStreamUsage(t *testing.T) {
+	chunk := []byte("data: {\"request_id\":\"r\",\"output_mode\":\"tokens\",\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}\n\ndata: [DONE]\n\n")
+	got, err := NewVllmHTTPParser().ParseResponse(context.Background(), chunk, map[string]string{"content-type": "text/event-stream"}, true)
+	if err != nil {
+		t.Fatalf("ParseResponse() error = %v", err)
+	}
+	if got == nil || got.Usage == nil {
+		t.Fatal("ParseResponse() did not read usage from the final generate frame")
+	}
+	if got.Usage.PromptTokens != 2 || got.Usage.CompletionTokens != 1 {
+		t.Errorf("ParseResponse() usage = %+v, want 2 prompt and 1 completion tokens", got.Usage)
+	}
+}

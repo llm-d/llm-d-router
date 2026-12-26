@@ -379,9 +379,10 @@ bench-multimodal: image-build-builder ## Run the hermetic ext_proc vs linked pro
 	$(BUILDER_RUN) 'go test -run=^$$ -bench=BenchmarkMultimodalRequest -benchmem -benchtime=5x -timeout=15m ./test/profiling/multimodalbench/'
 
 .PHONY: bench-smoke
-bench-smoke: image-build-builder ## Smoke-run the engine, flowcontrol, handlers, scheduling, requestcontrol, and multimodal benchmarks once (-race -short -benchtime=1x) to catch runtime rot
+bench-smoke: image-build-builder ## Smoke-run the engine, flowcontrol, handlers, scheduling, requestcontrol, and multimodal benchmarks once (-race -short -benchtime=1x) to catch runtime rot, then run the multimodal benchmark package tests
 	@printf "\033[33;1m==== Running Benchmark Smoke ====\033[0m\n"
 	$(BUILDER_RUN) 'go test -race -short -run=^$$ -bench=. -benchtime=1x -timeout=5m ./pkg/epp/engine/... ./pkg/epp/flowcontrol/benchmark/... ./pkg/epp/handlers/... ./pkg/epp/scheduling/... ./pkg/epp/requestcontrol/... ./test/profiling/multimodalbench/...'
+	$(BUILDER_RUN) 'go test -race -short -timeout=5m ./test/profiling/multimodalbench/...'
 
 .PHONY: post-deploy-test
 post-deploy-test: ## Run post deployment tests

@@ -104,6 +104,24 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 			s.decisionHistory.Commit(collector, time.Now(), target, failureReason)
 		}
 	}()
+	// A plugin panic fails this cycle instead of the process. Deferred after
+	// the metrics above, so it runs first and they record the failure.
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		p, ok := r.(*pluginPanic)
+		if !ok {
+			panic(r)
+		}
+		result, err = nil, errcommon.Error{
+			Code:    errcommon.Internal,
+			Msg:     p.Error(),
+			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonInternal)},
+		}
+		failureReason = metrics.SchedulerFailureReasonPluginPanic
+	}()
 
 	profileRunResults := map[string]*fwksched.ProfileRunResult{}
 	// Keyed like profileRunResults so a profile that fails in one iteration and
@@ -122,7 +140,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 		// filter and scorer is scoped against its own declarations.
 		scopedRequest, _ := datalayer.ScopeRequest(logger, profilePickerExtensionPoint, s.profileHandler, request)
 		before := time.Now()
-		profiles := s.profileHandler.Pick(ctx, scopedRequest, s.profiles, profileRunResults)
+		profiles := s.pickProfiles(ctx, logger, handlerName, scopedRequest, profileRunResults)
 		metrics.RecordPluginProcessingLatency(profilePickerExtensionPoint, handlerName.Type, handlerName.Name, time.Since(before))
 		if verboseEnabled {
 			loggerVerbose.Info("Completed running profile handler Pick profiles successfully", "plugin", handlerName, "result", profiles)
@@ -167,7 +185,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 	}
 	scopedRequest, violations := datalayer.ScopeRequest(logger, processProfilesResultsExtensionPoint, s.profileHandler, request)
 	before := time.Now()
-	result, err = s.profileHandler.ProcessResults(ctx, scopedRequest, profileRunResults)
+	result, err = s.processResults(ctx, logger, handlerName, scopedRequest, profileRunResults)
 	metrics.RecordPluginProcessingLatency(processProfilesResultsExtensionPoint, handlerName.Type, handlerName.Name, time.Since(before))
 	failureReason = metrics.SchedulerFailureReasonProfileHandlerError
 	if err == nil {

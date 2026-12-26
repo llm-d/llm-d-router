@@ -266,7 +266,7 @@ func (e eppConfig) engineConfig(def engine.Config) (engine.Config, error) {
 		cfg.EndpointSelector = selector
 	}
 	if e.EndpointTargetPorts != nil {
-		cfg.EndpointTargetPorts = e.EndpointTargetPorts
+		cfg.EndpointTargetPorts = engine.RemoveDuplicatePorts(e.EndpointTargetPorts)
 	}
 	cfg.DataParallelStartRankLabel = e.DataParallelStartRankLabel
 	cfg.DisableEndpointSubsetFilter = e.DisableEndpointSubsetFilter

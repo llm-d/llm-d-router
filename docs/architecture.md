@@ -247,14 +247,12 @@ The first two lines of the configuration are constant and must appear as is.
 
 ### API versions
 
-The EPP accepts two configuration API versions:
-
 | `apiVersion` | Status |
 |---|---|
 | `llm-d.ai/v1` | Current. |
-| `llm-d.ai/v1alpha1` | Deprecated, reported on startup. Support ends in a later release. |
+| `llm-d.ai/v1alpha1` | Rejected. |
 
-The deprecated version is read as `v1` and yields the same configuration as the equivalent `v1` document for shared fields. `metrics`, `requestHandler.dataProducers`, and `flowControl.crossReplica` exist only in `llm-d.ai/v1` and are rejected by strict decoding under `llm-d.ai/v1alpha1`. The field placements that differ are all under `dataLayer`:
+The field placements that differ between `v1alpha1` and `v1` are all under `dataLayer`:
 
 | `v1alpha1` | `v1` |
 |---|---|
@@ -263,7 +261,7 @@ The deprecated version is read as `v1` and yields the same configuration as the 
 | `crossReplicaPublishTimeout` | `crossReplica.publishTimeout` |
 | `discovery.pluginRef` | `discovery.endpoints.pluginRef` |
 
-Moving a configuration to `v1` means changing the `apiVersion` line, and, where these fields are set, writing them in their `v1` placement:
+Moving a `v1alpha1` configuration to `v1` means changing the `apiVersion` line, and, where these fields are set, writing them in their `v1` placement:
 
 ```yaml
 # v1alpha1
@@ -285,7 +283,7 @@ dataLayer:
     publishTimeout: 2s
 ```
 
-All other shared fields keep their names, defaults, and meaning.
+All other `v1alpha1` fields keep their names, defaults, and meaning in `v1`.
 
 ### `Plugins` Configuration
 
@@ -377,15 +375,16 @@ To check a configuration before deploying it, add `--validate-config`. The EPP t
 
 Pass the same flags as the real start, since validation checks them as well. A configuration
  without a discovery plugin runs in Kubernetes mode, which needs `--pool-name` or
- `--endpoint-selector` and rejects `--objectives-file`:
+ `--endpoint-selector`.
 
 ```bash
 epp --validate-config --config-file epp-config.yaml --pool-name my-pool
 ```
 
 Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
- `either pool-name or endpoint-selector must be set`, as a real start would. With file discovery,
- `--objectives-file` is loaded and checked too.
+ `either pool-name or endpoint-selector must be set`, as a real start would. Validation loads
+ and checks `--objectives-file` with `--endpoint-selector` or file discovery.
+ `InferencePool` discovery rejects `--objectives-file`.
 
 Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
 supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
@@ -457,6 +456,9 @@ DataProducer:
   Creation is transitive, since an auto-created producer can itself require a data key with a default,
   and is bounded by the number of distinct default producers. Startup fails if a required data key is
   still unproduced when creation stops.
+- A `precise-prefix-cache-producer` that is the only configured producer of `PrefixCacheMatchInfo`
+  [also serves its default name](../pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/README.md),
+  so no `approx-prefix-cache-producer` is created.
 
 ### Available plugins
 

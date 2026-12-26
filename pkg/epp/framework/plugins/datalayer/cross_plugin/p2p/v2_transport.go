@@ -197,7 +197,9 @@ func (s *P2PSyncer) applyLeavingV2(replica string, streamSeq uint64, now time.Ti
 	delete(s.peers, replica)
 	for key, byEndpoint := range s.received {
 		for endpointID := range byEndpoint {
-			s.applyDeletesLocked(key, replica, byEndpoint, []string{endpointID}, now)
+			if s.applyDeleteLocked(replica, byEndpoint, endpointID, now) {
+				s.refreshAggregateLocked(key, endpointID)
+			}
 		}
 	}
 	return nil
@@ -222,10 +224,16 @@ func (s *P2PSyncer) applySnapshotV2(
 		return true
 	}
 	byEndpoint := s.ensureReceivedLocked(key)
+	var ids [16]string
+	changed := ids[:0]
 	for _, ev := range values {
-		s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now)
+		if s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now) {
+			changed = append(changed, ev.GetEndpointId())
+		}
 	}
-	s.applyDeletesLocked(key, replica, byEndpoint, deleted, now)
+	changed = s.applyDeletesLocked(replica, byEndpoint, deleted, now, changed)
+	s.evictOverLimitLocked(key, byEndpoint)
+	s.refreshAggregatesLocked(key, changed)
 	return true
 }
 
@@ -525,8 +533,6 @@ func (s *P2PSyncer) encodeSnapshotsV2(
 		validateV2Sizes(key, values, v2Limit, v2Failures)
 	}
 	for endpointID, err := range v2Failures {
-		// TODO(#5662): mark snapshot-only v2 failures as partial when sequenced
-		// peers succeed so crossReplicaPublisher still imports fresh snapshots.
 		failures[endpointID] = err
 	}
 	if hasV1 {
@@ -540,9 +546,11 @@ func (s *P2PSyncer) encodeSnapshotsV2(
 		}
 		for endpointID, err := range v1Failures {
 			if _, exists := failures[endpointID]; !exists {
-				// TODO(#5662): mark v1-only failures as partial when hasV2 so
-				// crossReplicaPublisher still imports fresh v2 PeerSnapshots.
-				failures[endpointID] = err
+				if hasV2 {
+					failures[endpointID] = &fwkdl.PartialPublishError{Err: err}
+				} else {
+					failures[endpointID] = err
+				}
 			}
 			if errors.Is(err, errMessageTooLarge) {
 				s.v1OversizeLog.Do(func() {
@@ -683,19 +691,24 @@ func (s *P2PSyncer) enqueueV2(frame []byte) {
 	s.enqueueProtocol(linkProtocolV2, maxV2QueuedBytes, queuedFrame{data: frame})
 }
 
-func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error {
+// broadcastDelete queues messages that remove endpointIDs for every peer link,
+// split like values at the message limit of each protocol.
+func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointIDs ...string) error {
 	if s.protocolVersion != protocolVersionV2 {
-		return s.broadcastDeleteV1(key, endpointID)
+		return s.broadcastDeleteV1(key, endpointIDs...)
 	}
-	hasV1, hasV2, _ := s.linkProtocols()
+	hasV1, hasV2, v2Limit := s.linkProtocols()
 	if hasV2 {
 		req := &v2pb.SyncRequest{
 			Body: &v2pb.SyncRequest_Snapshot{
 				Snapshot: &v2pb.SnapshotBatch{
 					StateKey: string(key),
-					Deleted:  []string{endpointID},
+					Deleted:  endpointIDs,
 				},
 			},
+		}
+		if half := len(endpointIDs) / 2; half > 0 && proto.Size(req) > v2Limit {
+			return errors.Join(s.broadcastDelete(key, endpointIDs[:half]...), s.broadcastDelete(key, endpointIDs[half:]...))
 		}
 		frame, err := proto.Marshal(req)
 		if err != nil {
@@ -704,7 +717,7 @@ func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error
 		s.enqueueDelete(linkProtocolV2, frame)
 	}
 	if hasV1 {
-		return s.broadcastDeleteV1(key, endpointID)
+		return s.broadcastDeleteV1(key, endpointIDs...)
 	}
 	return nil
 }

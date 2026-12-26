@@ -121,8 +121,10 @@ func readEvalRecord(t *testing.T, rdb *redis.Client, evalQueue, tenant, reqID st
 	return rec
 }
 
-func counterMetricValue(t *testing.T, reg *prometheus.Registry, name string, wantLabels map[string]string) float64 {
-	t.Helper()
+func counterMetricValue(t require.TestingT, reg *prometheus.Registry, name string, wantLabels map[string]string) float64 {
+	if h, ok := t.(interface{ Helper() }); ok {
+		h.Helper()
+	}
 	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	for _, mf := range mfs {
@@ -362,6 +364,8 @@ func TestMirroringPassthroughNonStreamingAndStreamingSkip(t *testing.T) {
 	require.NoError(t, pipe.Execute(t.Context(), streamCtx))
 	assert.Equal(t, http.StatusOK, streamRec.Code)
 
+	require.NoError(t, step.Close())
+
 	membersAfter, err := shadowRDB.ZRange(t.Context(), "shadow-team-a", 0, -1).Result()
 	require.NoError(t, err)
 	assert.Len(t, membersAfter, 1, "streaming passthrough must not enqueue to shadow")
@@ -441,6 +445,7 @@ func TestMirroringEnqueueAndFetchNoDoubleCount(t *testing.T) {
 
 	// Run a sweeper pass and verify primary was counted exactly once (no double-count between fetch & sweeper).
 	step.mirrors.sweepPrimaryPendingOnce(t.Context())
+	require.NoError(t, step.Close())
 	assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_results_stored_total", map[string]string{
 		"pool": "primary", "status": "success",
 	}), 1e-9)
@@ -741,9 +746,11 @@ func TestEvalTransportPluggableCustomAndDedicatedRedis(t *testing.T) {
 		evicted, err := evalRDB.HExists(t.Context(), defaultPrimaryEvalQueue, envelopeID("team-a", "req-dedicated-1")).Result()
 		require.NoError(t, err)
 		assert.False(t, evicted, "oldest entry must be evicted when max_entries is exceeded")
-		assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_eval_evicted_total", map[string]string{
-			"pool": "primary",
-		}), 1e-9)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.InDelta(c, 1.0, counterMetricValue(c, reg, "llm_d_coordinator_mirror_eval_evicted_total", map[string]string{
+				"pool": "primary",
+			}), 1e-9)
+		}, 2*time.Second, 20*time.Millisecond)
 
 		ttl, err := evalRDB.TTL(t.Context(), defaultPrimaryEvalQueue).Result()
 		require.NoError(t, err)

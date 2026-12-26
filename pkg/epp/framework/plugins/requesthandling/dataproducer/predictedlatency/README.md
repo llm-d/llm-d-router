@@ -23,6 +23,10 @@ DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, Reques
 - TPOT neutralization for prefill endpoints in disaggregated serving
 - E2E latency metrics when `streamingMode=false`
 
+## Limitations
+
+The latency predictor does not suit agentic pools with a high prefix cache hit rate.
+
 ## Config
 
 | Parameter | Default | Description |

@@ -129,9 +129,13 @@ func routerConfigFor(coordinatorConfig string) string {
 	if !found {
 		panic("coordinator config: no pipeline section after the gateway section")
 	}
-	head = mustReplace(head, "server:\n", "server:\n  secure_serving: false\n  metrics_endpoint_auth: false\n")
+	head = mustReplace(head, "server:\n", "server:\n  secure_serving: false\n  metrics_endpoint_auth: false\n  enable_endpoints_api: true\n")
 	return head + "\n" + routerEPPBlock + "\npipeline:\n" + pipeline
 }
+
+var routerConfigSelector = mustReplace(routerConfigFor(coordinatorConfigPassthrough),
+	"  pool_name: "+poolNameBase, `  endpoint_selector: backend=blue
+  endpoint_target_ports: [8000]`)
 
 // Converting every spec config at initialization makes a base-config edit
 // that breaks routerConfigFor fail every E2E_GATEWAY lane, not only the router.

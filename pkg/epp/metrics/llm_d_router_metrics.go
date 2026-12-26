@@ -314,6 +314,16 @@ var (
 		[]string{"extension_point", "plugin_type", "plugin_name", "access"},
 	)
 
+	llmdPluginPanics = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "plugin_panics_total",
+			Help: metricsutil.HelpMsgWithStability("Total number of plugin panics recovered, by extension point, "+
+				"plugin type and plugin name. Each one failed the scheduling cycle it happened in.", compbasemetrics.ALPHA),
+		},
+		[]string{"extension_point", "plugin_type", "plugin_name"},
+	)
+
 	llmdRequestProcessingLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -432,6 +442,18 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Current total size in bytes of requests actively held in the Flow Control queue.", compbasemetrics.ALPHA),
 		},
 		append([]string{"fairness_id", "priority", "inference_pool"}, modelLabels...),
+	)
+
+	llmdFlowControlOldestQueuedRequestAge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_oldest_queued_request_age_seconds",
+			Help: metricsutil.HelpMsgWithStability(
+				"Time since the oldest request still held in a priority band's Flow Control queues was enqueued, "+
+					"as of the most recent queue scan; 0 when the band holds none.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
 	)
 
 	llmdFlowControlPeerQueuedRequests = prometheus.NewGaugeVec(

@@ -115,7 +115,7 @@ func (f *fakeKVBlockIndex) GetRequestKeys(_ context.Context, _ []kvblock.BlockHa
 	return nil, nil
 }
 
-func (f *fakeKVBlockIndex) Clear(ctx context.Context, podIdentifier string) error {
+func (f *fakeKVBlockIndex) Clear(ctx context.Context, podIdentifier string, _ ...string) error {
 	if f.clearFn != nil {
 		return f.clearFn(ctx, podIdentifier)
 	}
@@ -1900,6 +1900,60 @@ func TestProduces_DeclaresPrefixCacheMatchInfo(t *testing.T) {
 		WithNonEmptyProducerName("x")
 	_, ok := p.Produces()[expected]
 	require.True(t, ok)
+}
+
+// With a default key alias, every endpoint carries the match info under both keys,
+// whether the endpoints share one cache format or not.
+func TestProduce_DefaultKeyAlias(t *testing.T) {
+	defaultKey := attrprefix.PrefixCacheMatchInfoDataKey
+	for name, second := range map[string]kvblock.CacheFormat{
+		"one cache format":  {BlockSize: testBlockSize},
+		"two cache formats": {BlockSize: testBlockSize, Bigram: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			p := newProducerWithIndexer(ctx, &fakeKVCacheIndexer{
+				cacheFormat: func(podID string) kvblock.CacheFormat {
+					if podID == "10.0.0.2:8080" {
+						return second
+					}
+					return kvblock.CacheFormat{BlockSize: testBlockSize}
+				},
+				computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					return []kvblock.BlockHash{1, 2}, nil
+				},
+				matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return map[string]kvcache.PodMatch{
+						"10.0.0.1:8080": {WeightedScore: 1, MatchedBlocks: 1, BlocksByTier: map[string]int{"gpu": 1}},
+					}, nil
+				},
+			})
+			p.EnableDefaultKeyAlias(defaultKey)
+			require.Contains(t, p.Produces(), p.dk)
+			require.Contains(t, p.Produces(), defaultKey)
+
+			endpoints := freshEndpoints()
+			require.NoError(t, p.Produce(ctx, tokenizedRequest("alias", 2*testBlockSize+1), endpoints))
+			for _, endpoint := range endpoints {
+				own, ok := endpoint.Get(p.dk)
+				require.True(t, ok)
+				alias, ok := endpoint.Get(defaultKey)
+				require.True(t, ok)
+				require.Equal(t, own, alias)
+			}
+
+			p.EnableDefaultKeyAlias(plugin.DataKey{})
+			require.NotContains(t, p.Produces(), defaultKey)
+			endpoints = freshEndpoints()
+			require.NoError(t, p.Produce(ctx, tokenizedRequest("no-alias", 2*testBlockSize+1), endpoints))
+			for _, endpoint := range endpoints {
+				_, ok := endpoint.Get(p.dk)
+				require.True(t, ok)
+				_, ok = endpoint.Get(defaultKey)
+				require.False(t, ok)
+			}
+		})
+	}
 }
 
 func TestConsumes_DeclaresTokenizedRequest(t *testing.T) {

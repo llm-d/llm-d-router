@@ -188,6 +188,7 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 		var prefillErr *prefillFailedError
 		switch {
 		case errors.As(context.Cause(r.Context()), &prefillErr):
+			prefillErr.relayed = true
 			logger.Info("concurrent-dispatch prefill failed; returning prefill error",
 				"status", prefillErr.response.statusCode, logBodyBytesKey, prefillErr.response.buffer.Len())
 			if isVLLMGRPCRequest(r) {
@@ -272,40 +273,9 @@ func (t headerTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, er
 	if !ok {
 		return t.next.RoundTrip(req)
 	}
-	ctx, cancel := context.WithCancelCause(req.Context())
-	timer := time.AfterFunc(d, func() { cancel(errDecodeHeaderTimeout) })
-	resp, err := t.next.RoundTrip(req.WithContext(ctx))
-	if !timer.Stop() {
-		// The timer fired before the headers arrived.
-		if err == nil {
-			_ = resp.Body.Close()
-		}
-		// A caller that went away as the timer fired is not a decode timeout.
-		// The transport returns the cause of ctx, errDecodeHeaderTimeout once
-		// the timer fired, so the caller's error is returned instead of err.
-		if parentErr := req.Context().Err(); parentErr != nil {
-			return nil, parentErr
-		}
-		return nil, fmt.Errorf("%w after %v", errDecodeHeaderTimeout, d)
-	}
-	if err != nil {
-		cancel(nil)
-		return nil, err
-	}
-	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
-	return resp, nil
-}
-
-// cancelOnClose releases the context of a response when its body is closed.
-type cancelOnClose struct {
-	io.ReadCloser
-	cancel context.CancelCauseFunc
-}
-
-func (b *cancelOnClose) Close() error {
-	err := b.ReadCloser.Close()
-	b.cancel(nil)
-	return err
+	return reqcommon.SendWithHeaderTimeout(req.Context(), d, errDecodeHeaderTimeout, func(ctx context.Context) (*http.Response, error) {
+		return t.next.RoundTrip(req.WithContext(ctx))
+	})
 }
 
 func bodyAsJSON(r *http.Request) ([]byte, map[string]any, error) {

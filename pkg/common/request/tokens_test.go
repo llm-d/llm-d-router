@@ -651,6 +651,45 @@ func TestOutputChoiceCount(t *testing.T) {
 	}
 }
 
+func TestPromptCount(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"no_prompt", `{"model":"m"}`, 0},
+		{"null", `{"prompt":null}`, 0},
+		{"string", `{"prompt":"a"}`, 1},
+		{"empty_list", `{"prompt":[]}`, 0},
+		{"one_string", `{"prompt":["a"]}`, 1},
+		{"strings", `{"prompt": [ "a", "b", "c" ]}`, 3},
+		{"token_ids", `{"prompt":[1,2,3]}`, 1},
+		{"one_token_id_list", `{"prompt":[[1,2,3]]}`, 1},
+		{"token_id_lists", `{"prompt":[[1,2],[3]]}`, 2},
+		{"embedding", `{"prompt_embeds":"b64"}`, 1},
+		{"embeddings", `{"prompt_embeds":["b64","b64"]}`, 2},
+		{"prompt_and_embedding", `{"prompt":"a","prompt_embeds":"b64"}`, 2},
+		{"prompt_and_empty_embeddings", `{"prompt":"a","prompt_embeds":[]}`, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := DecodeRequestBody([]byte(tt.body), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(tt.body), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			for form, body := range map[string]map[string]any{"raw": raw, "decoded": decoded} {
+				if got := PromptCount(body); got != tt.want {
+					t.Errorf("%s: PromptCount(%s) = %d, want %d", form, tt.body, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
 func TestSkipsExternalKV(t *testing.T) {
 	tests := []struct {
 		name    string
