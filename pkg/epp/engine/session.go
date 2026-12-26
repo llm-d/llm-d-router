@@ -33,6 +33,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -233,6 +234,7 @@ type ResponseHeadersInput struct {
 	ServedEndpoint string // actual host:port dialed by the proxy
 	Metadata       map[string]any
 	EndOfStream    bool // the transport reports that no body follows
+	EmptyBody      bool // the response has no body, even if EndOfStream is unset
 }
 
 // BodyMode instructs the adapter how to feed response body bytes to the session.
@@ -336,6 +338,7 @@ type Session struct {
 	opaqueResponse                 bool
 	requestIsGRPC                  bool
 	responseStatusFromTrailer      bool
+	responseHeaderOnly             bool
 	responseRewriteState           uint8
 }
 
@@ -933,6 +936,20 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		directorCtx = toolcalling.WithRequestSnapshot(directorCtx, body, inboundToolSnapshot)
 	}
 	s.SkipResponseProcessing = parseResult.SkipResponseProcessing
+	if body := parseResult.Body; s.span != nil && s.span.IsRecording() && body != nil && !parseResult.SkipResponseProcessing {
+		modeUnread := false
+		switch payload := body.Payload.(type) {
+		case fwkrequest.RawPayload:
+			// The built-in parsers forward an opaque raw payload unread.
+			modeUnread = parseResult.OpaqueResponse
+		case fwkrequest.PayloadProto:
+			// StreamRawPredict streams by its method, which Stream does not reflect.
+			_, modeUnread = payload.Message.(*aiplatformpb.StreamRawPredictRequest)
+		}
+		if body.Stream || !modeUnread {
+			s.span.SetAttributes(semconv.GenAIRequestStream(body.Stream))
+		}
+	}
 	updated, err := s.deps.Director.HandleRequest(directorCtx, &s.RequestContext, parseResult.Body)
 	s.apply(updated)
 	tracing.AttributeRequest(ctx, s.span)
@@ -1210,6 +1227,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	ctx = s.activeContext(ctx)
 	loggerTrace := s.sessionLogger(ctx).V(logutil.TRACE)
 	respHeadersReceivedAt := time.Now()
+	s.responseHeaderOnly = in.EndOfStream || in.EmptyBody
 
 	if s.Request == nil {
 		s.Request = &requestcontrol.Request{}
@@ -1695,15 +1713,20 @@ func (s *Session) Close(ctx context.Context) {
 	} else if s.lastErr != nil {
 		metrics.RecordRequestErrCounter(metricCtx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, errcommon.CanonicalCode(s.lastErr))
 	}
-	if outcome, reason, ok := s.requestOutcome(s.lastErr, ctxErr); ok {
+	outcome, reason, ok := s.requestOutcome(s.lastErr, ctxErr)
+	if ok {
 		metrics.RecordRequestOutcome(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, outcome, reason)
 	}
 	if s.span != nil {
-		if s.lastErr != nil {
+		switch {
+		case s.lastErr != nil:
 			s.span.RecordError(s.lastErr)
 			s.span.SetStatus(otelcodes.Error, s.lastErr.Error())
-		} else if s.responseStatusCode != "" {
+		case s.responseStatusCode != "":
 			s.span.SetStatus(otelcodes.Error, s.responseStatusCode)
+		case (outcome == OutcomeCancelled || outcome == OutcomeFailed) && !s.HasAnswer() && !s.responseHeaderOnly:
+			// A header-only response is whole, although a processed one counts as failed.
+			s.span.SetStatus(otelcodes.Error, outcome)
 		}
 	}
 	if s.runningRequestsGauge != nil {

@@ -17,6 +17,17 @@ When a response stream ends, the `request` span also attaches
 `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` and
 `gen_ai.usage.cache_read.input_tokens` under the same conditions as the
 matching request metrics, and `llm_d.epp.ttft_ms` for streamed responses.
+The `request` span carries `gen_ai.request.stream`, the streaming mode the EPP
+reads from the request. It is absent when the EPP parses no request body, forwards
+the request unread or skips its response, and for a Vertex AI `StreamRawPredict`
+call whose body does not ask for streaming.
+For a request whose body reaches the EPP and whose response the EPP processes, a
+client disconnect before the response ends, or a response that stops before its
+end, sets the span status to error. The description is the request outcome
+(`cancelled` or `failed`), unless an error or an error status supplies it.
+A header-only response without an error status leaves the span status unset. So
+does an answer a plugin gives in place of the model server, whatever its status
+code, unless the EPP reports an error while sending it.
 Span attributes are described for recorded spans. Interrupted operations may end
 before their completion attributes are set.
 

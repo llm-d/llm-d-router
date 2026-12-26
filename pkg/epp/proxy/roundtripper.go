@@ -444,6 +444,11 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 		HasGRPCStatus:  hasGS,
 		ServedEndpoint: target,
 		EndOfStream:    resp.Body == http.NoBody,
+		// An instrumented transport wraps http.NoBody, so EndOfStream misses it.
+		// Declared trailers still follow a zero-length body. A response to HEAD and
+		// a 304 have no body, whatever length they declare.
+		EmptyBody: resp.ContentLength == 0 && len(resp.Trailer) == 0 ||
+			c.req.Method == http.MethodHead || resp.StatusCode == http.StatusNotModified,
 	})
 	for _, k := range action.Mutations.Remove {
 		resp.Header.Del(k)
