@@ -483,11 +483,17 @@ func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string, deviceTier
 	removed := 0
 	var cursor uint64
 	for {
-		keys, next, err := r.RedisClient.ScanType(ctx, cursor, "*", scanBatch, "hash").Result()
+		keys, next, err := r.RedisClient.ScanType(ctx, cursor, "[0-9]*", scanBatch, "hash").Result()
 		if err != nil {
 			return fmt.Errorf("clear scan failed: %w", err)
 		}
 		for _, key := range keys {
+			// Other hashes can share the database. Only BlockHash.String's
+			// canonical decimal keys belong to the request index.
+			hash, err := strconv.ParseUint(key, 10, 64)
+			if err != nil || BlockHash(hash).String() != key {
+				continue
+			}
 			fields, err := r.RedisClient.HKeys(ctx, key).Result()
 			if err != nil {
 				return fmt.Errorf("clear hkeys failed for %s: %w", key, err)
