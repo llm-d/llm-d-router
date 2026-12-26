@@ -25,7 +25,8 @@ limitations under the License.
 // that receive endpoints: Screeners, DataProducers, Admitters, filters,
 // scorers, and pickers. Through request_scope.go it also covers the
 // per-request store at those points, at RequestHeader, PreRequest,
-// ResponseReceived, and ResponseStreaming, and in the profile handler.
+// RequestAbandoned, ResponseReceived, and ResponseStreaming, and in the
+// profile handler.
 //
 // Datalayer extractors stay outside it: they write through
 // Endpoint.GetAttributes() directly rather than through a scoped endpoint.
