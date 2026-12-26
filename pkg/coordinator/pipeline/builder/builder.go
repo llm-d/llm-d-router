@@ -50,6 +50,9 @@ func validatePipeline(p config.PipelineConfig) error {
 	if p.MaxStepReruns < 0 {
 		return fmt.Errorf("pipeline.max_step_reruns must not be negative, got %d", p.MaxStepReruns)
 	}
+	if p.DecodeHeaderTimeout < 0 {
+		return fmt.Errorf("pipeline.decode_header_timeout must not be negative, got %v", p.DecodeHeaderTimeout)
+	}
 	// Built once here so a bad map fails even when no step uses the connector.
 	if _, err := kv.Build(p.KVConnector, p.KVConnectorParams); err != nil {
 		return fmt.Errorf("pipeline: %w", err)
@@ -184,6 +187,7 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	if err := steps.EnableForceStream(forceStreamSteps, cfg.Pipeline.ForceStreamBufferSize, cfg.Pipeline.ForceStreamMaxRequestSize, cfg.Pipeline.ForceStreamDelivery); err != nil {
 		return nil, fmt.Errorf("pipeline: %w", err)
 	}
+	steps.SetDecodeHeaderTimeout(pipelineSteps, cfg.Pipeline.DecodeHeaderTimeout)
 	p, err := pipeline.NewWithForwardResponseHeaders(pipelineSteps, cfg.Pipeline.ForwardResponseHeaders)
 	if err != nil {
 		return nil, err

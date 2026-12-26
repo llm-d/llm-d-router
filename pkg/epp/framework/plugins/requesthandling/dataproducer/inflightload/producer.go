@@ -1360,25 +1360,10 @@ func addedTokensKey(endpointID, profileName string) string {
 	return endpointID + "|" + profileName + "|added"
 }
 
-// uncachedInputTokens returns the prompt tokens this endpoint must actually compute,
-// excluding any prefix already cached on it.
-//
-// When the configured prefix producer (approximate or precise) has populated
-// PrefixCacheMatchInfo on the endpoint under prefixMatchInfoKey, the cached and
-// total block counts are in real (tokenized) units, so we use them directly:
-// uncached = (TotalBlocks - CachedBlockCount) * BlockSizeTokens. CachedBlockCount
-// is the literal number of cached blocks; the precise prefix producer weights
-// MatchBlocks by cache tier for ranking, but a block in CPU RAM saves the same
-// prefill as one in GPU memory. For very long prompts
-// where the prefix index is capped (MaxPrefixTokensToMatch), any tail beyond the
-// cap is added back from the (estimated) inputTokens so the full prompt cost is
-// still reflected.
-//
-// The result does not exceed nonNeg(inputTokens): the index rounds a prompt up
-// to whole blocks, so a partial final block with no match would otherwise charge
-// more uncached tokens than the prompt contains.
-//
-// When the attribute is missing, we fall back to the estimated inputTokens.
+// uncachedInputTokens returns the prompt length after the prefix discount.
+// An explicit token estimate accounts for partial blocks in each prompt.
+// For block-only matches, use the unweighted cached count, include any tail
+// beyond the index limit, and cap the charge at the input length.
 func uncachedInputTokens(endpoint fwksched.Endpoint, inputTokens int64, prefixMatchInfoKey fwkplugin.DataKey) int64 {
 	if endpoint == nil {
 		return nonNeg(inputTokens)
@@ -1390,6 +1375,14 @@ func uncachedInputTokens(endpoint fwksched.Endpoint, inputTokens int64, prefixMa
 	info, ok := raw.(*attrprefix.PrefixCacheMatchInfo)
 	if !ok || info == nil || info.BlockSizeTokens() <= 0 {
 		return nonNeg(inputTokens)
+	}
+
+	if info.HasCachedTokens() {
+		cached := nonNeg(int64(info.CachedTokens()))
+		if cached >= inputTokens {
+			return 0
+		}
+		return inputTokens - cached
 	}
 
 	blockSize := int64(info.BlockSizeTokens())
