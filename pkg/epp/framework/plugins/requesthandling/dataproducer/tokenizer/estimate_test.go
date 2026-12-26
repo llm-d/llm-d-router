@@ -1832,6 +1832,67 @@ func TestAudioEstimator_WAVDataURL(t *testing.T) {
 	assert.Equal(t, bare.Prompts[0].MultiModalFeatures[0].Length, dataURL.Prompts[0].MultiModalFeatures[0].Length)
 }
 
+// TestAudioEstimator_AudioURLDataURL asserts an audio_url carrying a data URL
+// takes its duration from the payload, as input_audio does, while a URL the
+// model server fetches still falls back to the default duration.
+func TestAudioEstimator_AudioURLDataURL(t *testing.T) {
+	clip := wavBase64(16000, 1, 48000) // 1.5s
+
+	inline, err := estimateBackend{}.produce(context.Background(), chatInputAudioBody(clip, "wav"))
+	require.NoError(t, err)
+	dataURL, err := estimateBackend{}.produce(context.Background(), chatAudioURLBody("data:audio/wav;base64,"+clip))
+	require.NoError(t, err)
+	remote, err := estimateBackend{}.produce(context.Background(), chatAudioURLBody("https://example.com/speech.wav"))
+	require.NoError(t, err)
+
+	assert.Equal(t, audioTokens(1.5), dataURL.Prompts[0].MultiModalFeatures[0].Length)
+	assert.Equal(t, inline.Prompts[0].MultiModalFeatures[0].Length, dataURL.Prompts[0].MultiModalFeatures[0].Length)
+	assert.Equal(t, audioTokens(defaultAudioDuration), remote.Prompts[0].MultiModalFeatures[0].Length)
+}
+
+// TestAudioEstimator_AudioURLDataURLEdgeCases asserts the data URL forms of an
+// audio_url: a URL that is not base64, malformed or empty falls back to the
+// default duration rather than being sized from the URL text; the scheme and
+// the base64 parameter match in any case; and a non-WAV payload goes through
+// the byte rate.
+func TestAudioEstimator_AudioURLDataURLEdgeCases(t *testing.T) {
+	clip := wavBase64(16000, 1, 48000) // 1.5s
+	for _, tc := range []struct {
+		name string
+		url  string
+		want int
+	}{
+		{"not base64", "data:audio/wav," + strings.Repeat("a", 64000), audioTokens(defaultAudioDuration)},
+		{"no comma", "data:invalid", audioTokens(defaultAudioDuration)},
+		{"empty payload", "data:audio/wav;base64,", audioTokens(defaultAudioDuration)},
+		{"uppercase scheme and base64", "DATA:audio/wav;BASE64," + clip, audioTokens(1.5)},
+		{"mixed case base64", "data:audio/wav;Base64," + clip, audioTokens(1.5)},
+		{"non-WAV uses byte rate", "data:audio/mpeg;base64," + rawAudioBase64(48000), audioTokens(3)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp, err := estimateBackend{}.produce(context.Background(), chatAudioURLBody(tc.url))
+			require.NoError(t, err)
+			require.Len(t, tp.Prompts[0].MultiModalFeatures, 1)
+			assert.Equal(t, tc.want, tp.Prompts[0].MultiModalFeatures[0].Length)
+		})
+	}
+}
+
+// TestAudioEstimator_InputAudioNonBase64DataURL asserts an input_audio payload
+// written as a data URL that is not base64 falls back to the default duration,
+// while an uppercase base64 data URL still resolves to the clip's duration.
+func TestAudioEstimator_InputAudioNonBase64DataURL(t *testing.T) {
+	clip := wavBase64(16000, 1, 48000) // 1.5s
+
+	raw, err := estimateBackend{}.produce(context.Background(), chatInputAudioBody("data:audio/wav,"+strings.Repeat("a", 64000), "wav"))
+	require.NoError(t, err)
+	upper, err := estimateBackend{}.produce(context.Background(), chatInputAudioBody("DATA:audio/wav;BASE64,"+clip, "wav"))
+	require.NoError(t, err)
+
+	assert.Equal(t, audioTokens(defaultAudioDuration), raw.Prompts[0].MultiModalFeatures[0].Length)
+	assert.Equal(t, audioTokens(1.5), upper.Prompts[0].MultiModalFeatures[0].Length)
+}
+
 // TestAudioEstimator_WAVByteRateFromHeader asserts the duration comes from the
 // byte rate the payload declares, not from an assumed one: the same 176400-byte
 // clip is 5.5125s as 16kHz mono and 1s as 44.1kHz 16-bit stereo.
