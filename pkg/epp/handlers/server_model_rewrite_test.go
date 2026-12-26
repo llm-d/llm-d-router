@@ -526,31 +526,38 @@ func TestProcess_SkipsModelNameRewriteForBinaryAndCompressedHTTPResponses(t *tes
 	}
 }
 
-// A JSON response past the session's buffer limit goes to Envoy before its end,
-// so a response that never ends does not stay in the EPP.
-func TestOversizedJSONResponseIsForwardedBeforeItsEnd(t *testing.T) {
+// A JSON response too large for the session to hold back goes to Envoy before
+// its end, so a response that never ends does not stay in the EPP.
+func TestLargeJSONResponseIsForwardedBeforeItsEnd(t *testing.T) {
 	const head = `{"model":"` + modelRewriteTarget + `","data":["`
 	chunk := bytes.Repeat([]byte("x"), 1<<20)
-	reqs := append([]*extProcPb.ProcessingRequest{
-		newRequestHeaders(map[string]string{":path": "/v1/chat/completions", "content-type": "application/json"}),
-		{Request: &extProcPb.ProcessingRequest_RequestBody{
-			RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"llama","messages":[{"role":"user","content":"hi"}]}`), EndOfStream: true},
-		}},
-		{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
-			ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
-				{Key: ":status", RawValue: []byte("200")},
-				{Key: "content-type", RawValue: []byte("application/json")},
-			}}},
-		}},
-		modelRewriteResponseBody([]byte(head), false),
-	}, slices.Repeat([]*extProcPb.ProcessingRequest{modelRewriteResponseBody(chunk, false)}, engine.DefaultMaxRequestBodySize/len(chunk)+1)...)
-	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
-	server := newTestStreamingServer(engine.Dependencies{
-		Director:       &modelRewriteDirector{},
-		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-	})
-	require.NoError(t, server.Process(srv))
+	for name, chunks := range map[string]int{
+		"buffered_for_the_parser": 1,
+		"over_the_buffer_limit":   engine.DefaultMaxRequestBodySize/len(chunk) + 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			reqs := append([]*extProcPb.ProcessingRequest{
+				newRequestHeaders(map[string]string{":path": "/v1/chat/completions", "content-type": "application/json"}),
+				{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"llama","messages":[{"role":"user","content":"hi"}]}`), EndOfStream: true},
+				}},
+				{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+					ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+						{Key: ":status", RawValue: []byte("200")},
+						{Key: "content-type", RawValue: []byte("application/json")},
+					}}},
+				}},
+				modelRewriteResponseBody([]byte(head), false),
+			}, slices.Repeat([]*extProcPb.ProcessingRequest{modelRewriteResponseBody(chunk, false)}, chunks)...)
+			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       &modelRewriteDirector{},
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+			})
+			require.NoError(t, server.Process(srv))
 
-	want := append([]byte(`{"model":"`+modelRewriteIncoming+`","data":["`), bytes.Repeat([]byte("x"), engine.DefaultMaxRequestBodySize+len(chunk))...)
-	require.True(t, bytes.Equal(want, forwardedBody(srv.sentResponses)), "Envoy did not receive every byte the pod sent")
+			want := append([]byte(`{"model":"`+modelRewriteIncoming+`","data":["`), bytes.Repeat([]byte("x"), chunks*len(chunk))...)
+			require.True(t, bytes.Equal(want, forwardedBody(srv.sentResponses)), "Envoy did not receive every byte the pod sent")
+		})
+	}
 }

@@ -457,28 +457,52 @@ func (r *modelNameRewriter) replace(body, from, to []byte) ([]byte, bool) {
 	}
 }
 
-// maxBufferedResponseBytes caps the bytes a session holds of a response that is
-// not streamed.
-const maxBufferedResponseBytes = DefaultMaxRequestBodySize
+const (
+	// heldResponseBytes is the size up to which the session returns a response
+	// that is not streamed in one piece, at its end.
+	heldResponseBytes = 64 << 10
+
+	// maxBufferedResponseBytes caps the bytes the session buffers of a response
+	// that is not streamed.
+	maxBufferedResponseBytes = DefaultMaxRequestBodySize
+)
+
+// recordResponseProcessing adds the time since start to the response processing
+// time. The first bytes of a response that was held count from its headers.
+func (s *Session) recordResponseProcessing(start time.Time, held bool) {
+	if held && !s.responseHeadersReceivedAt.IsZero() {
+		s.responseProcessingDuration = time.Since(s.responseHeadersReceivedAt)
+		return
+	}
+	s.responseProcessingDuration += time.Since(start)
+}
 
 // forwardOversizedResponse returns the bytes of a response that exceeds
-// maxBufferedResponseBytes: the buffered ones first, then each chunk as it
-// arrives. The adapter has passed the response status on by then, so the
-// session cannot answer with an error. The model name is still rewritten. The
-// parser sees no body, and the usage of a JSON body is salvaged.
+// maxBufferedResponseBytes as they arrive, without buffering them. The adapter
+// has passed the response status on by then, so the session cannot answer with
+// an error. The model name is still rewritten. The parser sees no body, and the
+// usage of a JSON body is salvaged.
 func (s *Session) forwardOversizedResponse(ctx context.Context, chunk []byte, endOfStream bool) []byte {
 	start := time.Now()
 	first := s.ResponseSize == 0
+	held := first && len(s.respBody) <= heldResponseBytes
 	if first {
 		metrics.RecordOversizedResponse()
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("forwarding an oversized response without parsing it", "limit", maxBufferedResponseBytes)
 		if ct := s.Response.Headers[reqcommon.HeaderContentType]; ct == "" || isModelNameRewritableContentType(ct) {
 			s.sseSalvage = newUsageSalvager(s.Parser)
 		}
-		if len(s.respBody) > 0 {
+	}
+	if len(s.respBody) > 0 {
+		if held {
 			chunk = append(s.respBody, chunk...)
-			s.respBody = nil
+		} else {
+			s.ResponseSize += len(s.respBody)
+			if s.sseSalvage != nil {
+				s.sseSalvage.feed(s.respBody)
+			}
 		}
+		s.respBody = nil
 	}
 	s.ResponseSize += len(chunk)
 	s.observeToolCallingResponse(chunk, endOfStream, false)
@@ -496,14 +520,7 @@ func (s *Session) forwardOversizedResponse(ctx context.Context, chunk []byte, en
 		s.handleResponseBodyAt(ctx, nil, true, start)
 	}
 	out := s.rewriteStreamedModelName(chunk, endOfStream)
-	if first && s.modelRewriter != nil {
-		s.modelRewriter.buf = nil // sized for the buffered bytes
-	}
-	if first && !s.responseHeadersReceivedAt.IsZero() {
-		s.responseProcessingDuration = time.Since(s.responseHeadersReceivedAt)
-	} else {
-		s.responseProcessingDuration += time.Since(start)
-	}
+	s.recordResponseProcessing(start, held)
 	return out
 }
 

@@ -240,9 +240,10 @@ type BodyMode int
 
 const (
 	BodyModeStream BodyMode = iota // process each chunk (SSE, gRPC)
-	// BodyModeBuffer means the session buffers chunks until endOfStream, or
-	// until they exceed maxBufferedResponseBytes: it then returns the buffered
-	// bytes and each later chunk. The adapter withholds output until the session
+	// BodyModeBuffer means the session returns a response of up to
+	// heldResponseBytes at endOfStream, in one piece. A larger one it returns
+	// as it arrives, and it buffers up to maxBufferedResponseBytes of it to
+	// parse at endOfStream. The adapter withholds output until the session
 	// returns it only when LengthChanges is true.
 	BodyModeBuffer
 	BodyModeOpaque // forward with no copy and no parse
@@ -1399,9 +1400,23 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 		if s.ResponseSize+len(s.respBody)+len(chunk) > maxBufferedResponseBytes {
 			return s.forwardOversizedResponse(ctx, chunk, endOfStream), s.Response.DynamicMetadata
 		}
+		held := len(s.respBody) <= heldResponseBytes
 		if !endOfStream {
 			s.respBody = append(s.respBody, chunk...)
-			return nil, nil
+			if len(s.respBody) <= heldResponseBytes {
+				return nil, nil
+			}
+			start := time.Now()
+			if held {
+				chunk = s.respBody
+				if s.canRewriteResponseModelName() {
+					// The rewrite can change bytes in place, and the parser needs them as they came.
+					chunk = bytes.Clone(chunk)
+				}
+			}
+			out := s.rewriteStreamedModelName(chunk, false)
+			s.recordResponseProcessing(start, held)
+			return out, nil
 		}
 		body := chunk
 		if len(s.respBody) > 0 {
@@ -1414,12 +1429,12 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 		s.ResponseCompleteTimestamp = start
 		s.observeToolCallingResponse(body, true, false)
 		s.handleResponseBodyAt(ctx, body, true, start)
-		body, _ = s.rewriteModelName(body)
-		if s.responseHeadersReceivedAt.IsZero() {
-			s.responseProcessingDuration += time.Since(start)
+		if held {
+			body, _ = s.rewriteModelName(body)
 		} else {
-			s.responseProcessingDuration = time.Since(s.responseHeadersReceivedAt)
+			body = s.rewriteStreamedModelName(chunk, true)
 		}
+		s.recordResponseProcessing(start, held)
 		return body, s.Response.DynamicMetadata
 	}
 }

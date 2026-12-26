@@ -1802,8 +1802,146 @@ func TestSessionOnResponseBodyChunk_ModesAndTrailers(t *testing.T) {
 	})
 }
 
-// A response that is not streamed is buffered up to maxBufferedResponseBytes.
-// Past that the session returns it without waiting for its end.
+// A response that is not streamed comes back in one piece up to
+// heldResponseBytes, and as it arrives past that. The parser sees the same body
+// either way.
+func TestSessionOnResponseBodyChunk_HeldResponse(t *testing.T) {
+	t.Parallel()
+	response := func(size, modelAt int) []byte {
+		const head, model, tail = `{"object":"text_completion","pad":"`, `","model":"pod-model","pad2":"`,
+			`","choices":[{"index":0,"text":"done","finish_reason":"stop"}],"usage":{"prompt_tokens":11,"total_tokens":111,"completion_tokens":100}}`
+		before := modelAt - len(head) - len(`","`)
+		after := size - len(head) - before - len(model) - len(tail)
+		return []byte(head + strings.Repeat("a", before) + model + strings.Repeat("b", after) + tail)
+	}
+	// run returns the session, the number of calls that returned bytes before the
+	// end of the response, and all bytes returned.
+	run := func(t *testing.T, incoming string, body []byte, chunkSize int) (sess *Session, early int, got []byte) {
+		ctx := t.Context()
+		sess = NewSession(ctx, SessionDeps{Director: &recordingSessionDirector{}, ParserRegistry: newTestParserRegistry()})
+		sess.IncomingModelName, sess.TargetModelName = incoming, "pod-model"
+		sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+			StatusCode: http.StatusOK,
+			Headers:    map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+		})
+		for chunk := range slices.Chunk(bytes.Clone(body), chunkSize) {
+			out, _ := sess.OnResponseBodyChunk(ctx, chunk, false)
+			if len(out) > 0 {
+				early++
+			}
+			got = append(got, out...)
+		}
+		assert.True(t, bytes.Equal(body, sess.respBody), "the parser does not get the body as the pod sent it")
+		out, _ := sess.OnResponseBodyChunk(ctx, nil, true)
+		return sess, early, append(got, out...)
+	}
+
+	const chunkSize = 1 << 10
+	tests := []struct {
+		name      string
+		incoming  string
+		size      int
+		modelAt   int
+		wantEarly int
+	}{
+		{name: "at_the_limit", incoming: "client-model", size: heldResponseBytes, modelAt: 100},
+		{name: "one_byte_over", incoming: "client-model", size: heldResponseBytes + 1, modelAt: 100, wantEarly: 1},
+		{name: "name_in_the_held_bytes", incoming: "client-model", size: 3 * heldResponseBytes, modelAt: 100, wantEarly: 128},
+		{name: "name_across_the_limit", incoming: "client-model", size: 3 * heldResponseBytes, modelAt: heldResponseBytes + chunkSize - 5, wantEarly: 128},
+		{name: "name_across_later_chunks", incoming: "client-model", size: 3 * heldResponseBytes, modelAt: 2*heldResponseBytes - 5, wantEarly: 128},
+		{name: "name_of_the_same_length", incoming: "lora-name", size: 3 * heldResponseBytes, modelAt: 100, wantEarly: 128},
+		{name: "same_length_across_the_limit", incoming: "lora-name", size: 3 * heldResponseBytes, modelAt: heldResponseBytes + chunkSize - 5, wantEarly: 128},
+		{name: "name_unchanged", incoming: "pod-model", size: 3 * heldResponseBytes, modelAt: 100, wantEarly: 128},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := response(tc.size, tc.modelAt)
+			require.Len(t, body, tc.size)
+
+			sess, early, got := run(t, tc.incoming, body, chunkSize)
+			assert.Equal(t, tc.wantEarly, early)
+			want := bytes.ReplaceAll(body, []byte(`"model":"pod-model"`), []byte(`"model":"`+tc.incoming+`"`))
+			assert.True(t, bytes.Equal(want, got), "the client did not get the body with the model name replaced")
+
+			whole, _, _ := run(t, tc.incoming, body, tc.size)
+			assert.Equal(t, fwkrequest.Usage{PromptTokens: 11, TotalTokens: 111, CompletionTokens: 100}, sess.Usage)
+			require.NotNil(t, sess.Completion)
+			assert.Equal(t, whole.Completion, sess.Completion)
+			assert.Equal(t, tc.size, sess.ResponseSize)
+			assert.True(t, sess.ResponseComplete())
+			assert.Equal(t, []bool{true}, sess.deps.Director.(*recordingSessionDirector).bodyCalls)
+		})
+	}
+}
+
+// A large response that breaks off inside a model name still returns every byte.
+func TestSessionOnResponseBodyChunk_LargeResponseBreaksOff(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{Director: &recordingSessionDirector{}, ParserRegistry: newTestParserRegistry()})
+	sess.IncomingModelName, sess.TargetModelName = "client-model", "pod-model"
+	sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+		StatusCode: http.StatusOK,
+		Headers:    map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+	})
+	body := `{"pad":"` + strings.Repeat("a", heldResponseBytes) + `","model":"pod-`
+
+	first, _ := sess.OnResponseBodyChunk(ctx, []byte(body), false)
+	assert.Equal(t, strings.TrimSuffix(body, `"model":"pod-`), string(first))
+	rest, _ := sess.OnResponseBodyChunk(ctx, nil, true)
+	assert.Equal(t, `"model":"pod-`, string(rest))
+}
+
+// One chunk can end the hold and cross maxBufferedResponseBytes.
+func TestSessionOnResponseBodyChunk_OversizedChunkAfterHeldBytes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{Director: &recordingSessionDirector{}, ParserRegistry: newTestParserRegistry()})
+	sess.IncomingModelName, sess.TargetModelName = "client-model", "pod-model"
+	sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+		StatusCode: http.StatusOK,
+		Headers:    map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+	})
+	held, _ := sess.OnResponseBodyChunk(ctx, []byte(`{"model":"pod-`), false)
+	assert.Empty(t, held)
+
+	chunk := append([]byte(`model","data":[`), bytes.Repeat([]byte("1"), maxBufferedResponseBytes)...)
+	want := append([]byte(`{"model":"client-model","data":[`), chunk[len(`model","data":[`):]...)
+	got, _ := sess.OnResponseBodyChunk(ctx, chunk, false)
+	assert.True(t, bytes.Equal(want, got), "the session dropped or repeated the held bytes")
+	assert.Equal(t, len(`{"model":"pod-`)+len(chunk), sess.ResponseSize)
+}
+
+// The time a response is held back counts as processing time. Once the session
+// returns it as it arrives, waiting for the pod no longer does.
+func TestSessionOnResponseBodyChunk_ProcessingTime(t *testing.T) {
+	for name, tc := range map[string]struct {
+		chunk int
+		want  time.Duration
+	}{
+		"held_to_the_end":  {chunk: heldResponseBytes / 4, want: 4 * time.Second},
+		"returned_earlier": {chunk: heldResponseBytes * 3 / 4, want: 2 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				sess := NewSession(ctx, SessionDeps{Director: &recordingSessionDirector{}, ParserRegistry: newTestParserRegistry()})
+				sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+					StatusCode: http.StatusOK,
+					Headers:    map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+				})
+				for i := range 4 {
+					time.Sleep(time.Second)
+					sess.OnResponseBodyChunk(ctx, bytes.Repeat([]byte("1"), tc.chunk), i == 3)
+				}
+				assert.Equal(t, tc.want, sess.responseProcessingDuration)
+			})
+		})
+	}
+}
+
+// Past maxBufferedResponseBytes the session drops the copy for the parser.
 func TestSessionOnResponseBodyChunk_OversizedBuffer(t *testing.T) {
 	t.Parallel()
 	const usage = `],"usage":{"prompt_tokens":11,"total_tokens":111,"completion_tokens":100}}`
@@ -1852,15 +1990,17 @@ func TestSessionOnResponseBodyChunk_OversizedBuffer(t *testing.T) {
 			require.Equal(t, BodyModeBuffer, action.BodyMode)
 
 			buffered := append([]byte(tc.head), bytes.Repeat([]byte("1"), maxBufferedResponseBytes-len(tc.head))...)
+			var got []byte
 			for chunk := range slices.Chunk(buffered, 1<<20) {
 				out, _ := sess.OnResponseBodyChunk(ctx, chunk, false)
-				require.Empty(t, out)
+				got = append(got, out...)
 			}
+			assert.Len(t, sess.respBody, maxBufferedResponseBytes)
 
-			got, _ := sess.OnResponseBodyChunk(ctx, []byte("2"), false)
-			got = bytes.Clone(got)
+			out, _ := sess.OnResponseBodyChunk(ctx, []byte("2"), false)
+			got = append(got, out...)
 			assert.Empty(t, sess.respBody)
-			out, _ := sess.OnResponseBodyChunk(ctx, []byte("3"), false)
+			out, _ = sess.OnResponseBodyChunk(ctx, []byte("3"), false)
 			assert.Equal(t, "3", string(out))
 			assert.Empty(t, director.bodyCalls)
 

@@ -504,7 +504,7 @@ These metrics are owned by EPP request and response processing instrumentation.
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_request_processing_duration_seconds` | Histogram | `api_surface` | Time from request receipt until the request body has been handled. Includes admission control, so with flow control enabled this covers queue wait; `llm_d_epp_flow_control_request_queue_duration_seconds` separates it out. |
-| `llm_d_epp_response_processing_duration_seconds` | Histogram | `api_surface` | Sum of the per-chunk handler slices for a streamed response, so model server generation time between chunks is excluded. For a non-streaming response, the interval from response headers to completion. |
+| `llm_d_epp_response_processing_duration_seconds` | Histogram | `api_surface` | Sum of the per-chunk handler slices for a streamed response, so model server generation time between chunks is excluded. For a non-streaming response of up to 64 KiB, the interval from response headers to completion. For a larger one, the interval from response headers until the EPP returns the first bytes, plus the handler slices of the later chunks. |
 
 Request processing observations include parsing and admission failures. Response processing
 observations include interrupted streams that reached the response phase.
