@@ -54,12 +54,29 @@ type passthroughBackend struct{}
 
 func (passthroughBackend) produce(_ context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
 	if body.Generate != nil && len(body.Generate.TokenIDs) > 0 {
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
+		return dropTruncatedTokens(body, &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
 			TokenIDs:           body.Generate.TokenIDs,
 			MultiModalFeatures: convertMMFeaturesToUpstream(body.Generate.Features),
-		}}}, nil
+		}}})
 	}
 	return nil, errUnsupportedBody
+}
+
+// dropTruncatedTokens drops the token IDs of tp when truncate_prompt_tokens is
+// set: vLLM truncates the prompt, and only a render of the whole request yields
+// the tokens it keeps. The multimodal features and prompt boundaries are kept so
+// consumers still see the media items of each prompt.
+func dropTruncatedTokens(body *fwkrequest.InferenceRequestBody, tp *fwkrequest.TokenizedRequest) (*fwkrequest.TokenizedRequest, error) {
+	if !hasTruncatePromptTokens(body) {
+		return tp, nil
+	}
+	if !hasMultiModalFeatures(tp) {
+		return nil, errUnsupportedBody
+	}
+	for i := range tp.Prompts {
+		tp.Prompts[i].TokenIDs = nil
+	}
+	return tp, nil
 }
 
 // timeoutAware is implemented by backends (and the tokenizers they wrap) whose
@@ -184,11 +201,15 @@ func (b renderBackend) produce(ctx context.Context, body *fwkrequest.InferenceRe
 			MultiModalFeatures: convertMMFeaturesToUpstream(mmFeatures),
 		}}}, nil
 	case body.Generate != nil && len(body.Generate.TokenIDs) > 0:
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
+		return dropTruncatedTokens(body, &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
 			TokenIDs:           body.Generate.TokenIDs,
 			MultiModalFeatures: convertMMFeaturesToUpstream(body.Generate.Features),
-		}}}, nil
+		}}})
 	case body.Generate != nil && body.Generate.Text != "":
+		// Render gets only the text, so it cannot truncate the prompt.
+		if hasTruncatePromptTokens(body) {
+			return nil, errUnsupportedBody
+		}
 		tokenIDs, _, err := b.tk.Render(ctx, fwkrequest.PayloadMap{"model": b.modelName, "prompt": body.Generate.Text})
 		if err != nil {
 			return nil, fmt.Errorf("tokenization failed: %w", err)
@@ -318,6 +339,9 @@ func (b renderBackend) renderCompletions(ctx context.Context, body *fwkrequest.I
 	// Native gRPC text has no HTTP envelope. Keep its compatibility path
 	// separate from native HTTP rendering; tokenized gRPC bypasses Produce.
 	if _, ok := payload.(fwkrequest.PayloadProto); ok {
+		if hasTruncatePromptTokens(body) {
+			return nil, errUnsupportedBody
+		}
 		payload = fwkrequest.PayloadMap{"model": b.modelName, "prompt": body.Completions.Prompt.PlainText()}
 	}
 	allTokenIDs, _, err := b.tk.Render(ctx, payload)
