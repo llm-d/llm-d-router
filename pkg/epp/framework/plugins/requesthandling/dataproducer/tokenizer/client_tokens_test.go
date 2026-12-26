@@ -21,11 +21,15 @@ import (
 	"encoding/json"
 	"maps"
 	"math"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -541,4 +545,84 @@ func TestProduce_ClientPromptTokenIDsFallsBackToBackend(t *testing.T) {
 			assert.Equal(t, backendTokens, req.Body.TokenizedRequest.Prompts[0].TokenIDs)
 		})
 	}
+}
+
+// A generate request with content_parts holds one token per media item. With
+// the Coordinator's spans header every backend must return what it returns for
+// the same prompt sent expanded with features.
+func TestProduce_ExpandsPlaceholderSpans(t *testing.T) {
+	backends := map[string]*Plugin{
+		BackendVLLM:        newTestPlugin(failingTokenizer(t)),
+		BackendEstimate:    {backend: estimateBackend{}, backendName: BackendEstimate},
+		BackendPassthrough: {backend: passthroughBackend{}, backendName: BackendPassthrough},
+	}
+	features := &tokenization.MultiModalFeatures{
+		MMHashes:       map[string][]string{"image": {"h-img"}, "audio": {"h-aud"}},
+		MMPlaceholders: map[string][]kvblock.PlaceholderRange{"image": {{Offset: 1, Length: 3}}, "audio": {{Offset: 5, Length: 2}}},
+	}
+	var logs strings.Builder
+	ctx := log.IntoContext(context.Background(), logging.NewTestLoggerWithWriter(&logs))
+	contentParts := fwkrequest.PayloadMap{"content_parts": []any{map[string]any{"type": "image_url"}, map[string]any{"type": "audio_url"}}}
+	produceWithPayload := func(t *testing.T, p *Plugin, payload fwkrequest.RequestPayload, spans string, ids []uint32, features *tokenization.MultiModalFeatures) *fwkrequest.TokenizedRequest {
+		t.Helper()
+		logs.Reset()
+		req := &scheduling.InferenceRequest{
+			Headers: map[string]string{reqcommon.MMPlaceholderSpansHeaderKey: spans},
+			Body: &fwkrequest.InferenceRequestBody{Payload: payload, Generate: &fwkrequest.GenerateRequest{
+				TokenIDs: ids, Features: features, CacheSalt: "tenant-a",
+			}},
+		}
+		require.NoError(t, p.Produce(ctx, req, nil))
+		require.NotNil(t, req.Body.TokenizedRequest)
+		return req.Body.TokenizedRequest
+	}
+	produce := func(t *testing.T, p *Plugin, spans string, ids []uint32, features *tokenization.MultiModalFeatures) *fwkrequest.TokenizedRequest {
+		t.Helper()
+		return produceWithPayload(t, p, contentParts, spans, ids, features)
+	}
+	collapsed, expanded := []uint32{1, 9, 7, 8, 2}, []uint32{1, 9, 9, 9, 7, 8, 8, 2}
+	for name, p := range backends {
+		t.Run(name, func(t *testing.T) {
+			got := produce(t, p, "1:3:image:h-img,3:2:audio:h-aud", collapsed, nil)
+			assert.Equal(t, produce(t, p, "", expanded, features), got)
+			assert.Len(t, got.Prompts[0].MultiModalFeatures, 2)
+			assert.Equal(t, "tenant-a", got.CacheSalt)
+		})
+	}
+
+	p := backends[BackendVLLM]
+	for name, spans := range map[string]string{
+		"malformed":         "1:3:image",
+		"outside_token_ids": "5:3:image:h-img",
+		"over_the_cap":      "1:" + strconv.Itoa(maxEstimatedPromptTokens) + ":image:h-img",
+	} {
+		t.Run(name+"_is_ignored", func(t *testing.T) {
+			want := produce(t, p, "", collapsed, nil)
+			assert.NotContains(t, logs.String(), reqcommon.MMPlaceholderSpansHeaderKey)
+			assert.Equal(t, want, produce(t, p, spans, collapsed, nil))
+			assert.Equal(t, 1, strings.Count(logs.String(), "ignoring "+reqcommon.MMPlaceholderSpansHeaderKey))
+		})
+	}
+	// Only a body with content_parts holds collapsed spans.
+	for name, payload := range map[string]fwkrequest.RequestPayload{
+		"vllm_token_ids":      fwkrequest.PayloadMap{"token_ids": []any{1.0, 9.0, 7.0, 8.0, 2.0}},
+		"empty_content_parts": fwkrequest.PayloadMap{"content_parts": []any{}},
+		"sglang_input_ids":    fwkrequest.RawPayload(`{"input_ids":[1,9,7,8,2]}`),
+	} {
+		t.Run(name+"_ignores_the_header", func(t *testing.T) {
+			got := produceWithPayload(t, p, payload, "1:3:image:h-img,3:2:audio:h-aud", collapsed, nil)
+			assert.Equal(t, collapsed, got.Prompts[0].TokenIDs)
+			assert.Empty(t, got.Prompts[0].MultiModalFeatures)
+		})
+	}
+	t.Run("wire_features_win", func(t *testing.T) {
+		assert.Equal(t, produce(t, p, "", expanded, features), produce(t, p, "1:3:image:other", expanded, features))
+	})
+	t.Run("other_apis_ignore_the_header", func(t *testing.T) {
+		plain, withHeader := chatRequest(), chatRequest()
+		withHeader.Headers = map[string]string{reqcommon.MMPlaceholderSpansHeaderKey: "0:3:image:h-img"}
+		require.NoError(t, backends[BackendEstimate].Produce(ctx, plain, nil))
+		require.NoError(t, backends[BackendEstimate].Produce(ctx, withHeader, nil))
+		assert.Equal(t, plain.Body.TokenizedRequest, withHeader.Body.TokenizedRequest)
+	})
 }

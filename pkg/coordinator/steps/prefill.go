@@ -127,7 +127,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		return s.executeSGLangHTTP(ctx, logger, reqCtx, body)
 	}
 	format := resolveFormat(s.workerFormat, reqCtx.OriginalPath)
-	body, err := s.buildPrefillBody(ctx, reqCtx, format)
+	body, spans, err := s.buildPrefillBody(ctx, reqCtx, format)
 	if err != nil {
 		return fmt.Errorf("prefill: %w", err)
 	}
@@ -140,13 +140,17 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending request", "path", path)
 
+	headers := gatewayHeaders(reqCtx, gateway.PhasePrefill)
+	if len(spans) > 0 {
+		setMMPlaceholderSpans(logger, s.gwClient, headers, spans)
+	}
 	resp, err := postToGateway(withPrefillPreTokenizedPrompt(ctx, s.gwClient, reqCtx, body), logger, s.gwClient, gatewayRequest{
 		logMsg:   "request body",
 		step:     PrefillStepName,
 		upstream: coordmetrics.UpstreamPrefill,
 		path:     path,
 		body:     bodySegments,
-		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
+		headers:  headers,
 	})
 	if err != nil {
 		var upstream *pipeline.UpstreamError
@@ -408,10 +412,10 @@ func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, k
 	}
 }
 
-func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.RequestContext, format reqcommon.APIType) (map[string]any, error) {
+func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.RequestContext, format reqcommon.APIType) (map[string]any, []reqcommon.MMPlaceholderSpan, error) {
 	ecParams, err := s.ec.PreparePrefillECParams(ctx, reqCtx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	kvParams := s.kv.PreparePrefillKVParams(ctx, reqCtx)
 
@@ -426,7 +430,7 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 		if len(ecParams) > 0 {
 			body[reqcommon.FieldECTransferParams] = ecParams
 		}
-		return body, nil
+		return body, nil, nil
 
 	case reqcommon.APITypeCompletions:
 		prompt := reqCtx.Body["prompt"]
@@ -446,7 +450,7 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 		if len(ecParams) > 0 {
 			body[reqcommon.FieldECTransferParams] = ecParams
 		}
-		return body, nil
+		return body, nil, nil
 
 	case reqcommon.APITypeVLLMGenerate:
 		body := map[string]any{
@@ -460,28 +464,29 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
 		reqcommon.CapSingleToken(body, format)
-		if err := s.applyGenerateMMInputs(ctx, reqCtx, ecParams, body); err != nil {
-			return nil, err
+		spans, err := s.applyGenerateMMInputs(ctx, reqCtx, ecParams, body)
+		if err != nil {
+			return nil, nil, err
 		}
 		if len(ecParams) > 0 {
 			body[reqcommon.FieldECTransferParams] = ecParams
 		}
-		return body, nil
+		return body, spans, nil
 
 	default:
 		// resolveFormat above never returns anything but the formats handled
 		// here, so this case is unreachable unless resolveFormat's contract
 		// changes.
-		return nil, unreachableFormatError(format)
+		return nil, nil, unreachableFormatError(format)
 	}
 }
 
 // applyGenerateMMInputs sets the multimodal input on a generate prefill body:
 // features when the entries carry tensors, or when the tensors were omitted but
 // every entry has mm_metadata and EC coverage; otherwise the client's media as
-// content_parts with the collapsed token_ids. The two forms are exclusive on
-// the wire; see docs/communication.md stage 5.
-func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipeline.RequestContext, ecParams map[string]any, body map[string]any) error {
+// content_parts with the collapsed token_ids, whose spans it returns. The two
+// forms are exclusive on the wire; see docs/communication.md stage 5.
+func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipeline.RequestContext, ecParams map[string]any, body map[string]any) ([]reqcommon.MMPlaceholderSpan, error) {
 	entries := reqCtx.MultimodalEntries
 	if reqCtx.MMPayload == "" {
 		// The only consumer of the per-entry mm_metadata/kwargs_data choice;
@@ -490,26 +495,26 @@ func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipelin
 		if features := buildPrefillMMFeatures(entries, ecParams); features != nil {
 			body["features"] = features
 		}
-		return nil
+		return nil, nil
 	}
 	withMetadata, err := entriesWithECMetadata(entries, ecParams)
 	if err == nil {
 		body["features"] = buildPrefillMMFeatures(withMetadata, ecParams)
-		return nil
+		return nil, nil
 	}
 	log.FromContext(ctx).WithName(PrefillStepName).V(logutil.DEFAULT).Info(
 		"cannot send features with mm_metadata; sending media as content_parts", "reason", err.Error())
-	tokenIDs, err := collapsePlaceholders(reqCtx.TokenIDs, entries)
+	tokenIDs, spans, err := collapsePlaceholders(reqCtx.TokenIDs, entries)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	parts, err := generateContentParts(reqCtx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	body["token_ids"] = tokenIDs
 	body["content_parts"] = parts
-	return nil
+	return spans, nil
 }
 
 type prefillResponse struct {

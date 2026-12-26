@@ -51,19 +51,24 @@ type MMPlaceholderSpan struct {
 
 // FormatMMPlaceholderSpans encodes spans as the header value: comma-separated
 // collapsed_offset:expanded_length:modality:hash entries in prompt order. It
-// rejects a hash that HTTP would not deliver unchanged: one that ends in a
-// space or tab, which readers trim, or holds a control character.
-func FormatMMPlaceholderSpans(spans []MMPlaceholderSpan) (string, error) {
-	size := 0
+// rejects an empty modality or hash, one with a separator, and a hash that HTTP
+// would not deliver unchanged: one that ends in a space or tab, which readers
+// trim, or holds a control character. A value longer than maxBytes is rejected
+// before anything is allocated for it.
+func FormatMMPlaceholderSpans(spans []MMPlaceholderSpan, maxBytes int) (string, error) {
+	size := max(len(spans)-1, 0) // commas
 	for i, s := range spans {
-		if strings.ContainsAny(string(s.Modality), ":,") || strings.Contains(s.Hash, ",") {
-			return "", fmt.Errorf("span %d: modality %q or hash %q holds a separator", i, s.Modality, s.Hash)
+		size += 3 + decimalLen(s.CollapsedOffset) + decimalLen(s.ExpandedLength) + len(s.Modality) + len(s.Hash)
+		if size > maxBytes {
+			return "", fmt.Errorf("%d spans need more than %d bytes", len(spans), maxBytes)
+		}
+		// The hash can be a client's uuid: keep its value out of the logs.
+		if s.Modality == "" || s.Hash == "" || strings.ContainsAny(string(s.Modality), ":,") || strings.Contains(s.Hash, ",") {
+			return "", fmt.Errorf("span %d: the modality or hash is empty or holds a separator", i)
 		}
 		if strings.HasSuffix(s.Hash, " ") || strings.HasSuffix(s.Hash, "\t") || !httpguts.ValidHeaderFieldValue(s.Hash) {
-			return "", fmt.Errorf("span %d: hash %q cannot be sent in a header unchanged", i, s.Hash)
+			return "", fmt.Errorf("span %d: the hash cannot be sent in a header unchanged", i)
 		}
-		// Room for four separators and two numbers of up to 10 digits.
-		size += 24 + len(s.Modality) + len(s.Hash)
 	}
 	var b strings.Builder
 	b.Grow(size)
@@ -81,6 +86,15 @@ func FormatMMPlaceholderSpans(spans []MMPlaceholderSpan) (string, error) {
 		b.WriteString(s.Hash)
 	}
 	return b.String(), nil
+}
+
+// decimalLen returns the length of n in decimal digits. n is not negative.
+func decimalLen(n int) int {
+	digits := 1
+	for ; n >= 10; n /= 10 {
+		digits++
+	}
+	return digits
 }
 
 // ParseMMPlaceholderSpans decodes a header value for a request whose
@@ -132,4 +146,27 @@ func ParseMMPlaceholderSpans(value string, collapsedLen, maxExpanded int) ([]MMP
 		spans = append(spans, MMPlaceholderSpan{CollapsedOffset: offset, ExpandedLength: length, Modality: Modality(modality), Hash: hash})
 	}
 	return spans, nil
+}
+
+// ExpandMMPlaceholderSpans returns the prompt that collapsed stands for: the
+// token of each span repeated ExpandedLength times, and one feature per span
+// at its place in the expanded prompt. spans come from ParseMMPlaceholderSpans
+// for a prompt of len(collapsed) tokens.
+func ExpandMMPlaceholderSpans(collapsed []uint32, spans []MMPlaceholderSpan) PromptTokens {
+	expanded := len(collapsed)
+	for _, s := range spans {
+		expanded += s.ExpandedLength - 1
+	}
+	tokenIDs := make([]uint32, 0, expanded)
+	features := make([]MultiModalFeature, len(spans))
+	pos := 0
+	for i, s := range spans {
+		tokenIDs = append(tokenIDs, collapsed[pos:s.CollapsedOffset]...)
+		features[i] = MultiModalFeature{Modality: s.Modality, Hash: s.Hash, Offset: len(tokenIDs), Length: s.ExpandedLength}
+		for range s.ExpandedLength {
+			tokenIDs = append(tokenIDs, collapsed[s.CollapsedOffset])
+		}
+		pos = s.CollapsedOffset + 1
+	}
+	return PromptTokens{TokenIDs: append(tokenIDs, collapsed[pos:]...), MultiModalFeatures: features}
 }

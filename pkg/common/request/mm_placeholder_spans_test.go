@@ -31,7 +31,7 @@ func TestMMPlaceholderSpansRoundTrip(t *testing.T) {
 		{CollapsedOffset: 3, ExpandedLength: 4096, Modality: ModalityImage, Hash: "9f2c"},
 		{CollapsedOffset: 7, ExpandedLength: 1, Modality: ModalityAudio, Hash: "uuid:a:b"},
 	}
-	value, err := FormatMMPlaceholderSpans(spans)
+	value, err := FormatMMPlaceholderSpans(spans, 100)
 	require.NoError(t, err)
 	assert.Equal(t, "3:4096:image:9f2c,7:1:audio:uuid:a:b", value)
 
@@ -40,13 +40,30 @@ func TestMMPlaceholderSpansRoundTrip(t *testing.T) {
 	assert.Equal(t, spans, got)
 }
 
+func TestFormatMMPlaceholderSpansLimit(t *testing.T) {
+	spans := []MMPlaceholderSpan{
+		{CollapsedOffset: 9, ExpandedLength: 10, Modality: ModalityImage, Hash: "h0"},
+		{CollapsedOffset: 1234, ExpandedLength: 99999, Modality: ModalityAudio, Hash: "h1"},
+	}
+	const want = "9:10:image:h0,1234:99999:audio:h1"
+	value, err := FormatMMPlaceholderSpans(spans, len(want))
+	require.NoError(t, err)
+	assert.Equal(t, want, value)
+	_, err = FormatMMPlaceholderSpans(spans, len(want)-1)
+	require.EqualError(t, err, "2 spans need more than 32 bytes")
+
+	value, err = FormatMMPlaceholderSpans(nil, 0)
+	require.NoError(t, err)
+	assert.Empty(t, value)
+}
+
 // The reader of the header gets every hash as the render step returned it.
 func TestMMPlaceholderSpansHTTPRoundTrip(t *testing.T) {
 	spans := []MMPlaceholderSpan{
 		{CollapsedOffset: 0, ExpandedLength: 2, Modality: ModalityImage, Hash: " frame 1"},
 		{CollapsedOffset: 1, ExpandedLength: 3, Modality: ModalityVideo, Hash: "frame\t2 é"},
 	}
-	value, err := FormatMMPlaceholderSpans(spans)
+	value, err := FormatMMPlaceholderSpans(spans, 100)
 	require.NoError(t, err)
 	sent, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://epp/", nil)
 	require.NoError(t, err)
@@ -69,13 +86,16 @@ func TestFormatMMPlaceholderSpansRejects(t *testing.T) {
 	}{
 		{name: "separator_in_hash", modality: ModalityImage, hash: "a,b"},
 		{name: "separator_in_modality", modality: "im:age", hash: "a"},
+		{name: "comma_in_modality", modality: "im,age", hash: "a"},
+		{name: "empty_modality", hash: "a"},
+		{name: "empty_hash", modality: ModalityImage},
 		{name: "trailing_space", modality: ModalityImage, hash: "frame 2 "},
 		{name: "trailing_tab", modality: ModalityImage, hash: "frame 2\t"},
 		{name: "newline", modality: ModalityImage, hash: "frame\n2"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := FormatMMPlaceholderSpans([]MMPlaceholderSpan{{CollapsedOffset: 0, ExpandedLength: 2, Modality: tc.modality, Hash: tc.hash}})
+			_, err := FormatMMPlaceholderSpans([]MMPlaceholderSpan{{CollapsedOffset: 0, ExpandedLength: 2, Modality: tc.modality, Hash: tc.hash}}, 100)
 			require.Error(t, err)
 		})
 	}
@@ -122,4 +142,22 @@ func TestParseMMPlaceholderSpansAcceptsExactCap(t *testing.T) {
 		{CollapsedOffset: 0, ExpandedLength: 60, Modality: ModalityImage, Hash: "h0"},
 		{CollapsedOffset: 2, ExpandedLength: 38, Modality: ModalityVideo, Hash: "h1"},
 	}, got)
+}
+
+func TestExpandMMPlaceholderSpans(t *testing.T) {
+	collapsed := []uint32{9, 1, 2, 8, 9, 3}
+	got := ExpandMMPlaceholderSpans(collapsed, []MMPlaceholderSpan{
+		{CollapsedOffset: 0, ExpandedLength: 3, Modality: ModalityImage, Hash: "h0"},
+		{CollapsedOffset: 3, ExpandedLength: 2, Modality: ModalityAudio, Hash: "h1"},
+		{CollapsedOffset: 4, ExpandedLength: 1, Modality: ModalityImage, Hash: "h2"},
+	})
+	assert.Equal(t, PromptTokens{
+		TokenIDs: []uint32{9, 9, 9, 1, 2, 8, 8, 9, 3},
+		MultiModalFeatures: []MultiModalFeature{
+			{Modality: ModalityImage, Hash: "h0", Offset: 0, Length: 3},
+			{Modality: ModalityAudio, Hash: "h1", Offset: 5, Length: 2},
+			{Modality: ModalityImage, Hash: "h2", Offset: 7, Length: 1},
+		},
+	}, got)
+	assert.Equal(t, []uint32{9, 1, 2, 8, 9, 3}, collapsed, "the wire token_ids must not change")
 }

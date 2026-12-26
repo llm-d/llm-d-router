@@ -658,14 +658,9 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 		recordedFailure = true
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckRoutingHeaders, reason)
 	}
-	for _, screener := range d.requestControlPlugins.screeners {
-		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
-		if !ok {
-			continue
-		}
-		name := protected.TrustedRoutingHeaderName()
+	sanitize := func(name string) {
 		if name == "" || headers[name] == "" {
-			continue
+			return
 		}
 		if !unsanitized && auth != nil && !verifyAttempted {
 			verifyAttempted = true
@@ -673,7 +668,7 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 				recordFailure(metrics.TrustedCallerAuthFailureMissing)
 			} else {
 				var err error
-				verified, err = auth.VerifyRoutingHeaders(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.RawBody)
+				verified, err = auth.VerifyRoutingHeadersDigest(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.rawBodyDigest())
 				if err != nil {
 					recordFailure(trustedCallerAuthFailureReason(err))
 					verified = nil
@@ -687,6 +682,13 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 				// Also covers a valid proof signed for a different value.
 				recordFailure(metrics.TrustedCallerAuthFailureInvalid)
 			}
+		}
+	}
+	// The token-producer reads the placeholder spans, so no screener names them.
+	sanitize(reqcommon.MMPlaceholderSpansHeaderKey)
+	for _, screener := range d.requestControlPlugins.screeners {
+		if protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener); ok {
+			sanitize(protected.TrustedRoutingHeaderName())
 		}
 	}
 	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {
@@ -703,10 +705,10 @@ func (d *Director) verifyTrustedCaller(reqCtx *RequestContext) (bool, error) {
 	if auth == nil || hasUnsanitizedBodyHeader(reqCtx.Request.Headers) {
 		return false, nil
 	}
-	err := auth.Verify(
+	err := auth.VerifyDigest(
 		reqCtx.Request.Headers[reqcommon.TrustedCallerAuthHeaderKey],
 		reqCtx.Request.Headers[reqcommon.EPPProfileHeaderKey],
-		reqCtx.Request.RawBody,
+		reqCtx.Request.rawBodyDigest(),
 	)
 	if err != nil {
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckBodyFields, trustedCallerAuthFailureReason(err))

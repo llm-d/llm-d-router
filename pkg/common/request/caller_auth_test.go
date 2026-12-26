@@ -17,6 +17,7 @@ limitations under the License.
 package request
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,6 +49,36 @@ func TestTrustedCallerAuth_SignAndVerifyRoutingHeaders(t *testing.T) {
 	// A routing proof signature must not verify as a body-fields signature.
 	_, signature, _ := strings.Cut(proof, ";")
 	require.ErrorIs(t, auth.Verify(signature, profile, body), ErrTrustedCallerAuthInvalid)
+}
+
+// One digest gives the same two proofs as hashing the body for each, and each
+// proof is still checked on its own.
+func TestTrustedCallerAuth_ProofsShareBodyDigest(t *testing.T) {
+	t.Parallel()
+	const profile = "prefill"
+	const headers = "x-rollout-revision=ready-revision"
+	body := []byte("request body")
+	auth, err := NewTrustedCallerAuth([][]byte{[]byte(testCallerAuthKey1)}, 0)
+	require.NoError(t, err)
+
+	signed := bytes.Clone(body)
+	digest := NewBodyDigest(signed[:7], signed[7:])
+	bodyProof := auth.SignDigest(profile, digest)
+	clear(signed) // the second proof must not read the body again
+	routingProof := auth.SignRoutingHeadersDigest(profile, headers, digest)
+	require.NoError(t, auth.Verify(bodyProof, profile, body))
+	_, err = auth.VerifyRoutingHeaders(routingProof, profile, body)
+	require.NoError(t, err)
+
+	received := NewBodyDigest(body)
+	require.NoError(t, auth.VerifyDigest(bodyProof, profile, received))
+	verified, err := auth.VerifyRoutingHeadersDigest(routingProof, profile, received)
+	require.NoError(t, err)
+	require.Equal(t, "ready-revision", verified.Get("x-rollout-revision"))
+	_, routingSignature, _ := strings.Cut(routingProof, ";")
+	require.ErrorIs(t, auth.VerifyDigest(routingSignature, profile, received), ErrTrustedCallerAuthInvalid)
+	_, err = auth.VerifyRoutingHeadersDigest(headers+";"+bodyProof, profile, received)
+	require.ErrorIs(t, err, ErrTrustedCallerAuthInvalid)
 }
 
 func TestTrustedCallerAuth_VerifyRoutingHeadersErrors(t *testing.T) {

@@ -22,9 +22,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -211,27 +216,35 @@ func TestEncodeAndPrefill_GenerateContentPartsWithMMPayloadNone(t *testing.T) {
 	var got any
 	reqCtx := runRender(t, map[string]any{"mm_payload": mmPayloadNone}, &got)
 
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{make([]byte, reqcommon.MinTrustedCallerAuthKeyLen)}, 0)
+	require.NoError(t, err)
 	var mu sync.Mutex
 	var encodeBodies []map[string]any
 	var prefillBody map[string]any
+	encodeSpans := map[string]string{} // by the uuid of the media in the same body
+	var prefillSpans string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
+		signed, _ := auth.VerifyRoutingHeaders(r.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey), r.Header.Get(reqcommon.EPPProfileHeaderKey), raw)
 		var body map[string]any
 		require.NoError(t, json.Unmarshal(raw, &body))
 		mu.Lock()
 		defer mu.Unlock()
+		spans := r.Header.Get(reqcommon.MMPlaceholderSpansHeaderKey)
+		assert.Equal(t, spans, signed.Get(reqcommon.MMPlaceholderSpansHeaderKey), "the routing proof must cover the header")
 		if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhaseEncode {
 			encodeBodies = append(encodeBodies, body)
 			parts := body["content_parts"].([]any)
 			hash := parts[0].(map[string]any)["uuid"].(string)
+			encodeSpans[hash] = spans
 			_ = json.NewEncoder(w).Encode(map[string]any{"ec_transfer_params": map[string]any{hash: map[string]any{"peer_port": 1}}})
 			return
 		}
-		prefillBody = body
+		prefillBody, prefillSpans = body, spans
 		_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
 	}))
 	defer server.Close()
-	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
+	gwClient := gateway.New(config.GatewayConfig{Address: server.URL}, gateway.WithTrustedCallerAuth(auth))
 
 	encode, err := NewEncodeStep(gwClient, map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL})
 	require.NoError(t, err)
@@ -239,6 +252,10 @@ func TestEncodeAndPrefill_GenerateContentPartsWithMMPayloadNone(t *testing.T) {
 	prefill, err := NewPrefillStep(gwClient, map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL})
 	require.NoError(t, err)
 	require.NoError(t, prefill.Execute(context.Background(), reqCtx))
+
+	// Offsets count in the token_ids of the request that carries the header.
+	require.Equal(t, map[string]string{"h-img": "1:3:image:h-img", "h-aud": "1:2:audio:h-aud"}, encodeSpans)
+	require.Equal(t, "1:3:image:h-img,3:2:audio:h-aud", prefillSpans)
 
 	imagePart := map[string]any{"type": "image_url", "url": testImageURL, "uuid": "h-img"}
 	audioPart := map[string]any{"type": "audio_url", "url": "data:audio/wav;base64," + testAudioB64, "uuid": "h-aud"}
@@ -300,13 +317,23 @@ func TestCollapsePlaceholders(t *testing.T) {
 		{Placeholder: pipeline.PlaceholderRange{Offset: 5, Length: 2}},
 		{Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
 	}
-	got, err := collapsePlaceholders([]uint32{1, 9, 9, 9, 7, 8, 8, 2}, entries)
+	entries[0].Modality, entries[0].Hash = reqcommon.ModalityAudio, "h-aud"
+	entries[1].Modality, entries[1].Hash = reqcommon.ModalityImage, "h-img"
+	order := slices.Clone(entries)
+	prompt := []uint32{1, 9, 9, 9, 7, 8, 8, 2}
+	got, spans, err := collapsePlaceholders(prompt, entries)
 	require.NoError(t, err)
 	require.Equal(t, []uint32{1, 9, 7, 8, 2}, got)
+	require.Equal(t, []reqcommon.MMPlaceholderSpan{
+		{CollapsedOffset: 1, ExpandedLength: 3, Modality: reqcommon.ModalityImage, Hash: "h-img"},
+		{CollapsedOffset: 3, ExpandedLength: 2, Modality: reqcommon.ModalityAudio, Hash: "h-aud"},
+	}, spans)
+	require.Equal(t, prompt, reqcommon.ExpandMMPlaceholderSpans(got, spans).TokenIDs)
+	require.Equal(t, order, entries, "the request's entries keep their order")
 
-	_, err = collapsePlaceholders([]uint32{1, 9, 9}, []pipeline.MultimodalEntry{{Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 5}}})
+	_, _, err = collapsePlaceholders([]uint32{1, 9, 9}, []pipeline.MultimodalEntry{{Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 5}}})
 	require.Error(t, err)
-	_, err = collapsePlaceholders([]uint32{1, 9, 9, 9}, []pipeline.MultimodalEntry{
+	_, _, err = collapsePlaceholders([]uint32{1, 9, 9, 9}, []pipeline.MultimodalEntry{
 		{Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 2}},
 		{Placeholder: pipeline.PlaceholderRange{Offset: 2, Length: 2}},
 	})
@@ -314,8 +341,65 @@ func TestCollapsePlaceholders(t *testing.T) {
 
 	// A span that mixes tokens cannot be collapsed to its first token: the
 	// worker would expand a different prompt than render produced.
-	_, err = collapsePlaceholders([]uint32{1, 9, 8, 9}, []pipeline.MultimodalEntry{{Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}}})
+	_, _, err = collapsePlaceholders([]uint32{1, 9, 8, 9}, []pipeline.MultimodalEntry{{Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}}})
 	require.Error(t, err)
+}
+
+func TestSetMMPlaceholderSpans(t *testing.T) {
+	span := func(offset, length int, hash string) reqcommon.MMPlaceholderSpan {
+		return reqcommon.MMPlaceholderSpan{CollapsedOffset: offset, ExpandedLength: length, Modality: reqcommon.ModalityImage, Hash: hash}
+	}
+	const revisionHeader = "x-revision"
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{make([]byte, reqcommon.MinTrustedCallerAuthKeyLen)}, 0)
+	require.NoError(t, err)
+	var received http.Header
+	var signed url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		received = r.Header
+		signed, _ = auth.VerifyRoutingHeaders(r.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey), "", raw)
+	}))
+	defer server.Close()
+
+	fits := []reqcommon.MMPlaceholderSpan{span(0, 3, "a"), span(2, 2, "b+c")}
+	const fitsValue = "0:3:image:a,2:2:image:b+c"
+	revision := url.Values{revisionHeader: {"r1"}}
+	withSpans := url.Values{revisionHeader: {"r1"}, reqcommon.MMPlaceholderSpansHeaderKey: {fitsValue}}
+	// Each '+' takes one byte in the header and three in the routing proof.
+	escaped := []reqcommon.MMPlaceholderSpan{span(0, 3, strings.Repeat("+", 16000))}
+	for _, tc := range []struct {
+		name       string
+		unsigned   bool
+		spans      []reqcommon.MMPlaceholderSpan
+		wantHeader string
+		wantSigned url.Values
+	}{
+		{name: "signed", spans: fits, wantHeader: fitsValue, wantSigned: withSpans},
+		{name: "unsigned", unsigned: true, spans: fits, wantHeader: fitsValue},
+		{name: "escaped_hash_exceeds_the_budget_with_its_proof", spans: escaped, wantSigned: revision},
+		{name: "escaped_hash_fits_without_a_proof", unsigned: true, spans: escaped, wantHeader: "0:3:image:" + escaped[0].Hash},
+		{name: "hash_exceeds_the_budget_alone", unsigned: true, spans: []reqcommon.MMPlaceholderSpan{span(0, 3, strings.Repeat("a", maxMMPlaceholderSpansBytes))}},
+		{name: "client_uuid_with_line_break", spans: []reqcommon.MMPlaceholderSpan{span(0, 3, "a\r\nb")}, wantSigned: revision},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts []gateway.Option
+			if !tc.unsigned {
+				opts = append(opts, gateway.WithTrustedCallerAuth(auth))
+			}
+			client := gateway.New(config.GatewayConfig{Address: server.URL}, opts...)
+			headers := map[string]string{revisionHeader: "r1", reqcommon.TrustedRoutingAuthHeaderKey: revision.Encode()}
+			setMMPlaceholderSpans(logr.Discard(), client, headers, tc.spans)
+			resp, err := client.Post(t.Context(), "/", []byte("{}"), headers)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			require.Equal(t, tc.wantHeader, received.Get(reqcommon.MMPlaceholderSpansHeaderKey))
+			require.Equal(t, tc.wantSigned, signed)
+			require.Equal(t, "r1", received.Get(revisionHeader))
+			size := len(tc.wantHeader) + len(received.Get(reqcommon.TrustedRoutingAuthHeaderKey))
+			require.Less(t, size, maxMMPlaceholderSpansBytes+200, "the header and its proof leave room for the others")
+		})
+	}
 }
 
 // A renderer without the mm_payload field returns the tensors anyway, and the
@@ -466,7 +550,9 @@ func TestGenerateContentParts_SameModalityPairing(t *testing.T) {
 // never build content_parts, so the flag changes nothing on that path.
 func TestPrefillStep_OpenAIFormatIgnoresMMPayload(t *testing.T) {
 	var prefillBody map[string]any
+	var headers http.Header
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers = r.Header
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&prefillBody))
 		_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
 	}))
@@ -481,9 +567,37 @@ func TestPrefillStep_OpenAIFormatIgnoresMMPayload(t *testing.T) {
 		MultimodalEntries: []pipeline.MultimodalEntry{{Modality: reqcommon.ModalityImage, Hash: "h", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}}},
 		MMPayload:         mmPayloadNone,
 	}
+	reqCtx.Body["content_parts"] = json.RawMessage("null") // passthrough keeps unknown fields
 	require.NoError(t, step.Execute(context.Background(), reqCtx))
-	require.NotContains(t, prefillBody, "content_parts")
+	require.Nil(t, prefillBody["content_parts"])
 	require.Contains(t, prefillBody, "messages")
+	require.NotContains(t, headers, http.CanonicalHeaderKey(reqcommon.MMPlaceholderSpansHeaderKey))
+}
+
+// Without a render step the coordinator knows no spans: a client's generate
+// request that brings its own content_parts goes out without the header.
+func TestPrefillStep_ClientContentPartsSendNoPlaceholderSpans(t *testing.T) {
+	var prefillBody map[string]any
+	var headers http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers = r.Header
+		_ = json.NewDecoder(r.Body).Decode(&prefillBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
+	}))
+	defer server.Close()
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{})
+	require.NoError(t, err)
+	require.NoError(t, step.Execute(context.Background(), &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathVLLMGenerate,
+		Model:        "m",
+		Body: map[string]any{
+			"model":         "m",
+			"token_ids":     []any{1.0, 9.0, 2.0},
+			"content_parts": []any{map[string]any{"type": "image_url", "url": testImageURL}},
+		},
+	}))
+	require.Contains(t, prefillBody, "content_parts")
+	require.NotContains(t, headers, http.CanonicalHeaderKey(reqcommon.MMPlaceholderSpansHeaderKey))
 }
 
 // A text-only generate request carries no multimodal input at all.
