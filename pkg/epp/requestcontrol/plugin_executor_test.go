@@ -940,21 +940,22 @@ func TestDataProducerPluginsWithTimeout(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := tc.ctxFn()
-			defer cancel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := tc.ctxFn()
+				defer cancel()
 
-			err := dataProducerPluginsWithTimeout(ctx, logr.Discard(), fwkrh.DataProducerExtensionPoint, tc.timeout, &datalayer.ScopeBuffer{}, tc.plugins, &fwksched.InferenceRequest{}, nil)
+				err := dataProducerPluginsWithTimeout(ctx, logr.Discard(), fwkrh.DataProducerExtensionPoint, tc.timeout, &datalayer.ScopeBuffer{}, tc.plugins, &fwksched.InferenceRequest{}, nil)
 
-			if tc.expectSuccess {
-				assert.NoError(t, err)
-			} else {
-				assert.Error(t, err)
-				assert.Contains(t, err.Error(), tc.expectErrStr)
-			}
+				if tc.expectSuccess {
+					assert.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tc.expectErrStr)
+				}
 
-			if tc.checkPlugins != nil {
-				tc.checkPlugins(t, tc.plugins)
-			}
+				if tc.checkPlugins != nil {
+					tc.checkPlugins(t, tc.plugins)
+				}
+			})
 		})
 	}
 }
