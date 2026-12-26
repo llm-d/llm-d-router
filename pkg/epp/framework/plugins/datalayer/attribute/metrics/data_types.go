@@ -30,6 +30,9 @@ const (
 	// which publishes the custom scalar metric attributes.
 	MetricsExtractorType = "core-metrics-extractor"
 
+	// ScrapeStateKeyPrefix identifies metric scrapes exchanged between replicas.
+	ScrapeStateKeyPrefix = "scrape:"
+
 	// VLLMOmniStageWaitingRequestsKey holds the total waiting requests across
 	// all stages of a vLLM-Omni pipeline.
 	VLLMOmniStageWaitingRequestsKey = "vllm_omni_stage_waiting_requests"
