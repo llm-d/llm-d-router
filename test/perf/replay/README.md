@@ -72,3 +72,26 @@ They cover the schedule rather than the measurements taken from it: that a seed
 replays, that the burst window and the rate reach the arrivals, and that prompts
 diverge early enough that the prefix cache cannot serve one request from
 another's blocks.
+
+## Against a cluster
+
+`load.py` and `experiment.py` address the system under test by URL, so they
+measure a deployed router as they measure a local one. Only `rig.sh` is local.
+
+```
+kubectl port-forward svc/<release>-router 8080:8080 &
+kubectl port-forward svc/<release>-router 9090:9090 &
+python experiment.py --label <build> \
+  --router-metrics http://127.0.0.1:9090/metrics \
+  --engine prefill=http://127.0.0.1:8001/metrics \
+  --engine decode=http://127.0.0.1:8002/metrics \
+  -- --rate 7 --duration 60 --drain 180
+```
+
+Port-forward each engine's metrics port as well to fill the per-engine columns;
+without them a run still reports the client's view and the gate's outcomes.
+
+`test/perf/run_nightly_perf.py` deploys a router on a cluster and runs
+`inference-perf` against it. The two answer different questions: the nightly
+job tracks one target against its own trailing median, and a replay run
+compares one build against another on identical arrivals.
