@@ -16,20 +16,19 @@ limitations under the License.
 package metrics
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 )
 
 const (
@@ -92,11 +91,7 @@ func urlRanking(names ...string) string {
 	for i := 0; ; i++ {
 		url := fmt.Sprintf("http://10.0.0.1:%d/metrics", i)
 		if slices.IsSortedFunc(names, func(a, b string) int {
-			key := xxhash.Sum64String(url)
-			if rendezvous.Score(key, "router/"+a, 1) < rendezvous.Score(key, "router/"+b, 1) {
-				return -1
-			}
-			return 1
+			return cmp.Compare(rendezvousHash(url, "router/"+a), rendezvousHash(url, "router/"+b))
 		}) {
 			return url
 		}
@@ -218,8 +213,10 @@ func TestReplicaWithAnotherMappingScrapesItself(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		replicas := newScrapingReplicas(t, "a", "b", "c")
 		url := urlRanking("a", "b", "c")
-		replicas[0].label("vllm-omni")
-		replicas[0].page = sourcemetrics.PrometheusMetricMap{"vllm_omni:num_requests_waiting": gaugeFamily(7), "vllm_omni:num_requests_running": gaugeFamily(1)}
+		replicas[0].label("sglang")
+		replicas[0].page = sourcemetrics.PrometheusMetricMap{
+			"sglang:num_queue_reqs": gaugeFamily(7), "sglang:num_running_reqs": gaugeFamily(1), "sglang:token_usage": gaugeFamily(0),
+		}
 		scrapes := replicas.run(t, url, 10*time.Second)
 		assert.Equal(t, 200, scrapes[0])
 		assert.Greater(t, scrapes[1], 185, "the scrapes of a are of no use to b")

@@ -25,7 +25,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 )
 
 // replicaSet holds the EPP replicas that split the scrapes between them.
@@ -109,11 +108,10 @@ func (ext *Extractor) needsScrape(ep fwkdl.Endpoint, url string, now time.Time) 
 	if self == "" || fallback == 0 {
 		return true
 	}
-	key := xxhash.Sum64String(url)
-	own := rendezvous.Score(key, self, 1)
+	own := rendezvousHash(url, self)
 	ranksBefore := func(replica string) bool {
-		score := rendezvous.Score(key, replica, 1)
-		return score < own || (score == own && replica < self)
+		hash := rendezvousHash(url, replica)
+		return hash < own || (hash == own && replica < self)
 	}
 	if !slices.ContainsFunc(x.replicas.peerIDs(now), ranksBefore) {
 		return true
@@ -135,4 +133,14 @@ func (ext *Extractor) needsScrape(ep fwkdl.Endpoint, url string, now time.Time) 
 		}
 	}
 	return now.Sub(last) > fallback
+}
+
+// rendezvousHash ranks replica for the endpoint at url, the lowest first.
+func rendezvousHash(url, replica string) uint64 {
+	var digest xxhash.Digest
+	digest.Reset()
+	_, _ = digest.WriteString(url)
+	_, _ = digest.WriteString("\x00")
+	_, _ = digest.WriteString(replica)
+	return digest.Sum64()
 }
