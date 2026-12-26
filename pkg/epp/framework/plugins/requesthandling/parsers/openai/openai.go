@@ -460,6 +460,9 @@ func responseMediaType(headers map[string]string) string {
 }
 
 func headerValue(headers map[string]string, name string) (string, bool) {
+	if value, ok := headers[name]; ok {
+		return value, true
+	}
 	for key, value := range headers {
 		if strings.EqualFold(key, name) {
 			return value, true
