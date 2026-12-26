@@ -160,6 +160,9 @@ const (
 	MirrorStoreUpstreamError   = "upstream_error"
 	MirrorStoreError           = "store_error"
 	MirrorStoreSkippedOversize = "skipped_oversize"
+	// MirrorStoreSkippedIncomplete counts passthrough responses that were cut
+	// off, by the upstream or by a client that left, and so are not recorded.
+	MirrorStoreSkippedIncomplete = "skipped_incomplete"
 )
 
 var (

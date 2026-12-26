@@ -110,6 +110,8 @@ type HTTPDataSource[T any] struct {
 
 	mu   sync.RWMutex
 	exts []fwkdl.PollingExtractor[T]
+	// sharers are those of exts that share their scrapes with other EPP replicas.
+	sharers []fwkdl.ScrapeSharer
 
 	// certWatcher, when set, hot-reloads the mTLS client certificate. Start runs it.
 	certWatcher *certwatcher.CertWatcher
@@ -742,17 +744,25 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 // dispatcher could not produce data). Per-extractor failures are recorded
 // in LlmdDataLayerExtractErrorsTotal and do NOT surface as a returned error.
 // This keeps the collector's poll/extract counters cleanly separated.
+// ErrPollSkipped means that another EPP replica scrapes the endpoint.
 func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
+	s.mu.RLock()
+	sharers := s.sharers
+	allShare := len(sharers) > 0 && len(sharers) == len(s.exts)
+	s.mu.RUnlock()
+	if allShare && !s.needsScrape(ep, sharers) {
+		return fwkdl.ErrPollSkipped
+	}
 	pollCtx, cancelPoll := context.WithTimeout(ctx, defaultStepTimeout)
 	data, scrapeTime, err := s.poll(pollCtx, ep)
 	cancelPoll()
 	if err != nil {
 		return err
 	}
-	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep, ScrapeTime: scrapeTime}
 	s.mu.RLock()
 	exts := slices.Clone(s.exts)
 	s.mu.RUnlock()
+	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep, ScrapeTime: scrapeTime}
 	for _, ext := range exts {
 		if ctx.Err() != nil {
 			return nil
@@ -762,6 +772,18 @@ func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) err
 		cancelExt()
 	}
 	return nil
+}
+
+// needsScrape reports whether any of the sharers needs this replica to scrape
+// the endpoint. Data-parallel ranks behind one port have one URL.
+func (s *HTTPDataSource[T]) needsScrape(ep fwkdl.Endpoint, sharers []fwkdl.ScrapeSharer) bool {
+	target := s.getEndpoint(ep.GetMetadata()).String()
+	for _, sharer := range sharers {
+		if sharer.NeedsScrape(ep, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // runExtractor invokes ext under panic recovery; both failures and panics increment LlmdDataLayerExtractErrorsTotal.
@@ -793,6 +815,9 @@ func (s *HTTPDataSource[T]) AppendExtractor(ext fwkplugin.Plugin) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.exts = append(s.exts, typed)
+	if sharer, ok := ext.(fwkdl.ScrapeSharer); ok && sharer.SharesScrapes() {
+		s.sharers = append(s.sharers, sharer)
+	}
 	if s.onExtractor != nil {
 		s.onExtractor(ext)
 	}

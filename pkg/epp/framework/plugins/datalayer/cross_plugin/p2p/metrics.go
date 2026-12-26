@@ -143,6 +143,7 @@ func (c *peerLinkCollector) Describe(ch chan<- *prometheus.Desc) {
 func (c *peerLinkCollector) Collect(ch chan<- prometheus.Metric) {
 	connected, disconnected, maxQueued := 0, 0, int64(0)
 	for _, s := range seqStateCollector.live() {
+		s.outbound.mu.Lock()
 		for _, link := range *s.linkList.Load() {
 			if link.downSince.Load() == 0 {
 				connected++
@@ -150,9 +151,17 @@ func (c *peerLinkCollector) Collect(ch chan<- prometheus.Metric) {
 				disconnected++
 			}
 			if q := link.queue.Load(); q != nil {
-				maxQueued = max(maxQueued, q.bytes.Load())
+				queued := q.bytes.Load() + q.deleteBytes
+				// A retained batch already includes its scheduled fragment.
+				if job := q.inFlight; job != nil && job.isDelete {
+					if slot, ok := q.index[job.key()]; ok && q.at(slot) == job {
+						queued -= q.grantBytes
+					}
+				}
+				maxQueued = max(maxQueued, queued)
 			}
 		}
+		s.outbound.mu.Unlock()
 	}
 	ch <- prometheus.MustNewConstMetric(c.linksDesc, prometheus.GaugeValue, float64(connected), "connected")
 	ch <- prometheus.MustNewConstMetric(c.linksDesc, prometheus.GaugeValue, float64(disconnected), "disconnected")
