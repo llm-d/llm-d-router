@@ -719,6 +719,10 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | `kv-offloading` | `offloading` | vLLM `OffloadingConnector` P2P tier: prefill stores KV in its P2P tier under `remote_decoder.kv_request_id`; decode pulls it with `remote_prefiller` (`kv_request_id`, `remote_host`, `remote_port`). |
 | `kv-none` | none | No KV transfer, for non-disaggregated deployments such as `steps: [render, decode]`: decode sends `do_remote_decode: false` and `do_remote_prefill: false`, plus `prompt_token_ids` when `forward_prompt_token_ids` is set. |
 
+With `kv-nixl`, `kv_transfer_params` name the KV of one prompt, so the `prefill` step
+sends no request for a `/v1/completions` request with several prompts, and the decode
+worker computes them.
+
 The `kv-sglang` `bootstrap_port` advertised to prefill pods is set by
 `pipeline.kv_connector_params.bootstrap_port`, an optionally quoted integer in 1-65535. Any other value or
 an unknown key under `kv_connector_params` fails startup. The other connectors take no

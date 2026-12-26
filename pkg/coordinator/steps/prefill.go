@@ -115,6 +115,13 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	logger := log.FromContext(ctx).WithName(PrefillStepName)
 
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	// kv-nixl's kv_transfer_params name the KV of one prompt, and vLLM applies
+	// them to every prompt of a decode request.
+	if apiType == reqcommon.APITypeCompletions && s.kv.Name() == kv.NIXL && reqcommon.PromptCount(reqCtx.Body) > 1 {
+		logger.V(logutil.DEFAULT).Info("skipping prefill: one KV transfer cannot serve several prompts")
+		reqCtx.PrefillSkipped = true
+		return nil
+	}
 	if apiType == reqcommon.APITypeSGLangGenerate {
 		return s.executeSGLangHTTP(ctx, logger, reqCtx, maps.Clone(reqCtx.Body))
 	}
