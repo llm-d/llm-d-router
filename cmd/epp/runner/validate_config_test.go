@@ -234,6 +234,15 @@ func TestValidateConfig(t *testing.T) {
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
 		},
 		{
+			name: "dns_peer_discovery_with_p2p_syncer",
+			configText: editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
+				"plugins:\n- name: peers\n  type: dns-peer-discovery\n  parameters:\n    hostname: epp-peers\n    port: \"9010\""+
+					"\n- name: syncer\n  "+p2pSyncerPlugin+"\n- type: approx-prefix-cache-producer") +
+				"dataLayer:\n  discovery:\n    peers:\n      pluginRef: peers\n  crossReplica:\n    syncerPluginRef: syncer\n",
+			poolName:   "epp",
+			allowAlpha: true,
+		},
+		{
 			// A Kubernetes-backed discovery plugin runs under the controller
 			// manager, so validation accepts it without pool-name.
 			name:       "kubernetes_backed_discovery_plugin",
