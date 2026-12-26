@@ -1297,8 +1297,8 @@ The `prefix-cache-aware-admitter` plugin registers these metrics when it is conf
 
 ### Flow control
 
-Flow Control is disabled by default. These metrics are exposed only when the `flowControl` feature
-gate is enabled with `featureGates: ["flowControl"]`.
+Flow Control is enabled by default. These metrics are not exposed when the `flowControl` feature gate
+is disabled with `featureGates: ["flowControl=false"]`.
 
 These metrics are owned by the EPP Flow Control layer.
 

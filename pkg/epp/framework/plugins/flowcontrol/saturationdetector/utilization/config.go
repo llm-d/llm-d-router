@@ -105,7 +105,7 @@ type apiConfig struct {
 	// the saturation average, and "hold" scores them with their last metrics for
 	// StalenessHoldDuration and then excludes them.
 	//
-	// Defaults to "saturated" if unset.
+	// Defaults to "hold" if unset.
 	StalenessPolicy *StalenessPolicy `json:"stalenessPolicy,omitempty"`
 
 	// StalenessHoldDuration is how long past MetricsStalenessThreshold the "hold" policy keeps
@@ -196,7 +196,7 @@ func applyDefaults(cfg *apiConfig) {
 		cfg.Headroom = ptr.To(defaultHeadroom)
 	}
 	if cfg.StalenessPolicy == nil {
-		cfg.StalenessPolicy = ptr.To(StalenessSaturated)
+		cfg.StalenessPolicy = ptr.To(StalenessHold)
 	}
 	if cfg.StalenessHoldDuration == nil && *cfg.StalenessPolicy == StalenessHold {
 		cfg.StalenessHoldDuration = &metav1.Duration{Duration: DefaultStalenessHoldDuration}

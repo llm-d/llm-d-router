@@ -61,6 +61,8 @@ flowControl:
 `
 	evictionFlowControlGateOffYAML = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
+featureGates:
+- flowControl=false
 flowControl:
   enableEviction: true
 `

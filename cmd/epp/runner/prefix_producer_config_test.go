@@ -105,15 +105,17 @@ schedulingProfiles:
 	for _, tt := range []struct {
 		name   string
 		scorer string
+		gates  string
 		want   []string
 	}{
-		{name: "no_default_consumer", scorer: "queue-scorer"},
+		// Flow control creates an inflight-load-producer too, which reads the default key.
+		{name: "no_default_consumer", scorer: "queue-scorer", gates: "featureGates: [flowControl=false]\n"},
 		// The EPP creates an inflight-load-producer for this scorer. It has no parameters,
 		// so it reads the default key.
 		{name: "auto_created_default_consumer", scorer: "token-load-scorer", want: []string{"kv-index"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			handle, producers := defaultPrefixProducers(t, fmt.Sprintf(config, tt.scorer))
+			handle, producers := defaultPrefixProducers(t, fmt.Sprintf(config, tt.scorer)+tt.gates)
 			require.Equal(t, tt.want, producers)
 			require.Nil(t, handle.Plugin(approxprefixconstants.ApproxPrefixCachePluginType))
 		})
