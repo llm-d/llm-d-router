@@ -489,6 +489,73 @@ func TestRunConcurrentPDDecodeGRPCErrorCancelsPrefill(t *testing.T) {
 	}
 }
 
+// A gRPC prefill error status on concurrent P/D is a prefill failure only:
+// decode was cancelled because of prefill and the client gets the prefill
+// status, so no decode duration or decode error is recorded.
+func TestRunConcurrentPDPrefillGRPCErrorSkipsDecodeMetrics(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		method    string
+		streaming bool
+	}{
+		{name: "unary", method: vllmpb.Inference_Generate_FullMethodName},
+		{name: "streaming", method: vllmpb.Inference_GenerateStream_FullMethodName, streaming: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decodeStarted := make(chan struct{})
+			prefill := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				select {
+				case <-decodeStarted:
+				case <-r.Context().Done():
+					return
+				}
+				grpcframe.WriteError(w, codes.Unavailable, "prefill overloaded")
+			}))
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+
+			decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				close(decodeStarted)
+				<-r.Context().Done()
+			}))
+			decodeURL, err := url.Parse(decode.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: decodeURL})
+			s.allowlistValidator = &AllowlistValidator{enabled: false}
+			s.decoderProxy = s.createDecoderProxyHandler(decodeURL, false)
+
+			generate, err := proto.Marshal(&vllmpb.GenerateRequest{
+				Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
+			})
+			require.NoError(t, err)
+			body, err := grpcframe.FramePayload(generate)
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+			req := httptest.NewRequest(http.MethodPost, tc.method, bytes.NewReader(body)).WithContext(ctx)
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+
+			before := snapshotStageMetrics(t)
+			rec := httptest.NewRecorder()
+			s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorMooncake, tc.streaming, nil, nil, false)
+
+			require.NoError(t, ctx.Err(), "decode must not wait for the client deadline")
+			gotStatus, ok := grpcframe.Status(rec.Header())
+			require.True(t, ok, "prefill's gRPC status must reach the client")
+			assert.Equal(t, strconv.Itoa(int(codes.Unavailable)), gotStatus)
+			var delta stageMetrics
+			require.Eventually(t, func() bool {
+				delta = snapshotStageMetrics(t).delta(before)
+				return delta.prefillCount == 1
+			}, concurrentPDTestWait, 10*time.Millisecond)
+			assert.Equal(t, stageMetrics{prefillCount: 1, prefillErrors: 1}, delta)
+		})
+	}
+}
+
 // TestCloneRequestWithBodyRetriesH2CRefusedStream verifies that a request built
 // with cloneRequestWithBody can be retried by Go's HTTP/2 transport when the
 // upstream rejects the first stream with RST_STREAM(REFUSED_STREAM) and GOAWAY.
