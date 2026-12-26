@@ -136,6 +136,11 @@ type estimateBackend struct {
 	calibrator *promptScaleCalibrator
 	// mmSalt is per request: produce sets it on its own copy of the backend.
 	mmSalt string
+	// maxTokens and counts are per call: produceCapped sets them on its own
+	// copy of the backend. A positive maxTokens caps each prompt's token IDs,
+	// and a non-nil counts collects each packed prompt's untruncated length.
+	maxTokens int
+	counts    *[]int
 }
 
 // effectiveMaxMMTokens returns the configured multimodal placeholder budget, or
@@ -149,7 +154,24 @@ func (b estimateBackend) effectiveMaxMMTokens() int {
 
 // newPacker returns a packer carrying the request's multimodal placeholder budget.
 func (b estimateBackend) newPacker() tokenPacker {
-	return tokenPacker{mmBudget: b.effectiveMaxMMTokens(), mmSalt: b.mmSalt}
+	return tokenPacker{mmBudget: b.effectiveMaxMMTokens(), mmSalt: b.mmSalt, limit: b.maxTokens}
+}
+
+// finish returns p's tokens, recording the prompt's untruncated length when the
+// caller asked for it.
+func (b estimateBackend) finish(p *tokenPacker) []uint32 {
+	if b.counts != nil {
+		*b.counts = append(*b.counts, p.Align())
+	}
+	return p.Finish()
+}
+
+// packString is PackString for one prompt, subject to the backend's token cap.
+func (b estimateBackend) packString(text string) []uint32 {
+	p := b.newPacker()
+	p.Grow(len(text))
+	p.WriteString(text)
+	return b.finish(&p)
 }
 
 // parseMMMetadataHeaders reads the x-llm-d-* request headers into an mmMetadata.
@@ -274,7 +296,7 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 	if body.ChatCompletions != nil {
 		p := b.newPacker()
 		features := b.chatCompletions(&p, body.ChatCompletions, mmMetadataFromContext(ctx))
-		tp := promptTokens(p.Finish(), features)
+		tp := promptTokens(b.finish(&p), features)
 		if b.calibrator != nil && !p.nonCalibratable && !body.HasMedia && !hasTruncatePromptTokens(body) {
 			b.stampPromptScale(tp)
 		}
@@ -286,7 +308,7 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 	if body.Messages != nil {
 		p := b.newPacker()
 		features := b.messages(&p, body.Messages)
-		tokens := p.Finish()
+		tokens := b.finish(&p)
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Anthropic messages prefix-cache estimation",
 			"messageCount", len(body.Messages.Messages),
 			"tokenCount", len(tokens),
@@ -302,7 +324,7 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 	if body.Responses != nil {
 		p := b.newPacker()
 		features := b.responses(&p, body.Responses)
-		tp := promptTokens(p.Finish(), features)
+		tp := promptTokens(b.finish(&p), features)
 		if b.calibrator != nil && !p.nonCalibratable && !body.HasMedia && !hasTruncatePromptTokens(body) && !hasResponsesTruncation(body) {
 			b.stampPromptScale(tp)
 		}
@@ -311,16 +333,16 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 	if body.Images != nil {
 		p := b.newPacker()
 		features := b.images(&p, body.Images)
-		return promptTokens(p.Finish(), features), nil
+		return promptTokens(b.finish(&p), features), nil
 	}
 	if body.Transcriptions != nil {
 		p := b.newPacker()
 		features := b.transcriptions(&p, body.Transcriptions, mmMetadataFromContext(ctx))
-		return promptTokens(p.Finish(), features), nil
+		return promptTokens(b.finish(&p), features), nil
 	}
 
 	if body.Completions != nil && len(body.Completions.Prompt.Strings) > 1 {
-		return estimateMultiStringCompletions(body.Completions)
+		return b.estimateMultiStringCompletions(body.Completions)
 	}
 
 	// Conversations is a JSON structure rather than one prompt string, so it is
@@ -330,11 +352,11 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 		if err != nil {
 			return nil, err
 		}
-		return promptTokens(PackBytes(raw), nil), nil
+		return promptTokens(b.packString(string(raw)), nil), nil
 	}
 
 	if text, ok := estimateText(body); ok {
-		tp := promptTokens(PackString(text), nil)
+		tp := promptTokens(b.packString(text), nil)
 		if b.calibrator != nil && isCalibratableTextBody(body) {
 			b.stampPromptScale(tp)
 		}
@@ -431,10 +453,10 @@ func promptTokens(tokens []uint32, features []fwkrequest.MultiModalFeature) *fwk
 	}}}
 }
 
-func estimateMultiStringCompletions(req *fwkrequest.CompletionsRequest) (*fwkrequest.TokenizedRequest, error) {
+func (b estimateBackend) estimateMultiStringCompletions(req *fwkrequest.CompletionsRequest) (*fwkrequest.TokenizedRequest, error) {
 	prompts := make([]fwkrequest.PromptTokens, 0, len(req.Prompt.Strings))
 	for _, s := range req.Prompt.Strings {
-		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: PackString(s)})
+		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: b.packString(s)})
 	}
 	return &fwkrequest.TokenizedRequest{Prompts: prompts}, nil
 }
@@ -643,7 +665,7 @@ func (b estimateBackend) embeddingsMessagesPrompts(conversations fwkrequest.Embe
 		p.Grow(chatTextBytes(conversation))
 		features := b.appendChatMessages(&p, nil, conversation, meta)
 		mmUsed = p.mmUsed
-		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: p.Finish(), MultiModalFeatures: features})
+		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: b.finish(&p), MultiModalFeatures: features})
 	}
 	return &fwkrequest.TokenizedRequest{Prompts: prompts}
 }
@@ -1107,10 +1129,28 @@ type tokenPacker struct {
 	// or content types not packed by the estimate backend, so usage.PromptTokens
 	// is not directly comparable to the byte-packed count.
 	nonCalibratable bool
+	// limit, when positive, caps the tokens kept. Bytes past it are counted in
+	// over and never packed.
+	limit int
+	over  int
+}
+
+// clip returns how many of size more bytes fit under the limit and counts the
+// rest as dropped.
+func (p *tokenPacker) clip(size int) int {
+	room := max(p.limit*fwkrequest.BytesPerToken-len(p.out)*fwkrequest.BytesPerToken-p.n, 0)
+	if size <= room {
+		return size
+	}
+	p.over += size - room
+	return room
 }
 
 // WriteString writes s into the stream.
 func (p *tokenPacker) WriteString(s string) {
+	if p.limit > 0 {
+		s = s[:p.clip(len(s))]
+	}
 	bpt := fwkrequest.BytesPerToken
 	// Reserve the partial token this write leaves behind as well: growing by the
 	// whole tokens it fills leaves the packer one token short when the stream
@@ -1156,6 +1196,9 @@ func packToken(s string, j int) uint32 {
 
 // WriteBytes writes b into the stream.
 func (p *tokenPacker) WriteBytes(b []byte) {
+	if p.limit > 0 {
+		b = b[:p.clip(len(b))]
+	}
 	bpt := fwkrequest.BytesPerToken
 	if p.n+len(b) < bpt {
 		p.n += copy(p.tail[p.n:], b)
@@ -1187,6 +1230,9 @@ func (p *tokenPacker) WriteBytes(b []byte) {
 // than one per geometric step. A caller that does not know the length is still
 // correct: WriteString and WriteBytes grow for what they write.
 func (p *tokenPacker) Grow(bytes int) {
+	if p.limit > 0 {
+		bytes = min(bytes, (p.limit-len(p.out))*fwkrequest.BytesPerToken)
+	}
 	if bytes <= 0 {
 		return
 	}
@@ -1206,7 +1252,11 @@ func (p *tokenPacker) Align() int {
 	if p.n > 0 {
 		p.flush()
 	}
-	return len(p.out)
+	// Dropped bytes occupy token positions too, so offsets past the limit match
+	// the uncapped stream.
+	bpt := fwkrequest.BytesPerToken
+	p.over = (p.over + bpt - 1) / bpt * bpt
+	return len(p.out) + p.over/bpt
 }
 
 // AppendToken appends count copies of tok on a token boundary: the placeholder
@@ -1215,6 +1265,11 @@ func (p *tokenPacker) AppendToken(tok uint32, count int) {
 	p.Align()
 	if count <= 0 {
 		return
+	}
+	if p.limit > 0 {
+		keep := min(count, max(p.limit-len(p.out), 0))
+		p.over += (count - keep) * fwkrequest.BytesPerToken
+		count = keep
 	}
 	out := slices.Grow(p.out, count)
 	for i := 0; i < count; i++ {
