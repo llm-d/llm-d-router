@@ -152,6 +152,11 @@ epp:
   # scheduling_decisions_history: 0
   # scheduling_decisions_top_endpoints: 5
 
+  # enable_scheduling_capture serves the scheduling capture endpoints of
+  # docs/scheduling_capture.md on the metrics server. It requires
+  # server.metrics_endpoint_auth and is not supported with file discovery.
+  # enable_scheduling_capture: false
+
 # pipeline selects the mode of the router.
 #
 #   Passthrough: no step. The router selects a pod and forwards the request.

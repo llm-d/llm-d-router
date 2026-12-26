@@ -96,7 +96,8 @@ func WithDecisionRecorder(recorder *decisionhistory.Recorder) Option {
 }
 
 // WithCaptureRecorder has the director sample scheduling decisions into
-// recorder for the scheduling capture endpoints. Nil leaves capture off.
+// recorder, which the scheduling capture handlers returned by AdminHandlers
+// control. Nil leaves capture off.
 func WithCaptureRecorder(recorder *capture.Recorder) Option {
 	return func(o *newOptions) { o.captureRecorder = recorder }
 }
@@ -510,6 +511,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		Responders:                 rcCfg.Responders(),
 		PluginHandle:               handle,
 		DecisionRecorder:           o.decisionRecorder,
+		CaptureRecorder:            o.captureRecorder,
 		ReadinessCheckers:          checkers,
 		EndpointsReady:             EndpointsAPIReady(da.datastore, disc, da.configuredDiscovery),
 		SpanKind:                   o.spanKind,
