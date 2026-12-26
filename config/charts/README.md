@@ -816,6 +816,73 @@ so the controller recreates it.
 
 ---
 
+#### Kubernetes-backed Endpoint Discovery
+
+`dataLayer.discovery.endpoints.pluginRef` in the EPP configuration selects an
+endpoint discovery plugin in place of the EPP's built-in pod discovery. When it
+names a plugin that the EPP runs under its controller manager, such as
+`endpointslice-discovery`, the chart:
+
+- renders neither `--pool-name` nor `--endpoint-selector`, which the EPP
+  rejects with such a plugin, and drops `--pool-namespace`, `--pool-group` and
+  `--endpoint-target-ports` with them, since the plugin's own parameters
+  describe the endpoints;
+- grants the EPP ServiceAccount `get`, `list` and `watch` on the objects the
+  plugin reads, with a `Role` and `RoleBinding` in the namespace the plugin's
+  `namespace` parameter names. The EPP watches only that namespace, and the
+  chart does not create it, so it has to exist before the install;
+- requires `router.inferencePool.create=false`, because the EPP reads no
+  `InferencePool`.
+
+The EPP derives its leader election lease, metrics and flow control scope from
+the name of its Deployment in this mode.
+
+The `llm-d-router-linked` chart deploys `cmd/router`, which reads none of these
+resources, so it ignores the selection and renders no `Role` for it.
+
+`router.modelServers` selects pods, which the plugin does not report, so it has
+no effect on endpoint discovery. The standalone Envoy fail-open fallback route
+needs it and is left out: that route resolves a `Service` that selects the model
+server pods by label. The standalone agentgateway proxy reads
+`router.modelServers.targetPorts` for the port its logical service backend
+declares, so that value stays required with
+`router.proxy.proxyType: agentgateway`. An Alpha plugin also needs
+`router.epp.flags.allow-experimental-plugins: true`.
+
+```yaml
+router:
+  inferencePool:
+    create: false
+  epp:
+    pluginsConfigFile: endpointslice-plugins.yaml
+    flags:
+      allow-experimental-plugins: true
+    pluginsConfig:
+      apiVersion: llm-d.ai/v1
+      kind: EndpointPickerConfig
+      plugins:
+        - name: slice-discovery
+          type: endpointslice-discovery
+          parameters:
+            namespace: model-servers
+            selector: kubernetes.io/service-name=model-server
+            portName: http
+        - type: queue-scorer
+      schedulingProfiles:
+        - name: default
+          plugins:
+            - pluginRef: queue-scorer
+      dataLayer:
+        discovery:
+          endpoints:
+            pluginRef: slice-discovery
+```
+
+[Endpoint Discovery](../../docs/discovery.md) documents the plugins and their
+parameters.
+
+---
+
 ### 2. Model Server Configuration
 
 Configuration for the backend model servers that EPP routes traffic to. These settings are used by EPP to parse requests and route traffic correctly.

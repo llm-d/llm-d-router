@@ -1611,6 +1611,261 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   fi
 done
 
+echo "Verifying endpoint discovery modes..."
+discovery_values="${TEMP_DIR}/endpointslice-discovery-values.yaml"
+cat > "${discovery_values}" <<'EOF'
+router:
+  inferencePool:
+    create: false
+  epp:
+    pluginsConfigFile: slice-plugins.yaml
+    flags:
+      allow-experimental-plugins: true
+    pluginsConfig:
+      apiVersion: llm-d.ai/v1
+      kind: EndpointPickerConfig
+      plugins:
+      - type: endpointslice-discovery
+        name: slice-discovery
+        parameters:
+          namespace: model-servers
+          selector: kubernetes.io/service-name=model-server
+      - type: queue-scorer
+      schedulingProfiles:
+      - name: default
+        plugins:
+        - pluginRef: queue-scorer
+      dataLayer:
+        discovery:
+          endpoints:
+            pluginRef: slice-discovery
+EOF
+
+# The same selection reached through router.epp.sharedPlugins, which the
+# ConfigMap appends to the selected file's plugins.
+discovery_shared_values="${TEMP_DIR}/endpointslice-discovery-shared-values.yaml"
+cat > "${discovery_shared_values}" <<'EOF'
+router:
+  inferencePool:
+    create: false
+  epp:
+    pluginsConfigFile: slice-plugins.yaml
+    flags:
+      allow-experimental-plugins: true
+    sharedPlugins:
+      slice-discovery:
+        type: endpointslice-discovery
+        parameters:
+          namespace: model-servers
+    pluginsConfig:
+      apiVersion: llm-d.ai/v1
+      kind: EndpointPickerConfig
+      plugins:
+      - type: queue-scorer
+      schedulingProfiles:
+      - name: default
+        plugins:
+        - pluginRef: queue-scorer
+      dataLayer:
+        discovery:
+          endpoints:
+            pluginRef: slice-discovery
+EOF
+
+# The same selection reached through router.epp.pluginsCustomConfig, the raw
+# file form of the selected configuration.
+discovery_custom_values="${TEMP_DIR}/endpointslice-discovery-custom-values.yaml"
+cat > "${discovery_custom_values}" <<'EOF'
+router:
+  inferencePool:
+    create: false
+  epp:
+    pluginsConfigFile: slice-plugins.yaml
+    flags:
+      allow-experimental-plugins: true
+    pluginsCustomConfig:
+      slice-plugins.yaml: |
+        apiVersion: llm-d.ai/v1
+        kind: EndpointPickerConfig
+        plugins:
+        - type: endpointslice-discovery
+          name: slice-discovery
+          parameters:
+            namespace: model-servers
+        - type: queue-scorer
+        schedulingProfiles:
+        - name: default
+          plugins:
+          - pluginRef: queue-scorer
+        dataLayer:
+          discovery:
+            endpoints:
+              pluginRef: slice-discovery
+EOF
+
+render_discovery() {
+  "${HELM}" template discovery "${SCRIPT_ROOT}/config/charts/${chart}" --namespace discovery-test "$@" > "${discovery_out}"
+}
+expect_discovery_fail() {
+  if render_discovery "$@" >/dev/null 2>&1; then echo "${chart}: expected failure for $*"; exit 1; fi
+}
+
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  discovery_out="${TEMP_DIR}/${chart}-discovery.yaml"
+
+  # Mode 1: the InferencePool names the pool the EPP serves.
+  render_discovery --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    || { echo "${chart}: InferencePool discovery render failed"; exit 1; }
+  require '--pool-name' "${discovery_out}"
+  require '--pool-namespace' "${discovery_out}"
+  require '--pool-group' "${discovery_out}"
+  forbid '--endpoint-selector' "${discovery_out}"
+  require 'kind: InferencePool' "${discovery_out}"
+  require 'resources: \["pods"\]' "${discovery_out}"
+  forbid 'endpointslices' "${discovery_out}"
+
+  # Mode 2: --endpoint-selector selects the model server pods.
+  render_discovery --set router.inferencePool.create=false \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    || { echo "${chart}: endpoint-selector discovery render failed"; exit 1; }
+  require '--endpoint-selector' "${discovery_out}"
+  forbid '--pool-name' "${discovery_out}"
+  forbid '--pool-namespace' "${discovery_out}"
+  forbid '--pool-group' "${discovery_out}"
+  forbid 'kind: InferencePool' "${discovery_out}"
+  require 'resources: \["pods"\]' "${discovery_out}"
+  forbid 'endpointslices' "${discovery_out}"
+
+  # Mode 3: a Kubernetes-backed discovery plugin supplies the endpoints.
+  render_discovery -f "${discovery_values}" \
+    || { echo "${chart}: endpointslice discovery render failed"; exit 1; }
+  forbid '--pool-name' "${discovery_out}"
+  forbid '--pool-namespace' "${discovery_out}"
+  forbid '--pool-group' "${discovery_out}"
+  forbid '--endpoint-selector' "${discovery_out}"
+  forbid '--endpoint-target-ports' "${discovery_out}"
+  require 'pluginRef: slice-discovery' "${discovery_out}"
+  require 'type: endpointslice-discovery' "${discovery_out}"
+  require 'name: discovery-discovery-test-epp-discovery' "${discovery_out}"
+  require 'resources: \["endpointslices"\]' "${discovery_out}"
+  require 'resources: \["pods"\]' "${discovery_out}"
+  forbid 'kind: InferencePool' "${discovery_out}"
+  forbid 'kind: InferenceObjective' "${discovery_out}"
+  # The plugin watches one namespace, so the Role and its binding belong there.
+  if ! awk 'BEGIN{RS="---"} /name: discovery-discovery-test-epp-discovery/ && !/namespace: model-servers/ {bad=1} END{exit bad}' "${discovery_out}"; then
+    echo "${chart}: the discovery Role and RoleBinding must live in the watched namespace"
+    exit 1
+  fi
+  ${KUBECTL_VALIDATE} "${discovery_out}" --local-crds "${TEMP_DIR}" \
+    || { echo "${chart}: endpointslice discovery manifests failed validation"; exit 1; }
+
+  # Values carried over from a pool or selector installation do not bring back
+  # the flags the plugin rejects.
+  render_discovery -f "${discovery_values}" --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    || { echo "${chart}: endpointslice discovery render with modelServers failed"; exit 1; }
+  forbid '--pool-name' "${discovery_out}"
+  forbid '--endpoint-selector' "${discovery_out}"
+  forbid 'kind: InferencePool' "${discovery_out}"
+  require 'resources: \["endpointslices"\]' "${discovery_out}"
+
+  render_discovery -f "${discovery_shared_values}" \
+    || { echo "${chart}: shared-plugin discovery render failed"; exit 1; }
+  forbid '--pool-name' "${discovery_out}"
+  forbid '--endpoint-selector' "${discovery_out}"
+  require 'resources: \["endpointslices"\]' "${discovery_out}"
+  forbid 'kind: InferencePool' "${discovery_out}"
+
+  render_discovery -f "${discovery_custom_values}" \
+    || { echo "${chart}: custom-file discovery render failed"; exit 1; }
+  forbid '--pool-name' "${discovery_out}"
+  forbid '--endpoint-selector' "${discovery_out}"
+  require 'resources: \["endpointslices"\]' "${discovery_out}"
+  forbid 'kind: InferencePool' "${discovery_out}"
+
+  # A configured discovery plugin of another type leaves the flags alone: only
+  # the types the EPP runs under its controller manager change the mode.
+  render_discovery -f "${discovery_values}" --set router.inferencePool.create=true \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.epp.pluginsConfig.plugins[0].type=file-discovery \
+    || { echo "${chart}: file discovery render failed"; exit 1; }
+  require '--pool-name' "${discovery_out}"
+  require 'kind: InferencePool' "${discovery_out}"
+  forbid 'endpointslices' "${discovery_out}"
+
+  # A plugins entry the EPP rejects reaches the EPP as it is written, and the
+  # endpoint discovery lookup reports no template error of its own for it. The
+  # standalone chart reads the same list for its Envoy client routes, where a
+  # non-map entry fails the render before the lookup runs.
+  if [ "${chart}" == "llm-d-router-gateway" ]; then
+    render_discovery --set router.modelServers.matchLabels.app=llm-instance-gateway \
+      --set 'router.epp.pluginsConfig.plugins[0]=queue-scorer' \
+      || { echo "${chart}: malformed plugins list render failed"; exit 1; }
+    require '--pool-name' "${discovery_out}"
+    forbid 'endpointslices' "${discovery_out}"
+  fi
+
+  # The EPP rejects --pool-name, so the chart must not create a pool it ignores.
+  # matchLabels keeps the pool itself renderable, leaving the plugin as the only conflict.
+  expect_discovery_fail -f "${discovery_values}" --set router.inferencePool.create=true \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway
+  # Without the watched namespace the chart cannot scope the Role.
+  expect_discovery_fail -f "${discovery_values}" \
+    --set router.epp.pluginsConfig.plugins[0].parameters.namespace=null
+
+  # Two releases of the same name in different namespaces watch the same
+  # namespace, so the Role and RoleBinding they put there need distinct names.
+  for release_ns in collide-a collide-b; do
+    collide_out="${TEMP_DIR}/${chart}-discovery-${release_ns}.yaml"
+    "${HELM}" template router "${SCRIPT_ROOT}/config/charts/${chart}" --namespace "${release_ns}" \
+      -f "${discovery_values}" > "${collide_out}" \
+      || { echo "${chart}: discovery render for release namespace ${release_ns} failed"; exit 1; }
+    collide_name="router-${release_ns}-epp-discovery"
+    role_ns=$(NAME="${collide_name}" "${YQ}" -N 'select(.kind == "Role" and .metadata.name == strenv(NAME)) | .metadata.namespace' "${collide_out}")
+    binding=$(NAME="${collide_name}" "${YQ}" -N 'select(.kind == "RoleBinding" and .metadata.name == strenv(NAME)) | .metadata.namespace + " " + .roleRef.name + " " + .subjects[0].name + "@" + .subjects[0].namespace' "${collide_out}")
+    if [ "${role_ns}" != "model-servers" ] || [ "${binding}" != "model-servers ${collide_name} router-epp@${release_ns}" ]; then
+      echo "${chart}: discovery RBAC for release namespace ${release_ns} is wrong (Role namespace '${role_ns}', RoleBinding '${binding}')"
+      exit 1
+    fi
+    # The name that omits the release namespace collides with the other release.
+    forbid 'name: router-epp-discovery' "${collide_out}"
+  done
+
+  # The agentgateway logical service backend declares a port, which the endpoints
+  # the plugin reports do not carry, so the chart names the value to set. The
+  # ports are nulled rather than left out, because a discovery-mode release
+  # reaches this config whenever the chart's own default for them is absent.
+  if [ "${chart}" == "llm-d-router-standalone" ]; then
+    if ! render_discovery -f "${discovery_values}" --set router.proxy.proxyType=agentgateway \
+      --set router.modelServers.targetPorts=null 2>&1 \
+      | grep -q 'router.modelServers.targetPorts must name at least one port when proxyType=agentgateway'; then
+      echo "${chart}: agentgateway discovery without modelServers must name router.modelServers.targetPorts"
+      exit 1
+    fi
+    render_discovery -f "${discovery_values}" --set router.proxy.proxyType=agentgateway \
+      --set 'router.modelServers.targetPorts[0].number=8000' \
+      || { echo "${chart}: agentgateway discovery render failed"; exit 1; }
+    require 'destinationMode: passthrough' "${discovery_out}"
+    forbid '--endpoint-selector' "${discovery_out}"
+
+    # With router.modelServers left out the chart's own default target port
+    # reaches the backend reference and the logical service that declares it.
+    render_discovery -f "${discovery_values}" --set router.proxy.proxyType=agentgateway \
+      || { echo "${chart}: agentgateway discovery render without modelServers failed"; exit 1; }
+    forbid '--endpoint-selector' "${discovery_out}"
+    agentgateway_config="${TEMP_DIR}/${chart}-discovery-agentgateway-config.yaml"
+    "${YQ}" -N 'select(.kind == "ConfigMap" and (.data | has("config.yaml"))) | .data["config.yaml"]' \
+      "${discovery_out}" > "${agentgateway_config}"
+    backend_port=$("${YQ}" -N '.binds[0].listeners[0].routes[0].backends[0].service.port' "${agentgateway_config}")
+    service_ports=$("${YQ}" -N '.services[0].ports | keys | map(tostring) | join(",")' "${agentgateway_config}")
+    if [ "${backend_port}" != "8000" ] || [ "${service_ports}" != "8000" ]; then
+      echo "${chart}: agentgateway discovery without modelServers must carry the default target port (backend port '${backend_port}', service ports '${service_ports}')"
+      exit 1
+    fi
+  fi
+
+  echo "Endpoint discovery checks passed for ${chart}."
+done
+
 echo "Running llm-d-router-standalone negative validation tests..."
 standalone_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false)
 agentgateway_args=(--set router.proxy.proxyType=agentgateway "${standalone_args[@]}" --set 'router.modelServers.targetPorts[0].number=8000')
@@ -3714,6 +3969,23 @@ if ! "${KUBECTL_VALIDATE}" "${linked_render_dir}" --local-crds "${TEMP_DIR}"; th
   echo "Kubectl validation failed for the ${linked_chart} chart"
   exit 1
 fi
+
+# The linked chart deploys cmd/router, which reads no EndpointSlices, so a
+# selected discovery plugin grants it nothing.
+chart="${linked_chart}"
+linked_discovery_out="${TEMP_DIR}/${linked_chart}-discovery.yaml"
+"${HELM}" template discovery "${SCRIPT_ROOT}/config/charts/${linked_chart}" --namespace discovery-test \
+  -f "${discovery_values}" "${linked_args[@]}" > "${linked_discovery_out}" \
+  || { echo "${linked_chart}: endpointslice discovery render failed"; exit 1; }
+# The configuration reaches the chart, so the absent RBAC is not an ignored value.
+require 'type: endpointslice-discovery' "${linked_discovery_out}"
+forbid 'endpointslices' "${linked_discovery_out}"
+linked_discovery_rbac=$("${YQ}" -N 'select((.kind == "Role" or .kind == "RoleBinding") and (.metadata.name | test("-discovery$"))) | .kind + "/" + .metadata.name' "${linked_discovery_out}")
+if [ -n "${linked_discovery_rbac}" ]; then
+  echo "${linked_chart}: renders discovery RBAC that cmd/router cannot use: ${linked_discovery_rbac}"
+  exit 1
+fi
+echo "Endpoint discovery checks passed for ${linked_chart}."
 
 echo "Verifying the llm-d-router-linked chart rejects values that have no effect on cmd/router..."
 expect_reject "${linked_chart}" ".Values.router.modelServers.matchLabels is required"

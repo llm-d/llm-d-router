@@ -53,18 +53,26 @@ Router deployment name
 {{- end -}}
 
 {{/*
-Cluster RBAC unique name
+RBAC name that stays unique when releases of the same name run in different
+namespaces. Callers that render a quoted name use llm-d-router.cluster-rbac-name.
 */}}
-{{- define "llm-d-router.cluster-rbac-name" -}}
+{{- define "llm-d-router.rbac-unique-name" -}}
 {{- $release := include "llm-d-router.baseName" . }}
 {{- $ns := .Release.Namespace | default "default" | lower | trim }}
 {{- if and (le (len $release) 40) (le (len $ns) 40) }}
-{{- printf "%s-%s-%s" $release $ns (include "llm-d-router.nameSuffix" .) | quote }}
+{{- printf "%s-%s-%s" $release $ns (include "llm-d-router.nameSuffix" .) }}
 {{- else }}
-{{- /* Truncating alone would let two namespaces share one cluster-scoped name. */ -}}
+{{- /* Truncating alone would let two namespaces share one name. */ -}}
 {{- $hash := printf "%s/%s" $release $ns | sha256sum | trunc 8 }}
-{{- printf "%s-%s-%s-%s" ($release | trunc 40) ($ns | trunc 40) $hash (include "llm-d-router.nameSuffix" .) | quote }}
+{{- printf "%s-%s-%s-%s" ($release | trunc 40) ($ns | trunc 40) $hash (include "llm-d-router.nameSuffix" .) }}
 {{- end }}
+{{- end -}}
+
+{{/*
+Cluster RBAC unique name
+*/}}
+{{- define "llm-d-router.cluster-rbac-name" -}}
+{{- include "llm-d-router.rbac-unique-name" . | quote }}
 {{- end -}}
 
 {{/*
@@ -304,11 +312,14 @@ Whether the standalone Envoy proxy renders a fallback route to the model
 servers. With fail-open on, ext_proc is skipped when EPP is unreachable, so
 nothing sets the destination header that original_destination_cluster routes
 on; the fallback route sends those requests to the pool through a headless
-Service instead.
+Service instead. That Service selects the model-server pods by label, so the
+route needs router.modelServers.matchLabels: the endpoints a discovery plugin
+reports are not selected by one.
 */}}
 {{- define "llm-d-router.proxy.failOpenFallback.enabled" -}}
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict -}}
-{{- if and (eq (include "llm-d-router.isStandaloneChart" .) "true") $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxy.failOpen" .) "true") -}}
+{{- $modelServers := .Values.router.modelServers | default dict -}}
+{{- if and (eq (include "llm-d-router.isStandaloneChart" .) "true") $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxy.failOpen" .) "true") $modelServers.matchLabels -}}
 true
 {{- else -}}
 false
@@ -868,6 +879,7 @@ true
 {{- include "llm-d-router.validations.epp.haMode" . }}
 {{- include "llm-d-router.validations.epp.resources" . }}
 {{- include "llm-d-router.validations.epp.inferenceObjectives" . }}
+{{- include "llm-d-router.validations.epp.endpointDiscovery" . }}
 {{- include "llm-d-router.validations.epp.tokenizer" . }}
 {{- include "llm-d-router.validations.epp.latencyPredictor" . }}
 {{- include "llm-d-router.validations.epp.autoscaling" . }}
