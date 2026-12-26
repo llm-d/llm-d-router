@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -1387,6 +1388,20 @@ func TestRenderStep_DroppedConnectionIsNotUnavailable(t *testing.T) {
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("expected 2 render calls, got %d", got)
+	}
+}
+
+func TestRenderStep_IdleConnTimeoutBelowVLLMKeepAlive(t *testing.T) {
+	step, err := NewRenderStep(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, ok := step.(*RenderStep).client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected an *http.Transport, got %T", step.(*RenderStep).client.Transport)
+	}
+	if got := transport.IdleConnTimeout; got <= 0 || got >= 5*time.Second {
+		t.Fatalf("expected an idle timeout above 0 and below 5s, got %v", got)
 	}
 }
 

@@ -59,6 +59,12 @@ const (
 	mmPayloadNone = "none"
 )
 
+// defaultRenderIdleConnTimeout is below vLLM's default HTTP keep-alive timeout
+// (VLLM_HTTP_TIMEOUT_KEEP_ALIVE, 5s), so the step normally closes an idle
+// connection first. The server's clock starts when it has written the response,
+// so it can still close first when the step takes about a second to read one.
+const defaultRenderIdleConnTimeout = 4 * time.Second
+
 func init() {
 	pipeline.Register(RenderStepName, NewRenderStep)
 }
@@ -89,7 +95,7 @@ func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, err
 		maxIdleConnsPerHost = v
 	}
 
-	idleConnTimeout := 90 * time.Second
+	idleConnTimeout := defaultRenderIdleConnTimeout
 	if v, ok, err := paramDuration(params, "idle_conn_timeout"); err != nil {
 		return nil, err
 	} else if ok {
