@@ -19,6 +19,7 @@ package metrics
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
@@ -34,31 +35,35 @@ type replicaSet struct {
 	// that every replica scrapes.
 	interval, fallback time.Duration
 
-	mu     sync.Mutex
 	source fwkdl.PeerSource
 	self   string // empty when the peer discovery does not report it
+
+	mu     sync.Mutex // held to refresh cached
+	cached atomic.Pointer[peerSnapshot]
+}
+
+type peerSnapshot struct {
 	peers  []string
 	readAt time.Time
 }
 
-func (r *replicaSet) id() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.self
-}
-
 // peerIDs returns the peers, which are read once per interval for all endpoints.
 func (r *replicaSet) peerIDs(now time.Time) []string {
+	if snap := r.cached.Load(); snap != nil && now.Sub(snap.readAt) < r.interval {
+		return snap.peers
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if now.Sub(r.readAt) >= r.interval {
-		r.readAt = now
-		r.peers = nil
-		for _, peer := range r.source.Peers() {
-			r.peers = append(r.peers, peer.ID.String())
-		}
+	if snap := r.cached.Load(); snap != nil && now.Sub(snap.readAt) < r.interval {
+		return snap.peers
 	}
-	return r.peers
+	raw := r.source.Peers()
+	peers := make([]string, len(raw))
+	for i, peer := range raw {
+		peers[i] = peer.ID.String()
+	}
+	r.cached.Store(&peerSnapshot{peers: peers, readAt: now})
+	return peers
 }
 
 var _ fwkdl.ScrapeSharer = (*Extractor)(nil)
@@ -67,21 +72,24 @@ var _ fwkdl.ScrapeSharer = (*Extractor)(nil)
 func (ext *Extractor) SharesScrapes() bool { return ext.exchange != nil }
 
 // SetScrapeTiming implements fwkdl.ScrapeSharer. An extractor of several sources
-// falls back at the pace of the slowest.
+// reads the peers at the pace of the fastest and falls back at the pace of the
+// slowest.
 func (ext *Extractor) SetScrapeTiming(interval, fallback time.Duration) {
 	r := &ext.exchange.replicas
-	r.interval, r.fallback = interval, max(r.fallback, fallback)
+	if r.interval == 0 || interval < r.interval {
+		r.interval = interval
+	}
+	r.fallback = max(r.fallback, fallback)
 }
 
 // SetPeerSource implements fwkdl.ScrapeSharer.
 func (ext *Extractor) SetPeerSource(source fwkdl.PeerSource) {
 	r := &ext.exchange.replicas
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.source = source
 	if id := source.SelfID(); id != (types.NamespacedName{}) {
 		r.self = id.String()
 	}
+	r.cached.Store(nil)
 }
 
 // NeedsScrape implements fwkdl.ScrapeSharer.
@@ -104,7 +112,7 @@ func (ext *Extractor) NeedsScrape(ep fwkdl.Endpoint, url string) bool {
 
 func (ext *Extractor) needsScrape(ep fwkdl.Endpoint, url string, now time.Time) bool {
 	x := ext.exchange
-	self, fallback := x.replicas.id(), x.replicas.fallback
+	self, fallback := x.replicas.self, x.replicas.fallback
 	if self == "" || fallback == 0 {
 		return true
 	}

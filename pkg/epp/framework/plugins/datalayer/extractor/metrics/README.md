@@ -114,7 +114,8 @@ With `syncCrossReplicaState: true` and peer discovery (`dataLayer.discovery.peer
 
 That is 450ms at the default intervals (50ms and 200ms), and 100ms at the `20ms` that the Helm charts set for `p2p-syncer`. When the first EPP dies, the second one replaces it at the full rate, and the others follow the second. An EPP that gets nothing from those before it scrapes for itself, for example while the replicas run different engine configs.
 
--   All extractors of the data source have to share their scrapes. If another extractor is bound to it, every EPP scrapes every endpoint.
+-   The peer discovery has to report the ID of the EPP itself, as `k8s-peer-discovery` does. Without it, every EPP scrapes every endpoint.
+-   All extractors of the data source have to share their scrapes. If another extractor is bound to it, by the configuration or by a plugin, every EPP scrapes every endpoint.
 -   Startup and `--validate-config` fail if `--metrics-staleness-threshold`, or the `metricsStalenessThreshold` of a `utilization-detector` or `utilization-filter`, is not above the fallback time. `utilization-detector` defaults to `200ms`. Leave some room above it: a scrape that arrives is applied at the next sync, so metrics get about as old as the fallback time while nothing fails, and one scrape interval older when an EPP dies.
 -   Only the EPP that scrapes an engine sees at once that it stops answering. The others poll it after the fallback time, and an `endpoint-health-filter` whose `pollSource` is this source counts their failures from then on.
 -   `llm_d_epp_datalayer_polls_total` counts the polls that an EPP made itself.

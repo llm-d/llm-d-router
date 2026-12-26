@@ -134,6 +134,20 @@ func (replicas scrapingReplicas) run(t testing.TB, url string, d time.Duration) 
 	return scrapes
 }
 
+// An extractor of two sources gets the shorter interval, which is the age of the
+// peer list, and the longer fallback.
+func TestSetScrapeTimingOfTwoSources(t *testing.T) {
+	const fast, slow = 50 * time.Millisecond, time.Second
+	for _, intervals := range [][]time.Duration{{fast, slow}, {slow, fast}} {
+		r := newExchangingReplica(t)
+		for _, interval := range intervals {
+			r.SetScrapeTiming(interval, 2*interval)
+		}
+		assert.Equal(t, fast, r.exchange.replicas.interval, "%v", intervals)
+		assert.Equal(t, 2*slow, r.exchange.replicas.fallback, "%v", intervals)
+	}
+}
+
 func TestReplicasSplitTheURLs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		replicas, without := newScrapingReplicas(t, "a", "b", "c", "d"), newScrapingReplicas(t, "a", "b", "c")

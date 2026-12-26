@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -61,6 +62,8 @@ type Runtime struct {
 
 	crossReplicaSyncer fwkdl.CrossReplicaSyncer
 	crossReplicaPub    *crossReplicaPublisher
+	// sharded holds the sources that EPP replicas can split. Written only by Configure.
+	sharded []ShardedSource
 
 	notificationSyncMu sync.RWMutex
 	// notificationSyncs remains nil until Start has registered every source.
@@ -171,6 +174,7 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 		boundTypes[srcName][extType] = struct{}{}
 	}
 
+	var polled []polledSource
 	gvk := newGvk()
 	if cfg != nil {
 		for _, srcCfg := range cfg.Sources {
@@ -187,14 +191,13 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 				if err != nil {
 					return fmt.Errorf("source %s: %w", srcName, err)
 				}
-				if requested := disp.Interval(); requested > 0 {
-					effective := time.Duration(period) * r.pollingInterval
-					if effective != requested {
-						logger.Info("source interval rounded to nearest base-tick multiple",
-							"source", srcName, "requested", requested, "effective", effective)
-					}
+				effective := time.Duration(period) * r.pollingInterval
+				if requested := disp.Interval(); requested > 0 && effective != requested {
+					logger.Info("source interval rounded to nearest base-tick multiple",
+						"source", srcName, "requested", requested, "effective", effective)
 				}
 				src = newIntervalDispatcher(disp, period)
+				polled = append(polled, polledSource{name: srcName, interval: effective, extractors: slices.Clone(srcCfg.Extractors)})
 			}
 
 			if err := r.registerSource(src, gvk); err != nil {
@@ -275,6 +278,12 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 				return fmt.Errorf("dispatcher %s rejected pending extractor %s: %w",
 					matchedSrc.TypedName(), pending.Extractor.TypedName(), err)
 			}
+			i := slices.IndexFunc(polled, func(src polledSource) bool { return src.name == srcName })
+			if i < 0 {
+				// A default source is polled on every tick.
+				i, polled = len(polled), append(polled, polledSource{name: srcName, interval: r.pollingInterval})
+			}
+			polled[i].extractors = append(polled[i].extractors, pending.Extractor)
 		} else {
 			r.extractors.Append(srcName, pending.Extractor)
 			if _, ok := matchedSrc.(fwkdl.NotificationSource); ok {
@@ -286,7 +295,8 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	if cfg != nil {
 		r.crossReplicaSyncer = cfg.Syncer
 		r.crossReplicaPub = newCrossReplicaPublisher(cfg.Syncer, r.extractors, cfg.SyncInterval, cfg.PublishTimeout)
-		for _, src := range ShardedSources(cfg, r.pollingInterval) {
+		r.sharded = shardedSources(cfg, polled)
+		for _, src := range r.sharded {
 			for _, ext := range src.extractors {
 				ext.SetScrapeTiming(src.Interval, src.Fallback())
 			}
@@ -294,6 +304,7 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	} else {
 		r.crossReplicaSyncer = nil
 		r.crossReplicaPub = nil
+		r.sharded = nil
 	}
 
 	logger.Info("Datalayer runtime configured",

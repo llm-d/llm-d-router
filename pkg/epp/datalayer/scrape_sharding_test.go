@@ -64,6 +64,7 @@ func TestConfigureSharesTiming(t *testing.T) {
 		syncer           fwkdl.CrossReplicaSyncer
 		off              bool
 		other            []fwkplugin.Plugin
+		pending          []fwkplugin.Plugin // registered from code
 		interval, sync   time.Duration
 		wantInt, wantAge time.Duration // zero: not sharded
 	}{
@@ -73,11 +74,25 @@ func TestConfigureSharesTiming(t *testing.T) {
 		{name: "no_syncer"},
 		{name: "syncer_without_imports", syncer: otherSyncer{}},
 		{name: "another_extractor", syncer: importingSyncer{}, other: []fwkplugin.Plugin{&stubExtractor{kind: "other"}}},
+		{name: "another_extractor_from_code", syncer: importingSyncer{}, pending: []fwkplugin.Plugin{&stubExtractor{kind: "other"}}},
+		{
+			name: "sharing_extractor_from_code", syncer: importingSyncer{}, wantInt: 50 * ms, wantAge: 450 * ms,
+			pending: []fwkplugin.Plugin{&stubSharer{stubExtractor: stubExtractor{kind: "other"}, shares: true}},
+		},
+		{
+			// The configured extractor of the same type wins, so this one is not bound.
+			name: "same_extractor_from_code", syncer: importingSyncer{}, wantInt: 50 * ms, wantAge: 450 * ms,
+			pending: []fwkplugin.Plugin{&stubExtractor{kind: "sharer"}},
+		},
 		{name: "sharing_off", syncer: importingSyncer{}, off: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sharer := &stubSharer{stubExtractor: stubExtractor{kind: "sharer"}, shares: !tc.off}
-			require.NoError(t, NewRuntime(50*ms).Configure(&Config{
+			r := NewRuntime(50 * ms)
+			for _, ext := range tc.pending {
+				require.NoError(t, r.Register(fwkdl.PendingRegistration{SourceType: "source", Extractor: ext}))
+			}
+			require.NoError(t, r.Configure(&Config{
 				Sources: []DataSourceConfig{{
 					Plugin:     &intervalSource{dataSource: dataSource{kind: "source"}, interval: tc.interval},
 					Extractors: append(tc.other, sharer),
@@ -87,6 +102,30 @@ func TestConfigureSharesTiming(t *testing.T) {
 			}, logr.Discard()))
 			assert.Equal(t, tc.wantInt, sharer.interval)
 			assert.Equal(t, tc.wantAge, sharer.fallback)
+			if tc.wantAge == 0 {
+				assert.Empty(t, r.ShardedSources())
+				return
+			}
+			require.Len(t, r.ShardedSources(), 1)
+			assert.Equal(t, tc.wantAge, r.ShardedSources()[0].Fallback())
+			for _, ext := range tc.pending {
+				if other, ok := ext.(*stubSharer); ok {
+					assert.Equal(t, tc.wantAge, other.fallback)
+				}
+			}
 		})
 	}
+}
+
+// TestConfigureSharesTimingOfDefaultSource registers the source and its
+// extractor from code. Such a source is polled on every tick.
+func TestConfigureSharesTimingOfDefaultSource(t *testing.T) {
+	sharer := &stubSharer{stubExtractor: stubExtractor{kind: "sharer"}, shares: true}
+	r := NewRuntime(50 * time.Millisecond)
+	require.NoError(t, r.Register(fwkdl.PendingRegistration{
+		SourceType: "source", Extractor: sharer, DefaultSource: &intervalSource{dataSource: dataSource{kind: "source"}},
+	}))
+	require.NoError(t, r.Configure(&Config{Syncer: importingSyncer{}}, logr.Discard()))
+	assert.Equal(t, 50*time.Millisecond, sharer.interval)
+	assert.Equal(t, 450*time.Millisecond, sharer.fallback)
 }

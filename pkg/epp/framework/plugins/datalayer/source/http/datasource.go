@@ -747,9 +747,10 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 // ErrPollSkipped means that another EPP replica scrapes the endpoint.
 func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
 	s.mu.RLock()
-	exts, sharers := slices.Clone(s.exts), s.sharers
+	sharers := s.sharers
+	allShare := len(sharers) > 0 && len(sharers) == len(s.exts)
 	s.mu.RUnlock()
-	if len(sharers) > 0 && len(sharers) == len(exts) && !s.needsScrape(ep, sharers) {
+	if allShare && !s.needsScrape(ep, sharers) {
 		return fwkdl.ErrPollSkipped
 	}
 	pollCtx, cancelPoll := context.WithTimeout(ctx, defaultStepTimeout)
@@ -758,6 +759,9 @@ func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) err
 	if err != nil {
 		return err
 	}
+	s.mu.RLock()
+	exts := slices.Clone(s.exts)
+	s.mu.RUnlock()
 	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep, ScrapeTime: scrapeTime}
 	for _, ext := range exts {
 		if ctx.Err() != nil {
@@ -774,9 +778,12 @@ func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) err
 // the endpoint. Data-parallel ranks behind one port have one URL.
 func (s *HTTPDataSource[T]) needsScrape(ep fwkdl.Endpoint, sharers []fwkdl.ScrapeSharer) bool {
 	target := s.getEndpoint(ep.GetMetadata()).String()
-	return slices.ContainsFunc(sharers, func(sharer fwkdl.ScrapeSharer) bool {
-		return sharer.NeedsScrape(ep, target)
-	})
+	for _, sharer := range sharers {
+		if sharer.NeedsScrape(ep, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // runExtractor invokes ext under panic recovery; both failures and panics increment LlmdDataLayerExtractErrorsTotal.

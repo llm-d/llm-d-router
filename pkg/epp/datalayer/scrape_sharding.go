@@ -20,6 +20,7 @@ import (
 	"time"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
 // ShardedSource is a polling source whose endpoints EPP replicas that know each
@@ -33,26 +34,34 @@ type ShardedSource struct {
 	extractors []fwkdl.ScrapeSharer
 }
 
-// ShardedSources returns the polling sources of cfg that a Runtime created with
-// pollingInterval can shard: the syncer imports what peers publish, and all
-// extractors of the source share their scrapes.
-func ShardedSources(cfg *Config, pollingInterval time.Duration) []ShardedSource {
+// polledSource is a polling source with the extractors that Configure bound to
+// it, from the configuration and from code.
+type polledSource struct {
+	name       string
+	interval   time.Duration
+	extractors []fwkplugin.Plugin
+}
+
+// ShardedSources returns the polling sources that EPP replicas can split: the
+// syncer imports what peers publish, and all extractors bound to the source
+// share their scrapes. Call it after Configure.
+func (r *Runtime) ShardedSources() []ShardedSource { return r.sharded }
+
+func shardedSources(cfg *Config, polled []polledSource) []ShardedSource {
 	if _, ok := cfg.Syncer.(fwkdl.CrossReplicaPeerReader); !ok {
 		return nil
 	}
 	var sharded []ShardedSource
-	intervals := PollingIntervals(cfg, pollingInterval)
-	for _, src := range cfg.Sources {
-		name := src.Plugin.TypedName().Name
+	for _, src := range polled {
 		var extractors []fwkdl.ScrapeSharer
-		for _, ext := range src.Extractors {
+		for _, ext := range src.extractors {
 			if sharer, ok := ext.(fwkdl.ScrapeSharer); ok && sharer.SharesScrapes() {
 				extractors = append(extractors, sharer)
 			}
 		}
-		if interval, ok := intervals[name]; ok && len(extractors) > 0 && len(extractors) == len(src.Extractors) {
+		if len(extractors) > 0 && len(extractors) == len(src.extractors) {
 			sharded = append(sharded, ShardedSource{
-				Name: name, Interval: interval, SyncInterval: effectiveSyncInterval(cfg.SyncInterval), extractors: extractors,
+				Name: src.name, Interval: src.interval, SyncInterval: effectiveSyncInterval(cfg.SyncInterval), extractors: extractors,
 			})
 		}
 	}

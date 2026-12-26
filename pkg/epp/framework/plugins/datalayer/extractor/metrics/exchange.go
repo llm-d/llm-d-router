@@ -260,7 +260,7 @@ func (e *sharedEndpoint) publish(x *exchange, mapping *Mapping, m *fwkdl.Metrics
 		Publisher: x.publisher,
 		Sequence:  x.sequence.Add(1),
 		Endpoint:  e.id,
-		Replica:   x.replicas.id(),
+		Replica:   x.replicas.self,
 		Mapping:   x.mappings[mapping],
 		Values:    values,
 		fetched:   m.UpdateTime,

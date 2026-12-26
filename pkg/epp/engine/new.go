@@ -357,19 +357,14 @@ func instantiateAndCheckConfig(
 			disc = da.extraDiscovery
 		}
 	}
+	var peers fwkdl.PeerDiscovery
 	if da.mode == RunModeK8s {
 		var fcSyncer fwkplugin.Plugin
 		if eppConfig.FlowControlConfig != nil {
 			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
 		}
-		peers, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer)
-		if err != nil {
+		if peers, err = ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
 			return nil, err
-		}
-		if peers != nil {
-			if err := loader.ValidateScrapeSharding(handle, eppConfig.DataConfig, cfg.MetricsStalenessThreshold); err != nil {
-				return nil, err
-			}
 		}
 	}
 	if da.mode == RunModeNonK8s {
@@ -386,6 +381,11 @@ func instantiateAndCheckConfig(
 	}
 	if err := dlRuntime.Configure(eppConfig.DataConfig, logger); err != nil {
 		return nil, fmt.Errorf("failed to configure datalayer: %w", err)
+	}
+	if _, ok := peers.(fwkdl.SelfIdentifier); ok {
+		if err := loader.ValidateScrapeSharding(handle, dlRuntime.ShardedSources(), cfg.MetricsStalenessThreshold); err != nil {
+			return nil, err
+		}
 	}
 	if da.mode == RunModeK8s && da.configuredDiscovery && o.endpointDiscovery == nil {
 		if err := CheckKubernetesDiscoveryNotificationSource(dlRuntime, disc); err != nil {

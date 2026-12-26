@@ -154,6 +154,7 @@ func TestReplicaReadsEndpointScrapedByItsPeers(t *testing.T) {
 type scrapeFleet struct {
 	endpoints [][]fwkdl.Endpoint // by replica and engine
 	crash     []context.CancelFunc
+	engines   []*httptest.Server
 	scrapes   []atomic.Int64 // by engine
 }
 
@@ -171,6 +172,7 @@ func newScrapeFleet(t testing.TB, replicas, engines int, syncInterval time.Durat
 			fmt.Fprint(w, "vllm:num_requests_waiting 1\nvllm:num_requests_running 2\nvllm:kv_cache_usage_perc 0.5\n")
 		}))
 		t.Cleanup(engine.Close)
+		f.engines = append(f.engines, engine)
 		hosts[i] = engine.Listener.Addr().String()
 	}
 	peers := localReplicas(t, replicas)
@@ -264,6 +266,9 @@ func BenchmarkShardedScraping(b *testing.B) {
 				takeover += float64(worst(3*time.Second, 1).Milliseconds())
 				for _, crash := range f.crash {
 					crash()
+				}
+				for _, engine := range f.engines {
+					engine.Close()
 				}
 			}
 			n := float64(b.N)

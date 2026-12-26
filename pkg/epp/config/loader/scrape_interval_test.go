@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrgpu "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/gpu"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p"
@@ -296,7 +297,10 @@ dataLayer:
 			cfg, err := InstantiateAndConfigure(rawConfig, handle, logr.Discard())
 			require.NoError(t, err)
 
-			err = ValidateScrapeSharding(handle, cfg.DataConfig, cmp.Or(tc.flag, 2*time.Second))
+			dlRuntime := datalayer.NewRuntime(handle.RefreshMetricsInterval())
+			require.NoError(t, dlRuntime.Configure(cfg.DataConfig, logr.Discard()))
+
+			err = ValidateScrapeSharding(handle, dlRuntime.ShardedSources(), cmp.Or(tc.flag, 2*time.Second))
 			if len(tc.wantErrs) == 0 {
 				require.NoError(t, err)
 				return
