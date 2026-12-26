@@ -149,7 +149,7 @@ func computeEndpointSessionSummary(
 // EndpointSessionSummary off the dispatch path and publishes each snapshot
 // atomically behind its EndpointSessionSummaryDataKey DynamicAttribute.
 func (p *Producer) RefreshEndpointSummaries() {
-	sessions, versions, buckets := p.registry.snapshotForSummary()
+	sessions, bases, buckets := p.registry.snapshotForSummary()
 	if len(buckets) == 0 {
 		return
 	}
@@ -209,13 +209,17 @@ func (p *Producer) RefreshEndpointSummaries() {
 			bucket.summary.Store(summary)
 		}
 	}
-	p.registry.applyEvictionCredits(p.evictionCredits(sessions, versions, buckets))
+	p.registry.applyEvictionCredits(p.evictionCredits(sessions, bases, buckets))
 }
 
 // evictionCredits joins each quiescent bound session against the issuing
-// prefix producer and returns the part of its working set no longer resident
-// on its bound endpoint. Running, archived, and unhashed sessions get none.
-func (p *Producer) evictionCredits(sessions []SessionState, versions []uint64, buckets map[string]*endpointBucket) []evictionCredit {
+// prefix producer and returns the part of its working set evicted from its
+// bound endpoint. Only blocks an earlier refresh saw there count as evicted: a
+// block never seen may be waiting to be indexed. The hashes can cover less of
+// the prompt than the engine holds, so the tokens are the session's size
+// scaled by the evicted share of its hashed blocks. Running, archived, and
+// unhashed sessions get none.
+func (p *Producer) evictionCredits(sessions []SessionState, bases []creditBasis, buckets map[string]*endpointBucket) []evictionCredit {
 	var credits []evictionCredit
 	for i := range sessions {
 		s := &sessions[i]
@@ -226,19 +230,17 @@ func (p *Producer) evictionCredits(sessions []SessionState, versions []uint64, b
 		if _, active := buckets[s.Endpoint]; !active {
 			continue
 		}
-		est := EstimateSessionEndpointResidency(*s, s.Endpoint, p.resolvePrefixPeeker)
+		basis := bases[i]
 		var evicted int64
-		if est.FromPrefixPeeker {
-			evicted = max(s.ContextSize()-est.ResidentTokens, 0)
+		if est := EstimateSessionEndpointResidency(*s, s.Endpoint, p.resolvePrefixPeeker); est.FromPrefixPeeker {
+			basis.seenResident = max(basis.seenResident, est.MatchedBlocks)
+			hashed := max(s.ContextSize()-s.siblingThreadTokens(), 0)
+			evicted = hashed * int64(basis.seenResident-est.MatchedBlocks) / int64(len(s.PromptBlockHashes.Hashes))
 		}
-		if evicted == s.EvictedTokens {
+		if evicted == s.EvictedTokens && basis == bases[i] {
 			continue
 		}
-		credits = append(credits, evictionCredit{
-			identity: s.SessionID,
-			version:  versions[i],
-			tokens:   evicted,
-		})
+		credits = append(credits, evictionCredit{identity: s.SessionID, basis: basis, tokens: evicted})
 	}
 	return credits
 }

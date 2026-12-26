@@ -534,6 +534,8 @@ func (a *ThunderAgent) snapshot() ledgerSnapshot {
 		}
 	}
 	a.mu.Unlock()
+	// Sessions can start a turn or leave between the two reads above.
+	snap.idle = max(snap.idle, 0)
 
 	for i := range snaps {
 		snap.endpoints[snaps[i].id] = endpointSnapshot{

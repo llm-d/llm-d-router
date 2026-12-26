@@ -153,11 +153,6 @@ func (a *ThunderAgent) sessionReader() sessionstate.SessionReader {
 			return r
 		}
 	}
-	for _, plg := range a.handle.GetAllPlugins() {
-		if r, ok := plg.(sessionstate.SessionReader); ok {
-			return r
-		}
-	}
 	return nil
 }
 

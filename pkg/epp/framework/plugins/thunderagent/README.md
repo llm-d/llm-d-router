@@ -91,10 +91,10 @@ session that gives up its room is paused: it stops counting against the pod and 
 again. Sessions with a turn queued in any queue or priority band
 (`session-state-producer`'s `PendingRequests`) are never paused. Pausing happens only
 when a session is picked; `session-state-producer` evicts sessions idle past
-its `evictionTtlSeconds` and emits `SessionEvent` notifications that
-`thunder-agent` consumes via `SessionEventSubscriber` to refresh its pause and
-reservation overlays against the session's current state, without background
-polling. An archived session loses its pause, and its next turn dispatches only
+its `evictionTtlSeconds`. The producer emits `SessionEvent` notifications for
+status and binding changes, but not for TTL eviction. `thunder-agent` consumes
+them via `SessionEventSubscriber` to refresh its pause and reservation overlays
+against the session's current state. An archived session loses its pause, and its next turn dispatches only
 when its pod has room, like a paused session's.
 
 Session retention: a session that never returns counts toward its pod's working

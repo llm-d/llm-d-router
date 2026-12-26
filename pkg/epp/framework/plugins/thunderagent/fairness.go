@@ -157,7 +157,8 @@ func (a *ThunderAgent) Pick(ctx context.Context, band fwkfc.PriorityBandAccessor
 		if prev := candByID[c.id]; prev == nil || (!prev.hasState && c.hasState) {
 			candByID[c.id] = c
 		}
-		if !c.hasState || c.state.Endpoint == "" {
+		// A session that holds no KV can be placed on any pod.
+		if !c.hasState || c.state.Endpoint == "" || c.state.ContextSize() == 0 {
 			scanAll = true
 		} else {
 			scanPods[c.state.Endpoint] = true
@@ -169,6 +170,12 @@ func (a *ThunderAgent) Pick(ctx context.Context, band fwkfc.PriorityBandAccessor
 	// reclaimable sessions.
 	a.mu.Lock()
 	snaps := a.endpointSnapshotsLocked()
+	for id := range scanPods {
+		// A session bound to a pod outside the pool is placed like a new one.
+		if a.endpoints[id] == nil {
+			scanAll = true
+		}
+	}
 	a.mu.Unlock()
 	a.readPodSnapshots(snaps, now, func(id string) bool { return scanAll || scanPods[id] })
 
@@ -314,7 +321,7 @@ func (a *ThunderAgent) classifyLocked(c *candidate, now time.Time) {
 // fitsLocked reports whether c may dispatch under the current pod room, or
 // skips the check for admitted sessions or when no pool data is available.
 func (a *ThunderAgent) fitsLocked(c *candidate, pods map[string]*endpointView) bool {
-	if c.class == classAdmitted || len(pods) == 0 {
+	if c.class == classAdmitted || len(a.endpoints) == 0 {
 		return true
 	}
 	switch c.class {

@@ -475,14 +475,14 @@ func TestEndpointArchivedAndEvictedRollups(t *testing.T) {
 	r.RecordResponse("s1", "a2", true, TurnUsage{TotalTokens: 750}, ResponseSignal{})
 
 	// A credit from a current snapshot applies; one from a stale snapshot does not.
-	sessions, versions, _ := r.snapshotForSummary()
+	sessions, bases, _ := r.snapshotForSummary()
 	var credits []evictionCredit
 	for i, s := range sessions {
 		if s.SessionID == "s2" {
-			credits = append(credits, evictionCredit{identity: "s2", version: versions[i], tokens: 300})
+			credits = append(credits, evictionCredit{identity: "s2", basis: bases[i], tokens: 300})
 		}
 	}
-	stale := []evictionCredit{{identity: "s1", version: 0, tokens: 500}}
+	stale := []evictionCredit{{identity: "s1", tokens: 500}}
 	r.applyEvictionCredits(append(credits, stale...))
 	assert.Equal(t, int64(300), viewA.EvictedTokens())
 	state, _ := r.Lookup("s2")

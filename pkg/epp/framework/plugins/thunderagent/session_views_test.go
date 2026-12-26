@@ -339,6 +339,9 @@ func TestJoinedInFlightAndResidencyViews(t *testing.T) {
 	}, epA.GetMetadata())
 	require.Equal(t, float64(800), agent.snapshot().endpoints["default/pod-a"].workingSet)
 
+	producer.RefreshEndpointSummaries()
+	require.Equal(t, float64(800), agent.snapshot().endpoints["default/pod-a"].workingSet)
+
 	// Evict 6 blocks from pod-a's KV index: after the refresh joins s1 against
 	// the peeker, its footprint drops from 800 to 200, letting a 700-token
 	// newcomer fit without pausing s1.
@@ -677,7 +680,7 @@ func TestPausedSessionReleasesOnlyResidentTokens(t *testing.T) {
 	peeker := &stubPrefixPeeker{
 		name:    "stub-prefix-peeker",
 		blkSize: 100,
-		held:    map[string]map[uint64]struct{}{"default/pod-a": {1: {}, 2: {}}},
+		held:    map[string]map[uint64]struct{}{"default/pod-a": {1: {}, 2: {}, 3: {}, 4: {}, 5: {}, 6: {}, 7: {}, 8: {}}},
 	}
 	ctx, idProvider, producer, agent, runtime := setupSessionTestRig(t, `{"fallbackCapacityTokens": 1000}`,
 		func(fwkplugin.Handle) []fwkplugin.Plugin { return []fwkplugin.Plugin{peeker} })
@@ -698,10 +701,118 @@ func TestPausedSessionReleasesOnlyResidentTokens(t *testing.T) {
 	completeSessionTurn(ctx, t, idProvider, producer, epA, "r-other", "s-other", "", 300, false)
 	agent.Saturation(ctx, []fwkdl.Endpoint{epA})
 	producer.RefreshEndpointSummaries()
+	require.Equal(t, float64(800+300), workingSet(agent, "pod-a"))
+	peeker.mu.Lock()
+	peeker.held["default/pod-a"] = map[uint64]struct{}{1: {}, 2: {}}
+	peeker.mu.Unlock()
+	producer.RefreshEndpointSummaries()
 	require.Equal(t, float64(200+300), workingSet(agent, "pod-a"))
 
 	agent.mu.Lock()
 	agent.local["s1"] = &localSession{endpointHint: "default/pod-a", paused: true, pausedAtTurns: 1}
 	agent.mu.Unlock()
 	require.Equal(t, float64(300), workingSet(agent, "pod-a"))
+}
+
+// Only blocks that were resident and are gone lower the working set. The hashes
+// can cover less of the prompt than the engine holds, and new blocks reach the
+// prefix index late.
+func TestEvictionCreditCountsOnlyEvictedBlocks(t *testing.T) {
+	const tokens = 800
+	tests := []struct {
+		name   string
+		hashes int
+		// held is the number of leading blocks indexed at each refresh.
+		held []int
+		want []float64
+	}{
+		{name: "hashes_cover_part_of_prompt", hashes: 2, held: []int{2}, want: []float64{tokens}},
+		{name: "hashes_cover_more_than_reported_usage", hashes: 10, held: []int{10, 5}, want: []float64{tokens, tokens / 2}},
+		{name: "blocks_not_yet_indexed", hashes: 8, held: []int{0, 3, 8}, want: []float64{tokens, tokens, tokens}},
+		{name: "evicted_after_partial_index", hashes: 8, held: []int{4, 2}, want: []float64{tokens, tokens * 3 / 4}},
+		{name: "partial_hashes_evicted", hashes: 2, held: []int{2, 0, 2}, want: []float64{tokens, 0, tokens}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			peeker := &stubPrefixPeeker{name: "stub-prefix-peeker", blkSize: 100, held: map[string]map[uint64]struct{}{}}
+			ctx, idProvider, producer, agent, runtime := setupSessionTestRig(t, `{"fallbackCapacityTokens": 1000}`,
+				func(fwkplugin.Handle) []fwkplugin.Plugin { return []fwkplugin.Plugin{peeker} })
+			epA := podEndpoint(ctx, t, runtime, "pod-a")
+
+			hashes := make([]uint64, tc.hashes)
+			for i := range hashes {
+				hashes[i] = uint64(i + 1)
+			}
+			req := makeSessionReq(ctx, t, idProvider, producer, "r1", "s1", "", 400)
+			req.PutAttribute(attrprefix.PromptBlockHashesDataKey, attrprefix.PromptBlockHashes{
+				ProducerName:    peeker.TypedName().Name,
+				BlockSizeTokens: 100,
+				Hashes:          hashes,
+			})
+			dispatchSessionTurn(ctx, t, producer, req, epA)
+			producer.ResponseBody(ctx, req, &fwkrh.Response{
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseNatural,
+				Usage:            fwkrequest.Usage{TotalTokens: tokens},
+			}, epA.GetMetadata())
+			agent.Saturation(ctx, []fwkdl.Endpoint{epA})
+
+			for i, held := range tc.held {
+				set := make(map[uint64]struct{}, held)
+				for _, h := range hashes[:held] {
+					set[h] = struct{}{}
+				}
+				peeker.mu.Lock()
+				peeker.held["default/pod-a"] = set
+				peeker.mu.Unlock()
+				producer.RefreshEndpointSummaries()
+				require.Equal(t, tc.want[i], workingSet(agent, "pod-a"), "refresh %d", i)
+			}
+		})
+	}
+}
+
+// Every pod is full and only pod-0 has a reclaimable session. A session that is
+// placed like a new one can take that room although it was bound to pod-1.
+func TestPickScansOtherPodsForUnplacedSession(t *testing.T) {
+	newRig := func(t *testing.T) *benchRig {
+		r := newBenchRig(t, 2, 2, benchTurnTokens, 0)
+		dispatchSessionTurn(r.ctx, t, r.producer, r.newReq("s1"), r.eps[1])
+		return r
+	}
+
+	t.Run("rejected_on_bound_pod", func(t *testing.T) {
+		r := newRig(t)
+		req := r.newReq("s")
+		dispatchSessionTurn(r.ctx, t, r.producer, req, r.eps[1])
+		r.producer.ResponseBody(r.ctx, req, &fwkrh.Response{
+			EndOfStream: true,
+			Headers:     map[string]string{":status": "400"},
+		}, r.eps[1].GetMetadata())
+
+		q := r.queueOf("s")
+		require.Equal(t, q, pick(t, r.agent, q))
+		require.True(t, rigPaused(r, "s0"))
+	})
+
+	t.Run("bound_pod_left_the_pool", func(t *testing.T) {
+		r := newRig(t)
+		q := r.queueOf("s1")
+		r.agent.mu.Lock()
+		r.agent.deleteEndpointLocked("default/pod-1")
+		r.agent.mu.Unlock()
+
+		require.Equal(t, q, pick(t, r.agent, q))
+		require.True(t, rigPaused(r, "s0"))
+	})
+}
+
+// A pod replaced while Pick reads session facts leaves no view for one cycle.
+// The gate waits for the next cycle instead of admitting everything.
+func TestFitsHoldsWhilePodViewsAreMissing(t *testing.T) {
+	r := newBenchRig(t, 1, 1, benchTurnTokens, 0)
+	r.agent.mu.Lock()
+	defer r.agent.mu.Unlock()
+	require.False(t, r.agent.fitsLocked(&candidate{id: "new", class: classNew, tokens: 1}, nil))
+	require.True(t, r.agent.fitsLocked(&candidate{id: "new", class: classNew, tokens: 1, starving: true}, nil))
 }

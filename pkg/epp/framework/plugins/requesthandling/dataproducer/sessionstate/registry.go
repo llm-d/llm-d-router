@@ -69,6 +69,18 @@ type sessionRecord struct {
 	// version increments on every state change so an eviction credit computed
 	// from an older snapshot is discarded. Guarded by SessionStateRegistry.mu.
 	version uint64
+	// seenResident is the most leading prompt blocks a summary refresh found
+	// on seenResidentOn since PromptBlockHashes was recorded. Guarded by
+	// SessionStateRegistry.mu.
+	seenResident   int
+	seenResidentOn string
+}
+
+func (record *sessionRecord) seenResidentOnBoundLocked() int {
+	if record.seenResidentOn != record.state.Endpoint {
+		return 0
+	}
+	return record.seenResident
 }
 
 func (record *sessionRecord) syncVisitedEndpointsLocked() {
@@ -529,7 +541,7 @@ func (r *SessionStateRegistry) Lookup(identity string) (SessionState, bool) {
 // snapshotForSummary captures read-only copies of all tracked session states
 // and the active endpoint buckets under one brief lock so summary refresh runs
 // all prefix-cache peeks without holding r.mu.
-func (r *SessionStateRegistry) snapshotForSummary() ([]SessionState, []uint64, map[string]*endpointBucket) {
+func (r *SessionStateRegistry) snapshotForSummary() ([]SessionState, []creditBasis, map[string]*endpointBucket) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -549,19 +561,26 @@ func (r *SessionStateRegistry) snapshotForSummary() ([]SessionState, []uint64, m
 	// InFlightRequestIDs) are replaced rather than mutated in place, so value
 	// copies of record.state are safe to read after unlocking.
 	sessions := make([]SessionState, 0, len(r.sessions))
-	versions := make([]uint64, 0, len(r.sessions))
+	bases := make([]creditBasis, 0, len(r.sessions))
 	for _, record := range r.sessions {
 		sessions = append(sessions, record.state)
-		versions = append(versions, record.version)
+		bases = append(bases, creditBasis{version: record.version, seenResident: record.seenResidentOnBoundLocked()})
 	}
-	return sessions, versions, buckets
+	return sessions, bases, buckets
 }
 
-// evictionCredit is the non-resident part of one quiescent session's working
-// set on its bound endpoint, computed from a snapshot at version.
+// creditBasis is the record bookkeeping an eviction credit is computed from.
+type creditBasis struct {
+	version uint64
+	// seenResident is the most leading prompt blocks seen on the bound endpoint.
+	seenResident int
+}
+
+// evictionCredit is the evicted part of one quiescent session's working set on
+// its bound endpoint, computed from a snapshot at basis.version.
 type evictionCredit struct {
 	identity string
-	version  uint64
+	basis    creditBasis
 	tokens   int64
 }
 
@@ -575,7 +594,11 @@ func (r *SessionStateRegistry) applyEvictionCredits(credits []evictionCredit) {
 	defer r.mu.Unlock()
 	for _, c := range credits {
 		record, ok := r.sessions[c.identity]
-		if !ok || record.version != c.version || record.state.EvictedTokens == c.tokens {
+		if !ok || record.version != c.basis.version {
+			continue
+		}
+		record.seenResident, record.seenResidentOn = c.basis.seenResident, record.state.Endpoint
+		if record.state.EvictedTokens == c.tokens {
 			continue
 		}
 		record.state.EvictedTokens = c.tokens
@@ -649,6 +672,7 @@ func (r *SessionStateRegistry) RecordThreadDispatch(identity, threadID, requestI
 	}
 	if promptHashes.ProducerName != "" && len(promptHashes.Hashes) > 0 && record.ownsPromptHashesLocked(thread, t) {
 		record.state.PromptBlockHashes = promptHashes.Clone()
+		record.seenResident = 0
 		if record.state.PromptHashesThread != thread {
 			record.state.PromptHashesThread = thread
 			record.state.LastCompletionTokens = 0
