@@ -454,9 +454,37 @@ func assertHeapProperty(t *testing.T, q *priorityQueue, msgAndArgs ...any) {
 	}
 }
 
+// TestPriorityQueue_RemoveFailedItem covers an Add between a caller's Peek and Remove in which the policy panics on the
+// item that Peek returned. The caller must not get it to dispatch, and Cleanup returns it.
+func TestPriorityQueue_RemoveFailedItem(t *testing.T) {
+	t.Parallel()
+	now, broken := time.Now(), false
+	q := New(&mocks.MockOrderingPolicy{LessFunc: func(a, b flowcontrol.QueueItemAccessor) bool {
+		if broken {
+			panic("no deadline")
+		}
+		return enqueueTimePolicy.Less(a, b)
+	}})
+	q.Add(itemAt(10, "1", now))
+	head := q.Peek()
+	broken = true
+	q.Add(itemAt(10, "2", now.Add(time.Second)))
+
+	removed, err := q.Remove(head.Handle())
+	require.ErrorIs(t, err, contracts.ErrQueueItemNotFound)
+	assert.Nil(t, removed)
+	assert.Equal(t, 2, q.Len())
+	assert.False(t, head.Handle().IsInvalidated())
+
+	assert.Len(t, q.Cleanup(func(flowcontrol.QueueItemAccessor) bool { return false }), 2)
+	assert.True(t, head.Handle().IsInvalidated())
+	assert.Zero(t, q.Len())
+	assert.Zero(t, q.ByteSize())
+}
+
 // TestPriorityQueue_PolicyPanic lets the policy start to panic on every subset of the queued items, then reorders the
 // heap with each operation. Exactly the items of the comparisons it panicked in fail: Peek never offers them and Cleanup
-// returns them. The others are dispatched in order.
+// returns them, also when they fail in that call. The others are dispatched in order.
 func TestPriorityQueue_PolicyPanic(t *testing.T) {
 	t.Parallel()
 	ids := []string{"1", "2", "3", "4", "5", "6", "7"}
@@ -482,6 +510,14 @@ func TestPriorityQueue_PolicyPanic(t *testing.T) {
 				}
 
 				want := ids[1:]
+				failed := []string{}
+				cleanup := func(predicate contracts.PredicateFunc) {
+					for _, item := range q.Cleanup(predicate) {
+						if id := item.OriginalRequest().ID(); id != "1" || op != "cleanup" {
+							failed = append(failed, id)
+						}
+					}
+				}
 				switch op {
 				case "add":
 					q.Add(itemAt(10, "0", now.Add(-time.Second)))
@@ -490,7 +526,9 @@ func TestPriorityQueue_PolicyPanic(t *testing.T) {
 					_, err := q.Remove(q.Peek().Handle())
 					require.NoError(t, err)
 				case "cleanup":
-					q.Cleanup(func(item flowcontrol.QueueItemAccessor) bool { return item.OriginalRequest().ID() == "1" })
+					cleanup(func(item flowcontrol.QueueItemAccessor) bool { return item.OriginalRequest().ID() == "1" })
+					require.ElementsMatch(t, wantFailed, failed, "subset %b", subset)
+					require.Equal(t, len(want)-len(failed), q.Len(), "subset %b", subset)
 				}
 
 				var dispatched []string
@@ -499,11 +537,9 @@ func TestPriorityQueue_PolicyPanic(t *testing.T) {
 					require.NoError(t, err)
 					dispatched = append(dispatched, head.OriginalRequest().ID())
 				}
-				left := q.Cleanup(func(flowcontrol.QueueItemAccessor) bool { return false })
-				failed := make([]string, len(left))
-				for i, item := range left {
-					failed[i] = item.OriginalRequest().ID()
-				}
+				cleanup(func(flowcontrol.QueueItemAccessor) bool { return false })
+				require.Zero(t, q.Len(), "subset %b", subset)
+				require.Zero(t, q.ByteSize(), "subset %b", subset)
 				require.IsIncreasing(t, dispatched, "subset %b", subset)
 				require.ElementsMatch(t, wantFailed, failed, "subset %b", subset)
 				require.ElementsMatch(t, want, append(dispatched, failed...), "subset %b", subset)

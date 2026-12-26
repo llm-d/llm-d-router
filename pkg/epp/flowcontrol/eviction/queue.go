@@ -36,7 +36,7 @@ type heapEntry struct {
 	item  *flowcontrol.EvictionItem
 	index int
 	// failed is set on both entries of a comparison the ordering policy panicked in. A failed entry sorts
-	// behind all others without another policy call and is never evicted.
+	// behind all others without another policy call until settle removes it from the heap.
 	failed bool
 }
 
@@ -90,7 +90,7 @@ func (q *EvictionQueue) Track(item *flowcontrol.EvictionItem) {
 		heap.Push(&q.h, e)
 		q.handles[item.RequestID] = e
 	}
-	q.h.settle()
+	q.settle()
 }
 
 func (q *EvictionQueue) accept(item *flowcontrol.EvictionItem) bool {
@@ -105,8 +105,8 @@ func (q *EvictionQueue) Untrack(requestID string) {
 
 	if e, ok := q.handles[requestID]; ok {
 		heap.Remove(&q.h, e.index)
-		q.h.settle()
 		delete(q.handles, requestID)
+		q.settle()
 	}
 
 	delete(q.allInFlight, requestID)
@@ -119,14 +119,35 @@ func (q *EvictionQueue) Untrack(requestID string) {
 func (q *EvictionQueue) PopIfBelow(priorityBound int) *flowcontrol.EvictionItem {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.h.Len() == 0 || q.h.entries[0].failed || q.h.entries[0].item.Priority >= priorityBound {
+	if q.h.Len() == 0 || q.h.entries[0].item.Priority >= priorityBound {
 		return nil
 	}
 	e := heap.Pop(&q.h).(*heapEntry)
-	q.h.settle()
 	delete(q.handles, e.item.RequestID)
 	delete(q.allInFlight, e.item.RequestID)
+	q.settle()
 	return e.item
+}
+
+// settle removes the failed entries from the heap and restores its order. More can fail while it does, so it
+// repeats until none does. The requests stay in flight.
+func (q *EvictionQueue) settle() {
+	for q.h.unsettled {
+		q.h.unsettled = false
+		kept := 0
+		for _, e := range q.h.entries {
+			if e.failed {
+				delete(q.handles, e.item.RequestID)
+				continue
+			}
+			e.index = kept
+			q.h.entries[kept] = e
+			kept++
+		}
+		clear(q.h.entries[kept:])
+		q.h.entries = q.h.entries[:kept]
+		heap.Init(&q.h)
+	}
 }
 
 // Peek returns a shallow copy of the most-evictable item without removing it, or nil if the heap
@@ -135,7 +156,7 @@ func (q *EvictionQueue) PopIfBelow(priorityBound int) *flowcontrol.EvictionItem 
 func (q *EvictionQueue) Peek() *flowcontrol.EvictionItem {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.h.Len() == 0 || q.h.entries[0].failed {
+	if q.h.Len() == 0 {
 		return nil
 	}
 	item := *q.h.entries[0].item
@@ -183,15 +204,6 @@ func (h *evictionHeap) Less(i, j int) bool {
 func (h *evictionHeap) policyLess(a, b *flowcontrol.EvictionItem) (less, ok bool) {
 	defer policyguard.Recover(orderingExtensionPoint, h.policy)
 	return h.policy.Less(a, b), true
-}
-
-// settle restores the heap order after entries failed. More can fail while it does, so it repeats until
-// none does.
-func (h *evictionHeap) settle() {
-	for h.unsettled {
-		h.unsettled = false
-		heap.Init(h)
-	}
 }
 
 func (h evictionHeap) Swap(i, j int) {

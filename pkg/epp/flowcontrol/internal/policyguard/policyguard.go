@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package policyguard recovers panics of flow-control policy plugins at the
-// call into the plugin, before they can unwind through a queue operation.
+// Package policyguard recovers and records panics of flow-control policy
+// plugins.
 package policyguard
 
 import (
@@ -32,10 +32,15 @@ import (
 // with its stack and counted in plugin_panics_total, and the deferring function
 // returns its zero results.
 func Recover(extensionPoint string, policy fwkplugin.Plugin) {
-	r := recover()
-	if r == nil {
-		return
+	if r := recover(); r != nil {
+		Record(r, extensionPoint, policy)
 	}
+}
+
+// Record logs r, a recovered panic of policy, with its stack and counts it in
+// plugin_panics_total. The deferred function that recovered r calls it, so that
+// the stack still shows where the policy panicked.
+func Record(r any, extensionPoint string, policy fwkplugin.Plugin) {
 	name := policy.TypedName()
 	metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
 	log.Log.Error(fmt.Errorf("%v", r), "Plugin panicked", "extensionPoint", extensionPoint, "plugin", name,

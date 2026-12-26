@@ -379,12 +379,35 @@ func TestEvictionQueue_OrderingPanic(t *testing.T) {
 					evicted = append(evicted, item.RequestID)
 				}
 				require.Nil(t, q.PopIfBelow(math.MaxInt))
+				require.Zero(t, q.EvictableLen(), "subset %b", subset)
 				require.IsIncreasing(t, evicted, "subset %b", subset)
 				require.ElementsMatch(t, want, append(evicted, ordering.panicked...), "subset %b", subset)
 				require.Equal(t, len(ordering.panicked), q.InFlightLen(), "subset %b", subset)
 			}
 		})
 	}
+}
+
+// TestEvictionQueue_UntrackAfterOrderingPanic completes the requests the policy panicked on. The heap holds them no
+// longer, so the evictable ones stay.
+func TestEvictionQueue_UntrackAfterOrderingPanic(t *testing.T) {
+	t.Parallel()
+	ordering := &panicOrdering{bad: map[string]bool{}}
+	q := NewEvictionQueue(ordering, &acceptAllFilter{})
+	for i, id := range []string{"1", "2", "3"} {
+		q.Track(newItem(id, i, 0))
+	}
+	ordering.bad["1"] = true
+	q.Track(newItem("0", -1, 0))
+	assert.Equal(t, 2, q.EvictableLen())
+	assert.Equal(t, 4, q.InFlightLen())
+
+	q.Untrack("0")
+	q.Untrack("1")
+	assert.Equal(t, 2, q.EvictableLen())
+	assert.Equal(t, 2, q.InFlightLen())
+	assert.Equal(t, "2", q.PopIfBelow(math.MaxInt).RequestID)
+	assert.Equal(t, "3", q.PopIfBelow(math.MaxInt).RequestID)
 }
 
 // TestEvictionQueue_PanicsAreCounted covers a panic in each policy, and a request the filter policy panics on: it is in
