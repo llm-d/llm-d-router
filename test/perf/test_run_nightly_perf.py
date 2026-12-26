@@ -674,6 +674,23 @@ class TargetTests(OfflineTestCase):
         self.assertIs(cfg["report"]["request_lifecycle"]["per_request"], True)
         self.assertEqual(cfg["storage"]["local_storage"]["path"], "./reports")
 
+    def test_saturation_first_config_differs_from_the_guide_only_in_the_filter_order(self):
+        configs = Path(perf.__file__).parent / "config" / "router-configs"
+        plugins = []
+        values = []
+        for name in ("optimized-baseline-guide.yaml", "saturation-filter-first.yaml"):
+            config = yaml.safe_load((configs / name).read_text())
+            epp = config["router"]["epp"]
+            plugins.append(yaml.safe_load(epp.pop("pluginsCustomConfig")[epp.pop("pluginsConfigFile")]))
+            values.append(config)
+        self.assertEqual(values[0], values[1])
+
+        guide, saturation_first = plugins
+        saturation_first["plugins"].remove({"type": "utilization-detector"})
+        profile = saturation_first["schedulingProfiles"][0]["plugins"]
+        self.assertEqual(profile.pop(0), {"pluginRef": "utilization-detector"})
+        self.assertEqual(saturation_first, guide)
+
     def test_target_setup_is_repository_relative(self):
         target = self.target_for(self.repo_with_target())
         self.assertEqual(target["id"], "bench")
