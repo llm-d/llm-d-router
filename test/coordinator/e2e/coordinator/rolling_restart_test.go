@@ -249,7 +249,7 @@ func haDeploymentName() string {
 // the router, or of the EPP with Redis and one coordinator, and waits until a
 // request can reach each phase.
 func deployHAPipeline(nsName string) {
-	createInferencePool(nsName, true)
+	createInferencePool(nsName, true, "")
 	expectPoolExists()
 
 	var workloads []string
