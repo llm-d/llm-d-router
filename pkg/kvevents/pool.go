@@ -162,6 +162,9 @@ func coveredEngineKeys(ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 func blockStoredEventDigestible(
 	ev *BlockStoredEvent, specKind KVCacheSpecKind, canonicalBlockSize int, allowSubCanonical bool,
 ) (bool, string) {
+	if ev.UnsupportedLookahead {
+		return false, "unsupported_lookahead"
+	}
 	if ev.LookaheadToken != nil {
 		if ev.BlockSize <= 0 {
 			return false, "invalid_block_size"
@@ -184,7 +187,8 @@ func blockStoredEventDigestible(
 	if !isPrefixIndexableSpecKind(specKind) {
 		return false, "unsupported_cache_kind"
 	}
-	if len(ev.Tokens) > 0 && len(ev.Tokens) < canonicalBlockSize && !allowSubCanonical {
+	// Bigram keys follow the engine block size, not the canonical one.
+	if ev.LookaheadToken == nil && len(ev.Tokens) > 0 && len(ev.Tokens) < canonicalBlockSize && !allowSubCanonical {
 		return false, "incomplete_canonical_block"
 	}
 	return true, ""
@@ -552,6 +556,16 @@ func (p *Pool) slidingWindowGroup(podIdentifier string, groupIdx *int) bool {
 // CacheFormats returns per-pod cache formats learned from store events.
 func (p *Pool) CacheFormats() *kvblock.CacheFormatCatalog {
 	return p.cacheFormats
+}
+
+// learnCacheFormat records the cache format a store shows. Connectors such as
+// LMCache publish plain stores for a pod whose engine hashes lookahead tokens,
+// so a plain store does not replace a LookaheadHashed format.
+func (p *Pool) learnCacheFormat(podIdentifier string, format kvblock.CacheFormat) {
+	if current, ok := p.cacheFormats.Get(podIdentifier); ok && current.LookaheadHashed && !format.Bigram {
+		return
+	}
+	p.cacheFormats.Learn(podIdentifier, format)
 }
 
 // Start begins the worker pool.
@@ -1155,7 +1169,7 @@ func (p *Pool) addToMappedRequestKeys(
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
 	}
-	p.cacheFormats.Learn(scope.podIdentifier, format)
+	p.learnCacheFormat(scope.podIdentifier, format)
 	p.dedup.trackStore(scope, ev.BlockHashes)
 	return true
 }
@@ -1402,7 +1416,7 @@ func (p *Pool) anchoredStore(
 				return
 			}
 		}
-		p.cacheFormats.Learn(podIdentifier, kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens})
+		p.learnCacheFormat(podIdentifier, kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens})
 	}
 	if ev.GroupIdx != nil && (len(ev.Tokens) < canonical || ev.KVCacheSpecKind == "") {
 		// Removals and continuations need the kind even before the first
@@ -1594,6 +1608,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			if ev.LookaheadToken != nil {
 				format.Bigram = true
 				format.BlockSize = ev.BlockSize
+				format.LookaheadHashed = ev.LookaheadHashed
 			}
 
 			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
@@ -1651,6 +1666,10 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 						"podIdentifier", podIdentifier)
 					continue
 				}
+				// A lookahead event lists an item that starts at a block boundary on the
+				// block before it as well, since vLLM hashes that block over the next
+				// token. The item is kept there: request-side features for
+				// LookaheadHashed formats cover the same window.
 				dropOffsetsUnlessDense(ev, extraFeatures)
 			}
 
@@ -1739,7 +1758,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				groupMeta.BlockSize = ev.BlockSize
 				p.groupCatalog.Learn(podIdentifier, kvblock.GroupID(*ev.GroupIdx), groupMeta)
 			}
-			p.cacheFormats.Learn(podIdentifier, format)
+			p.learnCacheFormat(podIdentifier, format)
 			p.dedup.trackStore(storeScope, ev.BlockHashes)
 
 		case *BlockRemovedEvent:

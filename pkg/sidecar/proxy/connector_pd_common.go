@@ -337,6 +337,11 @@ func (s *Server) runConcurrentPD(
 			decodeStatus.writeFailed = true
 		}
 	}
+	// When the client gets the prefill failure in place of decode's response,
+	// decode's outcome is not charged to the decode stage. A non-streaming decode
+	// can answer before prefill fails, so the cancel cause alone is not enough.
+	var prefillFailure *prefillFailedError
+	prefillReplacedDecode := !streaming && errors.As(context.Cause(ctx), &prefillFailure) && prefillFailure.relayed
 	if streaming {
 		// Decode errors can end the request without waiting for prefill. A
 		// gRPC error status comes with HTTP 200, in the headers of a
@@ -394,13 +399,18 @@ func (s *Server) runConcurrentPD(
 		// Decode's trailers, such as a gRPC status, are buffered when decode
 		// finished before the commit.
 		deferred.flushTrailers()
+		// Prefill fails a stream only while decode output is still held, so
+		// decode output that finished before prefill failed is discarded too.
+		prefillReplacedDecode = errors.As(context.Cause(ctx), &prefillFailure)
 	}
 
 	decodeDuration := time.Since(decodeStart)
-	observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
-	if decodeFailed() {
-		observeStageError(r.Context(), routing.StageDecode)
-		decodeSpan.SetStatus(codes.Error, "decode request failed")
+	if !prefillReplacedDecode {
+		observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
+		if decodeFailed() {
+			observeStageError(r.Context(), routing.StageDecode)
+			decodeSpan.SetStatus(codes.Error, "decode request failed")
+		}
 	}
 	decodeSpan.SetAttributes(
 		semconv.LLMDPDProxyDecodeDurationMs(float64(decodeDuration.Milliseconds())),
@@ -433,6 +443,9 @@ func (s *Server) runConcurrentPD(
 // with when prefill fails. The decoder proxy returns its response to the client.
 type prefillFailedError struct {
 	response *bufferedResponseWriter
+	// relayed is set when the decoder proxy writes response in place of
+	// decode's. Only the goroutine that serves decode accesses it.
+	relayed bool
 }
 
 func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedResponseWriter, prefillErr error) (bool, *bufferedResponseWriter) {

@@ -544,6 +544,8 @@ func (p *Producer) publishPromptBlockHashes(request *scheduling.InferenceRequest
 	}
 }
 
+// preferCacheFormat orders formats by every CacheFormat field, so two distinct
+// formats never tie.
 func preferCacheFormat(a, b kvblock.CacheFormat) bool {
 	if a.BlockSize != b.BlockSize {
 		return a.BlockSize < b.BlockSize
@@ -551,7 +553,10 @@ func preferCacheFormat(a, b kvblock.CacheFormat) bool {
 	if a.Bigram != b.Bigram {
 		return !a.Bigram && b.Bigram
 	}
-	return !a.MaskMMTokens && b.MaskMMTokens
+	if a.MaskMMTokens != b.MaskMMTokens {
+		return b.MaskMMTokens
+	}
+	return !a.LookaheadHashed && b.LookaheadHashed
 }
 
 // Consumes declares the TokenizedRequest dependency from token-producer so
