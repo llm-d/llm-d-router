@@ -196,7 +196,8 @@ func (s *ReplaceMediaURLsStep) Execute(ctx context.Context, reqCtx *pipeline.Req
 	var refs []mediaRef
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
 	if apiType == reqcommon.APITypeVLLMGenerate {
-		// Media arrives in features, which the render step reads and counts.
+		// A generate body has no prompt items to rewrite, and the render step
+		// records its media count.
 		return nil
 	}
 	if mayContainMedia(reqCtx.Body, apiType) {

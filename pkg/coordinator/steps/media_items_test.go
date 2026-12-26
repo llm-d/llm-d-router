@@ -20,20 +20,18 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
 // TestMediaItemsObservedOncePerGenerateRequest runs replace-media-urls and
 // render on one token-in request with one image.
 func TestMediaItemsObservedOncePerGenerateRequest(t *testing.T) {
-	coordmetrics.Reset()
-	reg := prometheus.NewRegistry()
-	require.NoError(t, coordmetrics.Register(reg))
+	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 
 	replaceStep, err := NewReplaceMediaURLsStep(nil, map[string]any{})
 	require.NoError(t, err)
@@ -54,17 +52,9 @@ func TestMediaItemsObservedOncePerGenerateRequest(t *testing.T) {
 	require.NoError(t, replaceStep.Execute(t.Context(), reqCtx))
 	require.NoError(t, renderStep.Execute(t.Context(), reqCtx))
 
-	families, err := reg.Gather()
-	require.NoError(t, err)
-	got := map[string][2]float64{}
-	for _, family := range families {
-		if family.GetName() != "llm_d_coordinator_media_items" {
-			continue
-		}
-		for _, m := range family.GetMetric() {
-			h := m.GetHistogram()
-			got[m.GetLabel()[0].GetValue()] = [2]float64{float64(h.GetSampleCount()), h.GetSampleSum()}
-		}
+	for mediaType, wantSum := range map[string]float64{coordmetrics.MediaTypeImage: 1, coordmetrics.MediaTypeOther: 0} {
+		labels := map[string]string{"media_type": mediaType}
+		require.EqualValues(t, 1, metricstest.HistogramCount(t, reg, "llm_d_coordinator_media_items", labels), "%s count", mediaType)
+		require.InDelta(t, wantSum, metricstest.HistogramSum(t, reg, "llm_d_coordinator_media_items", labels), 0, "%s sum", mediaType)
 	}
-	require.Equal(t, map[string][2]float64{"image": {1, 1}, "other": {1, 0}}, got, "count and sum by media_type")
 }
