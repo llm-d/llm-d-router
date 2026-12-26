@@ -20,11 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -33,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 )
 
 // DefaultSessionIDHeader is the header a SessionIDConfig reads when no sources
@@ -142,6 +145,9 @@ func (s SessionIDSource) validate() error {
 // ResponseHeader is a no-op. Each plugin embeds it and adds only its own output
 // method.
 type SessionIDHeader struct {
+	// typedName is the owning plugin's; it names the bindings shared with other
+	// EPP replicas.
+	typedName   plugin.TypedName
 	sources     []SessionIDSource
 	profileName string
 	// pluginKey keys the Choose->PreRequest presence handoff and labels the
@@ -152,11 +158,18 @@ type SessionIDHeader struct {
 	// mu serializes each bind/migrate/refresh/evict sequence so a first-bind
 	// cannot race a concurrent sweep and leave the binding store inconsistent.
 	mu       sync.Mutex
-	bindings sync.Map // session identifier -> binding
+	bindings sync.Map // sessionKey -> binding
 	// running counts the requests running for a session on a pod. Guarded by mu.
 	running     map[placement]int
 	pluginState *plugin.PluginState
 }
+
+var (
+	_ datalayer.Registrant              = (*SessionIDHeader)(nil)
+	_ datalayer.EndpointExtractor       = (*SessionIDHeader)(nil)
+	_ datalayer.CrossReplicaContributor = (*SessionIDHeader)(nil)
+	_ datalayer.CrossReplicaImporter    = (*SessionIDHeader)(nil)
+)
 
 // Consumes declares the request attributes the configured sources read. They
 // are optional: a source whose producer is absent leaves the identifier
@@ -198,19 +211,19 @@ func (b *boundPodPresence) Clone() plugin.StateData {
 }
 
 // NewSessionIDHeader builds the shared session_id strategy implementation and
-// starts its eviction sweep for the plugin's lifetime. pluginKey is the owning
-// plugin's type, used for the PluginState handoff key and log labels. It
-// returns an error when the eviction schedule does not convert to positive
-// durations.
-func NewSessionIDHeader(config SessionIDConfig, profileName string, pluginKey plugin.StateKey, handle plugin.Handle) (*SessionIDHeader, error) {
+// starts its eviction sweep for the plugin's lifetime. typedName is the owning
+// plugin's; its type keys the PluginState handoff and labels logs. It returns
+// an error when the eviction schedule does not convert to positive durations.
+func NewSessionIDHeader(config SessionIDConfig, profileName string, typedName plugin.TypedName, handle plugin.Handle) (*SessionIDHeader, error) {
 	ttl, sweep, err := config.evictionDurations()
 	if err != nil {
 		return nil, err
 	}
 	s := &SessionIDHeader{
+		typedName:     typedName,
 		sources:       config.Sources,
 		profileName:   profileName,
-		pluginKey:     pluginKey,
+		pluginKey:     plugin.StateKey(typedName.Type),
 		ttl:           ttl,
 		sweepInterval: sweep,
 		running:       map[placement]int{},
@@ -228,8 +241,14 @@ type binding struct {
 
 // placement is a session and a pod one of its requests runs on.
 type placement struct {
-	sessionID string
-	podName   string
+	session uint64 // sessionKey
+	podName string
+}
+
+// sessionKey keys the bindings of sessionID. Replicas exchange keys instead of
+// session identifiers, so every replica derives the same key.
+func sessionKey(sessionID string) uint64 {
+	return xxhash.Sum64String(sessionID)
 }
 
 // resolveSessionID returns the session identifier from the first configured
@@ -326,7 +345,7 @@ func (s *SessionIDHeader) boundPod(sessionID string) string {
 	if sessionID == "" {
 		return ""
 	}
-	value, ok := s.bindings.Load(sessionID)
+	value, ok := s.bindings.Load(sessionKey(sessionID))
 	if !ok {
 		return ""
 	}
@@ -358,18 +377,20 @@ func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.In
 		return
 	}
 
+	key := sessionKey(sessionID)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	// A context that is never done would count the request forever.
 	if ctx.Done() != nil {
-		p := placement{sessionID: sessionID, podName: podName}
+		p := placement{session: key, podName: podName}
 		s.running[p]++
 		context.AfterFunc(ctx, func() { s.requestDone(p) })
 	}
 
 	fresh := binding{podName: podName, lastSeen: time.Now()}
-	existingValue, loaded := s.bindings.LoadOrStore(sessionID, fresh)
+	existingValue, loaded := s.bindings.LoadOrStore(key, fresh)
 	if !loaded {
 		log.FromContext(ctx).V(logging.DEBUG).Info("Session affinity - bound session to pod",
 			"plugin", string(s.pluginKey), "pod", podName)
@@ -382,7 +403,7 @@ func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.In
 	}
 
 	if existing.podName == podName {
-		s.bindings.CompareAndSwap(sessionID, existingValue, fresh)
+		s.bindings.CompareAndSwap(key, existingValue, fresh)
 		return
 	}
 
@@ -395,7 +416,7 @@ func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.In
 		return
 	}
 
-	if !s.bindings.CompareAndSwap(sessionID, existingValue, fresh) {
+	if !s.bindings.CompareAndSwap(key, existingValue, fresh) {
 		return
 	}
 	log.FromContext(ctx).V(logging.DEBUG).Info("Session affinity - session migrated pod",
@@ -412,13 +433,18 @@ func (s *SessionIDHeader) requestDone(p placement) {
 	if s.running[p] == 0 {
 		delete(s.running, p)
 	}
+	s.touchLocked(p, time.Now())
+}
 
-	value, ok := s.bindings.Load(p.sessionID)
+// touchLocked records a use of the binding at now when the session is still
+// bound to the pod of p. Callers hold mu.
+func (s *SessionIDHeader) touchLocked(p placement, now time.Time) {
+	value, ok := s.bindings.Load(p.session)
 	if !ok {
 		return
 	}
 	if b, ok := value.(binding); ok && b.podName == p.podName {
-		s.bindings.Store(p.sessionID, binding{podName: p.podName, lastSeen: time.Now()})
+		s.bindings.Store(p.session, binding{podName: p.podName, lastSeen: now})
 	}
 }
 
@@ -454,7 +480,8 @@ func (s *SessionIDHeader) expired(lastSeen, now time.Time) bool {
 }
 
 // runEviction drops bindings unused for longer than the TTL until ctx is
-// cancelled. A binding with a request running on its pod is in use.
+// cancelled. A binding with a request running on its pod is in use: each sweep
+// records that use, so the last use other replicas see does not expire it.
 func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -465,6 +492,11 @@ func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duratio
 			return
 		case <-ticker.C:
 			now := time.Now()
+			s.mu.Lock()
+			for p := range s.running {
+				s.touchLocked(p, now)
+			}
+			s.mu.Unlock()
 			s.bindings.Range(func(key, value any) bool {
 				b, ok := value.(binding)
 				if !ok {
@@ -479,9 +511,9 @@ func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duratio
 				// Re-check under the lock: a concurrent PreRequest or request end
 				// may have refreshed this binding since Range snapshotted it, in
 				// which case CompareAndDelete correctly declines to remove it.
-				sessionID, _ := key.(string)
+				session, _ := key.(uint64)
 				s.mu.Lock()
-				if s.running[placement{sessionID: sessionID, podName: b.podName}] == 0 {
+				if s.running[placement{session: session, podName: b.podName}] == 0 {
 					s.bindings.CompareAndDelete(key, value)
 				}
 				s.mu.Unlock()
@@ -489,4 +521,93 @@ func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duratio
 			})
 		}
 	}
+}
+
+// sessionUses maps the sessionKey of each session bound to one pod to the
+// session's last use on that pod, in Unix nanoseconds.
+type sessionUses map[uint64]int64
+
+func (u sessionUses) Clone() datalayer.Cloneable {
+	return maps.Clone(u)
+}
+
+// TypedName returns the owning plugin's type and name.
+func (s *SessionIDHeader) TypedName() plugin.TypedName {
+	return s.typedName
+}
+
+// RegisterDependencies asks for endpoint events, so that with a
+// CrossReplicaSyncer the data layer shares the bindings with the other EPP
+// replicas.
+func (s *SessionIDHeader) RegisterDependencies(r datalayer.Registrar) error {
+	return r.Register(datalayer.PendingRegistration{
+		Owner:         s.typedName,
+		SourceType:    notifications.EndpointNotificationSourceType,
+		Extractor:     s,
+		DefaultSource: notifications.NewEndpointDataSource(notifications.EndpointNotificationSourceType, notifications.EndpointNotificationSourceType),
+	})
+}
+
+// Extract does nothing: the data layer publishes and imports the bindings
+// itself.
+func (s *SessionIDHeader) Extract(context.Context, datalayer.EndpointEvent) error {
+	return nil
+}
+
+// CrossReplicaState publishes, per pod, the sessions bound to it with their
+// last use. Choose reads only the local bindings: ImportCrossReplica adopts the
+// other replicas' bindings off the request path.
+func (s *SessionIDHeader) CrossReplicaState() datalayer.CrossReplicaSpec {
+	return datalayer.CrossReplicaSpec{
+		StateKey: datalayer.StateKey("session-affinity:" + s.typedName.Name),
+		Read: func(endpointID string) datalayer.Cloneable {
+			uses := sessionUses{}
+			s.bindings.Range(func(key, value any) bool {
+				session, isKey := key.(uint64)
+				b, isBinding := value.(binding)
+				if isKey && isBinding && b.podName == endpointID {
+					uses[session] = b.lastSeen.UnixNano()
+				}
+				return true
+			})
+			return uses
+		},
+		Aggregate: func(values []any) any {
+			merged := sessionUses{}
+			for _, value := range values {
+				uses, _ := value.(sessionUses)
+				for session, used := range uses {
+					merged[session] = max(merged[session], used)
+				}
+			}
+			return merged
+		},
+	}
+}
+
+// ImportCrossReplica binds each session the other replicas bound to pod
+// endpointID more recently than this replica used its own binding. The
+// binding keeps the peer's last use, so it expires at the same time on every
+// replica, and an expired one is not adopted.
+func (s *SessionIDHeader) ImportCrossReplica(_ context.Context, endpointID string, peer any) error {
+	uses, ok := peer.(sessionUses)
+	if !ok && peer != nil {
+		return fmt.Errorf("session affinity: peer bindings for %s have unexpected type %T", endpointID, peer)
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for session, used := range uses {
+		lastSeen := time.Unix(0, used)
+		if s.expired(lastSeen, now) {
+			continue
+		}
+		if value, ok := s.bindings.Load(session); ok {
+			if b, ok := value.(binding); ok && !b.lastSeen.Before(lastSeen) {
+				continue
+			}
+		}
+		s.bindings.Store(session, binding{podName: endpointID, lastSeen: lastSeen})
+	}
+	return nil
 }

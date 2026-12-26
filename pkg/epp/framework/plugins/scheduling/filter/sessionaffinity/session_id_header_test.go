@@ -44,7 +44,7 @@ func newTestFilterStrategy(t *testing.T) *sessionIDHeaderStrategy {
 			EvictionTTLSeconds:   300,
 			EvictionSweepSeconds: 10,
 		},
-	}, utils.NewTestHandle(utils.NewTestContext(t)))
+	}, "test", utils.NewTestHandle(utils.NewTestContext(t)))
 	if err != nil {
 		t.Fatalf("newSessionIDHeaderStrategy: %v", err)
 	}

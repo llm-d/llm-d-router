@@ -19,6 +19,7 @@ package sessionaffinity
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -26,16 +27,20 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	eppdatalayer "github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
 
-// testPluginKey is the owning-plugin identity a test SessionIDHeader is built
-// with; any stable string works since it only keys per-instance state.
+// testTypedName is the owning plugin a test SessionIDHeader is built with. Its
+// type, testPluginKey, keys the PluginState handoff.
+var testTypedName = plugin.TypedName{Type: string(testPluginKey), Name: "test"}
+
 const testPluginKey = plugin.StateKey("session-affinity-test")
 
 // testOptions overrides the defaults a test SessionIDHeader is built with.
@@ -56,7 +61,7 @@ func newTestSessionIDHeader(t *testing.T, overrides func(*testOptions)) *Session
 		EvictionSweepSeconds: 10,
 	}
 	s, err := NewSessionIDHeader(
-		config, opts.profileName, testPluginKey,
+		config, opts.profileName, testTypedName,
 		utils.NewTestHandle(utils.NewTestContext(t)),
 	)
 	if err != nil {
@@ -336,7 +341,7 @@ func TestSessionIDHeader_RunEvictionDropsExpiredBinding(t *testing.T) {
 	s := newTestSessionIDHeader(t, nil)
 	s.ttl = 10 * time.Millisecond
 
-	s.bindings.Store("s1", binding{podName: podKey("pod-a"), lastSeen: time.Now().Add(-time.Hour)})
+	s.bindings.Store(sessionKey("s1"), binding{podName: podKey("pod-a"), lastSeen: time.Now().Add(-time.Hour)})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -368,7 +373,7 @@ func TestSessionIDHeader_RunEvictionSparesRefreshedBinding(t *testing.T) {
 
 	// A binding old enough that the sweeper will select it for eviction.
 	stale := binding{podName: podKey("pod-a"), lastSeen: time.Now().Add(-time.Hour)}
-	s.bindings.Store("s1", stale)
+	s.bindings.Store(sessionKey("s1"), stale)
 
 	// Hold the lock so the sweeper blocks after it has already snapshotted the
 	// stale value in Range but before it acts on it, then refresh the binding
@@ -390,7 +395,7 @@ func TestSessionIDHeader_RunEvictionSparesRefreshedBinding(t *testing.T) {
 	// The concurrent legitimate refresh, as PreRequest's CompareAndSwap path
 	// would perform it.
 	refreshed := binding{podName: podKey("pod-a"), lastSeen: time.Now()}
-	if !s.bindings.CompareAndSwap("s1", stale, refreshed) {
+	if !s.bindings.CompareAndSwap(sessionKey("s1"), stale, refreshed) {
 		s.mu.Unlock()
 		cancel()
 		<-done
@@ -540,7 +545,7 @@ func TestNewSessionIDHeader_RejectsUnrepresentableSchedule(t *testing.T) {
 		{SessionIDConfig{EvictionTTLSeconds: 1e-10, EvictionSweepSeconds: 10}, "evictionTtlSeconds 1e-10 is too small to represent as a duration"},
 		{SessionIDConfig{EvictionTTLSeconds: 300, EvictionSweepSeconds: 1e300}, "evictionSweepSeconds 1e+300 exceeds the representable duration"},
 	} {
-		_, err := NewSessionIDHeader(tt.config, "", testPluginKey, utils.NewTestHandle(utils.NewTestContext(t)))
+		_, err := NewSessionIDHeader(tt.config, "", testTypedName, utils.NewTestHandle(utils.NewTestContext(t)))
 		if err == nil || err.Error() != tt.wantErr {
 			t.Errorf("NewSessionIDHeader(%+v) error = %v, want %q", tt.config, err, tt.wantErr)
 		}
@@ -628,7 +633,7 @@ func headerWithSources(t *testing.T, sources ...SessionIDSource) *SessionIDHeade
 	t.Helper()
 	s, err := NewSessionIDHeader(
 		SessionIDConfig{Sources: sources, EvictionTTLSeconds: 300, EvictionSweepSeconds: 10},
-		"", testPluginKey, utils.NewTestHandle(utils.NewTestContext(t)),
+		"", testTypedName, utils.NewTestHandle(utils.NewTestContext(t)),
 	)
 	if err != nil {
 		t.Fatalf("NewSessionIDHeader: %v", err)
@@ -917,7 +922,7 @@ func TestSessionIDHeader_Consumes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s, err := NewSessionIDHeader(
 				SessionIDConfig{Sources: tt.sources, EvictionTTLSeconds: 300, EvictionSweepSeconds: 10},
-				"", testPluginKey, handle,
+				"", testTypedName, handle,
 			)
 			if err != nil {
 				t.Fatalf("NewSessionIDHeader: %v", err)
@@ -936,5 +941,131 @@ func TestSessionIDHeader_Consumes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// replicate imports into to what from publishes for pod, as the data layer does
+// when the value from publishes reaches to.
+func replicate(t *testing.T, from, to *SessionIDHeader, pod string) {
+	t.Helper()
+	spec := from.CrossReplicaState()
+	if err := to.ImportCrossReplica(t.Context(), pod, spec.Aggregate([]any{spec.Read(pod)})); err != nil {
+		t.Fatalf("ImportCrossReplica: %v", err)
+	}
+}
+
+func TestSessionIDHeader_CrossReplica_PeerBindingIsChosen(t *testing.T) {
+	a, b := newTestSessionIDHeader(t, nil), newTestSessionIDHeader(t, nil)
+	endpointA, endpointB := newTestEndpoint("pod-a"), newTestEndpoint("pod-b")
+	a.PreRequest(t.Context(), requestWithSession("s1"), schedulingResultFor(endpointB))
+
+	replicate(t, a, b, podKey("pod-b"))
+
+	got, ok := b.Choose(t.Context(), requestWithSession("s1"), []scheduling.Endpoint{endpointA, endpointB})
+	if !ok || got != endpointB {
+		t.Errorf("Choose on the peer = (%v, %v), want (pod-b, true)", got, ok)
+	}
+	if err := b.ImportCrossReplica(t.Context(), podKey("pod-b"), "bad"); err == nil {
+		t.Error("ImportCrossReplica of a value of the wrong type: want an error")
+	}
+}
+
+func TestSessionIDHeader_ImportCrossReplica(t *testing.T) {
+	tests := []struct {
+		name     string
+		localPod string // "" leaves the session unbound
+		localAge time.Duration
+		peerAge  time.Duration
+		want     string
+	}{
+		{name: "unbound_session_adopts_peer_binding", peerAge: time.Minute, want: podKey("pod-b")},
+		{name: "newer_peer_binding_moves_session", localPod: "pod-a", localAge: 2 * time.Minute, peerAge: time.Minute, want: podKey("pod-b")},
+		{name: "older_peer_binding_is_ignored", localPod: "pod-a", localAge: time.Minute, peerAge: 2 * time.Minute, want: podKey("pod-a")},
+		{name: "expired_peer_binding_is_ignored", peerAge: pastTTL, want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestSessionIDHeader(t, nil)
+			now := time.Now()
+			if tt.localPod != "" {
+				s.bindings.Store(sessionKey("s1"), binding{podName: podKey(tt.localPod), lastSeen: now.Add(-tt.localAge)})
+			}
+
+			peer := sessionUses{sessionKey("s1"): now.Add(-tt.peerAge).UnixNano()}
+			if err := s.ImportCrossReplica(t.Context(), podKey("pod-b"), peer); err != nil {
+				t.Fatalf("ImportCrossReplica: %v", err)
+			}
+
+			if got := s.boundPod("s1"); got != tt.want {
+				t.Errorf("boundPod = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// An adopted binding expires the TTL after the peer's last use, as it does on
+// the peer.
+func TestSessionIDHeader_ImportedBindingKeepsPeerLastUse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSessionIDHeader(t, nil)
+		peer := sessionUses{sessionKey("s1"): time.Now().Add(-withinTTL).UnixNano()}
+		if err := s.ImportCrossReplica(t.Context(), podKey("pod-a"), peer); err != nil {
+			t.Fatalf("ImportCrossReplica: %v", err)
+		}
+
+		time.Sleep(pastTTL - withinTTL)
+		if got := s.boundPod("s1"); got != "" {
+			t.Errorf("boundPod past the TTL from the peer's last use = %q, want unbound", got)
+		}
+	})
+}
+
+// Peers see a binding with a request running on its pod as in use, however
+// long the request runs.
+func TestSessionIDHeader_RunningRequestStaysFreshForPeers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := newTestSessionIDHeader(t, nil), newTestSessionIDHeader(t, nil)
+		end := startRequest(t, a, "pod-a")
+		defer end()
+
+		time.Sleep(pastTTL)
+		replicate(t, a, b, podKey("pod-a"))
+		if got, want := b.boundPod("s1"), podKey("pod-a"); got != want {
+			t.Errorf("boundPod on the peer while the request runs = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestSessionIDHeader_CrossReplicaState(t *testing.T) {
+	s := newTestSessionIDHeader(t, nil)
+	s.PreRequest(t.Context(), requestWithSession("s1"), schedulingResultFor(newTestEndpoint("pod-a")))
+	s.PreRequest(t.Context(), requestWithSession("s2"), schedulingResultFor(newTestEndpoint("pod-b")))
+	spec := s.CrossReplicaState()
+
+	if got, want := spec.StateKey, fwkdl.StateKey("session-affinity:test"); got != want {
+		t.Errorf("StateKey = %q, want %q", got, want)
+	}
+	read, ok := spec.Read(podKey("pod-a")).(sessionUses)
+	if _, bound := read[sessionKey("s1")]; !ok || len(read) != 1 || !bound {
+		t.Errorf("Read(pod-a) = %v, want only the key of s1", read)
+	}
+	if got, ok := spec.Aggregate(nil).(sessionUses); !ok || len(got) != 0 {
+		t.Errorf("Aggregate(nil) = %#v, want an empty sessionUses", spec.Aggregate(nil))
+	}
+	got := spec.Aggregate([]any{sessionUses{1: 20, 2: 30}, sessionUses{1: 10}})
+	if want := (sessionUses{1: 20, 2: 30}); !maps.Equal(got.(sessionUses), want) {
+		t.Errorf("Aggregate = %v, want the latest use of each session %v", got, want)
+	}
+}
+
+// The data layer accepts the registration on its endpoint notification source.
+func TestSessionIDHeader_RegisterDependencies(t *testing.T) {
+	s := newTestSessionIDHeader(t, nil)
+	runtime := eppdatalayer.NewRuntime(0)
+	if err := s.RegisterDependencies(runtime); err != nil {
+		t.Fatalf("RegisterDependencies: %v", err)
+	}
+	if err := runtime.Configure(nil, logr.Discard()); err != nil {
+		t.Fatalf("Configure: %v", err)
 	}
 }
