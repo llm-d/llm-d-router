@@ -34,6 +34,10 @@ const (
 	// ObjectiveType constants for prediction objective.
 	ObjectiveQuantile = "quantile"
 	ObjectiveMean     = "mean"
+
+	// serverMaxBulkSize is the most predictions the prediction server accepts
+	// in one bulk request.
+	serverMaxBulkSize = 10000
 )
 
 // --- Configuration ---
@@ -56,6 +60,7 @@ type Config struct {
 	// MetricsRefreshInterval determines how often to refresh cached metrics.
 	MetricsRefreshInterval time.Duration
 	// MaxBulkSize is the maximum number of predictions to send in a single bulk request.
+	// A scheduling cycle needs one per endpoint, so a larger pool gets no predictions.
 	MaxBulkSize int
 	// CoalesceWindow is how long the coalescer waits to accumulate concurrent
 	// PredictBulkStrict callers before firing one mega-batch HTTP call.
@@ -64,7 +69,7 @@ type Config struct {
 	// MaxCoalescedRows caps the total number of rows in one coalesced mega-batch,
 	// causing an early dispatch before the window expires.
 	// This is separate from MaxBulkSize (the per-caller row limit).
-	// Default 0 means no row cap (window-only dispatch).
+	// Default 0 leaves only the cap of serverMaxBulkSize.
 	MaxCoalescedRows int
 	// MaxConcurrentDispatches limits how many coalesced HTTP calls can be
 	// in-flight to the prediction server simultaneously. Defaults to 36.
@@ -80,7 +85,7 @@ func DefaultConfig() *Config {
 		MetricsRefreshInterval:  60 * time.Second,
 		UseNativeXGBoost:        true,
 		HTTPTimeout:             10 * time.Second,
-		MaxBulkSize:             100,
+		MaxBulkSize:             serverMaxBulkSize,
 		CoalesceWindow:          1 * time.Millisecond,
 		MaxCoalescedRows:        0,
 		MaxConcurrentDispatches: 36,
@@ -139,7 +144,7 @@ func ConfigFromEnv() *Config {
 		}
 	}
 	if bulkStr := os.Getenv("LATENCY_MAX_BULK_SIZE"); bulkStr != "" {
-		if size, err := strconv.Atoi(bulkStr); err == nil && size > 0 && size <= 100 {
+		if size, err := strconv.Atoi(bulkStr); err == nil && size > 0 && size <= serverMaxBulkSize {
 			cfg.MaxBulkSize = size
 		}
 	}
