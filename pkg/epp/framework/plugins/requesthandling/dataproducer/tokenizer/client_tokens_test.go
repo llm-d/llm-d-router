@@ -167,12 +167,8 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 	image := fwkrequest.ContentBlock{Type: reqcommon.PartTypeImageURL, ImageURL: fwkrequest.ImageBlock{URL: "http://img"}}
 	untypedImage := fwkrequest.ContentBlock{ImageURL: fwkrequest.ImageBlock{URL: "http://img"}}
 	tests := map[string]*fwkrequest.InferenceRequestBody{
-		"chat image part": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{image}}}},
-		}},
-		"chat part without a type": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{untypedImage}}}},
-		}},
+		"chat image part":          {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{image}}}})},
+		"chat part without a type": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{untypedImage}}}})},
 		"messages image block": {Messages: &fwkrequest.MessagesRequest{
 			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
 				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.BlockTypeImage}},
@@ -208,11 +204,9 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 		"responses_reasoning_text_in_function_call_output": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "function_call_output", "output": []any{
 			map[string]any{"type": "reasoning_text", "text": "thinking"},
 		}}})},
-		"chat_reasoning_text_part": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "assistant", Content: fwkrequest.Content{
-				Structured: []fwkrequest.ContentBlock{{Type: "reasoning_text", Text: "thinking"}},
-			}}},
-		}},
+		"chat_reasoning_text_part": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "assistant", Content: fwkrequest.Content{
+			Structured: []fwkrequest.ContentBlock{{Type: "reasoning_text", Text: "thinking"}},
+		}}})},
 	}
 	for name, body := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -234,16 +228,12 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
 	text := []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}}
 	tests := map[string]*fwkrequest.InferenceRequestBody{
-		"chat text part": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: text}}},
-		}},
-		"chat refusal, output text and thinking parts": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "assistant", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-				{Type: reqcommon.PartTypeRefusal},
-				{Type: reqcommon.PartTypeOutputText, Text: "a"},
-				{Type: blockTypeThinking},
-			}}}},
-		}},
+		"chat text part": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: text}}})},
+		"chat refusal, output text and thinking parts": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "assistant", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+			{Type: reqcommon.PartTypeRefusal},
+			{Type: reqcommon.PartTypeOutputText, Text: "a"},
+			{Type: blockTypeThinking},
+		}}}})},
 		"messages text block": {Messages: &fwkrequest.MessagesRequest{
 			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
 				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}},

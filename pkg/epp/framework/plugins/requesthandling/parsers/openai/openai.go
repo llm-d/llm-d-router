@@ -163,11 +163,12 @@ func (p *OpenAIParser) WithName(name string) *OpenAIParser {
 //
 // Some parsed values point into body instead of copying it: the json.RawMessage
 // values in the payload map; for /v1/responses, Tools and the undecoded input;
-// and, for /v1/chat/completions, the Tools and Documents elements and
-// plain-ASCII media strings (image_url, audio_url, and video_url URLs and
-// input_audio data). Callers must leave body unchanged while any of these values
-// is in use. A plugin that keeps one beyond the request must copy it with
-// strings.Clone or bytes.Clone, because a view keeps the whole body in memory.
+// and, for /v1/chat/completions, the Tools and Documents elements, plain-ASCII
+// media strings (image_url, audio_url, and video_url URLs and input_audio data),
+// and long texts until the first Messages call. Callers must leave body unchanged
+// while any of these values is in use. A plugin that keeps one beyond the request must
+// copy it with strings.Clone or bytes.Clone, because a view keeps the whole body
+// in memory.
 func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
 	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") ||

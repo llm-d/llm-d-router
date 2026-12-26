@@ -145,15 +145,13 @@ func runEstimateBackendProduceLive(t *testing.T, c videoModelCase) {
 				// context as the x-llm-d-video-* request headers would supply it.
 				dims := resolutionDims[res]
 				ctx := withMMMetadata(context.Background(), mmMetadata{video: videoMetadata{width: dims[0], height: dims[1], duration: float64(dur)}})
-				body := &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{
-						Role: "user",
-						Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-							{Type: "text", Text: "describe the video"},
-							{Type: "video_url", VideoURL: fwkrequest.VideoBlock{URL: dataURL}},
-						}},
+				body := &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{
+					Role: "user",
+					Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+						{Type: "text", Text: "describe the video"},
+						{Type: "video_url", VideoURL: fwkrequest.VideoBlock{URL: dataURL}},
 					}},
-				}}
+				}})}
 				tp, err := b.produce(ctx, body)
 				if err != nil {
 					t.Fatalf("produce: %v", err)
@@ -260,15 +258,13 @@ func runEstimateBackendProduceAudioLive(t *testing.T, c audioModelCase) {
 		raw := sineWaveWAV(liveAudioSampleRate, dur)
 		payload := base64.StdEncoding.EncodeToString(raw)
 		t.Run(fmt.Sprintf("%ds", dur), func(t *testing.T) {
-			body := &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{{
-					Role: "user",
-					Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-						{Type: "text", Text: "transcribe the audio"},
-						{Type: "input_audio", InputAudio: fwkrequest.AudioBlock{Data: payload, Format: "wav"}},
-					}},
+			body := &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{
+				Role: "user",
+				Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+					{Type: "text", Text: "transcribe the audio"},
+					{Type: "input_audio", InputAudio: fwkrequest.AudioBlock{Data: payload, Format: "wav"}},
 				}},
-			}}
+			}})}
 			ctx := withMMMetadata(context.Background(), mmMetadata{audio: audioMetadata{duration: float64(dur)}})
 			tp, err := b.produce(ctx, body)
 			if err != nil {

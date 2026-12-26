@@ -66,11 +66,9 @@ func makeChatRequest(content string) *scheduling.InferenceRequest {
 	return &scheduling.InferenceRequest{
 		RequestID: "req-1",
 		Body: &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{
-					{Role: "user", Content: fwkrequest.Content{Raw: content}},
-				},
-			},
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+				{Role: "user", Content: fwkrequest.Content{Raw: content}},
+			}),
 		},
 	}
 }
@@ -417,30 +415,24 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 		{
 			name: "chat_plain_text",
 			body: fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}},
-				},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}}),
 			},
 		},
 		{
 			name: "chat_structured_text_and_tool_calls",
 			body: fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{
-						{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: longText}}}},
-						{Role: "assistant", ToolCalls: []any{map[string]any{"function": map[string]any{"name": "search", "arguments": `{"q":"go"}`}}}},
-					},
-				},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+					{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: longText}}}},
+					{Role: "assistant", ToolCalls: []any{map[string]any{"function": map[string]any{"name": "search", "arguments": `{"q":"go"}`}}}},
+				}),
 			},
 		},
 		{
 			name: "chat_empty_null_reasoning_fields",
 			body: fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{
-						{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ReasoningContent: false, Reasoning: false},
-					},
-				},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+					{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ReasoningContent: false, Reasoning: false},
+				}),
 			},
 		},
 		{
@@ -534,9 +526,7 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 		{
 			name: "client_supplied_prompt_token_ids",
 			body: fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}},
-				},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}}),
 				Payload: fwkrequest.PayloadMap{
 					reqcommon.FieldKVTransferParams: map[string]any{
 						reqcommon.FieldPromptTokenIDs: make([]uint32, 100),
@@ -607,50 +597,41 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 		{
 			name: "chat_with_image",
 			body: fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-						{Type: reqcommon.PartTypeText, Text: longText},
-						{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: "https://example.com/a.png"}},
-					}}}},
-				},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+					{Type: reqcommon.PartTypeText, Text: longText},
+					{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: "https://example.com/a.png"}},
+				}}}}),
 			},
 		},
 		{
 			name: "chat_with_documents",
 			body: fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages:  []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{
 					Documents: []json.RawMessage{json.RawMessage(`{"title":"doc"}`)},
-				},
+				}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}}),
 			},
 		},
 		{
 			name: "chat_with_reasoning_content",
 			body: fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{
-						{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ReasoningContent: true},
-					},
-				},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+					{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ReasoningContent: true},
+				}),
 			},
 		},
 		{
 			name: "chat_with_unknown_block_type",
 			body: fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-						{Type: reqcommon.PartTypeText, Text: longText},
-						{Type: "file"},
-					}}}},
-				},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+					{Type: reqcommon.PartTypeText, Text: longText},
+					{Type: "file"},
+				}}}}),
 			},
 		},
 		{
 			name: "chat_with_truncate_prompt_tokens",
 			body: fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}},
-				},
+				ChatCompletions:      (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}}),
 				TruncatePromptTokens: true,
 			},
 			noTokens: true,

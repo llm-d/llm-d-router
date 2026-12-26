@@ -490,8 +490,9 @@ func (r *CompletionsRequest) String() string {
 // This struct includes fields usable for plugins and scheduling decisions - and not the entire
 // API spec.
 type ChatCompletionsRequest struct {
+	// messages backs Messages. json.Marshal omits it.
+	messages func() []Message
 	/* parameters from the official OpenAI chat-completions API */
-	Messages []Message `json:"messages,omitempty"`
 	// Tools holds each tool definition as the raw JSON the client sent. The
 	// EPP only checks tools for presence or forwards them, so their nested
 	// JSON Schema is not decoded. A non-array tools value is rejected.
@@ -515,13 +516,52 @@ type ChatCompletionsRequest struct {
 	CacheSalt string `json:"cache_salt,omitempty"`
 }
 
+// Messages returns the request's messages, or nil if they are not set. It is
+// safe for concurrent use. All calls share one slice, so callers must not
+// modify it.
+func (r *ChatCompletionsRequest) Messages() []Message {
+	if r.messages == nil {
+		return nil
+	}
+	return r.messages()
+}
+
+// WithMessages sets the value that Messages returns.
+func (r *ChatCompletionsRequest) WithMessages(messages []Message) *ChatCompletionsRequest {
+	r.messages = func() []Message { return messages }
+	return r
+}
+
+// WithLazyMessages makes the first call to Messages run load, once, and return
+// its result.
+func (r *ChatCompletionsRequest) WithLazyMessages(load func() []Message) *ChatCompletionsRequest {
+	r.messages = sync.OnceValue(load)
+	return r
+}
+
+// UnmarshalJSON decodes every field, including messages, with the key matching
+// of UnmarshalExactCase.
+func (r *ChatCompletionsRequest) UnmarshalJSON(data []byte) error {
+	type fields ChatCompletionsRequest
+	var decoded struct {
+		fields
+		Messages []Message `json:"messages"`
+	}
+	if err := UnmarshalExactCase(data, &decoded); err != nil {
+		return err
+	}
+	*r = ChatCompletionsRequest(decoded.fields)
+	r.WithMessages(decoded.Messages)
+	return nil
+}
+
 func (r *ChatCompletionsRequest) String() string {
 	if r == nil {
 		return nilStr
 	}
 
 	messagesLen := 0
-	for _, msg := range r.Messages {
+	for _, msg := range r.Messages() {
 		messagesLen += len(msg.Content.PlainText())
 	}
 	return fmt.Sprintf("{MessagesLength: %d}", messagesLen)

@@ -65,7 +65,7 @@ func (b *InferenceRequestBody) WriteConversationPrefix(w PrefixWriter) bool {
 // for chat completions. A message carrying tool calls ends the walk.
 func (r *ChatCompletionsRequest) WriteConversationPrefix(w PrefixWriter) bool {
 	writePrefixField(w, r.CacheSalt)
-	for _, message := range r.Messages {
+	for _, message := range r.Messages() {
 		if len(message.ToolCalls) > 0 {
 			return false
 		}

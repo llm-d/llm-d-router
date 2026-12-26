@@ -146,12 +146,14 @@ func benchWireBytes(result *fwkrh.ParseResult) ([]byte, error) {
 var (
 	benchmarkWireBytes      []byte
 	benchmarkResponsesInput any
+	benchmarkChatMessages   []fwkrequest.Message
 )
 
 // BenchmarkOpenAIParser_Responses measures /v1/responses parsing on the text and
 // agentic workloads of BenchmarkOpenAIParser_ChatCompletions, converted to input
-// items. ParseRequestAndReadInput adds the
-// first read of the input, as the estimate tokenizer does. Wire adds producing the bytes the tokenizer renders and the director forwards.
+// items. ParseRequestAndReadInput adds the first read of the input, as the
+// estimate tokenizer does. Wire adds producing the bytes the tokenizer renders
+// and the director forwards.
 func BenchmarkOpenAIParser_Responses(b *testing.B) {
 	workloads := []struct {
 		name string
@@ -223,7 +225,7 @@ func benchUserText(unit string, n int) []any {
 
 // BenchmarkOpenAIParser_ChatCompletions measures /v1/chat/completions parsing across
 // text-only, multi-turn, agentic, and multimodal workloads. Each workload reports the
-// full ParseRequest and, as references, the two decoders ParseRequest falls back to:
+// full ParseRequest, ParseRequest with the first read of the messages, and, as references, the two decoders ParseRequest falls back to:
 // the typed body (UnmarshalExactCase) and the routing envelope (UnmarshalEnvelope).
 //
 // Run:
@@ -272,13 +274,21 @@ func BenchmarkOpenAIParser_ChatCompletions(b *testing.B) {
 			benchmarkChatParseResult = result
 			return err
 		}},
+		{name: "ParseRequestAndReadMessages", run: func(body []byte) error {
+			result, err := parser.ParseRequest(ctx, body, headers)
+			if err != nil {
+				return err
+			}
+			benchmarkChatMessages = result.Body.ChatCompletions.Messages()
+			return nil
+		}},
 		{name: "TypedBody", run: func(body []byte) error {
 			var chat fwkrequest.ChatCompletionsRequest
 			if err := fwkrequest.UnmarshalExactCase(body, &chat); err != nil {
 				return err
 			}
 			benchmarkChatBody = &fwkrequest.InferenceRequestBody{ChatCompletions: &chat}
-			return validateChatCompletionsMessages(chat.Messages)
+			return validateChatCompletionsMessages(chat.Messages())
 		}},
 		{name: "Envelope", run: func(body []byte) error {
 			result, err := parserutil.UnmarshalEnvelope(body, commonrequest.FieldPrompt)

@@ -1068,6 +1068,26 @@ func TestResponsesRequestRawInputConcurrentRead(t *testing.T) {
 	wg.Wait()
 }
 
+func TestChatCompletionsRequestLazyMessagesConcurrentRead(t *testing.T) {
+	loads := 0
+	r := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message {
+		loads++
+		return []Message{{Role: "user"}}
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff([]Message{{Role: "user"}}, r.Messages()); diff != "" {
+				t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+	if loads != 1 {
+		t.Errorf("load ran %d times, want 1", loads)
+	}
+}
+
 func TestResponsesRequestHasTools(t *testing.T) {
 	for _, tt := range []struct {
 		name  string

@@ -113,7 +113,7 @@ func kvPromptTokenIDs(payload fwkrequest.PayloadMap) (any, bool) {
 func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 	switch {
 	case body.ChatCompletions != nil:
-		for _, msg := range body.ChatCompletions.Messages {
+		for _, msg := range body.ChatCompletions.Messages() {
 			for _, block := range msg.Content.Structured {
 				if !isTextPartType(block.Type) {
 					return false

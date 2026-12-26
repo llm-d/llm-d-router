@@ -56,9 +56,7 @@ func pngHeaderBase64(width, height uint32) string {
 var hugePNG = pngHeaderBase64(1<<30, 1<<29)
 
 func chatBody(blocks ...fwkrequest.ContentBlock) *fwkrequest.InferenceRequestBody {
-	return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-		Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: blocks}}},
-	}}
+	return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: blocks}}})}
 }
 
 func hugeImageBlock() fwkrequest.ContentBlock {

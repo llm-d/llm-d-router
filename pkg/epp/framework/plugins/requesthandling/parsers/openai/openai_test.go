@@ -443,12 +443,10 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "system", Content: request.Content{Raw: "this is a system message"}},
-						{Role: "user", Content: request.Content{Raw: "hello"}},
-					},
-				},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{
+					{Role: "system", Content: request.Content{Raw: "this is a system message"}},
+					{Role: "user", Content: request.Content{Raw: "hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -489,25 +487,23 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "user", Content: request.Content{Raw: "List files"}},
-						{
-							Role:    "assistant",
-							Content: request.Content{Raw: "Reflection."},
-							ToolCalls: []any{
-								map[string]any{
-									"id":   "chatcmpl-tool-1",
-									"type": "function",
-									"function": map[string]any{
-										"name":      "bash",
-										"arguments": `{"command":"ls -la"}`,
-									},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{
+					{Role: "user", Content: request.Content{Raw: "List files"}},
+					{
+						Role:    "assistant",
+						Content: request.Content{Raw: "Reflection."},
+						ToolCalls: []any{
+							map[string]any{
+								"id":   "chatcmpl-tool-1",
+								"type": "function",
+								"function": map[string]any{
+									"name":      "bash",
+									"arguments": `{"command":"ls -la"}`,
 								},
 							},
 						},
 					},
-				},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -538,9 +534,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{{Role: "user", Content: request.Content{Raw: "hi"}}},
-				},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{{Role: "user", Content: request.Content{Raw: "hi"}}}),
 				Payload: request.PayloadMap{
 					"model":    "test",
 					"messages": []any{map[string]any{"role": "user", "content": "hi"}},
@@ -555,9 +549,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{{Role: "user", Content: request.Content{Raw: "hi"}}},
-				},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{{Role: "user", Content: request.Content{Raw: "hi"}}}),
 				Payload: request.PayloadMap{
 					"model":    "test",
 					"messages": []any{map[string]any{"role": "user", "content": "hi"}},
@@ -613,14 +605,12 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "user", Content: request.Content{Structured: []request.ContentBlock{
-							{Type: "image_url", ImageURL: request.ImageBlock{URL: "data:image/png;base64,abc"}},
-							{Type: "text", Text: "describe"},
-						}}},
-					},
-				},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{
+					{Role: "user", Content: request.Content{Structured: []request.ContentBlock{
+						{Type: "image_url", ImageURL: request.ImageBlock{URL: "data:image/png;base64,abc"}},
+						{Type: "text", Text: "describe"},
+					}}},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -664,26 +654,24 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "system", Content: request.Content{
-							Structured: []request.ContentBlock{
-								{
-									Text: "Describe this image in one sentence.",
-									Type: "text",
-								},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{
+					{Role: "system", Content: request.Content{
+						Structured: []request.ContentBlock{
+							{
+								Text: "Describe this image in one sentence.",
+								Type: "text",
 							},
-						}},
-						{Role: "user", Content: request.Content{
-							Structured: []request.ContentBlock{
-								{
-									Type:     "image_url",
-									ImageURL: request.ImageBlock{URL: "https://example.com/images/dui.jpg."},
-								},
+						},
+					}},
+					{Role: "user", Content: request.Content{
+						Structured: []request.ContentBlock{
+							{
+								Type:     "image_url",
+								ImageURL: request.ImageBlock{URL: "https://example.com/images/dui.jpg."},
 							},
-						}},
-					},
-				},
+						},
+					}},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -737,22 +725,20 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "user", Content: request.Content{
-							Structured: []request.ContentBlock{
-								{
-									Type:       "input_audio",
-									InputAudio: request.AudioBlock{Data: "base64data", Format: "wav"},
-								},
-								{
-									Type:     "video_url",
-									VideoURL: request.VideoBlock{URL: "https://example.com/video.mp4"},
-								},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{
+					{Role: "user", Content: request.Content{
+						Structured: []request.ContentBlock{
+							{
+								Type:       "input_audio",
+								InputAudio: request.AudioBlock{Data: "base64data", Format: "wav"},
 							},
-						}},
-					},
-				},
+							{
+								Type:     "video_url",
+								VideoURL: request.VideoBlock{URL: "https://example.com/video.mp4"},
+							},
+						},
+					}},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -796,8 +782,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"chat_template_kwargs":         map[string]any{"key": "value"},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages:                  []request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}},
+				ChatCompletions: (&request.ChatCompletionsRequest{
 					Tools:                     []json.RawMessage{json.RawMessage(`{"type":"function"}`)},
 					Modalities:                []string{"text", "audio"},
 					Documents:                 []json.RawMessage{json.RawMessage(`{"content":"doc"}`)},
@@ -806,7 +791,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 					ContinueFinalMessage:      true,
 					AddGenerationPrompt:       true,
 					ChatTemplateKWArgs:        map[string]any{"key": "value"},
-				},
+				}).WithMessages([]request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -1006,13 +991,12 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"cache_salt": "Z3V2bmV3aGxza3ZubGFoZ3Zud3V3ZWZ2bmd0b3V2bnZmc2xpZ3RoZ2x2aQ==",
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "system", Content: request.Content{Raw: "this is a system message"}},
-						{Role: "user", Content: request.Content{Raw: "hello"}},
-					},
+				ChatCompletions: (&request.ChatCompletionsRequest{
 					CacheSalt: "Z3V2bmV3aGxza3ZubGFoZ3Zud3V3ZWZ2bmd0b3V2bnZmc2xpZ3RoZ2x2aQ==",
-				},
+				}).WithMessages([]request.Message{
+					{Role: "system", Content: request.Content{Raw: "this is a system message"}},
+					{Role: "user", Content: request.Content{Raw: "hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -1463,9 +1447,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"stream": true,
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}},
-				},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -1779,8 +1761,13 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 			// Model is extracted from the request body's "model" field.
 			tt.want.Model, _ = tt.body["model"].(string)
 
-			if diff := cmp.Diff(tt.want, got.Body, ignoreResponsesInput); diff != "" {
+			if diff := cmp.Diff(tt.want, got.Body, ignoreLazyFields); diff != "" {
 				t.Errorf("ParseRequest() mismatch (-want +got):\n%s", diff)
+			}
+			if tt.want.ChatCompletions != nil {
+				if diff := cmp.Diff(tt.want.ChatCompletions.Messages(), got.Body.ChatCompletions.Messages()); diff != "" {
+					t.Errorf("ParseRequest() messages mismatch (-want +got):\n%s", diff)
+				}
 			}
 			if tt.want.Responses != nil {
 				if diff := cmp.Diff(tt.want.Responses.Input(), got.Body.Responses.Input()); diff != "" {
@@ -1791,9 +1778,9 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 	}
 }
 
-// ignoreResponsesInput lets cmp compare a ResponsesRequest without its input,
-// which tests compare through Input.
-var ignoreResponsesInput = cmpopts.IgnoreUnexported(request.ResponsesRequest{})
+// ignoreLazyFields lets cmp compare requests without their messages and input,
+// which tests compare through Messages and Input.
+var ignoreLazyFields = cmpopts.IgnoreUnexported(request.ChatCompletionsRequest{}, request.ResponsesRequest{})
 
 // wantEnvelopeRawFields returns the string fields an envelope-only payload keeps
 // opaque for the API the expected body belongs to, or nil for a fully decoded payload.
@@ -2224,10 +2211,10 @@ func TestParseRequestReadsExactCaseKeysAsVLLMDoes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseRequest() error = %v", err)
 			}
-			if got.Body.ChatCompletions == nil || len(got.Body.ChatCompletions.Messages) != 1 {
+			if got.Body.ChatCompletions == nil || len(got.Body.ChatCompletions.Messages()) != 1 {
 				t.Fatalf("ChatCompletions = %+v, want one message", got.Body.ChatCompletions)
 			}
-			if text := got.Body.ChatCompletions.Messages[0].Content.Raw; text != tt.wantText {
+			if text := got.Body.ChatCompletions.Messages()[0].Content.Raw; text != tt.wantText {
 				t.Fatalf("Messages[0].Content.Raw = %q, want %q", text, tt.wantText)
 			}
 			if salt := got.Body.ChatCompletions.CacheSalt; salt != tt.wantCacheSalt {
@@ -2507,7 +2494,7 @@ func TestOpenAIParser_ResponsesTypedFields(t *testing.T) {
 			if diff := cmp.Diff(tt.wantInput, got.Body.Responses.Input()); diff != "" {
 				t.Errorf("input mismatch (-want +got):\n%s", diff)
 			}
-			if diff := cmp.Diff(&tt.want, got.Body.Responses, ignoreResponsesInput); diff != "" {
+			if diff := cmp.Diff(&tt.want, got.Body.Responses, ignoreLazyFields); diff != "" {
 				t.Errorf("fields mismatch (-want +got):\n%s", diff)
 			}
 			if string(got.Body.RawBody) != tt.body {

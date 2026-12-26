@@ -93,11 +93,9 @@ func TestParseRequest(t *testing.T) {
 			},
 			wantResult: &fwkrh.ParseResult{
 				Body: &fwkrequest.InferenceRequestBody{
-					ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-						Messages: []fwkrequest.Message{
-							{Role: "user", Content: fwkrequest.Content{Raw: "Hello"}},
-						},
-					},
+					ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+						{Role: "user", Content: fwkrequest.Content{Raw: "Hello"}},
+					}),
 					Stream:     true,
 					Payload:    fwkrequest.PayloadProto{Message: reqMsg},
 					RawBody:    reqMsg.GetHttpBody().GetData(),
@@ -193,8 +191,13 @@ func TestParseRequest(t *testing.T) {
 				t.Fatalf("ParseRequest failed: %v", err)
 			}
 
-			if diff := cmp.Diff(tc.wantResult, res, protocmp.Transform(), cmpopts.IgnoreUnexported(fwkrequest.ResponsesRequest{})); diff != "" {
+			if diff := cmp.Diff(tc.wantResult, res, protocmp.Transform(), cmpopts.IgnoreUnexported(fwkrequest.ChatCompletionsRequest{}, fwkrequest.ResponsesRequest{})); diff != "" {
 				t.Errorf("ParseResult mismatch (-want +got):\n%s", diff)
+			}
+			if want := tc.wantResult.Body.ChatCompletions; want != nil {
+				if diff := cmp.Diff(want.Messages(), res.Body.ChatCompletions.Messages()); diff != "" {
+					t.Errorf("messages mismatch (-want +got):\n%s", diff)
+				}
 			}
 			if want := tc.wantResult.Body.Responses; want != nil {
 				if diff := cmp.Diff(want.Input(), res.Body.Responses.Input()); diff != "" {

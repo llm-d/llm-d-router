@@ -113,7 +113,7 @@ func withSession(id string) *scheduling.InferenceRequest { return withHeaders("x
 func chat(messages ...fwkrequest.Message) *scheduling.InferenceRequest {
 	return &scheduling.InferenceRequest{
 		Headers: map[string]string{},
-		Body:    &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{Messages: messages}},
+		Body:    &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages(messages)},
 	}
 }
 

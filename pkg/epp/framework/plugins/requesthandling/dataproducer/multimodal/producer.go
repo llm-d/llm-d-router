@@ -393,7 +393,7 @@ func itemsFromTokenizedFeatures(features []fwkrequest.MultiModalFeature) []attrm
 
 func itemsFromChat(request *fwkrequest.ChatCompletionsRequest) []attrmm.MatchItem {
 	collector := newItemCollector()
-	for _, message := range request.Messages {
+	for _, message := range request.Messages() {
 		for _, block := range message.Content.Structured {
 			addBlockItem(collector, block)
 		}

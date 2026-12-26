@@ -245,9 +245,9 @@ func TestChatCompletions_OneAllocation(t *testing.T) {
 	const messages = 40
 	b := estimateBackend{}
 	text := strings.Repeat("the quick brown fox ", 64<<10/20/messages)
-	chat := &fwkrequest.ChatCompletionsRequest{Messages: make([]fwkrequest.Message, messages)}
-	for i := range chat.Messages {
-		chat.Messages[i] = fwkrequest.Message{
+	chat := (&fwkrequest.ChatCompletionsRequest{}).WithMessages(make([]fwkrequest.Message, messages))
+	for i := range chat.Messages() {
+		chat.Messages()[i] = fwkrequest.Message{
 			Role:    "user",
 			Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: text}}},
 		}
@@ -258,7 +258,7 @@ func TestChatCompletions_OneAllocation(t *testing.T) {
 		packedSink = p.Finish()
 	})
 	packed := len(packedSink) // sizeBaseline runs the packer again below
-	assert.Equal(t, sizeBaseline(chatTextBytes(chat.Messages)), allocs,
+	assert.Equal(t, sizeBaseline(chatTextBytes(chat.Messages())), allocs,
 		"a text-only chat packs in one allocation")
 	require.Positive(t, packed)
 
@@ -328,16 +328,15 @@ func TestChatCompletions_UnalignedToolsBeforeImage(t *testing.T) {
 	require.NotZero(t, len(rawTools)%fwkrequest.BytesPerToken, "tools must leave a partial token")
 
 	const text = "the quick brown fox jumps over the lazy dog"
-	body := &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+	body := &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{
 		Tools: tools,
-		Messages: []fwkrequest.Message{{
-			Role: "user",
-			Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-				{Type: reqcommon.PartTypeText, Text: text},
-				{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
-			}},
+	}).WithMessages([]fwkrequest.Message{{
+		Role: "user",
+		Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+			{Type: reqcommon.PartTypeText, Text: text},
+			{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
 		}},
-	}}
+	}})}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
@@ -426,9 +425,9 @@ func BenchmarkEstimateChatPrompt(b *testing.B) {
 		{"1MiB", 1 << 20},
 	} {
 		text := strings.Repeat("the quick brown fox ", tc.size/20/messages)
-		chat := &fwkrequest.ChatCompletionsRequest{Messages: make([]fwkrequest.Message, messages)}
-		for i := range chat.Messages {
-			chat.Messages[i] = fwkrequest.Message{
+		chat := (&fwkrequest.ChatCompletionsRequest{}).WithMessages(make([]fwkrequest.Message, messages))
+		for i := range chat.Messages() {
+			chat.Messages()[i] = fwkrequest.Message{
 				Role:    "user",
 				Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: text}}},
 			}
@@ -481,19 +480,19 @@ func TestEstimateBackend_TruncatePromptTokensProducesNoTokens(t *testing.T) {
 		wantFeatures []int
 	}{
 		"chat": {body: &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{Messages: []fwkrequest.Message{
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
 				{Role: "user", Content: fwkrequest.Content{Raw: strings.Repeat("hello world ", 40)}},
-			}},
+			}),
 			Payload: truncate,
 		}},
 		"chat_image": {body: &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{Messages: []fwkrequest.Message{{
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{
 				Role: "user",
 				Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
 					{Type: "text", Text: "describe this"},
 					{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
 				}},
-			}}},
+			}}),
 			Payload: truncate,
 		}, wantFeatures: []int{1}},
 		"embeddings_image_batch": {body: &fwkrequest.InferenceRequestBody{
@@ -985,7 +984,7 @@ func TestEstimateBackend_EmbeddingsMessagesMatchChat(t *testing.T) {
 	require.Len(t, tp.Prompts, 2)
 	for i, conversation := range [][]fwkrequest.Message{image, query} {
 		chat, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{Messages: conversation},
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages(conversation),
 		})
 		require.NoError(t, err)
 		assert.Equal(t, chat.Prompts[0], tp.Prompts[i], "conversation %d", i)
@@ -1054,15 +1053,13 @@ const pngBase64DataURL = "data:image/png;base64," + pngBase64Raw
 // one placeholder pseudo-token (weighting), and points within the token stream.
 func TestEstimateBackend_ChatImageFeature(t *testing.T) {
 	body := &fwkrequest.InferenceRequestBody{
-		ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{
-				Role: "user",
-				Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-					{Type: "text", Text: "describe this"},
-					{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
-				}},
+		ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{
+			Role: "user",
+			Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+				{Type: "text", Text: "describe this"},
+				{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
 			}},
-		},
+		}}),
 	}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
@@ -1237,9 +1234,7 @@ func TestEstimateBackend_ResponsesSkipsUnrecognizedItems(t *testing.T) {
 
 func TestEstimateBackend_ChatModalityLabels(t *testing.T) {
 	chat := func(block fwkrequest.ContentBlock) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{block}}}},
-		}}
+		return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{block}}}})}
 	}
 	for _, tc := range []struct {
 		name  string
@@ -1264,11 +1259,9 @@ func TestEstimateBackend_ChatModalityLabels(t *testing.T) {
 // weighting affects locality keys.
 func TestEstimateBackend_ChatImageWeightingDistinct(t *testing.T) {
 	chat := func(url string) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-				{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: url}},
-			}}}},
-		}}
+		return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+			{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: url}},
+		}}}})}
 	}
 	// Non-decodable URL falls back to the default 640x360 resolution.
 	def, err := estimateBackend{}.produce(context.Background(), chat("https://example.com/a.png"))
@@ -1281,11 +1274,9 @@ func TestEstimateBackend_ChatImageWeightingDistinct(t *testing.T) {
 
 // chatImageBody builds a chat request carrying a single image_url block.
 func chatImageBody(url string) *fwkrequest.InferenceRequestBody {
-	return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-		Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-			{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: url}},
-		}}}},
-	}}
+	return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+		{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: url}},
+	}}}})}
 }
 
 // TestImageEstimator_StaticMode asserts static mode emits a constant placeholder
@@ -1322,11 +1313,9 @@ func TestImageEstimator_CustomDefaultResolution(t *testing.T) {
 
 // chatVideoBody builds a chat request carrying a single video_url block.
 func chatVideoBody(url string) *fwkrequest.InferenceRequestBody {
-	return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-		Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-			{Type: "video_url", VideoURL: fwkrequest.VideoBlock{URL: url}},
-		}}}},
-	}}
+	return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+		{Type: "video_url", VideoURL: fwkrequest.VideoBlock{URL: url}},
+	}}}})}
 }
 
 // TestVideoEstimator_Default asserts the zero-config estimator uses sampled
@@ -1624,11 +1613,9 @@ func TestVideoEstimator_HeaderRespectsMaxVideoTokens(t *testing.T) {
 
 // chatInputAudioBody builds a chat request carrying a single input_audio block.
 func chatInputAudioBody(data, format string) *fwkrequest.InferenceRequestBody {
-	return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-		Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-			{Type: "input_audio", InputAudio: fwkrequest.AudioBlock{Data: data, Format: format}},
-		}}}},
-	}}
+	return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+		{Type: "input_audio", InputAudio: fwkrequest.AudioBlock{Data: data, Format: format}},
+	}}}})}
 }
 
 // TestEstimateBackend_ChatAudioFeature asserts a chat audio emits a multimodal
@@ -1637,15 +1624,13 @@ func chatInputAudioBody(data, format string) *fwkrequest.InferenceRequestBody {
 func TestEstimateBackend_ChatAudioFeature(t *testing.T) {
 	const url = "https://example.com/speech.wav"
 	body := &fwkrequest.InferenceRequestBody{
-		ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{
-				Role: "user",
-				Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-					{Type: "text", Text: "transcribe this"},
-					{Type: "audio_url", AudioURL: fwkrequest.AudioURLBlock{URL: url}},
-				}},
+		ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{
+			Role: "user",
+			Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+				{Type: "text", Text: "transcribe this"},
+				{Type: "audio_url", AudioURL: fwkrequest.AudioURLBlock{URL: url}},
 			}},
-		},
+		}}),
 	}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
@@ -1748,11 +1733,9 @@ func TestParseAudioMetadataHeaders(t *testing.T) {
 // chatAudioURLBody builds a chat request carrying a single audio_url block, the
 // shape of a clip carried by reference rather than by payload.
 func chatAudioURLBody(url string) *fwkrequest.InferenceRequestBody {
-	return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-		Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-			{Type: "audio_url", AudioURL: fwkrequest.AudioURLBlock{URL: url}},
-		}}}},
-	}}
+	return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+		{Type: "audio_url", AudioURL: fwkrequest.AudioURLBlock{URL: url}},
+	}}}})}
 }
 
 // audioCtx carries audio metadata the way the request headers would.
@@ -2143,13 +2126,12 @@ func TestEstimateBackend_ChatToolsBeforeSystem(t *testing.T) {
 	// -1 skips the token straddling the tools/system byte boundary.
 	sharedTokens := len(toolsJSON)/fwkrequest.BytesPerToken - 1
 	chat := func(systemContent string) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{
-				{Role: "system", Content: fwkrequest.Content{Raw: systemContent}},
-				{Role: "user", Content: fwkrequest.Content{Raw: "hi"}},
-			},
+		return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{
 			Tools: tools,
-		}}
+		}).WithMessages([]fwkrequest.Message{
+			{Role: "system", Content: fwkrequest.Content{Raw: systemContent}},
+			{Role: "user", Content: fwkrequest.Content{Raw: "hi"}},
+		})}
 	}
 	a, err := estimateBackend{}.produce(context.Background(), chat("you are a helpful assistant"))
 	require.NoError(t, err)
@@ -2196,10 +2178,9 @@ func TestEstimateBackend_MessagesToolsBeforeSystem(t *testing.T) {
 // in the prefix stream so distinct tool sets do not collide on the same key.
 func TestEstimateBackend_ChatToolsAffectPrefix(t *testing.T) {
 	chat := func(tools []json.RawMessage) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hello world"}}},
-			Tools:    tools,
-		}}
+		return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{
+			Tools: tools,
+		}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hello world"}}})}
 	}
 	noTools, err := estimateBackend{}.produce(context.Background(), chat(nil))
 	require.NoError(t, err)
