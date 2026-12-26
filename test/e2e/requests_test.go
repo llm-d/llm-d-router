@@ -95,6 +95,20 @@ func doPost(path, body string, extraHeaders map[string]string) (string, string, 
 	return resp.Header.Get("x-inference-namespace"), resp.Header.Get("x-inference-pod"), respBody
 }
 
+// tokenCompletionBody builds a completion request whose prompt is count token IDs starting at first, so the EPP and the
+// model server hash the same tokens without a tokenizer. The one output token does not fill another cache block.
+func tokenCompletionBody(first, count int) string {
+	tokenIDs := make([]int, count)
+	for i := range tokenIDs {
+		tokenIDs[i] = first + i
+	}
+	return string(mustMarshal(map[string]any{
+		"model":      simModelName,
+		"prompt":     tokenIDs,
+		"max_tokens": 1,
+	}))
+}
+
 // doPostWithError sends a POST request with a JSON body to the given path
 // and returns the status code and the response body.
 func doPostWithError(path, body string, extraHeaders map[string]string) (int, []byte) {

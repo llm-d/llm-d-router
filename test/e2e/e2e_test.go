@@ -847,6 +847,38 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 		})
 	}))
 
+	ginkgo.When("Running SGLang model servers that publish KV events", ginkgo.Ordered, testWrapper(func() {
+		ginkgo.It("should send a repeated prefix to the pod that cached it", func() {
+			createModelServersDecodeSGLang(2)
+			standalone.Create(standaloneConfig(), sglangKVConfig, 1, 8000)
+
+			_, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, getNamespace())
+			gomega.Expect(decodePods).Should(gomega.HaveLen(2))
+
+			metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
+			eppMetric := func(name string) func() int {
+				return func() int { return metrics.GetCounterMetric(metricsURL, name, "") }
+			}
+			// Events sent before the EPP subscribes to a pod are lost.
+			gomega.Eventually(eppMetric("llm_d_epp_kv_cache_events_active_subscribers"), readyTimeout, 100*time.Millisecond).
+				Should(gomega.Equal(2))
+
+			// Pods with equal scores take turns, so without a hit a repeat would reach the other pod.
+			for prompt := range 2 {
+				body := tokenCompletionBody(1000*(prompt+1), 64)
+				_, warmPod, _ := doPost("/v1/completions", body, nil)
+				gomega.Expect(decodePods).Should(gomega.ContainElement(warmPod))
+				gomega.Eventually(eppMetric("llm_d_epp_kv_cache_index_admissions_total"), readyTimeout, 100*time.Millisecond).
+					Should(gomega.Equal(4*(prompt+1)), "the EPP should index the four 16-token blocks of prompt %d from the pod's KV events", prompt)
+
+				for range 2 {
+					_, podHdr, _ := doPost("/v1/completions", body, nil)
+					gomega.Expect(podHdr).Should(gomega.Equal(warmPod))
+				}
+			}
+		})
+	}))
+
 	ginkgo.When("Scaling up and down the model servers", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should distribute inference requests across all model servers", func() {
 			modelServers := createModelServersDecode(1)

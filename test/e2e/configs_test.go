@@ -169,6 +169,11 @@ schedulingProfiles:
 `, renderURL())
 }
 
+// EPP configuration for precise prefix scoring with the KV events of SGLang.
+//
+//go:embed testdata/configs/sglang-kv.yaml
+var sglangKVConfig string
+
 // EPP configuration for running scale model server test.
 //
 //go:embed testdata/configs/scale.yaml
