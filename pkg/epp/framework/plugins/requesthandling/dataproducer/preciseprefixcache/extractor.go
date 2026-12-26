@@ -69,8 +69,10 @@ func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 	matchesSelector := p.podSelector == nil || p.podSelector.Matches(labels.Set(meta.Labels))
 	switch {
 	case event.Type == fwkdl.EventAddOrUpdate && matchesSelector:
+		p.recordEndpointPodID(meta.ID, p.indexPodIdentifier(meta))
 		return p.ensureSubscriber(ctx, meta)
 	case event.Type == fwkdl.EventAddOrUpdate || event.Type == fwkdl.EventDelete:
+		p.deleteEndpointPodID(meta.ID)
 		removed := p.subscribersManager.RemoveSubscriber(ctx, endpointKey)
 		if !removed && event.Type == fwkdl.EventAddOrUpdate {
 			return nil

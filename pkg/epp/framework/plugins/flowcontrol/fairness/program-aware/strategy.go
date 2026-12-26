@@ -18,6 +18,7 @@ package programaware
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -33,9 +34,10 @@ import (
 type Strategy interface {
 	Name() string
 	Pick(bandPriority int, queues map[string]QueueInfo) flowcontrol.FlowQueueAccessor
-	OnPreRequest(metrics *ProgramMetrics, request *fwksched.InferenceRequest)
-	OnCompleted(metrics *ProgramMetrics, request *fwksched.InferenceRequest, response *fwkrh.Response)
-	EvictProgram(id string)
+	OnCompleted(request *fwksched.InferenceRequest, response *fwkrh.Response)
+	// EvictIdle removes the state of programs idle longer than ttl, except
+	// those for which inFlight reports a running request.
+	EvictIdle(now time.Time, ttl time.Duration, inFlight func(programID string) bool)
 	Collectors() []prometheus.Collector
 	// Consumes declares the request data the strategy reads, which the plugin
 	// reports as its own data dependencies.
@@ -43,9 +45,8 @@ type Strategy interface {
 }
 
 type QueueInfo struct {
-	Queue   flowcontrol.FlowQueueAccessor
-	Metrics *ProgramMetrics
-	Len     int
+	Queue flowcontrol.FlowQueueAccessor
+	Len   int
 }
 
 func newStrategy(cfg Config, labels prometheus.Labels) (Strategy, error) {
