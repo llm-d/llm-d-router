@@ -44,7 +44,7 @@ helm install my-standalone-router ./config/charts/llm-d-router-standalone \
 ```
 
 #### Standalone with a Separate Proxy Service
-Deploys the proxy as its own horizontally scalable Deployment and Service instead of as a sidecar in the EPP pod. The proxy reaches EPP over the EPP Service and fails open if EPP is unreachable, so the data path stays available across EPP active/passive failover:
+Deploys the proxy as its own horizontally scalable Deployment and Service instead of as a sidecar in the EPP pod. Clients send requests to the `<release>-proxy` Service. The proxy reaches EPP over the EPP Service and fails open if EPP is unreachable, so the data path stays available across EPP active/passive failover:
 
 ```bash
 helm install my-standalone-router ./config/charts/llm-d-router-standalone \
@@ -104,6 +104,11 @@ To deploy an InferencePool named `vllm-qwen3-32b` that selects model servers wit
 helm install vllm-qwen3-32b ./config/charts/llm-d-router-gateway \
   --set router.modelServers.matchLabels.app=vllm-qwen3-32b
 ```
+
+The chart renders no proxy, so it rejects `router.proxy` settings with an error that names the key.
+`enabled: false`, `priorityRouting.enabled: false` and empty values are accepted. To clear keys that a
+release already stored, upgrade with `--reset-then-reuse-values --set router.proxy=null` (Helm 3.14 or
+later). With `--reuse-values`, a `null` does not clear a stored key.
 
 #### Install with a Specific Provider (GKE or Istio)
 To deploy provider-specific resources (like health check policies or destination rules), specify the provider name:
@@ -241,6 +246,8 @@ Entries are literal absolute paths of up to 1024 bytes. Queries, wildcards,
 percent escapes and dot segments are invalid. For a custom EPP config, set
 `requestHandler.httpAllowedPaths` in the selected file. If the Coordinator
 proxies the same path, include it in `server.http_allowed_paths` too.
+Before downgrading to an EPP version without this field, see
+[Rolling back the EPP image and configuration](#rolling-back-the-epp-image-and-configuration).
 
 The generated `HTTPRoute` supports up to 64 matches per rule. The chart takes
 gRPC generation methods from the selected parsers and adds methods listed in
@@ -538,7 +545,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.image.pullPolicy` | EPP container image pull policy. | `Always` |
 | `router.epp.env` | Extra environment variables for EPP container. | `[]` |
 | `router.epp.extraContainerPorts` | Extra ports to expose on the EPP container. | `[]` |
-| `router.extraServicePorts` | Extra ports to expose on the EPP Service. | `[]` |
+| `router.extraServicePorts` | Extra ports to expose on the EPP Service. In the standalone chart they carry client traffic to the proxy, so with `router.proxy.mode=service` they are on the `<release>-proxy` Service instead, and a per-role EPP Service carries none. | `[]` |
 | `router.clusterDomain` | Kubernetes cluster DNS domain used to build in-cluster Service FQDNs. | `cluster.local` |
 | `router.imagePullSecrets` | Secrets holding credentials for pulling images from private registries. | `[]` |
 | `router.callerAuth.secretName` | Existing Secret whose key `secret` holds the shared key for Coordinator calls. Empty mounts no Secret. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
@@ -743,6 +750,34 @@ dependency resolves the producer by its default name, the plugin type, unless a
 consumer parameter such as `inFlightLoadProducerName` names it. Key a shared
 producer whose consumers take no such parameter by its type, as `token-producer`
 is above.
+
+#### Rolling back the EPP image and configuration
+
+EPP strictly decodes `EndpointPickerConfig` at startup. For example, EPP
+v1.1.0 rejects `requestHandler.httpAllowedPaths` with
+`unknown field "requestHandler.httpAllowedPaths"`. Check the EPP container
+logs for the field name if a replacement pod fails to start.
+
+Use `helm history RELEASE` to find a working revision, then
+`helm rollback RELEASE REVISION --wait` to restore its rendered image and
+ConfigMap together. Helm uses the stored manifests even if your local values
+file still contains the newer field. Update that file before the next upgrade.
+
+An image-only downgrade can leave newer fields in the ConfigMap. Before
+changing `router.epp.image`, render the chart with the intended values.
+Check the file selected by `router.epp.pluginsConfigFile`, including
+fields from `router.epp.pluginsConfig`, `router.epp.pluginsCustomConfig` and
+chart defaults. For example, `router.clientHTTPAdditionalPaths` sets
+`requestHandler.httpAllowedPaths` in built-in configs. See
+[Hot reload scheduling profiles](#hot-reload-scheduling-profiles) for the
+`helm template` and `yq` commands to extract the selected config file and the
+validation flags for cross-replica scheduling. Validate the rendered file with
+the target EPP binary and the deployment's applicable flags, for example
+`epp --validate-config --config-file epp-config.yaml --pool-name my-router`.
+If `router.epp.crossReplica.enabled` is `true`, also pass
+`--allow-experimental-plugins=true`.
+If the target rejects a field, restore a compatible chart and values. Check
+the target version's route restrictions before removing an allowlist.
 
 #### Hot reload scheduling profiles
 
@@ -1492,7 +1527,7 @@ In the `llm-d-router-gateway` chart, `router.coordinator.enabled: true` deploys 
 - `router.coordinator.secureServing` must be `false`, the default of this chart: a Gateway cannot verify the self-signed certificate of the coordinator. The port of the coordinator Service has `appProtocol: kubernetes.io/h2c`, because gRPC calls need HTTP/2.
 - Caller authentication is required, and the chart rejects `trustCaller`: clients and the coordinator share the listener of the Gateway.
 - The `<release>-coordinator` Service has a cluster IP.
-- `router.proxy`, `router.coordinator.gatewayPort` and `router.coordinator.upstreamIdleTimeout` have no effect.
+- `router.coordinator.gatewayPort` and `router.coordinator.upstreamIdleTimeout` have no effect.
 
 With `httpRoute.create: true`, the chart renders these `HTTPRoute` objects, all with the same path matches and the same `httpRoute.headerMatches`:
 

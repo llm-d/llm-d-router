@@ -73,7 +73,11 @@ server:
 #   timeout: 60s
 #   max_idle_conns: 1000
 #   max_idle_conns_per_host: 100
-#   idle_conn_timeout: 90s
+#   # idle_conn_timeout is how long the router keeps an idle connection to a
+#   # pod. Keep it below the HTTP keep-alive timeout of the model server, which
+#   # is 5s by default in vLLM. When the server closes first, a request sent on
+#   # the connection as it closes can fail with a 502.
+#   idle_conn_timeout: 4s
 #   # insecure_skip_verify skips the verification of the pod certificate. It
 #   # has no effect with a ca_cert_path.
 #   insecure_skip_verify: false
@@ -103,7 +107,8 @@ epp:
   # is "# llm-d-startup-config-revision: <revision>".
   # watch_config_file: false
 
-  # objectives_file holds the objectives (name, priority) with file discovery.
+  # objectives_file holds the objectives (name, priority) loaded at startup
+  # with endpoint_selector or file discovery.
   # objectives_file: ""
 
   # feature_gates are applied after the featureGates of the config.
@@ -146,6 +151,11 @@ epp:
   # supported with file discovery.
   # scheduling_decisions_history: 0
   # scheduling_decisions_top_endpoints: 5
+
+  # enable_scheduling_capture serves the scheduling capture endpoints of
+  # docs/scheduling_capture.md on the metrics server. It requires
+  # server.metrics_endpoint_auth and is not supported with file discovery.
+  # enable_scheduling_capture: false
 
 # pipeline selects the mode of the router.
 #

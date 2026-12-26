@@ -363,25 +363,6 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	return nil
 }
 
-// nixlCoversPrompt reports whether params has a descriptor for every prepared
-// media item under features.identifier, the key the consumer reads. The
-// consumer has no pixels to recompute a missing item.
-func nixlCoversPrompt(params map[string]any, prompt *vllmwire.PreparedPrompt) bool {
-	if len(params) == 0 {
-		return false
-	}
-	items, err := prompt.MediaItems()
-	if err != nil {
-		return false
-	}
-	for _, item := range items {
-		if _, ok := ecDescriptor(params, string(item.Identifier)); !ok {
-			return false
-		}
-	}
-	return true
-}
-
 // ecConsumerLegOptions returns the prompt, media, and ec_transfer_params for the
 // leg that loads the encoder cache. An ec-nixl leg falls back to the client
 // prompt and media when the descriptors do not cover the prepared prompt. It
@@ -392,7 +373,7 @@ func ecConsumerLegOptions(ctx context.Context, logger logr.Logger, reqCtx *pipel
 	if err != nil {
 		return vllmwire.LegOptions{}, err
 	}
-	if prompt != nil && connector.Name() == ec.NIXL && !nixlCoversPrompt(params, prompt) {
+	if prompt != nil && connector.Name() == ec.NIXL && !prompt.CoveredByECDescriptors(params) {
 		logger.V(logutil.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media")
 		prompt = nil
 	}
@@ -482,7 +463,7 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 		opts.KVTransferParams = s.kv.PrepareDecodeKVParams(ctx, reqCtx)
 		switch {
 		case s.kv.Name() != kv.NIXL, vllmReq.PreparedPrompt == nil:
-		case !kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams):
+		case !reqcommon.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams):
 			logger.V(logutil.DEFAULT).Info("KV-NIXL prefill returned no remote blocks, falling back to full media")
 		case vllmReq.PreparedPrompt.LastTokenNeedsMedia():
 			logger.V(logutil.DEFAULT).Info("last prompt token needs media, falling back to full media")

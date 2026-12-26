@@ -19,6 +19,7 @@ package tokenizer
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"math"
 	"testing"
 
@@ -154,8 +155,8 @@ func TestProduce_KVPromptTokenIDsIgnoredOffChatPath(t *testing.T) {
 }
 
 // TestProduce_KVPromptTokenIDsRenderedWithMedia checks that a chat-shaped request
-// with media still renders: vLLM ignores the ids when content is not text, and
-// the render supplies the multimodal features.
+// with media or an unsupported part type still renders: vLLM ignores the ids when
+// content is not text, and the render supplies the multimodal features.
 func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 	backendTokens := []uint32{42}
 	render := &mockTokenizer{
@@ -166,12 +167,8 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 	image := fwkrequest.ContentBlock{Type: reqcommon.PartTypeImageURL, ImageURL: fwkrequest.ImageBlock{URL: "http://img"}}
 	untypedImage := fwkrequest.ContentBlock{ImageURL: fwkrequest.ImageBlock{URL: "http://img"}}
 	tests := map[string]*fwkrequest.InferenceRequestBody{
-		"chat image part": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{image}}}},
-		}},
-		"chat part without a type": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{untypedImage}}}},
-		}},
+		"chat image part":          {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{image}}}})},
+		"chat part without a type": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{untypedImage}}}})},
 		"messages image block": {Messages: &fwkrequest.MessagesRequest{
 			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
 				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.BlockTypeImage}},
@@ -185,16 +182,31 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 				}},
 			}}},
 		}},
-		"responses input image": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{map[string]any{"role": "user", "content": []any{
+		"responses input image": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
+		}}})},
+		"responses image in function call output": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "function_call_output", "output": []any{
+			map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
+		}}})},
+		"responses_image_after_reasoning_text": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+			reasoningTextItem(),
+			map[string]any{"role": "user", "content": []any{
 				map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
-			}}},
-		}},
-		"responses image in function call output": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{map[string]any{"type": "function_call_output", "output": []any{
-				map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
-			}}},
-		}},
+			}},
+		})},
+		"responses_image_in_reasoning_item": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "reasoning", "content": []any{
+			map[string]any{"type": "reasoning_text", "text": "thinking"},
+			map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
+		}}})},
+		"responses_reasoning_text_in_user_message": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "reasoning_text", "text": "thinking"},
+		}}})},
+		"responses_reasoning_text_in_function_call_output": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "function_call_output", "output": []any{
+			map[string]any{"type": "reasoning_text", "text": "thinking"},
+		}}})},
+		"chat_reasoning_text_part": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "assistant", Content: fwkrequest.Content{
+			Structured: []fwkrequest.ContentBlock{{Type: "reasoning_text", Text: "thinking"}},
+		}}})},
 	}
 	for name, body := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -216,26 +228,34 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
 	text := []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}}
 	tests := map[string]*fwkrequest.InferenceRequestBody{
-		"chat text part": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: text}}},
-		}},
-		"chat refusal, output text and thinking parts": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "assistant", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-				{Type: reqcommon.PartTypeRefusal},
-				{Type: reqcommon.PartTypeOutputText, Text: "a"},
-				{Type: blockTypeThinking},
-			}}}},
-		}},
+		"chat text part": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: text}}})},
+		"chat refusal, output text and thinking parts": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "assistant", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+			{Type: reqcommon.PartTypeRefusal},
+			{Type: reqcommon.PartTypeOutputText, Text: "a"},
+			{Type: blockTypeThinking},
+		}}}})},
 		"messages text block": {Messages: &fwkrequest.MessagesRequest{
 			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
 				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}},
 			}}},
 		}},
-		"responses input text": {Responses: &fwkrequest.ResponsesRequest{
-			Input: []any{map[string]any{"role": "user", "content": []any{
+		"responses input text": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
+		}}})},
+		"responses_reasoning_text": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{reasoningTextItem()})},
+		"responses_reasoning_summary_only": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"type": "reasoning", "summary": []any{
+			map[string]any{"type": "summary_text", "text": "brief"},
+		}}})},
+		"responses_reasoning_text_with_summary_and_input_text": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{
+			map[string]any{"type": "reasoning", "content": []any{
+				map[string]any{"type": "reasoning_text", "text": "thinking"},
+			}, "summary": []any{
+				map[string]any{"type": "summary_text", "text": "brief"},
+			}},
+			map[string]any{"role": "user", "content": []any{
 				map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
-			}}},
-		}},
+			}},
+		})},
 	}
 	for name, body := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -250,6 +270,87 @@ func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
 			assert.Equal(t, []uint32{3, 4}, req.Body.TokenizedRequest.Prompts[0].TokenIDs)
 		})
 	}
+}
+
+// TestProduce_KVPromptTokenIDsWithReasoningTextOptions checks that a request with
+// reasoning_text renders when another field makes vLLM render or reject it.
+func TestProduce_KVPromptTokenIDsWithReasoningTextOptions(t *testing.T) {
+	clientTokens, backendTokens := []uint32{3, 4}, []uint32{42}
+	tests := map[string]struct {
+		payload            fwkrequest.PayloadMap
+		previousResponseID string
+		encryptedContent   any
+		nextItem           map[string]any
+		want               []uint32
+	}{
+		"return prompt text": {
+			payload: fwkrequest.PayloadMap{reqcommon.FieldReturnPromptText: true},
+			want:    backendTokens,
+		},
+		"return prompt text as a string": {
+			payload: fwkrequest.PayloadMap{reqcommon.FieldReturnPromptText: "true"},
+			want:    backendTokens,
+		},
+		"return prompt text false": {
+			payload: fwkrequest.PayloadMap{reqcommon.FieldReturnPromptText: false},
+			want:    clientTokens,
+		},
+		"echo as a string": {
+			payload: fwkrequest.PayloadMap{reqcommon.FieldEcho: "true"},
+			want:    backendTokens,
+		},
+		"echo null": {
+			payload: fwkrequest.PayloadMap{reqcommon.FieldEcho: nil},
+			want:    clientTokens,
+		},
+		"previous response id": {
+			previousResponseID: "resp_1",
+			want:               backendTokens,
+		},
+		"encrypted content": {
+			encryptedContent: "opaque",
+			want:             backendTokens,
+		},
+		"encrypted content in another item": {
+			nextItem: map[string]any{"type": "reasoning", "encrypted_content": "opaque"},
+			want:     backendTokens,
+		},
+		"encrypted content empty": {
+			encryptedContent: "",
+			want:             clientTokens,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			item := reasoningTextItem()
+			item["encrypted_content"] = tc.encryptedContent
+			payload := fwkrequest.PayloadMap{
+				reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[3,4]}`),
+			}
+			maps.Copy(payload, tc.payload)
+			req := &scheduling.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{
+				Responses: (&fwkrequest.ResponsesRequest{PreviousResponseID: tc.previousResponseID}).WithInput([]any{item, tc.nextItem}),
+				Payload:   payload,
+			}}
+			render := &mockTokenizer{
+				renderChatFunc: func(fwkrequest.RequestPayload) ([]uint32, *tokenization.MultiModalFeatures, error) {
+					return backendTokens, nil, nil
+				},
+			}
+
+			require.NoError(t, newTestPlugin(render).Produce(context.Background(), req, nil))
+
+			require.NotNil(t, req.Body.TokenizedRequest)
+			assert.Equal(t, tc.want, req.Body.TokenizedRequest.Prompts[0].TokenIDs)
+		})
+	}
+}
+
+// reasoningTextItem returns a Responses reasoning item with one reasoning_text part.
+func reasoningTextItem() map[string]any {
+	return map[string]any{"type": "reasoning", "content": []any{
+		map[string]any{"type": "reasoning_text", "text": "thinking"},
+	}}
 }
 
 func TestProduce_ClientPromptTokenIDsWithEstimateBackend(t *testing.T) {
