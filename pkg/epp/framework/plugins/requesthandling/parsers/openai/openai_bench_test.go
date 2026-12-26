@@ -225,8 +225,9 @@ func benchUserText(unit string, n int) []any {
 
 // BenchmarkOpenAIParser_ChatCompletions measures /v1/chat/completions parsing across
 // text-only, multi-turn, agentic, and multimodal workloads. Each workload reports the
-// full ParseRequest, ParseRequest with the first read of the messages, and, as references, the two decoders ParseRequest falls back to:
-// the typed body (UnmarshalExactCase) and the routing envelope (UnmarshalEnvelope).
+// full ParseRequest, ParseRequest with the first read of the messages, and, as
+// references, the two decoders ParseRequest falls back to: the typed
+// body (UnmarshalExactCase) and the routing envelope (UnmarshalEnvelope).
 //
 // Run:
 //

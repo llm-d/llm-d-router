@@ -28,7 +28,6 @@ import (
 	"mime"
 	"mime/multipart"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -702,18 +701,12 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	}
 }
 
-// responsesFields lists the JSON names of the ResponsesRequest fields.
-var responsesFields = []string{
-	reqcommon.FieldInput, reqcommon.FieldInstructions, reqcommon.FieldTools,
-	reqcommon.FieldCacheSalt, reqcommon.FieldPreviousResponseID, reqcommon.FieldConversation,
-}
-
 // parseResponsesEnvelope builds a /v1/responses body and its payload from the
 // request envelope, and leaves input undecoded until ResponsesRequest.Input is
 // called. It returns false when the result could differ from decoding rawBody
-// with encoding/json, which matches keys in any case, merges repeated keys, and
-// rejects numbers outside the float64 range. The caller then runs that decode,
-// which also produces the error for an invalid body.
+// with UnmarshalExactCase, which merges repeated keys and rejects numbers outside
+// the float64 range. The caller then runs that decode, which also produces the
+// error for an invalid body.
 func parseResponsesEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
 	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody, envelopeRawFields[responsesAPI]...)
 	if !ok || payload[reqcommon.FieldInput] == nil {
@@ -730,6 +723,9 @@ func parseResponsesEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool
 		case reqcommon.FieldInstructions:
 			ok = json.Unmarshal(raw, &responses.Instructions) == nil
 		case reqcommon.FieldTools:
+			if value == nil {
+				raw, isRaw = jsonNullBytes, true
+			}
 			ok = isRaw
 			responses.Tools = raw
 		case reqcommon.FieldCacheSalt:
@@ -746,7 +742,7 @@ func parseResponsesEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool
 			ok = !isNumber
 			responses.Conversation = value
 		default:
-			ok = !slices.ContainsFunc(responsesFields, func(field string) bool { return strings.EqualFold(key, field) })
+			ok = true
 		}
 		if !ok {
 			return nil, false

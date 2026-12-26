@@ -490,8 +490,10 @@ func (r *CompletionsRequest) String() string {
 // This struct includes fields usable for plugins and scheduling decisions - and not the entire
 // API spec.
 type ChatCompletionsRequest struct {
-	// messages backs Messages. json.Marshal omits it.
-	messages func() []Message
+	// messages and loadMessages back Messages, which calls loadMessages if it is
+	// set. json.Marshal omits both.
+	messages     []Message
+	loadMessages func() []Message
 	/* parameters from the official OpenAI chat-completions API */
 	// Tools holds each tool definition as the raw JSON the client sent. The
 	// EPP only checks tools for presence or forwards them, so their nested
@@ -520,22 +522,22 @@ type ChatCompletionsRequest struct {
 // safe for concurrent use. All calls share one slice, so callers must not
 // modify it.
 func (r *ChatCompletionsRequest) Messages() []Message {
-	if r.messages == nil {
-		return nil
+	if r.loadMessages != nil {
+		return r.loadMessages()
 	}
-	return r.messages()
+	return r.messages
 }
 
 // WithMessages sets the value that Messages returns.
 func (r *ChatCompletionsRequest) WithMessages(messages []Message) *ChatCompletionsRequest {
-	r.messages = func() []Message { return messages }
+	r.messages, r.loadMessages = messages, nil
 	return r
 }
 
 // WithLazyMessages makes the first call to Messages run load, once, and return
 // its result.
 func (r *ChatCompletionsRequest) WithLazyMessages(load func() []Message) *ChatCompletionsRequest {
-	r.messages = sync.OnceValue(load)
+	r.messages, r.loadMessages = nil, sync.OnceValue(load)
 	return r
 }
 
@@ -571,8 +573,10 @@ func (r *ChatCompletionsRequest) String() string {
 // The OpenAI parser fills it from the request envelope, so a new field needs a
 // case in parseResponsesEnvelope.
 type ResponsesRequest struct {
-	// input backs Input. json.Marshal omits it.
-	input func() any
+	// input and loadInput back Input, which calls loadInput if it is set.
+	// json.Marshal omits both.
+	input     any
+	loadInput func() any
 	// Instructions provides optional system-level guidance
 	Instructions any `json:"instructions,omitempty"`
 	// Tools holds the function calling tools as the raw JSON the client sent,
@@ -594,22 +598,22 @@ type ResponsesRequest struct {
 // or nil if it is not set. It is safe for concurrent use. All calls share one
 // value, so callers must not modify it.
 func (r *ResponsesRequest) Input() any {
-	if r.input == nil {
-		return nil
+	if r.loadInput != nil {
+		return r.loadInput()
 	}
-	return r.input()
+	return r.input
 }
 
 // WithInput sets the value that Input returns.
 func (r *ResponsesRequest) WithInput(input any) *ResponsesRequest {
-	r.input = func() any { return input }
+	r.input, r.loadInput = input, nil
 	return r
 }
 
 // WithRawInput makes the first call to Input decode raw. raw must be valid JSON
 // with every number in the float64 range, and must not change afterwards.
 func (r *ResponsesRequest) WithRawInput(raw json.RawMessage) *ResponsesRequest {
-	r.input = sync.OnceValue(func() any {
+	r.input, r.loadInput = nil, sync.OnceValue(func() any {
 		var input any
 		_ = json.Unmarshal(raw, &input)
 		return input
@@ -617,14 +621,15 @@ func (r *ResponsesRequest) WithRawInput(raw json.RawMessage) *ResponsesRequest {
 	return r
 }
 
-// UnmarshalJSON decodes every field, including input.
+// UnmarshalJSON decodes every field, including input, with the key matching of
+// UnmarshalExactCase.
 func (r *ResponsesRequest) UnmarshalJSON(data []byte) error {
 	type fields ResponsesRequest
 	var decoded struct {
 		fields
 		Input any `json:"input"`
 	}
-	if err := json.Unmarshal(data, &decoded); err != nil {
+	if err := UnmarshalExactCase(data, &decoded); err != nil {
 		return err
 	}
 	*r = ResponsesRequest(decoded.fields)

@@ -36,9 +36,11 @@ const (
 // scanner rejects deeply nested inputs on the same boundary as json.Unmarshal.
 const maxJSONNestingDepth = 10000
 
-// maxPlainNumberLen is a number length without an exponent that always fits in
-// float64, whose largest value has 309 digits.
-const maxPlainNumberLen = 300
+// maxFloat64SafeDigits bounds the integer digits of a number, counted after its
+// exponent is applied, that is accepted as fitting in float64 without parsing
+// it. The largest float64 has 309 integer digits, so any number within the bound
+// fits.
+const maxFloat64SafeDigits = 300
 
 // VisitJSONObject validates data as a single RFC 8259 JSON object in one pass
 // and invokes fn for each top-level member. Each raw value aliases data with
@@ -61,8 +63,8 @@ func VisitJSONObject(data []byte, fn func(key string, raw json.RawMessage, plain
 // VisitJSONObjectNumbers is VisitJSONObject for callers that decode values
 // later. It also reports whether every number in data is certain to fit in
 // float64, which json.Unmarshal requires when it decodes into an any. The
-// check is conservative: it fails for any number that has an exponent or is
-// longer than maxPlainNumberLen.
+// check is conservative: it fails for some numbers that fit, such as those with
+// more than maxFloat64SafeDigits integer digits.
 func VisitJSONObjectNumbers(data []byte, fn func(key string, raw json.RawMessage, plainASCII bool) error) (ok, float64Safe bool, err error) {
 	var unsafeNumber bool
 	ok, err = visitJSONObject(data, &unsafeNumber, func(quoted []byte, plain bool, raw json.RawMessage, valPlain bool) error {
@@ -447,13 +449,13 @@ func scanJSONContainer(data []byte, i int, baseDepth int, unsafeNumber *bool) (i
 
 // scanJSONNumber validates an RFC 8259 JSON number starting at i.
 func scanJSONNumber(data []byte, i int, unsafeNumber *bool) (int, bool) {
-	start, exponent := i, false
 	if i < len(data) && data[i] == '-' {
 		i++
 	}
 	if i >= len(data) {
 		return 0, false
 	}
+	start := i
 	switch {
 	case data[i] == '0':
 		i++
@@ -465,6 +467,7 @@ func scanJSONNumber(data []byte, i int, unsafeNumber *bool) (int, bool) {
 	default:
 		return 0, false
 	}
+	digits := i - start
 	if i < len(data) && data[i] == '.' {
 		i++
 		if i >= len(data) || data[i] < '0' || data[i] > '9' {
@@ -475,19 +478,28 @@ func scanJSONNumber(data []byte, i int, unsafeNumber *bool) (int, bool) {
 		}
 	}
 	if i < len(data) && (data[i] == 'e' || data[i] == 'E') {
-		exponent = true
 		i++
+		negative := false
 		if i < len(data) && (data[i] == '+' || data[i] == '-') {
+			negative = data[i] == '-'
 			i++
 		}
 		if i >= len(data) || data[i] < '0' || data[i] > '9' {
 			return 0, false
 		}
+		exponent := 0
 		for i < len(data) && '0' <= data[i] && data[i] <= '9' {
+			// Stop above the bound so that a long exponent cannot overflow.
+			if exponent <= maxFloat64SafeDigits {
+				exponent = exponent*10 + int(data[i]-'0')
+			}
 			i++
 		}
+		if !negative {
+			digits += exponent
+		}
 	}
-	if unsafeNumber != nil && (exponent || i-start > maxPlainNumberLen) {
+	if unsafeNumber != nil && digits > maxFloat64SafeDigits {
 		*unsafeNumber = true
 	}
 	return i, true

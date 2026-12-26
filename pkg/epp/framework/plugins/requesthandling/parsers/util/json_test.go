@@ -87,7 +87,12 @@ func TestUnmarshalStrictEnvelope(t *testing.T) {
 	if diff := cmp.Diff(want, got); !ok || diff != "" {
 		t.Errorf("ok = %v, envelope mismatch (-want +got):\n%s", ok, diff)
 	}
-	for _, input := range []string{`{"a":1,"a":1}`, `{"a":1,"\u0061":2}`, `{"a":1`, `[]`, `{} {}`, `{"a":[1e400]}`, `{"a":{"b":-1E5}}`, `{"a":` + strings.Repeat("9", 400) + `}`} {
+	for _, input := range []string{`{"a":{"b":-1E5}}`, `{"a":1e-5}`, `{"a":1e-400}`, `{"a":1.5e+0299}`, `{"a":` + strings.Repeat("9", 300) + `}`} {
+		if _, ok := UnmarshalStrictEnvelope([]byte(input)); !ok {
+			t.Errorf("rejected %s", input)
+		}
+	}
+	for _, input := range []string{`{"a":1,"a":1}`, `{"a":1,"\u0061":2}`, `{"a":1`, `[]`, `{} {}`, `{"a":[1e400]}`, `{"a":{"b":-1E400}}`, `{"a":1e18446744073709551616}`, `{"a":` + strings.Repeat("9", 400) + `}`, `{"a":` + strings.Repeat("9", 200) + `e200}`} {
 		if _, ok := UnmarshalStrictEnvelope([]byte(input)); ok {
 			t.Errorf("accepted %s", input)
 		}

@@ -1088,6 +1088,17 @@ func TestChatCompletionsRequestLazyMessagesConcurrentRead(t *testing.T) {
 	}
 }
 
+func TestLazyValuesReplacedBySetters(t *testing.T) {
+	chat := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message { return []Message{{Role: "lazy"}} })
+	if diff := cmp.Diff([]Message{{Role: "set"}}, chat.WithMessages([]Message{{Role: "set"}}).Messages()); diff != "" {
+		t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+	}
+	responses := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`"lazy"`))
+	if diff := cmp.Diff("set", responses.WithInput("set").Input()); diff != "" {
+		t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestResponsesRequestHasTools(t *testing.T) {
 	for _, tt := range []struct {
 		name  string

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"mime/multipart"
 	"net/textproto"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2267,37 +2268,37 @@ func TestParseRequestReadsExactCaseTypedBodyKeysAsVLLMDoes(t *testing.T) {
 			name: "responses_input_ignores_Input_after",
 			path: reqcommon.PathResponses,
 			body: `{"model":"m","input":"hi","Input":"INJECTED"}`,
-			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi"}},
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{}).WithInput("hi")},
 		},
 		{
 			name: "responses_input_ignores_Input_before",
 			path: reqcommon.PathResponses,
 			body: `{"model":"m","Input":"INJECTED","input":"hi"}`,
-			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi"}},
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{}).WithInput("hi")},
 		},
 		{
 			name: "responses_ignores_Instructions",
 			path: reqcommon.PathResponses,
 			body: `{"model":"m","input":"hi","Instructions":"INJECTED"}`,
-			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi"}},
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{}).WithInput("hi")},
 		},
 		{
 			name: "responses_cache_salt_ignores_Cache_Salt_after",
 			path: reqcommon.PathResponses,
 			body: `{"model":"m","input":"hi","cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`,
-			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi", CacheSalt: "tenant-a"}},
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{CacheSalt: "tenant-a"}).WithInput("hi")},
 		},
 		{
 			name: "responses_previous_response_id_ignores_Previous_Response_Id_after",
 			path: reqcommon.PathResponses,
 			body: `{"model":"m","input":"hi","previous_response_id":"resp_1","Previous_Response_Id":""}`,
-			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi", PreviousResponseID: "resp_1"}},
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{PreviousResponseID: "resp_1"}).WithInput("hi")},
 		},
 		{
 			name: "responses_conversation_ignores_Conversation_after",
 			path: reqcommon.PathResponses,
 			body: `{"model":"m","input":"hi","conversation":"conv_1","Conversation":null}`,
-			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi", Conversation: "conv_1"}},
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{Conversation: "conv_1"}).WithInput("hi")},
 		},
 		{
 			name: "conversations_items_ignores_Items_after",
@@ -2401,7 +2402,12 @@ func TestParseRequestReadsExactCaseTypedBodyKeysAsVLLMDoes(t *testing.T) {
 				Embeddings:    got.Body.Embeddings,
 				Images:        got.Body.Images,
 			}
-			if diff := cmp.Diff(tt.want, typed); diff != "" {
+			if tt.want.Responses != nil && typed.Responses != nil {
+				if diff := cmp.Diff(tt.want.Responses.Input(), typed.Responses.Input()); diff != "" {
+					t.Errorf("ParseRequest() input mismatch (-want +got):\n%s", diff)
+				}
+			}
+			if diff := cmp.Diff(tt.want, typed, ignoreLazyFields); diff != "" {
 				t.Errorf("ParseRequest() typed body mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -2472,7 +2478,6 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 		},
 		{name: "responses_missing_input", path: reqcommon.PathResponses, body: `{"model":"m"}`, wantErr: "invalid responses request: must have input field"},
 		{name: "responses_null_input", path: reqcommon.PathResponses, body: `{"input":null}`, wantErr: "invalid responses request: must have input field"},
-		{name: "responses_input_reset_by_case_variant", path: reqcommon.PathResponses, body: `{"input":"a","Input":null}`, wantErr: "invalid responses request: must have input field"},
 		{name: "responses_malformed_JSON", path: reqcommon.PathResponses, body: `{"input":[`, wantErr: "unexpected end of JSON input"},
 		{name: "responses_trailing_data", path: reqcommon.PathResponses, body: `{"input":"a"} {}`, wantErr: "invalid character '{' after top-level value"},
 		{
@@ -2619,9 +2624,7 @@ func TestOpenAIParser_ResponsesTypedFields(t *testing.T) {
 		},
 		{name: "repeated_key_in_item", body: `{"input":[{"a":1,"a":2}]}`, wantInput: []any{map[string]any{"a": 2.0}}},
 		{name: "invalid_utf8", body: "{\"input\":\"a\xffb\"}", wantInput: "a\ufffdb"},
-		{name: "case_variant_only", body: `{"INPUT":"a"}`, wantInput: "a"},
-		{name: "case_variant_after_exact", body: `{"input":"a","Input":"b"}`, wantInput: "b"},
-		{name: "unicode_case_variant", body: `{"input":"a","in\u017ftructions":"b"}`, wantInput: "a", want: request.ResponsesRequest{Instructions: "b"}},
+		{name: "unicode_case_variant", body: `{"input":"a","in\u017ftructions":"b"}`, wantInput: "a"},
 		{name: "repeated_input", body: `{"input":"a","input":["b"]}`, wantInput: []any{"b"}},
 		{name: "null_after_string_field", body: `{"input":"a","cache_salt":"s","cache_salt":null}`, wantInput: "a", want: request.ResponsesRequest{CacheSalt: "s"}},
 		{
@@ -2665,26 +2668,53 @@ func TestOpenAIParser_ResponsesTypedFields(t *testing.T) {
 }
 
 // Parsing must not decode input: its allocations do not depend on the number of
-// input items, unlike those of the first Input call.
+// input items, unlike those of the first Input call. Later calls reuse the value.
 func TestOpenAIParser_ResponsesInputDecodedOnFirstRead(t *testing.T) {
-	allocations := func(items int, read bool) float64 {
+	allocations := func(items, reads int) float64 {
 		item := `{"type":"message","role":"user","content":"say \"hi\""}`
-		body := []byte(`{"model":"m","input":[` + strings.Repeat(item+",", items-1) + item + `]}`)
+		body := []byte(`{"model":"m","tools":null,"temperature":1e-5,"input":[` + strings.Repeat(item+",", items-1) + item + `]}`)
 		return testing.AllocsPerRun(20, func() {
 			result, err := NewOpenAIParser().ParseRequest(t.Context(), body, map[string]string{":path": reqcommon.PathResponses})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if read && len(result.Body.Responses.Input().([]any)) != items {
-				t.Fatal("wrong item count")
+			for range reads {
+				if len(result.Body.Responses.Input().([]any)) != items {
+					t.Fatal("wrong item count")
+				}
 			}
 		})
 	}
-	if one, many := allocations(1, false), allocations(1000, false); many > one+5 {
+	if one, many := allocations(1, 0), allocations(1000, 0); many > one+5 {
 		t.Errorf("ParseRequest allocations = %v for 1000 items, %v for one", many, one)
 	}
-	if unread, read := allocations(1000, false), allocations(1000, true); read < unread+1000 {
-		t.Errorf("allocations with a read = %v, without = %v; want input decoded by the read", read, unread)
+	unread, once, twice := allocations(1000, 0), allocations(1000, 1), allocations(1000, 2)
+	if once < unread+1000 {
+		t.Errorf("allocations with a read = %v, without = %v; want input decoded by the read", once, unread)
+	}
+	if twice > once+5 {
+		t.Errorf("allocations with two reads = %v, with one = %v; want input decoded once", twice, once)
+	}
+}
+
+// Every field of ResponsesRequest needs a case in parseResponsesEnvelope, which
+// otherwise leaves it unset.
+func TestOpenAIParser_ResponsesSetsEveryField(t *testing.T) {
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[request.ResponsesRequest]()) {
+		if !field.IsExported() {
+			continue
+		}
+		key, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		t.Run(key, func(t *testing.T) {
+			body := []byte(`{"input":"a","` + key + `":"x"}`)
+			got, err := NewOpenAIParser().ParseRequest(t.Context(), body, map[string]string{":path": reqcommon.PathResponses})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if reflect.ValueOf(got.Body.Responses).Elem().FieldByIndex(field.Index).IsZero() {
+				t.Errorf("%s is not set from %s", field.Name, body)
+			}
+		})
 	}
 }
 

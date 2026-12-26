@@ -40,6 +40,9 @@ var (
 // UnmarshalExactCase and UnmarshalEnvelope, which produce the returned errors.
 func parseChatCompletionsBodyAndEnvelope(body []byte) (*request.InferenceRequestBody, request.PayloadMap, error) {
 	if chat, bodyMap, ok := parseChatCompletionsFast(body); ok {
+		if chat == nil {
+			return nil, nil, errInvalidChatCompletions
+		}
 		return &request.InferenceRequestBody{ChatCompletions: chat}, bodyMap, nil
 	}
 
@@ -114,7 +117,7 @@ type pendingText struct {
 // of a /v1/chat/completions JSON object. It returns ok=false on any syntax
 // error, type mismatch, or ambiguous duplicate+null case so the caller can fall
 // back to encoding/json for identical error messages and edge-case semantics.
-// A body without messages also returns ok=false.
+// A valid body without messages returns a nil request and ok=true.
 func parseChatCompletionsFast(body []byte) (*request.ChatCompletionsRequest, request.PayloadMap, bool) {
 	s := chatScanner{data: body, pos: reqcommon.SkipJSONSpace(body, 0)}
 	if s.pos >= len(body) || body[s.pos] != '{' {
@@ -137,8 +140,15 @@ func parseChatCompletionsFast(body []byte) (*request.ChatCompletionsRequest, req
 			ok = false
 		}
 	}
-	if !ok || reqcommon.SkipJSONSpace(body, s.pos) != len(body) || validateChatCompletionsMessages(s.messages) != nil {
+	if !ok || reqcommon.SkipJSONSpace(body, s.pos) != len(body) {
 		return nil, nil, false
+	}
+	if validateChatCompletionsMessages(s.messages) != nil {
+		return nil, nil, true
+	}
+	if s.texts.n == 0 {
+		s.chat.WithMessages(s.messages)
+		return s.chat, s.bodyMap, true
 	}
 	messages, texts := s.messages, s.texts
 	s.chat.WithLazyMessages(func() []request.Message {
