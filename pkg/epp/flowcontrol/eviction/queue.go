@@ -20,7 +20,14 @@ import (
 	"container/heap"
 	"sync"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/internal/policyguard"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+)
+
+// Labels of the two policies in plugin_panics_total.
+const (
+	orderingExtensionPoint = "EvictionOrderingPolicy"
+	filterExtensionPoint   = "EvictionFilterPolicy"
 )
 
 // heapEntry is the internal wrapper that pairs an EvictionItem with its heap index.
@@ -28,10 +35,14 @@ import (
 type heapEntry struct {
 	item  *flowcontrol.EvictionItem
 	index int
+	// failed is set on both entries of a comparison the ordering policy panicked in. A failed entry sorts
+	// behind all others without another policy call until settle removes it from the heap.
+	failed bool
 }
 
 // EvictionQueue tracks all in-flight requests and maintains a min-heap of evictable ones.
 // The ordering and filter policies are pluggable via the EvictionOrderingPolicy and EvictionFilterPolicy interfaces.
+// A request that either policy panics on stays in flight and is not evictable.
 //
 // All exported methods are goroutine-safe.
 type EvictionQueue struct {
@@ -54,7 +65,7 @@ func NewEvictionQueue(
 	}
 	q.h = evictionHeap{
 		entries: make([]*heapEntry, 0),
-		less:    ordering.Less,
+		policy:  ordering,
 	}
 	heap.Init(&q.h)
 	return q
@@ -74,11 +85,17 @@ func (q *EvictionQueue) Track(item *flowcontrol.EvictionItem) {
 
 	q.allInFlight[item.RequestID] = item
 
-	if q.filter.Accept(item) {
+	if q.accept(item) {
 		e := &heapEntry{item: item}
 		heap.Push(&q.h, e)
 		q.handles[item.RequestID] = e
 	}
+	q.settle()
+}
+
+func (q *EvictionQueue) accept(item *flowcontrol.EvictionItem) bool {
+	defer policyguard.Recover(filterExtensionPoint, q.filter)
+	return q.filter.Accept(item)
 }
 
 // Untrack removes a request from tracking. Called when a request completes.
@@ -89,6 +106,7 @@ func (q *EvictionQueue) Untrack(requestID string) {
 	if e, ok := q.handles[requestID]; ok {
 		heap.Remove(&q.h, e.index)
 		delete(q.handles, requestID)
+		q.settle()
 	}
 
 	delete(q.allInFlight, requestID)
@@ -107,7 +125,29 @@ func (q *EvictionQueue) PopIfBelow(priorityBound int) *flowcontrol.EvictionItem 
 	e := heap.Pop(&q.h).(*heapEntry)
 	delete(q.handles, e.item.RequestID)
 	delete(q.allInFlight, e.item.RequestID)
+	q.settle()
 	return e.item
+}
+
+// settle removes the failed entries from the heap and restores its order. More can fail while it does, so it
+// repeats until none does. The requests stay in flight.
+func (q *EvictionQueue) settle() {
+	for q.h.unsettled {
+		q.h.unsettled = false
+		kept := 0
+		for _, e := range q.h.entries {
+			if e.failed {
+				delete(q.handles, e.item.RequestID)
+				continue
+			}
+			e.index = kept
+			q.h.entries[kept] = e
+			kept++
+		}
+		clear(q.h.entries[kept:])
+		q.h.entries = q.h.entries[:kept]
+		heap.Init(&q.h)
+	}
 }
 
 // Peek returns a shallow copy of the most-evictable item without removing it, or nil if the heap
@@ -141,11 +181,30 @@ func (q *EvictionQueue) InFlightLen() int {
 
 type evictionHeap struct {
 	entries []*heapEntry
-	less    func(a, b *flowcontrol.EvictionItem) bool
+	policy  flowcontrol.EvictionOrderingPolicy
+	// unsettled is set when entries fail, because their place in the heap changes.
+	unsettled bool
 }
 
-func (h evictionHeap) Len() int           { return len(h.entries) }
-func (h evictionHeap) Less(i, j int) bool { return h.less(h.entries[i].item, h.entries[j].item) }
+func (h evictionHeap) Len() int { return len(h.entries) }
+
+func (h *evictionHeap) Less(i, j int) bool {
+	a, b := h.entries[i], h.entries[j]
+	if a.failed || b.failed {
+		return !a.failed
+	}
+	less, ok := h.policyLess(a.item, b.item)
+	if !ok {
+		a.failed, b.failed, h.unsettled = true, true, true
+	}
+	return less
+}
+
+// policyLess returns policy.Less(a, b). ok is false if the policy panicked.
+func (h *evictionHeap) policyLess(a, b *flowcontrol.EvictionItem) (less, ok bool) {
+	defer policyguard.Recover(orderingExtensionPoint, h.policy)
+	return h.policy.Less(a, b), true
+}
 
 func (h evictionHeap) Swap(i, j int) {
 	h.entries[i], h.entries[j] = h.entries[j], h.entries[i]

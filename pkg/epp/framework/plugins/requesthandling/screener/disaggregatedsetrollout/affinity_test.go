@@ -55,7 +55,7 @@ func chatRequest(headers map[string]string, messages ...fwkrequest.Message) *fwk
 	}
 	return &fwksched.InferenceRequest{
 		Headers: headers,
-		Body:    &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{Messages: messages}},
+		Body:    &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages(messages)},
 	}
 }
 

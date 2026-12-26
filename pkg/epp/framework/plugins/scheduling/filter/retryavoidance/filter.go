@@ -343,7 +343,8 @@ func (f *RetryAvoidanceFilter) ResponseBody(ctx context.Context, request *fwksch
 // disaggregated decode endpoint relays failures from every stage, so there the
 // response's x-llm-d-failed-stage names the stage, as endpoint-health-filter
 // reads it. A disaggregated failure without the marker, from a sidecar that
-// predates it, and an encode failure are charged to no endpoint.
+// predates it, an encode failure and an unattributed one are charged to no
+// endpoint.
 func failedEndpoint(request *fwksched.InferenceRequest, response *fwkrh.Response) (endpointRef, bool) {
 	result := request.SchedulingResult
 	if !disaggregated(result) {
