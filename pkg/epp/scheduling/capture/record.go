@@ -54,4 +54,11 @@ type Record struct {
 	// engine returned. Nil when the response did not carry it. When the
 	// request ran prefill, only the prefill profile's record holds it.
 	EngineCachedTokens *int `json:"engineCachedTokens,omitempty"`
+	// TTFTEstimatesMs are the TTFTs, in milliseconds, that the latency
+	// producers predicted for Endpoint, by producer name.
+	TTFTEstimatesMs map[string]float64 `json:"ttftEstimatesMs,omitempty"`
+	// TTFTMs is the time, in milliseconds, from the decision to the first
+	// bytes of the streamed response. Nil when the response was not streamed
+	// or carried an error status.
+	TTFTMs *float64 `json:"ttftMs,omitempty"`
 }

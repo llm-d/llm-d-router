@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,9 +32,17 @@ import (
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
@@ -73,10 +82,10 @@ func singleProfileResult(picked fwksched.Endpoint, candidates ...fwksched.Endpoi
 	}
 }
 
-// captureRequest sends request through a director that schedules with scheduler
-// and samples into recorder, and ends its response with usage.
-func captureRequest(t *testing.T, recorder *capture.Recorder, scheduler Scheduler,
-	request *fwksched.InferenceRequest, usage fwkrequest.Usage) {
+// sendCaptured sends request through a director that schedules with scheduler
+// and samples into recorder. The caller ends the response.
+func sendCaptured(t *testing.T, recorder *capture.Recorder, scheduler Scheduler,
+	request *fwksched.InferenceRequest) (*Director, context.Context, *RequestContext) {
 	t.Helper()
 	director, ctx := newSinglePodDirectorWith(t, scheduler, NewConfig())
 	director.SetCaptureRecorder(recorder)
@@ -85,6 +94,15 @@ func captureRequest(t *testing.T, recorder *capture.Recorder, scheduler Schedule
 		Response: &Response{Headers: map[string]string{}},
 	}, request.Body)
 	require.NoError(t, err)
+	return director, ctx, reqCtx
+}
+
+// captureRequest sends request as sendCaptured does and ends its response with
+// usage.
+func captureRequest(t *testing.T, recorder *capture.Recorder, scheduler Scheduler,
+	request *fwksched.InferenceRequest, usage fwkrequest.Usage) {
+	t.Helper()
+	director, ctx, reqCtx := sendCaptured(t, recorder, scheduler, request)
 	reqCtx.Usage = usage
 	director.HandleResponseBody(ctx, reqCtx, true)
 	require.Nil(t, reqCtx.Capture)
@@ -219,6 +237,158 @@ func TestHandleRequest_CapturesPredictionOfOneProducer(t *testing.T) {
 	}
 }
 
+// ttftProducer is a latency producer that predicts the same TTFT for every
+// endpoint.
+type ttftProducer struct {
+	name   string
+	ttftMs float64
+}
+
+func (p ttftProducer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "ttft-producer", Name: p.name}
+}
+
+func (p ttftProducer) key() fwkplugin.DataKey {
+	return attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(p.name)
+}
+
+func (p ttftProducer) Produces() map[fwkplugin.DataKey]any {
+	return map[fwkplugin.DataKey]any{p.key(): attrlatency.LatencyPredictionInfo{}}
+}
+
+func (p ttftProducer) Consumes() fwkplugin.DataDependencies { return fwkplugin.DataDependencies{} }
+
+func (p ttftProducer) Produce(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
+	for _, endpoint := range endpoints {
+		endpoint.Put(p.key(), ttftInfo(p.ttftMs))
+	}
+	return nil
+}
+
+func ttftInfo(ttftMs float64) *attrlatency.LatencyPredictionInfo {
+	return attrlatency.NewLatencyPredictionInfo(true, true, 0, 0, ttftMs, 0, 0)
+}
+
+// TestHandleRequest_CapturesEstimatesOfProducersNoPluginReads runs a request
+// through the director and a scheduler. No plugin consumes the producers'
+// estimates, and the record still has both next to the measured TTFT.
+func TestHandleRequest_CapturesEstimatesOfProducersNoPluginReads(t *testing.T) {
+	scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{
+			"default": scheduling.NewSchedulerProfile().WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints)),
+		}))
+	director, ctx := newSinglePodDirectorWith(t, scheduler, NewConfig().WithDataProducerPlugins(
+		ttftProducer{name: "model", ttftMs: 120}, ttftProducer{name: "steps", ttftMs: 80}))
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{})
+	require.NoError(t, err)
+	director.SetCaptureRecorder(&recorder)
+
+	body := []byte(`{"model":"m","prompt":"p","stream":true}`)
+	reqCtx := &RequestContext{
+		Request:  &Request{ID: "request-1", Headers: map[string]string{":path": "/v1/completions"}, RawBody: body},
+		Response: &Response{Headers: map[string]string{":status": "200"}},
+		Parser:   openai.NewOpenAIParser(),
+	}
+	parsed, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+	require.NoError(t, err)
+	_, err = director.HandleRequest(ctx, reqCtx, parsed.Body)
+	require.NoError(t, err)
+	reqCtx.ModelServerStreaming = true
+	reqCtx.FirstTokenTimestamp = time.Now().Add(100 * time.Millisecond)
+	director.HandleResponseBody(ctx, reqCtx, true)
+	recorder.Stop()
+
+	_, records := readCapture(t, session)
+	require.Len(t, records, 1)
+	require.Equal(t, "default/pod1-rank-0", records[0].Endpoint)
+	require.Equal(t, map[string]float64{"model": 120, "steps": 80}, records[0].TTFTEstimatesMs)
+	require.NotNil(t, records[0].TTFTMs)
+	require.InDelta(t, reqCtx.FirstTokenTimestamp.Sub(records[0].Time).Seconds()*1000, *records[0].TTFTMs, 0.001)
+}
+
+func TestHandleResponseBody_CapturesTTFTOnEachProfile(t *testing.T) {
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{})
+	require.NoError(t, err)
+
+	// The estimate for the prefill endpoint is the one the measured TTFT
+	// belongs to, and prefill is not the primary profile.
+	decode, prefill, other := captureTestEndpoint("decode"), captureTestEndpoint("prefill"), captureTestEndpoint("other")
+	key := attrlatency.LatencyPredictionInfoDataKey
+	prefill.Put(key, ttftInfo(250))
+	other.Put(key, ttftInfo(10))
+	// JSON has no NaN or infinity: the record keeps the estimates it can hold.
+	prefill.Put(key.WithNonEmptyProducerName("inf"), ttftInfo(math.Inf(1)))
+	prefill.Put(key.WithNonEmptyProducerName("nan"), ttftInfo(math.NaN()))
+	result := singleProfileResult(decode, decode)
+	result.ProfileResults["prefill"] = &fwksched.ProfileRunResult{
+		TargetEndpoints:  []fwksched.Endpoint{prefill},
+		ScoredCandidates: []fwksched.ScoredEndpoint{{Endpoint: other}, {Endpoint: prefill}},
+	}
+
+	director, ctx, reqCtx := sendCaptured(t, &recorder, &mockScheduler{scheduleResults: result}, captureTestRequest(16))
+	reqCtx.ModelServerStreaming = true
+	reqCtx.FirstTokenTimestamp = time.Now().Add(time.Second)
+	director.HandleResponseBody(ctx, reqCtx, true)
+	recorder.Stop()
+
+	_, records := readCapture(t, session)
+	require.Len(t, records, 2)
+	require.Equal(t, "default", records[0].Profile)
+	require.Nil(t, records[0].TTFTEstimatesMs)
+	require.Equal(t, "prefill", records[1].Profile)
+	require.Equal(t, map[string]float64{"predicted-latency-producer": 250}, records[1].TTFTEstimatesMs)
+	require.NotNil(t, records[1].TTFTMs)
+	require.Equal(t, records[0].TTFTMs, records[1].TTFTMs)
+}
+
+func TestHandleResponseBody_CapturesTTFTOfStreamedSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		whole       bool // sent whole rather than streamed
+		empty       bool // ended before its first bytes
+		status      string
+		streamError int
+		grpcStatus  string
+		cause       fwkrh.TerminationCause
+		wantTTFT    bool
+	}{
+		{name: "streamed", status: "200", wantTTFT: true},
+		{name: "grpc_stream", status: "200", grpcStatus: "0", wantTTFT: true},
+		{name: "cut_off_after_first_token", status: "200", cause: fwkrh.TerminationCauseClientDisconnect, wantTTFT: true},
+		{name: "cut_off_before_first_token", status: "200", empty: true, cause: fwkrh.TerminationCauseClientDisconnect},
+		{name: "sent_whole", status: "200", whole: true},
+		{name: "error_status", status: "503"},
+		{name: "error_event_in_stream", status: "200", streamError: 400},
+		{name: "grpc_error_in_trailers", status: "200", grpcStatus: "13"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var recorder capture.Recorder
+			session, err := recorder.Start(capture.Config{})
+			require.NoError(t, err)
+			endpoint := captureTestEndpoint("pod-a")
+
+			director, ctx, reqCtx := sendCaptured(t, &recorder, &mockScheduler{scheduleResults: singleProfileResult(endpoint, endpoint)},
+				captureTestRequest(16))
+			reqCtx.Response.Headers[":status"] = tc.status
+			reqCtx.ResponseStreamErrorStatus = tc.streamError
+			reqCtx.ResponseGRPCStatus = tc.grpcStatus
+			reqCtx.TerminationCause = tc.cause
+			reqCtx.ModelServerStreaming = !tc.whole
+			if !tc.empty {
+				reqCtx.FirstTokenTimestamp = time.Now().Add(time.Second)
+			}
+			director.HandleResponseBody(ctx, reqCtx, true)
+			recorder.Stop()
+
+			_, records := readCapture(t, session)
+			require.Len(t, records, 1)
+			require.Equal(t, tc.wantTTFT, records[0].TTFTMs != nil)
+		})
+	}
+}
+
 func TestHandleRequest_CapturesNoPromptHeadersOrSessionID(t *testing.T) {
 	const (
 		promptText = "summarize the kestrel quarterly numbers"
@@ -235,8 +405,12 @@ func TestHandleRequest_CapturesNoPromptHeadersOrSessionID(t *testing.T) {
 		Prompt: fwkrequest.Prompt{Raw: promptText, Strings: []string{promptText}},
 	}
 	endpoint := captureTestEndpoint("pod-a")
-	captureRequest(t, &recorder, &mockScheduler{scheduleResults: singleProfileResult(endpoint, endpoint)}, request,
-		fwkrequest.Usage{PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}})
+	endpoint.Put(attrlatency.LatencyPredictionInfoDataKey, ttftInfo(120))
+	director, ctx, reqCtx := sendCaptured(t, &recorder, &mockScheduler{scheduleResults: singleProfileResult(endpoint, endpoint)}, request)
+	reqCtx.Usage = fwkrequest.Usage{PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}}
+	reqCtx.ModelServerStreaming = true
+	reqCtx.FirstTokenTimestamp = time.Now().Add(time.Second)
+	director.HandleResponseBody(ctx, reqCtx, true)
 	recorder.Stop()
 
 	raw, records := readCapture(t, session)
@@ -252,6 +426,7 @@ func TestHandleRequest_CapturesNoPromptHeadersOrSessionID(t *testing.T) {
 	allowed := []string{
 		"schemaVersion", "time", "requestID", "profile", "candidates", "endpoint",
 		"hashScheme", "blockSize", "blockHashes", "predictedCachedTokens", "engineCachedTokens",
+		"ttftEstimatesMs", "ttftMs",
 	}
 	for name := range fields {
 		require.Contains(t, allowed, name)

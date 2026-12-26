@@ -429,6 +429,20 @@ type Pending struct {
 	measured string
 }
 
+// SetFirstToken puts the time from the decision to the first token on every
+// record: the profile whose endpoint computes the first token, such as
+// prefill in disaggregated serving, need not be the primary one. A zero
+// firstToken leaves the records without it.
+func (p *Pending) SetFirstToken(firstToken time.Time) {
+	if firstToken.IsZero() {
+		return
+	}
+	for i := range p.records {
+		ms := float64(firstToken.Sub(p.records[i].Time)) / float64(time.Millisecond)
+		p.records[i].TTFTMs = &ms
+	}
+}
+
 // Finish queues the records for writing, with engineCachedTokens on the
 // record of the measured profile. It never blocks: when the queue is full the
 // records are dropped, and when the capture has stopped they are unfinished;

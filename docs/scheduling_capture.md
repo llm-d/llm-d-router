@@ -36,9 +36,25 @@ go run ./tools/doctor analyze --fleet-kv-blocks 20000 capture.ndjson
 
 `records` returns when the capture stops. With several router replicas, capture each and pass all files to `doctor analyze`, which merges them by time. `--fleet-kv-blocks` counts KV-cache blocks of the capture's block size.
 
+## Comparing TTFT estimates
+
+A record also holds the TTFT that each latency producer predicted for the picked endpoint, and the TTFT the request got. `doctor ttft` prints the median and p90 error of each producer:
+
+```shell
+go run ./tools/doctor ttft capture.ndjson
+```
+
+All producers are compared on the same requests, those that every one of them has an estimate for. Set up the capture as follows:
+
+- **Producers:** configure them side by side in one router. Each writes its estimate under its own name, whether or not a plugin reads it.
+- **Warm-up:** start the capture once producers that learn online have settled.
+- **Routing:** route on a policy that reads none of the estimates, such as session affinity or the `random-picker`. A producer that routes the requests is measured on the endpoints its own estimate favored, so its underestimates are overrepresented.
+- **Endpoint differences:** one request measures one endpoint. To see how well the producers predict the difference between two endpoints, send each prompt twice at the same time. `doctor ttft` pairs the two requests by their prompt hashes when they went to different endpoints less than `--pair-window` (default 1s) apart.
+- **Disaggregated serving:** pass the prefill profile with `--profile`, since its endpoint computes the first token.
+
 ## What a record holds
 
-A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens the prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
+A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens the prefix producer predicted on the picked endpoint, the TTFT each latency producer predicted for it, the `usage.prompt_tokens_details.cached_tokens` of the response, and the time from the decision to the first bytes of a streamed response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A response that was not streamed, or that failed, is recorded without a TTFT. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
 
 When a request ran prefill, the response carries the prefill worker's cached tokens, because decode's own count would include the blocks it received. The prefill record holds them, next to the prediction for the same endpoint, and the decode record has none: use `doctor analyze --profile prefill`. The count can still be decode's, which makes the prefill rate read too high, if the prefill worker reports none (vLLM needs `--enable-prompt-tokens-details`), if Mooncake runs over vLLM gRPC, or if a client sends `cache_hit_threshold` with shared storage: decode goes first then, and when it meets the threshold no prefill runs. Behind the coordinator, prefill and decode are separate requests, and the decode record has decode's count.
 
