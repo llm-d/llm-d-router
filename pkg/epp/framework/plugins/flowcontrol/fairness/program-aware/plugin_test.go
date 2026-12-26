@@ -366,7 +366,7 @@ func TestMetrics_ProgramIDCardinalityBounded(t *testing.T) {
 	require.True(t, ok)
 	w0 := rawWait.(*waitStats)
 	w0.mu.Lock()
-	w0.lastWaitAt = past
+	w0.lastActiveAt = past
 	w0.mu.Unlock()
 	las := pa.strategy.(*LASStrategy)
 	st0 := las.getOrCreateState("program-0")
@@ -528,43 +528,23 @@ func TestConfigValidate_TurnPriority(t *testing.T) {
 	}
 }
 
-func TestDataDependencies_TurnPriorityRequiresSessionState(t *testing.T) {
-	ctx := context.Background()
+func TestDataDependencies_TurnPriorityConsumesSessionStateOptionally(t *testing.T) {
 	fairness, err := ProgramAwarePluginFactory(ProgramAwarePluginType, decoder(`{"strategy":"turn-priority"}`), nil)
 	require.NoError(t, err)
 
-	_, err = datalayer.ValidateAndOrderDataDependencies([]plugin.Plugin{fairness})
-	require.Error(t, err, "the policy must require session-state-producer")
-	assert.Contains(t, err.Error(), sessionstate.SessionStateDataKey.String())
+	ordered, err := datalayer.ValidateAndOrderDataDependencies([]plugin.Plugin{fairness})
+	require.NoError(t, err, "the policy must load without session-state-producer")
+	assert.Equal(t, []string{fairness.TypedName().String()}, ordered)
 
-	defaultProducers := map[string]string{
-		sessionstate.SessionStateDataKey.String(): sessionstate.SessionStateProducerType,
-	}
-	factories := map[string]plugin.FactoryFunc{
-		sessionstate.SessionStateProducerType: sessionstate.Factory,
-	}
-
-	handleMissingID := plugin.NewEppHandle(ctx, nil)
-	handleMissingID.AddPlugin(fairness.TypedName().Name, fairness)
-	err = datalayer.CreateMissingDataProducers(ctx, defaultProducers, factories, handleMissingID)
-	require.ErrorIs(t, err, datalayer.ErrNoDefaultProducer)
-	assert.Contains(t, err.Error(), agentidentity.AgentIdentityKey.String())
-
-	handle := plugin.NewEppHandle(ctx, nil)
-	handle.AddPlugin(fairness.TypedName().Name, fairness)
-	identity, err := agentidentity.PluginFactory(agentidentity.PluginType, nil, handle)
+	identity, err := agentidentity.PluginFactory(agentidentity.PluginType, nil, nil)
 	require.NoError(t, err)
-	handle.AddPlugin(identity.TypedName().Name, identity)
-
-	require.NoError(t, datalayer.CreateMissingDataProducers(ctx, defaultProducers, factories, handle))
-	autoProducer := handle.Plugin(sessionstate.SessionStateProducerType)
-	require.NotNil(t, autoProducer, "CreateMissingDataProducers must auto-create session-state-producer")
-
-	ordered, err := datalayer.ValidateAndOrderDataDependencies(handle.GetAllPlugins())
+	producer, err := sessionstate.Factory(sessionstate.SessionStateProducerType, nil, nil)
+	require.NoError(t, err)
+	ordered, err = datalayer.ValidateAndOrderDataDependencies([]plugin.Plugin{fairness, producer, identity})
 	require.NoError(t, err, "the policy consumes session state published before flow control")
 	assert.Equal(t, []string{
 		identity.TypedName().String(),
-		autoProducer.TypedName().String(),
+		producer.TypedName().String(),
 		fairness.TypedName().String(),
 	}, ordered)
 }
@@ -594,4 +574,71 @@ func TestDataDependencies_TurnPriorityConsumesNamedSessionStateProducer(t *testi
 		producer.TypedName().String(),
 		fairness.TypedName().String(),
 	}, ordered)
+}
+
+// A program keeps its wait stats and attained service while a request is in
+// flight, however long it runs, and is evicted a TTL after it completes.
+func TestEvictIdle_RetainsProgramWithRequestInFlight(t *testing.T) {
+	const ttl = time.Second
+	raw, err := ProgramAwarePluginFactory("test",
+		decoder(`{"strategy":"las","lasHalfLifeSeconds":0,"evictionTtlSeconds":0}`), nil)
+	require.NoError(t, err)
+	p := raw.(*ProgramAwarePlugin)
+	las := p.strategy.(*LASStrategy)
+	age := func(d time.Duration) {
+		past := time.Now().Add(-d)
+		p.getOrCreateWaitStats("alpha").touch(past)
+		st := las.getOrCreateState("alpha")
+		st.mu.Lock()
+		st.decayAnchor = past
+		st.mu.Unlock()
+	}
+	dispatch := func() *fwksched.InferenceRequest {
+		req := &fwksched.InferenceRequest{FairnessID: "alpha"}
+		req.PutAttribute(enqueueTimeAttributeKey, time.Now().Add(-10*time.Millisecond))
+		require.NoError(t, p.PreRequest(t.Context(), req, nil))
+		return req
+	}
+	resp := &fwkrh.Response{EndOfStream: true}
+	resp.Usage.PromptTokens = 10_000
+
+	p.ResponseBody(t.Context(), dispatch(), resp, nil)
+	long, short := dispatch(), dispatch()
+	p.ResponseBody(t.Context(), short, resp, nil)
+	age(10 * ttl)
+	p.evictIdle(ttl)
+
+	_, ok := p.waitStats.Load("alpha")
+	assert.True(t, ok, "wait stats")
+	assert.Equal(t, 20_000.0, las.getOrCreateState("alpha").Service(time.Now(), 0))
+
+	age(10 * ttl)
+	p.ResponseBody(t.Context(), long, resp, nil)
+	p.evictIdle(ttl)
+	_, ok = p.waitStats.Load("alpha")
+	assert.True(t, ok, "completing a request counts as activity")
+
+	age(10 * ttl)
+	p.evictIdle(ttl)
+	_, ok = p.waitStats.Load("alpha")
+	assert.False(t, ok)
+	_, ok = las.state.Load("alpha")
+	assert.False(t, ok)
+}
+
+func TestDumpState_CountsInFlightRequests(t *testing.T) {
+	p := &ProgramAwarePlugin{}
+	inFlight := func() int64 {
+		payload, err := p.DumpState()
+		require.NoError(t, err)
+		var state fairnessDumpState
+		require.NoError(t, json.Unmarshal(payload, &state))
+		return state.TotalInFlight
+	}
+	a, b := &fwksched.InferenceRequest{FairnessID: "a"}, &fwksched.InferenceRequest{FairnessID: "b"}
+	require.NoError(t, p.PreRequest(t.Context(), a, nil))
+	require.NoError(t, p.PreRequest(t.Context(), b, nil))
+	assert.Equal(t, int64(2), inFlight())
+	p.ResponseBody(t.Context(), a, &fwkrh.Response{EndOfStream: true}, nil)
+	assert.Equal(t, int64(1), inFlight())
 }

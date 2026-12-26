@@ -50,7 +50,8 @@ var _ Strategy = &turnPriorityStrategy{}
 // from the head's own session (`TurnsTaken`, `InFlightRequests`,
 // `LastResponseAt`), so a flow that carries several sessions is scored by the
 // session whose request is next. Heads without SessionState are scored as turn
-// one plus the head-wait term.
+// one plus the head-wait term, so when no session-state-producer is configured
+// every head is, and queues dispatch in arrival order.
 //
 // The turn counter resets once the session has been inactive for
 // inactivitySeconds. The strategy keeps no accumulated per-program state.
@@ -100,16 +101,16 @@ func (s *turnPriorityStrategy) Pick(_ int, queues map[string]QueueInfo) flowcont
 
 func (s *turnPriorityStrategy) OnCompleted(_ *fwksched.InferenceRequest, _ *fwkrh.Response) {}
 
-func (s *turnPriorityStrategy) EvictIdle(_ time.Time, _ time.Duration) {}
+func (s *turnPriorityStrategy) EvictIdle(_ time.Time, _ time.Duration, _ func(string) bool) {}
 
 func (s *turnPriorityStrategy) Collectors() []prometheus.Collector { return nil }
 
-// Consumes declares session state as a required input so configuration loading
-// auto-creates or validates the configured session-state-producer. Requests
-// without a session header still score as turn one.
+// Consumes declares session state as optional. session-state-producer and the
+// agent-identity plugin it requires are Alpha, so requiring them would stop a
+// configuration that enables only this Beta policy from starting.
 func (s *turnPriorityStrategy) Consumes() plugin.DataDependencies {
 	return plugin.DataDependencies{
-		Required: map[plugin.DataKey]any{s.sessionStateKey: sessionstate.SessionState{}},
+		Optional: map[plugin.DataKey]any{s.sessionStateKey: sessionstate.SessionState{}},
 	}
 }
 

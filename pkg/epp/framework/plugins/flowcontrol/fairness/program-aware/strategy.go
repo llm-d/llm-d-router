@@ -35,7 +35,9 @@ type Strategy interface {
 	Name() string
 	Pick(bandPriority int, queues map[string]QueueInfo) flowcontrol.FlowQueueAccessor
 	OnCompleted(request *fwksched.InferenceRequest, response *fwkrh.Response)
-	EvictIdle(now time.Time, ttl time.Duration)
+	// EvictIdle removes the state of programs idle longer than ttl, except
+	// those for which inFlight reports a running request.
+	EvictIdle(now time.Time, ttl time.Duration, inFlight func(programID string) bool)
 	Collectors() []prometheus.Collector
 	// Consumes declares the request data the strategy reads, which the plugin
 	// reports as its own data dependencies.
