@@ -570,18 +570,10 @@ func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCo
 	if len(chat.Documents) > 0 {
 		p.nonCalibratable = true
 	}
-	var tools []byte
-	if len(chat.Tools) > 0 {
-		// Marshaling the raw elements only compacts them; the tool schemas
-		// are never decoded.
-		if raw, err := json.Marshal(chat.Tools); err == nil {
-			tools = raw
-		} else {
-			p.nonCalibratable = true
-		}
+	p.Grow(rawToolsUpperBound(chat.Tools) + chatTextBytes(chat.Messages))
+	if len(chat.Tools) > 0 && !p.writeCompactJSONArray(chat.Tools) {
+		p.nonCalibratable = true
 	}
-	p.Grow(len(tools) + chatTextBytes(chat.Messages))
-	p.WriteBytes(tools)
 	return b.appendChatMessages(p, nil, chat.Messages, meta)
 }
 
@@ -823,9 +815,8 @@ func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesReques
 		p.nonCalibratable = true
 	}
 	if trimmed := bytes.TrimSpace(r.Tools); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-		if raw, err := json.Marshal(r.Tools); err == nil {
-			p.WriteBytes(raw)
-		} else {
+		p.Grow(len(trimmed))
+		if !p.writeCompactJSON(trimmed) {
 			p.nonCalibratable = true
 		}
 	}
@@ -1179,6 +1170,127 @@ func (p *tokenPacker) WriteBytes(b []byte) {
 	}
 	p.out = out
 	p.n = copy(p.tail[:], b[full*bpt:])
+}
+
+// rawToolsUpperBound returns an upper bound on the compacted JSON array length
+// of items, reserving four bytes for each nil element encoded as null.
+func rawToolsUpperBound(items []json.RawMessage) int {
+	if len(items) == 0 {
+		return 0
+	}
+	n := len(items) + 1 // opening bracket, closing bracket, and commas
+	for _, item := range items {
+		if item == nil {
+			n += len("null")
+			continue
+		}
+		n += len(item)
+	}
+	return n
+}
+
+// writeCompactJSON streams raw into the packer without RFC 8259 whitespace
+// outside JSON strings. Callers must pass valid JSON, matching
+// reqcommon.MarshalRequestBody. It skips structural validation and preserves
+// literal '<', '>', '&', U+2028, and U+2029 without HTML escaping. On empty
+// input, whitespace-only input, or an unterminated string, it restores the
+// packer state and returns false.
+func (p *tokenPacker) writeCompactJSON(raw []byte) bool {
+	outLen, n, tail := len(p.out), p.n, p.tail
+	if !p.appendCompactJSON(raw) {
+		p.restore(outLen, n, tail)
+		return false
+	}
+	return true
+}
+
+// writeCompactJSONArray streams items as a compacted JSON array and encodes nil
+// elements as null. When any element fails appendCompactJSON, it restores the
+// packer state and returns false.
+func (p *tokenPacker) writeCompactJSONArray(items []json.RawMessage) bool {
+	outLen, n, tail := len(p.out), p.n, p.tail
+	p.WriteString("[")
+	for i, item := range items {
+		if i > 0 {
+			p.WriteString(",")
+		}
+		if item == nil {
+			p.WriteString("null")
+			continue
+		}
+		if !p.appendCompactJSON(item) {
+			p.restore(outLen, n, tail)
+			return false
+		}
+	}
+	p.WriteString("]")
+	return true
+}
+
+func (p *tokenPacker) appendCompactJSON(raw []byte) bool {
+	i := reqcommon.SkipJSONSpace(raw, 0)
+	if i >= len(raw) {
+		return false
+	}
+	start := i
+	for i < len(raw) {
+		c := raw[i]
+		if c > '"' {
+			i++
+			continue
+		}
+		if c == '"' {
+			end, ok := skipJSONStringEnd(raw, i)
+			if !ok {
+				return false
+			}
+			i = end
+			continue
+		}
+		if next := reqcommon.SkipJSONSpace(raw, i); next > i {
+			p.WriteBytes(raw[start:i])
+			i = next
+			start = i
+			continue
+		}
+		i++
+	}
+	if start < len(raw) {
+		p.WriteBytes(raw[start:])
+	}
+	return true
+}
+
+// skipJSONStringEnd returns the index after the closing quote of the JSON
+// string starting at start, scanning quoted text with bytes.IndexByte without
+// re-validating escapes.
+func skipJSONStringEnd(raw []byte, start int) (int, bool) {
+	i := start + 1
+	for {
+		q := bytes.IndexByte(raw[i:], '"')
+		if q < 0 {
+			return 0, false
+		}
+		end := i + q
+		bs := end - 1
+		for bs >= i && raw[bs] == '\\' {
+			bs--
+		}
+		i = end + 1
+		if (end-1-bs)&1 == 0 {
+			return i, true
+		}
+	}
+}
+
+func (p *tokenPacker) restore(outLen, n int, tail [fwkrequest.BytesPerToken]byte) {
+	if outLen == 0 {
+		p.out = nil
+	} else {
+		p.out = p.out[:outLen]
+	}
+	p.n = n
+	p.tail = tail
 }
 
 // Grow reserves room for the tokens bytes more bytes of stream will occupy,

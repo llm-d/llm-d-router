@@ -385,6 +385,147 @@ func FuzzTokenPacker(f *testing.F) {
 	})
 }
 
+// FuzzWriteCompactJSON verifies that writeCompactJSON matches json.Compact on
+// valid JSON inputs and never mutates a packer when returning false.
+func FuzzWriteCompactJSON(f *testing.F) {
+	f.Add([]byte(`{"type": "function", "name": "get_weather"}`))
+	f.Add([]byte(" [ 1 , \"a \\\" b \\\\ \" , null , true ] \r\n"))
+	f.Add([]byte(`{"expr":"x < y & z > w"}`))
+	f.Add([]byte("{\"sep\":\"\u2028\u2029\"}"))
+	f.Add([]byte(`{"unterminated":"abc`))
+	f.Add([]byte(`"\"`))
+	f.Add([]byte("   \t\r\n"))
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		var p tokenPacker
+		p.WriteString("prefix")
+		wantOutLen, wantN, wantTail := len(p.out), p.n, p.tail
+
+		ok := p.writeCompactJSON(raw)
+		if !ok {
+			require.Equal(t, wantOutLen, len(p.out))
+			require.Equal(t, wantN, p.n)
+			require.Equal(t, wantTail, p.tail)
+			require.Equal(t, referencePack([]byte("prefix")), p.Finish())
+			return
+		}
+		if json.Valid(raw) {
+			var compacted bytes.Buffer
+			require.NoError(t, json.Compact(&compacted, raw))
+			want := append([]byte("prefix"), compacted.Bytes()...)
+			require.Equal(t, referencePack(want), p.Finish())
+		}
+	})
+}
+
+func benchRawTools(b *testing.B, count int, pretty bool) ([]json.RawMessage, json.RawMessage, int) {
+	b.Helper()
+	desc := strings.Repeat("fetch matching records from the index. ", 5)
+	queryDesc := strings.Repeat("search filter expression. ", 3)
+	chatTools := make([]json.RawMessage, count)
+	var respBuf bytes.Buffer
+	respBuf.WriteByte('[')
+	total := count + 1
+	for i := range count {
+		tool := map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "tool_" + strconv.Itoa(i),
+				"description": desc,
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query":   map[string]any{"type": "string", "description": queryDesc},
+						"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+						"filters": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					},
+					"required": []any{"query"},
+				},
+			},
+		}
+		var (
+			raw []byte
+			err error
+		)
+		if pretty {
+			raw, err = json.MarshalIndent(tool, "", "  ")
+		} else {
+			raw, err = json.Marshal(tool)
+		}
+		require.NoError(b, err)
+		chatTools[i] = raw
+		total += len(raw)
+		if i > 0 {
+			respBuf.WriteByte(',')
+			if pretty {
+				respBuf.WriteByte('\n')
+			}
+		}
+		respBuf.Write(raw)
+	}
+	respBuf.WriteByte(']')
+	return chatTools, respBuf.Bytes(), total
+}
+
+// BenchmarkEstimatePromptWithTools measures estimateBackend.produce on a 128 KiB
+// prompt with 20 raw tool definitions for both Chat Completions and Responses.
+func BenchmarkEstimatePromptWithTools(b *testing.B) {
+	const promptSize = 128 << 10
+	const toolCount = 20
+	text := strings.Repeat("the quick brown fox ", promptSize/20)
+	compactChat, compactResp, compactBytes := benchRawTools(b, toolCount, false)
+	prettyChat, prettyResp, prettyBytes := benchRawTools(b, toolCount, true)
+
+	for _, tc := range []struct {
+		name  string
+		body  *fwkrequest.InferenceRequestBody
+		bytes int
+	}{
+		{
+			name: "chat_compact",
+			body: &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+				Tools:    compactChat,
+				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: text}}},
+			}},
+			bytes: len(text) + compactBytes,
+		},
+		{
+			name: "chat_pretty",
+			body: &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+				Tools:    prettyChat,
+				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: text}}},
+			}},
+			bytes: len(text) + prettyBytes,
+		},
+		{
+			name: "responses_compact",
+			body: &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
+				Tools: compactResp,
+				Input: text,
+			}},
+			bytes: len(text) + len(compactResp),
+		},
+		{
+			name: "responses_pretty",
+			body: &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
+				Tools: prettyResp,
+				Input: text,
+			}},
+			bytes: len(text) + len(prettyResp),
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(tc.bytes))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := (estimateBackend{}).produce(context.Background(), tc.body); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkEstimateTextPrompt measures a text prompt through produce, the path
 // a completions, embeddings, or generate request with a text input takes on the
 // estimate backend.
@@ -1224,6 +1365,19 @@ func TestEstimateBackend_ResponsesTools(t *testing.T) {
 	assert.NotEqual(t, none, compact, "tools were ignored by the prefix estimator")
 	assert.Equal(t, compact, produce("[ {\"type\": \"function\",\n \"name\": \"get_weather\"} ]"),
 		"insignificant whitespace in tools must not change the stream")
+	escaped := `[{"desc":"a \"quoted\" \\ tail","expr":"x < y & z > w"}]`
+	prettyEscaped := "[ { \"desc\" : \"a \\\"quoted\\\" \\\\ tail\" , \r\n \"expr\" : \"x < y & z > w\" } ]"
+	assert.Equal(t, referencePack([]byte(escaped+"hello world")), produce(prettyEscaped),
+		"pretty formatting must compact without escaping literal HTML characters or altering strings")
+	assert.Equal(t, none, produce(`[{"name":"unterminated`),
+		"unterminated string in tools must roll back before input")
+
+	emptyInputTP, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+		Responses: &fwkrequest.ResponsesRequest{Tools: json.RawMessage(`[{"name":"unterminated`)},
+	})
+	require.NoError(t, err)
+	assert.Nil(t, emptyInputTP.Prompts[0].TokenIDs,
+		"rollback with empty input must leave TokenIDs nil")
 }
 
 // TestEstimateBackend_ResponsesSkipsUnrecognizedItems documents that an item
@@ -2220,6 +2374,161 @@ func TestEstimateBackend_ChatToolsAffectPrefix(t *testing.T) {
 	otherTools, err := estimateBackend{}.produce(context.Background(), chat(stock))
 	require.NoError(t, err)
 	assert.NotEqual(t, hashTokens(withTools.Prompts[0].TokenIDs), hashTokens(otherTools.Prompts[0].TokenIDs), "different tools lists produced identical tokens")
+}
+
+// TestEstimateBackend_ChatToolsCompaction checks that raw chat tools stream as
+// a compacted JSON array without changing string content or escaping HTML chars.
+func TestEstimateBackend_ChatToolsCompaction(t *testing.T) {
+	cases := []struct {
+		name  string
+		tools []json.RawMessage
+		want  string
+	}{
+		{
+			name:  "compact_object",
+			tools: []json.RawMessage{json.RawMessage(`{"type":"function","name":"get_weather"}`)},
+			want:  `[{"type":"function","name":"get_weather"}]`,
+		},
+		{
+			name:  "pretty_whitespace",
+			tools: []json.RawMessage{json.RawMessage(" \t{\r\n  \"a\" : [ 1 , 2 ] ,\n  \"b\" : true\r\n} ")},
+			want:  `[{"a":[1,2],"b":true}]`,
+		},
+		{
+			name:  "whitespace_inside_strings",
+			tools: []json.RawMessage{json.RawMessage(`{"desc": "keep   spaces \t and \n escapes"}`)},
+			want:  `[{"desc":"keep   spaces \t and \n escapes"}]`,
+		},
+		{
+			name:  "escaped_quotes_and_backslashes",
+			tools: []json.RawMessage{json.RawMessage(`{"a": "\" ", "b": "\\" , "c": "\\\" ", "d": ""}`)},
+			want:  `[{"a":"\" ","b":"\\","c":"\\\" ","d":""}]`,
+		},
+		{
+			name:  "html_chars_and_unicode",
+			tools: []json.RawMessage{json.RawMessage("{\"expr\": \"x < y & z > w\", \"sep\": \"\u2028\u2029\", \"cjk\": \"路由\"}")},
+			want:  "[{\"expr\":\"x < y & z > w\",\"sep\":\"\u2028\u2029\",\"cjk\":\"路由\"}]",
+		},
+		{
+			name:  "nil_and_null_elements",
+			tools: []json.RawMessage{nil, json.RawMessage(" null \n"), json.RawMessage(`{ "k" : 1 }`)},
+			want:  `[null,null,{"k":1}]`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+				Tools:    tc.tools,
+				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
+			}}
+			tp, err := estimateBackend{}.produce(context.Background(), body)
+			require.NoError(t, err)
+			require.Len(t, tp.Prompts, 1)
+			assert.Equal(t, referencePack([]byte(tc.want+"userhi")), tp.Prompts[0].TokenIDs)
+		})
+	}
+}
+
+// TestEstimateBackend_ChatToolsInvalidRollback checks that an invalid raw chat
+// tool discards the whole tools array without leaking partial prefix bytes.
+func TestEstimateBackend_ChatToolsInvalidRollback(t *testing.T) {
+	noToolsBody := &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+		Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hello world"}}},
+	}}
+	noTools, err := estimateBackend{}.produce(context.Background(), noToolsBody)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name  string
+		tools []json.RawMessage
+	}{
+		{name: "empty_element", tools: []json.RawMessage{json.RawMessage(`{"a":1}`), json.RawMessage("")}},
+		{name: "whitespace_element", tools: []json.RawMessage{json.RawMessage(`{"a":1}`), json.RawMessage(" \t\r\n ")}},
+		{name: "unterminated_string", tools: []json.RawMessage{json.RawMessage(`{"a":1}`), json.RawMessage(`{"a":"open`)}},
+		{name: "trailing_escaped_quote", tools: []json.RawMessage{json.RawMessage(`{"a":1}`), json.RawMessage(`{"a":"\"`)}},
+		{name: "bare_quote", tools: []json.RawMessage{json.RawMessage(`"`)}},
+		{name: "quote_backslash", tools: []json.RawMessage{json.RawMessage(`"\`)}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withMsg, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+					Tools:    tc.tools,
+					Messages: noToolsBody.ChatCompletions.Messages,
+				},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, noTools.Prompts[0].TokenIDs, withMsg.Prompts[0].TokenIDs)
+
+			emptyMsg, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+				ChatCompletions: &fwkrequest.ChatCompletionsRequest{Tools: tc.tools},
+			})
+			require.NoError(t, err)
+			assert.Nil(t, emptyMsg.Prompts[0].TokenIDs)
+		})
+	}
+
+	var p tokenPacker
+	p.WriteString("prefix")
+	assert.False(t, p.writeCompactJSONArray([]json.RawMessage{json.RawMessage(`{"a":1}`), json.RawMessage(`{"b":"open`)}))
+	assert.Equal(t, referencePack([]byte("prefix")), p.Finish())
+}
+
+// TestEstimateBackend_ChatToolsNoExtraAllocs verifies that streaming raw chat
+// tools adds no heap allocations beyond a text-only chat request.
+func TestEstimateBackend_ChatToolsNoExtraAllocs(t *testing.T) {
+	text := strings.Repeat("hello world ", 128)
+	baseBody := &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+		Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: text}}},
+	}}
+	compact := make([]json.RawMessage, 20)
+	pretty := make([]json.RawMessage, 20)
+	for i := range 20 {
+		compact[i] = json.RawMessage(`{"type":"function","function":{"name":"tool_` + strconv.Itoa(i) + `","description":"fetch records"}}`)
+		pretty[i] = json.RawMessage("{\n  \"type\": \"function\",\n  \"function\": {\n    \"name\": \"tool_" + strconv.Itoa(i) + "\",\n    \"description\": \"fetch records\"\n  }\n}")
+	}
+	baseAllocs := testing.AllocsPerRun(50, func() {
+		_, _ = estimateBackend{}.produce(context.Background(), baseBody)
+	})
+	for _, tc := range []struct {
+		name  string
+		tools []json.RawMessage
+	}{
+		{name: "compact", tools: compact},
+		{name: "pretty", tools: pretty},
+		{name: "nil_elements", tools: make([]json.RawMessage, 1000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+				Tools:    tc.tools,
+				Messages: baseBody.ChatCompletions.Messages,
+			}}
+			got := testing.AllocsPerRun(50, func() {
+				_, _ = estimateBackend{}.produce(context.Background(), body)
+			})
+			assert.Equal(t, baseAllocs, got)
+		})
+	}
+
+	var prettyResp bytes.Buffer
+	prettyResp.WriteByte('[')
+	for i, raw := range pretty {
+		if i > 0 {
+			prettyResp.WriteString(",\n")
+		}
+		prettyResp.Write(raw)
+	}
+	prettyResp.WriteByte(']')
+	respBody := &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
+		Tools: prettyResp.Bytes(),
+		Input: "",
+	}}
+	respAllocs := testing.AllocsPerRun(50, func() {
+		_, _ = estimateBackend{}.produce(context.Background(), respBody)
+	})
+	assert.Equal(t, baseAllocs, respAllocs, "pretty responses tools must reserve the token buffer once")
 }
 
 // TestEstimateBackend_MessagesToolsAffectPrefix is the /v1/messages analog of
