@@ -331,6 +331,11 @@ func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) 
 		if maxNumSeqs := parseMaxNumSeqs(tokens); maxNumSeqs != nil {
 			capacity.engine = *maxNumSeqs
 			capacity.port = saturatingMul(*maxNumSeqs, portEngines(tokens))
+			// vLLM's cap counts the running requests too, so no more than the cap ever run.
+			if inFlight := lastPositiveInt(tokens, maxNumQueuedReqsFlag); inFlight != nil {
+				capacity.engine = min(capacity.engine, *inFlight)
+				capacity.port = min(capacity.port, *inFlight)
+			}
 		}
 		capacity.engineQueue, capacity.portQueue = parseQueueCap(tokens, capacity.port)
 		if capacity != (podCapacity{}) {

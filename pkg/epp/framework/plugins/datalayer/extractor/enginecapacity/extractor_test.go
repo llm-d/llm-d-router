@@ -353,6 +353,11 @@ func TestDataParallelCapacity(t *testing.T) {
 		{name: "pod_endpoint_internal_lb_underscored", args: []string{"--data_parallel_size", "4", "--max_num_seqs=64"}, want: 256},
 		{name: "rank_endpoint", args: []string{"--data-parallel-size", "4", "--max-num-seqs", "64"}, rankByHeader: true, want: 64},
 		{name: "pod_endpoint_overflow_saturates", args: []string{"-dp", "2", "--max-num-seqs", strconv.FormatInt(math.MaxInt64, 10)}, want: math.MaxInt64},
+		{name: "vllm_cap_below_running", args: []string{"--max-num-seqs", "64", "--max-num-queued-reqs", "32"}, want: 32},
+		{name: "vllm_cap_above_running", args: []string{"--max-num-seqs", "64", "--max-num-queued-reqs", "80"}, want: 64},
+		{name: "vllm_cap_shared_by_ranks", args: []string{"-dp", "4", "--max-num-seqs", "64", "--max-num-queued-reqs", "100"}, want: 100},
+		{name: "vllm_cap_of_rank_endpoint", args: []string{"-dp", "4", "--max-num-seqs", "64", "--max-num-queued-reqs", "100"}, rankByHeader: true, want: 64},
+		{name: "vllm_cap_zero", args: []string{"--max-num-seqs", "64", "--max-num-queued-reqs", "0"}, want: 64},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

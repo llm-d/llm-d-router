@@ -13,7 +13,9 @@ the serving container's command line.
   - `MaxNumSeqs`: The engine's `--max-num-seqs`, the maximum number of
     sequences one data-parallel engine runs concurrently, times the engines
     behind the endpoint's port when the endpoint carries every rank of that
-    port. Nil when the engine's command line does not set `--max-num-seqs`.
+    port, and at most vLLM's `--max-num-queued-reqs`, which counts the running
+    requests too. Nil when the engine's command line does not set
+    `--max-num-seqs`.
   - `MaxQueuedRequests`: The requests that can wait on the endpoint before its
     engine rejects the next one. Nil when the engine's command line does not
     set a queue cap.
@@ -53,6 +55,7 @@ The following plugins produce this attribute:
 The following plugins consume this attribute:
 
 - **`concurrency-detector`** (Flow Control): Supplies a limit when neither a matched
-  `endpointOverrides` entry nor the pool-level configuration sets it.
+  `endpointOverrides` entry nor the pool-level configuration sets it. Logs a warning when
+  its limit is above `MaxNumSeqs` plus `MaxQueuedRequests`.
 - **`utilization-detector`** (Flow Control): Logs a warning when its queue depth
   limit is above `MaxQueuedRequests`.

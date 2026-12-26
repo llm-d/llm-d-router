@@ -44,6 +44,26 @@ This approach allows the Flow Controller to manage average pool load, while the 
 
 `failOpen: false` sheds requests, it does not queue them. With flow control enabled, the two gates use different inputs: flow control releases a request when pool saturation, computed from current load, is below 1, while the filter checks current load plus the incoming request. A request that flow control has released can therefore still be rejected by the filter when it fits on no endpoint.
 
+### Engines with a bounded queue
+
+An engine with a cap on its waiting queue rejects a request that finds the queue full. `EndpointLimit` must not be above the requests that the engine accepts, the ones it runs plus the ones that can wait. In a pool of model servers of different sizes, one `maxConcurrency` is easily too high for the small ones.
+
+With an [`engine-capacity-extractor`](../../../datalayer/attribute/enginecapacity/README.md) configured, the detector reads both numbers from the command line of each pod:
+
+- With `maxConcurrency` unset, the limit of an endpoint is the number of requests its engine runs, and `headroom` adds the ones that may wait. Endpoints of different sizes need no `endpointOverrides`:
+
+  ```yaml
+  - type: engine-capacity-extractor
+  - type: concurrency-detector
+    parameters:
+      headroom: 0.5
+  ```
+
+  Pods with `--max-num-seqs 8` get a limit of 12, and pods with `--max-num-seqs 4` one of 6.
+- An `EndpointLimit` above the requests that the engine accepts logs a warning with the numbers. The detector logs the first such endpoint, and another one only when its engine accepts fewer. In tokens mode the request limit is not used and nothing is compared.
+
+The extractor is an Alpha plugin and needs `--allow-experimental-plugins`. Its README lists the flags. It does not read SGLang's `--max-running-requests`, so SGLang pods need a `maxConcurrency` and are not compared.
+
 ## Inputs consumed
 
 The plugin reads the per-endpoint load that an [in-flight load producer](../../../requesthandling/dataproducer/inflightload/README.md) publishes, selected by `inFlightLoadProducerName`:

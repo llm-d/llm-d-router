@@ -93,6 +93,8 @@ type detector struct {
 	// warnedConfigFallback records that the built-in-default fallback has already been
 	// logged, so the warning is emitted once per detector.
 	warnedConfigFallback atomic.Bool
+	// warnedEngineLimit is the lowest engine limit that warnEngineLimit has logged, or zero.
+	warnedEngineLimit atomic.Int64
 
 	// The fields below serve dynamicBudget; see budget.go.
 	inFlightLoadProducerName string
@@ -243,7 +245,41 @@ func (d *detector) capacityFor(meta *datalayer.EndpointMetadata, attrs datalayer
 		overrideSeqs == nil && d.config.explicitMaxConcurrency == nil && engineSeqs == nil,
 		overrideTokens == nil && d.config.explicitMaxTokenConcurrency == nil,
 		requests, tokens)
+	if engine != nil {
+		d.warnEngineLimit(meta, engine, requests)
+	}
 	return requests, tokens, reqSource, tokSource
+}
+
+// warnEngineLimit logs that Filter admits more requests to the endpoint than its engine accepts:
+// the ones it runs and the ones that can wait. It logs the first such engine, and another one only
+// when that engine accepts fewer.
+func (d *detector) warnEngineLimit(meta *datalayer.EndpointMetadata, engine *attrenginecapacity.EngineCapacity, requests int64) {
+	if d.config.mode == modeTokens || meta == nil || engine.MaxNumSeqs == nil || engine.MaxQueuedRequests == nil {
+		return
+	}
+	limit := burstLimit(requests, d.config.headroom)
+	if limit-*engine.MaxNumSeqs <= *engine.MaxQueuedRequests {
+		return
+	}
+	accepts := *engine.MaxNumSeqs + *engine.MaxQueuedRequests
+	for {
+		warned := d.warnedEngineLimit.Load()
+		if warned != 0 && warned <= accepts {
+			return
+		}
+		if d.warnedEngineLimit.CompareAndSwap(warned, accepts) {
+			break
+		}
+	}
+	d.logger.Info("Request limit is above the requests the engine accepts, so requests can go to an endpoint that rejects them; "+
+		"lower maxConcurrency or headroom, set endpointOverrides for this endpoint, or raise the engine's queue cap",
+		"endpoint", meta.ID.String(),
+		"requestLimit", limit,
+		"maxConcurrency", requests,
+		"headroom", d.config.headroom,
+		"engineMaxNumSeqs", *engine.MaxNumSeqs,
+		"engineQueueCap", *engine.MaxQueuedRequests)
 }
 
 // warnConfigFallback logs one warning the first time a limit the active mode evaluates resolves
