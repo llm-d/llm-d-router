@@ -1207,9 +1207,10 @@ func addedTokensKey(endpointID, profileName string) string {
 }
 
 // uncachedInputTokens returns the prompt length after the prefix discount.
-// An explicit token estimate accounts for partial blocks in each prompt.
-// For block-only matches, use the unweighted cached count, include any tail
-// beyond the index limit, and cap the charge at the input length.
+// An explicit TotalTokens supplies the prompt length in the units of the
+// cache match. An explicit token estimate accounts for partial blocks in each
+// prompt. For block-only matches, use the unweighted cached count, include any
+// tail beyond the index limit, and cap the charge at the input length.
 func uncachedInputTokens(endpoint fwksched.Endpoint, inputTokens int64, prefixMatchInfoKey fwkplugin.DataKey) int64 {
 	if endpoint == nil {
 		return nonNeg(inputTokens)
@@ -1221,6 +1222,10 @@ func uncachedInputTokens(endpoint fwksched.Endpoint, inputTokens int64, prefixMa
 	info, ok := raw.(*attrprefix.PrefixCacheMatchInfo)
 	if !ok || info == nil || info.BlockSizeTokens() <= 0 {
 		return nonNeg(inputTokens)
+	}
+
+	if count, ok := info.TotalTokens(); ok {
+		inputTokens = int64(count)
 	}
 
 	if info.HasCachedTokens() {
