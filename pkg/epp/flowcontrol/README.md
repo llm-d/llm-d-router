@@ -141,6 +141,35 @@ is published by the in-flight load producer's `PreRequest`, after the request is
 requests dispatched in the same tick are scheduled against the same per-endpoint counts. The 8-step
 cap bounds how many requests can be scheduled against one set of counts.
 
+### Decode continuations
+
+In a prefill/decode split behind a coordinator, one client request reaches the EPP twice: once for
+its prefill call and once for its decode call, and by default both wait in the queue. When the KV
+handoff is one-shot (`kv-nixl` with `remote_block_ids`, `kv-offloading`, SGLang), the prefill worker
+holds the prompt's KV until the decode call pulls it. Queued behind new requests while prefill is
+saturated, the decode call can outlast that hold, and the held blocks keep new prefills from
+starting.
+
+The coordinator marks such a decode call with `x-llm-d-decode-continuation: true`. With
+`decodeContinuationBypass: true`, the EPP admits a marked call without queuing it:
+
+```yaml
+featureGates: ["flowControl"]
+flowControl:
+  decodeContinuationBypass: true
+```
+
+* The mark is honored only from a trusted caller: the in-process trust token, a verified
+  `x-llm-d-trusted-caller-auth`, or `bodyFieldsSanitizationPolicy: trustCaller`. Otherwise it is
+  dropped and the call queues as usual. It is never forwarded to a model server.
+* A bypassed call is not gated on saturation, does not count against queue limits, and has no queue
+  TTL. Its request was admitted once already, at its prefill call. Dispatch gates new calls on the
+  higher of the prefill and decode saturation, so once decode saturates no new prefill call
+  dispatches, and decode load past the threshold is bounded by the prefill calls already in flight.
+* Scheduling filters still apply: a `concurrency-detector` filter with `failOpen: false` can still
+  reject a continuation when decode is full.
+* `llm_d_epp_flow_control_decode_continuations_bypassed_total` counts bypassed calls.
+
 ### Multiple active replicas
 
 Each active EPP replica runs its own flow controller. Queues, fairness accounting, and the queue

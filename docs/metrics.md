@@ -1304,6 +1304,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_resumed_queue_size` | Gauge | `priority`, `inference_pool` | Resumed requests currently held in the queue. |
 | `llm_d_epp_flow_control_resumed_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Resumed requests by terminal outcome. |
 | `llm_d_epp_flow_control_resumed_request_queue_duration_seconds` | Histogram | `priority`, `outcome`, `inference_pool` | Time resumed requests spend from queue entry to terminal outcome. Carries a trace exemplar; see [Exemplars](#exemplars). |
+| `llm_d_epp_flow_control_decode_continuations_bypassed_total` | Counter | `inference_pool`, `model_name` | Decode calls that pull KV a prefill worker holds for them, admitted without queuing under `flowControl.decodeContinuationBypass`. |
 | `llm_d_epp_flow_control_revocations_issued_total` | Counter | `priority`, `inference_pool` | In-flight revocations issued. |
 | `llm_d_epp_flow_control_revocations_total` | Counter | `outcome`, `inference_pool` | In-flight revocations by terminal outcome. |
 | `llm_d_epp_flow_control_reclaim_target` | Gauge | `inference_pool` | Last computed reclamation deficit. |

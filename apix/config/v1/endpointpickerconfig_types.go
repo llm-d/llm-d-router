@@ -746,6 +746,17 @@ type FlowControlConfig struct {
 	EnableEviction bool `json:"enableEviction,omitempty"`
 
 	// +optional
+	// DecodeContinuationBypass admits a decode continuation without queuing it. A coordinator marks
+	// the decode call that follows a completed prefill when the prefill worker holds the prompt's KV
+	// for that call (x-llm-d-decode-continuation), and EPP honors the mark only from a trusted
+	// caller. The request was already admitted at its prefill call; queued again behind new
+	// requests while prefill is saturated, the decode call can outlast the worker's hold on the KV.
+	// A bypassed call is not gated on saturation and is not bounded by queue limits; scheduling
+	// filters still apply.
+	// Defaults to false.
+	DecodeContinuationBypass bool `json:"decodeContinuationBypass,omitempty"`
+
+	// +optional
 	// CrossReplica publishes this replica's queued requests and bytes per priority band to other
 	// EPP replicas. It is independent of dataLayer.crossReplica. Any CrossReplicaSyncer works: the
 	// publisher calls Set, or SetBatch when the syncer implements it, and Get to read the peers' band
@@ -806,6 +817,10 @@ func (fcc *FlowControlConfig) String() string {
 
 	if fcc.EnableEviction {
 		parts = append(parts, "EnableEviction: true")
+	}
+
+	if fcc.DecodeContinuationBypass {
+		parts = append(parts, "DecodeContinuationBypass: true")
 	}
 
 	if fcc.CrossReplica != nil {
