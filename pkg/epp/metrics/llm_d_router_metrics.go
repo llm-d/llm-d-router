@@ -319,7 +319,7 @@ var (
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "plugin_panics_total",
 			Help: metricsutil.HelpMsgWithStability("Total number of plugin panics recovered, by extension point, "+
-				"plugin type and plugin name. Each one failed the scheduling cycle it happened in.", compbasemetrics.ALPHA),
+				"plugin type and plugin name.", compbasemetrics.ALPHA),
 		},
 		[]string{"extension_point", "plugin_type", "plugin_name"},
 	)

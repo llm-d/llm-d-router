@@ -2,7 +2,7 @@
 
 A scheduling capture records the router's scheduling decisions for a bounded time, one NDJSON record per decision and scheduling profile, in the format `tools/doctor analyze` reads (`pkg/epp/scheduling/capture.Record`). `doctor analyze` replays a capture through cache models and prints the prefix-cache hit-rate ladder: the reuse the workload allows, what the fleet's KV capacity keeps of it, what the router's picks keep, and the hit rates the router predicted and the engines reported.
 
-The endpoints are off by default. Enable them with `--enable-scheduling-capture`. The router refuses to start with the flag when metrics endpoint authentication is off (`--metrics-endpoint-auth=false`), and in file-discovery mode, whose metrics server has no authentication.
+The endpoints are off by default. Enable them with `--enable-scheduling-capture`. The router refuses to start with the flag when metrics endpoint authentication is off (`--metrics-endpoint-auth=false`), and in file-discovery mode, whose metrics server has no authentication. In the [linked router](linked-router.md), `epp.enable_scheduling_capture: true` enables them, with the same two restrictions.
 
 ## Endpoints
 

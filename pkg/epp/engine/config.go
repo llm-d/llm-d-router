@@ -59,7 +59,7 @@ type Config struct {
 	ConfigText               string   // Configuration specified as text, in lieu of a file.
 	WatchConfigFile          bool     // Watches ConfigFile and reloads supported changes.
 	StartupConfigRevision    string   // Expected revision of the watched file at startup. Empty disables revision checks.
-	ObjectivesFile           string   // Objectives (name, priority) loaded in file-discovery mode.
+	ObjectivesFile           string   // Objectives loaded at startup with file discovery or an endpoint selector.
 	FeatureGates             []string // Feature gates applied on top of the configuration's featureGates.
 	AllowExperimentalPlugins bool     // Allows loading of experimental Alpha plugins.
 
