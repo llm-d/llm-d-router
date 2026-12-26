@@ -109,6 +109,13 @@ type Response struct {
 	TerminationCause TerminationCause
 	// Completion is set only on the end-of-stream call; see ParsedResponse.
 	Completion *Completion
+	// FinishReason is the model server's stop or finish reason for the response
+	// (for example "stop", "length", "tool_calls", "end_turn", or "tool_use").
+	// Set only at end of stream.
+	FinishReason string
+	// HasToolCalls reports whether the response contained at least one tool or
+	// function call. Set only at end of stream.
+	HasToolCalls bool
 	// ReceivedTimestamp is when the EPP received the request. Set only at end of stream.
 	ReceivedTimestamp time.Time
 	// FirstTokenTimestamp is when the first response body bytes were received; zero if none
