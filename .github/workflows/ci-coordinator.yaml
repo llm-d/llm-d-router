@@ -278,6 +278,9 @@ jobs:
           - topology: single-EPP
             gateway: agentgateway
             target: test-e2e-coordinator-run
+          - topology: single-EPP
+            gateway: router
+            target: test-e2e-coordinator-run
     name: e2e-tests (${{ matrix.topology }}, ${{ matrix.gateway }})
     steps:
       - name: Checkout source
@@ -302,12 +305,14 @@ jobs:
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download coordinator image
+        if: ${{ matrix.gateway != 'router' }}
         uses: actions/download-artifact@v8
         with:
           name: e2e-coord-image-coordinator
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download EPP image
+        if: ${{ matrix.gateway != 'router' }}
         uses: actions/download-artifact@v8
         with:
           name: e2e-coord-image-epp
@@ -317,6 +322,13 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: e2e-coord-image-simulator
+          path: ${{ runner.temp }}/e2e-images
+
+      - name: Download router image
+        if: ${{ matrix.gateway == 'router' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: e2e-coord-image-router
           path: ${{ runner.temp }}/e2e-images
 
       - name: Load e2e images

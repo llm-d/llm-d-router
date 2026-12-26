@@ -185,12 +185,14 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 	t.Parallel()
 
 	pad := strings.Repeat("x", maxSSELineBytes)
+	entry := `[-0.6931471805599453,100000,"tok\"\\]["]`
+	logprobs := strings.Repeat(entry+`,`, 2000) + entry
 	small := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
-	big := `data: {"text":"` + pad + `","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":5,"finish_reason":{"type":"length"}}}` + "\n\n"
+	big := `data: {"text":"` + pad + `","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":5,"input_token_logprobs":[` + logprobs + `],"finish_reason":{"type":"length"}}}` + "\n\n"
 	running := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n" +
 		`data: {"text":"x","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n"
 
-	big0 := `data: {"text":"` + pad + `","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
+	big0 := `data: {"text":"` + pad + `","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"input_token_logprobs":[` + logprobs + `],"finish_reason":{"type":"stop"}}}` + "\n\n"
 
 	for name, stream := range map[string]string{
 		"oversized sample last":  running + small + big + "data: [DONE]\n\n",
@@ -276,6 +278,75 @@ func TestSalvageSGLangMetaInfo(t *testing.T) {
 		{
 			name: "nested_under_response",
 			line: `data: {"response":{"meta_info":{"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}}`,
+		},
+		{
+			name: "arrays_before_counts",
+			line: `data: {"meta_info":{"input_token_logprobs":[[-0.5,10,"a"],[null,11,"b"]],"input_top_logprobs":[[[0.1,12],[0.2,13]]],"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6},
+		},
+		{
+			name: "counts_then_arrays_then_cached",
+			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"output_token_logprobs":[[-0.5,10,"a"],[-0.25,11,"b"]],"output_top_logprobs":[[[0.1,12]]],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
+		},
+		{
+			name: "arrays_with_fake_counts_and_escapes",
+			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[["{\"meta_info\":{\"prompt_tokens\":999}}"],["\"prompt_tokens\":999"],["\\]"],["[\"x\\\"]"],["{\"a\":[1,2]}"]],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
+		},
+		{
+			name: "nested_arrays_and_objects_in_arrays",
+			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_top_logprobs":[[{"a":[1,2]},{"prompt_tokens":999,"foo":{"bar":[3,4]}}]],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
+		},
+		{
+			name: "repeated_empty_arrays",
+			line: `data: {"meta_info":{"a":[],"b":[],"prompt_tokens":5,"c":[],"completion_tokens":1,"d":[],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
+		},
+		{
+			name: "malformed_balanced_array_yields_counts",
+			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[1,],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
+		},
+		{
+			name: "arrays_with_finish_reason_null",
+			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10]],"finish_reason":null}}`,
+		},
+		{
+			name: "arrays_missing_finish_reason",
+			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10]]}}`,
+		},
+		{
+			name: "arrays_without_counts",
+			line: `data: {"meta_info":{"input_token_logprobs":[[-0.5,10]],"finish_reason":{"type":"stop"}}}`,
+		},
+		{
+			name: "nested_fake_counts_inside_meta_info",
+			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"debug":{"meta_info":{"prompt_tokens":999,"completion_tokens":999,"finish_reason":{"type":"stop"}}},"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
+		},
+		{
+			name: "array_wrapped_meta_info",
+			line: `data: {"meta_info":[{"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}]}`,
+		},
+		{
+			name: "metadata_usage_inside_meta_info",
+			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"usage":{"prompt_tokens":99,"completion_tokens":99},"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6},
+		},
+		{
+			name: "escaped_meta_info_in_text",
+			line: `data: {"text":"\"meta_info\":{\"prompt_tokens\":999,\"completion_tokens\":999,\"finish_reason\":{\"type\":\"stop\"}}"}`,
+		},
+		{
+			name: "nested_debug_meta_info",
+			line: `data: {"text":"x","debug":{"meta_info":{"prompt_tokens":999,"completion_tokens":999,"finish_reason":{"type":"stop"}}}}`,
+		},
+		{
+			name: "metadata_usage_with_real_meta_info",
+			line: `data: {"meta_info":{"prompt_tokens":37,"completion_tokens":8,"finish_reason":{"type":"stop"}},"metadata":{"usage":{"prompt_tokens":99,"completion_tokens":99}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 37, CompletionTokens: 8, TotalTokens: 45},
 		},
 	}
 	for _, tc := range tests {
@@ -589,4 +660,134 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
 	assert.Equal(t, 999, reqCtx.Usage.PromptTokens, "the dropped oversized line is the last usage event and must win")
 	assert.Equal(t, 999, reqCtx.Usage.CompletionTokens)
 	assert.Equal(t, 1998, reqCtx.Usage.TotalTokens)
+}
+
+func TestOversizedSGLangUsageLineWithLogprobsSalvaged(t *testing.T) {
+	t.Parallel()
+
+	deps := SessionDeps{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
+		Director:       &noopDirector{},
+	}
+	reqCtx := &Session{
+		deps: &deps,
+		RequestContext: requestcontrol.RequestContext{
+			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
+			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
+	}
+	pad := strings.Repeat("x", maxSSELineBytes)
+	entry := `[-0.6931471805599453,100000,"tok\"\\][",{"nested":[1,2],"prompt_tokens":999}]`
+	logprobs := strings.Repeat(entry+`,`, 1500) + entry
+	meta := `{"prompt_tokens":37,"completion_tokens":8,"cached_tokens":12,"input_token_logprobs":[` + logprobs + `],"input_top_logprobs":[[[0.1,12],[0.2,13]]],"finish_reason":{"type":"stop"}}`
+	stream := `data: {"text":"` + pad + `","meta_info":` + meta + `}` + "\n\ndata: [DONE]\n\n"
+	require.Greater(t, len(meta), maxSalvageObjectBytes)
+	require.Greater(t, len(stream), maxSSELineBytes)
+
+	idxTok := strings.Index(stream, `tok`)
+	require.Greater(t, idxTok, maxSSELineBytes/2)
+	cuts := []int{0, maxSSELineBytes / 2, idxTok + 2, idxTok + 20, idxTok + 30, len(stream)}
+	for i := 0; i < len(cuts)-1; i++ {
+		reqCtx.handleResponseBody(t.Context(), []byte(stream[cuts[i]:cuts[i+1]]), i == len(cuts)-2)
+	}
+
+	assert.Equal(t, fwkrequest.Usage{
+		PromptTokens:       37,
+		CompletionTokens:   8,
+		TotalTokens:        45,
+		PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 12},
+	}, reqCtx.Usage)
+}
+
+func TestOversizedSGLangScalarMetaInfoOverCapSkipped(t *testing.T) {
+	t.Parallel()
+
+	reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
+	line := `data: {"meta_info":{"id":"` + strings.Repeat("i", maxSalvageObjectBytes+32) +
+		`","prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}`
+	salvageDroppedSSELine(t.Context(), reqCtx, []byte(line), true)
+	assert.Nil(t, reqCtx.salvagedUsage)
+}
+
+func TestSalvageMalformedSGLangObjectKeepsOuterState(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		line string
+		want *fwkrequest.Usage
+	}{
+		{
+			name: "unbalanced_close_brace_in_array",
+			line: `data: {"meta_info":{"a":[},"text":"x"}`,
+		},
+		{
+			name: "unbalanced_close_brace_in_array_then_valid_meta_info",
+			line: `data: {"meta_info":{"a":[},"meta_info":{"prompt_tokens":7,"completion_tokens":2,"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 7, CompletionTokens: 2, TotalTokens: 9},
+		},
+		{
+			name: "stray_close_bracket_at_zero_array_depth",
+			line: `data: {"meta_info":{"prompt_tokens":5,"a":],"completion_tokens":1,"finish_reason":{"type":"stop"}}}`,
+		},
+		{
+			name: "stray_close_bracket_then_valid_meta_info",
+			line: `data: {"meta_info":{"prompt_tokens":5,"a":]},"meta_info":{"prompt_tokens":9,"completion_tokens":2,"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 9, CompletionTokens: 2, TotalTokens: 11},
+		},
+		{
+			name: "unclosed_array",
+			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10,"a"`,
+		},
+		{
+			name: "malformed_object_then_valid_meta_info",
+			line: `data: {"meta_info":{"prompt_tokens":5,]}, "meta_info":{"prompt_tokens":9,"completion_tokens":2,"finish_reason":{"type":"stop"}}}`,
+			want: &fwkrequest.Usage{PromptTokens: 9, CompletionTokens: 2, TotalTokens: 11},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
+			salvageDroppedSSELine(t.Context(), reqCtx, []byte(tc.line), true)
+			assert.Equal(t, tc.want, reqCtx.salvagedUsage)
+		})
+	}
+}
+
+func TestSalvageTruncatedSGLangArrayAtEndOfStream(t *testing.T) {
+	t.Parallel()
+
+	reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
+	line := `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10,"a"`
+	salvageDroppedSSELine(t.Context(), reqCtx, []byte(line[:50]), false)
+	require.Nil(t, reqCtx.salvagedUsage)
+	salvageDroppedSSELine(t.Context(), reqCtx, []byte(line[50:]), true)
+	assert.Nil(t, reqCtx.salvagedUsage)
+}
+
+func TestSGLangLogprobsUsageUnderLimit(t *testing.T) {
+	t.Parallel()
+
+	parser := sglanghttp.NewSGLangHTTPParser()
+	meta := `{"prompt_tokens":37,"completion_tokens":8,"cached_tokens":12,"input_token_logprobs":[[-0.5,10,"a\"b]c"],[null,11,[1,2,{"x":1}]]],"input_top_logprobs":[[[0.1,12],[0.2,13]]],"finish_reason":{"type":"stop"}}`
+	want := &fwkrequest.Usage{
+		PromptTokens:       37,
+		CompletionTokens:   8,
+		TotalTokens:        45,
+		PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 12},
+	}
+
+	stream := []byte(`data: {"text":"hi","meta_info":` + meta + `}` + "\n\ndata: [DONE]\n\n")
+	got, err := parser.ParseResponse(t.Context(), stream, map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}, true)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, want, got.Usage)
+
+	body := []byte(`{"text":"hi","meta_info":` + meta + `}`)
+	got, err = parser.ParseResponse(t.Context(), body, nil, true)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, want, got.Usage)
 }

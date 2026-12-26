@@ -30,6 +30,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -178,39 +179,6 @@ func TestLoadRawConfiguration(t *testing.T) {
 	kvCacheUtilizationScorerWeight := 2.0
 	prefixCacheScorerWeight := 3.0
 
-	// The deprecated v1alpha1 document must converge on this v1 configuration.
-	wantDeprecated := &configapiv1.EndpointPickerConfig{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       "EndpointPickerConfig",
-			APIVersion: configapiv1.GroupVersion.String(),
-		},
-		Plugins: []configapiv1.PluginSpec{
-			{Name: "test1", Type: testPluginType, Parameters: json.RawMessage(`{"threshold":10}`)},
-			{Name: "profileHandler", Type: testProfileHandler},
-			{Name: testScorerType, Type: testScorerType, Parameters: json.RawMessage(`{"blockSize":32}`)},
-			{Name: "testPicker", Type: testPickerType},
-		},
-		SchedulingProfiles: []configapiv1.SchedulingProfile{
-			{
-				Name: "default",
-				Plugins: []configapiv1.SchedulingPlugin{
-					{PluginRef: "test1"},
-					{PluginRef: testScorerType, Weight: ptr.To(50.0)},
-					{PluginRef: "testPicker"},
-				},
-			},
-		},
-		FeatureGates: configapiv1.FeatureGates{
-			testFeatureGate,
-			flowcontrol.FeatureGate,
-		},
-		FlowControl: &configapiv1.FlowControlConfig{
-			SaturationDetector: &configapiv1.SaturationDetectorConfig{
-				PluginRef: "utilization-detector",
-			},
-		},
-	}
-
 	tests := []struct {
 		name         string
 		configText   string
@@ -218,7 +186,6 @@ func TestLoadRawConfiguration(t *testing.T) {
 		wantFeatures map[string]bool
 		wantErr      bool
 		wantErrMsg   string
-		deprecated   bool
 	}{
 		{
 			name:       "Success - Full Configuration",
@@ -258,21 +225,19 @@ func TestLoadRawConfiguration(t *testing.T) {
 				testFeatureGate:         true,
 				flowcontrol.FeatureGate: true,
 			},
-			wantErr:    false,
-			deprecated: false,
+			wantErr: false,
 		},
 		{
-			name:       "Error - already removed Groupname",
-			configText: errorRemovedGroupText,
+			name:       "Error - unregistered apiVersion",
+			configText: strings.Replace(successConfigText, "apiVersion: llm-d.ai/v1\n", "apiVersion: other/v1\n", 1),
 			wantErr:    true,
-			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "inference.networking.x-k8s.io/v1alpha1"`,
+			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "other/v1"`,
 		},
 		{
-			name:       "Success - using deprecated API version v1alpha1",
-			configText: successDeprecatedV1alpha1Text,
-			want:       wantDeprecated,
-			wantErr:    false,
-			deprecated: true,
+			name:       "Error - v1alpha1 apiVersion",
+			configText: strings.Replace(successConfigText, "apiVersion: llm-d.ai/v1\n", "apiVersion: llm-d.ai/v1alpha1\n", 1),
+			wantErr:    true,
+			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "llm-d.ai/v1alpha1"`,
 		},
 		{
 			name:       "Success - No Profiles",
@@ -293,8 +258,7 @@ func TestLoadRawConfiguration(t *testing.T) {
 				testFeatureGate:         false,
 				flowcontrol.FeatureGate: false,
 			},
-			wantErr:    false,
-			deprecated: false,
+			wantErr: false,
 		},
 		{
 			name:       "Success - Default configuration",
@@ -363,40 +327,42 @@ func TestLoadRawConfiguration(t *testing.T) {
 				testFeatureGate:         true,
 				flowcontrol.FeatureGate: false,
 			},
-			wantErr:    false,
-			deprecated: false,
+			wantErr: false,
 		},
 		{
-			name:       "Success - Deprecated discovery.pluginRef",
-			configText: successDeprecatedDiscoveryPluginRefText,
+			name:       "Success - Pinned v1 keys",
+			configText: successPinnedV1KeysText,
 			want: &configapiv1.EndpointPickerConfig{
 				TypeMeta: metav1.TypeMeta{
 					Kind:       "EndpointPickerConfig",
 					APIVersion: configapiv1.GroupVersion.String(),
 				},
-				Plugins: []configapiv1.PluginSpec{
-					{Name: "maxScore", Type: "max-score-picker"},
-					{Name: "my-disc", Type: "file-discovery"},
-				},
-				SchedulingProfiles: []configapiv1.SchedulingProfile{
-					{
-						Name: "default",
-						Plugins: []configapiv1.SchedulingPlugin{
-							{PluginRef: "maxScore"},
-						},
-					},
-				},
 				FeatureGates: configapiv1.FeatureGates{},
 				DataLayer: &configapiv1.DataLayerConfig{
 					Discovery: &configapiv1.DiscoveryConfig{
-						Endpoints: &configapiv1.EndpointDiscoveryConfig{
-							PluginRef: "my-disc",
-						},
+						Endpoints: &configapiv1.EndpointDiscoveryConfig{PluginRef: "endpoint-discovery"},
+						Peers:     &configapiv1.PeerDiscoveryConfig{PluginRef: "peer-discovery"},
+					},
+					CrossReplica: &configapiv1.CrossReplicaConfig{
+						SyncerPluginRef: "syncer",
+						SyncInterval:    &metav1.Duration{Duration: 500 * time.Millisecond},
+						PublishTimeout:  &metav1.Duration{Duration: 2 * time.Second},
 					},
 				},
+				FlowControl: &configapiv1.FlowControlConfig{
+					MaxRequests:                  ptr.To(resource.MustParse("100")),
+					EnableEviction:               true,
+					BandSelectionPolicyPluginRef: "band-selector",
+					UsageLimitPolicyPluginRef:    "usage-limit",
+					PriorityBands: []configapiv1.PriorityBandConfig{
+						{Priority: 1, MaxBytes: ptr.To(resource.MustParse("1Ki")), MaxRequests: ptr.To(resource.MustParse("10"))},
+					},
+				},
+				RequestHandler: &configapiv1.RequestHandlerConfig{
+					PropagatePriority: true,
+				},
 			},
-			wantErr:    false,
-			deprecated: true,
+			wantErr: false,
 		},
 		{
 			name:       "Error - Removed Top-level SaturationDetector",
@@ -414,27 +380,23 @@ func TestLoadRawConfiguration(t *testing.T) {
 			name:       "Error - Invalid YAML",
 			configText: errorBadYamlText,
 			wantErr:    true,
-			deprecated: false,
 		},
 		{
 			name:       "Error - Unknown Feature Gate",
 			configText: errorUnknownFeatureGateText,
 			wantErr:    true,
-			deprecated: false,
 		},
 		{
 			name:       "Error - Bad Feature Gate",
 			configText: errorBadFeatureGateText,
 			wantErr:    true,
-			deprecated: false,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			writer := &strings.Builder{}
-			logger := logging.NewTestLoggerWithWriter(writer)
+			logger := logging.NewTestLogger()
 
 			got, featureGates, err := LoadRawConfig([]byte(tc.configText), logger)
 
@@ -452,12 +414,6 @@ func TestLoadRawConfiguration(t *testing.T) {
 			if tc.wantFeatures != nil {
 				diff = cmp.Diff(tc.wantFeatures, featureGates)
 				require.Empty(t, diff, "Config feature gates mismatch (-want +got):\n%s", diff)
-			}
-
-			if strings.Contains(writer.String(), "deprecated") {
-				require.True(t, tc.deprecated, "Deprecated configuration wasn't marked as deprecated")
-			} else {
-				require.False(t, tc.deprecated, "Valid configuration was marked as deprecated")
 			}
 		})
 	}

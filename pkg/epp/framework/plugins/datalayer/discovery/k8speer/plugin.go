@@ -78,6 +78,10 @@ type Plugin struct {
 
 	// events carries peer set changes from the extractor to Start.
 	events chan peerEvent
+	// synced is closed once Start has received every event from the initial Pod
+	// list.
+	synced     chan struct{}
+	syncedOnce sync.Once
 
 	ready     chan struct{}
 	readyOnce sync.Once
@@ -85,6 +89,7 @@ type Plugin struct {
 
 var _ fwkdl.PeerDiscovery = (*Plugin)(nil)
 var _ fwkdl.Registrant = (*Plugin)(nil)
+var _ fwkdl.SelfIdentifier = (*Plugin)(nil)
 
 func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	p := &params{}
@@ -113,13 +118,14 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 		log.FromContext(handle.Context()).Info("NAMESPACE is unset; cannot validate configured peer namespace", "namespace", p.Namespace)
 	}
 	selfAddress := os.Getenv("POD_IP")
-	selfName := ""
-	if selfAddress == "" {
-		var err error
-		selfName, err = os.Hostname()
-		if err != nil {
+	selfName := os.Getenv("POD_NAME")
+	if selfName == "" {
+		// The hostname is the Pod name unless the Pod sets spec.hostname.
+		hostname, err := os.Hostname()
+		if err != nil && selfAddress == "" {
 			return nil, fmt.Errorf("%s: get hostname: %w", PluginType, err)
 		}
+		selfName = hostname
 	}
 	selector, err := labels.Parse(p.Selector)
 	if err != nil {
@@ -137,6 +143,7 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 		selfName:        selfName,
 		includeNotReady: p.IncludeNotReady,
 		events:          make(chan peerEvent),
+		synced:          make(chan struct{}),
 		ready:           make(chan struct{}),
 	}, nil
 }
@@ -145,6 +152,15 @@ func (p *Plugin) TypedName() fwkplugin.TypedName { return p.typedName }
 
 // Namespace returns the namespace watched for peer Pods.
 func (p *Plugin) Namespace() string { return p.namespace }
+
+// SelfID returns this replica's Pod, or the zero value when neither POD_NAME
+// nor the hostname is known.
+func (p *Plugin) SelfID() types.NamespacedName {
+	if p.selfName == "" {
+		return types.NamespacedName{}
+	}
+	return types.NamespacedName{Namespace: p.namespace, Name: p.selfName}
+}
 
 // RegisterDependencies registers the Pod notification source used for peer
 // discovery. The datalayer runtime owns the Kubernetes watch and dispatches
@@ -164,13 +180,17 @@ func (p *Plugin) RegisterDependencies(r fwkdl.Registrar) error {
 
 func (p *Plugin) Ready() <-chan struct{} { return p.ready }
 
-// Start signals readiness, then applies extractor events to notifier until
-// ctx is cancelled. Peers from the initial Pod list may arrive after Ready.
+// Start applies extractor events to notifier until ctx is cancelled. It closes
+// Ready once every peer from the initial Pod list has been applied.
 func (p *Plugin) Start(ctx context.Context, notifier fwkdl.PeerNotifier) error {
-	p.readyOnce.Do(func() { close(p.ready) })
-
+	synced := p.synced
 	for {
 		select {
+		case <-synced:
+			// events is unbuffered and read only here, so every initial event
+			// has been applied by now.
+			p.readyOnce.Do(func() { close(p.ready) })
+			synced = nil
 		case ev := <-p.events:
 			if err := apply(notifier, ev); err != nil {
 				return err

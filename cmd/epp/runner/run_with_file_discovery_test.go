@@ -309,7 +309,7 @@ func TestRunWithFileDiscovery_ListenerTakesPrecedenceOverPort(t *testing.T) {
 	endpointsPath := filepath.Join(dir, "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
 
-	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
   - name: file-discovery
@@ -332,7 +332,8 @@ schedulingProfiles:
 dataLayer:
   injectDefaults: false
   discovery:
-    pluginRef: file-discovery
+    endpoints:
+      pluginRef: file-discovery
   sources:
     - pluginRef: metrics-source
       extractors:
@@ -434,7 +435,7 @@ func TestRunWithFileDiscovery_LogsDataLayerError(t *testing.T) {
 
 	// injectDefaults: false with no sources makes dlRuntime.Configure fail
 	// with "data layer enabled but no data sources configured".
-	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
   - name: file-discovery
@@ -499,7 +500,7 @@ func TestRunWithFileDiscovery_LogsRunnableError(t *testing.T) {
 	endpointsPath := filepath.Join(dir, "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
 
-	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
   - name: file-discovery
@@ -522,7 +523,8 @@ schedulingProfiles:
 dataLayer:
   injectDefaults: false
   discovery:
-    pluginRef: file-discovery
+    endpoints:
+      pluginRef: file-discovery
   sources:
     - pluginRef: metrics-source
       extractors:
@@ -1091,7 +1093,7 @@ func (d *blockingDiscovery) Start(ctx context.Context, _ fwkdl.DiscoveryNotifier
 	return nil
 }
 
-func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool) (string, *blockingDiscovery, func()) {
+func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool, overrides ...func(*runserver.Options)) (string, *blockingDiscovery, func()) {
 	t.Helper()
 	const discType = "endpoints-api-blocking-discovery"
 	disc := &blockingDiscovery{readyDiscovery: &readyDiscovery{ready: make(chan struct{})}}
@@ -1109,6 +1111,9 @@ func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool) (s
 	opts.MetricsBindAddress = "127.0.0.1"
 	opts.MetricsPort = uint16(metricsPort) //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
 	opts.EnableEndpointsAPI = enableEndpointsAPI
+	for _, override := range overrides {
+		override(opts)
+	}
 	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:

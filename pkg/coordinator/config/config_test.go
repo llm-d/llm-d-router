@@ -71,6 +71,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"pipeline.worker_protocol", cfg.Pipeline.WorkerProtocol, "http"},
 		{"pipeline.worker_format", cfg.Pipeline.WorkerFormat, WorkerFormatPassthrough},
 		{"pipeline.max_step_reruns", cfg.Pipeline.MaxStepReruns, 0},
+		{"pipeline.decode_header_timeout", cfg.Pipeline.DecodeHeaderTimeout, time.Duration(0)},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -237,6 +238,56 @@ func TestLoadWorkerFormatErrors(t *testing.T) {
 	}
 }
 
+func TestLoadServerTimeoutErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		body   string
+		envKey string
+		envVal string
+	}{
+		{
+			name: "negative_drain_timeout",
+			body: "server:\n  drain_timeout: -10s\n",
+		},
+		{
+			name: "negative_shutdown_timeout",
+			body: "server:\n  shutdown_timeout: -10s\n",
+		},
+		{
+			name:   "negative_env_drain_timeout",
+			envKey: "COORDINATOR_SERVER_DRAIN_TIMEOUT",
+			envVal: "-10s",
+		},
+		{
+			name: "malformed_drain_timeout",
+			body: "server:\n  drain_timeout: 10sfoo\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.envKey != "" {
+				t.Setenv(tt.envKey, tt.envVal)
+			}
+			if _, err := Load(writeConfig(t, tt.body)); err == nil {
+				t.Fatal("Load() error = nil, want failure")
+			}
+		})
+	}
+}
+
+func TestLoadNullServerTimeouts(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "server:\n  drain_timeout: null\n  shutdown_timeout: null\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.DrainTimeout != 0 {
+		t.Errorf("drain timeout = %s, want 0s", cfg.Server.DrainTimeout)
+	}
+	if cfg.Server.ShutdownTimeout != 25*time.Second {
+		t.Errorf("shutdown timeout = %s, want 25s", cfg.Server.ShutdownTimeout)
+	}
+}
+
 func TestLoadDeprecatedWriteTimeout(t *testing.T) {
 	tests := []struct {
 		name string
@@ -344,6 +395,12 @@ func TestLoadEnvOverride(t *testing.T) {
 			envKey: "COORDINATOR_PIPELINE_MAX_STEP_RERUNS",
 			envVal: "2",
 			check:  func(c *Config) (any, any) { return c.Pipeline.MaxStepReruns, 2 },
+		},
+		{
+			name:   "decode_header_timeout",
+			envKey: "COORDINATOR_PIPELINE_DECODE_HEADER_TIMEOUT",
+			envVal: "20s",
+			check:  func(c *Config) (any, any) { return c.Pipeline.DecodeHeaderTimeout, 20 * time.Second },
 		},
 		{
 			name:   "metrics certificate path",

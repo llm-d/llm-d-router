@@ -549,7 +549,7 @@ func TestVLLMGRPC_FullMediaWithoutEncode(t *testing.T) {
 		require.Len(t, probeReq.GetMedia(), 2)
 		require.Equal(t, []byte("ipc-tensor-payload"), probeReq.GetMedia()[0].GetFeatures().GetKwargs())
 		require.Equal(t, []byte("raw-pixel-payload"), probeReq.GetMedia()[1].GetRawBytes())
-		require.Len(t, decodeReq.GetMedia(), 2, "decode-only passthrough must preserve MediaAll")
+		require.Len(t, decodeReq.GetMedia(), 2, "decode-only passthrough must preserve all media")
 		require.Equal(t, []byte("raw-pixel-payload"), decodeReq.GetMedia()[1].GetRawBytes())
 	})
 }
@@ -645,7 +645,6 @@ func TestVLLMGRPC_FrameSegmentsWithTransferParamsAllocationBudget(t *testing.T) 
 	prefillAllocs := testing.AllocsPerRun(100, func() {
 		segs, err := req.FrameSegments(vllmwire.LegOptions{
 			CapSingleToken:   true,
-			Media:            vllmwire.MediaAll,
 			KVTransferParams: nixlKV,
 		})
 		if err != nil || len(segs) == 0 {
@@ -654,7 +653,6 @@ func TestVLLMGRPC_FrameSegmentsWithTransferParamsAllocationBudget(t *testing.T) 
 	})
 	decodeAllocs := testing.AllocsPerRun(100, func() {
 		segs, err := req.FrameSegments(vllmwire.LegOptions{
-			Media:            vllmwire.MediaAll,
 			KVTransferParams: nixlKV,
 		})
 		if err != nil || len(segs) == 0 {

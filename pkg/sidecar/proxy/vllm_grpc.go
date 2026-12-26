@@ -110,7 +110,6 @@ func (s *Server) decoderOnlyVLLMGRPCRequest(w http.ResponseWriter, r *http.Reque
 		return r, false
 	}
 	segs, ok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
-		Media:            vllmwire.MediaAll,
 		KVTransferParams: params,
 	})
 	if !ok {
@@ -167,9 +166,7 @@ func (s *Server) prepareVLLMGRPCP2PSource(
 // rebuildSanitizedVLLMGRPCRequest clones r over a clean frame without client
 // transfer params when a decoder-only request bypasses P2P source pull.
 func (s *Server) rebuildSanitizedVLLMGRPCRequest(w http.ResponseWriter, r *http.Request, req *vllmwire.Request) (*http.Request, bool) {
-	segs, ok := s.buildLegSegmentsOrWriteError(w, r, req, vllmwire.LegOptions{
-		Media: vllmwire.MediaAll,
-	})
+	segs, ok := s.buildLegSegmentsOrWriteError(w, r, req, vllmwire.LegOptions{})
 	if !ok {
 		return r, false
 	}
@@ -467,7 +464,6 @@ func (l *vllmNIXLSerialLeg) preparePrefill(
 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
 		RequestID:        uuidStr,
 		CapSingleToken:   true,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   l.p2p.preparedPrompt,
 		KVTransferParams: prefillKV,
 		ECTransferParams: l.p2p.ecParams,
@@ -562,7 +558,6 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
 		RequestID:        uuidStr,
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   prepared,
 		KVTransferParams: kvParams,
 	})
@@ -659,7 +654,6 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 		psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   true,
-			Media:            vllmwire.MediaAll,
 			PreparedPrompt:   p2p.preparedPrompt,
 			KVTransferParams: prefillKV,
 			ECTransferParams: p2p.ecParams,
@@ -670,7 +664,6 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 		dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   false,
-			Media:            vllmwire.MediaAll,
 			KVTransferParams: decodeKV,
 		})
 		if !dok {
@@ -709,7 +702,6 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 
 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   true,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   p2p.preparedPrompt,
 		KVTransferParams: prefillKV,
 		ECTransferParams: p2p.ecParams,
@@ -719,7 +711,6 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 	}
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaAll,
 		KVTransferParams: decodeKV,
 	})
 	if !dok {
@@ -827,7 +818,6 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:        reqIDOverride,
 		CapSingleToken:   true,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   p2p.preparedPrompt,
 		KVTransferParams: prefillKV,
 		ECTransferParams: p2p.ecParams,
@@ -838,7 +828,6 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:        reqIDOverride,
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaAll,
 		KVTransferParams: decodeKV,
 	})
 	if !dok {
@@ -870,7 +859,6 @@ func (s *Server) decodeWithP2PSourceVLLMGRPC(w http.ResponseWriter, r *http.Requ
 
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   p2p.preparedPrompt,
 		KVTransferParams: decodeKV,
 		ECTransferParams: p2p.ecParams,
@@ -899,7 +887,6 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:        reqIDOverride,
 		CapSingleToken:   true,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   p2p.preparedPrompt,
 		ECTransferParams: p2p.ecParams,
 	})
@@ -909,7 +896,6 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:      reqIDOverride,
 		CapSingleToken: false,
-		Media:          vllmwire.MediaAll,
 	})
 	if !dok {
 		return
@@ -1016,7 +1002,6 @@ func (s *Server) fanoutVLLMEncoder(
 			CapSingleToken:        true,
 			RequestPromptTokenIDs: true,
 			RequestPromptMedia:    true,
-			Media:                 vllmwire.MediaAll,
 			ECTransferParams:      ecParams,
 		})
 		if err != nil {
@@ -1563,7 +1548,6 @@ func (s *Server) runVLLMGRPCPDPipeline(
 
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, pdRequest, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   p2p.preparedPrompt,
 		ECTransferParams: p2p.ecParams,
 	})

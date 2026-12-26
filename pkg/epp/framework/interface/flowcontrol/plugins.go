@@ -225,6 +225,19 @@ type RequiredStagesDetector interface {
 	RequiredStages() []string
 }
 
+// MetricsStalenessReporter is an optional interface for a SaturationDetector that treats endpoint
+// metrics older than a threshold as stale.
+//
+// The wait between a confirmed eviction and the next eviction decision covers the reported
+// threshold, to give Saturation time to reflect the freed capacity. A metrics source with a longer
+// scrape interval can still be stale when the wait ends. The threshold is read at startup, so it
+// must not change afterwards.
+type MetricsStalenessReporter interface {
+	// MetricsStalenessThreshold returns how old an endpoint's metrics can be before the detector
+	// treats them as stale, or zero when no threshold is known.
+	MetricsStalenessThreshold() time.Duration
+}
+
 // UsageLimitPolicy computes the usage limit of a priority band dynamically.
 //
 // The goal of this policy is to enable adaptive capacity management by gating lower-priority traffic

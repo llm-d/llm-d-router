@@ -381,4 +381,11 @@ jobs:
           chart_suffix: ${{ inputs.chart-suffix }}
           epp_image_repository: ${{ inputs.epp-image-name }}
 
+      - name: Build and Push Linked Chart
+        uses: ./.github/actions/helm-build-and-push
+        with:
+          chart_name: llm-d-router-linked
+          extra_tag: ${{ inputs.tag }}
+          chart_suffix: ${{ inputs.chart-suffix }}
+
 

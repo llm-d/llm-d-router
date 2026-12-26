@@ -21,6 +21,7 @@ import (
 
 	"github.com/vmihailenco/msgpack/v5"
 
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
@@ -31,7 +32,7 @@ var vllmWireSchema = eventWireSchema{
 	minimumRemovedFields: 2,
 	storedFields:         vllmBlockStoredFieldDecoders,
 	removedFields:        vllmBlockRemovedFieldDecoders,
-	storedEvent:          (*typedEventFields).blockStoredEvent,
+	storedEvent:          (*typedEventFields).vllmBlockStoredEvent,
 	skipUnknownTags:      true,
 }
 
@@ -70,10 +71,91 @@ func (v *VLLMAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, kv
 	}, nil
 }
 
+// cacheSaltBlockStoredEvent types the cache salt in extra_keys. Events with group_idx (vLLM v0.20.0+) report
+// multimodal items as tuples, so a bare string is the LoRA name, always first, or the cache salt.
+// Older events can report multimodal items as bare strings too and are left as they are.
+func (f *typedEventFields) cacheSaltBlockStoredEvent() *kvevents.BlockStoredEvent {
+	event := f.blockStoredEvent()
+	if event.GroupIdx == nil {
+		return event
+	}
+	for _, blockKeys := range event.ExtraKeys {
+		for i, key := range blockKeys {
+			salt, ok := key.(string)
+			if !ok || (i == 0 && event.LoraName != nil && salt == *event.LoraName) {
+				continue
+			}
+			blockKeys[i] = kvblock.CacheSaltKey(salt)
+		}
+	}
+	return event
+}
+
 func (v *VLLMAdapter) decodeVLLMEvent(payload []byte) (kvevents.GenericEvent, error) {
 	event, err := decodeVLLMEvent(payload)
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal event payload: %w", err)
 	}
 	return event, nil
+}
+
+// vllmBlockStoredEvent builds a BlockStored event and applies vLLM's
+// lookahead hashing. With EAGLE or MTP and prefix caching, vLLM hashes each
+// block over its tokens and the token after it, and reports that token in
+// lookahead_token_ids. Such a block is the same window as an SGLang bigram
+// page, so the event carries the token after the last block as its
+// LookaheadToken and is indexed under bigram keys. Lookahead the router cannot
+// model marks the event unsupported, so it is skipped instead of indexed under
+// plain keys that alias blocks with different next tokens.
+func (f *typedEventFields) vllmBlockStoredEvent() *kvevents.BlockStoredEvent {
+	event := f.cacheSaltBlockStoredEvent()
+	if f.lookaheadTokenIDs == nil {
+		return event
+	}
+	token, ok := vllmLookaheadToken(f.lookaheadTokenIDs, event.Tokens, event.BlockSize, len(event.BlockHashes))
+	switch {
+	case !ok:
+		event.UnsupportedLookahead = true
+	case token != nil:
+		event.LookaheadToken = token
+		event.LookaheadHashed = true
+	}
+	return event
+}
+
+// vllmLookaheadToken returns the token after the last block when every block
+// was hashed over exactly one lookahead token, or nil when none was. It
+// reports false for lookahead it cannot represent: a list count that differs
+// from the block count, more than one token per block, a mix of lengths, or,
+// on a dense event, a lookahead token that is not the first token of the next
+// block.
+func vllmLookaheadToken(lists [][]uint32, tokens []uint32, blockSize, numBlocks int) (*uint32, bool) {
+	if len(lists) != numBlocks {
+		return nil, false
+	}
+	empty := 0
+	for _, l := range lists {
+		switch len(l) {
+		case 0:
+			empty++
+		case 1:
+		default:
+			return nil, false
+		}
+	}
+	if empty == len(lists) {
+		return nil, true
+	}
+	if empty > 0 {
+		return nil, false
+	}
+	if blockSize > 0 && len(tokens) == numBlocks*blockSize {
+		for i := range numBlocks - 1 {
+			if lists[i][0] != tokens[(i+1)*blockSize] {
+				return nil, false
+			}
+		}
+	}
+	token := lists[numBlocks-1][0]
+	return &token, true
 }

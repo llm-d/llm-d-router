@@ -229,7 +229,8 @@ func WithReadinessCheck(check func() error) Option {
 // server.loopback.frontend_addr. Callers must pass it when server.loopback
 // uses an in-process gateway client, because an in-process gateway rewrites
 // the destination to a worker pod. Server passes rt directly to the frontend
-// proxy, so the caller owns pooling, timeouts, and trace propagation.
+// proxy, so the caller owns pooling, timeouts, and trace propagation. The
+// frontend check of /readyz does not use rt.
 func WithFrontendTransport(rt http.RoundTripper) Option {
 	return func(s *Server) {
 		s.frontendTransport = rt
@@ -342,6 +343,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 			frontendTransport = gwClient.Transport()
 		}
 		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, frontendTransport)
+		s.readinessChecks = append(s.readinessChecks, newFrontendReadiness(cfg.Loopback, frontendReadinessTimeout).Ready)
 	}
 
 	r := chi.NewRouter()

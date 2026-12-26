@@ -782,6 +782,63 @@ func TestDetector_TokenSaturationClamped(t *testing.T) {
 	}
 }
 
+func TestDetector_Filter_FailOpenCounter(t *testing.T) {
+	eppmetrics.Register()
+	for _, mode := range []concurrencyMode{modeRequests, modeTokens, modeHybrid} {
+		t.Run(string(mode), func(t *testing.T) {
+			cfg := config{mode: mode, maxConcurrency: 2, maxTokenConcurrency: 100}
+			d := newDetector(t.Name(), cfg, logr.Discard())
+			reg := newLocalRegistry()
+			a := newStubSchedulingEndpoint(reg, "a")
+			b := newStubSchedulingEndpoint(reg, "b")
+			for _, ep := range []*liveSchedulingEndpoint{a, b} {
+				reg.update(ep.id, func(load *attrconcurrency.InFlightLoad) {
+					load.Requests = 2
+					load.Tokens = 90
+				})
+				ep.incomingTokens = 11
+			}
+
+			// The registry survives repeated test runs.
+			start := failOpenCount(t, t.Name())
+			ctx := t.Context()
+			require.Empty(t, d.Filter(ctx, nil, nil))
+			require.Empty(t, d.Filter(ctx, nil, []fwksched.Endpoint{nil}))
+			clean := newStubSchedulingEndpoint(reg, cleanEndpoint)
+			require.Len(t, d.Filter(ctx, nil, []fwksched.Endpoint{a, clean}), 1)
+			cfg.failClosed = true
+			closed := newDetector(t.Name(), cfg, logr.Discard())
+			require.Empty(t, closed.Filter(ctx, nil, []fwksched.Endpoint{a, b}))
+			require.Equal(t, start, failOpenCount(t, t.Name()))
+
+			require.Len(t, d.Filter(ctx, nil, []fwksched.Endpoint{a, nil, b}), 2)
+			require.Equal(t, start+1, failOpenCount(t, t.Name()))
+			require.Len(t, d.Filter(ctx, nil, []fwksched.Endpoint{a, b}), 2)
+			require.Equal(t, start+2, failOpenCount(t, t.Name()))
+		})
+	}
+}
+
+func failOpenCount(t *testing.T, detectorName string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != "llm_d_epp_concurrency_detector_filter_fail_open_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := m.GetLabel()
+			require.Len(t, labels, 1)
+			require.Equal(t, "detector", labels[0].GetName())
+			if labels[0].GetValue() == detectorName {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
 // TestDetector_TokenFilter verifies Filter behavior in token mode.
 func TestDetector_TokenFilter(t *testing.T) {
 	t.Parallel()

@@ -35,9 +35,9 @@ layer may serve the request from any of them.
   decode request's `remote_prefiller` from it. The prefill pod's serving address,
   `x-llm-d-prefiller-host-port`, is the `disagg-profile-handler`'s output and is not
   written here.
-- The decision for the request (`P2PSourceDecision`: the `outcome` and `endpoint_role` of
-  `llm_d_epp_p2p_source_decisions_total`) as a request attribute, read by a
-  `prefix-cache-affinity-filter` whose `p2pSourceProducerName` names this instance.
+- The `P2PSourceDecision` request attribute carries the outcome, endpoint role, prefix match key
+  and predicted pull length. Prefix outcome metrics use it to attribute recovery. A paired
+  `prefix-cache-affinity-filter` uses it to report the joint decision.
 
 A P2P tier port is `p2pConnectorPort` plus the endpoint's data parallel rank, the
 position of its port in the pool's target ports. See
@@ -233,8 +233,9 @@ For cache-aware prefill-work routing, follow the
 
 ## Metrics
 
-- `llm_d_epp_p2p_source_decisions_total`: one decision per request, labelled by `endpoint_role` and `outcome`
-  (`pulled`, `self`, `below-floor`, `declined`, and the cases that leave no decision to make).
+- `llm_d_epp_p2p_source_decisions_total` counts decisions by `endpoint_role` and `outcome`.
+  A peer with no advantage reports `no-lead`. A positive advantage smaller than
+  `minCachedTokenDelta` reports `below-floor`.
 - `llm_d_epp_p2p_source_predicted_pulled_tokens`: prompt tokens the selected source holds beyond
   the computing endpoint, per request sent to pull.
 - `llm_d_epp_p2p_source_unpulled_tokens`: the same gap, per request the producer did not send to

@@ -212,6 +212,9 @@ type PipelineConfig struct {
 	// KVConnectorParams configures KVConnector; the connector decodes it, so
 	// unknown keys fail the pipeline build at startup.
 	KVConnectorParams map[string]any `mapstructure:"kv_connector_params"`
+	// DecodeHeaderTimeout bounds the wait for the response headers of an HTTP
+	// decode call that streams its reply. Zero leaves it to gateway.timeout.
+	DecodeHeaderTimeout time.Duration `mapstructure:"decode_header_timeout"`
 	// UseOpenAIFormat maps true to WorkerFormatPassthrough and false to
 	// WorkerFormatTokens.
 	//
@@ -324,6 +327,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("pipeline.force_stream_buffer_size", "")
 	v.SetDefault("pipeline.force_stream_max_request_size", "")
 	v.SetDefault("pipeline.force_stream_delivery", "")
+	v.SetDefault("pipeline.decode_header_timeout", 0)
 	v.SetDefault("pipeline.max_step_reruns", 0)
 
 	if err := v.ReadInConfig(); err != nil {
@@ -345,6 +349,13 @@ func Load(path string) (*Config, error) {
 	}
 	if v.IsSet("server.write_timeout") {
 		cfg.DeprecatedKeys = append(cfg.DeprecatedKeys, "server.write_timeout")
+	}
+
+	if cfg.Server.DrainTimeout < 0 {
+		return nil, fmt.Errorf("server.drain_timeout must be non-negative, got %s", cfg.Server.DrainTimeout)
+	}
+	if cfg.Server.ShutdownTimeout < 0 {
+		return nil, fmt.Errorf("server.shutdown_timeout must be non-negative, got %s", cfg.Server.ShutdownTimeout)
 	}
 
 	if cfg.Gateway.AuthSecretEnv != "" && cfg.Gateway.AuthSecretFile != "" {

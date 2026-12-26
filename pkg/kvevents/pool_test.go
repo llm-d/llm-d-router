@@ -401,6 +401,101 @@ func TestProcessRawMessage_FallsBackToTopicEndpoint(t *testing.T) {
 	assert.Equal(t, "10.0.0.1:8000", result[keys[0]][0].PodIdentifier)
 }
 
+// topicPodAdapter returns the pod and model of a "kv@<pod>@<model>" topic and
+// stores one block, keyed by the payload's first byte, per message.
+type topicPodAdapter struct{}
+
+func (topicPodAdapter) ParseMessage(msg *RawMessage) (string, string, EventBatch, error) {
+	parts := strings.SplitN(msg.Topic, "@", 3)
+	return parts[1], parts[2], EventBatch{
+		Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes: []uint64{uint64(msg.Payload[0])},
+				Tokens:      makeTokens(16),
+			},
+		},
+	}, nil
+}
+
+func (topicPodAdapter) ShardingKey(*RawMessage) string {
+	return ""
+}
+
+func TestProcessRawMessage_DropsTopicNamingAnotherPod(t *testing.T) {
+	for _, tc := range []struct {
+		name, topicPod, source, wantPod string
+	}{
+		{"same endpoint", "10.0.0.1:8000", "10.0.0.1:8000", "10.0.0.1:8000"},
+		{"data-parallel rank on its own port", "10.0.0.1:8000", "10.0.0.1:8003", "10.0.0.1:8003"},
+		{"host without port", "10.0.0.1", "10.0.0.1:8000", "10.0.0.1:8000"},
+		{"no pod", "", "10.0.0.1:8000", "10.0.0.1:8000"},
+		{"IPv6 rank on its own port", "fd00::1:8000", "fd00::1:8001", "fd00::1:8001"},
+		{"IPv6 host without port", "fd00::1", "fd00::1:8000", "fd00::1:8000"},
+		{"IPv6 host without port ending in groups", "fd00::1:2", "fd00::1:2:8000", "fd00::1:2:8000"},
+		{"bracketed IPv6", "[fd00::1]:8000", "fd00::1:8000", "fd00::1:8000"},
+		{"bracketed IPv6 without port", "[fd00::1]", "fd00::1:8000", "fd00::1:8000"},
+		{"IPv6 written another way", "fd00:0:0::1:8000", "fd00::1:8000", "fd00::1:8000"},
+		{"pod name", "vllm-0", "10.0.0.1:8000", "10.0.0.1:8000"},
+		{"pod name with port", "vllm-0:8000", "10.0.0.1:8000", "10.0.0.1:8000"},
+		{"dialed by name", "10.0.0.2:8000", "vllm-0.vllm:8000", "vllm-0.vllm:8000"},
+		{"bound socket", "10.0.0.2:8000", "", "10.0.0.2:8000"},
+		{"another pod", "10.0.0.2:8000", "10.0.0.1:8000", ""},
+		{"another pod without port", "10.0.0.2", "10.0.0.1:8000", ""},
+		{"another IPv6 pod", "fd00::2:8000", "fd00::1:8000", ""},
+		{"another IPv6 host without port", "fd00::2", "fd00::1:8000", ""},
+		{"another IPv6 host without port ending in groups", "fd00::2:3", "fd00::1:2:8000", ""},
+		{"bracketed IPv6 of another pod", "[fd00::2]:8000", "fd00::1:8000", ""},
+		{"bracketed IPv6 of another pod without port", "[fd00::2]", "fd00::1:8000", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			pool, idx, tokenProcessor := newTestPool(t, 16)
+			pool.adapter = topicPodAdapter{}
+			const subscriber = "default/pod-a"
+			t.Cleanup(func() { metrics.CleanupSubscriber(subscriber) })
+			dropped := counterVecValue(t, metrics.EventsDropped, subscriber, "topic_pod_mismatch")
+
+			pool.processRawMessage(ctx, &RawMessage{
+				Topic:          "kv@" + tc.topicPod + "@test-model",
+				Payload:        []byte{1},
+				SourceEndpoint: tc.source,
+				PodIdentifier:  subscriber,
+			})
+
+			keys, err := tokenProcessor.TokensToKVBlockKeys(
+				kvblock.EmptyBlockHash, makeTokens(16), "test-model", nil)
+			require.NoError(t, err)
+			result, err := idx.Lookup(ctx, keys, nil)
+			require.NoError(t, err)
+			if tc.wantPod == "" {
+				assert.Empty(t, result[keys[0]])
+				assert.Equal(t, dropped+1, counterVecValue(t, metrics.EventsDropped, subscriber, "topic_pod_mismatch"))
+				return
+			}
+			require.Len(t, result[keys[0]], 1)
+			assert.Equal(t, tc.wantPod, result[keys[0]][0].PodIdentifier)
+			assert.Equal(t, dropped, counterVecValue(t, metrics.EventsDropped, subscriber, "topic_pod_mismatch"))
+		})
+	}
+
+	// Without a subscriber-bound PodIdentifier the drop is counted under
+	// "unknown", as a decode failure is.
+	t.Run("no pod identifier", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, _, _ := newTestPool(t, 16)
+		pool.adapter = topicPodAdapter{}
+		dropped := counterVecValue(t, metrics.EventsDropped, "unknown", "topic_pod_mismatch")
+
+		pool.processRawMessage(ctx, &RawMessage{
+			Topic:          "kv@10.0.0.2:8000@test-model",
+			Payload:        []byte{1},
+			SourceEndpoint: "10.0.0.1:8000",
+		})
+
+		assert.Equal(t, dropped+1, counterVecValue(t, metrics.EventsDropped, "unknown", "topic_pod_mismatch"))
+	})
+}
+
 // TestCanonicalWritePath_FallbackLegacy verifies that when BlockSize equals
 // the engine block size, the pool takes the 1:1 path: engine keys are passed
 // directly to Index.Add with 1:1 mapping.
@@ -2386,6 +2481,49 @@ func TestAllBlocksCleared_Dispatch(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, result[ck], 1, "only the surviving pod should remain on key %s", ck)
 		assert.Equal(t, "pod-kept", result[ck][0].PodIdentifier)
+	}
+}
+
+// TestAllBlocksCleared_NamedTier verifies AllBlocksCleared with a device tier
+// drops the pod's entries and reference counts on that tier and keeps both on
+// its other tiers.
+func TestAllBlocksCleared_NamedTier(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 16)
+	tokens := makeTokens(64)
+	engineKeys := makeEngineKeys(4, 700)
+	canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+
+	store := func(tier string) GenericEvent {
+		return &BlockStoredEvent{BlockHashes: engineKeys, Tokens: tokens, DeviceTier: tier}
+	}
+	remove := func(tier string) GenericEvent {
+		return &BlockRemovedEvent{BlockHashes: engineKeys, DeviceTier: tier}
+	}
+	steps := []struct {
+		name   string
+		events []GenericEvent
+		want   []string // tiers holding every block
+	}{
+		{"duplicate stores on two tiers", []GenericEvent{store("GPU"), store("GPU"), store("CPU"), store("CPU")}, []string{"gpu", "cpu"}},
+		{"clear of one tier", []GenericEvent{&AllBlocksClearedEvent{DeviceTier: "GPU"}}, []string{"cpu"}},
+		{"store on the cleared tier", []GenericEvent{store("GPU")}, []string{"gpu", "cpu"}},
+		{"one remove on the cleared tier", []GenericEvent{remove("GPU")}, []string{"cpu"}},
+		{"first of two removes on the kept tier", []GenericEvent{remove("CPU")}, []string{"cpu"}},
+		{"second remove on the kept tier", []GenericEvent{remove("CPU")}, nil},
+	}
+	for _, step := range steps {
+		pool.processEventBatch(ctx, &EventBatch{Events: step.events}, "pod-a", "test-model")
+		for _, ck := range canonicalKeys {
+			result, err := idx.Lookup(ctx, []kvblock.BlockHash{ck}, nil)
+			require.NoError(t, err)
+			var tiers []string
+			for _, entry := range result[ck] {
+				tiers = append(tiers, entry.DeviceTier)
+			}
+			require.ElementsMatch(t, step.want, tiers, "%s: key %s", step.name, ck)
+		}
 	}
 }
 

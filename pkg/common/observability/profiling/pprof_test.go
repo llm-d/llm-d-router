@@ -1,5 +1,4 @@
 /*
-Copyright 2025 The Kubernetes Authors.
 Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,9 +14,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package v1alpha1 contains API Schema definitions for the
-// llm-d.ai API group.
-//
-// +kubebuilder:object:generate=true
-// +groupName=llm-d.ai
-package v1alpha1
+package profiling
+
+import (
+	"runtime"
+	"testing"
+)
+
+func TestPprofHandlersKeepsMutexProfileFraction(t *testing.T) {
+	previous := runtime.SetMutexProfileFraction(5)
+	t.Cleanup(func() { runtime.SetMutexProfileFraction(previous) })
+
+	if _, ok := PprofHandlers()["/debug/pprof/mutex"]; !ok {
+		t.Error("PprofHandlers() does not serve /debug/pprof/mutex")
+	}
+	if got := runtime.SetMutexProfileFraction(-1); got != 5 {
+		t.Errorf("mutex profile fraction after PprofHandlers() = %d, want 5", got)
+	}
+}

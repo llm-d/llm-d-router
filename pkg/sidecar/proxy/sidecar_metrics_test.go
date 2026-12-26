@@ -722,7 +722,7 @@ func TestSidecarTraceLogPrivacy(t *testing.T) {
 					s.decodeWithP2PSource(rw, r, p2pRouting{source: &kvSource{kvRequestID: "request", p2pPeer: p2pPeer{host: "peer", port: 8000}}})
 				case "mooncake":
 					s.mooncakeEngineIDs.Add(prefillURL.Host, map[string]string{"0": "engine"})
-					s.handleMooncake(rw, r, prefillURL.Host, reqcommon.APITypeChatCompletions)
+					s.handleMooncake(rw, r, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
 				case "sglang":
 					s.handleSGLang(rw, r, prefillURL.Host)
 				case "shared":
@@ -949,7 +949,7 @@ func TestSidecarJSONErrorLogPrivacy(t *testing.T) {
 					s.handleECNIXL(rw, r, "", []string{upstreamURL.Host}, p2pRouting{}, reqcommon.APITypeChatCompletions)
 					wantCode = http.StatusBadGateway
 				case "bootstrap":
-					s.handleMooncake(rw, r, upstreamURL.Host, reqcommon.APITypeChatCompletions)
+					s.handleMooncake(rw, r, upstreamURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
 					wantCode = http.StatusBadGateway
 				}
 				require.Equal(t, wantCode, rw.Code, rw.Body.String())

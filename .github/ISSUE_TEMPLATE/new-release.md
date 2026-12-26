@@ -169,6 +169,7 @@ Use the following steps to announce the release.
    ### Helm Charts (OCI)
    * Standalone Chart: oci://ghcr.io/llm-d/charts/llm-d-router-standalone (version ${VERSION})
    * Gateway Chart: oci://ghcr.io/llm-d/charts/llm-d-router-gateway (version ${VERSION})
+   * Linked Chart: oci://ghcr.io/llm-d/charts/llm-d-router-linked (version ${VERSION})
 
    ### Release Notes
    For more details, please see the GitHub release notes: https://github.com/llm-d/llm-d-router/releases/tag/${VERSION}

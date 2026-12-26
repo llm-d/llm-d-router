@@ -137,6 +137,9 @@ func SetupPeerDiscovery(mgr ctrl.Manager, handle fwkplugin.Handle, rawConfig *co
 	}
 
 	peerStore := statesync.NewMemoryPeerStore()
+	if self, ok := disc.(fwkdl.SelfIdentifier); ok {
+		peerStore.SetSelfID(self.SelfID())
+	}
 	connectPeerStore(handle, peerStore, logger, extraSyncers...)
 	notifier := fwkdl.NewPeerNotifier(peerStore)
 	return mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {

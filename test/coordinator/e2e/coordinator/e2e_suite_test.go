@@ -20,7 +20,9 @@ limitations under the License.
 // scheduling profile named by each request's x-llm-d-epp-profile header, behind a
 // standalone gateway routing on that same header, and the coordinator deployed
 // as a pod. The gateway is a hand-rolled Envoy, or agentgateway with
-// E2E_GATEWAY=agentgateway. No Istio, no Gateway/HTTPRoute CRDs.
+// E2E_GATEWAY=agentgateway. With E2E_GATEWAY=router, one cmd/router pod runs
+// the pipeline and the EPP engine in place of the gateway, the EPP, and the
+// coordinator. No Istio, no Gateway/HTTPRoute CRDs.
 package coordinate2e
 
 import (
@@ -98,11 +100,17 @@ const (
 	// Service used instead of the Envoy manifests when E2E_GATEWAY=agentgateway.
 	agentgatewayManifest = "../../../e2e/artifacts/environments/dev/coordinator-e2e-infra/agentgateway.yaml"
 
+	// routerManifest holds the cmd/router Deployment and Service used when
+	// E2E_GATEWAY=router.
+	routerManifest = "../../../e2e/artifacts/environments/dev/coordinator-e2e-infra/router.yaml"
+
 	crdGIEPath = "../../../e2e/artifacts/components/crds-gie"
 
-	// E2E_GATEWAY values; each is also the gateway's Service name.
+	// E2E_GATEWAY values; each is also the gateway's Service name. The router
+	// Deployment, container, and ServiceAccount share the gatewayRouter name.
 	gatewayEnvoy        = "envoy"
 	gatewayAgentgateway = "agentgateway"
+	gatewayRouter       = "router"
 )
 
 var (
@@ -118,7 +126,7 @@ var (
 	// the eppConfigLeastBusy (encode, decode) and eppConfigPrefill configs.
 	threeEPP = env.GetEnvString("E2E_EPP_TOPOLOGY", "single", ginkgo.GinkgoLogr) == "3epp"
 
-	// gatewayKind selects the gateway in front of the coordinator and EPP.
+	// gatewayKind is the E2E_GATEWAY topology described in the package doc.
 	gatewayKind = env.GetEnvString("E2E_GATEWAY", gatewayEnvoy, ginkgo.GinkgoLogr)
 
 	containerRuntime = env.GetEnvString("CONTAINER_RUNTIME", "docker", ginkgo.GinkgoLogr)
@@ -127,6 +135,7 @@ var (
 	vllmRenderImage  = env.GetEnvString("VLLM_RENDER_IMAGE", vllmSimImage, ginkgo.GinkgoLogr)
 	vllmRenderPort   = env.GetEnvString("VLLM_RENDER_PORT", "8082", ginkgo.GinkgoLogr)
 	coordinatorImage = env.GetEnvString("COORDINATOR_IMAGE", "", ginkgo.GinkgoLogr)
+	routerImage      = env.GetEnvString("ROUTER_IMAGE", "", ginkgo.GinkgoLogr)
 	modelName        = env.GetEnvString("MODEL_NAME", "Qwen/Qwen3-VL-2B-Instruct", ginkgo.GinkgoLogr)
 
 	numProcesses = env.GetEnvInt("E2E_NUM_PROCS", 1, ginkgo.GinkgoLogr)
@@ -192,11 +201,15 @@ func TestCoordinatorE2E(t *testing.T) {
 // the single renderer in baseNsName that each process's coordinator reaches
 // cross-namespace. Every other process only needs its own client.
 var _ = ginkgo.SynchronizedBeforeSuite(func() {
-	gomega.Expect(gatewayKind).To(gomega.BeElementOf(gatewayEnvoy, gatewayAgentgateway),
-		"E2E_GATEWAY must be "+gatewayEnvoy+" or "+gatewayAgentgateway)
-	gomega.Expect(threeEPP && gatewayKind == gatewayAgentgateway).To(gomega.BeFalse(),
-		"the 3-EPP per-role check parses Envoy access logs; run E2E_EPP_TOPOLOGY=3epp with E2E_GATEWAY=envoy")
-	gomega.Expect(coordinatorImage).NotTo(gomega.BeEmpty(), "COORDINATOR_IMAGE must be set")
+	gomega.Expect(gatewayKind).To(gomega.BeElementOf(gatewayEnvoy, gatewayAgentgateway, gatewayRouter),
+		"E2E_GATEWAY must be "+gatewayEnvoy+", "+gatewayAgentgateway+" or "+gatewayRouter)
+	gomega.Expect(threeEPP && gatewayKind != gatewayEnvoy).To(gomega.BeFalse(),
+		"E2E_EPP_TOPOLOGY=3epp needs E2E_GATEWAY=envoy: the router runs one engine, and the per-role check parses Envoy access logs")
+	if gatewayKind == gatewayRouter {
+		gomega.Expect(routerImage).NotTo(gomega.BeEmpty(), "ROUTER_IMAGE must be set")
+	} else {
+		gomega.Expect(coordinatorImage).NotTo(gomega.BeEmpty(), "COORDINATOR_IMAGE must be set")
+	}
 
 	testutils.RequireParallelProcessesMatch(numProcesses)
 
@@ -311,6 +324,9 @@ func setupK8sCluster() {
 	gomega.Eventually(session).WithTimeout(600 * time.Second).Should(gexec.Exit(0))
 
 	images := []string{vllmSimImage, eppImage, coordinatorImage}
+	if gatewayKind == gatewayRouter {
+		images = []string{vllmSimImage, routerImage}
+	}
 	if vllmRenderImage != vllmSimImage {
 		images = append(images, vllmRenderImage)
 	}

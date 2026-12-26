@@ -1767,3 +1767,19 @@ func TestDeleteSchedulerAttemptsEndpoint_EmptyLabelsKeepSharedSeries(t *testing.
 
 	require.Equal(t, 2, promtestutil.CollectAndCount(llmdSchedulerAttemptsTotal))
 }
+
+// TestFlowControlOldestQueuedRequestAge: Record sets a band's gauge in seconds, Delete removes only that band's, and
+// Reset removes the rest.
+func TestFlowControlOldestQueuedRequestAge(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	RecordFlowControlOldestQueuedRequestAge("60", "pool", 1500*time.Millisecond)
+	RecordFlowControlOldestQueuedRequestAge("0", "pool", time.Second)
+	DeleteFlowControlOldestQueuedRequestAge("0", "pool")
+
+	require.Equal(t, 1, promtestutil.CollectAndCount(llmdFlowControlOldestQueuedRequestAge), "only band 60 is left")
+	require.Equal(t, 1.5, promtestutil.ToFloat64(llmdFlowControlOldestQueuedRequestAge.WithLabelValues("60", "pool")))
+
+	Reset()
+	require.Zero(t, promtestutil.CollectAndCount(llmdFlowControlOldestQueuedRequestAge))
+}

@@ -180,7 +180,10 @@ func (p *dataProducer) snapshotState() prefixIndexState {
 
 // Produces returns the data produced by the plugin.
 func (p *dataProducer) Produces() map[plugin.DataKey]any {
-	out := map[plugin.DataKey]any{p.dk: attrprefix.PrefixCacheMatchInfo{}}
+	out := map[plugin.DataKey]any{
+		p.dk: attrprefix.PrefixCacheMatchInfo{},
+		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
+	}
 	if p.syncCrossReplicaState {
 		out[p.syncHashDK] = attrprefix.PrefixHashSet{}
 	}
@@ -750,12 +753,20 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 			bestAvailable = state.BestAvailableCachedTokens
 		}
 		modality, _ := mmobs.Summary(request)
-		prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prefixmetrics.Prediction{
+		prediction := prefixmetrics.Prediction{
 			Selected:      selected,
 			BestPredicted: bestPredicted,
 			BestAvailable: bestAvailable,
 			PromptTokens:  request.Body.TokenizedRequest.TokenCount(),
-		})
+		}
+		prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prediction)
+		o := prefixmetrics.Outcome{Prediction: prediction, BlockSize: blockSize}
+		if bestPredicted < bestAvailable {
+			for id, tokens := range state.PredictedCachedTokens {
+				o.AddHolder(datalayer.ID(id), tokens)
+			}
+		}
+		request.PutAttribute(prefixmetrics.OutcomeKey(p.typedName.Name), o)
 	}
 	return nil
 }

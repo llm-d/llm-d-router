@@ -37,6 +37,7 @@ type windowSlot struct {
 // live. Trimmed elements stay in front of start until compaction moves the live
 // tail to the front, so trimming is amortized constant per element.
 type endpointWindow struct {
+	mu    sync.Mutex // guards the fields below; held by the caller of each method
 	slots []windowSlot
 	start int
 	// total is the hash count of live content slots.
@@ -53,9 +54,12 @@ type endpointWindow struct {
 //
 // A stored prompt is never modified. record and replace store a fresh copy,
 // and eviction, compaction, and removal change only the outer slice. keySet
-// and sequenced rely on this to read prompts after releasing mu.
+// and sequenced rely on this to read prompts after releasing the window's lock.
 type recentWindow struct {
-	mu      sync.Mutex
+	// mu guards pending and minBase, and is taken before endpointWindow.mu.
+	// sequenced and keySet release it before they copy a window. The methods
+	// that append hold it until they are done; see forget.
+	mu      sync.RWMutex
 	pending map[string]*endpointWindow
 	minBase uint64
 	max     int
@@ -81,6 +85,16 @@ func (w *recentWindow) record(endpointID string, hashes []blockHash) []uint64 {
 		return nil
 	}
 	cp := w.headCopy(hashes)
+	w.mu.RLock()
+	if buf := w.pending[endpointID]; buf != nil {
+		buf.mu.Lock()
+		buf.push(cp, w.max)
+		buf.mu.Unlock()
+		w.mu.RUnlock()
+		return cp
+	}
+	w.mu.RUnlock()
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -89,9 +103,9 @@ func (w *recentWindow) record(endpointID string, hashes []blockHash) []uint64 {
 		buf = &endpointWindow{base: w.minBase}
 		w.pending[endpointID] = buf
 	}
-	buf.slots = append(buf.slots, windowSlot{hashes: cp})
-	buf.total += len(cp)
-	buf.trim(w.max)
+	buf.mu.Lock()
+	defer buf.mu.Unlock()
+	buf.push(cp, w.max)
 	return cp
 }
 
@@ -104,13 +118,15 @@ func (w *recentWindow) replace(endpointID string, entry []uint64, hashes []block
 	if len(entry) == 0 || len(hashes) == 0 {
 		return
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 
 	buf := w.pending[endpointID]
 	if buf == nil {
 		return
 	}
+	buf.mu.Lock()
+	defer buf.mu.Unlock()
 	for j := len(buf.slots) - 1; j >= buf.start; j-- {
 		slot := &buf.slots[j]
 		if slot.drop || len(slot.hashes) == 0 || &slot.hashes[0] != &entry[0] {
@@ -123,9 +139,7 @@ func (w *recentWindow) replace(endpointID string, entry []uint64, hashes []block
 		if j > buf.start {
 			buf.slots = append(buf.slots, windowSlot{drop: true, dropGen: gen})
 		}
-		buf.slots = append(buf.slots, windowSlot{hashes: cp})
-		buf.total += len(cp)
-		buf.trim(w.max)
+		buf.push(cp, w.max)
 		return
 	}
 }
@@ -145,14 +159,17 @@ func (w *recentWindow) headCopy(hashes []blockHash) []uint64 {
 
 // sequenced is the value incremental replication publishes for endpointID.
 func (w *recentWindow) sequenced(endpointID string) *attrprefix.PrefixHashSet {
-	w.mu.Lock()
+	w.mu.RLock()
+	buf := w.pending[endpointID]
+	w.mu.RUnlock()
 	var base uint64
 	var slots []windowSlot
-	if buf := w.pending[endpointID]; buf != nil {
+	if buf != nil {
+		buf.mu.Lock()
 		base = buf.base
 		slots = slices.Clone(buf.slots[buf.start:])
+		buf.mu.Unlock()
 	}
-	w.mu.Unlock()
 	if len(slots) == 0 {
 		return &attrprefix.PrefixHashSet{Base: base}
 	}
@@ -174,20 +191,23 @@ func (w *recentWindow) sequenced(endpointID string) *attrprefix.PrefixHashSet {
 // keySet returns the promptKey of each live content slot buffered for
 // endpointID, encoding through scratch and returning the grown buffer for
 // reuse. The caller owns the map. It is nil when the endpoint has no prompts.
-// Only the outer slice is copied under mu, so encoding does not block other
-// endpoints.
+// Only the outer slice is copied under the window's lock, so encoding does not
+// block records of the same endpoint.
 func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]struct{}, []byte) {
-	w.mu.Lock()
+	w.mu.RLock()
+	buf := w.pending[endpointID]
+	w.mu.RUnlock()
 	var prompts [][]uint64
-	if buf := w.pending[endpointID]; buf != nil {
+	if buf != nil {
+		buf.mu.Lock()
 		prompts = make([][]uint64, 0, len(buf.slots)-buf.start)
 		for _, slot := range buf.slots[buf.start:] {
 			if !withdrawnSlot(slot) {
 				prompts = append(prompts, slot.hashes)
 			}
 		}
+		buf.mu.Unlock()
 	}
-	w.mu.Unlock()
 	if len(prompts) == 0 {
 		return nil, scratch
 	}
@@ -211,6 +231,8 @@ func (w *recentWindow) forget(endpointID string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if buf := w.pending[endpointID]; buf != nil {
+		// The methods that append hold mu until they are done, so this tip is
+		// final and reading it needs no window lock.
 		w.minBase = max(w.minBase, buf.base+clamp.Uint64(len(buf.slots)-buf.start))
 		delete(w.pending, endpointID)
 	}
@@ -227,12 +249,14 @@ func (w *recentWindow) removePrompt(endpointID string, hashes []blockHash) {
 	if len(prompt) > w.max {
 		prompt = prompt[:w.max]
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 	buf := w.pending[endpointID]
 	if buf == nil {
 		return
 	}
+	buf.mu.Lock()
+	defer buf.mu.Unlock()
 	matched := false
 	leading := true
 	end := len(buf.slots)
@@ -269,6 +293,13 @@ func equalHashes(stored []uint64, prompt []blockHash) bool {
 		}
 	}
 	return true
+}
+
+// push appends prompt as the newest slot, then trims.
+func (e *endpointWindow) push(prompt []uint64, max int) {
+	e.slots = append(e.slots, windowSlot{hashes: prompt})
+	e.total += len(prompt)
+	e.trim(max)
 }
 
 // trim drops the oldest slots until the hash count and the slot count are each

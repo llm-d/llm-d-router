@@ -1431,6 +1431,61 @@ func globalCapacityUtilizationGauge(t *testing.T, family string) float64 {
 	return -1
 }
 
+// TestFlowControlOldestQueuedRequestAge verifies the gauge for a request the ordering policy keeps passing over:
+// under slo-deadline ordering a request without an SLO header stays queued while later requests that carry one
+// dispatch.
+//
+// Not parallel: the gauge is keyed by (priority, inference_pool), which every harness in this package shares.
+func TestFlowControlOldestQueuedRequestAge(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+
+	sloPlugin, err := slodeadline.SLODeadlineOrderingPolicyFactory("slo", nil, testutils.NewTestHandle(t.Context()))
+	require.NoError(t, err)
+	detector := newBlockedDetector()
+	h := newHarness(t, harnessOpts{ordering: sloPlugin.(flowcontrol.OrderingPolicy), detector: detector})
+
+	key := flowcontrol.FlowKey{ID: "age-flow", Priority: 0}
+	enqueue := func(id string, headers map[string]string) <-chan dispatchResult {
+		results := make(chan dispatchResult, 1)
+		go func() {
+			req := &testRequest{
+				id: id, key: key, byteSize: 100, ttl: 5 * time.Minute,
+				infReq: &fwksched.InferenceRequest{RequestID: id, Headers: headers},
+			}
+			outcome, err := h.fc.EnqueueAndWait(h.ctx, req)
+			results <- dispatchResult{id: id, outcome: outcome, err: err}
+		}()
+		return results
+	}
+
+	start := time.Now()
+	withoutSLO := enqueue("without-slo", nil)
+	require.Eventually(t, func() bool { return h.reg.Stats().Global.Len == 1 }, time.Second, time.Millisecond,
+		"the request without an SLO should be queued")
+
+	for i := range 3 {
+		withSLO := enqueue(fmt.Sprintf("with-slo-%d", i), map[string]string{metadata.TTFTSLOHeaderKey: "2000"})
+		require.Eventually(t, func() bool { return h.reg.Stats().Global.Len == 2 }, time.Second, time.Millisecond,
+			"the request with an SLO should be queued behind the one without")
+		// No request is released, so raising the limit by one admits exactly one more dispatch.
+		detector.Unblock(int64(i + 1))
+		select {
+		case r := <-withSLO:
+			require.Equal(t, fcTypes.QueueOutcomeDispatched, r.outcome, "the request with an SLO should dispatch first")
+		case <-time.After(5 * time.Second):
+			t.Fatalf("request %d with an SLO was not dispatched", i)
+		}
+	}
+
+	waited := time.Since(start).Seconds()
+	require.Eventually(t, func() bool {
+		age := capacityUtilizationGauge(t, "llm_d_epp_flow_control_oldest_queued_request_age_seconds", strconv.Itoa(key.Priority))
+		return age >= waited
+	}, time.Second, time.Millisecond, "the gauge should report the wait of the request that is still queued")
+	require.Empty(t, withoutSLO, "the request without an SLO should not have been dispatched")
+}
+
 // ============================================================================
 // Agentic Churn and Stress Tests
 // ============================================================================

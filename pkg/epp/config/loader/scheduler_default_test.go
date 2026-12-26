@@ -119,11 +119,11 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 			for _, spec := range test.endpoints {
 				endpoint := fwksched.NewEndpoint(
 					&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: spec.name}},
-					&fwkdl.Metrics{
+					scrapedMetrics(&fwkdl.Metrics{
 						WaitingQueueSize:    spec.queue,
 						KVCacheUsagePercent: spec.kvCache,
 						UpdateTime:          scrapedAt,
-					}, nil)
+					}), nil)
 				// The default load scorers read the attributes core-metrics-extractor
 				// publishes alongside Metrics.
 				endpoint.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.WaitingQueueSizeKey),
@@ -159,4 +159,14 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// scrapedMetrics returns m as a scrape at m.UpdateTime that reported the queue, running requests and KV cache usage.
+func scrapedMetrics(m *fwkdl.Metrics) *fwkdl.Metrics {
+	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", m.UpdateTime, 0)
+	samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, float64(m.WaitingQueueSize))
+	samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, float64(m.RunningRequestsSize))
+	samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, m.KVCacheUsagePercent)
+	m.ScalarSamples = samples.Result()
+	return m
 }

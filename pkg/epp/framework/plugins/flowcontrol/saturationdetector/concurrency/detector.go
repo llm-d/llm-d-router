@@ -558,6 +558,9 @@ func (d *detector) Filter(
 				filtered = append(filtered, e)
 			}
 		}
+		if len(filtered) > 0 {
+			metrics.RecordConcurrencyDetectorFilterFailOpen(d.typedName.Name)
+		}
 	}
 	return filtered
 }

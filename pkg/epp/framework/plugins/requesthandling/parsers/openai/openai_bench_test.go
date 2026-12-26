@@ -30,28 +30,14 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
+	"github.com/llm-d/llm-d-router/test/utils/openaibench"
 )
-
-// benchBytesPerToken approximates English text for sizing input sequence length (ISL).
-const benchBytesPerToken = 4
 
 var (
 	benchmarkChatParseResult *fwkrh.ParseResult
 	benchmarkChatBody        *fwkrequest.InferenceRequestBody
 	benchmarkChatEnvelope    map[string]any
 )
-
-// benchText returns n bytes of ASCII prose containing quotes, newlines, and tabs
-// so the decoder exercises string unescaping.
-func benchText(n int) string {
-	const sentence = "The router said \"send it to the least loaded pod\" and the pod replied.\n\tQueue depth: 12, KV cache: 0.43. "
-	var sb strings.Builder
-	sb.Grow(n + len(sentence))
-	for sb.Len() < n {
-		sb.WriteString(sentence)
-	}
-	return sb.String()[:n]
-}
 
 func benchBase64(rawBytes int) string {
 	raw := make([]byte, rawBytes)
@@ -60,50 +46,6 @@ func benchBase64(rawBytes int) string {
 		raw[i] = byte(r.Uint32())
 	}
 	return base64.StdEncoding.EncodeToString(raw)
-}
-
-// benchConversation spreads islTokens of text across turns messages. Multi-turn
-// conversations start with a system prompt, alternate user and assistant, and end on user.
-func benchConversation(islTokens, turns int) []any {
-	perTurn := islTokens * benchBytesPerToken / turns
-	messages := make([]any, 0, turns)
-	for i := range turns {
-		role := "user"
-		switch {
-		case turns > 1 && i == 0:
-			role = "system"
-		case i%2 == 0:
-			role = "assistant"
-		}
-		messages = append(messages, map[string]any{"role": role, "content": benchText(perTurn)})
-	}
-	return messages
-}
-
-// benchAgenticConversation is a system prompt and user turn followed by toolRounds
-// assistant tool calls, each answered by a tool result.
-func benchAgenticConversation(islTokens, toolRounds int) []any {
-	messages := benchConversation(islTokens/2, 2)
-	perResult := islTokens * benchBytesPerToken / 2 / toolRounds
-	for i := range toolRounds {
-		id := fmt.Sprintf("call_%d", i)
-		messages = append(messages,
-			map[string]any{
-				"role":    "assistant",
-				"content": nil,
-				"tool_calls": []any{map[string]any{
-					"id":   id,
-					"type": "function",
-					"function": map[string]any{
-						"name":      fmt.Sprintf("tool_%d", i),
-						"arguments": `{"query":"pods with the lowest queue depth","limit":10}`,
-					},
-				}},
-			},
-			map[string]any{"role": "tool", "tool_call_id": id, "content": benchText(perResult)},
-		)
-	}
-	return messages
 }
 
 func benchMultimodalMessage(text string, media ...any) map[string]any {
@@ -130,46 +72,6 @@ func benchAudioData(rawBytes int) any {
 		"type":        "input_audio",
 		"input_audio": map[string]any{"data": benchBase64(rawBytes), "format": "wav"},
 	}
-}
-
-func benchTools(n int) []any {
-	tools := make([]any, n)
-	for i := range n {
-		tools[i] = map[string]any{
-			"type": "function",
-			"function": map[string]any{
-				"name":        fmt.Sprintf("tool_%d", i),
-				"description": benchText(200),
-				"parameters": map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"query":   map[string]any{"type": "string", "description": benchText(80)},
-						"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
-						"filters": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					},
-					"required": []any{"query"},
-				},
-			},
-		}
-	}
-	return tools
-}
-
-func benchChatBody(b *testing.B, messages []any, extra map[string]any) []byte {
-	b.Helper()
-	body := map[string]any{
-		"model":                 "meta-llama/Llama-3.1-8B-Instruct",
-		"messages":              messages,
-		"stream":                true,
-		"max_completion_tokens": 1024,
-		"temperature":           0.7,
-	}
-	maps.Copy(body, extra)
-	data, err := json.Marshal(body)
-	if err != nil {
-		b.Fatal(err)
-	}
-	return data
 }
 
 // benchResponsesInput converts chat messages into Responses API input items.
@@ -202,10 +104,10 @@ func benchResponsesInput(messages []any) []any {
 	return items
 }
 
-// benchResponsesTools converts benchTools into the Responses API's flat function tool shape.
+// benchResponsesTools converts openaibench.Tools into the Responses API's flat function tool shape.
 func benchResponsesTools(n int) []any {
 	tools := make([]any, n)
-	for i, tool := range benchTools(n) {
+	for i, tool := range openaibench.Tools(n) {
 		fn := tool.(map[string]any)["function"].(map[string]any)
 		tools[i] = map[string]any{"type": "function", "name": fn["name"], "description": fn["description"], "parameters": fn["parameters"]}
 	}
@@ -251,10 +153,10 @@ func BenchmarkOpenAIParser_Responses(b *testing.B) {
 		name string
 		body []byte
 	}{
-		{name: "Text/ISL8K", body: benchResponsesBody(b, benchResponsesInput(benchConversation(8*1024, 1)), nil)},
-		{name: "Text/ISL32K", body: benchResponsesBody(b, benchResponsesInput(benchConversation(32*1024, 1)), nil)},
-		{name: "Text/ISL32K-32turns", body: benchResponsesBody(b, benchResponsesInput(benchConversation(32*1024, 32)), nil)},
-		{name: "Agentic/ISL32K-20tools-8calls", body: benchResponsesBody(b, benchResponsesInput(benchAgenticConversation(32*1024, 8)),
+		{name: "Text/ISL8K", body: benchResponsesBody(b, benchResponsesInput(openaibench.Conversation(8*1024, 1)), nil)},
+		{name: "Text/ISL32K", body: benchResponsesBody(b, benchResponsesInput(openaibench.Conversation(32*1024, 1)), nil)},
+		{name: "Text/ISL32K-32turns", body: benchResponsesBody(b, benchResponsesInput(openaibench.Conversation(32*1024, 32)), nil)},
+		{name: "Agentic/ISL32K-20tools-8calls", body: benchResponsesBody(b, benchResponsesInput(openaibench.AgenticConversation(32*1024, 8)),
 			map[string]any{"tools": benchResponsesTools(20)})},
 	}
 
@@ -298,9 +200,15 @@ func BenchmarkOpenAIParser_Responses(b *testing.B) {
 	}
 }
 
+// benchUserText returns one user message that repeats unit to at least n bytes.
+func benchUserText(unit string, n int) []any {
+	return []any{map[string]any{"role": "user", "content": strings.Repeat(unit, n/len(unit)+1)}}
+}
+
 // BenchmarkOpenAIParser_ChatCompletions measures /v1/chat/completions parsing across
 // text-only, multi-turn, agentic, and multimodal workloads. Each workload reports the
-// full ParseRequest and its two decode stages: the typed body and the routing envelope.
+// full ParseRequest and, as references, the two decoders ParseRequest falls back to:
+// the typed body (UnmarshalExactCase) and the routing envelope (UnmarshalEnvelope).
 //
 // Run:
 //
@@ -308,31 +216,32 @@ func BenchmarkOpenAIParser_Responses(b *testing.B) {
 //	    -benchmem -count=10 ./pkg/epp/framework/plugins/requesthandling/parsers/openai/ | tee bench.out
 //	benchstat bench.out
 func BenchmarkOpenAIParser_ChatCompletions(b *testing.B) {
-	const shortPrompt = 1024 * benchBytesPerToken
+	const shortPrompt = 1024 * openaibench.BytesPerToken
 	workloads := []struct {
 		name string
 		body []byte
 	}{
-		{name: "Text/ISL1K", body: benchChatBody(b, benchConversation(1024, 1), nil)},
-		{name: "Text/ISL8K", body: benchChatBody(b, benchConversation(8*1024, 1), nil)},
-		{name: "Text/ISL32K", body: benchChatBody(b, benchConversation(32*1024, 1), nil)},
-		{name: "Text/ISL128K", body: benchChatBody(b, benchConversation(128*1024, 1), nil)},
-		{name: "Text/ISL32K-32turns", body: benchChatBody(b, benchConversation(32*1024, 32), nil)},
-		{name: "Text/ISL128K-64turns", body: benchChatBody(b, benchConversation(128*1024, 64), nil)},
-		{name: "Agentic/ISL32K-20tools-8calls", body: benchChatBody(b, benchAgenticConversation(32*1024, 8),
-			map[string]any{"tools": benchTools(20)})},
-		{name: "MM/ImageURLx4-ISL1K", body: benchChatBody(b, []any{benchMultimodalMessage(benchText(shortPrompt),
+		{name: "Text/ISL1K", body: openaibench.ChatBody(b, openaibench.Conversation(1024, 1), nil)},
+		{name: "Text/ISL8K", body: openaibench.ChatBody(b, openaibench.Conversation(8*1024, 1), nil)},
+		{name: "Text/ISL32K", body: openaibench.ChatBody(b, openaibench.Conversation(32*1024, 1), nil)},
+		{name: "Text/ISL128K", body: openaibench.ChatBody(b, openaibench.Conversation(128*1024, 1), nil)},
+		{name: "Text/ISL32K-32turns", body: openaibench.ChatBody(b, openaibench.Conversation(32*1024, 32), nil)},
+		{name: "Text/ISL128K-64turns", body: openaibench.ChatBody(b, openaibench.Conversation(128*1024, 64), nil)},
+		{name: "Text/ISL32K-CJK", body: openaibench.ChatBody(b, benchUserText("路由器把请求发送到负载最低的节点。", 32*1024*openaibench.BytesPerToken), nil)},
+		{name: "Text/ISL32K-EscapedJSON", body: openaibench.ChatBody(b, benchUserText(`{"tool":"search","args":{"q":"pods","n":3}}`+"\n", 32*1024*openaibench.BytesPerToken), nil)},
+		{name: "Agentic/ISL32K-20tools-8calls", body: openaibench.AgenticChat32K(b, nil)},
+		{name: "MM/ImageURLx4-ISL1K", body: openaibench.ChatBody(b, []any{benchMultimodalMessage(openaibench.Text(shortPrompt),
 			benchImageURL(0), benchImageURL(1), benchImageURL(2), benchImageURL(3))}, nil)},
-		{name: "MM/Image256KiBx1-ISL1K", body: benchChatBody(b, []any{benchMultimodalMessage(benchText(shortPrompt),
+		{name: "MM/Image256KiBx1-ISL1K", body: openaibench.ChatBody(b, []any{benchMultimodalMessage(openaibench.Text(shortPrompt),
 			benchImageData(256*1024))}, nil)},
-		{name: "MM/Image1MiBx4-ISL8K", body: benchChatBody(b, []any{benchMultimodalMessage(benchText(8*1024*benchBytesPerToken),
+		{name: "MM/Image1MiBx4-ISL8K", body: openaibench.ChatBody(b, []any{benchMultimodalMessage(openaibench.Text(8*1024*openaibench.BytesPerToken),
 			benchImageData(1024*1024), benchImageData(1024*1024), benchImageData(1024*1024), benchImageData(1024*1024))}, nil)},
-		{name: "MM/Audio2MiBx1-ISL1K", body: benchChatBody(b, []any{benchMultimodalMessage(benchText(shortPrompt),
+		{name: "MM/Audio2MiBx1-ISL1K", body: openaibench.ChatBody(b, []any{benchMultimodalMessage(openaibench.Text(shortPrompt),
 			benchAudioData(2*1024*1024))}, nil)},
-		{name: "Mixed/ISL32K-16turns-Image512KiBx2-20tools", body: benchChatBody(b,
-			append(benchConversation(32*1024, 16), benchMultimodalMessage(benchText(shortPrompt),
+		{name: "Mixed/ISL32K-16turns-Image512KiBx2-20tools", body: openaibench.ChatBody(b,
+			append(openaibench.Conversation(32*1024, 16), benchMultimodalMessage(openaibench.Text(shortPrompt),
 				benchImageData(512*1024), benchImageData(512*1024))),
-			map[string]any{"tools": benchTools(20)})},
+			map[string]any{"tools": openaibench.Tools(20)})},
 	}
 
 	parser := NewOpenAIParser()
@@ -348,9 +257,12 @@ func BenchmarkOpenAIParser_ChatCompletions(b *testing.B) {
 			return err
 		}},
 		{name: "TypedBody", run: func(body []byte) error {
-			result, err := extractRequestBody(chatCompletionsAPI, body)
-			benchmarkChatBody = result
-			return err
+			var chat fwkrequest.ChatCompletionsRequest
+			if err := fwkrequest.UnmarshalExactCase(body, &chat); err != nil {
+				return err
+			}
+			benchmarkChatBody = &fwkrequest.InferenceRequestBody{ChatCompletions: &chat}
+			return validateChatCompletionsMessages(chat.Messages)
 		}},
 		{name: "Envelope", run: func(body []byte) error {
 			result, err := parserutil.UnmarshalEnvelope(body, commonrequest.FieldPrompt)
@@ -375,4 +287,29 @@ func BenchmarkOpenAIParser_ChatCompletions(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkOpenAIParser_VisionChat10MiB measures parsing a 10 MiB inline base64
+// vision chat completions request.
+func BenchmarkOpenAIParser_VisionChat10MiB(b *testing.B) {
+	const visionImageBase64Bytes = 10 << 20
+	body := openaibench.ChatBody(b, []any{
+		benchMultimodalMessage("what is in this image?", benchImageData(visionImageBase64Bytes*3/4)),
+	}, map[string]any{
+		"stream_options": map[string]any{"include_usage": true},
+	})
+	parser := NewOpenAIParser()
+	headers := map[string]string{":path": "/v1/chat/completions"}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		result, err := parser.ParseRequest(ctx, body, headers)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkChatParseResult = result
+	}
+	b.ReportMetric(float64(len(body))/1024, "body-KiB")
 }

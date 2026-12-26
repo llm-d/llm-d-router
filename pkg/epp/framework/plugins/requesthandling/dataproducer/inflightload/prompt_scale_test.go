@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -116,6 +117,25 @@ func TestInFlightLoadProducer_PromptTokenScale(t *testing.T) {
 		}
 		require.NoError(t, p.PreRequest(ctx, req, res))
 		assert.Equal(t, int64(640), p.GetTokens(ep.GetMetadata().ID.String()))
+	})
+
+	t.Run("scales_full_prompt_when_skipping_prefix_cache", func(t *testing.T) {
+		p := newTestProducer(t)
+		p.addEstimatedOutputTokens = false
+		res := makeSchedulingResult("pod")
+		ep := res.ProfileResults["default"].TargetEndpoints[0]
+		ep.Put(p.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(48, 64, 16))
+		req := makeBodyRequest("req-skip", 1024, reqcommon.APITypeCompletions,
+			fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: 0})
+		req.Body.TokenizedRequest.PromptTokenScale = 2.5
+
+		require.NoError(t, p.Produce(t.Context(), req, []fwksched.Endpoint{ep}))
+		raw, ok := ep.Get(p.uncachedRequestTokensDk)
+		require.True(t, ok)
+		assert.Equal(t, int64(2560), raw.(*attrconcurrency.UncachedRequestTokens).Tokens)
+
+		require.NoError(t, p.PreRequest(t.Context(), req, res))
+		assert.Equal(t, int64(2560), p.GetTokens(ep.GetMetadata().ID.String()))
 	})
 
 	t.Run("full_prefix_cache_hit_stays_zero", func(t *testing.T) {
@@ -260,7 +280,7 @@ func BenchmarkInFlightLoadProducer_EstimateRequestTokensScaled(b *testing.B) {
 
 	b.ReportAllocs()
 	for b.Loop() {
-		if got := p.estimateRequestTokens(schedEp, req, 1024); got != 576 {
+		if got := p.estimateRequestTokens(schedEp, req, 1024, false); got != 576 {
 			b.Fatalf("unexpected token count: %d", got)
 		}
 	}
