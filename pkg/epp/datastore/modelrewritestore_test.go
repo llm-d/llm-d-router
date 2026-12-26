@@ -276,3 +276,40 @@ func TestModelRewriteStoreKeepsRuleListOrder(t *testing.T) {
 		t.Errorf("getRule(generic) returned name %q, want %q", gotName, older.Name)
 	}
 }
+
+func TestModelRewriteStoreBreaksTimestampTiesByName(t *testing.T) {
+	created := metav1.NewTime(time.Now().Truncate(time.Second))
+	newRewrite := func(name string, matches []v1alpha2.Match) *v1alpha2.InferenceModelRewrite {
+		return &v1alpha2.InferenceModelRewrite{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", CreationTimestamp: created},
+			Spec: v1alpha2.InferenceModelRewriteSpec{Rules: []v1alpha2.InferenceModelRewriteRule{{
+				Matches: matches,
+				Targets: []v1alpha2.TargetModel{{ModelRewrite: "target-" + name}},
+			}}},
+		}
+	}
+	exact := []v1alpha2.Match{{Model: &v1alpha2.ModelMatch{Value: "model1"}}}
+
+	for _, tc := range []struct {
+		name    string
+		matches []v1alpha2.Match
+		order   []string // order in which the store receives the rewrites
+	}{
+		{name: "exact_a_then_b", matches: exact, order: []string{"a", "b"}},
+		{name: "exact_b_then_a", matches: exact, order: []string{"b", "a"}},
+		{name: "exact_a_updated", matches: exact, order: []string{"a", "b", "a"}},
+		{name: "generic_a_then_b", order: []string{"a", "b"}},
+		{name: "generic_b_then_a", order: []string{"b", "a"}},
+		{name: "generic_a_updated", order: []string{"a", "b", "a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newModelRewriteStore()
+			for _, name := range tc.order {
+				store.set(newRewrite(name, tc.matches))
+			}
+			if _, got := store.getRule("model1"); got != "a" {
+				t.Errorf("getRule() returned rewrite %q, want %q", got, "a")
+			}
+		})
+	}
+}
