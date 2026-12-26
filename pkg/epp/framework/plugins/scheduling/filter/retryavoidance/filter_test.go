@@ -27,6 +27,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -34,6 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -109,7 +111,7 @@ func withKey(requestID, key string) *fwksched.InferenceRequest {
 
 func metav1Duration(d time.Duration) metav1.Duration { return metav1.Duration{Duration: d} }
 
-func newTestFilter(t *testing.T, params parameters) *RetryAvoidanceFilter {
+func newTestFilter(t testing.TB, params parameters) *RetryAvoidanceFilter {
 	t.Helper()
 	resetMetrics()
 	t.Cleanup(resetMetrics)
@@ -736,4 +738,59 @@ func TestRegisterMetrics(t *testing.T) {
 	require.NoError(t, registerMetrics(registry))
 	require.NoError(t, registerMetrics(registry), "registering the same collectors twice is tolerated")
 	require.NoError(t, registerMetrics(nil))
+}
+
+// BenchmarkFilter measures a request over 100 candidates: without recorded
+// failures, with the store full of other keys, and as a retry of a request that
+// failed on as many endpoints as the filter excludes.
+func BenchmarkFilter(b *testing.B) {
+	pool := make([]*fwkdl.EndpointMetadata, 100)
+	for i := range pool {
+		pool[i] = endpointAt(fmt.Sprintf("pod-%d", i), fmt.Sprintf("10.0.1.%d", i))
+	}
+	endpoints := candidates(pool...)
+	ctx := log.IntoContext(b.Context(), logr.Discard())
+	for _, tc := range []struct {
+		name           string
+		others, failed int
+	}{
+		{name: "no_failures"},
+		{name: "first_attempt", others: defaultMaxKeys},
+		{name: "retry", others: defaultMaxKeys - 1, failed: defaultMaxExcludedEndpoints},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			f := newTestFilter(b, parameters{})
+			for i := range tc.others {
+				respondedOn(f, withKey("other", fmt.Sprintf("other-%d", i)), pool[i%len(pool)], "503")
+			}
+			for i := range tc.failed {
+				respondedOn(f, withKey("attempt", "key"), pool[i], "503")
+			}
+			retry := withKey("retry", "key")
+			require.Len(b, f.Filter(ctx, retry, endpoints), len(pool)-tc.failed)
+			b.ReportAllocs()
+			for b.Loop() {
+				f.Filter(ctx, retry, endpoints)
+			}
+		})
+	}
+}
+
+// BenchmarkResponseBody measures the end of a successful and of a failed attempt.
+func BenchmarkResponseBody(b *testing.B) {
+	ctx := log.IntoContext(b.Context(), logr.Discard())
+	for _, status := range []string{"200", "503"} {
+		b.Run("status_"+status, func(b *testing.B) {
+			f := newTestFilter(b, parameters{})
+			request := withKey("attempt", "key")
+			request.SchedulingResult = picked(podA)
+			response := &fwkrh.Response{RequestID: request.RequestID, EndOfStream: true,
+				Headers:          map[string]string{reqcommon.PseudoHeaderStatus: status},
+				TerminationCause: fwkrh.TerminationCauseNatural}
+			b.ReportAllocs()
+			for b.Loop() {
+				f.ResponseBody(ctx, request, response, podA)
+			}
+		})
+	}
 }
