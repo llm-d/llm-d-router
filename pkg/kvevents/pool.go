@@ -135,6 +135,14 @@ func subCanonicalStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
 // parent resolves to no position on the canonical hash chain.
 const reasonUnresolvedSubCanonicalParent = "unresolved_sub_canonical_parent"
 
+// reasonUnresolvedParent labels a skipped store whose parent block the index
+// does not map, so that its blocks have no position on the hash chain.
+const reasonUnresolvedParent = "unresolved_parent"
+
+// reasonUnresolvedBlocks labels a skipped store without tokens, such as the
+// offload of a stored block, none of whose blocks the index maps.
+const reasonUnresolvedBlocks = "unresolved_blocks"
+
 // anchorableStore reports whether ev's engine blocks are smaller than the
 // canonical block, divide it evenly and carry their tokens, so that each one
 // has a position on the canonical hash chain.
@@ -1639,6 +1647,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 							"blockSize", ev.BlockSize)
 						continue
 					}
+					metrics.KVEventStoresSkipped.WithLabelValues(
+						cacheKindLabel(specKind), reasonUnresolvedParent).Inc()
 					debugLogger.Error(err, "Failed to get request key for parent block",
 						"parentHash", ev.ParentHash,
 						"parentEngineKey", parentEngineKey,
@@ -1737,6 +1747,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				// lives while any scope references its block.
 				if resolved || (len(ev.Tokens) == 0 && p.anchors.hasAny(podIdentifier, engineKeys)) {
 					p.dedup.trackStore(storeScope, ev.BlockHashes)
+				} else if len(ev.Tokens) == 0 && len(engineKeys) > 0 {
+					metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reasonUnresolvedBlocks).Inc()
 				}
 				continue
 			}
