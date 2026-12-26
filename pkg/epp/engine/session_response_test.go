@@ -18,6 +18,7 @@ limitations under the License.
 package engine
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -1801,6 +1802,82 @@ func TestSessionOnResponseBodyChunk_ModesAndTrailers(t *testing.T) {
 	})
 }
 
+// A response that is not streamed is buffered up to maxBufferedResponseBytes.
+// Past that the session returns it without waiting for its end.
+func TestSessionOnResponseBodyChunk_OversizedBuffer(t *testing.T) {
+	t.Parallel()
+	const usage = `],"usage":{"prompt_tokens":11,"total_tokens":111,"completion_tokens":100}}`
+	tests := []struct {
+		name        string
+		contentType string
+		target      string
+		head        string
+		wantHead    string
+		wantUsage   fwkrequest.Usage
+	}{
+		{
+			name:        "json_model_name_rewritten",
+			contentType: reqcommon.ContentTypeJSON,
+			target:      "pod-model",
+			head:        `{"model":"pod-model","data":[`,
+			wantHead:    `{"model":"client-model","data":[`,
+			wantUsage:   fwkrequest.Usage{PromptTokens: 11, TotalTokens: 111, CompletionTokens: 100},
+		},
+		{
+			name:        "json_model_name_unchanged",
+			contentType: reqcommon.ContentTypeJSON,
+			target:      "client-model",
+			head:        `{"model":"client-model","data":[`,
+			wantHead:    `{"model":"client-model","data":[`,
+			wantUsage:   fwkrequest.Usage{PromptTokens: 11, TotalTokens: 111, CompletionTokens: 100},
+		},
+		{
+			name:        "binary_body_is_not_scanned_for_usage",
+			contentType: "video/mp4",
+			target:      "pod-model",
+			head:        `{"model":"pod-model","data":[`,
+			wantHead:    `{"model":"pod-model","data":[`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			director := &recordingSessionDirector{}
+			sess := NewSession(ctx, SessionDeps{Director: director, ParserRegistry: newTestParserRegistry()})
+			sess.IncomingModelName, sess.TargetModelName = "client-model", tc.target
+			action := sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+				StatusCode: http.StatusOK,
+				Headers:    map[string]string{reqcommon.HeaderContentType: tc.contentType},
+			})
+			require.Equal(t, BodyModeBuffer, action.BodyMode)
+
+			buffered := append([]byte(tc.head), bytes.Repeat([]byte("1"), maxBufferedResponseBytes-len(tc.head))...)
+			for chunk := range slices.Chunk(buffered, 1<<20) {
+				out, _ := sess.OnResponseBodyChunk(ctx, chunk, false)
+				require.Empty(t, out)
+			}
+
+			got, _ := sess.OnResponseBodyChunk(ctx, []byte("2"), false)
+			got = bytes.Clone(got)
+			assert.Empty(t, sess.respBody)
+			out, _ := sess.OnResponseBodyChunk(ctx, []byte("3"), false)
+			assert.Equal(t, "3", string(out))
+			assert.Empty(t, director.bodyCalls)
+
+			out, _ = sess.OnResponseBodyChunk(ctx, []byte(usage), true)
+			assert.Equal(t, usage, string(out))
+			assert.True(t, sess.ResponseComplete())
+			assert.Equal(t, []bool{true}, director.bodyCalls)
+			assert.Equal(t, maxBufferedResponseBytes+2+len(usage), sess.ResponseSize)
+			assert.False(t, sess.FirstTokenTimestamp.IsZero())
+			assert.Equal(t, tc.wantUsage, sess.Usage)
+
+			want := slices.Concat([]byte(tc.wantHead), buffered[len(tc.head):], []byte("2"))
+			require.True(t, bytes.Equal(want, got), "the session changed or dropped buffered bytes")
+		})
+	}
+}
+
 // Both transports pass the trailers before the final body call, so a buffered
 // body is scanned for an SGLang error item after a non-OK grpc-status set the
 // response status.
@@ -1911,6 +1988,59 @@ func TestSession_ForwardedToolCallingObservation(t *testing.T) {
 	fwd, ok := attrs.Value(semconv.LLMDToolCallingResponseForwardedPresentKey)
 	require.True(t, ok)
 	assert.True(t, fwd.AsBool())
+}
+
+func TestSession_OversizedResponseToolCallingIncomplete(t *testing.T) {
+	prev := otel.GetTracerProvider()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prev)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{
+		Director:                    &hookDirector{},
+		ParserRegistry:              newTestParserRegistry(),
+		ToolCallingTelemetryEnabled: true,
+	})
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method:  http.MethodPost,
+		Path:    reqcommon.PathChatCompletions,
+		Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathChatCompletions},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+	_, err = sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[]}`), nil)
+	require.NoError(t, err)
+	sess.OnResponseHeaders(sess.CallContext(), ResponseHeadersInput{
+		StatusCode: http.StatusOK,
+		Headers:    map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+	})
+
+	// The linked proxy forwards a body it does not rewrite while the session buffers it.
+	for _, body := range [][]byte{[]byte(`{"choices":[`), bytes.Repeat([]byte(" "), maxBufferedResponseBytes), []byte(`]}`)} {
+		sess.OnResponseBodyChunk(sess.CallContext(), body, false)
+		sess.ObserveForwardedResponse(body, false)
+	}
+	sess.OnResponseBodyChunk(sess.CallContext(), nil, true)
+	sess.ObserveForwardedResponse(nil, true)
+	sess.MarkForwardedResponseComplete()
+	sess.Close(ctx)
+
+	ended := recorder.Ended()
+	require.Len(t, ended, 1)
+	attrs := attribute.NewSet(ended[0].Attributes()...)
+	for _, key := range []attribute.Key{
+		semconv.LLMDToolCallingResponseUpstreamDetectionIncompleteKey,
+		semconv.LLMDToolCallingResponseForwardedDetectionIncompleteKey,
+	} {
+		incomplete, ok := attrs.Value(key)
+		require.True(t, ok)
+		assert.True(t, incomplete.AsBool(), string(key))
+	}
 }
 
 func TestSessionHandleResponseBody_StreamingMetricsAndReset(t *testing.T) {

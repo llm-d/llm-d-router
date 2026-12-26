@@ -153,6 +153,7 @@ lifecycle handled by the router.
 | `llm_d_epp_request_size_bytes` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Request body size. |
 | `llm_d_epp_request_body_buffered_bytes` | Gauge | None | Buffered request body bytes currently held by the EPP. |
 | `llm_d_epp_request_body_budget_rejections_total` | Counter | None | Requests rejected with HTTP 429 because the shared request-body memory budget was full. |
+| `llm_d_epp_response_oversized_total` | Counter | None | Responses that were not streamed and exceeded the 32 MiB the EPP buffers of one response. It forwards them without parsing; token usage still counts when the body is JSON. |
 | `llm_d_epp_response_size_bytes` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Response body size. |
 | `llm_d_epp_request_input_tokens` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Input token count. |
 | `llm_d_epp_request_output_tokens` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Output token count. |
@@ -410,8 +411,9 @@ covers non-empty Chat Completions `tool_calls` or legacy `function_call` fields 
 | `llm_d.tool_calling.response.upstream_detection_incomplete` | Upstream response interrupted or received content could not be fully inspected. |
 | `llm_d.tool_calling.response.forwarded_detection_incomplete` | Forwarding interrupted or sent content could not be fully inspected. |
 
-During inspection, malformed JSON, unfinished SSE data events, and SSE events exceeding the
-1 MiB buffer limit set the corresponding incomplete flag. SSE events require a terminating blank line.
+During inspection, malformed JSON, JSON bodies exceeding the 32 MiB response buffer, unfinished SSE
+data events, and SSE events exceeding the 1 MiB buffer limit set the corresponding incomplete flag.
+SSE events require a terminating blank line.
 A `*_present=false` value with `*_detection_incomplete=true` leaves tool-call presence unknown.
 Presence can remain `true` alongside an incomplete flag after an observed event and a later
 interruption. Each direction stops inspecting events after detecting presence, so these flags

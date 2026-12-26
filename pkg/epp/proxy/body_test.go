@@ -21,6 +21,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -129,6 +130,57 @@ func TestResponseBody_Modes(t *testing.T) {
 			ends, cause := d.ended()
 			assert.Equal(t, 1, ends)
 			assert.Empty(t, cause)
+		})
+	}
+}
+
+// A JSON response past the session's buffer limit reaches the caller while the
+// pod is still sending it, with or without a model name rewrite.
+func TestResponseBody_OversizedBufferReachesCaller(t *testing.T) {
+	const head = `{"model":"pod-model","data":["`
+	errUnfinished := errors.New("the pod did not end the body")
+	tests := []struct {
+		name   string
+		target string
+		want   string
+	}{
+		{name: "rewrite", target: "pod-model", want: `{"model":"client-model","data":["`},
+		{name: "unchanged", want: head},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := podFunc(func(req *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, req.Body)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {reqcommon.ContentTypeJSON}},
+					Body: io.NopCloser(io.MultiReader(
+						strings.NewReader(head),
+						strings.NewReader(strings.Repeat("x", 2*engine.DefaultMaxRequestBodySize)),
+						iotest.ErrReader(errUnfinished),
+					)),
+				}, nil
+			})
+			d := &director{pod: podEndpoint(t, "127.0.0.1:8000"), target: tc.target}
+			if tc.target != "" {
+				d.incoming = "client-model"
+			}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pod})
+
+			resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody))
+			require.NoError(t, err)
+			got := make([]byte, len(tc.want)+1)
+			_, err = io.ReadFull(resp.Body, got)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want+"x", string(got))
+
+			rest, err := io.Copy(io.Discard, resp.Body)
+			require.ErrorIs(t, err, errUnfinished)
+			assert.Equal(t, int64(2*engine.DefaultMaxRequestBodySize-1), rest)
+			require.NoError(t, resp.Body.Close())
+			ends, cause := d.ended()
+			assert.Equal(t, 1, ends)
+			assert.Equal(t, fwkrh.TerminationCauseError, cause)
 		})
 	}
 }
