@@ -467,6 +467,44 @@ func TestDisaggregatedFailureChargedToFailedStage(t *testing.T) {
 	}
 }
 
+// TestPrefillFailoverRecordsEachFailedAttempt covers a sidecar that retried
+// prefill on the next endpoint.
+func TestPrefillFailoverRecordsEachFailedAttempt(t *testing.T) {
+	tests := []struct {
+		name, status, stage, failed string
+		want                        []string
+		failovers, others           float64 // recorded failures by reason
+	}{
+		{name: "later attempt succeeded", status: "200", stage: routing.StageNonePrefilled, failed: hostPort(podB),
+			want: []string{"a", "c"}, failovers: 1},
+		{name: "every attempt failed", status: "503", stage: routing.StagePrefill, failed: hostPort(podB) + ", " + hostPort(podC),
+			want: []string{"a"}, failovers: 2},
+		{name: "decode failed after the failover", status: "503", stage: routing.StageNonePrefilled, failed: hostPort(podB),
+			want: []string{"c"}, failovers: 1, others: 1},
+		{name: "no attempt failed", status: "200", stage: routing.StageNonePrefilled, want: []string{"a", "b", "c"}},
+		{name: "unknown address", status: "503", stage: routing.StagePrefill, failed: "10.0.0.9:8000",
+			want: []string{"a", "c"}, others: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTestFilter(t, parameters{})
+			first := withKey("epp-1", "req-1")
+			first.Headers[routing.PrefillEndpointHeader] = hostPort(podB)
+			first.SchedulingResult = picked(podA)
+			first.SchedulingResult.ProfileResults["prefill"] = &fwksched.ProfileRunResult{TargetEndpoints: candidates(podB, podC)}
+			f.ResponseBody(t.Context(), first, &fwkrh.Response{RequestID: "epp-1", EndOfStream: true, Headers: map[string]string{
+				reqcommon.PseudoHeaderStatus:         tc.status,
+				routing.FailedStageHeader:            tc.stage,
+				routing.PrefillFailedEndpointsHeader: tc.failed,
+			}}, podA)
+
+			assert.Equal(t, tc.want, filterFor(f, withKey("epp-2", "req-1"), podA, podB, podC))
+			assert.Equal(t, tc.failovers, testutil.ToFloat64(failures.WithLabelValues("retry", reasonFailover)))
+			assert.Equal(t, tc.others, testutil.ToFloat64(failures.WithLabelValues("retry", reasonStatus)))
+		})
+	}
+}
+
 func TestDisaggregatedPrefillOnSharedAddressChargesNoEndpoint(t *testing.T) {
 	f := newTestFilter(t, parameters{})
 	rank0, rank1 := endpointAt("p0", "10.0.0.2"), endpointAt("p1", "10.0.0.2")

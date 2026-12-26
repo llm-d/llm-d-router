@@ -326,12 +326,20 @@ func (f *RetryAvoidanceFilter) ResponseBody(ctx context.Context, request *fwksch
 	if response == nil || !response.EndOfStream || request == nil || request.SchedulingResult == nil {
 		return
 	}
+	retried := failedPrefills(request, response)
 	reason, failed := f.classifyFailure(request, response)
-	if !failed {
+	if !failed && len(retried) == 0 {
 		return
 	}
 	key := f.resolveKey(ctx, request)
 	if key == "" {
+		return
+	}
+	for _, ref := range retried {
+		f.recordFailure(ctx, key, ref, reasonFailover)
+	}
+	if !failed || (len(retried) > 0 && response.Headers[routing.FailedStageHeader] == routing.StagePrefill) {
+		// A failed prefill stage has every attempt recorded above, the last one included.
 		return
 	}
 	if ref, ok := failedEndpoint(request, response); ok {
@@ -352,22 +360,38 @@ func failedEndpoint(request *fwksched.InferenceRequest, response *fwkrh.Response
 	}
 	switch response.Headers[routing.FailedStageHeader] {
 	case routing.StagePrefill:
-		return prefillEndpoint(request)
+		return prefillEndpoint(result, request.Headers[routing.PrefillEndpointHeader])
 	case routing.StageDecode, routing.StageNone, routing.StageNonePrefilled:
 		return servedEndpoint(result, response.ReqMetadata)
 	}
 	return endpointRef{}, false
 }
 
-// prefillEndpoint returns the prefill endpoint at the address the request's
-// prefill header names. Data-parallel ranks share an address, so a match on
-// more than one endpoint names none.
-func prefillEndpoint(request *fwksched.InferenceRequest) (endpointRef, bool) {
-	host, port, err := net.SplitHostPort(request.Headers[routing.PrefillEndpointHeader])
+// failedPrefills returns the endpoints of the prefill attempts that the sidecar
+// reports as failed, one entry per attempt. An address that matches no
+// scheduled prefill endpoint is left out.
+func failedPrefills(request *fwksched.InferenceRequest, response *fwkrh.Response) []endpointRef {
+	list := response.Headers[routing.PrefillFailedEndpointsHeader]
+	if list == "" {
+		return nil
+	}
+	var refs []endpointRef
+	for hostPort := range strings.SplitSeq(list, ",") {
+		if ref, ok := prefillEndpoint(request.SchedulingResult, strings.TrimSpace(hostPort)); ok {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+// prefillEndpoint returns the scheduled prefill endpoint at hostPort.
+// Data-parallel ranks share an address, so a match on more than one endpoint
+// names none.
+func prefillEndpoint(result *fwksched.SchedulingResult, hostPort string) (endpointRef, bool) {
+	host, port, err := net.SplitHostPort(hostPort)
 	if err != nil {
 		return endpointRef{}, false
 	}
-	result := request.SchedulingResult
 	var match endpointRef
 	found := 0
 	for name, profile := range result.ProfileResults {

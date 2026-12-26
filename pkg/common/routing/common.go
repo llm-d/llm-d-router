@@ -119,6 +119,17 @@ const (
 	// docs/disaggregation.md are the contract; other mentions point here.
 	FailedStageHeader = "x-llm-d-failed-stage"
 
+	// PrefillFailedEndpointsHeader is the response header on which the sidecar
+	// names the prefill workers whose attempts failed, as a comma-separated
+	// list of <ip:port> in the order of the attempts. It is set also when a
+	// later attempt succeeded.
+	PrefillFailedEndpointsHeader = "x-llm-d-prefiller-failed-hosts-ports"
+
+	// PrefillServedEndpointHeader is the response header on which the sidecar
+	// names the prefill worker <ip:port> that served the prefill stage. After a
+	// failover it differs from the request's PrefillEndpointHeader.
+	PrefillServedEndpointHeader = "x-llm-d-prefiller-served-host-port"
+
 	// Names of the disaggregated stages, used as the sidecar's stage labels and
 	// as the values carried on FailedStageHeader. StageNone and
 	// StageNonePrefilled are the values a response carries when no stage
