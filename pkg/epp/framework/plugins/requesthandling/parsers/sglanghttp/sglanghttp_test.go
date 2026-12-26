@@ -836,6 +836,87 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 			wantStreamedEvents: 2,
 		},
 		{
+			name:               "streaming_null_finish_reason",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: {\"text\":\"he\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"finish_reason\":null}}\n\n",
+			want:               nil,
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "streaming_spaced_null_finish_reason",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: {\"text\":\"he\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"finish_reason\" :\t null}}\n\n",
+			want:               nil,
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "streaming_string_finish_reason",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":\"stop\"}}\n\n",
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "streaming_spaced_object_finish_reason",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\" : \t {\"type\":\"stop\"}}}\n\n",
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "streaming_string_null_finish_reason",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":\"null\"}}\n\n",
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "streaming_escaped_finish_reason_in_text_non_terminal",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: {\"text\":\"\\\"finish_reason\\\":{\\\"type\\\":\\\"stop\\\"}\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"finish_reason\":null}}\n\n",
+			want:               nil,
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "streaming_finish_reason_as_text_value_then_terminal",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: {\"text\":\"finish_reason\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":{\"type\":\"stop\"}}}\n\n",
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "streaming_earlier_null_then_terminal_on_same_line",
+			headers:            map[string]string{"Content-Type": "text/event-stream"},
+			body:               "data: {\"extra\":{\"finish_reason\":null},\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"finish_reason\":{\"type\":\"stop\"}}}\n\n",
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+			wantStreamedEvents: 1,
+		},
+		{
+			name:    "streaming_multi_chunk_non_terminal_then_terminal",
+			headers: map[string]string{"Content-Type": "text/event-stream"},
+			body: "data: {\"text\":\"a\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"finish_reason\":null}}\n\n" +
+				"data: {\"text\":\"\\\"finish_reason\\\":\\\"stop\\\"\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n" +
+				"data: {\"text\":\"c\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"finish_reason\": null}}\n\n" +
+				"data: {\"text\":\"done\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"cached_tokens\":6,\"finish_reason\":{\"type\":\"stop\"}}}\n\n" +
+				"data: [DONE]\n\n",
+			want: &fwkrequest.Usage{
+				PromptTokens:       10,
+				CompletionTokens:   4,
+				TotalTokens:        14,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 6},
+			},
+			wantStreamedEvents: 4,
+		},
+		{
+			name:    "streaming_malformed_json_counts_events",
+			headers: map[string]string{"Content-Type": "text/event-stream"},
+			body: "data: {not json\n\n" +
+				"data: {\"meta_info\":{\"finish_reason\":\n\n" +
+				"data: {\"meta_info\":{\"finish_reason\":{\"type\":\"stop\"\n\n",
+			want:               nil,
+			wantStreamedEvents: 3,
+		},
+		{
 			name: "empty body",
 			body: "",
 			want: nil,
@@ -913,6 +994,71 @@ func TestSGLangHTTPParser_ParseResponse_SampleCompletionTokens(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.want, got.SampleCompletionTokens); diff != "" {
 				t.Errorf("SampleCompletionTokens mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSGLangHTTPParser_ParseResponse_NonTerminalDoesNotDecode(t *testing.T) {
+	parser := NewSGLangHTTPParser()
+	headers := map[string]string{"Content-Type": "text/event-stream"}
+	ctx := t.Context()
+
+	tests := []struct {
+		name               string
+		body               []byte
+		wantStreamedEvents int
+	}{
+		{
+			name:               "null_finish_reason",
+			body:               []byte("data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"finish_reason\":null}}\n\n"),
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "spaced_null_finish_reason",
+			body:               []byte("data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"finish_reason\" :\t null}}\n\n"),
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "absent_finish_reason",
+			body:               []byte("data: {\"text\":\"hello\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n"),
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "escaped_finish_reason_in_text",
+			body:               []byte("data: {\"text\":\"\\\"finish_reason\\\":{\\\"type\\\":\\\"stop\\\"}\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"finish_reason\":null}}\n\n"),
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "plain_finish_reason_value_in_text",
+			body:               []byte("data: {\"text\":\"finish_reason\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"finish_reason\":null}}\n\n"),
+			wantStreamedEvents: 1,
+		},
+		{
+			name: "multi_chunk_non_terminal",
+			body: []byte(
+				"data: {\"text\":\"a\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"finish_reason\":null}}\n\n" +
+					"data: {\"text\":\"b\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n" +
+					"data: {\"text\":\"c\",\"meta_info\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"finish_reason\": null}}\n\n",
+			),
+			wantStreamedEvents: 3,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// One allocation: the ParsedResponse struct itself.
+			allocs := testing.AllocsPerRun(100, func() {
+				resp, err := parser.ParseResponse(ctx, tt.body, headers, false)
+				if err != nil {
+					t.Fatalf("ParseResponse() error = %v", err)
+				}
+				if resp.Usage != nil || resp.StreamedEvents != tt.wantStreamedEvents {
+					t.Fatalf("ParseResponse() = %+v, want nil usage and %d events", resp, tt.wantStreamedEvents)
+				}
+			})
+			if allocs != 1 {
+				t.Errorf("ParseResponse() allocated %.1f times per call, want 1", allocs)
 			}
 		})
 	}
@@ -1240,5 +1386,41 @@ func BenchmarkSGLangHTTPParser_ParseRequestMultimodal(b *testing.B) {
 			b.Fatal(err)
 		}
 		benchmarkSGLangParseResult = result
+	}
+}
+
+var benchmarkSGLangParseResponse *fwkrh.ParsedResponse
+
+func BenchmarkSGLangHTTPParser_ParseResponse_Streaming(b *testing.B) {
+	parser := NewSGLangHTTPParser()
+	headers := map[string]string{"Content-Type": "text/event-stream"}
+	ctx := b.Context()
+
+	nonTerminalNull := "data: {\"text\":\"hello world\",\"output_ids\":[1,2],\"meta_info\":{\"id\":\"req-1\",\"finish_reason\":null,\"prompt_tokens\":128,\"completion_tokens\":16,\"cached_tokens\":64,\"e2e_latency\":0.123}}\n\n"
+	nonTerminalAbsent := "data: {\"text\":\"hello world\",\"output_ids\":[1,2],\"meta_info\":{\"id\":\"req-1\",\"prompt_tokens\":128,\"completion_tokens\":16,\"cached_tokens\":64,\"e2e_latency\":0.123}}\n\n"
+	terminal := "data: {\"text\":\"hello world\",\"output_ids\":[1,2],\"meta_info\":{\"id\":\"req-1\",\"finish_reason\":{\"type\":\"stop\",\"matched\":2},\"prompt_tokens\":128,\"completion_tokens\":64,\"cached_tokens\":64,\"e2e_latency\":0.456}}\n\n"
+	done := "data: [DONE]\n\n"
+
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "non_terminal_null", body: []byte(nonTerminalNull)},
+		{name: "non_terminal_absent", body: []byte(nonTerminalAbsent)},
+		{name: "terminal", body: []byte(terminal)},
+		{name: "stream_64_chunks", body: []byte(strings.Repeat(nonTerminalNull, 63) + terminal + done)},
+		{name: "stream_256_chunks", body: []byte(strings.Repeat(nonTerminalNull, 255) + terminal + done)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(tc.body)))
+			for b.Loop() {
+				resp, err := parser.ParseResponse(ctx, tc.body, headers, false)
+				if err != nil {
+					b.Fatal(err)
+				}
+				benchmarkSGLangParseResponse = resp
+			}
+		})
 	}
 }
