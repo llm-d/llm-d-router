@@ -16,4 +16,4 @@ When keying per-endpoint maps, prefix indexes, ZMQ sockets, allowlists, or DP ro
 When adding Prometheus `*Vec` labels or buckets: wrap caller-controlled values (`model_name`, `fairness_id`) in `BoundedLabel` everywhere, `Pin` known constants at init, skip `GaugeVec` writes on overflow, avoid per-pod `GaugeVec` labels, delete removed series, and cap buckets.
 
 ## No locks held across network calls
-When a mutex guards scheduling-path state (including TTL-expiry callbacks): never hold it across Redis, HTTP, gRPC, or polymorphic calls (`kvblock.Index`) doing network I/O; copy state under the lock and call after release with a bounded context.
+When holding a scheduling-path mutex (including TTL-expiry callbacks) or writing `EndpointExtractor.Extract`: never run synchronous Redis, HTTP, gRPC, or polymorphic `kvblock.Index` network I/O (`Extract` runs under the datastore lock); copy state or run async with a bounded or plugin context.
