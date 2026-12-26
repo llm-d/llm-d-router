@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -47,6 +48,9 @@ const (
 	MultiClusterFilterType = "multicluster-rendezvous-filter"
 	// pinLabel is the cluster label listing pinned tenants (fairness IDs), comma separated.
 	pinLabel = "pins"
+	// weightLabel is the cluster label multiplying its ready pods, for clusters whose pods differ in capacity.
+	// multicluster-file-discovery rejects a value that is not 0 or a number from 0.001 to 1000.
+	weightLabel = "weight"
 	// defaultStickTTLSeconds is the default Config.StickTTLSeconds.
 	defaultStickTTLSeconds = 1800
 	// defaultMaxQueue is the default Config.MaxQueue.
@@ -677,13 +681,22 @@ func pinned(request *scheduling.InferenceRequest, endpoints []scheduling.Endpoin
 	return best
 }
 
-// weight is the endpoint's ready pods, or defaultWeight when not reported.
+// weight is the endpoint's ready pods, or defaultWeight when not reported, times its weight label.
 func weight(endpoint scheduling.Endpoint) float64 {
-	ready, ok := attrmetrics.ReadScalarMetricValue(endpoint, attrmetrics.MultiClusterReadyEndpointsDataKey)
-	if !ok || !finiteNonNegative(float64(ready)) {
-		return defaultWeight
+	pods := defaultWeight
+	if ready, ok := attrmetrics.ReadScalarMetricValue(endpoint, attrmetrics.MultiClusterReadyEndpointsDataKey); ok && finiteNonNegative(float64(ready)) {
+		pods = float64(ready)
 	}
-	return float64(ready)
+	return pods * podWeight(endpoint)
+}
+
+// podWeight is the endpoint's weight label, or 1 when missing or invalid. 0 excludes the cluster like 0 ready pods.
+func podWeight(endpoint scheduling.Endpoint) float64 {
+	w, err := strconv.ParseFloat(endpoint.GetMetadata().Labels[weightLabel], 64)
+	if err != nil || !finiteNonNegative(w) {
+		return 1
+	}
+	return w
 }
 
 func finiteNonNegative(v float64) bool {
