@@ -156,16 +156,17 @@ func (p *dataProducer) indexContinuation(request *fwksched.InferenceRequest, res
 			return
 		}
 		promptEntry := <-state.promptIndexed
-		p.writeForRegistration(target.ServerID, state.scheduledEpoch, func() {
+		p.lifecycleMu.RLock()
+		if p.isRegisteredAt(target.ServerID, state.scheduledEpoch) {
 			p.indexerInst.Add(hashes[0], target)
-			if !p.syncerActive() {
-				return
+			if p.syncerActive() {
+				if promptEntry == nil || target.ServerID != state.server.ServerID {
+					p.recent.record(target.String(), hashes[0])
+				} else {
+					p.recent.replace(target.String(), promptEntry, hashes[0])
+				}
 			}
-			if promptEntry == nil || target.ServerID != state.server.ServerID {
-				p.recent.record(target.String(), hashes[0])
-			} else {
-				p.recent.replace(target.String(), promptEntry, hashes[0])
-			}
-		})
+		}
+		p.lifecycleMu.RUnlock()
 	})
 }

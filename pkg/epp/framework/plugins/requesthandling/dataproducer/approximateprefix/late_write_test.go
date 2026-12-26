@@ -134,7 +134,14 @@ func TestLateWriteAfterDeleteDoesNotIndexReturningEndpoint(t *testing.T) {
 
 				matched, _ := f.nextTurn(t)
 				if tm.when == noDelete {
-					require.Positive(t, matched, "the write was not indexed")
+					want := fullPromptBlocks
+					if w.name != "prerequest" {
+						want = nextTurnBlocks()
+					}
+					require.Equal(t, want, matched, "the write was not indexed")
+					if f.p.syncerActive() {
+						require.NotEmpty(t, f.p.recent.snapshot(id.String()))
+					}
 					return
 				}
 				require.False(t, slices.Contains(f.p.indexerInst.Pods(), ServerID(id)), "returning endpoint is in the index")
@@ -170,4 +177,72 @@ func TestWriteAfterRoutineUpdateIsIndexed(t *testing.T) {
 
 	matched, _ := f.nextTurn(t)
 	require.Positive(t, matched, "the write was not indexed")
+}
+
+// An endpoint replaced by a new Endpoint object through a direct AddOrUpdate,
+// with no delete in between, gets a new registration epoch, so a write for a
+// request scheduled on the previous object is not indexed.
+func TestLateWriteAfterReplacementDoesNotIndexNewEndpoint(t *testing.T) {
+	writers := []struct {
+		name   string
+		params string
+		handle func() plugin.Handle
+	}{
+		{"prerequest", `{}`, testHandle},
+		{"continuation", `{"indexCompletions":true}`, testHandle},
+		{"synced", `{"indexCompletions":true}`, testHandleWithSyncer},
+	}
+	for _, w := range writers {
+		t.Run(w.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newContinuationFixtureWithParams(t, estimateTokenProducer, defaultLRUCapacityPerServer, w.params, w.handle())
+			id := f.decode.GetMetadata().ID
+			extract := func(ep fwkdl.Endpoint) {
+				require.NoError(t, f.p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+			}
+			extract(fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: id}, fwkdl.NewMetrics()))
+
+			req := completionsRequest(contPrompt)
+			result := &fwksched.SchedulingResult{
+				PrimaryProfileName: "decode",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"decode": {TargetEndpoints: []fwksched.Endpoint{f.decode}},
+				},
+			}
+			// The request is scheduled on the endpoint.
+			require.NoError(t, f.p.Produce(ctx, req, []fwksched.Endpoint{f.decode}))
+			preRequest := func() {
+				require.NoError(t, f.p.PreRequest(ctx, req, result))
+				f.p.wg.Wait()
+			}
+			respond := func() {
+				f.endStream(t, req, &fwkrh.Completion{Text: contCompletion, FinishReason: "stop"}, fwkrh.TerminationCauseNatural)
+			}
+			if w.name == "continuation" {
+				preRequest()
+			}
+			// The endpoint is replaced by a new object without a delete.
+			extract(fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: id}, fwkdl.NewMetrics()))
+			switch w.name {
+			case "prerequest":
+				preRequest()
+			case "continuation":
+				respond()
+			default:
+				preRequest()
+				respond()
+			}
+
+			matched, _ := f.nextTurn(t)
+			if w.name == "continuation" {
+				// The prompt was indexed before the replacement; the continuation was not.
+				require.Equal(t, fullPromptBlocks, matched, "continuation indexed on the replacement")
+			} else {
+				require.Zero(t, matched, "replacement matches blocks it does not hold")
+			}
+			if f.p.syncerActive() {
+				require.Empty(t, f.p.recent.snapshot(id.String()), "replacement has prompts in the recent window")
+			}
+		})
+	}
 }

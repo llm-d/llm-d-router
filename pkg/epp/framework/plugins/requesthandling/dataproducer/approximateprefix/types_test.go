@@ -40,6 +40,7 @@ func TestSchedulingContextState_Clone(t *testing.T) {
 		},
 		BestAvailableCachedTokens: 128,
 		BlockSize:                 64,
+		ScheduledEpoch:            7,
 	}
 
 	clonedState, ok := orig.Clone().(*SchedulingContextState)
@@ -51,6 +52,7 @@ func TestSchedulingContextState_Clone(t *testing.T) {
 	assert.Equal(t, orig.PrefixCacheServers, clonedState.PrefixCacheServers)
 	assert.Equal(t, orig.PredictedCachedTokens, clonedState.PredictedCachedTokens)
 	assert.Equal(t, orig.PerPromptHashes, clonedState.PerPromptHashes)
+	assert.Equal(t, orig.ScheduledEpoch, clonedState.ScheduledEpoch)
 
 	// Verify deep copy of slices and maps.
 	clonedState.PerPromptHashes[0][0] = 999

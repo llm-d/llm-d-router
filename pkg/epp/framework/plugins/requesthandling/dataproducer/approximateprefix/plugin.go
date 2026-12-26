@@ -374,22 +374,18 @@ type registeredEndpoint struct {
 	bornEpoch uint64
 }
 
-// writeForRegistration runs write, which indexes a request scheduled at
-// scheduledEpoch for id, unless id is no longer registered or its Endpoint was
+// isRegisteredAt reports whether a write for a request scheduled at
+// scheduledEpoch may index id: id is still registered and its Endpoint was not
 // registered after the request was scheduled. An endpoint that returns under
 // the same name may have restarted with an empty KV cache, and its delete
 // already cleared what the request indexed before it. Until Extract registers
-// an endpoint (epoch 0), every write runs.
-func (p *dataProducer) writeForRegistration(id ServerID, scheduledEpoch uint64, write func()) {
-	p.lifecycleMu.RLock()
-	defer p.lifecycleMu.RUnlock()
-	if p.epoch.Load() > 0 {
-		cur, ok := p.registeredEndpoints.Load(id.String())
-		if !ok || cur.(registeredEndpoint).bornEpoch > scheduledEpoch {
-			return
-		}
+// an endpoint (epoch 0), every write may run. Callers hold lifecycleMu.
+func (p *dataProducer) isRegisteredAt(id ServerID, scheduledEpoch uint64) bool {
+	if p.epoch.Load() == 0 {
+		return true
 	}
-	write()
+	cur, ok := p.registeredEndpoints.Load(id.String())
+	return ok && cur.(registeredEndpoint).bornEpoch <= scheduledEpoch
 }
 
 // indexer returns the shared indexer.
@@ -753,7 +749,8 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 			return
 		}
 		for i, s := range servers {
-			p.writeForRegistration(s.ServerID, state.ScheduledEpoch, func() {
+			p.lifecycleMu.RLock()
+			if p.isRegisteredAt(s.ServerID, state.ScheduledEpoch) {
 				for _, hashes := range state.PerPromptHashes {
 					record.inserted[s.ServerID] = append(record.inserted[s.ServerID], p.indexerInst.Add(hashes, s))
 					if p.syncerActive() {
@@ -763,7 +760,8 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 						}
 					}
 				}
-			})
+			}
+			p.lifecycleMu.RUnlock()
 		}
 	})
 
