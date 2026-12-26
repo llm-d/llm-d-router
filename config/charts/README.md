@@ -246,6 +246,8 @@ Entries are literal absolute paths of up to 1024 bytes. Queries, wildcards,
 percent escapes and dot segments are invalid. For a custom EPP config, set
 `requestHandler.httpAllowedPaths` in the selected file. If the Coordinator
 proxies the same path, include it in `server.http_allowed_paths` too.
+Before downgrading to an EPP version without this field, see
+[Rolling back the EPP image and configuration](#rolling-back-the-epp-image-and-configuration).
 
 The generated `HTTPRoute` supports up to 64 matches per rule. The chart takes
 gRPC generation methods from the selected parsers and adds methods listed in
@@ -748,6 +750,29 @@ dependency resolves the producer by its default name, the plugin type, unless a
 consumer parameter such as `inFlightLoadProducerName` names it. Key a shared
 producer whose consumers take no such parameter by its type, as `token-producer`
 is above.
+
+#### Rolling back the EPP image and configuration
+
+EPP strictly decodes `EndpointPickerConfig` at startup. For example, EPP
+v1.1.0 rejects `requestHandler.httpAllowedPaths` with
+`unknown field "requestHandler.httpAllowedPaths"`. Check the EPP container
+logs for the field name if a replacement pod fails to start.
+
+Use `helm history RELEASE` to find a working revision, then
+`helm rollback RELEASE REVISION --wait` to restore its rendered image and
+ConfigMap together. Helm uses the stored manifests even if your local values
+file still contains the newer field. Update that file before the next upgrade.
+
+An image-only downgrade can leave newer fields in the ConfigMap. Before
+changing `router.epp.image`, render the chart with the intended values.
+Check the file selected by `router.epp.pluginsConfigFile`, including
+fields from `router.epp.pluginsConfig`, `router.epp.pluginsCustomConfig` and
+chart defaults. For example, `router.clientHTTPAdditionalPaths` sets
+`requestHandler.httpAllowedPaths` in built-in configs. Validate the rendered
+file with the target EPP binary and the deployment's flags, for example
+`epp --validate-config --config-file epp-config.yaml --pool-name my-router`.
+If the target rejects a field, restore a compatible chart and values. Check
+the target version's route restrictions before removing an allowlist.
 
 #### Hot reload scheduling profiles
 

@@ -183,6 +183,35 @@ VALUES
     "${kubectl[@]}" rollout status "deployment/$release-epp" --timeout="${timeout}s"
 }
 
+epp_config() {
+    "${kubectl[@]}" get "configmap/$release-epp" -o go-template='{{ index .data "default-plugins.yaml" }}'
+}
+
+assert_config_rollback() {
+    local image restored output
+    image="$("${kubectl[@]}" get "deployment/$release-epp" \
+        -o jsonpath='{.spec.template.spec.containers[?(@.name=="epp")].image}')"
+    restored="$(epp_config)"
+    if [[ "$image" != "$previous_image" || -z "$restored" || "$restored" != "$previous_config" ]]; then
+        echo "Rollback did not restore the EPP image and config from revision 1" >&2
+        return 1
+    fi
+
+    # Run the restored binary against the upgrade's config without changing
+    # the serving pods or their ConfigMap. Only pass the synthetic test config.
+    if output="$("${kubectl[@]}" exec "deployment/$release-epp" -c epp -- \
+        /app/epp --validate-config --tracing=false --pool-name="$release" \
+        --config-text="$upgraded_config" 2>&1)"; then
+        echo "$release_tag accepted the upgrade's requestHandler.httpAllowedPaths" >&2
+        return 1
+    fi
+    # The logger can escape the quotes around the field name.
+    if [[ "${output//\\/}" != *'unknown field "requestHandler.httpAllowedPaths"'* ]]; then
+        echo "Expected an unknown field error for requestHandler.httpAllowedPaths, got: $output" >&2
+        return 1
+    fi
+}
+
 pods() {
     "${kubectl[@]}" get pods -l "$selector" -o go-template='
 {{- range .items -}}
@@ -320,6 +349,7 @@ start_forward
 echo "== Installing the previous release $release_tag"
 install_release "$previous_chart" "$previous_image" false
 previous_pods="$(pods)"
+previous_config="$(epp_config)"
 assert_serving blue
 
 echo "== Upgrading to the checkout under traffic"
@@ -330,6 +360,7 @@ traffic_pid=$!
 install_release "$current_chart" "$EPP_IMAGE" true
 stop_traffic
 upgraded_pods="$(pods)"
+upgraded_config="$(epp_config)"
 report_traffic Upgrade
 assert_serving blue
 assert_replaced Upgrade "$previous_pods" "$upgraded_pods"
@@ -347,5 +378,6 @@ rolled_back_pods="$(pods)"
 report_traffic Rollback
 assert_serving blue
 assert_replaced Rollback "$upgraded_pods" "$rolled_back_pods"
+assert_config_rollback
 
 echo "== $release_tag upgraded to the checkout and rolled back, serving at each point"
