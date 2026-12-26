@@ -99,7 +99,7 @@ func revLabels(revision string) map[string]string {
 	return map[string]string{testRevLabel: revision, testRoleLabel: "prefill"}
 }
 
-func podEvent(t *testing.T, pod *corev1.Pod, eventType fwkdl.EventType) fwkdl.NotificationEvent {
+func podEvent(t testing.TB, pod *corev1.Pod, eventType fwkdl.EventType) fwkdl.NotificationEvent {
 	t.Helper()
 	object, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pod)
 	if err != nil {
@@ -111,7 +111,7 @@ func podEvent(t *testing.T, pod *corev1.Pod, eventType fwkdl.EventType) fwkdl.No
 	return *result
 }
 
-func seedPods(t *testing.T, screener *Screener, pods ...*corev1.Pod) {
+func seedPods(t testing.TB, screener *Screener, pods ...*corev1.Pod) {
 	t.Helper()
 	handler := &podNotificationHandler{screener: screener}
 	for _, pod := range pods {
