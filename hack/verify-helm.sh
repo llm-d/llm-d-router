@@ -2808,6 +2808,16 @@ for protocol in http grpc; do
   fi
 done
 
+echo "Verifying Envoy's default upstream idle timeout..."
+envoy_default=$(${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway | ${YQ} 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml"))) | .data."envoy.yaml"')
+for cluster in original_destination_cluster inference_pool_fallback; do
+  got=$(echo "${envoy_default}" | CLUSTER="${cluster}" ${YQ} '.static_resources.clusters[] | select(.name == strenv(CLUSTER)) | .typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".common_http_protocol_options.idle_timeout')
+  if [ "${got}" != 4s ]; then
+    echo "Envoy ${cluster}: default idle_timeout is '${got}', want 4s"
+    exit 1
+  fi
+done
+
 echo "Verifying Envoy ext_proc message_timeout and GKE GCPBackendPolicy timeoutSec overrides..."
 envoy_timeout_output="${TEMP_DIR}/llm-d-router-standalone-envoy-timeout-render.yaml"
 ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.proxy.extProcMessageTimeout=2400s > "${envoy_timeout_output}" || exit 1
