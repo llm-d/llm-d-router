@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 46 18" width="46" height="18" role="img" aria-label="Con">
+  <rect x="0.75" y="0.75" width="44.5" height="16.5" rx="8.25" ry="8.25" fill="#ffebe9" stroke="#cf222e" stroke-width="1.2"/>
+  <circle cx="10.5" cy="9" r="2.8" fill="#cf222e"/>
+  <text x="27.5" y="12.7" text-anchor="middle" font-family='Helvetica, Arial, "Liberation Sans", sans-serif' font-size="10.5" font-weight="700" fill="#a40e26">Con</text>
+</svg>

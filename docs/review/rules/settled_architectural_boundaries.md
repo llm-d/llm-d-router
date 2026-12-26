@@ -5,7 +5,7 @@ When implementing overload shedding or scheduling filters: place shedding in `Sa
 
 ## Homogeneous base model and role per InferencePool
 When routing across models or disaggregated roles in an `InferencePool` or EPP: scope each pool and EPP to one homogeneous base model and role, routing distinct base models to separate pools via Gateway `HTTPRoute`.
-- Accept: Unioning endpoint model lists in `models-responder` on `GET /v1/models` for subset-loaded LoRA adapters.
+- Accept: Unioning endpoint model lists in `models-responder` on `GET /v1/models` for subset-loaded LoRA adapters, and serving disaggregated `encode`, `prefill`, and `decode` roles of one homogeneous base model in one `InferencePool` partitioned by `llm-d.ai/role` via `header-profile-handler` and role filters (Coordinator default and `cmd/router`).
 
 ## External conversation history vs bounded routing state
 When adding multi-turn session handling or stateful routing plugins: never store client conversation history in the router, while allowing bounded in-memory routing and session state with capacity caps and endpoint-deletion cleanup.

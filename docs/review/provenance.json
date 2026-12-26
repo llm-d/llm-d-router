@@ -554,7 +554,8 @@
         }
       ],
       "accept_decisions": [
-        "decisions/models_responder_generic_extension_point.md"
+        "decisions/models_responder_generic_extension_point.md",
+        "decisions/single_pool_multi_role_disaggregation.md"
       ],
       "accept_examples": [
         {
@@ -568,6 +569,12 @@
           "url": "https://github.com/llm-d/llm-d-router/pull/2308#pullrequestreview-5483618104",
           "author": "human:ahg-g",
           "last_modified": "2026-10-11T14:20:56Z"
+        },
+        {
+          "id": "pr-2134",
+          "url": "https://github.com/llm-d/llm-d-router/pull/2134",
+          "author": "human:roytman",
+          "last_modified": "2026-07-28T06:08:28Z"
         }
       ],
       "decisions": [
