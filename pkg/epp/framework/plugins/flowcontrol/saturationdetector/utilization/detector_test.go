@@ -142,6 +142,21 @@ func TestUtilizationDetectorFactory(t *testing.T) {
 			configJSON: []byte(`{"stalenessPolicy": "bogus"}`),
 			wantError:  true,
 		},
+		{
+			name:       "valid staleness policy: hold",
+			configJSON: []byte(`{"stalenessPolicy": "hold", "stalenessHoldDuration": "10s"}`),
+			wantError:  false,
+		},
+		{
+			name:       "invalid hold duration",
+			configJSON: []byte(`{"stalenessPolicy": "hold", "stalenessHoldDuration": "0s"}`),
+			wantError:  true,
+		},
+		{
+			name:       "hold duration without the hold policy",
+			configJSON: []byte(`{"stalenessHoldDuration": "10s"}`),
+			wantError:  true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -166,6 +181,11 @@ func TestBuildConfigDefaultsStalenessPolicy(t *testing.T) {
 	cfg, err := buildConfig(&apiConfig{})
 	require.NoError(t, err)
 	require.Equal(t, StalenessSaturated, cfg.StalenessPolicy)
+	require.Zero(t, cfg.StalenessHoldDuration)
+
+	cfg, err = buildConfig(&apiConfig{StalenessPolicy: ptr.To(StalenessHold)})
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Second, cfg.StalenessHoldDuration)
 }
 
 // With kvCacheUtilThreshold unset, an endpoint's KV cache term is its KV cache usage and the
@@ -413,6 +433,44 @@ func TestDetector_SaturationIgnorePolicy(t *testing.T) {
 
 			got := detector.Saturation(context.Background(), tc.pods)
 			require.InDelta(t, tc.wantSaturation, got, 1e-4, "Saturation mismatch")
+		})
+	}
+}
+
+func TestDetector_SaturationHoldPolicy(t *testing.T) {
+	t.Parallel()
+
+	// Config: Queue=5, KV=1.0, stale after 1h, held until 3h.
+	config := Config{
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      1.0,
+		MetricsStalenessThreshold: time.Hour,
+		StalenessPolicy:           StalenessHold,
+		StalenessHoldDuration:     2 * time.Hour,
+	}
+	now := time.Now()
+	fresh, held, expired := now, now.Add(-2*time.Hour), now.Add(-4*time.Hour)
+	noMetrics := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "pod", Namespace: "ns1"}}, nil)
+
+	for _, tc := range []struct {
+		name           string
+		pods           []fwkdl.Endpoint
+		wantSaturation float64
+	}{
+		{name: "held_with_room", pods: []fwkdl.Endpoint{makePodMetric("pod1", 2, 0.1, held)}, wantSaturation: 0.4},
+		{name: "held_and_full", pods: []fwkdl.Endpoint{makePodMetric("pod1", 5, 0.1, held)}, wantSaturation: 1.0},
+		{name: "held_counts_requests_sent_since", pods: []fwkdl.Endpoint{withInFlightLoad(makePodMetric("pod1", 2, 0.1, held), 5)}, wantSaturation: 1.0},
+		{name: "held_and_fresh_are_averaged", pods: []fwkdl.Endpoint{makePodMetric("pod1", 5, 0.1, held), makePodMetric("pod2", 0, 0.2, fresh)}, wantSaturation: 0.6},
+		{name: "expired_is_excluded", pods: []fwkdl.Endpoint{makePodMetric("pod1", 5, 0.1, expired), makePodMetric("pod2", 0, 0.2, fresh)}, wantSaturation: 0.2},
+		{name: "all_expired", pods: []fwkdl.Endpoint{makePodMetric("pod1", 5, 0.1, expired)}, wantSaturation: 0},
+		{name: "never_scraped", pods: []fwkdl.Endpoint{makePodMetric("pod1", 0, 0, time.Time{})}, wantSaturation: 0},
+		{name: "no_metrics", pods: []fwkdl.Endpoint{noMetrics}, wantSaturation: 0},
+		{name: "no_candidates", wantSaturation: 1.0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			detector := NewDetector("test-detector", config, logr.Discard())
+			require.InDelta(t, tc.wantSaturation, detector.Saturation(t.Context(), tc.pods), 1e-9)
 		})
 	}
 }
@@ -1364,6 +1422,27 @@ func TestDetector_StaleEndpointObservabilityIgnore(t *testing.T) {
 
 	require.Equal(t, 1.0, staleGaugeValue(t, detectorName, ""),
 		"the stale endpoint gauge must record under the ignore policy too")
+}
+
+func TestDetector_StaleEndpointObservabilityHold(t *testing.T) {
+	t.Parallel()
+
+	eppmetrics.Register()
+	detectorName := "stale-observability-hold-test"
+	detector := NewDetector(detectorName, Config{
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      0.90,
+		MetricsStalenessThreshold: time.Hour,
+		StalenessPolicy:           StalenessHold,
+		StalenessHoldDuration:     2 * time.Hour,
+	}, logr.Discard())
+
+	detector.Saturation(t.Context(), []fwkdl.Endpoint{
+		makePodMetric("held", 1, 0.1, time.Now().Add(-2*time.Hour)),
+		makePodMetric("expired", 1, 0.1, time.Now().Add(-4*time.Hour)),
+	})
+
+	require.Equal(t, 2.0, staleGaugeValue(t, detectorName, ""), "a held endpoint is stale too")
 }
 
 // warnCountingSink records how many Info messages contain match.

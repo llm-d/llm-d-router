@@ -246,7 +246,8 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // publishes one.
 //
 // Pods with missing or stale metrics contribute 1.0 under the saturated policy, or are excluded
-// from the average under the ignore policy.
+// from the average under the ignore policy. Under the hold policy, a pod is scored with its last
+// metrics for a bounded time and then excluded.
 //
 // # Scrape-lag compensation
 //
@@ -287,22 +288,26 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	}
 
 	var totalScore, queueScore, kvScore, projectedScore, staleScore float64
-	var staleCount, atQueueThreshold, atKVThreshold, atProjectedCapacity int
+	var staleCount, excluded, atQueueThreshold, atKVThreshold, atProjectedCapacity int
 	for _, e := range candidates {
 		podMetrics := e.GetMetrics()
 
 		if podMetrics == nil || time.Since(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold {
-			if d.config.StalenessPolicy != StalenessIgnore {
-				// Saturated: an endpoint whose metrics are missing or stale scores as fully
-				// saturated. A fleet-wide metrics collection failure therefore halts dispatch
-				// entirely rather than admitting blind; the gauge and the rate-limited log below
-				// exist so operators can tell that stall apart from genuine overload (which
-				// typically scores above 1.0).
+			staleCount++
+			if d.config.StalenessPolicy != StalenessIgnore && d.config.StalenessPolicy != StalenessHold {
+				// An endpoint whose metrics are missing or stale scores as fully saturated. A
+				// fleet-wide metrics collection failure therefore halts dispatch entirely rather
+				// than admitting blind; the gauge and the rate-limited log below exist so
+				// operators can tell that stall apart from genuine overload (which typically
+				// scores above 1.0).
 				totalScore += 1.0
 				staleScore += 1.0
+				continue
 			}
-			staleCount++
-			continue
+			if !d.held(podMetrics) {
+				excluded++
+				continue
+			}
 		}
 
 		attrs := e.GetAttributes()
@@ -337,14 +342,11 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		d.maybeLogStaleEndpoints(staleCount, len(candidates))
 	}
 
-	scored := float64(len(candidates))
-	// Under ignore, stale endpoints are out of the average; if every candidate is stale the pool
-	// scores 0.0 and dispatch continues, consistent with Filter's fail-open fallback.
-	if d.config.StalenessPolicy == StalenessIgnore {
-		scored -= float64(staleCount)
-		if scored == 0 {
-			return 0.0
-		}
+	// Excluded endpoints are out of the average. If every candidate is excluded the pool scores
+	// 0.0 and dispatch continues, consistent with Filter's fail-open fallback.
+	scored := float64(len(candidates) - excluded)
+	if scored == 0 {
+		return 0.0
 	}
 
 	saturation := totalScore / scored
@@ -367,6 +369,14 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		}
 	}
 	return saturation
+}
+
+// held reports whether the hold policy still scores an endpoint with these stale metrics. The
+// in-flight credit goes on counting the requests that were dispatched since the last scrape, so the
+// queue term follows new load during a hold.
+func (d *Detector) held(podMetrics *datalayer.Metrics) bool {
+	return d.config.StalenessPolicy == StalenessHold && podMetrics != nil && !podMetrics.UpdateTime.IsZero() &&
+		time.Since(podMetrics.UpdateTime) <= d.config.MetricsStalenessThreshold+d.config.StalenessHoldDuration
 }
 
 // termLogDue reports whether staleWarnInterval has passed since the last log of saturation terms

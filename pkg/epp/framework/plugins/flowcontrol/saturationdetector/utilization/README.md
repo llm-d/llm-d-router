@@ -33,7 +33,7 @@ With the default thresholds (5 and 1.0), two endpoints with empty queues and 100
 The line is logged at most once every 30 seconds for each stage. An admission plugin such as `prefix-cache-aware-admitter` evaluates the endpoints kept for one request under the same stage name, so its evaluation can log the line for that interval, with `endpoints` below the size of the stage.
 
 **Heterogeneous Deployments:** Because this detector calculates saturation as an unweighted average of individual endpoint scores, it treats all endpoints equally regardless of their physical capacity. In deployments with heterogeneous compute (e.g., mixing H100 and L4 nodes), a small, saturated endpoint has the exact same impact on global backpressure as a massive, saturated endpoint. Contrast this with the Concurrency Detector, which evaluates saturation as a single aggregate fraction, biasing toward larger endpoints.
-*Note: Endpoints with missing or stale metrics are scored according to `stalenessPolicy`: as 100% saturated under `saturated` (default), or excluded from the pool average under `ignore`. An empty candidate list reads 1.0 under both policies.*
+*Note: Endpoints with missing or stale metrics are scored according to `stalenessPolicy`: as 100% saturated under `saturated` (default), excluded from the pool average under `ignore`, or with their last metrics for `stalenessHoldDuration` and then excluded under `hold`. An empty candidate list reads 1.0 under both policies.*
 
 **Operational dependency:** under `saturated`, a fleet-wide scrape outage pins
 `flow_control_pool_saturation` at 1.0 and halts dispatch entirely. The `flow_control_stale_endpoints` gauge and a
@@ -47,12 +47,16 @@ average and scores an all-stale pool at 0.0, consistent with the Filter's fail-o
 a fleet-wide scrape outage means dispatching with no backpressure signal at all; the stale-endpoints gauge and
 detector log are the primary operational signal in that posture.
 
+`hold` is between the two. A stale endpoint keeps the score of its last scrape for `stalenessHoldDuration` and is
+then excluded, as under `ignore`. A short scrape gap therefore neither halts dispatch nor drops the backpressure, and
+with an `inflight-load-producer` the queue term still counts every request that is sent during the gap. A pool whose
+metrics EPP has never read dispatches, so a wrong scrape path does not stop its traffic.
+
 `stalenessPolicy` governs the `SaturationDetector` role only. The `Filter` role always drops stale candidates
 and falls back to the original list when every candidate is stale, independent of this setting. Slow scrape
 cadences should be tuned with `metricsStalenessThreshold` rather than `ignore`: if the poll interval is
 longer than the staleness threshold, every sample reads stale between polls and `saturated` will block
-dispatch almost continuously. The policy field is an enum so additional degradations (for example, holding
-the last known score for a bounded window) can be added later.
+dispatch almost continuously.
 
 **Scrape-lag compensation:** `WaitingQueueSize` is scraped on a poller while the Flow Controller's dispatch loop runs far faster, so between two scrapes the queue term is stale-low and the gate would let the controller over-dispatch. When an `inflight-load-producer` is configured, the queue term is corrected by the in-flight requests the scrape does not yet reflect:
 
@@ -132,7 +136,8 @@ The plugin accepts JSON parameters decoding to the following fields:
 - `queueDepthThreshold` (`int`): Target waiting queue depth limit. Serves as the "ideal" queue capacity for a single endpoint. Must be > 0. (Default: `5`)
 - `kvCacheUtilThreshold` (`float64`): Target KV cache memory utilization limit, expressed as a fraction. Must be in `(0.0, 1.0]`. (Default: `1.0`)
 - `metricsStalenessThreshold` (`string` / duration): Maximum age of metrics before an endpoint is considered stale. How stale endpoints are scored is controlled by `stalenessPolicy`. Must be > 0. (Default: `"200ms"`)
-- `stalenessPolicy` (`string`): How endpoints with missing or stale metrics contribute to pool saturation: `"saturated"` scores them as fully saturated; `"ignore"` excludes them from the saturation average. (Default: `"saturated"`)
+- `stalenessPolicy` (`string`): How endpoints with missing or stale metrics contribute to pool saturation: `"saturated"` scores them as fully saturated; `"ignore"` excludes them from the saturation average; `"hold"` scores them with their last metrics for `stalenessHoldDuration` and then excludes them. (Default: `"saturated"`)
+- `stalenessHoldDuration` (`string` / duration): How long past `metricsStalenessThreshold` the `"hold"` policy keeps scoring an endpoint with its last metrics. Must be > 0, and only valid with `"hold"`. (Default: `"5s"`)
 - `headroom` (`float64`): Allowed burst capacity above the ideal thresholds, expressed as a fraction (e.g., `0.2` for 20%). Must be >= 0.0. (Default: `0.0`)
 - `inFlightLoadProducerName` (`string`): Name of the `inflight-load-producer` whose `InFlightLoad` attribute supplies the scrape-lag credit and the projected KV cache growth. Empty selects the default producer. (Default: `""`)
 
