@@ -26,6 +26,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -210,8 +211,8 @@ func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 		Model:     "llama-3",
 		TokenIDs:  []uint32{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345},
 		MultimodalEntries: []pipeline.MultimodalEntry{
-			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
-			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: testKwargsB, Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3, IsEmbed: []bool{false, true, true}}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: testKwargsB, Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3, IsEmbed: []bool{true, true, false}}},
 		},
 		ECTransferParams: []map[string]any{
 			{"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
@@ -253,6 +254,15 @@ func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 	}
 	if imageHashes[0] != "hash-a" || imageHashes[1] != "hash-b" {
 		t.Fatalf("unexpected mm_hashes: %v", imageHashes)
+	}
+
+	// Verify each placeholder keeps its own is_embed mask
+	wantPlaceholders := map[string]any{"image": []any{
+		map[string]any{"offset": 1.0, "length": 3.0, "is_embed": []any{false, true, true}},
+		map[string]any{"offset": 4.0, "length": 3.0, "is_embed": []any{true, true, false}},
+	}}
+	if got := features["mm_placeholders"]; !reflect.DeepEqual(got, wantPlaceholders) {
+		t.Fatalf("mm_placeholders = %v, want %v", got, wantPlaceholders)
 	}
 
 	// Verify kwargs_data carries per-image base64 tensors

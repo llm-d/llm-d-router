@@ -499,7 +499,12 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 		if !omitted {
 			reqCtx.MultimodalEntries[i].KwargsData = kwargs[idx]
 		}
-		reqCtx.MultimodalEntries[i].Placeholder = placeholders[idx]
+		ph := placeholders[idx]
+		isEmbed, err := reqcommon.PlaceholderIsEmbed(ph.IsEmbed, ph.Length)
+		if err != nil {
+			return fmt.Errorf("render response mm_placeholders[%s][%d].is_embed %w", mod, idx, err)
+		}
+		reqCtx.MultimodalEntries[i].Placeholder = pipeline.PlaceholderRange{Offset: ph.Offset, Length: ph.Length, IsEmbed: isEmbed}
 		if idx < len(metadata) {
 			reqCtx.MultimodalEntries[i].MMMetadata = metadata[idx]
 		}
@@ -512,11 +517,28 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 		reqCtx.MMPayload = s.mmPayload
 	}
 
-	logger.V(logutil.DEBUG).Info("response",
-		"mm_hashes", renderResp.Features.MMHashes,
-		"mm_placeholders", renderResp.Features.MMPlaceholders,
-		"kwargs_data_len", totalKwargs,
-		"mm_metadata_len", totalMetadata)
+	if v := logger.V(logutil.DEBUG); v.Enabled() {
+		// A video mask has one element per token, so log how many are set.
+		spans := make([]map[string]int, len(reqCtx.MultimodalEntries))
+		for i, entry := range reqCtx.MultimodalEntries {
+			p := entry.Placeholder
+			embeds := p.Length
+			if p.IsEmbed != nil {
+				embeds = 0
+				for _, set := range p.IsEmbed {
+					if set {
+						embeds++
+					}
+				}
+			}
+			spans[i] = map[string]int{"offset": p.Offset, "length": p.Length, "embeds": embeds}
+		}
+		v.Info("response",
+			"mm_hashes", renderResp.Features.MMHashes,
+			"mm_placeholders", spans,
+			"kwargs_data_len", totalKwargs,
+			"mm_metadata_len", totalMetadata)
+	}
 	logger.V(logutil.DEFAULT).Info("complete", "token_ids_len", len(renderResp.TokenIDs), "mm_entries", totalHashes)
 	return nil
 }
@@ -651,10 +673,18 @@ type renderResponse struct {
 }
 
 type renderFeatures struct {
-	MMHashes       map[reqcommon.Modality][]string                    `json:"mm_hashes"`
-	MMPlaceholders map[reqcommon.Modality][]pipeline.PlaceholderRange `json:"mm_placeholders"`
-	KwargsData     map[reqcommon.Modality][]string                    `json:"kwargs_data"`
-	MMMetadata     map[reqcommon.Modality][]string                    `json:"mm_metadata"`
+	MMHashes       map[reqcommon.Modality][]string            `json:"mm_hashes"`
+	MMPlaceholders map[reqcommon.Modality][]renderPlaceholder `json:"mm_placeholders"`
+	KwargsData     map[reqcommon.Modality][]string            `json:"kwargs_data"`
+	MMMetadata     map[reqcommon.Modality][]string            `json:"mm_metadata"`
+}
+
+// renderPlaceholder keeps is_embed untyped so it is checked by the same rule
+// as a client mask; decoding into []bool would turn a null entry into false.
+type renderPlaceholder struct {
+	Offset  int `json:"offset"`
+	Length  int `json:"length"`
+	IsEmbed any `json:"is_embed"`
 }
 
 // completionsRenderResponse is a minimal view of the per-prompt object returned

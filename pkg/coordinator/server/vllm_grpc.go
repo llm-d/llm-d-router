@@ -40,6 +40,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
 
 var errNumSequencesUnsupported = errors.New("num_sequences > 1 is not supported")
@@ -1172,9 +1173,42 @@ func extractHTTPMediaItems(parsed map[string]any, tokenCount int) ([]*vllmpb.Med
 	return items, imageCount, otherCount, nil
 }
 
+// checkMediaHashed runs steps.CheckModalitiesHashed on the fields that carry
+// items. Fields without any are left out: they become no media item, so a
+// request that carries them is accepted.
+func checkMediaHashed(features, hashesMap map[string]any) error {
+	hashed := make([]reqcommon.Modality, 0, len(hashesMap))
+	for mod, v := range hashesMap {
+		if hashes, _ := v.([]any); len(hashes) > 0 {
+			hashed = append(hashed, reqcommon.Modality(mod))
+		}
+	}
+	withItems := make(map[string]any, 2)
+	for _, field := range []string{"mm_placeholders", "kwargs_data"} {
+		switch v := features[field].(type) {
+		case []any:
+			if len(v) > 0 {
+				withItems[field] = v
+			}
+		case map[string]any:
+			byModality := make(map[string]any, len(v))
+			for mod, items := range v {
+				if list, _ := items.([]any); len(list) > 0 {
+					byModality[mod] = list
+				}
+			}
+			withItems[field] = byModality
+		}
+	}
+	return steps.CheckModalitiesHashed(withItems, hashed)
+}
+
 func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vllmpb.MediaItem, int, int, error) {
 	hashesMap, ok, err := decodeOptionalObjectField(features, "mm_hashes")
 	if err != nil {
+		return nil, 0, 0, err
+	}
+	if err := checkMediaHashed(features, hashesMap); err != nil {
 		return nil, 0, 0, err
 	}
 	if !ok || len(hashesMap) == 0 {
@@ -1253,6 +1287,10 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 			if err != nil {
 				return nil, 0, 0, errors.New("features.mm_placeholders.length must be a non-negative integer")
 			}
+			isEmbed, err := reqcommon.PlaceholderIsEmbed(pMap["is_embed"], length)
+			if err != nil {
+				return nil, 0, 0, fmt.Errorf("features.mm_placeholders[%s][%d].is_embed: %w", modKey, i, err)
+			}
 			if tokenCount >= 0 && (offset >= tokenCount || length > tokenCount-offset) {
 				return nil, 0, 0, errors.New("features.mm_placeholders span exceeds token_ids length")
 			}
@@ -1286,6 +1324,7 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 						Offset:     uint64(offset), //#nosec G115 -- NonNegativeInt verified >= 0
 						Length:     uint64(length), //#nosec G115 -- NonNegativeInt verified >= 0
 						MmHash:     proto.String(hash),
+						IsEmbed:    isEmbed,
 					},
 				},
 			})

@@ -220,10 +220,7 @@ func buildPrefillMMFeatures(entries []pipeline.MultimodalEntry, ecTransferParams
 	for _, entry := range entries {
 		mod := entry.Modality
 		hashesByMod[mod] = append(hashesByMod[mod], entry.Hash)
-		placeholdersByMod[mod] = append(placeholdersByMod[mod], map[string]any{
-			"offset": entry.Placeholder.Offset,
-			"length": entry.Placeholder.Length,
-		})
+		placeholdersByMod[mod] = append(placeholdersByMod[mod], placeholderWire(entry.Placeholder.Offset, entry.Placeholder))
 		if _, ok := ecDescriptor(ecTransferParams, entry.Hash); ok && entry.MMMetadata != "" {
 			kwargsByMod[mod] = append(kwargsByMod[mod], nil)
 			metadataByMod[mod] = append(metadataByMod[mod], kwargsSentinel(entry.MMMetadata))
@@ -674,12 +671,12 @@ func modalitiesInFeatures(features map[string]any, field string) ([]reqcommon.Mo
 	return out, nil
 }
 
-// checkModalitiesHashed reports an error when mm_placeholders or kwargs_data
+// CheckModalitiesHashed reports an error when mm_placeholders or kwargs_data
 // carries a modality hashed does not name. Only modalities mm_hashes names
 // become entries, so skipping the extra key would drop the item from the
 // prefill and decode bodies while its placeholder tokens stay in token_ids,
 // leaving the engine placeholders with nothing behind them.
-func checkModalitiesHashed(features map[string]any, hashed []reqcommon.Modality) error {
+func CheckModalitiesHashed(features map[string]any, hashed []reqcommon.Modality) error {
 	known := make(map[reqcommon.Modality]struct{}, len(hashed))
 	for _, mod := range hashed {
 		known[mod] = struct{}{}
@@ -705,7 +702,7 @@ func checkModalitiesHashed(features map[string]any, hashed []reqcommon.Modality)
 // a text-only request.
 //
 // mm_hashes names the modality set, so a modality only the other fields carry is
-// ErrBadRequest (see checkModalitiesHashed). Per modality, mm_hashes and
+// ErrBadRequest (see CheckModalitiesHashed). Per modality, mm_hashes and
 // mm_placeholders are required and of equal length; kwargs_data is optional, and
 // an absent field or null item means "resolve from the encoder cache by hash".
 // A wrong type, length mismatch, or unexpected element is ErrBadRequest.
@@ -717,7 +714,7 @@ func extractMultimodalEntries(features map[string]any) ([]pipeline.MultimodalEnt
 	if err != nil {
 		return nil, err
 	}
-	if err := checkModalitiesHashed(features, modalities); err != nil {
+	if err := CheckModalitiesHashed(features, modalities); err != nil {
 		return nil, err
 	}
 	if len(modalities) == 0 {
@@ -780,6 +777,11 @@ func extractMultimodalEntries(features map[string]any) ([]pipeline.MultimodalEnt
 				return nil, fmt.Errorf("mm_placeholders[%s][%d].length: %v: %w", mod, i, err, pipeline.ErrBadRequest)
 			}
 
+			isEmbed, err := reqcommon.PlaceholderIsEmbed(pMap["is_embed"], length)
+			if err != nil {
+				return nil, fmt.Errorf("mm_placeholders[%s][%d].is_embed: %v: %w", mod, i, err, pipeline.ErrBadRequest)
+			}
+
 			// Empty KwargsData is the "resolve from cache" sentinel: either the
 			// whole kwargs_data field is absent or this item is null.
 			var kwarg string
@@ -798,13 +800,25 @@ func extractMultimodalEntries(features map[string]any) ([]pipeline.MultimodalEnt
 				Hash:       hash,
 				KwargsData: kwarg,
 				Placeholder: pipeline.PlaceholderRange{
-					Offset: offset,
-					Length: length,
+					Offset:  offset,
+					Length:  length,
+					IsEmbed: isEmbed,
 				},
 			})
 		}
 	}
 	return entries, nil
+}
+
+// placeholderWire is the JSON form of a placeholder sent to a worker at the
+// given offset. is_embed is sent only when set: vLLM reads its absence as
+// "every position", so an unmasked span serializes as offset and length only.
+func placeholderWire(offset int, p pipeline.PlaceholderRange) map[string]any {
+	m := map[string]any{"offset": offset, "length": p.Length}
+	if p.IsEmbed != nil {
+		m["is_embed"] = p.IsEmbed
+	}
+	return m
 }
 
 // validatePlaceholderBounds checks that every placeholder span [offset,

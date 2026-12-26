@@ -46,6 +46,11 @@ import (
 
 func TestEncodeStep_ParallelFanOut(t *testing.T) {
 	var requestCount atomic.Int32
+	wantIsEmbed := map[string][]any{
+		"hash-a": {false, true, true},
+		"hash-b": {true, false, true},
+		"hash-c": {true, true, false},
+	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount.Add(1)
@@ -87,6 +92,12 @@ func TestEncodeStep_ParallelFanOut(t *testing.T) {
 
 		// Echo the per-image hash back as the ec_transfer_params key
 		hash, _ := imageHashes[0].(string)
+		wantPlaceholders := map[string]any{"image": []any{
+			map[string]any{"offset": 1.0, "length": 3.0, "is_embed": wantIsEmbed[hash]},
+		}}
+		if got := features["mm_placeholders"]; !reflect.DeepEqual(got, wantPlaceholders) {
+			t.Errorf("mm_placeholders for %s = %v, want %v", hash, got, wantPlaceholders)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ec_transfer_params": map[string]any{
 				hash: map[string]any{
@@ -116,9 +127,9 @@ func TestEncodeStep_ParallelFanOut(t *testing.T) {
 		Model:     testModelName,
 		TokenIDs:  []uint32{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345},
 		MultimodalEntries: []pipeline.MultimodalEntry{
-			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: "dGVuc29yLWE=", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
-			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: "dGVuc29yLWI=", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
-			{Modality: reqcommon.ModalityImage, Hash: "hash-c", KwargsData: "dGVuc29yLWM=", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: "dGVuc29yLWE=", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3, IsEmbed: []bool{false, true, true}}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: "dGVuc29yLWI=", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3, IsEmbed: []bool{true, false, true}}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-c", KwargsData: "dGVuc29yLWM=", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3, IsEmbed: []bool{true, true, false}}},
 		},
 	}
 
