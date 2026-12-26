@@ -165,6 +165,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlRequestsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlResumedQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlResumedRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlDecodeContinuationsBypassedTotal)
 		metrics.Registry.MustRegister(llmdFlowControlResumedRequestQueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsIssuedTotal)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsTotal)
@@ -267,6 +268,7 @@ func Reset() {
 	llmdFlowControlRequestsTotal.Reset()
 	llmdFlowControlResumedQueueSize.Reset()
 	llmdFlowControlResumedRequestsTotal.Reset()
+	llmdFlowControlDecodeContinuationsBypassedTotal.Reset()
 	llmdFlowControlResumedRequestQueueDuration.Reset()
 	llmdFlowControlRevocationsIssuedTotal.Reset()
 	llmdFlowControlRevocationsTotal.Reset()
@@ -1056,6 +1058,11 @@ func DecFlowControlResumedQueueSize(priority, inferencePool string) {
 // IncFlowControlResumedRequestsTotal increments the resumed request counter for a given outcome.
 func IncFlowControlResumedRequestsTotal(outcome, priority, inferencePool string) {
 	llmdFlowControlResumedRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
+}
+
+// IncFlowControlDecodeContinuationsBypassed counts a decode continuation admitted without queuing.
+func IncFlowControlDecodeContinuationsBypassed(inferencePool, modelName string) {
+	llmdFlowControlDecodeContinuationsBypassedTotal.WithLabelValues(inferencePool, modelName).Inc()
 }
 
 // RecordFlowControlResumedRequestQueueDuration records the queue residency duration of a resumed request.

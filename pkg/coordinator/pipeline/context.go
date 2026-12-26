@@ -74,6 +74,7 @@ var internalForwardingHeaders = map[string]bool{
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
+	routing.DecodeContinuationHeader:      true,
 
 	// Set by the gateway's Envoy for EPP's endpoint-health-filter. A client of
 	// the coordinator has no use for it.

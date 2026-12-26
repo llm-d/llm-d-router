@@ -323,6 +323,15 @@ func TestNewConfigFromAPI(t *testing.T) {
 				assert.Equal(t, defaultEvictionConfirmationTimeout, cfg.EvictionConfirmationTimeout)
 			},
 		},
+		{
+			name: "DecodeContinuationBypass_ShouldTranslate",
+			apiConfig: &configapiv1.FlowControlConfig{
+				DecodeContinuationBypass: true,
+			},
+			assertion: func(t *testing.T, cfg *Config) {
+				assert.True(t, cfg.DecodeContinuationBypass, "DecodeContinuationBypass should be translated")
+			},
+		},
 	}
 
 	for _, tc := range testCases {

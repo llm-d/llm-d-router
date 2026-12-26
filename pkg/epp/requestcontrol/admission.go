@@ -37,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -168,6 +169,16 @@ func endpointStages(ep fwkdl.Endpoint) (prefill, decode bool) {
 	return false, false
 }
 
+// hasDecodeEndpoint reports whether any endpoint in pool serves the decode stage, as endpointStages classifies it.
+func hasDecodeEndpoint(pool []fwkdl.Endpoint) bool {
+	for _, ep := range pool {
+		if _, decode := endpointStages(ep); decode {
+			return true
+		}
+	}
+	return false
+}
+
 // --- LegacyAdmissionController ---
 
 // LegacyAdmissionController implements saturation-based admission control.
@@ -217,9 +228,10 @@ func (lac *LegacyAdmissionController) Admit(
 // FlowControlAdmissionController delegates admission decisions to the Flow Control layer.
 // It uses the provided Flow Controller to enqueue the request and await an outcome.
 type FlowControlAdmissionController struct {
-	flowController     flowController
-	poolName           string
-	endpointCandidates contracts.EndpointCandidates
+	flowController           flowController
+	poolName                 string
+	endpointCandidates       contracts.EndpointCandidates
+	decodeContinuationBypass bool
 }
 
 // NewFlowControlAdmissionController creates a new FlowControlAdmissionController.
@@ -235,6 +247,18 @@ func NewFlowControlAdmissionController(
 	}
 }
 
+// WithDecodeContinuationBypass makes Admit admit a request marked as a decode
+// continuation (see Director.markDecodeContinuation) without queuing it. Such a
+// call pulls KV a prefill worker holds for it, and its request was already
+// admitted once, at its prefill call; queued behind new requests while prefill
+// is saturated, it can wait until the hold lapses. A continuation for which no
+// candidate endpoint serves decode is queued as usual, so it waits for a decode
+// endpoint instead of failing at scheduling.
+func (fcac *FlowControlAdmissionController) WithDecodeContinuationBypass(enabled bool) *FlowControlAdmissionController {
+	fcac.decodeContinuationBypass = enabled
+	return fcac
+}
+
 // Admit implements the AdmissionController interface by deferring the admission decision to the Flow Control system
 // via EnqueueAndWait. Saturation is enforced downstream by the dispatch cycle, which gates lower-priority bands as
 // pool saturation approaches their usage limits; queued requests may be rejected on capacity or evicted on TTL expiry.
@@ -246,6 +270,17 @@ func (fcac *FlowControlAdmissionController) Admit(
 	logger := log.FromContext(ctx)
 	logger.V(logutil.TRACE).Info("Executing FlowControlAdmissionController",
 		"requestID", reqCtx.SchedulingRequest.RequestID, "priority", priority, "fairnessID", reqCtx.SchedulingRequest.FairnessID)
+
+	if fcac.decodeContinuationBypass && isDecodeContinuation(ctx) {
+		if hasDecodeEndpoint(fcac.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)) {
+			logger.V(logutil.DEBUG).Info("Decode continuation admitted without queuing",
+				"requestID", reqCtx.SchedulingRequest.RequestID)
+			metrics.IncFlowControlDecodeContinuationsBypassed(fcac.poolName, reqCtx.IncomingModelName)
+			return nil
+		}
+		logger.V(logutil.DEBUG).Info("Decode continuation queued: no decode endpoint",
+			"requestID", reqCtx.SchedulingRequest.RequestID)
+	}
 
 	initialEffectiveTTL := time.Duration(0)
 	if rawTTL, ok := metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.InferenceTTLHeaderKey); ok {
