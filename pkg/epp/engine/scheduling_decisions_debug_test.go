@@ -35,7 +35,7 @@ func TestSchedulingDecisionsDebugHandlerReturnsDecisions(t *testing.T) {
 	c := recorder.Begin("req-1", "model-a")
 	c.ProfileStarted("default", 3)
 	c.FilterRan("test-filter", "my-filter", 3, 1)
-	c.Picked([]string{"pod1"}, []float64{1}, []string{"pod1"})
+	c.Picked("max-score-picker", []string{"pod1"}, []float64{1}, []string{"pod1"})
 	recorder.Commit(c, time.Date(2025, 1, 2, 3, 4, 6, 0, time.UTC), "pod1", "")
 
 	handler := NewSchedulingDecisionsDebugHandler(recorder)

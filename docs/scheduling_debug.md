@@ -58,7 +58,8 @@ This endpoint is available in the EPP controller-manager server path. The standa
               }
             }
           ],
-          "targetEndpoints": ["default/pod1"]
+          "targetEndpoints": ["default/pod1"],
+          "picker": "max-score-picker"
         }
       ],
       "targetEndpoint": "default/pod1"
@@ -75,6 +76,7 @@ Entries are returned newest first. Each decision covers one scheduling attempt a
   - `scorers`: each scorer's identity and configured weight.
   - `topEndpoints`: the highest-scoring endpoints by weighted score, each with the raw score every scorer assigned it. `scorerScores` keys are `<name>/<type>`.
   - `targetEndpoints`: the endpoints the profile's picker selected.
+  - `picker`: the type of that picker, absent when the run failed.
   - `error`: the profile run's error, present only when the run failed.
 - `targetEndpoint`: the primary profile's picked endpoint.
 - `failureReason`: the reason the attempt failed, matching a `reason` value of `llm_d_epp_scheduler_failures_total`; empty on success.

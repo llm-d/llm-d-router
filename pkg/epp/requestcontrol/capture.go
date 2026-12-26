@@ -30,6 +30,7 @@ import (
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
 // SetCaptureRecorder sets the recorder that samples scheduling decisions for
@@ -38,17 +39,47 @@ func (d *Director) SetCaptureRecorder(recorder *capture.Recorder) {
 	d.captureRecorder = recorder
 }
 
-// captureDecision returns the records of a scheduling decision that the
-// running capture samples, to be written when the response ends, or nil when
-// no capture runs or the capture skips the decision.
-func (d *Director) captureDecision(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) *capture.Pending {
+// decisionSample is a scheduling decision that the running capture records.
+type decisionSample struct {
+	session   *capture.Session
+	collector *decisionhistory.Collector
+}
+
+// sampleDecision returns the context to schedule request with, and the sample
+// that records the decision, or nil when no capture runs or the capture skips
+// it. It samples before the scheduler runs, so that only sampled decisions pay
+// for collecting the scores of every candidate.
+func (d *Director) sampleDecision(ctx context.Context, request *fwksched.InferenceRequest) (context.Context, *decisionSample) {
 	session := d.captureRecorder.Sample()
 	if session == nil {
+		return ctx, nil
+	}
+	collector := decisionhistory.NewCollector(request.RequestID, request.TargetModel)
+	return decisionhistory.ContextWithCollector(ctx, collector), &decisionSample{session: session, collector: collector}
+}
+
+// hold returns the records of the sampled decision, to be written when the
+// response ends, or nil on a nil sample.
+func (s *decisionSample) hold(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) *capture.Pending {
+	if s == nil {
 		return nil
 	}
-	matchKey := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(session.PrefixProducer())
-	records := decisionRecords(ctx, request, result, session.BlockSize(), matchKey, time.Now())
-	return session.Hold(records, cachedTokensProfile(result))
+	matchKey := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(s.session.PrefixProducer())
+	records := decisionRecords(ctx, request, result, s.collector.Profiles(), s.session.BlockSize(), matchKey, time.Now())
+	return s.session.Hold(records, cachedTokensProfile(result))
+}
+
+// fail writes the records of a sampled decision that found no endpoint: one
+// without an endpoint for each profile that ran. No response follows it.
+func (s *decisionSample) fail(ctx context.Context, request *fwksched.InferenceRequest) {
+	if s == nil {
+		return
+	}
+	runs := map[string]*fwksched.ProfileRunResult{}
+	for _, run := range s.collector.Profiles() {
+		runs[run.Profile] = nil
+	}
+	s.hold(ctx, request, &fwksched.SchedulingResult{ProfileResults: runs}).Finish(nil)
 }
 
 // cachedTokensProfile names the profile whose pick the response's cached
@@ -63,10 +94,10 @@ func cachedTokensProfile(result *fwksched.SchedulingResult) string {
 }
 
 // decisionRecords returns one record per profile of result, in profile name
-// order, with the prefix match under matchKey as the prediction. A profile
-// whose run failed has a record without an endpoint.
+// order, with the scores from runs and the prefix match under matchKey as the
+// prediction. A profile whose run failed has a record without an endpoint.
 func decisionRecords(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult,
-	blockSize int, matchKey fwkplugin.DataKey, now time.Time) []capture.Record {
+	runs []decisionhistory.ProfileDecision, blockSize int, matchKey fwkplugin.DataKey, now time.Time) []capture.Record {
 	hashes, promptTokens := captureBlockHashes(ctx, request, blockSize)
 	names := slices.Sorted(maps.Keys(result.ProfileResults))
 	records := make([]capture.Record, 0, len(names))
@@ -82,6 +113,7 @@ func decisionRecords(ctx context.Context, request *fwksched.InferenceRequest, re
 		}
 		if run := result.ProfileResults[name]; run != nil {
 			record.Candidates = candidateIDs(run.ScoredCandidates)
+			addScores(&record, runs)
 			if picked := run.FirstEndpoint(); picked != nil {
 				record.Endpoint = endpointID(picked)
 				record.PredictedCachedTokens = predictedCachedTokens(picked, matchKey, promptTokens)
@@ -90,6 +122,39 @@ func decisionRecords(ctx context.Context, request *fwksched.InferenceRequest, re
 		records = append(records, record)
 	}
 	return records
+}
+
+// addScores adds the picker, the scorers and every candidate's scores to the
+// record of a profile that has a result. A profile handler can run a profile
+// more than once; its result is that of the last run.
+func addScores(record *capture.Record, runs []decisionhistory.ProfileDecision) {
+	i := len(runs) - 1
+	for i >= 0 && runs[i].Profile != record.Profile {
+		i--
+	}
+	if i < 0 {
+		return
+	}
+	run := runs[i]
+	record.Picker = run.Picker
+	for _, scorer := range run.Scorers {
+		name := fwkplugin.TypedName{Type: scorer.Type, Name: scorer.Name}.String()
+		record.Scorers = append(record.Scorers, capture.Scorer{Name: name, Weight: scorer.Weight})
+	}
+	if len(record.Scorers) == 0 {
+		return
+	}
+	scores := make(map[string]map[string]float64, len(run.TopEndpoints))
+	for _, endpoint := range run.TopEndpoints {
+		scores[endpoint.Endpoint] = endpoint.ScorerScores
+	}
+	for _, candidate := range record.Candidates {
+		row := make([]float64, len(record.Scorers))
+		for j, scorer := range record.Scorers {
+			row[j] = scores[candidate][scorer.Name]
+		}
+		record.Scores = append(record.Scores, row)
+	}
 }
 
 // captureBlockHashes hashes the tokenized prompt in blocks of blockSize tokens

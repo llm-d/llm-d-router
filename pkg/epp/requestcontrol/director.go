@@ -521,8 +521,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		span.SetAttributes(semconv.LLMDEPPAdmissionDecision("admitted"))
 	}
 
-	result, err := d.scheduler.Schedule(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+	scheduleCtx, sample := d.sampleDecision(ctx, reqCtx.SchedulingRequest)
+	result, err := d.scheduler.Schedule(scheduleCtx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
 	if err != nil {
+		sample.fail(ctx, reqCtx.SchedulingRequest)
 		// Preserve typed errcommon.Error from the scheduler so its status code
 		// (e.g. PreconditionFailed) reaches Envoy intact, even if the error
 		// has been wrapped (fmt.Errorf("...: %w", err)) on its way up. Other
@@ -536,7 +538,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	}
 
 	reqCtx.SchedulingRequest.SchedulingResult = result
-	reqCtx.Capture = d.captureDecision(ctx, reqCtx.SchedulingRequest, result)
+	reqCtx.Capture = sample.hold(ctx, reqCtx.SchedulingRequest, result)
 
 	// Prepare Request (Populates RequestContext and call PreRequest plugins)
 	// Insert target endpoint to instruct Envoy to route requests to the specified target pod and attach the port number.

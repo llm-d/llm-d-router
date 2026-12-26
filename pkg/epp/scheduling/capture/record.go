@@ -54,4 +54,20 @@ type Record struct {
 	// engine returned. Nil when the response did not carry it. When the
 	// request ran prefill, only the prefill profile's record holds it.
 	EngineCachedTokens *int `json:"engineCachedTokens,omitempty"`
+	// Scorers are the profile's scorers in the order the profile runs them.
+	// Empty when the capture recorded no scores.
+	Scorers []Scorer `json:"scorers,omitempty"`
+	// Scores are index-aligned with Candidates, and each entry with Scorers:
+	// Scores[i][j] is the score Scorers[j] gave Candidates[i] before the
+	// scheduler clamps it to [0, 1], or 0 when that scorer did not score it.
+	Scores [][]float64 `json:"scores,omitempty"`
+	// Picker is the type of the profile's picker.
+	Picker string `json:"picker,omitempty"`
+}
+
+// Scorer is a scorer of a scheduling profile and its weight.
+type Scorer struct {
+	// Name is the scorer's typed name, as plugin.TypedName.String formats it.
+	Name   string  `json:"name"`
+	Weight float64 `json:"weight"`
 }
