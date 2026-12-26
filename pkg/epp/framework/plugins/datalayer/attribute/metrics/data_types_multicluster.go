@@ -55,6 +55,7 @@ type FlowControlBand struct {
 	// Held is the number of requests the band holds.
 	Held float64
 	// RecentWait is the mean wait (s) of the band's requests dispatched, expired or cancelled while queued in the last 30 s; 0 if none.
+	// Cancelled requests count only when they raise the mean.
 	RecentWait float64
 	// PredictedWait is the wait (s) of a request arriving now: Held divided by the band's dispatch rate while
 	// holding in the last 30 s; 0 if it holds none, held under 2 s, or dispatched none. Assumes FIFO draining;

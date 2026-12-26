@@ -83,6 +83,7 @@ const (
 // hide a saturated band, so they do not count.
 var (
 	dispatchedOutcome = types.QueueOutcomeDispatched.String()
+	cancelledOutcome  = types.QueueOutcomeEvictedContextCancelled.String()
 	waitedOutcomes    = map[string]bool{
 		types.QueueOutcomeEvictedTTL.String():              true,
 		types.QueueOutcomeEvictedContextCancelled.String(): true,
@@ -176,6 +177,8 @@ type replicasBand struct {
 
 type waitSample struct {
 	at, sum, count float64
+	// cancelledSum and cancelledCount are the part of sum and count cancelled by clients.
+	cancelledSum, cancelledCount float64
 	// dispatched is the part of count that was dispatched; set only on growth.
 	dispatched float64
 	// busy totals the time the band held requests, busyDispatched its dispatches meanwhile.
@@ -443,6 +446,10 @@ func (e *MultiClusterMetricsExtractor) histogramFlowControl(id string,
 		g := growth[p]
 		g.sum += d.sum
 		g.count += d.count
+		if outcome == cancelledOutcome {
+			g.cancelledSum += d.sum
+			g.cancelledCount += d.count
+		}
 		if !waitedOutcomes[outcome] {
 			g.dispatched += d.count
 			if diffed {
@@ -563,7 +570,8 @@ func (h *waitHistory) add(g waitSample, held, now, window float64, rated bool) a
 	if g.dispatched > 0 || (held > 0 && h.held == 0) {
 		h.lastProgress = now
 	}
-	cur := waitSample{at: now, sum: last.sum + g.sum, count: last.count + g.count, busy: last.busy, busyDispatched: last.busyDispatched}
+	cur := waitSample{at: now, sum: last.sum + g.sum, count: last.count + g.count, busy: last.busy, busyDispatched: last.busyDispatched,
+		cancelledSum: last.cancelledSum + g.cancelledSum, cancelledCount: last.cancelledCount + g.cancelledCount}
 	// A band holding requests is saturated: its dispatches are the drain rate.
 	if rated {
 		if h.ratedHeld > 0 {
@@ -580,8 +588,9 @@ func (h *waitHistory) add(g waitSample, held, now, window float64, rated bool) a
 	}
 	band := attrmetrics.FlowControlBand{Held: held, LastProgress: h.lastProgress}
 	base := h.samples[0]
-	if cur.count > base.count {
-		band.RecentWait = (cur.sum - base.sum) / (cur.count - base.count)
+	if sum, count := types.RecentWaitTotals(cur.sum-base.sum, cur.count-base.count,
+		cur.cancelledSum-base.cancelledSum, cur.cancelledCount-base.cancelledCount); count > 0 {
+		band.RecentWait = sum / count
 	}
 	// No dispatch, no rate: the stall rule covers that band.
 	if busy, n := cur.busy-base.busy, cur.busyDispatched-base.busyDispatched; held > 0 && n > 0 && busy >= predictedWaitMinBusy.Seconds() {

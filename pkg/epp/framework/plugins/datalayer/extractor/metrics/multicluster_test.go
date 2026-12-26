@@ -390,6 +390,21 @@ func TestFlowControlCountsExpired(t *testing.T) {
 	require.InDelta(t, first, b[40].LastProgress, 1e-6, "an expiry or a cancellation is not progress")
 }
 
+// TestFlowControlFastCancelsKeepWait: another tenant's clients that give up after 50 ms do not
+// pull the band's wait under maxWaitSeconds (#5335). Long cancels still count (TestFlowControlCountsExpired).
+func TestFlowControlFastCancelsKeepWait(t *testing.T) {
+	s := newFlowScraper(t)
+	left := func(flow, outcome string, sum, count float64) *dto.Metric {
+		return &dto.Metric{Label: labeled("40", "fairness_id", flow, "outcome", outcome),
+			Histogram: &dto.Histogram{SampleSum: ptr.To(sum), SampleCount: ptr.To(uint64(count))}}
+	}
+	held := []*dto.Metric{{Label: labeled("40", "fairness_id", "x"), Gauge: &dto.Gauge{Value: ptr.To(50.0)}}}
+	s.scrape(0, held, []*dto.Metric{waitSeries("40", "x", 0, 0), left("x", "EvictedTTL", 0, 0), left("z", "EvictedContextCancelled", 0, 0)})
+	b, _ := s.scrape(10*time.Second, held, []*dto.Metric{waitSeries("40", "x", 5, 10),
+		left("x", "EvictedTTL", 1800, 90), left("z", "EvictedContextCancelled", 15, 300)})
+	require.InDelta(t, 18.05, b[40].RecentWait, 1e-9, "300 cancels of 50 ms would make it (1805+15)/400 = 4.55")
+}
+
 func TestMultiClusterFlowControlBands(t *testing.T) {
 	s := newFlowScraper(t)
 	start := float64(s.clock.Unix())
