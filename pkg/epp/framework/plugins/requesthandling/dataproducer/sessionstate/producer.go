@@ -40,7 +40,8 @@ import (
 const (
 	defaultEvictionTTL           = time.Hour
 	defaultEvictionSweepInterval = 5 * time.Minute
-	// defaultMaxSessions bounds session state at roughly 100 MiB when every
+	// defaultMaxSessions bounds session state at roughly 200 MiB,
+	// plus 8 bytes per recorded prompt block hash, when every
 	// identity is defaultMaxIdentityBytes long and every session is bound to an
 	// endpoint.
 	defaultMaxSessions = 100000
