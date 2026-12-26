@@ -156,32 +156,42 @@ func (p *VllmGRPCParser) ParseResponse(ctx context.Context, body []byte, _ map[s
 	}
 
 	debug := log.FromContext(ctx).V(logutil.DEBUG)
-	var usage *fwkrequest.Usage
-	var errs []error
+	var (
+		usage        *fwkrequest.Usage
+		finishReason string
+		errs         []error
+	)
 	if err := grpcframe.ForEachPayload(body, func(payload []byte) {
-		frame, err := parseGenerateOrEmbedFrame(payload, debug)
+		frameUsage, frameFinishReason, err := parseGenerateOrEmbedFrame(payload, debug)
 		if err != nil {
 			errs = append(errs, err)
 			return
 		}
-		foldFrameUsage(&usage, frame)
+		foldFrameUsage(&usage, frameUsage)
+		if frameFinishReason != "" {
+			finishReason = frameFinishReason
+		}
 	}); err != nil {
 		errs = append(errs, fmt.Errorf("parsing gRPC response payload: %w", err))
 	}
-	if usage == nil && len(errs) > 0 {
+	if usage == nil && finishReason == "" && len(errs) > 0 {
 		// No frame was recognized: report the parse failure rather than an
 		// empty result, as a single-frame body did before.
 		return nil, errors.Join(errs...)
 	}
 	// A bad frame next to a good one keeps the usage the good one reported and
 	// still surfaces the error, so the handler logs it.
-	return &fwkrh.ParsedResponse{Usage: usage}, errors.Join(errs...)
+	return &fwkrh.ParsedResponse{
+		Usage:        usage,
+		FinishReason: finishReason,
+		HasToolCalls: finishReason == reqcommon.FinishReasonToolCalls,
+	}, errors.Join(errs...)
 }
 
-// parseGenerateOrEmbedFrame decodes one gRPC message payload into the usage it
-// reports, or nil when it reports no token counts. It tries GenerateResponse
-// first, then EmbedResponse for the embeddings surface.
-func parseGenerateOrEmbedFrame(payload []byte, debug logr.Logger) (*fwkrequest.Usage, error) {
+// parseGenerateOrEmbedFrame decodes one gRPC message payload into the usage and
+// finish reason it reports. It tries GenerateResponse first, then EmbedResponse
+// for the embeddings surface.
+func parseGenerateOrEmbedFrame(payload []byte, debug logr.Logger) (*fwkrequest.Usage, string, error) {
 	resp := &pb.GenerateResponse{}
 	genErr := proto.Unmarshal(payload, resp)
 	if genErr == nil && resp.Response == nil {
@@ -196,16 +206,16 @@ func parseGenerateOrEmbedFrame(payload []byte, debug logr.Logger) (*fwkrequest.U
 			}
 			// Streaming chunks often leave the counters empty until the final
 			// chunk, so a frame without any is not an error.
-			return newFrameUsage(int(v.Chunk.PromptTokens), int(v.Chunk.CompletionTokens), int(v.Chunk.CachedTokens)), nil
+			return newFrameUsage(int(v.Chunk.PromptTokens), int(v.Chunk.CompletionTokens), int(v.Chunk.CachedTokens)), "", nil
 
 		case *pb.GenerateResponse_Complete:
 			if debug.Enabled() {
 				debug.Info("parsed GenerateResponse_Complete", "finishReason", v.Complete.FinishReason)
 			}
-			return newFrameUsage(int(v.Complete.PromptTokens), int(v.Complete.CompletionTokens), int(v.Complete.CachedTokens)), nil
+			return newFrameUsage(int(v.Complete.PromptTokens), int(v.Complete.CompletionTokens), int(v.Complete.CachedTokens)), v.Complete.FinishReason, nil
 
 		default:
-			return nil, errors.New("unrecognized response type in GenerateResponse")
+			return nil, "", errors.New("unrecognized response type in GenerateResponse")
 		}
 	}
 
@@ -224,9 +234,9 @@ func parseGenerateOrEmbedFrame(payload []byte, debug logr.Logger) (*fwkrequest.U
 				TotalTokens:  int(embedResp.PromptTokens),
 			}
 		}
-		return usage, nil
+		return usage, "", nil
 	}
-	return nil, fmt.Errorf("failed to parse gRPC response payload as GenerateResponse or EmbedResponse: %w", genErr)
+	return nil, "", fmt.Errorf("failed to parse gRPC response payload as GenerateResponse or EmbedResponse: %w", genErr)
 }
 
 // newFrameUsage returns nil when a frame carries no token counts, so a frame
