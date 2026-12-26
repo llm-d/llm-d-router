@@ -42,6 +42,7 @@ no `TokenizedPrompt` is a no-op.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `tokenProcessorConfig` | object | `kvblock.DefaultTokenProcessorConfig()` | KV-block hashing for the EPP-recomputed keys (block size, hash seed). |
+| `autoTune` | bool | `true` | Infer the block size from the first endpoint reporting `prefix_match_unit` or `block_size` in engine metrics. False uses `tokenProcessorConfig.blockSizeTokens`. |
 | `indexerConfig` | object | `kvcache.NewDefaultConfig()` | `kvcache.Indexer` config. |
 | `kvEventsConfig` | object | `kvevents.DefaultConfig()` | KV-events pool config. |
 | `kvEventsSourceRef` | string | _(none)_ | Name of a `kv-events-source` whose decoded batches this producer indexes. The producer then opens no subscribers of its own, and `kvEventsConfig` is rejected. |
@@ -78,7 +79,7 @@ Request matching hashes complete bigram pages using the same format.
 A page of `P` cached positions requires `P+1` matching request tokens.
 Bigram endpoints report `PrefixCacheMatchInfo` in token-sized blocks.
 This preserves cache-tier weights and exact cached-token counts across page sizes.
-Plain-token workers use `tokenProcessorConfig.blockSizeTokens`.
+Plain-token workers use the auto-tuned engine block size when `autoTune` is enabled, or `tokenProcessorConfig.blockSizeTokens` otherwise.
 
 Set `kvEventsConfig.tracing` to `true` to emit OpenTelemetry spans for the
 KV-event pipeline (`events_receive`, `events_process`, `events_decode`) and for
