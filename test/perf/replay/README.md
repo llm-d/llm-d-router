@@ -43,6 +43,13 @@ number for a starvation bug, because a starved request never returns at all.
   requests the gate dropped because their lease ran out while they waited.
 - Per-engine KV counters, including `vllm:nixl_xfer_time_seconds_count`, which
   counts KV transfers and so confirms the request was disaggregated at all.
+- `vllm:nixl_num_kv_expired_reqs_total` on the prefill engine, the requests
+  whose KV blocks expired before the decode engine read them, alongside
+  `vllm:nixl_num_notifications_after_expiry` on the decode engine. A counter
+  the engine does not publish reads as `not published` rather than as zero,
+  because an engine reporting no expiries and an engine reporting nothing are
+  different results. Raising the prefill engine's `kv_lease_duration` is what a
+  rising expiry count calls for.
 
 ## Load shape
 

@@ -20,7 +20,14 @@ OUTCOMES = ("Dispatched", "RejectedCapacity", "RejectedNoEndpoints",
 ENGINE_FIELDS = ("vllm:prompt_tokens_total", "vllm:generation_tokens_total",
                  "vllm:nixl_xfer_time_seconds_count",
                  "vllm:num_preemptions_total",
-                 "vllm:request_success_total")
+                 "vllm:request_success_total",
+                 # The prefill engine counts the requests whose KV blocks
+                 # expired before the decode engine read them, and the decode
+                 # engine counts the notifications that arrived for a request
+                 # it had already dropped. vLLM reports both only with the
+                 # NixlConnector, and only from the release that added them.
+                 "vllm:nixl_num_kv_expired_reqs_total",
+                 "vllm:nixl_num_notifications_after_expiry")
 
 
 def scrape(url):
@@ -50,6 +57,11 @@ def engine_counters(text):
             if line.startswith(field + "{") or line.startswith(field + " "):
                 found[field] = found.get(field, 0.0) + float(line.rsplit(None, 1)[1])
     return found
+
+
+def absent(before, after, field):
+    """A counter neither snapshot carried, which the engine does not publish."""
+    return field not in before and field not in after
 
 
 def snapshot(router_url, engines):
@@ -99,7 +111,10 @@ def main():
         print(f"\nengine {name} (delta)")
         eng = delta(before["engines"][name], after["engines"][name], ENGINE_FIELDS)
         for field in ENGINE_FIELDS:
-            print(f"  {field:38s} {eng[field]:10.1f}")
+            if absent(before["engines"][name], after["engines"][name], field):
+                print(f"  {field:48s}    not published")
+            else:
+                print(f"  {field:48s} {eng[field]:10.1f}")
 
     return proc.returncode
 
