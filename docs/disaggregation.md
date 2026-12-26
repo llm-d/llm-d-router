@@ -1003,8 +1003,79 @@ sidecar calls the prefill pods and the local engine, and egress stays open.
 | `ec-mooncake` | `--ec-mooncake-pod-ip` | `POD_IP` | — | Address of the local decoder as encoder pods reach it, named to the encoders as the EC consumer when a request has no prefiller. |
 | `sglang` | — | `SGLANG_BOOTSTRAP_PORT` | `8998` | Port used for the SGLang bootstrap endpoint on prefill pods. |
 | `nixlv2` | `--enable-p2p-pull` | — | `false` | Declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXLv2, i.e. the engines run `MultiConnector(NixlConnector + OffloadingConnector)`. NIXL moves KV prefill to decode while the OffloadingConnector pulls the cached prefix named by the request body's `kv_transfer_params.remote_kv_source`. Rejected at startup with any other connector; `offloading` provides the tier natively and needs no flag. |
+| `nixlv2` | `--nixl-push-mode` | — | `false` | Enable [NIXL Push Mode](#nixl-push-mode) with vLLM's `NixlPushConnector`. Incompatible with MoRI-IO WRITE mode or Wide-EP. |
+| `nixlv2` | `--nixl-push-prefill-timeout` | — | `120s` | Maximum wait for prefill during parallel push. On timeout the sidecar cancels both requests and returns `504`. Set `0` to use the default. |
 | `nixlv2`, `mooncake`, `sglang` | `--prefill-timeout` | — | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. `mooncake` and `sglang` send decode alongside prefill and do not retry prefill: a prefill that times out before the client response starts also cancels decode, which would otherwise wait for KV until the engine's own KV-wait timeout, and the client gets the same `504`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
-| `nixlv2` | `--decode-header-timeout` | — | `0` (no timeout) | Timeout for the decoder's response headers on a streaming HTTP request, counted from when decode is sent after prefill completes. An OpenAI-compatible server sends the headers of a streaming response when it accepts the request, before its engine produces a token, so a decoder that sends none in time is hung: the sidecar cancels decode and answers `504` with `x-llm-d-failed-stage: decode`, which `endpoint-health-filter` counts against the decode endpoint. The response body that follows the headers is not bounded. Non-streaming and gRPC requests, MoRI-IO parallel dispatch, and every request when `--decode-chunk-size` is set are not bounded. Set it above the longest time a healthy decoder takes to accept a request. |
+| `nixlv2` | `--decode-header-timeout` | — | `0` (no timeout) | Timeout for the decoder's response headers on a streaming HTTP request, counted from when decode is sent after prefill completes. An OpenAI-compatible server sends the headers of a streaming response when it accepts the request, before its engine produces a token, so a decoder that sends none in time is hung: the sidecar cancels decode and answers `504` with `x-llm-d-failed-stage: decode`, which `endpoint-health-filter` counts against the decode endpoint. The response body that follows the headers is not bounded. Non-streaming and gRPC requests, MoRI-IO and NIXL push parallel dispatch, and every request when `--decode-chunk-size` is set are not bounded. Set it above the longest time a healthy decoder takes to accept a request. |
+
+### NIXL Push Mode
+
+In push mode the prefill pod writes the prompt's KV cache into memory that the decode pod
+reserves for the request. The sidecar can start both requests together once it knows which
+prefill engine will handle the prompt.
+
+#### Setup
+
+- Set `--kv-connector=nixlv2 --nixl-push-mode` on the sidecar. Run `NixlPushConnector` on both pods.
+- Use vLLM v0.28.0 or later. Older versions omit `transfer_mode` and lack the
+  [fix for partial prefix cache hits](https://github.com/vllm-project/vllm/pull/48758).
+- Use a build with [transfer ID support](https://github.com/vllm-project/vllm/pull/59758).
+  The sidecar gives each prefill attempt a new `transfer_id` and sends the same ID to decode.
+  Older builds pair requests by request ID.
+- For data parallelism, give each rank its own HTTP port with
+  `--data-parallel-multi-port-external-lb` or let the EPP pick a rank.
+  The EPP sends `x-llm-d-prefiller-data-parallel-rank` to the sidecar. The sidecar sends
+  `x-data-parallel-rank` to prefill.
+
+#### Request flow
+
+1. On the first request, the sidecar waits for prefill before starting decode. It saves the
+   engine identity for the endpoint and rank, if set.
+2. On later HTTP requests, the sidecar starts prefill and decode together. Decode can reserve
+   its KV blocks while prefill runs.
+3. The sidecar checks the prefill response before sending any decode output to the client.
+   If the engine changed or the identity is missing, it cancels decode and sends it again
+   with the transfer parameters from the response.
+
+The identity comes from `kv_transfer_params` when `transfer_mode` is `push`. It includes
+`remote_engine_id`, `remote_host`, `remote_port` and `tp_size`. The fields `pp_size` and
+`dcp_size` are optional. A response without an identity clears the entry.
+If several engines share an endpoint and rank, the sidecar logs a warning and uses serial
+dispatch for that entry. See [NIXL push metrics](metrics.md#nixl-push).
+
+- For HTTP requests with `n > 1`, the decode pod also runs prefill. Each push transfer
+  supports only one output sequence.
+- vLLM gRPC requests (`vllm.Inference`) always run serially. They use transfer IDs and
+  update the identity cache.
+- `--decode-chunk-size` applies only to serial dispatch. Both paths use prefill's cache
+  counts when the engine reports them and decode reuses the KV cache.
+
+#### Failures and timeouts
+
+- If prefill exceeds `--prefill-timeout` or returns `502`, `503` or `504`, the sidecar cancels
+  decode. If `--prefill-max-retries` allows another attempt, it keeps the identity and retries
+  serially.
+- If a successful prefill response contains invalid JSON, the sidecar cancels decode and
+  returns `502`.
+- If `--nixl-push-prefill-timeout` expires first, the sidecar cancels both requests and
+  returns `504` without retrying. Set it above `--prefill-timeout` and the longest expected
+  prefill time under load.
+- A failed parallel request clears the matching identity. A client disconnect or a `4xx`
+  response keeps it.
+
+#### KV cache limits
+
+Cancelling decode does not guarantee that vLLM releases its KV blocks. Some versions release
+them while prefill can still write to them. Others keep them until prefill confirms the transfer.
+If prefill fails, those blocks may stay in use. See
+[vLLM issue #46283](https://github.com/vllm-project/vllm/issues/46283) and
+[push reliability](https://github.com/vllm-project/vllm/issues/48633).
+
+Set `kv_lease_duration` in the prefill pod's `kv_connector_extra_config` above the longest time
+decode may wait for blocks after prefill finishes. The default is 30 seconds. Parallel decode
+starts before vLLM returns its full prefill request ID, so its heartbeats cannot renew the
+lease. If the lease expires, decode can wait until `push_registration_timeout` expires
+(480 seconds by default).
 
 ---
 

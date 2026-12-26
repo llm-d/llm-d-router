@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -32,6 +33,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
+	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -458,6 +460,32 @@ var _ = Describe("createDecoderProxyHandler", func() {
 		Expect(*logged).To(ContainElement(ContainSubstring("failed to connect to SGLang decoder")))
 	})
 })
+
+func TestCreateDecoderProxyHandlerLogsNoErrorForCancelledRequest(t *testing.T) {
+	arrived, stop := make(chan struct{}), make(chan struct{})
+	decoder := httptest.NewServer(blockUntilCancelled(arrived, make(chan struct{}), stop))
+	t.Cleanup(decoder.Close)
+	t.Cleanup(func() { close(stop) })
+	decoderURL, err := url.Parse(decoder.URL)
+	require.NoError(t, err)
+	proxy := NewProxy(Config{Port: "0", DecoderURL: decoderURL})
+	logged := captureLogs(proxy, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+		}
+		cancel()
+	}()
+	w := httptest.NewRecorder()
+
+	proxy.createDecoderProxyHandler(decoderURL, false).ServeHTTP(w, postBody(`{"model":"m"}`).WithContext(ctx))
+
+	require.Equal(t, http.StatusBadGateway, w.Code)
+	require.Empty(t, *logged)
+}
 
 // httputil.ReverseProxy's default error handler answers a transport failure
 // with an empty 502, which every P/D connector would relay to the client as is.

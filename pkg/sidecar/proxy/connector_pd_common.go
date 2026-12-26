@@ -56,14 +56,18 @@ func setPrefillDPRank(preq *http.Request) {
 	preq.Header.Set(routing.DataParallelRankHeader, rank)
 }
 
+// Use the EPP's prefill rank when set, otherwise use the request header.
+func prefillDPRankHeader(r *http.Request) string {
+	if v, ok := r.Context().Value(prefillDPRankKey).(string); ok {
+		return v
+	}
+	return r.Header.Get(routing.DataParallelRankHeader)
+}
+
 // prefillDPRank returns the data-parallel rank setPrefillDPRank leaves on the
 // prefill request built from r, or 0 when that request carries no valid rank.
 func prefillDPRank(r *http.Request) int {
-	rank := r.Header.Get(routing.DataParallelRankHeader)
-	if v, ok := r.Context().Value(prefillDPRankKey).(string); ok {
-		rank = v
-	}
-	n, err := strconv.Atoi(rank)
+	n, err := strconv.Atoi(prefillDPRankHeader(r))
 	if err != nil || n < 0 {
 		return 0
 	}

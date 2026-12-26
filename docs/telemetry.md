@@ -181,6 +181,8 @@ Custom llm-d router trace attributes.
 | `llm_d.pd_proxy.error` | `string` | PD proxy error classification. | `LLMDPDProxyError` |
 | `llm_d.pd_proxy.kv_cache_source` | `string` | PD proxy KV cache source header value. | `LLMDPDProxyKVCacheSource` |
 | `llm_d.pd_proxy.kv_connector` | `string` | PD proxy KV connector name. | `LLMDPDProxyKVConnector` |
+| `llm_d.pd_proxy.nixl_push.dispatch_reason` | `string` | Why the sidecar chose parallel or serial NIXL push. | `LLMDPDProxyNIXLPushDispatchReason` |
+| `llm_d.pd_proxy.nixl_push.identity_mismatch` | `boolean` | Whether the sidecar resent decode because the prefill identity changed or was missing. | `LLMDPDProxyNIXLPushIdentityMismatch` |
 | `llm_d.pd_proxy.parallel_dispatch` | `boolean` | Whether parallel dispatch was used. | `LLMDPDProxyParallelDispatch` |
 | `llm_d.pd_proxy.parallel_window_ms` | `double` | PD proxy parallel window in milliseconds. | `LLMDPDProxyParallelWindowMs` |
 | `llm_d.pd_proxy.prefill.async` | `boolean` | Whether prefill was asynchronous. | `LLMDPDProxyPrefillAsync` |

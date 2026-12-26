@@ -221,6 +221,12 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			writeError = sendError(res, r, http.StatusServiceUnavailable,
 				"The decode node is not ready. Please check that the "+engine+" service is running and the port configuration is correct.")
 
+		// The caller cancelled the request, so the decoder did not fail.
+		case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
+			logger.V(logging.DEBUG).Info("decoder request cancelled",
+				"decoderURL", s.config.DecoderURL.String())
+			writeError = errorBadGateway(res, r)
+
 		default:
 			logger.Error(err, "http: proxy error",
 				"decoderURL", s.config.DecoderURL.String())
@@ -592,9 +598,18 @@ func requestIDFor(r *http.Request) (string, error) {
 	return reqUUID.String(), nil
 }
 
+func newTransferID() string {
+	return "xfer-" + newUUID()
+}
+
 // isHTTPError returns true if the status code indicates an error (not in the 2xx range).
 func isHTTPError(statusCode int) bool {
 	return statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices
+}
+
+// isClientErrorStatus reports whether statusCode is a 4xx.
+func isClientErrorStatus(statusCode int) bool {
+	return statusCode >= http.StatusBadRequest && statusCode < http.StatusInternalServerError
 }
 
 // isRetryableStatus returns true for transient 5xx errors where retrying

@@ -244,6 +244,10 @@ const (
 	LLMDPDProxyKVCacheSourceKey = attribute.Key("llm_d.pd_proxy.kv_cache_source")
 	// LLMDPDProxyKVConnectorKey: PD proxy KV connector name.
 	LLMDPDProxyKVConnectorKey = attribute.Key("llm_d.pd_proxy.kv_connector")
+	// LLMDPDProxyNIXLPushDispatchReasonKey: Why the sidecar chose parallel or serial NIXL push.
+	LLMDPDProxyNIXLPushDispatchReasonKey = attribute.Key("llm_d.pd_proxy.nixl_push.dispatch_reason")
+	// LLMDPDProxyNIXLPushIdentityMismatchKey: Whether the sidecar resent decode because the prefill identity changed or was missing.
+	LLMDPDProxyNIXLPushIdentityMismatchKey = attribute.Key("llm_d.pd_proxy.nixl_push.identity_mismatch")
 	// LLMDPDProxyParallelDispatchKey: Whether parallel dispatch was used.
 	LLMDPDProxyParallelDispatchKey = attribute.Key("llm_d.pd_proxy.parallel_dispatch")
 	// LLMDPDProxyParallelWindowMsKey: PD proxy parallel window in milliseconds.
@@ -844,6 +848,16 @@ func LLMDPDProxyKVCacheSource(value string) attribute.KeyValue {
 // LLMDPDProxyKVConnector: PD proxy KV connector name.
 func LLMDPDProxyKVConnector(value string) attribute.KeyValue {
 	return LLMDPDProxyKVConnectorKey.String(value)
+}
+
+// LLMDPDProxyNIXLPushDispatchReason: Why the sidecar chose parallel or serial NIXL push.
+func LLMDPDProxyNIXLPushDispatchReason(value string) attribute.KeyValue {
+	return LLMDPDProxyNIXLPushDispatchReasonKey.String(value)
+}
+
+// LLMDPDProxyNIXLPushIdentityMismatch: Whether the sidecar resent decode because the prefill identity changed or was missing.
+func LLMDPDProxyNIXLPushIdentityMismatch(value bool) attribute.KeyValue {
+	return LLMDPDProxyNIXLPushIdentityMismatchKey.Bool(value)
 }
 
 // LLMDPDProxyParallelDispatch: Whether parallel dispatch was used.
