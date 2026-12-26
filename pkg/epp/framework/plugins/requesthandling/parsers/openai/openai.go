@@ -224,6 +224,10 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 		}
 	}
 
+	if err := applyExtraKeyCacheSalt(apiType, extractedBody, bodyMap); err != nil {
+		return nil, fmt.Errorf("error composing cache salt: %w", err)
+	}
+
 	extractedBody.Payload = bodyMap
 	if model, ok := bodyMap[reqcommon.FieldModel].(string); ok {
 		extractedBody.Model = model
@@ -1275,4 +1279,29 @@ func parseFormBool(value []byte) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("invalid boolean %q", value)
+}
+
+// applyExtraKeyCacheSalt combines SGLang's extra_key with cache_salt on OpenAI
+// chat and completions routes so prefix-cache identity matches sglanghttp-parser.
+// The wire payload fields remain unchanged.
+func applyExtraKeyCacheSalt(apiType string, body *request.InferenceRequestBody, bodyMap request.PayloadMap) error {
+	extraKey, ok := bodyMap[reqcommon.FieldExtraKey].(string)
+	if !ok || extraKey == "" {
+		return nil
+	}
+	switch apiType {
+	case chatCompletionsAPI:
+		composed, err := parsers.ComposeSGLangCacheSalt(extraKey, body.ChatCompletions.CacheSalt)
+		if err != nil {
+			return err
+		}
+		body.ChatCompletions.CacheSalt = composed
+	case completionsAPI:
+		composed, err := parsers.ComposeSGLangCacheSalt(extraKey, body.Completions.CacheSalt)
+		if err != nil {
+			return err
+		}
+		body.Completions.CacheSalt = composed
+	}
+	return nil
 }
