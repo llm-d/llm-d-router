@@ -486,6 +486,11 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	if !budget.tryReserve(leg.step, reserved) {
 		return coordmetrics.ForceStreamResultFallbackBudget, false, nil
 	}
+	// Transport EOS can precede the decision to replay a buffered stream.
+	if hooks := reqCtx.ScopeHooks; hooks.BeginDecodeFallback != nil && hooks.EndDecodeFallback != nil {
+		hooks.BeginDecodeFallback()
+		defer func() { hooks.EndDecodeFallback(result != "" || errors.Is(err, errCacheMiss)) }()
+	}
 	sizes := forceStreamSizes{bodyLen: bodyLen, reserved: reserved, ceiling: ceiling}
 	err = executeForceStream(ctx, logger, gwClient, budget, incremental, sizes, leg, reqCtx, shape, bodySegments, parity)
 	if fallback, isFallback := forceStreamFallbackResult(err); isFallback {

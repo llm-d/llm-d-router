@@ -99,12 +99,17 @@ func writeEndpoints(t *testing.T, addrs ...string) string {
 // stop cancels it and returns its error.
 func startRouter(t *testing.T, cfg *routerConfig) (url string, stop func() error) {
 	t.Helper()
+	return startRouterWithScopes(t, cfg, hasPreDecodeWorkerStage(cfg.coordinator.Pipeline.Steps))
+}
+
+func startRouterWithScopes(t *testing.T, cfg *routerConfig, multiStage bool) (url string, stop func() error) {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	url = "http://" + lis.Addr().String()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- runRouter(ctx, cfg, lis) }()
+	go func() { done <- runRouter(ctx, cfg, lis, multiStage) }()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, http.StatusOK, readyzStatus(url))
 	}, 10*time.Second, 20*time.Millisecond)
@@ -567,7 +572,7 @@ epp:
 			// Bounds a router that starts serving instead of failing.
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			require.ErrorContains(t, runRouter(ctx, cfg, lis), tc.want)
+			require.ErrorContains(t, runRouter(ctx, cfg, lis, hasPreDecodeWorkerStage(cfg.coordinator.Pipeline.Steps)), tc.want)
 		})
 	}
 }

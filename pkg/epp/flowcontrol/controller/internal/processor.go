@@ -857,26 +857,14 @@ func (p *Processor) partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, dec
 		if ep == nil {
 			continue
 		}
-		role, ok := "", false
-		if meta := ep.GetMetadata(); meta != nil {
-			role, ok = meta.Labels[bylabel.RoleLabel]
-		}
-		if !ok {
-			role = bylabel.RoleDecode
-		}
-		switch role {
-		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
-			prefill = append(prefill, ep)
-		case bylabel.RoleDecode:
-			decode = append(decode, ep)
-		case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
+		p, d := bylabel.EndpointServesStages(ep.GetMetadata())
+		switch {
+		case p && d:
 			interleaved = append(interleaved, ep)
-		case bylabel.RoleEncode:
-			// Encode-only pods receive no prefill or decode traffic; excluding them
-			// keeps both stage signals clean.
-		default:
-			// Unrecognized role values are rejected by every role filter and receive
-			// no traffic; counting them anywhere dilutes the stage signal.
+		case p:
+			prefill = append(prefill, ep)
+		case d:
+			decode = append(decode, ep)
 		}
 	}
 	// Interleaved pods serve both stages, so they contribute capacity to both pools,

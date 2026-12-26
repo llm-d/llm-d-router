@@ -453,7 +453,7 @@ type childDetectors interface {
 // utilizationDetectors returns p when it is a utilization-detector, and the utilization-detectors
 // among its children, at any depth, when it is a composite detector.
 func utilizationDetectors(p fwkplugin.Plugin) []fwkplugin.Plugin {
-	if p.TypedName().Type == utilization.UtilizationDetectorType {
+	if p != nil && p.TypedName().Type == utilization.UtilizationDetectorType {
 		return []fwkplugin.Plugin{p}
 	}
 	var detectors []fwkplugin.Plugin

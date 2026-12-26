@@ -55,11 +55,16 @@ const (
 
 var _ kvevents.EventConsumer = (*InFlightLoadProducer)(nil)
 
-// pendingPrefill is a dispatched request whose prefill completion the producer
-// awaits from the KV events of the engines that decode it. It references the
-// request's prompt token slice and scheduling result and nothing else of the
-// request.
+type kvReleaseKey struct{}
+
+// WithKVReleaseTransition synchronizes an early KV event with the request's decode hold.
+func WithKVReleaseTransition(ctx context.Context, wrap func(func())) context.Context {
+	return context.WithValue(ctx, kvReleaseKey{}, wrap)
+}
+
+// pendingPrefill tracks completion from the KV events of the engines that decode the request.
 type pendingPrefill struct {
+	wrap      func(func())
 	requestID string
 	result    *fwksched.SchedulingResult
 	// endpoints are the KV-events source endpoint identifiers whose store events
@@ -328,6 +333,7 @@ func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksch
 		ownStamp:  ownStamp,
 		prompt:    request.Body.TokenizedRequest.Prompts[0].TokenIDs,
 	}
+	pending.wrap, _ = ctx.Value(kvReleaseKey{}).(func(func()))
 	prefillProfile := result.PrefillProfileName
 	var prefillAddr string
 	if prefillProfile != "" {
@@ -369,6 +375,10 @@ func (p *InFlightLoadProducer) ProcessEvents(ctx context.Context, source kvevent
 		}
 		for _, pending := range p.watch.lookup(source.Endpoint, *stored.SessionID) {
 			if pending.markStored(stored.Tokens, stored.BlockSize, stored.LookaheadToken) {
+				if pending.wrap != nil {
+					pending.wrap(func() { p.onPrefillComplete(ctx, pending.requestID, pending.result, signalKVEvent) })
+					continue
+				}
 				p.onPrefillComplete(ctx, pending.requestID, pending.result, signalKVEvent)
 			}
 		}

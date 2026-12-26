@@ -36,8 +36,11 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	attr "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
@@ -50,6 +53,7 @@ const defaultPoolName = "epp"
 var ErrSchedulerConfigMissing = errors.New("scheduler config must be set either by config api or through code")
 
 type newOptions struct {
+	requestScopes        bool
 	endpointDiscovery    fwkdl.EndpointDiscovery
 	logger               logr.Logger
 	rawConfig            *RawConfigResult
@@ -323,6 +327,8 @@ func assembleDiscovery(
 }
 
 type checkedConfig struct {
+	stageHolds           fwkfc.StageHoldTracker
+	decodeLoadReader     requestcontrol.AuthoritativeLoadReader
 	eppConfig            *config.Config
 	handle               fwkplugin.Handle
 	requestControlConfig *requestcontrol.Config
@@ -340,6 +346,7 @@ func instantiateAndCheckConfig(
 	da discoveryAssembly,
 	o *newOptions,
 	logger logr.Logger,
+	validateOnly bool,
 ) (*checkedConfig, error) {
 	eppConfig, handle, rcCfg, err := InstantiateConfig(ctx, rawConfig, da.datastore, dlRuntime, cfg.RefreshMetricsInterval, o.requestControlConfig, da.extraDiscovery)
 	if err != nil {
@@ -386,12 +393,13 @@ func instantiateAndCheckConfig(
 			return nil, err
 		}
 	}
-	return &checkedConfig{
+	checked := &checkedConfig{
 		eppConfig:            eppConfig,
 		handle:               handle,
 		requestControlConfig: rcCfg,
 		endpointDiscovery:    disc,
-	}, nil
+	}
+	return checked, checked.resolveRunAhead(o.requestScopes, validateOnly, logger)
 }
 
 // New loads and validates configuration, instantiates plugins, configures the
@@ -450,7 +458,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 
 	cfg.ApplyProcessSettings()
 
-	checked, err := instantiateAndCheckConfig(ctx, &cfg, rawConfig, dlRuntime, da, &o, logger)
+	checked, err := instantiateAndCheckConfig(ctx, &cfg, rawConfig, dlRuntime, da, &o, logger, false)
 	if err != nil {
 		return nil, err
 	}
@@ -528,6 +536,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	}
 	if eppConfig.FlowControlConfig != nil {
 		eng.flowControlSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
+		eng.stageHolds = checked.stageHolds
+		director.SetLocalLoadReader(checked.decodeLoadReader)
 	}
 	eng.endpointDiscovery = disc
 	eng.reloadableScheduler = reloadable
@@ -588,6 +598,104 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 		return err
 	}
 
-	_, err = instantiateAndCheckConfig(ctx, &cfg, rawConfig, dlRuntime, da, &o, logger)
+	_, err = instantiateAndCheckConfig(ctx, &cfg, rawConfig, dlRuntime, da, &o, logger, true)
 	return err
+}
+
+// WithRequestScopes opts a multi-stage pipeline into request-level admission.
+func WithRequestScopes() Option { return func(o *newOptions) { o.requestScopes = true } }
+
+// RequestScopesEnabled reports whether the pipeline shares admission across worker calls.
+func (e *Engine) RequestScopesEnabled() bool { return e.stageHolds != nil }
+
+// OpenRequestScope binds a scope to the pipeline context. The caller must close a non-nil scope.
+func (e *Engine) OpenRequestScope(ctx context.Context) (context.Context, *requestcontrol.RequestScope) {
+	if e.stageHolds == nil {
+		return ctx, nil
+	}
+	scope := requestcontrol.NewRequestScope(ctx, e.stageHolds)
+	return requestcontrol.WithRequestScope(ctx, scope), scope
+}
+
+// Configure leaves directly because a shared child may be reachable through several composites.
+func (c *checkedConfig) resolveRunAhead(scoped, validateOnly bool, logger logr.Logger) error {
+	if c.eppConfig.FlowControlConfig == nil || c.eppConfig.FlowControlConfig.RunAheadLimit == nil {
+		return nil
+	}
+	limit := *c.eppConfig.FlowControlConfig.RunAheadLimit
+	if !scoped && !validateOnly {
+		limit = 0
+	}
+	root := c.eppConfig.SaturationDetector
+	var shared fwkplugin.ProducerPlugin
+	var source fwkplugin.TypedName
+	var leafErrs []error
+	visited, queue := map[fwkplugin.TypedName]bool{}, []fwkfc.SaturationDetector{root}
+	for i := 0; i < len(queue); i++ {
+		d := queue[i]
+		tracker, ok := d.(fwkfc.StageHoldTracker)
+		if !ok || visited[d.TypedName()] {
+			continue
+		}
+		tn := d.TypedName()
+		visited[tn] = tn.Name != ""
+		switch det := d.(type) {
+		case interface {
+			StageChildDetectors(string) []fwkfc.SaturationDetector
+		}:
+			queue = append(queue, det.StageChildDetectors(fwkfc.SaturationStageDecode)...)
+			continue
+		case interface {
+			ChildDetectors() []fwkfc.SaturationDetector
+		}:
+			queue = append(queue, det.ChildDetectors()...)
+			continue
+		}
+		if err := tracker.SetRunAheadLimit(fwkfc.SaturationStageDecode, limit); err != nil {
+			leafErrs = append(leafErrs, err)
+			continue
+		}
+		prod := resolveInFlightLoadProducer(c.handle, d)
+		if prod == nil || prod.TypedName().Name == "" {
+			return fmt.Errorf("flowControl.runAheadLimit cannot resolve an InFlightLoad producer for %s", tn)
+		}
+		if shared != nil && prod.TypedName() != shared.TypedName() {
+			return fmt.Errorf("flowControl.runAheadLimit requires one shared decode load producer: %s uses %s, %s uses %s", source, shared.TypedName(), tn, prod.TypedName())
+		}
+		source, shared = tn, prod
+	}
+	if shared == nil {
+		return errors.Join(append(leafErrs, fmt.Errorf("flowControl.runAheadLimit requires a detector that counts decode holds in %s", root.TypedName()))...)
+	}
+	reader, ok := shared.(requestcontrol.AuthoritativeLoadReader)
+	if !ok {
+		return fmt.Errorf("flowControl.runAheadLimit requires %s to implement LocalInFlightLoad and HasInFlightRequest", shared.TypedName())
+	}
+	if scoped {
+		c.stageHolds, c.decodeLoadReader = root.(fwkfc.StageHoldTracker), reader
+	} else if !validateOnly {
+		logger.Info("WARNING: flowControl.runAheadLimit requires a multi-stage router pipeline and is inactive")
+	}
+	return nil
+}
+
+func resolveInFlightLoadProducer(h fwkplugin.Handle, d fwkfc.SaturationDetector) (found fwkplugin.ProducerPlugin) {
+	if consumer, ok := d.(fwkplugin.ConsumerPlugin); ok {
+		deps := consumer.Consumes()
+		for _, p := range h.GetAllPlugins() {
+			if prod, ok := p.(fwkplugin.ProducerPlugin); ok {
+				for key := range prod.Produces() {
+					_, required := deps.Required[key]
+					_, optional := deps.Optional[key]
+					if (required || optional) && key.WithNonEmptyProducerName(inflightload.InFlightLoadProducerType) == attr.InFlightLoadDataKey {
+						if found != nil && found.TypedName() != prod.TypedName() {
+							return nil
+						}
+						found = prod
+					}
+				}
+			}
+		}
+	}
+	return found
 }

@@ -1359,6 +1359,11 @@ func (p *InFlightLoadProducer) GetRequests(eid string) int64 {
 	return p.requestTracker.get(eid)
 }
 
+// HasInFlightRequest reports whether any profile still charges the request to this producer.
+func (p *InFlightLoadProducer) HasInFlightRequest(id string) bool {
+	return p.PluginState != nil && fwkplugin.HasPluginState[*addedTokensEntry](p.PluginState, id)
+}
+
 // LocalInFlightLoad implements datalayer.LocalInFlightLoadReader.
 func (p *InFlightLoadProducer) LocalInFlightLoad(endpointID string) (requests, tokens int64) {
 	return p.requestTracker.get(endpointID), p.tokenTracker.get(endpointID)

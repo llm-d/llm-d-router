@@ -51,10 +51,13 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/profiling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
@@ -133,7 +136,7 @@ func run() int {
 			setupLog.Error(err, "Failed to initialize tracing")
 		}
 	}
-	err = runRouter(ctx, cfg, nil)
+	err = runRouter(ctx, cfg, nil, hasPreDecodeWorkerStage(cfg.coordinator.Pipeline.Steps))
 	if shutdownTracing != nil {
 		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if flushErr := shutdownTracing(flushCtx); flushErr != nil {
@@ -148,10 +151,16 @@ func run() int {
 	return 0
 }
 
+func hasPreDecodeWorkerStage(stages []config.StepConfig) bool {
+	workers := []string{steps.PrefillStepName, steps.EncodeStepName, steps.ConditionalDecodeStepName, steps.OmniStageStepName}
+	return slices.ContainsFunc(stages, func(s config.StepConfig) bool { return s.Type == steps.DecodeStepName }) &&
+		slices.ContainsFunc(stages, func(s config.StepConfig) bool { return slices.Contains(workers, s.Type) })
+}
+
 // runRouter assembles the engine, the pipeline, and the server from cfg and
 // serves until ctx ends or a component fails. lis, when non-nil, is the bound
 // listener of the server; production passes nil.
-func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
+func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener, multiStage bool) error {
 	// The engine outlives ctx so it keeps routing during the drain window.
 	servingCtx, cancelServing := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelServing()
@@ -196,6 +205,9 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 			return err
 		}
 		engineOpts = append(engineOpts, engine.WithEndpointDiscovery(flagDiscovery))
+	}
+	if multiStage {
+		engineOpts = append(engineOpts, engine.WithRequestScopes())
 	}
 	eng, err := engine.New(servingCtx, cfg.engine, engineOpts...)
 	if err != nil {
@@ -250,6 +262,13 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 			setupLog.Error(err, "Failed to close pipeline steps")
 		}
 	}()
+	if multiStage && eng.RequestScopesEnabled() {
+		p.SetRequestScopeFunc(func(ctx context.Context) (context.Context, pipeline.RequestScopeHooks) {
+			ctx, scope := eng.OpenRequestScope(ctx)
+			return ctx, pipeline.RequestScopeHooks{Close: scope.Close, SetRerunsRemaining: scope.SetRerunsRemaining,
+				BeginDecodeFallback: scope.BeginDecodeFallback, EndDecodeFallback: scope.EndDecodeFallback}
+		})
+	}
 	srv, err := server.New(cfg.coordinator.Server, p, gwClient,
 		server.WithWorkerProtocol(cfg.coordinator.Pipeline.WorkerProtocol),
 		server.WithRealIP(cfg.server.TrustForwardedHeaders),
