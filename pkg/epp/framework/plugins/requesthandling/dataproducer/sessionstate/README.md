@@ -145,4 +145,5 @@ dispatch.
 The session identity comes from client headers, so a client that sends a new
 identity on every request adds one session per request. `maxSessions` and
 `maxIdentityBytes` bound the memory such traffic holds; each tracked session
-holds up to roughly 1 KiB, including an identity of the default maximum length.
+holds up to roughly 2 KiB, including an identity of the default maximum length,
+plus 8 bytes per recorded prompt block hash.
