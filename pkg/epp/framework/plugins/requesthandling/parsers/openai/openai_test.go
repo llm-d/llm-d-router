@@ -493,15 +493,8 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 					{
 						Role:    "assistant",
 						Content: request.Content{Raw: "Reflection."},
-						ToolCalls: []any{
-							map[string]any{
-								"id":   "chatcmpl-tool-1",
-								"type": "function",
-								"function": map[string]any{
-									"name":      "bash",
-									"arguments": `{"command":"ls -la"}`,
-								},
-							},
+						ToolCalls: []json.RawMessage{
+							json.RawMessage(`{"function":{"arguments":"{\"command\":\"ls -la\"}","name":"bash"},"id":"chatcmpl-tool-1","type":"function"}`),
 						},
 					},
 				}),
@@ -2526,10 +2519,11 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 // the EPP does not read.
 func TestOpenAIParser_ToolsStayRawJSON(t *testing.T) {
 	const tool = `{"type":"function","function":{"name":"f","parameters":{"type":"object","maximum":1e400}}}`
+	const toolCall = `{"id":"call_1","type":"function","function":{"name":"f","limit":1e400,"arguments":"{}"}}`
 	const doc = `{"title":"t","text":"body"}`
 
 	t.Run("chat_completions", func(t *testing.T) {
-		body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[` + tool + `],"documents":[` + doc + `]}`
+		body := `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[` + toolCall + `]}],"tools":[` + tool + `],"documents":[` + doc + `]}`
 		got, err := NewOpenAIParser().ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathChatCompletions})
 		if err != nil {
 			t.Fatalf("ParseRequest: %v", err)
@@ -2543,6 +2537,13 @@ func TestOpenAIParser_ToolsStayRawJSON(t *testing.T) {
 		}
 		if len(chat.Documents) != 1 || string(chat.Documents[0]) != doc {
 			t.Fatalf("Documents = %q, want [%s]", chat.Documents, doc)
+		}
+		calls := chat.Messages()[0].ToolCalls
+		if len(calls) != 1 || string(calls[0]) != toolCall {
+			t.Fatalf("ToolCalls = %q, want [%s]", calls, toolCall)
+		}
+		if cap(calls[0]) != len(calls[0]) {
+			t.Fatalf("cap(ToolCalls[0]) = %d, want %d", cap(calls[0]), len(calls[0]))
 		}
 	})
 

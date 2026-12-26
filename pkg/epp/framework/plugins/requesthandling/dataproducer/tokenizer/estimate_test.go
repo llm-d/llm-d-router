@@ -288,19 +288,18 @@ func TestChatCompletions_OneAllocation(t *testing.T) {
 func TestTextBytes_CoversTextFields(t *testing.T) {
 	const text = "the quick brown fox jumps over the lazy dog"
 	const args = `{"city":"Paris"}`
+	call1 := json.RawMessage(`{"function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}`)
+	call2 := json.RawMessage(`{"function":{"name":"get_time","arguments":{"zone":"UTC"}}}`)
 	msgs := []fwkrequest.Message{
 		{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
 			{Type: reqcommon.PartTypeText, Text: text},
 			{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
 		}}},
-		{Role: "assistant", Content: fwkrequest.Content{Raw: text}, ToolCalls: []any{
-			map[string]any{"function": map[string]any{"name": "get_weather", "arguments": args}},
-			map[string]any{"function": map[string]any{"name": "get_time", "arguments": map[string]any{"zone": "UTC"}}},
-		}},
+		{Role: "assistant", Content: fwkrequest.Content{Raw: text}, ToolCalls: []json.RawMessage{call1, call2}},
 	}
-	// role + text part of msg 1; role + raw content + tool name and string
-	// arguments of msg 2. The image block and the object arguments are skipped.
-	wantChat := len("user") + len(text) + len("assistant") + len(text) + len("get_weather") + len(args) + len("get_time")
+	// role + text part of msg 1; role + raw content + raw tool-call byte lengths
+	// of msg 2. The image block is skipped.
+	wantChat := len("user") + len(text) + len("assistant") + len(text) + len(call1) + len(call2)
 	assert.Equal(t, wantChat, chatTextBytes(msgs))
 
 	anthropic := []fwkrequest.AnthropicMessage{
@@ -2342,6 +2341,97 @@ func TestEstimateBackend_ChatToolCallsAffectPrefix(t *testing.T) {
 
 	long := chatEstimate(t, turn("write_file", strings.Repeat("x", 4000)))
 	assert.Greater(t, len(long), len(noCall)+900, "tool call arguments must count toward the estimate")
+}
+
+// TestEstimateBackend_ChatToolCallsRawJSON checks extraction order, duplicate
+// keys, Unicode handling, object arguments, and invalid shapes on raw calls.
+func TestEstimateBackend_ChatToolCallsRawJSON(t *testing.T) {
+	cases := []struct {
+		name  string
+		calls []json.RawMessage
+		want  string
+	}{
+		{
+			name:  "escaped_string_arguments_name_first",
+			calls: []json.RawMessage{json.RawMessage(`{"id":"c1","type":"function","function":{"arguments":"{\"city\":\"Zurich\"}","name":"get_weather"}}`)},
+			want:  `get_weather{"city":"Zurich"}`,
+		},
+		{
+			name:  "plain_ascii_name_and_arguments",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"echo","arguments":"hello"}}`)},
+			want:  "echohello",
+		},
+		{
+			name:  "unicode_and_escaped_key",
+			calls: []json.RawMessage{json.RawMessage(`{"func\u0074ion":{"name":"路由","arguments":"café"}}`)},
+			want:  "路由café",
+		},
+		{
+			name:  "invalid_utf8_replaced",
+			calls: []json.RawMessage{json.RawMessage("{\"function\":{\"name\":\"a\xffb\",\"arguments\":\"c\"}}")},
+			want:  "a\uFFFDbc",
+		},
+		{
+			name:  "null_and_missing_arguments",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"ping","arguments":null}}`), json.RawMessage(`{"function":{"name":"pong"}}`)},
+			want:  "pingpong",
+		},
+		{
+			name:  "object_arguments_compacted_in_input_order",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"get_time","arguments":{"z": 1, "a": 2}}}`)},
+			want:  `get_time{"z":1,"a":2}`,
+		},
+		{
+			name:  "duplicate_keys_last_wins",
+			calls: []json.RawMessage{json.RawMessage(`{"function":"bad","function":{"name":"a","name":"b","arguments":"1","arguments":"2"}}`)},
+			want:  "b2",
+		},
+		{
+			name:  "non_string_name_ignored",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":123,"arguments":"ok"}}`)},
+			want:  "ok",
+		},
+		{
+			name: "invalid_shapes_skipped",
+			calls: []json.RawMessage{
+				nil,
+				json.RawMessage(""),
+				json.RawMessage("null"),
+				json.RawMessage("[]"),
+				json.RawMessage(`{"type":"function"}`),
+				json.RawMessage(`{"function":null}`),
+				json.RawMessage(`{"function":{"name":"ok"},"function":null}`),
+				json.RawMessage(`{"function":{"name":"ok"},`),
+			},
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var p tokenPacker
+			appendChatToolCalls(&p, tc.calls)
+			assert.Equal(t, referencePack([]byte(tc.want)), p.Finish())
+		})
+	}
+}
+
+// TestEstimateBackend_ChatToolCallsPlainAllocs verifies that plain UTF-8 raw
+// tool calls add no heap allocations when packed into a pre-sized tokenPacker.
+func TestEstimateBackend_ChatToolCallsPlainAllocs(t *testing.T) {
+	calls := []json.RawMessage{
+		json.RawMessage(`{"id":"call_1","type":"function","function":{"name":"tool_0","arguments":"plain-args-0"}}`),
+		json.RawMessage(`{"id":"call_2","type":"function","function":{"name":"tool_1","arguments":"plain-args-1"}}`),
+	}
+	var p tokenPacker
+	p.Grow(256)
+	allocs := testing.AllocsPerRun(50, func() {
+		p.out = p.out[:0]
+		p.n = 0
+		clear(p.tail[:])
+		appendChatToolCalls(&p, calls)
+	})
+	assert.Zero(t, allocs)
 }
 
 // A payload that cannot decode as standard base64 -- URL-safe alphabet, for
