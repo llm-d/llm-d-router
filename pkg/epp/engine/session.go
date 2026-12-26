@@ -336,6 +336,7 @@ type Session struct {
 	opaqueResponse                 bool
 	requestIsGRPC                  bool
 	responseStatusFromTrailer      bool
+	responseParserPanicked         bool
 	responseRewriteState           uint8
 }
 
@@ -780,7 +781,7 @@ func (s *Session) tryRespondLocally(ctx context.Context) (*LocalReply, bool, err
 		endpoints = s.deps.Datastore.PodList(func(_ fwkdl.Endpoint) bool { return true })
 	}
 	for _, responder := range s.deps.Responders {
-		resp, err := responder.Respond(ctx, reqLine, endpoints)
+		resp, err := callResponder(ctx, responder, reqLine, endpoints)
 		if err != nil {
 			return nil, true, err
 		}
@@ -885,8 +886,12 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		apiType, hasToolCallingAPI = toolCallingAPIForPath(fwkrequest.GetRequestPath(s.Request.Headers))
 	}
 	before := time.Now()
-	parseResult, parseErr := parser.ParseRequest(ctx, s.Request.RawBody, s.Request.Headers)
+	parseResult, parsePanicked, parseErr := callParseRequest(ctx, parser, s.Request.RawBody, s.Request.Headers)
 	metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	if parsePanicked {
+		s.RecordError(parseErr)
+		return RoutingDecision{}, parseErr
+	}
 
 	var inboundToolSnapshot toolcalling.RequestSnapshot
 	hasInboundToolSnapshot := false
@@ -1506,7 +1511,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		logger.Error(err, "parsing response: failed to resolve parser")
 	} else if len(parseBytes) > 0 || endOfStream {
 		before := time.Now()
-		parsedResp, err = parser.ParseResponse(ctx, parseBytes, s.Response.Headers, endOfStream)
+		parsedResp, err = callParseResponse(ctx, parser, parseBytes, s.Response.Headers, endOfStream, &s.responseParserPanicked)
 		elapsed := time.Since(before).Seconds()
 		if s.responseParserLatencyObserver == nil {
 			name := parser.TypedName()

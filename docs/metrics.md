@@ -515,7 +515,7 @@ decisions.
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_plugin_duration_seconds` | Histogram | `extension_point`, `plugin_type`, `plugin_name` | Per-plugin execution time. |
-| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics the EPP recovered. Each failed the scheduling cycle it happened in with an internal error; the log line carries the stack. |
+| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics that the EPP recovered. Each log entry includes the stack trace. Each panic in scheduling, `DataProducer`, `Responder`, request parsing or rewriting, `TrustedRoutingHeaderScreener`, legacy admission, or dispatch reservation returns an internal error. Response parsing and SSE usage salvage panics leave the response running. Flow-control policy panics block the cycle, skip the band, or skip the capacity update. |
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 
