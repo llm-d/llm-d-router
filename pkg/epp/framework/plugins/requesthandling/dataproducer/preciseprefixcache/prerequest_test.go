@@ -648,12 +648,15 @@ func TestProduceThenPreRequest_AttributesGPUMiss(t *testing.T) {
 	assert.Equal(t, testBlockSize, outcome.BlockSize)
 	assert.True(t, outcome.BestHolders.Has(endpoints[3].GetMetadata().ID))
 
+	// The chosen endpoint restores blocks 3-4 from its CPU tier, so the peers'
+	// GPU copies of them count as placement_lower_tier, not as placement.
 	for reason, blocks := range map[string]int{
-		prefixmetrics.GPUMissFiltered:      1,
-		prefixmetrics.GPUMissNotPicked:     1,
-		prefixmetrics.GPUMissLowerTier:     2,
-		prefixmetrics.GPUMissPeerLowerTier: 1,
-		prefixmetrics.GPUMissUncached:      1,
+		prefixmetrics.GPUMissPlacementLowerTier: 2,
+		prefixmetrics.GPUMissFiltered:           0,
+		prefixmetrics.GPUMissNotPicked:          0,
+		prefixmetrics.GPUMissLowerTier:          2,
+		prefixmetrics.GPUMissPeerLowerTier:      1,
+		prefixmetrics.GPUMissUncached:           1,
 	} {
 		assert.Equal(t, float64(blocks*testBlockSize), gpuMissTokens(t, name, reason), reason)
 	}

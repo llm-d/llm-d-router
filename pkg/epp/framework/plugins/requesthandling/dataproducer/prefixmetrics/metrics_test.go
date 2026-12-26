@@ -308,11 +308,12 @@ func TestRecordGPUMiss(t *testing.T) {
 
 	total := 0.0
 	for reason, want := range map[string]float64{
-		GPUMissFiltered:      30,
-		GPUMissNotPicked:     50,
-		GPUMissLowerTier:     120,
-		GPUMissPeerLowerTier: 150,
-		GPUMissUncached:      50,
+		GPUMissPlacementLowerTier: 80,
+		GPUMissFiltered:           0,
+		GPUMissNotPicked:          0,
+		GPUMissLowerTier:          120,
+		GPUMissPeerLowerTier:      150,
+		GPUMissUncached:           50,
 	} {
 		got := testutil.ToFloat64(gpuMissTokens.WithLabelValues("test-plugin", "test-type", RolePrefill, reason))
 		assert.Equal(t, want, got, reason)
@@ -322,8 +323,8 @@ func TestRecordGPUMiss(t *testing.T) {
 }
 
 // A prefix held in GPU memory elsewhere is attributed to placement even when
-// the chosen endpoint holds it in a lower tier, so the lower-tier reasons never
-// double count it.
+// the chosen endpoint holds it in a lower tier, so lower_tier never double
+// counts it; the part the chosen endpoint restores is placement_lower_tier.
 func TestRecordGPUMiss_PlacementBeforeLowerTier(t *testing.T) {
 	resetPredictionMetrics()
 	t.Cleanup(resetPredictionMetrics)
@@ -333,9 +334,30 @@ func TestRecordGPUMiss_PlacementBeforeLowerTier(t *testing.T) {
 		SelectedConfirmed: 300, BestAvailableConfirmed: 400, PromptTokens: 500,
 	})
 
-	assert.Equal(t, 300.0, testutil.ToFloat64(gpuMissTokens.WithLabelValues("test-plugin", "test-type", RolePrefill, GPUMissFiltered)))
+	assert.Equal(t, 200.0, testutil.ToFloat64(gpuMissTokens.WithLabelValues("test-plugin", "test-type", RolePrefill, GPUMissPlacementLowerTier)))
+	assert.Equal(t, 100.0, testutil.ToFloat64(gpuMissTokens.WithLabelValues("test-plugin", "test-type", RolePrefill, GPUMissFiltered)))
 	assert.Equal(t, 100.0, testutil.ToFloat64(gpuMissTokens.WithLabelValues("test-plugin", "test-type", RolePrefill, GPUMissUncached)))
-	assert.Equal(t, 2, testutil.CollectAndCount(gpuMissTokens), "reasons with no tokens create no series")
+	assert.Equal(t, 3, testutil.CollectAndCount(gpuMissTokens), "reasons with no tokens create no series")
+}
+
+// The case in #5421: the chosen endpoint holds 40K prompt tokens in GPU memory
+// and 50K more in CPU memory, which a scored peer holds in GPU memory. The
+// engine restores the 50K, so they are not counted as recomputed placement.
+func TestRecordGPUMiss_RestoreOnChosenEndpoint(t *testing.T) {
+	resetPredictionMetrics()
+	t.Cleanup(resetPredictionMetrics)
+
+	RecordGPUMiss("test-plugin", "test-type", RolePrefill, GPUMiss{
+		Selected: 40_000, BestPredicted: 90_000, BestAvailable: 90_000,
+		SelectedConfirmed: 90_000, BestAvailableConfirmed: 90_000, PromptTokens: 100_000,
+	})
+
+	reason := func(r string) float64 {
+		return testutil.ToFloat64(gpuMissTokens.WithLabelValues("test-plugin", "test-type", RolePrefill, r))
+	}
+	assert.Zero(t, reason(GPUMissNotPicked))
+	assert.Equal(t, 50_000.0, reason(GPUMissPlacementLowerTier))
+	assert.Equal(t, 10_000.0, reason(GPUMissUncached))
 }
 
 func TestRecordGPUMiss_FullHitRecordsNothing(t *testing.T) {
