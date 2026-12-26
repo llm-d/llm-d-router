@@ -273,6 +273,10 @@ func (r *sseReassembler) add(frame map[string]any) {
 	}
 }
 
+func isResponsesTerminal(event string) bool {
+	return event == responseEventCompleted || event == responseEventIncomplete || event == responseEventFailed
+}
+
 // addResponses folds one Responses API event, keyed by its data-line type.
 // A text delta accumulates only toward the per-request ceiling (its bytes bound a
 // generation that overshoots its token limit before a terminal event arrives). A
@@ -282,8 +286,9 @@ func (r *sseReassembler) add(frame map[string]any) {
 // with no terminal event never sets responseObject, so scanForcedResponse treats it
 // as truncated and falls back rather than emitting a reply with no status.
 func (r *sseReassembler) addResponses(frame map[string]any) {
-	switch frame[reqcommon.FieldType] {
-	case responseEventOutputTextDelta:
+	event, _ := frame[reqcommon.FieldType].(string)
+	switch {
+	case event == responseEventOutputTextDelta:
 		// A terminal event already captured the final object; a later delta is
 		// redundant, so ignore it rather than regrow the buffer and risk re-tripping
 		// the ceiling on a reply the pod completed.
@@ -293,7 +298,7 @@ func (r *sseReassembler) addResponses(frame map[string]any) {
 		if delta, ok := frame[fieldDelta].(string); ok {
 			r.contentBytes += int64(len(delta))
 		}
-	case responseEventCompleted, responseEventIncomplete, responseEventFailed:
+	case isResponsesTerminal(event):
 		if resp, ok := frame[fieldResponse].(map[string]any); ok {
 			r.responseObject = resp
 		}
@@ -630,7 +635,8 @@ func (s *replyStream) drain(final bool) {
 	switch r.shape {
 	case sseShapeResponses:
 		if final {
-			s.e.value(r.responseObject)
+			// The terminal object contains validated raw fields and a mutable usage block.
+			s.e.buf, s.e.err = reqcommon.MarshalRequestBody(r.responseObject)
 		}
 	case sseShapeMessages:
 		hasText := r.messageText.Len() > 0
