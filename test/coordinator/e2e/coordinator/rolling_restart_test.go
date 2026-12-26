@@ -38,6 +38,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apilabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
@@ -45,7 +46,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
-	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/test/coordinator/e2e/internal/e2eutil"
@@ -80,7 +81,7 @@ const (
 	logStallTimeout = 3 * time.Second
 
 	// revisionLabelKey is the screener's default revisionLabelKey.
-	revisionLabelKey = "disaggregatedset.x-k8s.io/revision"
+	revisionLabelKey = disaggregatedsetrollout.DefaultRevisionLabel
 
 	p2pPort = 9005
 
@@ -133,15 +134,24 @@ var _ = ginkgo.Describe("Coordinator pipeline - two active replicas", func() {
 			gomega.Expect(before).To(gomega.HaveLen(haReplicas), "replicas of %s before the restart", name)
 
 			// The log streams outlive the traffic, so the lines of the last
-			// requests still arrive after the loop stops.
+			// requests still arrive after the loop stops. The deferred calls
+			// run before testWrapper's AfterEach deletes the workload: the
+			// traffic stops first, then the log goroutines, and the spec
+			// waits for both, so no goroutine outlives it.
 			logCtx, stopLogs := context.WithCancel(context.Background())
-			ginkgo.DeferCleanup(stopLogs)
-			workerLogs := captureWorkerLogs(logCtx, nsName)
+			workerLogs := newPodLogCapture()
+			replicaLogs := newPodLogCapture()
+			defer func() {
+				stopLogs()
+				workerLogs.wait()
+				replicaLogs.wait()
+			}()
+			captureWorkerLogs(logCtx, workerLogs, nsName)
 			container := "epp"
 			if gatewayKind == gatewayRouter {
 				container = gatewayRouter
 			}
-			replicaLogs := captureReplicaLogs(logCtx, nsName, name, container)
+			captureReplicaLogs(logCtx, replicaLogs, nsName, name, container)
 
 			ctx, cancel := context.WithCancel(context.Background())
 			traffic := &haTraffic{}
@@ -158,7 +168,7 @@ var _ = ginkgo.Describe("Coordinator pipeline - two active replicas", func() {
 				cancel()
 				wg.Wait()
 			})
-			ginkgo.DeferCleanup(stopTraffic)
+			defer stopTraffic()
 
 			time.Sleep(haTrafficWarmup)
 			ginkgo.By("Restarting " + name + " one replica at a time")
@@ -177,6 +187,7 @@ var _ = ginkgo.Describe("Coordinator pipeline - two active replicas", func() {
 
 			ginkgo.By("Verifying every request succeeded")
 			gomega.Expect(report.total).To(gomega.BeNumerically(">", 0), "the traffic loop sent no request")
+			gomega.Expect(report.during).To(gomega.BeNumerically(">", 0), "no request started during the restart")
 			gomega.Expect(report.failures).To(gomega.BeEmpty(),
 				"requests failed during the rolling restart:\n%s", report.String())
 
@@ -282,15 +293,11 @@ func waitForReplicasDiscoverWorkers(nsName, name string) {
 				continue
 			}
 			active++
-			data, err := pods.ProxyGet("http", pod.Name, "9090", engine.EndpointsAPIPath, nil).DoRaw(ctx)
+			data, err := fetchEndpoints(ctx, pod.Name)
 			if err != nil {
 				return fmt.Errorf("listing endpoints for %s: %w", pod.Name, err)
 			}
-			var snapshot struct {
-				Endpoints []struct {
-					Labels map[string]string `json:"labels"`
-				} `json:"endpoints"`
-			}
+			var snapshot endpointSnapshot
 			if err := json.Unmarshal(data, &snapshot); err != nil {
 				return fmt.Errorf("%s: %w", pod.Name, err)
 			}
@@ -320,9 +327,8 @@ func waitForReplicasDiscoverWorkers(nsName, name string) {
 // verifyOneRevisionPerRequest can see which revision served each call.
 func createRevisionModelServers(nsName, rev string) []string {
 	subs := allSubstitutions(nsName)
-	logArgs := testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg, "--log-http")
-	subs["${VLLM_EXTRA_ARGS_E}"] = logArgs
-	subs["${VLLM_EXTRA_ARGS_P}"] = logArgs
+	subs["${VLLM_EXTRA_ARGS_E}"] = decodeArgsLogHTTP
+	subs["${VLLM_EXTRA_ARGS_P}"] = decodeArgsLogHTTP
 	// Two sequences per decode worker and 10ms per token: the restart traffic
 	// stays below the batch, and the overload stage queues on the workers.
 	subs["${VLLM_EXTRA_ARGS_D}"] = testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg,
@@ -432,11 +438,19 @@ func makeHighlyAvailable(deployment *appsv1.Deployment, ports ...corev1.Containe
 	spec.TerminationGracePeriodSeconds = ptr.To(haGracePeriodSeconds)
 	container := &spec.Containers[0]
 	container.Ports = append(container.Ports, ports...)
-	container.Env = append(container.Env,
+	for _, env := range []corev1.EnvVar{
 		fieldEnv("POD_NAME", "metadata.name"),
 		fieldEnv("POD_IP", "status.podIP"),
 		fieldEnv("NAMESPACE", "metadata.namespace"),
-	)
+	} {
+		// router.yaml already sets POD_NAME: replace an entry by name rather
+		// than add a second one.
+		if i := slices.IndexFunc(container.Env, func(e corev1.EnvVar) bool { return e.Name == env.Name }); i >= 0 {
+			container.Env[i] = env
+		} else {
+			container.Env = append(container.Env, env)
+		}
+	}
 	container.Lifecycle = &corev1.Lifecycle{
 		PreStop: &corev1.LifecycleHandler{Sleep: &corev1.SleepAction{Seconds: haPreStopSeconds}},
 	}
@@ -679,10 +693,19 @@ func sendChat(ctx context.Context, httpClient *http.Client, images, seq, maxToke
 		return r
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	// A connection that breaks after the 200 headers, for example a replica
+	// that stops before its drain ends, fails the read of the body.
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		if ctx.Err() != nil {
+			r.err = context.Canceled.Error()
+		} else {
+			r.err = transportErrorClass(err)
+		}
+		return r
+	}
 	r.took = time.Since(r.start)
 	r.status = resp.StatusCode
-	r.revision = resp.Header.Get("x-llm-d-disagg-revision")
+	r.revision = resp.Header.Get(reqcommon.DisaggregatedRevisionHeaderKey)
 	return r
 }
 
@@ -857,7 +880,7 @@ func checkOneRevisionPerRequest(workers []*capturedLog, results []haResult) erro
 		}
 		for rev := range revisions {
 			served[rev]++
-			if r.revision != "" && r.revision != rev {
+			if r.revision != rev {
 				problems = append(problems, fmt.Sprintf("request %s reports revision %s but reached %s",
 					r.reqID, r.revision, rev))
 			}
@@ -952,6 +975,8 @@ func checkPeersRejoined(replicas *podLogCapture, pods []string) error {
 type podLogCapture struct {
 	mu   sync.Mutex
 	pods map[string]*capturedLog
+	// wg counts the goroutines that follow logs or poll for pods.
+	wg sync.WaitGroup
 }
 
 type capturedLog struct {
@@ -963,6 +988,12 @@ type capturedLog struct {
 
 func newPodLogCapture() *podLogCapture {
 	return &podLogCapture{pods: map[string]*capturedLog{}}
+}
+
+// wait returns once every goroutine of the capture has returned. Cancel the
+// context passed to the capture first.
+func (c *podLogCapture) wait() {
+	c.wg.Wait()
 }
 
 func (l *capturedLog) text() string {
@@ -998,17 +1029,28 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 	c.mu.Lock()
 	c.pods[pod] = captured
 	c.mu.Unlock()
+	c.wg.Add(1)
 	go func() {
+		defer c.wg.Done()
 		chunk := make([]byte, 64<<10)
 		for {
 			// A worker logs metrics scrapes many times a second, so a stream
-			// that delivers nothing for logStallTimeout has stalled.
+			// that delivers nothing for logStallTimeout has stalled. The
+			// callback closes its own copy of the stream: watchdog.Stop does
+			// not wait for a callback already running, and stream is
+			// reassigned below. Reset can run the callback a second time
+			// once it has fired, so stalled is closed only once.
+			cur := stream
 			stalled := make(chan struct{})
-			watchdog := time.AfterFunc(logStallTimeout, func() { close(stalled); _ = stream.Close() })
+			var stallOnce sync.Once
+			watchdog := time.AfterFunc(logStallTimeout, func() {
+				stallOnce.Do(func() { close(stalled) })
+				_ = cur.Close()
+			})
 			var err error
 			for err == nil {
 				var n int
-				n, err = stream.Read(chunk)
+				n, err = cur.Read(chunk)
 				if n > 0 {
 					watchdog.Reset(logStallTimeout)
 					c.mu.Lock()
@@ -1018,8 +1060,8 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 				}
 			}
 			watchdog.Stop()
-			_ = stream.Close()
-			if ctx.Err() != nil || !podRunning(nsName, pod, container) {
+			_ = cur.Close()
+			if ctx.Err() != nil || !podRunning(ctx, nsName, pod, container) {
 				return
 			}
 			c.mu.Lock()
@@ -1043,8 +1085,8 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 }
 
 // podRunning reports whether the container of the pod is running.
-func podRunning(nsName, pod, container string) bool {
-	p, err := testConfig.KubeCli.CoreV1().Pods(nsName).Get(testConfig.Context, pod, metav1.GetOptions{})
+func podRunning(ctx context.Context, nsName, pod, container string) bool {
+	p, err := testConfig.KubeCli.CoreV1().Pods(nsName).Get(ctx, pod, metav1.GetOptions{})
 	if err != nil || p.DeletionTimestamp != nil {
 		return false
 	}
@@ -1053,30 +1095,55 @@ func podRunning(nsName, pod, container string) bool {
 	})
 }
 
-// captureWorkerLogs starts following the vllm log of each worker from now on,
-// until ctx ends. It returns once every stream is open.
-func captureWorkerLogs(ctx context.Context, nsName string) *podLogCapture {
-	c := newPodLogCapture()
+// listActivePods lists the pods of nsName that match the labels and are not
+// being deleted.
+func listActivePods(ctx context.Context, nsName string, labels map[string]string) ([]corev1.Pod, error) {
+	list, err := testConfig.KubeCli.CoreV1().Pods(nsName).List(ctx, metav1.ListOptions{
+		LabelSelector: apilabels.SelectorFromSet(labels).String(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	pods := make([]corev1.Pod, 0, len(list.Items))
+	for _, pod := range list.Items {
+		if pod.DeletionTimestamp == nil {
+			pods = append(pods, pod)
+		}
+	}
+	return pods, nil
+}
+
+// captureWorkerLogs starts following, in c, the vllm log of each worker from
+// now on, until ctx ends. It returns once every stream is open.
+func captureWorkerLogs(ctx context.Context, c *podLogCapture, nsName string) {
 	since := metav1.NewTime(time.Now().Add(-time.Second))
 	for _, role := range []string{bylabel.RoleEncode, bylabel.RolePrefill, bylabel.RoleDecode} {
 		for _, rev := range workerRevisions {
-			for _, pod := range listRolePods(map[string]string{bylabel.RoleLabel: role, revisionLabelKey: rev}) {
+			pods, err := listActivePods(ctx, nsName, map[string]string{bylabel.RoleLabel: role, revisionLabelKey: rev})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "listing %s workers of revision %s", role, rev)
+			for _, pod := range pods {
 				err := c.follow(ctx, nsName, pod.Name, "vllm", &since, role, rev)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "following the log of %s", pod.Name)
 			}
 		}
 	}
 	gomega.Expect(c.workers()).To(gomega.HaveLen(3 * len(workerRevisions)))
-	return c
 }
 
-// captureReplicaLogs follows, from its first line, the log of each pod of the
-// restarted Deployment, including each replacement pod as soon as its
-// container runs, until ctx ends.
-func captureReplicaLogs(ctx context.Context, nsName, name, container string) *podLogCapture {
-	c := newPodLogCapture()
+// captureReplicaLogs follows in c, from its first line, the log of each pod of
+// the restarted Deployment, including each replacement pod as soon as its
+// container runs, until ctx ends. The polling goroutine only logs errors: it
+// makes no assertion.
+func captureReplicaLogs(ctx context.Context, c *podLogCapture, nsName, name, container string) {
 	poll := func() {
-		for _, pod := range listRolePods(map[string]string{"app": name}) {
+		pods, err := listActivePods(ctx, nsName, map[string]string{"app": name})
+		if err != nil {
+			if ctx.Err() == nil {
+				ginkgo.GinkgoWriter.Printf("listing the pods of %s: %v\n", name, err)
+			}
+			return
+		}
+		for _, pod := range pods {
 			if !slices.ContainsFunc(pod.Status.ContainerStatuses, func(s corev1.ContainerStatus) bool {
 				return s.Name == container && (s.State.Running != nil || s.State.Terminated != nil)
 			}) {
@@ -1088,7 +1155,9 @@ func captureReplicaLogs(ctx context.Context, nsName, name, container string) *po
 		}
 	}
 	poll()
+	c.wg.Add(1)
 	go func() {
+		defer c.wg.Done()
 		defer ginkgo.GinkgoRecover()
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer ticker.Stop()
@@ -1101,7 +1170,6 @@ func captureReplicaLogs(ctx context.Context, nsName, name, container string) *po
 			}
 		}
 	}()
-	return c
 }
 
 // workers returns the captured worker logs.
