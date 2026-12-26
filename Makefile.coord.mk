@@ -208,7 +208,7 @@ test-unit: image-build-builder
 	$(BUILDER_RUN) 'go test -v -race $(TEST_PACKAGES)'
 
 .PHONY: test-e2e-coordinator-run
-test-e2e-coordinator-run: image-pull ## Run coordinator e2e tests against pre-loaded builder/coordinator/epp images, or builder/router images with E2E_GATEWAY=router (CI entry point; use test-e2e-coordinator locally)
+test-e2e-coordinator-run: image-build-builder image-pull ## Run coordinator e2e tests against pre-loaded coordinator/epp images, or router image with E2E_GATEWAY=router (CI entry point; use test-e2e-coordinator locally)
 	@printf "\033[33;1m==== Running Coordinator End to End Tests ====\033[0m\n"
 	$(CONTAINER_RUNTIME) run $(BUILDER_RUN_FLAGS) $(BUILDER_E2E_FLAGS) \
 		$(BUILDER_IMAGE) test/coordinator/scripts/run_e2e_coordinator.sh
@@ -280,7 +280,7 @@ image-build-builder: check-container-tool ## Use local builder image, else pull 
 .PHONY: image-pull
 image-pull: check-container-tool ## Pull all related images using $(CONTAINER_RUNTIME)
 	@printf "\033[33;1m==== Pulling Container images ====\033[0m\n"
-	PULL_EPP_IMAGE=false PULL_SIDECAR_IMAGE=false ./scripts/pull_images.sh
+	TARGETARCH=$(TARGETARCH) PULL_EPP_IMAGE=false PULL_SIDECAR_IMAGE=false ./scripts/pull_images.sh
 
 .PHONY: print-builder-tag
 print-builder-tag: ## Print the builder image tag (content hash of Dockerfile.builder)
