@@ -222,7 +222,7 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
 release-name-decode InferencePool/release-name: x-llm-d-epp-profile=decode${user_header:+&${user_header}}
 release-name-encode InferencePool/release-name: x-llm-d-epp-profile=encode${user_header:+&${user_header}}
 release-name-prefill InferencePool/release-name: x-llm-d-epp-profile=prefill${user_header:+&${user_header}}" ] \
-      || [ "$("${YQ}" -N 'select(.kind == "HTTPRoute") | .spec.rules[0].matches | map(.path.type + .path.value) | join(",")' "${route_yaml}" | sort -u | wc -l)" != "1" ]; then
+      || [ "$("${YQ}" -N 'select(.kind == "HTTPRoute") | .spec.rules[0].matches | map(.path.type + .path.value) | join(",")' "${route_yaml}" | sort -u | wc -l)" -ne 1 ]; then
       echo "Validation failed: the HTTPRoutes of the coordinator are wrong for test: ${key}:"
       echo "${route_backends}"
       exit 1
