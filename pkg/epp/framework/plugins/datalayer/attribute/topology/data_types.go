@@ -32,7 +32,7 @@ const (
 var TopologyAttributeKey = plugin.NewDataKey("Topology", TopologyExtractorType)
 
 // Topology carries the locality information for an endpoint.
-// Fields are populated from pod labels at endpoint creation time.
+// Fields are populated from pod labels when the endpoint is created or updated.
 // Hostname falls back to the pod's spec.nodeName when the configured label is absent.
 type Topology struct {
 	// Hostname identifies the node on which the endpoint runs.

@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrtopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/topology"
 )
 
@@ -604,6 +605,140 @@ func TestLabel_HostnameLabelAbsent_FallsBackToNodeName(t *testing.T) {
 	if got.Hostname != testNodeHostname {
 		t.Errorf("hostname = %q, want %q", got.Hostname, testNodeHostname)
 	}
+}
+
+// --- label changes after discovery ---
+
+// relabel replaces the endpoint's labels and delivers the resulting update
+// event, as the datastore does when a pod's labels change.
+func relabel(t *testing.T, epH fwkdl.EndpointExtractor, ep fwkdl.Endpoint, labels map[string]string) {
+	t.Helper()
+	meta := ep.GetMetadata().Clone()
+	meta.Labels = labels
+	ep.UpdateMetadata(meta)
+	if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+}
+
+func notifyReadyPod(t *testing.T, podH fwkdl.NotificationExtractor, name string) {
+	t.Helper()
+	pod := makePod(name, testNodeHostname, true)
+	if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+}
+
+func assertTopology(t *testing.T, ep fwkdl.Endpoint, want attrtopology.Topology) {
+	t.Helper()
+	got, ok := readTopology(ep)
+	if !ok {
+		t.Fatal("expected Topology attribute")
+	}
+	if *got != want {
+		t.Errorf("topology = %+v, want %+v", *got, want)
+	}
+}
+
+func TestLabelUpdate_HostnameLabelAdded(t *testing.T) {
+	_, epH, podH := getHandlers(t, &params{Hostname: "my/hostname"})
+
+	ep := newRankEndpoint("worker-u1", 0, nil)
+	relabel(t, epH, ep, nil)
+	notifyReadyPod(t, podH, "worker-u1")
+	assertTopology(t, ep, attrtopology.Topology{Hostname: testNodeHostname})
+
+	relabel(t, epH, ep, map[string]string{"my/hostname": "label-hostname"})
+	notifyReadyPod(t, podH, "worker-u1")
+	assertTopology(t, ep, attrtopology.Topology{Hostname: "label-hostname"})
+}
+
+func TestLabelUpdate_HostnameLabelRemoved(t *testing.T) {
+	_, epH, podH := getHandlers(t, &params{Hostname: "my/hostname"})
+
+	ep := newRankEndpoint("worker-u2", 0, nil)
+	relabel(t, epH, ep, map[string]string{"my/hostname": "label-hostname"})
+	notifyReadyPod(t, podH, "worker-u2")
+	assertTopology(t, ep, attrtopology.Topology{Hostname: "label-hostname"})
+
+	relabel(t, epH, ep, nil)
+	assertTopology(t, ep, attrtopology.Topology{Hostname: testNodeHostname})
+}
+
+func TestLabelUpdate_AllLabelsRemoved(t *testing.T) {
+	_, epH, _ := getHandlers(t, &params{Rack: "my/rack", Zone: "my/zone", Region: "my/region"})
+
+	ep := newRankEndpoint("worker-u3", 0, nil)
+	relabel(t, epH, ep, map[string]string{"my/rack": "r1", "my/zone": "z1", "my/region": "g1"})
+	assertTopology(t, ep, attrtopology.Topology{Rack: "r1", Zone: "z1", Region: "g1"})
+
+	relabel(t, epH, ep, nil)
+	assertTopology(t, ep, attrtopology.Topology{})
+}
+
+// --- overlapping endpoint and Pod events ---
+
+// putHookAttrs runs beforePut once, just before the next attribute write.
+type putHookAttrs struct {
+	fwkdl.AttributeMap
+	beforePut func()
+}
+
+func (a *putHookAttrs) Put(k fwkplugin.DataKey, v fwkdl.Cloneable) {
+	if f := a.beforePut; f != nil {
+		a.beforePut = nil
+		f()
+	}
+	a.AttributeMap.Put(k, v)
+}
+
+type hookEndpoint struct {
+	fwkdl.Endpoint
+	attrs *putHookAttrs
+}
+
+func (e *hookEndpoint) GetAttributes() fwkdl.AttributeMap { return e.attrs }
+
+func newHookEndpoint(podName string) *hookEndpoint {
+	ep := newRankEndpoint(podName, 0, nil)
+	return &hookEndpoint{Endpoint: ep, attrs: &putHookAttrs{AttributeMap: ep.GetAttributes()}}
+}
+
+// interleave runs other just before the next attribute write when the
+// extractor lock is free at that point, and after the write otherwise.
+func interleave(ext *TopologyExtractor, ep *hookEndpoint, write, other func()) {
+	ran := false
+	ep.attrs.beforePut = func() {
+		if ext.mu.TryLock() {
+			ext.mu.Unlock()
+			ran = true
+			other()
+		}
+	}
+	write()
+	if !ran {
+		other()
+	}
+}
+
+func TestInterleave_HostnameLabelAddedDuringPodNotification(t *testing.T) {
+	ext, epH, podH := getHandlers(t, &params{Hostname: "my/hostname"})
+	ep := newHookEndpoint("worker-i1")
+	relabel(t, epH, ep, nil)
+	interleave(ext, ep,
+		func() { notifyReadyPod(t, podH, "worker-i1") },
+		func() { relabel(t, epH, ep, map[string]string{"my/hostname": "label-hostname"}) })
+	assertTopology(t, ep, attrtopology.Topology{Hostname: "label-hostname"})
+}
+
+func TestInterleave_PodNotificationDuringEndpointUpdate(t *testing.T) {
+	ext, epH, podH := getHandlers(t, &params{Rack: "my/rack"})
+	ep := newHookEndpoint("worker-i2")
+	relabel(t, epH, ep, map[string]string{"my/rack": "r1"})
+	interleave(ext, ep,
+		func() { relabel(t, epH, ep, map[string]string{"my/rack": "r2"}) },
+		func() { notifyReadyPod(t, podH, "worker-i2") })
+	assertTopology(t, ep, attrtopology.Topology{Hostname: testNodeHostname, Rack: "r2"})
 }
 
 // --- registration ---

@@ -92,7 +92,8 @@ type TopologyExtractor struct {
 	// downstream readers.
 	slot *fwkdl.Slot[*attrtopology.Topology]
 
-	// mu guards endpoints and hostnames.
+	// mu guards endpoints and hostnames. Both handlers hold it across Topology
+	// writes so that neither overwrites the other's update with stale values.
 	mu sync.Mutex
 	// endpoints maps pod identity to all live Endpoints for that pod.
 	// Outer key: {Name, Namespace}; inner key: endpoint NamespacedName.
@@ -185,9 +186,10 @@ func podKey(meta *fwkdl.EndpointMetadata) types.NamespacedName {
 
 // endpointHandler handles endpoint lifecycle events.
 //
-// With hostnameLabel set: extracts the label value and writes the Topology attribute.
-// Without hostnameLabel: maintains the endpoint map for Pod notification lookups,
-// and stamps the attribute immediately if a hostname is already cached.
+// With hostnameLabel set: extracts the label value, writes the Topology attribute,
+// and drops the endpoint from the map used for Pod notification lookups.
+// Without hostnameLabel: adds the endpoint to that map, and stamps the attribute
+// immediately if a hostname is already cached.
 type endpointHandler struct {
 	ext *TopologyExtractor
 }
@@ -214,23 +216,31 @@ func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) 
 	zone := meta.Labels[h.ext.zoneLabel]
 	region := meta.Labels[h.ext.regionLabel]
 
+	key := podKey(meta)
+	epKey := meta.GetID()
+	attrs := event.Endpoint.GetAttributes()
+
+	h.ext.mu.Lock()
+	defer h.ext.mu.Unlock()
+
 	if hn == "" {
 		// Hostname label absent: track endpoint for spec.nodeName fallback via pod notification.
-		key := podKey(meta)
-		epKey := meta.GetID()
-		h.ext.mu.Lock()
 		if h.ext.endpoints[key] == nil {
 			h.ext.endpoints[key] = make(map[types.NamespacedName]fwkdl.Endpoint)
 		}
 		h.ext.endpoints[key][epKey] = event.Endpoint
 		hn = h.ext.hostnames[key]
-		h.ext.mu.Unlock()
+	} else {
+		h.ext.untrack(key, epKey)
 	}
 
 	if hn == "" && rack == "" && zone == "" && region == "" {
-		return nil
+		// An existing attribute is overwritten so that removed labels do not linger.
+		if _, ok := attrs.Get(h.ext.dk); !ok {
+			return nil
+		}
 	}
-	h.ext.slot.Put(event.Endpoint.GetAttributes(), &attrtopology.Topology{
+	h.ext.slot.Put(attrs, &attrtopology.Topology{
 		Hostname: hn,
 		Rack:     rack,
 		Zone:     zone,
@@ -240,16 +250,17 @@ func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) 
 }
 
 func (h *endpointHandler) removeEndpoint(meta *fwkdl.EndpointMetadata, _ fwkdl.Endpoint) {
-	key := podKey(meta)
-	epKey := meta.GetID()
-
 	h.ext.mu.Lock()
 	defer h.ext.mu.Unlock()
+	h.ext.untrack(podKey(meta), meta.GetID())
+}
 
-	eps := h.ext.endpoints[key]
+// untrack drops an endpoint from the spec.nodeName fallback. Callers must hold mu.
+func (e *TopologyExtractor) untrack(key, epKey types.NamespacedName) {
+	eps := e.endpoints[key]
 	delete(eps, epKey)
 	if len(eps) == 0 {
-		delete(h.ext.endpoints, key)
+		delete(e.endpoints, key)
 	}
 }
 
@@ -290,14 +301,9 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	}
 
 	h.ext.mu.Lock()
+	defer h.ext.mu.Unlock()
 	h.ext.hostnames[key] = hostname
-	eps := make([]fwkdl.Endpoint, 0, len(h.ext.endpoints[key]))
 	for _, ep := range h.ext.endpoints[key] {
-		eps = append(eps, ep)
-	}
-	h.ext.mu.Unlock()
-
-	for _, ep := range eps {
 		// Preserve rack/zone/region already set from the endpoint event.
 		topo := &attrtopology.Topology{Hostname: hostname}
 		if raw, ok := ep.GetAttributes().Get(h.ext.dk); ok {
