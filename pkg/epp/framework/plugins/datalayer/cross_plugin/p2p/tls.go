@@ -340,14 +340,22 @@ func (t *p2pTLS) start(ctx context.Context) error {
 	}
 	t.activeCert.Store(validatedFirst)
 	logger := ctrl.LoggerFrom(ctx)
+	var callbackReady atomic.Bool
 	w.RegisterCallback(func(cert tls.Certificate) {
-		t.reloadMu.Lock()
-		defer t.reloadMu.Unlock()
-		cur := t.activeCert.Load()
-		if cur != nil && len(cur.Certificate) > 0 && len(cert.Certificate) > 0 && bytes.Equal(cur.Certificate[0], cert.Certificate[0]) {
+		if !callbackReady.Load() {
 			return
 		}
-		validated, err := t.validateLocalPair(cert)
+		t.reloadMu.Lock()
+		defer t.reloadMu.Unlock()
+		candidate := &cert
+		if latest, err := w.GetCertificate(nil); err == nil && latest != nil {
+			candidate = latest
+		}
+		cur := t.activeCert.Load()
+		if cur != nil && len(cur.Certificate) > 0 && len(candidate.Certificate) > 0 && bytes.Equal(cur.Certificate[0], candidate.Certificate[0]) {
+			return
+		}
+		validated, err := t.validateLocalPair(*candidate)
 		if err != nil {
 			t.rejectedReloads.Add(1)
 			logger.Error(err, "p2p-syncer: rejected reloaded TLS certificate")
@@ -355,6 +363,7 @@ func (t *p2pTLS) start(ctx context.Context) error {
 		}
 		t.activeCert.Store(validated)
 	})
+	callbackReady.Store(true)
 	t.watcher.Store(w)
 	watcherCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})

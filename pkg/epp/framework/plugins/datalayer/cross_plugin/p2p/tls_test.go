@@ -465,14 +465,20 @@ func TestTLSStartRejectsReplacedCertAndClosesListener(t *testing.T) {
 	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
-	otherCertPEM, otherKeyPEM, _ := ca.issuePEM(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-b"))
+	otherPodCertPEM, otherPodKeyPEM, _ := ca.issuePEM(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-b"))
+	otherNSCertPEM, otherNSKeyPEM, _ := ca.issuePEM(t, spiffeSpec(t, "cluster.local", "other-ns", "epp-a"))
 
 	for _, tc := range []struct {
-		name string
-		mtls bool
+		name    string
+		mtls    bool
+		certPEM []byte
+		keyPEM  []byte
+		wantErr string
 	}{
-		{name: "tls_only", mtls: false},
-		{name: "mtls", mtls: true},
+		{name: "tls_only_other_pod", mtls: false, certPEM: otherPodCertPEM, keyPEM: otherPodKeyPEM, wantErr: "epp-b"},
+		{name: "mtls_other_pod", mtls: true, certPEM: otherPodCertPEM, keyPEM: otherPodKeyPEM, wantErr: "epp-b"},
+		{name: "tls_only_other_namespace", mtls: false, certPEM: otherNSCertPEM, keyPEM: otherNSKeyPEM, wantErr: "other-ns"},
+		{name: "mtls_other_namespace", mtls: true, certPEM: otherNSCertPEM, keyPEM: otherNSKeyPEM, wantErr: "other-ns"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			certPath, keyPath, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-a"))
@@ -498,10 +504,10 @@ func TestTLSStartRejectsReplacedCertAndClosesListener(t *testing.T) {
 			s := newP2PSyncerWithTLS(ctx, "p2p", "epp-a", addr, port, 30*time.Second, 100*time.Millisecond, tlsCfg)
 			t.Cleanup(s.close)
 
-			atomicReplaceCert(t, certPath, keyPath, otherCertPEM, otherKeyPEM)
+			atomicReplaceCert(t, certPath, keyPath, tc.certPEM, tc.keyPEM)
 
 			err = s.Start(ctx)
-			require.ErrorContains(t, err, "epp-b")
+			require.ErrorContains(t, err, tc.wantErr)
 			assert.Nil(t, s.listener)
 			assert.False(t, s.tls.started)
 			assert.Nil(t, s.tls.watcher.Load())
@@ -1083,6 +1089,7 @@ func TestCertWatcherHotReloadAndCleanStop(t *testing.T) {
 	caPath := ca.writeCAPEM(t)
 	cliCert, cliKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-client"))
 	otherCertPEM, otherKeyPEM, _ := ca.issuePEM(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-other"))
+	otherNSCertPEM, otherNSKeyPEM, otherNSSerial := ca.issuePEM(t, spiffeSpec(t, "cluster.local", "other-ns", "epp-server"))
 
 	for _, tc := range []struct {
 		name string
@@ -1121,7 +1128,29 @@ func TestCertWatcherHotReloadAndCleanStop(t *testing.T) {
 
 			atomicReplaceCert(t, certPath, keyPath, otherCertPEM, otherKeyPEM)
 			require.Eventually(t, func() bool {
-				return srv.syncer.tls.rejectedReloads.Load() == 1
+				return srv.syncer.tls.rejectedReloads.Load() >= 1
+			}, 5*time.Second, 25*time.Millisecond)
+
+			got, err = handshakeSerial()
+			require.NoError(t, err)
+			assert.Equal(t, 0, serial1.Cmp(got))
+
+			beforeNS := srv.syncer.tls.rejectedReloads.Load()
+			atomicReplaceCert(t, certPath, keyPath, otherNSCertPEM, otherNSKeyPEM)
+			require.Eventually(t, func() bool {
+				w := srv.syncer.tls.watcher.Load()
+				if w == nil {
+					return false
+				}
+				raw, err := w.GetCertificate(nil)
+				if err != nil || raw == nil || len(raw.Certificate) == 0 {
+					return false
+				}
+				leaf, err := x509.ParseCertificate(raw.Certificate[0])
+				if err != nil {
+					return false
+				}
+				return otherNSSerial.Cmp(leaf.SerialNumber) == 0 && srv.syncer.tls.rejectedReloads.Load() > beforeNS
 			}, 5*time.Second, 25*time.Millisecond)
 
 			got, err = handshakeSerial()

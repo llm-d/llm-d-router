@@ -139,9 +139,9 @@ Parameters:
     when set, or to the local certificate's namespace when both `tls.namespace`
     and `NAMESPACE` are empty; fails startup if both are set and differ.
 
-When `tls` is configured, `p2p-syncer` uses `POD_NAME` as the local pod
-identity when set and falls back to the OS hostname otherwise (matching
-`k8s-peer-discovery`). Because `p2p-syncer` uses the same certificate for
+`p2p-syncer` resolves the local pod identity from `POD_NAME` when set and
+falls back to the OS hostname otherwise (matching `k8s-peer-discovery`). When
+`tls` is configured, because `p2p-syncer` uses the same certificate for
 inbound and outbound connections, an mTLS leaf certificate with restricted
 Extended Key Usage (EKU) must allow both server authentication and client
 authentication. Local certificate identity (and namespace when set) is validated
