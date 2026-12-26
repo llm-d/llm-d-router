@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -80,6 +81,15 @@ func (s *peerConsumingSyncer) TypedName() fwkplugin.TypedName {
 }
 
 func (s *peerConsumingSyncer) SetPeerSource(source fwkdl.PeerSource) { s.source = source }
+
+type stubScrapeSharer struct {
+	peerConsumingSyncer
+	shares bool
+}
+
+func (s *stubScrapeSharer) SharesScrapes() bool                     { return s.shares }
+func (s *stubScrapeSharer) SetScrapeTiming(_, _ time.Duration)      {}
+func (s *stubScrapeSharer) NeedsScrape(fwkdl.Endpoint, string) bool { return true }
 
 type nonConsumingSyncer struct{}
 
@@ -203,6 +213,18 @@ func TestSetupPeerDiscovery(t *testing.T) {
 		require.NoError(t, SetupPeerDiscovery(&addOnlyManager{}, h, peersRawConfig("peer-disc"), "pool-ns", logr.Discard()))
 		require.NotNil(t, syncer.source)
 		assert.Equal(t, types.NamespacedName{Namespace: "pool-ns", Name: "epp-0"}, syncer.source.SelfID())
+	})
+
+	t.Run("scrape_sharer_receives_peers", func(t *testing.T) {
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("my-peers", newStubPeerDiscovery())
+		sharing, local := &stubScrapeSharer{shares: true}, &stubScrapeSharer{}
+		h.AddPlugin("sharing", sharing)
+		h.AddPlugin("local", local)
+
+		require.NoError(t, SetupPeerDiscovery(&addOnlyManager{}, h, peersRawConfig("my-peers"), "pool-ns", logr.Discard()))
+		assert.NotNil(t, sharing.source)
+		assert.Nil(t, local.source, "sharing is off")
 	})
 
 	t.Run("extra_syncer_peer_consumer_requires_and_receives_peers", func(t *testing.T) {

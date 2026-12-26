@@ -19,6 +19,7 @@ package datalayer
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -93,8 +94,9 @@ type InitialSyncNotificationExtractor interface {
 // Contract:
 //   - Dispatch runs bound extractors in AppendExtractor-insertion order.
 //   - Each Poll and each Extract step runs under its own timeout.
-//   - Non-nil return = poll failure; per-extractor failures record
-//     LlmdDataLayerExtractErrorsTotal and do NOT surface as the return error.
+//   - Non-nil return = poll failure, except ErrPollSkipped; per-extractor
+//     failures record LlmdDataLayerExtractErrorsTotal and do NOT surface as the
+//     return error.
 //   - AppendExtractor is a pure append; duplicate-Type detection is the caller's
 //     responsibility (see runtime.Configure).
 //   - Interval returns the desired scrape period. Zero means every base tick.
@@ -103,6 +105,30 @@ type PollingDispatcher interface {
 	Dispatch(ctx context.Context, ep Endpoint) error
 	AppendExtractor(ext plugin.Plugin) error
 	Interval() time.Duration
+}
+
+// ErrPollSkipped is returned by Dispatch when it leaves the endpoint to another
+// EPP replica (see ScrapeSharer). It counts neither as a poll nor as a failure.
+var ErrPollSkipped = errors.New("another EPP replica polls the endpoint")
+
+// ScrapeSharer is an optional interface for a PollingExtractor that can take
+// what it extracts from the scrape of another EPP replica. A source polls an
+// endpoint only if one of its extractors needs that, so one extractor that does
+// not share its scrapes keeps every replica polling.
+type ScrapeSharer interface {
+	// PeerConsumer supplies the replicas that share the scrapes, when peer
+	// discovery is configured.
+	PeerConsumer
+	// SharesScrapes reports whether sharing is enabled, which does not change
+	// after the extractor was created. If not, no other method here is called.
+	SharesScrapes() bool
+	// SetScrapeTiming supplies the time between two polls of an endpoint and the
+	// age at which a shared scrape no longer replaces a poll. The runtime calls it
+	// from Configure, for each source whose polls the replicas can split.
+	SetScrapeTiming(interval, fallback time.Duration)
+	// NeedsScrape reports whether this replica has to scrape the endpoint at url
+	// itself now. Endpoints with the same url get the same replica.
+	NeedsScrape(ep Endpoint, url string) bool
 }
 
 // StartablePollingSource is an optional interface for a PollingDispatcher with

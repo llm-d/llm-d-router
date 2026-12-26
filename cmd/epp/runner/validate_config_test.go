@@ -18,6 +18,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,6 +30,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/labels"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -53,7 +56,23 @@ schedulingProfiles:
     weight: 2
 `
 
+const anonymousPeersType = "anonymous-peer-discovery"
+
+// anonymousPeers is a PeerDiscovery that does not implement SelfIdentifier.
+type anonymousPeers struct{ fwkdl.PeerDiscovery }
+
+func (anonymousPeers) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: anonymousPeersType, Name: "peers"}
+}
+
 func TestValidateConfig(t *testing.T) {
+	fwkplugin.Register(anonymousPeersType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return anonymousPeers{}, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, anonymousPeersType)
+		delete(fwkplugin.RegistryMetadata, anonymousPeersType)
+	})
 	// k8s-peer-discovery rejects a namespace that differs from NAMESPACE.
 	t.Setenv("NAMESPACE", "")
 	require.NoError(t, os.Unsetenv("NAMESPACE"))
@@ -107,6 +126,13 @@ func TestValidateConfig(t *testing.T) {
   discovery:
     peers:
       pluginRef: ` + ref + "\n"
+	}
+
+	sharedScrapesConfig := func(syncInterval string) string {
+		return strings.Replace(peersConfig("peers"), "plugins:\n",
+			"plugins:\n- type: metrics-data-source\n- type: core-metrics-extractor\n  parameters:\n    syncCrossReplicaState: true\n- "+p2pSyncerPlugin+"\n", 1) +
+			"  crossReplica:\n    syncerPluginRef: p2p-syncer\n    syncInterval: " + syncInterval +
+			"\n  sources:\n  - pluginRef: metrics-data-source\n    extractors:\n    - pluginRef: core-metrics-extractor\n"
 	}
 
 	k8sDiscoveryConfig := kubernetesDiscoveryConfig(t)
@@ -232,6 +258,29 @@ func TestValidateConfig(t *testing.T) {
 			poolName:      "epp",
 			poolNamespace: "pool-ns",
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
+		},
+		{
+			name:          "shared scrapes at the sync interval of the chart",
+			configText:    sharedScrapesConfig("20ms"),
+			poolName:      "epp",
+			poolNamespace: "peer-ns",
+			allowAlpha:    true,
+		},
+		{
+			name:          "shared scrapes older than the staleness threshold",
+			configText:    sharedScrapesConfig("200ms"),
+			poolName:      "epp",
+			poolNamespace: "peer-ns",
+			allowAlpha:    true,
+			wantErr:       "metricsStalenessThreshold of plugin utilization-detector is 200ms",
+		},
+		{
+			// Every replica scrapes every endpoint then, whatever the sync interval.
+			name:          "peer discovery that does not report the replica's own ID",
+			configText:    strings.Replace(sharedScrapesConfig("200ms"), "type: k8s-peer-discovery", "type: "+anonymousPeersType, 1),
+			poolName:      "epp",
+			poolNamespace: "peer-ns",
+			allowAlpha:    true,
 		},
 		{
 			// A Kubernetes-backed discovery plugin runs under the controller
