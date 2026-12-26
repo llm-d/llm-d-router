@@ -851,6 +851,32 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   echo "Test case ${key} passed validation."
 done
 
+echo "Verifying EPP workload annotations..."
+verify_epp_annotations() {
+  local chart="$1" kind="$2" output
+  shift 2
+  output=$("${HELM}" template release-name "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set-string 'router.epp.annotations.example\.com/enabled=true' "$@") || exit 1
+  if ! EPP_WORKLOAD_KIND="${kind}" "${YQ}" -e 'select(.kind == strenv(EPP_WORKLOAD_KIND) and .metadata.name == "release-name-epp") |
+    (.metadata.annotations["example.com/enabled"] == "true") and
+    ((.metadata.annotations["example.com/enabled"] | tag) == "!!str") and
+    (.spec.template.metadata.annotations | has("example.com/enabled") | not)' <<<"${output}" >/dev/null; then
+    echo "${chart}: expected the configured annotation on the EPP ${kind} metadata"
+    exit 1
+  fi
+}
+
+verify_epp_annotations llm-d-router-gateway Deployment \
+  --set router.epp.replicas=2 --set router.epp.haMode=leader-elected
+verify_epp_annotations llm-d-router-standalone Deployment \
+  --set router.epp.replicas=2 --set router.epp.haMode=leader-elected
+verify_epp_annotations llm-d-router-gateway StatefulSet \
+  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
+verify_epp_annotations llm-d-router-standalone StatefulSet \
+  --set router.inferencePool.create=false --set router.proxy.mode=service \
+  --set router.epp.haMode=priority-routing
+
 echo "Verifying PodDisruptionBudget validations..."
 verify_pdb_validation_failure() {
   local description="$1"
@@ -3780,6 +3806,7 @@ router.epp.terminationGracePeriodSeconds router.epp.terminationGracePeriodSecond
 router.epp.volumes router.epp.volumes[0].name=a use router.linked.volumes
 router.epp.volumeMounts router.epp.volumeMounts[0].name=a use router.linked.volumeMounts
 router.epp.extraContainerPorts router.epp.extraContainerPorts[0].name=a the router Deployment has no such value
+router.epp.annotations router.epp.annotations.foo=bar the router Deployment has no such value
 router.epp.deploymentStrategy router.epp.deploymentStrategy.type=Recreate the router Deployment has no such value
 router.epp.minReadySeconds router.epp.minReadySeconds=5 the router Deployment has no such value
 EOF_LINKED_UNSUPPORTED

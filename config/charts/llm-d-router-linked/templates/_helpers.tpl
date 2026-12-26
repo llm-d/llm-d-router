@@ -161,7 +161,7 @@ config keys that the chart or cmd/router owns.
 {{- range $key := list "env" "podSecurityContext" "securityContext" "nodeSelector" "affinity" "tolerations" "topologySpreadConstraints" "priorityClassName" "podLabels" "podAnnotations" "lifecycle" "terminationGracePeriodSeconds" "volumes" "volumeMounts" -}}
   {{- $_ := set $unsupported (printf "router.epp.%s" $key) (list (index $epp $key) (printf "use router.linked.%s" $key)) -}}
 {{- end -}}
-{{- range $key := list "extraContainerPorts" "deploymentStrategy" "minReadySeconds" -}}
+{{- range $key := list "extraContainerPorts" "annotations" "deploymentStrategy" "minReadySeconds" -}}
   {{- $_ := set $unsupported (printf "router.epp.%s" $key) (list (index $epp $key) "the router Deployment has no such value") -}}
 {{- end -}}
 {{- range $path, $entry := $unsupported -}}
