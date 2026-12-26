@@ -763,9 +763,14 @@ changing `router.epp.image`, render the chart with the intended values.
 Check the file selected by `router.epp.pluginsConfigFile`, including
 fields from `router.epp.pluginsConfig`, `router.epp.pluginsCustomConfig` and
 chart defaults. For example, `router.clientHTTPAdditionalPaths` sets
-`requestHandler.httpAllowedPaths` in built-in configs. Validate the rendered
-file with the target EPP binary and the deployment's flags, for example
+`requestHandler.httpAllowedPaths` in built-in configs. See
+[Hot reload scheduling profiles](#hot-reload-scheduling-profiles) for the
+`helm template` and `yq` commands to extract the selected config file and the
+validation flags for cross-replica scheduling. Validate the rendered file with
+the target EPP binary and the deployment's applicable flags, for example
 `epp --validate-config --config-file epp-config.yaml --pool-name my-router`.
+If `router.epp.crossReplica.enabled` is `true`, also pass
+`--allow-experimental-plugins=true`.
 If the target rejects a field, restore a compatible chart and values. Check
 the target version's route restrictions before removing an allowlist.
 
