@@ -59,7 +59,7 @@ class OfflineTestCase(unittest.TestCase):
 
 
 class DeployEPPTests(OfflineTestCase):
-    def deploy(self, config, **kwargs):
+    def deploy(self, config, chart="oci://example.invalid/router", **kwargs):
         config_path = self.directory / "router.yaml"
         config_text = yaml.safe_dump(config)
         config_path.write_text(config_text)
@@ -79,7 +79,7 @@ class DeployEPPTests(OfflineTestCase):
         ):
             perf.deploy_epp(
                 namespace,
-                "oci://example.invalid/router",
+                chart,
                 "v0",
                 str(config_path),
                 **kwargs,
@@ -554,7 +554,7 @@ class TargetTests(OfflineTestCase):
         path.write_text(content)
         return str(path)
 
-    def repo_with_target(self, trend="metrics: []", epp_cpu="'2'", epp_memory="4Gi"):
+    def repo_with_target(self, trend="metrics: []", epp_cpu="'2'", epp_memory="4Gi", extra_setup=""):
         for name in ("router.yaml", "job.yaml", "sim.yaml", "svc.yaml"):
             self.write(f"config/{name}", f"{name} contents\n")
         return self.write(
@@ -570,6 +570,7 @@ class TargetTests(OfflineTestCase):
             f"  epp_memory: {epp_memory}\n"
             "  router_machine_family: c3\n"
             "  epp_log_verbosity: 2\n"
+            f"{extra_setup}"
             f"trend: {{{trend}}}\n",
         )
 
@@ -716,6 +717,28 @@ class TargetTests(OfflineTestCase):
         after = self.target_for(target)
         self.assertEqual(after["digest"], before["digest"])
         self.assertNotEqual(after["router_config_sha256"], before["router_config_sha256"])
+
+    def test_digest_survives_adding_a_defaulted_setup_key(self):
+        # A target recorded before router_chart existed keeps its digest, so the
+        # rolling baselines already collected stay comparable.
+        target_path = self.repo_with_target()
+        before_types = {
+            key: kind
+            for key, kind in perf.TARGET_SETUP_TYPES.items()
+            if key != "router_chart"
+        }
+        with mock.patch.object(perf, "TARGET_SETUP_TYPES", before_types):
+            before = self.target_for(target_path)["digest"]
+        self.assertEqual(before, self.target_for(target_path)["digest"])
+
+    def test_digest_separates_a_target_that_names_another_chart(self):
+        standalone = self.target_for(self.repo_with_target())["digest"]
+        linked = self.target_for(
+            self.repo_with_target(
+                extra_setup="  router_chart: config/charts/llm-d-router-linked\n"
+            )
+        )["digest"]
+        self.assertNotEqual(standalone, linked)
 
     def test_digest_ignores_the_trend_section(self):
         first = self.target_for(self.repo_with_target("metrics: []"))["digest"]
@@ -956,3 +979,56 @@ class CommandHandlingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LinkedChartTests(DeployEPPTests):
+    def linked_chart(self):
+        chart = self.directory / "llm-d-router-linked"
+        chart.mkdir()
+        (chart / "values.yaml").write_text(
+            yaml.safe_dump({"router": {"chartKind": "linked"}})
+        )
+        return str(chart)
+
+    def test_linked_chart_configures_the_router_deployment(self):
+        overrides = self.deploy({"router": {}}, chart=self.linked_chart())
+        router = overrides["router"]
+        self.assertEqual(router["linked"]["image"]["repository"], "llm-d-router")
+        self.assertEqual(router["linked"]["replicas"], 1)
+        self.assertEqual(router["linked"]["resources"]["requests"]["cpu"], "2")
+
+    def test_linked_chart_omits_values_the_chart_rejects(self):
+        overrides = self.deploy({"router": {}}, chart=self.linked_chart())
+        router = overrides["router"]
+        self.assertNotIn("proxy", router)
+        self.assertNotIn("replicas", router.get("epp", {}))
+        self.assertNotIn("resources", router.get("epp", {}))
+        flags = router.get("epp", {}).get("flags", {})
+        self.assertEqual(set(flags) - set(perf.LINKED_EPP_FLAGS), set())
+
+    def test_standalone_chart_keeps_the_epp_deployment_values(self):
+        overrides = self.deploy({"router": {}})
+        router = overrides["router"]
+        self.assertEqual(router["epp"]["image"]["repository"], "llm-d-router-endpoint-picker")
+        self.assertEqual(router["proxy"], {"enabled": True})
+        self.assertEqual(router["epp"]["flags"]["v"], perf.EPP_LOG_VERBOSITY)
+        self.assertNotIn("linked", router)
+
+    def test_router_chart_is_a_target_setup_key(self):
+        self.assertEqual(perf.TARGET_SETUP_TYPES["router_chart"], str)
+
+
+class WorkloadLabelTests(unittest.TestCase):
+    def test_each_chart_selects_its_own_deployment(self):
+        self.assertEqual(
+            perf.workload_label("bench", "epp"), "llm-d-router-gateway=bench-epp"
+        )
+        self.assertEqual(
+            perf.workload_label("bench", "router"), "llm-d-router-linked=bench-router"
+        )
+
+
+class WorkloadServiceTests(unittest.TestCase):
+    def test_each_chart_exposes_its_own_service_and_port(self):
+        self.assertEqual(perf.workload_service("bench", "epp"), ("bench-epp", 80))
+        self.assertEqual(perf.workload_service("bench", "router"), ("bench-router", 8080))
