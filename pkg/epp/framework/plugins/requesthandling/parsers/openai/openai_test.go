@@ -3758,6 +3758,36 @@ func TestOpenAIParser_ParseRequestTranscriptionsInvalidForms(t *testing.T) {
 	}
 }
 
+func TestOpenAIParser_ParseRequestTranscriptionsNegativeMaxCompletionTokens(t *testing.T) {
+	parser := NewOpenAIParser()
+	tests := []struct {
+		name  string
+		value string
+		want  *int64
+	}{
+		{name: "negative_ignored", value: "-100", want: nil},
+		{name: "zero_binds", value: "0", want: ptr.To(int64(0))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, ct := buildVideoForm(t,
+				videoFormPart{name: "file", value: "audio", filename: "a.wav", mediaType: "audio/wav"},
+				videoFormPart{name: "max_completion_tokens", value: tt.value},
+			)
+			for _, path := range []string{"/v1/audio/transcriptions", "/v1/audio/translations"} {
+				result, err := parser.ParseRequest(context.Background(), body,
+					map[string]string{":path": path, reqcommon.HeaderContentType: ct})
+				if err != nil {
+					t.Fatalf("ParseRequest(%s) error = %v", path, err)
+				}
+				if diff := cmp.Diff(tt.want, result.Body.MaxOutputTokens); diff != "" {
+					t.Errorf("%s MaxOutputTokens mismatch (-want +got):\n%s", path, diff)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkVideoParseRequest(b *testing.B) {
 	media := strings.Repeat("m", 1<<20)
 	for _, tc := range []struct {

@@ -971,7 +971,9 @@ func parseTranscriptionsRequest(apiType string, body []byte, headers map[string]
 			if err != nil {
 				return fmt.Errorf("invalid %s max_completion_tokens field: %w", apiType, err)
 			}
-			extractedBody.MaxOutputTokens = &maxTokens
+			if maxTokens >= 0 {
+				extractedBody.MaxOutputTokens = &maxTokens
+			}
 		case "stream":
 			stream, err := parseFormBool(value)
 			if err != nil {
