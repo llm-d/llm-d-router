@@ -55,7 +55,7 @@ The `step` and `upstream` labels carry the same values, but measure different bo
 
 - **`step`**: A stage of the internal pipeline, observed once per request per stage. Covers local work and all outbound calls made by that stage. The label value is the step's registered `Name()` (see `pipeline.Register`), so its cardinality is bounded by the set of registered pipeline steps. Values in the built-in registry: `async-broker`, `render`, `replace-media-urls`, `encode`, `prefill`, `conditional-decode`, `decode`, and `omni-stage/<profile>`. The omni-stage step names itself per configured stage (for example `omni-stage/thinker`), so its cardinality is bounded by the stages configured in the pipeline rather than by a single registered value. See [Coordinator Architecture](coordinator_architecture.md).
 - **`upstream`**: A single outbound call, whatever its destination. Values: `async-broker`, `render`, `replace-media-urls`, `encode`, `prefill`, `conditional-decode`, `decode`, `omni-stage`. A step that gains an outbound call gains a value here. async-broker names its enqueue call to Redis; its result lookups are not counted.
-- **`path`**: The sequence of disaggregation phases a request actually executed. Values: `decode-only`, `prefill-decode`, `encode-prefill-decode`. `encode-decode` is intentionally unreachable because encode implies prefill.
+- **`path`**: The sequence of disaggregation phases a request actually executed. Values: `decode-only`, `prefill-decode`, `encode-decode`, `encode-prefill-decode`.
 
 ## Error classes
 
@@ -146,8 +146,8 @@ Recorded by every step that calls out: render to the renderer service, replace-m
 ### Execution path and conditional decode
 
 #### `execution_path_total` (Counter)
-*   **Labels:** `model_name`, `path` (`decode-only`, `prefill-decode`, `encode-prefill-decode`)
-*   **Description:** Records which set of disaggregation phases actually ran for a client request. `encode-decode` is intentionally unreachable because encode implies prefill in the coordinator. A conditional-decode probe counts as the decode phase unless the probe is a cache miss or the client abandons the probe before the worker answers; in those cases a path is recorded only once the decode step starts.
+*   **Labels:** `model_name`, `path` (`decode-only`, `prefill-decode`, `encode-decode`, `encode-prefill-decode`)
+*   **Description:** Records which set of disaggregation phases actually ran for a client request. A request whose prefill step is [skipped](coordinator_architecture.md#requests-that-skip-prefill) records `decode-only`, or `encode-decode` when it sent encode requests. A conditional-decode probe counts as the decode phase unless the probe is a cache miss or the client abandons the probe before the worker answers; in those cases a path is recorded only once the decode step starts.
 
 #### `conditional_decode_probes_total` (Counter)
 *   **Labels:** `result` (`served`, `deferred`, `error`, or `transport_error`)

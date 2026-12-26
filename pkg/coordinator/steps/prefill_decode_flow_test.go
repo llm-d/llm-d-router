@@ -21,10 +21,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -320,6 +322,131 @@ func TestOffloadingKVRequestID_FlowFromPrefillToDecode(t *testing.T) {
 	}
 	if got := decodeKVParams[reqcommon.FieldRemotePrefiller]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("decode remote_prefiller = %v, want %v", got, want)
+	}
+}
+
+// vLLM decode computes a prompt-logprob request in full and loads no connector
+// KV, so the pipeline runs decode alone and decode's own cache counts reach the
+// client.
+func TestPromptLogprobs_RunDecodeAlone(t *testing.T) {
+	chatBody := func(extra map[string]any) map[string]any {
+		body := map[string]any{
+			"model":    "llama-3",
+			"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+		}
+		maps.Copy(body, extra)
+		return body
+	}
+	completionsBody := func(extra map[string]any) map[string]any {
+		body := map[string]any{"model": "llama-3", "prompt": "hello"}
+		maps.Copy(body, extra)
+		return body
+	}
+
+	for _, tc := range []struct {
+		name         string
+		kvConnector  string
+		path         string
+		body         map[string]any
+		wantPrefills int32
+		wantCached   int
+		wantCreated  int
+	}{
+		{
+			name: "chat_prompt_logprobs", kvConnector: kv.NIXL, path: reqcommon.PathChatCompletions,
+			body: chatBody(map[string]any{reqcommon.FieldPromptLogprobs: 1}), wantCreated: 64,
+		},
+		{
+			name: "chat_echo", kvConnector: kv.NIXL, path: reqcommon.PathChatCompletions,
+			body: chatBody(map[string]any{reqcommon.FieldEcho: true}), wantCreated: 64,
+		},
+		{
+			name: "completions_prompt_logprobs", kvConnector: kv.NIXL, path: reqcommon.PathCompletions,
+			body: completionsBody(map[string]any{reqcommon.FieldPromptLogprobs: 1}), wantCreated: 64,
+		},
+		{
+			name: "completions_echo_logprobs", kvConnector: kv.NIXL, path: reqcommon.PathCompletions,
+			body: completionsBody(map[string]any{reqcommon.FieldEcho: true, reqcommon.FieldLogprobs: 1}), wantCreated: 64,
+		},
+		{
+			name: "generate_prompt_logprobs", kvConnector: kv.NIXL, path: reqcommon.PathVLLMGenerate,
+			body: map[string]any{
+				"model": "llama-3", "token_ids": []any{1, 2345},
+				reqcommon.FieldSamplingParams: map[string]any{reqcommon.FieldPromptLogprobs: 1},
+			},
+			wantCreated: 64,
+		},
+		{
+			name: "shared_storage", kvConnector: kv.SharedStorage, path: reqcommon.PathChatCompletions,
+			body: chatBody(map[string]any{reqcommon.FieldPromptLogprobs: 1}), wantCreated: 64,
+		},
+		{
+			name: "offloading", kvConnector: kv.Offloading, path: reqcommon.PathChatCompletions,
+			body: chatBody(map[string]any{reqcommon.FieldPromptLogprobs: 1}), wantCreated: 64,
+		},
+		{
+			name: "plain_request_prefills", kvConnector: kv.NIXL, path: reqcommon.PathCompletions,
+			body: completionsBody(nil), wantPrefills: 1, wantCached: 48, wantCreated: 16,
+		},
+		{
+			name: "output_logprobs_prefill", kvConnector: kv.NIXL, path: reqcommon.PathCompletions,
+			body: completionsBody(map[string]any{reqcommon.FieldLogprobs: 1}), wantPrefills: 1, wantCached: 48, wantCreated: 16,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var prefills atomic.Int32
+			var decodeBody map[string]any
+			gwServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				block := func(cached, created int) map[string]any {
+					return map[string]any{
+						reqcommon.FieldPromptTokens: 64,
+						reqcommon.FieldPromptTokensDetails: map[string]any{
+							reqcommon.FieldCachedTokens:       cached,
+							reqcommon.FieldCreatedCacheTokens: created,
+						},
+					}
+				}
+				switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+				case gateway.PhasePrefill:
+					prefills.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						reqcommon.FieldKVTransferParams: map[string]any{reqcommon.FieldRemoteBlockIDs: []any{1}},
+						reqcommon.FieldUsage:            block(48, 16),
+					})
+				case gateway.PhaseDecode:
+					_ = json.NewDecoder(r.Body).Decode(&decodeBody)
+					_ = json.NewEncoder(w).Encode(map[string]any{reqcommon.FieldUsage: block(0, 64)})
+				}
+			}))
+			defer gwServer.Close()
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gwServer.URL})
+			params := map[string]any{ParamKVConnector: tc.kvConnector}
+			prefillStep, err := NewPrefillStep(gwClient, params)
+			require.NoError(t, err)
+			decodeStep, err := NewDecodeStep(gwClient, params)
+			require.NoError(t, err)
+
+			recorder := httptest.NewRecorder()
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "test-prompt-logprobs",
+				OriginalPath:     tc.path,
+				Model:            "llama-3",
+				KVTransferParams: map[string]any{},
+				Body:             tc.body,
+				ResponseWriter:   recorder,
+			}
+			require.NoError(t, prefillStep.Execute(t.Context(), reqCtx))
+			require.NoError(t, decodeStep.Execute(t.Context(), reqCtx))
+
+			require.Equal(t, tc.wantPrefills, prefills.Load())
+			require.Equal(t, tc.wantPrefills > 0, reqCtx.PrefillRan)
+			require.Equal(t, tc.wantPrefills == 0, reqCtx.PrefillSkipped)
+			require.Equal(t, tc.wantCached, clientCachedTokens(t, recorder.Body.String()))
+			require.Equal(t, tc.wantCreated, clientUsageCount(t, recorder.Body.String(), usage.CreatedCacheTokens))
+			kvParams, _ := decodeBody[reqcommon.FieldKVTransferParams].(map[string]any)
+			require.Equal(t, tc.wantPrefills > 0, kv.NIXLHasRemoteBlockIDs(kvParams))
+		})
 	}
 }
 
