@@ -776,7 +776,10 @@ func BenchmarkFilter(b *testing.B) {
 	}
 }
 
-// BenchmarkResponseBody measures the end of a successful and of a failed attempt.
+// BenchmarkResponseBody measures the end of a successful and of a failed
+// attempt. status_503 records the same key and endpoint each time, so it writes
+// no new entry. status_503_evict records a new key in a full store, which
+// evicts the oldest one.
 func BenchmarkResponseBody(b *testing.B) {
 	ctx := log.IntoContext(b.Context(), logr.Discard())
 	for _, status := range []string{"200", "503"} {
@@ -793,4 +796,26 @@ func BenchmarkResponseBody(b *testing.B) {
 			}
 		})
 	}
+	b.Run("status_503_evict", func(b *testing.B) {
+		f := newTestFilter(b, parameters{})
+		for i := range defaultMaxKeys {
+			respondedOn(f, withKey("init", fmt.Sprintf("init-%d", i)), podA, "503")
+		}
+		// More keys than the store holds, so each one is gone when its turn
+		// comes again.
+		requests := make([]*fwksched.InferenceRequest, defaultMaxKeys+1)
+		for i := range requests {
+			requests[i] = withKey("attempt", fmt.Sprintf("key-%d", i))
+			requests[i].SchedulingResult = picked(podA)
+		}
+		response := &fwkrh.Response{RequestID: "attempt", EndOfStream: true,
+			Headers:          map[string]string{reqcommon.PseudoHeaderStatus: "503"},
+			TerminationCause: fwkrh.TerminationCauseNatural}
+		i := 0
+		b.ReportAllocs()
+		for b.Loop() {
+			f.ResponseBody(ctx, requests[i%len(requests)], response, podA)
+			i++
+		}
+	})
 }
