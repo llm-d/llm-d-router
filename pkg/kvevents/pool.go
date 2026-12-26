@@ -47,8 +47,11 @@ import (
 
 const (
 	defaultEventSourceDeviceTier = kvcache.GPUTier
-	defaultPodSelector           = ""
-	defaultMaxConcurrentReplays  = 8
+	// defaultEvictorDeviceTier is the tier of the files that vLLM's fs tier
+	// writes.
+	defaultEvictorDeviceTier    = "storage"
+	defaultPodSelector          = ""
+	defaultMaxConcurrentReplays = 8
 )
 
 // normalizeDeviceTier lowercases an event's device tier and defaults an empty
@@ -275,6 +278,14 @@ type PodDiscoveryConfig struct {
 	// a load that waits for one does not fail.
 	// Default: 8.
 	MaxConcurrentReplays int `json:"maxConcurrentReplays,omitempty"`
+	// EvictorSocketPort is the port where a filesystem KV cache evictor on the
+	// pod publishes the blocks it deleted. Every rank of the pod reads the same
+	// port. Disabled when not set.
+	EvictorSocketPort int `json:"evictorSocketPort,omitempty"`
+	// EvictorDeviceTier is the tier that the engine's own events give the blocks
+	// the evictor deletes.
+	// Default: "storage", as vLLM's fs tier reports them.
+	EvictorDeviceTier string `json:"evictorDeviceTier,omitempty"`
 }
 
 // DefaultPodReconcilerConfig returns a default configuration for the pod reconciler.
@@ -402,6 +413,10 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 			return nil, fmt.Errorf(
 				"podDiscoveryConfig.grpcBasePort must not be negative, got %d",
 				pd.GrpcBasePort)
+		}
+		if pd.EvictorSocketPort < 0 {
+			return nil, fmt.Errorf("kvEventsConfig.podDiscoveryConfig.evictorSocketPort must not be negative, got %d",
+				pd.EvictorSocketPort)
 		}
 		if pd.MaxConcurrentReplays < 0 {
 			return nil, fmt.Errorf("kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays must not be negative, got %d",
@@ -674,6 +689,10 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		if podID == "" {
 			podID = p.adapter.ShardingKey(msg)
 		}
+		if msg.deviceTier != "" {
+			p.resetTier(ctx, podID, msg)
+			return
+		}
 		if msg.retire {
 			// An endpoint that comes back at this address is a different pod and
 			// reports its own clock. Dropping the entry also keeps the map from
@@ -761,6 +780,10 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		}
 	}
 
+	if msg.deviceTier != "" {
+		batch.Events = tierRemovals(batch.Events, msg.deviceTier)
+	}
+
 	applied := true
 	if p.consumer != nil {
 		source := EventSource{
@@ -780,7 +803,8 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	// batch has reached the index rather than when it was decoded. A replayed
 	// batch carries the original engine timestamp and would report the age of
 	// the snapshot, not of live indexing.
-	if applied && !msg.replayed {
+	// An evictor's stream says nothing about how current the engine's is.
+	if applied && !msg.replayed && msg.deviceTier == "" {
 		if eventTime, ok := eventBatchTime(batch.Timestamp); ok {
 			lag, measured := p.observeApplyLag(eventTime, msg)
 			if !measured {
@@ -803,6 +827,77 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 			p.eventFreshness.Record(podID, eventTime, span.SpanContext())
 		}
 	}
+}
+
+// resetTier drops what the endpoint holds in the message's tier. It is sent as
+// the event that names a tier, so consumers need no second kind of reset.
+func (p *Pool) resetTier(ctx context.Context, podID string, msg *RawMessage) {
+	batch := EventBatch{Events: []GenericEvent{&AllBlocksClearedEvent{DeviceTier: msg.deviceTier}}}
+	var modelName string
+	if parts := strings.SplitN(msg.Topic, "@", 3); len(parts) == 3 {
+		modelName = parts[2]
+	}
+	if p.consumer == nil {
+		p.processEventBatch(ctx, &batch, podID, modelName)
+		return
+	}
+	source := EventSource{Endpoint: podID, ModelName: modelName, Sequence: msg.Sequence}
+	if err := p.consumer.ProcessEvents(ctx, source, batch); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to clear a tier of the KV event consumer",
+			"endpoint", podID, "deviceTier", msg.deviceTier)
+		p.clearPod(ctx, podID, false)
+	}
+}
+
+// tierRemovals returns the batch's removals with their medium set to tier. The
+// publisher only deletes blocks, so it cannot add any.
+func tierRemovals(events []GenericEvent, tier string) []GenericEvent {
+	removals := make([]GenericEvent, 0, len(events))
+	for _, event := range events {
+		if removal, ok := event.(*BlockRemovedEvent); ok {
+			removal.DeviceTier = tier
+			removals = append(removals, removal)
+		}
+	}
+	return removals
+}
+
+// removalsByGroup repeats each removal that names no group for every group of
+// the pod whose stores are indexed. An evictor knows a block only by its hash,
+// while the index holds the block once per group.
+func (p *Pool) removalsByGroup(podIdentifier string, events []GenericEvent) []GenericEvent {
+	groupless := func(event GenericEvent) bool {
+		removal, ok := event.(*BlockRemovedEvent)
+		return ok && removal.GroupIdx == nil
+	}
+	if !slices.ContainsFunc(events, groupless) {
+		return events
+	}
+	var groups []*int
+	for _, group := range p.groupCatalog.Groups(podIdentifier) {
+		meta, _ := p.groupCatalog.Get(podIdentifier, group)
+		if isPrefixIndexableSpecKind(KVCacheSpecKind(meta.Kind)) ||
+			(p.windowIndex != nil && meta.Kind == string(KVCacheSpecKindSlidingWindow)) {
+			idx := int(group)
+			groups = append(groups, &idx)
+		}
+	}
+	if len(groups) == 0 {
+		return events
+	}
+	expanded := make([]GenericEvent, 0, len(events)+len(groups))
+	for _, event := range events {
+		expanded = append(expanded, event)
+		if !groupless(event) {
+			continue
+		}
+		for _, group := range groups {
+			removal := *event.(*BlockRemovedEvent)
+			removal.GroupIdx = group
+			expanded = append(expanded, &removal)
+		}
+	}
+	return expanded
 }
 
 // topicNamesSource reports whether the pod an adapter parsed from a topic can be
@@ -1482,7 +1577,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 
 	var windowStores []windowStore
 	// Process each event in the batch
-	for _, genericEvent := range batch.Events {
+	for _, genericEvent := range p.removalsByGroup(podIdentifier, batch.Events) {
 		switch ev := genericEvent.(type) {
 		case *BlockStoredEvent:
 			// The batch is shared with other consumers, so the inferred kind stays local.

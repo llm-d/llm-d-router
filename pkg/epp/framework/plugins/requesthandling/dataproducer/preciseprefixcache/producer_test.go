@@ -2115,6 +2115,9 @@ func (f *fakeSubscriberManager) EnsureSubscriber(
 	f.endpoints = append(f.endpoints, endpoint)
 	return nil
 }
+func (f *fakeSubscriberManager) EnsureEvictorSubscriber(_ context.Context, _, _, _, _, _ string) error {
+	return nil
+}
 func (f *fakeSubscriberManager) RemoveSubscriber(_ context.Context, _ string) bool { return false }
 func (f *fakeSubscriberManager) GetActiveSubscribers() ([]string, []string) {
 	return f.ids, f.endpoints

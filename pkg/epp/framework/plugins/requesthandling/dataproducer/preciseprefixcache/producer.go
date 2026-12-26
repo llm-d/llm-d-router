@@ -94,6 +94,7 @@ var (
 // relies on, narrowed so tests can substitute a fake.
 type subscriberManager interface {
 	srckvevents.SubscriberLookup
+	srckvevents.EvictorSubscriber
 	EnsureSubscriber(
 		ctx context.Context,
 		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,

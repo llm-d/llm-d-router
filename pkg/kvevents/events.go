@@ -98,6 +98,10 @@ type RawMessage struct {
 	resync bool
 	// replayed marks batches delivered from a snapshot rebuild.
 	replayed bool
+	// deviceTier is set on messages of a subscriber that follows one tier of
+	// the pod, such as an evictor's. A reset clears that tier alone, and the
+	// batch's removals apply to it whatever medium they name.
+	deviceTier string
 	// SpanContext links processing back to the span that received the message,
 	// bridging the worker-queue boundary. Only the span identity crosses, never
 	// the subscriber's context: a subscriber reconnect cancels that context, and

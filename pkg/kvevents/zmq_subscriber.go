@@ -76,13 +76,19 @@ type zmqSubscriber struct {
 	sourceEndpoint string
 	endpoint       string
 	// snapshotEndpoint serves the publisher's current cache state.
-	snapshotEndpoint  string
-	remote            bool
-	topicFilter       string
+	snapshotEndpoint string
+	remote           bool
+	topicFilter      string
+	// deviceTier limits the stream to one tier of the pod; see RawMessage.
+	deviceTier        string
 	replayTimers      replayTimers
 	queueMu           sync.Mutex
 	retired           bool
 	subscriberMetrics *metrics.SubscriberMetrics
+
+	// connected and lastTopic are kept for a deviceTier stream only.
+	connected bool
+	lastTopic string
 
 	// Stream state persists across reconnections within subscriber lifetime.
 	lastSeq           uint64
@@ -234,6 +240,16 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		return
 	}
 
+	if z.deviceTier != "" {
+		if z.connected {
+			logger.Info("Reconnected to a stream without a snapshot, clearing its tier",
+				"deviceTier", z.deviceTier, "endpoint", z.endpoint)
+			z.resetForSource(z.lastTopic)
+			z.hasLastLiveSeq = false
+		}
+		z.connected = true
+	}
+
 	// A ChunkedSnapshotDecoder engine names its topic in the snapshot, so the
 	// load need not wait for a live frame, which an idle engine never sends.
 	// Batches published before the subscription took effect show up as a gap
@@ -313,7 +329,16 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 					"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
 					"endpoint", z.endpoint)
 				z.resetForSource(topic)
+			} else if z.deviceTier != "" && z.hasLastLiveSeq && seq > z.lastLiveSeq+1 {
+				// Nothing repeats a missed removal, so the whole tier goes.
+				logger.Info("Detected gap in event sequence, clearing the stream's tier",
+					"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
+					"deviceTier", z.deviceTier, "endpoint", z.endpoint)
+				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
+				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - z.lastLiveSeq - 1))
+				z.resetForSource(topic)
 			}
+			z.lastTopic = topic
 			z.lastLiveSeq = seq
 			z.hasLastLiveSeq = true
 			z.addTask(ctx, topic, seq, payload)
@@ -468,6 +493,7 @@ func (z *zmqSubscriber) enqueueTask(ctx context.Context, topic string, seq uint6
 		PodIdentifier:  z.podIdentifier,
 		resync:         z.resyncing,
 		replayed:       replayed,
+		deviceTier:     z.deviceTier,
 	}
 	// carried is bound inside the branch on purpose. Taking &sc directly makes
 	// sc escape, so it heap-allocates on every message including the ones the
@@ -493,7 +519,7 @@ func (z *zmqSubscriber) enqueue(msg *RawMessage) {
 // dropped: the reset consumers rebuild with the others.
 func (z *zmqSubscriber) resetForSource(topic string) {
 	z.resync.Store(false)
-	z.enqueue(&RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true})
+	z.enqueue(&RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true, deviceTier: z.deviceTier})
 }
 
 // resyncConsumers rebuilds the endpoint for the consumers that requested a
@@ -526,6 +552,7 @@ func (z *zmqSubscriber) retire(resetSource bool) {
 			SourceEndpoint: z.sourceEndpoint,
 			reset:          true,
 			retire:         true,
+			deviceTier:     z.deviceTier,
 		})
 	}
 }

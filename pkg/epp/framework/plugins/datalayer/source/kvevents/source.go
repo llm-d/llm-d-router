@@ -48,6 +48,14 @@ type SubscriberLookup interface {
 	) error
 }
 
+// EvictorSubscriber is the part of SubscriberManager that follows evictors.
+type EvictorSubscriber interface {
+	EnsureEvictorSubscriber(
+		ctx context.Context,
+		podIdentifier, sourceEndpoint, evictorEndpoint, deviceTier, topicFilter string,
+	) error
+}
+
 // consumer is a bound EventConsumer and the plugin that bound it.
 type consumer struct {
 	owner plugin.TypedName
@@ -291,6 +299,9 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	if meta.Address == "" {
 		return nil
 	}
+	if err := EnsureEvictorSubscriber(s.ctx, s.subscribers, meta, s.config); err != nil {
+		return err
+	}
 	if meta.ZMQPort == 0 && s.config.PodDiscoveryConfig.GrpcBasePort > 0 {
 		ReconcileSubscriberGRPC(s.ctx, s.subscribers, meta, s.config)
 		return nil
@@ -298,6 +309,22 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	zmqEndpoint, snapshot := SubscriberEndpoints(meta, s.config.PodDiscoveryConfig)
 	return s.subscribers.EnsureSubscriber(s.ctx, key, PodIdentifier(meta),
 		zmqEndpoint, snapshot, s.config.TopicFilter, true)
+}
+
+// EnsureEvictorSubscriber follows the filesystem evictor on the endpoint's pod
+// if evictorSocketPort is set. The port has no rank offset: one evictor serves
+// every rank of the pod.
+func EnsureEvictorSubscriber(
+	ctx context.Context, sm EvictorSubscriber,
+	meta *fwkdl.EndpointMetadata, cfg *events.Config,
+) error {
+	port := cfg.PodDiscoveryConfig.EvictorSocketPort
+	if port <= 0 {
+		return nil
+	}
+	return sm.EnsureEvictorSubscriber(ctx, meta.ID.String(), PodIdentifier(meta),
+		"tcp://"+net.JoinHostPort(meta.Address, strconv.Itoa(port)),
+		cfg.PodDiscoveryConfig.EvictorDeviceTier, cfg.TopicFilter)
 }
 
 // ReconcileSubscriberGRPC resolves the publisher rank without blocking Extract.

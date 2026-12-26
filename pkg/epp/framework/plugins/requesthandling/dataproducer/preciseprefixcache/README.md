@@ -103,6 +103,21 @@ gauges (`llm_d_epp_kv_cache_index_resident_keys` and
 `llm_d_epp_kv_cache_index_resident_bytes`) keep describing the prefix index;
 the memory backend's counters include the window index.
 
+Set `kvEventsConfig.podDiscoveryConfig.evictorSocketPort` to follow a filesystem
+evictor. vLLM's `fs` tier writes KV blocks to a volume, and
+[kv-cache-evictor](https://github.com/llm-d-incubation/kv-cache-evictor) deletes
+the cold files, which vLLM does not report. The evictor publishes them on its own
+port, `5570` by default. With the setting, a deleted file's block leaves the
+pod's `storage` tier in the index, and its GPU and CPU entries stay. Every rank
+of a pod reads the same port.
+
+The evictor names no cache group or rank, and its medium is not the one that
+vLLM uses. So a removal counts for every group and rank of the pod, in the tier
+that `evictorDeviceTier` names (default `storage`; `shared_storage` for the
+`llmd_fs_backend` of llm-d-kv-cache). The evictor cannot repeat a removal
+either. After a gap in its sequence or a reconnect, the router clears that tier
+of the pod, which fills again as the engine stores blocks.
+
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
 the engine serves KV-event snapshots (offset by data-parallel rank like
 `socketPort`) to warm a pod's index from its current cache state. This is

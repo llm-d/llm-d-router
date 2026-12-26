@@ -343,6 +343,28 @@ func TestProducer_ExtractEndpoint_SingleRankUsesBaseSocketPort(t *testing.T) {
 		"single-rank pod (RankIndex=0) must dial the base SocketPort")
 }
 
+// Each rank dials its own engine port and the pod's one evictor.
+func TestProducer_ExtractEndpoint_FollowsTheEvictor(t *testing.T) {
+	ctx := discardCtx(t)
+	p := newExtractorProducer(t, true)
+	defer p.subscribersManager.Shutdown(ctx)
+	p.kvEventsConfig.PodDiscoveryConfig.EvictorSocketPort = 5570
+
+	endpoint := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:        k8stypes.NamespacedName{Namespace: "ns", Name: "pod-a"},
+		Address:   "10.0.0.1",
+		Port:      "8080",
+		RankIndex: 1,
+	}, nil)
+	require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint}))
+	_, zmqEndpoints := p.subscribersManager.GetActiveSubscribers()
+	assert.ElementsMatch(t, []string{"tcp://10.0.0.1:5558", "tcp://10.0.0.1:5570"}, zmqEndpoints)
+
+	require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: endpoint}))
+	ids, _ := p.subscribersManager.GetActiveSubscribers()
+	assert.Empty(t, ids)
+}
+
 // EventDelete clears index entries for the removed pod's address.
 func TestProducer_ExtractEndpoint_DeleteClearsIndex(t *testing.T) {
 	ctx := discardCtx(t)

@@ -536,6 +536,26 @@ func TestSourceRankEndpointUsesRankOffsetAndRankIdentifier(t *testing.T) {
 	rec.mu.Unlock()
 }
 
+func TestSourceExtractFollowsTheEvictor(t *testing.T) {
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	cfg.PodDiscoveryConfig.EvictorSocketPort = 5570
+	s, err := New(t.Context(), "events", cfg)
+	require.NoError(t, err)
+	require.NoError(t, s.Extract(t.Context(), fwkdl.EndpointEvent{
+		Type: fwkdl.EventAddOrUpdate,
+		Endpoint: fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID: types.NamespacedName{Namespace: "ns", Name: "pod-a"}, Address: "10.0.0.1", Port: "8000",
+		}, nil),
+	}))
+	_, endpoints := s.subscribers.GetActiveSubscribers()
+	require.ElementsMatch(t, []string{"tcp://10.0.0.1:5557", "tcp://10.0.0.1:5570"}, endpoints)
+
+	cfg.PodDiscoveryConfig.EvictorSocketPort = -1
+	_, err = New(t.Context(), "events", cfg)
+	require.ErrorContains(t, err, "evictorSocketPort must not be negative")
+}
+
 func TestSourceExtractCancelsGRPCRetryOnDelete(t *testing.T) {
 	info, port := startRetryServer(t)
 	cfg := events.DefaultConfig()

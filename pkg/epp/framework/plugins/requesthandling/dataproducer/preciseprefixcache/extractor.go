@@ -93,6 +93,9 @@ func (p *Producer) ensureSubscriber(ctx context.Context, meta *fwkdl.EndpointMet
 	}
 	endpointKey := meta.ID.String()
 	logger := log.FromContext(ctx).WithName(p.typedName.String())
+	if err := srckvevents.EnsureEvictorSubscriber(p.subscriberCtx, p.subscribersManager, meta, p.kvEventsConfig); err != nil {
+		return fmt.Errorf("ensure evictor subscriber for %s: %w", endpointKey, err)
+	}
 	if meta.ZMQPort == 0 && p.kvEventsConfig.PodDiscoveryConfig.GrpcBasePort > 0 {
 		srckvevents.ReconcileSubscriberGRPC(p.subscriberCtx, p.subscribersManager, meta, p.kvEventsConfig)
 		return nil
