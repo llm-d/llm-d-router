@@ -349,6 +349,7 @@ func newManager(restCfg *rest.Config, cfg *routerConfig, eng *engine.Engine, fla
 	if !cfg.server.EnableEndpointsAPI {
 		delete(handlers, engine.EndpointsAPIPath)
 	}
+	delete(handlers, engine.SessionsAPIPath)
 	if cfg.server.MetricsEndpointAuth {
 		handlers[logutil.LogLevelDebugPath] = logutil.NewLogLevelHandler(logutil.AtomicLevel(), ctrl.Log.WithName("logging"))
 	}
@@ -377,6 +378,7 @@ func fileModeMetricsMux(cfg *routerConfig, eng *engine.Engine) *http.ServeMux {
 	if !cfg.server.EnableEndpointsAPI {
 		delete(handlers, engine.EndpointsAPIPath)
 	}
+	delete(handlers, engine.SessionsAPIPath)
 	for path, h := range handlers {
 		mux.Handle(path, h)
 	}
