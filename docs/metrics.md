@@ -170,7 +170,8 @@ Requests answered locally by a responder, such as `GET /v1/models`, are not coun
 `llm_d_epp_request_error_total` with empty `model_name` and `target_model_name` labels.
 
 The `api_surface` label identifies generation APIs with the values `messages`,
-`chat_completions`, `completions`, `responses`, `vllm_generate`, and `sglang_generate`.
+`chat_completions`, `completions`, `responses`, `audio_speech` (`/v1/audio/speech`),
+`vllm_generate`, and `sglang_generate`.
 `vllm_generate` also covers the gRPC methods `vllm.Inference/Generate` and
 `vllm.Inference/GenerateStream`, and `sglang_generate` covers `sglang.api.v1.SglangService/Generate`.
 Responses item reads (`/v1/responses/{id}`), auxiliary token-count and render routes,
@@ -998,9 +999,12 @@ included. Requests that fail earlier, such as a body that cannot be parsed, are 
 - `tenant_key`: no header, and a RequestHeaderProcessor produced a tenant through `TenantKey`.
 - `default`: none of the above, so the request uses `default-flow`.
 
-`inference_pool` is the pool the EPP serves, the same value as the `name` label on the inference
-pool metrics. Flow Control metrics leave `inference_pool` empty when the EPP runs without
-`--pool-name`, so the two do not join in that case.
+`inference_pool` is the pool name resolved for the EPP: `--pool-name` when set, the EPP's
+Deployment or StatefulSet name derived from `POD_NAME` when running in Kubernetes mode without
+`--pool-name` (with `--endpoint-selector` or a Kubernetes-backed discovery plugin), or `epp` in
+file-discovery mode when `--pool-name` is unset. Inference pool metrics (`name` label), fairness
+ID resolution metrics, and Flow Control metrics use this same resolved pool name, except
+`llm_d_epp_flow_control_peer_queued_requests`, which uses `<namespace>/<name>`.
 
 The current header name is read first. An empty value is skipped, so an empty current name falls back
 to the deprecated name, and a request with no non-empty value under either name falls back to agent
@@ -1271,8 +1275,11 @@ The `prefix-cache-aware-admitter` plugin registers these metrics when it is conf
 
 ### Flow control
 
-Flow Control is disabled by default. These metrics are exposed only when the `flowControl` feature
-gate is enabled with `featureGates: ["flowControl"]`.
+Flow Control is disabled by default. Queue, dispatch, pool-capacity, capacity-utilization, and
+revocation metrics are exposed only when the `flowControl` feature gate is enabled with
+`featureGates: ["flowControl"]`. Saturation-detector and detector-filter metrics are also
+recorded with `flowControl` disabled when the configured detector runs on the default admission
+path, in `prefix-cache-aware-admitter`, or as a scheduling filter.
 
 These metrics are owned by the EPP Flow Control layer.
 
@@ -1290,7 +1297,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_utilization_detector_filter_fail_open_total` | Counter | `detector` | Utilization detector `Filter` calls that returned their input unchanged because no endpoint passed. |
 | `llm_d_epp_concurrency_detector_filter_fail_open_total` | Counter | `detector` | Concurrency detector `Filter` calls that returned all candidates because no endpoint passed. |
 | `llm_d_epp_flow_control_detector_saturation` | Gauge | `detector`, `stage` | Saturation reported by each child of a `max-saturation-detector`, from its most recent evaluation. `stage` is `prefill`, `decode`, or empty when the pool has no endpoints. |
-| `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Defined only when flow control is enabled. With `dynamicBudget`, the `requests` unit sums each endpoint's per-replica share. |
+| `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Recorded whenever a `concurrency-detector` evaluates saturation (with `flowControl` enabled, or with `flowControl` disabled during `LegacyAdmissionController` sheddable-request checks or `prefix-cache-aware-admitter` checks). With `dynamicBudget`, the `requests` unit sums each endpoint's per-replica share. |
 | `llm_d_epp_flow_control_pool_capacity_requests` | Gauge | `inference_pool`, `capacity_source` | Live intake request capacity of the pool, summed across endpoints and grouped by the source of each limit. See `llm_d_epp_flow_control_pool_capacity_tokens` for the bucket semantics. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
 | `llm_d_epp_flow_control_pool_capacity_tokens` | Gauge | `inference_pool`, `capacity_source` | Live intake token capacity of the pool, summed across endpoints and grouped by `capacity_source`. `override` is a matched `endpointOverrides` entry, `engine` is the serving engine's own limit (`--max-num-seqs`, request unit only, so always zero here), `config` is the detector's explicitly configured pool-level value, and `default` is the detector's built-in default. A nonzero `config` or `default` series means some endpoints resolved without engine data. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
 | `llm_d_epp_flow_control_effective_request_budget` | Gauge | `detector` | Per-endpoint request capacity a `concurrency-detector` with `dynamicBudget` enforces on this replica: `ceil(maxConcurrency / budget_replicas * budgetOversubscription)` for the pool-level `maxConcurrency`. Reported only with `dynamicBudget`. |
@@ -1317,8 +1324,8 @@ These metrics are owned by the EPP Flow Control layer.
 
 *   **Type:** Histogram
 *   **Labels:** `fairness_id`, `priority`, `outcome` (`Dispatched`, `RejectedCapacity`,
-    `RejectedOther`, `EvictedTTL`, `EvictedNoEndpoints`, `EvictedContextCancelled`, `EvictedOther`),
-    `inference_pool`, `model_name`, `target_model_name`
+    `RejectedNoEndpoints`, `RejectedOther`, `EvictedTTL`, `EvictedNoEndpoints`,
+    `EvictedContextCancelled`, `EvictedOther`), `inference_pool`, `model_name`, `target_model_name`
 *   **Description:** Total time a request spends in the Flow Control layer, from enqueue to final
     outcome.
 *   **Usage:** Primary latency signal for flow control. Rising p99 indicates backends are saturated
@@ -1370,14 +1377,18 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Description:** Pool saturation signal gating dispatch. The `stage` label partitions by
     pipeline role: `prefill` and `decode` are per-stage signals, `effective` is
     `max(prefill, decode)` and is the value used for gating. In monolithic deployments (no role
-    labels) all endpoints land in the decode stage. 1.0 is the gating set point; values above 1.0
-    indicate the magnitude of oversubscription past it (deliberately not clamped). An empty pool
-    reads as 1.0, and with the default utilization detector, endpoints with missing or stale
-    metrics score as fully saturated (fail-closed).
+    labels) all endpoints land in the decode stage. When the pool is non-empty and a stage declared via `RequiredStagesDetector` (such as
+    `max-saturation-detector`'s `requiredStages`) has zero endpoints, that stage's series is
+    deleted and `effective` is floored at 1.0 (`max(1.0, presentStage)` when another stage has
+    endpoints, or 1.0 otherwise). 1.0 is the gating set
+    point; values above 1.0 indicate the magnitude of oversubscription past it (deliberately not
+    clamped). An empty pool reads as 1.0, and with the default utilization detector, endpoints with
+    missing or stale metrics score as fully saturated (fail-closed).
 *   **Usage:** When the effective saturation reaches the usage limit threshold, the dispatch cycle
     skips dispatching and requests remain queued. A reading pinned at exactly 1.0 can be
-    fail-closed stale-metrics or an empty pool rather than genuine overload (which typically reads
-    above 1.0); check `llm_d_epp_flow_control_stale_endpoints` to disambiguate.
+    fail-closed stale-metrics, an empty pool, or a missing required stage rather than genuine
+    overload (which typically reads above 1.0); check `llm_d_epp_flow_control_stale_endpoints` to
+    disambiguate.
 
 #### `llm_d_epp_utilization_detector_filter_fail_open_total`
 
@@ -1704,21 +1715,29 @@ the count reported for a replacement endpoint with the same labels.
 
 ### KV-cache index
 
-These metrics belong to the precise-prefix-cache pipeline. Set
-`indexerConfig.kvBlockIndexConfig.enableMetrics` to `true` on the
-`precise-prefix-cache-producer` parameters. The option defaults to `false`, and shipped sample
-configs (e.g. [`test/e2e/artifacts/config/sim-epp-kvcache-config.yaml`](../test/e2e/artifacts/config/sim-epp-kvcache-config.yaml))
-leave it off, so these series are absent until an operator opts in. The embedded llm-d-kv-cache
-index and KV-event pool register these metrics in the router pod's EPP registry, so they are
-available from the existing EPP `/metrics` endpoint. Index metrics are unlabeled. KV-event metrics
+These metrics belong to the precise-prefix-cache pipeline. `kvevents.NewPool` and
+`kvevents.NewIndexConsumer` call `metrics.Register()` unconditionally to register all collectors
+in `Collectors()` in the router pod's EPP registry, making them available on `/metrics`. Index
+metrics are unlabeled except `llm_d_epp_kv_cache_index_evictions_by_cause_total`. KV-event metrics
 use the labels shown below.
 
-The memory backend's own series (`llm_d_epp_kv_cache_index_evictions_by_cause_total`,
-`llm_d_epp_kv_cache_index_truncated_entries_total`, `llm_d_epp_kv_cache_index_clear_duration_seconds`,
-`llm_d_epp_kv_cache_index_resident_keys`, and `llm_d_epp_kv_cache_index_resident_bytes`) are emitted
-by the backend directly and the KV-event pool registers their collectors unconditionally, so they
-report whether or not `enableMetrics` is set; the other index series stay absent until an operator
-opts in.
+KV-event series and the memory backend's own series
+(`llm_d_epp_kv_cache_index_evictions_by_cause_total`,
+`llm_d_epp_kv_cache_index_truncated_entries_total`,
+`llm_d_epp_kv_cache_index_clear_duration_seconds`, `llm_d_epp_kv_cache_index_resident_keys`, and
+`llm_d_epp_kv_cache_index_resident_bytes`) report whether or not
+`indexerConfig.kvBlockIndexConfig.enableMetrics` is set. As a result, the six unlabeled
+`enableMetrics`-gated index collectors
+(`llm_d_epp_kv_cache_index_admissions_total`, `llm_d_epp_kv_cache_index_evictions_total`,
+`llm_d_epp_kv_cache_index_lookup_requests_total`, `llm_d_epp_kv_cache_index_lookup_hits_total`,
+`llm_d_epp_kv_cache_index_max_pod_hit_count_total`, and
+`llm_d_epp_kv_cache_index_lookup_latency_seconds`) also appear on `/metrics` at zero whenever a
+KV-event pool or index consumer runs. Set `indexerConfig.kvBlockIndexConfig.enableMetrics` to
+`true` on the `precise-prefix-cache-producer` parameters (default `false`; left off in shipped
+sample configs such as
+[`test/e2e/artifacts/config/sim-epp-kvcache-config.yaml`](../test/e2e/artifacts/config/sim-epp-kvcache-config.yaml))
+to wrap the index in `NewInstrumentedIndex` and enable `Indexer` hit recording so those six series
+record observations.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
@@ -1746,7 +1765,7 @@ opts in.
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
 | `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`, `topic_pod_mismatch`: a per-pod subscription received a topic that names an address other than the dialed host). Decode failures and topic mismatches without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
 | `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` is the subscriber key, the identity whose series are removed with the subscriber, and a batch that arrived without one reports `pod_identifier="unknown"`. This is the router's only per-pod histogram: one pod and engine is 17 series, so the count follows the fleet size. |
-| `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
+| `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store SIEVE capacity bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
 | `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |
 | `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |
 | `llm_d_epp_kv_cache_index_resident_keys` | Gauge | - | Request keys resident in the index; refreshed at the end of each mutating call. |
