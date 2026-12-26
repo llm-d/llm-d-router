@@ -17,6 +17,12 @@ When a response stream ends, the `request` span also attaches
 `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` and
 `gen_ai.usage.cache_read.input_tokens` under the same conditions as the
 matching request metrics, and `llm_d.epp.ttft_ms` for streamed responses.
+Every EPP span of a request, and the routing sidecar spans that inherit the
+EPP's fairness handoff, also attach `gen_ai.conversation.id` when the fairness
+identity is a session: when `llm_d.epp.fairness.source` is `header`,
+`agent_identity`, or `derived_root`. The attribute is omitted for
+`tenant_key` and `default`, so per-session views and sampling can key on it
+without treating a tenant or `default-flow` as a conversation.
 Span attributes are described for recorded spans. Interrupted operations may end
 before their completion attributes are set.
 
