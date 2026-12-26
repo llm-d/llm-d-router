@@ -17,6 +17,7 @@ limitations under the License.
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -74,11 +75,22 @@ func prefillDPRank(r *http.Request) int {
 // successful decode returns. A variable so tests can shorten it.
 var concurrentPrefillGrace = 30 * time.Second
 
+type pdResponseMode uint8
+
+const (
+	pdResponsePassthrough pdResponseMode = iota
+	pdResponseCachedTokens
+	pdResponseSGLangInputLogprobs
+)
+
+type concurrentPrefillResult struct {
+	body    []byte
+	failure *bufferedResponseWriter
+}
+
 // runConcurrentPD dispatches prefill and decode in parallel and relays decode to w.
-// When reportPrefillCachedTokens is set, it reports prefill's cache hits instead
-// of counting the transferred KV blocks as decode cache hits. Streaming waits
-// for prefill before committing; non-streaming uses the count only if prefill
-// has already completed when decode returns.
+// Streams and SGLang prompt logprobs wait for prefill before committing.
+// Buffered cached-token reporting uses prefill's count only if already available.
 func (s *Server) runConcurrentPD(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -89,23 +101,23 @@ func (s *Server) runConcurrentPD(
 	// e.g. Mooncake sets a DP-rank header so prefill lands on the same rank decode reads from.
 	prepareRequests func(prefillReq, decodeReq *http.Request),
 	toolFields *toolCallingRequest,
-	reportPrefillCachedTokens bool,
+	mode pdResponseMode,
 ) {
 	defer toolFields.report(r.Context())
-	// Hold streaming decode output until prefill's outcome is known.
+	mergeLogprobs := mode == pdResponseSGLangInputLogprobs
 	// The writer's commit/abort methods serialize concurrent decode writes.
 	var deferred *deferredCommitWriter
-	var prefillResult chan *bufferedResponseWriter
+	var prefillResult chan concurrentPrefillResult
 	// usageHold holds a non-streamed decode response until decode returns, so the
 	// writer that applies prefill's count can be chosen once it is known.
 	var usageHold *deferredCommitWriter
 	clientWriter := w
-	if streaming {
+	if streaming || mergeLogprobs {
 		deferred = newDeferredCommitWriter()
 		defer deferred.abort()
-		prefillResult = make(chan *bufferedResponseWriter, 1)
+		prefillResult = make(chan concurrentPrefillResult, 1)
 		clientWriter = deferred
-	} else if reportPrefillCachedTokens {
+	} else if mode == pdResponseCachedTokens {
 		usageHold = newDeferredCommitWriter()
 		defer usageHold.abort()
 		clientWriter = usageHold
@@ -122,12 +134,15 @@ func (s *Server) runConcurrentPD(
 	prefillReq := cloneRequestWithBody(prefillCtx, r, prefillBody)
 	setPrefillDPRank(prefillReq)
 	decodeReq := cloneRequestWithBody(ctx, r, decodeBody)
+	if mergeLogprobs {
+		// The client can accept gzip, but the merge needs two JSON documents.
+		prefillReq.Header.Set("Accept-Encoding", "identity")
+		decodeReq.Header.Set("Accept-Encoding", "identity")
+	}
 	if prepareRequests != nil {
 		prepareRequests(prefillReq, decodeReq)
 	}
 
-	// Prefill runs in a goroutine: response is discarded (status/duration only).
-	// Decode runs on the calling goroutine: writes the actual response back via w.
 	// Both spans start from the request context so they come out as siblings, and
 	// each outbound request carries its own stage span.
 	_, prefillSpan := tracer.Start(ctx, "prefill",
@@ -181,11 +196,11 @@ func (s *Server) runConcurrentPD(
 		defer close(prefillDone)
 		defer cancelPrefill()
 		defer prefillSpan.End()
-		if streaming {
+		if deferred != nil {
 			defer close(prefillResult)
 		}
 		failPrefill := func(relay *bufferedResponseWriter) {
-			if streaming {
+			if deferred != nil {
 				if !deferred.abort() {
 					return
 				}
@@ -197,8 +212,8 @@ func (s *Server) runConcurrentPD(
 			observeStageError(r.Context(), routing.StagePrefill)
 			prefillSpan.SetStatus(codes.Error, "prefill request failed")
 			cancelDecode(&prefillFailedError{response: relay})
-			if streaming {
-				prefillResult <- relay
+			if deferred != nil {
+				prefillResult <- concurrentPrefillResult{failure: relay}
 			}
 		}
 		defer func() {
@@ -206,15 +221,13 @@ func (s *Server) runConcurrentPD(
 				if rec != http.ErrAbortHandler {
 					log.FromContext(prefillCtx).Error(fmt.Errorf("prefill handler panicked (%T)", rec), "panic in prefill request")
 				}
-				if streaming && prefillCtx.Err() == nil {
+				if deferred != nil && prefillCtx.Err() == nil {
 					failPrefill(nil)
 				}
 			}
 		}()
-		// HTTP success needs only its status unless cached_tokens must be read
-		// from the prefill usage block. The gRPC path also inspects the finish
-		// frame and trailers.
-		pw := &bufferedResponseWriter{discardSuccess: !isGRPCRequest(prefillReq) && !reportPrefillCachedTokens}
+		// gRPC also inspects the finish frame and trailers.
+		pw := &bufferedResponseWriter{discardSuccess: !isGRPCRequest(prefillReq) && mode == pdResponsePassthrough}
 		// A prefill timeout also fails decode, which otherwise waits for this
 		// prefill's KV until the engine's own KV-wait timeout.
 		prefillTimedOut, prefillErr := s.servePrefillAttempt(prefillHandler, pw, prefillReq, func(*http.Request) {})
@@ -225,36 +238,46 @@ func (s *Server) runConcurrentPD(
 		)
 		// Record prefill before committing headers so the stage marker sees it.
 		observeStageDuration(r.Context(), routing.StagePrefill, prefillDuration)
-		if prefillCtx.Err() == nil {
-			if prefillTimedOut {
-				log.FromContext(prefillCtx).Error(context.DeadlineExceeded, "concurrent-dispatch prefill request timed out",
-					"connector", connector, "timeout", s.config.PrefillTimeout.String())
-				relay := &bufferedResponseWriter{}
-				_ = s.sendPrefillTimeout(relay, prefillReq)
-				failPrefill(relay)
-			} else if failed, relay := s.concurrentPrefillFailed(prefillReq, pw, prefillErr); failed {
-				failPrefill(relay)
-			} else if streaming && prefillErr != nil {
-				failPrefill(nil)
-			} else {
-				if reportPrefillCachedTokens && prefillErr == nil {
-					prefillCached, _ = prefillCacheCounts(log.FromContext(prefillCtx), pw.bodyBytes())
+		log.FromContext(prefillCtx).V(logging.DEBUG).Info("concurrent-dispatch prefill request completed", "connector", connector, "status", pw.statusCode)
+		if prefillCtx.Err() != nil {
+			return
+		}
+		if prefillTimedOut {
+			log.FromContext(prefillCtx).Error(context.DeadlineExceeded, "concurrent-dispatch prefill request timed out",
+				"connector", connector, "timeout", s.config.PrefillTimeout.String())
+			relay := &bufferedResponseWriter{}
+			_ = s.sendPrefillTimeout(relay, prefillReq)
+			failPrefill(relay)
+			return
+		}
+		failed, relay := s.concurrentPrefillFailed(prefillReq, pw, prefillErr)
+		switch {
+		case mergeLogprobs && errors.Is(prefillErr, errPrefillAborted):
+			// Even an error response may have a truncated body.
+			failPrefill(nil)
+		case failed:
+			failPrefill(relay)
+		case streaming && prefillErr != nil:
+			failPrefill(nil)
+		case mergeLogprobs:
+			prefillResult <- concurrentPrefillResult{body: pw.bodyBytes()}
+		default:
+			if mode == pdResponseCachedTokens && prefillErr == nil {
+				prefillCached, _ = prefillCacheCounts(log.FromContext(prefillCtx), pw.bodyBytes())
+			}
+			if streaming {
+				// Prefill is done, so the count is known: decode's held output
+				// reaches the client through a writer that applies it.
+				dst := w
+				var finish func() error
+				if prefillCached != nil {
+					dst, finish = usage.NewCachedTokensResponseWriter(w, *prefillCached, true)
 				}
-				if streaming {
-					// Prefill is done, so the count is known: decode's held output
-					// reaches the client through a writer that applies it.
-					dst := w
-					var finish func() error
-					if prefillCached != nil {
-						dst, finish = usage.NewCachedTokensResponseWriter(w, *prefillCached, true)
-					}
-					if deferred.commitWithFinish(dst, finish) {
-						prefillResult <- nil
-					}
+				if deferred.commitWithFinish(dst, finish) {
+					prefillResult <- concurrentPrefillResult{}
 				}
 			}
 		}
-		log.FromContext(prefillCtx).V(logging.DEBUG).Info("concurrent-dispatch prefill request completed", "connector", connector, "status", pw.statusCode)
 	}()
 
 	// Decode Stage
@@ -298,6 +321,7 @@ func (s *Server) runConcurrentPD(
 		context.AfterFunc(prefillCtx, func() { graceTimer.Stop() })
 	}()
 	toolFields.compareDispatchedForSpan(decodeBody, decodeSpan)
+	var decodeInterrupted bool
 	if deferred != nil {
 		// ReverseProxy may panic with ErrAbortHandler if prefill cancels
 		// after decode emitted buffered 200 headers. The prefill response
@@ -305,10 +329,17 @@ func (s *Server) runConcurrentPD(
 		func() {
 			defer func() {
 				if rec := recover(); rec != nil {
-					var prefillFailure *prefillFailedError
-					if rec != http.ErrAbortHandler || !errors.As(context.Cause(ctx), &prefillFailure) {
+					if rec != http.ErrAbortHandler {
 						panic(rec)
 					}
+					var prefillFailure *prefillFailedError
+					if errors.As(context.Cause(ctx), &prefillFailure) {
+						return
+					}
+					if !mergeLogprobs {
+						panic(rec)
+					}
+					decodeInterrupted = true
 				}
 			}()
 			s.decoderProxy.ServeHTTP(decodeWriter, decodeReq)
@@ -337,16 +368,26 @@ func (s *Server) runConcurrentPD(
 			decodeStatus.writeFailed = true
 		}
 	}
-	if streaming {
+	if deferred != nil {
 		// Decode errors can end the request without waiting for prefill. A
 		// gRPC error status comes with HTTP 200, in the headers of a
 		// trailers-only response or in the trailers the writer buffers.
 		decodeError := decodeStatus.statusCode >= http.StatusBadRequest ||
+			(mergeLogprobs && isHTTPError(decodeStatus.statusCode)) ||
 			grpcframe.HasErrorStatus(decodeStatus.header) || grpcframe.HasErrorStatus(decodeWriter.Header())
-		if decodeError && deferred.commit(w) {
+		switch {
+		case mergeLogprobs && r.Context().Err() != nil:
+			deferred.abort()
 			cancelPrefill()
-		} else if !deferred.responseStarted() {
-			relayPrefillResult := func(pw *bufferedResponseWriter, ok bool) {
+		case decodeInterrupted && deferred.abort():
+			cancelPrefill()
+			decodeStatus.writeFailed = true
+			markStageFailed(r.Context(), routing.StageDecode)
+			_ = errorBadGateway(w, r)
+		case decodeError && deferred.commit(w):
+			cancelPrefill()
+		case !deferred.responseStarted():
+			relayPrefillResult := func(result concurrentPrefillResult, ok bool) {
 				if r.Context().Err() != nil || deferred.responseStarted() {
 					return
 				}
@@ -356,7 +397,16 @@ func (s *Server) runConcurrentPD(
 					_ = errorBadGateway(w, r)
 					return
 				}
+				pw := result.failure
 				if pw == nil {
+					if mergeLogprobs {
+						// Both writers have finished. Only this goroutine can commit.
+						if merged := mergeSGLangInputLogprobs(result.body, deferred.buffer.Bytes()); merged != nil {
+							deferred.header.Del("Content-Length")
+							deferred.buffer = *bytes.NewBuffer(merged)
+						}
+						deferred.commit(w)
+					}
 					return
 				}
 				if isVLLMGRPCRequest(r) {
@@ -372,8 +422,8 @@ func (s *Server) runConcurrentPD(
 			timer := time.NewTimer(concurrentPrefillGrace)
 			defer timer.Stop()
 			select {
-			case pw, ok := <-prefillResult:
-				relayPrefillResult(pw, ok)
+			case result, ok := <-prefillResult:
+				relayPrefillResult(result, ok)
 			case <-r.Context().Done():
 				deferred.abort()
 				cancelPrefill()
@@ -382,12 +432,16 @@ func (s *Server) runConcurrentPD(
 					cancelPrefill()
 					if r.Context().Err() == nil {
 						observeStageError(r.Context(), routing.StagePrefill)
-						_ = sendError(w, r, http.StatusGatewayTimeout, "prefill did not complete before stream commit deadline")
+						msg := "prefill did not complete before stream commit deadline"
+						if mergeLogprobs {
+							msg = "prefill did not complete before logprob merge deadline"
+						}
+						_ = sendError(w, r, http.StatusGatewayTimeout, msg)
 					}
 				} else if !deferred.responseStarted() {
 					// Prefill already claimed the failure and will publish its response.
-					pw, ok := <-prefillResult
-					relayPrefillResult(pw, ok)
+					result, ok := <-prefillResult
+					relayPrefillResult(result, ok)
 				}
 			}
 		}

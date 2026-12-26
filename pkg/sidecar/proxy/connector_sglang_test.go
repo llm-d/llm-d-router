@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -25,9 +26,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
@@ -48,6 +51,286 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
+
+func sendSGLangLogprobsRequest(t *testing.T, prefill, decode http.Handler) (int, http.Header, string) {
+	t.Helper()
+	p := httptest.NewServer(prefill)
+	t.Cleanup(p.Close)
+	d := httptest.NewServer(decode)
+	t.Cleanup(d.Close)
+	decoderURL, err := url.Parse(d.URL)
+	require.NoError(t, err)
+	sidecar := startTestSidecar(t, Config{Port: "0", DecoderURL: decoderURL, KVConnector: constants.KVConnectorSGLang})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, sidecar+reqcommon.PathSGLangGenerate,
+		strings.NewReader(`{"text":"a b c d","return_logprob":true,"logprob_start_len":0,"sampling_params":{"max_new_tokens":1}}`))
+	require.NoError(t, err)
+	req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set(routing.PrefillEndpointHeader, strings.TrimPrefix(p.URL, "http://"))
+	client := http.Client{Timeout: concurrentPDTestWait}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, resp.Header, string(body)
+}
+
+func TestSGLangSidecarKeepsPrefillInputLogprobs(t *testing.T) {
+	backend := func(body string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Accept-Encoding") != "identity" {
+				w.WriteHeader(http.StatusNotAcceptable)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			statusHandler(http.StatusOK, body).ServeHTTP(w, r)
+		})
+	}
+	prefill := backend(`{"meta_info":{"input_token_logprobs":[[null,101,null],[-1.5,102,null],[-3,103,null],[-4.5,104,null]]}}`)
+	decode := backend(`{"text":"ok","meta_info":{"prompt_tokens":4,"extra":9007199254740993,"input_token_logprobs":[],"output_token_logprobs":[[-0.1,9,null]]}}`)
+	code, header, body := sendSGLangLogprobsRequest(t, prefill, decode)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, routing.StageNonePrefilled, header.Get(routing.FailedStageHeader))
+	require.Contains(t, body, "9007199254740993")
+	require.JSONEq(t, `{"text":"ok","meta_info":{"prompt_tokens":4,"extra":9007199254740993,
+		"input_token_logprobs":[[null,101,null],[-1.5,102,null],[-3,103,null],[-4.5,104,null]],
+		"output_token_logprobs":[[-0.1,9,null]]}}`, body)
+}
+
+func TestSGLangInputLogprobsDispatch(t *testing.T) {
+	const (
+		prefill = `{"meta_info":{"input_token_logprobs":[[null,11,null]]}}`
+		decode  = `{"meta_info":{"input_token_logprobs":[[-0.5,12,"b"]]}}`
+		merged  = `{"meta_info":{"input_token_logprobs":[[null,11,null],[-0.5,12,"b"]]}}`
+	)
+	for _, tc := range []struct {
+		name, path, body   string
+		prefillFirst, wait bool
+		want               string
+	}{
+		{"prefill_first", "/generate", `{"text":"a","return_logprob":true,"sampling_params":{"n":1}}`, true, true, merged},
+		{"decode_first", "/generate/", `{"input_ids":[11,12],"return_logprob":true,"logprob_start_len":1}`, false, true, merged},
+		{"embeddings", "/generate", `{"input_embeds":[[0.1,0.2]],"return_logprob":true}`, false, true, merged},
+		{"omitted", "/generate", `{"text":"a"}`, false, false, decode},
+		{"disabled", "/generate", `{"text":"a","return_logprob":false}`, false, false, decode},
+		{"null", "/generate", `{"text":"a","return_logprob":null}`, false, false, decode},
+		{"list", "/generate", `{"text":"a","return_logprob":[true]}`, false, false, decode},
+		{"string", "/generate", `{"text":"a","return_logprob":"true"}`, false, false, decode},
+		{"text_batch", "/generate", `{"text":["a"],"return_logprob":true}`, false, false, decode},
+		{"ids_batch", "/generate", `{"input_ids":[ [11],[12]],"return_logprob":true}`, false, false, decode},
+		{"embeddings_batch", "/generate", `{"input_embeds":[[ [0.1] ]],"return_logprob":true}`, false, false, decode},
+		{"multiple_samples", "/generate", `{"text":"a","return_logprob":true,"sampling_params":{"n":2}}`, false, false, decode},
+		{"top_level_n", "/generate", `{"text":"a","return_logprob":true,"n":2}`, false, false, decode},
+		{"sampling_list", "/generate", `{"text":"a","return_logprob":true,"sampling_params":[{"n":2}]}`, false, false, decode},
+		{"mixed_sampling_list", "/generate", `{"text":"a","return_logprob":true,"sampling_params":[{"n":1},{"n":2}]}`, false, false, decode},
+		{"beam_search", "/generate", `{"text":"a","return_logprob":true,"sampling_params":{"n":2,"beam_width":4}}`, false, false, decode},
+		{"wide_beam_search", "/generate", `{"text":"a","return_logprob":true,"sampling_params":{"n":4,"beam_width":8}}`, false, false, decode},
+		{"openai", "/v1/chat/completions", `{"text":"a","return_logprob":true}`, false, false, decode},
+		{"streaming", "/generate", `{"text":"a","return_logprob":true,"stream":true}`, false, true, decode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				prefillReady, decodeReady := make(chan struct{}), make(chan struct{})
+				s := NewProxy(Config{DecoderURL: &url.URL{Host: "decode:8000"}, KVConnector: constants.KVConnectorSGLang})
+				s.allowlistValidator = &AllowlistValidator{}
+				handler := s.createRoutes()
+				s.prefillerProxies.Add("prefill:8000", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					<-prefillReady
+					_, _ = io.WriteString(w, prefill)
+				}))
+				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					<-decodeReady
+					_, _ = io.WriteString(w, decode[:10])
+					_, _ = io.WriteString(w, decode[10:])
+				})
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.path, strings.NewReader(tc.body))
+				req.Header.Set(routing.PrefillEndpointHeader, "prefill:8000")
+				req.Header.Set(routing.DataParallelRankHeader, "1")
+				req.Header.Set(routing.PrefillDataParallelRankHeader, "2")
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					handler.ServeHTTP(rec, req)
+				}()
+				first, second := decodeReady, prefillReady
+				if tc.prefillFirst {
+					first, second = prefillReady, decodeReady
+				}
+				close(first)
+				synctest.Wait()
+				pending := rec.Body.Len() == 0 && !rec.Flushed && len(rec.Header()) == 0
+				close(second)
+				<-done
+				require.Equal(t, tc.wait, pending)
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.JSONEq(t, tc.want, rec.Body.String())
+			})
+		})
+	}
+}
+
+func TestSGLangInputLogprobsPrefillFailures(t *testing.T) {
+	const rejection = "overloaded"
+	for _, tc := range []struct {
+		name                          string
+		prefillCode, length, wantCode int
+		wantMessage                   string
+	}{
+		{"rejected", http.StatusServiceUnavailable, len(rejection), http.StatusServiceUnavailable, rejection},
+		{"interrupted", http.StatusOK, 100, http.StatusBadGateway, "internal error"},
+		{"error_interrupted", http.StatusServiceUnavailable, 100, http.StatusBadGateway, "internal error"},
+		{"oversized", http.StatusOK, reqcommon.MaxPrefillResponseBytes + 1, http.StatusBadGateway, "internal error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decodeStarted := make(chan struct{})
+			prefill := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case <-decodeStarted:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(tc.length))
+				w.WriteHeader(tc.prefillCode)
+				_, _ = io.WriteString(w, rejection)
+			})
+			decode := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_, _ = io.WriteString(w, "partial decode")
+				w.(http.Flusher).Flush()
+				close(decodeStarted)
+				<-r.Context().Done()
+			})
+			code, header, body := sendSGLangLogprobsRequest(t, prefill, decode)
+			require.Equal(t, tc.wantCode, code)
+			require.Equal(t, routing.StagePrefill, header.Get(routing.FailedStageHeader))
+			require.Contains(t, body, tc.wantMessage)
+			require.NotContains(t, body, "partial decode")
+		})
+	}
+}
+
+func TestSGLangInputLogprobsDecodeInterrupted(t *testing.T) {
+	decode := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		_, _ = io.WriteString(w, "partial decode")
+	})
+	code, header, body := sendSGLangLogprobsRequest(t, statusHandler(http.StatusOK, `{}`), decode)
+	require.Equal(t, http.StatusBadGateway, code)
+	require.Equal(t, routing.StageDecode, header.Get(routing.FailedStageHeader))
+	require.NotContains(t, body, "partial decode")
+}
+
+func TestSGLangInputLogprobsFallback(t *testing.T) {
+	const (
+		prefill = `{"meta_info":{"input_token_logprobs":[[null,11,null]]}}`
+		decode  = `{ "text": "ok", "meta_info": {"input_token_logprobs": []} }`
+	)
+	for _, tc := range []struct {
+		name, prefill, decode string
+	}{
+		{"invalid_prefill", `{`, decode},
+		{"missing_prefill_meta", `{}`, decode},
+		{"empty_prefill", `{"meta_info":{"input_token_logprobs":[ ]}}`, decode},
+		{"null_prefill", `{"meta_info":{"input_token_logprobs":null}}`, decode},
+		{"missing_decode_list", prefill, `{"meta_info":{}}`},
+		{"wrong_decode_type", prefill, `{"meta_info":{"input_token_logprobs":{}}}`},
+		{"invalid_decode", prefill, `{"meta_info":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewProxy(Config{DecoderURL: &url.URL{Host: "decode:8000"}, KVConnector: constants.KVConnectorSGLang})
+			s.prefillerProxies.Add("prefill:8000", statusHandler(http.StatusOK, tc.prefill))
+			s.decoderProxy = statusHandler(http.StatusOK, tc.decode)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reqcommon.PathSGLangGenerate,
+				strings.NewReader(`{"text":"a","return_logprob":true}`))
+			rec := httptest.NewRecorder()
+			s.handleSGLang(rec, req, "prefill:8000")
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, tc.decode, rec.Body.String())
+		})
+	}
+}
+
+func runSGLangPendingPrefill(ctx context.Context, timeout time.Duration, decode http.Handler) *httptest.ResponseRecorder {
+	ctx, summary := withRequestSummary(ctx)
+	s := NewProxy(Config{DecoderURL: &url.URL{Host: "decode:8000"}, KVConnector: constants.KVConnectorSGLang, PrefillTimeout: timeout})
+	started, cancelled := make(chan struct{}), make(chan struct{})
+	s.prefillerProxies.Add("prefill:8000", http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(cancelled)
+	}))
+	s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-started
+		decode.ServeHTTP(w, r)
+	})
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathSGLangGenerate,
+		strings.NewReader(`{"text":"a","return_logprob":true}`))
+	rec := httptest.NewRecorder()
+	s.handleSGLang(stampFailedStage(rec, summary), req, "prefill:8000")
+	<-cancelled
+	return rec
+}
+
+func TestSGLangInputLogprobsPrefillTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		timeout, wantElapsed time.Duration
+	}{
+		{"prefill_timeout", time.Second, time.Second},
+		{"grace_expires", 0, concurrentPrefillGrace},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				rec := runSGLangPendingPrefill(t.Context(), tc.timeout, statusHandler(http.StatusOK, "decode"))
+				require.Equal(t, tc.wantElapsed, time.Since(start))
+				require.Equal(t, http.StatusGatewayTimeout, rec.Code)
+				require.Equal(t, routing.StagePrefill, rec.Header().Get(routing.FailedStageHeader))
+				require.NotContains(t, rec.Body.String(), "decode")
+			})
+		})
+	}
+}
+
+func TestSGLangInputLogprobsDecodeError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		rec := runSGLangPendingPrefill(t.Context(), 0, statusHandler(http.StatusServiceUnavailable, "decode"))
+		require.Zero(t, time.Since(start))
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Equal(t, "decode", rec.Body.String())
+	})
+}
+
+func TestSGLangInputLogprobsClientCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rec := runSGLangPendingPrefill(ctx, 0, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "decode")
+			cancel()
+		}))
+		require.Empty(t, rec.Header().Get(routing.FailedStageHeader))
+		require.Empty(t, rec.Body.String())
+		require.False(t, rec.Flushed)
+	})
+}
+
+func TestSGLangInputLogprobsWriteFailure(t *testing.T) {
+	ctx, summary := withRequestSummary(t.Context())
+	before := snapshotStageMetrics(t)
+	s := NewProxy(Config{DecoderURL: &url.URL{Host: "decode:8000"}, KVConnector: constants.KVConnectorSGLang})
+	s.prefillerProxies.Add("prefill:8000", statusHandler(http.StatusOK, `{"meta_info":{"input_token_logprobs":[[null,11,null]]}}`))
+	s.decoderProxy = statusHandler(http.StatusOK, `{"meta_info":{"input_token_logprobs":[]}}`)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathSGLangGenerate,
+		strings.NewReader(`{"text":"a","return_logprob":true}`))
+	s.handleSGLang(errWriter{}, req, "prefill:8000")
+	require.Equal(t, routing.StageDecode, summary.failedStageMarker())
+	require.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, snapshotStageMetrics(t).delta(before))
+}
 
 var _ = Describe("SGLang Connector", func() {
 

@@ -17,6 +17,7 @@ limitations under the License.
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"math/rand/v2"
@@ -70,7 +71,8 @@ func (s *Server) handleSGLang(w http.ResponseWriter, r *http.Request, prefillPod
 	if !ok {
 		return
 	}
-	toolFields, _ := captureInferenceToolCallingRequest(r, reqcommon.DetectAPIType(r.URL.Path), original)
+	apiType := reqcommon.DetectAPIType(r.URL.Path)
+	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 
 	roomID := s.generateSGLangRoomID()
 	// SGLang keys its P/D transfer state and log lines by the bootstrap room.
@@ -82,6 +84,10 @@ func (s *Server) handleSGLang(w http.ResponseWriter, r *http.Request, prefillPod
 	delete(bootstrapInfo, reqcommon.FieldRoutedDPRank)
 
 	streaming, _ := requestData[reqcommon.FieldStream].(bool)
+	mode := pdResponsePassthrough
+	if shouldMergeSGLangInputLogprobs(apiType, requestData, streaming) {
+		mode = pdResponseSGLangInputLogprobs
+	}
 	// Write both disagg_prefill_dp_rank and routed_dp_rank in the JSON body so
 	// native /generate and OpenAI routes agree on each leg's rank.
 	prefillRank, decodeRank := sglangLegDPRanks(r)
@@ -99,7 +105,7 @@ func (s *Server) handleSGLang(w http.ResponseWriter, r *http.Request, prefillPod
 			}
 			return
 		}
-		s.runConcurrentPD(w, r, body, body, prefillPodHostPort, constants.KVConnectorSGLang, streaming, nil, toolFields, false)
+		s.runConcurrentPD(w, r, body, body, prefillPodHostPort, constants.KVConnectorSGLang, streaming, nil, toolFields, mode)
 		return
 	}
 
@@ -127,7 +133,86 @@ func (s *Server) handleSGLang(w http.ResponseWriter, r *http.Request, prefillPod
 	}
 
 	// Send concurrent prefill and decode requests
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, streaming, nil, toolFields, false)
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, streaming, nil, toolFields, mode)
+}
+
+func shouldMergeSGLangInputLogprobs(apiType reqcommon.APIType, body map[string]any, streaming bool) bool {
+	if apiType != reqcommon.APITypeSGLangGenerate || streaming {
+		return false
+	}
+	enabled, _ := reqcommon.FieldValue(body, "return_logprob")
+	if enabled != true {
+		return false
+	}
+	sampling := body[reqcommon.FieldSamplingParams]
+	if list, ok := sampling.([]any); ok {
+		if len(list) != 1 {
+			return false
+		}
+		sampling = list[0]
+	}
+	params, _ := sampling.(map[string]any)
+	for _, n := range []any{body[reqcommon.FieldN], params[reqcommon.FieldN]} {
+		if n != nil && n != float64(1) {
+			return false
+		}
+	}
+
+	// Count leading brackets without decoding a long token sequence or embedding matrix.
+	text, _ := body[reqcommon.FieldText].(json.RawMessage)
+	if len(text) > 0 && !bytes.Equal(text, []byte("null")) {
+		return text[0] == '"'
+	}
+	ids, _ := body[reqcommon.FieldInputIDs].(json.RawMessage)
+	if len(ids) > 0 && !bytes.Equal(ids, []byte("null")) {
+		return sglangArrayDepth(ids) == 1
+	}
+	embeds, _ := body["input_embeds"].(json.RawMessage)
+	return sglangArrayDepth(embeds) == 2
+}
+
+func sglangArrayDepth(raw json.RawMessage) int {
+	depth := 0
+	for len(raw) > 0 && raw[0] == '[' {
+		depth++
+		raw = bytes.TrimSpace(raw[1:])
+	}
+	return depth
+}
+
+// Only prefill computes the prompt. SGLang includes an empty list on decode
+// to signal that the prompt entries belong in the response.
+// A nil result leaves decode's response untouched.
+func mergeSGLangInputLogprobs(prefillBody, decodeBody []byte) []byte {
+	const (
+		metaInfo = "meta_info"
+		logprobs = "input_token_logprobs"
+	)
+	var prefill, decode, prefillMeta, decodeMeta map[string]json.RawMessage
+	if json.Unmarshal(prefillBody, &prefill) != nil || json.Unmarshal(prefill[metaInfo], &prefillMeta) != nil ||
+		json.Unmarshal(decodeBody, &decode) != nil || json.Unmarshal(decode[metaInfo], &decodeMeta) != nil {
+		return nil
+	}
+	p, d := prefillMeta[logprobs], decodeMeta[logprobs]
+	if len(p) == 0 || p[0] != '[' || len(d) == 0 || d[0] != '[' {
+		return nil
+	}
+	if len(bytes.TrimSpace(p[1:len(p)-1])) == 0 {
+		return nil
+	}
+	merged := make(json.RawMessage, 0, len(p)+len(d))
+	merged = append(merged, p[:len(p)-1]...)
+	if len(bytes.TrimSpace(d[1:len(d)-1])) > 0 {
+		merged = append(merged, ',')
+	}
+	decodeMeta[logprobs] = append(merged, d[1:]...)
+	meta, err := json.Marshal(decodeMeta)
+	if err != nil {
+		return nil
+	}
+	decode[metaInfo] = meta
+	out, _ := json.Marshal(decode)
+	return out
 }
 
 func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefillPodHostPort string) {
@@ -187,7 +272,7 @@ func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefil
 		"bootstrap_port", sglangBootstrapPort,
 		"bootstrap_room", roomID)
 
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, scanned.Stream, nil, nil, false)
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, scanned.Stream, nil, nil, pdResponsePassthrough)
 }
 
 // parseDPRank returns the data-parallel rank in raw, or nil when raw is not a
