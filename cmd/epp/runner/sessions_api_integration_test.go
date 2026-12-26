@@ -19,9 +19,9 @@ package runner
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
@@ -41,7 +42,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/sessionstate"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
-	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
+	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
 func seedRunnerSession(ctx context.Context, t *testing.T, sessionID string, complete bool) (fwkplugin.Handle, *sessionstate.Producer) {
@@ -81,68 +82,48 @@ func seedRunnerSession(ctx context.Context, t *testing.T, sessionID string, comp
 	return handle, producer
 }
 
-// TestServeMetrics_SessionsAPIOptIn verifies the sessions API is disabled by
-// default on the standalone metrics server and serves GET/POST when enabled.
-func TestServeMetrics_SessionsAPIOptIn(t *testing.T) {
-	tests := []struct {
-		name       string
-		enabled    bool
-		wantStatus int
+// TestSetup_SessionsAPIOptIn verifies the metrics server serves the sessions
+// API only with --enable-sessions-api, behind the metrics authentication and
+// authorization filter.
+func TestSetup_SessionsAPIOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
 	}{
-		{name: "disabled by default", enabled: false, wantStatus: http.StatusNotFound},
-		{name: "enabled", enabled: true, wantStatus: http.StatusOK},
-	}
-	for _, tc := range tests {
+		{name: "disabled_by_default"},
+		{name: "enabled", enabled: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			handle, producer := seedRunnerSession(ctx, t, "sess-1", true)
-			var sessionsAPI http.Handler
-			if tc.enabled {
-				sessionsAPI = engine.NewSessionsAPIHandler(handle)
-			}
-			port, err := fwknet.GetFreePort()
-			require.NoError(t, err)
-			errCh := make(chan error, 1)
-			go func() { errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, handle, nil, sessionsAPI) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
-
-			base := fmt.Sprintf("http://127.0.0.1:%d", port)
-			client := &http.Client{Timeout: 2 * time.Second}
-			var status int
-			require.Eventually(t, func() bool {
-				resp, err := client.Get(base + "/v1/sessions/sess-1")
-				if err != nil {
-					return false
-				}
-				defer resp.Body.Close()
-				status = resp.StatusCode
-				return true
-			}, 2*time.Second, 20*time.Millisecond, "metrics server should accept connections")
-			assert.Equal(t, tc.wantStatus, status)
-
-			if tc.enabled {
-				// Archive succeeds and commits state change.
-				resp, err := client.Post(base+"/v1/sessions/sess-1:archive", "application/json", nil)
-				require.NoError(t, err)
-				resp.Body.Close()
-				assert.Equal(t, http.StatusOK, resp.StatusCode)
-
-				st, exists := producer.Lookup("sess-1")
-				require.True(t, exists)
-				assert.Equal(t, sessionstate.LifecycleStatusArchived, st.Status)
-
-				// Repeating archive returns 409 Conflict.
-				conflictResp, err := client.Post(base+"/v1/sessions/sess-1:archive", "application/json", nil)
-				require.NoError(t, err)
-				conflictResp.Body.Close()
-				assert.Equal(t, http.StatusConflict, conflictResp.StatusCode)
-			}
-
-			cancel()
-			require.NoError(t, <-errCh)
+			server, _ := newDrainTestBackend(t, &atomic.Bool{})
+			opts := newDrainTestOptions(server)
+			opts.FeatureGates = []string{"flowControl=false"}
+			opts.MetricsEndpointAuth = true
+			opts.EnableSessionsAPI = tc.enabled
+			handlers := map[string]http.Handler{}
+			var authenticated bool
+			setupDrainTestRunnerWithManager(t.Context(), t, opts, func(o *ctrl.Options) {
+				authenticated = o.Metrics.FilterProvider != nil
+				o.Metrics.BindAddress = "127.0.0.1:0"
+				o.Metrics.ExtraHandlers = handlers
+			})
+			require.Contains(t, handlers, engine.PluginStateDebugPath)
+			_, served := handlers[engine.SessionsAPIPath]
+			require.Equal(t, tc.enabled, served)
+			require.True(t, authenticated)
 		})
 	}
+}
+
+// TestRunWithFileDiscovery_RejectsSessionsAPI checks that --enable-sessions-api
+// stops startup on the file-discovery path, whose metrics server has no
+// authentication, instead of serving the API.
+func TestRunWithFileDiscovery_RejectsSessionsAPI(t *testing.T) {
+	opts := runserver.NewOptions()
+	require.True(t, opts.MetricsEndpointAuth)
+	opts.EnableSessionsAPI = true
+
+	err := NewRunner().runWithFileDiscovery(t.Context(), opts, nil)
+	require.ErrorContains(t, err, `flag "enable-sessions-api" is not supported in file-discovery mode`)
 }
 
 // TestSessionsAPI_AuthParityWithEndpointsAPI verifies that the sessions API
