@@ -163,7 +163,7 @@ func loadConfig(path string) (*routerConfig, error) {
 	for key, value := range map[string]any{
 		"server.metrics_endpoint_auth":            true,
 		"backend.scheme":                          "http",
-		"backend.timeout":                         60 * time.Second,
+		"backend.timeout":                         300 * time.Second,
 		"backend.max_idle_conns":                  1000,
 		"backend.max_idle_conns_per_host":         100,
 		"backend.idle_conn_timeout":               90 * time.Second,

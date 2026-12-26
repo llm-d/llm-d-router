@@ -293,7 +293,7 @@ Remote generation requires [vLLM v0.35.0](https://github.com/vllm-project/vllm/p
 or later. `/v1/messages` requires a frontend build that includes
 [vllm#64998](https://github.com/vllm-project/vllm/pull/64998).
 
-`gateway.timeout` (60s by default) also limits how long the coordinator waits
+`gateway.timeout` (300s by default) also limits how long the coordinator waits
 for frontend response headers. For non-streaming requests, this includes
 generation time.
 
@@ -1111,7 +1111,7 @@ gateway:              # outbound client to the Inference Gateway
   address: "http://inference-gateway:80"
   max_idle_conns_per_host: 100
   idle_conn_timeout: 90s
-  timeout: 60s
+  timeout: 300s
 
 pipeline:             # connector defaults, force-stream settings + ordered steps
   kv_connector: kv-shared-storage

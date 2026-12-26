@@ -306,7 +306,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.grpc_allowed_methods", []string{})
 	v.SetDefault("gateway.max_idle_conns_per_host", 100)
 	v.SetDefault("gateway.idle_conn_timeout", 90*time.Second)
-	v.SetDefault("gateway.timeout", 60*time.Second)
+	v.SetDefault("gateway.timeout", 300*time.Second)
 	v.SetDefault("gateway.auth_secret_env", "")
 	v.SetDefault("gateway.auth_secret_file", "")
 	v.SetDefault("pipeline.worker_protocol", WorkerProtocolHTTP)

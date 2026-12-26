@@ -173,7 +173,7 @@ gateway:
 
   # timeout is the response-header timeout per outbound request. Body
   # streaming is not bounded by this.
-  timeout: 60s
+  timeout: 300s
 
   # auth_secret_env names an environment variable holding a shared HMAC-SHA256
   # secret used to sign x-llm-d-trusted-caller-auth on outbound pipeline calls.
