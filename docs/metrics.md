@@ -704,6 +704,8 @@ when the producer is created; observations require prefix lookups.
 | `llm_d_epp_prefix_indexer_hit_ratio` | Histogram | `plugin_name`, `plugin_type` | Prefix-match hit ratio. |
 | `llm_d_epp_prefix_indexer_hit_bytes` | Histogram | `plugin_name`, `plugin_type` | Bytes matched per lookup. |
 
+The hit metrics are recorded for the same endpoint as the [prefix cache prediction](#prefix-cache-prediction).
+
 ### Prefix cache prediction
 
 The `approx-prefix-cache-producer` and the `precise-prefix-cache-producer` emit these metrics,
