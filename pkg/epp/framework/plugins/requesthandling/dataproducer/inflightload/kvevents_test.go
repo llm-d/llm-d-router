@@ -1007,6 +1007,50 @@ func TestKVEventPrefillCompletion_SharedClientSessionMultimodalPositions(t *test
 	require.Equal(t, float64(1), pendingWatch(name))
 }
 
+// An intermediate image block stored during chunked prefill is all
+// kvblock.CanonicalMMToken. Under a shared client session it must not complete
+// a watched request, whether that request's prompt is pure text or ends in a
+// text block that has not been stored yet.
+func TestKVEventPrefillCompletion_SharedClientSessionAllMultimodalBlockMatchesNothing(t *testing.T) {
+	t.Parallel()
+	const (
+		name               = "kv-shared-all-mm"
+		placeholder uint32 = 151655
+	)
+	producer := newKVEventsProducer(t, name)
+	ctx := t.Context()
+	prefillText := newEventEndpoint("prefill-text", bylabel.RolePrefill, prefillAddress)
+	prefillMM := newEventEndpoint("prefill-mm", bylabel.RolePrefill, "10.0.0.3")
+	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+	prefillTextID, prefillMMID := fullEndpointName("prefill-text"), fullEndpointName("prefill-mm")
+
+	promptText := seq(0, 200)
+	promptMM := slices.Concat(seq(1000, blockSize), slices.Repeat([]uint32{placeholder}, blockSize), seq(500, blockSize), seq(600, 8))
+	for _, r := range []struct {
+		id      string
+		prompt  []uint32
+		prefill fwksched.Endpoint
+	}{{"req-text", promptText, prefillText}, {"req-mm", promptMM, prefillMM}} {
+		req := newStampedRequest(r.id, r.prompt)
+		req.Body.Payload = fwkrequest.PayloadMap{sessionIDField: "shared"}
+		require.NoError(t, producer.PreRequest(ctx, req, pdResult(r.prefill, decode)))
+	}
+	require.Equal(t, float64(2), pendingWatch(name))
+
+	source := kvevents.EventSource{Endpoint: decodeSource}
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", slices.Repeat([]uint32{kvblock.CanonicalMMToken}, blockSize))))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillTextID), "an all-image block is not req-text's last block")
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillMMID), "an all-image block is not req-mm's last block")
+	require.Equal(t, float64(2), pendingWatch(name))
+
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", promptText[128:192])))
+	require.Zero(t, producer.requestTracker.get(prefillTextID))
+	mmTail := slices.Clone(promptMM[128:192])
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", mmTail)))
+	require.Zero(t, producer.requestTracker.get(prefillMMID), "req-mm's own trailing text block completes it")
+	require.Zero(t, pendingWatch(name))
+}
+
 func TestKVEventPrefillCompletion_GeneratedBlockCompletesHeldPrompt(t *testing.T) {
 	t.Parallel()
 	producer := newKVEventsProducer(t, "kv-generated-block")

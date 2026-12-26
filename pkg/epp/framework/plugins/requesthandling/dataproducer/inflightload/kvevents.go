@@ -103,7 +103,7 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *u
 	// Under a shared stamp, an event reaching back past the prompt's start
 	// stores a longer prompt that ends in the same tokens.
 	if (p.ownStamp || len(tokens) <= end) && eventTokensMatch(p.prompt[end-n:end], tokens[len(tokens)-n:]) &&
-		(lookahead == nil || eventTokensMatch(p.prompt[end:end+1], []uint32{*lookahead})) {
+		(lookahead == nil || *lookahead == p.prompt[end] || *lookahead == kvblock.CanonicalMMToken) {
 		return true
 	}
 	if !p.ownStamp {
@@ -124,17 +124,24 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *u
 // position by position. Engines report multimodal positions as
 // kvblock.CanonicalMMToken (SGLang masks labeled spans to it and pad sentinels
 // clamp to it), while the prompt holds the model's placeholder ids there, so
-// such a position matches any prompt token.
+// such a position matches any prompt token. An event whose tokens are all
+// canonical carries no position that ties it to one prompt, so under a shared
+// stamp it would match every watched request; it matches none.
 func eventTokensMatch(prompt, event []uint32) bool {
 	if len(prompt) != len(event) {
 		return false
 	}
+	matched := false
 	for i, tok := range event {
-		if tok != prompt[i] && tok != kvblock.CanonicalMMToken {
+		if tok == kvblock.CanonicalMMToken {
+			continue
+		}
+		if tok != prompt[i] {
 			return false
 		}
+		matched = true
 	}
-	return true
+	return matched
 }
 
 // prefillWatch indexes pending requests by event endpoint and stamp, and by
