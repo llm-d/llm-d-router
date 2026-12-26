@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -164,7 +165,45 @@ func WaitForEPPToDiscoverPods(cfg *testutils.TestConfig, metricsPort int, poolNa
 func GetPodRequestCount(cfg *testutils.TestConfig, nsName, podName string) int {
 	ginkgo.By("Getting request count from pod: " + podName)
 
-	// Use Kubernetes API proxy to access the metrics endpoint
+	output, err := podMetrics(cfg, nsName, podName)
+	if err != nil {
+		ginkgo.By(fmt.Sprintf("Warning: Could not get metrics from pod %s: %v", podName, err))
+		return -1
+	}
+
+	return parseRequestCountFromMetrics(output)
+}
+
+// GetPodRequestCountByRank returns the request count of each data-parallel
+// rank of a pod that serves its ranks on one port, keyed by the value of
+// rankLabel.
+func GetPodRequestCountByRank(cfg *testutils.TestConfig, nsName, podName, rankLabel string) map[string]int {
+	ginkgo.By("Getting request count by rank from pod: " + podName)
+
+	output, err := podMetrics(cfg, nsName, podName)
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+
+	rankPattern := regexp.MustCompile(rankLabel + `="([^"]*)"`)
+	counts := map[string]int{}
+	for _, line := range strings.Split(output, "\n") {
+		if !strings.HasPrefix(line, "vllm:e2e_request_latency_seconds_count{") || !strings.Contains(line, "food-review") {
+			continue
+		}
+		rank := rankPattern.FindStringSubmatch(line)
+		fields := strings.Fields(line)
+		if rank == nil || len(fields) < 2 {
+			continue
+		}
+		count, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		counts[rank[1]] = int(count)
+	}
+	return counts
+}
+
+// podMetrics reads the metrics of a pod's port 8000 through the Kubernetes
+// API proxy.
+func podMetrics(cfg *testutils.TestConfig, nsName, podName string) (string, error) {
 	output, err := cfg.KubeCli.CoreV1().RESTClient().
 		Get().
 		Namespace(nsName).
@@ -173,12 +212,7 @@ func GetPodRequestCount(cfg *testutils.TestConfig, nsName, podName string) int {
 		SubResource("proxy").
 		Suffix("metrics").
 		DoRaw(cfg.Context)
-	if err != nil {
-		ginkgo.By(fmt.Sprintf("Warning: Could not get metrics from pod %s: %v", podName, err))
-		return -1
-	}
-
-	return parseRequestCountFromMetrics(string(output))
+	return string(output), err
 }
 
 func parseRequestCountFromMetrics(metricsOutput string) int {

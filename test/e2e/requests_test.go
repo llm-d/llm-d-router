@@ -42,6 +42,23 @@ func newOpenAIClient() *openai.Client {
 	return &c
 }
 
+// servedDataParallelRankHeader carries the data-parallel rank that served a
+// response from a simulator started with --data-parallel-single-port.
+const servedDataParallelRankHeader = "x-inference-dp-rank"
+
+// runCompletionServedRank runs a completion and returns the pod and the
+// data-parallel rank that served it.
+func runCompletionServedRank(prompt string) (string, string) {
+	var httpResp *http.Response
+	resp, err := newOpenAIClient().Completions.New(testConfig.Context, openai.CompletionNewParams{
+		Prompt: openai.CompletionNewParamsPromptUnion{OfString: openai.String(prompt)},
+		Model:  simModelName,
+	}, option.WithResponseInto(&httpResp), option.WithRequestTimeout(readyTimeout))
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+	gomega.Expect(resp.Choices).Should(gomega.HaveLen(1))
+	return httpResp.Header.Get("x-inference-pod"), httpResp.Header.Get(servedDataParallelRankHeader)
+}
+
 func extractInferenceHeaders(httpResp *http.Response) (string, string, string) {
 	return httpResp.Header.Get("x-inference-namespace"),
 		httpResp.Header.Get("x-inference-pod"),
