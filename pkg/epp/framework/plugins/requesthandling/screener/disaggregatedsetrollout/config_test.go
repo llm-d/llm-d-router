@@ -21,6 +21,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
 )
@@ -387,4 +390,48 @@ func TestValidate_LocalCoordinationConflictsWithDisableCoordination(t *testing.T
 	cfg.RevisionGating.DisableCoordination = true
 	cfg.RevisionGating.LocalCoordination = true
 	assertValidateError(t, cfg, "revisionGating.localCoordination and revisionGating.disableCoordination are mutually exclusive")
+}
+
+func TestValidate_Sticky(t *testing.T) {
+	cfg := prefixAffinityConfig()
+	cfg.RevisionGating.Affinity.Sticky = &RevisionStickyAffinity{}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default sticky rejected: %v", err)
+	}
+	minimum := prefixAffinityConfig()
+	minimum.RevisionGating.Affinity.Sticky = &RevisionStickyAffinity{IdleTTL: &metav1.Duration{Duration: MinStickyIdleTTL}}
+	if err := minimum.Validate(); err != nil {
+		t.Fatalf("the minimum idleTTL rejected: %v", err)
+	}
+	sticky := cfg.RevisionGating.Affinity.Sticky
+	if sticky.IdleTTL.Duration != DefaultStickyIdleTTL || sticky.MaxSessions != DefaultStickyMaxSessions || sticky.Timeout.Duration != DefaultStickyTimeout {
+		t.Fatalf("sticky defaults not filled in: %+v", sticky)
+	}
+
+	for _, tc := range []struct {
+		sticky RevisionStickyAffinity
+		want   string
+	}{
+		{RevisionStickyAffinity{IdleTTL: &metav1.Duration{Duration: -time.Second}}, "sticky.idleTTL"},
+		{RevisionStickyAffinity{IdleTTL: &metav1.Duration{Duration: 100 * time.Millisecond}}, "sticky.idleTTL"},
+		{RevisionStickyAffinity{IdleTTL: &metav1.Duration{Duration: MinStickyIdleTTL - time.Nanosecond}}, "sticky.idleTTL"},
+		{RevisionStickyAffinity{IdleTTL: &metav1.Duration{Duration: MaxStickyIdleTTL + time.Second}}, "sticky.idleTTL"},
+		{RevisionStickyAffinity{MaxSessions: -1}, "sticky.maxSessions"},
+		{RevisionStickyAffinity{MaxSessions: MaxStickyMaxSessions + 1}, "sticky.maxSessions"},
+		{RevisionStickyAffinity{Timeout: &metav1.Duration{}}, "sticky.timeout"},
+		{RevisionStickyAffinity{Timeout: &metav1.Duration{Duration: 2 * MaxStickyTimeout}}, "sticky.timeout"},
+	} {
+		cfg := prefixAffinityConfig()
+		cfg.RevisionGating.Affinity.Sticky = &tc.sticky
+		assertValidateError(t, cfg, tc.want)
+	}
+
+	cfg = validConfig()
+	cfg.RevisionGating.Affinity = &RevisionAffinity{Sticky: &RevisionStickyAffinity{}}
+	assertValidateError(t, cfg, "revisionGating.affinity.sticky requires revisionGating.affinity.mode")
+
+	cfg = prefixAffinityConfig()
+	cfg.RevisionGating.Mode = GatingModeDisabled
+	cfg.RevisionGating.Affinity.Sticky = &RevisionStickyAffinity{}
+	assertValidateError(t, cfg, "revisionGating.affinity.sticky requires revisionGating.mode")
 }

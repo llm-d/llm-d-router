@@ -128,11 +128,8 @@ entry wins, and --feature-gates entries apply after the config's featureGates.
     {{- fail "selected EPP config already configures dataLayer.discovery.peers; configure it manually or use router.epp.crossReplica" -}}
   {{- end -}}
   {{- $selector := include "llm-d-router.labelSelector" (include "llm-d-router.selectorLabels" $root | fromYaml) -}}
-  {{- $eppFlags := include "llm-d-router.epp.flags" $root | fromYaml -}}
-  {{- $peerParams := dict "selector" $selector "port" (toString $port) "namespace" $root.Release.Namespace -}}
-  {{- if index $eppFlags "ha-enable-leader-election" -}}
-    {{- $_ := set $peerParams "includeNotReady" true -}}
-  {{- end -}}
+  {{- /* A replica is sent state only once it is discovered. A standby is never Ready, and a joining active replica can wait for state before it reports Ready. */ -}}
+  {{- $peerParams := dict "selector" $selector "port" (toString $port) "namespace" $root.Release.Namespace "includeNotReady" true -}}
   {{- $p2pParams := dict "port" (toString $port) "stateTTL" ($p2p.stateTTL | default "2s") "refreshInterval" ($p2p.refreshInterval | default "100ms") -}}
   {{- with $p2p.maxEntriesPerKey -}}
     {{- $_ := set $p2pParams "maxEntriesPerKey" (int64 .) -}}

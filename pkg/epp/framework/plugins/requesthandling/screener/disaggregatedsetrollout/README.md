@@ -431,6 +431,10 @@ request. Do not add it to a scheduling profile.
 | `revisionGating.affinity.prefixCache.producerName` | string | No | | Name of the `PrefixCacheMatchInfo` producer, as in `prefix-cache-scorer`. Empty selects the default producer. |
 | `revisionGating.affinity.prefixCache.minLeadBlocks` | integer | No | `2` | Matched blocks the best revision must hold beyond every other covered revision. |
 | `revisionGating.affinity.prefixCache.shareSlack` | number | No | `0.1` | How far, from `0` to `1`, a revision's recent fraction of selections may run above its share before the cache step stops choosing it. |
+| `revisionGating.affinity.sticky` | object | No | | With `prefix`, keeps each keyed session on its first assigned revision while that revision stays covered; see [Sticky Assignment](#sticky-assignment). Requires `sum` or `max-role`. |
+| `revisionGating.affinity.sticky.idleTTL` | duration | No | `30m` | How long an assignment stays after the last request of its session, from `10s` up to `24h`. A use reaches peers only with the table's next refresh, once a second, and a `p2p-syncer` peer keeps a value 3s after its last refresh by default, so a shorter TTL could expire a busy session on a peer. |
+| `revisionGating.affinity.sticky.maxSessions` | integer | No | `16384` | Assignments one EPP replica holds, up to `32768`. A new session beyond it is served by rendezvous and not stored. |
+| `revisionGating.affinity.sticky.timeout` | duration | No | `50ms` | Bound on the syncer calls that arbitrate a first assignment and any replacement of it, together, up to `1s`. |
 | `revisionGating.trafficSplit.labelKey` | string | No | `disaggregatedset.x-k8s.io/name` | Pod label whose value names a revision's class; by default each DisaggregatedSet is a class. |
 | `revisionGating.trafficSplit.percent` | map | No | | Percent of traffic per class, each within [0, 100], sum at most 100; see [Canary Testing](#canary-testing-traffic-split). |
 | `revisionGating.trafficSplit.takeOver` | boolean | No | `false` | When no unlisted revision is covered and the listed percents sum below 100, let the listed classes serve all traffic. Off: such requests get `503`. |
@@ -597,6 +601,238 @@ sets for the whole rollout.
 Shares apply across distinct keys. A key carrying a large fraction of traffic,
 such as a session identifier shared by many clients, sends all of that traffic
 to one revision. Leave affinity off when a few keys dominate traffic.
+
+### Sticky Assignment
+
+Rendezvous moves a key whenever shares change.
+During a surge, a session that started on the old revision can move to the new
+one on its next turn and lose its KV cache.
+`affinity.sticky` keeps each keyed session on the revision it was first
+assigned while that revision stays covered:
+
+```yaml
+      affinity:
+        mode: prefix
+        sticky:
+          idleTTL: 30m       # optional
+          maxSessions: 16384 # optional, per EPP replica
+          timeout: 50ms      # optional
+```
+
+- A new session gets the rendezvous pick over the covered revisions, so new
+  sessions still follow the shares.
+  A live session keeps its revision through any later share change.
+- Steady state assigns sessions too, so sessions that start before a second
+  revision turns Ready keep the first one.
+- When the assigned revision loses coverage, the session is re-picked once,
+  and it stays on the new pick after the old revision is covered again.
+- A new session whose request matches a `trafficSplit` route is assigned among
+  the revisions of that route's class, and any other new session among the
+  revisions default traffic reaches.
+  While that class has no covered revision, default traffic serves the
+  request and the session is not assigned.
+  An assignment is kept while its revision is covered and either default
+  traffic or some route reaches it.
+- A request whose endpoints or `trafficSplit` route lack the assigned
+  revision, an overflowed request, and a request with a strict revision header
+  are served without changing the assignment.
+  A session that keeps sending requests its assigned class does not serve,
+  because it starts or stops matching a route for good, is therefore served by
+  rendezvous until its assignment ends.
+  Coordination for parallel requests still outranks the assignment.
+- An assignment ends `idleTTL` after the last request of its session on any
+  replica.
+  A replica replaces it only after a further margin of twice the sum of the
+  table's 1s refresh interval and `timeout` (2.1s by default), the time a
+  request on another replica takes to reach it.
+  A request that reaches it later can still be overridden: one whose
+  publication keeps failing, or one whose refreshes start late on both
+  replicas because each publish waits for the next 250ms tick, up to 0.5s past
+  the margin.
+- Replicas whose Pod watches see a rollout change at different times can
+  disagree on which revisions are covered.
+  Each can then re-pick a session the other assigned, so a session can move
+  more than once until their views agree.
+
+#### Storage Contract
+
+Without a CrossReplicaSyncer, each EPP replica keeps its own table.
+With one, replicas share it as follows:
+
+1. **State key.** `disaggregatedset-rollout-sticky:<plugin name>:<hash>`,
+   where the hash covers `scope.labelSelector`, `revisionLabelKey`, and
+   `roleLabelKey`.
+   Deployments sharing a store need different plugin names or selectors.
+2. **Values.** Each replica publishes its table as 64 fixed shard IDs (`00`
+   to `3f`; a key lives in shard `key mod 64`).
+   Keep a `p2p-syncer`'s `maxEntriesPerKey` (default `16384`) at `64` or more:
+   below that, a replica never holds every peer shard at once.
+   Every replica publishes every ID, so the p2p syncer, which accepts only IDs
+   a replica sends itself, receives every peer shard.
+3. **Publishing.** Every 250ms a replica sends the shards holding a new
+   session or a re-pick, and once a second it sends every shard.
+   A request on a known session changes only its last use and waits for the
+   once-a-second refresh.
+   The refresh keeps unchanged shards alive at peers under the syncers'
+   default `stateTTL` of 2s, and reaches peers that joined after a change was
+   sent.
+   The table asks for a state TTL of three refreshes, 3s.
+   `redis-syncer` and `p2p-syncer` keep a shard for the longer of that and
+   their own `stateTTL`.
+   That TTL expires a stopped replica's shards.
+   A shard whose send fails is sent again on the next tick.
+   A replica's publishes run one at a time, so a slow send never overwrites a
+   later send of the same shard.
+4. **Entry.** Revision, generation, assignment time, a random 64-bit ID of
+   the assigning replica, and last use.
+5. **Merge.** Copies idle past `idleTTL` plus the replacement margin above
+   are dropped first, so an expired assignment never wins over a newer one,
+   and a publish does not drop an assignment a decision would still keep.
+   Of the rest, the higher generation wins, then the earlier assignment, then
+   the smaller replica and revision names; last use is the latest of all
+   copies.
+   The merge is order-independent, so replicas converge on the same entry
+   without a linearizable store.
+   Within one replica, decisions on a key are serialized, and every request
+   gets the revision the table stores.
+6. **Adoption.** Each publish copies live peer entries into the local table,
+   so assignments outlive the replica that made them.
+   Adoption does not count as a use, so publishing never keeps an idle
+   session alive.
+   Adoption of a shard waits for the decisions on that shard, so a request
+   never gets a revision that a peer entry replaced while it was decided.
+   Local entries idle past `idleTTL` plus the replacement margin are dropped
+   before peer entries are admitted, peer entries are admitted up to the same
+   age, and when new peer entries do not all fit, the most recently used are
+   kept.
+   A full shard frees the slots of entries idle past `idleTTL` alone.
+7. **Startup.** Publishing starts on the first readiness check or sticky
+   request, after the config loader has set the syncer, and keeps that
+   syncer.
+   The table has loaded the peers' assignments once two refreshes of every
+   shard have succeeded one second apart and a later publish read a snapshot
+   from at least one peer for every shard: `redis-syncer` returns peer shards
+   with each write, and a `p2p-syncer` peer sends this replica its shards when
+   it connects, and on its first refresh after this replica's first one, since
+   shards that arrive before that are dropped.
+   A successful send alone does not load the table, since a `p2p-syncer` send
+   that reaches no peer succeeds too.
+   One peer is enough, and it may be one that is still loading.
+   With `p2p-syncer`, which delivers each peer's shards separately, replicas
+   that join at the same time can therefore report ready before an older
+   replica's shards arrive, and can move its sessions until they do.
+   Until the table loads, a session with a covered assignment already
+   received keeps it, and the request counts as a use, stored locally, so a
+   session in use does not expire while the table loads.
+   Any other session is served by rendezvous, not stored, and counted as
+   `not_loaded`, so a later request gets a peer's assignment instead of a
+   competing one.
+   A load still running 1s after publishing starts is logged once at the
+   default verbosity, the level the table logs slow operations at.
+   A replica cannot tell that no peer exists from a peer it has not reached
+   yet, because neither syncer reports its peer count.
+   So 10s after publishing starts, the Screener reports ready and stores new
+   sessions even if the table has not loaded.
+   A single replica therefore stores sessions from 10s after it starts, and an
+   unreachable store does not keep the EPP out of service.
+   A load that ends that way is logged at the default verbosity.
+   A `p2p-syncer` replica gets shards only from peers that have discovered it,
+   and `k8s-peer-discovery` lists only Ready Pods unless `includeNotReady` is
+   set.
+   Set it on every replica, as the chart does for `p2p`.
+   Without it a joining replica always waits the 10s, then takes traffic
+   before it has the peers' assignments, and can move live sessions until they
+   arrive, about a second later.
+8. **First assignment.** When the syncer shares state with peers and supports
+   `GetOrSet` (`redis-syncer`), a new session's first pick is stored under
+   `<state key>:first` with `coordinationTTL`, so concurrent first requests on
+   different replicas agree.
+   `local-syncer` is not used for it, since it shares nothing and never
+   expires a key.
+   A new session whose shard is full is rejected before the call and leaves
+   no entry behind.
+   When concurrent first requests race for a shard's last slot, the one that
+   finds the shard full after the call may already have created an entry.
+   That entry expires `coordinationTTL` after it was created (180s by
+   default), never changes another session's assignment, and the request is
+   served by rendezvous and counted as full.
+   Concurrent requests for the same session may all reach the call, which
+   arbitrates between them.
+   An assignment the call returns is public, whichever replica made it, so a
+   request ranks it by the merge order above with the assignments in its
+   table and in the peer shards it holds, and uses the highest live one.
+   An assignment idle past `idleTTL` plus the replacement margin above, or no
+   longer covered, is not reused.
+   Its replacement goes through `GetOrSet` too, under a name derived from the
+   rejected assignment, so replicas that reject the same assignment agree on
+   one replacement, which can itself be replaced the same way.
+   The ranking is repeated before each call, so nothing is replaced once a
+   usable assignment has arrived.
+   The calls of one request share `timeout`.
+   When a call fails or `timeout` is spent, the request uses an assignment
+   that has arrived meanwhile, unless one it rejected outranks it, and
+   otherwise stores its local pick.
+   Whether Redis kept the pick is unknown then, so the pick keeps the
+   assignment time it was sent with, and its generation stays above every
+   assignment the request rejected.
+   So with a healthy store, and as long as a revision that lost coverage does
+   not come back, replicas that see the same coverage serve one revision.
+   That needs a `coordinationTTL` longer than the tables take to be exchanged,
+   about a second: once the coordination entry has expired, only the table
+   carries an assignment to another replica.
+   After a failed call, or when a revision is covered again within
+   milliseconds of its loss, they can serve different ones until the next
+   exchange of tables, and the session then moves once on one of them.
+   With `p2p-syncer`, conflicting first picks converge on the earliest within
+   about one publish interval plus delivery, and a turn in that window can
+   land on the other revision.
+9. **Re-pick.** A re-pick after coverage loss is one generation above the
+   entry it replaces, so a delayed copy of the old assignment cannot win.
+   With `redis-syncer` it goes through `GetOrSet` under a name derived from
+   the assignment it replaces, so replicas that re-pick the same assignment
+   agree on one revision.
+   The re-pick stands even if the old revision is covered again before the
+   call returns.
+   `redis-syncer` reads peer shards only when it writes them, so another
+   replica's re-pick reaches a replica by its next refresh, within about a
+   second.
+10. **Bounds.** `maxSessions` is split over the 64 shards, the remainder one
+    each to the first shards, so neither assignment nor adoption holds more
+    than `maxSessions` entries.
+    Below 64, some shards hold none, and their sessions are served by
+    rendezvous.
+    A new session in a full shard, after its idle entries are swept, is served
+    by rendezvous and not stored.
+    A session whose assignment a peer holds, when it is used or picked again
+    on a full shard, takes the slot of the shard's least recently used entry
+    if that entry was used before it, so a session in use there does not
+    expire and a re-pick there does not revert.
+    An entry used no earlier than it is never evicted, and a new session never
+    evicts.
+    An evicted entry lives on at peers that adopted it, and its next request
+    here reuses their copy; with no copy left, it is a new session.
+    An entry encodes to at most 72 bytes with a 20-character revision and 115
+    bytes with a 63-character one.
+    A full publish at the maximum `maxSessions` of 32768, with every entry at
+    its largest encoding, is at most 3,775,360 bytes, under half of
+    `p2p.MaxQueuedBytes`, the p2p syncer's 8 MiB queue per peer.
+    That bound counts encoded shard payloads, not the envelopes the queue
+    charges, and other plugins share the queue.
+    A send the queue drops is not reported to the table, so it is not resent
+    before the next refresh.
+    Bounding the full wire size and reporting drops is left to a follow-up.
+11. **Cost.** `BenchmarkPublishBytesPerPeer` in `stickytable` publishes for
+    60 simulated seconds while each session sends a request every 10s and
+    0.1% of sessions per second are new.
+    It measured these bytes per second sent to each peer with `p2p-syncer`,
+    or to Redis with `redis-syncer`, which also returns every peer's copy:
+    80,010 at 1,000 live sessions, 701,369 at 10,000, and 7,003,229 at 65,536
+    (above the `maxSessions` limit, for scale).
+    Most of it is the once-a-second refresh.
+    When new sessions touch every shard each tick, every shard is sent every
+    250ms, four times the refresh.
+    Size `maxSessions` to the sessions live during a rollout, not to all
+    traffic.
 
 ### Prefix Cache Affinity
 
@@ -782,7 +1018,7 @@ never silently substitutes another revision or crosses revisions.
   path that chose it: `header` (strict revision header), `coordinated`
   (revision already stored under the decision ID), `session` (affinity session
   identifier), `prefix` (affinity conversation prefix), `cache` (prefix cache
-  affinity), `random` (affinity off or nothing to key on), or `single` (only
+  affinity), `sticky` (the session's sticky assignment), `random` (affinity off or nothing to key on), or `single` (only
   one covered revision). Overflowed requests keep the source of their draw. A
   strict header that matches no endpoint is not counted here. The share of
   `session`, `prefix`, and `cache` shows how much traffic revision affinity
@@ -795,6 +1031,14 @@ never silently substitutes another revision or crosses revisions.
   leading revision ran above its share plus `shareSlack`), or
   `missing_match_info` (no covered endpoint carried match info). Log verbosity
   `4` also logs the matched blocks per revision of every lookup.
+
+- `llm_d_epp_disaggregatedset_revision_sticky_total`: sticky assignment
+  events that are not selections, labeled by `outcome`: `full` (a new session
+  not stored because its shard is full), `coordination_error` (a first
+  assignment whose `GetOrSet` failed or timed out), `publish_error` (a
+  publish of the table that failed), or `not_loaded` (a session served by
+  rendezvous, and not stored, before the table loaded the peers'
+  assignments).
 
 The share gauge, the overflow counter, and the selection counter remove a
 revision's series when that revision disappears from the observed Pod set.
