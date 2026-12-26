@@ -23,6 +23,7 @@ RUN_RECORD_SCHEMA_VERSION = 2
 # A target's setup keys are the runner's argument names and types, so a target supplies those arguments.
 TARGET_SETUP_TYPES = {
     "router_config": str,
+    "router_chart": str,
     "perf_job": str,
     "sim_deploy": str,
     "sim_svc": str,
@@ -33,8 +34,17 @@ TARGET_SETUP_TYPES = {
     "router_machine_family": str,
     "epp_log_verbosity": int,
 }
+DEFAULT_ROUTER_CHART = "oci://ghcr.io/llm-d/charts/llm-d-router-standalone"
+# A target that leaves a key out takes the runner default. Default values stay out of
+# the digest, so adding a key keeps the baselines of the targets already recorded.
+TARGET_SETUP_DEFAULTS = {"router_chart": DEFAULT_ROUTER_CHART}
+# The only router.epp.flags entries the llm-d-router-linked chart accepts.
+LINKED_EPP_FLAGS = ("allow-experimental-plugins", "feature-gates")
 TARGET_FILE_KEYS = ("router_config", "perf_job", "sim_deploy", "sim_svc")
 DIGEST_FILE_KEYS = tuple(key for key in TARGET_FILE_KEYS if key != "router_config")
+# Resolved against the repository root like TARGET_FILE_KEYS, but a chart is a
+# directory rather than a file, so its contents are not hashed.
+TARGET_PATH_KEYS = TARGET_FILE_KEYS + ("router_chart",)
 TARGET_SECTIONS = ("setup", "trend")
 
 def run_cmd(cmd, check=True, capture_output=True, text=True):
@@ -136,6 +146,70 @@ def double_memory(mem_str):
         return f"{val * 2}{unit}"
     val = int(mem_str)
     return str(val * 2)
+
+def workload_service(release_name, workload):
+    """The Service name and port the chart exposes for inference."""
+    if workload == "router":
+        return f"{release_name}-router", 8080
+    return f"{release_name}-epp", 80
+
+def workload_label(release_name, workload):
+    """The pod label the chart puts on the deployment that runs the engine."""
+    if workload == "router":
+        return f"llm-d-router-linked={release_name}-router"
+    return f"llm-d-router-gateway={release_name}-epp"
+
+def chart_kind(chart_path):
+    """The chart's router.chartKind, or standalone when the chart is not on disk."""
+    values_path = os.path.join(chart_path, "values.yaml")
+    if not os.path.isfile(values_path):
+        return "standalone"
+    with open(values_path) as f:
+        values = yaml.safe_load(f) or {}
+    router = values.get("router")
+    if not isinstance(router, dict):
+        return "standalone"
+    return str(router.get("chartKind") or "standalone")
+
+def link_overrides(overrides, log_verbosity):
+    """Rewrite EPP Deployment values as the router Deployment values of the linked chart.
+
+    The linked chart runs the Coordinator pipeline and the engine in one process, so it
+    rejects router.proxy, router.epp.replicas, router.epp.resources and every
+    router.epp.flags entry other than allow-experimental-plugins and feature-gates.
+    """
+    router = overrides["router"]
+    router.pop("proxy", None)
+    epp = router.get("epp") or {}
+    linked = {}
+    for key in ("resources", "replicas", "affinity"):
+        if key in epp:
+            linked[key] = epp.pop(key)
+    # The chart deploys cmd/router, so the EPP image of the other charts does not apply.
+    # The tag falls back to EPP_TAG, so one variable still selects the build under test.
+    epp_image = epp.pop("image", None) or {}
+    linked["image"] = {
+        "registry": os.environ.get("ROUTER_REGISTRY", "ghcr.io/llm-d"),
+        "repository": os.environ.get("ROUTER_REPOSITORY", "llm-d-router"),
+        "tag": os.environ.get("ROUTER_TAG", epp_image.get("tag", "main")),
+    }
+    flags = epp.get("flags") or {}
+    if "v" in flags:
+        linked["extraArgs"] = [f"--v={log_verbosity}"]
+    # router.tracing.enabled carries tracing, and cmd/router has no pprof endpoint,
+    # so the profile columns of a linked run stay empty.
+    kept = {
+        name: value
+        for name, value in flags.items()
+        if name in LINKED_EPP_FLAGS
+    }
+    if kept:
+        epp["flags"] = kept
+    else:
+        epp.pop("flags", None)
+    if not epp:
+        router.pop("epp", None)
+    router["linked"] = linked
 
 def deploy_epp(ns, chart_path, chart_version, router_config_path, epp_cpu="2", epp_memory="4Gi", machine_family=None, epp_replicas=1, epp_cpu_limit=None, log_verbosity=EPP_LOG_VERBOSITY):
     print(f"Deploying EPP standalone using Helm chart from: {chart_path} (version: {chart_version})")
@@ -256,6 +330,10 @@ def deploy_epp(ns, chart_path, chart_version, router_config_path, epp_cpu="2", e
             }
         }
         
+    workload = "router" if chart_kind(chart_path) == "linked" else "epp"
+    if workload == "router":
+        link_overrides(overrides, log_verbosity)
+
     temp_overrides_path = f"/tmp/test-overrides-{ns}.yaml"
     with open(temp_overrides_path, "w") as f:
         yaml.safe_dump(overrides, f)
@@ -273,16 +351,17 @@ def deploy_epp(ns, chart_path, chart_version, router_config_path, epp_cpu="2", e
     run_cmd(cmd)
     
     print("Waiting for EPP deployment to become ready...")
-    run_cmd(f"kubectl rollout status deployment/{release_name}-epp -n {ns} --timeout=10m")
+    run_cmd(f"kubectl rollout status deployment/{release_name}-{workload} -n {ns} --timeout=10m")
     proxy_mode = str((guide_router.get("proxy") or {}).get("mode") or "sidecar").lower()
     if proxy_mode == "service":
         print("Waiting for standalone proxy deployment to become ready...")
         run_cmd(f"kubectl rollout status deployment/{release_name}-proxy -n {ns} --timeout=10m")
+    return workload
 
-def get_epp_pod_name(ns, release_name):
+def get_epp_pod_name(ns, release_name, workload="epp"):
     res = run_cmd(f"kubectl get pods -n {ns} -o jsonpath='{{.items[*].metadata.name}}'")
     pods = res.stdout.strip().split()
-    prefix = f"{release_name}-epp"
+    prefix = f"{release_name}-{workload}"
     for pod in pods:
         if pod.startswith(prefix):
             return pod
@@ -531,7 +610,7 @@ def calculate_percentiles(before, after):
     
     return p50 * 1000, p95 * 1000, p99 * 1000  # Convert to milliseconds
 
-def run_benchmark(ns, job_values_path, chart_path, release_name, service_name=None):
+def run_benchmark(ns, job_values_path, chart_path, release_name, service_name=None, service_port=80):
     print(f"Deploying benchmark job in namespace: {ns}")
     
     # Process job values file to point to EPP local Service URL
@@ -540,7 +619,7 @@ def run_benchmark(ns, job_values_path, chart_path, release_name, service_name=No
         
     # Override server url to local namespace service
     target_service = service_name if service_name else f"{release_name}-epp"
-    job_docs["config"]["server"]["base_url"] = f"http://{target_service}:80"
+    job_docs["config"]["server"]["base_url"] = f"http://{target_service}:{service_port}"
     job_docs["token"]["hfSecret"]["name"] = "hf-secret"
     job_docs["token"]["hfSecret"]["key"] = "token"
     job_docs["job"]["serviceAccountName"] = "inference-perf-sa"
@@ -795,6 +874,10 @@ def write_results_to_markdown_folder(results_dir, test_name, run_time, ns, route
             
             f.write(f"| {run_time} | {ns} | {config_link} | {job_link} | {mf_str} | {sim_replicas} | {epp_images} | {container} | {idle_cpu} | {idle_mem} | {peak_cpu} | {peak_mem} | {p50:.2f} | {p95:.2f} | {p99:.2f} | {cpu_link} | {mem_link} | {status} |\n")
 
+def is_chart_reference(value):
+    """A chart named by registry reference rather than by path."""
+    return "://" in str(value)
+
 def repo_relative_path(path, repo_root):
     # Paths are compared across runs, so absolute workspace paths must not leak in.
     absolute = os.path.abspath(path)
@@ -827,15 +910,19 @@ def load_target(target_path):
 
 def apply_target(args, target_path, repo_root):
     for key, value in (load_target(target_path).get("setup") or {}).items():
-        if key in TARGET_FILE_KEYS:
+        if key in TARGET_PATH_KEYS and not is_chart_reference(value):
             value = os.path.join(repo_root, value)
         setattr(args, key, value)
     args.test_name = target_id(target_path)
 
 def target_setup(args, repo_root):
-    setup = {key: getattr(args, key) for key in TARGET_SETUP_TYPES}
-    for key in TARGET_FILE_KEYS:
-        setup[key] = repo_relative_path(setup[key], repo_root)
+    setup = {
+        key: getattr(args, key, TARGET_SETUP_DEFAULTS.get(key))
+        for key in TARGET_SETUP_TYPES
+    }
+    for key in TARGET_PATH_KEYS:
+        if key in setup and not is_chart_reference(setup[key]):
+            setup[key] = repo_relative_path(setup[key], repo_root)
     return setup
 
 def file_sha256(path):
@@ -845,7 +932,12 @@ def file_sha256(path):
 def target_digest(setup, repo_root):
     # Hashing the referenced files catches edits made in place under an unchanged path.
     files = {key: file_sha256(os.path.join(repo_root, setup[key])) for key in DIGEST_FILE_KEYS}
-    canonical = json.dumps({"setup": setup, "files": files}, sort_keys=True)
+    digested = {
+        key: value
+        for key, value in setup.items()
+        if TARGET_SETUP_DEFAULTS.get(key, object()) != value
+    }
+    canonical = json.dumps({"setup": digested, "files": files}, sort_keys=True)
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 def build_target(args, repo_root):
@@ -1035,7 +1127,7 @@ def main():
     # Resolve relative defaults
     default_sim_deploy = os.path.join(script_dir, "config", "llm-d-sim-deployment.yaml")
     default_sim_svc = os.path.join(script_dir, "config", "llm-d-sim-service.yaml")
-    default_router_chart = "oci://ghcr.io/llm-d/charts/llm-d-router-standalone"
+    default_router_chart = DEFAULT_ROUTER_CHART
     default_perf_chart = os.path.abspath(os.path.join(script_dir, "..", "..", "..", "..", "inference-perf", "deploy", "inference-perf"))
     default_perf_job = os.path.join(script_dir, "config", "shared_prefix_job1.yaml")
     default_results_dir = os.path.abspath(os.path.join(script_dir, "results"))
@@ -1122,7 +1214,7 @@ def main():
         release_name = os.path.splitext(os.path.basename(args.router_config))[0]
 
         # Step 4: Deploy EPP Standalone Router
-        deploy_epp(
+        workload = deploy_epp(
             ns, 
             args.router_chart, 
             args.router_chart_version,
@@ -1135,12 +1227,12 @@ def main():
         )
 
         # Get EPP pod details
-        pod_name = get_epp_pod_name(ns, release_name)
+        pod_name = get_epp_pod_name(ns, release_name, workload)
         print(f"EPP Pod name: {pod_name}")
         images = get_container_images(ns, pod_name)
         print(f"EPP Container images: {images}")
         image_ids = get_container_image_ids(ns, pod_name)
-        epp_label = f"llm-d-router-gateway={release_name}-epp"
+        epp_label = workload_label(release_name, workload)
 
         # Step 5: Measure Idle Performance
         print("Measuring idle resource usage (waiting up to 5m for metrics-server)...")
@@ -1188,7 +1280,13 @@ def main():
 
         job_pod_name = None
         try:
-            job_pod_name = run_benchmark(ns, args.perf_job, args.perf_chart, release_name)
+            job_pod_name = run_benchmark(
+                ns,
+                args.perf_job,
+                args.perf_chart,
+                release_name,
+                *workload_service(release_name, workload),
+            )
         finally:
             stop_monitoring = True
             monitoring_thread.join()

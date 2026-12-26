@@ -1,0 +1,13 @@
+# Endpoints of the two engines, for the file-discovery plugin. The role labels
+# are what prefill-filter and decode-filter select on.
+endpoints:
+  - name: prefill-0
+    address: 127.0.0.1
+    port: "8001"
+    labels:
+      llm-d.ai/role: prefill
+  - name: decode-0
+    address: 127.0.0.1
+    port: "8002"
+    labels:
+      llm-d.ai/role: decode
