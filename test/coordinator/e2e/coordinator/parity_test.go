@@ -23,6 +23,7 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
@@ -89,6 +90,39 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 			gomega.Expect(fetchDeploymentLogs(nsName, "vllm-d", "vllm")).To(
 				gomega.ContainSubstring("body="+strconv.Quote(string(body))),
 				"decode worker did not receive the client body unchanged")
+		})
+
+		ginkgo.It("routes only to the matching decode pod without an InferencePool", func() {
+			if gatewayKind != gatewayRouter {
+				ginkgo.Skip("selector-only discovery requires E2E_GATEWAY=" + gatewayRouter)
+			}
+
+			nsName := getNamespace()
+			// Only patch pods from a Deployment this spec created.
+			docs := modelServerDocs(nsName, 0, 0, 2, decodeArgsLogHTTP)
+			podsInDeploymentsReady(nsName, createOwned(nsName, docs, &specWorkload))
+			workers := listRolePods(decodeSelector)
+			gomega.Expect(workers).To(gomega.HaveLen(2))
+			for i, color := range []string{"blue", "green"} {
+				pod := &workers[i]
+				patch := client.MergeFrom(pod.DeepCopy())
+				pod.Labels["backend"] = color
+				gomega.Expect(testConfig.K8sClient.Patch(testConfig.Context, pod, patch)).To(gomega.Succeed())
+			}
+			blue, green := workers[0].Name, workers[1].Name
+
+			podsInDeploymentsReady(nsName, createRouter(nsName, routerConfigSelector))
+			waitForCoordinatorReady()
+			waitForRouterEndpoint(blue)
+
+			status, raw, reqID := postToGateway(reqcommon.PathChatCompletions, textChatBody())
+			gomega.Expect(status).To(gomega.Equal(http.StatusOK), "router returned non-200: body=%s", raw)
+			gomega.Expect(raw).NotTo(gomega.BeEmpty())
+
+			gomega.Expect(testutils.PodLogs(testConfig, nsName, blue)).To(gomega.ContainSubstring(reqID),
+				"matching pod %s did not receive the request", blue)
+			gomega.Expect(testutils.PodLogs(testConfig, nsName, green)).NotTo(gomega.ContainSubstring(reqcommon.PathChatCompletions),
+				"nonmatching pod %s received a chat completion", green)
 		})
 	}))
 })

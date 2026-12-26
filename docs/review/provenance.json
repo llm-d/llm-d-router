@@ -305,7 +305,7 @@
         "pkg/coordinator/config/**",
         "config/charts/**"
       ],
-      "consequence": "Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, and uncoordinated default changes break llm-d/llm-d main guides.",
+      "consequence": "Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, and uncoordinated default changes break llm-d/llm-d main guides.",
       "observed_prs": 73,
       "examples": [
         {

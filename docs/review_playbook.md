@@ -116,9 +116,9 @@ Release deprecation policy, plugin graduation tiers and frozen Stable v1 fixture
 
 ### N+2 deprecation for shipped surfaces and zero shims for unshipped surfaces
 
-When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), migrate configs and new tests to `llm-d.ai/v1`, pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
+When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
 
-- **Why it matters:** Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, and uncoordinated default changes break llm-d/llm-d main guides.
+- **Why it matters:** Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, and uncoordinated default changes break llm-d/llm-d main guides.
 - **Reviewers accept:** Failing closed behind an opt-in flag for a shipped security exposure ([#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4516280144), [#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4614940274)).
 - **Settled decisions:** [Two-release deprecation shims required even during pre-1.0 config refactors](review/decisions/two_release_deprecation_shims_for_pre_v1_config.md), [Delete stranded deprecation helpers in the removal pull request](review/decisions/delete_stranded_deprecation_helpers_immediately.md).
 - **Examples:** Observed in 73 PRs: [#4676](https://github.com/llm-d/llm-d-router/pull/4676#discussion_r4810159731), [#4583](https://github.com/llm-d/llm-d-router/pull/4583#discussion_r4744035343), [#3535](https://github.com/llm-d/llm-d-router/pull/3535#discussion_r4427213643)

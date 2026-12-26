@@ -329,9 +329,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// Producers may hold per-request state between RequestHeader or Produce and
 	// PreRequest, where they normally release it. Release it here for every path
 	// that leaves HandleRequest before prepareRequest succeeds, including a
-	// RequestHeader error, a flow-control rejection, no endpoint candidates,
-	// screeners eliminating every candidate, an Admitter denial, a scheduler
-	// error, or a prepareRequest failure even after PreRequest plugins ran.
+	// RequestHeader error, a flow-control rejection, no endpoint candidates, a
+	// producer panic, screeners eliminating every candidate, an Admitter denial,
+	// a scheduler error, or a prepareRequest failure even after PreRequest
+	// plugins ran.
 	reachedPreRequest := false
 	defer func() {
 		if !reachedPreRequest {
@@ -470,7 +471,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	missingKeys := map[string]struct{}{}
 	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
 		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
+		var panicked *producerPanicError
+		if errors.As(err, &panicked) {
+			return reqCtx, panicked.err
+		}
+		// Don't fail the request if DataProducer plugins return an error.
 		logger.Error(err, "failed to prepare request handling data")
 	}
 	snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
@@ -484,7 +489,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// Prepare per request data by running DataProducer plugins.
 	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
 		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
+		var panicked *producerPanicError
+		if errors.As(err, &panicked) {
+			return reqCtx, panicked.err
+		}
+		// Don't fail the request if DataProducer plugins return an error.
 		logger.Error(err, "failed to prepare per request data")
 	}
 
@@ -1717,6 +1726,7 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 	// budget of the others. A failed producer does not stop the ones after it;
 	// only producers that require a key it would have produced are skipped, and
 	// their own keys count as missing in turn. The errors are returned joined.
+	// A producer that panicked fails the request, so its error is returned at once.
 	// Once the request's context is done, no further producer is started.
 	var errs []error
 	logger := log.FromContext(ctx)
@@ -1737,6 +1747,10 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 			continue
 		}
 		if err := dataProducerPluginsWithTimeout(ctx, logger, extensionPoint, producerTimeout(p), &scopeBuf, []fwkrh.DataProducer{p}, request, endpoints); err != nil {
+			var panicked *producerPanicError
+			if errors.As(err, &panicked) {
+				return err
+			}
 			errs = append(errs, err)
 			if ctx.Err() != nil {
 				break

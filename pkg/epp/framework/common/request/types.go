@@ -145,13 +145,13 @@ type InferenceRequestBody struct {
 	RawBody []byte `json:"-"`
 	// RenderRequest bypasses token production while retaining model routing.
 	RenderRequest bool `json:"-"`
-	// TokenizedRequest contains parser-derived tokenization results when available.
-	// It is nil when the request was not already tokenized.
-	TokenizedRequest *TokenizedRequest `json:"-"`
-
 	// Stream indicates whether the request specifies a streaming response (e.g., via a stream field).
 	// This typically implies the model server's response will be streamed.
 	Stream bool `json:"-"`
+
+	// TokenizedRequest contains parser-derived tokenization results when available.
+	// It is nil when the request was not already tokenized.
+	TokenizedRequest *TokenizedRequest `json:"-"`
 
 	// MaxOutputTokens is the client-requested cap on generated output tokens,
 	// normalized across APIs (OpenAI max_tokens / max_completion_tokens, Anthropic
@@ -159,6 +159,10 @@ type InferenceRequestBody struct {
 	// It is nil when the client did not specify a cap. Consumers such as output
 	// token estimators use it as an upper bound. Derived, not round-tripped.
 	MaxOutputTokens *int64 `json:"-"`
+
+	// OutputChoiceCount is the number of parallel chat completions. Zero
+	// means a single completion. MaxOutputTokens applies to each choice.
+	OutputChoiceCount int `json:"-"`
 
 	// Model is the incoming client-facing model name extracted by the parser, empty
 	// if absent. Not round-tripped; the forwarded model lives in Payload.
@@ -217,10 +221,11 @@ func (b *InferenceRequestBody) MutatePayloadMap(fn func(PayloadMap)) {
 // left out unless it is added here.
 func (b *InferenceRequestBody) ResponsePhaseView() *InferenceRequestBody {
 	return &InferenceRequestBody{
-		TokenizedRequest: b.TokenizedRequest,
-		Stream:           b.Stream,
-		MaxOutputTokens:  b.MaxOutputTokens,
-		Model:            b.Model,
+		TokenizedRequest:  b.TokenizedRequest,
+		Stream:            b.Stream,
+		MaxOutputTokens:   b.MaxOutputTokens,
+		OutputChoiceCount: b.OutputChoiceCount,
+		Model:             b.Model,
 	}
 }
 
@@ -742,7 +747,7 @@ func (e *EmbeddingsRequest) UnmarshalJSON(data []byte) error {
 		embeddingsRequest
 		Input json.RawMessage `json:"input"`
 	}
-	if err := json.Unmarshal(data, &req); err != nil {
+	if err := UnmarshalExactCase(data, &req); err != nil {
 		return err
 	}
 	*e = EmbeddingsRequest(req.embeddingsRequest)
@@ -775,7 +780,7 @@ func (m *EmbeddingsMessages) UnmarshalJSON(data []byte) error {
 	}
 	if len(first) > 0 && first[0] == '[' {
 		var batch [][]Message
-		if err := json.Unmarshal(data, &batch); err != nil {
+		if err := UnmarshalExactCase(data, &batch); err != nil {
 			return err
 		}
 		for i, conversation := range batch {
@@ -787,7 +792,7 @@ func (m *EmbeddingsMessages) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	var conversation []Message
-	if err := json.Unmarshal(data, &conversation); err != nil {
+	if err := UnmarshalExactCase(data, &conversation); err != nil {
 		return err
 	}
 	*m = nil
@@ -878,7 +883,7 @@ func (i *ImagesGenerationsRequest) UnmarshalJSON(data []byte) error {
 		Resolution json.RawMessage `json:"resolution"`
 		Layers     json.RawMessage `json:"layers"`
 	}{imageRequest: (*imageRequest)(i)}
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := UnmarshalExactCase(data, &aux); err != nil {
 		return err
 	}
 	i.Resolution = optionalInt64(aux.Resolution)
@@ -1110,7 +1115,7 @@ func (r *GenerateRequest) String() string {
 
 func (r *GenerateRequest) UnmarshalJSON(data []byte) error {
 	var raw generateRequestFastWire
-	err := json.Unmarshal(data, &raw)
+	err := UnmarshalExactCase(data, &raw)
 	if err == nil && raw.TokenIDs.Seen {
 		r.CacheSalt = raw.CacheSalt
 		r.TokenIDs = raw.TokenIDs.Values
@@ -1135,7 +1140,7 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 		CacheSalt string        `json:"cache_salt,omitempty"`
 		Features  *wireFeatures `json:"features,omitempty"`
 	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := UnmarshalExactCase(data, &raw); err != nil {
 		return err
 	}
 	r.CacheSalt = raw.CacheSalt

@@ -54,6 +54,8 @@ type routerConfig struct {
 	// /debug/scheduling/recent. Zero history disables it.
 	decisionsHistory      int
 	decisionsTopEndpoints int
+	// schedulingCapture serves the scheduling capture endpoints.
+	schedulingCapture bool
 }
 
 // routerServerConfig holds the server keys that cmd/router adds to the
@@ -68,6 +70,11 @@ type routerServerConfig struct {
 	// Coordinator holds the server keys that config.Load reads.
 	Coordinator map[string]any `mapstructure:",remain"`
 }
+
+// defaultBackendIdleConnTimeout is below vLLM's default HTTP keep-alive timeout
+// (VLLM_HTTP_TIMEOUT_KEEP_ALIVE, 5s), so the router closes an idle connection
+// before the pod closes it under a request.
+const defaultBackendIdleConnTimeout = 4 * time.Second
 
 // backendConfig configures the transport from cmd/router to the worker pods.
 type backendConfig struct {
@@ -108,6 +115,7 @@ type eppConfig struct {
 	FairnessIDMetricLabelLimit       int           `mapstructure:"fairness_id_metric_label_limit"`
 	SchedulingDecisionsHistory       int           `mapstructure:"scheduling_decisions_history"`
 	SchedulingDecisionsTopEndpoints  int           `mapstructure:"scheduling_decisions_top_endpoints"`
+	EnableSchedulingCapture          bool          `mapstructure:"enable_scheduling_capture"`
 }
 
 type routerFile struct {
@@ -166,7 +174,7 @@ func loadConfig(path string) (*routerConfig, error) {
 		"backend.timeout":                         60 * time.Second,
 		"backend.max_idle_conns":                  1000,
 		"backend.max_idle_conns_per_host":         100,
-		"backend.idle_conn_timeout":               90 * time.Second,
+		"backend.idle_conn_timeout":               defaultBackendIdleConnTimeout,
 		"epp.refresh_metrics_interval":            def.RefreshMetricsInterval,
 		"epp.refresh_prometheus_metrics_interval": def.RefreshPrometheusMetricsInterval,
 		"epp.metrics_staleness_threshold":         def.MetricsStalenessThreshold,
@@ -229,6 +237,10 @@ func loadConfig(path string) (*routerConfig, error) {
 	if file.EPP.SchedulingDecisionsHistory > 0 && file.EPP.SchedulingDecisionsTopEndpoints < 1 {
 		return nil, fmt.Errorf("epp.scheduling_decisions_top_endpoints must be at least 1, got %d", file.EPP.SchedulingDecisionsTopEndpoints)
 	}
+	// The capture endpoints start and stop captures and serve request IDs.
+	if file.EPP.EnableSchedulingCapture && !file.Server.MetricsEndpointAuth {
+		return nil, errors.New("epp.enable_scheduling_capture requires server.metrics_endpoint_auth")
+	}
 
 	return &routerConfig{
 		coordinator:           coord,
@@ -237,6 +249,7 @@ func loadConfig(path string) (*routerConfig, error) {
 		engine:                eng,
 		decisionsHistory:      file.EPP.SchedulingDecisionsHistory,
 		decisionsTopEndpoints: file.EPP.SchedulingDecisionsTopEndpoints,
+		schedulingCapture:     file.EPP.EnableSchedulingCapture,
 	}, nil
 }
 
@@ -266,7 +279,7 @@ func (e eppConfig) engineConfig(def engine.Config) (engine.Config, error) {
 		cfg.EndpointSelector = selector
 	}
 	if e.EndpointTargetPorts != nil {
-		cfg.EndpointTargetPorts = e.EndpointTargetPorts
+		cfg.EndpointTargetPorts = engine.RemoveDuplicatePorts(e.EndpointTargetPorts)
 	}
 	cfg.DataParallelStartRankLabel = e.DataParallelStartRankLabel
 	cfg.DisableEndpointSubsetFilter = e.DisableEndpointSubsetFilter

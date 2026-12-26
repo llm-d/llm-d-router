@@ -79,11 +79,12 @@ func TestLoadConfig_Defaults(t *testing.T) {
 		Timeout:             60 * time.Second,
 		MaxIdleConns:        1000,
 		MaxIdleConnsPerHost: 100,
-		IdleConnTimeout:     90 * time.Second,
+		IdleConnTimeout:     4 * time.Second,
 	}, cfg.backend)
 	assert.Equal(t, routerServerConfig{MetricsEndpointAuth: true}, cfg.server)
 	assert.Equal(t, 0, cfg.decisionsHistory)
 	assert.Equal(t, 5, cfg.decisionsTopEndpoints)
+	assert.False(t, cfg.schedulingCapture)
 
 	def := engine.DefaultConfig()
 	assert.Equal(t, "pool", cfg.engine.PoolName)
@@ -171,6 +172,17 @@ func configKeys(structType reflect.Type) []string {
 		}
 	}
 	return keys
+}
+
+func TestLoadConfig_RemovesDuplicateTargetPorts(t *testing.T) {
+	cfg, err := loadConfig(writeConfig(t, `
+epp:
+  config_text: "{}"
+  endpoint_selector: app=vllm
+  endpoint_target_ports: [8001, 8000, 8001]
+`))
+	require.NoError(t, err)
+	assert.Equal(t, []int{8001, 8000}, cfg.engine.EndpointTargetPorts)
 }
 
 // Keys without a default need an env binding, or Unmarshal skips them.
@@ -397,6 +409,11 @@ func TestLoadConfig_Errors(t *testing.T) {
 			name: "negative_decision_history",
 			body: eppBlock + "  scheduling_decisions_history: -1\n",
 			want: "epp.scheduling_decisions_history",
+		},
+		{
+			name: "scheduling_capture_without_auth",
+			body: "server:\n  metrics_endpoint_auth: false\n" + eppBlock + "  enable_scheduling_capture: true\n",
+			want: "epp.enable_scheduling_capture requires server.metrics_endpoint_auth",
 		},
 		{
 			name: "bad_endpoint_selector",

@@ -235,22 +235,13 @@ func deployPipeline(nsName string, d pipelineDeployment) map[string][]string {
 	var workloads []string
 	if gatewayKind == gatewayRouter {
 		workloads = createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)
-		workloads = append(workloads, createRouter(nsName, d.coordinatorConfig)...)
+		workloads = append(workloads, createRouter(nsName, routerConfigFor(d.coordinatorConfig))...)
 	} else {
 		workloads = createEndPointPickers(nsName)
 		workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)...)
 		workloads = append(workloads, createCoordinator(nsName, d.coordinatorConfig)...)
 	}
 	podsInDeploymentsReady(nsName, workloads)
-
-	// The router exposes no phase routes.
-	if gatewayKind != gatewayRouter {
-		waitForPhaseRoutesReady()
-	} else if session := forwardGateway(nsName); session != nil {
-		// A port-forward binds to the pod it resolves at start, and the router
-		// pod lives for one spec.
-		ginkgo.DeferCleanup(stopPortForward, session)
-	}
 	waitForCoordinatorReady()
 
 	rolePods := map[string][]string{

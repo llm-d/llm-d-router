@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 )
 
@@ -444,18 +444,22 @@ func TestImportWorker_SkipsEndpointReplacedDuringSetBatch(t *testing.T) {
 }
 
 func TestCrossReplicaPublisher_NoReaderKeepsRequestPathMerge(t *testing.T) {
-	importer := newRecordingImporter(nil)
-	pub := newCrossReplicaPublisher(&fakeSyncer{}, extractorMapWith(importer), time.Millisecond, time.Second)
-	require.Nil(t, pub.importers[0])
-	require.Equal(t, []string{importer.TypedName().String()}, pub.importersWithoutReader)
+	merged, unmerged := newRecordingImporter(nil), newRecordingImporter(nil)
+	merged.key, merged.attribute = "merged", fwkplugin.NewDataKey("merged", "merged")
+	unmerged.key = "unmerged"
+	pub := newCrossReplicaPublisher(&fakeSyncer{}, extractorMapWith(merged, unmerged), time.Millisecond, time.Second)
+	require.Equal(t, []*importWorker{nil, nil}, pub.importers)
 
-	var logs strings.Builder
-	logger := funcr.New(func(prefix, args string) { logs.WriteString(args + "\n") }, funcr.Options{})
+	var logs []string
+	logger := funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{})
 	ctx, cancel := context.WithCancel(log.IntoContext(context.Background(), logger))
 	pub.start(ctx)
 	cancel()
-	require.Contains(t, logs.String(), "does not implement CrossReplicaPeerReader")
-	require.Contains(t, logs.String(), importer.TypedName().String())
+	require.Len(t, logs, 2)
+	require.Contains(t, logs[0], "merged on the request path because the syncer does not implement CrossReplicaPeerReader")
+	require.Contains(t, logs[0], merged.TypedName().String())
+	require.Contains(t, logs[1], "not imported because the syncer does not implement CrossReplicaPeerReader")
+	require.Contains(t, logs[1], unmerged.TypedName().String())
 }
 
 func TestReleaseEndpointBlocksSameIDRegistrationUntilDeleteDispatched(t *testing.T) {

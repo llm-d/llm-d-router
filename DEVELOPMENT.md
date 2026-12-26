@@ -59,6 +59,7 @@ A real Kubernetes cluster setup is covered later for shared or production-like t
 ## Requirements
 
 - [Make] `v4`+
+- Bash `v4`+
 - [Golang] `v1.25`+
 - [Docker] (or [Podman])
 - [Kubernetes in Docker (KIND)]

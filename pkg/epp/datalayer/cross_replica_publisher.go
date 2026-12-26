@@ -56,6 +56,9 @@ type crossReplicaPublisher struct {
 	// importersWithoutReader names importing contributors left on request-path
 	// merging because the syncer does not implement CrossReplicaPeerReader.
 	importersWithoutReader []string
+	// importersWithoutAttribute names those that have no attribute to merge peer
+	// state into either, so peer state never reaches them.
+	importersWithoutAttribute []string
 
 	// mu guards endpoints, gens and draining, and orders syncer writes with
 	// endpoint removal.
@@ -91,9 +94,7 @@ func newCrossReplicaPublisher(syncer fwkdl.CrossReplicaSyncer, extractors *extra
 	if len(contributors) == 0 {
 		return nil
 	}
-	if interval <= 0 {
-		interval = defaultCrossReplicaSyncInterval
-	}
+	interval = effectiveSyncInterval(interval)
 	if publishTimeout <= 0 {
 		publishTimeout = defaultCrossReplicaPublishTimeout
 	}
@@ -115,6 +116,8 @@ func newCrossReplicaPublisher(syncer fwkdl.CrossReplicaSyncer, extractors *extra
 		case !ok:
 		case hasReader:
 			p.importers[i] = newImportWorker(c.CrossReplicaState(), importer, reader, interval)
+		case c.CrossReplicaState().AttributeKey == (fwkplugin.DataKey{}):
+			p.importersWithoutAttribute = append(p.importersWithoutAttribute, names[i])
 		default:
 			p.importersWithoutReader = append(p.importersWithoutReader, names[i])
 		}
@@ -126,6 +129,9 @@ func (p *crossReplicaPublisher) start(ctx context.Context) {
 	logger := log.FromContext(ctx)
 	for _, name := range p.importersWithoutReader {
 		logger.Info("peer state is merged on the request path because the syncer does not implement CrossReplicaPeerReader", "contributor", name)
+	}
+	for _, name := range p.importersWithoutAttribute {
+		logger.Info("peer state is not imported because the syncer does not implement CrossReplicaPeerReader", "contributor", name)
 	}
 	for _, w := range p.importers {
 		if w != nil {
@@ -430,7 +436,7 @@ func (p *crossReplicaPublisher) handleEndpointEvent(ctx context.Context, event f
 		return
 	}
 	spec := contributor.CrossReplicaState()
-	if spec.SyncDisabled {
+	if spec.SyncDisabled || spec.AttributeKey == (fwkplugin.DataKey{}) {
 		return
 	}
 	if event.Type != fwkdl.EventAddOrUpdate {
