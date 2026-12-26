@@ -1799,11 +1799,11 @@ rh_expect_no_key() {
     exit 1
   fi
 }
+# Usage: rh_expect_fail <message> <helm args...>
 rh_expect_fail() {
-  if rh_render "$@" >/dev/null 2>&1; then
-    echo "${chart}: expected a render failure for $*"
-    exit 1
-  fi
+  local message="$1"
+  shift
+  expect_reject "${chart}" "${message}" --set router.modelServers.matchLabels.app=llm-instance-gateway "$@"
 }
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   rh_out="${TEMP_DIR}/${chart}-request-handler-render.yaml"
@@ -1839,16 +1839,19 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     rh_expect default-plugins.yaml bodyFieldsSanitizationPolicy "\"${rh_policy}\""
   done
   for rh_policy in trust TrustCaller true false 0; do
-    rh_expect_fail --set "router.epp.bodyFieldsSanitizationPolicy=${rh_policy}"
+    rh_expect_fail "router.epp.bodyFieldsSanitizationPolicy must be one of" \
+      --set "router.epp.bodyFieldsSanitizationPolicy=${rh_policy}"
   done
   for rh_method in vllm.Control/GetModelInfo /vllm.Control /vllm.Control/ /vllm.Control/GetModelInfo/x '/vllm.Control/Get ModelInfo' '/vllm.Control/GetModelInfo?x=1' '/vllm.Control/Get\nModelInfo' '/vllm.Control/Get\tModelInfo'; do
-    rh_expect_fail --set-json "router.epp.grpcAllowedMethods=[\"${rh_method}\"]"
+    rh_expect_fail "router.epp.grpcAllowedMethods entries must have the form /package.Service/Method" \
+      --set-json "router.epp.grpcAllowedMethods=[\"${rh_method}\"]"
   done
   if ! rh_render --set router.epp.grpcAllowedMethods=/vllm.Control/GetModelInfo 2>&1 | grep -q "must be a list"; then
     echo "${chart}: expected a list type error for string grpcAllowedMethods"
     exit 1
   fi
-  rh_expect_fail --set-json 'router.epp.grpcAllowedMethods={"a":"/vllm.Control/GetModelInfo"}'
+  rh_expect_fail "router.epp.grpcAllowedMethods must be a list" \
+    --set-json 'router.epp.grpcAllowedMethods={"a":"/vllm.Control/GetModelInfo"}'
 
   # Selecting the built-in payload-agnostic.yaml accepts the values; custom configs fail.
   rh_render "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml > "${rh_out}" || exit 1
@@ -1857,12 +1860,13 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
 
   # The values edit the built-in configs. A selected config that the chart does
   # not write would ignore them, so the render fails.
-  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfigFile=custom-plugins.yaml \
+  rh_custom_config_error="apply to the built-in EPP configs only"
+  rh_expect_fail "${rh_custom_config_error}" "${rh_values[@]}" --set router.epp.pluginsConfigFile=custom-plugins.yaml \
     --set-string 'router.epp.pluginsCustomConfig.custom-plugins\.yaml=apiVersion: llm-d.ai/v1'
-  rh_expect_fail "${rh_values[@]}" --set-string 'router.epp.pluginsCustomConfig.default-plugins\.yaml=apiVersion: llm-d.ai/v1'
-  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
+  rh_expect_fail "${rh_custom_config_error}" "${rh_values[@]}" --set-string 'router.epp.pluginsCustomConfig.default-plugins\.yaml=apiVersion: llm-d.ai/v1'
+  rh_expect_fail "${rh_custom_config_error}" "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
     --set-string 'router.epp.pluginsCustomConfig.payload-agnostic\.yaml=apiVersion: llm-d.ai/v1'
-  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfig.kind=EndpointPickerConfig
+  rh_expect_fail "${rh_custom_config_error}" "${rh_values[@]}" --set router.epp.pluginsConfig.kind=EndpointPickerConfig
 done
 
 echo "Verifying GOMEMLIMIT follows router.epp.resources.limits.memory..."
@@ -2452,20 +2456,21 @@ fi
 echo "Verifying standalone proxy autoscaling (HPA) rendering and validations..."
 proxy_hpa_out="${TEMP_DIR}/proxy-hpa-render.yaml"
 proxy_hpa_deploy="${TEMP_DIR}/proxy-hpa-deployment.yaml"
+proxy_hpa_args=(--set router.modelServers.matchLabels.app=test-app --set router.inferencePool.create=false
+  --set router.proxy.mode=service --set router.proxy.autoscaling.enabled=true)
 render_proxy() {
-  "${HELM}" template proxy-hpa "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
-    --set router.modelServers.matchLabels.app=test-app \
-    --set router.inferencePool.create=false \
-    --set router.proxy.mode=service \
-    --set router.proxy.autoscaling.enabled=true "$@"
+  "${HELM}" template proxy-hpa "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" "${proxy_hpa_args[@]}" "$@"
 }
 render_proxy_ok() {
   render_proxy "$@" > "${proxy_hpa_out}" || { echo "llm-d-router-standalone: proxy render failed: $*"; exit 1; }
   awk 'BEGIN{RS="---"} (/\nkind: Deployment/ || /^kind: Deployment/) && /name: proxy-hpa-proxy/ {print}' "${proxy_hpa_out}" > "${proxy_hpa_deploy}"
   [ -s "${proxy_hpa_deploy}" ] || { echo "llm-d-router-standalone: Proxy Deployment not rendered: $*"; exit 1; }
 }
+# Usage: expect_proxy_fail <message> <helm args...>
 expect_proxy_fail() {
-  if render_proxy "$@" >/dev/null 2>&1; then echo "llm-d-router-standalone: expected proxy failure for $*"; exit 1; fi
+  local message="$1"
+  shift
+  expect_reject llm-d-router-standalone "${message}" "${proxy_hpa_args[@]}" "$@"
 }
 
 render_proxy_ok --set router.proxy.autoscaling.enabled=false
@@ -2495,16 +2500,19 @@ render_proxy_ok --set router.proxy.autoscaling.targetCPUUtilizationPercentage=nu
 require 'averageUtilization: 60' "${proxy_hpa_out}"
 
 # Negative validations
-expect_proxy_fail --set router.proxy.mode=sidecar
-expect_proxy_fail --set router.proxy.enabled=false
-expect_proxy_fail --set router.proxy.autoscaling.minReplicas=5 --set router.proxy.autoscaling.maxReplicas=2
+expect_proxy_fail "Proxy autoscaling (.Values.router.proxy.autoscaling.enabled=true) is only supported" --set router.proxy.mode=sidecar
+expect_proxy_fail "Proxy autoscaling (.Values.router.proxy.autoscaling.enabled=true) requires proxy to be enabled" \
+  --set router.proxy.mode=sidecar --set router.proxy.enabled=false
+expect_proxy_fail "router.proxy.enabled must be true when" --set router.proxy.enabled=false
+expect_proxy_fail "router.proxy.autoscaling.maxReplicas must be greater than or equal to minReplicas" \
+  --set router.proxy.autoscaling.minReplicas=5 --set router.proxy.autoscaling.maxReplicas=2
 for v in 0 -1; do
-  expect_proxy_fail --set router.proxy.autoscaling.minReplicas="${v}"
-  expect_proxy_fail --set router.proxy.autoscaling.maxReplicas="${v}"
+  expect_proxy_fail "router.proxy.autoscaling.minReplicas must be at least 1" --set router.proxy.autoscaling.minReplicas="${v}"
+  expect_proxy_fail "router.proxy.autoscaling.maxReplicas must be at least 1" --set router.proxy.autoscaling.maxReplicas="${v}"
 done
 for v in 0 101; do
-  expect_proxy_fail --set router.proxy.autoscaling.targetCPUUtilizationPercentage="${v}"
-  expect_proxy_fail --set router.proxy.autoscaling.targetMemoryUtilizationPercentage="${v}"
+  expect_proxy_fail "router.proxy.autoscaling.targetCPUUtilizationPercentage must be between 1 and 100" --set router.proxy.autoscaling.targetCPUUtilizationPercentage="${v}"
+  expect_proxy_fail "router.proxy.autoscaling.targetMemoryUtilizationPercentage must be between 1 and 100" --set router.proxy.autoscaling.targetMemoryUtilizationPercentage="${v}"
 done
 
 echo "Proxy autoscaling checks passed for llm-d-router-standalone."
@@ -2606,11 +2614,14 @@ done
 client_gateway_render() {
   "${HELM}" template client-test "${client_gateway_chart}" "${client_gateway_args[@]}" "$@"
 }
-for invalid in '"/v1/x"' '[false]' '["relative"]' '["/v1/*"]' '["/v1/%61"]' '["/v1/../x"]' '["/v1/x?a"]'; do
-  if client_gateway_render --set-json "router.clientHTTPAdditionalPaths=${invalid}" >/dev/null 2>&1; then
-    echo "Expected clientHTTPAdditionalPaths=${invalid} to fail"
-    exit 1
-  fi
+# With httpRoute.create=true the HTTPRoute template fails on a string before the list check runs.
+expect_reject llm-d-router-gateway "router.clientHTTPAdditionalPaths must be a list" \
+  "${client_gateway_args[@]}" --set httpRoute.create=false --set-json 'router.clientHTTPAdditionalPaths="/v1/x"'
+expect_reject llm-d-router-gateway "router.clientHTTPAdditionalPaths[0] must be a string" \
+  "${client_gateway_args[@]}" --set-json 'router.clientHTTPAdditionalPaths=[false]'
+for invalid in '["relative"]' '["/v1/*"]' '["/v1/%61"]' '["/v1/../x"]' '["/v1/x?a"]'; do
+  expect_reject llm-d-router-gateway "router.clientHTTPAdditionalPaths[0] must be a literal URL path" \
+    "${client_gateway_args[@]}" --set-json "router.clientHTTPAdditionalPaths=${invalid}"
 done
 client_gateway_output="${TEMP_DIR}/client-gateway-headers.yaml"
 client_gateway_render --set router.modelServers.protocol=grpc > "${client_gateway_output}" || exit 1
@@ -2635,10 +2646,8 @@ for ((i=default_matches; i<64; i++)); do
   client_extras+=(--set "router.clientHTTPAdditionalPaths[$((i-default_matches))]=/extra-${i}")
 done
 client_gateway_render "${client_extras[@]}" >/dev/null || exit 1
-if client_gateway_render "${client_extras[@]}" --set "router.clientHTTPAdditionalPaths[$((64-default_matches))]=/one-too-many" >/dev/null 2>&1; then
-  echo "Expected HTTPRoute to reject a 65th path"
-  exit 1
-fi
+expect_reject llm-d-router-gateway "HTTPRoute supports at most 64 client HTTP paths" \
+  "${client_gateway_args[@]}" "${client_extras[@]}" --set "router.clientHTTPAdditionalPaths[$((64-default_matches))]=/one-too-many"
 
 envoy_explicit_args_output="${TEMP_DIR}/llm-d-router-standalone-envoy-explicit-args-render.yaml"
 ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.proxy.args={--concurrency,4,-c,/etc/envoy/envoy.yaml}' > "${envoy_explicit_args_output}" || exit 1
@@ -3337,18 +3346,16 @@ for default_mode in unset explicit-9090; do
   fi
 done
 
+# Each case is <helm value>|<expected error>.
 for invalid_case in \
-  "router.metricsPort=0" \
-  "router.epp.flags.metrics-port=0" \
-  "router.metricsPort=65536" \
-  "router.epp.flags.metrics-port=abc"; do
-  if "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+  "router.metricsPort=0|router.metricsPort must be between 1 and 65535" \
+  "router.epp.flags.metrics-port=0|router.epp.flags.metrics-port must be between 1 and 65535" \
+  "router.metricsPort=65536|router.metricsPort must be between 1 and 65535" \
+  "router.epp.flags.metrics-port=abc|router.epp.flags.metrics-port must be numeric"; do
+  expect_reject llm-d-router-standalone "${invalid_case#*|}" \
     --set router.modelServers.matchLabels.app=llm-instance-gateway \
     --set router.inferencePool.create=false \
-    --set "${invalid_case}" >/dev/null 2>&1; then
-    echo "Expected invalid metrics port (${invalid_case}) to fail rendering"
-    exit 1
-  fi
+    --set "${invalid_case%%|*}"
 done
 
 echo "Verifying router.proxy reaches no workload outside the standalone chart..."
