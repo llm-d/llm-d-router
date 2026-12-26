@@ -143,21 +143,16 @@ func SumPodCounterMetric(cfg *testutils.TestConfig, nsName, podName string, port
 	return int(total), nil
 }
 
-// WaitForEPPToDiscoverPods blocks until the EPP's llm_d_epp_ready_endpoints
-// gauge for poolName reports at least one pod, indicating the InferencePool
-// controller has finished its initial pod discovery. The EPP reports gRPC
-// health as SERVING as soon as the pool is set, even if pod discovery found
-// zero endpoints, so readiness alone does not guarantee the datastore is
-// populated. Polling the gauge avoids routing a real request through the
-// EPP, which would otherwise be recorded as a routing decision and skew
-// tests that assert exact decision-type counts.
-func WaitForEPPToDiscoverPods(cfg *testutils.TestConfig, metricsPort int, poolName string) {
-	ginkgo.By("Waiting for EPP to discover pool members")
+// WaitForEPPToDiscoverPods waits for at least want ready endpoints in poolName.
+// EPP can report SERVING before discovery finishes. Polling the gauge avoids
+// sending a request that would skew routing decision counts.
+func WaitForEPPToDiscoverPods(cfg *testutils.TestConfig, metricsPort int, poolName string, want int) {
 	metricsURL := fmt.Sprintf("http://localhost:%d/metrics", metricsPort)
 	labelMatch := fmt.Sprintf(`name="%s"`, poolName)
 	gomega.Eventually(func() int {
 		return GetCounterMetric(metricsURL, "llm_d_epp_ready_endpoints", labelMatch)
-	}, cfg.ReadyTimeout, time.Second).Should(gomega.BeNumerically(">", 0), "EPP should discover pool members within the ready timeout")
+	}, cfg.ReadyTimeout, cfg.Interval).Should(gomega.BeNumerically(">=", want),
+		"EPP should discover at least %d ready endpoints in pool %q", want, poolName)
 }
 
 // GetPodRequestCount gets the total vLLM request count from a pod's metrics endpoint.
