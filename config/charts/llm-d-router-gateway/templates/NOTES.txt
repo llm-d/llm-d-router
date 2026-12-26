@@ -1,2 +1,7 @@
 llm-d-router-gateway {{ .Release.Name }} deployed.
-{{ include "llm-d-router.crossReplica.notes" . }}
+{{- with include "llm-d-router.crossReplica.notes" . }}
+{{ . }}
+{{- end }}
+{{- with include "llm-d-router.epp.rolloutNotes" . }}
+{{ . }}
+{{- end }}

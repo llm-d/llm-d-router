@@ -268,3 +268,47 @@ from the stored release values rather than carrying one forward into the next up
   {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "llm-d-router.epp.leaderElected" -}}
+{{- if eq (include "llm-d-router.epp.haMode" .) "leader-elected" -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.epp.rolloutNotes" -}}
+{{- $stsReplicas := include "llm-d-router.epp.statefulSetReplicas" . -}}
+{{- $strategy := .Values.router.epp.deploymentStrategy | default dict -}}
+{{- $role := (.Values.router.coordinator | default dict).eppRole | default "" -}}
+{{- $eppPath := ternary (printf "router.coordinator.roles.%s.epp" $role) "router.epp" (not (empty $role)) -}}
+{{- $standalone := eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
+{{- if and $stsReplicas $strategy -}}
+NOTE: {{ $eppPath }}.deploymentStrategy is ignored because {{ ternary (printf "the %s EPP" $role) "EPP" (not (empty $role)) }} is rendered as a StatefulSet ({{ $eppPath }}.haMode {{ ternary "priority-routing" "gke-preferred-backends" $standalone }}), which uses Kubernetes' default highest-ordinal-first RollingUpdate.
+{{- else if not $stsReplicas -}}
+{{- $leaderElected := eq (include "llm-d-router.epp.leaderElected" .) "true" -}}
+{{- $effectiveType := "RollingUpdate" -}}
+{{- if $strategy -}}
+  {{- $effectiveType = $strategy.type | default "RollingUpdate" -}}
+{{- else if $leaderElected -}}
+  {{- $effectiveType = "Recreate" -}}
+{{- end -}}
+{{- $autoscaling := .Values.router.epp.autoscaling | default dict -}}
+{{- $replicas := .Values.router.epp.replicas | default 1 | int -}}
+{{- $multiReplica := or $autoscaling.enabled (gt $replicas 1) -}}
+{{- if and (eq $effectiveType "Recreate") $multiReplica -}}
+WARNING: {{ ternary (printf "The %s EPP Deployment" $role) "The EPP Deployment" (not (empty $role)) }} uses update strategy Recreate with multiple replicas (or autoscaling enabled).
+Every upgrade terminates all EPP pods before creating replacements, causing an outage during termination and startup (with FailOpen, traffic bypasses EPP scheduling during that window).
+{{- if $leaderElected }}
+Leader-elected standbys stay NotReady and keep the Deployment Available=False at steady state under helm --wait.
+{{- if $role }}
+For zero-downtime upgrades, use {{ $eppPath }}.haMode: all-active; to avoid waiting for full pod termination before starting replacements in leader-elected mode (still with a brief lease-handover disruption), override {{ $eppPath }}.deploymentStrategy to RollingUpdate with maxUnavailable: 100% and maxSurge: 0.
+{{- else if $standalone }}
+For zero-downtime upgrades, use {{ $eppPath }}.haMode: all-active or {{ $eppPath }}.haMode: priority-routing (with router.proxy.mode: service; remove router.epp.replicas and size via router.proxy.priorityRouting.primaryReplicas and standbyReplicas); to avoid waiting for full pod termination before starting replacements in leader-elected mode (still with a brief lease-handover disruption), override {{ $eppPath }}.deploymentStrategy to RollingUpdate with maxUnavailable: 100% and maxSurge: 0.
+{{- else }}
+For zero-downtime upgrades, use {{ $eppPath }}.haMode: all-active or {{ $eppPath }}.haMode: gke-preferred-backends (with provider.name: gke; remove router.epp.replicas and size via provider.gke.preferredBackends.preferredReplicas and defaultReplicas); to avoid waiting for full pod termination before starting replacements in leader-elected mode (still with a brief lease-handover disruption), override {{ $eppPath }}.deploymentStrategy to RollingUpdate with maxUnavailable: 100% and maxSurge: 0.
+{{- end }}
+{{- else }}
+For zero-downtime upgrades, remove the Recreate override or set {{ $eppPath }}.deploymentStrategy to RollingUpdate with maxUnavailable: 0 and maxSurge: 1.
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

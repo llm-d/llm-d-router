@@ -16,11 +16,11 @@ router:
   epp:
     replicas: 2
     haMode: leader-elected
-    # Allow Helm --wait to succeed while standby replicas report NotReady.
+    # Prevent rolling-update deadlock while standbys stay NotReady on the lease (LeaderElectionReleaseOnCancel releases it on SIGTERM).
     deploymentStrategy:
       type: RollingUpdate
       rollingUpdate:
-        maxUnavailable: 1
+        maxUnavailable: 100%
         maxSurge: 0
     crossReplica:
       enabled: true
