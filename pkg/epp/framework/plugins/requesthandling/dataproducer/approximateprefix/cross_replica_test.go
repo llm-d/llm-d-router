@@ -481,6 +481,12 @@ func TestCrossReplicaAggregate(t *testing.T) {
 			want: [][]uint64{{4, 3, 1}, {9}, {3, 1}, {2, 1}, {1}},
 		},
 		{
+			name:     "same_length_and_final_hash_different_middle",
+			budget:   6,
+			replicas: [][][]uint64{{{1, 2, 9}}, {{1, 3, 9}}},
+			want:     [][]uint64{{1, 3, 9}, {1, 2, 9}},
+		},
+		{
 			name:     "overlapping_prompts_fit",
 			budget:   6,
 			replicas: [][][]uint64{nil, {{1, 2, 3}}, {{3, 4}}},
@@ -517,6 +523,25 @@ func TestCrossReplicaAggregate(t *testing.T) {
 			require.Equal(t, tc.want, got.Prompts)
 		})
 	}
+}
+
+func TestCrossReplicaAggregateAllocations(t *testing.T) {
+	producer, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandleWithSyncer())
+	require.NoError(t, err)
+	spec := producer.CrossReplicaState()
+	prompts := make([][]uint64, 256)
+	for i := range prompts {
+		prompts[i] = []uint64{1, uint64(i)}
+	}
+	values := []any{&attrprefix.PrefixHashSet{Prompts: prompts}}
+
+	var got *attrprefix.PrefixHashSet
+	allocs := testing.AllocsPerRun(10, func() {
+		got = spec.Aggregate(values).(*attrprefix.PrefixHashSet)
+	})
+	require.Equal(t, prompts, got.Prompts)
+	// Allow map and slice growth, but catch a second allocation per prompt.
+	require.Less(t, allocs, 384.0)
 }
 
 func TestCrossReplicaAggregateLocalAndPeers(t *testing.T) {

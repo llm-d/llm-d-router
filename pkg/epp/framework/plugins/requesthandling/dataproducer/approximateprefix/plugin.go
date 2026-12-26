@@ -949,7 +949,8 @@ func (s *aggregatePromptSet) add(firstByHash map[uint64]int, prompt []uint64) bo
 		if slices.Equal(s.prompts[first], prompt) {
 			return false
 		}
-		s.scratch = appendPromptKeyUint64(s.scratch[:0], prompt)
+		s.scratch = slices.Grow(s.scratch[:0], 8+8*len(prompt))
+		s.scratch = appendPromptKeyUint64(s.scratch, prompt)
 		if _, ok := s.collisions[string(s.scratch)]; ok {
 			return false
 		}
