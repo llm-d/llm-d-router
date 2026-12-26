@@ -14,6 +14,7 @@
 - [Selecting a discovery plugin in the EPP config](#selecting-a-discovery-plugin-in-the-epp-config)
   - [Kubernetes-backed discovery plugins](#kubernetes-backed-discovery-plugins)
 - [EndpointSlice Discovery plugin](#endpointslice-discovery-plugin)
+- [gRPC discovery plugin (experimental)](#grpc-discovery-plugin-experimental)
 - [File Discovery plugin](#file-discovery-plugin)
   - [Parameters](#parameters)
   - [Endpoints file format](#endpoints-file-format)
@@ -346,6 +347,52 @@ or `--endpoint-selector`, and its Role grants only `pods`. Chart support is
 tracked in [#5154](https://github.com/llm-d/llm-d-router/issues/5154).
 
 ---
+
+## gRPC discovery plugin (experimental)
+
+The `grpc-discovery` plugin subscribes to an external server implementing
+`WatchEndpoints` in [the discovery API](../apix/discovery/v1alpha1/discovery.proto).
+For a Kubernetes Service, set `address` to its DNS name and port and mount the
+server's PEM CA bundle at `caCertPath`. The client verifies the certificate
+against the host in `address`. For a plaintext Service, omit `caCertPath` and set
+`allowPlaintext: true`. Literal loopback IPs also allow plaintext by default.
+Start the EPP with
+`--allow-experimental-plugins`:
+
+```yaml
+plugins:
+  - name: pool-endpoints
+    type: grpc-discovery
+    parameters:
+      address: discovery.demo.svc:19090
+      caCertPath: /etc/discovery/ca.crt
+      namespace: demo
+      poolName: example
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: pool-endpoints
+```
+
+The server sends a full snapshot of the requested pool when each subscription
+starts and whenever its pool or endpoint membership changes. Revisions must be
+positive and strictly increasing on each stream. After the source has synced:
+
+- An existing pool with zero endpoints sends an empty endpoint list and can become ready.
+- A missing or deleting pool sends `pool_missing: true` with no endpoints. The EPP
+  clears its candidates, fails readiness and keeps watching for the pool to appear.
+- If the server cannot read its source, it returns a gRPC error. The EPP retains
+  its last confirmed state and retries. Before the first snapshot of an existing
+  pool has been applied, the EPP stays unready.
+
+Older servers omit `pool_missing`, so an empty list from them retains its
+original meaning. Both peers must support the field to distinguish pool removal.
+
+The plugin becomes ready once all endpoints in a valid snapshot are registered.
+It retries failed registrations locally while the stream stays open. A newer
+snapshot replaces the pending registrations. On reconnect,
+it reconciles the full set of endpoints, including removals. The EPP exposes
+the applied addresses at `GET /v1/endpoints`.
 
 ## File Discovery plugin
 
