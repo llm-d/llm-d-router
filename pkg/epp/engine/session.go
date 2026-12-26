@@ -1519,6 +1519,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 	if parsedResp != nil {
 		s.StreamedEvents += parsedResp.StreamedEvents
+		s.RecordParsedStopReason(parsedResp.StopReason, parsedResp.StopReasonTerminalFailure)
 	}
 	if parsedResp != nil && parsedResp.Usage != nil {
 		mergeUsage(&s.Usage, *parsedResp.Usage)
