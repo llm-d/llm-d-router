@@ -741,6 +741,31 @@ func TestECMooncakeOptions(t *testing.T) {
 	})
 }
 
+func TestMooncakeDPRankHeaderModeOptions(t *testing.T) {
+	t.Run("defaults_to_local", func(t *testing.T) {
+		opts := NewOptions()
+		require.Equal(t, dpRankHeaderModeLocal, opts.MooncakeDPRankHeaderMode)
+	})
+
+	t.Run("env_var_selects_global", func(t *testing.T) {
+		t.Setenv(envMooncakeDPRankHeader, dpRankHeaderModeGlobal)
+		opts := NewOptions()
+		require.Equal(t, dpRankHeaderModeGlobal, opts.MooncakeDPRankHeaderMode)
+	})
+
+	t.Run("rejects_an_unknown_mode", func(t *testing.T) {
+		opts := NewOptions()
+		opts.MooncakeDPRankHeaderMode = "auto"
+		require.ErrorContains(t, opts.Validate(), `--mooncake-dp-rank-header-mode must be "local" or "global"`)
+	})
+
+	t.Run("YAML_sets_the_mode", func(t *testing.T) {
+		opts := NewOptions()
+		opts.mergeYAMLConfiguration(yamlConfiguration{MooncakeDPRankHeaderMode: dpRankHeaderModeGlobal})
+		require.Equal(t, dpRankHeaderModeGlobal, opts.MooncakeDPRankHeaderMode)
+	})
+}
+
 func TestValidateOffloadingDP(t *testing.T) {
 	t.Run("allows offloading with data-parallel-size > 1", func(t *testing.T) {
 		opts := NewOptions()
