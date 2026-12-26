@@ -85,9 +85,10 @@ Creates a new `kind` cluster (or reuses an existing one) in the `default` namesp
 > [!NOTE]
 > You can pre-pull external images to avoid slow downloads:
 > ```
-> docker pull ghcr.io/llm-d/llm-d-inference-sim:v1.1.0
+> docker pull "$(make -s print-vllm-image)"
 > docker pull vllm/vllm-openai-cpu:v0.31.0
 > ```
+> On `main` the simulator image is a `:latest` tag, and the scripts reuse a cached copy, so pull it again to test against the build CI uses. To reproduce a CI run, set `VLLM_IMAGE=ghcr.io/llm-d/llm-d-inference-sim-dev:<short commit>`, where the commit is the `revision=` value the `Pull simulator image` CI step prints.
 
 ### Accessing the Gateway
 
@@ -207,9 +208,9 @@ kubectl rollout restart deployment tinyllama-1-1b-chat-v1-0-endpoint-picker
 > ```bash
 > LDFLAGS="" make image-build-epp
 > ```
-> To load a different vLLM simulator tag, set `VLLM_SIMULATOR_TAG`:
+> To load a different vLLM simulator image, set `VLLM_IMAGE`:
 > ```bash
-> VLLM_SIMULATOR_TAG=<tag> make env-dev-kind
+> VLLM_IMAGE=<image> make env-dev-kind
 > ```
 
 ### Debugging
@@ -525,7 +526,7 @@ a shared PVC (`ec-cache-pvc`) for encoder embeddings transfer.
 
 | Variable | Default | Description |
 |---|---|---|
-| `VLLM_IMAGE` | `ghcr.io/llm-d/llm-d-inference-sim:v1.1.0` | vLLM container image to deploy. Can be a simulator or a real vLLM image (e.g., `vllm/vllm-openai:v0.16.0`). Defaults to the simulator image. |
+| `VLLM_IMAGE` | output of `make print-vllm-image` | vLLM container image to deploy. Can be a simulator or a real vLLM image (e.g., `vllm/vllm-openai:v0.16.0`). Defaults to the simulator image. |
 | `VLLM_SIM_MODE` | `echo` | Simulator response mode. `echo` returns the input prompt as the response (useful for routing validation). `random` returns random sentences from a pre-defined bank. Only applies when using the simulator overlay. |
 
 ### Cleanup
@@ -619,7 +620,7 @@ kubectl --context kind-e2e-tests get pods
 | `VLLM_EXTRA_ARGS_E` | _(empty)_ | Additional flags for the Encoder vLLM container (e.g. `--mm-processor-kwargs={}`) |
 | `VLLM_EXTRA_ARGS_P` | _(empty)_ | Additional flags for the Prefill vLLM container (e.g. `--gpu-memory-utilization=0.9`) |
 | `VLLM_EXTRA_ARGS_D` | _(empty)_ | Additional flags for the Decode vLLM container (e.g. `--tensor-parallel-size=2`) |
-| `VLLM_IMAGE` | `ghcr.io/llm-d/llm-d-inference-sim:v1.1.0` | vLLM container image to deploy. Can be a simulator or a real vLLM image (e.g., `vllm/vllm-openai:v0.16.0`) |
+| `VLLM_IMAGE` | output of `make print-vllm-image` | vLLM container image to deploy. Can be a simulator or a real vLLM image (e.g., `vllm/vllm-openai:v0.16.0`) |
 | `VLLM_SIM_MODE` | `echo` | Simulator response mode. Supported values: `echo` (returns the input prompt as the response), `random` (returns a random sentence from a pre-defined bank) |
 | `SIDECAR_IMAGE` | `ghcr.io/llm-d/llm-d-router-disagg-sidecar:dev` | Routing sidecar image loaded into the Kind cluster |
 | `VLLM_RENDER_IMAGE` | `vllm/vllm-openai-cpu:v0.31.0` | vLLM renderer image loaded into the Kind cluster. The e2e targets set it to `VLLM_IMAGE`, since the simulator serves every `/render` route the token-producer plugin calls. Pass it on the make command line (`make test-e2e-run VLLM_RENDER_IMAGE=...`) to render against real vLLM; an environment variable does not override a target-specific assignment |

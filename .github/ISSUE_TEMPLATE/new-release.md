@@ -53,6 +53,12 @@ This document defines the process for releasing llm-d-router.
    export LLM_D_ASYNC_TAG=v0.11.0
    ```
 
+1. Set the simulator release the release branch's CI and e2e tests run against. Pick a release from the [llm-d-inference-sim releases] that includes the simulator commit logged by the latest passing `main` CI run:
+
+   ```shell
+   export SIMULATOR_TAG=v1.1.0
+   ```
+
 1. If needed, clone the llm-d-router [repo].
 
    ```shell
@@ -96,6 +102,13 @@ This document defines the process for releasing llm-d-router.
     go mod tidy
     go test ./pkg/coordinator/...
     git commit -a -s -m "release: bump llm-d-async api and producer to ${LLM_D_ASYNC_TAG}"
+    ```
+
+1. Set `VLLM_IMAGE` in the `Makefile` to the simulator release, so the release branch's CI and e2e tests run against it instead of the newest simulator build. Skip this step when the branch already pins `${SIMULATOR_TAG}`.
+
+    ```shell
+    # Set VLLM_IMAGE ?= $(IMAGE_REGISTRY)/llm-d-inference-sim:${SIMULATOR_TAG} in Makefile
+    git commit -a -s -m "release: pin the simulator to ${SIMULATOR_TAG}"
     ```
 
 1. Push your release branch to the llm-d-router remote.
@@ -189,3 +202,4 @@ Use the following steps to announce the release.
 [CI release workflow]: https://github.com/llm-d/llm-d-router/actions/workflows/ci-release.yaml
 [latency predictor releases]: https://github.com/orgs/llm-d/packages?repo_name=llm-d-latency-predictor
 [llm-d-async releases]: https://github.com/llm-d/llm-d-async/releases
+[llm-d-inference-sim releases]: https://github.com/llm-d/llm-d-inference-sim/releases
