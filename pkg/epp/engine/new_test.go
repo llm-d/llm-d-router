@@ -423,7 +423,7 @@ func TestNew_ValidationErrors(t *testing.T) {
 			c.ConfigText = cfgText
 			c.AllowExperimentalPlugins = true
 		}), WithLogger(logr.Discard()))
-		require.ErrorContains(t, err, `cross-replica syncer "p2p" consumes the peer set, but peer discovery needs Kubernetes discovery`)
+		require.ErrorContains(t, err, `cross-replica syncer "p2p" consumes the peer set, but dataLayer.discovery.peers is not configured`)
 	})
 
 	t.Run("alpha_plugin_blocked_by_default", func(t *testing.T) {

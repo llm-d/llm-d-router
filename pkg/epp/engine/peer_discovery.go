@@ -27,7 +27,6 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/internal/runnable"
-	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
@@ -107,21 +106,29 @@ func ResolvePeerDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.Endpoi
 	return disc, nil
 }
 
-// rejectPeerConsumer fails when the data-layer or flow-control cross-replica
-// syncer consumes the peer set. Peer discovery runs only in RunModeK8s, so in
-// RunModeNonK8s such a syncer would never receive peers.
-func rejectPeerConsumer(handle fwkplugin.Handle, eppConfig *config.Config) error {
-	var fcSyncer fwkplugin.Plugin
-	if eppConfig != nil && eppConfig.FlowControlConfig != nil {
-		fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
+// nonK8sPeerDiscovery returns the PeerDiscovery plugin to run in
+// RunModeNonK8s, or nil when there is none. k8s-peer-discovery watches Pods
+// through the manager, which this mode does not have, so it never runs here
+// and a cross-replica syncer that consumes the peer set is rejected with it.
+func nonK8sPeerDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig, extraSyncers ...fwkplugin.Plugin) (fwkdl.PeerDiscovery, error) {
+	if _, ok := configuredPeerPlugin(handle, rawConfig).(*k8speer.Plugin); !ok {
+		return ResolvePeerDiscovery(handle, rawConfig, "", extraSyncers...)
 	}
-	for _, syncer := range collectCrossReplicaSyncers(handle, fcSyncer) {
+	for _, syncer := range collectCrossReplicaSyncers(handle, extraSyncers...) {
 		if _, ok := syncer.(fwkdl.PeerConsumer); ok {
-			return fmt.Errorf("peerDiscovery: cross-replica syncer %q consumes the peer set, but peer discovery needs Kubernetes discovery",
+			return nil, fmt.Errorf("peerDiscovery: cross-replica syncer %q consumes the peer set, but k8s-peer-discovery needs Kubernetes discovery",
 				syncer.TypedName().Name)
 		}
 	}
-	return nil
+	return nil, nil //nolint:nilnil // k8s-peer-discovery with no consumer is skipped, not an error
+}
+
+func configuredPeerPlugin(handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig) fwkplugin.Plugin {
+	if handle == nil || rawConfig == nil || rawConfig.DataLayer == nil ||
+		rawConfig.DataLayer.Discovery == nil || rawConfig.DataLayer.Discovery.Peers == nil {
+		return nil
+	}
+	return handle.Plugin(rawConfig.DataLayer.Discovery.Peers.PluginRef)
 }
 
 // SetupPeerDiscovery runs the PeerDiscovery plugin referenced by
@@ -136,15 +143,21 @@ func SetupPeerDiscovery(mgr ctrl.Manager, handle fwkplugin.Handle, rawConfig *co
 		return err
 	}
 
+	return mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(peerDiscoveryRunner(disc, handle, logger, extraSyncers...))))
+}
+
+// peerDiscoveryRunner connects a new peer store to the syncers that consume
+// it and returns the function that runs disc until its context ends.
+func peerDiscoveryRunner(disc fwkdl.PeerDiscovery, handle fwkplugin.Handle, logger logr.Logger, extraSyncers ...fwkplugin.Plugin) func(context.Context) error {
 	peerStore := statesync.NewMemoryPeerStore()
 	if self, ok := disc.(fwkdl.SelfIdentifier); ok {
 		peerStore.SetSelfID(self.SelfID())
 	}
 	connectPeerStore(handle, peerStore, logger, extraSyncers...)
 	notifier := fwkdl.NewPeerNotifier(peerStore)
-	return mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
+	return func(ctx context.Context) error {
 		return disc.Start(ctx, notifier)
-	})))
+	}
 }
 
 // connectPeerStore hands the peer set to each configured cross-replica syncer

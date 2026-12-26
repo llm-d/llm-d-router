@@ -215,6 +215,32 @@ func TestSetupPeerDiscovery(t *testing.T) {
 		assert.Equal(t, types.NamespacedName{Namespace: "pool-ns", Name: "epp-0"}, syncer.source.SelfID())
 	})
 
+	t.Run("non_k8s_mode_keeps_cluster_free_plugin_and_rejects_k8s_peer_consumer", func(t *testing.T) {
+		disc := newStubPeerDiscovery()
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("my-peers", disc)
+		h.SetCrossReplicaSyncer(&peerConsumingSyncer{})
+		got, err := nonK8sPeerDiscovery(h, peersRawConfig("my-peers"))
+		require.NoError(t, err)
+		assert.Same(t, disc, got)
+
+		t.Setenv("NAMESPACE", "pool-ns")
+		params, err := json.Marshal(map[string]string{"selector": "app=epp", "port": "9002", "namespace": "pool-ns"})
+		require.NoError(t, err)
+		p, err := k8speer.Factory("peer-disc", fwkplugin.StrictDecoder(params), nil)
+		require.NoError(t, err)
+
+		h = fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("peer-disc", p)
+		got, err = nonK8sPeerDiscovery(h, peersRawConfig("peer-disc"))
+		require.NoError(t, err)
+		assert.Nil(t, got, "k8s-peer-discovery with no consumer is skipped")
+
+		h.SetCrossReplicaSyncer(&peerConsumingSyncer{})
+		_, err = nonK8sPeerDiscovery(h, peersRawConfig("peer-disc"))
+		require.ErrorContains(t, err, "k8s-peer-discovery needs Kubernetes discovery")
+	})
+
 	t.Run("scrape_sharer_receives_peers", func(t *testing.T) {
 		h := fwkplugin.NewEppHandle(t.Context(), nil)
 		h.AddPlugin("my-peers", newStubPeerDiscovery())

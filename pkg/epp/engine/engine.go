@@ -300,15 +300,35 @@ func (e *Engine) startNonK8s(ctx context.Context) error {
 	if lifeCtx == nil {
 		lifeCtx = ctx
 	}
-	// Start polling sources before discovery adds endpoints, matching
-	// dlRuntime.Start in Kubernetes mode.
+	var runPeerDiscovery func(context.Context) error
 	if e.dlRuntime != nil {
+		// Connect the peer set before the cross-replica syncers start,
+		// matching SetupPeerDiscovery in Kubernetes mode.
+		if e.rawConfig != nil && e.PluginHandle() != nil {
+			disc, err := nonK8sPeerDiscovery(e.PluginHandle(), e.rawConfig, e.flowControlSyncer)
+			if err != nil {
+				return err
+			}
+			if disc != nil {
+				runPeerDiscovery = peerDiscoveryRunner(disc, e.PluginHandle(), e.logger, e.flowControlSyncer)
+			}
+		}
+		// Start polling sources before discovery adds endpoints, matching
+		// dlRuntime.Start in Kubernetes mode.
 		if err := e.dlRuntime.StartPollingSources(lifeCtx); err != nil {
 			return fmt.Errorf("polling sources: %w", err)
 		}
 	}
 
 	eg, egCtx := errgroup.WithContext(ctx)
+	if runPeerDiscovery != nil {
+		eg.Go(func() error {
+			if err := runPeerDiscovery(egCtx); err != nil {
+				return fmt.Errorf("peer-discovery: %w", err)
+			}
+			return nil
+		})
+	}
 	if e.watchConfigFile && e.reloadableScheduler != nil {
 		eg.Go(func() error {
 			if err := e.runConfigWatcher(egCtx); err != nil {

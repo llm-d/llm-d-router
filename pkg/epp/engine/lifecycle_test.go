@@ -624,8 +624,42 @@ flowControl:
 		require.ErrorContains(t, err, "address already in use")
 	})
 
+	t.Run("non_k8s_start_runs_cluster_free_peer_discovery", func(t *testing.T) {
+		curSyncer, curPeers = newPair(nil)
+		disc := &countingDiscovery{
+			name:  fwkplugin.TypedName{Type: "stub-disc", Name: "stub-disc"},
+			ready: make(chan struct{}),
+			block: true,
+		}
+		eng, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = fcOnlyWithPeers
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+		}), WithEndpointDiscovery(disc), WithLogger(logr.Discard()))
+		require.NoError(t, err)
+		require.Equal(t, RunModeNonK8s, eng.RunMode())
+
+		startCtx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() { errCh <- eng.Start(startCtx) }()
+		select {
+		case <-curPeers.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("peer discovery did not start")
+		}
+		assert.NotNil(t, curSyncer.peerSource)
+		assert.Equal(t, int32(1), curSyncer.setPeerCount.Load())
+
+		cancel()
+		select {
+		case <-errCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("engine did not stop")
+		}
+	})
+
 	t.Run("non_k8s_start_starts_flow_control_only_syncer_and_propagates_error", func(t *testing.T) {
-		// RunModeNonK8s rejects a PeerConsumer, so this syncer does not implement one.
+		// This syncer consumes no peer set, so the config needs no peer discovery.
 		const plainSyncerType = "test-engine-fc-only-plain-syncer"
 		syncer := newLifecycleSyncer(plainSyncerType, "fc-syncer")
 		syncer.startErr = errors.New("port busy")
