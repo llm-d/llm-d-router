@@ -102,6 +102,10 @@ type SchedulingContextState struct {
 	BestAvailableCachedTokens int
 	// BlockSize is the block size in tokens the hashes were derived at.
 	BlockSize int
+	// ScheduledEpoch is the producer's registration epoch when the request was
+	// scheduled. A write for the request is dropped for an endpoint that has
+	// since been deleted or registered again.
+	ScheduledEpoch uint64
 }
 
 // Clone creates a deep copy of the SchedulingContextState.
@@ -126,6 +130,7 @@ func (s *SchedulingContextState) Clone() plugin.StateData {
 		PredictedCachedTokens:     predictedCachedTokens,
 		BestAvailableCachedTokens: s.BestAvailableCachedTokens,
 		BlockSize:                 s.BlockSize,
+		ScheduledEpoch:            s.ScheduledEpoch,
 	}
 }
 
