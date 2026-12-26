@@ -156,7 +156,6 @@ var _ = []string{
 	routerConfigFor(coordinatorConfigNIXLGenerateMMPayload),
 	routerConfigFor(coordinatorConfigTokenizeOnce),
 	routerConfigFor(coordinatorConfigPassthrough),
-	routerConfigFor(coordinatorConfigGRPCPassthrough),
 }
 
 // mustReplace is strings.Replace that fails at initialization when old is

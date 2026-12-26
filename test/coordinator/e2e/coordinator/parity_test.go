@@ -171,7 +171,9 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 				defer cancel()
 
 				ginkgo.By("Verifying an unlisted gRPC method is rejected with PERMISSION_DENIED")
-				_, err = vllmpb.NewControlClient(conn).GetServerInfo(ctx, &vllmpb.GetServerInfoRequest{})
+				rejectID := uuid.NewString()
+				rejectCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs(reqcommon.RequestIDHeaderKey, rejectID))
+				_, err = vllmpb.NewControlClient(conn).GetServerInfo(rejectCtx, &vllmpb.GetServerInfoRequest{})
 				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.PermissionDenied),
 					"expected PERMISSION_DENIED for %s, got %v", vllmpb.Control_GetServerInfo_FullMethodName, err)
 
@@ -184,6 +186,8 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 				// the worker returns a trailers-only UNIMPLEMENTED status. Repeat
 				// the call because an early header flush on a trailers-only
 				// response turns the status into INTERNAL intermittently.
+				// TODO(https://github.com/llm-d/llm-d-inference-sim/issues/1099): switch
+				// to an injected UNAVAILABLE error once the simulator implements vllm.Inference.
 				const trailersOnlyCalls = 50
 				const wantMessage = "unknown service vllm.Inference"
 				inferenceClient := vllmpb.NewInferenceClient(conn)
@@ -215,7 +219,8 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 				gomega.Expect(logHasLine(logs, `"logger":"passthrough"`, `"body":"received request"`,
 					`"path":"`+vllmpb.Inference_Generate_FullMethodName+`"`)).To(gomega.BeTrue(),
 					"coordinator logs have no passthrough entry for %s", vllmpb.Inference_Generate_FullMethodName)
-				gomega.Expect(logHasLine(logs, `"logger":"passthrough"`, `"body":"rejected gRPC method outside the allowlist"`)).To(gomega.BeTrue(),
+				gomega.Expect(logHasLine(logs, `"logger":"passthrough"`, `"body":"rejected gRPC method outside the allowlist"`,
+					`"`+reqcommon.RequestIDHeaderKey+`":"`+rejectID+`"`)).To(gomega.BeTrue(),
 					"coordinator logs have no rejection entry for %s", vllmpb.Control_GetServerInfo_FullMethodName)
 				gomega.Expect(logHasLine(logs, `"body":"step complete"`)).To(gomega.BeFalse(),
 					"a pipeline with no steps ran a step")
