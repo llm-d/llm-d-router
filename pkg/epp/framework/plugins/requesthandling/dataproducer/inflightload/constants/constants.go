@@ -18,6 +18,9 @@ limitations under the License.
 package inflightloadconstants
 
 const (
+	// InFlightLoadStateKeyPrefix identifies in-flight load across replicas.
+	InFlightLoadStateKeyPrefix = "inflight:"
+
 	// InFlightLoadProducerType is the default producer type for InFlightLoadDataKey.
 	InFlightLoadProducerType = "inflight-load-producer"
 )

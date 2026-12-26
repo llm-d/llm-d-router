@@ -633,14 +633,14 @@ and keep their values when the plugin is reloaded in the same process.
 | `llm_d_epp_p2p_syncer_drops_total` | Counter | `protocol`, `reason` | `queue_full`: a message not queued for one peer because its send queue is full. `max_peers`: a message or `v2` stream from a replica beyond the tracked peers. `endpoint_limit`: each endpoint that `maxEntriesPerKey` evicted from a state key, and each snapshot value or sequence page that a full key rejected. One endpoint can count several times, so this is not a number of distinct endpoints. `sequence_window_limit`, `sequence_peer_limit` and `sequence_total_limit`: a received `v2` window over the per-window, per-peer or total memory limit. |
 | `llm_d_epp_p2p_syncer_resends_total` | Counter | `protocol` | Attempts to resend the published state to one peer, one each time its link connects. Attempts that fail or have nothing to send count too. |
 | `llm_d_epp_p2p_syncer_peer_links` | Gauge | `state` | Links to discovered peers. `state` is `connected` (stream open) or `disconnected`. |
-| `llm_d_epp_p2p_syncer_max_peer_queued_bytes` | Gauge | none | Most bytes queued for one peer. |
+| `llm_d_epp_p2p_syncer_max_peer_queued_bytes` | Gauge | none | Most bytes queued for one peer. On `v2`, this includes retained delete batches and the scheduled frame, counting a scheduled delete fragment only once. Coalesced values count when scheduled. |
 
 The [plugin README](../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/README.md) lists the
 limits. The log line of a drop names the peer, or for `endpoint_limit` the state key.
 
 A full queue does not fail the publish: `llm_d_epp_cross_replica_publishes_total` counts it as
-`success`. The queue of a disconnected peer fills too, and the resend replaces those messages when
-the link connects, so read `queue_full` together with `peer_links`.
+`success`. A disconnected peer can fill its queue with deletes, which survive reconnect.
+Read `queue_full` together with `peer_links`.
 
 ```promql
 sum by (pod, reason) (rate(llm_d_epp_p2p_syncer_drops_total[5m])) > 0
@@ -657,7 +657,7 @@ sequenced v2 updates. Only locally registered keys appear in `state_key`.
 | `llm_d_epp_p2p_syncer_sequenced_max_generation_lag` | Gauge | `state_key` | Largest gap between the advertised tip and the applied cursor. |
 | `llm_d_epp_p2p_syncer_sequenced_repair_duration_seconds` | Histogram | `state_key` | Time from the first request until the cursor catches up. Expired or rejected windows contribute no sample. |
 | `llm_d_epp_p2p_syncer_sequenced_repairs_requested_total` | Counter | `state_key`, `kind` | Requested ranges by `initial` or `retry`. |
-| `llm_d_epp_p2p_syncer_sequenced_repair_requests_handled_total` | Counter | `outcome` | Incoming ranges accepted for repair, suppressed as duplicates, or ignored when invalid or unsupported. |
+| `llm_d_epp_p2p_syncer_sequenced_repair_requests_handled_total` | Counter | `outcome` | Incoming ranges by outcome (`accepted`, `suppressed`, `ignored`, `capped`). The repair queue holds up to 256 ranges per link, including the active window. |
 | `llm_d_epp_p2p_syncer_sequenced_repair_pages_sent_total` | Counter | none | Repair frames sent successfully. |
 | `llm_d_epp_p2p_syncer_sequenced_active_repairs` | Gauge | `state_key` | Pending repair ranges across outbound streams. |
 | `llm_d_epp_p2p_syncer_sequenced_max_peer_active_repairs` | Gauge | none | Most pending ranges on one outbound stream. |

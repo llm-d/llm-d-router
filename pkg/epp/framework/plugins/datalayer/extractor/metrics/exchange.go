@@ -468,7 +468,7 @@ func (ext *Extractor) CrossReplicaState() fwkdl.CrossReplicaSpec {
 		return fwkdl.CrossReplicaSpec{SyncDisabled: true}
 	}
 	return fwkdl.CrossReplicaSpec{
-		StateKey:  fwkdl.StateKey("scrape:" + ext.typedName.Name),
+		StateKey:  fwkdl.StateKey(attrmetrics.ScrapeStateKeyPrefix + ext.typedName.Name),
 		Ownership: fwkdl.OwnershipSingleOwner,
 		Read:      ext.exchange.read,
 		Aggregate: ext.exchange.latest,

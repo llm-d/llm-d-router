@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	priorityBandSnapshotStateKeyPrefix = "flowcontrol-priorityband-snapshot:"
+	PriorityBandSnapshotStateKeyPrefix = "flowcontrol-priorityband-snapshot:"
 	// snapshotID is the one ID every replica publishes its snapshot under, so the syncer holds the
 	// peers' snapshots even for bands this replica does not have.
 	snapshotID = "all"
@@ -135,7 +135,7 @@ func newPriorityBandSnapshotSource(registry bandOccupancy, scope string, totals 
 	windows := &waitWindows{totals: totals}
 	return &crossReplicaSource{
 		spec: fwkdl.CrossReplicaSpec{
-			StateKey:  fwkdl.StateKey(priorityBandSnapshotStateKeyPrefix + scope),
+			StateKey:  fwkdl.StateKey(PriorityBandSnapshotStateKeyPrefix + scope),
 			Read:      func(string) fwkdl.Cloneable { return windows.snapshot(registry) },
 			Aggregate: aggregateBandSnapshot,
 		},
