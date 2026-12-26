@@ -140,6 +140,23 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	return result
 }
 
+// ServedEndpoints returns the endpoints a request without a forwarded revision
+// can reach. Admission computes saturation over them, so a revision missing a
+// required role does not dilute the saturation of the revisions that serve.
+func (c *Screener) ServedEndpoints(endpoints []fwkdl.Endpoint) []fwkdl.Endpoint {
+	if !c.config.RevisionGating.Active() {
+		return endpoints
+	}
+	shares := c.distributionSnapshot().shares
+	result := make([]fwkdl.Endpoint, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if endpoint != nil && endpoint.GetMetadata() != nil && shares[endpoint.GetMetadata().Labels[c.revisionLabelKey]] > 0 {
+			result = append(result, endpoint)
+		}
+	}
+	return result
+}
+
 // logMissingRoles logs once per change of the missing role set. A required
 // role absent from every revision usually means scope.labelSelector excludes
 // its Pods or they lack roleLabelKey or revisionLabelKey, and no revision can

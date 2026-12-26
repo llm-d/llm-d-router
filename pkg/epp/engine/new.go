@@ -460,6 +460,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(da.datastore,
 		requestcontrol.WithDisableEndpointSubsetFilter(cfg.DisableEndpointSubsetFilter)))
+	// Admission leaves out endpoints no new request can reach, such as a rollout revision missing a role.
+	admissionCandidates := requestcontrol.ServedEndpointCandidates(endpointCandidates, handle.GetAllPlugins())
 	admissionController, bandControlPlane, requestEvictor, startCrossReplicaPublisher, err := initAdmissionControl(
 		ctx,
 		cfg.RefreshMetricsInterval,
@@ -468,7 +470,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		eppConfig,
 		handle,
 		cfg.AllowExperimentalPlugins,
-		endpointCandidates,
+		admissionCandidates,
 		da.gknn.Name,
 		da.gknn.NamespacedName.String(),
 		logger,
