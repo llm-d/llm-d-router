@@ -32,6 +32,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -689,7 +690,12 @@ func TestServerLoopbackDispatch(t *testing.T) {
 		{"messages", reqcommon.PathMessages, `{"messages":[]}`, true},
 		{"responses", reqcommon.PathResponses, `{"input":"hello"}`, true},
 		{"token_completions", reqcommon.PathCompletions, `{"prompt":[1]}`, false},
+		{"batch_token_completions", reqcommon.PathCompletions, `{"prompt":[[1,2],[3]]}`, false},
 		{"sglang_generate", reqcommon.PathSGLangGenerate, `{"input_ids":[1]}`, false},
+		{"vllm_generate", reqcommon.PathVLLMGenerate, `{"model":"m","token_ids":[1]}`, false},
+		{"sglang_grpc_generate", sglangapiv1.SglangService_Generate_FullMethodName, string(grpctest.Frame(t, &sglangapiv1.GenerateRequest{})), false},
+		{"vllm_grpc_generate", vllmpb.Inference_Generate_FullMethodName, string(grpctest.Frame(t, &vllmpb.GenerateRequest{})), false},
+		{"vllm_grpc_generate_stream", vllmpb.Inference_GenerateStream_FullMethodName, string(grpctest.Frame(t, &vllmpb.GenerateRequest{})), false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, capture := newCapturingUpstream(t, http.StatusCreated, "from sidecar")

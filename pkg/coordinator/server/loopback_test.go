@@ -36,7 +36,9 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -99,8 +101,12 @@ func newLoopbackServer(t *testing.T, cfg config.ServerConfig, steps ...pipeline.
 	if len(steps) == 0 {
 		steps = []pipeline.Step{stubStep{name: "decode"}}
 	}
+	protocol := config.WorkerProtocolGRPC
+	if cfg.Loopback.Engine == config.LoopbackEngineSGLang {
+		protocol = config.WorkerProtocolHTTP
+	}
 	gw := gateway.New(config.GatewayConfig{Address: stubGatewayURL})
-	srv, err := New(cfg, pipeline.New(steps), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+	srv, err := New(cfg, pipeline.New(steps), gw, WithWorkerProtocol(protocol))
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_ = srv.httpServer.Close()
@@ -173,7 +179,11 @@ func TestLoopbackDispatch(t *testing.T) {
 		{"text", reqcommon.PathCompletions, `{"prompt":"hi"}`, true},
 		{"batch", reqcommon.PathCompletions, `{"prompt":["hi","hello"]}`, true},
 		{"tokens", reqcommon.PathCompletions, `{"prompt":[1,2]}`, false},
+		{"batch_tokens", reqcommon.PathCompletions, `{"prompt":[[1,2],[3]]}`, false},
 		{"generate", reqcommon.PathVLLMGenerate, `{"model":"m","token_ids":[1,2]}`, false},
+		{"vllm_grpc_generate", vllmpb.Inference_Generate_FullMethodName, string(grpctest.Frame(t, &vllmpb.GenerateRequest{Model: "m"})), false},
+		{"vllm_grpc_generate_stream", vllmpb.Inference_GenerateStream_FullMethodName, string(grpctest.Frame(t, &vllmpb.GenerateRequest{Model: "m"})), false},
+		{"sglang_grpc_generate", sglangapiv1.SglangService_Generate_FullMethodName, string(grpctest.Frame(t, &sglangapiv1.GenerateRequest{})), false},
 		{"chat_image", reqcommon.PathChatCompletions, `{"messages":[{"role":"user","content":[{"image_url":"https://example.org/i"}]}]}`, false},
 		{"messages_image", reqcommon.PathMessages, `{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.org/i"}}]}]}`, false},
 		{"responses_audio", reqcommon.PathResponses, `{"input":[{"role":"user","content":[{"type":"input_audio"}]}]}`, false},
@@ -202,43 +212,144 @@ func TestLoopbackDispatch(t *testing.T) {
 	}
 }
 
+// POST /generate has no pipeline route under vLLM loopback, so it reaches the
+// gateway.
+func TestLoopbackVLLMPassesSGLangGenerateThrough(t *testing.T) {
+	frontend, frontendCapture := newCapturingUpstream(t, http.StatusOK, "frontend")
+	upstream, gatewayCapture := newCapturingUpstream(t, http.StatusOK, "gateway")
+	step := &capturingStep{}
+	srv, err := New(loopbackConfig(frontend.Listener.Addr().String()), pipeline.New([]pipeline.Step{step}),
+		gateway.New(config.GatewayConfig{Address: upstream.URL}), WithWorkerProtocol(config.WorkerProtocolGRPC))
+	require.NoError(t, err)
+
+	rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, strings.NewReader(`{"input_ids":[1]}`)))
+
+	require.Equal(t, "gateway", rec.Body.String())
+	_, path, _, _, _ := gatewayCapture.get()
+	require.Equal(t, reqcommon.PathSGLangGenerate, path)
+	method, _, _, _, _ := frontendCapture.get()
+	require.Empty(t, method)
+	require.Nil(t, step.captured)
+}
+
+const loopbackRouterFields = `"prompt_token_ids":[1],"prompt_render_fingerprint":"a","render_fingerprint":"b","kv_transfer_params":{},"ec_transfer_params":{},"input_ids":[1],` +
+	`"bootstrap_host":"h","bootstrap_port":1,"bootstrap_room":1,"routed_dp_rank":1,"data_parallel_rank":1,"disagg_prefill_dp_rank":1`
+
 func TestLoopbackIngress(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		policy           reqcommon.BodyFieldsSanitizationPolicy
-		path, body, want string
-	}{
-		{"strip", reqcommon.BodyFieldsSanitizationPolicyStrip, reqcommon.PathChatCompletions, `{"model":"m","prompt_token_ids":[1],"kv_transfer_params":{}}`, `{"model":"m"}`},
-		{"trust", reqcommon.BodyFieldsSanitizationPolicyTrustCaller, reqcommon.PathChatCompletions, `{"prompt_token_ids":[1]}`, `{"prompt_token_ids":[1]}`},
-		{"reject", reqcommon.BodyFieldsSanitizationPolicyReject, reqcommon.PathChatCompletions, `{"prompt_token_ids":[1]}`, ""},
-		{"stateful", reqcommon.BodyFieldsSanitizationPolicyTrustCaller, reqcommon.PathResponses, `{"previous_response_id":"resp_1"}`, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			frontend, capture := newCapturingUpstream(t, http.StatusOK, "")
-			cfg := loopbackConfig(frontend.Listener.Addr().String())
-			cfg.BodyFieldsSanitizationPolicy = tc.policy
-			srv := newLoopbackServer(t, cfg)
-			req := httptest.NewRequest(http.MethodPost, tc.path+"/", strings.NewReader(tc.body))
-			req.Header.Set(reqcommon.RequestIDHeaderKey, "bad id")
-			req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
-			req.Header.Set("Accept-Encoding", "gzip, br")
-			req.Header.Set("Connection", "X-Private")
-			req.Header.Set("X-Private", "secret")
-			rec := httptest.NewRecorder()
-			srv.httpServer.Handler.ServeHTTP(rec, req)
-			method, _, _, headers, body := capture.get()
-			if tc.want == "" {
-				require.Equal(t, http.StatusBadRequest, rec.Code)
-				require.Empty(t, method)
-				return
-			}
-			require.JSONEq(t, tc.want, string(body))
-			require.True(t, reqcommon.ValidRequestID(headers.Get(reqcommon.RequestIDHeaderKey)))
-			require.Empty(t, headers.Get(reqcommon.EPPProfileHeaderKey))
-			require.Empty(t, headers.Get("X-Private"))
-			require.Equal(t, "gzip, br", headers.Get("Accept-Encoding"))
+	for _, engine := range []string{config.LoopbackEngineVLLM, config.LoopbackEngineSGLang} {
+		for _, tc := range []struct {
+			name             string
+			path, body, want string
+			route            string
+		}{
+			{"strip_chat", reqcommon.PathChatCompletions, `{"model":"m",` + loopbackRouterFields + `}`, `{"model":"m"}`, coordmetrics.RouteChatCompletions},
+			{"strip_completions", reqcommon.PathCompletions, `{"prompt":"hi",` + loopbackRouterFields + `}`, `{"prompt":"hi"}`, coordmetrics.RouteCompletions},
+			{"strip_messages", reqcommon.PathMessages, `{"model":"m",` + loopbackRouterFields + `}`, `{"model":"m"}`, coordmetrics.RouteMessages},
+			{"strip_responses", reqcommon.PathResponses, `{"input":"hi",` + loopbackRouterFields + `}`, `{"input":"hi"}`, coordmetrics.RouteResponses},
+		} {
+			t.Run(engine+"_"+tc.name, func(t *testing.T) {
+				reg := newMetricsRegistry(t)
+				requireLoopbackForwards(t, engine, reqcommon.BodyFieldsSanitizationPolicyStrip, tc.path, tc.body, tc.want)
+				labels := map[string]string{"route": tc.route, "action": metricsutil.SanitizeActionStripped}
+				require.Equal(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, bodyFieldsSanitizedMetric, labels)))
+			})
+		}
+	}
+}
+
+func TestLoopbackIngressTrustCaller(t *testing.T) {
+	const body = `{` + loopbackRouterFields + `}`
+	for _, engine := range []string{config.LoopbackEngineVLLM, config.LoopbackEngineSGLang} {
+		t.Run(engine, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			requireLoopbackForwards(t, engine, reqcommon.BodyFieldsSanitizationPolicyTrustCaller, reqcommon.PathChatCompletions, body, body)
+			require.Zero(t, seriesCount(t, reg, bodyFieldsSanitizedMetric))
 		})
 	}
+}
+
+func requireLoopbackForwards(t *testing.T, engine string, policy reqcommon.BodyFieldsSanitizationPolicy, path, body, want string) {
+	t.Helper()
+	frontend, capture := newCapturingUpstream(t, http.StatusOK, "")
+	cfg := loopbackConfig(frontend.Listener.Addr().String())
+	cfg.Loopback.Engine = engine
+	cfg.BodyFieldsSanitizationPolicy = policy
+	srv := newLoopbackServer(t, cfg)
+	req := httptest.NewRequest(http.MethodPost, path+"/", strings.NewReader(body))
+	req.Header.Set(reqcommon.RequestIDHeaderKey, "bad id")
+	req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
+	req.Header.Set("Accept-Encoding", "gzip, br")
+	req.Header.Set("Connection", "X-Private")
+	req.Header.Set("X-Private", "secret")
+	rec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	_, _, _, headers, got := capture.get()
+	require.JSONEq(t, want, string(got))
+	require.True(t, reqcommon.ValidRequestID(headers.Get(reqcommon.RequestIDHeaderKey)))
+	require.Empty(t, headers.Get(reqcommon.EPPProfileHeaderKey))
+	require.Empty(t, headers.Get("X-Private"))
+	require.Equal(t, "gzip, br", headers.Get("Accept-Encoding"))
+}
+
+func TestLoopbackIngressRejects(t *testing.T) {
+	for _, engine := range []string{config.LoopbackEngineVLLM, config.LoopbackEngineSGLang} {
+		for _, tc := range []struct {
+			name       string
+			path, body string
+			wantField  string
+			route      string
+		}{
+			{"chat", reqcommon.PathChatCompletions, `{"prompt_token_ids":[1]}`, reqcommon.FieldPromptTokenIDs, coordmetrics.RouteChatCompletions},
+			{"completions", reqcommon.PathCompletions, `{"prompt":"hi","kv_transfer_params":{}}`, reqcommon.FieldKVTransferParams, coordmetrics.RouteCompletions},
+			{"messages", reqcommon.PathMessages, `{"ec_transfer_params":{}}`, reqcommon.FieldECTransferParams, coordmetrics.RouteMessages},
+			{"responses", reqcommon.PathResponses, `{"input":"hi","input_ids":[1]}`, reqcommon.FieldInputIDs, coordmetrics.RouteResponses},
+		} {
+			t.Run(engine+"_"+tc.name, func(t *testing.T) {
+				reg := newMetricsRegistry(t)
+				requireLoopbackRejects(t, engine, reqcommon.BodyFieldsSanitizationPolicyReject, tc.path, tc.body, tc.wantField)
+				labels := map[string]string{"route": tc.route, "action": metricsutil.SanitizeActionRejected}
+				require.Equal(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, bodyFieldsSanitizedMetric, labels)))
+				require.Equal(t, 1, seriesCount(t, reg, bodyFieldsSanitizedMetric))
+			})
+		}
+	}
+}
+
+func TestLoopbackIngressRejectsStatefulFields(t *testing.T) {
+	for _, engine := range []string{config.LoopbackEngineVLLM, config.LoopbackEngineSGLang} {
+		for _, tc := range []struct {
+			name, body, wantField string
+		}{
+			{"previous_response_id", `{"previous_response_id":"resp_1"}`, reqcommon.FieldPreviousResponseID},
+			{"conversation", `{"input":"hi","conversation":"conv_1"}`, reqcommon.FieldConversation},
+			{"background", `{"input":"hi","background":true}`, reqcommon.FieldBackground},
+			{"file_id", `{"input":[{"role":"user","content":[{"type":"input_file","file_id":"file_1"}]}]}`, reqcommon.FieldFileID},
+		} {
+			t.Run(engine+"_"+tc.name, func(t *testing.T) {
+				reg := newMetricsRegistry(t)
+				requireLoopbackRejects(t, engine, reqcommon.BodyFieldsSanitizationPolicyTrustCaller, reqcommon.PathResponses, tc.body, tc.wantField)
+				require.Zero(t, seriesCount(t, reg, bodyFieldsSanitizedMetric))
+			})
+		}
+	}
+}
+
+func requireLoopbackRejects(t *testing.T, engine string, policy reqcommon.BodyFieldsSanitizationPolicy, path, body, wantField string) {
+	t.Helper()
+	frontend, capture := newCapturingUpstream(t, http.StatusOK, "")
+	cfg := loopbackConfig(frontend.Listener.Addr().String())
+	cfg.Loopback.Engine = engine
+	cfg.BodyFieldsSanitizationPolicy = policy
+	step := &capturingStep{}
+	srv := newLoopbackServer(t, cfg, step)
+	rec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), wantField)
+	method, _, _, _, _ := capture.get()
+	require.Empty(t, method)
+	require.Nil(t, step.captured)
 }
 
 func TestLoopbackFrontendErrors(t *testing.T) {
