@@ -226,7 +226,7 @@ Recorded by the `async-broker` step when `mirroring_config` is set. See
 | Name | Type | Notes |
 |---|---|---|
 | `mirror_requests_total` | Counter | Mirroring decisions. Labels `model_name`, `mode` (`passthrough`, `enqueue`, `wait`), and `status` (`mirrored`, `enqueue_error`, `skipped_streaming`, `skipped_sampling`). |
-| `mirror_results_stored_total` | Counter | Responses handled for the evaluation queues. Labels `pool` (`primary` or `shadow`) and `status` (`success`, `upstream_error`, `store_error`, `skipped_oversize`). |
+| `mirror_results_stored_total` | Counter | Responses handled for the evaluation queues. Labels `pool` (`primary` or `shadow`) and `status` (`success`, `upstream_error`, `store_error`, `skipped_oversize`, `skipped_incomplete`). |
 | `mirror_shadow_duration_seconds` | Histogram | Time from shadow enqueue to the stored shadow evaluation record; `GeneralLatencyBuckets` (5 ms to 1 h). Label `model_name`. |
 | `mirror_eval_evicted_total` | Counter | Unread evaluation records evicted when a queue exceeds `max_entries`. Label `pool`. |
 | `mirror_inflight` | Gauge | Mirrored requests queued or in flight for shadow submission. No labels. |
