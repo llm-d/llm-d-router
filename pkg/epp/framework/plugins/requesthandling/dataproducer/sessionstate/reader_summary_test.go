@@ -617,3 +617,30 @@ func TestEndpointSessionSummary_EmptyAndDirectCompute(t *testing.T) {
 	assert.True(t, direct.Sessions.Equal(sets.New("s1")))
 	assert.Equal(t, int64(2*64+20), direct.IdleTokens)
 }
+
+type namedLoadReader struct {
+	name string
+}
+
+func (r *namedLoadReader) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: inflightload.InFlightLoadProducerType, Name: r.name}
+}
+
+func (r *namedLoadReader) LookupRequest(string) ([]inflightload.RequestTargetLoad, bool) {
+	return nil, false
+}
+
+// Several custom-named load producers resolve to the first by name on every
+// call.
+func TestResolveLoadReader_CustomNamesResolveInNameOrder(t *testing.T) {
+	handle := fwkplugin.NewEppHandle(t.Context(), nil)
+	for _, name := range []string{"load-c", "load-a", "load-b", "load-d"} {
+		handle.AddPlugin(name, &namedLoadReader{name: name})
+	}
+	producer := &Producer{handle: handle}
+	for range 50 {
+		reader, ok := producer.resolveLoadReader().(*namedLoadReader)
+		require.True(t, ok)
+		require.Equal(t, "load-a", reader.name)
+	}
+}

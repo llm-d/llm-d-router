@@ -143,7 +143,7 @@ func TestMetrics_InstancesAreIndependent(t *testing.T) {
 	past := time.Now().Add(-2 * time.Second)
 	w0 := policies[0].getOrCreateWaitStats("shared-program")
 	w0.mu.Lock()
-	w0.lastWaitAt = past
+	w0.lastActiveAt = past
 	w0.mu.Unlock()
 	st0 := policies[0].strategy.(*LASStrategy).getOrCreateState("shared-program")
 	st0.mu.Lock()

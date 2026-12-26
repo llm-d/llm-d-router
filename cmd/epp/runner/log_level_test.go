@@ -226,7 +226,7 @@ func TestServeMetrics_DoesNotExposeLogLevel(t *testing.T) {
 	require.NoError(t, err)
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- serveMetrics(ctx, fmt.Sprintf("127.0.0.1:%d", port), false, emptyPluginHandle{}, nil, nil)
+		errCh <- serveMetrics(ctx, fmt.Sprintf("127.0.0.1:%d", port), false, emptyPluginHandle{}, nil)
 	}()
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)

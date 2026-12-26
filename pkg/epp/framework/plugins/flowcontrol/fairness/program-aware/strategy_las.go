@@ -209,7 +209,7 @@ func (s *LASStrategy) EvictProgram(id string) {
 	}
 }
 
-func (s *LASStrategy) EvictIdle(now time.Time, ttl time.Duration) {
+func (s *LASStrategy) EvictIdle(now time.Time, ttl time.Duration, inFlight func(programID string) bool) {
 	s.state.Range(func(key, value any) bool {
 		id, ok := key.(string)
 		if !ok {
@@ -222,7 +222,7 @@ func (s *LASStrategy) EvictIdle(now time.Time, ttl time.Duration) {
 			return true
 		}
 		anchor := st.DecayAnchor()
-		if !anchor.IsZero() && now.Sub(anchor) > ttl {
+		if !anchor.IsZero() && now.Sub(anchor) > ttl && !inFlight(id) {
 			s.EvictProgram(id)
 		}
 		return true

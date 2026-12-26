@@ -25,9 +25,10 @@ Callers embed `Engine` with this sequence:
      - Pass `eng.NotificationCacheOverride()` when creating the controller
        manager.
      - Register `eng.AdminHandlers()` on the metrics server.
-       The map does not include the handler for `engine.ConfigDebugPath`. To
-       serve that path, register `eng.ConfigDebugHandler()` yourself, only on a
-       server that authenticates and authorizes requests.
+       The map does not include the handlers for `engine.ConfigDebugPath` and
+       `engine.SessionsAPIPath`. To serve those paths, register
+       `eng.ConfigDebugHandler()` and `eng.SessionsAPIHandler()` yourself, only
+       on a server that authenticates and authorizes requests.
      - Call `eng.SetupWithManager(mgr, controllerCfg)` before `mgr.Start`. This
        binds Kubernetes endpoint discovery, configures peer discovery, starts
        the data layer runtime and flow-control cross-replica publisher on
