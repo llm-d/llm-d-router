@@ -17,6 +17,7 @@ limitations under the License.
 package retryavoidance
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -424,17 +426,57 @@ func TestRecreatedEndpointIsNotExcluded(t *testing.T) {
 	assert.Equal(t, []string{"a", "b"}, filterFor(f, withKey("epp-2", "req-1"), restarted, podB))
 }
 
-func TestDisaggregatedAttemptNotRecorded(t *testing.T) {
-	ctx := context.Background()
-	f := newTestFilter(t, parameters{})
-	first := withKey("epp-1", "req-1")
-	result := picked(podA)
-	result.ProfileResults["prefill"] = &fwksched.ProfileRunResult{TargetEndpoints: candidates(podB)}
-	first.SchedulingResult = result
-	f.ResponseBody(ctx, first, &fwkrh.Response{RequestID: "epp-1", EndOfStream: true,
-		Headers: map[string]string{reqcommon.PseudoHeaderStatus: "503"}}, podA)
+func TestDisaggregatedFailureChargedToFailedStage(t *testing.T) {
+	without504 := []int{502, 503}
+	tests := []struct {
+		name         string
+		stage        string // x-llm-d-failed-stage on the decode endpoint's response; "" sends none
+		status       string // "" is 503
+		failureCodes []int
+		want         []string
+	}{
+		{name: "prefill_stage_charges_prefill_endpoint", stage: routing.StagePrefill, want: []string{"a"}},
+		{name: "decode_stage_charges_decode_endpoint", stage: routing.StageDecode, want: []string{"b"}},
+		{name: "none_charges_decode_endpoint", stage: routing.StageNone, want: []string{"b"}},
+		{name: "none_prefilled_charges_decode_endpoint", stage: routing.StageNonePrefilled, want: []string{"b"}},
+		{name: "encode_stage_charges_no_endpoint", stage: routing.StageEncode, want: []string{"a", "b"}},
+		{name: "no_stage_marker_charges_no_endpoint", want: []string{"a", "b"}},
+		{name: "prefill_timeout_outside_failure_codes", stage: routing.StagePrefill, status: "504", failureCodes: without504, want: []string{"a"}},
+		{name: "decode_timeout_outside_failure_codes", stage: routing.StageDecode, status: "504", failureCodes: without504, want: []string{"b"}},
+		{name: "unattributed_504_outside_failure_codes", stage: routing.StageNone, status: "504", failureCodes: without504, want: []string{"a", "b"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTestFilter(t, parameters{FailureCodes: tc.failureCodes})
+			first := withKey("epp-1", "req-1")
+			first.Headers[routing.PrefillEndpointHeader] = hostPort(podB)
+			result := picked(podA)
+			result.ProfileResults["prefill"] = &fwksched.ProfileRunResult{TargetEndpoints: candidates(podB)}
+			first.SchedulingResult = result
+			headers := map[string]string{reqcommon.PseudoHeaderStatus: cmp.Or(tc.status, "503")}
+			if tc.stage != "" {
+				headers[routing.FailedStageHeader] = tc.stage
+			}
+			f.ResponseBody(t.Context(), first, &fwkrh.Response{RequestID: "epp-1", EndOfStream: true, Headers: headers}, podA)
 
-	assert.Equal(t, []string{"a", "b"}, filterFor(f, withKey("epp-2", "req-1"), podA, podB))
+			assert.Equal(t, tc.want, filterFor(f, withKey("epp-2", "req-1"), podA, podB))
+		})
+	}
+}
+
+func TestDisaggregatedPrefillOnSharedAddressChargesNoEndpoint(t *testing.T) {
+	f := newTestFilter(t, parameters{})
+	rank0, rank1 := endpointAt("p0", "10.0.0.2"), endpointAt("p1", "10.0.0.2")
+	rank1.RankIndex = 1
+	first := withKey("epp-1", "req-1")
+	first.Headers[routing.PrefillEndpointHeader] = hostPort(rank0)
+	result := picked(podA)
+	result.ProfileResults["prefill"] = &fwksched.ProfileRunResult{TargetEndpoints: candidates(rank0, rank1)}
+	first.SchedulingResult = result
+	f.ResponseBody(t.Context(), first, &fwkrh.Response{RequestID: "epp-1", EndOfStream: true,
+		Headers: map[string]string{reqcommon.PseudoHeaderStatus: "503", routing.FailedStageHeader: routing.StagePrefill}}, podA)
+
+	assert.Equal(t, []string{"p0", "p1"}, filterFor(f, withKey("epp-2", "req-1"), rank0, rank1))
 }
 
 func TestPruneDropsEndpointsThatLeftThePool(t *testing.T) {

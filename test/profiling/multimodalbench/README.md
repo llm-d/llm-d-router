@@ -45,7 +45,7 @@ Run the streamed chat benchmark on the host:
 go test -run='^$' -bench=BenchmarkStreamedChatRequest -benchmem -benchtime=1000x ./test/profiling/multimodalbench/
 ```
 
-`make bench-smoke` runs the `1 MiB` and streamed chat cases once with `-race -short`.
+`make bench-smoke` runs the `1 MiB` and streamed chat cases once with `-race -short`, then runs the tests of this package with the same flags.
 
 Verify request delivery across all modes and topologies with the race detector:
 
