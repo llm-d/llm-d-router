@@ -643,10 +643,16 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 	origCtx := ctx
 	ctx = log.IntoContext(ctx, logger)
 
+	callerSpan := trace.SpanFromContext(ctx)
 	if len(in.TraceHeaders) > 0 {
 		ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(in.TraceHeaders))
 	} else if hasTraceHeader(in.Headers) {
 		ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.MapCarrier(in.Headers))
+	}
+	// Within one trace, the caller's span (the proxy's ext_proc span) descends from
+	// the span in the request headers, so it is the direct parent.
+	if sc := callerSpan.SpanContext(); sc.IsValid() && sc.TraceID() == trace.SpanContextFromContext(ctx).TraceID() {
+		ctx = trace.ContextWithSpan(ctx, callerSpan)
 	}
 	fairnessID, _ := metadata.GetLowerCaseHeaderValue(s.Request.Headers, metadata.FlowFairnessIDKey)
 	ctx = tracing.BeginRequestAttribution(ctx, fairnessID)
