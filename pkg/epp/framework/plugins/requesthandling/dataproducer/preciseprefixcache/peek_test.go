@@ -18,6 +18,7 @@ package preciseprefixcache
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -208,4 +210,54 @@ func TestProduce_DefaultKeyAliasPublishesPromptBlockHashes(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []uint64{1, 2}, alias.Hashes)
 	assert.Equal(t, own, alias)
+}
+
+// Lookahead and plain bigram pages of one block size hash an image that starts
+// at a block boundary differently, so a tie between the two formats has to
+// resolve to one of them on every request.
+func TestProduce_TiedCacheFormatsPublishStablePromptBlockHashes(t *testing.T) {
+	t.Parallel()
+
+	p := newProducerWithIndexer(t.Context(), &fakeKVCacheIndexer{
+		cacheFormat: func(podID string) kvblock.CacheFormat {
+			return kvblock.CacheFormat{Bigram: true, BlockSize: testBlockSize, LookaheadHashed: podID == "10.0.0.1:8080"}
+		},
+		computeFromTokens: func(_ context.Context, _ []uint32, _ string, extra []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+			if extra[0] != nil {
+				return []kvblock.BlockHash{1, 2}, nil
+			}
+			return []kvblock.BlockHash{3, 2}, nil
+		},
+	})
+
+	// Map iteration order varies between calls, so an unresolved tie shows up
+	// as a different result on one of them.
+	for range 64 {
+		req := tokenizedRequest("tied-formats", 2*testBlockSize+1)
+		req.Body.TokenizedRequest.Prompts[0].MultiModalFeatures = []fwkrequest.MultiModalFeature{
+			{Modality: reqcommon.ModalityImage, Hash: "img", Offset: testBlockSize, Length: testBlockSize},
+		}
+		require.NoError(t, p.Produce(t.Context(), req, freshEndpoints()))
+		published, ok := attrprefix.ReadPromptBlockHashes(req, p.promptHashesDK)
+		require.True(t, ok)
+		require.Equal(t, []uint64{3, 2}, published.Hashes)
+	}
+}
+
+func TestPreferCacheFormat_ComparesEveryField(t *testing.T) {
+	t.Parallel()
+
+	for field := range reflect.TypeFor[kvblock.CacheFormat]().Fields() {
+		var base, changed kvblock.CacheFormat
+		value := reflect.ValueOf(&changed).Elem().FieldByIndex(field.Index)
+		switch value.Kind() {
+		case reflect.Bool:
+			value.SetBool(true)
+		case reflect.Int:
+			value.SetInt(1)
+		default:
+			t.Fatalf("set a non-zero %s for field %s", value.Kind(), field.Name)
+		}
+		assert.NotEqual(t, preferCacheFormat(base, changed), preferCacheFormat(changed, base), field.Name)
+	}
 }

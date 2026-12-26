@@ -86,9 +86,10 @@ func UtilizationDetectorFactory(
 }
 
 var (
-	_ fwksched.Filter                = &Detector{}
-	_ flowcontrol.SaturationDetector = &Detector{}
-	_ fwkplugin.ConsumerPlugin       = &Detector{}
+	_ fwksched.Filter                      = &Detector{}
+	_ flowcontrol.SaturationDetector       = &Detector{}
+	_ flowcontrol.MetricsStalenessReporter = &Detector{}
+	_ fwkplugin.ConsumerPlugin             = &Detector{}
 )
 
 // Detector determines system saturation based on metrics of the given candidate pods.

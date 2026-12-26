@@ -222,6 +222,7 @@ var vllmBlockStoredFieldDecoders = []eventFieldDecoder{
 	{"locality", decodeLocality},
 	{"ownership", decodeOwnership},
 	{"session_id", decodeSessionID},
+	{"lookahead_token_ids", decodeLookaheadTokenIDsField},
 }
 
 var vllmBlockRemovedFieldDecoders = []eventFieldDecoder{
@@ -340,6 +341,9 @@ type typedEventFields struct {
 	groupIdx            *int
 	specKind            kvevents.KVCacheSpecKind
 	slidingWindow       *int
+	// lookaheadTokenIDs holds vLLM's lookahead_token_ids: per block, the
+	// tokens after it that went into its hash. Nil when the engine sent none.
+	lookaheadTokenIDs [][]uint32
 }
 
 type rawTypedMapField struct {
@@ -752,6 +756,33 @@ func decodeSessionID(dec *msgpack.Decoder, fields *typedEventFields) error {
 		return fmt.Errorf("session_id is not a string: %w", err)
 	}
 	fields.sessionID = value
+	return nil
+}
+
+// decodeLookaheadTokenIDsField decodes vLLM's lookahead_token_ids, one token
+// list per block. A nil value means the engine does not hash lookahead tokens.
+func decodeLookaheadTokenIDsField(dec *msgpack.Decoder, fields *typedEventFields) error {
+	isNil, err := decodeNil(dec)
+	if err != nil {
+		return fmt.Errorf("lookahead_token_ids: %w", err)
+	}
+	if isNil {
+		fields.lookaheadTokenIDs = nil
+		return nil
+	}
+	count, err := dec.DecodeArrayLen()
+	if err != nil {
+		return fmt.Errorf("lookahead_token_ids is not an array: %w", err)
+	}
+	lists := make([][]uint32, 0, min(count, maxDecodePreallocate))
+	for i := range count {
+		tokens, err := decodeTokenIDs(dec)
+		if err != nil {
+			return fmt.Errorf("lookahead_token_ids[%d]: %w", i, err)
+		}
+		lists = append(lists, tokens)
+	}
+	fields.lookaheadTokenIDs = lists
 	return nil
 }
 
