@@ -15,16 +15,18 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package epp
+package datalayer_test
 
 import (
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/expfmt"
@@ -37,7 +39,6 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/mocks"
 	httpds "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
-	eppharness "github.com/llm-d/llm-d-router/test/framework/epp/harness"
 )
 
 func TestRuntimePollingDispatch(t *testing.T) {
@@ -72,10 +73,6 @@ func TestRuntimePollingDispatch(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if testing.Short() {
-				t.Skip("Skipping E2E test in short mode")
-			}
-
 			metrics := map[string]float64{
 				"vllm:num_requests_waiting": 5,
 				"vllm:num_requests_running": 2,
@@ -98,7 +95,7 @@ func TestRuntimePollingDispatch(t *testing.T) {
 				},
 			}
 
-			require.NoError(t, r.Configure(cfg, eppharness.Logger()))
+			require.NoError(t, r.Configure(cfg, logr.Discard()))
 
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
@@ -112,9 +109,6 @@ func TestRuntimePollingDispatch(t *testing.T) {
 			ep := r.NewEndpoint(ctx, endpointMeta)
 			require.NotNil(t, ep)
 
-			// Wait for at least the expected number of polling cycles
-			time.Sleep(time.Duration(tc.ticks+1) * pollingInterval)
-
 			require.Eventually(t, func() bool {
 				return tc.verify(ext, ep)
 			}, 2*time.Second, 10*time.Millisecond, "Extractor was not called expected number of times")
@@ -125,10 +119,6 @@ func TestRuntimePollingDispatch(t *testing.T) {
 }
 
 func TestRuntimePollingMultipleExtractors(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping E2E test in short mode")
-	}
-
 	metrics := map[string]float64{
 		"vllm:num_requests_waiting": 3,
 	}
@@ -150,7 +140,7 @@ func TestRuntimePollingMultipleExtractors(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, r.Configure(cfg, eppharness.Logger()))
+	require.NoError(t, r.Configure(cfg, logr.Discard()))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -164,9 +154,6 @@ func TestRuntimePollingMultipleExtractors(t *testing.T) {
 	ep := r.NewEndpoint(ctx, endpointMeta)
 	require.NotNil(t, ep)
 
-	// Wait for at least 2 polling cycles
-	time.Sleep(2 * pollingInterval)
-
 	require.Eventually(t, func() bool {
 		return ext1.CallCount() >= 1 && ext2.CallCount() >= 1
 	}, 2*time.Second, 10*time.Millisecond, "Both extractors should be called")
@@ -175,10 +162,6 @@ func TestRuntimePollingMultipleExtractors(t *testing.T) {
 }
 
 func TestRuntimePollingEndpointLifecycle(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping E2E test in short mode")
-	}
-
 	metrics := map[string]float64{
 		"vllm:num_requests_waiting": 2,
 	}
@@ -199,7 +182,7 @@ func TestRuntimePollingEndpointLifecycle(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, r.Configure(cfg, eppharness.Logger()))
+	require.NoError(t, r.Configure(cfg, logr.Discard()))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -213,16 +196,14 @@ func TestRuntimePollingEndpointLifecycle(t *testing.T) {
 	ep := r.NewEndpoint(ctx, endpointMeta)
 	require.NotNil(t, ep)
 
-	// Wait for at least 2 polling cycles
-	time.Sleep(2 * pollingInterval)
-
 	require.Eventually(t, func() bool {
 		return ext.CallCount() >= 1
 	}, 2*time.Second, 10*time.Millisecond, "Extractor should be called before release")
 
-	initialCount := ext.CallCount()
-
 	r.ReleaseEndpoint(ep)
+	// ReleaseEndpoint stops the collector and waits for its goroutine to exit,
+	// so the count read here is final.
+	initialCount := ext.CallCount()
 
 	// Wait for 2 more polling intervals to ensure no more calls happen
 	time.Sleep(2 * pollingInterval)
@@ -231,10 +212,6 @@ func TestRuntimePollingEndpointLifecycle(t *testing.T) {
 }
 
 func TestRuntimePollingWithoutExtractors(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping E2E test in short mode")
-	}
-
 	metrics := map[string]float64{
 		"vllm:num_requests_waiting": 1,
 	}
@@ -253,7 +230,7 @@ func TestRuntimePollingWithoutExtractors(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, r.Configure(cfg, eppharness.Logger()))
+	require.NoError(t, r.Configure(cfg, logr.Discard()))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -266,14 +243,14 @@ func TestRuntimePollingWithoutExtractors(t *testing.T) {
 
 	ep := r.NewEndpoint(ctx, endpointMeta)
 	require.NotNil(t, ep)
+
+	r.ReleaseEndpoint(ep)
 }
 
 func TestRuntimePollingHTTPError(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping E2E test in short mode")
-	}
-
+	var scrapes atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scrapes.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
@@ -292,7 +269,7 @@ func TestRuntimePollingHTTPError(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, r.Configure(cfg, eppharness.Logger()))
+	require.NoError(t, r.Configure(cfg, logr.Discard()))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -306,11 +283,12 @@ func TestRuntimePollingHTTPError(t *testing.T) {
 	ep := r.NewEndpoint(ctx, endpointMeta)
 	require.NotNil(t, ep)
 
-	// Wait for several polling cycles - polling should continue despite HTTP errors
-	time.Sleep(5 * pollingInterval)
+	// Polling should continue despite HTTP errors.
+	require.Eventually(t, func() bool {
+		return scrapes.Load() >= 3
+	}, 2*time.Second, 10*time.Millisecond, "Runtime should keep polling after HTTP errors")
 
 	// Extractor should NOT be called when HTTP errors occur (no data to extract)
-	// This test verifies that the collector handles errors gracefully and continues polling
 	require.Equal(t, 0, ext.CallCount(), "Extractor should not be called when HTTP errors occur")
 
 	r.ReleaseEndpoint(ep)
