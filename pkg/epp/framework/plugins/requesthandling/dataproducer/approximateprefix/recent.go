@@ -44,7 +44,8 @@ type endpointWindow struct {
 	total int
 	// base is the generation of slots[start]. It advances by one for each
 	// element trimmed, so a generation always names the same element.
-	base uint64
+	base   uint64
+	cached *attrprefix.PrefixHashSet
 }
 
 // recentWindow buffers recently recorded prompt hash sequences per endpoint.
@@ -157,23 +158,31 @@ func (w *recentWindow) headCopy(hashes []blockHash) []uint64 {
 	return cp
 }
 
-// sequenced is the value incremental replication publishes for endpointID.
+var emptyPrefixHashSet = &attrprefix.PrefixHashSet{}
+
+// sequenced returns a shared immutable snapshot for endpointID.
 func (w *recentWindow) sequenced(endpointID string) *attrprefix.PrefixHashSet {
 	w.mu.RLock()
 	buf := w.pending[endpointID]
 	w.mu.RUnlock()
-	var base uint64
-	var slots []windowSlot
-	if buf != nil {
-		buf.mu.Lock()
-		base = buf.base
-		slots = slices.Clone(buf.slots[buf.start:])
-		buf.mu.Unlock()
+	if buf == nil {
+		return emptyPrefixHashSet
 	}
+	buf.mu.Lock()
+	defer buf.mu.Unlock()
+	if buf.cached == nil {
+		buf.cached = buf.buildSequenced()
+	}
+	return buf.cached
+}
+
+func (e *endpointWindow) buildSequenced() *attrprefix.PrefixHashSet {
+	slots := e.slots[e.start:]
+	set := &attrprefix.PrefixHashSet{Base: e.base}
 	if len(slots) == 0 {
-		return &attrprefix.PrefixHashSet{Base: base}
+		return set
 	}
-	set := &attrprefix.PrefixHashSet{Base: base, Prompts: make([][]uint64, 0, len(slots))}
+	set.Prompts = make([][]uint64, 0, len(slots))
 	for _, slot := range slots {
 		if slot.drop {
 			set.AppendRetract(slot.dropGen)
@@ -316,6 +325,8 @@ func (e *endpointWindow) trim(max int) {
 		e.dropFront()
 	}
 	e.compact()
+	// Every append and withdrawal ends in trim, even without eviction.
+	e.cached = nil
 }
 
 func (e *endpointWindow) dropFront() {
