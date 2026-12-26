@@ -69,8 +69,9 @@ schedulingProfiles:
 		wantProducer string
 	}{
 		{
-			name: "turn_priority_with_auto_created_producers",
-			config: `- type: program-aware-fairness
+			name: "turn_priority_with_auto_created_prefix_producer",
+			config: `- type: session-state-producer
+- type: program-aware-fairness
   parameters: {strategy: turn-priority}
 - type: prefix-cache-scorer` + defaultProfile + `flowControl:
   defaultPriorityBand:
