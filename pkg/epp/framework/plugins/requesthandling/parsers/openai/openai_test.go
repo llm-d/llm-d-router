@@ -2251,6 +2251,163 @@ func TestParseRequestReadsExactCaseCompletionsCacheSaltAsVLLMDoes(t *testing.T) 
 	}
 }
 
+// vLLM and vLLM-Omni decode these bodies with pydantic, which ignores a
+// case-variant key such as "Input" beside "input".
+func TestParseRequestReadsExactCaseTypedBodyKeysAsVLLMDoes(t *testing.T) {
+	parser := NewOpenAIParser()
+	hiConversation := request.EmbeddingsMessages{{{Role: "user", Content: request.Content{Raw: "hi"}}}}
+
+	for _, tt := range []struct {
+		name string
+		path string
+		body string
+		want *request.InferenceRequestBody
+	}{
+		{
+			name: "responses_input_ignores_Input_after",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","input":"hi","Input":"INJECTED"}`,
+			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi"}},
+		},
+		{
+			name: "responses_input_ignores_Input_before",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","Input":"INJECTED","input":"hi"}`,
+			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi"}},
+		},
+		{
+			name: "responses_ignores_Instructions",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","input":"hi","Instructions":"INJECTED"}`,
+			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi"}},
+		},
+		{
+			name: "responses_cache_salt_ignores_Cache_Salt_after",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","input":"hi","cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`,
+			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi", CacheSalt: "tenant-a"}},
+		},
+		{
+			name: "responses_previous_response_id_ignores_Previous_Response_Id_after",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","input":"hi","previous_response_id":"resp_1","Previous_Response_Id":""}`,
+			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi", PreviousResponseID: "resp_1"}},
+		},
+		{
+			name: "responses_conversation_ignores_Conversation_after",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","input":"hi","conversation":"conv_1","Conversation":null}`,
+			want: &request.InferenceRequestBody{Responses: &request.ResponsesRequest{Input: "hi", Conversation: "conv_1"}},
+		},
+		{
+			name: "conversations_items_ignores_Items_after",
+			path: reqcommon.PathConversations,
+			body: `{"items":[{"type":"message","role":"user","content":"hi"}],"Items":[{"type":"message","role":"user","content":"INJECTED"}]}`,
+			want: &request.InferenceRequestBody{Conversations: &request.ConversationsRequest{
+				Items: []request.ConversationItem{{Type: "message", Role: "user", Content: "hi"}},
+			}},
+		},
+		{
+			name: "conversations_item_content_ignores_Content_after",
+			path: reqcommon.PathConversations,
+			body: `{"items":[{"type":"message","role":"user","content":"hi","Content":"INJECTED"}]}`,
+			want: &request.InferenceRequestBody{Conversations: &request.ConversationsRequest{
+				Items: []request.ConversationItem{{Type: "message", Role: "user", Content: "hi"}},
+			}},
+		},
+		{
+			name: "audio_speech_input_ignores_Input_after",
+			path: reqcommon.PathAudioSpeech,
+			body: `{"model":"m","input":"hi","Input":"INJECTED"}`,
+			want: &request.InferenceRequestBody{TextToSpeech: &request.TextToSpeechRequest{Input: "hi"}},
+		},
+		{
+			name: "audio_speech_voice_ignores_Voice_after",
+			path: reqcommon.PathAudioSpeech,
+			body: `{"model":"m","input":"hi","voice":"alice","Voice":"bob"}`,
+			want: &request.InferenceRequestBody{TextToSpeech: &request.TextToSpeechRequest{Input: "hi", Voice: "alice"}},
+		},
+		{
+			name: "audio_generate_input_ignores_Input_after",
+			path: reqcommon.PathAudioGenerate,
+			body: `{"model":"m","input":"hi","Input":"INJECTED"}`,
+			want: &request.InferenceRequestBody{AudioGenerate: &request.AudioGenerateRequest{Input: "hi"}},
+		},
+		{
+			name: "embeddings_input_ignores_Input_after",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","input":"hi","Input":"INJECTED"}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Input: request.EmbeddingsInput{Raw: "hi"}}},
+		},
+		{
+			name: "embeddings_input_ignores_Input_before",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","Input":"INJECTED","input":"hi"}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Input: request.EmbeddingsInput{Raw: "hi"}}},
+		},
+		{
+			name: "embeddings_cache_salt_ignores_Cache_Salt_after",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","input":"hi","cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Input: request.EmbeddingsInput{Raw: "hi"}, CacheSalt: "tenant-a"}},
+		},
+		{
+			name: "embeddings_input_ignores_Messages",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","input":"hi","Messages":[{"role":"user","content":"INJECTED"}]}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Input: request.EmbeddingsInput{Raw: "hi"}}},
+		},
+		{
+			name: "embeddings_messages_content_ignores_Content_after",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","messages":[{"role":"user","content":"hi","Content":"INJECTED"}]}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Messages: hiConversation}},
+		},
+		{
+			name: "embeddings_messages_batch_content_ignores_Content_after",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","messages":[[{"role":"user","content":"hi","Content":"INJECTED"}]]}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Messages: hiConversation}},
+		},
+		{
+			name: "embeddings_input_conversation_content_ignores_Content_after",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","input":[{"role":"user","content":"hi","Content":"INJECTED"}]}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Messages: hiConversation}},
+		},
+		{
+			name: "images_prompt_ignores_Prompt_after",
+			path: reqcommon.PathImagesGenerations,
+			body: `{"model":"m","prompt":"hi","Prompt":"INJECTED"}`,
+			want: &request.InferenceRequestBody{Images: &request.ImagesGenerationsRequest{Prompt: "hi"}},
+		},
+		{
+			name: "images_resolution_ignores_Resolution_after",
+			path: reqcommon.PathImagesGenerations,
+			body: `{"model":"m","prompt":"hi","resolution":512,"Resolution":1024}`,
+			want: &request.InferenceRequestBody{Images: &request.ImagesGenerationsRequest{Prompt: "hi", Resolution: ptr.To[int64](512)}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), map[string]string{":path": tt.path})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			typed := &request.InferenceRequestBody{
+				Responses:     got.Body.Responses,
+				Conversations: got.Body.Conversations,
+				TextToSpeech:  got.Body.TextToSpeech,
+				AudioGenerate: got.Body.AudioGenerate,
+				Embeddings:    got.Body.Embeddings,
+				Images:        got.Body.Images,
+			}
+			if diff := cmp.Diff(tt.want, typed); diff != "" {
+				t.Errorf("ParseRequest() typed body mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -2324,6 +2481,9 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 		},
 		{name: "missing messages", body: `{"tools":[]}`, wantErr: "invalid chat completions request: must have valid messages field"},
 		{name: "only_case_variant_Messages", body: `{"Messages":[{"role":"user","content":"hi"}]}`, wantErr: "invalid chat completions request: must have valid messages field"},
+		{name: "responses_only_case_variant_Input", path: reqcommon.PathResponses, body: `{"Input":"hi"}`, wantErr: "invalid responses request: must have input field"},
+		{name: "embeddings_only_case_variant_Input", path: reqcommon.PathEmbeddings, body: `{"Input":"hi"}`, wantErr: "invalid embeddings request: must have input or messages field"},
+		{name: "images_only_case_variant_Prompt", path: reqcommon.PathImagesGenerations, body: `{"Prompt":"hi"}`, wantErr: "invalid images generations request: must have prompt field"},
 		{name: "malformed JSON", body: `{"tools":[`, wantErr: "unexpected end of JSON input"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

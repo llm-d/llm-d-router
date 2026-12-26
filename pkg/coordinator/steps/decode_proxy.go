@@ -217,11 +217,12 @@ func writeGatewayError(logger logr.Logger, w http.ResponseWriter, apiType reqcom
 
 // serveDecode wraps transport with instrumentedTransport itself, so callers
 // pass the raw transport. Passing an already instrumented one counts the call
-// twice in upstream_request_total.
+// twice in upstream_request_total. It also applies the header timeout that the
+// context of proxyReq carries.
 func serveDecode(logger logr.Logger, transport http.RoundTripper, w http.ResponseWriter, proxyReq *http.Request,
 	upstream string, modifyResponse func(*http.Response) error) (out *decodeOutcome) {
 	var proxy *httputil.ReverseProxy
-	proxy, out = newDecodeProxy(logger, instrumentedTransport(transport, upstream), modifyResponse)
+	proxy, out = newDecodeProxy(logger, headerTimeoutTransport{next: instrumentedTransport(transport, upstream)}, modifyResponse)
 	defer func() {
 		r := recover()
 		if r == nil {

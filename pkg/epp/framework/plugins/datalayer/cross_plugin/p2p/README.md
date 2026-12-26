@@ -44,6 +44,33 @@ dataLayer:
     syncInterval: 20ms
 ```
 
+Optional TLS configuration under `p2p-syncer` `parameters`:
+
+```yaml
+  - type: p2p-syncer
+    name: p2p
+    parameters:
+      port: "9005"
+      stateTTL: 2s
+      refreshInterval: 100ms
+      tls:
+        certPath: /etc/p2p-tls/tls.crt
+        keyPath: /etc/p2p-tls/tls.key
+        caCertPath: /etc/p2p-tls/ca.crt
+        mtls: true
+        spiffeTrustDomain: cluster.local
+        clusterDomain: cluster.local
+        minVersion: VersionTLS12
+        namespace: my-namespace
+```
+
+Helm's `router.epp.crossReplica` block does not expose `tls` and rejects a
+manual `p2p-syncer` definition alongside the generated one. To enable TLS with
+Helm, keep `router.epp.crossReplica.enabled: false` and define both
+`p2p-syncer` and `k8s-peer-discovery` manually in `router.epp.pluginsConfig` or
+`router.epp.pluginsCustomConfig` with
+`router.epp.flags.allow-experimental-plugins: true`.
+
 Parameters:
 
 - `port`: TCP port this EPP listens on for peer state. Required. It must match
@@ -78,6 +105,59 @@ Parameters:
   deleted. A key at the limit evicts old snapshot values but ignores new
   sequenced windows; see [State Model](#state-model). An evicted band counts as
   no peer demand, which can end the holdback of lower-priority requests early.
+- `tls`: Optional TLS and mTLS settings for peer connections. When omitted,
+  connections use plaintext TCP.
+  - `certPath`: Absolute path to the PEM leaf certificate chain. Required when
+    `tls` is set. Hot-reloaded with `certwatcher` after the listener opens.
+  - `keyPath`: Absolute path to the PEM private key matching `certPath`.
+    Required when `tls` is set. Hot-reloaded with `certwatcher` after the
+    listener opens.
+  - `caCertPath`: Absolute path to the PEM CA bundle used to verify peer
+    certificates. Required when `tls` is set. Loaded once at startup; changing
+    the CA bundle requires restarting EPP (`certwatcher` reloads only `certPath`
+    and `keyPath`).
+  - `mtls`: When `true`, require and verify client certificates and bind each
+    inbound stream to the authenticated peer identity on both `v1`
+    (`env.Replica`/`env.Pod`) and `v2` (`Hello.replica_id`/`Hello.pod_name`)
+    streams. The replica ID must be `<pod>-<uuid>`, match the pod name and
+    authenticated peer pod identity, and remain fixed for the stream (on `v2`,
+    subsequent `Heartbeat`, `Snapshot`, `Sequence`, and `Leaving` frames use the
+    verified `Hello` identity and later `Hello` frames are ignored). Defaults to
+    `false`.
+  - `spiffeTrustDomain`: Exact SPIFFE trust domain required whenever a local
+    or peer certificate carries a SPIFFE URI SAN. Accepted SPIFFE paths are
+    `/ns/<namespace>/pod/<pod>` and `/ns/<namespace>/sa/<sa>/pod/<pod>`.
+    Workload-only `/ns/<namespace>/sa/<sa>` identities are rejected.
+  - `clusterDomain`: Kubernetes cluster domain used for DNS SAN fallback when
+    no SPIFFE URI SAN is present. Defaults to `cluster.local`. Accepted DNS
+    forms are `<pod>.<namespace>.pod.<clusterDomain>` and
+    `<pod>.<service>.<namespace>.svc.<clusterDomain>`. Wildcards and shared
+    service names are not accepted as pod identities.
+  - `minVersion`: Minimum TLS version (`VersionTLS12` or `VersionTLS13`).
+    Defaults to `VersionTLS12`. Versions below TLS 1.2 are rejected.
+  - `namespace`: Expected namespace for peer identities. Defaults to `NAMESPACE`
+    when set, or to the local certificate's namespace when both `tls.namespace`
+    and `NAMESPACE` are empty; fails startup if both are set and differ.
+
+`p2p-syncer` resolves the local pod identity from `POD_NAME` when set and
+falls back to the OS hostname otherwise (matching `k8s-peer-discovery`). When
+`tls` is configured, because `p2p-syncer` uses the same certificate for
+inbound and outbound connections, an mTLS leaf certificate with restricted
+Extended Key Usage (EKU) must allow both server authentication and client
+authentication. Local certificate identity (and namespace when set) is validated
+at startup for both TLS-only and mTLS modes, and `Start` rejects a local pod
+identity that does not match the certificate pod identity before opening the
+listener. When `mtls: true`, `Start` also requires the local pod identity to
+be a valid DNS-1123 label. SPIFFE URI SANs take precedence over DNS
+SANs with no fallback to DNS if a SPIFFE URI SAN is present and invalid or
+mismatched. IP SANs are ignored. Certificate verification rejects untrusted
+chains, wrong identities, and wildcard identities on both initial and resumed
+TLS sessions. `acceptAnyAddress: true` disables the discovery IP check even when
+`mtls: true`; certificate verification validates peer identity against the CA
+and namespace rather than discovery membership, and mTLS still enforces replica
+identity binding. When `acceptAnyAddress: true` and `mtls: false`, startup
+logs an informational message noting that inbound peer identity is not bound to
+a client certificate.
 
 ### Publisher timing
 
@@ -290,16 +370,20 @@ when one process handles every request of a logical request.
 
 The plugin needs no server. Every EPP replica must be able to reach every other
 replica's `port` over TCP, and the replicas must be in the peer set of the
-discovery plugin. Connections use unencrypted TCP with no authentication, so
-`port` should be reachable only from EPP pods, for example through a
-NetworkPolicy. The source address check stops a pod outside the peer set from
-opening a connection. A replica inside the peer set, a former peer on a
-connection it opened while in the set, or a pod that can send from a peer's
-address can still hold every connection, take the place of peer replicas, and
-send values for this EPP's endpoints. With `acceptAnyAddress` set, any pod that
-can reach `port` can, and network isolation is the only control. Unless
-`acceptAnyAddress` is set, the listener refuses every source that is not a
-peer's IP, so do not point probes or debugging clients at `port`.
+discovery plugin. Connections use unencrypted TCP with no authentication unless `tls` is
+configured, so `port` should be reachable only from EPP pods, for example
+through a NetworkPolicy. With `tls.mtls: true`, peer connections are
+authenticated by SPIFFE URI SAN (preferred) or Kubernetes pod DNS SAN fallback,
+and inbound `v1` and `v2` streams are bound to the authenticated pod identity
+and replica ID. Without `tls.mtls`, the source address check stops a pod outside
+the peer set from opening a connection, while a replica inside the peer set, a
+former peer on a connection it opened while in the set, or a pod that can send
+from a peer's address can still hold every connection, take the place of peer
+replicas, and send values for this EPP's endpoints. With `acceptAnyAddress` set
+and `tls.mtls` false, any pod that can reach `port` can, and network isolation
+is the only control. Unless `acceptAnyAddress` is set, the listener refuses
+every source that is not a peer's IP, so do not point probes or debugging
+clients at `port`.
 
 The plugin binds `port` when the EPP starts, even when only
 `flowControl.crossReplica` names it or no data-layer plugin contributes state.
@@ -318,4 +402,5 @@ retransmits on the open connection, which can take several seconds.
 
 - [Plugins Index](../../../README.md)
 - [Peer Discovery](../../../../../../../docs/peer-discovery.md)
+- [Traffic, drop and link metrics](../../../../../../../docs/metrics.md#p2p-syncer-traffic-drops-and-links)
 - [Sequenced lag and repair metrics](../../../../../../../docs/metrics.md#p2p-syncer-v2-sequenced-lag-and-repair)

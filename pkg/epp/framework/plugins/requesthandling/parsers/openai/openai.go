@@ -558,7 +558,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case conversationsAPI:
 		validationErr := errors.New("invalid conversations request: must have items field")
 		var conversations request.ConversationsRequest
-		if err := json.Unmarshal(rawBody, &conversations); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &conversations); err != nil {
 			return nil, requestBodyDecodeError(err, "conversations", validationErr)
 		}
 		if len(conversations.Items) == 0 {
@@ -572,7 +572,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			return body, nil
 		}
 		var responses request.ResponsesRequest
-		if err := json.Unmarshal(rawBody, &responses); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &responses); err != nil {
 			return nil, requestBodyDecodeError(err, "responses", validationErr)
 		}
 		if responses.Input() == nil {
@@ -598,7 +598,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			SpeakerEmbedding json.RawMessage `json:"speaker_embedding,omitempty"`
 			XVectorOnlyMode  *bool           `json:"x_vector_only_mode,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &speechRequest); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &speechRequest); err != nil {
 			return nil, requestBodyDecodeError(err, "text to speech", errors.New("invalid text to speech request: input, instructions, ref_text, and cache_salt must be strings and x_vector_only_mode a boolean"))
 		}
 		if speechRequest.Input == nil {
@@ -648,7 +648,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			Input          *string `json:"input"`
 			NegativePrompt string  `json:"negative_prompt,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &generateRequest); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &generateRequest); err != nil {
 			return nil, requestBodyDecodeError(err, "audio generate", errors.New("invalid audio generate request: input and negative_prompt must be strings"))
 		}
 		if generateRequest.Input == nil {
@@ -679,7 +679,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case embeddingsAPI:
 		validationErr := errors.New("invalid embeddings request: must have input or messages field")
 		var embeddings request.EmbeddingsRequest
-		if err := json.Unmarshal(rawBody, &embeddings); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &embeddings); err != nil {
 			return nil, requestBodyDecodeError(err, "embeddings", validationErr)
 		}
 		if embeddings.IsEmpty() {
@@ -690,7 +690,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case imagesGenerationsAPI:
 		validationErr := errors.New("invalid images generations request: must have prompt field")
 		var images request.ImagesGenerationsRequest
-		if err := json.Unmarshal(rawBody, &images); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &images); err != nil {
 			return nil, requestBodyDecodeError(err, "images generations", validationErr)
 		}
 		if images.Prompt == "" {
