@@ -107,6 +107,11 @@ var (
 	featLength     = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "length")
 	featMMHash     = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "mm_hash")
 
+	mediaExpanded  = protoscan.FieldNum(&vllmpb.MediaItem{}, "expanded")
+	expandedOffset = protoscan.FieldNum(&vllmpb.ExpandedMedia{}, "offset")
+	expandedLength = protoscan.FieldNum(&vllmpb.ExpandedMedia{}, "length")
+	expandedMMHash = protoscan.FieldNum(&vllmpb.ExpandedMedia{}, "mm_hash")
+
 	respPromptInfo = protoscan.FieldNum(&vllmpb.GenerateResponse{}, "prompt_info")
 	respOutputs    = protoscan.FieldNum(&vllmpb.GenerateResponse{}, "outputs")
 
@@ -747,7 +752,7 @@ func (r *Request) copyKVBody(extra int) {
 // submessage before rewriting or forwarding the item.
 func validateMediaItem(body []byte) error {
 	return protoscan.ForEachField(body, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
-		if num == mediaFeatures && wt == protowire.BytesType {
+		if (num == mediaFeatures || num == mediaExpanded) && wt == protowire.BytesType {
 			return protoscan.Validate(value)
 		}
 		return nil

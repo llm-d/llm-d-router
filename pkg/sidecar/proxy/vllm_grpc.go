@@ -1333,6 +1333,12 @@ func matchVLLMMooncakeItems(items []ecMooncakeItem, params map[string]any) error
 	return nil
 }
 
+// hasExpandedHash reports whether item is expanded media with an mm_hash. The
+// worker uses that hash as the key and rejects the item when it also has a uuid.
+func hasExpandedHash(item vllmwire.MediaItem) bool {
+	return item.HasExpanded && len(item.MMHash) > 0
+}
+
 // handleECMooncakeVLLMGRPC dispatches encoder pushes over vllm.Inference for
 // ECMooncakeConnector and forwards ec_transfer_params to the EC consumer.
 func (s *Server) handleECMooncakeVLLMGRPC(
@@ -1370,7 +1376,11 @@ func (s *Server) handleECMooncakeVLLMGRPC(
 		needsUUID := false
 		for i, item := range plan.items {
 			id := item.UUID
-			if !item.HasFeatures && id == "" {
+			switch {
+			case item.HasFeatures || id != "":
+			case hasExpandedHash(item):
+				id = string(item.MMHash)
+			default:
 				id = item.ContentDigest()
 				needsUUID = true
 			}
@@ -1383,7 +1393,7 @@ func (s *Server) handleECMooncakeVLLMGRPC(
 			rewritten := make([][]byte, len(plan.items))
 			for i, item := range plan.items {
 				rewritten[i] = item.Body
-				if item.UUID == "" {
+				if item.UUID == "" && !hasExpandedHash(item) {
 					rewritten[i] = item.RewrittenBody(mcItems[i].uuid, nil)
 				}
 			}

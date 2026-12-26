@@ -1169,6 +1169,36 @@ func TestEncoderSubFrameAllocations(t *testing.T) {
 	}), 1.0, "only the output frame")
 }
 
+// The generated bindings have no MediaItem.expanded, so the fields are written
+// by number.
+func TestMediaItemsExpanded(t *testing.T) {
+	expanded := protowire.AppendTag(nil, 3, protowire.BytesType)
+	expanded = protowire.AppendString(expanded, "png")
+	expanded = protowire.AppendTag(expanded, expandedOffset, protowire.VarintType)
+	expanded = protowire.AppendVarint(expanded, 4)
+	expanded = protowire.AppendTag(expanded, expandedLength, protowire.VarintType)
+	expanded = protowire.AppendVarint(expanded, 2)
+	expanded = protowire.AppendTag(expanded, expandedMMHash, protowire.BytesType)
+	expanded = protowire.AppendString(expanded, "content:abc")
+	field := protowire.AppendTag(nil, mediaExpanded, protowire.BytesType)
+	field = protowire.AppendBytes(field, expanded)
+	raw := protowire.AppendTag(nil, mediaRawBytes, protowire.BytesType)
+	raw = protowire.AppendString(raw, "png")
+
+	item, err := parseMediaItem(field)
+	require.NoError(t, err)
+	require.Equal(t, MediaItem{HasExpanded: true, HasMMHash: true, MMHash: []byte("content:abc"), Offset: 4, Length: 2, Body: field}, item)
+
+	// The last source of the oneof wins.
+	body := slices.Concat(field, raw)
+	item, err = parseMediaItem(body)
+	require.NoError(t, err)
+	require.Equal(t, MediaItem{Body: body}, item)
+
+	_, err = parseMediaItem(append(protowire.AppendTag(nil, mediaExpanded, protowire.BytesType), protowire.AppendBytes(nil, []byte{0x20})...))
+	require.Error(t, err, "a truncated offset")
+}
+
 func TestMediaItems(t *testing.T) {
 	orig := sampleGenerateRequest(t)
 	payload := mustMarshal(t, orig)
