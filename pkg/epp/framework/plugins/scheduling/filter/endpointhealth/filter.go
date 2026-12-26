@@ -460,7 +460,9 @@ func (f *EndpointHealthFilter) observeStallBody(request *fwksched.InferenceReque
 	}
 	address := addressOf(targetEndpoint)
 	id := requestID(request, response)
-	if servedElsewhere(response, address) {
+	// The body of an unattributed response can come from a rank the sidecar
+	// picked, so it is no progress of this endpoint either.
+	if servedElsewhere(response, address) || failedStage(request, response) == routing.StageUnattributed {
 		f.tracker.forget(targetEndpoint.ID, address, id)
 		return
 	}
@@ -628,8 +630,8 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 			return
 		}
 	default:
-		// An encode failure names no single endpoint, and an unknown stage
-		// says nothing about any of them.
+		// An encode failure names no single endpoint, and StageUnattributed or
+		// an unknown stage says nothing about any of them.
 		return
 	}
 	f.tracker.observeResponse(log.FromContext(ctx), targetEndpoint.ID, address, failed, f.now())

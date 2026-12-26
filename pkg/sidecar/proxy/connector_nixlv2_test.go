@@ -1602,6 +1602,7 @@ var _ = Describe("NIXL Connector (v2)", func() {
 		Expect(rp.StatusCode).To(Equal(http.StatusBadGateway), string(response))
 		Expect(string(response)).To(ContainSubstring("internal error"))
 		Expect(env.decodeHandler.RequestCount.Load()).To(BeNumerically("==", 0))
+		Expect(rp.Header.Get(routing.FailedStageHeader)).To(Equal(routing.StageUnattributed))
 	})
 
 	It("serial READ-mode 2P2D uses a pod-local prefill header without changing decode metadata", func() {

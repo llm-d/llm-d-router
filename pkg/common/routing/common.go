@@ -107,9 +107,15 @@ const (
 	// the sidecar's --decode-header-timeout. A decode failure observed after
 	// the response is on the wire carries StageNone or StageNonePrefilled. A
 	// sidecar that predates the header writes no header at all, which tells the
-	// EPP it cannot attribute the status. The sidecar drops any value the model
-	// server set, so only the sidecar marks stages. The EPP strips the header
-	// before the response reaches the client. This comment and
+	// EPP it cannot attribute the status. StageUnattributed replaces the value
+	// on a response written before the sidecar called the decoder with no stage
+	// failed, on every response when the sidecar picked the decode data-parallel
+	// rank (--moriio-write-mode with --moriio-dp-size above 1), and on a prefill
+	// failure when it picked the prefill rank. A prefill on a rank the sidecar
+	// picked reports StageNone when it completes. The sidecar drops any value
+	// the model server set, so only the sidecar marks stages. The EPP charges
+	// StageUnattributed, or a value it does not know, to no endpoint, and strips
+	// the header before the response reaches the client. This comment and
 	// docs/disaggregation.md are the contract; other mentions point here.
 	FailedStageHeader = "x-llm-d-failed-stage"
 
@@ -122,6 +128,7 @@ const (
 	StageDecode        = "decode"
 	StageNone          = "none"
 	StageNonePrefilled = "none-prefilled"
+	StageUnattributed  = "unattributed"
 )
 
 // IsTCPPort reports whether port is in 1-65535.
