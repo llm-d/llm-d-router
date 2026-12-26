@@ -1182,3 +1182,39 @@ func BenchmarkVllmInferenceParser_ParseRequest8KTokens1MBMedia(b *testing.B) {
 		}
 	}
 }
+
+func TestVllmInferenceParser_ParseResponse_FinishReason(t *testing.T) {
+	t.Parallel()
+
+	parser := NewVllmInferenceParser()
+	tests := []struct {
+		name   string
+		reason vllmpb.FinishInfo_FinishReason
+		want   string
+	}{
+		{name: "stop", reason: vllmpb.FinishInfo_STOP, want: "stop"},
+		{name: "length", reason: vllmpb.FinishInfo_LENGTH, want: "length"},
+		{name: "aborted", reason: vllmpb.FinishInfo_ABORTED, want: "abort"},
+		{name: "repetition", reason: vllmpb.FinishInfo_REPETITION, want: "repetition"},
+		{name: "not finished", reason: vllmpb.FinishInfo_NOT_FINISHED, want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			frame, err := grpcframe.MarshalProto(&vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					FinishInfo: &vllmpb.FinishInfo{
+						NumOutputTokens: 4,
+						FinishReason:    tt.reason,
+					},
+				},
+			})
+			require.NoError(t, err)
+			got, err := parser.ParseResponse(context.Background(), frame, nil, true)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Equal(t, tt.want, got.FinishReason)
+		})
+	}
+}
