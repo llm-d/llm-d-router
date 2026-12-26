@@ -53,14 +53,15 @@ var (
 	_ fwkplugin.ConsumerPlugin = &Scorer{}
 )
 
-// Config holds the scorer's tunables. The percentiles and the minRequests
-// threshold belong to the latency-observer-producer-hub and arrive in its snapshot.
+// Config holds the scorer's tunables. The percentiles and the calibration
+// thresholds belong to the latency-observer-producer-hub and arrive in its snapshot.
 // See README.md for what each field does.
 type Config struct {
 	// Probability that an under-observed endpoint is probed. Range [0, 1].
 	ExplorationRate float64 `json:"explorationRate,omitempty"`
-	// Minimum in-flight separation for the low-load anchor to be usable as
-	// a curve anchor; below it their slope is noise. Must be > 0.
+	// Minimum in-flight separation between two buckets before the segment
+	// between them is interpolated; below it the nearer bucket's P50 is used.
+	// Must be > 0.
 	MinInflightGap float64 `json:"minInflightGap,omitempty"`
 	// Quantization step in seconds, so endpoints closer together than this tie
 	// rather than one winning on a meaningless difference. Must be >= 0.
@@ -128,7 +129,7 @@ func NewScorer(cfg Config) *Scorer {
 		explorationRate:     cfg.ExplorationRate,
 		minInflightGap:      cfg.MinInflightGap,
 		roundTTFTStep:       cfg.RoundTTFTStep,
-		percentilesDataKey:  attrlatency.TTFTPercentilesDataKey.WithNonEmptyProducerName(cfg.TTFTPercentilesProducerName),
+		percentilesDataKey:  attrlatency.TTFTPercentilesByRequestsDataKey.WithNonEmptyProducerName(cfg.TTFTPercentilesProducerName),
 		inFlightLoadDataKey: attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
 	}
 }
@@ -163,7 +164,7 @@ func (s *Scorer) WithRoundTTFTStep(step float64) *Scorer {
 func (s *Scorer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
-			s.percentilesDataKey:  attrlatency.TTFTPercentiles{},
+			s.percentilesDataKey:  attrlatency.LoadBuckets{},
 			s.inFlightLoadDataKey: attrconcurrency.InFlightLoad{},
 		},
 	}
@@ -172,18 +173,26 @@ func (s *Scorer) Consumes() fwkplugin.DataDependencies {
 // eval is the per-endpoint working state for one Score call.
 type eval struct {
 	pred        float64
-	hasBaseline bool // load anchors usable, so the full curve applies
+	hasBaseline bool // a published bucket curve applies
 	hasFloor    bool // has a service floor, i.e. is not cold
 }
 
 // calibration reports what the snapshot alone says is known about an endpoint,
 // independent of any prediction.
-func calibration(m *attrlatency.TTFTPercentiles) (floor float64, hasFloor, hasBaseline bool) {
-	floor = m.Floor()
-	if floor == 0 {
+//
+// One published bucket counts as a baseline: an endpoint whose load stays inside
+// one doubling bucket is trusted on that bucket's P50. An endpoint whose buckets
+// are all below BucketThreshold is trusted on the merged view when that view has
+// enough mass.
+//
+// The floor is the snapshot's long-term service floor, gated on the cumulative
+// observation count so an endpoint that has already calibrated does not read cold
+// again after a brief lull.
+func calibration(m *attrlatency.LoadBuckets) (floor float64, hasFloor, hasBaseline bool) {
+	if m == nil || m.Floor <= 0 || float64(m.TotalRequests) < m.CalibrationThreshold {
 		return 0, false, false
 	}
-	return floor, true, m.RecentRequestCount >= m.CalibrationThreshold && m.InflightAtTypicalLoad > 0 && m.TypicalLoadTTFT > floor
+	return m.Floor, true, len(m.Buckets) >= 1 || m.Overall.Requests >= m.CalibrationThreshold
 }
 
 // Score ranks endpoints by predicted TTFT, min-max normalized so the lowest
@@ -268,7 +277,10 @@ func (s *Scorer) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoi
 		}
 	}
 
-	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
+	// Per-candidate lines are TRACE: one per candidate per request is
+	// O(endpoints) on the request path, which at a hundred endpoints is more log
+	// than the rest of the process produces.
+	if debugLogger := log.FromContext(ctx).V(logutil.TRACE); debugLogger.Enabled() {
 		for i, endpoint := range endpoints {
 			if endpoint == nil || endpoint.GetMetadata() == nil {
 				continue
@@ -287,13 +299,13 @@ func (s *Scorer) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoi
 
 // read pulls the endpoint's published snapshot and its live in-flight count.
 // A missing or malformed snapshot yields the zero value, which reads as cold.
-func (s *Scorer) read(endpoint fwksched.Endpoint) (percentiles *attrlatency.TTFTPercentiles, inflight float64, hasInflight bool) {
-	percentiles = &attrlatency.TTFTPercentiles{}
+func (s *Scorer) read(endpoint fwksched.Endpoint) (percentiles *attrlatency.LoadBuckets, inflight float64, hasInflight bool) {
+	percentiles = &attrlatency.LoadBuckets{}
 	if endpoint == nil {
 		return percentiles, 0, false
 	}
 	if raw, ok := endpoint.Get(s.percentilesDataKey); ok {
-		if typed, ok := raw.(*attrlatency.TTFTPercentiles); ok && typed != nil {
+		if typed, ok := raw.(*attrlatency.LoadBuckets); ok && typed != nil {
 			percentiles = typed
 		}
 	}
@@ -306,34 +318,120 @@ func (s *Scorer) read(endpoint fwksched.Endpoint) (percentiles *attrlatency.TTFT
 	return percentiles, 0, false
 }
 
-// predict evaluates the endpoint's TTFT-vs-load curve at cur, its live
-// in-flight count. The curve runs through A (0, floor), B (InflightAtLowLoad,
-// LowLoadTTFT) and C (InflightAtTypicalLoad, TypicalLoadTTFT); every point is measured. See
-// README.md for why three points rather than two.
+// predict evaluates the endpoint's TTFT-vs-load curve at cur, its live in-flight
+// count, interpolating between the buckets whose measured mean load brackets it.
 //
-// Only meaningful for an endpoint with a baseline; callers use the floor alone
-// otherwise.
-func (s *Scorer) predict(m *attrlatency.TTFTPercentiles, floor, cur float64) (pred float64) {
-	// The low point is admissible only when it is separated from the high point
-	// in load, ordered below it in latency, and above the floor. Otherwise its
-	// segment slopes on noise, or downwards.
-	useLow := m.InflightAtTypicalLoad-m.InflightAtLowLoad >= s.minInflightGap &&
-		m.TypicalLoadTTFT > m.LowLoadTTFT &&
-		m.LowLoadTTFT > floor &&
-		m.InflightAtLowLoad > 0
-
-	switch {
-	case useLow && cur < m.InflightAtLowLoad:
-		// Segment A->B. Extending the steeper B->C slope backwards instead
-		// would predict a draining-but-still-loaded endpoint at its idle
-		// latency, so it would win every decision it appeared in.
-		pred = floor + cur*(m.LowLoadTTFT-floor)/m.InflightAtLowLoad
-	case useLow:
-		// Segment B->C, extended beyond C.
-		pred = m.LowLoadTTFT + (cur-m.InflightAtLowLoad)*(m.TypicalLoadTTFT-m.LowLoadTTFT)/(m.InflightAtTypicalLoad-m.InflightAtLowLoad)
-	default:
-		// Low point inadmissible: the single floor chord A->C, extended beyond C.
-		pred = floor + cur*(m.TypicalLoadTTFT-floor)/m.InflightAtTypicalLoad
+// The curve's points are the (MeanLoad, P50) pairs the buckets publish, so a
+// bucket whose observations arrived unevenly contributes the load it actually saw
+// rather than its nominal range. A single bucket has no slope, and an endpoint with
+// no published bucket is predicted from the merged view.
+func (s *Scorer) predict(m *attrlatency.LoadBuckets, floor, cur float64) (pred float64) {
+	// The curve must not predict a faster endpoint as load rises. A noisy bucket,
+	// often the least-loaded one while the endpoint warms up, is fitted by
+	// weighted isotonic regression over the bucket P50s so the curve stays
+	// non-decreasing without pinning every later point to the noisiest early one.
+	var scratch [16]attrlatency.BucketPercentiles
+	var blocks [16]pavBlock
+	curve := isotonicCurve(m.Buckets, scratch[:0], blocks[:0])
+	if len(curve) == 0 {
+		return max(m.Overall.P50, floor)
 	}
-	return max(pred, floor)
+
+	first := curve[0]
+	// Below the least-loaded bucket the curve joins the floor at zero load. Chaining
+	// the first segment's slope backwards instead would predict a draining but still
+	// loaded endpoint at its idle latency, so it would win every decision it appeared
+	// in.
+	if cur <= first.MeanLoad {
+		if first.MeanLoad <= 0 {
+			return max(first.P50, floor)
+		}
+		return max(floor+cur*(first.P50-floor)/first.MeanLoad, floor)
+	}
+	if len(curve) == 1 {
+		return max(first.P50, floor)
+	}
+
+	for i := 0; i+1 < len(curve); i++ {
+		if cur <= curve[i+1].MeanLoad {
+			return max(s.interpolate(curve[i], curve[i+1], cur), floor)
+		}
+	}
+
+	// Above the most-loaded bucket the last observed slope is extended, which is the
+	// only segment the data supports past its end.
+	last := len(curve) - 1
+	return max(s.interpolate(curve[last-1], curve[last], cur), floor)
+}
+
+// pavBlock is one pooled block of the isotonic regression: the weighted sum of
+// P50, the weight, and how many buckets it covers.
+type pavBlock struct {
+	sumWeighted float64
+	sumWeight   float64
+	count       int
+}
+
+// isotonicCurve fits the bucket P50s to a non-decreasing curve in load by
+// weighted isotonic regression (pool-adjacent-violators), with each bucket's
+// Requests as its weight. A bucket whose mean load is not above the previous
+// one's is dropped. out and blocks are scratch slices so the hot path does not
+// allocate.
+func isotonicCurve(buckets []attrlatency.BucketPercentiles, out []attrlatency.BucketPercentiles, blocks []pavBlock) []attrlatency.BucketPercentiles {
+	out = out[:0]
+	for _, bucket := range buckets {
+		if len(out) > 0 && bucket.MeanLoad <= out[len(out)-1].MeanLoad {
+			continue
+		}
+		out = append(out, bucket)
+	}
+
+	blocks = blocks[:0]
+	for _, bucket := range out {
+		weight := bucket.Requests
+		if weight <= 0 {
+			weight = 1
+		}
+		blocks = append(blocks, pavBlock{sumWeighted: weight * bucket.P50, sumWeight: weight, count: 1})
+		for len(blocks) >= 2 {
+			last := blocks[len(blocks)-1]
+			prev := blocks[len(blocks)-2]
+			if prev.sumWeighted/prev.sumWeight <= last.sumWeighted/last.sumWeight {
+				break
+			}
+			blocks = blocks[:len(blocks)-2]
+			blocks = append(blocks, pavBlock{
+				sumWeighted: prev.sumWeighted + last.sumWeighted,
+				sumWeight:   prev.sumWeight + last.sumWeight,
+				count:       prev.count + last.count,
+			})
+		}
+	}
+
+	index := 0
+	for _, block := range blocks {
+		mean := block.sumWeighted / block.sumWeight
+		for range block.count {
+			out[index].P50 = mean
+			index++
+		}
+	}
+	return out
+}
+
+// interpolate reads the curve between two buckets at cur. A separation narrower
+// than minInflightGap slopes on noise, so the nearer bucket's P50 stands in for the
+// slope rather than being extrapolated across it.
+func (s *Scorer) interpolate(low, high attrlatency.BucketPercentiles, cur float64) float64 {
+	span := high.MeanLoad - low.MeanLoad
+	if span <= 0 {
+		return high.P50
+	}
+	if span < s.minInflightGap {
+		if cur-low.MeanLoad <= high.MeanLoad-cur {
+			return low.P50
+		}
+		return high.P50
+	}
+	return low.P50 + (cur-low.MeanLoad)*(high.P50-low.P50)/span
 }

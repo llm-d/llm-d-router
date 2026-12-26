@@ -33,78 +33,49 @@ packages, so this one carries no windows, percentiles or observation state of it
 
 ## Prediction
 
-Every endpoint has a latency curve: how long a new request waits as a function of how many requests
-are already in flight. The observer measures three anchor points on it and this scorer interpolates.
+Every endpoint has a latency curve: how long a request waits as a function of the load it joins. The
+observer measures it as a set of buckets, each carrying a distribution and the mean load its
+observations arrived at. This scorer interpolates between those points.
 
-| anchor | coordinates | meaning |
-|---|---|---|
-| **A** | `(0, FloorTTFT)` | queue-free service time |
-| **B** | `(InflightAtLowLoad, LowLoadTTFT)` | low-load anchor (default P25) |
-| **C** | `(InflightAtTypicalLoad, TypicalLoadTTFT)` | typical-load anchor (default P50) |
-
-**A** and **C** always define the curve. **B** is inserted between them only when
-[admissible](#when-the-low-load-anchor-is-used), splitting it into two segments. Any single prediction
-reads one segment, so it uses two of the three anchors. Every anchor is something the observer
-measured.
+Each bucket contributes one point: `(MeanLoad, P50)`. Using the measured load rather than the bucket's
+nominal range matters, because a bucket that happened to receive mostly one value should be placed
+where it actually sits.
 
 ```
-if B admissible:
-    if inflight < InflightAtLowLoad:             # segment A->B
-        predictedTTFT = FloorTTFT + inflight * (LowLoadTTFT - FloorTTFT) / InflightAtLowLoad
-    else:                                        # segment B->C, extended past C
-        predictedTTFT = LowLoadTTFT + (inflight - InflightAtLowLoad) *
-                        (TypicalLoadTTFT - LowLoadTTFT) / (InflightAtTypicalLoad - InflightAtLowLoad)
-else:                                            # segment A->C, extended past C
-    predictedTTFT = FloorTTFT + inflight * (TypicalLoadTTFT - FloorTTFT) / InflightAtTypicalLoad
+below the least-loaded bucket:  pred = floor + cur * (first.P50 - floor) / first.MeanLoad
+between two buckets:            pred = low.P50 + (cur - low.MeanLoad) * (high.P50 - low.P50) / span
+above the most-loaded bucket:   the last observed slope is extended
 ```
 
-`inflight` is read live from the `InFlightLoad` attribute at scoring time, not from the snapshot, so
-the curve is always evaluated at the endpoint's load right now.
+**Why the curve is joined at the floor below the first bucket.** Chaining the first segment's slope
+backwards instead would predict a draining-but-still-loaded endpoint at its idle latency, so it would
+win every decision it appeared in.
 
-The curve is continuous (both branches give `LowLoadTTFT` at `InflightAtLowLoad`), equals `FloorTTFT`
-at zero load, and is monotone non-decreasing given `FloorTTFT < LowLoadTTFT < TypicalLoadTTFT`, which
-the admissibility checks enforce. `predictedTTFT` is clamped to `>= FloorTTFT` as a defensive guard.
+**Why the curve is fitted monotone.** When a bucket measures lower latency than a less-loaded one, one of the two is noise, often the less-loaded bucket while the endpoint warms up. The bucket P50s are fitted to a non-decreasing curve by weighted isotonic regression (pool-adjacent-violators) with each bucket's `Requests` as weight, so the curve reacts to load without pinning every later point to one noisy bucket.
 
-**Why three anchors and not two.** TTFT rises *faster than linearly* with in-flight load as an
-endpoint approaches saturation. A single chord from the floor to **C** cuts across that convex curve
-and under-predicts in between; **B** lets the curve bend so the loaded segment follows the local slope
-where the endpoint is actually operating.
+**Why a narrow segment is not interpolated across.** Two buckets separated by less than
+`minInflightGap` slope on noise, so the nearer bucket's P50 stands in for the slope.
 
-**Why A-B is a segment of its own.** The B-C slope is measured where queueing dominates, so it is
-steep. Running it backwards below **B** makes TTFT cross below the floor within a handful of
-requests. A draining-but-still-loaded endpoint would be predicted at its idle latency and win every
-decision it appeared in. Interpolating from `(0, FloorTTFT)` matches how TTFT flattens as the queue
-drains.
-
-### When the low-load anchor is used
-
-**B** is admissible only when all of these hold. They are conditions on a measured anchor, not
-tuning knobs:
-
-| check | condition | why |
-|---|---|---|
-| separated in load | `InflightAtTypicalLoad - InflightAtLowLoad >= minInflightGap` | the B-C slope is `change in TTFT over change in inflight`; if both anchors sit at the same load that denominator is noise and the slope is meaningless |
-| ordered in latency | `TypicalLoadTTFT > LowLoadTTFT` | TTFT must rise with the percentile. If noise inverts them the slope goes negative and the *most* loaded endpoint scores best |
-| above the floor | `LowLoadTTFT > FloorTTFT` | the floor is a long-window statistic and `LowLoadTTFT` a recent one, so after a drain the recent P25 can fall below it, tilting the A-B segment downwards |
-| positive in-flight | `InflightAtLowLoad > 0` | keeps the A-B divisor safe; the gap check alone does not imply it |
-
-When **B** is dropped the curve is the single floor chord **A to C**, which is well defined at any
-load.
+**Why a single bucket is not extrapolated.** One point has no slope, so its P50 stands alone; the
+endpoint is trusted on that value rather than predicted from a fabricated trend.
 
 ## Endpoint states
 
-The observer's snapshot carries its own counts and calibration threshold, so the scorer classifies
-each endpoint without a parameter of its own:
+The snapshot carries its own counts and thresholds, so the scorer classifies each endpoint without a
+parameter of its own:
 
-- **cold**: `Floor() == 0` (never observed, or fewer observations than `CalibrationThreshold`, so the
-  floor is not yet trustworthy). Seeded optimistically at the best observed TTFT.
-- **seed**: has a floor but is not calibrated (`RecentRequestCount < CalibrationThreshold`, or no
-  in-flight anchor). Predicts at the floor.
-- **trusted**: `RecentRequestCount >= CalibrationThreshold`, `InflightAtTypicalLoad > 0`,
-  `TypicalLoadTTFT > floor`. Uses the curve above.
+- **cold**: `Floor` is zero, or `TotalRequests` is below `CalibrationThreshold`. Never observed, or
+  never observed enough. Seeded optimistically at the best prediction.
+- **seed**: has a floor but publishes neither a bucket nor a merged view with enough mass. Predicts
+  at the floor.
+- **trusted**: has a floor and either at least one bucket, or a merged view whose `Requests` reaches
+  `CalibrationThreshold`. The curve applies, or the merged view's P50 when there is no bucket.
 
 An endpoint whose live in-flight load cannot be read is demoted to untrusted: the curve would be
 evaluated at an unknown load, so exploration governs it instead.
+
+The floor is a long-term statistic, so it survives a quiet spell: an endpoint that has already
+calibrated does not read cold again after going briefly idle.
 
 ## Score
 
@@ -136,7 +107,7 @@ and ties for the win, taking a share of all traffic before anything is known abo
 | Parameter | Default | Description | Tuning |
 |---|---|---|---|
 | `explorationRate` | 0.1 | Per-endpoint probability of probing an under-observed endpoint. Range `[0, 1]` | Raise to give new or recovered endpoints a better chance of being tried; `0` sends everything to the trusted winner |
-| `minInflightGap` | 2.0 | In-flight separation the two load anchors need before the low-load one is used. Must be > 0 | Raise to be stricter about when the curve is trusted; lower to use it on endpoints whose load barely varies |
+| `minInflightGap` | 2.0 | In-flight separation two buckets need before the segment between them is interpolated; below it the nearer bucket's P50 is used. Must be > 0 | Raise to be stricter about when a slope is trusted; lower to interpolate across endpoints whose load barely varies |
 | `roundTTFTStep` | 0.0 | Rounding step for predictions, in seconds. `0` disables. Must be >= 0 | Set to about `0.01` (10 ms) when endpoints swap over differences too small to matter |
 | `ttftPercentilesProducerName` | "" | Which `latency-observer-producer-hub` instance to read. Empty uses the default | n/a |
 | `inFlightLoadProducerName` | "" | Which `inflight-load-producer` instance to read. Empty uses the default | n/a |
@@ -169,11 +140,12 @@ dataLayer:
 
 Both plugins are Alpha, so the EPP must run with `--allow-experimental-plugins`.
 
-Debug logging at `--v 4` emits one `latency-observation score` line per candidate with its
-`predictedTTFT`, `score` and `hasBaseline`.
+Debug logging at `--v 5` (TRACE) emits one `latency-observation score` line per candidate with its
+`predictedTTFT`, `score` and `hasBaseline`. The line is per candidate, so it sits above DEBUG: at a
+hundred endpoints it is the bulk of the process output.
 
 See the [observer README](../../../requesthandling/dataproducer/latencyobserver/README.md) for how the
-three anchors are measured.
+buckets are measured, and why two load axes are published.
 
 With [`multicluster-rendezvous-filter`](../../filter/rendezvous/README.md), this scorer (with
 `multicluster-kv-cache-utilization-scorer`) picks the cluster for spilled conversations.
