@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -151,10 +152,18 @@ func loadConfig(path string) (*routerConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := v.ReadInConfig(); err != nil {
+	data, err := os.ReadFile(path) //#nosec G304 -- operator-configured path
+	if err != nil {
+		return nil, fmt.Errorf("reading config: %w", err)
+	}
+	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
 	if err := config.PrepareSections(v, "server", "backend", "epp"); err != nil {
+		return nil, err
+	}
+	// A misspelled backend or epp key fails here, any other in config.Load.
+	if err := config.CheckKeys(data, &routerFile{}); err != nil {
 		return nil, err
 	}
 	v.AutomaticEnv()
@@ -185,8 +194,7 @@ func loadConfig(path string) (*routerConfig, error) {
 		v.SetDefault(key, value)
 	}
 	var file routerFile
-	// A misspelled backend or epp key fails here, any other in config.Load.
-	if err := v.UnmarshalExact(&file); err != nil {
+	if err := v.Unmarshal(&file); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
 	}
 

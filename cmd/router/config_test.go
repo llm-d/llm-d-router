@@ -361,6 +361,16 @@ func TestLoadConfig_Errors(t *testing.T) {
 			want: "read_timeout",
 		},
 		{
+			name: "unknown_backend_key_without_a_value",
+			body: "backend:\n  schemes:\n" + eppBlock,
+			want: "unknown config keys: backend.schemes",
+		},
+		{
+			name: "unknown_epp_key_without_a_value",
+			body: eppBlock + "  poolname: {}\n",
+			want: "unknown config keys: epp.poolname",
+		},
+		{
 			name: "server_limit_above_budget",
 			body: "server:\n  max_request_body_size: 64\n" + eppBlock + "  request_body_memory_limit: 32Mi\n",
 			want: "must not exceed request-body-memory-limit",

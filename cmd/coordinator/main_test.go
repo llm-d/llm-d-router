@@ -100,32 +100,40 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+const validPipeline = "pipeline:\n  kv_connector: kv-nixl\n  steps:\n    - type: prefill\n    - type: decode\n"
+
+// validateConfig runs the coordinator with --validate-config on a file with body.
+func validateConfig(t *testing.T, body string) (string, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "coordinator.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "--validate-config", "--config", path)
+	cmd.Env = append(os.Environ(), "RUN_COORDINATOR_MAIN=1")
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
 func TestValidateConfigFlag(t *testing.T) {
-	const pipeline = "pipeline:\n  kv_connector: kv-nixl\n  steps:\n    - type: prefill\n    - type: decode\n"
+	out, err := validateConfig(t, "gateway:\n  address: http://gateway\n  auth_secret_file: /not/mounted/here\n"+validPipeline)
+	require.NoError(t, err, "%s", out)
+	assert.Contains(t, out, "configuration is valid")
+}
+
+func TestValidateConfigFlagErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		body string
 		want string
 	}{
-		{name: "valid", body: "gateway:\n  address: http://gateway\n  auth_secret_file: /not/mounted/here\n" + pipeline},
-		{name: "unknown_key", body: "gateways:\n  address: http://gateway\n" + pipeline, want: "unknown config keys: gateways"},
-		{name: "unknown_connector", body: strings.Replace(pipeline, "kv-nixl", "kv-nixls", 1), want: "unknown kv_connector"},
+		{name: "unknown_key", body: "gateways:\n  address: http://gateway\n" + validPipeline, want: "unknown config keys: gateways"},
+		{name: "unknown_connector", body: strings.Replace(validPipeline, "kv-nixl", "kv-nixls", 1), want: "unknown kv_connector"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "coordinator.yaml")
-			require.NoError(t, os.WriteFile(path, []byte(tc.body), 0o600))
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "--validate-config", "--config", path)
-			cmd.Env = append(os.Environ(), "RUN_COORDINATOR_MAIN=1")
-			out, err := cmd.CombinedOutput()
-			if tc.want == "" {
-				require.NoError(t, err, "%s", out)
-				assert.Contains(t, string(out), "configuration is valid")
-				return
-			}
+			out, err := validateConfig(t, tc.body)
 			var exit *exec.ExitError
 			require.ErrorAs(t, err, &exit)
 			assert.Equal(t, 1, exit.ExitCode())
-			assert.Contains(t, string(out), tc.want)
+			assert.Contains(t, out, tc.want)
 		})
 	}
 }

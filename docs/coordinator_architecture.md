@@ -1126,7 +1126,7 @@ Configuration is a YAML file passed with `--config` (default `config/coordinator
 example: every recognized key is present, required keys uncommented, optional keys shown
 commented with their defaults. The loader is [pkg/coordinator/config/config.go](../pkg/coordinator/config/config.go).
 
-A key that the loader does not know fails startup, for example with
+A key that the loader does not know fails startup, with or without a value, for example with
 `unknown config keys: pipeline.decode_headers_timeout`. What stands under a step's `params` is
 left to the step.
 
