@@ -155,6 +155,11 @@ func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) 
 		testEvictPreservesEngineMappingForOtherTiers(t, ctx, index)
 	})
 
+	t.Run("evict_shared_request_key_known_limit", func(t *testing.T) {
+		index := indexFactory(t)
+		testEvictSharedRequestKey(t, ctx, index)
+	})
+
 	t.Run("GroupedEntriesCoexist", func(t *testing.T) {
 		index := indexFactory(t)
 		testGroupedEntriesCoexist(t, ctx, index)
@@ -1213,4 +1218,27 @@ func testLookupPreservesGroupIdentity(t *testing.T, ctx context.Context, index I
 	require.NoError(t, err)
 	require.Len(t, podsPerKey[requestKey], 1)
 	assert.Equal(t, pod, podsPerKey[requestKey][0])
+}
+
+// testEvictSharedRequestKey has pod b hold request key 2 under engine key 8 and
+// request key 1 under engine key 7, where pod a stored request key 2. The known
+// limit: a mapping does not record which pod made a store, so pod b's removal of
+// engine key 7 also drops its entry on request key 2. Pod a keeps its entry.
+// Not wanted behaviour; recording the pod should return both pods.
+func testEvictSharedRequestKey(t *testing.T, ctx context.Context, index Index) {
+	t.Helper()
+	podA := []PodEntry{{PodIdentifier: "a", DeviceTier: "gpu"}}
+	podB := []PodEntry{{PodIdentifier: "b", DeviceTier: "gpu"}}
+	require.NoError(t, index.Add(ctx, []BlockHash{8}, []BlockHash{2}, podB))
+	require.NoError(t, index.Add(ctx, []BlockHash{7}, []BlockHash{2}, podA))
+	require.NoError(t, index.Add(ctx, []BlockHash{7}, []BlockHash{1}, podB))
+
+	require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{7}, podB))
+
+	hits, err := index.Lookup(ctx, []BlockHash{1}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, hits[1])
+	hits, err = index.Lookup(ctx, []BlockHash{2}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, podA, hits[2])
 }
