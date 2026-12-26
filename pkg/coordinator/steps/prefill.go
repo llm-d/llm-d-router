@@ -71,6 +71,9 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 	if gwClient == nil {
 		return nil, errors.New("prefill: gateway client is required")
 	}
+	if err := rejectUnknownParams(PrefillStepName, params, ParamForwardPromptTokenIDs); err != nil {
+		return nil, err
+	}
 	workerFormat, err := parseWorkerFormat(params)
 	if err != nil {
 		return nil, fmt.Errorf("prefill: %w", err)

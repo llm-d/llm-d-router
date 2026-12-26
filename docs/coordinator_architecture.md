@@ -1001,7 +1001,8 @@ type StepFactory func(gwClient *gateway.Client, params map[string]any) (Step, er
 `gwClient` is the shared gateway HTTP client; a step that does not call the gateway
 ignores it. `params` is the `params:` block from the step's config entry. The factory
 validates and typed-extracts the parameters it needs and returns the constructed step, or
-an error that aborts startup.
+an error that aborts startup. It rejects a key that it does not read, so that a misspelled
+key does not leave its setting on the default without notice.
 
 ### Steps over five points
 
@@ -1039,6 +1040,9 @@ type ExampleStep struct {
 }
 
 func NewExampleStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
+    if err := rejectUnknownParams(ExampleStepName, params, "threshold"); err != nil {
+        return nil, err
+    }
     threshold := 0
     if v, ok := params["threshold"].(int); ok {
         if v < 0 {
@@ -1357,7 +1361,8 @@ pipeline:
 ```
 
 An unknown `type` fails startup with `unknown step type: <type>` from the registry. A
-factory that rejects its `params` fails startup with the factory's error.
+factory that rejects its `params` fails startup with the factory's error. A key that the
+step does not read fails startup with `<type>: unknown params: <keys>`.
 
 ## References
 

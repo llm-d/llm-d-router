@@ -437,6 +437,45 @@ func TestBuildRejectsStepLevelForceStream(t *testing.T) {
 	}
 }
 
+// TestBuildRejectsUnknownStepParam covers a misspelled allowed_domains. Ignored,
+// it would let the step download from every domain.
+func TestBuildRejectsUnknownStepParam(t *testing.T) {
+	cfg := loadYAML(t, "pipeline:\n"+
+		"  steps:\n"+
+		"    - type: replace-media-urls\n"+
+		"      params:\n"+
+		"        allowed_domain: [example.com]\n")
+	_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+	if want := "replace-media-urls: unknown params: allowed_domain"; err == nil || err.Error() != want {
+		t.Fatalf("Build() error = %v, want %q", err, want)
+	}
+}
+
+// TestBuildInjectsPipelineSettingsIntoEveryStep covers the steps that do not read
+// the pipeline settings that Build adds to their params.
+func TestBuildInjectsPipelineSettingsIntoEveryStep(t *testing.T) {
+	cfg := loadYAML(t, "pipeline:\n"+
+		"  kv_connector: kv-sglang\n"+
+		"  kv_connector_params:\n"+
+		"    bootstrap_port: 9000\n"+
+		"  ec_connector: ec-nixl\n"+
+		"  worker_format: tokens\n"+
+		"  steps:\n"+
+		"    - type: replace-media-urls\n"+
+		"    - type: render\n"+
+		"    - type: conditional-decode\n"+
+		"    - type: encode\n"+
+		"    - type: prefill\n"+
+		"    - type: decode\n"+
+		"    - type: omni-stage\n"+
+		"      params:\n"+
+		"        stage_id: 0\n"+
+		"        profile: thinker\n")
+	if _, err := Build(cfg, gateway.New(config.GatewayConfig{})); err != nil {
+		t.Fatalf("Build() unexpected error: %v", err)
+	}
+}
+
 func TestBuildValidatesWorkerProtocolAndRenderRequirement(t *testing.T) {
 	noRender := &config.Config{Pipeline: config.PipelineConfig{
 		WorkerProtocol: config.WorkerProtocolGRPC,

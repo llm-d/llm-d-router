@@ -64,6 +64,9 @@ func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (
 	if err := rejectForceStreamParams(ConditionalDecodeStepName, params); err != nil {
 		return nil, err
 	}
+	if err := rejectUnknownParams(ConditionalDecodeStepName, params, ParamPromptTokenParity, ParamForwardPromptTokenIDs); err != nil {
+		return nil, err
+	}
 	parity, err := parsePromptTokenParity(params)
 	if err != nil {
 		return nil, fmt.Errorf("conditional-decode: %w", err)

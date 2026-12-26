@@ -59,6 +59,9 @@ func NewEncodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 	if gwClient == nil {
 		return nil, errors.New("encode: gateway client is required")
 	}
+	if err := rejectUnknownParams(EncodeStepName, params, "max_parallel"); err != nil {
+		return nil, err
+	}
 	workerFormat, err := parseWorkerFormat(params)
 	if err != nil {
 		return nil, fmt.Errorf("encode: %w", err)
