@@ -74,6 +74,16 @@ var (
 		modelLabel,
 	)
 
+	requestNTPOT = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "request_ntpot_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Normalized time per output token in seconds for client requests whose response reported an output token count, measured as the end-to-end request latency divided by that count.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.NormalizedLatencyBuckets,
+		},
+		modelLabel,
+	)
+
 	requestSize = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterCoordinatorSubsystem,

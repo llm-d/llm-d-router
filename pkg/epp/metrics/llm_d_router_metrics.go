@@ -196,9 +196,7 @@ var (
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "request_ntpot_seconds",
 			Help:      metricsutil.HelpMsgWithStability("Normalized time per output token in seconds (end-to-end latency divided by output token count).", compbasemetrics.ALPHA),
-			Buckets: []float64{
-				0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0,
-			},
+			Buckets:   metricsutil.NormalizedLatencyBuckets,
 		},
 		requestLabelsWithAPISurface,
 	)
