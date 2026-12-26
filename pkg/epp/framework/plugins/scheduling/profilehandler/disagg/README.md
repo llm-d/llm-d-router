@@ -89,7 +89,7 @@ plugins:
 
 - Without a configured decider, the corresponding stage is disabled for all requests — this is a static decision at startup, not per-request.
 - The names in `deciders.prefill` and `deciders.encode` must match plugin names declared earlier in the same configuration.
-- When using P/D disaggregation, a `PrefixCachePlugin` must be configured in the prefill and decode scheduling profiles.
+- P/D disaggregation consumes `PrefixCacheMatchInfo` from a prefix-cache data producer rather than a scheduling-profile plugin. When `prefixMatchInfoProducerName` is unset, a lone configured `precise-prefix-cache-producer` also serves the default key; otherwise, if no default producer is configured, the framework auto-creates `approx-prefix-cache-producer`. A custom `prefixMatchInfoProducerName` must be configured in `plugins`.
 
 ---
 
@@ -107,7 +107,7 @@ Compares the uncached portion of the request prompt against a configurable thres
 
 1. If vLLM would compute the whole prompt on the decode endpoint (see below), return false.
 2. If `nonCachedTokens` is `0`, return false (the decider is disabled).
-3. Read the prompt token count as `request.Body.TokenizedPrompt.TokenCount()`.
+3. Read the prompt token count as `request.Body.TokenizedRequest.TokenCount()`.
 4. If `promptTokens` is set and the prompt is shorter than it, return false.
 5. Read `PrefixCacheMatchInfo` from the decode endpoint attributes.
 6. Compute uncached suffix length.
@@ -115,7 +115,7 @@ Compares the uncached portion of the request prompt against a configurable thres
 
 #### How It Works
 
-The prompt token count is `request.Body.TokenizedPrompt.TokenCount()`, populated by a `token-producer` — auto-created with the tokenizer-free `estimate` backend when none is configured. `promptTokens` gates on this count directly: prompts shorter than it never disaggregate, regardless of cache state. Prefix cache state is read from the `PrefixCacheMatchInfo` attribute on the decode endpoint, from the prefix producer selected by `prefixMatchInfoProducerName` (the approximate-prefix producer by default). If the attribute is absent or malformed, disaggregation is skipped. Setting `nonCachedTokens: 0` disables the decider entirely (always returns false).
+The prompt token count is `request.Body.TokenizedRequest.TokenCount()`, populated by a `token-producer` (auto-created with the tokenizer-free `estimate` backend when none is configured). `promptTokens` gates on this count directly: prompts shorter than it never disaggregate, regardless of cache state. Prefix cache state is read from the `PrefixCacheMatchInfo` attribute on the decode endpoint, from the prefix producer selected by `prefixMatchInfoProducerName` (the default prefix producer when unset). If the attribute is absent or malformed, disaggregation is skipped. Setting `nonCachedTokens: 0` disables the decider entirely (always returns false).
 
 vLLM does not load KV through its KV connector for a request that asks for prompt logprobs. It computes the whole prompt on the decode endpoint, so a prefill leg would be wasted. The decider returns false for these requests:
 
@@ -127,7 +127,7 @@ vLLM does not load KV through its KV connector for a request that asks for promp
 #### Inputs consumed
 
 - `PrefixCacheMatchInfo` — endpoint attribute from the prefix producer named by `prefixMatchInfoProducerName` (approximate by default), read from the decode endpoint.
-- `request.Body.TokenizedPrompt` — token data from a `token-producer` plugin; `TokenCount()` is the prompt token count.
+- `request.Body.TokenizedRequest`: token data from a `token-producer` plugin; `TokenCount()` is the prompt token count.
 
 #### Configuration
 
@@ -160,7 +160,7 @@ plugins:
 
 - `nonCachedTokens: 0` disables disaggregation entirely (the decider always returns false).
 - `promptTokens` gates on total prompt length, not on the uncached suffix; it only ever rules out short prompts, never overrides the `nonCachedTokens` check.
-- A `token-producer` populates `TokenizedPrompt`; when none is configured the framework auto-creates one with the `estimate` backend, so disaggregation works without extra setup.
+- A `token-producer` populates `TokenizedPrompt` (`request.Body.TokenizedRequest`); when none is configured the framework auto-creates one with the `estimate` backend, so disaggregation works without extra setup.
 - Requires `PrefixCacheMatchInfo` on the decode endpoint; if absent, disaggregation is skipped with an error log.
 
 ---
@@ -270,11 +270,11 @@ Approves encode disaggregation for requests that contain multimodal content (ima
 
 #### What it does
 
-Inspects the chat completions message content blocks for `image_url`, `video_url`, or `input_audio` types and returns true when any such block is found.
+Checks `request.Body.TokenizedRequest.Prompts` for populated `MultiModalFeatures` produced by `token-producer` across supported protocols, returning true when any prompt carries multimodal features.
 
 #### Inputs consumed
 
-- Request body (`ChatCompletions.Messages`) — inspected for multimodal content blocks.
+- `request.Body.TokenizedRequest` (`TokenizedPrompt`): populated by `token-producer` with per-prompt `MultiModalFeatures`.
 
 #### Configuration
 
