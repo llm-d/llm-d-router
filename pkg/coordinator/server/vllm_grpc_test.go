@@ -2116,6 +2116,52 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 	}
 }
 
+func TestVLLMHTTPGenerate_TopLevelCacheSaltWins(t *testing.T) {
+	upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+			return []*vllmpb.GenerateResponse{{
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 1},
+				Outputs: &vllmpb.SequenceOutput{
+					TokenIds:   []uint32{2},
+					FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 1},
+				},
+			}}, nil
+		},
+	})
+	gwClient := gateway.New(config.GatewayConfig{Address: upstream.URL()})
+	decodeStep, err := steps.NewDecodeStep(gwClient, map[string]any{steps.ParamKVConnector: kv.SharedStorage})
+	require.NoError(t, err)
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{decodeStep}), gwClient,
+		server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+
+	tests := []struct {
+		name   string
+		fields string
+		want   string
+	}{
+		{"both", `"cache_salt":"top","sampling_params":{"vllm_xargs":{"cache_salt":"nested"}}`, "top"},
+		{"top_level_only", `"cache_salt":"top","sampling_params":{"vllm_xargs":{"cache_salt":""}}`, "top"},
+		{"nested_only", `"sampling_params":{"vllm_xargs":{"cache_salt":"nested"}}`, "nested"},
+		{"empty_top_level", `"cache_salt":"","sampling_params":{"vllm_xargs":{"cache_salt":"nested"}}`, "nested"},
+		{"null_top_level", `"cache_salt":null,"sampling_params":{"vllm_xargs":{"cache_salt":"nested"}}`, "nested"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate,
+				strings.NewReader(`{"model":"m","token_ids":[1],`+tc.fields+`}`))
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			call, ok := upstream.LastCall()
+			require.True(t, ok)
+			require.Equal(t, tc.want, call.Request.GetKv().GetCacheSalt())
+		})
+	}
+}
+
 func TestVLLMHTTPGenerate_ConditionalDecodeHitMidStreamSSEErrorAndCancel(t *testing.T) {
 	t.Run("conditional-decode cache hit serves HTTP unary and SSE directly", func(t *testing.T) {
 		reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
