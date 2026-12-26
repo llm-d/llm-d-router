@@ -361,8 +361,12 @@ func (a *ThunderAgent) reclaimLocked(pv *endpointView, now time.Time, queued map
 	if need <= room || !pv.hasAttr {
 		return 0
 	}
-	deficit := need - room
+	return a.pauseVictimsLocked(pv, a.reclaimVictimsLocked(pv, now, queued), now, queued, need-room)
+}
 
+// reclaimVictimsLocked lists the pod's reclaimable sessions, longest idle
+// first.
+func (a *ThunderAgent) reclaimVictimsLocked(pv *endpointView, now time.Time, queued map[string]*candidate) []sessionstate.SessionState {
 	var victims []sessionstate.SessionState
 	for _, s := range pv.view.Sessions() {
 		if a.reclaimableLocked(s, a.local[s.SessionID], now, queued) && s.ContextSize() > 0 {
@@ -375,12 +379,23 @@ func (a *ThunderAgent) reclaimLocked(pv *endpointView, now time.Time, queued map
 		}
 		return strings.Compare(x.SessionID, y.SessionID)
 	})
+	return victims
+}
 
+// pauseVictimsLocked pauses victims in order until deficit tokens are freed.
+func (a *ThunderAgent) pauseVictimsLocked(pv *endpointView, victims []sessionstate.SessionState, now time.Time, queued map[string]*candidate, deficit float64) int {
 	paused := 0
 	for _, v := range victims {
 		if deficit <= 0 {
 			break
 		}
+		// Session state changes without a.mu, so a turn may have arrived or
+		// been dispatched since the list was read.
+		live, ok := pv.view.Session(v.SessionID)
+		if !ok || !a.reclaimableLocked(live, a.local[v.SessionID], now, queued) {
+			continue
+		}
+		v = live
 		l := a.ensureLocalLocked(v.SessionID)
 		fp := a.footprintLocked(v, l, now)
 		l.endpointHint = pv.id

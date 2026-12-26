@@ -477,7 +477,7 @@ func (r *SessionStateRegistry) observe(identity, requestID string) observation {
 		// A request ID observed twice moves to the newer record, so each
 		// record counts exactly the pending entries that point to it.
 		if detached := r.detachPendingLocked(requestID); detached != nil && detached != record {
-			r.refreshIdleLocked(detached)
+			r.pendingChangedLocked(detached)
 		}
 		if r.pending == nil {
 			r.pending = make(map[string]*sessionRecord)
@@ -487,8 +487,7 @@ func (r *SessionStateRegistry) observe(identity, requestID string) observation {
 	}
 	prevSeenAt := record.state.LastSeenAt
 	record.state.LastSeenAt = now
-	record.publishLocked()
-	r.refreshIdleLocked(record)
+	r.pendingChangedLocked(record)
 	return observation{record: record, observedAt: now, prevSeenAt: prevSeenAt}
 }
 
@@ -571,10 +570,10 @@ func (r *SessionStateRegistry) RecordThreadDispatch(identity, threadID, requestI
 	detached := r.detachPendingForSessionLocked(identity, requestID)
 	record := r.getOrCreate(identity, now)
 	if detached != nil && detached != record {
-		r.refreshIdleLocked(detached)
+		r.pendingChangedLocked(detached)
 	}
 	if _, exists := record.inflight[requestID]; exists {
-		r.refreshIdleLocked(record)
+		r.pendingChangedLocked(record)
 		r.mu.Unlock()
 		return false
 	}
@@ -891,7 +890,7 @@ func (r *SessionStateRegistry) ReleasePending(requestID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if record := r.detachPendingLocked(requestID); record != nil {
-		r.refreshIdleLocked(record)
+		r.pendingChangedLocked(record)
 	}
 }
 
@@ -927,13 +926,13 @@ func (r *SessionStateRegistry) AbandonRequest(identity, requestID string) {
 	r.mu.Lock()
 	if identity == "" {
 		if record := r.detachPendingLocked(requestID); record != nil {
-			r.refreshIdleLocked(record)
+			r.pendingChangedLocked(record)
 		}
 		r.mu.Unlock()
 		return
 	}
 	if record := r.detachPendingForSessionLocked(identity, requestID); record != nil {
-		r.refreshIdleLocked(record)
+		r.pendingChangedLocked(record)
 	}
 	stopCancel, emitted := r.cancelInFlightLocked(identity, requestID, now)
 	r.mu.Unlock()
@@ -1002,11 +1001,23 @@ func (r *SessionStateRegistry) detachPendingForSessionLocked(identity, requestID
 	return record
 }
 
+// pendingChangedLocked publishes a new PendingRequests or LastSeenAt to
+// request-path and endpoint-view readers and refreshes the record's idle list
+// entry. The binding and token accounting are unchanged, so it does not need
+// syncRecordLocked.
+func (r *SessionStateRegistry) pendingChangedLocked(record *sessionRecord) {
+	record.publishLocked()
+	if record.bucket != nil {
+		record.bucket.cached.Store(nil)
+	}
+	r.refreshIdleLocked(record)
+}
+
 // detachPendingLocked ends the pending state of requestID and returns its
 // record, or nil for an empty, unknown or already released ID. The record is
-// left off the idle list; the caller refreshes it once the request's own
-// counters are settled, so a record whose request moves straight to dispatch
-// never lands on the list between the two counts.
+// left off the idle list; the caller calls pendingChangedLocked once the
+// request's own counters are settled, so a record whose request moves straight
+// to dispatch never lands on the list between the two counts.
 func (r *SessionStateRegistry) detachPendingLocked(requestID string) *sessionRecord {
 	if requestID == "" {
 		return nil

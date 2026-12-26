@@ -108,6 +108,8 @@ The `sessionstate.SessionState` value contains:
   is the current request time.
 - `LastResponseAt`: time the most recent response lifecycle of the session
   ended, for any termination cause.
+- `PendingRequests`: requests observed at `RequestHeader` and not yet dispatched
+  or abandoned, in any flow-control queue or priority band.
 - `InFlightRequests`: requests dispatched by EPP whose response lifecycle has
   not ended.
 - `CompletedRequests`: requests whose responses ended naturally. A complete
