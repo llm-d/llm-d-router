@@ -17,7 +17,9 @@ limitations under the License.
 package approximateprefix
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -470,6 +472,21 @@ func TestCrossReplicaAggregate(t *testing.T) {
 			want: [][]uint64{{4, 5}, {1}, {2, 3}},
 		},
 		{
+			name:   "distinct_prompts_with_same_final_hash",
+			budget: 10,
+			replicas: [][][]uint64{
+				{{9}, {3, 1}, {2, 1}, {1}},
+				{{4, 3, 1}, {3, 1}, {2, 1}, {1}},
+			},
+			want: [][]uint64{{4, 3, 1}, {9}, {3, 1}, {2, 1}, {1}},
+		},
+		{
+			name:     "same_length_and_final_hash_different_middle",
+			budget:   6,
+			replicas: [][][]uint64{{{1, 2, 9}}, {{1, 3, 9}}},
+			want:     [][]uint64{{1, 3, 9}, {1, 2, 9}},
+		},
+		{
 			name:     "overlapping_prompts_fit",
 			budget:   6,
 			replicas: [][][]uint64{nil, {{1, 2, 3}}, {{3, 4}}},
@@ -508,6 +525,25 @@ func TestCrossReplicaAggregate(t *testing.T) {
 	}
 }
 
+func TestCrossReplicaAggregateAllocations(t *testing.T) {
+	producer, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandleWithSyncer())
+	require.NoError(t, err)
+	spec := producer.CrossReplicaState()
+	prompts := make([][]uint64, 256)
+	for i := range prompts {
+		prompts[i] = []uint64{1, uint64(i)}
+	}
+	values := []any{&attrprefix.PrefixHashSet{Prompts: prompts}}
+
+	var got *attrprefix.PrefixHashSet
+	allocs := testing.AllocsPerRun(10, func() {
+		got = spec.Aggregate(values).(*attrprefix.PrefixHashSet)
+	})
+	require.Equal(t, prompts, got.Prompts)
+	// Allow map and slice growth, but catch a second allocation per prompt.
+	require.Less(t, allocs, 384.0)
+}
+
 func TestCrossReplicaAggregateLocalAndPeers(t *testing.T) {
 	cfg := defaultConfig
 	cfg.AutoTune = false
@@ -531,6 +567,41 @@ func TestCrossReplicaAggregateLocalAndPeers(t *testing.T) {
 	require.Equal(t, [][]uint64{{2}, {9, 8}}, got.Prompts)
 	got.Prompts[0][0] = 0
 	require.Equal(t, [][]uint64{{1}, {3}, {2}}, peers.Prompts)
+}
+
+func TestReplicationAggregateCodecEquivalence(t *testing.T) {
+	const endpoint = "ep"
+	cfg := defaultConfig
+	cfg.AutoTune = false
+	cfg.BlockSizeTokens = defaultBlockSizeTokens
+	cfg.MaxSyncedTokens = 16 * cfg.BlockSizeTokens
+	producer, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandleWithSyncer())
+	require.NoError(t, err)
+	spec := producer.CrossReplicaState()
+	peer := newRecentWindow(16)
+	producer.recent.record(endpoint, []blockHash{1, 2})
+	producer.recent.record(endpoint, []blockHash{7, 8})
+	peer.record(endpoint, []blockHash{1, 2})
+	peer.record(endpoint, []blockHash{3, 4})
+	peer.record(endpoint, []blockHash{5, 6})
+	incremental := advancePeer(t, nil, peer.sequenced(endpoint))
+
+	peer.removePrompt(endpoint, []blockHash{3, 4})
+	peer.record(endpoint, []blockHash{9, 10})
+	published := peer.sequenced(endpoint)
+	incremental = advancePeer(t, incremental, published)
+
+	var wire bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&wire).Encode(published))
+	var full attrprefix.PrefixHashSet
+	require.NoError(t, gob.NewDecoder(&wire).Decode(&full))
+
+	local := spec.Read(endpoint)
+	gotFull := spec.Aggregate([]any{local, &full}).(*attrprefix.PrefixHashSet)
+	gotIncremental := spec.Aggregate([]any{local, incremental}).(*attrprefix.PrefixHashSet)
+	want := [][]uint64{{5, 6}, {1, 2}, {9, 10}, {7, 8}}
+	require.Equal(t, want, gotFull.Prompts)
+	require.Equal(t, want, gotIncremental.Prompts)
 }
 
 func TestCrossReplicaDeclaresSyncHashKey(t *testing.T) {

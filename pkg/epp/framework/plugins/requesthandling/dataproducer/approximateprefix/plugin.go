@@ -901,9 +901,8 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 	}
 
 	remaining := syncedHashBudget(p.config)
-	seen := make(map[string]struct{})
-	var scratch []byte
-	var out [][]uint64
+	firstByHash := make(map[uint64]int)
+	var seen aggregatePromptSet
 	// Walk each window newest first. A prompt that cannot fit ends that
 	// replica's turn for all remaining rounds, even if it is a duplicate.
 	for len(windows) > 0 && remaining > 0 {
@@ -920,12 +919,9 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 				next = append(next, window[:last])
 			}
 			prompt := window[last]
-			scratch = appendPromptKeyUint64(scratch[:0], prompt)
-			if _, ok := seen[string(scratch)]; ok {
+			if !seen.add(firstByHash, prompt) {
 				continue
 			}
-			seen[string(scratch)] = struct{}{}
-			out = append(out, slices.Clone(prompt))
 			remaining -= len(prompt)
 			if remaining == 0 {
 				break
@@ -935,8 +931,38 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 	}
 
 	// The importer inserts prompts into the LRU in slice order.
-	slices.Reverse(out)
-	return &attrprefix.PrefixHashSet{Prompts: out}
+	slices.Reverse(seen.prompts)
+	return &attrprefix.PrefixHashSet{Prompts: seen.prompts}
+}
+
+// The final block hash includes the preceding blocks. Check exact equality
+// on a match and encode only distinct prompts that share a final hash.
+type aggregatePromptSet struct {
+	collisions map[string]struct{}
+	scratch    []byte
+	prompts    [][]uint64
+}
+
+func (s *aggregatePromptSet) add(firstByHash map[uint64]int, prompt []uint64) bool {
+	last := prompt[len(prompt)-1]
+	if first, ok := firstByHash[last]; ok {
+		if slices.Equal(s.prompts[first], prompt) {
+			return false
+		}
+		s.scratch = slices.Grow(s.scratch[:0], 8+8*len(prompt))
+		s.scratch = appendPromptKeyUint64(s.scratch, prompt)
+		if _, ok := s.collisions[string(s.scratch)]; ok {
+			return false
+		}
+		if s.collisions == nil {
+			s.collisions = make(map[string]struct{})
+		}
+		s.collisions[string(s.scratch)] = struct{}{}
+	} else {
+		firstByHash[last] = len(s.prompts)
+	}
+	s.prompts = append(s.prompts, slices.Clone(prompt))
+	return true
 }
 
 // Extract installs a local placeholder for the sync attribute. The cross-replica
