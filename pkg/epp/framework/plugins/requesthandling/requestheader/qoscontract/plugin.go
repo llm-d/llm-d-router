@@ -124,7 +124,7 @@ type hold struct {
 	// day is the UTC day whose budget the reservation was charged to.
 	day           int
 	batchedStream bool
-	// errorStatus is set when the model server answered with a non-2xx status.
+	// errorStatus records a failure in the initial response headers.
 	errorStatus atomic.Bool
 }
 
@@ -433,7 +433,7 @@ func (p *Plugin) ResponseHeader(_ context.Context, request *scheduling.Inference
 		return
 	}
 	rec := v.(*hold)
-	rec.errorStatus.Store(isErrorStatus(response.Headers))
+	rec.errorStatus.Store(response.IsErrorResponse())
 	if p.reportOnly {
 		return
 	}
@@ -477,7 +477,7 @@ type settlement struct {
 }
 
 // settled returns what a dispatched request is charged at end of stream:
-//   - an error status from the model server with no usage is charged nothing;
+//   - an error in the initial headers with no usage is charged nothing;
 //   - a batched stream with no completion usage and at least one streamed event keeps the
 //     reservations, rather than charging its streamed events as output tokens;
 //   - a request with usage or streamed events is charged its prompt (the reported input tokens,
@@ -486,8 +486,8 @@ type settlement struct {
 //     message_start and output tokens only in the final message_delta, so a stream cut between
 //     them falls back to the streamed events for its output. Its uncached tokens are the prompt
 //     less the reported cached tokens, or the whole prompt when the model server reports none;
-//   - a stream cut short (client disconnect, eviction, error) with neither is charged nothing,
-//     and so is a request the EPP answered itself, which no model server received;
+//   - with neither, a final error status or a stream cut short (client disconnect, eviction,
+//     error) is charged nothing, and so is a request the EPP answered itself;
 //   - a natural end with neither, or a request whose response the EPP does not observe, keeps
 //     the reservations, the only estimate available.
 func (p *Plugin) settled(rec *hold, response *requesthandling.Response) settlement {
@@ -513,7 +513,8 @@ func (p *Plugin) settled(rec *hold, response *requesthandling.Response) settleme
 			output = response.StreamedEvents
 		}
 		return settlement{cost: prompt + p.outputWeight*float64(output), input: prompt, uncached: uncached}
-	case response.TerminationCause == requesthandling.TerminationCauseClientDisconnect,
+	case response.IsErrorResponse(),
+		response.TerminationCause == requesthandling.TerminationCauseClientDisconnect,
 		response.TerminationCause == requesthandling.TerminationCauseEvicted,
 		response.TerminationCause == requesthandling.TerminationCauseError,
 		response.TerminationCause == requesthandling.TerminationCauseAnswered:
@@ -629,16 +630,6 @@ func (p *Plugin) quotaHeaders(team *teamState) map[string]string {
 		headers[ConcurrencyRemainingHeader] = strconv.Itoa(max(0, team.cfg.MaxConcurrency-team.inflight))
 	}
 	return headers
-}
-
-// isErrorStatus reports whether the response headers carry a non-2xx HTTP status.
-func isErrorStatus(headers map[string]string) bool {
-	status := headers[reqcommon.PseudoHeaderStatus]
-	if status == "" {
-		status = headers[reqcommon.HeaderStatus]
-	}
-	code, err := strconv.Atoi(status)
-	return err == nil && (code < 200 || code >= 300)
 }
 
 // dayNumber identifies the UTC day containing t.

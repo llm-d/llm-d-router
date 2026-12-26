@@ -23,13 +23,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"strconv"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -343,7 +343,7 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 	if grpcResponse(response.Headers) || eventStreamResponse(response.Headers) {
 		return
 	}
-	code, ok := responseStatus(response.Headers)
+	code, ok := errcommon.ResponseHTTPStatus(response.Headers)
 	if !ok {
 		return
 	}
@@ -385,7 +385,7 @@ func (f *EndpointHealthFilter) ResponseBody(ctx context.Context, request *fwksch
 		}
 		f.observeResponseStatus(ctx, request, response, targetEndpoint, grpcframe.HTTPStatus(grpcStatus))
 	case eventStreamResponse(response.Headers):
-		code, ok := responseStatus(response.Headers)
+		code, ok := errcommon.ResponseHTTPStatus(response.Headers)
 		if !ok || code < http.StatusBadRequest && response.TerminationCause != fwkrh.TerminationCauseNatural {
 			return
 		}
@@ -434,7 +434,7 @@ func (f *EndpointHealthFilter) observeStallHeader(request *fwksched.InferenceReq
 	if stage != routing.StageNonePrefilled && stage != routing.StageNone {
 		return
 	}
-	code, ok := responseStatus(response.Headers)
+	code, ok := errcommon.ResponseHTTPStatus(response.Headers)
 	if !ok || code < 200 || code > 299 {
 		return
 	}
@@ -482,7 +482,7 @@ func silentTermination(response *fwkrh.Response) bool {
 	default:
 		return false
 	}
-	if code, ok := responseStatus(response.Headers); ok && (code < 200 || code > 299) {
+	if code, ok := errcommon.ResponseHTTPStatus(response.Headers); ok && (code < 200 || code > 299) {
 		return false
 	}
 	if grpcResponse(response.Headers) {
@@ -497,7 +497,7 @@ func silentTermination(response *fwkrh.Response) bool {
 // successful response. The end of a stream that did not complete delivers
 // none: an intermediate call has already counted any bytes it carried.
 func bodyProgress(response *fwkrh.Response) bool {
-	if code, ok := responseStatus(response.Headers); !ok || code < 200 || code > 299 {
+	if code, ok := errcommon.ResponseHTTPStatus(response.Headers); !ok || code < 200 || code > 299 {
 		return false
 	}
 	if response.EndOfStream && response.TerminationCause != fwkrh.TerminationCauseNatural {
@@ -679,18 +679,6 @@ func addressOf(md *fwkdl.EndpointMetadata) endpointAddress {
 func (a endpointAddress) is(hostPort string) bool {
 	host, port, err := net.SplitHostPort(hostPort)
 	return err == nil && host == a.ip && port == a.port
-}
-
-func responseStatus(headers map[string]string) (int, bool) {
-	raw, ok := headers[reqcommon.PseudoHeaderStatus]
-	if !ok {
-		raw, ok = headers[reqcommon.HeaderStatus]
-	}
-	if !ok {
-		return 0, false
-	}
-	code, err := strconv.Atoi(raw)
-	return code, err == nil
 }
 
 // pruneLoop periodically drops the state of endpoints that left the pool, and

@@ -82,7 +82,7 @@ type Plugin struct {
 	prefillProfile string
 	priorities     map[int]struct{} // nil records every priority
 
-	statuses sync.Map // key: RequestID, value: HTTP status string
+	statuses sync.Map // key: RequestID, value: bool (whether response headers reported an error)
 }
 
 // PluginFactory builds the plugin from its parameters.
@@ -156,16 +156,12 @@ func (p *Plugin) Consumes() plugin.DataDependencies {
 	}
 }
 
-// ResponseHeader records the response status for use at end of stream.
+// ResponseHeader records whether the response headers reported an error status for use at end of stream.
 func (p *Plugin) ResponseHeader(_ context.Context, request *scheduling.InferenceRequest, response *requesthandling.Response, _ *datalayer.EndpointMetadata) {
 	if request == nil || response == nil {
 		return
 	}
-	status := response.Headers[":status"]
-	if status == "" {
-		status = response.Headers["status"]
-	}
-	p.statuses.Store(request.RequestID, status)
+	p.statuses.Store(request.RequestID, errcommon.IsResponseError(response.Headers))
 }
 
 // ResponseBodyEndOfStreamOnly implements requesthandling.ResponseBodyEndOfStreamOnly.
@@ -179,11 +175,9 @@ func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRe
 		return
 	}
 	v, _ := p.statuses.LoadAndDelete(request.RequestID)
-	status, _ := v.(string)
-	// A 2xx stream that carried an error event reports the event's status at end of stream.
-	if end := response.Headers[":status"]; end != "" && errcommon.ModelServerStatusCode(end) != "" {
-		status = end
-	}
+	headerError, _ := v.(bool)
+	// A 2xx stream that carried an error event or a non-OK gRPC trailer reports the failure at end of stream.
+	failedStatus := headerError || errcommon.IsResponseError(response.Headers)
 	// llm_d_epp_request_outcome_total leaves out a request whose ending the EPP did not see.
 	// A request the EPP answered itself was not dispatched, so it has no latency to report.
 	if response.TerminationCause == requesthandling.TerminationCauseNotObserved ||
@@ -204,7 +198,7 @@ func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRe
 	// end-to-end latency. The label keeps the two kinds apart, as llm_d_epp_request_ttft_seconds does.
 	streaming := strconv.FormatBool(response.Streaming)
 
-	result := outcome(status, response.TerminationCause)
+	result := outcome(failedStatus, response.TerminationCause)
 	latencyRequests.WithLabelValues(prio, bucket, path, streaming, result).Inc()
 	if result != outcomeCompleted {
 		return
@@ -218,13 +212,13 @@ func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRe
 }
 
 // outcome classifies a dispatched request with the values and precedence of
-// llm_d_epp_request_outcome_total: an eviction wins over the error that ends the stream, and a
-// 4xx or 5xx status wins over a cancel. It sees only the response status and termination cause.
-func outcome(status string, cause requesthandling.TerminationCause) string {
+// llm_d_epp_request_outcome_total: an eviction wins over the error that ends the stream, and an
+// error response status wins over a cancel. It sees only the error flag and termination cause.
+func outcome(failedStatus bool, cause requesthandling.TerminationCause) string {
 	switch {
 	case cause == requesthandling.TerminationCauseEvicted:
 		return outcomeEvicted
-	case status != "" && errcommon.ModelServerStatusCode(status) != "":
+	case failedStatus:
 		return outcomeFailed
 	case cause == requesthandling.TerminationCauseNatural:
 		return outcomeCompleted
