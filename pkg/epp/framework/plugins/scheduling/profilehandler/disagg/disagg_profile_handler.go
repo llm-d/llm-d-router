@@ -420,7 +420,7 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 			if h.pdDecider != nil && hasPDRoute(request) && h.pdDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
 				// Publish the decode pick so plugins in the prefill profile (e.g.
 				// topology affinity) can compare candidates against it.
-				request.PutAttribute(PeerEndpointAttributeKey, decodeRes.TargetEndpoints[0])
+				request.PutAttribute(PeerEndpointAttributeKey, peerEndpoint(decodeRes))
 				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_prefill"))
 				return map[string]scheduling.SchedulerProfile{h.prefillProfile: profiles[h.prefillProfile]}
 			}
@@ -488,11 +488,24 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 	// Publish the prefill pick (if prefill ran and succeeded) so plugins in the
 	// decode profile (e.g. topology affinity) can compare candidates against it.
 	if prefillRes := profileResults[h.prefillProfile]; prefillRes != nil && len(prefillRes.TargetEndpoints) > 0 {
-		request.PutAttribute(PeerEndpointAttributeKey, prefillRes.TargetEndpoints[0])
+		request.PutAttribute(PeerEndpointAttributeKey, peerEndpoint(prefillRes))
 	}
 
 	span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_decode"))
 	return map[string]scheduling.SchedulerProfile{h.decodeProfile: decodeProfile}
+}
+
+// The first score can share an array with fallbacks that rank routing
+// discards. Keep only the peer's score in the request attributes.
+func peerEndpoint(result *scheduling.ProfileRunResult) scheduling.Endpoint {
+	peer := result.FirstEndpoint()
+	if len(result.TargetEndpoints) > 1 {
+		if scored, ok := peer.(*scheduling.ScoredEndpoint); ok {
+			detached := *scored
+			return &detached
+		}
+	}
+	return peer
 }
 
 // hasPDRoute reports whether the request targets a route served with

@@ -1731,6 +1731,16 @@ func TestHandler_PreRequest_PrefillDataParallelRank(t *testing.T) {
 	})
 }
 
+func scoredPeerTargets() *scheduling.ProfileRunResult {
+	result := makeProfileRunResult("peer", "fallback")
+	scores := []scheduling.ScoredEndpoint{
+		{Endpoint: result.TargetEndpoints[0], Score: 0.9},
+		{Endpoint: result.TargetEndpoints[1], Score: 0.1},
+	}
+	result.TargetEndpoints = []scheduling.Endpoint{&scores[0], &scores[1]}
+	return result
+}
+
 func TestHandler_Pick_PD_StampsPeerEndpointBeforePrefill(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	req := completionsRequest(testLongPrompt)
@@ -1740,7 +1750,7 @@ func TestHandler_Pick_PD_StampsPeerEndpointBeforePrefill(t *testing.T) {
 		DefaultPrefillProfile: &mockProfile{},
 	}
 
-	decodeResult := makeProfileRunResult("pod1")
+	decodeResult := scoredPeerTargets()
 	profileResults := map[string]*scheduling.ProfileRunResult{defaultDecodeProfile: decodeResult}
 	inputTokens := len(req.Body.Completions.Prompt.Raw) / averageCharactersPerToken
 	injectPrefixCache(profileResults, 2, inputTokens) // few cached tokens → prefill needed
@@ -1755,6 +1765,7 @@ func TestHandler_Pick_PD_StampsPeerEndpointBeforePrefill(t *testing.T) {
 	peer, ok := scheduling.ReadRequestAttribute[scheduling.Endpoint](req, PeerEndpointAttributeKey)
 	assert.True(t, ok, "peer endpoint attribute must be published before prefill runs")
 	assert.Equal(t, decodeResult.TargetEndpoints[0], peer)
+	assert.NotSame(t, decodeResult.TargetEndpoints[0], peer, "peer must not retain fallback scores")
 }
 
 func TestHandler_Pick_PD_NoPeerEndpointWhenPrefillSkipped(t *testing.T) {
@@ -2044,7 +2055,7 @@ func TestHandler_Pick_PrefillFirst_StampsPeerEndpointBeforeDecode(t *testing.T) 
 		DefaultPrefillProfile: &mockProfile{},
 	}
 
-	prefillResult := makeProfileRunResult("pod-prefill")
+	prefillResult := scoredPeerTargets()
 	profileResults := map[string]*scheduling.ProfileRunResult{
 		DefaultPrefillProfile: prefillResult,
 	}
@@ -2058,6 +2069,7 @@ func TestHandler_Pick_PrefillFirst_StampsPeerEndpointBeforeDecode(t *testing.T) 
 	peer, ok := scheduling.ReadRequestAttribute[scheduling.Endpoint](req, PeerEndpointAttributeKey)
 	assert.True(t, ok, "peer endpoint attribute must be published before decode runs")
 	assert.Equal(t, prefillResult.TargetEndpoints[0], peer)
+	assert.NotSame(t, prefillResult.TargetEndpoints[0], peer, "peer must not retain fallback scores")
 }
 
 func TestHandler_Pick_PrefillFirst_NoPeerEndpointWhenPrefillFailed(t *testing.T) {

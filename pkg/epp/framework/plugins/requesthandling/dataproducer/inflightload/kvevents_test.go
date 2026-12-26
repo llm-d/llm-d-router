@@ -195,6 +195,10 @@ func TestKVEventPrefillCompletion_ReleasesWhenDecodeStoresLastBlock(t *testing.T
 	require.Equal(t, int64(200), producer.tokenTracker.get(decodeID))
 	require.Equal(t, float64(1), pendingWatch(name))
 
+	// The watcher must use the targets it registered, even if the caller
+	// discards its profile results before the store event arrives.
+	res.ProfileResults = nil
+
 	// The prefill engine computes and stores every block: it still holds them for
 	// the decode engine's pull, so the prefill entry stays.
 	require.NoError(t, producer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: prefillSource}, storeBatch("req-1", prompt[:192])))
@@ -213,7 +217,7 @@ func TestKVEventPrefillCompletion_ReleasesWhenDecodeStoresLastBlock(t *testing.T
 	require.Equal(t, float64(0), pendingWatch(name))
 
 	// First byte finds the request already released and counts nothing.
-	req.SchedulingResult = res
+	req.SchedulingResult = pdResult(prefill, decode)
 	producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true}, nil)
 	require.Equal(t, float64(0), completions(name, signalFirstByte))
 	producer.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)

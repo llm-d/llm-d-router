@@ -802,7 +802,8 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		key := fwkplugin.StateKey(addedTokensKey(eid, profileName))
 		entry.pending.Store(1)
 		if stamp != "" {
-			entry.onRelease = func() { p.watch.remove(request.RequestID) }
+			requestID := request.RequestID
+			entry.onRelease = func() { p.watch.remove(requestID) }
 			targets[profileName] = endpoint
 		}
 		p.PluginState.Write(request.RequestID, key, entry)
@@ -822,7 +823,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 	}
 	if stamp != "" && tracked {
-		p.watchPrefill(ctx, request, result, stamp, ownStamp, targets)
+		p.watchPrefill(ctx, request, result.PrefillProfileName, stamp, ownStamp, targets)
 	}
 
 	// ctx is the ext_proc stream context: it stays alive for the request's full
@@ -1025,7 +1026,10 @@ func (p *InFlightLoadProducer) ResponseBody(
 		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrefillProfileName]); observed && ok && !usedByOtherProfile(result, eid) {
 			p.completionTracker.record(eid, time.Now())
 		}
-		p.onPrefillComplete(ctx, request.RequestID, result, signalFirstByte)
+		p.finishWatch(ctx, request.RequestID, signalFirstByte)
+		for name, profile := range result.ProfileResults {
+			p.releaseAfterPrefill(request.RequestID, name, result.PrefillProfileName, profile.FirstEndpoint())
+		}
 	}
 
 	if p.kvGrowth != nil && !resp.EndOfStream {

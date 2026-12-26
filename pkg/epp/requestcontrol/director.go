@@ -545,6 +545,13 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	if err != nil {
 		return reqCtx, err
 	}
+	reqCtx.SchedulingRequest.SchedulingResult = responseResult(result)
+	if d.requestEvictor != nil && !reqCtx.SkipResponseProcessing && !reqCtx.HasAnswer() {
+		// A tracking failure only costs evictability, so the request still proceeds.
+		if err := d.requestEvictor.PreRequest(ctx, reqCtx.SchedulingRequest, reqCtx.SchedulingRequest.SchedulingResult); err != nil {
+			log.FromContext(ctx).Error(err, "Failed to track request for in-flight eviction")
+		}
+	}
 	if reservationPending {
 		reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
 		reservationPending = false
@@ -554,6 +561,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	if reqCtx.HasAnswer() {
 		return reqCtx, nil
 	}
+
 	if err := d.priorityRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
@@ -1269,6 +1277,52 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 	return best
 }
 
+// Picked scores share an array. After removing ranks, a surviving pointer
+// would keep the discarded endpoints and their request attributes alive.
+func detachRankScores(targets []fwksched.Endpoint) {
+	var scores []fwksched.ScoredEndpoint
+	for i, target := range targets {
+		scored, ok := target.(*fwksched.ScoredEndpoint)
+		if !ok {
+			continue
+		}
+		if scores == nil {
+			scores = make([]fwksched.ScoredEndpoint, len(targets))
+		}
+		scores[i] = *scored
+		targets[i] = &scores[i]
+	}
+}
+
+// responseResult keeps the targets without mutating profiles that PreRequest
+// plugins may still read asynchronously.
+func responseResult(result *fwksched.SchedulingResult) *fwksched.SchedulingResult {
+	var response *fwksched.SchedulingResult
+	for name, profile := range result.ProfileResults {
+		// Even a slice clipped to zero capacity can keep its array alive.
+		if profile == nil || profile.ScoredCandidates == nil {
+			continue
+		}
+		if response == nil {
+			// Store the first profile with the result to save an allocation.
+			first := &struct {
+				fwksched.SchedulingResult
+				profile fwksched.ProfileRunResult
+			}{SchedulingResult: *result}
+			response = &first.SchedulingResult
+			response.ProfileResults = maps.Clone(result.ProfileResults)
+			first.profile.TargetEndpoints = profile.TargetEndpoints
+			response.ProfileResults[name] = &first.profile
+			continue
+		}
+		response.ProfileResults[name] = &fwksched.ProfileRunResult{TargetEndpoints: profile.TargetEndpoints}
+	}
+	if response == nil {
+		return result
+	}
+	return response
+}
+
 // prepareRequest populates the RequestContext and calls the registered PreRequest plugins
 // for allowing plugging customized logic based on the scheduling result.
 func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, result *fwksched.SchedulingResult) (*RequestContext, error) {
@@ -1288,11 +1342,15 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 	case primaryRankByHeader:
 		// The header applies to every destination, so a fallback would run the
 		// request on a rank the scheduler did not pick.
-		targets = targets[:1:1]
+		if len(targets) > 1 {
+			targets = []fwksched.Endpoint{targets[0]}
+			detachRankScores(targets)
+		}
 	case slices.ContainsFunc(targets, rankByHeader):
 		// Without a rank from the EPP, a rank endpoint as fallback would run the
 		// request on the rank the client named, or on a rank its server rejects.
 		targets = slices.DeleteFunc(slices.Clone(targets), rankByHeader)
+		detachRankScores(targets)
 	}
 	// PreRequest plugins and the response hooks read the result, so it lists
 	// only the endpoints that get the request.
@@ -1313,6 +1371,9 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 			}
 			seen[addr] = struct{}{}
 			deduped = append(deduped, ep)
+		}
+		if len(deduped) < len(profileResult.TargetEndpoints) {
+			detachRankScores(deduped)
 		}
 		profileResult.TargetEndpoints = deduped
 	}
@@ -1409,13 +1470,6 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 			reqCtx.AnswerReason = AnswerReasonCacheMiss
 			reqCtx.AnswerHeaders = d.collectImmediateResponseHeaders(ctx, reqCtx.SchedulingRequest, reqCtx.TargetPod)
 			return reqCtx, nil
-		}
-	}
-
-	if d.requestEvictor != nil && !reqCtx.SkipResponseProcessing {
-		// A tracking failure only costs evictability, so the request still proceeds.
-		if err := d.requestEvictor.PreRequest(ctx, reqCtx.SchedulingRequest, result); err != nil {
-			log.FromContext(ctx).Error(err, "Failed to track request for in-flight eviction")
 		}
 	}
 
