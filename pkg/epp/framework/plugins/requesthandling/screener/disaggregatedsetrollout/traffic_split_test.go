@@ -145,7 +145,7 @@ func splitCandidates(stable, canary int) []fwksched.Endpoint {
 	return out
 }
 
-func seedSplitPods(t *testing.T, screener *Screener, stable, canary int) {
+func seedSplitPods(t testing.TB, screener *Screener, stable, canary int) {
 	t.Helper()
 	for i := range stable {
 		for _, role := range []string{"prefill", "decode"} {
@@ -710,5 +710,77 @@ func TestScreenerRoutedRequestBeforeFirstPodNotification(t *testing.T) {
 	request := &fwksched.InferenceRequest{Headers: map[string]string{metadata.FlowFairnessIDKey: "team-a"}}
 	if got := screenCandidates(t, screener, request, splitCandidates(4, 2)); len(got) != 0 {
 		t.Fatalf("got %d endpoints before any Pod is known, want none", len(got))
+	}
+}
+
+func TestRebuildDistributionSkipsClassMapWithoutSplit(t *testing.T) {
+	noSplit := validConfig()
+	noSplit.RevisionGating.Mode = GatingModeMaxRole
+	screener := newTestScreener(noSplit)
+	seedSplitPods(t, screener, 4, 2)
+
+	if screener.distribution.classes != nil {
+		t.Fatalf("without split: expected nil class map, got %v", screener.distribution.classes)
+	}
+
+	enable, err := screener.PrepareReconfigure(reconfigureParams(t, splitConfig(map[string]float64{"canary": 5})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	enable()
+	if got := screener.distribution.classes; got["stable-rev"] != "stable" || got["canary-rev"] != "canary" {
+		t.Fatalf("with split enabled: got classes %v, want stable and canary", got)
+	}
+	if got := screener.distribution.shares["canary-rev"]; !approx(got, 0.05) {
+		t.Fatalf("with split enabled: canary share %.4f, want 0.05", got)
+	}
+
+	disable, err := screener.PrepareReconfigure(reconfigureParams(t, noSplit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	disable()
+	if screener.distribution.classes != nil {
+		t.Fatalf("after disabling split: expected nil class map, got %v", screener.distribution.classes)
+	}
+	if got := screener.distribution.shares["canary-rev"]; !approx(got, 2.0/6.0) {
+		t.Fatalf("after disabling split: canary share %.4f, want 0.3333", got)
+	}
+}
+
+func BenchmarkPodNotificationUpdate(b *testing.B) {
+	noSplit := validConfig()
+	noSplit.RevisionGating.Mode = GatingModeMaxRole
+	cases := []struct {
+		name   string
+		config Config
+	}{
+		{"no_split", noSplit},
+		{"with_split", splitConfig(map[string]float64{"canary": 5})},
+	}
+	events := make([]fwkdl.NotificationEvent, 0, 16)
+	for i := range 4 {
+		for _, role := range []string{"prefill", "decode"} {
+			events = append(events,
+				podEvent(b, classPod(fmt.Sprintf("s-%s-%d", role, i), "stable-rev", role, "stable"), fwkdl.EventAddOrUpdate),
+				podEvent(b, classPod(fmt.Sprintf("c-%s-%d", role, i), "canary-rev", role, "canary"), fwkdl.EventAddOrUpdate),
+			)
+		}
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			screener := newTestScreener(tc.config)
+			seedSplitPods(b, screener, 4, 4)
+			handler := &podNotificationHandler{screener: screener}
+			ctx := b.Context()
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				if err := handler.Extract(ctx, events[i%len(events)]); err != nil {
+					b.Fatal(err)
+				}
+				i++
+			}
+		})
 	}
 }
