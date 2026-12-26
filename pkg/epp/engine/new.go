@@ -96,7 +96,8 @@ func WithDecisionRecorder(recorder *decisionhistory.Recorder) Option {
 }
 
 // WithCaptureRecorder has the director sample scheduling decisions into
-// recorder for the scheduling capture endpoints. Nil leaves capture off.
+// recorder, which the scheduling capture handlers returned by AdminHandlers
+// control. Nil leaves capture off.
 func WithCaptureRecorder(recorder *capture.Recorder) Option {
 	return func(o *newOptions) { o.captureRecorder = recorder }
 }
@@ -189,6 +190,18 @@ type discoveryAssembly struct {
 	objectivePriorities map[int]struct{}
 }
 
+func (da discoveryAssembly) withObjectivesFile(path string) (discoveryAssembly, error) {
+	if path == "" {
+		return da, nil
+	}
+	priorities, err := LoadObjectivesFile(path, da.datastore)
+	if err != nil {
+		return discoveryAssembly{}, fmt.Errorf("failed to load objectives file %q: %w", path, err)
+	}
+	da.objectivePriorities = priorities
+	return da, nil
+}
+
 func assembleKubernetesFlagDiscovery(
 	ctx context.Context,
 	cfg *Config,
@@ -196,7 +209,12 @@ func assembleKubernetesFlagDiscovery(
 	k8sDisc KubernetesDiscovery,
 ) (discoveryAssembly, error) {
 	gknn := k8sDisc.PoolGKNN()
-	startCrdReconcilers := k8sDisc.TypedName().Type == k8sdiscovery.InferencePoolPluginType
+	discoveryType := k8sDisc.TypedName().Type
+	// WithEndpointDiscovery bypasses SelectDiscovery's flag checks.
+	if cfg.ObjectivesFile != "" && discoveryType != k8sdiscovery.StaticSelectorPluginType {
+		return discoveryAssembly{}, errUnsupportedObjectivesFile
+	}
+	startCrdReconcilers := discoveryType == k8sdiscovery.InferencePoolPluginType
 	ds, err := setupDatastore(ctx, dlRuntime, startCrdReconcilers,
 		gknn.Namespace, gknn.Name, cfg.EndpointSelector, cfg.EndpointTargetPorts)
 	if err != nil {
@@ -208,7 +226,7 @@ func assembleKubernetesFlagDiscovery(
 		gknn:           gknn,
 		datastore:      ds,
 		extraDiscovery: k8sDisc,
-	}, nil
+	}.withObjectivesFile(cfg.ObjectivesFile)
 }
 
 func assembleNonK8sDiscovery(
@@ -219,18 +237,13 @@ func assembleNonK8sDiscovery(
 ) (discoveryAssembly, error) {
 	gknn := defaultPoolGKNN(cfg.PoolNamespace, cfg.PoolName)
 	ds := datastore.NewDatastore(ctx, dlRuntime).WithEndpointPool(datalayer.NewEndpointPool(gknn.Namespace, gknn.Name))
-	priorities, err := LoadObjectivesFile(cfg.ObjectivesFile, ds)
-	if err != nil {
-		return discoveryAssembly{}, fmt.Errorf("failed to load objectives file %q: %w", cfg.ObjectivesFile, err)
-	}
 	return discoveryAssembly{
 		mode:                RunModeNonK8s,
 		gknn:                gknn,
 		datastore:           ds,
 		extraDiscovery:      extraDiscovery,
 		configuredDiscovery: true,
-		objectivePriorities: priorities,
-	}, nil
+	}.withObjectivesFile(cfg.ObjectivesFile)
 }
 
 func assembleDiscovery(
@@ -498,6 +511,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		Responders:                 rcCfg.Responders(),
 		PluginHandle:               handle,
 		DecisionRecorder:           o.decisionRecorder,
+		CaptureRecorder:            o.captureRecorder,
 		ReadinessCheckers:          checkers,
 		EndpointsReady:             EndpointsAPIReady(da.datastore, disc, da.configuredDiscovery),
 		SpanKind:                   o.spanKind,
@@ -532,8 +546,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 }
 
 // ValidateConfig runs the configuration checks of a real start against an
-// empty datastore: discovery selection, the objectives file in non-Kubernetes
-// mode, plugin instantiation, endpoint and peer discovery resolution, plugin
+// empty datastore: discovery selection, the optional objectives file,
+// plugin instantiation, endpoint and peer discovery resolution, plugin
 // stability, data layer configuration, and scheduler presence. It requires no
 // Kubernetes cluster, modifies no process-wide settings, and starts no servers
 // or data sources.

@@ -57,7 +57,7 @@ func TestSetup_SchedulingCaptureRecordsRequest(t *testing.T) {
 		return rec.Body.String()
 	}
 
-	call(http.MethodPost, runserver.SchedulingCaptureStartPath)
+	call(http.MethodPost, engine.SchedulingCaptureStartPath)
 	session := r.serverRunner.Engine.NewSession(ctx)
 	_, err := session.OnRequestHeaders(ctx, engine.RequestHeadersInput{
 		Method:  http.MethodPost,
@@ -69,9 +69,9 @@ func TestSetup_SchedulingCaptureRecordsRequest(t *testing.T) {
 	_, err = session.OnRequestBody(ctx, []byte(`{"model":"m","prompt":"p"}`), nil)
 	require.NoError(t, err)
 	session.Close(ctx)
-	call(http.MethodPost, runserver.SchedulingCaptureStopPath)
+	call(http.MethodPost, engine.SchedulingCaptureStopPath)
 
-	records := call(http.MethodGet, runserver.SchedulingCaptureRecordsPath)
+	records := call(http.MethodGet, engine.SchedulingCaptureRecordsPath)
 	require.Equal(t, 1, strings.Count(records, "\n"), records)
 	require.Contains(t, records, `"endpoint":"test-ns/model-server"`)
 }

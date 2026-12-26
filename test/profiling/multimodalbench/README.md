@@ -19,6 +19,12 @@ Reports `ns/op`, `ttft-ms/op`, `cpu-ms/op`, `B/op`, `allocs/op`, and `live-heap-
 - `cpu-ms/op` is the CPU time of the whole test process, including the fake gateway and the mock worker. It is only reported on Unix, from `getrusage`.
 - `live-heap-MiB` is the live heap above the idle baseline while the mock worker holds one more, untimed request: the worker runs a GC and reads the heap after it reads each request body and before it answers. For `disagg_pd` it is the larger of the prefill and decode samples.
 
+## Streamed chat
+
+`BenchmarkStreamedChatRequest` runs the `passthrough` and `decode` pipelines on 4 KiB chat requests, 16 at a time. The mock worker streams 128 content chunks per response, 2 ms apart, and flushes each one, so `ext_proc` carries every chunk to the EPP and back. `disagg_pd` is not covered here: its prefill phase returns a non-streamed JSON response, and the streamed comparison isolates `ext_proc`-vs-linked overhead on the decode SSE path, which `passthrough` and `decode` already exercise.
+
+It reports `ttft-p50-ms`, `ttft-p99-ms`, `cpu-ms/op`, `B/op`, and `allocs/op` per request. `ns/op` is the wall time divided by the number of requests, and the chunk interval dominates it. `cpu-ms/op` includes the client and mock worker in both topologies, and it also includes the fake Go gateway in `ext_proc`. `B/op` and `allocs/op` of `ext_proc` likewise include the fake gateway and overstate the Go memory of a real Envoy deployment.
+
 ## Run
 
 Run the full `1 MiB` / `16 MiB` / `64 MiB` benchmark in the builder container:
@@ -33,7 +39,13 @@ Or on the host:
 go test -run='^$' -bench=BenchmarkMultimodalRequest -benchmem -benchtime=5x -timeout=15m ./test/profiling/multimodalbench/
 ```
 
-`make bench-smoke` runs the `1 MiB` cases once with `-race -short`.
+Run the streamed chat benchmark on the host:
+
+```sh
+go test -run='^$' -bench=BenchmarkStreamedChatRequest -benchmem -benchtime=1000x ./test/profiling/multimodalbench/
+```
+
+`make bench-smoke` runs the `1 MiB` and streamed chat cases once with `-race -short`, then runs the tests of this package with the same flags.
 
 Verify request delivery across all modes and topologies with the race detector:
 
