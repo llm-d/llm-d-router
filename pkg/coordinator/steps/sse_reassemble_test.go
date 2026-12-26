@@ -530,12 +530,12 @@ func TestSSEReassemble_ResponsesTerminalStates(t *testing.T) {
 	}{
 		{
 			name:  "incomplete",
-			event: responseEventIncomplete,
+			event: reqcommon.ResponsesEventIncomplete,
 			resp:  `{"id":"resp-1","object":"response","model":"m","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}`,
 		},
 		{
 			name:  "failed",
-			event: responseEventFailed,
+			event: reqcommon.ResponsesEventFailed,
 			resp:  `{"id":"resp-1","object":"response","model":"m","status":"failed","error":{"code":"server_error","message":"boom"}}`,
 		},
 	}

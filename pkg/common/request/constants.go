@@ -252,6 +252,14 @@ const (
 // object under FieldMessage the same way.
 const FieldResponse = "response"
 
+// Responses stream event types, the values a data line's FieldType takes, for
+// the terminal events that carry the final response object under FieldResponse.
+const (
+	ResponsesEventCompleted  = "response.completed"
+	ResponsesEventIncomplete = "response.incomplete"
+	ResponsesEventFailed     = "response.failed"
+)
+
 // Server-sent event framing for streamed responses. SGLang sends the bare
 // marker as an event payload, the OpenAI APIs send the framed line.
 const (

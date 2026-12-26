@@ -386,6 +386,7 @@ func (p *OpenAIParser) ParseResponse(ctx context.Context, body []byte, headers m
 type completionChoices struct {
 	Object  string `json:"object"`
 	Choices []struct {
+		Index        int     `json:"index"`
 		Text         *string `json:"text"`
 		FinishReason string  `json:"finish_reason"`
 		Message      struct {
@@ -415,11 +416,13 @@ func (c *completionChoices) completion(bodyLen int) *fwkrh.Completion {
 	return &fwkrh.Completion{Text: *choice.Text, FinishReason: choice.FinishReason}
 }
 
+// responseSignals reports choice 0's finish reason, matching the streamed form,
+// and whether any choice called a tool.
 func (c *completionChoices) responseSignals() (finishReason string, hasToolCalls bool) {
 	if len(c.Choices) > 0 {
 		for i := range c.Choices {
 			ch := &c.Choices[i]
-			if finishReason == "" && ch.FinishReason != "" {
+			if ch.Index == 0 && finishReason == "" {
 				finishReason = ch.FinishReason
 			}
 			if ch.FinishReason == reqcommon.FinishReasonToolCalls ||
@@ -1188,20 +1191,14 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	return &usage
 }
 
-const (
-	responsesEventCompleted  = "response.completed"
-	responsesEventIncomplete = "response.incomplete"
-	responsesEventFailed     = "response.failed"
-)
-
 var (
 	usageKey                 = []byte(`"` + reqcommon.FieldUsage + `"`)
 	finishReasonKey          = []byte(`"` + reqcommon.FieldFinishReason + `"`)
 	toolCallsKey             = []byte(`"` + reqcommon.FieldToolCalls + `"`)
 	functionCallKey          = []byte(`"` + reqcommon.FieldFunctionCall + `"`)
-	responsesCompletedBytes  = []byte(`"` + responsesEventCompleted + `"`)
-	responsesIncompleteBytes = []byte(`"` + responsesEventIncomplete + `"`)
-	responsesFailedBytes     = []byte(`"` + responsesEventFailed + `"`)
+	responsesCompletedBytes  = []byte(`"` + reqcommon.ResponsesEventCompleted + `"`)
+	responsesIncompleteBytes = []byte(`"` + reqcommon.ResponsesEventIncomplete + `"`)
+	responsesFailedBytes     = []byte(`"` + reqcommon.ResponsesEventFailed + `"`)
 	jsonNull                 = []byte("null")
 )
 
@@ -1313,6 +1310,7 @@ func extractStreamingChunk(responseBytes []byte) (usage *request.Usage, finishRe
 		var streamResponse struct {
 			Usage   json.RawMessage `json:"usage"`
 			Choices []struct {
+				Index        int    `json:"index"`
 				FinishReason string `json:"finish_reason"`
 				Delta        struct {
 					ToolCalls    []json.RawMessage `json:"tool_calls"`
@@ -1339,7 +1337,7 @@ func extractStreamingChunk(responseBytes []byte) (usage *request.Usage, finishRe
 		}
 		for i := range streamResponse.Choices {
 			ch := &streamResponse.Choices[i]
-			if ch.FinishReason != "" {
+			if ch.Index == 0 && ch.FinishReason != "" {
 				finishReason = ch.FinishReason
 			}
 			if ch.FinishReason == reqcommon.FinishReasonToolCalls ||
@@ -1399,7 +1397,7 @@ func extractStreamingChunk(responseBytes []byte) (usage *request.Usage, finishRe
 // usage field too, with no final counts.
 func isResponsesTerminalEvent(eventType string) bool {
 	switch eventType {
-	case responsesEventCompleted, responsesEventIncomplete, responsesEventFailed:
+	case reqcommon.ResponsesEventCompleted, reqcommon.ResponsesEventIncomplete, reqcommon.ResponsesEventFailed:
 		return true
 	default:
 		return false
