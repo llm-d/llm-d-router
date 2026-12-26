@@ -32,8 +32,7 @@ import (
 
 const maxObjectivesFileSize = 1 << 20 // 1 MiB
 
-// objectivesFile is the --objectives-file schema: only the InferenceObjective
-// fields a file-discovery EPP uses.
+// objectivesFile holds the InferenceObjective fields that apply without an InferencePool.
 type objectivesFile struct {
 	Objectives []objectiveEntry `json:"objectives"`
 }
@@ -50,9 +49,8 @@ type ObjectiveSetter interface {
 }
 
 // LoadObjectivesFile stores the objectives in path in ds as InferenceObjectives
-// and returns their priorities. File-discovery mode has no reconciler to do this.
-// Every objective applies to this EPP; there is no pool targeting. An empty path
-// is a no-op.
+// and returns their priorities. Every objective applies to this EPP.
+// An empty path is a no-op.
 func LoadObjectivesFile(path string, ds ObjectiveSetter) (map[int]struct{}, error) {
 	priorities := map[int]struct{}{}
 	if path == "" {

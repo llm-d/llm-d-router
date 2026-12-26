@@ -44,7 +44,7 @@ helm install my-standalone-router ./config/charts/llm-d-router-standalone \
 ```
 
 #### Standalone with a Separate Proxy Service
-Deploys the proxy as its own horizontally scalable Deployment and Service instead of as a sidecar in the EPP pod. The proxy reaches EPP over the EPP Service and fails open if EPP is unreachable, so the data path stays available across EPP active/passive failover:
+Deploys the proxy as its own horizontally scalable Deployment and Service instead of as a sidecar in the EPP pod. Clients send requests to the `<release>-proxy` Service. The proxy reaches EPP over the EPP Service and fails open if EPP is unreachable, so the data path stays available across EPP active/passive failover:
 
 ```bash
 helm install my-standalone-router ./config/charts/llm-d-router-standalone \
@@ -104,6 +104,11 @@ To deploy an InferencePool named `vllm-qwen3-32b` that selects model servers wit
 helm install vllm-qwen3-32b ./config/charts/llm-d-router-gateway \
   --set router.modelServers.matchLabels.app=vllm-qwen3-32b
 ```
+
+The chart renders no proxy, so it rejects `router.proxy` settings with an error that names the key.
+`enabled: false`, `priorityRouting.enabled: false` and empty values are accepted. To clear keys that a
+release already stored, upgrade with `--reset-then-reuse-values --set router.proxy=null` (Helm 3.14 or
+later). With `--reuse-values`, a `null` does not clear a stored key.
 
 #### Install with a Specific Provider (GKE or Istio)
 To deploy provider-specific resources (like health check policies or destination rules), specify the provider name:
@@ -538,7 +543,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.image.pullPolicy` | EPP container image pull policy. | `Always` |
 | `router.epp.env` | Extra environment variables for EPP container. | `[]` |
 | `router.epp.extraContainerPorts` | Extra ports to expose on the EPP container. | `[]` |
-| `router.extraServicePorts` | Extra ports to expose on the EPP Service. | `[]` |
+| `router.extraServicePorts` | Extra ports to expose on the EPP Service. In the standalone chart they carry client traffic to the proxy, so with `router.proxy.mode=service` they are on the `<release>-proxy` Service instead, and a per-role EPP Service carries none. | `[]` |
 | `router.clusterDomain` | Kubernetes cluster DNS domain used to build in-cluster Service FQDNs. | `cluster.local` |
 | `router.imagePullSecrets` | Secrets holding credentials for pulling images from private registries. | `[]` |
 | `router.callerAuth.secretName` | Existing Secret whose key `secret` holds the shared key for Coordinator calls. Empty mounts no Secret. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
@@ -1492,7 +1497,7 @@ In the `llm-d-router-gateway` chart, `router.coordinator.enabled: true` deploys 
 - `router.coordinator.secureServing` must be `false`, the default of this chart: a Gateway cannot verify the self-signed certificate of the coordinator. The port of the coordinator Service has `appProtocol: kubernetes.io/h2c`, because gRPC calls need HTTP/2.
 - Caller authentication is required, and the chart rejects `trustCaller`: clients and the coordinator share the listener of the Gateway.
 - The `<release>-coordinator` Service has a cluster IP.
-- `router.proxy`, `router.coordinator.gatewayPort` and `router.coordinator.upstreamIdleTimeout` have no effect.
+- `router.coordinator.gatewayPort` and `router.coordinator.upstreamIdleTimeout` have no effect.
 
 With `httpRoute.create: true`, the chart renders these `HTTPRoute` objects, all with the same path matches and the same `httpRoute.headerMatches`:
 
