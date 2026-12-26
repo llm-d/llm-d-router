@@ -22,6 +22,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -467,7 +468,7 @@ func TestRequestBodyBudgetReleasedAfterForwardingAndOnError(t *testing.T) {
 }
 
 func TestRequestBodyBudgetReusesBufferPool(t *testing.T) {
-	const body = `{"model":"m","prompt":"hello world from pooled buffer"}`
+	body := `{"model":"m","prompt":"hello world from pooled buffer ` + strings.Repeat("a", maxBufferedChunks) + `"}`
 	server := newBudgetTestServer(&mockDirector{}, 1024)
 
 	var poolCreates atomic.Int32
@@ -480,7 +481,7 @@ func TestRequestBodyBudgetReusesBufferPool(t *testing.T) {
 	for range iterations {
 		stream := &replayProcessServer{
 			ctx:  context.Background(),
-			reqs: requestMessages(reqcommon.PathCompletions, []byte(body), 8),
+			reqs: requestMessages(reqcommon.PathCompletions, []byte(body), 1),
 		}
 		require.NoError(t, server.Process(stream))
 	}

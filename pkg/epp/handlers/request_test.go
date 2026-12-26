@@ -18,7 +18,6 @@ limitations under the License.
 package handlers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"maps"
@@ -1343,11 +1342,11 @@ func TestProcessRequestToolCallingIntegrity(t *testing.T) {
 			if tt.inPlace {
 				require.Len(t, tt.outbound, len(tt.body))
 			}
-			requestBuffer := new(bytes.Buffer)
+			inbound := []byte(tt.body)
 			director := &requestIntegrityDirector{
 				outbound: tt.outbound, inPlace: tt.inPlace, err: tt.directorErr,
 				checkInboundBuffer: func() {
-					require.Equal(t, tt.body, requestBuffer.String(), "inbound buffer must remain intact through Director processing")
+					require.Equal(t, tt.body, string(inbound), "inbound bytes must remain intact through Director processing")
 				},
 			}
 			if tt.wantSurface != "" && tt.wantDirector {
@@ -1367,10 +1366,10 @@ func TestProcessRequestToolCallingIntegrity(t *testing.T) {
 				reqs: []*extProcPb.ProcessingRequest{
 					newRequestHeaders(map[string]string{":path": tt.path, "traceparent": upstreamTraceparent, reqcommon.RequestIDHeaderKey: "req-1"}),
 					{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{
-						Body: []byte(tt.body[:bodySplit]),
+						Body: inbound[:bodySplit],
 					}}},
 					{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{
-						Body: []byte(tt.body[bodySplit:]), EndOfStream: true,
+						Body: inbound[bodySplit:], EndOfStream: true,
 					}}},
 				},
 			}
@@ -1384,9 +1383,8 @@ func TestProcessRequestToolCallingIntegrity(t *testing.T) {
 				Director:       director,
 				ParserRegistry: registry,
 			})
-			server.bufferPool.New = func() any { return requestBuffer }
 			require.NoError(t, server.Process(srv))
-			require.Zero(t, requestBuffer.Len(), "request buffer must be reset on success and failure")
+			require.Equal(t, tt.body, string(inbound))
 			require.Equal(t, tt.wantDirector, director.called)
 			if tt.wantErrorStatus != 0 {
 				require.Len(t, srv.sentResponses, 1)
