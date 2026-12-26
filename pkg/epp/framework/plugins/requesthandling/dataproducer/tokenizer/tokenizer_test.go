@@ -288,10 +288,8 @@ func TestProduce_PopulatesTokenizedRequest(t *testing.T) {
 
 	req := &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-			},
-			Payload: fwkrequest.PayloadMap{},
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
+			Payload:         fwkrequest.PayloadMap{},
 		},
 	}
 	require.NoError(t, p.Produce(context.Background(), req, nil))
@@ -356,10 +354,8 @@ func TestProduce_TokenizerError(t *testing.T) {
 	p := newTestPlugin(tok)
 	req := &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-			},
-			Payload: fwkrequest.PayloadMap{},
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
+			Payload:         fwkrequest.PayloadMap{},
 		},
 	}
 	err := p.Produce(context.Background(), req, nil)
@@ -642,9 +638,7 @@ func TestProduce_PassthroughBackend(t *testing.T) {
 	t.Run("text chat request produces no pseudo-tokens", func(t *testing.T) {
 		req := &scheduling.InferenceRequest{
 			Body: &fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hello"}}},
-				},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hello"}}}),
 			},
 		}
 		require.NoError(t, p.Produce(ctx, req, nil))
