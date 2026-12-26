@@ -1123,6 +1123,14 @@ The `policy` label is the configured plugin instance name.
 | `llm_d_epp_program_aware_avg_wait_time_milliseconds` | Gauge | `policy`, `program_id` | Mean wait time. |
 | `llm_d_epp_program_aware_attained_service_tokens` | Gauge | `policy`, `program_id` | Attained service. |
 
+### Session state
+
+The `session-state-producer` plugin registers this metric when it is configured.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_session_events_dropped_total` | Counter | `reason` | Session events dropped before subscriber delivery: `buffer_full`, `dispatcher_stopped`. |
+
 ### QoS contract
 
 These metrics are owned by the `qos-contract` RequestHeader plugin and are registered only when

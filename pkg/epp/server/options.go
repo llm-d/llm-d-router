@@ -108,6 +108,7 @@ type Options struct {
 	// EnablePprof is set. 0 disables block profiling.
 	PprofBlockProfileRate   int
 	EnableEndpointsAPI      bool     // Serves the read-only endpoints API on the metrics server.
+	EnableSessionsAPI       bool     // Serves the session state read and control API on the metrics server.
 	EnableSchedulingCapture bool     // Serves the scheduling capture endpoints on the metrics server.
 	CertPath                string   // The path to the certificate for secure serving.
 	EnableCertReload        bool     // Enables certificate reloading of the certificates specified in --cert-path.
@@ -289,6 +290,9 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 			"1 reports every event and 0 disables block profiling. Only effective when enable-pprof is true. Defaults to 0.")
 	fs.BoolVar(&opts.EnableEndpointsAPI, "enable-endpoints-api", opts.EnableEndpointsAPI,
 		"Serves a read-only list of the pool's endpoints and their labels at "+engine.EndpointsAPIPath+" on the metrics server. Defaults to false.")
+	fs.BoolVar(&opts.EnableSessionsAPI, "enable-sessions-api", opts.EnableSessionsAPI,
+		"Serves the session state read and control API at "+engine.SessionsAPIPath+" on the metrics server. "+
+			"Requires metrics-endpoint-auth and is refused with file discovery. Defaults to false.")
 	fs.IntVar(&opts.SchedulingDecisionsHistory, "scheduling-decisions-history", opts.SchedulingDecisionsHistory,
 		"Number of recent scheduling decisions retained for the /debug/scheduling/recent endpoint. "+
 			"0 disables the endpoint and decision collection. Defaults to 0.")
@@ -464,6 +468,7 @@ var (
 	errReadMetricsClientCA            = errors.New("reading metrics client CA")
 	errNoValidMetricsCA               = errors.New("no valid CA certs in metrics client CA file")
 	errSchedulingCaptureWithoutAuth   = errors.New(`"enable-scheduling-capture" requires "metrics-endpoint-auth"`)
+	errSessionsAPIWithoutAuth         = errors.New(`"enable-sessions-api" requires "metrics-endpoint-auth"`)
 	errClientCARequiresSecureServing  = errors.New(`"client-ca-file" requires "secure-serving"`)
 	errReadClientCA                   = errors.New("reading client CA")
 	errNoValidClientCA                = errors.New("no valid CA certs in client CA file")
@@ -537,6 +542,10 @@ func (opts *Options) Validate() error {
 	// metrics-client-ca-file alone does not authorize a client for a path.
 	if opts.EnableSchedulingCapture && !opts.MetricsEndpointAuth {
 		return errSchedulingCaptureWithoutAuth
+	}
+	// The sessions API archives and transitions sessions and serves request IDs.
+	if opts.EnableSessionsAPI && !opts.MetricsEndpointAuth {
+		return errSessionsAPIWithoutAuth
 	}
 	if opts.ClientCAFile != "" && !opts.SecureServing {
 		return errClientCARequiresSecureServing
