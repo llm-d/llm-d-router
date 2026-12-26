@@ -18,6 +18,7 @@ package coordinate2e
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -46,8 +47,17 @@ import (
 // EPP process it.
 var decodeArgsLogHTTP = testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg, "--log-http")
 
-// These specs cover the non-disaggregated pipelines that a cmd/router
-// deployment must serve with the same behavior as the gateway topology.
+// decodeArgsUnavailable makes the decode worker fail every inference request
+// with a server error, which its gRPC server reports as UNAVAILABLE with
+// injectedErrorMessage.
+var decodeArgsUnavailable = testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg,
+	"--failure-injection-rate=100", "--failure-types=server_error")
+
+const injectedErrorMessage = "The server is overloaded or not ready yet."
+
+// These specs cover the non-disaggregated pipelines and the step reruns that a
+// cmd/router deployment must serve with the same behavior as the gateway
+// topology.
 var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 	ginkgo.When("the pipeline tokenizes once and decodes on one pod", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("runs render and decode with no KV transfer", func() {
@@ -229,7 +239,86 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 			})
 		})()
 	})
+
+	ginkgo.When("the pipeline may run failed gRPC steps again once", ginkgo.Ordered, func() {
+		if gatewayKind == gatewayAgentgateway {
+			ginkgo.It("runs prefill and decode twice and returns the second decode failure", func() {
+				ginkgo.Skip("agentgateway v1.5.0 loses the gRPC trailers that carry the failure, see the gRPC passthrough spec")
+			})
+			return
+		}
+		testWrapper(func() {
+			ginkgo.It("runs prefill and decode twice and returns the second decode failure", func() {
+				nsName := getNamespace()
+				rolePods := deployPipeline(nsName, pipelineDeployment{
+					coordinatorConfig: coordinatorConfigStepRerun,
+					decodeExtraArgs:   decodeArgsUnavailable,
+					grpcParsers:       true,
+				})
+
+				target := strings.TrimPrefix(gatewayBaseURL(), "http://")
+				conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "dialing gRPC gateway at %s", target)
+				ginkgo.DeferCleanup(conn.Close)
+				ctx, cancel := context.WithTimeout(testConfig.Context, requestTimeout)
+				defer cancel()
+
+				client := vllmpb.NewInferenceClient(conn)
+				calls := map[string]func(context.Context, *vllmpb.GenerateRequest) error{
+					vllmpb.Inference_Generate_FullMethodName: func(ctx context.Context, req *vllmpb.GenerateRequest) error {
+						_, err := client.Generate(ctx, req)
+						return err
+					},
+					vllmpb.Inference_GenerateStream_FullMethodName: func(ctx context.Context, req *vllmpb.GenerateRequest) error {
+						stream, err := client.GenerateStream(ctx, req)
+						if err != nil {
+							return err
+						}
+						_, err = stream.Recv()
+						return err
+					},
+				}
+				for method, call := range calls {
+					reqID := uuid.NewString()
+					ginkgo.By("Verifying the client gets the worker's status after the last run of " + method)
+					err := call(metadata.NewOutgoingContext(ctx, metadata.Pairs(reqcommon.RequestIDHeaderKey, reqID)),
+						&vllmpb.GenerateRequest{
+							RequestId: reqID,
+							Model:     modelName,
+							Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+							Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 5},
+						})
+					gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Unavailable), "%s returned %v", method, err)
+					gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(injectedErrorMessage))
+
+					logs := fetchCoordinatorLogs(nsName)
+					ginkgo.By("Verifying the pipeline ran prefill and decode exactly twice")
+					gomega.Expect(startedSteps(logs, reqID)).To(gomega.Equal(
+						[]string{gateway.PhasePrefill, gateway.PhaseDecode, gateway.PhasePrefill, gateway.PhaseDecode}))
+
+					ginkgo.By("Verifying every run reached a worker of its role")
+					verifyRoleCalls(nsName, logs, reqID, rolePods, 2)
+				}
+			})
+		})()
+	})
 })
+
+// startedSteps returns the pipeline steps that ran for reqID, in order.
+func startedSteps(logs, reqID string) []string {
+	var steps []string
+	for line := range strings.SplitSeq(logs, "\n") {
+		if !strings.Contains(line, `"body":"step starting"`) || !strings.Contains(line, reqID) {
+			continue
+		}
+		var record struct {
+			Step string `json:"step"`
+		}
+		gomega.Expect(json.Unmarshal([]byte(line), &record)).To(gomega.Succeed(), "log line %s", line)
+		steps = append(steps, record.Step)
+	}
+	return steps
+}
 
 // verifyDecodeOnlyRouting checks that reqID routed to a decode pod when the
 // gateway records per-request upstream selection.
@@ -258,6 +347,34 @@ func verifyDecodeOnlyRouting(nsName, logs, reqID string, rolePods map[string][]s
 			}
 		}, readyTimeout, defaultInterval).Should(gomega.Succeed())
 	}
+}
+
+// verifyRoleCalls checks that reqID made the given number of calls to prefill
+// pods and to decode pods.
+func verifyRoleCalls(nsName, logs, reqID string, rolePods map[string][]string, calls int) {
+	roles := []string{gateway.PhasePrefill, gateway.PhaseDecode}
+	if gatewayKind == gatewayRouter {
+		selected := routerProfileSelections(nsName, logs, reqID)
+		for _, role := range roles {
+			gomega.Expect(selected[role]).To(gomega.HaveLen(calls), "%s selections of %s", role, reqID)
+			gomega.Expect(rolePods[role]).To(gomega.ContainElements(selected[role]), "%s pods", role)
+		}
+		return
+	}
+	rolePodIPs := map[string]map[string]bool{
+		gateway.PhasePrefill: podIPs(prefillSelector),
+		gateway.PhaseDecode:  podIPs(decodeSelector),
+	}
+	// Envoy writes its access log in batches.
+	gomega.Eventually(func(g gomega.Gomega) {
+		routes := parseEnvoyProfileRoutes(fetchDeploymentLogs(nsName, "envoy", "envoy"), rolePodIPs, reqID)
+		for _, role := range roles {
+			g.Expect(routes[role]).To(gomega.HaveLen(calls), "%s routes of %s", role, reqID)
+			for _, upstream := range routes[role] {
+				g.Expect(rolePodIPs[role]).To(gomega.HaveKey(upstream), "%s request routed to %s", role, upstream)
+			}
+		}
+	}, readyTimeout, defaultInterval).Should(gomega.Succeed())
 }
 
 // textChatBody is a text-only chat completion request for modelName.

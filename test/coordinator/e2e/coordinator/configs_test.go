@@ -103,6 +103,15 @@ var coordinatorConfigGRPCPassthrough = mustReplace(
 	"  shutdown_timeout: 1s\n  grpc_allowed_methods:\n    - "+vllmpb.Inference_Generate_FullMethodName+"\n",
 )
 
+// coordinatorConfigStepRerun lets the pipeline run prefill and decode again
+// once after a retryable failure of a gRPC leg.
+var coordinatorConfigStepRerun = withPipeline(`  kv_connector: kv-nixl
+  max_step_reruns: 1
+  steps:
+    - type: prefill
+    - type: decode
+`)
+
 // withPipeline returns coordinatorConfigNIXL with its pipeline section
 // replaced by body.
 func withPipeline(body string) string {
@@ -156,6 +165,7 @@ var _ = []string{
 	routerConfigFor(coordinatorConfigNIXLGenerateMMPayload),
 	routerConfigFor(coordinatorConfigTokenizeOnce),
 	routerConfigFor(coordinatorConfigPassthrough),
+	routerConfigFor(coordinatorConfigStepRerun),
 }
 
 // mustReplace is strings.Replace that fails at initialization when old is
