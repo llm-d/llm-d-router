@@ -242,7 +242,7 @@ func flowControlSettingsConfigured(fc *configapiv1.FlowControlConfig) bool {
 		fc.NoEndpointRequestTTL != nil || fc.DefaultPriorityBand != nil ||
 		fc.DefaultNegativePriorityBand != nil || len(fc.PriorityBands) > 0 ||
 		fc.UsageLimitPolicyPluginRef != "" || fc.BandSelectionPolicyPluginRef != "" ||
-		fc.CrossReplica != nil
+		fc.EnableEviction || fc.CrossReplica != nil
 }
 
 // decodeRawConfig strictly decodes an llm-d.ai/v1 EndpointPickerConfig and rejects any other apiVersion or kind.
