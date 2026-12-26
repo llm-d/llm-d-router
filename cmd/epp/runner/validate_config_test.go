@@ -307,6 +307,16 @@ flowControl:
 // TestRunValidateConfig drives --validate-config through Run, which main turns
 // into the exit code: a nil error exits 0 and any error exits 1.
 func TestRunValidateConfig(t *testing.T) {
+	endpointsFile := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsFile, []byte("endpoints: []\n"), 0o600))
+	fileDiscoveryConfig := editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
+		"plugins:\n- name: file-disc\n  type: file-discovery\n  parameters:\n    path: "+endpointsFile+
+			"\n    watchFile: false\n- type: approx-prefix-cache-producer") + `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-disc
+`
+
 	tests := []struct {
 		name         string
 		configText   string
@@ -352,6 +362,23 @@ func TestRunValidateConfig(t *testing.T) {
 			name:       "eviction_enabled_without_allow_experimental_plugins",
 			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
 			args:       []string{"--pool-name=epp"},
+		},
+		{
+			name:       "file_discovery_with_scheduling_decisions_history",
+			configText: fileDiscoveryConfig,
+			args:       []string{"--scheduling-decisions-history=10"},
+			wantErr:    `flag "scheduling-decisions-history" is not supported in file-discovery mode`,
+		},
+		{
+			name:       "file_discovery_with_enable_scheduling_capture",
+			configText: fileDiscoveryConfig,
+			args:       []string{"--enable-scheduling-capture"},
+			wantErr:    `flag "enable-scheduling-capture" is not supported in file-discovery mode`,
+		},
+		{
+			name:       "kubernetes_mode_with_scheduling_decisions_history_and_capture",
+			configText: validateConfigBase,
+			args:       []string{"--pool-name=epp", "--scheduling-decisions-history=10", "--enable-scheduling-capture"},
 		},
 	}
 
