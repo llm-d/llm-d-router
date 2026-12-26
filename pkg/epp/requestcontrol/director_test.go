@@ -4245,6 +4245,213 @@ func TestDirector_ReleasesProducerStateOnEarlyReturn(t *testing.T) {
 	}
 }
 
+type errJSONMarshaler struct{ err error }
+
+func (m errJSONMarshaler) MarshalJSON() ([]byte, error) { return nil, m.err }
+
+type failingPostPreRequestParser struct {
+	*openai.OpenAIParser
+	priorityErr error
+	rankErr     error
+	repackage   bool
+}
+
+func (p *failingPostPreRequestParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
+	res, err := p.OpenAIParser.ParseRequest(ctx, body, headers)
+	if err != nil || !p.repackage {
+		return res, err
+	}
+	res.Body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
+		m["bad"] = errJSONMarshaler{err: errors.New("marshal failed")}
+	})
+	return res, nil
+}
+
+func (p *failingPostPreRequestParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error) {
+	if p.priorityErr != nil {
+		return nil, false, p.priorityErr
+	}
+	return p.OpenAIParser.RewritePriority(ctx, payload, priority)
+}
+
+func (p *failingPostPreRequestParser) RewriteDataParallelRank(payload fwkrequest.MarshalablePayload, rank int) (fwkrequest.MarshalablePayload, bool, error) {
+	if p.rankErr != nil {
+		return nil, false, p.rankErr
+	}
+	return payload, false, nil
+}
+
+// TestDirector_ReleasesProducerStateOnPostPreRequestFailure verifies that
+// failures in priorityRewriteIfNeeded, dataParallelRankRewriteIfNeeded, or
+// repackage call RequestAbandoned strictly once (including after subsequent
+// end-of-stream cleanup), while pre-RequestHeader failures do not call it.
+func TestDirector_ReleasesProducerStateOnPostPreRequestFailure(t *testing.T) {
+	errorCases := []struct {
+		name              string
+		propagatePriority bool
+		rankByHeader      bool
+		parser            *failingPostPreRequestParser
+		body              string
+		wantReleased      int
+		wantAbandoned     int
+	}{
+		{
+			name:              "priority_rewrite_error",
+			propagatePriority: true,
+			parser:            &failingPostPreRequestParser{OpenAIParser: openai.NewOpenAIParser(), priorityErr: errors.New("priority rewrite failed")},
+			body:              `{"model":"m","prompt":"p"}`,
+			wantReleased:      1,
+			wantAbandoned:     1,
+		},
+		{
+			name:          "rank_rewrite_error",
+			rankByHeader:  true,
+			parser:        &failingPostPreRequestParser{OpenAIParser: openai.NewOpenAIParser(), rankErr: errors.New("rank rewrite failed")},
+			body:          `{"model":"m","prompt":"p"}`,
+			wantReleased:  1,
+			wantAbandoned: 1,
+		},
+		{
+			name:          "repackage_error",
+			parser:        &failingPostPreRequestParser{OpenAIParser: openai.NewOpenAIParser(), repackage: true},
+			body:          `{"model":"m","prompt":"p"}`,
+			wantReleased:  1,
+			wantAbandoned: 1,
+		},
+		{
+			name:          "pre_request_header_missing_model",
+			parser:        &failingPostPreRequestParser{OpenAIParser: openai.NewOpenAIParser()},
+			body:          `{"prompt":"p"}`,
+			wantReleased:  0,
+			wantAbandoned: 0,
+		},
+	}
+
+	for _, tt := range errorCases {
+		t.Run(tt.name, func(t *testing.T) {
+			md := &fwkdl.EndpointMetadata{
+				Address:      "192.168.1.100",
+				Port:         "8000",
+				ID:           types.NamespacedName{Name: "pod1", Namespace: "default"},
+				RankByHeader: tt.rankByHeader,
+				RankIndex:    1,
+			}
+			scheduleResult := &fwksched.SchedulingResult{
+				PrimaryProfileName: "decode",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"decode": {TargetEndpoints: []fwksched.Endpoint{fwksched.NewEndpoint(md, nil, fwkdl.NewAttributes())}},
+				},
+			}
+			dir, ctx := newSinglePodDirector(t, scheduleResult)
+			producer := newRequestStateProducer("post-pre-request-error")
+			dir.requestControlPlugins = *NewConfig().
+				WithPropagatePriority(tt.propagatePriority).
+				WithDataProducerPlugins(producer).
+				WithPreRequestPlugins(producer)
+
+			rawBody := []byte(tt.body)
+			reqCtx := &RequestContext{
+				Request: &Request{
+					ID: "post-pre-request-fail",
+					Headers: map[string]string{
+						reqcommon.RequestIDHeaderKey: "post-pre-request-fail",
+						":path":                      "/v1/completions",
+					},
+					RawBody: rawBody,
+				},
+				Response: &Response{},
+				Parser:   tt.parser,
+			}
+			parseResult, err := tt.parser.ParseRequest(ctx, rawBody, reqCtx.Request.Headers)
+			require.NoError(t, err)
+
+			returned, handleErr := dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+			require.Error(t, handleErr)
+			require.Empty(t, producer.heldIDs())
+
+			// Simulate Session.Close abnormal-termination cleanup; RequestAbandoned must not fire again.
+			dir.HandleResponseBody(ctx, returned, true)
+			released, abandoned := producer.counts()
+			require.Equal(t, tt.wantReleased, released)
+			require.Equal(t, tt.wantAbandoned, abandoned)
+		})
+	}
+
+	successCases := []struct {
+		name       string
+		headers    map[string]string
+		preRequest []fwkrh.PreRequest
+		wantAnswer bool
+	}{
+		{
+			name: "has_answer_conditional_decode_miss",
+			headers: map[string]string{
+				reqcommon.RequestIDHeaderKey: "answered-request",
+				":path":                      "/v1/completions",
+				routing.PreferHeader:         routing.PreferIfAvailable,
+			},
+			preRequest: []fwkrh.PreRequest{&mockPreRequestPlugin{
+				name: "gate",
+				modifyFn: func(r *fwksched.InferenceRequest) {
+					fwkrh.PutConditionalDecodeDecision(r, fwkrh.ConditionalDecodeMiss)
+				},
+				produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
+			}},
+			wantAnswer: true,
+		},
+		{
+			name: "normal_dispatch_success",
+			headers: map[string]string{
+				reqcommon.RequestIDHeaderKey: "dispatched-request",
+				":path":                      "/v1/completions",
+			},
+		},
+	}
+
+	for _, tt := range successCases {
+		t.Run(tt.name, func(t *testing.T) {
+			md := &fwkdl.EndpointMetadata{
+				Address: "192.168.1.100",
+				Port:    "8000",
+				ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+			}
+			scheduleResult := &fwksched.SchedulingResult{
+				PrimaryProfileName: "decode",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"decode": {TargetEndpoints: []fwksched.Endpoint{fwksched.NewEndpoint(md, nil, fwkdl.NewAttributes())}},
+				},
+			}
+			dir, ctx := newSinglePodDirector(t, scheduleResult)
+			producer := newRequestStateProducer("post-pre-request-success")
+			pre := append([]fwkrh.PreRequest{producer}, tt.preRequest...)
+			dir.requestControlPlugins = *NewConfig().
+				WithDataProducerPlugins(producer).
+				WithPreRequestPlugins(pre...)
+
+			rawBody := []byte(`{"model":"m","prompt":"p"}`)
+			parser := openai.NewOpenAIParser()
+			reqCtx := &RequestContext{
+				Request: &Request{
+					ID:      tt.headers[reqcommon.RequestIDHeaderKey],
+					Headers: tt.headers,
+					RawBody: rawBody,
+				},
+				Response: &Response{},
+				Parser:   parser,
+			}
+			parseResult, err := parser.ParseRequest(ctx, rawBody, reqCtx.Request.Headers)
+			require.NoError(t, err)
+
+			returned, handleErr := dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+			require.NoError(t, handleErr)
+			require.Equal(t, tt.wantAnswer, returned.HasAnswer())
+			released, abandoned := producer.counts()
+			require.Equal(t, 1, released)
+			require.Equal(t, 0, abandoned)
+		})
+	}
+}
+
 // TestDirector_ApproxPrefixContinuationStateOnPreRequestFailure runs the
 // approximate prefix producer, which keeps continuation state past its own
 // PreRequest, ahead of a PreRequest plugin that fails.

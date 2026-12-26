@@ -334,14 +334,14 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 
 	// Producers may hold per-request state between RequestHeader or Produce and
 	// PreRequest, where they normally release it. Release it here for every path
-	// that leaves HandleRequest before prepareRequest succeeds, including a
-	// RequestHeader error, a flow-control rejection, no endpoint candidates, a
-	// producer panic, screeners eliminating every candidate, an Admitter denial,
-	// a scheduler error, or a prepareRequest failure even after PreRequest
-	// plugins ran.
-	reachedPreRequest := false
+	// that leaves HandleRequest without completing dispatch preparation,
+	// including a RequestHeader error, a flow-control rejection, no endpoint
+	// candidates, a producer panic, screeners eliminating every candidate, an
+	// Admitter denial, a scheduler error, a prepareRequest failure, or a
+	// post-PreRequest rewrite or repackage failure.
+	dispatched := false
 	defer func() {
-		if !reachedPreRequest {
+		if !dispatched {
 			d.releaseProducerState(ctx, reqCtx.SchedulingRequest)
 		}
 	}()
@@ -558,9 +558,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
 		reservationPending = false
 	}
-	reachedPreRequest = true
 	// An answered request is not forwarded, so its body is not rewritten.
 	if reqCtx.HasAnswer() {
+		dispatched = true
 		return reqCtx, nil
 	}
 	if err := d.priorityRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
@@ -572,6 +572,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	if err := d.repackage(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
+	dispatched = true
 	return reqCtx, nil
 }
 
