@@ -621,6 +621,41 @@ func TestZMQSubscriber_SnapshotSequenceResetReloadsPod(t *testing.T) {
 	assert.Equal(t, int32(2), server.requests.Load())
 }
 
+func TestZMQSubscriber_SnapshotSequenceResetWithNewPublisherIDReloadsPod(t *testing.T) {
+	h, server := newSnapshotHarness(t, 5, buildDistinctBlockStoredPayload(t, 100))
+	server.setPublisher(1)
+	h.send(t, 5, buildEventBatchPayload(t))
+	require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 50*time.Millisecond)
+	oldRequestKey, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("TestModel", 100))
+	require.NoError(t, err)
+
+	// The engine restarted with a new snapshot publisher identity while live
+	// frames carry no publisher identity; sequence reset must accept the new snapshot.
+	server.setPublisher(2)
+	server.set(0, buildDistinctBlockStoredPayload(t, 300))
+	h.send(t, 0, buildDistinctBlockStoredPayload(t, 999))
+	require.Eventually(t, func() bool {
+		oldHits, lookupErr := h.index.Lookup(h.ctx, []kvblock.BlockHash{oldRequestKey}, nil)
+		return lookupErr == nil && len(oldHits[oldRequestKey]) == 0 && h.indexed(300)
+	}, 5*time.Second, 50*time.Millisecond,
+		"a sequence reset without live publisher ID must accept the restarted engine's snapshot")
+	assert.False(t, h.indexed(999), "a frame at or before the cut is already in the snapshot")
+	assert.Equal(t, int32(2), server.requests.Load())
+
+	// After accepting publisher 2's snapshot, the identity check is reset to
+	// publisher 2 (not disabled): a gap snapshot from a third publisher must
+	// be rejected while live events continue to be indexed.
+	server.setPublisher(3)
+	server.set(5, buildDistinctBlockStoredPayload(t, 400))
+	h.send(t, 5, buildDistinctBlockStoredPayload(t, 500))
+	require.Eventually(t, func() bool {
+		return server.requests.Load() == 3 && h.indexed(500)
+	}, 5*time.Second, 50*time.Millisecond,
+		"live frames must be indexed when a mismatched-publisher snapshot is rejected")
+	assert.False(t, h.indexed(400), "a snapshot from a third publisher must be rejected after identity reset")
+	assert.Equal(t, int32(3), server.requests.Load())
+}
+
 func TestZMQSubscriber_SnapshotMetrics(t *testing.T) {
 	liveOnly := func() float64 {
 		var m dto.Metric
