@@ -49,6 +49,9 @@ const (
 	defaultMetricsInsecureSkipVerify = true
 )
 
+// sharedScrapeAuto shares the scrape of each effective interval.
+const sharedScrapeAuto = "auto"
+
 // maxProxyAuthorityBytes reserves the scheme and authority of a proxy's absolute-form request target: "https://" + 253-byte host + ":65535". Only http scrapes use that form; https tunnels through CONNECT.
 const maxProxyAuthorityBytes = len("https://") + 253 + len(":65535")
 
@@ -87,10 +90,12 @@ type metricsDatasourceParams struct {
 	// Interval is the scrape period (e.g. "1s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
-	// SharedScrapeTTL (e.g. "500ms") lets endpoints that resolve to the same
-	// scrape URL, such as the data-parallel ranks of one model server, share one
-	// scrape per TTL. Must be shorter than Interval. Empty disables sharing.
-	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
+	// SharedScrapeTTL lets endpoints that resolve to the same scrape URL, such as
+	// the data-parallel ranks of one model server, share one scrape. "auto", the
+	// default, shares the scrape of each effective interval. A duration (e.g. "500ms") shares
+	// one per TTL; it needs Interval and must be shorter. Empty or "0s" disables
+	// sharing.
+	SharedScrapeTTL string `json:"sharedScrapeTTL"`
 	// Families lists metric families to keep in addition to the ones the source's extractors
 	// declare (FamilyReader). Every other line of a scrape is dropped before parsing. The list
 	// must cover the families of extractors that do not declare theirs; when it is empty and
@@ -103,7 +108,8 @@ type metricsDatasourceParams struct {
 }
 
 // NewHTTPMetricsDataSource constructs a MetricsDataSource with the given scheme and path.
-// InsecureSkipVerify defaults to true (matching the factory default).
+// InsecureSkipVerify defaults to true (matching the factory default). Unlike the
+// factory's sources, it does not share scrapes between endpoints.
 // Use this function directly in tests to bypass JSON parameter marshaling.
 func NewHTTPMetricsDataSource(scheme, path, name string) (*http.HTTPDataSource[PrometheusMetricMap], error) {
 	parser, observer := newMetricsParser(nil)
@@ -136,9 +142,11 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		return nil, err
 	}
 
-	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
-	if err != nil {
-		return nil, err
+	sharedOpt := http.WithAutoSharedScrape()
+	if cfg.SharedScrapeTTL != sharedScrapeAuto {
+		if sharedOpt, err = http.ParseSharedScrapeOption(cfg.SharedScrapeTTL); err != nil {
+			return nil, err
+		}
 	}
 
 	opts := []http.Option{intervalOpt, proxyOpt, sharedOpt}
@@ -187,6 +195,7 @@ func defaultDataSourceConfigParams() *metricsDatasourceParams {
 		Scheme:             defaultMetricsScheme,
 		Path:               defaultMetricsPath,
 		InsecureSkipVerify: defaultMetricsInsecureSkipVerify,
+		SharedScrapeTTL:    sharedScrapeAuto,
 		FilterByQueryParam: true,
 	}
 }

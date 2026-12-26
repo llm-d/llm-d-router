@@ -116,7 +116,8 @@ type HTTPDataSource[T any] struct {
 	startOnce   sync.Once
 
 	// shared, when set, lets endpoints that resolve to the same URL share one
-	// fetch per TTL (see WithSharedScrape).
+	// fetch per TTL (see WithSharedScrape) or per scrape slot (see
+	// WithAutoSharedScrape).
 	shared *sharedScrape
 }
 
@@ -159,6 +160,7 @@ type options struct {
 	pathsLabel             string
 	merge                  func(parts []any, paths []string) any
 	sharedScrapeTTL        time.Duration
+	autoSharedScrape       bool
 }
 
 // WithPortOverride makes the source scrape podIP:port instead of the
@@ -298,6 +300,16 @@ func WithSharedScrape(ttl time.Duration) Option {
 	return func(o *options) { o.sharedScrapeTTL = ttl }
 }
 
+// WithAutoSharedScrape is WithSharedScrape without a TTL to choose: the runtime
+// polls the endpoints of one host together, once per effective interval, and
+// those that resolve to the same URL share that interval's fetch. An endpoint's
+// first poll, the first after its address changed, and one after a poll that
+// overran the interval can fetch again. It needs no explicit interval. It takes
+// precedence over WithSharedScrape.
+func WithAutoSharedScrape() Option {
+	return func(o *options) { o.autoSharedScrape = true }
+}
+
 // ParseSharedScrapeOption parses a duration string from plugin parameters and
 // returns a WithSharedScrape Option. An empty string returns a no-op Option so
 // callers can always append the result.
@@ -343,7 +355,7 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 	if cfg.sharedScrapeTTL < 0 {
 		return nil, fmt.Errorf("sharedScrapeTTL must be non-negative, got %s", cfg.sharedScrapeTTL)
 	}
-	if cfg.sharedScrapeTTL > 0 {
+	if cfg.sharedScrapeTTL > 0 && !cfg.autoSharedScrape {
 		// Without an explicit interval the source runs every base tick (as
 		// short as 50ms), so a longer ttl would silently stretch each
 		// endpoint's refresh period to the ttl.
@@ -390,6 +402,10 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 			watcher = cw
 		}
 	}
+	shared := newSharedScrapeOrNil(cfg.sharedScrapeTTL)
+	if cfg.autoSharedScrape {
+		shared = newSharedScrape(0)
+	}
 	return &HTTPDataSource[T]{
 		typedName:              fwkplugin.TypedName{Type: pluginType, Name: pluginName},
 		scheme:                 scheme,
@@ -409,7 +425,7 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		certWatcher:            watcher,
 		pathsLabel:             cfg.pathsLabel,
 		merge:                  cfg.merge,
-		shared:                 newSharedScrapeOrNil(cfg.sharedScrapeTTL),
+		shared:                 shared,
 	}, nil
 }
 
@@ -568,6 +584,15 @@ func tlsClientConfig(opts TLSOptions) (*tls.Config, *certwatcher.CertWatcher, er
 func (s *HTTPDataSource[T]) TypedName() fwkplugin.TypedName { return s.typedName }
 func (s *HTTPDataSource[T]) Interval() time.Duration        { return s.interval }
 
+// ScrapeHost returns the host the source scrapes for meta. ok is false unless
+// the source was built with WithAutoSharedScrape and has no TTL.
+func (s *HTTPDataSource[T]) ScrapeHost(meta *fwkdl.EndpointMetadata) (host string, ok bool) {
+	if s.shared == nil || s.shared.ttl > 0 {
+		return "", false
+	}
+	return s.getEndpoint(meta).Hostname(), true
+}
+
 // Poll fetches and parses one tick. Exposed for tests; runtime uses Dispatch.
 func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, error) {
 	data, _, err := s.poll(ctx, ep)
@@ -675,7 +700,7 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 		var res any
 		var at time.Time
 		var err error
-		if s.shared != nil {
+		if s.shared != nil && s.shared.shares(ctx, meta) {
 			res, at, err = s.shared.get(ctx, reqCopy.String(), get)
 		} else {
 			res, err = get(ctx)
