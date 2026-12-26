@@ -131,6 +131,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	parity, injectedUsage := setupParity(DecodeStepName, s.promptTokenParity, logger, reqCtx, reqCtx.Body)
 
 	callCtx := withPreTokenizedPrompt(ctx, s.gwClient, reqCtx)
+	continuation := continuationHeaders(s.kv, reqCtx)
 
 	// Force-streaming applies only to a non-streaming request. A request whose
 	// reply may carry fields the reassembler drops (tool calls, logprobs,
@@ -147,7 +148,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 			// An SGLang decode server has no local-prefill path, so a fallback could
 			// not recompute a prompt whose handoff the forced attempt used.
 			if s.kv.Name() != kv.SGLang {
-				leg := forceStreamLeg{step: DecodeStepName, upstream: coordmetrics.UpstreamDecode}
+				leg := forceStreamLeg{step: DecodeStepName, upstream: coordmetrics.UpstreamDecode, headers: continuation}
 				var sent bool
 				var err error
 				result, sent, err = tryForceStream(callCtx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, reqCtx.Body, shape, parity)
@@ -174,6 +175,8 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 					// The prefill cache-write count describes it too: decode
 					// recomputes the prompt and writes the cache itself.
 					reqCtx.PrefillCreatedCacheTokens = nil
+					// No prefill worker holds KV for the fallback any more.
+					continuation = nil
 				}
 			}
 			forceStreamResult = result
@@ -182,7 +185,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath, "stream", reqCtx.Stream)
 
-	proxyReq, err := newDecodeProxyRequest(callCtx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
+	proxyReq, err := newDecodeProxyRequest(callCtx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, continuation)
 	if err != nil {
 		return err
 	}

@@ -88,6 +88,11 @@ type Config struct {
 	// Optional: Defaults to false.
 	EnableEviction bool
 
+	// DecodeContinuationBypass admits a decode continuation without queuing it (see
+	// requestcontrol.FlowControlAdmissionController.WithDecodeContinuationBypass).
+	// Optional: Defaults to false.
+	DecodeContinuationBypass bool
+
 	// MaxRevocationsPerDecision caps how many revocations a single reclamation decision may issue.
 	// Not exposed through the API configuration: benchmark data shows sizing is deficit-bound, so
 	// this cap rarely binds and is not worth a user-facing knob.
@@ -156,6 +161,9 @@ func NewConfigFromAPI(apiConfig *configapiv1.FlowControlConfig) (*Config, error)
 		if apiConfig.EnableEviction {
 			opts = append(opts, WithEnableEviction(true))
 		}
+		if apiConfig.DecodeContinuationBypass {
+			opts = append(opts, WithDecodeContinuationBypass(true))
+		}
 	}
 	return NewConfig(opts...)
 }
@@ -214,6 +222,13 @@ func WithEnqueueChannelBufferSize(size int) ConfigOption {
 func WithEnableEviction(enabled bool) ConfigOption {
 	return func(c *Config) {
 		c.EnableEviction = enabled
+	}
+}
+
+// WithDecodeContinuationBypass admits decode continuations without queuing them.
+func WithDecodeContinuationBypass(enabled bool) ConfigOption {
+	return func(c *Config) {
+		c.DecodeContinuationBypass = enabled
 	}
 }
 

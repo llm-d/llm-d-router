@@ -93,6 +93,7 @@ var errEvicted = errors.New("request evicted by flow control")
 var (
 	eppOwnedHeaders = request.InputControlHeaders.
 			Union(request.ScreeningHeaders).
+			Union(request.AdmissionHeaders).
 			Union(request.CallerAuthHeaders).
 			Union(request.OutputInjectionHeaders).
 			Union(request.InternalRoutingHeaders).

@@ -842,6 +842,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 			wantRemoved := slices.Concat(tc.wantRemoved, clientControlHeaders,
 				[]string{tracing.FairnessIDHandoffHeader, tracing.FairnessSourceHandoffHeader},
 				sets.List(request.CallerAuthHeaders),
+				sets.List(request.AdmissionHeaders),
 				sets.List(request.TracePropagationHeaders),
 				reqcommon.SGLangOverrideHeaderKeys)
 			assert.ElementsMatch(t, wantRemoved, mut.Remove)

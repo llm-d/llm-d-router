@@ -88,6 +88,13 @@ type RequestContext struct {
 	// protected routing headers without HMAC verification, unless
 	// x-llm-d-unsanitized-body is true.
 	TrustedCaller bool
+	// DecodeContinuation reports that a trusted caller marked the request as a
+	// decode call pulling KV a prefill worker holds for it
+	// (routing.DecodeContinuationHeader).
+	DecodeContinuation bool
+	// callerAuthVerified caches a successful x-llm-d-trusted-caller-auth
+	// check, so the body HMAC runs at most once per request.
+	callerAuthVerified bool
 	// SkipResponseProcessing reports that the caller will not process response
 	// frames for this request. The director skips RequestEvictor tracking so a
 	// skipped request never enters the eviction victim queue.

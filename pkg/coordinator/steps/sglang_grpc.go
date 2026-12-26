@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -306,6 +307,7 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 	}
 
 	headers := decodeLegHeaders(reqCtx)
+	maps.Copy(headers, continuationHeaders(s.kv, reqCtx))
 	path := sglangapiv1.SglangService_Generate_FullMethodName
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path, "stream", reqCtx.Stream)
 

@@ -74,6 +74,7 @@ var internalForwardingHeaders = map[string]bool{
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
+	routing.DecodeContinuationHeader:      true,
 
 	reqcommon.SGLangOverrideBootstrapHostHeaderKey:       true,
 	reqcommon.SGLangOverrideBootstrapPortHeaderKey:       true,

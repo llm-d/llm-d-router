@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"strings"
@@ -503,6 +504,7 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	}
 
 	headers := decodeLegHeaders(reqCtx)
+	maps.Copy(headers, continuationHeaders(s.kv, reqCtx))
 	// With force_stream on, unary clients are streamed too: EPP reads the end
 	// of prefill from the first stream chunk (#3519).
 	path := vllmpb.Inference_GenerateStream_FullMethodName

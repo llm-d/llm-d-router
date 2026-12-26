@@ -285,6 +285,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		return reqCtx, err
 	}
 	d.sanitizeRoutingHeaders(ctx, reqCtx)
+	d.markDecodeContinuation(reqCtx)
 
 	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
@@ -703,6 +704,9 @@ func (d *Director) verifyTrustedCaller(reqCtx *RequestContext) (bool, error) {
 	if auth == nil || hasUnsanitizedBodyHeader(reqCtx.Request.Headers) {
 		return false, nil
 	}
+	if reqCtx.callerAuthVerified {
+		return true, nil
+	}
 	err := auth.Verify(
 		reqCtx.Request.Headers[reqcommon.TrustedCallerAuthHeaderKey],
 		reqCtx.Request.Headers[reqcommon.EPPProfileHeaderKey],
@@ -712,7 +716,30 @@ func (d *Director) verifyTrustedCaller(reqCtx *RequestContext) (bool, error) {
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckBodyFields, trustedCallerAuthFailureReason(err))
 		return false, err
 	}
+	reqCtx.callerAuthVerified = true
 	return true, nil
+}
+
+// markDecodeContinuation sets reqCtx.DecodeContinuation when a trusted caller
+// sent routing.DecodeContinuationHeader with the value "true", and removes the
+// header either way. A trusted caller is one callerTrusted accepts, or one
+// whose x-llm-d-trusted-caller-auth verifies; the header is ignored on
+// passthrough traffic (x-llm-d-unsanitized-body: true).
+func (d *Director) markDecodeContinuation(reqCtx *RequestContext) {
+	headers := reqCtx.Request.Headers
+	value, ok := headers[routing.DecodeContinuationHeader]
+	if !ok {
+		return
+	}
+	delete(headers, routing.DecodeContinuationHeader)
+	if !strings.EqualFold(strings.TrimSpace(value), "true") {
+		return
+	}
+	if d.callerTrusted(reqCtx) {
+		reqCtx.DecodeContinuation = true
+		return
+	}
+	reqCtx.DecodeContinuation, _ = d.verifyTrustedCaller(reqCtx)
 }
 
 func trustedCallerAuthFailureReason(err error) string {
