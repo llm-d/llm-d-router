@@ -83,14 +83,12 @@ func (s ResponseSignal) isToolCall() bool {
 // publishes it from RequestHeader, so flow-control and scheduling plugins read
 // the latest counters, endpoint binding, and token totals while the request waits.
 type SessionState struct {
-	SessionID        string
-	TurnsTaken       int64
-	Duration         time.Duration
-	LastSeenAt       time.Time
-	LastResponseAt   time.Time
-	InFlightRequests int64
-	// InFlightRequestIDs is shared by every copy of the state. Callers must not
-	// mutate it.
+	SessionID          string
+	TurnsTaken         int64
+	Duration           time.Duration
+	LastSeenAt         time.Time
+	LastResponseAt     time.Time
+	InFlightRequests   int64
 	InFlightRequestIDs []string
 	CompletedRequests  int64
 	TotalInputTokens   int64
