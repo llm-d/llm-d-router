@@ -167,6 +167,19 @@ func TestVllmHTTPParser_RewritePriorityOverwritesClientPriority(t *testing.T) {
 	}
 }
 
+func TestVllmHTTPParser_RewritePriorityUnlabeled(t *testing.T) {
+	got, mutated, err := NewVllmHTTPParser().RewritePriority(fwkrh.PriorityRewriteContext{}, fwkrequest.PayloadMap{"model": "test", "token_ids": []any{1, 2, 3}}, 2)
+	if err != nil {
+		t.Fatalf("RewritePriority() error = %v", err)
+	}
+	if !mutated {
+		t.Errorf("RewritePriority() mutated = false, want true")
+	}
+	if gotPriority := got.(fwkrequest.PayloadMap)["priority"]; gotPriority != -2 {
+		t.Errorf("priority = %v, want -2", gotPriority)
+	}
+}
+
 func TestVllmHTTPParser_ParseRequest_Generate(t *testing.T) {
 	parser := NewVllmHTTPParser()
 

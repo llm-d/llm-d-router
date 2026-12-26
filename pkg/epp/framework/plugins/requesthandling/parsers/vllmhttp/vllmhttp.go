@@ -32,6 +32,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 )
@@ -124,10 +125,10 @@ func (p *VllmHTTPParser) RewriteModelName(payload request.MarshalablePayload, mo
 	return p.openai.RewriteModelName(payload, model)
 }
 
-// RewritePriority delegates to the OpenAI-compatible map rewriter; the generate
-// body shares the same top-level priority field.
-func (p *VllmHTTPParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload request.MarshalablePayload, priority int) (request.MarshalablePayload, bool, error) {
-	return p.openai.RewritePriority(ctx, payload, priority)
+// RewritePriority delegates to parsers.RewritePriorityForVLLM because
+// /inference/v1/generate targets vLLM regardless of endpoint labels.
+func (p *VllmHTTPParser) RewritePriority(_ fwkrh.PriorityRewriteContext, payload request.MarshalablePayload, priority int) (request.MarshalablePayload, bool, error) {
+	return parsers.RewritePriorityForVLLM(payload, priority)
 }
 
 // RequestStreamUsage sets stream_options.include_usage on a streamed

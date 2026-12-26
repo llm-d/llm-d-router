@@ -106,7 +106,8 @@ var (
 // OpenAIParser implements the fwkrh.Parser interface for OpenAI API
 // https://developers.openai.com/api/reference/overview
 type OpenAIParser struct {
-	typedName fwkplugin.TypedName
+	typedName        fwkplugin.TypedName
+	priorityRewriter parsers.LabelBasedPriorityRewriter
 }
 
 // NewOpenAIParser creates a new OpenAIParser.
@@ -341,13 +342,13 @@ func (p *OpenAIParser) RequestStreamUsage(requestPath string, payload request.Ma
 // RewritePriority removes any client-supplied priority from the
 // OpenAI-compatible request payload and writes the resolved EPP priority. The
 // director only calls this when priority propagation is enabled; see
-// parsers.RewritePriority for the cross-backend priority semantics.
+// parsers.LabelBasedPriorityRewriter for the priority semantics.
 // Decisions requests are left unchanged: the Decisions schema declares no priority and rejects unknown fields.
 func (p *OpenAIParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload request.MarshalablePayload, priority int) (request.MarshalablePayload, bool, error) {
 	if determineAPITypeFromPath(ctx.RequestPath) == request.DecisionsPathSuffix {
 		return payload, false, nil
 	}
-	return parsers.RewritePriority(ctx, payload, priority)
+	return p.priorityRewriter.RewritePriority(ctx, payload, priority)
 }
 
 // maxOutputTokensForAPI reads the output-token cap through the shared per-API

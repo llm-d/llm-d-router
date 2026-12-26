@@ -1085,10 +1085,10 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 	if !d.requestControlPlugins.propagatePriority {
 		return nil
 	}
-	// EPP owns priority here. vLLM reads this header ahead of the body field,
-	// so a client copy would override it, including on routes where the parser
-	// leaves the body unchanged.
+	// vLLM and SGLang read these headers ahead of the body field, so remove
+	// client copies even when the parser leaves the body unchanged.
 	delete(reqCtx.Request.Headers, requtil.VllmPriorityHeader)
+	delete(reqCtx.Request.Headers, requtil.SGLangOverridePriorityHeader)
 	rewriter, ok := reqCtx.Parser.(fwkrh.PriorityRewriter)
 	if !ok {
 		logger.V(logutil.DEBUG).Info("parser does not implement PriorityRewriter, skipping priority rewrite")
@@ -1102,6 +1102,7 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 	mutatedPayload, mutated, err := rewriter.RewritePriority(fwkrh.PriorityRewriteContext{
 		TargetEndpoint: reqCtx.TargetPod,
 		RequestPath:    fwkrequest.GetRequestPath(reqCtx.Request.Headers),
+		Logger:         logger,
 	}, payload, reqCtx.Priority)
 	if err != nil {
 		return err

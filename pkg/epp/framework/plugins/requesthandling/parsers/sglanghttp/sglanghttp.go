@@ -240,11 +240,11 @@ func (p *SGLangHTTPParser) RewriteModelName(payload request.MarshalablePayload, 
 }
 
 // RewritePriority removes any client-supplied priority from the SGLang /generate
-// payload and writes the resolved EPP priority. The director only calls this when
-// priority propagation is enabled; see parsers.RewritePriority for the
-// cross-backend priority semantics.
-func (p *SGLangHTTPParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload request.MarshalablePayload, priority int) (request.MarshalablePayload, bool, error) {
-	return parsers.RewritePriority(ctx, payload, priority)
+// payload and writes the resolved EPP priority directly, without requiring
+// llm-d.ai/engine-type. The director only calls this when priority propagation
+// is enabled; see parsers.RewritePriorityForSGLang for the priority semantics.
+func (p *SGLangHTTPParser) RewritePriority(_ fwkrh.PriorityRewriteContext, payload request.MarshalablePayload, priority int) (request.MarshalablePayload, bool, error) {
+	return parsers.RewritePriorityForSGLang(payload, priority)
 }
 
 func rawJSONField(bodyMap map[string]any, key string) json.RawMessage {
