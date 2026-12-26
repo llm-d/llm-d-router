@@ -157,6 +157,14 @@ func (p *OpenAIParser) WithName(name string) *OpenAIParser {
 }
 
 // ParseRequest parses the request body and headers and returns a map representation.
+//
+// Some parsed values point into body instead of copying it: the json.RawMessage
+// values in the payload map and, for /v1/chat/completions, the Tools and
+// Documents elements and plain-ASCII media strings (image_url, audio_url, and
+// video_url URLs and input_audio data). Callers must leave body unchanged while
+// any of these values is in use. A plugin that keeps one beyond the request must
+// copy it with strings.Clone or bytes.Clone, because a view keeps the whole body
+// in memory.
 func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
 	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") ||
@@ -176,31 +184,41 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	if apiType == request.DecisionsPathSuffix {
 		return parseDecisionsRequest(body)
 	}
-	extractedBody, err := extractRequestBody(apiType, body)
-	if err != nil {
-		return nil, fmt.Errorf("error extracting request body: %w", err)
-	}
-
+	var extractedBody *request.InferenceRequestBody
 	var bodyMap request.PayloadMap
-	if rawFields, ok := envelopeRawFields[apiType]; ok {
-		var payload map[string]any
-		payload, err = parserutil.UnmarshalEnvelope(body, rawFields...)
-		bodyMap = request.PayloadMap(payload)
-		extractedBody.RawBody = body
-	} else if rawField := tokenInputField(extractedBody); rawField == "" {
-		bodyMap = make(request.PayloadMap)
-		err = parserutil.Unmarshal(body, &bodyMap)
-	} else {
-		var payload map[string]any
-		payload, err = parserutil.UnmarshalMapWithRawField(body, rawField)
-		bodyMap = request.PayloadMap(payload)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("error unmarshaling request bodyMap: %w", err)
-	}
-	if apiType == completionsAPI {
-		if err := decodeCompletionsPrompt(extractedBody.Completions, bodyMap); err != nil {
+	var err error
+	if apiType == chatCompletionsAPI {
+		extractedBody, bodyMap, err = parseChatCompletionsBodyAndEnvelope(body)
+		if err != nil {
 			return nil, fmt.Errorf("error extracting request body: %w", err)
+		}
+		extractedBody.RawBody = body
+	} else {
+		extractedBody, err = extractRequestBody(apiType, body)
+		if err != nil {
+			return nil, fmt.Errorf("error extracting request body: %w", err)
+		}
+
+		if rawFields, ok := envelopeRawFields[apiType]; ok {
+			var payload map[string]any
+			payload, err = parserutil.UnmarshalEnvelope(body, rawFields...)
+			bodyMap = request.PayloadMap(payload)
+			extractedBody.RawBody = body
+		} else if rawField := tokenInputField(extractedBody); rawField == "" {
+			bodyMap = make(request.PayloadMap)
+			err = parserutil.Unmarshal(body, &bodyMap)
+		} else {
+			var payload map[string]any
+			payload, err = parserutil.UnmarshalMapWithRawField(body, rawField)
+			bodyMap = request.PayloadMap(payload)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("error unmarshaling request bodyMap: %w", err)
+		}
+		if apiType == completionsAPI {
+			if err := decodeCompletionsPrompt(extractedBody.Completions, bodyMap); err != nil {
+				return nil, fmt.Errorf("error extracting request body: %w", err)
+			}
 		}
 	}
 
@@ -583,13 +601,14 @@ func determineAPITypeFromPath(path string) string {
 }
 
 // extractRequestBody extracts the InferenceRequestBody from the given raw body
-// for the already-resolved API type.
+// for the already-resolved API type. Chat completions are parsed by
+// parseChatCompletionsBodyAndEnvelope instead.
 func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceRequestBody, error) {
 	switch apiType {
 	case conversationsAPI:
 		validationErr := errors.New("invalid conversations request: must have items field")
 		var conversations request.ConversationsRequest
-		if err := json.Unmarshal(rawBody, &conversations); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &conversations); err != nil {
 			return nil, requestBodyDecodeError(err, "conversations", validationErr)
 		}
 		if len(conversations.Items) == 0 {
@@ -600,7 +619,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case responsesAPI:
 		validationErr := errors.New("invalid responses request: must have input field")
 		var responses request.ResponsesRequest
-		if err := json.Unmarshal(rawBody, &responses); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &responses); err != nil {
 			return nil, requestBodyDecodeError(err, "responses", validationErr)
 		}
 		if responses.Input == nil {
@@ -626,7 +645,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			SpeakerEmbedding json.RawMessage `json:"speaker_embedding,omitempty"`
 			XVectorOnlyMode  *bool           `json:"x_vector_only_mode,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &speechRequest); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &speechRequest); err != nil {
 			return nil, requestBodyDecodeError(err, "text to speech", errors.New("invalid text to speech request: input, instructions, ref_text, and cache_salt must be strings and x_vector_only_mode a boolean"))
 		}
 		if speechRequest.Input == nil {
@@ -676,7 +695,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			Input          *string `json:"input"`
 			NegativePrompt string  `json:"negative_prompt,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &generateRequest); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &generateRequest); err != nil {
 			return nil, requestBodyDecodeError(err, "audio generate", errors.New("invalid audio generate request: input and negative_prompt must be strings"))
 		}
 		if generateRequest.Input == nil {
@@ -685,17 +704,6 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 		return &request.InferenceRequestBody{
 			AudioGenerate: &request.AudioGenerateRequest{Input: *generateRequest.Input, NegativePrompt: generateRequest.NegativePrompt},
 		}, nil
-
-	case chatCompletionsAPI:
-		validationErr := errors.New("invalid chat completions request: must have valid messages field")
-		var chatCompletions request.ChatCompletionsRequest
-		if err := request.UnmarshalExactCase(rawBody, &chatCompletions); err != nil {
-			return nil, requestBodyDecodeError(err, "chat completions", validationErr)
-		}
-		if err := validateChatCompletionsMessages(chatCompletions.Messages); err != nil {
-			return nil, validationErr
-		}
-		return &request.InferenceRequestBody{ChatCompletions: &chatCompletions}, nil
 
 	case completionsAPI:
 		// Prompt is decoded after UnmarshalEnvelope from exact-case bodyMap["prompt"]
@@ -718,7 +726,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case embeddingsAPI:
 		validationErr := errors.New("invalid embeddings request: must have input or messages field")
 		var embeddings request.EmbeddingsRequest
-		if err := json.Unmarshal(rawBody, &embeddings); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &embeddings); err != nil {
 			return nil, requestBodyDecodeError(err, "embeddings", validationErr)
 		}
 		if embeddings.IsEmpty() {
@@ -729,7 +737,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case imagesGenerationsAPI:
 		validationErr := errors.New("invalid images generations request: must have prompt field")
 		var images request.ImagesGenerationsRequest
-		if err := json.Unmarshal(rawBody, &images); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &images); err != nil {
 			return nil, requestBodyDecodeError(err, "images generations", validationErr)
 		}
 		if images.Prompt == "" {

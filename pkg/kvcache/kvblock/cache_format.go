@@ -23,6 +23,11 @@ type CacheFormat struct {
 	Bigram       bool
 	BlockSize    int
 	MaskMMTokens bool
+	// LookaheadHashed marks bigram pages that come from vLLM lookahead
+	// hashing, where each block is hashed over its tokens and the token after
+	// it. The keys match SGLang bigram pages; only the number of pages an
+	// engine can serve for a prompt differs.
+	LookaheadHashed bool
 }
 
 // CacheFormatCatalog holds per-pod formats learned from KV events.

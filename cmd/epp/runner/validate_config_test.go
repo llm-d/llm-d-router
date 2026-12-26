@@ -166,11 +166,19 @@ func TestValidateConfig(t *testing.T) {
 			wantErr:    "either pool-name or endpoint-selector must be set",
 		},
 		{
-			name:           "objectives file in kubernetes mode",
+			name:           "objectives_file_with_inference_pool",
 			configText:     validateConfigBase,
 			poolName:       "epp",
 			objectivesFile: invalidObjectivesFile,
-			wantErr:        "objectives-file requires file discovery",
+			wantErr:        "objectives-file requires file discovery or endpoint-selector",
+		},
+		{
+			name:                "invalid_objectives_file_with_endpoint_selector",
+			configText:          validateConfigBase,
+			endpointSelector:    "app=vllm",
+			endpointTargetPorts: []int{8000},
+			objectivesFile:      invalidObjectivesFile,
+			wantErr:             "objective 0: name is required",
 		},
 		{
 			name:           "invalid objectives file with file discovery",
