@@ -1086,7 +1086,7 @@ func itemSpan(ef *kvblock.BlockExtraFeatures, k, engineBlockSize int) (int, int)
 // and can reference-count it.
 func (p *Pool) handleDeviceTierUpdate(
 	ctx context.Context, tokens []uint32, engineKeys []kvblock.BlockHash,
-	podEntries []kvblock.PodEntry, podIdentifier, deviceTier string,
+	podEntries []kvblock.PodEntry, podIdentifier, deviceTier string, specKind KVCacheSpecKind,
 ) bool {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
@@ -1110,6 +1110,10 @@ func (p *Pool) handleDeviceTierUpdate(
 	}
 
 	if len(resolvedKeys) == 0 {
+		// An anchored block is known, although no request key maps to it.
+		if !p.anchors.hasAny(podIdentifier, engineKeys) {
+			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reasonUnresolvedBlocks).Inc()
+		}
 		debugLogger.Info("no indexed engine keys found for device-tier update, skipping",
 			"podIdentifier", podIdentifier, "engineKeyCount", len(engineKeys))
 		return false
@@ -1699,14 +1703,12 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			if len(requestKeys) == 0 {
-				resolved := p.handleDeviceTierUpdate(ctx, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier)
+				resolved := p.handleDeviceTierUpdate(ctx, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier, specKind)
 				// The dedup filter counts a tier that holds an anchored block
 				// whether or not the update named a request key, since an anchor
 				// lives while any scope references its block.
 				if resolved || (len(ev.Tokens) == 0 && p.anchors.hasAny(podIdentifier, engineKeys)) {
 					p.dedup.trackStore(storeScope, ev.BlockHashes)
-				} else if len(ev.Tokens) == 0 && len(engineKeys) > 0 {
-					metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reasonUnresolvedBlocks).Inc()
 				}
 				continue
 			}

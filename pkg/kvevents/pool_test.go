@@ -18,6 +18,7 @@ package kvevents //nolint:testpackage // tests use unexported processEventBatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -3060,6 +3061,47 @@ func TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack(t *testing.T) {
 	kept, _ := pool.dedup.filterRemove(scope, engineKeys, false)
 	assert.Equal(t, engineKeys, kept,
 		"a device-tier update that resolved no keys must not be tracked; the remove passes through")
+}
+
+// failingAddIndex is an index whose writes fail once err is set.
+type failingAddIndex struct {
+	kvblock.Index
+	err error
+}
+
+func (i *failingAddIndex) Add(
+	ctx context.Context, engineKeys, requestKeys []kvblock.BlockHash, entries []kvblock.PodEntry,
+	geometry ...kvblock.EngineGeometry,
+) error {
+	if i.err != nil {
+		return i.err
+	}
+	return i.Index.Add(ctx, engineKeys, requestKeys, entries, geometry...)
+}
+
+// A CPU offload of mapped blocks whose index write fails is not an offload of
+// unknown blocks.
+func TestPool_DeviceTierUpdateWriteFailureIsNotUnresolved(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	_, idx, tp := newTestPool(t, 16)
+	failing := &failingAddIndex{Index: idx}
+	pool, err := NewPool(DefaultConfig(), failing, tp, nil)
+	require.NoError(t, err)
+
+	engineKeys := makeEngineKeys(4, 960)
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: engineKeys, Tokens: makeTokens(64)},
+	}}, "pod-write-failure", "test-model")
+	_, err = idx.GetRequestKey(ctx, ModelEngineKey("test-model", engineKeys[0]))
+	require.NoError(t, err)
+
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(""), "unresolved_blocks")
+	before := counterValue(t, skipped)
+	failing.err = errors.New("write failed")
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: engineKeys, DeviceTier: "CPU"},
+	}}, "pod-write-failure", "test-model")
+	assert.Zero(t, counterValue(t, skipped)-before)
 }
 
 // TestPool_DedupMetricsCountBlockHashes verifies the dedup counters record the
