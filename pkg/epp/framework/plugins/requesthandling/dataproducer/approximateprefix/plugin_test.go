@@ -1848,3 +1848,35 @@ func TestBatchedPromptPrefillDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestProduceBatchCandidateAllocations(t *testing.T) {
+	ctx := t.Context()
+	p, err := newDataProducer(ctx, ApproxPrefixCachePluginType, defaultConfig, testHandle())
+	require.NoError(t, err)
+	_, endpoints := benchPods(stackCandidateLimit + 1)
+	prompts := make([]fwkrequest.PromptTokens, 128)
+	for i := range prompts {
+		prompts[i].TokenIDs = benchTokens(uint32(i+1), benchBlockSize)
+	}
+	req := &fwksched.InferenceRequest{
+		RequestID: "batch-allocations",
+		Body:      &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: prompts}},
+	}
+
+	// Use the same cold batch on both sides of the stack limit to cancel
+	// out per-prompt hashing costs and avoid allocations for hit maps.
+	allocs := func(n int) float64 {
+		return testing.AllocsPerRun(20, func() {
+			if err := p.Produce(ctx, req, endpoints[:n]); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	atLimit := allocs(stackCandidateLimit)
+	aboveLimit := allocs(stackCandidateLimit + 1)
+	// Allow space for the extra endpoint and request-wide buffers.
+	// Allocating a cache slice per prompt would add at least len(prompts).
+	if extra := aboveLimit - atLimit; extra >= float64(len(prompts))/2 {
+		t.Fatalf("one extra candidate added %.0f allocations for %d prompts (%.0f to %.0f)", extra, len(prompts), atLimit, aboveLimit)
+	}
+}
