@@ -19,6 +19,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -1629,4 +1630,153 @@ func TestFlowRegistry_LiveRequestCapacity(t *testing.T) {
 		require.Zero(t, snapshot.Global.CapacityRequests)
 		require.Equal(t, defaultPriorityBandMaxRequests, snapshot.Band.CapacityRequests)
 	})
+}
+
+func TestFlowRegistry_BandLeaseEpochIsolation(t *testing.T) {
+	t.Parallel()
+
+	const dynamicPrio = 140
+
+	t.Run("gc_unpins_original_band_epoch", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistryTestHarness(t, harnessOptions{manualGC: true})
+		key := flowcontrol.FlowKey{ID: "epoch-gc-flow", Priority: dynamicPrio}
+
+		h.openConnectionOnFlow(key)
+
+		val, ok := h.fr.priorityBandStates.Load(dynamicPrio)
+		require.True(t, ok, "initial band state must exist")
+		epoch1 := val.(*priorityBandState)
+
+		// Replace the map entry with a fresh band state representing a recreated epoch.
+		epoch2 := &priorityBandState{priority: dynamicPrio}
+		h.fr.priorityBandStates.Store(dynamicPrio, epoch2)
+
+		h.fakeClock.Step(h.config.FlowGCTimeout + time.Second)
+		h.fr.ExecuteGCCycle()
+
+		epoch1.mu.Lock()
+		epoch1Leases := epoch1.leaseCount
+		epoch1.mu.Unlock()
+		epoch2.mu.Lock()
+		epoch2Leases := epoch2.leaseCount
+		epoch2.mu.Unlock()
+
+		assert.Equal(t, 0, epoch1Leases, "GC must release the original band epoch lease")
+		assert.Equal(t, 0, epoch2Leases, "GC must not unpin a recreated band epoch")
+	})
+
+	t.Run("failed_provisioning_unpins_original_band_epoch", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistryTestHarness(t, harnessOptions{manualGC: true})
+		key := flowcontrol.FlowKey{ID: "epoch-fail-flow", Priority: dynamicPrio}
+
+		// Hold fr.mu exclusively so WithConnection pins the band lease and then blocks
+		// at ensureFlowInfrastructure before failing with ErrPriorityBandNotFound.
+		h.fr.mu.Lock()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- h.fr.WithConnection(key, func(contracts.ActiveFlowConnection) error { return nil })
+		}()
+
+		var epoch1 *priorityBandState
+		require.Eventually(t, func() bool {
+			val, ok := h.fr.priorityBandStates.Load(dynamicPrio)
+			if !ok {
+				return false
+			}
+			s := val.(*priorityBandState)
+			s.mu.Lock()
+			leases := s.leaseCount
+			s.mu.Unlock()
+			if leases == 1 {
+				epoch1 = s
+				return true
+			}
+			return false
+		}, 5*time.Second, time.Millisecond, "WithConnection must pin the initial band epoch")
+
+		// Swap in a recreated epoch before provisioning fails and rolls back.
+		epoch2 := &priorityBandState{priority: dynamicPrio}
+		h.fr.priorityBandStates.Store(dynamicPrio, epoch2)
+		h.fr.mu.Unlock()
+
+		err := <-errCh
+		require.ErrorIs(t, err, contracts.ErrPriorityBandNotFound)
+
+		epoch1.mu.Lock()
+		epoch1Leases := epoch1.leaseCount
+		epoch1.mu.Unlock()
+		epoch2.mu.Lock()
+		epoch2Leases := epoch2.leaseCount
+		epoch2.mu.Unlock()
+
+		assert.Equal(t, 0, epoch1Leases, "failed provisioning must release the original band epoch lease")
+		assert.Equal(t, 0, epoch2Leases, "failed provisioning must not unpin a recreated band epoch")
+	})
+}
+
+func TestFlowRegistry_ApplyDesiredPriorities_ConcurrentWithConnection(t *testing.T) {
+	t.Parallel()
+
+	const (
+		dynamicPrio = 141
+		trials      = 100
+		workers     = 4
+	)
+
+	for trial := range trials {
+		h := newRegistryTestHarness(t, harnessOptions{manualGC: true})
+		h.fr.ApplyDesiredPriorities(map[int]struct{}{dynamicPrio: {}})
+
+		start := make(chan struct{})
+		var (
+			wg          sync.WaitGroup
+			unexpectedE atomic.Pointer[error]
+		)
+
+		wg.Go(func() {
+			<-start
+			h.fr.ApplyDesiredPriorities(map[int]struct{}{})
+			h.fr.ApplyDesiredPriorities(map[int]struct{}{dynamicPrio: {}})
+		})
+
+		for w := range workers {
+			wg.Go(func() {
+				<-start
+				key := flowcontrol.FlowKey{
+					ID:       fmt.Sprintf("concurrent-band-%d-%d", trial, w),
+					Priority: dynamicPrio,
+				}
+				err := h.fr.WithConnection(key, func(contracts.ActiveFlowConnection) error { return nil })
+				if err != nil && !errors.Is(err, contracts.ErrPriorityBandNotFound) {
+					unexpectedE.CompareAndSwap(nil, &err)
+				}
+			})
+		}
+
+		close(start)
+		wg.Wait()
+
+		if errPtr := unexpectedE.Load(); errPtr != nil {
+			require.NoError(t, *errPtr, "trial %d", trial)
+		}
+
+		flows := 0
+		h.fr.flowStates.Range(func(k, _ any) bool {
+			if k.(flowcontrol.FlowKey).Priority == dynamicPrio {
+				flows++
+			}
+			return true
+		})
+		if val, ok := h.fr.priorityBandStates.Load(dynamicPrio); ok {
+			state := val.(*priorityBandState)
+			state.mu.Lock()
+			leases := state.leaseCount
+			state.mu.Unlock()
+			require.GreaterOrEqual(t, leases, 0, "trial %d: band lease count must never go negative", trial)
+			require.Equal(t, flows, leases, "trial %d: band lease count must match active flows", trial)
+		}
+	}
 }

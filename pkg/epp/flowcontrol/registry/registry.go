@@ -59,6 +59,12 @@ type flowState struct {
 	leasedState
 	key flowcontrol.FlowKey
 
+	// bandState is the priorityBandState instance pinned when this flowState was created.
+	// Holding this pointer ensures rollback and GC release the exact band epoch that was pinned.
+	bandState *priorityBandState
+	// bandLeaseReleased guards bandState.unpin so the band lease is released at most once.
+	bandLeaseReleased atomic.Bool
+
 	// initialized ensures that the heavy-weight infrastructure provisioning (creating queues) happens exactly
 	// once per flowState instance.
 	// This prevents race conditions where multiple concurrent requests might attempt to provision the same flow
@@ -67,6 +73,12 @@ type flowState struct {
 	// initErr stores the result of the strictly-once initialization.
 	// This allows concurrent waiters to see if the initialization failed.
 	initErr error
+}
+
+func (fs *flowState) releaseBandLease(now time.Time) {
+	if fs.bandState != nil && fs.bandLeaseReleased.CompareAndSwap(false, true) {
+		fs.bandState.unpin(now)
+	}
 }
 
 // priorityBandState tracks the lifecycle state for a dynamically provisioned priority band.
@@ -283,19 +295,15 @@ func (fr *FlowRegistry) ApplyDesiredPriorities(desired map[int]struct{}) {
 		if fr.isBandProtectedLocked(priority) {
 			continue
 		}
-		if !fr.isPriorityBandIdle(priority) {
-			continue
-		}
-		// Cheap best-effort guard against tearing down a band that just became active. Holding fr.mu does
-		// not actually exclude a concurrent pin: pinLeasedResource is lock-free and never takes fr.mu. The
-		// removal is safe regardless, since pinLeasedResource's stale-object protection backs off a racing
-		// pin and the priority-0 fallback plus the next reconcile/GC cycle self-heal.
 		if val, ok := fr.priorityBandStates.Load(priority); ok {
-			if val.(*priorityBandState).isActive() {
+			bandState := val.(*priorityBandState)
+			if !bandState.tryMarkForDeletionIfIdle() {
+				continue
+			}
+			if !fr.priorityBandStates.CompareAndDelete(priority, bandState) {
 				continue
 			}
 		}
-		fr.priorityBandStates.Delete(priority)
 		fr.cleanupPriorityBandResourcesLocked(priority)
 	}
 }
@@ -323,24 +331,25 @@ func (fr *FlowRegistry) WithConnection(key flowcontrol.FlowKey, fn func(conn con
 	if key.ID == "" {
 		return contracts.ErrFlowIDEmpty
 	}
-	// 1. Acquire lease: Pin the flow state in memory.
-	state, isNewFlow := pinLeasedResource(
+	// 1. Acquire lease: Pin the flow state in memory, pinning the priority band before
+	// publishing a new flowState so the band cannot be observed as idle while the flow is created.
+	state, isNewFlow := pinLeasedResourceWithCleanup(
 		&fr.flowStates,
 		key,
-		func() *flowState { return &flowState{key: key} },
+		func() *flowState {
+			bandState, _ := pinLeasedResource(
+				&fr.priorityBandStates,
+				key.Priority,
+				func() *priorityBandState { return &priorityBandState{priority: key.Priority} },
+				fr.clock,
+			)
+			return &flowState{key: key, bandState: bandState}
+		},
+		func(discarded *flowState) {
+			discarded.releaseBandLease(fr.clock.Now())
+		},
 		fr.clock,
 	)
-	if isNewFlow {
-		// If this is a newly created flow, increment the band's lease count.
-		// Band leases track the number of active *flows* (not requests).
-		// Every flow in the map holds exactly one band lease.
-		pinLeasedResource(
-			&fr.priorityBandStates,
-			key.Priority,
-			func() *priorityBandState { return &priorityBandState{priority: key.Priority} },
-			fr.clock,
-		)
-	}
 	// Read the clock when the lease is released, not when the defer is set up.
 	defer func() { state.unpin(fr.clock.Now()) }()
 
@@ -359,9 +368,7 @@ func (fr *FlowRegistry) WithConnection(key flowcontrol.FlowKey, fn func(conn con
 
 		// Release the band lease if we created the flow.
 		if isNewFlow {
-			if bandVal, ok := fr.priorityBandStates.Load(key.Priority); ok {
-				bandVal.(*priorityBandState).unpin(fr.clock.Now())
-			}
+			state.releaseBandLease(fr.clock.Now())
 		}
 
 		return state.initErr
@@ -418,14 +425,6 @@ func (fr *FlowRegistry) ensurePriorityBand(priority int) error {
 
 	fr.provisionPriorityBandLocked(priority)
 	return nil
-}
-
-func (fr *FlowRegistry) isPriorityBandIdle(priority int) bool {
-	val, ok := fr.priorityBandStates.Load(priority)
-	if !ok {
-		return true
-	}
-	return !val.(*priorityBandState).isActive()
 }
 
 // isBandProtectedLocked reports whether a priority band must never be garbage collected.
@@ -504,11 +503,8 @@ func (fr *FlowRegistry) gcFlows() {
 		keysToClean := make([]flowcontrol.FlowKey, 0, len(deletedFlows))
 		for _, v := range deletedFlows {
 			fr.logger.V(logging.VERBOSE).Info("Garbage collecting flow", "flowKey", v.key, "becameIdleAt", v.becameIdleAt)
-			// Release the band lease.
-			// Every flow in the map holds exactly one band lease.
-			if bandVal, ok := fr.priorityBandStates.Load(v.key.Priority); ok {
-				bandVal.(*priorityBandState).unpin(fr.clock.Now())
-			}
+			// Release the band lease held by this flow on the exact band epoch it pinned.
+			v.releaseBandLease(fr.clock.Now())
 			keysToClean = append(keysToClean, v.key)
 		}
 
