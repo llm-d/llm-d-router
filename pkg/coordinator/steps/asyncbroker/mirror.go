@@ -110,8 +110,8 @@ type shadowBrokerProducer interface {
 type mirrorTarget struct {
 	cfg           asyncMirroringConfig
 	evalTransport evalTransport
-	primaryRDB    *redis.Client
-	rdb           *redis.Client
+	primaryRDB    redis.UniversalClient
+	rdb           redis.UniversalClient
 	prod          shadowBrokerProducer
 	logger        logr.Logger
 }
@@ -244,7 +244,7 @@ type evalWriteJob struct {
 // pending primary enqueue results, and asynchronous primary eval writes.
 type mirrorManager struct {
 	targets          []*mirrorTarget
-	primaryRDB       *redis.Client
+	primaryRDB       redis.UniversalClient
 	primaryEvalQueue string
 	evalTransport    evalTransport
 	logger           logr.Logger
@@ -268,21 +268,19 @@ func newMirrorManager(
 	cfgs []asyncMirroringConfig,
 	primaryEvalQueue string,
 	evalTransport evalTransport,
-	primaryRDB *redis.Client,
+	primaryRDB redis.UniversalClient,
 	logger logr.Logger,
 ) (*mirrorManager, error) {
 	targets := make([]*mirrorTarget, 0, len(cfgs))
 	for i := range cfgs {
 		cfg := cfgs[i]
-		opts, err := redis.ParseURL(cfg.RedisURL)
+		shadowRdb, _, err := newRedisUniversalClient(cfg.RedisURL, cfg.RedisMode, cfg.RedisAddrs, cfg.RedisMasterName, true)
 		if err != nil {
 			for _, created := range targets {
 				_ = created.rdb.Close()
 			}
 			return nil, fmt.Errorf("invalid mirroring_config[%d].redis_url: %w", i, err)
 		}
-		opts.ContextTimeoutEnabled = true
-		shadowRdb := redis.NewClient(opts)
 
 		prod, err := producer.NewRedisSortedSetProducer(
 			producer.RedisSortedSetConfig{
@@ -700,14 +698,16 @@ func (m *mirrorManager) sweepPrimaryPendingOnce(ctx context.Context) {
 		Count:   primarySweepBatchSize,
 	}).Result(); err == nil && len(expired) > 0 {
 		members := make([]any, len(expired))
-		reqKeys := make([]string, len(expired))
 		for i, eid := range expired {
 			members[i] = eid
-			reqKeys[i] = mirrorPrimaryReqKey(eid)
 		}
 		pipe := m.primaryRDB.Pipeline()
 		remCmd := pipe.ZRem(sweepCtx, mirrorPrimaryPendingKey, members...)
-		pipe.Del(sweepCtx, reqKeys...)
+		// Delete each prompt key individually so Redis Cluster pipelines route
+		// each DEL to its owning shard without CROSSSLOT errors.
+		for _, eid := range expired {
+			pipe.Del(sweepCtx, mirrorPrimaryReqKey(eid))
+		}
 		_, _ = pipe.Exec(sweepCtx)
 		if removed, err := remCmd.Result(); err == nil && removed > 0 {
 			m.sweepOffset = max(0, m.sweepOffset-removed)
@@ -793,7 +793,7 @@ func (m *mirrorManager) sweepPrimaryPendingOnce(ctx context.Context) {
 
 // loadPrimaryPendingContext loads mirror metadata and atomically reads and
 // deletes the temporary primary enqueue prompt key in a single pipeline.
-func loadPrimaryPendingContext(ctx context.Context, rdb *redis.Client, entryKey string) (mirroredReqMeta, string) {
+func loadPrimaryPendingContext(ctx context.Context, rdb redis.UniversalClient, entryKey string) (mirroredReqMeta, string) {
 	pipe := rdb.Pipeline()
 	metaCmd := pipe.Get(ctx, mirrorMetaKey(entryKey))
 	reqCmd := pipe.Get(ctx, mirrorPrimaryReqKey(entryKey))
@@ -808,7 +808,7 @@ func loadPrimaryPendingContext(ctx context.Context, rdb *redis.Client, entryKey 
 	return meta, reqPayload
 }
 
-func loadMirrorMeta(ctx context.Context, rdb *redis.Client, entryKey string) (mirroredReqMeta, bool) {
+func loadMirrorMeta(ctx context.Context, rdb redis.UniversalClient, entryKey string) (mirroredReqMeta, bool) {
 	raw, err := rdb.Get(ctx, mirrorMetaKey(entryKey)).Result()
 	if err != nil || raw == "" {
 		return mirroredReqMeta{}, false

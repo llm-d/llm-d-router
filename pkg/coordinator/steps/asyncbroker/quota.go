@@ -43,7 +43,7 @@ const (
 // never blocked). Queued modes are classified by the AP's gates at dequeue,
 // not here.
 type asyncQuotaClassifier struct {
-	rdb    *redis.Client
+	rdb    redis.UniversalClient
 	cfg    asyncQuotaConfig
 	logger logr.Logger
 }
@@ -67,7 +67,10 @@ const quotaCallGuardTTL = 2 * time.Minute
 // can run twice for one call; the guard keeps the retry from counting again.
 // The format matches the redis-quota gate's guard key, so one Redis ACL key
 // pattern covers both.
-func quotaCallGuardKey(key, token string) string {
+func quotaCallGuardKey(key, token string, cluster bool) string {
+	if cluster && !hasClusterHashTag(key) {
+		return fmt.Sprintf("quota-call:{%s}:%s", key, token)
+	}
 	return fmt.Sprintf("quota-call:%s:%s", key, token)
 }
 
@@ -133,7 +136,8 @@ func (q *asyncQuotaClassifier) classify(ctx context.Context, tenant string) (asy
 	}
 
 	key := fmt.Sprintf("%s%s:%s", q.cfg.Prefix, q.cfg.Attribute, tenant)
-	keys := []string{key, quotaCallGuardKey(key, uuid.NewString())}
+	cluster := isClusterClient(q.rdb)
+	keys := []string{key, quotaCallGuardKey(key, uuid.NewString(), cluster)}
 	callCtx, cancel := context.WithTimeout(ctx, quotaCallTimeout)
 	defer cancel()
 	if err := callCtx.Err(); err != nil {
@@ -154,7 +158,7 @@ func (q *asyncQuotaClassifier) classify(ctx context.Context, tenant string) (asy
 		// context is already canceled. A failed release leaves the counter
 		// elevated until its window TTL, skewing the tenant toward overflow,
 		// so it must leave a trail.
-		keys := []string{key, quotaCallGuardKey(key, uuid.NewString())}
+		keys := []string{key, quotaCallGuardKey(key, uuid.NewString(), cluster)}
 		callCtx, cancel := context.WithTimeout(context.Background(), quotaCallTimeout)
 		defer cancel()
 		if err := quotaReleaseScript.Run(callCtx, q.rdb, keys, q.cfg.WindowSeconds, quotaCallGuardTTL.Milliseconds()).Err(); err != nil {
