@@ -1639,6 +1639,9 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 							"blockSize", ev.BlockSize)
 						continue
 					}
+					if deviceTier == kvcache.NodeCPUTier {
+						metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), "unresolved_pool_parent").Inc()
+					}
 					debugLogger.Error(err, "Failed to get request key for parent block",
 						"parentHash", ev.ParentHash,
 						"parentEngineKey", parentEngineKey,

@@ -80,9 +80,17 @@ type PodMatch struct {
 func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 	podFilter sets.Set[string],
 ) (map[string]PodMatch, error) {
-	if len(keys) == 0 {
+	return k.matchBlockKeys(ctx, keys, len(keys), podFilter, nil)
+}
+
+func (k *Indexer) matchBlockKeys(ctx context.Context, promptKeys []kvblock.BlockHash, servable int,
+	podFilter sets.Set[string], readers map[string]SharedCPUReader,
+) (map[string]PodMatch, error) {
+	if servable <= 0 {
 		return map[string]PodMatch{}, nil
 	}
+
+	keys := promptKeys[:servable]
 
 	// Read freshness before the span opens: OTel takes links at span creation,
 	// so a link to the event processing that filled the index for these pods
@@ -115,9 +123,12 @@ func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 
 	var matches map[string]PodMatch
 	var err error
-	if k.keyWalker != nil {
+	switch {
+	case len(readers) != 0:
+		matches, err = k.matchSharedCPU(ctx, promptKeys, servable, podFilter, readers, hints)
+	case k.keyWalker != nil:
 		matches, err = matchWalk(ctx, k.keyWalker, keys, k.tierScoring, podFilter, hints)
-	} else {
+	default:
 		matches, err = matchLookup(ctx, k.kvBlockIndex, keys, k.tierScoring, podFilter, hints)
 	}
 	if err != nil {
@@ -163,7 +174,7 @@ func matchWalk(ctx context.Context, walker kvblock.KeyWalker, keys []kvblock.Blo
 	if err != nil {
 		return nil, err
 	}
-	return acc.result(), nil
+	return acc.result(nil), nil
 }
 
 // matchLookup feeds the accumulator from a materialized Lookup result, for
@@ -246,7 +257,7 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return acc.result(), nil
+	return acc.result(nil), nil
 }
 
 // ordinalTable assigns dense ordinals to names in first-seen order.
@@ -811,7 +822,7 @@ func (s *matchSlot) keyWeight(keyStamp uint32, othersScore bool) float64 {
 }
 
 // result materializes the accumulated matches.
-func (a *prefixAccumulator) result() map[string]PodMatch {
+func (a *prefixAccumulator) result(nodePrefixes map[string]int) map[string]PodMatch {
 	a.flushRun()
 	out := make(map[string]PodMatch, len(a.slots))
 	for i := range a.slots {
@@ -819,6 +830,9 @@ func (a *prefixAccumulator) result() map[string]PodMatch {
 		byTier := make(map[string]int, len(s.tiers))
 		for _, tc := range s.tiers {
 			byTier[tc.name] = tc.count
+		}
+		if n := nodePrefixes[s.pod]; n > 0 {
+			byTier[NodeCPUTier] = n
 		}
 		out[s.pod] = PodMatch{WeightedScore: s.score, MatchedBlocks: s.matched, ConfirmedBlocks: s.confirmed, BlocksByTier: byTier}
 	}
