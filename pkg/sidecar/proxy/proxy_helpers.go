@@ -188,6 +188,7 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 		var prefillErr *prefillFailedError
 		switch {
 		case errors.As(context.Cause(r.Context()), &prefillErr):
+			prefillErr.relayed = true
 			logger.Info("concurrent-dispatch prefill failed; returning prefill error",
 				"status", prefillErr.response.statusCode, logBodyBytesKey, prefillErr.response.buffer.Len())
 			if isVLLMGRPCRequest(r) {
