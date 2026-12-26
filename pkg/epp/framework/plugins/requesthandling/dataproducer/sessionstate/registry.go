@@ -662,6 +662,28 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 	}
 }
 
+// enqueueEndpointRemovedLocked queues the unbinding event of one session. An
+// endpoint can hold every tracked session, and the dispatcher buffers at most
+// defaultEventBufferSize events, so events past that bound are counted as
+// dropped instead of being cloned under r.mu.
+func (r *SessionStateRegistry) enqueueEndpointRemovedLocked(record *sessionRecord, endpoint string, now time.Time) {
+	if len(r.pendingEvents) >= defaultEventBufferSize {
+		recordSessionEventDropped(dropReasonBufferFull)
+		return
+	}
+	r.enqueueEventLocked(SessionEvent{
+		Type:           EventSessionFootprintTransferred,
+		Reason:         ReasonEndpointRemoved,
+		Timestamp:      now,
+		SessionID:      record.identity,
+		PrevStatus:     record.state.Status,
+		CurrStatus:     record.state.Status,
+		SourceEndpoint: endpoint,
+		TargetEndpoint: record.state.Endpoint,
+		Snapshot:       snapshotRecordLocked(record, now),
+	})
+}
+
 func (r *SessionStateRegistry) removeEndpointLocked(endpoint string, now time.Time) bool {
 	var emitted bool
 	bucket := r.byEndpoint[endpoint]
@@ -679,17 +701,7 @@ func (r *SessionStateRegistry) removeEndpointLocked(endpoint string, now time.Ti
 			record.syncVisitedEndpointsLocked()
 			r.syncRecordLocked(identity, record)
 			if r.eventSink != nil {
-				r.enqueueEventLocked(SessionEvent{
-					Type:           EventSessionFootprintTransferred,
-					Reason:         ReasonEndpointRemoved,
-					Timestamp:      now,
-					SessionID:      identity,
-					PrevStatus:     record.state.Status,
-					CurrStatus:     record.state.Status,
-					SourceEndpoint: endpoint,
-					TargetEndpoint: record.state.Endpoint,
-					Snapshot:       snapshotRecordLocked(record, now),
-				})
+				r.enqueueEndpointRemovedLocked(record, endpoint, now)
 				emitted = true
 			}
 		}
@@ -709,17 +721,7 @@ func (r *SessionStateRegistry) removeEndpointLocked(endpoint string, now time.Ti
 		if changed {
 			r.syncRecordLocked(identity, record)
 			if r.eventSink != nil {
-				r.enqueueEventLocked(SessionEvent{
-					Type:           EventSessionFootprintTransferred,
-					Reason:         ReasonEndpointRemoved,
-					Timestamp:      now,
-					SessionID:      identity,
-					PrevStatus:     record.state.Status,
-					CurrStatus:     record.state.Status,
-					SourceEndpoint: endpoint,
-					TargetEndpoint: record.state.Endpoint,
-					Snapshot:       snapshotRecordLocked(record, now),
-				})
+				r.enqueueEndpointRemovedLocked(record, endpoint, now)
 				emitted = true
 			}
 		}
