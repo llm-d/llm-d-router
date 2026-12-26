@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
@@ -289,10 +290,393 @@ endpoints:
 	for i, want := range []struct {
 		rankIndex    int
 		rankByHeader bool
-	}{{0, true}, {1, true}, {1, false}} {
+		rankSpace    routing.DataParallelRankSpace
+	}{
+		{0, true, routing.DataParallelRankSpaceLocal},
+		{1, true, routing.DataParallelRankSpaceLocal},
+		{1, false, ""},
+	} {
 		assert.Equal(t, want.rankIndex, notifier.upserted[i].RankIndex, "entry %d", i)
 		assert.Equal(t, want.rankByHeader, notifier.upserted[i].RankByHeader, "entry %d", i)
+		assert.Equal(t, want.rankSpace, notifier.upserted[i].RankSpace, "entry %d", i)
 	}
+}
+
+type orderedNotifier struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (o *orderedNotifier) Upsert(meta *fwkdl.EndpointMetadata) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, "upsert:"+meta.ID.String()+":"+string(meta.RankSpace))
+}
+
+func (o *orderedNotifier) Delete(id types.NamespacedName) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, "delete:"+id.String())
+}
+
+func (o *orderedNotifier) snapshot() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.events...)
+}
+
+func (o *orderedNotifier) reset() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = nil
+}
+
+func TestStart_RankSpace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("explicit_global_accepted", func(t *testing.T) {
+		t.Parallel()
+		path := writeTemp(t, `
+endpoints:
+  - name: decode-rank-2
+    address: "10.0.0.2"
+    port: "8000"
+    rankIndex: 2
+    rankByHeader: true
+    rankSpace: global
+  - name: decode-rank-3
+    address: "10.0.0.2"
+    port: "8000"
+    rankIndex: 3
+    rankByHeader: true
+    rankSpace: GLOBAL
+`)
+		notifier := &recordingNotifier{}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.NoError(t, newFD(path, false).Start(ctx, notifier))
+		require.Len(t, notifier.upserted, 2)
+		for _, ep := range notifier.upserted {
+			assert.Equal(t, routing.DataParallelRankSpaceGlobal, ep.RankSpace)
+		}
+	})
+
+	t.Run("rank_space_without_rank_by_header_rejected", func(t *testing.T) {
+		t.Parallel()
+		path := writeTemp(t, `
+endpoints:
+  - name: plain
+    address: "10.0.0.1"
+    port: "8000"
+    rankSpace: local
+`)
+		notifier := &recordingNotifier{}
+		err := newFD(path, false).Start(t.Context(), notifier)
+		require.ErrorContains(t, err, "requires rankByHeader")
+		assert.Empty(t, notifier.upserted)
+		assert.Empty(t, notifier.deleted)
+	})
+
+	t.Run("invalid_rank_space_rejected", func(t *testing.T) {
+		t.Parallel()
+		path := writeTemp(t, `
+endpoints:
+  - name: bad
+    address: "10.0.0.1"
+    port: "8000"
+    rankByHeader: true
+    rankSpace: cluster
+`)
+		notifier := &recordingNotifier{}
+		err := newFD(path, false).Start(t.Context(), notifier)
+		require.ErrorContains(t, err, "invalid rankSpace")
+		assert.Empty(t, notifier.upserted)
+		assert.Empty(t, notifier.deleted)
+	})
+
+	t.Run("mixed_local_and_global_rejected", func(t *testing.T) {
+		t.Parallel()
+		path := writeTemp(t, `
+endpoints:
+  - name: ep-local
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 0
+    rankByHeader: true
+    rankSpace: local
+  - name: ep-global
+    address: "10.0.0.2"
+    port: "8000"
+    rankIndex: 2
+    rankByHeader: true
+    rankSpace: global
+`)
+		notifier := &recordingNotifier{}
+		err := newFD(path, false).Start(t.Context(), notifier)
+		require.ErrorContains(t, err, `rankSpace "global" conflicts with "local"`)
+		assert.Empty(t, notifier.upserted)
+		assert.Empty(t, notifier.deleted)
+	})
+}
+
+func TestReload_RankSpaceValidationFailurePreservesLivePool(t *testing.T) {
+	t.Parallel()
+
+	initialYAML := `
+endpoints:
+  - name: a
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 0
+    rankByHeader: true
+    rankSpace: local
+  - name: b
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 1
+    rankByHeader: true
+    rankSpace: local
+`
+	path := writeTemp(t, initialYAML)
+	fd := newFD(path, false)
+	notifier := &recordingNotifier{}
+	changed, err := fd.load(notifier)
+	require.NoError(t, err)
+	require.True(t, changed)
+	baselineDump, err := fd.DumpState()
+	require.NoError(t, err)
+	require.Len(t, notifier.upserted, 2)
+
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "mixed_global_and_local",
+			yaml: `
+endpoints:
+  - name: a
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 0
+    rankByHeader: true
+    rankSpace: global
+  - name: b
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 1
+    rankByHeader: true
+    rankSpace: local
+`,
+			wantErr: `rankSpace "local" conflicts with "global"`,
+		},
+		{
+			name: "invalid_rank_space_on_all_entries",
+			yaml: `
+endpoints:
+  - name: a
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 0
+    rankByHeader: true
+    rankSpace: other
+  - name: b
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 1
+    rankByHeader: true
+    rankSpace: other
+`,
+			wantErr: `invalid rankSpace "other"`,
+		},
+		{
+			name: "rank_space_without_rank_by_header",
+			yaml: `
+endpoints:
+  - name: a
+    address: "10.0.0.1"
+    port: "8000"
+    rankSpace: local
+`,
+			wantErr: "requires rankByHeader",
+		},
+	}
+
+	for _, tc := range tests {
+		reloadNotifier := &recordingNotifier{}
+		require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0o600))
+		changed, err := fd.load(reloadNotifier)
+		require.True(t, changed, tc.name)
+		require.ErrorContains(t, err, tc.wantErr, tc.name)
+		assert.Empty(t, reloadNotifier.upserted, tc.name)
+		assert.Empty(t, reloadNotifier.deleted, tc.name)
+		afterDump, dumpErr := fd.DumpState()
+		require.NoError(t, dumpErr, tc.name)
+		assert.JSONEq(t, string(baselineDump), string(afterDump), tc.name)
+	}
+}
+
+func TestReload_NonRankValidationFailureDuringSwitchPreservesLivePool(t *testing.T) {
+	t.Parallel()
+
+	localYAML := `
+endpoints:
+  - name: a
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 0
+    rankByHeader: true
+    rankSpace: local
+  - name: b
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 1
+    rankByHeader: true
+    rankSpace: local
+`
+	badPortGlobalYAML := `
+endpoints:
+  - name: a
+    address: "10.0.0.2"
+    port: "99999"
+    rankIndex: 2
+    rankByHeader: true
+    rankSpace: global
+  - name: b
+    address: "10.0.0.2"
+    port: "8000"
+    rankIndex: 3
+    rankByHeader: true
+    rankSpace: global
+`
+	validGlobalYAML := `
+endpoints:
+  - name: a
+    address: "10.0.0.2"
+    port: "8000"
+    rankIndex: 2
+    rankByHeader: true
+    rankSpace: global
+  - name: b
+    address: "10.0.0.2"
+    port: "8000"
+    rankIndex: 3
+    rankByHeader: true
+    rankSpace: global
+`
+	path := writeTemp(t, localYAML)
+	fd := newFD(path, false)
+	initNotifier := &recordingNotifier{}
+	changed, err := fd.load(initNotifier)
+	require.NoError(t, err)
+	require.True(t, changed)
+	baselineDump, err := fd.DumpState()
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(path, []byte(badPortGlobalYAML), 0o600))
+	failedNotifier := &recordingNotifier{}
+	changed, err = fd.load(failedNotifier)
+	require.True(t, changed)
+	require.ErrorContains(t, err, `endpoint "a": invalid port "99999"`)
+	assert.Empty(t, failedNotifier.upserted)
+	assert.Empty(t, failedNotifier.deleted)
+	afterDump, err := fd.DumpState()
+	require.NoError(t, err)
+	assert.JSONEq(t, string(baselineDump), string(afterDump))
+	assert.Equal(t, routing.DataParallelRankSpaceLocal, fd.lastRankSpace)
+
+	// A subsequent valid global reload succeeds with deletes before upserts.
+	require.NoError(t, os.WriteFile(path, []byte(validGlobalYAML), 0o600))
+	switchNotifier := &orderedNotifier{}
+	changed, err = fd.load(switchNotifier)
+	require.NoError(t, err)
+	require.True(t, changed)
+	events := switchNotifier.snapshot()
+	require.Len(t, events, 4)
+	for i := range 2 {
+		assert.True(t, strings.HasPrefix(events[i], "delete:"), "event %d: %v", i, events)
+	}
+	for i := 2; i < 4; i++ {
+		assert.True(t, strings.HasPrefix(events[i], "upsert:") && strings.HasSuffix(events[i], ":global"), "event %d: %v", i, events)
+	}
+}
+
+func TestReload_RankSpaceSwitchDeletesBeforeUpserts(t *testing.T) {
+	t.Parallel()
+
+	localYAML := `
+endpoints:
+  - name: a
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 0
+    rankByHeader: true
+    rankSpace: local
+  - name: b
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 1
+    rankByHeader: true
+    rankSpace: local
+`
+	globalYAML := `
+endpoints:
+  - name: a
+    address: "10.0.0.2"
+    port: "8000"
+    rankIndex: 2
+    rankByHeader: true
+    rankSpace: global
+  - name: b
+    address: "10.0.0.2"
+    port: "8000"
+    rankIndex: 3
+    rankByHeader: true
+    rankSpace: global
+`
+	path := writeTemp(t, localYAML)
+	fd := newFD(path, true)
+	ticks := make(chan time.Time)
+	fd.pollTick = ticks
+	notifier := &orderedNotifier{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- fd.Start(ctx, notifier) }()
+	<-fd.Ready()
+
+	assertDeletesBeforeUpserts := func(events []string, wantSpace string) {
+		t.Helper()
+		require.Len(t, events, 4)
+		for i := range 2 {
+			assert.True(t, strings.HasPrefix(events[i], "delete:"), "event %d: %v", i, events)
+		}
+		for i := 2; i < 4; i++ {
+			assert.True(t, strings.HasPrefix(events[i], "upsert:") && strings.HasSuffix(events[i], ":"+wantSpace), "event %d: %v", i, events)
+		}
+	}
+
+	// Switch local -> global via watch/poll reload.
+	notifier.reset()
+	require.NoError(t, os.WriteFile(path, []byte(globalYAML), 0o600))
+	ticks <- time.Now()
+	require.Eventually(t, func() bool {
+		return len(notifier.snapshot()) == 4
+	}, 2*time.Second, 20*time.Millisecond)
+	assertDeletesBeforeUpserts(notifier.snapshot(), string(routing.DataParallelRankSpaceGlobal))
+
+	// Switch global -> local via watch/poll reload.
+	notifier.reset()
+	require.NoError(t, os.WriteFile(path, []byte(localYAML), 0o600))
+	ticks <- time.Now()
+	require.Eventually(t, func() bool {
+		return len(notifier.snapshot()) == 4
+	}, 2*time.Second, 20*time.Millisecond)
+	assertDeletesBeforeUpserts(notifier.snapshot(), string(routing.DataParallelRankSpaceLocal))
+
+	cancel()
+	require.NoError(t, <-done)
 }
 
 func TestStart_DuplicateRankByHeaderRejected(t *testing.T) {

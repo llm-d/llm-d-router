@@ -833,7 +833,14 @@ func (s *Session) fallbackToRandomEndpoint(ctx context.Context) (RoutingDecision
 		}
 		rank := strconv.Itoa(endpoint.RankIndex)
 		s.Request.Headers[routing.DataParallelRankHeader] = rank
+		if endpoint.RankSpace != "" {
+			s.Request.Headers[routing.DataParallelRankSpaceHeader] = string(endpoint.RankSpace)
+		} else {
+			delete(s.Request.Headers, routing.DataParallelRankSpaceHeader)
+		}
 		s.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = rank
+	} else if s.Request.Headers != nil {
+		delete(s.Request.Headers, routing.DataParallelRankSpaceHeader)
 	}
 	s.TargetEndpoint = net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort())
 	s.RequestSize = 0

@@ -46,6 +46,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	"github.com/llm-d/llm-d-router/pkg/epp/util/pod"
 )
 
 var (
@@ -83,7 +84,6 @@ var (
 	dataParallelSizeFlags      = []string{"--data-parallel-size", "-dp"}
 	dataParallelSizeLocalFlags = []string{"--data-parallel-size-local", "-dpl"}
 	dataParallelRankFlags      = []string{"--data-parallel-rank", "-dpn"}
-	dataParallelStartRankFlags = []string{"--data-parallel-start-rank", "-dpr"}
 	hybridLBFlags              = []string{"--data-parallel-hybrid-lb", "-dph"}
 	externalLBFlags            = []string{"--data-parallel-external-lb", "-dpe"}
 	multiPortExternalLBFlags   = []string{"--data-parallel-multi-port-external-lb", "-dpm"}
@@ -419,7 +419,7 @@ func portEngines(tokens []string) int64 {
 		return 1
 	}
 	local := lastPositiveInt(tokens, dataParallelSizeLocalFlags...)
-	hybrid := lastBool(tokens, hybridLBFlags...) || (local != nil && hasFlag(tokens, dataParallelStartRankFlags...))
+	hybrid := lastBool(tokens, hybridLBFlags...) || (local != nil && hasFlag(tokens, pod.DataParallelStartRankFlags...))
 	switch {
 	case !hybrid:
 		return *size

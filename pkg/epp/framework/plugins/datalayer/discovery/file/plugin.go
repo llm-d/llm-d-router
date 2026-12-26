@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/yaml"
 
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
@@ -63,6 +64,10 @@ type EndpointEntry struct {
 	// each rank, with the rank in RankIndex. The EPP then sends RankIndex in
 	// the x-data-parallel-rank request header.
 	RankByHeader bool `json:"rankByHeader,omitempty" yaml:"rankByHeader,omitempty"`
+	// RankSpace declares the coordinate space ("local" or "global") of RankIndex
+	// when RankByHeader is true. Defaults to "local" when omitted on a
+	// RankByHeader entry. Rejected when RankByHeader is false.
+	RankSpace routing.DataParallelRankSpace `json:"rankSpace,omitempty" yaml:"rankSpace,omitempty"`
 	// ZMQPort is the endpoint's KV-events socket port, used as-is instead of
 	// the producer's socketPort + rankIndex. Optional; when set, 1-65535.
 	ZMQPort *int `json:"zmqPort,omitempty" yaml:"zmqPort,omitempty"`
@@ -109,6 +114,9 @@ type FileDiscovery struct {
 	// zero-byte structs. Compared against the entries parsed during a
 	// reload to compute which endpoints to delete from the datastore.
 	endpoints map[types.NamespacedName]struct{}
+	// lastRankSpace records the RankSpace of rank-by-header endpoints applied
+	// by the last load, so a reload switching spaces deletes stale entries first.
+	lastRankSpace routing.DataParallelRankSpace
 
 	ready     chan struct{}
 	readyOnce sync.Once
@@ -289,6 +297,9 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, er
 	if err := json.Unmarshal(jsonData, &ef); err != nil {
 		return true, fmt.Errorf("unmarshalling %s: %w", f.path, err)
 	}
+	if err := validateRankSpaces(ef.Endpoints); err != nil {
+		return true, err
+	}
 
 	type rankKey struct {
 		address   string
@@ -296,7 +307,9 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, er
 		rankIndex int
 	}
 	incoming := make(map[types.NamespacedName]struct{}, len(ef.Endpoints))
+	pending := make([]*fwkdl.EndpointMetadata, 0, len(ef.Endpoints))
 	seenRanks := make(map[rankKey]struct{})
+	var poolRankSpace routing.DataParallelRankSpace
 	var errs []error
 	for i, e := range ef.Endpoints {
 		if e.Name == "" {
@@ -314,6 +327,14 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, er
 		if e.RankIndex < 0 {
 			errs = append(errs, fmt.Errorf("endpoint %q: invalid rankIndex %d", e.Name, e.RankIndex))
 			continue
+		}
+		var rankSpace routing.DataParallelRankSpace
+		if e.RankByHeader {
+			if e.RankSpace == "" {
+				rankSpace = routing.DataParallelRankSpaceLocal
+			} else {
+				rankSpace, _ = routing.ParseDataParallelRankSpace(string(e.RankSpace))
+			}
 		}
 		zmqPort := 0 // 0 means unset downstream
 		if e.ZMQPort != nil {
@@ -339,6 +360,7 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, er
 				continue
 			}
 			seenRanks[key] = struct{}{}
+			poolRankSpace = rankSpace
 		}
 		meta := &fwkdl.EndpointMetadata{
 			ID:           id,
@@ -350,21 +372,74 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, er
 			Attributes:   e.Attributes,
 			RankIndex:    e.RankIndex,
 			RankByHeader: e.RankByHeader,
+			RankSpace:    rankSpace,
 			ZMQPort:      zmqPort,
 		}
 		incoming[meta.ID] = struct{}{}
-		notifier.Upsert(meta)
+		pending = append(pending, meta)
 	}
 
 	f.mu.Lock()
+	if len(errs) > 0 && (len(f.endpoints) > 0 || (f.lastRankSpace != "" && poolRankSpace != "" && poolRankSpace != f.lastRankSpace)) {
+		f.mu.Unlock()
+		return true, errors.Join(errs...)
+	}
 	old := f.endpoints
+	oldRankSpace := f.lastRankSpace
 	f.endpoints = incoming
+	f.lastRankSpace = poolRankSpace
 	f.mu.Unlock()
 
-	for id := range old {
-		if _, ok := incoming[id]; !ok {
+	if oldRankSpace != "" && poolRankSpace != "" && poolRankSpace != oldRankSpace {
+		for id := range old {
 			notifier.Delete(id)
+		}
+		for _, meta := range pending {
+			notifier.Upsert(meta)
+		}
+	} else {
+		for _, meta := range pending {
+			notifier.Upsert(meta)
+		}
+		for id := range old {
+			if _, ok := incoming[id]; !ok {
+				notifier.Delete(id)
+			}
 		}
 	}
 	return true, errors.Join(errs...)
+}
+
+// validateRankSpaces checks every entry's rankSpace syntax, rankByHeader
+// requirement, and cross-entry consistency before live state is mutated.
+func validateRankSpaces(entries []EndpointEntry) error {
+	var (
+		poolRankSpace routing.DataParallelRankSpace
+		errs          []error
+	)
+	for _, e := range entries {
+		if !e.RankByHeader {
+			if e.RankSpace != "" {
+				errs = append(errs, fmt.Errorf("endpoint %q: rankSpace %q requires rankByHeader", e.Name, e.RankSpace))
+			}
+			continue
+		}
+		var rankSpace routing.DataParallelRankSpace
+		if e.RankSpace == "" {
+			rankSpace = routing.DataParallelRankSpaceLocal
+		} else {
+			parsed, ok := routing.ParseDataParallelRankSpace(string(e.RankSpace))
+			if !ok {
+				errs = append(errs, fmt.Errorf("endpoint %q: invalid rankSpace %q", e.Name, e.RankSpace))
+				continue
+			}
+			rankSpace = parsed
+		}
+		if poolRankSpace != "" && rankSpace != poolRankSpace {
+			errs = append(errs, fmt.Errorf("endpoint %q: rankSpace %q conflicts with %q", e.Name, rankSpace, poolRankSpace))
+			continue
+		}
+		poolRankSpace = rankSpace
+	}
+	return errors.Join(errs...)
 }

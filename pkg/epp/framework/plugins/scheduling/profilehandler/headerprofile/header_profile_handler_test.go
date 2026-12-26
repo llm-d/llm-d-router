@@ -767,6 +767,28 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 				},
 			},
 			{
+				name:        "rank_by_header_global_reports_rank_space",
+				handler:     defaultHandler,
+				reqMetadata: served("10.0.0.7:8000"),
+				target:      &fwkdl.EndpointMetadata{Address: "10.0.0.7", Port: "8000", RankIndex: 3, RankByHeader: true, RankSpace: routing.DataParallelRankSpaceGlobal},
+				wantHeaders: map[string]string{
+					routing.PrefillEndpointHeader:              "10.0.0.7:8000",
+					routing.PrefillDataParallelRankHeader:      "3",
+					routing.PrefillDataParallelRankSpaceHeader: string(routing.DataParallelRankSpaceGlobal),
+				},
+			},
+			{
+				name:        "rank_by_header_local_reports_rank_space",
+				handler:     defaultHandler,
+				reqMetadata: served("10.0.0.7:8000"),
+				target:      &fwkdl.EndpointMetadata{Address: "10.0.0.7", Port: "8000", RankIndex: 1, RankByHeader: true, RankSpace: routing.DataParallelRankSpaceLocal},
+				wantHeaders: map[string]string{
+					routing.PrefillEndpointHeader:              "10.0.0.7:8000",
+					routing.PrefillDataParallelRankHeader:      "1",
+					routing.PrefillDataParallelRankSpaceHeader: string(routing.DataParallelRankSpaceLocal),
+				},
+			},
+			{
 				name:        "reportPrefillRank reports rank 0 on multi-port endpoint",
 				handler:     reportingHandler,
 				reqMetadata: served("10.0.0.7:30010"),

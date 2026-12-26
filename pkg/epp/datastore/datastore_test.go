@@ -24,10 +24,12 @@ import (
 	"net"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
@@ -39,16 +41,21 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/mocks"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	podutil "github.com/llm-d/llm-d-router/pkg/epp/util/pod"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
 	fwkapix "github.com/llm-d/llm-d-router/test/framework/apix"
 	fwkgaie "github.com/llm-d/llm-d-router/test/framework/gaie"
@@ -878,6 +885,7 @@ func TestDataParallelSizeLocal(t *testing.T) {
 			Labels:       map[string]string{"app": "vllm"},
 			RankIndex:    rank,
 			RankByHeader: true,
+			RankSpace:    routing.DataParallelRankSpaceLocal,
 		}
 	}
 	sortByName := cmpopts.SortSlices(func(a, b *fwkdl.EndpointMetadata) bool { return a.ID.Name < b.ID.Name })
@@ -1129,6 +1137,2108 @@ func TestDataParallelStartRankLabel(t *testing.T) {
 		require.Len(t, ds.PodList(AllPodsPredicate), 2)
 		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, podWithLabels(map[string]string{})))
 		assert.Empty(t, ds.PodList(AllPodsPredicate))
+	})
+}
+
+func TestDataParallelRankSpace_Derivation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		startRankLabel string
+		annotations    map[string]string
+		labels         map[string]string
+		wantCount      int
+		wantByHeader   bool
+		wantRankSpace  routing.DataParallelRankSpace
+	}{
+		{
+			name:          "no_start_rank_label_sets_local",
+			annotations:   map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"},
+			wantCount:     2,
+			wantByHeader:  true,
+			wantRankSpace: routing.DataParallelRankSpaceLocal,
+		},
+		{
+			name:           "start_rank_label_sets_global",
+			startRankLabel: podutil.LWSWorkerIndexLabel,
+			annotations:    map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"},
+			labels:         map[string]string{podutil.LWSWorkerIndexLabel: "1"},
+			wantCount:      2,
+			wantByHeader:   true,
+			wantRankSpace:  routing.DataParallelRankSpaceGlobal,
+		},
+		{
+			name:          "single_rank_leaves_rank_space_empty",
+			annotations:   map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "1"},
+			wantCount:     1,
+			wantByHeader:  false,
+			wantRankSpace: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			ds := NewDatastore(ctx, datalayer.NewTestRuntime(t, time.Second)).
+				WithDataParallelStartRankLabel(tc.startRankLabel)
+			pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").ObjRef()
+			pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+			require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), poolutil.InferencePoolToEndpointPool(pool)))
+
+			p := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "worker-0",
+					Namespace:   "default",
+					Annotations: tc.annotations,
+					Labels:      tc.labels,
+				},
+				Status: corev1.PodStatus{PodIP: "10.0.0.1"},
+			}
+			require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, p))
+			eps := ds.PodList(AllPodsPredicate)
+			require.Len(t, eps, tc.wantCount)
+			for _, ep := range eps {
+				assert.Equal(t, tc.wantByHeader, ep.GetMetadata().RankByHeader)
+				assert.Equal(t, tc.wantRankSpace, ep.GetMetadata().RankSpace)
+			}
+		})
+	}
+}
+
+func TestDataParallelStartRankGuard(t *testing.T) {
+	t.Parallel()
+
+	newPoolDS := func(t *testing.T, startLabel string) *datastore {
+		t.Helper()
+		ctx := t.Context()
+		ds := NewDatastore(ctx, datalayer.NewTestRuntime(t, time.Second)).
+			WithDataParallelStartRankLabel(startLabel)
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+		require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), poolutil.InferencePoolToEndpointPool(pool)))
+		return ds.(*datastore)
+	}
+
+	makePod := func(name, ip, dpSize string, lbls map[string]string, args ...string) *corev1.Pod {
+		var containers []corev1.Container
+		if len(args) > 0 {
+			containers = []corev1.Container{{Name: "vllm", Args: args}}
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Namespace:   "default",
+				Annotations: map[string]string{fwkdl.DataParallelSizeLocalAnnotation: dpSize},
+				Labels:      lbls,
+			},
+			Spec: corev1.PodSpec{Containers: containers},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				PodIP:      ip,
+			},
+		}
+	}
+
+	t.Run("container_nonzero_start_rank_without_label_dropped", func(t *testing.T) {
+		t.Parallel()
+		ds := newPoolDS(t, "")
+		bad := makePod("prefill-1", "10.0.0.1", "6", nil, "--data-parallel-size", "8", "--data-parallel-start-rank", "2")
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), bad))
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+
+		good := makePod("prefill-0", "10.0.0.2", "6", nil, "--data-parallel-start-rank=0")
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), good))
+		assert.Len(t, ds.PodList(AllPodsPredicate), 6)
+	})
+
+	t.Run("container_start_rank_disagrees_with_label_dropped", func(t *testing.T) {
+		t.Parallel()
+		ds := newPoolDS(t, podutil.LWSWorkerIndexLabel)
+		// worker-index=1 * 6 = 6, but container passes --data-parallel-start-rank=2.
+		bad := makePod("prefill-1", "10.0.0.1", "6", map[string]string{podutil.LWSWorkerIndexLabel: "1"}, "-dpr", "2")
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), bad))
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+
+		good := makePod("prefill-2", "10.0.0.2", "6", map[string]string{podutil.LWSWorkerIndexLabel: "1"}, "--data-parallel-start-rank=6")
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), good))
+		assert.Len(t, ds.PodList(AllPodsPredicate), 6)
+	})
+
+	t.Run("conflicting_container_start_ranks_dropped", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			startLabel string
+			lbls       map[string]string
+		}{
+			{name: "local_mode", startLabel: ""},
+			{name: "global_mode", startLabel: podutil.LWSWorkerIndexLabel, lbls: map[string]string{podutil.LWSWorkerIndexLabel: "0"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ds := newPoolDS(t, tc.startLabel)
+				conflict := makePod("conflict-pod", "10.0.0.1", "2", tc.lbls)
+				conflict.Spec.Containers = []corev1.Container{
+					{Name: "sidecar", Args: []string{"-dpr=0"}},
+					{Name: "vllm", Args: []string{"--data-parallel-start-rank=2"}},
+				}
+				require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), conflict))
+				assert.Empty(t, ds.PodList(AllPodsPredicate))
+			})
+		}
+
+		// A later dynamic override clears an earlier literal value instead of
+		// failing validation against a stale flag value.
+		ds := newPoolDS(t, podutil.LWSWorkerIndexLabel)
+		dynamic := makePod("dynamic-pod", "10.0.0.2", "2", map[string]string{podutil.LWSWorkerIndexLabel: "1"})
+		dynamic.Spec.Containers = []corev1.Container{{
+			Name:    "vllm",
+			Command: []string{"vllm serve --data-parallel-start-rank=0"},
+			Args:    []string{"--data-parallel-start-rank=$START_RANK"},
+		}}
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), dynamic))
+		assert.Len(t, ds.PodList(AllPodsPredicate), 2)
+	})
+
+	t.Run("same_lws_group_overlapping_ranks_dropped", func(t *testing.T) {
+		t.Parallel()
+		ds := newPoolDS(t, podutil.LWSWorkerIndexLabel)
+		group0 := func(workerIdx string) map[string]string {
+			return map[string]string{
+				podutil.LWSNameLabel:        "prefill",
+				podutil.LWSGroupIndexLabel:  "0",
+				podutil.LWSWorkerIndexLabel: workerIdx,
+			}
+		}
+		// worker-index=0 with N=4 claims global [0,1,2,3].
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("p0", "10.0.0.1", "4", group0("0"))))
+		require.Len(t, ds.PodList(AllPodsPredicate), 4)
+
+		// worker-index=1 with N=2 claims global [2,3], overlaps p0, and is deferred.
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("p1", "10.0.0.2", "2", group0("1"))))
+		assert.Len(t, ds.PodList(AllPodsPredicate), 4)
+
+		// Shrinking p0 to [0,1] immediately admits deferred p1 on [2,3] without re-sending p1.
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("p0", "10.0.0.1", "2", group0("0"))))
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 4)
+		gotRanks := make(map[string][]int)
+		for _, ep := range eps {
+			md := ep.GetMetadata()
+			gotRanks[md.Name] = append(gotRanks[md.Name], md.RankIndex)
+		}
+		assert.ElementsMatch(t, []int{0, 1}, gotRanks["p0"])
+		assert.ElementsMatch(t, []int{2, 3}, gotRanks["p1"])
+	})
+
+	t.Run("different_name_replacement_promoted_on_delete_and_shrink", func(t *testing.T) {
+		t.Parallel()
+		lbls := map[string]string{
+			podutil.LWSNameLabel:        "prefill",
+			podutil.LWSGroupIndexLabel:  "0",
+			podutil.LWSWorkerIndexLabel: "1",
+		}
+		podNames := func(ds Datastore) []string {
+			eps := ds.PodList(AllPodsPredicate)
+			names := make([]string, 0, len(eps))
+			for _, ep := range eps {
+				names = append(names, ep.GetMetadata().Name)
+			}
+			return names
+		}
+
+		// New Ready before old deleted: deferred pod is promoted immediately on PodDelete(old).
+		ds := newPoolDS(t, podutil.LWSWorkerIndexLabel)
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("old-w1", "10.0.0.1", "2", lbls)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("b-new-w1", "10.0.0.2", "2", lbls)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("a-new-w1", "10.0.0.3", "2", lbls)))
+		assert.ElementsMatch(t, []string{"old-w1", "old-w1"}, podNames(ds))
+
+		ds.PodDelete("old-w1")
+		assert.ElementsMatch(t, []string{"a-new-w1", "a-new-w1"}, podNames(ds))
+
+		// Deleting a-new-w1 promotes the next deferred pod in sorted Namespace/Name order.
+		ds.PodDelete("a-new-w1")
+		assert.ElementsMatch(t, []string{"b-new-w1", "b-new-w1"}, podNames(ds))
+
+		// Deleting a deferred pod removes it so it is never resurrected.
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("c-new-w1", "10.0.0.4", "2", lbls)))
+		ds.PodDelete("c-new-w1")
+		ds.PodDelete("b-new-w1")
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+
+		// Non-overlap error on a deferred pod clears its deferral.
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("old-w1", "10.0.0.1", "2", lbls)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("bad-deferred", "10.0.0.5", "2", lbls)))
+		badUpdate := makePod("bad-deferred", "10.0.0.5", "2", lbls, "--data-parallel-start-rank=9")
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), badUpdate))
+		ds.PodDelete("old-w1")
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+
+		// Old deleted before new Ready admits new immediately.
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("old-w1", "10.0.0.1", "2", lbls)))
+		ds.PodDelete("old-w1")
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("new-w1", "10.0.0.6", "2", lbls)))
+		assert.ElementsMatch(t, []string{"new-w1", "new-w1"}, podNames(ds))
+
+		// Clear empties deferred pods.
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("waiting-w1", "10.0.0.7", "2", lbls)))
+		assert.True(t, ds.hasDeferredPods.Load())
+		ds.Clear()
+		assert.False(t, ds.hasDeferredPods.Load())
+		ds.dpRankMu.Lock()
+		deferredLen := len(ds.dpDeferredPods)
+		ds.dpRankMu.Unlock()
+		assert.Zero(t, deferredLen)
+
+		// Deferral map respects maxDeferredOverlapPods.
+		dsCap := newPoolDS(t, podutil.LWSWorkerIndexLabel)
+		require.NoError(t, dsCap.PodUpdateOrAddIfNotExist(t.Context(), makePod("holder", "10.0.0.1", "2", lbls)))
+		for i := range maxDeferredOverlapPods + 5 {
+			p := makePod("defer-"+strconv.Itoa(i), "10.0.1.1", "2", lbls)
+			require.NoError(t, dsCap.PodUpdateOrAddIfNotExist(t.Context(), p))
+		}
+		dsCap.dpRankMu.Lock()
+		assert.Len(t, dsCap.dpDeferredPods, maxDeferredOverlapPods)
+		dsCap.dpRankMu.Unlock()
+	})
+
+	t.Run("distinct_lws_groups_admitted_without_false_positive", func(t *testing.T) {
+		t.Parallel()
+		ds := newPoolDS(t, podutil.LWSWorkerIndexLabel)
+		podA := makePod("lws-0-0", "10.0.0.1", "4", map[string]string{
+			podutil.LWSNameLabel:        "prefill",
+			podutil.LWSGroupIndexLabel:  "0",
+			podutil.LWSWorkerIndexLabel: "0",
+		})
+		podB := makePod("lws-1-0", "10.0.0.2", "4", map[string]string{
+			podutil.LWSNameLabel:        "prefill",
+			podutil.LWSGroupIndexLabel:  "1",
+			podutil.LWSWorkerIndexLabel: "0",
+		})
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), podA))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), podB))
+		assert.Len(t, ds.PodList(AllPodsPredicate), 8)
+	})
+
+	t.Run("non_lws_multi_replica_same_start_rank_both_admitted", func(t *testing.T) {
+		t.Parallel()
+		ds := newPoolDS(t, "dp-index")
+		podA := makePod("rep-a", "10.0.0.1", "2", map[string]string{"dp-index": "1"})
+		podB := makePod("rep-b", "10.0.0.2", "2", map[string]string{"dp-index": "1"})
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), podA))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), podB))
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 4)
+		for _, ep := range eps {
+			assert.Equal(t, routing.DataParallelRankSpaceGlobal, ep.GetMetadata().RankSpace)
+		}
+	})
+
+	t.Run("max_int_boundary_same_lws_group_overlap_dropped", func(t *testing.T) {
+		t.Parallel()
+		ds := newPoolDS(t, podutil.LWSWorkerIndexLabel)
+		lbls := map[string]string{
+			podutil.LWSNameLabel:        "prefill",
+			podutil.LWSGroupIndexLabel:  "0",
+			podutil.LWSWorkerIndexLabel: strconv.Itoa((math.MaxInt - 1) / 2),
+		}
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("p-a", "10.0.0.1", "2", lbls)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePod("p-b", "10.0.0.2", "2", lbls)))
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 2)
+		gotRanks := []int{eps[0].GetMetadata().RankIndex, eps[1].GetMetadata().RankIndex}
+		assert.ElementsMatch(t, []int{math.MaxInt - 1, math.MaxInt}, gotRanks)
+		assert.Equal(t, "p-a", eps[0].GetMetadata().Name)
+		assert.Equal(t, "p-a", eps[1].GetMetadata().Name)
+	})
+
+	t.Run("concurrent_conflicting_pods_admits_only_one", func(t *testing.T) {
+		t.Parallel()
+		ds := newPoolDS(t, podutil.LWSWorkerIndexLabel)
+		lbls := map[string]string{
+			podutil.LWSNameLabel:        "prefill",
+			podutil.LWSGroupIndexLabel:  "0",
+			podutil.LWSWorkerIndexLabel: "0",
+		}
+		podA := makePod("p-a", "10.0.0.1", "2", lbls)
+		podB := makePod("p-b", "10.0.0.2", "2", lbls)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = ds.PodUpdateOrAddIfNotExist(t.Context(), podA)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = ds.PodUpdateOrAddIfNotExist(t.Context(), podB)
+		}()
+		wg.Wait()
+		assert.Len(t, ds.PodList(AllPodsPredicate), 2)
+	})
+
+	t.Run("endpoint_upsert_rejects_mixed_rank_space", func(t *testing.T) {
+		t.Parallel()
+		ds := newPoolDS(t, "")
+		ctx := t.Context()
+		ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{
+			ID:           types.NamespacedName{Namespace: "default", Name: "a-rank-0"},
+			Name:         "a",
+			Address:      "10.0.0.1",
+			Port:         "8000",
+			RankIndex:    0,
+			RankByHeader: true,
+			RankSpace:    routing.DataParallelRankSpaceLocal,
+		})
+		ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{
+			ID:           types.NamespacedName{Namespace: "default", Name: "b-rank-0"},
+			Name:         "b",
+			Address:      "10.0.0.2",
+			Port:         "8000",
+			RankIndex:    2,
+			RankByHeader: true,
+			RankSpace:    routing.DataParallelRankSpaceGlobal,
+		})
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 1)
+		assert.Equal(t, "a", eps[0].GetMetadata().Name)
+	})
+
+	t.Run("endpoint_upsert_same_name_sibling_blocks_rank_space_change", func(t *testing.T) {
+		t.Parallel()
+		ds := newPoolDS(t, "")
+		ctx := t.Context()
+		a0 := &fwkdl.EndpointMetadata{
+			ID:           types.NamespacedName{Namespace: "default", Name: "a-0"},
+			Name:         "a",
+			Address:      "10.0.0.1",
+			Port:         "8000",
+			RankIndex:    0,
+			RankByHeader: true,
+			RankSpace:    routing.DataParallelRankSpaceLocal,
+		}
+		a1 := &fwkdl.EndpointMetadata{
+			ID:           types.NamespacedName{Namespace: "default", Name: "a-1"},
+			Name:         "a",
+			Address:      "10.0.0.1",
+			Port:         "8000",
+			RankIndex:    1,
+			RankByHeader: true,
+			RankSpace:    routing.DataParallelRankSpaceLocal,
+		}
+		ds.EndpointUpsert(ctx, a0)
+		ds.EndpointUpsert(ctx, a1)
+
+		a0Global := a0.Clone()
+		a0Global.RankSpace = routing.DataParallelRankSpaceGlobal
+		ds.EndpointUpsert(ctx, a0Global)
+
+		byID := make(map[string]routing.DataParallelRankSpace)
+		for _, ep := range ds.PodList(AllPodsPredicate) {
+			md := ep.GetMetadata()
+			byID[md.ID.Name] = md.RankSpace
+		}
+		assert.Equal(t, map[string]routing.DataParallelRankSpace{
+			"a-0": routing.DataParallelRankSpaceLocal,
+			"a-1": routing.DataParallelRankSpaceLocal,
+		}, byID)
+
+		// Once sibling a-1 is removed, updating a-0 alone to global succeeds.
+		ds.EndpointDelete(a1.ID)
+		ds.EndpointUpsert(ctx, a0Global)
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 1)
+		assert.Equal(t, routing.DataParallelRankSpaceGlobal, eps[0].GetMetadata().RankSpace)
+	})
+
+	t.Run("unconfigured_start_rank_warning_deduplicates_and_cleans_up", func(t *testing.T) {
+		t.Parallel()
+		ds := newPoolDS(t, "")
+		var (
+			logMu    sync.Mutex
+			warnings int
+		)
+		logger := funcr.New(func(_, args string) {
+			if strings.Contains(args, "non-zero LWS worker index without --data-parallel-start-rank-label") {
+				logMu.Lock()
+				warnings++
+				logMu.Unlock()
+			}
+		}, funcr.Options{})
+		warningCount := func() int {
+			logMu.Lock()
+			defer logMu.Unlock()
+			return warnings
+		}
+		ctx := log.IntoContext(t.Context(), logger)
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+			Selector(map[string]string{"app": "vllm"}).ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+		epPool := poolutil.InferencePoolToEndpointPool(pool)
+		require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), epPool))
+
+		p := makePod("lws-w1", "10.0.0.1", "2", map[string]string{"app": "vllm", podutil.LWSWorkerIndexLabel: "1"})
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, p))
+		assert.Equal(t, 1, warningCount())
+
+		// Duplicate update does not emit a second warning.
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, p))
+		assert.Equal(t, 1, warningCount())
+
+		// PodDelete clears warning state so re-add warns again.
+		ds.PodDelete(p.Name)
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, p))
+		assert.Equal(t, 2, warningCount())
+
+		// Resolving the warning condition via worker-index=0 clears state.
+		resolved := makePod("lws-w1", "10.0.0.1", "2", map[string]string{"app": "vllm", podutil.LWSWorkerIndexLabel: "0"})
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, resolved))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, p))
+		assert.Equal(t, 3, warningCount())
+
+		// Resync pruning an absent pod clears warning state.
+		emptyClient := fake.NewClientBuilder().WithLists(&corev1.PodList{}).Build()
+		ds.mu.Lock()
+		require.NoError(t, ds.podResyncAll(ctx, emptyClient, &staleSeries{}))
+		ds.mu.Unlock()
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, p))
+		assert.Equal(t, 4, warningCount())
+
+		// Clear resets warning state.
+		ds.Clear()
+		require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), epPool))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, p))
+		assert.Equal(t, 5, warningCount())
+	})
+
+	t.Run("resync_handles_shrink_swap_and_deterministic_order", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		ds := newPoolDS(t, podutil.LWSWorkerIndexLabel)
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+			Selector(map[string]string{"app": "vllm"}).ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+		epPool := poolutil.InferencePoolToEndpointPool(pool)
+		group0 := func(workerIdx string) map[string]string {
+			return map[string]string{
+				"app":                       "vllm",
+				podutil.LWSNameLabel:        "prefill",
+				podutil.LWSGroupIndexLabel:  "0",
+				podutil.LWSWorkerIndexLabel: workerIdx,
+			}
+		}
+
+		// Start with z-pod holding [0..3].
+		require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), epPool))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, makePod("z-pod", "10.0.0.1", "4", group0("0"))))
+
+		// Shrink z-pod to [0..1] while a-pod claims [2..3] in the same resync.
+		zShrunk := makePod("z-pod", "10.0.0.1", "2", group0("0"))
+		aPod := makePod("a-pod", "10.0.0.2", "2", group0("1"))
+		shrinkClient := fake.NewClientBuilder().WithLists(&corev1.PodList{Items: []corev1.Pod{*zShrunk, *aPod}}).Build()
+		ds.mu.Lock()
+		require.NoError(t, ds.podResyncAll(ctx, shrinkClient, &staleSeries{}))
+		ds.mu.Unlock()
+		assert.Len(t, ds.PodList(AllPodsPredicate), 4)
+
+		// Swap worker indices between a-pod and z-pod.
+		aSwapped := makePod("a-pod", "10.0.0.2", "2", group0("0"))
+		zSwapped := makePod("z-pod", "10.0.0.1", "2", group0("1"))
+		swapClient := fake.NewClientBuilder().WithLists(&corev1.PodList{Items: []corev1.Pod{*zSwapped, *aSwapped}}).Build()
+		ds.mu.Lock()
+		require.NoError(t, ds.podResyncAll(ctx, swapClient, &staleSeries{}))
+		ds.mu.Unlock()
+		gotRanks := make(map[string][]int)
+		for _, ep := range ds.PodList(AllPodsPredicate) {
+			md := ep.GetMetadata()
+			gotRanks[md.Name] = append(gotRanks[md.Name], md.RankIndex)
+		}
+		assert.ElementsMatch(t, []int{0, 1}, gotRanks["a-pod"])
+		assert.ElementsMatch(t, []int{2, 3}, gotRanks["z-pod"])
+
+		// Overlapping list [b-pod, a-pod] deterministically admits a-pod and defers b-pod.
+		bOverlap := makePod("b-pod", "10.0.0.3", "2", group0("0"))
+		overlapClient := fake.NewClientBuilder().WithLists(&corev1.PodList{Items: []corev1.Pod{*bOverlap, *aSwapped}}).Build()
+		ds.mu.Lock()
+		require.NoError(t, ds.podResyncAll(ctx, overlapClient, &staleSeries{}))
+		ds.mu.Unlock()
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 2)
+		for _, ep := range eps {
+			assert.Equal(t, "a-pod", ep.GetMetadata().Name)
+		}
+		ds.dpRankMu.Lock()
+		_, hasB := ds.dpDeferredPods["default/b-pod"]
+		ds.dpRankMu.Unlock()
+		assert.True(t, hasB)
+
+		// Resync without b-pod prunes it from dpDeferredPods.
+		pruneClient := fake.NewClientBuilder().WithLists(&corev1.PodList{Items: []corev1.Pod{*aSwapped}}).Build()
+		ds.mu.Lock()
+		require.NoError(t, ds.podResyncAll(ctx, pruneClient, &staleSeries{}))
+		ds.mu.Unlock()
+		assert.False(t, ds.hasDeferredPods.Load())
+	})
+
+	t.Run("resync_swap_never_exposes_duplicate_global_ranks", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		var (
+			ds    *datastore
+			obsMu sync.Mutex
+			dups  []int
+		)
+		checkNoDuplicateRanks := func() {
+			if ds == nil {
+				return
+			}
+			seen := make(map[int]string)
+			for _, ep := range ds.PodList(AllPodsPredicate) {
+				md := ep.GetMetadata()
+				if !md.RankByHeader || md.RankSpace != routing.DataParallelRankSpaceGlobal {
+					continue
+				}
+				if podutil.DataParallelGroupKey(md.Labels) != "prefill/0" {
+					continue
+				}
+				if prev, exists := seen[md.RankIndex]; exists && prev != md.Name {
+					obsMu.Lock()
+					dups = append(dups, md.RankIndex)
+					obsMu.Unlock()
+				}
+				seen[md.RankIndex] = md.Name
+			}
+		}
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(_ context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				checkNoDuplicateRanks()
+				return fwkdl.NewEndpoint(meta, fwkdl.NewMetrics())
+			},
+			UpdateEndpointFn: func(_ context.Context, _ fwkdl.Endpoint) {
+				checkNoDuplicateRanks()
+			},
+			ReleaseEndpointFn: func(_ fwkdl.Endpoint) {
+				checkNoDuplicateRanks()
+			},
+		}
+		ds = NewDatastore(ctx, factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+			Selector(map[string]string{"app": "vllm"}).ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+		epPool := poolutil.InferencePoolToEndpointPool(pool)
+		require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), epPool))
+
+		group0 := func(workerIdx string) map[string]string {
+			return map[string]string{
+				"app":                       "vllm",
+				podutil.LWSNameLabel:        "prefill",
+				podutil.LWSGroupIndexLabel:  "0",
+				podutil.LWSWorkerIndexLabel: workerIdx,
+			}
+		}
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, makePod("a", "10.0.0.1", "2", group0("0"))))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, makePod("b", "10.0.0.2", "2", group0("1"))))
+
+		aSwapped := makePod("a", "10.0.0.1", "2", group0("1"))
+		bSwapped := makePod("b", "10.0.0.2", "2", group0("0"))
+		swapClient := fake.NewClientBuilder().WithLists(&corev1.PodList{Items: []corev1.Pod{*aSwapped, *bSwapped}}).Build()
+		ds.mu.Lock()
+		require.NoError(t, ds.podResyncAll(ctx, swapClient, &staleSeries{}))
+		ds.mu.Unlock()
+		checkNoDuplicateRanks()
+
+		obsMu.Lock()
+		assert.Empty(t, dups, "observed duplicate global ranks during swap")
+		obsMu.Unlock()
+
+		gotRanks := make(map[string][]int)
+		for _, ep := range ds.PodList(AllPodsPredicate) {
+			md := ep.GetMetadata()
+			gotRanks[md.Name] = append(gotRanks[md.Name], md.RankIndex)
+		}
+		assert.ElementsMatch(t, []int{2, 3}, gotRanks["a"])
+		assert.ElementsMatch(t, []int{0, 1}, gotRanks["b"])
+	})
+
+	t.Run("deferred_promotion_rolls_back_partial_ranks_and_recovers_on_pool_set", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		var (
+			mu        sync.Mutex
+			failOnce  = true
+			releasedB []int
+		)
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(_ context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.Name == "b" && meta.ID.Name == "b-rank-0" {
+					mu.Lock()
+					shouldFail := failOnce
+					failOnce = false
+					mu.Unlock()
+					if shouldFail {
+						return nil
+					}
+				}
+				return fwkdl.NewEndpoint(meta, fwkdl.NewMetrics())
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				md := ep.GetMetadata()
+				if md.Name == "b" {
+					mu.Lock()
+					releasedB = append(releasedB, md.RankIndex)
+					mu.Unlock()
+				}
+			},
+		}
+		ds := NewDatastore(ctx, factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+			Selector(map[string]string{"app": "vllm"}).ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+		epPool := poolutil.InferencePoolToEndpointPool(pool)
+		require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), epPool))
+
+		lbls := map[string]string{
+			"app":                       "vllm",
+			podutil.LWSNameLabel:        "prefill",
+			podutil.LWSGroupIndexLabel:  "0",
+			podutil.LWSWorkerIndexLabel: "1",
+		}
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, makePod("a", "10.0.0.1", "2", lbls)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, makePod("b", "10.0.0.2", "2", lbls)))
+		require.True(t, ds.hasDeferredPods.Load())
+
+		// PodDelete(a) triggers promotion of b; rank 0 drops, rank 1 must roll back.
+		ds.PodDelete("a")
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+		assert.True(t, ds.hasDeferredPods.Load())
+		mu.Lock()
+		assert.Equal(t, []int{3}, releasedB)
+		mu.Unlock()
+
+		// An unchanged PoolSet retries deferred pods and admits both ranks of b.
+		require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), epPool))
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 2)
+		assert.False(t, ds.hasDeferredPods.Load())
+		gotRanks := []int{eps[0].GetMetadata().RankIndex, eps[1].GetMetadata().RankIndex}
+		assert.ElementsMatch(t, []int{2, 3}, gotRanks)
+		assert.Equal(t, "b", eps[0].GetMetadata().Name)
+		assert.Equal(t, "b", eps[1].GetMetadata().Name)
+	})
+
+	t.Run("partial_multi_rank_downgrade_injected_nil", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		var (
+			mu       sync.Mutex
+			failOnce = true
+		)
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(_ context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.ID.Name == "a-rank-0" {
+					mu.Lock()
+					shouldFail := failOnce
+					failOnce = false
+					mu.Unlock()
+					if shouldFail {
+						return nil
+					}
+				}
+				return fwkdl.NewEndpoint(meta, fwkdl.NewMetrics())
+			},
+		}
+		ds := NewDatastore(ctx, factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+			Selector(map[string]string{"app": "vllm"}).ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+		require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), poolutil.InferencePoolToEndpointPool(pool)))
+
+		lbls := map[string]string{
+			"app":                       "vllm",
+			podutil.LWSNameLabel:        "prefill",
+			podutil.LWSGroupIndexLabel:  "0",
+			podutil.LWSWorkerIndexLabel: "0",
+		}
+		err := ds.PodUpdateOrAddIfNotExist(ctx, makePod("a", "10.0.0.1", "2", lbls))
+		require.ErrorIs(t, err, errRegistrationDropped)
+		partial := ds.PodList(AllPodsPredicate)
+		require.Len(t, partial, 1)
+		assert.Equal(t, "a-rank-1", partial[0].GetMetadata().ID.Name)
+		assert.True(t, partial[0].GetMetadata().RankByHeader)
+
+		// Downgrade to single-rank must remove stale rank 1 and admit rank 0.
+		single := makePod("a", "10.0.0.2", "", map[string]string{"app": "vllm"})
+		delete(single.Annotations, fwkdl.DataParallelSizeLocalAnnotation)
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, single))
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 1)
+		md := eps[0].GetMetadata()
+		assert.Equal(t, "a-rank-0", md.ID.Name)
+		assert.Equal(t, "10.0.0.2", md.Address)
+		assert.Equal(t, "8000", md.Port)
+		assert.Zero(t, md.RankIndex)
+		assert.False(t, md.RankByHeader)
+		assert.Empty(t, md.RankSpace)
+	})
+
+	t.Run("partial_multi_rank_downgrade_runtime_collision", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var (
+			mu       sync.Mutex
+			created  int
+			released int
+			once     sync.Once
+		)
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep != nil {
+					mu.Lock()
+					created++
+					mu.Unlock()
+					if meta.Name == "a" && meta.Address == "10.0.0.9" {
+						once.Do(func() {
+							close(entered)
+							<-resume
+						})
+					}
+				}
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				mu.Lock()
+				released++
+				mu.Unlock()
+			},
+		}
+		ds := NewDatastore(ctx, factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+			Selector(map[string]string{"app": "vllm"}).ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+		require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), poolutil.InferencePoolToEndpointPool(pool)))
+
+		inFlight := makePod("a", "10.0.0.9", "", map[string]string{"app": "vllm"})
+		delete(inFlight.Annotations, fwkdl.DataParallelSizeLocalAnnotation)
+		done := make(chan error, 1)
+		go func() { done <- ds.PodUpdateOrAddIfNotExist(ctx, inFlight) }()
+		<-entered
+
+		lbls := map[string]string{
+			"app":                       "vllm",
+			podutil.LWSNameLabel:        "prefill",
+			podutil.LWSGroupIndexLabel:  "0",
+			podutil.LWSWorkerIndexLabel: "0",
+		}
+		err := ds.PodUpdateOrAddIfNotExist(ctx, makePod("a", "10.0.0.1", "2", lbls))
+		require.ErrorIs(t, err, errRegistrationDropped)
+		partial := ds.PodList(AllPodsPredicate)
+		require.Len(t, partial, 1)
+		assert.Equal(t, "a-rank-1", partial[0].GetMetadata().ID.Name)
+
+		close(resume)
+		require.NoError(t, <-done)
+
+		single := makePod("a", "10.0.0.2", "", map[string]string{"app": "vllm"})
+		delete(single.Annotations, fwkdl.DataParallelSizeLocalAnnotation)
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, single))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, single))
+
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 1)
+		md := eps[0].GetMetadata()
+		assert.Equal(t, "a-rank-0", md.ID.Name)
+		assert.Equal(t, "10.0.0.2", md.Address)
+		assert.Equal(t, "8000", md.Port)
+		assert.Zero(t, md.RankIndex)
+		assert.False(t, md.RankByHeader)
+		assert.Empty(t, md.RankSpace)
+
+		mu.Lock()
+		assert.Equal(t, 1, created-released)
+		mu.Unlock()
+		ds.Clear()
+		mu.Lock()
+		assert.Equal(t, created, released)
+		mu.Unlock()
+	})
+
+	t.Run("pod_delete_and_clear_do_not_split_multi_rank_upsert", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{"pod_delete", "clear"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+				rank0Stored := make(chan struct{})
+				releaseRank1 := make(chan struct{})
+				rank0Released := make(chan struct{}, 1)
+				var once sync.Once
+				factory := &datalayer.FakeEndpointFactory{
+					NewEndpointFn: func(_ context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+						if meta.RankIndex == 1 {
+							once.Do(func() {
+								close(rank0Stored)
+								<-releaseRank1
+							})
+						}
+						return fwkdl.NewEndpoint(meta, fwkdl.NewMetrics())
+					},
+					ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+						if ep.GetMetadata().RankIndex == 0 {
+							select {
+							case rank0Released <- struct{}{}:
+							default:
+							}
+						}
+					},
+				}
+				ds := NewDatastore(ctx, factory).(*datastore)
+				pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").ObjRef()
+				pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+				require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), poolutil.InferencePoolToEndpointPool(pool)))
+
+				p := makePod("w1", "10.0.0.1", "2", map[string]string{podutil.LWSWorkerIndexLabel: "1"})
+				upsertDone := make(chan error, 1)
+				go func() {
+					upsertDone <- ds.PodUpdateOrAddIfNotExist(ctx, p)
+				}()
+				<-rank0Stored
+
+				opStarted := make(chan struct{})
+				opDone := make(chan struct{})
+				go func() {
+					defer close(opDone)
+					close(opStarted)
+					if mode == "pod_delete" {
+						ds.PodDelete(p.Name)
+					} else {
+						ds.Clear()
+					}
+				}()
+				<-opStarted
+				// Confirm the competing removal cannot release rank 0 while upsert holds dpRankMu.
+				require.Never(t, func() bool {
+					select {
+					case <-rank0Released:
+						return true
+					default:
+						return false
+					}
+				}, 30*time.Millisecond, 2*time.Millisecond, "removal released rank 0 before multi-rank upsert finished")
+				close(releaseRank1)
+				require.NoError(t, <-upsertDone)
+				<-opDone
+
+				if mode == "clear" {
+					assert.False(t, ds.PoolHasSynced())
+				} else {
+					assert.True(t, ds.PoolHasSynced())
+				}
+				// Either removal ran after upsert (0 left, warning cleared) or before
+				// upsert (all 2 ranks present, never a split single rank).
+				remaining := len(ds.PodList(AllPodsPredicate))
+				assert.Contains(t, []int{0, 2}, remaining)
+				if remaining == 0 {
+					_, warned := ds.startRankWarned.Load(p.Name)
+					assert.False(t, warned)
+				}
+			})
+		}
+	})
+
+	t.Run("resync_replacement_pod_replaces_stale_ranks", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		ds := newPoolDS(t, podutil.LWSWorkerIndexLabel)
+		lbls := map[string]string{
+			"app":                       "vllm",
+			podutil.LWSNameLabel:        "prefill",
+			podutil.LWSGroupIndexLabel:  "0",
+			podutil.LWSWorkerIndexLabel: "0",
+		}
+		oldPod := makePod("old-w0", "10.0.0.1", "2", lbls)
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, oldPod))
+		require.Len(t, ds.PodList(AllPodsPredicate), 2)
+
+		newPod := makePod("new-w0", "10.0.0.2", "2", lbls)
+		badPod := makePod("bad-w1", "10.0.0.3", "2", map[string]string{
+			"app":                       "vllm",
+			podutil.LWSWorkerIndexLabel: "1",
+		}, "--data-parallel-start-rank=9")
+
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").ObjRef()
+		pool.Spec.Selector.MatchLabels = map[v1.LabelKey]v1.LabelValue{"app": "vllm"}
+		pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+		client := fake.NewClientBuilder().WithLists(&corev1.PodList{Items: []corev1.Pod{*newPod, *badPod}}).Build()
+		require.NoError(t, ds.PoolSet(ctx, client, poolutil.InferencePoolToEndpointPool(pool)))
+
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 2)
+		for _, ep := range eps {
+			assert.Equal(t, "new-w0", ep.GetMetadata().Name)
+		}
+	})
+}
+
+func TestDataParallel_ConcurrentOperationsStress(t *testing.T) {
+	t.Parallel()
+
+	for _, startLabel := range []string{"", podutil.LWSWorkerIndexLabel} {
+		mode := "local"
+		if startLabel != "" {
+			mode = "global"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			ds := NewDatastore(ctx, &mockEndpointFactory{}).WithDataParallelStartRankLabel(startLabel).(*datastore)
+			pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+				Selector(map[string]string{"app": "vllm"}).ObjRef()
+			pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+			epPool := poolutil.InferencePoolToEndpointPool(pool)
+			require.NoError(t, ds.PoolSet(ctx, fake.NewFakeClient(), epPool))
+
+			lbls := map[string]string{
+				"app":                       "vllm",
+				podutil.LWSNameLabel:        "prefill",
+				podutil.LWSGroupIndexLabel:  "0",
+				podutil.LWSWorkerIndexLabel: "1",
+			}
+			podA := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "stress-a",
+					Namespace:   "default",
+					Labels:      lbls,
+					Annotations: map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"},
+				},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+					PodIP:      "10.0.0.1",
+				},
+			}
+			podB := podA.DeepCopy()
+			podB.Name = "stress-b"
+			podB.Status.PodIP = "10.0.0.2"
+			resyncClient := fake.NewClientBuilder().WithLists(&corev1.PodList{Items: []corev1.Pod{*podA, *podB}}).Build()
+
+			rankSpace := routing.DataParallelRankSpaceLocal
+			if startLabel != "" {
+				rankSpace = routing.DataParallelRankSpaceGlobal
+			}
+			epMeta := &fwkdl.EndpointMetadata{
+				ID:           types.NamespacedName{Namespace: "default", Name: "ext-rank-0"},
+				Name:         "ext",
+				Address:      "10.0.0.9",
+				Port:         "8000",
+				RankIndex:    0,
+				RankByHeader: true,
+				RankSpace:    rankSpace,
+			}
+
+			const iters = 80
+			var wg sync.WaitGroup
+			wg.Add(7)
+			go func() {
+				defer wg.Done()
+				for range iters {
+					_ = ds.PodUpdateOrAddIfNotExist(ctx, podA)
+					_ = ds.PodUpdateOrAddIfNotExist(ctx, podB)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for range iters {
+					ds.PodDelete(podA.Name)
+					ds.PodDelete(podB.Name)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for range iters {
+					ds.EndpointUpsert(ctx, epMeta)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for range iters {
+					ds.EndpointDelete(epMeta.ID)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for range iters {
+					_ = ds.PodList(AllPodsPredicate)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for range iters {
+					ds.Clear()
+					_ = ds.PoolSet(ctx, resyncClient, epPool)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for range iters {
+					ds.mu.Lock()
+					if ds.pool != nil {
+						_ = ds.podResyncAll(ctx, resyncClient, &staleSeries{})
+					}
+					ds.mu.Unlock()
+				}
+			}()
+			wg.Wait()
+
+			ds.Clear()
+			assert.Empty(t, ds.PodList(AllPodsPredicate))
+			assert.False(t, ds.hasDeferredPods.Load())
+			_, warnedA := ds.startRankWarned.Load(podA.Name)
+			assert.False(t, warnedA)
+		})
+	}
+}
+
+func TestDataParallel_SingleRankFastPathFencing(t *testing.T) {
+	t.Parallel()
+
+	makePool := func(port int32) *datalayer.EndpointPool {
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+			Selector(map[string]string{"app": "vllm"}).ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: v1.PortNumber(port)}}
+		return poolutil.InferencePoolToEndpointPool(pool)
+	}
+	makeSinglePod := func(name, ip string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels:    map[string]string{"app": "vllm"},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				PodIP:      ip,
+			},
+		}
+	}
+	makeRankedPod := func(name, ip string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					"app":                       "vllm",
+					podutil.LWSNameLabel:        "prefill",
+					podutil.LWSGroupIndexLabel:  "0",
+					podutil.LWSWorkerIndexLabel: "1",
+				},
+				Annotations: map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				PodIP:      ip,
+			},
+		}
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		t.Parallel()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var (
+			mu       sync.Mutex
+			created  int
+			released int
+			once     sync.Once
+		)
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.Name == "late" {
+					once.Do(func() {
+						close(entered)
+						<-resume
+					})
+				}
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep != nil {
+					mu.Lock()
+					created++
+					mu.Unlock()
+				}
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				mu.Lock()
+				released++
+				mu.Unlock()
+			},
+		}
+		ds := NewDatastore(t.Context(), factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool(8000)))
+
+		done := make(chan error, 1)
+		go func() { done <- ds.PodUpdateOrAddIfNotExist(t.Context(), makeSinglePod("late", "10.0.0.1")) }()
+		<-entered
+		ds.Clear()
+		close(resume)
+		require.NoError(t, <-done)
+
+		assert.False(t, ds.PoolHasSynced())
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+		mu.Lock()
+		assert.Equal(t, created, released)
+		mu.Unlock()
+	})
+
+	t.Run("recreated", func(t *testing.T) {
+		t.Parallel()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var (
+			mu       sync.Mutex
+			created  int
+			released int
+			once     sync.Once
+		)
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.Name == "a" && meta.Port == "8000" {
+					once.Do(func() {
+						close(entered)
+						<-resume
+					})
+				}
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep != nil {
+					mu.Lock()
+					created++
+					mu.Unlock()
+				}
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				mu.Lock()
+				released++
+				mu.Unlock()
+			},
+		}
+		ds := NewDatastore(t.Context(), factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool(8000)))
+
+		done := make(chan error, 1)
+		go func() { done <- ds.PodUpdateOrAddIfNotExist(t.Context(), makeSinglePod("a", "10.0.0.1")) }()
+		<-entered
+
+		ds.Clear()
+		newA := makeRankedPod("a", "10.0.0.2")
+		newB := makeRankedPod("b", "10.0.0.3")
+		client := fake.NewClientBuilder().WithLists(&corev1.PodList{Items: []corev1.Pod{*newA, *newB}}).Build()
+		require.NoError(t, ds.PoolSet(t.Context(), client, makePool(9000)))
+		require.Len(t, ds.PodList(AllPodsPredicate), 2)
+		require.True(t, ds.hasDeferredPods.Load())
+
+		close(resume)
+		require.NoError(t, <-done)
+
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 2)
+		ranks := make([]int, 0, len(eps))
+		for _, ep := range eps {
+			md := ep.GetMetadata()
+			assert.Equal(t, "a", md.Name)
+			assert.Equal(t, "10.0.0.2", md.Address)
+			assert.Equal(t, "9000", md.Port)
+			assert.Equal(t, routing.DataParallelRankSpaceGlobal, md.RankSpace)
+			ranks = append(ranks, md.RankIndex)
+		}
+		assert.ElementsMatch(t, []int{2, 3}, ranks)
+		ds.dpRankMu.Lock()
+		assert.Len(t, ds.dpDeferredPods, 1)
+		ds.dpRankMu.Unlock()
+
+		// Also verify recreated empty pool releases the stale single-rank endpoint.
+		var (
+			emptyMu       sync.Mutex
+			emptyCreated  int
+			emptyReleased int
+			emptyOnce     sync.Once
+		)
+		emptyEntered := make(chan struct{})
+		emptyResume := make(chan struct{})
+		emptyRT := datalayer.NewTestRuntime(t, time.Second)
+		emptyDS := NewDatastore(t.Context(), &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				emptyOnce.Do(func() {
+					close(emptyEntered)
+					<-emptyResume
+				})
+				ep := emptyRT.NewEndpoint(ctx, meta)
+				if ep != nil {
+					emptyMu.Lock()
+					emptyCreated++
+					emptyMu.Unlock()
+				}
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				emptyRT.ReleaseEndpoint(ep)
+				emptyMu.Lock()
+				emptyReleased++
+				emptyMu.Unlock()
+			},
+		})
+		require.NoError(t, emptyDS.PoolSet(t.Context(), fake.NewFakeClient(), makePool(8000)))
+		emptyDone := make(chan error, 1)
+		go func() { emptyDone <- emptyDS.PodUpdateOrAddIfNotExist(t.Context(), makeSinglePod("late", "10.0.0.4")) }()
+		<-emptyEntered
+		emptyDS.Clear()
+		require.NoError(t, emptyDS.PoolSet(t.Context(), fake.NewFakeClient(), makePool(9000)))
+		close(emptyResume)
+		require.NoError(t, <-emptyDone)
+		assert.True(t, emptyDS.PoolHasSynced())
+		assert.Empty(t, emptyDS.PodList(AllPodsPredicate))
+		emptyMu.Lock()
+		assert.Equal(t, emptyCreated, emptyReleased)
+		emptyMu.Unlock()
+
+		mu.Lock()
+		assert.Equal(t, created-released, 2)
+		mu.Unlock()
+	})
+
+	t.Run("midclear", func(t *testing.T) {
+		t.Parallel()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var (
+			mu          sync.Mutex
+			created     int
+			released    int
+			lateOnce    sync.Once
+			releaseOnce sync.Once
+		)
+		lateEntered := make(chan struct{})
+		lateResume := make(chan struct{})
+		clearEntered := make(chan struct{})
+		lateFinished := make(chan struct{})
+		lateDone := make(chan error, 1)
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.Name == "late" {
+					lateOnce.Do(func() {
+						close(lateEntered)
+						<-lateResume
+					})
+				}
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep != nil {
+					mu.Lock()
+					created++
+					mu.Unlock()
+				}
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				mu.Lock()
+				released++
+				mu.Unlock()
+				if ep.GetMetadata().Name == "existing" {
+					releaseOnce.Do(func() {
+						close(clearEntered)
+						<-lateFinished
+					})
+				}
+			},
+		}
+		ds := NewDatastore(t.Context(), factory)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool(8000)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makeSinglePod("existing", "10.0.0.1")))
+
+		go func() {
+			defer close(lateFinished)
+			lateDone <- ds.PodUpdateOrAddIfNotExist(t.Context(), makeSinglePod("late", "10.0.0.2"))
+		}()
+		<-lateEntered
+
+		clearDone := make(chan struct{})
+		go func() {
+			defer close(clearDone)
+			ds.Clear()
+		}()
+		<-clearEntered
+		close(lateResume)
+		require.NoError(t, <-lateDone)
+		<-clearDone
+
+		assert.False(t, ds.PoolHasSynced())
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+		mu.Lock()
+		assert.Equal(t, created, released)
+		mu.Unlock()
+	})
+
+	t.Run("same_key_single_vs_multi", func(t *testing.T) {
+		t.Parallel()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var once sync.Once
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.Name == "a" && meta.Address == "10.0.0.1" {
+					once.Do(func() {
+						close(entered)
+						<-resume
+					})
+				}
+				return rt.NewEndpoint(ctx, meta)
+			},
+			ReleaseEndpointFn: rt.ReleaseEndpoint,
+		}
+		ds := NewDatastore(t.Context(), factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool(8000)))
+
+		done := make(chan error, 1)
+		go func() { done <- ds.PodUpdateOrAddIfNotExist(t.Context(), makeSinglePod("a", "10.0.0.1")) }()
+		<-entered
+
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makeRankedPod("a", "10.0.0.2")))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makeRankedPod("b", "10.0.0.3")))
+		require.Len(t, ds.PodList(AllPodsPredicate), 2)
+		require.True(t, ds.hasDeferredPods.Load())
+
+		close(resume)
+		require.NoError(t, <-done)
+
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 2)
+		ranks := make([]int, 0, len(eps))
+		for _, ep := range eps {
+			md := ep.GetMetadata()
+			assert.Equal(t, "a", md.Name)
+			assert.Equal(t, "10.0.0.2", md.Address)
+			assert.Equal(t, "8000", md.Port)
+			assert.Equal(t, routing.DataParallelRankSpaceGlobal, md.RankSpace)
+			ranks = append(ranks, md.RankIndex)
+		}
+		assert.ElementsMatch(t, []int{2, 3}, ranks)
+		ds.dpRankMu.Lock()
+		assert.Len(t, ds.dpDeferredPods, 1)
+		ds.dpRankMu.Unlock()
+	})
+
+	t.Run("port_change_after_list_error", func(t *testing.T) {
+		t.Parallel()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var (
+			mu       sync.Mutex
+			created  int
+			released int
+			once     sync.Once
+		)
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.Name == "a" && meta.Port == "8000" {
+					once.Do(func() {
+						close(entered)
+						<-resume
+					})
+				}
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep != nil {
+					mu.Lock()
+					created++
+					mu.Unlock()
+				}
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				mu.Lock()
+				released++
+				mu.Unlock()
+			},
+		}
+		ds := NewDatastore(t.Context(), factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool(8000)))
+
+		done := make(chan error, 1)
+		go func() { done <- ds.PodUpdateOrAddIfNotExist(t.Context(), makeSinglePod("a", "10.0.0.1")) }()
+		<-entered
+
+		listErr := errors.New("transient list error")
+		reader := &errOnceListReader{Reader: fake.NewFakeClient(), err: listErr}
+		pool9000 := makePool(9000)
+		require.ErrorIs(t, ds.PoolSet(t.Context(), reader, pool9000), listErr)
+		require.NoError(t, ds.PoolSet(t.Context(), reader, pool9000))
+		require.True(t, ds.PoolHasSynced())
+		require.Empty(t, ds.PodList(AllPodsPredicate))
+
+		close(resume)
+		require.NoError(t, <-done)
+
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+		mu.Lock()
+		assert.Equal(t, created, released)
+		mu.Unlock()
+	})
+
+	t.Run("retry_after_list_error_empty_list", func(t *testing.T) {
+		t.Parallel()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var (
+			mu       sync.Mutex
+			created  int
+			released int
+			once     sync.Once
+		)
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.Name == "a" && meta.Address == "10.0.0.9" {
+					once.Do(func() {
+						close(entered)
+						<-resume
+					})
+				}
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep != nil {
+					mu.Lock()
+					created++
+					mu.Unlock()
+				}
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				mu.Lock()
+				released++
+				mu.Unlock()
+			},
+		}
+		ds := NewDatastore(t.Context(), factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool(8000)))
+
+		listErr := errors.New("transient list error")
+		reader := &errOnceListReader{Reader: fake.NewFakeClient(), err: listErr}
+		pool9000 := makePool(9000)
+		require.ErrorIs(t, ds.PoolSet(t.Context(), reader, pool9000), listErr)
+
+		done := make(chan error, 1)
+		go func() { done <- ds.PodUpdateOrAddIfNotExist(t.Context(), makeSinglePod("a", "10.0.0.9")) }()
+		<-entered
+
+		require.NoError(t, ds.PoolSet(t.Context(), reader, pool9000))
+		require.True(t, ds.PoolHasSynced())
+		require.Empty(t, ds.PodList(AllPodsPredicate))
+
+		close(resume)
+		require.NoError(t, <-done)
+
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+		mu.Lock()
+		assert.Equal(t, created, released)
+		mu.Unlock()
+	})
+
+	t.Run("retry_after_list_error_preserves_resynced_pod", func(t *testing.T) {
+		t.Parallel()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var (
+			mu       sync.Mutex
+			created  int
+			released int
+			once     sync.Once
+		)
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.Name == "a" && meta.Address == "10.0.0.9" {
+					once.Do(func() {
+						close(entered)
+						<-resume
+					})
+				}
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep != nil {
+					mu.Lock()
+					created++
+					mu.Unlock()
+				}
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				mu.Lock()
+				released++
+				mu.Unlock()
+			},
+		}
+		ds := NewDatastore(t.Context(), factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool(8000)))
+
+		listErr := errors.New("transient list error")
+		fakeClient := fake.NewClientBuilder().WithObjects(makeSinglePod("a", "10.0.0.5")).Build()
+		reader := &errOnceListReader{Reader: fakeClient, err: listErr}
+		pool9000 := makePool(9000)
+		require.ErrorIs(t, ds.PoolSet(t.Context(), reader, pool9000), listErr)
+
+		done := make(chan error, 1)
+		go func() { done <- ds.PodUpdateOrAddIfNotExist(t.Context(), makeSinglePod("a", "10.0.0.9")) }()
+		<-entered
+
+		require.NoError(t, ds.PoolSet(t.Context(), reader, pool9000))
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 1)
+		require.Equal(t, "10.0.0.5", eps[0].GetMetadata().Address)
+		require.Equal(t, "9000", eps[0].GetMetadata().Port)
+
+		close(resume)
+		require.NoError(t, <-done)
+
+		eps = ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 1)
+		assert.Equal(t, "a", eps[0].GetMetadata().Name)
+		assert.Equal(t, "10.0.0.5", eps[0].GetMetadata().Address)
+		assert.Equal(t, "9000", eps[0].GetMetadata().Port)
+
+		ds.Clear()
+		mu.Lock()
+		assert.GreaterOrEqual(t, created, 1)
+		assert.Equal(t, created, released)
+		mu.Unlock()
+	})
+
+	t.Run("same_key_single_vs_deferred_multi", func(t *testing.T) {
+		t.Parallel()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var (
+			mu        sync.Mutex
+			bCreated  int
+			bReleased int
+			once      sync.Once
+		)
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.Name == "b" && meta.Address == "10.0.0.9" {
+					once.Do(func() {
+						close(entered)
+						<-resume
+					})
+				}
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep != nil && meta.Name == "b" {
+					mu.Lock()
+					bCreated++
+					mu.Unlock()
+				}
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				if ep.GetMetadata().Name == "b" {
+					mu.Lock()
+					bReleased++
+					mu.Unlock()
+				}
+			},
+		}
+		ds := NewDatastore(t.Context(), factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool(8000)))
+
+		makeWorker0 := func(name, ip string) *corev1.Pod {
+			p := makeRankedPod(name, ip)
+			p.Labels[podutil.LWSWorkerIndexLabel] = "0"
+			return p
+		}
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makeWorker0("a", "10.0.0.1")))
+		require.Len(t, ds.PodList(AllPodsPredicate), 2)
+
+		done := make(chan error, 1)
+		go func() { done <- ds.PodUpdateOrAddIfNotExist(t.Context(), makeSinglePod("b", "10.0.0.9")) }()
+		<-entered
+
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makeWorker0("b", "10.0.0.2")))
+		ds.dpRankMu.Lock()
+		_, bDeferred := ds.dpDeferredPods["default/b"]
+		ds.dpRankMu.Unlock()
+		require.True(t, bDeferred)
+
+		close(resume)
+		require.NoError(t, <-done)
+
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 2)
+		ranks := make([]int, 0, len(eps))
+		for _, ep := range eps {
+			md := ep.GetMetadata()
+			assert.Equal(t, "a", md.Name)
+			assert.Equal(t, "10.0.0.1", md.Address)
+			assert.Equal(t, routing.DataParallelRankSpaceGlobal, md.RankSpace)
+			ranks = append(ranks, md.RankIndex)
+		}
+		assert.ElementsMatch(t, []int{0, 1}, ranks)
+		ds.dpRankMu.Lock()
+		assert.Len(t, ds.dpDeferredPods, 1)
+		_, stillDeferred := ds.dpDeferredPods["default/b"]
+		ds.dpRankMu.Unlock()
+		assert.True(t, stillDeferred)
+		mu.Lock()
+		assert.Equal(t, bCreated, bReleased)
+		mu.Unlock()
+	})
+}
+
+type errOnceListReader struct {
+	client.Reader
+	err    error
+	failed bool
+}
+
+func (r *errOnceListReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if !r.failed {
+		r.failed = true
+		return r.err
+	}
+	return r.Reader.List(ctx, list, opts...)
+}
+
+func TestDataParallel_FailedSelectorChangeEvictsDeferredPods(t *testing.T) {
+	t.Parallel()
+
+	makeSelectorPool := func(selector map[string]string, port int32) *datalayer.EndpointPool {
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+			Selector(selector).ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: v1.PortNumber(port)}}
+		return poolutil.InferencePoolToEndpointPool(pool)
+	}
+	makeRankedPod := func(name, app, ip string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					"app":                       app,
+					podutil.LWSNameLabel:        "prefill",
+					podutil.LWSGroupIndexLabel:  "0",
+					podutil.LWSWorkerIndexLabel: "0",
+				},
+				Annotations: map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				PodIP:      ip,
+			},
+		}
+	}
+
+	t.Run("pruned_on_failed_selector_change", func(t *testing.T) {
+		t.Parallel()
+		ds := NewDatastore(t.Context(), datalayer.NewTestRuntime(t, time.Second)).
+			WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makeSelectorPool(map[string]string{"app": "vllm"}, 8000)))
+
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makeRankedPod("a", "vllm", "10.0.0.1")))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makeRankedPod("b", "vllm", "10.0.0.2")))
+		require.Len(t, ds.PodList(AllPodsPredicate), 2)
+		ds.dpRankMu.Lock()
+		_, bDeferred := ds.dpDeferredPods["default/b"]
+		ds.dpRankMu.Unlock()
+		require.True(t, bDeferred)
+
+		listErr := errors.New("transient list error")
+		reader := &errOnceListReader{Reader: fake.NewFakeClient(), err: listErr}
+		require.ErrorIs(t, ds.PoolSet(t.Context(), reader, makeSelectorPool(map[string]string{"app": "alt"}, 9000)), listErr)
+
+		ds.dpRankMu.Lock()
+		_, bStillDeferred := ds.dpDeferredPods["default/b"]
+		ds.dpRankMu.Unlock()
+		assert.False(t, bStillDeferred)
+		assert.False(t, ds.hasDeferredPods.Load())
+
+		ds.PodDelete("a")
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+		ds.dpRankMu.Lock()
+		assert.Empty(t, ds.dpDeferredPods)
+		ds.dpRankMu.Unlock()
+	})
+
+	t.Run("reevaluate_skips_non_matching_deferred_pod", func(t *testing.T) {
+		t.Parallel()
+		ds := NewDatastore(t.Context(), datalayer.NewTestRuntime(t, time.Second)).
+			WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makeSelectorPool(map[string]string{"app": "alt"}, 9000)))
+
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makeRankedPod("a", "alt", "10.0.0.1")))
+		require.Len(t, ds.PodList(AllPodsPredicate), 2)
+
+		ds.dpRankMu.Lock()
+		require.True(t, ds.deferOverlapPodLocked(makeRankedPod("b", "vllm", "10.0.0.2")))
+		ds.dpRankMu.Unlock()
+
+		ds.PodDelete("a")
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+		ds.dpRankMu.Lock()
+		assert.Empty(t, ds.dpDeferredPods)
+		ds.dpRankMu.Unlock()
+		assert.False(t, ds.hasDeferredPods.Load())
+	})
+}
+
+func TestPodResyncAll_ConcurrentEndpointUpsertSingleRelease(t *testing.T) {
+	t.Parallel()
+	rt := datalayer.NewTestRuntime(t, time.Second)
+	var (
+		mu       sync.Mutex
+		created  []fwkdl.Endpoint
+		releases = make(map[fwkdl.Endpoint]int)
+	)
+	factory := &datalayer.FakeEndpointFactory{
+		NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+			ep := rt.NewEndpoint(ctx, meta)
+			if ep != nil {
+				mu.Lock()
+				created = append(created, ep)
+				mu.Unlock()
+			}
+			return ep
+		},
+		ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+			rt.ReleaseEndpoint(ep)
+			mu.Lock()
+			releases[ep]++
+			mu.Unlock()
+		},
+	}
+	makePool := func(port int32) *datalayer.EndpointPool {
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+			Selector(map[string]string{"app": "vllm"}).ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: v1.PortNumber(port)}}
+		return poolutil.InferencePoolToEndpointPool(pool)
+	}
+
+	ds := NewDatastore(t.Context(), factory)
+	require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool(8000)))
+
+	extID := types.NamespacedName{Namespace: "default", Name: "ext"}
+	ds.EndpointUpsert(t.Context(), &fwkdl.EndpointMetadata{ID: extID, Name: "ext", Address: "10.0.0.7", Port: "8000"})
+	require.Len(t, ds.PodList(AllPodsPredicate), 1)
+
+	removingCh := make(chan struct{})
+	replacedCh := make(chan struct{})
+	var once sync.Once
+	resyncLogger := funcr.New(func(_, args string) {
+		if strings.Contains(args, "Removing endpoint") {
+			once.Do(func() {
+				close(removingCh)
+				<-replacedCh
+			})
+		}
+	}, funcr.Options{Verbosity: logutil.VERBOSE})
+
+	upsertDone := make(chan struct{})
+	go func() {
+		defer close(upsertDone)
+		defer close(replacedCh)
+		<-removingCh
+		ds.EndpointUpsert(t.Context(), &fwkdl.EndpointMetadata{ID: extID, Name: "ext", Address: "10.0.0.8", Port: "8000"})
+	}()
+
+	require.NoError(t, ds.PoolSet(log.IntoContext(t.Context(), resyncLogger), fake.NewFakeClient(), makePool(9000)))
+	<-upsertDone
+
+	assert.Empty(t, ds.PodList(AllPodsPredicate))
+	mu.Lock()
+	require.Len(t, created, 2)
+	assert.Len(t, releases, 2)
+	for i, ep := range created {
+		assert.Equal(t, 1, releases[ep], "endpoint %d release count before Clear", i)
+	}
+	mu.Unlock()
+
+	ds.Clear()
+	mu.Lock()
+	for i, ep := range created {
+		assert.Equal(t, 1, releases[ep], "endpoint %d release count after Clear", i)
+	}
+	mu.Unlock()
+}
+
+func TestPodDelete_ConcurrentReplacementPromotesDeferredPod(t *testing.T) {
+	t.Parallel()
+
+	makePool := func() *datalayer.EndpointPool {
+		pool := fwkgaie.MakeInferencePool("test-pool").Namespace("default").
+			Selector(map[string]string{"app": "vllm"}).ObjRef()
+		pool.Spec.TargetPorts = []v1.Port{{Number: 8000}}
+		return poolutil.InferencePoolToEndpointPool(pool)
+	}
+	makePodB := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "b",
+				Namespace: "default",
+				Labels: map[string]string{
+					"app":                       "vllm",
+					podutil.LWSNameLabel:        "prefill",
+					podutil.LWSGroupIndexLabel:  "0",
+					podutil.LWSWorkerIndexLabel: "2",
+				},
+				Annotations: map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				PodIP:      "10.0.0.2",
+			},
+		}
+	}
+	aID := types.NamespacedName{Namespace: "default", Name: "a-rank-0"}
+	aInitialMeta := func() *fwkdl.EndpointMetadata {
+		return &fwkdl.EndpointMetadata{
+			ID:      aID,
+			Name:    "a",
+			Address: "10.0.0.1",
+			Port:    "8000",
+			Labels: map[string]string{
+				"app":                       "vllm",
+				podutil.LWSNameLabel:        "prefill",
+				podutil.LWSGroupIndexLabel:  "0",
+				podutil.LWSWorkerIndexLabel: "2",
+			},
+			RankIndex:    4,
+			RankByHeader: true,
+			RankSpace:    routing.DataParallelRankSpaceGlobal,
+		}
+	}
+	aReplacementMeta := func() *fwkdl.EndpointMetadata {
+		return &fwkdl.EndpointMetadata{
+			ID:      aID,
+			Name:    "a",
+			Address: "10.0.0.8",
+			Port:    "8000",
+			Labels:  map[string]string{"app": "vllm"},
+		}
+	}
+	assertPodBPromoted := func(t *testing.T, ds *datastore, eps []fwkdl.Endpoint) {
+		t.Helper()
+		var ranks []int
+		for _, ep := range eps {
+			md := ep.GetMetadata()
+			if md.Name != "b" {
+				continue
+			}
+			assert.Equal(t, "10.0.0.2", md.Address)
+			assert.Equal(t, "8000", md.Port)
+			assert.True(t, md.RankByHeader)
+			assert.Equal(t, routing.DataParallelRankSpaceGlobal, md.RankSpace)
+			ranks = append(ranks, md.RankIndex)
+		}
+		assert.ElementsMatch(t, []int{4, 5}, ranks)
+		ds.dpRankMu.Lock()
+		assert.Empty(t, ds.dpDeferredPods)
+		ds.dpRankMu.Unlock()
+		assert.False(t, ds.hasDeferredPods.Load())
+	}
+
+	t.Run("in_flight_replacement", func(t *testing.T) {
+		t.Parallel()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var (
+			mu       sync.Mutex
+			created  []fwkdl.Endpoint
+			releases = make(map[fwkdl.Endpoint]int)
+			first    *hookedEndpoint
+			once     sync.Once
+		)
+		inFlightEntered := make(chan struct{})
+		resumeReplacement := make(chan struct{})
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.ID == aID && meta.Address == "10.0.0.8" {
+					once.Do(func() {
+						close(inFlightEntered)
+						<-resumeReplacement
+					})
+				}
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep == nil {
+					return nil
+				}
+				if meta.ID == aID && meta.Address == "10.0.0.1" {
+					wrapped := &hookedEndpoint{Endpoint: ep}
+					first = wrapped
+					ep = wrapped
+				}
+				mu.Lock()
+				created = append(created, ep)
+				mu.Unlock()
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				mu.Lock()
+				releases[ep]++
+				mu.Unlock()
+			},
+		}
+
+		ds := NewDatastore(t.Context(), factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool()))
+		ds.EndpointUpsert(t.Context(), aInitialMeta())
+		require.NotNil(t, first)
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePodB()))
+		require.Len(t, ds.PodList(AllPodsPredicate), 1)
+		ds.dpRankMu.Lock()
+		_, bDeferred := ds.dpDeferredPods["default/b"]
+		ds.dpRankMu.Unlock()
+		require.True(t, bDeferred)
+		require.True(t, ds.hasDeferredPods.Load())
+
+		upsertDone := make(chan struct{})
+		first.onGetMetadata = func() {
+			go func() {
+				defer close(upsertDone)
+				ds.EndpointUpsert(t.Context(), aReplacementMeta())
+			}()
+			<-inFlightEntered
+		}
+
+		ds.PodDelete("a")
+		close(resumeReplacement)
+		<-upsertDone
+
+		eps := ds.PodList(AllPodsPredicate)
+		assertPodBPromoted(t, ds, eps)
+
+		live := make(map[fwkdl.Endpoint]struct{}, len(eps))
+		for _, ep := range eps {
+			live[ep] = struct{}{}
+		}
+		mu.Lock()
+		require.Len(t, created, 4)
+		assert.Len(t, live, 3)
+		assert.Equal(t, 1, releases[first])
+		for ep := range live {
+			assert.Equal(t, 0, releases[ep])
+		}
+		mu.Unlock()
+
+		ds.Clear()
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+		mu.Lock()
+		assert.Len(t, releases, 4)
+		for i, ep := range created {
+			assert.Equal(t, 1, releases[ep], "endpoint %d release count after Clear", i)
+		}
+		mu.Unlock()
+	})
+
+	t.Run("published_replacement", func(t *testing.T) {
+		t.Parallel()
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var (
+			mu       sync.Mutex
+			created  []fwkdl.Endpoint
+			releases = make(map[fwkdl.Endpoint]int)
+			first    *hookedEndpoint
+		)
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep == nil {
+					return nil
+				}
+				if meta.ID == aID && meta.Address == "10.0.0.1" {
+					wrapped := &hookedEndpoint{Endpoint: ep}
+					first = wrapped
+					ep = wrapped
+				}
+				mu.Lock()
+				created = append(created, ep)
+				mu.Unlock()
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				mu.Lock()
+				releases[ep]++
+				mu.Unlock()
+			},
+		}
+
+		ds := NewDatastore(t.Context(), factory).WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel).(*datastore)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewFakeClient(), makePool()))
+		ds.EndpointUpsert(t.Context(), aInitialMeta())
+		require.NotNil(t, first)
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(t.Context(), makePodB()))
+		require.Len(t, ds.PodList(AllPodsPredicate), 1)
+		ds.dpRankMu.Lock()
+		_, bDeferred := ds.dpDeferredPods["default/b"]
+		ds.dpRankMu.Unlock()
+		require.True(t, bDeferred)
+		require.True(t, ds.hasDeferredPods.Load())
+
+		upsertDone := make(chan struct{})
+		first.onGetMetadata = func() {
+			go func() {
+				defer close(upsertDone)
+				ds.EndpointUpsert(t.Context(), aReplacementMeta())
+			}()
+			<-upsertDone
+		}
+
+		ds.PodDelete("a")
+
+		eps := ds.PodList(AllPodsPredicate)
+		require.Len(t, eps, 2)
+		assertPodBPromoted(t, ds, eps)
+
+		live := make(map[fwkdl.Endpoint]struct{}, len(eps))
+		for _, ep := range eps {
+			live[ep] = struct{}{}
+		}
+		mu.Lock()
+		require.Len(t, created, 4)
+		for i, ep := range created {
+			if _, isLive := live[ep]; isLive {
+				assert.Equal(t, 0, releases[ep], "live endpoint %d release count before Clear", i)
+			} else {
+				assert.Equal(t, 1, releases[ep], "removed endpoint %d release count before Clear", i)
+			}
+		}
+		mu.Unlock()
+
+		ds.Clear()
+		assert.Empty(t, ds.PodList(AllPodsPredicate))
+		mu.Lock()
+		assert.Len(t, releases, 4)
+		for i, ep := range created {
+			assert.Equal(t, 1, releases[ep], "endpoint %d release count after Clear", i)
+		}
+		mu.Unlock()
 	})
 }
 

@@ -1381,6 +1381,11 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 		}
 		rank := strconv.Itoa(reqCtx.TargetPod.RankIndex)
 		reqCtx.Request.Headers[routing.DataParallelRankHeader] = rank
+		if reqCtx.TargetPod.RankSpace != "" {
+			reqCtx.Request.Headers[routing.DataParallelRankSpaceHeader] = string(reqCtx.TargetPod.RankSpace)
+		} else {
+			delete(reqCtx.Request.Headers, routing.DataParallelRankSpaceHeader)
+		}
 		// SGLang's native /generate reads only the override, not
 		// x-data-parallel-rank. The P/D sidecar writes the rank into each leg's
 		// body, and a sidecar that copies the override onto the prefill request
@@ -1390,6 +1395,8 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 		} else {
 			reqCtx.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = rank
 		}
+	} else if reqCtx.Request.Headers != nil {
+		delete(reqCtx.Request.Headers, routing.DataParallelRankSpaceHeader)
 	}
 
 	// Default-deny for "Prefer: if-available" when no PreRequest plugin

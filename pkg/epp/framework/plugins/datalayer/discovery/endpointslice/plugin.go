@@ -44,9 +44,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	podutil "github.com/llm-d/llm-d-router/pkg/epp/util/pod"
 )
 
 const (
@@ -284,6 +286,20 @@ func (d *EndpointSliceDiscovery) reconcile(ctx context.Context, notifier fwkdl.D
 	d.endpoints = desired
 	d.mu.Unlock()
 
+	// Delete departed endpoints before upserting incoming ones so consumers
+	// never observe duplicate global ranks during an overlapping slice handoff.
+	deletedIDs := make([]types.NamespacedName, 0, len(previous))
+	for id := range previous {
+		if _, ok := desired[id]; !ok {
+			deletedIDs = append(deletedIDs, id)
+		}
+	}
+	sort.Slice(deletedIDs, func(i, j int) bool { return deletedIDs[i].String() < deletedIDs[j].String() })
+	for _, id := range deletedIDs {
+		logger.V(logutil.DEFAULT).Info("deleting endpoint", "id", id.String())
+		notifier.Delete(id)
+	}
+
 	ids := make([]types.NamespacedName, 0, len(desired))
 	for id := range desired {
 		ids = append(ids, id)
@@ -296,12 +312,6 @@ func (d *EndpointSliceDiscovery) reconcile(ctx context.Context, notifier fwkdl.D
 		}
 		logger.V(logutil.DEFAULT).Info("upserting endpoint", "id", id.String(), "address", meta.Address, "port", meta.Port)
 		notifier.Upsert(meta)
-	}
-	for id := range previous {
-		if _, ok := desired[id]; !ok {
-			logger.V(logutil.DEFAULT).Info("deleting endpoint", "id", id.String())
-			notifier.Delete(id)
-		}
 	}
 }
 
@@ -322,6 +332,7 @@ func (d *EndpointSliceDiscovery) endpointsFrom(ctx context.Context, slices []*di
 	// one Service with different data-parallel rank counts never mix unranked
 	// and ranked IDs for the same endpoint.
 	seen := make(map[string]struct{})
+	claimedRanks := make(map[string]map[int]string)
 	nextErrors := make(map[types.NamespacedName]string)
 	recordSliceError := func(s *discoveryv1.EndpointSlice, err error) {
 		sliceKey := types.NamespacedName{Namespace: s.Namespace, Name: s.Name}
@@ -399,6 +410,33 @@ func (d *EndpointSliceDiscovery) endpointsFrom(ctx context.Context, slices []*di
 				}
 				continue
 			}
+			rankSpace := routing.DataParallelRankSpaceLocal
+			if d.dataParallelStartRankLabel != "" {
+				rankSpace = routing.DataParallelRankSpaceGlobal
+				if groupKey := podutil.DataParallelGroupKey(s.Labels); groupKey != "" {
+					groupClaims := claimedRanks[groupKey]
+					var overlapErr error
+					for localRank := range ranksPerPort {
+						globalRank := startRank + localRank
+						if owner, exists := groupClaims[globalRank]; exists {
+							overlapErr = fmt.Errorf("global rank %d overlaps with slice %q in data-parallel group %q", globalRank, owner, groupKey)
+							break
+						}
+					}
+					if overlapErr != nil {
+						delete(seen, baseKey)
+						recordSliceError(s, overlapErr)
+						continue
+					}
+					if groupClaims == nil {
+						groupClaims = make(map[int]string, ranksPerPort)
+						claimedRanks[groupKey] = groupClaims
+					}
+					for localRank := range ranksPerPort {
+						groupClaims[startRank+localRank] = s.Name
+					}
+				}
+			}
 			for localRank := range ranksPerPort {
 				id := types.NamespacedName{Namespace: s.Namespace, Name: fmt.Sprintf("%s-rank-%d", baseName, localRank)}
 				out[id] = &fwkdl.EndpointMetadata{
@@ -410,6 +448,7 @@ func (d *EndpointSliceDiscovery) endpointsFrom(ctx context.Context, slices []*di
 					Labels:       maps.Clone(s.Labels),
 					RankIndex:    startRank + localRank,
 					RankByHeader: true,
+					RankSpace:    rankSpace,
 				}
 			}
 		}
@@ -482,7 +521,7 @@ func usable(ep discoveryv1.Endpoint) bool {
 
 func sameEndpoint(a, b *fwkdl.EndpointMetadata) bool {
 	return a.Name == b.Name && a.Address == b.Address && a.Port == b.Port && a.MetricsHost == b.MetricsHost &&
-		a.RankIndex == b.RankIndex && a.RankByHeader == b.RankByHeader &&
+		a.RankIndex == b.RankIndex && a.RankByHeader == b.RankByHeader && a.RankSpace == b.RankSpace &&
 		maps.Equal(a.Labels, b.Labels)
 }
 

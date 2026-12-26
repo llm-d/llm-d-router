@@ -1727,8 +1727,95 @@ func TestHandler_PreRequest_PrefillDataParallelRank(t *testing.T) {
 			))
 			assert.Equal(t, "10.0.0.1:"+tc.port, request.Headers[routing.PrefillEndpointHeader])
 			assert.Equal(t, tc.wantRank, request.Headers[routing.PrefillDataParallelRankHeader])
+			assert.NotContains(t, request.Headers, routing.PrefillDataParallelRankSpaceHeader)
 		}
 	})
+}
+
+func TestPreRequest_PrefillDataParallelRankSpace(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := NewDisaggProfileHandler("decode", "prefill", "", nil, nil)
+	resultWith := func(decodeMD, prefillMD *fwkdl.EndpointMetadata) *scheduling.SchedulingResult {
+		results := map[string]*scheduling.ProfileRunResult{}
+		if prefillMD != nil {
+			results["prefill"] = &scheduling.ProfileRunResult{
+				TargetEndpoints: []scheduling.Endpoint{scheduling.NewEndpoint(prefillMD, nil, nil)},
+			}
+		}
+		if decodeMD != nil {
+			results["decode"] = &scheduling.ProfileRunResult{
+				TargetEndpoints: []scheduling.Endpoint{scheduling.NewEndpoint(decodeMD, nil, nil)},
+			}
+		}
+		return &scheduling.SchedulingResult{
+			PrimaryProfileName: "decode",
+			ProfileResults:     results,
+		}
+	}
+
+	tests := []struct {
+		name           string
+		initialHeaders map[string]string
+		decodeMD       *fwkdl.EndpointMetadata
+		prefillMD      *fwkdl.EndpointMetadata
+		wantRank       string
+		wantRankSpace  string
+	}{
+		{
+			name:          "global_rank_endpoint_emits_global",
+			prefillMD:     &fwkdl.EndpointMetadata{Address: "10.0.0.2", Port: "8000", RankIndex: 3, RankByHeader: true, RankSpace: routing.DataParallelRankSpaceGlobal},
+			wantRank:      "3",
+			wantRankSpace: string(routing.DataParallelRankSpaceGlobal),
+		},
+		{
+			name:          "local_rank_endpoint_emits_local",
+			prefillMD:     &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000", RankIndex: 1, RankByHeader: true, RankSpace: routing.DataParallelRankSpaceLocal},
+			wantRank:      "1",
+			wantRankSpace: string(routing.DataParallelRankSpaceLocal),
+		},
+		{
+			name:           "empty_rank_space_omits_header_and_strips_spoof",
+			initialHeaders: map[string]string{routing.PrefillDataParallelRankSpaceHeader: "global"},
+			prefillMD:      &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000", RankIndex: 1, RankByHeader: true},
+			wantRank:       "1",
+			wantRankSpace:  "",
+		},
+		{
+			name:           "decode_only_rank_emits_none_and_omits_space",
+			initialHeaders: map[string]string{routing.PrefillDataParallelRankSpaceHeader: "global"},
+			decodeMD:       &fwkdl.EndpointMetadata{Address: "10.0.0.3", Port: "8000", RankIndex: 1, RankByHeader: true, RankSpace: routing.DataParallelRankSpaceLocal},
+			prefillMD:      &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"},
+			wantRank:       routing.NoDataParallelRank,
+			wantRankSpace:  "",
+		},
+		{
+			name:           "non_rank_strips_spoofed_rank_space",
+			initialHeaders: map[string]string{routing.PrefillDataParallelRankSpaceHeader: "local"},
+			decodeMD:       &fwkdl.EndpointMetadata{Address: "10.0.0.3", Port: "8000"},
+			prefillMD:      &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"},
+			wantRank:       "",
+			wantRankSpace:  "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			headers := map[string]string{}
+			for k, v := range tc.initialHeaders {
+				headers[k] = v
+			}
+			req := &scheduling.InferenceRequest{Headers: headers}
+			_ = h.PreRequest(ctx, req, resultWith(tc.decodeMD, tc.prefillMD))
+			assert.Equal(t, tc.wantRank, req.Headers[routing.PrefillDataParallelRankHeader])
+			if tc.wantRankSpace == "" {
+				assert.NotContains(t, req.Headers, routing.PrefillDataParallelRankSpaceHeader)
+			} else {
+				assert.Equal(t, tc.wantRankSpace, req.Headers[routing.PrefillDataParallelRankSpaceHeader])
+			}
+		})
+	}
 }
 
 func TestHandler_Pick_PD_StampsPeerEndpointBeforePrefill(t *testing.T) {
