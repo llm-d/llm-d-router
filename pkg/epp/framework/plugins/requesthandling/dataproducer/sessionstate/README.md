@@ -34,6 +34,19 @@ plugins:
 | `maxSessions` | `100000` | Maximum number of tracked sessions. A new session at the bound evicts the least recently active session that has no pending or in-flight request. Set to `0` to disable the bound. |
 | `maxIdentityBytes` | `256` | Longest `agent-identity` value tracked, in bytes. A request with a longer identity gets no session state. Set to `0` to disable the limit. |
 | `prefixProducerName` | `approx-prefix-cache-producer` | Name of the prefix cache producer whose prompt block hashes are recorded per session. |
+| `summaryRefreshSeconds` | `1` | Interval between refreshes of the per-endpoint `EndpointSessionSummary`. Set to `0` to disable the refresh, which leaves the summary unpublished. |
+
+### Lifecycle timers
+
+Both timers are off by default and act only on sessions with no turn in flight.
+The eviction sweep checks them, so a transition can be late by up to
+`evictionSweepSeconds`. When `evictionSweepSeconds` is not set, the sweep runs
+at least as often as the shorter configured timer.
+
+| Parameter | Default | Description |
+|---|---:|---|
+| `toolCallTimeoutSeconds` | `0` | Time without activity after which an `acting` session becomes `idle`. Set to `0` to disable the transition. |
+| `archiveAfterIdleSeconds` | `0` | Time without activity after which an `idle` session becomes `archived`. Set to `0` to disable the transition. |
 
 ### Prompt block hashes
 
@@ -63,6 +76,27 @@ on each endpoint. `sessionstate.PeekEndpointSessions` returns the live view
 (total context tokens, per-session lookup, and cached session slice) without
 copying.
 
+Each endpoint also carries a `sessionstate.EndpointSessionSummary` under
+`EndpointSessionSummaryDataKey`, recomputed every `summaryRefreshSeconds`. It
+holds the IDs of the sessions present on the endpoint and their
+`ActingTokens`, `IdleTokens`, and `ArchivedTokens`, counting a prefix block
+shared by several sessions once. `sessionstate.PeekEndpointSessionSummary`
+returns the latest snapshot, or `false` before the first refresh and after the
+endpoint leaves the pool.
+
+## Session events
+
+A plugin that implements `sessionstate.SessionEventSubscriber` receives a
+`SessionEvent` after a session's status changes or its footprint moves to or
+leaves an endpoint. A session removed by the eviction TTL or `maxSessions`
+emits no event. Delivery is best effort: up to 1024 events are buffered, and
+events past the bound are dropped and counted in
+`llm_d_epp_session_events_dropped_total`. Removing an endpoint that holds more
+sessions than that drops the excess. Treat an event as a hint, and read the
+current state from the endpoint view or `SessionReader`.
+
+## Session state fields
+
 The `sessionstate.SessionState` value contains:
 
 - `SessionID`: session identifier published by `agent-identity`.
@@ -88,7 +122,7 @@ The `sessionstate.SessionState` value contains:
   leaves the pool.
 - `ContextTokens`: sum of committed context token footprints across active threads in the session's active working-set window.
 - `InFlightTokens`: sum of prompt token estimates for turns currently in flight across all threads.
-- `WorkingSetTokens`: active-clock working-set footprint `sum max(c_a, i_a)` across active and in-flight threads (3m active-time window, capped at 64 threads).
+- `WorkingSetTokens`: active-clock working-set footprint `sum max(c_a, i_a)` across active and in-flight threads (3m active-time window). A session keeps at most 64 threads, plus any above that with a request in flight.
 - `Threads`: per-thread committed and in-flight token footprints keyed by `thread-id` (falling back to `SessionID` when absent or longer than 256 bytes). Nil while the session's only tracked thread is the `SessionID` thread.
 - `PromptHashesThread`: the thread whose prompt produced `PromptBlockHashes`, `LastCompletionTokens`, and `LastCompletionEndpoint`. A thread replaces the hashes only when no larger thread owns them, so a small subagent turn does not replace the main thread's prefix. Residency estimates add the working set of the other active threads on the bound endpoint.
 
@@ -130,3 +164,22 @@ The session identity comes from client headers, so a client that sends a new
 identity on every request adds one session per request. `maxSessions` and
 `maxIdentityBytes` bound the memory such traffic holds; each tracked session
 holds about 400 bytes plus its identity.
+
+## HTTP API
+
+`--enable-sessions-api` serves the API on the EPP metrics server:
+
+| Request | Effect |
+|---|---|
+| `GET /v1/sessions/{session}` | Returns the session's state, including its in-flight request IDs. |
+| `POST /v1/sessions/{session}:archive` | Archives the session. |
+| `POST /v1/sessions/{session}:transition` | Moves the session to `newStatus` if its status is `expectedStatus`. |
+
+`{session}` is one percent-encoded path segment. A failed precondition returns
+`409 Conflict` with the current state.
+
+The API changes state and returns request IDs, so the EPP refuses to start with
+the flag when metrics endpoint authentication is off
+(`--metrics-endpoint-auth=false`) and in file-discovery mode, whose metrics
+server has no authentication. Clients need a role that allows `get` and `post`
+on the `/v1/sessions/*` non-resource URL.

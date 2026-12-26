@@ -333,7 +333,7 @@ func TestLAS_EvictIdle_RemovesStaleAndKeepsRecent(t *testing.T) {
 	s.getOrCreateState("stale").AddService(100, now.Add(-10*time.Second), 0)
 	s.getOrCreateState("fresh").AddService(50, now, 0)
 
-	s.EvictIdle(now, time.Second)
+	s.EvictIdle(now, time.Second, func(string) bool { return false })
 
 	_, staleExists := s.state.Load("stale")
 	_, freshExists := s.state.Load("fresh")
