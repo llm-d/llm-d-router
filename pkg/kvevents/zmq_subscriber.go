@@ -316,7 +316,10 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			}
 			z.lastLiveSeq = seq
 			z.hasLastLiveSeq = true
-			z.addTask(ctx, topic, seq, payload)
+			if !z.addTask(ctx, topic, seq, payload) {
+				debugLogger.Info("Dropping event while the event pool queue is full",
+					"currentSeq", seq, "endpoint", z.endpoint)
+			}
 			continue
 		}
 
@@ -386,6 +389,13 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 					"endpoint", z.endpoint)
 				continue
 			}
+			if z.pool.isShardFull(z.sourceEndpoint, topic) {
+				metrics.EventsDropped.WithLabelValues(z.podIdentifier, dropReasonQueueFull).Inc()
+				debugLogger.Info("Dropping event while the event pool queue is full",
+					"lastSeq", z.lastSeq, "currentSeq", seq, "missed", missed,
+					"endpoint", z.endpoint)
+				continue
+			}
 			logger.Info("Detected gap in event sequence, loading snapshot",
 				"lastSeq", z.lastSeq, "currentSeq", seq, "missed", missed,
 				"endpoint", z.endpoint)
@@ -397,7 +407,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		if !z.hasLastSeq && seq > 0 {
 			rebuilt := false
-			if !snapshotAttempted && z.canAttemptReplay() {
+			if !snapshotAttempted && z.canAttemptReplay() && !z.pool.isShardFull(z.sourceEndpoint, topic) {
 				logger.Info("Joining mid-stream, loading snapshot",
 					"currentSeq", seq, "endpoint", z.endpoint)
 				rebuilt = z.requestSnapshot(ctx, topic, false)
@@ -423,7 +433,12 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		logger.V(logging.TRACE).Info("Received message from zmq subscriber",
 			"topic", topic, "seq", seq, "payloadSize", len(payload))
-		z.addTask(ctx, topic, seq, payload)
+		if !z.addTask(ctx, topic, seq, payload) {
+			debugLogger.Info("Dropping event while the event pool queue is full",
+				"lastSeq", z.lastSeq, "hasLastSeq", z.hasLastSeq, "currentSeq", seq,
+				"endpoint", z.endpoint)
+			continue
+		}
 		z.lastSeq = seq
 		z.hasLastSeq = true
 		// Every event is indexed from here on, also after a restart at
@@ -436,11 +451,11 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 // identity so processing rejoins this trace across the worker queue. The span
 // starts after Recv returns so it measures handoff work rather than the idle
 // wait for the next message.
-func (z *zmqSubscriber) addTask(ctx context.Context, topic string, seq uint64, payload []byte) {
-	z.enqueueTask(ctx, topic, seq, payload, false)
+func (z *zmqSubscriber) addTask(ctx context.Context, topic string, seq uint64, payload []byte) bool {
+	return z.enqueue(z.newRawMessage(ctx, topic, seq, payload, false))
 }
 
-func (z *zmqSubscriber) enqueueTask(ctx context.Context, topic string, seq uint64, payload []byte, replayed bool) {
+func (z *zmqSubscriber) newRawMessage(ctx context.Context, topic string, seq uint64, payload []byte, replayed bool) *RawMessage {
 	// Spans route through the pool so a single Config.Tracing decision governs
 	// every stage of the pipeline.
 	_, span := z.pool.startSpan(ctx, "events_receive", consumerSpanOptions)
@@ -476,17 +491,30 @@ func (z *zmqSubscriber) enqueueTask(ctx context.Context, topic string, seq uint6
 		carried := sc
 		msg.SpanContext = &carried
 	}
-	z.enqueue(msg)
+	return msg
 }
 
-func (z *zmqSubscriber) enqueue(msg *RawMessage) {
+func (z *zmqSubscriber) enqueue(msg *RawMessage) bool {
 	z.queueMu.Lock()
 	defer z.queueMu.Unlock()
 	if z.retired {
-		return
+		return false
 	}
 	msg.subscriberMetrics = z.subscriberMetrics
-	z.pool.AddTask(msg)
+	return z.pool.tryAddTask(msg)
+}
+
+func (z *zmqSubscriber) enqueueSnapshot(resetMsg *RawMessage, batches []*RawMessage) (enqueued, retired bool) {
+	z.queueMu.Lock()
+	defer z.queueMu.Unlock()
+	if z.retired {
+		return false, true
+	}
+	resetMsg.subscriberMetrics = z.subscriberMetrics
+	for _, msg := range batches {
+		msg.subscriberMetrics = z.subscriberMetrics
+	}
+	return z.pool.tryAddSnapshot(resetMsg, batches), false
 }
 
 // resetForSource resets every consumer of the endpoint. A pending resync is
@@ -710,6 +738,11 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 // instead.
 func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onConnect bool) bool {
 	logger := log.FromContext(ctx).WithName("zmq-snapshot").WithValues("podIdentifier", z.podIdentifier)
+	if z.pool.isShardFull(z.sourceEndpoint, topic) {
+		logger.V(logging.DEBUG).Info("Skipping snapshot load while the event pool queue is full",
+			"endpoint", z.endpoint, "snapshotEndpoint", z.snapshotEndpoint)
+		return false
+	}
 	started := time.Now()
 	cut, publisherID, batches, err := z.fetchSnapshot(ctx)
 	if onConnect && len(publisherID) > 0 && z.publisherID != nil && !bytes.Equal(publisherID, z.publisherID) {
@@ -744,28 +777,44 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 		logger.Error(err, "Failed to load snapshot", "snapshotEndpoint", z.snapshotEndpoint)
 		return false
 	}
-	z.lastReplayFailure = time.Time{}
+	msgs := make([]*RawMessage, 0, len(batches))
+	for _, batch := range batches {
+		msgs = append(msgs, z.newRawMessage(ctx, topic, 0, batch, true))
+	}
+	resetMsg := &RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true}
+	var hadResync bool
 	if z.resyncing {
 		// The resynced consumers skip live batches up to the cut, which the
 		// snapshot covers.
-		z.enqueue(&RawMessage{
-			Topic: topic, Sequence: uint64(cut), SourceEndpoint: z.sourceEndpoint, //nolint:gosec // cut is at least resyncThrough
-			reset: true, resync: true,
-		})
-		for _, batch := range batches {
-			z.enqueueTask(ctx, topic, 0, batch, true)
+		resetMsg.Sequence = uint64(cut) //nolint:gosec // cut is at least resyncThrough
+		resetMsg.resync = true
+	} else {
+		// Clear any pending resync before enqueueing the full reset so a
+		// consumer failure while processing the snapshot is not lost.
+		hadResync = z.resync.Swap(false)
+	}
+	enqueued, retired := z.enqueueSnapshot(resetMsg, msgs)
+	if retired {
+		return false
+	}
+	if !enqueued {
+		if hadResync {
+			z.resync.Store(true)
 		}
+		z.lastReplayFailure = time.Now()
+		logger.Info("Dropping snapshot because the event pool queue is full",
+			"cut", cut, "batches", len(batches), "snapshotEndpoint", z.snapshotEndpoint)
+		return false
+	}
+	z.lastReplayFailure = time.Time{}
+	if z.resyncing {
 		metrics.SnapshotLoadDuration.Observe(time.Since(started).Seconds())
 		logger.Info("Snapshot loaded for resync", "cut", cut, "batches", len(batches),
 			"duration", time.Since(started), "snapshotEndpoint", z.snapshotEndpoint)
 		return true
 	}
 	// The snapshot replaces events indexed before it.
-	z.resetForSource(topic)
 	z.publisherID = bytes.Clone(publisherID)
-	for _, batch := range batches {
-		z.enqueueTask(ctx, topic, 0, batch, true)
-	}
 	// A cut of -1 is a publisher that has not published yet.
 	z.lastSeq, z.hasLastSeq = 0, false
 	if cut >= 0 {

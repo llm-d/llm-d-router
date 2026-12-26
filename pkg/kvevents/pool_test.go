@@ -4331,3 +4331,209 @@ func TestClearPod_ForgetsFreshness(t *testing.T) {
 	pool.clearPod(ctx, "pod-a", true)
 	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
 }
+
+func TestNewPool_MaxQueueDepth(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxQueueDepth = -1
+	_, err := NewPool(cfg, nil, nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "maxQueueDepth")
+
+	for _, tc := range []struct {
+		name       string
+		configured int
+		want       int64
+	}{
+		{name: "default", configured: 0, want: defaultMaxQueueDepth},
+		{name: "custom", configured: 7, want: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.MaxQueueDepth = tc.configured
+			pool, err := NewPool(cfg, nil, nil, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, pool.maxQueueDepth)
+		})
+	}
+}
+
+func TestPool_MaxQueueDepthDropsExcessAndKeepsResets(t *testing.T) {
+	const (
+		podKnown   = "default/pod-queue-bound"
+		podManaged = "default/pod-queue-managed"
+	)
+	t.Cleanup(func() {
+		metrics.CleanupSubscriber(podKnown)
+		metrics.CleanupSubscriber(podManaged)
+	})
+
+	cfg := DefaultConfig()
+	cfg.Concurrency = 2
+	cfg.MaxQueueDepth = 2
+	pool, err := NewPool(cfg, nil, nil, stubAdapter{})
+	require.NoError(t, err)
+
+	ep0 := "10.0.0.1:8000"
+	s0 := pool.shardIndex(&RawMessage{SourceEndpoint: ep0})
+	var ep0Peer, ep1 string
+	for i := 2; ep0Peer == "" || ep1 == ""; i++ {
+		cand := fmt.Sprintf("10.0.0.%d:8000", i)
+		if pool.shardIndex(&RawMessage{SourceEndpoint: cand}) == s0 {
+			ep0Peer = cand
+		} else {
+			ep1 = cand
+		}
+	}
+	s1 := 1 - s0
+
+	knownBefore := counterValue(t, metrics.EventsDropped.WithLabelValues(podKnown, dropReasonQueueFull))
+	unknownBefore := counterValue(t, metrics.EventsDropped.WithLabelValues("unknown", dropReasonQueueFull))
+
+	assert.True(t, pool.tryAddTask(&RawMessage{SourceEndpoint: ep0, PodIdentifier: podKnown, Sequence: 1}))
+	assert.True(t, pool.tryAddTask(&RawMessage{SourceEndpoint: ep0Peer, PodIdentifier: podKnown, Sequence: 2}))
+	assert.False(t, pool.tryAddTask(&RawMessage{SourceEndpoint: ep0, PodIdentifier: podKnown, Sequence: 3}))
+	assert.False(t, pool.tryAddTask(&RawMessage{SourceEndpoint: ep0Peer, Sequence: 4}))
+
+	// A released subscriber handle must not recreate its deleted drop series.
+	released := metrics.RetainSubscriberMetrics(podManaged)
+	released.Release()
+	assert.False(t, pool.tryAddTask(&RawMessage{
+		SourceEndpoint:    ep0,
+		PodIdentifier:     podManaged,
+		subscriberMetrics: released,
+		Sequence:          5,
+	}))
+	assert.False(t, hasDroppedSeries(t, podManaged), "released subscriber must not recreate its dropped series")
+
+	assert.Equal(t, knownBefore+1, counterValue(t, metrics.EventsDropped.WithLabelValues(podKnown, dropReasonQueueFull)))
+	assert.Equal(t, unknownBefore+1, counterValue(t, metrics.EventsDropped.WithLabelValues("unknown", dropReasonQueueFull)))
+	assert.Equal(t, int64(2), pool.shardDepths[s0].count.Load())
+
+	// Reset and retirement messages bypass the cap and do not consume shard quota.
+	assert.True(t, pool.tryAddTask(&RawMessage{SourceEndpoint: ep0, reset: true}))
+	assert.True(t, pool.tryAddTask(&RawMessage{SourceEndpoint: ep0, reset: true, retire: true}))
+	assert.Equal(t, 4, pool.queues[s0].Len())
+	assert.Equal(t, int64(2), pool.shardDepths[s0].count.Load())
+
+	// Offline replay bypasses the cap so recorded messages are not dropped.
+	pool.dispatch(&RawMessage{SourceEndpoint: ep0, Sequence: 6, replayed: true})
+	assert.Equal(t, 5, pool.queues[s0].Len())
+	assert.Equal(t, int64(3), pool.shardDepths[s0].count.Load())
+
+	// Filling shard s0 must not reject messages routed to shard s1.
+	assert.True(t, pool.tryAddTask(&RawMessage{SourceEndpoint: ep1, PodIdentifier: podKnown, Sequence: 1}))
+	assert.Equal(t, int64(1), pool.shardDepths[s1].count.Load())
+
+	ctx := t.Context()
+	pool.Shutdown(ctx)
+	assert.Zero(t, pool.shardDepths[s0].count.Load())
+	assert.Zero(t, pool.shardDepths[s1].count.Load())
+	assert.Zero(t, pool.queueDepth.Load())
+}
+
+func TestPool_MaxQueueDepthConcurrentReserve(t *testing.T) {
+	const (
+		limit      = 64
+		goroutines = 8
+		perWorker  = 500
+		podID      = "default/pod-queue-concurrent"
+	)
+	t.Cleanup(func() { metrics.CleanupSubscriber(podID) })
+
+	cfg := DefaultConfig()
+	cfg.Concurrency = 1
+	cfg.MaxQueueDepth = limit
+	pool, err := NewPool(cfg, nil, nil, stubAdapter{})
+	require.NoError(t, err)
+	defer pool.Shutdown(t.Context())
+
+	droppedBefore := counterValue(t, metrics.EventsDropped.WithLabelValues(podID, dropReasonQueueFull))
+	var accepted, dropped atomic.Int64
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Go(func() {
+			for i := range perWorker {
+				msg := &RawMessage{
+					SourceEndpoint: "10.0.0.1:8000",
+					PodIdentifier:  podID,
+					Sequence:       uint64(g*perWorker + i), //nolint:gosec // loop indices are non-negative
+				}
+				if pool.tryAddTask(msg) {
+					accepted.Add(1)
+				} else {
+					dropped.Add(1)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	const wantDropped = goroutines*perWorker - limit
+	assert.Equal(t, int64(limit), accepted.Load())
+	assert.Equal(t, int64(wantDropped), dropped.Load())
+	assert.Equal(t, limit, pool.queues[0].Len())
+	assert.Equal(t, int64(limit), pool.shardDepths[0].count.Load())
+	assert.Equal(t, int64(limit), pool.queueDepth.Load())
+	assert.Equal(t, droppedBefore+wantDropped, counterValue(t, metrics.EventsDropped.WithLabelValues(podID, dropReasonQueueFull)))
+}
+
+func TestPool_TryAddSnapshotAllOrNothing(t *testing.T) {
+	const podID = "default/pod-snapshot-bound"
+	t.Cleanup(func() { metrics.CleanupSubscriber(podID) })
+
+	cfg := DefaultConfig()
+	cfg.Concurrency = 1
+	cfg.MaxQueueDepth = 2
+	pool, err := NewPool(cfg, nil, nil, stubAdapter{})
+	require.NoError(t, err)
+	defer pool.Shutdown(t.Context())
+
+	droppedBefore := counterValue(t, metrics.EventsDropped.WithLabelValues(podID, dropReasonQueueFull))
+	require.True(t, pool.tryAddTask(&RawMessage{SourceEndpoint: "10.0.0.1:8000", PodIdentifier: podID, Sequence: 1}))
+
+	resetMsg := &RawMessage{SourceEndpoint: "10.0.0.1:8000", PodIdentifier: podID, reset: true}
+	twoBatches := []*RawMessage{
+		{SourceEndpoint: "10.0.0.1:8000", PodIdentifier: podID, replayed: true},
+		{SourceEndpoint: "10.0.0.1:8000", PodIdentifier: podID, replayed: true},
+	}
+	assert.False(t, pool.tryAddSnapshot(resetMsg, twoBatches), "snapshot exceeding remaining capacity must be rejected whole")
+	assert.Equal(t, 1, pool.queues[0].Len())
+	assert.Equal(t, int64(1), pool.shardDepths[0].count.Load())
+	assert.Equal(t, droppedBefore+2, counterValue(t, metrics.EventsDropped.WithLabelValues(podID, dropReasonQueueFull)))
+
+	assert.True(t, pool.tryAddSnapshot(resetMsg, twoBatches[:1]))
+	assert.Equal(t, 3, pool.queues[0].Len())
+	assert.Equal(t, int64(2), pool.shardDepths[0].count.Load())
+
+	emptyPool, err := NewPool(cfg, nil, nil, stubAdapter{})
+	require.NoError(t, err)
+	defer emptyPool.Shutdown(t.Context())
+	threeBatches := []*RawMessage{
+		{SourceEndpoint: "10.0.0.1:8000", PodIdentifier: podID, replayed: true},
+		{SourceEndpoint: "10.0.0.1:8000", PodIdentifier: podID, replayed: true},
+		{SourceEndpoint: "10.0.0.1:8000", PodIdentifier: podID, replayed: true},
+	}
+	assert.True(t, emptyPool.tryAddSnapshot(resetMsg, threeBatches), "empty shard must accept one oversized snapshot")
+	assert.Equal(t, 4, emptyPool.queues[0].Len())
+	assert.Equal(t, int64(3), emptyPool.shardDepths[0].count.Load())
+}
+
+func hasDroppedSeries(t *testing.T, podID string) bool {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 64)
+	go func() {
+		metrics.EventsDropped.Collect(ch)
+		close(ch)
+	}()
+	found := false
+	for m := range ch {
+		var pb dto.Metric
+		require.NoError(t, m.Write(&pb))
+		for _, lp := range pb.GetLabel() {
+			if lp.GetName() == "pod_identifier" && lp.GetValue() == podID {
+				found = true
+			}
+		}
+	}
+	return found
+}

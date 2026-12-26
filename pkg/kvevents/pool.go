@@ -49,6 +49,8 @@ const (
 	defaultEventSourceDeviceTier = kvcache.GPUTier
 	defaultPodSelector           = ""
 	defaultMaxConcurrentReplays  = 8
+	defaultMaxQueueDepth         = 4096
+	dropReasonQueueFull          = "queue_full"
 )
 
 // normalizeDeviceTier lowercases an event's device tier and defaults an empty
@@ -210,6 +212,13 @@ type Config struct {
 	TopicFilter string `json:"topicFilter"`
 	// Concurrency is the number of parallel workers to run.
 	Concurrency int `json:"concurrency"`
+	// MaxQueueDepth bounds the number of non-reset messages held per worker
+	// shard, including the message a worker is processing. When a shard reaches
+	// this limit, new non-reset messages are dropped and counted under
+	// llm_d_epp_kv_cache_events_dropped_total with reason "queue_full". Reset
+	// and retirement messages bypass the limit so endpoint state still clears.
+	// Zero selects the default (4096).
+	MaxQueueDepth int `json:"maxQueueDepth,omitempty"`
 	// EngineType selects the inference engine adapter ("vllm" or "sglang").
 	// Default: "vllm".
 	EngineType string `json:"engineType,omitempty"`
@@ -317,12 +326,21 @@ func isLocalZMQEndpoint(endpoint string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// shardDepth pads one shard's queued and in-flight non-reset count to a
+// 64-byte cache line so concurrent subscribers on different shards do not contend.
+type shardDepth struct {
+	count atomic.Int64
+	_     [56]byte
+}
+
 // Pool is a sharded worker pool that processes events from ZMQ subscribers.
 // It ensures that events for the same PodIdentifier are processed in order.
 // Pool keeps transient event-stream state while durable key mappings are
 // delegated to the Index.
 type Pool struct {
 	queues         []workqueue.TypedRateLimitingInterface[*RawMessage]
+	shardDepths    []shardDepth
+	maxQueueDepth  int64
 	concurrency    int // can replace use with len(queues)
 	index          kvblock.Index
 	tokenProcessor kvblock.TokenProcessor
@@ -390,6 +408,13 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 	if cfg.Concurrency <= 0 {
 		return nil, fmt.Errorf("kvEventsConfig.concurrency must be positive, got %d", cfg.Concurrency)
 	}
+	maxQueueDepth := defaultMaxQueueDepth
+	if cfg.MaxQueueDepth < 0 {
+		return nil, fmt.Errorf("kvEventsConfig.maxQueueDepth must not be negative, got %d", cfg.MaxQueueDepth)
+	}
+	if cfg.MaxQueueDepth > 0 {
+		maxQueueDepth = cfg.MaxQueueDepth
+	}
 	if cfg.ZMQEndpoint != "" && !cfg.AllowUntrustedPublishers && !isLocalZMQEndpoint(cfg.ZMQEndpoint) {
 		return nil, fmt.Errorf("kvEventsConfig.zmqEndpoint %q binds a non-loopback address, so any network peer can publish "+
 			"KV events under any pod's identity; drop zmqEndpoint and have each engine bind its own PUB socket, "+
@@ -414,6 +439,8 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 
 	p := &Pool{
 		queues:          make([]workqueue.TypedRateLimitingInterface[*RawMessage], cfg.Concurrency),
+		shardDepths:     make([]shardDepth, cfg.Concurrency),
+		maxQueueDepth:   int64(maxQueueDepth),
 		concurrency:     cfg.Concurrency,
 		index:           index,
 		engineType:      engineTypeOrDefault(cfg.EngineType),
@@ -602,39 +629,128 @@ func (p *Pool) Shutdown(ctx context.Context) {
 
 	// Tasks still queued at shutdown are dropped with the queues, so reset the
 	// depth rather than leaving the gauge pinned at the undrained count.
+	for i := range p.shardDepths {
+		p.shardDepths[i].count.Store(0)
+	}
 	p.queueDepth.Store(0)
 	metrics.PoolQueueDepth.Set(0)
 
 	logger.Info("event processing pool shut down.")
 }
 
-// AddTask is called by the subscriber to add a message to the processing queue.
-// It records the message when event recording is configured, then dispatches
-// it to a queue.
+// AddTask adds a message to the processing queue when its shard is below
+// MaxQueueDepth. It records the message when event recording is configured.
+// Reset messages bypass MaxQueueDepth. Dropped messages increment
+// metrics.EventsDropped with reason "queue_full".
 func (p *Pool) AddTask(task *RawMessage) {
+	p.tryAddTask(task)
+}
+
+func (p *Pool) tryAddTask(task *RawMessage) bool {
 	if p.recorder != nil {
 		p.recorder.record(task)
 	}
-	p.dispatch(task)
+	return p.enqueue(task, true)
 }
 
-// dispatch hashes the sharding key to select a queue, ensuring messages for
-// the same source endpoint always go to the same worker (ordered queue).
+// dispatch enqueues without a depth cap for offline replay, which has no
+// snapshot endpoint to recover dropped messages.
 func (p *Pool) dispatch(task *RawMessage) {
+	p.enqueue(task, false)
+}
+
+func (p *Pool) shardIndex(task *RawMessage) int {
 	key := task.SourceEndpoint
 	if key == "" {
 		key = p.adapter.ShardingKey(task)
 	}
 	// Use an FNV-1a hash to deterministically select a queue.
 	h := fnv.New32a()
-	_, err := h.Write([]byte(key))
-	if err != nil {
+	_, _ = h.Write([]byte(key))
+	return int(int64(h.Sum32()) % int64(p.concurrency))
+}
+
+func (p *Pool) isShardFull(sourceEndpoint, topic string) bool {
+	if p.maxQueueDepth <= 0 || len(p.shardDepths) == 0 {
+		return false
+	}
+	if sourceEndpoint == "" && (topic == "" || p.adapter == nil) {
+		return false
+	}
+	return p.shardDepths[p.shardIndex(&RawMessage{SourceEndpoint: sourceEndpoint, Topic: topic})].count.Load() >= p.maxQueueDepth
+}
+
+// reserveShard atomically adds n to depth when the result stays within limit.
+// When allowOversizedOnEmpty is true, an empty shard accepts a batch larger
+// than limit so a snapshot can still load once the shard drains.
+func reserveShard(depth *atomic.Int64, n, limit int64, allowOversizedOnEmpty bool) bool {
+	for {
+		cur := depth.Load()
+		if cur+n > limit && (!allowOversizedOnEmpty || cur != 0) {
+			return false
+		}
+		if depth.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func recordEventDropped(msg *RawMessage, reason string) {
+	if msg.subscriberMetrics != nil {
+		msg.subscriberMetrics.RecordEventDropped(reason)
 		return
 	}
+	metrics.EventsDropped.WithLabelValues(subscriberLabel(msg), reason).Inc()
+}
 
-	queueIndex := int64(h.Sum32()) % int64(p.concurrency)
-	p.queues[queueIndex].Add(task)
+// enqueue hashes the sharding key to select a queue, ensuring messages for
+// the same source endpoint always go to the same worker (ordered queue).
+func (p *Pool) enqueue(task *RawMessage, bounded bool) bool {
+	idx := p.shardIndex(task)
+	depth := &p.shardDepths[idx].count
+	if !task.reset {
+		if bounded && p.maxQueueDepth > 0 {
+			if !reserveShard(depth, 1, p.maxQueueDepth, false) {
+				recordEventDropped(task, dropReasonQueueFull)
+				return false
+			}
+		} else {
+			depth.Add(1)
+		}
+	}
+	p.queues[idx].Add(task)
 	p.addQueueDepth(1)
+	return true
+}
+
+// tryAddSnapshot enqueues resetMsg followed by batches on the same shard as
+// one reservation so a full shard never accepts a partial snapshot.
+func (p *Pool) tryAddSnapshot(resetMsg *RawMessage, batches []*RawMessage) bool {
+	idx := p.shardIndex(resetMsg)
+	depth := &p.shardDepths[idx].count
+	n := int64(len(batches))
+	if n > 0 {
+		if p.maxQueueDepth > 0 {
+			if !reserveShard(depth, n, p.maxQueueDepth, true) {
+				for _, msg := range batches {
+					recordEventDropped(msg, dropReasonQueueFull)
+				}
+				return false
+			}
+		} else {
+			depth.Add(n)
+		}
+	}
+	q := p.queues[idx]
+	q.Add(resetMsg)
+	for _, msg := range batches {
+		if p.recorder != nil {
+			p.recorder.record(msg)
+		}
+		q.Add(msg)
+	}
+	p.addQueueDepth(n + 1)
+	return true
 }
 
 // worker is the main processing loop for a single worker goroutine.
@@ -655,6 +771,9 @@ func (p *Pool) worker(ctx context.Context, workerIndex int) {
 			// Task succeeded, remove it from the queue.
 			queue.Forget(task)
 		}(task)
+		if !task.reset {
+			p.shardDepths[workerIndex].count.Add(-1)
+		}
 		p.addQueueDepth(-1)
 
 		// Check if context was cancelled after processing a task.
@@ -717,11 +836,7 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 
 	podID, modelName, batch, err := p.decode(ctx, msg)
 	if err != nil {
-		if msg.subscriberMetrics != nil {
-			msg.subscriberMetrics.RecordEventDropped("decode_error")
-		} else {
-			metrics.EventsDropped.WithLabelValues(subscriberLabel(msg), "decode_error").Inc()
-		}
+		recordEventDropped(msg, "decode_error")
 		if tracingActive {
 			span.SetStatus(codes.Error, err.Error())
 		}
@@ -731,11 +846,7 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 
 	if msg.SourceEndpoint != "" {
 		if !topicNamesSource(podID, msg.SourceEndpoint) {
-			if msg.subscriberMetrics != nil {
-				msg.subscriberMetrics.RecordEventDropped("topic_pod_mismatch")
-			} else {
-				metrics.EventsDropped.WithLabelValues(subscriberLabel(msg), "topic_pod_mismatch").Inc()
-			}
+			recordEventDropped(msg, "topic_pod_mismatch")
 			if tracingActive {
 				span.SetStatus(codes.Error, "topic names another pod")
 			}

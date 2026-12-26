@@ -914,3 +914,241 @@ func buildEventPayloadAt(t *testing.T, timestamp float64, events ...[]any) []byt
 	require.NoError(t, enc.Encode(batch))
 	return buf.Bytes()
 }
+
+type gatingConsumer struct {
+	mu       sync.Mutex
+	blockSeq uint64
+	hasBlock bool
+	entered  chan struct{}
+	release  chan struct{}
+	resets   []kvevents.EventSource
+	blocks   map[uint64]bool
+}
+
+func newGatingConsumer() *gatingConsumer {
+	return &gatingConsumer{blocks: make(map[uint64]bool)}
+}
+
+func (c *gatingConsumer) blockOn(seq uint64) (entered <-chan struct{}, release chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ch := make(chan struct{})
+	rel := make(chan struct{})
+	c.blockSeq = seq
+	c.hasBlock = true
+	c.entered = ch
+	c.release = rel
+	return ch, rel
+}
+
+func (c *gatingConsumer) ProcessEvents(_ context.Context, source kvevents.EventSource, batch kvevents.EventBatch) error {
+	c.mu.Lock()
+	var entered, release chan struct{}
+	if !source.Replayed && c.hasBlock && source.Sequence == c.blockSeq {
+		c.hasBlock = false
+		entered, release = c.entered, c.release
+	}
+	c.mu.Unlock()
+	if entered != nil {
+		close(entered)
+		<-release
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, ev := range batch.Events {
+		if stored, ok := ev.(*kvevents.BlockStoredEvent); ok {
+			for _, h := range stored.BlockHashes {
+				c.blocks[h] = true
+			}
+		}
+	}
+	return nil
+}
+
+func (c *gatingConsumer) Reset(_ context.Context, source kvevents.EventSource) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resets = append(c.resets, source)
+	clear(c.blocks)
+	return nil
+}
+
+func (c *gatingConsumer) hasBlockHash(h uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.blocks[h]
+}
+
+func (c *gatingConsumer) resetCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.resets)
+}
+
+func readGauge(t *testing.T, g prometheus.Gauge) float64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, g.Write(&m))
+	return m.GetGauge().GetValue()
+}
+
+func startBoundedSubscriber(
+	t *testing.T, snapshotEndpoint string, consumers ...kvevents.EventConsumer,
+) *subscriberHarness {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	t.Cleanup(cancel)
+
+	cfg := kvevents.DefaultConfig()
+	cfg.Concurrency = 1
+	cfg.MaxQueueDepth = 1
+	pool, err := kvevents.NewConsumerPool(cfg, engineadapter.NewVLLMAdapter(), indexConsumersList(consumers))
+	require.NoError(t, err)
+	pool.Start(ctx)
+	t.Cleanup(func() { pool.Shutdown(ctx) })
+
+	pub := zmq4.NewPub(ctx)
+	pubEndpoint := listenEphemeral(t, pub)
+	subManager := kvevents.NewSubscriberManager(pool)
+	t.Cleanup(func() {
+		_ = pub.Close()
+		shutdownSubscriberManager(ctx, subManager)
+	})
+	require.NoError(t, subManager.EnsureSubscriber(
+		ctx, t.Name(), "10.0.0.1:8000", pubEndpoint, snapshotEndpoint, "kv@", true))
+	require.Eventually(t, func() bool {
+		return slices.Contains(pub.(zmq4.Topics).Topics(), "kv@")
+	}, 5*time.Second, 10*time.Millisecond, "the subscriber never subscribed")
+
+	return &subscriberHarness{
+		ctx: ctx, pub: pub, subManager: subManager,
+		topic: []byte("kv@10.0.0.1:8000@TestModel"),
+	}
+}
+
+type indexConsumersList []kvevents.EventConsumer
+
+func (l indexConsumersList) ProcessEvents(ctx context.Context, source kvevents.EventSource, batch kvevents.EventBatch) error {
+	for _, c := range l {
+		if err := c.ProcessEvents(ctx, source, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l indexConsumersList) Reset(ctx context.Context, source kvevents.EventSource) error {
+	for _, c := range l {
+		if err := c.Reset(ctx, source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestZMQSubscriber_QueueFullRecoversFromSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	server, snapshotEndpoint := startSnapshotServer(t, ctx)
+	c1, c2 := newGatingConsumer(), newGatingConsumer()
+	h := startBoundedSubscriber(t, snapshotEndpoint, c1, c2)
+	podID := t.Name()
+
+	h.send(t, 0, buildDistinctBlockStoredPayload(t, 100))
+	require.Eventually(t, func() bool {
+		return c1.hasBlockHash(100) && c2.hasBlockHash(100) && readGauge(t, metrics.PoolQueueDepth) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	gapsBefore := readCounterVec(t, metrics.EventsSequenceGaps, podID)
+	droppedBefore := readCounterVec(t, metrics.EventsDropped, podID, "queue_full")
+	resetsBefore1, resetsBefore2 := c1.resetCount(), c2.resetCount()
+
+	entered, release := c1.blockOn(1)
+	h.send(t, 1, buildDistinctBlockStoredPayload(t, 101))
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("worker never entered seq 1")
+	}
+
+	// Both the contiguous frame (seq 2) and the follow-up gap frame (seq 3)
+	// drop while the shard stays full, without fetching a snapshot.
+	h.send(t, 2, buildDistinctBlockStoredPayload(t, 102))
+	require.Eventually(t, func() bool {
+		return readCounterVec(t, metrics.EventsDropped, podID, "queue_full") >= droppedBefore+1
+	}, 5*time.Second, 10*time.Millisecond)
+	h.send(t, 3, buildDistinctBlockStoredPayload(t, 103))
+	require.Eventually(t, func() bool {
+		return readCounterVec(t, metrics.EventsDropped, podID, "queue_full") >= droppedBefore+2
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Zero(t, server.requests.Load())
+
+	server.set(4, buildDistinctBlockStoredPayload(t, 200))
+	close(release)
+	require.Eventually(t, func() bool {
+		return c2.hasBlockHash(101) && readGauge(t, metrics.PoolQueueDepth) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Once the shard drains, the next frame triggers a full reset (Resync=false)
+	// and snapshot reload for every consumer.
+	h.send(t, 4, buildDistinctBlockStoredPayload(t, 104))
+	require.Eventually(t, func() bool {
+		return c1.hasBlockHash(200) && c2.hasBlockHash(200)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	assert.Equal(t, int32(1), server.requests.Load())
+	assert.Equal(t, gapsBefore, readCounterVec(t, metrics.EventsSequenceGaps, podID))
+	for _, c := range []*gatingConsumer{c1, c2} {
+		assert.False(t, c.hasBlockHash(100))
+		assert.False(t, c.hasBlockHash(101))
+		assert.False(t, c.hasBlockHash(102))
+		assert.False(t, c.hasBlockHash(104))
+	}
+	assert.Greater(t, c1.resetCount(), resetsBefore1)
+	assert.Greater(t, c2.resetCount(), resetsBefore2)
+	c1.mu.Lock()
+	for _, r := range c1.resets[resetsBefore1:] {
+		assert.False(t, r.Resync, "queue-drop recovery must run a full reset, not a scoped resync")
+	}
+	c1.mu.Unlock()
+}
+
+func TestZMQSubscriber_QueueFullWithoutSnapshotKeepsState(t *testing.T) {
+	c := newGatingConsumer()
+	h := startBoundedSubscriber(t, "", c)
+	podID := t.Name()
+
+	h.send(t, 0, buildDistinctBlockStoredPayload(t, 100))
+	require.Eventually(t, func() bool {
+		return c.hasBlockHash(100) && readGauge(t, metrics.PoolQueueDepth) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	droppedBefore := readCounterVec(t, metrics.EventsDropped, podID, "queue_full")
+	resetsBefore := c.resetCount()
+
+	entered, release := c.blockOn(1)
+	h.send(t, 1, buildDistinctBlockStoredPayload(t, 101))
+	select {
+	case <-entered:
+	case <-h.ctx.Done():
+		t.Fatal("worker never entered seq 1")
+	}
+
+	h.send(t, 2, buildDistinctBlockStoredPayload(t, 102))
+	require.Eventually(t, func() bool {
+		return readCounterVec(t, metrics.EventsDropped, podID, "queue_full") >= droppedBefore+1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	close(release)
+	require.Eventually(t, func() bool {
+		return c.hasBlockHash(101) && readGauge(t, metrics.PoolQueueDepth) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	h.send(t, 3, buildDistinctBlockStoredPayload(t, 103))
+	require.Eventually(t, func() bool { return c.hasBlockHash(103) }, 5*time.Second, 10*time.Millisecond)
+
+	assert.True(t, c.hasBlockHash(100))
+	assert.True(t, c.hasBlockHash(101))
+	assert.False(t, c.hasBlockHash(102))
+	assert.Equal(t, resetsBefore, c.resetCount(), "queue drop without a snapshot endpoint must keep indexed state")
+}

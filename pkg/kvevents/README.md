@@ -32,7 +32,12 @@ engines.
   producing canonical block-stored / block-removed / all-blocks-cleared events.
 - **Worker pool.** `Pool` fans messages out to workers keyed by a sharding key
   so events for the same block are processed in order, then applies them to the
-  index.
+  index. Each shard holds at most `maxQueueDepth` non-reset messages (default
+  4096, including the in-flight message). Excess live messages drop with
+  `reason="queue_full"`, while reset and retirement messages bypass the limit.
+  Subscribers with `snapshotSocketPort` reload from a snapshot once the shard
+  has space. Subscribers without one keep their indexed state and resume from
+  live events.
 - **Engine keys.** The index stores each engine block hash under a hash of the
   model in the pod's KV-events topic and the engine hash, so pods of different
   models keep separate mappings even when their engines report the same block
