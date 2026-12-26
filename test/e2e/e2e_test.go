@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -28,7 +29,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infextv1a2 "github.com/llm-d/llm-d-router/apix/v1alpha2"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/metrics"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/standalone"
@@ -151,6 +154,50 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			ginkgo.By("Sending a completion with the rewrite header: request body is rewritten to the target, response is rewritten back to the client-facing name")
 			respModel = runCompletionWithModelRewrite(simplePrompt, "client-facing-name", simModelName)
 			gomega.Expect(respModel).Should(gomega.Equal("client-facing-name"))
+		})
+	}))
+
+	ginkgo.When("Routing with label-selector-filter", ginkgo.Ordered, testWrapper(func() {
+		body := []byte(chatCompletionBody(simplePrompt, echoOutputTokens, nil))
+
+		startRouter := func(backend string) {
+			createModelServersDecode(2)
+			pods := k8s.GetPods(testConfig, podSelector, getNamespace())
+			gomega.Expect(pods).To(gomega.HaveLen(2))
+			for i, color := range []string{"blue", "green"} {
+				pod := &pods[i]
+				patch := client.MergeFrom(pod.DeepCopy())
+				pod.Labels["backend"] = color
+				gomega.Expect(testConfig.K8sClient.Patch(testConfig.Context, pod, patch)).To(gomega.Succeed())
+			}
+
+			router := standalone.Create(standaloneConfig(), labelSelectorConfig(backend), 1, 8000)
+			metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
+			labelMatch := fmt.Sprintf(`name="%s"`, router.PoolName)
+			gomega.Eventually(func() int {
+				return metrics.GetCounterMetric(metricsURL, "llm_d_epp_ready_endpoints", labelMatch)
+			}, readyTimeout, time.Second).Should(gomega.Equal(2))
+		}
+
+		ginkgo.It("routes every completion to the matching pod", func() {
+			startRouter("blue")
+			bluePods := k8s.GetPodNames(testConfig, map[string]string{"app": poolName, "backend": "blue"}, getNamespace())
+			gomega.Expect(bluePods).To(gomega.HaveLen(1))
+
+			for range 10 {
+				resp, raw := doRequest(reqcommon.PathChatCompletions, body)
+				gomega.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK), "response: %s", raw)
+				_, pod, _ := extractInferenceHeaders(resp)
+				gomega.Expect(pod).To(gomega.Equal(bluePods[0]))
+			}
+		})
+
+		ginkgo.It("rejects a completion when no pod matches", func() {
+			startRouter("purple")
+			resp, raw := doRequest(reqcommon.PathChatCompletions, body)
+			gomega.Expect(resp.StatusCode).To(gomega.Equal(http.StatusServiceUnavailable), "response: %s", raw)
+			reason := resp.Header.Get(errcommon.RequestDroppedReasonHeaderKey)
+			gomega.Expect(reason).To(gomega.Equal(string(errcommon.RequestDroppedReasonNoEndpoints)))
 		})
 	}))
 
