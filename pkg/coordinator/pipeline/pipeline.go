@@ -60,10 +60,13 @@ var ErrServiceUnavailable = errors.New("service unavailable")
 // Body holds the upstream response and stays out of Error() (which may be
 // logged), since it can carry prompt or user data. For a 4xx the client gets
 // only the message of a JSON error envelope in Body.
+// RetryAfter is the response's Retry-After header. The client gets it with a
+// forwarded 4xx or 503.
 type UpstreamError struct {
 	Step       string
 	StatusCode int
 	Body       string
+	RetryAfter string
 }
 
 func (e *UpstreamError) Error() string {

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -45,6 +46,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -55,6 +57,7 @@ import (
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
 
 type stubStep struct {
@@ -239,6 +242,50 @@ func TestHandleInference_UpstreamRejectionCarriesOneRequestID(t *testing.T) {
 	newTestServer(stepErr).handleInference(rec, req)
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
 	require.JSONEq(t, eppBody, rec.Body.String())
+}
+
+// The client of a rejected leg learns from Retry-After how long to wait.
+func TestHandleInference_RetryAfterOfRejectedLeg(t *testing.T) {
+	retryAfter := http.Header{"Retry-After": {"7"}}
+	resourceExhausted := http.Header{"Grpc-Status": {"8"}, "Retry-After": {"7"}}
+	unavailable := http.Header{"Grpc-Status": {"14"}, "Retry-After": {"7"}}
+	for _, tc := range []struct {
+		name       string
+		protocol   string
+		newStep    func(*gateway.Client, map[string]any) (pipeline.Step, error)
+		status     int
+		header     http.Header
+		wantStatus int
+		want       []string
+	}{
+		{"http_429", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusTooManyRequests, retryAfter, http.StatusTooManyRequests, []string{"7"}},
+		{"http_429_without_the_header", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusTooManyRequests, nil, http.StatusTooManyRequests, nil},
+		{"http_502", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusBadGateway, retryAfter, http.StatusBadGateway, nil},
+		{"http_503", config.WorkerProtocolHTTP, steps.NewPrefillStep, http.StatusServiceUnavailable, retryAfter, http.StatusServiceUnavailable, []string{"7"}},
+		{"grpc_prefill_429", config.WorkerProtocolGRPC, steps.NewPrefillStep, http.StatusTooManyRequests, retryAfter, http.StatusTooManyRequests, []string{"7"}},
+		{"grpc_prefill_resource_exhausted", config.WorkerProtocolGRPC, steps.NewPrefillStep, http.StatusOK, resourceExhausted, http.StatusTooManyRequests, []string{"7"}},
+		{"grpc_prefill_unavailable", config.WorkerProtocolGRPC, steps.NewPrefillStep, http.StatusOK, unavailable, http.StatusBadGateway, nil},
+		{"grpc_decode_429", config.WorkerProtocolGRPC, steps.NewDecodeStep, http.StatusTooManyRequests, retryAfter, http.StatusTooManyRequests, []string{"7"}},
+		{"grpc_decode_resource_exhausted", config.WorkerProtocolGRPC, steps.NewDecodeStep, http.StatusOK, resourceExhausted, http.StatusTooManyRequests, []string{"7"}},
+		{"grpc_decode_unavailable", config.WorkerProtocolGRPC, steps.NewDecodeStep, http.StatusOK, unavailable, http.StatusBadGateway, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				maps.Copy(w.Header(), tc.header)
+				w.WriteHeader(tc.status)
+			}))
+			gw := gateway.New(config.GatewayConfig{Address: upstream.URL})
+			step, err := tc.newStep(gw, map[string]any{})
+			require.NoError(t, err)
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gw, WithWorkerProtocol(tc.protocol))
+			require.NoError(t, err)
+
+			rec := httptest.NewRecorder()
+			srv.handleInference(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathVLLMGenerate, strings.NewReader(`{"model":"m","token_ids":[1,2,3]}`)))
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, tc.want, rec.Header().Values("Retry-After"))
+		})
+	}
 }
 
 func TestHandleInference_Upstream5xxDoesNotForwardErrorMessage(t *testing.T) {

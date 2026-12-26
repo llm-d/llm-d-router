@@ -1180,7 +1180,7 @@ func TestCheckStatus(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resp := &http.Response{StatusCode: tt.status, Body: io.NopCloser(strings.NewReader(tt.body))}
+			resp := &http.Response{StatusCode: tt.status, Header: http.Header{"Retry-After": {"7"}}, Body: io.NopCloser(strings.NewReader(tt.body))}
 
 			err := checkStatus(RenderStepName, resp)
 			if !tt.wantErr {
@@ -1200,6 +1200,9 @@ func TestCheckStatus(t *testing.T) {
 			if upstream.Step != RenderStepName || upstream.StatusCode != tt.status || upstream.Body != tt.wantBody {
 				t.Errorf("error = {Step: %q, StatusCode: %d, len(Body): %d}, want {%q, %d, %d}",
 					upstream.Step, upstream.StatusCode, len(upstream.Body), RenderStepName, tt.status, len(tt.wantBody))
+			}
+			if upstream.RetryAfter != "7" {
+				t.Errorf("RetryAfter = %q, want 7", upstream.RetryAfter)
 			}
 		})
 	}

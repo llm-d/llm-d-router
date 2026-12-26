@@ -30,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -335,6 +336,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 			return
 		}
 		status, msg := classifyPipelineError(err, reqCtx.RequestID)
+		// A 502 is the coordinator's own answer, so the upstream's Retry-After does not apply.
+		var upstream *pipeline.UpstreamError
+		if status != http.StatusBadGateway && errors.As(err, &upstream) && upstream.RetryAfter != "" {
+			cw.Header().Set(errcommon.RetryAfterHeaderKey, upstream.RetryAfter)
+		}
 		rejectInference(logger, cw, apiType, status, msg)
 	}
 }

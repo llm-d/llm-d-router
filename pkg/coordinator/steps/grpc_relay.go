@@ -28,6 +28,7 @@ import (
 	"github.com/go-logr/logr"
 	"google.golang.org/grpc/codes"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -90,6 +91,9 @@ type grpcStatusWire struct {
 	status     string
 	message    string
 	detailsBin string
+	// retryAfter is the Retry-After header that a gateway sends next to the
+	// status when the EPP rejects a request.
+	retryAfter string
 }
 
 // relayOutcome summarizes a gRPC stream or HTTP-translated decode relay so
@@ -313,6 +317,7 @@ func extractGRPCStatus(h http.Header) (grpcStatusWire, bool) {
 		status:     statusStr,
 		message:    grpcframe.Message(h),
 		detailsBin: grpcframe.StatusDetailsBin(h),
+		retryAfter: h.Get(errcommon.RetryAfterHeaderKey),
 	}, true
 }
 
@@ -330,7 +335,7 @@ func finalGRPCStatus(resp *http.Response) (grpcStatusWire, bool) {
 // in the headers of a trailers-only response.
 func checkGRPCLegHeaders(step string, reqCtx *pipeline.RequestContext, resp *http.Response) error {
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return upstreamError(step, resp.StatusCode, readErrorBody(resp.Body))
+		return upstreamError(step, resp)
 	}
 	if st, ok := extractGRPCStatus(resp.Header); ok && st.status != grpcframe.StatusOK {
 		return upstreamGRPCError(step, reqCtx, st)
@@ -450,7 +455,7 @@ func upstreamGRPCError(step string, reqCtx *pipeline.RequestContext, st grpcStat
 	}
 	httpStatus := grpcStatusToHTTPStatus(st.status)
 	if isHTTPTranslatedGRPC(reqCtx) {
-		return &pipeline.UpstreamError{Step: step, StatusCode: httpStatus}
+		return &pipeline.UpstreamError{Step: step, StatusCode: httpStatus, RetryAfter: st.retryAfter}
 	}
 	writeRawGRPCError(reqCtx.ResponseWriter, st)
 	return &pipeline.ResponseWrittenError{
@@ -466,7 +471,7 @@ func decodePreCommitGRPCError(step string, reqCtx *pipeline.RequestContext, st g
 	}
 	httpStatus := grpcStatusToHTTPStatus(st.status)
 	if isHTTPTranslatedGRPC(reqCtx) {
-		return &pipeline.UpstreamError{Step: step, StatusCode: httpStatus}
+		return &pipeline.UpstreamError{Step: step, StatusCode: httpStatus, RetryAfter: st.retryAfter}
 	}
 	writeRawGRPCError(reqCtx.ResponseWriter, st)
 	return &pipeline.UpstreamStreamedError{Step: step, StatusCode: httpStatus}
@@ -486,7 +491,7 @@ func uncommittedTransportError(step string, reqCtx *pipeline.RequestContext, err
 }
 
 func uncommittedHTTPError(step string, reqCtx *pipeline.RequestContext, resp *http.Response) error {
-	upstreamErr := upstreamError(step, resp.StatusCode, readErrorBody(resp.Body))
+	upstreamErr := upstreamError(step, resp)
 	if isHTTPTranslatedGRPC(reqCtx) {
 		return upstreamErr
 	}
