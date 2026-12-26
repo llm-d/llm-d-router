@@ -118,6 +118,18 @@ func classifyV2Error(err error) error {
 
 func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResponse]) error {
 	s := srv.syncer
+	var (
+		authID     peerIdentity
+		verifyMTLS = s.tls != nil && s.tls.mtls
+	)
+	if verifyMTLS {
+		var err error
+		authID, err = peerIdentityFromStream(stream.Context(), s.tls)
+		if err != nil {
+			s.identityLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: rejected unauthenticated v2 stream") })
+			return status.Error(codes.Unauthenticated, err.Error())
+		}
+	}
 	streamSeq := s.beginInboundStream()
 	var trackedReplica string
 	defer func() { s.endInboundStream(trackedReplica, streamSeq) }()
@@ -134,6 +146,15 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 	}
 	replicaID := hello.GetReplicaId()
 	podName := hello.GetPodName()
+	if verifyMTLS {
+		if err := s.tls.verifyEnvelope(authID, "", envelope{Replica: replicaID, Pod: podName}); err != nil {
+			s.identityLog.Do(func() {
+				ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: rejected v2 hello with mismatched identity",
+					"authPod", authID.Pod, "authNamespace", authID.Namespace, "replica", replicaID, "pod", podName)
+			})
+			return status.Error(codes.PermissionDenied, err.Error())
+		}
+	}
 	if replicaID == s.replicaID {
 		return nil
 	}

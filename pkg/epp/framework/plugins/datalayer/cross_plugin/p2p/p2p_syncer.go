@@ -134,7 +134,8 @@ type p2pConfig struct {
 	// MaxEntriesPerKey bounds the endpoints with retained peer values under one
 	// state key. At the limit, snapshot keys evict the endpoints closest to expiry
 	// and sequenced keys defer new ones. Zero selects defaultMaxEntriesPerKey.
-	MaxEntriesPerKey int `json:"maxEntriesPerKey"`
+	MaxEntriesPerKey int           `json:"maxEntriesPerKey"`
+	TLS              *p2pTLSConfig `json:"tls,omitempty"`
 }
 
 // P2PSyncer is a CrossReplicaSyncer that exchanges endpoint state directly
@@ -154,6 +155,7 @@ type P2PSyncer struct {
 	acceptAnyAddress bool
 	protocolVersion  string
 	maxEntriesPerKey int
+	tls              *p2pTLS
 
 	ctx       context.Context
 	stop      context.CancelFunc
@@ -222,6 +224,7 @@ type P2PSyncer struct {
 	entryLimitLog rate.Sometimes
 	v1OversizeLog rate.Sometimes
 	seqLimitLog   rate.Sometimes
+	identityLog   rate.Sometimes
 }
 
 type keySpec struct {
@@ -371,6 +374,8 @@ func parseDuration(name, raw string, defaultValue time.Duration) (time.Duration,
 	return d, nil
 }
 
+var currentHostname = os.Hostname
+
 func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	var cfg p2pConfig
 	if params != nil {
@@ -403,15 +408,28 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	if cfg.MaxEntriesPerKey < 0 {
 		return nil, fmt.Errorf("p2p-syncer: maxEntriesPerKey must not be negative, got %d", cfg.MaxEntriesPerKey)
 	}
+	var tlsCfg *p2pTLS
+	if cfg.TLS != nil {
+		tlsCfg, err = newP2PTLS(cfg.TLS)
+		if err != nil {
+			return nil, err
+		}
+	}
 	ctx := context.Background()
 	if handle != nil && handle.Context() != nil {
 		ctx = handle.Context()
 	}
-	podName, _ := os.Hostname()
+	if cfg.AcceptAnyAddress && tlsCfg != nil && !tlsCfg.mtls {
+		ctrl.LoggerFrom(ctx).Info("p2p-syncer: acceptAnyAddress is enabled without mTLS; inbound peer identity is not bound to a client certificate")
+	}
+	podName := os.Getenv("POD_NAME")
+	if podName == "" {
+		podName, _ = currentHostname()
+	}
 	if podName == "" {
 		podName = "unknown"
 	}
-	s := newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval)
+	s := newP2PSyncerWithTLS(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval, tlsCfg)
 	s.acceptAnyAddress = cfg.AcceptAnyAddress
 	s.protocolVersion = protocolVersion
 	if cfg.MaxEntriesPerKey > 0 {
@@ -431,6 +449,10 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 // match the name peers discover this replica under. port is the default for
 // peers whose metadata carries none.
 func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string, stateTTL, refreshInterval time.Duration) *P2PSyncer {
+	return newP2PSyncerWithTLS(ctx, name, podName, listenAddress, port, stateTTL, refreshInterval, nil)
+}
+
+func newP2PSyncerWithTLS(ctx context.Context, name, podName, listenAddress, port string, stateTTL, refreshInterval time.Duration, tlsCfg *p2pTLS) *P2PSyncer {
 	ctx, stop := context.WithCancel(ctx)
 	s := &P2PSyncer{
 		typedName:        fwkplugin.TypedName{Type: P2PSyncerType, Name: name},
@@ -442,6 +464,7 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 		refreshInterval:  refreshInterval,
 		protocolVersion:  protocolVersionV1,
 		maxEntriesPerKey: defaultMaxEntriesPerKey,
+		tls:              tlsCfg,
 		ctx:              ctx,
 		stop:             stop,
 		leaving:          make(chan struct{}),
@@ -465,15 +488,20 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 		entryLimitLog:    rate.Sometimes{Interval: errorLogPeriod},
 		v1OversizeLog:    rate.Sometimes{Interval: errorLogPeriod},
 		seqLimitLog:      rate.Sometimes{Interval: errorLogPeriod},
+		identityLog:      rate.Sometimes{Interval: errorLogPeriod},
 	}
 	s.linkList.Store(&[]*peerLink{})
-	s.server = grpc.NewServer(
+	serverOpts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(maxV2MessageBytes),
 		grpc.MaxConcurrentStreams(maxStreamsPerConnection),
 		grpc.ConnectionTimeout(handshakeTimeout),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: keepaliveTime, Timeout: keepaliveTimeout}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: keepaliveTime / 2, PermitWithoutStream: true}),
-	)
+	}
+	if tlsCfg != nil {
+		serverOpts = append(serverOpts, grpc.Creds(tlsCfg.serverCredentials()))
+	}
+	s.server = grpc.NewServer(serverOpts...)
 	s.server.RegisterService(&grpc.ServiceDesc{
 		ServiceName: serviceName,
 		HandlerType: (*any)(nil),
@@ -500,9 +528,23 @@ func (s *P2PSyncer) Start(ctx context.Context) error {
 	if err := s.ctx.Err(); err != nil {
 		return fmt.Errorf("p2p-syncer: closed before start: %w", err)
 	}
+	if s.tls != nil {
+		if s.tls.mtls && !isDNS1123Label(s.podName) {
+			return fmt.Errorf("p2p-syncer: invalid pod name %q for mTLS", s.podName)
+		}
+		if s.tls.localPod != s.podName {
+			return fmt.Errorf("p2p-syncer: local TLS certificate pod %q does not match pod name %q", s.tls.localPod, s.podName)
+		}
+	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.listenAddress)
 	if err != nil {
 		return fmt.Errorf("p2p-syncer: listen on %s: %w", s.listenAddress, err)
+	}
+	if s.tls != nil {
+		if err := s.tls.start(s.ctx); err != nil {
+			_ = listener.Close()
+			return err
+		}
 	}
 	if !s.acceptAnyAddress {
 		listener = peerListener{Listener: listener, syncer: s}
@@ -959,6 +1001,19 @@ func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype any) err
 // receive applies the messages of one peer's stream until the stream ends. A
 // message that does not decode is skipped and the stream stays open.
 func (s *P2PSyncer) receive(stream grpc.ServerStream) error {
+	var (
+		authID       peerIdentity
+		boundReplica string
+		verifyMTLS   = s.tls != nil && s.tls.mtls
+	)
+	if verifyMTLS {
+		var err error
+		authID, err = peerIdentityFromStream(stream.Context(), s.tls)
+		if err != nil {
+			s.identityLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: rejected unauthenticated stream") })
+			return status.Error(codes.Unauthenticated, err.Error())
+		}
+	}
 	streamSeq := s.beginInboundStream()
 	var trackedReplica string
 	defer func() { s.endInboundStream(trackedReplica, streamSeq) }()
@@ -974,6 +1029,18 @@ func (s *P2PSyncer) receive(stream grpc.ServerStream) error {
 		if err := gob.NewDecoder(bytes.NewReader(msg)).Decode(&env); err != nil {
 			s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode message failed") })
 			continue
+		}
+		if verifyMTLS {
+			if err := s.tls.verifyEnvelope(authID, boundReplica, env); err != nil {
+				s.identityLog.Do(func() {
+					ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: rejected envelope with mismatched identity",
+						"authPod", authID.Pod, "authNamespace", authID.Namespace, "replica", env.Replica, "pod", env.Pod)
+				})
+				return status.Error(codes.PermissionDenied, err.Error())
+			}
+			if boundReplica == "" {
+				boundReplica = env.Replica
+			}
 		}
 		active, registered := s.applyEnvelope(fwkdl.StateKey(env.Key), env, streamSeq, trackedReplica == "" && env.Replica != "", time.Now())
 		if registered {
@@ -1484,8 +1551,12 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 // link's sender. gRPC redials a lost connection by itself, and keepalive
 // closes one that no longer delivers, as after a network partition.
 func (s *P2PSyncer) dial(id types.NamespacedName, address string, now time.Time) (*peerLink, error) {
+	creds := insecure.NewCredentials()
+	if s.tls != nil {
+		creds = s.tls.clientCredentials(id)
+	}
 	conn, err := grpc.NewClient(address,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(maxV2MessageBytes),
 			grpc.MaxCallRecvMsgSize(maxV2MessageBytes),
@@ -1718,6 +1789,9 @@ func (s *P2PSyncer) close() {
 			seqStateCollector.unregister(s)
 		}
 		s.stop()
+		if s.tls != nil {
+			s.tls.stop()
+		}
 		s.server.Stop()
 		s.linksMu.Lock()
 		defer s.linksMu.Unlock()
