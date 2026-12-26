@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package server
+package engine
 
 import (
 	"context"
@@ -31,20 +31,14 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
-// captureTestRegistrar serves the registered handlers on mux.
-type captureTestRegistrar struct{ mux *http.ServeMux }
-
-func (r captureTestRegistrar) AddMetricsServerExtraHandler(path string, handler http.Handler) error {
-	r.mux.Handle(path, handler)
-	return nil
-}
-
 func newCaptureTestServer(t *testing.T) (*httptest.Server, *capture.Recorder) {
 	t.Helper()
-	registrar := captureTestRegistrar{mux: http.NewServeMux()}
 	recorder := &capture.Recorder{}
-	require.NoError(t, SetupSchedulingCaptureHandlers(registrar, recorder))
-	server := httptest.NewServer(registrar.mux)
+	mux := http.NewServeMux()
+	for path, handler := range schedulingCaptureHandlers(recorder) {
+		mux.Handle(path, handler)
+	}
+	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	t.Cleanup(func() { recorder.Stop() })
 	return server, recorder
@@ -196,9 +190,4 @@ func TestSchedulingCaptureRecords_ClientGoneStopsCapture(t *testing.T) {
 		t.Fatal("capture kept running after its reader went away")
 	}
 	require.Equal(t, capture.StopClientGone, recorder.Status().StopReason)
-}
-
-func TestSetupSchedulingCaptureHandlers_RequiresRegistrarAndRecorder(t *testing.T) {
-	require.Error(t, SetupSchedulingCaptureHandlers(nil, &capture.Recorder{}))
-	require.Error(t, SetupSchedulingCaptureHandlers(captureTestRegistrar{mux: http.NewServeMux()}, nil))
 }

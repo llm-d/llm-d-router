@@ -1084,6 +1084,45 @@ func TestInFlightLoadProducer_PrefixCacheDiscount(t *testing.T) {
 		"release should subtract the same discounted amount that was added")
 }
 
+func TestInFlightLoadProducer_CachedTokenEstimate(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name    string
+		prompts [][]uint32
+		cached  int
+		want    int64
+	}{
+		{"partial_final_block", [][]uint32{seq(0, 65)}, 64, 1},
+		// Each prompt is indexed up to 64 tokens. Only the first prompt hits.
+		{"capped_batch", [][]uint32{{7}, seq(100, 128)}, 1, 128},
+		{"explicit_zero", [][]uint32{seq(0, 65)}, 0, 65},
+		{"negative_estimate", [][]uint32{seq(0, 65)}, -1, 65},
+		{"estimate_exceeds_input", [][]uint32{seq(0, 65)}, 70, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			p := newEngineLoadTestProducer(ctx, t, Config{})
+			req := newStampedRequest(tt.name, tt.prompts...)
+			req.SchedulingResult = makeSchedulingResult("cached")
+			ep := req.SchedulingResult.PrimaryEndpoint()
+			ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(1, 2, 64).WithCachedTokens(tt.cached))
+
+			require.NoError(t, p.Produce(ctx, req, []fwksched.Endpoint{ep}))
+			value, ok := ep.Get(attrconcurrency.UncachedRequestTokensDataKey)
+			require.True(t, ok)
+			require.Equal(t, tt.want, value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+
+			require.NoError(t, p.PreRequest(ctx, req, req.SchedulingResult))
+			id := ep.GetMetadata().ID.String()
+			require.Equal(t, tt.want, p.GetTokens(id))
+			p.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
+			require.Zero(t, p.GetTokens(id))
+			require.Zero(t, p.GetRequests(id))
+		})
+	}
+}
+
 // TestInFlightLoadProducer_PrefixCacheDiscount_PerEndpoint verifies that two profiles
 // targeting different endpoints with different prefix-cache match levels each get their
 // own discounted token amount, and that both counters return to zero after release.
@@ -1499,8 +1538,7 @@ func TestUncachedInputTokens_UsesCachedBlockCount(t *testing.T) {
 	})
 
 	t.Run("match without a separate cached count", func(t *testing.T) {
-		// Approximate and burst prefix producers set only MatchBlocks, which
-		// CachedBlockCount defaults to, so their discount is unchanged.
+		// CachedBlockCount defaults to MatchBlocks for a block-only match.
 		endpoint := newStubSchedulingEndpoint("test-ep")
 		endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(2, 8, 4))
 

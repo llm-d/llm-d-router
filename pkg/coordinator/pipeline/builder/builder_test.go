@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -161,6 +162,11 @@ func TestValidatePipeline(t *testing.T) {
 		{
 			name:    "negative max_step_reruns is rejected",
 			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, MaxStepReruns: -1, Steps: []config.StepConfig{decode}},
+			wantErr: true,
+		},
+		{
+			name:    "negative_decode_header_timeout_is_rejected",
+			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, DecodeHeaderTimeout: -time.Second, Steps: []config.StepConfig{decode}},
 			wantErr: true,
 		},
 		{
