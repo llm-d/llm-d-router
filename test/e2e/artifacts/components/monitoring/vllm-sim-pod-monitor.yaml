@@ -9,6 +9,14 @@ spec:
     matchLabels:
       app: ${POOL_NAME}
   podMetricsEndpoints:
-  - port: sidecar-http
+  # The first port of each model server. The data-parallel rank ports are not scraped. Decode pods can also have
+  # sidecar-http, which forwards /metrics to the vLLM container, so scraping it too would collect the same metrics twice.
+  - port: http
+    interval: 15s
+    path: /metrics
+  - port: prefill-http
+    interval: 15s
+    path: /metrics
+  - port: encode-http
     interval: 15s
     path: /metrics
