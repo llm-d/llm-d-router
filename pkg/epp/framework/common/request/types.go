@@ -747,7 +747,7 @@ func (e *EmbeddingsRequest) UnmarshalJSON(data []byte) error {
 		embeddingsRequest
 		Input json.RawMessage `json:"input"`
 	}
-	if err := json.Unmarshal(data, &req); err != nil {
+	if err := UnmarshalExactCase(data, &req); err != nil {
 		return err
 	}
 	*e = EmbeddingsRequest(req.embeddingsRequest)
@@ -780,7 +780,7 @@ func (m *EmbeddingsMessages) UnmarshalJSON(data []byte) error {
 	}
 	if len(first) > 0 && first[0] == '[' {
 		var batch [][]Message
-		if err := json.Unmarshal(data, &batch); err != nil {
+		if err := UnmarshalExactCase(data, &batch); err != nil {
 			return err
 		}
 		for i, conversation := range batch {
@@ -792,7 +792,7 @@ func (m *EmbeddingsMessages) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	var conversation []Message
-	if err := json.Unmarshal(data, &conversation); err != nil {
+	if err := UnmarshalExactCase(data, &conversation); err != nil {
 		return err
 	}
 	*m = nil
@@ -883,7 +883,7 @@ func (i *ImagesGenerationsRequest) UnmarshalJSON(data []byte) error {
 		Resolution json.RawMessage `json:"resolution"`
 		Layers     json.RawMessage `json:"layers"`
 	}{imageRequest: (*imageRequest)(i)}
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := UnmarshalExactCase(data, &aux); err != nil {
 		return err
 	}
 	i.Resolution = optionalInt64(aux.Resolution)
@@ -1115,7 +1115,7 @@ func (r *GenerateRequest) String() string {
 
 func (r *GenerateRequest) UnmarshalJSON(data []byte) error {
 	var raw generateRequestFastWire
-	err := json.Unmarshal(data, &raw)
+	err := UnmarshalExactCase(data, &raw)
 	if err == nil && raw.TokenIDs.Seen {
 		r.CacheSalt = raw.CacheSalt
 		r.TokenIDs = raw.TokenIDs.Values
@@ -1140,7 +1140,7 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 		CacheSalt string        `json:"cache_salt,omitempty"`
 		Features  *wireFeatures `json:"features,omitempty"`
 	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := UnmarshalExactCase(data, &raw); err != nil {
 		return err
 	}
 	r.CacheSalt = raw.CacheSalt

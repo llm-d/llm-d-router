@@ -167,7 +167,7 @@ func testWrapper(test func()) func() {
 			createEnvoy(nsName, &envoyObjects)
 			createStableInfra(nsName, &stableInfraObjects)
 			podsInDeploymentsReady(nsName, envoyObjects)
-			// deployPipeline forwards to the router per spec.
+			// waitForCoordinatorReady forwards to the router per spec.
 			if gatewayKind != gatewayRouter {
 				portForwardSession = forwardGateway(nsName)
 			}
@@ -372,6 +372,11 @@ func deletePoolIfExists(nsName, name string) {
 // the created ids to specWorkload. A non-empty decodeExtraArgs replaces the
 // decode workers' extra vLLM args.
 func createModelServers(nsName string, encodeReplicas, prefillReplicas, decodeReplicas int, decodeExtraArgs string) []string {
+	docs := modelServerDocs(nsName, encodeReplicas, prefillReplicas, decodeReplicas, decodeExtraArgs)
+	return createTracked(nsName, docs, &specWorkload)
+}
+
+func modelServerDocs(nsName string, encodeReplicas, prefillReplicas, decodeReplicas int, decodeExtraArgs string) []string {
 	subs := allSubstitutions(nsName)
 	subs["${VLLM_REPLICA_COUNT_E}"] = strconv.Itoa(encodeReplicas)
 	subs["${VLLM_REPLICA_COUNT_P}"] = strconv.Itoa(prefillReplicas)
@@ -383,8 +388,7 @@ func createModelServers(nsName string, encodeReplicas, prefillReplicas, decodeRe
 	docs := e2eutil.RunKustomize(epdPoolsKustomizeDir)
 	docs = e2eutil.SubstituteMany(docs, subs)
 	docs = e2eutil.RemoveEmptyArgs(docs)
-	docs = e2eutil.RemoveEmptyLabels(docs)
-	return createTracked(nsName, docs, &specWorkload)
+	return e2eutil.RemoveEmptyLabels(docs)
 }
 
 // createCoordinator builds the coordinator ConfigMap from the given pipeline
@@ -418,12 +422,10 @@ func createCoordinator(nsName, config string) []string {
 	return createTracked(nsName, docs, &specWorkload)
 }
 
-// createRouter builds the router-config ConfigMap from the given coordinator
-// config (see routerConfigFor) and routerEPPConfig, and deploys the router
-// Deployment without waiting for readiness, returning the created Deployment
-// object ids. It appends the ConfigMap and Deployment ids to specWorkload.
-func createRouter(nsName, coordinatorConfig string) []string {
-	routerYAML := e2eutil.SubstituteMany([]string{routerConfigFor(coordinatorConfig)}, map[string]string{
+// createRouter tracks the router ConfigMap and Deployment in specWorkload
+// and returns the Deployment id without waiting for readiness.
+func createRouter(nsName, routerConfig string) []string {
+	routerYAML := e2eutil.SubstituteMany([]string{routerConfig}, map[string]string{
 		"${NAMESPACE}":        nsName,
 		"${RENDER_NAMESPACE}": baseNsName,
 		"${VLLM_RENDER_PORT}": vllmRenderPort,
@@ -444,13 +446,17 @@ func createRouter(nsName, coordinatorConfig string) []string {
 	return createOwned(nsName, docs, &specWorkload)
 }
 
-// waitForCoordinatorReady polls /readyz through the gateway until it returns 200,
-// confirming the freshly recreated coordinator pod is reachable through the
-// gateway before the test sends its request. The gateway Service outlives the
-// coordinator Deployment (see createStableInfra), so this waits only for the
-// new pod to appear behind it. (podsInDeploymentsReady already confirms the
-// coordinator pod itself is ready.)
+// The Service outlives the per-spec Deployment. Wait for the new pod
+// to become reachable through the same route as the test request.
 func waitForCoordinatorReady() {
+	if gatewayKind != gatewayRouter {
+		waitForPhaseRoutesReady()
+	} else if session := forwardGateway(getNamespace()); session != nil {
+		// A port-forward binds to the pod it resolves at start, and the router
+		// pod lives for one spec.
+		ginkgo.DeferCleanup(stopPortForward, session)
+	}
+
 	ginkgo.By("Waiting for coordinator to be reachable via gateway")
 	gomega.Eventually(func() bool {
 		return pollReady(gatewayBaseURL()+"/readyz", nil)
@@ -620,7 +626,7 @@ var _ = ginkgo.Describe("Coordinator e2e - router object ownership", func() {
 		var gateway, stableInfra []string
 		gatewayErr := gomega.InterceptGomegaFailure(func() { createEnvoy(nsName, &gateway) })
 		infraErr := gomega.InterceptGomegaFailure(func() { createStableInfra(nsName, &stableInfra) })
-		routerErr := gomega.InterceptGomegaFailure(func() { createRouter(nsName, coordinatorConfigNIXL) })
+		routerErr := gomega.InterceptGomegaFailure(func() { createRouter(nsName, routerConfigFor(coordinatorConfigNIXL)) })
 		// Teardown runs before the error assertions, so a create that failed for
 		// another reason leaves none of the objects created before it.
 		deleteSpecWorkload(nsName)

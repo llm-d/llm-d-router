@@ -39,6 +39,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -325,27 +326,71 @@ func (f *RetryAvoidanceFilter) ResponseBody(ctx context.Context, request *fwksch
 	if response == nil || !response.EndOfStream || request == nil || request.SchedulingResult == nil {
 		return
 	}
-	reason, failed := f.classifyFailure(response)
-	// A disaggregated decode endpoint relays failures from other stages.
-	if !failed || disaggregated(request.SchedulingResult) {
+	reason, failed := f.classifyFailure(request, response)
+	if !failed {
 		return
 	}
 	key := f.resolveKey(ctx, request)
 	if key == "" {
 		return
 	}
-	if ref, ok := servedEndpoint(request.SchedulingResult, response.ReqMetadata); ok {
+	if ref, ok := failedEndpoint(request, response); ok {
 		f.recordFailure(ctx, key, ref, reason)
 	}
 }
 
-func (f *RetryAvoidanceFilter) classifyFailure(response *fwkrh.Response) (string, bool) {
+// failedEndpoint returns the endpoint that ran the failed stage. A
+// disaggregated decode endpoint relays failures from every stage, so there the
+// response's x-llm-d-failed-stage names the stage, as endpoint-health-filter
+// reads it. A disaggregated failure without the marker, from a sidecar that
+// predates it, and an encode failure are charged to no endpoint.
+func failedEndpoint(request *fwksched.InferenceRequest, response *fwkrh.Response) (endpointRef, bool) {
+	result := request.SchedulingResult
+	if !disaggregated(result) {
+		return servedEndpoint(result, response.ReqMetadata)
+	}
+	switch response.Headers[routing.FailedStageHeader] {
+	case routing.StagePrefill:
+		return prefillEndpoint(request)
+	case routing.StageDecode, routing.StageNone, routing.StageNonePrefilled:
+		return servedEndpoint(result, response.ReqMetadata)
+	}
+	return endpointRef{}, false
+}
+
+// prefillEndpoint returns the prefill endpoint at the address the request's
+// prefill header names. Data-parallel ranks share an address, so a match on
+// more than one endpoint names none.
+func prefillEndpoint(request *fwksched.InferenceRequest) (endpointRef, bool) {
+	host, port, err := net.SplitHostPort(request.Headers[routing.PrefillEndpointHeader])
+	if err != nil {
+		return endpointRef{}, false
+	}
+	result := request.SchedulingResult
+	var match endpointRef
+	found := 0
+	for name, profile := range result.ProfileResults {
+		if name == result.PrimaryProfileName || profile == nil {
+			continue
+		}
+		for _, endpoint := range profile.TargetEndpoints {
+			if ref, ok := refOf(endpoint.GetMetadata()); ok && ref.ip == host && ref.port == port {
+				match = ref
+				found++
+			}
+		}
+	}
+	return match, found == 1
+}
+
+func (f *RetryAvoidanceFilter) classifyFailure(request *fwksched.InferenceRequest, response *fwkrh.Response) (string, bool) {
 	code, hasStatus := responseStatus(response.Headers)
 	if hasStatus && code != http.StatusOK {
-		return reasonStatus, f.failed(code)
+		return reasonStatus, f.failed(code) || stageTimeout(request, response, code)
 	}
 	if status := response.Headers[grpcframe.HeaderStatus]; status != "" && grpcResponse(response.Headers) {
-		return reasonStatus, f.failed(grpcframe.HTTPStatus(status))
+		code = grpcframe.HTTPStatus(status)
+		return reasonStatus, f.failed(code) || stageTimeout(request, response, code)
 	}
 	return reasonDisconnect, f.cfg.recordDisconnects &&
 		response.TerminationCause == fwkrh.TerminationCauseClientDisconnect && response.FirstTokenTimestamp.IsZero()
@@ -354,6 +399,17 @@ func (f *RetryAvoidanceFilter) classifyFailure(response *fwkrh.Response) (string
 func (f *RetryAvoidanceFilter) failed(code int) bool {
 	_, ok := f.cfg.failureCodes[code]
 	return ok
+}
+
+// stageTimeout reports whether code is a timeout that the sidecar attributed
+// to the prefill or decode stage. It fails the attempt even when failureCodes
+// leaves 504 out, as in endpoint-health-filter.
+func stageTimeout(request *fwksched.InferenceRequest, response *fwkrh.Response, code int) bool {
+	if code != http.StatusGatewayTimeout || !disaggregated(request.SchedulingResult) {
+		return false
+	}
+	stage := response.Headers[routing.FailedStageHeader]
+	return stage == routing.StagePrefill || stage == routing.StageDecode
 }
 
 func (f *RetryAvoidanceFilter) recordFailure(ctx context.Context, key string, ref endpointRef, reason string) {

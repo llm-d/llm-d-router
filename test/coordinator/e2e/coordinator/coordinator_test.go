@@ -235,22 +235,13 @@ func deployPipeline(nsName string, d pipelineDeployment) map[string][]string {
 	var workloads []string
 	if gatewayKind == gatewayRouter {
 		workloads = createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)
-		workloads = append(workloads, createRouter(nsName, d.coordinatorConfig)...)
+		workloads = append(workloads, createRouter(nsName, routerConfigFor(d.coordinatorConfig))...)
 	} else {
 		workloads = createEndPointPickers(nsName)
 		workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)...)
 		workloads = append(workloads, createCoordinator(nsName, d.coordinatorConfig)...)
 	}
 	podsInDeploymentsReady(nsName, workloads)
-
-	// The router exposes no phase routes.
-	if gatewayKind != gatewayRouter {
-		waitForPhaseRoutesReady()
-	} else if session := forwardGateway(nsName); session != nil {
-		// A port-forward binds to the pod it resolves at start, and the router
-		// pod lives for one spec.
-		ginkgo.DeferCleanup(stopPortForward, session)
-	}
 	waitForCoordinatorReady()
 
 	rolePods := map[string][]string{
@@ -272,6 +263,13 @@ func deployPipeline(nsName string, d pipelineDeployment) map[string][]string {
 // postToGateway posts a JSON body to path through the gateway and returns the
 // response status, the response body, and the X-Request-Id it sent.
 func postToGateway(path string, body []byte) (int, []byte, string) {
+	status, _, raw, reqID := postToGatewayWithHeader(path, body)
+	return status, raw, reqID
+}
+
+// postToGatewayWithHeader is postToGateway for a spec that reads the response
+// headers.
+func postToGatewayWithHeader(path string, body []byte) (int, http.Header, []byte, string) {
 	req, err := http.NewRequest(http.MethodPost,
 		gatewayBaseURL()+path,
 		bytes.NewReader(body))
@@ -293,7 +291,7 @@ func postToGateway(path string, body []byte) (int, []byte, string) {
 
 	raw, err := io.ReadAll(resp.Body)
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-	return resp.StatusCode, raw, reqID
+	return resp.StatusCode, resp.Header, raw, reqID
 }
 
 // verifyCoordinatorSteps asserts that the coordinator logs show every expected

@@ -64,6 +64,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
 	"github.com/llm-d/llm-d-router/pkg/epp/proxy"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	"github.com/llm-d/llm-d-router/version"
 )
@@ -172,11 +173,19 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 		}
 		recorder = decisionhistory.NewRecorder(cfg.decisionsHistory, cfg.decisionsTopEndpoints)
 	}
+	var captureRecorder *capture.Recorder
+	if cfg.schedulingCapture {
+		if mode == engine.RunModeNonK8s {
+			return errors.New("epp.enable_scheduling_capture is not supported with file discovery: the metrics server has no authentication")
+		}
+		captureRecorder = &capture.Recorder{}
+	}
 
 	engineOpts := []engine.Option{
 		engine.WithLogger(ctrl.Log.WithName("engine")),
 		engine.WithRawConfig(loaded),
 		engine.WithDecisionRecorder(recorder),
+		engine.WithCaptureRecorder(captureRecorder),
 		// The EPP spans are children of a Coordinator span: the step span, or
 		// the server span on passthrough.
 		engine.WithSpanKind(trace.SpanKindInternal),
