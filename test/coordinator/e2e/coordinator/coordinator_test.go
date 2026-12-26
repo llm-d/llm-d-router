@@ -30,6 +30,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	inferenceapi "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
@@ -219,6 +220,8 @@ type pipelineDeployment struct {
 	coordinatorConfig string
 	// decodeExtraArgs, when set, replaces the decode workers' extra vLLM args.
 	decodeExtraArgs string
+	// grpcParsers replaces the EPP HTTP parsers with gRPC parsers (see withGRPCParsers).
+	grpcParsers bool
 }
 
 // deployPipeline deploys one worker of each role, the EPP, and a coordinator,
@@ -228,16 +231,20 @@ type pipelineDeployment struct {
 // the router pod until the spec ends. It returns the pod names of each role.
 func deployPipeline(nsName string, d pipelineDeployment) map[string][]string {
 	// Pool first so the EPP, or the router's engine, can resolve it.
-	createInferencePool(nsName, true)
+	var appProtocol inferenceapi.AppProtocol
+	if d.grpcParsers {
+		appProtocol = inferenceapi.AppProtocolH2C
+	}
+	createInferencePool(nsName, true, appProtocol)
 	expectPoolExists()
 
 	encodeReplicas, prefillReplicas, decodeReplicas := 1, 1, 1
 	var workloads []string
 	if gatewayKind == gatewayRouter {
 		workloads = createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)
-		workloads = append(workloads, createRouter(nsName, routerConfigFor(d.coordinatorConfig))...)
+		workloads = append(workloads, createRouter(nsName, routerConfigFor(d.coordinatorConfig), d.grpcParsers)...)
 	} else {
-		workloads = createEndPointPickers(nsName)
+		workloads = createEndPointPickers(nsName, d.grpcParsers)
 		workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)...)
 		workloads = append(workloads, createCoordinator(nsName, d.coordinatorConfig)...)
 	}
@@ -490,6 +497,24 @@ func verifyPerRoleRouting(nsName string, expectEncode bool, reqID string) {
 // engine picked.
 func verifyRouterRoleSelection(nsName, logs, reqID string, rolePods map[string][]string, expectEncode bool) {
 	ginkgo.By("Verifying the router's engine selected a pod of each profile's role")
+	selected := routerProfileSelections(nsName, logs, reqID)
+	for _, role := range []string{"encode", "prefill", "decode"} {
+		if role == "encode" && !expectEncode {
+			gomega.Expect(selected[role]).To(gomega.BeEmpty(),
+				"the engine scheduled an encode request but the pipeline runs no encode step")
+			continue
+		}
+		gomega.Expect(selected[role]).NotTo(gomega.BeEmpty(), "no %s selection in the router's Request handled records", role)
+		for _, pod := range selected[role] {
+			gomega.Expect(rolePods[role]).To(gomega.ContainElement(pod),
+				"%s profile selected pod %s, not a %s-role pod", role, pod, role)
+		}
+	}
+}
+
+// routerProfileSelections extracts the selected pod names per scheduling
+// profile from the router engine's "Request handled" log lines for reqID.
+func routerProfileSelections(nsName, logs, reqID string) map[string][]string {
 	selected := map[string][]string{}
 	for line := range strings.SplitSeq(logs, "\n") {
 		// Most lines are TRACE metrics records, so skip them before decoding.
@@ -505,26 +530,17 @@ func verifyRouterRoleSelection(nsName, logs, reqID string, rolePods map[string][
 			continue
 		}
 		for profile, ids := range record.ProfileEndpoints {
-			selected[profile] = append(selected[profile], ids...)
-		}
-	}
-	for _, role := range []string{"encode", "prefill", "decode"} {
-		if role == "encode" && !expectEncode {
-			gomega.Expect(selected[role]).To(gomega.BeEmpty(),
-				"the engine scheduled an encode request but the pipeline runs no encode step")
-			continue
-		}
-		gomega.Expect(selected[role]).NotTo(gomega.BeEmpty(), "no %s selection in the router's Request handled records", role)
-		for _, id := range selected[role] {
-			// Endpoint IDs are <namespace>/<pod>-rank-<n>.
-			pod := strings.TrimPrefix(id, nsName+"/")
-			if i := strings.LastIndex(pod, "-rank-"); i >= 0 {
-				pod = pod[:i]
+			for _, id := range ids {
+				// Endpoint IDs are <namespace>/<pod>-rank-<n>.
+				pod := strings.TrimPrefix(id, nsName+"/")
+				if i := strings.LastIndex(pod, "-rank-"); i >= 0 {
+					pod = pod[:i]
+				}
+				selected[profile] = append(selected[profile], pod)
 			}
-			gomega.Expect(rolePods[role]).To(gomega.ContainElement(pod),
-				"%s profile selected endpoint %s, not a %s-role pod", role, id, role)
 		}
 	}
+	return selected
 }
 
 // parseEnvoyProfileRoutes extracts the per-role pipeline requests from the Envoy access

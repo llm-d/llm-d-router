@@ -209,6 +209,14 @@ data:
           original_dst_lb_config:
             use_http_header: true
             http_header_name: x-gateway-destination-endpoint
+          # Match the downstream HTTP version so HTTP/1.1 pipeline calls stay on
+          # HTTP/1.1 and HTTP/2 gRPC calls reach workers over h2c.
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              use_downstream_protocol_config:
+                http_protocol_options: {}
+                http2_protocol_options: {}
         # Coordinator backend — TLS, resolved by Service DNS name. Serves
         # the default (no x-llm-d-epp-profile) route as the pipeline entry point.
         - name: coordinator
@@ -249,6 +257,14 @@ data:
               "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
               common_tls_context:
                 validation_context:
+          # Negotiate HTTP/2 or HTTP/1.1 over TLS via ALPN so gRPC passthrough
+          # calls use HTTP/2 alongside HTTP/1.1 requests.
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              auto_config:
+                http_protocol_options: {}
+                http2_protocol_options: {}
         # Single ext_proc cluster — the one EPP serving all three phases.
         - name: ext_proc_epd
           type: STRICT_DNS
