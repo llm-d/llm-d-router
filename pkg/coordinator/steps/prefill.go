@@ -455,7 +455,7 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 			"model":                         reqCtx.Model,
 			reqcommon.FieldKVTransferParams: kvParams,
 		}
-		if len(reqCtx.TokenIDs) == 0 {
+		if len(reqCtx.TokenIDs) == 0 && reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate {
 			copyGeneratePromptFields(body, reqCtx.Body)
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
@@ -492,6 +492,9 @@ func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipelin
 			body["features"] = features
 		}
 		if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate {
+			if features, ok := reqCtx.Body["features"]; ok {
+				body["features"] = features
+			}
 			copyGenerateContentParts(body, reqCtx.Body)
 		}
 		return nil
