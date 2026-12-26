@@ -1321,7 +1321,9 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 }
 
 // buildResponseHeaderMutations computes response header additions and removals
-// relative to the given inbound response header snapshot.
+// relative to the given inbound response header snapshot, which holds the last
+// value of a name that arrived more than once. A name that no plugin changed
+// gets no mutation, so all of its values reach the client.
 func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
 	set := make(map[string]string, 4)
 	set["x-went-into-resp-headers"] = "true"
@@ -1333,7 +1335,7 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 		respHeaders = s.Response.Headers
 	}
 	for key, value := range respHeaders {
-		if origVal, ok := inbound[key]; ok && origVal == value && !duplicates.Has(key) {
+		if origVal, ok := inbound[key]; ok && origVal == value {
 			continue
 		}
 		if key == reqcommon.PseudoHeaderStatus && synthesizedStatus != "" && value == synthesizedStatus && !duplicates.Has(key) {

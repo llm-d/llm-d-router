@@ -48,6 +48,11 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 	defer toolFields.report(r.Context())
 
+	// The decode-first attempt and the decode after prefill both wait for the
+	// decoder's response headers under the same timeout.
+	streaming, _ := body[reqcommon.FieldStream].(bool)
+	decodeCtx := withDecodeHeaderTimeout(r.Context(), s.decodeHeaderTimeoutFor(r, streaming))
+
 	// If "cache_hit_threshold" is present in the request, we try to decode first. The decode node must meet the cache hit threshold in order to execute.
 	// If the decode node is below the threshold, it won't process the request and return a "cache_threshold" finish reason. In that case,
 	// we fall back to P/D disaggregation: perform prefill and then decode.
@@ -57,7 +62,7 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	_, hasCacheHitThreshold := body[reqcommon.FieldCacheHitThreshold]
 	if encodeRan, _ := r.Context().Value(encodeRanKey).(bool); hasCacheHitThreshold && !encodeRan {
 		logger.V(logging.DEBUG).Info("cache_hit_threshold field found in the request, trying to decode first")
-		decodeReq := cloneRequestWithBody(r.Context(), r, original)
+		decodeReq := cloneRequestWithBody(decodeCtx, r, original)
 		attemptStart := time.Now()
 		attemptWriter, attemptStatus := captureResponseStatus(w)
 		attemptReturned := false
@@ -106,7 +111,7 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 		return
 	}
 
-	decodeReq := cloneRequestWithBody(r.Context(), r, decodeRequestBody)
+	decodeReq := cloneRequestWithBody(decodeCtx, r, decodeRequestBody)
 	decodeStart := time.Now()
 	decodeWriter, decodeStatus := captureResponseStatus(w)
 	decodeReturned := false
@@ -115,7 +120,6 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	// Decode loads the prompt blocks prefill stored, so its own counts report
 	// the loaded prompt as cached. The prefill counts are the ones that measured
 	// the prompt cache, as on the P2P connector and the coordinator.
-	streaming, _ := body[reqcommon.FieldStream].(bool)
 	rewriter, finalize := decodeResponseWriter(decodeWriter, cachedTokens, createdCacheTokens, streaming)
 	s.decoderProxy.ServeHTTP(rewriter, decodeReq)
 	// A failed flush is a failed write to the client, which the status writer
