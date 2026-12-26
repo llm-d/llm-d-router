@@ -82,7 +82,7 @@ func (p *panicPlugin) PreRequest(context.Context, *fwksched.InferenceRequest, *f
 }
 
 func (p *panicPlugin) RequestAbandoned(context.Context, *fwksched.InferenceRequest) {
-	p.hook(fwkrh.RequestAbandonedExtensionPoint)
+	p.hook(requestAbandonedExtensionPoint)
 }
 
 func (p *panicPlugin) ResponseHeader(context.Context, *fwksched.InferenceRequest, *fwkrh.Response, *fwkdl.EndpointMetadata) {
@@ -129,10 +129,17 @@ func handlePanicTestRequest(ctx context.Context, t *testing.T, director *Directo
 // serves the next one.
 func TestDirector_PluginPanicFailsRequest(t *testing.T) {
 	metrics.Register()
-	order := []string{fwkrh.RequestHeaderExtensionPoint, fwkrh.ScreenerExtensionPoint, fwkrh.AdmissionExtensionPoint, fwkrh.PreRequestExtensionPoint}
-	for i, extensionPoint := range order {
-		t.Run(extensionPoint, func(t *testing.T) {
+	// In the order in which the director calls them.
+	tests := []struct{ name, extensionPoint string }{
+		{name: "request_header", extensionPoint: fwkrh.RequestHeaderExtensionPoint},
+		{name: "screener", extensionPoint: fwkrh.ScreenerExtensionPoint},
+		{name: "admission", extensionPoint: fwkrh.AdmissionExtensionPoint},
+		{name: "pre_request", extensionPoint: fwkrh.PreRequestExtensionPoint},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
 			metrics.Reset()
+			extensionPoint := tc.extensionPoint
 			plugin := newPanicPlugin("boom", extensionPoint)
 			director, ctx := newSinglePodDirectorWith(t, &mockScheduler{scheduleResults: singlePodSchedulingResult()}, NewConfig().
 				WithRequestHeaderPlugins(plugin).WithScreeners(plugin).WithAdmissionPlugins(plugin).WithPreRequestPlugins(plugin))
@@ -142,14 +149,14 @@ func TestDirector_PluginPanicFailsRequest(t *testing.T) {
 			assert.Equal(t, errcommon.Internal, e.Code)
 			assert.Equal(t, extensionPoint+" plugin boom/panic panicked", e.Msg)
 			requirePluginPanics(t, map[string]float64{extensionPoint: 1})
-			for j, hook := range order {
+			for j, hook := range tests {
 				want := 1
 				if j > i {
 					want = 0
 				}
-				assert.Equal(t, want, plugin.calls[hook], hook)
+				assert.Equal(t, want, plugin.calls[hook.extensionPoint], hook.name)
 			}
-			assert.Equal(t, 1, plugin.calls[fwkrh.RequestAbandonedExtensionPoint])
+			assert.Equal(t, 1, plugin.calls[requestAbandonedExtensionPoint])
 
 			plugin.panicIn = ""
 			require.NoError(t, handlePanicTestRequest(ctx, t, director))
@@ -162,14 +169,41 @@ func TestDirector_PluginPanicFailsRequest(t *testing.T) {
 func TestDirector_RequestAbandonedPanic(t *testing.T) {
 	metrics.Register()
 	metrics.Reset()
-	boom, other := newPanicPlugin("boom", fwkrh.RequestAbandonedExtensionPoint), newPanicPlugin("other", "")
+	boom, other := newPanicPlugin("boom", requestAbandonedExtensionPoint), newPanicPlugin("other", "")
 	denied := errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "shed"}
 	director, ctx := newSinglePodDirectorWith(t, &mockScheduler{}, NewConfig().
 		WithRequestHeaderPlugins(boom, other).WithAdmissionPlugins(newMockAdmissionPlugin("deny", denied)))
 
 	require.Equal(t, denied, handlePanicTestRequest(ctx, t, director))
-	assert.Equal(t, 1, other.calls[fwkrh.RequestAbandonedExtensionPoint])
-	requirePluginPanics(t, map[string]float64{fwkrh.RequestAbandonedExtensionPoint: 1})
+	assert.Equal(t, 1, other.calls[requestAbandonedExtensionPoint])
+	requirePluginPanics(t, map[string]float64{requestAbandonedExtensionPoint: 1})
+}
+
+type immediateHeaderPanicPlugin struct{ *panicPlugin }
+
+func (p immediateHeaderPanicPlugin) ImmediateResponseHeader(_ context.Context, _ *fwksched.InferenceRequest,
+	headers map[string]string, _ *fwkdl.EndpointMetadata) {
+	p.hook(fwkrh.ResponseReceivedExtensionPoint)
+	headers["x-stamped-by"] = p.name
+}
+
+// A plugin that panics while it stamps the headers of an error response, here
+// the one for a panic in PreRequest, changes neither the error nor the headers
+// of the other plugins.
+func TestDirector_ImmediateResponseHeaderPanic(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	boom, other := newPanicPlugin("boom", fwkrh.ResponseReceivedExtensionPoint), newPanicPlugin("other", "")
+	director, ctx := newSinglePodDirectorWith(t, &mockScheduler{scheduleResults: singlePodSchedulingResult()}, NewConfig().
+		WithPreRequestPlugins(newPanicPlugin("boom", fwkrh.PreRequestExtensionPoint)).
+		WithResponseReceivedPlugins(immediateHeaderPanicPlugin{boom}, immediateHeaderPanicPlugin{other}))
+
+	var e errcommon.Error
+	require.ErrorAs(t, handlePanicTestRequest(ctx, t, director), &e)
+	assert.Equal(t, errcommon.Internal, e.Code)
+	assert.Equal(t, "PreRequest plugin boom/panic panicked", e.Msg)
+	assert.Equal(t, map[string]string{"x-stamped-by": "other"}, e.Headers)
+	requirePluginPanics(t, map[string]float64{fwkrh.PreRequestExtensionPoint: 1, fwkrh.ResponseReceivedExtensionPoint: 1})
 }
 
 // The response hooks have no error to return: the response goes on, the other
@@ -178,12 +212,16 @@ func TestDirector_RequestAbandonedPanic(t *testing.T) {
 func TestDirector_ResponsePluginPanic(t *testing.T) {
 	metrics.Register()
 	const chunks = 3
-	for extensionPoint, wantCalls := range map[string]int{
-		fwkrh.ResponseReceivedExtensionPoint:  1,
-		fwkrh.ResponseStreamingExtensionPoint: chunks + 1,
+	for _, tc := range []struct {
+		name, extensionPoint string
+		wantCalls            int
+	}{
+		{name: "response_header", extensionPoint: fwkrh.ResponseReceivedExtensionPoint, wantCalls: 1},
+		{name: "response_body", extensionPoint: fwkrh.ResponseStreamingExtensionPoint, wantCalls: chunks + 1},
 	} {
-		t.Run(extensionPoint, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			metrics.Reset()
+			extensionPoint, wantCalls := tc.extensionPoint, tc.wantCalls
 			boom, other := newPanicPlugin("boom", extensionPoint), newPanicPlugin("other", "")
 			director := NewDirectorWithConfig(nil, &mockScheduler{}, nil, nil, NewConfig().
 				WithResponseReceivedPlugins(boom, other).WithResponseStreamingPlugins(boom, other), "")

@@ -31,6 +31,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
+// requestAbandonedExtensionPoint labels the panics of RequestAbandoned, which
+// is an optional method of other hooks and no extension point of its own.
+const requestAbandonedExtensionPoint = "RequestAbandoned"
+
 // recoverHook is deferred around one plugin hook call. A panic in the hook is
 // logged with its stack and counted in plugin_panics_total. A hook that decides
 // on the request passes err, which then fails the request: to skip the plugin
@@ -83,6 +87,12 @@ func callResponseHeader(ctx context.Context, plugin fwkrh.ResponseHeaderProcesso
 	plugin.ResponseHeader(ctx, request, response, targetEndpoint)
 }
 
+func callImmediateResponseHeader(ctx context.Context, plugin fwkplugin.Plugin, processor fwkrh.ImmediateResponseHeaderProcessor,
+	request *fwksched.InferenceRequest, headers map[string]string, targetEndpoint *fwkdl.EndpointMetadata) {
+	defer recoverHook(ctx, fwkrh.ResponseReceivedExtensionPoint, plugin, nil)
+	processor.ImmediateResponseHeader(ctx, request, headers, targetEndpoint)
+}
+
 // callResponseBody runs for every chunk, so a plugin that keeps panicking is
 // counted every time but logged once per response.
 func callResponseBody(ctx context.Context, plugin fwkrh.ResponseBodyProcessor, scoped *scopedResponseStreamingPlugin,
@@ -104,6 +114,6 @@ func callResponseBody(ctx context.Context, plugin fwkrh.ResponseBodyProcessor, s
 
 func callRequestAbandoned(ctx context.Context, plugin fwkplugin.Plugin, abandoner fwkrh.RequestAbandoned,
 	request *fwksched.InferenceRequest) {
-	defer recoverHook(ctx, fwkrh.RequestAbandonedExtensionPoint, plugin, nil)
+	defer recoverHook(ctx, requestAbandonedExtensionPoint, plugin, nil)
 	abandoner.RequestAbandoned(ctx, request)
 }

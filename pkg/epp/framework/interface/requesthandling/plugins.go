@@ -35,7 +35,6 @@ const (
 	ResponseReceivedExtensionPoint  = "ResponseReceived"
 	ResponseStreamingExtensionPoint = "ResponseStreaming"
 	ResponseCompleteExtensionPoint  = "ResponseComplete"
-	RequestAbandonedExtensionPoint  = "RequestAbandoned"
 )
 
 // RequestHandlingDataProducerExtensionPoint names DataProducers that run in

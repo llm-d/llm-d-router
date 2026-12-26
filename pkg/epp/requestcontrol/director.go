@@ -1909,7 +1909,7 @@ func (d *Director) collectImmediateResponseHeaders(ctx context.Context, request 
 		}
 		// Violations dropped: ImmediateResponseHeader has no error return.
 		scopedRequest, _ := datalayer.ScopeRequest(logger, fwkrh.ResponseReceivedExtensionPoint, plugin, request)
-		processor.ImmediateResponseHeader(ctx, scopedRequest, headers, targetEndpoint)
+		callImmediateResponseHeader(ctx, plugin, processor, scopedRequest, headers, targetEndpoint)
 	}
 	if len(headers) == 0 {
 		return nil
