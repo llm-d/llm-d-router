@@ -48,9 +48,9 @@ func TestSGLangPrefillStreamFailureCancelsDecode(t *testing.T) {
 		{"prefill_error_after_decode_headers", `{"error":{"message":"prefill failed"}}`, 200, true},
 		{"bad_request", `{"error":{"code":400}}`, 400, false},
 		{"unprocessable", `{"error":{"code":422}}`, 422, false},
-		{"unavailable", `{"error":{"code":503}}`, 502, false},
+		{"unavailable", `{"error":{"code":503}}`, 503, false},
 		{"abort_400", `{"meta_info":{"finish_reason":{"type":"abort","status_code":400}}}`, 400, false},
-		{"abort_503", `{"meta_info":{"finish_reason":{"type":"abort","status_code":503}}}`, 502, false},
+		{"abort_503", `{"meta_info":{"finish_reason":{"type":"abort","status_code":503}}}`, 503, false},
 		{"abort_400_after_headers", `{"meta_info":{"finish_reason":{"type":"abort","status_code":400}}}`, 200, true},
 		{"abort_503_after_headers", `{"meta_info":{"finish_reason":{"type":"abort","status_code":503}}}`, 200, true},
 	} {

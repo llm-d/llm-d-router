@@ -1128,12 +1128,12 @@ func finishCommitted(ctx context.Context, logger logr.Logger, step string, reqCt
 // forwardUpstreamError relays an upstream 4xx/5xx response to the client with
 // its status and respBody, the body the caller read, matching what the
 // non-forced pass-through would stream; a 5xx with an empty body gets the
-// pass-through's 502 (see gateway.ErrEmptyServerError). It returns
+// pass-through's 502 or 503 (see gateway.ErrEmptyServerError). It returns
 // UpstreamStreamedError so the server records the failure without writing
 // another response.
 func forwardUpstreamError(logger logr.Logger, step string, reqCtx *pipeline.RequestContext, resp *http.Response, respBody []byte) error {
 	if resp.StatusCode >= http.StatusInternalServerError && len(respBody) == 0 {
-		writeGatewayError(logger, reqCtx.ResponseWriter, reqcommon.DetectAPIType(reqCtx.OriginalPath), reqCtx.RequestID)
+		writeGatewayError(logger, reqCtx.ResponseWriter, resp.StatusCode, reqcommon.DetectAPIType(reqCtx.OriginalPath), reqCtx.RequestID)
 		return &pipeline.UpstreamStreamedError{Step: step, StatusCode: resp.StatusCode}
 	}
 	contentType := resp.Header.Get(gateway.ContentTypeHeader)

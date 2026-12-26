@@ -426,17 +426,20 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 // classifyPipelineError maps a pipeline error to a client-facing status and
 // message. Invalid client input is 400. An upstream 4xx is forwarded with its
 // status and message (the request was the root cause). An upstream service that
-// cannot serve the request now (pipeline.ErrServiceUnavailable) is 503. Any other
-// upstream status, and every other error, is a 502 gateway fault.
+// answered 503, or that no connection could reach (pipeline.ErrServiceUnavailable),
+// is 503. Any other upstream status, and every other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
 		return http.StatusBadRequest, reqcommon.WithRequestID("bad request", requestID)
 	}
 	var upstream *pipeline.UpstreamError
-	if errors.Is(err, pipeline.ErrServiceUnavailable) && errors.As(err, &upstream) {
+	if !errors.As(err, &upstream) {
+		return http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)
+	}
+	if upstream.StatusCode == http.StatusServiceUnavailable || errors.Is(err, pipeline.ErrServiceUnavailable) {
 		return http.StatusServiceUnavailable, reqcommon.WithRequestID(upstream.Step+" service unavailable", requestID)
 	}
-	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
+	if upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
 		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
 	}
 	return http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)

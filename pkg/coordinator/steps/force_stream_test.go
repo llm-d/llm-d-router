@@ -1365,32 +1365,43 @@ func TestForceStream_UpstreamError_ForwardsVerbatim(t *testing.T) {
 }
 
 func TestForceStream_EmptyUpstream5xxAnswersAPIError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
+	for _, tc := range []struct {
+		message  string
+		upstream int
+		want     int
+	}{
+		{upstream: http.StatusInternalServerError, want: http.StatusBadGateway, message: "internal error"},
+		{upstream: http.StatusServiceUnavailable, want: http.StatusServiceUnavailable, message: "decode service unavailable"},
+	} {
+		t.Run(http.StatusText(tc.upstream), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.upstream)
+			}))
+			defer server.Close()
 
-	step, reg := newForceStreamStep(t, server.URL, "1GiB")
-	recorder := httptest.NewRecorder()
-	reqCtx := &pipeline.RequestContext{
-		RequestID:        "req-err",
-		OriginalPath:     reqcommon.PathChatCompletions,
-		Model:            "llama-3",
-		KVTransferParams: map[string]any{},
-		Body: map[string]any{
-			"model": "llama-3", "stream": false, "max_tokens": 16,
-			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
-		},
-		ResponseWriter: recorder,
+			step, reg := newForceStreamStep(t, server.URL, "1GiB")
+			recorder := httptest.NewRecorder()
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-err",
+				OriginalPath:     reqcommon.PathChatCompletions,
+				Model:            "llama-3",
+				KVTransferParams: map[string]any{},
+				Body: map[string]any{
+					"model": "llama-3", "stream": false, "max_tokens": 16,
+					"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+				},
+				ResponseWriter: recorder,
+			}
+
+			err := step.Execute(t.Context(), reqCtx)
+			var streamed *pipeline.UpstreamStreamedError
+			require.ErrorAs(t, err, &streamed)
+			require.Equal(t, tc.upstream, streamed.StatusCode)
+			require.Equal(t, tc.want, recorder.Code)
+			require.JSONEq(t, fmt.Sprintf(`{"error":{"message":"%s (request_id: req-err)","type":"server_error","code":%d}}`, tc.message, tc.want), recorder.Body.String())
+			require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorUpstream), 1e-9)
+		})
 	}
-
-	err := step.Execute(t.Context(), reqCtx)
-	var streamed *pipeline.UpstreamStreamedError
-	require.ErrorAs(t, err, &streamed)
-	require.Equal(t, http.StatusInternalServerError, streamed.StatusCode)
-	require.Equal(t, http.StatusBadGateway, recorder.Code)
-	require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-err)","type":"server_error","code":502}}`, recorder.Body.String())
-	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorUpstream), 1e-9)
 }
 
 func TestForceStream_TransportError(t *testing.T) {

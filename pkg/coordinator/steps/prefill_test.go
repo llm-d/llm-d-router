@@ -1289,7 +1289,6 @@ func TestPrefillStep_GatewayError(t *testing.T) {
 
 			err := newPrefillOnlyPipeline(t, gwClient, tt.maxReruns).Execute(rerunTestContext(t), reqCtx)
 
-			require.ErrorIs(t, err, pipeline.ErrServiceUnavailable)
 			var upstream *pipeline.UpstreamError
 			require.ErrorAs(t, err, &upstream)
 			require.Equal(t, http.StatusServiceUnavailable, upstream.StatusCode)

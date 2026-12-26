@@ -264,13 +264,31 @@ func TestHandleInference_Upstream5xxMapsTo502(t *testing.T) {
 }
 
 func TestHandleInference_ServiceUnavailableMapsTo503(t *testing.T) {
-	stepErr := fmt.Errorf("render request failed: %w: %w: dial tcp: connection refused",
-		pipeline.ErrServiceUnavailable, &pipeline.UpstreamError{Step: "render"})
-	rec := postInferenceWithRequestID(t, newTestServer(stepErr), "req-1")
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want 503", rec.Code)
+	tests := []struct {
+		name    string
+		stepErr error
+		want    string
+	}{
+		{
+			name: "unreachable",
+			stepErr: fmt.Errorf("render request failed: %w: %w: dial tcp: connection refused",
+				pipeline.ErrServiceUnavailable, &pipeline.UpstreamError{Step: "render"}),
+			want: `{"error":{"message":"render service unavailable (request_id: req-1)","type":"server_error","code":503}}`,
+		},
+		{
+			name: "answered_503",
+			stepErr: fmt.Errorf("wrapped: %w",
+				&pipeline.UpstreamError{Step: "encode", StatusCode: http.StatusServiceUnavailable, Body: "10.0.0.7 is draining"}),
+			want: `{"error":{"message":"encode service unavailable (request_id: req-1)","type":"server_error","code":503}}`,
+		},
 	}
-	require.JSONEq(t, `{"error":{"message":"render service unavailable (request_id: req-1)","type":"server_error","code":503}}`, rec.Body.String())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := postInferenceWithRequestID(t, newTestServer(tt.stepErr), "req-1")
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+			require.JSONEq(t, tt.want, rec.Body.String())
+		})
+	}
 }
 
 func TestHandleInference_SuccessMapsTo200(t *testing.T) {
@@ -1088,7 +1106,7 @@ func TestHandleInference_AbortedRequestAccounting(t *testing.T) {
 			name:       "upstream answered 503 before the client left",
 			returns:    &pipeline.UpstreamError{Step: "decode", StatusCode: http.StatusServiceUnavailable},
 			wantCode:   coordmetrics.ErrorCodeUpstream5xx,
-			wantStatus: http.StatusBadGateway,
+			wantStatus: http.StatusServiceUnavailable,
 		},
 	}
 	for _, tc := range cases {

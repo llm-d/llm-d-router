@@ -2100,7 +2100,7 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 		})
 	}
 
-	// 4. Upstream gRPC status -> HTTP status mapping (4xx preserved, 5xx -> 502).
+	// 4. Upstream gRPC status -> HTTP status mapping (4xx and 503 preserved, other 5xx -> 502).
 	statusCases := []struct {
 		model    string
 		wantHTTP int
@@ -2108,7 +2108,7 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 		{model: "rate-limited", wantHTTP: http.StatusTooManyRequests},
 		{model: "not-found", wantHTTP: http.StatusNotFound},
 		{model: "deadline", wantHTTP: http.StatusBadGateway},
-		{model: "unavailable", wantHTTP: http.StatusBadGateway},
+		{model: "unavailable", wantHTTP: http.StatusServiceUnavailable},
 	}
 	for _, tc := range statusCases {
 		st, _ := postJSON(`{"model":"` + tc.model + `","token_ids":[1]}`)
