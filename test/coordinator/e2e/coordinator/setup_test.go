@@ -301,14 +301,18 @@ func renameEPPConfigVolume(docs []string, cmName string) []string {
 }
 
 // addEPPArgs adds --enable-endpoints-api for waitForWorkerRoles. Agentgateway
-// uses plaintext gRPC and also needs --secure-serving=false. Requiring the
-// anchor to match once prevents a manifest change from silently omitting or
-// duplicating the flags.
+// uses plaintext gRPC and also needs --secure-serving=false. Envoy health
+// checks the EPP over gRPC on its ext_proc port, which answers only with
+// --health-checking, as the charts set it. Requiring the anchor to match once
+// prevents a manifest change from silently omitting or duplicating the flags.
 func addEPPArgs(docs []string) []string {
 	const anchor = "        - --allow-experimental-plugins=true\n"
 	args := anchor + "        - --enable-endpoints-api\n"
-	if gatewayKind == gatewayAgentgateway {
+	switch gatewayKind {
+	case gatewayAgentgateway:
 		args += "        - --secure-serving=false\n"
+	case gatewayEnvoy:
+		args += "        - --health-checking\n"
 	}
 	out := make([]string, len(docs))
 	matches := 0
