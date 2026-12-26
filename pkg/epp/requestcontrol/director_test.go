@@ -896,6 +896,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 		initialTargetModelName  string // Initial target model in the reqCtx.
 		parser                  fwkrh.Parser
 		wantErrCode             string          // Expected errcommon code string
+		wantUsage               *UsageRecord    // Zero-charge record written before a response body.
 		wantDroppedReason       string          // If non-empty, expected x-llm-d-request-dropped-reason header on the error
 		wantReqCtx              *RequestContext // Fields to check in the returned RequestContext
 		targetModelName         string          // Expected model name after target model resolution
@@ -2249,6 +2250,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 			inferenceObjectiveName:  objectiveNameSheddable,
 			mockAdmissionController: &mockAdmissionController{admitErr: errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "simulated admission rejection"}},
 			wantErrCode:             errcommon.ResourceExhausted,
+			wantUsage:               &UsageRecord{Outcome: UsageOutcomeShed},
 			wantSource:              tracing.AttributionSourceDefault,
 		},
 		{
@@ -2256,6 +2258,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 			reqBodyMap:              map[string]any{"prompt": "p"},
 			mockAdmissionController: &mockAdmissionController{admitErr: nil},
 			wantErrCode:             errcommon.BadRequest,
+			wantUsage:               &UsageRecord{Outcome: UsageOutcomeError},
 			wantSource:              tracing.AttributionSourceDefault,
 		},
 		{
@@ -2727,6 +2730,14 @@ func TestDirector_HandleRequest(t *testing.T) {
 						if test.wantDroppedReason != "" {
 							assert.Equal(t, test.wantDroppedReason, e.Headers[errcommon.RequestDroppedReasonHeaderKey], "drop-reason header mismatch")
 						}
+					}
+					if test.wantUsage != nil {
+						require.NotNil(t, returnedReqCtx)
+						wantUsage := *test.wantUsage
+						wantUsage.RequestID = reqCtx.Request.Headers[reqcommon.RequestIDHeaderKey]
+						assert.Equal(t, &wantUsage, returnedReqCtx.UsageRecord)
+						assert.True(t, returnedReqCtx.UsageRecord.Complete(), "an explicit zero is complete")
+						assert.Zero(t, returnedReqCtx.UsageRecord.PromptTokens, "the picker does not estimate tokens from the prompt")
 					}
 					return
 				}

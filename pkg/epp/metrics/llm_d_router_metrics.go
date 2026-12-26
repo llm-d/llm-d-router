@@ -73,6 +73,15 @@ var (
 		[]string{"source", "inference_pool"},
 	)
 
+	llmdUsageRecordsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "usage_records_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of usage records by outcome and whether the token counts are complete.", compbasemetrics.ALPHA),
+		},
+		[]string{"fairness_id", "outcome", "complete"},
+	)
+
 	llmdRequestOutcomeCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

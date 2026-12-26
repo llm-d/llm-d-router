@@ -257,6 +257,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	var untypedDenier string
 	defer func() {
 		if err != nil {
+			NoteTerminalUsage(reqCtx, err)
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			if admitting && span.IsRecording() {
