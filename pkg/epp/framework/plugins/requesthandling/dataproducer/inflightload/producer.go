@@ -753,7 +753,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		// match-length and the input length are in the same units; fall back to
 		// the (estimated) input tokens otherwise.
 		// Only the primary profile's endpoint receives the client's request.
-		tokens := p.estimateRequestTokens(endpoint, request, inputTokens, skipsCache && profileName == result.PrimaryProfileName)
+		tokens, uncachedInput, haveUncached := p.estimateRequestTokensAndUncached(endpoint, request, inputTokens, skipsCache && profileName == result.PrimaryProfileName)
 
 		tokenCounter, localPreAdd := p.tokenTracker.add(eid, tokens)
 		pendingCounter := p.pendingTracker.inc(eid)
@@ -813,12 +813,15 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 			if request.Body != nil && request.Body.MaxOutputTokens != nil {
 				outputCap = *request.Body.MaxOutputTokens
 			}
+			if !haveUncached {
+				uncachedInput = p.scaledUncachedInputTokens(endpoint, request, inputTokens)
+			}
 			growthKey := kvGrowthKey(eid)
 			// Write does not evict the entry it replaces, so a redispatch to the same endpoint
 			// would leave the earlier entry counted until the pod is deleted.
 			p.PluginState.DeleteKey(request.RequestID, growthKey)
 			p.PluginState.Write(request.RequestID, growthKey, p.kvGrowth.add(eid,
-				p.scaledUncachedInputTokens(endpoint, request, inputTokens), outputCap, requestedSequences(request)))
+				uncachedInput, outputCap, requestedSequences(request)))
 		}
 	}
 	if stamp != "" && tracked {
@@ -845,18 +848,29 @@ func (p *InFlightLoadProducer) scaledUncachedInputTokens(endpoint fwksched.Endpo
 // Encode and prefill-only workers keep the prefix cache discount even when
 // the client's request skips cache reads.
 func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache bool) int64 {
+	tokens, _, _ := p.estimateRequestTokensAndUncached(endpoint, request, inputTokens, skipsCache)
+	return tokens
+}
+
+// estimateRequestTokensAndUncached returns the tokens added to endpoint along
+// with the scaled uncached prompt count and whether it was computed (false when
+// the endpoint recomputes the whole prompt without reading prefix cache).
+func (p *InFlightLoadProducer) estimateRequestTokensAndUncached(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache bool) (int64, int64, bool) {
 	prefillOnly := endpointHasPrefillOnlyRole(endpoint)
 	recomputesPrompt := skipsCache && !prefillOnly && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
-	var adjustedInput int64
+	var adjustedInput, uncachedInput int64
+	var haveUncached bool
 	if recomputesPrompt {
 		adjustedInput = scalePromptTokens(nonNeg(inputTokens), requestPromptTokenScale(request))
 	} else {
-		adjustedInput = p.scaledUncachedInputTokens(endpoint, request, inputTokens)
+		uncachedInput = p.scaledUncachedInputTokens(endpoint, request, inputTokens)
+		haveUncached = true
+		adjustedInput = uncachedInput
 	}
 
 	// Embeddings bypass separate prefill, so even a decode pod processes the input.
 	if request != nil && request.Body != nil && request.Body.Embeddings != nil {
-		return adjustedInput
+		return adjustedInput, uncachedInput, haveUncached
 	}
 
 	// In P/D disaggregation the load is role-specific:
@@ -867,7 +881,7 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 	//   monolithic / combined -> input + estimated output (existing behavior, no P/D split)
 	// The split is derived from the pod-role label and only activates with known roles.
 	if prefillOnly {
-		return adjustedInput
+		return adjustedInput, uncachedInput, haveUncached
 	}
 
 	if p.addEstimatedOutputTokens {
@@ -876,11 +890,11 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 		// which warns once when that happens with this option enabled).
 		output := p.tokenEstimator.EstimateOutputFromRequest(request)
 		if endpointHasDecodeOnlyRole(endpoint) && !recomputesPrompt {
-			return output
+			return output, uncachedInput, haveUncached
 		}
-		return adjustedInput + output
+		return adjustedInput + output, uncachedInput, haveUncached
 	}
-	return adjustedInput
+	return adjustedInput, uncachedInput, haveUncached
 }
 
 func requestSkipsPrefixCache(request *fwksched.InferenceRequest) bool {

@@ -22,7 +22,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
 	"github.com/stretchr/testify/assert"
@@ -216,6 +218,18 @@ func TestPromptScaleCalibrator_WarmupConvergenceBoundsAndWeighting(t *testing.T)
 		}
 		assert.InDelta(t, 2.5, cal.scale(), 0.05)
 	})
+}
+
+func TestPromptScaleCalibrator_PublishedSeparatedFromMutex(t *testing.T) {
+	var cal promptScaleCalibrator
+	writerEnd := max(
+		unsafe.Offsetof(cal.mu)+unsafe.Sizeof(cal.mu),
+		unsafe.Offsetof(cal.avgRaw)+unsafe.Sizeof(cal.avgRaw),
+		unsafe.Offsetof(cal.avgActual)+unsafe.Sizeof(cal.avgActual),
+		unsafe.Offsetof(cal.samples)+unsafe.Sizeof(cal.samples),
+	)
+	assert.GreaterOrEqual(t, unsafe.Offsetof(cal.published), writerEnd+64,
+		"published atomic should sit at least 64 bytes past mutex-guarded fields to avoid false sharing on 64-byte lines")
 }
 
 func TestCalibratingPlugin_NoOscillationAndResponsePhaseView(t *testing.T) {
@@ -1121,5 +1135,43 @@ func BenchmarkCalibratingPlugin_ResponseBodyIntermediateChunk(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		cp.ResponseBody(ctx, req, chunk, nil)
+	}
+}
+
+func BenchmarkPromptScaleCalibrator_ParallelScaleWithSteadyObserve(b *testing.B) {
+	cal := newPromptScaleCalibrator()
+	for range calibrationWindow {
+		cal.observe(100, 200)
+	}
+
+	var stopped atomic.Bool
+	var wg sync.WaitGroup
+	stopWriter := sync.OnceFunc(func() {
+		stopped.Store(true)
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stopped.Load() {
+			cal.observe(100, 200)
+		}
+	}()
+	b.Cleanup(stopWriter)
+
+	var mismatch atomic.Bool
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if cal.scale() != 2.0 {
+				mismatch.Store(true)
+			}
+		}
+	})
+	b.StopTimer()
+	stopWriter()
+	if mismatch.Load() {
+		b.Fatal("unexpected scale during steady-state observe")
 	}
 }
