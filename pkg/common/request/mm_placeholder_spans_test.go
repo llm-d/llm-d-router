@@ -99,6 +99,13 @@ func TestFormatMMPlaceholderSpansRejects(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+	for _, span := range []MMPlaceholderSpan{
+		{CollapsedOffset: -1, ExpandedLength: 2, Modality: ModalityImage, Hash: "abc"},
+		{CollapsedOffset: 0, ExpandedLength: 0, Modality: ModalityImage, Hash: "abc"},
+	} {
+		_, err := FormatMMPlaceholderSpans([]MMPlaceholderSpan{span}, 100)
+		require.EqualError(t, err, "span 0: offset must be non-negative and length at least 1")
+	}
 }
 
 func TestParseMMPlaceholderSpansRejects(t *testing.T) {

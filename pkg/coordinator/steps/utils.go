@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/go-logr/logr"
 
@@ -84,16 +85,35 @@ const maxMMPlaceholderSpansBytes = 32 << 10
 // gateway client signs that. Without the header the EPP routes on the collapsed
 // prompt, so spans that do not fit are left out and the other metadata stays.
 func setMMPlaceholderSpans(logger logr.Logger, gwClient *gateway.Client, headers map[string]string, spans []reqcommon.MMPlaceholderSpan) {
-	value, err := reqcommon.FormatMMPlaceholderSpans(spans, maxMMPlaceholderSpansBytes)
-	if err == nil && gwClient.SignsRoutingHeaders() {
-		signed := url.Values{reqcommon.MMPlaceholderSpansHeaderKey: {value}}.Encode()
-		if routing := headers[reqcommon.TrustedRoutingAuthHeaderKey]; routing != "" {
-			signed = routing + "&" + signed
+	signing := gwClient.SignsRoutingHeaders()
+	routing := ""
+	prefixLen := 0
+	maxValueLen := maxMMPlaceholderSpansBytes
+	if signing {
+		routing = headers[reqcommon.TrustedRoutingAuthHeaderKey]
+		prefixLen = len(reqcommon.MMPlaceholderSpansHeaderKey) + 1
+		if routing != "" {
+			prefixLen += len(routing) + 1
 		}
-		if size := len(value) + len(signed); size > maxMMPlaceholderSpansBytes {
+		// The proof repeats the value, and escaping never makes it shorter.
+		maxValueLen = (maxMMPlaceholderSpansBytes - prefixLen) / 2
+	}
+	value, err := reqcommon.FormatMMPlaceholderSpans(spans, maxValueLen)
+	if err == nil && signing {
+		signedLen := prefixLen + queryEscapedLen(value)
+		if size := len(value) + signedLen; size > maxMMPlaceholderSpansBytes {
 			err = fmt.Errorf("%d spans need %d bytes with the routing proof, more than %d", len(spans), size, maxMMPlaceholderSpansBytes)
 		} else {
-			headers[reqcommon.TrustedRoutingAuthHeaderKey] = signed
+			var signed strings.Builder
+			signed.Grow(signedLen)
+			if routing != "" {
+				signed.WriteString(routing)
+				signed.WriteByte('&')
+			}
+			signed.WriteString(reqcommon.MMPlaceholderSpansHeaderKey)
+			signed.WriteByte('=')
+			signed.WriteString(url.QueryEscape(value))
+			headers[reqcommon.TrustedRoutingAuthHeaderKey] = signed.String()
 		}
 	}
 	if err != nil {
@@ -101,6 +121,20 @@ func setMMPlaceholderSpans(logger logr.Logger, gwClient *gateway.Client, headers
 		return
 	}
 	headers[reqcommon.MMPlaceholderSpansHeaderKey] = value
+}
+
+// queryEscapedLen returns the length of url.QueryEscape(s) without allocating it.
+func queryEscapedLen(s string) int {
+	n := len(s)
+	for i := range len(s) {
+		c := s[i]
+		unescaped := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' || c == ' '
+		if !unescaped {
+			n += 2
+		}
+	}
+	return n
 }
 
 // checkStatus returns a pipeline.UpstreamError tagged with step when the status

@@ -402,6 +402,13 @@ func TestSetMMPlaceholderSpans(t *testing.T) {
 	}
 }
 
+func TestQueryEscapedLen(t *testing.T) {
+	for b := range 256 {
+		s := string([]byte{byte(b)})
+		require.Len(t, url.QueryEscape(s), queryEscapedLen(s), "byte %#x", b)
+	}
+}
+
 // A renderer without the mm_payload field returns the tensors anyway, and the
 // request keeps the features path.
 func TestRenderStep_RendererIgnoringMMPayloadKeepsFeatures(t *testing.T) {

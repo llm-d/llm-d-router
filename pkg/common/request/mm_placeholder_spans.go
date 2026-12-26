@@ -51,13 +51,16 @@ type MMPlaceholderSpan struct {
 
 // FormatMMPlaceholderSpans encodes spans as the header value: comma-separated
 // collapsed_offset:expanded_length:modality:hash entries in prompt order. It
-// rejects an empty modality or hash, one with a separator, and a hash that HTTP
-// would not deliver unchanged: one that ends in a space or tab, which readers
-// trim, or holds a control character. A value longer than maxBytes is rejected
-// before anything is allocated for it.
+// rejects a negative offset, a length below 1, an empty modality or hash, one
+// with a separator, and a hash that HTTP would not deliver unchanged: one that
+// ends in a space or tab, which readers trim, or holds a control character. A
+// value longer than maxBytes is rejected before anything is allocated for it.
 func FormatMMPlaceholderSpans(spans []MMPlaceholderSpan, maxBytes int) (string, error) {
 	size := max(len(spans)-1, 0) // commas
 	for i, s := range spans {
+		if s.CollapsedOffset < 0 || s.ExpandedLength < 1 {
+			return "", fmt.Errorf("span %d: offset must be non-negative and length at least 1", i)
+		}
 		size += 3 + decimalLen(s.CollapsedOffset) + decimalLen(s.ExpandedLength) + len(s.Modality) + len(s.Hash)
 		if size > maxBytes {
 			return "", fmt.Errorf("%d spans need more than %d bytes", len(spans), maxBytes)

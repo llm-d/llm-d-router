@@ -22,8 +22,10 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
+	"weak"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,6 +41,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout"
 )
@@ -215,13 +218,40 @@ func TestDirectorHandleRequestPlaceholderSpansWithoutScreeners(t *testing.T) {
 	}
 }
 
-// Both proofs of a request read one digest until the body is replaced.
-func TestRequestRawBodyDigest(t *testing.T) {
-	request := &Request{RawBody: []byte("wire body")}
-	digest := request.rawBodyDigest()
-	assert.Same(t, digest, request.rawBodyDigest())
-	request.RawBody = []byte("wire body")
-	assert.NotSame(t, digest, request.rawBodyDigest())
+// The session drops RawBody long before it ends, and the proofs verified over
+// that body must not keep its bytes in memory.
+func TestDirectorHandleRequestReleasesRawBody(t *testing.T) {
+	const profile = "prefill"
+	const spans = "0:2:image:h-img"
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{make([]byte, 32)}, 0)
+	require.NoError(t, err)
+	director, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	director.requestControlPlugins.WithTrustedCallerAuth(auth)
+
+	// Only the Request outlives the call.
+	handle := func() (*Request, weak.Pointer[byte]) {
+		body := []byte(`{"model":"m","prompt":"p","kv_transfer_params":{"do_remote_decode":true}}`)
+		routing := url.Values{reqcommon.MMPlaceholderSpansHeaderKey: {spans}}
+		request := &Request{ID: "release", RawBody: body, Headers: map[string]string{
+			reqcommon.RequestIDHeaderKey:          "release",
+			":path":                               "/v1/completions",
+			reqcommon.EPPProfileHeaderKey:         profile,
+			reqcommon.TrustedCallerAuthHeaderKey:  auth.Sign(profile, body),
+			reqcommon.TrustedRoutingAuthHeaderKey: auth.SignRoutingHeaders(profile, routing.Encode(), body),
+			reqcommon.MMPlaceholderSpansHeaderKey: spans,
+		}}
+		reqCtx := &RequestContext{Request: request, Parser: openai.NewOpenAIParser()}
+		parsed, err := reqCtx.Parser.ParseRequest(ctx, body, request.Headers)
+		require.NoError(t, err)
+		_, err = director.HandleRequest(ctx, reqCtx, parsed.Body)
+		require.NoError(t, err)
+		return request, weak.Make(&body[0])
+	}
+	request, body := handle()
+	request.RawBody = nil
+	runtime.GC()
+	assert.Nil(t, body.Value())
+	runtime.KeepAlive(request)
 }
 
 func TestConfigAddPluginsCollectsScreeners(t *testing.T) {
