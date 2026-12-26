@@ -188,9 +188,10 @@ func (c *sseChoice) hasContent() bool {
 // instead (lossyFrame), and both take the pass-through, which preserves it.
 type sseReassembler struct {
 	shape sseShape
-	// maxChoices caps how many choice indices fold, matching the client's declared
-	// n so an upstream reporting more choices than reserved cannot grow memory past
-	// the reservation; a choice past it marks the reply lossy. Zero means no cap.
+	// maxChoices caps how many choice indices fold, matching the choices the
+	// request asks for (see forcedChoiceCount) so an upstream reporting more
+	// choices than reserved cannot grow memory past the reservation; a choice past
+	// it marks the reply lossy. Zero means no cap.
 	maxChoices int
 
 	id                string
@@ -430,8 +431,8 @@ func (r *sseReassembler) choice(index int) *sseChoice {
 // foldChoice appends one streamed choice fragment to its accumulator. An absent
 // or null index defaults to 0 so a single-choice stream that omits it still folds
 // into one choice. An index that is not a non-negative integer is dropped; one at
-// or beyond the declared n is not stored either, so surplus choices cannot grow
-// the choice map past the reservation, but it marks the reply lossy.
+// or beyond maxChoices is not stored either, so surplus choices cannot grow the
+// choice map past the reservation, but it marks the reply lossy.
 func (r *sseReassembler) foldChoice(choice map[string]any) {
 	index := 0
 	if v := choice[reqcommon.FieldIndex]; v != nil {
@@ -442,10 +443,9 @@ func (r *sseReassembler) foldChoice(choice map[string]any) {
 		index = n
 	}
 	if r.maxChoices > 0 && index >= r.maxChoices {
-		// A choice past the declared n is not stored, so it cannot grow memory past
-		// the reservation, but it is part of the reply: vLLM numbers completions
-		// choices output.index + prompt_idx*n, so a prompt list streams indices past
-		// n. Dropping it would return a 200 missing a choice, so the reply is lossy.
+		// A choice past maxChoices is not stored, so it cannot grow memory past the
+		// reservation, but it is part of the reply. Dropping it would return a 200
+		// missing a choice, so the reply is lossy.
 		r.lossyFrame = true
 		return
 	}

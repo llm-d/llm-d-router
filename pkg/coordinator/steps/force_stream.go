@@ -325,7 +325,32 @@ func parseForceStreamPerRequest(sizeStr string, budgetMax int64) (int64, error) 
 func (b *forceStreamBudget) estimateReservation(reqCtx *pipeline.RequestContext) (int64, bool) {
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
 	tokenLimit, ok := reqcommon.OutputTokenLimit(reqCtx.Body, apiType)
-	return b.reservationFor(int64(reqcommon.OutputChoiceCount(reqCtx.Body, apiType)), int64(tokenLimit), ok)
+	return b.reservationFor(int64(forcedChoiceCount(reqCtx.Body, apiType)), int64(tokenLimit), ok)
+}
+
+// forcedChoiceCount is how many choices the forced reply carries: n for each
+// prompt. vLLM streams a /v1/completions prompt list ([]string or [][]int) as
+// one choice per prompt and n, indexed output.index + prompt_idx*n. The count
+// saturates at math.MaxInt, which the reservation refuses.
+func forcedChoiceCount(body map[string]any, apiType reqcommon.APIType) int {
+	n := reqcommon.OutputChoiceCount(body, apiType)
+	if apiType != reqcommon.APITypeCompletions {
+		return n
+	}
+	prompts, ok := body[reqcommon.FieldPrompt].([]any)
+	if !ok || len(prompts) < 2 {
+		return n
+	}
+	switch prompts[0].(type) {
+	case string, []any:
+	default:
+		// A flat token-id list is one prompt.
+		return n
+	}
+	if n > math.MaxInt/len(prompts) {
+		return math.MaxInt
+	}
+	return n * len(prompts)
 }
 
 // estimateVLLMReservation is estimateReservation for a vLLM gRPC request, whose
@@ -465,7 +490,7 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	// cannot disagree (see holdsOneFrame).
 	incremental := delivery == forceStreamDeliveryIncremental
 	if incremental {
-		n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
+		n := forcedChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
 		if incremental = holdsOneFrame(shape, n); incremental {
 			// The reply sends its first content as it folds and a frame at a time after
 			// that, so it holds at most one frame of content whatever its token limit.
@@ -609,7 +634,7 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 		return forwardUpstreamError(logger, leg.step, reqCtx, resp, respBody)
 	}
 
-	n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
+	n := forcedChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
 	reassembler := newSSEReassembler(shape, n)
 	upstreamHeader := resp.Header
 	var reply *incrementalReply

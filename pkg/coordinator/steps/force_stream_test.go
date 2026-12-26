@@ -1179,16 +1179,20 @@ func TestEstimateReservation_NoTokenLimitGuardsN(t *testing.T) {
 	limit := (int64(256<<10) - forceStreamBaseOverheadBytes) / forceStreamPerChoiceOverheadBytes
 	for _, tc := range []struct {
 		name   string
+		prompt any
 		n      any
 		wantOK bool
 	}{
-		{"n absent", nil, true},
-		{"n at the limit", float64(limit), true},
-		{"n past the limit", float64(limit + 1), false},
-		{"huge n", float64(100000000), false},
+		{"n absent", "hi", nil, true},
+		{"n at the limit", "hi", float64(limit), true},
+		{"n past the limit", "hi", float64(limit + 1), false},
+		{"huge n", "hi", float64(100000000), false},
+		{"token ids at the limit", []any{float64(1), float64(2)}, float64(limit), true},
+		{"prompt list past the limit", []any{"a", "b"}, float64(limit/2 + 1), false},
+		{"prompt list with huge n", []any{"a", "b", "c"}, float64(1 << 62), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := map[string]any{"prompt": "hi"}
+			body := map[string]any{"prompt": tc.prompt}
 			if tc.n != nil {
 				body["n"] = tc.n
 			}
@@ -4200,6 +4204,9 @@ func TestForceStreamDelivery_Reservation(t *testing.T) {
 		`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"A"}},{"index":1,"delta":{"role":"assistant","content":"B"}}]}`,
 		`{"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"},{"index":1,"delta":{},"finish_reason":"stop"}]}`,
 		"[DONE]")
+	text := sse(
+		`{"id":"c","object":"text_completion","model":"m","choices":[{"index":0,"text":"A","finish_reason":"stop"}]}`,
+		"[DONE]")
 	messages := sse(
 		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","usage":{"input_tokens":3,"output_tokens":0}}}`,
 		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`,
@@ -4235,6 +4242,12 @@ func TestForceStreamDelivery_Reservation(t *testing.T) {
 			frameHold, coordmetrics.ForceStreamResultForced},
 		{"incremental_multiple_choices", forceStreamDeliveryIncremental, reqcommon.PathChatCompletions, chatBody(map[string]any{"max_tokens": 16, "n": 2}), chatN2,
 			2*(16*forceStreamBytesPerToken+forceStreamPerChoiceOverheadBytes) + forceStreamBaseOverheadBytes, coordmetrics.ForceStreamResultForced},
+		{"incremental_prompt_list", forceStreamDeliveryIncremental, reqcommon.PathCompletions,
+			map[string]any{"model": "m", "stream": false, "max_tokens": 16, "prompt": []any{"a", "b"}}, textPromptList,
+			2*(16*forceStreamBytesPerToken+forceStreamPerChoiceOverheadBytes) + forceStreamBaseOverheadBytes, coordmetrics.ForceStreamResultForced},
+		{"incremental_token_id_prompt", forceStreamDeliveryIncremental, reqcommon.PathCompletions,
+			map[string]any{"model": "m", "stream": false, "max_tokens": 16, "prompt": []any{float64(1), float64(2)}}, text,
+			16*forceStreamBytesPerToken + forceStreamPerChoiceOverheadBytes + forceStreamBaseOverheadBytes, coordmetrics.ForceStreamResultForced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := prometheus.NewRegistry()
@@ -4269,6 +4282,76 @@ func TestForceStreamDelivery_Reservation(t *testing.T) {
 			require.NoError(t, step.Execute(t.Context(), reqCtx))
 			require.Equal(t, tc.wantReserved, reserved.Load(), "bytes reserved while the upstream served the request")
 			require.InDelta(t, 1.0, forceStreamCount(t, reg, tc.wantResult), 1e-9)
+		})
+	}
+}
+
+// textPromptList is vLLM's stream for a /v1/completions prompt list of two
+// prompts with n 1: one choice per prompt, indexed by prompt, interleaved.
+var textPromptList = sse(
+	`{"id":"c","object":"text_completion","model":"m","choices":[{"index":0,"text":"A1"}]}`,
+	`{"id":"c","object":"text_completion","model":"m","choices":[{"index":1,"text":"B1"}]}`,
+	`{"id":"c","object":"text_completion","model":"m","choices":[{"index":1,"text":"B2","finish_reason":"length"}]}`,
+	`{"id":"c","object":"text_completion","model":"m","choices":[{"index":0,"text":"A2","finish_reason":"length"}]}`,
+	`{"id":"c","object":"text_completion","model":"m","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8}}`,
+	"[DONE]")
+
+// TestForceStreamDelivery_CompletionsPromptList verifies a /v1/completions
+// prompt list is forced as one choice for each prompt and n: both deliveries
+// write every choice, in index order, from one upstream call.
+func TestForceStreamDelivery_CompletionsPromptList(t *testing.T) {
+	textFrame := func(index int, text, finish string) string {
+		choice := map[string]any{"index": index, "text": text}
+		if finish != "" {
+			choice["finish_reason"] = finish
+		}
+		frame, err := json.Marshal(map[string]any{"id": "c", "object": "text_completion", "model": "m", "choices": []any{choice}})
+		require.NoError(t, err)
+		return string(frame)
+	}
+	for _, tc := range []struct {
+		name      string
+		body      map[string]any
+		stream    string
+		wantTexts []string
+	}{
+		{
+			name:      "string_prompts",
+			body:      map[string]any{"model": "m", "stream": false, "max_tokens": 2, "prompt": []any{"a", "b"}},
+			stream:    textPromptList,
+			wantTexts: []string{"A1A2", "B1B2"},
+		},
+		{
+			name: "token_id_prompts_n_2",
+			body: map[string]any{"model": "m", "stream": false, "max_tokens": 1, "n": 2,
+				"prompt": []any{[]any{float64(1), float64(2)}, []any{float64(3)}}},
+			stream: sse(
+				textFrame(2, "C", "length"),
+				textFrame(0, "A", "length"),
+				textFrame(3, "D", "length"),
+				textFrame(1, "B", "length"),
+				"[DONE]"),
+			wantTexts: []string{"A", "B", "C", "D"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buffered := runDelivery(t, forceStreamDeliveryBuffered, reqcommon.PathCompletions, tc.body, tc.stream)
+			incremental := runDelivery(t, forceStreamDeliveryIncremental, reqcommon.PathCompletions, tc.body, tc.stream)
+			requireSameOutcome(t, coordmetrics.ForceStreamResultForced, buffered, incremental)
+			require.EqualValues(t, 1, buffered.calls)
+
+			var reply struct {
+				Choices []struct {
+					Index int    `json:"index"`
+					Text  string `json:"text"`
+				} `json:"choices"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(buffered.body), &reply))
+			require.Len(t, reply.Choices, len(tc.wantTexts))
+			for i, want := range tc.wantTexts {
+				require.Equal(t, i, reply.Choices[i].Index)
+				require.Equal(t, want, reply.Choices[i].Text)
+			}
 		})
 	}
 }
