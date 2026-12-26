@@ -531,16 +531,23 @@ pipeline:
         # an RFC1918 private range (10/8, 172.16/12, 192.168/16). Loopback,
         # link-local (including the 169.254.169.254 cloud metadata endpoint),
         # CGNAT, and unique-local addresses stay blocked regardless. Enable
-        # only when media origins are inside the cluster network.
+        # only when media origins are inside the cluster network. This does
+        # not waive the allowed_domains requirement for proxied downloads.
         # Default false.
         # allow_private_networks: false
 
         # allowed_domains restricts downloads to an explicit set of hostnames.
-        # When omitted or empty, any host that passes the IP checks above is
-        # allowed. This is an ADDITIONAL filter, not a replacement: a host in
-        # this list is still subject to the IP blocks, so listing "localhost"
-        # or an internal hostname does NOT make it reachable unless the
-        # resolved IP is also permitted (see allow_private_networks).
+        # Entries match exact hostnames case-insensitively; wildcard entries
+        # such as *.example.com are accepted as literal strings at startup and
+        # do not match subdomains.
+        # For direct and NO_PROXY downloads guarded by dialControl, omitting or
+        # leaving this empty allows any host that passes the IP checks above.
+        # For proxied downloads (HTTP_PROXY / HTTPS_PROXY), a non-empty
+        # allowed_domains list is required and is not waived by
+        # allow_private_networks: true. This is an ADDITIONAL filter, not a
+        # replacement: a host in this list is still subject to the IP blocks, so
+        # listing "localhost" or an internal hostname does NOT make it reachable
+        # unless the resolved IP is also permitted (see allow_private_networks).
         #
         # An empty entry is refused at startup, as for the content-type
         # allowlists above: the list would be non-empty and match no host, so

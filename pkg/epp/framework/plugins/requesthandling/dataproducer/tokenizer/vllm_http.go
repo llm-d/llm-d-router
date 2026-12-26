@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -594,7 +595,17 @@ func renderOnlyBudget(path string, payload []byte) ([]byte, error) {
 // omitMMKwargsFields carries both spellings of the vLLM render option. vLLM v0.32 reads
 // return_mm_kwargs; versions with vllm-project/vllm#61427 read mm_payload, which takes precedence
 // over return_mm_kwargs. A version without a field ignores it.
-var omitMMKwargsFields = []byte(`"return_mm_kwargs":false,"mm_payload":"none"`)
+const (
+	omitMMKwargsFields          = `"return_mm_kwargs":false,"mm_payload":"none"`
+	maxOmitMMKwargsPayloadBytes = math.MaxInt - len(omitMMKwargsFields) - 1
+)
+
+func omitMMKwargsCap(payloadLen int) (int, error) {
+	if payloadLen < 0 || payloadLen > maxOmitMMKwargsPayloadBytes {
+		return 0, fmt.Errorf("render payload too large: %d bytes", payloadLen)
+	}
+	return payloadLen + len(omitMMKwargsFields) + 1, nil
+}
 
 // omitMMKwargs adds omitMMKwargsFields before the closing brace of the render copy of a JSON
 // object. It splices instead of decoding, because the body can carry megabytes of base64 images.
@@ -605,7 +616,11 @@ func omitMMKwargs(payload []byte) ([]byte, error) {
 	if end < 0 || len(head) == 0 || head[0] != '{' || len(bytes.TrimSpace(payload[end+1:])) != 0 {
 		return nil, errors.New("render payload is not a JSON object")
 	}
-	out := make([]byte, 0, len(payload)+len(omitMMKwargsFields)+1)
+	capSize, err := omitMMKwargsCap(len(payload))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, capSize)
 	out = append(out, payload[:end]...)
 	if head[len(head)-1] != '{' {
 		out = append(out, ',')
