@@ -234,7 +234,7 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 }
 
 // decodeHeaderTimeoutFor returns how long the decoder has to send the response
-// headers of the decode request that follows the completed prefill of r, or 0
+// headers of a decode request for r that does not run alongside prefill, or 0
 // when they are not bounded. A streaming OpenAI-compatible server sends its
 // headers when it accepts a request, before its engine produces a token, so
 // headers that do not arrive mean a hung decoder. A non-streaming server sends
