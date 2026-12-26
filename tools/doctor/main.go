@@ -25,6 +25,16 @@ limitations under the License.
 // rates the router predicted and the engines reported. It replays one
 // scheduling profile, since each profile picks from its own endpoints; a
 // capture with several profiles, such as prefill and decode, needs --profile.
+//
+//	doctor compare A.ndjson B.ndjson
+//
+// compare checks that two routers made the same decisions, for example the
+// Coordinator with Envoy and an EPP against cmd/router. Send both the same
+// requests, one at a time, in front of the same endpoints. It pairs the
+// decisions of each profile in order and compares the prompt blocks, the
+// candidates, the picked endpoint and the predicted cached tokens. It exits
+// with an error when a pair differs. Pickers break ties at random, so use a
+// configuration whose scores do not tie.
 package main
 
 import (
@@ -42,7 +52,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
-const usage = "usage: doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]"
+const usage = `usage: doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]
+       doctor compare A.ndjson B.ndjson`
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
@@ -52,6 +63,18 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
+	if len(args) == 3 && args[0] == "compare" {
+		a, err := readRecords(args[1:2])
+		if err != nil {
+			return err
+		}
+		b, err := readRecords(args[2:])
+		if err != nil {
+			return err
+		}
+		rows, differences := compareCaptures(a, b)
+		return writeComparison(out, rows, differences)
+	}
 	if len(args) == 0 || args[0] != "analyze" {
 		return errors.New(usage)
 	}

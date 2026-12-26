@@ -114,6 +114,47 @@ func TestRunAnalyzeReplaysOneProfile(t *testing.T) {
 	require.ErrorContains(t, err, `no record of scheduling profile "encode"`)
 }
 
+func TestRunCompare(t *testing.T) {
+	decision := func(sec int, profile, id, endpoint string, candidates []string, predicted int, hashes ...uint64) capture.Record {
+		r := record(sec, endpoint, candidates, hashes...)
+		r.Profile, r.RequestID, r.PredictedCachedTokens = profile, id, ptr(predicted)
+		return r
+	}
+	envoy := writeCapture(t,
+		decision(0, "prefill", "a1", "p1", []string{"p1", "p2"}, 0, 1, 2),
+		decision(1, "decode", "a1", "d1", []string{"d1"}, 0, 1, 2),
+		decision(2, "prefill", "a2", "p1", []string{"p1", "p2"}, 8, 1, 2))
+	// The same decisions under other request IDs, with the candidates in another order.
+	same := writeCapture(t,
+		decision(5, "decode", "b1", "d1", []string{"d1"}, 0, 1, 2),
+		decision(7, "prefill", "b2", "p1", []string{"p2", "p1"}, 8, 1, 2),
+		decision(4, "prefill", "b1", "p1", []string{"p2", "p1"}, 0, 1, 2))
+	other := writeCapture(t,
+		decision(0, "prefill", "c1", "p2", []string{"p2"}, 0, 1, 2),
+		decision(2, "prefill", "c2", "p1", []string{"p1", "p2"}, 0, 1, 3))
+
+	var out bytes.Buffer
+	require.NoError(t, run([]string{"compare", envoy, same}, &out))
+	require.Equal(t, []string{
+		"profile  decisions  same prompt  same candidates  same endpoint  same predicted cached tokens",
+		"decode   1 | 1      1            1                1              1",
+		"prefill  2 | 2      2            2                2              2",
+		"",
+	}, strings.Split(out.String(), "\n"))
+
+	out.Reset()
+	require.ErrorContains(t, run([]string{"compare", envoy, other}, &out), "differ in 4 places")
+	require.Equal(t, []string{
+		"decode   1 | 0      0            0                0              0",
+		"prefill  2 | 2      1            0                0              1",
+		"decode: 1 decisions | 0",
+		"prefill 1 (a1 | c1): candidates [p1 p2] | [p2]",
+		"prefill 1 (a1 | c1): endpoint p1 | p2",
+		"prefill 2 (a2 | c2): prompt blocks differ, counts 2 | 2",
+		"",
+	}, strings.Split(out.String(), "\n")[1:])
+}
+
 func TestRunUsageErrors(t *testing.T) {
 	path := writeCapture(t, record(0, "e1", both, 1))
 	for name, args := range map[string][]string{
@@ -121,6 +162,7 @@ func TestRunUsageErrors(t *testing.T) {
 		"unknown command": {"replay", path},
 		"no files":        {"analyze", "--fleet-kv-blocks", "8"},
 		"no capacity":     {"analyze", path},
+		"one capture":     {"compare", path},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Error(t, run(args, &bytes.Buffer{}))
