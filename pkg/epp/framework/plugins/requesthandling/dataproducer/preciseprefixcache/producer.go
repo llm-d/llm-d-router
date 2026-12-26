@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -58,10 +59,12 @@ type PluginConfig struct {
 	// KVEventsSourceRef names the kv-events-source whose decoded batches this
 	// producer indexes in place of its own subscriptions. kvEventsConfig is
 	// rejected alongside it: the source owns the transport.
-	KVEventsSourceRef    string                        `json:"kvEventsSourceRef,omitempty" pluginRef:""`
-	TokenProcessorConfig *kvblock.TokenProcessorConfig `json:"tokenProcessorConfig"`
-	IndexerConfig        *kvcache.Config               `json:"indexerConfig"`
-	KVEventsConfig       *kvevents.Config              `json:"kvEventsConfig"`
+	KVEventsSourceRef string `json:"kvEventsSourceRef,omitempty" pluginRef:""`
+	// SharedCPUEventsSourceRef names the separate node pool event source.
+	SharedCPUEventsSourceRef string                        `json:"sharedCPUEventsSourceRef,omitempty" pluginRef:""`
+	TokenProcessorConfig     *kvblock.TokenProcessorConfig `json:"tokenProcessorConfig"`
+	IndexerConfig            *kvcache.Config               `json:"indexerConfig"`
+	KVEventsConfig           *kvevents.Config              `json:"kvEventsConfig"`
 	// SpeculativeIndexing hints the request's blocks as held by the selected
 	// endpoint(s) immediately after a routing decision, so the next
 	// same-prefix request matches them without waiting for engine
@@ -143,10 +146,12 @@ type Producer struct {
 	// sharedEvents is the index consumer bound to the kv-events-source named
 	// by kvEventsSourceRef; nil when the producer subscribes on its own.
 	sharedEvents *kvevents.Pool
+	poolEvents   *kvevents.Pool
+	sharedCPU    *srckvevents.SharedCPU
 }
 
 // ConfigParser decodes the plugin parameters over their defaults. The loader
-// uses it to order this producer after the plugin kvEventsSourceRef names.
+// uses the source references to instantiate both event sources first.
 func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	indexerConfig, err := kvcache.NewDefaultConfig()
 	if err != nil {
@@ -212,14 +217,36 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 		}
 	}
 
+	var pools *srckvevents.SharedCPU
+	if ref := parameters.SharedCPUEventsSourceRef; ref != "" {
+		if source == nil {
+			cfg := parameters.KVEventsConfig
+			if cfg == nil || !cfg.DiscoverPods || cfg.PodDiscoveryConfig == nil || cfg.ZMQEndpoint != "" {
+				return nil, errors.New("sharedCPUEventsSourceRef requires per-endpoint engine discovery")
+			}
+		}
+		if pools, err = plugin.PluginByType[*srckvevents.SharedCPU](handle, ref); err != nil {
+			return nil, fmt.Errorf("sharedCPUEventsSourceRef: %w", err)
+		}
+	}
 	p, err := New(handle.Context(), name, parameters)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
+	}
+	if pools != nil && parameters.SpeculativeIndexing && pools.MinLoadTokens() > p.blockSizeTokens {
+		return nil, errors.New("speculativeIndexing requires a shared CPU minimum load of at most one router block")
 	}
 	if source != nil {
 		if err := source.AddConsumer(p.TypedName(), p.sharedEvents); err != nil {
 			return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
 		}
+	}
+	if pools != nil {
+		err = pools.AddConsumer(p.TypedName(), p.poolEvents, p.blockSizeTokens)
+		if err != nil {
+			return nil, fmt.Errorf("bind shared CPU source: %w", err)
+		}
+		p.sharedCPU = pools
 	}
 	if p.speculative != nil && p.speculativeLifecycleRelease {
 		return &speculativeLifecycleReleaser{Producer: p}, nil
@@ -336,6 +363,9 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		seedDecode:                  config.SeedDecodeWhenDisaggregated,
 		blockSizeTokens:             tokenProcessor.BlockSize(),
 		subscriberCtx:               ctx,
+	}
+	if config.SharedCPUEventsSourceRef != "" {
+		producer.poolEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
 	}
 	if subscribersManager != nil {
 		producer.subscribersManager = subscribersManager
@@ -655,8 +685,37 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
 	perPromptServable []int, format kvblock.CacheFormat,
 ) (formatMatchAggregate, error) {
-	blockSizeTokens := format.BlockSize
 	endpointSet := extractEndpointSet(endpoints)
+	if p.sharedCPU != nil && format.BlockSize == p.blockSizeTokens && !format.Bigram && !format.MaskMMTokens &&
+		request.Body.TokenizedRequest.CacheSalt == "" && !hasLabeledMMFeatures(request) {
+		version := p.sharedCPU.Version()
+		var readers map[string]kvcache.SharedCPUReader
+		for _, ep := range endpoints {
+			if reader, ok := p.sharedCPU.Reader(ep.endpoint.GetMetadata(), request.TargetModel, format.BlockSize); ok {
+				if readers == nil {
+					readers = make(map[string]kvcache.SharedCPUReader)
+				}
+				readers[ep.podID] = reader
+			}
+		}
+		if len(readers) > 0 {
+			agg, err := p.matchPrompts(ctx, span, request, endpointSet, readers, perPromptKeys, perPromptMMContent, perPromptServable, format)
+			if err != nil || version == p.sharedCPU.Version() {
+				return agg, err
+			}
+			// A reset or detach invalidates the reader snapshot. Recompute
+			// private hits for the format so tail-only scoring stays consistent.
+		}
+	}
+	return p.matchPrompts(ctx, span, request, endpointSet, nil, perPromptKeys, perPromptMMContent, perPromptServable, format)
+}
+
+func (p *Producer) matchPrompts(ctx context.Context, span trace.Span,
+	request *scheduling.InferenceRequest, endpointSet sets.Set[string], readers map[string]kvcache.SharedCPUReader,
+	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
+	perPromptServable []int, format kvblock.CacheFormat,
+) (formatMatchAggregate, error) {
+	blockSizeTokens := format.BlockSize
 
 	// A multi-prompt request scores as the sum of its prompts' matches. The
 	// first prompt's result is the aggregate, so single-prompt requests copy
@@ -666,13 +725,16 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 	// pod.
 	var agg formatMatchAggregate
 	for i, blockKeys := range perPromptKeys {
-		// Match only the blocks the engine can serve; the total still counts
-		// every block of the prompt.
 		agg.totalBlocks += len(blockKeys)
 		var promptMatches map[string]kvcache.PodMatch
-		if servable := blockKeys[:perPromptServable[i]]; len(servable) > 0 {
+		if servable := perPromptServable[i]; servable > 0 {
 			var err error
-			promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, servable, endpointSet)
+			if len(readers) > 0 {
+				// The last key can complete a CPU chunk even when it cannot score.
+				promptMatches, err = p.kvCacheIndexer.MatchBlockKeysWithSharedCPU(ctx, blockKeys, servable, endpointSet, readers)
+			} else {
+				promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, blockKeys[:servable], endpointSet)
+			}
 			if err != nil {
 				span.SetStatus(codes.Error, err.Error())
 				return agg, fmt.Errorf("failed to match block keys: %w", err)

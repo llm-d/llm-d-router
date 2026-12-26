@@ -146,11 +146,25 @@ func Factory(name string, parameters *json.Decoder, handle plugin.Handle) (plugi
 }
 
 func New(ctx context.Context, name string, cfg *events.Config, opts ...Option) (*Source, error) {
+	s := &Source{typedName: plugin.TypedName{Type: PluginType, Name: name}, ctx: ctx, config: cfg}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if err := s.start(s); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Source) start(consumer events.EventConsumer, opts ...events.SubscriberOption) error {
+	ctx, cfg := s.ctx, s.config
 	if cfg == nil || !cfg.DiscoverPods || cfg.PodDiscoveryConfig == nil || cfg.ZMQEndpoint != "" {
-		return nil, errors.New("kv-events-source requires per-endpoint pod discovery without a global zmqEndpoint")
+		return fmt.Errorf("%s requires per-endpoint pod discovery without a global zmqEndpoint", s.typedName.Type)
 	}
 	if cfg.PodDiscoveryConfig.SocketPort <= 0 {
-		return nil, fmt.Errorf("kv-events-source socketPort must be positive, got %d", cfg.PodDiscoveryConfig.SocketPort)
+		return fmt.Errorf("%s socketPort must be positive, got %d", s.typedName.Type, cfg.PodDiscoveryConfig.SocketPort)
 	}
 	//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
 	if port := cfg.PodDiscoveryConfig.ReplaySocketPort; port > 0 {
@@ -160,30 +174,25 @@ func New(ctx context.Context, name string, cfg *events.Config, opts ...Option) (
 	}
 	selector, err := labels.Parse(cfg.PodDiscoveryConfig.PodLabelSelector)
 	if err != nil {
-		return nil, fmt.Errorf("parse pod label selector: %w", err)
+		return fmt.Errorf("parse pod label selector: %w", err)
 	}
 	adapter, err := engineadapter.NewAdapter(cfg.EngineType)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	s := &Source{typedName: plugin.TypedName{Type: PluginType, Name: name}, ctx: ctx, config: cfg, selector: selector}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
-	s.pool, err = events.NewConsumerPool(cfg, adapter, s)
+	s.selector = selector
+	s.pool, err = events.NewConsumerPool(cfg, adapter, consumer)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	s.subscribers = events.NewSubscriberManager(s.pool)
+	s.subscribers = events.NewSubscriberManager(s.pool, opts...)
 	s.pool.Start(ctx)
 	go func() {
 		<-ctx.Done()
 		s.subscribers.Shutdown(ctx)
 		s.pool.Shutdown(ctx)
 	}()
-	return s, nil
+	return nil
 }
 
 func (s *Source) TypedName() plugin.TypedName { return s.typedName }
@@ -211,10 +220,14 @@ func (s *Source) StampSessionID() bool {
 
 // RegisterDependencies subscribes the source to endpoint lifecycle events.
 func (s *Source) RegisterDependencies(r fwkdl.Registrar) error {
+	return s.register(r, s)
+}
+
+func (s *Source) register(r fwkdl.Registrar, extractor fwkdl.EndpointExtractor) error {
 	return r.Register(fwkdl.PendingRegistration{
 		Owner:      s.typedName,
 		SourceType: sourcenotifications.EndpointNotificationSourceType,
-		Extractor:  s,
+		Extractor:  extractor,
 		DefaultSource: sourcenotifications.NewEndpointDataSource(
 			sourcenotifications.EndpointNotificationSourceType, sourcenotifications.EndpointNotificationSourceType),
 	})
@@ -266,9 +279,7 @@ func (s *Source) DumpState() (json.RawMessage, error) {
 	})
 }
 
-// Extract opens a subscriber for an endpoint that matches the selector and
-// removes it when the endpoint is deleted or stops matching.
-func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
+func (s *Source) sealConsumers() {
 	// Consumers run under the read lock, so only the first event takes the
 	// write lock.
 	s.mu.RLock()
@@ -279,6 +290,12 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 		s.started = true
 		s.mu.Unlock()
 	}
+}
+
+// Extract opens a subscriber for an endpoint that matches the selector and
+// removes it when the endpoint is deleted or stops matching.
+func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
+	s.sealConsumers()
 	meta := event.Endpoint.GetMetadata()
 	if meta == nil || meta.ID.Name == "" {
 		return nil
