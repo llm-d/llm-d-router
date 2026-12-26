@@ -104,6 +104,7 @@ type Processor struct {
 	registry             contracts.FlowRegistry
 	registryBackground   contracts.FlowRegistryBackground
 	saturationDetector   flowcontrol.SaturationDetector
+	poolSnapshotter      contracts.PoolLoadSnapshotter
 	burstDrain           bool
 	requiredStages       []string
 	endpointCandidates   contracts.EndpointCandidates
@@ -153,6 +154,15 @@ type Processor struct {
 	// loop reads it to pick the next dispatch timer interval; see idleDispatchInterval.
 	// Only accessed from the Run goroutine.
 	queued bool
+
+	// Run keeps filtering enabled from the first checked admission until
+	// all queues drain, including removals by the concurrent cleanup sweep.
+	eligibleBand    eligibleBandAccessor
+	hasCheckedItems bool
+	stepSeq         uint64
+	stepPool        []fwkdl.Endpoint
+	stepPoolSnap    any
+	stepCeiling     float64
 
 	// Run deletes a global utilization series only when its limit disappears.
 	globalRequestsRecorded bool
@@ -219,6 +229,8 @@ func NewProcessor(
 		reclamation:          reclamation,
 		drain:                newDrainEstimator(),
 	}
+	p.poolSnapshotter, _ = saturationDetector.(contracts.PoolLoadSnapshotter)
+	p.eligibleBand.init(p.allowItem)
 	// Seeded so readers never handle a nil sample. The pool reads as non-empty until the first dispatch cycle observes
 	// otherwise, which keeps a request that arrives before that cycle on the saturation budget.
 	p.regime.Store(&regimeSample{})
@@ -492,6 +504,13 @@ func (p *Processor) enqueue(item *FlowItem) {
 		return
 	}
 	queued = true
+	if item.check != nil {
+		p.hasCheckedItems = true
+		// Bound speculative preparation to one drain burst across the pool.
+		if prep, ok := item.check.(contracts.DispatchPreparer); ok && !regime.empty && stats.Global.Len < maxDispatchesPerTick {
+			prep.Prepare()
+		}
+	}
 	p.logger.V(logutil.TRACE).Info("Item enqueued.",
 		"flowKey", key, "requestID", req.ID())
 }
@@ -736,7 +755,13 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 
 	priorities := p.registry.AllOrderedPriorityLevels()
 	defer func() {
+		p.eligibleBand.reset()
+		p.stepPool = nil
+		p.stepPoolSnap = nil
 		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
+		if !p.queued {
+			p.hasCheckedItems = false
+		}
 	}()
 	ceilings := p.ceilingsBuffer(len(priorities))
 	p.usageLimitPolicy.ComputeLimit(ctx, saturation, priorities, ceilings)
@@ -759,6 +784,8 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		Ceilings:   ceilings,
 	}, order)
 
+	filterEligible := p.hasCheckedItems
+	snapshotBuilt := false
 	for _, i := range order {
 		priority := priorities[i]
 		// Gating is per band, so a gated band is skipped wherever it is ranked rather than ending the cycle.
@@ -774,7 +801,25 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			continue
 		}
 
-		item, err := p.selectItem(ctx, originalBand)
+		band := originalBand
+		if filterEligible {
+			if !snapshotBuilt {
+				p.stepPool = pool
+				if p.poolSnapshotter != nil {
+					p.stepPoolSnap = p.poolSnapshotter.BuildPoolLoadSnapshot(pool)
+				}
+				snapshotBuilt = true
+			}
+			// Each ceiling needs its own cache key. Zero marks an unchecked item.
+			p.stepSeq++
+			if p.stepSeq == 0 {
+				p.stepSeq = 1
+			}
+			p.stepCeiling = ceilings[i]
+			p.eligibleBand.bind(originalBand)
+			band = &p.eligibleBand
+		}
+		item, err := p.selectItem(ctx, band)
 		if err != nil {
 			p.logger.Error(err, "Failed to select item, skipping priority band for this cycle",
 				"priority", priority)
@@ -782,6 +827,10 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		}
 		if item == nil {
 			continue
+		}
+		// A cleanup sweep between Pick and Peek can expose a different request.
+		if filterEligible && !p.allowItem(item) {
+			return dispatchStepProgressed
 		}
 
 		// --- Dispatch ---
@@ -887,6 +936,23 @@ func (p *Processor) partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, dec
 	return prefill, decode
 }
 
+// allowItem lets dispatchItem clear finalized requests without waiting for
+// the next cleanup sweep, even when their checks would hold the flow.
+func (p *Processor) allowItem(item flowcontrol.QueueItemAccessor) bool {
+	fi, ok := item.(*FlowItem)
+	if !ok || fi == nil || fi.check == nil {
+		return true
+	}
+	if fi.FinalState() != nil || fi.allowedStep.Load() == p.stepSeq {
+		return true
+	}
+	if !fi.check.CanDispatch(p.stepPool, p.stepPoolSnap, p.stepCeiling) {
+		return false
+	}
+	fi.allowedStep.Store(p.stepSeq)
+	return true
+}
+
 // selectItem applies the configured fairness and ordering policies to select a single item.
 func (p *Processor) selectItem(
 	ctx context.Context,
@@ -943,6 +1009,9 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 
 	reservationTracker, tracksReservations := p.saturationDetector.(flowcontrol.DispatchReservationTracker)
 	reserved := tracksReservations && reservationTracker.ReserveDispatch(req.ID())
+	if reserved && removedItem.check != nil {
+		removedItem.check.Reserved(req.ID())
+	}
 	p.logger.V(logutil.TRACE).Info("Item dispatched.", "flowKey", req.FlowKey(), "requestID", req.ID())
 	removedItem.FinalizeWithError(nil)
 	if outcome := removedItem.FinalState().Outcome; outcome != types.QueueOutcomeDispatched {
