@@ -109,7 +109,7 @@ func TestLoadConfig_ExampleFile(t *testing.T) {
 
 	assert.Equal(t, "kv-nixl", cfg.coordinator.Pipeline.KVConnector)
 	assert.Equal(t, "/config/default-plugins.yaml", cfg.engine.ConfigFile)
-	assert.True(t, cfg.engine.AllowExperimentalPlugins)
+	assert.False(t, cfg.engine.AllowExperimentalPlugins)
 	assert.Equal(t, "app=my-model-server", cfg.engine.EndpointSelector.String())
 	assert.Equal(t, []int{8000}, cfg.engine.EndpointTargetPorts)
 

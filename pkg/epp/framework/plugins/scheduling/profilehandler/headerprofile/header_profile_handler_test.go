@@ -817,3 +817,34 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 		}
 	})
 }
+
+// BenchmarkHeaderProfileHandler measures every call the EPP makes to the handler
+// for one prefill request of the coordinator: the two Pick rounds of the
+// scheduler, ProcessResults, and the ResponseHeader that reports the prefill pod.
+func BenchmarkHeaderProfileHandler(b *testing.B) {
+	ctx := b.Context()
+	handler := NewHeaderProfileHandler("", "").WithPrefillProfile("prefill")
+	profiles := map[string]fwksched.SchedulerProfile{
+		"encode":  &fakeSchedulerProfile{},
+		"prefill": &fakeSchedulerProfile{},
+		"decode":  &fakeSchedulerProfile{},
+	}
+	results := map[string]*fwksched.ProfileRunResult{"prefill": {}}
+	request := &fwksched.InferenceRequest{Headers: map[string]string{reqcommon.EPPProfileHeaderKey: "prefill"}}
+	response := &fwkrh.Response{Headers: map[string]string{}}
+	target := &fwkdl.EndpointMetadata{Address: "10.0.0.7", Port: "8000"}
+	b.ReportAllocs()
+	for b.Loop() {
+		handler.Pick(ctx, request, profiles, nil)
+		handler.Pick(ctx, request, profiles, results)
+		result, err := handler.ProcessResults(ctx, request, results)
+		if err != nil {
+			b.Fatal(err)
+		}
+		request.SchedulingResult = result
+		handler.ResponseHeader(ctx, request, response, target)
+	}
+	if got := response.Headers[routing.PrefillEndpointHeader]; got != "10.0.0.7:8000" {
+		b.Fatalf("Expected the prefill pod in the response, got %q", got)
+	}
+}

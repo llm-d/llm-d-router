@@ -115,9 +115,8 @@ epp:
   # feature_gates: []
 
   # allow_experimental_plugins lets the config use plugins with Alpha
-  # stability. The default is false. The disaggregated mode needs true, because
-  # header-profile-handler has Alpha stability.
-  allow_experimental_plugins: true
+  # stability.
+  # allow_experimental_plugins: false
 
   # The engine takes the worker pods from an InferencePool (pool_name) or from
   # a label selector (endpoint_selector with endpoint_target_ports).
