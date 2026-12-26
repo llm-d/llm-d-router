@@ -205,15 +205,19 @@ func (p *Producer) ResponseBody(
 
 // targetEncodeEndpoints returns the endpoints that computed and hold the
 // encoder cache for the request. In disaggregated serving the encode profile
-// selects those pods; its target is recorded rather than the primary (decode)
-// profile's, whose pod does not hold the encoder cache. In aggregated serving
-// no encode profile runs and the primary profile's pod both encodes and serves.
+// selects those pods, or the prefill profile when no encode stage ran; its
+// target is recorded rather than the primary (decode) profile's, whose pod does
+// not hold the encoder cache. In aggregated serving neither profile runs and
+// the primary profile's pod both encodes and serves.
 func (p *Producer) targetEncodeEndpoints(ctx context.Context, schedulingResult *scheduling.SchedulingResult) []scheduling.Endpoint {
 	if schedulingResult == nil || schedulingResult.ProfileResults == nil {
 		return nil
 	}
 	profileName := experimentalDefaultEncodeProfile
 	if result := schedulingResult.ProfileResults[profileName]; result == nil {
+		if prefill := schedulingResult.PrefillProfile().FirstEndpoint(); prefill != nil {
+			return []scheduling.Endpoint{prefill}
+		}
 		log.FromContext(ctx).V(logging.DEBUG).Info("Encode profile result missing, falling back to primary profile",
 			"encodeProfile", profileName, "primaryProfile", schedulingResult.PrimaryProfileName)
 		profileName = schedulingResult.PrimaryProfileName

@@ -279,30 +279,71 @@ func TestProduceMatchesMultiplePodsAndPreRequestUpdatesPlacement(t *testing.T) {
 }
 
 func TestPreRequestRecordsEncodeEndpointInDisaggregatedMode(t *testing.T) {
-	producer := newTestProducer(t, nil, nil)
 	encodePod := k8stypes.NamespacedName{Namespace: "default", Name: "encode-pod"}
+	prefillPod := k8stypes.NamespacedName{Namespace: "default", Name: "prefill-pod"}
+	unusedPrefillPod := k8stypes.NamespacedName{Namespace: "default", Name: "unused-prefill-pod"}
 	decodePod := k8stypes.NamespacedName{Namespace: "default", Name: "decode-pod"}
 
-	request := requestWithHashes("req-1", map[string]int{"hash-a": 1})
-
-	require.NoError(t, producer.Produce(context.Background(), request,
-		[]scheduling.Endpoint{newEndpoint(encodePod), newEndpoint(decodePod)}))
-
-	result := &scheduling.SchedulingResult{
-		PrimaryProfileName: "decode",
-		ProfileResults: map[string]*scheduling.ProfileRunResult{
-			"decode": {TargetEndpoints: []scheduling.Endpoint{newEndpoint(decodePod)}},
-			"encode": {TargetEndpoints: []scheduling.Endpoint{newEndpoint(encodePod)}},
+	tests := []struct {
+		name     string
+		profiles map[string][]k8stypes.NamespacedName
+		want     k8stypes.NamespacedName
+	}{
+		{
+			name:     "encode_decode",
+			profiles: map[string][]k8stypes.NamespacedName{"encode": {encodePod}, "decode": {decodePod}},
+			want:     encodePod,
+		},
+		{
+			name:     "encode_prefill_decode",
+			profiles: map[string][]k8stypes.NamespacedName{"encode": {encodePod}, "prefill": {prefillPod}, "decode": {decodePod}},
+			want:     encodePod,
+		},
+		{
+			name:     "prefill_decode",
+			profiles: map[string][]k8stypes.NamespacedName{"prefill": {prefillPod}, "decode": {decodePod}},
+			want:     prefillPod,
+		},
+		{
+			name:     "several_prefill_endpoints",
+			profiles: map[string][]k8stypes.NamespacedName{"prefill": {prefillPod, unusedPrefillPod}, "decode": {decodePod}},
+			want:     prefillPod,
+		},
+		{
+			name:     "prefill_skipped",
+			profiles: map[string][]k8stypes.NamespacedName{"decode": {decodePod}},
+			want:     decodePod,
 		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			producer := newTestProducer(t, nil, nil)
+			request := requestWithHashes("req-1", map[string]int{"hash-a": 1})
+			result := &scheduling.SchedulingResult{
+				PrimaryProfileName: "decode",
+				PrefillProfileName: "prefill",
+				ProfileResults:     map[string]*scheduling.ProfileRunResult{},
+			}
+			var endpoints []scheduling.Endpoint
+			for profile, pods := range tt.profiles {
+				run := &scheduling.ProfileRunResult{}
+				for _, pod := range pods {
+					run.TargetEndpoints = append(run.TargetEndpoints, newEndpoint(pod))
+				}
+				result.ProfileResults[profile] = run
+				endpoints = append(endpoints, run.TargetEndpoints...)
+			}
 
-	_ = producer.PreRequest(context.Background(), request, result)
-	producer.ResponseBody(context.Background(), request,
-		&fwkrh.Response{StartOfStream: true}, newEndpoint(encodePod).GetMetadata())
+			require.NoError(t, producer.Produce(t.Context(), request, endpoints))
+			require.NoError(t, producer.PreRequest(t.Context(), request, result))
+			producer.ResponseBody(t.Context(), request,
+				&fwkrh.Response{StartOfStream: true}, newEndpoint(decodePod).GetMetadata())
 
-	cache := producer.cacheSnapshot()
-	assert.Contains(t, cache["hash-a"], encodePod.String())
-	assert.NotContains(t, cache["hash-a"], decodePod.String())
+			cache := producer.cacheSnapshot()
+			require.Len(t, cache["hash-a"], 1)
+			assert.Contains(t, cache["hash-a"], tt.want.String())
+		})
+	}
 }
 
 func TestPreRequestFallsBackToPrimaryProfileWhenNoEncodeProfile(t *testing.T) {
