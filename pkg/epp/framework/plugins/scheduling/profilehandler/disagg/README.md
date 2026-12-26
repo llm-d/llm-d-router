@@ -113,6 +113,8 @@ Compares the uncached portion of the request prompt against a configurable thres
 6. Compute uncached suffix length.
 7. Return true (disaggregate) if uncached tokens ≥ `nonCachedTokens`.
 
+With `prefillBusyTokens` set, it is asked once more after the prefill profile has picked an endpoint. If that endpoint has at least `prefillBusyTokens` tokens in flight, the decode endpoint prefills the request, unless its KV cache utilization has reached `decodeKVCacheUtilThreshold`.
+
 #### How It Works
 
 The prompt token count is `request.Body.TokenizedPrompt.TokenCount()`, populated by a `token-producer` — auto-created with the tokenizer-free `estimate` backend when none is configured. `promptTokens` gates on this count directly: prompts shorter than it never disaggregate, regardless of cache state. Prefix cache state is read from the `PrefixCacheMatchInfo` attribute on the decode endpoint, from the prefix producer selected by `prefixMatchInfoProducerName` (the approximate-prefix producer by default). If the attribute is absent or malformed, disaggregation is skipped. Setting `nonCachedTokens: 0` disables the decider entirely (always returns false).
@@ -128,6 +130,7 @@ vLLM does not load KV through its KV connector for a request that asks for promp
 
 - `PrefixCacheMatchInfo` — endpoint attribute from the prefix producer named by `prefixMatchInfoProducerName` (approximate by default), read from the decode endpoint.
 - `request.Body.TokenizedPrompt` — token data from a `token-producer` plugin; `TokenCount()` is the prompt token count.
+- `InFlightLoad` — endpoint attribute from the producer named by `inFlightLoadProducerName`, read from the prefill endpoint when `prefillBusyTokens` is set. The default producer is created when the configuration has none.
 
 #### Configuration
 
@@ -137,6 +140,9 @@ vLLM does not load KV through its KV connector for a request that asks for promp
 | `nonCachedTokens` | `int` | No | `0` | Uncached token threshold above which P/D disaggregation is triggered. `0` disables the decider. |
 | `promptTokens` | `int` | No | `0` | Minimum prompt token count required before disaggregation is considered. Prompts shorter than this never disaggregate. `0` disables this gate. |
 | `prefixMatchInfoProducerName` | `string` | No | `approx-prefix-cache-producer` | Prefix-cache producer instance whose `PrefixCacheMatchInfo` the decider reads. A named producer other than the default must be present in the configuration. |
+| `prefillBusyTokens` | `int` | No | `0` | Tokens in flight at which the picked prefill endpoint counts as busy, so that the decode endpoint prefills the request. `0` disables this check. |
+| `decodeKVCacheUtilThreshold` | `float` | No | `0` | KV cache utilization of the decode endpoint, between 0 and 1, from which the prefill stays on a busy prefill endpoint. `0` sets no limit. |
+| `inFlightLoadProducerName` | `string` | No | `inflight-load-producer` | In-flight load producer instance whose `InFlightLoad` is compared with `prefillBusyTokens`. |
 
 ##### Example
 ```yaml
@@ -162,6 +168,7 @@ plugins:
 - `promptTokens` gates on total prompt length, not on the uncached suffix; it only ever rules out short prompts, never overrides the `nonCachedTokens` check.
 - A `token-producer` populates `TokenizedPrompt`; when none is configured the framework auto-creates one with the `estimate` backend, so disaggregation works without extra setup.
 - Requires `PrefixCacheMatchInfo` on the decode endpoint; if absent, disaggregation is skipped with an error log.
+- `prefillBusyTokens` acts only when the plugin is a `disagg-profile-handler` decider. The answer to `Prefer: if-available` requests does not depend on it.
 
 ---
 

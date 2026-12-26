@@ -19,6 +19,7 @@ package disagg_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log" // Import config for thresholds
 
@@ -38,6 +40,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
@@ -45,6 +48,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/loadaware"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
 const (
@@ -357,6 +361,59 @@ func TestPDSchedule(t *testing.T) {
 					cmpopts.IgnoreFields(fwksched.ProfileRunResult{}, "ScoredCandidates")); diff != "" {
 					t.Errorf("Unexpected output in subsequent schedule call (-want +got): %v", diff)
 				}
+			}
+		})
+	}
+}
+
+// A burst of 400-token prompts goes to the prefill endpoint until it has
+// prefillBusyTokens in flight. The decode endpoint then prefills the rest,
+// unless its KV cache is too full. The load comes from the real producer.
+func TestPDSchedule_BusyPrefillEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		decodeKV   float64
+		wantRemote []bool
+	}{
+		{"decode endpoint has room", 0.5, []bool{true, true, true, false, false}},
+		{"decode endpoint is full", 0.9, []bool{true, true, true, true, true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			plugin, err := inflightload.InFlightLoadProducerFactory(inflightload.InFlightLoadProducerType, nil, testutils.NewTestHandle(ctx))
+			require.NoError(t, err)
+			producer := plugin.(*inflightload.InFlightLoadProducer)
+			newEndpoint := func(role string, kvUsage float64) fwksched.Endpoint {
+				endpoint := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+					ID:     k8stypes.NamespacedName{Name: role},
+					Labels: map[string]string{bylabel.RoleLabel: role},
+				}, &fwkdl.Metrics{KVCacheUsagePercent: kvUsage})
+				require.NoError(t, producer.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint}))
+				endpoint.GetAttributes().Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(0, 400, 1))
+				return fwksched.NewEndpoint(endpoint.GetMetadata(), endpoint.GetMetrics(), endpoint.GetAttributes())
+			}
+			endpoints := []fwksched.Endpoint{newEndpoint(bylabel.RolePrefill, 0), newEndpoint(bylabel.RoleDecode, tt.decodeKV)}
+
+			decider, err := disagg.NewPrefixBasedPDDecider(disagg.PrefixBasedPDDeciderConfig{
+				NonCachedTokens: 16, PrefillBusyTokens: 1000, DecodeKVCacheUtilThreshold: 0.8,
+			})
+			require.NoError(t, err)
+			scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(
+				disagg.NewDisaggProfileHandler(decode, prefill, "", decider, nil),
+				map[string]fwksched.SchedulerProfile{
+					prefill: scheduling.NewSchedulerProfile().WithFilters(bylabel.NewPrefillRole()).
+						WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints)),
+					decode: scheduling.NewSchedulerProfile().WithFilters(bylabel.NewDecodeRole()).
+						WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints)),
+				}))
+
+			for i, wantRemote := range tt.wantRemote {
+				req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), Body: completionsBody(strings.Repeat("x", 400*averageCharactersPerToken))}
+				result, err := scheduler.Schedule(ctx, req, endpoints)
+				require.NoError(t, err)
+				_, remote := result.ProfileResults[prefill]
+				assert.Equal(t, wantRemote, remote, "request %d", i+1)
+				require.NoError(t, producer.PreRequest(ctx, req, result))
 			}
 		})
 	}

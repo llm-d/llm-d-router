@@ -41,6 +41,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/test/utils"
@@ -754,6 +755,62 @@ func TestHandler_PD_PrefillRequiredButUnavailable(t *testing.T) {
 		_, err := h.ProcessResults(ctx, req, failedResults)
 		assert.Error(t, err, "a required prefill stage that found no endpoint must fail the request")
 	})
+}
+
+// The decider sees the prefill endpoint only after the prefill profile ran. If
+// it declines the endpoint, the request completes decode-only like any other
+// declined prefill, also when the decider is wrapped by another one.
+func TestHandler_PD_BusyPrefillPickServesDecodeOnly(t *testing.T) {
+	prefixDecider, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{NonCachedTokens: 4, PrefillBusyTokens: 1000})
+	require.NoError(t, err)
+	nixlHealth, err := NewNixlHealthPDDecider(prefixDecider, NixlHealthPDDeciderConfig{})
+	require.NoError(t, err)
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+	}
+
+	for _, decider := range []struct {
+		name string
+		deciderPlugin
+	}{
+		{"prefix", prefixDecider},
+		{"nixl health", nixlHealth},
+		{"kv compat", newKVCompatDecider(t, prefixDecider, KVCompatPDDeciderParameters{})},
+	} {
+		for _, tt := range []struct {
+			name          string
+			prefillTokens int64
+			wantPath      string
+		}{
+			{"busy", 1000, metricsutil.DisaggPathDecodeOnly},
+			{"not busy", 999, metricsutil.DisaggPathPrefillDecode},
+		} {
+			t.Run(decider.name+" "+tt.name, func(t *testing.T) {
+				ctx := utils.NewTestContext(t)
+				req := completionsRequest(testLongPrompt)
+				h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "", decider.deciderPlugin, nil)
+				results := map[string]*scheduling.ProfileRunResult{defaultDecodeProfile: makeProfileRunResult("decode")}
+				injectPrefixCache(results, 0, len(testLongPrompt)/averageCharactersPerToken)
+
+				require.Equal(t, []string{DefaultPrefillProfile}, profileNames(h.Pick(ctx, req, profiles, results)))
+				results[DefaultPrefillProfile] = makeProfileRunResult("prefill")
+				results[DefaultPrefillProfile].TargetEndpoints[0].Put(attrconcurrency.InFlightLoadDataKey, inFlight(tt.prefillTokens))
+				LlmdDisaggDecisionCount.Reset()
+				assert.Empty(t, h.Pick(ctx, req, profiles, results))
+				assert.InDelta(t, 1, testutil.ToFloat64(LlmdDisaggDecisionCount.WithLabelValues(
+					"", DisaggProfileHandlerType, "unknown", tt.wantPath)), 0)
+
+				res, err := h.ProcessResults(ctx, req, results)
+				require.NoError(t, err)
+				if tt.wantPath == metricsutil.DisaggPathDecodeOnly {
+					assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+				} else {
+					assert.Contains(t, res.ProfileResults, DefaultPrefillProfile)
+				}
+			})
+		}
+	}
 }
 
 func TestHandler_PrefillFirst_PrefillUnavailableNotCounted(t *testing.T) {
