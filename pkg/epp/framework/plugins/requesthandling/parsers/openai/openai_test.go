@@ -2901,6 +2901,7 @@ func TestOpenAIParser_ParseResponse_Streaming(t *testing.T) {
 					TotalTokens:      13,
 				},
 				StreamedEvents: 1,
+				FinishReason:   reqcommon.FinishReasonLength,
 			},
 		},
 		{
@@ -2913,6 +2914,7 @@ func TestOpenAIParser_ParseResponse_Streaming(t *testing.T) {
 					TotalTokens:      10,
 				},
 				StreamedEvents: 1,
+				FinishReason:   "failed",
 			},
 		},
 		{
@@ -4127,5 +4129,104 @@ func TestOpenAIParser_ParseRequestFormStream(t *testing.T) {
 				t.Errorf("%s accepted stream=%q", path, value)
 			}
 		}
+	}
+}
+
+func TestOpenAIParser_ParseResponse_FinishReasonAndToolCalls(t *testing.T) {
+	t.Parallel()
+
+	parser := NewOpenAIParser()
+	jsonHeaders := map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON}
+	sseHeaders := map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
+
+	tests := []struct {
+		name             string
+		headers          map[string]string
+		body             string
+		wantFinishReason string
+		wantHasToolCalls bool
+	}{
+		{
+			name:             "non-streaming chat stop",
+			headers:          jsonHeaders,
+			body:             `{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}`,
+			wantFinishReason: "stop",
+			wantHasToolCalls: false,
+		},
+		{
+			name:             "non-streaming chat tool_calls",
+			headers:          jsonHeaders,
+			body:             `{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"search","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`,
+			wantFinishReason: "tool_calls",
+			wantHasToolCalls: true,
+		},
+		{
+			name:             "non-streaming chat tool_calls array with stop finish_reason",
+			headers:          jsonHeaders,
+			body:             `{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1"}]},"finish_reason":"stop"}]}`,
+			wantFinishReason: "stop",
+			wantHasToolCalls: true,
+		},
+		{
+			name:             "non-streaming responses api function_call",
+			headers:          jsonHeaders,
+			body:             `{"status":"completed","output":[{"type":"function_call","name":"lookup"}]}`,
+			wantFinishReason: "tool_calls",
+			wantHasToolCalls: true,
+		},
+		{
+			name:             "non-streaming responses api completed text",
+			headers:          jsonHeaders,
+			body:             `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}`,
+			wantFinishReason: "stop",
+			wantHasToolCalls: false,
+		},
+		{
+			name:             "streaming chat tool_calls delta before finish",
+			headers:          sseHeaders,
+			body:             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\"}]},\"finish_reason\":null}]}\n\n",
+			wantFinishReason: "",
+			wantHasToolCalls: true,
+		},
+		{
+			name:             "streaming chat finish_reason tool_calls",
+			headers:          sseHeaders,
+			body:             "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+			wantFinishReason: "tool_calls",
+			wantHasToolCalls: true,
+		},
+		{
+			name:             "streaming chat finish_reason length",
+			headers:          sseHeaders,
+			body:             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+			wantFinishReason: "length",
+			wantHasToolCalls: false,
+		},
+		{
+			name:             "streaming responses api completed with function_call",
+			headers:          sseHeaders,
+			body:             "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\"}]}}\n\n",
+			wantFinishReason: "tool_calls",
+			wantHasToolCalls: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parser.ParseResponse(context.Background(), []byte(tt.body), tt.headers, true)
+			if err != nil {
+				t.Fatalf("ParseResponse() error = %v", err)
+			}
+			if got == nil {
+				t.Fatal("ParseResponse() returned nil")
+			}
+			if got.FinishReason != tt.wantFinishReason {
+				t.Errorf("FinishReason = %q, want %q", got.FinishReason, tt.wantFinishReason)
+			}
+			if got.HasToolCalls != tt.wantHasToolCalls {
+				t.Errorf("HasToolCalls = %v, want %v", got.HasToolCalls, tt.wantHasToolCalls)
+			}
+		})
 	}
 }
