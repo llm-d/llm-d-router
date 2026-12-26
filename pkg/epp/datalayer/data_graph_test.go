@@ -876,6 +876,59 @@ func TestCreateMissingDataProducers_UnproducedOptionalKey(t *testing.T) {
 	}
 }
 
+// TestCreateMissingDataProducers_NoDefaultProducerHint verifies that ErrNoDefaultProducer
+// names registered producers of the same data type when a required key has no default.
+func TestCreateMissingDataProducers_NoDefaultProducerHint(t *testing.T) {
+	t.Parallel()
+	const (
+		typeA = "producer-a"
+		typeB = "producer-b"
+	)
+	keyA := fwkplugin.NewDataKey("keyA", typeA)
+	keyB := fwkplugin.NewDataKey("keyB", typeB)
+	missingKey := keyA.WithNonEmptyProducerName("missing")
+	consumer := &mockMixedConsumerPlugin{name: "consumer", consumes: map[fwkplugin.DataKey]any{missingKey: nil}}
+
+	testCases := []struct {
+		name            string
+		existingPlugins []fwkplugin.Plugin
+		wantErrMsg      string
+	}{
+		{
+			name: "same_type_producers_are_named",
+			existingPlugins: []fwkplugin.Plugin{
+				consumer,
+				&mockDataProducerP{name: "second", pluginType: typeB, produces: map[fwkplugin.DataKey]any{keyA.WithNonEmptyProducerName("second"): nil}},
+				&mockDataProducerP{name: "first", pluginType: typeA, produces: map[fwkplugin.DataKey]any{keyA.WithNonEmptyProducerName("first"): nil}},
+			},
+			wantErrMsg: "no default producer found for missing data key keyA/missing, consumed by consumer; registered producers of the same data type: first/producer-a, second/producer-b",
+		},
+		{
+			name: "other_data_type_producer_is_not_named",
+			existingPlugins: []fwkplugin.Plugin{
+				consumer,
+				&mockDataProducerP{name: "other", pluginType: typeB, produces: map[fwkplugin.DataKey]any{keyB.WithNonEmptyProducerName("other"): nil}},
+			},
+			wantErrMsg: "no default producer found for missing data key keyA/missing, consumed by consumer",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			handle := fwkplugin.NewEppHandle(ctx, func() []k8stypes.NamespacedName { return nil })
+			for _, p := range tc.existingPlugins {
+				handle.AddPlugin(p.TypedName().Name, p)
+			}
+
+			err := CreateMissingDataProducers(ctx, map[string]string{}, map[string]fwkplugin.FactoryFunc{}, handle)
+			assert.ErrorIs(t, err, ErrNoDefaultProducer)
+			assert.EqualError(t, err, tc.wantErrMsg)
+		})
+	}
+}
+
 // TestCreateMissingDataProducers_UnconsumedConfiguredProducer verifies that a configured
 // producer whose data key is read by no other plugin is reported when a consumer of the
 // same data type falls back to an auto-created default producer.
@@ -1258,4 +1311,68 @@ func TestValidateAndOrder_Level2AttributeChecks(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, []string{"token-producer/mock", "approx-prefix-cache-producer/mock"}, ordered)
 	})
+}
+
+// TestValidateAndOrderDataDependencies_MissingRequiredKeyHint verifies that an unproduced
+// required key error names registered producers of the same data type.
+func TestValidateAndOrderDataDependencies_MissingRequiredKeyHint(t *testing.T) {
+	t.Parallel()
+	const (
+		typeA = "producer-a"
+		typeB = "producer-b"
+	)
+	keyA := fwkplugin.NewDataKey("keyA", typeA)
+	keyB := fwkplugin.NewDataKey("keyB", typeB)
+	missingKey := keyA.WithNonEmptyProducerName("missing")
+	firstProducer := &mockDataProducerP{name: "first", pluginType: typeA, produces: map[fwkplugin.DataKey]any{keyA.WithNonEmptyProducerName("first"): &mockProducedDataType{}}}
+	secondProducer := &mockDataProducerP{name: "second", pluginType: typeB, produces: map[fwkplugin.DataKey]any{keyA.WithNonEmptyProducerName("second"): &mockProducedDataType{}}}
+	otherProducer := &mockDataProducerP{name: "other", pluginType: typeB, produces: map[fwkplugin.DataKey]any{keyB.WithNonEmptyProducerName("other"): &mockProducedDataType{}}}
+
+	testCases := []struct {
+		name       string
+		plugins    []fwkplugin.Plugin
+		wantErrMsg string
+	}{
+		{
+			name: "same_type_producers_are_named_sorted_and_deduplicated",
+			plugins: []fwkplugin.Plugin{
+				&mockMixedConsumerPlugin{name: "consumer", consumes: map[fwkplugin.DataKey]any{missingKey: &mockProducedDataType{}}},
+				secondProducer,
+				firstProducer,
+				firstProducer,
+			},
+			wantErrMsg: `plugin "consumer/mock" consumes data key "keyA/missing" which is not produced by any registered plugin; registered producers of the same data type: first/producer-a, second/producer-b`,
+		},
+		{
+			name: "other_data_type_producer_is_not_named",
+			plugins: []fwkplugin.Plugin{
+				&mockMixedConsumerPlugin{name: "consumer", consumes: map[fwkplugin.DataKey]any{missingKey: &mockProducedDataType{}}},
+				otherProducer,
+			},
+			wantErrMsg: `plugin "consumer/mock" consumes data key "keyA/missing" which is not produced by any registered plugin`,
+		},
+		{
+			name: "type_mismatch_on_other_key_still_reports_missing_key_hint",
+			plugins: []fwkplugin.Plugin{
+				&mockMixedConsumerPlugin{
+					name: "consumer",
+					consumes: map[fwkplugin.DataKey]any{
+						missingKey:                             &mockProducedDataType{},
+						keyB.WithNonEmptyProducerName("other"): "",
+					},
+				},
+				firstProducer,
+				otherProducer,
+			},
+			wantErrMsg: `plugin "consumer/mock" consumes data key "keyA/missing" which is not produced by any registered plugin; registered producers of the same data type: first/producer-a`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ValidateAndOrderDataDependencies(tc.plugins)
+			assert.EqualError(t, err, tc.wantErrMsg)
+		})
+	}
 }
