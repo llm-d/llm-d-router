@@ -4289,3 +4289,152 @@ func TestOpenAIParser_ParseRequestFormStream(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAIParser_ExtraKeyCacheSalt(t *testing.T) {
+	t.Parallel()
+
+	parser := NewOpenAIParser()
+	tests := []struct {
+		name             string
+		path             string
+		body             string
+		wantCacheSalt    string
+		wantPayloadExtra any
+		wantHasExtraKey  bool
+		wantPayloadSalt  any
+		wantHasCacheSalt bool
+	}{
+		{
+			name:             "chat completions with extra_key only",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"extra_key":"tenant-a"}`,
+			wantCacheSalt:    `["tenant-a",""]`,
+			wantPayloadExtra: "tenant-a",
+			wantHasExtraKey:  true,
+		},
+		{
+			name:             "chat completions with extra_key and cache_salt",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"extra_key":"tenant-a","cache_salt":"salt-b"}`,
+			wantCacheSalt:    `["tenant-a","salt-b"]`,
+			wantPayloadExtra: "tenant-a",
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "chat completions with empty extra_key keeps cache_salt",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"extra_key":"","cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadExtra: "",
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "chat completions with null extra_key keeps cache_salt",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"extra_key":null,"cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadExtra: nil,
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "chat completions ignores non-string extra_key",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"extra_key":7,"cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadExtra: json.Number("7"),
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "chat completions ignores case-variant Extra_Key",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"Extra_Key":"tenant-a","cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "completions with extra_key only",
+			path:             "/v1/completions",
+			body:             `{"model":"m","prompt":"hello","extra_key":"tenant-a"}`,
+			wantCacheSalt:    `["tenant-a",""]`,
+			wantPayloadExtra: "tenant-a",
+			wantHasExtraKey:  true,
+		},
+		{
+			name:             "completions with extra_key and cache_salt",
+			path:             "/v1/completions",
+			body:             `{"model":"m","prompt":"hello","extra_key":"tenant-a","cache_salt":"salt-b"}`,
+			wantCacheSalt:    `["tenant-a","salt-b"]`,
+			wantPayloadExtra: "tenant-a",
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "completions with empty extra_key keeps cache_salt",
+			path:             "/v1/completions",
+			body:             `{"model":"m","prompt":"hello","extra_key":"","cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadExtra: "",
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "completions ignores non-string extra_key",
+			path:             "/v1/completions",
+			body:             `{"model":"m","prompt":"hello","extra_key":7,"cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadExtra: json.Number("7"),
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res, err := parser.ParseRequest(context.Background(), []byte(tc.body), map[string]string{":path": tc.path})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			var gotSalt string
+			switch tc.path {
+			case "/v1/chat/completions":
+				if res.Body.ChatCompletions == nil {
+					t.Fatal("ChatCompletions is nil")
+				}
+				gotSalt = res.Body.ChatCompletions.CacheSalt
+			case "/v1/completions":
+				if res.Body.Completions == nil {
+					t.Fatal("Completions is nil")
+				}
+				gotSalt = res.Body.Completions.CacheSalt
+			}
+			if gotSalt != tc.wantCacheSalt {
+				t.Errorf("CacheSalt = %q, want %q", gotSalt, tc.wantCacheSalt)
+			}
+			payload, ok := res.Body.Payload.(request.PayloadMap)
+			if !ok {
+				t.Fatalf("Payload type = %T, want request.PayloadMap", res.Body.Payload)
+			}
+			gotExtra, hasExtra := payload[reqcommon.FieldExtraKey]
+			if hasExtra != tc.wantHasExtraKey || !cmp.Equal(gotExtra, tc.wantPayloadExtra) {
+				t.Errorf("Payload[extra_key] = (%#v, %v), want (%#v, %v)", gotExtra, hasExtra, tc.wantPayloadExtra, tc.wantHasExtraKey)
+			}
+			gotPayloadSalt, hasSalt := payload[reqcommon.FieldCacheSalt]
+			if hasSalt != tc.wantHasCacheSalt || !cmp.Equal(gotPayloadSalt, tc.wantPayloadSalt) {
+				t.Errorf("Payload[cache_salt] = (%#v, %v), want (%#v, %v)", gotPayloadSalt, hasSalt, tc.wantPayloadSalt, tc.wantHasCacheSalt)
+			}
+		})
+	}
+}
