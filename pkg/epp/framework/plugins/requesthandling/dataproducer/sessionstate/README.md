@@ -35,6 +35,18 @@ plugins:
 | `maxIdentityBytes` | `256` | Longest `agent-identity` value tracked, in bytes. A request with a longer identity gets no session state. Set to `0` to disable the limit. |
 | `prefixProducerName` | `approx-prefix-cache-producer` | Name of the prefix cache producer whose prompt block hashes are recorded per session. |
 
+### Lifecycle timers
+
+Both timers are off by default and act only on sessions with no turn in flight.
+The eviction sweep checks them, so a transition can be late by up to
+`evictionSweepSeconds`. When `evictionSweepSeconds` is not set, the sweep runs
+at least as often as the shorter configured timer.
+
+| Parameter | Default | Description |
+|---|---:|---|
+| `toolCallTimeoutSeconds` | `0` | Time without activity after which an `acting` session becomes `idle`. Set to `0` to disable the transition. |
+| `archiveAfterIdleSeconds` | `0` | Time without activity after which an `idle` session becomes `archived`. Set to `0` to disable the transition. |
+
 ### Prompt block hashes
 
 `PreRequest` records the `PromptBlockHashes` published by `prefixProducerName`,
