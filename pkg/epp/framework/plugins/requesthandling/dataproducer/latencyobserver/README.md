@@ -68,6 +68,9 @@ A deployment whose responses are not streamed therefore produces no observations
 stays cold, and the scorer scores them all equally. That is correct, but it means the plugin
 contributes nothing there.
 
+A response whose headers carry a non-2xx HTTP status or a non-OK gRPC status records no TTFT
+observation, while end of stream still releases the per-request state.
+
 ## Percentile computation
 
 The producer collects request latencies for each endpoint. It uses a **sliding window** to keep the

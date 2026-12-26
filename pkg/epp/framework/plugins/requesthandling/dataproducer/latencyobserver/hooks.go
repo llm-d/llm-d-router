@@ -162,7 +162,7 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 		return
 	}
 	if response.StartOfStream {
-		p.observeFirstChunk(ctx, request.RequestID, response.EndOfStream)
+		p.observeFirstChunk(ctx, request.RequestID, response)
 	}
 	if response.EndOfStream {
 		p.PluginState.Delete(request.RequestID)
@@ -171,11 +171,12 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 
 // observeFirstChunk records the TTFT for the request's dispatch record.
 //
-// A response whose first chunk is also its last is discarded: its latency is
-// end-to-end, which includes decode and sits far above the real TTFT, so
-// recording it would corrupt both the floor and the load anchors.
-func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, endOfStream bool) {
-	if endOfStream {
+// A response whose first chunk is also its last is discarded because its
+// latency covers full end-to-end generation. A response with a non-2xx HTTP
+// status or a non-OK gRPC status is also discarded so error replies do not
+// distort the floor or load anchors.
+func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, response *fwkrh.Response) {
+	if response.EndOfStream || response.IsErrorResponse() {
 		return
 	}
 	dispatch, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, requestID, dispatchStateKey)
