@@ -448,7 +448,8 @@ func verifyMetrics(infPoolName string, numTargetPorts int) {
 
 	metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
 
-	_, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, getNamespace())
+	nsName := getNamespace()
+	_, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 
 	// Define the metrics we expect to see
 	preset := []string{
@@ -476,10 +477,11 @@ func verifyMetrics(infPoolName string, numTargetPorts int) {
 	for _, modelServerPodName := range decodePods {
 		for rank := range numTargetPorts {
 			metricQueueSizeNew := fmt.Sprintf(
-				"llm_d_epp_per_endpoint_queue_size{model_server_endpoint=\"%s-rank-%d\",name=\"%s\"}",
+				"llm_d_epp_per_endpoint_queue_size{model_server_endpoint=\"%s-rank-%d\",name=\"%s\",namespace=\"%s\"}",
 				modelServerPodName,
 				rank,
 				infPoolName,
+				nsName,
 			)
 			expectedMetrics = append(expectedMetrics, metricQueueSizeNew)
 		}
