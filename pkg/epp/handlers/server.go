@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -94,9 +95,24 @@ type streamState struct {
 	reqHeaderResp   *extProcPb.ProcessingResponse
 	reqBodyResp     []*extProcPb.ProcessingResponse
 	respHeaderResp  *extProcPb.ProcessingResponse
+	respBodySingle  *extProcPb.ProcessingResponse
 	respBodyResp    []*extProcPb.ProcessingResponse
+	responseBody    responseBodyEnvelope
 	respTrailerResp *extProcPb.ProcessingResponse
 	localResp       *extProcPb.ProcessingResponse
+}
+
+// queueResponseBody stages the response body frames for the next sendIfNeeded.
+// A chunk that fits in one frame reuses the stream's envelope; larger chunks
+// are split into freshly allocated frames.
+func (st *streamState) queueResponseBody(body []byte, endOfStream bool, dynamicMetadata *structpb.Struct) {
+	if len(body) <= envoy.BodyByteLimit {
+		st.respBodySingle = st.responseBody.message(body, endOfStream, dynamicMetadata)
+		st.respBodyResp = nil
+		return
+	}
+	st.respBodySingle = nil
+	st.respBodyResp = generateResponseBodyResponses(body, endOfStream, dynamicMetadata)
 }
 
 // inboundRequest is what the handler records about the request headers frame it
@@ -432,7 +448,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			endOfStream := v.ResponseBody.GetEndOfStream()
 			out, dynMeta := sess.OnResponseBodyChunk(ctx, v.ResponseBody.GetBody(), endOfStream)
 			if respBodyMode == engine.BodyModeStream || respBodyMode == engine.BodyModeOpaque || endOfStream {
-				st.respBodyResp = generateResponseBodyResponses(out, endOfStream, dynMeta)
+				st.queueResponseBody(out, endOfStream, dynMeta)
 			}
 		case *extProcPb.ProcessingRequest_ResponseTrailers:
 			var trailers map[string]string
@@ -444,7 +460,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			out, dynMeta := sess.OnResponseBodyChunk(ctx, nil, true)
 			if !wasComplete {
 				if respBodyMode != engine.BodyModeStream || len(out) > 0 {
-					st.respBodyResp = generateResponseBodyResponses(out, false, dynMeta)
+					st.queueResponseBody(out, false, dynMeta)
 				}
 			}
 			st.respTrailerResp = &extProcPb.ProcessingResponse{
@@ -452,7 +468,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					ResponseTrailers: &extProcPb.TrailersResponse{},
 				},
 			}
-			if !wasComplete && len(st.respBodyResp) == 0 && dynMeta != nil {
+			if !wasComplete && st.respBodySingle == nil && len(st.respBodyResp) == 0 && dynMeta != nil {
 				st.respTrailerResp.DynamicMetadata = dynMeta
 			}
 		default:
@@ -517,6 +533,20 @@ func appendCorrelationHeaders(sess *engine.Session, imm *extProcPb.ImmediateResp
 		imm.Headers = &extProcPb.HeaderMutation{}
 	}
 	imm.Headers.SetHeaders = append(imm.Headers.SetHeaders, envoy.GenerateHeadersMutation(set)...)
+}
+
+func sendResponseBody(srv extProcPb.ExternalProcessor_ProcessServer, sess *engine.Session, response *extProcPb.ProcessingResponse) error {
+	if err := srv.Send(response); err != nil {
+		return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
+	}
+	if sess != nil {
+		body := response.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse()
+		sess.ObserveForwardedResponse(body.GetBody(), body.GetEndOfStream())
+		if body.GetEndOfStream() {
+			sess.MarkForwardedResponseComplete()
+		}
+	}
+	return nil
 }
 
 // sendIfNeeded sends queued responses in FULL_DUPLEX_STREAMING order: Header -> Body -> Trailer.
@@ -584,16 +614,15 @@ func (st *streamState) sendIfNeeded(srv extProcPb.ExternalProcessor_ProcessServe
 	}
 	if st.requestState == headerResponseResponseComplete {
 		loggerTrace.Info("Sending response body response(s)")
-		for _, response := range st.respBodyResp {
-			if err := srv.Send(response); err != nil {
-				return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
+		if st.respBodySingle != nil {
+			if err := sendResponseBody(srv, sess, st.respBodySingle); err != nil {
+				return err
 			}
-			if sess != nil {
-				body := response.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse()
-				sess.ObserveForwardedResponse(body.GetBody(), body.GetEndOfStream())
-				if body.GetEndOfStream() {
-					sess.MarkForwardedResponseComplete()
-				}
+			st.respBodySingle = nil
+		}
+		for _, response := range st.respBodyResp {
+			if err := sendResponseBody(srv, sess, response); err != nil {
+				return err
 			}
 		}
 		if sess != nil && sess.ResponseComplete() {
