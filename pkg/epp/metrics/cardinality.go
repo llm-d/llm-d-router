@@ -28,12 +28,15 @@ import (
 // series set without limit and exhaust memory.
 //
 // Names configured through InferenceModelRewrite rules (exact-match sources and
-// rewrite targets) are pinned: they always emit their real label and do not count
-// against the cap, so a flood of unconfigured names cannot displace a configured
-// model into the overflow bucket.
+// rewrite targets) and names reported by model servers are pinned: they always
+// emit their real label and do not count against the cap, so a flood of other
+// names cannot displace them into the overflow bucket.
 const maxModelLabelValues = 1000
 
 var modelLabelLimiter = metricsutil.NewBoundedLabel(maxModelLabelValues)
+
+// Pins are never removed, so the names model servers report have their own cap.
+var servedModelLimiter = metricsutil.NewBoundedLabel(maxModelLabelValues)
 
 // PreAdmitModelLabels pins the given model names so they always emit their real
 // label value on model-labeled metrics, regardless of how many unconfigured
@@ -45,6 +48,14 @@ func PreAdmitModelLabels(names ...string) {
 	}
 }
 
+// PreAdmitServedModelLabel pins a model name reported by a model server, for up
+// to maxModelLabelValues distinct names.
+func PreAdmitServedModelLabel(name string) {
+	if _, overflow := servedModelLimiter.BoundWithOverflow(name); !overflow {
+		modelLabelLimiter.Pin(name)
+	}
+}
+
 // boundModel caps a single request-derived model-name label.
 func boundModel(modelName string) string {
 	return modelLabelLimiter.Bound(modelName)
@@ -52,7 +63,7 @@ func boundModel(modelName string) string {
 
 // BoundModelName caps a request-derived model-name label with the same limiter
 // as the EPP request metrics. Plugins that emit a model_name label call this so
-// their series share one cap and keep the names pinned by PreAdmitModelLabels.
+// their series share one cap and keep pinned names.
 func BoundModelName(modelName string) string {
 	return modelLabelLimiter.Bound(modelName)
 }

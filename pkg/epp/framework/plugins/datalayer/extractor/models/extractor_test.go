@@ -18,13 +18,37 @@ package models
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/models"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
+
+func TestExtractorPinsServedModelNames(t *testing.T) {
+	const servedModel = "served-model"
+	err := NewModelExtractor().Extract(t.Context(), fwkdl.PollInput[*ModelResponse]{
+		Payload:  &ModelResponse{Data: []attrmodels.ModelData{{ID: servedModel}}},
+		Endpoint: fwkdl.NewEndpoint(nil, nil),
+	})
+	if err != nil {
+		t.Fatalf("Extract() error = %v", err)
+	}
+
+	for i := range 2000 {
+		eppmetrics.BoundModelName(fmt.Sprintf("junk-%d", i))
+	}
+	if got := eppmetrics.BoundModelName("one-more"); got != metricsutil.OverflowValue {
+		t.Fatalf("BoundModelName() = %q, want the flood to fill the cap", got)
+	}
+	if got := eppmetrics.BoundModelName(servedModel); got != servedModel {
+		t.Errorf("BoundModelName(%q) = %q, want %q", servedModel, got, servedModel)
+	}
+}
 
 func TestExtractorExtract(t *testing.T) {
 	ctx := context.Background()

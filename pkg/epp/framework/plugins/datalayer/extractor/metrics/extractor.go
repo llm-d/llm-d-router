@@ -36,6 +36,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 const (
@@ -204,6 +205,21 @@ func mappingFamilies(mapping *Mapping) []string {
 	return names
 }
 
+// pinServedModels pins the model names on the engine's load metrics, so that
+// request-derived names cannot fold them to the overflow label.
+func pinServedModels(families sourcemetrics.PrometheusMetricMap, mapping *Mapping) {
+	for _, spec := range []*Spec{mapping.TotalQueuedRequests, mapping.TotalRunningRequests} {
+		if spec == nil {
+			continue
+		}
+		for _, metric := range families[spec.Name].GetMetric() {
+			if name, ok := labelValue(metric, "model_name"); ok {
+				eppmetrics.PreAdmitServedModelLabel(name)
+			}
+		}
+	}
+}
+
 // Extract transforms the typed metrics payload into endpoint attributes.
 func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]) error {
 	families := in.Payload
@@ -218,6 +234,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if meta := ep.GetMetadata(); meta != nil && (meta.RankByHeader || ext.filterByRank) && mapping.RankLabel != "" {
 		rank = rankFilter{label: mapping.RankLabel, value: strconv.Itoa(meta.RankIndex)}
 	}
+	pinServedModels(families, mapping)
 
 	// UpdateTime and every sample this scrape observes share one timestamp:
 	// when the payload was fetched, which a scrape shared between endpoints
