@@ -96,9 +96,11 @@ func (q *EvictionQueue) Untrack(requestID string) {
 
 // PopIfBelow removes and returns the next item for eviction only if its priority is strictly below
 // priorityBound. If the heap is empty or the top item has Priority >= priorityBound, it returns nil
-// without modifying the queue. Only the top item is checked, so the ordering policy must place the
+// without modifying the queue. When an item is popped, onPop runs under the queue lock before the
+// item is returned, so a caller can record state the evicted request's own completion path will
+// read without racing that path. Only the top item is checked, so the ordering policy must place the
 // lowest priority first.
-func (q *EvictionQueue) PopIfBelow(priorityBound int) *flowcontrol.EvictionItem {
+func (q *EvictionQueue) PopIfBelow(priorityBound int, onPop func(requestID string)) *flowcontrol.EvictionItem {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.h.Len() == 0 || q.h.entries[0].item.Priority >= priorityBound {
@@ -107,6 +109,9 @@ func (q *EvictionQueue) PopIfBelow(priorityBound int) *flowcontrol.EvictionItem 
 	e := heap.Pop(&q.h).(*heapEntry)
 	delete(q.handles, e.item.RequestID)
 	delete(q.allInFlight, e.item.RequestID)
+	if onPop != nil {
+		onPop(e.item.RequestID)
+	}
 	return e.item
 }
 
