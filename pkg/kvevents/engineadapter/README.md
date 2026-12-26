@@ -23,6 +23,9 @@ replica of a model server can run with the same arguments.
 | vLLM | `NewVLLMAdapter` | msgpack payloads; supports HMA group identity and map-encoded events. Skips an event with an unknown tag and lists the tag in `EventBatch.SkippedTags`. |
 | SGLang | `NewSGLangAdapter` | SGLang's topic scheme and payload format. Rejects a message that holds an event with an unknown tag. |
 
+Both adapters count the fields of map-encoded events that they do not read in
+`EventBatch.SkippedFields`.
+
 `NewAdapter` selects the adapter registered for a given engine type
 (`kvEventsConfig.engineType`).
 

@@ -43,13 +43,19 @@ const (
 	cacheKindLabel = "cache_kind"
 	reasonLabel    = "reason"
 	tagLabel       = "tag"
+	fieldLabel     = "field"
+	tierLabel      = "tier"
 )
 
-// maxUnknownTagLabelValues caps the distinct tag label values. Tags are read
-// from the engine's wire payload, so their number is not bounded by the router.
-const maxUnknownTagLabelValues = 32
+// maxWireLabelValues caps the distinct values of each label read from the
+// engine's wire payload, because the router does not bound their number.
+const maxWireLabelValues = 32
 
-var unknownTagLimiter = metricsutil.NewBoundedLabel(maxUnknownTagLabelValues)
+var (
+	unknownTagLimiter     = metricsutil.NewBoundedLabel(maxWireLabelValues)
+	unknownFieldLimiter   = metricsutil.NewBoundedLabel(maxWireLabelValues)
+	unweightedTierLimiter = metricsutil.NewBoundedLabel(maxWireLabelValues)
+)
 
 // emptyTagLabel is the tag label value for an event whose tag is the empty
 // string. Prometheus treats an empty label value as a missing label.
@@ -151,6 +157,22 @@ var (
 			"Total number of KV-cache events skipped because the engine adapter does not know their tag",
 			compbasemetrics.ALPHA),
 	}, []string{tagLabel})
+	// KVEventUnknownFieldsSkipped counts event fields that carried a value the
+	// engine adapter does not read.
+	KVEventUnknownFieldsSkipped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_events_unknown_fields_skipped_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Total number of KV-cache event fields skipped because the engine adapter does not read them",
+			compbasemetrics.ALPHA),
+	}, []string{tagLabel, fieldLabel})
+	// KVEventUnweightedTierStores counts stores in a device tier that has no
+	// configured scoring weight, so their blocks score 0.
+	KVEventUnweightedTierStores = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_events_unweighted_tier_stores_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Total number of KV-cache store events for a device tier without a scoring weight",
+			compbasemetrics.ALPHA),
+	}, []string{tierLabel})
 
 	// SubscriberActive tracks the number of ZMQ subscribers currently managed by
 	// the SubscriberManager. A subscriber is counted from creation until it is
@@ -304,6 +326,7 @@ func Collectors() []prometheus.Collector {
 		LookupRequests, LookupHits, LookupLatency, MaxPodHitCount,
 		DedupRemovedHashesSuppressed, DedupRemovedHashesForwarded, DedupFilterEntries,
 		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
+		KVEventUnknownFieldsSkipped, KVEventUnweightedTierStores,
 		SubscriberActive, SubscriberReconnections, MessagesReceived, ZMQErrors,
 		LiveOnlySubscribers, SnapshotLoadDuration,
 		PoolQueueDepth, PoolCapacity,
@@ -323,6 +346,23 @@ func RecordUnknownTagSkipped(tag string) string {
 		label = unknownTagLimiter.Bound(tag)
 	}
 	KVEventUnknownTagsSkipped.WithLabelValues(label).Inc()
+	return label
+}
+
+// RecordUnknownFieldsSkipped counts skipped occurrences of one field in events
+// with the given tag, which the adapter knows, and returns the field label value
+// they were counted under.
+func RecordUnknownFieldsSkipped(tag, field string, count int) string {
+	label := unknownFieldLimiter.Bound(field)
+	KVEventUnknownFieldsSkipped.WithLabelValues(tag, label).Add(float64(count))
+	return label
+}
+
+// RecordUnweightedTierStore counts one store in a device tier without a scoring
+// weight and returns the tier label value it was counted under.
+func RecordUnweightedTierStore(tier string) string {
+	label := unweightedTierLimiter.Bound(tier)
+	KVEventUnweightedTierStores.WithLabelValues(label).Inc()
 	return label
 }
 

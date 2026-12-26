@@ -1760,6 +1760,8 @@ opts in.
 | `llm_d_epp_kv_cache_events_stores_skipped_total` | Counter | `cache_kind`, `reason` | KV store events skipped before prefix indexing. |
 | `llm_d_epp_kv_cache_events_removals_skipped_total` | Counter | `cache_kind`, `reason` | KV removal events skipped before prefix indexing. |
 | `llm_d_epp_kv_cache_events_unknown_tags_skipped_total` | Counter | `tag` | KV events skipped because the engine adapter does not know their tag. |
+| `llm_d_epp_kv_cache_events_unknown_fields_skipped_total` | Counter | `tag`, `field` | Fields of KV events that the engine adapter does not read. |
+| `llm_d_epp_kv_cache_events_unweighted_tier_stores_total` | Counter | `tier` | KV store events for a device tier without a scoring weight. |
 | `llm_d_epp_kv_cache_events_active_subscribers` | Gauge | - | ZMQ subscribers currently managed. |
 | `llm_d_epp_kv_cache_events_subscriber_reconnections_total` | Counter | `pod_identifier` | ZMQ subscriber reconnection attempts. |
 | `llm_d_epp_kv_cache_events_messages_received_total` | Counter | `pod_identifier` | Messages received from ZMQ subscribers. |
@@ -1788,6 +1790,20 @@ first event with that tag is skipped. The EPP also logs
 `Skipping KV events with an unknown tag` at INFO level the first time it skips each `tag` value,
 with the pod and model of that event. A rising count for a tag means the engine sends an event type
 that this router version ignores.
+
+An engine can also add a field to an event type that the adapter knows. The adapter then indexes the
+event without that field, and `llm_d_epp_kv_cache_events_unknown_fields_skipped_total` counts each
+event that carried a value for it. `tag` is the event tag and `field` is the field name as the engine
+sent it. Events encoded as arrays carry no field names and are not counted.
+
+`llm_d_epp_kv_cache_events_unweighted_tier_stores_total` counts stores in a device tier that has no
+entry in `indexerConfig.kvCacheBackendConfigs`. Their blocks are indexed but score 0, so a prefix held
+only in that tier does not attract requests. `tier` is the medium the engine sent, in lower case. A
+configured list replaces the default weights, so a list that leaves out `cpu_pinned` shows SGLang's
+host-memory stores here.
+
+`field` and `tier` each take at most 32 distinct values plus `other`, and the EPP logs each new value
+once at INFO level, with the pod and model of that event.
 
 An engine whose clock runs ahead of the router stamps every batch in the future, which leaves the
 lag series empty and the freshness attributes below absent for that pod. The EPP logs

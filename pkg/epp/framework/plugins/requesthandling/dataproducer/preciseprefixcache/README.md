@@ -255,8 +255,9 @@ Known SGLang limits:
 Each KV event names the medium that holds its blocks. The index stores the
 medium lowercased as the block's device tier, and
 `indexerConfig.kvCacheBackendConfigs` sets each tier's scoring weight. A tier
-with no configured weight scores 0. A configured list replaces the defaults in
-`kvcache.DefaultKVCacheBackendConfig()`.
+with no configured weight scores 0, and
+`llm_d_epp_kv_cache_events_unweighted_tier_stores_total` counts the stores in it.
+A configured list replaces the defaults in `kvcache.DefaultKVCacheBackendConfig()`.
 
 SGLang publishes these media:
 

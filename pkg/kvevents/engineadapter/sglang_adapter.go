@@ -103,6 +103,7 @@ func (s *SGLangAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, 
 		Timestamp:        batch.timestamp,
 		Events:           batch.events,
 		DataParallelRank: batch.dataParallelRank,
+		SkippedFields:    batch.skippedFields,
 	}
 
 	return podID, modelName, eventBatch, nil
