@@ -184,7 +184,8 @@ VALUES
 }
 
 epp_config() {
-    "${kubectl[@]}" get "configmap/$release-epp" -o go-template='{{ index .data "default-plugins.yaml" }}'
+    "${kubectl[@]}" get "configmap/$release-epp" \
+        -o go-template='{{ with index .data "default-plugins.yaml" }}{{ . }}{{ end }}'
 }
 
 assert_config_rollback() {
@@ -195,6 +196,12 @@ assert_config_rollback() {
     if [[ "$image" != "$previous_image" || -z "$restored" || "$restored" != "$previous_config" ]]; then
         echo "Rollback did not restore the EPP image and config from revision 1" >&2
         return 1
+    fi
+
+    # Only the normal upgrade enables the new field. Skew mode keeps the
+    # previous EPP image and omits it, but must still pass the rollback checks.
+    if [[ "${target_allows_probe_path:-true}" != true ]]; then
+        return 0
     fi
 
     # Run the restored binary against the upgrade's config without changing
