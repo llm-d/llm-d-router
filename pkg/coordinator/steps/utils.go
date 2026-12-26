@@ -271,11 +271,8 @@ func promptItems(body map[string]any, apiType reqcommon.APIType) ([]any, bool) {
 	case []any:
 		return v, true
 	case json.RawMessage:
-		var items []any
-		if err := json.Unmarshal(v, &items); err != nil {
-			return nil, false
-		}
-		return items, items != nil
+		items, err := reqcommon.DecodeItems(v)
+		return items, err == nil && items != nil
 	default:
 		return nil, false
 	}

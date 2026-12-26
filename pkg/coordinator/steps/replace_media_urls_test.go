@@ -113,6 +113,56 @@ func TestReplaceMediaURLsStep_DownloadsAndInlines(t *testing.T) {
 	}
 }
 
+// TestReplaceMediaURLs_WorkerCallsDoNotCopyMedia sends an inline and a
+// downloaded image through replace-media-urls and the uuid that decode writes.
+// Each worker call must then forward the images as segments of their own, which
+// share their memory.
+func TestReplaceMediaURLs_WorkerCallsDoNotCopyMedia(t *testing.T) {
+	image := bytes.Repeat([]byte("jpeg"), 4<<10)
+	imageServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", testImageJPEGContentType)
+		_, _ = w.Write(image)
+	}))
+	defer imageServer.Close()
+	dataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(image)
+	raw := json.RawMessage(`[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + dataURL +
+		`"}},{"type":"image_url","image_url":{"url":"` + imageServer.URL + `/photo.jpg"}}]}]`)
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body:         map[string]any{"model": "m", "messages": raw},
+	}
+	if err := newLoopbackStep(t, nil).Execute(context.Background(), reqCtx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range reqCtx.MultimodalEntries {
+		reqCtx.MultimodalEntries[i].Hash = "h"
+	}
+
+	var calls [2][][]byte
+	for i := range calls {
+		(&DecodeStep{}).injectUUIDs(reqCtx, logr.Discard())
+		segments, err := reqcommon.MarshalRequestBodySegments(reqCtx.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(segments) != 5 || string(segments[1]) != dataURL || string(segments[3]) != dataURL {
+			t.Fatalf("call %d has %d segments, want both images between three others", i, len(segments))
+		}
+		calls[i] = segments
+	}
+	if &calls[0][1][0] != &raw[bytes.Index(raw, []byte(dataURL))] {
+		t.Error("the inline image was copied out of the request body")
+	}
+	if &calls[0][3][0] != &calls[1][3][0] {
+		t.Error("the second call copied the downloaded image")
+	}
+	want := `{"messages":[{"content":[{"image_url":{"url":"` + dataURL + `"},"type":"image_url","uuid":"h"},{"image_url":{"url":"` +
+		dataURL + `"},"type":"image_url","uuid":"h"}],"role":"user"}],"model":"m"}`
+	if got := string(reqcommon.JoinSegments(calls[1])); got != want {
+		t.Errorf("body = %.300s, want %.300s", got, want)
+	}
+}
+
 func TestReplaceMediaURLsStep_Responses_DownloadsAndInlines(t *testing.T) {
 	imageServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", testImageJPEGContentType)
