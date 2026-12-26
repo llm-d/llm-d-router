@@ -19,24 +19,26 @@ package metrics
 import (
 	"bytes"
 	"io"
+	"sync"
 
 	"github.com/cespare/xxhash/v2"
-	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	dto "github.com/prometheus/client_model/go"
 )
 
 // heavyLabels is the label count from which a sample makes its family worth caching. The text
 // parser rebuilds the set of a sample's labels read so far at each label, so a sample costs the
-// square of its label count; vllm:cache_config_info carries about 40.
+// square of its label count; vllm:cache_config_info carries 29 to 40 in the test fixtures.
 const heavyLabels = 16
 
-// The cache bounds keep one source's cached families to about 30 MiB for any server output.
-// vllm:cache_config_info is about 1 KiB and 30 to 40 labels, and is cached once per distinct
-// content, usually once for all endpoints of a pool.
+// A source's cache drops its least recently used families while their estimated memory, from
+// memoryBytes, is over familyCacheBytes. Entries are keyed by content, so endpoints that expose the
+// same lines share one. maxCachedRunBytes limits the text of one family; one response of many large
+// families can still replace every other entry.
 const (
 	familyCacheSize   = 1024
-	maxCachedRunBytes = 8 << 10
-	maxCachedLabels   = 128
+	familyCacheBytes  = 32 << 20
+	maxCachedRunBytes = 64 << 10
 )
 
 var labelAssign = []byte(`="`)
@@ -44,7 +46,9 @@ var labelAssign = []byte(`="`)
 // familyCache holds parsed families keyed by the exact text of their lines. Callers share the
 // cached families and must not modify them.
 type familyCache struct {
-	entries *lru.Cache[uint64, cachedFamily]
+	mu      sync.Mutex
+	entries *simplelru.LRU[uint64, cachedFamily]
+	bytes   int // the sum of the entries' memoryBytes
 }
 
 type cachedFamily struct {
@@ -52,12 +56,46 @@ type cachedFamily struct {
 	family *dto.MetricFamily
 }
 
+// memoryBytes estimates the heap an entry holds: its text, the parser's copy of
+// the strings in it, and the structs of each sample and label. The third length is headroom for the
+// allocator, which rounds a copy just over 32 KiB up by a quarter.
+func (f cachedFamily) memoryBytes() int {
+	const sampleBytes, labelBytes = 256, 128
+	size := 3*len(f.raw) + sampleBytes*len(f.family.GetMetric())
+	for _, m := range f.family.GetMetric() {
+		size += labelBytes * len(m.GetLabel())
+	}
+	return size
+}
+
 func newFamilyCache() *familyCache {
-	entries, err := lru.New[uint64, cachedFamily](familyCacheSize)
+	c := &familyCache{}
+	entries, err := simplelru.NewLRU(familyCacheSize, func(_ uint64, evicted cachedFamily) {
+		c.bytes -= evicted.memoryBytes()
+	})
 	if err != nil {
 		panic(err) // only for a non-positive size
 	}
-	return &familyCache{entries: entries}
+	c.entries = entries
+	return c
+}
+
+func (c *familyCache) lookup(key uint64) (cachedFamily, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.entries.Get(key)
+}
+
+func (c *familyCache) add(key uint64, entry cachedFamily) {
+	size := entry.memoryBytes()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries.Remove(key) // Add would replace the entry without calling the eviction callback
+	c.entries.Add(key, entry)
+	c.bytes += size
+	for c.bytes > familyCacheBytes {
+		c.entries.RemoveOldest()
+	}
 }
 
 // parse parses kept, a text-format response, taking the families of the cacheable runs from the
@@ -97,7 +135,7 @@ func (c *familyCache) parse(kept []byte, runs []familyRun) (PrometheusMetricMap,
 // to that single family.
 func (c *familyCache) get(raw []byte, name string) *dto.MetricFamily {
 	key := xxhash.Sum64(raw)
-	if entry, ok := c.entries.Get(key); ok && bytes.Equal(entry.raw, raw) {
+	if entry, ok := c.lookup(key); ok && bytes.Equal(entry.raw, raw) {
 		return entry.family
 	}
 	families, err := parseMetrics(bytes.NewReader(raw))
@@ -105,7 +143,7 @@ func (c *familyCache) get(raw []byte, name string) *dto.MetricFamily {
 	if err != nil || len(families) != 1 || family == nil {
 		return nil
 	}
-	c.entries.Add(key, cachedFamily{raw: bytes.Clone(raw), family: family})
+	c.add(key, cachedFamily{raw: bytes.Clone(raw), family: family})
 	return family
 }
 
@@ -118,14 +156,16 @@ type familyRun struct {
 // familyRuns splits kept lines into runs of one family name and records the cacheable runs: a
 // gauge, counter or untyped family with one TYPE line, at most one HELP line, a sample of
 // heavyLabels or more labels, no sampleSuffixes suffix, and a name that starts no other run.
-// Comments and blank lines stay in the current run.
+// Comments and blank lines stay in the current run. The parser accepts quotes inside a name and
+// drops them, so a line with a quote in the name before its labels may belong to any family, and a
+// response with one has no cacheable runs.
 type familyRuns struct {
+	quoted    bool
 	name      []byte
 	start     int
 	helps     int
 	types     int
 	typed     bool
-	labels    int
 	heavy     bool
 	names     []uint64 // the name hash of each run
 	cacheable []familyRun
@@ -139,6 +179,7 @@ func (r *familyRuns) observe(line []byte, offset int) {
 	if !bytes.Equal(name, r.name) {
 		r.close(offset)
 		*r = familyRuns{
+			quoted:    r.quoted || bytes.IndexByte(name, '"') >= 0,
 			name:      append(r.name[:0], name...),
 			start:     offset,
 			names:     append(r.names, xxhash.Sum64(name)),
@@ -155,16 +196,14 @@ func (r *familyRuns) observe(line []byte, offset int) {
 			r.typed = true
 		}
 	case lineSample:
-		n := bytes.Count(rest, labelAssign)
-		r.labels += n
-		r.heavy = r.heavy || n >= heavyLabels
+		r.heavy = r.heavy || bytes.Count(rest, labelAssign) >= heavyLabels
 	}
 }
 
 // close ends the current run at offset end of the kept response.
 func (r *familyRuns) close(end int) {
 	if r.types == 1 && r.helps <= 1 && r.typed && r.heavy &&
-		r.labels <= maxCachedLabels && end-r.start <= maxCachedRunBytes && !hasSampleSuffix(r.name) {
+		end-r.start <= maxCachedRunBytes && !hasSampleSuffix(r.name) {
 		r.cacheable = append(r.cacheable, familyRun{name: string(r.name), start: r.start, end: end})
 	}
 }
@@ -173,6 +212,9 @@ func (r *familyRuns) close(end int) {
 // second run, such as a later TYPE line, must reach the parser together with its other lines.
 func (r *familyRuns) finish(end int) []familyRun {
 	r.close(end)
+	if r.quoted {
+		return nil
+	}
 	runs := r.cacheable[:0]
 	for _, run := range r.cacheable {
 		hash := xxhash.Sum64String(run.name)
