@@ -208,8 +208,20 @@ const (
 	FieldChoices      = "choices"
 	FieldIndex        = "index"
 	FieldFinishReason = "finish_reason"
+	FieldStopReason   = "stop_reason"
+	FieldToolCalls    = "tool_calls"
+	FieldFunctionCall = "function_call"
 	FieldMessage      = "message"
 	FieldDelta        = "delta"
+)
+
+// Canonical finish_reason and stop_reason values reported by model servers.
+const (
+	FinishReasonStop         = "stop"
+	FinishReasonLength       = "length"
+	FinishReasonToolCalls    = "tool_calls"
+	FinishReasonFunctionCall = "function_call"
+	StopReasonToolUse        = "tool_use"
 )
 
 // Usage fields in a response body. Chat Completions and Completions report
@@ -278,7 +290,10 @@ const (
 
 // ResponsesItemTypeMessage is the Responses input item type of a role-tagged
 // message. An item that omits FieldType is a message too.
-const ResponsesItemTypeMessage = "message"
+const (
+	ResponsesItemTypeMessage      = "message"
+	ResponsesItemTypeFunctionCall = "function_call"
+)
 
 // Anthropic Messages block types. An image block holds its image in a
 // FieldSource object; a tool_result block holds the tool's output under
@@ -286,14 +301,17 @@ const ResponsesItemTypeMessage = "message"
 const (
 	BlockTypeImage      = "image"
 	BlockTypeToolResult = "tool_result"
+	BlockTypeToolUse    = "tool_use"
 )
 
 // Anthropic Messages stream event types, the values a data line's FieldType
-// takes, for the events that carry usage. message_start nests its usage under
-// FieldMessage; message_delta carries FieldUsage at the top level.
+// takes, for the events that carry usage or response signals. message_start
+// nests its usage under FieldMessage; message_delta carries FieldUsage and
+// delta.stop_reason; content_block_start declares tool_use blocks.
 const (
-	MessageEventStart = "message_start"
-	MessageEventDelta = "message_delta"
+	MessageEventStart             = "message_start"
+	MessageEventDelta             = "message_delta"
+	MessageEventContentBlockStart = "content_block_start"
 )
 
 // ThinkingTypeEnabled is the Messages thinking.type that carries a budget_tokens

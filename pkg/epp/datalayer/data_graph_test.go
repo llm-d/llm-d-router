@@ -29,6 +29,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -182,9 +183,10 @@ func (m *MockSchedulingPlugin) Consumes() fwkplugin.DataDependencies {
 // mockRequestHeaderProducer publishes a request attribute from RequestHeader,
 // before flow control.
 type mockRequestHeaderProducer struct {
-	name     string
-	produces map[fwkplugin.DataKey]any
-	consumes map[fwkplugin.DataKey]any
+	name                 string
+	produces             map[fwkplugin.DataKey]any
+	consumes             map[fwkplugin.DataKey]any
+	optionalInPreRequest map[fwkplugin.DataKey]any
 }
 
 func (m *mockRequestHeaderProducer) TypedName() fwkplugin.TypedName {
@@ -194,7 +196,7 @@ func (m *mockRequestHeaderProducer) TypedName() fwkplugin.TypedName {
 func (m *mockRequestHeaderProducer) Produces() map[fwkplugin.DataKey]any { return m.produces }
 
 func (m *mockRequestHeaderProducer) Consumes() fwkplugin.DataDependencies {
-	return fwkplugin.DataDependencies{Required: m.consumes}
+	return fwkplugin.DataDependencies{Required: m.consumes, OptionalInPreRequest: m.optionalInPreRequest}
 }
 
 func (m *mockRequestHeaderProducer) RequestHeader(context.Context, *fwksched.InferenceRequest) error {
@@ -278,6 +280,73 @@ func TestValidatePluginExecutionOrder(t *testing.T) {
 				return
 			}
 			assert.NoError(t, err)
+		})
+	}
+}
+
+// TestOptionalInPreRequestOrder checks that a key read only in PreRequest may
+// come from a plugin that runs after RequestHeader, and that this relaxes the
+// layer check for that key alone.
+func TestOptionalInPreRequestOrder(t *testing.T) {
+	keyA := fwkplugin.NewDataKey("keyA", "mock")
+	keyB := fwkplugin.NewDataKey("keyB", "mock")
+	keySched := fwkplugin.NewDataKey("keySched", "mock")
+	producer := &mockDataProducerP{name: "A", produces: map[fwkplugin.DataKey]any{keyA: 0, keyB: 0}}
+
+	t.Run("runs_after_the_producer", func(t *testing.T) {
+		consumer := &mockRequestHeaderRecorder{mockRequestHeaderProducer{
+			name: "recorder", optionalInPreRequest: map[fwkplugin.DataKey]any{keyA: 0, keySched: 0},
+		}}
+		order, err := ValidateAndOrderDataDependencies([]fwkplugin.Plugin{consumer, producer})
+		require.NoError(t, err)
+		require.Equal(t, []string{producer.TypedName().String(), consumer.TypedName().String()}, order)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		consumer fwkplugin.Plugin
+		wantErr  string
+	}{
+		{
+			// The producer publishes both keys, so the allowed one must not hide the other.
+			name: "another_key_of_the_same_producer_is_read_earlier",
+			consumer: &mockRequestHeaderRecorder{mockRequestHeaderProducer{
+				name:                 "recorder",
+				consumes:             map[fwkplugin.DataKey]any{keyB: 0},
+				optionalInPreRequest: map[fwkplugin.DataKey]any{keyA: 0},
+			}},
+			wantErr: "invalid plugin layer execution order",
+		},
+		{
+			name: "key_is_also_read_earlier",
+			consumer: &mockRequestHeaderRecorder{mockRequestHeaderProducer{
+				name:                 "recorder",
+				consumes:             map[fwkplugin.DataKey]any{keyA: 0},
+				optionalInPreRequest: map[fwkplugin.DataKey]any{keyA: 0},
+			}},
+			wantErr: "invalid plugin layer execution order",
+		},
+		{
+			name: "type_mismatch",
+			consumer: &mockRequestHeaderRecorder{mockRequestHeaderProducer{
+				name: "recorder", optionalInPreRequest: map[fwkplugin.DataKey]any{keyA: ""},
+			}},
+			wantErr: "with type string, but the producer declared type int",
+		},
+		{
+			name: "consumer_without_pre_request",
+			consumer: &mockRequestHeaderProducer{
+				name: "header", optionalInPreRequest: map[fwkplugin.DataKey]any{keyA: 0},
+			},
+			wantErr: "does not implement PreRequest",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Map iteration order picks the key that is checked first.
+			for range 20 {
+				_, err := ValidateAndOrderDataDependencies([]fwkplugin.Plugin{producer, tc.consumer})
+				require.ErrorContains(t, err, tc.wantErr)
+			}
 		})
 	}
 }
@@ -848,6 +917,13 @@ func TestCreateMissingDataProducers_UnproducedOptionalKey(t *testing.T) {
 				&mockDataProducerP{name: "other", pluginType: typeB, produces: map[fwkplugin.DataKey]any{keyB.WithNonEmptyProducerName("other"): nil}},
 			},
 			wantFields: `"plugin"="consumer" "dataKey"="keyA/producer-a"`,
+		},
+		{
+			name: "key_read_only_in_pre_request",
+			existingPlugins: []fwkplugin.Plugin{
+				&mockRequestHeaderRecorder{mockRequestHeaderProducer{name: "recorder", optionalInPreRequest: map[fwkplugin.DataKey]any{keyA: nil}}},
+			},
+			wantFields: `"plugin"="recorder" "dataKey"="keyA/producer-a"`,
 		},
 	}
 

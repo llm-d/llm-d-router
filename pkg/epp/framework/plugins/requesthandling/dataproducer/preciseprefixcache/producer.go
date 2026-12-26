@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"strings"
+	"sync"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -33,6 +35,8 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -88,6 +92,7 @@ var (
 	_ fwkrh.ResponseBodyProcessor       = &speculativeLifecycleReleaser{}
 	_ fwkrh.ResponseBodyEndOfStreamOnly = &speculativeLifecycleReleaser{}
 	_ plugin.StateDumper                = &Producer{}
+	_ attrprefix.PrefixCachePeeker      = (*Producer)(nil)
 )
 
 // subscriberManager is the subset of kvevents.SubscriberManager the producer
@@ -121,12 +126,18 @@ type Producer struct {
 	kvEventsConfig     *kvevents.Config
 	podSelector        labels.Selector // nil matches every endpoint.
 
-	dk plugin.DataKey
+	dk             plugin.DataKey
+	promptHashesDK plugin.DataKey
 	// aliasSlot publishes the match info under a default key as well. Nil unless
 	// EnableDefaultKeyAlias set a key.
 	aliasSlot *datalayer.Slot[*attrprefix.PrefixCacheMatchInfo]
+	// aliasPromptHashes publishes the prompt block hashes under
+	// PromptBlockHashesDataKey as well.
+	aliasPromptHashes bool
 
-	pluginState *plugin.PluginState
+	pluginState       *plugin.PluginState
+	endpointToPodIDMu sync.RWMutex
+	endpointToPodID   map[types.NamespacedName]string // endpoint ID -> KV-index podIdentifier
 
 	// speculative holds the routing-decision hints the indexer matches next
 	// to the KV-block index; nil when speculativeIndexing is disabled.
@@ -330,6 +341,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		kvEventsConfig:              config.KVEventsConfig,
 		podSelector:                 podSelector,
 		dk:                          attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
+		promptHashesDK:              attrprefix.PromptBlockHashesDataKey.WithNonEmptyProducerName(name),
 		pluginState:                 plugin.NewPluginState(ctx),
 		speculative:                 speculative,
 		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
@@ -403,28 +415,148 @@ func sortedCapped(in []string, limit int) []string {
 	return out
 }
 
-// Produces declares the endpoint matches, under the default key as well once
-// EnableDefaultKeyAlias was called, and the request's prefix prediction.
+// Produces declares the endpoint matches and the prompt block hashes, under
+// their default keys as well once EnableDefaultKeyAlias was called, and the
+// request's prefix prediction.
 func (p *Producer) Produces() map[plugin.DataKey]any {
 	produced := map[plugin.DataKey]any{
-		p.dk: attrprefix.PrefixCacheMatchInfo{},
+		p.dk:             attrprefix.PrefixCacheMatchInfo{},
+		p.promptHashesDK: attrprefix.PromptBlockHashes{},
 		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
 	}
 	if p.aliasSlot != nil {
 		produced[p.aliasSlot.DataKey()] = attrprefix.PrefixCacheMatchInfo{}
 	}
+	if p.aliasPromptHashes {
+		produced[attrprefix.PromptBlockHashesDataKey] = attrprefix.PromptBlockHashes{}
+	}
 	return produced
 }
 
 // EnableDefaultKeyAlias makes the producer publish its match info under
-// defaultKey as well; the empty key turns that off. The engine calls it at
-// startup, before the first request.
+// defaultKey as well, and its prompt block hashes under
+// PromptBlockHashesDataKey. The empty key turns the match info alias off. The
+// hashes alias stays: it costs one request attribute rather than one write per
+// endpoint, and its readers need not read the default match info key. The
+// engine calls it at startup, before the first request.
 func (p *Producer) EnableDefaultKeyAlias(defaultKey plugin.DataKey) {
 	if defaultKey == (plugin.DataKey{}) {
 		p.aliasSlot = nil
 		return
 	}
 	p.aliasSlot = datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](defaultKey)
+	p.aliasPromptHashes = true
+}
+
+// PeekPrefixMatch returns the contiguous leading block count in hashes cached
+// on endpointID and the endpoint's block size in tokens, without updating eviction
+// recency or recording hot-path lookup metrics. Returns ok=false when the
+// underlying KV index backend does not support non-promoting peek (and no
+// speculative hit matches).
+func (p *Producer) PeekPrefixMatch(hashes []uint64, endpointID string) (matchedBlocks int, blockSize int, ok bool) {
+	blockSize = p.blockSizeTokens
+	if p.kvCacheIndexer == nil {
+		return 0, blockSize, false
+	}
+	if len(hashes) == 0 || endpointID == "" {
+		return 0, blockSize, true
+	}
+	podID := p.lookupPodID(endpointID)
+	if format := p.kvCacheIndexer.CacheFormat(podID); format.BlockSize > 0 {
+		blockSize = format.BlockSize
+	}
+	blockKeys := make([]kvblock.BlockHash, len(hashes))
+	for i, h := range hashes {
+		blockKeys[i] = kvblock.BlockHash(h)
+	}
+	matched, supported := kvblock.PeekPrefix(p.kvCacheIndexer.KVBlockIndex(), blockKeys, podID)
+	specMatched := 0
+	if p.speculative != nil {
+		if hints := p.speculative.Match(blockKeys, sets.New(podID)); hints[podID] > 0 {
+			specMatched = hints[podID]
+		}
+	}
+	if !supported && specMatched == 0 {
+		return 0, blockSize, false
+	}
+	if specMatched > matched {
+		matched = specMatched
+	}
+	return matched, blockSize, true
+}
+
+func (p *Producer) recordEndpointPodID(id types.NamespacedName, podID string) {
+	if id.Name == "" || podID == "" {
+		return
+	}
+	p.endpointToPodIDMu.RLock()
+	existing, ok := p.endpointToPodID[id]
+	p.endpointToPodIDMu.RUnlock()
+	if ok && existing == podID {
+		return
+	}
+	p.endpointToPodIDMu.Lock()
+	if p.endpointToPodID == nil {
+		p.endpointToPodID = make(map[types.NamespacedName]string)
+	}
+	p.endpointToPodID[id] = podID
+	p.endpointToPodIDMu.Unlock()
+}
+
+func (p *Producer) deleteEndpointPodID(id types.NamespacedName) {
+	p.endpointToPodIDMu.Lock()
+	delete(p.endpointToPodID, id)
+	p.endpointToPodIDMu.Unlock()
+}
+
+func (p *Producer) lookupPodID(endpointID string) string {
+	var key types.NamespacedName
+	if ns, name, hasSlash := strings.Cut(endpointID, string(types.Separator)); hasSlash {
+		key = types.NamespacedName{Namespace: ns, Name: name}
+	} else {
+		key = types.NamespacedName{Name: endpointID}
+	}
+	p.endpointToPodIDMu.RLock()
+	podID, ok := p.endpointToPodID[key]
+	p.endpointToPodIDMu.RUnlock()
+	if ok {
+		return podID
+	}
+	return endpointID
+}
+
+func (p *Producer) publishPromptBlockHashes(request *scheduling.InferenceRequest, blockSize int, keys []kvblock.BlockHash) {
+	if request == nil || len(keys) == 0 {
+		return
+	}
+	raw := make([]uint64, len(keys))
+	for i, k := range keys {
+		raw[i] = uint64(k)
+	}
+	hashes := attrprefix.PromptBlockHashes{
+		ProducerName:    p.typedName.Name,
+		BlockSizeTokens: blockSize,
+		Hashes:          raw,
+	}
+	request.PutAttribute(p.promptHashesDK, hashes)
+	if p.aliasPromptHashes {
+		request.PutAttribute(attrprefix.PromptBlockHashesDataKey, hashes)
+	}
+}
+
+// preferCacheFormat orders formats by every CacheFormat field, so two distinct
+// formats never tie.
+func preferCacheFormat(a, b kvblock.CacheFormat) bool {
+	if a.BlockSize != b.BlockSize {
+		return a.BlockSize < b.BlockSize
+	}
+	if a.Bigram != b.Bigram {
+		return !a.Bigram && b.Bigram
+	}
+	if a.MaskMMTokens != b.MaskMMTokens {
+		return b.MaskMMTokens
+	}
+	return !a.LookaheadHashed && b.LookaheadHashed
 }
 
 // Consumes declares the TokenizedRequest dependency from token-producer so
@@ -499,6 +631,7 @@ func (p *Producer) Produce(ctx context.Context,
 		}
 		if md := endpoint.GetMetadata(); md != nil {
 			podID := p.indexPodIdentifier(md)
+			p.recordEndpointPodID(md.ID, podID)
 			format := p.kvCacheIndexer.CacheFormat(podID)
 			if !maskMM {
 				format.MaskMMTokens = false
@@ -537,6 +670,7 @@ func (p *Producer) Produce(ctx context.Context,
 		if p.speculative != nil {
 			keysByFormat = map[kvblock.CacheFormat][][]kvblock.BlockHash{firstFormat: perPromptKeys}
 		}
+		p.publishPromptBlockHashes(request, firstFormat.BlockSize, perPromptKeys[0])
 		state, totalBlocks, maxMatch, maxMMMatch, mmTracked, err := p.matchAndPublishFormat(ctx, span, request, all,
 			perPromptKeys, perPromptMMContent, perPromptServable, firstFormat)
 		if err != nil {
@@ -550,6 +684,11 @@ func (p *Producer) Produce(ctx context.Context,
 		keysByFormat = make(map[kvblock.CacheFormat][][]kvblock.BlockHash, len(multiGroups))
 	}
 	hasKeys := false
+	var (
+		publishFormat kvblock.CacheFormat
+		publishHashes []kvblock.BlockHash
+		publishCount  int
+	)
 	results := make([]endpointResult, 0, len(endpoints))
 	for format, group := range multiGroups {
 		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
@@ -559,6 +698,13 @@ func (p *Producer) Produce(ctx context.Context,
 		}
 		if len(perPromptKeys) == 0 {
 			continue
+		}
+		if len(publishHashes) == 0 ||
+			len(group) > publishCount ||
+			(len(group) == publishCount && preferCacheFormat(format, publishFormat)) {
+			publishFormat = format
+			publishHashes = perPromptKeys[0]
+			publishCount = len(group)
 		}
 		hasKeys = true
 		if keysByFormat != nil {
@@ -570,6 +716,9 @@ func (p *Producer) Produce(ctx context.Context,
 			return err
 		}
 		results = append(results, groupResults...)
+	}
+	if len(publishHashes) > 0 {
+		p.publishPromptBlockHashes(request, publishFormat.BlockSize, publishHashes)
 	}
 	if !hasKeys {
 		if span.IsRecording() {

@@ -162,7 +162,10 @@ func (m *InMemoryIndex) onKeyEvicted(pc *PodCache) {
 	}
 }
 
-var _ Index = &InMemoryIndex{}
+var (
+	_ Index     = &InMemoryIndex{}
+	_ KeyPeeker = &InMemoryIndex{}
+)
 
 // PodCache holds one request key's pod entries in LRU order (least recent
 // first), bounded by the index's podCacheSize. A write builds a new slice and
@@ -343,6 +346,17 @@ func (pc *PodCache) matching(podIdentifier string) []PodEntry {
 	return matched
 }
 
+// hasPod reports whether pc holds at least one entry for podIdentifier.
+func (pc *PodCache) hasPod(podIdentifier string) bool {
+	entries := pc.load()
+	for i := range entries {
+		if entries[i].PodIdentifier == podIdentifier {
+			return true
+		}
+	}
+	return false
+}
+
 // internRecords pairs each entry with its pod and tier ordinals. A batch is
 // assigned all or nothing: when its new pods or tiers would exceed a cap, no
 // ordinal is consumed and the error names the cap.
@@ -438,6 +452,29 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 	}
 
 	return podsPerKey, nil
+}
+
+// PeekPrefix implements KeyPeeker, counting the contiguous leading blocks of
+// requestKeys held by podIdentifier without marking any key visited.
+func (m *InMemoryIndex) PeekPrefix(requestKeys []BlockHash, podIdentifier string) int {
+	if len(requestKeys) == 0 || podIdentifier == "" {
+		return 0
+	}
+	matched := 0
+	var buf [walkBatchMax]peeked
+	batch := walkBatchMin
+	for start := 0; start < len(requestKeys); {
+		end := min(start+batch, len(requestKeys))
+		for _, p := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
+			if p.pc == nil || !p.pc.hasPod(podIdentifier) {
+				return matched
+			}
+			matched++
+		}
+		start = end
+		batch = min(2*batch, walkBatchMax)
+	}
+	return matched
 }
 
 // Add adds a set of engineKeys/requestKeys and their associated pod entries to the index backend.
