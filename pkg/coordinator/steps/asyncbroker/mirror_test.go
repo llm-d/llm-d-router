@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -43,8 +44,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
 
 func newMirrorTestStep(t *testing.T, mirrorOverrides map[string]any, stepOverrides map[string]any) (*Step, *redis.Client, *redis.Client) {
@@ -1105,6 +1108,83 @@ func TestMirroringPassthroughOversizeResponseSkipsEval(t *testing.T) {
 	assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_results_stored_total", map[string]string{
 		"pool": "primary", "status": "skipped_oversize",
 	}), 1e-9)
+}
+
+// A passthrough reply that is cut off mid-body reaches the client as a partial
+// 200. It is not the primary model's answer, so it must not be recorded as one.
+func TestMirroringPassthroughIncompleteResponseSkipsEval(t *testing.T) {
+	const partial = `{"id":"primary-1","choices":[{"text":"half an ans`
+	for _, tc := range []struct {
+		name         string
+		clientLeaves bool
+	}{
+		{name: "upstream cuts the body"},
+		{name: "client leaves mid-body", clientLeaves: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coordmetrics.Reset()
+			reg := prometheus.NewRegistry()
+			require.NoError(t, coordmetrics.Register(reg))
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// The server notices the coordinator hanging up only once the
+				// request body has been read.
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, partial)
+				w.(http.Flusher).Flush()
+				if tc.clientLeaves {
+					<-r.Context().Done()
+				}
+				panic(http.ErrAbortHandler)
+			}))
+			defer upstream.Close()
+
+			step, primaryRDB, _ := newMirrorTestStep(t, nil, nil)
+			decode, err := steps.NewDecodeStep(gateway.New(config.GatewayConfig{Address: upstream.URL}), map[string]any{})
+			require.NoError(t, err)
+			pipe := pipeline.New([]pipeline.Step{step, decode})
+
+			reqCtx, _ := asyncReqCtx(t, `{"model":"test-model","prompt":"hello"}`, map[string]string{
+				defaultModeHeader:   "passthrough",
+				defaultTenantHeader: "team-a",
+			})
+			reqCtx.RequestID = "req-cut"
+			handled := make(chan struct{})
+			frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(handled)
+				reqCtx.ResponseWriter = w
+				_ = pipe.Execute(r.Context(), reqCtx)
+			}))
+			defer frontend.Close()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, frontend.URL, nil)
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			if tc.clientLeaves {
+				_, err = io.ReadFull(resp.Body, make([]byte, len(partial)))
+				require.NoError(t, err)
+				cancel()
+			} else {
+				_, err = io.ReadAll(resp.Body)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			}
+			<-handled
+			require.NoError(t, step.Close())
+
+			exists, err := primaryRDB.HExists(t.Context(), defaultPrimaryEvalQueue, envelopeID("team-a", "req-cut")).Result()
+			require.NoError(t, err)
+			assert.False(t, exists, "a cut-off passthrough response must skip eval recording")
+			assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_results_stored_total", map[string]string{
+				"pool": "primary", "status": "skipped_incomplete",
+			}), 1e-9)
+		})
+	}
 }
 
 type cancelOnSubmitter struct {
