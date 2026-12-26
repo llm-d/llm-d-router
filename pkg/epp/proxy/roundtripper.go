@@ -542,10 +542,21 @@ func (c *call) fail(err error) (*http.Response, error) {
 
 // timeoutError records the header timeout on the session and returns it.
 func (c *call) timeoutError() error {
-	err := fmt.Errorf("%w after %s", ErrResponseHeaderTimeout, c.rt.cfg.HeaderTimeout)
+	err := headerTimeoutError{after: c.rt.cfg.HeaderTimeout}
 	c.sess.RecordError(errcommon.Error{Code: errcommon.RequestTimeout, Msg: err.Error()})
 	return err
 }
+
+// headerTimeoutError is ErrResponseHeaderTimeout with the time that ran out.
+// Timeout reports true, as it does for the header timeout of net/http.
+type headerTimeoutError struct{ after time.Duration }
+
+func (e headerTimeoutError) Error() string {
+	return fmt.Sprintf("%v after %s", ErrResponseHeaderTimeout, e.after)
+}
+
+func (headerTimeoutError) Unwrap() error { return ErrResponseHeaderTimeout }
+func (headerTimeoutError) Timeout() bool { return true }
 
 // replyBody marks a synthetic response so RoundTrip ends the call at once.
 type replyBody struct{ io.Reader }

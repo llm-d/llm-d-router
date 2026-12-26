@@ -102,6 +102,13 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	case *pipeline.VLLMGRPCRequest:
 		return s.executeVLLMGRPC(ctx, reqCtx, g)
 	}
+	if canRerunCall(s.gwClient, reqCtx) {
+		// A re-run builds its bodies from reqCtx.Body again, so this attempt
+		// edits a copy.
+		body := reqCtx.Body
+		reqCtx.Body = maps.Clone(body)
+		defer func() { reqCtx.Body = body }()
+	}
 	requestCtx := ctx
 	ps := reqCtx.SGLangHTTPPrefillStream
 	decodeSucceeded := false
@@ -205,8 +212,13 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		}
 	}
 
+	transport := s.gwClient.Transport()
+	// The concurrent SGLang pair does not run again.
+	if ps == nil && canRerunCall(s.gwClient, reqCtx) {
+		transport = &rerunTransport{gwClient: s.gwClient, reqCtx: reqCtx}
+	}
 	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage)
-	out := serveDecode(logger, s.gwClient.Transport(), writer, proxyReq, coordmetrics.UpstreamDecode, onResponse)
+	out := serveDecode(logger, transport, writer, proxyReq, coordmetrics.UpstreamDecode, onResponse)
 	if err := finalize(); err != nil {
 		// The buffered tail could not be forwarded, so the client holds a
 		// truncated response. Nothing can be written to say so: the status and
@@ -237,6 +249,8 @@ func kvHandoffReplaySafe(conn kv.Connector) bool {
 // would also be insufficient, since injectUUIDs mutates nested values that a shallow
 // maps.Clone would still share. This is sound only while the pipeline runs steps
 // sequentially; if it ever goes concurrent, decode must copy like the others.
+// A re-run does read the body again, so while the call can run again, Execute
+// swaps in a copy and injectUUIDs copies the nested values.
 func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	logger := log.FromContext(ctx).WithName(DecodeStepName)
 	format := reqcommon.DetectAPIType(reqCtx.OriginalPath)
@@ -304,6 +318,9 @@ func (s *DecodeStep) injectUUIDs(reqCtx *pipeline.RequestContext, logger logr.Lo
 		return
 	}
 	if items, ok := promptItems(reqCtx.Body, apiType); ok {
+		if canRerunCall(s.gwClient, reqCtx) {
+			items = cloneItems(items)
+		}
 		injectMediaPartUUIDs(items, apiType, reqCtx.MultimodalEntries, logger)
 		setPromptItems(reqCtx.Body, apiType, items)
 	}
