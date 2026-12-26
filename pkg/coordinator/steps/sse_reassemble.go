@@ -61,9 +61,6 @@ const (
 // final response object with its own status, usage, and (on failure) error.
 const (
 	responseEventOutputTextDelta = "response.output_text.delta"
-	responseEventCompleted       = "response.completed"
-	responseEventIncomplete      = "response.incomplete"
-	responseEventFailed          = "response.failed"
 	fieldResponse                = "response"
 	fieldDelta                   = "delta"
 )
@@ -76,7 +73,6 @@ const (
 // message_stop ends the stream (there is no [DONE] marker). A non-text content
 // block (tool_use, thinking) makes the reply lossy, so force-streaming falls back.
 const (
-	messageEventContentStart = "content_block_start"
 	messageEventContentDelta = "content_block_delta"
 	messageEventStop         = "message_stop"
 
@@ -85,14 +81,13 @@ const (
 	objectMessage     = "message"
 	fieldMessage      = "message"
 	fieldContentBlock = "content_block"
-	fieldStopReason   = "stop_reason"
 	fieldStopSequence = "stop_sequence"
 )
 
 // Choice and envelope fields of a vLLM chat, completions or generate stream. A
 // choice's stop_reason is the stop string or token id that ended it, null when no
 // stop matched; it is a different field from the Anthropic Messages stop_reason
-// (fieldStopReason). foldedChoiceKeys and foldedFrameKeys list, per shape, the
+// (reqcommon.FieldStopReason). foldedChoiceKeys and foldedFrameKeys list, per shape, the
 // keys the fold reassembles into the reply; a non-null key outside them carries
 // data the forced reply would drop.
 const (
@@ -293,7 +288,7 @@ func (r *sseReassembler) addResponses(frame map[string]any) {
 		if delta, ok := frame[fieldDelta].(string); ok {
 			r.contentBytes += int64(len(delta))
 		}
-	case responseEventCompleted, responseEventIncomplete, responseEventFailed:
+	case reqcommon.ResponsesEventCompleted, reqcommon.ResponsesEventIncomplete, reqcommon.ResponsesEventFailed:
 		if resp, ok := frame[fieldResponse].(map[string]any); ok {
 			r.responseObject = resp
 		}
@@ -332,7 +327,7 @@ func (r *sseReassembler) addMessages(frame map[string]any) {
 		if usage, ok := msg[reqcommon.FieldUsage].(map[string]any); ok {
 			r.mergeUsage(usage)
 		}
-	case messageEventContentStart:
+	case reqcommon.MessageEventContentBlockStart:
 		// A non-text block (tool_use, thinking) is announced here before any delta;
 		// the fold keeps only text, so flag the reply lossy.
 		if block, ok := frame[fieldContentBlock].(map[string]any); ok {
@@ -356,7 +351,7 @@ func (r *sseReassembler) addMessages(frame map[string]any) {
 		}
 	case reqcommon.MessageEventDelta:
 		if delta, ok := frame[fieldDelta].(map[string]any); ok {
-			if sr, ok := delta[fieldStopReason]; ok {
+			if sr, ok := delta[reqcommon.FieldStopReason]; ok {
 				r.stopReason = sr
 			}
 			if ss, ok := delta[fieldStopSequence]; ok {
@@ -816,7 +811,7 @@ func (r *sseReassembler) encodeMessagesTail(e *replyEncoder) {
 	}
 	e.field(reqcommon.FieldRole, role)
 	if r.stopReason != nil {
-		e.field(fieldStopReason, r.stopReason)
+		e.field(reqcommon.FieldStopReason, r.stopReason)
 	}
 	if r.stopSequence != nil {
 		e.field(fieldStopSequence, r.stopSequence)

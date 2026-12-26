@@ -58,17 +58,18 @@ const (
 	LifecycleStatusNew LifecycleStatus = "new"
 	// LifecycleStatusRunning marks a session with at least one in-flight turn.
 	LifecycleStatusRunning LifecycleStatus = "running"
-	// LifecycleStatusActing marks a quiescent session whose last settled turn
-	// completed naturally and requested a client-side tool call.
+	// LifecycleStatusActing marks a quiescent session whose last served turn
+	// requested a client-side tool call.
 	LifecycleStatusActing LifecycleStatus = "acting"
 	// LifecycleStatusIdle marks a quiescent session not waiting on a tool call.
 	LifecycleStatusIdle LifecycleStatus = "idle"
-	// LifecycleStatusArchived marks a session whose cached state has been archived.
-	LifecycleStatusArchived LifecycleStatus = "archived"
 )
 
-// ResponseSignal carries end-of-stream response facts used to derive lifecycle status.
+// ResponseSignal carries end-of-stream response facts other than token usage.
 type ResponseSignal struct {
+	// Rejected marks a turn the model server did not serve: it answered with an
+	// error status, or the request was never forwarded to it.
+	Rejected     bool
 	FinishReason string
 	HasToolCalls bool
 }
@@ -90,18 +91,20 @@ func (s ResponseSignal) isToolCall() bool {
 // publishes it from RequestHeader, so flow-control and scheduling plugins read
 // the latest counters, endpoint binding, and token totals while the request waits.
 type SessionState struct {
-	SessionID              string
-	TurnsTaken             int64
-	Duration               time.Duration
-	LastSeenAt             time.Time
-	LastResponseAt         time.Time
-	InFlightRequests       int64
-	InFlightRequestIDs     []string
-	CompletedRequests      int64
-	TotalInputTokens       int64
-	TotalOutputTokens      int64
-	TotalCachedTokens      int64
-	Endpoint               string
+	SessionID          string
+	TurnsTaken         int64
+	Duration           time.Duration
+	LastSeenAt         time.Time
+	LastResponseAt     time.Time
+	InFlightRequests   int64
+	InFlightRequestIDs []string
+	CompletedRequests  int64
+	TotalInputTokens   int64
+	TotalOutputTokens  int64
+	TotalCachedTokens  int64
+	Endpoint           string
+	// ContextTokens is the latest served turn's prompt plus all of its
+	// completions, so a request with n > 1 counts every choice.
 	ContextTokens          int64
 	InFlightTokens         int64
 	Status                 LifecycleStatus
@@ -185,14 +188,13 @@ func (s EndpointSessions) Session(id string) (SessionState, bool) {
 	return SessionState{}, false
 }
 
-// Sessions returns a read-only slice of sessions currently bound to the
-// endpoint; Duration and LastSeenAt reflect when the snapshot was populated.
-// Callers must not mutate the returned slice.
+// Sessions returns a copy of every session currently bound to the endpoint. It
+// copies each session under the registry lock.
 func (s EndpointSessions) Sessions() []SessionState {
 	if s.bucket != nil {
 		return s.bucket.sessions()
 	}
-	return s.static
+	return slices.Clone(s.static)
 }
 
 type attributePeeker interface {
@@ -236,7 +238,9 @@ func (s *EndpointSessionSummary) Clone() fwkdl.Cloneable {
 }
 
 // PeekEndpointSessions returns the read-only EndpointSessions view published by
-// the default producer on ep without cloning, or the zero value and false if absent.
+// the default producer on ep without cloning, or the zero value and false if
+// absent. Read a producer with a custom name from ep.GetAttributes() under
+// EndpointSessionsDataKey.WithNonEmptyProducerName(name).
 func PeekEndpointSessions(ep fwkdl.Endpoint) (EndpointSessions, bool) {
 	if ep == nil {
 		return EndpointSessions{}, false

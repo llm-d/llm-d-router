@@ -883,17 +883,20 @@ func TestRegistryLifecycleStatusTransitions(t *testing.T) {
 	assert.Equal(t, LifecycleStatusIdle, s.Status)
 	assert.Equal(t, "stop", s.LastFinishReason)
 	assert.False(t, s.LastTurnHadToolCall)
+}
 
-	// Archived session transitions back to running on new dispatch.
-	registry.mu.Lock()
-	rec := registry.sessions["session-lifecycle"]
-	rec.state.Status = LifecycleStatusArchived
-	rec.publishLocked()
-	registry.mu.Unlock()
-	assert.Equal(t, LifecycleStatusArchived, registry.GetState("session-lifecycle").Status)
+func TestRegistryRejectedTurnKeepsLastCompletion(t *testing.T) {
+	t.Parallel()
 
-	registry.RecordDispatch("session-lifecycle", "req-5", "default/pod-a", 220, attrprefix.PromptBlockHashes{})
-	assert.Equal(t, LifecycleStatusRunning, registry.GetState("session-lifecycle").Status)
+	registry := &SessionStateRegistry{}
+	registry.RecordDispatch("s", "served", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
+	registry.RecordResponse("s", "served", true, TurnUsage{OutputTokens: 40, TotalTokens: 140}, ResponseSignal{})
+	registry.RecordDispatch("s", "rejected", "default/pod-b", 160, attrprefix.PromptBlockHashes{})
+	registry.RecordResponse("s", "rejected", true, TurnUsage{}, ResponseSignal{Rejected: true})
+
+	state := registry.GetState("s")
+	assert.Equal(t, int64(40), state.LastCompletionTokens)
+	assert.Equal(t, "default/pod-a", state.LastCompletionEndpoint)
 }
 
 func TestRegistryLifecycleConcurrentTurnsReferenceCountedRunning(t *testing.T) {

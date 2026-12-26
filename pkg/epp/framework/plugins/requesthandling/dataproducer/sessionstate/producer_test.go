@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	eppdatalayer "github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -392,6 +394,93 @@ func TestAbnormalTerminationDoesNotCompleteRequest(t *testing.T) {
 			assert.Zero(t, state.CompletedRequests)
 			assert.Zero(t, state.TotalInputTokens)
 			assert.Zero(t, state.TotalOutputTokens)
+		})
+	}
+}
+
+// Only a turn the model server served changes the session's footprint. An error
+// response still counts as completed.
+func TestRejectedTurnKeepsFootprint(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		cause         fwkrh.TerminationCause
+		headers       map[string]string
+		wantCompleted int64
+	}{
+		"client_error":    {cause: fwkrh.TerminationCauseNatural, headers: map[string]string{":status": "400"}, wantCompleted: 2},
+		"server_error":    {cause: fwkrh.TerminationCauseNatural, headers: map[string]string{"status": "503"}, wantCompleted: 2},
+		"grpc_error":      {cause: fwkrh.TerminationCauseError, headers: map[string]string{":status": "200", "grpc-status": "8"}, wantCompleted: 1},
+		"answered_by_epp": {cause: fwkrh.TerminationCauseAnswered, wantCompleted: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			producer := newTestProducer(t)
+			first := requestWithAgentIdentity("session-a")
+			require.NoError(t, producer.PreRequest(t.Context(), first, resultWithProfiles(1)))
+			producer.ResponseBody(t.Context(), first, finalResponse(fwkrh.TerminationCauseNatural, 100, 20), nil)
+
+			rejected := requestWithAgentIdentity("session-a")
+			rejected.RequestSizeBytes = 40_000
+			require.NoError(t, producer.PreRequest(t.Context(), rejected, resultWithProfiles(1)))
+			response := finalResponse(tc.cause, 0, 0)
+			response.Headers = tc.headers
+			producer.ResponseBody(t.Context(), rejected, response, nil)
+
+			state := producer.registry.GetState("session-a")
+			assert.Equal(t, int64(120), state.ContextTokens)
+			assert.Zero(t, state.InFlightTokens)
+			assert.Zero(t, state.InFlightRequests)
+			assert.Equal(t, tc.wantCompleted, state.CompletedRequests)
+		})
+	}
+}
+
+// A turn that ends without a served response leaves the last served turn's
+// outcome in place, so a session waiting on a tool call keeps waiting.
+func TestUnservedTurnKeepsLifecycle(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		cause   fwkrh.TerminationCause
+		headers map[string]string
+	}{
+		"server_error":      {cause: fwkrh.TerminationCauseNatural, headers: map[string]string{":status": "503"}},
+		"grpc_error":        {cause: fwkrh.TerminationCauseError, headers: map[string]string{":status": "200", "grpc-status": "8"}},
+		"answered_by_epp":   {cause: fwkrh.TerminationCauseAnswered},
+		"client_disconnect": {cause: fwkrh.TerminationCauseClientDisconnect, headers: map[string]string{":status": "200"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			producer := newTestProducer(t)
+			toolCall := finalResponse(fwkrh.TerminationCauseNatural, 100, 20)
+			toolCall.FinishReason = reqcommon.FinishReasonToolCalls
+			toolCall.HasToolCalls = true
+			unserved := finalResponse(tc.cause, 0, 0)
+			unserved.Headers = tc.headers
+
+			first := requestWithAgentIdentity("session-a")
+			require.NoError(t, producer.PreRequest(t.Context(), first, resultWithProfiles(1)))
+			producer.ResponseBody(t.Context(), first, toolCall, nil)
+			failed := requestWithAgentIdentity("session-a")
+			require.NoError(t, producer.PreRequest(t.Context(), failed, resultWithProfiles(1)))
+			assert.Equal(t, LifecycleStatusRunning, producer.registry.GetState("session-a").Status)
+			producer.ResponseBody(t.Context(), failed, unserved, nil)
+
+			state := producer.registry.GetState("session-a")
+			assert.Equal(t, LifecycleStatusActing, state.Status)
+			assert.Equal(t, reqcommon.FinishReasonToolCalls, state.LastFinishReason)
+			assert.True(t, state.LastTurnHadToolCall)
+
+			// The failed turn settles after a concurrent turn that called a tool.
+			slow, fast := requestWithAgentIdentity("session-b"), requestWithAgentIdentity("session-b")
+			require.NoError(t, producer.PreRequest(t.Context(), slow, resultWithProfiles(1)))
+			require.NoError(t, producer.PreRequest(t.Context(), fast, resultWithProfiles(1)))
+			producer.ResponseBody(t.Context(), fast, toolCall, nil)
+			producer.ResponseBody(t.Context(), slow, unserved, nil)
+			assert.Equal(t, LifecycleStatusActing, producer.registry.GetState("session-b").Status)
 		})
 	}
 }
@@ -1222,61 +1311,30 @@ func TestProducerTracksInFlightRequestIDsAcrossLifecycle(t *testing.T) {
 	assert.Empty(t, state.InFlightRequestIDs)
 	assert.Zero(t, state.InFlightRequests)
 	assert.Equal(t, LifecycleStatusIdle, state.Status)
-
-	// Context cancellation removes an in-flight request ID when EndOfStream never arrives.
-	cancelCtx, cancel := context.WithCancel(ctx)
-	req3 := requestWithAgentIdentity("session-ids")
-	req3.RequestID = "req-cancel"
-	require.NoError(t, producer.RequestHeader(cancelCtx, req3))
-	require.NoError(t, producer.PreRequest(cancelCtx, req3, resultWithNamedEndpoint("pod-a")))
-
-	state, _ = ReadSessionState(req3)
-	assert.Equal(t, []string{"req-cancel"}, state.InFlightRequestIDs)
-	assert.Equal(t, LifecycleStatusRunning, state.Status)
-
-	cancel()
-	require.Eventually(t, func() bool {
-		s, ok := ReadSessionState(req3)
-		return ok && len(s.InFlightRequestIDs) == 0 && s.InFlightRequests == 0 && s.Status == LifecycleStatusIdle
-	}, time.Second, 5*time.Millisecond)
 }
 
 func TestProducerInFlightTrackingIsolatesSharedRequestIDAcrossSessions(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	producer := newTestProducer(t)
-
-	// Scenario 1: Two sessions share one request ID; canceling session A rolls back
-	// only session A (making it evictable) and leaves session B running.
-	ctxA, cancelA := context.WithCancel(ctx)
-	defer cancelA()
-	ctxB, cancelB := context.WithCancel(ctx)
-	defer cancelB()
-
 	reqA := requestWithAgentIdentity("session-a")
-	reqA.RequestID = "shared-req-1"
+	reqA.RequestID = "shared-req"
 	reqB := requestWithAgentIdentity("session-b")
-	reqB.RequestID = "shared-req-1"
+	reqB.RequestID = "shared-req"
+	for _, req := range []*fwksched.InferenceRequest{reqA, reqB} {
+		require.NoError(t, producer.RequestHeader(ctx, req))
+		require.NoError(t, producer.PreRequest(ctx, req, resultWithNamedEndpoint("pod-a")))
+	}
 
-	require.NoError(t, producer.RequestHeader(ctxA, reqA))
-	require.NoError(t, producer.PreRequest(ctxA, reqA, resultWithNamedEndpoint("pod-a")))
-	require.NoError(t, producer.RequestHeader(ctxB, reqB))
-	require.NoError(t, producer.PreRequest(ctxB, reqB, resultWithNamedEndpoint("pod-a")))
-
-	cancelA()
-	require.Eventually(t, func() bool {
-		s, ok := ReadSessionState(reqA)
-		return ok && len(s.InFlightRequestIDs) == 0 && s.InFlightRequests == 0 && s.Status == LifecycleStatusIdle
-	}, time.Second, 5*time.Millisecond)
-
-	stateB, ok := ReadSessionState(reqB)
-	require.True(t, ok)
+	producer.RequestAbandoned(ctx, reqA)
+	stateA, _ := ReadSessionState(reqA)
+	assert.Equal(t, LifecycleStatusIdle, stateA.Status)
+	assert.Empty(t, stateA.InFlightRequestIDs)
+	stateB, _ := ReadSessionState(reqB)
 	assert.Equal(t, LifecycleStatusRunning, stateB.Status)
-	assert.Equal(t, int64(1), stateB.InFlightRequests)
-	assert.Equal(t, []string{"shared-req-1"}, stateB.InFlightRequestIDs)
+	assert.Equal(t, []string{"shared-req"}, stateB.InFlightRequestIDs)
 
-	// Session A must now be evictable while session B stays protected.
 	ttl := time.Hour
 	stale := time.Now().Add(-2 * ttl)
 	setRegistrySessionTimes(t, &producer.registry, "session-a", stale, stale)
@@ -1284,99 +1342,84 @@ func TestProducerInFlightTrackingIsolatesSharedRequestIDAcrossSessions(t *testin
 	producer.registry.EvictIdle(time.Now(), ttl)
 	assert.Equal(t, 1, registrySessionCount(&producer.registry), "session A must be evicted and session B retained")
 
-	cancelB()
-	require.Eventually(t, func() bool {
-		s, ok := ReadSessionState(reqB)
-		return ok && len(s.InFlightRequestIDs) == 0 && s.Status == LifecycleStatusIdle
-	}, time.Second, 5*time.Millisecond)
-
-	// Scenario 2: Session A completes normally while session B shares the request ID;
-	// session B remains running and its cancel hook still works.
-	ctxA2, cancelA2 := context.WithCancel(ctx)
-	defer cancelA2()
-	ctxB2, cancelB2 := context.WithCancel(ctx)
-	defer cancelB2()
-
-	reqA2 := requestWithAgentIdentity("session-a")
-	reqA2.RequestID = "shared-req-2"
-	reqB2 := requestWithAgentIdentity("session-b")
-	reqB2.RequestID = "shared-req-2"
-
-	require.NoError(t, producer.RequestHeader(ctxA2, reqA2))
-	require.NoError(t, producer.PreRequest(ctxA2, reqA2, resultWithNamedEndpoint("pod-a")))
-	require.NoError(t, producer.RequestHeader(ctxB2, reqB2))
-	require.NoError(t, producer.PreRequest(ctxB2, reqB2, resultWithNamedEndpoint("pod-a")))
-
-	producer.ResponseBody(ctxA2, reqA2, finalResponse(fwkrh.TerminationCauseNatural, 10, 5), nil)
-	stateA2, _ := ReadSessionState(reqA2)
-	assert.Equal(t, LifecycleStatusIdle, stateA2.Status)
-	stateB2, _ := ReadSessionState(reqB2)
-	assert.Equal(t, LifecycleStatusRunning, stateB2.Status)
-	assert.Equal(t, []string{"shared-req-2"}, stateB2.InFlightRequestIDs)
-
-	// RequestAbandoned on session A must not disturb session B.
-	producer.RequestAbandoned(ctxA2, reqA2)
-	stateB2, _ = ReadSessionState(reqB2)
-	assert.Equal(t, LifecycleStatusRunning, stateB2.Status)
-	assert.Equal(t, []string{"shared-req-2"}, stateB2.InFlightRequestIDs)
-
-	cancelB2()
-	require.Eventually(t, func() bool {
-		s, ok := ReadSessionState(reqB2)
-		return ok && len(s.InFlightRequestIDs) == 0 && s.Status == LifecycleStatusIdle
-	}, time.Second, 5*time.Millisecond)
+	producer.ResponseBody(ctx, reqB, finalResponse(fwkrh.TerminationCauseNatural, 10, 5), nil)
+	stateB, _ = ReadSessionState(reqB)
+	assert.Equal(t, LifecycleStatusIdle, stateB.Status)
+	assert.Equal(t, int64(1), stateB.CompletedRequests)
 }
 
-func TestProducerDuplicatePreRequestDoesNotBindSecondCancelHook(t *testing.T) {
+func TestProducerDuplicatePreRequestCountsOnce(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	producer := newTestProducer(t)
-
-	ctx1, cancel1 := context.WithCancel(ctx)
-	defer cancel1()
-	ctx2, cancel2 := context.WithCancel(ctx)
-	defer cancel2()
-
 	req := requestWithAgentIdentity("session-dup")
-	req.RequestID = "dup-req"
-	require.NoError(t, producer.RequestHeader(ctx1, req))
-	require.NoError(t, producer.PreRequest(ctx1, req, resultWithNamedEndpoint("pod-a")))
+	require.NoError(t, producer.RequestHeader(ctx, req))
+	require.NoError(t, producer.PreRequest(ctx, req, resultWithNamedEndpoint("pod-a")))
+	require.NoError(t, producer.PreRequest(ctx, req, resultWithNamedEndpoint("pod-a")))
 
-	// Replace the initial AfterFunc stop hook with a sentinel callback so any
-	// erroneous BindInFlightCancel on a duplicate PreRequest would invoke it.
-	firstReplaced := false
-	producer.registry.BindInFlightCancel("session-dup", "dup-req", func() bool {
-		firstReplaced = true
-		return true
-	})
-
-	// Duplicate PreRequest for the same (session, requestID) must be a no-op and
-	// must not bind a second context.AfterFunc.
-	require.NoError(t, producer.PreRequest(ctx2, req, resultWithNamedEndpoint("pod-a")))
-	assert.False(t, firstReplaced, "duplicate PreRequest must not replace or bind a second cancel hook")
-
-	cancel2()
-	state, ok := ReadSessionState(req)
-	require.True(t, ok)
-	assert.Equal(t, LifecycleStatusRunning, state.Status)
+	state, _ := ReadSessionState(req)
 	assert.Equal(t, int64(1), state.TurnsTaken)
-	assert.Equal(t, []string{"dup-req"}, state.InFlightRequestIDs)
+	assert.Equal(t, []string{req.RequestID}, state.InFlightRequestIDs)
 
-	// Explicitly overwriting a bound cancel callback invokes the previous stop func.
-	secondStopped := false
-	producer.registry.BindInFlightCancel("session-dup", "dup-req", func() bool {
-		secondStopped = true
-		return true
-	})
-	assert.True(t, firstReplaced, "overwriting a bound cancel hook must invoke the previous stop callback")
-	assert.False(t, secondStopped)
-
-	// Settling the turn invokes the latest stop callback and transitions to idle.
-	producer.ResponseBody(ctx1, req, finalResponse(fwkrh.TerminationCauseNatural, 10, 5), nil)
-	assert.True(t, secondStopped, "settling the turn must invoke the latest stop callback")
-	state, ok = ReadSessionState(req)
-	require.True(t, ok)
+	producer.ResponseBody(ctx, req, finalResponse(fwkrh.TerminationCauseNatural, 10, 5), nil)
+	state, _ = ReadSessionState(req)
 	assert.Empty(t, state.InFlightRequestIDs)
 	assert.Equal(t, LifecycleStatusIdle, state.Status)
+}
+
+// The response lifecycle alone ends an in-flight turn, so the time at which the
+// stream context is canceled never changes what is recorded.
+func TestProducerSettlesTurnOnceWhenContextEnds(t *testing.T) {
+	t.Parallel()
+
+	toolCall := finalResponse(fwkrh.TerminationCauseNatural, 100, 20)
+	toolCall.FinishReason = reqcommon.FinishReasonToolCalls
+	toolCall.HasToolCalls = true
+
+	for name, tc := range map[string]struct {
+		cancelBeforeEnd bool
+		response        *fwkrh.Response
+		wantStatus      LifecycleStatus
+		wantCompleted   int64
+	}{
+		"normal_completion":            {response: toolCall, wantStatus: LifecycleStatusActing, wantCompleted: 1},
+		"disconnect_during_final_body": {cancelBeforeEnd: true, response: toolCall, wantStatus: LifecycleStatusActing, wantCompleted: 1},
+		"disconnect_mid_stream":        {cancelBeforeEnd: true, response: finalResponse(fwkrh.TerminationCauseClientDisconnect, 0, 0), wantStatus: LifecycleStatusIdle},
+		"timeout":                      {cancelBeforeEnd: true, response: finalResponse(fwkrh.TerminationCauseError, 0, 0), wantStatus: LifecycleStatusIdle},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				producer := newTestProducer(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := requestWithAgentIdentity("session-a")
+				require.NoError(t, producer.RequestHeader(ctx, req))
+				require.NoError(t, producer.PreRequest(ctx, req, resultWithNamedEndpoint("pod-a")))
+
+				if tc.cancelBeforeEnd {
+					cancel()
+					synctest.Wait()
+					state, _ := ReadSessionState(req)
+					assert.Equal(t, LifecycleStatusRunning, state.Status)
+				}
+				producer.ResponseBody(ctx, req, tc.response, nil)
+				settled, _ := ReadSessionState(req)
+				assert.Equal(t, tc.wantStatus, settled.Status)
+				assert.Equal(t, tc.wantCompleted, settled.CompletedRequests)
+				assert.Equal(t, int64(tc.response.Usage.PromptTokens), settled.TotalInputTokens)
+				assert.Equal(t, tc.response.FinishReason, settled.LastFinishReason)
+				assert.Empty(t, settled.InFlightRequestIDs)
+				assert.Zero(t, settled.InFlightTokens)
+
+				cancel()
+				synctest.Wait()
+				producer.ResponseBody(ctx, req, tc.response, nil)
+				producer.RequestAbandoned(ctx, req)
+				final, _ := ReadSessionState(req)
+				assert.Equal(t, settled, final)
+			})
+		})
+	}
 }
