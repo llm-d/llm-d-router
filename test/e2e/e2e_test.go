@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -871,17 +872,18 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			gomega.Expect(scaledUpPrefillPods).Should(gomega.BeEmpty())
 			gomega.Expect(scaledUpDecodePods).Should(gomega.HaveLen(2))
 
-			var scaledNsHdr, scaledPodHdr string
-			// Run inference multiple times until one is scheduled on the new pod
-			for range 30 {
-				scaledNsHdr, scaledPodHdr, _ = runCompletion(extraPrompt, simModelName)
-				gomega.Expect(scaledNsHdr).Should(gomega.Equal(nsName))
-				gomega.Expect(scaledPodHdr).Should(gomega.BeElementOf(scaledUpDecodePods))
-				if scaledPodHdr != podHdr {
-					break
+			// Wait for EPP pod discovery and initial metrics scrape past utilization-detector's staleness filter.
+			gomega.Eventually(func(g gomega.Gomega) {
+				scaledNsHdr, scaledPodHdr, _, err := tryCompletion(extraPrompt)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				if scaledNsHdr != nsName {
+					gomega.StopTrying(fmt.Sprintf("unexpected namespace header %q, want %q", scaledNsHdr, nsName)).Now()
 				}
-			}
-			gomega.Expect(scaledPodHdr).ShouldNot(gomega.Equal(podHdr))
+				if !slices.Contains(scaledUpDecodePods, scaledPodHdr) {
+					gomega.StopTrying(fmt.Sprintf("unexpected pod header %q, not in %v", scaledPodHdr, scaledUpDecodePods)).Now()
+				}
+				g.Expect(scaledPodHdr).NotTo(gomega.Equal(podHdr))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 
 			k8s.ScaleDeployment(testConfig, nsName, modelServers, -1)
 
@@ -890,12 +892,15 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			gomega.Expect(scaledDownDecodePods).Should(gomega.HaveLen(1))
 			gomega.Expect(scaledDownDecodePods[0]).Should(gomega.BeElementOf(scaledUpDecodePods))
 
-			// Run multiple times and insure that they are scheduled on the remaining pod
-			for range 5 {
-				nsHdr, podHdr, _ = runCompletion(simplePrompt, simModelName)
-				gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
-				gomega.Expect(podHdr).Should(gomega.Equal(scaledDownDecodePods[0]))
-			}
+			// Wait for EPP to process PodDelete and route consecutive requests to the remaining pod.
+			gomega.Eventually(func(g gomega.Gomega) {
+				scaledDownNsHdr, scaledDownPodHdr, _, err := tryCompletion(simplePrompt)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				if scaledDownNsHdr != nsName {
+					gomega.StopTrying(fmt.Sprintf("unexpected namespace header %q, want %q", scaledDownNsHdr, nsName)).Now()
+				}
+				g.Expect(scaledDownPodHdr).To(gomega.Equal(scaledDownDecodePods[0]))
+			}, testConfig.ReadyTimeout, testConfig.Interval).MustPassRepeatedly(5).Should(gomega.Succeed())
 		})
 	}))
 
@@ -913,34 +918,44 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			nsHdr, podHdr, portHdr := runCompletion(simplePrompt, simModelName)
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
+			gomega.Expect(portHdr).ShouldNot(gomega.BeEmpty())
 
-			var parallelNsHdr, parallelPodHdr, parallelPortHdr string
-
-			// Run inference multiple times until one is scheduled on the other port
-			for range 30 {
-				parallelNsHdr, parallelPodHdr, parallelPortHdr = runCompletion(extraPrompt, simModelName)
-				gomega.Expect(parallelNsHdr).Should(gomega.Equal(nsName))
-				gomega.Expect(parallelPodHdr).Should(gomega.Equal(decodePods[0]))
-				if parallelPortHdr != portHdr {
-					break
+			// Wait for EPP to scrape both rank endpoints past utilization-detector's staleness filter.
+			gomega.Eventually(func(g gomega.Gomega) {
+				parallelNsHdr, parallelPodHdr, parallelPortHdr, err := tryCompletion(extraPrompt)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				if parallelNsHdr != nsName {
+					gomega.StopTrying(fmt.Sprintf("unexpected namespace header %q, want %q", parallelNsHdr, nsName)).Now()
 				}
-			}
-			gomega.Expect(parallelPortHdr).ShouldNot(gomega.Equal(portHdr))
+				if parallelPodHdr != decodePods[0] {
+					gomega.StopTrying(fmt.Sprintf("unexpected pod header %q, want %q", parallelPodHdr, decodePods[0])).Now()
+				}
+				if parallelPortHdr == "" {
+					gomega.StopTrying("unexpected empty port header").Now()
+				}
+				g.Expect(parallelPortHdr).NotTo(gomega.Equal(portHdr))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 
 			nsHdr, podHdr, portHdr = runChatCompletion(simplePrompt, simModelName)
 			gomega.Expect(nsHdr).Should(gomega.Equal(nsName))
 			gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
+			gomega.Expect(portHdr).ShouldNot(gomega.BeEmpty())
 
-			// Run inference multiple times until one is scheduled on the other port
-			for range 30 {
-				parallelNsHdr, parallelPodHdr, parallelPortHdr = runChatCompletion(extraPrompt, simModelName)
-				gomega.Expect(parallelNsHdr).Should(gomega.Equal(nsName))
-				gomega.Expect(parallelPodHdr).Should(gomega.Equal(decodePods[0]))
-				if parallelPortHdr != portHdr {
-					break
+			// Verify chat completions also distribute across both rank endpoints.
+			gomega.Eventually(func(g gomega.Gomega) {
+				parallelNsHdr, parallelPodHdr, parallelPortHdr, err := tryChatCompletion(extraPrompt)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				if parallelNsHdr != nsName {
+					gomega.StopTrying(fmt.Sprintf("unexpected namespace header %q, want %q", parallelNsHdr, nsName)).Now()
 				}
-			}
-			gomega.Expect(parallelPortHdr).ShouldNot(gomega.Equal(portHdr))
+				if parallelPodHdr != decodePods[0] {
+					gomega.StopTrying(fmt.Sprintf("unexpected pod header %q, want %q", parallelPodHdr, decodePods[0])).Now()
+				}
+				if parallelPortHdr == "" {
+					gomega.StopTrying("unexpected empty port header").Now()
+				}
+				g.Expect(parallelPortHdr).NotTo(gomega.Equal(portHdr))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 		})
 	}))
 })

@@ -152,7 +152,7 @@ func eppPodReady(oldPodName string, nsName string, selector map[string]string) f
 // completionRoutedToNamespace sends one completion and reports an error on any
 // failure or namespace-header mismatch, for use inside Eventually blocks.
 func completionRoutedToNamespace(nsName string) error {
-	nsHdr, _, err := tryCompletion(simplePrompt, simModelName)
+	nsHdr, _, _, err := tryCompletion(simplePrompt)
 	if err != nil {
 		return err
 	}
@@ -188,7 +188,7 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 
 			ginkgo.By("Verifying new requests eventually route to a pod other than the killed one")
 			gomega.Eventually(func() error {
-				nsHdr, podHdr, err := tryCompletion(simplePrompt, simModelName)
+				nsHdr, podHdr, _, err := tryCompletion(simplePrompt)
 				if err != nil {
 					return err
 				}
@@ -302,10 +302,7 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 			k8s.ScaleDeployment(testConfig, nsName, modelServers, 1)
 
 			ginkgo.By("Verifying requests succeed after recovery")
-			gomega.Eventually(func() string {
-				nsHdr, _, _ := runCompletion(simplePrompt, simModelName)
-				return nsHdr
-			}, eppRecoveryTimeout, 2*time.Second).Should(gomega.Equal(nsName))
+			gomega.Eventually(completionRoutedToNamespace, eppRecoveryTimeout, 2*time.Second).WithArguments(nsName).Should(gomega.Succeed())
 		})
 	}))
 
