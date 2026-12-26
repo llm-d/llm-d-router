@@ -237,14 +237,18 @@ func newGatewayClient(cfg config.GatewayConfig, logger logr.Logger) (*gateway.Cl
 // coordinator server first serves for cfg.DrainTimeout with /readyz failing
 // and every response closing its connection. On any exit condition both
 // servers are drained before run returns: the coordinator server bounded by
-// cfg.ShutdownTimeout, the metrics server by metricsShutdownTimeout. A
+// cfg.ShutdownTimeout, then the metrics server by metricsShutdownTimeout, so
+// /metrics stays up while the coordinator server handles requests. A
 // non-positive MetricsPort disables the metrics endpoint entirely. lis, when
 // non-nil, is an already bound listener the coordinator server serves on
 // instead of binding cfg.ListenAddr itself; production passes nil.
 func run(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis net.Listener) error {
 	g, gctx := errgroup.WithContext(ctx)
+	// metricsCtx outlives gctx: it ends once the coordinator server has stopped.
+	metricsCtx, stopMetrics := context.WithCancel(context.WithoutCancel(ctx))
 
 	g.Go(func() error {
+		defer stopMetrics()
 		errCh := make(chan error, 1)
 		go func() {
 			if lis != nil {
@@ -280,7 +284,7 @@ func run(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis n
 
 	if cfg.MetricsPort > 0 {
 		g.Go(func() error {
-			return serveMetrics(gctx, cfg.MetricsPort, cfg.MetricsCertDir, nil)
+			return serveMetrics(metricsCtx, cfg.MetricsPort, cfg.MetricsCertDir, nil)
 		})
 	}
 
