@@ -121,6 +121,14 @@ type zmqSubscriber struct {
 	// must cover the stream up to resyncThrough.
 	resyncing     bool
 	resyncThrough uint64
+
+	// shard is the queue of sourceEndpoint, nil without one.
+	shard *shardQueue
+	// queued is guarded by the shard's lock.
+	queued queueState
+	// queueDropped is set when a full queue refused a frame after lastSeq, until
+	// a snapshot is requested.
+	queueDropped bool
 }
 
 // newZMQSubscriber creates a new ZMQ subscriber.
@@ -129,7 +137,7 @@ func newZMQSubscriber(
 	podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
 	remote bool,
 ) *zmqSubscriber {
-	return &zmqSubscriber{
+	z := &zmqSubscriber{
 		pool:             pool,
 		podIdentifier:    podIdentifier,
 		sourceEndpoint:   sourceEndpoint,
@@ -141,6 +149,10 @@ func newZMQSubscriber(
 		cursorAhead:      -1,
 		countedCursor:    -1,
 	}
+	if pool != nil && sourceEndpoint != "" {
+		z.shard = pool.queueFor(&RawMessage{SourceEndpoint: sourceEndpoint})
+	}
+	return z
 }
 
 // parseEventFrame validates and extracts an event frame.
@@ -379,9 +391,9 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				z.addTask(ctx, topic, seq, payload)
 				continue
 			}
-			if !z.canAttemptReplay() {
-				metrics.EventsDropped.WithLabelValues(z.podIdentifier, "replay_cooldown").Inc()
-				debugLogger.Info("Dropping event while the snapshot is in cooldown",
+			if !z.canAttemptReplay() || !z.beginQueueRebuild() {
+				z.countDropped()
+				debugLogger.Info("Dropping event until a snapshot can load",
 					"lastSeq", z.lastSeq, "currentSeq", seq, "missed", missed,
 					"endpoint", z.endpoint)
 				continue
@@ -390,9 +402,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				"lastSeq", z.lastSeq, "currentSeq", seq, "missed", missed,
 				"endpoint", z.endpoint)
 			snapshotAttempted = true
-			z.resetForSource(topic)
-			z.hasLastSeq = false
-			z.requestSnapshot(ctx, topic, false)
+			z.rebuild(ctx, topic)
 		}
 
 		if !z.hasLastSeq && seq > 0 {
@@ -423,7 +433,23 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		logger.V(logging.TRACE).Info("Received message from zmq subscriber",
 			"topic", topic, "seq", seq, "payloadSize", len(payload))
-		z.addTask(ctx, topic, seq, payload)
+		if !z.addTask(ctx, topic, seq, payload) {
+			z.queueDropped = true
+			if !z.canAttemptReplay() || !z.beginQueueRebuild() {
+				continue
+			}
+			logger.Info("Event queue is full, loading snapshot",
+				"currentSeq", seq, "endpoint", z.endpoint)
+			z.rebuild(ctx, topic)
+			// The snapshot covers this frame unless it was cut just before it.
+			if !z.hasLastSeq || seq != z.lastSeq+1 {
+				continue
+			}
+			if !z.addTask(ctx, topic, seq, payload) {
+				z.queueDropped = true
+				continue
+			}
+		}
 		z.lastSeq = seq
 		z.hasLastSeq = true
 		// Every event is indexed from here on, also after a restart at
@@ -432,15 +458,78 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 	}
 }
 
+// countDropped counts a frame dropped until a snapshot can load.
+func (z *zmqSubscriber) countDropped() {
+	reason := "replay_cooldown"
+	if z.queueDropped {
+		reason = dropReasonQueueFull
+	}
+	metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
+}
+
+func (z *zmqSubscriber) countSuperseded(n int) {
+	if n > 0 {
+		metrics.EventsDropped.WithLabelValues(z.podIdentifier, dropReasonSuperseded).Add(float64(n))
+	}
+}
+
+// rebuild loads a snapshot after lost events. A failed load keeps the pod's
+// blocks until a later one replaces them.
+func (z *zmqSubscriber) rebuild(ctx context.Context, topic string) {
+	z.hasLastSeq = false
+	if !z.requestSnapshot(ctx, topic, false) {
+		z.abandonQueueRebuild()
+	}
+}
+
+// beginQueueRebuild reports whether a rebuild may start. One that a full queue
+// caused waits for the shard's turn, so that the snapshots of several pods do not
+// fill the queue again.
+func (z *zmqSubscriber) beginQueueRebuild() bool {
+	if !z.queueDropped || z.shard == nil {
+		return true
+	}
+	return z.shard.beginRebuild(z)
+}
+
+func (z *zmqSubscriber) abandonQueueRebuild() {
+	if z.shard != nil {
+		z.shard.abandonRebuild(z)
+	}
+}
+
+// supersedesOnFull reports whether a refused event drops the pod's queued live
+// events. Only a snapshot brings them back, so the last request for one must not
+// have failed.
+func (z *zmqSubscriber) supersedesOnFull() bool {
+	return z.shard != nil && z.snapshotEndpoint != "" && z.lastReplayFailure.IsZero() && !z.snapshotsFailed()
+}
+
 // addTask hands a live received message to the pool, carrying the receive span's
 // identity so processing rejoins this trace across the worker queue. The span
 // starts after Recv returns so it measures handoff work rather than the idle
-// wait for the next message.
-func (z *zmqSubscriber) addTask(ctx context.Context, topic string, seq uint64, payload []byte) {
-	z.enqueueTask(ctx, topic, seq, payload, false)
+// wait for the next message. It reports false when the queue is full.
+func (z *zmqSubscriber) addTask(ctx context.Context, topic string, seq uint64, payload []byte) bool {
+	msg := z.newTask(ctx, topic, seq, payload, false)
+	msg.live = true
+	if z.shard != nil {
+		msg.owner = z
+	}
+	z.queueMu.Lock()
+	defer z.queueMu.Unlock()
+	if z.retired {
+		return true
+	}
+	msg.subscriberMetrics = z.subscriberMetrics
+	accepted, superseded := z.pool.offerLive(msg, z.supersedesOnFull())
+	z.countSuperseded(superseded)
+	if !accepted {
+		metrics.EventsDropped.WithLabelValues(z.podIdentifier, dropReasonQueueFull).Inc()
+	}
+	return accepted
 }
 
-func (z *zmqSubscriber) enqueueTask(ctx context.Context, topic string, seq uint64, payload []byte, replayed bool) {
+func (z *zmqSubscriber) newTask(ctx context.Context, topic string, seq uint64, payload []byte, replayed bool) *RawMessage {
 	// Spans route through the pool so a single Config.Tracing decision governs
 	// every stage of the pipeline.
 	_, span := z.pool.startSpan(ctx, "events_receive", consumerSpanOptions)
@@ -476,7 +565,29 @@ func (z *zmqSubscriber) enqueueTask(ctx context.Context, topic string, seq uint6
 		carried := sc
 		msg.SpanContext = &carried
 	}
-	z.enqueue(msg)
+	return msg
+}
+
+// enqueueSnapshot queues a reset and the snapshot's batches. Like
+// resetForSource, it drops a pending resync.
+func (z *zmqSubscriber) enqueueSnapshot(msgs []*RawMessage) {
+	z.resync.Store(false)
+	z.queueMu.Lock()
+	defer z.queueMu.Unlock()
+	if z.retired {
+		z.abandonQueueRebuild()
+		return
+	}
+	for _, msg := range msgs {
+		msg.subscriberMetrics = z.subscriberMetrics
+	}
+	if z.shard == nil {
+		for _, msg := range msgs {
+			z.pool.AddTask(msg)
+		}
+		return
+	}
+	z.countSuperseded(z.pool.addSnapshot(z, msgs))
 }
 
 func (z *zmqSubscriber) enqueue(msg *RawMessage) {
@@ -544,6 +655,10 @@ func (z *zmqSubscriber) takeResync() bool {
 }
 
 func (z *zmqSubscriber) canAttemptReplay() bool {
+	if z.shard != nil && z.shard.snapshotQueued(z) {
+		// Another one would only wait behind it.
+		return false
+	}
 	return !z.snapshotsFailed() &&
 		(z.lastReplayFailure.IsZero() || time.Since(z.lastReplayFailure) >= z.replayTimers.Cooldown)
 }
@@ -698,9 +813,12 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 	}
 	logger.Info("Cursor is ahead of the idle stream, rebuilding index",
 		"lastSeq", z.lastSeq, "cursor", state.Cut, "missed", missed, "endpoint", z.endpoint)
-	// Without a reset first, a failed load keeps the pod's blocks.
-	z.hasLastSeq = false
-	z.requestSnapshot(ctx, topic, false)
+	if !z.beginQueueRebuild() {
+		// Another pod has the shard's turn. The next poll tries again.
+		z.cursorAhead = state.Cut
+		return false
+	}
+	z.rebuild(ctx, topic)
 	return false
 }
 
@@ -710,6 +828,9 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 // instead.
 func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onConnect bool) bool {
 	logger := log.FromContext(ctx).WithName("zmq-snapshot").WithValues("podIdentifier", z.podIdentifier)
+	if !z.resyncing {
+		z.queueDropped = false
+	}
 	started := time.Now()
 	cut, publisherID, batches, err := z.fetchSnapshot(ctx)
 	if onConnect && len(publisherID) > 0 && z.publisherID != nil && !bytes.Equal(publisherID, z.publisherID) {
@@ -753,7 +874,7 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 			reset: true, resync: true,
 		})
 		for _, batch := range batches {
-			z.enqueueTask(ctx, topic, 0, batch, true)
+			z.enqueue(z.newTask(ctx, topic, 0, batch, true))
 		}
 		metrics.SnapshotLoadDuration.Observe(time.Since(started).Seconds())
 		logger.Info("Snapshot loaded for resync", "cut", cut, "batches", len(batches),
@@ -761,11 +882,13 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 		return true
 	}
 	// The snapshot replaces events indexed before it.
-	z.resetForSource(topic)
+	msgs := make([]*RawMessage, 0, 1+len(batches))
+	msgs = append(msgs, &RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true})
 	z.publisherID = bytes.Clone(publisherID)
 	for _, batch := range batches {
-		z.enqueueTask(ctx, topic, 0, batch, true)
+		msgs = append(msgs, z.newTask(ctx, topic, 0, batch, true))
 	}
+	z.enqueueSnapshot(msgs)
 	// A cut of -1 is a publisher that has not published yet.
 	z.lastSeq, z.hasLastSeq = 0, false
 	if cut >= 0 {

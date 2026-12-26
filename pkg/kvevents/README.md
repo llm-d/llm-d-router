@@ -33,6 +33,17 @@ engines.
 - **Worker pool.** `Pool` fans messages out to workers keyed by a sharding key
   so events for the same block are processed in order, then applies them to the
   index.
+- **Queue bound.** A worker whose queue holds `maxQueueDepth` messages (default
+  16384) refuses live events and counts them as `queue_full` drops. Resets,
+  removals and snapshots always go in, so a queue can exceed the bound by the
+  snapshots it holds.
+  - A pod with a snapshot endpoint is rebuilt. Its queued live events are skipped
+    and counted as `superseded` drops, and the subscriber requests a snapshot at
+    once. Each worker rebuilds one pod at a time after a full queue, and the other
+    pods wait for their turn. If the pod's last snapshot request failed, its queued
+    events stay, and the next request waits out the cooldown.
+  - A pod without a snapshot endpoint keeps its indexed state and its queued events,
+    and the refused events stay missed.
 - **Engine keys.** The index stores each engine block hash under a hash of the
   model in the pod's KV-events topic and the engine hash, so pods of different
   models keep separate mappings even when their engines report the same block

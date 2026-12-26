@@ -33,7 +33,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/sync/semaphore"
-	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -49,6 +48,10 @@ const (
 	defaultEventSourceDeviceTier = kvcache.GPUTier
 	defaultPodSelector           = ""
 	defaultMaxConcurrentReplays  = 8
+	defaultMaxQueueDepth         = 16384
+
+	dropReasonQueueFull  = "queue_full"
+	dropReasonSuperseded = "superseded"
 )
 
 // normalizeDeviceTier lowercases an event's device tier and defaults an empty
@@ -218,6 +221,9 @@ type Config struct {
 	TopicFilter string `json:"topicFilter"`
 	// Concurrency is the number of parallel workers to run.
 	Concurrency int `json:"concurrency"`
+	// MaxQueueDepth is the queue length at which a worker's queue refuses live
+	// events. README.md describes how the pod recovers. Default: 16384.
+	MaxQueueDepth int `json:"maxQueueDepth,omitempty"`
 	// EngineType selects the inference engine adapter ("vllm" or "sglang").
 	// Default: "vllm".
 	EngineType string `json:"engineType,omitempty"`
@@ -330,7 +336,7 @@ func isLocalZMQEndpoint(endpoint string) bool {
 // Pool keeps transient event-stream state while durable key mappings are
 // delegated to the Index.
 type Pool struct {
-	queues         []workqueue.TypedRateLimitingInterface[*RawMessage]
+	queues         []*shardQueue
 	concurrency    int // can replace use with len(queues)
 	index          kvblock.Index
 	tokenProcessor kvblock.TokenProcessor
@@ -404,6 +410,13 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 			"which the EPP subscribes to by default, or set kvEventsConfig.allowUntrustedPublishers", cfg.ZMQEndpoint)
 	}
 
+	if cfg.MaxQueueDepth < 0 {
+		return nil, fmt.Errorf("kvEventsConfig.maxQueueDepth must not be negative, got %d", cfg.MaxQueueDepth)
+	}
+	maxQueueDepth := cfg.MaxQueueDepth
+	if maxQueueDepth == 0 {
+		maxQueueDepth = defaultMaxQueueDepth
+	}
 	maxConcurrentReplays := defaultMaxConcurrentReplays
 	if pd := cfg.PodDiscoveryConfig; pd != nil {
 		if pd.GrpcBasePort < 0 {
@@ -421,7 +434,7 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 	}
 
 	p := &Pool{
-		queues:          make([]workqueue.TypedRateLimitingInterface[*RawMessage], cfg.Concurrency),
+		queues:          make([]*shardQueue, cfg.Concurrency),
 		concurrency:     cfg.Concurrency,
 		index:           index,
 		engineType:      engineTypeOrDefault(cfg.EngineType),
@@ -454,7 +467,7 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 	}
 
 	for i := 0; i < p.concurrency; i++ {
-		p.queues[i] = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*RawMessage]())
+		p.queues[i] = newShardQueue(maxQueueDepth)
 	}
 
 	metrics.Register()
@@ -618,7 +631,7 @@ func (p *Pool) Shutdown(ctx context.Context) {
 
 // AddTask is called by the subscriber to add a message to the processing queue.
 // It records the message when event recording is configured, then dispatches
-// it to a queue.
+// it to a queue. Config.MaxQueueDepth does not apply to it.
 func (p *Pool) AddTask(task *RawMessage) {
 	if p.recorder != nil {
 		p.recorder.record(task)
@@ -626,23 +639,47 @@ func (p *Pool) AddTask(task *RawMessage) {
 	p.dispatch(task)
 }
 
-// dispatch hashes the sharding key to select a queue, ensuring messages for
-// the same source endpoint always go to the same worker (ordered queue).
+// offerLive queues a live event unless its shard is at Config.MaxQueueDepth.
+// See shardQueue.offer for supersede.
+func (p *Pool) offerLive(task *RawMessage, supersede bool) (accepted bool, superseded int) {
+	accepted, superseded = p.queueFor(task).offer(task, supersede)
+	if accepted {
+		if p.recorder != nil {
+			p.recorder.record(task)
+		}
+		p.addQueueDepth(1)
+	}
+	return accepted, superseded
+}
+
+// addSnapshot queues a snapshot on z's shard. See shardQueue.addSnapshot.
+func (p *Pool) addSnapshot(z *zmqSubscriber, msgs []*RawMessage) (superseded int) {
+	if p.recorder != nil {
+		for _, m := range msgs {
+			p.recorder.record(m)
+		}
+	}
+	superseded = z.shard.addSnapshot(z, msgs)
+	p.addQueueDepth(int64(len(msgs)))
+	return superseded
+}
+
 func (p *Pool) dispatch(task *RawMessage) {
+	p.queueFor(task).Add(task)
+	p.addQueueDepth(1)
+}
+
+// queueFor hashes the sharding key to select a queue, ensuring messages for
+// the same source endpoint always go to the same worker (ordered queue).
+func (p *Pool) queueFor(task *RawMessage) *shardQueue {
 	key := task.SourceEndpoint
 	if key == "" {
 		key = p.adapter.ShardingKey(task)
 	}
 	// Use an FNV-1a hash to deterministically select a queue.
 	h := fnv.New32a()
-	_, err := h.Write([]byte(key))
-	if err != nil {
-		return
-	}
-
-	queueIndex := int64(h.Sum32()) % int64(p.concurrency)
-	p.queues[queueIndex].Add(task)
-	p.addQueueDepth(1)
+	_, _ = h.Write([]byte(key)) // never fails
+	return p.queues[int64(h.Sum32())%int64(p.concurrency)]
 }
 
 // worker is the main processing loop for a single worker goroutine.
@@ -659,7 +696,9 @@ func (p *Pool) worker(ctx context.Context, workerIndex int) {
 		// Use a nested func to ensure Done is always called.
 		func(task *RawMessage) {
 			defer queue.Done(task)
-			p.processRawMessage(ctx, task)
+			if queue.take(task) {
+				p.processRawMessage(ctx, task)
+			}
 			// Task succeeded, remove it from the queue.
 			queue.Forget(task)
 		}(task)
