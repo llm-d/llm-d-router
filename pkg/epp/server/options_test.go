@@ -893,6 +893,35 @@ func TestValidateSchedulingCaptureAuth(t *testing.T) {
 	}
 }
 
+func TestValidateSessionsAPIAuth(t *testing.T) {
+	tests := []struct {
+		name         string
+		sessionsAPI  bool
+		endpointAuth bool
+		mTLS         bool
+		wantErr      error
+	}{
+		{name: "sessions_api_with_endpoint_auth", sessionsAPI: true, endpointAuth: true},
+		{name: "sessions_api_without_auth", sessionsAPI: true, wantErr: errSessionsAPIWithoutAuth},
+		{name: "sessions_api_with_mtls_only", sessionsAPI: true, mTLS: true, wantErr: errSessionsAPIWithoutAuth},
+		{name: "no_sessions_api_and_no_auth"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.AddFlags(pflag.NewFlagSet(tc.name, pflag.ContinueOnError))
+			opts.PoolName = testPoolName
+			opts.EnableSessionsAPI = tc.sessionsAPI
+			opts.MetricsEndpointAuth = tc.endpointAuth
+			if tc.mTLS {
+				opts.MetricsCertDir = "tls"
+				opts.MetricsClientCAFile = "ca.crt"
+			}
+			require.ErrorIs(t, opts.Validate(), tc.wantErr)
+		})
+	}
+}
+
 // The serving-listener client CA mirrors the metrics one: it is only
 // meaningful with TLS on, and Complete parses it so a bad file fails startup.
 func TestClientCAFile(t *testing.T) {
@@ -1277,4 +1306,16 @@ func TestLeaderElectionOverride(t *testing.T) {
 	if disabled.LeaseDuration != nil || disabled.LeaderElectionID != "" {
 		t.Errorf("override changed manager options with leader election disabled: %+v", disabled)
 	}
+}
+
+func TestSessionsAPI_EnableFlagDefaultOff(t *testing.T) {
+	t.Parallel()
+
+	opts := NewOptions()
+	require.False(t, opts.EnableSessionsAPI)
+
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{"--enable-sessions-api"}))
+	require.True(t, opts.EnableSessionsAPI)
 }

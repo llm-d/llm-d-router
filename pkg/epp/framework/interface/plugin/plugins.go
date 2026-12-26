@@ -77,6 +77,13 @@ type DataDependencies struct {
 	// Configured producers run before their optional consumers.
 	// The plugin must handle the case where this data is absent at runtime.
 	Optional map[DataKey]any
+	// OptionalInPreRequest keys are Optional keys that the plugin reads only in
+	// PreRequest, which it must implement. Required and Optional keys must be
+	// produced before the first extension point the plugin implements. These
+	// keys must only be produced before PreRequest, so a plugin that also runs
+	// in RequestHeader can read DataProducer output here. Reads from any other
+	// extension point are rejected as undeclared.
+	OptionalInPreRequest map[DataKey]any
 }
 
 // StateDumper is an optional interface for plugins that can expose sanitized,

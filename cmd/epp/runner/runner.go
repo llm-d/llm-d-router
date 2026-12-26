@@ -497,6 +497,9 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	} else {
 		adminHandlers[engine.ConfigDebugPath] = eng.ConfigDebugHandler()
 	}
+	if opts.EnableSessionsAPI {
+		adminHandlers[engine.SessionsAPIPath] = eng.SessionsAPIHandler()
+	}
 	if err = registerAdminHandlers(mgr, adminHandlers, opts.EnableEndpointsAPI); err != nil {
 		setupLog.Error(err, "Failed to setup admin handlers")
 		return nil, nil, err
@@ -720,6 +723,11 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// refused rather than served unauthenticated.
 	if opts.EnableSchedulingCapture {
 		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-scheduling-capture")
+	}
+	// The sessions API changes session state and serves request IDs, so it is
+	// refused for the same reason.
+	if opts.EnableSessionsAPI {
+		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-sessions-api")
 	}
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.stopServing()

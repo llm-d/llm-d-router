@@ -25,9 +25,6 @@ import (
 
 const defaultForceAdmitTimeout = 5 * time.Minute
 
-// sweepInterval is how often idle sessions and stale endpoints are swept.
-var sweepInterval = 10 * time.Second
-
 // Config holds the configuration for the ThunderAgent plugin.
 type Config struct {
 	// FallbackCapacityTokens is the per-endpoint KV cache capacity in tokens
