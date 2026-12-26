@@ -67,6 +67,8 @@ func TestRunRouter_FlowControlAdmissionsPerRequest(t *testing.T) {
 		passthrough   = "pipeline:\n  steps: []\n"
 		decode        = "pipeline:\n  kv_connector: kv-none\n  steps:\n    - type: decode\n"
 		prefillDecode = "pipeline:\n  kv_connector: kv-nixl\n  steps:\n    - type: prefill\n    - type: decode\n"
+		// The worker is the render service too. That call does not pass the EPP.
+		tokenizeOnce = "pipeline:\n  kv_connector: kv-nixl\n  steps:\n    - type: render\n      params:\n        address: WORKER\n    - type: prefill\n    - type: decode\n"
 	)
 	for _, tc := range []struct {
 		name, pipeline string
@@ -77,6 +79,7 @@ func TestRunRouter_FlowControlAdmissionsPerRequest(t *testing.T) {
 		{name: "passthrough", pipeline: passthrough, workerCalls: 1, admissions: 1},
 		{name: "decode", pipeline: decode, workerCalls: 1, admissions: 1},
 		{name: "prefill_decode", pipeline: prefillDecode, workerCalls: 2, admissions: 2},
+		{name: "tokenize_once", pipeline: tokenizeOnce, workerCalls: 3, admissions: 2},
 		{name: "prefill_decode_gate_off", pipeline: prefillDecode, workerCalls: 2, gateOff: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -89,6 +92,10 @@ func TestRunRouter_FlowControlAdmissionsPerRequest(t *testing.T) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				calls <- r.URL.Path
 				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/render") {
+					_, _ = io.WriteString(w, `[{"token_ids":[1,2]}]`)
+					return
+				}
 				_, _ = io.WriteString(w, `{"id":"cmpl-1","object":"text_completion","model":"m","choices":[{"index":0,"text":"ok","finish_reason":"stop"}],"kv_transfer_params":{"do_remote_prefill":true,"remote_engine_id":"e","remote_block_ids":[1],"remote_host":"h","remote_port":1}}`)
 			}))
 			t.Cleanup(worker.Close)
@@ -96,7 +103,7 @@ func TestRunRouter_FlowControlAdmissionsPerRequest(t *testing.T) {
 			if !tc.gateOff {
 				epp += flowControlGate
 			}
-			cfg, err := loadConfig(writeConfig(t, "server:\n  secure_serving: false\n  metrics_port: 0\n  shutdown_timeout: 5s\n"+tc.pipeline+
+			cfg, err := loadConfig(writeConfig(t, "server:\n  secure_serving: false\n  metrics_port: 0\n  shutdown_timeout: 5s\n"+strings.ReplaceAll(tc.pipeline, "WORKER", worker.URL)+
 				"epp:\n  pool_name: pool\n  allow_experimental_plugins: true\n  config_text: |\n"+indent(epp)+"\n"))
 			require.NoError(t, err)
 			url, stop := startRouter(t, cfg)
