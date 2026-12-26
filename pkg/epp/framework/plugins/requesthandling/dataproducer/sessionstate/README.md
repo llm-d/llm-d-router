@@ -61,6 +61,7 @@ The `sessionstate.SessionState` value contains:
   ended, for any termination cause.
 - `InFlightRequests`: requests dispatched by EPP whose response lifecycle has
   not ended.
+- `InFlightRequestIDs`: sorted request IDs of those requests.
 - `CompletedRequests`: requests whose responses ended naturally. A complete
   model error response is a natural completion.
 - `TotalInputTokens`: prompt tokens reported by naturally completed responses.
@@ -116,9 +117,15 @@ at `RequestHeader` but not yet dispatched, for example waiting in a flow-control
 queue) or in flight. When every tracked session has such a request, the new
 session is tracked above `maxSessions`, so the count can exceed the bound by the
 number of requests the replica holds at once. The next new session evicts idle
-sessions until the count is back at the bound. A pending request that is
-rejected before dispatch is released through
-`RequestAbandoned`.
+sessions until the count is back at the bound.
+
+A dispatched turn is settled once, by the first of `ResponseBody` at
+`EndOfStream` or `RequestAbandoned`. Every way a dispatched request can end,
+including a client disconnect or a timeout, reaches one of them. Cancellation of
+the stream context alone does not settle the turn, so a disconnect while the
+final chunk is processed keeps the recorded usage and finish reason.
+`RequestAbandoned` also releases a pending request that is rejected before
+dispatch.
 
 The session identity comes from client headers, so a client that sends a new
 identity on every request adds one session per request. `maxSessions` and

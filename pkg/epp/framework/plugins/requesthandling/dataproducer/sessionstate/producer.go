@@ -250,21 +250,13 @@ func (p *Producer) RequestAbandoned(_ context.Context, request *fwksched.Inferen
 // PreRequest records one dispatched turn, binds the primary profile's picked
 // endpoint when present, and charges the prompt token estimate into
 // InFlightTokens. A request counts once even when several profiles run.
-func (p *Producer) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
+func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	identity, ok := p.readAgentIdentity(request)
 	if !ok {
 		return nil
 	}
 
-	if p.registry.RecordDispatch(identity, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes)) {
-		if ctx != nil && request.RequestID != "" {
-			reqID := request.RequestID
-			stop := context.AfterFunc(ctx, func() {
-				p.registry.CancelInFlight(identity, reqID)
-			})
-			p.registry.BindInFlightCancel(identity, reqID, stop)
-		}
-	}
+	p.registry.RecordDispatch(identity, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes))
 	return nil
 }
 
