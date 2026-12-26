@@ -497,7 +497,10 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	} else {
 		adminHandlers[engine.ConfigDebugPath] = eng.ConfigDebugHandler()
 	}
-	if err = registerAdminHandlers(mgr, adminHandlers, opts.EnableEndpointsAPI, opts.EnableSessionsAPI); err != nil {
+	if opts.EnableSessionsAPI {
+		adminHandlers[engine.SessionsAPIPath] = eng.SessionsAPIHandler()
+	}
+	if err = registerAdminHandlers(mgr, adminHandlers, opts.EnableEndpointsAPI); err != nil {
 		setupLog.Error(err, "Failed to setup admin handlers")
 		return nil, nil, err
 	}
@@ -721,6 +724,11 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	if opts.EnableSchedulingCapture {
 		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-scheduling-capture")
 	}
+	// The sessions API changes session state and serves request IDs, so it is
+	// refused for the same reason.
+	if opts.EnableSessionsAPI {
+		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-sessions-api")
+	}
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.stopServing()
 
@@ -829,14 +837,11 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return runnable.NoLeaderElection(runnable.GRPCServer("health", healthSrv, opts.GRPCHealthPort)).Start(ctx)
 	})
 	g.Add("metrics", func(ctx context.Context) error {
-		var endpointsAPI, sessionsAPI http.Handler
+		var endpointsAPI http.Handler
 		if opts.EnableEndpointsAPI {
 			endpointsAPI = serverRunner.Engine.AdminHandlers()[engine.EndpointsAPIPath]
 		}
-		if opts.EnableSessionsAPI {
-			sessionsAPI = serverRunner.Engine.AdminHandlers()[engine.SessionsAPIPath]
-		}
-		return serveMetrics(ctx, opts.MetricsAddr(), opts.EnablePprof, r.PluginHandle, endpointsAPI, sessionsAPI)
+		return serveMetrics(ctx, opts.MetricsAddr(), opts.EnablePprof, r.PluginHandle, endpointsAPI)
 	})
 	// A canceled context is the normal shutdown. Any other error ends the
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
@@ -857,12 +862,9 @@ func (r *Runner) runFileDiscovery(ctx context.Context, opts *runserver.Options, 
 	return err
 }
 
-func registerAdminHandlers(registrar engine.MetricsHandlerRegistrar, handlers map[string]http.Handler, enableEndpointsAPI, enableSessionsAPI bool) error {
+func registerAdminHandlers(registrar engine.MetricsHandlerRegistrar, handlers map[string]http.Handler, enableEndpointsAPI bool) error {
 	for _, path := range slices.Sorted(maps.Keys(handlers)) {
 		if path == engine.EndpointsAPIPath && !enableEndpointsAPI {
-			continue
-		}
-		if path == engine.SessionsAPIPath && !enableSessionsAPI {
 			continue
 		}
 		if err := registrar.AddMetricsServerExtraHandler(path, handlers[path]); err != nil {
@@ -896,9 +898,8 @@ const metricsShutdownTimeout = 5 * time.Second
 // pkg/epp/metrics.Register), not the prometheus default registry. The handler
 // must serve ctrlmetrics.Registry directly; promhttp.Handler() would expose only
 // Go runtime/process metrics and silently omit every EPP metric.
-// endpointsAPI is served at engine.EndpointsAPIPath when non-nil, and
-// sessionsAPI is served at engine.SessionsAPIPath when non-nil.
-func serveMetrics(ctx context.Context, addr string, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI, sessionsAPI http.Handler) error {
+// endpointsAPI is served at engine.EndpointsAPIPath when non-nil.
+func serveMetrics(ctx context.Context, addr string, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if enablePprof {
@@ -909,9 +910,6 @@ func serveMetrics(ctx context.Context, addr string, enablePprof bool, plugins fw
 	mux.Handle(engine.PluginStateDebugPath, engine.NewPluginStateDebugHandler(plugins))
 	if endpointsAPI != nil {
 		mux.Handle(engine.EndpointsAPIPath, endpointsAPI)
-	}
-	if sessionsAPI != nil {
-		mux.Handle(engine.SessionsAPIPath, sessionsAPI)
 	}
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {

@@ -157,6 +157,46 @@ type ProgramAwarePlugin struct {
 	// SessionStateRegistry because the registry does not observe queue enqueue
 	// timestamps.
 	waitStats sync.Map // key: program ID (string), value: *waitStats
+
+	// inFlight counts, per program, the dispatched requests whose response has
+	// not ended. Eviction skips these programs. Guarded by inFlightMu.
+	inFlightMu sync.Mutex
+	inFlight   map[string]int64
+}
+
+func (p *ProgramAwarePlugin) startRequest(programID string) {
+	p.inFlightMu.Lock()
+	defer p.inFlightMu.Unlock()
+	if p.inFlight == nil {
+		p.inFlight = make(map[string]int64)
+	}
+	p.inFlight[programID]++
+}
+
+func (p *ProgramAwarePlugin) endRequest(programID string) {
+	p.inFlightMu.Lock()
+	defer p.inFlightMu.Unlock()
+	if p.inFlight[programID] <= 1 {
+		delete(p.inFlight, programID)
+		return
+	}
+	p.inFlight[programID]--
+}
+
+func (p *ProgramAwarePlugin) hasInFlight(programID string) bool {
+	p.inFlightMu.Lock()
+	defer p.inFlightMu.Unlock()
+	return p.inFlight[programID] > 0
+}
+
+func (p *ProgramAwarePlugin) totalInFlight() int64 {
+	p.inFlightMu.Lock()
+	defer p.inFlightMu.Unlock()
+	var total int64
+	for _, n := range p.inFlight {
+		total += n
+	}
+	return total
 }
 
 // waitStats records running-mean queue wait time for one program.
@@ -164,7 +204,15 @@ type waitStats struct {
 	mu              sync.Mutex
 	averageWaitTime float64
 	waitCount       int64
-	lastWaitAt      time.Time
+	// lastActiveAt is the later of the last recorded wait and the last
+	// completed request.
+	lastActiveAt time.Time
+}
+
+func (w *waitStats) touch(now time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.lastActiveAt = now
 }
 
 func (w *waitStats) recordWait(enqueueTime, now time.Time) (avg float64, recorded bool) {
@@ -176,14 +224,14 @@ func (w *waitStats) recordWait(enqueueTime, now time.Time) (avg float64, recorde
 	defer w.mu.Unlock()
 	w.waitCount++
 	w.averageWaitTime += (waitMs - w.averageWaitTime) / float64(w.waitCount)
-	w.lastWaitAt = now
+	w.lastActiveAt = now
 	return w.averageWaitTime, true
 }
 
-func (w *waitStats) snapshot() (avg float64, count int64, lastWaitAt time.Time) {
+func (w *waitStats) snapshot() (avg float64, count int64, lastActiveAt time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.averageWaitTime, w.waitCount, w.lastWaitAt
+	return w.averageWaitTime, w.waitCount, w.lastActiveAt
 }
 
 func (p *ProgramAwarePlugin) TypedName() plugin.TypedName {
@@ -206,12 +254,14 @@ func (p *ProgramAwarePlugin) Consumes() plugin.DataDependencies {
 // bounded aggregates are reported.
 type fairnessDumpState struct {
 	TotalPrograms int     `json:"totalPrograms"`
+	TotalInFlight int64   `json:"totalInFlight"`
 	FairnessIndex float64 `json:"fairnessIndex"`
 }
 
 // DumpState reports aggregate wait-time fairness health: how many programs have
-// wait observations and Jain's fairness index across them. Per-program IDs are
-// omitted because they are user-controlled and high-cardinality.
+// wait observations, the total in-flight requests, and Jain's fairness index.
+// Per-program IDs are omitted because they are user-controlled and
+// high-cardinality.
 func (p *ProgramAwarePlugin) DumpState() (json.RawMessage, error) {
 	var totalPrograms int
 	var sum, sumSq, n float64
@@ -230,6 +280,7 @@ func (p *ProgramAwarePlugin) DumpState() (json.RawMessage, error) {
 	})
 	return json.Marshal(fairnessDumpState{
 		TotalPrograms: totalPrograms,
+		TotalInFlight: p.totalInFlight(),
 		FairnessIndex: jainFairnessIndex(sum, sumSq, n),
 	})
 }
@@ -250,7 +301,7 @@ func (p *ProgramAwarePlugin) getOrCreateWaitStats(programID string) *waitStats {
 			return w
 		}
 	}
-	fresh := &waitStats{lastWaitAt: time.Now()}
+	fresh := &waitStats{lastActiveAt: time.Now()}
 	actual, _ := p.waitStats.LoadOrStore(programID, fresh)
 	if w, ok := actual.(*waitStats); ok {
 		return w
@@ -312,11 +363,12 @@ func (p *ProgramAwarePlugin) PreRequest(_ context.Context, request *fwksched.Inf
 	if request == nil {
 		return nil
 	}
+	id := programIDFor(request)
+	p.startRequest(id)
 	enqueueTime, _ := fwksched.ReadRequestAttribute[time.Time](request, enqueueTimeAttributeKey)
 	if enqueueTime.IsZero() {
 		return nil
 	}
-	id := programIDFor(request)
 	w := p.getOrCreateWaitStats(id)
 	if avg, ok := w.recordWait(enqueueTime, time.Now()); ok {
 		setProgramGauge(p.avgWaitTimeMs, id, avg)
@@ -336,6 +388,13 @@ func (p *ProgramAwarePlugin) ResponseBody(_ context.Context, request *fwksched.I
 		return
 	}
 	p.getStrategy().OnCompleted(request, response)
+	id := programIDFor(request)
+	if v, ok := p.waitStats.Load(id); ok {
+		if w, ok := v.(*waitStats); ok {
+			w.touch(time.Now())
+		}
+	}
+	p.endRequest(id)
 }
 
 func (p *ProgramAwarePlugin) runEviction(ctx context.Context, interval, ttl time.Duration) {
@@ -351,8 +410,8 @@ func (p *ProgramAwarePlugin) runEviction(ctx context.Context, interval, ttl time
 	}
 }
 
-// evictIdle removes stale per-program wait stats and strategy decay entries
-// whose last observation or service update is older than ttl.
+// evictIdle removes per-program wait stats and strategy state whose last
+// activity is older than ttl. Programs with a request in flight are retained.
 func (p *ProgramAwarePlugin) evictIdle(ttl time.Duration) {
 	now := time.Now()
 	p.waitStats.Range(func(key, value any) bool {
@@ -361,13 +420,16 @@ func (p *ProgramAwarePlugin) evictIdle(ttl time.Duration) {
 			p.evictWaitKey(key)
 			return true
 		}
-		_, _, lastWaitAt := w.snapshot()
-		if now.Sub(lastWaitAt) > ttl {
+		_, _, lastActiveAt := w.snapshot()
+		if id, ok := key.(string); ok && p.hasInFlight(id) {
+			return true
+		}
+		if now.Sub(lastActiveAt) > ttl {
 			p.evictWaitKey(key)
 		}
 		return true
 	})
-	p.getStrategy().EvictIdle(now, ttl)
+	p.getStrategy().EvictIdle(now, ttl, p.hasInFlight)
 }
 
 func (p *ProgramAwarePlugin) evictWaitKey(key any) {

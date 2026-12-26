@@ -97,6 +97,22 @@ reservation overlays against the session's current state, without background
 polling. An archived session loses its pause, and its next turn dispatches only
 when its pod has room, like a paused session's.
 
+Session retention: a session that never returns counts toward its pod's working
+set until its room is reclaimed or the producer evicts it, `1h` after its last
+activity by default. The producer has one retention setting for every plugin
+that reads it. To drop such sessions sooner, configure the producer explicitly,
+for example with a 10 minute TTL:
+
+```yaml
+- type: session-state-producer
+  parameters:
+    evictionTtlSeconds: 600
+```
+
+`thunder-agent` reads the `session-state-producer` instance that has the default
+name. Leave `name` unset: with a custom name, configuration loading adds a
+second instance with default parameters, and `thunder-agent` reads that one.
+
 ## Scorer
 
 Referenced as a scorer in a scheduling profile, the plugin gives 1.0 to the

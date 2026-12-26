@@ -56,7 +56,7 @@ type benchRig struct {
 	mu       sync.Mutex
 }
 
-func newBenchRig(b *testing.B, pods, sessions, capTokens int, grace time.Duration) *benchRig {
+func newBenchRig(b testing.TB, pods, sessions, capTokens int, grace time.Duration) *benchRig {
 	b.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	b.Cleanup(cancel)

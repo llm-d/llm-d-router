@@ -420,8 +420,8 @@ func (a *ThunderAgent) reclaimableLocked(state sessionstate.SessionState, l *loc
 }
 
 // reclaimLocked pauses the pod's pre-scanned victims, oldest response first,
-// until need fits. A victim whose turn count changed since the scan is
-// skipped, so a session that dispatched in between is never paused.
+// until need fits. Session state changes without a.mu, so a victim that has
+// since dispatched, or has a turn waiting in any queue, is skipped.
 func (a *ThunderAgent) reclaimLocked(pv *endpointView, now time.Time, queued map[string]*candidate, need float64) int {
 	room := a.roomLocked(pv)
 	if need <= room || !pv.hasAttr {
@@ -435,10 +435,8 @@ func (a *ThunderAgent) reclaimLocked(pv *endpointView, now time.Time, queued map
 			break
 		}
 		id := v.SessionID
-		if !a.reclaimableLocked(v, a.local[id], now, queued) {
-			continue
-		}
-		if live, ok := pv.view.Session(id); !ok || live.TurnsTaken != v.TurnsTaken || live.InFlightRequests > 0 {
+		live, ok := pv.view.Session(id)
+		if !ok || live.TurnsTaken != v.TurnsTaken || !a.reclaimableLocked(live, a.local[id], now, queued) {
 			continue
 		}
 		l := a.ensureLocalLocked(id)

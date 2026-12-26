@@ -786,3 +786,29 @@ func TestEventDispatcher_SubscriberReentrancyWithControlAPI(t *testing.T) {
 		assert.Equal(t, LifecycleStatusArchived, st.Status)
 	})
 }
+
+// Removing an endpoint with more sessions than the event buffer holds queues
+// at most a buffer of events and counts the rest as dropped.
+func TestRegistryEvents_EndpointRemovalIsBounded(t *testing.T) {
+	const extra = 10
+	r := &SessionStateRegistry{}
+	for i := range defaultEventBufferSize + extra {
+		id := fmt.Sprintf("s%d", i)
+		require.True(t, r.RecordDispatch(id, "req-"+id, "default/pod-a", 10, attrprefix.PromptBlockHashes{}))
+	}
+	var delivered int
+	r.setEventSink(func(ev SessionEvent) {
+		assert.Equal(t, ReasonEndpointRemoved, ev.Reason)
+		delivered++
+	})
+
+	before := testutil.ToFloat64(sessionEventsDroppedTotal.WithLabelValues(dropReasonBufferFull))
+	require.True(t, r.UnregisterEndpoint("default/pod-a", nil))
+	dropped := testutil.ToFloat64(sessionEventsDroppedTotal.WithLabelValues(dropReasonBufferFull)) - before
+
+	assert.Equal(t, defaultEventBufferSize, delivered)
+	assert.Equal(t, float64(extra), dropped)
+	state, ok := r.Lookup("s0")
+	require.True(t, ok)
+	assert.Empty(t, state.Endpoint, "a dropped event does not skip the unbinding itself")
+}

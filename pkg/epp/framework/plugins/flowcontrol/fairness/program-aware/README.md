@@ -20,7 +20,7 @@ Under `las`:
 Under `turn-priority`:
 
 * **Sessions are long and prefix reuse dominates cost**: Multi-turn sessions share a growing prefix, and dispatching the deepest ones keeps that prefix resident instead of re-prefilling it.
-* **Requests identify their session**: Traffic carries a session header so [`session-state-producer`](../../../requesthandling/dataproducer/sessionstate/README.md) publishes `SessionState` (`TurnsTaken`, `InFlightRequests`, `LastResponseAt`) for each head request. Heads without `SessionState` score as turn one plus the wait term.
+* **Requests identify their session**: Traffic carries a session header so [`session-state-producer`](../../../requesthandling/dataproducer/sessionstate/README.md) publishes `SessionState` (`TurnsTaken`, `InFlightRequests`, `LastResponseAt`) for each head request. Heads without `SessionState` score as turn one plus the wait term, so without a `session-state-producer` this strategy dispatches in arrival order across queues.
 
 ## What it does
 
@@ -29,7 +29,7 @@ Under `turn-priority`:
 * **Selects a queue to dispatch from** using the configured strategy: `las` (Least Attained Service), where programs with the lowest accumulated service score highest, or `turn-priority`, which favors deeper sessions.
 * **Keys one queue per program**: every fairness ID is one queue, so a composed `<tenant>/<session>` ID schedules per session without changing the strategies. A bare ID is one queue.
 * **Decays attained service** in wall-clock time so a long-idle program is not penalized indefinitely. Decay is applied lazily whenever a program's service is read or accumulated, so it does not depend on the program being visited by the dispatch loop. The rate is set by an explicit half-life.
-* **Evicts idle plugin state** on a periodic sweep so per-program wait stats, LAS decay entries, and Prometheus label series do not accumulate forever.
+* **Evicts idle plugin state** on a periodic sweep so per-program wait stats, LAS decay entries, and Prometheus label series do not accumulate forever. A program with a request in flight keeps its state.
 
 ## Strategies
 
@@ -65,7 +65,7 @@ The default of `120` leaves a margin over the longest gap observed within an act
 
 Under contention a prefix is evicted by capacity pressure while its program is still active, and ordering by turn depth is what keeps those prefixes resident. A low prefix-cache hit rate is therefore weak evidence for lowering this value.
 
-When the head request carries session state, depth comes from that request's own session (`TurnsTaken`, `InFlightRequests`, and `LastResponseAt`), so the inactivity reset applies per session. The `session-state-producer` instance selected by `sessionStateProducerName` publishes session state for each request whose session header `agent-identity` resolves. A head without session state is scored as turn one plus the head-wait term.
+When the head request carries session state, depth comes from that request's own session (`TurnsTaken`, `InFlightRequests`, and `LastResponseAt`), so the inactivity reset applies per session. The `session-state-producer` instance selected by `sessionStateProducerName` publishes session state for each request whose session header `agent-identity` resolves. A head without session state is scored as turn one plus the head-wait term. The policy starts without a `session-state-producer`: every head then scores as turn one, and queues dispatch in arrival order. To order by session depth, enable `agent-identity` and `session-state-producer`, which are Alpha and need `--allow-experimental-plugins`.
 
 A session is one `agent-identity` value, so a flow that carries several sessions, such as a tenant fairness ID with composition disabled, is scored by the session whose request is at the head of the queue. A first-turn request at the head of such a flow holds back deeper sessions queued behind it in the same flow until it dispatches or is shed. Per-session or composed `<tenant>/<session>` fairness IDs give each session its own flow and avoid this.
 
@@ -99,7 +99,7 @@ Under `las`, **attained service**, measured as a weighted sum of input and outpu
 * **Queue state**: Reads queue length and the head item's enqueue time from the `FlowQueueAccessor`.
 * **Token usage** (`las`): From `Response.Usage` on stream completion. A streaming response carries usage only if the request set `stream_options.include_usage`, or the model server forces it (vLLM: `--enable-force-include-usage`). When `Response.Usage.CompletionTokens` is zero and `Response.StreamedEvents` is positive, `Response.StreamedEvents` supplies the output tokens, and a zero `Response.Usage.PromptTokens` is replaced by the tokenized prompt count.
 * **Tokenized prompt** (`las`): The prompt token count the token producer stores on `InferenceRequestBody.TokenizedRequest`, read only for a stream without usage. With the token producer's `vllm` backend it is the model server's own tokenization; the default `estimate` backend packs 4 bytes of message text into each token and counts no chat-template tokens, so the prompt charge is approximate. The token producer runs after flow control, so this plugin cannot request one. A token producer runs when another plugin consumes `TokenizedPrompt`, for example `prefix-cache-scorer` (through `approx-prefix-cache-producer`) or `inflight-load-producer`. Without one, a stream without usage is charged no prompt tokens. To charge the prompt in that configuration, have the model server report usage on every stream.
-* **Session state** (`turn-priority`): `TurnsTaken`, `InFlightRequests`, and `LastResponseAt` from the head request's `SessionState` published by the `session-state-producer` instance selected by `sessionStateProducerName`, which the plugin declares as a required data dependency. Configuration loading auto-creates `session-state-producer` when omitted and fails when `agent-identity` is absent; anonymous heads without `SessionState` score as turn one.
+* **Session state** (`turn-priority`): `TurnsTaken`, `InFlightRequests`, and `LastResponseAt` from the head request's `SessionState` published by the `session-state-producer` instance selected by `sessionStateProducerName`, which the plugin declares as an optional data dependency. Configuration loading does not create the producer; heads without `SessionState` score as turn one.
 
 ## Configuration
 

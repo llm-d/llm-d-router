@@ -927,3 +927,39 @@ func TestRegistryLifecycleConcurrentTurnsReferenceCountedRunning(t *testing.T) {
 	assert.Equal(t, "tool_calls", s.LastFinishReason)
 	assert.True(t, s.LastTurnHadToolCall)
 }
+
+// The endpoint view reports PendingRequests as it changes, on every path that
+// changes it, although the view caches its session list.
+func TestEndpointView_TracksPendingRequests(t *testing.T) {
+	const pod = "default/pod-a"
+	tests := []struct {
+		name string
+		act  func(r *SessionStateRegistry)
+		want int64
+	}{
+		{name: "observed", act: func(r *SessionStateRegistry) { r.observe("s", "r3") }, want: 2},
+		{name: "released", act: func(r *SessionStateRegistry) { r.ReleasePending("r2") }},
+		{name: "abandoned", act: func(r *SessionStateRegistry) { r.AbandonRequest("s", "r2") }},
+		{name: "abandoned_without_identity", act: func(r *SessionStateRegistry) { r.AbandonRequest("", "r2") }},
+		{name: "moved_to_another_session", act: func(r *SessionStateRegistry) { r.observe("other", "r2") }},
+		{name: "duplicate_dispatch", act: func(r *SessionStateRegistry) {
+			r.observe("s", "r1")
+			r.RecordDispatch("s", "r1", pod, 10, attrprefix.PromptBlockHashes{})
+		}, want: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &SessionStateRegistry{}
+			require.True(t, r.RecordDispatch("s", "r1", pod, 10, attrprefix.PromptBlockHashes{}))
+			r.observe("s", "r2")
+			require.Equal(t, int64(1), registryBucketSessions(r, pod)[0].PendingRequests)
+
+			tc.act(r)
+
+			require.Equal(t, tc.want, registryBucketSessions(r, pod)[0].PendingRequests)
+			live, ok := r.byEndpoint[pod].session("s")
+			require.True(t, ok)
+			require.Equal(t, tc.want, live.PendingRequests)
+		})
+	}
+}
