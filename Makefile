@@ -378,11 +378,16 @@ bench-multimodal: image-build-builder ## Run the hermetic ext_proc vs linked pro
 	@printf "\033[33;1m==== Running Multimodal Payload Benchmark ====\033[0m\n"
 	$(BUILDER_RUN) 'go test -run=^$$ -bench=BenchmarkMultimodalRequest -benchmem -benchtime=5x -timeout=15m ./test/profiling/multimodalbench/'
 
+.PHONY: bench-loopback
+bench-loopback: image-build-builder ## Run the hermetic benchmark of the server.loopback hop against the direct token route
+	@printf "\033[33;1m==== Running Loopback Hop Benchmark ====\033[0m\n"
+	$(BUILDER_RUN) 'go test -run=^$$ -bench=BenchmarkLoopbackHop -benchmem -benchtime=50x -timeout=15m ./test/profiling/loopbackbench/'
+
 .PHONY: bench-smoke
-bench-smoke: image-build-builder ## Smoke-run the engine, flowcontrol, handlers, scheduling, requestcontrol, and multimodal benchmarks once (-race -short -benchtime=1x) to catch runtime rot, then run the multimodal benchmark package tests
+bench-smoke: image-build-builder ## Smoke-run the engine, flowcontrol, handlers, scheduling, requestcontrol, multimodal, and loopback benchmarks once (-race -short -benchtime=1x) to catch runtime rot, then run the tests of the multimodal and loopback benchmark packages
 	@printf "\033[33;1m==== Running Benchmark Smoke ====\033[0m\n"
-	$(BUILDER_RUN) 'go test -race -short -run=^$$ -bench=. -benchtime=1x -timeout=5m ./pkg/epp/engine/... ./pkg/epp/flowcontrol/benchmark/... ./pkg/epp/handlers/... ./pkg/epp/scheduling/... ./pkg/epp/requestcontrol/... ./test/profiling/multimodalbench/...'
-	$(BUILDER_RUN) 'go test -race -short -timeout=5m ./test/profiling/multimodalbench/...'
+	$(BUILDER_RUN) 'go test -race -short -run=^$$ -bench=. -benchtime=1x -timeout=5m ./pkg/epp/engine/... ./pkg/epp/flowcontrol/benchmark/... ./pkg/epp/handlers/... ./pkg/epp/scheduling/... ./pkg/epp/requestcontrol/... ./test/profiling/multimodalbench/... ./test/profiling/loopbackbench/...'
+	$(BUILDER_RUN) 'go test -race -short -timeout=5m ./test/profiling/multimodalbench/... ./test/profiling/loopbackbench/...'
 
 .PHONY: post-deploy-test
 post-deploy-test: ## Run post deployment tests

@@ -16,15 +16,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package multimodalbench
+// Package cputime reads the CPU time of the test process for the profiling benchmarks.
+package cputime
 
 import (
 	"syscall"
 	"time"
 )
 
-// processCPUTime returns the user and system CPU time of this process.
-func processCPUTime() (time.Duration, bool) {
+// Process returns the user and system CPU time of this process.
+func Process() (time.Duration, bool) {
 	var ru syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
 		return 0, false
