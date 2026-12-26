@@ -250,19 +250,22 @@ func TestRunConcurrentPDPrefillTimeout(t *testing.T) {
 		prefillAnswers bool
 		wantCode       int
 		wantFailStage  string
-		wantPrefillErr float64
+		wantDelta      stageMetrics
 	}{
 		{
 			name:     "hung_prefill",
-			wantCode: http.StatusGatewayTimeout, wantFailStage: routing.StagePrefill, wantPrefillErr: 1,
+			wantCode: http.StatusGatewayTimeout, wantFailStage: routing.StagePrefill,
+			wantDelta: stageMetrics{prefillCount: 1, prefillErrors: 1},
 		},
 		{
 			name: "hung_prefill_streaming", streaming: true,
-			wantCode: http.StatusGatewayTimeout, wantFailStage: routing.StagePrefill, wantPrefillErr: 1,
+			wantCode: http.StatusGatewayTimeout, wantFailStage: routing.StagePrefill,
+			wantDelta: stageMetrics{prefillCount: 1, prefillErrors: 1},
 		},
 		{
 			name: "decode_outlasts_timeout_streaming", streaming: true, prefillAnswers: true,
 			wantCode: http.StatusOK, wantFailStage: routing.StageNonePrefilled,
+			wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1},
 		},
 	}
 	for _, tt := range tests {
@@ -330,7 +333,121 @@ func TestRunConcurrentPDPrefillTimeout(t *testing.T) {
 				delta = snapshotStageMetrics(t).delta(before)
 				return delta.prefillCount == 1
 			}, concurrentPDTestWait, 10*time.Millisecond, "prefill sample was not recorded")
-			assert.Equal(t, tt.wantPrefillErr, delta.prefillErrors)
+			assert.Equal(t, tt.wantDelta, delta)
+		})
+	}
+}
+
+// A concurrent P/D request whose client gets the prefill failure records no
+// decode duration or decode error. A non-streaming decode that answered the
+// client before prefill failed is still recorded.
+func TestRunConcurrentPDPrefillFailureDecodeMetrics(t *testing.T) {
+	prefillOnly := stageMetrics{prefillCount: 1, prefillErrors: 1}
+	tests := []struct {
+		name      string
+		streaming bool
+		// decodeHeaders makes decode send its 200 stream headers before waiting for KV.
+		decodeHeaders bool
+		// decodeFinishes, when set, is the status decode answers with. Prefill
+		// fails only after the decoder proxy has returned.
+		decodeFinishes int
+		wantCode       int
+		wantFailStage  string
+		wantDelta      stageMetrics
+	}{
+		{
+			name:     "non_streaming",
+			wantCode: http.StatusServiceUnavailable, wantFailStage: routing.StagePrefill, wantDelta: prefillOnly,
+		},
+		{
+			name: "non_streaming_decode_finishes_first", decodeFinishes: http.StatusOK,
+			wantCode: http.StatusOK, wantFailStage: routing.StageNone,
+			wantDelta: stageMetrics{prefillCount: 1, prefillErrors: 1, decodeCount: 1},
+		},
+		{
+			name: "non_streaming_decode_fails_first", decodeFinishes: http.StatusInternalServerError,
+			wantCode: http.StatusInternalServerError, wantFailStage: routing.StageNone,
+			wantDelta: stageMetrics{prefillCount: 1, prefillErrors: 1, decodeCount: 1, decodeErrors: 1},
+		},
+		{
+			name: "streaming", streaming: true,
+			wantCode: http.StatusServiceUnavailable, wantFailStage: routing.StagePrefill, wantDelta: prefillOnly,
+		},
+		{
+			name: "streaming_decode_headers", streaming: true, decodeHeaders: true,
+			wantCode: http.StatusServiceUnavailable, wantFailStage: routing.StagePrefill, wantDelta: prefillOnly,
+		},
+		{
+			name: "streaming_decode_finishes_first", streaming: true, decodeFinishes: http.StatusOK,
+			wantCode: http.StatusServiceUnavailable, wantFailStage: routing.StagePrefill, wantDelta: prefillOnly,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			failPrefill := make(chan struct{})
+			prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				select {
+				case <-failPrefill:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"object":"error","message":"prefill overloaded"}`)
+			}))
+			defer prefill.Close()
+			decode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				if tt.decodeFinishes != 0 {
+					w.WriteHeader(tt.decodeFinishes)
+					_, _ = io.WriteString(w, "decode answer")
+					return
+				}
+				if tt.decodeHeaders {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+				}
+				close(failPrefill)
+				<-r.Context().Done()
+			}))
+			defer decode.Close()
+			decodeURL, err := url.Parse(decode.URL)
+			require.NoError(t, err)
+			s := NewProxy(Config{Port: "0", DecoderURL: decodeURL})
+			s.logger = log.Log
+			decoderProxy := s.createDecoderProxyHandler(decodeURL, false)
+			s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				decoderProxy.ServeHTTP(w, r)
+				if tt.decodeFinishes != 0 {
+					close(failPrefill)
+					if !tt.streaming {
+						// Return only once the prefill failure has cancelled decode.
+						<-r.Context().Done()
+					}
+				}
+			})
+
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+			ctx, summary := withRequestSummary(context.WithValue(ctx, http.ServerContextKey, &http.Server{}))
+			body := []byte(`{"model":"m","messages":[],"stream":true}`)
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(body)).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			before := snapshotStageMetrics(t)
+			s.runConcurrentPD(stampFailedStage(rec, summary), req, body, body,
+				strings.TrimPrefix(prefill.URL, "http://"), constants.KVConnectorMooncake, tt.streaming, nil, nil, false)
+
+			require.NoError(t, ctx.Err(), "decode must not wait for the client deadline")
+			assert.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
+			assert.Equal(t, tt.wantFailStage, rec.Header().Get(routing.FailedStageHeader))
+			var delta stageMetrics
+			require.Eventually(t, func() bool {
+				delta = snapshotStageMetrics(t).delta(before)
+				return delta.prefillCount == 1
+			}, concurrentPDTestWait, 10*time.Millisecond, "prefill sample was not recorded")
+			assert.Equal(t, tt.wantDelta, delta)
 		})
 	}
 }

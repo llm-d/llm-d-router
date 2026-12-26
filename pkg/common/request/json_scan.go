@@ -18,8 +18,18 @@ limitations under the License.
 package request
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"math/bits"
 	"unicode/utf8"
+)
+
+const (
+	jsonLowBitMask    = 0x0101010101010101
+	jsonHighBitMask   = 0x8080808080808080
+	jsonControlMask   = 0x6060606060606060
+	jsonQuoteMask     = 0x2222222222222222
+	jsonBackslashMask = 0x5c5c5c5c5c5c5c5c
 )
 
 // maxJSONNestingDepth matches encoding/json's nesting limit so the single-pass
@@ -154,6 +164,38 @@ func DecodeValidJSONString(quoted []byte, plainASCII bool) string {
 	return s
 }
 
+// SkipJSONSpace advances past RFC 8259 JSON whitespace starting at i.
+func SkipJSONSpace(data []byte, i int) int {
+	return skipJSONSpace(data, i)
+}
+
+// ScanJSONString validates a JSON string starting at i and returns the index
+// after its closing quote, whether the string contains only unescaped ASCII
+// bytes, and whether the string is valid JSON.
+func ScanJSONString(data []byte, i int) (int, bool, bool) {
+	return scanJSONString(data, i)
+}
+
+// ScanJSONValue validates one RFC 8259 JSON value starting at i, enforcing the
+// same nesting-depth limit as encoding/json given baseDepth already-open
+// containers. For string values, plainASCII reports whether the string contains
+// only unescaped ASCII bytes.
+func ScanJSONValue(data []byte, i int, baseDepth int) (int, bool, bool) {
+	if i >= len(data) {
+		return 0, false, false
+	}
+	switch data[i] {
+	case '"':
+		return scanJSONString(data, i)
+	case '{', '[':
+		end, ok := scanJSONContainer(data, i, baseDepth)
+		return end, false, ok
+	default:
+		end, ok := scanJSONPrimitive(data, i)
+		return end, false, ok
+	}
+}
+
 func skipJSONSpace(data []byte, i int) int {
 	for i < len(data) {
 		switch data[i] {
@@ -179,6 +221,26 @@ func scanJSONString(data []byte, i int) (int, bool, bool) {
 		return 0, false, false
 	}
 	i++
+	// SWAR fast path over the plain-ASCII prefix: scan 8 bytes at a time,
+	// stopping at the exact offset of the first '"', '\\', control byte
+	// (< 0x20), or non-ASCII byte (>= 0x80). The rest of the string is scanned
+	// one byte at a time, so escaped or mixed text does not restart the word
+	// scan after every escape or non-ASCII run.
+	for i+8 <= len(data) {
+		w := binary.LittleEndian.Uint64(data[i:])
+		hi := w & jsonHighBitMask
+		// Mask off bit 7 before adding 0x60 so no lane can carry into the
+		// next byte; lanes originally >= 0x80 are already flagged in hi.
+		ctl := ^((w &^ jsonHighBitMask) + jsonControlMask) & jsonHighBitMask
+		xq := w ^ jsonQuoteMask
+		xb := w ^ jsonBackslashMask
+		special := hi | ctl | (((xq-jsonLowBitMask) & ^xq)|((xb-jsonLowBitMask) & ^xb))&jsonHighBitMask
+		if special != 0 {
+			i += bits.TrailingZeros64(special) >> 3
+			break
+		}
+		i += 8
+	}
 	plainASCII := true
 	for i < len(data) {
 		c := data[i]
@@ -224,19 +286,7 @@ func scanJSONString(data []byte, i int) (int, bool, bool) {
 // index immediately after it. For string values, plainASCII reports whether the
 // string contains only unescaped ASCII bytes.
 func scanJSONValue(data []byte, i int) (int, bool, bool) {
-	if i >= len(data) {
-		return 0, false, false
-	}
-	switch data[i] {
-	case '"':
-		return scanJSONString(data, i)
-	case '{', '[':
-		end, ok := scanJSONContainer(data, i)
-		return end, false, ok
-	default:
-		end, ok := scanJSONPrimitive(data, i)
-		return end, false, ok
-	}
+	return ScanJSONValue(data, i, 1)
 }
 
 // scanJSONObjectKeyColon validates a JSON object key and its trailing ':'
@@ -280,9 +330,8 @@ func scanJSONPrimitive(data []byte, i int) (int, bool) {
 
 // scanJSONContainer validates a nested JSON object or array starting at i using
 // an explicit stack instead of recursion so deep payloads cannot grow the
-// goroutine stack. The caller (VisitJSONObject or VisitJSONArrayElements)
-// already occupies nesting depth 1.
-func scanJSONContainer(data []byte, i int) (int, bool) {
+// goroutine stack. baseDepth is the number of already-open containers outside i.
+func scanJSONContainer(data []byte, i int, baseDepth int) (int, bool) {
 	var stackBuf [64]byte
 	stack := stackBuf[:0]
 
@@ -292,7 +341,7 @@ func scanJSONContainer(data []byte, i int) (int, bool) {
 		}
 		switch data[i] {
 		case '{':
-			if len(stack)+2 > maxJSONNestingDepth {
+			if len(stack)+baseDepth+1 > maxJSONNestingDepth {
 				return 0, false
 			}
 			i = skipJSONSpace(data, i+1)
@@ -311,7 +360,7 @@ func scanJSONContainer(data []byte, i int) (int, bool) {
 			}
 			continue
 		case '[':
-			if len(stack)+2 > maxJSONNestingDepth {
+			if len(stack)+baseDepth+1 > maxJSONNestingDepth {
 				return 0, false
 			}
 			i = skipJSONSpace(data, i+1)

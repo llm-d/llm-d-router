@@ -126,7 +126,11 @@ EOF
   # Helm cannot resolve the dependencies of custom EPP plugins.
   for values_file in "" "${SCRIPT_ROOT}/test/perf/config/router-configs/optimized-baseline.yaml"; do
     values=(--set router.epp.pluginsConfigFile=default-plugins.yaml)
-    if [[ -n ${values_file} ]]; then values=(-f "${values_file}"); fi
+    if [[ -n ${values_file} ]]; then
+      values=(-f "${values_file}")
+      # The profile configures a standalone release, and only that chart takes router.proxy.
+      if [[ ${chart} == llm-d-router-gateway ]]; then values+=(--set router.proxy=null); fi
+    fi
     render_notes "${values[@]}" "${sync[@]}"
     grep -Fq 'WARNING: Redis configuration alone does not enable shared in-flight load.' "${TEMP_DIR}/notes.txt"
     grep -Fq 'default and optimized-baseline profiles do not consume in-flight load' "${TEMP_DIR}/notes.txt"
@@ -370,8 +374,14 @@ EOF
   for sizing_field in router.proxy.priorityRouting.primaryReplicas router.proxy.priorityRouting.standbyReplicas \
     provider.gke.preferredBackends.preferredReplicas provider.gke.preferredBackends.defaultReplicas; do
     for sizing_count in 0 1.5; do
-      assert_rejected "${sizing_field} must be a whole number of at least 1" \
-        --set-string "${sizing_field}=${sizing_count}"
+      if [[ ${chart} == llm-d-router-gateway && ${sizing_field} == router.proxy.* ]]; then
+        # This chart renders no proxy, so it takes no count for these and names the key instead.
+        assert_rejected "${sizing_field}=\"${sizing_count}\" is not supported in the llm-d-router-gateway chart" \
+          --set-string "${sizing_field}=${sizing_count}"
+      else
+        assert_rejected "${sizing_field} must be a whole number of at least 1" \
+          --set-string "${sizing_field}=${sizing_count}"
+      fi
     done
   done
   # default reads false and 0 as absent, so the kind of haMode is checked before its value.
