@@ -35,6 +35,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -1769,14 +1770,88 @@ func TestReplaceMediaURLsStep_BlocksMetadataIPThroughProxy(t *testing.T) {
 	withProxy.Proxy = http.ProxyURL(proxyURL)
 	http.DefaultTransport = withProxy
 	t.Cleanup(func() { http.DefaultTransport = orig })
-	rmu := newLoopbackStep(t, map[string]any{"download_timeout": "2s"})
+	rmu := newLoopbackStep(t, map[string]any{
+		"download_timeout": "2s",
+		"allowed_domains":  []any{"169.254.169.254"},
+	})
 
 	_, _, err = rmu.download(context.Background(), "http://169.254.169.254/latest/meta-data/", reqcommon.ModalityImage)
 	if !errors.Is(err, pipeline.ErrBadRequest) {
 		t.Fatalf("blocked target behind a proxy must classify as bad request, got %v", err)
 	}
+	if !errors.Is(err, errBlockedAddress) {
+		t.Fatalf("expected errBlockedAddress, got %v", err)
+	}
+	if errors.Is(err, errProxyRequiresAllowedDomains) {
+		t.Fatalf("expected blocked IP check rather than errProxyRequiresAllowedDomains, got %v", err)
+	}
 	if proxied.Load() {
 		t.Fatal("request to a blocked target must not reach the proxy")
+	}
+}
+
+func TestReplaceMediaURLsStep_WarnsWhenProxiedWithoutAllowedDomains(t *testing.T) {
+	proxyURL, err := url.Parse("http://user:secret-proxy-pass@127.0.0.1:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		proxy    func(*http.Request) (*url.URL, error)
+		params   map[string]any
+		wantWarn bool
+	}{
+		{
+			name:     "credentialed_proxy_empty_allowed_domains",
+			proxy:    http.ProxyURL(proxyURL),
+			params:   map[string]any{},
+			wantWarn: true,
+		},
+		{
+			name:     "proxy_with_allowed_domains",
+			proxy:    http.ProxyURL(proxyURL),
+			params:   map[string]any{"allowed_domains": []any{"images.example.com"}},
+			wantWarn: false,
+		},
+		{
+			name:     "no_proxy_empty_allowed_domains",
+			proxy:    http.ProxyURL(nil),
+			params:   map[string]any{},
+			wantWarn: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged strings.Builder
+			origLog := log.Log
+			log.Log = funcr.New(func(_, args string) {
+				logged.WriteString(args)
+			}, funcr.Options{})
+			t.Cleanup(func() { log.Log = origLog })
+
+			origTransport := http.DefaultTransport
+			withProxy := origTransport.(*http.Transport).Clone()
+			withProxy.Proxy = tc.proxy
+			http.DefaultTransport = withProxy
+			t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+			if _, err := NewReplaceMediaURLsStep(nil, tc.params); err != nil {
+				t.Fatal(err)
+			}
+
+			out := logged.String()
+			if tc.wantWarn {
+				if !strings.Contains(out, "warning:") || !strings.Contains(out, "allowed_domains is empty") {
+					t.Fatalf("expected startup warning, got %q", out)
+				}
+				if strings.Contains(out, "secret-proxy-pass") {
+					t.Fatalf("warning leaked proxy credentials: %q", out)
+				}
+				return
+			}
+			if out != "" {
+				t.Fatalf("expected no warning, got %q", out)
+			}
+		})
 	}
 }
 

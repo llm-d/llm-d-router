@@ -969,12 +969,31 @@ var ipv4CompatBlock = &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(96, 128)}
 // maxRedirects matches the net/http default, which a custom CheckRedirect drops.
 const maxRedirects = 10
 
+func proxyConfigured(proxy func(*http.Request) (*url.URL, error)) bool {
+	if proxy == nil {
+		return false
+	}
+	for _, scheme := range []string{"http", "https"} {
+		proxyURL, err := proxy(&http.Request{
+			Method: http.MethodGet,
+			URL:    &url.URL{Scheme: scheme, Host: "example.invalid"},
+		})
+		if proxyURL != nil || err != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *addressGuard) newClient(timeout time.Duration) *http.Client {
 	// Clone DefaultTransport to keep Proxy: http.ProxyFromEnvironment, so image
 	// fetches still honor HTTP(S)_PROXY, and attach the dial-time IP guard.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	dialer := &net.Dialer{Control: g.dialControl}
 	transport.DialContext = dialer.DialContext
+	if len(g.allowedDomains) == 0 && proxyConfigured(transport.Proxy) {
+		log.Log.WithName(ReplaceMediaURLsStepName).Info("warning: HTTP(S) proxy is configured while allowed_domains is empty; proxied media downloads will be rejected")
+	}
 	transport.Proxy = g.checkedProxy(transport.Proxy)
 
 	return &http.Client{
@@ -1086,8 +1105,9 @@ func (g *addressGuard) hostAllowed(host string) bool {
 	return ok
 }
 
-// parseAllowedDomains reads the allowed_domains param. Entries are lowercased,
-// the form hostAllowed compares against. Case is all that is folded: a hostname
+// parseAllowedDomains reads the allowed_domains param. Entries are lowercased
+// and matched as exact hostnames, so wildcards such as *.example.com are kept
+// literally and do not match subdomains. Case is all that is folded: a hostname
 // never legitimately carries surrounding whitespace, and trimming it here would
 // widen what this guard matches rather than narrow it.
 func parseAllowedDomains(raw any) (map[string]struct{}, error) {

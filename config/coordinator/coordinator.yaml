@@ -537,6 +537,9 @@ pipeline:
         # allow_private_networks: false
 
         # allowed_domains restricts downloads to an explicit set of hostnames.
+        # Entries match exact hostnames case-insensitively; wildcard entries
+        # such as *.example.com are accepted as literal strings at startup and
+        # do not match subdomains.
         # For direct and NO_PROXY downloads guarded by dialControl, omitting or
         # leaving this empty allows any host that passes the IP checks above.
         # For proxied downloads (HTTP_PROXY / HTTPS_PROXY), a non-empty
