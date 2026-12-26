@@ -34,6 +34,7 @@ plugins:
 | `maxSessions` | `100000` | Maximum number of tracked sessions. A new session at the bound evicts the least recently active session that has no pending or in-flight request. Set to `0` to disable the bound. |
 | `maxIdentityBytes` | `256` | Longest `agent-identity` value tracked, in bytes. A request with a longer identity gets no session state. Set to `0` to disable the limit. |
 | `prefixProducerName` | `approx-prefix-cache-producer` | Name of the prefix cache producer whose prompt block hashes are recorded per session. |
+| `summaryRefreshSeconds` | `1` | Interval between refreshes of the per-endpoint `EndpointSessionSummary`. Set to `0` to disable the refresh, which leaves the summary unpublished. |
 
 ### Lifecycle timers
 
@@ -74,6 +75,27 @@ read-only `sessionstate.EndpointSessions` view under `EndpointSessionsDataKey`
 on each endpoint. `sessionstate.PeekEndpointSessions` returns the live view
 (total context tokens, per-session lookup, and cached session slice) without
 copying.
+
+Each endpoint also carries a `sessionstate.EndpointSessionSummary` under
+`EndpointSessionSummaryDataKey`, recomputed every `summaryRefreshSeconds`. It
+holds the IDs of the sessions present on the endpoint and their
+`ActingTokens`, `IdleTokens`, and `ArchivedTokens`, counting a prefix block
+shared by several sessions once. `sessionstate.PeekEndpointSessionSummary`
+returns the latest snapshot, or `false` before the first refresh and after the
+endpoint leaves the pool.
+
+## Session events
+
+A plugin that implements `sessionstate.SessionEventSubscriber` receives a
+`SessionEvent` after a session's status changes or its footprint moves to or
+leaves an endpoint. A session removed by the eviction TTL or `maxSessions`
+emits no event. Delivery is best effort: up to 1024 events are buffered, and
+events past the bound are dropped and counted in
+`llm_d_epp_session_events_dropped_total`. Removing an endpoint that holds more
+sessions than that drops the excess. Treat an event as a hint, and read the
+current state from the endpoint view or `SessionReader`.
+
+## Session state fields
 
 The `sessionstate.SessionState` value contains:
 
