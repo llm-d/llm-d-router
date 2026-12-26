@@ -110,8 +110,9 @@ The `sessionstate.SessionState` value contains:
 
 A served turn is one the model server completed with a success status. A turn
 that ends any other way returns the session to the `Status` it had before the
-turn and keeps `LastFinishReason` and `LastTurnHadToolCall`. Dispatching a turn
-unarchives the session, so an `archived` session returns to `idle`.
+turn and keeps `LastFinishReason` and `LastTurnHadToolCall`. A session that was
+`new` becomes `idle`, and so does an `archived` one, because dispatching a turn
+unarchives it.
 
 `SessionState.ContextSize()` returns `max(ContextTokens, InFlightTokens)`.
 `EstimatePromptTokens(requestSizeBytes)` converts a raw request size in bytes
