@@ -54,6 +54,8 @@ type routerConfig struct {
 	// /debug/scheduling/recent. Zero history disables it.
 	decisionsHistory      int
 	decisionsTopEndpoints int
+	// schedulingCapture serves the scheduling capture endpoints.
+	schedulingCapture bool
 }
 
 // routerServerConfig holds the server keys that cmd/router adds to the
@@ -108,6 +110,7 @@ type eppConfig struct {
 	FairnessIDMetricLabelLimit       int           `mapstructure:"fairness_id_metric_label_limit"`
 	SchedulingDecisionsHistory       int           `mapstructure:"scheduling_decisions_history"`
 	SchedulingDecisionsTopEndpoints  int           `mapstructure:"scheduling_decisions_top_endpoints"`
+	EnableSchedulingCapture          bool          `mapstructure:"enable_scheduling_capture"`
 }
 
 type routerFile struct {
@@ -229,6 +232,10 @@ func loadConfig(path string) (*routerConfig, error) {
 	if file.EPP.SchedulingDecisionsHistory > 0 && file.EPP.SchedulingDecisionsTopEndpoints < 1 {
 		return nil, fmt.Errorf("epp.scheduling_decisions_top_endpoints must be at least 1, got %d", file.EPP.SchedulingDecisionsTopEndpoints)
 	}
+	// The capture endpoints start and stop captures and serve request IDs.
+	if file.EPP.EnableSchedulingCapture && !file.Server.MetricsEndpointAuth {
+		return nil, errors.New("epp.enable_scheduling_capture requires server.metrics_endpoint_auth")
+	}
 
 	return &routerConfig{
 		coordinator:           coord,
@@ -237,6 +244,7 @@ func loadConfig(path string) (*routerConfig, error) {
 		engine:                eng,
 		decisionsHistory:      file.EPP.SchedulingDecisionsHistory,
 		decisionsTopEndpoints: file.EPP.SchedulingDecisionsTopEndpoints,
+		schedulingCapture:     file.EPP.EnableSchedulingCapture,
 	}, nil
 }
 

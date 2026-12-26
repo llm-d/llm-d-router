@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package server
+package engine
 
 import (
 	"encoding/json"
@@ -25,7 +25,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
@@ -37,30 +36,15 @@ const (
 	SchedulingCaptureStopPath    = "/debug/capture/stop"
 )
 
-// SetupSchedulingCaptureHandlers registers the scheduling capture endpoints
-// that control recorder, which the director samples scheduling decisions
-// with (engine.WithCaptureRecorder).
-func SetupSchedulingCaptureHandlers(registrar engine.MetricsHandlerRegistrar, recorder *capture.Recorder) error {
-	if registrar == nil {
-		return errors.New("metrics handler registrar is not configured")
+// schedulingCaptureHandlers returns the scheduling capture endpoints that
+// control recorder, keyed by URL path.
+func schedulingCaptureHandlers(recorder *capture.Recorder) map[string]http.Handler {
+	return map[string]http.Handler{
+		SchedulingCaptureStartPath:   newCaptureStartHandler(recorder),
+		SchedulingCaptureStatusPath:  newCaptureStatusHandler(recorder),
+		SchedulingCaptureRecordsPath: newCaptureRecordsHandler(recorder),
+		SchedulingCaptureStopPath:    newCaptureStopHandler(recorder),
 	}
-	if recorder == nil {
-		return errors.New("scheduling capture recorder is not configured")
-	}
-	for _, h := range []struct {
-		path    string
-		handler http.Handler
-	}{
-		{SchedulingCaptureStartPath, newCaptureStartHandler(recorder)},
-		{SchedulingCaptureStatusPath, newCaptureStatusHandler(recorder)},
-		{SchedulingCaptureRecordsPath, newCaptureRecordsHandler(recorder)},
-		{SchedulingCaptureStopPath, newCaptureStopHandler(recorder)},
-	} {
-		if err := registrar.AddMetricsServerExtraHandler(h.path, h.handler); err != nil {
-			return fmt.Errorf("registering %s: %w", h.path, err)
-		}
-	}
-	return nil
 }
 
 // newCaptureStartHandler starts a capture. The query parameters sampleRate,
