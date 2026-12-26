@@ -155,10 +155,10 @@ func VisitJSONArrayElements(data []byte, fn func(elem json.RawMessage) error) (b
 	return false, nil
 }
 
-// DecodeValidJSONString decodes a validated quoted JSON string. Plain ASCII
-// without escapes returns directly, and valid UTF-8 strings with or without
-// escapes decode directly without invoking encoding/json. Invalid UTF-8 or
-// unvalidated inputs fall back to json.Unmarshal so replacement matches stdlib.
+// DecodeValidJSONString decodes a quoted JSON string already validated by
+// ScanJSONString. Callers must pass a validated token. It does not check for
+// unescaped quotes or control bytes. Invalid UTF-8 uses json.Unmarshal so
+// U+FFFD replacement matches stdlib.
 func DecodeValidJSONString(quoted []byte, plainASCII bool) string {
 	if plainASCII && len(quoted) >= 2 {
 		return string(quoted[1 : len(quoted)-1])
@@ -187,7 +187,9 @@ func unescapeValidUTF8JSON(inner []byte) (string, bool) {
 	}
 	var b strings.Builder
 	// Every JSON escape is at least as long as its UTF-8 expansion, so one
-	// reservation holds the full decoded string without reallocating.
+	// reservation holds the full decoded string without reallocating. When
+	// len(s) > b.Cap()/2, b.String shares this buffer for a single allocation,
+	// retaining b.Cap() bytes (under 2x the decoded length).
 	b.Grow(len(inner))
 	i := 0
 	for {
@@ -228,14 +230,22 @@ func unescapeValidUTF8JSON(inner []byte) (string, bool) {
 		slash = bytes.IndexByte(inner[i:], '\\')
 		if slash < 0 {
 			b.Write(inner[i:])
-			return b.String(), true
+			s := b.String()
+			// Clone escape-heavy strings (such as \uXXXX-escaped CJK or dense
+			// \u00XX escapes) so they do not retain over half the buffer empty.
+			if len(s) <= b.Cap()/2 {
+				return strings.Clone(s), true
+			}
+			return s, true
 		}
 	}
 }
 
-// decodeUnicodeEscape decodes the four hex digits following \u, consuming a
-// trailing \uYYYY low surrogate when b starts with a valid UTF-16 pair. Lone
-// surrogates decode to utf8.RuneError to match encoding/json.
+// decodeUnicodeEscape decodes the four hex digits following \u at the start of
+// b. It returns the decoded rune, the number of bytes consumed from b (4, or 10
+// when a trailing \uYYYY completes a valid UTF-16 surrogate pair), and whether
+// the first four bytes of b are valid hex digits. Lone surrogates decode to
+// utf8.RuneError to match encoding/json.
 func decodeUnicodeEscape(b []byte) (rune, int, bool) {
 	r, ok := parseHex4(b)
 	if !ok {

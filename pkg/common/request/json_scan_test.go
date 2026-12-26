@@ -450,9 +450,10 @@ func TestDecodeValidJSONString_MatchesStdlib(t *testing.T) {
 		`"a` + "\xff" + `\nb\u003c"`,
 		`"` + "\xed\xa0\x80" + `"`,
 		`"` + "\xc0\xaf\xe0\x80\xaf\xf5\x80\x80\x80" + `"`,
-		// Malformed or unvalidated inputs must still match json.Unmarshal fallback.
+		// Inputs the direct decoder rejects use the json.Unmarshal fallback.
 		``,
 		`"`,
+		`"\"`,
 		`ab`,
 		`"\x"`,
 		`"\u123"`,
@@ -491,28 +492,85 @@ func TestDecodeValidJSONString_OneAlloc(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
-		_ = DecodeValidJSONString(escaped, false)
-	}); allocs != 1 {
-		t.Errorf("DecodeValidJSONString(escaped, false) allocs = %v, want 1", allocs)
-	}
 	cjk, err := json.Marshal(strings.Repeat("路由器把请求发送到负载最低的节点。", 64))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
-		_ = DecodeValidJSONString(cjk, false)
-	}); allocs != 1 {
-		t.Errorf("DecodeValidJSONString(cjk, false) allocs = %v, want 1", allocs)
+	pad := strings.Repeat("a", 64)
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "escaped_json", raw: escaped},
+		{name: "raw_cjk", raw: cjk},
+		{name: "quote", raw: []byte(`"` + pad + `\""`)},
+		{name: "backslash", raw: []byte(`"` + pad + `\\"`)},
+		{name: "slash", raw: []byte(`"` + pad + `\/"`)},
+		{name: "backspace", raw: []byte(`"` + pad + `\b"`)},
+		{name: "formfeed", raw: []byte(`"` + pad + `\f"`)},
+		{name: "carriage_return", raw: []byte(`"` + pad + `\r"`)},
+		{name: "newline", raw: []byte(`"` + pad + `\n"`)},
+		{name: "tab", raw: []byte(`"` + pad + `\t"`)},
+		{name: "unicode_lower_hex", raw: []byte(`"` + pad + `\u003c\u00e9"`)},
+		{name: "unicode_upper_hex", raw: []byte(`"` + pad + `\u003C\u00E9"`)},
+		{name: "surrogate_pair", raw: []byte(`"` + pad + `\uD83D\uDE00"`)},
+		{name: "lone_surrogate", raw: []byte(`"` + pad + `\uD800"`)},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var want string
+			if err := json.Unmarshal(tc.raw, &want); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			if _, ok := unescapeValidUTF8JSON(tc.raw[1 : len(tc.raw)-1]); !ok {
+				t.Fatal("unescapeValidUTF8JSON returned ok=false, expected direct decode")
+			}
+			var got string
+			allocs := testing.AllocsPerRun(50, func() {
+				got = DecodeValidJSONString(tc.raw, false)
+			})
+			if got != want {
+				t.Errorf("DecodeValidJSONString = %q, want %q", got, want)
+			}
+			if allocs != 1 {
+				t.Errorf("DecodeValidJSONString allocs = %v, want 1", allocs)
+			}
+		})
+	}
+}
+
+func TestDecodeValidJSONString_TrimsEscapeHeavy(t *testing.T) {
 	htmlEscaped, err := json.Marshal(strings.Repeat("<div>a < b && c > d</div>", 64))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
-		_ = DecodeValidJSONString(htmlEscaped, false)
-	}); allocs != 1 {
-		t.Errorf("DecodeValidJSONString(htmlEscaped, false) allocs = %v, want 1", allocs)
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "escaped_cjk", raw: []byte(`"` + strings.Repeat(`\u4e2d`, 1024) + `"`)},
+		{name: "html_escaped", raw: htmlEscaped},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var want string
+			if err := json.Unmarshal(tc.raw, &want); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			if _, ok := unescapeValidUTF8JSON(tc.raw[1 : len(tc.raw)-1]); !ok {
+				t.Fatal("unescapeValidUTF8JSON returned ok=false, expected direct decode")
+			}
+			var got string
+			allocs := testing.AllocsPerRun(50, func() {
+				got = DecodeValidJSONString(tc.raw, false)
+			})
+			if got != want {
+				t.Errorf("DecodeValidJSONString = %q, want %q", got, want)
+			}
+			if allocs != 2 {
+				t.Errorf("DecodeValidJSONString allocs = %v, want 2", allocs)
+			}
+		})
 	}
 }
 
