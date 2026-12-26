@@ -1233,6 +1233,10 @@ func TestInFlightLoadProducer_ExcludeOutputTokens_EndOfStreamWithoutStart(t *tes
 	_ = producer.PreRequest(ctx, req, res)
 	require.Equal(t, int64(1), producer.requestTracker.get(endpointID))
 	require.Equal(t, int64(4), producer.tokenTracker.get(endpointID))
+	_, err := producer.PluginState.Peek(req.RequestID, requestLoadStateKey)
+	require.NoError(t, err, "PluginState entry must exist before EndOfStream")
+	_, ok := producer.LookupRequest(req.RequestID)
+	require.True(t, ok, "LookupRequest must report live targets before EndOfStream")
 
 	// EndOfStream only (no StartOfStream): both counters must drain.
 	req.SchedulingResult = res
@@ -1242,9 +1246,10 @@ func TestInFlightLoadProducer_ExcludeOutputTokens_EndOfStreamWithoutStart(t *tes
 		"tokens must be released on EndOfStream even if StartOfStream was never seen")
 
 	// PluginState entry should be gone too (no leak).
-	key := fwkplugin.StateKey(addedTokensKey(endpointID, "default"))
-	_, err := producer.PluginState.Read(req.RequestID, key)
+	_, err = producer.PluginState.Peek(req.RequestID, requestLoadStateKey)
 	require.ErrorIs(t, err, fwkplugin.ErrNotFound, "PluginState entry must be released")
+	_, ok = producer.LookupRequest(req.RequestID)
+	require.False(t, ok, "LookupRequest must report not-live after EndOfStream")
 }
 
 // TestInFlightLoadProducer_Eviction verifies that global counters are rolled back

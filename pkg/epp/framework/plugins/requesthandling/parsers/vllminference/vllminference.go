@@ -472,6 +472,9 @@ func (p *VllmInferenceParser) ParseResponse(_ context.Context, body []byte, _ ma
 				hasCachedTokens = true
 				cachedTokens = parsers.ClampToInt(item.NumCachedTokens)
 			}
+			if fr := finishReasonString(item.FinishReason); fr != "" {
+				result.FinishReason = fr
+			}
 		}
 	}); err != nil {
 		errs = append(errs, fmt.Errorf("parsing gRPC response payload: %w", err))
@@ -485,4 +488,19 @@ func (p *VllmInferenceParser) ParseResponse(_ context.Context, body []byte, _ ma
 		result.Usage = parsers.NewUsageOptionalCached(promptTokens, completionTokens, cached)
 	}
 	return result, errors.Join(errs...)
+}
+
+func finishReasonString(r vllmpb.FinishInfo_FinishReason) string {
+	switch r {
+	case vllmpb.FinishInfo_STOP:
+		return reqcommon.FinishReasonStop
+	case vllmpb.FinishInfo_LENGTH:
+		return reqcommon.FinishReasonLength
+	case vllmpb.FinishInfo_ABORTED:
+		return "abort"
+	case vllmpb.FinishInfo_REPETITION:
+		return "repetition"
+	default:
+		return ""
+	}
 }

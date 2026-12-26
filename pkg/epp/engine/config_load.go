@@ -247,11 +247,10 @@ func pruneUnusedDefaultKeyAliases(aliases map[fwkplugin.DataKey]defaultKeyAliase
 			continue
 		}
 		dependencies := consumer.Consumes()
-		for key := range dependencies.Required {
-			consumed[key] = true
-		}
-		for key := range dependencies.Optional {
-			consumed[key] = true
+		for _, keys := range []map[fwkplugin.DataKey]any{dependencies.Required, dependencies.Optional, dependencies.OptionalInPreRequest} {
+			for key := range keys {
+				consumed[key] = true
+			}
 		}
 	}
 	for defaultKey, producer := range aliases {

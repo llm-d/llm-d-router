@@ -662,6 +662,22 @@ func TestNewManager_MetricsAuth(t *testing.T) {
 	}
 }
 
+// The sessions API archives and transitions sessions, and the router has no
+// setting that enables it.
+func TestSessionsAPINotServed(t *testing.T) {
+	opts, err := buildManager(t, "")
+	require.NoError(t, err)
+	assert.Contains(t, opts.ExtraHandlers, engine.PluginStateDebugPath)
+	assert.NotContains(t, opts.ExtraHandlers, engine.SessionsAPIPath)
+
+	eng := engine.NewWithDependencies(engine.Dependencies{PluginHandle: fwkplugin.NewEppHandle(t.Context(), nil)})
+	mux := fileModeMetricsMux(&routerConfig{}, eng)
+	_, pattern := mux.Handler(httptest.NewRequest(http.MethodGet, engine.PluginStateDebugPath, nil))
+	assert.Equal(t, engine.PluginStateDebugPath, pattern)
+	_, pattern = mux.Handler(httptest.NewRequest(http.MethodGet, engine.SessionsAPIPath+"session", nil))
+	assert.Empty(t, pattern)
+}
+
 // Without the files, controller-runtime would serve a self-signed certificate.
 func TestNewManager_MetricsCertDirWithoutFiles(t *testing.T) {
 	_, err := buildManager(t, "  metrics_cert_dir: "+t.TempDir()+"\n")

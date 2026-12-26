@@ -1404,6 +1404,35 @@ func TestSessionUsageFinalEventWins(t *testing.T) {
 	assert.Equal(t, 8, sess.Usage.TotalTokens)
 }
 
+func TestSessionPropagatesFinishReasonAndToolCallsAcrossChunks(t *testing.T) {
+	t.Parallel()
+	ctx := logutil.NewTestLoggerIntoContext(t.Context())
+	sess := NewSession(ctx, SessionDeps{
+		ParserRegistry: newTestParserRegistry(),
+		Director:       &noopDirector{},
+	})
+	sess.ModelServerStreaming = true
+	sess.Request.Headers = map[string]string{":path": reqcommon.PathChatCompletions}
+	sess.Response.Headers = map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
+	sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+
+	// Chunk 1 carries a tool_calls delta with finish_reason:null.
+	sess.handleResponseBody(ctx, []byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\"}]},\"finish_reason\":null}]}\n\n"), false)
+	require.NotNil(t, sess.ResponseSignals)
+	assert.True(t, sess.ResponseSignals.HasToolCalls)
+	assert.Empty(t, sess.ResponseSignals.FinishReason)
+
+	// Chunk 2 carries finish_reason:"tool_calls" without repeating tool_calls.
+	sess.handleResponseBody(ctx, []byte("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"), false)
+	assert.True(t, sess.ResponseSignals.HasToolCalls)
+	assert.Equal(t, reqcommon.FinishReasonToolCalls, sess.ResponseSignals.FinishReason)
+
+	// Chunk 3 carries final usage and [DONE].
+	sess.handleResponseBody(ctx, []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\ndata: [DONE]\n\n"), true)
+	assert.True(t, sess.ResponseSignals.HasToolCalls)
+	assert.Equal(t, reqcommon.FinishReasonToolCalls, sess.ResponseSignals.FinishReason)
+}
+
 // The session records when the request arrived, when the first response bytes
 // arrived and when the response completed.
 func TestSessionRecordsLifecycleTimestamps(t *testing.T) {
