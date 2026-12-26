@@ -49,22 +49,7 @@ func ParseRenderRequest(data []byte) (*fwkrh.ParseResult, error) {
 // values can share memory with data, so callers must not modify them in place; to
 // change a value, replace it.
 func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error) {
-	var result map[string]any
-	ok, _ := reqcommon.VisitJSONObject(data, func(key string, raw json.RawMessage, plainASCII bool) error {
-		if result == nil {
-			result = make(map[string]any, 8)
-		}
-		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
-			result[key] = raw
-			return nil
-		}
-		result[key] = DecodeValidScalar(raw, plainASCII)
-		return nil
-	})
-	if ok {
-		if result == nil {
-			return make(map[string]any), nil
-		}
+	if result, _, ok := scanEnvelope(data, rawFields); ok {
 		return result, nil
 	}
 
@@ -91,6 +76,32 @@ func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error)
 		fallback[key] = value
 	}
 	return fallback, nil
+}
+
+// UnmarshalStrictEnvelope is UnmarshalEnvelope for callers that decode a raw
+// field with encoding/json later and need the result and error they would get
+// from decoding data at once. It returns false if data is invalid, repeats a
+// top-level key, or may hold a number outside the float64 range.
+func UnmarshalStrictEnvelope(data []byte, rawFields ...string) (map[string]any, bool) {
+	result, strict, _ := scanEnvelope(data, rawFields)
+	return result, strict
+}
+
+// scanEnvelope reads the envelope in one pass. ok is false if data is not a valid
+// JSON object. strict is the condition of UnmarshalStrictEnvelope.
+func scanEnvelope(data []byte, rawFields []string) (result map[string]any, strict, ok bool) {
+	result = make(map[string]any, 8)
+	keys := 0
+	ok, float64Safe, _ := reqcommon.VisitJSONObjectNumbers(data, func(key string, raw json.RawMessage, plainASCII bool) error {
+		keys++
+		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
+			result[key] = raw
+			return nil
+		}
+		result[key] = DecodeValidScalar(raw, plainASCII)
+		return nil
+	})
+	return result, ok && float64Safe && keys == len(result), ok
 }
 
 // DecodeValidScalar decodes a validated JSON scalar token (string, boolean,

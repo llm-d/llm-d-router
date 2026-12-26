@@ -247,11 +247,15 @@ func createCRDs() {
 // for the active topology without waiting for readiness, returning the created
 // object ids. The single-EPP topology creates one EPP from eppConfig; the 3-EPP
 // topology creates one per role, each from its role config with a per-role
-// ConfigMap. It appends the created ids to specWorkload.
-func createEndPointPickers(nsName string) []string {
+// ConfigMap. When grpcParsers is true, each config uses withGRPCParsers. It
+// appends the created ids to specWorkload.
+func createEndPointPickers(nsName string, grpcParsers bool) []string {
 	epps := eppsToCreate()
 	created := make([]string, 0, len(epps))
 	for _, e := range epps {
+		if grpcParsers {
+			e.config = withGRPCParsers(e.config)
+		}
 		created = append(created, createOneEndPointPicker(nsName, e)...)
 	}
 	return created
@@ -324,8 +328,10 @@ func addEPPArgs(docs []string) []string {
 // createInferencePool creates the InferencePool(s) for the active topology: one
 // pool covering all three worker roles (single-EPP), or one role-scoped pool per
 // role (3-EPP). When toDelete is set, the existing pool(s) are removed first so
-// the test starts clean. It appends the created ids to specWorkload.
-func createInferencePool(nsName string, toDelete bool) {
+// the test starts clean. When appProtocol is non-empty, it sets spec.appProtocol
+// on each pool (overriding the CRD default of http). It appends the created ids
+// to specWorkload.
+func createInferencePool(nsName string, toDelete bool, appProtocol inferenceapi.AppProtocol) {
 	if toDelete {
 		for _, name := range poolNames() {
 			deletePoolIfExists(nsName, name)
@@ -349,7 +355,27 @@ func createInferencePool(nsName string, toDelete bool) {
 	}
 	docs := testutils.ReadYaml(manifest)
 	docs = e2eutil.SubstituteMany(docs, subs)
+	if appProtocol != "" {
+		docs = setPoolAppProtocol(docs, appProtocol, len(poolNames()))
+	}
 	createTracked(nsName, docs, &specWorkload)
+}
+
+// setPoolAppProtocol inserts spec.appProtocol into every InferencePool document
+// and asserts the expected match count so a manifest formatting change cannot
+// silently leave pools on the CRD default of http.
+func setPoolAppProtocol(docs []string, appProtocol inferenceapi.AppProtocol, want int) []string {
+	const anchor = "\nspec:\n"
+	replacement := "\nspec:\n  appProtocol: " + string(appProtocol) + "\n"
+	out := make([]string, len(docs))
+	matches := 0
+	for i, d := range docs {
+		matches += strings.Count(d, anchor)
+		out[i] = strings.ReplaceAll(d, anchor, replacement)
+	}
+	gomega.Expect(matches).To(gomega.Equal(want),
+		"expected %d %q blocks in the InferencePool manifest; the manifest format may have changed", want, anchor)
+	return out
 }
 
 // deletePoolIfExists removes the named InferencePool when present so a rerun
@@ -422,20 +448,26 @@ func createCoordinator(nsName, config string) []string {
 	return createTracked(nsName, docs, &specWorkload)
 }
 
-// createRouter tracks the router ConfigMap and Deployment in specWorkload
-// and returns the Deployment id without waiting for readiness.
-func createRouter(nsName, routerConfig string) []string {
+// createRouter builds the router-config ConfigMap from routerConfig and
+// routerEPPConfig (or its withGRPCParsers variant when grpcParsers is true),
+// tracks the ConfigMap and Deployment in specWorkload, and returns the
+// Deployment id without waiting for readiness.
+func createRouter(nsName, routerConfig string, grpcParsers bool) []string {
 	routerYAML := e2eutil.SubstituteMany([]string{routerConfig}, map[string]string{
 		"${NAMESPACE}":        nsName,
 		"${RENDER_NAMESPACE}": baseNsName,
 		"${VLLM_RENDER_PORT}": vllmRenderPort,
 	})[0]
+	eppYAML := routerEPPConfig
+	if grpcParsers {
+		eppYAML = withGRPCParsers(eppYAML)
+	}
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "router-config",
 			Namespace: nsName,
 		},
-		Data: map[string]string{"router.yaml": routerYAML, "epp-config.yaml": routerEPPConfig},
+		Data: map[string]string{"router.yaml": routerYAML, "epp-config.yaml": eppYAML},
 	}
 	gomega.Expect(testConfig.K8sClient.Create(testConfig.Context, cm)).To(gomega.Succeed(), "creating router ConfigMap")
 	specWorkload = append(specWorkload, "ConfigMap/router-config")
@@ -626,7 +658,7 @@ var _ = ginkgo.Describe("Coordinator e2e - router object ownership", func() {
 		var gateway, stableInfra []string
 		gatewayErr := gomega.InterceptGomegaFailure(func() { createEnvoy(nsName, &gateway) })
 		infraErr := gomega.InterceptGomegaFailure(func() { createStableInfra(nsName, &stableInfra) })
-		routerErr := gomega.InterceptGomegaFailure(func() { createRouter(nsName, routerConfigFor(coordinatorConfigNIXL)) })
+		routerErr := gomega.InterceptGomegaFailure(func() { createRouter(nsName, routerConfigFor(coordinatorConfigNIXL), false) })
 		// Teardown runs before the error assertions, so a create that failed for
 		// another reason leaves none of the objects created before it.
 		deleteSpecWorkload(nsName)

@@ -207,6 +207,24 @@ func TestMetricsDeletesForDisconnectedPeer(t *testing.T) {
 	}, got)
 }
 
+func TestMetricsQueuedDeleteAcrossRetry(t *testing.T) {
+	resetMetrics(t)
+	reg := prometheus.NewRegistry()
+	s := newMetricsSyncer(t, reg)
+	link := newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)
+	s.linkList.Store(&[]*peerLink{link})
+	q := link.queue.Load()
+	require.NoError(t, s.Delete(t.Context(), testStateKey, testEndpointID))
+	page := takePage(t, q)
+	queued := func() float64 { return gatherMetrics(t, reg)["max_peer_queued_bytes"] }
+	require.Equal(t, float64(page.size), queued())
+	require.ErrorIs(t, sendTestPage(s, &brokenStream{}, link, q, page), io.EOF)
+	require.Equal(t, float64(page.size), queued())
+	s.schedule(time.Now())
+	require.NoError(t, sendTestPage(s, &sentFrames{}, link, q, takePage(t, q)))
+	require.Zero(t, queued())
+}
+
 func TestMetricsMaxPeersDrops(t *testing.T) {
 	resetMetrics(t)
 	reg := prometheus.NewRegistry()
