@@ -20,7 +20,14 @@ import (
 	"container/heap"
 	"sync"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/internal/policyguard"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+)
+
+// Labels of the two policies in plugin_panics_total.
+const (
+	orderingExtensionPoint = "EvictionOrderingPolicy"
+	filterExtensionPoint   = "EvictionFilterPolicy"
 )
 
 // heapEntry is the internal wrapper that pairs an EvictionItem with its heap index.
@@ -28,10 +35,14 @@ import (
 type heapEntry struct {
 	item  *flowcontrol.EvictionItem
 	index int
+	// failed is set on both entries of a comparison the ordering policy panicked in. A failed entry sorts
+	// behind all others without another policy call and is never evicted.
+	failed bool
 }
 
 // EvictionQueue tracks all in-flight requests and maintains a min-heap of evictable ones.
 // The ordering and filter policies are pluggable via the EvictionOrderingPolicy and EvictionFilterPolicy interfaces.
+// A request that either policy panics on stays in flight and is not evictable.
 //
 // All exported methods are goroutine-safe.
 type EvictionQueue struct {
@@ -54,7 +65,7 @@ func NewEvictionQueue(
 	}
 	q.h = evictionHeap{
 		entries: make([]*heapEntry, 0),
-		less:    ordering.Less,
+		policy:  ordering,
 	}
 	heap.Init(&q.h)
 	return q
@@ -74,11 +85,17 @@ func (q *EvictionQueue) Track(item *flowcontrol.EvictionItem) {
 
 	q.allInFlight[item.RequestID] = item
 
-	if q.filter.Accept(item) {
+	if q.accept(item) {
 		e := &heapEntry{item: item}
 		heap.Push(&q.h, e)
 		q.handles[item.RequestID] = e
 	}
+	q.h.settle()
+}
+
+func (q *EvictionQueue) accept(item *flowcontrol.EvictionItem) bool {
+	defer policyguard.Recover(filterExtensionPoint, q.filter)
+	return q.filter.Accept(item)
 }
 
 // Untrack removes a request from tracking. Called when a request completes.
@@ -88,6 +105,7 @@ func (q *EvictionQueue) Untrack(requestID string) {
 
 	if e, ok := q.handles[requestID]; ok {
 		heap.Remove(&q.h, e.index)
+		q.h.settle()
 		delete(q.handles, requestID)
 	}
 
@@ -101,10 +119,11 @@ func (q *EvictionQueue) Untrack(requestID string) {
 func (q *EvictionQueue) PopIfBelow(priorityBound int) *flowcontrol.EvictionItem {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.h.Len() == 0 || q.h.entries[0].item.Priority >= priorityBound {
+	if q.h.Len() == 0 || q.h.entries[0].failed || q.h.entries[0].item.Priority >= priorityBound {
 		return nil
 	}
 	e := heap.Pop(&q.h).(*heapEntry)
+	q.h.settle()
 	delete(q.handles, e.item.RequestID)
 	delete(q.allInFlight, e.item.RequestID)
 	return e.item
@@ -116,7 +135,7 @@ func (q *EvictionQueue) PopIfBelow(priorityBound int) *flowcontrol.EvictionItem 
 func (q *EvictionQueue) Peek() *flowcontrol.EvictionItem {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.h.Len() == 0 {
+	if q.h.Len() == 0 || q.h.entries[0].failed {
 		return nil
 	}
 	item := *q.h.entries[0].item
@@ -141,11 +160,39 @@ func (q *EvictionQueue) InFlightLen() int {
 
 type evictionHeap struct {
 	entries []*heapEntry
-	less    func(a, b *flowcontrol.EvictionItem) bool
+	policy  flowcontrol.EvictionOrderingPolicy
+	// unsettled is set when entries fail, because their place in the heap changes.
+	unsettled bool
 }
 
-func (h evictionHeap) Len() int           { return len(h.entries) }
-func (h evictionHeap) Less(i, j int) bool { return h.less(h.entries[i].item, h.entries[j].item) }
+func (h evictionHeap) Len() int { return len(h.entries) }
+
+func (h *evictionHeap) Less(i, j int) bool {
+	a, b := h.entries[i], h.entries[j]
+	if a.failed || b.failed {
+		return !a.failed
+	}
+	less, ok := h.policyLess(a.item, b.item)
+	if !ok {
+		a.failed, b.failed, h.unsettled = true, true, true
+	}
+	return less
+}
+
+// policyLess returns policy.Less(a, b). ok is false if the policy panicked.
+func (h *evictionHeap) policyLess(a, b *flowcontrol.EvictionItem) (less, ok bool) {
+	defer policyguard.Recover(orderingExtensionPoint, h.policy)
+	return h.policy.Less(a, b), true
+}
+
+// settle restores the heap order after entries failed. More can fail while it does, so it repeats until
+// none does.
+func (h *evictionHeap) settle() {
+	for h.unsettled {
+		h.unsettled = false
+		heap.Init(h)
+	}
+}
 
 func (h evictionHeap) Swap(i, j int) {
 	h.entries[i], h.entries[j] = h.entries[j], h.entries[i]

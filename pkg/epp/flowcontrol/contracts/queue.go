@@ -42,7 +42,8 @@ type SafeQueue interface {
 	Remove(handle flowcontrol.QueueItemHandle) (removedItem flowcontrol.QueueItemAccessor, err error)
 
 	// Cleanup iterates through the queue and atomically removes all items for which the predicate returns true,
-	// returning them in a slice.
+	// returning them in a slice. It also removes and returns the items the OrderingPolicy panicked on, which stay
+	// queued until then but are never returned by Peek.
 	// The handle for each removed item MUST be invalidated.
 	Cleanup(predicate PredicateFunc) (cleanedItems []flowcontrol.QueueItemAccessor)
 

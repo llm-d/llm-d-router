@@ -20,12 +20,14 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -40,6 +42,7 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -1831,6 +1834,58 @@ func TestScaleFromZeroOutlivesSaturationBudget(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("request did not dispatch after the pool scaled up")
 	}
+}
+
+// TestOrderingPolicyPanicFailsComparedRequests queues two requests that the ordering policy panics on. Both fail with an
+// error that names the policy, and the requests after them are dispatched in order.
+func TestOrderingPolicyPanicFailsComparedRequests(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	detector := newBlockedDetector()
+	h := newHarness(t, harnessOpts{
+		detector: detector,
+		ordering: &fwkfcmocks.MockOrderingPolicy{
+			TypedNameV: fwkplugin.TypedName{Type: "deadline", Name: "panicking"},
+			LessFunc: func(a, b flowcontrol.QueueItemAccessor) bool {
+				if a.OriginalRequest().ID() == "bad" || b.OriginalRequest().ID() == "bad" {
+					panic("no deadline")
+				}
+				return a.EnqueueTime().Before(b.EnqueueTime())
+			},
+		},
+	})
+	results := make(chan dispatchResult, 4)
+	enqueue := func(id string, wantLen uint64) {
+		go func() {
+			req := &testRequest{id: id, key: flowcontrol.FlowKey{ID: "flow-a"}, byteSize: 100, ttl: 5 * time.Minute}
+			outcome, err := h.fc.EnqueueAndWait(h.ctx, req)
+			results <- dispatchResult{id: id, outcome: outcome, err: err}
+			if err == nil {
+				detector.Release()
+			}
+		}()
+		require.Eventually(t, func() bool { return h.reg.Stats().Global.Len == wantLen }, 5*time.Second, time.Millisecond)
+	}
+
+	enqueue("bad", 1)
+	enqueue("compared", 0) // The sweep removes both.
+	for range 2 {
+		r := <-results
+		require.Equal(t, fcTypes.QueueOutcomeEvictedOther, r.outcome, r.id)
+		require.ErrorContains(t, r.err, "OrderingPolicy plugin panicking/deadline panicked", r.id)
+	}
+	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(`
+# HELP llm_d_epp_plugin_panics_total [ALPHA] Total number of plugin panics recovered, by extension point, plugin type and plugin name.
+# TYPE llm_d_epp_plugin_panics_total counter
+llm_d_epp_plugin_panics_total{extension_point="OrderingPolicy",plugin_name="panicking",plugin_type="deadline"} 1
+`), "llm_d_epp_plugin_panics_total"))
+
+	enqueue("first", 1)
+	enqueue("second", 2)
+	detector.Unblock(1)
+	require.Equal(t, []string{"first", "second"}, collectDispatchOrder(t, results, 2))
 }
 
 // ============================================================================

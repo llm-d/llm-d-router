@@ -515,7 +515,7 @@ decisions.
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_plugin_duration_seconds` | Histogram | `extension_point`, `plugin_type`, `plugin_name` | Per-plugin execution time. |
-| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics the EPP recovered. Each failed the scheduling cycle it happened in with an internal error; the log line carries the stack. |
+| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics the EPP recovered; the log line carries the stack. A panic in a plugin that prepares data for a request or decides on it failed that request with an internal error (an `OrderingPolicy` fails both requests it was comparing). A panic in a plugin that observes a response or ranks requests for eviction left the request running. |
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 

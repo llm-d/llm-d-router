@@ -19,15 +19,19 @@ package eviction
 import (
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // --- Test policy implementations ---
@@ -318,6 +322,93 @@ func TestEvictionQueue_PopIfBelow(t *testing.T) {
 	q.Untrack("req-mid")
 	assert.Equal(t, 1, q.InFlightLen())
 	assert.Equal(t, 1, q.EvictableLen())
+}
+
+type panicFilter struct{ acceptAllFilter }
+
+func (*panicFilter) Accept(*flowcontrol.EvictionItem) bool { panic("no priority") }
+
+// panicOrdering panics on the requests in bad and records the ones it was comparing.
+type panicOrdering struct {
+	testOrdering
+	bad      map[string]bool
+	panicked []string
+}
+
+func (p *panicOrdering) Less(a, b *flowcontrol.EvictionItem) bool {
+	if p.bad[a.RequestID] || p.bad[b.RequestID] {
+		p.panicked = append(p.panicked, a.RequestID, b.RequestID)
+		panic("no priority")
+	}
+	return p.testOrdering.Less(a, b)
+}
+
+// TestEvictionQueue_OrderingPanic lets the ordering policy start to panic on every subset of the evictable requests,
+// then reorders the heap with each operation. Exactly the requests of the comparisons it panicked in stay in flight
+// without being evictable. The others are evicted in order.
+func TestEvictionQueue_OrderingPanic(t *testing.T) {
+	t.Parallel()
+	ids := []string{"1", "2", "3", "4", "5", "6", "7"}
+	for _, op := range []string{"track", "untrack", "pop"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			for subset := range 1 << len(ids) {
+				ordering := &panicOrdering{bad: map[string]bool{}}
+				q := NewEvictionQueue(ordering, &acceptAllFilter{})
+				for i, id := range ids {
+					q.Track(newItem(id, i, 0))
+				}
+				for i, id := range ids {
+					ordering.bad[id] = subset>>i&1 == 1
+				}
+
+				want := ids[1:]
+				switch op {
+				case "track":
+					q.Track(newItem("0", -1, 0))
+					want = append([]string{"0"}, ids...)
+				case "untrack":
+					q.Untrack("1")
+				case "pop":
+					require.Equal(t, "1", q.PopIfBelow(1).RequestID)
+				}
+
+				var evicted []string
+				for item := q.Peek(); item != nil; item = q.Peek() {
+					require.Equal(t, item, q.PopIfBelow(math.MaxInt))
+					evicted = append(evicted, item.RequestID)
+				}
+				require.Nil(t, q.PopIfBelow(math.MaxInt))
+				require.IsIncreasing(t, evicted, "subset %b", subset)
+				require.ElementsMatch(t, want, append(evicted, ordering.panicked...), "subset %b", subset)
+				require.Equal(t, len(ordering.panicked), q.InFlightLen(), "subset %b", subset)
+			}
+		})
+	}
+}
+
+// TestEvictionQueue_PanicsAreCounted covers a panic in each policy, and a request the filter policy panics on: it is in
+// flight and not evictable.
+func TestEvictionQueue_PanicsAreCounted(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	q := NewEvictionQueue(&testOrdering{}, &panicFilter{})
+	q.Track(newItem("req-1", -1, 0))
+	assert.Equal(t, 1, q.InFlightLen())
+	assert.Zero(t, q.EvictableLen())
+
+	q = NewEvictionQueue(&panicOrdering{bad: map[string]bool{"req-1": true}}, &acceptAllFilter{})
+	q.Track(newItem("req-1", -1, 0))
+	q.Track(newItem("req-2", -1, 0))
+
+	require.NoError(t, testutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(`
+# HELP llm_d_epp_plugin_panics_total [ALPHA] Total number of plugin panics recovered, by extension point, plugin type and plugin name.
+# TYPE llm_d_epp_plugin_panics_total counter
+llm_d_epp_plugin_panics_total{extension_point="EvictionFilterPolicy",plugin_name="test",plugin_type="accept-all"} 1
+llm_d_epp_plugin_panics_total{extension_point="EvictionOrderingPolicy",plugin_name="test",plugin_type="test-ordering"} 1
+`), "llm_d_epp_plugin_panics_total"))
 }
 
 func TestEvictionQueue_Concurrency(t *testing.T) {
