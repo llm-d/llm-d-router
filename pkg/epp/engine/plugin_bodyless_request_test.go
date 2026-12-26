@@ -69,6 +69,7 @@ var bodylessTestParameters = map[string]string{
 	"nixl-health-pd-decider":            `{"decider": "always-disagg-pd-decider"}`,
 	"p2p-syncer":                        `{"port": "9000"}`,
 	"predicted-latency-producer":        `{"predictInProduce": false}`,
+	"precise-prefix-cache-producer":     `{"kvEventsSourceRef": "kv-events-source"}`,
 	"prefix-based-pd-decider":           `{"nonCachedTokens": 512}`,
 	"prefix-cache-aware-admitter":       `{"saturationDetectorRef": "concurrency-detector", "shedThreshold": 0.8, "minHitRatio": 0.5}`,
 	"priority-holdback-policy":          `{"minCeiling": 0.5}`,
@@ -181,6 +182,11 @@ func runRequestHooks(ctx context.Context, plugin fwkplugin.Plugin) error {
 		if err := p.PreRequest(ctx, request, &fwksched.SchedulingResult{PrimaryProfileName: "decode", ProfileResults: results}); err != nil {
 			return err
 		}
+	}
+	// The director abandons an upgrade that fails before prepareRequest completes.
+	// ResponseBody can still follow.
+	if p, ok := plugin.(fwkrh.RequestAbandoned); ok {
+		p.RequestAbandoned(ctx, request)
 	}
 	if p, ok := plugin.(fwkrh.ResponseBodyProcessor); ok {
 		p.ResponseBody(ctx, request, &fwkrh.Response{
