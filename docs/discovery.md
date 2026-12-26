@@ -506,6 +506,31 @@ records, but the `precise-prefix-cache-producer` creates a pool and does not
 call `Pool.Shutdown` on `ctx.Done()`, so following the example loses the
 buffered tail on EPP exit unless the producer is wired to shut the pool down.
 
+`tools/kvevents-replay` replays a recording outside the EPP:
+
+```bash
+go run ./tools/kvevents-replay --config replay.json events.rec
+```
+
+`--config` names a JSON file with the producer's `tokenProcessorConfig`,
+`indexerConfig` and `kvEventsConfig`. Keys the file leaves out keep the
+producer's defaults, and `eventRecordingPath` is ignored. The command builds
+the index and the pool from that configuration, feeds the recording through
+the pool, waits until every message is processed, and prints the number of
+messages processed, the wall time, and every kvevents and KV-block index
+counter with a nonzero value. `llm_d_epp_kv_cache_index_admissions_total` and
+`llm_d_epp_kv_cache_index_evictions_total` are counted only when
+`indexerConfig.kvBlockIndexConfig.enableMetrics` is true. A `redisConfig`
+index is written to as an EPP writes to it, so point it at a Redis that no
+EPP reads. For a recording that ends in a partial record, the command prints
+the counts for the records before it and exits with an error.
+
+The command also names each publisher whose sequence went backwards or skipped
+ahead. A live subscriber clears the pod's blocks when the engine restarts and,
+with a snapshot endpoint, reloads them after a gap. The recording holds neither,
+so the replayed index keeps blocks from before the restart and misses blocks
+that the snapshot restored.
+
 **Constraints:**
 
 - `address` must be a literal IPv4 address (IPv6 is not supported).
