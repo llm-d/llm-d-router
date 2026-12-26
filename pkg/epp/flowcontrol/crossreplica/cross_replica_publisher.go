@@ -64,6 +64,8 @@ type Publisher struct {
 	dispatching *Dispatching
 	// exporter exports the state summed over the replicas; nil in tests of the sources alone.
 	exporter *replicasExporter
+	// queueWait is the flow controller's projected wait per band, set before Run; nil reads as none.
+	queueWait func(priority int) float64
 }
 
 // NewPublisher returns a publisher of the queued work per priority band, and of a snapshot of every
@@ -79,14 +81,26 @@ func NewPublisher(
 ) *Publisher {
 	dispatching := NewDispatching()
 	demand := newPriorityBandDemandSource(registry, scope, dispatching)
-	snapshot := newPriorityBandSnapshotSource(registry, scope, recentWaitTotals, clk.Now)
-	p := newPublisher(syncer, []*crossReplicaSource{demand, snapshot}, interval, publishTimeout, clk)
+	var p *Publisher
+	snapshot := newPriorityBandSnapshotSource(registry, scope, recentWaitTotals, func(priority int) float64 {
+		if p.queueWait == nil {
+			return 0
+		}
+		return p.queueWait(priority)
+	}, clk.Now)
+	p = newPublisher(syncer, []*crossReplicaSource{demand, snapshot}, interval, publishTimeout, clk)
 	p.dispatching = dispatching
 	p.view = newPeerDemandView(syncer, demand, registry, scope, p.interval, clk)
 	demand.afterPublish = p.view.refresh
 	p.exporter = &replicasExporter{syncer: syncer, snapshot: snapshot.spec, poolName: poolName,
 		record: metrics.RecordFlowControlReplicas, remove: metrics.DeleteFlowControlReplicas}
 	return p
+}
+
+// SetQueueWait sets where the snapshot gets each band's predicted wait: the flow controller's drain
+// estimate of the wait of a request arriving now. Call it before Run.
+func (p *Publisher) SetQueueWait(queueWait func(priority int) float64) {
+	p.queueWait = queueWait
 }
 
 // Dispatching returns the counter of dispatched requests not yet on an endpoint, published with each band.
@@ -237,7 +251,7 @@ type replicasExporter struct {
 	syncer   fwkdl.CrossReplicaSyncer
 	snapshot fwkdl.CrossReplicaSpec
 	poolName string
-	record   func(priority, inferencePool string, held, recentWait, lastDispatch float64)
+	record   func(priority, inferencePool string, held, recentWait, lastDispatch, predictedWait float64)
 	remove   func(priority, inferencePool string)
 	// exported are the priorities of the gauges set last cycle.
 	exported map[string]bool
@@ -257,7 +271,7 @@ func (e *replicasExporter) export(ctx context.Context, logger logr.Logger, p *Pu
 			recentWait = band.WaitSum / float64(band.WaitCount)
 		}
 		id := strconv.Itoa(band.Priority)
-		e.record(id, e.poolName, float64(band.Requests), recentWait, band.LastDispatch)
+		e.record(id, e.poolName, float64(band.Requests), recentWait, band.LastDispatch, band.PredictedWait)
 		current[id] = true
 	}
 	for id := range e.exported {

@@ -144,6 +144,12 @@ type Processor struct {
 	// queue-capacity rejections. Only accessed from the Run goroutine.
 	drain *drainEstimator
 
+	// queueWaits is the drain estimator's per-band projected wait of a request arriving now, in
+	// seconds, refreshed at most every queueWaitsRefresh. Written only by the Run goroutine, which
+	// also owns queueWaitsAt.
+	queueWaits   atomic.Pointer[map[int]float64]
+	queueWaitsAt time.Time
+
 	// queued reports whether the most recent dispatch cycle left work in a queue. The Run
 	// loop reads it to pick the next dispatch timer interval; see idleDispatchInterval.
 	// Only accessed from the Run goroutine.
@@ -166,6 +172,19 @@ type Processor struct {
 	// ageGaugePriorities are the priority bands whose oldest queued request age gauge the last cleanup sweep set.
 	// Only accessed from the runCleanupSweep goroutine.
 	ageGaugePriorities []int
+}
+
+// queueWaitsRefresh is how often the dispatch cycle refreshes the projected queue waits.
+const queueWaitsRefresh = 50 * time.Millisecond
+
+// QueueWait returns the projected wait in seconds of a request arriving now in the band, as of the
+// last dispatch cycle: the requests it holds at its contended dispatch pace, 0 when there is none.
+// Safe to call from any goroutine.
+func (p *Processor) QueueWait(priority int) float64 {
+	if waits := p.queueWaits.Load(); waits != nil {
+		return (*waits)[priority]
+	}
+	return 0
 }
 
 // regimeSample is one observation of the unavailability regime: whether the candidate pool was empty or had no
@@ -731,7 +750,14 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 
 	priorities := p.registry.AllOrderedPriorityLevels()
 	defer func() {
-		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
+		now := p.clock.Now()
+		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, now)
+		// Cycles run every millisecond and readers poll far slower, so the projection is not rebuilt each cycle.
+		if now.Sub(p.queueWaitsAt) >= queueWaitsRefresh {
+			waits := p.drain.queueWaits(priorities, p.registry, now)
+			p.queueWaits.Store(&waits)
+			p.queueWaitsAt = now
+		}
 	}()
 	ceilings := p.ceilingsBuffer(len(priorities))
 	p.usageLimitPolicy.ComputeLimit(ctx, saturation, priorities, ceilings)

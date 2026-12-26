@@ -1312,6 +1312,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_replicas_queue_size` | Gauge | `priority`, `inference_pool` | Requests held across all EPP replicas of the pool. Exported only when `flowControl.crossReplica` is set; every replica reports the same pool-wide value. |
 | `llm_d_epp_flow_control_replicas_recent_wait_seconds` | Gauge | `priority`, `inference_pool` | Mean queue wait of requests that left the queue in the last 30 s, dispatched, expired (`EvictedTTL`) or cancelled while queued (`EvictedContextCancelled`), across all EPP replicas. A band where most requests expire or are cancelled shows a long wait even when a few dispatch fast. Exported only when `flowControl.crossReplica` is set. |
 | `llm_d_epp_flow_control_replicas_last_dispatch_timestamp_seconds` | Gauge | `priority`, `inference_pool` | Latest time any EPP replica saw a dispatch from the band, Unix seconds. Exported only when `flowControl.crossReplica` is set. |
+| `llm_d_epp_flow_control_replicas_predicted_wait_seconds` | Gauge | `priority`, `inference_pool` | Highest predicted wait of a new request among the EPP replicas. Each replica projects the dispatches of the requests it holds at the band's contended pace, from the same drain estimate as the `Retry-After` hint. A replica stalled with no dispatch yet projects the time it has been stalled, up to 30 s per dispatch. The gauge is 0 when no replica holds requests of the band. Exported only when `flowControl.crossReplica` is set. |
 
 #### `llm_d_epp_flow_control_request_queue_duration_seconds`
 
