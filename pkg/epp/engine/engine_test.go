@@ -293,6 +293,7 @@ func TestEngine_AdminHandlers(t *testing.T) {
 
 	assert.Empty(t, NewWithDependencies(Dependencies{}).AdminHandlers())
 	assert.Nil(t, NewWithDependencies(Dependencies{}).ConfigDebugHandler())
+	assert.Nil(t, NewWithDependencies(Dependencies{}).SessionsAPIHandler())
 
 	ds := datastore.NewDatastore(ctx, nil)
 	ready := false
@@ -306,7 +307,8 @@ func TestEngine_AdminHandlers(t *testing.T) {
 	handlers := eng.AdminHandlers()
 	require.Contains(t, handlers, PluginStateDebugPath)
 	require.Contains(t, handlers, EndpointsAPIPath)
-	require.Contains(t, handlers, SessionsAPIPath)
+	require.NotContains(t, handlers, SessionsAPIPath)
+	require.NotNil(t, eng.SessionsAPIHandler())
 	require.Contains(t, handlers, SchedulingDecisionsDebugPath)
 	require.Contains(t, handlers, SchedulingCaptureStartPath)
 	require.Contains(t, handlers, SchedulingCaptureStatusPath)

@@ -125,3 +125,22 @@ The session identity comes from client headers, so a client that sends a new
 identity on every request adds one session per request. `maxSessions` and
 `maxIdentityBytes` bound the memory such traffic holds; each tracked session
 holds about 400 bytes plus its identity.
+
+## HTTP API
+
+`--enable-sessions-api` serves the API on the EPP metrics server:
+
+| Request | Effect |
+|---|---|
+| `GET /v1/sessions/{session}` | Returns the session's state, including its in-flight request IDs. |
+| `POST /v1/sessions/{session}:archive` | Archives the session. |
+| `POST /v1/sessions/{session}:transition` | Moves the session to `newStatus` if its status is `expectedStatus`. |
+
+`{session}` is one percent-encoded path segment. A failed precondition returns
+`409 Conflict` with the current state.
+
+The API changes state and returns request IDs, so the EPP refuses to start with
+the flag when metrics endpoint authentication is off
+(`--metrics-endpoint-auth=false`) and in file-discovery mode, whose metrics
+server has no authentication. Clients need a role that allows `get` and `post`
+on the `/v1/sessions/*` non-resource URL.

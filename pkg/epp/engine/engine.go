@@ -421,15 +421,15 @@ func (e *Engine) runConfigWatcher(ctx context.Context) error {
 
 // AdminHandlers returns the transport-neutral HTTP debug and inspection handlers
 // keyed by URL path for whichever backing components are configured. Callers
-// decide which paths to expose (for example gating /v1/endpoints and
-// /v1/sessions/ on flags).
+// decide which paths to expose (for example gating /v1/endpoints on a flag).
+// ConfigDebugHandler and SessionsAPIHandler are not included: a host registers
+// them itself, on a server that authenticates and authorizes requests.
 // The scheduling capture paths start and stop captures and serve request IDs,
 // so a caller that sets a capture recorder must authenticate their clients.
 func (e *Engine) AdminHandlers() map[string]http.Handler {
 	handlers := make(map[string]http.Handler, 4)
 	if e.pluginHandle != nil {
 		handlers[PluginStateDebugPath] = NewPluginStateDebugHandler(e.pluginHandle)
-		handlers[SessionsAPIPath] = NewSessionsAPIHandler(e.pluginHandle)
 	}
 	if e.datastore != nil {
 		ready := e.endpointsReady
@@ -445,6 +445,17 @@ func (e *Engine) AdminHandlers() map[string]http.Handler {
 		maps.Copy(handlers, schedulingCaptureHandlers(e.captureRecorder))
 	}
 	return handlers
+}
+
+// SessionsAPIHandler returns the handler for SessionsAPIPath, or nil when the
+// engine holds no plugins. The caller must serve it at SessionsAPIPath only
+// behind authentication and authorization, because the API archives and
+// transitions sessions and returns their request IDs.
+func (e *Engine) SessionsAPIHandler() http.Handler {
+	if e.pluginHandle == nil {
+		return nil
+	}
+	return NewSessionsAPIHandler(e.pluginHandle)
 }
 
 // NewSession opens a transport-neutral Session bound to ctx.
