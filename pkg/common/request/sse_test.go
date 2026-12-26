@@ -18,6 +18,8 @@ package request
 
 import (
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -154,6 +156,50 @@ func TestSSEChunkErrorStatus(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := SSEChunkErrorStatus([]byte(tt.chunk)); got != tt.want {
 				t.Fatalf("SSEChunkErrorStatus(%q) = %d, want %d", tt.chunk, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSSEOpeningOnlyComments(t *testing.T) {
+	longComment := ": " + strings.Repeat("x", 4<<20)
+	tests := []struct {
+		name   string
+		chunks []string
+		want   []bool
+	}{
+		{"keepalive", []string{": keepalive\n\n"}, []bool{true}},
+		{"keepalives", []string{": keepalive\n\n: keepalive\n\n"}, []bool{true}},
+		{"crlf_keepalive", []string{": keepalive\r\n\r\n"}, []bool{true}},
+		{"blank_lines", []string{"\n\r\n"}, []bool{true}},
+		{"empty", []string{""}, []bool{true}},
+		{"keepalive_split_in_comment", []string{": keep", "alive\n\n", "data: {}\n\n"}, []bool{true, true, false}},
+		{"keepalive_split_at_colon", []string{":", " keepalive\n\n"}, []bool{true, true}},
+		{"crlf_split", []string{": keepalive\r", "\n\r", "\n"}, []bool{true, true, true}},
+		{"cr_keepalive", []string{": keepalive\r\r"}, []bool{true}},
+		{"cr_keepalive_then_data", []string{": keepalive\r\r", "data: {}\n\n"}, []bool{true, false}},
+		{"cr_ends_comment_before_data", []string{": keepalive\rdata: {}\n"}, []bool{false}},
+		{"cr_split_before_data", []string{": keepalive\r", "data: {}\n"}, []bool{true, false}},
+		{"blank_lines_then_data", []string{"\n\n\r\n\r", "\r", "data: {}\n"}, []bool{true, true, false}},
+		{"long_comment_split", []string{longComment, "\n\n", "data: {}\n\n"}, []bool{true, true, false}},
+		{"data_line", []string{"data: {}\n\n"}, []bool{false}},
+		{"keepalive_then_data", []string{": keepalive\n\ndata: {}\n\n"}, []bool{false}},
+		{"event_line", []string{"event: message_start\n"}, []bool{false}},
+		{"partial_data_line", []string{"da", "ta: {}\n\n"}, []bool{false, false}},
+		{"long_data_line", []string{"data: " + strings.Repeat("x", 4<<20) + "\n\n"}, []bool{false}},
+		{"comment_after_data", []string{"data: {}\n\n", ": keepalive\n\n"}, []bool{false, false}},
+		{"carriage_return_then_data", []string{"\r", "data: {}\n"}, []bool{true, false}},
+		{"space_before_colon", []string{" : keepalive\n"}, []bool{false}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var opening SSEOpening
+			got := make([]bool, 0, len(tt.chunks))
+			for _, chunk := range tt.chunks {
+				got = append(got, opening.OnlyComments([]byte(chunk)))
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("OnlyComments over %q = %v, want %v", tt.name, got, tt.want)
 			}
 		})
 	}

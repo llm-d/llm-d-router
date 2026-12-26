@@ -154,6 +154,52 @@ func SSEChunkErrorStatus(chunk []byte) int {
 	return 0
 }
 
+// SSEOpening follows the start of an event stream, chunk by chunk, until the
+// stream holds a line that is not a comment line or a blank line. A comment
+// line starts with a colon. The zero value is at the start of a stream.
+type SSEOpening struct {
+	state sseOpeningState
+}
+
+type sseOpeningState uint8
+
+const (
+	sseOpeningLineStart sseOpeningState = iota
+	sseOpeningInComment
+	sseOpeningContent
+)
+
+// sseLineBreaks are the bytes that end an SSE line: CR, LF, or both as CRLF.
+// The check needs no CRLF pair, because the LF of a CRLF reads as a blank line.
+const sseLineBreaks = "\r\n"
+
+// OnlyComments adds the next chunk of the stream, which can end at any byte,
+// and reports whether the stream holds only comment lines and blank lines.
+// A line of any length is classified by its first byte, so the check holds
+// for a line that the response parsing drops for its size.
+func (o *SSEOpening) OnlyComments(chunk []byte) bool {
+	for o.state != sseOpeningContent {
+		if o.state == sseOpeningInComment {
+			end := bytes.IndexAny(chunk, sseLineBreaks)
+			if end < 0 {
+				return true
+			}
+			chunk = chunk[end:]
+			o.state = sseOpeningLineStart
+		}
+		chunk = bytes.TrimLeft(chunk, sseLineBreaks)
+		switch {
+		case len(chunk) == 0:
+			return true
+		case chunk[0] == ':':
+			o.state = sseOpeningInComment
+		default:
+			o.state = sseOpeningContent
+		}
+	}
+	return false
+}
+
 // sglangGenerateChunk is how an SGLang /generate stream chunk reports the end
 // of a request. Only a batched request (n > 1, a list of prompts) sets Index.
 type sglangGenerateChunk struct {
