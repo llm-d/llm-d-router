@@ -138,6 +138,23 @@ type RevisionAffinity struct {
 	// longest cached prefix for requests that resolve no session identifier
 	// and no text conversation prefix, such as pre-tokenized requests.
 	PrefixCache *RevisionPrefixCache `json:"prefixCache,omitempty"`
+	// PromptPrefix optionally keys the revision choice on the start of a
+	// single completions or generate prompt, for requests that resolve no
+	// session identifier and no conversation prefix. It is tried before
+	// PrefixCache.
+	PromptPrefix *RevisionPromptPrefix `json:"promptPrefix,omitempty"`
+}
+
+// RevisionPromptPrefix configures prompt-prefix affinity; see the README's
+// Prompt Prefix Affinity. Set at least one limit. The length should reach past
+// any system prompt shared across sessions but stay within the first turn.
+type RevisionPromptPrefix struct {
+	// Tokens is how many leading token IDs of a pre-tokenized prompt key the
+	// revision choice. Zero leaves pre-tokenized prompts unkeyed.
+	Tokens int `json:"tokens,omitempty"`
+	// Chars is how many leading characters (Unicode code points) of a text
+	// prompt key the revision choice. Zero leaves text prompts unkeyed.
+	Chars int `json:"chars,omitempty"`
 }
 
 // RevisionPrefixCache configures cache-aware revision selection from
@@ -169,8 +186,10 @@ const (
 	AffinityModeNone AffinityMode = "none"
 	// AffinityModePrefix keys weighted rendezvous selection on the first
 	// session identifier resolved from Sources, else the text conversation
-	// prefix. Otherwise PrefixCache, when set, may pick the revision holding
-	// the request's cached prefix, falling back to a random draw.
+	// prefix, else, when PromptPrefix is set, the start of a single
+	// completions or generate prompt. Otherwise PrefixCache, when set, may
+	// pick the revision holding the request's cached prefix, falling back to
+	// a random draw.
 	AffinityModePrefix AffinityMode = "prefix"
 )
 
@@ -369,11 +388,17 @@ func (c *Config) Validate() error {
 			if affinity.PrefixCache != nil {
 				return fmt.Errorf("revisionGating.affinity.prefixCache requires revisionGating.affinity.mode=%s", AffinityModePrefix)
 			}
+			if affinity.PromptPrefix != nil {
+				return fmt.Errorf("revisionGating.affinity.promptPrefix requires revisionGating.affinity.mode=%s", AffinityModePrefix)
+			}
 		case AffinityModePrefix:
 			if err := sessionaffinity.ValidateSources(affinity.Sources); err != nil {
 				return fmt.Errorf("revisionGating.affinity.%w", err)
 			}
 			if err := c.RevisionGating.validatePrefixCache(); err != nil {
+				return err
+			}
+			if err := affinity.PromptPrefix.validate(); err != nil {
 				return err
 			}
 		default:
@@ -405,6 +430,23 @@ func (g *RevisionGating) validatePrefixCache() error {
 	}
 	if slack := *prefixCache.ShareSlack; slack < 0 || slack > 1 {
 		return fmt.Errorf("revisionGating.affinity.prefixCache.shareSlack must be between 0 and 1, got %v", slack)
+	}
+	return nil
+}
+
+// validate checks affinity.promptPrefix. A nil block is valid.
+func (p *RevisionPromptPrefix) validate() error {
+	if p == nil {
+		return nil
+	}
+	if p.Tokens < 0 {
+		return fmt.Errorf("revisionGating.affinity.promptPrefix.tokens must not be negative, got %d", p.Tokens)
+	}
+	if p.Chars < 0 {
+		return fmt.Errorf("revisionGating.affinity.promptPrefix.chars must not be negative, got %d", p.Chars)
+	}
+	if p.Tokens == 0 && p.Chars == 0 {
+		return errors.New("revisionGating.affinity.promptPrefix needs tokens or chars greater than 0")
 	}
 	return nil
 }

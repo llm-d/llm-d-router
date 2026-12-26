@@ -19,6 +19,7 @@ package disaggregatedsetrollout
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -745,5 +746,165 @@ func TestScreenerPrefixAffinityWithOverflow(t *testing.T) {
 	}
 	if b, c := float64(counts["b"]), float64(counts["c"]); b/(b+c) < 0.44 || b/(b+c) > 0.56 {
 		t.Fatalf("overflow split b=%v c=%v, want about even", b, c)
+	}
+}
+
+func promptPrefixConfig(tokens, chars int, sources ...sessionaffinity.SessionIDSource) Config {
+	config := prefixAffinityConfig(sources...)
+	config.RevisionGating.Affinity.PromptPrefix = &RevisionPromptPrefix{Tokens: tokens, Chars: chars}
+	return config
+}
+
+func completionsRequest(headers map[string]string, prompt fwkrequest.Prompt) *fwksched.InferenceRequest {
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	return &fwksched.InferenceRequest{
+		Headers: headers,
+		Body:    &fwkrequest.InferenceRequestBody{Completions: &fwkrequest.CompletionsRequest{Prompt: prompt}},
+	}
+}
+
+// completionsTurns returns the prompts of a three-turn completions session,
+// each turn resending the text so far. The shared preamble and the first
+// question together are shorter than promptTestChars.
+func completionsTurns(session int) []*fwksched.InferenceRequest {
+	first := fmt.Sprintf("You are a helpful assistant.\nUser: session %04d, summarize this document.\n", session)
+	second := first + "Assistant: summary\nUser: shorter\n"
+	third := second + "Assistant: short\nUser: thanks\n"
+	turns := make([]*fwksched.InferenceRequest, 0, 3)
+	for i, prompt := range []string{first, second, third} {
+		turn := completionsRequest(nil, fwkrequest.Prompt{Raw: prompt})
+		turn.Headers[reqcommon.RequestIDHeaderKey] = fmt.Sprintf("session-%d-turn-%d", session, i)
+		turns = append(turns, turn)
+	}
+	return turns
+}
+
+const promptTestChars = 72
+
+func TestAffinityKeyPromptPrefixKeysCompletionsAndGenerate(t *testing.T) {
+	tokens := []uint32{11, 12, 13, 14}
+	screener := newTestScreener(promptPrefixConfig(3, promptTestChars))
+	for name, body := range map[string]*fwkrequest.InferenceRequestBody{
+		"completions_text":         {Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Raw: "hello"}}},
+		"completions_one_string":   {Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Strings: []string{"hello"}}}},
+		"completions_token_ids":    {Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{TokenIDs: [][]uint32{tokens}}}},
+		"vllm_and_sglang_generate": {Generate: &fwkrequest.GenerateRequest{TokenIDs: tokens}},
+		"sglang_generate_text":     {Generate: &fwkrequest.GenerateRequest{Text: "hello"}},
+		"grpc_tokenized_generate": {
+			Completions:      &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{TokenIDs: [][]uint32{tokens}}},
+			Payload:          fwkrequest.PayloadProto{Message: wrapperspb.String("generate")},
+			TokenizedRequest: fwkrequest.NewTokenizedRequest([][]uint32{tokens}),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := &fwksched.InferenceRequest{Headers: map[string]string{}, Body: body}
+			if _, source := screener.affinityKey(t.Context(), request); source != sourcePromptPrefix {
+				t.Fatalf("source = %s, want %s", source, sourcePromptPrefix)
+			}
+		})
+	}
+
+	// The key covers only the first tokens token IDs.
+	short := completionsRequest(nil, fwkrequest.Prompt{TokenIDs: [][]uint32{tokens[:3]}})
+	long := completionsRequest(nil, fwkrequest.Prompt{TokenIDs: [][]uint32{tokens}})
+	if mustKey(t, screener, short) != mustKey(t, screener, long) {
+		t.Fatal("prompts that agree on the first tokens token IDs must share a key")
+	}
+}
+
+func TestAffinityKeyPromptPrefixStableAcrossTurnsAndDistinctAcrossSessions(t *testing.T) {
+	screener := newTestScreener(promptPrefixConfig(0, promptTestChars))
+	keys := map[uint64]int{}
+	for session := range 50 {
+		turns := completionsTurns(session)
+		key := mustKey(t, screener, turns[0])
+		for i, turn := range turns[1:] {
+			if got := mustKey(t, screener, turn); got != key {
+				t.Fatalf("session %d turn %d changed key", session, i+1)
+			}
+		}
+		if other, seen := keys[key]; seen {
+			t.Fatalf("sessions %d and %d share a key", other, session)
+		}
+		keys[key] = session
+	}
+}
+
+func TestAffinityKeyPromptPrefixPrecedenceAndFallbacks(t *testing.T) {
+	screener := newTestScreener(promptPrefixConfig(8, promptTestChars, testSources...))
+
+	withSession := completionsRequest(map[string]string{testSessionHeader: "session-a"}, fwkrequest.Prompt{Raw: "hello"})
+	if _, source := screener.affinityKey(t.Context(), withSession); source != sourceSession {
+		t.Fatalf("a session identifier must win over the prompt prefix, got %s", source)
+	}
+	chat := chatRequest(nil, chatMessage("user", "hi"))
+	if _, source := screener.affinityKey(t.Context(), chat); source != sourcePrefix {
+		t.Fatalf("chat completions must keep the conversation prefix, got %s", source)
+	}
+	for name, prompt := range map[string]fwkrequest.Prompt{
+		"multi_prompt_strings":   {Strings: []string{"a", "b"}},
+		"multi_prompt_token_ids": {TokenIDs: [][]uint32{{1}, {2}}},
+	} {
+		if _, source := screener.affinityKey(t.Context(), completionsRequest(nil, prompt)); source != sourceRandom {
+			t.Fatalf("%s: want random fallback, got %s", name, source)
+		}
+	}
+
+	// Without promptPrefix the same completions request stays unkeyed.
+	unset := newTestScreener(prefixAffinityConfig())
+	if _, source := unset.affinityKey(t.Context(), completionsRequest(nil, fwkrequest.Prompt{Raw: "hello"})); source != sourceRandom {
+		t.Fatalf("without promptPrefix: want random fallback, got %s", source)
+	}
+}
+
+func TestScreenerPromptPrefixPinsSessionsAndKeepsShares(t *testing.T) {
+	screener := newTestScreener(promptPrefixConfig(0, promptTestChars))
+	// sum mode: v1 weight 10, v2 weight 3.
+	seedCounts(t, screener, map[string]map[string]int{
+		"v1": {"prefill": 2, "decode": 8},
+		"v2": {"prefill": 1, "decode": 2},
+	})
+	candidates := candidatePool(2, 1)
+	const sessions = 4000
+	onV2 := 0
+	for session := range sessions {
+		revision := ""
+		for i, turn := range completionsTurns(session) {
+			turnRevision := screenedRevision(t, screener, turn, candidates)
+			if i == 0 {
+				revision = turnRevision
+			} else if turnRevision != revision {
+				t.Fatalf("session %d turn %d moved from %s to %s", session, i, revision, turnRevision)
+			}
+		}
+		if revision == "v2" {
+			onV2++
+		}
+	}
+	want := 3.0 / 13.0
+	if share := float64(onV2) / sessions; share < want-0.03 || share > want+0.03 {
+		t.Fatalf("want v2 session share %.3f +/- .03, got %.3f", want, share)
+	}
+}
+
+func BenchmarkAffinityKeyCompletions(b *testing.B) {
+	prompt := strings.Repeat("You are a helpful assistant. ", 280) // about 8k characters
+	request := completionsRequest(nil, fwkrequest.Prompt{Raw: prompt})
+	for _, bench := range []struct {
+		name   string
+		config Config
+	}{
+		{name: "prompt_prefix_unset", config: prefixAffinityConfig()},
+		{name: "prompt_prefix_2048_chars", config: promptPrefixConfig(0, 2048)},
+	} {
+		screener := newTestScreener(bench.config)
+		b.Run(bench.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				screener.affinityKey(b.Context(), request)
+			}
+		})
 	}
 }
