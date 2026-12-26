@@ -83,9 +83,17 @@ type Config struct {
 	// TrackInFlightPulls, when true, counts the pulls this producer has
 	// directed at each source endpoint and not yet released, and the prompt
 	// tokens they pull, and exports them as the llm_d_epp_p2p_inflight_pulls
-	// and llm_d_epp_p2p_inflight_pull_tokens gauges. Source selection does
-	// not read them.
+	// and llm_d_epp_p2p_inflight_pull_tokens gauges. Source selection reads
+	// them only through PullPressureTokens and
+	// CostModel.PullWaitMicrosecondsPerToken.
 	TrackInFlightPulls bool `json:"trackInFlightPulls,omitempty"`
+	// PullPressureTokens, with TrackInFlightPulls and no CostModel, weighs a
+	// source by 1/(1 + waiting queue + ranked pull tokens/PullPressureTokens)
+	// when sampling. Ranked pull tokens are the prompt tokens of the source's
+	// unreleased pulls whose computing pod had no requests waiting, so
+	// PullPressureTokens is the pulled tokens that weigh as much as one
+	// waiting request. 0 leaves the weight unchanged.
+	PullPressureTokens int `json:"pullPressureTokens,omitempty"`
 	// TTFTByDecision records the TTFT of each streaming request whose stream
 	// ends naturally in p2p_source_request_ttft_seconds, labelled with this
 	// producer's decision.
@@ -128,6 +136,10 @@ type CostModelConfig struct {
 	// BusyQueueThreshold is the waiting-queue depth at or above which a pod
 	// counts as busy. Omitted or 0 defaults to 1; negative is rejected.
 	BusyQueueThreshold int `json:"busyQueueThreshold,omitempty"`
+	// PullWaitMicrosecondsPerToken, with TrackInFlightPulls, adds to a
+	// source's rank the wait its ranked pull tokens put ahead of a new pull,
+	// at this cost per token. 0 leaves the ranking unchanged.
+	PullWaitMicrosecondsPerToken float64 `json:"pullWaitMicrosecondsPerToken,omitempty"`
 }
 
 const defaultBusyQueueThreshold = 1
@@ -144,7 +156,7 @@ func (c *CostModelConfig) validate() error {
 	case c.TransferMicrosecondsPerToken >= c.PrefillMicrosecondsPerToken:
 		return fmt.Errorf("costModel.transferMicrosecondsPerToken (%v) must be below prefillMicrosecondsPerToken (%v)",
 			c.TransferMicrosecondsPerToken, c.PrefillMicrosecondsPerToken)
-	case c.TransferFixedMs < 0 || c.SourceWaitMs < 0 || c.RequeueMs < 0:
+	case c.TransferFixedMs < 0 || c.SourceWaitMs < 0 || c.RequeueMs < 0 || c.PullWaitMicrosecondsPerToken < 0:
 		return errors.New("costModel wait constants must be >= 0")
 	case c.FleetWeight < 0:
 		return fmt.Errorf("costModel.fleetWeight must be >= 0, got %v", c.FleetWeight)
@@ -165,12 +177,14 @@ func (c *CostModelConfig) busy(waitingQueue int) bool {
 // without the fleet credit, which depends on the computing pod: the credit
 // scales every source's shortfall by the same factor, so the ranking is
 // unchanged when SourceWaitMs is 0, and with a non-zero SourceWaitMs the
-// ranking undervalues cache for a loaded computing pod.
-func (c *CostModelConfig) sourceCost(cached, maxCached, waitingQueue int) float64 {
+// ranking undervalues cache for a loaded computing pod. pullTokens are the
+// source's ranked pull tokens, priced at PullWaitMicrosecondsPerToken.
+func (c *CostModelConfig) sourceCost(cached, maxCached, waitingQueue, pullTokens int) float64 {
 	cost := float64(maxCached-cached) * (c.PrefillMicrosecondsPerToken - c.TransferMicrosecondsPerToken) / 1000
 	if c.busy(waitingQueue) {
 		cost += c.SourceWaitMs
 	}
+	cost += float64(pullTokens) * c.PullWaitMicrosecondsPerToken / 1000
 	return cost
 }
 
@@ -268,6 +282,7 @@ type Producer struct {
 	p2pConnectorPort            int
 	attrKeyValue                plugin.DataKey
 	costModel                   *CostModelConfig
+	pullPressureTokens          int
 	// pulls is nil unless TrackInFlightPulls is set.
 	pulls *pullTracker
 	// pluginState carries each request's decision to ResponseBody. Nil
@@ -296,6 +311,12 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 		if err := cfg.CostModel.validate(); err != nil {
 			return nil, fmt.Errorf("%s: %w", PluginType, err)
 		}
+	}
+	if cfg.PullPressureTokens < 0 {
+		return nil, fmt.Errorf("%s: pullPressureTokens must be >= 0, got %d", PluginType, cfg.PullPressureTokens)
+	}
+	if !cfg.TrackInFlightPulls && (cfg.PullPressureTokens > 0 || (cfg.CostModel != nil && cfg.CostModel.PullWaitMicrosecondsPerToken > 0)) {
+		return nil, fmt.Errorf("%s: pullPressureTokens and costModel.pullWaitMicrosecondsPerToken require trackInFlightPulls", PluginType)
 	}
 	if handle != nil {
 		if err := plugin.ValidateProfileName(handle, cfg.PrefillProfileName); err != nil {
@@ -361,6 +382,7 @@ func New(name string, cfg Config) *Producer {
 		p2pConnectorPort:            p2pConnectorPort,
 		attrKeyValue:                plugin.NewDataKey("best-match", PluginType).WithNonEmptyProducerName(name),
 		costModel:                   costModel,
+		pullPressureTokens:          max(cfg.PullPressureTokens, 0),
 	}
 }
 
@@ -403,6 +425,9 @@ type bestMatchPeer struct {
 	// waitingQueue is the source's waiting-queue depth at Produce time, read
 	// by the cost model in PreRequest.
 	waitingQueue int
+	// pullTokens is the source's ranked pull tokens at Produce time, for the
+	// decision line. 0 without TrackInFlightPulls.
+	pullTokens int
 	// endpoint is the pull tracker's endpoint under id at Produce time. Nil
 	// without TrackInFlightPulls, or when the source was already gone.
 	endpoint fwkdl.Endpoint
@@ -445,6 +470,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 		cached      int
 		blockSize   int
 		hasTierData bool
+		pullTokens  int
 	}
 	maxCached := 0
 	matches := make([]sourceMatch, 0, len(endpoints))
@@ -464,7 +490,13 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 				"requestID", request.RequestID, "endpoint", md.ID, "p2pConnectorPort", p.p2pConnectorPort, "rank", md.GetRankIndex())
 			continue
 		}
-		matches = append(matches, sourceMatch{ep: ep, p2pPort: p2pPort, cached: cached, blockSize: blockSize, hasTierData: hasTierData})
+		pullTokens := 0
+		if p.pulls != nil {
+			pullTokens = p.pulls.rankedTokens(md.ID)
+		}
+		matches = append(matches, sourceMatch{
+			ep: ep, p2pPort: p2pPort, cached: cached, blockSize: blockSize, hasTierData: hasTierData, pullTokens: pullTokens,
+		})
 		if cached > maxCached {
 			maxCached = cached
 		}
@@ -483,11 +515,11 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 			costs := make([]float64, len(matches))
 			minCost := math.Inf(1)
 			for i, m := range matches {
-				costs[i] = p.costModel.sourceCost(m.cached, maxCached, waitingQueueSize(m.ep))
+				costs[i] = p.costModel.sourceCost(m.cached, maxCached, waitingQueueSize(m.ep), m.pullTokens)
 				minCost = math.Min(minCost, costs[i])
 			}
 			for i, m := range matches {
-				if costs[i]-minCost > p.costModel.sourceCost(0, m.blockSize, 0) {
+				if costs[i]-minCost > p.costModel.sourceCost(0, m.blockSize, 0, 0) {
 					continue
 				}
 				candidates = append(candidates, m)
@@ -499,7 +531,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 				if m.cached+m.blockSize < maxCached {
 					continue
 				}
-				w := 1.0 / (1.0 + float64(waitingQueueSize(m.ep)))
+				w := 1.0 / (1.0 + float64(waitingQueueSize(m.ep)) + p.pullPressure(m.pullTokens))
 				candidates = append(candidates, m)
 				weights = append(weights, w)
 				total += w
@@ -525,6 +557,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 				cachedTokens: candidates[chosen].cached,
 				hasTierData:  candidates[chosen].hasTierData,
 				waitingQueue: waitingQueueSize(candidates[chosen].ep),
+				pullTokens:   candidates[chosen].pullTokens,
 			}
 			if p.pulls != nil {
 				best.endpoint = p.pulls.endpoint(md.ID, md.Address)
@@ -550,6 +583,15 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 		"requestID", request.RequestID, "endpoints", len(endpoints),
 		"bestHostPort", best.hostPort, "bestCachedTokens", best.cachedTokens)
 	return nil
+}
+
+// pullPressure is the waiting requests that pullTokens ranked pull tokens
+// weigh as when sampling a source, or 0 when PullPressureTokens is unset.
+func (p *Producer) pullPressure(pullTokens int) float64 {
+	if p.pullPressureTokens == 0 {
+		return 0
+	}
+	return float64(pullTokens) / float64(p.pullPressureTokens)
 }
 
 // waitingQueueSize returns the endpoint's waiting-queue depth, or 0 when
@@ -683,6 +725,9 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		kv = append(kv, "best", best.hostPort, "bestCachedTokens", best.cachedTokens, "sourceWaiting", best.waitingQueue,
 			"computing", computingHostPort, "computingCachedTokens", computingCached, "computingWaiting", waitingQueueSize(endpoint),
 			"computingRunning", runningRequests(endpoint), "deltaTokens", best.cachedTokens-computingCached)
+		if p.pulls != nil {
+			kv = append(kv, "sourcePullTokens", best.pullTokens)
+		}
 	}
 	// Never point the computing pod at itself: on vLLM v0.32.0 a self-named
 	// source blocks the request for the full NIXL handshake timeout. The
@@ -738,7 +783,7 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		kv = append(kv, "p2pPort", best.p2pPort)
 	}
 	if p.pulls != nil {
-		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, best.rankIndex, delta)
+		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, best.rankIndex, delta, waitingQueueSize(endpoint) == 0)
 	}
 	return nil
 }
