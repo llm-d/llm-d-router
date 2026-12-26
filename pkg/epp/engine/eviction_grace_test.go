@@ -18,6 +18,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 )
@@ -44,10 +46,37 @@ func (f *fakeSaturationDetector) Saturation(context.Context, []datalayer.Endpoin
 	return 0
 }
 
+// fakeStalenessReporter is a fakeSaturationDetector that reports a staleness threshold.
+type fakeStalenessReporter struct {
+	fakeSaturationDetector
+	threshold time.Duration
+}
+
+func (f *fakeStalenessReporter) MetricsStalenessThreshold() time.Duration {
+	return f.threshold
+}
+
+// maxSaturationDetector returns a max-saturation-detector over the given children.
+func maxSaturationDetector(t *testing.T, children ...fwkfc.SaturationDetector) fwkfc.SaturationDetector {
+	t.Helper()
+	handle := fwkplugin.NewEppHandle(t.Context(), nil)
+	names := make([]string, 0, len(children))
+	for _, child := range children {
+		name := child.TypedName().Name
+		handle.AddPlugin(name, child)
+		names = append(names, name)
+	}
+	params, err := json.Marshal(map[string]any{"detectors": names})
+	require.NoError(t, err)
+	plugin, err := composite.MaxSaturationDetectorFactory("pool-saturation", fwkplugin.StrictDecoder(params), handle)
+	require.NoError(t, err)
+	return plugin.(fwkfc.SaturationDetector)
+}
+
 // TestDeriveEvictionConfirmationGrace checks the grace for each detector kind with
-// --refresh-metrics-interval 50ms and --metrics-staleness-threshold 2s. The utilization detector's
-// grace uses the larger of the flag and its own metricsStalenessThreshold; other scraped detectors
-// keep the flag.
+// --refresh-metrics-interval 50ms and --metrics-staleness-threshold 2s. For a detector that
+// reports a staleness threshold, the grace uses the larger of the flag and that threshold, also as a
+// child of a max-saturation-detector; for other scraped detectors it uses the flag.
 func TestDeriveEvictionConfirmationGrace(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -75,6 +104,36 @@ func TestDeriveEvictionConfirmationGrace(t *testing.T) {
 			name:     "other_detector_uses_flag",
 			detector: &fakeSaturationDetector{pluginType: "custom-detector"},
 			want:     2300 * time.Millisecond,
+		},
+		{
+			name: "other_detector_reports_threshold_above_flag",
+			detector: &fakeStalenessReporter{
+				fakeSaturationDetector: fakeSaturationDetector{pluginType: "custom-detector"},
+				threshold:              7 * time.Second,
+			},
+			want: 7300 * time.Millisecond,
+		},
+		{
+			name: "composite_child_threshold_below_flag",
+			detector: maxSaturationDetector(t,
+				&fakeSaturationDetector{pluginType: concurrency.ConcurrencyDetectorType},
+				utilization.NewDetector("pool-queue",
+					utilization.Config{MetricsStalenessThreshold: 200 * time.Millisecond}, logr.Discard())),
+			want: 2300 * time.Millisecond,
+		},
+		{
+			name: "composite_child_threshold_above_flag",
+			detector: maxSaturationDetector(t,
+				&fakeSaturationDetector{pluginType: concurrency.ConcurrencyDetectorType},
+				utilization.NewDetector("pool-queue",
+					utilization.Config{MetricsStalenessThreshold: 5 * time.Second}, logr.Discard())),
+			want: 5300 * time.Millisecond,
+		},
+		{
+			name: "composite_of_concurrency_uses_flag",
+			detector: maxSaturationDetector(t,
+				&fakeSaturationDetector{pluginType: concurrency.ConcurrencyDetectorType}),
+			want: 2300 * time.Millisecond,
 		},
 	}
 	for _, tc := range tests {
