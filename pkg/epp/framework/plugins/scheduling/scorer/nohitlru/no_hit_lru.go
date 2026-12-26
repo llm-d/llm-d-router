@@ -189,7 +189,8 @@ func (s *NoHitLRU) isColdRequest(ctx context.Context, endpoints []scheduling.End
 			continue
 		}
 		info, ok := attr.(*attrprefix.PrefixCacheMatchInfo)
-		if ok && info.MatchBlocks() > 0 {
+		// MatchBlocks is tier-weighted and floors a small lower-tier hit to 0.
+		if ok && info.CachedBlockCount() > 0 {
 			logger.Info("Cache hit detected on endpoint", "endpoint", ep.GetMetadata().ID)
 			return false
 		}
