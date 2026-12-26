@@ -1433,6 +1433,21 @@ func TestSessionPropagatesFinishReasonAndToolCallsAcrossChunks(t *testing.T) {
 	assert.Equal(t, reqcommon.FinishReasonToolCalls, sess.ResponseSignals.FinishReason)
 }
 
+// A body sent with an error status carries no signals, whatever it says.
+func TestSessionIgnoresSignalsOfErrorResponses(t *testing.T) {
+	t.Parallel()
+	ctx := logutil.NewTestLoggerIntoContext(t.Context())
+	sess := NewSession(ctx, SessionDeps{
+		ParserRegistry: newTestParserRegistry(),
+		Director:       &noopDirector{},
+	})
+	sess.Request.Headers = map[string]string{":path": reqcommon.PathChatCompletions}
+	sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+	sess.OnResponseHeaders(ctx, ResponseHeadersInput{StatusCode: 503, Headers: map[string]string{reqcommon.HeaderContentType: "application/json"}})
+	sess.OnResponseBodyChunk(ctx, []byte(`{"choices":[{"index":0,"message":{"tool_calls":[{"id":"call_1"}]},"finish_reason":"tool_calls"}]}`), true)
+	assert.Nil(t, sess.ResponseSignals)
+}
+
 // The session records when the request arrived, when the first response bytes
 // arrived and when the response completed.
 func TestSessionRecordsLifecycleTimestamps(t *testing.T) {
