@@ -1280,10 +1280,25 @@ The pipeline runs a step again when no response byte reached the client and one 
 conditions is true:
 
 - A `vllm.Inference` gRPC `prefill` or `decode` leg returns the gRPC status `UNAVAILABLE`.
+- In `cmd/router`, a vLLM HTTP `prefill` or `decode` call fails before any response header,
+  such as on a refused connection. A header timeout does not count, since a second attempt
+  can wait as long again.
 - An `sglang.api.v1` gRPC `prefill` or `decode` leg sends a `GenerateStreamItem.error`
   with `retryable: true`.
 - With `kv-nixl`, a vLLM HTTP `prefill` leg returns `200` with a choice whose
   `finish_reason` is `abort` and no `kv_transfer_params.remote_block_ids`.
+
+`cmd/router` sends each call to the worker pod itself, so a failed HTTP call is a failure of
+the pod, and the re-run follows the `vllm.Inference` rows below. Behind a gateway, the
+coordinator cannot tell a failure of the pod from one of the gateway, so it does not run the
+step again.
+
+One HTTP case keeps the finished `prefill`: when no `decode` call got a connection to a worker
+since `prefill` returned, such as after a refused connection, no worker has read the KV blocks,
+and only `decode` runs again. This holds for 15 seconds after `prefill`, half of the default
+`kv_lease_duration` of vLLM. A shorter lease can expire before the second `decode` call. Once a
+call got a connection, the worker may have read the blocks, also when it reset the connection
+before any response header.
 
 vLLM returns `UNAVAILABLE` for an error that the engine marks as retryable.
 [vllm-project/vllm#67430](https://github.com/vllm-project/vllm/issues/67430) proposes to
@@ -1310,6 +1325,7 @@ that earlier step:
 | `vllm.Inference` | `decode` | `prefill`, `decode` |
 | `vllm.Inference` | `decode`, when `prefill` did not run | `encode`, `decode` |
 | `vllm.Inference` | `prefill` | `encode`, `prefill` |
+| vLLM HTTP in `cmd/router` | `decode`, when no worker got a connection | `decode` |
 | `sglang.api.v1` | `prefill` or `decode` | `prefill`, `decode` |
 | vLLM HTTP, `kv-nixl` | `prefill` | `encode`, `prefill` |
 

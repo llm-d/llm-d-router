@@ -26,6 +26,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -148,6 +149,9 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		body:     bodySegments,
 		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
 	})
+	if rerun := rerunOnCallFailure(ctx, s.gwClient, PrefillStepName, reqCtx, err); rerun != nil {
+		return rerun
+	}
 	if err != nil {
 		var upstream *pipeline.UpstreamError
 		if errors.As(err, &upstream) && upstream.StatusCode == http.StatusServiceUnavailable {
@@ -178,6 +182,10 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, reqcommon.FieldKVTransferParams)
 	reqCtx.PrefillRan = true
+	reqCtx.KVHandoffAt = time.Now()
+	// A re-run of this step must not keep the counts of the earlier attempt.
+	reqCtx.PrefillCachedTokens = nil
+	reqCtx.PrefillCreatedCacheTokens = nil
 	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
 	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 

@@ -580,6 +580,10 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 			logger.V(logutil.VERBOSE).Info("force-stream: client cancelled", "error", err)
 			return fmt.Errorf("%s: %w", leg.step, ctxErr)
 		}
+		// The attempt that ends the request records the outcome.
+		if rerun := rerunOnCallFailure(ctx, gwClient, leg.step, reqCtx, err); rerun != nil {
+			return rerun
+		}
 		// No response headers arrived, so nothing is on the wire; an unwritten
 		// error lets the server answer a clean 502. The status-less UpstreamError
 		// classifies it upstream_transport, as the pass-through's failure is.
