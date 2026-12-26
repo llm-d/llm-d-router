@@ -55,8 +55,10 @@ type SessionState struct {
 	TotalOutputTokens int64
 	TotalCachedTokens int64
 	Endpoint          string
-	ContextTokens     int64
-	InFlightTokens    int64
+	// ContextTokens is the latest served turn's prompt plus all of its
+	// completions, so a request with n > 1 counts every choice.
+	ContextTokens  int64
+	InFlightTokens int64
 }
 
 // ContextSize returns the estimated context token footprint for the session.
@@ -130,14 +132,13 @@ func (s EndpointSessions) Session(id string) (SessionState, bool) {
 	return SessionState{}, false
 }
 
-// Sessions returns a read-only slice of sessions currently bound to the
-// endpoint; Duration and LastSeenAt reflect when the snapshot was populated.
-// Callers must not mutate the returned slice.
+// Sessions returns a copy of every session currently bound to the endpoint. It
+// copies each session under the registry lock.
 func (s EndpointSessions) Sessions() []SessionState {
 	if s.bucket != nil {
 		return s.bucket.sessions()
 	}
-	return s.static
+	return slices.Clone(s.static)
 }
 
 type attributePeeker interface {
@@ -151,7 +152,9 @@ func ReadSessionState(r *fwksched.InferenceRequest) (SessionState, bool) {
 }
 
 // PeekEndpointSessions returns the read-only EndpointSessions view published by
-// the default producer on ep without cloning, or the zero value and false if absent.
+// the default producer on ep without cloning, or the zero value and false if
+// absent. Read a producer with a custom name from ep.GetAttributes() under
+// EndpointSessionsDataKey.WithNonEmptyProducerName(name).
 func PeekEndpointSessions(ep fwkdl.Endpoint) (EndpointSessions, bool) {
 	if ep == nil {
 		return EndpointSessions{}, false

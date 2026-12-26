@@ -385,6 +385,45 @@ func TestAbnormalTerminationDoesNotCompleteRequest(t *testing.T) {
 	}
 }
 
+// Only a turn the model server served changes the session's footprint. An error
+// response still counts as completed.
+func TestRejectedTurnKeepsFootprint(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		cause         fwkrh.TerminationCause
+		headers       map[string]string
+		wantCompleted int64
+	}{
+		"client_error":    {cause: fwkrh.TerminationCauseNatural, headers: map[string]string{":status": "400"}, wantCompleted: 2},
+		"server_error":    {cause: fwkrh.TerminationCauseNatural, headers: map[string]string{"status": "503"}, wantCompleted: 2},
+		"grpc_error":      {cause: fwkrh.TerminationCauseError, headers: map[string]string{":status": "200", "grpc-status": "8"}, wantCompleted: 1},
+		"answered_by_epp": {cause: fwkrh.TerminationCauseAnswered, wantCompleted: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			producer := newTestProducer(t)
+			first := requestWithAgentIdentity("session-a")
+			require.NoError(t, producer.PreRequest(t.Context(), first, resultWithProfiles(1)))
+			producer.ResponseBody(t.Context(), first, finalResponse(fwkrh.TerminationCauseNatural, 100, 20), nil)
+
+			rejected := requestWithAgentIdentity("session-a")
+			rejected.RequestSizeBytes = 40_000
+			require.NoError(t, producer.PreRequest(t.Context(), rejected, resultWithProfiles(1)))
+			response := finalResponse(tc.cause, 0, 0)
+			response.Headers = tc.headers
+			producer.ResponseBody(t.Context(), rejected, response, nil)
+
+			state := producer.registry.GetState("session-a")
+			assert.Equal(t, int64(120), state.ContextTokens)
+			assert.Zero(t, state.InFlightTokens)
+			assert.Zero(t, state.InFlightRequests)
+			assert.Equal(t, tc.wantCompleted, state.CompletedRequests)
+		})
+	}
+}
+
 func TestNaturalCompletionWithoutUsage(t *testing.T) {
 	t.Parallel()
 

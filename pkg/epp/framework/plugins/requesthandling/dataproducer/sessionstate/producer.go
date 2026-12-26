@@ -39,8 +39,9 @@ import (
 const (
 	defaultEvictionTTL           = time.Hour
 	defaultEvictionSweepInterval = 5 * time.Minute
-	// defaultMaxSessions holds about 65 MiB of session state when every
-	// identity is defaultMaxIdentityBytes long.
+	// defaultMaxSessions bounds session state at roughly 100 MiB when every
+	// identity is defaultMaxIdentityBytes long and every session is bound to an
+	// endpoint.
 	defaultMaxSessions = 100000
 	// defaultMaxIdentityBytes is several times the length of the session IDs
 	// the built-in agent headers carry.
@@ -301,6 +302,9 @@ func (p *Producer) ResponseBody(
 			OutputTokens: int64(response.Usage.CompletionTokens),
 			TotalTokens:  int64(response.Usage.TotalTokens),
 			CachedTokens: cachedTokens,
+		},
+		ResponseSignal{
+			Rejected: response.TerminationCause == fwkrh.TerminationCauseAnswered || response.IsErrorResponse(),
 		},
 	)
 }
