@@ -176,6 +176,14 @@ func NewBodyDigest(bodySegments ...[]byte) *BodyDigest {
 	return &BodyDigest{segments: bodySegments}
 }
 
+// Covers reports whether d is the digest of this very slice, not of equal bytes elsewhere.
+func (d *BodyDigest) Covers(body []byte) bool {
+	if d == nil || len(d.segments) != 1 || len(d.segments[0]) != len(body) {
+		return false
+	}
+	return len(body) == 0 || &d.segments[0][0] == &body[0]
+}
+
 func (d *BodyDigest) value() [sha256.Size]byte {
 	if !d.done {
 		d.sum, d.done = computeBodyDigest(d.segments...), true

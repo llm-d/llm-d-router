@@ -142,19 +142,16 @@ type Request struct {
 	RawBody  []byte // Updated when request body is modified (e.g. model mutation in requestBody)
 	Metadata map[string]any
 
-	// bodyDigest is the digest of digestedBody, which was RawBody when a
-	// trusted-caller proof was first verified.
-	bodyDigest   *reqcommon.BodyDigest
-	digestedBody []byte
+	// bodyDigest is set when a trusted-caller proof is first verified.
+	bodyDigest *reqcommon.BodyDigest
 }
 
 // rawBodyDigest returns the digest that the body proof and the routing proof of
 // this request share. A rewrite replaces RawBody instead of changing its bytes,
 // so another slice gets a digest of its own.
 func (r *Request) rawBodyDigest() *reqcommon.BodyDigest {
-	same := len(r.RawBody) == len(r.digestedBody) && (len(r.RawBody) == 0 || &r.RawBody[0] == &r.digestedBody[0])
-	if r.bodyDigest == nil || !same {
-		r.bodyDigest, r.digestedBody = reqcommon.NewBodyDigest(r.RawBody), r.RawBody
+	if !r.bodyDigest.Covers(r.RawBody) {
+		r.bodyDigest = reqcommon.NewBodyDigest(r.RawBody)
 	}
 	return r.bodyDigest
 }
