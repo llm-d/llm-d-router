@@ -793,7 +793,7 @@ export EPP_TAG="<YOUR_TAG>"
 **2. vLLM replica count:**
 
 ```bash
-export VLLM_REPLICA_COUNT_D=2
+export VLLM_REPLICA_COUNT=2
 ```
 
 **3. Model name:**

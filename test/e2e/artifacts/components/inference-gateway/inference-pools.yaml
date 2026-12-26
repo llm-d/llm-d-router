@@ -12,10 +12,11 @@ spec:
     port:
       number: 9002
   # TARGET_PORTS is a pre-formatted YAML block-sequence fragment produced by
-  # kind-dev-env.sh / e2e setup. It begins with a newline and carries its own
+  # kind-dev-env.sh / kubernetes-dev-env.sh / e2e setup. It begins with a newline and carries its own
   # "  - number: <port>" lines at this indentation level, e.g.:
   #   - number: 8000
   #   - number: 8001
   # If you reindent this field, update the TARGET_PORTS builder in
-  # scripts/kind-dev-env.sh and test/e2e/e2e_suite_test.go to match.
+  # scripts/kind-dev-env.sh, scripts/kubernetes-dev-env.sh and
+  # test/coordinator/e2e/coordinator/setup_test.go to match.
   targetPorts: ${TARGET_PORTS}
