@@ -51,12 +51,16 @@ jobs:
         run: |
           grep -E '^pkg: |^Benchmark.* ns/op' bench-raw.txt | sed -E 's# ns/op.*# ns/op#' > bench.txt
 
+      # BenchmarkMatchBlockKeysWithWriters is left out: its eight writers allocate for as long as the
+      # timed loop runs, and Go counts allocations per process, so its B/op and allocs/op are mostly
+      # the writers' and move severalfold between runs of the same commit.
       - name: Extract B/op and allocs/op
         id: parse-mem
         shell: bash
         run: |
           python3 hack/parse_go_bench_mem.py \
             --input bench-raw.txt \
+            --exclude '^BenchmarkMatchBlockKeysWithWriters$' \
             --bytes-output bench-bytes.json \
             --allocs-output bench-allocs.json
 

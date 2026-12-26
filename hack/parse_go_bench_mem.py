@@ -36,8 +36,12 @@ def _parse_finite_nonneg(raw):
     return value
 
 
-def parse_go_bench_mem(text):
-    """Return (bytes_entries, allocs_entries) formatted for customSmallerIsBetter."""
+def parse_go_bench_mem(text, exclude=()):
+    """Return (bytes_entries, allocs_entries) formatted for customSmallerIsBetter.
+
+    A benchmark whose name matches one of the exclude patterns is left out.
+    """
+    excluded = [re.compile(pattern) for pattern in exclude]
     current_pkg = ""
     raw_rows = []
     seen_pkgs = set()
@@ -54,6 +58,8 @@ def parse_go_bench_mem(text):
             continue
 
         name, procs, iters, remainder = match.groups()
+        if any(pattern.search(name) for pattern in excluded):
+            continue
         pieces = remainder.split()
         metrics = {}
         for idx in range(0, len(pieces) - 1, 2):
@@ -109,12 +115,19 @@ def main(argv=None):
     parser.add_argument("--input", required=True, help="Path to raw `go test -benchmem` output")
     parser.add_argument("--bytes-output", required=True, help="Output JSON path for B/op entries")
     parser.add_argument("--allocs-output", required=True, help="Output JSON path for allocs/op entries")
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="Leave out benchmarks whose name matches REGEX; may be given more than once",
+    )
     args = parser.parse_args(argv)
 
     with open(args.input, "r") as f:
         raw_text = f.read()
 
-    bytes_entries, allocs_entries = parse_go_bench_mem(raw_text)
+    bytes_entries, allocs_entries = parse_go_bench_mem(raw_text, args.exclude)
     write_json(args.bytes_output, bytes_entries)
     write_json(args.allocs_output, allocs_entries)
 
