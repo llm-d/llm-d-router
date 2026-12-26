@@ -18,9 +18,12 @@ limitations under the License.
 package request
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"math/bits"
+	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -153,15 +156,130 @@ func VisitJSONArrayElements(data []byte, fn func(elem json.RawMessage) error) (b
 }
 
 // DecodeValidJSONString decodes a validated quoted JSON string. Plain ASCII
-// without escapes returns directly; any escape or non-ASCII byte goes through
-// json.Unmarshal so escape decoding and invalid UTF-8 replacement match stdlib.
+// without escapes returns directly, and valid UTF-8 strings with or without
+// escapes decode directly without invoking encoding/json. Invalid UTF-8 or
+// unvalidated inputs fall back to json.Unmarshal so replacement matches stdlib.
 func DecodeValidJSONString(quoted []byte, plainASCII bool) string {
 	if plainASCII && len(quoted) >= 2 {
 		return string(quoted[1 : len(quoted)-1])
 	}
+	return decodeNonPlainJSONString(quoted)
+}
+
+func decodeNonPlainJSONString(quoted []byte) string {
+	if len(quoted) >= 2 && quoted[0] == '"' && quoted[len(quoted)-1] == '"' {
+		inner := quoted[1 : len(quoted)-1]
+		if utf8.Valid(inner) {
+			if s, ok := unescapeValidUTF8JSON(inner); ok {
+				return s
+			}
+		}
+	}
 	var s string
 	_ = json.Unmarshal(quoted, &s)
 	return s
+}
+
+func unescapeValidUTF8JSON(inner []byte) (string, bool) {
+	slash := bytes.IndexByte(inner, '\\')
+	if slash < 0 {
+		return string(inner), true
+	}
+	var b strings.Builder
+	// Every JSON escape is at least as long as its UTF-8 expansion, so one
+	// reservation holds the full decoded string without reallocating.
+	b.Grow(len(inner))
+	i := 0
+	for {
+		b.Write(inner[i : i+slash])
+		i += slash + 1
+		if i >= len(inner) {
+			return "", false
+		}
+		switch inner[i] {
+		case '"', '\\', '/':
+			b.WriteByte(inner[i])
+			i++
+		case 'b':
+			b.WriteByte('\b')
+			i++
+		case 'f':
+			b.WriteByte('\f')
+			i++
+		case 'n':
+			b.WriteByte('\n')
+			i++
+		case 'r':
+			b.WriteByte('\r')
+			i++
+		case 't':
+			b.WriteByte('\t')
+			i++
+		case 'u':
+			r, n, ok := decodeUnicodeEscape(inner[i+1:])
+			if !ok {
+				return "", false
+			}
+			b.WriteRune(r)
+			i += 1 + n
+		default:
+			return "", false
+		}
+		slash = bytes.IndexByte(inner[i:], '\\')
+		if slash < 0 {
+			b.Write(inner[i:])
+			return b.String(), true
+		}
+	}
+}
+
+// decodeUnicodeEscape decodes the four hex digits following \u, consuming a
+// trailing \uYYYY low surrogate when b starts with a valid UTF-16 pair. Lone
+// surrogates decode to utf8.RuneError to match encoding/json.
+func decodeUnicodeEscape(b []byte) (rune, int, bool) {
+	r, ok := parseHex4(b)
+	if !ok {
+		return 0, 0, false
+	}
+	if !utf16.IsSurrogate(r) {
+		return r, 4, true
+	}
+	if len(b) >= 10 && b[4] == '\\' && b[5] == 'u' {
+		if r2, ok := parseHex4(b[6:]); ok {
+			if dec := utf16.DecodeRune(r, r2); dec != utf8.RuneError {
+				return dec, 10, true
+			}
+		}
+	}
+	return utf8.RuneError, 4, true
+}
+
+func parseHex4(b []byte) (rune, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var r rune
+	for i := range 4 {
+		d, ok := hexDigitValue(b[i])
+		if !ok {
+			return 0, false
+		}
+		r = r<<4 | d
+	}
+	return r, true
+}
+
+func hexDigitValue(c byte) (rune, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return rune(c - '0'), true
+	case 'a' <= c && c <= 'f':
+		return rune(c-'a') + 10, true
+	case 'A' <= c && c <= 'F':
+		return rune(c-'A') + 10, true
+	default:
+		return 0, false
+	}
 }
 
 // SkipJSONSpace advances past RFC 8259 JSON whitespace starting at i.
@@ -209,7 +327,8 @@ func skipJSONSpace(data []byte, i int) int {
 }
 
 func isHexDigit(c byte) bool {
-	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+	_, ok := hexDigitValue(c)
+	return ok
 }
 
 // scanJSONString validates a JSON string starting at i and returns the index
