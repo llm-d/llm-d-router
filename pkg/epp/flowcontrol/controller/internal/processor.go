@@ -158,6 +158,13 @@ type Processor struct {
 	globalRequestsRecorded bool
 	globalBytesRecorded    bool
 
+	// panickedPolicies tracks which single-instance dispatch-cycle policies panicked
+	// on the latest call so each consecutive panic episode logs one stack trace.
+	// fairnessPanicked tracks the same per band priority and is allocated on panic.
+	// Only accessed from the Run goroutine.
+	panickedPolicies uint8
+	fairnessPanicked map[int]struct{}
+
 	// wg is used to wait for background tasks (cleanup sweep) to complete on shutdown.
 	wg             sync.WaitGroup
 	isShuttingDown atomic.Bool
@@ -550,7 +557,10 @@ func (p *Processor) recordPoolCapacity(pool []fwkdl.Endpoint) {
 	if !reportsCapacity {
 		return
 	}
-	requests, tokens := reporter.EndpointCapacity(pool)
+	requests, tokens, ok := p.callEndpointCapacity(reporter, pool)
+	if !ok {
+		return
+	}
 	for _, source := range []flowcontrol.CapacitySource{
 		flowcontrol.CapacitySourceOverride,
 		flowcontrol.CapacitySourceEngine,
@@ -704,7 +714,10 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			}
 			continue
 		}
-		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
+		stageSat, ok := p.callSaturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
+		if !ok {
+			return p.failDispatchStep(true)
+		}
 		metrics.RecordFlowControlPoolSaturation(p.poolName, part.name, stageSat)
 		if stageSat > saturation {
 			saturation = stageSat
@@ -712,11 +725,13 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	}
 	// The buffers outlive the cycle, so they are cleared to avoid keeping an endpoint that has left
 	// the pool reachable.
-	clear(p.prefillEndpoints)
-	clear(p.decodeEndpoints)
-	clear(p.interleavedEndpoints)
+	p.clearStageBuffers()
 	if saturation < 0 {
-		saturation = p.saturationDetector.Saturation(ctx, pool)
+		var ok bool
+		saturation, ok = p.callSaturation(ctx, pool)
+		if !ok {
+			return p.failDispatchStep(false)
+		}
 	} else {
 		// Drop series recorded by an earlier unpartitioned evaluation (e.g. an empty pool at startup).
 		metrics.DeleteFlowControlDetectorSaturationStage("")
@@ -724,6 +739,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		metrics.DeleteFlowControlLocalInflightRequestsStage("")
 		metrics.DeleteFlowControlStaleEndpointsStage("")
 	}
+	p.panickedPolicies &^= panicBitSaturation
 
 	// Run is the sole writer, so the load and the store cannot interleave with another write.
 	if unavailable != p.regime.Load().empty {
@@ -739,7 +755,9 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
 	}()
 	ceilings := p.ceilingsBuffer(len(priorities))
-	p.usageLimitPolicy.ComputeLimit(ctx, saturation, priorities, ceilings)
+	if !p.callComputeLimit(ctx, saturation, priorities, ceilings) {
+		return dispatchStepBlocked
+	}
 
 	// --- Viability Check (Saturation/HoL Blocking) ---
 	// Ceilings are monotonically non-increasing per the UsageLimitPolicy contract, so the gated bands form a
@@ -753,11 +771,13 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	}
 
 	order := p.orderBuffer(len(priorities))
-	p.bandSelectionPolicy.Rank(ctx, flowcontrol.BandSelectionParameters{
+	if !p.callBandRank(ctx, flowcontrol.BandSelectionParameters{
 		Saturation: saturation,
 		Priorities: priorities,
 		Ceilings:   ceilings,
-	}, order)
+	}, order) {
+		return dispatchStepBlocked
+	}
 
 	for _, i := range order {
 		priority := priorities[i]
@@ -776,8 +796,10 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 
 		item, err := p.selectItem(ctx, originalBand)
 		if err != nil {
-			p.logger.Error(err, "Failed to select item, skipping priority band for this cycle",
-				"priority", priority)
+			if !errors.Is(err, errFairnessPolicyPanicked) {
+				p.logger.Error(err, "Failed to select item, skipping priority band for this cycle",
+					"priority", priority)
+			}
 			continue // Continue to the next band to maximize work conservation.
 		}
 		if item == nil {
@@ -797,7 +819,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			// before any lower-ranked band is offered the slot.
 			return dispatchStepProgressed
 		}
-		p.bandSelectionPolicy.RecordDispatch(ctx, priority)
+		p.callBandRecordDispatch(ctx, priority)
 		return dispatchStepDispatched
 	}
 
@@ -812,6 +834,24 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx)
 		}
 	}
+	return dispatchStepBlocked
+}
+
+// clearStageBuffers drops endpoint references from the reusable partition slices.
+func (p *Processor) clearStageBuffers() {
+	clear(p.prefillEndpoints)
+	clear(p.decodeEndpoints)
+	clear(p.interleavedEndpoints)
+}
+
+// failDispatchStep exits dispatchStep without dispatching after a saturation
+// detector panic, refreshing queued state so the dispatch timer stays active.
+func (p *Processor) failDispatchStep(clearStages bool) dispatchStepOutcome {
+	if clearStages {
+		p.clearStageBuffers()
+	}
+	priorities := p.registry.AllOrderedPriorityLevels()
+	p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
 	return dispatchStepBlocked
 }
 
@@ -896,7 +936,7 @@ func (p *Processor) selectItem(
 	if err != nil {
 		return nil, fmt.Errorf("could not get FairnessPolicy: %w", err)
 	}
-	queue, err := fairnessP.Pick(ctx, flowGroup)
+	queue, err := p.callFairnessPick(ctx, fairnessP, flowGroup)
 	if err != nil {
 		return nil, fmt.Errorf("FairnessPolicy %q failed to select queue: %w", fairnessP.TypedName(), err)
 	}
@@ -942,12 +982,22 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 	}
 
 	reservationTracker, tracksReservations := p.saturationDetector.(flowcontrol.DispatchReservationTracker)
-	reserved := tracksReservations && reservationTracker.ReserveDispatch(req.ID())
+	reserved := false
+	if tracksReservations {
+		var ok bool
+		reserved, ok = p.callReserveDispatch(reservationTracker, req.ID())
+		if !ok {
+			removedItem.FinalizeWithError(fmt.Errorf("%w: %s plugin %s panicked", types.ErrEvicted,
+				contracts.SaturationDetectorExtensionPoint, p.saturationDetector.TypedName()))
+			p.recordDrop(removedItem.FinalState().Outcome)
+			return false, nil
+		}
+	}
 	p.logger.V(logutil.TRACE).Info("Item dispatched.", "flowKey", req.FlowKey(), "requestID", req.ID())
 	removedItem.FinalizeWithError(nil)
 	if outcome := removedItem.FinalState().Outcome; outcome != types.QueueOutcomeDispatched {
 		if reserved {
-			reservationTracker.ReleaseDispatch(req.ID())
+			p.callReleaseDispatch(reservationTracker, req.ID())
 		}
 		p.recordDrop(outcome)
 		return false, nil

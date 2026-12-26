@@ -390,7 +390,7 @@ func (fc *FlowController) ReleaseDispatchReservation(requestID string) {
 		fc.dispatching.Remove(requestID)
 	}
 	if tracker, ok := fc.saturationDetector.(flowcontrol.DispatchReservationTracker); ok {
-		tracker.ReleaseDispatch(requestID)
+		internal.CallReleaseDispatch(fc.logger, fc.saturationDetector, tracker, requestID)
 	}
 }
 

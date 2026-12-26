@@ -45,9 +45,9 @@ func salvageDroppedSSELine(ctx context.Context, s *Session, dropped []byte, line
 		if len(dropped) == 0 {
 			return
 		}
-		s.sseSalvage = newUsageSalvager(s.Parser)
+		s.sseSalvage = newUsageSalvager(ctx, s.Parser, &s.responseParserPanicked)
 	}
-	s.sseSalvage.feed(dropped)
+	s.sseSalvage.feed(ctx, dropped)
 	if !lineDone {
 		return
 	}
@@ -74,8 +74,8 @@ func salvageDroppedSSELine(ctx context.Context, s *Session, dropped []byte, line
 // scanDroppedSSEUsage returns the usage object carried by a full dropped SSE
 // line, the last one winning like the streaming parsers.
 func scanDroppedSSEUsage(data []byte) *fwkrequest.Usage {
-	salvager := newUsageSalvager(nil)
-	salvager.feed(data)
+	salvager := newUsageSalvager(context.Background(), nil, nil)
+	salvager.feed(context.Background(), data)
 	return salvager.finish()
 }
 
@@ -87,6 +87,8 @@ type usageSalvager struct {
 	field       string
 	wrappers    []string
 	decode      func([]byte) *fwkrequest.Usage
+	parser      fwkrh.Parser
+	panicked    *bool
 	state       int
 	depth       int
 	wrapped     bool
@@ -101,10 +103,19 @@ type usageSalvager struct {
 	last        *fwkrequest.Usage
 }
 
-func newUsageSalvager(parser fwkrh.Parser) *usageSalvager {
-	if parser, ok := parser.(fwkrh.SSEUsageSalvager); ok {
-		field, decode := parser.SSEUsageSalvage()
-		return &usageSalvager{field: field, keyBytes: len(field), decode: decode}
+func newUsageSalvager(ctx context.Context, parser fwkrh.Parser, panicked *bool) *usageSalvager {
+	if salvager, ok := parser.(fwkrh.SSEUsageSalvager); ok {
+		field, decode, ok := callSSEUsageSalvage(ctx, parser, salvager, panicked)
+		if !ok || decode == nil {
+			return &usageSalvager{}
+		}
+		return &usageSalvager{
+			field:    field,
+			keyBytes: len(field),
+			decode:   decode,
+			parser:   parser,
+			panicked: panicked,
+		}
 	}
 	// A usage key under any other object can be request data the server echoes,
 	// such as Responses metadata.
@@ -125,13 +136,16 @@ const (
 )
 
 // feed advances the scan by the given bytes of the dropped line.
-func (s *usageSalvager) feed(data []byte) {
+func (s *usageSalvager) feed(ctx context.Context, data []byte) {
+	if s.decode == nil {
+		return
+	}
 	for _, c := range data {
-		s.step(c)
+		s.step(ctx, c)
 	}
 }
 
-func (s *usageSalvager) step(c byte) {
+func (s *usageSalvager) step(ctx context.Context, c byte) {
 	switch s.state {
 	case scanOutsideString:
 		switch c {
@@ -173,7 +187,7 @@ func (s *usageSalvager) step(c byte) {
 			s.state = scanAfterColon
 		} else if c != ' ' && c != '\t' {
 			s.state = scanOutsideString
-			s.step(c)
+			s.step(ctx, c)
 		}
 	case scanAfterColon:
 		switch c {
@@ -190,7 +204,7 @@ func (s *usageSalvager) step(c byte) {
 		case ' ', '\t', '\n', '\r':
 		default:
 			s.state = scanOutsideString
-			s.step(c)
+			s.step(ctx, c)
 		}
 	case scanCollect:
 		inArray := s.objArrays > 0
@@ -200,7 +214,13 @@ func (s *usageSalvager) step(c byte) {
 		}
 		if s.objDepth == 0 {
 			s.objArrays = 0
-			if usage := s.decode(s.obj); usage != nil {
+			var usage *fwkrequest.Usage
+			if s.parser != nil {
+				usage = callSSEUsageDecode(ctx, s.parser, s.decode, s.obj, s.panicked)
+			} else {
+				usage = s.decode(s.obj)
+			}
+			if usage != nil {
 				s.last = usage
 			}
 			s.state = scanOutsideString

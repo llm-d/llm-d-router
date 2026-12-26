@@ -515,7 +515,7 @@ decisions.
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_plugin_duration_seconds` | Histogram | `extension_point`, `plugin_type`, `plugin_name` | Per-plugin execution time. |
-| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics the EPP recovered; the log line carries the stack. A panic in a plugin that prepares data for a request or decides on it failed that request with an internal error (an `OrderingPolicy` fails both requests it was comparing). A panic in a plugin that observes a response or ranks requests for eviction left the request running. |
+| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics that the EPP recovered. Each log entry includes the stack trace. Panics in plugins that parse, rewrite, answer, prepare, admit, screen, or route a request fail that request with an internal error. An `OrderingPolicy` panic fails both compared requests. Panics in dynamic `FairnessPolicy.NewState` or dispatch reservation fail the request with an internal error. Panics in response observation, response parsing, SSE usage salvage, request cleanup, or eviction policies leave the request running. Panics in flow-control dispatch policies block the cycle, skip the band, or skip the capacity update. |
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 

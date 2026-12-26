@@ -290,14 +290,18 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody, bodyDigest); err != nil {
 		return reqCtx, err
 	}
-	d.sanitizeRoutingHeaders(ctx, reqCtx, bodyDigest)
+	if err := d.sanitizeRoutingHeaders(ctx, reqCtx, bodyDigest); err != nil {
+		return reqCtx, err
+	}
 
 	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
 	// Before any DataProducer runs, so the payload is not written while a
 	// timed-out producer can still read it.
-	d.streamUsageRequestIfNeeded(reqCtx, inferenceRequestBody)
+	if err := d.streamUsageRequestIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
+		return reqCtx, err
+	}
 
 	infObjective := d.getInferenceObjective(ctx, reqCtx)
 	priority := int(*infObjective.Spec.Priority)
@@ -566,7 +570,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	if err := d.priorityRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
-	if err := d.dataParallelRankRewriteIfNeeded(reqCtx, inferenceRequestBody); err != nil {
+	if err := d.dataParallelRankRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
 	if err := d.repackage(ctx, reqCtx, inferenceRequestBody); err != nil {
@@ -643,9 +647,9 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestCont
 	return nil
 }
 
-func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestContext, bodyDigest *reqcommon.BodyDigest) {
+func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestContext, bodyDigest *reqcommon.BodyDigest) error {
 	if d.callerTrusted(reqCtx) {
-		return
+		return nil
 	}
 	headers := reqCtx.Request.Headers
 	unsanitized := hasUnsanitizedBodyHeader(headers)
@@ -696,13 +700,20 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 	// The token-producer reads the placeholder spans, so no screener names them.
 	sanitize(reqcommon.MMPlaceholderSpansHeaderKey)
 	for _, screener := range d.requestControlPlugins.screeners {
-		if protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener); ok {
-			sanitize(protected.TrustedRoutingHeaderName())
+		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
+		if !ok {
+			continue
 		}
+		name, err := callTrustedRoutingHeaderName(ctx, screener, protected)
+		if err != nil {
+			return err
+		}
+		sanitize(name)
 	}
 	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {
 		d.emitCoordinatorRoutingAuthMissingWarning(ctx, headers, dropped)
 	}
+	return nil
 }
 
 // verifyTrustedCaller checks x-llm-d-trusted-caller-auth against the request's
@@ -969,7 +980,7 @@ func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestCo
 	if !ok {
 		return nil
 	}
-	rewritten, dropped, err := dropper.DropTransferFields(payload)
+	rewritten, dropped, err := callDropTransferFields(ctx, reqCtx.Parser, dropper, payload)
 	if err != nil {
 		var e errcommon.Error
 		if errors.As(err, &e) {
@@ -1056,7 +1067,7 @@ func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *RequestCont
 	if reqCtx.TargetModelName == inferenceRequestBody.Model {
 		return nil
 	}
-	rewritten, err := rewriter.RewriteModelName(payload, reqCtx.TargetModelName)
+	rewritten, err := callRewriteModelName(ctx, reqCtx.Parser, rewriter, payload, reqCtx.TargetModelName)
 	if err != nil {
 		return err
 	}
@@ -1068,25 +1079,29 @@ func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *RequestCont
 // streamUsageRequestIfNeeded asks for usage in a streamed response whose client
 // did not ask for it, when requestHandler.requestStreamUsage is enabled, and
 // marks the request so the usage-only frame is removed from the response.
-func (d *Director) streamUsageRequestIfNeeded(reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) {
+func (d *Director) streamUsageRequestIfNeeded(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
 	if !d.requestControlPlugins.requestStreamUsage {
-		return
+		return nil
 	}
 	requester, ok := reqCtx.Parser.(fwkrh.StreamUsageRequester)
 	if !ok {
-		return
+		return nil
 	}
 	payload, ok := inferenceRequestBody.Payload.(fwkrequest.MarshalablePayload)
 	if !ok {
-		return
+		return nil
 	}
-	requested, changed := requester.RequestStreamUsage(fwkrequest.GetRequestPath(reqCtx.Request.Headers), payload)
+	requested, changed, err := callRequestStreamUsage(ctx, reqCtx.Parser, requester, fwkrequest.GetRequestPath(reqCtx.Request.Headers), payload)
+	if err != nil {
+		return err
+	}
 	if !changed {
-		return
+		return nil
 	}
 	inferenceRequestBody.Payload = requested
 	inferenceRequestBody.Mutated = true
 	reqCtx.StreamUsageRequested = true
+	return nil
 }
 
 func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
@@ -1110,7 +1125,7 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 		logger.V(logutil.DEBUG).Info("payload does not implement MarshalablePayload, skipping priority rewrite")
 		return nil
 	}
-	mutatedPayload, mutated, err := rewriter.RewritePriority(fwkrh.PriorityRewriteContext{
+	mutatedPayload, mutated, err := callRewritePriority(ctx, reqCtx.Parser, rewriter, fwkrh.PriorityRewriteContext{
 		TargetEndpoint: reqCtx.TargetPod,
 		RequestPath:    fwkrequest.GetRequestPath(reqCtx.Request.Headers),
 	}, payload, reqCtx.Priority)
@@ -1129,7 +1144,7 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 // endpoint into a body whose model server reads the rank only from the body.
 // The P/D sidecar sets the rank on each leg itself, so a request through its
 // prefill or encode stage is not rewritten.
-func (d *Director) dataParallelRankRewriteIfNeeded(reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
+func (d *Director) dataParallelRankRewriteIfNeeded(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
 	if reqCtx.TargetPod == nil || !reqCtx.TargetPod.RankByHeader || sidecarRouted(reqCtx.Request.Headers) {
 		return nil
 	}
@@ -1141,7 +1156,7 @@ func (d *Director) dataParallelRankRewriteIfNeeded(reqCtx *RequestContext, infer
 	if !ok {
 		return nil
 	}
-	rewritten, mutated, err := rewriter.RewriteDataParallelRank(payload, reqCtx.TargetPod.RankIndex)
+	rewritten, mutated, err := callRewriteDataParallelRank(ctx, reqCtx.Parser, rewriter, payload, reqCtx.TargetPod.RankIndex)
 	if err != nil {
 		return err
 	}
