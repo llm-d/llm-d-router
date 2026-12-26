@@ -189,6 +189,10 @@ func (s *Step) Close() error {
 
 func (s *Step) Name() string { return StepName }
 
+// AsyncModeHeader names the client header without which Execute leaves a
+// request untouched.
+func (s *Step) AsyncModeHeader() string { return s.cfg.ModeHeader }
+
 func (s *Step) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	// Async serving applies to JSON HTTP requests only. A native gRPC Generate
 	// request cannot receive an OpenAI JSON error, so the step leaves it

@@ -111,6 +111,15 @@ var (
 		},
 		[]string{"component", "route", "action"},
 	)
+
+	callbackUnmatchedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "callback_unmatched_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of loopback generation callbacks that match no open client request.", compbasemetrics.ALPHA),
+		},
+		[]string{"reason"},
+	)
 )
 
 // Pipeline step family. Recorded by the pipeline executor around every
