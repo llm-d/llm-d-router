@@ -17,6 +17,7 @@ limitations under the License.
 package steps
 
 import (
+	"cmp"
 	"encoding/json"
 	"sort"
 	"strings"
@@ -97,6 +98,8 @@ const (
 // data the forced reply would drop.
 const (
 	fieldChoiceStopReason  = "stop_reason"
+	fieldReasoning         = "reasoning"
+	fieldReasoningContent  = "reasoning_content"
 	fieldTokenIDs          = "token_ids"
 	fieldID                = "id"
 	fieldObject            = "object"
@@ -110,6 +113,7 @@ const (
 )
 
 var (
+	chatTextFields   = [...]string{reqcommon.FieldContent, fieldReasoning, fieldReasoningContent}
 	foldedChoiceKeys = map[sseShape]map[string]bool{
 		sseShapeChat:     {reqcommon.FieldIndex: true, reqcommon.FieldDelta: true, reqcommon.FieldFinishReason: true, fieldChoiceStopReason: true},
 		sseShapeText:     {reqcommon.FieldIndex: true, reqcommon.FieldText: true, reqcommon.FieldFinishReason: true, fieldChoiceStopReason: true},
@@ -156,16 +160,42 @@ func shapeForAPIType(apiType reqcommon.APIType) (sseShape, bool) {
 }
 
 // sseChoice accumulates one choice index across the frames that mention it.
-// content holds the chat and text shapes' generated text; tokenIDs holds the
-// generate shape's token stream.
+// A JSON string must stay open across interleaved deltas. For chat, content
+// streams the first non-empty field and the others wait until the choice closes.
 type sseChoice struct {
 	index        int
 	role         string
 	content      strings.Builder
+	contentField string
+	otherFields  map[string]*strings.Builder
 	tokenIDs     []any
 	finishReason any
 	hasFinish    bool
 	stopReason   any
+}
+
+func (c *sseChoice) appendChatText(field, text string) {
+	if field == reqcommon.FieldContent && text == "" {
+		return
+	}
+	if c.contentField == "" && text != "" {
+		c.contentField = field
+		// A leading empty reasoning delta may have recorded this key.
+		delete(c.otherFields, field)
+	}
+	if field == c.contentField {
+		c.content.WriteString(text)
+		return
+	}
+	if c.otherFields == nil {
+		c.otherFields = make(map[string]*strings.Builder)
+	}
+	b := c.otherFields[field]
+	if b == nil {
+		b = &strings.Builder{}
+		c.otherFields[field] = b
+	}
+	b.WriteString(text)
 }
 
 func (c *sseChoice) hasContent() bool {
@@ -178,14 +208,8 @@ func (c *sseChoice) hasContent() bool {
 // each choice's generated text or tokens by index so n>1 responses stay
 // separate, and merges the usage block the include_usage trailing frame carries.
 //
-// Only the fields a non-streaming reply needs are folded: text content or token
-// ids, role, finish_reason, stop_reason, and usage. Anything else a stream
-// carries is not reassembled: a chat delta's tool_calls, function_call and
-// reasoning, any choice's logprobs, token ids returned alongside text, and
-// per-choice or per-reply extras such as routed_experts and prompt_token_ids. The
-// decode step leaves force-streaming off for a request that declares such a field
-// (see forceStreamLossy); one the request does not declare is caught on the frame
-// instead (lossyFrame), and both take the pass-through, which preserves it.
+// The decode step checks for unsupported fields on the request (forceStreamLossy)
+// and on the stream (lossyFrame) so the pass-through can preserve them.
 type sseReassembler struct {
 	shape sseShape
 	// maxChoices caps how many choice indices fold, matching the client's declared
@@ -218,7 +242,7 @@ type sseReassembler struct {
 	// outside the folded set on a frame, a choice or a chat delta, or a choice
 	// index past maxChoices. The scan treats it as a fallback so the pass-through
 	// keeps the data. It catches what forceStreamLossy cannot predict from the
-	// request, such as a reasoning parser or routed experts enabled server-side.
+	// request, such as routed experts enabled server-side.
 	lossyFrame bool
 
 	// Messages-shape accumulators. The Anthropic reply is assembled from its events
@@ -460,15 +484,12 @@ func (r *sseReassembler) foldChoice(choice map[string]any) {
 			if role, ok := delta[reqcommon.FieldRole].(string); ok && role != "" {
 				acc.role = role
 			}
-			if content, ok := delta[reqcommon.FieldContent].(string); ok {
-				acc.content.WriteString(content)
-				r.contentBytes += int64(len(content))
+			for _, field := range chatTextFields {
+				if text, ok := delta[field].(string); ok {
+					acc.appendChatText(field, text)
+					r.contentBytes += int64(len(text))
+				}
 			}
-			// The fold keeps only role and content. Any other key (reasoning,
-			// tool_calls, refusal, audio, annotations) would be dropped, so flag the
-			// reply lossy and let the scan fall back to the pass-through, which keeps
-			// it. This catches a server-side default forceStreamLossy cannot see in
-			// the request.
 			if deltaHasUnfoldableField(delta) {
 				r.lossyFrame = true
 			}
@@ -497,19 +518,18 @@ func (r *sseReassembler) foldChoice(choice map[string]any) {
 	}
 }
 
-// deltaHasUnfoldableField reports whether a chat delta carries a field the fold
-// drops. Only role and content are folded, so any other key with a non-null value
-// is unfoldable (reasoning, tool_calls, refusal, audio, annotations). A
-// null-valued key is ignored, since SDKs serialize an absent optional that way and
-// it carries no data to lose.
+// SDKs serialize absent optional fields as null.
 func deltaHasUnfoldableField(delta map[string]any) bool {
 	for k, v := range delta {
-		if k == reqcommon.FieldRole || k == reqcommon.FieldContent {
+		if v == nil || k == reqcommon.FieldRole || k == reqcommon.FieldContent {
 			continue
 		}
-		if v != nil {
-			return true
+		if k == fieldReasoning || k == fieldReasoningContent {
+			if _, ok := v.(string); ok {
+				continue
+			}
 		}
+		return true
 	}
 	return false
 }
@@ -577,12 +597,8 @@ func (r *sseReassembler) relayedBytes() int64 {
 // whole: the object the pod would have returned non-streaming, with its own
 // status, usage, and (on failure) error. scanForcedResponse returns
 // errForceStreamTruncated unless a terminal event captured it, so by here it is
-// always set. The other shapes write choices in index order and each field in
-// encoding/json's sorted key order, except a choice's finish_reason and
-// stop_reason, which its final frame sets: they follow the choice content.
-// A choice's head depends only on the shape and its own index, and the bytes
-// before a later choice's content include every earlier choice in full (see
-// replyStream).
+// always set. The other shapes write choices in index order. Each choice's
+// finish_reason and stop_reason follow its content.
 //
 // It is one final drain of a replyStream, so it moves the folded content out of
 // the reassembler.
@@ -594,10 +610,8 @@ func (r *sseReassembler) encodeReply() ([]byte, error) {
 
 // replyStream encodes a reply as its frames fold. Each drain encodes the part
 // of the reply the frames folded so far determine and releases the encoded
-// content from the reassembler. The bytes before a choice's content depend only
-// on the shape and the choice index, and each content piece is a whole decoded
-// string, which encoding/json escapes rune by rune, so a reply drained after
-// every frame encodes to the same bytes as one drained once after its last.
+// content from the reassembler. The fold fixes the field order as deltas
+// arrive so draining after each frame writes the same bytes as a single drain.
 type replyStream struct {
 	r *sseReassembler
 	e replyEncoder
@@ -702,7 +716,7 @@ func (s *replyStream) openChoice(c *sseChoice) {
 	if s.written > 0 {
 		s.e.raw(",")
 	}
-	s.r.encodeChoiceHead(&s.e, c.index)
+	s.r.encodeChoiceHead(&s.e, c)
 	s.written++
 	s.next = c.index
 	s.open = true
@@ -735,24 +749,24 @@ func (s *replyStream) drainContent(c *sseChoice) {
 			return
 		}
 		s.e.stringBody(c.content.String())
-		r.releasedBytes += int64(c.content.Len())
-		r.contentBytes -= int64(c.content.Len())
-		c.content.Reset()
+		r.releaseText(&c.content)
 	}
 }
 
-// encodeChoiceHead opens a choice up to its content: the message content string
-// for chat, the text string for completions, and the token_ids array for
-// generate. logprobs is always null, since a request asking for logprobs is not
-// force-streamed.
-func (r *sseReassembler) encodeChoiceHead(e *replyEncoder, index int) {
+func (r *sseReassembler) releaseText(text *strings.Builder) {
+	r.releasedBytes += int64(text.Len())
+	r.contentBytes -= int64(text.Len())
+	text.Reset()
+}
+
+func (r *sseReassembler) encodeChoiceHead(e *replyEncoder, c *sseChoice) {
 	e.openKey(reqcommon.FieldIndex)
-	e.value(index)
+	e.value(c.index)
 	e.field(reqcommon.FieldLogprobs, nil)
 	switch r.shape {
 	case sseShapeChat:
 		e.nextKey(reqcommon.FieldMessage)
-		e.openKey(reqcommon.FieldContent)
+		e.openKey(cmp.Or(c.contentField, reqcommon.FieldContent))
 		e.raw(`"`)
 	case sseShapeGenerate:
 		e.nextKey(fieldTokenIDs)
@@ -775,6 +789,16 @@ func (r *sseReassembler) encodeChoiceTail(e *replyEncoder, c *sseChoice) {
 			role = reqcommon.RoleAssistant
 		}
 		e.raw(`"`)
+		for _, field := range chatTextFields {
+			if text := c.otherFields[field]; text != nil {
+				e.field(field, text.String())
+				r.releaseText(text)
+			}
+		}
+		// vLLM returns null content when generation stops during reasoning.
+		if c.contentField != "" && c.contentField != reqcommon.FieldContent && c.otherFields[reqcommon.FieldContent] == nil {
+			e.field(reqcommon.FieldContent, nil)
+		}
 		e.field(reqcommon.FieldRole, role)
 		e.raw("}")
 	case sseShapeGenerate:

@@ -205,12 +205,9 @@ func TestForceStreamLossy(t *testing.T) {
 	require.True(t, forceStreamLossy(sseShapeText, map[string]any{"logprobs": 0}))
 	require.True(t, forceStreamLossy(sseShapeText, map[string]any{"logprobs": float64(0)}))
 
-	// vLLM chat reasoning (delta.reasoning) is not folded, so a chat
-	// request that activates thinking via chat_template_kwargs.enable_thinking or
-	// reasoning_effort is lossy and takes the pass-through.
-	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}))
-	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"thinking": true}}))
-	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"reasoning_effort": "high"}))
+	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}))
+	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"thinking": true}}))
+	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"reasoning_effort": "high"}))
 
 	// Absent, empty, or false forms are not lossy.
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{}))
@@ -219,7 +216,6 @@ func TestForceStreamLossy(t *testing.T) {
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"thinking": false}}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"reasoning_effort": ""}))
-	// Reasoning is a chat concept; the text shape has no reasoning to drop.
 	require.False(t, forceStreamLossy(sseShapeText, map[string]any{"reasoning_effort": "high"}))
 
 	// The responses shape emits the upstream object verbatim, so it is never lossy
@@ -289,11 +285,7 @@ func TestForceStreamLossy(t *testing.T) {
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"return_token_ids": false}))
 }
 
-// TestForceStreamLossy_RawMessageFields guards the production body shape: the
-// coordinator decodes only an allow-list of request fields, so tools, logprobs, and
-// reasoning arrive as json.RawMessage, not native Go values. forceStreamLossy must
-// resolve them (via reqcommon.FieldValue) rather than type-assert, or a lossy
-// request would be force-streamed and silently drop the field.
+// The coordinator leaves fields outside its allow-list as json.RawMessage.
 func TestForceStreamLossy_RawMessageFields(t *testing.T) {
 	// rawBody decodes a JSON request the way the coordinator's handler does: only
 	// the inspected fields become Go values; everything else stays json.RawMessage.
@@ -323,9 +315,6 @@ func TestForceStreamLossy_RawMessageFields(t *testing.T) {
 		{"functions", `{"model":"m","stream":false,"functions":[{"name":"f"}]}`},
 		{"logprobs true", `{"model":"m","stream":false,"logprobs":true}`},
 		{"logprobs count", `{"model":"m","stream":false,"logprobs":3}`},
-		{"enable_thinking", `{"model":"m","stream":false,"chat_template_kwargs":{"enable_thinking":true}}`},
-		{"thinking", `{"model":"m","stream":false,"chat_template_kwargs":{"thinking":true}}`},
-		{"reasoning_effort", `{"model":"m","stream":false,"reasoning_effort":"high"}`},
 	}
 	for _, tc := range lossy {
 		t.Run("lossy/"+tc.name, func(t *testing.T) {
@@ -1215,9 +1204,6 @@ func TestForceStream_LossyRequest_PassThrough(t *testing.T) {
 		{"chat functions", reqcommon.PathChatCompletions, map[string]any{"functions": []any{map[string]any{"name": "f"}}}},
 		{"chat logprobs", reqcommon.PathChatCompletions, map[string]any{"logprobs": true}},
 		{"completions logprobs", reqcommon.PathCompletions, map[string]any{"logprobs": 5}},
-		{"chat enable_thinking", reqcommon.PathChatCompletions, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}},
-		{"chat thinking", reqcommon.PathChatCompletions, map[string]any{"chat_template_kwargs": map[string]any{"thinking": true}}},
-		{"chat reasoning_effort", reqcommon.PathChatCompletions, map[string]any{"reasoning_effort": "high"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1257,13 +1243,48 @@ func TestForceStream_LossyRequest_PassThrough(t *testing.T) {
 	}
 }
 
-// TestForceStream_ServerDefaultReasoning_FallsBack covers the frame-level lossy
-// gate: a plain chat request (no tools, no reasoning signal) whose pod streams
-// reasoning by default. forceStreamLossy cannot see this in the request, so
-// the forced attempt starts, detects the unfoldable delta mid-stream, and falls back
-// to the pass-through, which preserves reasoning. Counted fallback_lossy_frame.
-func TestForceStream_ServerDefaultReasoning_FallsBack(t *testing.T) {
-	passthroughReply := `{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Paris","reasoning":"let me think"}}]}`
+func TestForceStream_ChatReasoning(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+		field string
+	}{
+		{"server_default", nil, "reasoning"},
+		{"enable_thinking", map[string]any{"chat_template_kwargs": json.RawMessage(`{"enable_thinking":true}`)}, "reasoning"},
+		{"thinking", map[string]any{"chat_template_kwargs": json.RawMessage(`{"thinking":true}`)}, "reasoning_content"},
+		{"reasoning_effort", map[string]any{"reasoning_effort": json.RawMessage(`"high"`)}, "reasoning"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := sse(
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`,
+				fmt.Sprintf(`{"choices":[{"index":0,"delta":{%q:"let me "}}]}`, tc.field),
+				fmt.Sprintf(`{"choices":[{"index":0,"delta":{%q:"think","content":"Pa"}}]}`, tc.field),
+				`{"choices":[{"index":0,"delta":{"content":"ris"},"finish_reason":"stop"}]}`,
+				`{"choices":[],"usage":{"completion_tokens":4}}`, "[DONE]")
+			nonStreaming := fmt.Sprintf(`{"id":"c","model":"m","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Paris",%q:"let me think"},"finish_reason":"stop","stop_reason":null,"logprobs":null}],"usage":{"completion_tokens":4}}`, tc.field)
+			var calls atomic.Int32
+			server := deliveryUpstream(t, stream, nonStreaming, &calls)
+			step, reg := newForceStreamStep(t, server.URL, "1GiB")
+			recorder := httptest.NewRecorder()
+			body := maps.Clone(deliveryChatBody)
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathChatCompletions, Model: "m", Body: body,
+				ResponseWriter: recorder, KVTransferParams: map[string]any{},
+			}
+
+			require.NoError(t, step.Execute(t.Context(), reqCtx))
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.JSONEq(t, nonStreaming, recorder.Body.String())
+			require.EqualValues(t, 1, calls.Load())
+			require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+			require.Zero(t, forceStreamGauge(t, reg))
+		})
+	}
+}
+
+func TestForceStream_ServerDefaultRefusal_FallsBack(t *testing.T) {
+	passthroughReply := `{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","refusal":"no"}}]}`
 	var streams []any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -1274,10 +1295,8 @@ func TestForceStream_ServerDefaultReasoning_FallsBack(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			flusher := w.(http.Flusher)
-			// vLLM emits reasoning before content; the first reasoning delta flags the
-			// reply lossy before anything is written to the client.
 			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n")
-			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"let me think\"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"}}]}\n\n")
 			flusher.Flush()
 			return
 		}
@@ -1289,7 +1308,7 @@ func TestForceStream_ServerDefaultReasoning_FallsBack(t *testing.T) {
 	step, reg := newForceStreamStep(t, server.URL, "1GiB")
 	recorder := httptest.NewRecorder()
 	reqCtx := &pipeline.RequestContext{
-		RequestID:        "req-reasoning",
+		RequestID:        "req-refusal",
 		OriginalPath:     reqcommon.PathChatCompletions,
 		Model:            "llama-3",
 		Stream:           false,
@@ -1305,7 +1324,7 @@ func TestForceStream_ServerDefaultReasoning_FallsBack(t *testing.T) {
 	result := recorder.Result()
 	require.Equal(t, http.StatusOK, result.StatusCode)
 	body, _ := io.ReadAll(result.Body)
-	require.JSONEq(t, passthroughReply, string(body), "the pass-through reply keeps reasoning")
+	require.JSONEq(t, passthroughReply, string(body), "the pass-through reply keeps the refusal")
 	require.Equal(t, []any{true, false}, streams, "a forced attempt (stream:true) then a pass-through (stream:false)")
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultFallbackLossyFrame), 1e-9)
 	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
@@ -2008,15 +2027,12 @@ func TestForceStream_DeclinedKeepsHandoff(t *testing.T) {
 	}
 }
 
-// TestForceStream_LossyFrameSpentHandoff_Recomputes covers the frame-level lossy
-// gate on a spent handoff: a plain chat request whose pod streams reasoning by
-// default, on a NIXL path whose block handoff the forced attempt already consumed.
-// The lossy field is detected mid-stream; the fallback drops the handoff so the
-// decode pod recomputes the prompt, and the reply keeps its reasoning.
+// The forced attempt consumes the NIXL handoff before the refusal arrives.
+// The fallback drops the handoff so the decode pod recomputes the prompt.
 func TestForceStream_LossyFrameSpentHandoff_Recomputes(t *testing.T) {
-	const passthroughReply = `{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Paris","reasoning":"let me think"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4,"created_cache_tokens":6}}}`
+	const passthroughReply = `{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","refusal":"no"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4,"created_cache_tokens":6}}}`
 	var calls []spentHandoffCall
-	server := spentHandoffServer(t, "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"let me think\"}}]}\n\n", passthroughReply, &calls)
+	server := spentHandoffServer(t, sse(`{"choices":[{"index":0,"delta":{"refusal":"no"}}]}`), passthroughReply, &calls)
 	defer server.Close()
 
 	reg := prometheus.NewRegistry()
@@ -2053,7 +2069,7 @@ func TestForceStream_LossyFrameSpentHandoff_Recomputes(t *testing.T) {
 	requireRecomputed(t, calls)
 	body, _ := io.ReadAll(recorder.Result().Body)
 	require.JSONEq(t, passthroughReply, string(body),
-		"the reply keeps the reasoning the fold would drop, and the recompute's own cache counts, not prefill's")
+		"the reply keeps the refusal and the recompute's own cache counts")
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultFallbackLossyFrame), 1e-9)
 	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "reservation released after the fallback")
@@ -3632,6 +3648,16 @@ func TestForceStreamDelivery_SameReply(t *testing.T) {
 				"[DONE]"),
 		},
 		{
+			name:        "chat_reasoning",
+			path:        reqcommon.PathChatCompletions,
+			body:        deliveryChatBody,
+			incremental: true,
+			stream: fillStream(committingHead,
+				fmt.Sprintf(`{"choices":[{"index":0,"delta":{"reasoning":%q}}]}`, fillText),
+				`{"choices":[{"index":0,"delta":{"content":"Paris"},"finish_reason":"stop"}]}`,
+				"[DONE]"),
+		},
+		{
 			// The last fill frame fills the frame of content and takes the held content
 			// past the one-frame reservation, but the ceiling is the larger buffered
 			// estimate, so both deliveries serve it.
@@ -3757,7 +3783,7 @@ func TestForceStreamDelivery_SameReplyBeforeCommit(t *testing.T) {
 			path: reqcommon.PathChatCompletions,
 			body: deliveryChatBody,
 			stream: sse(
-				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","reasoning":"think"}}]}`,
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","refusal":"no"}}]}`,
 				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":"Paris"},"finish_reason":"stop"}]}`,
 				"[DONE]"),
 			result: coordmetrics.ForceStreamResultFallbackLossyFrame,
@@ -4184,12 +4210,7 @@ func TestForceStreamIncremental_WritesBeforeUpstreamEnds(t *testing.T) {
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 }
 
-// TestForceStreamDelivery_Reservation reads the budget a forced request holds
-// while the upstream serves it. Buffered delivery reserves the reply estimate.
-// Incremental delivery of a single-choice or Messages reply holds one frame at a
-// time, so it reserves one frame and the fold state beside it, whatever the
-// token limit, and never more than the estimate; with several choices it holds
-// the later choices until the stream ends, so it reserves the estimate.
+// Read the initial reservation before the upstream sends any frames.
 func TestForceStreamDelivery_Reservation(t *testing.T) {
 	const frameHold = forceStreamFrameBytes + forceStreamBaseOverheadBytes + forceStreamPerChoiceOverheadBytes
 	chat := sse(
@@ -4289,6 +4310,61 @@ func TestForceStreamIncremental_FramePastCeiling(t *testing.T) {
 	require.Equal(t, deliveryPassthrough, outcome.body)
 }
 
+func TestForceStreamIncremental_ChatReasoningBudget(t *testing.T) {
+	large := strings.Repeat("x", 2*forceStreamFrameBytes)
+	mixed := sse(fmt.Sprintf(`{"choices":[{"delta":{"content":"yes","reasoning":%q},"finish_reason":"stop"}]}`, large), "[DONE]")
+	for _, tc := range []struct {
+		name    string
+		stream  string
+		extra   int64
+		result  string
+		aborted bool
+		calls   int32
+	}{
+		{
+			name:   "release_extra_reservation",
+			stream: mixed,
+			extra:  forceStreamFrameBytes,
+			result: coordmetrics.ForceStreamResultForced,
+			calls:  1,
+		},
+		{
+			name:   "before_commit",
+			stream: mixed,
+			result: coordmetrics.ForceStreamResultFallbackBudget,
+			calls:  2,
+		},
+		{
+			name: "after_commit",
+			stream: sse(`{"choices":[{"delta":{"reasoning_content":"think"}}]}`,
+				fmt.Sprintf(`{"choices":[{"delta":{"content":%q},"finish_reason":"stop"}]}`, large), "[DONE]"),
+			result:  coordmetrics.ForceStreamResultErrorAfterCommit,
+			aborted: true,
+			calls:   1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := deliveryUpstream(t, tc.stream, deliveryPassthrough, &calls)
+			step, reg := newDeliveryStep(t, server.URL, forceStreamDeliveryIncremental)
+			taken := step.budget.max - step.budget.frameReservation(0, false) - tc.extra
+			require.True(t, step.budget.tryReserve(DecodeStepName, taken))
+			defer step.budget.release(DecodeStepName, taken)
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathChatCompletions, Model: "m", Body: maps.Clone(deliveryChatBody),
+				ResponseWriter: httptest.NewRecorder(), KVTransferParams: map[string]any{},
+			}
+
+			aborted, err := executeRecovering(t.Context(), step, reqCtx)
+			require.NoError(t, err)
+			require.Equal(t, tc.aborted, aborted)
+			require.Equal(t, tc.calls, calls.Load())
+			require.InDelta(t, 1.0, forceStreamCount(t, reg, tc.result), 1e-9)
+			require.InDelta(t, float64(taken), forceStreamGauge(t, reg), 1e-9)
+		})
+	}
+}
+
 // TestIncrementalReply_FirstContentSendsThenFrames verifies the first content
 // piece goes out as soon as it folds, so the client sees the reply start, and
 // that later pieces wait until a frame of content has accumulated.
@@ -4296,22 +4372,24 @@ func TestIncrementalReply_FirstContentSendsThenFrames(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	r := newSSEReassembler(sseShapeChat, 1)
 	reply := newIncrementalReply(recorder, http.Header{}, r)
+	budget := newForceStreamBudget(defaultForceStreamMaxRequestBytes, defaultForceStreamMaxRequestBytes)
+	sizes := forceStreamSizes{reserved: budget.frameReservation(0, false), ceiling: budget.perRequestMax}
 	half := strings.Repeat("x", forceStreamFrameBytes/2)
 
 	r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, "Hi")))
-	require.NoError(t, reply.flush())
+	require.NoError(t, reply.flush(budget, DecodeStepName, &sizes))
 	require.True(t, reply.committed, "the first content piece is sent at once")
 	require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hi`, recorder.Body.String())
 
 	// Less than a frame of further content waits.
 	r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
-	require.NoError(t, reply.flush())
+	require.NoError(t, reply.flush(budget, DecodeStepName, &sizes))
 	require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hi`, recorder.Body.String(),
 		"less than a frame after the first piece waits")
 
 	// A full frame of further content is sent.
 	r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
-	require.NoError(t, reply.flush())
+	require.NoError(t, reply.flush(budget, DecodeStepName, &sizes))
 	require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hi`+half+half, recorder.Body.String(),
 		"a full frame of further content is sent")
 }
