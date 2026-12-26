@@ -407,7 +407,7 @@ CI-validated values files under [`examples/ha/`](examples/ha/) cover all three H
 | Recipe | Mode | Chart | Description |
 | :--- | :--- | :--- | :--- |
 | [mode1-hot-standby-priority-routing.yaml](examples/ha/mode1-hot-standby-priority-routing.yaml) | Mode 1 (Hot standby) | `llm-d-router-standalone` | Standalone Envoy `priorityRouting` (1 primary, 1 standby), no state sync. |
-| [mode1-hot-standby-leader-elected.yaml](examples/ha/mode1-hot-standby-leader-elected.yaml) | Mode 1 (Hot standby) | `llm-d-router-gateway` or standalone | Kubernetes Lease `leader-elected` (2 replicas) with Helm `--wait` strategy, no state sync. |
+| [mode1-hot-standby-leader-elected.yaml](examples/ha/mode1-hot-standby-leader-elected.yaml) | Mode 1 (Hot standby) | `llm-d-router-gateway` or standalone | Kubernetes Lease `leader-elected` (2 replicas) with a rolling update override, no state sync. |
 | [mode2-hot-standby-p2p.yaml](examples/ha/mode2-hot-standby-p2p.yaml) | Mode 2 (Hot standby + P2P) | `llm-d-router-standalone` | Standalone Envoy `priorityRouting` with `p2p-syncer` on port `9005`. |
 | [mode2-hot-standby-leader-elected-p2p.yaml](examples/ha/mode2-hot-standby-leader-elected-p2p.yaml) | Mode 2 (Hot standby + P2P) | `llm-d-router-gateway` or standalone | `leader-elected` with `p2p-syncer` (`includeNotReady: true` wired automatically). |
 | [mode2-hot-standby-gke-preferred-backends-p2p.yaml](examples/ha/mode2-hot-standby-gke-preferred-backends-p2p.yaml) | Mode 2 (Hot standby + P2P) | `llm-d-router-gateway` | GKE `preferredBackends` (`PREFERRED` + `DEFAULT`) with `p2p-syncer`. |
@@ -415,30 +415,33 @@ CI-validated values files under [`examples/ha/`](examples/ha/) cover all three H
 | [mode3-active-active-p2p.yaml](examples/ha/mode3-active-active-p2p.yaml) | Mode 3 (Active-active + P2P) | `llm-d-router-standalone` | 3 active-active EPP replicas with `p2p-syncer`, `active-request-scorer`, PDB, and zone spread. |
 | [mode3-active-active-redis.yaml](examples/ha/mode3-active-active-redis.yaml) | Mode 3 (Active-active + Redis) | `llm-d-router-standalone` | 3 active-active EPP replicas with external Redis 7.4+, `active-request-scorer`, PDB, and zone spread. |
 
+#### EPP update strategies
+
+| `router.epp.haMode` | Default Deployment strategy | What to expect during an upgrade |
+| --- | --- | --- |
+| `none` (single replica) | `RollingUpdate` | The replacement must become available before the old pod stops. Both versions can serve briefly. |
+| `leader-elected` | `Recreate` | All old pods terminate before replacements start. EPP scheduling resumes when the new leader is Ready and reachable. |
+| `all-active`, including autoscaling | `RollingUpdate` | The controller replaces old pods as new ones become available. |
+
+The rolling default sets `maxUnavailable: 0` and `maxSurge: 1`. Reserve capacity
+for an extra pod. An explicit `router.epp.deploymentStrategy` overrides the
+default. Choosing `Recreate` takes every EPP replica out of service even in
+`all-active` mode. The `priority-routing` and `gke-preferred-backends` modes
+use [StatefulSets](../../docs/operations.md#upgrading-a-statefulset-mode)
+and ignore this override.
+
+See [Upgrading the EPP](../../docs/operations.md#upgrading-the-epp) for
+preflight checks, traffic impact, and rollback steps.
+
 #### Multi-replica EPP and Helm `--wait`
 
-In active-passive mode only the elected leader passes its readiness probe; standby
-replicas answer the `readiness` gRPC service with `NOT_SERVING` on purpose, so they
-never become Service endpoints. That is deliberate, but it means the EPP Deployment
-settles at `readyReplicas: 1` out of `replicas: N`.
+With Lease-based leader election, standby pods deliberately report
+`NOT_SERVING` for readiness. A healthy Deployment has one Ready pod out of
+`N`. With `Recreate`, the Deployment stays `Available=False` and
+`helm upgrade --wait` can time out even while the leader serves requests.
 
-With the default `Recreate` strategy, Kubernetes forces `maxUnavailable` to `0`, so
-the Deployment reports `Available=False` / `MinimumReplicasUnavailable` and never
-becomes available. Anything that gates on Deployment availability blocks:
-
-```console
-$ helm install my-release . --set router.epp.haMode=leader-elected --set router.epp.replicas=2 --wait --timeout 4m
-Error: INSTALLATION FAILED: resource Deployment/.../my-release-epp not ready.
-status: InProgress, message: Available: 1/2
-```
-
-With Flux, the `HelmRelease` stays `pending-upgrade` until its timeout and then
-rolls back, and while it is pending no further EPP configuration change can start
-a new upgrade.
-
-Pick whichever of these fits your tooling:
-
-**1. Let Helm treat the standbys as expected-unavailable** (Helm 3 and Flux only)
+To start replacements while the old pods terminate, use the override in the
+[leader-elected recipe](examples/ha/mode1-hot-standby-leader-elected.yaml).
 
 ```yaml
 router:
@@ -448,35 +451,21 @@ router:
     deploymentStrategy:
       type: RollingUpdate
       rollingUpdate:
-        maxUnavailable: 1   # must cover the standby replicas, i.e. >= replicas - 1
+        maxUnavailable: 100%
         maxSurge: 0
 ```
 
-Helm 3 computes readiness as `readyReplicas >= replicas - maxUnavailable`, so the
-release converges as soon as the leader is ready. Standbys remain `NotReady` and
-stay out of the Service, so no traffic reaches them before they are elected.
+This allows the controller to terminate the old leader even when all other
+pods are unready. A smaller budget can stall the rollout while the old leader
+holds the Lease. The override still permits an interval with no Ready EPP.
+Terminating pods can consume resources alongside their replacements even
+with `maxSurge: 0`.
 
-> [!IMPORTANT]
-> This does **not** help Helm 4, which uses `kstatus`. `kstatus` compares
-> `availableReplicas` against `spec.replicas` directly and ignores `maxUnavailable`,
-> so a multi-replica EPP still reports `Available: 1/2` there. Use option 2 on Helm 4.
->
-> Moving off `Recreate` also changes upgrade behaviour: during a rollout the old
-> leader holds the lease until it is terminated, so a new replica cannot become
-> ready until the lease expires. Keep `maxSurge: 0` so the rollout does not stall
-> waiting on a surge replica that can never be elected.
-
-**2. Do not gate on Deployment availability**
-
-Install without `--wait` (Flux: `spec.install.disableWait` and
-`spec.upgrade.disableWait`), then gate on what actually indicates a serving EPP --
-an elected leader and a Ready Service endpoint:
-
-```bash
-kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
-  endpoints/<release>-epp -n <namespace> --timeout=5m
-```
-
+With `maxUnavailable: 100%`, Helm 3 can finish waiting before a leader is Ready.
+Helm 4's default `--wait` strategy can still wait for all replicas. In both
+cases, [verify the elected replica](../../docs/operations.md#upgrade-with-leader-election)
+independently. In Flux, set `spec.install.disableWait` and
+`spec.upgrade.disableWait` to `true` to skip the release-wide readiness wait.
 
 #### EPP Core Configuration Parameters
 
@@ -525,7 +514,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.crossReplica.redis.stateTTL` | Expiration of each replica's endpoint state in Redis. Must exceed the observed successful per-endpoint refresh interval with margin for Redis latency; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.redis.coordinationTTL` | Request-level coordination value expiration; minimum `1ms`. | `180s` |
 | `router.epp.crossReplica.redis.passwordSecretRef` | Existing Secret reference with `name` and `key`, exposed through the plugin's `passwordEnv`. | `{}` |
-| `router.epp.deploymentStrategy` | Overrides the EPP Deployment's `spec.strategy`. Defaults to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1` for `haMode: all-active`; otherwise `{type: Recreate}`. See [Multi-replica EPP and Helm `--wait`](#multi-replica-epp-and-helm---wait). | Mode-dependent |
+| `router.epp.deploymentStrategy` | Overrides the EPP Deployment's `spec.strategy`. See [EPP update strategies](#epp-update-strategies) and [Multi-replica EPP and Helm `--wait`](#multi-replica-epp-and-helm---wait). | Mode-dependent |
 | `router.epp.minReadySeconds` | Seconds an EPP pod must stay Ready before it counts as available. Explicit `0` counts it immediately. StatefulSets accept non-negative int32 values. With `Parallel` pod management on Kubernetes 1.31, this affects `status.availableReplicas` without delaying the next pod replacement. Deployments accept `0` to `599` because the value must be below `progressDeadlineSeconds`. | `10` with [priority routing](../../docs/operations.md#priority-routing-standalone-service-mode), `0` otherwise |
 | `router.epp.autoscaling.enabled` | Enable Horizontal Pod Autoscaler (HPA v2) for the EPP Deployment. Requires `router.epp.haMode: all-active`. See [Horizontal Pod Autoscaling (HPA)](../../docs/operations.md#horizontal-pod-autoscaling-hpa). | `false` |
 | `router.epp.autoscaling.minReplicas` | Minimum number of EPP replicas for the HPA. | `1` |
