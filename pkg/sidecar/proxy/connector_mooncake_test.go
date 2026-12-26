@@ -831,3 +831,91 @@ func TestMooncakeBootstrapRejectsRedirect(t *testing.T) {
 	_, cached := fx.proxy.mooncakeEngineIDs.Get(fx.prefillHost)
 	require.False(t, cached)
 }
+
+func TestPrepareMooncakeKVParamsAutoRankDistribution(t *testing.T) {
+	const prefillHost = "prefill:8000"
+	decodeURL := &url.URL{Scheme: "http", Host: "decode:8000"}
+	engineMap := map[string]string{"0": "engine-dp0", "1": "engine-dp1"}
+
+	s := NewProxy(Config{DecoderURL: decodeURL, KVConnector: constants.KVConnectorMooncake})
+	s.mooncakeEngineIDs.Add(prefillHost, engineMap)
+
+	t.Run("no_explicit_rank_distributes_uniformly", func(t *testing.T) {
+		const draws = 10000
+		counts := map[string]int{}
+		for range draws {
+			dpRank, _, decodeKV, err := s.prepareMooncakeKVParams(t.Context(), prefillHost)
+			require.NoError(t, err)
+			require.Equal(t, engineMap[dpRank], decodeKV[reqcommon.FieldRemoteEngineID])
+			counts[dpRank]++
+		}
+		// 45-55% is more than 10 standard deviations (0.5%) from 50%.
+		for _, rank := range []string{"0", "1"} {
+			require.GreaterOrEqual(t, counts[rank], draws*45/100, "rank %s chosen %d of %d", rank, counts[rank], draws)
+			require.LessOrEqual(t, counts[rank], draws*55/100, "rank %s chosen %d of %d", rank, counts[rank], draws)
+		}
+	})
+
+	t.Run("explicit_rank_preserved", func(t *testing.T) {
+		ctx := context.WithValue(t.Context(), prefillDPRankKey, "1")
+		for range 16 {
+			dpRank, _, decodeKV, err := s.prepareMooncakeKVParams(ctx, prefillHost)
+			require.NoError(t, err)
+			require.Equal(t, "1", dpRank)
+			require.Equal(t, "engine-dp1", decodeKV[reqcommon.FieldRemoteEngineID])
+		}
+	})
+}
+
+func TestPickMooncakeRank(t *testing.T) {
+	t.Run("two_ranks_uniform", func(t *testing.T) {
+		engineMap := map[string]string{"0": "engine-dp0", "1": "engine-dp1"}
+		const draws = 10000
+		counts := map[string]int{}
+		for range draws {
+			rank, engineID := pickMooncakeRank(engineMap)
+			require.Equal(t, engineMap[rank], engineID)
+			counts[rank]++
+		}
+		for _, rank := range []string{"0", "1"} {
+			require.GreaterOrEqual(t, counts[rank], draws*45/100, "rank %s chosen %d of %d", rank, counts[rank], draws)
+			require.LessOrEqual(t, counts[rank], draws*55/100, "rank %s chosen %d of %d", rank, counts[rank], draws)
+		}
+	})
+
+	t.Run("four_ranks_uniform", func(t *testing.T) {
+		engineMap := map[string]string{
+			"0": "engine-dp0",
+			"1": "engine-dp1",
+			"2": "engine-dp2",
+			"3": "engine-dp3",
+		}
+		const draws = 10000
+		counts := map[string]int{}
+		for range draws {
+			rank, engineID := pickMooncakeRank(engineMap)
+			require.Equal(t, engineMap[rank], engineID)
+			counts[rank]++
+		}
+		// 20-30% is more than 10 standard deviations (~0.43%) from 25%.
+		for _, rank := range []string{"0", "1", "2", "3"} {
+			require.GreaterOrEqual(t, counts[rank], draws*20/100, "rank %s chosen %d of %d", rank, counts[rank], draws)
+			require.LessOrEqual(t, counts[rank], draws*30/100, "rank %s chosen %d of %d", rank, counts[rank], draws)
+		}
+	})
+
+	t.Run("single_rank", func(t *testing.T) {
+		engineMap := map[string]string{"0": "engine-dp0"}
+		for range 100 {
+			rank, engineID := pickMooncakeRank(engineMap)
+			require.Equal(t, "0", rank)
+			require.Equal(t, "engine-dp0", engineID)
+		}
+	})
+
+	t.Run("empty_map", func(t *testing.T) {
+		rank, engineID := pickMooncakeRank(nil)
+		require.Empty(t, rank)
+		require.Empty(t, engineID)
+	})
+}
