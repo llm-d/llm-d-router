@@ -30,6 +30,7 @@ Both teams send more requests than the pool can serve, so requests queue in the 
 ## What it does
 
 1.  **Charging**: When a request completes (`ResponseBody`, at end of stream), its flow's virtual service advances by `cost / weight`, using the configured cost function.
+    With `chargeEstimateAtDispatch`, `Pick` also charges the picked request an estimate: its prompt tokens plus the flow's mean completed output tokens (500 before the first completion), priced by the same cost function. Completion then charges the actual cost minus that estimate. A flow with requests in flight is ranked by the work it has already been given, so it does not win every `Pick` in a burst before its first completion is charged. An estimate whose request does not reach end of stream within `estimateTtlSeconds` is refunded.
 2.  **Picking**: `Pick` serves the active flow with the smallest virtual service. Among flows with equal virtual service, the one whose head request has waited longest wins. Head wait does not otherwise affect the ranking.
 3.  **No idle credit**: Each band keeps a minimum virtual service, set to the virtual service of the flow it last picked (the smallest among the flows competing at that pick). Before ranking, any candidate below it is raised to it. A flow that stayed backlogged is already at or ahead of it. A flow that was idle, or is new, rejoins level with the band instead of arriving with credit for the time it was absent, so it cannot take every dispatch in a burst on return. A flow that used capacity while others were idle is not penalized for it afterwards.
 4.  **Weight resolution**: The weight is looked up in the `flowWeights` table by the flow's fairness ID, falling back to `defaultFlowWeight` for any ID the table does not name. Requests carry no weight.
@@ -83,6 +84,8 @@ The default `0 / 1 / 2` weights an output token at twice an input token. The coe
 | `costPerRequest` | `0` | Flat cost charged per completed request. |
 | `costPerInputToken` | `1` | Cost per prompt token. |
 | `costPerOutputToken` | `2` | Cost per completion token. |
+| `chargeEstimateAtDispatch` | `false` | Charge an estimated cost at `Pick` and settle it at completion (see [What it does](#what-it-does)). |
+| `estimateTtlSeconds` | `600` | Refund an estimate after this long without end of stream. Must be `> 0` when `chargeEstimateAtDispatch` is set. |
 
 All three cost coefficients must be `>= 0` and not all zero. With all-zero coefficients nothing is charged and every flow's virtual service stays at zero, so that configuration is rejected at startup.
 
