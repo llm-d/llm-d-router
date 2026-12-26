@@ -774,6 +774,7 @@ func TestAnthropicParser_ParseResponse_Streaming(t *testing.T) {
 				},
 				DisjointInputTokens: &fwkrh.DisjointInputTokens{},
 				StreamedEvents:      1,
+				FinishReason:        "end_turn",
 			},
 		},
 		{
@@ -1463,6 +1464,76 @@ func TestParseRequestReadsExactCaseContentBlockKeysAsVLLMDoes(t *testing.T) {
 			assert.Equal(t, tt.wantText, block.Text)
 			assert.Equal(t, tt.wantImageData, imageData)
 			assert.Equal(t, tt.wantToolResultText, toolResultText)
+		})
+	}
+}
+
+func TestAnthropicParser_ParseResponse_FinishReasonAndToolCalls(t *testing.T) {
+	t.Parallel()
+
+	parser := NewAnthropicParser()
+	jsonHeaders := map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON}
+	sseHeaders := map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
+
+	tests := []struct {
+		name             string
+		headers          map[string]string
+		body             string
+		wantFinishReason string
+		wantHasToolCalls bool
+	}{
+		{
+			name:             "non-streaming end_turn",
+			headers:          jsonHeaders,
+			body:             `{"id":"msg_1","type":"message","stop_reason":"end_turn","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":5,"output_tokens":3}}`,
+			wantFinishReason: "end_turn",
+			wantHasToolCalls: false,
+		},
+		{
+			name:             "non-streaming tool_use",
+			headers:          jsonHeaders,
+			body:             `{"id":"msg_2","type":"message","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"read"}],"usage":{"input_tokens":5,"output_tokens":8}}`,
+			wantFinishReason: "tool_use",
+			wantHasToolCalls: true,
+		},
+		{
+			name:             "non-streaming tool_use block without stop_reason",
+			headers:          jsonHeaders,
+			body:             `{"id":"msg_3","type":"message","content":[{"type":"tool_use","id":"tu_1","name":"read"}]}`,
+			wantFinishReason: "",
+			wantHasToolCalls: true,
+		},
+		{
+			name:             "streaming content_block_start tool_use",
+			headers:          sseHeaders,
+			body:             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read\"}}\n\n",
+			wantFinishReason: "",
+			wantHasToolCalls: true,
+		},
+		{
+			name:             "streaming message_delta stop_reason tool_use",
+			headers:          sseHeaders,
+			body:             "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}\n\n",
+			wantFinishReason: "tool_use",
+			wantHasToolCalls: true,
+		},
+		{
+			name:             "streaming message_delta stop_reason max_tokens",
+			headers:          sseHeaders,
+			body:             "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":12}}\n\n",
+			wantFinishReason: "max_tokens",
+			wantHasToolCalls: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parser.ParseResponse(context.Background(), []byte(tt.body), tt.headers, true)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tt.wantFinishReason, got.FinishReason)
+			assert.Equal(t, tt.wantHasToolCalls, got.HasToolCalls)
 		})
 	}
 }
