@@ -63,6 +63,19 @@ on each endpoint. `sessionstate.PeekEndpointSessions` returns the live view
 (total context tokens, per-session lookup, and cached session slice) without
 copying.
 
+## Session events
+
+A plugin that implements `sessionstate.SessionEventSubscriber` receives a
+`SessionEvent` after a session's status changes or its footprint moves to or
+leaves an endpoint. A session removed by the eviction TTL or `maxSessions`
+emits no event. Delivery is best effort: up to 1024 events are buffered, and
+events past the bound are dropped and counted in
+`llm_d_epp_session_events_dropped_total`. Removing an endpoint that holds more
+sessions than that drops the excess. Treat an event as a hint, and read the
+current state from the endpoint view or `SessionReader`.
+
+## Session state fields
+
 The `sessionstate.SessionState` value contains:
 
 - `SessionID`: session identifier published by `agent-identity`.
