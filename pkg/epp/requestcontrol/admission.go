@@ -82,7 +82,11 @@ func rejectIfSheddableAndSaturated(
 	logger logr.Logger,
 ) error {
 	if requtil.IsSheddable(priority) {
-		if stageSaturation(ctx, sd, endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)) >= 1.0 {
+		sat, err := callStageSaturation(ctx, sd, endpointCandidates.Locate(ctx, reqCtx.Request.Metadata))
+		if err != nil {
+			return err
+		}
+		if sat >= 1.0 {
 			logger.V(logutil.TRACE).Info("Request rejected: system saturated and request is sheddable",
 				"requestID", reqCtx.SchedulingRequest.RequestID)
 			return errcommon.Error{

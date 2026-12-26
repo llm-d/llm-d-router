@@ -19,14 +19,18 @@ package registry
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/go-logr/logr"
 
 	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // priorityBand holds all managedQueues and configuration for a single priority level.
@@ -106,7 +110,7 @@ func (b *priorityBand) setQueueActivity(mq *managedQueue, active bool) {
 // This is used during registry initialization and by addPriorityBand (dynamic provisioning).
 // The caller MUST hold fr.mu (Write Lock) as this method republishes the orderedPriorityLevels slice.
 func (fr *FlowRegistry) initPriorityBand(bandConfig *PriorityBandConfig) {
-	policyState := bandConfig.FairnessPolicy.NewState(context.Background())
+	policyState := callFairnessNewState(fr.logger, bandConfig.FairnessPolicy)
 	band := &priorityBand{
 		config:         *bandConfig,
 		queues:         make(map[string]*managedQueue),
@@ -122,6 +126,21 @@ func (fr *FlowRegistry) initPriorityBand(bandConfig *PriorityBandConfig) {
 	updated = append(append(updated, current...), bandConfig.Priority)
 	sort.Slice(updated, func(i, j int) bool { return updated[i] > updated[j] })
 	fr.orderedPriorityLevels.Store(&updated)
+}
+
+// callFairnessNewState guards dynamic and startup band initialization while
+// fr.mu is held. On panic it returns nil so the lock releases cleanly and Pick
+// rejects the missing state.
+func callFairnessNewState(logger logr.Logger, policy flowcontrol.FairnessPolicy) (state any) {
+	defer func() {
+		if r := recover(); r != nil {
+			name := policy.TypedName()
+			metrics.RecordPluginPanic(contracts.FairnessPolicyExtensionPoint, name.Type, name.Name)
+			logger.Error(fmt.Errorf("%v", r), "Plugin panicked",
+				"extensionPoint", contracts.FairnessPolicyExtensionPoint, "plugin", name, "stack", string(debug.Stack()))
+		}
+	}()
+	return policy.NewState(context.Background())
 }
 
 // addPriorityBand dynamically provisions a new priority band.
