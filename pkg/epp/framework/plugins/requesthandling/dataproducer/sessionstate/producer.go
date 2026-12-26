@@ -40,8 +40,9 @@ import (
 const (
 	defaultEvictionTTL           = time.Hour
 	defaultEvictionSweepInterval = 5 * time.Minute
-	// defaultMaxSessions holds about 65 MiB of session state when every
-	// identity is defaultMaxIdentityBytes long.
+	// defaultMaxSessions bounds session state at roughly 100 MiB when every
+	// identity is defaultMaxIdentityBytes long and every session is bound to an
+	// endpoint.
 	defaultMaxSessions = 100000
 	// defaultMaxIdentityBytes is several times the length of the session IDs
 	// the built-in agent headers carry.
@@ -260,22 +261,14 @@ func (p *Producer) RequestAbandoned(_ context.Context, request *fwksched.Inferen
 // PreRequest records one dispatched turn, binds the primary profile's picked
 // endpoint when present, and charges the prompt token estimate into
 // InFlightTokens. A request counts once even when several profiles run.
-func (p *Producer) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
+func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	identity, ok := p.readAgentIdentity(request)
 	if !ok {
 		return nil
 	}
 
 	promptHashes, _ := attrprefix.ReadPromptBlockHashes(request, p.promptHashesDK)
-	if p.registry.RecordDispatch(identity, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes), promptHashes) {
-		if ctx != nil && request.RequestID != "" {
-			reqID := request.RequestID
-			stop := context.AfterFunc(ctx, func() {
-				p.registry.CancelInFlight(identity, reqID)
-			})
-			p.registry.BindInFlightCancel(identity, reqID, stop)
-		}
-	}
+	p.registry.RecordDispatch(identity, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes), promptHashes)
 	return nil
 }
 
@@ -329,6 +322,7 @@ func (p *Producer) ResponseBody(
 			CachedTokens: cachedTokens,
 		},
 		ResponseSignal{
+			Rejected:     response.TerminationCause == fwkrh.TerminationCauseAnswered || response.IsErrorResponse(),
 			FinishReason: response.FinishReason,
 			HasToolCalls: response.HasToolCalls,
 		},

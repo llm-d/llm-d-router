@@ -27,6 +27,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 func TestInFlightLoadProducer_LookupRequest_Boundaries(t *testing.T) {
@@ -45,6 +46,68 @@ func TestInFlightLoadProducer_LookupRequest_Boundaries(t *testing.T) {
 	targets, ok = reader.LookupRequest("unknown-req")
 	assert.False(t, ok)
 	assert.Nil(t, targets)
+}
+
+// A repeated dispatch of one request moves its load to the new endpoint.
+func TestInFlightLoadProducer_RepeatedPreRequestReleasesEarlierLoad(t *testing.T) {
+	t.Parallel()
+
+	for name, second := range map[string]string{"same_endpoint": "pod-a", "other_endpoint": "pod-b"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			producer := newTestProducer(t)
+			req := makeTokenRequest("req-repeated", 32)
+			firstID, secondID := fullEndpointName("pod-a"), fullEndpointName(second)
+			for _, pod := range []string{"pod-a", second} {
+				res := &fwksched.SchedulingResult{
+					PrimaryProfileName: "default",
+					ProfileResults: map[string]*fwksched.ProfileRunResult{
+						"default": {TargetEndpoints: []fwksched.Endpoint{newStubSchedulingEndpoint(pod)}},
+					},
+				}
+				require.NoError(t, producer.PreRequest(t.Context(), req, res))
+				req.SchedulingResult = res
+			}
+			assert.Equal(t, int64(1), producer.GetRequests(secondID))
+			if firstID != secondID {
+				assert.Zero(t, producer.GetRequests(firstID))
+				assert.Zero(t, producer.GetTokens(firstID))
+			}
+
+			producer.ResponseBody(t.Context(), req, &fwkrh.Response{StartOfStream: true, EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}, nil)
+			assert.Zero(t, producer.GetRequests(secondID))
+			assert.Zero(t, producer.GetTokens(secondID))
+		})
+	}
+}
+
+// An encode worker never decodes, so its profile stays out of decode while the
+// response streams.
+func TestInFlightLoadProducer_LookupRequest_EncodeProfileIsNotInDecode(t *testing.T) {
+	t.Parallel()
+
+	producer := newTestProducer(t)
+	encodeEP := newStubSchedulingEndpoint("encode-pod")
+	encodeEP.metadata.Labels = map[string]string{bylabel.RoleLabel: bylabel.RoleEncode}
+	req := makeTokenRequest("req-encode", 32)
+	req.SchedulingResult = &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"encode": {TargetEndpoints: []fwksched.Endpoint{encodeEP}},
+			"decode": {TargetEndpoints: []fwksched.Endpoint{newStubSchedulingEndpoint("decode-pod")}},
+		},
+	}
+	require.NoError(t, producer.PreRequest(t.Context(), req, req.SchedulingResult))
+	producer.ResponseBody(t.Context(), req, &fwkrh.Response{StartOfStream: true}, nil)
+
+	targets, ok := producer.LookupRequest(req.RequestID)
+	require.True(t, ok)
+	inDecode := map[string]bool{}
+	for _, target := range targets {
+		inDecode[target.Profile] = target.InDecode
+	}
+	assert.Equal(t, map[string]bool{"encode": false, "decode": true}, inDecode)
 }
 
 func TestInFlightLoadProducer_LookupRequest_PDReleasesPrefillAtStartOfStream(t *testing.T) {
@@ -144,7 +207,6 @@ func TestInFlightLoadProducer_LookupRequest_RollbackOnDisconnect(t *testing.T) {
 	// Confirm LookupRequest does not refresh LastAccessTime (so it never defeats janitor reaping).
 	firstAccess, hasAccess := producer.PluginState.LastAccessTime(req.RequestID)
 	require.True(t, hasAccess)
-	time.Sleep(5 * time.Millisecond)
 	_, ok = producer.LookupRequest(req.RequestID)
 	require.True(t, ok)
 	afterPeek, hasAccess := producer.PluginState.LastAccessTime(req.RequestID)

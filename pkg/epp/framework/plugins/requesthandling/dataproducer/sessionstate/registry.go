@@ -28,9 +28,8 @@ import (
 )
 
 type inflightRequest struct {
-	estimate   int64
-	endpoint   string
-	stopCancel func() bool
+	estimate int64
+	endpoint string
 }
 
 type sessionRecord struct {
@@ -46,10 +45,13 @@ type sessionRecord struct {
 	// yet dispatched or abandoned, such as requests waiting in a flow-control
 	// queue. Guarded by SessionStateRegistry.mu.
 	pendingRequests int64
-	// inflight maps a dispatched requestID to its charged prompt token estimate
-	// and optional context-cancel cleanup handle until settled. Guarded by
+	// inflight maps a dispatched requestID to its charge and target endpoint
+	// until RecordResponse or AbandonRequest settles it. Guarded by
 	// SessionStateRegistry.mu.
 	inflight map[string]inflightRequest
+	// restingStatus is the status the session takes when its last in-flight turn
+	// settles. Guarded by SessionStateRegistry.mu.
+	restingStatus LifecycleStatus
 	// published is replaced after every write so request-path and endpoint-view
 	// lookups do not take the registry lock.
 	published atomic.Pointer[SessionState]
@@ -107,7 +109,6 @@ type endpointBucket struct {
 	records     map[string]*sessionRecord // guarded by registry.mu
 	byID        sync.Map                  // sessionID -> *sessionRecord
 	totalTokens atomic.Int64
-	cached      atomic.Pointer[[]SessionState]
 	alive       atomic.Bool
 }
 
@@ -139,23 +140,12 @@ func (b *endpointBucket) session(id string) (SessionState, bool) {
 }
 
 func (b *endpointBucket) sessions() []SessionState {
-	if !b.alive.Load() {
-		return nil
-	}
-	if cached := b.cached.Load(); cached != nil {
-		return *cached
-	}
 	b.registry.mu.Lock()
 	defer b.registry.mu.Unlock()
 	if !b.alive.Load() {
 		return nil
 	}
-	if cached := b.cached.Load(); cached != nil {
-		return *cached
-	}
-	out := b.snapshotLocked()
-	b.cached.Store(&out)
-	return out
+	return b.snapshotLocked()
 }
 
 func (b *endpointBucket) snapshotLocked() []SessionState {
@@ -319,6 +309,12 @@ func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint stri
 	if record.inflight == nil {
 		record.inflight = make(map[string]inflightRequest)
 	}
+	if len(record.inflight) == 0 {
+		record.restingStatus = LifecycleStatusIdle
+		if record.state.Status == LifecycleStatusActing {
+			record.restingStatus = LifecycleStatusActing
+		}
+	}
 	dispatchedEndpoint := ""
 	if endpoint != "" && (r.registeredEndpoints == nil || r.registeredEndpoints[endpoint] != nil) {
 		dispatchedEndpoint = endpoint
@@ -346,39 +342,6 @@ func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint stri
 	return true
 }
 
-// BindInFlightCancel attaches a context.AfterFunc stop callback to a live
-// in-flight request of the session so the callback is unregistered as soon as the
-// request settles. If a previous stop callback was bound, it is invoked. If the
-// request is not currently in flight for the session, stop is invoked immediately.
-func (r *SessionStateRegistry) BindInFlightCancel(identity, requestID string, stop func() bool) {
-	if stop == nil {
-		return
-	}
-	if identity == "" || requestID == "" {
-		stop()
-		return
-	}
-	r.mu.Lock()
-	var prev func() bool
-	bound := false
-	if record, ok := r.sessions[identity]; ok {
-		if entry, exists := record.inflight[requestID]; exists {
-			prev = entry.stopCancel
-			entry.stopCancel = stop
-			record.inflight[requestID] = entry
-			bound = true
-		}
-	}
-	r.mu.Unlock()
-	if !bound {
-		stop()
-		return
-	}
-	if prev != nil {
-		prev()
-	}
-}
-
 func setLifecycleStatusLocked(record *sessionRecord, next LifecycleStatus, now time.Time) {
 	if record.state.Status == next {
 		return
@@ -397,22 +360,17 @@ type TurnUsage struct {
 
 // RecordResponse records the end of a dispatched request's response lifecycle.
 // Charged in-flight estimates are settled regardless of termination cause; only
-// naturally completed responses contribute completion, token totals,
-// LastFinishReason, and LastTurnHadToolCall. When the last in-flight turn
-// settles, status becomes acting only if that settling turn completed naturally
-// with a tool call, and idle otherwise. Calls with an empty identity or
-// requestID, or for an untracked requestID, are ignored.
+// naturally completed responses contribute completion and token totals. Only a
+// served turn that completed naturally sets LastFinishReason and
+// LastTurnHadToolCall, and with them the status the session takes when its last
+// in-flight turn settles. A rejected turn leaves ContextTokens unchanged. Calls
+// with an empty identity or requestID, or for an untracked requestID, are
+// ignored.
 func (r *SessionStateRegistry) RecordResponse(identity, requestID string, naturallyCompleted bool, usage TurnUsage, signal ResponseSignal) {
 	if identity == "" || requestID == "" {
 		return
 	}
 	now := time.Now()
-	var stopCancel func() bool
-	defer func() {
-		if stopCancel != nil {
-			stopCancel()
-		}
-	}()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -425,26 +383,27 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 		return
 	}
 	delete(record.inflight, requestID)
-	stopCancel = entry.stopCancel
-	estimate := entry.estimate
 	record.syncInflightLocked()
 	record.state.LastResponseAt = now
 
 	switch {
+	case signal.Rejected:
+		// The model server allocated no KV for the turn.
 	case naturallyCompleted && usage.TotalTokens > 0:
 		record.state.ContextTokens = usage.TotalTokens
 	case naturallyCompleted && usage.InputTokens+usage.OutputTokens > 0:
 		record.state.ContextTokens = usage.InputTokens + usage.OutputTokens
-	case estimate > record.state.ContextTokens:
-		record.state.ContextTokens = estimate
+	case entry.estimate > record.state.ContextTokens:
+		record.state.ContextTokens = entry.estimate
 	}
 
-	turnHadToolCall := false
 	if naturallyCompleted {
 		record.state.CompletedRequests++
 		record.state.TotalInputTokens += usage.InputTokens
 		record.state.TotalOutputTokens += usage.OutputTokens
 		record.state.TotalCachedTokens += usage.CachedTokens
+	}
+	if naturallyCompleted && !signal.Rejected {
 		if entry.endpoint != "" && (r.registeredEndpoints == nil || r.registeredEndpoints[entry.endpoint] != nil) {
 			record.state.LastCompletionTokens = usage.OutputTokens
 			record.state.LastCompletionEndpoint = entry.endpoint
@@ -452,17 +411,15 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 			record.state.LastCompletionTokens = 0
 			record.state.LastCompletionEndpoint = ""
 		}
-		turnHadToolCall = signal.isToolCall()
 		record.state.LastFinishReason = signal.FinishReason
-		record.state.LastTurnHadToolCall = turnHadToolCall
+		record.state.LastTurnHadToolCall = signal.isToolCall()
+		record.restingStatus = LifecycleStatusIdle
+		if record.state.LastTurnHadToolCall {
+			record.restingStatus = LifecycleStatusActing
+		}
 	}
-	switch {
-	case len(record.inflight) > 0:
-		setLifecycleStatusLocked(record, LifecycleStatusRunning, now)
-	case naturallyCompleted && turnHadToolCall:
-		setLifecycleStatusLocked(record, LifecycleStatusActing, now)
-	default:
-		setLifecycleStatusLocked(record, LifecycleStatusIdle, now)
+	if len(record.inflight) == 0 {
+		setLifecycleStatusLocked(record, record.restingStatus, now)
 	}
 	r.syncRecordLocked(identity, record)
 	r.refreshIdleLocked(record)
@@ -512,67 +469,43 @@ func (r *SessionStateRegistry) ReleasePending(requestID string) {
 	}
 }
 
-// CancelInFlight removes an in-flight request of the session when its stream
-// context is canceled or when the request is abandoned after dispatch. It rolls back
-// InFlightRequestIDs, InFlightRequests, and InFlightTokens, and transitions the
-// session from running to idle once no turns remain in flight (last-settled
-// turn did not complete naturally with a tool call).
-func (r *SessionStateRegistry) CancelInFlight(identity, requestID string) {
-	if identity == "" || requestID == "" {
-		return
-	}
-	now := time.Now()
-	r.mu.Lock()
-	stopCancel := r.cancelInFlightLocked(identity, requestID, now)
-	r.mu.Unlock()
-	if stopCancel != nil {
-		stopCancel()
-	}
-}
-
 // AbandonRequest releases pending and in-flight tracking for requestID in the
-// session. When identity is empty, it falls back to releasing pending tracking
-// only.
+// session without recording a response. A request RecordResponse already settled
+// is left as recorded. When identity is empty, it releases pending tracking only.
 func (r *SessionStateRegistry) AbandonRequest(identity, requestID string) {
 	if requestID == "" {
 		return
 	}
 	now := time.Now()
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if identity == "" {
 		if record := r.detachPendingLocked(requestID); record != nil {
 			r.refreshIdleLocked(record)
 		}
-		r.mu.Unlock()
 		return
 	}
 	if record := r.detachPendingForSessionLocked(identity, requestID); record != nil {
 		r.refreshIdleLocked(record)
 	}
-	stopCancel := r.cancelInFlightLocked(identity, requestID, now)
-	r.mu.Unlock()
-	if stopCancel != nil {
-		stopCancel()
-	}
+	r.cancelInFlightLocked(identity, requestID, now)
 }
 
-func (r *SessionStateRegistry) cancelInFlightLocked(identity, requestID string, now time.Time) func() bool {
+func (r *SessionStateRegistry) cancelInFlightLocked(identity, requestID string, now time.Time) {
 	record, ok := r.sessions[identity]
 	if !ok {
-		return nil
+		return
 	}
-	entry, exists := record.inflight[requestID]
-	if !exists {
-		return nil
+	if _, exists := record.inflight[requestID]; !exists {
+		return
 	}
 	delete(record.inflight, requestID)
 	record.syncInflightLocked()
-	if len(record.inflight) == 0 && record.state.Status == LifecycleStatusRunning {
-		setLifecycleStatusLocked(record, LifecycleStatusIdle, now)
+	if len(record.inflight) == 0 {
+		setLifecycleStatusLocked(record, record.restingStatus, now)
 	}
 	r.syncRecordLocked(record.identity, record)
 	r.refreshIdleLocked(record)
-	return entry.stopCancel
 }
 
 func (r *SessionStateRegistry) detachPendingForSessionLocked(identity, requestID string) *sessionRecord {
@@ -686,7 +619,6 @@ func (r *SessionStateRegistry) syncRecordLocked(identity string, record *session
 		delete(old.records, identity)
 		old.byID.Delete(identity)
 		old.totalTokens.Add(-record.accountedTokens)
-		old.cached.Store(nil)
 		if len(old.records) == 0 && (r.registeredEndpoints == nil || r.registeredEndpoints[old.id] == nil) && r.byEndpoint[old.id] == old {
 			old.alive.Store(false)
 			delete(r.byEndpoint, old.id)
@@ -713,7 +645,6 @@ func (r *SessionStateRegistry) syncRecordLocked(identity string, record *session
 		target.totalTokens.Add(newTokens - record.accountedTokens)
 		record.accountedTokens = newTokens
 	}
-	target.cached.Store(nil)
 }
 
 func (r *SessionStateRegistry) getOrCreate(identity string, now time.Time) *sessionRecord {

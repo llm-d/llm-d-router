@@ -4356,6 +4356,20 @@ func TestOpenAIParser_ParseResponse_FinishReasonAndToolCalls(t *testing.T) {
 			wantHasToolCalls: true,
 		},
 		{
+			name:             "non-streaming chat reports choice 0 finish_reason",
+			headers:          jsonHeaders,
+			body:             `{"object":"chat.completion","choices":[{"index":1,"message":{"role":"assistant","tool_calls":[{"id":"call_1"}]},"finish_reason":"tool_calls"},{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"length"}]}`,
+			wantFinishReason: "length",
+			wantHasToolCalls: true,
+		},
+		{
+			name:             "streaming chat reports choice 0 finish_reason",
+			headers:          sseHeaders,
+			body:             "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: {\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+			wantFinishReason: "length",
+			wantHasToolCalls: true,
+		},
+		{
 			name:             "streaming chat finish_reason length",
 			headers:          sseHeaders,
 			body:             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",

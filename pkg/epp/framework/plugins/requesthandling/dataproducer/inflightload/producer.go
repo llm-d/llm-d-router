@@ -928,6 +928,9 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 	}
 	if tracked {
+		// Write does not evict the entry it replaces, so a repeated dispatch would
+		// leave the earlier load counted.
+		p.PluginState.DeleteKey(request.RequestID, requestLoadStateKey)
 		p.PluginState.Write(request.RequestID, requestLoadStateKey, reqEntry)
 	}
 	if stamp != "" && tracked {
@@ -1328,7 +1331,8 @@ func (p *InFlightLoadProducer) releaseTokensEarly(endpoint fwksched.Endpoint, re
 	p.markDecodeAndReleaseTokens(endpoint, requestID, profileName, true)
 }
 
-// markDecodeAndReleaseTokens marks the profile's entry as in decode and, when
+// markDecodeAndReleaseTokens marks the profile's entry as in decode, unless the
+// endpoint only encodes, and, when
 // releaseTokens is true, frees its token portion (request counter stays held).
 // Used at StartOfStream / prefill completion for non-prefill profiles.
 func (p *InFlightLoadProducer) markDecodeAndReleaseTokens(endpoint fwksched.Endpoint, requestID string, profileName string, releaseTokens bool) {
@@ -1349,7 +1353,7 @@ func (p *InFlightLoadProducer) markDecodeAndReleaseTokens(endpoint fwksched.Endp
 		return
 	}
 	if entry := reqEntry.getProfile(addedTokensKey(eid, profileName)); entry != nil {
-		entry.inDecode.Store(true)
+		entry.inDecode.Store(!endpointHasEncodeOnlyRole(endpoint))
 		if releaseTokens {
 			entry.releaseTokens()
 		}
