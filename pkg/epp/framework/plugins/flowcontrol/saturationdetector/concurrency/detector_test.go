@@ -2096,6 +2096,9 @@ func TestDetector_Filter_EngineLimit(t *testing.T) {
 		{name: "queue_cap_unknown", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4)},
 		{name: "queue_cap_saturated", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](math.MaxInt64)},
 		{name: "tokens_mode", params: apiConfig{ConcurrencyMode: ptr.To(modeTokens), MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5)},
+		{name: "oversubscribed_budget", params: apiConfig{MaxConcurrency: ptr.To[int64](8), DynamicBudget: ptr.To(true), ExpectedReplicas: ptr.To(1), BudgetOversubscription: ptr.To(1.5)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{"ns/small 12 4+5"}},
+		{name: "shares_rounded_up", params: apiConfig{MaxConcurrency: ptr.To[int64](9), DynamicBudget: ptr.To(true), ExpectedReplicas: ptr.To(2)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{"ns/small 10 4+5"}},
+		{name: "shares_equal", params: apiConfig{MaxConcurrency: ptr.To[int64](8), DynamicBudget: ptr.To(true), ExpectedReplicas: ptr.To(2)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](4)},
 		{name: "hybrid_mode", params: apiConfig{ConcurrencyMode: ptr.To(modeHybrid), MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{"ns/small 13 4+5"}},
 	}
 	for _, tt := range tests {
