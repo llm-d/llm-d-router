@@ -20,6 +20,7 @@ import "github.com/llm-d/llm-d-router/pkg/coordinator/config"
 
 const (
 	NIXL          = "kv-nixl"
+	MoRIIO        = "kv-moriio"
 	SharedStorage = "kv-shared-storage"
 	SGLang        = config.KVConnectorSGLang
 	Offloading    = "kv-offloading"

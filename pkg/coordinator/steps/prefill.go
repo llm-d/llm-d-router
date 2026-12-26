@@ -384,15 +384,18 @@ func drainSGLangPrefill(body io.Reader) error {
 	return errors.New("SGLang prefill stream ended before [DONE]")
 }
 
-// recordPrefillOutcome logs a missing kv-nixl handoff and stores prefill's
-// prompt-cache counts on reqCtx when decode will reuse prefill's KV blocks.
+// recordPrefillOutcome logs a missing handoff for the P2P connectors and
+// stores prefill's prompt-cache counts on reqCtx when decode will reuse
+// prefill's KV blocks.
 func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, kvName, path string, cachedTokens, createdCacheTokens *int) {
-	// kv-nixl always requests a remote-decode handoff, so missing
-	// kv_transfer_params.remote_block_ids means decode will recompute the whole prompt. Older
-	// engines (< v0.29.0) silently drop top-level transfer params on this route,
-	// which is the most common cause. Empty params are not a failure for the
-	// other connectors: kv-shared-storage carries no wire fields at all.
-	decodeRecomputesPrompt := kvName == kv.NIXL && !kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
+	// kv-nixl and kv-moriio always request a remote-decode handoff, so missing
+	// kv_transfer_params.remote_block_ids means decode will recompute the whole
+	// prompt. Older engines (< v0.29.0) silently drop top-level transfer params
+	// on this route, which is the most common cause. Empty params are not a
+	// failure for the other connectors: kv-shared-storage carries no wire
+	// fields at all, and kv-sglang and kv-offloading use their own handshake.
+	decodeRecomputesPrompt := (kvName == kv.NIXL || kvName == kv.MoRIIO) &&
+		!kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
 	if decodeRecomputesPrompt {
 		logger.Info("prefill returned no kv_transfer_params.remote_block_ids; decode will recompute the prompt",
 			"kvConnector", kvName, "path", path)

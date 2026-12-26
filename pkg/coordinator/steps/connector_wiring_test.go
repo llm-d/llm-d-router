@@ -56,6 +56,17 @@ func TestPrefillStep_ConnectorShapesPrefillBody(t *testing.T) {
 			},
 		},
 		{
+			connector: kv.MoRIIO,
+			wantFields: map[string]any{
+				"do_remote_decode":  true,
+				"do_remote_prefill": false,
+				"remote_engine_id":  nil,
+				"remote_block_ids":  nil,
+				"remote_host":       nil,
+				"remote_port":       nil,
+			},
+		},
+		{
 			connector:  kv.SharedStorage,
 			wantFields: map[string]any{"do_remote_decode": true, "do_remote_prefill": false},
 			denyFields: []string{"remote_engine_id", "remote_host", "remote_block_ids", "remote_port"},
@@ -145,6 +156,21 @@ func TestDecodeStep_ConnectorShapesDecodeBody(t *testing.T) {
 		"remote_port":       float64(5557),
 		"tp_size":           float64(2),
 	}
+	moriioPrefillResponse := map[string]any{
+		"do_remote_prefill":       true,
+		"do_remote_decode":        false,
+		"remote_engine_id":        "engine-prefill",
+		"remote_block_ids":        []any{[]any{float64(1)}},
+		"remote_host":             "10.130.5.242",
+		"remote_handshake_port":   float64(6301),
+		"remote_notify_port":      float64(61005),
+		"remote_dp_rank":          float64(3),
+		"remote_dp_rank_override": true,
+		"remote_dp_size":          float64(8),
+		"remote_dp_size_local":    float64(8),
+		"tp_size":                 float64(1),
+		"transfer_id":             "tx-abc",
+	}
 
 	cases := []struct {
 		connector       string
@@ -163,6 +189,25 @@ func TestDecodeStep_ConnectorShapesDecodeBody(t *testing.T) {
 				"remote_host":       "10.130.5.242",
 				"remote_port":       float64(5557),
 				"tp_size":           float64(2),
+			},
+		},
+		{
+			connector:       kv.MoRIIO,
+			prefillResponse: moriioPrefillResponse,
+			wantFields: map[string]any{
+				"do_remote_decode":        false,
+				"do_remote_prefill":       true,
+				"remote_engine_id":        "engine-prefill",
+				"remote_block_ids":        []any{[]any{float64(1)}},
+				"remote_host":             "10.130.5.242",
+				"remote_handshake_port":   float64(6301),
+				"remote_notify_port":      float64(61005),
+				"remote_dp_rank":          float64(3),
+				"remote_dp_rank_override": true,
+				"remote_dp_size":          float64(8),
+				"remote_dp_size_local":    float64(8),
+				"tp_size":                 float64(1),
+				"transfer_id":             "tx-abc",
 			},
 		},
 		{

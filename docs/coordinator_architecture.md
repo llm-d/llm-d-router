@@ -199,7 +199,7 @@ sequenceDiagram
             end
         end
 
-        Note over Prefill,Decode: Shown here: kv-nixl. Other KV connectors (kv-shared-storage,<br/>kv-sglang, kv-offloading) transfer KV differently - see KV and EC transfer protocols.
+        Note over Prefill,Decode: Shown here: kv-nixl. Other KV connectors (kv-moriio,<br/>kv-shared-storage, kv-sglang, kv-offloading) transfer KV differently - see KV and EC transfer protocols.
         Coordinator->>Gateway: Call (x-llm-d-epp-profile: prefill)
         Gateway->>EPP: ext_proc: pick pod (profile=prefill)
         EPP-->>Gateway: Chosen prefill pod
@@ -714,10 +714,23 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | Connector | llm-d-router sidecar equivalent | Protocol |
 | :---- | :---- | :---- |
 | `kv-nixl` | `nixlv2` | NIXL P2P RDMA: prefill stores KV for remote decode; decode pulls it via `remote_engine_id` / `remote_block_ids` / `remote_host` / `remote_port`. |
+| `kv-moriio` | `nixlv2` (READ mode) | MoRI-IO READ: prefill holds KV for remote decode; decode pulls it with the transfer metadata the prefill response returns (`transfer_id`, `remote_engine_id`, `remote_block_ids`, `remote_host`, `remote_handshake_port`, `remote_notify_port`, and `remote_dp_rank`). READ only; see below. |
 | `kv-sglang` | `sglang` | SGLang bootstrap: `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, and optional `disagg_prefill_dp_rank`. |
 | `kv-shared-storage` | `shared-storage` | Shared filesystem / object store: prefill writes KV, decode reads it; no transfer descriptor on the wire. |
 | `kv-offloading` | `offloading` | vLLM `OffloadingConnector` P2P tier: prefill stores KV in its P2P tier under `remote_decoder.kv_request_id`; decode pulls it with `remote_prefiller` (`kv_request_id`, `remote_host`, `remote_port`). |
 | `kv-none` | none | No KV transfer, for non-disaggregated deployments such as `steps: [render, decode]`: decode sends `do_remote_decode: false` and `do_remote_prefill: false`, plus `prompt_token_ids` when `forward_prompt_token_ids` is set. |
+
+`kv-moriio` implements only MoRI-IO READ. Both engines must set
+`kv_connector_extra_config.read_mode` to `true`; the prefill engine returns the
+transfer metadata, and the coordinator forwards it to decode. WRITE is not a
+configuration variant of this connector: in WRITE mode the prefill request
+must already name the decode host, MoRI-IO handshake/notify ports, and DP rank
+so prefill can push KV into the decode allocation. The coordinator currently
+selects the decode endpoint only after prefill completes, so WRITE-serial needs
+a decode-preselection step that reserves a decode endpoint/rank and pins the
+later decode request to it. WRITE-parallel additionally needs concurrent
+prefill/decode dispatch and a commit/cancellation protocol for the prefill
+outcome, as the sidecar has. Neither is implemented here.
 
 The `kv-sglang` `bootstrap_port` advertised to prefill pods is set by
 `pipeline.kv_connector_params.bootstrap_port`, an optionally quoted integer in 1-65535. Any other value or
@@ -805,8 +818,8 @@ embeddings from encode pods to the prefill pod (or decode pod when no prefill st
 The KV and EC selections are independent. The exact request and response bodies for each
 phase and format are in [communication.md](communication.md).
 
-On `vllm.Inference` gRPC legs, the coordinator supports `kv-nixl`, `kv-shared-storage`,
-`kv-offloading`, `ec-nixl`, and `ec-shared-storage`. Wire helpers in
+On `vllm.Inference` gRPC legs, the coordinator supports `kv-nixl`, `kv-moriio`,
+`kv-shared-storage`, `kv-offloading`, `ec-nixl`, and `ec-shared-storage`. Wire helpers in
 [pkg/common/grpc/vllm/vllmwire](../pkg/common/grpc/vllm/vllmwire) drop client
 `kv_transfer_params` and `ec_transfer_params` and preserve `cache_salt` and
 `bypass_prefix_cache`. Both `encode` and `prefill` call unary `Generate` with
@@ -1155,7 +1168,7 @@ connector. They must agree with the connector configured on the vLLM pods.
 
 | Key | Values | Default |
 | :---- | :---- | :---- |
-| `kv_connector` | `kv-nixl`, `kv-shared-storage`, `kv-sglang`, `kv-offloading`, `kv-none` | `kv-shared-storage` |
+| `kv_connector` | `kv-nixl`, `kv-moriio`, `kv-shared-storage`, `kv-sglang`, `kv-offloading`, `kv-none` | `kv-shared-storage` |
 | `kv_connector_params.bootstrap_port` | 1-65535, `kv-sglang` only | `SGLANG_BOOTSTRAP_PORT`, then 8998 |
 | `ec_connector` | `ec-nixl`, `ec-shared-storage` | `ec-shared-storage` |
 
