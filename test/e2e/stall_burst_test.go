@@ -19,6 +19,7 @@ package e2e
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -84,15 +85,16 @@ func stallBurstSend(n, maxTokens int, prompt func(i int) string) func() int {
 var _ = ginkgo.Describe("Stall and burst with a small engine queue", ginkgo.Ordered, testWrapper(func() {
 	ginkgo.BeforeEach(func() {
 		createModelServersFromKustomize(epdDeploymentDir, map[string]string{
-			"${VLLM_REPLICA_COUNT_D}": fmt.Sprint(stallBurstReplicas),
+			"${VLLM_REPLICA_COUNT_D}": strconv.Itoa(stallBurstReplicas),
 			"${VLLM_SIM_MODE}":        "random",
 			"${VLLM_EXTRA_ARGS_D}": testutils.VLLMExtraArgs(testutils.VLLMStrictArg,
 				"--max-num-seqs=8", "--max-waiting-queue-length=10", "--max-model-len=131072",
 				"--time-to-first-token=500ms", "--inter-token-latency=60ms"),
 		})
 		standalone.Create(standaloneConfig(), stallBurstConfig, 1, 8000)
-		// Wait until the router serves requests.
-		runCompletion(simplePrompt, simModelName)
+		// Check that the router serves requests. Random mode does not echo the
+		// prompt, so runCompletion does not fit here.
+		gomega.Expect(stallBurstSend(1, 1, func(int) string { return simplePrompt })()).To(gomega.BeZero())
 	})
 
 	ginkgo.It("should have no engine rejections when the burst follows a busy period", func() {
