@@ -18,6 +18,7 @@ package steps
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -237,7 +238,7 @@ func TestNewStep_UnknownParams(t *testing.T) {
 		DecodeStepName:            NewDecodeStep,
 		OmniStageStepName:         NewOmniStageStep,
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(strings.ReplaceAll(name, "-", "_"), func(t *testing.T) {
 			_, err := newStep(gateway.New(config.GatewayConfig{}), map[string]any{
 				"timeouts":       "5s",
 				"allowed_domain": []any{"example.com"},
