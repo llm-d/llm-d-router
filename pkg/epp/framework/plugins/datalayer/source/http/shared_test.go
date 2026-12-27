@@ -107,8 +107,9 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-// useFakeClock makes s read clock. The sweep timer runs on real time and never
-// sees an entry of clock expire, so it is stopped when the test ends.
+// useFakeClock makes s read clock. At the end of the test it stops the sweep
+// timer and empties the cache, so a sweep that is already running cannot start
+// another timer.
 func useFakeClock(t *testing.T, s *sharedScrape, clock *fakeClock) {
 	s.now = clock.Now
 	t.Cleanup(func() {
