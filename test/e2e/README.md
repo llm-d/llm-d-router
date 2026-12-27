@@ -35,6 +35,28 @@ K8S_CONTEXT=kind-helm-reload EPP_IMAGE=localhost/epp:reload \
   test/scripts/test-helm-config-reload.sh
 ```
 
+## Envoy sidecar SIGSTOP recovery test
+
+The fault-injection test installs the standalone chart with one EPP replica and
+suspends the Envoy sidecar with `SIGSTOP` while sending requests. A suspended
+process keeps its container running, so the kubelet sees a healthy container and
+only the liveness probe observes the stall. The test asserts that the probe
+restarts the container, that the probe carries
+`terminationGracePeriodSeconds: 10`, and that traffic recovers, and it reports
+how many requests the probe window dropped.
+
+The Envoy image is distroless and carries no shell, so the signal comes from an
+ephemeral container that shares the sidecar's process namespace.
+
+Run the script from the repository root with Helm, kubectl, and curl available.
+Use a disposable kind cluster with a tagged EPP image built from this checkout
+and loaded into the cluster. The script creates and deletes a test namespace.
+
+```sh
+K8S_CONTEXT=kind-envoy-sigstop EPP_IMAGE=localhost/epp:sigstop \
+  test/scripts/test-envoy-sigstop-recovery.sh
+```
+
 ## Prerequisites
 
 - Docker or Podman to run the builder container, which includes Go, kubectl, Kind, and Helm.
