@@ -76,7 +76,6 @@ const bandInitRetryInterval = time.Second
 type bandInitFailure struct {
 	err     error
 	retryAt time.Time
-	logged  bool
 }
 
 // priorityBandState tracks the lifecycle state for a dynamically provisioned priority band.
@@ -215,6 +214,7 @@ func NewFlowRegistry(config *Config, logger logr.Logger, opts ...RegistryOption)
 
 	for prio, bandConfig := range cfg.PriorityBands {
 		fr.initialPriorities[prio] = struct{}{}
+		// Unguarded so a FairnessPolicy.NewState panic in a configured band fails startup.
 		fr.initPriorityBand(bandConfig, bandConfig.FairnessPolicy.NewState(context.Background()))
 	}
 
@@ -416,10 +416,12 @@ func (fr *FlowRegistry) ensureFlowInfrastructure(key flowcontrol.FlowKey) error 
 	)
 	if err != nil {
 		if _, desired := fr.desiredPriorities[key.Priority]; desired {
-			if fail, failed := fr.bandInitFailures[key.Priority]; failed && fail.err != nil && fr.clock.Now().Before(fail.retryAt) {
-				cachedErr = fail.err
-			} else {
-				shouldRetry = true
+			if fail, failed := fr.bandInitFailures[key.Priority]; failed {
+				if fr.clock.Now().Before(fail.retryAt) {
+					cachedErr = fail.err
+				} else {
+					shouldRetry = true
+				}
 			}
 		}
 	}
@@ -457,66 +459,57 @@ func (fr *FlowRegistry) retryDesiredBandProvisioning(
 		fr.mu.Unlock()
 		return nil, nil, err
 	}
+	fail, failed := fr.bandInitFailures[key.Priority]
+	if !failed {
+		fr.mu.Unlock()
+		return nil, nil, err
+	}
 	now := fr.clock.Now()
-	fail := fr.bandInitFailures[key.Priority]
-	if fail.err != nil && now.Before(fail.retryAt) {
+	if now.Before(fail.retryAt) {
 		fr.mu.Unlock()
 		return nil, nil, fail.err
 	}
-	if fr.bandInitFailures == nil {
-		fr.bandInitFailures = make(map[int]bandInitFailure)
-	}
-	captureStack := !fail.logged
+	// ApplyDesiredPriorities already logged the initial panic when creating fail, so request-path
+	// retries skip stack capture and logging while reserving the next backoff window under fr.mu.
 	fail.retryAt = now.Add(bandInitRetryInterval)
 	fr.bandInitFailures[key.Priority] = fail
 	newBand := *fr.config.bandTemplate(key.Priority)
 	newBand.Priority = key.Priority
 	fr.mu.Unlock()
 
-	policyState, panicLog, provErr := callFairnessNewState(newBand.FairnessPolicy, captureStack)
+	policyState, _, provErr := callFairnessNewState(newBand.FairnessPolicy, false)
 	if provErr != nil {
-		shouldLog := false
 		fr.mu.Lock()
 		if _, stillDesired := fr.desiredPriorities[key.Priority]; stillDesired {
 			if _, exists := fr.config.PriorityBands[key.Priority]; !exists {
-				shouldLog = fr.recordBandInitFailureLocked(key.Priority, provErr, fr.clock.Now())
+				fr.recordBandInitFailureLocked(key.Priority, provErr, fr.clock.Now())
 			}
 		}
 		fr.mu.Unlock()
-		if shouldLog && panicLog.r != nil {
-			policyguard.Log(fr.logger, panicLog.r, contracts.FairnessPolicyExtensionPoint, panicLog.name, panicLog.stack)
-		}
 		return nil, nil, provErr
 	}
 
 	fr.mu.Lock()
 	if _, stillDesired := fr.desiredPriorities[key.Priority]; stillDesired {
 		if _, exists := fr.config.PriorityBands[key.Priority]; !exists {
-			fr.config.PriorityBands[key.Priority] = &newBand
-			fr.priorityBandStates.LoadOrStore(key.Priority, &priorityBandState{
-				priority: key.Priority,
-			})
-			fr.initPriorityBand(&newBand, policyState)
-			fr.logger.V(logging.DEFAULT).Info("Dynamically added priority band", "priority", key.Priority)
+			fr.publishPriorityBandLocked(&newBand, policyState)
+		} else {
+			delete(fr.bandInitFailures, key.Priority)
 		}
-		delete(fr.bandInitFailures, key.Priority)
 	}
 	policy, q, err = fr.buildFlowComponents(key)
 	fr.mu.Unlock()
 	return policy, q, err
 }
 
-func (fr *FlowRegistry) recordBandInitFailureLocked(priority int, err error, now time.Time) bool {
+func (fr *FlowRegistry) recordBandInitFailureLocked(priority int, err error, now time.Time) {
 	if fr.bandInitFailures == nil {
 		fr.bandInitFailures = make(map[int]bandInitFailure)
 	}
-	first := !fr.bandInitFailures[priority].logged
 	fr.bandInitFailures[priority] = bandInitFailure{
 		err:     err,
 		retryAt: now.Add(bandInitRetryInterval),
-		logged:  true,
 	}
-	return first
 }
 
 // provisionPriorityBandLocked provisions a new priority band. The caller must hold fr.mu and emit
@@ -528,7 +521,7 @@ func (fr *FlowRegistry) provisionPriorityBandLocked(priority int) (bandPanicLog,
 		return bandPanicLog{}, nil
 	}
 
-	alreadyLogged := fr.bandInitFailures[priority].logged
+	_, alreadyLogged := fr.bandInitFailures[priority]
 	if !alreadyLogged {
 		fr.logger.V(logging.DEFAULT).Info("Provisioning priority band from control plane", "priority", priority)
 	}
@@ -539,16 +532,9 @@ func (fr *FlowRegistry) provisionPriorityBandLocked(priority int) (bandPanicLog,
 	panicLog, err := fr.addPriorityBandLocked(priority, !alreadyLogged)
 	if err != nil {
 		delete(fr.config.PriorityBands, priority)
-		if !fr.recordBandInitFailureLocked(priority, err, fr.clock.Now()) {
-			panicLog = bandPanicLog{}
-		}
+		fr.recordBandInitFailureLocked(priority, err, fr.clock.Now())
 		return panicLog, err
 	}
-
-	fr.priorityBandStates.LoadOrStore(priority, &priorityBandState{
-		priority: priority,
-	})
-	delete(fr.bandInitFailures, priority)
 	return bandPanicLog{}, nil
 }
 

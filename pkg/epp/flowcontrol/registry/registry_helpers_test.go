@@ -672,7 +672,7 @@ func TestRegistry_Concurrency_MixedWorkload(t *testing.T) {
 }
 
 // TestRegistry_Concurrency_AllOrderedPriorityLevels_RaceSafety verifies that AllOrderedPriorityLevels() is safe to call
-// concurrently with addPriorityBand() and deletePriorityBand(). This test is designed to trigger the Go race detector
+// concurrently with addPriorityBandLocked() and deletePriorityBand(). This test is designed to trigger the Go race detector
 // if the implementation returns the internal slice without proper synchronization.
 func TestRegistry_Concurrency_AllOrderedPriorityLevels_RaceSafety(t *testing.T) {
 	t.Parallel()

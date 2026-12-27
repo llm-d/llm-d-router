@@ -21,36 +21,61 @@ import (
 	"fmt"
 	"runtime/debug"
 
+	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
-const responderExtensionPoint = "Responder"
+const (
+	responderExtensionPoint = "Responder"
+	readinessExtensionPoint = "ReadinessChecker"
+)
 
 func recordEnginePluginPanic(ctx context.Context, r any, extensionPoint string, plg fwkplugin.Plugin, logged *bool) fwkplugin.TypedName {
 	name := plg.TypedName()
+	recordEnginePluginPanicWithLogger(log.FromContext(ctx), r, extensionPoint, name, logged)
+	return name
+}
+
+func recordEnginePluginPanicWithLogger(logger logr.Logger, r any, extensionPoint string, name fwkplugin.TypedName, logged *bool) {
 	metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
 	if logged == nil || !*logged {
 		if logged != nil {
 			*logged = true
 		}
-		log.FromContext(ctx).Error(fmt.Errorf("%v", r), "Plugin panicked",
+		logger.Error(fmt.Errorf("%v", r), "Plugin panicked",
 			"extensionPoint", extensionPoint, "plugin", name, "stack", string(debug.Stack()))
 	}
-	return name
 }
 
-func enginePluginPanicError(extensionPoint string, name fwkplugin.TypedName) errcommon.Error {
-	return errcommon.Error{
-		Code: errcommon.Internal,
-		Msg:  fmt.Sprintf("%s plugin %s panicked", extensionPoint, name),
-	}
+func callCheckReady(logger logr.Logger, checker fwkplugin.ReadinessChecker) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			name := checker.TypedName()
+			recordEnginePluginPanicWithLogger(logger, r, readinessExtensionPoint, name, nil)
+			err = requestcontrol.PluginPanicError(readinessExtensionPoint, name)
+		}
+	}()
+	return checker.CheckReady()
+}
+
+func callSupporterClaims(logger logr.Logger, supporter AppProtocolSupporter) (claims fwkrh.Claims, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			name := fwkplugin.TypedName{Type: "parser", Name: "unknown"}
+			if plg, isPlugin := supporter.(fwkplugin.Plugin); isPlugin {
+				name = plg.TypedName()
+			}
+			recordEnginePluginPanicWithLogger(logger, r, fwkrh.RequestParsingExtensionPoint, name, nil)
+		}
+	}()
+	return supporter.Claims(), true
 }
 
 func callResponder(
@@ -62,7 +87,7 @@ func callResponder(
 	defer func() {
 		if r := recover(); r != nil {
 			name := recordEnginePluginPanic(ctx, r, responderExtensionPoint, responder, nil)
-			err = enginePluginPanicError(responderExtensionPoint, name)
+			err = requestcontrol.PluginPanicError(responderExtensionPoint, name)
 		}
 	}()
 	return responder.Respond(ctx, reqLine, endpoints)
@@ -78,7 +103,7 @@ func callParseRequest(
 		if r := recover(); r != nil {
 			name := recordEnginePluginPanic(ctx, r, fwkrh.RequestParsingExtensionPoint, parser, nil)
 			panicked = true
-			err = enginePluginPanicError(fwkrh.RequestParsingExtensionPoint, name)
+			err = requestcontrol.PluginPanicError(fwkrh.RequestParsingExtensionPoint, name)
 		}
 	}()
 	result, err = parser.ParseRequest(ctx, body, headers)

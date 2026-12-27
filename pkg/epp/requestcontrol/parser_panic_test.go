@@ -19,6 +19,7 @@ package requestcontrol
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -252,4 +253,48 @@ func TestDirector_OptionalParserAndTrustedHeaderPanicsFailInternal(t *testing.T)
 			assert.Equal(t, map[string]float64{wantKey: 1}, producerPanics(t))
 		})
 	}
+}
+
+type panickingTimeoutProducer struct {
+	produceCalls int
+}
+
+func (*panickingTimeoutProducer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "timeout", Name: "boom"}
+}
+func (*panickingTimeoutProducer) Produces() map[fwkplugin.DataKey]any { return nil }
+func (*panickingTimeoutProducer) Consumes() fwkplugin.DataDependencies {
+	return fwkplugin.DataDependencies{}
+}
+func (p *panickingTimeoutProducer) Produce(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	p.produceCalls++
+	return nil
+}
+func (*panickingTimeoutProducer) ProduceTimeout() time.Duration { panic("secret-timeout") }
+
+func TestDirector_DataProducerTimeoutPanicFailsInternal(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	prod := &panickingTimeoutProducer{}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{prod})
+	sched := &countingScheduler{mockScheduler: &mockScheduler{scheduleResults: singlePodSchedulingResult()}}
+	cfg := NewConfig().WithDataProducerPlugins(prod)
+	d, ctx := newSinglePodDirectorWith(t, sched, cfg)
+	reqCtx := &RequestContext{
+		Parser:          &panickingParser{},
+		Request:         &Request{ID: "req-1", Headers: map[string]string{":path": "/v1/chat/completions"}},
+		TargetModelName: "target",
+	}
+	body := &fwkrequest.InferenceRequestBody{Model: "orig", Payload: wirePayload{PayloadMap: fwkrequest.PayloadMap{}}}
+
+	_, err := d.HandleRequest(ctx, reqCtx, body)
+	var e errcommon.Error
+	require.ErrorAs(t, err, &e)
+	assert.Equal(t, errcommon.Internal, e.Code)
+	assert.Equal(t, "DataProducer plugin boom/timeout panicked", e.Msg)
+	assert.Zero(t, prod.produceCalls)
+	assert.Zero(t, sched.calls)
+	assert.Equal(t, map[string]float64{"extension_point=DataProducer,plugin_name=boom,plugin_type=timeout": 1}, producerPanics(t))
 }

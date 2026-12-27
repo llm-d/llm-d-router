@@ -61,8 +61,8 @@ const burstDrainTimeBudget = 500 * time.Microsecond
 type dispatchStepOutcome uint8
 
 const (
-	// dispatchStepBlocked indicates the pool is saturated, no band yielded an item, or a
-	// dispatch-cycle policy panicked.
+	// dispatchStepBlocked indicates the pool is saturated, no band yielded an item, or
+	// SaturationDetector.Saturation, UsageLimitPolicy.ComputeLimit, or BandSelectionPolicy.Rank panicked.
 	dispatchStepBlocked dispatchStepOutcome = iota
 	// dispatchStepProgressed indicates an already-finalized (zombie) or concurrently swept head
 	// item was cleared without dispatching, so the band may still hold live items behind it.
@@ -701,7 +701,14 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	}()
 
 	saturation := -1.0
-	unavailable := len(pool) == 0
+	unavailable := len(pool) == 0 ||
+		(len(prefill) == 0 && slices.Contains(p.requiredStages, flowcontrol.SaturationStagePrefill)) ||
+		(len(decode) == 0 && slices.Contains(p.requiredStages, flowcontrol.SaturationStageDecode))
+	// Update regime before Saturation runs so a panic on an empty pool or missing required stage
+	// does not keep p.regime stale. Run is the sole writer, so load and store cannot interleave.
+	if unavailable != p.regime.Load().empty {
+		p.regime.Store(&regimeSample{empty: unavailable, since: p.clock.Now()})
+	}
 	for _, part := range []struct {
 		name      string
 		endpoints []fwkdl.Endpoint
@@ -717,7 +724,6 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			metrics.DeleteFlowControlStaleEndpointsStage(part.name)
 			if len(pool) > 0 && slices.Contains(p.requiredStages, part.name) {
 				// The other stage cannot serve requests alone, so gate dispatch as an empty pool does.
-				unavailable = true
 				saturation = max(saturation, 1.0)
 			}
 			continue
@@ -745,11 +751,6 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		metrics.DeleteFlowControlStaleEndpointsStage("")
 	}
 	p.panickedPolicies &^= panicBitSaturation
-
-	// Run is the sole writer, so the load and the store cannot interleave with another write.
-	if unavailable != p.regime.Load().empty {
-		p.regime.Store(&regimeSample{empty: unavailable, since: p.clock.Now()})
-	}
 
 	metrics.RecordFlowControlPoolSaturation(p.poolName, "effective", saturation)
 

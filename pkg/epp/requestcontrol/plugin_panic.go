@@ -35,11 +35,17 @@ import (
 // is an optional method of other hooks and no extension point of its own.
 const requestAbandonedExtensionPoint = "RequestAbandoned"
 
+// PluginPanicError returns the client-facing internal error for a recovered
+// plugin panic without including the raw panic value.
+func PluginPanicError(extensionPoint string, name fwkplugin.TypedName) errcommon.Error {
+	return errcommon.Error{Code: errcommon.Internal, Msg: fmt.Sprintf("%s plugin %s panicked", extensionPoint, name)}
+}
+
 // recoverHook is deferred around one plugin hook call. A panic in the hook is
-// logged with its stack and counted in plugin_panics_total. A hook that decides
-// on the request passes err, which then fails the request: to skip the plugin
-// would let through what it might have rejected. A hook that has no error to
-// return passes nil, and the request goes on.
+// logged with its stack and counted in plugin_panics_total. Pass err when the
+// request depends on the hook's result, even when the hook has no error return.
+// A panic then fails the request instead of skipping the hook. Pass nil for
+// observation and cleanup hooks so the request continues.
 func recoverHook(ctx context.Context, extensionPoint string, plugin fwkplugin.Plugin, err *error) {
 	r := recover()
 	if r == nil {
@@ -49,7 +55,7 @@ func recoverHook(ctx context.Context, extensionPoint string, plugin fwkplugin.Pl
 	metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
 	logPluginPanic(ctx, r, extensionPoint, name)
 	if err != nil {
-		*err = errcommon.Error{Code: errcommon.Internal, Msg: fmt.Sprintf("%s plugin %s panicked", extensionPoint, name)}
+		*err = PluginPanicError(extensionPoint, name)
 	}
 }
 

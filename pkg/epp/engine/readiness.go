@@ -23,6 +23,7 @@ import (
 	"slices"
 
 	"github.com/go-logr/logr"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -57,11 +58,15 @@ func PluginReadinessCheckers(plugins []fwkplugin.Plugin) []fwkplugin.ReadinessCh
 
 // CheckPluginReadiness returns the first readiness error from checkers.
 func CheckPluginReadiness(checkers []fwkplugin.ReadinessChecker) error {
+	return checkPluginReadiness(log.Log, checkers)
+}
+
+func checkPluginReadiness(logger logr.Logger, checkers []fwkplugin.ReadinessChecker) error {
 	for _, checker := range checkers {
 		if checker == nil {
 			continue
 		}
-		if err := checker.CheckReady(); err != nil {
+		if err := callCheckReady(logger, checker); err != nil {
 			return fmt.Errorf("plugin %s is not ready: %w", checker.TypedName(), err)
 		}
 	}
@@ -89,7 +94,11 @@ func CheckProtocolSupport(logger logr.Logger, ds Datastore, supporters []AppProt
 		if supporter == nil {
 			continue
 		}
-		supported := supporter.Claims().Protocols
+		claims, ok := callSupporterClaims(logger, supporter)
+		if !ok {
+			return false
+		}
+		supported := claims.Protocols
 		if len(supported) == 0 {
 			continue
 		}
@@ -137,7 +146,7 @@ func EndpointsAPIReady(ds datastore.Datastore, disc fwkdl.EndpointDiscovery, con
 	if !configuredDiscovery {
 		return ds.PoolHasSynced
 	}
-	return func() bool { return DiscoveryReadiness{EndpointDiscovery: disc}.CheckReady() == nil }
+	return func() bool { return callCheckReady(log.Log, DiscoveryReadiness{EndpointDiscovery: disc}) == nil }
 }
 
 // CheckLiveness checks the engine's pool sync, required request-handling
@@ -166,5 +175,5 @@ func (e *Engine) Ready() error {
 	if err := e.CheckLiveness(); err != nil {
 		return err
 	}
-	return CheckPluginReadiness(e.readinessCheckers)
+	return checkPluginReadiness(e.logger, e.readinessCheckers)
 }

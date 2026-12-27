@@ -1772,7 +1772,11 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 			markMissing(p)
 			continue
 		}
-		if err := dataProducerPluginsWithTimeout(ctx, logger, extensionPoint, producerTimeout(p), &scopeBuf, []fwkrh.DataProducer{p}, request, endpoints); err != nil {
+		timeout, err := callProducerTimeout(ctx, extensionPoint, p)
+		if err != nil {
+			return err
+		}
+		if err := dataProducerPluginsWithTimeout(ctx, logger, extensionPoint, timeout, &scopeBuf, []fwkrh.DataProducer{p}, request, endpoints); err != nil {
 			var panicked *producerPanicError
 			if errors.As(err, &panicked) {
 				return err

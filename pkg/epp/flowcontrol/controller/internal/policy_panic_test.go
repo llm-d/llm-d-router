@@ -208,7 +208,32 @@ func TestProcessor_DispatchPolicyPanicIsolation(t *testing.T) {
 		require.NoError(t, q.Add(h.newTestItem("req-1", key, time.Minute)))
 
 		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), nil, h.clock.Now()))
+		assert.True(t, h.processor.queued, "queued stays true so the dispatch timer stays active")
+		assert.True(t, h.processor.regime.Load().empty, "empty pool updates regime even when Saturation panics")
 		assert.Equal(t, 1, q.Len())
+
+		ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{}, nil)
+		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), []fwkdl.Endpoint{ep}, h.clock.Now()))
+		assert.False(t, h.processor.regime.Load().empty, "repopulated pool clears empty regime even when Saturation panics")
+		assert.Equal(t, map[string]float64{"SaturationDetector:sat/boom": 2}, gatherPluginPanics(t))
+	})
+
+	t.Run("saturation_missing_required_stage_panic_marks_regime_empty", func(t *testing.T) {
+		resetPanicMetrics(t)
+		det := &panicDetector{
+			name:           detName,
+			requiredStages: []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode},
+			saturationFn:   func(context.Context, []fwkdl.Endpoint) float64 { panic("prefill boom") },
+		}
+		h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+		h.processor.saturationDetector = det
+		h.processor.requiredStages = det.requiredStages
+		pool := []fwkdl.Endpoint{
+			fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Labels: map[string]string{bylabel.RoleLabel: bylabel.RolePrefill}}, nil),
+		}
+
+		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), pool, h.clock.Now()))
+		assert.True(t, h.processor.regime.Load().empty, "missing required decode stage marks regime empty even when prefill panics")
 		assert.Equal(t, map[string]float64{"SaturationDetector:sat/boom": 1}, gatherPluginPanics(t))
 	})
 
@@ -226,6 +251,8 @@ func TestProcessor_DispatchPolicyPanicIsolation(t *testing.T) {
 			},
 		}
 		h := newTestHarness(t, time.Hour, withSaturationDetector(det))
+		logs := &strings.Builder{}
+		h.processor.logger = logutil.NewTestLoggerWithWriter(logs)
 		h.processor.saturationDetector = det
 		dynReg := &dynamicCapacityRegistry{FlowRegistry: h.processor.registry}
 		h.processor.registry = dynReg
@@ -235,9 +262,19 @@ func TestProcessor_DispatchPolicyPanicIsolation(t *testing.T) {
 
 		shouldPanic = true
 		h.processor.recordPoolCapacity(nil)
+		h.processor.recordPoolCapacity(nil)
 		assert.Equal(t, 1, dynReg.calls, "must not overwrite capacity after panic")
 		assert.Equal(t, uint64(42), dynReg.total)
-		assert.Equal(t, map[string]float64{"SaturationDetector:sat/boom": 1}, gatherPluginPanics(t))
+		assert.Equal(t, 1, strings.Count(logs.String(), "Plugin panicked"), "logs once until a healthy capacity call")
+
+		shouldPanic = false
+		h.processor.recordPoolCapacity(nil)
+		assert.Equal(t, 2, dynReg.calls)
+
+		shouldPanic = true
+		h.processor.recordPoolCapacity(nil)
+		assert.Equal(t, 2, strings.Count(logs.String(), "Plugin panicked"), "logs again after a healthy capacity call")
+		assert.Equal(t, map[string]float64{"SaturationDetector:sat/boom": 3}, gatherPluginPanics(t))
 	})
 
 	t.Run("usage_limit_panic_blocks_cycle", func(t *testing.T) {
@@ -290,11 +327,24 @@ func TestProcessor_DispatchPolicyPanicIsolation(t *testing.T) {
 		assert.Equal(t, 2, strings.Count(logs.String(), "Plugin panicked"))
 
 		require.NoError(t, q.Add(h.newTestItem("req-2", key, time.Minute)))
+		assert.Equal(t, dispatchStepDispatched, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
+		assert.Equal(t, 2, strings.Count(logs.String(), "Plugin panicked"), "logs once until a healthy RecordDispatch call")
+
+		bs.panicRecord = false
+		require.NoError(t, q.Add(h.newTestItem("req-3", key, time.Minute)))
+		assert.Equal(t, dispatchStepDispatched, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
+
+		bs.panicRecord = true
+		require.NoError(t, q.Add(h.newTestItem("req-4", key, time.Minute)))
+		assert.Equal(t, dispatchStepDispatched, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
+		assert.Equal(t, 3, strings.Count(logs.String(), "Plugin panicked"), "logs again after a healthy RecordDispatch call")
+
+		require.NoError(t, q.Add(h.newTestItem("req-5", key, time.Minute)))
 		bs.panicRank = true
 		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
 		assert.Equal(t, 1, q.Len())
-		assert.Equal(t, 3, strings.Count(logs.String(), "Plugin panicked"), "logs again after a healthy rank call")
-		assert.Equal(t, map[string]float64{"BandSelectionPolicy:band/boom": 4}, gatherPluginPanics(t))
+		assert.Equal(t, 4, strings.Count(logs.String(), "Plugin panicked"), "logs again after a healthy rank call")
+		assert.Equal(t, map[string]float64{"BandSelectionPolicy:band/boom": 6}, gatherPluginPanics(t))
 	})
 
 	t.Run("fairness_and_global_strict_ordering_panic_skips_band_and_dispatches_lower_band", func(t *testing.T) {
@@ -382,6 +432,7 @@ func TestProcessor_DispatchPolicyPanicIsolation(t *testing.T) {
 		assert.False(t, dispatched)
 		assert.Equal(t, []string{"req-1"}, released, "releases any partial composite reservation")
 		assert.Empty(t, reserved)
+		assert.Equal(t, uint64(1), h.processor.dropCounts[types.QueueOutcomeEvictedOther].Load())
 		require.NotNil(t, item.FinalState())
 		assert.Equal(t, types.QueueOutcomeEvictedOther, item.FinalState().Outcome)
 		assert.ErrorIs(t, item.FinalState().Err, types.ErrEvicted)

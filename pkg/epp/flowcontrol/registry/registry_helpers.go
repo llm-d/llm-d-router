@@ -150,6 +150,18 @@ func callFairnessNewState(policy flowcontrol.FairnessPolicy, captureStack bool) 
 	return policy.NewState(context.Background()), bandPanicLog{}, nil
 }
 
+// publishPriorityBandLocked records a dynamically created priority band, its lifecycle state, and
+// its runtime state, clearing any tracked initialization failure. The caller MUST hold fr.mu for writing.
+func (fr *FlowRegistry) publishPriorityBandLocked(band *PriorityBandConfig, policyState any) {
+	fr.config.PriorityBands[band.Priority] = band
+	fr.priorityBandStates.LoadOrStore(band.Priority, &priorityBandState{
+		priority: band.Priority,
+	})
+	fr.initPriorityBand(band, policyState)
+	delete(fr.bandInitFailures, band.Priority)
+	fr.logger.V(logging.DEFAULT).Info("Dynamically added priority band", "priority", band.Priority)
+}
+
 // addPriorityBandLocked dynamically provisions a new priority band from fr.config,
 // which the caller must already have populated. The caller MUST hold fr.mu for writing
 // and emit any returned bandPanicLog (when r is non-nil) after releasing it.
@@ -164,8 +176,7 @@ func (fr *FlowRegistry) addPriorityBandLocked(priority int, captureStack bool) (
 	if err != nil {
 		return panicLog, err
 	}
-	fr.initPriorityBand(bandConfig, policyState)
-	fr.logger.V(logging.DEFAULT).Info("Dynamically added priority band", "priority", priority)
+	fr.publishPriorityBandLocked(bandConfig, policyState)
 	return bandPanicLog{}, nil
 }
 

@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"runtime/debug"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -74,26 +73,36 @@ type producerPanicError struct {
 
 func (e *producerPanicError) Error() string { return e.err.Error() }
 
+func recordProducerPanic(ctx context.Context, r any, extensionPoint string, p fwkrh.DataProducer) error {
+	name := p.TypedName()
+	metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
+	logPluginPanic(ctx, r, extensionPoint, name)
+	return &producerPanicError{err: PluginPanicError(extensionPoint, name)}
+}
+
 // produce calls p.Produce. A panic is logged with its stack, counted in
 // plugin_panics_total and returned as a *producerPanicError, which does not
 // carry the panic value because the client gets its message.
 func produce(ctx context.Context, extensionPoint string, p fwkrh.DataProducer,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (err error) {
 	defer func() {
-		r := recover()
-		if r == nil {
-			return
+		if r := recover(); r != nil {
+			err = recordProducerPanic(ctx, r, extensionPoint, p)
 		}
-		name := p.TypedName()
-		metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
-		log.FromContext(ctx).Error(fmt.Errorf("%v", r), "Plugin panicked",
-			"extensionPoint", extensionPoint, "plugin", name, "stack", string(debug.Stack()))
-		err = &producerPanicError{err: errcommon.Error{
-			Code: errcommon.Internal,
-			Msg:  fmt.Sprintf("%s plugin %s panicked", extensionPoint, name),
-		}}
 	}()
 	return p.Produce(ctx, request, endpoints)
+}
+
+func callProducerTimeout(ctx context.Context, extensionPoint string, p fwkrh.DataProducer) (timeout time.Duration, err error) {
+	if _, ok := p.(fwkrh.TimeoutAwareProducer); !ok {
+		return dataProducerTimeout, nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = recordProducerPanic(ctx, r, extensionPoint, p)
+		}
+	}()
+	return producerTimeout(p), nil
 }
 
 // producerTimeout returns the producer's declared timeout when it implements
