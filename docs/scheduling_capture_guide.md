@@ -36,6 +36,8 @@ curl -sN -H "Authorization: Bearer $TOKEN" "$METRICS/debug/capture/records" > ca
 curl -s -H "Authorization: Bearer $TOKEN" "$METRICS/debug/capture/status" | jq
 ```
 
+If your plugins read a prefix producer other than `approx-prefix-cache-producer`, name it in the start call, for example with `&prefixMatchInfoProducerName=precise-prefix-cache-producer`. If no producer has the name, the records hold no prediction, and step 5 has nothing to count.
+
 The second command returns when the capture is over. It is complete when the status says `"stopReason": "duration"` and `"dropped": 0`:
 
 ```json
@@ -58,7 +60,7 @@ The second command returns when the capture is over. It is complete when the sta
 }
 ```
 
-Three things distort the analysis:
+Sources of error:
 
 - **Sampling.** Leave `sampleRate` at 1, and choose a shorter `duration` if a capture stops at `maxBytes`. A sample misses requests that filled the cache. From a capture with 90.9% ideal reuse, a tenth of the records gives 74.2%.
 - **A short capture.** The replay starts with empty caches, and the engines don't. When the observed rates are above the ideal, the capture was too short. The last 100 of 1362 records give 75.4% ideal and 91.0% observed, the last 900 give 89.8% and 91.9%.
@@ -76,7 +78,7 @@ curl -s "$POD_IP:8000/metrics" | grep '^vllm:cache_config_info'
 vllm:cache_config_info{block_size="64",cache_dtype="auto",num_cpu_blocks="0",num_gpu_blocks="1000"} 1
 ```
 
-That is `num_gpu_blocks` × `block_size` = 64,000 tokens, or 1000 blocks of 64 tokens. With four pods, the fleet has 4000.
+That is 1000 blocks of 64 tokens in one pod, and 4000 in a fleet of four. If `block_size` differs from the capture's `blockSize`, convert first: 4000 blocks of 16 tokens are 1000 blocks of 64.
 
 ## 4. Find the largest drop
 
@@ -129,16 +131,20 @@ If the capture holds more than one scheduling profile, such as `prefill` and `de
 The [`prefix-based-pd-decider`](disaggregation.md#prefix-based-pd-decider) sends a request to a prefill endpoint when at least `nonCachedTokens` of its prompt tokens are not cached on the decode endpoint. The decode records of a capture show how many requests that is for each value, and how much of the prompt work they carry:
 
 ```shell
-jq -rs '
-  [.[] | select(.profile == "decode")
-       | (.blockHashes | length) * .blockSize - (.predictedCachedTokens // 0)] as $uncached
+jq -rs --argjson promptTokens 0 '
+  [.[] | select(.profile == "decode" and .predictedCachedTokens != null)
+       | ((.blockHashes | length) * .blockSize) as $prompt
+       | {$prompt, uncached: ($prompt - .predictedCachedTokens)}] as $all
+  | if $all == [] then error("no decode record has predicted cached tokens") else . end
   | ["nonCachedTokens", "requests", "uncached tokens"],
     (256, 512, 1024, 2048, 4096 | . as $n
-      | [$uncached[] | select(. >= $n)] as $remote
-      | [$n, "\(100 * ($remote | length) / ($uncached | length) | round)%",
-             "\(100 * ($remote | add // 0) / ($uncached | add) | round)%"])
+      | [$all[] | select(.prompt >= $promptTokens and .uncached >= $n) | .uncached] as $remote
+      | [$n, "\(100 * ($remote | length) / ($all | length) | round)%",
+             "\(100 * ($remote | add // 0) / ([$all[].uncached] | add) | round)%"])
   | @tsv' capture.ndjson
 ```
+
+If the decider sets `promptTokens`, put the same value into the first line: it keeps shorter prompts on the decode endpoint.
 
 ```text
 nonCachedTokens	requests	uncached tokens
