@@ -2087,6 +2087,11 @@ func TestDetector_Filter_EngineLimit(t *testing.T) {
 		{name: "equal", params: apiConfig{MaxConcurrency: ptr.To[int64](9)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5)},
 		{name: "above_with_headroom", params: apiConfig{MaxConcurrency: ptr.To[int64](8), Headroom: ptr.To(0.25)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{"ns/small 10 4+5"}},
 		{name: "no_queue", params: apiConfig{MaxConcurrency: ptr.To[int64](5)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](0), want: []string{"ns/small 5 4+0"}},
+		{name: "accepts_nothing", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](0), queueCap: ptr.To[int64](0), want: []string{"ns/small 13 0+0"}},
+		{name: "negative_running_requests", params: apiConfig{MaxConcurrency: ptr.To[int64](math.MaxInt64)}, maxNumSeqs: ptr.To[int64](-1), queueCap: ptr.To[int64](5)},
+		{name: "negative_queue_cap", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](-1)},
+		{name: "shares_overflow", params: apiConfig{MaxConcurrency: ptr.To[int64](math.MaxInt64), DynamicBudget: ptr.To(true), ExpectedReplicas: ptr.To(2)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{fmt.Sprintf("ns/small %d 4+5", int64(math.MaxInt64))}},
+		{name: "headroom_overflow", params: apiConfig{MaxConcurrency: ptr.To[int64](13), Headroom: ptr.To(1e300)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{fmt.Sprintf("ns/small %d 4+5", int64(math.MaxInt64))}},
 		{name: "running_requests_unknown", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, queueCap: ptr.To[int64](5)},
 		{name: "override", params: apiConfig{MaxConcurrency: ptr.To[int64](13), EndpointOverrides: []apiEndpointOverride{{
 			LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"pod": "small"}}, MaxConcurrency: ptr.To[int64](6),

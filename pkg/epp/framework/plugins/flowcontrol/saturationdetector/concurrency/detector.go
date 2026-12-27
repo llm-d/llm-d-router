@@ -93,7 +93,8 @@ type detector struct {
 	// warnedConfigFallback records that the built-in-default fallback has already been
 	// logged, so the warning is emitted once per detector.
 	warnedConfigFallback atomic.Bool
-	// warnedEngineLimit is the lowest engine limit that warnEngineLimit has logged, or zero.
+	// warnedEngineLimit is one more than the lowest engine limit that warnEngineLimit has logged, or
+	// zero when it has logged none. An engine that accepts no request is recorded as one.
 	warnedEngineLimit atomic.Int64
 
 	// The fields below serve dynamicBudget; see budget.go.
@@ -272,17 +273,28 @@ func (d *detector) warnEngineLimit(meta *datalayer.EndpointMetadata, engine *att
 	if d.config.mode == modeTokens || meta == nil || engine.MaxNumSeqs == nil || engine.MaxQueuedRequests == nil {
 		return
 	}
-	limit := burstLimit(share, d.config.headroom) * int64(replicas)
+	if *engine.MaxNumSeqs < 0 || *engine.MaxQueuedRequests < 0 {
+		return
+	}
+	limit := burstLimit(share, d.config.headroom)
+	// A large share or headroom takes burstLimit past the range of int64, where the conversion of
+	// the float can turn negative.
+	if (share > 0 && limit <= 0) || limit > math.MaxInt64/int64(replicas) {
+		limit = math.MaxInt64
+	} else {
+		limit *= int64(replicas)
+	}
 	if limit-*engine.MaxNumSeqs <= *engine.MaxQueuedRequests {
 		return
 	}
-	accepts := *engine.MaxNumSeqs + *engine.MaxQueuedRequests
+	// The engine accepts fewer requests than limit, so the sum cannot overflow.
+	recorded := *engine.MaxNumSeqs + *engine.MaxQueuedRequests + 1
 	for {
 		warned := d.warnedEngineLimit.Load()
-		if warned != 0 && warned <= accepts {
+		if warned != 0 && warned <= recorded {
 			return
 		}
-		if d.warnedEngineLimit.CompareAndSwap(warned, accepts) {
+		if d.warnedEngineLimit.CompareAndSwap(warned, recorded) {
 			break
 		}
 	}
