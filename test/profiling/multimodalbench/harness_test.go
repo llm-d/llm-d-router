@@ -17,7 +17,8 @@ limitations under the License.
 // Package multimodalbench compares Coordinator + ext_proc against linked
 // in-process proxy routing (pkg/epp/proxy) on large multimodal payloads
 // (1 MiB, 16 MiB, and 64 MiB), reporting TTFT, process CPU, allocations,
-// and the live heap while a request is in flight.
+// and the live heap while a request is in flight. It also compares them on
+// concurrent chat requests with a long streamed response.
 package multimodalbench
 
 import (
@@ -82,6 +83,17 @@ const (
 	benchMemoryLimit    = 1 << 30
 	benchBodyTimeout    = 30 * time.Second
 	benchRequestTimeout = 60 * time.Second
+
+	contentChunkInterval = 2 * time.Millisecond
+)
+
+// The SSE frames the mock worker streams for a decode request: contentChunks
+// copies of sseChunk1, then the usage frame sseChunk2, then sseDone. They are
+// at package scope so TestStreamedChatTopologies can assert the exact body.
+const (
+	sseChunk1 = "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"" + benchModelName + "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n"
+	sseChunk2 = "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"" + benchModelName + "\",\"choices\":[],\"usage\":{\"prompt_tokens\":1024,\"completion_tokens\":4,\"total_tokens\":1028}}\n\n"
+	sseDone   = "data: [DONE]\n\n"
 )
 
 type topologyKind string
@@ -94,10 +106,13 @@ const (
 type routingMode string
 
 const (
-	modePassthrough routingMode = "passthrough"
-	modeDecode      routingMode = "decode"
-	modeDisaggPD    routingMode = "disagg_pd"
+	modePassthrough  routingMode = "passthrough"
+	modeDecode       routingMode = "decode"
+	modeDisaggPD     routingMode = "disagg_pd"
+	modeRenderDecode routingMode = "render_decode"
 )
+
+var allModes = []routingMode{modePassthrough, modeDecode, modeDisaggPD, modeRenderDecode}
 
 // buildMultimodalChatBody returns a valid OpenAI /v1/chat/completions JSON body
 // with an inline base64 image_url padded to targetBytes.
@@ -114,6 +129,15 @@ func buildMultimodalChatBody(targetBytes int) []byte {
 	}
 	buf = append(buf, suffix...)
 	return buf
+}
+
+// buildChatBody returns a valid OpenAI /v1/chat/completions JSON body with a
+// text prompt padded to targetBytes.
+func buildChatBody(targetBytes int) []byte {
+	const prefix = `{"model":"` + benchModelName + `","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"`
+	const suffix = `"}]}`
+	text := strings.Repeat("lorem ipsum ", targetBytes/len("lorem ipsum ")+1)
+	return []byte(prefix + text[:max(targetBytes-len(prefix)-len(suffix), 1)] + suffix)
 }
 
 // benchDirector routes every scheduled request to a single mock worker pod.
@@ -146,25 +170,26 @@ func (d *benchDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 	return d.pod
 }
 
-// mockWorkerStats tracks request counts and body bytes received by the worker.
-// When onBody is set, the worker calls it after it reads a request body and
-// before it answers, while the rest of the path still holds the request.
+// mockWorkerStats tracks request counts and body bytes received by the worker
+// and the mock render service.
+// When onBody is set, both call it after they read a request body and before
+// they answer, while the rest of the path still holds the request.
+// When contentChunks is set, the worker streams that many content chunks at
+// contentChunkInterval instead of one.
 type mockWorkerStats struct {
+	renderHits  atomic.Int64
 	prefillHits atomic.Int64
 	decodeHits  atomic.Int64
 	lastBytes   atomic.Int64
 	onBody      atomic.Pointer[func()]
+
+	contentChunks atomic.Int64
 }
 
 func startMockWorker(tb testing.TB) (*httptest.Server, *fwkdl.EndpointMetadata, *mockWorkerStats) {
 	tb.Helper()
 	stats := &mockWorkerStats{}
-	const (
-		prefillResp = `{"id":"cmpl-prefill","object":"chat.completion","model":"` + benchModelName + `","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":1024,"completion_tokens":1,"total_tokens":1025},"kv_transfer_params":{"remote_block_ids":[1,2,3],"remote_engine_id":"prefill-worker-1","remote_host":"127.0.0.1","remote_port":5557}}`
-		sseChunk1   = "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"" + benchModelName + "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n"
-		sseChunk2   = "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"" + benchModelName + "\",\"choices\":[],\"usage\":{\"prompt_tokens\":1024,\"completion_tokens\":4,\"total_tokens\":1028}}\n\n"
-		sseDone     = "data: [DONE]\n\n"
-	)
+	const prefillResp = `{"id":"cmpl-prefill","object":"chat.completion","model":"` + benchModelName + `","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":1024,"completion_tokens":1,"total_tokens":1025},"kv_transfer_params":{"remote_block_ids":[1,2,3],"remote_engine_id":"prefill-worker-1","remote_host":"127.0.0.1","remote_port":5557}}`
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n, err := io.Copy(io.Discard, r.Body)
@@ -190,9 +215,14 @@ func startMockWorker(tb testing.TB) (*httptest.Server, *fwkdl.EndpointMetadata, 
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
-		_, _ = io.WriteString(w, sseChunk1)
-		if flusher != nil {
-			flusher.Flush()
+		for i := range max(stats.contentChunks.Load(), 1) {
+			if i > 0 {
+				time.Sleep(contentChunkInterval)
+			}
+			_, _ = io.WriteString(w, sseChunk1)
+			if flusher != nil {
+				flusher.Flush()
+			}
 		}
 		_, _ = io.WriteString(w, sseChunk2)
 		_, _ = io.WriteString(w, sseDone)
@@ -211,6 +241,28 @@ func startMockWorker(tb testing.TB) (*httptest.Server, *fwkdl.EndpointMetadata, 
 		Port:    port,
 	}
 	return srv, pod, stats
+}
+
+// startMockRenderer serves the render endpoint for a chat request with one
+// image: 1024 prompt tokens, the image hash and its placeholder range.
+func startMockRenderer(tb testing.TB, stats *mockWorkerStats) (url string) {
+	tb.Helper()
+	tokens := strings.TrimSuffix(strings.Repeat("7,", 1024), ",")
+	resp := `{"token_ids":[` + tokens + `],"features":{"mm_hashes":{"image":["h"]},"mm_placeholders":{"image":[{"offset":1,"length":576}]}}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if onBody := stats.onBody.Load(); onBody != nil {
+			(*onBody)()
+		}
+		stats.renderHits.Add(1)
+		w.Header().Set("Content-Type", reqcommon.ContentTypeJSON)
+		_, _ = io.WriteString(w, resp)
+	}))
+	tb.Cleanup(srv.Close)
+	return srv.URL
 }
 
 func newBenchEngine(pod *fwkdl.EndpointMetadata, spanKind trace.SpanKind) *engine.Engine {
@@ -575,6 +627,15 @@ func startHarness(tb testing.TB, topo topologyKind, mode routingMode) *benchHarn
 			KVConnector: kv.NIXL,
 			Steps: []config.StepConfig{
 				{Type: "prefill"},
+				{Type: "decode"},
+			},
+		}
+	case modeRenderDecode:
+		cfg.Pipeline = config.PipelineConfig{
+			KVConnector: kv.None,
+			Steps: []config.StepConfig{
+				{Type: "replace-media-urls"},
+				{Type: "render", Params: map[string]any{"address": startMockRenderer(tb, stats), "mm_payload": "none"}},
 				{Type: "decode"},
 			},
 		}

@@ -56,9 +56,7 @@ func pngHeaderBase64(width, height uint32) string {
 var hugePNG = pngHeaderBase64(1<<30, 1<<29)
 
 func chatBody(blocks ...fwkrequest.ContentBlock) *fwkrequest.InferenceRequestBody {
-	return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-		Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: blocks}}},
-	}}
+	return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: blocks}}})}
 }
 
 func hugeImageBlock() fwkrequest.ContentBlock {
@@ -104,12 +102,10 @@ func TestEstimateBackend_CapsClientDeclaredPlaceholders(t *testing.T) {
 		{
 			name: "responses image declares a huge size",
 			ctx:  t.Context(),
-			body: &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
-				Input: []any{map[string]any{
-					"role":    "user",
-					"content": []any{map[string]any{"type": "input_image", "image_url": "data:image/png;base64," + hugePNG}},
-				}},
-			}},
+			body: &fwkrequest.InferenceRequestBody{Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{
+				"role":    "user",
+				"content": []any{map[string]any{"type": "input_image", "image_url": "data:image/png;base64," + hugePNG}},
+			}})},
 		},
 		{
 			name: "images edits fake png declares a huge size",

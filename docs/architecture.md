@@ -375,15 +375,16 @@ To check a configuration before deploying it, add `--validate-config`. The EPP t
 
 Pass the same flags as the real start, since validation checks them as well. A configuration
  without a discovery plugin runs in Kubernetes mode, which needs `--pool-name` or
- `--endpoint-selector` and rejects `--objectives-file`:
+ `--endpoint-selector`.
 
 ```bash
 epp --validate-config --config-file epp-config.yaml --pool-name my-pool
 ```
 
 Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
- `either pool-name or endpoint-selector must be set`, as a real start would. With file discovery,
- `--objectives-file` is loaded and checked too.
+ `either pool-name or endpoint-selector must be set`, as a real start would. Validation loads
+ and checks `--objectives-file` with `--endpoint-selector` or file discovery.
+ `InferencePool` discovery rejects `--objectives-file`.
 
 Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
 supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
@@ -438,7 +439,7 @@ FlowControl:
   does, it is also appended as a filter to every scheduling profile that does not list it, whether or
   not the `flowControl` feature gate is enabled. With default parameters, `utilization-detector`
   removes endpoints whose metrics are missing or older than 200ms, whose waiting queue, less the
-  requests whose KV transfer is in progress, is 5 or more, or whose KV cache utilization is 1.0 or
+  requests whose KV transfer is in progress, is 5 or more, or whose KV cache utilization is 0.95 or
   more. When that would remove every endpoint, it keeps them all.
 
 DataLayer:
