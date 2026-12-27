@@ -236,6 +236,8 @@ func TestAFailedGetOrSetKeepsTheLocalPick(t *testing.T) {
 	}
 }
 
+// TestReplicasAgreeAfterALostReply has a's picker name another revision when
+// it is asked again, which a must not serve once v1 may be public.
 func TestReplicasAgreeAfterALostReply(t *testing.T) {
 	c := newClock()
 	store := newFakeSyncer()
@@ -246,7 +248,7 @@ func TestReplicasAgreeAfterALostReply(t *testing.T) {
 		c.advance(time.Millisecond)
 		return errDown
 	}
-	if revision, _, err := a.Assign(context.Background(), store, 7, always, pick("v1")); revision != "v1" || !errors.Is(err, errDown) {
+	if revision, _, err := a.Assign(context.Background(), store, 7, always, pickEach("v1", "v2")); revision != "v1" || !errors.Is(err, errDown) {
 		t.Fatalf("a got %q %v, want its own v1 and the failure", revision, err)
 	}
 	store.during = nil

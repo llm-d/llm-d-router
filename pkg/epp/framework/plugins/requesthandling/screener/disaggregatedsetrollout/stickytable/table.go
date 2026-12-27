@@ -471,22 +471,23 @@ func (t *Table) Assign(
 		if live && (top == (Entry{}) || known.precedes(top)) {
 			top = known
 		}
-		revision := pick()
-		if revision == "" {
-			decide.unlock()
-			return "", false, coordErr
-		}
-		at := t.now().UnixNano()
-		next := Entry{Revision: revision, AssignedAt: at, Replica: t.cfg.Replica, UsedAt: at}
+		var generation uint64
 		if top != (Entry{}) {
-			next.Generation = top.Generation + 1
+			generation = top.Generation + 1
 		}
-		if candidate.Revision == next.Revision && candidate.Generation == next.Generation {
+		if coordErr != nil && candidate.Generation == generation && covered(candidate.Revision) {
 			// The failed call may have stored candidate, and another replica
-			// may use it, so it keeps its identity.
-			next.AssignedAt = candidate.AssignedAt
+			// may use it, so it is kept as it was sent.
+			candidate.UsedAt = t.now().UnixNano()
+		} else {
+			revision := pick()
+			if revision == "" {
+				decide.unlock()
+				return "", false, coordErr
+			}
+			at := t.now().UnixNano()
+			candidate = Entry{Revision: revision, Generation: generation, AssignedAt: at, Replica: t.cfg.Replica, UsedAt: at}
 		}
-		candidate = next
 		if !coordinated || coordErr != nil {
 			defer decide.unlock()
 			// The candidate outranks the live entry it replaces, if any, so
@@ -687,7 +688,9 @@ func (t *Table) sweepLocked(index uint64, now time.Time, ttl time.Duration) {
 
 // Sessions returns how many sessions used within IdleTTL this replica holds.
 // It counts the sessions assigned here and those adopted from peers, since
-// both take slots, so replicas that share the table count the same sessions.
+// both take slots.
+// Replicas that share the table count about the same sessions, and differ by
+// what has not reached a peer yet or was evicted from a full shard.
 // An entry idle past IdleTTL is not counted although it stays in the table
 // until a publish or a full shard drops it, since a new session takes its
 // slot.
