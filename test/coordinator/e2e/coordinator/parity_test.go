@@ -160,6 +160,10 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 				rolePods := deployPipeline(nsName, pipelineDeployment{
 					coordinatorConfig: cfg,
 					grpcParsers:       true,
+					// The injected server_error fails every vllm.Inference call with
+					// a trailers-only UNAVAILABLE. Health checks still succeed.
+					decodeExtraArgs: testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg,
+						"--failure-injection-rate=100", "--failure-types=server_error"),
 				})
 
 				target := strings.TrimPrefix(gatewayBaseURL(), "http://")
@@ -184,14 +188,12 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 					"expected OK for %s", vllmgrpcpb.VllmEngine_HealthCheck_FullMethodName)
 				expectRepeatedMetadata(healthHeader, "the health check's initial metadata")
 
-				// llm-d-inference-sim v1.1.0 does not implement vllm.Inference, so
-				// the worker returns a trailers-only UNIMPLEMENTED status. Repeat
-				// the call because an early header flush on a trailers-only
+				// Repeat the call because an early header flush on a trailers-only
 				// response turns the status into INTERNAL intermittently.
-				// TODO(https://github.com/llm-d/llm-d-inference-sim/issues/1099): switch
-				// to an injected UNAVAILABLE error once the simulator implements vllm.Inference.
 				const trailersOnlyCalls = 50
-				const wantMessage = "unknown service vllm.Inference"
+				// The coordinator and the router also return UNAVAILABLE for their
+				// own errors. The simulator's message shows the worker sent the status.
+				const wantMessage = "The server is overloaded or not ready yet."
 				inferenceClient := vllmpb.NewInferenceClient(conn)
 				var firstReqID string
 				ginkgo.By("Verifying repeated trailers-only gRPC errors keep their status and empty headers")
@@ -210,8 +212,8 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 					st := status.Convert(err)
 					gomega.Expect(hdr).To(gomega.BeEmpty(),
 						"call %d returned initial headers on a trailers-only response (status=%s): %v", i, st.Code(), hdr)
-					gomega.Expect(st.Code()).To(gomega.Equal(codes.Unimplemented),
-						"call %d returned code %s (message=%q), want UNIMPLEMENTED", i, st.Code(), st.Message())
+					gomega.Expect(st.Code()).To(gomega.Equal(codes.Unavailable),
+						"call %d returned code %s (message=%q), want UNAVAILABLE", i, st.Code(), st.Message())
 					gomega.Expect(st.Message()).To(gomega.Equal(wantMessage),
 						"call %d returned unexpected message", i)
 					expectRepeatedMetadata(trailer, fmt.Sprintf("the trailers of call %d", i))
