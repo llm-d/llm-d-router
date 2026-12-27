@@ -53,6 +53,9 @@ var decodeArgsLogHTTP = testutils.VLLMExtraArgs("--max-model-len=131072", testut
 var decodeArgsUnavailable = testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg,
 	"--failure-injection-rate=100", "--failure-types=server_error")
 
+// injectedErrorMessage is the message that the simulator adds to an injected
+// server error. The coordinator and the router return UNAVAILABLE for their own
+// errors too, so the message shows that the worker sent the status.
 const injectedErrorMessage = "The server is overloaded or not ready yet."
 
 // These specs cover the non-disaggregated pipelines and the step reruns that a
@@ -100,7 +103,7 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 			gomega.Expect(raw).NotTo(gomega.BeEmpty(), "coordinator returned empty body")
 			if gatewayKind == gatewayEnvoy {
 				ginkgo.By("Verifying the client got both values of the header that the Envoy manifest repeats")
-				gomega.Expect(header.Values("x-e2e-repeated")).To(gomega.Equal([]string{"first", "last"}))
+				gomega.Expect(header.Values(repeatedHeader)).To(gomega.Equal([]string{"first", "last"}))
 			}
 
 			logs := fetchCoordinatorLogs(nsName)
@@ -170,6 +173,9 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 				rolePods := deployPipeline(nsName, pipelineDeployment{
 					coordinatorConfig: cfg,
 					grpcParsers:       true,
+					// The injected server_error fails every vllm.Inference call with
+					// a trailers-only UNAVAILABLE. Health checks still succeed.
+					decodeExtraArgs: decodeArgsUnavailable,
 				})
 
 				target := strings.TrimPrefix(gatewayBaseURL(), "http://")
@@ -188,18 +194,15 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 					"expected PERMISSION_DENIED for %s, got %v", vllmpb.Control_GetServerInfo_FullMethodName, err)
 
 				ginkgo.By("Verifying a default-allowed gRPC health check succeeds through passthrough")
-				_, err = vllmgrpcpb.NewVllmEngineClient(conn).HealthCheck(ctx, &vllmgrpcpb.HealthCheckRequest{})
+				var healthHeader metadata.MD
+				_, err = vllmgrpcpb.NewVllmEngineClient(conn).HealthCheck(ctx, &vllmgrpcpb.HealthCheckRequest{}, grpc.Header(&healthHeader))
 				gomega.Expect(err).NotTo(gomega.HaveOccurred(),
 					"expected OK for %s", vllmgrpcpb.VllmEngine_HealthCheck_FullMethodName)
+				expectRepeatedMetadata(healthHeader, "the health check's initial metadata")
 
-				// llm-d-inference-sim v1.1.0 does not implement vllm.Inference, so
-				// the worker returns a trailers-only UNIMPLEMENTED status. Repeat
-				// the call because an early header flush on a trailers-only
+				// Repeat the call because an early header flush on a trailers-only
 				// response turns the status into INTERNAL intermittently.
-				// TODO(https://github.com/llm-d/llm-d-inference-sim/issues/1099): switch
-				// to an injected UNAVAILABLE error once the simulator implements vllm.Inference.
 				const trailersOnlyCalls = 50
-				const wantMessage = "unknown service vllm.Inference"
 				inferenceClient := vllmpb.NewInferenceClient(conn)
 				var firstReqID string
 				ginkgo.By("Verifying repeated trailers-only gRPC errors keep their status and empty headers")
@@ -209,19 +212,20 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 						firstReqID = reqID
 					}
 					callCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs(reqcommon.RequestIDHeaderKey, reqID))
-					var hdr metadata.MD
+					var hdr, trailer metadata.MD
 					_, err = inferenceClient.Generate(callCtx, &vllmpb.GenerateRequest{
 						RequestId: reqID,
 						Model:     modelName,
 						Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
-					}, grpc.Header(&hdr))
+					}, grpc.Header(&hdr), grpc.Trailer(&trailer))
 					st := status.Convert(err)
 					gomega.Expect(hdr).To(gomega.BeEmpty(),
 						"call %d returned initial headers on a trailers-only response (status=%s): %v", i, st.Code(), hdr)
-					gomega.Expect(st.Code()).To(gomega.Equal(codes.Unimplemented),
-						"call %d returned code %s (message=%q), want UNIMPLEMENTED", i, st.Code(), st.Message())
-					gomega.Expect(st.Message()).To(gomega.Equal(wantMessage),
+					gomega.Expect(st.Code()).To(gomega.Equal(codes.Unavailable),
+						"call %d returned code %s (message=%q), want UNAVAILABLE", i, st.Code(), st.Message())
+					gomega.Expect(st.Message()).To(gomega.Equal(injectedErrorMessage),
 						"call %d returned unexpected message", i)
+					expectRepeatedMetadata(trailer, fmt.Sprintf("the trailers of call %d", i))
 				}
 
 				logs := fetchCoordinatorLogs(nsName)
@@ -318,6 +322,20 @@ func startedSteps(logs, reqID string) []string {
 		steps = append(steps, record.Step)
 	}
 	return steps
+}
+
+// repeatedHeader is the response header that the Envoy manifests add twice, as
+// first and last.
+const repeatedHeader = "x-e2e-repeated"
+
+// expectRepeatedMetadata checks that the client got both values of
+// repeatedHeader behind Envoy. The workers repeat no metadata key themselves,
+// so for cmd/router TestRoundTrip_RepeatedResponseHeaders covers it.
+func expectRepeatedMetadata(md metadata.MD, where string) {
+	if gatewayKind != gatewayEnvoy {
+		return
+	}
+	gomega.Expect(md.Get(repeatedHeader)).To(gomega.Equal([]string{"first", "last"}), "repeated metadata in %s", where)
 }
 
 // verifyDecodeOnlyRouting checks that reqID routed to a decode pod when the

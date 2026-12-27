@@ -90,6 +90,10 @@ const (
 	// status in. HeaderStatus is the bare name, which the EPP also accepts.
 	PseudoHeaderStatus = ":status"
 	HeaderStatus       = "status"
+	// HeaderEnvoyUpstreamServiceTime is set by Envoy on a response it received
+	// from the upstream, and is absent from one it wrote itself, such as the 503
+	// for a connection it could not open.
+	HeaderEnvoyUpstreamServiceTime = "x-envoy-upstream-service-time"
 
 	FieldKVTransferParams = "kv_transfer_params"
 	// FieldPromptTokenIDs is the kv_transfer_params field carrying
