@@ -107,8 +107,8 @@ func (c *Collector) Start(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint,
 	}
 	now := time.Now()
 	for _, d := range dispatchers {
-		if interval, ok := d.(*intervalDispatcher); ok {
-			interval.start(now)
+		if aligned, ok := d.(*alignedDispatcher); ok {
+			aligned.start(now)
 		}
 	}
 	go c.run(ctx, ticker, ep, dispatchers)
@@ -134,8 +134,8 @@ func pollAddresses(meta *fwkdl.EndpointMetadata) [4]string {
 func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, dispatchers []fwkdl.PollingDispatcher) {
 	defer func() {
 		for _, d := range dispatchers {
-			if interval, ok := d.(*intervalDispatcher); ok {
-				interval.leave()
+			if aligned, ok := d.(*alignedDispatcher); ok {
+				aligned.leave()
 			}
 		}
 		close(c.done)
@@ -148,15 +148,14 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 		statuses[i].slot = fwkdl.NewSlot[*fwkdl.PollStatus](fwkdl.PollStatusDataKey(disp.TypedName().Name))
 	}
 
-	// The addresses each dispatcher last polled, or the first ones.
-	hasClock := false
+	hasClock := false // the dispatchers are aligned
 	for _, disp := range dispatchers {
-		if interval, ok := disp.(*intervalDispatcher); ok && interval.clock != nil {
+		if _, ok := disp.(*alignedDispatcher); ok {
 			hasClock = true
 			break
 		}
 	}
-	var lastPolled [][4]string
+	var lastPolled [][4]string // the addresses each dispatcher last polled, or the first ones
 	if hasClock {
 		addresses := pollAddresses(ep.GetMetadata())
 		lastPolled = make([][4]string, len(dispatchers))
@@ -179,25 +178,31 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 				}
 				// Only polls that run are recorded, so a source with a longer
 				// interval does not report a success on the ticks it skips.
-				interval, ok := disp.(*intervalDispatcher)
-				if ok {
-					if !interval.due(ticked) {
+				// due records the tick, so the source is dispatched without its
+				// wrapper, whose Dispatch would record it again.
+				var aligned *alignedDispatcher
+				switch d := disp.(type) {
+				case *intervalDispatcher:
+					if !d.due() {
 						continue
 					}
-					// due has recorded this tick, and the wrapper's Dispatch
-					// would record it again.
-					disp = interval.PollingDispatcher
+					disp = d.PollingDispatcher
+				case *alignedDispatcher:
+					if !d.due(ticked) {
+						continue
+					}
+					aligned, disp = d, d.PollingDispatcher
 				}
 				dispCtx, cancel := context.WithTimeout(ctx, defaultCollectionTimeout)
 				var addresses [4]string
-				if ok && interval.peers != nil {
+				if aligned != nil && aligned.peers != nil {
 					// The first poll after a change of address does not share,
 					// because the last scrape can be from the server that had the
 					// address before.
 					meta := ep.GetMetadata()
 					addresses = pollAddresses(meta)
-					if lastPolled[i] == addresses && interval.shared {
-						slot := interval.slot
+					if lastPolled[i] == addresses && aligned.shared {
+						slot := aligned.slot
 						slot.Metadata = meta
 						dispCtx = fwkdl.WithScrapeSlot(dispCtx, slot)
 					}
@@ -208,9 +213,9 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 				end := time.Now()
 				cancel()
 				skipped := errors.Is(err, fwkdl.ErrPollSkipped)
-				if !skipped && ok && interval.peers != nil {
+				if !skipped && aligned != nil && aligned.peers != nil {
 					lastPolled[i] = addresses
-					interval.polled(end)
+					aligned.polled(end)
 				}
 				// Classified against the same instant the duration uses, so a
 				// deadline that passes after Dispatch returned is not charged

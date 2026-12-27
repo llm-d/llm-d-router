@@ -50,9 +50,9 @@ The plugin config supports:
     [endpoint health filter](../../../scheduling/filter/endpointhealth/README.md) are set low,
     those ranks can be marked unhealthy together. Set `sharedScrapeTTL: "0s"` to poll each rank
     independently.
-    -   `"auto"`: the endpoints of one host are polled at the same time, and share the scrape of
-        each URL in each scrape period, rounded as described for `interval`. Works with or
-        without `interval`. An endpoint that is alone on its host scrapes for itself, as with
+    -   `"auto"`: the endpoints of one host and port are polled at the same time, and share the
+        scrape of each URL in each scrape period, rounded as described for `interval`. Works with or
+        without `interval`. An endpoint that is alone on its host and port scrapes for itself, as with
         `"0s"`. Ranks that are added within one base tick share their first scrape, and their
         second poll follows within one period. When a poll of a rank ends at or after the end of
         its period, its next poll scrapes the URL again instead of reading a result from before

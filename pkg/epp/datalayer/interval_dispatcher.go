@@ -26,15 +26,20 @@ import (
 )
 
 // intervalDispatcher wraps a PollingDispatcher and only forwards Dispatch
-// every `period` ticks. When clock is set, at most one tick of its grid counts.
-// On non-firing ticks Dispatch returns nil immediately.
+// every `period` ticks. On non-firing ticks Dispatch returns nil immediately.
 type intervalDispatcher struct {
 	fwkdl.PollingDispatcher
 	period    int // number of base ticks between dispatches (e.g. 20 = once per second at 50ms base)
 	remaining int // countdown: decremented each tick, fires and resets to period when it hits 0
+}
 
-	clock *intervalDispatcher // the sharing dispatcher whose grid counts; nil: every tick counts
-	next  time.Time           // ticks before next do not count
+// alignedDispatcher is the dispatcher of an endpoint that polls on the ticks of
+// its hosts. At most one tick of the grid of clock counts for period.
+type alignedDispatcher struct {
+	intervalDispatcher
+
+	clock *alignedDispatcher // the sharing dispatcher whose grid counts
+	next  time.Time          // ticks before next do not count
 
 	// Set only for sharing sources.
 	peers    *scrapePeers
@@ -52,23 +57,21 @@ type intervalDispatcher struct {
 
 // start joins the endpoints polled on the same host. The dispatcher that is the
 // clock of others starts first.
-func (d *intervalDispatcher) start(now time.Time) {
+func (d *alignedDispatcher) start(now time.Time) {
 	if d.peers != nil {
 		d.join(now)
 	}
-	if d.clock != nil {
-		tick := d.clock.grid.at(now)
-		d.seen, d.next, d.unshared = tick.Index, tick.End, tick.End // not on another host's tick
-	}
+	tick := d.clock.grid.at(now)
+	d.seen, d.next, d.unshared = tick.Index, tick.End, tick.End // not on another host's tick
 }
 
-func (d *intervalDispatcher) join(now time.Time) {
+func (d *alignedDispatcher) join(now time.Time) {
 	d.peer = scrapePeer{source: d.TypedName(), host: d.host()}
 	d.group = d.peers.join(d.peer, d.grid, now)
 	d.grid = d.group.ticks
 }
 
-func (d *intervalDispatcher) leave() {
+func (d *alignedDispatcher) leave() {
 	if d.peers != nil {
 		d.peers.leave(d.peer)
 		d.group = nil
@@ -76,7 +79,7 @@ func (d *intervalDispatcher) leave() {
 }
 
 // polled records when a poll ended.
-func (d *intervalDispatcher) polled(end time.Time) {
+func (d *alignedDispatcher) polled(end time.Time) {
 	d.overran = d.peers != nil && !end.Before(d.next)
 }
 
@@ -94,6 +97,24 @@ func newIntervalDispatcher(d fwkdl.PollingDispatcher, period int) fwkdl.PollingD
 }
 
 func (d *intervalDispatcher) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
+	if !d.due() {
+		return nil
+	}
+	return d.PollingDispatcher.Dispatch(ctx, ep)
+}
+
+// due advances the countdown by one base tick and reports whether the wrapped
+// dispatcher fires on this tick.
+func (d *intervalDispatcher) due() bool {
+	d.remaining--
+	if d.remaining > 0 {
+		return false
+	}
+	d.remaining = d.period
+	return true
+}
+
+func (d *alignedDispatcher) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
 	if !d.due(time.Now()) {
 		return nil
 	}
@@ -102,50 +123,46 @@ func (d *intervalDispatcher) Dispatch(ctx context.Context, ep fwkdl.Endpoint) er
 
 // due records the base tick that came at now and reports whether the wrapped
 // dispatcher fires on it.
-func (d *intervalDispatcher) due(now time.Time) bool {
-	if d.clock != nil {
-		if d.peers != nil {
-			now = time.Now() // the slot is that of the poll, which a slow source can delay
-		}
-		if d.peers != nil && d.host() != d.peer.host {
+func (d *alignedDispatcher) due(now time.Time) bool {
+	if d.peers != nil {
+		now = time.Now() // the slot is that of the poll, which a slow source can delay
+		if d.host() != d.peer.host {
 			d.leave()
 			d.join(now)
 		}
-		tick := d.clock.grid.at(now)
-		if d.peers != nil {
-			// Without sharing, ticks missed during any source's poll delay the
-			// next poll. This poll waits as long.
-			if missed := tick.Index - d.seen - 1; missed > 0 {
-				d.unshared = d.unshared.Add(time.Duration(missed) * d.grid.base)
-				d.next = d.unshared
-			}
-			d.seen = tick.Index
-		}
-		if now.Before(d.next) {
-			return false
-		}
-		d.next = tick.End
-		if d.peers != nil {
-			d.unshared = tick.End.Add(time.Duration(d.ticks-1) * d.grid.base)
-			first := d.slot.End.IsZero()
-			// A lone endpoint fetches in its own poll, which costs less than a
-			// shared fetch, and needs no slots.
-			d.slot.Index, d.shared = d.group.intervalStart(tick.Index, d.ticks)
-			d.slot.End = d.unshared.Add(time.Duration(d.slot.Index-tick.Index) * d.grid.base)
-			d.next = d.slot.End
-			// A first poll reads only scrapes of its own base tick: earlier ones
-			// can be from before the endpoint existed, when another server had
-			// the address.
-			if first {
-				d.slot.Index = tick.Index
-			}
-		}
 	}
-	d.remaining--
-	if d.remaining > 0 {
+	tick := d.clock.grid.at(now)
+	if d.peers != nil {
+		// Without sharing, ticks missed during any source's poll delay the
+		// next poll. This poll waits as long.
+		if missed := tick.Index - d.seen - 1; missed > 0 {
+			d.unshared = d.unshared.Add(time.Duration(missed) * d.grid.base)
+			d.next = d.unshared
+		}
+		d.seen = tick.Index
+	}
+	if now.Before(d.next) {
 		return false
 	}
-	d.remaining = d.period
+	d.next = tick.End
+	if d.peers != nil {
+		d.unshared = tick.End.Add(time.Duration(d.ticks-1) * d.grid.base)
+		first := d.slot.End.IsZero()
+		// A lone endpoint fetches in its own poll, which costs less than a
+		// shared fetch, and needs no slots.
+		d.slot.Index, d.shared = d.group.intervalStart(tick.Index, d.ticks)
+		d.slot.End = d.unshared.Add(time.Duration(d.slot.Index-tick.Index) * d.grid.base)
+		d.next = d.slot.End
+		// A first poll reads only scrapes of its own base tick: earlier ones
+		// can be from before the endpoint existed, when another server had
+		// the address.
+		if first {
+			d.slot.Index = tick.Index
+		}
+	}
+	if !d.intervalDispatcher.due() {
+		return false
+	}
 	d.slot.Fresh = d.overran
 	d.overran = false
 	return true

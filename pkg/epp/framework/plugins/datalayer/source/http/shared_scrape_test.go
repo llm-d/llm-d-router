@@ -1367,3 +1367,84 @@ func TestMetricsSource_OtherSourceNextToSlowScrape(t *testing.T) {
 		})
 	}
 }
+
+// skippingSource is the source of an EPP replica that leaves some polls of
+// endpoint to another replica. Its first real poll of endpoint ends takes after
+// it started.
+type skippingSource struct {
+	*metricsSource
+	endpoint    string
+	from, skips int // polls from+1 to from+skips are skipped
+	takes       time.Duration
+
+	mu    sync.Mutex
+	polls int
+}
+
+func (s *skippingSource) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
+	if ep.GetMetadata().GetID().Name != s.endpoint {
+		return s.metricsSource.Dispatch(ctx, ep)
+	}
+	s.mu.Lock()
+	s.polls++
+	n := s.polls
+	skip := n > s.from && n <= s.from+s.skips
+	s.mu.Unlock()
+	if skip {
+		return fwkdl.ErrPollSkipped
+	}
+	err := s.metricsSource.Dispatch(ctx, ep)
+	if n == s.from {
+		time.Sleep(s.takes)
+	}
+	return err
+}
+
+// After skipped polls, an endpoint reads a scrape made at its own poll, so none
+// from before the skips or before an overrun ended.
+func TestMetricsSource_ReadAfterSkippedPolls(t *testing.T) {
+	const interval = 200 * time.Millisecond
+	tests := []struct {
+		name        string
+		from, skips int
+		takes       time.Duration
+	}{
+		{name: "one_skip", from: 3, skips: 1},
+		{name: "many_skips", from: 3, skips: 20},
+		{name: "overrun_then_skip", from: 3, skips: 1, takes: 201 * time.Millisecond},
+		{name: "long_overrun_then_skip", from: 3, skips: 1, takes: 3 * interval},
+		{name: "overrun_then_many_skips", from: 3, skips: 20, takes: 300 * time.Millisecond},
+		{name: "first_poll_skipped", from: 0, skips: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := range 10 { // each runtime starts the intervals of a host at another time
+				synctest.Test(t, func(t *testing.T) {
+					servers := &modelServers{start: time.Now()}
+					rec := &updateRecorder{start: servers.start, updates: map[string][]update{}}
+					target := rankMetadata("10.0.0.1", 7)
+					src := &skippingSource{
+						metricsSource: newMetricsSource(t, `{"interval":"200ms"}`, servers),
+						endpoint:      target.GetID().Name,
+						from:          tc.from, skips: tc.skips, takes: tc.takes,
+					}
+					rt := startRuntime(t, 0, datalayer.DataSourceConfig{Plugin: src, Extractors: []fwkplugin.Plugin{rec}})
+					_, stop := poll(t, rt, 0, ranksOf("10.0.0.1", 7)...)
+					defer stop()
+					time.Sleep(time.Duration(120+17*i) * time.Millisecond)
+					_, stopTarget := poll(t, rt, 0, target)
+					defer stopTarget()
+					time.Sleep(time.Duration(tc.from+tc.skips+6) * interval)
+					synctest.Wait()
+
+					rec.mu.Lock()
+					defer rec.mu.Unlock()
+					reads := rec.updates[target.GetID().Name]
+					require.Greater(t, len(reads), tc.from)
+					first := reads[tc.from] // the first read after the skips
+					assert.Less(t, first.at.Sub(first.made), interval/2, "read a scrape of an earlier interval")
+				})
+			}
+		})
+	}
+}

@@ -22,7 +22,7 @@ import (
 )
 
 // ScrapeSlot is the scrape interval a poll belongs to. Endpoints that scrape
-// one host have the same slots, and one endpoint polls a source at most once
+// one host and port have the same slots, and one endpoint polls a source at most once
 // per slot, so a scrape made for a slot can serve the other polls of that slot.
 // A later slot has a higher Index. The Index of an endpoint's first poll is that
 // of the base tick, which can be inside a longer interval.
@@ -53,7 +53,7 @@ func ScrapeSlotFrom(ctx context.Context) (slot ScrapeSlot, ok bool) {
 
 // ScrapeHostProvider is an optional interface for a PollingDispatcher whose
 // source can share one scrape between endpoints without a configured TTL. The
-// runtime polls the endpoints of one host together and shares the scrape of
+// runtime polls the endpoints of one host and port together and shares the scrape of
 // each URL in each scrape period.
 type ScrapeHostProvider interface {
 	// ScrapeHost returns the host and port that the source scrapes for meta.

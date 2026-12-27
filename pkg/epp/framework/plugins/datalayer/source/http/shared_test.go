@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -481,6 +482,111 @@ func TestSlotSharedScrape_SweepTimerReschedulesWhileEntriesRemain(t *testing.T) 
 		ds.shared.mu.Unlock()
 		assert.Nil(t, timer)
 	})
+}
+
+// A fetch whose caller was released still stores its result, and the sweep timer
+// drops it.
+func TestSharedScrape_SweepTimerDropsResultOfDetachedFetch(t *testing.T) {
+	tests := []struct {
+		name string
+		ttl  time.Duration
+		slot time.Duration // length of the poll's slot, with a zero ttl
+	}{
+		{name: "ttl", ttl: 100 * time.Millisecond},
+		{name: "slot", slot: 100 * time.Millisecond},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cl := newCountingClient()
+				cl.gate = make(chan struct{})
+				ds, _ := newSharedDS(cl, tc.ttl)
+				if tc.ttl == 0 {
+					ds, _ = newSlotDS(cl)
+				}
+				ds.shared.now = time.Now
+
+				ctx, cancel := context.WithCancel(t.Context())
+				if tc.slot > 0 {
+					ctx = fwkdl.WithScrapeSlot(ctx, fwkdl.ScrapeSlot{End: time.Now().Add(tc.slot)})
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := ds.Poll(ctx, rankEndpoints("10.0.0.1:9080", 1)[0])
+					done <- err
+				}()
+				synctest.Wait()
+				cancel()
+				require.ErrorIs(t, <-done, context.Canceled)
+				close(cl.gate)
+				synctest.Wait()
+				require.Equal(t, 1, ds.shared.len())
+
+				time.Sleep(ds.shared.sweepEvery() + time.Millisecond)
+				assert.Zero(t, ds.shared.len())
+			})
+		})
+	}
+}
+
+// A store that finds the sweep due, while the timer callback waits to run,
+// leaves one timer.
+func TestSlotSharedScrape_OneSweepTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ds, _ := newSlotDS(newCountingClient())
+		var hold atomic.Bool
+		var clockReads atomic.Int32
+		release := make(chan struct{})
+		ds.shared.now = func() time.Time {
+			clockReads.Add(1)
+			if hold.CompareAndSwap(true, false) {
+				<-release
+			}
+			return time.Now()
+		}
+		store := func(key string, length time.Duration) {
+			ds.shared.store(key, fwkdl.ScrapeSlot{End: time.Now().Add(length)}, 0, nil)
+		}
+
+		store("a", 500*time.Millisecond)
+		hold.Store(true)
+		time.Sleep(ds.shared.sweepEvery())
+		synctest.Wait() // the sweep is held before it takes the lock
+		store("b", 0)   // expired at once, so this leaves the cache empty
+		store("c", time.Minute)
+		close(release)
+		synctest.Wait()
+
+		clockReads.Store(0)
+		time.Sleep(ds.shared.sweepEvery())
+		synctest.Wait()
+		assert.Equal(t, int32(1), clockReads.Load(), "one sweep per period")
+	})
+}
+
+// A cache hit in a slot allocates nothing, and a Fresh poll does not look in the
+// cache.
+func TestSlotSharedScrape_CacheReads(t *testing.T) {
+	ds, clock := newSlotDS(newCountingClient())
+	var clockReads atomic.Int32
+	ds.shared.now = func() time.Time {
+		clockReads.Add(1)
+		return clock.Now()
+	}
+	slot := fwkdl.ScrapeSlot{Index: 1, End: clock.Now().Add(time.Hour)}
+	fetch := func(context.Context) (any, error) { return 1, nil }
+	get := func(ctx context.Context) {
+		_, _, err := ds.shared.get(ctx, sharedTestURL, fetch)
+		require.NoError(t, err)
+	}
+	ctx := fwkdl.WithScrapeSlot(t.Context(), slot)
+	get(ctx)
+	assert.Zero(t, testing.AllocsPerRun(100, func() { get(ctx) }), "allocations of a cache hit")
+
+	slot.Fresh = true
+	clockReads.Store(0)
+	get(fwkdl.WithScrapeSlot(t.Context(), slot))
+	assert.Equal(t, int32(1), clockReads.Load(), "the clock is read to store the result only")
 }
 
 // newSlotDS returns a source that shares scrapes per slot.

@@ -24,7 +24,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
-// scrapePeers holds the endpoints that each source polls on each host.
+// scrapePeers holds the endpoints that each source polls on each host and port.
 type scrapePeers struct {
 	epoch  time.Time
 	mu     sync.Mutex
@@ -37,7 +37,7 @@ type scrapePeer struct {
 	host   string
 }
 
-// peerGroup is the schedule of the endpoints one source polls on one host. They
+// peerGroup is the schedule of the endpoints one source polls on one host and port. They
 // tick together, so a poll that is on time reads a shared scrape as fresh as one
 // of its own. A late poll can read a scrape that is older by as much as the poll
 // is late, except that the first poll after one that outlasted its slot does not
@@ -148,10 +148,10 @@ func (r *Runtime) alignDispatchers(ep fwkdl.Endpoint, registered map[string]fwkd
 		return nil, nil
 	}
 	grid := r.peers.gridFrom(time.Now(), r.pollingInterval)
-	sharing := make([]*intervalDispatcher, 0, len(registered))
-	others := make([]*intervalDispatcher, 0, len(registered))
+	sharing := make([]*alignedDispatcher, 0, len(registered))
+	others := make([]*alignedDispatcher, 0, len(registered))
 	for _, d := range registered {
-		aligned := &intervalDispatcher{PollingDispatcher: d, period: 1, remaining: 1}
+		aligned := &alignedDispatcher{intervalDispatcher: intervalDispatcher{PollingDispatcher: d, period: 1, remaining: 1}}
 		if id, ok := d.(*intervalDispatcher); ok {
 			aligned.PollingDispatcher, aligned.period = id.PollingDispatcher, id.period
 		}

@@ -117,7 +117,7 @@ func TestAlignDispatchers_TicksWithEachHost(t *testing.T) {
 		registered := r.dispatchers.Dispatchers()
 		dispatchers, ticker := r.alignDispatchers(defaultEndpoint(), registered)
 		for _, d := range dispatchers {
-			d.(*intervalDispatcher).start(time.Now())
+			d.(*alignedDispatcher).start(time.Now())
 		}
 
 		got := make([]time.Time, 0, len(want))
@@ -300,4 +300,30 @@ func TestCollectorSkippedPollDoesNotMarkOverrun(t *testing.T) {
 		assert.True(t, next.slot, "shared poll after a skipped tick")
 		assert.False(t, next.fresh, "a skipped poll does not mark the interval overrun")
 	})
+}
+
+// Endpoints that join and leave hosts while others on those hosts poll do not
+// race.
+func TestScrapePeers_JoinLeaveAndPollConcurrently(t *testing.T) {
+	p := &scrapePeers{epoch: time.Now(), groups: map[scrapePeer]*peerGroup{}}
+	grid := p.gridFrom(time.Now(), 50*time.Millisecond)
+	hosts := []scrapePeer{{host: "a"}, {host: "b"}}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			peer := hosts[i%2]
+			g := p.join(peer, grid, time.Now())
+			for tick := range int64(200) {
+				g.intervalStart(tick, 4)
+				if tick%10 == 0 { // move to the other host
+					p.leave(peer)
+					peer = hosts[(i+int(tick/10))%2]
+					g = p.join(peer, grid, time.Now())
+				}
+			}
+			p.leave(peer)
+		})
+	}
+	wg.Wait()
+	assert.Empty(t, p.groups)
 }

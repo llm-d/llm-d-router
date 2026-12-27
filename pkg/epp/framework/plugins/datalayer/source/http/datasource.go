@@ -303,7 +303,7 @@ func WithSharedScrape(ttl time.Duration) Option {
 }
 
 // WithAutoSharedScrape is WithSharedScrape without a TTL to choose: the runtime
-// polls the endpoints of one host together, once per effective interval, and
+// polls the endpoints of one host and port together, once per interval, and
 // those that resolve to the same URL share that interval's fetch. An endpoint's
 // first poll, the first after its address changed, and one after a poll that
 // overran the interval can fetch again. It needs no explicit interval. It takes

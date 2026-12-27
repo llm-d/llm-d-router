@@ -174,26 +174,11 @@ func (s *sharedScrape) sweepEvery() time.Duration {
 	return max(10*s.ttl, time.Second)
 }
 
-// sweepDelayLocked returns how long to wait until the next sweep.
-func (s *sharedScrape) sweepDelayLocked(now time.Time) time.Duration {
-	if s.nextSweep.IsZero() {
-		return s.sweepEvery()
-	}
-	return max(s.nextSweep.Sub(now), 0)
-}
-
-// scheduleSweepLocked arms the sweep timer unless one is already running, and
-// stops it when no entries remain to drop.
+// scheduleSweepLocked arms the sweep timer, unless one is already armed or no
+// entry is left.
 func (s *sharedScrape) scheduleSweepLocked(now time.Time) {
-	if len(s.entries) == 0 {
-		if s.sweepTimer != nil {
-			s.sweepTimer.Stop()
-			s.sweepTimer = nil
-		}
-		return
-	}
-	if s.sweepTimer == nil {
-		s.sweepTimer = time.AfterFunc(s.sweepDelayLocked(now), s.sweep)
+	if s.sweepTimer == nil && len(s.entries) > 0 {
+		s.sweepTimer = time.AfterFunc(s.nextSweep.Sub(now), s.sweep)
 	}
 }
 
