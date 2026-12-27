@@ -2513,10 +2513,10 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 	}
 }
 
-// TestOpenAIParser_ToolsStayRawJSON checks that tool and document definitions
-// are kept as the client's raw JSON instead of being decoded, so their nested
-// JSON Schema costs no allocations per node and is never rejected for values
-// the EPP does not read.
+// TestOpenAIParser_ToolsStayRawJSON checks that tool definitions, document
+// definitions, and message tool calls are kept as the client's raw JSON
+// instead of being decoded, so their nested JSON costs no allocations per node
+// and is never rejected for values the EPP does not read.
 func TestOpenAIParser_ToolsStayRawJSON(t *testing.T) {
 	const tool = `{"type":"function","function":{"name":"f","parameters":{"type":"object","maximum":1e400}}}`
 	const toolCall = `{"id":"call_1","type":"function","function":{"name":"f","limit":1e400,"arguments":"{}"}}`

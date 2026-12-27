@@ -565,8 +565,8 @@ func (b estimateBackend) transcriptions(p *tokenPacker, tr *fwkrequest.Transcrip
 // stream, and is reported as a MultiModalFeature with its token offset and span.
 // The text bytes are summed first so a text-only stream is one allocation:
 // grown per write instead, a 40-message conversation reallocates 14 times and
-// each step copies the tokens already written. Multimodal placeholders and
-// object tool arguments grow the packer when they are written.
+// each step copies the tokens already written. Multimodal placeholders (and
+// tool calls that expand when escaped) grow the packer when they are written.
 func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCompletionsRequest, meta mmMetadata) []fwkrequest.MultiModalFeature {
 	if len(chat.Documents) > 0 {
 		p.nonCalibratable = true
@@ -587,10 +587,10 @@ func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCo
 }
 
 // chatTextBytes sums the plain-text bytes appendChatMessages writes, plus each
-// raw tool call length as an upper bound so it skips a second JSON scan. It
-// never decodes media blocks or hashes placeholders. Multimodal assets grow the
-// packer when written; plain-text requests without tool calls get an exact
-// reservation.
+// raw tool call length as an approximate size so it skips a second JSON scan.
+// It never decodes media blocks or hashes placeholders. Multimodal assets and
+// tool calls that expand under escaping grow the packer when written;
+// plain-text requests without tool calls get an exact reservation.
 func chatTextBytes(msgs []fwkrequest.Message) int {
 	n := 0
 	for _, msg := range msgs {
@@ -677,7 +677,10 @@ func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest
 // appendChatToolCalls writes an assistant message's tool_calls: the function
 // name and its arguments. Arguments are a JSON string on the wire; an object is
 // accepted too and contributes its compacted JSON encoding in input key order.
-// A call of any other shape contributes nothing and marks p non-calibratable.
+// A call whose function member is missing or not an object contributes nothing
+// and marks p non-calibratable. A non-string name is skipped without disabling
+// calibration. Arguments other than a string, object, or null (or an object
+// that fails to marshal) mark p non-calibratable after writing any name.
 func appendChatToolCalls(p *tokenPacker, toolCalls []json.RawMessage) {
 	for _, call := range toolCalls {
 		nameRaw, argsRaw, ok := extractRawToolCallFunction(call)
@@ -685,7 +688,7 @@ func appendChatToolCalls(p *tokenPacker, toolCalls []json.RawMessage) {
 			p.nonCalibratable = true
 			continue
 		}
-		if len(nameRaw) >= 2 && nameRaw[0] == '"' {
+		if len(nameRaw) > 0 && nameRaw[0] == '"' {
 			writeValidJSONString(p, nameRaw)
 		}
 		switch {

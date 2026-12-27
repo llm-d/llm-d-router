@@ -278,13 +278,31 @@ func TestChatCompletions_OneAllocation(t *testing.T) {
 	assert.Equal(t, sizeBaseline(messagesTextBytes(msgs.Messages)), allocs,
 		"a text-only messages request packs in one allocation")
 	require.Positive(t, packed)
+
+	toolCalls := []json.RawMessage{
+		json.RawMessage(`{"id":"call_1","type":"function","function":{"name":"tool_0","arguments":"plain-args-0"}}`),
+		json.RawMessage(`{"id":"call_2","type":"function","function":{"name":"tool_1","arguments":"plain-args-1"}}`),
+	}
+	chatWithCalls := (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+		{Role: "user", Content: fwkrequest.Content{Raw: text}},
+		{Role: "assistant", Content: fwkrequest.Content{Raw: text}, ToolCalls: toolCalls},
+	})
+	allocs = testing.AllocsPerRun(3, func() {
+		var p tokenPacker
+		_ = b.chatCompletions(&p, chatWithCalls, mmMetadata{})
+		packedSink = p.Finish()
+	})
+	gotCalls := packedSink
+	assert.Equal(t, sizeBaseline(chatTextBytes(chatWithCalls.Messages())), allocs,
+		"a chat with plain raw tool calls packs in one allocation")
+	wantCalls := referencePack([]byte("user" + text + "assistant" + text + "tool_0plain-args-0tool_1plain-args-1"))
+	assert.Equal(t, wantCalls, gotCalls)
 }
 
-// TestTextBytes_CoversTextFields asserts the size pass sums exactly the text
-// the two walks write as plain strings or raw JSON. Multimodal assets and
-// object-valued tool arguments are excluded on purpose: they grow the packer
-// when written, and counting them here would repeat the marshal or the media
-// decode the walk already pays for once.
+// TestTextBytes_CoversTextFields asserts the size pass sums the text the two
+// walks write as plain strings or raw JSON. Multimodal assets are excluded on
+// purpose: they grow the packer when written, and counting them here would
+// repeat the media decode the walk already pays for once.
 func TestTextBytes_CoversTextFields(t *testing.T) {
 	const text = "the quick brown fox jumps over the lazy dog"
 	const args = `{"city":"Paris"}`
@@ -2347,9 +2365,10 @@ func TestEstimateBackend_ChatToolCallsAffectPrefix(t *testing.T) {
 // keys, Unicode handling, object arguments, and invalid shapes on raw calls.
 func TestEstimateBackend_ChatToolCallsRawJSON(t *testing.T) {
 	cases := []struct {
-		name  string
-		calls []json.RawMessage
-		want  string
+		name            string
+		calls           []json.RawMessage
+		want            string
+		nonCalibratable bool
 	}{
 		{
 			name:  "escaped_string_arguments_name_first",
@@ -2377,6 +2396,11 @@ func TestEstimateBackend_ChatToolCallsRawJSON(t *testing.T) {
 			want:  "pingpong",
 		},
 		{
+			name:  "empty_function_object",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{}}`)},
+			want:  "",
+		},
+		{
 			name:  "object_arguments_compacted_in_input_order",
 			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"get_time","arguments":{"z": 1, "a": 2}}}`)},
 			want:  `get_time{"z":1,"a":2}`,
@@ -2392,18 +2416,56 @@ func TestEstimateBackend_ChatToolCallsRawJSON(t *testing.T) {
 			want:  "ok",
 		},
 		{
-			name: "invalid_shapes_skipped",
-			calls: []json.RawMessage{
-				nil,
-				json.RawMessage(""),
-				json.RawMessage("null"),
-				json.RawMessage("[]"),
-				json.RawMessage(`{"type":"function"}`),
-				json.RawMessage(`{"function":null}`),
-				json.RawMessage(`{"function":{"name":"ok"},"function":null}`),
-				json.RawMessage(`{"function":{"name":"ok"},`),
-			},
-			want: "",
+			name:            "numeric_arguments",
+			calls:           []json.RawMessage{json.RawMessage(`{"function":{"name":"f","arguments":42}}`)},
+			want:            "f",
+			nonCalibratable: true,
+		},
+		{
+			name:            "array_arguments",
+			calls:           []json.RawMessage{json.RawMessage(`{"function":{"name":"f","arguments":[1]}}`)},
+			want:            "f",
+			nonCalibratable: true,
+		},
+		{
+			name:            "nil_call",
+			calls:           []json.RawMessage{nil},
+			nonCalibratable: true,
+		},
+		{
+			name:            "empty_call",
+			calls:           []json.RawMessage{json.RawMessage("")},
+			nonCalibratable: true,
+		},
+		{
+			name:            "null_call",
+			calls:           []json.RawMessage{json.RawMessage("null")},
+			nonCalibratable: true,
+		},
+		{
+			name:            "array_call",
+			calls:           []json.RawMessage{json.RawMessage("[]")},
+			nonCalibratable: true,
+		},
+		{
+			name:            "missing_function",
+			calls:           []json.RawMessage{json.RawMessage(`{"type":"function"}`)},
+			nonCalibratable: true,
+		},
+		{
+			name:            "null_function",
+			calls:           []json.RawMessage{json.RawMessage(`{"function":null}`)},
+			nonCalibratable: true,
+		},
+		{
+			name:            "duplicate_function_null_last",
+			calls:           []json.RawMessage{json.RawMessage(`{"function":{"name":"ok"},"function":null}`)},
+			nonCalibratable: true,
+		},
+		{
+			name:            "truncated_call",
+			calls:           []json.RawMessage{json.RawMessage(`{"function":{"name":"ok"},`)},
+			nonCalibratable: true,
 		},
 	}
 
@@ -2412,26 +2474,9 @@ func TestEstimateBackend_ChatToolCallsRawJSON(t *testing.T) {
 			var p tokenPacker
 			appendChatToolCalls(&p, tc.calls)
 			assert.Equal(t, referencePack([]byte(tc.want)), p.Finish())
+			assert.Equal(t, tc.nonCalibratable, p.nonCalibratable)
 		})
 	}
-}
-
-// TestEstimateBackend_ChatToolCallsPlainAllocs verifies that plain UTF-8 raw
-// tool calls add no heap allocations when packed into a pre-sized tokenPacker.
-func TestEstimateBackend_ChatToolCallsPlainAllocs(t *testing.T) {
-	calls := []json.RawMessage{
-		json.RawMessage(`{"id":"call_1","type":"function","function":{"name":"tool_0","arguments":"plain-args-0"}}`),
-		json.RawMessage(`{"id":"call_2","type":"function","function":{"name":"tool_1","arguments":"plain-args-1"}}`),
-	}
-	var p tokenPacker
-	p.Grow(256)
-	allocs := testing.AllocsPerRun(50, func() {
-		p.out = p.out[:0]
-		p.n = 0
-		clear(p.tail[:])
-		appendChatToolCalls(&p, calls)
-	})
-	assert.Zero(t, allocs)
 }
 
 // A payload that cannot decode as standard base64 -- URL-safe alphabet, for
