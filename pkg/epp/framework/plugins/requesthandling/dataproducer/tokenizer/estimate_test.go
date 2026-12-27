@@ -419,6 +419,7 @@ func FuzzWriteCompactJSON(f *testing.F) {
 
 		ok := p.writeCompactJSON(raw)
 		if !ok {
+			require.False(t, json.Valid(raw), "valid JSON rejected: %q", raw)
 			require.Equal(t, wantOutLen, len(p.out))
 			require.Equal(t, wantN, p.n)
 			require.Equal(t, wantTail, p.tail)
@@ -1374,9 +1375,25 @@ func TestEstimateBackend_ResponsesTools(t *testing.T) {
 		"pretty formatting must compact without escaping literal HTML characters or altering strings")
 	assert.Equal(t, none, produce(`[{"name":"unterminated`),
 		"unterminated string in tools must roll back before input")
+	assert.Equal(t, none, produce(`[ {"name": "unterminated`),
+		"unterminated string after whitespace in tools must roll back partial bytes before input")
+
+	produceWithInstr := func(tools string) []uint32 {
+		tp, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+			Responses: (&fwkrequest.ResponsesRequest{
+				Tools:        json.RawMessage(tools),
+				Instructions: "system prompt",
+			}).WithInput("hello world"),
+		})
+		require.NoError(t, err)
+		require.Len(t, tp.Prompts, 1)
+		return tp.Prompts[0].TokenIDs
+	}
+	assert.Equal(t, produceWithInstr(""), produceWithInstr(`[ {"name": "unterminated`),
+		"unterminated string after whitespace in tools must roll back partial bytes before instructions and input")
 
 	emptyInputTP, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
-		Responses: &fwkrequest.ResponsesRequest{Tools: json.RawMessage(`[{"name":"unterminated`)},
+		Responses: &fwkrequest.ResponsesRequest{Tools: json.RawMessage(`[ {"name": "unterminated`)},
 	})
 	require.NoError(t, err)
 	assert.Nil(t, emptyInputTP.Prompts[0].TokenIDs,
@@ -2452,7 +2469,12 @@ func TestEstimateBackend_ChatToolsInvalidRollback(t *testing.T) {
 			assert.Nil(t, emptyMsg.Prompts[0].TokenIDs)
 		})
 	}
+}
 
+// TestTokenPacker_WriteCompactJSONArrayRestoresPrefix checks that a failed
+// array write restores p.out, p.n, and the partial p.tail bytes of a prefix
+// whose length is not a multiple of BytesPerToken.
+func TestTokenPacker_WriteCompactJSONArrayRestoresPrefix(t *testing.T) {
 	var p tokenPacker
 	p.WriteString("prefix")
 	assert.False(t, p.writeCompactJSONArray([]json.RawMessage{json.RawMessage(`{"a":1}`), json.RawMessage(`{"b":"open`)}))
@@ -2493,23 +2515,53 @@ func TestEstimateBackend_ChatToolsNoExtraAllocs(t *testing.T) {
 			assert.Equal(t, baseAllocs, got)
 		})
 	}
+}
 
+// TestResponses_OneAllocation verifies that a Responses request with pretty raw
+// tools, string instructions, and a non-empty string input packs into one
+// allocation of the token buffer.
+func TestResponses_OneAllocation(t *testing.T) {
 	var prettyResp bytes.Buffer
 	prettyResp.WriteByte('[')
-	for i, raw := range pretty {
+	for i := range 20 {
 		if i > 0 {
 			prettyResp.WriteString(",\n")
 		}
-		prettyResp.Write(raw)
+		prettyResp.WriteString("{\n  \"type\": \"function\",\n  \"function\": {\n    \"name\": \"tool_" + strconv.Itoa(i) + "\",\n    \"description\": \"fetch records\"\n  }\n}")
 	}
 	prettyResp.WriteByte(']')
-	respBody := &fwkrequest.InferenceRequestBody{Responses: (&fwkrequest.ResponsesRequest{
-		Tools: prettyResp.Bytes(),
-	}).WithInput("")}
-	respAllocs := testing.AllocsPerRun(50, func() {
-		_, _ = estimateBackend{}.produce(context.Background(), respBody)
-	})
-	assert.Equal(t, baseAllocs, respAllocs, "pretty responses tools must reserve the token buffer once")
+	var compactResp bytes.Buffer
+	require.NoError(t, json.Compact(&compactResp, prettyResp.Bytes()))
+
+	const instructions = "you are a helpful assistant"
+	input := strings.Repeat("hello world ", 1024)
+	for _, tc := range []struct {
+		name         string
+		instructions string
+	}{
+		{name: "input_only"},
+		{name: "with_instructions", instructions: instructions},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := (&fwkrequest.ResponsesRequest{
+				Tools: prettyResp.Bytes(),
+			}).WithInput(input)
+			if tc.instructions != "" {
+				resp.Instructions = tc.instructions
+			}
+			allocs := testing.AllocsPerRun(50, func() {
+				var p tokenPacker
+				_ = (estimateBackend{}).responses(&p, resp)
+				packedSink = p.Finish()
+			})
+			got := packedSink
+			wantBytes := len(prettyResp.Bytes()) + len(tc.instructions) + len(input)
+			assert.Equal(t, sizeBaseline(wantBytes), allocs,
+				"responses with tools and string input must pack in one allocation")
+			want := compactResp.String() + tc.instructions + input
+			assert.Equal(t, referencePack([]byte(want)), got)
+		})
+	}
 }
 
 // TestEstimateBackend_MessagesToolsAffectPrefix is the /v1/messages analog of

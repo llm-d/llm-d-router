@@ -838,22 +838,30 @@ func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesReques
 	if r.PreviousResponseID != "" || r.Conversation != nil {
 		p.nonCalibratable = true
 	}
-	if trimmed := bytes.TrimSpace(r.Tools); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-		p.Grow(len(trimmed))
-		if !p.writeCompactJSON(trimmed) {
-			p.nonCalibratable = true
-		}
+	trimmed := bytes.TrimSpace(r.Tools)
+	hasTools := len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+	sys, hasSys := r.Instructions.(string)
+	if r.Instructions != nil && !hasSys {
+		p.nonCalibratable = true
 	}
-	if r.Instructions != nil {
-		if sys, ok := r.Instructions.(string); ok {
-			if sys != "" {
-				p.WriteString(sys)
-			}
-		} else {
-			p.nonCalibratable = true
-		}
+	input := r.Input()
+	grow := len(sys)
+	if hasTools {
+		grow += len(trimmed)
 	}
-	return b.appendResponsesInput(p, nil, r.Input())
+	if inStr, ok := input.(string); ok {
+		grow += len(inStr)
+	}
+	if grow > 0 {
+		p.Grow(grow)
+	}
+	if hasTools && !p.writeCompactJSON(trimmed) {
+		p.nonCalibratable = true
+	}
+	if sys != "" {
+		p.WriteString(sys)
+	}
+	return b.appendResponsesInput(p, nil, input)
 }
 
 // appendResponsesInput flattens the Responses Input field: a plain string, or
@@ -1213,12 +1221,9 @@ func rawToolsUpperBound(items []json.RawMessage) int {
 	return n
 }
 
-// writeCompactJSON streams raw into the packer without RFC 8259 whitespace
-// outside JSON strings. Callers must pass valid JSON, matching
-// reqcommon.MarshalRequestBody. It skips structural validation and preserves
-// literal '<', '>', '&', U+2028, and U+2029 without HTML escaping. On empty
-// input, whitespace-only input, or an unterminated string, it restores the
-// packer state and returns false.
+// writeCompactJSON writes raw via appendCompactJSON and restores the packer
+// when it returns false. As in reqcommon.MarshalRequestBody, raw must be valid
+// JSON, is not validated, and keeps '<', '>', '&', U+2028, and U+2029 literal.
 func (p *tokenPacker) writeCompactJSON(raw []byte) bool {
 	outLen, n, tail := len(p.out), p.n, p.tail
 	if !p.appendCompactJSON(raw) {
@@ -1251,6 +1256,9 @@ func (p *tokenPacker) writeCompactJSONArray(items []json.RawMessage) bool {
 	return true
 }
 
+// appendCompactJSON writes raw without RFC 8259 whitespace outside strings. It
+// returns false for empty or whitespace-only input or an unterminated string,
+// possibly after writing part of raw.
 func (p *tokenPacker) appendCompactJSON(raw []byte) bool {
 	i := reqcommon.SkipJSONSpace(raw, 0)
 	if i >= len(raw) {
@@ -1259,6 +1267,7 @@ func (p *tokenPacker) appendCompactJSON(raw []byte) bool {
 	start := i
 	for i < len(raw) {
 		c := raw[i]
+		// Bytes above '"' are neither a quote nor RFC 8259 whitespace.
 		if c > '"' {
 			i++
 			continue
@@ -1309,6 +1318,8 @@ func skipJSONStringEnd(raw []byte, start int) (int, bool) {
 
 func (p *tokenPacker) restore(outLen, n int, tail [fwkrequest.BytesPerToken]byte) {
 	if outLen == 0 {
+		// Drop any Grow capacity so an empty stream finishes as nil, matching a
+		// request without tools.
 		p.out = nil
 	} else {
 		p.out = p.out[:outLen]
