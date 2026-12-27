@@ -30,6 +30,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -3031,6 +3032,123 @@ func TestReplaceMediaURLsStep_InputAudio_RejectedBeforeDownloads(t *testing.T) {
 	}
 	if got := hits.Load(); got != 0 {
 		t.Fatalf("expected no download before inline validation rejected the request, got %d request(s)", got)
+	}
+}
+
+func mediaURLPart(partType, rawURL string) map[string]any {
+	return map[string]any{"type": partType, partType: map[string]any{"url": rawURL}}
+}
+
+func chatMediaReqCtx(parts ...any) *pipeline.RequestContext {
+	return &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body:         map[string]any{"messages": []any{map[string]any{"role": "user", "content": parts}}},
+	}
+}
+
+func newCountingPNGServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", testImagePNGMIME)
+		_, _ = w.Write([]byte("png-bytes"))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+func TestReplaceMediaURLsStep_DataURI_RejectedBeforeDownloads(t *testing.T) {
+	srv, hits := newCountingPNGServer(t)
+	oversized := strings.Repeat("A", 2*1024*1024)
+	tests := []struct {
+		name        string
+		params      map[string]any
+		remoteCount int
+		tail        []any
+		wantErr     string
+	}{
+		{"malformed_after_remote_url", nil, 1, []any{mediaURLPart("image_url", "data:image/png,not-base64")}, "parsing data URI"},
+		{"disallowed_mime_after_more_than_max_concurrent_urls", nil, 11, []any{mediaURLPart("image_url", "DATA:text/plain;base64,AAAA")}, "not allowed"},
+		{"oversized_audio_after_remote_url", map[string]any{"max_download_size": 1}, 1, []any{mediaURLPart("audio_url", "data:"+testAudioWAVMIME+";base64,"+oversized)}, "exceeds size limit"},
+		{"oversized_image_with_explicit_cap_after_remote_url", map[string]any{"max_image_download_size": 1}, 1, []any{mediaURLPart("image_url", "data:"+testImagePNGMIME+";base64,"+oversized)}, "exceeds size limit"},
+		{"input_audio_precedes_data_uri", nil, 1, []any{
+			mediaURLPart("image_url", "data:text/plain;base64,AAAA"),
+			map[string]any{"type": "input_audio", "input_audio": map[string]any{"data": "AAAA", "format": "aiff"}},
+		}, "input_audio"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			hits.Store(0)
+			content := make([]any, 0, tc.remoteCount+len(tc.tail))
+			for i := range tc.remoteCount {
+				content = append(content, mediaURLPart("image_url", srv.URL+"/img-"+strconv.Itoa(i)+".png"))
+			}
+			content = append(content, tc.tail...)
+			reqCtx := chatMediaReqCtx(content...)
+
+			err := newLoopbackStep(t, tc.params).Execute(t.Context(), reqCtx)
+			if !errors.Is(err, pipeline.ErrBadRequest) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Execute() err = %v, want ErrBadRequest containing %q", err, tc.wantErr)
+			}
+			if got := hits.Load(); got != 0 || len(reqCtx.MultimodalEntries) != 0 {
+				t.Fatalf("after rejection: hits=%d entries=%d, want 0 and 0", got, len(reqCtx.MultimodalEntries))
+			}
+		})
+	}
+}
+
+func TestReplaceMediaURLsStep_ValidDataURIWithRemoteURLRewrites(t *testing.T) {
+	srv, hits := newCountingPNGServer(t)
+	const dataURI = "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+	reqCtx := chatMediaReqCtx(mediaURLPart("image_url", dataURI), mediaURLPart("image_url", srv.URL+"/img.png"))
+	if err := newLoopbackStep(t, nil).Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 origin hit, got %d", got)
+	}
+	if len(reqCtx.MultimodalEntries) != 2 || reqCtx.MultimodalEntries[0].Modality != reqcommon.ModalityImage || reqCtx.MultimodalEntries[1].Modality != reqcommon.ModalityImage {
+		t.Fatalf("MultimodalEntries = %+v, want 2 image entries", reqCtx.MultimodalEntries)
+	}
+	content := reqCtx.Body["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	wantRemote := "data:" + testImagePNGMIME + ";base64," + base64.StdEncoding.EncodeToString([]byte("png-bytes"))
+	for i, want := range []string{dataURI, wantRemote} {
+		if got := content[i].(map[string]any)["image_url"].(map[string]any)["url"].(string); got != want {
+			t.Errorf("part %d url = %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestReplaceMediaURLsStep_DownloadFailureJoinsInFlightDownloads(t *testing.T) {
+	var inFlight atomic.Int32
+	slowStarted := make(chan struct{})
+	step := newLoopbackStep(t, nil)
+	step.client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/slow.png" {
+			inFlight.Add(1)
+			defer inFlight.Add(-1)
+			close(slowStarted)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		select {
+		case <-slowStarted:
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+		return &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})}
+
+	reqCtx := chatMediaReqCtx(mediaURLPart("image_url", "http://media.invalid/slow.png"), mediaURLPart("image_url", "http://media.invalid/fail.png"))
+	err := step.Execute(t.Context(), reqCtx)
+	var upstreamErr *pipeline.UpstreamError
+	if !errors.As(err, &upstreamErr) || upstreamErr.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("Execute() err = %v, want *pipeline.UpstreamError with status 500", err)
+	}
+	if got := inFlight.Load(); got != 0 || len(reqCtx.MultimodalEntries) != 0 {
+		t.Fatalf("after error: inFlight=%d entries=%d, want 0 and 0", got, len(reqCtx.MultimodalEntries))
 	}
 }
 
