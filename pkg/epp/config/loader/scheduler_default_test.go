@@ -34,23 +34,27 @@ import (
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
+	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointhealth"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
 // TestScheduleDefaultProfileFilterWithPrefixAffinity runs the default scheduling
-// profile end to end, built from the real default config: the utilization
-// detector filters candidates before the queue, KV cache, and prefix cache
-// scorers run with the default weights. It pins the interaction between the
-// filter and prefix affinity, which the per-plugin tests do not cover, and
-// fails if a default weight changes or the filter stops being injected.
+// profile end to end, built from the real default config: the endpoint health
+// filter and the utilization detector filter candidates before the queue, KV
+// cache, and prefix cache scorers run with the default weights. It pins the
+// interaction between the filters and prefix affinity, which the per-plugin
+// tests do not cover, and fails if a default weight changes or a filter is
+// missing.
 func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 	registerTestPlugins(t)
 	// The config-loading tests register a mock saturation detector and only some
 	// of the default scorers. Register the real factories the default config
 	// names so the test exercises the shipped plugins.
+	fwkplugin.Register(endpointhealth.EndpointHealthFilterType, fwkplugin.StabilityBeta, endpointhealth.Factory)
 	fwkplugin.Register(utilization.UtilizationDetectorType, fwkplugin.StabilityStable, utilization.UtilizationDetectorFactory)
 	fwkplugin.Register(endpointattribute.EndpointAttributeScorerType, fwkplugin.StabilityBeta, endpointattribute.EndpointAttributeScorerFactory)
 
@@ -66,6 +70,7 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 		queue      int
 		kvCache    float64
 		prefixFull bool
+		pollsFail  bool
 	}
 
 	tests := []struct {
@@ -98,6 +103,17 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 			},
 			wantPicked: "pod2",
 			wantScores: map[string]float64{"pod2": 3.8, "pod3": 1.8},
+		},
+		{
+			// The default poll source is the metrics source of the same config, so
+			// an endpoint whose scrapes fail is removed before scoring.
+			name: "an endpoint whose metric polls fail is filtered before scoring",
+			endpoints: []endpointSpec{
+				{name: "pod1", queue: 0, kvCache: 0.1, prefixFull: true, pollsFail: true},
+				{name: "pod2", queue: 0, kvCache: 0.1},
+			},
+			wantPicked: "pod2",
+			wantScores: map[string]float64{"pod2": 3.8},
 		},
 		{
 			// Every endpoint is at or over the threshold, so the filter fails open
@@ -135,6 +151,10 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 					matchedBlocks = 10
 				}
 				endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(matchedBlocks, 10, 1))
+				if spec.pollsFail {
+					endpoint.Put(fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType),
+						&fwkdl.PollStatus{ConsecutiveFailures: 3, FailingSince: scrapedAt.Add(-10 * time.Second)})
+				}
 				endpoints = append(endpoints, endpoint)
 			}
 
