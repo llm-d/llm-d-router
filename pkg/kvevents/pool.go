@@ -15,6 +15,7 @@
 package kvevents
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -46,9 +47,9 @@ import (
 )
 
 const (
-	defaultEventSourceDeviceTier = kvcache.GPUTier
-	defaultPodSelector           = ""
-	defaultMaxConcurrentReplays  = 8
+	defaultEventSourceDeviceTier  = kvcache.GPUTier
+	defaultPodSelector            = ""
+	defaultMaxConcurrentSnapshots = 8
 )
 
 // normalizeDeviceTier lowercases an event's device tier and defaults an empty
@@ -285,10 +286,13 @@ type PodDiscoveryConfig struct {
 	// SocketPort + that rank, so rank numbering that restarts per node still
 	// reaches the right publisher. Zero keeps the rank-index behavior.
 	GrpcBasePort int `json:"grpcBasePort,omitempty"`
-	// MaxConcurrentReplays bounds the snapshot loads in flight across the
+	// MaxConcurrentSnapshots bounds the snapshot loads in flight across the
 	// pool's subscribers. A snapshot's timeout starts once it holds a slot, so
 	// a load that waits for one does not fail.
 	// Default: 8.
+	MaxConcurrentSnapshots int `json:"maxConcurrentSnapshots,omitempty"`
+	// Deprecated: MaxConcurrentReplays is the old name of
+	// MaxConcurrentSnapshots. It applies when that is not set.
 	MaxConcurrentReplays int `json:"maxConcurrentReplays,omitempty"`
 }
 
@@ -367,9 +371,9 @@ type Pool struct {
 	// eventFreshness is the indexer's view of how current each pod's blocks
 	// are. Nil until SetEventFreshness wires it.
 	eventFreshness *kvcache.EventFreshness
-	// replayLimiter is shared by every subscriber of the pool, so a burst of
+	// snapshotLimiter is shared by every subscriber of the pool, so a burst of
 	// joining pods does not load all of their snapshots at once.
-	replayLimiter   *semaphore.Weighted
+	snapshotLimiter *semaphore.Weighted
 	snapshotTimeout time.Duration
 	// recorder appends every received wire event to a file sink when event
 	// recording is configured; nil otherwise.
@@ -411,20 +415,23 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 			"which the EPP subscribes to by default, or set kvEventsConfig.allowUntrustedPublishers", cfg.ZMQEndpoint)
 	}
 
-	maxConcurrentReplays := defaultMaxConcurrentReplays
+	maxConcurrentSnapshots := defaultMaxConcurrentSnapshots
 	if pd := cfg.PodDiscoveryConfig; pd != nil {
 		if pd.GrpcBasePort < 0 {
 			return nil, fmt.Errorf(
 				"podDiscoveryConfig.grpcBasePort must not be negative, got %d",
 				pd.GrpcBasePort)
 		}
-		if pd.MaxConcurrentReplays < 0 {
-			return nil, fmt.Errorf("kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays must not be negative, got %d",
-				pd.MaxConcurrentReplays)
+		configured := pd.MaxConcurrentSnapshots
+		if old := pd.MaxConcurrentReplays; old != 0 {
+			log.Log.Info("kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays is deprecated, use maxConcurrentSnapshots")
+			configured = cmp.Or(configured, old)
 		}
-		if pd.MaxConcurrentReplays > 0 {
-			maxConcurrentReplays = pd.MaxConcurrentReplays
+		if configured < 0 {
+			return nil, fmt.Errorf("kvEventsConfig.podDiscoveryConfig.maxConcurrentSnapshots must not be negative, got %d",
+				configured)
 		}
+		maxConcurrentSnapshots = cmp.Or(configured, maxConcurrentSnapshots)
 	}
 
 	p := &Pool{
@@ -439,7 +446,7 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 		dedup:           newEventDedupFilter(),
 		anchors:         newPartialBlockAnchors(),
 		tracer:          newEventTracer(cfg.Tracing),
-		replayLimiter:   semaphore.NewWeighted(int64(maxConcurrentReplays)),
+		snapshotLimiter: semaphore.NewWeighted(int64(maxConcurrentSnapshots)),
 		snapshotTimeout: snapshotTimeout,
 	}
 	if cfg.EventRecordingPath != "" {

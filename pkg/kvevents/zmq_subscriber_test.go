@@ -500,18 +500,18 @@ func startSnapshotServer(t *testing.T, ctx context.Context) (*snapshotServer, st
 
 func newSnapshotHarness(t *testing.T, cut int64, batches ...[]byte) (*subscriberHarness, *snapshotServer) {
 	t.Helper()
-	return newSnapshotHarnessWithTimers(t, kvevents.ReplayTimersForTest{}, cut, batches...)
+	return newSnapshotHarnessWithTimers(t, kvevents.SubscriberTimersForTest{}, cut, batches...)
 }
 
 func newSnapshotHarnessWithTimers(
-	t *testing.T, timers kvevents.ReplayTimersForTest, cut int64, batches ...[]byte,
+	t *testing.T, timers kvevents.SubscriberTimersForTest, cut int64, batches ...[]byte,
 ) (*subscriberHarness, *snapshotServer) {
 	t.Helper()
 	return newSnapshotHarnessWithTimeout(t, timers, 0, cut, batches...)
 }
 
 func newSnapshotHarnessWithTimeout(
-	t *testing.T, timers kvevents.ReplayTimersForTest, snapshotTimeout time.Duration, cut int64, batches ...[]byte,
+	t *testing.T, timers kvevents.SubscriberTimersForTest, snapshotTimeout time.Duration, cut int64, batches ...[]byte,
 ) (*subscriberHarness, *snapshotServer) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -524,7 +524,7 @@ func newSnapshotHarnessWithTimeout(
 	server, snapshotEndpoint := startSnapshotServer(t, ctx)
 	server.set(cut, batches...)
 
-	subManager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers)
+	subManager := kvevents.NewSubscriberManagerWithTimersForTest(pool, timers)
 	t.Cleanup(func() {
 		_ = pub.Close()
 		shutdownSubscriberManager(ctx, subManager)
@@ -588,7 +588,7 @@ func TestZMQSubscriber_UnavailableSnapshotIndexesLiveEvents(t *testing.T) {
 }
 
 func TestZMQSubscriber_SilentSnapshotServerTimesOut(t *testing.T) {
-	h, server := newSnapshotHarnessWithTimeout(t, kvevents.ReplayTimersForTest{}, 100*time.Millisecond, 5)
+	h, server := newSnapshotHarnessWithTimeout(t, kvevents.SubscriberTimersForTest{}, 100*time.Millisecond, 5)
 	server.mu.Lock()
 	server.silent = true
 	server.mu.Unlock()
@@ -602,7 +602,7 @@ func TestZMQSubscriber_SilentSnapshotServerTimesOut(t *testing.T) {
 func TestZMQSubscriber_SnapshotCooldown(t *testing.T) {
 	t.Run("short_cooldown_allows_retry_after_expiry", func(t *testing.T) {
 		h, server := newSnapshotHarnessWithTimers(t,
-			kvevents.ReplayTimersForTest{Cooldown: 150 * time.Millisecond}, -2)
+			kvevents.SubscriberTimersForTest{Cooldown: 150 * time.Millisecond}, -2)
 		// The snapshot is unavailable, so the block is indexed from the live event.
 		h.send(t, 5, buildDistinctBlockStoredPayload(t, 100))
 		require.Eventually(t, func() bool { return server.requests.Load() == 1 && h.indexed(100) },
@@ -629,7 +629,7 @@ func TestZMQSubscriber_SnapshotCooldown(t *testing.T) {
 
 	t.Run("non_positive_cooldown_falls_back_to_default", func(t *testing.T) {
 		h, server := newSnapshotHarnessWithTimers(t,
-			kvevents.ReplayTimersForTest{Cooldown: -time.Second}, -2)
+			kvevents.SubscriberTimersForTest{Cooldown: -time.Second}, -2)
 		h.send(t, 5, buildDistinctBlockStoredPayload(t, 100))
 		h.send(t, 6, buildDistinctBlockStoredPayload(t, 200))
 		require.Eventually(t, func() bool { return h.indexed(100) && h.indexed(200) },
@@ -767,7 +767,7 @@ func TestZMQSubscriber_GapAndCooldownDropMetrics(t *testing.T) {
 		5*time.Second, 50*time.Millisecond)
 	gapsBefore := readCounterVec(t, metrics.EventsSequenceGaps, podID)
 	missedBefore := readCounterVec(t, metrics.EventsMissed, podID)
-	droppedBefore := readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown")
+	droppedBefore := readCounterVec(t, metrics.EventsDropped, podID, "snapshot_cooldown")
 
 	// Sequence 4 leaves a gap of 3 missed events (1, 2, 3).
 	h.send(t, 4, buildDistinctBlockStoredPayload(t, 400))
@@ -776,14 +776,14 @@ func TestZMQSubscriber_GapAndCooldownDropMetrics(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond)
 
 	assert.Equal(t, missedBefore+3, readCounterVec(t, metrics.EventsMissed, podID))
-	assert.Equal(t, droppedBefore+1, readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown"))
+	assert.Equal(t, droppedBefore+1, readCounterVec(t, metrics.EventsDropped, podID, "snapshot_cooldown"))
 	assert.False(t, h.indexed(400), "an event past an unrecovered gap must not reach the index")
 	assert.Equal(t, int32(2), server.requests.Load(), "the gap waits out the cooldown")
 
 	// Seq 5 follows the dropped seq 4, so no further sequence is missed.
 	h.send(t, 5, buildDistinctBlockStoredPayload(t, 500))
 	require.Eventually(t, func() bool {
-		return readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown") >= droppedBefore+2
+		return readCounterVec(t, metrics.EventsDropped, podID, "snapshot_cooldown") >= droppedBefore+2
 	}, 5*time.Second, 50*time.Millisecond)
 	assert.Equal(t, gapsBefore+1, readCounterVec(t, metrics.EventsSequenceGaps, podID))
 	assert.Equal(t, missedBefore+3, readCounterVec(t, metrics.EventsMissed, podID))
@@ -791,7 +791,7 @@ func TestZMQSubscriber_GapAndCooldownDropMetrics(t *testing.T) {
 	// Seq 8 misses seq 6 and 7.
 	h.send(t, 8, buildDistinctBlockStoredPayload(t, 800))
 	require.Eventually(t, func() bool {
-		return readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown") >= droppedBefore+3
+		return readCounterVec(t, metrics.EventsDropped, podID, "snapshot_cooldown") >= droppedBefore+3
 	}, 5*time.Second, 50*time.Millisecond)
 	assert.Equal(t, gapsBefore+2, readCounterVec(t, metrics.EventsSequenceGaps, podID))
 	assert.Equal(t, missedBefore+5, readCounterVec(t, metrics.EventsMissed, podID))
@@ -799,7 +799,7 @@ func TestZMQSubscriber_GapAndCooldownDropMetrics(t *testing.T) {
 	// Seq 10 misses seq 9.
 	h.send(t, 10, buildDistinctBlockStoredPayload(t, 1000))
 	require.Eventually(t, func() bool {
-		return readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown") >= droppedBefore+4
+		return readCounterVec(t, metrics.EventsDropped, podID, "snapshot_cooldown") >= droppedBefore+4
 	}, 5*time.Second, 50*time.Millisecond)
 	assert.Equal(t, gapsBefore+3, readCounterVec(t, metrics.EventsSequenceGaps, podID))
 	assert.Equal(t, missedBefore+6, readCounterVec(t, metrics.EventsMissed, podID))

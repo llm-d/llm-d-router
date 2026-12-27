@@ -161,9 +161,10 @@ an error with both values and does not load the snapshot. It keeps asking for
 the sequence number, and loads a snapshot once the engine restarts with a
 matching topic.
 
-`kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
+`kvEventsConfig.podDiscoveryConfig.maxConcurrentSnapshots` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait
-for a slot, and a snapshot's timeout starts once it holds one.
+for a slot, and a snapshot's timeout starts once it holds one. The old name,
+`maxConcurrentReplays`, still works.
 
 See [llm-d-kv-cache/docs/configuration.md](https://github.com/llm-d/llm-d-kv-cache/blob/main/docs/configuration.md)
 for nested parameter details.

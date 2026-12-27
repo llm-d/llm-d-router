@@ -192,8 +192,8 @@ func TestFailedResyncKeepsEndpointState(t *testing.T) {
 	endpoint := listenEphemeral(t, pub)
 	defer pub.Close()
 	server, snapshotEndpoint := startSnapshotServer(t, ctx)
-	manager := kvevents.NewSubscriberManagerWithReplayTimersForTest(transport,
-		kvevents.ReplayTimersForTest{Cooldown: 150 * time.Millisecond})
+	manager := kvevents.NewSubscriberManagerWithTimersForTest(transport,
+		kvevents.SubscriberTimersForTest{Cooldown: 150 * time.Millisecond})
 	defer manager.Shutdown(ctx)
 	require.NoError(t, manager.EnsureSubscriber(ctx, "pod", "10.0.0.1:8000", endpoint, snapshotEndpoint, "kv@", true))
 	h := &subscriberHarness{ctx: ctx, pub: pub, topic: []byte("kv@wire:8000@model")}

@@ -187,11 +187,11 @@ func newChunkedSnapshotHarness(
 	t *testing.T, configure func(*chunkedSnapshotServer),
 ) (*subscriberHarness, *chunkedSnapshotServer) {
 	t.Helper()
-	return newChunkedSnapshotHarnessWithTimers(t, kvevents.ReplayTimersForTest{}, configure)
+	return newChunkedSnapshotHarnessWithTimers(t, kvevents.SubscriberTimersForTest{}, configure)
 }
 
 func newChunkedSnapshotHarnessWithTimers(
-	t *testing.T, timers kvevents.ReplayTimersForTest,
+	t *testing.T, timers kvevents.SubscriberTimersForTest,
 	configure func(*chunkedSnapshotServer),
 ) (*subscriberHarness, *chunkedSnapshotServer) {
 	t.Helper()
@@ -199,7 +199,7 @@ func newChunkedSnapshotHarnessWithTimers(
 }
 
 func newChunkedSnapshotHarnessWithTopic(
-	t *testing.T, timers kvevents.ReplayTimersForTest,
+	t *testing.T, timers kvevents.SubscriberTimersForTest,
 	topicFilter, topic string, configure func(*chunkedSnapshotServer),
 ) (*subscriberHarness, *chunkedSnapshotServer) {
 	t.Helper()
@@ -207,7 +207,7 @@ func newChunkedSnapshotHarnessWithTopic(
 }
 
 func newChunkedSnapshotHarnessWithTimeout(
-	t *testing.T, timers kvevents.ReplayTimersForTest, snapshotTimeout time.Duration,
+	t *testing.T, timers kvevents.SubscriberTimersForTest, snapshotTimeout time.Duration,
 	topicFilter, topic string, configure func(*chunkedSnapshotServer),
 ) (*subscriberHarness, *chunkedSnapshotServer) {
 	t.Helper()
@@ -230,7 +230,7 @@ func newChunkedSnapshotHarnessWithTimeout(
 	configure(server)
 	server.mu.Unlock()
 
-	subManager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers)
+	subManager := kvevents.NewSubscriberManagerWithTimersForTest(pool, timers)
 	require.NoError(t, subManager.EnsureSubscriber(
 		ctx, t.Name(), "10.0.0.1:8000", pubEndpoint, snapshotEndpoint, topicFilter, true))
 	t.Cleanup(func() {
@@ -431,7 +431,7 @@ func resident(h *subscriberHarness, hash uint64) bool {
 
 const sglangTestTopic = "kv@10.0.0.1:8000@TestModel"
 
-var fastCursorPoll = kvevents.ReplayTimersForTest{CursorPoll: 100 * time.Millisecond}
+var fastCursorPoll = kvevents.SubscriberTimersForTest{CursorPoll: 100 * time.Millisecond}
 
 func TestSGLangChunkedSnapshot_LoadsOnConnectWithoutALiveFrame(t *testing.T) {
 	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
@@ -547,7 +547,7 @@ func TestSGLangChunkedSnapshot_IdleCursorShowsARestart(t *testing.T) {
 }
 
 func TestSGLangChunkedSnapshot_FailedPublisherIsAskedAgainOnlyAfterARestart(t *testing.T) {
-	timers := kvevents.ReplayTimersForTest{CursorPoll: 100 * time.Millisecond, Cooldown: 200 * time.Millisecond}
+	timers := kvevents.SubscriberTimersForTest{CursorPoll: 100 * time.Millisecond, Cooldown: 200 * time.Millisecond}
 	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
 		s.status = kvevents.SnapshotFailed
 		s.cursor = 5
@@ -653,7 +653,7 @@ func TestSGLangChunkedSnapshot_FailedPublisherStillCountsGaps(t *testing.T) {
 
 func TestSGLangChunkedSnapshot_RestartInALiveFrameMeasuresGapsInTheNewStream(t *testing.T) {
 	// The restart must show in a live frame, before the next cursor poll.
-	timers := kvevents.ReplayTimersForTest{CursorPoll: time.Second}
+	timers := kvevents.SubscriberTimersForTest{CursorPoll: time.Second}
 	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
 		s.status = kvevents.SnapshotFailed
 		s.cursor = 5
@@ -683,7 +683,7 @@ func TestSGLangChunkedSnapshot_RestartInALiveFrameMeasuresGapsInTheNewStream(t *
 }
 
 func TestSGLangChunkedSnapshot_GapCountedInCooldownIsNotCountedByAPoll(t *testing.T) {
-	timers := kvevents.ReplayTimersForTest{CursorPoll: 100 * time.Millisecond, Cooldown: time.Second}
+	timers := kvevents.SubscriberTimersForTest{CursorPoll: 100 * time.Millisecond, Cooldown: time.Second}
 	anotherCursor := int64(9)
 	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
 		// The chunks do not match, so the load on connect fails.
@@ -1011,7 +1011,7 @@ func TestSGLangChunkedSnapshot_EmptyTopicLoadsOnConnectOnly(t *testing.T) {
 	// With an empty topic filter and SGLang's default empty topic, the live
 	// frames and the snapshot name the empty topic. The snapshot loads on
 	// connect, and the frames after it follow the stream.
-	h, server := newChunkedSnapshotHarnessWithTopic(t, kvevents.ReplayTimersForTest{}, "", "",
+	h, server := newChunkedSnapshotHarnessWithTopic(t, kvevents.SubscriberTimersForTest{}, "", "",
 		func(s *chunkedSnapshotServer) {
 			s.cursor = 5
 			s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
@@ -1032,7 +1032,7 @@ func TestSGLangChunkedSnapshot_EmptyTopicLoadsOnConnectOnly(t *testing.T) {
 }
 
 // topicMismatchTimers let a poll follow a failed load and a reconnect at once.
-var topicMismatchTimers = kvevents.ReplayTimersForTest{
+var topicMismatchTimers = kvevents.SubscriberTimersForTest{
 	CursorPoll:    100 * time.Millisecond,
 	Cooldown:      100 * time.Millisecond,
 	RetryInterval: 100 * time.Millisecond,
