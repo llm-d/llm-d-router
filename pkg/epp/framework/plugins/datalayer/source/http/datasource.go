@@ -586,13 +586,15 @@ func tlsClientConfig(opts TLSOptions) (*tls.Config, *certwatcher.CertWatcher, er
 func (s *HTTPDataSource[T]) TypedName() fwkplugin.TypedName { return s.typedName }
 func (s *HTTPDataSource[T]) Interval() time.Duration        { return s.interval }
 
-// ScrapeHost returns the host the source scrapes for meta. ok is false unless
-// the source was built with WithAutoSharedScrape and has no TTL.
+var _ fwkdl.ScrapeHostProvider = (*HTTPDataSource[any])(nil)
+
+// ScrapeHost returns the host and port the source scrapes for meta. ok is false
+// unless the source was built with WithAutoSharedScrape and has no TTL.
 func (s *HTTPDataSource[T]) ScrapeHost(meta *fwkdl.EndpointMetadata) (host string, ok bool) {
 	if s.shared == nil || s.shared.ttl > 0 {
 		return "", false
 	}
-	return s.getEndpoint(meta).Hostname(), true
+	return s.getEndpoint(meta).Host, true
 }
 
 // Poll fetches and parses one tick. Exposed for tests; runtime uses Dispatch.

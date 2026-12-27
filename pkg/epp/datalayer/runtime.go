@@ -564,9 +564,11 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 
 	endpoint := fwkdl.NewEndpoint(endpointMetadata, nil)
 
-	dispatchers, ticker := r.alignDispatchers(endpoint)
+	registered := r.dispatchers.Dispatchers()
+	dispatchers, ticker := r.alignDispatchers(endpoint, registered)
 	if len(dispatchers) == 0 {
-		for _, d := range r.dispatchers.Dispatchers() {
+		dispatchers = make([]fwkdl.PollingDispatcher, 0, len(registered))
+		for _, d := range registered {
 			if id, ok := d.(*intervalDispatcher); ok {
 				d = newIntervalDispatcher(id.PollingDispatcher, id.period)
 			}

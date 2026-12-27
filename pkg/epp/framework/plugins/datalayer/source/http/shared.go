@@ -47,9 +47,10 @@ type sharedScrape struct {
 	now   func() time.Time
 	group singleflight.Group
 
-	mu        sync.Mutex
-	entries   map[string]sharedEntry
-	nextSweep time.Time
+	mu         sync.Mutex
+	entries    map[string]sharedEntry
+	nextSweep  time.Time
+	sweepTimer *time.Timer
 }
 
 type sharedEntry struct {
@@ -92,20 +93,26 @@ func (s *sharedScrape) get(ctx context.Context, key string, fetch func(context.C
 		return nil, time.Time{}, err
 	}
 	var slot fwkdl.ScrapeSlot
-	flight := key
 	if s.ttl == 0 {
 		slot, _ = fwkdl.ScrapeSlotFrom(ctx)
+	}
+	if !slot.Fresh {
+		if e, ok := s.lookup(key, slot.Index); ok {
+			return e.value, e.fetched, e.err
+		}
+	}
+	flight := key
+	if s.ttl == 0 {
 		// A poll never waits for the fetch of an earlier slot, so a lone endpoint
 		// fetches on every poll, as it does without sharing.
 		flight = strconv.FormatInt(slot.Index, 10) + " " + key
 	}
-	if e, ok := s.lookup(key, slot.Index); ok && !slot.Fresh {
-		return e.value, e.fetched, e.err
-	}
 	ch := s.group.DoChan(flight, func() (any, error) {
 		// A flight that finished between lookup and DoChan already stored it.
-		if e, ok := s.lookup(key, slot.Index); ok && !slot.Fresh {
-			return e, nil
+		if !slot.Fresh {
+			if e, ok := s.lookup(key, slot.Index); ok {
+				return e, nil
+			}
 		}
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultStepTimeout)
 		defer cancel()
@@ -150,6 +157,7 @@ func (s *sharedScrape) store(key string, slot fwkdl.ScrapeSlot, v any, err error
 		s.entries[key] = entry
 	}
 	if now.Before(s.nextSweep) {
+		s.scheduleSweepLocked(now)
 		return entry
 	}
 	for k, e := range s.entries {
@@ -158,11 +166,50 @@ func (s *sharedScrape) store(key string, slot fwkdl.ScrapeSlot, v any, err error
 		}
 	}
 	s.nextSweep = now.Add(s.sweepEvery())
+	s.scheduleSweepLocked(now)
 	return entry
 }
 
 func (s *sharedScrape) sweepEvery() time.Duration {
 	return max(10*s.ttl, time.Second)
+}
+
+// sweepDelayLocked returns how long to wait until the next sweep.
+func (s *sharedScrape) sweepDelayLocked(now time.Time) time.Duration {
+	if s.nextSweep.IsZero() {
+		return s.sweepEvery()
+	}
+	return max(s.nextSweep.Sub(now), 0)
+}
+
+// scheduleSweepLocked arms the sweep timer unless one is already running, and
+// stops it when no entries remain to drop.
+func (s *sharedScrape) scheduleSweepLocked(now time.Time) {
+	if len(s.entries) == 0 {
+		if s.sweepTimer != nil {
+			s.sweepTimer.Stop()
+			s.sweepTimer = nil
+		}
+		return
+	}
+	if s.sweepTimer == nil {
+		s.sweepTimer = time.AfterFunc(s.sweepDelayLocked(now), s.sweep)
+	}
+}
+
+// sweep drops expired entries and reschedules itself while entries remain.
+func (s *sharedScrape) sweep() {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, e := range s.entries {
+		if !now.Before(e.expires) {
+			delete(s.entries, k)
+		}
+	}
+	s.nextSweep = now.Add(s.sweepEvery())
+	s.sweepTimer = nil
+	s.scheduleSweepLocked(now)
 }
 
 func (s *sharedScrape) len() int {

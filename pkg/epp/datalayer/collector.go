@@ -111,7 +111,7 @@ func (c *Collector) Start(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint,
 			interval.start(now)
 		}
 	}
-	go c.run(ctx, ticker, ep, dispatchers, pollAddresses(ep.GetMetadata()))
+	go c.run(ctx, ticker, ep, dispatchers)
 	return nil
 }
 
@@ -131,7 +131,7 @@ func pollAddresses(meta *fwkdl.EndpointMetadata) [4]string {
 	return [4]string{meta.GetMetricsHost(), meta.GetNodeAddress(), meta.GetIPAddress(), meta.GetPort()}
 }
 
-func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, dispatchers []fwkdl.PollingDispatcher, addresses [4]string) {
+func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, dispatchers []fwkdl.PollingDispatcher) {
 	defer func() {
 		for _, d := range dispatchers {
 			if interval, ok := d.(*intervalDispatcher); ok {
@@ -149,16 +149,30 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 	}
 
 	// The addresses each dispatcher last polled, or the first ones.
-	lastPolled := make([][4]string, len(dispatchers))
-	for i := range lastPolled {
-		lastPolled[i] = addresses
+	hasClock := false
+	for _, disp := range dispatchers {
+		if interval, ok := disp.(*intervalDispatcher); ok && interval.clock != nil {
+			hasClock = true
+			break
+		}
+	}
+	var lastPolled [][4]string
+	if hasClock {
+		addresses := pollAddresses(ep.GetMetadata())
+		lastPolled = make([][4]string, len(dispatchers))
+		for i := range lastPolled {
+			lastPolled[i] = addresses
+		}
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.Channel():
-			ticked := time.Now()
+			var ticked time.Time
+			if hasClock {
+				ticked = time.Now()
+			}
 			for i, disp := range dispatchers {
 				if ctx.Err() != nil {
 					return
@@ -175,23 +189,27 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 					disp = interval.PollingDispatcher
 				}
 				dispCtx, cancel := context.WithTimeout(ctx, defaultCollectionTimeout)
-				// The first poll after a change of address does not share,
-				// because the last scrape can be from the server that had the
-				// address before.
-				meta := ep.GetMetadata()
-				addresses := pollAddresses(meta)
-				if ok && lastPolled[i] == addresses && interval.shared {
-					slot := interval.slot
-					slot.Metadata = meta
-					dispCtx = fwkdl.WithScrapeSlot(dispCtx, slot)
+				var addresses [4]string
+				if ok && interval.peers != nil {
+					// The first poll after a change of address does not share,
+					// because the last scrape can be from the server that had the
+					// address before.
+					meta := ep.GetMetadata()
+					addresses = pollAddresses(meta)
+					if lastPolled[i] == addresses && interval.shared {
+						slot := interval.slot
+						slot.Metadata = meta
+						dispCtx = fwkdl.WithScrapeSlot(dispCtx, slot)
+					}
 				}
-				lastPolled[i] = addresses
 				deadline, _ := dispCtx.Deadline()
 				start := time.Now()
 				err := disp.Dispatch(dispCtx, ep)
 				end := time.Now()
 				cancel()
-				if ok {
+				skipped := errors.Is(err, fwkdl.ErrPollSkipped)
+				if !skipped && ok && interval.peers != nil {
+					lastPolled[i] = addresses
 					interval.polled(end)
 				}
 				// Classified against the same instant the duration uses, so a
@@ -202,7 +220,7 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 				if ctx.Err() != nil {
 					return
 				}
-				if errors.Is(err, fwkdl.ErrPollSkipped) {
+				if skipped {
 					// No poll to count. The endpoint answers another replica, so an
 					// earlier failure run of this one is over.
 					statuses[i].record(ep, nil, end)

@@ -95,6 +95,19 @@ func (m *modelServers) answer(body string, err error) {
 	m.latency, m.body, m.err = 0, body, err
 }
 
+// setLatency makes the next scrapes take latency.
+func (m *modelServers) setLatency(latency time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.latency = latency
+}
+
+func (m *modelServers) abortedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.aborted
+}
+
 func (m *modelServers) between(from, to time.Time) []fetch {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -271,6 +284,8 @@ func TestMetricsSource_FetchesPerInterval(t *testing.T) {
 		latency  time.Duration
 		interval time.Duration // effective
 		want     int
+		distinct bool // each rank polls on its own schedule, so every fetch has its own timestamp
+		released int  // abort count when the first rank is released during a fetch
 	}{
 		{name: "missing_interval", params: `{}`, ranks: ranksOf("10.0.0.1", 8), interval: 50 * time.Millisecond, want: 3},
 		{name: "missing_interval_slower_base_tick", params: `{}`, base: 200 * time.Millisecond, ranks: ranksOf("10.0.0.1", 8), interval: 200 * time.Millisecond, want: 3},
@@ -282,7 +297,7 @@ func TestMetricsSource_FetchesPerInterval(t *testing.T) {
 		{name: "lone_rank", params: `{}`, ranks: ranksOf("10.0.0.1", 1), interval: 50 * time.Millisecond, want: 3},
 		{name: "off_with_zero", params: `{"sharedScrapeTTL":"0s"}`, ranks: ranksOf("10.0.0.1", 8), interval: 50 * time.Millisecond, want: 24},
 		{name: "off_with_empty", params: `{"sharedScrapeTTL":""}`, ranks: ranksOf("10.0.0.1", 8), interval: 50 * time.Millisecond, want: 24},
-		{name: "one_port_per_rank_is_not_shared", params: `{}`, ranks: onePortPerRank, interval: 50 * time.Millisecond, want: 24},
+		{name: "one_port_per_rank_is_not_shared", params: `{}`, ranks: onePortPerRank, interval: 50 * time.Millisecond, want: 24, distinct: true, released: 1},
 		{name: "one_port_per_rank_scraped_on_one_port", params: `{"port":9000}`, ranks: onePortPerRank, interval: 50 * time.Millisecond, want: 3},
 		{name: "two_servers", params: `{}`, ranks: append(ranksOf("10.0.0.1", 4), ranksOf("10.0.0.2", 4)...), interval: 50 * time.Millisecond, want: 6},
 		{name: "slow_source_before_metrics", params: `{}`, ranks: ranksOf("10.0.0.1", 8), other: &slowSource{takes: 30 * time.Millisecond}, interval: 50 * time.Millisecond, want: 3},
@@ -298,13 +313,36 @@ func TestMetricsSource_FetchesPerInterval(t *testing.T) {
 					sources = append([]datalayer.DataSourceConfig{{Plugin: *tc.other}}, sources...)
 				}
 				rt := startRuntime(t, tc.base, sources...)
-				_, stop := poll(t, rt, 7*time.Millisecond, tc.ranks...)
+				eps, stop := poll(t, rt, 7*time.Millisecond, tc.ranks...)
 				defer stop()
 
 				time.Sleep(2 * tc.interval)
 				from := time.Now()
 				time.Sleep(intervals * tc.interval)
-				assert.Len(t, servers.between(from, time.Now()), tc.want)
+				fetches := servers.between(from, time.Now())
+				assert.Len(t, fetches, tc.want)
+				if tc.distinct {
+					at := make(map[time.Time]struct{}, len(fetches))
+					for _, f := range fetches {
+						at[f.at] = struct{}{}
+					}
+					assert.Len(t, at, len(fetches), "one-port ranks poll on their own schedules")
+				}
+				if tc.released > 0 {
+					servers.setLatency(20 * time.Millisecond)
+					host := tc.ranks[0].MetricsHost
+					var last time.Time
+					for _, f := range servers.between(servers.start, time.Now()) {
+						if f.host == host && f.at.After(last) {
+							last = f.at
+						}
+					}
+					require.False(t, last.IsZero())
+					time.Sleep(time.Until(last.Add(tc.interval + 10*time.Millisecond)))
+					rt.ReleaseEndpoint(eps[0])
+					synctest.Wait()
+					assert.Equal(t, tc.released, servers.abortedCount())
+				}
 			})
 		})
 	}
@@ -1211,7 +1249,8 @@ func TestMetricsSource_NewServerOnReusedAddress(t *testing.T) {
 	}
 }
 
-// An endpoint can move to an address that another endpoint just gave up.
+// An endpoint can move to an address that another endpoint just gave up while
+// one rank still polls there.
 func TestMetricsSource_MovedToReusedAddress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		servers := &modelServers{start: time.Now()}
@@ -1221,22 +1260,43 @@ func TestMetricsSource_MovedToReusedAddress(t *testing.T) {
 			Extractors: []fwkplugin.Plugin{rec},
 		})
 		for i := range 40 { // hosts start their intervals at different times
-			removed, meta := rankMetadata(fmt.Sprintf("10.0.0.%d", i), 0), rankMetadata(fmt.Sprintf("10.0.1.%d", i), 0)
-			eps, stop := poll(t, rt, 0, removed, meta)
+			target := fmt.Sprintf("10.0.0.%d", i)
+			old0, old1 := rankMetadata(target, 0), rankMetadata(target, 1)
+			meta := rankMetadata(fmt.Sprintf("10.0.1.%d", i), 0)
+			eps, stop := poll(t, rt, 7*time.Millisecond, old0, old1, meta)
 			time.Sleep(time.Second)
 			synctest.Wait()
-			before := len(rec.updates[meta.GetID().Name])
 
+			// Wait for the target host to fetch. While that scrape is still
+			// cached, release one of its ranks and move the staggered endpoint
+			// in, so its first poll at the new address falls mid-slot. The
+			// other target rank keeps polling there.
+			host := old0.MetricsHost
+			var last time.Time
+			for _, f := range servers.between(servers.start, time.Now()) {
+				if f.host == host && f.at.After(last) {
+					last = f.at
+				}
+			}
+			require.False(t, last.IsZero())
+			time.Sleep(time.Until(last.Add(210 * time.Millisecond)))
 			rt.ReleaseEndpoint(eps[0])
+			rec.mu.Lock()
+			before := len(rec.updates[meta.GetID().Name])
+			rec.mu.Unlock()
 			moved := meta.Clone()
-			moved.MetricsHost = removed.MetricsHost
+			moved.MetricsHost = host
 			movedAt := time.Now()
-			eps[1].UpdateMetadata(moved)
+			eps[2].UpdateMetadata(moved)
 			time.Sleep(500 * time.Millisecond)
 			synctest.Wait()
-			reads := rec.updates[meta.GetID().Name]
+			rec.mu.Lock()
+			reads := slices.Clone(rec.updates[meta.GetID().Name])
+			rec.mu.Unlock()
 			if assert.Greater(t, len(reads), before, "%s has no data after the move", meta.MetricsHost) {
-				assert.False(t, reads[before].made.Before(movedAt), "%s has data of the removed server", meta.MetricsHost)
+				for _, u := range reads[before:] {
+					assert.False(t, u.made.Before(movedAt), "%s has data of the removed server", meta.MetricsHost)
+				}
 			}
 			stop()
 		}

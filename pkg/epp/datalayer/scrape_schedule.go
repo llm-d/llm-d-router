@@ -24,14 +24,6 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
-// scrapeSharer is implemented by polling sources that can share one scrape
-// between endpoints without a configured TTL.
-type scrapeSharer interface {
-	// ScrapeHost returns the host, without port, that the source scrapes for
-	// meta. ok is false when the source does not share scrapes automatically.
-	ScrapeHost(meta *fwkdl.EndpointMetadata) (host string, ok bool)
-}
-
 // scrapePeers holds the endpoints that each source polls on each host.
 type scrapePeers struct {
 	epoch  time.Time
@@ -51,6 +43,7 @@ type scrapePeer struct {
 // is late, except that the first poll after one that outlasted its slot does not
 // read an earlier scrape.
 type peerGroup struct {
+	mu        sync.Mutex
 	endpoints int
 	ticks     tickGrid
 	joined    int64 // base tick in which the last endpoint joined
@@ -77,9 +70,9 @@ func (p *scrapePeers) gridFrom(now time.Time, base time.Duration) tickGrid {
 	return tickGrid{zero: p.epoch.Add(now.Sub(p.epoch) % base), base: base}
 }
 
-// join adds an endpoint that ticks on own, and returns the grid it must tick on
-// from now: that of the endpoint that came first.
-func (p *scrapePeers) join(peer scrapePeer, own tickGrid, now time.Time) tickGrid {
+// join adds an endpoint that ticks on own, and returns the group and the grid
+// it must tick on from now: that of the endpoint that came first.
+func (p *scrapePeers) join(peer scrapePeer, own tickGrid, now time.Time) *peerGroup {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	g := p.groups[peer]
@@ -88,19 +81,23 @@ func (p *scrapePeers) join(peer scrapePeer, own tickGrid, now time.Time) tickGri
 		p.groups[peer] = g
 		p.made++
 	}
+	g.mu.Lock()
 	g.endpoints++
 	g.joined = g.ticks.at(now).Index
-	return g.ticks
+	g.mu.Unlock()
+	return g
 }
 
 func (p *scrapePeers) leave(peer scrapePeer) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	g := p.groups[peer]
+	g.mu.Lock()
 	g.endpoints--
 	if g.endpoints == 0 {
 		delete(p.groups, peer)
 	}
+	g.mu.Unlock()
 }
 
 // intervalStart returns the base tick in which the scrape interval of a poll in
@@ -110,10 +107,9 @@ func (p *scrapePeers) leave(peer scrapePeer) {
 // join it add only their first poll. Hosts found together would then scrape in
 // step for good, so an interval after the last join is cut short to end at the
 // group's home. A lone endpoint is not moved: it polls as it does without sharing.
-func (p *scrapePeers) intervalStart(peer scrapePeer, tick, ticks int64) (start int64, shared bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	g := p.groups[peer]
+func (g *peerGroup) intervalStart(tick, ticks int64) (start int64, shared bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	shared = g.endpoints > 1
 	switch {
 	case !shared || !g.polled:
@@ -125,21 +121,41 @@ func (p *scrapePeers) intervalStart(peer scrapePeer, tick, ticks int64) (start i
 }
 
 // alignDispatchers returns the dispatchers and ticker that poll ep on the ticks
-// of its hosts, or nil when no source shares scrapes automatically. Sharing
-// sources come first, so that a slow source does not make one endpoint read a
-// shared scrape later than the others.
-func (r *Runtime) alignDispatchers(ep fwkdl.Endpoint) ([]fwkdl.PollingDispatcher, Ticker) {
-	var sharing, others []*intervalDispatcher
+// of its hosts, or nil when no source shares scrapes automatically. registered
+// is a snapshot of the runtime's polling dispatchers. Sharing sources come
+// first, so that a slow source does not make one endpoint read a shared scrape
+// later than the others.
+func (r *Runtime) alignDispatchers(ep fwkdl.Endpoint, registered map[string]fwkdl.PollingDispatcher) ([]fwkdl.PollingDispatcher, Ticker) {
+	provider := func(d fwkdl.PollingDispatcher) (fwkdl.ScrapeHostProvider, bool) {
+		if id, ok := d.(*intervalDispatcher); ok {
+			d = id.PollingDispatcher
+		}
+		sharer, ok := d.(fwkdl.ScrapeHostProvider)
+		if !ok {
+			return nil, false
+		}
+		_, ok = sharer.ScrapeHost(ep.GetMetadata())
+		return sharer, ok
+	}
+	shares := false
+	for _, d := range registered {
+		if _, ok := provider(d); ok {
+			shares = true
+			break
+		}
+	}
+	if !shares {
+		return nil, nil
+	}
 	grid := r.peers.gridFrom(time.Now(), r.pollingInterval)
-	for _, d := range r.dispatchers.Dispatchers() {
+	sharing := make([]*intervalDispatcher, 0, len(registered))
+	others := make([]*intervalDispatcher, 0, len(registered))
+	for _, d := range registered {
 		aligned := &intervalDispatcher{PollingDispatcher: d, period: 1, remaining: 1}
 		if id, ok := d.(*intervalDispatcher); ok {
 			aligned.PollingDispatcher, aligned.period = id.PollingDispatcher, id.period
 		}
-		sharer, ok := aligned.PollingDispatcher.(scrapeSharer)
-		if ok {
-			_, ok = sharer.ScrapeHost(ep.GetMetadata())
-		}
+		sharer, ok := provider(d)
 		if !ok {
 			others = append(others, aligned)
 			continue
@@ -158,9 +174,6 @@ func (r *Runtime) alignDispatchers(ep fwkdl.Endpoint) ([]fwkdl.PollingDispatcher
 		aligned.peers, aligned.grid, aligned.clock = &r.peers, grid, aligned
 		aligned.ticks, aligned.period = int64(aligned.period), 1 // peers set the interval
 		sharing = append(sharing, aligned)
-	}
-	if len(sharing) == 0 {
-		return nil, nil
 	}
 	dispatchers := make([]fwkdl.PollingDispatcher, 0, len(sharing)+len(others))
 	for _, d := range sharing {

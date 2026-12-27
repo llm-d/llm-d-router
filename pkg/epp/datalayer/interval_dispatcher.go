@@ -38,6 +38,7 @@ type intervalDispatcher struct {
 
 	// Set only for sharing sources.
 	peers    *scrapePeers
+	group    *peerGroup       // the group of peer on source and host
 	host     func() string    // host the source scrapes for the endpoint
 	peer     scrapePeer       // what peers counts the endpoint as
 	grid     tickGrid         // base ticks of the endpoints on host
@@ -63,12 +64,14 @@ func (d *intervalDispatcher) start(now time.Time) {
 
 func (d *intervalDispatcher) join(now time.Time) {
 	d.peer = scrapePeer{source: d.TypedName(), host: d.host()}
-	d.grid = d.peers.join(d.peer, d.grid, now)
+	d.group = d.peers.join(d.peer, d.grid, now)
+	d.grid = d.group.ticks
 }
 
 func (d *intervalDispatcher) leave() {
 	if d.peers != nil {
 		d.peers.leave(d.peer)
+		d.group = nil
 	}
 }
 
@@ -127,7 +130,7 @@ func (d *intervalDispatcher) due(now time.Time) bool {
 			first := d.slot.End.IsZero()
 			// A lone endpoint fetches in its own poll, which costs less than a
 			// shared fetch, and needs no slots.
-			d.slot.Index, d.shared = d.peers.intervalStart(d.peer, tick.Index, d.ticks)
+			d.slot.Index, d.shared = d.group.intervalStart(tick.Index, d.ticks)
 			d.slot.End = d.unshared.Add(time.Duration(d.slot.Index-tick.Index) * d.grid.base)
 			d.next = d.slot.End
 			// A first poll reads only scrapes of its own base tick: earlier ones

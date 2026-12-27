@@ -422,6 +422,8 @@ func TestSharedScrape_CancelledCallerSkipsCacheAndFetch(t *testing.T) {
 	assert.Equal(t, 1, cl.total(), "the cancelled calls do not fetch")
 }
 
+// After the sweep period, storing another URL drops the expired entry of a
+// server that is no longer polled.
 func TestSharedScrape_SweepsExpiredEntries(t *testing.T) {
 	cl := newCountingClient()
 	ds, clock := newSharedDS(cl, 100*time.Millisecond)
@@ -436,6 +438,49 @@ func TestSharedScrape_SweepsExpiredEntries(t *testing.T) {
 	_, err = ds.Poll(context.Background(), rankEndpoints("10.0.0.2:9080", 1)[0])
 	require.NoError(t, err)
 	assert.Equal(t, 1, ds.shared.len())
+}
+
+// With no further stores, the sweep timer drops expired entries and stops.
+func TestSharedScrape_SweepTimerDropsExpiredEntries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cl := newCountingClient()
+		ds, _ := newSharedDS(cl, 100*time.Millisecond)
+		ds.shared.now = time.Now
+
+		_, err := ds.Poll(t.Context(), rankEndpoints("10.0.0.1:9080", 1)[0])
+		require.NoError(t, err)
+		require.Equal(t, 1, ds.shared.len())
+
+		time.Sleep(ds.shared.sweepEvery() + time.Millisecond)
+		assert.Zero(t, ds.shared.len(), "expired entries are dropped without another store")
+		ds.shared.mu.Lock()
+		timer := ds.shared.sweepTimer
+		ds.shared.mu.Unlock()
+		assert.Nil(t, timer, "the sweep timer stops when entries are gone")
+	})
+}
+
+// The sweep timer reschedules while entries remain and drops them once expired.
+func TestSlotSharedScrape_SweepTimerReschedulesWhileEntriesRemain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cl := newCountingClient()
+		ds, _ := newSlotDS(cl)
+		ds.shared.now = time.Now
+
+		slot := fwkdl.ScrapeSlot{Index: 0, End: time.Now().Add(2 * time.Second)}
+		_, err := ds.Poll(fwkdl.WithScrapeSlot(t.Context(), slot), rankEndpoints("10.0.0.1:9080", 1)[0])
+		require.NoError(t, err)
+		require.Equal(t, 1, ds.shared.len())
+
+		time.Sleep(1100 * time.Millisecond)
+		assert.Equal(t, 1, ds.shared.len(), "an unexpired entry stays")
+		time.Sleep(time.Second + 100*time.Millisecond)
+		assert.Zero(t, ds.shared.len(), "the timer rescheduled and dropped the expired entry")
+		ds.shared.mu.Lock()
+		timer := ds.shared.sweepTimer
+		ds.shared.mu.Unlock()
+		assert.Nil(t, timer)
+	})
 }
 
 // newSlotDS returns a source that shares scrapes per slot.

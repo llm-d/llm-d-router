@@ -174,7 +174,7 @@ func TestMetricsDataSourceFactory_AutoSharedScrape(t *testing.T) {
 			host, got := p.(*http.HTTPDataSource[PrometheusMetricMap]).ScrapeHost(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:8000"})
 			assert.Equal(t, tc.want, got)
 			if tc.want {
-				assert.Equal(t, "10.0.0.1", host)
+				assert.Equal(t, "10.0.0.1:8000", host)
 			}
 		})
 	}

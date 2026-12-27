@@ -41,10 +41,11 @@ import (
 // vllmRankPage is a captured vLLM response with the engine="0" samples repeated for each rank,
 // whose number of waiting requests is firstWaiting plus its rank. With names it keeps only the
 // samples of those names, as the vLLM server does for name[].
-func vllmRankPage(b *testing.B, ranks, firstWaiting int, names []string) string {
-	b.Helper()
+func vllmRankPage(ranks, firstWaiting int, names []string) (string, error) {
 	capture, err := os.ReadFile("../../extractor/metrics/testdata/releases/vllm/v0.35.0/metrics.prom")
-	require.NoError(b, err)
+	if err != nil {
+		return "", err
+	}
 	var page, comments, samples strings.Builder
 	perRank := 0
 	flush := func() {
@@ -81,7 +82,7 @@ func vllmRankPage(b *testing.B, ranks, firstWaiting int, names []string) string 
 		samples.WriteString(line)
 	}
 	flush()
-	return page.String()
+	return page.String(), nil
 }
 
 // BenchmarkRankScrape measures one interval of polling a vLLM server: every
@@ -112,7 +113,13 @@ func BenchmarkRankScrape(b *testing.B) {
 					key := pageKey{query: r.URL.RawQuery, firstWaiting: firstWaiting()}
 					page, ok := pages.Load(key)
 					if !ok {
-						page = vllmRankPage(b, ranks, key.firstWaiting, r.URL.Query()["name[]"])
+						rendered, err := vllmRankPage(ranks, key.firstWaiting, r.URL.Query()["name[]"])
+						if err != nil {
+							b.Error(err)
+							nethttp.Error(w, err.Error(), nethttp.StatusInternalServerError)
+							return
+						}
+						page = rendered
 						pages.Store(key, page)
 					}
 					n, _ := io.WriteString(w, page.(string))

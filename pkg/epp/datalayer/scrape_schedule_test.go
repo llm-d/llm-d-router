@@ -17,14 +17,19 @@ limitations under the License.
 package datalayer
 
 import (
+	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
 func TestTickGrid(t *testing.T) {
@@ -109,7 +114,8 @@ func TestAlignDispatchers_TicksWithEachHost(t *testing.T) {
 			want = append(want, start.Add(interval+first))
 		}
 		time.Sleep(interval - 1)
-		dispatchers, ticker := r.alignDispatchers(defaultEndpoint())
+		registered := r.dispatchers.Dispatchers()
+		dispatchers, ticker := r.alignDispatchers(defaultEndpoint(), registered)
 		for _, d := range dispatchers {
 			d.(*intervalDispatcher).start(time.Now())
 		}
@@ -121,5 +127,177 @@ func TestAlignDispatchers_TicksWithEachHost(t *testing.T) {
 			got = append(got, next)
 		}
 		assert.Equal(t, want, got)
+	})
+}
+
+type recordedPoll struct {
+	name    string
+	slot    bool
+	fresh   bool
+	skipped bool
+}
+
+type slotSource struct {
+	mu    sync.Mutex
+	skip  map[string]bool
+	takes time.Duration
+	calls chan recordedPoll
+}
+
+func newSlotSource() *slotSource {
+	return &slotSource{skip: map[string]bool{}, calls: make(chan recordedPoll, 512)}
+}
+
+func (s *slotSource) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "slot-source", Name: "slot-source"}
+}
+func (s *slotSource) Interval() time.Duration                { return 100 * time.Millisecond }
+func (s *slotSource) AppendExtractor(fwkplugin.Plugin) error { return nil }
+func (s *slotSource) ScrapeHost(meta *fwkdl.EndpointMetadata) (string, bool) {
+	return meta.GetMetricsHost(), true
+}
+func (s *slotSource) skipPoll(name string, on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if on {
+		s.skip[name] = true
+	} else {
+		delete(s.skip, name)
+	}
+}
+func (s *slotSource) setSkipTakes(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.takes = d
+}
+func (s *slotSource) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
+	name := ep.GetMetadata().GetID().Name
+	slot, ok := fwkdl.ScrapeSlotFrom(ctx)
+	s.mu.Lock()
+	skipped, takes := s.skip[name], s.takes
+	s.mu.Unlock()
+	if skipped && takes > 0 {
+		time.Sleep(takes)
+	}
+	s.calls <- recordedPoll{name: name, slot: ok, fresh: slot.Fresh, skipped: skipped}
+	if skipped {
+		return fwkdl.ErrPollSkipped
+	}
+	return nil
+}
+
+func slotMeta(host string, rank int) *fwkdl.EndpointMetadata {
+	return &fwkdl.EndpointMetadata{
+		ID:           fwkdl.ID{Namespace: "default", Name: fmt.Sprintf("%s-rank-%d", host, rank)},
+		Address:      host,
+		Port:         "8000",
+		MetricsHost:  host + ":8000",
+		RankIndex:    rank,
+		RankByHeader: true,
+	}
+}
+
+func startSlotRuntime(t *testing.T, src *slotSource, metas ...*fwkdl.EndpointMetadata) ([]fwkdl.Endpoint, func()) {
+	t.Helper()
+	rt := NewRuntime(50 * time.Millisecond)
+	require.NoError(t, rt.Configure(&Config{Sources: []DataSourceConfig{{Plugin: src}}}, logr.Discard()))
+	eps := make([]fwkdl.Endpoint, 0, len(metas))
+	for _, meta := range metas {
+		ep := rt.NewEndpoint(t.Context(), meta)
+		require.NotNil(t, ep)
+		eps = append(eps, ep)
+	}
+	return eps, func() {
+		for _, ep := range eps {
+			rt.ReleaseEndpoint(ep)
+		}
+	}
+}
+
+func waitCall(t *testing.T, src *slotSource, match func(recordedPoll) bool) recordedPoll {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case c := <-src.calls:
+			if match(c) {
+				return c
+			}
+		case <-timer.C:
+			t.Fatal("timed out waiting for a poll")
+			return recordedPoll{}
+		}
+	}
+}
+
+// A skipped poll on a new address must not count as having polled it, so the
+// first real poll there does not receive a ScrapeSlot.
+func TestCollectorSkippedPollDoesNotUpdateAddress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := newSlotSource()
+		movedMeta := slotMeta("10.0.0.1", 0)
+		target := slotMeta("10.0.0.2", 0)
+		other := slotMeta("10.0.0.2", 1)
+		eps, stop := startSlotRuntime(t, src, movedMeta, target, other)
+		defer stop()
+
+		seen := map[string]int{}
+		for seen[movedMeta.GetID().Name] < 2 || seen[target.GetID().Name] < 2 || seen[other.GetID().Name] < 2 {
+			c := waitCall(t, src, func(recordedPoll) bool { return true })
+			seen[c.name]++
+		}
+
+		// Move the first endpoint to the target host, and skip the poll on
+		// which it arrives.
+		src.skipPoll(movedMeta.GetID().Name, true)
+		moved := movedMeta.Clone()
+		moved.MetricsHost = target.MetricsHost
+		moved.Address = target.Address
+		eps[0].UpdateMetadata(moved)
+		skipped := waitCall(t, src, func(c recordedPoll) bool {
+			return c.name == movedMeta.GetID().Name && c.skipped
+		})
+		assert.False(t, skipped.slot, "first poll on a new address does not share")
+
+		src.skipPoll(movedMeta.GetID().Name, false)
+		first := waitCall(t, src, func(c recordedPoll) bool {
+			return c.name == movedMeta.GetID().Name && !c.skipped
+		})
+		assert.False(t, first.slot, "first real poll after a skipped move does not share")
+		second := waitCall(t, src, func(c recordedPoll) bool {
+			return c.name == movedMeta.GetID().Name
+		})
+		assert.True(t, second.slot, "polls share again after the first real poll")
+	})
+}
+
+// A skipped poll does not overrun its slot, so the next real poll is not Fresh.
+func TestCollectorSkippedPollDoesNotMarkOverrun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := newSlotSource()
+		first := slotMeta("10.0.0.1", 0)
+		second := slotMeta("10.0.0.1", 1)
+		_, stop := startSlotRuntime(t, src, first, second)
+		defer stop()
+
+		seen := map[string]int{}
+		for seen[first.GetID().Name] < 2 || seen[second.GetID().Name] < 2 {
+			c := waitCall(t, src, func(recordedPoll) bool { return true })
+			seen[c.name]++
+		}
+
+		src.skipPoll(first.GetID().Name, true)
+		src.setSkipTakes(150 * time.Millisecond)
+		waitCall(t, src, func(c recordedPoll) bool {
+			return c.name == first.GetID().Name && c.skipped
+		})
+		src.skipPoll(first.GetID().Name, false)
+		src.setSkipTakes(0)
+		next := waitCall(t, src, func(c recordedPoll) bool {
+			return c.name == first.GetID().Name && !c.skipped
+		})
+		assert.True(t, next.slot, "shared poll after a skipped tick")
+		assert.False(t, next.fresh, "a skipped poll does not mark the interval overrun")
 	})
 }
