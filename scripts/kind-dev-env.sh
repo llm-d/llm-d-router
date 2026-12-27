@@ -40,7 +40,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # VLLM_IMAGE: the vLLM container image to deploy. Can be a simulator or real vLLM image
 # (e.g., vllm/vllm-openai:v0.16.0 for production). Defaults to the simulator image
 # set in the Makefile.
-export VLLM_IMAGE="${VLLM_IMAGE:-$(make -s --no-print-directory -C "${SCRIPT_DIR}/.." print-vllm-image IMAGE_REGISTRY="${IMAGE_REGISTRY}" 2>/dev/null)}"
+export VLLM_IMAGE="${VLLM_IMAGE:-$(env -u VLLM_IMAGE MAKEFLAGS= make -s --no-print-directory -C "${SCRIPT_DIR}/.." print-vllm-image IMAGE_REGISTRY="${IMAGE_REGISTRY}" 2>/dev/null)}"
 : "${VLLM_IMAGE:?could not read VLLM_IMAGE from 'make print-vllm-image'; set VLLM_IMAGE}"
 
 # Set a default EPP_TAG if not provided

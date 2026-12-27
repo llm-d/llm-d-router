@@ -56,7 +56,7 @@ This document defines the process for releasing llm-d-router.
 1. Set the simulator release the release branch's CI and e2e tests run against. Pick a release from the [llm-d-inference-sim releases] that includes the simulator commit logged by the latest passing `main` CI run:
 
    ```shell
-   export SIMULATOR_TAG=v1.1.0
+   export SIMULATOR_TAG=vX.Y.Z
    ```
 
 1. If needed, clone the llm-d-router [repo].
@@ -107,7 +107,7 @@ This document defines the process for releasing llm-d-router.
 1. Set `VLLM_IMAGE` in the `Makefile` to the simulator release, so the release branch's CI and e2e tests run against it instead of the newest simulator build. Skip this step when the branch already pins `${SIMULATOR_TAG}`.
 
     ```shell
-    # Set VLLM_IMAGE ?= $(IMAGE_REGISTRY)/llm-d-inference-sim:${SIMULATOR_TAG} in Makefile
+    # Update export VLLM_IMAGE ?= $(IMAGE_REGISTRY)/llm-d-inference-sim:vX.Y.Z in Makefile, where vX.Y.Z is the literal value of ${SIMULATOR_TAG}
     git commit -a -s -m "release: pin the simulator to ${SIMULATOR_TAG}"
     ```
 

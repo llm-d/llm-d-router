@@ -146,9 +146,12 @@ against EPP metrics, separate API surfaces, and parser/backend errors. Each API 
 format has a separate case for each topology. Request trace attribution is covered by handler
 unit tests. The e2e specs use the simulator; real-model tool/thinking behavior and SDK
 compatibility require separate product runs.
-With the suite's images prepared, select them from `make builder-e2e-shell`, which forwards
-`VLLM_IMAGE` and the other image variables:
+To run only these specs, prepare the suite's images and open `make builder-e2e-shell`, which
+forwards `VLLM_IMAGE` and the other image variables. Build the chart dependency, set
+`E2E_NUM_PROCS` to match `--procs`, and set `VLLM_RENDER_IMAGE` to the simulator as
+`make test-e2e` does:
 
 ```sh
-ginkgo run --procs=1 --focus='Messages API' ./test/e2e
+helm dependency build --skip-refresh config/charts/llm-d-router-standalone
+E2E_NUM_PROCS=1 VLLM_RENDER_IMAGE="$VLLM_IMAGE" ginkgo run --procs=1 --focus='Messages API' ./test/e2e
 ```

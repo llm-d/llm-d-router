@@ -191,6 +191,8 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 				// Repeat the call because an early header flush on a trailers-only
 				// response turns the status into INTERNAL intermittently.
 				const trailersOnlyCalls = 50
+				// The coordinator and the router also return UNAVAILABLE for their
+				// own errors. The simulator's message shows the worker sent the status.
 				const wantMessage = "The server is overloaded or not ready yet."
 				inferenceClient := vllmpb.NewInferenceClient(conn)
 				var firstReqID string
