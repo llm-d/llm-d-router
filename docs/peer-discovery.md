@@ -215,19 +215,36 @@ that has one address per EPP replica, every 5 seconds. It needs no access to the
 Kubernetes API. The peers are the addresses in the last answer, without this
 replica's own. A failed lookup keeps the peer set.
 
-In Kubernetes, point it at a headless Service (`clusterIP: None`) that selects
-the EPP Pods. Set `publishNotReadyAddresses: true` on that Service for
-leader-elected standby replicas, which are not `Ready`.
+Use [`k8s-peer-discovery`](#in-tree-plugin-k8s-peer-discovery) when the EPP can
+read Pods through the Kubernetes API: it follows changes without the delay of
+DNS, and it works with TLS on `p2p-syncer`.
+
+In Kubernetes, point `dns-peer-discovery` at a headless Service
+(`clusterIP: None`) that selects the EPP Pods, and set
+`publishNotReadyAddresses: true` on it. The records of a new Pod can then reach
+the other replicas while the Pod still runs its startup probes, and
+leader-elected standby replicas, which are not `Ready`, are peers too.
+
+A replica that joins or leaves is noticed after up to the TTL of its DNS record
+plus 5 seconds. Unless `acceptAnyAddress` is set, `p2p-syncer` refuses
+connections from addresses that are not in the peer set yet. So without
+`publishNotReadyAddresses`, a new Pod can serve traffic that long after it is
+`Ready` without the state of its peers.
+
+`dns-peer-discovery` does not work with TLS or mTLS on `p2p-syncer`. It
+identifies a peer by its IP address, without a namespace. TLS needs a SPIFFE URI
+or Pod DNS SAN that matches the namespace and name of the peer Pod, and ignores
+IP SANs. The EPP rejects the combination at startup and with
+`--validate-config`.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `hostname` | `string` | yes | DNS name of the EPP replicas, e.g. `my-epp-peers.my-namespace.svc.cluster.local`. |
+| `hostname` | `string` | yes | DNS name of the EPP replicas, without a port, e.g. `my-epp-peers.my-namespace.svc.cluster.local`. |
 | `port` | `string` | yes | Port peer replicas listen on for state sync, in the range 1 through 65535. |
 
 `POD_IP` must hold the IP address of this replica (`status.podIP` in the
 Downward API); `Start` fails without it. The plugin looks up addresses of the
-same IP family and reports the address as `SelfID`. A replica that leaves stays
-in the peer set for up to the TTL of its DNS record plus 5 seconds.
+same IP family and reports the address as `SelfID`.
 
 ---
 

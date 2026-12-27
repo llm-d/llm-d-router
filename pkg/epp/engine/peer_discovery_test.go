@@ -18,12 +18,21 @@ package engine
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -32,6 +41,8 @@ import (
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/dnspeer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
 )
 
@@ -244,6 +255,77 @@ func TestSetupPeerDiscovery(t *testing.T) {
 		require.Len(t, mgr.added, 1)
 		assert.NotNil(t, fcSyncer.source)
 	})
+}
+
+// newP2PSyncer returns a p2p-syncer. withTLS configures it with a self-signed
+// certificate of the pod epp-0 in pool-ns.
+func newP2PSyncer(t *testing.T, withTLS bool) fwkplugin.Plugin {
+	t.Helper()
+	params := map[string]any{"port": "9002"}
+	if withTLS {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"epp-0.pool-ns.pod.cluster.local"}}
+		cert, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+		require.NoError(t, err)
+		keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+		require.NoError(t, err)
+		certPath, keyPath := filepath.Join(t.TempDir(), "tls.crt"), filepath.Join(t.TempDir(), "tls.key")
+		require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}), 0o600))
+		require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600))
+		params["tls"] = map[string]any{"certPath": certPath, "keyPath": keyPath, "caCertPath": certPath}
+	}
+	raw, err := json.Marshal(params)
+	require.NoError(t, err)
+	handle := fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry()))
+	syncer, err := p2p.P2PSyncerFactory("syncer", fwkplugin.StrictDecoder(raw), handle)
+	require.NoError(t, err)
+	return syncer
+}
+
+// p2p-syncer TLS checks the namespace and pod name of a peer, and
+// dns-peer-discovery knows only its IP address.
+func TestResolvePeerDiscovery_P2PSyncerTLS(t *testing.T) {
+	t.Setenv("NAMESPACE", "pool-ns")
+	dns, err := dnspeer.Factory("peers", fwkplugin.StrictDecoder(json.RawMessage(`{"hostname":"epp-peers","port":"9002"}`)), nil)
+	require.NoError(t, err)
+	k8s, err := k8speer.Factory("peers", fwkplugin.StrictDecoder(json.RawMessage(`{"selector":"app=epp","port":"9002","namespace":"pool-ns"}`)), nil)
+	require.NoError(t, err)
+	plain, withTLS := newP2PSyncer(t, false), newP2PSyncer(t, true)
+
+	resolve := func(t *testing.T, peers, dataLayerSyncer, flowControlSyncer fwkplugin.Plugin) (fwkdl.PeerDiscovery, error) {
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("peers", peers)
+		h.SetCrossReplicaSyncer(dataLayerSyncer)
+		return ResolvePeerDiscovery(h, peersRawConfig("peers"), "pool-ns", flowControlSyncer)
+	}
+
+	for _, tc := range []struct {
+		name                               string
+		dataLayerSyncer, flowControlSyncer fwkplugin.Plugin
+	}{
+		{name: "dns_with_tls_on_the_data_layer_syncer", dataLayerSyncer: withTLS},
+		{name: "dns_with_tls_on_the_flow_control_syncer", dataLayerSyncer: plain, flowControlSyncer: withTLS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := resolve(t, dns, tc.dataLayerSyncer, tc.flowControlSyncer)
+			require.EqualError(t, err, `peerDiscovery: plugin "peers" of type dns-peer-discovery cannot be used with p2p-syncer TLS because it sets IP peer IDs without namespace/pod identity`)
+		})
+	}
+
+	for _, tc := range []struct {
+		name          string
+		peers, syncer fwkplugin.Plugin
+	}{
+		{name: "dns_without_tls", peers: dns, syncer: plain},
+		{name: "k8s_with_tls", peers: k8s, syncer: withTLS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolve(t, tc.peers, tc.syncer, tc.syncer)
+			require.NoError(t, err)
+			assert.Same(t, tc.peers, got)
+		})
+	}
 }
 
 type dynamicUncomparablePlugin struct {

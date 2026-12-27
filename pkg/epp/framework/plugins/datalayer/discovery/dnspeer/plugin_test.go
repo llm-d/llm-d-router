@@ -112,9 +112,55 @@ func TestResolveUsesTheSystemResolver(t *testing.T) {
 	require.Equal(t, map[netip.Addr]struct{}{netip.MustParseAddr("127.0.0.1"): {}}, found)
 }
 
-func TestIPv6ReplicaLooksUpIPv6(t *testing.T) {
-	t.Setenv("POD_IP", "fd00::1")
-	require.Equal(t, "ip6", newPlugin(t, `{"hostname":"epp-peers","port":"9002"}`).network)
+// A second Start announces the peers again and leaves Ready closed.
+func TestStartAgain(t *testing.T) {
+	t.Setenv("POD_IP", "10.0.0.1")
+	p := newPlugin(t, `{"hostname":"epp-peers","port":"9002"}`)
+	synctest.Test(t, func(t *testing.T) {
+		p.ready = make(chan struct{})
+		p.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2")}, nil
+		}
+		for range 2 {
+			store := statesync.NewMemoryPeerStore()
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- p.Start(ctx, fwkdl.NewPeerNotifier(store)) }()
+			<-p.Ready()
+			synctest.Wait()
+			require.Equal(t, []string{"10.0.0.2:9002"}, addresses(store))
+			cancel()
+			require.NoError(t, <-done)
+		}
+	})
+}
+
+// The lookup asks for the family of POD_IP, and a replica is not its own peer.
+func TestPodIPForms(t *testing.T) {
+	for _, tc := range []struct {
+		name, podIP, network, self string
+	}{
+		{name: "ipv4", podIP: "10.0.0.1", network: "ip4", self: "10.0.0.1"},
+		{name: "ipv4_mapped", podIP: "::ffff:10.0.0.1", network: "ip4", self: "10.0.0.1"},
+		{name: "ipv6", podIP: "fd00::1", network: "ip6", self: "fd00::1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("POD_IP", tc.podIP)
+			p := newPlugin(t, `{"hostname":"epp-peers","port":"9002"}`)
+			p.lookup = func(_ context.Context, network, _ string) ([]netip.Addr, error) {
+				require.Equal(t, tc.network, network)
+				return []netip.Addr{netip.MustParseAddr(tc.self)}, nil
+			}
+			found, err := p.resolve(t.Context())
+			require.NoError(t, err)
+			require.Empty(t, found)
+			require.Equal(t, types.NamespacedName{Name: tc.self}, p.SelfID())
+		})
+	}
+}
+
+func TestHostnameIsTrimmed(t *testing.T) {
+	require.Equal(t, "epp-peers", newPlugin(t, `{"hostname":" epp-peers ","port":"9002"}`).hostname)
 }
 
 func TestStartNeedsPodIP(t *testing.T) {
@@ -131,7 +177,11 @@ func TestFactoryErrors(t *testing.T) {
 		wantErr string
 	}{
 		{name: "no_hostname", params: `{"port":"9002"}`, wantErr: "'hostname' parameter is required"},
+		{name: "blank_hostname", params: `{"hostname":"   ","port":"9002"}`, wantErr: "'hostname' parameter is required"},
+		{name: "hostname_with_space", params: `{"hostname":"epp peers","port":"9002"}`, wantErr: `invalid 'hostname' "epp peers"`},
+		{name: "hostname_with_port", params: `{"hostname":"epp-peers:9002","port":"9002"}`, wantErr: `invalid 'hostname' "epp-peers:9002"`},
 		{name: "no_port", params: `{"hostname":"epp-peers"}`, wantErr: "'port' must be in the range"},
+		{name: "port_zero", params: `{"hostname":"epp-peers","port":"0"}`, wantErr: "'port' must be in the range"},
 		{name: "port_out_of_range", params: `{"hostname":"epp-peers","port":"65536"}`, wantErr: "'port' must be in the range"},
 		{name: "unknown_field", params: `{"hostname":"epp-peers","port":"9002","selector":"app=epp"}`, wantErr: "unknown field"},
 	}

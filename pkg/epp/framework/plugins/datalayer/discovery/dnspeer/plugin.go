@@ -28,6 +28,8 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -58,9 +60,10 @@ type Plugin struct {
 	self      netip.Addr
 	// network is "ip4" or "ip6". A dual-stack Service lists every replica under
 	// both families, which would count it as two peers.
-	network string
-	lookup  func(ctx context.Context, network, host string) ([]netip.Addr, error)
-	ready   chan struct{}
+	network   string
+	lookup    func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	ready     chan struct{}
+	readyOnce sync.Once
 }
 
 var _ fwkdl.PeerDiscovery = (*Plugin)(nil)
@@ -73,14 +76,19 @@ func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplug
 			return nil, fmt.Errorf("%s: failed to parse parameters: %w", PluginType, err)
 		}
 	}
+	p.Hostname = strings.TrimSpace(p.Hostname)
 	if p.Hostname == "" {
 		return nil, errors.New(PluginType + ": 'hostname' parameter is required")
+	}
+	if strings.ContainsAny(p.Hostname, " \t\r\n:") {
+		return nil, fmt.Errorf("%s: invalid 'hostname' %q", PluginType, p.Hostname)
 	}
 	if port, err := strconv.Atoi(p.Port); err != nil || port < 1 || port > 65535 {
 		return nil, fmt.Errorf("%s: 'port' must be in the range 1 through 65535, got %q", PluginType, p.Port)
 	}
 	// Start checks POD_IP, so that --validate-config also runs outside a Pod.
 	self, _ := netip.ParseAddr(os.Getenv("POD_IP"))
+	self = self.Unmap()
 	network := "ip4"
 	if self.Is6() {
 		network = "ip6"
@@ -144,10 +152,8 @@ func (p *Plugin) Start(ctx context.Context, notifier fwkdl.PeerNotifier) error {
 					notifier.Delete(peerID(addr))
 				}
 			}
-			if peers == nil {
-				close(p.ready)
-			}
 			peers = found
+			p.readyOnce.Do(func() { close(p.ready) })
 		}
 		select {
 		case <-ctx.Done():
