@@ -18,9 +18,13 @@ package multimodal
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -237,6 +241,98 @@ func TestExtractMMItemsFromStructuredChatAudioURL(t *testing.T) {
 		{Hash: contentHash("audio_url", audioURL), Size: 1, Modality: string(reqcommon.ModalityAudio)},
 		{Hash: contentHash("input_audio", "wav:AAAA"), Size: 1, Modality: string(reqcommon.ModalityAudio)},
 	}, items)
+}
+
+func chatRequest(block fwkrequest.ContentBlock) *scheduling.InferenceRequest {
+	return &scheduling.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{
+		ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+			{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{block}}},
+		}),
+	}}
+}
+
+func imageBlock(data string) fwkrequest.ContentBlock {
+	return fwkrequest.ContentBlock{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: data}}
+}
+
+func videoBlock(data string) fwkrequest.ContentBlock {
+	return fwkrequest.ContentBlock{Type: "video_url", VideoURL: fwkrequest.VideoBlock{URL: data}}
+}
+
+func audioBlock(data string) fwkrequest.ContentBlock {
+	return fwkrequest.ContentBlock{Type: "audio_url", AudioURL: fwkrequest.AudioURLBlock{URL: data}}
+}
+
+func wavBlock(data string) fwkrequest.ContentBlock {
+	return fwkrequest.ContentBlock{Type: "input_audio", InputAudio: fwkrequest.AudioBlock{Format: "wav", Data: data}}
+}
+
+func unformattedAudioBlock(data string) fwkrequest.ContentBlock {
+	return fwkrequest.ContentBlock{Type: "input_audio", InputAudio: fwkrequest.AudioBlock{Data: data}}
+}
+
+func TestExtractMMItemsMediaHashFormat(t *testing.T) {
+	tests := []struct {
+		name     string
+		block    func(string) fwkrequest.ContentBlock
+		prefix   string
+		modality reqcommon.Modality
+	}{
+		{"image_url", imageBlock, "image_url\x00", reqcommon.ModalityImage},
+		{"video_url", videoBlock, "video_url\x00", reqcommon.ModalityVideo},
+		{"audio_url", audioBlock, "audio_url\x00", reqcommon.ModalityAudio},
+		{"input_audio_wav", wavBlock, "input_audio\x00wav:", reqcommon.ModalityAudio},
+		{"input_audio_no_format", unformattedAudioBlock, "input_audio\x00:", reqcommon.ModalityAudio},
+	}
+	for _, tc := range tests {
+		for _, size := range []int{1, 4096, 8193} {
+			t.Run(fmt.Sprintf("%s_%d", tc.name, size), func(t *testing.T) {
+				// Period 11 does not divide 4096, so a dropped or reordered chunk changes the digest.
+				data := strings.Repeat("abcdefghijk", size/11+1)[:size]
+				sum := sha256.Sum256([]byte(tc.prefix + data))
+
+				assert.Equal(t, []attrmm.MatchItem{
+					{Hash: hex.EncodeToString(sum[:]), Size: 1, Modality: string(tc.modality)},
+				}, ExtractMMItems(chatRequest(tc.block(data))))
+			})
+		}
+	}
+}
+
+func TestExtractMMItemsSkipsEmptyInputAudio(t *testing.T) {
+	assert.Empty(t, ExtractMMItems(chatRequest(wavBlock(""))))
+}
+
+func TestExtractMMItemsMediaHashAllocations(t *testing.T) {
+	tests := []struct {
+		name  string
+		block func(string) fwkrequest.ContentBlock
+	}{
+		{"image_url", imageBlock},
+		{"input_audio_wav", wavBlock},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			request := chatRequest(tc.block(strings.Repeat("a", 1<<20)))
+
+			alloced := allocedBytesPerRun(20, func() { ExtractMMItems(request) })
+
+			require.Less(t, alloced, uint64(64<<10), "bytes allocated per call")
+		})
+	}
+}
+
+// allocedBytesPerRun is the byte-count counterpart of testing.AllocsPerRun.
+func allocedBytesPerRun(runs int, f func()) uint64 {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	f() // warm up
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		f()
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
 }
 
 func TestProduceMatchesMultiplePodsAndPreRequestUpdatesPlacement(t *testing.T) {

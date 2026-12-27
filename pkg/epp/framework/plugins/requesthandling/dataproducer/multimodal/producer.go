@@ -422,13 +422,25 @@ func addBlockItem(collector *itemCollector, block fwkrequest.ContentBlock) {
 	case block.AudioURL.URL != "":
 		collector.add(contentHash("audio_url", block.AudioURL.URL), string(reqcommon.ModalityAudio), 1)
 	case block.InputAudio.Data != "":
-		collector.add(contentHash("input_audio", block.InputAudio.Format+":"+block.InputAudio.Data), string(reqcommon.ModalityAudio), 1)
+		collector.add(contentHash("input_audio", block.InputAudio.Format, ":", block.InputAudio.Data), string(reqcommon.ModalityAudio), 1)
 	}
 }
 
-func contentHash(kind, identifier string) string {
-	sum := sha256.Sum256([]byte(kind + "\x00" + identifier))
-	return hex.EncodeToString(sum[:])
+// contentHash returns the hex SHA-256 of kind, a NUL byte and the concatenated
+// parts. Parts go through a fixed buffer because converting inline media to
+// []byte copies the whole payload.
+func contentHash(kind string, parts ...string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(kind + "\x00"))
+	var buf [4096]byte
+	for _, part := range parts {
+		for len(part) > 0 {
+			n := copy(buf[:], part)
+			_, _ = h.Write(buf[:n])
+			part = part[n:]
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 type itemCollector struct {
