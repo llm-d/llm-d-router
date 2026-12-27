@@ -176,3 +176,66 @@ func TestScopeRequest_NilRequest(t *testing.T) {
 	assert.Nil(t, scoped)
 	assert.NoError(t, violations.Write())
 }
+
+func TestReadOnlyScopeBuffer_DropsWritesAndPreservesDeclaredReads(t *testing.T) {
+	plug := newRequestScopePlugin("readonly-buffer")
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	request := &fwksched.InferenceRequest{RequestID: "req"}
+	request.PutAttribute(consumedKey, "consumed-req")
+	request.PutAttribute(producedKey, "primary-req")
+	request.PutAttribute(undeclaredKey, "secret-req")
+
+	endpoint := newEndpoint(t)
+	endpoint.Put(producedKey, cloneableStr("primary-ep"))
+
+	buf := NewReadOnlyScopeBuffer()
+
+	scopedReq, scopedEPs, violations := buf.ScopeInvocation(
+		testLogger(), "Filter", plug, request, []fwksched.Endpoint{endpoint})
+	require.Len(t, scopedEPs, 1)
+
+	gotReq, ok := scopedReq.GetAttribute(consumedKey)
+	assert.True(t, ok)
+	assert.Equal(t, "consumed-req", gotReq)
+
+	_, ok = scopedReq.GetAttribute(undeclaredKey)
+	assert.False(t, ok)
+
+	gotEP, ok := scopedEPs[0].Get(consumedKey)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableStr("consumed-value"), gotEP)
+
+	_, ok = scopedEPs[0].Get(undeclaredKey)
+	assert.False(t, ok)
+
+	// Both declared and undeclared writes are dropped without mutating backing
+	// stores or reporting write violations.
+	scopedReq.PutAttribute(producedKey, "shadow-req")
+	scopedReq.PutAttribute(undeclaredKey, "shadow-secret")
+	scopedEPs[0].Put(producedKey, cloneableStr("shadow-ep"))
+	scopedEPs[0].Put(undeclaredKey, cloneableStr("shadow-secret"))
+	assert.NoError(t, violations.Write())
+
+	// Picker path via Scope is also read-only.
+	pickerEPs, pickerViolations := buf.Scope(testLogger(), "Picker", plug, []fwksched.Endpoint{endpoint})
+	require.Len(t, pickerEPs, 1)
+	pickerEPs[0].Put(producedKey, cloneableStr("picker-shadow"))
+	assert.NoError(t, pickerViolations.Write())
+
+	valReq, ok := request.GetAttribute(producedKey)
+	assert.True(t, ok)
+	assert.Equal(t, "primary-req", valReq)
+
+	secretReq, ok := request.GetAttribute(undeclaredKey)
+	assert.True(t, ok)
+	assert.Equal(t, "secret-req", secretReq)
+
+	valEP, ok := endpoint.Get(producedKey)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableStr("primary-ep"), valEP)
+
+	secretEP, ok := endpoint.Get(undeclaredKey)
+	assert.True(t, ok)
+	assert.Equal(t, cloneableStr("secret"), secretEP)
+}

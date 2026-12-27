@@ -47,6 +47,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace/noop"
+	uberzap "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
@@ -88,7 +89,8 @@ var (
 	k8sClient     client.Client
 	testEnv       *envtest.Environment
 	testScheme    = runtime.NewScheme()
-	logger        = zap.New(zap.UseDevMode(true), zap.Level(zapcore.Level(logutil.DEFAULT)))
+	logLevel      = uberzap.NewAtomicLevelAt(zapcore.Level(logutil.DEFAULT))
+	logger        = zap.New(zap.UseDevMode(true), zap.Level(logLevel))
 	baseResources []*unstructured.Unstructured
 )
 
@@ -205,6 +207,15 @@ func Config() *rest.Config {
 // Logger returns the package-wide test logger.
 func Logger() logr.Logger {
 	return logger
+}
+
+// SetLogVerbosity temporarily adjusts the package-wide test logger verbosity
+// for the duration of t and restores the previous level on cleanup.
+func SetLogVerbosity(t *testing.T, verbosity int) {
+	t.Helper()
+	prev := logLevel.Level()
+	logLevel.SetLevel(zapcore.Level(-1 * verbosity))
+	t.Cleanup(func() { logLevel.SetLevel(prev) })
 }
 
 // Scheme returns the scheme the shared client is built with.

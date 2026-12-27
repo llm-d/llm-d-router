@@ -121,6 +121,74 @@ func BenchmarkSchedule(b *testing.B) {
 	}
 }
 
+func BenchmarkScheduleShadow(b *testing.B) {
+	ctx := b.Context()
+	kvScorer := kvcacheutilization.NewKVCacheUtilizationScorer()
+	queueScorer := queuedepth.NewQueueScorer()
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{kvScorer, queueScorer})
+
+	primary := NewSchedulerProfile().
+		WithName("default").
+		WithScorers(NewWeightedScorer(kvScorer, 1), NewWeightedScorer(queueScorer, 1)).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+	shadow := NewSchedulerProfile().
+		WithName("candidate").
+		WithScorers(NewWeightedScorer(kvScorer, 2), NewWeightedScorer(queueScorer, 1)).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+
+	endpoints := makeBenchmarkEndpoints(25)
+	req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "critical"}
+
+	cases := []struct {
+		name      string
+		scheduler *Scheduler
+	}{
+		{
+			name: "unconfigured",
+			scheduler: NewSchedulerWithConfig(NewSchedulerConfig(
+				single.NewSingleProfileHandler(),
+				map[string]fwksched.SchedulerProfile{"default": primary},
+			)),
+		},
+		{
+			name: "disabled_sample_rate_zero",
+			scheduler: NewSchedulerWithConfig(NewSchedulerConfig(
+				single.NewSingleProfileHandler(),
+				map[string]fwksched.SchedulerProfile{"default": primary},
+			).WithShadowProfiles(ShadowProfile{
+				Name:          "candidate",
+				TargetProfile: "default",
+				SampleRate:    0,
+				Profile:       shadow,
+			})),
+		},
+		{
+			name: "enabled_sample_rate_one",
+			scheduler: NewSchedulerWithConfig(NewSchedulerConfig(
+				single.NewSingleProfileHandler(),
+				map[string]fwksched.SchedulerProfile{"default": primary},
+			).WithShadowProfiles(ShadowProfile{
+				Name:          "candidate",
+				TargetProfile: "default",
+				SampleRate:    1.0,
+				Profile:       shadow,
+			})),
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				result, err := tc.scheduler.Schedule(ctx, req, endpoints)
+				if err != nil || result == nil {
+					b.Fatalf("schedule failed: res=%v err=%v", result, err)
+				}
+			}
+		})
+	}
+}
+
 // makeBenchmarkEndpoints builds n endpoints with varied but realistic metrics
 // so scorers produce differentiated outputs (matters for the picker's work).
 // The mix below loosely models a heterogeneous fleet: queue depths span a

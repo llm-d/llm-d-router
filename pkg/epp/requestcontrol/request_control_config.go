@@ -78,6 +78,11 @@ type Config struct {
 	// trustedCallerAuth verifies per-request HMAC signatures from trusted
 	// internal callers such as the Coordinator. Nil when unconfigured.
 	trustedCallerAuth *reqcommon.TrustedCallerAuth
+
+	// protectedRoutingHeaders lists normalized routing headers (in addition to
+	// headers declared by TrustedRoutingHeaderScreener plugins) stripped from
+	// untrusted callers unless authorized by trustCaller or trustedCallerAuth.
+	protectedRoutingHeaders []string
 }
 
 // WithPropagatePriority enables or disables injecting the resolved request
@@ -130,6 +135,26 @@ func (c *Config) TrustedCallerAuth() *reqcommon.TrustedCallerAuth {
 // internal callers.
 func (c *Config) WithTrustedCallerAuth(auth *reqcommon.TrustedCallerAuth) *Config {
 	c.trustedCallerAuth = auth
+	return c
+}
+
+// WithProtectedRoutingHeaders sets additional routing header names stripped
+// from untrusted callers unless authorized by trustCaller or trustedCallerAuth.
+func (c *Config) WithProtectedRoutingHeaders(headers ...string) *Config {
+	seen := make(map[string]struct{}, len(headers))
+	normalized := make([]string, 0, len(headers))
+	for _, h := range headers {
+		name := strings.ToLower(strings.TrimSpace(h))
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		normalized = append(normalized, name)
+	}
+	c.protectedRoutingHeaders = normalized
 	return c
 }
 

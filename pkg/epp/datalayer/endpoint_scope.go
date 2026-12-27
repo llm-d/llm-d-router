@@ -124,6 +124,7 @@ type invocationScope struct {
 	extensionPoint string
 	logger         logr.Logger
 	violations     Violations
+	readOnly       bool
 }
 
 var (
@@ -146,6 +147,9 @@ func (e *ScopedEndpoint) Index() int { return e.index }
 func (e *ScopedEndpoint) Unwrap() fwksched.Endpoint { return e.inner }
 
 func (e *ScopedEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
+	if e.scope.readOnly {
+		return
+	}
 	if _, ok := e.scope.allowedPut[key]; !ok {
 		e.scope.reject(metrics.DataScopeAccessWrite, fmt.Errorf(
 			"plugin %q wrote undeclared DataKey %q; add it to Produces()", e.scope.typedName.String(), key))
@@ -336,7 +340,7 @@ func scopeSpecFor(logger logr.Logger, p fwkplugin.Plugin, typedName fwkplugin.Ty
 	return spec
 }
 
-func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin) *invocationScope {
+func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin, readOnly bool) *invocationScope {
 	typedName := p.TypedName()
 	spec := scopeSpecFor(logger, p, typedName)
 	return &invocationScope{
@@ -345,6 +349,7 @@ func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.P
 		typedName:      typedName,
 		extensionPoint: extensionPoint,
 		logger:         logger,
+		readOnly:       readOnly,
 	}
 }
 
@@ -362,6 +367,13 @@ type ScopeBuffer struct {
 	scoped    []fwksched.Endpoint
 	unscoped  []fwksched.Endpoint
 	lastScope *invocationScope
+	readOnly  bool
+}
+
+// NewReadOnlyScopeBuffer returns a ScopeBuffer whose scoped requests and
+// endpoints drop all attribute writes without mutating the underlying stores.
+func NewReadOnlyScopeBuffer() ScopeBuffer {
+	return ScopeBuffer{readOnly: true}
 }
 
 func (b *ScopeBuffer) scopeEndpoints(scope *invocationScope, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
@@ -384,7 +396,7 @@ func (b *ScopeBuffer) scopeEndpoints(scope *invocationScope, endpoints []fwksche
 // Scope confines endpoints to the plugin's declarations and reuses the
 // buffer's backing slices.
 func (b *ScopeBuffer) Scope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, *Violations) {
-	scope := newInvocationScope(logger, extensionPoint, p)
+	scope := newInvocationScope(logger, extensionPoint, p, b.readOnly)
 	return b.scopeEndpoints(scope, endpoints), &scope.violations
 }
 
@@ -393,7 +405,7 @@ func (b *ScopeBuffer) Scope(logger logr.Logger, extensionPoint string, p fwkplug
 func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
 ) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
-	scope := newInvocationScope(logger, extensionPoint, p)
+	scope := newInvocationScope(logger, extensionPoint, p, b.readOnly)
 	var scopedReq *fwksched.InferenceRequest
 	if request != nil {
 		scopedReq = request.WithAttributeScope(scope)
@@ -438,7 +450,7 @@ func (b *ScopeBuffer) Owns(se *ScopedEndpoint) bool {
 // construction. A plugin missing from the registry has its spec derived from
 // its own declarations on first use.
 func Scope(logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, *Violations) {
-	scope := newInvocationScope(logger, extensionPoint, plugin)
+	scope := newInvocationScope(logger, extensionPoint, plugin, false)
 	return wrapEndpoints(scope, endpoints), &scope.violations
 }
 

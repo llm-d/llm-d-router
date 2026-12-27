@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
 // DefaultScorerWeight is the weight used for scorers referenced in the configuration without explicit weights.
@@ -203,7 +204,16 @@ func ensureSchedulingLayerWithRegistration(
 	allPlugins map[string]fwkplugin.Plugin,
 	registerDefaults bool,
 ) error {
+	featureGates, err := loadFeatureConfig(cfg.FeatureGates)
+	if err != nil {
+		return fmt.Errorf("failed to load feature gates: %w", err)
+	}
+	shadowProfilesEnabled := featureGates[scheduling.ShadowProfilesFeatureGate]
+
 	if len(cfg.SchedulingProfiles) == 0 {
+		if len(cfg.ShadowProfiles) > 0 {
+			return errors.New("schedulingProfiles must be specified when shadowProfiles is configured")
+		}
 		defaultProfile := configapiv1.SchedulingProfile{Name: defaultProfileName}
 		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins, in
 		// configuration order since filters run in profile order.
@@ -236,35 +246,53 @@ func ensureSchedulingLayerWithRegistration(
 	}
 
 	var defaultPicker string
-	for i, prof := range cfg.SchedulingProfiles {
-		hasPicker := false
-		for j, pluginRef := range prof.Plugins {
-			p := handle.Plugin(pluginRef.PluginRef)
-
-			if _, ok := p.(fwksched.Scorer); ok && pluginRef.Weight == nil {
-				cfg.SchedulingProfiles[i].Plugins[j].Weight = &defaultScorerWeight
-			}
-
-			if _, ok := p.(fwksched.Picker); ok {
-				hasPicker = true
-			}
+	for i := range cfg.SchedulingProfiles {
+		if err := ensureProfilePluginDefaults(&cfg.SchedulingProfiles[i].Plugins, cfg, handle, allPlugins, registerDefaults, &defaultPicker); err != nil {
+			return err
 		}
-
-		if !hasPicker {
-			if defaultPicker == "" {
-				name, err := defaultPickerName(cfg, handle, allPlugins, registerDefaults)
-				if err != nil {
-					return err
-				}
-				defaultPicker = name
+	}
+	if shadowProfilesEnabled {
+		for i := range cfg.ShadowProfiles {
+			if err := ensureProfilePluginDefaults(&cfg.ShadowProfiles[i].Plugins, cfg, handle, allPlugins, registerDefaults, &defaultPicker); err != nil {
+				return err
 			}
-			cfg.SchedulingProfiles[i].Plugins = append(
-				cfg.SchedulingProfiles[i].Plugins,
-				configapiv1.SchedulingPlugin{PluginRef: defaultPicker},
-			)
 		}
 	}
 
+	return nil
+}
+
+func ensureProfilePluginDefaults(
+	plugins *[]configapiv1.SchedulingPlugin,
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	registerDefaults bool,
+	defaultPicker *string,
+) error {
+	hasPicker := false
+	for j, pluginRef := range *plugins {
+		p := handle.Plugin(pluginRef.PluginRef)
+
+		if _, ok := p.(fwksched.Scorer); ok && pluginRef.Weight == nil {
+			(*plugins)[j].Weight = &defaultScorerWeight
+		}
+
+		if _, ok := p.(fwksched.Picker); ok {
+			hasPicker = true
+		}
+	}
+
+	if !hasPicker {
+		if *defaultPicker == "" {
+			name, err := defaultPickerName(cfg, handle, allPlugins, registerDefaults)
+			if err != nil {
+				return err
+			}
+			*defaultPicker = name
+		}
+		*plugins = append(*plugins, configapiv1.SchedulingPlugin{PluginRef: *defaultPicker})
+	}
 	return nil
 }
 

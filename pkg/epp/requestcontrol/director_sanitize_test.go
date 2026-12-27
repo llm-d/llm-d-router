@@ -2656,3 +2656,115 @@ llm_d_epp_body_fields_sanitized_total{action="rejected",component="epp",route="`
 		})
 	}
 }
+
+func TestDirector_SanitizesShadowHeaderTrigger(t *testing.T) {
+	metrics.Register()
+
+	const (
+		triggerHeader = "x-epp-shadow-profile"
+		shadowName    = "candidate-v2"
+		profile       = "default"
+	)
+	verifier, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte(testTrustedCallerKey1)}, 60*time.Second)
+	require.NoError(t, err)
+
+	_, sample := requestHandlingTestRequest(t, "shadow-trigger")
+	body := sample.RawBody
+
+	validProof := verifier.SignRoutingHeaders(profile, url.Values{triggerHeader: {shadowName}}.Encode(), body)
+	wrongValueProof := verifier.SignRoutingHeaders(profile, url.Values{triggerHeader: {"other-shadow"}}.Encode(), body)
+
+	tests := []struct {
+		name           string
+		policy         reqcommon.BodyFieldsSanitizationPolicy
+		auth           *reqcommon.TrustedCallerAuth
+		extraHeaders   map[string]string
+		wantPreserved  bool
+		wantFailReason string
+	}{
+		{
+			name:          "untrusted_caller_default_strip_policy_drops_header",
+			policy:        reqcommon.BodyFieldsSanitizationPolicyStrip,
+			wantPreserved: false,
+		},
+		{
+			name:          "trust_caller_policy_preserves_header",
+			policy:        reqcommon.BodyFieldsSanitizationPolicyTrustCaller,
+			wantPreserved: true,
+		},
+		{
+			name:   "trust_caller_with_unsanitized_header_drops_header",
+			policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller,
+			extraHeaders: map[string]string{
+				reqcommon.UnsanitizedBodyHeaderKey: "true",
+			},
+			wantPreserved: false,
+		},
+		{
+			name:   "trusted_caller_auth_valid_proof_preserves_header",
+			policy: reqcommon.BodyFieldsSanitizationPolicyStrip,
+			auth:   verifier,
+			extraHeaders: map[string]string{
+				reqcommon.EPPProfileHeaderKey:         profile,
+				reqcommon.TrustedRoutingAuthHeaderKey: validProof,
+			},
+			wantPreserved: true,
+		},
+		{
+			name:   "trusted_caller_auth_missing_proof_drops_header",
+			policy: reqcommon.BodyFieldsSanitizationPolicyStrip,
+			auth:   verifier,
+			extraHeaders: map[string]string{
+				reqcommon.EPPProfileHeaderKey: profile,
+			},
+			wantPreserved:  false,
+			wantFailReason: metrics.TrustedCallerAuthFailureMissing,
+		},
+		{
+			name:   "trusted_caller_auth_wrong_value_proof_drops_header",
+			policy: reqcommon.BodyFieldsSanitizationPolicyStrip,
+			auth:   verifier,
+			extraHeaders: map[string]string{
+				reqcommon.EPPProfileHeaderKey:         profile,
+				reqcommon.TrustedRoutingAuthHeaderKey: wrongValueProof,
+			},
+			wantPreserved:  false,
+			wantFailReason: metrics.TrustedCallerAuthFailureInvalid,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics.Reset()
+			admitter := newMockAdmissionPlugin("shadow-trigger-admit", nil)
+			datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{admitter})
+			dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+			dir.requestControlPlugins = *NewConfig().
+				WithAdmissionPlugins(admitter).
+				WithBodyFieldsSanitizationPolicy(tc.policy).
+				WithTrustedCallerAuth(tc.auth).
+				WithProtectedRoutingHeaders("X-EPP-Shadow-Profile")
+
+			reqCtx, request := requestHandlingTestRequest(t, "shadow-trigger")
+			request.Headers[triggerHeader] = shadowName
+			for k, v := range tc.extraHeaders {
+				request.Headers[k] = v
+			}
+			parsed, parseErr := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+			require.NoError(t, parseErr)
+			_, handleErr := dir.HandleRequest(ctx, reqCtx, parsed.Body)
+			require.NoError(t, handleErr)
+
+			if tc.wantPreserved {
+				require.Equal(t, shadowName, reqCtx.Request.Headers[triggerHeader])
+			} else {
+				require.NotContains(t, reqCtx.Request.Headers, triggerHeader)
+			}
+			if tc.wantFailReason != "" {
+				requireTrustedCallerAuthFailureMetricForCheck(t, metrics.TrustedCallerAuthCheckRoutingHeaders, tc.wantFailReason)
+			} else {
+				requireTrustedCallerAuthFailureMetric(t, "")
+			}
+		})
+	}
+}
