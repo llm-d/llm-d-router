@@ -1835,10 +1835,8 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     rh_expect_fail "router.epp.grpcAllowedMethods entries must have the form /package.Service/Method" \
       --set-json "router.epp.grpcAllowedMethods=[\"${rh_method}\"]"
   done
-  if ! rh_render --set router.epp.grpcAllowedMethods=/vllm.Control/GetModelInfo 2>&1 | grep -q "must be a list"; then
-    echo "${chart}: expected a list type error for string grpcAllowedMethods"
-    exit 1
-  fi
+  rh_expect_fail "router.epp.grpcAllowedMethods must be a list" \
+    --set router.epp.grpcAllowedMethods=/vllm.Control/GetModelInfo
   rh_expect_fail "router.epp.grpcAllowedMethods must be a list" \
     --set-json 'router.epp.grpcAllowedMethods={"a":"/vllm.Control/GetModelInfo"}'
 
@@ -2605,9 +2603,8 @@ done
 client_gateway_render() {
   "${HELM}" template client-test "${client_gateway_chart}" "${client_gateway_args[@]}" "$@"
 }
-# With httpRoute.create=true the HTTPRoute template fails on a string before the list check runs.
 expect_reject llm-d-router-gateway "router.clientHTTPAdditionalPaths must be a list" \
-  "${client_gateway_args[@]}" --set httpRoute.create=false --set-json 'router.clientHTTPAdditionalPaths="/v1/x"'
+  "${client_gateway_args[@]}" --set-json 'router.clientHTTPAdditionalPaths="/v1/x"'
 expect_reject llm-d-router-gateway "router.clientHTTPAdditionalPaths[0] must be a string" \
   "${client_gateway_args[@]}" --set-json 'router.clientHTTPAdditionalPaths=[false]'
 for invalid in '["relative"]' '["/v1/*"]' '["/v1/%61"]' '["/v1/../x"]' '["/v1/x?a"]'; do
