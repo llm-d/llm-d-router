@@ -199,10 +199,55 @@ func TestStickyAffinityResolvesAnUnkeyedRequestOnce(t *testing.T) {
 func TestStickyTheOutcomeCounterIsRegistered(t *testing.T) {
 	registerMetrics()
 	recordSticky("test-screener", stickyFull)
-	name := prometheus.BuildFQName("", eppmetrics.LLMDRouterEndpointPickerSubsystem, metricsPrefix+"_revision_sticky_total")
-	count, err := testutil.GatherAndCount(ctrlmetrics.Registry, name)
-	require.NoError(t, err)
-	require.NotZero(t, count, "%s is not in the collector registry", name)
+	recordStickySessions("test-screener", 1)
+	for _, metric := range []string{"_revision_sticky_total", "_revision_sticky_sessions"} {
+		name := prometheus.BuildFQName("", eppmetrics.LLMDRouterEndpointPickerSubsystem, metricsPrefix+metric)
+		count, err := testutil.GatherAndCount(ctrlmetrics.Registry, name)
+		require.NoError(t, err)
+		require.NotZero(t, count, "%s is not in the collector registry", name)
+	}
+}
+
+// TestStickySessionsGaugeFollowsTheTable checks the gauge with a peer's
+// sessions, and on a replica that shares its table with no one.
+func TestStickySessionsGaugeFollowsTheTable(t *testing.T) {
+	gauge := func() float64 {
+		return testutil.ToFloat64(revisionStickySessions.WithLabelValues(PluginType, "test-screener"))
+	}
+	t.Run("shared", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			syncer := &peerShardSyncer{LocalSyncer: local.NewLocalSyncer("l", "a")}
+			now := time.Now().UnixNano()
+			syncer.set(7, stickytable.Entry{Revision: "v1", AssignedAt: now, Replica: 2, UsedAt: now})
+			screener := newEvenStickyScreener(t.Context(), t, syncer)
+			_ = screener.CheckReady()
+			time.Sleep(stickySessionsInterval)
+			synctest.Wait()
+			require.InDelta(t, 1, gauge(), 0, "the session adopted from a peer was not counted")
+		})
+	})
+	t.Run("not_shared", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			screener := newEvenStickyScreener(t.Context(), t, nil)
+			for s := range 3 {
+				screenedRevision(t, screener, sessionTurn(s, 0), candidatePool(1, 1))
+			}
+			time.Sleep(stickySessionsInterval)
+			synctest.Wait()
+			require.InDelta(t, 3, gauge(), 0, "the sessions of a replica with no syncer were not counted")
+			// No publish drops the idle sessions here.
+			time.Sleep(screener.config.RevisionGating.Affinity.Sticky.IdleTTL.Duration)
+			synctest.Wait()
+			require.InDelta(t, 0, gauge(), 0, "idle sessions were still counted")
+		})
+	})
+}
+
+func TestStickyWithoutAHandleStillAssigns(t *testing.T) {
+	screener := newEvenStickyScreener(t.Context(), t, nil)
+	screener.handle = nil
+	screenedRevision(t, screener, sessionTurn(0, 0), candidatePool(1, 1))
+	require.Equal(t, 1, screener.sticky.Len(), "the session was not stored")
 }
 
 func TestStickyIsOffWithoutPrefixAffinity(t *testing.T) {

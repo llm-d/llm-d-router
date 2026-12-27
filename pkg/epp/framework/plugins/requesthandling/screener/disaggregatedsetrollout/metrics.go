@@ -88,6 +88,17 @@ var (
 		},
 		[]string{"plugin_type", "plugin_name", "outcome"},
 	)
+	revisionStickySessions = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      metricsPrefix + "_revision_sticky_sessions",
+			Help: metricsutil.HelpMsgWithStability(
+				"Sessions used within idleTTL whose sticky revision assignment this replica holds, including those adopted from peers.",
+				compbasemetrics.ALPHA,
+			),
+		},
+		[]string{"plugin_type", "plugin_name"},
+	)
 	revisionCacheAffinityTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
@@ -152,6 +163,7 @@ func registerMetrics() {
 			revisionSelectionTotal,
 			revisionCacheAffinityTotal,
 			revisionStickyTotal,
+			revisionStickySessions,
 		)
 	})
 }
@@ -162,6 +174,10 @@ func recordCacheOutcome(pluginName string, outcome cacheOutcome) {
 
 func recordSticky(pluginName string, outcome stickyOutcome) {
 	revisionStickyTotal.WithLabelValues(PluginType, pluginName, string(outcome)).Inc()
+}
+
+func recordStickySessions(pluginName string, sessions int) {
+	revisionStickySessions.WithLabelValues(PluginType, pluginName).Set(float64(sessions))
 }
 
 func recordStrictRevisionNoMatch(pluginName string) {

@@ -832,7 +832,8 @@ With one, replicas share it as follows:
     When new sessions touch every shard each tick, every shard is sent every
     250ms, four times the refresh.
     Size `maxSessions` to the sessions live during a rollout, not to all
-    traffic.
+    traffic, from the `revision_sticky_sessions` gauge under
+    [Metrics](#metrics).
 
 ### Prefix Cache Affinity
 
@@ -1039,6 +1040,16 @@ never silently substitutes another revision or crosses revisions.
   publish of the table that failed), or `not_loaded` (a session served by
   rendezvous, and not stored, before the table loaded the peers'
   assignments).
+
+- `llm_d_epp_disaggregatedset_revision_sticky_sessions`: sessions used within
+  `idleTTL` whose sticky assignment this replica holds, recorded once a
+  second.
+  It includes the sessions adopted from peers, so with a CrossReplicaSyncer
+  every replica reports about the same sessions: compare the maximum over
+  replicas, not their sum, with `maxSessions`.
+  Sessions are spread over 64 shards by hash, and the first shard fills before
+  the table does, so `full` can be counted while this gauge is still below
+  `maxSessions`.
 
 The share gauge, the overflow counter, and the selection counter remove a
 revision's series when that revision disappears from the observed Pod set.

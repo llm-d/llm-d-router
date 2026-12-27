@@ -39,6 +39,11 @@ import (
 // shards do not expire between publishes.
 const stickyPublishInterval = 250 * time.Millisecond
 
+// stickySessionsInterval is how often the number of sessions the table holds
+// is recorded.
+// The count scans the table, so it is taken less often than a publish runs.
+const stickySessionsInterval = time.Second
+
 // stickyLoadTimeout bounds how long a replica waits for the table to load the
 // peers' assignments, so an unreachable store or a replica with no peers does
 // not keep the EPP out of service.
@@ -88,10 +93,15 @@ func stickyStateKey(name string, config Config) fwkdl.StateKey {
 // that, so the handle is read after the syncer is set.
 // The publisher keeps the syncer it was given and never reads the handle.
 // Only a syncer that shares state with peers is published to.
+// The session count is recorded with any syncer or none, since maxSessions
+// bounds the table in every case.
 func (c *Screener) startSticky() {
 	c.stickyOnce.Do(func() {
 		c.stickyStartedAt = time.Now()
 		c.stickySyncer = c.crossReplicaSyncer()
+		if c.handle != nil {
+			go c.recordStickySessions(c.handle.Context())
+		}
 		if _, shares := c.stickySyncer.(fwkdl.CrossReplicaPeerReader); shares {
 			ctx := c.handle.Context()
 			go c.publishSticky(ctx, c.stickySyncer)
@@ -114,6 +124,21 @@ func (c *Screener) publishSticky(ctx context.Context, syncer fwkdl.CrossReplicaS
 				recordSticky(c.typedName.Name, stickyPublishError)
 				log.FromContext(ctx).Error(err, "Publishing the sticky revision table failed", "plugin", c.typedName.Name)
 			}
+		}
+	}
+}
+
+// recordStickySessions records the number of sessions the table holds until
+// ctx ends.
+func (c *Screener) recordStickySessions(ctx context.Context) {
+	ticker := time.NewTicker(stickySessionsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			recordStickySessions(c.typedName.Name, c.sticky.Sessions())
 		}
 	}
 }
