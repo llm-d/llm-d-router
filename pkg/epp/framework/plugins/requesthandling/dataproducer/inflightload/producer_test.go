@@ -30,6 +30,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -1255,11 +1256,7 @@ func TestInFlightLoadProducer_RestoreRequestTokens(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			raw, err := json.Marshal(Config{AddEstimatedOutputTokens: tt.addOutput})
-			require.NoError(t, err)
-			plugin, err := InFlightLoadProducerFactory(tt.name, json.NewDecoder(bytes.NewReader(raw)), testutils.NewTestHandle(t.Context()))
-			require.NoError(t, err)
-			p := plugin.(*InFlightLoadProducer)
+			p := newEngineLoadTestProducerWithHandle(t, fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())), Config{AddEstimatedOutputTokens: tt.addOutput})
 			baseline := newStubSchedulingEndpoint("baseline")
 			baseline.metadata.Labels = map[string]string{bylabel.RoleLabel: tt.role}
 			baseline.Put(p.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(9, 10, 10))
@@ -1328,7 +1325,7 @@ func TestInFlightLoadProducer_RestoreRequestTokensByRequest(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			p := newEngineLoadTestProducer(t.Context(), t, Config{AddEstimatedOutputTokens: tt.addOutput})
+			p := newEngineLoadTestProducerWithHandle(t, fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())), Config{AddEstimatedOutputTokens: tt.addOutput})
 			endpoint := newStubSchedulingEndpoint("tiered")
 			endpoint.metadata.Labels = map[string]string{bylabel.RoleLabel: tt.role}
 			endpoint.Put(p.prefixMatchInfoDK, tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 4, kvcache.CPUTier: 9}))
@@ -1347,7 +1344,7 @@ func TestInFlightLoadProducer_RestoreRequestTokensByRequest(t *testing.T) {
 func TestInFlightLoadProducer_RestoreTokensNotCommitted(t *testing.T) {
 	t.Parallel()
 
-	p := newEngineLoadTestProducer(t.Context(), t, Config{})
+	p := newEngineLoadTestProducerWithHandle(t, fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())), Config{})
 	res := makeSchedulingResult("tiered")
 	endpoint := res.ProfileResults["default"].TargetEndpoints[0]
 	endpoint.Put(p.prefixMatchInfoDK, tieredMatchInfo(9, map[string]int{kvcache.GPUTier: 4, kvcache.CPUTier: 9}))
