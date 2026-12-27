@@ -167,12 +167,23 @@ namespace_created=true
 # never reads and which only serves to make the pod template differ.
 install_release() {
     local chart=$1 image=$2 allow_probe_path=${3:-false} marker=${4:-}
-    local repository=${2#*/} request_handler= pod_annotations=
+    local repository=${2#*/} request_handler= pod_annotations= extra_routes=
     if [[ "$allow_probe_path" == true ]]; then
         request_handler="
       requestHandler:
         httpAllowedPaths:
           - $probe_path"
+    elif [[ "$chart" == "$current_chart" ]]; then
+        # Without the allowlist the checkout chart leaves $probe_path out of the
+        # client route regex, so Envoy answers every probe from its fallback
+        # route with 404 and no request reaches the EPP. An explicit route keeps
+        # ext_proc enabled, so the EPP still serves the probe.
+        extra_routes="
+    extraRoutes:
+      - match:
+          path: $probe_path
+        route:
+          cluster: original_destination_cluster"
     fi
     if [[ -n "$marker" ]]; then
         pod_annotations="
@@ -215,7 +226,7 @@ router:
           plugins:
             - pluginRef: max-score-picker
   proxy:
-    failOpen: false
+    failOpen: false${extra_routes}
     resources:
       requests: {cpu: 100m, memory: 128Mi}
       limits: {memory: 512Mi}
