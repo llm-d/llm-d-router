@@ -294,11 +294,15 @@ func TestPercentilesUnchangedByDecayAlone(t *testing.T) {
 	first := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, 11, start)
 	require.Len(t, first.Buckets, 1)
 
-	window.decay(math.Pow(0.5, 1.0/120.0)) // one second of a two-minute half-life
-	second := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, 11, start.Add(time.Second))
-	require.Len(t, second.Buckets, 1)
-
 	assert.Greater(t, first.Buckets[0].P50, 0.5, "the median starts in the 1 s cluster")
-	assert.InDelta(t, first.Buckets[0].P50, second.Buckets[0].P50, 0.02, "decay alone must not move the bucket median")
-	assert.InDelta(t, first.Overall.P50, second.Overall.P50, 0.02, "decay alone must not move the overall median")
+
+	// One second later, and then every second for a minute with no new samples,
+	// both medians stay in the same cluster.
+	for i := 1; i <= 60; i++ {
+		window.decay(math.Pow(0.5, 1.0/120.0)) // one second of a two-minute half-life
+		next := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, 11, start.Add(time.Duration(i)*time.Second))
+		require.Len(t, next.Buckets, 1)
+		assert.InDelta(t, first.Buckets[0].P50, next.Buckets[0].P50, 0.02, "bucket median after %d s", i)
+		assert.InDelta(t, first.Overall.P50, next.Overall.P50, 0.02, "overall median after %d s", i)
+	}
 }
