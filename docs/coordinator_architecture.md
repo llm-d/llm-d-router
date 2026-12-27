@@ -1126,6 +1126,21 @@ Configuration is a YAML file passed with `--config` (default `config/coordinator
 example: every recognized key is present, required keys uncommented, optional keys shown
 commented with their defaults. The loader is [pkg/coordinator/config/config.go](../pkg/coordinator/config/config.go).
 
+A key that the loader does not know fails startup, with or without a value, for example with
+`unknown config keys: pipeline.decode_headers_timeout`. What stands under a step's `params` is
+left to the step.
+
+To check a file before deploying it, add `--validate-config`. The coordinator then loads the
+file, builds the pipeline as a real start does, logs the result and exits with code 0 when the
+configuration is valid or 1 when it is not. It starts no server and does not read the secret of
+`gateway.auth_secret_env` or `gateway.auth_secret_file`, so it runs anywhere the binary does.
+Only a file with an `async-broker` step needs its Redis within reach, because that step connects
+when it is built.
+
+```bash
+coordinator --validate-config --config config/coordinator/coordinator.yaml
+```
+
 ### Top-level structure
 
 ```yaml
