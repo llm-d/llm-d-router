@@ -166,4 +166,41 @@ spec:
 {{- end -}}
 {{- if eq (lower .Values.provider.name) "gke" }}
 {{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-gateway.gke") }}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" }}
+{{- $name := include "llm-d-router.coordinatorName" . }}
+---
+kind: HealthCheckPolicy
+apiVersion: networking.gke.io/v1
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+spec:
+  targetRef:
+    group: ""
+    kind: Service
+    name: {{ $name }}
+  default:
+    config:
+      type: HTTP
+      httpHealthCheck:
+        requestPath: /readyz
+        port: {{ include "llm-d-router.coordinator.port" . | int }}
+---
+kind: GCPBackendPolicy
+apiVersion: networking.gke.io/v1
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+spec:
+  targetRef:
+    group: ""
+    kind: Service
+    name: {{ $name }}
+  default:
+    timeoutSec: {{ .Values.provider.gke.backendTimeoutSec }}
+{{- end }}
 {{- end }}

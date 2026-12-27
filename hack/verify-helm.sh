@@ -100,7 +100,7 @@ coordinator_gateway_flags="--set router.modelServers.matchLabels.app=llm-instanc
 test_cases_llm_d_router_gateway["coordinator"]="${coordinator_gateway_flags} --set httpRoute.headerMatches.x-my-route=blue"
 test_cases_llm_d_router_gateway["coordinator-gke"]="${coordinator_gateway_flags} --set provider.name=gke"
 test_cases_llm_d_router_gateway["coordinator-per-role"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
-test_cases_llm_d_router_gateway["coordinator-per-role-gke"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set provider.name=gke --set router.coordinator.roles.encode.enabled=true"
+test_cases_llm_d_router_gateway["coordinator-per-role-gke"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set provider.name=gke --set router.coordinator.roles.encode.enabled=true --set router.coordinator.port=8181 --set provider.gke.backendTimeoutSec=600"
 coordinator_frontend_flags="--kube-version 1.29.0 --set router.coordinator.frontend.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
 test_cases_llm_d_router_gateway["coordinator-loopback"]="${coordinator_gateway_flags} ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
 test_cases_llm_d_router_gateway["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway"
@@ -260,6 +260,38 @@ release-name-encode InferencePool/release-name-decode [x-llm-d-epp-profile=encod
 release-name-prefill InferencePool/release-name-prefill [x-llm-d-epp-profile=prefill]" ]; then
       echo "Validation failed: the HTTPRoutes do not send each call to the pool of its role for test: ${key}:"
       echo "${route_backends}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-gke" ] || [ "${key}" == "coordinator-per-role-gke" ]; then
+    gke_yaml="${output_dir}/llm-d-router-gateway/templates/gke.yaml"
+
+    target='select(.spec.targetRef.group == "" and .spec.targetRef.kind == "Service" and .spec.targetRef.name == "release-name-coordinator")'
+
+    health_check=$("${YQ}" -N "${target}"' | select(.kind == "HealthCheckPolicy") | .spec.default.config | .type + " " + .httpHealthCheck.requestPath + " " + (.httpHealthCheck.port | tostring)' "${gke_yaml}")
+
+    timeout=$("${YQ}" -N "${target}"' | select(.kind == "GCPBackendPolicy") | .spec.default.timeoutSec' "${gke_yaml}")
+
+    expected_port=8081
+    expected_timeout=300
+
+    if [ "${key}" == "coordinator-per-role-gke" ]; then
+      expected_port=8181
+      expected_timeout=600
+    fi
+
+    if [ "${health_check}" != "HTTP /readyz ${expected_port}" ] || [ "${timeout}" != "${expected_timeout}" ]; then
+      echo "Validation failed: coordinator health check '${health_check}' or backend timeout '${timeout}' is wrong for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "gke-provider" ] || [ "${key}" == "coordinator" ]; then
+    gke_yaml="${output_dir}/llm-d-router-gateway/templates/gke.yaml"
+
+    if [ -f "${gke_yaml}" ] && grep -q 'name: release-name-coordinator$' "${gke_yaml}"; then
+      echo "Validation failed: unexpected GKE policy for the coordinator for test: ${key}"
       exit 1
     fi
   fi
