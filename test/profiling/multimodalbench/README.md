@@ -10,7 +10,7 @@ It covers four pipelines, none with an `encode` step:
 - `passthrough` (`steps: []`)
 - `decode` (`steps: [decode]` with `kv-none`)
 - `disagg_pd` (`steps: [prefill, decode]` with `kv-nixl`)
-- `render_decode` (`steps: [replace-media-urls, render, decode]` with `kv-none`), the tokenize-once pipeline of `cmd/router` (#5098). `render` rejects a request with an image unless `replace-media-urls` ran before it. The `render` call also carries the full body, and a mock render service answers it with 1024 token IDs and the hash and range of the image.
+- `render_decode` (`steps: [replace-media-urls, render, decode]` with `kv-none`), the tokenize-once pipeline of `cmd/router` (#5098). `render` rejects a request with an image unless `replace-media-urls` ran before it. The `render` call also carries the full body, and a mock render service answers it with 1024 token IDs and the hash and range of the image. The benchmark engine has no tokenizer plugin, so the EPP does not read these token IDs, and it does not tokenize the prompt in the other pipelines either. The numbers show what the `render` call and its transport cost, not what the reused tokens save.
 
 Reports `ns/op`, `ttft-ms/op`, `cpu-ms/op`, `B/op`, `allocs/op`, and `live-heap-MiB`.
 
@@ -20,7 +20,7 @@ Reports `ns/op`, `ttft-ms/op`, `cpu-ms/op`, `B/op`, `allocs/op`, and `live-heap-
 
 ## Concurrent requests
 
-`BenchmarkMultimodalConcurrent` runs the same pipelines and sizes with 8 requests in flight. It reports `ttft-p50-ms`, `ttft-p99-ms`, `cpu-ms/op`, `B/op`, and `allocs/op` per request. `ns/op` is the wall time divided by the number of requests. The `64 MiB` cases need about 4 GiB of free memory.
+`BenchmarkMultimodalConcurrent` runs the same pipelines and sizes with 8 requests in flight. It reports `ttft-p50-ms`, `ttft-p99-ms`, `cpu-ms/op`, `B/op`, and `allocs/op` per request. `ns/op` is the wall time divided by the number of requests. The `64 MiB` cases need about 8 GiB of free memory; their peak grows with `GOMAXPROCS`.
 
 ## Streamed chat
 
