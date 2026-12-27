@@ -17,15 +17,26 @@ limitations under the License.
 package coordinate2e
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
+	"github.com/google/uuid"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	vllmgrpcpb "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc/api/gen"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -74,9 +85,13 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 			})
 
 			body := textChatBody()
-			status, raw, _ := postToGateway(reqcommon.PathChatCompletions, body)
+			status, header, raw, _ := postToGatewayWithHeader(reqcommon.PathChatCompletions, body)
 			gomega.Expect(status).To(gomega.Equal(http.StatusOK), "coordinator returned non-200: body=%s", string(raw))
 			gomega.Expect(raw).NotTo(gomega.BeEmpty(), "coordinator returned empty body")
+			if gatewayKind == gatewayEnvoy {
+				ginkgo.By("Verifying the client got both values of the header that the Envoy manifest repeats")
+				gomega.Expect(header.Values(repeatedHeader)).To(gomega.Equal([]string{"first", "last"}))
+			}
 
 			logs := fetchCoordinatorLogs(nsName)
 			ginkgo.By("Verifying the request took the passthrough")
@@ -111,7 +126,7 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 			}
 			blue, green := workers[0].Name, workers[1].Name
 
-			podsInDeploymentsReady(nsName, createRouter(nsName, routerConfigSelector))
+			podsInDeploymentsReady(nsName, createRouter(nsName, routerConfigSelector, false))
 			waitForCoordinatorReady()
 			waitForRouterEndpoint(blue)
 
@@ -125,7 +140,144 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 				"nonmatching pod %s received a chat completion", green)
 		})
 	}))
+
+	ginkgo.When("the pipeline has no steps and serves gRPC", ginkgo.Ordered, func() {
+		if gatewayKind == gatewayAgentgateway {
+			ginkgo.It("forwards allowed gRPC calls and preserves trailers-only errors", func() {
+				ginkgo.Skip("agentgateway v1.5.0 drops ext_proc response trailers (agentgateway/agentgateway#3226) and END_STREAM on trailers-only responses (agentgateway/agentgateway#4381); requires v1.8.0 or later")
+			})
+			return
+		}
+		testWrapper(func() {
+			ginkgo.It("forwards allowed gRPC calls and preserves trailers-only errors", func() {
+				nsName := getNamespace()
+				cfg := coordinatorConfigGRPCPassthrough
+				if gatewayKind == gatewayRouter {
+					// cmd/router adds vllm.Inference/Generate to the allowlist when
+					// steps is empty, so omit grpc_allowed_methods to cover it.
+					cfg = coordinatorConfigPassthrough
+				}
+				rolePods := deployPipeline(nsName, pipelineDeployment{
+					coordinatorConfig: cfg,
+					grpcParsers:       true,
+					// The injected server_error fails every vllm.Inference call with
+					// a trailers-only UNAVAILABLE. Health checks still succeed.
+					decodeExtraArgs: testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg,
+						"--failure-injection-rate=100", "--failure-types=server_error"),
+				})
+
+				target := strings.TrimPrefix(gatewayBaseURL(), "http://")
+				conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "dialing gRPC gateway at %s", target)
+				ginkgo.DeferCleanup(conn.Close)
+
+				ctx, cancel := context.WithTimeout(testConfig.Context, requestTimeout)
+				defer cancel()
+
+				ginkgo.By("Verifying an unlisted gRPC method is rejected with PERMISSION_DENIED")
+				rejectID := uuid.NewString()
+				rejectCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs(reqcommon.RequestIDHeaderKey, rejectID))
+				_, err = vllmpb.NewControlClient(conn).GetServerInfo(rejectCtx, &vllmpb.GetServerInfoRequest{})
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.PermissionDenied),
+					"expected PERMISSION_DENIED for %s, got %v", vllmpb.Control_GetServerInfo_FullMethodName, err)
+
+				ginkgo.By("Verifying a default-allowed gRPC health check succeeds through passthrough")
+				var healthHeader metadata.MD
+				_, err = vllmgrpcpb.NewVllmEngineClient(conn).HealthCheck(ctx, &vllmgrpcpb.HealthCheckRequest{}, grpc.Header(&healthHeader))
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(),
+					"expected OK for %s", vllmgrpcpb.VllmEngine_HealthCheck_FullMethodName)
+				expectRepeatedMetadata(healthHeader, "the health check's initial metadata")
+
+				// Repeat the call because an early header flush on a trailers-only
+				// response turns the status into INTERNAL intermittently.
+				const trailersOnlyCalls = 50
+				// The coordinator and the router also return UNAVAILABLE for their
+				// own errors. The simulator's message shows the worker sent the status.
+				const wantMessage = "The server is overloaded or not ready yet."
+				inferenceClient := vllmpb.NewInferenceClient(conn)
+				var firstReqID string
+				ginkgo.By("Verifying repeated trailers-only gRPC errors keep their status and empty headers")
+				for i := range trailersOnlyCalls {
+					reqID := uuid.NewString()
+					if i == 0 {
+						firstReqID = reqID
+					}
+					callCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs(reqcommon.RequestIDHeaderKey, reqID))
+					var hdr, trailer metadata.MD
+					_, err = inferenceClient.Generate(callCtx, &vllmpb.GenerateRequest{
+						RequestId: reqID,
+						Model:     modelName,
+						Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+					}, grpc.Header(&hdr), grpc.Trailer(&trailer))
+					st := status.Convert(err)
+					gomega.Expect(hdr).To(gomega.BeEmpty(),
+						"call %d returned initial headers on a trailers-only response (status=%s): %v", i, st.Code(), hdr)
+					gomega.Expect(st.Code()).To(gomega.Equal(codes.Unavailable),
+						"call %d returned code %s (message=%q), want UNAVAILABLE", i, st.Code(), st.Message())
+					gomega.Expect(st.Message()).To(gomega.Equal(wantMessage),
+						"call %d returned unexpected message", i)
+					expectRepeatedMetadata(trailer, fmt.Sprintf("the trailers of call %d", i))
+				}
+
+				logs := fetchCoordinatorLogs(nsName)
+				ginkgo.By("Verifying gRPC requests took the passthrough without running pipeline steps")
+				gomega.Expect(logHasLine(logs, `"logger":"passthrough"`, `"body":"received request"`,
+					`"path":"`+vllmpb.Inference_Generate_FullMethodName+`"`)).To(gomega.BeTrue(),
+					"coordinator logs have no passthrough entry for %s", vllmpb.Inference_Generate_FullMethodName)
+				gomega.Expect(logHasLine(logs, `"logger":"passthrough"`, `"body":"rejected gRPC method outside the allowlist"`,
+					`"`+reqcommon.RequestIDHeaderKey+`":"`+rejectID+`"`)).To(gomega.BeTrue(),
+					"coordinator logs have no rejection entry for %s", vllmpb.Control_GetServerInfo_FullMethodName)
+				gomega.Expect(logHasLine(logs, `"body":"step complete"`)).To(gomega.BeFalse(),
+					"a pipeline with no steps ran a step")
+
+				verifyDecodeOnlyRouting(nsName, logs, firstReqID, rolePods)
+			})
+		})()
+	})
 })
+
+// repeatedHeader is the response header that the Envoy manifests add twice, as
+// first and last.
+const repeatedHeader = "x-e2e-repeated"
+
+// expectRepeatedMetadata checks that the client got both values of
+// repeatedHeader behind Envoy. The workers repeat no metadata key themselves,
+// so for cmd/router TestRoundTrip_RepeatedResponseHeaders covers it.
+func expectRepeatedMetadata(md metadata.MD, where string) {
+	if gatewayKind != gatewayEnvoy {
+		return
+	}
+	gomega.Expect(md.Get(repeatedHeader)).To(gomega.Equal([]string{"first", "last"}), "repeated metadata in %s", where)
+}
+
+// verifyDecodeOnlyRouting checks that reqID routed to a decode pod when the
+// gateway records per-request upstream selection.
+func verifyDecodeOnlyRouting(nsName, logs, reqID string, rolePods map[string][]string) {
+	switch gatewayKind {
+	case gatewayRouter:
+		ginkgo.By("Verifying the router engine selected a decode pod")
+		selected := routerProfileSelections(nsName, logs, reqID)
+		gomega.Expect(selected[gateway.PhaseDecode]).NotTo(gomega.BeEmpty(),
+			"no decode selection in the router Request handled records for %s", reqID)
+		for _, pod := range selected[gateway.PhaseDecode] {
+			gomega.Expect(rolePods[gateway.PhaseDecode]).To(gomega.ContainElement(pod),
+				"decode profile selected pod %s, not a decode-role pod", pod)
+		}
+	case gatewayEnvoy:
+		ginkgo.By("Verifying Envoy routed the gRPC passthrough call to a decode pod")
+		decodeIPs := podIPs(decodeSelector)
+		roles := map[string]map[string]bool{gateway.PhaseDecode: decodeIPs}
+		gomega.Eventually(func(g gomega.Gomega) {
+			routes := parseEnvoyProfileRoutes(fetchDeploymentLogs(nsName, "envoy", "envoy"), roles, reqID)
+			g.Expect(routes[gateway.PhaseDecode]).NotTo(gomega.BeEmpty(),
+				"no decode route recorded in Envoy access logs for %s", reqID)
+			for _, upstream := range routes[gateway.PhaseDecode] {
+				g.Expect(decodeIPs).To(gomega.HaveKey(upstream),
+					"decode request routed to upstream %s, not a decode-role pod", upstream)
+			}
+		}, readyTimeout, defaultInterval).Should(gomega.Succeed())
+	}
+}
 
 // textChatBody is a text-only chat completion request for modelName.
 func textChatBody() []byte {

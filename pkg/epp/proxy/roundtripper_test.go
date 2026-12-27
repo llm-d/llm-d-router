@@ -79,6 +79,7 @@ type director struct {
 	incoming      string
 	target        string
 	set           map[string]string
+	respSet       map[string]string
 	drop          string
 	waitQueue     bool
 	evictions     *eviction.EvictionRegistry
@@ -86,6 +87,7 @@ type director struct {
 	mu            sync.Mutex
 	trusted       bool
 	headers       map[string]string
+	response      map[string]string
 	rawBody       []byte
 	onRequestHook func()
 	item          *fwkfc.EvictionItem
@@ -147,6 +149,10 @@ func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.Req
 }
 
 func (d *director) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.response = maps.Clone(reqCtx.Response.Headers)
+	maps.Copy(reqCtx.Response.Headers, d.respSet)
 	return reqCtx
 }
 
@@ -452,7 +458,7 @@ func TestRoundTrip_HeaderConversionAndMutations(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 
 	d.mu.Lock()
-	seen := d.headers
+	seen, seenResponse := d.headers, d.response
 	d.mu.Unlock()
 	assert.Equal(t, "last", seen["x-repeated"])
 	assert.Equal(t, strconv.Itoa(len(chatBody)), seen["content-length"])
@@ -467,6 +473,8 @@ func TestRoundTrip_HeaderConversionAndMutations(t *testing.T) {
 	assert.Equal(t, pod.Listener.Addr().String(), gotHost)
 
 	assert.Empty(t, resp.Header.Get(routing.FailedStageHeader))
+	assert.NotEmpty(t, seenResponse[reqcommon.HeaderEnvoyUpstreamServiceTime])
+	assert.Empty(t, resp.Header.Get(reqcommon.HeaderEnvoyUpstreamServiceTime))
 	assert.Equal(t, "7", resp.Header.Get(metadata.FlowQueueDurationHeaderKey))
 	assert.Same(t, req, resp.Request)
 }
@@ -1117,4 +1125,29 @@ func BenchmarkRoundTrip_SegmentedBody(b *testing.B) {
 			}
 		})
 	}
+}
+
+// Response metadata may repeat a name. Every value reaches the client unless a
+// plugin replaced the header.
+func TestRoundTrip_RepeatedResponseHeaders(t *testing.T) {
+	t.Parallel()
+	pod := newH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header()["X-Repeated"] = []string{"first", "last"}
+		w.Header()["Set-Cookie"] = []string{"a=1", "b=2"}
+		w.Header()["X-Added"] = []string{"first", "last"}
+		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+		w.Header().Set("Grpc-Status", "14")
+	}))
+	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String()), respSet: map[string]string{"x-added": "by-plugin"}}
+	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: h2cTransport(t)})
+
+	resp, err := rt.RoundTrip(newGRPCRequest(t.Context(), t))
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, resp.Body.Close())
+
+	assert.Equal(t, []string{"first", "last"}, resp.Header.Values("X-Repeated"))
+	assert.Equal(t, []string{"a=1", "b=2"}, resp.Header.Values("Set-Cookie"))
+	assert.Equal(t, []string{"by-plugin"}, resp.Header.Values("X-Added"))
 }

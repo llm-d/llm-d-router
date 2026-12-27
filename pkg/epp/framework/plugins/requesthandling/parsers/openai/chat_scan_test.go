@@ -44,7 +44,7 @@ func parseChatReference(t *testing.T, body []byte) (*request.ChatCompletionsRequ
 	if err := request.UnmarshalExactCase(body, &chat); err != nil {
 		return nil, nil, requestBodyDecodeError(err, "chat completions", errInvalidChatCompletions)
 	}
-	if err := validateChatCompletionsMessages(chat.Messages); err != nil {
+	if err := validateChatCompletionsMessages(chat.Messages()); err != nil {
 		return nil, nil, errInvalidChatCompletions
 	}
 	payload, err := parserutil.UnmarshalEnvelope(body, envelopeRawFields[chatCompletionsAPI]...)
@@ -71,8 +71,11 @@ func assertChatParity(t *testing.T, body []byte) bool {
 		}
 		return fastOK
 	}
-	if diff := cmp.Diff(wantChat, gotBody.ChatCompletions); diff != "" {
+	if diff := cmp.Diff(wantChat, gotBody.ChatCompletions, ignoreLazyFields); diff != "" {
 		t.Errorf("ChatCompletions mismatch for body %q (-want +got):\n%s", body, diff)
+	}
+	if diff := cmp.Diff(wantChat.Messages(), gotBody.ChatCompletions.Messages()); diff != "" {
+		t.Errorf("Messages mismatch for body %q (-want +got):\n%s", body, diff)
 	}
 	if diff := cmp.Diff(wantMap, gotMap); diff != "" {
 		t.Errorf("PayloadMap mismatch for body %q (-want +got):\n%s", body, diff)
@@ -215,6 +218,8 @@ func TestParseChatCompletionsFast_ParityWithReference(t *testing.T) {
 				"continue_final_message": null,
 				"messages": [
 					{"role": "user", "content": null, "tool_calls": null, "reasoning_content": null, "reasoning": ""},
+					{"role": "assistant", "content": null, "tool_calls": []},
+					{"role": "assistant", "content": null, "tool_calls": [{"id": "1"}], "tool_calls": [{"id": "2"}]},
 					{"role": "user", "content": []},
 					null
 				]
@@ -322,6 +327,7 @@ func TestParseChatCompletionsFast_ErrorParity(t *testing.T) {
 		{name: "image_url_nested_url_wrong_type", body: []byte(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":42}}]}]}`)},
 		{name: "input_audio_bare_string", body: []byte(`{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":"AAA"}]}]}`)},
 		{name: "tools_not_array", body: []byte(`{"messages":[{"role":"user","content":"hi"}],"tools":{}}`)},
+		{name: "tool_calls_not_array", body: []byte(`{"messages":[{"role":"assistant","content":null,"tool_calls":{}}]}`)},
 		{name: "modalities_non_string", body: []byte(`{"messages":[{"role":"user","content":"hi"}],"modalities":[1]}`)},
 		{name: "continue_final_message_not_bool", body: []byte(`{"messages":[{"role":"user","content":"hi"}],"continue_final_message":"yes"}`)},
 		{name: "control_byte_in_string", body: []byte("{\"messages\":[{\"role\":\"user\",\"content\":\"a\x01b\"}]}")},
@@ -396,7 +402,7 @@ func TestParseChatCompletionsFast_ZeroCopyMediaAndSafeResponsePhaseView(t *testi
 		t.Fatalf("JSONValidated = false, want true")
 	}
 
-	blocks := res.Body.ChatCompletions.Messages[0].Content.Structured
+	blocks := res.Body.ChatCompletions.Messages()[0].Content.Structured
 	if len(blocks) != 5 {
 		t.Fatalf("len(blocks) = %d, want 5", len(blocks))
 	}
@@ -425,16 +431,16 @@ func TestParseChatCompletionsFast_ZeroCopyMediaAndSafeResponsePhaseView(t *testi
 	if blocks[0].Text != "describe this" || stringAliasesSlice(blocks[0].Text, body) {
 		t.Errorf("Text block = %q, want a copy of %q", blocks[0].Text, "describe this")
 	}
-	if raw := res.Body.ChatCompletions.Messages[1].Content.Raw; raw != "plain reply" || stringAliasesSlice(raw, body) {
+	if raw := res.Body.ChatCompletions.Messages()[1].Content.Raw; raw != "plain reply" || stringAliasesSlice(raw, body) {
 		t.Errorf("Content.Raw = %q, want a copy of %q", raw, "plain reply")
 	}
 	// Short texts are decoded and copied as they are scanned.
 	for i, want := range []string{"line\none", "x\u00e9y"} {
-		if raw := res.Body.ChatCompletions.Messages[i+2].Content.Raw; raw != want || stringAliasesSlice(raw, body) {
+		if raw := res.Body.ChatCompletions.Messages()[i+2].Content.Raw; raw != want || stringAliasesSlice(raw, body) {
 			t.Errorf("Messages[%d].Content.Raw = %q, want a copy of %q", i+2, raw, want)
 		}
 	}
-	if stringAliasesSlice(res.Body.ChatCompletions.Messages[0].Role, body) {
+	if stringAliasesSlice(res.Body.ChatCompletions.Messages()[0].Role, body) {
 		t.Errorf("Role must not alias body")
 	}
 
@@ -475,7 +481,7 @@ func TestParseChatCompletionsFast_ZeroCopyMediaAndSafeResponsePhaseView(t *testi
 }
 
 // TestParseChatCompletionsFast_DefersLargeTextCopies covers texts longer than
-// largeTextLen, which stay views of body until the scan succeeds. The body
+// largeTextLen, which stay views of body until the messages are read. The body
 // has more of them than pendingTexts keeps inline, and some are replaced by a
 // later duplicate key before the copies are made.
 func TestParseChatCompletionsFast_DefersLargeTextCopies(t *testing.T) {
@@ -509,7 +515,7 @@ func TestParseChatCompletionsFast_DefersLargeTextCopies(t *testing.T) {
 	if !ok {
 		t.Fatalf("parseChatCompletionsFast() ok = false")
 	}
-	msgs := chat.Messages
+	msgs := chat.Messages()
 	for _, tc := range []struct {
 		name, got, want string
 	}{
@@ -535,6 +541,31 @@ func TestParseChatCompletionsFast_DefersLargeTextCopies(t *testing.T) {
 	}
 }
 
+// Parsing must not copy large texts: its allocations do not grow with their
+// number, unlike those of the first Messages call.
+func TestOpenAIParser_ChatTextsCopiedOnFirstRead(t *testing.T) {
+	allocations := func(texts int, read bool) float64 {
+		message := `{"role":"user","content":"` + strings.Repeat(`a\n`, largeTextLen) + `"}`
+		body := []byte(`{"model":"m","messages":[` + strings.Repeat(message+",", texts-1) + message + `]}`)
+		return testing.AllocsPerRun(20, func() {
+			result, err := NewOpenAIParser().ParseRequest(t.Context(), body, map[string]string{":path": reqcommon.PathChatCompletions})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if read && len(result.Body.ChatCompletions.Messages()) != texts {
+				t.Fatal("wrong message count")
+			}
+		})
+	}
+	// Recording 100 texts grows two slices, which takes a few allocations.
+	if one, many := allocations(1, false), allocations(100, false); many > one+20 {
+		t.Errorf("ParseRequest allocations = %v for 100 texts, %v for one", many, one)
+	}
+	if unread, read := allocations(100, false), allocations(100, true); read < unread+100 {
+		t.Errorf("allocations with a read = %v, without = %v; want texts copied by the read", read, unread)
+	}
+}
+
 func TestParseChatCompletionsFast_VisionChat10MiBIntegrity(t *testing.T) {
 	t.Parallel()
 
@@ -548,7 +579,7 @@ func TestParseChatCompletionsFast_VisionChat10MiBIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseRequest() error = %v", err)
 	}
-	blocks := res.Body.ChatCompletions.Messages[0].Content.Structured
+	blocks := res.Body.ChatCompletions.Messages()[0].Content.Structured
 	if len(blocks) != 2 {
 		t.Fatalf("len(blocks) = %d, want 2", len(blocks))
 	}
@@ -607,6 +638,10 @@ type chatJSONField struct {
 
 func chatJSONFields(rt reflect.Type) []chatJSONField {
 	var fields []chatJSONField
+	if rt == reflect.TypeFor[request.ChatCompletionsRequest]() {
+		// ChatCompletionsRequest exposes messages through a method.
+		fields = append(fields, chatJSONField{name: reqcommon.FieldMessages, rt: reflect.TypeFor[[]request.Message]()})
+	}
 	for f := range rt.Fields() {
 		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
 		if !f.IsExported() || name == "-" || name == "" {
