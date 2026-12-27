@@ -374,9 +374,10 @@ bench-tokenizer: image-build-builder ## Run tokenizer + scorer benchmark (requir
 	$(BUILDER_RUN_CLUSTER) 'go test -bench=. -benchmem -count=5 -timeout=5m ./test/profiling/tokenizerbench/'
 
 .PHONY: bench-multimodal
-bench-multimodal: image-build-builder ## Run the hermetic ext_proc vs linked proxy multimodal payload benchmark (1, 16, and 64 MiB)
+bench-multimodal: image-build-builder ## Run the hermetic ext_proc vs linked proxy multimodal payload benchmarks (1, 16, and 64 MiB, one request and 8 at a time)
 	@printf "\033[33;1m==== Running Multimodal Payload Benchmark ====\033[0m\n"
 	$(BUILDER_RUN) 'go test -run=^$$ -bench=BenchmarkMultimodalRequest -benchmem -benchtime=5x -timeout=15m ./test/profiling/multimodalbench/'
+	$(BUILDER_RUN) 'go test -run=^$$ -bench=BenchmarkMultimodalConcurrent -benchmem -benchtime=64x -timeout=30m ./test/profiling/multimodalbench/'
 
 .PHONY: bench-smoke
 bench-smoke: image-build-builder ## Smoke-run the engine, flowcontrol, handlers, scheduling, requestcontrol, and multimodal benchmarks once (-race -short -benchtime=1x) to catch runtime rot, then run the multimodal benchmark package tests
