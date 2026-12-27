@@ -112,9 +112,7 @@ type revisionDistribution struct {
 	// capped holds the revisions of listed classes, which overflow and the
 	// cache step must not move requests into.
 	capped map[string]struct{}
-	// classes maps a covered revision to its class; podShares are the
-	// Ready-Pod-count shares before the split.
-	classes   map[string]string
+	// podShares are the Ready-Pod-count shares before the split.
 	podShares map[string]float64
 	// split is the trafficSplit these shares were computed with, and
 	// routeShares[i] the podShares of the revisions split.Routes[i] targets.
@@ -347,11 +345,8 @@ func (c *Screener) rebuildDistributionLocked() {
 	}
 	roleCounts := make(map[string]map[string]int)
 	observedRevisions := make(map[string]struct{})
-	var classes map[string]string
+	classes := make(map[string]string)
 	split := c.split
-	if split != nil {
-		classes = make(map[string]string)
-	}
 	for _, pod := range c.pods {
 		// NotReady Pods announce a rollout before the new revision can receive traffic.
 		observedRevisions[pod.revision] = struct{}{}
@@ -370,7 +365,6 @@ func (c *Screener) rebuildDistributionLocked() {
 	previous := c.distribution
 	next := newRevisionDistribution(roleCounts, requiredRoles, mode, shareRole)
 	next.podShares = next.shares
-	next.classes = classes
 	next.shares = applyTrafficSplit(next.shares, classes, split)
 	next.capped = listedRevisions(classes, split)
 	next.split = split

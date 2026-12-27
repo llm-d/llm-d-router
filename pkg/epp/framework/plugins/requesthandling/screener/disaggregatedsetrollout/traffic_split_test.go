@@ -353,6 +353,15 @@ func TestReconfigureEnablesSplitOnTrackedPods(t *testing.T) {
 	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("after reload team-a must reach the canary, got %.3f", got)
 	}
+	disable, err := screener.PrepareReconfigure(reconfigureParams(t, config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	disable()
+	snapshot := screener.distributionSnapshot()
+	if snapshot.split != nil || !approx(snapshot.shares["canary-rev"], 2.0/6.0) {
+		t.Fatalf("after disabling split: split=%v canary share=%.4f, want nil and 0.3333", snapshot.split, snapshot.shares["canary-rev"])
+	}
 }
 
 func TestReconfigureRefusesOtherFields(t *testing.T) {
@@ -710,41 +719,6 @@ func TestScreenerRoutedRequestBeforeFirstPodNotification(t *testing.T) {
 	request := &fwksched.InferenceRequest{Headers: map[string]string{metadata.FlowFairnessIDKey: "team-a"}}
 	if got := screenCandidates(t, screener, request, splitCandidates(4, 2)); len(got) != 0 {
 		t.Fatalf("got %d endpoints before any Pod is known, want none", len(got))
-	}
-}
-
-func TestRebuildDistributionSkipsClassMapWithoutSplit(t *testing.T) {
-	noSplit := validConfig()
-	noSplit.RevisionGating.Mode = GatingModeMaxRole
-	screener := newTestScreener(noSplit)
-	seedSplitPods(t, screener, 4, 2)
-
-	if screener.distribution.classes != nil {
-		t.Fatalf("without split: expected nil class map, got %v", screener.distribution.classes)
-	}
-
-	enable, err := screener.PrepareReconfigure(reconfigureParams(t, splitConfig(map[string]float64{"canary": 5})))
-	if err != nil {
-		t.Fatal(err)
-	}
-	enable()
-	if got := screener.distribution.classes; got["stable-rev"] != "stable" || got["canary-rev"] != "canary" {
-		t.Fatalf("with split enabled: got classes %v, want stable and canary", got)
-	}
-	if got := screener.distribution.shares["canary-rev"]; !approx(got, 0.05) {
-		t.Fatalf("with split enabled: canary share %.4f, want 0.05", got)
-	}
-
-	disable, err := screener.PrepareReconfigure(reconfigureParams(t, noSplit))
-	if err != nil {
-		t.Fatal(err)
-	}
-	disable()
-	if screener.distribution.classes != nil {
-		t.Fatalf("after disabling split: expected nil class map, got %v", screener.distribution.classes)
-	}
-	if got := screener.distribution.shares["canary-rev"]; !approx(got, 2.0/6.0) {
-		t.Fatalf("after disabling split: canary share %.4f, want 0.3333", got)
 	}
 }
 
