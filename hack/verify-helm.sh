@@ -14,6 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# The test tables are associative arrays, which bash 3.2 (/bin/bash on macOS) does not support.
+if ((BASH_VERSINFO[0] < 4)); then
+  echo "hack/verify-helm.sh requires bash 4 or newer, found ${BASH_VERSION}" >&2
+  exit 1
+fi
+
 SCRIPT_ROOT=$(dirname "${BASH_SOURCE}")/..
 GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
 GKE_GATEWAY_API_VERSION="${GKE_GATEWAY_API_VERSION:-v1.4.0}"
@@ -86,13 +92,15 @@ declare -A test_cases_llm_d_router_gateway
 
 # llm_d_router_gateway Helm Chart test cases
 test_cases_llm_d_router_gateway["basic"]="--set router.modelServers.matchLabels.app=llm-instance-gateway"
-test_cases_llm_d_router_gateway["active-active-redis"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
-test_cases_llm_d_router_gateway["active-active-redis-hpa"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
+test_cases_llm_d_router_gateway["active-active-redis"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
+test_cases_llm_d_router_gateway["active-active-redis-hpa"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
 test_cases_llm_d_router_gateway["basic-kubernetes-1.30"]="--kube-version 1.30.0 --set router.modelServers.matchLabels.app=llm-instance-gateway"
 # The values that each coordinator render of the gateway chart needs.
 coordinator_gateway_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true --set router.callerAuth.secretName=caller-auth --set router.coordinator.config.gateway.address=http://my-gateway --set router.inferencePool.failureMode=FailClose --set httpRoute.create=true"
 test_cases_llm_d_router_gateway["coordinator"]="${coordinator_gateway_flags} --set httpRoute.headerMatches.x-my-route=blue"
 test_cases_llm_d_router_gateway["coordinator-gke"]="${coordinator_gateway_flags} --set provider.name=gke"
+test_cases_llm_d_router_gateway["coordinator-per-role"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
+test_cases_llm_d_router_gateway["coordinator-per-role-gke"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set provider.name=gke --set router.coordinator.roles.encode.enabled=true"
 coordinator_frontend_flags="--kube-version 1.29.0 --set router.coordinator.frontend.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
 test_cases_llm_d_router_gateway["coordinator-loopback"]="${coordinator_gateway_flags} ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
 test_cases_llm_d_router_gateway["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway"
@@ -101,7 +109,7 @@ test_cases_llm_d_router_gateway["vllm-grpc-override-gke"]="--set provider.name=g
 test_cases_llm_d_router_gateway["vllm-grpc-empty-service-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.grpcServiceName= --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["sglang-grpc-gke"]="--set provider.name=gke --set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["sglang-http"]="--set router.modelServers.type=sglang --set router.modelServers.matchLabels.app=llm-instance-gateway"
-test_cases_llm_d_router_gateway["pdb"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
+test_cases_llm_d_router_gateway["pdb"]="--set router.epp.haMode=leader-elected --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
 test_cases_llm_d_router_gateway["multiple-replicas"]="--set router.replicas=3 --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["latency-predictor"]="--set router.latencyPredictor.enabled=true --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["latency-predictor-service"]="--set router.latencyPredictor.enabled=true --set router.latencyPredictor.mode=service --set router.latencyPredictor.predictionServers.count=3 --set router.modelServers.matchLabels.app=llm-instance-gateway"
@@ -146,6 +154,14 @@ verify_coordinator_frontend() {
 
 # Running tests cases
 echo "Running helm template command for llm-d-router-gateway chart..."
+# Fails the gateway perRole case ${key} when the rendered value of $1 is not $3.
+expect_per_role() {
+  if [ "$2" != "$3" ]; then
+    echo "Validation failed: the perRole topology rendered $1 as '$2' for test: ${key}"
+    exit 1
+  fi
+}
+
 # Loop through the keys of the associative array
 for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   echo "Running test: ${key}"
@@ -216,9 +232,47 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
 release-name-decode InferencePool/release-name: x-llm-d-epp-profile=decode${user_header:+&${user_header}}
 release-name-encode InferencePool/release-name: x-llm-d-epp-profile=encode${user_header:+&${user_header}}
 release-name-prefill InferencePool/release-name: x-llm-d-epp-profile=prefill${user_header:+&${user_header}}" ] \
-      || [ "$("${YQ}" -N 'select(.kind == "HTTPRoute") | .spec.rules[0].matches | map(.path.type + .path.value) | join(",")' "${route_yaml}" | sort -u | wc -l)" != "1" ]; then
+      || [ "$("${YQ}" -N 'select(.kind == "HTTPRoute") | .spec.rules[0].matches | map(.path.type + .path.value) | join(",")' "${route_yaml}" | sort -u | wc -l)" -ne 1 ]; then
       echo "Validation failed: the HTTPRoutes of the coordinator are wrong for test: ${key}:"
       echo "${route_backends}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-per-role" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    # One EPP and one pool for each enabled role, none for the release, and no Service for a proxy.
+    expect_per_role "the Deployments" "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" "release-name-coordinator release-name-decode-epp release-name-prefill-epp "
+    expect_per_role "the Services" "$("${YQ}" -N 'select(.kind == "Service") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" "release-name-coordinator release-name-decode-epp release-name-prefill-epp "
+    expect_per_role "the InferencePools" "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name + " " + (.spec.selector.matchLabels | to_entries | map(.key + "=" + .value) | sort | join("&")) + " " + .spec.endpointPickerRef.name + " " + .spec.endpointPickerRef.failureMode' "${epp_yaml}" | sort | tr '\n' ',')" "release-name-decode app=llm-instance-gateway&llm-d.ai/role=decode release-name-decode-epp FailClose,release-name-prefill app=llm-instance-gateway&llm-d.ai/role=prefill release-name-prefill-epp FailClose,"
+    expect_per_role "the InferenceObjective" "$("${YQ}" -N 'select(.kind == "InferenceObjective") | .apiVersion + " " + ((.spec.poolRefs // []) | map(.name) | join(","))' "${epp_yaml}")" "llm-d.ai/v1 release-name-prefill,release-name-decode"
+    expect_per_role "the Roles" "$("${YQ}" -N 'select(.kind == "Role") | .metadata.name' "${output_dir}/llm-d-router-gateway/templates/rbac.yaml" | sort | tr '\n' ' ')" "release-name-decode-epp-non-sa release-name-decode-epp-sa release-name-prefill-epp-non-sa release-name-prefill-epp-sa "
+    for role in prefill decode; do
+      # Each EPP watches the pool of its role and has the scheduling profile of its role only.
+      expect_per_role "the --pool-name of the ${role} EPP" "$("${YQ}" -N "select(.kind == \"Deployment\" and .metadata.name == \"release-name-${role}-epp\") | .spec.template.spec.containers[0].args | join(\" \")" "${epp_yaml}" | grep -o -- '--pool-name[ =][^ ]*' | sed 's/.*[ =]//')" "release-name-${role}"
+      expect_per_role "the scheduling profiles of the ${role} EPP" "$("${YQ}" "select(.kind == \"ConfigMap\" and .metadata.name == \"release-name-${role}-epp\") | .data[\"default-plugins.yaml\"]" "${epp_yaml}" | "${YQ}" '.schedulingProfiles | map(.name) | join(",")')" "${role}"
+    done
+    # Each call goes to the pool of its role. The decode pool also takes the calls of a role that is not enabled.
+    route_backends=$("${YQ}" -N 'select(.kind == "HTTPRoute") | .metadata.name + " " + .spec.rules[0].backendRefs[0].kind + "/" + .spec.rules[0].backendRefs[0].name + " [" + ([.spec.rules[0].matches[] | (.headers // []) | map(.name + "=" + .value) | join("&")] | unique | join(",")) + "]"' "${output_dir}/llm-d-router-gateway/templates/httproute.yaml" | LC_ALL=C sort)
+    if [ "${route_backends}" != "release-name Service/release-name-coordinator []
+release-name-decode InferencePool/release-name-decode [x-llm-d-epp-profile=decode]
+release-name-encode InferencePool/release-name-decode [x-llm-d-epp-profile=encode]
+release-name-prefill InferencePool/release-name-prefill [x-llm-d-epp-profile=prefill]" ]; then
+      echo "Validation failed: the HTTPRoutes do not send each call to the pool of its role for test: ${key}:"
+      echo "${route_backends}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-per-role-gke" ]; then
+    # Each pool has its GKE policies.
+    expect_per_role "the GKE policies of the pools" "$("${YQ}" -N 'select(.spec.targetRef.kind == "InferencePool") | .kind + "/" + .metadata.name + ">" + .spec.targetRef.name' "${output_dir}/llm-d-router-gateway/templates/gke.yaml" | sort | tr '\n' ' ')" "GCPBackendPolicy/release-name-decode>release-name-decode GCPBackendPolicy/release-name-encode>release-name-encode GCPBackendPolicy/release-name-prefill>release-name-prefill HealthCheckPolicy/release-name-decode>release-name-decode HealthCheckPolicy/release-name-encode>release-name-encode HealthCheckPolicy/release-name-prefill>release-name-prefill "
+  fi
+
+  if [[ "${key}" == coordinator-per-role* ]]; then
+    duplicates=$("${YQ}" -N 'select(.kind) | .kind + "/" + .metadata.name' "${output_dir}"/llm-d-router-gateway/templates/*.yaml | sort | uniq -d)
+    if [ -n "${duplicates}" ]; then
+      echo "Validation failed: the perRole topology rendered an object twice for test: ${key}: ${duplicates}"
       exit 1
     fi
   fi
@@ -408,7 +462,7 @@ fi
 
 echo "Verifying the EPP ServiceMonitor scrapes every metrics Service of a release under one job..."
 servicemonitor_job_render_output="${TEMP_DIR}/llm-d-router-gateway-servicemonitor-job-render.yaml"
-servicemonitor_job_render_command="${HELM} template sm-job ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set provider.gke.preferredBackends.enabled=true --set provider.gke.preferredBackends.preferredReplicas=2 --set provider.gke.preferredBackends.defaultReplicas=2 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false > ${servicemonitor_job_render_output}"
+servicemonitor_job_render_command="${HELM} template sm-job ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set router.epp.haMode=gke-preferred-backends --set provider.gke.preferredBackends.preferredReplicas=2 --set provider.gke.preferredBackends.defaultReplicas=2 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false > ${servicemonitor_job_render_output}"
 echo "Executing: ${servicemonitor_job_render_command}"
 eval "${servicemonitor_job_render_command}"
 metrics_services='select(.kind == "Service" and (.spec.ports | any_c(.name == "http-metrics")))'
@@ -458,10 +512,10 @@ declare -A test_cases_llm_d_router_standalone
 # llm_d_router_standalone Helm Chart test cases
 test_cases_llm_d_router_standalone["basic"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["caller-auth"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.callerAuth.secretName=caller-auth"
-test_cases_llm_d_router_standalone["pdb"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
+test_cases_llm_d_router_standalone["pdb"]="--set router.epp.haMode=leader-elected --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
 test_cases_llm_d_router_standalone["pdb-proxy-service"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.podDisruptionBudget.enabled=true --set router.proxy.podDisruptionBudget.maxUnavailable=1"
-test_cases_llm_d_router_standalone["active-active-redis"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
-test_cases_llm_d_router_standalone["active-active-redis-hpa"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
+test_cases_llm_d_router_standalone["active-active-redis"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
+test_cases_llm_d_router_standalone["active-active-redis-hpa"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
 test_cases_llm_d_router_standalone["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["latency-predictor"]="--set router.latencyPredictor.enabled=true --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["latency-predictor-service"]="--set router.latencyPredictor.enabled=true --set router.latencyPredictor.mode=service --set router.latencyPredictor.predictionServers.count=3 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
@@ -472,7 +526,7 @@ test_cases_llm_d_router_standalone["proxy-service-scheduling"]="--set router.mod
 test_cases_llm_d_router_standalone["proxy-service-pod-settings"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.podAnnotations.team=router --set router.proxy.podSecurityContext.runAsUser=65532"
 test_cases_llm_d_router_standalone["proxy-service-rollout"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.minReadySeconds=30 --set router.proxy.minReadySeconds=10 --set router.proxy.deploymentStrategy.type=RollingUpdate --set router.proxy.deploymentStrategy.rollingUpdate.maxUnavailable=0 --set router.proxy.deploymentStrategy.rollingUpdate.maxSurge=1"
 test_cases_llm_d_router_standalone["pod-placement"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.priorityClassName=router-critical --set router.proxy.priorityClassName=router-critical --set router.epp.podLabels.team=router --set router.proxy.podLabels.team=router --set-json router.epp.topologySpreadConstraints=[{\"maxSkew\":1,\"topologyKey\":\"topology.kubernetes.io/zone\",\"whenUnsatisfiable\":\"ScheduleAnyway\",\"labelSelector\":{\"matchLabels\":{\"llm-d-router-standalone\":\"release-name-epp\"}}}] --set-json router.proxy.topologySpreadConstraints=[{\"maxSkew\":1,\"topologyKey\":\"topology.kubernetes.io/zone\",\"whenUnsatisfiable\":\"ScheduleAnyway\",\"labelSelector\":{\"matchLabels\":{\"llm-d-router-proxy\":\"release-name-proxy\"}}}]"
-test_cases_llm_d_router_standalone["pod-placement-statefulset"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.podLabels.team=router"
+test_cases_llm_d_router_standalone["pod-placement-statefulset"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.haMode=priority-routing --set router.epp.podLabels.team=router"
 test_cases_llm_d_router_standalone["proxy-service-kubernetes-1.30"]="--kube-version 1.30.0 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service"
 test_cases_llm_d_router_standalone["proxy-service-graceful-drain"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.gracefulDrain.enabled=true --set router.proxy.image=docker.io/envoyproxy/envoy:v1.40.2 --set router.proxy.terminationGracePeriodSeconds=15"
 test_cases_llm_d_router_standalone["lifecycle-override"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.lifecycle.preStop.exec.command[0]=/epp-drain --set router.proxy.lifecycle.preStop.exec.command[0]=/proxy-drain"
@@ -544,10 +598,12 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     done
     envoy_config="$("${YQ}" 'select(.kind == "ConfigMap" and .data["envoy.yaml"]) | .data["envoy.yaml"]' "${epp_yaml}")"
     # The client listener sends to the coordinator over HTTP/2 with TLS, and the gateway listener takes the coordinator's calls.
+    # Only the gateway listener has EPP, which reads x-envoy-upstream-service-time, so the client listener suppresses the x-envoy-* headers.
     if ! grep -Eq "address: http://release-name-proxy\.[a-z0-9-]+\.svc\.cluster\.local:8082" "${epp_yaml}" \
       || [ "$("${YQ}" '.static_resources.listeners | map(.name) | .[-2:] | join(",")' <<<"${envoy_config}")" != "vllm,gateway" ] \
       || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[-1].route.cluster' <<<"${envoy_config}")" != "coordinator" ] \
       || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "gateway") | .address.socket_address.port_value' <<<"${envoy_config}")" != "8082" ] \
+      || [ "$("${YQ}" '.static_resources.listeners | map(.filter_chains[0].filters[0].typed_config.http_filters[-1].typed_config.suppress_envoy_headers // false | tostring) | .[-2:] | join(",")' <<<"${envoy_config}")" != "true,false" ] \
       || [ "$("${YQ}" '.static_resources.clusters[] | select(.name == "coordinator") | (.typed_extension_protocol_options[].explicit_http_config | has("http2_protocol_options") | tostring) + " " + (.transport_socket.typed_config.common_tls_context.alpn_protocols | join(","))' <<<"${envoy_config}")" != "true h2" ] \
       || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-coordinator") | .spec.clusterIP + " " + (.spec.ports | map(.name) | join(","))' "${epp_yaml}")" != "None https,metrics" ] \
       || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-proxy") | .spec.ports[] | select(.name == "gateway") | .port' "${epp_yaml}")" != "8082" ]; then
@@ -879,16 +935,16 @@ verify_pdb_render() {
   fi
 }
 verify_pdb_validation_failure "minAvailable and maxUnavailable together" \
-  --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true \
+  --set router.epp.haMode=leader-elected --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true \
   --set router.epp.podDisruptionBudget.minAvailable=1 --set router.epp.podDisruptionBudget.maxUnavailable=1
 verify_pdb_validation_failure "enabled without a disruption field" \
-  --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true
+  --set router.epp.haMode=leader-elected --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true
 verify_pdb_validation_failure "minAvailable with a single replica" \
   --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1
 verify_pdb_render llm-d-router-gateway \
-  --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
 verify_pdb_render llm-d-router-standalone \
-  --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
+  --set router.proxy.mode=service --set router.epp.haMode=priority-routing
 echo "PodDisruptionBudget validation checks passed."
 
 echo "Verifying caller-auth validations..."
@@ -942,8 +998,8 @@ expect_reject llm-d-router-standalone 'set router.epp.flags.allow-experimental-p
 # The check reads the resolved flag: any true spelling, or the value that cross-replica sets.
 render_coordinator --set-string router.epp.flags.allow-experimental-plugins=1 > /dev/null
 render_coordinator --set-string router.epp.flags.allow-experimental-plugins=True > /dev/null
-render_coordinator --set router.epp.flags=null --set router.epp.crossReplica.enabled=true \
-  --set router.epp.crossReplica.type=p2p > /dev/null
+render_coordinator --set router.epp.flags=null --set router.epp.haMode=all-active \
+  --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p > /dev/null
 expect_reject llm-d-router-standalone 'router.coordinator.roles.render is not a role' "${coordinator_args[@]}" \
   --set router.coordinator.roles.render.enabled=true
 expect_reject llm-d-router-standalone 'router.coordinator.roles.decode must be enabled' "${coordinator_args[@]}" \
@@ -1102,9 +1158,12 @@ expect_reject llm-d-router-gateway 'router.coordinator.secureServing must be fal
   ${coordinator_gateway_flags} --set router.coordinator.secureServing=true
 expect_reject llm-d-router-gateway 'router.coordinator.roles.prefill is not enabled' \
   ${coordinator_gateway_flags} --set router.coordinator.roles.prefill.enabled=false
-# The proxy settings do not apply: the ports of the standalone proxy are free in this chart, and the chart does not check the other values.
+# The ports of the standalone proxy are free in this chart, which renders no proxy.
 "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
-  --set router.coordinator.gatewayPort=0 --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster' > /dev/null || exit 1
+  --set router.coordinator.gatewayPort=0 > /dev/null || exit 1
+expect_reject llm-d-router-gateway 'router.proxy.extraRoutes is not supported in the llm-d-router-gateway chart, which renders no proxy' \
+  ${coordinator_gateway_flags} --set router.coordinator.gatewayPort=0 \
+  --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster'
 "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
   --set router.coordinator.gatewayPort=8081 --set 'router.extraServicePorts[0].name=gateway' \
   --set 'router.extraServicePorts[0].port=8081' > /dev/null || exit 1
@@ -1204,12 +1263,69 @@ done
 per_role_flags=(--set router.coordinator.eppTopology=perRole)
 expect_reject llm-d-router-standalone 'router.coordinator.eppTopology must be one of [single, perRole], got "perrole"' "${coordinator_args[@]}" \
   --set router.coordinator.eppTopology=perrole
-expect_reject llm-d-router-gateway 'eppTopology=perRole is supported only in the llm-d-router-standalone chart' \
-  ${coordinator_gateway_flags} "${per_role_flags[@]}"
+# The first template that Helm renders in the gateway chart checks the values before it uses them.
+expect_reject llm-d-router-gateway '.Values.router.coordinator.roles.decode.epp must be a map' \
+  ${coordinator_gateway_flags} "${per_role_flags[@]}" --set-json 'router.coordinator.roles.decode.epp=["a"]'
+# The gateway chart requires the labels of the model server pods also when each pool adds the label of its role.
+expect_reject llm-d-router-gateway '.Values.router.modelServers.matchLabels is required' \
+  ${coordinator_gateway_flags/--set router.modelServers.matchLabels.app=llm-instance-gateway/} "${per_role_flags[@]}"
+# In the single topology, an EPP without the pool of the chart needs no labels: a discovery plugin can supply the endpoints, and the EPP rejects an --endpoint-selector with one.
+"${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" --set router.inferencePool.create=false --set router.modelServers.type=vllm > /dev/null \
+  || { echo "The single topology rejected router.inferencePool.create=false without router.modelServers.matchLabels"; exit 1; }
+# Each reader of a per-role pool uses the name of the InferencePool, which comes from the cut base name. An enabled encode role has its pool.
+per_role_pool_query='select(.kind == "HTTPRoute" and .spec.rules[0].backendRefs[0].kind == "InferencePool") | (.spec.rules[0].matches[0].headers[] | select(.name == "x-llm-d-epp-profile") | .value) + "=" + .spec.rules[0].backendRefs[0].name'
+key=coordinator-per-role-long-name
+output=$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set router.coordinator.roles.encode.enabled=true \
+  --set router.fullnameOverride=a-release-name-of-40-characters-abcdefgh --set 'router.inferenceObjectives[0].name=batch' --set 'router.inferenceObjectives[0].priority=1') || exit 1
+per_role_pools="a-release-name-of-40-characters-a-decode,a-release-name-of-40-characters-a-encode,a-release-name-of-40-characters-prefill,"
+expect_per_role "the InferencePools" "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name' <<<"${output}" | sort | tr '\n' ',')" "${per_role_pools}"
+expect_per_role "the poolRefs of the InferenceObjective" "$("${YQ}" -N 'select(.kind == "InferenceObjective") | .spec.poolRefs[].name' <<<"${output}" | sort | tr '\n' ',')" "${per_role_pools}"
+expect_per_role "the --pool-name of the EPPs" "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "*-epp") | .spec.template.spec.containers[0].args | join(" ")' <<<"${output}" | grep -o -- '--pool-name[ =][^ ]*' | sed 's/.*[ =]//' | sort | tr '\n' ',')" "${per_role_pools}"
+expect_per_role "the pools of the HTTPRoutes" "$("${YQ}" -N "${per_role_pool_query}" <<<"${output}" | sort | tr '\n' ',')" \
+  "decode=a-release-name-of-40-characters-a-decode,encode=a-release-name-of-40-characters-a-encode,prefill=a-release-name-of-40-characters-prefill,"
+# Without the pools of the chart, the routes name the pools that the user creates, and each EPP selects the pods of its role.
+key=coordinator-per-role-no-pool
+output=$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set router.inferencePool.create=false) || exit 1
+expect_per_role "the InferencePools" "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name' <<<"${output}")" ""
+expect_per_role "the --endpoint-selector of the EPPs" "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "*-epp") | .spec.template.spec.containers[0].args | join(" ")' <<<"${output}" | grep -o -- '--endpoint-selector[ =][^ ]*' | sed 's/^--endpoint-selector[ =]//' | sort | tr '\n' ' ')" "app=llm-instance-gateway,llm-d.ai/role=decode app=llm-instance-gateway,llm-d.ai/role=prefill "
+expect_per_role "the pools of the HTTPRoutes" "$("${YQ}" -N "${per_role_pool_query}" <<<"${output}" | sort | tr '\n' ',')" "decode=release-name-decode,encode=release-name-decode,prefill=release-name-prefill,"
+# The paths of a route to a role pool are those of the EPP config of that role.
+key=coordinator-per-role-parsers
+output=$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set 'router.epp.parsers[0]=vllmgrpc-parser' \
+  --set 'router.coordinator.roles.prefill.epp.parsers[0]=vllminference-parser' --set 'router.coordinator.roles.decode.epp.parsers[0]=vllminference-parser') || exit 1
+expect_per_role "the gRPC generate paths of the HTTPRoutes" "$("${YQ}" -N 'select(.kind == "HTTPRoute") | .metadata.name + "=" + ([.spec.rules[0].matches[].path.value | select(test("/Generate"))] | join("+"))' <<<"${output}" | tr '\n' ',')" \
+  "release-name=/vllm.grpc.engine.VllmEngine/Generate,release-name-encode=/vllm.Inference/Generate+/vllm.Inference/GenerateStream,release-name-prefill=/vllm.Inference/Generate+/vllm.Inference/GenerateStream,release-name-decode=/vllm.Inference/Generate+/vllm.Inference/GenerateStream,"
+# A host of another provider is not a DestinationRule host.
+"${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set provider.name=gke --set provider.istio.destinationRule.host=my-epp.example > /dev/null \
+  || { echo "eppTopology=perRole rejected provider.istio.destinationRule.host without the Istio provider"; exit 1; }
+# The reasons of the rejections hold in the gateway chart, which has no proxy.
+expect_reject llm-d-router-gateway 'does not support router.epp.haMode=priority-routing: the chart renders priority routing only for the EPP of the release' \
+  ${coordinator_gateway_flags} "${per_role_flags[@]}" --set router.epp.haMode=priority-routing
+expect_reject llm-d-router-gateway 'roles.decode must be enabled: the decode role takes the calls that name no other enabled role' \
+  ${coordinator_gateway_flags} "${per_role_flags[@]}" --set router.coordinator.roles.decode.enabled=false
+# kubectl-validate has no DestinationRule schema, so the Istio provider is only in this unvalidated render.
+per_role_rules=$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set provider.name=istio \
+  | "${YQ}" -N 'select(.kind == "DestinationRule") | .metadata.name + " " + .spec.host' | sort | tr '\n' ',')
+if [ "${per_role_rules}" != "release-name-decode-epp release-name-decode-epp.default.svc.cluster.local,release-name-prefill-epp release-name-prefill-epp.default.svc.cluster.local," ]; then
+  echo "The perRole topology did not render one DestinationRule for each EPP: ${per_role_rules}"
+  exit 1
+fi
+expect_reject llm-d-router-gateway 'eppTopology=perRole does not support provider.istio.destinationRule.host' \
+  ${coordinator_gateway_flags} "${per_role_flags[@]}" --set provider.name=istio --set provider.istio.destinationRule.host=my-epp.example
+# A router.proxy that is not a map gets the message of the chart with a coordinator too, and a null renders in the perRole topology.
+expect_reject llm-d-router-gateway 'router.proxy="bad" is not supported in the llm-d-router-gateway chart' ${coordinator_gateway_flags} --set router.proxy=bad
+"${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set router.proxy=null > /dev/null \
+  || { echo "eppTopology=perRole rejected router.proxy=null"; exit 1; }
+# Each DestinationRule has the TLS mode of its EPP and a host in router.clusterDomain.
+key=coordinator-per-role-istio
+expect_per_role "the hosts and the TLS modes of the DestinationRules" "$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set provider.name=istio \
+  --set router.clusterDomain=test.local --set router.coordinator.roles.prefill.epp.flags.secure-serving=false \
+  | "${YQ}" -N 'select(.kind == "DestinationRule") | .spec.host + " " + .spec.trafficPolicy.tls.mode' | sort | tr '\n' ',')" \
+  "release-name-decode-epp.default.svc.test.local SIMPLE,release-name-prefill-epp.default.svc.test.local DISABLE,"
 expect_reject llm-d-router-standalone 'eppTopology=perRole does not support an omni-stage step' "${coordinator_args[@]}" "${per_role_flags[@]}" \
   --set 'router.coordinator.config.pipeline.steps[0].type=omni-stage' --set 'router.coordinator.config.pipeline.steps[0].params.profile=decode'
-expect_reject llm-d-router-standalone 'eppTopology=perRole does not support router.proxy.priorityRouting' "${coordinator_args[@]}" "${per_role_flags[@]}" \
-  --set router.proxy.priorityRouting.enabled=true
+expect_reject llm-d-router-standalone 'eppTopology=perRole does not support router.epp.haMode=priority-routing' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.epp.haMode=priority-routing
 expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.epp applies only with eppTopology=perRole' "${coordinator_args[@]}" \
   --set router.coordinator.roles.decode.epp.replicas=3
 for map_key in epp matchLabels; do
@@ -1321,8 +1437,8 @@ expect_reject llm-d-router-standalone 'router.coordinator.roles.encode.epp is se
   --set router.coordinator.roles.encode.epp.replicas=5
 expect_reject llm-d-router-standalone 'health-checking cannot be false) for the prefill EPP' "${coordinator_args[@]}" "${per_role_flags[@]}" \
   --set router.coordinator.roles.prefill.epp.flags.health-checking=false
-expect_reject llm-d-router-standalone 'eppTopology=perRole does not support provider.gke.preferredBackends' "${coordinator_args[@]}" "${per_role_flags[@]}" \
-  --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+expect_reject llm-d-router-standalone 'eppTopology=perRole does not support router.epp.haMode=gke-preferred-backends' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
 expect_reject llm-d-router-standalone 'eppTopology=perRole does not support router.monitoring.prometheus.auth.secretName' "${coordinator_args[@]}" "${per_role_flags[@]}" \
   --set router.monitoring.prometheus.auth.secretName=shared
 # The autoscaling of the proxy is a setting of the release, and the metrics objects of each EPP have their own names.
@@ -1372,25 +1488,26 @@ verify_leader_election_rbac() {
 
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   verify_leader_election_rbac "${chart}" false
-  verify_leader_election_rbac "${chart}" true --set router.epp.replicas=2
-  verify_leader_election_rbac "${chart}" false --set router.epp.replicas=2 --set router.epp.flags.ha-enable-leader-election=false
-  verify_leader_election_rbac "${chart}" true --set router.epp.replicas=1 --set router.epp.flags.ha-enable-leader-election=true
-  verify_leader_election_rbac "${chart}" false --set router.epp.replicas=1 --set router.epp.flags.ha-enable-leader-election=false
+  verify_leader_election_rbac "${chart}" false --set router.epp.haMode=none
+  verify_leader_election_rbac "${chart}" true --set router.epp.haMode=leader-elected
+  verify_leader_election_rbac "${chart}" true --set router.epp.haMode=leader-elected --set router.epp.replicas=2
+  verify_leader_election_rbac "${chart}" false --set router.epp.haMode=all-active --set router.epp.replicas=2
+  verify_leader_election_rbac "${chart}" false --set router.epp.haMode=all-active --set router.epp.autoscaling.enabled=true
+  # router.epp.haMode owns the flag; an explicit value renders only when it agrees with the mode.
   for value in true True TRUE t T 1; do
-    verify_leader_election_rbac "${chart}" true --set-string "router.epp.flags.ha-enable-leader-election=${value}"
+    verify_leader_election_rbac "${chart}" true --set router.epp.haMode=leader-elected \
+      --set-string "router.epp.flags.ha-enable-leader-election=${value}"
   done
   for value in false False FALSE f F 0; do
-    verify_leader_election_rbac "${chart}" false --set-string "router.epp.flags.ha-enable-leader-election=${value}"
+    verify_leader_election_rbac "${chart}" false --set router.epp.haMode=all-active \
+      --set-string "router.epp.flags.ha-enable-leader-election=${value}"
   done
   if [ "${chart}" == "llm-d-router-gateway" ]; then
-    mode_flags=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+    mode_flags=(--set provider.name=gke --set router.epp.haMode=gke-preferred-backends)
   else
-    mode_flags=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.inferencePool.create=false)
+    mode_flags=(--set router.proxy.mode=service --set router.epp.haMode=priority-routing --set router.inferencePool.create=false)
   fi
-  verify_leader_election_rbac "${chart}" false --set router.epp.replicas=2 "${mode_flags[@]}"
-  verify_leader_election_rbac "${chart}" true --set router.epp.replicas=2 "${mode_flags[@]}" --set router.epp.flags.ha-enable-leader-election=true
-  verify_leader_election_rbac "${chart}" false --set router.epp.replicas=2 "${mode_flags[@]}" --set router.epp.flags.ha-enable-leader-election=false
-  verify_leader_election_rbac "${chart}" false --set router.epp.replicas=2 --set router.epp.autoscaling.enabled=true
+  verify_leader_election_rbac "${chart}" false "${mode_flags[@]}"
   echo "Leader-election RBAC checks passed for ${chart}."
 done
 
@@ -1416,14 +1533,15 @@ require() { grep -q -- "$1" "$2" || { echo "${chart}: expected '$1' in $2"; exit
 forbid() { ! grep -q -- "$1" "$2" || { echo "${chart}: unexpected '$1' in $2"; exit 1; }; }
 
 for chart in llm-d-router-gateway llm-d-router-standalone; do
-  hpa_args=(--set router.modelServers.matchLabels.app=test-app --set router.epp.autoscaling.enabled=true)
+  hpa_args=(--set router.modelServers.matchLabels.app=test-app --set router.epp.autoscaling.enabled=true \
+    --set router.epp.haMode=all-active)
   if [ "${chart}" == "llm-d-router-gateway" ]; then
-    mode_flags=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
-    mode_error='is not supported when GKE preferredBackends is enabled'
+    mode_flags=(--set provider.name=gke --set router.epp.haMode=gke-preferred-backends)
+    mode_error='router.epp.haMode=gke-preferred-backends sizes a StatefulSet and cannot be combined'
   else
     hpa_args+=(--set router.inferencePool.create=false)
-    mode_flags=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true)
-    mode_error='is not supported when priority routing is enabled'
+    mode_flags=(--set router.proxy.mode=service --set router.epp.haMode=priority-routing)
+    mode_error='router.epp.haMode=priority-routing sizes a StatefulSet and cannot be combined'
   fi
 
   render_ok --set router.epp.autoscaling.enabled=false
@@ -1438,7 +1556,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   forbid '^  replicas:' "${hpa_deploy}"
   require 'maxUnavailable: 0' "${hpa_deploy}"
   require 'maxSurge: 1' "${hpa_deploy}"
-  forbid 'ha-enable-leader-election' "${hpa_deploy}"
+  require 'ha-enable-leader-election=false' "${hpa_deploy}"
 
   render_ok --set router.epp.deploymentStrategy.type=Recreate
   require 'type: Recreate' "${hpa_deploy}"
@@ -1452,7 +1570,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   require 'stabilizationWindowSeconds: 300' "${hpa_out}"
 
   expect_hpa_reject "${mode_error}" "${mode_flags[@]}"
-  expect_hpa_reject 'router.epp.flags.ha-enable-leader-election cannot be true' \
+  expect_hpa_reject 'contradicts router.epp.haMode=all-active' \
     --set router.epp.flags.ha-enable-leader-election=true
   expect_hpa_reject 'router.epp.autoscaling.maxReplicas must be greater than or equal to minReplicas' \
     --set router.epp.autoscaling.minReplicas=5 --set router.epp.autoscaling.maxReplicas=2
@@ -1638,7 +1756,7 @@ expect_reject llm-d-router-standalone 'router.proxy.failOpen must be a boolean' 
 expect_reject llm-d-router-standalone 'priorityRouting.enabled must be a boolean' \
   "${standalone_args[@]}" --set router.proxy.mode=service --set-string router.proxy.priorityRouting.enabled=false
 expect_reject llm-d-router-standalone 'router.epp.flags.health-checking must be a boolean' \
-  "${standalone_args[@]}" --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set-string router.epp.flags.health-checking=false
+  "${standalone_args[@]}" --set router.proxy.mode=service --set router.epp.haMode=priority-routing --set-string router.epp.flags.health-checking=false
 expect_reject llm-d-router-standalone 'router.tokenizer.flavor must be one of' \
   "${standalone_args[@]}" --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model --set router.tokenizer.flavor=invalid
 for label_path in router.epp.podLabels.llm-d-router-standalone router.proxy.podLabels.llm-d-router-proxy; do
@@ -1788,11 +1906,11 @@ rh_expect_no_key() {
     exit 1
   fi
 }
+# Usage: rh_expect_fail <message> <helm args...>
 rh_expect_fail() {
-  if rh_render "$@" >/dev/null 2>&1; then
-    echo "${chart}: expected a render failure for $*"
-    exit 1
-  fi
+  local message="$1"
+  shift
+  expect_reject "${chart}" "${message}" --set router.modelServers.matchLabels.app=llm-instance-gateway "$@"
 }
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   rh_out="${TEMP_DIR}/${chart}-request-handler-render.yaml"
@@ -1828,16 +1946,17 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     rh_expect default-plugins.yaml bodyFieldsSanitizationPolicy "\"${rh_policy}\""
   done
   for rh_policy in trust TrustCaller true false 0; do
-    rh_expect_fail --set "router.epp.bodyFieldsSanitizationPolicy=${rh_policy}"
+    rh_expect_fail "router.epp.bodyFieldsSanitizationPolicy must be one of" \
+      --set "router.epp.bodyFieldsSanitizationPolicy=${rh_policy}"
   done
   for rh_method in vllm.Control/GetModelInfo /vllm.Control /vllm.Control/ /vllm.Control/GetModelInfo/x '/vllm.Control/Get ModelInfo' '/vllm.Control/GetModelInfo?x=1' '/vllm.Control/Get\nModelInfo' '/vllm.Control/Get\tModelInfo'; do
-    rh_expect_fail --set-json "router.epp.grpcAllowedMethods=[\"${rh_method}\"]"
+    rh_expect_fail "router.epp.grpcAllowedMethods entries must have the form /package.Service/Method" \
+      --set-json "router.epp.grpcAllowedMethods=[\"${rh_method}\"]"
   done
-  if ! rh_render --set router.epp.grpcAllowedMethods=/vllm.Control/GetModelInfo 2>&1 | grep -q "must be a list"; then
-    echo "${chart}: expected a list type error for string grpcAllowedMethods"
-    exit 1
-  fi
-  rh_expect_fail --set-json 'router.epp.grpcAllowedMethods={"a":"/vllm.Control/GetModelInfo"}'
+  rh_expect_fail "router.epp.grpcAllowedMethods must be a list" \
+    --set router.epp.grpcAllowedMethods=/vllm.Control/GetModelInfo
+  rh_expect_fail "router.epp.grpcAllowedMethods must be a list" \
+    --set-json 'router.epp.grpcAllowedMethods={"a":"/vllm.Control/GetModelInfo"}'
 
   # Selecting the built-in payload-agnostic.yaml accepts the values; custom configs fail.
   rh_render "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml > "${rh_out}" || exit 1
@@ -1846,12 +1965,13 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
 
   # The values edit the built-in configs. A selected config that the chart does
   # not write would ignore them, so the render fails.
-  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfigFile=custom-plugins.yaml \
+  rh_custom_config_error="apply to the built-in EPP configs only"
+  rh_expect_fail "${rh_custom_config_error}" "${rh_values[@]}" --set router.epp.pluginsConfigFile=custom-plugins.yaml \
     --set-string 'router.epp.pluginsCustomConfig.custom-plugins\.yaml=apiVersion: llm-d.ai/v1'
-  rh_expect_fail "${rh_values[@]}" --set-string 'router.epp.pluginsCustomConfig.default-plugins\.yaml=apiVersion: llm-d.ai/v1'
-  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
+  rh_expect_fail "${rh_custom_config_error}" "${rh_values[@]}" --set-string 'router.epp.pluginsCustomConfig.default-plugins\.yaml=apiVersion: llm-d.ai/v1'
+  rh_expect_fail "${rh_custom_config_error}" "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
     --set-string 'router.epp.pluginsCustomConfig.payload-agnostic\.yaml=apiVersion: llm-d.ai/v1'
-  rh_expect_fail "${rh_values[@]}" --set router.epp.pluginsConfig.kind=EndpointPickerConfig
+  rh_expect_fail "${rh_custom_config_error}" "${rh_values[@]}" --set router.epp.pluginsConfig.kind=EndpointPickerConfig
 done
 
 echo "Verifying GOMEMLIMIT follows router.epp.resources.limits.memory..."
@@ -2158,11 +2278,9 @@ standby_args=(template ha "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone"
   -f "${SCRIPT_ROOT}/config/charts/examples/ha/mode1-hot-standby-priority-routing.yaml"
   --set router.proxy.priorityRouting.primaryReplicas=2,router.proxy.priorityRouting.standbyReplicas=2
   --set router.epp.flags.grpc-port=9102,router.epp.grpcHealthPort=9103,router.clusterDomain=test.local)
-"${HELM}" "${standby_args[@]}" --set router.proxy.proxyType=agentgateway > "${standby_output}" || exit 1
-if grep -Fq "name: ha-epp-standby-" "${standby_output}"; then
-  echo "Unexpected Envoy standby Service for Agentgateway"
-  exit 1
-fi
+# Only the Envoy proxy config carries the priority levels that reach the standby Services.
+expect_reject llm-d-router-standalone 'router.epp.haMode=priority-routing requires router.proxy.proxyType=envoy' \
+  "${standby_args[@]:3}" --set router.proxy.proxyType=agentgateway
 "${HELM}" "${standby_args[@]}" > "${standby_output}" || exit 1
 for ordinal in 0 1; do
   if grep -Eq "^[[:space:]]*name: ha-epp-standby-${ordinal}$" "${standby_output}"; then
@@ -2258,11 +2376,11 @@ while IFS='|' read -r hc_case hc_flags hc_count hc_port hc_tls hc_drain; do
   fi
 done <<'EOF_HC_CASES'
 sidecar|--set router.proxy.mode=sidecar|1|9003|present|45s
-service-priority|--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true|2|9003|present|45s
+service-priority|--set router.proxy.mode=service --set router.epp.haMode=priority-routing|2|9003|present|45s
 service-discovery|--set router.proxy.mode=service --set router.epp.replicas=2 --set router.epp.haMode=all-active|1|9003|present|45s
 service-clusterip|--set router.proxy.mode=service|0|9003|absent|absent
-service-priority-plaintext|--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.grpcHealthPort=9100 --set-string router.epp.flags.secure-serving=false|2|9100|absent|45s
-service-priority-drain-override|--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.flags.drain-timeout=60s|2|9003|present|60s
+service-priority-plaintext|--set router.proxy.mode=service --set router.epp.haMode=priority-routing --set router.epp.grpcHealthPort=9100 --set-string router.epp.flags.secure-serving=false|2|9100|absent|45s
+service-priority-drain-override|--set router.proxy.mode=service --set router.epp.haMode=priority-routing --set router.epp.flags.drain-timeout=60s|2|9003|present|60s
 EOF_HC_CASES
 
 echo "Verifying EPP StatefulSet rollout settings..."
@@ -2270,7 +2388,7 @@ while read -r chart setting expected; do
   if [[ "${chart}" == standalone ]]; then
     args=(-f "${SCRIPT_ROOT}/config/charts/examples/ha/mode1-hot-standby-priority-routing.yaml")
   else
-    args=(--set router.modelServers.matchLabels.app=vllm --set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+    args=(--set router.modelServers.matchLabels.app=vllm --set provider.name=gke --set router.epp.haMode=gke-preferred-backends)
   fi
   if [[ "${setting}" == file ]]; then
     # Helm can format a large number from a values file in scientific notation.
@@ -2319,12 +2437,12 @@ if grep -q -- 'healthy_panic_threshold' "${fail_closed_render_output}"; then
   exit 1
 fi
 priority_render_output="${TEMP_DIR}/llm-d-router-standalone-proxy-priority-failopen-render.yaml"
-${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.replicas=2 > "${priority_render_output}"
+${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.haMode=priority-routing > "${priority_render_output}"
 if ! grep -A1 -- 'healthy_panic_threshold:' "${priority_render_output}" | grep -q -- 'value: 0$'; then
   echo "Priority routing with fail-open did not disable panic mode on the ext_proc cluster"
   exit 1
 fi
-${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.replicas=2 --set router.proxy.failOpen=false > "${priority_render_output}"
+${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.haMode=priority-routing --set router.proxy.failOpen=false > "${priority_render_output}"
 if ! grep -A1 -- 'healthy_panic_threshold:' "${priority_render_output}" | grep -q -- 'value: 10$'; then
   echo "Priority routing with fail-open off did not keep router.proxy.priorityRouting.healthyPanicThreshold"
   exit 1
@@ -2362,7 +2480,7 @@ if ! grep -q -- 'address: proxy-svc-epp-model-servers.proxy-ns.svc.example.inter
 fi
 # Priority routing keeps the fallback: it applies when every EPP replica is unreachable.
 fallback_priority_output="${TEMP_DIR}/llm-d-router-standalone-fallback-priority-render.yaml"
-${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.replicas=2 > "${fallback_priority_output}"
+${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.haMode=priority-routing > "${fallback_priority_output}"
 if ! grep -q -- 'cluster: inference_pool_fallback' "${fallback_priority_output}"; then
   echo "Priority routing did not render the fail-open fallback route"
   exit 1
@@ -2443,20 +2561,21 @@ fi
 echo "Verifying standalone proxy autoscaling (HPA) rendering and validations..."
 proxy_hpa_out="${TEMP_DIR}/proxy-hpa-render.yaml"
 proxy_hpa_deploy="${TEMP_DIR}/proxy-hpa-deployment.yaml"
+proxy_hpa_args=(--set router.modelServers.matchLabels.app=test-app --set router.inferencePool.create=false
+  --set router.proxy.mode=service --set router.proxy.autoscaling.enabled=true)
 render_proxy() {
-  "${HELM}" template proxy-hpa "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
-    --set router.modelServers.matchLabels.app=test-app \
-    --set router.inferencePool.create=false \
-    --set router.proxy.mode=service \
-    --set router.proxy.autoscaling.enabled=true "$@"
+  "${HELM}" template proxy-hpa "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" "${proxy_hpa_args[@]}" "$@"
 }
 render_proxy_ok() {
   render_proxy "$@" > "${proxy_hpa_out}" || { echo "llm-d-router-standalone: proxy render failed: $*"; exit 1; }
   awk 'BEGIN{RS="---"} (/\nkind: Deployment/ || /^kind: Deployment/) && /name: proxy-hpa-proxy/ {print}' "${proxy_hpa_out}" > "${proxy_hpa_deploy}"
   [ -s "${proxy_hpa_deploy}" ] || { echo "llm-d-router-standalone: Proxy Deployment not rendered: $*"; exit 1; }
 }
+# Usage: expect_proxy_fail <message> <helm args...>
 expect_proxy_fail() {
-  if render_proxy "$@" >/dev/null 2>&1; then echo "llm-d-router-standalone: expected proxy failure for $*"; exit 1; fi
+  local message="$1"
+  shift
+  expect_reject llm-d-router-standalone "${message}" "${proxy_hpa_args[@]}" "$@"
 }
 
 render_proxy_ok --set router.proxy.autoscaling.enabled=false
@@ -2486,16 +2605,19 @@ render_proxy_ok --set router.proxy.autoscaling.targetCPUUtilizationPercentage=nu
 require 'averageUtilization: 60' "${proxy_hpa_out}"
 
 # Negative validations
-expect_proxy_fail --set router.proxy.mode=sidecar
-expect_proxy_fail --set router.proxy.enabled=false
-expect_proxy_fail --set router.proxy.autoscaling.minReplicas=5 --set router.proxy.autoscaling.maxReplicas=2
+expect_proxy_fail "Proxy autoscaling (.Values.router.proxy.autoscaling.enabled=true) is only supported" --set router.proxy.mode=sidecar
+expect_proxy_fail "Proxy autoscaling (.Values.router.proxy.autoscaling.enabled=true) requires proxy to be enabled" \
+  --set router.proxy.mode=sidecar --set router.proxy.enabled=false
+expect_proxy_fail "router.proxy.enabled must be true when" --set router.proxy.enabled=false
+expect_proxy_fail "router.proxy.autoscaling.maxReplicas must be greater than or equal to minReplicas" \
+  --set router.proxy.autoscaling.minReplicas=5 --set router.proxy.autoscaling.maxReplicas=2
 for v in 0 -1; do
-  expect_proxy_fail --set router.proxy.autoscaling.minReplicas="${v}"
-  expect_proxy_fail --set router.proxy.autoscaling.maxReplicas="${v}"
+  expect_proxy_fail "router.proxy.autoscaling.minReplicas must be at least 1" --set router.proxy.autoscaling.minReplicas="${v}"
+  expect_proxy_fail "router.proxy.autoscaling.maxReplicas must be at least 1" --set router.proxy.autoscaling.maxReplicas="${v}"
 done
 for v in 0 101; do
-  expect_proxy_fail --set router.proxy.autoscaling.targetCPUUtilizationPercentage="${v}"
-  expect_proxy_fail --set router.proxy.autoscaling.targetMemoryUtilizationPercentage="${v}"
+  expect_proxy_fail "router.proxy.autoscaling.targetCPUUtilizationPercentage must be between 1 and 100" --set router.proxy.autoscaling.targetCPUUtilizationPercentage="${v}"
+  expect_proxy_fail "router.proxy.autoscaling.targetMemoryUtilizationPercentage must be between 1 and 100" --set router.proxy.autoscaling.targetMemoryUtilizationPercentage="${v}"
 done
 
 echo "Proxy autoscaling checks passed for llm-d-router-standalone."
@@ -2597,11 +2719,13 @@ done
 client_gateway_render() {
   "${HELM}" template client-test "${client_gateway_chart}" "${client_gateway_args[@]}" "$@"
 }
-for invalid in '"/v1/x"' '[false]' '["relative"]' '["/v1/*"]' '["/v1/%61"]' '["/v1/../x"]' '["/v1/x?a"]'; do
-  if client_gateway_render --set-json "router.clientHTTPAdditionalPaths=${invalid}" >/dev/null 2>&1; then
-    echo "Expected clientHTTPAdditionalPaths=${invalid} to fail"
-    exit 1
-  fi
+expect_reject llm-d-router-gateway "router.clientHTTPAdditionalPaths must be a list" \
+  "${client_gateway_args[@]}" --set-json 'router.clientHTTPAdditionalPaths="/v1/x"'
+expect_reject llm-d-router-gateway "router.clientHTTPAdditionalPaths[0] must be a string" \
+  "${client_gateway_args[@]}" --set-json 'router.clientHTTPAdditionalPaths=[false]'
+for invalid in '["relative"]' '["/v1/*"]' '["/v1/%61"]' '["/v1/../x"]' '["/v1/x?a"]'; do
+  expect_reject llm-d-router-gateway "router.clientHTTPAdditionalPaths[0] must be a literal URL path" \
+    "${client_gateway_args[@]}" --set-json "router.clientHTTPAdditionalPaths=${invalid}"
 done
 client_gateway_output="${TEMP_DIR}/client-gateway-headers.yaml"
 client_gateway_render --set router.modelServers.protocol=grpc > "${client_gateway_output}" || exit 1
@@ -2626,10 +2750,8 @@ for ((i=default_matches; i<64; i++)); do
   client_extras+=(--set "router.clientHTTPAdditionalPaths[$((i-default_matches))]=/extra-${i}")
 done
 client_gateway_render "${client_extras[@]}" >/dev/null || exit 1
-if client_gateway_render "${client_extras[@]}" --set "router.clientHTTPAdditionalPaths[$((64-default_matches))]=/one-too-many" >/dev/null 2>&1; then
-  echo "Expected HTTPRoute to reject a 65th path"
-  exit 1
-fi
+expect_reject llm-d-router-gateway "HTTPRoute supports at most 64 client HTTP paths" \
+  "${client_gateway_args[@]}" "${client_extras[@]}" --set "router.clientHTTPAdditionalPaths[$((64-default_matches))]=/one-too-many"
 
 envoy_explicit_args_output="${TEMP_DIR}/llm-d-router-standalone-envoy-explicit-args-render.yaml"
 ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.proxy.args={--concurrency,4,-c,/etc/envoy/envoy.yaml}' > "${envoy_explicit_args_output}" || exit 1
@@ -2806,11 +2928,11 @@ if ! grep -q -- 'message_timeout: 2400s$' "${envoy_timeout_output}"; then
   echo "Standalone Envoy override did not render message_timeout: 2400s"
   exit 1
 fi
-for pb in false true; do
+for pb in none gke-preferred-backends; do
   gke_timeout_output="${TEMP_DIR}/llm-d-router-gateway-gke-timeout-${pb}.yaml"
-  ${HELM} template gke-timeout ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set provider.gke.preferredBackends.enabled=${pb} --set provider.gke.backendTimeoutSec=2400 --set router.modelServers.matchLabels.app=llm-instance-gateway > "${gke_timeout_output}" || exit 1
+  ${HELM} template gke-timeout ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set router.epp.haMode=${pb} --set provider.gke.backendTimeoutSec=2400 --set router.modelServers.matchLabels.app=llm-instance-gateway > "${gke_timeout_output}" || exit 1
   if "${YQ}" -N 'select(.kind == "GCPBackendPolicy") | .spec.default.timeoutSec' "${gke_timeout_output}" | grep -qv '^2400$'; then
-    echo "GCPBackendPolicy timeoutSec override missed policies (preferredBackends=${pb})"
+    echo "GCPBackendPolicy timeoutSec override missed policies (haMode=${pb})"
     exit 1
   fi
 done
@@ -2952,7 +3074,7 @@ for mode in gateway envoy-sidecar envoy-service envoy-priority agentgateway lega
       args+=(--set router.proxy.mode=service)
       ;;
     envoy-priority)
-      args+=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true)
+      args+=(--set router.proxy.mode=service --set router.epp.haMode=priority-routing)
       ;;
     agentgateway)
       args+=(--set router.proxy.proxyType=agentgateway)
@@ -3089,6 +3211,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   reload_rewritten="${TEMP_DIR}/${chart}-reload-rewritten.yaml"
   "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" \
     --set router.epp.sharedPlugins.shared-filter.type=label-selector-filter \
+    --set router.epp.haMode=all-active \
     --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=redis \
     --set router.epp.crossReplica.redis.address=redis.example:6379 > "${reload_rewritten}" || exit 1
   reload_startup_revision "${reload_rewritten}" >/dev/null || exit 1
@@ -3261,7 +3384,7 @@ for mode in gateway standalone gke-preferred-backends flag-only flag-override fl
     gke-preferred-backends)
       chart=llm-d-router-gateway
       min_services=2
-      args+=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+      args+=(--set provider.name=gke --set router.epp.haMode=gke-preferred-backends)
       ;;
     flag-only)
       port=9290
@@ -3327,18 +3450,198 @@ for default_mode in unset explicit-9090; do
   fi
 done
 
+# Each case is <helm value>|<expected error>.
 for invalid_case in \
-  "router.metricsPort=0" \
-  "router.epp.flags.metrics-port=0" \
-  "router.metricsPort=65536" \
-  "router.epp.flags.metrics-port=abc"; do
-  if "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+  "router.metricsPort=0|router.metricsPort must be between 1 and 65535" \
+  "router.epp.flags.metrics-port=0|router.epp.flags.metrics-port must be between 1 and 65535" \
+  "router.metricsPort=65536|router.metricsPort must be between 1 and 65535" \
+  "router.epp.flags.metrics-port=abc|router.epp.flags.metrics-port must be numeric"; do
+  expect_reject llm-d-router-standalone "${invalid_case#*|}" \
     --set router.modelServers.matchLabels.app=llm-instance-gateway \
     --set router.inferencePool.create=false \
-    --set "${invalid_case}" >/dev/null 2>&1; then
-    echo "Expected invalid metrics port (${invalid_case}) to fail rendering"
+    --set "${invalid_case%%|*}"
+done
+
+echo "Verifying router.proxy reaches no workload outside the standalone chart..."
+# The proxy is rendered only by llm-d-router-standalone, so the shared helper resolves to
+# a disabled proxy elsewhere. The probe reads the resolved value, because every reader
+# checks enabled first and would keep an unresolved proxy out of the render until a reader
+# without that check is added.
+for proxy_chart in llm-d-router-gateway llm-d-router-linked; do
+  proxy_args=(--set router.modelServers.matchLabels.app=x)
+  if [ "${proxy_chart}" == "llm-d-router-linked" ]; then
+    # Its dependency is not built until the linked section below.
+    ${HELM} dependency ${DEP_CMD} "${SCRIPT_ROOT}/config/charts/${proxy_chart}" > /dev/null || exit 1
+    # The linked chart rejects router.epp.haMode: every replica of the router is active.
+    proxy_args+=(--set router.linked.image.registry=ghcr.io/llm-d --set router.linked.image.repository=router --set router.linked.image.tag=dev)
+    # It takes every router.proxy key but enabled, so the probe can carry real settings.
+    proxy_probe_cases=("--set router.proxy.mode=service" "--set router.proxy.replicas=5" "--set router.proxy.failOpen=false")
+  else
+    # all-active is where an unresolved proxy added an endpoint-discovery Service.
+    proxy_args+=(--set router.epp.haMode=all-active)
+    proxy_probe_cases=("--set router.proxy=null" "--set router.proxy.enabled=false --set router.proxy.mode=")
+  fi
+  proxy_probe="${TEMP_DIR}/${proxy_chart}-proxy-probe"
+  rm -rf "${proxy_probe}"
+  cp -R "${SCRIPT_ROOT}/config/charts/${proxy_chart}" "${proxy_probe}"
+  cat > "${proxy_probe}/templates/test-proxy.yaml" <<'PROBE'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test-proxy
+data:
+  proxy: {{ include "llm-d-router.proxy" . | quote }}
+PROBE
+  for proxy_case in "" "${proxy_probe_cases[@]}"; do
+    # shellcheck disable=SC2086 # each case is a list of helm flags.
+    proxy_render=$("${HELM}" template proxy-isolation "${proxy_probe}" --show-only templates/test-proxy.yaml \
+      "${proxy_args[@]}" ${proxy_case}) || exit 1
+    proxy_resolved=$("${YQ}" -r '.data.proxy' <<<"${proxy_render}")
+    if [ "${proxy_resolved}" != "enabled: false" ]; then
+      echo "llm-d-router.proxy of the ${proxy_chart} chart resolved to '${proxy_resolved}' for '${proxy_case}', want 'enabled: false'"
+      exit 1
+    fi
+  done
+  proxy_plain=$("${HELM}" template proxy-isolation "${SCRIPT_ROOT}/config/charts/${proxy_chart}" "${proxy_args[@]}") || exit 1
+  for proxy_case in "--set router.proxy=null" "--set router.proxy.enabled=false --set router.proxy.mode="; do
+    # shellcheck disable=SC2086 # each case is a list of helm flags.
+    proxy_set=$("${HELM}" template proxy-isolation "${SCRIPT_ROOT}/config/charts/${proxy_chart}" "${proxy_args[@]}" ${proxy_case}) || exit 1
+    if [ "${proxy_plain}" != "${proxy_set}" ]; then
+      echo "router.proxy changed the ${proxy_chart} render for ${proxy_case}:"
+      diff <(echo "${proxy_plain}") <(echo "${proxy_set}") | head -20
+      exit 1
+    fi
+  done
+done
+echo "Verifying the llm-d-router-gateway chart rejects router.proxy settings..."
+gw_proxy_args=(--set router.modelServers.matchLabels.app=x)
+# A value that carries no setting is accepted, so a release that stored one keeps rendering.
+"${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" > /dev/null || exit 1
+for gw_proxy_ok in "router.proxy=null" "router.proxy=" "router.proxy.enabled=null" "router.proxy.enabled=false" \
+    "router.proxy.mode=" "router.proxy.priorityRouting.enabled=false" "router.proxy.extraRoutes=null" \
+    "router.proxy.priorityRouting.primaryReplicas="; do
+  "${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" \
+    --set "${gw_proxy_ok}" > /dev/null || { echo "The gateway chart rejected ${gw_proxy_ok}, which carries no setting"; exit 1; }
+done
+# An empty map and an empty list carry no setting either, and no --set flag writes them.
+cat > "${TEMP_DIR}/proxy-empty-map.yaml" <<EOF
+router:
+  proxy: {}
+EOF
+cat > "${TEMP_DIR}/proxy-empty-list.yaml" <<EOF
+router:
+  proxy: []
+EOF
+for gw_proxy_empty in proxy-empty-map proxy-empty-list; do
+  "${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" \
+    -f "${TEMP_DIR}/${gw_proxy_empty}.yaml" > /dev/null || { echo "The gateway chart rejected ${gw_proxy_empty}, which carries no setting"; exit 1; }
+done
+# Sprig empty reads false and 0 as unset, so a check built on it would drop these in silence.
+# Each case is the flag and the value the message carries, which toJson quotes for a string.
+for gw_proxy_bad in "router.proxy.enabled=true|true" "router.proxy.enabled=0|0" \
+    "router.proxy.mode=service|\"service\"" "router.proxy.replicas=0|0" "router.proxy.replicas=5|5" \
+    "router.proxy.failOpen=false|false" "router.proxy.autoscaling.enabled=false|false" \
+    "router.proxy.futureKey=true|true"; do
+  gw_proxy_flag="${gw_proxy_bad%%|*}"
+  expect_reject llm-d-router-gateway \
+    "${gw_proxy_flag%%=*}=${gw_proxy_bad##*|} is not supported in the llm-d-router-gateway chart" \
+    "${gw_proxy_args[@]}" --set "${gw_proxy_flag}"
+done
+# A non-map value under the block reports the key rather than a template type error.
+expect_reject llm-d-router-gateway 'router.proxy.priorityRouting="abc" is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set-string router.proxy.priorityRouting=abc
+# A non-map router.proxy itself reaches the validations of the EPP first, so the check runs ahead of
+# them too: without it the render ends on a raw index error.
+expect_reject llm-d-router-gateway 'router.proxy=true is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set router.proxy=true
+expect_reject llm-d-router-gateway 'router.proxy="abc" is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set-string router.proxy=abc
+expect_reject llm-d-router-gateway 'router.proxy=123 is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set router.proxy=123
+expect_reject llm-d-router-gateway 'router.proxy is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set 'router.proxy={a}'
+# A value file decodes a YAML number as a float and a quoted boolean as a string, which the value in
+# the message has to keep: the key is rejected because the chart renders no proxy, not for its type.
+cat > "${TEMP_DIR}/proxy-enabled-string.yaml" <<EOF
+router:
+  proxy:
+    enabled: "false"
+EOF
+expect_reject llm-d-router-gateway 'router.proxy.enabled="false" is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" -f "${TEMP_DIR}/proxy-enabled-string.yaml"
+cat > "${TEMP_DIR}/proxy-replicas.yaml" <<EOF
+router:
+  proxy:
+    replicas: 1000000
+EOF
+expect_reject llm-d-router-gateway 'router.proxy.replicas=1000000 is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" -f "${TEMP_DIR}/proxy-replicas.yaml"
+# A null renders on a fresh install. Clearing a key that a release already stored needs
+# helm upgrade --reset-then-reuse-values, which no render reaches.
+expect_reject llm-d-router-gateway 'router.proxy.mode="service" is not supported' "${gw_proxy_args[@]}" --set router.proxy.mode=service
+"${HELM}" template proxy-reject "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" "${gw_proxy_args[@]}" \
+  --set router.proxy.mode=null > /dev/null || exit 1
+# The priorityRouting migration of router.epp.haMode names a mode, so it has to come first.
+expect_reject llm-d-router-gateway 'router.proxy.priorityRouting.enabled=true is not supported in the llm-d-router-gateway chart, which renders no per-standby Services' \
+  "${gw_proxy_args[@]}" --set router.proxy.priorityRouting.enabled=true --set router.proxy.mode=service
+# That migration also rejects the sizing keys, and removal is its only remedy here: this
+# chart takes no value for them, so an explicit 1 is rejected as well.
+expect_reject llm-d-router-gateway 'standbyReplicas above 1 is not supported in the llm-d-router-gateway chart, which renders no per-standby Services: remove the keys.' \
+  "${gw_proxy_args[@]}" --set router.proxy.priorityRouting.primaryReplicas=2
+for gw_sizing_field in primaryReplicas standbyReplicas; do
+  for gw_sizing_count in 0 1; do
+    expect_reject llm-d-router-gateway \
+      "router.proxy.priorityRouting.${gw_sizing_field}=${gw_sizing_count} is not supported in the llm-d-router-gateway chart" \
+      "${gw_proxy_args[@]}" --set "router.proxy.priorityRouting.${gw_sizing_field}=${gw_sizing_count}"
+    if grep -Fq -- "must be a whole number of at least 1" "${TEMP_DIR}/reject.log"; then
+      echo "router.proxy.priorityRouting.${gw_sizing_field}=${gw_sizing_count} asked for a count this chart takes no value for:"
+      cat "${TEMP_DIR}/reject.log"
+      exit 1
+    fi
+  done
+done
+
+# Only the standalone chart owns router.proxy.podLabels, so only it checks them: in the
+# gateway chart the chart-owned label of a proxy it never renders is beside the point.
+expect_reject llm-d-router-gateway 'router.proxy.podLabels.llm-d-router-proxy="x" is not supported in the llm-d-router-gateway chart' \
+  "${gw_proxy_args[@]}" --set 'router.proxy.podLabels.llm-d-router-proxy=x'
+expect_reject llm-d-router-standalone 'router.proxy.podLabels must not set chart-owned label' \
+  --set router.modelServers.matchLabels.app=x --set router.proxy.mode=service \
+  --set 'router.proxy.podLabels.llm-d-router-proxy=x'
+
+echo "Verifying router.extraServicePorts stay with the workload that answers on them..."
+# In service mode the standalone proxy has its own Service, and a per-role EPP runs no
+# proxy, so the EPP Service drops the extra ports there. It keeps them in every other case.
+extra_ports_args=(--set 'router.extraServicePorts[0].name=http' --set 'router.extraServicePorts[0].port=8081'
+  --set 'router.extraServicePorts[0].protocol=TCP' --set 'router.extraServicePorts[0].targetPort=8081')
+expect_service_ports() { # want, chart, service, extra helm flags...
+  local want="$1" chart="$2" service="$3"
+  shift 3
+  local render got
+  render=$("${HELM}" template extra-ports "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --set router.modelServers.matchLabels.app=x "${extra_ports_args[@]}" "$@") || exit 1
+  got=$(SERVICE="${service}" "${YQ}" -N \
+    'select(.kind == "Service" and .metadata.name == strenv(SERVICE)) | .spec.ports | map(.name) | join(",")' <<<"${render}")
+  if [ "${got}" != "${want}" ]; then
+    echo "Service ${service} of ${chart} has ports [${got}], want [${want}] for: $*"
     exit 1
   fi
+}
+expect_service_ports 'grpc-ext-proc,http-metrics,http' llm-d-router-standalone extra-ports-epp
+# With no proxy at all nothing moved, so the ports stay where the release put them.
+expect_service_ports 'grpc-ext-proc,http-metrics,http' llm-d-router-standalone extra-ports-epp --set router.proxy.enabled=false
+expect_service_ports 'grpc-ext-proc,http-metrics' llm-d-router-standalone extra-ports-epp --set router.proxy.mode=service
+expect_service_ports 'http' llm-d-router-standalone extra-ports-proxy --set router.proxy.mode=service
+# roleRouter disables the proxy and leaves the mode at sidecar, so the mode alone would
+# keep a port that no proxy answers on.
+for extra_ports_role in prefill decode; do
+  expect_service_ports 'grpc-ext-proc,http-metrics' llm-d-router-standalone "extra-ports-${extra_ports_role}-epp" \
+    "${coordinator_args[@]}" "${per_role_flags[@]}"
+done
+expect_service_ports 'grpc-ext-proc,http-metrics,http' llm-d-router-gateway extra-ports-epp
+for extra_ports_service in extra-ports-epp extra-ports-epp-backup; do
+  expect_service_ports 'grpc-ext-proc,http-metrics,http' llm-d-router-gateway "${extra_ports_service}" \
+    --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
 done
 
 echo "Verifying the llm-d-router-linked chart..."
@@ -3569,7 +3872,7 @@ router.coordinator.enabled router.coordinator.enabled=true cmd/router runs the C
 router.coordinator.eppTopology router.coordinator.eppTopology=perRole one engine schedules every role
 router.latencyPredictor.enabled router.latencyPredictor.enabled=true the router pod has no sidecar
 router.tokenizer.enabled router.tokenizer.enabled=true the router pod has no sidecar
-router.epp.haMode router.epp.haMode=active-active the replicas of the router are all active
+router.epp.haMode router.epp.haMode=all-active the replicas of the router are all active
 router.epp.autoscaling.enabled router.epp.autoscaling.enabled=true use router.linked.replicas
 router.epp.podDisruptionBudget.enabled router.epp.podDisruptionBudget.enabled=true the chart renders no PodDisruptionBudget
 router.epp.replicas router.epp.replicas=2 use router.linked.replicas

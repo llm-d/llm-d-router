@@ -90,7 +90,8 @@ type parameters struct {
 
 	// ResponseFailureCodes are the response statuses counted as failures.
 	// Defaults to 502 and 503. A 504 attributed to the prefill or decode stage
-	// always counts against that stage's endpoint regardless of this list.
+	// always counts against that stage's endpoint regardless of this list. A
+	// 503 that the proxy received from the model server does not count.
 	ResponseFailureCodes []int `json:"responseFailureCodes,omitempty"`
 
 	// EjectionDuration is how long the first response or stall ejection
@@ -458,6 +459,12 @@ func (f *EndpointHealthFilter) observeStallBody(request *fwksched.InferenceReque
 	if !f.tracker.stallEnabled() || targetEndpoint == nil {
 		return
 	}
+	// The body of an unattributed response can come from a rank the sidecar
+	// picked, so it is no progress of this endpoint either. Such a request has no
+	// entry in the tracker, because observeStallHeader adds none for this stage.
+	if failedStage(request, response) == routing.StageUnattributed {
+		return
+	}
 	address := addressOf(targetEndpoint)
 	id := requestID(request, response)
 	if servedElsewhere(response, address) {
@@ -588,6 +595,11 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 		return
 	}
 	_, failed := f.tracker.cfg.responseFailureCodes[code]
+	if code == http.StatusServiceUnavailable && answeredByUpstream(response.Headers) {
+		// The model server's own 503. vLLM and SGLang return it when their
+		// queue is full.
+		failed = false
+	}
 	prefill := prefillTarget(request)
 	stage := failedStage(request, response)
 
@@ -628,11 +640,19 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 			return
 		}
 	default:
-		// An encode failure names no single endpoint, and an unknown stage
-		// says nothing about any of them.
+		// An encode failure names no single endpoint, and StageUnattributed or
+		// an unknown stage says nothing about any of them.
 		return
 	}
 	f.tracker.observeResponse(log.FromContext(ctx), targetEndpoint.ID, address, failed, f.now())
+}
+
+// answeredByUpstream reports whether the proxy received the response from the
+// upstream rather than writing it. It is false for a gRPC response: the P/D
+// sidecar reports an unreachable decoder or prefill endpoint as UNAVAILABLE,
+// the status that maps to 503.
+func answeredByUpstream(headers map[string]string) bool {
+	return headers[reqcommon.HeaderEnvoyUpstreamServiceTime] != "" && !grpcResponse(headers)
 }
 
 // prefillTarget returns the endpoint the EPP picked to prefill request, or nil

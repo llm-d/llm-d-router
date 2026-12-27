@@ -146,6 +146,17 @@ func (c *Client) IsInProcess() bool {
 	return c != nil && c.inProcess
 }
 
+// SetSegmentedBody installs segments as the body of req. An in-process client
+// uses reqcommon.SetInProcessSegmentedBody, so its RoundTripper can take a
+// single segment without copying; a remote client keeps the
+// reqcommon.SetSegmentedBody body that HTTP/1.1 writes with the headers.
+func (c *Client) SetSegmentedBody(req *http.Request, segments [][]byte) int64 {
+	if c.IsInProcess() {
+		return reqcommon.SetInProcessSegmentedBody(req, segments)
+	}
+	return reqcommon.SetSegmentedBody(req, segments)
+}
+
 // SignRequest authenticates the profile and wire body, and signs captured
 // routing metadata when present. With an in-process trust token it stamps the
 // token instead. Without either it removes both auth headers.
@@ -218,7 +229,7 @@ func (c *Client) request(ctx context.Context, method, path string, segments [][]
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
 	if segments != nil {
-		reqcommon.SetSegmentedBody(req, segments)
+		c.SetSegmentedBody(req, segments)
 	}
 
 	req.Header.Set(ContentTypeHeader, reqcommon.ContentTypeJSON)
@@ -309,7 +320,7 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 	if err != nil {
 		return nil, fmt.Errorf("creating gRPC request: %w", err)
 	}
-	bodyLen := reqcommon.SetSegmentedBody(req, segments)
+	bodyLen := c.SetSegmentedBody(req, segments)
 	req.Header.Set(ContentTypeHeader, grpcframe.MediaType)
 	for k, v := range headers {
 		req.Header.Set(k, v)

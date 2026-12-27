@@ -231,15 +231,36 @@ func isPipelineFailure(results []*redis.StringSliceCmd) bool {
 // If engineKeys is nil, only requestKey -> PodEntry mappings are created (no engineKey -> requestKey mapping).
 // This is used for speculative entries where engine keys are not yet known.
 // When engineKeys is non-nil, the mapping type is inferred from the ratio of array lengths.
+// It is not transactional: a failed call may leave some request keys or engine
+// key mappings written. Nothing is rolled back.
 func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
 	if len(requestKeys) == 0 || len(entries) == 0 {
 		return fmt.Errorf("no keys or entries provided for adding to index")
 	}
 
-	// MULTI/EXEC applies the mappings and the pod entries together, so
-	// pruneEngineKeyScript cannot run between them and delete a mapping whose
-	// pod entries this call has not written yet.
-	pipe := r.RedisClient.TxPipeline()
+	// Pre-encode pod fields once so multi-key adds do not re-marshal per key.
+	fieldValues := make([]any, 0, len(entries)*2)
+	for _, entry := range entries {
+		field, err := encodeRedisPodField(entry)
+		if err != nil {
+			return err
+		}
+		fieldValues = append(fieldValues, field, "")
+	}
+
+	// RedisClient is a single-node *redis.Client, so queuing requestKey HSETs
+	// before engineKey ZADDs in one Pipeline keeps FIFO execution order:
+	// HLEN(requestKey) > 0 holds before the engine mapping is written, so a
+	// concurrent pruneEngineKeyScript cannot delete a mapping whose pod entry
+	// is not yet present. Supporting ClusterClient later still requires
+	// handling concurrent per-shard pipeline dispatch and multi-key
+	// pruneEngineKeyScript.
+	pipe := r.RedisClient.Pipeline()
+
+	// Store requestKey -> PodEntry mappings first.
+	for _, requestKey := range requestKeys {
+		pipe.HSet(ctx, requestKey.String(), fieldValues...)
+	}
 
 	// Build engine->request mappings when engine keys are provided.
 	// The ratio of array lengths determines the mapping type:
@@ -248,22 +269,13 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
 		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
+		var members []redis.Z
 		for ek, rks := range mappings {
+			members = members[:0]
 			for j, rk := range rks {
-				pipe.ZAdd(ctx, redisEngineKey(ek), redis.Z{Score: float64(j), Member: rk.String()})
+				members = append(members, redis.Z{Score: float64(j), Member: rk.String()})
 			}
-		}
-	}
-
-	// Store requestKey -> PodEntry mappings for all request keys.
-	for _, requestKey := range requestKeys {
-		redisKey := requestKey.String()
-		for _, entry := range entries {
-			field, err := encodeRedisPodField(entry)
-			if err != nil {
-				return err
-			}
-			pipe.HSet(ctx, redisKey, field, "")
+			pipe.ZAdd(ctx, redisEngineKey(ek), members...)
 		}
 	}
 
@@ -455,17 +467,17 @@ func redisEngineKey(engineKey BlockHash) string {
 	return redisEngineKeyPrefix + engineKey.String()
 }
 
-// Clear removes every hash field for the pod across all request-key hashes and
-// device tiers. Each field is a JSON-encoded PodEntry, so matching decodes the
-// field and compares PodIdentifier — catching every tier, group, and speculative
+// Clear removes every hash field for the pod on deviceTiers, or on every device
+// tier when none is given, across all request-key hashes. Each field is a
+// JSON-encoded PodEntry, so matching decodes the field, whatever its group or
 // variant. It pages the keyspace with SCAN (skipping non-hash keys) and HDELs
 // the pod's fields, then prunes the engine key mappings whose request keys are
 // all empty: no BlockRemoved follows for the cleared blocks, so Evict would
 // never prune them. O(keyspace), but Clear is rare and
 // off the Lookup/Add hot path. Because it deletes from the shared store, it is
 // correct for multi-replica deployments with no cross-process coordination.
-func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
-	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Clear")
+func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
+	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Clear").WithValues("deviceTiers", deviceTiers)
 
 	const scanBatch int64 = 1024
 	removed := 0
@@ -483,7 +495,7 @@ func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
 
 			var stale []string
 			for _, field := range fields {
-				if entry, ok := decodeRedisPodField(field); ok && entry.PodIdentifier == podIdentifier {
+				if entry, ok := decodeRedisPodField(field); ok && entry.PodIdentifier == podIdentifier && entry.onTiers(deviceTiers) {
 					stale = append(stale, field)
 				}
 			}

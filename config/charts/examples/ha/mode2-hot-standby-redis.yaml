@@ -14,10 +14,10 @@ router:
     mode: service
     replicas: 2
     priorityRouting:
-      enabled: true
       primaryReplicas: 1
       standbyReplicas: 1
   epp:
+    haMode: priority-routing
     crossReplica:
       enabled: true
       type: redis

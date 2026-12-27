@@ -194,6 +194,11 @@ func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) 
 		index := indexFactory(t)
 		testClearThenReAdd(t, ctx, index)
 	})
+
+	t.Run("clear_named_tiers", func(t *testing.T) {
+		index := indexFactory(t)
+		testClearNamedTiers(t, ctx, index)
+	})
 }
 
 // testClearBasic verifies Clear makes all of a pod's entries invisible to Lookup.
@@ -250,6 +255,41 @@ func testClearAllTiers(t *testing.T, ctx context.Context, index Index) {
 	require.NoError(t, err)
 	assert.Len(t, hits[key], 1, "all tiers and group variants of pod-tiers must be cleared; pod-other survives")
 	assert.Equal(t, other, hits[key][0])
+}
+
+// testClearNamedTiers verifies Clear with tiers removes the pod's entries on
+// those tiers, grouped or not, and keeps its other tiers and the other pods.
+func testClearNamedTiers(t *testing.T, ctx context.Context, index Index) {
+	t.Helper()
+	gpu := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "gpu"}
+	grouped := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "gpu", HasGroup: true, GroupIdx: 1}
+	cpu := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "cpu"}
+	storage := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "shared_storage"}
+	other := PodEntry{PodIdentifier: "pod-other", DeviceTier: "gpu"}
+	const mixed, gpuOnly = BlockHash(0xC1EA0005), BlockHash(0xC1EA0006)
+
+	require.NoError(t, index.Add(ctx, []BlockHash{0xE1}, []BlockHash{mixed}, []PodEntry{gpu, grouped, cpu, storage, other}))
+	require.NoError(t, index.Add(ctx, []BlockHash{0xE2}, []BlockHash{gpuOnly}, []PodEntry{gpu}))
+
+	steps := []struct {
+		name  string
+		tiers []string
+		want  []PodEntry
+	}{
+		{"tier the pod does not hold", []string{"object_store"}, []PodEntry{gpu, grouped, cpu, storage, other}},
+		{"one tier", []string{"gpu"}, []PodEntry{cpu, storage, other}},
+		{"two tiers", []string{"cpu", "shared_storage"}, []PodEntry{other}},
+	}
+	for _, step := range steps {
+		require.NoError(t, index.Clear(ctx, "pod-tiers", step.tiers...), step.name)
+		hits, err := index.Lookup(ctx, []BlockHash{mixed}, sets.Set[string]{})
+		require.NoError(t, err, step.name)
+		assert.ElementsMatch(t, step.want, hits[mixed], step.name)
+	}
+
+	hits, err := index.Lookup(ctx, []BlockHash{gpuOnly}, sets.Set[string]{})
+	require.NoError(t, err)
+	assert.Empty(t, hits[gpuOnly], "a key held only on a cleared tier must miss")
 }
 
 // testClearThenReAdd verifies a pod re-added after Clear is visible again.

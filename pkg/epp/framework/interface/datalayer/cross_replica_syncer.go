@@ -140,6 +140,16 @@ type CrossReplicaPeerReader interface {
 	PeerSnapshot(spec CrossReplicaSpec, endpointID string) (peer any, version uint64, ok bool)
 }
 
+// EncodedValue is an optional interface for a Read value that keeps its own
+// encoding. A syncer publishes these bytes instead of encoding the value on every
+// Set, and peers tell from them whether the value changed.
+type EncodedValue interface {
+	Cloneable
+	// Encoded returns a gob stream that decodes into the value's type. Callers
+	// keep the bytes, so neither side modifies them.
+	Encoded() ([]byte, error)
+}
+
 // MaxSequencedElementBytes is the largest encoded element payload a sequenced
 // value publishes, excluding transport framing added by a syncer. A larger
 // element is a retraction of its own generation.
@@ -230,7 +240,8 @@ type CrossReplicaSpec struct {
 	StateKey StateKey
 
 	// AttributeKey is the attribute map key the plugin installs in Extract.
-	// The runtime overwrites this key with a syncer-reading closure.
+	// The runtime overwrites this key with a syncer-reading closure. Zero
+	// installs none, for a CrossReplicaImporter that writes the endpoint itself.
 	AttributeKey fwkplugin.DataKey
 
 	// Ownership is OwnershipPerReplica unless set.
