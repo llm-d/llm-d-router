@@ -22,7 +22,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
-	"slices"
 	"strconv"
 
 	"github.com/go-logr/logr"
@@ -164,8 +163,8 @@ func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefil
 		grpcframe.WriteError(w, codes.ResourceExhausted, err.Error())
 		return
 	}
-	prefillBody := slices.Concat(prefillHead, scanned.Payload, prefillTail)
-	decodeBody := prefillBody
+	prefillSegs := [][]byte{prefillHead, scanned.Payload, prefillTail}
+	decodeSegs := prefillSegs
 	if !equalRank(prefillRank, decodeRank) {
 		decodeHead, decodeTail, err := sglangwire.LegEnvelope(len(scanned.Payload), &sglangwire.Bootstrap{
 			Host:                bootstrapHost,
@@ -179,7 +178,7 @@ func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefil
 			grpcframe.WriteError(w, codes.ResourceExhausted, err.Error())
 			return
 		}
-		decodeBody = slices.Concat(decodeHead, scanned.Payload, decodeTail)
+		decodeSegs = [][]byte{decodeHead, scanned.Payload, decodeTail}
 	}
 
 	logger.V(logging.TRACE).Info("bootstrap info added",
@@ -187,7 +186,10 @@ func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefil
 		"bootstrap_port", sglangBootstrapPort,
 		"bootstrap_room", roomID)
 
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, scanned.Stream, nil, nil, false)
+	s.runConcurrentPD(w, r, nil, nil, prefillPodHostPort, constants.KVConnectorSGLang, scanned.Stream, func(prefillReq, decodeReq *http.Request) {
+		reqcommon.SetSegmentedBody(prefillReq, prefillSegs)
+		reqcommon.SetSegmentedBody(decodeReq, decodeSegs)
+	}, nil, false)
 }
 
 // parseDPRank returns the data-parallel rank in raw, or nil when raw is not a
