@@ -248,6 +248,9 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 		if aborted {
 			panic(http.ErrAbortHandler)
 		}
+		if statusCode != 0 {
+			w.flushTrailers()
+		}
 		return false, fmt.Errorf("decode request failed with status code: %d", statusCode)
 	}
 
@@ -274,6 +277,7 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 		// and drops the connection.
 		panic(http.ErrAbortHandler)
 	}
+	w.flushTrailers()
 	return false, nil
 }
 
