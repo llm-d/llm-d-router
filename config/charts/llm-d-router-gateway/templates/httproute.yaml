@@ -1,4 +1,5 @@
 {{- if .Values.httpRoute.create }}
+{{- include "llm-d-router.validations.epp.requestHandler" . }}
 {{- $clientHTTPPaths := include "llm-d-router.clientHTTPMatches" . | fromYamlArray }}
 {{- if not $clientHTTPPaths }}
 {{- fail "httpRoute.create requires at least one client HTTP path" }}
