@@ -40,7 +40,7 @@ var (
 // UnmarshalExactCase and UnmarshalEnvelope, which produce the returned errors.
 func parseChatCompletionsBodyAndEnvelope(body []byte) (*request.InferenceRequestBody, request.PayloadMap, error) {
 	if chat, bodyMap, ok := parseChatCompletionsFast(body); ok {
-		if err := validateChatCompletionsMessages(chat.Messages); err != nil {
+		if chat == nil {
 			return nil, nil, errInvalidChatCompletions
 		}
 		return &request.InferenceRequestBody{ChatCompletions: chat}, bodyMap, nil
@@ -50,7 +50,7 @@ func parseChatCompletionsBodyAndEnvelope(body []byte) (*request.InferenceRequest
 	if err := request.UnmarshalExactCase(body, &chatCompletions); err != nil {
 		return nil, nil, requestBodyDecodeError(err, "chat completions", errInvalidChatCompletions)
 	}
-	if err := validateChatCompletionsMessages(chatCompletions.Messages); err != nil {
+	if err := validateChatCompletionsMessages(chatCompletions.Messages()); err != nil {
 		return nil, nil, errInvalidChatCompletions
 	}
 	payload, err := parserutil.UnmarshalEnvelope(body, envelopeRawFields[chatCompletionsAPI]...)
@@ -80,9 +80,11 @@ type chatScanner struct {
 	pos     int
 	bodyMap request.PayloadMap
 	chat    *request.ChatCompletionsRequest
+	// messages becomes the value of chat.Messages.
+	messages []request.Message
 	// texts records message and content-part strings that still point into
-	// data. finishTexts copies them once the whole body is accepted, so a body
-	// that falls back to the reference decoders is not copied twice.
+	// data. The first read of chat.Messages copies them with finishTexts, so a
+	// request whose messages no plugin reads is not copied.
 	texts pendingTexts
 }
 
@@ -115,6 +117,7 @@ type pendingText struct {
 // of a /v1/chat/completions JSON object. It returns ok=false on any syntax
 // error, type mismatch, or ambiguous duplicate+null case so the caller can fall
 // back to encoding/json for identical error messages and edge-case semantics.
+// A valid body without messages returns a nil request and ok=true.
 func parseChatCompletionsFast(body []byte) (*request.ChatCompletionsRequest, request.PayloadMap, bool) {
 	s := chatScanner{data: body, pos: reqcommon.SkipJSONSpace(body, 0)}
 	if s.pos >= len(body) || body[s.pos] != '{' {
@@ -140,8 +143,19 @@ func parseChatCompletionsFast(body []byte) (*request.ChatCompletionsRequest, req
 	if !ok || reqcommon.SkipJSONSpace(body, s.pos) != len(body) {
 		return nil, nil, false
 	}
-	finishTexts(s.chat, body, s.texts.inline[:s.texts.n])
-	finishTexts(s.chat, body, s.texts.more)
+	if validateChatCompletionsMessages(s.messages) != nil {
+		return nil, nil, true
+	}
+	if s.texts.n == 0 {
+		s.chat.WithMessages(s.messages)
+		return s.chat, s.bodyMap, true
+	}
+	messages, texts := s.messages, s.texts
+	s.chat.WithLazyMessages(func() []request.Message {
+		finishTexts(messages, body, texts.inline[:texts.n])
+		finishTexts(messages, body, texts.more)
+		return messages
+	})
 	return s.chat, s.bodyMap, true
 }
 
@@ -200,8 +214,8 @@ func (s *chatScanner) objectKey() ([]byte, bool) {
 }
 
 // largeTextLen is the token length above which scanText defers copying a text
-// string until the whole body is accepted, so a body that falls back is not
-// copied twice. Shorter strings are cheaper to copy right away than to record.
+// string until the messages are read. Shorter strings are cheaper to copy right
+// away than to record.
 const largeTextLen = 1 << 10
 
 // scanText decodes the string at s.pos into *dst. A string longer than
@@ -224,9 +238,9 @@ func (s *chatScanner) scanText(dst *string, message, block int) bool {
 
 // finishTexts replaces the views recorded by scanText with decoded copies. A
 // view that a later duplicate key or null replaced is skipped.
-func finishTexts(chat *request.ChatCompletionsRequest, data []byte, texts []pendingText) {
+func finishTexts(messages []request.Message, data []byte, texts []pendingText) {
 	for _, t := range texts {
-		msg := &chat.Messages[t.message]
+		msg := &messages[t.message]
 		field := &msg.Content.Raw
 		if t.block >= 0 {
 			if t.block >= len(msg.Content.Structured) {
@@ -257,7 +271,7 @@ func (s *chatScanner) parseTopLevelField(key []byte) bool {
 	body := s.data
 	switch string(key) {
 	case reqcommon.FieldMessages:
-		if s.chat.Messages != nil {
+		if s.messages != nil {
 			// Duplicate "messages" keys can reuse slice backing elements in
 			// encoding/json v1; fall back for exact UnmarshalExactCase parity.
 			return false
@@ -271,7 +285,7 @@ func (s *chatScanner) parseTopLevelField(key []byte) bool {
 			return true
 		}
 		if s.consumeNull() {
-			s.chat.Messages = nil
+			s.messages = nil
 			s.bodyMap[reqcommon.FieldMessages] = nil
 			return true
 		}
@@ -467,7 +481,7 @@ func (s *chatScanner) scanMessages() bool {
 		return false
 	}
 	if done {
-		s.chat.Messages = []request.Message{}
+		s.messages = []request.Message{}
 		return true
 	}
 	// Most requests carry one message; size the slice after seeing whether
@@ -486,7 +500,7 @@ func (s *chatScanner) scanMessages() bool {
 			return false
 		}
 		if msgs == nil && done {
-			s.chat.Messages = []request.Message{msg}
+			s.messages = []request.Message{msg}
 			return true
 		}
 		if msgs == nil {
@@ -494,7 +508,7 @@ func (s *chatScanner) scanMessages() bool {
 		}
 		msgs = append(msgs, msg)
 		if done {
-			s.chat.Messages = msgs
+			s.messages = msgs
 			return true
 		}
 	}

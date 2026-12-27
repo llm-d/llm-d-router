@@ -38,11 +38,13 @@ type SafeQueue interface {
 	// On success, implementations MUST invalidate the provided handle by calling handle.Invalidate().
 	// Returns the removed item.
 	// Returns ErrInvalidQueueItemHandle if the handle is invalid.
-	// Returns ErrQueueItemNotFound if the handle is valid but the item is not in the queue.
+	// Returns ErrQueueItemNotFound if the handle is valid but the item is not in the queue, or if the OrderingPolicy
+	// panicked on it. Such an item stays queued for Cleanup.
 	Remove(handle flowcontrol.QueueItemHandle) (removedItem flowcontrol.QueueItemAccessor, err error)
 
 	// Cleanup iterates through the queue and atomically removes all items for which the predicate returns true,
-	// returning them in a slice.
+	// returning them in a slice. It also removes and returns the items the OrderingPolicy panicked on, which stay
+	// queued until then but are never returned by Peek.
 	// The handle for each removed item MUST be invalidated.
 	Cleanup(predicate PredicateFunc) (cleanedItems []flowcontrol.QueueItemAccessor)
 
