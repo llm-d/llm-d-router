@@ -199,3 +199,42 @@ func TestConcurrentRecordAndPublish(t *testing.T) {
 		}
 	}
 }
+
+func TestPublishTpot(t *testing.T) {
+	load := loadAtDispatch{tokens: 2048, requests: 3}
+
+	t.Run("publishes both axes from completed requests", func(t *testing.T) {
+		p := newObserverWithConfig(t, flushConfig())
+		state := p.stateFor(testEndpointID)
+		for i := range 10 {
+			p.recordTpot(context.Background(), testEndpointID, 0.02+float64(i)*0.001, load)
+		}
+
+		flushAt(p)
+
+		byRequests := state.tpotPublishedByRequests.Load()
+		byTokens := state.tpotPublishedByTokens.Load()
+		require.NotNil(t, byRequests)
+		require.NotNil(t, byTokens)
+		require.Len(t, byRequests.Buckets, 1)
+		require.Len(t, byTokens.Buckets, 1)
+		assert.Equal(t, int64(10), byRequests.TotalRequests)
+		assert.LessOrEqual(t, byRequests.Buckets[0].P10, byRequests.Buckets[0].P50)
+		assert.LessOrEqual(t, byRequests.Buckets[0].P50, byRequests.Buckets[0].P95)
+		assert.InDelta(t, 0.0245, byRequests.Buckets[0].P50, 0.002)
+	})
+
+	t.Run("decays with the ttft windows", func(t *testing.T) {
+		p := newObserverWithConfig(t, flushConfig())
+		state := p.stateFor(testEndpointID)
+		for range 20 {
+			p.recordTpot(context.Background(), testEndpointID, 0.02, load)
+		}
+		start := time.Now()
+		flushAtTime(p, start)
+		first := state.tpotPublishedByRequests.Load().Overall.Requests
+		flushAtTime(p, start.Add(p.cfg.halfLife))
+		second := state.tpotPublishedByRequests.Load().Overall.Requests
+		require.InDelta(t, first*0.5, second, first*1e-6)
+	})
+}

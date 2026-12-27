@@ -189,9 +189,11 @@ type Observer struct {
 	cfg         resolvedConfig
 
 	// One published key per load axis, both carrying the same observations.
-	percentilesByRequestsDataKey fwkplugin.DataKey
-	percentilesByTokensDataKey   fwkplugin.DataKey
-	inFlightLoadDataKey          fwkplugin.DataKey // the live in-flight signal it reads
+	percentilesByRequestsDataKey     fwkplugin.DataKey
+	percentilesByTokensDataKey       fwkplugin.DataKey
+	tpotPercentilesByRequestsDataKey fwkplugin.DataKey
+	tpotPercentilesByTokensDataKey   fwkplugin.DataKey
+	inFlightLoadDataKey              fwkplugin.DataKey // the live in-flight signal it reads
 
 	// mu guards the map itself. Per-endpoint mutation takes that endpoint's own
 	// lock, so a slow update never blocks another endpoint. Lock order is always
@@ -208,8 +210,15 @@ type endpointState struct {
 	byRequests *loadWindow
 	byTokens   *loadWindow
 
+	// Time per output token, one observation per completed streaming request,
+	// bucketed along the same two axes.
+	tpotByRequests *loadWindow
+	tpotByTokens   *loadWindow
+
 	observations           int64
 	lastTTFT               float64
+	tpotObservations       int64
+	lastTPOT               float64
 	lastInflightAtDispatch loadAtDispatch
 	// lastDecay is when the windows last aged, so the decay factor follows the
 	// time elapsed rather than the number of flushes.
@@ -219,6 +228,9 @@ type endpointState struct {
 	// first flush, which reads as cold.
 	publishedByRequests atomic.Pointer[attrlatency.LoadBuckets]
 	publishedByTokens   atomic.Pointer[attrlatency.LoadBuckets]
+
+	tpotPublishedByRequests atomic.Pointer[attrlatency.LoadBuckets]
+	tpotPublishedByTokens   atomic.Pointer[attrlatency.LoadBuckets]
 }
 
 // LatencyObserverFactory builds an Observer. The recompute is driven by the
@@ -253,13 +265,15 @@ func NewObserver(ctx context.Context, name string, cfg Config) (*Observer, error
 		return nil, err
 	}
 	return &Observer{
-		typedName:                    fwkplugin.TypedName{Type: LatencyObserverProducerType, Name: name},
-		PluginState:                  fwkplugin.NewPluginState(ctx),
-		cfg:                          resolved,
-		percentilesByRequestsDataKey: attrlatency.TTFTPercentilesByRequestsDataKey.WithNonEmptyProducerName(name),
-		percentilesByTokensDataKey:   attrlatency.TTFTPercentilesByTokensDataKey.WithNonEmptyProducerName(name),
-		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
-		state:                        map[string]*endpointState{},
+		typedName:                        fwkplugin.TypedName{Type: LatencyObserverProducerType, Name: name},
+		PluginState:                      fwkplugin.NewPluginState(ctx),
+		cfg:                              resolved,
+		percentilesByRequestsDataKey:     attrlatency.TTFTPercentilesByRequestsDataKey.WithNonEmptyProducerName(name),
+		percentilesByTokensDataKey:       attrlatency.TTFTPercentilesByTokensDataKey.WithNonEmptyProducerName(name),
+		tpotPercentilesByRequestsDataKey: attrlatency.TPOTPercentilesByRequestsDataKey.WithNonEmptyProducerName(name),
+		tpotPercentilesByTokensDataKey:   attrlatency.TPOTPercentilesByTokensDataKey.WithNonEmptyProducerName(name),
+		inFlightLoadDataKey:              attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
+		state:                            map[string]*endpointState{},
 	}, nil
 }
 
@@ -310,9 +324,17 @@ func (p *Observer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 		fwkdl.NewSlot[*fwkdl.DynamicAttribute](p.percentilesByTokensDataKey).Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
 			Get: func() fwkdl.Cloneable { return cloneableOrNil(state.publishedByTokens.Load()) },
 		})
-		logger.Info("Attached TTFT percentiles attributes", "endpoints", id,
-			"byRequests", p.percentilesByRequestsDataKey.String(),
-			"byTokens", p.percentilesByTokensDataKey.String())
+		fwkdl.NewSlot[*fwkdl.DynamicAttribute](p.tpotPercentilesByRequestsDataKey).Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
+			Get: func() fwkdl.Cloneable { return cloneableOrNil(state.tpotPublishedByRequests.Load()) },
+		})
+		fwkdl.NewSlot[*fwkdl.DynamicAttribute](p.tpotPercentilesByTokensDataKey).Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
+			Get: func() fwkdl.Cloneable { return cloneableOrNil(state.tpotPublishedByTokens.Load()) },
+		})
+		logger.Info("Attached percentiles attributes", "endpoints", id,
+			"ttftByRequests", p.percentilesByRequestsDataKey.String(),
+			"ttftByTokens", p.percentilesByTokensDataKey.String(),
+			"tpotByRequests", p.tpotPercentilesByRequestsDataKey.String(),
+			"tpotByTokens", p.tpotPercentilesByTokensDataKey.String())
 	}
 	return nil
 }
@@ -344,8 +366,10 @@ func (p *Observer) stateFor(endpointID string) *endpointState {
 		return state
 	}
 	state = &endpointState{
-		byRequests: newLoadWindow(p.cfg.requestEdges, p.cfg.relativeAccuracy),
-		byTokens:   newLoadWindow(p.cfg.tokenEdges, p.cfg.relativeAccuracy),
+		byRequests:     newLoadWindow(p.cfg.requestEdges, p.cfg.relativeAccuracy),
+		byTokens:       newLoadWindow(p.cfg.tokenEdges, p.cfg.relativeAccuracy),
+		tpotByRequests: newLoadWindow(p.cfg.requestEdges, p.cfg.relativeAccuracy),
+		tpotByTokens:   newLoadWindow(p.cfg.tokenEdges, p.cfg.relativeAccuracy),
 	}
 	p.state[endpointID] = state
 	return state
@@ -383,6 +407,26 @@ func (p *Observer) record(ctx context.Context, endpointID string, ttftSeconds fl
 	return true
 }
 
+// recordTpot stores one completed request's time-per-output-token observation in
+// both load windows.
+func (p *Observer) recordTpot(ctx context.Context, endpointID string, tpotSeconds float64, load loadAtDispatch) bool {
+	state, ok := p.lookup(endpointID)
+	if !ok {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if err := state.tpotByRequests.add(load.requests, tpotSeconds); err != nil {
+		log.FromContext(ctx).Error(err, "Recording TPOT observation", "endpoint", endpointID, "axis", attrlatency.LoadAxisRequests)
+	}
+	if err := state.tpotByTokens.add(load.tokens, tpotSeconds); err != nil {
+		log.FromContext(ctx).Error(err, "Recording TPOT observation", "endpoint", endpointID, "axis", attrlatency.LoadAxisTokens)
+	}
+	state.lastTPOT = tpotSeconds
+	state.tpotObservations++
+	return true
+}
+
 type observerDebugState struct {
 	Endpoints      []endpointDebugState `json:"endpoints"`
 	TotalEndpoints int                  `json:"totalEndpoints"`
@@ -400,6 +444,12 @@ type endpointDebugState struct {
 	TokenBuckets         int     `json:"tokenBuckets"`
 	RequestMass          float64 `json:"requestMass"`
 	TokenMass            float64 `json:"tokenMass"`
+	TPOTObservations     int64   `json:"tpotObservations"`
+	LastTPOTSeconds      float64 `json:"lastTpotSeconds"`
+	TPOTRequestBuckets   int     `json:"tpotRequestBuckets"`
+	TPOTTokenBuckets     int     `json:"tpotTokenBuckets"`
+	TPOTRequestMass      float64 `json:"tpotRequestMass"`
+	TPOTTokenMass        float64 `json:"tpotTokenMass"`
 }
 
 // DumpState implements [fwkplugin.StateDumper] for /debug/plugins/state.
@@ -426,8 +476,12 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 			Observations:         state.observations,
 			// Mass is read under the lock: the buckets it sums mutate on every
 			// record and decay.
-			RequestMass: state.byRequests.mass(),
-			TokenMass:   state.byTokens.mass(),
+			RequestMass:      state.byRequests.mass(),
+			TokenMass:        state.byTokens.mass(),
+			TPOTObservations: state.tpotObservations,
+			LastTPOTSeconds:  state.lastTPOT,
+			TPOTRequestMass:  state.tpotByRequests.mass(),
+			TPOTTokenMass:    state.tpotByTokens.mass(),
 		}
 		state.mu.Unlock()
 		if snapshot := state.publishedByRequests.Load(); snapshot != nil {
@@ -435,6 +489,12 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 		}
 		if snapshot := state.publishedByTokens.Load(); snapshot != nil {
 			entry.TokenBuckets = len(snapshot.Buckets)
+		}
+		if snapshot := state.tpotPublishedByRequests.Load(); snapshot != nil {
+			entry.TPOTRequestBuckets = len(snapshot.Buckets)
+		}
+		if snapshot := state.tpotPublishedByTokens.Load(); snapshot != nil {
+			entry.TPOTTokenBuckets = len(snapshot.Buckets)
 		}
 		dump.Endpoints = append(dump.Endpoints, entry)
 	}

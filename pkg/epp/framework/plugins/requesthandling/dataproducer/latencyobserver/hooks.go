@@ -77,8 +77,10 @@ func (m inflightAtDispatch) Clone() fwkplugin.StateData {
 // Produces declares the percentile snapshot this producer publishes.
 func (p *Observer) Produces() map[fwkplugin.DataKey]any {
 	return map[fwkplugin.DataKey]any{
-		p.percentilesByRequestsDataKey: attrlatency.LoadBuckets{},
-		p.percentilesByTokensDataKey:   attrlatency.LoadBuckets{},
+		p.percentilesByRequestsDataKey:     attrlatency.LoadBuckets{},
+		p.percentilesByTokensDataKey:       attrlatency.LoadBuckets{},
+		p.tpotPercentilesByRequestsDataKey: attrlatency.LoadBuckets{},
+		p.tpotPercentilesByTokensDataKey:   attrlatency.LoadBuckets{},
 	}
 }
 
@@ -175,7 +177,56 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 		p.observeFirstChunk(ctx, request.RequestID, response.EndOfStream)
 	}
 	if response.EndOfStream {
+		p.observeCompletedRequest(ctx, request.RequestID, response)
 		p.PluginState.Delete(request.RequestID)
+	}
+}
+
+// observeCompletedRequest records one time-per-output-token observation for a
+// completed streaming request. The value is the decode span over the token count:
+// (completion - first token) / (tokens - 1), so it excludes time to first token
+// and excludes the queueing before the request was dispatched.
+//
+// The denominator is the completion-token count the response reported when there
+// is one, else the number of stream events it delivered. Clients get a usage
+// block only when they ask for it, so most streaming traffic has no reported
+// count; the event count is an approximation of the token count, which is what
+// makes the observation seconds per output token rather than a measured token
+// interval.
+func (p *Observer) observeCompletedRequest(ctx context.Context, requestID string, response *fwkrh.Response) {
+	if !response.Streaming {
+		return
+	}
+	tokens := response.Usage.CompletionTokens
+	if tokens <= 1 {
+		tokens = response.StreamedEvents
+	}
+	if tokens <= 1 {
+		return
+	}
+	first, complete := response.FirstTokenTimestamp, response.CompleteTimestamp
+	if first.IsZero() || !complete.After(first) {
+		return
+	}
+	dispatch, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, requestID, dispatchStateKey)
+	if err != nil {
+		// PreRequest was skipped, or the janitor already reaped the request.
+		return
+	}
+	tpot := complete.Sub(first).Seconds() / float64(tokens-1)
+	if tpot <= 0 {
+		return
+	}
+	recorded := p.recordTpot(ctx, dispatch.endpointID, tpot, dispatch.load)
+	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
+		if !recorded {
+			debugLogger.Info("Dropped TPOT observation for a deleted endpoint", "requestID", requestID,
+				"endpoint", dispatch.endpointID)
+			return
+		}
+		debugLogger.Info("tpot-observation", "requestID", requestID, "endpoint", dispatch.endpointID,
+			"tpotSeconds", tpot, "outputTokens", tokens,
+			"inflightRequests", dispatch.load.requests, "inflightTokens", dispatch.load.tokens)
 	}
 }
 

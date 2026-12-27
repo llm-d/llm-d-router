@@ -69,22 +69,42 @@ func (p *Observer) publish(ctx context.Context, id string, state *endpointState,
 		}
 	}
 	state.lastDecay = now
-	// Decay applies once for both axes. Running it per axis would square the
-	// factor and halve the configured half-life.
+	// Decay applies once per window. Running it twice would square the factor and
+	// halve the configured half-life.
 	state.byRequests.decay(factor)
 	state.byTokens.decay(factor)
-	requestMass := state.byRequests.mass()
-	tokenMass := state.byTokens.mass()
-	byRequests := state.byRequests.snapshot(attrlatency.LoadAxisRequests, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations, now)
-	byTokens := state.byTokens.snapshot(attrlatency.LoadAxisTokens, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations, now)
+	state.tpotByRequests.decay(factor)
+	state.tpotByTokens.decay(factor)
+
+	ttftByRequests := state.byRequests.snapshot(attrlatency.LoadAxisRequests, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations, now)
+	ttftByTokens := state.byTokens.snapshot(attrlatency.LoadAxisTokens, p.cfg.minObservations, p.cfg.minBucketObservations, state.observations, now)
+	tpotByRequests := state.tpotByRequests.snapshot(attrlatency.LoadAxisRequests, p.cfg.minObservations, p.cfg.minBucketObservations, state.tpotObservations, now)
+	tpotByTokens := state.tpotByTokens.snapshot(attrlatency.LoadAxisTokens, p.cfg.minObservations, p.cfg.minBucketObservations, state.tpotObservations, now)
+	ttftRequestMass := state.byRequests.mass()
+	ttftTokenMass := state.byTokens.mass()
+	tpotRequestMass := state.tpotByRequests.mass()
+	tpotTokenMass := state.tpotByTokens.mass()
 	state.mu.Unlock()
 
-	state.publishedByRequests.Store(byRequests)
-	state.publishedByTokens.Store(byTokens)
+	state.publishedByRequests.Store(ttftByRequests)
+	state.publishedByTokens.Store(ttftByTokens)
+	state.tpotPublishedByRequests.Store(tpotByRequests)
+	state.tpotPublishedByTokens.Store(tpotByTokens)
 
 	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
 		traceLogger := log.FromContext(ctx).V(logutil.TRACE)
-		for _, snapshot := range []*attrlatency.LoadBuckets{byRequests, byTokens} {
+		entries := []struct {
+			name     string
+			snapshot *attrlatency.LoadBuckets
+			mass     float64
+		}{
+			{"ttft", ttftByRequests, ttftRequestMass},
+			{"ttft", ttftByTokens, ttftTokenMass},
+			{"tpot", tpotByRequests, tpotRequestMass},
+			{"tpot", tpotByTokens, tpotTokenMass},
+		}
+		for _, entry := range entries {
+			snapshot := entry.snapshot
 			// An endpoint holding no evidence has nothing to report. Logging it
 			// anyway costs two lines per second per endpoint, which on a hundred
 			// endpoints is the bulk of this process's output.
@@ -94,14 +114,10 @@ func (p *Observer) publish(ctx context.Context, id string, state *endpointState,
 			// observedMass is the evidence the curve currently rests on. It
 			// plateaus under a steady arrival rate while totalRequests keeps
 			// climbing, which is what decay is supposed to do.
-			mass := requestMass
-			if snapshot.Axis == attrlatency.LoadAxisTokens {
-				mass = tokenMass
-			}
-			debugLogger.Info("ttft-percentiles published",
+			debugLogger.Info(entry.name+"-percentiles published",
 				"endpoint", id, "axis", string(snapshot.Axis),
 				"buckets", len(snapshot.Buckets), "totalRequests", snapshot.TotalRequests,
-				"observedMass", mass)
+				"observedMass", entry.mass)
 			// Per-bucket detail sits at TRACE. At a hundred endpoints a bucket list
 			// per axis per flush per second is an order of magnitude more log than
 			// the rest of the process produces, which makes DEBUG unusable.
@@ -109,7 +125,7 @@ func (p *Observer) publish(ctx context.Context, id string, state *endpointState,
 				continue
 			}
 			for _, bucket := range snapshot.Buckets {
-				traceLogger.Info("ttft-bucket",
+				traceLogger.Info(entry.name+"-bucket",
 					"endpoint", id, "axis", string(snapshot.Axis),
 					"loadMin", bucket.LoadMin, "loadMax", bucket.LoadMax,
 					"meanLoad", bucket.MeanLoad, "requests", bucket.Requests,

@@ -39,7 +39,8 @@ snapshot per load axis. It hooks the request-control sequence:
 | `Produce` | Pin every candidate's in-flight load, before this request joins it |
 | `PreRequest` | Record the endpoint decision and the load it was carrying |
 | `ResponseBody`, first chunk | Turn the wait into a TTFT observation and add it to that endpoint's bucket |
-| `Dispatch` | Every `intervalDuration`, decay the window and publish both snapshots |
+| `ResponseBody`, last chunk | Turn the completed request's decode span over its token count into a TPOT observation |
+| `Dispatch` | Every `intervalDuration`, decay every window and publish the snapshots |
 
 The load is read in `Produce` rather than `PreRequest` so it reflects the state the scorer scored
 against, and it is carried in `PluginState` rather than on the endpoint, because the data-parallel
@@ -100,14 +101,24 @@ idle.
 
 ## Published fields
 
-Two snapshots are published per endpoint, identical in shape and differing only in `Axis`:
+Four snapshots are published per endpoint, identical in shape and differing only in metric and
+`Axis`: time to first token, and time per output token, each split by requests and by tokens.
 
-| key | axis |
-|---|---|
-| `TTFTPercentilesByRequestsDataKey` | in-flight requests: concurrency |
-| `TTFTPercentilesByTokensDataKey` | in-flight tokens: the KV footprint of the running requests |
+| key | metric | axis |
+|---|---|---|
+| `TTFTPercentilesByRequestsDataKey` | time to first token | in-flight requests: concurrency |
+| `TTFTPercentilesByTokensDataKey` | time to first token | in-flight tokens: the KV footprint of the running requests |
+| `TPOTPercentilesByRequestsDataKey` | time per output token | in-flight requests |
+| `TPOTPercentilesByTokensDataKey` | time per output token | in-flight tokens |
 
-Each carries:
+The TPOT observation is one per completed streaming request: the decode span, from the first token to
+the completion, divided by the output-token count less one. The count is the usage block's
+`completion_tokens` when the response reported one, else the number of stream events the response
+carried; a client receives a usage block only when it asks for one, so most streaming traffic uses
+the event count, which approximates the token count. A non-streaming response reports no decode
+span and produces no TPOT observation.
+
+Each snapshot carries:
 
 | Field | Meaning |
 |---|---|

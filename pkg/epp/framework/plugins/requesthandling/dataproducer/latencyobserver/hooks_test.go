@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -254,4 +255,70 @@ func TestResponseBody(t *testing.T) {
 		_, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, "req-1", dispatchStateKey)
 		assert.Error(t, err, "dispatch record must not outlive the request")
 	})
+}
+
+// TestObserveCompletedRequest covers the per-request time-per-output-token
+// observation: its value, its denominator, and the responses it must skip.
+func TestObserveCompletedRequest(t *testing.T) {
+	ctx := context.Background()
+	first, complete := time.Now().Add(-2*time.Second), time.Now()
+	primed := func(p *Observer) {
+		p.stateFor(testEndpointID)
+		p.PluginState.Write("req-1", dispatchStateKey, &dispatchInfo{
+			endpointID: testEndpointID, load: loadAtDispatch{requests: 3, tokens: 2048}, dispatchedAt: first,
+		})
+	}
+
+	t.Run("reported_token_count", func(t *testing.T) {
+		p := newObserver(t)
+		primed(p)
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{
+			EndOfStream: true, Streaming: true,
+			Usage:               fwkrequest.Usage{CompletionTokens: 4},
+			FirstTokenTimestamp: first, CompleteTimestamp: complete,
+		}, nil)
+
+		state := p.stateFor(testEndpointID)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		require.Equal(t, int64(1), state.tpotObservations)
+		assert.InDelta(t, 2.0/3.0, state.lastTPOT, 0.05)
+		assert.InDelta(t, 1.0, state.tpotByRequests.mass(), 1e-9)
+		assert.InDelta(t, 1.0, state.tpotByTokens.mass(), 1e-9)
+	})
+
+	t.Run("event_count_when_no_usage_block", func(t *testing.T) {
+		p := newObserver(t)
+		primed(p)
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{
+			EndOfStream: true, Streaming: true, StreamedEvents: 5,
+			FirstTokenTimestamp: first, CompleteTimestamp: complete,
+		}, nil)
+
+		state := p.stateFor(testEndpointID)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		require.Equal(t, int64(1), state.tpotObservations)
+		assert.InDelta(t, 2.0/4.0, state.lastTPOT, 0.05)
+	})
+
+	skipped := map[string]*fwkrh.Response{
+		"not_streaming": {EndOfStream: true, Streaming: false, Usage: fwkrequest.Usage{CompletionTokens: 4}, FirstTokenTimestamp: first, CompleteTimestamp: complete},
+		"single_token":  {EndOfStream: true, Streaming: true, Usage: fwkrequest.Usage{CompletionTokens: 1}, FirstTokenTimestamp: first, CompleteTimestamp: complete},
+		"no_timestamps": {EndOfStream: true, Streaming: true, Usage: fwkrequest.Usage{CompletionTokens: 4}},
+		"no_decode_span": {EndOfStream: true, Streaming: true, Usage: fwkrequest.Usage{CompletionTokens: 4},
+			FirstTokenTimestamp: complete, CompleteTimestamp: complete},
+	}
+	for name, response := range skipped {
+		t.Run(name, func(t *testing.T) {
+			p := newObserver(t)
+			primed(p)
+			p.ResponseBody(ctx, newRequest(), response, nil)
+
+			state := p.stateFor(testEndpointID)
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			assert.Zero(t, state.tpotObservations)
+		})
+	}
 }

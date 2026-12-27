@@ -128,6 +128,8 @@ func TestProduces(t *testing.T) {
 	produced := p.Produces()
 	assert.Contains(t, produced, p.percentilesByRequestsDataKey)
 	assert.Contains(t, produced, p.percentilesByTokensDataKey)
+	assert.Contains(t, produced, p.tpotPercentilesByRequestsDataKey)
+	assert.Contains(t, produced, p.tpotPercentilesByTokensDataKey)
 	assert.IsType(t, attrlatency.LoadBuckets{}, produced[p.percentilesByRequestsDataKey])
 }
 
@@ -146,12 +148,18 @@ func TestExtractEndpointLifecycle(t *testing.T) {
 		assert.False(t, ok, "an endpoint with no snapshot must read as cold")
 		_, ok = endpoint.GetAttributes().Get(p.percentilesByTokensDataKey)
 		assert.False(t, ok, "an endpoint with no snapshot must read as cold")
+		_, ok = endpoint.GetAttributes().Get(p.tpotPercentilesByRequestsDataKey)
+		assert.False(t, ok, "an endpoint with no TPOT snapshot must read as cold")
+		_, ok = endpoint.GetAttributes().Get(p.tpotPercentilesByTokensDataKey)
+		assert.False(t, ok, "an endpoint with no TPOT snapshot must read as cold")
 
-		// Publishing makes both closures resolve, with no further write to the
+		// Publishing makes all four closures resolve, with no further write to the
 		// attribute map.
 		state := p.stateFor("default/a")
 		state.publishedByRequests.Store(&attrlatency.LoadBuckets{Axis: attrlatency.LoadAxisRequests, TotalRequests: 50})
 		state.publishedByTokens.Store(&attrlatency.LoadBuckets{Axis: attrlatency.LoadAxisTokens, TotalRequests: 50})
+		state.tpotPublishedByRequests.Store(&attrlatency.LoadBuckets{Axis: attrlatency.LoadAxisRequests, TotalRequests: 50})
+		state.tpotPublishedByTokens.Store(&attrlatency.LoadBuckets{Axis: attrlatency.LoadAxisTokens, TotalRequests: 50})
 
 		raw, ok := endpoint.GetAttributes().Get(p.percentilesByRequestsDataKey)
 		require.True(t, ok)
@@ -159,6 +167,16 @@ func TestExtractEndpointLifecycle(t *testing.T) {
 		assert.Equal(t, attrlatency.LoadAxisRequests, raw.(*attrlatency.LoadBuckets).Axis)
 
 		raw, ok = endpoint.GetAttributes().Get(p.percentilesByTokensDataKey)
+		require.True(t, ok)
+		require.NotNil(t, raw)
+		assert.Equal(t, attrlatency.LoadAxisTokens, raw.(*attrlatency.LoadBuckets).Axis)
+
+		raw, ok = endpoint.GetAttributes().Get(p.tpotPercentilesByRequestsDataKey)
+		require.True(t, ok)
+		require.NotNil(t, raw)
+		assert.Equal(t, attrlatency.LoadAxisRequests, raw.(*attrlatency.LoadBuckets).Axis)
+
+		raw, ok = endpoint.GetAttributes().Get(p.tpotPercentilesByTokensDataKey)
 		require.True(t, ok)
 		require.NotNil(t, raw)
 		assert.Equal(t, attrlatency.LoadAxisTokens, raw.(*attrlatency.LoadBuckets).Axis)
