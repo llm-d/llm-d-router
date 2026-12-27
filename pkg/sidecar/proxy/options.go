@@ -325,7 +325,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&opts.DecodeChunkSize, decodeChunkSize, opts.DecodeChunkSize, "Deprecated: chunked decode will be removed in a future release. Enables chunked decode mode when > 0; value is the token budget per chunk. For best performance should be a multiple of the block size.")
 	fs.BoolVar(&opts.Tracing, tracingFlag, opts.Tracing, "Enable OpenTelemetry tracing")
 	fs.BoolVar(&opts.EnableToolCallingTelemetry, toolCallingTelemetryFlag, opts.EnableToolCallingTelemetry, "Enable tool-calling request telemetry")
-	fs.IntVar(&opts.MetricsPort, metricsPort, opts.MetricsPort, "Port for the Prometheus /metrics endpoint (exposes the moriio_dns_* and llm_d_disagg_sidecar_* counters). 0 (the default) disables it. Takes precedence over the MORIIO_METRICS_ADDR env var.")
+	fs.IntVar(&opts.MetricsPort, metricsPort, opts.MetricsPort, "Port for the Prometheus /metrics endpoint. Set this flag to 0 or a negative value to disable metrics. If omitted, the sidecar uses a positive metrics-port from YAML or falls back to MORIIO_METRICS_ADDR.")
 	fs.StringVar(&opts.MetricsCertDir, metricsCertDir, opts.MetricsCertDir, "Directory with tls.crt and tls.key for the metrics endpoint. Empty serves metrics over plain HTTP. Independent of --secure-serving and --cert-path, which apply to the serving listener.")
 
 	// MoRI-IO WRITE-mode flags. Only meaningful with --kv-connector=nixlv2
@@ -420,6 +420,8 @@ func (opts *Options) Complete() error {
 	if err := opts.extractYAMLConfiguration(); err != nil {
 		return err
 	}
+
+	opts.metricsDisabled = opts.isFlagSet(metricsPort) && opts.MetricsPort <= 0
 
 	// Parse inferencePool field (namespace/name or just name) into Config.
 	if opts.inferencePool != "" {
