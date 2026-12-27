@@ -137,14 +137,37 @@ func serve(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis
 
 // serveMetrics serves mux on addr until ctx ends.
 func serveMetrics(ctx context.Context, addr string, mux http.Handler) error {
+	return serveMetricsWithTimeout(ctx, addr, nil, mux, metricsShutdownTimeout)
+}
+
+// serveMetricsWithTimeout serves mux on lis, or listens on addr when lis is
+// nil, and drains active requests for up to shutdownTimeout after ctx ends.
+func serveMetricsWithTimeout(ctx context.Context, addr string, lis net.Listener, mux http.Handler, shutdownTimeout time.Duration) error {
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	stop := context.AfterFunc(ctx, func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), metricsShutdownTimeout)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-	})
-	defer stop()
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+
+	// Shutdown runs when ctx ends or when cancel runs after Serve returns.
+	shutdownCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-shutdownCtx.Done()
+		graceCtx, graceCancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		defer graceCancel()
+		_ = srv.Shutdown(graceCtx)
+	}()
+
+	var err error
+	if lis != nil {
+		err = srv.Serve(lis)
+	} else {
+		err = srv.ListenAndServe()
+	}
+	cancel()
+	<-shutdownDone
+
+	if err != nil && (!errors.Is(err, http.ErrServerClosed) || ctx.Err() == nil) {
 		return fmt.Errorf("metrics server: %w", err)
 	}
 	return nil
