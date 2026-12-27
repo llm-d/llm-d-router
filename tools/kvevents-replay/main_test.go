@@ -18,7 +18,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -55,7 +54,7 @@ func writeRecording(t *testing.T, path string, msgs ...*kvevents.RawMessage) {
 	for _, msg := range msgs {
 		pool.AddTask(msg)
 	}
-	pool.Shutdown(context.Background())
+	pool.Shutdown(t.Context())
 }
 
 // vllmBatch encodes events as a vLLM event batch payload.
@@ -118,7 +117,7 @@ func TestRunReplaysRecording(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	require.NoError(t, run(context.Background(), []string{"--config", config, recording}, &out))
+	require.NoError(t, run(t.Context(), []string{"--config", config, recording}, &out))
 
 	assert.Contains(t, out.String(), "processed 5 messages in ")
 	for i, counter := range counters {
@@ -144,7 +143,7 @@ func TestRunReportsTruncatedRecording(t *testing.T) {
 	require.NoError(t, os.WriteFile(recording, data[:len(data)-2], 0o600))
 
 	var out bytes.Buffer
-	err = run(context.Background(), []string{recording}, &out)
+	err = run(t.Context(), []string{recording}, &out)
 	require.ErrorContains(t, err, "truncated record")
 	assert.Contains(t, out.String(), "processed 2 messages in ")
 }
@@ -166,7 +165,7 @@ func TestRunReportsSequenceBreaks(t *testing.T) {
 	writeRecording(t, recording, msgs...)
 
 	var out bytes.Buffer
-	require.NoError(t, run(context.Background(), []string{recording}, &out))
+	require.NoError(t, run(t.Context(), []string{recording}, &out))
 	assert.Contains(t, out.String(),
 		`sequence breaks{topic="kv@pod-a@model-a",source="10.0.0.1:8000"} resets=1 gaps=1`+"\n")
 	assert.NotContains(t, out.String(), "pod-b@model-a")
@@ -181,7 +180,7 @@ func TestRunReturnsReportWriteError(t *testing.T) {
 	recording := filepath.Join(t.TempDir(), "events.rec")
 	writeRecording(t, recording)
 
-	err := run(context.Background(), []string{recording}, failingWriter{})
+	err := run(t.Context(), []string{recording}, failingWriter{})
 	require.ErrorContains(t, err, "disk full")
 }
 
@@ -194,7 +193,7 @@ func TestRunRejectsUnknownConfigKeys(t *testing.T) {
 	config := filepath.Join(dir, "replay.json")
 	require.NoError(t, os.WriteFile(config, []byte(`{"kvEventConfig": {"engineType": "sglang"}}`), 0o600))
 
-	err := run(context.Background(), []string{"--config", config, recording}, io.Discard)
+	err := run(t.Context(), []string{"--config", config, recording}, io.Discard)
 	require.ErrorContains(t, err, `unknown field "kvEventConfig"`)
 }
 
@@ -205,8 +204,8 @@ func TestLoadConfigWindowIndexSize(t *testing.T) {
 		name, windowIndex string
 		want              int
 	}{
-		{"left out", "", 1000},
-		{"set", `, "windowIndexConfig": {"size": 20}`, 20},
+		{"follows_prefix_index", "", 1000},
+		{"set_in_file", `, "windowIndexConfig": {"size": 20}`, 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "replay.json")
