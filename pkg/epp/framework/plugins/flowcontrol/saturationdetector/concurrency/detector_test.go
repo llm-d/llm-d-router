@@ -508,15 +508,14 @@ func TestDetector_CountUpstreamRequests(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
-		mode    concurrencyMode
-		enabled bool
-		want    float64
+		name   string
+		params string
+		want   float64
 	}{
-		{name: "requests_mode_off", mode: modeRequests, want: 4.0 / 20},
-		{name: "requests_mode_on", mode: modeRequests, enabled: true, want: 10.0 / 20},
-		{name: "hybrid_mode_off", mode: modeHybrid, want: 4.0 / 20},
-		{name: "hybrid_mode_on", mode: modeHybrid, enabled: true, want: 10.0 / 20},
+		{name: "requests_mode_off", params: `{"maxConcurrency":10}`, want: 4.0 / 20},
+		{name: "requests_mode_on", params: `{"maxConcurrency":10,"countUpstreamRequests":true}`, want: 10.0 / 20},
+		{name: "hybrid_mode_off", params: `{"concurrencyMode":"hybrid","maxConcurrency":10}`, want: 4.0 / 20},
+		{name: "hybrid_mode_on", params: `{"concurrencyMode":"hybrid","maxConcurrency":10,"countUpstreamRequests":true}`, want: 10.0 / 20},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -527,12 +526,9 @@ func TestDetector_CountUpstreamRequests(t *testing.T) {
 			reg.update(fullEndpointName("prefill-1"), func(l *attrconcurrency.InFlightLoad) { l.Requests = 2 })
 			decode := []datalayer.Endpoint{newFakeEndpoint(reg, "decode-0"), newFakeEndpoint(reg, "decode-1")}
 			prefill := []datalayer.Endpoint{newFakeEndpoint(reg, "prefill-0"), nil, newFakeEndpoint(reg, "prefill-1")}
-			d := newDetector("test", config{
-				mode:                  tc.mode,
-				maxConcurrency:        10,
-				maxTokenConcurrency:   100,
-				countUpstreamRequests: tc.enabled,
-			}, logr.Discard())
+			p, err := ConcurrencyDetectorFactory("test", fwkplugin.StrictDecoder([]byte(tc.params)), fwkplugin.NewEppHandle(t.Context(), nil))
+			require.NoError(t, err)
+			d := p.(*detector)
 			d.ReserveDispatch("pending")
 
 			require.InDelta(t, tc.want, d.Saturation(flowcontrol.WithUpstreamEndpoints(t.Context(), prefill), decode), 1e-6)
