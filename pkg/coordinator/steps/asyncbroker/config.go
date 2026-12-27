@@ -191,7 +191,9 @@ type asyncQuotaConfig struct {
 	Prefix    string `json:"prefix,omitempty"`
 	Attribute string `json:"attribute,omitempty"`
 	// Limits maps tenant name to reserved concurrency. Tenants without an
-	// entry are always classified reserved.
+	// entry are always classified reserved. Keys are lowercased at parse
+	// time, since the config loader lowercases map keys, and looked up with
+	// the lowercased tenant.
 	Limits map[string]int `json:"limits,omitempty"`
 	// WindowSeconds is the counter TTL, matching the gate's window.
 	WindowSeconds int `json:"window_seconds,omitempty"`
@@ -254,8 +256,9 @@ type asyncBrokerConfig struct {
 
 	// Objectives maps tier -> objective names by classification, stamped on
 	// passthrough requests as ObjectiveHeader. Tiers without an entry are not
-	// stamped. Queued dispatches are stamped by the AP's merge policy
-	// (lane_objectives), not here.
+	// stamped. Keys are lowercased at parse time and looked up with the
+	// lowercased tier, like Quota.Limits. Queued dispatches are stamped by the
+	// AP's merge policy (lane_objectives), not here.
 	Objectives      map[string]asyncObjectivePair `json:"objectives,omitempty"`
 	ObjectiveHeader string                        `json:"objective_header,omitempty"`
 	FairnessHeader  string                        `json:"fairness_header,omitempty"`
@@ -548,9 +551,35 @@ func parseAsyncBrokerConfig(params map[string]any) (*asyncBrokerConfig, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("invalid params: %w", err)
 	}
+	if cfg.Quota.Limits, err = lowerKeys("quota.limits", cfg.Quota.Limits); err != nil {
+		return nil, err
+	}
+	if cfg.Objectives, err = lowerKeys("objectives", cfg.Objectives); err != nil {
+		return nil, err
+	}
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// lowerKeys returns m with lowercased keys. config.Load reads the file through
+// viper, which lowercases every map key, so tenant and tier names would
+// otherwise only match when written in lowercase. Two keys that differ only in
+// case are rejected. That check only fires for params passed in directly: viper
+// has already merged such keys in a file loaded by config.Load, keeping one of
+// the values.
+func lowerKeys[V any](field string, m map[string]V) (map[string]V, error) {
+	out := make(map[string]V, len(m))
+	seen := make(map[string]string, len(m))
+	for k, v := range m {
+		lk := strings.ToLower(k)
+		if prev, ok := seen[lk]; ok {
+			return nil, fmt.Errorf("%s: keys %q and %q differ only in case", field, prev, k)
+		}
+		seen[lk] = k
+		out[lk] = v
+	}
+	return out, nil
 }

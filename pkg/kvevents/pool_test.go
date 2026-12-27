@@ -18,6 +18,7 @@ package kvevents //nolint:testpackage // tests use unexported processEventBatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -3080,6 +3081,8 @@ func TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack(t *testing.T) {
 	pool, _, _ := newTestPool(t, 16)
 
 	engineKeys := makeEngineKeys(4, 950) // never stored -> nothing resolves
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(""), "unresolved_blocks")
+	before := counterValue(t, skipped)
 
 	// CPU offload (empty tokens) for unknown engine keys: handleDeviceTierUpdate
 	// returns false, so trackStore must not be called.
@@ -3088,6 +3091,7 @@ func TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack(t *testing.T) {
 			&BlockStoredEvent{BlockHashes: engineKeys, Tokens: nil, ParentHash: 0, DeviceTier: "CPU"},
 		},
 	}, "pod-noresolve", "test-model")
+	assert.Equal(t, 1.0, counterValue(t, skipped)-before)
 
 	// The dedup filter must hold no references for these hashes, so a remove on
 	// the same scope passes through unchanged (nothing was tracked to suppress).
@@ -3100,6 +3104,47 @@ func TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack(t *testing.T) {
 	kept, _ := pool.dedup.filterRemove(scope, engineKeys, false)
 	assert.Equal(t, engineKeys, kept,
 		"a device-tier update that resolved no keys must not be tracked; the remove passes through")
+}
+
+// failingAddIndex is an index whose writes fail once err is set.
+type failingAddIndex struct {
+	kvblock.Index
+	err error
+}
+
+func (i *failingAddIndex) Add(
+	ctx context.Context, engineKeys, requestKeys []kvblock.BlockHash, entries []kvblock.PodEntry,
+	geometry ...kvblock.EngineGeometry,
+) error {
+	if i.err != nil {
+		return i.err
+	}
+	return i.Index.Add(ctx, engineKeys, requestKeys, entries, geometry...)
+}
+
+// A CPU offload of mapped blocks whose index write fails is not an offload of
+// unknown blocks.
+func TestPool_DeviceTierUpdateWriteFailureIsNotUnresolved(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	_, idx, tp := newTestPool(t, 16)
+	failing := &failingAddIndex{Index: idx}
+	pool, err := NewPool(DefaultConfig(), failing, tp, nil)
+	require.NoError(t, err)
+
+	engineKeys := makeEngineKeys(4, 960)
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: engineKeys, Tokens: makeTokens(64)},
+	}}, "pod-write-failure", "test-model")
+	_, err = idx.GetRequestKey(ctx, ModelEngineKey("test-model", engineKeys[0]))
+	require.NoError(t, err)
+
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(""), "unresolved_blocks")
+	before := counterValue(t, skipped)
+	failing.err = errors.New("write failed")
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: engineKeys, DeviceTier: "CPU"},
+	}}, "pod-write-failure", "test-model")
+	assert.Zero(t, counterValue(t, skipped)-before)
 }
 
 // TestPool_DedupMetricsCountBlockHashes verifies the dedup counters record the
@@ -3482,10 +3527,10 @@ func TestBlockStoredEvent_CacheSaltSeparatesEntries(t *testing.T) {
 func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 	groupIdx := 5
 	tests := []struct {
-		name        string
-		events      []GenericEvent
-		childHash   uint64
-		wantSkipped float64
+		name       string
+		events     []GenericEvent
+		childHash  uint64
+		wantReason string
 	}{
 		{
 			name: "non_dividing_sub_canonical_child_of_mid_block_parent",
@@ -3506,8 +3551,8 @@ func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 					BlockSize:       24,
 				},
 			},
-			childHash:   7002,
-			wantSkipped: 1,
+			childHash:  7002,
+			wantReason: "unresolved_sub_canonical_parent",
 		},
 		{
 			name: "sub_canonical_child_of_an_unknown_parent_with_kind_from_its_group",
@@ -3527,8 +3572,8 @@ func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 					BlockSize:   16,
 				},
 			},
-			childHash:   7109,
-			wantSkipped: 1,
+			childHash:  7109,
+			wantReason: "unresolved_sub_canonical_parent",
 		},
 		{
 			name: "canonical-size child of an unknown parent",
@@ -3542,8 +3587,8 @@ func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 					BlockSize:       64,
 				},
 			},
-			childHash:   8002,
-			wantSkipped: 0,
+			childHash:  8002,
+			wantReason: "unresolved_parent",
 		},
 	}
 
@@ -3552,12 +3597,12 @@ func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 			ctx := logging.NewTestLoggerIntoContext(context.Background())
 			pool, idx, _ := newTestPool(t, 64)
 			skipped := metrics.KVEventStoresSkipped.WithLabelValues(
-				cacheKindLabel(KVCacheSpecKindFullAttention), "unresolved_sub_canonical_parent")
+				cacheKindLabel(KVCacheSpecKindFullAttention), tt.wantReason)
 			before := counterValue(t, skipped)
 
 			pool.processEventBatch(ctx, &EventBatch{Events: tt.events}, "pod-a", "test-model")
 
-			assert.Equal(t, tt.wantSkipped, counterValue(t, skipped)-before)
+			assert.Equal(t, 1.0, counterValue(t, skipped)-before)
 			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", tt.childHash))
 			assert.Error(t, err, "a store with an unresolved parent is not indexed")
 		})
