@@ -42,6 +42,11 @@ func (dk DataKey) WithNonEmptyProducerName(name string) DataKey {
 	return dk
 }
 
+// ProducerName returns the name of the plugin that produces the data.
+func (dk DataKey) ProducerName() string {
+	return dk.producerName
+}
+
 // String serializes the key to "DataType/ProducerName".
 func (dk DataKey) String() string {
 	return fmt.Sprintf("%s/%s", dk.dataType, dk.producerName)

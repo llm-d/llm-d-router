@@ -21,7 +21,6 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -134,11 +133,11 @@ func predictedCachedTokens(endpoint fwksched.Endpoint, matchKey fwkplugin.DataKe
 func ttftEstimates(endpoint fwksched.Endpoint) map[string]float64 {
 	var estimates map[string]float64
 	for _, key := range endpoint.Keys() {
-		value, ok := endpoint.Get(key)
-		if !ok {
-			continue
+		producer := key.ProducerName()
+		if key != attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(producer) {
+			continue // reading another attribute would clone it
 		}
-		info, ok := value.(*attrlatency.LatencyPredictionInfo)
+		info, ok := fwkdl.ReadAttribute[*attrlatency.LatencyPredictionInfo](endpoint, key)
 		if !ok || info == nil {
 			continue
 		}
@@ -149,7 +148,6 @@ func ttftEstimates(endpoint fwksched.Endpoint) map[string]float64 {
 		if estimates == nil {
 			estimates = map[string]float64{}
 		}
-		_, producer, _ := strings.Cut(key.String(), "/")
 		estimates[producer] = ttft
 	}
 	return estimates
