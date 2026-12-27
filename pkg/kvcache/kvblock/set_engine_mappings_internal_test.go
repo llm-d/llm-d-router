@@ -63,14 +63,14 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 
 		idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4096, PodCacheSize: 4})
 		require.NoError(t, err)
-		idx.setEngineMappings(engineKeys, requestKeys, geometry...)
+		idx.setEngineMappings(0, false, engineKeys, requestKeys, geometry...)
 
 		require.Equal(t, len(want), idx.engineToRequestKeys.Len(),
 			"iter %d: e=%d r=%d", iter, e, r)
 		for ek, wantRks := range want {
-			gotRks, ok := idx.engineToRequestKeys.Peek(ek)
+			got, ok := idx.engineToRequestKeys.Peek(ek)
 			require.True(t, ok, "iter %d: engine key %s missing", iter, ek)
-			require.Equal(t, wantRks, gotRks, "iter %d: engine key %s", iter, ek)
+			require.Equal(t, wantRks, got.requestKeys, "iter %d: engine key %s", iter, ek)
 		}
 	}
 
@@ -87,11 +87,11 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 			want := engineToRequestMapping(engineKeys, requestKeys, sizes)
 			idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4096, PodCacheSize: 4})
 			require.NoError(t, err)
-			idx.setEngineMappings(engineKeys, requestKeys, sizes)
+			idx.setEngineMappings(0, false, engineKeys, requestKeys, sizes)
 			for ek, wantRks := range want {
-				gotRks, ok := idx.engineToRequestKeys.Peek(ek)
+				got, ok := idx.engineToRequestKeys.Peek(ek)
 				require.True(t, ok)
-				require.Equal(t, wantRks, gotRks, "invalid geometry %v e=%d r=%d",
+				require.Equal(t, wantRks, got.requestKeys, "invalid geometry %v e=%d r=%d",
 					sizes, count[0], count[1])
 			}
 		}
@@ -108,15 +108,15 @@ func TestSetEngineMappingsIndependentOfCallerBuffer(t *testing.T) {
 
 	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
 	require.NoError(t, err)
-	idx.setEngineMappings(engineKeys, requestKeys)
+	idx.setEngineMappings(0, false, engineKeys, requestKeys)
 	for i := range requestKeys {
 		requestKeys[i] = BlockHash(1000 + i)
 	}
 
 	for ek, wantRks := range want {
-		gotRks, ok := idx.engineToRequestKeys.Peek(ek)
+		got, ok := idx.engineToRequestKeys.Peek(ek)
 		require.True(t, ok, "engine key %s missing", ek)
-		require.Equal(t, wantRks, gotRks, "caller buffer rewrite reached a stored mapping")
+		require.Equal(t, wantRks, got.requestKeys, "caller buffer rewrite reached a stored mapping")
 	}
 }
 
@@ -129,14 +129,14 @@ func TestSetEngineMappingsRunsDoNotShareCapacity(t *testing.T) {
 
 	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
 	require.NoError(t, err)
-	idx.setEngineMappings(engineKeys, requestKeys)
+	idx.setEngineMappings(0, false, engineKeys, requestKeys)
 
 	first, ok := idx.engineToRequestKeys.Peek(engineKeys[0])
 	require.True(t, ok, "engine key %s missing", engineKeys[0])
-	_ = append(first, 999)
+	_ = append(first.requestKeys, 999)
 
 	second, ok := idx.engineToRequestKeys.Peek(engineKeys[1])
 	require.True(t, ok, "engine key %s missing", engineKeys[1])
-	require.Equal(t, []BlockHash{5, 6, 7, 8}, second,
+	require.Equal(t, []BlockHash{5, 6, 7, 8}, second.requestKeys,
 		"append on the first run reached the second engine key's run")
 }
