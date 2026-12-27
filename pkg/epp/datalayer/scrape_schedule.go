@@ -37,11 +37,11 @@ type scrapePeer struct {
 	host   string
 }
 
-// peerGroup is the schedule of the endpoints one source polls on one host and port. They
-// tick together, so a poll that is on time reads a shared scrape as fresh as one
-// of its own. A late poll can read a scrape that is older by as much as the poll
-// is late, except that the first poll after one that outlasted its slot does not
-// read an earlier scrape.
+// peerGroup is the schedule of the endpoints one source polls on one host and
+// port. They tick together, so a poll that is on time reads a shared scrape as
+// fresh as one of its own. A late poll can read a scrape that is older by as much
+// as the poll is late, except that the first poll after one that outlasted its
+// slot does not read an earlier scrape.
 type peerGroup struct {
 	mu        sync.Mutex
 	endpoints int
@@ -70,8 +70,9 @@ func (p *scrapePeers) gridFrom(now time.Time, base time.Duration) tickGrid {
 	return tickGrid{zero: p.epoch.Add(now.Sub(p.epoch) % base), base: base}
 }
 
-// join adds an endpoint that ticks on own, and returns the group and the grid
-// it must tick on from now: that of the endpoint that came first.
+// join adds an endpoint to the group of peer and returns the group. The group
+// ticks on the grid of the endpoint that came first, which is own if the group
+// is new.
 func (p *scrapePeers) join(peer scrapePeer, own tickGrid, now time.Time) *peerGroup {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -104,7 +105,7 @@ func (p *scrapePeers) leave(peer scrapePeer) {
 // tick starts, and whether other endpoints share the interval.
 //
 // Intervals follow the polls of the endpoint that came first, so the ones that
-// join it add only their first poll. Hosts found together would then scrape in
+// join it add only their first poll. Groups made together would then scrape in
 // step for good, so an interval after the last join is cut short to end at the
 // group's home. A lone endpoint is not moved: it polls as it does without sharing.
 func (g *peerGroup) intervalStart(tick, ticks int64) (start int64, shared bool) {
@@ -121,10 +122,10 @@ func (g *peerGroup) intervalStart(tick, ticks int64) (start int64, shared bool) 
 }
 
 // alignDispatchers returns the dispatchers and ticker that poll ep on the ticks
-// of its hosts, or nil when no source shares scrapes automatically. registered
-// is a snapshot of the runtime's polling dispatchers. Sharing sources come
-// first, so that a slow source does not make one endpoint read a shared scrape
-// later than the others.
+// of the hosts and ports its sources scrape, or nil when no source shares scrapes
+// automatically. registered is a snapshot of the runtime's polling dispatchers.
+// Sharing sources come first, so that a slow source does not make one endpoint
+// read a shared scrape later than the others.
 func (r *Runtime) alignDispatchers(ep fwkdl.Endpoint, registered map[string]fwkdl.PollingDispatcher) ([]fwkdl.PollingDispatcher, Ticker) {
 	provider := func(d fwkdl.PollingDispatcher) (fwkdl.ScrapeHostProvider, bool) {
 		if id, ok := d.(*intervalDispatcher); ok {
@@ -185,7 +186,7 @@ func (r *Runtime) alignDispatchers(ep fwkdl.Endpoint, registered map[string]fwkd
 		dispatchers = append(dispatchers, d)
 	}
 	return dispatchers, &alignedTicker{next: func(now time.Time) time.Time {
-		// Sources that scrape different hosts can have different ticks.
+		// Sources that scrape different hosts and ports can have different ticks.
 		next := sharing[0].grid.at(now).End
 		for _, d := range sharing[1:] {
 			if end := d.grid.at(now).End; end.Before(next) {

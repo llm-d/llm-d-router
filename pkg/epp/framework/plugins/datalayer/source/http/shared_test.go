@@ -461,6 +461,22 @@ func TestSharedScrape_SweepTimerDropsExpiredEntries(t *testing.T) {
 	})
 }
 
+// A result stored soon after the sweep that emptied the cache is dropped too.
+func TestSharedScrape_DropsEntryStoredRightAfterSweep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ds, _ := newSharedDS(newCountingClient(), 100*time.Millisecond)
+		ds.shared.now = time.Now
+		ep := rankEndpoints("10.0.0.1:9080", 1)[0]
+		for range 2 {
+			_, err := ds.Poll(t.Context(), ep)
+			require.NoError(t, err)
+			time.Sleep(ds.shared.sweepEvery() + time.Millisecond)
+		}
+		time.Sleep(time.Minute)
+		assert.Zero(t, ds.shared.len())
+	})
+}
+
 // The sweep timer reschedules while entries remain and drops them once expired.
 func TestSlotSharedScrape_SweepTimerReschedulesWhileEntriesRemain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

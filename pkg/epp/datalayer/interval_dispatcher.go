@@ -34,7 +34,8 @@ type intervalDispatcher struct {
 }
 
 // alignedDispatcher is the dispatcher of an endpoint that polls on the ticks of
-// its hosts. At most one tick of the grid of clock counts for period.
+// the hosts and ports its sources scrape. At most one tick of the grid of clock
+// counts for period.
 type alignedDispatcher struct {
 	intervalDispatcher
 
@@ -43,10 +44,10 @@ type alignedDispatcher struct {
 
 	// Set only for sharing sources.
 	peers    *scrapePeers
-	group    *peerGroup       // the group of peer on source and host
-	host     func() string    // host the source scrapes for the endpoint
+	group    *peerGroup       // the group of peer
+	host     func() string    // host and port the source scrapes for the endpoint
 	peer     scrapePeer       // what peers counts the endpoint as
-	grid     tickGrid         // base ticks of the endpoints on host
+	grid     tickGrid         // base ticks of the endpoints in group
 	ticks    int64            // base ticks in a scrape interval
 	slot     fwkdl.ScrapeSlot // the interval of the last poll, numbered by its first base tick
 	seen     int64            // base tick of the last tick
@@ -55,14 +56,14 @@ type alignedDispatcher struct {
 	shared   bool             // another endpoint can read the scrape of this poll
 }
 
-// start joins the endpoints polled on the same host. The dispatcher that is the
-// clock of others starts first.
+// start joins the endpoints polled on the same host and port. The dispatcher that
+// is the clock of others starts first.
 func (d *alignedDispatcher) start(now time.Time) {
 	if d.peers != nil {
 		d.join(now)
 	}
 	tick := d.clock.grid.at(now)
-	d.seen, d.next, d.unshared = tick.Index, tick.End, tick.End // not on another host's tick
+	d.seen, d.next, d.unshared = tick.Index, tick.End, tick.End // not on a tick of another grid
 }
 
 func (d *alignedDispatcher) join(now time.Time) {
@@ -74,7 +75,6 @@ func (d *alignedDispatcher) join(now time.Time) {
 func (d *alignedDispatcher) leave() {
 	if d.peers != nil {
 		d.peers.leave(d.peer)
-		d.group = nil
 	}
 }
 
