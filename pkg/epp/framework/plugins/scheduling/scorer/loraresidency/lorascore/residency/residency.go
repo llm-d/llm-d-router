@@ -34,6 +34,7 @@ limitations under the License.
 package residency
 
 import (
+	"maps"
 	"sort"
 	"time"
 )
@@ -94,7 +95,9 @@ type Pod struct {
 	pending  map[string]int
 	// active is the latest running-or-queued snapshot (llm-d ActiveModels):
 	// it protects GPU adapters from eviction but is not evidence of execution.
-	active map[string]bool
+	active     map[string]bool
+	activePeak int // largest size hint or distinct count since the last rebuild
+	activeLen  int // previous snapshot length, including duplicate names
 }
 
 // NewPod returns an empty estimate with the given GPU slots (max_loras) and CPU
@@ -151,9 +154,30 @@ func (p *Pod) Finished(adapter string, t time.Time, started bool) {
 // residency, since a queued adapter need not be loaded; it only keeps adapters
 // already estimated on GPU from being chosen as victims.
 func (p *Pod) ObserveActive(adapters []string) {
-	p.active = make(map[string]bool, len(adapters))
+	// Pre-size a new map for a burst instead of repeatedly growing a small
+	// one. Compare against the previous input too, so a long list of
+	// duplicate names does not trigger a rebuild on every observation.
+	const reuseLimit = 32
+	n := len(adapters)
+	if n > reuseLimit && n/2 >= max(p.activePeak, p.activeLen) {
+		p.active = make(map[string]bool, n)
+		p.activePeak = n
+	} else {
+		clear(p.active)
+	}
+	p.activeLen = n
 	for _, a := range adapters {
 		p.active[a] = true
+	}
+	// Keep small maps for the next score. A queue burst can exceed the GPU
+	// slot count, and clear retains the backing storage even after it drains.
+	// Track the peak so gradual declines also release that storage.
+	p.activePeak = max(p.activePeak, len(p.active))
+	if p.activePeak > reuseLimit && len(p.active) <= p.activePeak/4 {
+		small := make(map[string]bool, len(p.active))
+		maps.Copy(small, p.active)
+		p.active = small
+		p.activePeak = len(small)
 	}
 }
 

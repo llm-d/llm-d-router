@@ -215,6 +215,7 @@ func (s *Plugin) Score(ctx context.Context, req *fwksched.InferenceRequest, endp
 	isBase := s.isBase(adapter)
 	byID := make(map[string]fwksched.Endpoint, len(endpoints))
 	admissions := make(map[string]residency.Admission, len(endpoints))
+	var active []string // reused across endpoints
 	s.mu.Lock()
 	for _, ep := range endpoints {
 		id := endpointID(ep)
@@ -229,7 +230,8 @@ func (s *Plugin) Score(ctx context.Context, req *fwksched.InferenceRequest, endp
 					p.SetCapacity(m.MaxActiveModels, s.cpuSlots)
 				}
 				// ActiveModels is running OR queued, so it protects, never touches.
-				p.ObserveActive(slices.Collect(maps.Keys(m.ActiveModels)))
+				active = slices.AppendSeq(active[:0], maps.Keys(m.ActiveModels))
+				p.ObserveActive(active)
 			}
 		} else {
 			log.FromContext(ctx).V(logging.DEBUG).Info("Not observing a stale candidate snapshot", "endpoint", id)

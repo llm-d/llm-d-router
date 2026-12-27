@@ -18,6 +18,8 @@ package residency
 
 import (
 	"reflect"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -203,6 +205,114 @@ func TestObserveActiveSnapshotReplaces(t *testing.T) {
 	p.ObserveActive(nil)
 	if got := p.Admit("c"); got.GPUVictim != "a" || got.Blocked {
 		t.Fatalf("Admit(c) = %+v, want GPUVictim a after the snapshot clears", got)
+	}
+}
+
+// A pod may receive no more traffic after a burst. Check that one smaller
+// snapshot releases the large map and keeps the right eviction protection.
+func TestObserveActiveDropsOversizedMap(t *testing.T) {
+	burst := make([]string, 256)
+	for i := range burst {
+		burst[i] = "queued-" + strconv.Itoa(i)
+	}
+	for _, tc := range []struct {
+		name     string
+		initial  int
+		snapshot []string
+		gradual  bool
+		reuse    bool
+		victim   string
+	}{
+		{name: "empty", initial: 256, victim: "a"},
+		{name: "one_active", initial: 256, snapshot: []string{"a"}, victim: "b"},
+		{name: "gradual_decline", initial: 256, snapshot: []string{"a"}, gradual: true, victim: "b"},
+		{name: "repeated_name", initial: 256, snapshot: slices.Repeat([]string{"a"}, 256), victim: "b"},
+		{name: "small_peak", initial: 32, reuse: true, victim: "a"},
+		{name: "above_quarter", initial: 256, snapshot: burst[:65], reuse: true, victim: "a"},
+		{name: "at_quarter", initial: 256, snapshot: burst[:64], victim: "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initial := burst[:tc.initial]
+			drain := func(p *Pod) {
+				p.ObserveActive(initial)
+				if tc.gradual {
+					for n := tc.initial / 2; n > 1; n /= 2 {
+						p.ObserveActive(burst[:n])
+					}
+				}
+				p.ObserveActive(tc.snapshot)
+			}
+			p := NewPod(2, 2)
+			served(p, "a", 1)
+			served(p, "b", 2)
+			drain(p)
+			want := Admission{CPUVictim: tc.victim}
+			if got := p.Admit("c"); got != want {
+				t.Errorf("Admit(c) = %+v, want %+v", got, want)
+			}
+
+			// Measure only the first observation after the drain. Give each
+			// call its own pod, including the warmup call of AllocsPerRun.
+			allocs := func(next []string) float64 {
+				const runs = 10
+				var pods [runs + 1]*Pod
+				for i := range pods {
+					pods[i] = NewPod(2, 2)
+					drain(pods[i])
+				}
+				i := 0
+				return testing.AllocsPerRun(runs, func() {
+					pods[i].ObserveActive(next)
+					i++
+				})
+			}
+			if got := allocs(tc.snapshot); got > 0 {
+				t.Errorf("unchanged snapshot allocated %v times, want reuse", got)
+			}
+			// Only a pod that shed the oversized storage needs to grow again.
+			if got := allocs(initial); (got == 0) != tc.reuse {
+				t.Errorf("return to %d active adapters allocated %v times, want reuse=%t", tc.initial, got, tc.reuse)
+			}
+		})
+	}
+}
+
+// A pod can drain and refill between consecutive scores. Refilling should
+// cost no more than building a fresh map sized for each snapshot.
+func TestObserveActiveRepeatedBursts(t *testing.T) {
+	burst := make([]string, 8192)
+	for i := range burst {
+		burst[i] = "queued-" + strconv.Itoa(i)
+	}
+	for _, tc := range []struct {
+		name      string
+		snapshots [][]string
+	}{
+		{"empty", [][]string{burst, nil}},
+		{"one_active", [][]string{burst, burst[:1]}},
+		{"staged_growth", [][]string{burst[:2050], burst, burst[:1]}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const runs = 10
+			var active map[string]bool
+			fresh := testing.AllocsPerRun(runs, func() {
+				for _, names := range tc.snapshots {
+					active = make(map[string]bool, len(names))
+					for _, name := range names {
+						active[name] = true
+					}
+				}
+			})
+			p := NewPod(2, 2)
+			got := testing.AllocsPerRun(runs, func() {
+				for _, names := range tc.snapshots {
+					p.ObserveActive(names)
+				}
+			})
+			if got > fresh {
+				t.Errorf("burst and drain allocated %v times, fresh maps allocated %v", got, fresh)
+			}
+		})
 	}
 }
 
