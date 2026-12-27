@@ -114,14 +114,13 @@ func (q *shardQueue) take(m *RawMessage) bool {
 	return true
 }
 
-// Done marks m processed. The last message of a snapshot ends its owner's rebuild.
+// Done marks m processed. The last message of a snapshot ends its owner's rebuild,
+// unless another snapshot of the owner is queued.
 func (q *shardQueue) Done(m *RawMessage) {
 	if m.endsSnapshot {
 		q.mu.Lock()
 		m.owner.queued.snapshots--
-		if q.rebuilding == m.owner {
-			q.rebuilding = nil
-		}
+		q.endRebuildLocked(m.owner)
 		q.mu.Unlock()
 	}
 	q.TypedRateLimitingInterface.Done(m)
@@ -138,11 +137,16 @@ func (q *shardQueue) beginRebuild(z *zmqSubscriber) bool {
 	return true
 }
 
-// abandonRebuild releases the turn of a rebuild that queued no snapshot.
-func (q *shardQueue) abandonRebuild(z *zmqSubscriber) {
+// endRebuild releases z's turn, unless a snapshot of z is still queued. Then Done
+// releases it.
+func (q *shardQueue) endRebuild(z *zmqSubscriber) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.rebuilding == z {
+	q.endRebuildLocked(z)
+}
+
+func (q *shardQueue) endRebuildLocked(z *zmqSubscriber) {
+	if q.rebuilding == z && z.queued.snapshots == 0 {
 		q.rebuilding = nil
 	}
 }

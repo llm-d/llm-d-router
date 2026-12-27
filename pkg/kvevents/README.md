@@ -40,8 +40,9 @@ engines.
   - A pod with a snapshot endpoint is rebuilt. Its queued live events are skipped
     and counted as `superseded` drops, and the subscriber requests a snapshot at
     once. Each worker rebuilds one pod at a time after a full queue, and the other
-    pods wait for their turn. If the pod's last snapshot request failed, its queued
-    events stay, and the next request waits out the cooldown.
+    pods wait for their turn. A pod whose engine restarted does not wait. If the
+    pod's last snapshot request failed, its queued events stay, and the next request
+    waits out the cooldown.
   - A pod without a snapshot endpoint keeps its indexed state and its queued events,
     and the refused events stay missed.
 - **Engine keys.** The index stores each engine block hash under a hash of the
