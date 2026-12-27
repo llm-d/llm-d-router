@@ -18,7 +18,6 @@ package main
 
 import (
 	"bytes"
-	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -59,30 +58,45 @@ func replay(t *testing.T, r capture.Record) decision {
 	return d
 }
 
-func TestCounterfactualKnownThresholds(t *testing.T) {
-	// e1 leads e2 by 0.75. Removing prefix costs e1 its lead below 0.25x;
-	// queue would need 4x to let e2 pass.
-	d := replay(t, scored(0, "e1", twoScorers, []float64{1, 0}, []float64{0, 0.25}))
-
-	require.Equal(t, span{lo: 0.25, hi: math.Inf(1)}, d.span(0))
-	require.Equal(t, span{lo: math.Inf(-1), hi: 4}, d.span(1))
-	require.True(t, d.holdsAlone(0))
-	require.False(t, d.holdsAlone(1))
+func TestCounterfactualFlips(t *testing.T) {
+	for name, tc := range map[string]struct {
+		scores        [][]float64 // the pick, e1, first
+		prefix, queue [len(factors) + 1]int
+	}{
+		// Without prefix e1 loses its lead of 0.75, and so does queue alone.
+		"below_a_threshold": {
+			scores: [][]float64{{1, 0}, {0, 0.25}},
+			prefix: [...]int{1, 0, 0, 0}, queue: [...]int{0, 0, 0, 1},
+		},
+		"tie_at_double_weight": {
+			scores: [][]float64{{1, 0}, {0, 0.5}},
+			prefix: [...]int{1, 1, 0, 0}, queue: [...]int{0, 0, 1, 1},
+		},
+		// The span of prefix starts at -1.1e-15 here, although 0x leaves a tie.
+		"tie_without_the_scorer": {
+			scores: [][]float64{{0.3, 1}, {0.2, 1}},
+			prefix: [...]int{1, 0, 0, 0}, queue: [...]int{0, 0, 0, 1},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := replay(t, scored(0, "e1", twoScorers, tc.scores...))
+			var prefix, queue scorerReport
+			prefix.add(d, 0)
+			queue.add(d, 1)
+			require.Equal(t, tc.prefix, prefix.flips)
+			require.Equal(t, tc.queue, queue.flips)
+		})
+	}
 }
 
-func TestCounterfactualTieAtFactorIsFlip(t *testing.T) {
-	// At 2x queue, e2 sums to 1 like e1, and the picker rotates among ties.
-	d := replay(t, scored(0, "e1", twoScorers, []float64{1, 0}, []float64{0, 0.5}))
-	require.False(t, d.span(1).holds(2))
-	require.True(t, d.span(1).holds(1.99))
-}
-
-func TestCounterfactualEqualScoresNeverFlip(t *testing.T) {
-	// queue gives every candidate 0.5, so no weight of it changes a pick, and
-	// alone it ties them all.
-	d := replay(t, scored(0, "e2", twoScorers, []float64{0, 0.5}, []float64{1, 0.5}, []float64{0.5, 0.5}))
-	require.Equal(t, span{lo: math.Inf(-1), hi: math.Inf(1)}, d.span(1))
-	require.False(t, d.holdsAlone(1))
+func TestCounterfactualSpan(t *testing.T) {
+	// e1 leads e2 by 0.75: it loses the lead below 0.25x prefix or above 4x
+	// queue. e3 has e1's queue score, so queue never decides between them.
+	d := replay(t, scored(0, "e1", twoScorers, []float64{1, 0}, []float64{0, 0.25}, []float64{0.5, 0}))
+	lo, hi := d.span(0)
+	require.Equal(t, []float64{0.25, math.Inf(1)}, []float64{lo, hi})
+	lo, hi = d.span(1)
+	require.Equal(t, []float64{math.Inf(-1), 4}, []float64{lo, hi})
 }
 
 func TestCounterfactualClampsScores(t *testing.T) {
@@ -184,10 +198,15 @@ func TestCounterfactualMatchesBruteForce(t *testing.T) {
 		}
 		replayed++
 		for s := range r.Scorers {
-			for _, k := range []float64{0, 0.25, 0.5, 0.75, 1.5, 2, 3} {
-				require.Equal(t, bruteForce(r, s, k, false), d.span(s).holds(k), "record %s scorer %d at %vx", r.Time, s, k)
+			var report scorerReport
+			report.add(d, s)
+			for i, k := range factors {
+				require.Equal(t, bruteForce(r, s, k, false), report.flips[i] == 0, "record %s scorer %d at %vx", r.Time, s, k)
 			}
-			require.Equal(t, bruteForce(r, s, 1, true), d.holdsAlone(s), "record %s scorer %d alone", r.Time, s)
+			require.Equal(t, bruteForce(r, s, 1, true), report.flips[len(factors)] == 0, "record %s scorer %d alone", r.Time, s)
+			for _, k := range []float64{0.25, 0.75, 1.5, 3} {
+				require.Equal(t, bruteForce(r, s, k, false), report.lo[0] < k && k < report.hi[0], "record %s scorer %d at %vx", r.Time, s, k)
+			}
 		}
 	}
 	require.Greater(t, replayed, 300)
@@ -209,11 +228,11 @@ func TestCounterfactualBandHoldsAtMostFivePercent(t *testing.T) {
 	for _, k := range []float64{lo + 1e-9, hi - 1e-9} {
 		flips := 0
 		for i := range r.lo {
-			if !(span{lo: r.lo[i], hi: r.hi[i]}).holds(k) {
+			if k <= r.lo[i] || k >= r.hi[i] {
 				flips++
 			}
 		}
-		require.LessOrEqual(t, flips*100, 5*n, fmt.Sprintf("at %vx", k))
+		require.LessOrEqual(t, flips*100, 5*n, "at %vx", k)
 	}
 }
 

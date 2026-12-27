@@ -143,13 +143,11 @@ func newDecision(r *capture.Record) (decision, bool, string) {
 			return d, false, "malformed"
 		}
 		scores := make([]float64, len(raw))
-		sum := 0.0
 		for j, x := range raw {
 			scores[j] = min(max(x, 0), 1)
-			sum += scores[j] * d.weights[j]
 		}
 		d.scores = append(d.scores, scores)
-		d.sums = append(d.sums, sum)
+		d.sums = append(d.sums, weightedSum(scores, d.weights))
 	}
 	best, tied := d.sums[d.pick], false
 	for i, sum := range d.sums {
@@ -161,16 +159,33 @@ func newDecision(r *capture.Record) (decision, bool, string) {
 	return d, tied, ""
 }
 
-// span is the open range of factors k, lo < k < hi, by which one scorer's
-// weight can be scaled while the pick keeps the highest weighted sum alone.
-// A tie is a flip, since the max-score picker rotates among tied endpoints.
-type span struct{ lo, hi float64 }
+// holds reports whether the pick has the highest weighted sum alone under
+// weights. A tie is a flip, since the max-score picker rotates among tied
+// endpoints.
+func (d decision) holds(weights []float64) bool {
+	pick := weightedSum(d.scores[d.pick], weights)
+	for i, scores := range d.scores {
+		if i != d.pick && weightedSum(scores, weights) >= pick {
+			return false
+		}
+	}
+	return true
+}
 
-func (s span) holds(k float64) bool { return s.lo < k && k < s.hi }
+// weightedSum adds the scores as the scheduler does, so that candidates it
+// scored equal are equal here.
+func weightedSum(scores, weights []float64) float64 {
+	sum := 0.0
+	for j, score := range scores {
+		sum += score * weights[j]
+	}
+	return sum
+}
 
-// span returns the factors of scorer s's weight at which the pick holds.
-func (d decision) span(s int) span {
-	held := span{lo: math.Inf(-1), hi: math.Inf(1)}
+// span returns the factors between which the pick holds when scorer s's weight
+// is scaled. The bounds are rounded, so holds decides for a factor on a bound.
+func (d decision) span(s int) (lo, hi float64) {
+	lo, hi = math.Inf(-1), math.Inf(1)
 	for i, scores := range d.scores {
 		// Each unit of the factor adds slope to candidate i's sum relative to
 		// the pick's, which leads by margin at factor 1.
@@ -178,24 +193,12 @@ func (d decision) span(s int) span {
 		slope := d.weights[s] * (scores[s] - d.scores[d.pick][s])
 		switch {
 		case slope > 0:
-			held.hi = min(held.hi, 1+margin/slope)
+			hi = min(hi, 1+margin/slope)
 		case slope < 0:
-			held.lo = max(held.lo, 1+margin/slope)
+			lo = max(lo, 1+margin/slope)
 		}
 	}
-	return held
-}
-
-// holdsAlone reports whether the pick holds when every scorer other than s
-// has weight 0.
-func (d decision) holdsAlone(s int) bool {
-	pick := d.weights[s] * d.scores[d.pick][s]
-	for i, scores := range d.scores {
-		if i != d.pick && d.weights[s]*scores[s] >= pick {
-			return false
-		}
-	}
-	return true
+	return lo, hi
 }
 
 // profileReport is the pass over the records of one profile.
@@ -226,22 +229,26 @@ type scorerReport struct {
 	// flips counts the picks that change at each of factors, then with every
 	// other scorer at weight 0.
 	flips [len(factors) + 1]int
-	// lo and hi hold the span of each record.
+	// lo and hi are the span of each record.
 	lo, hi []float64
 }
 
 func (r *scorerReport) add(d decision, s int) {
-	held := d.span(s)
+	weights := slices.Clone(d.weights)
 	for i, k := range factors {
-		if !held.holds(k) {
+		weights[s] = k * d.weights[s]
+		if !d.holds(weights) {
 			r.flips[i]++
 		}
 	}
-	if !d.holdsAlone(s) {
+	clear(weights)
+	weights[s] = d.weights[s]
+	if !d.holds(weights) {
 		r.flips[len(factors)]++
 	}
-	r.lo = append(r.lo, held.lo)
-	r.hi = append(r.hi, held.hi)
+	lo, hi := d.span(s)
+	r.lo = append(r.lo, lo)
+	r.hi = append(r.hi, hi)
 }
 
 // band returns the factors between which at most 5% of the picks flip.
@@ -260,7 +267,9 @@ func (r *scorerReport) row() []string {
 	}
 	lo, hi := r.band()
 	last := formatBand(max(lo, 0)) + "-" + formatBand(hi)
-	if slices.Max(r.lo) < factors[0] && slices.Min(r.hi) > factors[len(factors)-1] {
+	// A pick's lead is linear in the factor: one that holds at the first and the
+	// last factor holds in between.
+	if r.flips[0] == 0 && r.flips[len(factors)-1] == 0 {
 		last += "  dead"
 	}
 	if r.flips[len(factors)] == 0 {
