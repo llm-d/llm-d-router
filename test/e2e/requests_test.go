@@ -32,6 +32,7 @@ import (
 	"github.com/openai/openai-go/packages/param"
 
 	infextv1a2 "github.com/llm-d/llm-d-router/apix/v1alpha2"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/metrics"
@@ -49,9 +50,21 @@ func newOpenAIClient() *openai.Client {
 // response from a simulator started with --data-parallel-single-port.
 const servedDataParallelRankHeader = "x-inference-dp-rank"
 
-// runCompletionServedRank runs a completion and returns the pod and the
-// data-parallel rank that served it, which must be 0 or 1.
-func runCompletionServedRank(prompt string) (string, string) {
+// rankEndpoint is one data-parallel rank of a model server pod.
+type rankEndpoint struct {
+	pod, rank string
+}
+
+// servedRank returns the rank endpoint a response came from.
+func servedRank(resp *http.Response) rankEndpoint {
+	rank := resp.Header.Get(servedDataParallelRankHeader)
+	gomega.Expect(rank).Should(gomega.BeElementOf("0", "1"))
+	return rankEndpoint{pod: resp.Header.Get("x-inference-pod"), rank: rank}
+}
+
+// runCompletionServedRank runs a completion and returns the rank endpoint that
+// served it.
+func runCompletionServedRank(prompt string) rankEndpoint {
 	var httpResp *http.Response
 	resp, err := newOpenAIClient().Completions.New(testConfig.Context, openai.CompletionNewParams{
 		Prompt: openai.CompletionNewParamsPromptUnion{OfString: openai.String(prompt)},
@@ -59,26 +72,36 @@ func runCompletionServedRank(prompt string) (string, string) {
 	}, option.WithResponseInto(&httpResp), option.WithRequestTimeout(readyTimeout))
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 	gomega.Expect(resp.Choices).Should(gomega.HaveLen(1))
-	rank := httpResp.Header.Get(servedDataParallelRankHeader)
-	gomega.Expect(rank).Should(gomega.BeElementOf("0", "1"))
-	return httpResp.Header.Get("x-inference-pod"), rank
+	return servedRank(httpResp)
 }
 
-// eppPickedRanks returns the data-parallel rank the EPP picked under profile
-// for each request, in the order it handled them. It reads the EPP log, so the
+// runSGLangGenerateServedRank runs a request on SGLang's /generate and returns
+// the rank endpoint that served it.
+func runSGLangGenerateServedRank(prompt string) rankEndpoint {
+	body := mustMarshal(map[string]any{
+		"text":            prompt,
+		"sampling_params": map[string]any{"max_new_tokens": echoOutputTokens},
+	})
+	resp, raw := doRequest(reqcommon.PathSGLangGenerate, body) //nolint:bodyclose // doRequest closes the body
+	gomega.Expect(resp.StatusCode).Should(gomega.Equal(http.StatusOK), string(raw))
+	return servedRank(resp)
+}
+
+// eppPickedRanks returns the rank endpoint the EPP picked under profile for
+// each request, in the order it handled them. It reads the EPP log, so the
 // router must have one EPP pod and use rankLoggingConfig.
-func eppPickedRanks(router *standalone.Router, profile string) []string {
+func eppPickedRanks(router *standalone.Router, profile string) []rankEndpoint {
 	eppPods := k8s.GetPodNames(testConfig, router.Selector, getNamespace())
 	gomega.Expect(eppPods).Should(gomega.HaveLen(1))
 
-	pattern := regexp.MustCompile(`"` + profile + `":\s*\["[^"]*\(dataParallelRank=(\d+)\)"`)
-	var ranks []string
+	pattern := regexp.MustCompile(`"` + profile + `":\s*\["[^"/]*/([^"]*)-rank-\d+ \(dataParallelRank=(\d+)\)"`)
+	var picked []rankEndpoint
 	for _, line := range logLinesContaining(testutils.PodLogs(testConfig, getNamespace(), eppPods[0]), "Request handled") {
 		if match := pattern.FindStringSubmatch(line); match != nil {
-			ranks = append(ranks, match[1])
+			picked = append(picked, rankEndpoint{pod: match[1], rank: match[2]})
 		}
 	}
-	return ranks
+	return picked
 }
 
 func extractInferenceHeaders(httpResp *http.Response) (string, string, string) {
