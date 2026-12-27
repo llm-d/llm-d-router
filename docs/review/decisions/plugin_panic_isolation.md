@@ -25,7 +25,7 @@ Related rule: [Unjoined timed-out DataProducer goroutines and buffer lifetimes](
 
 # Outcome
 
-Position A.[^issue-5567-ic-7881559724] Recover the panic at the call into the plugin, log it with its stack, increment `plugin_panics_total`, and fail the affected request or cycle visibly. Do not skip or disable the plugin: a request that skips a filter, screener, admitter, or ordering policy fails open. `runRecoveredExtractor` in the data layer is the pattern. The extension points still to be guarded are tracked in [#5567](https://github.com/llm-d/llm-d-router/issues/5567).
+Position A.[^issue-5567-ic-7881559724] Recover the panic at the call into the plugin, log it with its stack, increment `plugin_panics_total`, and fail the affected request or cycle visibly. Do not skip or disable the plugin: a request that skips a filter, screener, admitter, or ordering policy fails open. `runRecoveredExtractor` in the data layer is the pattern. The framework guards all runtime extension points ([#5567](https://github.com/llm-d/llm-d-router/issues/5567)). Startup-only hooks stay unguarded so misconfiguration fails at startup.
 
 [^issue-5567-ic-7881559724]: [#5567](https://github.com/llm-d/llm-d-router/issues/5567#issuecomment-7881559724) (human:ahg-g)
 [^issue-2105]: [#2105](https://github.com/llm-d/llm-d-router/issues/2105) (human:LukeAVanDrie)

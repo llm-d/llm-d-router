@@ -18,39 +18,16 @@ package requestcontrol
 
 import (
 	"context"
-	"fmt"
-	"runtime/debug"
 
-	"sigs.k8s.io/controller-runtime/pkg/log"
-
-	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
-	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
-	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-func recordAndWrapPluginPanic(ctx context.Context, r any, extensionPoint string, plg fwkplugin.Plugin) errcommon.Error {
-	name := plg.TypedName()
-	metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
-	log.FromContext(ctx).Error(fmt.Errorf("%v", r), "Plugin panicked",
-		"extensionPoint", extensionPoint, "plugin", name, "stack", string(debug.Stack()))
-	return errcommon.Error{
-		Code: errcommon.Internal,
-		Msg:  fmt.Sprintf("%s plugin %s panicked", extensionPoint, name),
-	}
-}
-
 func callStageSaturation(ctx context.Context, sd flowcontrol.SaturationDetector, pool []fwkdl.Endpoint) (sat float64, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			sat = 0
-			err = recordAndWrapPluginPanic(ctx, r, contracts.SaturationDetectorExtensionPoint, sd)
-		}
-	}()
+	defer recoverHook(ctx, contracts.SaturationDetectorExtensionPoint, sd, &err)
 	return stageSaturation(ctx, sd, pool), nil
 }
 
@@ -59,12 +36,7 @@ func callTrustedRoutingHeaderName(
 	screener fwkrh.Screener,
 	protected fwkrh.TrustedRoutingHeaderScreener,
 ) (name string, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			name = ""
-			err = recordAndWrapPluginPanic(ctx, r, fwkrh.ScreenerExtensionPoint, screener)
-		}
-	}()
+	defer recoverHook(ctx, fwkrh.ScreenerExtensionPoint, screener, &err)
 	return protected.TrustedRoutingHeaderName(), nil
 }
 
@@ -74,13 +46,7 @@ func callDropTransferFields(
 	dropper fwkrh.TransferFieldsDropper,
 	payload fwkrequest.MarshalablePayload,
 ) (rewritten fwkrequest.MarshalablePayload, dropped []string, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			rewritten = nil
-			dropped = nil
-			err = recordAndWrapPluginPanic(ctx, r, fwkrh.RequestParsingExtensionPoint, parser)
-		}
-	}()
+	defer recoverHook(ctx, fwkrh.RequestParsingExtensionPoint, parser, &err)
 	return dropper.DropTransferFields(payload)
 }
 
@@ -91,12 +57,7 @@ func callRewriteModelName(
 	payload fwkrequest.MarshalablePayload,
 	model string,
 ) (rewritten fwkrequest.MarshalablePayload, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			rewritten = nil
-			err = recordAndWrapPluginPanic(ctx, r, fwkrh.RequestParsingExtensionPoint, parser)
-		}
-	}()
+	defer recoverHook(ctx, fwkrh.RequestParsingExtensionPoint, parser, &err)
 	return rewriter.RewriteModelName(payload, model)
 }
 
@@ -107,13 +68,7 @@ func callRequestStreamUsage(
 	requestPath string,
 	payload fwkrequest.MarshalablePayload,
 ) (requested fwkrequest.MarshalablePayload, changed bool, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			requested = nil
-			changed = false
-			err = recordAndWrapPluginPanic(ctx, r, fwkrh.RequestParsingExtensionPoint, parser)
-		}
-	}()
+	defer recoverHook(ctx, fwkrh.RequestParsingExtensionPoint, parser, &err)
 	requested, changed = requester.RequestStreamUsage(requestPath, payload)
 	return requested, changed, nil
 }
@@ -126,13 +81,7 @@ func callRewritePriority(
 	payload fwkrequest.MarshalablePayload,
 	priority int,
 ) (mutatedPayload fwkrequest.MarshalablePayload, mutated bool, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			mutatedPayload = nil
-			mutated = false
-			err = recordAndWrapPluginPanic(ctx, r, fwkrh.RequestParsingExtensionPoint, parser)
-		}
-	}()
+	defer recoverHook(ctx, fwkrh.RequestParsingExtensionPoint, parser, &err)
 	return rewriter.RewritePriority(rewriteCtx, payload, priority)
 }
 
@@ -143,12 +92,6 @@ func callRewriteDataParallelRank(
 	payload fwkrequest.MarshalablePayload,
 	rank int,
 ) (rewritten fwkrequest.MarshalablePayload, mutated bool, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			rewritten = nil
-			mutated = false
-			err = recordAndWrapPluginPanic(ctx, r, fwkrh.RequestParsingExtensionPoint, parser)
-		}
-	}()
+	defer recoverHook(ctx, fwkrh.RequestParsingExtensionPoint, parser, &err)
 	return rewriter.RewriteDataParallelRank(payload, rank)
 }

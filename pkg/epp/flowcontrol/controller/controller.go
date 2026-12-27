@@ -410,8 +410,10 @@ type fallbackRequest struct {
 func (r fallbackRequest) FlowKey() flowcontrol.FlowKey { return r.key }
 
 // withConnectionWithFallback acquires a flow connection, demoting positive priorities to priority 0 when the requested
-// band is not provisioned. On fallback, the callback receives a request whose FlowKey reports priority 0, ensuring the
-// item is leased, distributed, and enqueued consistently under priority 0; otherwise it receives the original request.
+// band is neither provisioned nor desired. A desired band whose FairnessPolicy.NewState panicked is retried inside
+// WithConnection and returns the panic error instead of demoting while panics continue. On fallback, the callback
+// receives a request whose FlowKey reports priority 0, ensuring the item is leased, distributed, and enqueued
+// consistently under priority 0; otherwise it receives the original request.
 // It returns the flow key of the last connection attempt, which is the priority 0 key once fallback starts, even when
 // the fallback connection fails before the callback runs.
 //

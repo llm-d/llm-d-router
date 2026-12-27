@@ -62,7 +62,6 @@ func callResponder(
 	defer func() {
 		if r := recover(); r != nil {
 			name := recordEnginePluginPanic(ctx, r, responderExtensionPoint, responder, nil)
-			resp = nil
 			err = enginePluginPanicError(responderExtensionPoint, name)
 		}
 	}()
@@ -78,7 +77,6 @@ func callParseRequest(
 	defer func() {
 		if r := recover(); r != nil {
 			name := recordEnginePluginPanic(ctx, r, fwkrh.RequestParsingExtensionPoint, parser, nil)
-			result = nil
 			panicked = true
 			err = enginePluginPanicError(fwkrh.RequestParsingExtensionPoint, name)
 		}
@@ -100,8 +98,6 @@ func callParseResponse(
 	defer func() {
 		if r := recover(); r != nil {
 			recordEnginePluginPanic(ctx, r, fwkrh.ResponseParsingExtensionPoint, parser, logged)
-			parsed = nil
-			err = nil
 		}
 	}()
 	return parser.ParseResponse(ctx, body, headers, endOfStream)

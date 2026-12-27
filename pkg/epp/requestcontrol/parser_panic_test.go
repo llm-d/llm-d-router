@@ -25,6 +25,7 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -80,15 +81,42 @@ func (p *panickingParser) RewriteDataParallelRank(payload fwkrequest.Marshalable
 	return payload, false, nil
 }
 
-type panickingTrustedHeaderScreener struct{}
+type wirePayload struct {
+	fwkrequest.PayloadMap
+}
 
-func (*panickingTrustedHeaderScreener) TypedName() fwkplugin.TypedName {
-	return fwkplugin.TypedName{Type: "screener", Name: "boom"}
+type countingScheduler struct {
+	*mockScheduler
+	calls int
+}
+
+func (s *countingScheduler) Schedule(
+	ctx context.Context,
+	req *fwksched.InferenceRequest,
+	endpoints []fwksched.Endpoint,
+) (*fwksched.SchedulingResult, error) {
+	s.calls++
+	return s.mockScheduler.Schedule(ctx, req, endpoints)
+}
+
+type panickingTrustedHeaderScreener struct {
+	name        string
+	header      string
+	panicOnName bool
+}
+
+func (s *panickingTrustedHeaderScreener) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "screener", Name: s.name}
 }
 func (*panickingTrustedHeaderScreener) Screen(_ context.Context, _ *fwksched.InferenceRequest, eps []fwksched.Endpoint) []fwksched.Endpoint {
 	return eps
 }
-func (*panickingTrustedHeaderScreener) TrustedRoutingHeaderName() string { panic("secret-header") }
+func (s *panickingTrustedHeaderScreener) TrustedRoutingHeaderName() string {
+	if s.panicOnName {
+		panic("secret-header")
+	}
+	return s.header
+}
 
 type panickingSaturationDetector struct {
 	flowcontrol.SaturationDetector
@@ -131,18 +159,19 @@ func TestDirector_OptionalParserAndTrustedHeaderPanicsFailInternal(t *testing.T)
 		extensionPoint string
 		pluginType     string
 		wantMsg        string
+		wantScheduled  bool
 	}{
-		{
-			name:           "trusted_routing_header_name",
-			extensionPoint: fwkrh.ScreenerExtensionPoint,
-			pluginType:     "screener",
-			wantMsg:        "Screener plugin boom/screener panicked",
-		},
 		{
 			name:           "drop_transfer_fields",
 			extensionPoint: fwkrh.RequestParsingExtensionPoint,
 			pluginType:     "parser",
 			wantMsg:        "RequestParsing plugin boom/parser panicked",
+		},
+		{
+			name:           "trusted_routing_header_name",
+			extensionPoint: fwkrh.ScreenerExtensionPoint,
+			pluginType:     "screener",
+			wantMsg:        "Screener plugin boom/screener panicked",
 		},
 		{
 			name:           "rewrite_model_name",
@@ -161,12 +190,14 @@ func TestDirector_OptionalParserAndTrustedHeaderPanicsFailInternal(t *testing.T)
 			extensionPoint: fwkrh.RequestParsingExtensionPoint,
 			pluginType:     "parser",
 			wantMsg:        "RequestParsing plugin boom/parser panicked",
+			wantScheduled:  true,
 		},
 		{
 			name:           "rewrite_dp_rank",
 			extensionPoint: fwkrh.RequestParsingExtensionPoint,
 			pluginType:     "parser",
 			wantMsg:        "RequestParsing plugin boom/parser panicked",
+			wantScheduled:  true,
 		},
 	}
 
@@ -174,41 +205,49 @@ func TestDirector_OptionalParserAndTrustedHeaderPanicsFailInternal(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			metrics.Reset()
 			t.Cleanup(metrics.Reset)
-			ctx := logutil.NewTestLoggerIntoContext(t.Context())
-			parser := &panickingParser{panicIn: tc.name}
+			res := singlePodSchedulingResult()
+			meta := res.ProfileResults["default"].TargetEndpoints[0].GetMetadata()
+			meta.RankByHeader = true
+			meta.RankIndex = 1
+			sched := &countingScheduler{mockScheduler: &mockScheduler{scheduleResults: res}}
+			screener := &panickingTrustedHeaderScreener{
+				name:        "boom",
+				panicOnName: tc.name == "trusted_routing_header_name",
+			}
+			otherScreener := &panickingTrustedHeaderScreener{name: "other", header: "x-protected"}
+			datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{screener, otherScreener})
 			cfg := NewConfig().
-				WithScreeners(&panickingTrustedHeaderScreener{}).
+				WithScreeners(screener, otherScreener).
 				WithRequestStreamUsage(true).
 				WithPropagatePriority(true)
-			d := NewDirectorWithConfig(&mockDatastore{}, nil, nil, nil, cfg, "")
+			d, ctx := newSinglePodDirectorWith(t, sched, cfg)
 			reqCtx := &RequestContext{
-				Parser:          parser,
-				Request:         &Request{Headers: map[string]string{":path": "/v1/chat/completions"}},
+				Parser: &panickingParser{panicIn: tc.name},
+				Request: &Request{
+					ID: "req-1",
+					Headers: map[string]string{
+						":path":       "/v1/chat/completions",
+						"x-protected": "caller-value",
+					},
+				},
 				TargetModelName: "target",
-				TargetPod:       &fwkdl.EndpointMetadata{RankByHeader: true, RankIndex: 1},
 			}
-			body := &fwkrequest.InferenceRequestBody{Model: "orig", Payload: fwkrequest.PayloadMap{}}
+			body := &fwkrequest.InferenceRequestBody{
+				Model:   "orig",
+				Payload: wirePayload{PayloadMap: fwkrequest.PayloadMap{}},
+			}
 
-			var err error
-			switch tc.name {
-			case "trusted_routing_header_name":
-				err = d.sanitizeRoutingHeaders(ctx, reqCtx)
-			case "drop_transfer_fields":
-				err = d.dropWireTransferFields(ctx, reqCtx, body)
-			case "rewrite_model_name":
-				err = d.modelRewriteIfNeeded(ctx, reqCtx, body)
-			case "request_stream_usage":
-				err = d.streamUsageRequestIfNeeded(ctx, reqCtx, body)
-			case "rewrite_priority":
-				err = d.priorityRewriteIfNeeded(ctx, reqCtx, body)
-			case "rewrite_dp_rank":
-				err = d.dataParallelRankRewriteIfNeeded(ctx, reqCtx, body)
-			}
+			_, err := d.HandleRequest(ctx, reqCtx, body)
 
 			var e errcommon.Error
 			require.ErrorAs(t, err, &e)
 			assert.Equal(t, errcommon.Internal, e.Code)
 			assert.Equal(t, tc.wantMsg, e.Msg)
+			wantCalls := 0
+			if tc.wantScheduled {
+				wantCalls = 1
+			}
+			assert.Equal(t, wantCalls, sched.calls)
 			wantKey := "extension_point=" + tc.extensionPoint + ",plugin_name=boom,plugin_type=" + tc.pluginType
 			assert.Equal(t, map[string]float64{wantKey: 1}, producerPanics(t))
 		})

@@ -61,7 +61,8 @@ const burstDrainTimeBudget = 500 * time.Microsecond
 type dispatchStepOutcome uint8
 
 const (
-	// dispatchStepBlocked indicates the pool is saturated or no band yielded an item.
+	// dispatchStepBlocked indicates the pool is saturated, no band yielded an item, or a
+	// dispatch-cycle policy panicked.
 	dispatchStepBlocked dispatchStepOutcome = iota
 	// dispatchStepProgressed indicates an already-finalized (zombie) or concurrently swept head
 	// item was cleared without dispatching, so the band may still hold live items behind it.
@@ -691,6 +692,13 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	}()
 
 	prefill, decode := p.partitionEndpoints(pool)
+	priorities := p.registry.AllOrderedPriorityLevels()
+	defer func() {
+		// The stage buffers outlive the cycle, so clear them on every exit to avoid retaining
+		// endpoints that have left the pool.
+		p.clearStageBuffers()
+		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
+	}()
 
 	saturation := -1.0
 	unavailable := len(pool) == 0
@@ -716,21 +724,18 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		}
 		stageSat, ok := p.callSaturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
 		if !ok {
-			return p.failDispatchStep(true)
+			return dispatchStepBlocked
 		}
 		metrics.RecordFlowControlPoolSaturation(p.poolName, part.name, stageSat)
 		if stageSat > saturation {
 			saturation = stageSat
 		}
 	}
-	// The buffers outlive the cycle, so they are cleared to avoid keeping an endpoint that has left
-	// the pool reachable.
-	p.clearStageBuffers()
 	if saturation < 0 {
 		var ok bool
 		saturation, ok = p.callSaturation(ctx, pool)
 		if !ok {
-			return p.failDispatchStep(false)
+			return dispatchStepBlocked
 		}
 	} else {
 		// Drop series recorded by an earlier unpartitioned evaluation (e.g. an empty pool at startup).
@@ -750,10 +755,6 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 
 	p.recordCapacityUtilization()
 
-	priorities := p.registry.AllOrderedPriorityLevels()
-	defer func() {
-		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
-	}()
 	ceilings := p.ceilingsBuffer(len(priorities))
 	if !p.callComputeLimit(ctx, saturation, priorities, ceilings) {
 		return dispatchStepBlocked
@@ -842,17 +843,6 @@ func (p *Processor) clearStageBuffers() {
 	clear(p.prefillEndpoints)
 	clear(p.decodeEndpoints)
 	clear(p.interleavedEndpoints)
-}
-
-// failDispatchStep exits dispatchStep without dispatching after a saturation
-// detector panic, refreshing queued state so the dispatch timer stays active.
-func (p *Processor) failDispatchStep(clearStages bool) dispatchStepOutcome {
-	if clearStages {
-		p.clearStageBuffers()
-	}
-	priorities := p.registry.AllOrderedPriorityLevels()
-	p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
-	return dispatchStepBlocked
 }
 
 // ceilingsBuffer returns the reusable ceilings buffer sized to n, every element reset to 1.0 (no
@@ -987,6 +977,9 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 		var ok bool
 		reserved, ok = p.callReserveDispatch(reservationTracker, req.ID())
 		if !ok {
+			// A composite may have reserved on one child before another panicked, and this
+			// request never reaches the director's release.
+			p.callReleaseDispatch(reservationTracker, req.ID())
 			removedItem.FinalizeWithError(fmt.Errorf("%w: %s plugin %s panicked", types.ErrEvicted,
 				contracts.SaturationDetectorExtensionPoint, p.saturationDetector.TypedName()))
 			p.recordDrop(removedItem.FinalState().Outcome)

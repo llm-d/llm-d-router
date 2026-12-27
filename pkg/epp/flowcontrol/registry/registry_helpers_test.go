@@ -553,7 +553,8 @@ func TestRegistry_DynamicProvisioning(t *testing.T) {
 		h.registry.config.PriorityBands[dynamicPrio] = newBandCfg
 
 		h.registry.mu.Lock()
-		h.registry.addPriorityBand(dynamicPrio)
+		_, err = h.registry.addPriorityBandLocked(dynamicPrio, true)
+		require.NoError(t, err)
 		h.registry.mu.Unlock()
 
 		expectedLevels := []int{highPriority, dynamicPrio, lowPriority, 0} // 20, 15, 10, 0
@@ -576,8 +577,10 @@ func TestRegistry_DynamicProvisioning(t *testing.T) {
 
 		// Call twice.
 		h.registry.mu.Lock()
-		h.registry.addPriorityBand(dynamicPrio)
-		h.registry.addPriorityBand(dynamicPrio)
+		_, err = h.registry.addPriorityBandLocked(dynamicPrio, true)
+		require.NoError(t, err)
+		_, err = h.registry.addPriorityBandLocked(dynamicPrio, true)
+		require.NoError(t, err)
 		h.registry.mu.Unlock()
 
 		levelCount := 0
@@ -594,7 +597,7 @@ func TestRegistry_DynamicProvisioning(t *testing.T) {
 		h := newTestHarness(t)
 
 		// Try to add a band that is not in the registry config.
-		assert.Panics(t, func() { h.registry.addPriorityBand(nonExistentPriority) },
+		assert.Panics(t, func() { _, _ = h.registry.addPriorityBandLocked(nonExistentPriority, true) },
 			"Should fail if the definition layer hasn't been updated first")
 	})
 }
@@ -716,7 +719,8 @@ func TestRegistry_Concurrency_AllOrderedPriorityLevels_RaceSafety(t *testing.T) 
 		defer writerWg.Done()
 		for range iterations {
 			h.registry.mu.Lock()
-			h.registry.addPriorityBand(dynamicPrio)
+			_, err := h.registry.addPriorityBandLocked(dynamicPrio, true)
+			assert.NoError(t, err)
 			h.registry.mu.Unlock()
 
 			h.registry.priorityBandStates.Delete(dynamicPrio)

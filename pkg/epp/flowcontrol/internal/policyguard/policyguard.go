@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"runtime/debug"
 
+	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -33,16 +34,22 @@ import (
 // returns its zero results.
 func Recover(extensionPoint string, policy fwkplugin.Plugin) {
 	if r := recover(); r != nil {
-		Record(r, extensionPoint, policy)
+		Record(log.Log, r, extensionPoint, policy)
 	}
 }
 
 // Record logs r, a recovered panic of policy, with its stack and counts it in
 // plugin_panics_total. The deferred function that recovered r calls it, so that
 // the stack still shows where the policy panicked.
-func Record(r any, extensionPoint string, policy fwkplugin.Plugin) {
+func Record(logger logr.Logger, r any, extensionPoint string, policy fwkplugin.Plugin) {
 	name := policy.TypedName()
 	metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
-	log.Log.Error(fmt.Errorf("%v", r), "Plugin panicked", "extensionPoint", extensionPoint, "plugin", name,
-		"stack", string(debug.Stack()))
+	Log(logger, r, extensionPoint, name, string(debug.Stack()))
+}
+
+// Log writes the standard error entry for a recovered policy panic with a
+// caller-supplied stack trace.
+func Log(logger logr.Logger, r any, extensionPoint string, name fwkplugin.TypedName, stack string) {
+	logger.Error(fmt.Errorf("%v", r), "Plugin panicked", "extensionPoint", extensionPoint, "plugin", name,
+		"stack", stack)
 }

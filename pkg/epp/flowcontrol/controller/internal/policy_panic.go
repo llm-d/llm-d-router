@@ -19,12 +19,12 @@ package internal
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime/debug"
 
 	"github.com/go-logr/logr"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/internal/policyguard"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -48,11 +48,6 @@ const (
 // panic so dispatchStep skips the band without logging a second error per tick.
 var errFairnessPolicyPanicked = errors.New("fairness policy panicked")
 
-func logPolicyPanic(logger logr.Logger, r any, extensionPoint string, name fwkplugin.TypedName) {
-	logger.Error(fmt.Errorf("%v", r), "Plugin panicked",
-		"extensionPoint", extensionPoint, "plugin", name, "stack", string(debug.Stack()))
-}
-
 // recordCyclePolicyPanic increments plugin_panics_total on every panic and logs
 // one stack trace per consecutive panicking episode so a failing dispatch-cycle
 // policy does not flood logs on every 1 ms tick.
@@ -61,14 +56,8 @@ func (p *Processor) recordCyclePolicyPanic(r any, bit uint8, extensionPoint stri
 	metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
 	if p.panickedPolicies&bit == 0 {
 		p.panickedPolicies |= bit
-		logPolicyPanic(p.logger, r, extensionPoint, name)
+		policyguard.Log(p.logger, r, extensionPoint, name, string(debug.Stack()))
 	}
-}
-
-func (p *Processor) recordRequestPolicyPanic(r any, extensionPoint string, plg fwkplugin.Plugin) {
-	name := plg.TypedName()
-	metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
-	logPolicyPanic(p.logger, r, extensionPoint, name)
 }
 
 func (p *Processor) callSaturation(ctx context.Context, endpoints []fwkdl.Endpoint) (sat float64, ok bool) {
@@ -150,7 +139,7 @@ func (p *Processor) callFairnessPick(
 			}
 			if _, seen := p.fairnessPanicked[priority]; !seen {
 				p.fairnessPanicked[priority] = struct{}{}
-				logPolicyPanic(p.logger, r, contracts.FairnessPolicyExtensionPoint, name)
+				policyguard.Log(p.logger, r, contracts.FairnessPolicyExtensionPoint, name, string(debug.Stack()))
 			}
 			queue = nil
 			err = errFairnessPolicyPanicked
@@ -169,7 +158,7 @@ func (p *Processor) callReserveDispatch(
 ) (reserved, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			p.recordRequestPolicyPanic(r, contracts.SaturationDetectorExtensionPoint, p.saturationDetector)
+			policyguard.Record(p.logger, r, contracts.SaturationDetectorExtensionPoint, p.saturationDetector)
 		}
 	}()
 	return tracker.ReserveDispatch(requestID), true
@@ -189,9 +178,7 @@ func CallReleaseDispatch(
 ) {
 	defer func() {
 		if r := recover(); r != nil {
-			name := detector.TypedName()
-			metrics.RecordPluginPanic(contracts.SaturationDetectorExtensionPoint, name.Type, name.Name)
-			logPolicyPanic(logger, r, contracts.SaturationDetectorExtensionPoint, name)
+			policyguard.Record(logger, r, contracts.SaturationDetectorExtensionPoint, detector)
 		}
 	}()
 	tracker.ReleaseDispatch(requestID)

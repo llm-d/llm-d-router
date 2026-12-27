@@ -243,36 +243,58 @@ func TestProcessor_DispatchPolicyPanicIsolation(t *testing.T) {
 	t.Run("usage_limit_panic_blocks_cycle", func(t *testing.T) {
 		resetPanicMetrics(t)
 		h := newTestHarness(t, time.Hour)
+		logs := &strings.Builder{}
+		h.processor.logger = logutil.NewTestLoggerWithWriter(logs)
 		ul := &panicUsageLimitPolicy{name: ulName, panicky: true}
 		h.processor.usageLimitPolicy = ul
 		q := h.addQueue(key)
 		require.NoError(t, q.Add(h.newTestItem("req-1", key, time.Minute)))
 
 		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
+		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
 		assert.Equal(t, 1, q.Len(), "must not fail open with pre-filled 1.0 ceilings")
-		assert.Equal(t, map[string]float64{"UsageLimitPolicy:limit/boom": 1}, gatherPluginPanics(t))
+		assert.Equal(t, 1, strings.Count(logs.String(), "Plugin panicked"), "logs once per consecutive panic episode")
+		assert.Equal(t, map[string]float64{"UsageLimitPolicy:limit/boom": 2}, gatherPluginPanics(t))
 
 		ul.panicky = false
 		assert.Equal(t, dispatchStepDispatched, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
+
+		require.NoError(t, q.Add(h.newTestItem("req-2", key, time.Minute)))
+		ul.panicky = true
+		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
+		assert.Equal(t, 1, q.Len())
+		assert.Equal(t, 2, strings.Count(logs.String(), "Plugin panicked"), "logs again after a healthy cycle")
+		assert.Equal(t, map[string]float64{"UsageLimitPolicy:limit/boom": 3}, gatherPluginPanics(t))
 	})
 
 	t.Run("band_selection_rank_panic_blocks_cycle_and_record_panic_keeps_dispatch", func(t *testing.T) {
 		resetPanicMetrics(t)
 		h := newTestHarness(t, time.Hour)
+		logs := &strings.Builder{}
+		h.processor.logger = logutil.NewTestLoggerWithWriter(logs)
 		bs := &panicBandSelectionPolicy{name: bsName, panicRank: true}
 		h.processor.bandSelectionPolicy = bs
 		q := h.addQueue(key)
 		require.NoError(t, q.Add(h.newTestItem("req-1", key, time.Minute)))
 
 		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
+		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
 		assert.Equal(t, 1, q.Len())
+		assert.Equal(t, 1, strings.Count(logs.String(), "Plugin panicked"), "logs once per consecutive rank panic episode")
 
 		bs.panicRank = false
 		bs.panicRecord = true
 		assert.Equal(t, dispatchStepDispatched, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
 		assert.True(t, bs.recordCalled)
 		assert.Equal(t, 0, q.Len())
-		assert.Equal(t, map[string]float64{"BandSelectionPolicy:band/boom": 2}, gatherPluginPanics(t))
+		assert.Equal(t, 2, strings.Count(logs.String(), "Plugin panicked"))
+
+		require.NoError(t, q.Add(h.newTestItem("req-2", key, time.Minute)))
+		bs.panicRank = true
+		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
+		assert.Equal(t, 1, q.Len())
+		assert.Equal(t, 3, strings.Count(logs.String(), "Plugin panicked"), "logs again after a healthy rank call")
+		assert.Equal(t, map[string]float64{"BandSelectionPolicy:band/boom": 4}, gatherPluginPanics(t))
 	})
 
 	t.Run("fairness_and_global_strict_ordering_panic_skips_band_and_dispatches_lower_band", func(t *testing.T) {
@@ -281,12 +303,18 @@ func TestProcessor_DispatchPolicyPanicIsolation(t *testing.T) {
 		logs := &strings.Builder{}
 		h.processor.logger = logutil.NewTestLoggerWithWriter(logs)
 
+		shouldPanic := true
 		highA := flowcontrol.FlowKey{ID: "a", Priority: 10}
 		highB := flowcontrol.FlowKey{ID: "b", Priority: 10}
 		lowKey := flowcontrol.FlowKey{ID: "low", Priority: 0}
 		panicOrdering := &fwkfcmocks.MockOrderingPolicy{
 			TypedNameV: fwkplugin.TypedName{Type: "ord", Name: "boom"},
-			LessFunc:   func(flowcontrol.QueueItemAccessor, flowcontrol.QueueItemAccessor) bool { panic("less boom") },
+			LessFunc: func(flowcontrol.QueueItemAccessor, flowcontrol.QueueItemAccessor) bool {
+				if shouldPanic {
+					panic("less boom")
+				}
+				return true
+			},
 		}
 		qa := h.addQueue(highA)
 		qb := h.addQueue(highB)
@@ -316,13 +344,32 @@ func TestProcessor_DispatchPolicyPanicIsolation(t *testing.T) {
 		assert.Equal(t, 1, strings.Count(logs.String(), "Plugin panicked"), "logs once per consecutive panic episode")
 		assert.Zero(t, strings.Count(logs.String(), "Failed to select item"), "does not duplicate select error logs")
 		assert.Equal(t, map[string]float64{"FairnessPolicy:" + gs.TypedName().Type + "/" + gs.TypedName().Name: 2}, gatherPluginPanics(t))
+
+		shouldPanic = false
+		assert.Equal(t, dispatchStepDispatched, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
+		require.NoError(t, qa.Add(h.newTestItem("ha2", highA, time.Minute)))
+		require.NoError(t, qb.Add(h.newTestItem("hb2", highB, time.Minute)))
+		shouldPanic = true
+		assert.Equal(t, dispatchStepBlocked, h.processor.dispatchStep(t.Context(), h.endpointCandidates.Candidates, h.clock.Now()))
+		assert.Equal(t, 2, strings.Count(logs.String(), "Plugin panicked"), "logs again after a healthy pick in the band")
+		assert.Equal(t, map[string]float64{"FairnessPolicy:" + gs.TypedName().Type + "/" + gs.TypedName().Name: 3}, gatherPluginPanics(t))
 	})
 
 	t.Run("reserve_dispatch_panic_fails_item_and_release_panic_recovers", func(t *testing.T) {
 		resetPanicMetrics(t)
+		reserved := map[string]bool{}
+		var released []string
 		det := &panicDetector{
-			name:      detName,
-			reserveFn: func(string) bool { panic("reserve boom") },
+			name: detName,
+			reserveFn: func(id string) bool {
+				reserved[id] = true
+				panic("reserve boom")
+			},
+			releaseFn: func(id string) bool {
+				delete(reserved, id)
+				released = append(released, id)
+				return true
+			},
 		}
 		h := newTestHarness(t, time.Hour, withSaturationDetector(det))
 		h.processor.saturationDetector = det
@@ -333,6 +380,8 @@ func TestProcessor_DispatchPolicyPanicIsolation(t *testing.T) {
 		dispatched, err := h.processor.dispatchItem(item)
 		require.NoError(t, err)
 		assert.False(t, dispatched)
+		assert.Equal(t, []string{"req-1"}, released, "releases any partial composite reservation")
+		assert.Empty(t, reserved)
 		require.NotNil(t, item.FinalState())
 		assert.Equal(t, types.QueueOutcomeEvictedOther, item.FinalState().Outcome)
 		assert.ErrorIs(t, item.FinalState().Err, types.ErrEvicted)

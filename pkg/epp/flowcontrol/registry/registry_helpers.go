@@ -24,12 +24,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-logr/logr"
-
 	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -127,45 +126,47 @@ func (fr *FlowRegistry) initPriorityBand(bandConfig *PriorityBandConfig, policyS
 	fr.orderedPriorityLevels.Store(&updated)
 }
 
-// callFairnessNewState guards dynamic band initialization while fr.mu is held.
-// On panic it logs the stack, increments plugin_panics_total, and returns an
-// error so the caller leaves the band unprovisioned and retries later.
-func callFairnessNewState(logger logr.Logger, policy flowcontrol.FairnessPolicy) (state any, err error) {
+type bandPanicLog struct {
+	r     any
+	name  fwkplugin.TypedName
+	stack string
+}
+
+// callFairnessNewState guards dynamic band initialization. On panic it counts
+// the panic in plugin_panics_total, captures the stack when captureStack is
+// true so the caller can log after releasing fr.mu, and returns an error so the
+// band stays unprovisioned for a later retry.
+func callFairnessNewState(policy flowcontrol.FairnessPolicy, captureStack bool) (state any, panicLog bandPanicLog, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			name := policy.TypedName()
 			metrics.RecordPluginPanic(contracts.FairnessPolicyExtensionPoint, name.Type, name.Name)
-			logger.Error(fmt.Errorf("%v", r), "Plugin panicked",
-				"extensionPoint", contracts.FairnessPolicyExtensionPoint, "plugin", name, "stack", string(debug.Stack()))
-			state = nil
+			if captureStack {
+				panicLog = bandPanicLog{r: r, name: name, stack: string(debug.Stack())}
+			}
 			err = fmt.Errorf("%s plugin %s panicked", contracts.FairnessPolicyExtensionPoint, name)
 		}
 	}()
-	return policy.NewState(context.Background()), nil
+	return policy.NewState(context.Background()), bandPanicLog{}, nil
 }
 
-// addPriorityBand dynamically provisions a new priority band.
-// It looks up the definition in fr.config, which the caller must already have populated
-// (see provisionPriorityBandLocked).
-// addPriorityBand must be called with the registry mutex acquired for writing
-func (fr *FlowRegistry) addPriorityBand(priority int) {
-	_ = fr.addPriorityBandLocked(priority)
-}
-
-func (fr *FlowRegistry) addPriorityBandLocked(priority int) error {
+// addPriorityBandLocked dynamically provisions a new priority band from fr.config,
+// which the caller must already have populated. The caller MUST hold fr.mu for writing
+// and emit any returned bandPanicLog (when r is non-nil) after releasing it.
+func (fr *FlowRegistry) addPriorityBandLocked(priority int, captureStack bool) (bandPanicLog, error) {
 	// Idempotency check.
 	if _, ok := fr.priorityBands.Load(priority); ok {
-		return nil
+		return bandPanicLog{}, nil
 	}
 
 	bandConfig := fr.config.PriorityBands[priority]
-	policyState, err := callFairnessNewState(fr.logger, bandConfig.FairnessPolicy)
+	policyState, panicLog, err := callFairnessNewState(bandConfig.FairnessPolicy, captureStack)
 	if err != nil {
-		return err
+		return panicLog, err
 	}
 	fr.initPriorityBand(bandConfig, policyState)
 	fr.logger.V(logging.DEFAULT).Info("Dynamically added priority band", "priority", priority)
-	return nil
+	return bandPanicLog{}, nil
 }
 
 func (fr *FlowRegistry) priorityBandDefaultRequestTTL(priority int) (time.Duration, bool) {

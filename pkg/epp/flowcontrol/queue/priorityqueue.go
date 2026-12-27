@@ -22,6 +22,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/internal/policyguard"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -186,7 +188,7 @@ func (h *itemHeap) initGuarded() {
 // failCompared marks the pair the policy panicked on, whose panic value is r.
 func (h *itemHeap) failCompared(r any) {
 	h.items[h.cmpI].failed, h.items[h.cmpJ].failed, h.unsettled = true, true, true
-	policyguard.Record(r, orderingExtensionPoint, h.policy)
+	policyguard.Record(log.Log, r, orderingExtensionPoint, h.policy)
 }
 
 // settle restores the heap order after items failed. More items can fail while it does, so it repeats

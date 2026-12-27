@@ -24,10 +24,11 @@ limitations under the License.
 // utilruntime.HandleCrashWithLogger so an unknown bug is logged with component context before the
 // process exits. Recover-and-continue is limited to plugin policy calls. Ordering and eviction
 // policies in the two queues only compare (see internal/policyguard), so each queue keeps all its
-// items and restores order without the failed pair. Dispatch policies, dynamic
-// FairnessPolicy.NewState, and dispatch reservations recover on each call and fail the cycle,
-// band, or request visibly. Elsewhere, a goroutine that panicked mid-mutation cannot prove its
-// state is consistent.
+// items and restores order without the failed pair. BandSelectionPolicy.RecordDispatch,
+// EndpointCapacity, and ReleaseDispatch recover on each call and continue. Other dispatch policies,
+// dynamic FairnessPolicy.NewState, and ReserveDispatch recover on each call and block the cycle,
+// skip the band, or fail the request. Elsewhere, a goroutine that panicked mid-mutation cannot
+// prove its state is consistent.
 //
 // If SafeQueue ever becomes an injectable extension point again, queue-reported stats become
 // plugin output and accounting must move to booked-charge, settle-at-most-once validation at the

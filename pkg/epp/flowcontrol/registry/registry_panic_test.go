@@ -20,11 +20,13 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	testclock "k8s.io/utils/clock/testing"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -51,18 +53,28 @@ func TestFlowRegistry_FairnessNewStateStartupPanicPropagates(t *testing.T) {
 	})
 }
 
-func TestFlowRegistry_FairnessNewStateDynamicPanicRetriesOnRequest(t *testing.T) {
+func TestFlowRegistry_FairnessNewStateDynamicPanicRetriesAfterBackoff(t *testing.T) {
 	metrics.Register()
 	metrics.Reset()
 	t.Cleanup(metrics.Reset)
 
-	shouldPanic := false
+	var (
+		fr            *FlowRegistry
+		shouldPanic   bool
+		newStateCalls int
+		retryUnlocked bool
+	)
 	wantState := struct{ ready bool }{ready: true}
 	defaults := newTestPriorityBandPolicyDefaults()
 	cfg, err := NewConfig(defaults, WithDefaultPriorityBand(&PriorityBandConfig{
 		FairnessPolicy: &fwkfcmocks.MockFairnessPolicy{
 			TypedNameV: fwkplugin.TypedName{Type: "fair", Name: "boom"},
 			NewStateFunc: func(context.Context) any {
+				newStateCalls++
+				if newStateCalls == 2 && fr.mu.TryLock() {
+					retryUnlocked = true
+					fr.mu.Unlock()
+				}
 				if shouldPanic {
 					panic("state boom")
 				}
@@ -72,8 +84,10 @@ func TestFlowRegistry_FairnessNewStateDynamicPanicRetriesOnRequest(t *testing.T)
 	}))
 	require.NoError(t, err)
 
+	clk := testclock.NewFakeClock(time.Unix(100, 0))
 	logs := &strings.Builder{}
-	fr := NewFlowRegistry(cfg, logutil.NewTestLoggerWithWriter(logs))
+	fr = NewFlowRegistry(cfg, logutil.NewTestLoggerWithWriter(logs), withClock(clk))
+	newStateCalls = 0 // Ignore band 0 startup initialization.
 
 	// Dynamic provisioning recovers, unlocks fr.mu, and does not publish a band with nil state.
 	shouldPanic = true
@@ -81,29 +95,48 @@ func TestFlowRegistry_FairnessNewStateDynamicPanicRetriesOnRequest(t *testing.T)
 	_, err = fr.PriorityBandAccessor(10)
 	require.ErrorIs(t, err, contracts.ErrPriorityBandNotFound)
 	assert.NotContains(t, fr.AllOrderedPriorityLevels(), 10)
-	assert.Contains(t, logs.String(), "Plugin panicked")
+	assert.Equal(t, 1, newStateCalls)
+	assert.Equal(t, 1, strings.Count(logs.String(), "Plugin panicked"))
 
-	// While NewState still panics, a request retries and gets a panic error without falling back to band 0.
+	// Requests within the backoff window return the cached panic error without re-calling NewState or logging.
 	key := flowcontrol.FlowKey{ID: "flow-a", Priority: 10}
 	called := false
+	for range 10 {
+		err = fr.WithConnection(key, func(contracts.ActiveFlowConnection) error {
+			called = true
+			return nil
+		})
+		require.Error(t, err)
+		assert.False(t, called)
+		assert.NotErrorIs(t, err, contracts.ErrPriorityBandNotFound)
+		assert.ErrorContains(t, err, "FairnessPolicy plugin boom/fair panicked")
+		assert.NotContains(t, err.Error(), "state boom")
+	}
+	assert.Equal(t, 1, newStateCalls)
+	assert.Equal(t, 1, strings.Count(logs.String(), "Plugin panicked"))
+
+	// Once backoff expires, the next request retries outside fr.mu and suppresses the duplicate stack log.
+	clk.Step(bandInitRetryInterval)
 	err = fr.WithConnection(key, func(contracts.ActiveFlowConnection) error {
 		called = true
 		return nil
 	})
 	require.Error(t, err)
-	assert.False(t, called)
-	assert.NotErrorIs(t, err, contracts.ErrPriorityBandNotFound)
-	assert.ErrorContains(t, err, "FairnessPolicy plugin boom/fair panicked")
-	assert.NotContains(t, err.Error(), "state boom")
+	assert.Equal(t, 2, newStateCalls)
+	assert.True(t, retryUnlocked, "request-path retry must invoke NewState outside fr.mu")
+	assert.Equal(t, 1, strings.Count(logs.String(), "Plugin panicked"))
+	assert.LessOrEqual(t, strings.Count(logs.String(), "Provisioning priority band from control plane"), 1)
 
-	// Once NewState recovers, the next request provisions the band with its state and proceeds.
+	// Once NewState recovers and backoff expires, the next request provisions the band and clears the episode.
 	shouldPanic = false
+	clk.Step(bandInitRetryInterval)
 	err = fr.WithConnection(key, func(contracts.ActiveFlowConnection) error {
 		called = true
 		return nil
 	})
 	require.NoError(t, err)
 	assert.True(t, called)
+	assert.Equal(t, 3, newStateCalls)
 	band, err := fr.PriorityBandAccessor(10)
 	require.NoError(t, err)
 	assert.Same(t, &wantState, band.PolicyState())
