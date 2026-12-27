@@ -39,7 +39,7 @@ import (
 
 func newScopedPublisher(syncer fwkdl.CrossReplicaSyncer, scope string) (*Publisher, string) {
 	p := NewPublisher(syncer, twoBands(), scope, "pool", time.Hour, time.Second, clock.RealClock{})
-	return p, priorityBandDemandStateKeyPrefix + scope
+	return p, PriorityBandDemandStateKeyPrefix + scope
 }
 
 func publishes(key, outcome string) float64 {

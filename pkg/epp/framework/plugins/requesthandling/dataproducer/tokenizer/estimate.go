@@ -580,9 +580,9 @@ func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCo
 			p.nonCalibratable = true
 		}
 	}
-	p.Grow(len(tools) + chatTextBytes(chat.Messages))
+	p.Grow(len(tools) + chatTextBytes(chat.Messages()))
 	p.WriteBytes(tools)
-	return b.appendChatMessages(p, nil, chat.Messages, meta)
+	return b.appendChatMessages(p, nil, chat.Messages(), meta)
 }
 
 // chatTextBytes sums the plain-text bytes appendChatMessages writes. It reads
@@ -838,7 +838,7 @@ func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesReques
 			p.nonCalibratable = true
 		}
 	}
-	return b.appendResponsesInput(p, nil, r.Input)
+	return b.appendResponsesInput(p, nil, r.Input())
 }
 
 // appendResponsesInput flattens the Responses Input field: a plain string, or

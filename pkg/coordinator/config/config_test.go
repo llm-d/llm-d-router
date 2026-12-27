@@ -71,6 +71,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"pipeline.worker_protocol", cfg.Pipeline.WorkerProtocol, "http"},
 		{"pipeline.worker_format", cfg.Pipeline.WorkerFormat, WorkerFormatPassthrough},
 		{"pipeline.max_step_reruns", cfg.Pipeline.MaxStepReruns, 0},
+		{"pipeline.decode_header_timeout", cfg.Pipeline.DecodeHeaderTimeout, time.Duration(0)},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -394,6 +395,12 @@ func TestLoadEnvOverride(t *testing.T) {
 			envKey: "COORDINATOR_PIPELINE_MAX_STEP_RERUNS",
 			envVal: "2",
 			check:  func(c *Config) (any, any) { return c.Pipeline.MaxStepReruns, 2 },
+		},
+		{
+			name:   "decode_header_timeout",
+			envKey: "COORDINATOR_PIPELINE_DECODE_HEADER_TIMEOUT",
+			envVal: "20s",
+			check:  func(c *Config) (any, any) { return c.Pipeline.DecodeHeaderTimeout, 20 * time.Second },
 		},
 		{
 			name:   "metrics certificate path",

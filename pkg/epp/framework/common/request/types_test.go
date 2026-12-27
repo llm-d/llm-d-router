@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
@@ -1050,6 +1052,51 @@ func TestPayloadMap_MarshalEdgeCases(t *testing.T) {
 
 	_, err = PayloadMap{"a": json.RawMessage("")}.Marshal()
 	require.Error(t, err)
+}
+
+func TestResponsesRequestRawInputConcurrentRead(t *testing.T) {
+	r := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`[{"role":"user","n":1}]`))
+	want := []any{map[string]any{"role": "user", "n": 1.0}}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff(want, r.Input()); diff != "" {
+				t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestChatCompletionsRequestLazyMessagesConcurrentRead(t *testing.T) {
+	loads := 0
+	r := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message {
+		loads++
+		return []Message{{Role: "user"}}
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff([]Message{{Role: "user"}}, r.Messages()); diff != "" {
+				t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+	if loads != 1 {
+		t.Errorf("load ran %d times, want 1", loads)
+	}
+}
+
+func TestLazyValuesReplacedBySetters(t *testing.T) {
+	chat := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message { return []Message{{Role: "lazy"}} })
+	if diff := cmp.Diff([]Message{{Role: "set"}}, chat.WithMessages([]Message{{Role: "set"}}).Messages()); diff != "" {
+		t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+	}
+	responses := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`"lazy"`))
+	if diff := cmp.Diff("set", responses.WithInput("set").Input()); diff != "" {
+		t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func TestResponsesRequestHasTools(t *testing.T) {
