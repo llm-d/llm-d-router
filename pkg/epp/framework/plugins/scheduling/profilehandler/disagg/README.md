@@ -141,7 +141,7 @@ vLLM does not load KV through its KV connector for a request that asks for promp
 | `promptTokens` | `int` | No | `0` | Minimum prompt token count required before disaggregation is considered. Prompts shorter than this never disaggregate. `0` disables this gate. |
 | `prefixMatchInfoProducerName` | `string` | No | `approx-prefix-cache-producer` | Prefix-cache producer instance whose `PrefixCacheMatchInfo` the decider reads. A named producer other than the default must be present in the configuration. |
 | `prefillBusyTokens` | `int` | No | `0` | Tokens in flight at which the picked prefill endpoint counts as busy, so that the decode endpoint prefills the request. `0` disables this check. |
-| `decodeKVCacheUtilThreshold` | `float` | No | `0` | KV cache utilization of the decode endpoint, between 0 and 1, from which the prefill stays on a busy prefill endpoint. `0` sets no limit. |
+| `decodeKVCacheUtilThreshold` | `float` | No | `0` | KV cache utilization of the decode endpoint, between 0 and 1, from which the prefill stays on a busy prefill endpoint. Needs `prefillBusyTokens`. `0` sets no limit. |
 | `inFlightLoadProducerName` | `string` | No | `inflight-load-producer` | In-flight load producer instance whose `InFlightLoad` is compared with `prefillBusyTokens`. |
 
 ##### Example

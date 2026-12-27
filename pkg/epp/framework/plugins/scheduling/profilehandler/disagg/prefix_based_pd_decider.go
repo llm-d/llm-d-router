@@ -64,7 +64,7 @@ type PrefixBasedPDDeciderConfig struct {
 
 	// DecodeKVCacheUtilThreshold keeps the prefill on a busy prefill endpoint
 	// when the decode endpoint's KV cache utilization is at or above this
-	// fraction. Zero sets no limit.
+	// fraction. It needs PrefillBusyTokens. Zero sets no limit.
 	DecodeKVCacheUtilThreshold float64 `json:"decodeKVCacheUtilThreshold,omitempty"`
 
 	// InFlightLoadProducerName selects the in-flight load producer whose
@@ -88,6 +88,10 @@ func (p PrefixBasedPDDeciderConfig) validate() error {
 
 	if p.DecodeKVCacheUtilThreshold < 0 || p.DecodeKVCacheUtilThreshold > 1 {
 		return errors.New("decodeKVCacheUtilThreshold parameter of prefix disaggregation decider must be between 0 and 1")
+	}
+
+	if p.DecodeKVCacheUtilThreshold > 0 && p.PrefillBusyTokens == 0 {
+		return errors.New("decodeKVCacheUtilThreshold parameter of prefix disaggregation decider needs prefillBusyTokens")
 	}
 
 	return nil

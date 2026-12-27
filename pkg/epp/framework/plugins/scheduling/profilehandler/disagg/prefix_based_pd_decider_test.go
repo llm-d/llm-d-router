@@ -226,23 +226,28 @@ func TestPrefixBasedPDDeciderConfigValidation(t *testing.T) {
 			expectErr: true,
 		},
 		{
-			name:      "negative prefillBusyTokens is invalid",
+			name:      "negative_prefill_busy_tokens",
 			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, PrefillBusyTokens: -1},
 			expectErr: true,
 		},
 		{
-			name:      "decodeKVCacheUtilThreshold of 1 is valid",
-			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, DecodeKVCacheUtilThreshold: 1},
+			name:      "decode_kv_cache_util_threshold_of_1",
+			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, PrefillBusyTokens: 1, DecodeKVCacheUtilThreshold: 1},
 			expectErr: false,
 		},
 		{
-			name:      "decodeKVCacheUtilThreshold above 1 is invalid",
-			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, DecodeKVCacheUtilThreshold: 80},
+			name:      "decode_kv_cache_util_threshold_without_prefill_busy_tokens",
+			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, DecodeKVCacheUtilThreshold: 0.9},
 			expectErr: true,
 		},
 		{
-			name:      "negative decodeKVCacheUtilThreshold is invalid",
-			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, DecodeKVCacheUtilThreshold: -0.1},
+			name:      "decode_kv_cache_util_threshold_above_1",
+			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, PrefillBusyTokens: 1, DecodeKVCacheUtilThreshold: 80},
+			expectErr: true,
+		},
+		{
+			name:      "negative_decode_kv_cache_util_threshold",
+			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, PrefillBusyTokens: 1, DecodeKVCacheUtilThreshold: -0.1},
 			expectErr: true,
 		},
 	}
@@ -405,13 +410,13 @@ func TestPrefixBasedPDDecider_AcceptPrefillPick(t *testing.T) {
 		accept   bool
 	}{
 		{name: "off", config: PrefixBasedPDDeciderConfig{NonCachedTokens: 4}, load: inFlight(1 << 20), accept: true},
-		{name: "below the threshold", config: on, load: inFlight(999), accept: true},
-		{name: "at the threshold", config: on, load: inFlight(1000), accept: false},
-		{name: "full decode cache, no limit", config: on, load: inFlight(1000), decodeKV: 1, accept: false},
-		{name: "decode cache below the limit", config: limited, load: inFlight(1000), decodeKV: 0.79, accept: false},
-		{name: "decode cache at the limit", config: limited, load: inFlight(1000), decodeKV: 0.8, accept: true},
-		{name: "no load on the prefill endpoint", config: on, accept: true},
-		{name: "unexpected load type", config: on, load: &notPrefixCacheMatchInfo{}, accept: true},
+		{name: "below_the_threshold", config: on, load: inFlight(999), accept: true},
+		{name: "at_the_threshold", config: on, load: inFlight(1000), accept: false},
+		{name: "full_decode_cache_without_a_limit", config: on, load: inFlight(1000), decodeKV: 1, accept: false},
+		{name: "decode_cache_below_the_limit", config: limited, load: inFlight(1000), decodeKV: 0.79, accept: false},
+		{name: "decode_cache_at_the_limit", config: limited, load: inFlight(1000), decodeKV: 0.8, accept: true},
+		{name: "no_load_on_the_prefill_endpoint", config: on, accept: true},
+		{name: "unexpected_load_type", config: on, load: &notPrefixCacheMatchInfo{}, accept: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -423,7 +428,7 @@ func TestPrefixBasedPDDecider_AcceptPrefillPick(t *testing.T) {
 				prefill.Put(attrconcurrency.InFlightLoadDataKey, tt.load)
 			}
 
-			assert.Equal(t, tt.accept, decider.acceptPrefillPick(utils.NewTestContext(t), decode, prefill))
+			assert.Equal(t, tt.accept, decider.acceptPrefillPick(t.Context(), decode, prefill))
 		})
 	}
 }

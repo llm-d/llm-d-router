@@ -27,6 +27,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -48,7 +49,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/loadaware"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
-	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
 const (
@@ -375,12 +375,12 @@ func TestPDSchedule_BusyPrefillEndpoint(t *testing.T) {
 		decodeKV   float64
 		wantRemote []bool
 	}{
-		{"decode endpoint has room", 0.5, []bool{true, true, true, false, false}},
-		{"decode endpoint is full", 0.9, []bool{true, true, true, true, true}},
+		{"decode_endpoint_has_room", 0.5, []bool{true, true, true, false, false}},
+		{"decode_endpoint_is_full", 0.9, []bool{true, true, true, true, true}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			plugin, err := inflightload.InFlightLoadProducerFactory(inflightload.InFlightLoadProducerType, nil, testutils.NewTestHandle(ctx))
+			plugin, err := inflightload.InFlightLoadProducerFactory(inflightload.InFlightLoadProducerType, nil, fwkplugin.NewEppHandle(ctx, nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())))
 			require.NoError(t, err)
 			producer := plugin.(*inflightload.InFlightLoadProducer)
 			newEndpoint := func(role string, kvUsage float64) fwksched.Endpoint {

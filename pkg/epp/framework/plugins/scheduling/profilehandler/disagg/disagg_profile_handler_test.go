@@ -775,8 +775,8 @@ func TestHandler_PD_BusyPrefillPickServesDecodeOnly(t *testing.T) {
 		deciderPlugin
 	}{
 		{"prefix", prefixDecider},
-		{"nixl health", nixlHealth},
-		{"kv compat", newKVCompatDecider(t, prefixDecider, KVCompatPDDeciderParameters{})},
+		{"nixl_health", nixlHealth},
+		{"kv_compat", newKVCompatDecider(t, prefixDecider, KVCompatPDDeciderParameters{})},
 	} {
 		for _, tt := range []struct {
 			name          string
@@ -784,10 +784,10 @@ func TestHandler_PD_BusyPrefillPickServesDecodeOnly(t *testing.T) {
 			wantPath      string
 		}{
 			{"busy", 1000, metricsutil.DisaggPathDecodeOnly},
-			{"not busy", 999, metricsutil.DisaggPathPrefillDecode},
+			{"not_busy", 999, metricsutil.DisaggPathPrefillDecode},
 		} {
-			t.Run(decider.name+" "+tt.name, func(t *testing.T) {
-				ctx := utils.NewTestContext(t)
+			t.Run(decider.name+"_"+tt.name, func(t *testing.T) {
+				ctx := t.Context()
 				req := completionsRequest(testLongPrompt)
 				h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "", decider.deciderPlugin, nil)
 				results := map[string]*scheduling.ProfileRunResult{defaultDecodeProfile: makeProfileRunResult("decode")}
