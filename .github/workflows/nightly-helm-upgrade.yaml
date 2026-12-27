@@ -35,20 +35,25 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Versions match Dockerfile.builder, which is where the script runs
-      # locally. The runner image carries Helm 3, which renders the chart
-      # differently.
+      # The script runs locally in the builder container, so the pins come from
+      # Dockerfile.builder. The runner image carries Helm 3, which renders the
+      # chart differently.
       - name: Install kind and Helm
         shell: bash
-        env:
-          KIND_VERSION: v0.33.0
-          HELM_VERSION: v4.3.2
         run: |
           set -euo pipefail
+          KIND_VERSION="$(sed -n 's/^ARG KIND_VERSION=//p' Dockerfile.builder)"
+          HELM_VERSION="$(sed -n 's/^ARG HELM_VERSION=//p' Dockerfile.builder)"
+          test -n "${KIND_VERSION}" && test -n "${HELM_VERSION}"
           mkdir -p "${RUNNER_TEMP}/bin"
           cd "${RUNNER_TEMP}/bin"
-          curl -sSfL -o kind \
+          curl -sSfLO \
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          curl -sSfLO \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64.sha256sum"
+          sha256sum -c kind-linux-amd64.sha256sum
+          mv kind-linux-amd64 kind
+          rm kind-linux-amd64.sha256sum
           chmod +x kind
           curl -sSfLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
           curl -sSfLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz.sha256sum"
@@ -65,6 +70,7 @@ jobs:
           kubectl version --client
 
       - name: Create the kind cluster
+        id: create-cluster
         shell: bash
         run: kind create cluster --name helm-upgrade --wait 120s
 
@@ -100,10 +106,10 @@ jobs:
         env:
           K8S_CONTEXT: kind-helm-upgrade
           MODE: ${{ matrix.mode }}
-          EPP_IMAGE: ghcr.io/llm-d/llm-d-router-endpoint-picker:dev
+          EPP_IMAGE: ${{ matrix.mode == 'upgrade' && 'ghcr.io/llm-d/llm-d-router-endpoint-picker:dev' || '' }}
         run: test/scripts/test-helm-upgrade-rollback.sh
 
       - name: Delete the kind cluster
-        if: always()
+        if: ${{ always() && steps.create-cluster.outcome != 'skipped' }}
         shell: bash
         run: kind delete cluster --name helm-upgrade
