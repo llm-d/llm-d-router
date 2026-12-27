@@ -76,6 +76,28 @@ The plugin accepts JSON parameters decoding to the following fields:
 - `dynamicBudget` (`bool`): Divide each endpoint's request capacity across the live EPP replicas and compare the share against this replica's own in-flight requests. See [Dynamic budget](#dynamic-budget). (Default: `false`)
 - `budgetOversubscription` (`float64`): Multiplier on each replica's share when `dynamicBudget` is set. Must be > 0. (Default: `1.0`)
 - `expectedReplicas` (`int`): Replica count `dynamicBudget` divides by before the cross-replica syncer reports one. Must be >= 0; `0` keeps the full capacity until a count is known. (Default: `0`)
+- `countQueuedRequestsOf` (`string`): Another EPP deployment, as `namespace/name`, whose queued requests count toward this detector's saturation. See [Requests queued in another EPP](#requests-queued-in-another-epp). Rejected in `tokens` mode and with `dynamicBudget`. (Default: unset)
+
+## Requests queued in another EPP
+
+In a deployment that uses the coordinator with one EPP per role, the prefill EPP can hold requests back when decode is full. It reads the decode load through a cross-replica syncer. A request that waits in a flow control queue of the decode EPP is not on a decode endpoint yet, so the prefill EPP does not see it.
+
+This matters when the decode EPP holds requests back while decode is below the limit that the prefill EPP applies, for example because KV cache memory is full. The prefill EPP then keeps admitting requests, and the queue in the decode EPP grows. Each request in it has finished prefill and keeps its KV blocks on the prefill endpoint.
+
+`countQueuedRequestsOf` adds the requests queued in the decode EPP, and the ones it dispatched and has not placed yet, to the request count of the decode detector in the prefill EPP:
+
+```yaml
+- type: concurrency-detector
+  name: decode-concurrency
+  parameters:
+    maxConcurrency: 20
+    countQueuedRequestsOf: default/llm-decode
+```
+
+- **Name.** The value is the `<namespace>/<name>` under which the decode EPP [publishes its band demand](../../../../../flowcontrol/README.md#publishing-priority-band-demand): its InferencePool in most deployments. With a wrong name the count stays zero. `llm_d_epp_flow_control_peer_queued_requests` reports the count per priority band, with the name in `inference_pool`.
+- **Both EPPs publish.** Both set `flowControl.crossReplica` to a syncer that reaches the replicas of both. The count is as old as the last sync.
+- **Priority bands.** The count covers the bands that the prefill EPP has.
+- **Another EPP only.** An EPP that names its own deployment logs an error and ignores the option. Its replicas would count each other's queues and stop dispatching.
 
 ## Dynamic budget
 

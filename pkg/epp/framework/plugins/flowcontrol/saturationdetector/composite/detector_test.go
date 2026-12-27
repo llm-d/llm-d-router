@@ -323,6 +323,41 @@ func TestPeerDemandReachesStageScopedChildren(t *testing.T) {
 		"a peer's dispatched request counts against the child's capacity")
 }
 
+type waitingRequests uint64
+
+func (n waitingRequests) WaitingRequests() (uint64, bool) { return uint64(n), true }
+
+func TestDeploymentDemandReachesTheChildThatNamesIt(t *testing.T) {
+	handle := newHandle(t)
+	for name, params := range map[string]string{
+		"prefill-concurrency": `{"maxConcurrency":4}`,
+		"decode-concurrency":  `{"maxConcurrency":4,"countQueuedRequestsOf":"ns/decode"}`,
+		"decode-hybrid":       `{"concurrencyMode":"hybrid","maxConcurrency":8,"countQueuedRequestsOf":"ns/decode"}`,
+		"encode-concurrency":  `{"maxConcurrency":4,"countQueuedRequestsOf":"ns/encode"}`,
+	} {
+		c, err := concurrency.ConcurrencyDetectorFactory(name, fwkplugin.StrictDecoder([]byte(params)), handle)
+		require.NoError(t, err)
+		handle.AddPlugin(name, c)
+	}
+	p, err := MaxSaturationDetectorFactory("admission-split", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["prefill-concurrency","decode-concurrency","decode-hybrid","encode-concurrency"]}`)), handle)
+	require.NoError(t, err)
+
+	consumer, ok := p.(flowcontrol.DeploymentDemandConsumer)
+	require.True(t, ok, "flow control must see a deployment demand consumer through the composite")
+	assert.Equal(t, []string{"ns/decode", "ns/encode"}, consumer.DemandDeployments())
+	consumer.SetDeploymentDemand("ns/decode", waitingRequests(2))
+
+	endpoints := []datalayer.Endpoint{datalayer.NewEndpoint(&datalayer.EndpointMetadata{
+		ID: types.NamespacedName{Name: "e0", Namespace: "ns"},
+	}, nil)}
+	for name, want := range map[string]float64{
+		"prefill-concurrency": 0, "decode-concurrency": 0.5, "decode-hybrid": 0.25, "encode-concurrency": 0,
+	} {
+		assert.InDelta(t, want, handle.Plugin(name).(flowcontrol.SaturationDetector).Saturation(t.Context(), endpoints), 1e-9, name)
+	}
+}
+
 func TestReservationsBoundSaturation(t *testing.T) {
 	t.Parallel()
 

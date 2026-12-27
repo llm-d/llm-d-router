@@ -60,6 +60,7 @@ type Publisher struct {
 	clock          clock.WithTicker
 	failureLog     rate.Sometimes
 
+	registry    bandOccupancy
 	view        *peerDemandView
 	dispatching *Dispatching
 	// exporter exports the state summed over the replicas; nil in tests of the sources alone.
@@ -81,6 +82,7 @@ func NewPublisher(
 	demand := newPriorityBandDemandSource(registry, scope, dispatching)
 	snapshot := newPriorityBandSnapshotSource(registry, scope, recentWaitTotals, clk.Now)
 	p := newPublisher(syncer, []*crossReplicaSource{demand, snapshot}, interval, publishTimeout, clk)
+	p.registry = registry
 	p.dispatching = dispatching
 	p.view = newPeerDemandView(syncer, demand, registry, scope, p.interval, clk)
 	demand.afterPublish = p.view.refresh
@@ -98,6 +100,21 @@ func (p *Publisher) Dispatching() *Dispatching {
 // publish.
 func (p *Publisher) PeerDemand() flowcontrol.PeerDemand {
 	return p.view
+}
+
+// DeploymentDemand returns a view of the requests waiting in the EPP deployment that publishes band demand under
+// scope, refreshed on each publish cycle. It covers the priority bands of this replica's registry. It must be called
+// before Run, and scope must not be the publisher's own.
+func (p *Publisher) DeploymentDemand(scope string) flowcontrol.DeploymentDemand {
+	source := newPriorityBandDemandSource(p.registry, scope, nil)
+	// A syncer reads a key only where a value is published. This replica holds no requests for the deployment, so it
+	// publishes zero, which changes no sum.
+	source.spec.Read = func(string) fwkdl.Cloneable { return &bandDemand{} }
+	view := newPeerDemandView(p.syncer, source, p.registry, scope, p.interval, p.clock)
+	source.afterPublish = view.refresh
+	p.sources = append(p.sources, source)
+	metrics.InitCrossReplicaPublishMetrics(string(source.spec.StateKey))
+	return view
 }
 
 // recentWaitTotals reads this process's waits of the requests dispatched and of the requests that

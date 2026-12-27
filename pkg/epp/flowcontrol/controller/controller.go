@@ -245,6 +245,18 @@ func NewFlowController(
 		if detectorReadsPeers {
 			detector.SetPeerDemand(publisher.PeerDemand())
 		}
+		if consumer, ok := fc.saturationDetector.(flowcontrol.DeploymentDemandConsumer); ok {
+			for _, deployment := range consumer.DemandDeployments() {
+				if deployment == cr.Scope {
+					// Replicas that count each other's queues as load would all stop dispatching.
+					fc.logger.Error(errors.New("the deployment is this EPP's own"),
+						"The saturation detector does not count the requests waiting in the deployment.",
+						"detector", fc.saturationDetector.TypedName(), "deployment", deployment)
+					continue
+				}
+				consumer.SetDeploymentDemand(deployment, publisher.DeploymentDemand(deployment))
+			}
+		}
 		fc.startPublisher = func() {
 			if fc.parentCtx.Err() != nil {
 				return
@@ -265,6 +277,11 @@ func NewFlowController(
 		if _, ok := fc.saturationDetector.(flowcontrol.PeerDemandConsumer); ok {
 			fc.logger.Info("The saturation detector reads peer demand, but flowControl.crossReplica is not set; "+
 				"it acts on local state alone.", "detector", fc.saturationDetector.TypedName())
+		}
+		if consumer, ok := fc.saturationDetector.(flowcontrol.DeploymentDemandConsumer); ok && len(consumer.DemandDeployments()) > 0 {
+			fc.logger.Info("The saturation detector counts requests waiting in other EPP deployments, but "+
+				"flowControl.crossReplica is not set; it counts none.",
+				"detector", fc.saturationDetector.TypedName(), "deployments", consumer.DemandDeployments())
 		}
 	}
 

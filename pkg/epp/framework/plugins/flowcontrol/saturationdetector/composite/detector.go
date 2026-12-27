@@ -146,6 +146,7 @@ var (
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
+	_ flowcontrol.DeploymentDemandConsumer   = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
 	_ flowcontrol.RequiredStagesDetector     = &detector{}
 	_ flowcontrol.MetricsStalenessReporter   = &detector{}
@@ -271,6 +272,30 @@ func (d *detector) SetPeerDemand(peers flowcontrol.PeerDemand) {
 	for _, child := range d.children {
 		if consumer, ok := child.(flowcontrol.PeerDemandConsumer); ok {
 			consumer.SetPeerDemand(peers)
+		}
+	}
+}
+
+// DemandDeployments returns the deployments whose waiting requests a child counts, each once.
+func (d *detector) DemandDeployments() []string {
+	var deployments []string
+	for _, child := range d.children {
+		if consumer, ok := child.(flowcontrol.DeploymentDemandConsumer); ok {
+			for _, deployment := range consumer.DemandDeployments() {
+				if !slices.Contains(deployments, deployment) {
+					deployments = append(deployments, deployment)
+				}
+			}
+		}
+	}
+	return deployments
+}
+
+// SetDeploymentDemand forwards the view of a deployment to every child that counts its waiting requests.
+func (d *detector) SetDeploymentDemand(deployment string, demand flowcontrol.DeploymentDemand) {
+	for _, child := range d.children {
+		if consumer, ok := child.(flowcontrol.DeploymentDemandConsumer); ok && slices.Contains(consumer.DemandDeployments(), deployment) {
+			consumer.SetDeploymentDemand(deployment, demand)
 		}
 	}
 }

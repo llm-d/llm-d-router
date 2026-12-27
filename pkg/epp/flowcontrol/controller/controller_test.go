@@ -2065,6 +2065,61 @@ func TestNewFlowController_GivesPeerDemandToAConsumingDetector(t *testing.T) {
 	require.Same(t, fromPolicy, fromDetector, "the policy and the detector read one view")
 }
 
+// deploymentDemandDetector is a saturation detector that counts the requests waiting in other EPP deployments.
+type deploymentDemandDetector struct {
+	flowcontrol.SaturationDetector
+	deployments []string
+	got         map[string]flowcontrol.DeploymentDemand
+}
+
+func (d *deploymentDemandDetector) DemandDeployments() []string { return d.deployments }
+
+func (d *deploymentDemandDetector) SetDeploymentDemand(deployment string, demand flowcontrol.DeploymentDemand) {
+	d.got[deployment] = demand
+}
+
+func (d *deploymentDemandDetector) TypedName() plugin.TypedName {
+	return plugin.TypedName{Type: "deployment-demand-detector", Name: "deployment-demand-detector"}
+}
+
+func TestNewFlowController_GivesDeploymentDemandToAConsumingDetector(t *testing.T) {
+	t.Parallel()
+	newDetector := func(t *testing.T, crossReplica CrossReplicaConfig) *deploymentDemandDetector {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		detector := &deploymentDemandDetector{SaturationDetector: &mockSaturationDetector{},
+			deployments: []string{"ns/decode", "ns/prefill"}, got: map[string]flowcontrol.DeploymentDemand{}}
+		NewFlowController(ctx, "prefill", &Config{DefaultRequestTTL: time.Minute}, Deps{
+			Registry: &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{
+				AllOrderedPriorityLevelsFunc: func() []int { return []int{5} },
+			}},
+			SaturationDetector:  detector,
+			EndpointCandidates:  &mocks.MockEndpointCandidates{},
+			UsageLimitPolicy:    usagelimits.DefaultPolicy(),
+			BandSelectionPolicy: bandselection.DefaultPolicy(),
+			ProcessorFactory:    (&mockProcessorFactory{processor: &mockProcessor{}}).new,
+			CrossReplica:        crossReplica,
+		})
+		return detector
+	}
+
+	t.Run("with a syncer", func(t *testing.T) {
+		t.Parallel()
+		detector := newDetector(t, CrossReplicaConfig{
+			Syncer: &setRecordingSyncer{sets: make(chan string, 1)}, SyncInterval: time.Millisecond, Scope: "ns/prefill"})
+		require.Contains(t, detector.got, "ns/decode")
+		require.NotContains(t, detector.got, "ns/prefill", "replicas that count each other's queues would all stop dispatching")
+		require.Eventually(t, func() bool {
+			waiting, ok := detector.got["ns/decode"].WaitingRequests()
+			return ok && waiting == 0
+		}, time.Second, time.Millisecond, "the publisher refreshes the view")
+	})
+	t.Run("without a syncer", func(t *testing.T) {
+		t.Parallel()
+		require.Empty(t, newDetector(t, CrossReplicaConfig{Scope: "ns/prefill"}).got)
+	})
+}
+
 func TestNewFlowController_NoPeerDemandWithoutCrossReplica(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())

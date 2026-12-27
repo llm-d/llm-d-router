@@ -75,6 +75,7 @@ var (
 	_ flowcontrol.DispatchReservationTracker = &detector{}
 	_ flowcontrol.EndpointCapacityReporter   = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
+	_ flowcontrol.DeploymentDemandConsumer   = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
 )
 
@@ -89,6 +90,7 @@ type detector struct {
 	dispatchReservations         sync.Map
 	pendingDispatches            atomic.Int64
 	peers                        atomic.Pointer[peerSource]
+	queuedElsewhere              atomic.Pointer[deploymentSource]
 	handle                       fwkplugin.Handle
 	// warnedConfigFallback records that the built-in-default fallback has already been
 	// logged, so the warning is emitted once per detector.
@@ -103,6 +105,8 @@ type detector struct {
 }
 
 type peerSource struct{ flowcontrol.PeerDemand }
+
+type deploymentSource struct{ flowcontrol.DeploymentDemand }
 
 // newDetector creates a new instance of the Concurrency Detector.
 func newDetector(name string, cfg config, logger logr.Logger) *detector {
@@ -120,7 +124,8 @@ func newDetector(name string, cfg config, logger logr.Logger) *detector {
 		"failOpen", !cfg.failClosed,
 		"endpointOverrides", len(cfg.endpointOverrides),
 		"engineCapacityExtractorName", cfg.engineCapacityExtractorName,
-		"dynamicBudget", cfg.dynamicBudget)
+		"dynamicBudget", cfg.dynamicBudget,
+		"countQueuedRequestsOf", cfg.countQueuedRequestsOf)
 
 	if cfg.headroom > 1.0 {
 		pluginLogger.Info("Unusually high headroom configured; verify value is a fraction, not a percentage",
@@ -314,6 +319,25 @@ func (d *detector) SetPeerDemand(peers flowcontrol.PeerDemand) {
 	d.peers.Store(&peerSource{peers})
 }
 
+// DemandDeployments implements flowcontrol.DeploymentDemandConsumer.
+func (d *detector) DemandDeployments() []string {
+	if d.config.countQueuedRequestsOf == "" {
+		return nil
+	}
+	return []string{d.config.countQueuedRequestsOf}
+}
+
+// SetDeploymentDemand implements flowcontrol.DeploymentDemandConsumer. Requests that wait in the deployment count as
+// pending dispatches: they will take capacity on these endpoints, and no endpoint shows them until the deployment
+// places them.
+func (d *detector) SetDeploymentDemand(_ string, demand flowcontrol.DeploymentDemand) {
+	if demand == nil {
+		d.queuedElsewhere.Store(nil)
+		return
+	}
+	d.queuedElsewhere.Store(&deploymentSource{demand})
+}
+
 // inFlightLoadIsLocal reports whether the in-flight load producer opted out of cross-replica sync. Its counts then
 // hold no request a peer placed, so a request a peer has not placed yet does not count either.
 func (d *detector) inFlightLoadIsLocal() bool {
@@ -440,6 +464,11 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		if dispatching, ok := peers.DispatchingRequests(); ok {
 			// Any count at or above capacity saturates the pool, so the bound changes no decision.
 			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
+		}
+	}
+	if deployment := d.queuedElsewhere.Load(); deployment != nil {
+		if waiting, ok := deployment.WaitingRequests(); ok {
+			pendingDispatches += int64(min(waiting, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
 		}
 	}
 

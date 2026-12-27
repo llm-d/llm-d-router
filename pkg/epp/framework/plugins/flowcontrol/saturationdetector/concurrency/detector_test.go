@@ -161,6 +161,25 @@ func TestConcurrencyDetectorFactory(t *testing.T) {
 			configJSON: []byte(`{"concurrencyMode": "tokens", "dynamicBudget": true}`),
 			wantError:  true,
 		},
+		{
+			name:       "queued requests of another deployment",
+			configJSON: []byte(`{"countQueuedRequestsOf": "ns/decode"}`),
+		},
+		{
+			name:       "queued requests of a deployment without a namespace",
+			configJSON: []byte(`{"countQueuedRequestsOf": "decode"}`),
+			wantError:  true,
+		},
+		{
+			name:       "queued requests rejected in tokens mode",
+			configJSON: []byte(`{"concurrencyMode": "tokens", "countQueuedRequestsOf": "ns/decode"}`),
+			wantError:  true,
+		},
+		{
+			name:       "queued requests rejected with a dynamic budget",
+			configJSON: []byte(`{"dynamicBudget": true, "countQueuedRequestsOf": "ns/decode"}`),
+			wantError:  true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -552,6 +571,52 @@ func TestDetector_NilPeerViewClearsThePeers(t *testing.T) {
 	d.SetPeerDemand(&fakePeers{dispatching: 3, current: true})
 	d.SetPeerDemand(nil)
 	require.InDelta(t, 2.0/8, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
+}
+
+type fakeDeployment struct {
+	waiting uint64
+	current bool
+}
+
+func (f fakeDeployment) WaitingRequests() (uint64, bool) { return f.waiting, f.current }
+
+func TestDetector_CountQueuedRequestsOf(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		params string
+		demand flowcontrol.DeploymentDemand
+		want   float64
+	}{
+		{name: "waiting_requests_count", params: `{"maxConcurrency":8,"countQueuedRequestsOf":"ns/decode"}`,
+			demand: fakeDeployment{waiting: 3, current: true}, want: 6.0 / 8},
+		{name: "hybrid_counts_them_in_the_request_ratio",
+			params: `{"concurrencyMode":"hybrid","maxConcurrency":8,"countQueuedRequestsOf":"ns/decode"}`,
+			demand: fakeDeployment{waiting: 3, current: true}, want: 6.0 / 8},
+		{name: "no_current_view", params: `{"maxConcurrency":8,"countQueuedRequestsOf":"ns/decode"}`,
+			demand: fakeDeployment{waiting: 3}, want: 3.0 / 8},
+		{name: "count_above_capacity_saturates_without_overflowing",
+			params: `{"maxConcurrency":8,"countQueuedRequestsOf":"ns/decode"}`,
+			demand: fakeDeployment{waiting: math.MaxUint64, current: true}, want: 11.0 / 8},
+		{name: "cleared_view", params: `{"maxConcurrency":8,"countQueuedRequestsOf":"ns/decode"}`, want: 3.0 / 8},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, err := ConcurrencyDetectorFactory("test", fwkplugin.StrictDecoder([]byte(tc.params)), fwkplugin.NewEppHandle(t.Context(), nil))
+			require.NoError(t, err)
+			d := p.(*detector)
+			require.Equal(t, []string{"ns/decode"}, d.DemandDeployments())
+			reg := newLocalRegistry()
+			reg.update(fullEndpointName("decode-0"), func(l *attrconcurrency.InFlightLoad) { l.Requests = 2 })
+			d.ReserveDispatch("pending")
+			d.SetDeploymentDemand("ns/decode", tc.demand)
+			require.InDelta(t, tc.want, d.Saturation(t.Context(), []datalayer.Endpoint{newFakeEndpoint(reg, "decode-0")}), 1e-6)
+		})
+	}
+
+	require.Empty(t, newDetectorWithLocalReservations(modeRequests).DemandDeployments(), "off by default")
 }
 
 func TestDetector_LocalInFlightLoadIgnoresPeerDispatches(t *testing.T) {

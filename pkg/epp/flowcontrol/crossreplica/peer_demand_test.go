@@ -253,3 +253,65 @@ func TestPublisher_BoundsTheReadAfterPublish(t *testing.T) {
 		assert.Equal(t, []string{key0, key100, bands}, syncer.setKeys(), "the publish itself is unaffected")
 	})
 }
+
+// sharedDemandSyncer sums the values that every replica published under a key, as the syncers do across replicas.
+type sharedDemandSyncer struct {
+	*fakeDemandSyncer
+	replica string
+	store   map[string]map[string]*bandDemand
+}
+
+func (s *sharedDemandSyncer) Set(_ context.Context, spec fwkdl.CrossReplicaSpec, id string) error {
+	key := string(spec.StateKey) + ":" + id
+	if s.store[key] == nil {
+		s.store[key] = map[string]*bandDemand{}
+	}
+	s.store[key][s.replica] = spec.Read(id).(*bandDemand)
+	return nil
+}
+
+func (s *sharedDemandSyncer) Get(_ context.Context, spec fwkdl.CrossReplicaSpec, id string) (any, bool, error) {
+	values := []any{spec.Read(id)}
+	for replica, v := range s.store[string(spec.StateKey)+":"+id] {
+		if replica != s.replica {
+			values = append(values, v)
+		}
+	}
+	return spec.Aggregate(values), true, nil
+}
+
+func TestDeploymentDemand_ReadsTheOtherDeploymentOnly(t *testing.T) {
+	t.Parallel()
+	store := map[string]map[string]*bandDemand{}
+	clk := clocktesting.NewFakeClock(time.Unix(0, 0))
+	publisher := func(replica, scope string, registry bandOccupancy) *Publisher {
+		p := NewPublisher(&sharedDemandSyncer{newFakeDemandSyncer(), replica, store}, registry, scope, scope,
+			20*time.Millisecond, time.Second, clk)
+		p.sources = p.sources[:1] // the band snapshot has another type
+		return p
+	}
+	// Each replica holds the three queued requests of band 100 that twoBands sets.
+	prefillA, prefillB := publisher("prefill-a", "ns/prefill", twoBands()), publisher("prefill-b", "ns/prefill", twoBands())
+	decodeA, decodeB := publisher("decode-a", "ns/decode", twoBands()), publisher("decode-b", "ns/decode", twoBands())
+	decodeB.Dispatching().Add("dispatched", 0)
+	demand := prefillA.DeploymentDemand("ns/decode")
+
+	_, ok := demand.WaitingRequests()
+	assert.False(t, ok, "no view before the first refresh")
+
+	for _, p := range []*Publisher{decodeA, decodeB, prefillB, prefillA} {
+		p.publishAll(context.Background())
+	}
+	waiting, ok := demand.WaitingRequests()
+	assert.True(t, ok)
+	assert.Equal(t, uint64(7), waiting, "three queued requests on each decode replica and one dispatched")
+
+	require.NoError(t, decodeA.view.refresh(context.Background()))
+	queued, ok := decodeA.PeerDemand().QueuedRequests(100)
+	assert.True(t, ok)
+	assert.Equal(t, uint64(3), queued, "a deployment that reads the demand adds nothing to it")
+
+	clk.Step(peerDemandMaxAgeIntervals*20*time.Millisecond + time.Millisecond)
+	_, ok = demand.WaitingRequests()
+	assert.False(t, ok, "older than the max age")
+}
