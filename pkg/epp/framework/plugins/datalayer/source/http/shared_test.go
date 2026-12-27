@@ -107,7 +107,21 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-func newSharedDS(cl Client, ttl time.Duration) (*HTTPDataSource[int], *fakeClock) {
+// useFakeClock makes s read clock. The sweep timer runs on real time and never
+// sees an entry of clock expire, so it is stopped when the test ends.
+func useFakeClock(t *testing.T, s *sharedScrape, clock *fakeClock) {
+	s.now = clock.Now
+	t.Cleanup(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		clear(s.entries)
+		if s.sweepTimer != nil {
+			s.sweepTimer.Stop()
+		}
+	})
+}
+
+func newSharedDS(t *testing.T, cl Client, ttl time.Duration) (*HTTPDataSource[int], *fakeClock) {
 	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
 	ds := &HTTPDataSource[int]{
 		typedName: fwkplugin.TypedName{Type: "shared-test", Name: "shared-test"},
@@ -119,7 +133,7 @@ func newSharedDS(cl Client, ttl time.Duration) (*HTTPDataSource[int], *fakeClock
 	}
 	if ttl > 0 {
 		ds.shared = newSharedScrape(ttl)
-		ds.shared.now = clock.Now
+		useFakeClock(t, ds.shared, clock)
 	}
 	return ds, clock
 }
@@ -144,7 +158,7 @@ const sharedTestURL = "http://10.0.0.1:9080/v1/loads?format=prometheus"
 
 func TestSharedScrape_DisabledFetchesEveryEndpoint(t *testing.T) {
 	cl := newCountingClient()
-	ds, _ := newSharedDS(cl, 0)
+	ds, _ := newSharedDS(t, cl, 0)
 	for _, ep := range rankEndpoints("10.0.0.1:9080", 8) {
 		_, err := ds.Poll(context.Background(), ep)
 		require.NoError(t, err)
@@ -154,7 +168,7 @@ func TestSharedScrape_DisabledFetchesEveryEndpoint(t *testing.T) {
 
 func TestSharedScrape_ReusesResultWithinTTL(t *testing.T) {
 	cl := newCountingClient()
-	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+	ds, clock := newSharedDS(t, cl, 500*time.Millisecond)
 
 	for _, ep := range rankEndpoints("10.0.0.1:9080", 8) {
 		got, err := ds.Poll(context.Background(), ep)
@@ -173,7 +187,7 @@ func TestSharedScrape_ReusesResultWithinTTL(t *testing.T) {
 
 func TestSharedScrape_RefetchesAfterTTL(t *testing.T) {
 	cl := newCountingClient()
-	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+	ds, clock := newSharedDS(t, cl, 500*time.Millisecond)
 	ep := rankEndpoints("10.0.0.1:9080", 1)[0]
 
 	got, err := ds.Poll(context.Background(), ep)
@@ -217,7 +231,7 @@ func (c clockedClient) Get(ctx context.Context, target *url.URL, ep Addressable,
 
 func TestSharedScrape_KeepsFetchTime(t *testing.T) {
 	cl := newCountingClient()
-	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+	ds, clock := newSharedDS(t, cl, 500*time.Millisecond)
 	rec := &inputRecorder[int]{}
 	require.NoError(t, ds.AppendExtractor(rec))
 	eps := rankEndpoints("10.0.0.1:9080", 2)
@@ -242,7 +256,7 @@ func TestSharedScrape_KeepsFetchTime(t *testing.T) {
 
 func TestSharedScrape_KeepsEarliestFetchTimeOfPaths(t *testing.T) {
 	cl := newCountingClient()
-	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+	ds, clock := newSharedDS(t, cl, 500*time.Millisecond)
 	ds.pathsLabel = "metricsPaths"
 	ds.merge = func(parts []any, _ []string) any { return parts[0] }
 	rec := &inputRecorder[int]{}
@@ -293,7 +307,7 @@ func TestSharedScrape_FilterFallbackKeepsFetchTime(t *testing.T) {
 				WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
 				WithRetryUnfilteredOnEmpty(requiredOf("need", "also")),
 			)
-			ds.shared.now = clock.Now
+			useFakeClock(t, ds.shared, clock)
 			rec := &inputRecorder[map[string]int]{}
 			require.NoError(t, ds.AppendExtractor(rec))
 			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
@@ -308,7 +322,7 @@ func TestSharedScrape_FilterFallbackKeepsFetchTime(t *testing.T) {
 
 func TestSharedScrape_SharesErrorsAndRecovers(t *testing.T) {
 	cl := newCountingClient()
-	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+	ds, clock := newSharedDS(t, cl, 500*time.Millisecond)
 	eps := rankEndpoints("10.0.0.1:9080", 8)
 
 	_, err := ds.Poll(context.Background(), eps[0])
@@ -342,7 +356,7 @@ func TestSharedScrape_CoalescesConcurrentMisses(t *testing.T) {
 		cl := newCountingClient()
 		cl.gate = make(chan struct{})
 		cl.entered = make(chan struct{}, 8)
-		ds, _ := newSharedDS(cl, 500*time.Millisecond)
+		ds, _ := newSharedDS(t, cl, 500*time.Millisecond)
 		eps := rankEndpoints("10.0.0.1:9080", 8)
 
 		var wg sync.WaitGroup
@@ -374,7 +388,7 @@ func TestSharedScrape_CancelledLeaderDoesNotFailWaiters(t *testing.T) {
 		cl := newCountingClient()
 		cl.gate = make(chan struct{})
 		cl.entered = make(chan struct{}, 1)
-		ds, _ := newSharedDS(cl, 500*time.Millisecond)
+		ds, _ := newSharedDS(t, cl, 500*time.Millisecond)
 		eps := rankEndpoints("10.0.0.1:9080", 2)
 
 		leaderCtx, cancelLeader := context.WithCancel(t.Context())
@@ -408,7 +422,7 @@ func TestSharedScrape_CancelledLeaderDoesNotFailWaiters(t *testing.T) {
 // not read a cached result or start a fetch.
 func TestSharedScrape_CancelledCallerSkipsCacheAndFetch(t *testing.T) {
 	cl := newCountingClient()
-	ds, _ := newSharedDS(cl, 500*time.Millisecond)
+	ds, _ := newSharedDS(t, cl, 500*time.Millisecond)
 	eps := rankEndpoints("10.0.0.1:9080", 2)
 
 	_, err := ds.Poll(t.Context(), eps[0])
@@ -427,7 +441,7 @@ func TestSharedScrape_CancelledCallerSkipsCacheAndFetch(t *testing.T) {
 // server that is no longer polled.
 func TestSharedScrape_SweepsExpiredEntries(t *testing.T) {
 	cl := newCountingClient()
-	ds, clock := newSharedDS(cl, 100*time.Millisecond)
+	ds, clock := newSharedDS(t, cl, 100*time.Millisecond)
 
 	_, err := ds.Poll(context.Background(), rankEndpoints("10.0.0.1:9080", 1)[0])
 	require.NoError(t, err)
@@ -445,7 +459,7 @@ func TestSharedScrape_SweepsExpiredEntries(t *testing.T) {
 func TestSharedScrape_SweepTimerDropsExpiredEntries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cl := newCountingClient()
-		ds, _ := newSharedDS(cl, 100*time.Millisecond)
+		ds, _ := newSharedDS(t, cl, 100*time.Millisecond)
 		ds.shared.now = time.Now
 
 		_, err := ds.Poll(t.Context(), rankEndpoints("10.0.0.1:9080", 1)[0])
@@ -464,7 +478,7 @@ func TestSharedScrape_SweepTimerDropsExpiredEntries(t *testing.T) {
 // A result stored soon after the sweep that emptied the cache is dropped too.
 func TestSharedScrape_DropsEntryStoredRightAfterSweep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ds, _ := newSharedDS(newCountingClient(), 100*time.Millisecond)
+		ds, _ := newSharedDS(t, newCountingClient(), 100*time.Millisecond)
 		ds.shared.now = time.Now
 		ep := rankEndpoints("10.0.0.1:9080", 1)[0]
 		for range 2 {
@@ -481,7 +495,7 @@ func TestSharedScrape_DropsEntryStoredRightAfterSweep(t *testing.T) {
 func TestSlotSharedScrape_SweepTimerReschedulesWhileEntriesRemain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cl := newCountingClient()
-		ds, _ := newSlotDS(cl)
+		ds, _ := newSlotDS(t, cl)
 		ds.shared.now = time.Now
 
 		slot := fwkdl.ScrapeSlot{Index: 0, End: time.Now().Add(2 * time.Second)}
@@ -516,9 +530,9 @@ func TestSharedScrape_SweepTimerDropsResultOfDetachedFetch(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cl := newCountingClient()
 				cl.gate = make(chan struct{})
-				ds, _ := newSharedDS(cl, tc.ttl)
+				ds, _ := newSharedDS(t, cl, tc.ttl)
 				if tc.ttl == 0 {
-					ds, _ = newSlotDS(cl)
+					ds, _ = newSlotDS(t, cl)
 				}
 				ds.shared.now = time.Now
 
@@ -549,7 +563,7 @@ func TestSharedScrape_SweepTimerDropsResultOfDetachedFetch(t *testing.T) {
 // leaves one timer.
 func TestSlotSharedScrape_OneSweepTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ds, _ := newSlotDS(newCountingClient())
+		ds, _ := newSlotDS(t, newCountingClient())
 		var hold atomic.Bool
 		var clockReads atomic.Int32
 		release := make(chan struct{})
@@ -583,7 +597,7 @@ func TestSlotSharedScrape_OneSweepTimer(t *testing.T) {
 // A cache hit in a slot allocates nothing, and a Fresh poll does not look in the
 // cache.
 func TestSlotSharedScrape_CacheReads(t *testing.T) {
-	ds, clock := newSlotDS(newCountingClient())
+	ds, clock := newSlotDS(t, newCountingClient())
 	var clockReads atomic.Int32
 	ds.shared.now = func() time.Time {
 		clockReads.Add(1)
@@ -606,10 +620,10 @@ func TestSlotSharedScrape_CacheReads(t *testing.T) {
 }
 
 // newSlotDS returns a source that shares scrapes per slot.
-func newSlotDS(cl Client) (*HTTPDataSource[int], *fakeClock) {
-	ds, clock := newSharedDS(cl, 0)
+func newSlotDS(t *testing.T, cl Client) (*HTTPDataSource[int], *fakeClock) {
+	ds, clock := newSharedDS(t, cl, 0)
 	ds.shared = newSharedScrape(0)
-	ds.shared.now = clock.Now
+	useFakeClock(t, ds.shared, clock)
 	return ds, clock
 }
 
@@ -650,7 +664,7 @@ func TestSlotSharedScrape_SharesWithinSlot(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cl := newCountingClient()
-			ds, clock := newSlotDS(cl)
+			ds, clock := newSlotDS(t, cl)
 			epoch := clock.Now()
 			for i, p := range tc.polls {
 				cl.err = nil
@@ -669,7 +683,7 @@ func TestSlotSharedScrape_SharesWithinSlot(t *testing.T) {
 
 func TestSlotSharedScrape_PollWithoutSlotIsNotShared(t *testing.T) {
 	cl := newCountingClient()
-	ds, _ := newSlotDS(cl)
+	ds, _ := newSlotDS(t, cl)
 	for i, ep := range rankEndpoints("10.0.0.1:9080", 3) {
 		got, at, err := ds.poll(t.Context(), ep)
 		require.NoError(t, err)
@@ -702,7 +716,7 @@ func TestSlotSharedScrape_SlowFetch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cl := &slotGateClient{gates: []chan struct{}{make(chan struct{}), make(chan struct{}), make(chan struct{})}}
 		close(cl.gates[2])
-		ds, clock := newSlotDS(cl)
+		ds, clock := newSlotDS(t, cl)
 		slots := []fwkdl.ScrapeSlot{
 			{Index: 0, End: clock.Now().Add(100 * time.Millisecond)},
 			{Index: 1, End: clock.Now().Add(200 * time.Millisecond)},
