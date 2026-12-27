@@ -88,17 +88,19 @@ the batch.
 | 5 | `lora_id` | int or nil | no | LoRA adapter ID. |
 | 6 | `medium` | string or nil | no | Tier that holds the blocks; nil means `gpu`. |
 | 7 | `lora_name` | string or nil | no | Replaces `<model>` in the request keys of these blocks. |
-| 8 | `extra_keys` | array or nil | no | Per block, nil or vLLM's extra keys (multimodal hashes, cache salt). |
-| 9 | `group_idx` | int or nil | no | KV-cache group; MUST NOT be negative. |
+| 8 | `extra_keys` | array or nil | no | Per block, nil or vLLM's extra keys: the LoRA name, one `[hash, offset]` pair per multimodal item, the cache salt. |
+| 9 | `group_idx` | int or nil | no | KV-cache group; MUST NOT be negative. The EPP skips the group's stores until one names its kind. |
 | 10 | `kv_cache_spec_kind` | string or nil | no | The group's cache kind, such as `full_attention`. The EPP remembers it per pod and group; [Prefix index admission](../pkg/kvevents/engineadapter/README.md#prefix-index-admission) lists the kinds it indexes. |
 | 11 | `kv_cache_spec_sliding_window` | int or nil | no | The group's window, in tokens. |
 | 12 | `locality` | string or nil | no | Not read. |
 | 13 | `ownership` | string or nil | no | Not read. |
 | 14 | `session_id` | string or nil | no | Read by the in-flight load producer. |
+| 15 | `lookahead_token_ids` | array or nil | no | Per block, an array of the tokens after the block that its hash covers. |
 
 `token_ids` MUST be empty or hold `block_size` tokens for each hash in
-`block_hashes`. Only a sliding-window store may list fewer hashes: those of the
-blocks still inside the window.
+`block_hashes`. Only two kinds of store may list fewer hashes: `sliding_window`
+those of the blocks still inside the window, and `mamba` the one block that
+holds the saved state.
 
 ### BlockRemoved
 
@@ -147,13 +149,25 @@ its hashes already map to.
 sets each tier's weight. The default weights name `gpu`, `cpu`, `cpu_pinned`,
 `storage`, `disk`, `shared_storage`, `external` and `object_store`.
 
-The EPP sets each pod's key format from that pod's events. The vLLM adapter
-reads no lookahead field: it skips vLLM's `lookahead_token_ids`, so every block
-in this format is keyed by its own tokens. A translator MUST take the key format
-from the engine's events and MUST NOT infer it from a speculative-decoding flag:
-under EAGLE, SGLang keys pages by token pairs unless the model's cache tree has
-a `state` family. Pages keyed with the next token have no form in this format;
-SGLang's format (`engineType: sglang`) carries them as token pairs.
+A cache salt is a bare string in the extra keys of a prompt's first block. A
+publisher that sends salts SHOULD set `group_idx` and `kv_cache_spec_kind`. In a
+text-only event without `group_idx`, the EPP reads the string as a multimodal
+hash, and if its `blockSizeTokens` is smaller than `block_size`, a salted prompt
+matches only its first block.
+
+The EPP sets each pod's key format from that pod's events. Without
+`lookahead_token_ids`, a block is keyed by its own tokens. vLLM with EAGLE or MTP
+hashes each block over the next token as well and reports that token per block,
+and the EPP then keys the blocks by token pairs. Each block MUST list exactly one
+token: the first token of the next block, and for the last block the token after
+it. The EPP skips a store that lists more, and one without `token_ids` that lists
+any.
+
+A translator MUST take the key format from the engine's events and MUST NOT infer
+it from a speculative-decoding flag: under EAGLE, SGLang keys pages by token pairs
+unless the model's cache tree has a `state` family. Such pages belong in SGLang's
+format (`engineType: sglang`): from this one the EPP would count a page too many
+for a prompt that is one token longer than a whole number of pages.
 
 ## Declarations per engine
 
@@ -161,7 +175,7 @@ The EPP reads the fields in the last column and skips the others.
 
 | Declaration | vLLM | SGLang | The EPP reads |
 |-------------|------|--------|---------------|
-| Key format | `lookahead_token_ids`: per block, the tokens after the block that its hash covers | `token_ids` as `[token, next]` pairs | SGLang's pairs, as a lookahead token |
+| Key format | `lookahead_token_ids`: per block, the tokens after the block that its hash covers | `token_ids` as `[token, next]` pairs | both, as the token after the last block |
 | Tier | `medium`: `GPU`, `CPU` or `STORAGE`; `locality`: `LOCAL` or `REMOTE` | `medium`: `GPU`, `CPU_PINNED`, `DISK` or `EXTERNAL` | `medium`, lowercased |
 | KV group | `group_idx`, `kv_cache_spec_kind`, `kv_cache_spec_sliding_window` | none | all three; a store without `group_idx` is indexed without a kind check |
 | Owner | `ownership` | `ownership`, and an `/owner/<digest>` suffix on the topic | none; the SGLang adapter strips the suffix from the model |
@@ -183,11 +197,12 @@ fields it does not list.
   two elements, an event that is neither an array nor a map, a map without
   `type`, a known event that lacks a required field or holds a field of the
   wrong type, or a negative `group_idx`.
-- Some decodable stores are skipped: one whose `parent_block_hash` the EPP
-  cannot resolve, one with `lora_id` and no `lora_name`, and a grouped store
-  whose kind the EPP does not index or whose tokens do not fill its blocks.
-  `llm_d_epp_kv_cache_events_stores_skipped_total` counts most of these by
-  `reason`.
+- Some decodable stores are skipped and counted by `reason` in
+  `llm_d_epp_kv_cache_events_stores_skipped_total`: one whose
+  `parent_block_hash` the EPP cannot resolve, one without `token_ids` whose
+  blocks the EPP does not know, one with `lora_id` and no `lora_name`, one with
+  `lookahead_token_ids` the EPP cannot use, and a grouped store whose kind the
+  EPP does not index or whose tokens do not fill its blocks.
 
 ## Testing a translator
 
