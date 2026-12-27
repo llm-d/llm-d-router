@@ -26,3 +26,6 @@ distinguish unreported fields from reported zero values.
 - **`load-snapshot-source`** (Data Layer, Alpha): Subscribes to per-endpoint
   push streams (SGLang ZMQ PUB `LoadStat`) and exposes the latest frame via a
   lock-free `DynamicAttribute`.
+- **`orca-load-source`** (Data Layer, Alpha): Reads the load that vLLM reports in
+  the headers of its responses. Fills `RunningReqs`, `WaitingReqs` and
+  `KVCacheUsage`.

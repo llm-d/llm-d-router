@@ -1,0 +1,284 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package orcaload reads the load that a model server reports in the headers of
+// its responses, in the ORCA text format.
+package orcaload
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrloadsnapshot "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/loadsnapshot"
+	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+)
+
+const (
+	// PluginType is the type of the plugin that reads load reports from
+	// response headers.
+	PluginType = "orca-load-source"
+
+	// formatHeader asks the model server for a report and names its format.
+	formatHeader = "endpoint-load-metrics-format"
+	// reportHeader carries the report on the response.
+	reportHeader = "endpoint-load-metrics"
+	textFormat   = "TEXT"
+
+	defaultStalenessTTL = 3 * time.Second
+)
+
+// Config configures orca-load-source.
+type Config struct {
+	// StalenessTTL sets the freshness lease stamped onto each LoadSnapshot.
+	// Default: 3s.
+	StalenessTTL *metav1.Duration `json:"stalenessTTL,omitempty"`
+
+	// PodLabelSelector optionally restricts the reports to endpoints whose
+	// labels match this Kubernetes label selector. Empty matches all endpoints.
+	PodLabelSelector string `json:"podLabelSelector,omitempty"`
+
+	// SyncCrossReplicaState shares the reports with the other EPP replicas when
+	// dataLayer.crossReplica configures a syncer. Default: true.
+	SyncCrossReplicaState *bool `json:"syncCrossReplicaState,omitempty"`
+}
+
+var (
+	_ fwkdl.Registrant              = (*Source)(nil)
+	_ fwkdl.EndpointExtractor       = (*Source)(nil)
+	_ fwkdl.CrossReplicaContributor = (*Source)(nil)
+	_ fwkdl.CrossReplicaImporter    = (*Source)(nil)
+	_ fwkplugin.ProducerPlugin      = (*Source)(nil)
+	_ fwkrh.PreRequest              = (*Source)(nil)
+	_ fwkrh.ResponseHeaderProcessor = (*Source)(nil)
+)
+
+// Source asks each endpoint it matches for a load report with every request
+// and publishes the latest one, its own or a peer's, as the endpoint's
+// LoadSnapshot.
+type Source struct {
+	typedName fwkplugin.TypedName
+	ttl       time.Duration
+	selector  labels.Selector
+	dataKey   fwkplugin.DataKey
+	slot      *fwkdl.Slot[*fwkdl.DynamicAttribute]
+
+	// share is whether the reports go to the other replicas. publisher names this run
+	// of the source to them, and started is when it began.
+	share     bool
+	publisher string
+	started   time.Time
+
+	mu sync.Mutex // serializes changes of loads
+	// loads holds the *endpointLoad of each matching endpoint by its ID.
+	loads sync.Map
+}
+
+type endpointLoad struct {
+	endpoint fwkdl.Endpoint
+	// gone is set when the source stops following the endpoint.
+	gone atomic.Bool
+	// latest is the newest report of all replicas, and own the newest one that this
+	// replica read. published is own as the peers get it.
+	latest, own atomic.Pointer[attrloadsnapshot.LoadSnapshot]
+	published   atomic.Pointer[sharedReports]
+
+	importMu sync.Mutex
+	// imported holds sharedReport.Read of the last report from each peer.
+	imported map[string]time.Duration
+}
+
+// offer stores snapshot unless a newer one is there.
+func offer(latest *atomic.Pointer[attrloadsnapshot.LoadSnapshot], snapshot *attrloadsnapshot.LoadSnapshot) {
+	for {
+		cur := latest.Load()
+		if cur != nil && snapshot.ObservedAt.Before(cur.ObservedAt) {
+			return
+		}
+		if latest.CompareAndSwap(cur, snapshot) {
+			return
+		}
+	}
+}
+
+// Factory constructs an orca-load-source plugin instance.
+func Factory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	var cfg Config
+	if rawParameters != nil {
+		if err := rawParameters.Decode(&cfg); err != nil {
+			return nil, fmt.Errorf("failed to parse parameters for plugin %q: %w", name, err)
+		}
+	}
+	src, err := NewSource(name, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("invalid parameters for plugin %q: %w", name, err)
+	}
+	return src, nil
+}
+
+// NewSource returns a Source with cfg.
+func NewSource(name string, cfg Config) (*Source, error) {
+	if name == "" {
+		name = PluginType
+	}
+	ttl := defaultStalenessTTL
+	if cfg.StalenessTTL != nil {
+		if cfg.StalenessTTL.Duration <= 0 {
+			return nil, fmt.Errorf("stalenessTTL must be > 0, got %v", cfg.StalenessTTL.Duration)
+		}
+		ttl = cfg.StalenessTTL.Duration
+	}
+	selector := labels.Everything()
+	if cfg.PodLabelSelector != "" {
+		var err error
+		if selector, err = labels.Parse(cfg.PodLabelSelector); err != nil {
+			return nil, fmt.Errorf("invalid podLabelSelector %q: %w", cfg.PodLabelSelector, err)
+		}
+	}
+	dataKey := attrloadsnapshot.LoadSnapshotDataKey.WithNonEmptyProducerName(name)
+	return &Source{
+		typedName: fwkplugin.TypedName{Type: PluginType, Name: name},
+		ttl:       ttl,
+		selector:  selector,
+		dataKey:   dataKey,
+		slot:      fwkdl.NewSlot[*fwkdl.DynamicAttribute](dataKey),
+		share:     cfg.SyncCrossReplicaState == nil || *cfg.SyncCrossReplicaState,
+		publisher: uuid.NewString(),
+		started:   time.Now(),
+	}, nil
+}
+
+// TypedName implements fwkplugin.Plugin.
+func (s *Source) TypedName() fwkplugin.TypedName { return s.typedName }
+
+// Produces declares the LoadSnapshot attribute attached to matching endpoints.
+func (s *Source) Produces() map[fwkplugin.DataKey]any {
+	return map[fwkplugin.DataKey]any{s.dataKey: attrloadsnapshot.LoadSnapshot{}}
+}
+
+// RegisterDependencies registers this source as an extractor of
+// endpoint-notification-source, so it follows the endpoints without an explicit
+// dataLayer.sources entry.
+func (s *Source) RegisterDependencies(r fwkdl.Registrar) error {
+	return r.Register(fwkdl.PendingRegistration{
+		Owner:      s.TypedName(),
+		SourceType: sourcenotifications.EndpointNotificationSourceType,
+		Extractor:  s,
+		DefaultSource: sourcenotifications.NewEndpointDataSource(
+			sourcenotifications.EndpointNotificationSourceType,
+			sourcenotifications.EndpointNotificationSourceType,
+		),
+	})
+}
+
+// Extract attaches the LoadSnapshot attribute to a matching endpoint and forgets
+// the reports of one that is gone or stopped matching. A delayed delete does not
+// touch a new endpoint with the same ID.
+func (s *Source) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
+	if event.Endpoint == nil || event.Endpoint.GetMetadata() == nil {
+		return nil
+	}
+	md := event.Endpoint.GetMetadata()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, _ := s.load(md.ID)
+	matches := event.Type == fwkdl.EventAddOrUpdate && s.selector.Matches(labels.Set(md.Labels))
+	switch {
+	case matches:
+		if cur != nil && cur.endpoint == event.Endpoint {
+			return nil
+		}
+		next := &endpointLoad{endpoint: event.Endpoint, imported: make(map[string]time.Duration)}
+		s.slot.Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{Get: func() fwkdl.Cloneable {
+			snapshot := next.latest.Load()
+			if snapshot == nil || next.gone.Load() {
+				return nil
+			}
+			return snapshot
+		}})
+		s.loads.Store(md.ID, next)
+	case cur != nil && (event.Type == fwkdl.EventAddOrUpdate || cur.endpoint == event.Endpoint):
+		s.loads.Delete(md.ID)
+	default:
+		return nil
+	}
+	if cur != nil {
+		cur.gone.Store(true)
+	}
+	return nil
+}
+
+func (s *Source) load(id k8stypes.NamespacedName) (*endpointLoad, bool) {
+	v, ok := s.loads.Load(id)
+	if !ok {
+		return nil, false
+	}
+	return v.(*endpointLoad), true
+}
+
+// PreRequest asks the model server for a report. A client that asks for one
+// itself keeps its format.
+func (s *Source) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
+	if request == nil || request.Headers == nil || request.Headers[formatHeader] != "" || !s.targets(result) {
+		return nil
+	}
+	request.Headers[formatHeader] = textFormat
+	return nil
+}
+
+// targets reports whether the request goes to an endpoint this source follows.
+func (s *Source) targets(result *fwksched.SchedulingResult) bool {
+	endpoint := result.PrimaryEndpoint()
+	if endpoint == nil || endpoint.GetMetadata() == nil {
+		return false
+	}
+	_, ok := s.load(endpoint.GetMetadata().ID)
+	return ok
+}
+
+// ResponseHeader publishes the report of the endpoint that answered.
+func (s *Source) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, response *fwkrh.Response, endpoint *fwkdl.EndpointMetadata) {
+	if response == nil || endpoint == nil {
+		return
+	}
+	header := response.Headers[reportHeader]
+	if header == "" {
+		return
+	}
+	cur, ok := s.load(endpoint.ID)
+	if !ok {
+		return
+	}
+	snapshot, ok := parseReport(header)
+	if !ok {
+		return
+	}
+	snapshot.ObservedAt, snapshot.StalenessTTL = time.Now(), s.ttl
+	offer(&cur.latest, snapshot)
+	offer(&cur.own, snapshot)
+}
