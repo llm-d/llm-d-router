@@ -188,7 +188,8 @@ type ManagedQueue interface {
 	// Remove atomically finds and removes an item from the underlying queue using its handle.
 	Remove(handle flowcontrol.QueueItemHandle) (flowcontrol.QueueItemAccessor, error)
 
-	// Cleanup removes all items from the underlying queue that satisfy the predicate.
+	// Cleanup removes all items from the underlying queue that satisfy the predicate or that its OrderingPolicy
+	// panicked on.
 	Cleanup(predicate PredicateFunc) []flowcontrol.QueueItemAccessor
 
 	// Drain removes all items from the underlying queue.

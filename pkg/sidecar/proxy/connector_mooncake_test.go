@@ -419,7 +419,7 @@ func (fx *mooncakeEngineMapTest) sendStreaming(t *testing.T) int {
 			}`
 	r := withContextLogger(fx.proxy, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(streamingBody)))
 	rec := httptest.NewRecorder()
-	fx.proxy.handleMooncake(rec, r, fx.prefillHost, reqcommon.APITypeChatCompletions)
+	fx.proxy.handleMooncake(rec, r, fx.prefillHost, p2pRouting{}, reqcommon.APITypeChatCompletions)
 	return rec.Code
 }
 
@@ -429,7 +429,7 @@ func (fx *mooncakeEngineMapTest) send(t *testing.T) int {
 	t.Helper()
 	r := withContextLogger(fx.proxy, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(chatCompletionsRequestBody)))
 	rec := httptest.NewRecorder()
-	fx.proxy.handleMooncake(rec, r, fx.prefillHost, reqcommon.APITypeChatCompletions)
+	fx.proxy.handleMooncake(rec, r, fx.prefillHost, p2pRouting{}, reqcommon.APITypeChatCompletions)
 	return rec.Code
 }
 
@@ -500,7 +500,7 @@ func TestMooncakePrefillCachedTokens(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					s.handleMooncake(rec, withContextLogger(s, r), prefillHost, reqcommon.APITypeChatCompletions)
+					s.handleMooncake(rec, withContextLogger(s, r), prefillHost, p2pRouting{}, reqcommon.APITypeChatCompletions)
 				}()
 
 				first, second := prefillReady, decodeReady
@@ -806,7 +806,7 @@ func TestMooncakeBootstrapQueryFailureMarksPrefill(t *testing.T) {
 					require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
 				}
 				if clientGone {
-					require.Equal(t, routing.StageNone, rec.Header().Get(routing.FailedStageHeader))
+					require.Equal(t, routing.StageUnattributed, rec.Header().Get(routing.FailedStageHeader))
 					require.Equal(t, stageMetrics{}, delta)
 				} else {
 					require.Equal(t, routing.StagePrefill, rec.Header().Get(routing.FailedStageHeader))

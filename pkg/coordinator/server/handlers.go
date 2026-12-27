@@ -129,11 +129,18 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		}
 	}()
 
-	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
-	clientRequestID := requestID
-	requestIDReplaced := !reqcommon.ValidRequestID(requestID)
-	if requestIDReplaced {
-		requestID = uuid.New().String()
+	client := joinedRequest(r.Context())
+	var requestID, clientRequestID string
+	var requestIDReplaced bool
+	if client != nil {
+		requestID = client.requestID
+	} else {
+		requestID = r.Header.Get(reqcommon.RequestIDHeaderKey)
+		clientRequestID = requestID
+		requestIDReplaced = !reqcommon.ValidRequestID(requestID)
+		if requestIDReplaced {
+			requestID = uuid.New().String()
+		}
 	}
 
 	reqLog := serverLog.WithValues(reqcommon.RequestIDHeaderKey, requestID)
@@ -235,7 +242,12 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		}
 	}
 
-	headers := r.Header.Clone()
+	var headers http.Header
+	if client != nil {
+		headers = s.callbackHeaders(client, r.Header)
+	} else {
+		headers = r.Header.Clone()
+	}
 	pipeline.StripInternalHeaders(headers)
 	pipeline.StripHopByHopHeaders(headers)
 	// SGLang prefers this header over routed_dp_rank, so both use the same trust policy.
@@ -294,11 +306,20 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		logger.V(logutil.DEFAULT).Info("dropped client-supplied fields", "route", route, "fields", droppedFields)
 	}
 
-	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
-
 	viaLoopback = s.frontendProxy != nil && textRoute && !steps.HasMediaParts(reqCtx)
+	received := []any{"path", r.URL.Path, "model", model, "stream", stream}
+	frontendRequestID := requestID
+	// The vLLM frontend sends no x-request-id on its callbacks, so they cannot be joined.
+	if viaLoopback && s.loopback.Engine == config.LoopbackEngineSGLang {
+		correlationID, release := s.forwarded.add(ctx, reqCtx)
+		defer release()
+		frontendRequestID = correlationID
+		received = append(received, "correlationID", correlationID)
+	}
+	logger.V(logutil.DEFAULT).Info("received request", received...)
+
 	if viaLoopback {
-		s.forwardToFrontend(ctx, r, reqCtx)
+		s.forwardToFrontend(ctx, r, reqCtx, frontendRequestID)
 		if cw.transportErr != nil {
 			if ctx.Err() != nil {
 				return
@@ -425,9 +446,9 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 
 // classifyPipelineError maps a pipeline error to a client-facing status and
 // message. Invalid client input is 400. An upstream 4xx is forwarded with its
-// status and message (the request was the root cause). An upstream service
-// that no connection reached is 503. Any other upstream status, and every
-// other error, is a 502 gateway fault.
+// status and message (the request was the root cause). An upstream service that
+// cannot serve the request now (pipeline.ErrServiceUnavailable) is 503. Any other
+// upstream status, and every other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
 		return http.StatusBadRequest, reqcommon.WithRequestID("bad request", requestID)

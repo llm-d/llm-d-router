@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package enginecapacity declares the EngineCapacity attribute that carries
-// the concurrency limit the serving engine was configured with, for
+// the request limits the serving engine was configured with, for
 // capacity-aware routing plugins.
 package enginecapacity
 
@@ -34,15 +34,19 @@ const (
 // each endpoint.
 var EngineCapacityAttributeKey = plugin.NewDataKey("EngineCapacity", EngineCapacityExtractorType)
 
-// EngineCapacity carries the request concurrency limit the serving engine runs
-// with, parsed from the serving container's command line. A nil field means
-// the engine's command line did not set the limit.
+// EngineCapacity carries the request limits the serving engine runs with,
+// parsed from the serving container's command line. A nil field means the
+// engine's command line did not set the limit.
 type EngineCapacity struct {
 	// MaxNumSeqs is the engine-derived request capacity of the endpoint: the
 	// engine's --max-num-seqs, the maximum number of sequences one
 	// data-parallel engine runs concurrently, times the engines behind the
 	// endpoint's port when the endpoint carries every rank of that port.
 	MaxNumSeqs *int64
+	// MaxQueuedRequests is the number of requests that can wait on the
+	// endpoint before its engine rejects the next one. The package README
+	// lists the engine flags it comes from.
+	MaxQueuedRequests *int64
 }
 
 // Clone returns an independent copy of the EngineCapacity.

@@ -189,7 +189,6 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
 	opts := vllmwire.LegOptions{
 		RequestID:        "req-override-1",
 		CapSingleToken:   true,
-		Media:            vllmwire.MediaAll,
 		KVTransferParams: map[string]any{"do_remote_decode": true, "do_remote_prefill": false},
 	}
 
@@ -232,9 +231,7 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
 	assert.Equal(t, "img-1", decodedLeg.GetMedia()[0].GetUuid())
 
 	segAllocs := testing.AllocsPerRun(100, func() {
-		_, buildErr := scanned.FrameSegments(vllmwire.LegOptions{
-			Media: vllmwire.MediaAll,
-		})
+		_, buildErr := scanned.FrameSegments(vllmwire.LegOptions{})
 		if buildErr != nil {
 			t.Fatal(buildErr)
 		}
@@ -991,7 +988,7 @@ func TestVLLMGRPCP2PSourcePullAndSSRFStripping(t *testing.T) {
 	require.Len(t, calls[0].Request.GetMedia(), 1)
 	assert.Equal(t, []byte("src-pixels"), calls[0].Request.GetMedia()[0].GetRawBytes())
 
-	// Rejected source must be completely absent while MediaAll stays intact.
+	// Rejected source must be completely absent while all media stays intact.
 	assert.Equal(t, "s2", calls[1].Request.GetKv().GetCacheSalt())
 	assert.Nil(t, calls[1].Request.GetKv().GetKvTransferParams())
 	require.Len(t, calls[1].Request.GetMedia(), 1)

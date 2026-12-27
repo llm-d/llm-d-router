@@ -17,15 +17,14 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -54,6 +53,8 @@ type routerConfig struct {
 	// /debug/scheduling/recent. Zero history disables it.
 	decisionsHistory      int
 	decisionsTopEndpoints int
+	// schedulingCapture serves the scheduling capture endpoints.
+	schedulingCapture bool
 }
 
 // routerServerConfig holds the server keys that cmd/router adds to the
@@ -68,6 +69,11 @@ type routerServerConfig struct {
 	// Coordinator holds the server keys that config.Load reads.
 	Coordinator map[string]any `mapstructure:",remain"`
 }
+
+// defaultBackendIdleConnTimeout is below vLLM's default HTTP keep-alive timeout
+// (VLLM_HTTP_TIMEOUT_KEEP_ALIVE, 5s), so the router closes an idle connection
+// before the pod closes it under a request.
+const defaultBackendIdleConnTimeout = 4 * time.Second
 
 // backendConfig configures the transport from cmd/router to the worker pods.
 type backendConfig struct {
@@ -108,6 +114,7 @@ type eppConfig struct {
 	FairnessIDMetricLabelLimit       int           `mapstructure:"fairness_id_metric_label_limit"`
 	SchedulingDecisionsHistory       int           `mapstructure:"scheduling_decisions_history"`
 	SchedulingDecisionsTopEndpoints  int           `mapstructure:"scheduling_decisions_top_endpoints"`
+	EnableSchedulingCapture          bool          `mapstructure:"enable_scheduling_capture"`
 }
 
 type routerFile struct {
@@ -122,15 +129,11 @@ type routerFile struct {
 // keys load through config.Load, so they keep its defaults and COORDINATOR_*
 // environment overrides.
 func loadConfig(path string) (*routerConfig, error) {
-	coord, err := config.Load(path)
-	if err != nil {
-		return nil, err
-	}
-
 	v := viper.New()
 	v.SetConfigFile(path)
 	v.SetEnvPrefix("COORDINATOR")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	routerKeys := []string{"backend", "epp"}
 	// Unmarshal reads only keys viper knows about, and AutomaticEnv registers
 	// none, so a key with no default needs a binding for its env override.
 	for prefix, t := range map[string]reflect.Type{
@@ -141,13 +144,26 @@ func loadConfig(path string) (*routerConfig, error) {
 		for i := range t.NumField() {
 			if key := t.Field(i).Tag.Get("mapstructure"); !strings.HasPrefix(key, ",") {
 				_ = v.BindEnv(prefix + "." + key)
+				routerKeys = append(routerKeys, prefix+"."+key)
 			}
 		}
 	}
-	if err := v.ReadInConfig(); err != nil {
+	coord, err := config.Load(path, routerKeys...)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path) //#nosec G304 -- operator-configured path
+	if err != nil {
+		return nil, fmt.Errorf("reading config: %w", err)
+	}
+	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
 	if err := config.PrepareSections(v, "server", "backend", "epp"); err != nil {
+		return nil, err
+	}
+	// A misspelled backend or epp key fails here, any other in config.Load.
+	if err := config.CheckKeys(data, &routerFile{}); err != nil {
 		return nil, err
 	}
 	v.AutomaticEnv()
@@ -166,7 +182,7 @@ func loadConfig(path string) (*routerConfig, error) {
 		"backend.timeout":                         60 * time.Second,
 		"backend.max_idle_conns":                  1000,
 		"backend.max_idle_conns_per_host":         100,
-		"backend.idle_conn_timeout":               90 * time.Second,
+		"backend.idle_conn_timeout":               defaultBackendIdleConnTimeout,
 		"epp.refresh_metrics_interval":            def.RefreshMetricsInterval,
 		"epp.refresh_prometheus_metrics_interval": def.RefreshPrometheusMetricsInterval,
 		"epp.metrics_staleness_threshold":         def.MetricsStalenessThreshold,
@@ -178,19 +194,8 @@ func loadConfig(path string) (*routerConfig, error) {
 		v.SetDefault(key, value)
 	}
 	var file routerFile
-	// A misspelled backend or epp key fails here. Keys under server and
-	// pipeline are only as strict as config.Load.
-	if err := v.UnmarshalExact(&file); err != nil {
+	if err := v.Unmarshal(&file); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
-	}
-	// config.Load ignores unknown top-level keys, so a misspelled backend
-	// block would leave the pod transport on its defaults.
-	for _, key := range slices.Sorted(maps.Keys(file.Coordinator)) {
-		switch key {
-		case "log_level", "tracing", "pipeline":
-		default:
-			return nil, fmt.Errorf("unknown config key %q", key)
-		}
 	}
 
 	if err := file.Backend.validate(); err != nil {
@@ -229,6 +234,10 @@ func loadConfig(path string) (*routerConfig, error) {
 	if file.EPP.SchedulingDecisionsHistory > 0 && file.EPP.SchedulingDecisionsTopEndpoints < 1 {
 		return nil, fmt.Errorf("epp.scheduling_decisions_top_endpoints must be at least 1, got %d", file.EPP.SchedulingDecisionsTopEndpoints)
 	}
+	// The capture endpoints start and stop captures and serve request IDs.
+	if file.EPP.EnableSchedulingCapture && !file.Server.MetricsEndpointAuth {
+		return nil, errors.New("epp.enable_scheduling_capture requires server.metrics_endpoint_auth")
+	}
 
 	return &routerConfig{
 		coordinator:           coord,
@@ -237,6 +246,7 @@ func loadConfig(path string) (*routerConfig, error) {
 		engine:                eng,
 		decisionsHistory:      file.EPP.SchedulingDecisionsHistory,
 		decisionsTopEndpoints: file.EPP.SchedulingDecisionsTopEndpoints,
+		schedulingCapture:     file.EPP.EnableSchedulingCapture,
 	}, nil
 }
 
@@ -266,7 +276,7 @@ func (e eppConfig) engineConfig(def engine.Config) (engine.Config, error) {
 		cfg.EndpointSelector = selector
 	}
 	if e.EndpointTargetPorts != nil {
-		cfg.EndpointTargetPorts = e.EndpointTargetPorts
+		cfg.EndpointTargetPorts = engine.RemoveDuplicatePorts(e.EndpointTargetPorts)
 	}
 	cfg.DataParallelStartRankLabel = e.DataParallelStartRankLabel
 	cfg.DisableEndpointSubsetFilter = e.DisableEndpointSubsetFilter

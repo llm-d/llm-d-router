@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -50,6 +52,10 @@ const (
 	// metrics. Saturation is evaluated every dispatch cycle (~1ms), so the condition must be logged
 	// on a time budget, never per evaluation.
 	staleWarnInterval = 30 * time.Second
+
+	// queueCapCheckWindow is how long a check of the engine queue caps stays due once it starts (see
+	// queueCapCheckDue).
+	queueCapCheckWindow = 100 * time.Millisecond
 )
 
 // UtilizationDetectorFactory instantiates the detector plugin using the provided JSON parameters.
@@ -80,9 +86,10 @@ func UtilizationDetectorFactory(
 }
 
 var (
-	_ fwksched.Filter                = &Detector{}
-	_ flowcontrol.SaturationDetector = &Detector{}
-	_ fwkplugin.ConsumerPlugin       = &Detector{}
+	_ fwksched.Filter                      = &Detector{}
+	_ flowcontrol.SaturationDetector       = &Detector{}
+	_ flowcontrol.MetricsStalenessReporter = &Detector{}
+	_ fwkplugin.ConsumerPlugin             = &Detector{}
 )
 
 // Detector determines system saturation based on metrics of the given candidate pods.
@@ -104,6 +111,14 @@ type Detector struct {
 	// saturation at or above 1.0, for the unpartitioned pool, the prefill stage and the decode
 	// stage.
 	lastTermLogNanos [3]atomic.Int64
+
+	// lastQueueCapCheckNanos is the wall-clock time (UnixNano) at which the most recent check of the
+	// engine queue caps started.
+	lastQueueCapCheckNanos atomic.Int64
+
+	// loggedQueueCaps holds the engine queue caps logged by warnQueueCap. It has one entry for each
+	// distinct cap, so endpoint churn does not grow it.
+	loggedQueueCaps sync.Map
 }
 
 // NewDetector creates a new instance of the Utilization Detector.
@@ -140,11 +155,13 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 // scrape-lag compensation and the projected KV cache growth in Saturation and Filter, but the
 // detector still functions on scraped metrics alone when no inflight-load-producer is configured.
 // DeferredQueueSize is optional too: only engine configs with a deferredRequestsSpec publish it.
+// EngineCapacity is read by warnQueueCap when an engine-capacity-extractor is configured.
 func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Optional: map[fwkplugin.DataKey]any{
-			d.inFlightLoadDataKey:                attrconcurrency.InFlightLoad{},
-			attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0),
+			d.inFlightLoadDataKey:                         attrconcurrency.InFlightLoad{},
+			attrmetrics.DeferredQueueSizeDataKey:          attrmetrics.ScalarMetricValue(0),
+			attrenginecapacity.EngineCapacityAttributeKey: attrenginecapacity.EngineCapacity{},
 		},
 	}
 }
@@ -398,6 +415,37 @@ func queueLimit(threshold int, headroom float64) float64 {
 	return limit
 }
 
+// queueCapCheckDue reports whether Filter compares the engine queue caps with its limit now. A check
+// starts staleWarnInterval after the last one and stays due for queueCapCheckWindow, which covers
+// every profile of a request. The prefill and decode profiles share the detector, and if one call
+// used up the check, the profile that runs first would take nearly all of them.
+func (d *Detector) queueCapCheckDue(now time.Time) bool {
+	last := d.lastQueueCapCheckNanos.Load()
+	elapsed := now.UnixNano() - last
+	return elapsed < int64(queueCapCheckWindow) ||
+		elapsed >= int64(staleWarnInterval) && d.lastQueueCapCheckNanos.CompareAndSwap(last, now.UnixNano())
+}
+
+// warnQueueCap logs that the endpoint's engine rejects requests at a queue depth that Filter still
+// accepts. It logs once for each distinct cap.
+func (d *Detector) warnQueueCap(endpoint fwksched.Endpoint, qLimit float64) {
+	capacity, ok := datalayer.ReadAttribute[*attrenginecapacity.EngineCapacity](endpoint,
+		attrenginecapacity.EngineCapacityAttributeKey)
+	if !ok || capacity.MaxQueuedRequests == nil || float64(*capacity.MaxQueuedRequests) >= qLimit {
+		return
+	}
+	if _, logged := d.loggedQueueCaps.LoadOrStore(*capacity.MaxQueuedRequests, struct{}{}); logged {
+		return
+	}
+	d.logger.Info("Queue depth limit is above the engine's queue cap, so requests can go to an endpoint that rejects them; "+
+		"lower queueDepthThreshold or headroom, or raise the engine's cap",
+		"endpoint", endpoint.GetMetadata().GetNamespacedName().String(),
+		"engineQueueCap", *capacity.MaxQueuedRequests,
+		"queueDepthLimit", qLimit,
+		"queueDepthThreshold", d.config.QueueDepthThreshold,
+		"headroom", d.config.Headroom)
+}
+
 // Filter blocks traffic to specific pods that are physically saturated or exceeding their safety limits.
 //
 // It applies a relaxed limit (Threshold * (1 + Headroom)) to allow for scheduling flexibility and burst tolerance.
@@ -412,12 +460,19 @@ func (d *Detector) Filter(
 	qLimit := queueLimit(d.config.QueueDepthThreshold, d.config.Headroom)
 	kvLimit := min(1.0, d.config.KVCacheUtilThreshold*(1.0+d.config.Headroom))
 
+	now := time.Now()
+	if len(endpoints) > 0 && d.queueCapCheckDue(now) {
+		for _, endpoint := range endpoints {
+			d.warnQueueCap(endpoint, qLimit)
+		}
+	}
+
 	// Pre-allocate assuming most endpoints will pass the filter to minimize allocations.
 	filtered := make([]fwksched.Endpoint, 0, len(endpoints))
 
 	for _, endpoint := range endpoints {
 		podMetrics := endpoint.GetMetrics()
-		if podMetrics == nil || time.Since(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold {
+		if podMetrics == nil || now.Sub(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold {
 			continue
 		}
 

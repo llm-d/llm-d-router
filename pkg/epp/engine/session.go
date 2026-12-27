@@ -1174,7 +1174,18 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 			mixedCase = append(mixedCase, k)
 		}
 	}
-	remove := make([]string, 0, len(eppOwnedHeaderList))
+	var extraBuf [8]string
+	extras := extraBuf[:0]
+	for key := range inbound {
+		if strings.HasPrefix(key, ":") || key == "host" {
+			continue
+		}
+		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, mixedCase, key) {
+			extras = append(extras, key)
+		}
+	}
+	// The destination header is always set, so it never needs a slot.
+	remove := make([]string, 0, len(eppOwnedHeaderList)-1+len(extras))
 	for _, key := range eppOwnedHeaderList {
 		if hasSetHeader(setHeaders, mixedCase, key) {
 			continue
@@ -1186,17 +1197,8 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 		}
 		remove = append(remove, key)
 	}
-	addedDeleted := false
-	for key := range inbound {
-		if strings.HasPrefix(key, ":") || key == "host" {
-			continue
-		}
-		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, mixedCase, key) {
-			remove = append(remove, key)
-			addedDeleted = true
-		}
-	}
-	if addedDeleted {
+	if len(extras) > 0 {
+		remove = append(remove, extras...)
 		slices.Sort(remove)
 	}
 	return remove
@@ -1319,7 +1321,9 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 }
 
 // buildResponseHeaderMutations computes response header additions and removals
-// relative to the given inbound response header snapshot.
+// relative to the given inbound response header snapshot, which holds the last
+// value of a name that arrived more than once. A name that no plugin changed
+// gets no mutation, so all of its values reach the client.
 func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
 	set := make(map[string]string, 4)
 	set["x-went-into-resp-headers"] = "true"
@@ -1331,7 +1335,7 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 		respHeaders = s.Response.Headers
 	}
 	for key, value := range respHeaders {
-		if origVal, ok := inbound[key]; ok && origVal == value && !duplicates.Has(key) {
+		if origVal, ok := inbound[key]; ok && origVal == value {
 			continue
 		}
 		if key == reqcommon.PseudoHeaderStatus && synthesizedStatus != "" && value == synthesizedStatus && !duplicates.Has(key) {

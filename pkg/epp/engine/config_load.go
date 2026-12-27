@@ -24,6 +24,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -187,11 +188,88 @@ func makePodListFunc(ds datastore.Datastore) func() []types.NamespacedName {
 	}
 }
 
+// defaultKeyAliaser is a producer that can also publish its data under the
+// default key of the data type. The empty key turns that off again.
+type defaultKeyAliaser interface {
+	fwkplugin.Plugin
+	EnableDefaultKeyAlias(defaultKey fwkplugin.DataKey)
+}
+
+// enableDefaultKeyAliases lets a producer also serve a default key that no
+// plugin produces, when it is the only plugin that produces the data type.
+// Consumers that read the default key then get its data instead of an
+// auto-created producer's. Producers opt in through defaultKeyAliaser. It
+// returns the producers it changed, by default key.
+//
+// defaultProducerRegistry maps a default data key to its producer type.
+func enableDefaultKeyAliases(defaultProducerRegistry map[string]string, handle fwkplugin.Handle) map[fwkplugin.DataKey]defaultKeyAliaser {
+	aliases := map[fwkplugin.DataKey]defaultKeyAliaser{}
+	for defaultKeyStr, producerType := range defaultProducerRegistry {
+		var defaultKey fwkplugin.DataKey
+		var producers []fwkplugin.Plugin
+		produced := false
+		for _, p := range handle.GetAllPlugins() {
+			producer, ok := p.(fwkplugin.ProducerPlugin)
+			if !ok {
+				continue
+			}
+			sameType := false
+			for key := range producer.Produces() {
+				produced = produced || key.String() == defaultKeyStr
+				// A default key's producer name is its registry type, so the two are
+				// equal only when the data types match.
+				if k := key.WithNonEmptyProducerName(producerType); k.String() == defaultKeyStr {
+					defaultKey, sameType = k, true
+				}
+			}
+			if sameType {
+				producers = append(producers, p)
+			}
+		}
+		if produced || len(producers) != 1 {
+			continue
+		}
+		if producer, ok := producers[0].(defaultKeyAliaser); ok {
+			producer.EnableDefaultKeyAlias(defaultKey)
+			aliases[defaultKey] = producer
+		}
+	}
+	return aliases
+}
+
+// pruneUnusedDefaultKeyAliases turns off the aliases whose default key no plugin
+// consumes, so that their producers do not write each result twice.
+func pruneUnusedDefaultKeyAliases(aliases map[fwkplugin.DataKey]defaultKeyAliaser, handle fwkplugin.Handle, logger logr.Logger) {
+	consumed := map[fwkplugin.DataKey]bool{}
+	for _, p := range handle.GetAllPlugins() {
+		consumer, ok := p.(fwkplugin.ConsumerPlugin)
+		if !ok {
+			continue
+		}
+		dependencies := consumer.Consumes()
+		for key := range dependencies.Required {
+			consumed[key] = true
+		}
+		for key := range dependencies.Optional {
+			consumed[key] = true
+		}
+	}
+	for defaultKey, producer := range aliases {
+		if !consumed[defaultKey] {
+			producer.EnableDefaultKeyAlias(fwkplugin.DataKey{})
+			continue
+		}
+		logger.Info("Producer also publishes under the default data key because no other plugin produces this data type",
+			"producer", producer.TypedName().String(), "dataKey", defaultKey.String())
+	}
+}
+
 // InstantiateConfig instantiates plugins, adds an optional extraDiscovery
-// plugin, creates missing data producers, orders the producer DAG, registers
-// datalayer dependencies on dlRuntime, and populates rcCfg (or creates one when
-// nil). It returns an error when extraDiscovery or the built-in poll-status
-// producer shares a name with an existing plugin on the handle.
+// plugin, aliases default data keys, creates missing data producers, orders the
+// producer DAG, registers datalayer dependencies on dlRuntime, and populates
+// rcCfg (or creates one when nil). It returns an error when extraDiscovery or
+// the built-in poll-status producer shares a name with an existing plugin on the
+// handle.
 func InstantiateConfig(
 	ctx context.Context,
 	rawConfig *configapiv1.EndpointPickerConfig,
@@ -232,6 +310,10 @@ func InstantiateConfig(
 		return nil, nil, nil, err
 	}
 
+	// Must run before missing producers are created, so that an aliased default key
+	// does not get an auto-created producer.
+	aliases := enableDefaultKeyAliases(fwkplugin.DefaultProducerRegistry, handle)
+
 	// Auto-create any DataProducer plugins that are needed by consumers already in
 	// the config but not yet satisfied by an existing producer.
 	if err := datalayer.CreateMissingDataProducers(ctx, fwkplugin.DefaultProducerRegistry, fwkplugin.Registry, handle); err != nil {
@@ -240,6 +322,9 @@ func InstantiateConfig(
 	if err := ensureEvictionPlugins(handle, cfg); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to create eviction plugins - %w", err)
 	}
+	// Must run after the last plugin is added, since an auto-created plugin can
+	// consume a default key.
+	pruneUnusedDefaultKeyAliases(aliases, handle, logger)
 
 	// Add requestControl plugins.
 	rcCfg.AddPlugins(handle.GetAllPlugins()...)

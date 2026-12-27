@@ -513,18 +513,93 @@ func TestStandaloneChartStatefulSetEPP(t *testing.T) {
 	}
 }
 
-func TestStandaloneChartAllActiveEnvoyFailureDetection(t *testing.T) {
-	allActiveValues := filepath.Join(t.TempDir(), "values.yaml")
-	if err := os.WriteFile(allActiveValues, []byte("router:\n  epp:\n    haMode: all-active\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	originalValuesPath := valuesPath
-	valuesPath = allActiveValues
-	t.Cleanup(func() { valuesPath = originalValuesPath })
+func TestStandaloneChartEPPDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		drain       bool
+		wantTimeout string
+		wantPreStop bool
+	}{
+		{"disabled_by_default", false, "0", false},
+		{"enabled_keeps_chart_defaults", true, "45s", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig("e2e-drain")
+			cfg.EPPDrain = tc.drain
 
+			router, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var workload *unstructured.Unstructured
+			for _, obj := range router.objects {
+				if obj.GetName() == eppName && (obj.GetKind() == testutils.KindDeployment || obj.GetKind() == testutils.KindStatefulSet) {
+					workload = obj
+				}
+			}
+			template := decodeStandalonePodTemplate(t, workload)
+			epp := containerByName(t, template.Spec.Containers, "epp")
+
+			var timeout string
+			for _, arg := range epp.Args {
+				if value, found := strings.CutPrefix(arg, "--drain-timeout="); found {
+					timeout = value
+				}
+			}
+			if timeout != tc.wantTimeout {
+				t.Errorf("--drain-timeout = %q, want %q", timeout, tc.wantTimeout)
+			}
+			hasPreStop := epp.Lifecycle != nil && epp.Lifecycle.PreStop != nil
+			if hasPreStop != tc.wantPreStop {
+				t.Errorf("preStop hook present = %t, want %t", hasPreStop, tc.wantPreStop)
+			}
+		})
+	}
+}
+
+func TestStandaloneChartPriorityRoutingConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		haMode   HAMode
+		replicas int
+		wantErr  string
+	}{
+		{"unset", "", 1, ""},
+		{"matching", HAModePriorityRouting, 1, ""},
+		{"all_active", HAModeAllActive, 1, string(HAModeAllActive)},
+		{"leader_elected", HAModeLeaderElected, 1, string(HAModeLeaderElected)},
+		{"replicas_above_one", "", 2, "replicas 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig("e2e-pr-hamode")
+			cfg.ProxyMode, cfg.FailOpen = ProxyModeService, ptr.To(true)
+			cfg.PriorityRouting = &PriorityRouting{PrimaryReplicas: 1, StandbyReplicas: 1}
+			cfg.HAMode = tc.haMode
+			router, err := renderRouter(context.Background(), cfg, simpleConfig, tc.replicas, []int32{8000})
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("HAMode %q with %d replicas and PriorityRouting must not render", tc.haMode, tc.replicas)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error must name %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if router.eppWorkloadKind != testutils.KindStatefulSet {
+				t.Fatalf("EPP workload kind = %q, want %q", router.eppWorkloadKind, testutils.KindStatefulSet)
+			}
+		})
+	}
+}
+
+func TestStandaloneChartAllActiveEnvoyFailureDetection(t *testing.T) {
 	cfg := Config{
 		Namespace: "e2e-1", EPPImage: testImage, PodSelector: podSelector,
 		ReleaseName: poolName, ProxyMode: ProxyModeService, FailOpen: ptr.To(true),
+		HAMode: HAModeAllActive,
 	}
 	router, err := renderRouter(context.Background(), cfg, simpleConfig, 2, []int32{8000})
 	if err != nil {

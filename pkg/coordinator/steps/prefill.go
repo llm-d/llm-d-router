@@ -149,6 +149,12 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
 	})
 	if err != nil {
+		var upstream *pipeline.UpstreamError
+		if errors.As(err, &upstream) && upstream.StatusCode == http.StatusServiceUnavailable {
+			// No re-run: a Gateway that sheds load answers 503 too, and the
+			// coordinator cannot tell that from a worker's 503.
+			return fmt.Errorf("prefill: %w: %w", pipeline.ErrServiceUnavailable, err)
+		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -156,6 +162,11 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	var prefillResp prefillResponse
 	if err := decodeWorkerMetadata(resp.Body, &prefillResp); err != nil {
 		return fmt.Errorf("prefill: decode response: %w", err)
+	}
+	if s.kv.Name() == kv.NIXL && prefillResp.abortedWithoutHandoff() {
+		logger.Info("worker finished prefill as abort without a KV handoff",
+			"endpoint", routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillEndpointHeader))
+		return prefillAborted(reqCtx)
 	}
 
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
@@ -381,7 +392,7 @@ func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, k
 	// engines (< v0.29.0) silently drop top-level transfer params on this route,
 	// which is the most common cause. Empty params are not a failure for the
 	// other connectors: kv-shared-storage carries no wire fields at all.
-	decodeRecomputesPrompt := kvName == kv.NIXL && !kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
+	decodeRecomputesPrompt := kvName == kv.NIXL && !reqcommon.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
 	if decodeRecomputesPrompt {
 		logger.Info("prefill returned no kv_transfer_params.remote_block_ids; decode will recompute the prompt",
 			"kvConnector", kvName, "path", path)
@@ -508,6 +519,42 @@ type prefillResponse struct {
 	// Usage is decoded as any for the same reason, and is read by
 	// usage.CachedTokens.
 	Usage any `json:"usage"`
+	// Choices is decoded as any for the same reason, and is read by
+	// abortedWithoutHandoff.
+	Choices any `json:"choices"`
+}
+
+// abortedWithoutHandoff reports whether a choice finished as abort and the
+// response has no kv_transfer_params.remote_block_ids. vLLM answers HTTP 200
+// for a request it finished as abort, such as one still running at its shutdown
+// deadline. Responses and Messages bodies do not report the abort.
+func (r prefillResponse) abortedWithoutHandoff() bool {
+	if params, _ := r.KVTransferParams.(map[string]any); reqcommon.NIXLHasRemoteBlockIDs(params) {
+		return false
+	}
+	choices, _ := r.Choices.([]any)
+	for _, c := range choices {
+		if choice, ok := c.(map[string]any); ok && choice[reqcommon.FieldFinishReason] == finishReasonAbort {
+			return true
+		}
+	}
+	return false
+}
+
+// prefillAborted returns the error for a prefill that the worker finished as
+// abort without a KV handoff. While the request has a re-run left, the pipeline
+// starts again from encode, or from prefill when encode did not run: the worker
+// may have loaded the encoder output, and an encoder is free to drop it after
+// that. Without a re-run left, the client gets 503. The cause carries 503, not
+// the worker's 200, so the error metrics count an upstream failure.
+func prefillAborted(reqCtx *pipeline.RequestContext) error {
+	cause := fmt.Errorf("request finished as abort: %w",
+		&pipeline.UpstreamError{Step: PrefillStepName, StatusCode: http.StatusServiceUnavailable})
+	if reqCtx.CanRerunStep() {
+		from, _ := rerunFrom(PrefillStepName, reqCtx.PrefillRan, reqCtx.EncodeFanout > 0)
+		return &pipeline.StepRerunError{Step: PrefillStepName, From: from, Cause: cause}
+	}
+	return fmt.Errorf("prefill: %w: %w", pipeline.ErrServiceUnavailable, cause)
 }
 
 // copyPrefillCacheFields copies the client fields a fresh prefill body needs:

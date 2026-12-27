@@ -415,9 +415,16 @@ func gatewayBaseURL() string {
 	return testutils.LocalhostURL(getGatewayPort())
 }
 
+// kindClusterConfig raises the kubelet's log size limit, 10 MiB by default. The
+// workers write that much within a minute, and a spec that follows a log can
+// lose lines when the kubelet rotates it.
 const kindClusterConfig = `
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+kubeadmConfigPatches:
+- |
+  kind: KubeletConfiguration
+  containerLogMaxSize: 200Mi
 nodes:
 - image: kindest/node:v1.31.12
   extraPortMappings:${EXTRA_PORT_MAPPINGS}

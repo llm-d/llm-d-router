@@ -135,6 +135,14 @@ func subCanonicalStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
 // parent resolves to no position on the canonical hash chain.
 const reasonUnresolvedSubCanonicalParent = "unresolved_sub_canonical_parent"
 
+// reasonUnresolvedParent labels a skipped store whose parent block the index
+// does not map, so that its blocks have no position on the hash chain.
+const reasonUnresolvedParent = "unresolved_parent"
+
+// reasonUnresolvedBlocks labels a skipped store without tokens, such as the
+// offload of a stored block, none of whose blocks the index maps.
+const reasonUnresolvedBlocks = "unresolved_blocks"
+
 // anchorableStore reports whether ev's engine blocks are smaller than the
 // canonical block, divide it evenly and carry their tokens, so that each one
 // has a position on the canonical hash chain.
@@ -162,6 +170,9 @@ func coveredEngineKeys(ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 func blockStoredEventDigestible(
 	ev *BlockStoredEvent, specKind KVCacheSpecKind, canonicalBlockSize int, allowSubCanonical bool,
 ) (bool, string) {
+	if ev.UnsupportedLookahead {
+		return false, "unsupported_lookahead"
+	}
 	if ev.LookaheadToken != nil {
 		if ev.BlockSize <= 0 {
 			return false, "invalid_block_size"
@@ -184,7 +195,8 @@ func blockStoredEventDigestible(
 	if !isPrefixIndexableSpecKind(specKind) {
 		return false, "unsupported_cache_kind"
 	}
-	if len(ev.Tokens) > 0 && len(ev.Tokens) < canonicalBlockSize && !allowSubCanonical {
+	// Bigram keys follow the engine block size, not the canonical one.
+	if ev.LookaheadToken == nil && len(ev.Tokens) > 0 && len(ev.Tokens) < canonicalBlockSize && !allowSubCanonical {
 		return false, "incomplete_canonical_block"
 	}
 	return true, ""
@@ -256,8 +268,9 @@ type PodDiscoveryConfig struct {
 	// Deprecated: ReplaySocketPort is ignored. Subscribers recover from the
 	// snapshot served at SnapshotSocketPort.
 	ReplaySocketPort int `json:"replaySocketPort,omitempty"`
-	// SnapshotSocketPort is the port where vLLM pods serve KV cache snapshots,
-	// offset by rank like SocketPort. Disabled when not set (0 or negative).
+	// SnapshotSocketPort is the port where vLLM or SGLang pods serve KV cache
+	// snapshots, offset by rank like SocketPort. Disabled when not set (0 or
+	// negative).
 	SnapshotSocketPort int `json:"snapshotSocketPort,omitempty"`
 	// GrpcBasePort is the base port of the engine's per-rank GetServerInfo
 	// gRPC servers, offset by rank index like SocketPort. When set, the
@@ -551,6 +564,16 @@ func (p *Pool) slidingWindowGroup(podIdentifier string, groupIdx *int) bool {
 // CacheFormats returns per-pod cache formats learned from store events.
 func (p *Pool) CacheFormats() *kvblock.CacheFormatCatalog {
 	return p.cacheFormats
+}
+
+// learnCacheFormat records the cache format a store shows. Connectors such as
+// LMCache publish plain stores for a pod whose engine hashes lookahead tokens,
+// so a plain store does not replace a LookaheadHashed format.
+func (p *Pool) learnCacheFormat(podIdentifier string, format kvblock.CacheFormat) {
+	if current, ok := p.cacheFormats.Get(podIdentifier); ok && current.LookaheadHashed && !format.Bigram {
+		return
+	}
+	p.cacheFormats.Learn(podIdentifier, format)
 }
 
 // Start begins the worker pool.
@@ -903,6 +926,29 @@ func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) 
 	}
 }
 
+// clearTier drops what the pod holds on one device tier. The pod's other tiers
+// stay in the index, so its recorded freshness stays too.
+func (p *Pool) clearTier(ctx context.Context, podIdentifier, deviceTier string, modelSeed uint64) {
+	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
+	if err := p.index.Clear(ctx, podIdentifier, deviceTier); err != nil {
+		debugLogger.Error(err, "Failed to clear device tier from index",
+			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
+	}
+	if p.windowIndex != nil {
+		if err := p.windowIndex.Clear(ctx, podIdentifier, deviceTier); err != nil {
+			debugLogger.Error(err, "Failed to clear device tier from the sliding-window index",
+				"podIdentifier", podIdentifier, "deviceTier", deviceTier)
+		}
+	}
+	hasAnchors := p.anchors.hasPod(podIdentifier)
+	released := p.dedup.clearTier(podIdentifier, deviceTier, hasAnchors)
+	if hasAnchors {
+		// The index clear took the request keys that later stores completed over
+		// these blocks, so there are no dependents to evict.
+		p.anchors.remove(podIdentifier, modelSeed, released, nil, p.tokenProcessor.BlockSize())
+	}
+}
+
 // realignExtraFeatures converts per-engine-block extra features to per-canonical-block
 // granularity so that len(result) matches the canonical chunk count expected by
 // TokensToKVBlockKeys.
@@ -1077,7 +1123,7 @@ func itemSpan(ef *kvblock.BlockExtraFeatures, k, engineBlockSize int) (int, int)
 // and can reference-count it.
 func (p *Pool) handleDeviceTierUpdate(
 	ctx context.Context, tokens []uint32, engineKeys []kvblock.BlockHash,
-	podEntries []kvblock.PodEntry, podIdentifier, deviceTier string,
+	podEntries []kvblock.PodEntry, podIdentifier, deviceTier string, specKind KVCacheSpecKind,
 ) bool {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
@@ -1101,6 +1147,10 @@ func (p *Pool) handleDeviceTierUpdate(
 	}
 
 	if len(resolvedKeys) == 0 {
+		// An anchored block is known, although no request key maps to it.
+		if !p.anchors.hasAny(podIdentifier, engineKeys) {
+			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reasonUnresolvedBlocks).Inc()
+		}
 		debugLogger.Info("no indexed engine keys found for device-tier update, skipping",
 			"podIdentifier", podIdentifier, "engineKeyCount", len(engineKeys))
 		return false
@@ -1131,7 +1181,7 @@ func (p *Pool) addToMappedRequestKeys(
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
 	}
-	p.cacheFormats.Learn(scope.podIdentifier, format)
+	p.learnCacheFormat(scope.podIdentifier, format)
 	p.dedup.trackStore(scope, ev.BlockHashes)
 	return true
 }
@@ -1378,7 +1428,7 @@ func (p *Pool) anchoredStore(
 				return
 			}
 		}
-		p.cacheFormats.Learn(podIdentifier, kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens})
+		p.learnCacheFormat(podIdentifier, kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens})
 	}
 	if ev.GroupIdx != nil && (len(ev.Tokens) < canonical || ev.KVCacheSpecKind == "") {
 		// Removals and continuations need the kind even before the first
@@ -1570,6 +1620,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			if ev.LookaheadToken != nil {
 				format.Bigram = true
 				format.BlockSize = ev.BlockSize
+				format.LookaheadHashed = ev.LookaheadHashed
 			}
 
 			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
@@ -1600,6 +1651,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 							"blockSize", ev.BlockSize)
 						continue
 					}
+					metrics.KVEventStoresSkipped.WithLabelValues(
+						cacheKindLabel(specKind), reasonUnresolvedParent).Inc()
 					debugLogger.Error(err, "Failed to get request key for parent block",
 						"parentHash", ev.ParentHash,
 						"parentEngineKey", parentEngineKey,
@@ -1627,6 +1680,10 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 						"podIdentifier", podIdentifier)
 					continue
 				}
+				// A lookahead event lists an item that starts at a block boundary on the
+				// block before it as well, since vLLM hashes that block over the next
+				// token. The item is kept there: request-side features for
+				// LookaheadHashed formats cover the same window.
 				dropOffsetsUnlessDense(ev, extraFeatures)
 			}
 
@@ -1688,7 +1745,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			if len(requestKeys) == 0 {
-				resolved := p.handleDeviceTierUpdate(ctx, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier)
+				resolved := p.handleDeviceTierUpdate(ctx, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier, specKind)
 				// The dedup filter counts a tier that holds an anchored block
 				// whether or not the update named a request key, since an anchor
 				// lives while any scope references its block.
@@ -1715,7 +1772,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				groupMeta.BlockSize = ev.BlockSize
 				p.groupCatalog.Learn(podIdentifier, kvblock.GroupID(*ev.GroupIdx), groupMeta)
 			}
-			p.cacheFormats.Learn(podIdentifier, format)
+			p.learnCacheFormat(podIdentifier, format)
 			p.dedup.trackStore(storeScope, ev.BlockHashes)
 
 		case *BlockRemovedEvent:
@@ -1812,16 +1869,17 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				"deviceTier", ev.DeviceTier,
 				"modelName", modelName)
 
+			// An event that names a tier clears that tier alone. Without one,
 			// AllBlocksCleared is pod-wide: vLLM reset its entire prefix cache
 			// (e.g. after an RLHF weight update), so drop every entry for this pod
 			// across all tiers. vLLM and SGLang both emit it with no tier annotation.
-			// Index.Clear cannot scope by tier, so if an engine ever starts setting
-			// DeviceTier (a tier-scoped reset), this would over-wipe the other tiers.
-			// Surface that here so the regression does not pass silently.
 			if ev.DeviceTier != "" {
-				debugLogger.Info("AllBlocksCleared carried a device tier; clearing all tiers "+
-					"anyway (tier-scoped clear is not supported)",
-					"podIdentifier", podIdentifier, "deviceTier", ev.DeviceTier)
+				tier := normalizeDeviceTier(ev.DeviceTier)
+				p.clearTier(ctx, podIdentifier, tier, modelSeed)
+				windowStores = slices.DeleteFunc(windowStores, func(s windowStore) bool {
+					return s.scope.deviceTier == tier
+				})
+				continue
 			}
 			p.clearPod(ctx, podIdentifier, false)
 			windowStores = nil
