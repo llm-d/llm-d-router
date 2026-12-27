@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/utils/ptr"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
@@ -61,6 +62,14 @@ func standaloneConfig() standalone.Config {
 		KeepOnFailure:       keepClusterOnFailure,
 		DeploymentOverrides: fastDeploymentOverrides(),
 	}
+}
+
+// rankLoggingConfig is standaloneConfig with the EPP logging the endpoints each
+// profile picked, which eppPickedRanks reads.
+func rankLoggingConfig() standalone.Config {
+	cfg := standaloneConfig()
+	cfg.EPPVerbosity = logging.VERBOSE
+	return cfg
 }
 
 func createModelServersFromKustomize(kustomizeDir string, extra map[string]string, edits ...func(*unstructured.Unstructured)) []string {

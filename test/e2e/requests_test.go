@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/onsi/ginkgo/v2"
@@ -35,6 +36,8 @@ import (
 	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/metrics"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/response"
+	"github.com/llm-d/llm-d-router/test/e2e/utils/standalone"
+	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
 func newOpenAIClient() *openai.Client {
@@ -47,7 +50,7 @@ func newOpenAIClient() *openai.Client {
 const servedDataParallelRankHeader = "x-inference-dp-rank"
 
 // runCompletionServedRank runs a completion and returns the pod and the
-// data-parallel rank that served it.
+// data-parallel rank that served it, which must be 0 or 1.
 func runCompletionServedRank(prompt string) (string, string) {
 	var httpResp *http.Response
 	resp, err := newOpenAIClient().Completions.New(testConfig.Context, openai.CompletionNewParams{
@@ -56,7 +59,26 @@ func runCompletionServedRank(prompt string) (string, string) {
 	}, option.WithResponseInto(&httpResp), option.WithRequestTimeout(readyTimeout))
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 	gomega.Expect(resp.Choices).Should(gomega.HaveLen(1))
-	return httpResp.Header.Get("x-inference-pod"), httpResp.Header.Get(servedDataParallelRankHeader)
+	rank := httpResp.Header.Get(servedDataParallelRankHeader)
+	gomega.Expect(rank).Should(gomega.BeElementOf("0", "1"))
+	return httpResp.Header.Get("x-inference-pod"), rank
+}
+
+// eppPickedRanks returns the data-parallel rank the EPP picked under profile
+// for each request, in the order it handled them. It reads the EPP log, so the
+// router must have one EPP pod and use rankLoggingConfig.
+func eppPickedRanks(router *standalone.Router, profile string) []string {
+	eppPods := k8s.GetPodNames(testConfig, router.Selector, getNamespace())
+	gomega.Expect(eppPods).Should(gomega.HaveLen(1))
+
+	pattern := regexp.MustCompile(`"` + profile + `":\s*\["[^"]*\(dataParallelRank=(\d+)\)"`)
+	var ranks []string
+	for _, line := range logLinesContaining(testutils.PodLogs(testConfig, getNamespace(), eppPods[0]), "Request handled") {
+		if match := pattern.FindStringSubmatch(line); match != nil {
+			ranks = append(ranks, match[1])
+		}
+	}
+	return ranks
 }
 
 func extractInferenceHeaders(httpResp *http.Response) (string, string, string) {
