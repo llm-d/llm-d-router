@@ -48,11 +48,11 @@ plugins:
 - type: endpoint-pin-filter
   name: pin-prefill
   parameters:
-    headerName: x-pin-prefill
+    headerName: x-llm-d-pin-prefill
 - type: endpoint-pin-filter
   name: pin-decode
   parameters:
-    headerName: x-pin-decode
+    headerName: x-llm-d-pin-decode
 - type: max-score-picker
 schedulingProfiles:
 - name: prefill
@@ -84,7 +84,7 @@ schedulingProfiles:
 	prefill := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Name: "prefill-0", Address: "10.0.0.5", Port: "8000"}, nil, nil)
 	decode := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Name: "decode-0", Address: "10.0.0.2", Port: "8000"}, nil, nil)
 	candidates := []fwksched.Endpoint{prefill, decode}
-	request := &fwksched.InferenceRequest{Headers: map[string]string{"x-pin-decode": "10.0.0.2:8000"}}
+	request := &fwksched.InferenceRequest{Headers: map[string]string{"x-llm-d-pin-decode": "10.0.0.2:8000"}}
 	assert.Equal(t, candidates, pinPrefill.Filter(t.Context(), request, candidates))
 	assert.Equal(t, []fwksched.Endpoint{decode}, pinDecode.Filter(t.Context(), request, candidates))
 }

@@ -55,11 +55,12 @@ var canonicalHopByHopHeaders = []string{
 // internalForwardingHeaders are set by the coordinator on outbound phase calls
 // or stamped by EPP or the gateway and read by the coordinator from a phase
 // response; a client copy is dropped, and so is a value of
-// forward_response_headers under these names. EPP routes on epp-profile and
-// x-llm-d-pin-host-port, and can answer Prefer: if-available, the
-// conditional-decode probe's signal, without forwarding the request on any leg. The prefill
-// P2P address and prefill endpoint headers name the prefill pod a decode
-// request pulls from, so a client cannot choose them.
+// forward_response_headers under these names. EPP routes on epp-profile, and can
+// answer Prefer: if-available, the conditional-decode probe's signal, without
+// forwarding the request on any leg. The prefill P2P address and prefill endpoint
+// headers name the prefill pod a decode request pulls from, so a client cannot
+// choose them. The headers that start with routing.EndpointPinHeaderPrefix, on
+// which EPP routes too, are handled the same way.
 var internalForwardingHeaders = map[string]bool{
 	reqcommon.EPPProfileHeaderKey:         true,
 	reqcommon.RevisionDecisionIDHeaderKey: true,
@@ -68,7 +69,6 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.MMPlaceholderSpansHeaderKey: true,
 	reqcommon.TrustedCallerAuthHeaderKey:  true,
 	reqcommon.TrustedRoutingAuthHeaderKey: true,
-	routing.EndpointPinHeader:             true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
 	routing.PrefillEndpointHeader:         true,
@@ -92,19 +92,28 @@ var internalForwardingKeys = func() []string {
 	return keys
 }()
 
+// canonicalPinPrefix is routing.EndpointPinHeaderPrefix as http.Header stores
+// it.
+var canonicalPinPrefix = http.CanonicalHeaderKey(routing.EndpointPinHeaderPrefix)
+
 func isForwardableHeader(name string) bool {
 	// accept-encoding: http.Transport decompresses only the gzip it negotiated itself.
-	return !hopByHopHeaders[name] && !internalForwardingHeaders[name] && name != "content-length" && name != "host" && name != "content-type" && name != "accept-encoding"
+	return !hopByHopHeaders[name] && !internalForwardingHeaders[name] && !strings.HasPrefix(name, routing.EndpointPinHeaderPrefix) && name != "content-length" && name != "host" && name != "content-type" && name != "accept-encoding"
 }
 
-// StripInternalHeaders removes the internalForwardingHeaders. Call it on a
-// client request as soon as it is received, so a client-supplied value is
-// never mistaken for one the coordinator generated, and on an upstream
-// response before it is copied to the client, so a value stamped by an EPP
-// plugin is not exposed.
+// StripInternalHeaders removes the internalForwardingHeaders and the endpoint
+// pin headers. Call it on a client request as soon as it is received, so a
+// client-supplied value is never mistaken for one the coordinator generated, and
+// on an upstream response before it is copied to the client, so a value stamped
+// by an EPP plugin is not exposed.
 func StripInternalHeaders(headers http.Header) {
 	for _, key := range internalForwardingKeys {
 		delete(headers, key)
+	}
+	for key := range headers {
+		if strings.HasPrefix(key, canonicalPinPrefix) {
+			delete(headers, key)
+		}
 	}
 }
 

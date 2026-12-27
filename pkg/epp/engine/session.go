@@ -1180,6 +1180,10 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 		if strings.HasPrefix(key, ":") || key == "host" {
 			continue
 		}
+		if strings.HasPrefix(key, routing.EndpointPinHeaderPrefix) && !eppOwnedHeaders.Has(key) {
+			extras = append(extras, key)
+			continue
+		}
 		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, mixedCase, key) {
 			extras = append(extras, key)
 		}

@@ -28,7 +28,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
-const pinHeader = "x-pin-decode"
+const pinHeader = "x-llm-d-pin-decode"
 
 func newFilter(t *testing.T) fwksched.Filter {
 	t.Helper()
@@ -66,7 +66,7 @@ func TestFilter(t *testing.T) {
 	}{
 		{name: "nil_request_keeps_every_candidate", request: nil, want: all},
 		{name: "absent_header_keeps_every_candidate", request: &fwksched.InferenceRequest{Headers: map[string]string{}}, want: all},
-		{name: "header_of_another_profile_keeps_every_candidate", request: &fwksched.InferenceRequest{Headers: map[string]string{"x-pin-prefill": "10.0.0.3:8000"}}, want: all},
+		{name: "header_of_another_profile_keeps_every_candidate", request: &fwksched.InferenceRequest{Headers: map[string]string{"x-llm-d-pin-prefill": "10.0.0.3:8000"}}, want: all},
 		{name: "empty_header_keeps_every_candidate", request: withPin(""), want: all},
 		{name: "header_of_blank_entries_keeps_every_candidate", request: withPin(" , ,"), want: all},
 		{name: "ip_keeps_every_endpoint_at_the_address", request: withPin("10.0.0.1"), want: []fwksched.Endpoint{a0, a1}},
@@ -116,7 +116,7 @@ func TestFilterKeepsNoCandidateForAnInvalidEntry(t *testing.T) {
 }
 
 func TestFactory(t *testing.T) {
-	plugin, err := Factory("pin-decode", json.NewDecoder(strings.NewReader(`{"headerName": "X-Pin-Decode"}`)), nil)
+	plugin, err := Factory("pin-decode", json.NewDecoder(strings.NewReader(`{"headerName": "X-LLM-D-Pin-Decode"}`)), nil)
 	require.NoError(t, err)
 	assert.Equal(t, FilterType, plugin.TypedName().Type)
 	assert.Equal(t, "pin-decode", plugin.TypedName().Name)
@@ -137,6 +137,8 @@ func TestFactoryErrors(t *testing.T) {
 		{name: "no_parameters", parameters: nil},
 		{name: "no_header_name", parameters: json.NewDecoder(strings.NewReader(`{}`))},
 		{name: "blank_header_name", parameters: json.NewDecoder(strings.NewReader(`{"headerName": " "}`))},
+		{name: "header_without_the_prefix", parameters: json.NewDecoder(strings.NewReader(`{"headerName": "x-pin-decode"}`))},
+		{name: "prefix_alone", parameters: json.NewDecoder(strings.NewReader(`{"headerName": "x-llm-d-pin-"}`))},
 		{name: "malformed_parameters", parameters: json.NewDecoder(strings.NewReader(`{"headerName": 1}`))},
 	}
 	for _, tt := range tests {

@@ -44,7 +44,8 @@ const FilterType = "endpoint-pin-filter"
 const rankSeparator = "/rank-"
 
 type parameters struct {
-	// HeaderName is the request header that names the endpoints to keep.
+	// HeaderName is the request header that names the endpoints to keep. It must
+	// start with routing.EndpointPinHeaderPrefix.
 	HeaderName string `json:"headerName"`
 }
 
@@ -59,8 +60,9 @@ func Factory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkp
 		}
 	}
 	headerName := strings.ToLower(strings.TrimSpace(params.HeaderName))
-	if headerName == "" {
-		return nil, fmt.Errorf("invalid configuration for '%s' filter: headerName is required", FilterType)
+	if suffix, ok := strings.CutPrefix(headerName, routing.EndpointPinHeaderPrefix); !ok || suffix == "" {
+		return nil, fmt.Errorf("invalid configuration for '%s' filter: headerName %q must start with %q and name the pin after it",
+			FilterType, params.HeaderName, routing.EndpointPinHeaderPrefix)
 	}
 	if name == "" {
 		name = FilterType
@@ -92,7 +94,7 @@ func (f *Filter) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 	value := request.Headers[f.headerName]
 	pins, err := parsePins(value)
 	if err != nil {
-		log.FromContext(ctx).V(logutil.DEBUG).Info("pin header does not parse", "header", f.headerName, "error", err)
+		log.FromContext(ctx).V(logutil.DEFAULT).Info("pin header does not parse, no candidate kept", "header", f.headerName, "error", err)
 		return []fwksched.Endpoint{}
 	}
 	if len(pins) == 0 {
@@ -105,7 +107,7 @@ func (f *Filter) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 		}
 	}
 	if len(kept) == 0 {
-		log.FromContext(ctx).V(logutil.DEBUG).Info("no candidate matches the pin", "header", f.headerName, "pin", value)
+		log.FromContext(ctx).V(logutil.DEFAULT).Info("no candidate matches the pin", "header", f.headerName, "pin", value)
 	}
 	return kept
 }

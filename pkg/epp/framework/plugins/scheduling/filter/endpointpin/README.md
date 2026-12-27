@@ -25,7 +25,7 @@ Pinning only narrows the candidates of the profile that holds the filter. The re
 
 | Parameter | Required | Description |
 |---|---|---|
-| `headerName` | Yes | The request header the filter reads. Header names are matched without regard to case. |
+| `headerName` | Yes | The request header the filter reads. It must start with `x-llm-d-pin-`. Header names are matched without regard to case. |
 
 Configure one instance for each profile to pin, each with its own header. The filter is Alpha, so the EPP loads it only with `--allow-experimental-plugins` (see [Plugin Stability Levels](../../../README.md)).
 
@@ -42,11 +42,11 @@ plugins:
   - type: endpoint-pin-filter
     name: pin-prefill
     parameters:
-      headerName: x-pin-prefill
+      headerName: x-llm-d-pin-prefill
   - type: endpoint-pin-filter
     name: pin-decode
     parameters:
-      headerName: x-pin-decode
+      headerName: x-llm-d-pin-decode
   - type: max-score-picker
 schedulingProfiles:
   - name: prefill
@@ -61,12 +61,14 @@ schedulingProfiles:
       - pluginRef: max-score-picker
 ```
 
-A request with `x-pin-decode: 10.0.0.2:8000/rank-1` and `x-pin-prefill: 10.0.0.5:8000` runs decode on rank 1 of the pod at `10.0.0.2:8000` and prefill on the pod at `10.0.0.5:8000`. A profile whose header the request does not carry schedules as usual.
+A request with `x-llm-d-pin-decode: 10.0.0.2:8000/rank-1` and `x-llm-d-pin-prefill: 10.0.0.5:8000` runs decode on rank 1 of the pod at `10.0.0.2:8000` and prefill on the pod at `10.0.0.5:8000`. A profile whose header the request does not carry schedules as usual.
+
+EPP removes every `x-llm-d-pin-` header from the request it forwards to the model server.
 
 ## Limitations
 
-- The EPP cannot tell a trusted pin from a client's. A gateway in front of untrusted clients should remove the pin headers; otherwise a client can send its request to any endpoint that the profile's other filters accept.
-- The header stays on the request that the EPP forwards to the model server.
+- The EPP cannot tell a trusted pin from a client's. The coordinator drops a client's `x-llm-d-pin-` headers. A caller that reaches the EPP without the coordinator can pin a profile to any endpoint that the profile's other filters accept.
+- An entry names an IP address, so an endpoint whose address is a hostname, as [`multicluster-file-discovery`](../../../datalayer/discovery/file/README.md) allows, cannot be pinned.
 
 ## See also
 
