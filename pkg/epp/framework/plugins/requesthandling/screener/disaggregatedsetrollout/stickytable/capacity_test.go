@@ -180,3 +180,25 @@ func TestAdoptionFillsOnlyFreeSlots(t *testing.T) {
 		})
 	}
 }
+
+// TestSessionsCountsTheSessionsInUse checks the count that maxSessions is
+// sized from.
+func TestSessionsCountsTheSessionsInUse(t *testing.T) {
+	c := newClock()
+	table := newTable(c.now, 1, 1024)
+	mustAssign(t, table, nil, 1, always, "v1", "v1")
+	mustAssign(t, table, nil, 2, always, "v1", "v1")
+	syncer := newFakeSyncer()
+	syncer.setPeer(Shard{2: madeAt(c.t, "v1", 0, 2), 3: madeAt(c.t, "v1", 0, 2)})
+	mustPublish(t, table, syncer)
+	if got := table.Sessions(); got != 3 {
+		t.Fatalf("%d sessions, want the 2 assigned here and the one only a peer had", got)
+	}
+	// Both idle sessions still have an entry, which a new session would take.
+	c.advance(time.Minute)
+	mustAssign(t, table, nil, 1, always, "v2", "v1")
+	c.advance(1)
+	if got := table.Sessions(); got != 1 || table.Len() != 3 {
+		t.Fatalf("%d sessions with %d entries, want 1 session in use and 3 entries", got, table.Len())
+	}
+}
