@@ -79,8 +79,9 @@ type Runtime struct {
 	// Configure bound to a NotificationSource. Written only by Configure.
 	notificationOwners map[fwkplugin.TypedName]struct{}
 
-	collectors *collectorManager // per-endpoint poller, keyed by namespaced name
-	logger     logr.Logger       // Set in Configure; used where no context is available (e.g. ReleaseEndpoint).
+	collectors     *collectorManager // per-endpoint poller, keyed by namespaced name
+	endpointClaims sync.Map          // per-endpoint ownership token held through ReleaseEndpoint EventDelete
+	logger         logr.Logger       // Set in Configure; used where no context is available (e.g. ReleaseEndpoint).
 }
 
 const (
@@ -557,12 +558,86 @@ func (r *Runtime) StartCrossReplicaSync(ctx context.Context) error {
 	return nil
 }
 
+// endpointClaim reserves an endpoint ID from NewEndpoint through ReleaseEndpoint
+// EventDelete dispatch when no importing cross-replica publisher barrier is active.
+// Non-zero fields guarantee distinct pointer addresses for CompareAndSwap and
+// CompareAndDelete, and let ReleaseEndpoint match ownership without comparing
+// arbitrary Endpoint interface implementations.
+type endpointClaim struct {
+	ep    *fwkdl.ModelServer
+	attrs *fwkdl.Attributes
+}
+
+func (c *endpointClaim) matches(ep fwkdl.Endpoint) bool {
+	if c == nil || c.ep == nil || ep == nil {
+		return false
+	}
+	if ms, ok := ep.(*fwkdl.ModelServer); ok {
+		return ms == c.ep
+	}
+	attrs, ok := ep.GetAttributes().(*fwkdl.Attributes)
+	return ok && attrs != nil && attrs == c.attrs
+}
+
+func (r *Runtime) usesImporterDrain() bool {
+	return r.crossReplicaPub != nil && r.crossReplicaPub.importing()
+}
+
+// claimEndpointForRelease keeps key reserved through EventDelete dispatch and
+// returns a deferred release callback and whether teardown may proceed. When an
+// importing cross-replica publisher barrier is active and no claim exists, it
+// returns (nil, true) so the publisher drain wait handles ordering. Claims
+// matching ep swap to a teardown token without a gap; synthetic endpoints
+// without a prior claim install a teardown token only when absent. Mismatched,
+// duplicate, or lost-CAS releases return (nil, false) so the caller leaves the
+// active owner untouched.
+func (r *Runtime) claimEndpointForRelease(key fwkdl.ID, ep fwkdl.Endpoint) (func(), bool) {
+	teardown := &endpointClaim{}
+	var existing any
+	var loaded bool
+	if r.usesImporterDrain() {
+		existing, loaded = r.endpointClaims.Load(key)
+		if !loaded {
+			return nil, true
+		}
+	} else {
+		existing, loaded = r.endpointClaims.LoadOrStore(key, teardown)
+		if !loaded {
+			return func() {
+				r.endpointClaims.CompareAndDelete(key, teardown)
+			}, true
+		}
+	}
+	claim, _ := existing.(*endpointClaim)
+	if claim.matches(ep) && r.endpointClaims.CompareAndSwap(key, existing, teardown) {
+		return func() {
+			r.endpointClaims.CompareAndDelete(key, teardown)
+		}, true
+	}
+	return nil, false
+}
+
 // NewEndpoint sets up data polling on the provided endpoint.
 func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+	key := endpointMetadata.GetID()
 	logger, _ := logr.FromContext(ctx)
-	logger = logger.WithValues("endpoint", endpointMetadata.GetID())
+	logger = logger.WithValues("endpoint", key)
 
 	endpoint := fwkdl.NewEndpoint(endpointMetadata, nil)
+	committed := false
+	if !r.usesImporterDrain() {
+		attrs, _ := endpoint.GetAttributes().(*fwkdl.Attributes)
+		claim := &endpointClaim{ep: endpoint, attrs: attrs}
+		if _, loaded := r.endpointClaims.LoadOrStore(key, claim); loaded {
+			logger.V(logging.VERBOSE).Info("endpoint registration already active or releasing")
+			return nil
+		}
+		defer func() {
+			if !committed {
+				r.endpointClaims.CompareAndDelete(key, claim)
+			}
+		}()
+	}
 
 	registered := r.dispatchers.Dispatchers()
 	dispatchers, ticker := r.alignDispatchers(endpoint, registered)
@@ -575,7 +650,6 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 			dispatchers = append(dispatchers, d)
 		}
 	}
-	key := endpointMetadata.GetID()
 	// The collector is registered before the cross-replica publisher: a
 	// ReleaseEndpoint of the same endpoint holds the collector until it has
 	// deleted the registration, so an overlapping NewEndpoint is rejected here
@@ -609,6 +683,7 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 	}
 
 	r.dispatchEndpointEvent(ctx, logger, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint})
+	committed = true
 
 	return endpoint
 }
@@ -616,6 +691,14 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 // ReleaseEndpoint terminates polling for data on the given endpoint.
 func (r *Runtime) ReleaseEndpoint(ep fwkdl.Endpoint) {
 	key := ep.GetMetadata().GetID()
+	releaseClaim, ok := r.claimEndpointForRelease(key, ep)
+	if !ok {
+		r.logger.V(logging.VERBOSE).Info("skipping endpoint release owned by another registration or teardown", "endpoint", key)
+		return
+	}
+	if releaseClaim != nil {
+		defer releaseClaim()
+	}
 	if r.crossReplicaPub != nil {
 		gen := r.crossReplicaPub.beginDelete(r.logger, key)
 		// Deferred so a panic below cannot leave key draining, which would

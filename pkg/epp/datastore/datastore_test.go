@@ -46,10 +46,14 @@ import (
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/mocks"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
+	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	fwkapix "github.com/llm-d/llm-d-router/test/framework/apix"
 	fwkgaie "github.com/llm-d/llm-d-router/test/framework/gaie"
 	fwkk8s "github.com/llm-d/llm-d-router/test/framework/k8s"
@@ -2413,4 +2417,81 @@ func TestDiscoveryNotifier_WorksAlongsideDirectUpsert(t *testing.T) {
 	eps := ds.PodList(AllPodsPredicate)
 	assert.Len(t, eps, 1)
 	assert.Equal(t, "10.0.0.1", eps[0].GetMetadata().Address)
+}
+
+type deleteGateExtractor struct{ entered, open chan struct{} }
+
+func (e *deleteGateExtractor) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "delete-gate", Name: "delete-gate"}
+}
+
+func (e *deleteGateExtractor) Extract(_ context.Context, ev fwkdl.EndpointEvent) error {
+	if ev.Type == fwkdl.EventDelete {
+		e.entered <- struct{}{}
+		<-e.open
+	}
+	return nil
+}
+
+func TestPodIPReplacement_ConcurrentPoolSetPreservesKVEventsSubscriber(t *testing.T) {
+	ctx, cfg := t.Context(), kvevents.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	kvSrc, err := srckvevents.New(ctx, "kv-events", cfg)
+	require.NoError(t, err)
+	gate := &deleteGateExtractor{entered: make(chan struct{}, 4), open: make(chan struct{})}
+	openGate := sync.OnceFunc(func() { close(gate.open) })
+	ds := NewDatastore(ctx, datalayer.NewTestRuntimeWithConfig(t, time.Second, &datalayer.Config{Sources: []datalayer.DataSourceConfig{{Plugin: &mocks.MetricsDataSource{}}, {Plugin: notifications.NewEndpointDataSource(notifications.EndpointNotificationSourceType, notifications.EndpointNotificationSourceType), Extractors: []fwkplugin.Plugin{gate, kvSrc}}}}))
+	defer ds.Clear()
+	defer openGate()
+	podOld, podNew := readyVLLMPod("pod-0", "127.0.0.1"), readyVLLMPod("pod-0", "127.0.0.2")
+	clientNew := fake.NewClientBuilder().WithObjects(podNew).Build()
+	require.NoError(t, ds.PoolSet(ctx, fake.NewClientBuilder().WithObjects(podOld).Build(), vllmPool(map[string]string{"app": "vllm"})))
+	updateErr := make(chan error, 1)
+	go func() { updateErr <- ds.PodUpdateOrAddIfNotExist(ctx, podNew) }()
+	<-gate.entered
+	poolV2 := vllmPool(map[string]string{"app": "vllm", "pod": "pod-0"})
+	require.ErrorIs(t, ds.PoolSet(ctx, clientNew, poolV2), errRegistrationDropped)
+	require.True(t, ds.(*datastore).needsResync)
+	openGate()
+	require.NoError(t, <-updateErr)
+	require.NoError(t, ds.PoolSet(ctx, clientNew, poolV2))
+	require.False(t, ds.(*datastore).needsResync)
+	require.Len(t, ds.PodList(AllPodsPredicate), 1)
+	assert.Equal(t, "127.0.0.2", ds.PodList(AllPodsPredicate)[0].GetMetadata().Address)
+	raw, err := kvSrc.DumpState()
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"subscribers":["default/pod-0-rank-0"],"totalSubscribers":1`)
+}
+
+func TestDelete_ConcurrentReplacementReleasesLiveEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		resync bool
+	}{{"pod_delete", false}, {"pool_resync", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			ds := NewDatastore(ctx, datalayer.NewTestRuntime(t, time.Second))
+			defer ds.Clear()
+			podOld, podNew := readyVLLMPod("pod-0", "127.0.0.1"), readyVLLMPod("pod-0", "127.0.0.2")
+			require.NoError(t, ds.PoolSet(ctx, fake.NewClientBuilder().WithObjects(podOld).Build(), vllmPool(map[string]string{"app": "vllm"})))
+			ep := ds.PodList(AllPodsPredicate)[0]
+			hookRan := false
+			ds.(*datastore).pods.Store(ep.GetMetadata().ID, &hookedEndpoint{Endpoint: ep, onGetMetadata: func() {
+				hookRan = true
+				meta := *ep.GetMetadata()
+				meta.Address = "127.0.0.2"
+				ds.EndpointUpsert(ctx, &meta)
+			}})
+			if tt.resync {
+				require.NoError(t, ds.PoolSet(ctx, fake.NewClientBuilder().Build(), vllmPool(map[string]string{"app": "vllm", "pod": "other"})))
+			} else {
+				ds.PodDelete("pod-0")
+			}
+			require.True(t, hookRan)
+			assert.Empty(t, ds.PodList(AllPodsPredicate))
+			require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, podNew))
+			require.Len(t, ds.PodList(AllPodsPredicate), 1)
+			assert.Equal(t, "127.0.0.2", ds.PodList(AllPodsPredicate)[0].GetMetadata().Address)
+		})
+	}
 }

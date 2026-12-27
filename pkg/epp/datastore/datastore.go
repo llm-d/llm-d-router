@@ -483,9 +483,10 @@ func (ds *datastore) PodDelete(podName string) {
 	ds.pods.Range(func(k, v any) bool {
 		ep := v.(fwkdl.Endpoint)
 		if ep.GetMetadata().Name == podName {
-			ds.pods.Delete(k)
-			ds.podsVersion.Add(1)
-			ds.releaseEndpoint(ep, &stale)
+			if deleted, ok := ds.pods.LoadAndDelete(k); ok {
+				ds.podsVersion.Add(1)
+				ds.releaseEndpoint(deleted.(fwkdl.Endpoint), &stale)
+			}
 		}
 		return true
 	})
@@ -648,10 +649,11 @@ func (ds *datastore) podResyncAll(ctx context.Context, reader client.Reader, sta
 		ep := v.(fwkdl.Endpoint)
 		endpointName := ep.GetMetadata().ID
 		if !activeEndpoints.Has(endpointName) {
-			logger.V(logutil.VERBOSE).Info("Removing endpoint", "endpoint", endpointName)
-			ds.pods.Delete(k)
-			ds.podsVersion.Add(1)
-			ds.releaseEndpoint(ep, stale)
+			if deleted, ok := ds.pods.LoadAndDelete(k); ok {
+				logger.V(logutil.VERBOSE).Info("Removing endpoint", "endpoint", endpointName)
+				ds.podsVersion.Add(1)
+				ds.releaseEndpoint(deleted.(fwkdl.Endpoint), stale)
+			}
 		}
 		return true
 	})

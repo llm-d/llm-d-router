@@ -292,3 +292,124 @@ func TestNewEndpointStopsItsCollectorWhenThePublisherHoldsTheEndpoint(t *testing
 	require.NotNil(t, endpoint, "the retry after the publisher releases the endpoint must track it")
 	r.ReleaseEndpoint(endpoint)
 }
+
+type gatedDeleteExtractor struct {
+	*extmocks.EndpointExtractor
+	gateID                  types.NamespacedName
+	deleteSeen, allowDelete chan struct{}
+}
+
+func (e *gatedDeleteExtractor) Extract(ctx context.Context, ev fwkdl.EndpointEvent) error {
+	if ev.Type == fwkdl.EventDelete && ev.Endpoint.GetMetadata().GetID() == e.gateID {
+		e.deleteSeen <- struct{}{}
+		<-e.allowDelete
+	}
+	return e.EndpointExtractor.Extract(ctx, ev)
+}
+
+func (e *gatedDeleteExtractor) gateRelease(r *Runtime, ep fwkdl.Endpoint, whileGated func()) {
+	done := make(chan struct{})
+	go func() { defer close(done); r.ReleaseEndpoint(ep) }()
+	defer func() { <-done }()
+	<-e.deleteSeen
+	defer close(e.allowDelete)
+	whileGated()
+}
+
+func newGatedClaimRuntime(t *testing.T, gateID types.NamespacedName, withPoller, withPublisher bool) (*Runtime, *gatedDeleteExtractor) {
+	t.Helper()
+	ext := &gatedDeleteExtractor{EndpointExtractor: extmocks.NewEndpointExtractor("gate"), gateID: gateID, deleteSeen: make(chan struct{}, 8), allowDelete: make(chan struct{})}
+	sources := []DataSourceConfig{{Plugin: notifications.NewEndpointDataSource(notifications.EndpointNotificationSourceType, "ep-source"), Extractors: []fwkplugin.Plugin{ext}}}
+	if withPoller {
+		sources = append(sources, DataSourceConfig{Plugin: &datasourcemocks.MetricsDataSource{}})
+	}
+	r := NewTestRuntimeWithConfig(t, time.Second, &Config{Sources: sources}).(*Runtime)
+	if withPublisher {
+		r.crossReplicaPub = testCrossReplicaPublisher(&fakeSyncer{}, fakeContributor{key: "inflight:test"})
+	}
+	return r, ext
+}
+
+func TestReleaseEndpoint_ReservesSameIDUntilDeleteCompletes(t *testing.T) {
+	for _, tt := range []struct {
+		name                      string
+		withPoller, withPublisher bool
+	}{
+		{"nil_publisher_with_polling", true, false},
+		{"nil_publisher_without_polling", false, false},
+		{"non_importing_publisher_with_polling", true, true},
+		{"non_importing_publisher_without_polling", false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			oldMeta := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "default", Name: "pod-0-rank-0"}, Address: "10.0.0.1"}
+			newMeta := &fwkdl.EndpointMetadata{ID: oldMeta.ID, Address: "10.0.0.2"}
+			r, ext := newGatedClaimRuntime(t, oldMeta.ID, tt.withPoller, tt.withPublisher)
+			ctx := t.Context()
+			oldEp := r.NewEndpoint(ctx, oldMeta)
+			require.NotNil(t, oldEp)
+			ext.gateRelease(r, oldEp, func() {
+				assert.Nil(t, r.NewEndpoint(ctx, newMeta))
+				r.ReleaseEndpoint(oldEp)
+				otherEp := r.NewEndpoint(ctx, testEndpoint("pod-b").GetMetadata())
+				require.NotNil(t, otherEp)
+				r.ReleaseEndpoint(otherEp)
+				require.Len(t, ext.GetEvents(), 3)
+			})
+			newEp := r.NewEndpoint(ctx, newMeta)
+			require.NotNil(t, newEp)
+			defer r.ReleaseEndpoint(newEp)
+			ev := ext.GetEvents()
+			require.Len(t, ev, 5)
+			assert.Equal(t, []fwkdl.EventType{fwkdl.EventAddOrUpdate, fwkdl.EventDelete, fwkdl.EventAddOrUpdate}, []fwkdl.EventType{ev[0].Type, ev[3].Type, ev[4].Type})
+			assert.Equal(t, []string{"10.0.0.1", "10.0.0.1", "10.0.0.2"}, []string{ev[0].Endpoint.GetMetadata().Address, ev[3].Endpoint.GetMetadata().Address, ev[4].Endpoint.GetMetadata().Address})
+		})
+	}
+}
+
+func TestReleaseEndpoint_OwnershipAndSyntheticClaims(t *testing.T) {
+	meta := testEndpoint("pod-own").GetMetadata()
+	r, ext := newGatedClaimRuntime(t, meta.ID, true, true)
+	ctx := t.Context()
+	assertHeld := func(want bool, events int) {
+		t.Helper()
+		_, held := r.collectors.m.Load(meta.ID)
+		assert.Equal(t, want, held)
+		assert.Equal(t, want, len(r.crossReplicaPub.endpointSnapshot()) == 1)
+		assert.Len(t, ext.GetEvents(), events)
+	}
+	ext.gateRelease(r, fwkdl.NewEndpoint(meta, nil), func() { assert.Nil(t, r.NewEndpoint(ctx, meta)) })
+	assertHeld(false, 1)
+	ep := r.NewEndpoint(ctx, meta)
+	require.NotNil(t, ep)
+	r.ReleaseEndpoint(fwkdl.NewEndpoint(meta, nil))
+	assert.Nil(t, r.NewEndpoint(ctx, meta))
+	assertHeld(true, 2)
+	r.ReleaseEndpoint(ep)
+	assertHeld(false, 3)
+	recreated := r.NewEndpoint(ctx, meta)
+	require.NotNil(t, recreated)
+	r.ReleaseEndpoint(ep)
+	r.ReleaseEndpoint(struct{ fwkdl.Endpoint }{ep})
+	assert.Nil(t, r.NewEndpoint(ctx, meta))
+	assertHeld(true, 4)
+	r.ReleaseEndpoint(struct{ fwkdl.Endpoint }{recreated})
+	assertHeld(false, 5)
+}
+
+func TestEndpointClaim_UnwindsOnFailureAndPanic(t *testing.T) {
+	ctx, pod := t.Context(), testEndpoint("pod-unwind").GetMetadata()
+	r := NewTestRuntime(t, time.Second).(*Runtime)
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	require.Nil(t, r.NewEndpoint(canceledCtx, pod))
+	ep := r.NewEndpoint(ctx, pod)
+	require.NotNil(t, ep)
+	r.ReleaseEndpoint(ep)
+	epSrc := notifications.NewEndpointDataSource(notifications.EndpointNotificationSourceType, "ep-source")
+	r = NewTestRuntimeWithConfig(t, time.Second, &Config{Sources: []DataSourceConfig{{Plugin: epSrc, Extractors: []fwkplugin.Plugin{extmocks.NewEndpointExtractor("ext").WithExtractPanic("boom")}}}}).(*Runtime)
+	assert.NotPanics(t, func() { r.ReleaseEndpoint(r.NewEndpoint(ctx, pod)) })
+	require.NotNil(t, r.NewEndpoint(ctx, pod))
+	r = NewTestRuntimeWithConfig(t, time.Second, &Config{Sources: []DataSourceConfig{{Plugin: panickingDeleteSource{epSrc}, Extractors: []fwkplugin.Plugin{extmocks.NewEndpointExtractor("ext")}}}}).(*Runtime)
+	require.PanicsWithValue(t, "delete failed", func() { r.ReleaseEndpoint(r.NewEndpoint(ctx, pod)) })
+	require.NotNil(t, r.NewEndpoint(ctx, pod))
+}
