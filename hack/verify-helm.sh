@@ -550,10 +550,12 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     done
     envoy_config="$("${YQ}" 'select(.kind == "ConfigMap" and .data["envoy.yaml"]) | .data["envoy.yaml"]' "${epp_yaml}")"
     # The client listener sends to the coordinator over HTTP/2 with TLS, and the gateway listener takes the coordinator's calls.
+    # Only the gateway listener has EPP, which reads x-envoy-upstream-service-time, so the client listener suppresses the x-envoy-* headers.
     if ! grep -Eq "address: http://release-name-proxy\.[a-z0-9-]+\.svc\.cluster\.local:8082" "${epp_yaml}" \
       || [ "$("${YQ}" '.static_resources.listeners | map(.name) | .[-2:] | join(",")' <<<"${envoy_config}")" != "vllm,gateway" ] \
       || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[-1].route.cluster' <<<"${envoy_config}")" != "coordinator" ] \
       || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "gateway") | .address.socket_address.port_value' <<<"${envoy_config}")" != "8082" ] \
+      || [ "$("${YQ}" '.static_resources.listeners | map(.filter_chains[0].filters[0].typed_config.http_filters[-1].typed_config.suppress_envoy_headers // false | tostring) | .[-2:] | join(",")' <<<"${envoy_config}")" != "true,false" ] \
       || [ "$("${YQ}" '.static_resources.clusters[] | select(.name == "coordinator") | (.typed_extension_protocol_options[].explicit_http_config | has("http2_protocol_options") | tostring) + " " + (.transport_socket.typed_config.common_tls_context.alpn_protocols | join(","))' <<<"${envoy_config}")" != "true h2" ] \
       || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-coordinator") | .spec.clusterIP + " " + (.spec.ports | map(.name) | join(","))' "${epp_yaml}")" != "None https,metrics" ] \
       || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-proxy") | .spec.ports[] | select(.name == "gateway") | .port' "${epp_yaml}")" != "8082" ]; then
