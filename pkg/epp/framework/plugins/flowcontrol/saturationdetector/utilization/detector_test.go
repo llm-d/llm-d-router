@@ -143,17 +143,17 @@ func TestUtilizationDetectorFactory(t *testing.T) {
 			wantError:  true,
 		},
 		{
-			name:       "valid staleness policy: hold",
+			name:       "valid_staleness_policy_hold",
 			configJSON: []byte(`{"stalenessPolicy": "hold", "stalenessHoldDuration": "10s"}`),
 			wantError:  false,
 		},
 		{
-			name:       "invalid hold duration",
+			name:       "invalid_hold_duration",
 			configJSON: []byte(`{"stalenessPolicy": "hold", "stalenessHoldDuration": "0s"}`),
 			wantError:  true,
 		},
 		{
-			name:       "hold duration without the hold policy",
+			name:       "hold_duration_without_the_hold_policy",
 			configJSON: []byte(`{"stalenessHoldDuration": "10s"}`),
 			wantError:  true,
 		},
