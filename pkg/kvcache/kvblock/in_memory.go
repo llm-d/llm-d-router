@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -28,7 +27,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -55,8 +53,8 @@ const (
 type InMemoryIndexConfig struct {
 	// Size is the maximum number of keys that can be stored in the index. It
 	// bounds entry count, not memory; see defaultInMemoryIndexSize for sizing
-	// it against available memory. The table that maps engine keys to these
-	// keys grows past Size when engines hash the same block differently.
+	// it against available memory. The index can hold more engine keys than this,
+	// because it keeps those that its pod entries were stored under.
 	Size int `json:"size"`
 	// PodCacheSize is the maximum number of pod entries per key.
 	// A non-positive value selects defaultPodsPerKey.
@@ -81,20 +79,11 @@ func NewInMemoryIndex(cfg *InMemoryIndexConfig) (*InMemoryIndex, error) {
 		podCacheSize = defaultPodsPerKey
 	}
 
-	// Every entry of a full index can come with an engine key of its own, and the
-	// sweep leaves as many old mappings at most.
-	engineToRequestKeys, err := lru.New[BlockHash, engineMapping](2 * cfg.Size * podCacheSize)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize in-memory engine key map: %w", err)
-	}
-
 	m := &InMemoryIndex{
-		engineToRequestKeys: engineToRequestKeys,
-		size:                cfg.Size,
-		mappingLimit:        cfg.Size,
-		podCacheSize:        podCacheSize,
-		pods:                newInterner(maxInternedPods),
-		tiers:               newInterner(maxInternedTiers),
+		engineMappings: newEngineMappings(cfg.Size),
+		podCacheSize:   podCacheSize,
+		pods:           newInterner(maxInternedPods),
+		tiers:          newInterner(maxInternedTiers),
 	}
 	cache, err := newLRUStore(cfg.Size, m.onKeyEvicted)
 	if err != nil {
@@ -127,16 +116,8 @@ type InMemoryIndex struct {
 	mu sync.Mutex
 	// data holds the mapping of requestKeys to sets of pod identifiers.
 	data *lruStore
-	// engineToRequestKeys holds the mapping of engineKeys to requestKeys.
-	// sweepMappingsLocked keeps it near mappingLimit.
-	engineToRequestKeys *lru.Cache[BlockHash, engineMapping]
-	// podEpochs counts, by pod ordinal, how often the pod was cleared. Guarded by mu.
-	podEpochs []uint32
-	// size is the maximum number of request keys.
-	size int
-	// mappingLimit is the number of mappings above which old ones are checked.
-	// It starts at size and follows the mappings in use. Guarded by mu.
-	mappingLimit int
+	// engineMappings holds the mapping of engineKeys to requestKeys.
+	engineMappings *engineMappings
 	// podCacheSize is the maximum number of pod entries per key.
 	podCacheSize int
 	// pods and tiers assign the ordinals EntryRef carries. Neither is
@@ -157,18 +138,6 @@ type InMemoryIndex struct {
 	gaugesLeft bool
 }
 
-// engineMapping is what the index keeps for an engine key.
-type engineMapping struct {
-	requestKeys []BlockHash
-	// pod is the ordinal of the pod that stored the engine key, or severalPods. epoch
-	// is the pod's podEpochs value at that time: a pod that restarts can hash the same
-	// block differently. It is 0 with severalPods.
-	pod, epoch uint32
-}
-
-// severalPods marks a mapping whose engine key more than one pod stored.
-const severalPods = math.MaxUint32
-
 // onKeyEvicted accounts a main-store LRU eviction. Remove fires the same
 // callback for keys the backend removes deliberately, but those are emptied
 // first, so a non-empty cache here is a capacity eviction. The cache is
@@ -178,13 +147,16 @@ func (m *InMemoryIndex) onKeyEvicted(pc *PodCache) {
 	if pc == nil {
 		return
 	}
-	entries, slots := pc.drain()
-	if entries > 0 {
-		m.entries.Add(-int64(entries))
-		evictionsCapacity.Inc()
+	entries := pc.drain()
+	if len(entries) == 0 {
+		return
 	}
-	if slots > 0 {
-		m.entrySlots.Add(-int64(slots))
+	m.entries.Add(-int64(len(entries)))
+	m.entrySlots.Add(-int64(cap(entries)))
+	evictionsCapacity.Inc()
+	// Add evicted the key. It holds mu, and settles the mappings before it is done.
+	for i := range entries {
+		m.engineMappings.release(entries[i].mapping)
 	}
 }
 
@@ -227,17 +199,23 @@ func (pc *PodCache) publish(entries []EntryRef) (slots int) {
 // addAll inserts records with LRU semantics: an existing entry refreshes its
 // recency, a new entry appends, and overflow evicts the entry overflowVictim
 // selects. capacity bounds the entry count; a non-positive capacity leaves it
-// unbounded. It returns the entry-count change, the count of pods dropped by
-// the capacity bound, and the change in allocated entry slots.
-func (pc *PodCache) addAll(recs []EntryRef, capacity int) (delta, truncated, slots int) {
+// unbounded. The entries are stored under mapping, or under one that
+// adoptMapping selects when it is nil. It returns the entry-count change, the
+// count of pods dropped by the capacity bound, and the change in allocated entry
+// slots. The caller holds the index's mu, for the holds on table's mappings.
+func (pc *PodCache) addAll(recs []EntryRef, capacity int, requestKey BlockHash, mapping *engineMapping, table *engineMappings) (delta, truncated, slots int) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	entries, changed := pc.load(), false
 	for _, rec := range recs {
 		drop := indexOf(entries, rec.PodEntry)
+		rec.mapping = mapping
 		switch {
 		case drop >= 0:
-			if drop == len(entries)-1 {
+			if mapping == nil {
+				rec.mapping = entries[drop].mapping
+			}
+			if drop == len(entries)-1 && rec.mapping == entries[drop].mapping {
 				continue // rec is the most recent entry already
 			}
 		case capacity > 0 && len(entries) >= capacity:
@@ -249,12 +227,45 @@ func (pc *PodCache) addAll(recs []EntryRef, capacity int) (delta, truncated, slo
 			drop = len(entries)
 			delta++
 		}
+		// A speculative entry needs no mapping: it is removed by its request key.
+		if rec.mapping == nil && !rec.Speculative {
+			rec.mapping = adoptMapping(entries, rec.PodOrdinal, table.idleByRequestKey[requestKey])
+		}
+		var old *engineMapping
+		if drop < len(entries) {
+			old = entries[drop].mapping
+		}
+		if old != rec.mapping {
+			table.hold(rec.mapping)
+			table.release(old)
+		}
 		entries, changed = withLast(entries, drop, rec), true
 	}
 	if changed {
 		slots = pc.publish(entries)
 	}
 	return delta, truncated, slots
+}
+
+// adoptMapping selects the mapping for a pod's new entry when the caller does not
+// name an engine key, as for a store from an offload tier. The engine will remove
+// the block by a key it has used before: the key of the pod's other entry, else one
+// whose last entry is gone, else the key of another pod with the same hashes.
+func adoptMapping(entries []EntryRef, pod uint32, idle *engineMapping) *engineMapping {
+	var other *engineMapping
+	for i := range entries {
+		if entries[i].mapping == nil {
+			continue
+		}
+		other = entries[i].mapping
+		if entries[i].PodOrdinal == pod {
+			return other
+		}
+	}
+	if idle != nil {
+		return idle
+	}
+	return other
 }
 
 // indexOf returns the position of entry, or -1.
@@ -277,15 +288,15 @@ func withLast(entries []EntryRef, drop int, rec EntryRef) []EntryRef {
 	return append(next, rec)
 }
 
-// drain empties the cache and reports the entry and slot counts it held.
+// drain empties the cache and returns the entries it held.
 // Called only from the store's eviction callback, after the key left the
 // store, to keep the entry counters exact across a concurrent removeAll.
-func (pc *PodCache) drain() (entries, slots int) {
+func (pc *PodCache) drain() []EntryRef {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	published := pc.load()
 	pc.publish(nil)
-	return len(published), cap(published)
+	return published
 }
 
 // overflowVictim returns the position of the entry a new record replaces in a
@@ -306,9 +317,10 @@ func overflowVictim(entries []EntryRef, speculative bool) int {
 	return 0
 }
 
-// removeAll deletes the given entries. It returns how many it removed, the
-// change in allocated entry slots, and whether the cache is empty afterwards.
-func (pc *PodCache) removeAll(entries []PodEntry) (removed, slots int, empty bool) {
+// removeAll deletes the given entries and appends their mappings to released. It
+// returns how many it removed, the change in allocated entry slots, and whether
+// the cache is empty afterwards.
+func (pc *PodCache) removeAll(entries []PodEntry, released *[]*engineMapping) (removed, slots int, empty bool) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	published := pc.load()
@@ -322,6 +334,8 @@ func (pc *PodCache) removeAll(entries []PodEntry) (removed, slots int, empty boo
 		for i := range published {
 			if !slices.Contains(entries, published[i].PodEntry) {
 				kept = append(kept, published[i])
+			} else if published[i].mapping != nil {
+				*released = append(*released, published[i].mapping)
 			}
 		}
 		slots = pc.publish(kept)
@@ -493,22 +507,15 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var buf [walkBatchMax]peeked
-	hits := m.data.PeekInto(requestKeys, buf[:])
-
 	// Build engine->request mappings when engine keys are provided.
 	// The ratio of array lengths determines the mapping type:
 	//   equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
+	var mappingsBuf [walkBatchMax]*engineMapping
+	mappings := mappingsBuf[:0]
 	if engineKeys != nil {
-		pod := records[0].PodOrdinal
-		if slices.ContainsFunc(records, func(rec EntryRef) bool { return rec.PodOrdinal != pod }) {
-			pod = severalPods
-		}
-		// Blocks that the index does not hold yet are not shared.
-		held := slices.ContainsFunc(hits, func(h peeked) bool { return h.pc != nil })
-		m.setEngineMappings(pod, held, engineKeys, requestKeys, geometry...)
+		mappings = m.setEngineMappings(mappings, engineKeys, requestKeys, geometry...)
 	}
 
 	// Store requestKey -> PodCache mappings for all request keys, last key
@@ -522,6 +529,8 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	// key that the loop would then re-add without its other pods. A peeked
 	// cache is used as is until an insert evicts; after that each key is
 	// looked up again, since the eviction may have dropped it.
+	var buf [walkBatchMax]peeked
+	hits := m.data.PeekInto(requestKeys, buf[:])
 	for _, h := range hits {
 		h.node.markVisited()
 	}
@@ -558,7 +567,11 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 			}
 		}
 
-		delta, truncated, slots := podCache.addAll(records, m.podCacheSize)
+		var mapping *engineMapping
+		if len(mappings) > 0 {
+			mapping = mappings[i]
+		}
+		delta, truncated, slots := podCache.addAll(records, m.podCacheSize, requestKey, mapping, m.engineMappings)
 		m.entries.Add(int64(delta))
 		m.entrySlots.Add(int64(slots))
 		if truncated > 0 {
@@ -571,7 +584,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 		}
 	}
 
-	m.sweepMappingsLocked(len(engineKeys))
+	m.engineMappings.settle()
 	m.reportResidency()
 	return nil
 }
@@ -582,32 +595,34 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 // i, so each engine key's request keys are one contiguous subslice of
 // requestKeys: a run longer than one position arises only when
 // len(requestKeys) equals n, where the subslice is exact, and every shorter
-// run takes one request key. The mappings own their storage: requestKeys is
-// cloned once per call, so a caller reusing its buffer cannot rewrite a
-// stored mapping, and the clone replaces the per-mapping slices the
+// run takes one request key. The mappings own their storage: both key slices are
+// cloned once per call, so a caller reusing its buffers cannot rewrite a
+// stored mapping, and the clones replace the per-mapping slices the
 // map-based build allocated. Each run is capped at its length, so an append
 // to a run returned to a caller allocates instead of writing the next engine
 // key's run. Engine keys within one Add are distinct
 // (per-event block hashes are chained); a repeated engine key would keep
-// only its first run, where the map-based build accumulated all of them. pod is
-// the ordinal of the pod that stored the engine keys, and held tells whether the
-// index holds one of requestKeys, so that another pod may share an engine key. The
+// only its first run, where the map-based build accumulated all of them. The
 // caller holds mu.
-func (m *InMemoryIndex) setEngineMappings(pod uint32, held bool, engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry) {
+//
+// It returns the mapping of each request key, in out's storage when that is large
+// enough, or nil for a request key that no engine key maps to.
+func (m *InMemoryIndex) setEngineMappings(out []*engineMapping, engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry) []*engineMapping {
 	e, r := len(engineKeys), len(requestKeys)
 	if e == 0 || r == 0 {
-		return
+		return nil
 	}
-	epoch := m.podEpochLocked(pod)
-	requestKeys = slices.Clone(requestKeys)
+	out = slices.Grow(out[:0], r)[:r]
+	clear(out)
+	engineKeys, requestKeys = slices.Clone(engineKeys), slices.Clone(requestKeys)
 	n := max(e, r)
 	var sizes EngineGeometry
 	if len(geometry) > 0 {
 		sizes = geometry[0]
 	}
-	// Runs are added last to first, as Add inserts the request keys, so the
-	// mapping LRU drops a chain's tail mappings before its head ones and an
-	// engine key stays resolvable while its request keys stay indexed.
+	m.engineMappings.mu.Lock()
+	defer m.engineMappings.mu.Unlock()
+	// Runs are stored last to first, so a repeated engine key keeps its first one.
 	for next := n; next > 0; {
 		pe := (next - 1) * e / n
 		prev := next - 1
@@ -615,77 +630,24 @@ func (m *InMemoryIndex) setEngineMappings(pod uint32, held bool, engineKeys, req
 			prev--
 		}
 		lo := prev * r / n
-		rks := requestKeys[lo : lo+next-prev : lo+next-prev]
+		hi := lo + next - prev
+		interior := false
 		if e > r {
 			// A many:1 engine block names a request key only when it ends
 			// one, mirroring engineToRequestMapping's geometry pass.
-			if !endsCanonicalBlock(pe, e, r, sizes) {
-				rks = append(slices.Clone(rks), EmptyBlockHash)
-			} else if sizes.valid() {
-				ri := min((pe+1)*sizes.BlockSize/sizes.CanonicalBlockSize-1, r-1)
-				rks = requestKeys[ri : ri+1 : ri+1]
+			interior = !endsCanonicalBlock(pe, e, r, sizes)
+			if !interior && sizes.valid() {
+				lo = min((pe+1)*sizes.BlockSize/sizes.CanonicalBlockSize-1, r-1)
+				hi = lo + 1
 			}
 		}
-		mapping := engineMapping{requestKeys: rks, pod: pod, epoch: epoch}
-		if held {
-			if old, found := m.engineToRequestKeys.Peek(engineKeys[pe]); found && old.pod != pod {
-				mapping.pod, mapping.epoch = severalPods, 0
-			}
+		mapping := m.engineMappings.storeLocked(engineKeys[pe:pe+1:pe+1], requestKeys[lo:hi:hi], interior, out[lo])
+		for i := lo; i < hi; i++ {
+			out[i] = mapping
 		}
-		m.engineToRequestKeys.Add(engineKeys[pe], mapping)
 		next = prev
 	}
-}
-
-// maxMappingChecks bounds the old mappings an Add checks for each one it adds.
-const maxMappingChecks = 4
-
-// sweepMappingsLocked drops old mappings that are no longer in use, once there
-// are more than mappingLimit. A lookup refreshes a request key but not its
-// mapping, and engines that hash differently map several engine keys to one
-// request key. So the oldest mapping can belong to a resident key, and without it
-// the engine's removal of that block would leave the pod's entry behind. Such a
-// mapping becomes the newest and raises the limit. Each dropped one lowers it
-// again. The caller holds mu.
-func (m *InMemoryIndex) sweepMappingsLocked(added int) {
-	for range added * maxMappingChecks {
-		if m.engineToRequestKeys.Len() <= m.mappingLimit {
-			return
-		}
-		engineKey, mapping, _ := m.engineToRequestKeys.GetOldest()
-		if m.mappingInUseLocked(mapping) {
-			m.engineToRequestKeys.Get(engineKey)
-			m.mappingLimit++
-			continue
-		}
-		m.engineToRequestKeys.Remove(engineKey)
-		m.mappingLimit = max(m.mappingLimit-1, m.size)
-	}
-}
-
-// mappingInUseLocked reports whether the pod that stored the mapping still has an
-// entry for one of its request keys. A mapping that several pods share stays in use
-// while any pod has one. An engine block that ends inside a canonical block does not
-// count: engines free a chain from its end, so the block that ends the canonical
-// block goes first. The caller holds mu.
-func (m *InMemoryIndex) mappingInUseLocked(mapping engineMapping) bool {
-	if mapping.requestKeys[len(mapping.requestKeys)-1] == EmptyBlockHash || mapping.epoch != m.podEpochLocked(mapping.pod) {
-		return false
-	}
-	return slices.ContainsFunc(mapping.requestKeys, func(requestKey BlockHash) bool {
-		podCache, found := m.data.Peek(requestKey)
-		return found && slices.ContainsFunc(podCache.load(), func(entry EntryRef) bool {
-			return mapping.pod == severalPods || entry.PodOrdinal == mapping.pod
-		})
-	})
-}
-
-// podEpochLocked returns how often the pod was cleared. The caller holds mu.
-func (m *InMemoryIndex) podEpochLocked(pod uint32) uint32 {
-	if int64(pod) < int64(len(m.podEpochs)) {
-		return m.podEpochs[pod]
-	}
-	return 0
+	return out
 }
 
 // Evict removes keys and their associated pod entries from the index backend.
@@ -704,46 +666,42 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 		// Resolve each engine key's request keys and evict the pod entries.
 		// Do not hold mu here: evictPodsFromRequestKey takes it to remove an
 		// emptied request key.
-		groups := make([][]BlockHash, len(keys))
-		for i, key := range keys {
-			mapping, found := m.engineToRequestKeys.Peek(key)
-			if !found {
+		var released []*engineMapping
+		for _, key := range keys {
+			mapping := m.engineMappings.resolve(key).mapping
+			if mapping == nil {
 				if traceLogger.Enabled() {
 					traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
 				}
 				continue
 			}
-			groups[i] = mapping.requestKeys
 			for _, rk := range mapping.requestKeys {
-				m.evictPodsFromRequestKey(rk, key, entries, traceLogger)
+				m.evictPodsFromRequestKey(rk, key, entries, &released, traceLogger)
 			}
 		}
 
-		// One lock hold covers every engine key's allEmpty check and mapping
+		// One lock hold covers every engine key's residency check and mapping
 		// removal, keeping the Add-vs-Evict TOCTOU protection while batching.
 		m.mu.Lock()
-		for i, key := range keys {
-			if groups[i] == nil {
-				continue
-			}
-			allEmpty := true
-			for _, rk := range groups[i] {
-				if pc, found := m.data.Peek(rk); found && pc != nil && pc.size() > 0 {
-					allEmpty = false
-					break
-				}
-			}
-			if allEmpty {
-				m.engineToRequestKeys.Remove(key)
+		for _, mapping := range released {
+			m.engineMappings.release(mapping)
+		}
+		for _, key := range keys {
+			mapping := m.engineMappings.resolve(key).mapping
+			if mapping != nil && mapping.entries == 0 && !m.anyResidentLocked(mapping.requestKeys) {
+				m.engineMappings.delete(key)
 			}
 		}
+		m.engineMappings.settle()
 		m.mu.Unlock()
 		m.reportResidency()
 		return nil
 	case RequestKey:
+		var released []*engineMapping
 		for _, key := range keys {
-			m.evictPodsFromRequestKey(key, EmptyBlockHash, entries, traceLogger)
+			m.evictPodsFromRequestKey(key, EmptyBlockHash, entries, &released, traceLogger)
 		}
+		m.releaseMappings(released)
 		m.reportResidency()
 		return nil
 	default:
@@ -752,8 +710,9 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 }
 
 // evictPodsFromRequestKey removes the given pod entries from a single request key's cache.
-// If the cache becomes empty, the request key is removed from the index.
-func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, entries []PodEntry, traceLogger logr.Logger) {
+// If the cache becomes empty, the request key is removed from the index. The
+// mappings of the removed entries are appended to released.
+func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, entries []PodEntry, released *[]*engineMapping, traceLogger logr.Logger) {
 	podCache, found := m.data.Peek(requestKey)
 	if !found || podCache == nil {
 		if traceLogger.Enabled() {
@@ -762,7 +721,7 @@ func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash,
 		return
 	}
 
-	removedEntries, slots, isEmpty := podCache.removeAll(entries)
+	removedEntries, slots, isEmpty := podCache.removeAll(entries, released)
 	m.entries.Add(-int64(removedEntries))
 	m.entrySlots.Add(int64(slots))
 
@@ -780,6 +739,28 @@ func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash,
 	if removed && traceLogger.Enabled() {
 		traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", requestKey)
 	}
+}
+
+// anyResidentLocked reports whether one of the request keys has a pod entry. The
+// caller holds mu.
+func (m *InMemoryIndex) anyResidentLocked(requestKeys []BlockHash) bool {
+	return slices.ContainsFunc(requestKeys, func(requestKey BlockHash) bool {
+		podCache, found := m.data.Peek(requestKey)
+		return found && podCache != nil && podCache.size() > 0
+	})
+}
+
+// releaseMappings releases the mappings of removed entries.
+func (m *InMemoryIndex) releaseMappings(released []*engineMapping) {
+	if len(released) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, mapping := range released {
+		m.engineMappings.release(mapping)
+	}
+	m.engineMappings.settle()
 }
 
 // removeIfEmptyLocked removes requestKey from the index if its cache holds no
@@ -807,15 +788,14 @@ func (m *InMemoryIndex) removeIfEmptyLocked(requestKey BlockHash, cause promethe
 // O(N) over the index for a pod it has held, and O(1) for a pod it never held,
 // such as one whose first snapshot is about to load. It removes the request keys
 // it empties under one m.mu hold per chunk of keys, re-checking each key's
-// emptiness under the lock. Lookup does not take m.mu, so Clear does not stall Lookup.
+// emptiness under the lock, and releases their engine mappings in chunks too.
+// Lookup does not take m.mu, so Clear does not stall Lookup.
 //
 // Context cancellation does not interrupt Clear.
 //
-// The engineKey->requestKey mapping (engineToRequestKeys) is intentionally left
-// untouched: it self-heals when the pod re-Adds the same prefixes, and any stale
-// mapping resolves to an emptied request key that correctly breaks the prefix chain
-// in Lookup. A clear of all device tiers ends the pod's epoch, so
-// sweepMappingsLocked drops the mappings that the pod does not store again.
+// Clear does not delete an engine mapping. One without pod entries is idle: the pod
+// can store the same blocks again, and until then the mapping resolves to an emptied
+// request key, which breaks the prefix chain in Lookup.
 func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Clear")
 
@@ -823,13 +803,16 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceT
 
 	// A pod is interned by its first Add and never released.
 	m.pods.mu.Lock()
-	pod, interned := m.pods.ids[podIdentifier]
+	_, interned := m.pods.ids[podIdentifier]
 	m.pods.mu.Unlock()
 	if !interned {
 		return nil
 	}
 
+	// One m.mu hold per chunk bounds how long Clear blocks Add.
+	const clearChunkSize = 1024
 	var emptied []BlockHash
+	var released []*engineMapping
 	for _, requestKey := range m.data.Keys() {
 		// Peek so a clear does not mark the keys it scans visited.
 		podCache, found := m.data.Peek(requestKey)
@@ -843,25 +826,19 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceT
 		if len(matched) == 0 {
 			continue
 		}
-		removed, slots, empty := podCache.removeAll(matched)
+		removed, slots, empty := podCache.removeAll(matched, &released)
 		m.entries.Add(-int64(removed))
 		m.entrySlots.Add(int64(slots))
 		if empty {
 			emptied = append(emptied, requestKey)
 		}
-	}
-
-	if len(deviceTiers) == 0 {
-		m.mu.Lock()
-		if missing := int(pod) + 1 - len(m.podEpochs); missing > 0 {
-			m.podEpochs = append(m.podEpochs, make([]uint32, missing)...)
+		if len(released) >= clearChunkSize {
+			m.releaseMappings(released)
+			released = released[:0]
 		}
-		m.podEpochs[pod]++
-		m.mu.Unlock()
 	}
+	m.releaseMappings(released)
 
-	// One m.mu hold per chunk bounds how long Clear blocks Add.
-	const clearChunkSize = 1024
 	for chunk := range slices.Chunk(emptied, clearChunkSize) {
 		m.mu.Lock()
 		for _, requestKey := range chunk {
@@ -880,15 +857,14 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceT
 // This is what Pool uses for parent hash resolution.
 // Returns an error if the engineKey mapping is missing (e.g., already evicted).
 func (m *InMemoryIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error) {
-	mapping, found := m.engineToRequestKeys.Get(engineKey)
-	rks := mapping.requestKeys
-	if !found || len(rks) == 0 {
+	ref := m.engineMappings.resolve(engineKey)
+	if ref.mapping == nil {
 		return EmptyBlockHash, fmt.Errorf("engine key not found: %s", engineKey.String())
 	}
-	if rks[len(rks)-1] == EmptyBlockHash {
+	if ref.interior {
 		return EmptyBlockHash, fmt.Errorf("engine key %s ends inside a canonical block", engineKey.String())
 	}
-	return rks[len(rks)-1], nil
+	return ref.mapping.requestKeys[len(ref.mapping.requestKeys)-1], nil
 }
 
 // GetRequestKeys resolves each engine key on its own and does not take mu, so
@@ -899,8 +875,9 @@ func (m *InMemoryIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHa
 	}
 	groups := make([][]BlockHash, len(engineKeys))
 	for i, engineKey := range engineKeys {
-		mapping, _ := m.engineToRequestKeys.Get(engineKey)
-		groups[i] = trimInteriorMark(mapping.requestKeys)
+		if mapping := m.engineMappings.resolve(engineKey).mapping; mapping != nil {
+			groups[i] = mapping.requestKeys
+		}
 	}
 	return groups, nil
 }
