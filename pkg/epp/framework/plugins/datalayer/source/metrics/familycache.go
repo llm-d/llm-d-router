@@ -54,6 +54,7 @@ type familyCache struct {
 type cachedFamily struct {
 	raw    []byte
 	family *dto.MetricFamily
+	size   int
 }
 
 // memoryBytes estimates the heap an entry holds: its text, the parser's copy of
@@ -71,7 +72,7 @@ func (f cachedFamily) memoryBytes() int {
 func newFamilyCache() *familyCache {
 	c := &familyCache{}
 	entries, err := simplelru.NewLRU(familyCacheSize, func(_ uint64, evicted cachedFamily) {
-		c.bytes -= evicted.memoryBytes()
+		c.bytes -= evicted.size
 	})
 	if err != nil {
 		panic(err) // only for a non-positive size
@@ -87,12 +88,12 @@ func (c *familyCache) lookup(key uint64) (cachedFamily, bool) {
 }
 
 func (c *familyCache) add(key uint64, entry cachedFamily) {
-	size := entry.memoryBytes()
+	entry.size = entry.memoryBytes()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries.Remove(key) // Add would replace the entry without calling the eviction callback
 	c.entries.Add(key, entry)
-	c.bytes += size
+	c.bytes += entry.size
 	for c.bytes > familyCacheBytes {
 		c.entries.RemoveOldest()
 	}

@@ -445,6 +445,54 @@ func TestFamilyCacheCountsKeyAddedTwiceOnce(t *testing.T) {
 	}
 }
 
+// sizedEntry returns an entry whose estimated memory is 3*rawBytes from its raw text alone.
+func sizedEntry(rawBytes int) cachedFamily {
+	return cachedFamily{raw: make([]byte, rawBytes), family: &dto.MetricFamily{}}
+}
+
+func TestFamilyCacheEvictsLeastRecentlyUsedEntryOverByteBudget(t *testing.T) {
+	cache := newFamilyCache()
+	first, second, third := sizedEntry(5_000_000), sizedEntry(5_500_000), sizedEntry(5_000_000)
+	if first.memoryBytes()+second.memoryBytes() > familyCacheBytes {
+		t.Fatalf("test entries %d and %d exceed the budget", first.memoryBytes(), second.memoryBytes())
+	}
+	cache.add(0, first)
+	cache.add(1, second)
+	if want := first.memoryBytes() + second.memoryBytes(); cache.bytes != want {
+		t.Fatalf("cache counts %d bytes, want %d for two entries", cache.bytes, want)
+	}
+	cache.lookup(0)
+	cache.add(2, third)
+	for key, want := range map[uint64]bool{0: true, 1: false, 2: true} {
+		if _, ok := cache.lookup(key); ok != want {
+			t.Errorf("entry %d cached = %v, want %v", key, ok, want)
+		}
+	}
+	if want := first.memoryBytes() + third.memoryBytes(); cache.bytes != want {
+		t.Errorf("cache counts %d bytes, want %d for two entries after eviction", cache.bytes, want)
+	}
+}
+
+func TestFamilyCacheReplacesKeyWithEntryOfDifferentSize(t *testing.T) {
+	cache := newFamilyCache()
+	small := cachedFamily{raw: make([]byte, 16), family: &dto.MetricFamily{}}
+	large := sizedEntry(1 << 20)
+	cache.add(1, small)
+	cache.add(1, large)
+	if want := large.memoryBytes(); cache.bytes != want {
+		t.Fatalf("cache counts %d bytes, want %d after replacing a %d-byte entry",
+			cache.bytes, want, small.memoryBytes())
+	}
+	fill := sizedEntry((familyCacheBytes-large.memoryBytes())/3 + 1)
+	cache.add(2, fill)
+	if _, ok := cache.lookup(2); !ok {
+		t.Fatal("entry 2 was evicted; the replaced entry's size was not subtracted")
+	}
+	if want := fill.memoryBytes(); cache.bytes != want {
+		t.Errorf("cache counts %d bytes, want %d for entry 2", cache.bytes, want)
+	}
+}
+
 func BenchmarkMetricsParser(b *testing.B) {
 	// The vLLM page with its cache_config_info sample replaced by one sample of 40 labels and an
 	// engine label per rank.
