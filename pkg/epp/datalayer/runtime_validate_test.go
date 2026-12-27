@@ -288,3 +288,162 @@ func TestPollingIntervalsMatchConfigure(t *testing.T) {
 		})
 	}
 }
+
+type typedPollingExtractor struct {
+	*extractormocks.Extractor
+	extType string
+}
+
+func (e typedPollingExtractor) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: e.extType, Name: e.Extractor.TypedName().Name}
+}
+
+type singleSourcePollingExtractor struct {
+	typedPollingExtractor
+}
+
+func (singleSourcePollingExtractor) RequiresSingleSource() bool { return true }
+
+func newSingleSourceMock(name string) singleSourcePollingExtractor {
+	return singleSourcePollingExtractor{
+		typedPollingExtractor: typedPollingExtractor{
+			Extractor: extractormocks.NewPollingExtractor(name),
+			extType:   "single-ext",
+		},
+	}
+}
+
+func TestRuntimeConfigure_DuplicatePollingExtractorBinding(t *testing.T) {
+	newSrc := func(typeName, name string) *mocks.MetricsDataSource {
+		return mocks.NewDataSource(fwkplugin.TypedName{Type: typeName, Name: name})
+	}
+
+	t.Run("stateless_shared_across_two_sources_allowed", func(t *testing.T) {
+		r := NewRuntime(0)
+		shared := extractormocks.NewPollingExtractor("models-data-extractor")
+		require.NoError(t, r.Configure(&Config{
+			Sources: []DataSourceConfig{
+				{Plugin: newSrc("poll-a", "src-a"), Extractors: []fwkplugin.Plugin{shared}},
+				{Plugin: newSrc("poll-b", "src-b"), Extractors: []fwkplugin.Plugin{shared}},
+			},
+		}, newTestLogger(t)))
+	})
+
+	t.Run("same_default_pending_extractors_on_one_source_allowed", func(t *testing.T) {
+		r := NewRuntime(0)
+		def := newSrc("models-src", "models-data-source")
+		first := extractormocks.NewPollingExtractor("models-data-extractor")
+		second := extractormocks.NewPollingExtractor("models-data-extractor")
+		require.NoError(t, r.Register(fwkdl.PendingRegistration{
+			Owner: fwkplugin.TypedName{Type: "models-responder", Name: "first"}, SourceType: "models-src",
+			Extractor: first, DefaultSource: def,
+		}))
+		require.NoError(t, r.Register(fwkdl.PendingRegistration{
+			Owner: fwkplugin.TypedName{Type: "models-responder", Name: "second"}, SourceType: "models-src",
+			Extractor: second, DefaultSource: newSrc("models-src", "models-data-source"),
+		}))
+		require.NoError(t, r.Configure(nil, newTestLogger(t)))
+	})
+
+	t.Run("restricted_two_configured_sources_rejected", func(t *testing.T) {
+		r := NewRuntime(0)
+		shared := newSingleSourceMock("shared-ext")
+		err := r.Configure(&Config{
+			Sources: []DataSourceConfig{
+				{Plugin: newSrc("poll-a", "src-a"), Extractors: []fwkplugin.Plugin{shared}},
+				{Plugin: newSrc("poll-b", "src-b"), Extractors: []fwkplugin.Plugin{shared}},
+			},
+		}, newTestLogger(t))
+		require.ErrorIs(t, err, ErrDuplicateExtractorBinding)
+	})
+
+	t.Run("restricted_configured_and_pending_rejected", func(t *testing.T) {
+		r := NewRuntime(0)
+		shared := newSingleSourceMock("shared-ext")
+		require.NoError(t, r.Register(fwkdl.PendingRegistration{
+			Owner: fwkplugin.TypedName{Type: "owner", Name: "p"}, SourceType: "poll-b", Extractor: shared,
+		}))
+		err := r.Configure(&Config{
+			Sources: []DataSourceConfig{
+				{Plugin: newSrc("poll-a", "src-a"), Extractors: []fwkplugin.Plugin{shared}},
+				{Plugin: newSrc("poll-b", "src-b")},
+			},
+		}, newTestLogger(t))
+		require.ErrorIs(t, err, ErrDuplicateExtractorBinding)
+	})
+
+	t.Run("restricted_two_pending_sources_rejected", func(t *testing.T) {
+		r := NewRuntime(0)
+		shared := newSingleSourceMock("shared-ext")
+		require.NoError(t, r.Register(fwkdl.PendingRegistration{
+			Owner: fwkplugin.TypedName{Type: "owner", Name: "a"}, SourceType: "poll-a", Extractor: shared,
+		}))
+		require.NoError(t, r.Register(fwkdl.PendingRegistration{
+			Owner: fwkplugin.TypedName{Type: "owner", Name: "b"}, SourceType: "poll-b", Extractor: shared,
+		}))
+		err := r.Configure(&Config{
+			Sources: []DataSourceConfig{
+				{Plugin: newSrc("poll-a", "src-a")},
+				{Plugin: newSrc("poll-b", "src-b")},
+			},
+		}, newTestLogger(t))
+		require.ErrorIs(t, err, ErrDuplicateExtractorBinding)
+	})
+
+	t.Run("restricted_configured_and_auto_created_default_rejected", func(t *testing.T) {
+		r := NewRuntime(0)
+		shared := newSingleSourceMock("shared-ext")
+		require.NoError(t, r.Register(fwkdl.PendingRegistration{
+			Owner: fwkplugin.TypedName{Type: "owner", Name: "b"}, SourceType: "poll-b",
+			Extractor: shared, DefaultSource: newSrc("poll-b", "def-b"),
+		}))
+		err := r.Configure(&Config{
+			Sources: []DataSourceConfig{
+				{Plugin: newSrc("poll-a", "src-a"), Extractors: []fwkplugin.Plugin{shared}},
+			},
+		}, newTestLogger(t))
+		require.ErrorIs(t, err, ErrDuplicateExtractorBinding)
+	})
+
+	t.Run("restricted_two_auto_created_defaults_rejected", func(t *testing.T) {
+		r := NewRuntime(0)
+		shared := newSingleSourceMock("shared-ext")
+		require.NoError(t, r.Register(fwkdl.PendingRegistration{
+			Owner: fwkplugin.TypedName{Type: "owner", Name: "a"}, SourceType: "poll-a",
+			Extractor: shared, DefaultSource: newSrc("poll-a", "def-a"),
+		}))
+		require.NoError(t, r.Register(fwkdl.PendingRegistration{
+			Owner: fwkplugin.TypedName{Type: "owner", Name: "b"}, SourceType: "poll-b",
+			Extractor: shared, DefaultSource: newSrc("poll-b", "def-b"),
+		}))
+		err := r.Configure(nil, newTestLogger(t))
+		require.ErrorIs(t, err, ErrDuplicateExtractorBinding)
+	})
+
+	t.Run("restricted_pending_yields_to_user_override_on_second_source", func(t *testing.T) {
+		r := NewRuntime(0)
+		extA := newSingleSourceMock("shared-ext")
+		extB := newSingleSourceMock("override-ext")
+		require.NoError(t, r.Register(fwkdl.PendingRegistration{
+			Owner: fwkplugin.TypedName{Type: "owner", Name: "b"}, SourceType: "poll-b", Extractor: extA,
+		}))
+		require.NoError(t, r.Configure(&Config{
+			Sources: []DataSourceConfig{
+				{Plugin: newSrc("poll-a", "src-a"), Extractors: []fwkplugin.Plugin{extA}},
+				{Plugin: newSrc("poll-b", "src-b"), Extractors: []fwkplugin.Plugin{extB}},
+			},
+		}, newTestLogger(t)))
+	})
+
+	t.Run("restricted_separate_named_instances_allowed", func(t *testing.T) {
+		r := NewRuntime(0)
+		extA := newSingleSourceMock("spec-a")
+		extB := newSingleSourceMock("spec-b")
+		require.NoError(t, r.Configure(&Config{
+			Sources: []DataSourceConfig{
+				{Plugin: newSrc("poll-a", "src-a"), Extractors: []fwkplugin.Plugin{extA}},
+				{Plugin: newSrc("poll-b", "src-b"), Extractors: []fwkplugin.Plugin{extB}},
+			},
+		}, newTestLogger(t)))
+	})
+}
