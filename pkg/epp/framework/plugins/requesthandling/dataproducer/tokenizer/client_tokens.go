@@ -18,6 +18,7 @@ package tokenizer
 
 import (
 	"encoding/json"
+	"strings"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -70,13 +71,59 @@ func clientPromptTokenIDs(body *fwkrequest.InferenceRequestBody) (ids [][]uint32
 	}
 	// vLLM renders chat completions and Responses requests that set
 	// return_prompt_text; Messages requests drop the field on conversion.
-	if body.Messages == nil && reqcommon.BoolFieldEnabled(payload, reqcommon.FieldReturnPromptText) {
+	if returnPromptTextEnabled(body, payload) {
 		return nil, "return_prompt_text is set"
 	}
 	if parsed := parseTokenIDList(rawIDs); parsed != nil {
 		return [][]uint32{parsed}, ""
 	}
 	return nil, "malformed or empty"
+}
+
+// returnPromptTextEnabled reports whether vLLM renders the request instead of
+// reusing kv_transfer_params.prompt_token_ids because the client asked for the
+// prompt text. A Chat Completions request parses the field as a pydantic bool,
+// so false, 0, and their spellings count as unset; a Responses request carries
+// it as an extra field, where any value but false or null counts as set.
+// Messages requests drop the field when vLLM converts them.
+func returnPromptTextEnabled(body *fwkrequest.InferenceRequestBody, payload fwkrequest.PayloadMap) bool {
+	if body.Messages != nil {
+		return false
+	}
+	if body.ChatCompletions != nil {
+		value, set := reqcommon.FieldValue(payload, reqcommon.FieldReturnPromptText)
+		return set && pydanticBoolSet(value)
+	}
+	return reqcommon.BoolFieldEnabled(payload, reqcommon.FieldReturnPromptText)
+}
+
+// pydanticBoolSet reports whether pydantic reads a boolean field value as true.
+// It accepts booleans, 0 and 1, and the true/false spellings in any letter case;
+// a value it cannot parse reaches the worker as a request error, so count it as
+// set.
+func pydanticBoolSet(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case float64:
+		return v != 0
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			return f != 0
+		}
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
+	case string:
+		switch strings.ToLower(v) {
+		case "0", "off", "f", "false", "n", "no":
+			return false
+		case "1", "on", "t", "true", "y", "yes":
+			return true
+		}
+	}
+	return true
 }
 
 // hasTruncatePromptTokens reports whether the request carries a non-null

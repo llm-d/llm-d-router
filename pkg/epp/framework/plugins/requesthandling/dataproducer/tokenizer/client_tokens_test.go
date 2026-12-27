@@ -132,8 +132,9 @@ func TestProduce_ClientPromptTokenIDsOnEveryChatShapedAPI(t *testing.T) {
 }
 
 // TestProduce_ClientPromptTokenIDsKeptWithoutReturnPromptText checks that a
-// false or null return_prompt_text keeps the supplied IDs, as does a Messages
-// request, which vLLM converts without the field.
+// false return_prompt_text or its chat-completions pydantic false forms keep
+// the supplied IDs, as does a null value and a Messages request, which vLLM
+// converts without the field.
 func TestProduce_ClientPromptTokenIDsKeptWithoutReturnPromptText(t *testing.T) {
 	ids := json.RawMessage(`{"prompt_token_ids":[3,4]}`)
 	for name, body := range map[string]*fwkrequest.InferenceRequestBody{
@@ -142,6 +143,21 @@ func TestProduce_ClientPromptTokenIDsKeptWithoutReturnPromptText(t *testing.T) {
 		}),
 		"chat_raw_false": chatBodyWithPayload(fwkrequest.PayloadMap{
 			reqcommon.FieldReturnPromptText: json.RawMessage(`false`), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_zero": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: float64(0), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_raw_zero": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: json.RawMessage(`0`), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_string_false": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: "false", reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_raw_string_false": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: json.RawMessage(`"false"`), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_string_uppercase_false": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: "FALSE", reqcommon.FieldKVTransferParams: ids,
 		}),
 		"chat_null": chatBodyWithPayload(fwkrequest.PayloadMap{
 			reqcommon.FieldReturnPromptText: nil, reqcommon.FieldKVTransferParams: ids,

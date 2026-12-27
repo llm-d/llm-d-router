@@ -28,10 +28,12 @@ templating and tokenizing the messages. The EPP drops a client-supplied
 trusted caller or an EPP plugin supplies these IDs. A request with media content
 or `echo` set skips the supplied IDs, since vLLM then ignores the field; for media,
 the render also supplies the multimodal features. So does a chat completions or
-Responses request with `return_prompt_text` set to anything but `false` or `null`,
-which vLLM v0.34.1rc0 and later render; renderer and workers must run the same side
-of that version. When the IDs are skipped, the configured backend renders,
-estimates, or publishes no tokens. The supplied IDs are stored in
+Responses request whose `return_prompt_text` vLLM v0.34.1rc0 and later render;
+chat completions parse the field as a pydantic bool, so false, `0`, and their
+spellings are unset, while a Responses request treats any value but false or
+null as set. Renderer and workers must run the same side of that version. When
+the IDs are skipped, the configured backend renders, estimates, or publishes no
+tokens. The supplied IDs are stored in
 `TokenizedRequest` as sent, so other engine-side preprocessing such as
 `add_special_tokens` is not reflected. Multi-modal features are flattened into the upstream
 list shape, sorted by placeholder offset.
