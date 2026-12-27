@@ -190,8 +190,13 @@ func TestValidatePipeline(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "epp_split_after_a_gateway_step_is_rejected",
+			name:    "epp_split_after_render_is_rejected",
 			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{render, split, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "epp_split_after_async_broker_and_render_is_rejected",
+			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{broker, render, split, decode}},
 			wantErr: true,
 		},
 		{
@@ -951,6 +956,23 @@ func TestBuildAcceptsSupportedHandoff(t *testing.T) {
 				t.Fatalf("Build: %v", err)
 			}
 		})
+	}
+}
+
+// The builder merges the pipeline's connector defaults into every step's
+// params, epp-split included, which must ignore them.
+func TestBuildEPPSplitIgnoresPipelineConnectorDefaults(t *testing.T) {
+	cfg := &config.Config{Pipeline: config.PipelineConfig{
+		KVConnector:       kv.SGLang,
+		KVConnectorParams: map[string]any{"bootstrap_port": 8998},
+		Steps: []config.StepConfig{
+			{Type: eppsplit.StepName, Params: map[string]any{"percent": map[string]any{"canary": 5}}},
+			{Type: steps.PrefillStepName},
+			{Type: steps.DecodeStepName},
+		},
+	}}
+	if _, err := Build(cfg, gateway.New(config.GatewayConfig{})); err != nil {
+		t.Fatalf("Build: %v", err)
 	}
 }
 

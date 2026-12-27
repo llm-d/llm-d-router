@@ -24,19 +24,15 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
-const (
-	// DefaultHeader carries the chosen EPP version on every gateway hop.
-	DefaultHeader = "x-llm-d-epp-version"
-	// DefaultVersion receives the share no percent lists.
-	DefaultVersion = "stable"
-)
+// DefaultVersion receives the share no percent lists.
+const DefaultVersion = "stable"
 
-// Split names the version each request goes to.
+// Split names the version each request goes to. Version names are
+// lowercased, as the config loader lowercases the percent keys.
 type Split struct {
 	// Default is the version for the share no percent lists. Defaults to
 	// "stable".
@@ -57,9 +53,6 @@ type Split struct {
 // Config is the epp-split step's params.
 type Config struct {
 	Split
-	// Header carries the chosen version on every gateway hop. The gateway
-	// routes on it. Defaults to x-llm-d-epp-version.
-	Header string `json:"header,omitempty"`
 	// SessionHeaders key the sticky pick, first present wins. Without one,
 	// the conversation up to its first user message keys it, and a request
 	// with neither is drawn at random. The conversation is read from the JSON
@@ -73,12 +66,11 @@ func parseConfig(params map[string]any) (*Config, error) {
 	for k, v := range params {
 		clean[k] = v
 	}
-	// The entrypoint injects connector and format defaults into every
+	// The builder merges the pipeline's connector defaults into every
 	// step's params; they are not epp-split settings.
 	delete(clean, steps.ParamKVConnector)
+	delete(clean, steps.ParamKVConnectorParams)
 	delete(clean, steps.ParamECConnector)
-	delete(clean, config.ParamWorkerFormat)
-	delete(clean, config.ParamUseOpenAIFormat)
 
 	raw, err := json.Marshal(clean)
 	if err != nil {
@@ -95,10 +87,6 @@ func parseConfig(params map[string]any) (*Config, error) {
 }
 
 func (c *Config) validate() error {
-	c.Header = strings.ToLower(c.Header)
-	if c.Header == "" {
-		c.Header = DefaultHeader
-	}
 	if len(c.SessionHeaders) == 0 {
 		c.SessionHeaders = []string{reqcommon.SessionIDHeaderKey}
 	}
@@ -111,11 +99,22 @@ func (c *Config) validate() error {
 }
 
 func (s *Split) validate() error {
+	s.Default = strings.ToLower(s.Default)
 	if s.Default == "" {
 		s.Default = DefaultVersion
 	}
+	percent := make(map[string]float64, len(s.Percent))
+	for version, value := range s.Percent {
+		lower := strings.ToLower(version)
+		if _, dup := percent[lower]; dup {
+			return fmt.Errorf("percent lists %q twice, in different case", lower)
+		}
+		percent[lower] = value
+	}
+	s.Percent = percent
 	for i := range s.Routes {
 		route := &s.Routes[i]
+		route.To = strings.ToLower(route.To)
 		if route.To == "" {
 			return fmt.Errorf("routes[%d].to must name a version", i)
 		}
@@ -126,7 +125,7 @@ func (s *Split) validate() error {
 	if err := trafficsplit.ValidatePercent("percent", s.Percent); err != nil {
 		return err
 	}
-	s.shares = make(map[string]float64, len(s.Percent)+1)
+	s.shares = make(map[string]float64, len(s.Percent))
 	sum := 0.0
 	for version, percent := range s.Percent {
 		sum += percent

@@ -84,7 +84,7 @@ func ValidatePercent(field string, percent map[string]float64) error {
 	sum := 0.0
 	for target, value := range percent {
 		if target == "" {
-			return fmt.Errorf("%s must not have an empty class", field)
+			return fmt.Errorf("%s must not have an empty target", field)
 		}
 		if value < 0 || value > 100 {
 			return fmt.Errorf("%s[%q]=%v must be within [0, 100]", field, target, value)

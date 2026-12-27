@@ -60,7 +60,7 @@ func TestValidatePercent(t *testing.T) {
 		percent map[string]float64
 		wantErr string
 	}{
-		"empty_target": {map[string]float64{"": 5}, "must not have an empty class"},
+		"empty_target": {map[string]float64{"": 5}, "must not have an empty target"},
 		"negative":     {map[string]float64{"a": -1}, "must be within [0, 100]"},
 		"over_100":     {map[string]float64{"a": 60, "b": 50}, "more than 100"},
 		"exactly_100":  {map[string]float64{"a": 60, "b": 40}, ""},

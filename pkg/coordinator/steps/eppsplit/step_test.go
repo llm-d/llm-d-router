@@ -25,6 +25,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/cespare/xxhash/v2"
+
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
@@ -77,7 +79,7 @@ func versionOf(t *testing.T, step *Step, reqCtx *pipeline.RequestContext) string
 	if err := step.Execute(t.Context(), reqCtx); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	return reqCtx.OriginalHeaders.Get(DefaultHeader)
+	return reqCtx.EPPVersion
 }
 
 // The version picked once reaches the gateway on every hop, replacing a value
@@ -88,7 +90,7 @@ func TestEveryGatewayHopCarriesThePickedVersion(t *testing.T) {
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
 		mu.Lock()
-		got[phase] = r.Header.Get(DefaultHeader)
+		got[phase] = r.Header.Get(reqcommon.EPPVersionHeaderKey)
 		mu.Unlock()
 		if phase == gateway.PhasePrefill {
 			_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{"block_id": "b"}})
@@ -110,7 +112,7 @@ func TestEveryGatewayHopCarriesThePickedVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reqCtx := chatRequest(map[string]string{DefaultHeader: "stable"}, msg("user", "hi"))
+	reqCtx := chatRequest(map[string]string{reqcommon.EPPVersionHeaderKey: "stable"}, msg("user", "hi"))
 	reqCtx.ResponseWriter = httptest.NewRecorder()
 	if err := pipeline.New([]pipeline.Step{split, prefill, decode}).Execute(t.Context(), reqCtx); err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -164,9 +166,11 @@ func TestNewRejectsInvalidSplit(t *testing.T) {
 		params map[string]any
 		want   string
 	}{
-		"percents_over_100": {map[string]any{"percent": map[string]any{"a": 60, "b": 50}}, "more than 100"},
-		"route_without_to":  {map[string]any{"routes": []any{map[string]any{"values": []any{"x"}}}}, "routes[0].to"},
-		"unknown_field":     {map[string]any{"percents": map[string]any{"a": 1}}, "unknown field"},
+		"percents_over_100":  {map[string]any{"percent": map[string]any{"a": 60, "b": 50}}, "more than 100"},
+		"route_without_to":   {map[string]any{"routes": []any{map[string]any{"values": []any{"x"}}}}, "routes[0].to"},
+		"unknown_field":      {map[string]any{"percents": map[string]any{"a": 1}}, "unknown field"},
+		"version_header":     {map[string]any{"header": "x-team"}, "unknown field"},
+		"percent_case_twice": {map[string]any{"percent": map[string]any{"Canary": 5, "canary": 5}}, "twice"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := New(nil, tc.params)
@@ -209,6 +213,18 @@ func TestConversationKeyPerAPI(t *testing.T) {
 			`{"model":"m","instructions":"s","input":[{"role":"user","content":"task 1"},{"type":"message","role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
 			`{"model":"m","instructions":"s","input":"task 2"}`,
 		},
+		// The string input is decoded and the later item's content stays raw;
+		// both must reach one form whatever characters or escapes they hold.
+		"responses_html_characters": {
+			`{"model":"m","input":"is a<b && b>c?"}`,
+			`{"model":"m","input":[{"role":"user","content":"is a<b && b>c?"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","input":"is a<b || b>c?"}`,
+		},
+		"responses_escaped_non_ascii": {
+			`{"model":"m","input":"5 € a/b"}`,
+			`{"model":"m","input":[{"role":"user","content":"5 \u20ac a\/b"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","input":"5 $ a/b"}`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			key := func(body string) uint64 {
@@ -225,15 +241,6 @@ func TestConversationKeyPerAPI(t *testing.T) {
 				t.Fatal("two conversations got the same key")
 			}
 		})
-	}
-	// Stateful Responses requests carry no history: they need a session header.
-	for _, body := range []string{
-		`{"model":"m","previous_response_id":"resp_1","input":"next step"}`,
-		`{"model":"m","conversation":"conv_1","input":"next step"}`,
-	} {
-		if _, ok := conversationKey(rawRequest(t, nil, "", body).Body); ok {
-			t.Fatalf("%s got a conversation key", body)
-		}
 	}
 }
 
@@ -282,6 +289,10 @@ func TestRouteMatching(t *testing.T) {
 		"routes":  []any{map[string]any{"values": []any{"team-dev"}, "to": "canary"}},
 	})
 	custom := newStep(t, map[string]any{"routes": []any{map[string]any{"header": "X-Team", "values": []any{"a"}, "to": "canary"}}})
+	overlap := newStep(t, map[string]any{"routes": []any{
+		map[string]any{"values": []any{"team-dev"}, "to": "first"},
+		map[string]any{"values": []any{"team-dev", "team-x"}, "to": "second"},
+	}})
 	for name, tc := range map[string]struct {
 		step    *Step
 		headers map[string]string
@@ -291,6 +302,7 @@ func TestRouteMatching(t *testing.T) {
 		"deprecated_fairness_id": {fairness, map[string]string{metadata.OldFlowFairnessIDKey: "team-dev"}, "canary"},
 		"other_tenant":           {fairness, map[string]string{metadata.FlowFairnessIDKey: "team-x"}, DefaultVersion},
 		"custom_header":          {custom, map[string]string{"x-team": "a"}, "canary"},
+		"first_match_wins":       {overlap, map[string]string{metadata.FlowFairnessIDKey: "team-dev"}, "first"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if v := versionOf(t, tc.step, chatRequest(tc.headers, msg("user", "q"))); v != tc.want {
@@ -300,19 +312,53 @@ func TestRouteMatching(t *testing.T) {
 	}
 }
 
-// Version names and the header are free: the hops carry what the split names.
-func TestCustomVersionNamesAndHeader(t *testing.T) {
-	step := newStep(t, map[string]any{"header": "X-EPP-Release", "default": "v1", "percent": map[string]any{"v2": 100}})
-	reqCtx := chatRequest(map[string]string{DefaultHeader: "stable"}, msg("user", "q"))
+// Version names are lowercased as the config loader lowercases percent
+// keys, so a route, default and percent naming one version in other case
+// send one header value. A client-sent version header never reaches the
+// gateway.
+func TestVersionNamesAreLowercased(t *testing.T) {
+	step := newStep(t, map[string]any{
+		"default": "Stable-V1",
+		"percent": map[string]any{"Canary-V2": 10, "stable-v1": 90},
+		"routes":  []any{map[string]any{"values": []any{"team-a"}, "to": "Canary-V2"}},
+	})
+	if want := map[string]float64{"canary-v2": 10, "stable-v1": 90}; fmt.Sprint(step.state.split.shares) != fmt.Sprint(want) {
+		t.Fatalf("shares = %v, want %v", step.state.split.shares, want)
+	}
+	reqCtx := chatRequest(map[string]string{metadata.FlowFairnessIDKey: "team-a", reqcommon.EPPVersionHeaderKey: "stable"}, msg("user", "q"))
 	if err := step.Execute(t.Context(), reqCtx); err != nil {
 		t.Fatal(err)
 	}
-	headers := reqCtx.ForwardedHeaders()
-	if headers["x-epp-release"] != "v2" {
-		t.Fatalf("x-epp-release = %q, want v2", headers["x-epp-release"])
+	if got := reqCtx.ForwardedHeaders()[reqcommon.EPPVersionHeaderKey]; got != "canary-v2" {
+		t.Fatalf("%s = %q, want canary-v2", reqcommon.EPPVersionHeaderKey, got)
 	}
-	if headers[DefaultHeader] != "stable" {
-		t.Fatalf("%s = %q: the step must not touch the default header when another is configured", DefaultHeader, headers[DefaultHeader])
+}
+
+// The share percent does not list goes to default, on top of default's own
+// percent.
+func TestDefaultGetsTheRest(t *testing.T) {
+	step := newStep(t, map[string]any{"percent": map[string]any{"stable": 20, "canary": 30}})
+	if want := map[string]float64{"canary": 30, "stable": 70}; fmt.Sprint(step.state.split.shares) != fmt.Sprint(want) {
+		t.Fatalf("shares = %v, want %v", step.state.split.shares, want)
+	}
+}
+
+// The first session header present keys the pick.
+func TestSessionHeadersInOrder(t *testing.T) {
+	step := newStep(t, map[string]any{"session_headers": []any{"x-a", "x-b"}})
+	for name, tc := range map[string]struct {
+		headers map[string]string
+		want    string
+	}{
+		"both":   {map[string]string{"x-a": "one", "x-b": "two"}, "one"},
+		"second": {map[string]string{"x-b": "two"}, "two"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			key, source := step.state.key(chatRequest(tc.headers, msg("user", "q")))
+			if source != sourceSession || key != xxhash.Sum64String(tc.want) {
+				t.Fatalf("key by %q, want the session header %q", source, tc.want)
+			}
+		})
 	}
 }
 

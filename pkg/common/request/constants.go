@@ -33,6 +33,10 @@ const (
 	// request. The coordinator sets it on every phase call, Envoy routes on it,
 	// and the header-profile-handler reads it.
 	EPPProfileHeaderKey = "x-llm-d-epp-profile"
+	// EPPVersionHeaderKey names the EPP version the coordinator epp-split step
+	// picked for a request. The coordinator sets it on every phase call and
+	// Envoy routes on it to that version's EPPs.
+	EPPVersionHeaderKey = "x-llm-d-epp-version"
 	// DisaggregatedRevisionHeaderKey carries the selected rollout revision
 	// between phases of a disaggregated request.
 	DisaggregatedRevisionHeaderKey = "x-llm-d-disagg-revision"

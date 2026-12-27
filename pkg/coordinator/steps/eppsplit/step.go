@@ -17,7 +17,7 @@ limitations under the License.
 // Package eppsplit provides the epp-split coordinator step, which sends a
 // fixed percent of sessions to a canary EPP. It picks a version once per
 // request and sets it as a header that every gateway hop carries, so the
-// gateway routes render, prefill and decode to the same EPP version.
+// gateway routes encode, prefill and decode to the same EPP version.
 package eppsplit
 
 import (
@@ -30,7 +30,9 @@ import (
 	"net/http"
 
 	"github.com/cespare/xxhash/v2"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -57,7 +59,6 @@ func init() {
 
 // state is the step's configuration.
 type state struct {
-	header         string
 	sessionHeaders []string
 	split          *Split
 }
@@ -82,17 +83,22 @@ func newState(params map[string]any) (*state, error) {
 		return nil, fmt.Errorf("%s: %w", StepName, err)
 	}
 	split := cfg.Split
-	return &state{header: cfg.Header, sessionHeaders: cfg.SessionHeaders, split: &split}, nil
+	return &state{sessionHeaders: cfg.SessionHeaders, split: &split}, nil
 }
 
 // Name returns the step name.
 func (s *Step) Name() string { return StepName }
 
-// Execute sets the version header, replacing any value the client sent.
-func (s *Step) Execute(_ context.Context, reqCtx *pipeline.RequestContext) error {
-	st := s.state
-	version, source := st.pick(reqCtx)
-	reqCtx.OriginalHeaders.Set(st.header, version)
+// Execute picks the version every phase call carries. The server strips a
+// client-sent version header on every path, so only this pick reaches the
+// gateway.
+func (s *Step) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
+	version, source := s.state.pick(reqCtx)
+	if source == sourceRandom {
+		log.FromContext(ctx).WithName(StepName).V(logutil.DEBUG).Info(
+			"no session header or conversation prefix, drew the EPP version at random", "version", version)
+	}
+	reqCtx.EPPVersion = version
 	coordmetrics.IncEPPSplit(reqCtx.Model, version, source)
 	return nil
 }
@@ -115,13 +121,15 @@ func (st *state) pick(reqCtx *pipeline.RequestContext) (string, string) {
 	return trafficsplit.Pick(split.shares, key), source
 }
 
-// headerValue returns the header's value, reading the fairness ID under its
-// deprecated name too, as the EPP does.
+// headerValue returns the header's value, also under its deprecated names,
+// as the EPP reads it.
 func headerValue(headers http.Header, name string) string {
-	if v := headers.Get(name); v != "" || name != metadata.FlowFairnessIDKey {
-		return v
+	for _, alias := range metadata.HeaderNames(name) {
+		if v := headers.Get(alias); v != "" {
+			return v
+		}
 	}
-	return headers.Get(metadata.OldFlowFairnessIDKey)
+	return ""
 }
 
 // key returns the sticky key of the request: a session header, else the
@@ -144,14 +152,9 @@ func (st *state) key(reqCtx *pipeline.RequestContext) (uint64, string) {
 //
 // The server keeps messages, input and the other uninspected fields as
 // json.RawMessage, so they are decoded here, one item at a time, stopping at
-// the first user message rather than decoding the whole history.
+// the first user message rather than decoding the whole history. The server
+// rejects stateful Responses requests before any step runs.
 func conversationKey(body map[string]any) (uint64, bool) {
-	// A Responses request referencing server-side state omits earlier turns.
-	for _, field := range []string{reqcommon.FieldPreviousResponseID, reqcommon.FieldConversation} {
-		if _, set := reqcommon.FieldValue(body, field); set {
-			return 0, false
-		}
-	}
 	var digest xxhash.Digest
 	digest.Reset()
 	write := func(v any) bool {
@@ -165,21 +168,21 @@ func conversationKey(body map[string]any) (uint64, bool) {
 	}
 	// Anthropic messages put the system prompt beside the messages, and
 	// Responses put instructions beside the input.
-	for _, field := range []string{"cache_salt", "system", "instructions"} {
+	for _, field := range []string{reqcommon.FieldCacheSalt, "system", reqcommon.FieldInstructions} {
 		if v, ok := body[field]; ok && !write(v) {
 			return 0, false
 		}
 	}
-	items, ok := body["messages"]
+	items, ok := body[reqcommon.FieldMessages]
 	if !ok {
-		input, ok := body["input"]
+		input, ok := body[reqcommon.FieldInput]
 		if !ok {
 			return 0, false
 		}
 		// A string input is one user message.
 		if text, isText := stringValue(input); isText {
 			// Write it as the user item a later turn sends it as.
-			if text == "" || !write("user") || !write(text) {
+			if text == "" || !write(reqcommon.RoleUser) || !write(text) {
 				return 0, false
 			}
 			return digest.Sum64(), true
@@ -189,10 +192,10 @@ func conversationKey(body map[string]any) (uint64, bool) {
 	found := false
 	err := eachItem(items, func(item map[string]json.RawMessage) bool {
 		var role string
-		if json.Unmarshal(item["role"], &role) != nil || !write(role) || !write(item["content"]) {
+		if json.Unmarshal(item[reqcommon.FieldRole], &role) != nil || !write(role) || !write(item[reqcommon.FieldContent]) {
 			return false
 		}
-		found = role == "user"
+		found = role == reqcommon.RoleUser
 		return !found
 	})
 	if err != nil || !found {
@@ -212,21 +215,24 @@ func stringValue(v any) (string, bool) {
 	return s, ok
 }
 
-// compactJSON returns v as compact JSON, so a field sent with other
-// whitespace on a later turn hashes the same.
+// compactJSON returns v in one canonical JSON form, so the same text hashes
+// the same whether a turn sends it raw or decoded, with other whitespace or
+// with other escaping (\u00e9, \/, \u003c).
 func compactJSON(v any) ([]byte, bool) {
-	raw, isRaw := v.(json.RawMessage)
-	if !isRaw {
-		var err error
-		if raw, err = json.Marshal(v); err != nil {
+	if raw, isRaw := v.(json.RawMessage); isRaw {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&v); err != nil {
 			return nil, false
 		}
 	}
 	var buf bytes.Buffer
-	if err := json.Compact(&buf, raw); err != nil {
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
 		return nil, false
 	}
-	return buf.Bytes(), true
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), true
 }
 
 // eachItem calls fn on each object of an array, given as json.RawMessage or

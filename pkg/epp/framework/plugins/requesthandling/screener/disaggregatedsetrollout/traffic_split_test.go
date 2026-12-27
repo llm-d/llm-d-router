@@ -108,7 +108,7 @@ func TestApplyTrafficSplit(t *testing.T) {
 
 func TestValidate_TrafficSplit(t *testing.T) {
 	bad := map[string]*TrafficSplit{
-		"empty class":     {LabelKey: testClassLabel, Percent: map[string]float64{"": 5}},
+		"empty target":    {LabelKey: testClassLabel, Percent: map[string]float64{"": 5}},
 		"within [0, 100]": {LabelKey: testClassLabel, Percent: map[string]float64{"canary": 101}},
 		"more than 100":   {LabelKey: testClassLabel, Percent: map[string]float64{"a": 60, "b": 50}},
 		"must be within":  {LabelKey: testClassLabel, Percent: map[string]float64{"canary": -1}},
