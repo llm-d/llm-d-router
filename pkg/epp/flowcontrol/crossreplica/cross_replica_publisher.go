@@ -107,9 +107,10 @@ func (p *Publisher) PeerDemand() flowcontrol.PeerDemand {
 // before Run, and scope must not be the publisher's own.
 func (p *Publisher) DeploymentDemand(scope string) flowcontrol.DeploymentDemand {
 	source := newPriorityBandDemandSource(p.registry, scope, nil)
-	// A syncer reads a key only where a value is published. This replica holds no requests for the deployment, so it
-	// publishes zero, which changes no sum.
-	source.spec.Read = func(string) fwkdl.Cloneable { return &bandDemand{} }
+	// This replica only reads the key. With this ownership and no value of its own, a syncer keeps the values of the
+	// deployment's replicas, publishes nothing, and does not count this replica as one of them.
+	source.spec.Ownership = fwkdl.OwnershipSingleOwner
+	source.spec.Read = func(string) fwkdl.Cloneable { return nil }
 	view := newPeerDemandView(p.syncer, source, p.registry, scope, p.interval, p.clock)
 	source.afterPublish = view.refresh
 	p.sources = append(p.sources, source)

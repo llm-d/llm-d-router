@@ -96,6 +96,7 @@ This matters when the decode EPP holds requests back while decode is below the l
 
 - **Name.** The value is the `<namespace>/<name>` under which the decode EPP [publishes its band demand](../../../../../flowcontrol/README.md#publishing-priority-band-demand): its InferencePool in most deployments. With a wrong name the count stays zero. `llm_d_epp_flow_control_peer_queued_requests` reports the count per priority band, with the name in `inference_pool`.
 - **Both EPPs publish.** Both set `flowControl.crossReplica` to a syncer that reaches the replicas of both. The count is as old as the last sync.
+- **Peer discovery.** With [`p2p-syncer`](../../../datalayer/cross_plugin/p2p/README.md) and [`k8s-peer-discovery`](../../../../../../../docs/peer-discovery.md), run both EPPs in one namespace, and give both a `selector` that matches the pods of both. By default a replica refuses connections from pods that its own discovery does not find, and the count then stays zero.
 - **Priority bands.** The count covers the bands that the prefill EPP has.
 - **Another EPP only.** An EPP that names its own deployment logs an error and ignores the option. Its replicas would count each other's queues and stop dispatching.
 

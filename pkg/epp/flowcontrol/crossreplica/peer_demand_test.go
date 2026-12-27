@@ -19,7 +19,9 @@ package crossreplica
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -262,16 +264,23 @@ type sharedDemandSyncer struct {
 }
 
 func (s *sharedDemandSyncer) Set(_ context.Context, spec fwkdl.CrossReplicaSpec, id string) error {
+	value, ok := spec.Read(id).(*bandDemand)
+	if !ok {
+		return nil
+	}
 	key := string(spec.StateKey) + ":" + id
 	if s.store[key] == nil {
 		s.store[key] = map[string]*bandDemand{}
 	}
-	s.store[key][s.replica] = spec.Read(id).(*bandDemand)
+	s.store[key][s.replica] = value
 	return nil
 }
 
 func (s *sharedDemandSyncer) Get(_ context.Context, spec fwkdl.CrossReplicaSpec, id string) (any, bool, error) {
-	values := []any{spec.Read(id)}
+	var values []any
+	if value := spec.Read(id); value != nil {
+		values = append(values, value)
+	}
 	for replica, v := range s.store[string(spec.StateKey)+":"+id] {
 		if replica != s.replica {
 			values = append(values, v)
@@ -305,6 +314,8 @@ func TestDeploymentDemand_ReadsTheOtherDeploymentOnly(t *testing.T) {
 	waiting, ok := demand.WaitingRequests()
 	assert.True(t, ok)
 	assert.Equal(t, uint64(7), waiting, "three queued requests on each decode replica and one dispatched")
+	assert.ElementsMatch(t, []string{"decode-a", "decode-b"},
+		slices.Collect(maps.Keys(store[PriorityBandDemandStateKeyPrefix+"ns/decode:100"])), "the reader publishes nothing")
 
 	require.NoError(t, decodeA.view.refresh(context.Background()))
 	queued, ok := decodeA.PeerDemand().QueuedRequests(100)
