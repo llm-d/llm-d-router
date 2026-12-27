@@ -135,6 +135,14 @@ func subCanonicalStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
 // parent resolves to no position on the canonical hash chain.
 const reasonUnresolvedSubCanonicalParent = "unresolved_sub_canonical_parent"
 
+// reasonUnresolvedParent labels a skipped store whose parent block the index
+// does not map, so that its blocks have no position on the hash chain.
+const reasonUnresolvedParent = "unresolved_parent"
+
+// reasonUnresolvedBlocks labels a skipped store without tokens, such as the
+// offload of a stored block, none of whose blocks the index maps.
+const reasonUnresolvedBlocks = "unresolved_blocks"
+
 // anchorableStore reports whether ev's engine blocks are smaller than the
 // canonical block, divide it evenly and carry their tokens, so that each one
 // has a position on the canonical hash chain.
@@ -1115,7 +1123,7 @@ func itemSpan(ef *kvblock.BlockExtraFeatures, k, engineBlockSize int) (int, int)
 // and can reference-count it.
 func (p *Pool) handleDeviceTierUpdate(
 	ctx context.Context, tokens []uint32, engineKeys []kvblock.BlockHash,
-	podEntries []kvblock.PodEntry, podIdentifier, deviceTier string,
+	podEntries []kvblock.PodEntry, podIdentifier, deviceTier string, specKind KVCacheSpecKind,
 ) bool {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
@@ -1139,6 +1147,10 @@ func (p *Pool) handleDeviceTierUpdate(
 	}
 
 	if len(resolvedKeys) == 0 {
+		// An anchored block is known, although no request key maps to it.
+		if !p.anchors.hasAny(podIdentifier, engineKeys) {
+			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reasonUnresolvedBlocks).Inc()
+		}
 		debugLogger.Info("no indexed engine keys found for device-tier update, skipping",
 			"podIdentifier", podIdentifier, "engineKeyCount", len(engineKeys))
 		return false
@@ -1639,6 +1651,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 							"blockSize", ev.BlockSize)
 						continue
 					}
+					metrics.KVEventStoresSkipped.WithLabelValues(
+						cacheKindLabel(specKind), reasonUnresolvedParent).Inc()
 					debugLogger.Error(err, "Failed to get request key for parent block",
 						"parentHash", ev.ParentHash,
 						"parentEngineKey", parentEngineKey,
@@ -1731,7 +1745,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			if len(requestKeys) == 0 {
-				resolved := p.handleDeviceTierUpdate(ctx, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier)
+				resolved := p.handleDeviceTierUpdate(ctx, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier, specKind)
 				// The dedup filter counts a tier that holds an anchored block
 				// whether or not the update named a request key, since an anchor
 				// lives while any scope references its block.
