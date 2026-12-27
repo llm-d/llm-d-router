@@ -147,24 +147,43 @@ func (p *VllmHTTPParser) RequestStreamUsage(requestPath string, payload request.
 	return m, injected
 }
 
+// decodeGenerateRequest scans the body once and decodes the heavy fields from
+// the slices that the scan returns. A body it cannot read this way goes through
+// encoding/json, which reads the remaining forms and returns the errors.
+func decodeGenerateRequest(rawBody []byte) (*request.GenerateRequest, map[string]any, error) {
+	if envelope, ok := parserutil.UnmarshalStrictEnvelope(rawBody); ok {
+		if generate, ok := request.GenerateRequestFromEnvelope(envelope); ok {
+			if limits, ok := parserutil.ObjectField(envelope, reqcommon.FieldSamplingParams); ok {
+				envelope[reqcommon.FieldSamplingParams] = limits
+			}
+			return generate, envelope, nil
+		}
+	}
+
+	bodyMap, err := parserutil.UnmarshalMapWithRawField(rawBody, "token_ids")
+	if err != nil {
+		return nil, nil, err
+	}
+	var generate request.GenerateRequest
+	if err := request.UnmarshalExactCase(rawBody, &generate); err != nil {
+		return nil, nil, fmt.Errorf("invalid generate request: %w", err)
+	}
+	return &generate, bodyMap, nil
+}
+
 // parseGenerateRequest decodes a /inference/v1/generate body into an
 // InferenceRequestBody. Token IDs are required; everything else is optional.
 func (p *VllmHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseResult, error) {
-	bodyMap, err := parserutil.UnmarshalMapWithRawField(rawBody, "token_ids")
+	generate, bodyMap, err := decodeGenerateRequest(rawBody)
 	if err != nil {
 		return nil, err
-	}
-
-	var generate request.GenerateRequest
-	if err := request.UnmarshalExactCase(rawBody, &generate); err != nil {
-		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 	if len(generate.TokenIDs) == 0 {
 		return nil, errors.New("invalid generate request: must have non-empty token_ids field")
 	}
 
 	body := &request.InferenceRequestBody{
-		Generate: &generate,
+		Generate: generate,
 		Payload:  request.PayloadMap(bodyMap),
 	}
 	if model, ok := bodyMap["model"].(string); ok {

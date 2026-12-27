@@ -19,6 +19,7 @@ package vllmhttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -33,6 +34,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
+	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 )
 
 var (
@@ -105,6 +107,71 @@ func BenchmarkVllmHTTPParser_ParseRequestFallback1M(b *testing.B) {
 			b.Fatal(err)
 		}
 		benchmarkVllmParseResult = result
+	}
+}
+
+// TestDecodeGenerateRequestMatchesTypedDecode compares the one-scan decode with
+// the typed decode of the whole body, whose result and errors it has to keep.
+func TestDecodeGenerateRequestMatchesTypedDecode(t *testing.T) {
+	const features = `{"mm_hashes":{"image":["h"]},"mm_placeholders":{"image":[{"offset":1,"length":2}]}}`
+	for _, body := range []string{
+		`{"token_ids":[1,2,3],"model":"m","cache_salt":"s","features":` + features + `,"sampling_params":{"max_tokens":7}}`,
+		` { "token_ids" : [ 1 , 2 ] , "stream" : true } `,
+		`{"token_ids":[1.0,2e0,-0]}`,
+		`{"token_ids":["1",2]}`,
+		`{"token_ids":[-1]}`,
+		`{"token_ids":[1.5]}`,
+		`{"token_ids":[4294967296]}`,
+		`{"token_ids":[[1,2]]}`,
+		`{"token_ids":[]}`,
+		`{"token_ids":null}`,
+		`{"token_ids":"1"}`,
+		`{"Token_ids":[1]}`,
+		`{"token_\u0069ds":[1]}`,
+		`{"token_ids":[1],"token_ids":[2]}`,
+		`{"token_ids":[1],"cache_salt":null,"features":null}`,
+		`{"token_ids":[1],"cache_salt":5}`,
+		`{"token_ids":[1],"cache_salt":["s"]}`,
+		`{"token_ids":[1],"features":{}}`,
+		`{"token_ids":[1],"features":[]}`,
+		`{"token_ids":[1],"features":"f"}`,
+		`{"token_ids":[1],"features":{"mm_hashes":[]}}`,
+		`{"token_ids":[1],"temperature":1e999}`,
+		`{"token_ids":[1]} x`,
+		`{"token_ids":[1],}`,
+		`{"token_ids":[1`,
+		`[1]`,
+		`{}`,
+		``,
+	} {
+		t.Run(body, func(t *testing.T) {
+			var want fwkrequest.GenerateRequest
+			wantErr := fwkrequest.UnmarshalExactCase([]byte(body), &want)
+			got, payload, err := decodeGenerateRequest([]byte(body))
+			if (err != nil) != (wantErr != nil) {
+				t.Fatalf("decodeGenerateRequest() error = %v, typed decode error = %v", err, wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if diff := cmp.Diff(&want, got); diff != "" {
+				t.Errorf("decodeGenerateRequest() mismatch (-typed +got):\n%s", diff)
+			}
+			if _, isRaw := payload["sampling_params"].(json.RawMessage); isRaw {
+				t.Error("sampling_params is raw JSON, want a map")
+			}
+			wire, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wantWire, gotWire any
+			if err := errors.Join(parserutil.Unmarshal([]byte(body), &wantWire), parserutil.Unmarshal(wire, &gotWire)); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(wantWire, gotWire); diff != "" {
+				t.Errorf("payload mismatch (-body +payload):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -341,17 +408,8 @@ func TestVllmHTTPParser_ParseRequest_Generate(t *testing.T) {
 				},
 				Payload: fwkrequest.PayloadMap{
 					"token_ids": json.RawMessage(`[151644,872,198,3838,374,279,6722,315,9625,30,151645,198,151644,77091,198]`),
-					"features": map[string]any{
-						"mm_hashes": map[string]any{
-							"image": []any{"abc123hash", "def456hash"},
-						},
-						"mm_placeholders": map[string]any{
-							"image": []any{
-								map[string]any{"offset": json.Number("1"), "length": json.Number("3")},
-								map[string]any{"offset": json.Number("4"), "length": json.Number("3")},
-							},
-						},
-					},
+					"features": json.RawMessage(`{"mm_hashes":{"image":["abc123hash","def456hash"]},` +
+						`"mm_placeholders":{"image":[{"length":3,"offset":1},{"length":3,"offset":4}]}}`),
 				},
 			},
 		},
