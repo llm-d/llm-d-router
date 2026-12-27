@@ -1,0 +1,25 @@
+# Runnable example for the retry-avoidance-filter Beta graduation, listed in
+# ../beta_maturity.yaml. Every parameter except sources is written out at its
+# default. The filter runs after endpoint-health-filter, see "Placement" in its
+# README.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: single-profile-handler
+- type: max-score-picker
+- type: endpoint-health-filter
+- type: retry-avoidance-filter
+  parameters:
+    sources:
+    - header: x-retry-id
+    failureCodes: [502, 503, 504]
+    recordDisconnects: false
+    ttl: 2m
+    maxKeys: 10000
+    maxExcludedEndpoints: 2
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: endpoint-health-filter
+  - pluginRef: retry-avoidance-filter
+  - pluginRef: max-score-picker

@@ -128,9 +128,7 @@ func chatRequest(hasImage, hasVideo, hasAudio bool) *scheduling.InferenceRequest
 		features = append(features, fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityImage})
 	}
 	body := &fwkrequest.InferenceRequestBody{
-		ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: blocks}}},
-		},
+		ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: blocks}}}),
 	}
 	if len(features) > 0 {
 		body.TokenizedRequest = &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{MultiModalFeatures: features}}}
@@ -1246,7 +1244,7 @@ func TestHandler_Pick_EPD_Full(t *testing.T) {
 			if tt.req.Body.Completions != nil {
 				inputTokens = len(tt.req.Body.Completions.Prompt.Raw) / averageCharactersPerToken
 			} else if tt.req.Body.ChatCompletions != nil {
-				b, _ := json.Marshal(tt.req.Body.ChatCompletions.Messages)
+				b, _ := json.Marshal(tt.req.Body.ChatCompletions.Messages())
 				inputTokens = len(b) / averageCharactersPerToken
 			}
 			injectPrefixCache(tt.results, tt.cachedTokens, inputTokens)

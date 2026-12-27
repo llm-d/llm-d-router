@@ -1603,7 +1603,7 @@ func TestSessionHandleResponseBody_Completion(t *testing.T) {
 	}
 }
 
-func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing.T) {
+func TestSessionOnResponseHeaders_EmitsOnlyChangedHeaders(t *testing.T) {
 	t.Parallel()
 
 	t.Run("emits_only_changed_headers", func(t *testing.T) {
@@ -1669,7 +1669,7 @@ func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing
 		assert.Equal(t, "100", second.Mutations.Set[reqcommon.PseudoHeaderStatus])
 	})
 
-	t.Run("duplicate_inbound_header_reemitted_and_repopulate_clears_stale", func(t *testing.T) {
+	t.Run("duplicate_inbound_header_left_alone_and_repopulate_clears_stale", func(t *testing.T) {
 		t.Parallel()
 		sess := NewSession(t.Context(), SessionDeps{Director: &noopDirector{}})
 		action := sess.OnResponseHeaders(t.Context(), ResponseHeadersInput{
@@ -1681,7 +1681,7 @@ func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing
 			},
 			Duplicates: sets.New("x-dup"),
 		})
-		assert.Equal(t, "second", action.Mutations.Set["x-dup"])
+		assert.NotContains(t, action.Mutations.Set, "x-dup")
 		assert.NotContains(t, action.Mutations.Set, "x-unique")
 		assert.Equal(t, "stale", sess.Response.Headers["x-first-only"])
 
