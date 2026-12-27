@@ -1083,7 +1083,7 @@ func TestHasPositiveValue(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			detected, ok := tt.spec.hasPositiveValue(families, rankFilter{})
+			detected, ok, _ := tt.spec.hasPositiveValueReason(families, rankFilter{})
 			assert.Equal(t, tt.wantDetected, detected, "detected")
 			assert.Equal(t, tt.wantOK, ok, "ok")
 		})

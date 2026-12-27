@@ -1,7 +1,7 @@
 # Governance and compatibility policy
 
 ## N+2 deprecation for shipped surfaces and zero shims for unshipped surfaces
-When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), migrate configs and new tests to `llm-d.ai/v1`, pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
+When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
 - Accept: Failing closed behind an opt-in flag for a shipped security exposure.
 
 ## Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures

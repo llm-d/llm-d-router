@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
@@ -87,6 +89,53 @@ func writeMetricsCertificate(t *testing.T, dir string) {
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "tls.crt"), certPEM, 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "tls.key"), keyPEM, 0o600))
+}
+
+// TestMain lets a test start the test binary as the coordinator.
+func TestMain(m *testing.M) {
+	if os.Getenv("RUN_COORDINATOR_MAIN") != "" {
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+const validPipeline = "pipeline:\n  kv_connector: kv-nixl\n  steps:\n    - type: prefill\n    - type: decode\n"
+
+// validateConfig runs the coordinator with --validate-config on a file with body.
+func validateConfig(t *testing.T, body string) (string, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "coordinator.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "--validate-config", "--config", path)
+	cmd.Env = append(os.Environ(), "RUN_COORDINATOR_MAIN=1")
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestValidateConfigFlag(t *testing.T) {
+	out, err := validateConfig(t, "gateway:\n  address: http://gateway\n  auth_secret_file: /not/mounted/here\n"+validPipeline)
+	require.NoError(t, err, "%s", out)
+	assert.Contains(t, out, "configuration is valid")
+}
+
+func TestValidateConfigFlagErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "unknown_key", body: "gateways:\n  address: http://gateway\n" + validPipeline, want: "unknown config keys: gateways"},
+		{name: "unknown_connector", body: strings.Replace(validPipeline, "kv-nixl", "kv-nixls", 1), want: "unknown kv_connector"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := validateConfig(t, tc.body)
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit)
+			assert.Equal(t, 1, exit.ExitCode())
+			assert.Contains(t, out, tc.want)
+		})
+	}
 }
 
 func TestServeMetricsHTTP(t *testing.T) {

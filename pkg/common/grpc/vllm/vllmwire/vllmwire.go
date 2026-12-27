@@ -66,6 +66,7 @@ var (
 	reqLoraName      = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "lora_name")
 	reqResponse      = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "response")
 	reqKVHints       = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "kv_hints")
+	reqSession       = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "session_id")
 
 	respOptPromptTokenIDs = protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_token_ids")
 	respOptPromptMedia    = protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_media")
@@ -208,6 +209,7 @@ type Request struct {
 	requestID      []byte
 	model          []byte
 	loraName       []byte
+	sessionID      []byte
 	text           []byte
 
 	tokenIDsFirst  []byte // first TokenIds message body
@@ -255,6 +257,9 @@ type Request struct {
 	kvBody   []byte // client kv body without kv_transfer_params{_json} and ec_transfer_params{_json}
 	kvCopied bool
 }
+
+// SessionID returns GenerateRequest.session_id (empty when omitted).
+func (r *Request) SessionID() string { return string(r.sessionID) }
 
 // RequestID returns GenerateRequest.request_id (empty when omitted).
 func (r *Request) RequestID() string { return string(r.requestID) }
@@ -525,6 +530,11 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 			return ErrMalformed
 		}
 		r.loraName = value
+	case reqSession:
+		if wt != protowire.BytesType {
+			return ErrMalformed
+		}
+		r.sessionID = value
 	case reqText:
 		if wt != protowire.BytesType {
 			return ErrMalformed

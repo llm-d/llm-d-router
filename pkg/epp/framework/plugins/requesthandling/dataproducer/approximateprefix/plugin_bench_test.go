@@ -19,8 +19,10 @@ package approximateprefix
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -242,6 +244,67 @@ func BenchmarkProduceCrossSync(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+		})
+	}
+}
+
+// BenchmarkReplicationAggregate measures the shared callback with snapshots prepared outside the loop.
+func BenchmarkReplicationAggregate(b *testing.B) {
+	for _, shape := range []struct{ prompts, hashes int }{{3906, 8}, {125, 250}, {250, 250}, {1000, 500}} {
+		total := shape.prompts * shape.hashes
+		b.Run(fmt.Sprintf("prompts=%d_hashes_per_prompt=%d", shape.prompts, shape.hashes), func(b *testing.B) {
+			const endpoint = "bench"
+			cfg := defaultConfig
+			cfg.AutoTune = false
+			cfg.BlockSizeTokens = benchBlockSize
+			cfg.MaxSyncedTokens = total * cfg.BlockSizeTokens
+			producer, err := newDataProducer(b.Context(), ApproxPrefixCachePluginType, cfg, testHandleWithSyncer())
+			require.NoError(b, err)
+
+			local := producer.recent
+			peer := newRecentWindow(total)
+			rng := rand.New(rand.NewPCG(1, 2))
+			prompt := make([]blockHash, shape.hashes)
+			for range shape.prompts {
+				for i := range prompt {
+					prompt[i] = blockHash(rng.Uint64())
+				}
+				local.record(endpoint, prompt)
+				for i := range prompt {
+					prompt[i] = blockHash(rng.Uint64())
+				}
+				peer.record(endpoint, prompt)
+			}
+			spec := producer.CrossReplicaState()
+			localSet := spec.Read(endpoint).(*attrprefix.PrefixHashSet)
+			peerSet := peer.sequenced(endpoint)
+
+			b.Run("disjoint", func(b *testing.B) {
+				values := []any{localSet, peerSet}
+				// Selection runs newest first, but the importer needs the oldest prompt first.
+				want := make([][]uint64, shape.prompts)
+				for i := range want {
+					source := []*attrprefix.PrefixHashSet{localSet, peerSet}[i%2]
+					want[len(want)-1-i] = source.Prompts[shape.prompts-1-i/2]
+				}
+				var got *attrprefix.PrefixHashSet
+				b.ReportAllocs()
+				for b.Loop() {
+					got = spec.Aggregate(values).(*attrprefix.PrefixHashSet)
+				}
+				require.Equal(b, want, got.Prompts)
+			})
+
+			b.Run("overlap", func(b *testing.B) {
+				// Decoded peers have separate backing arrays even when prompts match.
+				values := []any{localSet, localSet.Clone()}
+				var got *attrprefix.PrefixHashSet
+				b.ReportAllocs()
+				for b.Loop() {
+					got = spec.Aggregate(values).(*attrprefix.PrefixHashSet)
+				}
+				require.Equal(b, localSet.Prompts, got.Prompts)
+			})
 		})
 	}
 }

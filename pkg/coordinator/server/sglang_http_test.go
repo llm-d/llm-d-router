@@ -172,12 +172,15 @@ func (w *sglangWorkerTransport) RoundTrip(r *http.Request) (*http.Response, erro
 	w.phases = append(w.phases, phase)
 	w.bodies = append(w.bodies, body)
 	rec := httptest.NewRecorder()
-	if phase == gateway.PhasePrefill {
+	switch {
+	case phase == gateway.PhasePrefill && r.URL.Path == reqcommon.PathCompletions:
+		_, _ = io.WriteString(rec, `{"kv_transfer_params":{"bootstrap_room":42}}`)
+	case phase == gateway.PhasePrefill:
 		rec.Header().Set(routing.PrefillEndpointHeader, "192.0.2.1:30000")
 		rec.Header().Set(routing.PrefillDataParallelRankHeader, "2")
 		rec.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(rec, "data: [DONE]\n\n")
-	} else {
+	default:
 		_, _ = io.WriteString(rec, `{"text":"ok"}`)
 	}
 	return rec.Result(), nil

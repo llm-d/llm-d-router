@@ -50,6 +50,9 @@ func validatePipeline(p config.PipelineConfig) error {
 	if p.MaxStepReruns < 0 {
 		return fmt.Errorf("pipeline.max_step_reruns must not be negative, got %d", p.MaxStepReruns)
 	}
+	if p.DecodeHeaderTimeout < 0 {
+		return fmt.Errorf("pipeline.decode_header_timeout must not be negative, got %v", p.DecodeHeaderTimeout)
+	}
 	// Built once here so a bad map fails even when no step uses the connector.
 	if _, err := kv.Build(p.KVConnector, p.KVConnectorParams); err != nil {
 		return fmt.Errorf("pipeline: %w", err)
@@ -142,8 +145,19 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	}
 
 	pipelineSteps := make([]pipeline.Step, 0, len(cfg.Pipeline.Steps))
+	loopback := cfg.Server.Loopback.Engine == config.LoopbackEngineSGLang
 	for _, stepCfg := range cfg.Pipeline.Steps {
 		params := mergePipelineDefaults(stepCfg.Params, cfg.Pipeline)
+		if loopback {
+			switch stepCfg.Type {
+			case steps.PrefillStepName, steps.DecodeStepName:
+				if params[steps.ParamKVConnector] != kv.SGLang {
+					return nil, fmt.Errorf("server.loopback requires %s for the %q step", kv.SGLang, stepCfg.Type)
+				}
+			case asyncbroker.StepName, steps.ConditionalDecodeStepName:
+				return nil, fmt.Errorf("the %q step cannot be used when server.loopback.engine is set", stepCfg.Type)
+			}
+		}
 		if usesWorkerFormatParam(stepCfg.Type) {
 			_, hasFormat := params[config.ParamWorkerFormat]
 			_, hasLegacy := params[config.ParamUseOpenAIFormat]
@@ -158,6 +172,12 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 
 		pipelineSteps = append(pipelineSteps, step)
 	}
+	if loopback {
+		if !SupportsSGLangHTTPGenerate(pipelineSteps, cfg.Pipeline.WorkerProtocol) {
+			return nil, fmt.Errorf("server.loopback requires a single %q step immediately followed by a single terminal %q step", steps.PrefillStepName, steps.DecodeStepName)
+		}
+		steps.EnableLoopback(pipelineSteps)
+	}
 	// The sizes and the delivery are validated with force_stream off too, so a
 	// mistyped value fails config load rather than when the flag is turned on.
 	var forceStreamSteps []pipeline.Step
@@ -167,6 +187,7 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	if err := steps.EnableForceStream(forceStreamSteps, cfg.Pipeline.ForceStreamBufferSize, cfg.Pipeline.ForceStreamMaxRequestSize, cfg.Pipeline.ForceStreamDelivery); err != nil {
 		return nil, fmt.Errorf("pipeline: %w", err)
 	}
+	steps.SetDecodeHeaderTimeout(pipelineSteps, cfg.Pipeline.DecodeHeaderTimeout)
 	p, err := pipeline.NewWithForwardResponseHeaders(pipelineSteps, cfg.Pipeline.ForwardResponseHeaders)
 	if err != nil {
 		return nil, err

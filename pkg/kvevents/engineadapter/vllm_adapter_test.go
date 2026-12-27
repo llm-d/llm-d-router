@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,7 +46,7 @@ func TestVLLMSessionEventFields(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/session=%v", encoding, sessionID), func(t *testing.T) {
 				stored := []any{"BlockStored", []uint64{10, 20}, uint64(5), []uint32{1, 2}, 16,
 					nil, "gpu", nil, nil, 2, "full_attention", nil, "LOCAL", "", sessionID,
-					[]any{[]uint32{3}}, // Unrecognized lookahead field follows the session fields.
+					[]any{[]uint32{3}}, // One lookahead list for two blocks follows the session fields.
 				}
 				removed := []any{"BlockRemoved", []uint64{20}, "cpu", 2, "REMOTE", "offloader"}
 				var events []any
@@ -87,12 +88,95 @@ func TestVLLMSessionEventFields(t *testing.T) {
 				require.Equal(t, "LOCAL", store.Locality)
 				require.Empty(t, store.Ownership)
 				require.Equal(t, []uint64{10, 20}, store.BlockHashes)
+				require.True(t, store.UnsupportedLookahead)
+				require.Nil(t, store.LookaheadToken)
 				removal := batch.Events[1].(*kvevents.BlockRemovedEvent)
 				require.Equal(t, "REMOTE", removal.Locality)
 				require.Equal(t, "offloader", removal.Ownership)
 				require.Equal(t, []uint64{20}, removal.BlockHashes)
 			})
 		}
+	}
+}
+
+func TestVLLMLookaheadTokenIDs(t *testing.T) {
+	u32 := func(v uint32) *uint32 { return &v }
+	for name, tc := range map[string]struct {
+		tokens      []uint32
+		blockSize   int
+		hashes      []uint64
+		lookahead   any
+		want        *uint32
+		unsupported bool
+	}{
+		"absent": {
+			tokens: []uint32{1, 2, 3, 4}, blockSize: 2, hashes: []uint64{10, 11}, lookahead: nil,
+		},
+		"one token per block": {
+			tokens: []uint32{1, 2, 3, 4}, blockSize: 2, hashes: []uint64{10, 11},
+			lookahead: [][]uint32{{3}, {9}}, want: u32(9),
+		},
+		"empty lists": {
+			tokens: []uint32{1, 2, 3, 4}, blockSize: 2, hashes: []uint64{10, 11},
+			lookahead: [][]uint32{{}, {}},
+		},
+		"two tokens per block": {
+			tokens: []uint32{1, 2, 3, 4}, blockSize: 2, hashes: []uint64{10, 11},
+			lookahead: [][]uint32{{3, 4}, {9, 8}}, unsupported: true,
+		},
+		"mixed lengths": {
+			tokens: []uint32{1, 2, 3, 4}, blockSize: 2, hashes: []uint64{10, 11},
+			lookahead: [][]uint32{{3}, {}}, unsupported: true,
+		},
+		"list count differs from block count": {
+			tokens: []uint32{1, 2, 3, 4}, blockSize: 2, hashes: []uint64{10, 11},
+			lookahead: [][]uint32{{9}}, unsupported: true,
+		},
+		"lookahead is not the next block's first token": {
+			tokens: []uint32{1, 2, 3, 4}, blockSize: 2, hashes: []uint64{10, 11},
+			lookahead: [][]uint32{{7}, {9}}, unsupported: true,
+		},
+	} {
+		for _, encoding := range []string{"array", "map"} {
+			t.Run(name+"/"+encoding, func(t *testing.T) {
+				var event any
+				if encoding == "array" {
+					event = []any{"BlockStored", tc.hashes, nil, tc.tokens, tc.blockSize,
+						nil, "gpu", nil, nil, nil, nil, nil, nil, nil, nil, tc.lookahead}
+				} else {
+					event = map[string]any{"type": "BlockStored", "block_hashes": tc.hashes, "token_ids": tc.tokens,
+						"block_size": tc.blockSize, "lookahead_token_ids": tc.lookahead}
+				}
+				payload, err := msgpack.Marshal([]any{0.0, []any{event}})
+				require.NoError(t, err)
+				_, _, batch, err := NewVLLMAdapter().ParseMessage(&kvevents.RawMessage{Topic: "kv@pod@m", Payload: payload})
+				require.NoError(t, err)
+				require.Len(t, batch.Events, 1)
+				store := batch.Events[0].(*kvevents.BlockStoredEvent)
+				require.Equal(t, tc.want, store.LookaheadToken)
+				require.Equal(t, tc.want != nil, store.LookaheadHashed)
+				require.Equal(t, tc.unsupported, store.UnsupportedLookahead)
+				require.Equal(t, tc.tokens, store.Tokens, "the lookahead token is not a cached position")
+			})
+		}
+	}
+}
+
+func TestVLLMLookaheadTokenIDsRejectsMalformedValues(t *testing.T) {
+	for name, lookahead := range map[string]any{
+		"not an array":       "abc",
+		"list is not array":  []any{1},
+		"token is not a int": []any{[]any{"x"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			payload, err := msgpack.Marshal(map[string]any{
+				"type": "BlockStored", "block_hashes": []uint64{1}, "token_ids": []uint32{1}, "block_size": 1,
+				"lookahead_token_ids": lookahead,
+			})
+			require.NoError(t, err)
+			_, err = decodeVLLMEvent(payload)
+			require.ErrorContains(t, err, "lookahead_token_ids")
+		})
 	}
 }
 
@@ -497,14 +581,15 @@ func TestDecodeVLLMEvent_BlockStoredExtraTrailingFields(t *testing.T) {
 		nil,
 		"gpu",
 		"my-lora",
-		[]any{[]any{"extra", "keys"}}, // [8] extra_keys
-		uint64(0),                     // [9] group_idx
-		"full_attention",              // [10] kv_cache_spec_kind
-		nil,                           // [11] kv_cache_spec_sliding_window
-		nil,                           // [12] locality
-		nil,                           // [13] ownership
-		nil,                           // [14] session_id
-		"completely-unknown-field",    // [15] future unknown field
+		[]any{[]any{"my-lora", "salt"}}, // [8] extra_keys
+		uint64(0),                       // [9] group_idx
+		"full_attention",                // [10] kv_cache_spec_kind
+		nil,                             // [11] kv_cache_spec_sliding_window
+		nil,                             // [12] locality
+		nil,                             // [13] ownership
+		nil,                             // [14] session_id
+		nil,                             // [15] lookahead_token_ids
+		"completely-unknown-field",      // [16] future unknown field
 	}
 
 	rawBytes, err := msgpack.Marshal(vllmEvent)
@@ -523,7 +608,7 @@ func TestDecodeVLLMEvent_BlockStoredExtraTrailingFields(t *testing.T) {
 	require.NotNil(t, blockStored.LoraName)
 	assert.Equal(t, "my-lora", *blockStored.LoraName)
 	require.NotNil(t, blockStored.ExtraKeys)
-	assert.Equal(t, [][]any{{"extra", "keys"}}, blockStored.ExtraKeys)
+	assert.Equal(t, [][]any{{"my-lora", kvblock.CacheSaltKey("salt")}}, blockStored.ExtraKeys)
 	require.NotNil(t, blockStored.GroupIdx)
 	assert.Equal(t, 0, *blockStored.GroupIdx)
 	assert.Equal(t, kvevents.KVCacheSpecKindFullAttention, blockStored.KVCacheSpecKind)
@@ -672,6 +757,44 @@ func TestDecodeVLLMEvent_BlockRemovedInvalidGroupIdx(t *testing.T) {
 
 func intPtr(v int) *int {
 	return &v
+}
+
+func TestVLLMBlockStored_CacheSalt(t *testing.T) {
+	image := []any{"img", int8(4)}
+	salt := kvblock.CacheSaltKey("salt")
+	for _, tt := range []struct {
+		name     string
+		loraName any
+		groupIdx any
+		raw      []any
+		want     [][]any
+	}{
+		{name: "text_only", groupIdx: 0, raw: []any{[]any{"salt"}, nil}, want: [][]any{{salt}, nil}},
+		{name: "after_an_image", groupIdx: 0, raw: []any{[]any{image, "salt"}, nil}, want: [][]any{{image, salt}, nil}},
+		{
+			name: "after_the_lora_name", loraName: "adapter", groupIdx: 0,
+			raw: []any{[]any{"adapter", "salt"}, []any{"adapter"}}, want: [][]any{{"adapter", salt}, {"adapter"}},
+		},
+		{
+			name: "equal_to_the_lora_name", loraName: "salt", groupIdx: 0,
+			raw: []any{[]any{"salt", "salt"}, []any{"salt"}}, want: [][]any{{"salt", salt}, {"salt"}},
+		},
+		{name: "before_a_prompt_embeds_digest", groupIdx: 1, raw: []any{[]any{"salt", []byte{1}}}, want: [][]any{{salt, []byte{1}}}},
+		{name: "no_group_idx_keeps_bare_strings", raw: []any{[]any{"img", "salt"}, nil}, want: [][]any{{"img", "salt"}, nil}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payload, err := msgpack.Marshal(map[string]any{
+				"type": "BlockStored", "block_hashes": []uint64{1}, "token_ids": []uint32{1}, "block_size": 16,
+				"lora_name": tt.loraName, "extra_keys": tt.raw, "group_idx": tt.groupIdx,
+			})
+			require.NoError(t, err)
+			event, err := decodeVLLMEvent(payload)
+			require.NoError(t, err)
+			stored, ok := event.(*kvevents.BlockStoredEvent)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, stored.ExtraKeys)
+		})
+	}
 }
 
 // TestVLLMBlockStoredInvalidExtraKeys tests invalid extra_keys type.

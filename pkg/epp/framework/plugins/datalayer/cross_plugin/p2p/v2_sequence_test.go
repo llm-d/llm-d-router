@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -147,7 +148,7 @@ func dialV2Sync(t testing.TB, addr, replicaID string, maxFrame uint32) (grpc.Bid
 func storedPrefix(s *P2PSyncer, endpointID, replica string) (*attrprefix.PrefixHashSet, *sequencedState, time.Time, bool) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	rv := s.received[testPrefixStateKey][endpointID][replica]
+	rv := s.received[testPrefixStateKey][endpointID].byReplica[replica]
 	if rv == nil {
 		return nil, nil, time.Time{}, false
 	}
@@ -644,6 +645,20 @@ func TestV2SequenceDeleteTombstoneBlocksDelayedEpoch(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, uint64(8), seq.epoch)
 	assert.Equal(t, [][]uint64{{77}}, set.Prompts)
+}
+
+func applyPrefixPage(t *testing.T, s *P2PSyncer, replica, endpointID string, at time.Time) {
+	t.Helper()
+	active, _ := s.applySequenceBatchV2(testPrefixStateKey, replica, replica, []*v2pb.SequencePage{{
+		EndpointId: endpointID, Epoch: 7, Elements: [][]byte{encodePrompt(42)},
+	}}, 1, at)
+	require.True(t, active)
+}
+
+func receivedPrefixEndpoints(s *P2PSyncer) []string {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	return slices.Sorted(maps.Keys(s.received[testPrefixStateKey]))
 }
 
 func TestV2SequenceRetractionAtWindowLimitAccepted(t *testing.T) {

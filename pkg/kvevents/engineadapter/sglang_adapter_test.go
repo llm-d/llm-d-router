@@ -861,30 +861,50 @@ func TestSGLangParseMessage_MapEncodedBlockStored_CacheSaltAtRoot(t *testing.T) 
 	assert.Equal(t, [][]any{{kvblock.CacheSaltKey("tenant-a")}, nil}, blockStored.ExtraKeys)
 }
 
-// TestSGLangBlockStored_PositionalSaltMetadataIgnored verifies that a positional
-// event carrying the {"cache_salt": ...} metadata slot (sgl-project/sglang#30827,
-// before #37482) still decodes, without reading its salt.
-func TestSGLangBlockStored_PositionalSaltMetadataIgnored(t *testing.T) {
+// The positional metadata slot in SGLang v0.5.18 and v0.5.19 carries cache_salt.
+func TestSGLangBlockStored_PositionalSaltMetadata(t *testing.T) {
 	adapter := NewSGLangAdapter()
-
-	event := []any{
-		"BlockStored", []any{uint64(1)}, nil, []uint32{1, 2}, 2, nil, "GPU",
-		map[string]any{"cache_salt": "tenant-a"},
+	parse := func(t *testing.T, metadata map[string]any) (kvevents.EventBatch, error) {
+		t.Helper()
+		event := []any{eventTagBlockStored, []uint64{1}, nil, []uint32{1, 2}, 2, nil, "GPU", metadata}
+		payload, err := msgpack.Marshal([]any{0.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := adapter.ParseMessage(&kvevents.RawMessage{Topic: "kv@pod-1@m", Payload: payload})
+		return batch, err
 	}
-	payload, err := msgpack.Marshal([]any{0.0, []any{event}, nil})
-	require.NoError(t, err)
 
-	_, _, eventBatch, err := adapter.ParseMessage(&kvevents.RawMessage{
-		Topic:   "kv@pod-1@m",
-		Payload: payload,
+	var nested any = true
+	for range maxDecodeDepth - 2 {
+		nested = []any{nested}
+	}
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]any
+		wantKeys [][]any
+	}{
+		{"salt_with_unknown_field", map[string]any{"cache_salt": "tenant-a", "unknown": nested}, [][]any{{kvblock.CacheSaltKey("tenant-a")}}},
+		{"nil_salt", map[string]any{"cache_salt": nil}, nil},
+		{"missing_salt", map[string]any{"other": 1}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batch, err := parse(t, tc.metadata)
+			require.NoError(t, err)
+			require.Len(t, batch.Events, 1)
+			stored, ok := batch.Events[0].(*kvevents.BlockStoredEvent)
+			require.True(t, ok)
+			assert.Equal(t, []uint64{1}, stored.BlockHashes)
+			assert.Equal(t, tc.wantKeys, stored.ExtraKeys)
+		})
+	}
+
+	t.Run("non_string_salt", func(t *testing.T) {
+		_, err := parse(t, map[string]any{"cache_salt": 7})
+		require.ErrorContains(t, err, "cache_salt is not a string")
 	})
-	require.NoError(t, err)
-	require.Len(t, eventBatch.Events, 1)
-
-	blockStored, ok := eventBatch.Events[0].(*kvevents.BlockStoredEvent)
-	require.True(t, ok)
-	assert.Equal(t, []uint64{1}, blockStored.BlockHashes)
-	assert.Nil(t, blockStored.ExtraKeys)
+	t.Run("unknown_field_exceeds_depth", func(t *testing.T) {
+		_, err := parse(t, map[string]any{"unknown": []any{nested}})
+		require.ErrorContains(t, err, "maximum nesting depth")
+	})
 }
 
 // TestSGLangParseMessage_MapEncodedBlockStored_RealCaptureTwoBlocks replays a
@@ -993,6 +1013,16 @@ func TestSGLangMapEncodedErrors(t *testing.T) {
 				"token_ids":    []uint32{1},
 				"block_size":   1,
 				"cache_salt":   7,
+			},
+			wantErr: "cache_salt is not a string",
+		},
+		"map_valued_cache_salt": {
+			event: map[string]any{
+				"type":         eventTagBlockStored,
+				"block_hashes": []uint64{1},
+				"token_ids":    []uint32{1},
+				"block_size":   1,
+				"cache_salt":   map[string]string{"cache_salt": "tenant-a"},
 			},
 			wantErr: "cache_salt is not a string",
 		},
@@ -1226,7 +1256,7 @@ func TestSGLangCacheSalt_EndToEndIndexParity(t *testing.T) {
 		tokens[i] = uint32(100 + i) //nolint:gosec // small fixed loop bound
 	}
 
-	ingest := func(t *testing.T, idx kvblock.Index, tp kvblock.TokenProcessor, event map[string]any) {
+	ingest := func(t *testing.T, idx kvblock.Index, tp kvblock.TokenProcessor, event any) {
 		t.Helper()
 		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
 		require.NoError(t, err)
@@ -1254,6 +1284,44 @@ func TestSGLangCacheSalt_EndToEndIndexParity(t *testing.T) {
 			matched++
 		}
 		return matched
+	}
+
+	metadata := map[string]string{"cache_salt": "tenant-a"}
+	for name, stores := range map[string][][]any{
+		"positional_metadata_salt": {
+			{eventTagBlockStored, []uint64{3100}, nil, tokens, len(tokens), nil, "GPU", metadata},
+		},
+		"positional_root_and_child": {
+			{eventTagBlockStored, []uint64{3100}, nil, tokens[:32], 32, nil, "GPU", metadata},
+			{eventTagBlockStored, []uint64{3101}, uint64(3100), tokens[32:], 32, nil, "GPU", metadata},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+			require.NoError(t, err)
+			tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+				BlockSizeTokens: canonicalBlockSize,
+				HashSeed:        "test",
+			})
+			require.NoError(t, err)
+
+			for _, store := range stores {
+				ingest(t, idx, tp, store)
+			}
+
+			for _, salt := range []string{"tenant-a", "tenant-b", ""} {
+				features := []*kvblock.BlockExtraFeatures{{CacheSalt: salt}, nil, nil, nil}
+				keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "base-model", features)
+				require.NoError(t, err)
+				require.Len(t, keys, 4)
+				want := 0
+				if salt == "tenant-a" {
+					want = len(keys)
+				}
+				assert.Equal(t, want, countMatched(t, idx, keys), "salt %q", salt)
+			}
+		})
 	}
 
 	t.Run("one_to_many_salted_text_only", func(t *testing.T) {

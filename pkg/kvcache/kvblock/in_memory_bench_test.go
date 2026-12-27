@@ -131,6 +131,48 @@ func BenchmarkInMemoryIndexAdd(b *testing.B) {
 	}
 }
 
+// BenchmarkInMemoryIndexAddRefresh measures adding a pod entry to 64 keys that
+// hold it already in a full pod cache. The newest entry stays where it is; any
+// other one moves behind it, which copies the key's entries.
+func BenchmarkInMemoryIndexAddRefresh(b *testing.B) {
+	const holders = 10
+	keys := make([]kvblock.BlockHash, 64)
+	for i := range keys {
+		keys[i] = kvblock.BlockHash(uint64(i) + 1)
+	}
+	pods := make([][]kvblock.PodEntry, holders)
+	for i := range pods {
+		pods[i] = []kvblock.PodEntry{{PodIdentifier: workload.PodName(i), DeviceTier: "gpu"}}
+	}
+	for _, tc := range []struct {
+		name string
+		pods [][]kvblock.PodEntry
+	}{
+		{name: "newest", pods: pods[holders-1:]},
+		{name: "oldest", pods: pods},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: len(keys), PodCacheSize: holders})
+			if err != nil {
+				b.Fatal(err)
+			}
+			ctx := context.Background()
+			for _, entries := range pods {
+				if err := idx.Add(ctx, nil, keys, entries); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := idx.Add(ctx, nil, keys, tc.pods[i%len(tc.pods)]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkInMemoryIndexMixed measures lookup latency while concurrent
 // writers ingest events, approximating the 96-rank firehose against
 // per-request scoring reads.

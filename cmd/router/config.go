@@ -17,17 +17,14 @@ limitations under the License.
 package main
 
 import (
-	"crypto/tls"
-	"crypto/x509"
+	"bytes"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -35,11 +32,13 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	sourcehttp "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
 )
 
 // routerConfig is the cmd/router configuration file. The log_level, tracing,
@@ -54,6 +53,8 @@ type routerConfig struct {
 	// /debug/scheduling/recent. Zero history disables it.
 	decisionsHistory      int
 	decisionsTopEndpoints int
+	// schedulingCapture serves the scheduling capture endpoints.
+	schedulingCapture bool
 }
 
 // routerServerConfig holds the server keys that cmd/router adds to the
@@ -69,6 +70,11 @@ type routerServerConfig struct {
 	Coordinator map[string]any `mapstructure:",remain"`
 }
 
+// defaultBackendIdleConnTimeout is below vLLM's default HTTP keep-alive timeout
+// (VLLM_HTTP_TIMEOUT_KEEP_ALIVE, 5s), so the router closes an idle connection
+// before the pod closes it under a request.
+const defaultBackendIdleConnTimeout = 4 * time.Second
+
 // backendConfig configures the transport from cmd/router to the worker pods.
 type backendConfig struct {
 	Scheme              string        `mapstructure:"scheme"`
@@ -78,6 +84,8 @@ type backendConfig struct {
 	IdleConnTimeout     time.Duration `mapstructure:"idle_conn_timeout"`
 	InsecureSkipVerify  bool          `mapstructure:"insecure_skip_verify"`
 	CACertPath          string        `mapstructure:"ca_cert_path"`
+	ClientCertPath      string        `mapstructure:"client_cert_path"`
+	ClientKeyPath       string        `mapstructure:"client_key_path"`
 }
 
 // eppConfig maps the epp block onto engine.Config.
@@ -106,6 +114,7 @@ type eppConfig struct {
 	FairnessIDMetricLabelLimit       int           `mapstructure:"fairness_id_metric_label_limit"`
 	SchedulingDecisionsHistory       int           `mapstructure:"scheduling_decisions_history"`
 	SchedulingDecisionsTopEndpoints  int           `mapstructure:"scheduling_decisions_top_endpoints"`
+	EnableSchedulingCapture          bool          `mapstructure:"enable_scheduling_capture"`
 }
 
 type routerFile struct {
@@ -120,15 +129,11 @@ type routerFile struct {
 // keys load through config.Load, so they keep its defaults and COORDINATOR_*
 // environment overrides.
 func loadConfig(path string) (*routerConfig, error) {
-	coord, err := config.Load(path)
-	if err != nil {
-		return nil, err
-	}
-
 	v := viper.New()
 	v.SetConfigFile(path)
 	v.SetEnvPrefix("COORDINATOR")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	routerKeys := []string{"backend", "epp"}
 	// Unmarshal reads only keys viper knows about, and AutomaticEnv registers
 	// none, so a key with no default needs a binding for its env override.
 	for prefix, t := range map[string]reflect.Type{
@@ -139,13 +144,26 @@ func loadConfig(path string) (*routerConfig, error) {
 		for i := range t.NumField() {
 			if key := t.Field(i).Tag.Get("mapstructure"); !strings.HasPrefix(key, ",") {
 				_ = v.BindEnv(prefix + "." + key)
+				routerKeys = append(routerKeys, prefix+"."+key)
 			}
 		}
 	}
-	if err := v.ReadInConfig(); err != nil {
+	coord, err := config.Load(path, routerKeys...)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path) //#nosec G304 -- operator-configured path
+	if err != nil {
+		return nil, fmt.Errorf("reading config: %w", err)
+	}
+	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
 	if err := config.PrepareSections(v, "server", "backend", "epp"); err != nil {
+		return nil, err
+	}
+	// A misspelled backend or epp key fails here, any other in config.Load.
+	if err := config.CheckKeys(data, &routerFile{}); err != nil {
 		return nil, err
 	}
 	v.AutomaticEnv()
@@ -164,8 +182,7 @@ func loadConfig(path string) (*routerConfig, error) {
 		"backend.timeout":                         60 * time.Second,
 		"backend.max_idle_conns":                  1000,
 		"backend.max_idle_conns_per_host":         100,
-		"backend.idle_conn_timeout":               90 * time.Second,
-		"backend.insecure_skip_verify":            true,
+		"backend.idle_conn_timeout":               defaultBackendIdleConnTimeout,
 		"epp.refresh_metrics_interval":            def.RefreshMetricsInterval,
 		"epp.refresh_prometheus_metrics_interval": def.RefreshPrometheusMetricsInterval,
 		"epp.metrics_staleness_threshold":         def.MetricsStalenessThreshold,
@@ -177,19 +194,8 @@ func loadConfig(path string) (*routerConfig, error) {
 		v.SetDefault(key, value)
 	}
 	var file routerFile
-	// A misspelled backend or epp key fails here. Keys under server and
-	// pipeline are only as strict as config.Load.
-	if err := v.UnmarshalExact(&file); err != nil {
+	if err := v.Unmarshal(&file); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
-	}
-	// config.Load ignores unknown top-level keys, so a misspelled backend
-	// block would leave the pod transport on its defaults.
-	for _, key := range slices.Sorted(maps.Keys(file.Coordinator)) {
-		switch key {
-		case "log_level", "tracing", "pipeline":
-		default:
-			return nil, fmt.Errorf("unknown config key %q", key)
-		}
 	}
 
 	if err := file.Backend.validate(); err != nil {
@@ -228,6 +234,10 @@ func loadConfig(path string) (*routerConfig, error) {
 	if file.EPP.SchedulingDecisionsHistory > 0 && file.EPP.SchedulingDecisionsTopEndpoints < 1 {
 		return nil, fmt.Errorf("epp.scheduling_decisions_top_endpoints must be at least 1, got %d", file.EPP.SchedulingDecisionsTopEndpoints)
 	}
+	// The capture endpoints start and stop captures and serve request IDs.
+	if file.EPP.EnableSchedulingCapture && !file.Server.MetricsEndpointAuth {
+		return nil, errors.New("epp.enable_scheduling_capture requires server.metrics_endpoint_auth")
+	}
 
 	return &routerConfig{
 		coordinator:           coord,
@@ -236,6 +246,7 @@ func loadConfig(path string) (*routerConfig, error) {
 		engine:                eng,
 		decisionsHistory:      file.EPP.SchedulingDecisionsHistory,
 		decisionsTopEndpoints: file.EPP.SchedulingDecisionsTopEndpoints,
+		schedulingCapture:     file.EPP.EnableSchedulingCapture,
 	}, nil
 }
 
@@ -265,7 +276,7 @@ func (e eppConfig) engineConfig(def engine.Config) (engine.Config, error) {
 		cfg.EndpointSelector = selector
 	}
 	if e.EndpointTargetPorts != nil {
-		cfg.EndpointTargetPorts = e.EndpointTargetPorts
+		cfg.EndpointTargetPorts = engine.RemoveDuplicatePorts(e.EndpointTargetPorts)
 	}
 	cfg.DataParallelStartRankLabel = e.DataParallelStartRankLabel
 	cfg.DisableEndpointSubsetFilter = e.DisableEndpointSubsetFilter
@@ -303,6 +314,17 @@ func (b backendConfig) validate() error {
 	if b.CACertPath != "" && b.Scheme != "https" {
 		return fmt.Errorf(`backend.ca_cert_path requires backend.scheme "https", got %q`, b.Scheme)
 	}
+	if (b.ClientCertPath == "") != (b.ClientKeyPath == "") {
+		return errors.New("backend.client_cert_path and backend.client_key_path must be set together")
+	}
+	if b.ClientCertPath != "" && b.Scheme != "https" {
+		return fmt.Errorf(`backend.client_cert_path requires backend.scheme "https", got %q`, b.Scheme)
+	}
+	// A certificate rotation closes only idle connections; one in flight at the
+	// rotation is closed by the idle timeout once it finishes.
+	if b.ClientCertPath != "" && b.IdleConnTimeout <= 0 {
+		return fmt.Errorf("backend.idle_conn_timeout must be positive when backend.client_cert_path is set, got %s", b.IdleConnTimeout)
+	}
 	return nil
 }
 
@@ -323,8 +345,9 @@ func (s routerServerConfig) validate(certDir string) error {
 // podTransport builds the transport that proxy.RoundTripper dials worker pods
 // with. The response header timeout is left to proxy.Config.HeaderTimeout,
 // which also covers admission and the flow-control queue wait. Proxy is nil
-// so pod traffic never goes through HTTP(S)_PROXY.
-func (b backendConfig) podTransport() (http.RoundTripper, error) {
+// so pod traffic never goes through HTTP(S)_PROXY. The returned certificate
+// watcher is nil without a client certificate.
+func (b backendConfig) podTransport() (http.RoundTripper, *certwatcher.CertWatcher, error) {
 	t := &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
@@ -336,25 +359,23 @@ func (b backendConfig) podTransport() (http.RoundTripper, error) {
 		IdleConnTimeout:     b.IdleConnTimeout,
 		ForceAttemptHTTP2:   true,
 	}
-	var rt http.RoundTripper = t
+	var rt http.RoundTripper
+	var cw *certwatcher.CertWatcher
 	if b.Scheme == "https" {
-		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: b.InsecureSkipVerify && b.CACertPath == ""} //#nosec G402 -- default as in metrics-data-source; a CA path enables verification
-		if b.CACertPath != "" {
-			pem, err := os.ReadFile(b.CACertPath)
-			if err != nil {
-				return nil, fmt.Errorf("backend.ca_cert_path: %w", err)
-			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(pem) {
-				return nil, fmt.Errorf("backend.ca_cert_path %s: no valid CA certificates", b.CACertPath)
-			}
-			tlsCfg.RootCAs = pool
+		var err error
+		rt, cw, err = sourcehttp.TLSTransport(t, sourcehttp.TLSOptions{
+			SkipVerify:     b.InsecureSkipVerify,
+			CACertPath:     b.CACertPath,
+			ClientCertPath: b.ClientCertPath,
+			ClientKeyPath:  b.ClientKeyPath,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("backend: %w", err)
 		}
-		t.TLSClientConfig = tlsCfg
 	} else {
 		// Plaintext gRPC calls need h2c; HTTPS negotiates h2 through ALPN.
 		rt = grpcframe.NewH2CAwareTransport(t)
 	}
 	// One client span per worker call, carrying the pod address.
-	return otelhttp.NewTransport(rt), nil
+	return otelhttp.NewTransport(rt), cw, nil
 }

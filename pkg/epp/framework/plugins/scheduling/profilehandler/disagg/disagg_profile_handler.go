@@ -171,7 +171,7 @@ func HandlerFactory(name string, rawParameters *json.Decoder, handle plugin.Hand
 	return handler.WithName(name), nil
 }
 
-func DisaggProfileHandlerConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
+func DisaggProfileHandlerConfigParser(rawParameters *json.Decoder, handle plugin.Handle) (any, error) {
 	parameters := DisaggProfileHandlerParameters{}
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&parameters); err != nil {
@@ -188,6 +188,18 @@ func DisaggProfileHandlerConfigParser(rawParameters *json.Decoder, _ plugin.Hand
 
 	if parameters.StageOrder == StageOrderPrefillFirst && parameters.Deciders.Prefill != "" {
 		return nil, fmt.Errorf("prefill decider is not supported in %s stage order", StageOrderPrefillFirst)
+	}
+
+	// Only explicit names are checked: the defaults also apply to configs that
+	// leave out the profiles of unused stages.
+	for _, p := range []struct{ param, profile string }{
+		{"profiles.decode", parameters.Profiles.Decode},
+		{"profiles.prefill", parameters.Profiles.Prefill},
+		{"profiles.encode", parameters.Profiles.Encode},
+	} {
+		if err := plugin.ValidateProfileName(handle, p.profile); err != nil {
+			return nil, fmt.Errorf("invalid %s of the '%s' profile handler - %w", p.param, DisaggProfileHandlerType, err)
+		}
 	}
 
 	// Apply profile name defaults for any fields still unset.

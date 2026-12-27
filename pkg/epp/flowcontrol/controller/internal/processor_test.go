@@ -1527,10 +1527,27 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleEncodePrefillDecode}),
 				}
 
-				prefill, decode, interleaved := partitionEndpoints(endpoints)
-				assert.Len(t, prefill, 2, "prefill should contain RolePrefill and RoleEncodePrefill")
-				assert.Len(t, decode, 1, "decode should contain RoleDecode")
-				assert.Len(t, interleaved, 2, "interleaved should contain RolePrefillDecode and RoleEncodePrefillDecode")
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
+				assert.Equal(t, []fwkdl.Endpoint{endpoints[0], endpoints[1], endpoints[3], endpoints[4]}, prefill,
+					"prefill should contain RolePrefill, RoleEncodePrefill, RolePrefillDecode and RoleEncodePrefillDecode")
+				assert.Equal(t, []fwkdl.Endpoint{endpoints[2], endpoints[3], endpoints[4]}, decode,
+					"decode should contain RoleDecode, RolePrefillDecode and RoleEncodePrefillDecode")
+			})
+
+			t.Run("interleaved_endpoints_come_last_in_each_bucket", func(t *testing.T) {
+				t.Parallel()
+				endpoints := []fwkdl.Endpoint{
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RolePrefillDecode}),
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RolePrefill}),
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleDecode}),
+				}
+
+				// A detector that adds float64 ratios in slice order depends on this order.
+				// utilization-detector at queue depth threshold 5 reports 1.0 for depths 3, 7, 7, 3
+				// and 0.9999999999999999 for 3, 3, 7, 7.
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
+				assert.Equal(t, []fwkdl.Endpoint{endpoints[1], endpoints[0]}, prefill)
+				assert.Equal(t, []fwkdl.Endpoint{endpoints[2], endpoints[0]}, decode)
 			})
 
 			t.Run("should default unlabeled endpoints to decode", func(t *testing.T) {
@@ -1542,10 +1559,9 @@ func TestProcessor(t *testing.T) {
 					fwkdl.NewEndpoint(nil, nil),                       // nil metadata gets defaulted by NewEndpoint
 				}
 
-				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
 				assert.Empty(t, prefill)
 				assert.Len(t, decode, 4, "all unlabeled endpoints should land in decode")
-				assert.Empty(t, interleaved)
 			})
 
 			t.Run("should exclude unrecognized role from all buckets", func(t *testing.T) {
@@ -1556,10 +1572,9 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: ""}),
 				}
 
-				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
 				assert.Empty(t, prefill)
 				assert.Empty(t, decode)
-				assert.Empty(t, interleaved)
 			})
 
 			t.Run("should exclude encode-only endpoints from all buckets", func(t *testing.T) {
@@ -1568,10 +1583,9 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleEncode}),
 				}
 
-				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
 				assert.Empty(t, prefill)
 				assert.Empty(t, decode)
-				assert.Empty(t, interleaved)
 			})
 
 			t.Run("should skip nil endpoints", func(t *testing.T) {
@@ -1581,18 +1595,16 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RolePrefill}),
 				}
 
-				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
 				assert.Len(t, prefill, 1)
 				assert.Empty(t, decode)
-				assert.Empty(t, interleaved)
 			})
 
 			t.Run("should return empty slices for empty input", func(t *testing.T) {
 				t.Parallel()
-				prefill, decode, interleaved := partitionEndpoints(nil)
+				prefill, decode := new(Processor).partitionEndpoints(nil)
 				assert.Empty(t, prefill)
 				assert.Empty(t, decode)
-				assert.Empty(t, interleaved)
 			})
 		})
 
@@ -2698,6 +2710,76 @@ func TestProcessor_RequiredStages_CapacityRejection(t *testing.T) {
 			assert.Equal(t, tc.wantOutcome, item.FinalState().Outcome)
 		})
 	}
+}
+
+// TestProcessor_OldestQueuedRequestAge verifies the gauge the cleanup sweep exports per priority band: the wait of the
+// oldest item the sweep leaves queued in any of the band's flows, 0 for a band that holds none, and no series for a
+// band the registry removed.
+func TestProcessor_OldestQueuedRequestAge(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	h := newTestHarness(t, testCleanupTick)
+	// The gauge is keyed by pool, and every other harness in the package records under the default pool name.
+	h.processor.poolName = t.Name()
+
+	flowB := flowcontrol.FlowKey{ID: "flow-b", Priority: testFlow.Priority}
+	flowC := flowcontrol.FlowKey{ID: "flow-c", Priority: testFlow.Priority}
+	lowFlow := flowcontrol.FlowKey{ID: "flow-low", Priority: 5}
+	qA, qB, qC, qLow := h.addQueue(testFlow), h.addQueue(flowB), h.addQueue(flowC), h.addQueue(lowFlow)
+
+	enqueue := func(q *mocks.MockManagedQueue, age, ttl time.Duration) *FlowItem {
+		req := fwkfcmocks.NewMockFlowControlRequest(100, "req", q.FlowKeyV)
+		item := NewItem(t.Context(), req, ttl, h.clock.Now().Add(-age), h.clock, logr.Discard())
+		require.NoError(t, q.Add(item))
+		return item
+	}
+	enqueue(qA, 5*time.Second, testTTL)
+	enqueue(qB, 9*time.Second, testTTL).Finalize(context.Canceled) // Swept: already finalized.
+	enqueue(qB, 9*time.Second, testShortTTL)                       // Swept: its queue-wait budget is spent.
+	enqueue(qB, 2*time.Second, testTTL)
+	// The oldest left in band 10: between newer items of its own queue, in the flow scanned between the other two.
+	enqueue(qB, 7*time.Second, testTTL)
+	enqueue(qB, 4*time.Second, testTTL)
+	enqueue(qC, 6*time.Second, testTTL)
+	enqueue(qLow, 3*time.Second, testTTL)
+
+	h.processor.sweepFinalizedItems()
+	assert.Equal(t, map[string]float64{"10": 7, "5": 3}, oldestQueuedRequestAges(t, t.Name()),
+		"a band should report its oldest live item, wherever it sits in its queue and whichever flow holds it")
+
+	qA.Drain()
+	qB.Drain()
+	qC.Drain()
+	h.AllOrderedPriorityLevelsFunc = func() []int { return []int{testFlow.Priority} }
+
+	h.processor.sweepFinalizedItems()
+	assert.Equal(t, map[string]float64{"10": 0}, oldestQueuedRequestAges(t, t.Name()),
+		"a drained band should read 0 and a removed band should lose its series")
+}
+
+// oldestQueuedRequestAges returns the llm_d_epp_flow_control_oldest_queued_request_age_seconds gauge of every
+// priority band recorded for inferencePool, keyed by the priority label.
+func oldestQueuedRequestAges(t *testing.T, inferencePool string) map[string]float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	ages := map[string]float64{}
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_oldest_queued_request_age_seconds" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["inference_pool"] == inferencePool {
+				ages[labels["priority"]] = m.GetGauge().GetValue()
+			}
+		}
+	}
+	return ages
 }
 
 func TestProcessor_RetryAfterHintOnCapacityRejection(t *testing.T) {

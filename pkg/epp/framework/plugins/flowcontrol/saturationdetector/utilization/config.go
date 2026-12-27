@@ -30,7 +30,7 @@ const (
 	// DefaultQueueDepthThreshold is the default waiting queue size threshold.
 	DefaultQueueDepthThreshold int = 5
 	// DefaultKVCacheUtilThreshold is the default KV cache utilization (0.0 to 1.0) threshold.
-	DefaultKVCacheUtilThreshold float64 = 0.8
+	DefaultKVCacheUtilThreshold float64 = 1.0
 	// DefaultMetricsStalenessThreshold defines how old metrics can be before they are considered
 	// stale.
 	DefaultMetricsStalenessThreshold time.Duration = 200 * time.Millisecond
@@ -78,7 +78,7 @@ type apiConfig struct {
 	// a roofline model, taking the maximum of either the QueueDepth ratio or the KVCache ratio to
 	// determine the endpoint's true saturation score.
 	//
-	// Defaults to 0.8 (80%) if unset.
+	// Defaults to 1.0 (100%) if unset.
 	KVCacheUtilThreshold *float64 `json:"kvCacheUtilThreshold,omitempty"`
 
 	// MetricsStalenessThreshold defines how old an endpoint's metrics can be before they are

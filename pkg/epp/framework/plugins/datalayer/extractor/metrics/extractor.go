@@ -24,8 +24,10 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/go-logr/logr"
 	dto "github.com/prometheus/client_model/go"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -55,6 +57,13 @@ const (
 	CacheConfigPrefixMatchUnitMetricName = "prefix_match_unit"
 )
 
+var builtinScalarKeys = [...]string{
+	WaitingQueueSizeKey,
+	attrmetrics.DeferredQueueSizeKey,
+	RunningRequestsSizeKey,
+	KVCacheUsagePercentKey,
+}
+
 // Extractor implements the metrics extraction based on the model
 // server protocol standard.
 type Extractor struct {
@@ -62,6 +71,12 @@ type Extractor struct {
 	registry       *MappingRegistry
 	engineLabelKey string
 	filterByRank   bool
+	// exchange is nil unless this extractor shares its scrapes across replicas.
+	exchange *exchange
+	// skippedMetricLogged deduplicates the first V(logutil.DEFAULT) log per
+	// configured optional *Spec so missing optional metrics surface config
+	// typos without per-scrape log spam or unbounded pod-churn memory growth.
+	skippedMetricLogged sync.Map
 }
 
 // NewCoreMetricsExtractor returns a new model server protocol (MSP) metrics extractor,
@@ -98,16 +113,15 @@ var _ fwkplugin.ProducerPlugin = &Extractor{}
 // that read them.
 func (ext *Extractor) Produces() map[fwkplugin.DataKey]any {
 	produced := map[fwkplugin.DataKey]any{
-		attrmetrics.ScalarMetricDataKey(KVCacheUsagePercentKey):      attrmetrics.ScalarMetricValue(0),
-		attrmetrics.ScalarMetricDataKey(WaitingQueueSizeKey):         attrmetrics.ScalarMetricValue(0),
-		attrmetrics.DeferredQueueSizeDataKey:                         attrmetrics.ScalarMetricValue(0),
-		attrmetrics.ScalarMetricDataKey(RunningRequestsSizeKey):      attrmetrics.ScalarMetricValue(0),
 		fwkplugin.NewDataKey(ActiveModelsKey, MetricsExtractorType):  map[string]int{},
 		fwkplugin.NewDataKey(WaitingModelsKey, MetricsExtractorType): map[string]int{},
 
 		attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldWaitingQueueSize):    fwkdl.ScalarSample{},
 		attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldRunningRequestsSize): fwkdl.ScalarSample{},
 		attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldKVCacheUsagePercent): fwkdl.ScalarSample{},
+	}
+	for _, key := range builtinScalarKeys {
+		produced[attrmetrics.ScalarMetricDataKey(key)] = attrmetrics.ScalarMetricValue(0)
 	}
 	for _, mapping := range ext.registry.Mappings() {
 		for _, custom := range mapping.CustomMetrics {
@@ -205,34 +219,58 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		rank = rankFilter{label: mapping.RankLabel, value: strconv.Itoa(meta.RankIndex)}
 	}
 
+	// UpdateTime and every sample this scrape observes share one timestamp:
+	// when the payload was fetched, which a scrape shared between endpoints
+	// (sharedScrapeTTL) puts before this extraction.
+	scrapeTime := in.ScrapeTime
+	if scrapeTime.IsZero() {
+		scrapeTime = time.Now()
+	}
+	var shared *sharedEndpoint
+	var observed []observation
+	if ext.exchange != nil {
+		if shared = ext.exchange.lockEndpoint(ep); shared != nil {
+			defer shared.mu.Unlock()
+			if scrapeTime.Before(ep.GetMetrics().UpdateTime) {
+				return nil // a peer's later scrape was applied
+			}
+			observed = make([]observation, valueCount(mapping))
+		}
+	}
+	observe := func(metric builtinMetric, value float64) {
+		if observed != nil {
+			observed[metric] = observation{Valid: true, Value: value}
+		}
+	}
+
 	var errs []error
 	current := ep.GetMetrics()
 	// Published maps are read-only. populateLoRAMetrics replaces both
 	// maps before writing any adapters.
 	clone := *current
 	updated := false
-	// UpdateTime and every sample this scrape observes share one timestamp.
-	scrapeTime := time.Now()
 	samples := fwkdl.NewScalarSampleUpdate(clone.ScalarSamples, mapping, scrapeTime, len(mapping.CustomMetrics))
 
 	dedupShardLabel := mapping.dedupShardLabel()
+	logger := log.FromContext(ctx)
+	trace := logger.V(logutil.TRACE)
 
 	if spec := mapping.TotalQueuedRequests; spec != nil { // extract queued requests
 		if value, err := spec.aggregateSeries(families, aggregateSum, rank, dedupShardLabel); err != nil {
 			errs = append(errs, err)
 		} else {
 			clone.WaitingQueueSize = int(value)
-			putBuiltinScalarAttribute(ep, mapping, WaitingQueueSizeKey, value)
+			ext.putBuiltinScalarAttribute(ep, mapping, WaitingQueueSizeKey, value)
 			samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, value)
+			observe(waitingQueue, value)
 			if deferred := mapping.DeferredQueuedRequests; deferred != nil {
 				deferredValue, err := deferred.aggregateSeries(families, aggregateSum, rank, dedupShardLabel)
 				if err != nil {
 					deferredValue = 0
-					if trace := log.FromContext(ctx).V(logutil.TRACE); trace.Enabled() {
-						trace.Info("Deferred queue series not reported", "reason", err.Error())
-					}
+					ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "DeferredQueuedRequests", deferred, err)
 				}
-				putBuiltinScalarAttribute(ep, mapping, attrmetrics.DeferredQueueSizeKey, deferredValue)
+				ext.putBuiltinScalarAttribute(ep, mapping, attrmetrics.DeferredQueueSizeKey, deferredValue)
+				observe(deferredQueue, deferredValue)
 			}
 			updated = true
 		}
@@ -243,8 +281,9 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			errs = append(errs, err)
 		} else {
 			clone.RunningRequestsSize = int(value)
-			putBuiltinScalarAttribute(ep, mapping, RunningRequestsSizeKey, value)
+			ext.putBuiltinScalarAttribute(ep, mapping, RunningRequestsSizeKey, value)
 			samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, value)
+			observe(runningRequests, value)
 			updated = true
 		}
 	}
@@ -254,8 +293,9 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			errs = append(errs, err)
 		} else {
 			clone.KVCacheUsagePercent = value
-			putBuiltinScalarAttribute(ep, mapping, KVCacheUsagePercentKey, value)
+			ext.putBuiltinScalarAttribute(ep, mapping, KVCacheUsagePercentKey, value)
 			samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, value)
+			observe(kvCacheUsage, value)
 			updated = true
 		}
 	}
@@ -263,14 +303,25 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if spec := mapping.LoraRequestInfo; spec != nil { // extract LoRA-specific metrics
 		if metric := spec.getLatestMetric(families, rank); metric != nil {
 			populateLoRAMetrics(&clone, metric, &errs)
+			observe(adapters, float64(clone.MaxActiveModels))
 			updated = true
 		}
 	}
 
+	// Cache capacity metrics (CacheInfo, CacheBlockSize, CacheNumBlocks) are
+	// optional across engine versions: an absent family or unmatched series
+	// leaves existing fields unchanged without emitting an extraction error
+	// (logging once at DEFAULT verbosity to aid config debugging), while
+	// malformed values (such as NaN/Inf, unsupported types, or invalid labels)
+	// still fail extraction.
 	if spec := mapping.CacheInfo; spec != nil { // extract CacheInfo-specific metrics (labels)
 		metric, err := spec.getLatestMetric(families, rank)
 		if err != nil {
-			errs = append(errs, err)
+			if !errors.Is(err, errMetricNotFound) {
+				errs = append(errs, err)
+			} else {
+				ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheInfo", spec, err)
+			}
 		} else if metric != nil {
 			blockSizeLabel := mapping.CacheBlockSizeLabel
 			if blockSizeLabel == "" {
@@ -281,24 +332,37 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 				numBlocksLabel = CacheConfigNumGPUBlocksMetricName
 			}
 			populateCacheInfoMetrics(&clone, metric, blockSizeLabel, numBlocksLabel, &errs)
+			observe(blockSize, float64(clone.CacheBlockSize))
+			observe(prefixMatchUnit, float64(clone.CachePrefixMatchUnit))
+			observe(numBlocks, float64(clone.CacheNumBlocks))
 			updated = true
 		}
 	}
 
 	if spec := mapping.CacheBlockSize; spec != nil { // extract block size as direct gauge value
 		if metric, err := spec.getLatestMetric(families, rank); err != nil {
-			errs = append(errs, err)
+			if !errors.Is(err, errMetricNotFound) {
+				errs = append(errs, err)
+			} else {
+				ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheBlockSize", spec, err)
+			}
 		} else {
 			clone.CacheBlockSize = int(extractValue(metric))
+			observe(blockSize, float64(clone.CacheBlockSize))
 			updated = true
 		}
 	}
 
 	if spec := mapping.CacheNumBlocks; spec != nil { // extract num GPU blocks as direct gauge value
 		if metric, err := spec.getLatestMetric(families, rank); err != nil {
-			errs = append(errs, err)
+			if !errors.Is(err, errMetricNotFound) {
+				errs = append(errs, err)
+			} else {
+				ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheNumBlocks", spec, err)
+			}
 		} else {
 			clone.CacheNumBlocks = int(extractValue(metric))
+			observe(numBlocks, float64(clone.CacheNumBlocks))
 			updated = true
 		}
 	}
@@ -307,23 +371,36 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	// reports them only when offloading is configured, and some only after the
 	// first request, so an absent family is neither an error nor a reset.
 	if spec := mapping.CacheTotalTokens; spec != nil {
-		if tokens, ok := spec.maxValue(families, mapping.CacheTotalTokensLabel, rank); ok {
+		if tokens, ok, skipErr := spec.maxValueReason(families, mapping.CacheTotalTokensLabel, rank); ok {
 			clone.KvCacheMaxTokenCapacity = tokens
+			observe(tokenCapacity, float64(tokens))
 			updated = true
+		} else if skipErr != nil {
+			ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheTotalTokens", spec, skipErr)
 		}
 	}
 
 	if spec := mapping.CacheOffloadDetection; spec != nil {
 		// A positive value rather than the family's presence: vLLM registers its
 		// transfer counters at zero on startup, before the capacity label exists.
-		if detected, ok := spec.hasPositiveValue(families, rank); ok && detected != clone.KvCacheOffloadDetected {
-			clone.KvCacheOffloadDetected = detected
-			updated = true
+		detected, ok, skipErr := spec.hasPositiveValueReason(families, rank)
+		if skipErr != nil {
+			ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheOffloadDetection", spec, skipErr)
+		}
+		if ok {
+			if detected {
+				observe(offloadDetected, 1)
+			} else {
+				observe(offloadDetected, 0)
+			}
+			if detected != clone.KvCacheOffloadDetected {
+				clone.KvCacheOffloadDetected = detected
+				updated = true
+			}
 		}
 	}
 
-	trace := log.FromContext(ctx).V(logutil.TRACE)
-	for _, custom := range mapping.CustomMetrics {
+	for i, custom := range mapping.CustomMetrics {
 		var value float64
 		var err error
 		if custom.Aggregation == metricAggregationSum {
@@ -338,13 +415,14 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		if err != nil {
 			if !custom.Optional {
 				errs = append(errs, fmt.Errorf("customMetrics entry %q: %w", custom.AttributeKey, err))
-			} else if trace.Enabled() {
-				trace.Info("Skipped optional customMetrics entry", "attributeKey", custom.AttributeKey, "reason", err.Error())
+			} else {
+				ext.logSkippedOptionalMetric(logger, trace, ep, engineType, custom.AttributeKey, custom.Spec, err)
 			}
 			continue
 		}
-		putScalarAttribute(ep, custom.AttributeKey, value)
+		ext.putScalarAttribute(ep, custom.AttributeKey, value)
 		samples.ObserveCustom(custom.AttributeKey, value)
+		observe(builtinMetrics+builtinMetric(i), value)
 		updated = true
 	}
 
@@ -368,6 +446,13 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	if updated || clone.ScalarSamples != current.ScalarSamples {
 		ep.UpdateMetrics(&clone)
 	}
+	if shared != nil {
+		if updated {
+			shared.publish(ext.exchange, mapping, &clone, observed)
+		} else if clone.ScalarSamples != current.ScalarSamples {
+			shared.use(mapping)
+		}
+	}
 
 	if len(errs) != 0 {
 		return errors.Join(errs...)
@@ -375,24 +460,66 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	return nil
 }
 
+// logSkippedOptionalMetric logs the first skip for a given configured optional
+// *Spec at DEFAULT verbosity so config typos (metric name/label mismatches) are
+// visible without per-scrape log spam; subsequent skips log at TRACE.
+func (ext *Extractor) logSkippedOptionalMetric(
+	logger, trace logr.Logger,
+	ep fwkdl.Endpoint,
+	engineType, field string,
+	spec *Spec,
+	err error,
+) {
+	if spec != nil {
+		if _, loaded := ext.skippedMetricLogged.LoadOrStore(spec, struct{}{}); !loaded {
+			if defaultLog := logger.V(logutil.DEFAULT); defaultLog.Enabled() {
+				endpointID := ""
+				if md := ep.GetMetadata(); md != nil {
+					endpointID = md.ID.String()
+				}
+				defaultLog.Info("Optional metric not extracted; suppressing further logs at this verbosity for this spec",
+					"engine", engineType,
+					"endpoint", endpointID,
+					"field", field,
+					"spec", spec.Name,
+					"reason", err.Error(),
+				)
+			}
+			return
+		}
+	}
+	if trace.Enabled() {
+		specName := ""
+		if spec != nil {
+			specName = spec.Name
+		}
+		trace.Info("Skipped optional metric", "field", field, "spec", specName, "reason", err.Error())
+	}
+}
+
 // putBuiltinScalarAttribute writes a built-in scalar metric to the endpoint's
 // attribute map unless a customMetrics entry owns that attributeKey. Skipping
 // the built-in write keeps a failed custom scrape from falling back to the
 // built-in value and overwriting the custom metric's last-known value.
-func putBuiltinScalarAttribute(ep fwkdl.Endpoint, mapping *Mapping, key string, value float64) {
+func (ext *Extractor) putBuiltinScalarAttribute(ep fwkdl.Endpoint, mapping *Mapping, key string, value float64) {
 	if mapping.hasCustomMetric(key) {
 		return
 	}
-	putScalarAttribute(ep, key, value)
+	ext.putScalarAttribute(ep, key, value)
 }
 
-func putScalarAttribute(ep fwkdl.Endpoint, key string, value float64) {
+func (ext *Extractor) putScalarAttribute(ep fwkdl.Endpoint, key string, value float64) {
 	attrs := ep.GetAttributes()
 	dk := attrmetrics.ScalarMetricDataKey(key)
 	if prev, ok := attrmetrics.ReadScalarMetricValue(attrs, dk); ok && math.Float64bits(float64(prev)) == math.Float64bits(value) {
 		return
 	}
-	fwkdl.NewSlot[attrmetrics.ScalarMetricValue](dk).Put(attrs, attrmetrics.ScalarMetricValue(value))
+	slot := ext.registry.scalarSlots[key]
+	if slot == nil {
+		// A mapping can be edited after registration. Keep the shared table read-only.
+		slot = fwkdl.NewSlot[attrmetrics.ScalarMetricValue](dk)
+	}
+	slot.Put(attrs, attrmetrics.ScalarMetricValue(value))
 }
 
 // getEngineTypeFromEndpoint extracts the engine type from endpoint metadata labels.

@@ -651,6 +651,45 @@ func TestOutputChoiceCount(t *testing.T) {
 	}
 }
 
+func TestPromptCount(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"no_prompt", `{"model":"m"}`, 0},
+		{"null", `{"prompt":null}`, 0},
+		{"string", `{"prompt":"a"}`, 1},
+		{"empty_list", `{"prompt":[]}`, 0},
+		{"one_string", `{"prompt":["a"]}`, 1},
+		{"strings", `{"prompt": [ "a", "b", "c" ]}`, 3},
+		{"token_ids", `{"prompt":[1,2,3]}`, 1},
+		{"one_token_id_list", `{"prompt":[[1,2,3]]}`, 1},
+		{"token_id_lists", `{"prompt":[[1,2],[3]]}`, 2},
+		{"embedding", `{"prompt_embeds":"b64"}`, 1},
+		{"embeddings", `{"prompt_embeds":["b64","b64"]}`, 2},
+		{"prompt_and_embedding", `{"prompt":"a","prompt_embeds":"b64"}`, 2},
+		{"prompt_and_empty_embeddings", `{"prompt":"a","prompt_embeds":[]}`, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := DecodeRequestBody([]byte(tt.body), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(tt.body), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			for form, body := range map[string]map[string]any{"raw": raw, "decoded": decoded} {
+				if got := PromptCount(body); got != tt.want {
+					t.Errorf("%s: PromptCount(%s) = %d, want %d", form, tt.body, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
 func TestSkipsExternalKV(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1099,6 +1138,90 @@ func TestBoolFieldEnabled(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := BoolFieldEnabled(tt.body, FieldEcho); got != tt.want {
 				t.Fatalf("BoolFieldEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSkipsPrefixCache(t *testing.T) {
+	tests := []struct {
+		name string
+		api  APIType
+		body string
+		want bool
+	}{
+		{"completions_plain", APITypeCompletions, `{"prompt":"x"}`, false},
+		{"completions_prompt_logprobs_zero", APITypeCompletions, `{"prompt_logprobs":0}`, true},
+		{"completions_prompt_logprobs_null", APITypeCompletions, `{"prompt_logprobs":null}`, false},
+		{"completions_echo_only", APITypeCompletions, `{"echo":true}`, false},
+		{"completions_logprobs_only", APITypeCompletions, `{"logprobs":5}`, false},
+		{"completions_echo_logprobs_zero", APITypeCompletions, `{"echo":true,"logprobs":0}`, true},
+		{"completions_echo_logprobs_null", APITypeCompletions, `{"echo":true,"logprobs":null}`, false},
+		{"completions_echo_false_logprobs", APITypeCompletions, `{"echo":false,"logprobs":1}`, false},
+		{"completions_echo_logprobs_stream", APITypeCompletions, `{"echo":true,"logprobs":1,"stream":true}`, true},
+		{"completions_prompt_logprobs_beam_search", APITypeCompletions, `{"prompt_logprobs":1,"use_beam_search":true}`, false},
+		{"chat_plain", APITypeChatCompletions, `{"messages":[]}`, false},
+		{"chat_prompt_logprobs_zero_stream", APITypeChatCompletions, `{"prompt_logprobs":0,"stream":true}`, true},
+		{"chat_echo", APITypeChatCompletions, `{"echo":true}`, true},
+		{"chat_echo_top_logprobs_null", APITypeChatCompletions, `{"echo":true,"top_logprobs":null}`, true},
+		{"chat_echo_stream", APITypeChatCompletions, `{"echo":true,"stream":true}`, false},
+		{"chat_echo_false", APITypeChatCompletions, `{"echo":false}`, false},
+		{"chat_echo_beam_search_false", APITypeChatCompletions, `{"echo":true,"use_beam_search":false}`, true},
+		{"chat_prompt_logprobs_beam_search", APITypeChatCompletions, `{"prompt_logprobs":0,"use_beam_search":true}`, false},
+		{"chat_prompt_logprobs_beam_search_string", APITypeChatCompletions, `{"prompt_logprobs":0,"use_beam_search":"true"}`, false},
+		{"chat_echo_beam_search_number", APITypeChatCompletions, `{"echo":true,"use_beam_search":1}`, false},
+		{"chat_echo_beam_search_null", APITypeChatCompletions, `{"echo":true,"use_beam_search":null}`, true},
+		{"chat_output_logprobs_only", APITypeChatCompletions, `{"logprobs":true,"top_logprobs":5}`, false},
+		{"generate_no_sampling_params", APITypeVLLMGenerate, `{"token_ids":[1]}`, false},
+		{"generate_top_level_field_ignored", APITypeVLLMGenerate, `{"prompt_logprobs":1,"sampling_params":{}}`, false},
+		{"generate_prompt_logprobs_zero", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":0}}`, true},
+		{"generate_prompt_logprob_token_ids", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprob_token_ids":[[1,2]]}}`, true},
+		{"generate_skip_null", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1,"skip_reading_prefix_cache":null}}`, true},
+		{"generate_skip_true", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1,"skip_reading_prefix_cache":true}}`, true},
+		{"generate_skip_true_without_logprobs", APITypeVLLMGenerate, `{"sampling_params":{"skip_reading_prefix_cache":true}}`, true},
+		{"generate_skip_false", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1,"skip_reading_prefix_cache":false}}`, false},
+		{"sglang_generate_ignored", APITypeSGLangGenerate, `{"sampling_params":{"prompt_logprobs":1}}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body map[string]any
+			decoder := json.NewDecoder(strings.NewReader(tt.body))
+			decoder.UseNumber()
+			if err := decoder.Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if got := SkipsPrefixCache(body, tt.api); got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// CapSingleToken removes the scoring fields that disable prefix cache reads.
+func TestSkipsPrefixCache_CapSingleToken(t *testing.T) {
+	tests := []struct {
+		name string
+		api  APIType
+		body string
+	}{
+		{"completions_prompt_logprobs", APITypeCompletions, `{"prompt_logprobs":1}`},
+		{"completions_echo_logprobs", APITypeCompletions, `{"echo":true,"logprobs":1}`},
+		{"chat_echo", APITypeChatCompletions, `{"echo":true}`},
+		{"generate_prompt_logprobs", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1}}`},
+		{"generate_prompt_logprob_token_ids", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprob_token_ids":[[1]]}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body map[string]any
+			if err := json.Unmarshal([]byte(tt.body), &body); err != nil {
+				t.Fatal(err)
+			}
+			if !SkipsPrefixCache(body, tt.api) {
+				t.Fatal("client body: got false, want true")
+			}
+			CapSingleToken(body, tt.api)
+			if SkipsPrefixCache(body, tt.api) {
+				t.Fatal("capped body: got true, want false")
 			}
 		})
 	}

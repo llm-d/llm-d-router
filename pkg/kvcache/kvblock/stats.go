@@ -36,16 +36,15 @@ type MemoryIndexStats struct {
 }
 
 // Per-structure residency estimates for the in-memory backend: one lruStore
-// map entry plus a PodCache allocation per key, one EntryRef per allocated
-// entry slot (PodCache entries double on growth and never shrink, so the
-// estimate follows slot capacity, not entry count), and one mapping with its
-// request-key slice in the engine-key map. The estimates size the
-// resident-bytes gauge, which informs capacity sizing; measured heap density,
-// not this gauge, is the memory gate.
-// The store's SIEVE node replaced simplelru's entry and list element, which
-// BenchmarkInMemoryResidencyAttribution measured as 32 bytes less per key.
+// map entry plus a PodCache and its slice header per key, one EntryRef per
+// allocated entry slot, and one mapping with its request-key slice in the
+// engine-key map. The estimates size the resident-bytes gauge, which informs
+// capacity sizing; measured heap density, not this gauge, is the memory gate.
+// BenchmarkInMemoryResidencyAttribution measured the store's SIEVE node as 32
+// bytes less per key than simplelru's entry and list element, and a slice header
+// allocated apart from the PodCache as 8 bytes more.
 const (
-	inMemoryBytesPerKey    = 129
+	inMemoryBytesPerKey    = 137
 	inMemoryBytesPerEngine = 140
 )
 
@@ -85,6 +84,16 @@ func (m *InMemoryIndex) residentBytes() int64 {
 // call. The gauges inform capacity sizing, so lagging a concurrent mutation
 // by one call is fine.
 func (m *InMemoryIndex) reportResidency() {
+	if m.gaugesLeft {
+		return
+	}
 	metrics.IndexResidentKeys.Set(float64(m.data.Len()))
 	metrics.IndexResidentBytes.Set(float64(m.residentBytes()))
+}
+
+// LeaveResidencyGauges stops the index from refreshing the residency gauges.
+// They are unlabeled, so a process with two in-memory indexes keeps them for
+// one. Call it before the index is used.
+func (m *InMemoryIndex) LeaveResidencyGauges() {
+	m.gaugesLeft = true
 }

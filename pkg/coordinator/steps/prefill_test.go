@@ -33,6 +33,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -1259,34 +1260,41 @@ func TestPrefillStep_OtherConnectors_IgnorePrefillResponseHeaders(t *testing.T) 
 	}
 }
 
+// A 503 is not run again, also with a re-run left, and the client gets the 503.
 func TestPrefillStep_GatewayError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte("overloaded"))
-	}))
-	defer server.Close()
-
-	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-
-	step, _ := NewPrefillStep(gwClient, map[string]any{})
-
-	reqCtx := &pipeline.RequestContext{
-		RequestID:    "req-1",
-		Model:        "test",
-		OriginalPath: reqcommon.PathVLLMGenerate,
-		TokenIDs:     []uint32{1, 2345},
-		MultimodalEntries: []pipeline.MultimodalEntry{
-			{Modality: reqcommon.ModalityImage, Hash: "h1", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
-		},
-		ECTransferParams: []map[string]any{
-			{"h1": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
-		},
-		KVTransferParams: make(map[string]any),
+	const drainRejectBody = `{"error":{"message":"Server is shutting down. Please retry on another instance.","type":"ServiceUnavailableError","code":503}}`
+	tests := []struct {
+		name      string
+		maxReruns int
+	}{
+		{name: "reruns_disabled", maxReruns: 0},
+		{name: "rerun_left", maxReruns: 1},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gwClient, attempts := newPrefillGateway(t, 1, http.StatusServiceUnavailable, drainRejectBody)
+			reqCtx := &pipeline.RequestContext{
+				RequestID:    "req-1",
+				Model:        "test",
+				OriginalPath: reqcommon.PathVLLMGenerate,
+				TokenIDs:     []uint32{1, 2345},
+				MultimodalEntries: []pipeline.MultimodalEntry{
+					{Modality: reqcommon.ModalityImage, Hash: "h1", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
+				},
+				ECTransferParams: []map[string]any{
+					{"h1": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
+				},
+				KVTransferParams: make(map[string]any),
+			}
 
-	err := step.Execute(context.Background(), reqCtx)
-	if err == nil {
-		t.Fatal("expected error for 503 response")
+			err := newPrefillOnlyPipeline(t, gwClient, tt.maxReruns).Execute(rerunTestContext(t), reqCtx)
+
+			require.ErrorIs(t, err, pipeline.ErrServiceUnavailable)
+			var upstream *pipeline.UpstreamError
+			require.ErrorAs(t, err, &upstream)
+			require.Equal(t, http.StatusServiceUnavailable, upstream.StatusCode)
+			require.EqualValues(t, 1, attempts.Load())
+		})
 	}
 }
 

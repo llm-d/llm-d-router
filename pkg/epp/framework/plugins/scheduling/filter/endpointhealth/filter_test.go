@@ -209,6 +209,33 @@ func TestEncodeFailureChargesNoEndpoint(t *testing.T) {
 	assert.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)))
 }
 
+// TestUnattributedResponseLeavesFailureRuns covers a response that says nothing
+// about the endpoints the EPP picked: a failure is charged to neither, and a
+// success does not reset their failure runs.
+func TestUnattributedResponseLeavesFailureRuns(t *testing.T) {
+	for charged, stage := range map[string]string{"prefill": routing.StagePrefill, "decode": routing.StageNone} {
+		t.Run(charged, func(t *testing.T) {
+			f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), MaxEjectionPercent: uncapped})
+			decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+			prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+			request := pdRequest(decode, prefill)
+			candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+
+			for range 2 {
+				pdRespond(f, request, decode, "503", stage)
+			}
+			for range 10 {
+				pdRespond(f, request, decode, "502", routing.StageUnattributed)
+			}
+			require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)))
+
+			pdRespond(f, request, decode, "200", routing.StageUnattributed)
+			pdRespond(f, request, decode, "503", stage)
+			assert.NotContains(t, names(f.Filter(context.Background(), nil, candidates)), charged)
+		})
+	}
+}
+
 // TestDisaggregatedSuccessChargesDecodeEndpoint covers a successful response
 // for a request that ran prefill: it resets the decode endpoint's failure run,
 // as a decode-only success does. Marked StageNone, it does not reset the
@@ -758,6 +785,56 @@ func TestResponseEjection(t *testing.T) {
 	require.Equal(t, []string{"a"}, filter())
 	clock.advance(time.Millisecond)
 	require.Equal(t, []string{"a", "b"}, filter(), "the ejection ends after ejectionDuration")
+}
+
+// TestUnavailableCountsByOrigin covers which endpoint five failed responses
+// eject. Envoy's own 503 names an endpoint it could not reach. A 503 it received
+// from the endpoint, or that the P/D sidecar relays, is an engine that answered.
+func TestUnavailableCountsByOrigin(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      string
+		stage       string
+		contentType string
+		envoyHeader bool
+		want        []string
+	}{
+		{name: "envoy_503_or_gateway_without_header", status: "503", want: []string{"prefill"}},
+		{name: "engine_503", status: "503", envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "engine_503_in_event_stream", status: "503", contentType: reqcommon.MediaTypeEventStream, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "sidecar_502_for_refused_decoder", status: "502", stage: routing.StageNonePrefilled, envoyHeader: true, want: []string{"prefill"}},
+		{name: "decode_engine_503", status: "503", stage: routing.StageNonePrefilled, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "decode_engine_503_without_header", status: "503", stage: routing.StageNonePrefilled, want: []string{"prefill"}},
+		{name: "sidecar_502_for_unreachable_prefill", status: "502", stage: routing.StagePrefill, envoyHeader: true, want: []string{"decode"}},
+		{name: "prefill_engine_503", status: "503", stage: routing.StagePrefill, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "grpc_unavailable", status: "200", contentType: grpcframe.MediaType, envoyHeader: true, want: []string{"prefill"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, _ := newTestFilter(t, parameters{MaxEjectionPercent: uncapped})
+			decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+			prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+			request := &fwksched.InferenceRequest{Headers: map[string]string{}}
+			headers := map[string]string{reqcommon.PseudoHeaderStatus: tt.status, reqcommon.HeaderContentType: tt.contentType}
+			if tt.stage != "" {
+				request = pdRequest(decode, prefill)
+				headers[routing.FailedStageHeader] = tt.stage
+			}
+			if tt.envoyHeader {
+				headers[reqcommon.HeaderEnvoyUpstreamServiceTime] = "3"
+			}
+			if tt.contentType == grpcframe.MediaType {
+				headers[grpcframe.HeaderStatus] = "14"
+			}
+			for range 5 {
+				f.ResponseHeader(t.Context(), request, &fwkrh.Response{Headers: headers}, decode)
+				f.ResponseBody(t.Context(), request, &fwkrh.Response{Headers: headers, EndOfStream: true}, decode)
+			}
+
+			candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+			assert.Equal(t, tt.want, names(f.Filter(t.Context(), nil, candidates)))
+		})
+	}
 }
 
 func TestResponseEjectionCountsOnlyConsecutiveFailures(t *testing.T) {

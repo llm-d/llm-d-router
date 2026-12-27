@@ -336,6 +336,15 @@ func TestUsageFrameFilter(t *testing.T) {
 			chunks: []string{usageStreamContent, usageStreamDone},
 			want:   usageStreamContent + usageStreamDone,
 		},
+		{
+			name: "vllm_generate_stream",
+			chunks: []string{
+				generateStreamContent,
+				"data: {\"request_id\":\"r\",\"output_mode\":\"tokens\",\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3},\"metrics\":{\"speculative_decoding\":{}}}\n\n",
+				usageStreamDone,
+			},
+			want: generateStreamContent + usageStreamDone,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -343,6 +352,10 @@ func TestUsageFrameFilter(t *testing.T) {
 		})
 	}
 }
+
+// generateStreamContent is a content frame of vLLM's /inference/v1/generate
+// stream, which carries "usage": null beside its choice.
+const generateStreamContent = "data: {\"request_id\":\"r\",\"output_mode\":\"tokens\",\"choices\":[{\"index\":0,\"token_ids\":[42],\"finish_reason\":null}],\"usage\":null}\n\n"
 
 func TestUsageFrameFilterHoldsOnlyAPartialLine(t *testing.T) {
 	t.Parallel()

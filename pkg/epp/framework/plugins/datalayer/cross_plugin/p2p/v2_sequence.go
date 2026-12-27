@@ -65,10 +65,11 @@ func defaultSequencedLimits() sequencedLimits {
 }
 
 type sequencedState struct {
-	epoch   uint64
-	want    uint64
-	retryAt time.Time
-	bytes   int64
+	gapStartedAt time.Time
+	epoch        uint64
+	want         uint64
+	retryAt      time.Time
+	bytes        int64
 	// rejected blocks updates at epoch after limit rejection or peer delete until TTL expiry.
 	rejected bool
 }
@@ -92,7 +93,7 @@ func (s *P2PSyncer) applySequenceBatchV2(
 ) (bool, []*v2pb.RepairRange) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	accepted, active, _ := s.acceptPeerStreamLocked(replica, pod, streamSeq, false, now)
+	accepted, active, _ := s.acceptPeerStreamLocked(linkProtocolV2, replica, pod, streamSeq, false, now)
 	if !accepted || !active {
 		return active, nil
 	}
@@ -133,14 +134,25 @@ func (s *P2PSyncer) applySequenceBatchV2(
 	} else if singleDirty != "" {
 		s.refreshAggregateLocked(key, singleDirty)
 	}
-	if len(repairs) > 1 || (len(repairs) == 1 && len(pages) > 1) {
+	if len(repairs) > 0 {
 		repairs = finalizeRepairsLocked(byEndpoint, replica, repairs)
+	}
+	if s.metricsEnabled {
+		for _, r := range repairs {
+			seq := byEndpoint[r.GetEndpointId()].byReplica[replica].seq
+			kind := "retry"
+			if seq.gapStartedAt.IsZero() {
+				seq.gapStartedAt = now
+				kind = "initial"
+			}
+			recordRepairRequested(string(key), kind)
+		}
 	}
 	return true, repairs
 }
 
 func finalizeRepairsLocked(
-	byEndpoint map[string]map[string]*receivedValue,
+	byEndpoint map[string]receivedEndpoint,
 	replica string,
 	repairs []*v2pb.RepairRange,
 ) []*v2pb.RepairRange {
@@ -157,7 +169,7 @@ func finalizeRepairsLocked(
 			}
 			seen[ep] = struct{}{}
 		}
-		rv := byEndpoint[ep][replica]
+		rv := byEndpoint[ep].byReplica[replica]
 		if rv == nil || rv.seq == nil || rv.seq.rejected || rv.value == nil {
 			continue
 		}
@@ -178,7 +190,7 @@ func (s *P2PSyncer) applySequencePageLocked(
 	key fwkdl.StateKey,
 	replica string,
 	protoVal fwkdl.SequencedValue,
-	byEndpoint map[string]map[string]*receivedValue,
+	byEndpoint map[string]receivedEndpoint,
 	page *v2pb.SequencePage,
 	now time.Time,
 ) (*v2pb.RepairRange, bool) {
@@ -195,7 +207,10 @@ func (s *P2PSyncer) applySequencePageLocked(
 	if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
 		return nil, false
 	}
-	byReplica := byEndpoint[endpointID]
+	byReplica := byEndpoint[endpointID].byReplica
+	if s.deferNewEndpointLocked(linkProtocolV2, key, byEndpoint, endpointID) {
+		return nil, false
+	}
 	existing := byReplica[replica]
 	epoch := page.GetEpoch()
 	base := page.GetBase()
@@ -234,7 +249,7 @@ func (s *P2PSyncer) applySequencePageLocked(
 		s.releaseSequencedBytesLocked(replica, existing)
 		if byReplica == nil {
 			byReplica = make(map[string]*receivedValue)
-			byEndpoint[endpointID] = byReplica
+			byEndpoint[endpointID] = receivedEndpoint{byReplica: byReplica}
 		}
 		rv = &receivedValue{
 			value:      cur,
@@ -246,10 +261,10 @@ func (s *P2PSyncer) applySequencePageLocked(
 		return hadValue
 	}
 
-	reject := func() bool {
+	reject := func(reason string) bool {
 		wasReplaced := replaced
 		changed := commitReplaced()
-		dropped := s.rejectSequencedEpochLocked(replica, rv, key, endpointID, now)
+		dropped := s.rejectSequencedEpochLocked(replica, rv, key, endpointID, reason, now)
 		if wasReplaced {
 			return changed
 		}
@@ -270,9 +285,9 @@ func (s *P2PSyncer) applySequencePageLocked(
 				})
 				return nil, changed
 			}
-			newBytes, ok := s.measureSequencedLocked(replica, rv.seq.bytes, trimmed)
-			if !ok {
-				return nil, s.rejectSequencedEpochLocked(replica, rv, key, endpointID, now) || changed
+			newBytes, reason := s.measureSequencedLocked(replica, rv.seq.bytes, trimmed)
+			if reason != "" {
+				return nil, s.rejectSequencedEpochLocked(replica, rv, key, endpointID, reason, now) || changed
 			}
 			rv.value = trimmed
 			s.setSequencedBytesLocked(replica, rv.seq, newBytes)
@@ -305,8 +320,11 @@ func (s *P2PSyncer) applySequencePageLocked(
 		freedBytes = existing.seq.bytes
 	}
 	minBytes, ok := minSequencedBytes(curBase, tip, base, suffix, s.seqLimits.window)
-	if !ok || !s.fitsSequencedLimitsLocked(replica, freedBytes, minBytes) {
-		return nil, reject()
+	if !ok {
+		return nil, reject(dropSequenceWindow)
+	}
+	if reason := s.exceededSequencedLimitLocked(replica, freedBytes, minBytes); reason != "" {
+		return nil, reject(reason)
 	}
 
 	next, err := cur.Advance(base, suffix)
@@ -316,9 +334,9 @@ func (s *P2PSyncer) applySequencePageLocked(
 		})
 		return nil, false
 	}
-	newBytes, ok := s.measureSequencedLocked(replica, freedBytes, next)
-	if !ok {
-		return nil, reject()
+	newBytes, reason := s.measureSequencedLocked(replica, freedBytes, next)
+	if reason != "" {
+		return nil, reject(reason)
 	}
 
 	commitReplaced()
@@ -328,6 +346,12 @@ func (s *P2PSyncer) applySequencePageLocked(
 	if newTip > tip {
 		rv.receivedAt = now
 		if newTip >= rv.seq.want {
+			if !rv.seq.gapStartedAt.IsZero() {
+				if d := now.Sub(rv.seq.gapStartedAt); d >= 0 {
+					recordRepairDuration(string(key), d)
+				}
+				rv.seq.gapStartedAt = time.Time{}
+			}
 			rv.seq.want = 0
 			rv.seq.retryAt = time.Time{}
 		} else {
@@ -339,10 +363,10 @@ func (s *P2PSyncer) applySequencePageLocked(
 	return nil, true
 }
 
-// minSequencedBytes computes a lower bound on the post-Advance window size so
-// Advance cannot allocate past the slot or byte cap, while still allowing
-// retractions in suffix to clear earlier prompts before measureSequencedLocked
-// enforces the exact retained limits.
+// minSequencedBytes counts the overhead of retained and new slots plus the
+// suffix payloads. The receiver rejects a page before Advance if these charges
+// alone exceed a limit. A retraction can clear a retained payload, so
+// measureSequencedLocked checks the exact retained size after Advance.
 func minSequencedBytes(curBase, tip, base uint64, suffix [][]byte, limit int64) (int64, bool) {
 	if limit <= 0 {
 		return 0, false
@@ -389,24 +413,29 @@ func sequencedValueBytes(v fwkdl.SequencedValue, limit int64) (int64, bool) {
 	return total, true
 }
 
-func (s *P2PSyncer) measureSequencedLocked(replica string, freed int64, v fwkdl.SequencedValue) (int64, bool) {
+// measureSequencedLocked returns the bytes charged for v, and the drop reason if
+// they exceed a limit.
+func (s *P2PSyncer) measureSequencedLocked(replica string, freed int64, v fwkdl.SequencedValue) (int64, string) {
 	total, ok := sequencedValueBytes(v, s.seqLimits.window)
-	if !ok || !s.fitsSequencedLimitsLocked(replica, freed, total) {
-		return 0, false
+	if !ok {
+		return 0, dropSequenceWindow
 	}
-	return total, true
+	return total, s.exceededSequencedLimitLocked(replica, freed, total)
 }
 
-func (s *P2PSyncer) fitsSequencedLimitsLocked(replica string, freed, want int64) bool {
+func (s *P2PSyncer) exceededSequencedLimitLocked(replica string, freed, want int64) string {
 	if want < 0 || want > s.seqLimits.window {
-		return false
+		return dropSequenceWindow
 	}
 	peerAfter := s.seqPeerBytes[replica] - freed
 	if want > s.seqLimits.peer-peerAfter {
-		return false
+		return dropSequencePeer
 	}
 	totalAfter := s.seqTotalBytes - freed
-	return want <= s.seqLimits.total-totalAfter
+	if want > s.seqLimits.total-totalAfter {
+		return dropSequenceTotal
+	}
+	return ""
 }
 
 func (s *P2PSyncer) clearSequencedEpochLocked(replica string, rv *receivedValue, now time.Time) bool {
@@ -415,6 +444,7 @@ func (s *P2PSyncer) clearSequencedEpochLocked(replica string, rv *receivedValue,
 	rv.value = nil
 	rv.receivedAt = now
 	rv.seq.rejected = true
+	rv.seq.gapStartedAt = time.Time{}
 	rv.seq.want = 0
 	rv.seq.retryAt = time.Time{}
 	return hadValue
@@ -425,12 +455,14 @@ func (s *P2PSyncer) rejectSequencedEpochLocked(
 	rv *receivedValue,
 	key fwkdl.StateKey,
 	endpointID string,
+	reason string,
 	now time.Time,
 ) bool {
+	s.countDrops(linkProtocolV2, reason, 1)
 	hadValue := s.clearSequencedEpochLocked(replica, rv, now)
 	s.seqLimitLog.Do(func() {
 		ctrl.LoggerFrom(s.ctx).Error(errSequencedWindowTooLarge, "p2p-syncer: dropped sequenced window",
-			"key", string(key), "endpoint", endpointID, "replica", replica, "epoch", rv.seq.epoch)
+			"key", string(key), "endpoint", endpointID, "replica", replica, "epoch", rv.seq.epoch, "reason", reason)
 	})
 	return hadValue
 }

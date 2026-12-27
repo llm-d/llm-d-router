@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -81,6 +82,15 @@ func (s *peerConsumingSyncer) TypedName() fwkplugin.TypedName {
 
 func (s *peerConsumingSyncer) SetPeerSource(source fwkdl.PeerSource) { s.source = source }
 
+type stubScrapeSharer struct {
+	peerConsumingSyncer
+	shares bool
+}
+
+func (s *stubScrapeSharer) SharesScrapes() bool                     { return s.shares }
+func (s *stubScrapeSharer) SetScrapeTiming(_, _ time.Duration)      {}
+func (s *stubScrapeSharer) NeedsScrape(fwkdl.Endpoint, string) bool { return true }
+
 type nonConsumingSyncer struct{}
 
 func (s *nonConsumingSyncer) TypedName() fwkplugin.TypedName {
@@ -110,6 +120,7 @@ func TestSetupPeerDiscovery(t *testing.T) {
 		require.Len(t, mgr.added, 1)
 		require.NotNil(t, syncer.source)
 		assert.Empty(t, syncer.source.Peers())
+		assert.Zero(t, syncer.source.SelfID(), "the stub discovery reports no ID")
 
 		ctx, cancel := context.WithCancel(t.Context())
 		errCh := make(chan error, 1)
@@ -181,6 +192,39 @@ func TestSetupPeerDiscovery(t *testing.T) {
 		disc, err := ResolvePeerDiscovery(h, peersRawConfig("peer-disc"), "other-ns")
 		require.NoError(t, err)
 		assert.Same(t, p, disc)
+	})
+
+	t.Run("consumer_sees_k8s_peer_self_id", func(t *testing.T) {
+		t.Setenv("NAMESPACE", "pool-ns")
+		t.Setenv("POD_NAME", "epp-0")
+		params, err := json.Marshal(map[string]string{
+			"selector":  "app=epp",
+			"port":      "9002",
+			"namespace": "pool-ns",
+		})
+		require.NoError(t, err)
+		p, err := k8speer.Factory("peer-disc", fwkplugin.StrictDecoder(params), nil)
+		require.NoError(t, err)
+		syncer := &peerConsumingSyncer{}
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("peer-disc", p)
+		h.SetCrossReplicaSyncer(syncer)
+
+		require.NoError(t, SetupPeerDiscovery(&addOnlyManager{}, h, peersRawConfig("peer-disc"), "pool-ns", logr.Discard()))
+		require.NotNil(t, syncer.source)
+		assert.Equal(t, types.NamespacedName{Namespace: "pool-ns", Name: "epp-0"}, syncer.source.SelfID())
+	})
+
+	t.Run("scrape_sharer_receives_peers", func(t *testing.T) {
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("my-peers", newStubPeerDiscovery())
+		sharing, local := &stubScrapeSharer{shares: true}, &stubScrapeSharer{}
+		h.AddPlugin("sharing", sharing)
+		h.AddPlugin("local", local)
+
+		require.NoError(t, SetupPeerDiscovery(&addOnlyManager{}, h, peersRawConfig("my-peers"), "pool-ns", logr.Discard()))
+		assert.NotNil(t, sharing.source)
+		assert.Nil(t, local.source, "sharing is off")
 	})
 
 	t.Run("extra_syncer_peer_consumer_requires_and_receives_peers", func(t *testing.T) {
