@@ -19,6 +19,7 @@ package prefix
 import (
 	"encoding/binary"
 	"math"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -237,4 +238,52 @@ func TestPrefixHashSetContentDigestInvalidatedOnAppend(t *testing.T) {
 	d3 := set.ContentDigest()
 	require.NotEqual(t, d2, d3)
 	require.Equal(t, (&PrefixHashSet{Prompts: [][]uint64{{1, 2}, {3}, nil}}).ContentDigest(), d3)
+}
+
+func TestPrefixHashSetContentDigestConcurrentWithClone(t *testing.T) {
+	set := &PrefixHashSet{Prompts: [][]uint64{{1, 2}, {3}}}
+	want := hashPromptsRef(set.Prompts)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			clone := set.Clone().(*PrefixHashSet)
+			if set.ContentDigest() != want || clone.ContentDigest() != want {
+				t.Error("inconsistent digest")
+			}
+			clone.Prompts[0][0] = 42
+		})
+	}
+	wg.Wait()
+	require.Equal(t, uint64(1), set.Prompts[0][0])
+	require.True(t, set.digestCached.Load())
+	require.Equal(t, want, set.digest.Load())
+}
+
+func TestPrefixHashSetEmptyContentDigestDoesNotMutate(t *testing.T) {
+	set := &PrefixHashSet{}
+	require.Equal(t, hashPromptsRef(nil), set.ContentDigest())
+	require.False(t, set.digestCached.Load())
+	require.Zero(t, set.digest.Load())
+}
+
+func TestPrefixHashSetAppendRetractPresizesDrops(t *testing.T) {
+	const slots = 64
+	set := &PrefixHashSet{Base: 1, Prompts: make([][]uint64, 0, slots)}
+	set.AppendContent([]uint64{1})
+	wantCap := max(cap(set.Prompts), len(set.Prompts)+1)
+	set.AppendRetract(1)
+
+	initialCap := cap(set.drops)
+	require.Len(t, set.drops, 2)
+	require.GreaterOrEqual(t, initialCap, wantCap)
+	for i := uint64(2); i < slots; i++ {
+		set.AppendContent([]uint64{i})
+	}
+	require.Len(t, set.drops, slots)
+	require.Equal(t, initialCap, cap(set.drops), "filling pre-sized Prompts must not reallocate drops")
+
+	tight := &PrefixHashSet{Prompts: [][]uint64{{1}}}
+	tight.AppendRetract(0)
+	require.Len(t, tight.drops, 2)
+	require.GreaterOrEqual(t, cap(tight.drops), 2)
 }

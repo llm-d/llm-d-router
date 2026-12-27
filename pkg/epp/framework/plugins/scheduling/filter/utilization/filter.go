@@ -192,6 +192,12 @@ func (f *UtilizationFilter) TypedName() plugin.TypedName {
 	return f.typedName
 }
 
+// MetricsStalenessThreshold returns how old an endpoint's metrics can be before the filter drops
+// the endpoint. Zero means that the filter does not check.
+func (f *UtilizationFilter) MetricsStalenessThreshold() time.Duration {
+	return f.metricsStalenessThreshold
+}
+
 // Consumes returns the in-flight load attribute when a condition uses the
 // active-requests metric, and the optional DeferredQueueSize attribute when
 // one uses waiting-queue. Model-server metrics are read directly from the

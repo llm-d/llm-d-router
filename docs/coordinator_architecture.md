@@ -278,6 +278,33 @@ already registered with the coordinator. An abort that arrives while the
 that request. To cancel the upload, the frontend must close the callback
 connection.
 
+### Loopback callback join
+
+With `engine: sglang`, the coordinator sends each request to the frontend with
+a unique correlation ID in `x-request-id`, and logs it as `correlationID` next
+to the client request ID. `sgl-router` forwards `x-request-id` unchanged on
+`POST /generate`, so the callback joins the client request with that ID. One
+client request can have several callbacks, for example when `sgl-router`
+retries on another worker. For a joined callback:
+
+- The client headers and request ID replace the callback headers on worker
+  calls. `rid` keeps the value the frontend set.
+- `x-data-parallel-rank` comes from the callback, not from the client. As on
+  other requests, it is dropped unless `server.body_fields_sanitization_policy`
+  is `trustCaller`.
+- The mode header of the [`async-broker` step](coordinator_async_broker.md) is
+  dropped, so the step does not apply to text requests that go through the
+  frontend. They are served synchronously, without its quota classification.
+- The callback span is a child of the client request span.
+- Worker calls are cancelled when the client request ends.
+
+The client response carries the client request ID in the `x-request-id` header.
+Response bodies are not rewritten.
+
+A `POST /generate` callback with a missing or unknown correlation ID is
+answered with HTTP 403 before any EPP or worker call, and increments
+`llm_d_coordinator_callback_unmatched_total`.
+
 ### Pod-local vLLM frontend
 
 With `server.loopback.engine: vllm`, `pipeline.worker_protocol: grpc`, and at
@@ -303,8 +330,9 @@ runs `vllm.Inference/Generate` and `GenerateStream` through the pipeline.
 Only the public request contributes to request metrics.
 
 The coordinator does not associate the callback with the original HTTP
-request. Callers cannot rely on the client request ID, fairness and priority
-headers, or trace context reaching the worker. See
+request, because `GrpcLlm` does not send `x-request-id`. Callers cannot rely on
+the client request ID, fairness and priority headers, or trace context reaching
+the worker. See
 [#4829](https://github.com/llm-d/llm-d-router/issues/4829).
 
 The gateway must route both methods to the workers over HTTP/2 gRPC.

@@ -148,7 +148,8 @@ func SetupPeerDiscovery(mgr ctrl.Manager, handle fwkplugin.Handle, rawConfig *co
 }
 
 // connectPeerStore hands the peer set to each configured cross-replica syncer
-// that consumes peers. A syncer backed by its own store does not implement
+// that consumes peers, and to the extractors that share scrapes between
+// replicas. A syncer backed by its own store does not implement
 // PeerConsumer, so discovery runs and the set stays unread; the log line says
 // so, because the peer set is then maintained for nothing.
 func connectPeerStore(handle fwkplugin.Handle, source fwkdl.PeerSource, logger logr.Logger, extraSyncers ...fwkplugin.Plugin) {
@@ -163,6 +164,15 @@ func connectPeerStore(handle fwkplugin.Handle, source fwkdl.PeerSource, logger l
 		connected++
 		logger.Info("Connected the peer set to the cross-replica syncer",
 			"syncer", syncer.TypedName().String())
+	}
+	if handle != nil {
+		for _, p := range handle.GetAllPlugins() {
+			if sharer, ok := p.(fwkdl.ScrapeSharer); ok && sharer.SharesScrapes() {
+				sharer.SetPeerSource(source)
+				connected++
+				logger.Info("Connected the peer set to the extractor", "extractor", p.TypedName().String())
+			}
+		}
 	}
 	if connected == 0 {
 		logger.Info("Peer discovery is configured but no cross-replica syncer consumes the peer set",

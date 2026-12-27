@@ -506,10 +506,8 @@ func TestConsumes(t *testing.T) {
 			Headers:     map[string]string{},
 			Objectives:  fwksched.RequestObjectives{Priority: 401},
 			Body: &fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: strings.Repeat("abcd", 2000)}}},
-				},
-				Payload: fwkrequest.PayloadMap{},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: strings.Repeat("abcd", 2000)}}}),
+				Payload:         fwkrequest.PayloadMap{},
 			},
 		}
 		require.NoError(t, producer.Produce(t.Context(), req, nil))
