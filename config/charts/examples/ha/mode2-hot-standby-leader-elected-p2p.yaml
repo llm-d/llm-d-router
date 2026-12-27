@@ -16,7 +16,7 @@ router:
   epp:
     replicas: 2
     haMode: leader-elected
-    # Prevent rolling-update deadlock while standbys stay NotReady on the lease (LeaderElectionReleaseOnCancel releases it on SIGTERM).
+    # Allow the old leader to stop so the rollout does not stall behind NotReady standbys; this can leave zero Ready replicas until a replacement becomes Ready and acquires the lease.
     deploymentStrategy:
       type: RollingUpdate
       rollingUpdate:

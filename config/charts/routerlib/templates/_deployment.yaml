@@ -500,13 +500,14 @@ spec:
     {{- with .Values.router.epp.deploymentStrategy }}
     {{- toYaml . | nindent 4 }}
     {{- else }}
-    {{- if eq (include "llm-d-router.epp.leaderElected" .) "true" }}
+    {{- if eq (include "llm-d-router.epp.deploymentStrategyType" .) "Recreate" }}
     # Leader-elected Deployments default to Recreate because standby replicas stay NotReady
     # until they acquire the lease, so a partial RollingUpdate (maxUnavailable < replicas)
     # deadlocks waiting for a standby to become Ready while the old leader holds the lease.
-    # All pods stop before replacements start (outage of preStop + drain + startup; FailOpen
-    # bypasses scheduling while no EPP is reachable), and with replicas > 1 the Deployment
-    # stays Available=False at steady state because standbys remain NotReady.
+    # All pods stop before replacements start (outage of preStop + drain + startup; a
+    # separate FailOpen proxy can bypass scheduling while no EPP is reachable, while a
+    # sidecar proxy stops with its pod), and with replicas > 1 the Deployment stays
+    # Available=False at steady state because standbys remain NotReady.
     type: Recreate
     {{- else }}
     type: RollingUpdate

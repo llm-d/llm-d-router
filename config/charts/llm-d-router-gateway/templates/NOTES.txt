@@ -1,7 +1,16 @@
 llm-d-router-gateway {{ .Release.Name }} deployed.
-{{- with include "llm-d-router.crossReplica.notes" . }}
-{{ . }}
-{{- end }}
-{{- with include "llm-d-router.epp.rolloutNotes" . }}
-{{ . }}
-{{- end }}
+{{ $notes := list -}}
+{{- with include "llm-d-router.crossReplica.notes" . | trim }}{{ $notes = append $notes . }}{{ end -}}
+{{- $epps := include "llm-d-router.coordinator.roleEPPs" . | fromYamlArray -}}
+{{- if $epps -}}
+{{- range $epp := $epps -}}
+{{- $role := dict -}}
+{{- include "llm-d-router.coordinator.roleContext" (dict "root" $ "epp" $epp "out" $role) -}}
+{{- with include "llm-d-router.epp.rolloutNotes" $role.context | trim }}{{ $notes = append $notes . }}{{ end -}}
+{{- end -}}
+{{- else -}}
+{{- with include "llm-d-router.epp.rolloutNotes" . | trim }}{{ $notes = append $notes . }}{{ end -}}
+{{- end -}}
+{{- with $notes -}}
+{{ join "\n" . }}
+{{- end -}}
