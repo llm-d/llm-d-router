@@ -137,23 +137,28 @@ func addScores(record *capture.Record, runs []decisionhistory.ProfileDecision) {
 	}
 	run := runs[i]
 	record.Picker = run.Picker
-	for _, scorer := range run.Scorers {
-		name := fwkplugin.TypedName{Type: scorer.Type, Name: scorer.Name}.String()
-		record.Scorers = append(record.Scorers, capture.Scorer{Name: name, Weight: scorer.Weight})
-	}
-	if len(record.Scorers) == 0 {
+	n := len(run.Scorers)
+	if n == 0 {
 		return
+	}
+	record.Scorers = make([]capture.Scorer, n)
+	for j, scorer := range run.Scorers {
+		name := fwkplugin.TypedName{Type: scorer.Type, Name: scorer.Name}.String()
+		record.Scorers[j] = capture.Scorer{Name: name, Weight: scorer.Weight}
 	}
 	scores := make(map[string]map[string]float64, len(run.TopEndpoints))
 	for _, endpoint := range run.TopEndpoints {
 		scores[endpoint.Endpoint] = endpoint.ScorerScores
 	}
-	for _, candidate := range record.Candidates {
-		row := make([]float64, len(record.Scorers))
+	// The rows share one array.
+	record.Scores = make([][]float64, len(record.Candidates))
+	rows := make([]float64, n*len(record.Candidates))
+	for c, candidate := range record.Candidates {
+		row := rows[c*n : (c+1)*n]
 		for j, scorer := range record.Scorers {
 			row[j] = scores[candidate][scorer.Name]
 		}
-		record.Scores = append(record.Scores, row)
+		record.Scores[c] = row
 	}
 }
 

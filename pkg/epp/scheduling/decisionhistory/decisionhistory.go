@@ -17,8 +17,9 @@ limitations under the License.
 // Package decisionhistory retains the most recent scheduling decisions for
 // the /debug/scheduling/recent endpoint. A Recorder holds a fixed-capacity
 // ring of Decisions; collection happens through a per-request Collector
-// carried in the scheduling context. When no Recorder is configured the
-// context carries no Collector and every collection call site is a no-op.
+// carried in the scheduling context. When no Recorder is configured and the
+// caller of the scheduler brings no Collector, the context carries none and
+// every collection call site is a no-op.
 package decisionhistory
 
 import (
@@ -278,6 +279,7 @@ func (c *Collector) Picked(picker string, topNames []string, topScores []float64
 	}
 	pc := c.current
 	pc.profile.Picker = picker
+	pc.profile.TopEndpoints = make([]EndpointScore, 0, len(topNames))
 	for i, name := range topNames {
 		weighted := topScores[i]
 		if math.IsNaN(weighted) || math.IsInf(weighted, 0) {
@@ -333,8 +335,8 @@ func ContextWithCollector(ctx context.Context, c *Collector) context.Context {
 	return context.WithValue(ctx, collectorContextKey{}, c)
 }
 
-// CollectorFromContext returns the context's collector, or nil when decision
-// recording is disabled.
+// CollectorFromContext returns the context's collector, or nil when nothing
+// collects the decision.
 func CollectorFromContext(ctx context.Context) *Collector {
 	c, _ := ctx.Value(collectorContextKey{}).(*Collector)
 	return c

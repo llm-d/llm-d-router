@@ -63,8 +63,9 @@ type Scheduler struct {
 }
 
 // WithDecisionRecorder sets the recorder that retains recent scheduling
-// decisions for the /debug/scheduling/recent endpoint. Without a recorder no
-// decision is collected, and each profile run adds one context lookup per
+// decisions for the /debug/scheduling/recent endpoint. Without a recorder a
+// decision is collected only when the scheduling context carries a collector;
+// otherwise Schedule adds one context lookup, and each profile run one per
 // scheduling stage.
 func (s *Scheduler) WithDecisionRecorder(recorder *decisionhistory.Recorder) *Scheduler {
 	s.decisionHistory = recorder
