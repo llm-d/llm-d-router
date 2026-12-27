@@ -213,32 +213,32 @@ func TestValidatePipeline(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "pipeline worker_format tokens with prefill before render is rejected",
+			name:    "pipeline_worker_format_tokens_with_prefill_before_render_is_rejected",
 			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatTokens, Steps: []config.StepConfig{{Type: steps.PrefillStepName}, render, decode}},
 			wantErr: true,
 		},
 		{
-			name:    "step worker_format tokens before render is rejected",
+			name:    "step_worker_format_tokens_before_render_is_rejected",
 			cfg:     config.PipelineConfig{Steps: []config.StepConfig{tokensPrefill, render, decode}},
 			wantErr: true,
 		},
 		{
-			name:    "deprecated step use_openai_format false before render is rejected",
+			name:    "deprecated_step_use_openai_format_false_before_render_is_rejected",
 			cfg:     config.PipelineConfig{Steps: []config.StepConfig{legacyTokensEncode, render, decode}},
 			wantErr: true,
 		},
 		{
-			name:    "forward_prompt_token_ids on conditional-decode before render is rejected",
+			name:    "forward_prompt_token_ids_on_conditional_decode_before_render_is_rejected",
 			cfg:     config.PipelineConfig{Steps: []config.StepConfig{forwardCondDecode, render, decode}},
 			wantErr: true,
 		},
 		{
-			name:    "forward_prompt_token_ids on prefill before render is rejected",
+			name:    "forward_prompt_token_ids_on_prefill_before_render_is_rejected",
 			cfg:     config.PipelineConfig{Steps: []config.StepConfig{forwardPrefill, render, decode}},
 			wantErr: true,
 		},
 		{
-			name: "passthrough prefill override before render with tokens pipeline default is accepted",
+			name: "passthrough_prefill_override_before_render_with_tokens_pipeline_default_is_accepted",
 			cfg: config.PipelineConfig{WorkerFormat: config.WorkerFormatTokens, Steps: []config.StepConfig{
 				{Type: steps.PrefillStepName, Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatPassthrough}},
 				render,
