@@ -39,23 +39,20 @@ TARGETOS="${TARGETOS:-linux}"
 TARGETARCH="${TARGETARCH:-$(go env GOARCH)}"
 
 # --- Helper Function to Ensure Image Availability ---
-# This function checks the registry first, then falls back to a local-only check.
+# Checks locally first, then pulls from the registry when absent.
 ensure_image() {
   local image_name="$1"
   echo "Checking for image: ${image_name}"
 
   if [ -n "$(${CONTAINER_RUNTIME} images -q "${image_name}")" ]; then
     echo " -> Found local image. Proceeding."
-  elif ${CONTAINER_RUNTIME} manifest inspect "${image_name}" > /dev/null 2>&1; then
-    echo " -> Image found on registry. Pulling..."
-    if ! ${CONTAINER_RUNTIME} pull --platform ${TARGETOS}/${TARGETARCH} "${image_name}"; then
-        echo "    ❌ ERROR: Failed to pull image '${image_name}'."
+  else
+    echo " -> Not found locally. Pulling from registry..."
+    if ! ${CONTAINER_RUNTIME} pull --platform "${TARGETOS}/${TARGETARCH}" "${image_name}"; then
+        echo "    ❌ ERROR: Failed to pull image '${image_name}'." >&2
         exit 1
     fi
     echo "    ✅ Successfully pulled image."
-  else
-      echo "    ❌ ERROR: Image '${image_name}' is not available locally and could not be found on the registry."
-      exit 1
   fi
 }
 
@@ -72,7 +69,7 @@ if [ "${PULL_EPP_IMAGE}" = "true" ]; then
   ensure_image "${EPP_IMAGE}"
 fi
 ensure_image "${VLLM_IMAGE}"
-"${CONTAINER_RUNTIME}" image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}} revision={{with .Config.Labels}}{{index . "org.opencontainers.image.revision"}}{{end}}' "${VLLM_IMAGE}"
+"${CONTAINER_RUNTIME}" image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}} revision={{with .Config}}{{with .Labels}}{{index . "org.opencontainers.image.revision"}}{{end}}{{end}}' "${VLLM_IMAGE}" || { echo "ERROR: failed to inspect ${VLLM_IMAGE}" >&2; exit 1; }
 if [ "${PULL_SIDECAR_IMAGE}" = "true" ]; then
   ensure_image "${SIDECAR_IMAGE}"
 fi
