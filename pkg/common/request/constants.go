@@ -81,6 +81,7 @@ const (
 	FieldMaxNewTokens         = "max_new_tokens"    // Used by vLLM-Omni audio/speech
 	FieldMinTokens            = "min_tokens"
 	FieldPrompt               = "prompt"
+	FieldPromptEmbeds         = "prompt_embeds"
 	FieldStream               = "stream"
 	FieldStreamOptions        = "stream_options"
 	FieldIncludeUsage         = "include_usage"          // stream_options field: emit a final usage-only frame
