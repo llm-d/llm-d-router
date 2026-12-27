@@ -276,3 +276,29 @@ func TestFloorFollowsAnEndpointThatSlows(t *testing.T) {
 	t.Logf("floor before=%v after=%v overall p10=%v", early, slower.Floor, slower.Overall.P10)
 	assert.Greater(t, slower.Floor, 0.2, "the floor must follow an endpoint that became slower")
 }
+
+// TestPercentilesUnchangedByDecayAlone is the regression test for the library's
+// q * (count - 1) rank: decay lowers every weight in proportion, and with the
+// library rank the -1 term alone could move the median across a gap between
+// values. Five 100 ms and six 1 s observations at one load, flushed twice one
+// second apart with a 2 m half-life and no new samples.
+func TestPercentilesUnchangedByDecayAlone(t *testing.T) {
+	window := newLoadWindow(geometricEdges(1, 64), 0.01)
+	for range 5 {
+		require.NoError(t, window.add(0, 0.1))
+	}
+	for range 6 {
+		require.NoError(t, window.add(0, 1.0))
+	}
+	start := time.Now()
+	first := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, 11, start)
+	require.Len(t, first.Buckets, 1)
+
+	window.decay(math.Pow(0.5, 1.0/120.0)) // one second of a two-minute half-life
+	second := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, 11, start.Add(time.Second))
+	require.Len(t, second.Buckets, 1)
+
+	assert.Greater(t, first.Buckets[0].P50, 0.5, "the median starts in the 1 s cluster")
+	assert.InDelta(t, first.Buckets[0].P50, second.Buckets[0].P50, 0.02, "decay alone must not move the bucket median")
+	assert.InDelta(t, first.Overall.P50, second.Overall.P50, 0.02, "decay alone must not move the overall median")
+}

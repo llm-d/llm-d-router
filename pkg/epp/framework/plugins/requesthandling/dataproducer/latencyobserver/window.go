@@ -271,16 +271,40 @@ func (w *loadWindow) merged() *ddsketch.DDSketch {
 }
 
 // percentilesOf reads the published quantiles out of a sketch.
+//
+// The library's GetValueAtQuantile derives its rank from q * (count - 1). With
+// decayed weights the count is fractional and every observation keeps the same
+// share, yet the -1 term still moves the rank: a flush with no new samples can
+// move the median across a gap between values. Taking the first bin whose
+// cumulative weight reaches q * count depends only on the proportions, so decay
+// alone never changes the reported value.
 func percentilesOf(sketch *ddsketch.DDSketch) attrlatency.Percentiles {
 	if sketch == nil {
 		return attrlatency.Percentiles{}
 	}
-	values, err := sketch.GetValuesAtQuantiles([]float64{0.10, 0.50, 0.90, 0.95, 0.99})
-	if err != nil || len(values) != 5 {
+	total := sketch.GetCount()
+	if total <= 0 {
 		return attrlatency.Percentiles{}
 	}
+	targets := [5]float64{0.10, 0.50, 0.90, 0.95, 0.99}
+	var values [5]float64
+	next := 0
+	var cumulative float64
+	sketch.ForEach(func(value, count float64) bool {
+		cumulative += count
+		for next < len(targets) && cumulative >= targets[next]*total {
+			values[next] = value
+			next++
+		}
+		return next == len(targets)
+	})
+	for i := next; i < len(targets); i++ {
+		if i > 0 {
+			values[i] = values[i-1]
+		}
+	}
 	return attrlatency.Percentiles{
-		Requests: sketch.GetCount(),
+		Requests: total,
 		P10:      values[0],
 		P50:      values[1],
 		P90:      values[2],
