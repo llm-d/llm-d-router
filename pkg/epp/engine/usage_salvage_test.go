@@ -344,6 +344,17 @@ func TestSalvageSGLangMetaInfo(t *testing.T) {
 			line: `data: {"text":"x","debug":{"meta_info":{"prompt_tokens":999,"completion_tokens":999,"finish_reason":{"type":"stop"}}}}`,
 		},
 		{
+			// The samples share the prompt, as in the parser's own accounting.
+			name: "parallel_samples",
+			line: `[{"text":"a","meta_info":{"prompt_tokens":5,"completion_tokens":1,"cached_tokens":2,"finish_reason":{"type":"stop"}}},` +
+				`{"text":"b","meta_info":{"prompt_tokens":5,"completion_tokens":3,"cached_tokens":2,"finish_reason":{"type":"length"}}}]`,
+			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 4, TotalTokens: 9, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
+		},
+		{
+			name: "nested_meta_info_in_a_sample",
+			line: `[{"debug":{"meta_info":{"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}}]`,
+		},
+		{
 			name: "metadata_usage_with_real_meta_info",
 			line: `data: {"meta_info":{"prompt_tokens":37,"completion_tokens":8,"finish_reason":{"type":"stop"}},"metadata":{"usage":{"prompt_tokens":99,"completion_tokens":99}}}`,
 			want: &fwkrequest.Usage{PromptTokens: 37, CompletionTokens: 8, TotalTokens: 45},
@@ -475,6 +486,11 @@ func TestSalvageStringValuedUsageKey(t *testing.T) {
 			name: "whitespace around colon and string value",
 			line: `{"usage" : "none","response":{"usage":{"input_tokens":31,"output_tokens":7,"total_tokens":38}}}`,
 			want: fwkrequest.Usage{PromptTokens: 31, CompletionTokens: 7, TotalTokens: 38},
+		},
+		{
+			name: "line_breaks_around_colon",
+			line: "{\"usage\"\r\n:\n{\"prompt_tokens\":11,\"completion_tokens\":100,\"total_tokens\":111}}",
+			want: fwkrequest.Usage{PromptTokens: 11, CompletionTokens: 100, TotalTokens: 111},
 		},
 	}
 	for _, tc := range tests {

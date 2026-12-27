@@ -79,8 +79,9 @@ func scanDroppedSSEUsage(data []byte) *fwkrequest.Usage {
 	return salvager.finish()
 }
 
-// usageSalvager scans the byte stream of one dropped SSE line as it arrives,
-// collecting JSON objects under the selected usage field. It retains a partial
+// usageSalvager scans the byte stream of one dropped SSE line, or of one JSON
+// body the session does not buffer, as it arrives, collecting JSON objects under
+// the selected usage field. It retains a partial
 // key candidate and the usage object being collected. A usage value over
 // maxSalvageObjectBytes is discarded and skipped to its closing brace.
 type usageSalvager struct {
@@ -89,6 +90,7 @@ type usageSalvager struct {
 	decode      func([]byte) *fwkrequest.Usage
 	state       int
 	depth       int
+	samples     bool // the root is an array of samples
 	wrapped     bool
 	escape      bool
 	keyBytes    int
@@ -141,7 +143,12 @@ func (s *usageSalvager) step(c byte) {
 			s.state = scanInString
 		case '{', '[':
 			s.depth++
-			if s.depth == 2 {
+			switch s.depth {
+			case 1:
+				// SGLang answers sampling_params.n above 1 with one object per
+				// sample. No parser with wrappers reads a root array.
+				s.samples = c == '[' && s.wrappers == nil
+			case 2:
 				s.wrapped = slices.Contains(s.wrappers, string(s.str))
 			}
 		case '}', ']':
@@ -157,7 +164,7 @@ func (s *usageSalvager) step(c byte) {
 				s.str = append(s.str, c)
 			}
 		case c == '"':
-			if string(s.str) == s.field && (s.depth == 1 || s.depth == 2 && s.wrapped) {
+			if string(s.str) == s.field && (s.depth == 1 || s.depth == 2 && (s.wrapped || s.samples)) {
 				s.state = scanAfterUsageKey
 			} else {
 				s.state = scanOutsideString
@@ -171,7 +178,7 @@ func (s *usageSalvager) step(c byte) {
 	case scanAfterUsageKey:
 		if c == ':' {
 			s.state = scanAfterColon
-		} else if c != ' ' && c != '\t' {
+		} else if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
 			s.state = scanOutsideString
 			s.step(c)
 		}
@@ -201,7 +208,13 @@ func (s *usageSalvager) step(c byte) {
 		if s.objDepth == 0 {
 			s.objArrays = 0
 			if usage := s.decode(s.obj); usage != nil {
-				s.last = usage
+				if s.samples && s.last != nil {
+					// The samples share one prompt.
+					s.last.CompletionTokens += usage.CompletionTokens
+					s.last.TotalTokens = s.last.PromptTokens + s.last.CompletionTokens
+				} else {
+					s.last = usage
+				}
 			}
 			s.state = scanOutsideString
 		} else if len(s.obj) > maxSalvageObjectBytes {
