@@ -46,8 +46,20 @@ import (
 // EPP process it.
 var decodeArgsLogHTTP = testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg, "--log-http")
 
-// These specs cover the non-disaggregated pipelines that a cmd/router
-// deployment must serve with the same behavior as the gateway topology.
+// decodeArgsServerError is the default worker args plus an injected
+// server_error on every inference request, which the simulator answers over
+// vllm.Inference gRPC with a trailers-only UNAVAILABLE. Health checks still
+// succeed.
+var decodeArgsServerError = testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg,
+	"--failure-injection-rate=100", "--failure-types=server_error")
+
+// agentgatewayGRPCTrailersSkip is the reason the specs that need gRPC trailers
+// through the gateway skip E2E_GATEWAY=agentgateway.
+const agentgatewayGRPCTrailersSkip = "agentgateway v1.5.0 drops ext_proc response trailers (agentgateway/agentgateway#3226) and END_STREAM on trailers-only responses (agentgateway/agentgateway#4381); requires v1.8.0 or later"
+
+// These specs cover the non-disaggregated pipelines and step re-runs that a
+// cmd/router deployment must serve with the same behavior as the gateway
+// topology.
 var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 	ginkgo.When("the pipeline tokenizes once and decodes on one pod", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("runs render and decode with no KV transfer", func() {
@@ -144,7 +156,7 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 	ginkgo.When("the pipeline has no steps and serves gRPC", ginkgo.Ordered, func() {
 		if gatewayKind == gatewayAgentgateway {
 			ginkgo.It("forwards allowed gRPC calls and preserves trailers-only errors", func() {
-				ginkgo.Skip("agentgateway v1.5.0 drops ext_proc response trailers (agentgateway/agentgateway#3226) and END_STREAM on trailers-only responses (agentgateway/agentgateway#4381); requires v1.8.0 or later")
+				ginkgo.Skip(agentgatewayGRPCTrailersSkip)
 			})
 			return
 		}
@@ -160,10 +172,7 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 				rolePods := deployPipeline(nsName, pipelineDeployment{
 					coordinatorConfig: cfg,
 					grpcParsers:       true,
-					// The injected server_error fails every vllm.Inference call with
-					// a trailers-only UNAVAILABLE. Health checks still succeed.
-					decodeExtraArgs: testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg,
-						"--failure-injection-rate=100", "--failure-types=server_error"),
+					decodeExtraArgs:   decodeArgsServerError,
 				})
 
 				target := strings.TrimPrefix(gatewayBaseURL(), "http://")
@@ -234,7 +243,52 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 			})
 		})()
 	})
+
+	ginkgo.When("a gRPC decode leg returns UNAVAILABLE", ginkgo.Ordered, func() {
+		if gatewayKind == gatewayAgentgateway {
+			ginkgo.It("re-runs prefill and decode up to max_step_reruns, then returns the error", func() {
+				ginkgo.Skip(agentgatewayGRPCTrailersSkip)
+			})
+			return
+		}
+		testWrapper(func() {
+			ginkgo.It("re-runs prefill and decode up to max_step_reruns, then returns the error", func() {
+				nsName := getNamespace()
+				deployPipeline(nsName, pipelineDeployment{
+					coordinatorConfig: coordinatorConfigGRPCRerun,
+					grpcParsers:       true,
+					decodeExtraArgs:   decodeArgsServerError,
+				})
+
+				status, raw, _ := postToGateway(reqcommon.PathVLLMGenerate, generateBody(modelName, nil))
+				gomega.Expect(status).To(gomega.Equal(http.StatusBadGateway),
+					"coordinator returned %d after the last decode failure, want 502: body=%s", status, string(raw))
+
+				logs := fetchCoordinatorLogs(nsName)
+				ginkgo.By("Verifying the pipeline re-ran from prefill exactly max_step_reruns times")
+				reruns := countLines(logs, `"body":"re-running steps after a retryable upstream failure"`,
+					`"step":"decode"`, `"from":"prefill"`)
+				gomega.Expect(reruns).To(gomega.Equal(1),
+					"coordinator logged %d decode re-runs from prefill, want 1 (max_step_reruns: 1)", reruns)
+				// Both prefill runs succeed, so the client's error is the second decode failure.
+				prefills := countLines(logs, `"body":"step complete"`, `"step":"prefill"`)
+				gomega.Expect(prefills).To(gomega.Equal(2),
+					"coordinator logged %d completed prefill steps, want 2", prefills)
+			})
+		})()
+	})
 })
+
+// countLines returns how many lines in logs contain all of substrs.
+func countLines(logs string, substrs ...string) int {
+	n := 0
+	for _, line := range strings.Split(logs, "\n") {
+		if logHasLine(line, substrs...) {
+			n++
+		}
+	}
+	return n
+}
 
 // repeatedHeader is the response header that the Envoy manifests add twice, as
 // first and last.
