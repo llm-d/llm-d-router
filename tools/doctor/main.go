@@ -63,17 +63,8 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
-	if len(args) == 3 && args[0] == "compare" {
-		a, err := readRecords(args[1:2])
-		if err != nil {
-			return err
-		}
-		b, err := readRecords(args[2:])
-		if err != nil {
-			return err
-		}
-		rows, differences := compareCaptures(a, b)
-		return writeComparison(out, rows, differences)
+	if len(args) > 0 && args[0] == "compare" {
+		return compare(args[1:], out)
 	}
 	if len(args) == 0 || args[0] != "analyze" {
 		return errors.New(usage)

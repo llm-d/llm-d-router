@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -28,6 +29,32 @@ import (
 
 // maxDifferences bounds the differences compare lists. The table counts all of them.
 const maxDifferences = 20
+
+// compare writes how the decisions of two captures differ. It returns an error when they do, or when
+// a capture has no record.
+func compare(args []string, out io.Writer) error {
+	if len(args) != 2 {
+		return errors.New(usage)
+	}
+	var captures [2][]capture.Record
+	for i, path := range args {
+		records, err := readRecords([]string{path})
+		if err != nil {
+			return err
+		}
+		if len(records) == 0 {
+			return fmt.Errorf("%s: no record to compare", path)
+		}
+		for j := range records {
+			if err := checkVersion(&records[j]); err != nil {
+				return fmt.Errorf("%s: %w", path, err)
+			}
+		}
+		captures[i] = records
+	}
+	rows, differences := compareCaptures(captures[0], captures[1])
+	return writeComparison(out, rows, differences)
+}
 
 // comparison counts, for one scheduling profile, the decisions of two captures that agree.
 type comparison struct {

@@ -155,6 +155,21 @@ func TestRunCompare(t *testing.T) {
 	}, strings.Split(out.String(), "\n")[1:])
 }
 
+func TestRunCompareRejectsCapturesItCannotCompare(t *testing.T) {
+	good := writeCapture(t, record(0, "e1", both, 1))
+	newer := record(0, "e1", both, 1)
+	newer.SchemaVersion = capture.SchemaVersion + 1
+	for name, tc := range map[string]struct{ other, wantErr string }{
+		"other_schema_version": {writeCapture(t, newer), "schema version 2, this tool reads 1"},
+		"no_records":           {writeCapture(t), "no record to compare"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorContains(t, run([]string{"compare", good, tc.other}, &bytes.Buffer{}), tc.wantErr)
+			require.ErrorContains(t, run([]string{"compare", tc.other, good}, &bytes.Buffer{}), tc.wantErr)
+		})
+	}
+}
+
 func TestRunUsageErrors(t *testing.T) {
 	path := writeCapture(t, record(0, "e1", both, 1))
 	for name, args := range map[string][]string{
@@ -162,7 +177,7 @@ func TestRunUsageErrors(t *testing.T) {
 		"unknown command": {"replay", path},
 		"no files":        {"analyze", "--fleet-kv-blocks", "8"},
 		"no capacity":     {"analyze", path},
-		"one capture":     {"compare", path},
+		"one_capture":     {"compare", path},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Error(t, run(args, &bytes.Buffer{}))
