@@ -21,9 +21,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
@@ -44,7 +46,7 @@ func reloadStartup(t *testing.T, text string) (*configapiv1.EndpointPickerConfig
 	startup, _, err := LoadRawConfig([]byte(text), logger)
 	require.NoError(t, err)
 	source := startup.DeepCopy()
-	handle := testutils.NewTestHandle(context.Background())
+	handle := fwkplugin.NewEppHandle(t.Context(), nil)
 	_, err = InstantiateAndConfigure(startup, handle, logger)
 	require.NoError(t, err)
 	return source, startup.SchedulingProfiles, handle
@@ -120,6 +122,75 @@ func TestBuildReload(t *testing.T) {
 		_, err := BuildReload([]byte(startupText), weightedSource, weightedProfiles, weightedHandle)
 		require.NoError(t, err)
 	})
+}
+
+func TestScorerWeightSign(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	base := strings.Replace(successSchedulerConfigText, "- name: default", "- name: decode", 1)
+
+	t.Run("negative_scorer_weight_is_rejected", func(t *testing.T) {
+		startupSource, startupProfiles, handle := reloadStartup(t, base)
+		text := strings.Replace(base, "weight: 50", "weight: -2.5", 1)
+
+		logger := logging.NewTestLogger()
+		raw, _, startupErr := LoadRawConfig([]byte(text), logger)
+		if startupErr == nil {
+			_, startupErr = InstantiateAndConfigure(raw, fwkplugin.NewEppHandle(t.Context(), nil), logger)
+		}
+		_, reloadErr := BuildReload([]byte(text), startupSource, startupProfiles, handle)
+
+		for _, want := range []string{"decode", "testScorer", "-2.5"} {
+			assert.ErrorContains(t, startupErr, want, "startup")
+			assert.ErrorContains(t, reloadErr, want, "reload")
+		}
+	})
+
+	// Go callers can set weights that the YAML decoder cannot represent.
+	for _, tc := range []struct {
+		name   string
+		weight float64
+		valid  bool
+	}{
+		{name: "zero_scorer_weight", weight: 0, valid: true},
+		{name: "positive_scorer_weight", weight: 0.125, valid: true},
+		{name: "nan_scorer_weight", weight: math.NaN()},
+		{name: "positive_infinite_scorer_weight", weight: math.Inf(1)},
+		{name: "negative_infinite_scorer_weight", weight: math.Inf(-1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger()
+			raw, _, err := LoadRawConfig([]byte(base), logger)
+			require.NoError(t, err)
+			scorer := &raw.SchedulingProfiles[0].Plugins[0]
+			require.Equal(t, "testScorer", scorer.PluginRef)
+			scorer.Weight = &tc.weight
+
+			_, err = InstantiateAndConfigure(raw, fwkplugin.NewEppHandle(t.Context(), nil), logger)
+			if tc.valid {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "schedulingProfiles[decode]: scorer 'testScorer'")
+			require.ErrorContains(t, err, fmt.Sprint(tc.weight))
+		})
+	}
+
+	for _, tc := range []struct{ name, old, new string }{
+		{name: "zero_weight_on_only_scorer_loads", old: "weight: 50", new: "weight: 0"},
+		{name: "negative_weight_on_picker_loads", old: "pluginRef: maxScorePicker\n", new: "pluginRef: maxScorePicker\n    weight: -1\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := strings.Replace(base, tc.old, tc.new, 1)
+			require.NotEqual(t, base, text)
+			startupSource, startupProfiles, handle := reloadStartup(t, text)
+
+			_, err := BuildReload([]byte(text), startupSource, startupProfiles, handle)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestBuildReloadRetainsSaturationFilter(t *testing.T) {

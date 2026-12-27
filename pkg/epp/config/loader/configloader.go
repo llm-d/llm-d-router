@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -406,6 +407,14 @@ func buildSchedulerConfig(
 				weight := DefaultScorerWeight
 				if pluginRef.Weight != nil {
 					weight = *pluginRef.Weight
+				}
+				if math.IsNaN(weight) || math.IsInf(weight, 0) {
+					return nil, fmt.Errorf("schedulingProfiles[%s]: scorer '%s' weight must be finite, got %v",
+						cfgProfile.Name, pluginRef.PluginRef, weight)
+				}
+				if weight < 0 {
+					return nil, fmt.Errorf("schedulingProfiles[%s]: scorer '%s' weight must be >= 0, got %v",
+						cfgProfile.Name, pluginRef.PluginRef, weight)
 				}
 				plugin = scheduling.NewWeightedScorer(scorer, weight)
 			}
