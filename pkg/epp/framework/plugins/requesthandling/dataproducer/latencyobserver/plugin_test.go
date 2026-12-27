@@ -302,3 +302,16 @@ func TestConcurrentRecordAndDump(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// BenchmarkRecordTpot measures the per-request TPOT observation cost at end of
+// stream: one observation into both TPOT load windows.
+func BenchmarkRecordTpot(b *testing.B) {
+	ctx := context.Background()
+	p := newObserver(b)
+	p.stateFor("default/a")
+	load := loadAtDispatch{requests: 3, tokens: 2048}
+	b.ResetTimer()
+	for b.Loop() {
+		p.recordTpot(ctx, "default/a", 0.02, load)
+	}
+}
