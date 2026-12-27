@@ -103,7 +103,8 @@ func (h inTreeHandle) Plugin(name string) fwkplugin.Plugin {
 }
 
 // TestInTreePluginsHandleBodylessRequest runs every in-tree plugin on the
-// request of a WebSocket upgrade, whose body has only Model set.
+// request of a WebSocket upgrade, whose body has only Model set: once for an
+// upgrade that is dispatched, and once for one that the director abandons.
 func TestInTreePluginsHandleBodylessRequest(t *testing.T) {
 	// k8s-peer-discovery rejects a namespace parameter that differs from NAMESPACE.
 	t.Setenv("NAMESPACE", "default")
@@ -118,23 +119,28 @@ func TestInTreePluginsHandleBodylessRequest(t *testing.T) {
 
 	for _, pluginType := range pluginTypes {
 		t.Run(strings.ReplaceAll(pluginType, "-", "_"), func(t *testing.T) {
-			handle := inTreeHandle{
-				Handle: fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())),
-				t:      t,
-			}
-			plugin := handle.Plugin(pluginType)
+			for name, abandoned := range map[string]bool{"dispatched": false, "abandoned": true} {
+				t.Run(name, func(t *testing.T) {
+					handle := inTreeHandle{
+						Handle: fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())),
+						t:      t,
+					}
+					plugin := handle.Plugin(pluginType)
 
-			var err error
-			require.NotPanics(t, func() { err = runRequestHooks(t.Context(), plugin) })
-			require.NoError(t, err)
+					var err error
+					require.NotPanics(t, func() { err = runRequestHooks(t.Context(), plugin, abandoned) })
+					require.NoError(t, err)
+				})
+			}
 		})
 	}
 }
 
 // runRequestHooks passes an upgrade request to the hooks that plugin
 // implements, in the order a routed upgrade reaches them, and returns the first
-// error.
-func runRequestHooks(ctx context.Context, plugin fwkplugin.Plugin) error {
+// error. With abandoned it calls RequestAbandoned before ResponseBody, as the
+// director does for an upgrade that fails before prepareRequest completes.
+func runRequestHooks(ctx context.Context, plugin fwkplugin.Plugin, abandoned bool) error {
 	request := &fwksched.InferenceRequest{
 		RequestID:   "request-1",
 		TargetModel: "llama",
@@ -183,9 +189,7 @@ func runRequestHooks(ctx context.Context, plugin fwkplugin.Plugin) error {
 			return err
 		}
 	}
-	// The director abandons an upgrade that fails before prepareRequest completes.
-	// ResponseBody can still follow.
-	if p, ok := plugin.(fwkrh.RequestAbandoned); ok {
+	if p, ok := plugin.(fwkrh.RequestAbandoned); ok && abandoned {
 		p.RequestAbandoned(ctx, request)
 	}
 	if p, ok := plugin.(fwkrh.ResponseBodyProcessor); ok {
