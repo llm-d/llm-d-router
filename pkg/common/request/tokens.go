@@ -154,6 +154,43 @@ func OutputChoiceCount(body map[string]any, apiType APIType) int {
 	return 1
 }
 
+// PromptCount returns the number of prompts vLLM reads from a /v1/completions
+// body. A string, a flat token-ID list, and a single embedding are one prompt
+// each, and prompt_embeds add to prompt.
+func PromptCount(body map[string]any) int {
+	return countPrompts(body[FieldPrompt]) + countPrompts(body[FieldPromptEmbeds])
+}
+
+func countPrompts(v any) int {
+	switch p := v.(type) {
+	case nil:
+		return 0
+	case json.RawMessage:
+		if inner, ok := bytes.CutPrefix(bytes.TrimSpace(p), []byte("[")); ok {
+			inner = bytes.TrimSpace(inner)
+			if len(inner) > 0 && inner[0] != '"' && inner[0] != '[' && inner[0] != ']' {
+				return 1
+			}
+		}
+		var elems []json.RawMessage
+		if err := json.Unmarshal(p, &elems); err != nil {
+			return 1
+		}
+		return len(elems)
+	case []any:
+		if len(p) > 0 {
+			switch p[0].(type) {
+			case string, []any:
+			default:
+				return 1
+			}
+		}
+		return len(p)
+	default:
+		return 1
+	}
+}
+
 // NonNegativeInt coerces a JSON-decoded number into a non-negative int. A client
 // body decodes a number as float64, a body decoded with UseNumber as
 // json.Number, and a body built in-process may hold a Go integer. A value that
