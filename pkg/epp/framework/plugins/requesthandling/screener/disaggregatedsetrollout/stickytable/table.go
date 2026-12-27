@@ -604,6 +604,9 @@ func (t *Table) roomLocked(index uint64, now time.Time) bool {
 		return true
 	}
 	// A full shard frees the slots of entries idle past IdleTTL.
+	// It does not wait for the replacement margin on purpose: a use on another
+	// replica that has not arrived yet can be lost here, but waiting would turn
+	// new sessions away for entries that are most likely over.
 	t.sweepLocked(index, now, t.cfg.IdleTTL)
 	return len(t.shards[index]) < t.capacity[index]
 }
@@ -682,7 +685,31 @@ func (t *Table) sweepLocked(index uint64, now time.Time, ttl time.Duration) {
 	}
 }
 
-// Len returns how many entries this replica holds.
+// Sessions returns how many sessions used within IdleTTL this replica holds.
+// It counts the sessions assigned here and those adopted from peers, since
+// both take slots, so replicas that share the table count the same sessions.
+// An entry idle past IdleTTL is not counted although it stays in the table
+// until a publish or a full shard drops it, since a new session takes its
+// slot.
+// It holds the lock for one shard at a time, so a request waits for at most
+// one shard's scan.
+// It is meant for a periodic caller, not for every request.
+func (t *Table) Sessions() int {
+	now := t.now()
+	total := 0
+	for i := range t.shards {
+		t.mu.Lock()
+		for _, entry := range t.shards[i] {
+			if within(entry.UsedAt, now, t.cfg.IdleTTL) {
+				total++
+			}
+		}
+		t.mu.Unlock()
+	}
+	return total
+}
+
+// Len returns how many entries this replica holds, idle ones included.
 func (t *Table) Len() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
