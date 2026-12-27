@@ -45,3 +45,13 @@ func NewMockAdmissionPlugin(name string, denialError error) fwkrh.Admitter {
 func NewMockRequestHeaderPlugin(name string, modify func(*fwksched.InferenceRequest)) fwkrh.RequestHeaderProcessor {
 	return &mockRequestHeaderPlugin{name: name, modifyFn: modify}
 }
+
+// ResponseBodyQueueCount returns the number of entries in d.responseBodyQueues.
+func ResponseBodyQueueCount(d *Director) int {
+	count := 0
+	d.responseBodyQueues.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	return count
+}

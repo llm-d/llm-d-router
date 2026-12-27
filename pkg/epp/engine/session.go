@@ -1708,9 +1708,9 @@ func (s *Session) formatEvictionReply() *LocalReply {
 }
 
 // Close releases eviction state, records terminal metrics and span status, runs
-// abnormal-termination cleanup when a target pod was selected without reaching
-// end-of-stream, closes tool-calling detectors, ends the span, and cancels Context.
-// Close is idempotent.
+// abnormal-termination cleanup when a target pod was selected or response body
+// processing started without reaching end-of-stream, closes tool-calling
+// detectors, ends the span, and cancels Context. Close is idempotent.
 func (s *Session) Close(ctx context.Context) {
 	if s.closed {
 		return
@@ -1768,7 +1768,8 @@ func (s *Session) Close(ctx context.Context) {
 		s.runningRequestsGauge.Dec()
 	}
 
-	if s.TargetPod != nil && !s.responseComplete && s.deps.Director != nil {
+	// ResponseBodyStarted covers unscheduled fallback streams whose async queue was started without TargetPod.
+	if (s.TargetPod != nil || s.ResponseBodyStarted) && !s.responseComplete && s.deps.Director != nil {
 		s.TerminationCause = s.terminationCause(ctxErr)
 		cleanupCtx := log.IntoContext(context.Background(), s.sessionLogger(ctx))
 		s.deps.Director.HandleResponseBody(cleanupCtx, &s.RequestContext, true)

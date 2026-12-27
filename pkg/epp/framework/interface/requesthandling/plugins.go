@@ -139,6 +139,7 @@ type ImmediateResponseHeaderProcessor interface {
 // ResponseBodyProcessor is the primary hook for processing response data.
 // It is called by the director for every data chunk in a streaming response, or exactly once
 // for non-streaming responses.
+// request and targetEndpoint are nil for a bodyless request that was not scheduled.
 //
 // Lifecycle & Termination:
 //   - For streams: Invoked multiple times. The final call will have response.EndOfStream set to true.
