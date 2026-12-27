@@ -19,6 +19,7 @@ package request
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -130,80 +131,54 @@ func decodeJSONValue(data []byte, i, depth int) (value any, end int, ok bool) {
 	}
 }
 
-// itemsEncoder encodes decoded JSON as json.Marshal does, without copying long
-// strings: parts holds, in turn, the encoded text up to a long string and the
-// string itself. The text after the last one starts at buf[start].
+// itemsEncoder encodes decoded JSON as json.Marshal does. parts holds the
+// encoded text in order, with each long string as a part of its own, and the
+// text after the last part starts at buf[start].
 type itemsEncoder struct {
 	buf   []byte
 	start int
 	parts [][]byte
 }
 
-// encodeItems returns the parts of the encoded value. The parts at odd
-// positions are the long strings, without their quotes.
+// errTooDeep reports a value nested deeper than JSON decoders accept, which a
+// container that holds itself always is.
+var errTooDeep = errors.New("value is nested too deep")
+
+// encodeItems returns the encoded value in parts. A long string that needs no
+// escape is a part without its quotes, and a view of the string.
 func encodeItems(value any) ([][]byte, error) {
 	var e itemsEncoder
-	if err := e.encode(value); err != nil {
+	err := e.encode(value, 0)
+	if errors.Is(err, errTooDeep) {
+		// json.Marshal reports a cycle.
+		encoded, err := json.Marshal(value)
+		return [][]byte{encoded}, err
+	}
+	if err != nil {
 		return nil, err
 	}
-	return append(e.parts, e.buf[e.start:]), nil
+	return append(e.parts, e.buf[e.start:len(e.buf):len(e.buf)]), nil
 }
 
-func (e *itemsEncoder) encode(value any) error {
+func (e *itemsEncoder) encode(value any, depth int) error {
+	if depth > maxJSONNestingDepth {
+		return errTooDeep
+	}
 	switch val := value.(type) {
 	case map[string]any:
-		if val == nil {
-			break
+		if val != nil {
+			return e.encodeObject(val, depth)
 		}
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		e.buf = append(e.buf, '{')
-		for i, k := range keys {
-			if i > 0 {
-				e.buf = append(e.buf, ',')
-			}
-			e.buf = appendJSONString(e.buf, k)
-			e.buf = append(e.buf, ':')
-			if err := e.encode(val[k]); err != nil {
-				return err
-			}
-		}
-		e.buf = append(e.buf, '}')
-		return nil
 	case []any:
-		if val == nil {
-			break
+		if val != nil {
+			return encodeArray(e, val, depth)
 		}
-		e.buf = append(e.buf, '[')
-		for i, element := range val {
-			if i > 0 {
-				e.buf = append(e.buf, ',')
-			}
-			if err := e.encode(element); err != nil {
-				return err
-			}
+	case []map[string]any:
+		if val != nil {
+			return encodeArray(e, val, depth)
 		}
-		e.buf = append(e.buf, ']')
-		return nil
 	case string:
-		if len(val) < segmentSplitThreshold {
-			e.buf = appendJSONString(e.buf, val)
-			return nil
-		}
-		//#nosec G103 -- the bytes are only read.
-		text := unsafe.Slice(unsafe.StringData(val), len(val))
-		if !needsNoJSONEscape(text) {
-			e.buf = appendJSONString(e.buf, val)
-			return nil
-		}
-		e.buf = append(e.buf, '"')
-		e.parts = append(e.parts, e.buf[e.start:len(e.buf):len(e.buf)], text)
-		e.start = len(e.buf)
-		e.buf = append(e.buf, '"')
-		return nil
+		return e.encodeString(val)
 	case float64:
 		if math.IsNaN(val) || math.IsInf(val, 0) {
 			return fmt.Errorf("unsupported float value %v", val)
@@ -214,6 +189,77 @@ func (e *itemsEncoder) encode(value any) error {
 		e.buf = strconv.AppendBool(e.buf, val)
 		return nil
 	}
+	return e.marshal(value)
+}
+
+func (e *itemsEncoder) encodeObject(object map[string]any, depth int) error {
+	keys := make([]string, 0, len(object))
+	for k := range object {
+		if !utf8.ValidString(k) {
+			return e.marshal(object)
+		}
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	e.buf = append(e.buf, '{')
+	for i, k := range keys {
+		if i > 0 {
+			e.buf = append(e.buf, ',')
+		}
+		e.buf = appendJSONString(e.buf, k)
+		e.buf = append(e.buf, ':')
+		if err := e.encode(object[k], depth+1); err != nil {
+			return err
+		}
+	}
+	e.buf = append(e.buf, '}')
+	return nil
+}
+
+func encodeArray[T any](e *itemsEncoder, array []T, depth int) error {
+	e.buf = append(e.buf, '[')
+	for i, element := range array {
+		if i > 0 {
+			e.buf = append(e.buf, ',')
+		}
+		if err := e.encode(element, depth+1); err != nil {
+			return err
+		}
+	}
+	e.buf = append(e.buf, ']')
+	return nil
+}
+
+func (e *itemsEncoder) encodeString(s string) error {
+	if len(s) < segmentSplitThreshold {
+		if !utf8.ValidString(s) {
+			return e.marshal(s)
+		}
+		e.buf = appendJSONString(e.buf, s)
+		return nil
+	}
+	//#nosec G103 -- the bytes are only read.
+	text := unsafe.Slice(unsafe.StringData(s), len(s))
+	if !needsNoJSONEscape(text) {
+		encoded, err := json.Marshal(s)
+		e.addPart(slices.Clip(encoded))
+		return err
+	}
+	e.buf = append(e.buf, '"')
+	e.addPart(text)
+	e.buf = append(e.buf, '"')
+	return nil
+}
+
+// addPart ends the current part of the text and adds one that is not copied.
+func (e *itemsEncoder) addPart(part []byte) {
+	e.parts = append(e.parts, e.buf[e.start:len(e.buf):len(e.buf)], part)
+	e.start = len(e.buf)
+}
+
+// marshal appends what json.Marshal writes for a value that encode has no case
+// for, or that holds invalid UTF-8.
+func (e *itemsEncoder) marshal(value any) error {
 	encoded, err := json.Marshal(value)
 	e.buf = append(e.buf, encoded...)
 	return err

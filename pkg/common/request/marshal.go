@@ -92,8 +92,9 @@ func MarshalRequestBody(body map[string]any) ([]byte, error) {
 // MarshalRequestBody. Pre-encoded fields (trimmed json.RawMessage values and
 // json.Marshal fallback results) of at least segmentSplitThreshold bytes are
 // emitted as separate segments without copying them into a contiguous buffer.
-// So is a string of that length inside a []any or map[string]any field when
-// JSON needs no escape for it, such as the base64 text of an inline image.
+// So is a string of that length inside a []any, []map[string]any or
+// map[string]any field when JSON needs no escape for it, such as the base64
+// text of an inline image.
 //
 // Returned segments may alias json.RawMessage and string values in body.
 // Callers must not mutate the raw slices while the segments are in use, and
@@ -142,6 +143,18 @@ func MarshalRequestBodySegments(body map[string]any) ([][]byte, error) {
 	buf := make([]byte, 0, inlineSize)
 	segs := make([][]byte, 0, 2*splitCount+1)
 	fragStart := 0
+	// add copies a short value inline and makes a long one a segment.
+	add := func(value []byte) {
+		if len(value) < segmentSplitThreshold {
+			buf = append(buf, value...)
+			return
+		}
+		if fragStart < len(buf) {
+			segs = append(segs, buf[fragStart:len(buf):len(buf)])
+			fragStart = len(buf)
+		}
+		segs = append(segs, value)
+	}
 	buf = append(buf, '{')
 	for i, k := range keys {
 		if i > 0 {
@@ -150,23 +163,13 @@ func MarshalRequestBodySegments(body map[string]any) ([][]byte, error) {
 		buf = appendJSONString(buf, k)
 		buf = append(buf, ':')
 		if items[i] != nil {
-			for j, part := range items[i] {
-				if j%2 == 0 {
-					buf = append(buf, part...)
-					continue
-				}
-				segs = append(segs, buf[fragStart:len(buf):len(buf)], part)
-				fragStart = len(buf)
+			for _, part := range items[i] {
+				add(part)
 			}
 			continue
 		}
 		if enc[i] != nil {
-			if len(enc[i]) >= segmentSplitThreshold {
-				segs = append(segs, buf[fragStart:len(buf):len(buf)], enc[i])
-				fragStart = len(buf)
-				continue
-			}
-			buf = append(buf, enc[i]...)
+			add(enc[i])
 			continue
 		}
 		buf, err = appendInlineValue(buf, k, body[k])
@@ -265,9 +268,12 @@ func prepareRequestBodyFields(body map[string]any, keys []string, enc [][]byte, 
 			}
 			if parts != nil {
 				items[i] = parts
-				splitCount += len(parts) / 2
-				for j := 0; j < len(parts); j += 2 {
-					inlineSize += len(parts[j])
+				for _, part := range parts {
+					if len(part) >= splitThreshold {
+						splitCount++
+					} else {
+						inlineSize += len(part)
+					}
 				}
 				continue
 			}
@@ -286,7 +292,7 @@ func prepareRequestBodyFields(body map[string]any, keys []string, enc [][]byte, 
 // it returns the encodeItems parts of a value that holds a long string instead.
 func encodeComposite(value any, split bool) (encoded []byte, parts [][]byte, err error) {
 	switch value.(type) {
-	case []any, map[string]any:
+	case []any, []map[string]any, map[string]any:
 		if !split {
 			break
 		}

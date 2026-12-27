@@ -33,21 +33,40 @@ func imageMessages(url string) json.RawMessage {
 }
 
 // itemCases are arrays that must decode as with json.Unmarshal, or fail as it does.
-var itemCases = []string{
-	`[]`, ` [ ] `, `null`, `{}`, `"a"`, `1`, ``, `[`, `[1,]`, `[1 2]`, `[{"a":1,}]`, `[{"a" 1}]`, `[{"a":1 "b":2}]`, `[{1:2}]`, `[1]x`, `[x]`,
-	`[null,true,false,0,-0,1.5e3,1e999,"",{},[],[[]],{"a":{}}]`,
-	`[1,2.25,-3,1e-7,123456789012345678901234567890]`,
-	`[ {"a" : 1 , "b" : [ 1 , 2 ] , "a" : {"c":null}} ]`,
-	`["\u00e9","é","\ud83d\ude00","\ud800","a\/b\n\t\"\\","<&>"]`,
-	"[\"a\xffb\"]", "[\"a\x01b\"]",
-	`["` + longText + `"]`,
-	`["` + longText + `é"]`,
-	`["` + longText + `\/` + longText + `"]`,
-	`["` + longText + `\u003c",{"` + longText + `":"` + longText + `"}]`,
-	`["` + longText + "\xff\"]", `["` + longText, "[\"" + longText + "\n\"]",
-	strings.Repeat("[", 40) + strings.Repeat("]", 40),
-	strings.Repeat("[", 10001) + strings.Repeat("]", 10001),
-	string(imageMessages("data:image/png;base64," + longText)),
+var itemCases = []struct{ name, raw string }{
+	{name: "empty_array", raw: `[]`},
+	{name: "empty_array_in_spaces", raw: ` [ ] `},
+	{name: "null", raw: `null`},
+	{name: "object", raw: `{}`},
+	{name: "string", raw: `"a"`},
+	{name: "number", raw: `1`},
+	{name: "no_input", raw: ``},
+	{name: "unclosed_array", raw: `[`},
+	{name: "comma_before_bracket", raw: `[1,]`},
+	{name: "missing_comma_in_array", raw: `[1 2]`},
+	{name: "comma_before_brace", raw: `[{"a":1,}]`},
+	{name: "missing_colon", raw: `[{"a" 1}]`},
+	{name: "missing_comma_in_object", raw: `[{"a":1 "b":2}]`},
+	{name: "number_as_key", raw: `[{1:2}]`},
+	{name: "text_after_array", raw: `[1]x`},
+	{name: "bare_word", raw: `[x]`},
+	{name: "every_type", raw: `[null,true,false,0,-0,1.5e3,"",{},[],[[]],{"a":{}}]`},
+	{name: "number_out_of_range", raw: `[1e999]`},
+	{name: "numbers", raw: `[1,2.25,-3,1e-7,123456789012345678901234567890]`},
+	{name: "spaces_and_a_repeated_key", raw: `[ {"a" : 1 , "b" : [ 1 , 2 ] , "a" : {"c":null}} ]`},
+	{name: "escapes", raw: `["\u00e9","é","\ud83d\ude00","\ud800","a\/b\n\t\"\\","<&>"]`},
+	{name: "invalid_utf8", raw: "[\"a\xffb\"]"},
+	{name: "control_byte_in_string", raw: "[\"a\x01b\"]"},
+	{name: "long_string", raw: `["` + longText + `"]`},
+	{name: "long_string_with_non_ascii", raw: `["` + longText + `é"]`},
+	{name: "long_string_with_escaped_slash", raw: `["` + longText + `\/` + longText + `"]`},
+	{name: "long_string_with_escape_and_long_key", raw: `["` + longText + `\u003c",{"` + longText + `":"` + longText + `"}]`},
+	{name: "long_string_with_invalid_utf8", raw: `["` + longText + "\xff\"]"},
+	{name: "unclosed_long_string", raw: `["` + longText},
+	{name: "newline_in_long_string", raw: `["` + longText + "\n\"]"},
+	{name: "nested", raw: strings.Repeat("[", 40) + strings.Repeat("]", 40)},
+	{name: "nested_too_deep", raw: strings.Repeat("[", 10001) + strings.Repeat("]", 10001)},
+	{name: "inline_image", raw: string(imageMessages("data:image/png;base64," + longText))},
 }
 
 func checkDecodeItems(t *testing.T, raw string) {
@@ -87,14 +106,14 @@ func checkSegmentsParity(t *testing.T, body map[string]any) {
 }
 
 func TestDecodeItems(t *testing.T) {
-	for _, raw := range itemCases {
-		t.Run("", func(t *testing.T) { checkDecodeItems(t, raw) })
+	for _, tc := range itemCases {
+		t.Run(tc.name, func(t *testing.T) { checkDecodeItems(t, tc.raw) })
 	}
 }
 
 func FuzzDecodeItems(f *testing.F) {
-	for _, raw := range itemCases {
-		f.Add(raw)
+	for _, tc := range itemCases {
+		f.Add(tc.raw)
 	}
 	f.Fuzz(checkDecodeItems)
 }
@@ -140,6 +159,10 @@ func TestMarshalRequestBodySegments_Items(t *testing.T) {
 		{name: "long_strings_in_a_map", items: map[string]any{"data": at, "z": true}, wantSegs: 3},
 		{name: "long_string_with_an_escape", items: []any{at + "<"}, wantSegs: 3},
 		{name: "long_key", items: []any{map[string]any{at: 1}}, wantSegs: 3},
+		{name: "long_string_after_a_long_escaped_one", items: []any{at + "\n", at}, wantSegs: 5},
+		{name: "invalid_utf8", items: []any{at, "a\xffb", at + "\xff", map[string]any{"a\xff": "b"}}, wantSegs: 5},
+		{name: "maps_in_a_typed_slice", items: []map[string]any{{"image_url": map[string]any{"url": at}, "type": "image_url"}, nil}, wantSegs: 3},
+		{name: "typed_slice_in_a_map", items: []any{map[string]any{"content": []map[string]any{{"url": at}}, "parts": []map[string]any(nil)}}, wantSegs: 3},
 		{name: "nested_other_types", items: []any{at, json.RawMessage(` {"a" : "<"} `), 7, json.Number("1.0"), []uint32{1, 2}, map[string]any(nil), []any(nil)}, wantSegs: 3},
 	}
 	for _, tc := range tests {
@@ -152,9 +175,9 @@ func TestMarshalRequestBodySegments_Items(t *testing.T) {
 			if len(segs) != tc.wantSegs {
 				t.Errorf("got %d segments, want %d", len(segs), tc.wantSegs)
 			}
-			for i := 0; i < len(segs); i += 2 {
-				if cap(segs[i]) != len(segs[i]) {
-					t.Errorf("segment %d has capacity %d for %d bytes", i, cap(segs[i]), len(segs[i]))
+			for i, seg := range segs {
+				if cap(seg) != len(seg) {
+					t.Errorf("segment %d has capacity %d for %d bytes", i, cap(seg), len(seg))
 				}
 			}
 			checkSegmentsParity(t, body)
@@ -164,28 +187,81 @@ func TestMarshalRequestBodySegments_Items(t *testing.T) {
 			}
 		})
 	}
-	for name, value := range map[string]any{"nan": math.NaN(), "channel": make(chan int)} {
-		if _, err := MarshalRequestBodySegments(map[string]any{"messages": []any{at, map[string]any{"a": value}}}); err == nil {
-			t.Errorf("%s: want an error", name)
+}
+
+func TestMarshalRequestBodySegments_ItemErrors(t *testing.T) {
+	cyclicMap, cyclicArray, cyclicTyped := map[string]any{}, make([]any, 1), make([]map[string]any, 1)
+	cyclicMap["self"] = cyclicMap
+	cyclicArray[0] = cyclicArray
+	cyclicTyped[0] = map[string]any{"self": cyclicTyped}
+	for _, tc := range []struct {
+		name  string
+		items any
+	}{
+		{name: "nan", items: []any{longText, map[string]any{"a": math.NaN()}}},
+		{name: "channel", items: []any{longText, map[string]any{"a": make(chan int)}}},
+		{name: "map_that_holds_itself", items: cyclicMap},
+		{name: "array_that_holds_itself", items: cyclicArray},
+		{name: "typed_slice_that_holds_itself", items: cyclicTyped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := MarshalRequestBodySegments(map[string]any{"messages": tc.items}); err == nil {
+				t.Error("want an error")
+			}
+		})
+	}
+}
+
+// TestMarshalRequestBodySegments_ForwardsOnlyTextWithoutEscapes puts every byte
+// at every offset of a word into a long string. Only a string that json.Marshal
+// writes unchanged may go out as a view of itself.
+func TestMarshalRequestBodySegments_ForwardsOnlyTextWithoutEscapes(t *testing.T) {
+	for c := range 256 {
+		for _, n := range []int{segmentSplitThreshold, segmentSplitThreshold + 5} {
+			for at := n - 13; at < n; at++ {
+				text := []byte(longText[:n])
+				text[at] = byte(c)
+				value := string(text)
+				encoded, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				segs, err := MarshalRequestBodySegments(map[string]any{"messages": []any{value}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				forwarded := unsafe.StringData(value) == &segs[1][0]
+				if want := c < 0x80 && string(encoded) == `"`+value+`"`; forwarded != want {
+					t.Fatalf("byte %#x at %d of %d: forwarded = %v, want %v", c, at, n, forwarded, want)
+				}
+				if got, want := string(JoinSegments(segs)), `{"messages":[`+string(encoded)+`]}`; got != want {
+					t.Fatalf("byte %#x at %d of %d: the segments differ from json.Marshal", c, at, n)
+				}
+			}
 		}
 	}
 }
 
-func TestNeedsNoJSONEscape(t *testing.T) {
-	for c := range 256 {
-		for _, n := range []int{8, 13} {
-			for at := range n {
-				text := []byte(longText[:n])
-				text[at] = byte(c)
-				encoded, err := json.Marshal(string(text))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got, want := needsNoJSONEscape(text), c < 0x80 && string(encoded) == `"`+string(text)+`"`; got != want {
-					t.Fatalf("byte %#x at %d of %d: got %v, want %v", c, at, n, got, want)
-				}
-			}
+// TestMarshalRequestBodySegments_LongEscapedTextIsCopiedOnce bounds what a long
+// prompt that needs escapes costs next to an image.
+func TestMarshalRequestBodySegments_LongEscapedTextIsCopiedOnce(t *testing.T) {
+	prompt := strings.Repeat("if err != nil {\n\treturn err\n}\n", 1<<20/32)
+	body := map[string]any{"messages": []any{map[string]any{"content": []any{
+		map[string]any{"type": "text", "text": prompt},
+		map[string]any{"type": "image_url", "image_url": map[string]any{"url": longText}},
+	}}}}
+	encoded, err := json.Marshal(prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := allocedBytesPerRun(func() {
+		if _, err := MarshalRequestBodySegments(body); err != nil {
+			t.Fatal(err)
 		}
+	})
+	// The race detector makes sync.Pool drop some of the buffers, which then grow again.
+	if limit := 3 * uint64(len(encoded)); got > limit {
+		t.Errorf("allocated %d bytes for %d encoded ones, want at most %d", got, len(encoded), limit)
 	}
 }
 
