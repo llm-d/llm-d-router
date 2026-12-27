@@ -105,6 +105,9 @@ func (s *PrefillStep) Name() string { return PrefillStepName }
 // KVConnectorName returns the resolved KV connector name.
 func (s *PrefillStep) KVConnectorName() string { return s.kv.Name() }
 
+// ECConnectorName returns the resolved EC connector name.
+func (s *PrefillStep) ECConnectorName() string { return s.ec.Name() }
+
 func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
 	case *pipeline.SGLangGRPCRequest:
