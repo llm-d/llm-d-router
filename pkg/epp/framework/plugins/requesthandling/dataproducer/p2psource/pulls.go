@@ -143,23 +143,29 @@ func (t *pullTracker) release(requestID string) {
 	t.state.Delete(requestID)
 }
 
-// endpoint returns the endpoint the tracker holds under id at address, or nil
-// when it holds none: the source at address has then been deleted or replaced.
-func (t *pullTracker) endpoint(id fwkdl.ID, address string) fwkdl.Endpoint {
+// source returns the endpoint the tracker holds under id at address and its
+// ranked pull tokens, or nil and 0 when it holds none: the source at address
+// has then been deleted or replaced.
+func (t *pullTracker) source(id fwkdl.ID, address string) (fwkdl.Endpoint, int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	ep := t.endpoints[id]
 	if ep == nil || ep.GetMetadata().Address != address {
-		return nil
+		return nil, 0
 	}
-	return ep
+	return ep, t.rankedTokensLocked(id)
 }
 
-// rankedTokens returns the source's ranked pull tokens: the prompt tokens of
-// its unreleased pulls whose computing pod had no requests waiting.
-func (t *pullTracker) rankedTokens(source fwkdl.ID) int {
+// readRankedTokens sets the ranked pull tokens of every match, under one lock.
+func (t *pullTracker) readRankedTokens(matches []sourceMatch) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	for i := range matches {
+		matches[i].pullTokens = t.rankedTokensLocked(matches[i].ep.GetMetadata().ID)
+	}
+}
+
+func (t *pullTracker) rankedTokensLocked(source fwkdl.ID) int {
 	if load := t.loads[source]; load != nil {
 		return load.rankedTokens
 	}

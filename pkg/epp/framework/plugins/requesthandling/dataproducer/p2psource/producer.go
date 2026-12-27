@@ -87,12 +87,14 @@ type Config struct {
 	// them only through PullPressureTokens and
 	// CostModel.PullWaitMicrosecondsPerToken.
 	TrackInFlightPulls bool `json:"trackInFlightPulls,omitempty"`
-	// PullPressureTokens, with TrackInFlightPulls and no CostModel, weighs a
-	// source by 1/(1 + waiting queue + ranked pull tokens/PullPressureTokens)
-	// when sampling. Ranked pull tokens are the prompt tokens of the source's
+	// PullPressureTokens weighs a source by
+	// 1/(1 + waiting queue + ranked pull tokens/PullPressureTokens) when
+	// sampling. Ranked pull tokens are the prompt tokens of the source's
 	// unreleased pulls whose computing pod had no requests waiting, so
 	// PullPressureTokens is the pulled tokens that weigh as much as one
-	// waiting request. 0 leaves the weight unchanged.
+	// waiting request. It needs TrackInFlightPulls and is rejected with
+	// CostModel, which weighs pulls by PullWaitMicrosecondsPerToken. 0 leaves
+	// the weight unchanged.
 	PullPressureTokens int `json:"pullPressureTokens,omitempty"`
 	// TTFTByDecision records the TTFT of each streaming request whose stream
 	// ends naturally in p2p_source_request_ttft_seconds, labelled with this
@@ -315,6 +317,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 	if cfg.PullPressureTokens < 0 {
 		return nil, fmt.Errorf("%s: pullPressureTokens must be >= 0, got %d", PluginType, cfg.PullPressureTokens)
 	}
+	if cfg.PullPressureTokens > 0 && cfg.CostModel != nil {
+		return nil, fmt.Errorf("%s: pullPressureTokens has no effect with costModel, set costModel.pullWaitMicrosecondsPerToken", PluginType)
+	}
 	if !cfg.TrackInFlightPulls && (cfg.PullPressureTokens > 0 || (cfg.CostModel != nil && cfg.CostModel.PullWaitMicrosecondsPerToken > 0)) {
 		return nil, fmt.Errorf("%s: pullPressureTokens and costModel.pullWaitMicrosecondsPerToken require trackInFlightPulls", PluginType)
 	}
@@ -433,6 +438,19 @@ type bestMatchPeer struct {
 	endpoint fwkdl.Endpoint
 }
 
+// sourceMatch is an endpoint that caches part of the prompt and can serve it
+// over P2P.
+type sourceMatch struct {
+	ep          scheduling.Endpoint
+	p2pPort     int
+	cached      int
+	blockSize   int
+	hasTierData bool
+	// pullTokens is the endpoint's ranked pull tokens. Set only when source
+	// selection weighs them.
+	pullTokens int
+}
+
 // attrKey returns the request-attribute key carrying the best-match peer,
 // name-bound to this plugin instance.
 func (p *Producer) attrKey() plugin.DataKey {
@@ -464,14 +482,6 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 	// Endpoints without metadata cannot serve as sources (no address to
 	// join), so they must not pin the pool maximum either: an inflated
 	// maximum would exclude every real endpoint below.
-	type sourceMatch struct {
-		ep          scheduling.Endpoint
-		p2pPort     int
-		cached      int
-		blockSize   int
-		hasTierData bool
-		pullTokens  int
-	}
 	maxCached := 0
 	matches := make([]sourceMatch, 0, len(endpoints))
 	for _, ep := range endpoints {
@@ -490,16 +500,14 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 				"requestID", request.RequestID, "endpoint", md.ID, "p2pConnectorPort", p.p2pConnectorPort, "rank", md.GetRankIndex())
 			continue
 		}
-		pullTokens := 0
-		if p.pulls != nil {
-			pullTokens = p.pulls.rankedTokens(md.ID)
-		}
-		matches = append(matches, sourceMatch{
-			ep: ep, p2pPort: p2pPort, cached: cached, blockSize: blockSize, hasTierData: hasTierData, pullTokens: pullTokens,
-		})
+		matches = append(matches, sourceMatch{ep: ep, p2pPort: p2pPort, cached: cached, blockSize: blockSize, hasTierData: hasTierData})
 		if cached > maxCached {
 			maxCached = cached
 		}
+	}
+
+	if p.weighsPulls() {
+		p.pulls.readRankedTokens(matches)
 	}
 
 	best := bestMatchPeer{}
@@ -557,10 +565,9 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 				cachedTokens: candidates[chosen].cached,
 				hasTierData:  candidates[chosen].hasTierData,
 				waitingQueue: waitingQueueSize(candidates[chosen].ep),
-				pullTokens:   candidates[chosen].pullTokens,
 			}
 			if p.pulls != nil {
-				best.endpoint = p.pulls.endpoint(md.ID, md.Address)
+				best.endpoint, best.pullTokens = p.pulls.source(md.ID, md.Address)
 			}
 		}
 	}
@@ -583,6 +590,12 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 		"requestID", request.RequestID, "endpoints", len(endpoints),
 		"bestHostPort", best.hostPort, "bestCachedTokens", best.cachedTokens)
 	return nil
+}
+
+// weighsPulls reports whether source selection reads the ranked pull tokens.
+func (p *Producer) weighsPulls() bool {
+	return p.pulls != nil &&
+		(p.pullPressureTokens > 0 || (p.costModel != nil && p.costModel.PullWaitMicrosecondsPerToken > 0))
 }
 
 // pullPressure is the waiting requests that pullTokens ranked pull tokens
