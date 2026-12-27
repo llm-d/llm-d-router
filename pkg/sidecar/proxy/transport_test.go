@@ -41,7 +41,7 @@ func TestNewProxyTransportInjectsTraceContext(t *testing.T) {
 	defer backend.Close()
 
 	s := NewProxy(Config{})
-	client := &http.Client{Transport: s.newProxyTransport("http", false)}
+	client := &http.Client{Transport: s.newProxyTransport("http", false, false)}
 
 	traceID, err := trace.TraceIDFromHex("0123456789abcdef0123456789abcdef")
 	if err != nil {

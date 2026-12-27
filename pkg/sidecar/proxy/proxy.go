@@ -40,6 +40,7 @@ import (
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
@@ -505,12 +506,23 @@ func (s *Server) Clone() *Server {
 // schemeHTTPS the transport's TLSClientConfig is set accordingly. The transport
 // is wrapped with otelhttp so outbound requests carry W3C trace context,
 // keeping EPP, routing-proxy, and vLLM spans in a single trace.
-func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.RoundTripper {
+//
+// remotePeer sets TCP_USER_TIMEOUT. A remote host can vanish without a reset.
+// The local decoder cannot, and it may stop reading while busy.
+func (s *Server) newProxyTransport(scheme string, insecureSkipVerify, remotePeer bool) http.RoundTripper {
 	maxIdle := s.config.MaxIdleConnsPerHost
 	if maxIdle <= 0 {
 		maxIdle = defaultMaxIdleConnsPerHost
 	}
 	t := http.DefaultTransport.(*http.Transport).Clone()
+	if remotePeer {
+		// http.DefaultTransport's dialer plus TCP_USER_TIMEOUT.
+		t.DialContext = (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+			Control:   sockopt.Control,
+		}).DialContext
+	}
 	t.MaxIdleConns = 0 // unlimited
 	t.MaxIdleConnsPerHost = maxIdle
 	t.MaxConnsPerHost = 0 // unlimited
@@ -687,7 +699,7 @@ func (s *Server) createProxyHandler(
 	}
 
 	newProxy := httputil.NewSingleHostReverseProxy(u)
-	newProxy.Transport = s.newProxyTransport(u.Scheme, insecureSkipVerify)
+	newProxy.Transport = s.newProxyTransport(u.Scheme, insecureSkipVerify, true)
 	// The default handler answers with an empty 502, which the connectors relay
 	// to the client as the prefill response.
 	newProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {

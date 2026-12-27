@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package sockopt sets TCP socket options on coordinator connections.
+// Package sockopt sets TCP socket options.
 package sockopt
 
 import "time"
