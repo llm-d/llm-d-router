@@ -123,8 +123,10 @@ type Detector struct {
 	loggedQueueCaps sync.Map
 
 	// dispatchReservations holds the requests flow control released that PreRequest has not
-	// published. pendingDispatches is their count.
-	dispatchReservations sync.Map
+	// published, guarded by dispatchMu. pendingDispatches is their count, which Saturation reads
+	// without the lock.
+	dispatchMu           sync.Mutex
+	dispatchReservations map[string]struct{}
 	pendingDispatches    atomic.Int64
 
 	// peers reports the requests the other EPP replicas released that are not on an endpoint yet.
@@ -140,10 +142,17 @@ func (d *Detector) ReserveDispatch(requestID string) bool {
 	if requestID == "" {
 		return false
 	}
-	if _, loaded := d.dispatchReservations.LoadOrStore(requestID, struct{}{}); loaded {
+	d.dispatchMu.Lock()
+	if _, loaded := d.dispatchReservations[requestID]; loaded {
+		d.dispatchMu.Unlock()
 		return false
 	}
+	if d.dispatchReservations == nil {
+		d.dispatchReservations = make(map[string]struct{})
+	}
+	d.dispatchReservations[requestID] = struct{}{}
 	d.pendingDispatches.Add(1)
+	d.dispatchMu.Unlock()
 	return true
 }
 
@@ -152,10 +161,14 @@ func (d *Detector) ReleaseDispatch(requestID string) bool {
 	if requestID == "" {
 		return false
 	}
-	if _, loaded := d.dispatchReservations.LoadAndDelete(requestID); !loaded {
+	d.dispatchMu.Lock()
+	if _, loaded := d.dispatchReservations[requestID]; !loaded {
+		d.dispatchMu.Unlock()
 		return false
 	}
+	delete(d.dispatchReservations, requestID)
 	d.pendingDispatches.Add(-1)
+	d.dispatchMu.Unlock()
 	return true
 }
 
@@ -348,8 +361,13 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	if peers := d.peers.Load(); peers != nil {
 		if dispatching, ok := peers.DispatchingRequests(); ok {
 			// queueDepthThreshold x endpoints pending requests saturate the pool on their own, so
-			// the bound changes no dispatch decision.
-			pending += int64(min(dispatching, uint64(d.config.QueueDepthThreshold*len(candidates)))) //#nosec G115 -- the product is positive and bounds the value
+			// the bound changes no dispatch decision. A product that overflows int is not applied,
+			// and limit keeps the sum within int64.
+			limit := math.MaxInt64 - max(0, pending)
+			if d.config.QueueDepthThreshold <= math.MaxInt/len(candidates) {
+				limit = min(limit, int64(d.config.QueueDepthThreshold*len(candidates)))
+			}
+			pending += int64(min(dispatching, uint64(limit))) //#nosec G115 -- limit is in [0, MaxInt64 - max(0, pending)]
 		}
 	}
 	queueThreshold := float64(d.config.QueueDepthThreshold)

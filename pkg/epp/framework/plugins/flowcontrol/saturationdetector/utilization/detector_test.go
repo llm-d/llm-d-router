@@ -924,6 +924,27 @@ func TestDetector_Saturation_DispatchReservation(t *testing.T) {
 	require.InDelta(t, 0.125, detector.Saturation(ctx, pool), 1e-4)
 }
 
+func TestDetector_DispatchReservationsDoNotAllocate(t *testing.T) {
+	d := NewDetector("test-detector", Config{
+		QueueDepthThreshold:       4,
+		KVCacheUtilThreshold:      1.0,
+		MetricsStalenessThreshold: time.Minute,
+	}, logr.Discard())
+	// Each dispatched request has its own ID. AllocsPerRun calls the function once before the
+	// measured runs, which allocates the map.
+	const runs = 100
+	ids := make([]string, runs+1)
+	for i := range ids {
+		ids[i] = strconv.Itoa(i)
+	}
+	next := 0
+	require.Zero(t, testing.AllocsPerRun(runs, func() {
+		d.ReserveDispatch(ids[next])
+		d.ReleaseDispatch(ids[next])
+		next++
+	}))
+}
+
 func TestDetector_Saturation_DispatchReservationQueueAndKV(t *testing.T) {
 	t.Parallel()
 
@@ -1097,9 +1118,9 @@ func (f *fakePeers) SyncInterval() time.Duration         { return 20 * time.Mill
 
 var _ flowcontrol.PeerDemand = &fakePeers{}
 
-func newDetectorWithLocalReservations(local int) *Detector {
+func newDetectorWithLocalReservations(queueDepthThreshold, local int) *Detector {
 	d := NewDetector("test-detector", Config{
-		QueueDepthThreshold:       5,
+		QueueDepthThreshold:       queueDepthThreshold,
 		KVCacheUtilThreshold:      1,
 		MetricsStalenessThreshold: time.Minute,
 	}, logr.Discard())
@@ -1112,28 +1133,37 @@ func newDetectorWithLocalReservations(local int) *Detector {
 func TestDetector_Saturation_PeerDispatches(t *testing.T) {
 	t.Parallel()
 
-	// Two endpoints with a queue threshold of 5 each.
+	// Two endpoints with empty queues, so the saturation is the pending requests over twice the
+	// queue threshold.
 	now := time.Now()
 	pool := []fwkdl.Endpoint{makePodMetric("pod1", 0, 0, now), makePodMetric("pod2", 0, 0, now)}
 	tests := []struct {
-		name  string
-		local int
-		peers *fakePeers
-		want  float64
+		name      string
+		threshold int
+		local     int
+		peers     *fakePeers
+		want      float64
 	}{
-		{name: "peer_dispatches_count_as_pending", local: 2,
+		{name: "peer_dispatches_count_as_pending", threshold: 5, local: 2,
 			peers: &fakePeers{dispatching: 3, current: true}, want: 0.5},
-		{name: "peer_dispatches_count_without_local_reservations",
+		{name: "peer_dispatches_count_without_local_reservations", threshold: 5,
 			peers: &fakePeers{dispatching: 3, current: true}, want: 0.3},
-		{name: "stale_peer_view_is_ignored", local: 2,
+		{name: "stale_peer_view_is_ignored", threshold: 5, local: 2,
 			peers: &fakePeers{dispatching: 3}, want: 0.2},
-		{name: "peer_count_above_the_queue_thresholds_saturates_without_overflowing", local: 2,
+		{name: "peer_count_above_the_queue_thresholds_saturates_without_overflowing", threshold: 5, local: 2,
 			peers: &fakePeers{dispatching: math.MaxUint64, current: true}, want: 1.2},
+		// Twice the threshold, once for each endpoint, is math.MaxInt + 1.
+		{name: "queue_thresholds_that_overflow_int_keep_the_peer_count", threshold: math.MaxInt/2 + 1,
+			peers: &fakePeers{dispatching: math.MaxUint64, current: true}, want: 1.0},
+		// Twice the threshold is math.MaxInt - 1, and the two local reservations take the sum past
+		// math.MaxInt.
+		{name: "peer_count_added_to_local_reservations_does_not_overflow", threshold: math.MaxInt / 2, local: 2,
+			peers: &fakePeers{dispatching: math.MaxUint64, current: true}, want: 1.0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			d := newDetectorWithLocalReservations(tc.local)
+			d := newDetectorWithLocalReservations(tc.threshold, tc.local)
 			d.SetPeerDemand(tc.peers)
 			require.InDelta(t, tc.want, d.Saturation(t.Context(), pool), 1e-6)
 		})
@@ -1145,7 +1175,7 @@ func TestDetector_Saturation_NilPeerViewClearsThePeers(t *testing.T) {
 
 	now := time.Now()
 	pool := []fwkdl.Endpoint{makePodMetric("pod1", 0, 0, now), makePodMetric("pod2", 0, 0, now)}
-	d := newDetectorWithLocalReservations(2)
+	d := newDetectorWithLocalReservations(5, 2)
 	d.SetPeerDemand(&fakePeers{dispatching: 3, current: true})
 	d.SetPeerDemand(nil)
 	require.InDelta(t, 0.2, d.Saturation(t.Context(), pool), 1e-6)
@@ -1727,8 +1757,8 @@ func TestDetector_ConcurrentDispatchReservations(t *testing.T) {
 	id := func(i int) string { return fmt.Sprintf("req-%d", i) }
 
 	// race runs op for every ID on each contender while readers call Saturation, and returns how
-	// many op calls reported success.
-	race := func(op func(string) bool, ids func(int) bool) (succeeded int64, outOfRange bool) {
+	// many op calls reported success and whether a read left [0, maxSaturation].
+	race := func(op func(string) bool, ids func(int) bool, maxSaturation float64) (succeeded int64, outOfRange bool) {
 		var wins atomic.Int64
 		var badRead atomic.Bool
 		var wg sync.WaitGroup
@@ -1747,7 +1777,7 @@ func TestDetector_ConcurrentDispatchReservations(t *testing.T) {
 			wg.Go(func() {
 				<-start
 				for range readsPerRun {
-					if s := d.Saturation(ctx, pool); s < 0 || s > 1 {
+					if s := d.Saturation(ctx, pool); s < 0 || s > maxSaturation {
 						badRead.Store(true)
 					}
 				}
@@ -1758,13 +1788,22 @@ func TestDetector_ConcurrentDispatchReservations(t *testing.T) {
 		return wins.Load(), badRead.Load()
 	}
 
-	reserved, outOfRange := race(d.ReserveDispatch, func(int) bool { return true })
+	reserved, outOfRange := race(d.ReserveDispatch, func(int) bool { return true }, 1)
 	require.Equal(t, int64(numIDs), reserved, "each ID must be reserved exactly once")
 	require.False(t, outOfRange, "Saturation left [0, 1] during reservations")
 	require.InDelta(t, 1.0, d.Saturation(ctx, pool), 1e-9)
 
-	released, outOfRange := race(d.ReleaseDispatch, func(i int) bool { return i%2 == 0 })
+	released, outOfRange := race(d.ReleaseDispatch, func(i int) bool { return i%2 == 0 }, 1)
 	require.Equal(t, int64(numIDs/2), released, "each ID must be released exactly once")
 	require.False(t, outOfRange, "Saturation left [0, 1] during releases")
+	require.InDelta(t, 0.5, d.Saturation(ctx, pool), 1e-9)
+
+	// Releases and reserves of the reserved half race on the same IDs. A read counts at most the
+	// numIDs/2 reservations that exist, and each of these IDs ends reserved.
+	_, outOfRange = race(func(id string) bool {
+		d.ReleaseDispatch(id)
+		return d.ReserveDispatch(id)
+	}, func(i int) bool { return i%2 == 1 }, 0.5)
+	require.False(t, outOfRange, "Saturation counted a reservation twice while its ID was released and reserved again")
 	require.InDelta(t, 0.5, d.Saturation(ctx, pool), 1e-9)
 }
