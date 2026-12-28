@@ -61,8 +61,7 @@ type keyParams struct {
 
 // compatSource is the labels and the attribute slot of one compatibility key.
 type compatSource struct {
-	keyLabel string
-	// acceptPrefix is empty when no label lists accepted keys.
+	keyLabel     string
 	acceptPrefix string
 	slot         *fwkdl.Slot[*attrcompat.Compat]
 	// keyed holds the endpoints that carry the key label.

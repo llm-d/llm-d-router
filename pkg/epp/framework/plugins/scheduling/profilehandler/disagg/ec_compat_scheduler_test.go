@@ -18,6 +18,7 @@ package disagg_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -72,6 +73,12 @@ func ecCompatSchedEndpoint(t *testing.T, extractor *extcompat.Extractor, name, r
 	return fwksched.NewEndpoint(md, scrapedQueue(queue, time.Now()), dlEndpoint.GetAttributes())
 }
 
+// ecCompatPod is an endpoint of a test pool before the extractor stamps it.
+type ecCompatPod struct {
+	name, role, key string
+	queue           int
+}
+
 func ecCompatSchedProfile(ctx context.Context, filters ...fwksched.Filter) fwksched.SchedulerProfile {
 	return scheduling.NewSchedulerProfile().
 		WithFilters(filters...).
@@ -85,7 +92,7 @@ func imageRequest() *fwksched.InferenceRequest {
 		TargetModel: "m",
 		Body: &fwkrequest.InferenceRequestBody{
 			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
-				{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: "https://example.com/img.jpg"}},
+				{Type: reqcommon.PartTypeImageURL, ImageURL: fwkrequest.ImageBlock{URL: "https://example.com/img.jpg"}},
 			}}}}),
 			TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
 				MultiModalFeatures: []fwkrequest.MultiModalFeature{{Modality: reqcommon.ModalityImage}},
@@ -102,19 +109,24 @@ func pickedName(t *testing.T, res *fwksched.SchedulingResult, profile string) st
 }
 
 // ecCompatEPDScheduler returns a decode-first E/P/D scheduler with ec-compat-filter in the
-// prefill profile, whose pick reads the encoder cache.
-func ecCompatEPDScheduler(ctx context.Context, t *testing.T, extractor *extcompat.Extractor) *scheduling.Scheduler {
-	t.Helper()
-	filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{}, extractor)
-	pdDecider, err := disagg.AlwaysDisaggPDDeciderPluginFactory("pd", nil, nil)
-	require.NoError(t, err)
+// filtered profiles.
+func ecCompatEPDScheduler(ctx context.Context, extractor *extcompat.Extractor, filtered ...string) *scheduling.Scheduler {
+	filter := disagg.NewECCompatFilter("", disagg.DefaultECCompatAttributeKey, extractor)
+	profiles := map[string]fwksched.SchedulerProfile{}
+	for name, role := range map[string]fwksched.Filter{
+		decode:  bylabel.NewDecodeRole(),
+		encode:  bylabel.NewEncodeRole(),
+		prefill: bylabel.NewPrefillRole(),
+	} {
+		filters := []fwksched.Filter{role}
+		if slices.Contains(filtered, name) {
+			filters = append(filters, filter)
+		}
+		profiles[name] = ecCompatSchedProfile(ctx, filters...)
+	}
 	handler := disagg.NewDisaggProfileHandler(decode, prefill, encode,
-		pdDecider.(*disagg.AlwaysDisaggPDDecider), disagg.NewAlwaysDisaggEncodeDecider())
-	return scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, map[string]fwksched.SchedulerProfile{
-		decode:  ecCompatSchedProfile(ctx, bylabel.NewDecodeRole()),
-		encode:  ecCompatSchedProfile(ctx, bylabel.NewEncodeRole()),
-		prefill: ecCompatSchedProfile(ctx, bylabel.NewPrefillRole(), filter),
-	}))
+		&disagg.AlwaysDisaggPDDecider{}, disagg.NewAlwaysDisaggEncodeDecider())
+	return scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, profiles))
 }
 
 func TestECCompatScheduleEncodePrefillDecode(t *testing.T) {
@@ -127,7 +139,7 @@ func TestECCompatScheduleEncodePrefillDecode(t *testing.T) {
 		ecCompatSchedEndpoint(t, extractor, "prefill-k1", bylabel.RolePrefill, "k1", 5),
 	}
 
-	got, err := ecCompatEPDScheduler(ctx, t, extractor).Schedule(ctx, imageRequest(), pool)
+	got, err := ecCompatEPDScheduler(ctx, extractor, prefill).Schedule(ctx, imageRequest(), pool)
 	require.NoError(t, err)
 	assert.Equal(t, "decode", pickedName(t, got, decode))
 	assert.Equal(t, "encode-k1", pickedName(t, got, encode))
@@ -143,7 +155,7 @@ func TestECCompatScheduleNoCompatiblePrefill(t *testing.T) {
 		ecCompatSchedEndpoint(t, extractor, "prefill-k2", bylabel.RolePrefill, "k2", 0),
 	}
 
-	_, err := ecCompatEPDScheduler(ctx, t, extractor).Schedule(ctx, imageRequest(), pool)
+	_, err := ecCompatEPDScheduler(ctx, extractor, prefill).Schedule(ctx, imageRequest(), pool)
 	assert.Error(t, err, "the prefill stage is required and no prefill endpoint can read the encoder cache")
 }
 
@@ -152,7 +164,7 @@ func TestECCompatScheduleNoCompatiblePrefill(t *testing.T) {
 func TestECCompatScheduleEncodeDecode(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	extractor := newECCompatExtractor(t)
-	filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{}, extractor)
+	filter := disagg.NewECCompatFilter("", disagg.DefaultECCompatAttributeKey, extractor)
 	handler := disagg.NewDisaggProfileHandler(decode, prefill, encode, nil, disagg.NewAlwaysDisaggEncodeDecider())
 	scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, map[string]fwksched.SchedulerProfile{
 		decode: ecCompatSchedProfile(ctx, bylabel.NewDecodeRole()),
@@ -176,14 +188,7 @@ func TestECCompatScheduleEncodeDecode(t *testing.T) {
 func TestECCompatScheduleEncodeBeforePrefillDecision(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	extractor := newECCompatExtractor(t)
-	filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{}, extractor)
-	handler := disagg.NewDisaggProfileHandler(decode, prefill, encode,
-		&disagg.AlwaysDisaggPDDecider{}, disagg.NewAlwaysDisaggEncodeDecider())
-	scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, map[string]fwksched.SchedulerProfile{
-		decode:  ecCompatSchedProfile(ctx, bylabel.NewDecodeRole()),
-		encode:  ecCompatSchedProfile(ctx, bylabel.NewEncodeRole(), filter),
-		prefill: ecCompatSchedProfile(ctx, bylabel.NewPrefillRole(), filter),
-	}))
+	scheduler := ecCompatEPDScheduler(ctx, extractor, encode, prefill)
 	pool := []fwksched.Endpoint{
 		ecCompatSchedEndpoint(t, extractor, "decode-k1", bylabel.RoleDecode, "k1", 0),
 		ecCompatSchedEndpoint(t, extractor, "encode-k2", bylabel.RoleEncode, "k2", 0),
@@ -205,14 +210,7 @@ func TestECCompatScheduleEncodeBeforePrefillDecision(t *testing.T) {
 func TestECCompatScheduleNoEncoderForDecodePick(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	extractor := newECCompatExtractor(t)
-	filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{}, extractor)
-	handler := disagg.NewDisaggProfileHandler(decode, prefill, encode,
-		&disagg.AlwaysDisaggPDDecider{}, disagg.NewAlwaysDisaggEncodeDecider())
-	scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, map[string]fwksched.SchedulerProfile{
-		decode:  ecCompatSchedProfile(ctx, bylabel.NewDecodeRole()),
-		encode:  ecCompatSchedProfile(ctx, bylabel.NewEncodeRole(), filter),
-		prefill: ecCompatSchedProfile(ctx, bylabel.NewPrefillRole(), filter),
-	}))
+	scheduler := ecCompatEPDScheduler(ctx, extractor, encode, prefill)
 	pool := []fwksched.Endpoint{
 		ecCompatSchedEndpoint(t, extractor, "decode-k1", bylabel.RoleDecode, "k1", 0),
 		ecCompatSchedEndpoint(t, extractor, "encode-k2", bylabel.RoleEncode, "k2", 0),
@@ -232,14 +230,7 @@ func TestECCompatScheduleNoEncoderForDecodePick(t *testing.T) {
 func TestECCompatScheduleKeyOnPrefillOnly(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	extractor := newECCompatExtractor(t)
-	filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{}, extractor)
-	handler := disagg.NewDisaggProfileHandler(decode, prefill, encode,
-		&disagg.AlwaysDisaggPDDecider{}, disagg.NewAlwaysDisaggEncodeDecider())
-	scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, map[string]fwksched.SchedulerProfile{
-		decode:  ecCompatSchedProfile(ctx, bylabel.NewDecodeRole()),
-		encode:  ecCompatSchedProfile(ctx, bylabel.NewEncodeRole(), filter),
-		prefill: ecCompatSchedProfile(ctx, bylabel.NewPrefillRole(), filter),
-	}))
+	scheduler := ecCompatEPDScheduler(ctx, extractor, encode, prefill)
 	pool := []fwksched.Endpoint{
 		ecCompatSchedEndpoint(t, extractor, "decode", bylabel.RoleDecode, "", 0),
 		ecCompatSchedEndpoint(t, extractor, "encode", bylabel.RoleEncode, "", 0),
@@ -257,24 +248,21 @@ func TestECCompatScheduleKeyOnPrefillOnly(t *testing.T) {
 // profile for a request without a P/D route. The prefill stage is skipped, so the decode pick
 // reads the encoder cache and the filter checks the encode-decode pair.
 func TestECCompatScheduleWithoutPDRoute(t *testing.T) {
-	decodeFirst, prefillFirst := newECCompatExtractor(t), newECCompatExtractor(t)
 	tests := []struct {
-		name      string
-		handler   *disagg.Handler
-		extractor *extcompat.Extractor
-		pool      []fwksched.Endpoint
-		want      map[string]string
+		name    string
+		handler *disagg.Handler
+		pool    []ecCompatPod
+		want    map[string]string
 	}{
 		{
 			name: "decode_first",
 			handler: disagg.NewDisaggProfileHandler(decode, prefill, encode,
 				&disagg.AlwaysDisaggPDDecider{}, disagg.NewAlwaysDisaggEncodeDecider()),
-			extractor: decodeFirst,
-			pool: []fwksched.Endpoint{
-				ecCompatSchedEndpoint(t, decodeFirst, "decode-k1", bylabel.RoleDecode, "k1", 0),
-				ecCompatSchedEndpoint(t, decodeFirst, "encode-k2", bylabel.RoleEncode, "k2", 0),
-				ecCompatSchedEndpoint(t, decodeFirst, "encode-k1", bylabel.RoleEncode, "k1", 5),
-				ecCompatSchedEndpoint(t, decodeFirst, "prefill-k1", bylabel.RolePrefill, "k1", 0),
+			pool: []ecCompatPod{
+				{"decode-k1", bylabel.RoleDecode, "k1", 0},
+				{"encode-k2", bylabel.RoleEncode, "k2", 0},
+				{"encode-k1", bylabel.RoleEncode, "k1", 5},
+				{"prefill-k1", bylabel.RolePrefill, "k1", 0},
 			},
 			want: map[string]string{decode: "decode-k1", encode: "encode-k1"},
 		},
@@ -283,12 +271,11 @@ func TestECCompatScheduleWithoutPDRoute(t *testing.T) {
 			name: "prefill_first",
 			handler: disagg.NewDisaggProfileHandler(decode, prefill, encode,
 				nil, disagg.NewAlwaysDisaggEncodeDecider()).WithStageOrder(disagg.StageOrderPrefillFirst),
-			extractor: prefillFirst,
-			pool: []fwksched.Endpoint{
-				ecCompatSchedEndpoint(t, prefillFirst, "decode-k2", bylabel.RoleDecode, "k2", 0),
-				ecCompatSchedEndpoint(t, prefillFirst, "decode-k1", bylabel.RoleDecode, "k1", 5),
-				ecCompatSchedEndpoint(t, prefillFirst, "encode-k1", bylabel.RoleEncode, "k1", 0),
-				ecCompatSchedEndpoint(t, prefillFirst, "prefill-k1", bylabel.RolePrefill, "k1", 0),
+			pool: []ecCompatPod{
+				{"decode-k2", bylabel.RoleDecode, "k2", 0},
+				{"decode-k1", bylabel.RoleDecode, "k1", 5},
+				{"encode-k1", bylabel.RoleEncode, "k1", 0},
+				{"prefill-k1", bylabel.RolePrefill, "k1", 0},
 			},
 			want: map[string]string{decode: "decode-k1", encode: "encode-k1"},
 		},
@@ -296,7 +283,12 @@ func TestECCompatScheduleWithoutPDRoute(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := utils.NewTestContext(t)
-			filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{}, tt.extractor)
+			extractor := newECCompatExtractor(t)
+			filter := disagg.NewECCompatFilter("", disagg.DefaultECCompatAttributeKey, extractor)
+			pool := make([]fwksched.Endpoint, 0, len(tt.pool))
+			for _, pod := range tt.pool {
+				pool = append(pool, ecCompatSchedEndpoint(t, extractor, pod.name, pod.role, pod.key, pod.queue))
+			}
 			scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(tt.handler, map[string]fwksched.SchedulerProfile{
 				decode:  ecCompatSchedProfile(ctx, bylabel.NewDecodeRole(), filter),
 				encode:  ecCompatSchedProfile(ctx, bylabel.NewEncodeRole(), filter),
@@ -305,7 +297,7 @@ func TestECCompatScheduleWithoutPDRoute(t *testing.T) {
 			request := imageRequest()
 			request.Headers = map[string]string{":path": reqcommon.PathEmbeddings}
 
-			got, err := scheduler.Schedule(ctx, request, tt.pool)
+			got, err := scheduler.Schedule(ctx, request, pool)
 			require.NoError(t, err)
 			for profile, name := range tt.want {
 				assert.Equal(t, name, pickedName(t, got, profile), profile)

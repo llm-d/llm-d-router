@@ -47,17 +47,6 @@ type ECCompatFilterParameters struct {
 	CompatProducerName string `json:"compatProducerName,omitempty" pluginRef:""`
 }
 
-// withDefaults returns the parameters with the default attribute and extractor instance.
-func (p ECCompatFilterParameters) withDefaults() ECCompatFilterParameters {
-	if p.CompatAttributeKey == "" {
-		p.CompatAttributeKey = DefaultECCompatAttributeKey
-	}
-	if p.CompatProducerName == "" {
-		p.CompatProducerName = attrcompat.CompatExtractorType
-	}
-	return p
-}
-
 // ECCompatFilter keeps the candidates that can exchange encoder cache with the endpoints the
 // disagg profile handler published for the profile: the candidates that can read the encoder
 // cache of every encode pick, or the encode candidates whose encoder cache the published reader
@@ -79,8 +68,8 @@ var (
 	_ plugin.ConsumerPlugin = &ECCompatFilter{}
 )
 
-// ECCompatFilterConfigParser parses the parameters, so the loader can resolve the extractor
-// reference before the factory runs.
+// ECCompatFilterConfigParser parses the parameters and applies the defaults, so the loader can
+// resolve the extractor reference before the factory runs.
 func ECCompatFilterConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	params := ECCompatFilterParameters{}
 	if rawParameters != nil {
@@ -88,7 +77,13 @@ func ECCompatFilterConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (a
 			return nil, fmt.Errorf("failed to parse %s plugin config: %w", ECCompatFilterPluginType, err)
 		}
 	}
-	return params.withDefaults(), nil
+	if params.CompatAttributeKey == "" {
+		params.CompatAttributeKey = DefaultECCompatAttributeKey
+	}
+	if params.CompatProducerName == "" {
+		params.CompatProducerName = attrcompat.CompatExtractorType
+	}
+	return params, nil
 }
 
 // ECCompatFilterPluginFactory creates an ec-compat-filter.
@@ -105,19 +100,18 @@ func ECCompatFilterPluginFactory(name string, rawParameters *json.Decoder, handl
 	if !ok {
 		return nil, fmt.Errorf("%s: plugin %s is not a %s", ECCompatFilterPluginType, params.CompatProducerName, attrcompat.CompatExtractorType)
 	}
-	return NewECCompatFilter(name, params, extractor), nil
+	return NewECCompatFilter(name, params.CompatAttributeKey, extractor), nil
 }
 
-// NewECCompatFilter returns an ec-compat-filter that reads the attribute and the keys in use
-// from extractor. An empty name selects the plugin type.
-func NewECCompatFilter(name string, params ECCompatFilterParameters, extractor *extcompat.Extractor) *ECCompatFilter {
+// NewECCompatFilter returns an ec-compat-filter that reads the Compat attribute attributeKey
+// and the keys in use from extractor. An empty name selects the plugin type.
+func NewECCompatFilter(name, attributeKey string, extractor *extcompat.Extractor) *ECCompatFilter {
 	if name == "" {
 		name = ECCompatFilterPluginType
 	}
-	params = params.withDefaults()
 	return &ECCompatFilter{
 		typedName: plugin.TypedName{Type: ECCompatFilterPluginType, Name: name},
-		dataKey:   attrcompat.DataKey(params.CompatAttributeKey, params.CompatProducerName),
+		dataKey:   attrcompat.DataKey(attributeKey, extractor.TypedName().Name),
 		extractor: extractor,
 	}
 }
