@@ -87,6 +87,7 @@ type director struct {
 	mu            sync.Mutex
 	trusted       bool
 	headers       map[string]string
+	response      map[string]string
 	rawBody       []byte
 	onRequestHook func()
 	item          *fwkfc.EvictionItem
@@ -148,6 +149,9 @@ func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.Req
 }
 
 func (d *director) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.response = maps.Clone(reqCtx.Response.Headers)
 	maps.Copy(reqCtx.Response.Headers, d.respSet)
 	return reqCtx
 }
@@ -454,7 +458,7 @@ func TestRoundTrip_HeaderConversionAndMutations(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 
 	d.mu.Lock()
-	seen := d.headers
+	seen, seenResponse := d.headers, d.response
 	d.mu.Unlock()
 	assert.Equal(t, "last", seen["x-repeated"])
 	assert.Equal(t, strconv.Itoa(len(chatBody)), seen["content-length"])
@@ -469,6 +473,8 @@ func TestRoundTrip_HeaderConversionAndMutations(t *testing.T) {
 	assert.Equal(t, pod.Listener.Addr().String(), gotHost)
 
 	assert.Empty(t, resp.Header.Get(routing.FailedStageHeader))
+	assert.NotEmpty(t, seenResponse[reqcommon.HeaderEnvoyUpstreamServiceTime])
+	assert.Empty(t, resp.Header.Get(reqcommon.HeaderEnvoyUpstreamServiceTime))
 	assert.Equal(t, "7", resp.Header.Get(metadata.FlowQueueDurationHeaderKey))
 	assert.Same(t, req, resp.Request)
 }

@@ -133,18 +133,19 @@ func TestFactoryErrors(t *testing.T) {
 	tests := []struct {
 		name       string
 		parameters *json.Decoder
+		wantErr    string
 	}{
-		{name: "no_parameters", parameters: nil},
-		{name: "no_header_name", parameters: json.NewDecoder(strings.NewReader(`{}`))},
-		{name: "blank_header_name", parameters: json.NewDecoder(strings.NewReader(`{"headerName": " "}`))},
-		{name: "header_without_the_prefix", parameters: json.NewDecoder(strings.NewReader(`{"headerName": "x-pin-decode"}`))},
-		{name: "prefix_alone", parameters: json.NewDecoder(strings.NewReader(`{"headerName": "x-llm-d-pin-"}`))},
-		{name: "malformed_parameters", parameters: json.NewDecoder(strings.NewReader(`{"headerName": 1}`))},
+		{name: "no_parameters", parameters: nil, wantErr: `headerName "" must start with "x-llm-d-pin-"`},
+		{name: "no_header_name", parameters: json.NewDecoder(strings.NewReader(`{}`)), wantErr: `headerName "" must start with "x-llm-d-pin-"`},
+		{name: "blank_header_name", parameters: json.NewDecoder(strings.NewReader(`{"headerName": " "}`)), wantErr: `headerName " " must start with "x-llm-d-pin-"`},
+		{name: "header_without_the_prefix", parameters: json.NewDecoder(strings.NewReader(`{"headerName": "x-pin-decode"}`)), wantErr: `headerName "x-pin-decode" must start with "x-llm-d-pin-"`},
+		{name: "prefix_alone", parameters: json.NewDecoder(strings.NewReader(`{"headerName": "x-llm-d-pin-"}`)), wantErr: `headerName "x-llm-d-pin-" must start with "x-llm-d-pin-" and name the pin after it`},
+		{name: "malformed_parameters", parameters: json.NewDecoder(strings.NewReader(`{"headerName": 1}`)), wantErr: "failed to parse the parameters"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Factory("pin", tt.parameters, nil)
-			assert.Error(t, err)
+			assert.ErrorContains(t, err, tt.wantErr)
 		})
 	}
 }

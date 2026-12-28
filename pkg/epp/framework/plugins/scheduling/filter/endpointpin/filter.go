@@ -92,6 +92,9 @@ func (f *Filter) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 		return endpoints
 	}
 	value := request.Headers[f.headerName]
+	if value == "" {
+		return endpoints
+	}
 	pins, err := parsePins(value)
 	if err != nil {
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("pin header does not parse, no candidate kept", "header", f.headerName, "error", err)

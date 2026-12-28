@@ -346,7 +346,7 @@ func TestAffinityKeyFallsBackWhenUnkeyed(t *testing.T) {
 			}},
 		})},
 		{"chat tool calls before user", prefixAffinityConfig(), chatRequest(nil,
-			fwkrequest.Message{Role: "assistant", ToolCalls: []any{map[string]any{"id": "call_1"}}},
+			fwkrequest.Message{Role: "assistant", ToolCalls: []json.RawMessage{json.RawMessage(`{"id":"call_1"}`)}},
 			chatMessage("user", "next"),
 		)},
 		{"anthropic text and image", prefixAffinityConfig(), &fwksched.InferenceRequest{

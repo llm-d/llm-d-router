@@ -278,29 +278,46 @@ func TestChatCompletions_OneAllocation(t *testing.T) {
 	assert.Equal(t, sizeBaseline(messagesTextBytes(msgs.Messages)), allocs,
 		"a text-only messages request packs in one allocation")
 	require.Positive(t, packed)
+
+	toolCalls := []json.RawMessage{
+		json.RawMessage(`{"id":"call_1","type":"function","function":{"name":"tool_0","arguments":"plain-args-0"}}`),
+		json.RawMessage(`{"id":"call_2","type":"function","function":{"name":"tool_1","arguments":"plain-args-1"}}`),
+	}
+	chatWithCalls := (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+		{Role: "user", Content: fwkrequest.Content{Raw: text}},
+		{Role: "assistant", Content: fwkrequest.Content{Raw: text}, ToolCalls: toolCalls},
+	})
+	allocs = testing.AllocsPerRun(3, func() {
+		var p tokenPacker
+		_ = b.chatCompletions(&p, chatWithCalls, mmMetadata{})
+		packedSink = p.Finish()
+	})
+	gotCalls := packedSink
+	assert.Equal(t, sizeBaseline(chatTextBytes(chatWithCalls.Messages())), allocs,
+		"a chat with plain raw tool calls packs in one allocation")
+	wantCalls := referencePack([]byte("user" + text + "assistant" + text + "tool_0plain-args-0tool_1plain-args-1"))
+	assert.Equal(t, wantCalls, gotCalls)
 }
 
-// TestTextBytes_CoversTextFields asserts the size pass sums exactly the text
-// the two walks write as plain strings or raw JSON. Multimodal assets and
-// object-valued tool arguments are excluded on purpose: they grow the packer
-// when written, and counting them here would repeat the marshal or the media
-// decode the walk already pays for once.
+// TestTextBytes_CoversTextFields asserts the size pass sums the text the two
+// walks write as plain strings or raw JSON. Multimodal assets are excluded on
+// purpose: they grow the packer when written, and counting them here would
+// repeat the media decode the walk already pays for once.
 func TestTextBytes_CoversTextFields(t *testing.T) {
 	const text = "the quick brown fox jumps over the lazy dog"
 	const args = `{"city":"Paris"}`
+	call1 := json.RawMessage(`{"function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}`)
+	call2 := json.RawMessage(`{"function":{"name":"get_time","arguments":{"zone":"UTC"}}}`)
 	msgs := []fwkrequest.Message{
 		{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
 			{Type: reqcommon.PartTypeText, Text: text},
 			{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
 		}}},
-		{Role: "assistant", Content: fwkrequest.Content{Raw: text}, ToolCalls: []any{
-			map[string]any{"function": map[string]any{"name": "get_weather", "arguments": args}},
-			map[string]any{"function": map[string]any{"name": "get_time", "arguments": map[string]any{"zone": "UTC"}}},
-		}},
+		{Role: "assistant", Content: fwkrequest.Content{Raw: text}, ToolCalls: []json.RawMessage{call1, call2}},
 	}
-	// role + text part of msg 1; role + raw content + tool name and string
-	// arguments of msg 2. The image block and the object arguments are skipped.
-	wantChat := len("user") + len(text) + len("assistant") + len(text) + len("get_weather") + len(args) + len("get_time")
+	// role + text part of msg 1; role + raw content + raw tool-call byte lengths
+	// of msg 2. The image block is skipped.
+	wantChat := len("user") + len(text) + len("assistant") + len(text) + len(call1) + len(call2)
 	assert.Equal(t, wantChat, chatTextBytes(msgs))
 
 	anthropic := []fwkrequest.AnthropicMessage{
@@ -2342,6 +2359,124 @@ func TestEstimateBackend_ChatToolCallsAffectPrefix(t *testing.T) {
 
 	long := chatEstimate(t, turn("write_file", strings.Repeat("x", 4000)))
 	assert.Greater(t, len(long), len(noCall)+900, "tool call arguments must count toward the estimate")
+}
+
+// TestEstimateBackend_ChatToolCallsRawJSON checks extraction order, duplicate
+// keys, Unicode handling, object arguments, and invalid shapes on raw calls.
+func TestEstimateBackend_ChatToolCallsRawJSON(t *testing.T) {
+	cases := []struct {
+		name            string
+		calls           []json.RawMessage
+		want            string
+		nonCalibratable bool
+	}{
+		{
+			name:  "escaped_string_arguments_name_first",
+			calls: []json.RawMessage{json.RawMessage(`{"id":"c1","type":"function","function":{"arguments":"{\"city\":\"Zurich\"}","name":"get_weather"}}`)},
+			want:  `get_weather{"city":"Zurich"}`,
+		},
+		{
+			name:  "plain_ascii_name_and_arguments",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"echo","arguments":"hello"}}`)},
+			want:  "echohello",
+		},
+		{
+			name:  "unicode_and_escaped_key",
+			calls: []json.RawMessage{json.RawMessage(`{"func\u0074ion":{"name":"路由","arguments":"café"}}`)},
+			want:  "路由café",
+		},
+		{
+			name:  "invalid_utf8_replaced",
+			calls: []json.RawMessage{json.RawMessage("{\"function\":{\"name\":\"a\xffb\",\"arguments\":\"c\"}}")},
+			want:  "a\uFFFDbc",
+		},
+		{
+			name:  "null_and_missing_arguments",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"ping","arguments":null}}`), json.RawMessage(`{"function":{"name":"pong"}}`)},
+			want:  "pingpong",
+		},
+		{
+			name:  "empty_function_object",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{}}`)},
+			want:  "",
+		},
+		{
+			name:  "object_arguments_compacted_in_input_order",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"get_time","arguments":{"z": 1, "a": 2}}}`)},
+			want:  `get_time{"z":1,"a":2}`,
+		},
+		{
+			name:  "duplicate_keys_last_wins",
+			calls: []json.RawMessage{json.RawMessage(`{"function":"bad","function":{"name":"a","name":"b","arguments":"1","arguments":"2"}}`)},
+			want:  "b2",
+		},
+		{
+			name:  "non_string_name_ignored",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":123,"arguments":"ok"}}`)},
+			want:  "ok",
+		},
+		{
+			name:            "numeric_arguments",
+			calls:           []json.RawMessage{json.RawMessage(`{"function":{"name":"f","arguments":42}}`)},
+			want:            "f",
+			nonCalibratable: true,
+		},
+		{
+			name:            "array_arguments",
+			calls:           []json.RawMessage{json.RawMessage(`{"function":{"name":"f","arguments":[1]}}`)},
+			want:            "f",
+			nonCalibratable: true,
+		},
+		{
+			name:            "nil_call",
+			calls:           []json.RawMessage{nil},
+			nonCalibratable: true,
+		},
+		{
+			name:            "empty_call",
+			calls:           []json.RawMessage{json.RawMessage("")},
+			nonCalibratable: true,
+		},
+		{
+			name:            "null_call",
+			calls:           []json.RawMessage{json.RawMessage("null")},
+			nonCalibratable: true,
+		},
+		{
+			name:            "array_call",
+			calls:           []json.RawMessage{json.RawMessage("[]")},
+			nonCalibratable: true,
+		},
+		{
+			name:            "missing_function",
+			calls:           []json.RawMessage{json.RawMessage(`{"type":"function"}`)},
+			nonCalibratable: true,
+		},
+		{
+			name:            "null_function",
+			calls:           []json.RawMessage{json.RawMessage(`{"function":null}`)},
+			nonCalibratable: true,
+		},
+		{
+			name:            "duplicate_function_null_last",
+			calls:           []json.RawMessage{json.RawMessage(`{"function":{"name":"ok"},"function":null}`)},
+			nonCalibratable: true,
+		},
+		{
+			name:            "truncated_call",
+			calls:           []json.RawMessage{json.RawMessage(`{"function":{"name":"ok"},`)},
+			nonCalibratable: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var p tokenPacker
+			appendChatToolCalls(&p, tc.calls)
+			assert.Equal(t, referencePack([]byte(tc.want)), p.Finish())
+			assert.Equal(t, tc.nonCalibratable, p.nonCalibratable)
+		})
+	}
 }
 
 // A payload that cannot decode as standard base64 -- URL-safe alphabet, for

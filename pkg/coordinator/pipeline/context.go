@@ -75,6 +75,10 @@ var internalForwardingHeaders = map[string]bool{
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
 
+	// Set by the gateway's Envoy for EPP's endpoint-health-filter. A client of
+	// the coordinator has no use for it.
+	reqcommon.HeaderEnvoyUpstreamServiceTime: true,
+
 	reqcommon.SGLangOverrideBootstrapHostHeaderKey:       true,
 	reqcommon.SGLangOverrideBootstrapPortHeaderKey:       true,
 	reqcommon.SGLangOverrideBootstrapRoomHeaderKey:       true,
