@@ -165,27 +165,37 @@ func WaitForEPPToDiscoverPods(cfg *testutils.TestConfig, metricsPort int, poolNa
 func GetPodRequestCount(cfg *testutils.TestConfig, nsName, podName string) int {
 	ginkgo.By("Getting request count from pod: " + podName)
 
-	output, err := podMetrics(cfg, nsName, podName)
+	// Use Kubernetes API proxy to access the metrics endpoint
+	output, err := cfg.KubeCli.CoreV1().RESTClient().
+		Get().
+		Namespace(nsName).
+		Resource("pods").
+		Name(podName + ":8000").
+		SubResource("proxy").
+		Suffix("metrics").
+		DoRaw(cfg.Context)
 	if err != nil {
 		ginkgo.By(fmt.Sprintf("Warning: Could not get metrics from pod %s: %v", podName, err))
 		return -1
 	}
 
-	return parseRequestCountFromMetrics(output)
+	return parseRequestCountFromMetrics(string(output))
 }
 
 // GetPodRequestCountByRank returns the request count of each data-parallel
 // rank of a pod that serves its ranks on one port, keyed by the value of
 // rankLabel.
-func GetPodRequestCountByRank(cfg *testutils.TestConfig, nsName, podName, rankLabel string) map[string]int {
+func GetPodRequestCountByRank(cfg *testutils.TestConfig, nsName, podName, rankLabel string) (map[string]int, error) {
 	ginkgo.By("Getting request count by rank from pod: " + podName)
 
-	output, err := podMetrics(cfg, nsName, podName)
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+	lines, err := scrapePodMetrics(cfg, nsName, podName, 8000, "metrics")
+	if err != nil {
+		return nil, err
+	}
 
 	rankPattern := regexp.MustCompile(rankLabel + `="([^"]*)"`)
 	counts := map[string]int{}
-	for _, line := range strings.Split(output, "\n") {
+	for _, line := range lines {
 		if !strings.HasPrefix(line, "vllm:e2e_request_latency_seconds_count{") || !strings.Contains(line, "food-review") {
 			continue
 		}
@@ -195,24 +205,12 @@ func GetPodRequestCountByRank(cfg *testutils.TestConfig, nsName, podName, rankLa
 			continue
 		}
 		count, err := strconv.ParseFloat(fields[len(fields)-1], 64)
-		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		if err != nil {
+			return nil, fmt.Errorf("parse %q: %w", line, err)
+		}
 		counts[rank[1]] = int(count)
 	}
-	return counts
-}
-
-// podMetrics reads the metrics of a pod's port 8000 through the Kubernetes
-// API proxy.
-func podMetrics(cfg *testutils.TestConfig, nsName, podName string) (string, error) {
-	output, err := cfg.KubeCli.CoreV1().RESTClient().
-		Get().
-		Namespace(nsName).
-		Resource("pods").
-		Name(podName + ":8000").
-		SubResource("proxy").
-		Suffix("metrics").
-		DoRaw(cfg.Context)
-	return string(output), err
+	return counts, nil
 }
 
 func parseRequestCountFromMetrics(metricsOutput string) int {

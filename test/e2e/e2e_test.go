@@ -1028,7 +1028,8 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			// Each prompt extends the one before, so the prefix cache keeps their
 			// prefills on one rank endpoint, and its uncached tail is long enough to
 			// need a prefill. The first prompt spans more than one prefix-cache
-			// block of 64 tokens.
+			// block, which is 64 tokens: approx-prefix-cache-producer raises the
+			// smaller blockSizeTokens in pdConfig to that minimum.
 			prompt := strings.Repeat(simplePrompt+" ", 3)
 			picked := sendPrefill(prompt)
 			for range 2 {
@@ -1054,7 +1055,7 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			for _, endpoint := range picked {
 				want[endpoint.rank]++
 			}
-			gomega.Eventually(func() map[string]int {
+			gomega.Eventually(func() (map[string]int, error) {
 				return metrics.GetPodRequestCountByRank(testConfig, nsName, prefillPods[0], "engine")
 			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Equal(want))
 		})

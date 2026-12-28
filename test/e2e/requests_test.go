@@ -65,14 +65,7 @@ func servedRank(resp *http.Response) rankEndpoint {
 // runCompletionServedRank runs a completion and returns the rank endpoint that
 // served it.
 func runCompletionServedRank(prompt string) rankEndpoint {
-	var httpResp *http.Response
-	resp, err := newOpenAIClient().Completions.New(testConfig.Context, openai.CompletionNewParams{
-		Prompt: openai.CompletionNewParamsPromptUnion{OfString: openai.String(prompt)},
-		Model:  simModelName,
-	}, option.WithResponseInto(&httpResp), option.WithRequestTimeout(readyTimeout))
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-	gomega.Expect(resp.Choices).Should(gomega.HaveLen(1))
-	return servedRank(httpResp)
+	return servedRank(doCompletion(prompt, simModelName)) //nolint:bodyclose // the client reads and closes the body
 }
 
 // runSGLangGenerateServedRank runs a request on SGLang's /generate and returns
@@ -84,6 +77,12 @@ func runSGLangGenerateServedRank(prompt string) rankEndpoint {
 	})
 	resp, raw := doRequest(reqcommon.PathSGLangGenerate, body) //nolint:bodyclose // doRequest closes the body
 	gomega.Expect(resp.StatusCode).Should(gomega.Equal(http.StatusOK), string(raw))
+
+	var out struct {
+		Text string `json:"text"`
+	}
+	gomega.Expect(json.Unmarshal(raw, &out)).To(gomega.Succeed())
+	gomega.Expect(out.Text).Should(gomega.Equal(prompt))
 	return servedRank(resp)
 }
 
@@ -179,6 +178,12 @@ func doPostWithError(path, body string, extraHeaders map[string]string) (int, []
 }
 
 func runCompletion(prompt string, theModel openai.CompletionNewParamsModel) (string, string, string) {
+	return extractInferenceHeaders(doCompletion(prompt, theModel)) //nolint:bodyclose // the client reads and closes the body
+}
+
+// doCompletion runs a completion, checks that the reply echoes the prompt, and
+// returns the HTTP response.
+func doCompletion(prompt string, theModel openai.CompletionNewParamsModel) *http.Response {
 	var httpResp *http.Response
 
 	completionParams := openai.CompletionNewParams{
@@ -199,7 +204,7 @@ func runCompletion(prompt string, theModel openai.CompletionNewParamsModel) (str
 	gomega.Expect(resp.Choices[0].FinishReason).Should(gomega.Equal(openai.CompletionChoiceFinishReasonStop))
 	gomega.Expect(resp.Choices[0].Text).Should(gomega.Equal(prompt))
 
-	return extractInferenceHeaders(httpResp)
+	return httpResp
 }
 
 // runCompletionWithModelRewrite POSTs a raw completion request carrying incomingModel in the
