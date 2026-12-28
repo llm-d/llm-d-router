@@ -68,6 +68,10 @@ func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 	if err := rejectForceStreamParams(DecodeStepName, params); err != nil {
 		return nil, err
 	}
+	if err := rejectUnknownParams(DecodeStepName, params, ParamPromptTokenParity, ParamForwardPromptTokenIDs,
+		ParamKVConnector, ParamKVConnectorParams, ParamECConnector); err != nil {
+		return nil, err
+	}
 	kvConn, err := buildKVConnector(params)
 	if err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
