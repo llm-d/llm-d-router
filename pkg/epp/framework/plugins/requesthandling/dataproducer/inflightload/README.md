@@ -24,7 +24,7 @@ Tracks real-time in-flight request and token counts per endpoint by hooking into
 - **Pending Requests**: `PendingRequests` is the number of in-flight requests whose tokens are still counted in `Tokens`, including requests that add 0 tokens (a full cache hit). It is released together with the request's tokens.
 - **Completion Rate**: `CompletionsPerSecond` is the number of requests that finished on the endpoint over the last 30 s, divided by 30, or over the last 120 s, divided by 120, when the last 30 s hold fewer than 5. The endpoint chosen by the prefill profile counts a completion at the first response chunk for a single prompt or when the batch wait ends for streamed completions (at stream termination if the parser supplies no progress); every other endpoint at `EndOfStream`, which also runs when the stream ends early (client disconnect or error). An endpoint is counted once per request; one chosen by both the prefill profile and another profile is counted at `EndOfStream`. A request on a route that skips response processing (for example `/v1/messages/count_tokens`) is not counted, since the EPP closes its stream at dispatch and does not see it finish; its in-flight load is still released. Completions are counted only for endpoints the producer has registered, so a completion that arrives after an endpoint is deleted is dropped.
 - **Cross-Replica State**: With a cross-replica syncer, `Tokens`, `Requests`, `PendingRequests`, `CompletionsPerSecond` and `KVGrowthTokens` are summed across EPP replicas (when `engineLoadAttributeKey` is set and fresh for an eligible endpoint, `Tokens` uses the engine gauge plus this replica's post-scrape dispatches, while `Requests`, `PendingRequests` and `CompletionsPerSecond` continue summing across replicas). Without it, each replica sees only its own completions, so its rate is lower than the endpoint's total.
-- **Engine-Reported Token Load Reconciliation**: With `engineLoadAttributeKey` set, `InFlightLoad.Tokens` for eligible endpoints is anchored to the latest fresh, finite, non-negative `CustomScalarSample` reported by `core-metrics-extractor` plus any unreleased local dispatches stamped after `sample.ScrapeTime`. This prevents open-loop drift while keeping intra-scrape burst visibility across `token-load-scorer`, `prefix-cache-affinity-filter`, `concurrency-detector`, and `predicted-latency-producer`. Absent, stale (older than `engineLoadMaxAge`), negative, non-finite, or overflowing samples fall back to router-tracked tokens (including peer totals when cross-replica sync is active). Anchoring applies to `llm-d.ai/role: prefill` and `encode-prefill` endpoints, plus unlabeled and combined `prefill-decode` / `encode-prefill-decode` endpoints when `addEstimatedOutputTokens` is `false`; `decode`, `encode`, and unrecognized roles are never anchored. In disaggregated setups with `addEstimatedOutputTokens: false`, decode pods must carry `llm-d.ai/role: decode` so they are not treated as unlabeled and anchored to a prefill-only gauge. Because an engine gauge counts work from every EPP replica, anchored `Tokens` reflects the whole engine backlog even when `syncCrossReplicaState` is `false` (do not divide token concurrency limits per replica when anchoring is active). `sample.ScrapeTime` is stamped when metrics extraction runs (including `sharedScrapeTTL` cache hits), so dispatches while a scrape is in flight may be retired until the next fresh scrape; the `inflight_tokens` Prometheus gauge and `/debug/plugins/state` (`DumpState`) continue reporting raw local router-tracked counters.
+- **Engine-Reported Token Load Reconciliation**: With `engineLoadAttributeKey` set, `InFlightLoad.Tokens` for eligible endpoints is anchored to the latest fresh, finite, non-negative `CustomScalarSample` reported by `core-metrics-extractor` plus any unreleased local dispatches stamped after `sample.ScrapeTime`. This prevents open-loop drift while keeping intra-scrape burst visibility across `token-load-scorer`, `prefix-cache-affinity-filter`, `concurrency-detector`, and `predicted-latency-producer`. Absent, stale (older than `engineLoadMaxAge`), negative, non-finite, or overflowing samples fall back to router-tracked tokens (including peer totals when cross-replica sync is active). Anchoring applies to `llm-d.ai/role: prefill` and `encode-prefill` endpoints, plus unlabeled and combined `prefill-decode` / `encode-prefill-decode` endpoints when `addEstimatedOutputTokens` is `false`; `decode`, `encode`, and unrecognized roles are never anchored. In disaggregated setups with `addEstimatedOutputTokens: false`, decode pods must carry `llm-d.ai/role: decode` so they are not treated as unlabeled and anchored to a prefill-only gauge. Because an engine gauge counts work from every EPP replica, anchored `Tokens` reflects the whole engine backlog even when `syncCrossReplicaState` is `false` (do not divide token concurrency limits per replica when anchoring is active). `sample.ScrapeTime` is stamped when metrics extraction runs, or, for a scrape shared between endpoints (`sharedScrapeTTL`), when its fetch finished, so dispatches while a scrape is in flight may be retired until the next fresh scrape; the `inflight_tokens` Prometheus gauge and `/debug/plugins/state` (`DumpState`) continue reporting raw local router-tracked counters.
 - **KV Cache Growth**: With `kvGrowthMaxOutputTokens` set, `KVGrowthTokens` is the most KV cache tokens the requests running on an endpoint will need beyond what they hold, if every sequence decodes to its output limit and every request frees its tokens when it ends. After `t` more tokens per sequence the need is `t` times the sequences still running, minus the tokens held by the requests that have ended; it is largest just before a request ends. A request holds the uncached part of its prompt and the tokens it has generated. Its output limit is its own `max_tokens` (or the API's equivalent field) when that is lower than `kvGrowthMaxOutputTokens`, and it generates one sequence for each choice (`n`) of each prompt. `n` is read from OpenAI-compatible requests and from vLLM `/inference/v1/generate`, and the prompt count from `/v1/completions`; an SGLang `/generate` or gRPC request counts as one sequence. The tokens generated are the completion tokens a response chunk reports, or the stream events counted so far when it reports none, so a non-streaming request counts as having generated nothing until it ends. A request at its output limit is taken to keep its tokens. Only the endpoint of the primary profile is charged, unless its role is `prefill` or `encode-prefill`, and embeddings requests are not charged. The value is recomputed when a request starts or ends on the endpoint, and otherwise at most every 100 ms. Summed across EPP replicas it is an upper bound, because each replica reports the peak of its own requests and the peaks can fall at different times; a replica without `kvGrowthMaxOutputTokens` keeps it at zero. The `utilization-detector` adds it to the scraped KV cache usage (see [Projected KV cache growth](../../../flowcontrol/saturationdetector/utilization/README.md)); `/debug/plugins/state` shows it per endpoint.
 
 The producer hooks three lifecycle phases:
@@ -46,6 +46,7 @@ Endpoint departure events (pod removed from the pool) are handled via the `Endpo
 | `engineLoadAttributeKey` | `string` | No | _(none)_ | Optional `core-metrics-extractor` custom metric `attributeKey` carrying engine-reported pending prompt token load. When fresh within `engineLoadMaxAge`, finite, and non-negative, anchors `InFlightLoad.Tokens` on eligible endpoints to `round(sample.Value) + postScrapeLocalTokens`; falls back to router-tracked tokens otherwise. |
 | `kvGrowthMaxOutputTokens` | `int` | No | _(none)_ | Output length per sequence assumed for a request that sets no lower limit of its own. Setting it enables `KVGrowthTokens`. Must be non-negative; `0` disables it. |
 | `engineLoadMaxAge` | `duration` | No | `2s` (when key is set) | Maximum age of `engineLoadAttributeKey`'s `CustomScalarSample` before falling back to router-tracked tokens (e.g. `"2s"`). Must be positive and requires `engineLoadAttributeKey`. |
+| `ttftPredictionMetrics.peakPrefillThroughput` | `float` | No | _(unset: off)_ | Enables TTFT prediction and cached-token check metrics using this prefill throughput `R` in tokens/s. Must be finite and `> 0`. Match `prefix-cache-affinity-filter`'s `peakPrefillThroughput` to measure the estimate that filter acts on. |
 
 When `addEstimatedOutputTokens` is true, a text request's estimated output is determined
 by the output-length bucket published by the `outlen-bucket` plugin:
@@ -56,9 +57,22 @@ by the output-length bucket published by the `outlen-bucket` plugin:
 | `SHORT` (tool-call JSON) | 100 |
 | `UNKNOWN` (no reliable signal) | running average of the completion tokens of finished UNKNOWN requests, weighted toward roughly the last 100 (1 000 until the first one) |
 
-For text requests, the estimate is then bounded by the client-requested cap
-(`max_output_tokens` / `max_tokens`) and `maxEstimatedOutputTokens`. The UNKNOWN
-average is kept within [100, 4 096], so SHORT <= UNKNOWN <= LONG.
+For text requests, a positive client cap limits the estimate per completion.
+For OpenAI Chat Completions, the producer counts the prompt once and
+multiplies the per-completion estimate by `n`. The operator setting
+`maxEstimatedOutputTokens` limits the total estimated output per request.
+
+To bound the load attributed to a single request, the estimator uses at most
+16,384 choices, the default value of vLLM's `VLLM_MAX_N_SEQUENCES`. This
+local limit applies only to estimation. The router forwards the original `n`.
+If the engine accepts more choices, the estimate can undercount output work
+above this limit.
+
+For naturally completed UNKNOWN chat requests, the producer divides the
+final aggregate `usage.completion_tokens` by the requested `n` to obtain
+one sample per request. Intermediate streaming usage does not train the
+average. The UNKNOWN estimate stays within [100, 4 096] per completion.
+
 Image requests are estimated as diffusion work (`num_inference_steps` x output
 pixels x `n`, in token-equivalent units); they are not read from the bucket and
 are not bounded by these caps. Layered image requests denoise `layers + 1`
@@ -77,6 +91,33 @@ as text-only, although vLLM-Omni defaults it to include audio. The scale assumes
 includes them would charge the frames twice.
 When the `outlen-bucket` plugin is not enabled, every request reads as UNKNOWN and the producer
 logs a one-time warning.
+
+### TTFT prediction metrics
+
+`ttftPredictionMetrics` measures how accurately in-flight token TTFT estimates predict observed time to first token. It records metrics only and changes no counters or routing decisions.
+
+At `PreRequest` for the primary profile's target endpoint, the producer records:
+- `T`: the endpoint's in-flight tokens before adding this request;
+- `u`: the request's uncached prompt tokens on that endpoint (excluding estimated output tokens);
+- prompt length and dispatch timestamp.
+
+On the first chunk of a streamed response, the producer observes TTFT once and compares it against `inflight` (`T / R`) and `inflight_plus_request` (`(T + u) / R`). Single-chunk responses (`EndOfStream` on the first chunk) are skipped because non-streaming latency includes decode.
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `llm_d_epp_ttft_prediction_observed_seconds` | `producer_name` | Observed TTFT |
+| `llm_d_epp_ttft_prediction_predicted_seconds` | `producer_name`, `estimator` | Predicted TTFT |
+| `llm_d_epp_ttft_prediction_ratio` | `producer_name`, `estimator`, `prompt_bucket` | Observed / predicted (skipped when prediction is 0) |
+| `llm_d_epp_ttft_prediction_error_seconds` | `producer_name`, `estimator`, `prompt_bucket` | Observed minus predicted |
+
+`prompt_bucket` is one of `lt512`, `512-2k`, `2k-8k`, `8k-32k`, `ge32k`. At log verbosity `DEBUG`, each observation is also logged as `ttft-prediction`.
+
+The same setting enables a cached-token check at response completion when `usage.prompt_tokens_details.cached_tokens` is present (for example, vLLM `--enable-prompt-tokens-details`):
+- `llm_d_epp_ttft_prediction_cached_check_{prompt,predicted,actual}_tokens_total`
+- `llm_d_epp_ttft_prediction_cached_check_requests_total` (`outcome` in `match` within 64 tokens, `over`, `under`)
+- `llm_d_epp_ttft_prediction_cached_fraction_error` (`(predicted - actual) / prompt_tokens`)
+
+Each check is also logged at `DEBUG` as `cached-tokens-check`.
 
 ---
 

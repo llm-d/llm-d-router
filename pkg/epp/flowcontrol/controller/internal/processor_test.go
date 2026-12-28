@@ -1527,10 +1527,27 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleEncodePrefillDecode}),
 				}
 
-				prefill, decode, interleaved := partitionEndpoints(endpoints)
-				assert.Len(t, prefill, 2, "prefill should contain RolePrefill and RoleEncodePrefill")
-				assert.Len(t, decode, 1, "decode should contain RoleDecode")
-				assert.Len(t, interleaved, 2, "interleaved should contain RolePrefillDecode and RoleEncodePrefillDecode")
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
+				assert.Equal(t, []fwkdl.Endpoint{endpoints[0], endpoints[1], endpoints[3], endpoints[4]}, prefill,
+					"prefill should contain RolePrefill, RoleEncodePrefill, RolePrefillDecode and RoleEncodePrefillDecode")
+				assert.Equal(t, []fwkdl.Endpoint{endpoints[2], endpoints[3], endpoints[4]}, decode,
+					"decode should contain RoleDecode, RolePrefillDecode and RoleEncodePrefillDecode")
+			})
+
+			t.Run("interleaved_endpoints_come_last_in_each_bucket", func(t *testing.T) {
+				t.Parallel()
+				endpoints := []fwkdl.Endpoint{
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RolePrefillDecode}),
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RolePrefill}),
+					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleDecode}),
+				}
+
+				// A detector that adds float64 ratios in slice order depends on this order.
+				// utilization-detector at queue depth threshold 5 reports 1.0 for depths 3, 7, 7, 3
+				// and 0.9999999999999999 for 3, 3, 7, 7.
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
+				assert.Equal(t, []fwkdl.Endpoint{endpoints[1], endpoints[0]}, prefill)
+				assert.Equal(t, []fwkdl.Endpoint{endpoints[2], endpoints[0]}, decode)
 			})
 
 			t.Run("should default unlabeled endpoints to decode", func(t *testing.T) {
@@ -1542,10 +1559,9 @@ func TestProcessor(t *testing.T) {
 					fwkdl.NewEndpoint(nil, nil),                       // nil metadata gets defaulted by NewEndpoint
 				}
 
-				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
 				assert.Empty(t, prefill)
 				assert.Len(t, decode, 4, "all unlabeled endpoints should land in decode")
-				assert.Empty(t, interleaved)
 			})
 
 			t.Run("should exclude unrecognized role from all buckets", func(t *testing.T) {
@@ -1556,10 +1572,9 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: ""}),
 				}
 
-				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
 				assert.Empty(t, prefill)
 				assert.Empty(t, decode)
-				assert.Empty(t, interleaved)
 			})
 
 			t.Run("should exclude encode-only endpoints from all buckets", func(t *testing.T) {
@@ -1568,10 +1583,9 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RoleEncode}),
 				}
 
-				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
 				assert.Empty(t, prefill)
 				assert.Empty(t, decode)
-				assert.Empty(t, interleaved)
 			})
 
 			t.Run("should skip nil endpoints", func(t *testing.T) {
@@ -1581,18 +1595,16 @@ func TestProcessor(t *testing.T) {
 					makeEndpoint(map[string]string{bylabel.RoleLabel: bylabel.RolePrefill}),
 				}
 
-				prefill, decode, interleaved := partitionEndpoints(endpoints)
+				prefill, decode := new(Processor).partitionEndpoints(endpoints)
 				assert.Len(t, prefill, 1)
 				assert.Empty(t, decode)
-				assert.Empty(t, interleaved)
 			})
 
 			t.Run("should return empty slices for empty input", func(t *testing.T) {
 				t.Parallel()
-				prefill, decode, interleaved := partitionEndpoints(nil)
+				prefill, decode := new(Processor).partitionEndpoints(nil)
 				assert.Empty(t, prefill)
 				assert.Empty(t, decode)
-				assert.Empty(t, interleaved)
 			})
 		})
 

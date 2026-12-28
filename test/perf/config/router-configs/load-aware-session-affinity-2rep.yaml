@@ -9,6 +9,7 @@ router:
 
   epp:
     replicas: 2
+    haMode: all-active
     image:
       registry: ghcr.io/llm-d
       repository: llm-d-router-endpoint-picker
@@ -18,7 +19,6 @@ router:
       v: 4
       enable-pprof: "true"
       tracing: "false"
-      ha-enable-leader-election: "false"
       allow-experimental-plugins: "true"
     pluginsConfigFile: "optimized-baseline-plugins.yaml"
     pluginsCustomConfig:

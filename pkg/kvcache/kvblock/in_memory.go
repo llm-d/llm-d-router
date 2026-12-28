@@ -708,7 +708,8 @@ func (m *InMemoryIndex) removeIfEmptyLocked(requestKey BlockHash, cause promethe
 	return true
 }
 
-// Clear removes every entry for the pod from the index, across all device tiers.
+// Clear removes the pod's entries on deviceTiers, or on every device tier when
+// none is given.
 // O(N) over the index for a pod it has held, and O(1) for a pod it never held,
 // such as one whose first snapshot is about to load. It removes the request keys
 // it empties under one m.mu hold per chunk of keys, re-checking each key's
@@ -720,7 +721,7 @@ func (m *InMemoryIndex) removeIfEmptyLocked(requestKey BlockHash, cause promethe
 // untouched: it is LRU-bounded, self-heals when the pod re-Adds the same prefixes,
 // and any stale mapping resolves to an emptied request key that correctly breaks
 // the prefix chain in Lookup.
-func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
+func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Clear")
 
 	start := time.Now()
@@ -741,7 +742,9 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 			continue
 		}
 
-		matched := podCache.matching(podIdentifier)
+		matched := slices.DeleteFunc(podCache.matching(podIdentifier), func(e PodEntry) bool {
+			return !e.onTiers(deviceTiers)
+		})
 		if len(matched) == 0 {
 			continue
 		}
@@ -765,7 +768,7 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 
 	metrics.IndexClearDuration.Observe(time.Since(start).Seconds())
 	m.reportResidency()
-	traceLogger.Info("cleared pod from index", "pod", podIdentifier)
+	traceLogger.Info("cleared pod from index", "pod", podIdentifier, "deviceTiers", deviceTiers)
 	return nil
 }
 

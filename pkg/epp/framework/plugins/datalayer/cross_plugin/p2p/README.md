@@ -44,6 +44,33 @@ dataLayer:
     syncInterval: 20ms
 ```
 
+Optional TLS configuration under `p2p-syncer` `parameters`:
+
+```yaml
+  - type: p2p-syncer
+    name: p2p
+    parameters:
+      port: "9005"
+      stateTTL: 2s
+      refreshInterval: 100ms
+      tls:
+        certPath: /etc/p2p-tls/tls.crt
+        keyPath: /etc/p2p-tls/tls.key
+        caCertPath: /etc/p2p-tls/ca.crt
+        mtls: true
+        spiffeTrustDomain: cluster.local
+        clusterDomain: cluster.local
+        minVersion: VersionTLS12
+        namespace: my-namespace
+```
+
+Helm's `router.epp.crossReplica` block does not expose `tls` and rejects a
+manual `p2p-syncer` definition alongside the generated one. To enable TLS with
+Helm, keep `router.epp.crossReplica.enabled: false` and define both
+`p2p-syncer` and `k8s-peer-discovery` manually in `router.epp.pluginsConfig` or
+`router.epp.pluginsCustomConfig` with
+`router.epp.flags.allow-experimental-plugins: true`.
+
 Parameters:
 
 - `port`: TCP port this EPP listens on for peer state. Required. It must match
@@ -52,7 +79,7 @@ Parameters:
   unless the peer deletes it or `maxEntriesPerKey` evicts it. The default is
   `2s`. For each state key, the receiver uses the larger of `stateTTL` and its
   local `CrossReplicaSpec.StateTTL`. This is the key's TTL.
-- `refreshInterval`: Longest time between two sends of an unchanged value.
+- `refreshInterval`: Time until an unchanged value is due for refresh.
   Defaults to `100ms` and must be shorter than `stateTTL`.
 - `acceptAnyAddress`: Accept connections from addresses outside the peer set.
   Defaults to `false`. Set it on every replica when the listener sees another
@@ -78,18 +105,70 @@ Parameters:
   deleted. A key at the limit evicts old snapshot values but ignores new
   sequenced windows; see [State Model](#state-model). An evicted band counts as
   no peer demand, which can end the holdback of lower-priority requests early.
+- `tls`: Optional TLS and mTLS settings for peer connections. When omitted,
+  connections use plaintext TCP. The EPP rejects `tls` with
+  [`dns-peer-discovery`](../../../../../../../docs/peer-discovery.md#in-tree-plugin-dns-peer-discovery),
+  which does not report the namespace and name of a peer Pod.
+  - `certPath`: Absolute path to the PEM leaf certificate chain. Required when
+    `tls` is set. Hot-reloaded with `certwatcher` after the listener opens.
+  - `keyPath`: Absolute path to the PEM private key matching `certPath`.
+    Required when `tls` is set. Hot-reloaded with `certwatcher` after the
+    listener opens.
+  - `caCertPath`: Absolute path to the PEM CA bundle used to verify peer
+    certificates. Required when `tls` is set. Loaded once at startup; changing
+    the CA bundle requires restarting EPP (`certwatcher` reloads only `certPath`
+    and `keyPath`).
+  - `mtls`: When `true`, require and verify client certificates and bind each
+    inbound stream to the authenticated peer identity on both `v1`
+    (`env.Replica`/`env.Pod`) and `v2` (`Hello.replica_id`/`Hello.pod_name`)
+    streams. The replica ID must be `<pod>-<uuid>`, match the pod name and
+    authenticated peer pod identity, and remain fixed for the stream (on `v2`,
+    subsequent `Heartbeat`, `Snapshot`, `Sequence`, and `Leaving` frames use the
+    verified `Hello` identity and later `Hello` frames are ignored). Defaults to
+    `false`.
+  - `spiffeTrustDomain`: Exact SPIFFE trust domain required whenever a local
+    or peer certificate carries a SPIFFE URI SAN. Accepted SPIFFE paths are
+    `/ns/<namespace>/pod/<pod>` and `/ns/<namespace>/sa/<sa>/pod/<pod>`.
+    Workload-only `/ns/<namespace>/sa/<sa>` identities are rejected.
+  - `clusterDomain`: Kubernetes cluster domain used for DNS SAN fallback when
+    no SPIFFE URI SAN is present. Defaults to `cluster.local`. Accepted DNS
+    forms are `<pod>.<namespace>.pod.<clusterDomain>` and
+    `<pod>.<service>.<namespace>.svc.<clusterDomain>`. Wildcards and shared
+    service names are not accepted as pod identities.
+  - `minVersion`: Minimum TLS version (`VersionTLS12` or `VersionTLS13`).
+    Defaults to `VersionTLS12`. Versions below TLS 1.2 are rejected.
+  - `namespace`: Expected namespace for peer identities. Defaults to `NAMESPACE`
+    when set, or to the local certificate's namespace when both `tls.namespace`
+    and `NAMESPACE` are empty; fails startup if both are set and differ.
+
+`p2p-syncer` resolves the local pod identity from `POD_NAME` when set and
+falls back to the OS hostname otherwise (matching `k8s-peer-discovery`). When
+`tls` is configured, because `p2p-syncer` uses the same certificate for
+inbound and outbound connections, an mTLS leaf certificate with restricted
+Extended Key Usage (EKU) must allow both server authentication and client
+authentication. Local certificate identity (and namespace when set) is validated
+at startup for both TLS-only and mTLS modes, and `Start` rejects a local pod
+identity that does not match the certificate pod identity before opening the
+listener. When `mtls: true`, `Start` also requires the local pod identity to
+be a valid DNS-1123 label. SPIFFE URI SANs take precedence over DNS
+SANs with no fallback to DNS if a SPIFFE URI SAN is present and invalid or
+mismatched. IP SANs are ignored. Certificate verification rejects untrusted
+chains, wrong identities, and wildcard identities on both initial and resumed
+TLS sessions. `acceptAnyAddress: true` disables the discovery IP check even when
+`mtls: true`; certificate verification validates peer identity against the CA
+and namespace rather than discovery membership, and mTLS still enforces replica
+identity binding. When `acceptAnyAddress: true` and `mtls: false`, startup
+logs an informational message noting that inbound peer identity is not bound to
+a client certificate.
 
 ### Publisher timing
 
 Publisher settings are configured under `dataLayer.crossReplica`, as for any
 syncer. The plugin supports batching, so the publisher calls it once per
 contributor per `syncInterval` tick with the live endpoint set. Each call reads
-every endpoint's local value and sends one message per peer with the values
-whose encoding changed since they were last sent, plus those last sent
-`refreshInterval` or longer ago. A tick with no changes sends nothing, so `syncInterval` can be much
-shorter than with a store-backed syncer: a peer sees a change one `syncInterval`
-plus one network hop after it happens. Sending never waits on a peer, and
-`publishTimeout` is not used.
+every endpoint's local value and queues changes and values due for refresh
+after `refreshInterval`. Backlogs can delay delivery. Publishing never waits on
+a peer, and `publishTimeout` is unused.
 
 A replica with nothing to send for `refreshInterval` sends an empty message so
 its peers can tell it is reachable.
@@ -193,7 +272,7 @@ survive reconnect while the link queue has room.
 
 An EPP keeps a peer's value
 only for an endpoint it has sent itself under the same state key. A value that
-arrives before that is dropped, and the peer sends it again within
+arrives before that is dropped and becomes eligible for refresh after
 `refreshInterval`. An EPP tracks up to 64 peers. When all slots are full, it
 drops messages from other peers. A silent peer releases its slot after
 `stateTTL` and the expiry of its last retained value.
@@ -210,14 +289,32 @@ Each EPP serves one gRPC listener on `port` and keeps one client connection
 and one stream per discovered peer. On `v1`, the peer never replies. On `v2`,
 the peer replies with `HelloAck` to negotiate capabilities and frame size. It
 also sends `RepairRequest` frames on the same stream when a sequenced window
-has a gap. The sender writes repair pages directly to the stream. It sends at
-most 4 queued live frames between pending repair pages, so continuous live
-traffic cannot starve repairs. A
-peer that stops reading its stream blocks only the link to that peer. The link
-queues at most 256 messages or 8 MiB on `v1` (8.5 MiB on `v2`) and drops new
-ones beyond that. Snapshot values are resent within `refreshInterval` of the
-link draining. For sequenced windows, the next marker exposes a dropped page
-and the peer requests a repair.
+has a gap. A stalled peer holds one scheduled frame. A `v1` link drops new
+messages beyond 256 messages or 8 MiB.
+
+Idle `v2` links share a publication that fits in one frame. A busy link
+coalesces live updates by `(stateKey, endpointID)` in separate priority and
+bulk queues, retaining unsent generations. These entries reference published
+values and do not count toward the 8.5 MiB `q.bytes` limit. That limit covers
+only `q.ch` and the single scheduled or in-flight frame. Bulk traffic leaves
+room for one full priority frame. A separate limit bounds pending deletes to
+256 batches and 8.5 MiB of encoded data per link. Each batch keeps its
+slot and byte charge until the last fragment succeeds. The writer sizes
+each fragment for its peer and resumes at the first unsent ID after reconnect.
+A rejected batch or an ID too large for its peer is counted and logged at
+a limited rate. Missed removals expire under the key's TTL.
+
+Load updates, metric scrapes (`scrape:`), priority-band demand and snapshots,
+and deletes take priority over bulk transfers and repairs. Sustained priority
+traffic on a slow link can defer both until the priority queue drains.
+Each link tracks up to 256 repair ranges including the active window. Only the
+first window in FIFO order (`t.queue[0]`) is promoted. Waiting live bulk
+traffic gets a turn between repair pages and can send up to four frames
+(`maxLiveFramesPerRepair`) before a pending repair page.
+
+Each publisher shares 1,600,000 bulk bytes per 50 ms (32 MB/s) across links. Sequence pages
+target 64 KiB unless a single element needs more. Allow enough `stateTTL` for
+reconnection and recovery. One 50 MB join needs about 1.6 s at full budget.
 
 A `v1` message is at most 1 MiB, and a `v2` message is at most 1 MiB plus
 64 KiB for protobuf framing headroom. `SetBatch` splits the values it sends
@@ -244,12 +341,11 @@ the peer set; a new connection from that replica is refused.
 
 The peer set comes from peer discovery and is read every 50 ms:
 
-- A new peer gets a link. When a link's stream opens, the link first sends that
-  peer every snapshot value last sent under each state key, skipping values as
-  old as the key's TTL, and only then its queue. A sequenced `v2` link gets one
-  batch of markers in place of its sequenced keys' snapshots. Messages queued
-  while the stream was down are dropped, except Deletes, which go first. Other
-  peers get nothing extra.
+- A new peer gets a link. When the stream opens, queued deletes go first.
+  The link replays snapshots younger than each key's TTL. A sequenced `v2`
+  link gets markers in place of its sequenced keys' snapshots. The `v2`
+  scheduler lets live priority updates precede remaining bulk replay pages.
+  Other peers get nothing extra.
 - A peer that leaves the peer set loses its link. A replica can still send
   updates while it drains after SIGTERM, on connections already accepted. It
   cannot open a new connection, so a replica that starts during the drain, or
@@ -258,8 +354,7 @@ The peer set comes from peer discovery and is read every 50 ms:
   each open `v2` stream. The receiver removes that replica's values across all
   state keys and frees its peer slot immediately. On `v1`, or if the receiver
   misses or ignores `Leaving`, each value expires independently.
-- A lost connection is redialed with backoff of at most 1 s, so a restarted
-  peer on the same address gets every value within about a second.
+- A lost connection is redialed with backoff of at most 1 s.
 - A connection on which the peer acknowledges nothing for 15 s, 10 s of
   keepalive time plus 5 s of timeout, is closed and redialed. This replaces a
   connection that stopped delivering after a network partition.
@@ -274,8 +369,9 @@ message are each logged at most once every 30 s.
 
 Periodic endpoint synchronization provides peer-aware scheduling state. It is
 eventually consistent: two EPP replicas can make scheduling or admission
-decisions before either observes the other's latest work. The window is one
-`syncInterval` plus one network hop.
+decisions before either observes the other's latest work. Propagation depends
+on `syncInterval`, queued work and network delay. On `v2` links, bulk updates
+also wait for the publisher's shared byte budget.
 
 This synchronization does not implement an atomic cluster-wide admission quota.
 
@@ -290,16 +386,20 @@ when one process handles every request of a logical request.
 
 The plugin needs no server. Every EPP replica must be able to reach every other
 replica's `port` over TCP, and the replicas must be in the peer set of the
-discovery plugin. Connections use unencrypted TCP with no authentication, so
-`port` should be reachable only from EPP pods, for example through a
-NetworkPolicy. The source address check stops a pod outside the peer set from
-opening a connection. A replica inside the peer set, a former peer on a
-connection it opened while in the set, or a pod that can send from a peer's
-address can still hold every connection, take the place of peer replicas, and
-send values for this EPP's endpoints. With `acceptAnyAddress` set, any pod that
-can reach `port` can, and network isolation is the only control. Unless
-`acceptAnyAddress` is set, the listener refuses every source that is not a
-peer's IP, so do not point probes or debugging clients at `port`.
+discovery plugin. Connections use unencrypted TCP with no authentication unless `tls` is
+configured, so `port` should be reachable only from EPP pods, for example
+through a NetworkPolicy. With `tls.mtls: true`, peer connections are
+authenticated by SPIFFE URI SAN (preferred) or Kubernetes pod DNS SAN fallback,
+and inbound `v1` and `v2` streams are bound to the authenticated pod identity
+and replica ID. Without `tls.mtls`, the source address check stops a pod outside
+the peer set from opening a connection, while a replica inside the peer set, a
+former peer on a connection it opened while in the set, or a pod that can send
+from a peer's address can still hold every connection, take the place of peer
+replicas, and send values for this EPP's endpoints. With `acceptAnyAddress` set
+and `tls.mtls` false, any pod that can reach `port` can, and network isolation
+is the only control. Unless `acceptAnyAddress` is set, the listener refuses
+every source that is not a peer's IP, so do not point probes or debugging
+clients at `port`.
 
 The plugin binds `port` when the EPP starts, even when only
 `flowControl.crossReplica` names it or no data-layer plugin contributes state.
@@ -310,12 +410,12 @@ when the peer listens. Before the first message from a peer an EPP counts local
 state only for it.
 
 During a partition each side drops unreachable peers' values as their TTLs
-expire. After a partition longer than 15 s, values return within about a
-second of the network healing. After a shorter one they return when TCP
-retransmits on the open connection, which can take several seconds.
+expire. Recovery depends on TCP retransmission or reconnection and the
+amount of state to replay.
 
 ## Related Documentation
 
 - [Plugins Index](../../../README.md)
 - [Peer Discovery](../../../../../../../docs/peer-discovery.md)
+- [Traffic, drop and link metrics](../../../../../../../docs/metrics.md#p2p-syncer-traffic-drops-and-links)
 - [Sequenced lag and repair metrics](../../../../../../../docs/metrics.md#p2p-syncer-v2-sequenced-lag-and-repair)

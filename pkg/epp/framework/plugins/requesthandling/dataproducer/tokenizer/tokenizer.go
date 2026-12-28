@@ -555,8 +555,8 @@ func (p *Plugin) ProduceTimeout() time.Duration {
 // stores it on the body. Skips when one is already present, when the vllm
 // backend receives an in-process PromptTokens on ctx (for example from the
 // Coordinator render step), or when the request carries prompt token IDs of its
-// own (see clientPromptTokenIDs); errors propagate to the Director, which logs
-// and continues.
+// own (see expandedGeneratePrompt and clientPromptTokenIDs); errors propagate to
+// the Director, which logs and continues.
 //
 // The tokenize span opens below the skip paths, so it is emitted only when the
 // backend is invoked.
@@ -595,6 +595,10 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 			}
 			return nil
 		}
+	}
+	if tp := expandedGeneratePrompt(ctx, request); tp != nil {
+		request.Body.TokenizedRequest = tp
+		return nil
 	}
 	arrays, ignored := clientPromptTokenIDs(request.Body)
 	if arrays != nil {
