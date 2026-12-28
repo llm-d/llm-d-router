@@ -184,10 +184,10 @@ func TestBigramStoreValidationAndFormatLifecycle(t *testing.T) {
 	format, ok := pool.CacheFormats().Get("pod")
 	require.True(t, ok)
 	require.Equal(t, kvblock.CacheFormat{Bigram: true, BlockSize: 2}, format)
-	pool.clearPod(t.Context(), "pod", false)
+	require.NoError(t, pool.clearPod(t.Context(), "pod", false))
 	_, ok = pool.CacheFormats().Get("pod")
 	require.True(t, ok)
-	pool.clearPod(t.Context(), "pod", true)
+	require.NoError(t, pool.clearPod(t.Context(), "pod", true))
 	_, ok = pool.CacheFormats().Get("pod")
 	require.False(t, ok)
 }

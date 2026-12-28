@@ -404,17 +404,22 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 		}
 		if err := invoke(func() error { return c.ProcessEvents(ctx, source, batch) }); err != nil {
 			log.FromContext(ctx).Error(err, "KV event consumer failed", "consumer", c.owner, "endpoint", source.Endpoint)
+			// The consumer still holds every other block, so it is reset only when
+			// a snapshot is there to replace them.
+			if errors.Is(err, events.ErrIndexWrite) {
+				s.awaitResync(source.Endpoint, i)
+				continue
+			}
 			if resetErr := invoke(func() error { return c.Reset(ctx, source) }); resetErr != nil {
 				log.FromContext(ctx).Error(resetErr, "KV event consumer reset failed", "consumer", c.owner, "endpoint", source.Endpoint)
 			}
 			// The stream is continuous, so the subscriber sees no gap; the
 			// reset consumer gets its state back from a rebuild of the endpoint.
 			// It leaves a running resync, whose earlier batches it dropped.
+			s.awaitResync(source.Endpoint, i)
 			state = s.resyncState(source.Endpoint, true)
 			delete(state.active, i)
 			delete(state.skipThrough, i)
-			state.pending[i] = true
-			s.subscribers.RequestResync(source.Endpoint)
 		}
 	}
 	return nil
@@ -423,6 +428,8 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 // Reset resets every consumer of the endpoint. A resync reset resets the
 // consumers that requested the resync and starts delivering the rebuild to
 // them.
+// A consumer that fails to reset still receives the rebuild, and another resync
+// is requested because it can keep entries the rebuild does not name.
 func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -445,9 +452,19 @@ func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 		}
 		if err := invoke(func() error { return c.Reset(ctx, source) }); err != nil {
 			errs = append(errs, fmt.Errorf("reset %s: %w", c.owner, err))
+			if !source.Retired {
+				s.awaitResync(source.Endpoint, i)
+			}
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// awaitResync requests a resync of the endpoint that resets and rebuilds
+// consumer i.
+func (s *Source) awaitResync(endpoint string, i int) {
+	s.resyncState(endpoint, true).pending[i] = true
+	s.subscribers.RequestResync(endpoint)
 }
 
 // resyncState returns the endpoint's resync state, creating it when create
