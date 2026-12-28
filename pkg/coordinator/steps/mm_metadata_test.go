@@ -107,7 +107,7 @@ func (e *ecServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ec_transfer_params": map[string]any{}})
 			return
 		}
-		desc := map[string]any{"peer_port": 1}
+		desc := map[string]any{"peer_host": "10.0.0.1", "peer_port": 1}
 		if md := e.metadata(hash); md != nil {
 			desc["metadata"] = md
 		}

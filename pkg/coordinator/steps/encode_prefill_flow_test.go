@@ -37,7 +37,7 @@ import (
 
 // testECParams is the ec_transfer_params payload a fake encoder reports for one
 // media item.
-var testECParams = map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}
+var testECParams = map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}
 
 // encodeSubRequestHash returns the modality and hash one generate-format encode
 // fanout sub-request carries. A sub-request covers exactly one entry, so

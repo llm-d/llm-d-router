@@ -522,8 +522,8 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 				TokenIDs:          fullTokens,
 				MultimodalEntries: entriesWithMeta,
 				ECTransferParams: []map[string]any{
-					{"img-hash-1": map[string]any{"addr": "ec-1"}},
-					{"img-hash-2": map[string]any{"addr": "ec-2"}},
+					{"img-hash-1": map[string]any{"peer_host": "ec-1"}},
+					{"img-hash-2": map[string]any{"peer_host": "ec-2"}},
 				},
 			}
 			require.NoError(t, step.Execute(context.Background(), reqCtx))

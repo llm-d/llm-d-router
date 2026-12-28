@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
@@ -55,6 +56,7 @@ func (nixlEC) PreparePrefillECParams(ctx context.Context, reqCtx *pipeline.Reque
 		return make(map[string]any), nil
 	}
 	params := make(map[string]any, len(reqCtx.ECTransferParams))
+	dropped := 0
 	for _, entry := range reqCtx.ECTransferParams {
 		for k, v := range entry {
 			if k == "" {
@@ -69,10 +71,19 @@ func (nixlEC) PreparePrefillECParams(ctx context.Context, reqCtx *pipeline.Reque
 					"mmHash", k)
 				continue
 			}
-			desc, ok := v.(map[string]any)
-			if !ok || len(desc) == 0 {
-				logger.Info("dropping ec_transfer_params entry with unusable descriptor",
+			if _, ok := v.(map[string]any); !ok {
+				logger.Info("dropping ec_transfer_params entry with non-object descriptor",
 					"mmHash", k, "type", fmt.Sprintf("%T", v))
+				continue
+			}
+			// Drop entries without a usable descriptor before the duplicate
+			// check so an unavailable entry cannot conflict with a usable
+			// descriptor for the same hash.
+			desc, ok := reqcommon.NIXLECDescriptor(entry, k)
+			if !ok {
+				dropped++
+				logger.V(logutil.DEBUG).Info("dropping ec_transfer_params entry without a valid peer_host",
+					"mmHash", k)
 				continue
 			}
 			copied := copyDescriptor(desc)
@@ -88,6 +99,10 @@ func (nixlEC) PreparePrefillECParams(ctx context.Context, reqCtx *pipeline.Reque
 			}
 			params[k] = copied
 		}
+	}
+	if dropped > 0 {
+		logger.V(logutil.DEFAULT).Info("dropped ec_transfer_params entries without a valid peer_host",
+			"dropped", dropped, "usable", len(params))
 	}
 	logger.V(logutil.TRACE).Info("preparing prefill ec params", "entries", len(params))
 	return params, nil

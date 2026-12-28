@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -1221,8 +1220,16 @@ func (s *Server) handleECNIXLVLLMGRPC(
 			paramsMu.Lock()
 			defer paramsMu.Unlock()
 			// For repeated features.identifier values, any encoder that
-			// encoded the item can serve the pull.
-			maps.Copy(params, outcome.ecTransferParams)
+			// reports a usable descriptor can serve the pull.
+			for key := range outcome.ecTransferParams {
+				desc, ok := reqcommon.NIXLECDescriptor(outcome.ecTransferParams, key)
+				if !ok {
+					logger.V(logging.DEBUG).Info("dropping unusable ec_transfer_params entry",
+						"requestID", requestID)
+					continue
+				}
+				params[key] = desc
+			}
 			return nil
 		}
 		encodeStart := time.Now()
@@ -1263,7 +1270,7 @@ func (s *Server) handleECNIXLVLLMGRPC(
 		case len(params) > 0:
 			p2p.ecParams = params
 		default:
-			logger.Info("warning: no gRPC encoder response carried ec_transfer_params, forwarding without it",
+			logger.Info("warning: no gRPC encoder response carried a usable EC-NIXL descriptor; forwarding request without ec_transfer_params",
 				"requestID", requestID, "items", len(plan.items))
 		}
 	}

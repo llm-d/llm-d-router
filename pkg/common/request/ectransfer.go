@@ -28,3 +28,18 @@ func ECDescriptor(params map[string]any, key string) (desc map[string]any, ok bo
 	}
 	return desc, true
 }
+
+// NIXLECDescriptor returns the ec-nixl descriptor for key in
+// ec_transfer_params. ok is false when ECDescriptor finds no descriptor, or
+// when the descriptor's peer_host is missing, empty, or not a string. vLLM
+// omits peer_host when the encoder cannot serve the encoding.
+func NIXLECDescriptor(params map[string]any, key string) (desc map[string]any, ok bool) {
+	desc, ok = ECDescriptor(params, key)
+	if !ok {
+		return nil, false
+	}
+	if host, _ := desc[FieldECDescriptorPeerHost].(string); host == "" {
+		return nil, false
+	}
+	return desc, true
+}

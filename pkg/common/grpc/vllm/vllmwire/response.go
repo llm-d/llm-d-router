@@ -133,9 +133,10 @@ func (p *PreparedPrompt) LastTokenNeedsMedia() bool {
 	return false
 }
 
-// CoveredByECDescriptors reports whether ec_transfer_params carries a
+// CoveredByECDescriptors reports whether params carries a non-empty object
 // descriptor for every prepared media item under features.identifier, the key
-// the EC consumer reads. The consumer cannot encode an uncovered item from
+// the EC consumer reads. Callers must drop connector-specific unusable entries
+// before calling this method. The consumer cannot encode an uncovered item from
 // prepared media, which omits the encoder input.
 func (p *PreparedPrompt) CoveredByECDescriptors(params map[string]any) bool {
 	items, err := p.MediaItems()

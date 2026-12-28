@@ -101,7 +101,8 @@ const (
 	// pre-tokenized prompt token IDs.
 	FieldPromptTokenIDs       = "prompt_token_ids"
 	FieldECTransferParams     = "ec_transfer_params"
-	FieldECDescriptorMetadata = "metadata" // ec_transfer_params descriptor field: the item's placeholder metadata
+	FieldECDescriptorMetadata = "metadata"  // ec_transfer_params descriptor field: the item's placeholder metadata
+	FieldECDescriptorPeerHost = "peer_host" // ec-nixl descriptor field: the host that serves the encoding
 	FieldMaxTokens            = "max_tokens"
 	FieldMaxCompletionTokens  = "max_completion_tokens"
 	FieldMaxOutputTokens      = "max_output_tokens" // Used by Responses API

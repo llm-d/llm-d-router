@@ -267,9 +267,8 @@ func resolveFormat(workerFormat string, path string) reqcommon.APIType {
 // always present so vLLM's per-item merge (merge_mm_kwargs_items) can
 // reconstruct each entry from whichever side is non-null.
 //
-// The choice is per entry because a single encode sub-request can return no
-// descriptor for its image (nixlEC.MergeEncodeResponse logs a warning and
-// continues rather than failing the request): that entry has no EC path, so
+// The choice is per entry because a single encode sub-request can succeed
+// without a usable descriptor for its image: that entry has no EC path, so
 // its tensor data stays inline. vLLM's _require_ec_for_metadata_only is a
 // request-level check and does not catch partial coverage, so the coverage
 // reconciliation lives here.

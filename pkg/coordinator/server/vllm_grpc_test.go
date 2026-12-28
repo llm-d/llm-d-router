@@ -589,7 +589,7 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 
 			var ecOut *structpb.Struct
 			if ecName == ec.NIXL {
-				desc := map[string]any{"remote_host": "10.8.0.1", "remote_port": 6001}
+				desc := map[string]any{"peer_host": "10.8.0.1", "peer_port": 6001}
 				ecOut, err = structpb.NewStruct(map[string]any{"img-hash-1": desc, "img-hash-2": desc})
 				require.NoError(t, err)
 			}
@@ -1473,7 +1473,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 			}},
 		}
 		ecOut, err := structpb.NewStruct(map[string]any{
-			"mm-hash-1": map[string]any{"remote_host": "10.7.0.1", "remote_port": 7001},
+			"mm-hash-1": map[string]any{"peer_host": "10.7.0.1", "peer_port": 7001},
 		})
 		require.NoError(t, err)
 		kvOut, err := structpb.NewStruct(map[string]any{

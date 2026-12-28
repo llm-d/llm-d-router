@@ -73,8 +73,8 @@ func TestNIXL_MergeAndPrepare(t *testing.T) {
 		t.Fatalf("expected empty ec_transfer_params before encodes, got %v", got)
 	}
 
-	resp1 := map[string]any{"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}}
-	resp2 := map[string]any{"hash-b": map[string]any{"peer_port": 5502, "size_bytes": 1228800, "nixl_agent_metadata_b64": "QWdlbnQ..."}}
+	resp1 := map[string]any{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}}
+	resp2 := map[string]any{"hash-b": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5502, "size_bytes": 1228800, "nixl_agent_metadata_b64": "QWdlbnQ..."}}
 
 	c.MergeEncodeResponse(context.Background(), reqCtx, resp1)
 	c.MergeEncodeResponse(context.Background(), reqCtx, resp2)
@@ -84,8 +84,8 @@ func TestNIXL_MergeAndPrepare(t *testing.T) {
 	}
 
 	want := map[string]any{
-		"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."},
-		"hash-b": map[string]any{"peer_port": 5502, "size_bytes": 1228800, "nixl_agent_metadata_b64": "QWdlbnQ..."},
+		"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."},
+		"hash-b": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5502, "size_bytes": 1228800, "nixl_agent_metadata_b64": "QWdlbnQ..."},
 	}
 	got, err = c.PreparePrefillECParams(context.Background(), reqCtx)
 	if err != nil {
@@ -107,8 +107,8 @@ func TestNIXL_MergeAndPrepare_DuplicateHashes_Identical(t *testing.T) {
 	}
 	reqCtx := &pipeline.RequestContext{}
 
-	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_port": 5501, "nixl_agent_metadata_b64": "bml4..."}})
-	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_port": 5501, "nixl_agent_metadata_b64": "bml4..."}})
+	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501, "nixl_agent_metadata_b64": "bml4..."}})
+	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501, "nixl_agent_metadata_b64": "bml4..."}})
 
 	got, err := c.PreparePrefillECParams(context.Background(), reqCtx)
 	if err != nil {
@@ -131,8 +131,8 @@ func TestNIXL_MergeAndPrepare_DuplicateHashes_Conflict(t *testing.T) {
 	}
 	reqCtx := &pipeline.RequestContext{}
 
-	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_port": 5501}})
-	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_port": 5599}})
+	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501}})
+	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5599}})
 
 	got, err := c.PreparePrefillECParams(context.Background(), reqCtx)
 	if err == nil {
@@ -150,8 +150,8 @@ func TestNIXL_MergeEncodeResponse_MultiKeyResponse(t *testing.T) {
 	}
 	reqCtx := &pipeline.RequestContext{}
 	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{
-		"hash-a": map[string]any{"peer_port": 5501},
-		"hash-b": map[string]any{"peer_port": 5502},
+		"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501},
+		"hash-b": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5502},
 	})
 
 	got, err := c.PreparePrefillECParams(context.Background(), reqCtx)
@@ -195,8 +195,9 @@ func TestNIXL_MergeEncodeResponse_NilInnerValue(t *testing.T) {
 }
 
 // TestNIXL_PreparePrefillECParams_UnusableDescriptors verifies that empty hash
-// keys and descriptors that are not non-empty map[string]any values are dropped
-// rather than forwarded, while valid descriptors are preserved.
+// keys and descriptors that are not map[string]any values with a non-empty
+// string peer_host are dropped rather than forwarded, while valid descriptors
+// are preserved.
 func TestNIXL_PreparePrefillECParams_UnusableDescriptors(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -230,8 +231,33 @@ func TestNIXL_PreparePrefillECParams_UnusableDescriptors(t *testing.T) {
 		},
 		{
 			name:       "empty hash key",
-			encResp:    map[string]any{"": map[string]any{"peer_port": 5501}},
+			encResp:    map[string]any{"": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501}},
 			wantParams: map[string]any{},
+		},
+		{
+			name:       "missing_peer_host",
+			encResp:    map[string]any{"bad": map[string]any{"modality": "image", "item_indices": []any{0}, "metadata": map[string]any{}}},
+			wantParams: map[string]any{},
+		},
+		{
+			name:       "missing_peer_host_marked_unavailable",
+			encResp:    map[string]any{"bad": map[string]any{"modality": "image", "item_indices": []any{0}, "metadata": map[string]any{}, "unavailable": true}},
+			wantParams: map[string]any{},
+		},
+		{
+			name:       "empty_peer_host",
+			encResp:    map[string]any{"bad": map[string]any{"peer_host": "", "peer_port": 5501}},
+			wantParams: map[string]any{},
+		},
+		{
+			name:       "non_string_peer_host",
+			encResp:    map[string]any{"bad": map[string]any{"peer_host": 123, "peer_port": 5501}},
+			wantParams: map[string]any{},
+		},
+		{
+			name:       "peer_host_with_empty_metadata",
+			encResp:    map[string]any{"valid": map[string]any{"peer_host": "10.0.0.1", "metadata": map[string]any{}}},
+			wantParams: map[string]any{"valid": map[string]any{"peer_host": "10.0.0.1", "metadata": map[string]any{}}},
 		},
 		{
 			name: "unusable descriptors dropped while valid descriptor preserved",
@@ -241,17 +267,18 @@ func TestNIXL_PreparePrefillECParams_UnusableDescriptors(t *testing.T) {
 				"bad-str":   "garbage",
 				"bad-num":   42,
 				"bad-arr":   []any{},
-				"":          map[string]any{"peer_port": 5501},
-				"valid":     map[string]any{"peer_port": 5502, "size_bytes": 1024},
+				"":          map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501},
+				"valid":     map[string]any{"peer_host": "10.0.0.1", "peer_port": 5502, "size_bytes": 1024},
 			},
 			wantParams: map[string]any{
-				"valid": map[string]any{"peer_port": 5502, "size_bytes": 1024},
+				"valid": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5502, "size_bytes": 1024},
 			},
 		},
 		{
 			name: "valid descriptor with unusual nested values preserved",
 			encResp: map[string]any{
 				"valid-unusual": map[string]any{
+					"peer_host":    "10.0.0.1",
 					"nested_slice": []any{"a", 1},
 					"nested_nil":   nil,
 					"nested_empty": map[string]any{},
@@ -259,6 +286,7 @@ func TestNIXL_PreparePrefillECParams_UnusableDescriptors(t *testing.T) {
 			},
 			wantParams: map[string]any{
 				"valid-unusual": map[string]any{
+					"peer_host":    "10.0.0.1",
 					"nested_slice": []any{"a", 1},
 					"nested_nil":   nil,
 					"nested_empty": map[string]any{},
@@ -287,6 +315,41 @@ func TestNIXL_PreparePrefillECParams_UnusableDescriptors(t *testing.T) {
 	}
 }
 
+// TestNIXL_MergeAndPrepare_DuplicateHashes_Unavailable verifies that an entry
+// without peer_host does not conflict with the usable descriptor another
+// encoder response carries for the same mm_hash.
+func TestNIXL_MergeAndPrepare_DuplicateHashes_Unavailable(t *testing.T) {
+	usable := map[string]any{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501}}
+	unavailable := map[string]any{"hash-a": map[string]any{"modality": "image", "item_indices": []any{0}, "metadata": map[string]any{}}}
+	tests := []struct {
+		name      string
+		responses []map[string]any
+	}{
+		{name: "usable_then_unavailable", responses: []map[string]any{usable, unavailable}},
+		{name: "unavailable_then_usable", responses: []map[string]any{unavailable, usable}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := Build(NIXL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqCtx := &pipeline.RequestContext{}
+			for _, resp := range tt.responses {
+				c.MergeEncodeResponse(t.Context(), reqCtx, resp)
+			}
+
+			got, err := c.PreparePrefillECParams(t.Context(), reqCtx)
+			if err != nil {
+				t.Fatalf("PreparePrefillECParams: %v", err)
+			}
+			if !reflect.DeepEqual(got, usable) {
+				t.Errorf("got %v, want %v", got, usable)
+			}
+		})
+	}
+}
+
 // TestNIXL_PreparePrefillECParams_DefensiveCopy verifies that the returned
 // ec_transfer_params is independent of reqCtx.ECTransferParams: mutating a
 // returned descriptor must not leak back into the request context.
@@ -296,7 +359,7 @@ func TestNIXL_PreparePrefillECParams_DefensiveCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	reqCtx := &pipeline.RequestContext{}
-	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_port": 5501}})
+	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501}})
 
 	got, err := c.PreparePrefillECParams(context.Background(), reqCtx)
 	if err != nil {
@@ -326,7 +389,7 @@ func TestNIXL_PreparePrefillECParams_Idempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	reqCtx := &pipeline.RequestContext{}
-	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_port": 5501}})
+	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501}})
 
 	before := len(reqCtx.ECTransferParams)
 	first, err := c.PreparePrefillECParams(context.Background(), reqCtx)

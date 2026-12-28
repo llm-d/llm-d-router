@@ -49,3 +49,41 @@ func TestECDescriptor(t *testing.T) {
 		})
 	}
 }
+
+func TestNIXLECDescriptor(t *testing.T) {
+	usable := map[string]any{"peer_host": "h", "peer_port": 5501}
+	emptyMetadata := map[string]any{"peer_host": "h", "metadata": map[string]any{}}
+	params := map[string]any{
+		"":                     usable,
+		"usable":               usable,
+		"empty_metadata":       emptyMetadata,
+		"missing_peer_host":    map[string]any{"modality": "image", "item_indices": []any{0}, "metadata": map[string]any{}},
+		"marked_unavailable":   map[string]any{"modality": "image", "item_indices": []any{0}, "metadata": map[string]any{}, "unavailable": true},
+		"empty_peer_host":      map[string]any{"peer_host": "", "peer_port": 5501},
+		"non_string_peer_host": map[string]any{"peer_host": 123, "peer_port": 5501},
+		"non_object":           "h",
+		"nil":                  nil,
+	}
+	cases := []struct {
+		name string
+		key  string
+		want map[string]any
+	}{
+		{name: "usable", key: "usable", want: usable},
+		{name: "empty_metadata", key: "empty_metadata", want: emptyMetadata},
+		{name: "missing_peer_host", key: "missing_peer_host"},
+		{name: "marked_unavailable", key: "marked_unavailable"},
+		{name: "empty_peer_host", key: "empty_peer_host"},
+		{name: "non_string_peer_host", key: "non_string_peer_host"},
+		{name: "non_object", key: "non_object"},
+		{name: "nil", key: "nil"},
+		{name: "empty_key", key: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := NIXLECDescriptor(params, tc.key)
+			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.want != nil, ok)
+		})
+	}
+}
