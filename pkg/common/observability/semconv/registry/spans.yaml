@@ -57,3 +57,28 @@ groups:
       - ref: llm_d.epp.picker.target_endpoints
         requirement_level:
           conditionally_required: When the picker returns at least one target endpoint.
+  - id: span.llm_d.kv_cache.index_resolve
+    type: span
+    brief: Reads engine key mappings from Redis for a write batch.
+    stability: development
+    span_kind: internal
+    annotations:
+      span.name: index_resolve
+      go.name: LLMDKVCacheSpanIndexResolve
+    attributes:
+      - ref: llm_d.kv_cache.index.resolve.engine_key_count
+        requirement_level: required
+  - id: span.llm_d.kv_cache.index_flush
+    type: span
+    brief: Sends the queued commands of a write batch to Redis.
+    stability: development
+    span_kind: internal
+    annotations:
+      span.name: index_flush
+      go.name: LLMDKVCacheSpanIndexFlush
+    attributes:
+      - ref: llm_d.kv_cache.index.flush.command_count
+        requirement_level: required
+      - ref: llm_d.kv_cache.index.flush.failed_command_count
+        requirement_level:
+          conditionally_required: When a command of the batch fails.

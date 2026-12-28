@@ -27,4 +27,8 @@ const (
 	LLMDEPPSpanRunSchedulerProfile = "run_scheduler_profile"
 	// LLMDEPPSpanScoring: Combines weighted scores from the configured scorers.
 	LLMDEPPSpanScoring = "scoring"
+	// LLMDKVCacheSpanIndexFlush: Sends the queued commands of a write batch to Redis.
+	LLMDKVCacheSpanIndexFlush = "index_flush"
+	// LLMDKVCacheSpanIndexResolve: Reads engine key mappings from Redis for a write batch.
+	LLMDKVCacheSpanIndexResolve = "index_resolve"
 )

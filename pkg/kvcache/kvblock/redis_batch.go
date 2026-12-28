@@ -215,7 +215,7 @@ func (b *redisWriteBatch) load(ctx context.Context, engineKeys []BlockHash) erro
 }
 
 func (b *redisWriteBatch) resolve(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
-	ctx, span := b.startSpan(ctx, "index_resolve")
+	ctx, span := b.startSpan(ctx, semconv.LLMDKVCacheSpanIndexResolve)
 	defer span.End()
 	span.SetAttributes(semconv.LLMDKVCacheIndexResolveEngineKeyCount(len(engineKeys)))
 
@@ -266,7 +266,7 @@ func (b *redisWriteBatch) send(ctx context.Context) {
 	if b.pipe.Len() == 0 {
 		return
 	}
-	ctx, span := b.startSpan(ctx, "index_flush")
+	ctx, span := b.startSpan(ctx, semconv.LLMDKVCacheSpanIndexFlush)
 	defer span.End()
 	span.SetAttributes(semconv.LLMDKVCacheIndexFlushCommandCount(b.pipe.Len()))
 
