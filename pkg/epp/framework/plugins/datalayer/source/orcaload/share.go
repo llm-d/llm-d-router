@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -37,7 +38,15 @@ const (
 	stateKeyPrefix = "orca-load:"
 	// ageRenewal is the shortest time between two encodings of one report.
 	ageRenewal = time.Second
+	// peerRunTTL is how long a run that sends no new report is remembered.
+	peerRunTTL = time.Minute
+	// The clocks of two replicas drift apart by less than one part in maxDrift.
+	maxDrift = 10_000
 )
+
+// errEndpointNotReady is returned by ImportCrossReplica for an endpoint whose add event
+// or first scrape is still to come. The runtime then imports the reports again.
+var errEndpointNotReady = errors.New("orca-load-source: endpoint not scraped yet")
 
 // sharedReport is a load report of an endpoint as replicas exchange it.
 type sharedReport struct {
@@ -92,12 +101,13 @@ func (s *Source) CrossReplicaState() fwkdl.CrossReplicaSpec {
 }
 
 // ownReport returns this replica's last report of an endpoint, or an empty value
-// when it has none or its lease ran out. The same report keeps its encoding, which
-// peers then take as unchanged. Only a replica that first receives an old report
-// needs its current age, so the age is renewed when it has doubled.
+// when it has none, its lease ran out or the endpoint has several engines by now. The
+// same report keeps its encoding, which peers then take as unchanged. Only a replica
+// that first receives an old report needs its current age, so the age is renewed when
+// it has doubled.
 func (s *Source) ownReport(endpointID string) fwkdl.Cloneable {
-	cur := s.loadOf(endpointID)
-	if cur == nil {
+	cur, _ := s.loadOf(endpointID)
+	if cur == nil || !cur.oneEngine() {
 		return &sharedReports{}
 	}
 	own, now := cur.own.Load(), time.Now()
@@ -127,29 +137,67 @@ func joinReports(values []any) any {
 	return joined
 }
 
+// peerRun is what this replica knows of one run of a peer's source.
+type peerRun struct {
+	// started is when the run began on this replica's clock, estimated from the
+	// reports that arrived until heard.
+	started, heard time.Time
+	// timed is set once a report arrived that the run read after the first contact.
+	timed bool
+}
+
+// runOf returns the run that published a report which arrives now. A report that was
+// held up, as by a reconnect, gives a start that is too late, so the earliest estimate
+// counts, plus what the clocks can have drifted since. next is whether the run sent an
+// earlier report of the same endpoint.
+func (s *Source) runOf(report sharedReport, next bool, now time.Time) peerRun {
+	s.runsMu.Lock()
+	defer s.runsMu.Unlock()
+	run, known := s.runs[report.Publisher]
+	if !known {
+		maps.DeleteFunc(s.runs, func(_ string, old peerRun) bool { return now.Sub(old.heard) > peerRunTTL })
+	}
+	started, earliest := now.Add(-report.Age-report.Read), run.started.Add(now.Sub(run.heard)/maxDrift)
+	if known && earliest.Before(started) {
+		started = earliest
+	}
+	run = peerRun{started: started, heard: now, timed: run.timed || next}
+	s.runs[report.Publisher] = run
+	return run
+}
+
 // ImportCrossReplica makes a peer's report the endpoint's LoadSnapshot when it is
-// newer than the one there. The time of the response is estimated from its age, and
-// is late by the time the report spent in transit. A report that arrives again keeps
-// its first estimate. An endpoint that this source does not follow is skipped.
+// newer than the one there. The time of the response follows from the start of the
+// peer's run, so a report that arrives late does not look newer than it is. The first
+// reports of a run can be late without a sign of it, and do not replace a fresh one of
+// this replica. An endpoint that this source does not read is skipped.
 func (s *Source) ImportCrossReplica(_ context.Context, endpointID string, peer any) error {
 	in, ok := peer.(*sharedReports)
 	if !ok {
 		return fmt.Errorf("load reports of %s have unexpected type %T", endpointID, peer)
 	}
-	cur := s.loadOf(endpointID)
-	if cur == nil {
+	cur, known := s.loadOf(endpointID)
+	switch {
+	case len(in.Reports) > 0 && (!known || cur != nil && cur.endpoint.GetMetrics().KVCacheUsageSeries == 0):
+		return errEndpointNotReady
+	case cur == nil || !cur.oneEngine():
 		return nil
 	}
 	cur.importMu.Lock()
 	defer cur.importMu.Unlock()
 	now := time.Now()
 	for _, report := range in.Reports {
-		if last, known := cur.imported[report.Publisher]; known && report.Read <= last {
+		last, next := cur.imported[report.Publisher]
+		if next && report.Read <= last {
 			continue
 		}
 		cur.imported[report.Publisher] = report.Read
+		run := s.runOf(report, next, now)
+		if !run.timed && cur.own.Load().FreshAt(now) {
+			continue
+		}
 		offer(&cur.latest, &attrloadsnapshot.LoadSnapshot{
-			ObservedAt: now.Add(-report.Age), StalenessTTL: s.ttl,
+			ObservedAt: run.started.Add(report.Read), StalenessTTL: s.ttl,
 			Present: report.Present, RunningReqs: report.RunningReqs, WaitingReqs: report.WaitingReqs, KVCacheUsage: report.KVCacheUsage,
 		})
 	}
@@ -159,10 +207,8 @@ func (s *Source) ImportCrossReplica(_ context.Context, endpointID string, peer a
 	return nil
 }
 
-// loadOf returns what the source holds for an endpoint that the data layer names by
-// the string form of its ID, or nil.
-func (s *Source) loadOf(endpointID string) *endpointLoad {
+// loadOf is load for an endpoint that the data layer names by the string form of its ID.
+func (s *Source) loadOf(endpointID string) (cur *endpointLoad, known bool) {
 	namespace, name, _ := strings.Cut(endpointID, "/")
-	cur, _ := s.load(k8stypes.NamespacedName{Namespace: namespace, Name: name})
-	return cur
+	return s.load(k8stypes.NamespacedName{Namespace: namespace, Name: name})
 }

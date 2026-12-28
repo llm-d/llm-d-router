@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/gob"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -299,11 +300,18 @@ func encoded(t *testing.T, s *orcaload.Source) []byte {
 // share sends what the sources in from publish to another one, as a syncer does.
 func share(t *testing.T, to *orcaload.Source, from ...*orcaload.Source) {
 	t.Helper()
+	shareEdited(t, func(reflect.Value) {}, to, from...)
+}
+
+// shareEdited is share with a change to the decoded reports of each source.
+func shareEdited(t *testing.T, edit func(reports reflect.Value), to *orcaload.Source, from ...*orcaload.Source) {
+	t.Helper()
 	state := to.CrossReplicaState()
 	values := make([]any, 0, len(from))
 	for _, s := range from {
 		value := reflect.New(reflect.TypeOf(state.Aggregate(nil)))
 		require.NoError(t, gob.NewDecoder(bytes.NewReader(encoded(t, s))).DecodeValue(value))
+		edit(value.Elem().Elem().FieldByName("Reports"))
 		values = append(values, value.Elem().Interface())
 	}
 	require.NoError(t, to.ImportCrossReplica(t.Context(), "default/pod", state.Aggregate(values)))
@@ -349,6 +357,124 @@ func TestReplicaKeepsTheNewestReport(t *testing.T) {
 		share(t, sources[2], sources[0])
 		assert.True(t, latest(sources[2], endpoints[2]).ObservedAt.Equal(observed), "a report that arrives again is not renewed")
 	})
+}
+
+// running is a report of a number of running requests.
+func running(requests int) string {
+	return fmt.Sprintf("TEXT named_metrics.num_requests_running=%d", requests)
+}
+
+// A syncer can deliver an encoded report late, for example after a reconnect. Its age
+// is the one it had when it was encoded.
+func TestLateReportDoesNotReplaceANewerOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sources, endpoints := replicas(t, 2, `{}`)
+		peer, own := sources[0], sources[1]
+		load := func() *attrloadsnapshot.LoadSnapshot { return latest(own, endpoints[1]) }
+
+		answer(t, peer, endpoints[0], running(1))
+		time.Sleep(10 * time.Millisecond)
+		encoded(t, peer)
+		time.Sleep(300 * time.Millisecond)
+		answer(t, own, endpoints[1], running(2))
+		time.Sleep(200 * time.Millisecond)
+		share(t, own, peer)
+		assert.EqualValues(t, 2, load().RunningReqs, "the first report from this peer is 510 ms old")
+
+		for i := range 3 {
+			time.Sleep(time.Second)
+			answer(t, peer, endpoints[0], running(10+i))
+			time.Sleep(10 * time.Millisecond)
+			share(t, own, peer)
+			require.EqualValues(t, 10+i, load().RunningReqs, "a report that comes in time is newer")
+		}
+
+		answer(t, peer, endpoints[0], running(20))
+		encoded(t, peer)
+		time.Sleep(100 * time.Millisecond)
+		answer(t, own, endpoints[1], running(30))
+		time.Sleep(300 * time.Millisecond)
+		share(t, own, peer)
+		assert.EqualValues(t, 30, load().RunningReqs, "the connection was away for 400 ms")
+
+		time.Sleep(3 * time.Second)
+		require.False(t, load().FreshAt(time.Now()))
+		answered := time.Now()
+		answer(t, peer, endpoints[0], running(40))
+		encoded(t, peer)
+		time.Sleep(400 * time.Millisecond)
+		share(t, own, peer)
+		assert.EqualValues(t, 40, load().RunningReqs)
+		assert.WithinDuration(t, answered, load().ObservedAt, 2*time.Millisecond)
+	})
+}
+
+// The peer's clock loses 50 ppm, which is 3 ms per minute.
+func TestReportOfAPeerWithASlowClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sources, endpoints := replicas(t, 2, `{}`)
+		for minute := range int64(120) {
+			time.Sleep(time.Minute)
+			answered := time.Now()
+			answer(t, sources[0], endpoints[0], running(1))
+			shareEdited(t, func(reports reflect.Value) {
+				read := reports.Index(0).FieldByName("Read")
+				read.SetInt(read.Int() - minute*int64(3*time.Millisecond))
+			}, sources[1], sources[0])
+			require.WithinDuration(t, answered, latest(sources[1], endpoints[1]).ObservedAt, 5*time.Millisecond)
+		}
+	})
+}
+
+// A peer can leave the exchange for a moment and come back with the same encoding.
+func TestSameReportAfterAGapKeepsItsTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sources, endpoints := replicas(t, 2, `{"stalenessTTL": "600ms"}`)
+		answered := time.Now()
+		answer(t, sources[0], endpoints[0], rustReport)
+		time.Sleep(10 * time.Millisecond)
+		share(t, sources[1], sources[0])
+		time.Sleep(290 * time.Millisecond)
+		share(t, sources[1])
+		assert.NotNil(t, latest(sources[1], endpoints[1]), "an empty exchange says nothing about the engine")
+		time.Sleep(210 * time.Millisecond)
+		share(t, sources[1], sources[0])
+		assert.WithinDuration(t, answered, latest(sources[1], endpoints[1]).ObservedAt, time.Millisecond)
+	})
+}
+
+func TestImportSkipsAnEndpointWithSeveralEngines(t *testing.T) {
+	sources, endpoints := replicas(t, 2, `{}`)
+	answer(t, sources[0], endpoints[0], rustReport)
+	endpoints[1].UpdateMetrics(&fwkdl.Metrics{KVCacheUsageSeries: 2})
+	share(t, sources[1], sources[0])
+	assert.Nil(t, latest(sources[1], endpoints[1]))
+}
+
+// The runtime imports the same reports again after an error, and not after a success.
+func TestImportFailsUntilTheEndpointIsScraped(t *testing.T) {
+	peers, scraped := replicas(t, 1, `{}`)
+	answer(t, peers[0], scraped[0], rustReport)
+	state := peers[0].CrossReplicaState()
+	reports := state.Aggregate([]any{state.Read("default/pod")})
+	s, endpoint := newSource(t, `{}`), newEndpoint("pod", nil)
+	endpoint.UpdateMetrics(&fwkdl.Metrics{})
+
+	require.Error(t, s.ImportCrossReplica(t.Context(), "default/pod", reports), "not added yet")
+	require.NoError(t, s.ImportCrossReplica(t.Context(), "default/pod", state.Aggregate(nil)), "nothing to import")
+	add(t, s, endpoint)
+	require.Error(t, s.ImportCrossReplica(t.Context(), "default/pod", reports), "not scraped yet")
+	endpoint.UpdateMetrics(&fwkdl.Metrics{KVCacheUsageSeries: 1})
+	require.NoError(t, s.ImportCrossReplica(t.Context(), "default/pod", reports))
+	assert.NotNil(t, latest(s, endpoint))
+}
+
+func TestAnEndpointThatGetsASecondEngineIsNoLongerShared(t *testing.T) {
+	sources, endpoints := replicas(t, 2, `{}`)
+	answer(t, sources[0], endpoints[0], rustReport)
+	endpoints[0].UpdateMetrics(&fwkdl.Metrics{KVCacheUsageSeries: 2})
+	share(t, sources[1], sources[0])
+	assert.Nil(t, latest(sources[1], endpoints[1]))
 }
 
 func TestPublishedReport(t *testing.T) {

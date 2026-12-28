@@ -93,9 +93,12 @@ type Source struct {
 	share     bool
 	publisher string
 	started   time.Time
+	runsMu    sync.Mutex
+	runs      map[string]peerRun // by sharedReport.Publisher
 
 	mu sync.Mutex // serializes changes of loads
-	// loads holds the *endpointLoad of each matching endpoint by its ID.
+	// loads holds the *endpointLoad of each endpoint by its ID, nil for one that does
+	// not match.
 	loads sync.Map
 }
 
@@ -113,11 +116,18 @@ type endpointLoad struct {
 	imported map[string]time.Duration
 }
 
-// offer stores snapshot unless a newer one is there.
+// oneEngine reports whether one engine is behind the endpoint's port. With several,
+// vLLM's frontends combine their loads in other ways than the scrape does, and the
+// header does not say which frontend wrote it.
+func (l *endpointLoad) oneEngine() bool {
+	return l.endpoint.GetMetrics().KVCacheUsageSeries == 1
+}
+
+// offer stores snapshot if it is newer than the one there.
 func offer(latest *atomic.Pointer[attrloadsnapshot.LoadSnapshot], snapshot *attrloadsnapshot.LoadSnapshot) {
 	for {
 		cur := latest.Load()
-		if cur != nil && snapshot.ObservedAt.Before(cur.ObservedAt) {
+		if cur != nil && !snapshot.ObservedAt.After(cur.ObservedAt) {
 			return
 		}
 		if latest.CompareAndSwap(cur, snapshot) {
@@ -170,6 +180,7 @@ func NewSource(name string, cfg Config) (*Source, error) {
 		share:     cfg.SyncCrossReplicaState == nil || *cfg.SyncCrossReplicaState,
 		publisher: uuid.NewString(),
 		started:   time.Now(),
+		runs:      make(map[string]peerRun),
 	}, nil
 }
 
@@ -222,7 +233,9 @@ func (s *Source) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
 			return snapshot
 		}})
 		s.loads.Store(md.ID, next)
-	case cur != nil && (event.Type == fwkdl.EventAddOrUpdate || cur.endpoint == event.Endpoint):
+	case event.Type == fwkdl.EventAddOrUpdate:
+		s.loads.Store(md.ID, (*endpointLoad)(nil))
+	case cur == nil || cur.endpoint == event.Endpoint:
 		s.loads.Delete(md.ID)
 	default:
 		return nil
@@ -233,20 +246,20 @@ func (s *Source) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
 	return nil
 }
 
-func (s *Source) load(id k8stypes.NamespacedName) (*endpointLoad, bool) {
-	v, ok := s.loads.Load(id)
-	if !ok {
+// load returns what the source holds for an endpoint, or nil when it does not match.
+// known is whether its add event came.
+func (s *Source) load(id k8stypes.NamespacedName) (cur *endpointLoad, known bool) {
+	v, known := s.loads.Load(id)
+	if !known {
 		return nil, false
 	}
 	return v.(*endpointLoad), true
 }
 
-// loadOfEngine is load for an endpoint with one engine. With several behind the
-// port, vLLM's frontends combine their loads in other ways than the scrape does,
-// and the header does not say which frontend wrote it.
+// loadOfEngine is load for an endpoint with one engine.
 func (s *Source) loadOfEngine(id k8stypes.NamespacedName) (*endpointLoad, bool) {
-	cur, ok := s.load(id)
-	return cur, ok && cur.endpoint.GetMetrics().KVCacheUsageSeries == 1
+	cur, _ := s.load(id)
+	return cur, cur != nil && cur.oneEngine()
 }
 
 // PreRequest asks the model server for a report. A client that asks for one

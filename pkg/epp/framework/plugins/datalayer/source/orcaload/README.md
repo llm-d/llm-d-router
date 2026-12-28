@@ -21,7 +21,8 @@ Reports are read only from an endpoint with one engine behind its port, which is
 one `vllm:kv_cache_usage_perc` series in the scrape. With several, vLLM's Rust
 frontend reports the mean of their KV-cache usage and the Python frontend one entry
 per engine, while the scrape gives the maximum. Such an endpoint keeps its polled
-values, and so does one that has not been scraped yet.
+values, and so does one that has not been scraped yet. A replica applies this to the
+reports of its peers too.
 
 ## Several EPP replicas
 
@@ -29,7 +30,10 @@ A replica reads the responses that it routed. With `dataLayer.crossReplica`, the
 replicas also share these reports, so each of them has the newest one of an
 endpoint. A report carries its age, measured by the replica that read it, and
 leaves the exchange when its `stalenessTTL` has passed. The clocks of the replicas
-need not agree.
+need not agree. A report that arrives late, as after a reconnect, keeps the time of its
+response. Only the first ones from a replica can look newer than they are, by a second or
+half of the `stalenessTTL`, whichever is more. So they do not replace a fresh report that the
+receiving replica read itself.
 
 ## Limits
 
