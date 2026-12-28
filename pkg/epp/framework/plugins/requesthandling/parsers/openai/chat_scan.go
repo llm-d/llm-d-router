@@ -443,8 +443,23 @@ func (s *chatScanner) scanBoolField(name string, dst *bool) bool {
 // whole array in the envelope.
 func (s *chatScanner) scanRawArrayField(name string) ([]json.RawMessage, bool) {
 	valStart := s.pos
-	if s.consumeNull() {
+	raws, ok := s.scanRawArray(2)
+	if !ok {
+		return nil, false
+	}
+	if raws == nil {
 		s.bodyMap[name] = nil
+	} else {
+		s.bodyMap[name] = json.RawMessage(s.data[valStart:s.pos:s.pos])
+	}
+	return raws, true
+}
+
+// scanRawArray decodes null or a JSON array into zero-copy element slices with
+// capacity capped at length. baseDepth is the count of already-open containers
+// including this array.
+func (s *chatScanner) scanRawArray(baseDepth int) ([]json.RawMessage, bool) {
+	if s.consumeNull() {
 		return nil, true
 	}
 	if s.data[s.pos] != '[' {
@@ -455,13 +470,12 @@ func (s *chatScanner) scanRawArrayField(name string) ([]json.RawMessage, bool) {
 		return nil, false
 	}
 	if done {
-		s.bodyMap[name] = json.RawMessage(s.data[valStart:s.pos:s.pos])
 		return []json.RawMessage{}, true
 	}
 	raws := make([]json.RawMessage, 0, 4)
 	for !done {
 		elemStart := s.pos
-		elemEnd, _, ok := reqcommon.ScanJSONValue(s.data, elemStart, 2)
+		elemEnd, _, ok := reqcommon.ScanJSONValue(s.data, elemStart, baseDepth)
 		if !ok {
 			return nil, false
 		}
@@ -471,7 +485,6 @@ func (s *chatScanner) scanRawArrayField(name string) ([]json.RawMessage, bool) {
 			return nil, false
 		}
 	}
-	s.bodyMap[name] = json.RawMessage(s.data[valStart:s.pos:s.pos])
 	return raws, true
 }
 
@@ -563,24 +576,11 @@ func (s *chatScanner) scanMessage(msg *request.Message, index int) bool {
 			}
 
 		case "tool_calls":
-			valStart := s.pos
-			switch {
-			case body[s.pos] == '[':
-				valEnd, _, ok := reqcommon.ScanJSONValue(body, valStart, 3)
-				if !ok {
-					return false
-				}
-				s.pos = valEnd
-				var calls []any
-				if err := json.Unmarshal(body[valStart:valEnd:valEnd], &calls); err != nil {
-					return false
-				}
-				msg.ToolCalls = calls
-			case s.consumeNull():
-				msg.ToolCalls = nil
-			default:
+			calls, ok := s.scanRawArray(4)
+			if !ok {
 				return false
 			}
+			msg.ToolCalls = calls
 
 		case "reasoning_content":
 			if !s.scanNonEmpty(&msg.ReasoningContent) {

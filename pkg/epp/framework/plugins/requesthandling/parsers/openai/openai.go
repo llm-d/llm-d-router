@@ -160,7 +160,8 @@ func (p *OpenAIParser) WithName(name string) *OpenAIParser {
 //
 // Some parsed values point into body instead of copying it: the json.RawMessage
 // values in the payload map; for /v1/responses, Tools and the undecoded input;
-// and, for /v1/chat/completions, the Tools and Documents elements, plain-ASCII
+// and, for /v1/chat/completions, the Tools and Documents elements, message
+// ToolCalls elements (which stay views after Messages returns), plain-ASCII
 // media strings (image_url, audio_url, and video_url URLs and input_audio data),
 // and long texts until the first Messages call. Callers must leave body unchanged
 // while any of these values is in use. A plugin that keeps one beyond the request must
@@ -471,31 +472,9 @@ func (c *completionChoices) responseSignals() (finishReason string, hasToolCalls
 		if c.IncompleteDetails != nil {
 			incompleteReason = c.IncompleteDetails.Reason
 		}
-		finishReason = responsesStatusFinishReason(c.Status, incompleteReason, hasToolCalls)
+		finishReason = usagecommon.ResponsesStatusFinishReason(c.Status, incompleteReason, hasToolCalls)
 	}
 	return finishReason, hasToolCalls
-}
-
-func responsesStatusFinishReason(status, incompleteReason string, hasToolCalls bool) string {
-	switch status {
-	case "completed":
-		if hasToolCalls {
-			return reqcommon.FinishReasonToolCalls
-		}
-		return reqcommon.FinishReasonStop
-	case "incomplete":
-		if incompleteReason == reqcommon.FieldMaxOutputTokens {
-			return reqcommon.FinishReasonLength
-		}
-		if incompleteReason != "" {
-			return incompleteReason
-		}
-		return "incomplete"
-	case "failed":
-		return "failed"
-	default:
-		return ""
-	}
 }
 
 func hasNonNullJSON(raw json.RawMessage) bool {
@@ -503,10 +482,10 @@ func hasNonNullJSON(raw json.RawMessage) bool {
 }
 
 func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse, error) {
-	usage, finishReason, hasToolCalls, events := extractStreamingChunk(chunk)
+	usage, finishReason, hasToolCalls := extractStreamingChunk(chunk)
 	return &fwkrh.ParsedResponse{
 		Usage:          usage,
-		StreamedEvents: events,
+		StreamedEvents: reqcommon.CountSSEDataEvents(chunk),
 		FinishReason:   finishReason,
 		HasToolCalls:   hasToolCalls,
 	}, nil
@@ -522,6 +501,9 @@ func responseMediaType(headers map[string]string) string {
 }
 
 func headerValue(headers map[string]string, name string) (string, bool) {
+	if value, ok := headers[name]; ok {
+		return value, true
+	}
 	for key, value := range headers {
 		if strings.EqualFold(key, name) {
 			return value, true
@@ -1226,42 +1208,15 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	if fields == nil {
 		return nil
 	}
-
-	usage := request.Usage{}
-
-	// Chat/Completions APIs use prompt_tokens. Responses/Conversations APIs use input_tokens.
-	for _, inputTokens := range []string{reqcommon.FieldPromptTokens, reqcommon.FieldInputTokens} {
-		if v, ok := fields[inputTokens]; ok && v != nil {
-			usage.PromptTokens, _ = usagecommon.Count(v)
-			break
-		}
+	tokens := usagecommon.OpenAITokens(fields)
+	usage := request.Usage{
+		PromptTokens:     tokens.PromptTokens,
+		CompletionTokens: tokens.CompletionTokens,
+		TotalTokens:      tokens.TotalTokens,
 	}
-
-	// Chat/Completions APIs use completion_tokens. Responses/Conversations APIs use output_tokens.
-	for _, outputTokens := range []string{reqcommon.FieldCompletionTokens, reqcommon.FieldOutputTokens} {
-		if v, ok := fields[outputTokens]; ok && v != nil {
-			usage.CompletionTokens, _ = usagecommon.Count(v)
-			break
-		}
+	if tokens.HasCachedTokens {
+		usage.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: tokens.CachedTokens}
 	}
-
-	// Chat/Completions APIs use prompt_tokens_details. Responses/Conversations APIs use input_tokens_details.
-	for _, details := range []string{reqcommon.FieldPromptTokensDetails, reqcommon.FieldInputTokensDetails} {
-		if detailsMap, ok := fields[details].(map[string]any); ok {
-			if cachedTokens, ok := detailsMap[reqcommon.FieldCachedTokens]; ok {
-				cached, _ := usagecommon.Count(cachedTokens)
-				usage.PromptTokenDetails = &request.PromptTokenDetails{
-					CachedTokens: cached,
-				}
-			}
-		}
-	}
-
-	// total_tokens field name is consistent across all API types.
-	if v, ok := fields[reqcommon.FieldTotalTokens]; ok && v != nil {
-		usage.TotalTokens, _ = usagecommon.Count(v)
-	}
-
 	return &usage
 }
 
@@ -1361,11 +1316,11 @@ func trimLeadingJSONSpace(b []byte) []byte {
 //
 // It extracts usage from those three events and from "speech.audio.done".
 func extractUsageStreaming(responseBytes []byte) *request.Usage {
-	usage, _, _, _ := extractStreamingChunk(responseBytes)
+	usage, _, _ := extractStreamingChunk(responseBytes)
 	return usage
 }
 
-func extractStreamingChunk(responseBytes []byte) (usage *request.Usage, finishReason string, hasToolCalls bool, streamedEvents int) {
+func extractStreamingChunk(responseBytes []byte) (usage *request.Usage, finishReason string, hasToolCalls bool) {
 	// Keep the last usage and finish_reason events: a stream with continuous
 	// usage stats reports cumulative usage on every chunk, so a later event in
 	// the same body supersedes an earlier one.
@@ -1374,7 +1329,6 @@ func extractStreamingChunk(responseBytes []byte) (usage *request.Usage, finishRe
 		if !ok || reqcommon.SSEIsDone(payload) {
 			continue
 		}
-		streamedEvents++
 		if !hasUsageObject(payload) &&
 			!hasNonNullStringField(payload, finishReasonKey) &&
 			!hasToolCallMarker(payload) &&
@@ -1426,12 +1380,12 @@ func extractStreamingChunk(responseBytes []byte) (usage *request.Usage, finishRe
 		}
 		// Standard ChatCompletion / vLLM usage format
 		if len(streamResponse.Usage) > 0 {
-			if strings.HasPrefix(streamResponse.Type, "speech.audio.") {
-				if streamResponse.Type == "speech.audio.done" {
+			if strings.HasPrefix(streamResponse.Type, reqcommon.SpeechAudioEventPrefix) {
+				if streamResponse.Type == reqcommon.SpeechAudioEventDone {
 					if bytes.Equal(streamResponse.Usage, jsonNull) {
-						return nil, finishReason, hasToolCalls, streamedEvents
+						return nil, finishReason, hasToolCalls
 					}
-					return extractRawUsage(streamResponse.Usage), finishReason, hasToolCalls, streamedEvents
+					return extractRawUsage(streamResponse.Usage), finishReason, hasToolCalls
 				}
 				continue
 			}
@@ -1442,7 +1396,7 @@ func extractStreamingChunk(responseBytes []byte) (usage *request.Usage, finishRe
 			}
 		}
 		// Responses API streaming format
-		if isResponsesTerminalEvent(streamResponse.Type) {
+		if reqcommon.IsResponsesTerminalEvent(streamResponse.Type) {
 			if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) {
 				if parsed := extractRawUsage(streamResponse.Response.Usage); parsed != nil {
 					usage = parsed
@@ -1458,26 +1412,13 @@ func extractStreamingChunk(responseBytes []byte) (usage *request.Usage, finishRe
 			if streamResponse.Response.IncompleteDetails != nil {
 				incompleteReason = streamResponse.Response.IncompleteDetails.Reason
 			}
-			if fr := responsesStatusFinishReason(streamResponse.Response.Status, incompleteReason, hasToolCalls); fr != "" {
+			if fr := usagecommon.ResponsesStatusFinishReason(streamResponse.Response.Status, incompleteReason, hasToolCalls); fr != "" {
 				finishReason = fr
 			}
 		}
 	}
-	return usage, finishReason, hasToolCalls, streamedEvents
+	return usage, finishReason, hasToolCalls
 }
-
-// isResponsesTerminalEvent reports whether a Responses API stream event ends
-// the stream and carries the final response. The in-progress snapshots carry a
-// usage field too, with no final counts.
-func isResponsesTerminalEvent(eventType string) bool {
-	switch eventType {
-	case reqcommon.ResponsesEventCompleted, reqcommon.ResponsesEventIncomplete, reqcommon.ResponsesEventFailed:
-		return true
-	default:
-		return false
-	}
-}
-
 func extractRawUsage(raw json.RawMessage) *request.Usage {
 	var fields map[string]any
 	if err := json.Unmarshal(raw, &fields); err != nil {
