@@ -168,6 +168,17 @@ func TestResponseDetectorJSON(t *testing.T) {
 			body:    "{\"choices\":[{\"message\":{\"content\":\"\xff tool_calls\"}}]}",
 		},
 		{
+			name:    "invalid utf8 in object key before tool use",
+			surface: reqcommon.APITypeMessages,
+			body:    "{\"content\":[{\"\xff\":\"x\",\"type\":\"tool_use\"}]}",
+			want:    true,
+		},
+		{
+			name:    "invalid utf8 in content type is not tool use",
+			surface: reqcommon.APITypeMessages,
+			body:    "{\"content\":[{\"type\":\"tool_use\xff\"}]}",
+		},
+		{
 			name:    "tool calls with null element",
 			surface: reqcommon.APITypeChatCompletions,
 			body:    `{"choices":[{"message":{"tool_calls":[null]}}]}`,
