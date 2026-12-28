@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-28
+
+* **Update**: Recorded in [settled_architectural_boundaries.md](rules/settled_architectural_boundaries.md) that the sidecar drops all of `kv_transfer_params` for `use_beam_search` requests, and regenerated [`docs/review_playbook.md`](../review_playbook.md) (`#6307`).
+
 ## 2026-12-24
 
 * **Update**: Dropped the `llm-d.ai/v1` migration clause from the N+2 deprecation rule in [governance_and_compatibility_policy.md](rules/governance_and_compatibility_policy.md) and the `v1alpha1` test clause from its consequence in [`provenance.json`](provenance.json), and regenerated [`docs/review_playbook.md`](../review_playbook.md) when removing the `llm-d.ai/v1alpha1` EndpointPickerConfig apiVersion (`#5723`).
