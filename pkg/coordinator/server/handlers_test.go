@@ -663,20 +663,35 @@ func TestDecodeRequestBody_PreservesLargeIntegers(t *testing.T) {
 	require.Equal(t, body, string(out))
 }
 
-func TestHandleInference_BodyOverConfiguredCapMapsTo413(t *testing.T) {
-	// A body larger than server.max_request_body_size (in MB) is rejected before parsing.
-	// Use a 1 MB cap and send 1 MB + 1 byte to trigger the limit.
-	p := pipeline.New([]pipeline.Step{stubStep{name: "stub"}})
-	srv, err := New(config.ServerConfig{MaxRequestBodySize: 1}, p, gateway.NewWithTransport(nil, stubGatewayURL))
-	if err != nil {
-		t.Fatalf("New: %v", err)
+func TestHandleInference_BodySizeCap(t *testing.T) {
+	const capBytes = config.BytesPerMB
+	cases := []struct {
+		name          string
+		bodySize      int
+		contentLength int64
+		wantStatus    int
+		wantUnread    int
+	}{
+		// The body is not JSON, so 400 means it passed the size check.
+		{name: "declared_at_cap", bodySize: capBytes, contentLength: capBytes, wantStatus: http.StatusBadRequest},
+		{name: "declared_over_cap_is_not_read", bodySize: capBytes + 1, contentLength: capBytes + 1, wantStatus: http.StatusRequestEntityTooLarge, wantUnread: capBytes + 1},
+		{name: "undeclared_over_cap", bodySize: capBytes + 1, contentLength: -1, wantStatus: http.StatusRequestEntityTooLarge},
 	}
-	oversize := strings.Repeat("x", config.BytesPerMB+1)
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(oversize))
-	rec := httptest.NewRecorder()
-	srv.handleInference(rec, req)
-	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected 413 for oversize body, got %d", rec.Code)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pipeline.New([]pipeline.Step{stubStep{name: "stub"}})
+			srv, err := New(config.ServerConfig{MaxRequestBodySize: 1}, p, gateway.NewWithTransport(nil, stubGatewayURL))
+			require.NoError(t, err)
+
+			body := strings.NewReader(strings.Repeat("x", tc.bodySize))
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, body)
+			req.ContentLength = tc.contentLength
+			rec := httptest.NewRecorder()
+			srv.handleInference(rec, req)
+
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, tc.wantUnread, body.Len(), "unread body bytes")
+		})
 	}
 }
 
