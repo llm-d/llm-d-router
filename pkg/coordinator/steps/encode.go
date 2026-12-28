@@ -86,6 +86,9 @@ func NewEncodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 
 func (s *EncodeStep) Name() string { return EncodeStepName }
 
+// ECConnectorName returns the resolved EC connector name.
+func (s *EncodeStep) ECConnectorName() string { return s.ec.Name() }
+
 func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
 	case *pipeline.VLLMGRPCRequest:

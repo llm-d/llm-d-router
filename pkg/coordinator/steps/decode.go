@@ -91,6 +91,9 @@ func (s *DecodeStep) Name() string { return DecodeStepName }
 // KVConnectorName returns the resolved KV connector name.
 func (s *DecodeStep) KVConnectorName() string { return s.kv.Name() }
 
+// ECConnectorName returns the resolved EC connector name.
+func (s *DecodeStep) ECConnectorName() string { return s.ec.Name() }
+
 func (s *DecodeStep) enableForceStream(budget *forceStreamBudget, delivery forceStreamDelivery) {
 	s.budget, s.delivery = budget, delivery
 }
