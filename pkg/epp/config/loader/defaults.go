@@ -491,8 +491,13 @@ func isProduced(handle fwkplugin.Handle, key fwkplugin.DataKey) bool {
 	return false
 }
 
+// injectFilterIntoProfiles appends pluginRef to each profile that does not list
+// it and does not opt out through InjectSaturationFilter.
 func injectFilterIntoProfiles(profiles []configapiv1.SchedulingProfile, pluginRef string) {
 	for i := range profiles {
+		if inject := profiles[i].InjectSaturationFilter; inject != nil && !*inject {
+			continue
+		}
 		found := false
 		for _, p := range profiles[i].Plugins {
 			if p.PluginRef == pluginRef {

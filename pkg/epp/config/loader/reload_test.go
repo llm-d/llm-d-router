@@ -149,6 +149,15 @@ func TestBuildReloadRetainsSaturationFilter(t *testing.T) {
 	require.True(t, errors.As(err, &typedErr), "error is not an errcommon.Error: %v", err)
 	require.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
 	require.Equal(t, string(errcommon.RequestDroppedReasonSaturated), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
+
+	// A reload that opts the profile out drops the filter without a restart.
+	optOut := strings.Replace(startupText, "schedulingProfiles:\n- name: default\n",
+		"schedulingProfiles:\n- name: default\n  injectSaturationFilter: false\n", 1)
+	require.NotEqual(t, startupText, optOut)
+	reload, err = BuildReload([]byte(optOut), startupSource, startupProfiles, handle)
+	require.NoError(t, err)
+	_, err = reload.Scheduler.Schedule(context.Background(), &fwksched.InferenceRequest{}, []fwksched.Endpoint{endpoint})
+	require.NoError(t, err)
 }
 
 func TestApplySchedulingDefaultsForReloadKeepsImplicitProfileOrder(t *testing.T) {
