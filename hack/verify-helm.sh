@@ -228,7 +228,7 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
       user_header="x-my-route=blue"
     fi
     route_backends=$("${YQ}" -N 'select(.kind == "HTTPRoute") | .metadata.name + " " + .spec.rules[0].backendRefs[0].kind + "/" + .spec.rules[0].backendRefs[0].name + ":" + (.spec.rules[0].backendRefs[0].port // "" | tostring) + " " + ([.spec.rules[0].matches[] | (.headers // []) | map(.name + "=" + .value) | join("&")] | unique | join(","))' "${route_yaml}" | LC_ALL=C sort)
-    if [ "${route_backends}" != "release-name Service/release-name-coordinator:8081 ${user_header}
+    if [ "${route_backends}" != "release-name Service/release-name-coordinator:8080 ${user_header}
 release-name-decode InferencePool/release-name: x-llm-d-epp-profile=decode${user_header:+&${user_header}}
 release-name-encode InferencePool/release-name: x-llm-d-epp-profile=encode${user_header:+&${user_header}}
 release-name-prefill InferencePool/release-name: x-llm-d-epp-profile=prefill${user_header:+&${user_header}}" ] \
@@ -1040,6 +1040,11 @@ if ! grep -q "address: http://.*:8082" <<<"${output}"; then
   echo "router.coordinator.gatewayPort=null did not render the default port 8082"
   exit 1
 fi
+output=$(render_coordinator --set router.coordinator.port=null) || exit 1
+if ! grep -q "listen_addr: :8080" <<<"${output}"; then
+  echo "router.coordinator.port=null did not render the default port 8080"
+  exit 1
+fi
 expect_reject llm-d-router-standalone 'router.coordinator.gatewayPort must be from 1 to 65535' "${coordinator_args[@]}" \
   --set router.coordinator.gatewayPort=70000
 expect_reject llm-d-router-standalone 'router.coordinator.port and metricsPort must differ' "${coordinator_args[@]}" \
@@ -1219,7 +1224,7 @@ for port_key in port callbackPort; do
       --set "router.coordinator.frontend.${port_key}=${bad_port}"
   done
   expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} and .Values.router.coordinator.port must differ" "${frontend_args[@]}" \
-    --set "router.coordinator.frontend.${port_key}=8081"
+    --set "router.coordinator.frontend.${port_key}=8080"
   expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} and .Values.router.coordinator.metricsPort must differ" "${frontend_args[@]}" \
     --set "router.coordinator.frontend.${port_key}=9090"
 done

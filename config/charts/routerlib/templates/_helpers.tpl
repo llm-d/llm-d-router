@@ -1159,7 +1159,7 @@ Parameters: root, key, default.
 {{- end -}}
 
 {{- define "llm-d-router.coordinator.port" -}}
-{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "port" "default" 8081) -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "port" "default" 8080) -}}
 {{- end -}}
 
 {{- define "llm-d-router.coordinator.metricsPort" -}}
