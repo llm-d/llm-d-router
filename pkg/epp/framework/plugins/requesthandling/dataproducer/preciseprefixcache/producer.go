@@ -849,3 +849,23 @@ func (p *Producer) publishEndpointResults(ctx context.Context, results []endpoin
 	}
 	return nil
 }
+
+// trimPodMatch cuts a pod's match to its first keep blocks. Chain lengths are
+// capped at keep. The weighted score is scaled by the share of blocks kept:
+// exact when every block of the chain carries the same weight, an
+// approximation when the chain spans tiers of different weights.
+func trimPodMatch(m kvcache.PodMatch, keep int) kvcache.PodMatch {
+	if keep >= m.MatchedBlocks {
+		return m
+	}
+	byTier := make(map[string]int, len(m.BlocksByTier))
+	for tier, count := range m.BlocksByTier {
+		byTier[tier] = min(count, keep)
+	}
+	return kvcache.PodMatch{
+		WeightedScore:   m.WeightedScore * float64(keep) / float64(m.MatchedBlocks),
+		MatchedBlocks:   keep,
+		ConfirmedBlocks: min(m.ConfirmedBlocks, keep),
+		BlocksByTier:    byTier,
+	}
+}
