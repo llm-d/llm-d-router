@@ -300,11 +300,12 @@ func TestFloorFollowsAnEndpointThatSlows(t *testing.T) {
 // cumulative weight lands a floating-point step below it.
 func TestPercentilesUnchangedByDecayAlone(t *testing.T) {
 	tests := []struct {
-		name   string
-		values []float64
+		name    string
+		values  []float64
+		wantP50 float64
 	}{
-		{"five_100ms_six_1s", append(repeat(0.1, 5), repeat(1.0, 6)...)},
-		{"ten_100ms_four_1s_six_2s", append(append(repeat(0.1, 10), repeat(1.0, 4)...), repeat(2.0, 6)...)},
+		{"five_100ms_six_1s", append(repeat(0.1, 5), repeat(1.0, 6)...), 1.0},
+		{"ten_100ms_four_1s_six_2s", append(append(repeat(0.1, 10), repeat(1.0, 4)...), repeat(2.0, 6)...), 0.1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -315,6 +316,7 @@ func TestPercentilesUnchangedByDecayAlone(t *testing.T) {
 			start := time.Now()
 			first := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, int64(len(tt.values)), start)
 			require.Len(t, first.Buckets, 1)
+			assert.InDelta(t, tt.wantP50, first.Buckets[0].P50, 0.02, "starting median")
 
 			// One second at a time for a minute with no new samples: every
 			// percentile stays where it was after the first flush.
