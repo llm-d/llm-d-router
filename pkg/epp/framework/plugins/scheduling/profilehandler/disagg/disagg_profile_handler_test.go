@@ -2267,12 +2267,13 @@ func TestHandler_Pick_PublishesECPeer(t *testing.T) {
 			wantPeer:       ECPeer{Endpoints: decodeRes.TargetEndpoints},
 		},
 		{
-			name:           "decode_first_reader_is_unknown_while_a_prefill_stage_can_run",
+			name:           "decode_first_decode_pick_reads_while_prefill_is_undecided",
 			stageOrder:     StageOrderDecodeFirst,
 			pdDecider:      &mockPDDecider{allow: true},
 			profiles:       encodePrefillDecode,
 			profileResults: map[string]*scheduling.ProfileRunResult{defaultDecodeProfile: decodeRes},
 			wantProfile:    defaultEncodeProfile,
+			wantPeer:       ECPeer{Endpoints: decodeRes.TargetEndpoints},
 		},
 		{
 			name:       "decode_first_prefill_pick_reads_the_encode_picks",

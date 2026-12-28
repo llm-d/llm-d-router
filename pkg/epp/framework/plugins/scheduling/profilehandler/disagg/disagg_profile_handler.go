@@ -423,7 +423,7 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 	if _, hasEncodeProfile := profiles[h.encodeProfile]; hasEncodeProfile {
 		if _, executed := profileResults[h.encodeProfile]; !executed {
 			if h.encodeDecider != nil && h.encodeDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
-				h.publishECPeer(h.encodeProfile, request, profiles, profileResults)
+				h.publishECPeer(h.encodeProfile, request, profileResults)
 				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_encode"))
 				return map[string]scheduling.SchedulerProfile{h.encodeProfile: profiles[h.encodeProfile]}
 			}
@@ -436,11 +436,11 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 	// ── Stage 3: Prefill (optional) ────────────────────────────────────────
 	if _, hasPrefillProfile := profiles[h.prefillProfile]; hasPrefillProfile {
 		if _, executed := profileResults[h.prefillProfile]; !executed {
-			if h.prefillCanRun(request, profiles) && h.pdDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
+			if h.pdDecider != nil && hasPDRoute(request) && h.pdDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
 				// Publish the decode pick so plugins in the prefill profile (e.g.
 				// topology affinity) can compare candidates against it.
 				request.PutAttribute(PeerEndpointAttributeKey, decodeRes.TargetEndpoints[0])
-				h.publishECPeer(h.prefillProfile, request, profiles, profileResults)
+				h.publishECPeer(h.prefillProfile, request, profileResults)
 				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_prefill"))
 				return map[string]scheduling.SchedulerProfile{h.prefillProfile: profiles[h.prefillProfile]}
 			}
@@ -489,7 +489,7 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 	if _, hasEncodeProfile := profiles[h.encodeProfile]; hasEncodeProfile {
 		if _, executed := profileResults[h.encodeProfile]; !executed {
 			if h.encodeDecider != nil && h.encodeDecider.disaggregate(ctx, request, nil) {
-				h.publishECPeer(h.encodeProfile, request, profiles, profileResults)
+				h.publishECPeer(h.encodeProfile, request, profileResults)
 				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_encode"))
 				return map[string]scheduling.SchedulerProfile{h.encodeProfile: profiles[h.encodeProfile]}
 			}
@@ -512,7 +512,7 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 		request.PutAttribute(PeerEndpointAttributeKey, prefillRes.TargetEndpoints[0])
 	}
 
-	h.publishECPeer(h.decodeProfile, request, profiles, profileResults)
+	h.publishECPeer(h.decodeProfile, request, profileResults)
 
 	span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_decode"))
 	return map[string]scheduling.SchedulerProfile{h.decodeProfile: decodeProfile}
@@ -520,25 +520,24 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 
 // publishECPeer publishes the endpoints that the candidates of the next profile
 // exchange encoder cache with. The prefill pick reads the encoder cache when a
-// prefill stage runs, and the decode pick reads it otherwise. The published
-// value is empty when the next profile takes no part in the transfer, or when
-// the other side is not picked yet. The attribute is written on every call, so
-// the value published for one profile does not reach the next.
-func (h *Handler) publishECPeer(next string, request *scheduling.InferenceRequest,
-	profiles map[string]scheduling.SchedulerProfile, profileResults map[string]*scheduling.ProfileRunResult,
-) {
+// prefill stage runs, and the decode pick reads it otherwise. In decode-first
+// order the prefill stage is decided after encode, so the encode candidates are
+// compared with the decode pick, and the prefill candidates with the encode
+// picks. The published value is empty when the next profile takes no part in
+// the transfer, or when the other side is not picked yet. The attribute is
+// written on every call, so the value published for one profile does not reach
+// the next.
+func (h *Handler) publishECPeer(next string, request *scheduling.InferenceRequest, profileResults map[string]*scheduling.ProfileRunResult) {
 	var peer ECPeer
 	prefillEps := pickedEndpoints(profileResults[h.prefillProfile])
 	switch {
 	case next == h.encodeProfile:
-		if len(prefillEps) > 0 {
-			peer = ECPeer{Endpoints: prefillEps[:1]}
-			break
+		reader := prefillEps
+		if len(reader) == 0 {
+			reader = pickedEndpoints(profileResults[h.decodeProfile])
 		}
-		// Decode-first: the prefill stage is decided after encode. The decode
-		// pick is the reader only when that stage cannot run for the request.
-		if decodeEps := pickedEndpoints(profileResults[h.decodeProfile]); len(decodeEps) > 0 && !h.prefillCanRun(request, profiles) {
-			peer = ECPeer{Endpoints: decodeEps[:1]}
+		if len(reader) > 0 {
+			peer = ECPeer{Endpoints: reader[:1]}
 		}
 	case next == h.prefillProfile, next == h.decodeProfile && len(prefillEps) == 0:
 		if encodeEps := pickedEndpoints(profileResults[h.encodeProfile]); len(encodeEps) > 0 {
@@ -546,14 +545,6 @@ func (h *Handler) publishECPeer(next string, request *scheduling.InferenceReques
 		}
 	}
 	request.PutAttribute(ECPeerAttributeKey, peer)
-}
-
-// prefillCanRun reports whether the prefill stage of decode-first mode can run
-// for the request: a prefill profile and a PD decider are configured, and the
-// request targets a P/D route.
-func (h *Handler) prefillCanRun(request *scheduling.InferenceRequest, profiles map[string]scheduling.SchedulerProfile) bool {
-	_, hasPrefillProfile := profiles[h.prefillProfile]
-	return hasPrefillProfile && h.pdDecider != nil && hasPDRoute(request)
 }
 
 // pickedEndpoints returns the endpoints a profile picked, or nil when the

@@ -162,6 +162,60 @@ func TestECCompatScheduleEncodeDecode(t *testing.T) {
 	assert.Equal(t, "encode-k1", pickedName(t, got, encode))
 }
 
+// TestECCompatScheduleEncodeBeforePrefillDecision runs a decode-first E/P/D scheduler with
+// ec-compat-filter in the encode and prefill profiles. The prefill stage is decided after encode,
+// so the filter compares the encode candidates with the decode pick.
+func TestECCompatScheduleEncodeBeforePrefillDecision(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{})
+	handler := disagg.NewDisaggProfileHandler(decode, prefill, encode,
+		&disagg.AlwaysDisaggPDDecider{}, disagg.NewAlwaysDisaggEncodeDecider())
+	scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, map[string]fwksched.SchedulerProfile{
+		decode:  ecCompatSchedProfile(ctx, bylabel.NewDecodeRole()),
+		encode:  ecCompatSchedProfile(ctx, bylabel.NewEncodeRole(), filter),
+		prefill: ecCompatSchedProfile(ctx, bylabel.NewPrefillRole(), filter),
+	}))
+	pool := []fwksched.Endpoint{
+		ecCompatSchedEndpoint(t, "decode-k1", bylabel.RoleDecode, "k1", 0),
+		ecCompatSchedEndpoint(t, "encode-k2", bylabel.RoleEncode, "k2", 0),
+		ecCompatSchedEndpoint(t, "encode-k1", bylabel.RoleEncode, "k1", 5),
+		ecCompatSchedEndpoint(t, "prefill-k2", bylabel.RolePrefill, "k2", 0),
+		ecCompatSchedEndpoint(t, "prefill-k1", bylabel.RolePrefill, "k1", 5),
+	}
+
+	got, err := scheduler.Schedule(ctx, imageRequest(), pool)
+	require.NoError(t, err)
+	assert.Equal(t, "decode-k1", pickedName(t, got, decode))
+	assert.Equal(t, "encode-k1", pickedName(t, got, encode))
+	assert.Equal(t, "prefill-k1", pickedName(t, got, prefill))
+}
+
+// TestECCompatScheduleNoEncoderForDecodePick checks that the encode stage is skipped when no
+// encode candidate is compatible with the decode pick, although the prefill pick reads the
+// encoder cache and a prefill candidate has the key of the encoder.
+func TestECCompatScheduleNoEncoderForDecodePick(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{})
+	handler := disagg.NewDisaggProfileHandler(decode, prefill, encode,
+		&disagg.AlwaysDisaggPDDecider{}, disagg.NewAlwaysDisaggEncodeDecider())
+	scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, map[string]fwksched.SchedulerProfile{
+		decode:  ecCompatSchedProfile(ctx, bylabel.NewDecodeRole()),
+		encode:  ecCompatSchedProfile(ctx, bylabel.NewEncodeRole(), filter),
+		prefill: ecCompatSchedProfile(ctx, bylabel.NewPrefillRole(), filter),
+	}))
+	pool := []fwksched.Endpoint{
+		ecCompatSchedEndpoint(t, "decode-k1", bylabel.RoleDecode, "k1", 0),
+		ecCompatSchedEndpoint(t, "encode-k2", bylabel.RoleEncode, "k2", 0),
+		ecCompatSchedEndpoint(t, "prefill-k2", bylabel.RolePrefill, "k2", 0),
+	}
+
+	got, err := scheduler.Schedule(ctx, imageRequest(), pool)
+	require.NoError(t, err)
+	assert.Equal(t, "decode-k1", pickedName(t, got, decode))
+	assert.Equal(t, "prefill-k2", pickedName(t, got, prefill))
+	assert.Nil(t, got.ProfileResults[encode])
+}
+
 // TestECCompatScheduleWithoutPDRoute runs E/P/D schedulers with ec-compat-filter in every
 // profile for a request without a P/D route. The prefill stage is skipped, so the decode pick
 // reads the encoder cache and the filter checks the encode-decode pair.

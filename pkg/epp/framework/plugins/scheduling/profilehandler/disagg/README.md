@@ -390,8 +390,9 @@ The filter reads the endpoints that `disagg-profile-handler` publishes for the p
 |---------|---------------------|-----------------|
 | Profile of the stage that reads the encoder cache, when it runs after encode | The encode picks | Candidates that can read the encoder cache of every encode pick. |
 | Encode, when the reading endpoint is already picked | The reading endpoint | Encode candidates whose encoder cache the reading endpoint can read. |
+| Encode in `decode-first` order | The decode pick | Encode candidates whose encoder cache the decode pick can read. |
 
-The prefill pick reads the encoder cache when a prefill stage runs, and the decode pick reads it otherwise. The handler selects the reader for each request: a request without a P/D route skips the prefill stage, so in E/P/D the decode pick reads the encoder cache for that request. Add the filter to each profile that can hold the reader or the encoder:
+The prefill pick reads the encoder cache when a prefill stage runs, and the decode pick reads it otherwise. The handler selects the reader for each request: a request without a P/D route skips the prefill stage, so in E/P/D the decode pick reads the encoder cache for that request. In `decode-first` order the prefill stage is decided after encode, so the encode candidates are compared with the decode pick, and the prefill candidates with the encode picks. Add the filter to each profile that can hold the reader or the encoder:
 
 | Stage order | Deployment | Profile for the filter |
 |-------------|------------|------------------------|
@@ -448,7 +449,7 @@ schedulingProfiles:
 
 #### Limitations
 
-- In `decode-first` order with a prefill decider, the decode endpoint is picked before the encode stage and the prefill decision is made after it. When the decider declines prefill for a request, the decode endpoint reads the encoder cache and the filter does not check that pair.
+- In `decode-first` order, the encode candidates are compared with the decode pick also when a prefill stage runs for the request. The filter can remove an encode endpoint whose encoder cache the prefill endpoints can read. When it removes every encode candidate, the request runs without an encode stage. In E/P/D, give the decode endpoints a key that the encode endpoints match.
 
 ---
 
