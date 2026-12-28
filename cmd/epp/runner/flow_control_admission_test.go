@@ -179,8 +179,8 @@ func startAdmissionCoordinator(t *testing.T, gateway, pipeline string) string {
 }
 
 // A standalone EPP admits every request that passes the gateway on its own. The
-// standalone Coordinator sends each leg through it, so a request with a prefill
-// leg enters the flow-control queue twice. Without the gate no call enters it.
+// standalone Coordinator sends each step through it, so a request with a prefill
+// step enters the flow-control queue twice. Without the gate no call enters it.
 func TestStandaloneEPP_FlowControlAdmissionsPerRequest(t *testing.T) {
 	const (
 		passthrough   = "pipeline:\n  steps: []\n"

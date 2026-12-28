@@ -27,18 +27,6 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
-// flowControlGate turns on flow control with a detector that sees a free pool.
-const flowControlGate = `featureGates:
-  - flowControl
-flowControl:
-  saturationDetector:
-    pluginRef: concurrency
-`
-
-const concurrencyDetector = `  - name: concurrency
-    type: concurrency-detector
-`
-
 // admissions returns how many calls left the flow-control queue for a worker.
 func admissions(t *testing.T) uint64 {
 	t.Helper()
@@ -61,7 +49,7 @@ func admissions(t *testing.T) uint64 {
 }
 
 // The linked router admits each worker call on its own: a request with a prefill
-// leg enters the flow-control queue twice. Without the gate no call enters it.
+// step enters the flow-control queue twice. Without the gate no call enters it.
 func TestRunRouter_FlowControlAdmissionsPerRequest(t *testing.T) {
 	const (
 		passthrough   = "pipeline:\n  steps: []\n"
@@ -69,6 +57,10 @@ func TestRunRouter_FlowControlAdmissionsPerRequest(t *testing.T) {
 		prefillDecode = "pipeline:\n  kv_connector: kv-nixl\n  steps:\n    - type: prefill\n    - type: decode\n"
 		// The worker is the render service too. That call does not pass the EPP.
 		tokenizeOnce = "pipeline:\n  kv_connector: kv-nixl\n  steps:\n    - type: render\n      params:\n        address: WORKER\n    - type: prefill\n    - type: decode\n"
+
+		// Flow control with a detector that sees a free pool.
+		concurrencyDetector = "  - name: concurrency\n    type: concurrency-detector\n"
+		flowControlGate     = "featureGates:\n  - flowControl\nflowControl:\n  saturationDetector:\n    pluginRef: concurrency\n"
 	)
 	for _, tc := range []struct {
 		name, pipeline string
