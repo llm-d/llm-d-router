@@ -115,8 +115,9 @@ The evictor names no cache group or rank, and its medium is not the one that
 vLLM uses. So a removal counts for every group and rank of the pod, in the tier
 that `evictorDeviceTier` names (default `storage`; `shared_storage` for the
 `llmd_fs_backend` of llm-d-kv-cache). The evictor cannot repeat a removal
-either. After a gap in its sequence or a reconnect, the router clears that tier
-of the pod, which fills again as the engine stores blocks.
+either. After a gap in its sequence, a lost connection or a failed attempt to
+connect, the router clears that tier of the pod, which fills again as the engine
+stores blocks.
 
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
 the engine serves KV-event snapshots (offset by data-parallel rank like

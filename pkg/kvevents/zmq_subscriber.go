@@ -86,8 +86,9 @@ type zmqSubscriber struct {
 	retired           bool
 	subscriberMetrics *metrics.SubscriberMetrics
 
-	// connected and lastTopic are kept for a deviceTier stream only.
-	connected bool
+	// attempted is set by the first attempt to connect. It and lastTopic are used
+	// for a deviceTier stream only.
+	attempted bool
 	lastTopic string
 
 	// Stream state persists across reconnections within subscriber lifetime.
@@ -209,6 +210,8 @@ func (z *zmqSubscriber) Start(ctx context.Context) {
 // and listens for messages.
 func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 	logger := log.FromContext(ctx).WithName("zmq-subscriber")
+	retry := z.attempted
+	z.attempted = true
 
 	// Disable zmq4's automatic reconnect to avoid a data race in the library:
 	// when autoReconnect is true, scheduleRmConn calls Dial which writes
@@ -240,14 +243,13 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		return
 	}
 
-	if z.deviceTier != "" {
-		if z.connected {
-			logger.Info("Reconnected to a stream without a snapshot, clearing its tier",
-				"deviceTier", z.deviceTier, "endpoint", z.endpoint)
-			z.resetForSource(z.lastTopic)
-			z.hasLastLiveSeq = false
-		}
-		z.connected = true
+	if z.deviceTier != "" && retry {
+		// The publisher may have started, and deleted files, since any earlier
+		// attempt, also one that found no publisher.
+		logger.Info("Connected again to a stream without a snapshot, clearing its tier",
+			"deviceTier", z.deviceTier, "endpoint", z.endpoint)
+		z.resetForSource(z.lastTopic)
+		z.hasLastLiveSeq = false
 	}
 
 	// A ChunkedSnapshotDecoder engine names its topic in the snapshot, so the

@@ -24,10 +24,12 @@ import (
 	"time"
 
 	"github.com/go-zeromq/zmq4"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 )
@@ -160,6 +162,29 @@ func TestEvictorSubscriber_ReconnectClearsTheTier(t *testing.T) {
 	waitSubscribed(t, h.evictor)
 	h.remove(t, 1, 200)
 	h.requireTiers(t, 200, "gpu")
+}
+
+// An evictor that starts late can delete files before the next attempt to connect.
+func TestEvictorSubscriber_FailedConnectClearsTheTier(t *testing.T) {
+	h := newEvictorHarness(t)
+	late := zmq4.NewPub(h.ctx)
+	address := listenEphemeral(t, late)
+	require.NoError(t, late.Close())
+	connectErrors := func() float64 {
+		return testutil.ToFloat64(metrics.ZMQErrors.WithLabelValues("ns/pod/evictor", "connect"))
+	}
+	before := connectErrors()
+	require.NoError(t, h.subManager.EnsureEvictorSubscriber(h.ctx, "ns/pod", evictorTestSource, address, "", "kv@"))
+	h.store(t, 100)
+	require.Eventually(t, func() bool { return connectErrors() > before }, 10*time.Second, 10*time.Millisecond)
+	h.requireTiers(t, 100, "gpu", "storage")
+
+	late = zmq4.NewPub(h.ctx)
+	defer late.Close()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.NoError(c, late.Listen(address))
+	}, 5*time.Second, 20*time.Millisecond)
+	h.requireTiers(t, 100, "gpu")
 }
 
 // The engine's subscriber and the evictor's share the pod's identity. One of
