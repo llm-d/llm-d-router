@@ -3119,7 +3119,8 @@ reload_config='{
   "kind": "EndpointPickerConfig",
   "plugins": [
     {"type": "prefix-cache-scorer"},
-    {"type": "metrics-data-source", "parameters": {"path": "/metrics"}}
+    {"type": "metrics-data-source", "parameters": {"path": "/metrics"}},
+    {"type": "disaggregatedset-rollout-screener", "parameters": {"revisionGating": {"mode": "max-role", "requiredRoles": ["decode"], "trafficSplit": {"percent": {"canary": 10}}}}}
   ],
   "schedulingProfiles": [
     {"name": "default", "plugins": [{"pluginRef": "prefix-cache-scorer", "weight": 1}]}
@@ -3160,14 +3161,20 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   reload_name="${TEMP_DIR}/${chart}-reload-name.yaml"
   reload_chart="${SCRIPT_ROOT}/config/charts/${chart}"
   reload_weight_arg='router.epp.pluginsConfig.schedulingProfiles[0].plugins[0].weight=2'
+  reload_split="${TEMP_DIR}/${chart}-reload-split.yaml"
+  reload_split_arg='router.epp.pluginsConfig.plugins[2].parameters.revisionGating.trafficSplit.percent.canary=50'
+  reload_gating="${TEMP_DIR}/${chart}-reload-gating.yaml"
 
   "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" > "${reload_base}" || exit 1
   "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "${reload_weight_arg}" > "${reload_weight}" || exit 1
   reload_template=$(reload_pod_template "${reload_base}") || exit 1
   reload_weight_template=$(reload_pod_template "${reload_weight}") || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "${reload_split_arg}" > "${reload_split}" || exit 1
+  reload_split_template=$(reload_pod_template "${reload_split}") || exit 1
   if grep -Eq -- '--watch-config-file|EPP_STARTUP_CONFIG_REVISION' <<< "${reload_template}" ||
-     [ "${reload_template}" = "${reload_weight_template}" ]; then
-    echo "${chart}: config reload must be disabled by default and profile edits must roll EPP"
+     [ "${reload_template}" = "${reload_weight_template}" ] ||
+     [ "${reload_template}" = "${reload_split_template}" ]; then
+    echo "${chart}: config reload must be disabled by default and profile and trafficSplit edits must roll EPP"
     exit 1
   fi
 
@@ -3178,6 +3185,9 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     --set 'router.epp.pluginsConfig.plugins[1].parameters.path=/alternate-metrics' > "${reload_static}" || exit 1
   "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" \
     --set 'router.epp.pluginsConfig.schedulingProfiles[0].name=renamed' > "${reload_name}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "${reload_split_arg}" > "${reload_split}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" \
+    --set 'router.epp.pluginsConfig.plugins[2].parameters.revisionGating.mode=sum' > "${reload_gating}" || exit 1
 
   reload_template=$(reload_pod_template "${reload_base}") || exit 1
   reload_weight_template=$(reload_pod_template "${reload_weight}") || exit 1
@@ -3193,7 +3203,15 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     echo "${chart}: a profile edit must update the mounted config without changing the EPP pod template"
     exit 1
   fi
-  for changed_config in "${reload_static}" "${reload_name}"; do
+  reload_split_template=$(reload_pod_template "${reload_split}") || exit 1
+  reload_split_revision=$(reload_startup_revision "${reload_split}") || exit 1
+  if [ "${reload_template}" != "${reload_split_template}" ] ||
+     [ "${reload_revision}" != "${reload_split_revision}" ] ||
+     ! "${YQ}" -e "${reload_config_expr}"' | .plugins[2].parameters.revisionGating.trafficSplit.percent.canary == 50' "${reload_split}" >/dev/null; then
+    echo "${chart}: a trafficSplit edit must update the mounted config without changing the EPP pod template"
+    exit 1
+  fi
+  for changed_config in "${reload_static}" "${reload_name}" "${reload_gating}"; do
     changed_template=$(reload_pod_template "${changed_config}") || exit 1
     changed_revision=$(reload_startup_revision "${changed_config}") || exit 1
     if [ "${reload_template}" = "${changed_template}" ] ||

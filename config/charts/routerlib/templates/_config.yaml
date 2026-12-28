@@ -275,6 +275,17 @@ grpcAllowedMethods:
         weight: 1
   {{- end }}
   {{- if $pluginsConfig }}
+  {{- if and $.checksum (kindIs "slice" $pluginsConfig.plugins) }}
+    {{- /* Reload applies a changed revisionGating.trafficSplit of a disaggregatedset-rollout-screener. */}}
+    {{- $pluginsConfig = deepCopy $pluginsConfig }}
+    {{- range $pluginsConfig.plugins }}
+      {{- if and (kindIs "map" .) (eq (toString .type) "disaggregatedset-rollout-screener") (kindIs "map" .parameters) }}
+        {{- if kindIs "map" .parameters.revisionGating }}
+          {{- $_ := unset .parameters.revisionGating "trafficSplit" }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
   {{- if and $.checksum (kindIs "slice" $pluginsConfig.schedulingProfiles) }}
     {{- /* Reload checks profile names as a set and applies changes to their plugin lists. */}}
     {{- $profiles := list }}

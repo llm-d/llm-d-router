@@ -783,7 +783,8 @@ the target version's route restrictions before removing an allowlist.
 
 Set `router.epp.watchConfigFile: true` and provide the selected EPP config through
 `router.epp.pluginsConfig`. Supported edits to the plugin lists of existing
-scheduling profiles reload in place during `helm upgrade`.
+scheduling profiles, and to `revisionGating.trafficSplit` of a
+`disaggregatedset-rollout-screener`, reload in place during `helm upgrade`.
 
 Enabling the watcher or switching from bundled config to structured values
 triggers a one-time EPP rollout. Adding, removing, or renaming a profile,
