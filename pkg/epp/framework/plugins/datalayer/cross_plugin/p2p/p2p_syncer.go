@@ -608,6 +608,12 @@ func (s *P2PSyncer) TypedName() fwkplugin.TypedName {
 	return s.typedName
 }
 
+// TLSEnabled reports whether peer connections use TLS. TLS checks the
+// namespace and pod name in the ID of each peer against its certificate.
+func (s *P2PSyncer) TLSEnabled() bool {
+	return s.tls != nil
+}
+
 // SetPeerSource supplies the discovered peer set. Peers are read on every
 // maintenance tick, so peers that join or leave later are picked up.
 func (s *P2PSyncer) SetPeerSource(source fwkdl.PeerSource) {

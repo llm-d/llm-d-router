@@ -6,7 +6,7 @@ GATEWAY_API_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-
 # Pinned vllm-project/vllm ref (tag or commit SHA) for upstream vLLM .proto schemas (rust/proto).
 VLLM_REF ?= a5f630aad68edefed6a7dce97082cf7482e5bda8
 # Pinned sgl-project/sglang ref (tag or commit SHA) for SGLang .proto schemas.
-SGLANG_REF ?= f9ebb45c2f3f685e866b7f31dda9ed1cca77cf6d
+SGLANG_REF ?= c19eb5a94c714e12f3701f3986c339a50231a3ed
 
 ## Location to install dependencies to
 LOCALBIN ?= $(shell pwd)/bin

@@ -240,9 +240,11 @@ pipeline:
   # worker_protocol selects the upstream protocol for HTTP /inference/v1/generate.
   #   http (default) - forward HTTP JSON to /inference/v1/generate on workers.
   #   grpc           - translate HTTP /inference/v1/generate to vllm.Inference gRPC.
+  # vLLM gRPC rejects kv-sglang on both prefill and decode.
   # With grpc, the coordinator still requires a render step when worker_format
   # is tokens for requests that run directly through the pipeline.
   # Native gRPC paths always use gRPC upstream regardless of this setting.
+  # For native SGLang gRPC, use kv-sglang on both steps for a KV handoff.
   # env: COORDINATOR_PIPELINE_WORKER_PROTOCOL
   # worker_protocol: http
 
@@ -659,7 +661,8 @@ pipeline:
         # worker_format: passthrough
 
         # ec_connector overrides pipeline.ec_connector for this step only.
-        # Rarely needed.
+        # Rarely needed. With ec-nixl here, prefill (decode, if there is no
+        # prefill) must also use ec-nixl.
         # ec_connector: ec-nixl
 
     # -------------------------------------------------------------------
@@ -672,7 +675,12 @@ pipeline:
       #   step override the wire format independently.
       #   worker_format: passthrough
       #   ec_connector: ec-nixl     # overrides pipeline.ec_connector
-      #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
+      #   kv_connector: kv-nixl     # overrides pipeline.kv_connector.
+      #                             # Pair kv-nixl with kv-nixl.
+      #                             # Pair kv-offloading with kv-offloading.
+      #                             # With HTTP workers, kv-sglang decode
+      #                             # also accepts kv-nixl prefill params.
+      #                             # See worker_protocol for gRPC routes.
       #   forward_prompt_token_ids: false   # same as on the decode step;
       #                                     # rejected with
       #                                     # worker_format: tokens
@@ -682,7 +690,8 @@ pipeline:
     # -------------------------------------------------------------------
     - type: decode
       # params:
-      #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
+      #   kv_connector: kv-nixl     # overrides pipeline.kv_connector; see
+      #                             # the prefill step for valid pairs
       #   ec_connector: ec-nixl     # overrides pipeline.ec_connector
       #
       #   prompt_token_parity compares the prompt token count the decode
