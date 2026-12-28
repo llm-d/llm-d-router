@@ -24,7 +24,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	. "github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
@@ -193,4 +195,51 @@ func TestBatchWritesFlushReportsFailedWrites(t *testing.T) {
 	server.Close()
 	require.NoError(t, view.Add(t.Context(), []BlockHash{103}, []BlockHash{3}, pods))
 	require.Error(t, flush(t.Context()))
+}
+
+// A view of a traced index has a span for every read and send, under the call
+// that caused it.
+func TestBatchWritesSpans(t *testing.T) {
+	recorder := setupSpanRecorder(t)
+	server := miniredis.RunT(t)
+	index := newRedisIndexOn(t, server)
+	pods := []PodEntry{{PodIdentifier: "a", DeviceTier: "gpu"}}
+
+	view, flush := BatchWrites(index)
+	require.NoError(t, view.Add(t.Context(), []BlockHash{100}, []BlockHash{1}, pods))
+	require.NoError(t, view.Evict(t.Context(), EngineKey, []BlockHash{100}, pods))
+	require.NoError(t, flush(t.Context()))
+	require.Empty(t, recorder.Ended(), "no spans without a traced index")
+
+	view, flush = BatchWrites(NewTracedIndex(NewInstrumentedIndex(index)))
+	require.NoError(t, view.Add(t.Context(), []BlockHash{101}, []BlockHash{1}, pods))
+	// The batch does not know 102 and 103, so it sends the queued HSET and ZADD
+	// before it reads them.
+	require.NoError(t, view.Evict(t.Context(), EngineKey, []BlockHash{102, 103}, pods))
+	require.NoError(t, flush(t.Context()))
+	spans := recorder.Ended()
+	require.Len(t, spans, 4, "a flush with nothing queued has no span")
+	evict := spanByName(t, spans, "index_evict")
+	sent, read := spanByName(t, spans, "index_flush"), spanByName(t, spans, "index_resolve")
+	require.Equal(t, evict.SpanContext().SpanID(), sent.Parent().SpanID())
+	require.Equal(t, evict.SpanContext().SpanID(), read.Parent().SpanID())
+	require.EqualValues(t, 2, spanAttributes(sent)[semconv.LLMDKVCacheIndexFlushCommandCountKey].AsInt64())
+	require.EqualValues(t, 2, spanAttributes(read)[semconv.LLMDKVCacheIndexResolveEngineKeyCountKey].AsInt64())
+	require.NotContains(t, spanAttributes(sent), semconv.LLMDKVCacheIndexFlushFailedCommandCountKey)
+	require.Equal(t, codes.Unset, sent.Status().Code)
+
+	require.NoError(t, server.Set("2", "not a hash"))
+	require.NoError(t, view.Add(t.Context(), nil, []BlockHash{2, 3, 4}, pods))
+	require.Error(t, flush(t.Context()))
+	failed := spanByName(t, recorder.Ended()[len(spans):], "index_flush")
+	require.Equal(t, codes.Error, failed.Status().Code)
+	require.EqualValues(t, 3, spanAttributes(failed)[semconv.LLMDKVCacheIndexFlushCommandCountKey].AsInt64())
+	require.EqualValues(t, 1, spanAttributes(failed)[semconv.LLMDKVCacheIndexFlushFailedCommandCountKey].AsInt64())
+
+	server.SetError("LOADING")
+	_, err := view.GetRequestKeys(t.Context(), []BlockHash{104})
+	require.Error(t, err)
+	reads := recorder.Ended()
+	require.Equal(t, "index_resolve", reads[len(reads)-1].Name())
+	require.Equal(t, codes.Error, reads[len(reads)-1].Status().Code)
 }

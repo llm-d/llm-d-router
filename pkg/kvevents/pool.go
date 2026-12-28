@@ -635,8 +635,6 @@ func (p *Pool) flushIndex(ctx context.Context, index *batchIndex, podIdentifier 
 		return
 	}
 	if err := index.flush(ctx); err != nil {
-		// The index spans cover queueing the writes and cannot report a failed send.
-		trace.SpanFromContext(ctx).SetStatus(codes.Error, err.Error())
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to write an event batch to the index",
 			"podIdentifier", podIdentifier)
 	}

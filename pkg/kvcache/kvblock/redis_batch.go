@@ -23,7 +23,13 @@ import (
 	"slices"
 
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"k8s.io/apimachinery/pkg/util/sets"
+
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 )
 
 // redisBatchMaxCommands is the number of queued commands at which a write batch
@@ -40,17 +46,22 @@ const redisBatchMaxCommands = 4096
 // itself. A view belongs to one goroutine. Flush it before writing to the same
 // keys through index.
 func BatchWrites(index Index) (view Index, flush func(context.Context) error) {
+	return batchWrites(index, false)
+}
+
+func batchWrites(index Index, traced bool) (view Index, flush func(context.Context) error) {
 	switch t := index.(type) {
 	case *RedisIndex:
 		batch := newRedisWriteBatch(t)
+		batch.traced = traced
 		return batch, batch.flush
 	case *instrumentedIndex:
-		if next, flush := BatchWrites(t.next); flush != nil {
+		if next, flush := batchWrites(t.next, traced); flush != nil {
 			batch := &instrumentedBatch{instrumentedIndex: &instrumentedIndex{next: next}, send: flush}
 			return batch, batch.flush
 		}
 	case *tracedIndex:
-		if next, flush := BatchWrites(t.next); flush != nil {
+		if next, flush := batchWrites(t.next, true); flush != nil {
 			return &tracedIndex{next: next}, flush
 		}
 	}
@@ -69,6 +80,9 @@ type redisWriteBatch struct {
 	scriptQueued bool
 	// err collects the failures of pipelines sent before the flush.
 	err error
+	// traced adds a span to every read and send. The spans of Add and Evict on
+	// the view cover queueing the writes.
+	traced bool
 }
 
 type batchMapping struct {
@@ -188,7 +202,7 @@ func (b *redisWriteBatch) load(ctx context.Context, engineKeys []BlockHash) erro
 		return nil
 	}
 	b.send(ctx)
-	mappings, err := b.index.readMappings(ctx, unknown)
+	mappings, err := b.resolve(ctx, unknown)
 	if err != nil {
 		return err
 	}
@@ -196,6 +210,25 @@ func (b *redisWriteBatch) load(ctx context.Context, engineKeys []BlockHash) erro
 		b.mappings[ek] = batchMapping{members: mappings[i]}
 	}
 	return nil
+}
+
+func (b *redisWriteBatch) resolve(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	ctx, span := b.startSpan(ctx, "index_resolve")
+	defer span.End()
+	span.SetAttributes(semconv.LLMDKVCacheIndexResolveEngineKeyCount(len(engineKeys)))
+
+	mappings, err := b.index.readMappings(ctx, engineKeys)
+	if err != nil {
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return mappings, err
+}
+
+func (b *redisWriteBatch) startSpan(ctx context.Context, name string) (context.Context, trace.Span) {
+	if !b.traced {
+		return ctx, tracenoop.Span{}
+	}
+	return tracing.Tracer(TracerScope).Start(ctx, name, trace.WithSpanKind(trace.SpanKindInternal))
 }
 
 func (b *redisWriteBatch) Lookup(ctx context.Context, requestKeys []BlockHash,
@@ -219,8 +252,24 @@ func (b *redisWriteBatch) sendIfFull(ctx context.Context) {
 
 // send executes the queued commands and keeps their first error for flush.
 func (b *redisWriteBatch) send(ctx context.Context) {
-	if _, err := b.pipe.Exec(ctx); err != nil {
+	if b.pipe.Len() == 0 {
+		return
+	}
+	ctx, span := b.startSpan(ctx, "index_flush")
+	defer span.End()
+	span.SetAttributes(semconv.LLMDKVCacheIndexFlushCommandCount(b.pipe.Len()))
+
+	cmds, err := b.pipe.Exec(ctx)
+	if err != nil {
 		b.err = errors.Join(b.err, err)
+		failed := 0
+		for _, cmd := range cmds {
+			if cmd.Err() != nil {
+				failed++
+			}
+		}
+		span.SetAttributes(semconv.LLMDKVCacheIndexFlushFailedCommandCount(failed))
+		span.SetStatus(codes.Error, err.Error())
 	}
 	b.scriptQueued = false
 }

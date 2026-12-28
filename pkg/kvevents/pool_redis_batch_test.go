@@ -284,17 +284,25 @@ func TestProcessEventBatch_RedisClearInsideBatch(t *testing.T) {
 	require.ElementsMatch(t, []string{requestKey.String(), "engine:" + engineKey.String()}, server.Keys())
 }
 
-func TestProcessRawMessage_RedisWriteFailureMarksSpan(t *testing.T) {
+func TestProcessRawMessage_RedisSpans(t *testing.T) {
 	recorder := setupEventSpanRecorder(t)
-	pool := newTracingPool(t)
 	index, server := newRedisIndexForPool(t)
-	pool.index = index
-	pool.adapter = &sourceEndpointAdapter{}
-
 	server.SetError("NOREPLICAS")
-	pool.processRawMessage(t.Context(), &RawMessage{
+	msg := &RawMessage{
 		Topic: "kv@10.0.0.1:8000@test-model", Payload: []byte{1}, SourceEndpoint: "10.0.0.1:8000",
-	})
+	}
 
-	require.Equal(t, codes.Error, findEventSpan(t, recorder, "events_process").Status().Code)
+	untraced, _, _ := newTestPool(t, 16)
+	untraced.index = kvblock.NewTracedIndex(index)
+	untraced.adapter = &sourceEndpointAdapter{}
+	untraced.processRawMessage(t.Context(), msg)
+	require.Empty(t, recorder.Ended(), "no spans when Config.Tracing is false")
+
+	pool := newTracingPool(t)
+	pool.index = kvblock.NewTracedIndex(index)
+	pool.adapter = &sourceEndpointAdapter{}
+	pool.processRawMessage(t.Context(), msg)
+	flush := findEventSpan(t, recorder, "index_flush")
+	require.Equal(t, findEventSpan(t, recorder, "events_process").SpanContext().SpanID(), flush.Parent().SpanID())
+	require.Equal(t, codes.Error, flush.Status().Code)
 }
