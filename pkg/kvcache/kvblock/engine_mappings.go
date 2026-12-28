@@ -59,17 +59,14 @@ type engineMappings struct {
 	byEngineKey map[BlockHash]engineKeyRef
 	// oldest and newest are the ends of the idle list.
 	oldest, newest *engineMapping
-	// idleByRequestKey holds the mapping of a request key that became idle last.
-	idleByRequestKey map[BlockHash]*engineMapping
 	// unsettled collects the mappings that may have no entries, for settle.
 	unsettled []*engineMapping
 }
 
 func newEngineMappings(size int) *engineMappings {
 	return &engineMappings{
-		size:             size,
-		byEngineKey:      make(map[BlockHash]engineKeyRef),
-		idleByRequestKey: make(map[BlockHash]*engineMapping),
+		size:        size,
+		byEngineKey: make(map[BlockHash]engineKeyRef),
 	}
 }
 
@@ -177,9 +174,6 @@ func (t *engineMappings) link(m *engineMapping) {
 		t.oldest = m
 	}
 	t.newest = m
-	for _, requestKey := range m.requestKeys {
-		t.idleByRequestKey[requestKey] = m
-	}
 }
 
 // unlink removes m from the idle list.
@@ -195,9 +189,4 @@ func (t *engineMappings) unlink(m *engineMapping) {
 		t.newest = m.prev
 	}
 	m.idle, m.prev, m.next = false, nil, nil
-	for _, requestKey := range m.requestKeys {
-		if t.idleByRequestKey[requestKey] == m {
-			delete(t.idleByRequestKey, requestKey)
-		}
-	}
 }

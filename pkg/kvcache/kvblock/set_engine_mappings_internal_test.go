@@ -55,7 +55,8 @@ func storedMapping(idx *InMemoryIndex, engineKey BlockHash) ([]BlockHash, bool) 
 // TestSetEngineMappingsMatchesMapBuild requires setEngineMappings to store
 // exactly what engineToRequestMapping builds, over randomized geometries,
 // key-count ratios, and boundary placements. Engine keys are distinct per
-// call, matching the per-event invariant setEngineMappings documents.
+// call or repeated for each of their request keys, as setEngineMappings
+// documents.
 func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	for iter := 0; iter < 500; iter++ {
@@ -63,6 +64,13 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 		r := 1 + rng.Intn(48)
 		engineKeys := distinctKeys(rng, e)
 		requestKeys := distinctKeys(rng, r)
+		if e < r && rng.Intn(2) == 0 {
+			repeated := make([]BlockHash, r)
+			for i := range repeated {
+				repeated[i] = engineKeys[i*e/r]
+			}
+			engineKeys = repeated
+		}
 
 		var geometry []EngineGeometry
 		if rng.Intn(2) == 0 {

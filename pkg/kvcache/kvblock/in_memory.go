@@ -199,11 +199,11 @@ func (pc *PodCache) publish(entries []EntryRef) (slots int) {
 // addAll inserts records with LRU semantics: an existing entry refreshes its
 // recency, a new entry appends, and overflow evicts the entry overflowVictim
 // selects. capacity bounds the entry count; a non-positive capacity leaves it
-// unbounded. The entries are stored under mapping, or under one that
-// adoptMapping selects when it is nil. It returns the entry-count change, the
+// unbounded. The entries are stored under mapping. When it is nil, an existing
+// entry keeps the one it has. It returns the entry-count change, the
 // count of pods dropped by the capacity bound, and the change in allocated entry
 // slots. The caller holds the index's mu, for the holds on table's mappings.
-func (pc *PodCache) addAll(recs []EntryRef, capacity int, requestKey BlockHash, mapping *engineMapping, table *engineMappings) (delta, truncated, slots int) {
+func (pc *PodCache) addAll(recs []EntryRef, capacity int, mapping *engineMapping, table *engineMappings) (delta, truncated, slots int) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	entries, changed := pc.load(), false
@@ -227,10 +227,6 @@ func (pc *PodCache) addAll(recs []EntryRef, capacity int, requestKey BlockHash, 
 			drop = len(entries)
 			delta++
 		}
-		// A speculative entry needs no mapping: it is removed by its request key.
-		if rec.mapping == nil && !rec.Speculative {
-			rec.mapping = adoptMapping(entries, rec.PodOrdinal, table.idleByRequestKey[requestKey])
-		}
 		var old *engineMapping
 		if drop < len(entries) {
 			old = entries[drop].mapping
@@ -245,27 +241,6 @@ func (pc *PodCache) addAll(recs []EntryRef, capacity int, requestKey BlockHash, 
 		slots = pc.publish(entries)
 	}
 	return delta, truncated, slots
-}
-
-// adoptMapping selects the mapping for a pod's new entry when the caller does not
-// name an engine key, as for a store from an offload tier. The engine will remove
-// the block by a key it has used before: the key of the pod's other entry, else one
-// whose last entry is gone, else the key of another pod with the same hashes.
-func adoptMapping(entries []EntryRef, pod uint32, idle *engineMapping) *engineMapping {
-	var other *engineMapping
-	for i := range entries {
-		if entries[i].mapping == nil {
-			continue
-		}
-		other = entries[i].mapping
-		if entries[i].PodOrdinal == pod {
-			return other
-		}
-	}
-	if idle != nil {
-		return idle
-	}
-	return other
 }
 
 // indexOf returns the position of entry, or -1.
@@ -571,7 +546,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 		if len(mappings) > 0 {
 			mapping = mappings[i]
 		}
-		delta, truncated, slots := podCache.addAll(records, m.podCacheSize, requestKey, mapping, m.engineMappings)
+		delta, truncated, slots := podCache.addAll(records, m.podCacheSize, mapping, m.engineMappings)
 		m.entries.Add(int64(delta))
 		m.entrySlots.Add(int64(slots))
 		if truncated > 0 {
@@ -600,10 +575,9 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 // stored mapping, and the clones replace the per-mapping slices the
 // map-based build allocated. Each run is capped at its length, so an append
 // to a run returned to a caller allocates instead of writing the next engine
-// key's run. Engine keys within one Add are distinct
-// (per-event block hashes are chained); a repeated engine key would keep
-// only its first run, where the map-based build accumulated all of them. The
-// caller holds mu.
+// key's run. Engine keys within one Add are distinct (per-event block hashes are
+// chained), except for a key that is repeated for each of its request keys: its
+// neighbors form one run. The caller holds mu.
 //
 // It returns the mapping of each request key, in out's storage when that is large
 // enough, or nil for a request key that no engine key maps to.
@@ -626,7 +600,7 @@ func (m *InMemoryIndex) setEngineMappings(out []*engineMapping, engineKeys, requ
 	for next := n; next > 0; {
 		pe := (next - 1) * e / n
 		prev := next - 1
-		for prev > 0 && (prev-1)*e/n == pe {
+		for prev > 0 && ((prev-1)*e/n == pe || r == n && engineKeys[(prev-1)*e/n] == engineKeys[pe]) {
 			prev--
 		}
 		lo := prev * r / n

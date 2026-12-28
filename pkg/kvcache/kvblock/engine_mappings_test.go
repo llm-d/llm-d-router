@@ -126,24 +126,24 @@ func TestInMemoryIndexRemovalResolvesForAnOffloadedBlock(t *testing.T) {
 	}{
 		{name: "same_pod", offloaded: aCPU, store: func(t *testing.T, index *InMemoryIndex) {
 			add(t, index, []BlockHash{101}, block, aGPU)
-			add(t, index, nil, block, aCPU)
+			add(t, index, []BlockHash{101}, block, aCPU)
 			evict(t, index, 101, aGPU)
 		}},
 		{name: "same_pod_after_a_reset", offloaded: aCPU, store: func(t *testing.T, index *InMemoryIndex) {
 			add(t, index, []BlockHash{101}, block, aGPU)
 			require.NoError(t, index.Clear(t.Context(), "pod-a"))
-			add(t, index, nil, block, aCPU)
+			add(t, index, []BlockHash{101}, block, aCPU)
 		}},
 		{name: "other_pod_with_the_same_hashes", offloaded: bCPU, store: func(t *testing.T, index *InMemoryIndex) {
 			add(t, index, []BlockHash{101}, block, aGPU)
-			add(t, index, nil, block, bCPU)
+			add(t, index, []BlockHash{101}, block, bCPU)
 			evict(t, index, 101, aGPU)
 		}},
 		{name: "other_pod_with_other_hashes", offloaded: aCPU, store: func(t *testing.T, index *InMemoryIndex) {
 			add(t, index, []BlockHash{101}, block, aGPU)
 			add(t, index, []BlockHash{102}, block, bGPU)
 			evict(t, index, 101, aGPU)
-			add(t, index, nil, block, aCPU)
+			add(t, index, []BlockHash{101}, block, aCPU)
 			evict(t, index, 102, bGPU)
 		}},
 	} {
@@ -280,8 +280,13 @@ func TestInMemoryIndexRemovalResolvesAfterRandomUse(t *testing.T) {
 						stored[id] = map[string]bool{}
 					}
 					stored[id]["gpu"] = true
-				case action < 11 && stored[id]["gpu"] && len(holders(t, index, requestKeys[0])) > 0:
-					add(t, index, nil, requestKeys, onTier(held, "cpu"))
+				case action < 11 && stored[id] != nil:
+					// The event pool pairs each request key with the engine key that completes its block.
+					var completing []BlockHash
+					for i := range tc.request {
+						completing = append(completing, engineKeys[max((i+1)*tc.engine/tc.request-1, 0)])
+					}
+					add(t, index, completing, requestKeys, onTier(held, "cpu"))
 					stored[id]["cpu"] = true
 				case action < 14:
 					holders(t, index, requestKeys[0])
@@ -320,7 +325,7 @@ func TestInMemoryIndexConcurrentRemovalsLeaveNoEntry(t *testing.T) {
 					requestKeys = append(requestKeys, BlockHash(1+block))
 				}
 				assert.NoError(t, index.Add(t.Context(), engineKeys, requestKeys, gpu))
-				assert.NoError(t, index.Add(t.Context(), nil, requestKeys, cpu))
+				assert.NoError(t, index.Add(t.Context(), engineKeys, requestKeys, cpu))
 				assert.NoError(t, index.Evict(t.Context(), EngineKey, engineKeys, gpu))
 				if round%4 == 3 {
 					assert.NoError(t, index.Clear(t.Context(), cpu[0].PodIdentifier))
