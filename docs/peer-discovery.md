@@ -10,6 +10,7 @@
   - [Ordering contract](#ordering-contract)
   - [PeerStore](#peerstore)
 - [In-tree plugin: k8s-peer-discovery](#in-tree-plugin-k8s-peer-discovery)
+- [In-tree plugin: dns-peer-discovery](#in-tree-plugin-dns-peer-discovery)
 - [Selecting a peer discovery plugin in the EPP config](#selecting-a-peer-discovery-plugin-in-the-epp-config)
 - [Writing a peer discovery plugin](#writing-a-peer-discovery-plugin)
 
@@ -146,7 +147,9 @@ With a cluster-free discovery plugin, such as `file-discovery` or
 
 A syncer backed by its own store, such as `redis-syncer`, does not implement
 `PeerConsumer`. Peer discovery then still runs and the set is left unread; the
-runner logs that nothing consumes it.
+runner logs that nothing consumes it. The exception is `core-metrics-extractor`
+with `syncCrossReplicaState: true`, which reads the set so that
+[one replica scrapes each endpoint](../pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md#one-scrape-per-endpoint).
 
 See the `PeerDiscovery.Ready` godoc for how complete the peer set is.
 
@@ -177,12 +180,12 @@ leader runs the watch, so `Ready()` stays open on the other replicas.
 |---|---|---|---|
 | `selector` | `string` | yes | Kubernetes label selector matching this EPP Deployment's pods (e.g. `app=my-epp`). |
 | `port` | `string` | yes | Port peer replicas listen on for state sync. Pods do not self-report a service port, so it comes from config. Values must be in the range 1 through 65535. |
-| `namespace` | `string` | yes | Namespace of this EPP Deployment's pods. It must match the pool namespace (`--pool-namespace`, else the `NAMESPACE` environment variable, else `default`) because the Pod cache is scoped to the pool namespace; the EPP fails at startup otherwise. When the `NAMESPACE` environment variable is set, the plugin also validates the value against it at startup. |
+| `namespace` | `string` | no | Namespace of this EPP Deployment's pods. Defaults to the `NAMESPACE` environment variable (set it from the Downward API, `metadata.namespace`), and is required when that is unset or empty. It must match the pool namespace (`--pool-namespace`, else the `NAMESPACE` environment variable, else `default`) because the Pod cache is scoped to the pool namespace; the EPP fails at startup otherwise. When both are set, the plugin validates the value against `NAMESPACE` at startup. |
 | `includeNotReady` | `bool` | no | Defaults to `false`. When `true`, accepts Pods in `Running` phase with a `PodIP` and no `DeletionTimestamp` even if they are not `Ready`. Set this to `true` for leader-elected warm-standby deployments, where standby replicas fail readiness probes until promoted. Terminating, `Pending`, `Failed`, and `Succeeded` Pods are still excluded. |
 
 The plugin excludes this replica from the peer set by `POD_IP` and by its Pod
 name, which it reads from `POD_NAME` or, when that is unset, the hostname. It
-reports that name as `SelfID`. If `NAMESPACE` is unset, the
+reports that name as `SelfID`. If `NAMESPACE` is unset or empty, the
 plugin logs that it cannot validate the configured namespace.
 
 ### Example config
@@ -194,13 +197,53 @@ plugins:
     parameters:
       selector: "app=my-epp"
       port: "9002"
-      namespace: default
 
 dataLayer:
   discovery:
     peers:
       pluginRef: peer-disc
 ```
+
+---
+
+## In-tree plugin: dns-peer-discovery
+
+The `dns-peer-discovery` plugin
+(`pkg/epp/framework/plugins/datalayer/discovery/dnspeer`) resolves a DNS name
+that has one address per EPP replica, every 5 seconds. It needs no access to the
+Kubernetes API. The peers are the addresses in the last answer, without this
+replica's own. A failed lookup keeps the peer set.
+
+Use [`k8s-peer-discovery`](#in-tree-plugin-k8s-peer-discovery) when the EPP can
+read Pods through the Kubernetes API: it follows changes without the delay of
+DNS, and it works with TLS on `p2p-syncer`.
+
+In Kubernetes, point `dns-peer-discovery` at a headless Service
+(`clusterIP: None`) that selects the EPP Pods, and set
+`publishNotReadyAddresses: true` on it. The records of a new Pod can then reach
+the other replicas while the Pod still runs its startup probes, and
+leader-elected standby replicas, which are not `Ready`, are peers too.
+
+A replica that joins or leaves is noticed after up to the TTL of its DNS record
+plus 5 seconds. Unless `acceptAnyAddress` is set, `p2p-syncer` refuses
+connections from addresses that are not in the peer set yet. So without
+`publishNotReadyAddresses`, a new Pod can serve traffic that long after it is
+`Ready` without the state of its peers.
+
+`dns-peer-discovery` does not work with TLS or mTLS on `p2p-syncer`. It
+identifies a peer by its IP address, without a namespace. TLS needs a SPIFFE URI
+or Pod DNS SAN that matches the namespace and name of the peer Pod, and ignores
+IP SANs. The EPP rejects the combination at startup and with
+`--validate-config`.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `hostname` | `string` | yes | DNS name of the EPP replicas, without a port, e.g. `my-epp-peers.my-namespace.svc.cluster.local`. |
+| `port` | `string` | yes | Port peer replicas listen on for state sync, in the range 1 through 65535. |
+
+`POD_IP` must hold the IP address of this replica (`status.podIP` in the
+Downward API); `Start` fails without it. The plugin looks up addresses of the
+same IP family and reports the address as `SelfID`.
 
 ---
 

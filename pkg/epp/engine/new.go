@@ -32,6 +32,7 @@ import (
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
+	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -356,12 +357,13 @@ func instantiateAndCheckConfig(
 			disc = da.extraDiscovery
 		}
 	}
+	var peers fwkdl.PeerDiscovery
 	if da.mode == RunModeK8s {
 		var fcSyncer fwkplugin.Plugin
 		if eppConfig.FlowControlConfig != nil {
 			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
 		}
-		if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
+		if peers, err = ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
 			return nil, err
 		}
 	}
@@ -379,6 +381,11 @@ func instantiateAndCheckConfig(
 	}
 	if err := dlRuntime.Configure(eppConfig.DataConfig, logger); err != nil {
 		return nil, fmt.Errorf("failed to configure datalayer: %w", err)
+	}
+	if _, ok := peers.(fwkdl.SelfIdentifier); ok {
+		if err := loader.ValidateScrapeSharding(handle, dlRuntime.ShardedSources(), cfg.MetricsStalenessThreshold); err != nil {
+			return nil, err
+		}
 	}
 	if da.mode == RunModeK8s && da.configuredDiscovery && o.endpointDiscovery == nil {
 		if err := CheckKubernetesDiscoveryNotificationSource(dlRuntime, disc); err != nil {
