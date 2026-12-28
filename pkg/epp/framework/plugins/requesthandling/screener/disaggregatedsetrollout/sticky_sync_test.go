@@ -706,8 +706,9 @@ func TestStickyP2PNewAssignmentDoesNotWaitForTheNextTick(t *testing.T) {
 	waitStickyLoaded(t, a)
 	waitStickyLoaded(t, b)
 	pool := candidatePool(1, 0)
-	var delays []time.Duration
-	for s := range 20 {
+	const sessions = 20
+	delays := make([]time.Duration, 0, sessions)
+	for s := range sessions {
 		require.Equal(t, "v1", screenedRevision(t, a, sessionTurn(s, 0), pool))
 		assigned := time.Now()
 		key := mustKey(t, b, sessionTurn(s, 1))
