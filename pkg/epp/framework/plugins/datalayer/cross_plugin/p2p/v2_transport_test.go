@@ -1827,6 +1827,72 @@ func TestV2SchedulerBudgetAndFairRotation(t *testing.T) {
 	}
 }
 
+func TestV2SchedulerCounterPriorityBeforeBulkRefill(t *testing.T) {
+	s, links, stalled := scheduledLinks(t, 3)
+	// Keep publications in one budget interval until the explicit refill.
+	now := time.Now().Add(time.Hour)
+	s.schedule(now)
+	refill := s.outbound.refill
+	h := newPrefixHarness()
+	chunk := make([]uint64, (defaultBulkAllowance/4)/8)
+	setHarnessPrefix(h, testEndpointID, makePrefixSet(0, chunk, chunk))
+	registerPrefixEndpoints(t, s, h, testEndpointID)
+
+	held := takePage(t, stalled)
+	require.Equal(t, transferSequence, held.kind)
+	require.Equal(t, defaultBulkAllowance-len(links)*len(encodePage(t, held)), s.outbound.remaining)
+	require.Less(t, s.outbound.remaining, len(chunk)*8)
+
+	// Leave too little bulk budget even for a counter frame.
+	s.outbound.remaining = 1
+	load := newLoads()
+	for n := int64(1); n <= 12; n++ {
+		load.set(testEndpointID, n)
+		require.NoError(t, s.Set(t.Context(), load.spec(), testEndpointID))
+		want := encodedLoad(t, n)
+		for _, l := range links[1:] {
+			q := l.queue.Load()
+			if n == 1 {
+				// The first healthy link must be waiting for bulk when the second becomes free.
+				first := takePage(t, q)
+				require.Equal(t, transferSequence, first.kind)
+				require.Zero(t, first.entry(0).from)
+				require.Equal(t, uint64(1), first.entry(0).end)
+				require.True(t, s.complete(l, q, first, true, now))
+				s.schedule(now)
+			}
+			p := takePage(t, q)
+			require.True(t, p.priority)
+			require.Equal(t, string(testStateKey), p.stateKey)
+			require.Equal(t, want, p.entry(0).data)
+			require.True(t, s.complete(l, q, p, true, now))
+			s.schedule(now)
+			require.Empty(t, q.ready)
+			require.Equal(t, 1, q.bulk.count)
+		}
+		require.True(t, refill.Equal(s.outbound.refill))
+		require.Equal(t, 1, s.outbound.remaining)
+		require.Same(t, held.primary, stalled.inFlight)
+		require.Empty(t, stalled.ready)
+		require.Equal(t, int64(held.size), stalled.bytes.Load())
+		require.Equal(t, 1, stalled.bulk.count)
+		require.Equal(t, 1, stalled.prio.count)
+		require.Equal(t, want, stalled.next().payload)
+	}
+
+	s.schedule(refill)
+	for _, l := range links[1:] {
+		q := l.queue.Load()
+		p := takePage(t, q)
+		require.Equal(t, transferSequence, p.kind)
+		require.Equal(t, uint64(1), p.entry(0).from)
+		require.Equal(t, uint64(2), p.entry(0).end)
+		s.complete(l, q, p, true, refill)
+		require.Empty(t, q.index)
+	}
+	require.Same(t, held.primary, stalled.inFlight)
+}
+
 func TestV2SchedulerTrimDuringMarker(t *testing.T) {
 	s, links, q := scheduledLinks(t, 1)
 	s.outbound.refill = time.Now().Add(time.Hour)
