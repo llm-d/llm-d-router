@@ -192,11 +192,11 @@ ServiceMonitor that reads it must use this helper.
 {{- end -}}
 
 {{/*
-Headless Service for Envoy endpoint discovery: active-active EPP pods, or the EPP of one coordinator
-role. Reads router.proxy directly, because llm-d-router.proxy merges the whole preset.
+Headless Service for Envoy endpoint discovery in the standalone chart: active-active EPP pods, or the EPP
+of one coordinator role. Reads router.proxy directly, because llm-d-router.proxy merges the whole preset.
 */}}
 {{- define "llm-d-router.proxy.discoveryServiceName" -}}
-{{- if (.Values.router.coordinator | default dict).eppRole -}}
+{{- if and (.Values.router.coordinator | default dict).eppRole (eq (include "llm-d-router.isStandaloneChart" .) "true") -}}
 {{- printf "%s-discovery" (include "llm-d-router.name" .) -}}
 {{- else if eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
 {{- $proxy := .Values.router.proxy | default dict -}}
@@ -1288,9 +1288,10 @@ behind a coordinator or the llm-d-router-linked chart is in the disaggregated mo
 
 {{/*
 The per-role EPPs of the perRole topology, as a list of {role, name, cluster, host, epp}: name is the
-release name that the EPP renders under, cluster its Envoy cluster, host its discovery Service and epp its
-router.epp values. The decode EPP is the last and takes the calls without a profile header, so its cluster
-is ext_proc. Empty in the single topology.
+release name that the EPP renders under and the name of its InferencePool, and epp its router.epp values.
+cluster and host are for the proxy of the standalone chart: the Envoy cluster of the EPP and its discovery
+Service. The decode EPP is the last and takes the proxy's calls without a profile header, so its cluster is
+ext_proc. Empty in the single topology.
 */}}
 {{- define "llm-d-router.coordinator.roleEPPs" -}}
 {{- $out := list -}}
@@ -1298,11 +1299,13 @@ is ext_proc. Empty in the single topology.
 {{- range $role := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
   {{- /* The base is cut so that the name has at most 40 characters, the limit of llm-d-router.name. */ -}}
   {{- $name := printf "%s-%s" (include "llm-d-router.baseName" $ | trunc (int (sub 39 (len $role))) | trimSuffix "-") $role -}}
-  {{- $context := dict "Release" (dict "Name" $name) "Values" (dict "router" (dict "coordinator" (dict "eppRole" $role))) -}}
-  {{- $host := printf "%s.%s.svc.%s" (include "llm-d-router.proxy.discoveryServiceName" $context) $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local") -}}
+  {{- $router := include "llm-d-router.coordinator.roleRouter" (dict "root" $ "role" $role) | fromYaml -}}
   {{- $cluster := ternary "ext_proc" (printf "ext_proc_%s" $role) (eq $role "decode") -}}
-  {{- $epp := (include "llm-d-router.coordinator.roleRouter" (dict "root" $ "role" $role) | fromYaml).epp -}}
-  {{- $out = append $out (dict "role" $role "name" $name "cluster" $cluster "host" $host "epp" $epp) -}}
+  {{- $roleEPP := dict "role" $role "name" $name "cluster" $cluster "epp" $router.epp -}}
+  {{- with include "llm-d-router.proxy.discoveryServiceName" (dict "Release" (dict "Name" $name) "Values" (dict "router" $router)) -}}
+    {{- $_ := set $roleEPP "host" (printf "%s.%s.svc.%s" . $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local")) -}}
+  {{- end -}}
+  {{- $out = append $out $roleEPP -}}
 {{- end -}}
 {{- end -}}
 {{- toYaml $out -}}
@@ -1333,9 +1336,11 @@ and the one role, and fullnameOverride cleared.
 {{- $router := deepCopy .root.Values.router -}}
 {{- $_ := set $router "fullnameOverride" "" -}}
 {{- /* merge drops a false value, so set each key. */ -}}
-{{- $_ = set $router.proxy "enabled" false -}}
-{{- $_ = set $router.proxy "mode" "sidecar" -}}
-{{- $_ = unset $router.proxy "autoscaling" -}}
+{{- $proxy := $router.proxy | default dict -}}
+{{- $_ = set $proxy "enabled" false -}}
+{{- $_ = set $proxy "mode" "sidecar" -}}
+{{- $_ = unset $proxy "autoscaling" -}}
+{{- $_ = set $router "proxy" $proxy -}}
 {{- $_ = set $router "coordinator" (dict "enabled" false "eppRole" .role "roles" (dict .role $role)) -}}
 {{- $_ = set $router "epp" (mergeOverwrite $router.epp (deepCopy ($role.epp | default dict))) -}}
 {{- $modelServers := $router.modelServers | default dict -}}
@@ -1348,18 +1353,27 @@ and the one role, and fullnameOverride cleared.
 {{- end -}}
 
 {{/*
-Renders a template (template) one time for each EPP of the release (root): for each per-role EPP, in a
-context named <release>-<role> with the router values of the role, or else for the release itself.
+Sets context in out to the context of a per-role EPP (root: the release context, epp: an entry of
+roleEPPs): a release named <release>-<role> with the router values of the role. Renders nothing.
+*/}}
+{{- define "llm-d-router.coordinator.roleContext" -}}
+{{- $router := include "llm-d-router.coordinator.roleRouter" (dict "root" .root "role" .epp.role) | fromYaml -}}
+{{- $_ := set .out "context" (dict "Values" (merge (dict "router" $router) (omit .root.Values "router")) "Release" (merge (dict "Name" .epp.name) .root.Release) "Chart" .root.Chart "Capabilities" .root.Capabilities "Template" .root.Template "Files" .root.Files) -}}
+{{- end -}}
+
+{{/*
+Renders a template (template) one time for each EPP of the release (root): for each per-role EPP, in
+the context of the role, or else for the release itself.
 */}}
 {{- define "llm-d-router.forEachEPP" -}}
 {{- $root := .root -}}
 {{- $template := .template -}}
 {{- $roleEPPs := include "llm-d-router.coordinator.roleEPPs" $root | fromYamlArray -}}
 {{- range $epp := $roleEPPs }}
-{{- $router := include "llm-d-router.coordinator.roleRouter" (dict "root" $root "role" $epp.role) | fromYaml }}
-{{- $context := dict "Values" (merge (dict "router" $router) (omit $root.Values "router")) "Release" (merge (dict "Name" $epp.name) $root.Release) "Chart" $root.Chart "Capabilities" $root.Capabilities "Template" $root.Template "Files" $root.Files }}
+{{- $role := dict }}
+{{- include "llm-d-router.coordinator.roleContext" (dict "root" $root "epp" $epp "out" $role) }}
 ---
-{{ include $template $context }}
+{{ include $template $role.context }}
 {{- end }}
 {{- if not $roleEPPs }}
 {{ include $template $root }}
@@ -1484,7 +1498,7 @@ calls), required, steps (the pipeline steps) and stepsPath (the values path of t
 {{- /* The profiles of the built-in EPP config and the per-role EPPs exist only for the enabled roles. */ -}}
 {{- if $rolesRequired -}}
   {{- if not (has "decode" $roleNames) -}}
-    {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls without a profile header" -}}
+    {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls that name no other enabled role" -}}
   {{- end -}}
   {{- range $step := $.steps -}}
     {{- $stepType := toString (index $step "type") -}}
@@ -1646,17 +1660,17 @@ Coordinator validations.
     {{- fail (printf ".Values.router.coordinator.eppTopology must be one of [single, perRole], got %q" $topology) -}}
   {{- end -}}
   {{- $perRole := eq $topology "perRole" -}}
-  {{- if and $perRole (not $standalone) -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole is supported only in the llm-d-router-standalone chart: the gateway chart renders one EPP and one InferencePool" -}}
+  {{- if and $perRole (eq (toString (.Values.provider | default dict).name) "istio") (dig "istio" "destinationRule" "host" "" (.Values.provider | default dict)) -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.istio.destinationRule.host: the chart renders one DestinationRule for each EPP" -}}
   {{- end -}}
   {{- if and $perRole (include "llm-d-router.coordinator.omniStagePath" .) -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support an omni-stage step in config.pipeline.steps: the config of a per-role EPP does not allow the path of the omni-stage calls" -}}
   {{- end -}}
   {{- if and $perRole (eq (include "llm-d-router.priorityRouting.enabled" .) "true") -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.epp.haMode=priority-routing: the proxy reaches each per-role EPP through its discovery Service" -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.epp.haMode=priority-routing: the chart renders priority routing only for the EPP of the release" -}}
   {{- end -}}
   {{- if and $perRole (include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict).enabled -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.epp.haMode=gke-preferred-backends: the proxy reaches each per-role EPP through its discovery Service" -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.epp.haMode=gke-preferred-backends" -}}
   {{- end -}}
   {{- if and $perRole (dig "monitoring" "prometheus" "auth" "secretName" "" .Values.router) -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.monitoring.prometheus.auth.secretName: the chart renders one metrics Secret for each EPP" -}}

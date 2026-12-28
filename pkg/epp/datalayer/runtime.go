@@ -54,6 +54,7 @@ const (
 // Runtime manages data sources, extractors, their mapping, and endpoint lifecycle.
 type Runtime struct {
 	pollingInterval time.Duration
+	peers           scrapePeers
 
 	dispatchers  *pollingDispatchers
 	notification *notificationManager
@@ -95,6 +96,7 @@ func NewRuntime(pollingInterval time.Duration) *Runtime {
 	}
 	return &Runtime{
 		pollingInterval: interval,
+		peers:           scrapePeers{epoch: time.Now(), groups: map[scrapePeer]*peerGroup{}},
 		dispatchers:     newPollingDispatchers(),
 		notification:    newNotificationManager(),
 		endpoint:        newEndpointManager(),
@@ -562,12 +564,16 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 
 	endpoint := fwkdl.NewEndpoint(endpointMetadata, nil)
 
-	dispatchers := make([]fwkdl.PollingDispatcher, 0, r.dispatchers.Count())
-	for _, d := range r.dispatchers.Dispatchers() {
-		if id, ok := d.(*intervalDispatcher); ok {
-			d = newIntervalDispatcher(id.PollingDispatcher, id.period)
+	registered := r.dispatchers.Dispatchers()
+	dispatchers, ticker := r.alignDispatchers(endpoint, registered)
+	if len(dispatchers) == 0 {
+		dispatchers = make([]fwkdl.PollingDispatcher, 0, len(registered))
+		for _, d := range registered {
+			if id, ok := d.(*intervalDispatcher); ok {
+				d = newIntervalDispatcher(id.PollingDispatcher, id.period)
+			}
+			dispatchers = append(dispatchers, d)
 		}
-		dispatchers = append(dispatchers, d)
 	}
 	key := endpointMetadata.GetID()
 	// The collector is registered before the cross-replica publisher: a
@@ -581,7 +587,9 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 			logger.V(logging.DEFAULT).Info("collector already running for endpoint", "endpoint", key)
 			return nil
 		}
-		ticker := NewTimeTicker(r.pollingInterval)
+		if ticker == nil {
+			ticker = NewTimeTicker(r.pollingInterval)
+		}
 		if err := collector.Start(ctx, ticker, endpoint, dispatchers); err != nil {
 			logger.Error(err, "failed to start collector for endpoint", "endpoint", key)
 			r.collectors.Remove(key)

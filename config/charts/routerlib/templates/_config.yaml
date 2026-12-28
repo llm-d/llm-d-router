@@ -87,6 +87,7 @@ grpcAllowedMethods:
     kind: EndpointPickerConfig
     plugins:
     {{- if not $coordRoles }}
+    - type: endpoint-health-filter
     - name: queue-scorer
       type: endpoint-attribute-scorer
       parameters:
@@ -207,6 +208,7 @@ grpcAllowedMethods:
     {{- else if .Values.router.latencyPredictor.enabled }}
     - name: default
       plugins:
+      - pluginRef: endpoint-health-filter
       - pluginRef: strict-affinity-filter
       - pluginRef: slo-headroom-tier-filter
       - pluginRef: loose-affinity-filter
@@ -215,6 +217,7 @@ grpcAllowedMethods:
     {{- else }}
     - name: default
       plugins:
+      - pluginRef: endpoint-health-filter
       - pluginRef: queue-scorer
         weight: 2
       - pluginRef: kv-cache-utilization-scorer

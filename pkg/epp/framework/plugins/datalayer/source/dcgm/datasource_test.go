@@ -194,6 +194,7 @@ func TestDCGMDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
 		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
 		`{"sharedScrapeTTL":"500ms"}`,
+		`{"interval":"1s","sharedScrapeTTL":"auto"}`,
 	} {
 		_, err := DCGMDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
 		assert.Error(t, err, params)
