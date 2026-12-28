@@ -93,7 +93,7 @@ func TestInMemoryIndexEvictKeepsEntryAddedConcurrently(t *testing.T) {
 			case <-time.After(50 * time.Millisecond):
 			}
 
-			podCache.addAll(recordsB, idx.podCacheSize)
+			podCache.addAll(recordsB, idx.podCacheSize, nil, idx.engineMappings)
 			idx.mu.Unlock()
 			if !done {
 				evictErr = <-evicted

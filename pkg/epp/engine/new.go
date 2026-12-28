@@ -32,6 +32,7 @@ import (
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/common"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
+	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -96,7 +97,8 @@ func WithDecisionRecorder(recorder *decisionhistory.Recorder) Option {
 }
 
 // WithCaptureRecorder has the director sample scheduling decisions into
-// recorder for the scheduling capture endpoints. Nil leaves capture off.
+// recorder, which the scheduling capture handlers returned by AdminHandlers
+// control. Nil leaves capture off.
 func WithCaptureRecorder(recorder *capture.Recorder) Option {
 	return func(o *newOptions) { o.captureRecorder = recorder }
 }
@@ -356,12 +358,13 @@ func instantiateAndCheckConfig(
 			disc = da.extraDiscovery
 		}
 	}
+	var peers fwkdl.PeerDiscovery
 	if da.mode == RunModeK8s {
 		var fcSyncer fwkplugin.Plugin
 		if eppConfig.FlowControlConfig != nil {
 			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
 		}
-		if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
+		if peers, err = ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
 			return nil, err
 		}
 	}
@@ -379,6 +382,11 @@ func instantiateAndCheckConfig(
 	}
 	if err := dlRuntime.Configure(eppConfig.DataConfig, logger); err != nil {
 		return nil, fmt.Errorf("failed to configure datalayer: %w", err)
+	}
+	if _, ok := peers.(fwkdl.SelfIdentifier); ok {
+		if err := loader.ValidateScrapeSharding(handle, dlRuntime.ShardedSources(), cfg.MetricsStalenessThreshold); err != nil {
+			return nil, err
+		}
 	}
 	if da.mode == RunModeK8s && da.configuredDiscovery && o.endpointDiscovery == nil {
 		if err := CheckKubernetesDiscoveryNotificationSource(dlRuntime, disc); err != nil {
@@ -510,6 +518,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		Responders:                 rcCfg.Responders(),
 		PluginHandle:               handle,
 		DecisionRecorder:           o.decisionRecorder,
+		CaptureRecorder:            o.captureRecorder,
 		ReadinessCheckers:          checkers,
 		EndpointsReady:             EndpointsAPIReady(da.datastore, disc, da.configuredDiscovery),
 		SpanKind:                   o.spanKind,

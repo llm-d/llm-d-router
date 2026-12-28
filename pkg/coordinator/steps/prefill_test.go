@@ -1311,7 +1311,7 @@ func TestPrefillStep_UnsupportedFormat(t *testing.T) {
 		KVTransferParams: make(map[string]any),
 	}
 
-	body, err := step.(*PrefillStep).buildPrefillBody(context.Background(), reqCtx, reqcommon.APIType(99))
+	body, _, err := step.(*PrefillStep).buildPrefillBody(context.Background(), reqCtx, reqcommon.APIType(99))
 	if err == nil {
 		t.Fatalf("expected error for unsupported format, got body %v", body)
 	}
@@ -1470,7 +1470,7 @@ func TestPrefillStep_FreshBodyForwardsCacheSaltAndPriority(t *testing.T) {
 				Body:             tc.body,
 				KVTransferParams: make(map[string]any),
 			}
-			body, err := step.(*PrefillStep).buildPrefillBody(context.Background(), reqCtx, tc.format)
+			body, _, err := step.(*PrefillStep).buildPrefillBody(context.Background(), reqCtx, tc.format)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1657,7 +1657,7 @@ func TestPrefillStep_CompletionsTokenizesPromptLikeDecode(t *testing.T) {
 					KVTransferParams: make(map[string]any),
 				}
 			}
-			prefillBody, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeCompletions)
+			prefillBody, _, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeCompletions)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1730,7 +1730,7 @@ func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
 					KVTransferParams: make(map[string]any),
 				}
 			}
-			prefillBody, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeVLLMGenerate)
+			prefillBody, _, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeVLLMGenerate)
 			if err != nil {
 				t.Fatal(err)
 			}

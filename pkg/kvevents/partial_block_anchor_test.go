@@ -415,12 +415,15 @@ func TestSubCanonicalStores_UnresolvedDeviceTierUpdateHoldsAnchor(t *testing.T) 
 	trailing := root.BlockHashes[96:]
 	child := radixNodeStore(conversation, 100, 180, 1, trunkHashBase)
 	child.DeviceTier = "CPU"
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(""), "unresolved_blocks")
+	before := counterValue(t, skipped)
 	processStores(t, pool,
 		root,
 		&BlockStoredEvent{BlockHashes: trailing, BlockSize: 1, DeviceTier: "CPU"},
 		&BlockRemovedEvent{BlockHashes: trailing},
 		child,
 	)
+	assert.Zero(t, counterValue(t, skipped)-before, "an anchored block is known")
 	indexed, total := indexedPrefixBlocks(t, idx, tp, conversation, nil)
 	assert.Equal(t, total, indexed)
 }
