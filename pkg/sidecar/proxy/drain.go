@@ -19,10 +19,12 @@ package proxy
 import (
 	"net/http"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/google/uuid"
 )
 
 const drainPollInterval = 100 * time.Millisecond
@@ -33,7 +35,12 @@ const drainPollInterval = 100 * time.Millisecond
 // ranks share one gate.
 type drainGate struct {
 	active  atomic.Int64 // inference requests being handled
-	waiting atomic.Int64 // open drain calls; admission is closed while above zero
+	waiting atomic.Int64 // open drain calls plus one while a hold exists
+
+	// Only lifecycle requests take this lock. The data plane uses waiting.
+	mu      sync.Mutex
+	owner   uuid.UUID
+	drained bool
 }
 
 // track counts a request for the lifetime of its handler and rejects it while a
@@ -52,26 +59,77 @@ func (g *drainGate) track(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// serve handles POST /drain. It returns once no inference request is active, or
-// when the caller gives up. Admission reopens when the call ends: Kubernetes also
-// runs preStop before restarting a single container, so staying closed would
-// leave a restarted model server unreachable.
-func (g *drainGate) serve(w http.ResponseWriter, r *http.Request, logger logr.Logger) {
+func localDrainCaller(w http.ResponseWriter, r *http.Request) bool {
 	if peer, err := netip.ParseAddrPort(r.RemoteAddr); err != nil || !peer.Addr().IsLoopback() {
 		http.Error(w, "loopback only", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+// serve holds admission for the lifetime of a preStop request only.
+func (g *drainGate) serve(w http.ResponseWriter, r *http.Request, logger logr.Logger) {
+	if !localDrainCaller(w, r) {
 		return
 	}
 	g.waiting.Add(1)
 	defer g.waiting.Add(-1)
+	g.wait(r, logger)
+}
 
+func (g *drainGate) wait(r *http.Request, logger logr.Logger) bool {
 	ticker := time.NewTicker(drainPollInterval)
 	defer ticker.Stop()
 	for g.active.Load() > 0 {
 		select {
 		case <-r.Context().Done():
 			logger.Info("drain ended before active requests finished", "active", g.active.Load())
-			return
+			return false
 		case <-ticker.C:
+		}
+	}
+	return r.Context().Err() == nil
+}
+
+// held serializes the two transitions. A lost or canceled response leaves the
+// gate closed. The controller must retry the same hold before releasing it.
+func (g *drainGate) held(w http.ResponseWriter, r *http.Request, logger logr.Logger, release bool) {
+	if !localDrainCaller(w, r) {
+		return
+	}
+	raw := r.PathValue("attempt")
+	id, err := uuid.Parse(raw)
+	if err != nil || id == uuid.Nil || id.String() != raw {
+		http.Error(w, "expected a canonical nonzero attempt UUID", http.StatusBadRequest)
+		return
+	}
+	if !g.mu.TryLock() {
+		http.Error(w, "drain transition in progress", http.StatusConflict)
+		return
+	}
+	defer g.mu.Unlock()
+	if release {
+		if g.owner != id || !g.drained {
+			http.Error(w, "no matching completed hold", http.StatusConflict)
+			return
+		}
+		g.owner = uuid.Nil
+		g.drained = false
+		g.waiting.Add(-1)
+		return
+	}
+	if g.owner != uuid.Nil && g.owner != id {
+		http.Error(w, "another hold owns admission", http.StatusConflict)
+		return
+	}
+	if g.owner == uuid.Nil {
+		g.waiting.Add(1)
+		g.owner = id
+	}
+	if !g.drained {
+		g.drained = g.wait(r, logger)
+		if !g.drained {
+			http.Error(w, "hold remains active", http.StatusRequestTimeout)
 		}
 	}
 }

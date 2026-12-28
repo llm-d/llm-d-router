@@ -91,6 +91,7 @@ const (
 	tracingFlag               = "tracing"
 	toolCallingTelemetryFlag  = "enable-tool-calling-telemetry"
 	metricsPort               = "metrics-port"
+	heldDrainFlag             = "enable-held-drain"
 	metricsCertDir            = "metrics-cert-dir"
 
 	// Environment variables
@@ -154,6 +155,7 @@ type yamlConfiguration struct {
 	Tracing                    *bool    `json:"tracing,omitempty"`
 	EnableToolCallingTelemetry *bool    `json:"enable-tool-calling-telemetry,omitempty"`
 	MetricsPort                int      `json:"metrics-port,omitempty"`
+	EnableHeldDrain            *bool    `json:"enable-held-drain,omitempty"`
 	MetricsCertDir             string   `json:"metrics-cert-dir,omitempty"`
 
 	// PrefillerPathRewrites are the --prefiller-path-rewrite rules, in order.
@@ -325,6 +327,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&opts.DecodeChunkSize, decodeChunkSize, opts.DecodeChunkSize, "Deprecated: chunked decode will be removed in a future release. Enables chunked decode mode when > 0; value is the token budget per chunk. For best performance should be a multiple of the block size.")
 	fs.BoolVar(&opts.Tracing, tracingFlag, opts.Tracing, "Enable OpenTelemetry tracing")
 	fs.BoolVar(&opts.EnableToolCallingTelemetry, toolCallingTelemetryFlag, opts.EnableToolCallingTelemetry, "Enable tool-calling request telemetry")
+	fs.BoolVar(&opts.EnableHeldDrain, heldDrainFlag, opts.EnableHeldDrain, "Enable loopback-only admission holds on the metrics listener across all proxy ranks")
 	fs.IntVar(&opts.MetricsPort, metricsPort, opts.MetricsPort, "Port for the Prometheus /metrics endpoint (exposes the moriio_dns_* and llm_d_disagg_sidecar_* counters). 0 (the default) disables it. The same listener serves the loopback-only POST /drain hook. Takes precedence over the MORIIO_METRICS_ADDR env var.")
 	fs.StringVar(&opts.MetricsCertDir, metricsCertDir, opts.MetricsCertDir, "Directory with tls.crt and tls.key for the metrics endpoint. Empty serves metrics over plain HTTP. Independent of --secure-serving and --cert-path, which apply to the serving listener.")
 
@@ -646,6 +649,9 @@ func resolveSingleHost(host string) (string, error) {
 // Validate checks the Options for invalid or conflicting values.
 // Complete must be called before Validate.
 func (opts *Options) Validate() error {
+	if opts.EnableHeldDrain && (opts.MetricsPort < 1 || opts.MetricsPort > 65535) {
+		return errors.New("--enable-held-drain requires --metrics-port in 1..65535")
+	}
 	// Validate data parallel size
 	if opts.DataParallelSize < 1 {
 		return fmt.Errorf("--data-parallel-size must be a positive integer, got %d", opts.DataParallelSize)
@@ -973,6 +979,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	}
 	if cfg.MetricsPort != 0 && !opts.isFlagSet(metricsPort) {
 		opts.MetricsPort = cfg.MetricsPort
+	}
+	if cfg.EnableHeldDrain != nil && !opts.isFlagSet(heldDrainFlag) {
+		opts.EnableHeldDrain = *cfg.EnableHeldDrain
 	}
 	if cfg.MetricsCertDir != "" && !opts.isFlagSet(metricsCertDir) {
 		opts.MetricsCertDir = cfg.MetricsCertDir

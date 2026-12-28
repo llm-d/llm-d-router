@@ -138,4 +138,93 @@ func TestDrainServedOnMetricsListener(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, http.StatusNotFound, drainPost(t, ln.Addr().String(), "/drain/hold/"+firstAttempt))
+}
+
+const (
+	firstAttempt  = "458f3a23-e4a1-4e31-b859-3b070a3c1887"
+	secondAttempt = "8598e80c-172d-4640-953b-7d7a14046351"
+)
+
+func drainPost(t *testing.T, addr, path string) int {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+path, nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	return resp.StatusCode
+}
+
+func TestDrainHeldAcrossRanksUntilMatchingRelease(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	decoderURL, err := url.Parse("http://127.0.0.1:8001")
+	require.NoError(t, err)
+	s := NewProxy(Config{DecoderURL: decoderURL, KVConnector: constants.KVConnectorNIXLV2, EnableHeldDrain: true})
+	s.MetricsListener = ln
+	ready := make(chan struct{})
+	close(ready)
+	rank := newDrainTestRank(s.Clone(), ready)
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- s.serveMetrics(ctx) }()
+	defer func() { cancel(); require.NoError(t, <-served) }()
+	addr := ln.Addr().String()
+	require.Equal(t, http.StatusBadRequest, drainPost(t, addr, "/drain/hold/invalid"))
+	require.Equal(t, http.StatusOK, drainPost(t, addr, "/drain/hold/"+firstAttempt))
+	require.Equal(t, http.StatusOK, drainPost(t, addr, "/drain/hold/"+firstAttempt))
+	require.Equal(t, http.StatusConflict, drainPost(t, addr, "/drain/hold/"+secondAttempt))
+	require.Equal(t, http.StatusConflict, drainPost(t, addr, "/drain/release/"+secondAttempt))
+	require.Equal(t, http.StatusOK, drainPost(t, addr, "/drain"))
+	require.Equal(t, http.StatusServiceUnavailable, inferenceRequest(rank).Code)
+	reply := httptest.NewRecorder()
+	rank.ServeHTTP(reply, httptest.NewRequest(http.MethodPost, "/decode-only", nil))
+	require.Equal(t, http.StatusServiceUnavailable, reply.Code)
+	health := httptest.NewRecorder()
+	rank.ServeHTTP(health, httptest.NewRequest(http.MethodGet, defaultHealthPath, nil))
+	require.Equal(t, http.StatusOK, health.Code)
+	require.Equal(t, http.StatusOK, drainPost(t, addr, "/drain/release/"+firstAttempt))
+	require.Equal(t, http.StatusOK, inferenceRequest(rank).Code)
+	require.Equal(t, http.StatusOK, drainPost(t, addr, "/drain/hold/"+secondAttempt))
+	require.Equal(t, http.StatusConflict, drainPost(t, addr, "/drain/release/"+firstAttempt))
+	require.Equal(t, http.StatusServiceUnavailable, inferenceRequest(rank).Code)
+}
+
+func heldRequest(ctx context.Context, s *Server, peer string, release bool) int {
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
+	r.RemoteAddr = peer
+	r.SetPathValue("attempt", firstAttempt)
+	w := httptest.NewRecorder()
+	s.drain.held(w, r, s.logger, release)
+	return w.Code
+}
+
+func TestDrainCanceledHoldRequiresAnotherWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewProxy(Config{EnableHeldDrain: true})
+		const local = "[::1]:5000"
+		release := make(chan struct{})
+		h := s.drain.track(func(http.ResponseWriter, *http.Request) { <-release })
+		go inferenceRequest(h)
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan int, 1)
+		go func() { result <- heldRequest(ctx, s, local, false) }()
+		synctest.Wait()
+		require.Empty(t, result)
+		require.Equal(t, http.StatusConflict, heldRequest(t.Context(), s, local, true))
+		cancel()
+		require.Equal(t, http.StatusRequestTimeout, <-result)
+		require.Equal(t, http.StatusConflict, heldRequest(t.Context(), s, local, true))
+		close(release)
+		synctest.Wait()
+		require.Equal(t, http.StatusServiceUnavailable, inferenceRequest(h).Code)
+		require.Equal(t, http.StatusOK, heldRequest(t.Context(), s, local, false))
+		require.Equal(t, http.StatusForbidden, heldRequest(t.Context(), s, "10.0.0.1:5000", true))
+		require.Equal(t, http.StatusServiceUnavailable, inferenceRequest(h).Code)
+		require.Equal(t, http.StatusOK, heldRequest(t.Context(), s, local, true))
+		require.Equal(t, http.StatusOK, inferenceRequest(h).Code)
+	})
 }

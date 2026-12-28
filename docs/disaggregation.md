@@ -321,6 +321,35 @@ Run the sidecar as a native sidecar (an init container with `restartPolicy: Alwa
 A regular container gets SIGTERM during the `sleep` and closes the metrics port
 before `/drain` is called.
 
+### Hold admission closed during a planned pause
+
+For a controller that must keep a live sidecar closed after draining, set
+`--enable-held-drain` and an explicit `--metrics-port`. Both control endpoints
+accept only loopback callers. Prevent proxies from forwarding to this listener.
+Keep an independent routing fence in place throughout the operation.
+
+1. Remove the Pod from routing. Allocate one fresh, canonical nonzero UUID for
+   this attempt. Save it outside the Pod before sending any request.
+2. Send `POST /drain/hold/{attempt}` to the metrics listener. Wait for 200
+   from every sidecar before pausing an engine. The call closes admission on
+   all local ranks, including decode-only proxy forwards, and waits for active
+   handlers to finish. New calls receive 503. The sidecar's own health check
+   stays available. Probe the engine directly while the hold is active.
+3. If a call is interrupted, keep the Pod isolated and retry with the same
+   UUID. A canceled wait retains the hold. A different owner or concurrent
+   transition returns 409. Do not treat either outcome as a completed drain.
+4. Verify engine recovery and rank identity independently, then send
+   `POST /drain/release/{attempt}` for the same completed attempt. Wait for
+   200 before re-admission. On an ambiguous release, reconcile under the
+   external fence or recycle the Pod. Never reuse an attempt ID.
+
+This state is local to one sidecar process and is lost on restart. A UUID
+correlates operations and grants no authentication. Track Pod and container
+identity separately. Confirm engine idleness and handle outstanding KV
+transfers outside the proxy. The temporary `POST /drain` hook keeps its
+original lifetime and cannot remove a hold. Leave the feature disabled for
+ordinary preStop hooks.
+
 ## Worker Selection Logic
 
 - **Decode Worker**: Prefer longest prefix match / kv-cache utilization (depends on available scorers) and low load

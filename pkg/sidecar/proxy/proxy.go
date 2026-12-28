@@ -132,6 +132,8 @@ type Config struct {
 	// Independent of SecureServing/CertPath, which apply to the data-plane
 	// listener.
 	MetricsCertDir string
+	// EnableHeldDrain permits explicit admission holds on the metrics listener.
+	EnableHeldDrain bool
 
 	// MooncakeBootstrapPort is the port used to query the Mooncake bootstrap endpoint on prefill pods.
 	MooncakeBootstrapPort int
@@ -658,7 +660,13 @@ func (s *Server) createRoutes() http.Handler {
 
 	s.decoderProxy = s.createDecoderProxyHandler(s.config.DecoderURL, s.config.InsecureSkipVerifyForDecoder)
 
-	mux.Handle("/", s.decoderProxy)
+	if s.config.EnableHeldDrain {
+		// Include decode-only forwards in the barrier. The sidecar's own
+		// health endpoint remains available while the engine is paused.
+		mux.Handle("/", s.drain.track(s.decoderProxy.ServeHTTP))
+	} else {
+		mux.Handle("/", s.decoderProxy)
+	}
 
 	return redirectEncodedInferencePath(mux, routing.PDHTTPPaths, grpcPaths)
 }

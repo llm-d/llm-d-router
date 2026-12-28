@@ -148,6 +148,14 @@ func (s *Server) serveMetrics(ctx context.Context) error {
 	mux.HandleFunc("POST /drain", func(w http.ResponseWriter, r *http.Request) {
 		s.drain.serve(w, r, s.logger)
 	})
+	if s.config.EnableHeldDrain {
+		mux.HandleFunc("POST /drain/hold/{attempt}", func(w http.ResponseWriter, r *http.Request) {
+			s.drain.held(w, r, s.logger, false)
+		})
+		mux.HandleFunc("POST /drain/release/{attempt}", func(w http.ResponseWriter, r *http.Request) {
+			s.drain.held(w, r, s.logger, true)
+		})
+	}
 	server := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
