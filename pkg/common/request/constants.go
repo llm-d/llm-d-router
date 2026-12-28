@@ -54,7 +54,8 @@ const (
 	// it before preserving router-owned body fields and removes it before
 	// forwarding the request upstream.
 	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
-	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases.
+	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases
+	// and MMPlaceholderSpansHeaderKey.
 	TrustedRoutingAuthHeaderKey = "x-llm-d-trusted-routing-auth" //#nosec G101 -- HTTP header name, not a credential
 
 	SGLangOverrideBootstrapHostHeaderKey       = "x-override-bootstrap-host"
@@ -90,6 +91,10 @@ const (
 	// status in. HeaderStatus is the bare name, which the EPP also accepts.
 	PseudoHeaderStatus = ":status"
 	HeaderStatus       = "status"
+	// HeaderEnvoyUpstreamServiceTime is set by Envoy on a response it received
+	// from the upstream, and is absent from one it wrote itself, such as the 503
+	// for a connection it could not open.
+	HeaderEnvoyUpstreamServiceTime = "x-envoy-upstream-service-time"
 
 	FieldKVTransferParams = "kv_transfer_params"
 	// FieldPromptTokenIDs is the kv_transfer_params field carrying
@@ -122,6 +127,7 @@ const (
 	FieldKVCacheReportMode    = "kv_cache_report_mode" // vllm_xargs / sampling_params extra_args field controlling KV event reporting mode
 	FieldN                    = "n"
 	FieldCacheSalt            = "cache_salt"
+	FieldExtraKey             = "extra_key"
 	FieldPriority             = "priority"
 	FieldDoRemotePrefill      = "do_remote_prefill"
 	FieldDoRemoteDecode       = "do_remote_decode"

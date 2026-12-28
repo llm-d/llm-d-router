@@ -318,9 +318,7 @@ func TestProduce_ChatCompletionsVLLMHTTPUsesRawPayload(t *testing.T) {
 
 	req := &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-			},
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
 			Payload: fwkrequest.PayloadMap{
 				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 				"model":    "caller-supplied-model",
@@ -356,10 +354,8 @@ func TestProduce_VLLMHTTPForwardsAuthorization(t *testing.T) {
 		return &scheduling.InferenceRequest{
 			Headers: map[string]string{"authorization": "Bearer secret-token"},
 			Body: &fwkrequest.InferenceRequestBody{
-				RawBody: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-				},
+				RawBody:         []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
 			},
 		}
 	}
@@ -378,10 +374,8 @@ func TestProduce_VLLMHTTPForwardsAuthorization(t *testing.T) {
 	cap.chatAuth = ""
 	require.NoError(t, p.Produce(context.Background(), &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			RawBody: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-			},
+			RawBody:         []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
 		},
 	}, nil))
 	assert.Empty(t, cap.chatAuth, "request without Authorization must not send one")

@@ -278,6 +278,33 @@ already registered with the coordinator. An abort that arrives while the
 that request. To cancel the upload, the frontend must close the callback
 connection.
 
+### Loopback callback join
+
+With `engine: sglang`, the coordinator sends each request to the frontend with
+a unique correlation ID in `x-request-id`, and logs it as `correlationID` next
+to the client request ID. `sgl-router` forwards `x-request-id` unchanged on
+`POST /generate`, so the callback joins the client request with that ID. One
+client request can have several callbacks, for example when `sgl-router`
+retries on another worker. For a joined callback:
+
+- The client headers and request ID replace the callback headers on worker
+  calls. `rid` keeps the value the frontend set.
+- `x-data-parallel-rank` comes from the callback, not from the client. As on
+  other requests, it is dropped unless `server.body_fields_sanitization_policy`
+  is `trustCaller`.
+- The mode header of the [`async-broker` step](coordinator_async_broker.md) is
+  dropped, so the step does not apply to text requests that go through the
+  frontend. They are served synchronously, without its quota classification.
+- The callback span is a child of the client request span.
+- Worker calls are cancelled when the client request ends.
+
+The client response carries the client request ID in the `x-request-id` header.
+Response bodies are not rewritten.
+
+A `POST /generate` callback with a missing or unknown correlation ID is
+answered with HTTP 403 before any EPP or worker call, and increments
+`llm_d_coordinator_callback_unmatched_total`.
+
 ### Pod-local vLLM frontend
 
 With `server.loopback.engine: vllm`, `pipeline.worker_protocol: grpc`, and at
@@ -303,8 +330,9 @@ runs `vllm.Inference/Generate` and `GenerateStream` through the pipeline.
 Only the public request contributes to request metrics.
 
 The coordinator does not associate the callback with the original HTTP
-request. Callers cannot rely on the client request ID, fairness and priority
-headers, or trace context reaching the worker. See
+request, because `GrpcLlm` does not send `x-request-id`. Callers cannot rely on
+the client request ID, fairness and priority headers, or trace context reaching
+the worker. See
 [#4829](https://github.com/llm-d/llm-d-router/issues/4829).
 
 The gateway must route both methods to the workers over HTTP/2 gRPC.
@@ -378,7 +406,7 @@ lowercase. Steps use it as the base header set, then stamp the request ID and
 pipeline generates a coordinator-owned `x-llm-d-revision-decision-id` for every
 request. Client-provided values of the coordinator-owned headers are discarded: EPP
 routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
-`x-llm-d-peer-topology`, and `x-llm-d-pin-host-port`
+`x-llm-d-peer-topology`, `x-llm-d-mm-placeholder-spans`, and `x-llm-d-pin-host-port`
 (see [endpoint-pin-screener](../pkg/epp/framework/plugins/requesthandling/screener/endpointpin/README.md)),
 and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
 forwarding the request on any leg. The same headers are removed from the upstream response before it
@@ -536,6 +564,11 @@ values, the request profile, and the SHA-256 digest of the wire body. An unsigne
 gRPC leg, such as encode or a conditional-decode probe, still hashes its entire
 wire body when it attaches a routing proof. It continues to omit the
 body-fields signature.
+
+The proof also covers `x-llm-d-mm-placeholder-spans`, which the Coordinator sets on
+`content_parts` requests
+([Communication](communication.md#stage-4-encode-fan-out-one-per-media-entry)). The
+EPP keeps that header under the same conditions as the revision pin.
 
 On shared ingress, the EPP preserves the rollout revision pin only when
 `requestHandler.trustedCallerAuth` verifies a proof covering the configured
@@ -1098,6 +1131,21 @@ Configuration is a YAML file passed with `--config` (default `config/coordinator
 example: every recognized key is present, required keys uncommented, optional keys shown
 commented with their defaults. The loader is [pkg/coordinator/config/config.go](../pkg/coordinator/config/config.go).
 
+A key that the loader does not know fails startup, with or without a value, for example with
+`unknown config keys: pipeline.decode_headers_timeout`. What stands under a step's `params` is
+left to the step.
+
+To check a file before deploying it, add `--validate-config`. The coordinator then loads the
+file, builds the pipeline as a real start does, logs the result and exits with code 0 when the
+configuration is valid or 1 when it is not. It starts no server and does not read the secret of
+`gateway.auth_secret_env` or `gateway.auth_secret_file`, so it runs anywhere the binary does.
+Only a file with an `async-broker` step needs its Redis within reach, because that step connects
+when it is built.
+
+```bash
+coordinator --validate-config --config config/coordinator/coordinator.yaml
+```
+
 ### Top-level structure
 
 ```yaml
@@ -1122,6 +1170,7 @@ pipeline:             # connector defaults, force-stream settings + ordered step
   force_stream_buffer_size: 1GiB
   force_stream_max_request_size: 256KiB
   force_stream_delivery: buffered
+  decode_header_timeout: 0s             # decode and conditional-decode; see coordinator.yaml
   steps:
     - type: <step-type>
       params: { ... }
@@ -1160,7 +1209,32 @@ connector. They must agree with the connector configured on the vLLM pods.
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A
 single step may override the default in its own `params` (`kv_connector:` /
-`ec_connector:`), which is rarely needed.
+`ec_connector:`), which is rarely needed. Startup fails when an override
+makes a step drop the `kv-nixl`, `kv-offloading` or `ec-nixl` transfer params of an
+earlier step, for example `kv-nixl` on prefill with `kv-shared-storage` on decode.
+
+On HTTP worker requests, `kv-sglang` decode can forward the params from
+`kv-nixl` prefill. If prefill uses `kv-sglang` and decode uses a different
+connector, the coordinator forwards native HTTP `/generate` directly to
+the gateway. On `/v1/completions`, that decoder drops the SGLang
+bootstrap fields.
+
+With `worker_protocol: grpc`, startup rejects `kv-nixl` prefill with
+`kv-sglang` decode. The coordinator translates HTTP `/inference/v1/generate`
+to vLLM gRPC under this setting.
+vLLM gRPC rejects `kv-sglang` on both prefill and decode.
+Even if the pipeline starts with `kv-sglang` on both steps, the request
+fails. For NIXL workers, use `kv-nixl` on both steps.
+
+Native SGLang gRPC uses `/sglang.api.v1.SglangService/Generate` regardless
+of `worker_protocol`. Use `kv-sglang` on both steps for a KV handoff on
+that route. Native SGLang gRPC skips the `encode` step.
+
+After an `ec-nixl` encode, use `ec-nixl` on the consuming prefill or on
+decode if the pipeline has no prefill. A second encode with
+`ec-shared-storage` would erase pending descriptors. If encode runs after
+prefill, another prefill must consume the new `ec-nixl` descriptors because
+decode skips the encoder cache once prefill has run.
 
 ### Should the coordinator use the tokens-in format?
 
