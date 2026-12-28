@@ -1,0 +1,29 @@
+# Runnable example for the prefix-cache-affinity-filter Beta graduation, listed in
+# ../beta_maturity.yaml. Every parameter except the producer names is written out
+# at its default. The filter is paired with one load scorer, see "Composition
+# requirements" in its README.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: single-profile-handler
+- type: max-score-picker
+- type: approx-prefix-cache-producer
+- type: inflight-load-producer
+- type: token-load-scorer
+- type: prefix-cache-affinity-filter
+  parameters:
+    affinityThreshold: 0.80
+    explorationProbability: 0
+    maxTTFTPenaltyMs: 5000
+    ttftSource: prefillThroughput
+    ttftEstimate: full
+    peakPrefillThroughput: 15928
+    maxNumSeqs: 0
+    queueWaitKVCacheThreshold: 0.95
+    maxColdKVCacheUsage: 0.85
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: prefix-cache-affinity-filter
+  - pluginRef: token-load-scorer
+  - pluginRef: max-score-picker

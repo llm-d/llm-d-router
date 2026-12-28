@@ -11,6 +11,16 @@ plugins:
     behavioral_test: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/filter_test.go
     user_guide: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/README.md
     config_example: test/testdata/plugins/beta/endpoint-health-filter.yaml
+  - type: prefix-cache-affinity-filter
+    benchmark: pkg/epp/framework/plugins/scheduling/filter/prefixcacheaffinity/benchmark_test.go
+    behavioral_test: pkg/epp/framework/plugins/scheduling/filter/prefixcacheaffinity/plugin_test.go
+    user_guide: pkg/epp/framework/plugins/scheduling/filter/prefixcacheaffinity/README.md
+    config_example: test/testdata/plugins/beta/prefix-cache-affinity-filter.yaml
+  - type: prefix-cache-scorer
+    benchmark: pkg/epp/framework/plugins/scheduling/scorer/prefix/benchmark_test.go
+    behavioral_test: pkg/epp/framework/plugins/scheduling/scorer/prefix/plugin_test.go
+    user_guide: pkg/epp/framework/plugins/scheduling/scorer/prefix/README.md
+    config_example: test/testdata/plugins/beta/prefix-cache-scorer.yaml
   - type: priority-then-time-eviction-order-policy
     benchmark: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
