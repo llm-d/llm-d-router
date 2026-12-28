@@ -306,6 +306,9 @@ func percentilesOf(sketch *ddsketch.DDSketch) attrlatency.Percentiles {
 	next := 0
 	var cumulative float64
 	const weightTolerance = 1e-12
+	// ForEach visits bins in ascending value order. The library does not guarantee
+	// that order, but the default dense store iterates min..max index, and
+	// TestSnapshotMatchesExactPercentiles would fail if it changed.
 	sketch.ForEach(func(value, count float64) bool {
 		cumulative += count
 		for next < len(targets) && cumulative+weightTolerance*total >= targets[next]*total {
