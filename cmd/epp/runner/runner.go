@@ -501,12 +501,6 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		setupLog.Error(err, "Failed to setup admin handlers")
 		return nil, nil, err
 	}
-	if captureRecorder != nil {
-		if err = runserver.SetupSchedulingCaptureHandlers(mgr, captureRecorder); err != nil {
-			setupLog.Error(err, "Failed to setup scheduling capture handlers")
-			return nil, nil, err
-		}
-	}
 	if err = registerLogLevelHandler(mgr, opts.MetricsEndpointAuth); err != nil {
 		setupLog.Error(err, "Failed to setup log-level handler")
 		return nil, nil, err

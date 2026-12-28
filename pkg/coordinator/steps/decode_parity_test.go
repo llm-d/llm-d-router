@@ -271,6 +271,100 @@ func TestDecodeStep_PromptTokenParity_StreamingInjectsAndDropsUsageFrame(t *test
 	}
 }
 
+func TestDecodeStep_PromptTokenParity_GenerateStreamingInjectsAndDropsUsageFrame(t *testing.T) {
+	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+	var received map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &received)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		for _, event := range []string{
+			`data: {"choices":[{"index":0,"token_ids":[42]}]}`,
+			`data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":1}}`,
+			`data: [DONE]`,
+		} {
+			fmt.Fprintf(w, "%s\n\n", event)
+			flusher.Flush()
+		}
+	}))
+	defer server.Close()
+
+	step, reqCtx, recorder, err := parityRequest(server, map[string]any{}, []uint32{1, 2, 3}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx.OriginalPath = "/inference/v1/generate"
+	reqCtx.Body = map[string]any{"model": "llama-3", "stream": true, "token_ids": []uint32{1, 2, 3}}
+	if err := step.Execute(context.Background(), reqCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	options, _ := received["stream_options"].(map[string]any)
+	if options["include_usage"] != true {
+		t.Fatalf("upstream stream_options = %v, want include_usage=true", received["stream_options"])
+	}
+	body := recorder.Body.String()
+	if strings.Contains(body, `"usage"`) {
+		t.Fatalf("injected usage frame reached the client: %s", body)
+	}
+	if !strings.Contains(body, `"token_ids":[42]`) || !strings.Contains(body, "[DONE]") {
+		t.Fatalf("content or [DONE] lost: %s", body)
+	}
+	if got := counterValue(t, reg, parityMetric, map[string]string{"api_type": "vllm_generate"}); got != 1 {
+		t.Fatalf("mismatch counter = %v, want 1 (rendered 3, decode reported 9)", got)
+	}
+}
+
+func TestDecodeStep_PromptTokenParity_GenerateContentParts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		parts          any
+		stream         bool
+		wantMismatches float64
+	}{
+		"raw media, streamed":     {parts: json.RawMessage(`[{"type":"image_url","url":"http://x/i.png"}]`), stream: true},
+		"raw media, not streamed": {parts: json.RawMessage(`[{"type":"image_url","url":"http://x/i.png"}]`)},
+		"decoded media":           {parts: []any{map[string]any{"type": "image_url", "url": "http://x/i.png"}}, stream: true},
+		"raw empty":               {parts: json.RawMessage(`[ ]`), stream: true, wantMismatches: 1},
+		"raw empty, not streamed": {parts: json.RawMessage(`[]`), wantMismatches: 1},
+		"decoded empty":           {parts: []any{}, stream: true, wantMismatches: 1},
+		"raw null":                {parts: json.RawMessage(`null`), stream: true, wantMismatches: 1},
+		"nil":                     {parts: nil, stream: true, wantMismatches: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+			var received map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&received)
+				if !tc.stream {
+					fmt.Fprint(w, `{"choices":[{"index":0,"token_ids":[42]}],"usage":{"prompt_tokens":600}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":600}}\n\ndata: [DONE]\n\n")
+			}))
+			defer server.Close()
+
+			step, reqCtx, _, err := parityRequest(server, map[string]any{}, []uint32{1, 2, 3}, tc.stream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqCtx.OriginalPath = "/inference/v1/generate"
+			reqCtx.Body = map[string]any{"model": "llama-3", "stream": tc.stream, "token_ids": []uint32{1, 2, 3}, "content_parts": tc.parts}
+			if err := step.Execute(context.Background(), reqCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := counterValue(t, reg, parityMetric, nil); got != tc.wantMismatches {
+				t.Errorf("mismatch counter = %v, want %v", got, tc.wantMismatches)
+			}
+			if _, injected := received["stream_options"]; injected != (tc.stream && tc.wantMismatches > 0) {
+				t.Errorf("stream_options sent = %v, want %v", injected, !injected)
+			}
+		})
+	}
+}
+
 // When the client asked for include_usage itself, the frame is theirs and
 // stays. The server leaves stream_options as raw JSON (it is not one of the
 // fields it decodes), so both representations are covered.

@@ -88,8 +88,8 @@ type Config struct {
 	// separately. 0 means no timeout.
 	PrefillTimeout time.Duration
 	// DecodeHeaderTimeout bounds the wait for the decoder's response headers
-	// on a streaming HTTP decode request sent after prefill completed. 0 means
-	// no timeout.
+	// on a streaming HTTP decode request that does not run alongside prefill.
+	// 0 means no timeout.
 	DecodeHeaderTimeout time.Duration
 	// PrefillerPathRewrites rewrite the path of prefill requests, so the
 	// prefill leg can reach a proxy in front of the prefill engine that routes

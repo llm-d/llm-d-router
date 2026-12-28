@@ -35,7 +35,9 @@ fields reported by the model server.
 
 Endpoints not yet scraped are skipped. If none have been scraped, the plugin returns HTTP 503
 rather than an empty list, so a client retries instead of caching it. The 503 continues for as
-long as scraping fails, for example when the source uses the wrong scheme.
+long as scraping fails, for example when the source uses the wrong scheme, or when the model
+servers require an API key that the EPP does not send (see
+[Authentication](../../../datalayer/source/models/README.md#authentication)).
 
 For inference requests, the plugin checks each endpoint's collected `/v1/models` result:
 - If the request does not contain any target model, all endpoints are candidates.

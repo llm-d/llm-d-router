@@ -152,12 +152,13 @@ func TestPrefillStep_RerunsAbortedPrefillFromEncode(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	gwClient := gateway.New(config.GatewayConfig{Address: srv.URL})
-	params := map[string]any{
-		config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL, ParamKVConnector: kv.NIXL,
-	}
-	encode, err := NewEncodeStep(gwClient, params)
+	encode, err := NewEncodeStep(gwClient, map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL,
+	})
 	require.NoError(t, err)
-	prefill, err := NewPrefillStep(gwClient, params)
+	prefill, err := NewPrefillStep(gwClient, map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL, ParamKVConnector: kv.NIXL,
+	})
 	require.NoError(t, err)
 	p := pipeline.New([]pipeline.Step{encode, prefill})
 	p.SetMaxStepReruns(1)
