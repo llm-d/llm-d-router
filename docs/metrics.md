@@ -33,6 +33,9 @@ The tables in this document show complete metric names.
 The model server and sidecar metrics use separate registries and prefixes. See [Deprecated series](#deprecated-series)
 for the legacy EPP names that remain available.
 
+[names.yaml](names.yaml) lists every metric and header name of the EPP, the Coordinator and the
+sidecar. It is generated from the code, for checks of dashboards, guides and clients elsewhere.
+
 ## Metric endpoints and flow
 
 ### Router pod / EPP
@@ -2067,6 +2070,8 @@ replacements so dashboards and alerts can be updated.
 |---|---|---|
 | `llm_d_inference_scheduler_disagg_decision_total` | `llm_d_epp_disagg_decision_total` | Deprecated; no longer emitted. |
 | `llm_d_inference_scheduler_datalayer_poll_errors_total`, `llm_d_inference_scheduler_datalayer_extract_errors_total` | `llm_d_epp_datalayer_poll_errors_total`, `llm_d_epp_datalayer_extract_errors_total` | Deprecated; no longer emitted. |
+| `inference_pool_average_kv_cache_utilization`, `inference_pool_average_queue_size`, `inference_pool_average_running_requests` | `llm_d_epp_average_kv_cache_utilization`, `llm_d_epp_average_queue_size`, `llm_d_epp_average_running_requests` | Deprecated; no longer emitted. |
+| `inference_pool_ready_pods`, `inference_pool_per_pod_queue_size` | `llm_d_epp_ready_endpoints`, `llm_d_epp_per_endpoint_queue_size` | Deprecated; no longer emitted. The queue size has the label `model_server_endpoint` instead of `model_server_pod`. |
 | `inference_extension_scheduler_e2e_duration_seconds` | `llm_d_epp_scheduler_e2e_duration_seconds` | Deprecated; no longer emitted. |
 | `inference_extension_scheduler_attempts_total` | `llm_d_epp_scheduler_attempts_total` | Deprecated; no longer emitted. |
 | `inference_extension_plugin_duration_seconds` | `llm_d_epp_plugin_duration_seconds` | Deprecated; no longer emitted. |
