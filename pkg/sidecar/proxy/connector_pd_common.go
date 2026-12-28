@@ -29,6 +29,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -456,6 +458,12 @@ func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedR
 		return true, synth
 	}
 	if isHTTPError(pw.statusCode) || grpcframe.HasErrorStatus(pw.headers) {
+		return true, pw
+	}
+	// SGLang reports a failed request as an error item in a stream that ends
+	// with grpc-status OK.
+	if prefillReq.URL.Path == sglangapiv1.SglangService_Generate_FullMethodName &&
+		sglangwire.StreamErrorStatus(pw.bodyBytes()) != 0 {
 		return true, pw
 	}
 	if !isVLLMGRPCRequest(prefillReq) {

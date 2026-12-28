@@ -137,7 +137,19 @@ func TestPlaintextH2CPassthroughStreamsFramesAndTrailers(t *testing.T) {
 	assert.Equal(t, int32(1), backendSawProtoMajor.Load())
 }
 
+// sglangErrorItemFrame is the whole-request failure SGLang sends in a stream
+// that ends with grpc-status OK.
+func sglangErrorItemFrame(t *testing.T) []byte {
+	t.Helper()
+	return grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{
+		Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{
+			Error: &sglangapiv1.ErrorBody{Code: http.StatusServiceUnavailable, Message: "prefill unavailable"},
+		}},
+	})
+}
+
 func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
+	errorItem := sglangErrorItemFrame(t)
 	tests := []struct {
 		name        string
 		writeError  func(w http.ResponseWriter)
@@ -170,6 +182,17 @@ func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
 			wantCode:      "14",
 			wantMessage:   "prefill unavailable",
 			wantBody:      func() []byte { b, _ := grpcframe.FramePayload([]byte("partial")); return b }(),
+			wantInTrailer: true,
+		},
+		{
+			name: "sglang_error_item_with_ok_status",
+			writeError: func(w http.ResponseWriter) {
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				_, _ = w.Write(errorItem)
+				grpctest.WriteStatusTrailer(w, codes.OK, "")
+			},
+			wantCode:      grpcframe.StatusOK,
+			wantBody:      errorItem,
 			wantInTrailer: true,
 		},
 	}
@@ -262,14 +285,17 @@ func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
 
 func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.T) {
 	prefillFrame := grpctest.FramePayload(t, []byte("prefill token"))
+	errorItem := sglangErrorItemFrame(t)
 	for _, tc := range []struct {
 		name      string
 		connector string
 		path      string
 		request   proto.Message
-		// The prefill writes a frame and then fails. The SGLang relay
-		// forwards the prefill response with the status in its trailers;
+		// The prefill writes prefillBody and then ends with prefillStatus. The
+		// SGLang relay forwards the prefill response with the status in its trailers;
 		// the vLLM relay drops the frame and answers trailers-only.
+		prefillBody   []byte
+		prefillStatus codes.Code
 		wantBody      []byte
 		wantInTrailer bool
 	}{
@@ -281,7 +307,22 @@ func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.
 				Text:   &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
 				Stream: proto.Bool(true),
 			},
+			prefillBody:   prefillFrame,
+			prefillStatus: codes.ResourceExhausted,
 			wantBody:      prefillFrame,
+			wantInTrailer: true,
+		},
+		{
+			name:      "sglang_error_item_with_ok_status",
+			connector: constants.KVConnectorSGLang,
+			path:      sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{
+				Text:   &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
+				Stream: proto.Bool(true),
+			},
+			prefillBody:   errorItem,
+			prefillStatus: codes.OK,
+			wantBody:      errorItem,
 			wantInTrailer: true,
 		},
 		{
@@ -292,6 +333,8 @@ func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.
 				Model:  "m",
 				Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
 			},
+			prefillBody:   prefillFrame,
+			prefillStatus: codes.ResourceExhausted,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -308,8 +351,8 @@ func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.
 				}
 				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(prefillFrame)
-				grpctest.WriteStatusTrailer(w, codes.ResourceExhausted, "overloaded")
+				_, _ = w.Write(tc.prefillBody)
+				grpctest.WriteStatusTrailer(w, tc.prefillStatus, "overloaded")
 			}))
 			decodeFrame := grpctest.FramePayload(t, []byte("decode token"))
 			decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -367,7 +410,7 @@ func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.
 			require.True(t, ok, "expected grpc-status in the trailers=%v", tc.wantInTrailer)
 			_, moved := grpcframe.Status(statusNotIn)
 			assert.False(t, moved, "grpc-status must not be duplicated or moved")
-			assert.Equal(t, strconv.Itoa(int(codes.ResourceExhausted)), gotStatus)
+			assert.Equal(t, strconv.Itoa(int(tc.prefillStatus)), gotStatus)
 			assert.Equal(t, "overloaded", grpcframe.Message(statusIn))
 		})
 	}
