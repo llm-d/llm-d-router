@@ -122,6 +122,9 @@ type revisionDistribution struct {
 	// routeShares[i] the podShares of the revisions split.Routes[i] targets.
 	split       *TrafficSplit
 	routeShares []map[string]float64
+	// served holds the revisions a request without a forwarded revision can
+	// reach, by its share or through a route.
+	served map[string]struct{}
 }
 
 var (
@@ -376,6 +379,7 @@ func (c *Screener) rebuildDistributionLocked() {
 	next.capped = listedRevisions(classes, split)
 	next.split = split
 	next.routeShares = routeShares(next.podShares, classes, split)
+	next.served = servedRevisions(next.shares, next.routeShares)
 	next.needsCoordination = c.config.RevisionGating.coordinationEnabled() && len(observedRevisions) > 1
 	next.missingRoles = missingRoles(roleCounts, requiredRoles)
 	next.generation = previous.generation + 1
@@ -492,6 +496,29 @@ func routeShares(podShares map[string]float64, classes map[string]string, split 
 		}
 	}
 	return out
+}
+
+// servedRevisions returns the revisions with a positive share, unrouted or in
+// any route. A split whose routes target every covered class leaves all
+// unrouted shares at 0 while routed requests still reach those revisions.
+func servedRevisions(shares map[string]float64, routed []map[string]float64) map[string]struct{} {
+	var served map[string]struct{}
+	add := func(revisions map[string]float64) {
+		for revision, share := range revisions {
+			if share <= 0 {
+				continue
+			}
+			if served == nil {
+				served = make(map[string]struct{}, len(shares))
+			}
+			served[revision] = struct{}{}
+		}
+	}
+	add(shares)
+	for _, perRoute := range routed {
+		add(perRoute)
+	}
+	return served
 }
 
 // routedShares returns the pod-count shares of the revisions in allowed that

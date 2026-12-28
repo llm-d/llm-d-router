@@ -148,8 +148,8 @@ func (c *Screener) ServedEndpoints(endpoints []fwkdl.Endpoint) []fwkdl.Endpoint 
 	if !c.config.RevisionGating.Active() {
 		return endpoints
 	}
-	shares := c.distributionSnapshot().shares
-	if len(shares) == 0 {
+	served := c.distributionSnapshot().served
+	if len(served) == 0 {
 		return nil
 	}
 	n := 0
@@ -157,7 +157,11 @@ func (c *Screener) ServedEndpoints(endpoints []fwkdl.Endpoint) []fwkdl.Endpoint 
 		if endpoint == nil {
 			continue
 		}
-		if meta := endpoint.GetMetadata(); meta != nil && shares[meta.Labels[c.revisionLabelKey]] > 0 {
+		meta := endpoint.GetMetadata()
+		if meta == nil {
+			continue
+		}
+		if _, ok := served[meta.Labels[c.revisionLabelKey]]; ok {
 			endpoints[n] = endpoint
 			n++
 		}
