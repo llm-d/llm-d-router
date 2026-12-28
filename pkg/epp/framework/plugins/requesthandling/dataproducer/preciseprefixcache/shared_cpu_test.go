@@ -143,6 +143,28 @@ func TestSharedCPUDiscoveryAndProduce(t *testing.T) {
 					check(c, tt.wantA, wantB, tt.gpu)
 				}, 5*time.Second, 20*time.Millisecond)
 			}
+			// The vLLM adapter emits only unscoped clears. Inject tier-specific
+			// events after the subscriber's initial reset and before wire traffic.
+			require.Eventually(t, func() bool { return pools.Version() > 0 }, time.Second, time.Millisecond)
+			reader, ok := pools.Reader(endpoints[0].GetMetadata(), "model", 16)
+			require.True(t, ok)
+			publisher := kvevents.EventSource{Endpoint: reader.Pool, ModelName: "model"}
+			apply := func(event kvevents.GenericEvent) {
+				t.Helper()
+				require.NoError(t, pools.ProcessEvents(ctx, publisher, kvevents.EventBatch{Events: []kvevents.GenericEvent{event}}))
+			}
+			apply(&kvevents.BlockStoredEvent{DeviceTier: "CPU", BlockHashes: []uint64{100}, Tokens: tokens[:256], BlockSize: 256})
+			check(t, tt.gpu, 16, tt.gpu)
+			version := pools.Version()
+			apply(&kvevents.AllBlocksClearedEvent{DeviceTier: "GPU"})
+			check(t, tt.gpu, 16, tt.gpu)
+			require.Equal(t, version, pools.Version())
+			clearCPU := &kvevents.AllBlocksClearedEvent{DeviceTier: "CPU"}
+			apply(clearCPU)
+			require.Equal(t, "CPU", clearCPU.DeviceTier)
+			require.Greater(t, pools.Version(), version)
+			check(t, tt.gpu, 0, tt.gpu)
+
 			warm(tt.wantB)
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				eviction := map[string]any{"type": "BlockRemoved", "block_hashes": []int64{101}, "medium": "CPU"}

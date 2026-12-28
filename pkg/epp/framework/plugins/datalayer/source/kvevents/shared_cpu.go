@@ -255,6 +255,14 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 			removal.DeviceTier = kvcache.NodeCPUTier
 			event = &removal
 		case *events.AllBlocksClearedEvent:
+			if e.DeviceTier != "" {
+				if !strings.EqualFold(e.DeviceTier, kvcache.CPUTier) {
+					continue
+				}
+				clearEvent := *e
+				clearEvent.DeviceTier = kvcache.NodeCPUTier
+				event = &clearEvent
+			}
 			cleared = true
 		}
 		kept = append(kept, event)
