@@ -278,6 +278,11 @@ func (w *loadWindow) merged() *ddsketch.DDSketch {
 // move the median across a gap between values. Taking the first bin whose
 // cumulative weight reaches q * count depends only on the proportions, so decay
 // alone never changes the reported value.
+//
+// The comparison carries a small tolerance relative to the total. Decay makes
+// the weights fractional, and a cumulative sum that should land exactly on a
+// cutoff can land one floating-point step below it; without the tolerance the
+// bin crosses back over the cutoff as the values decay and the percentile jumps.
 func percentilesOf(sketch *ddsketch.DDSketch) attrlatency.Percentiles {
 	if sketch == nil {
 		return attrlatency.Percentiles{}
@@ -290,9 +295,10 @@ func percentilesOf(sketch *ddsketch.DDSketch) attrlatency.Percentiles {
 	var values [5]float64
 	next := 0
 	var cumulative float64
+	const weightTolerance = 1e-12
 	sketch.ForEach(func(value, count float64) bool {
 		cumulative += count
-		for next < len(targets) && cumulative >= targets[next]*total {
+		for next < len(targets) && cumulative+weightTolerance*total >= targets[next]*total {
 			values[next] = value
 			next++
 		}

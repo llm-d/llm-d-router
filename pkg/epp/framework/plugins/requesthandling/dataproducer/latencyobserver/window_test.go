@@ -277,32 +277,46 @@ func TestFloorFollowsAnEndpointThatSlows(t *testing.T) {
 	assert.Greater(t, slower.Floor, 0.2, "the floor must follow an endpoint that became slower")
 }
 
-// TestPercentilesUnchangedByDecayAlone is the regression test for the library's
-// q * (count - 1) rank: decay lowers every weight in proportion, and with the
-// library rank the -1 term alone could move the median across a gap between
-// values. Five 100 ms and six 1 s observations at one load, flushed twice one
-// second apart with a 2 m half-life and no new samples.
+// TestPercentilesUnchangedByDecayAlone is the regression test for quantiles
+// taken on decayed weights. Decay lowers every weight in proportion and leaves
+// the distribution unchanged, so an idle flush must not move any percentile; the
+// boundary cases are a bin that ends at a quantile cutoff and one whose
+// cumulative weight lands a floating-point step below it.
 func TestPercentilesUnchangedByDecayAlone(t *testing.T) {
-	window := newLoadWindow(geometricEdges(1, 64), 0.01)
-	for range 5 {
-		require.NoError(t, window.add(0, 0.1))
+	tests := []struct {
+		name   string
+		values []float64
+	}{
+		{"five_100ms_six_1s", append(repeat(0.1, 5), repeat(1.0, 6)...)},
+		{"ten_100ms_four_1s_six_2s", append(append(repeat(0.1, 10), repeat(1.0, 4)...), repeat(2.0, 6)...)},
 	}
-	for range 6 {
-		require.NoError(t, window.add(0, 1.0))
-	}
-	start := time.Now()
-	first := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, 11, start)
-	require.Len(t, first.Buckets, 1)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			window := newLoadWindow(geometricEdges(1, 64), 0.01)
+			for _, value := range tt.values {
+				require.NoError(t, window.add(0, value))
+			}
+			start := time.Now()
+			first := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, int64(len(tt.values)), start)
+			require.Len(t, first.Buckets, 1)
 
-	assert.Greater(t, first.Buckets[0].P50, 0.5, "the median starts in the 1 s cluster")
-
-	// One second later, and then every second for a minute with no new samples,
-	// both medians stay in the same cluster.
-	for i := 1; i <= 60; i++ {
-		window.decay(math.Pow(0.5, 1.0/120.0)) // one second of a two-minute half-life
-		next := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, 11, start.Add(time.Duration(i)*time.Second))
-		require.Len(t, next.Buckets, 1)
-		assert.InDelta(t, first.Buckets[0].P50, next.Buckets[0].P50, 0.02, "bucket median after %d s", i)
-		assert.InDelta(t, first.Overall.P50, next.Overall.P50, 0.02, "overall median after %d s", i)
+			// One second at a time for a minute with no new samples: every
+			// percentile stays where it was after the first flush.
+			for i := 1; i <= 60; i++ {
+				window.decay(math.Pow(0.5, 1.0/120.0)) // one second of a two-minute half-life
+				next := window.snapshot(attrlatency.LoadAxisRequests, 1, 1, int64(len(tt.values)), start.Add(time.Duration(i)*time.Second))
+				require.Len(t, next.Buckets, 1)
+				assert.InDelta(t, first.Buckets[0].P50, next.Buckets[0].P50, 0.02, "bucket median after %d s", i)
+				assert.InDelta(t, first.Overall.P50, next.Overall.P50, 0.02, "overall median after %d s", i)
+			}
+		})
 	}
+}
+
+func repeat(value float64, n int) []float64 {
+	out := make([]float64, n)
+	for i := range out {
+		out[i] = value
+	}
+	return out
 }
