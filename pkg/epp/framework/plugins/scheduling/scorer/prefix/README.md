@@ -59,7 +59,7 @@ plugins:
 
 *   **Tuning `matchLengthScaleTokens`**: This should be set to reflect your workload. A good rule of thumb is to set it to the **P95 prompt length** of your typical requests. Setting it too high (e.g., to the model's maximum limit when actual requests are short) will compress the score range and make the scorer less effective.
 *   The scorer is stateless; it does not manage cache state or hash prompts itself. It relies entirely on the data producer.
-*   **Named producers**: When the prefix cache producer is configured under a name other than `approx-prefix-cache-producer`, set `prefixMatchInfoProducerName` to that name. If it is unset and no producer has the default name, the EPP auto-creates an `approx-prefix-cache-producer` with default parameters and the scorer reads its output. The configured producer still runs on every request, and its parameters do not affect the score. The startup log line `auto-created default producer` shows this case.
+*   **Named producers**: When the prefix cache producer is configured under a name other than `approx-prefix-cache-producer`, set `prefixMatchInfoProducerName` to that name. A `precise-prefix-cache-producer` that is the only one in `plugins:` [also has the default name](../../../requesthandling/dataproducer/preciseprefixcache/README.md). Otherwise, if the parameter is unset and no producer has the default name, the EPP auto-creates an `approx-prefix-cache-producer` with default parameters and the scorer reads its output. The configured producer still runs on every request, and its parameters do not affect the score. The startup log line `auto-created default producer` shows this case.
 
 ## Multi-cluster support
 

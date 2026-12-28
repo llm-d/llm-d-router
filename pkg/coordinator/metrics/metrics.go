@@ -86,7 +86,8 @@ const (
 // Result label values for force_stream_total, one per candidate outcome. The
 // forced outcome is a reassembled reply; the fallback_* outcomes and error_ceiling
 // take the non-forced pass-through; error_upstream and error_transport are also
-// classified by step_errors_total. The metric's Help string is the canonical
+// classified by step_errors_total; error_after_commit is an incremental reply
+// whose connection was aborted. The metric's Help string is the canonical
 // description of what each value means.
 const (
 	ForceStreamResultForced              = "forced"
@@ -99,6 +100,7 @@ const (
 	ForceStreamResultErrorCeiling        = "error_ceiling"
 	ForceStreamResultErrorUpstream       = "error_upstream"
 	ForceStreamResultErrorTransport      = "error_transport"
+	ForceStreamResultErrorAfterCommit    = "error_after_commit"
 )
 
 // Route label values for orchestration_overhead_seconds. These name the
@@ -127,6 +129,12 @@ const (
 	DownloadResultCancelled = "cancelled"
 )
 
+// Reason label values for callback_unmatched_total.
+const (
+	CallbackUnmatchedMissingID = "missing_id"
+	CallbackUnmatchedUnknownID = "unknown_id"
+)
+
 // Stream label values for response_size_bytes. Fixed boolean-like strings, not
 // the request's raw stream field.
 const (
@@ -152,6 +160,9 @@ const (
 	MirrorStoreUpstreamError   = "upstream_error"
 	MirrorStoreError           = "store_error"
 	MirrorStoreSkippedOversize = "skipped_oversize"
+	// MirrorStoreSkippedIncomplete counts passthrough responses that were cut
+	// off, by the upstream or by a client that left, and so are not recorded.
+	MirrorStoreSkippedIncomplete = "skipped_incomplete"
 )
 
 var (
@@ -219,6 +230,7 @@ func allCollectors() []resettableCollector {
 		responseSize,
 		promptTokenMismatchTotal,
 		bodyFieldsSanitizedTotal,
+		callbackUnmatchedTotal,
 		mirrorRequestsTotal,
 		mirrorResultsStoredTotal,
 		mirrorShadowDuration,

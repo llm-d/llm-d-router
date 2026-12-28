@@ -89,6 +89,15 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			semconv.LLMDPDProxyRequestPath(requestPath),
 			openAIAPIAttr(apiType),
 		)
+		// The same attribute, and the same validated value, the EPP sets on its
+		// request span, so one request ID finds the trace across both components.
+		// The lookup is behind the recording check because this handler runs on
+		// every sidecar request and an unsampled span discards the attribute.
+		if span.IsRecording() {
+			if requestID := errorRequestID(r); requestID != "" {
+				span.SetAttributes(semconv.GenAIRequestID(requestID))
+			}
+		}
 
 		prefillHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.PrefillEndpointHeader)
 
@@ -205,6 +214,27 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			p2p.raw = raw
 			r = cloneRequestWithBody(r.Context(), r, raw)
 		}
+		if prefillHostPort != "" && apiType == reqcommon.APITypeCompletions && s.oneKVTransferPerRequest() {
+			raw, parsed, ok := s.requestBody(r, w, p2p)
+			if !ok {
+				return
+			}
+			p2p.raw, p2p.body = raw, parsed
+			r = cloneRequestWithBody(r.Context(), r, raw)
+			if n := reqcommon.PromptCount(parsed); n > 1 {
+				logger.V(logging.DEBUG).Info("skip disaggregated prefill: one KV transfer cannot serve several prompts", "prompts", n)
+				span.SetAttributes(
+					semconv.LLMDPDProxyDisaggregationUsed(false),
+					semconv.LLMDPDProxyReason("multiple_prompts"),
+				)
+				// The EPP chose the pull source for the prefill pod.
+				p2p.source = nil
+				prefillHostPort = ""
+				route.path = metricsutil.DisaggPathDecodeOnly
+				route.prefiller = ""
+			}
+		}
+
 		if p2p.source != nil {
 			span.SetAttributes(semconv.LLMDPDProxyKVCacheSource(p2p.source.String()))
 		}
@@ -212,6 +242,13 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		encoderHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.EncoderEndpointsHeader)
 		if len(encoderHostPorts) == 1 {
 			encoderHostPorts = strings.Split(encoderHostPorts[0], ",")
+		}
+		// Every stage request is cloned from r, and SGLang applies the override
+		// ahead of the body, so a copy would send the prefill and encode
+		// requests to the decode rank. The SGLang connector writes the rank of
+		// each request into its body.
+		if prefillHostPort != "" || len(encoderHostPorts) > 0 {
+			r.Header.Del(reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
 		}
 
 		var allowedEncoders []string

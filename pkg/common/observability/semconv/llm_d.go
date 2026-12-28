@@ -62,8 +62,12 @@ const (
 	LLMDEPPFilterDecisionKey = attribute.Key("llm_d.epp.filter.decision")
 	// LLMDEPPFilterFilteredEndpointsKey: The number of endpoints a filter returned.
 	LLMDEPPFilterFilteredEndpointsKey = attribute.Key("llm_d.epp.filter.filtered_endpoints")
+	// LLMDEPPFilterNonStickyTTFTMsKey: The lowest estimated TTFT among the endpoints below the affinity threshold and below maxColdKVCacheUsage, or among all endpoints below the affinity threshold when none is below maxColdKVCacheUsage, in milliseconds.
+	LLMDEPPFilterNonStickyTTFTMsKey = attribute.Key("llm_d.epp.filter.non_sticky_ttft_ms")
 	// LLMDEPPFilterStickyEndpointsKey: The number of endpoints meeting the affinity threshold.
 	LLMDEPPFilterStickyEndpointsKey = attribute.Key("llm_d.epp.filter.sticky_endpoints")
+	// LLMDEPPFilterStickyTTFTMsKey: The lowest estimated TTFT among the endpoints meeting the affinity threshold, in milliseconds.
+	LLMDEPPFilterStickyTTFTMsKey = attribute.Key("llm_d.epp.filter.sticky_ttft_ms")
 	// LLMDEPPFilterTTFTPenaltyMsKey: The TTFT penalty the load gate measured, in milliseconds.
 	LLMDEPPFilterTTFTPenaltyMsKey = attribute.Key("llm_d.epp.filter.ttft_penalty_ms")
 	// LLMDEPPPDDisaggregationUsedKey: Whether PD disaggregation was used.
@@ -136,6 +140,8 @@ const (
 	LLMDKVCacheBlockKeysCountKey = attribute.Key("llm_d.kv_cache.block_keys.count")
 	// LLMDKVCacheBlocksFoundKey: KV cache blocks found.
 	LLMDKVCacheBlocksFoundKey = attribute.Key("llm_d.kv_cache.blocks_found")
+	// LLMDKVCacheEventsApplyLagSecondsKey: Seconds between the engine creating a KV event batch and the indexer applying it.
+	LLMDKVCacheEventsApplyLagSecondsKey = attribute.Key("llm_d.kv_cache.events.apply_lag_seconds")
 	// LLMDKVCacheEventsEventCountKey: KV cache event batch count.
 	LLMDKVCacheEventsEventCountKey = attribute.Key("llm_d.kv_cache.events.event_count")
 	// LLMDKVCacheEventsPayloadSizeBytesKey: KV cache event payload size.
@@ -164,6 +170,10 @@ const (
 	LLMDKVCacheIndexEvictKeyTypeKey = attribute.Key("llm_d.kv_cache.index.evict.key_type")
 	// LLMDKVCacheIndexEvictPodEntryCountKey: KV cache index evicted pod entries count.
 	LLMDKVCacheIndexEvictPodEntryCountKey = attribute.Key("llm_d.kv_cache.index.evict.pod_entry_count")
+	// LLMDKVCacheIndexFreshnessMaxAgeSecondsKey: Age in seconds of the newest applied KV event for the least recently updated candidate pod.
+	LLMDKVCacheIndexFreshnessMaxAgeSecondsKey = attribute.Key("llm_d.kv_cache.index.freshness.max_age_seconds")
+	// LLMDKVCacheIndexFreshnessTopPodAgeSecondsKey: Age in seconds of the newest applied KV event for the top-scoring pod.
+	LLMDKVCacheIndexFreshnessTopPodAgeSecondsKey = attribute.Key("llm_d.kv_cache.index.freshness.top_pod_age_seconds")
 	// LLMDKVCacheIndexLookupBlockCountKey: KV cache index lookup block count.
 	LLMDKVCacheIndexLookupBlockCountKey = attribute.Key("llm_d.kv_cache.index.lookup.block_count")
 	// LLMDKVCacheIndexWalkKeyCountKey: KV cache index walk key count.
@@ -381,9 +391,19 @@ func LLMDEPPFilterFilteredEndpoints(value int) attribute.KeyValue {
 	return LLMDEPPFilterFilteredEndpointsKey.Int(value)
 }
 
+// LLMDEPPFilterNonStickyTTFTMs: The lowest estimated TTFT among the endpoints below the affinity threshold and below maxColdKVCacheUsage, or among all endpoints below the affinity threshold when none is below maxColdKVCacheUsage, in milliseconds.
+func LLMDEPPFilterNonStickyTTFTMs(value float64) attribute.KeyValue {
+	return LLMDEPPFilterNonStickyTTFTMsKey.Float64(value)
+}
+
 // LLMDEPPFilterStickyEndpoints: The number of endpoints meeting the affinity threshold.
 func LLMDEPPFilterStickyEndpoints(value int) attribute.KeyValue {
 	return LLMDEPPFilterStickyEndpointsKey.Int(value)
+}
+
+// LLMDEPPFilterStickyTTFTMs: The lowest estimated TTFT among the endpoints meeting the affinity threshold, in milliseconds.
+func LLMDEPPFilterStickyTTFTMs(value float64) attribute.KeyValue {
+	return LLMDEPPFilterStickyTTFTMsKey.Float64(value)
 }
 
 // LLMDEPPFilterTTFTPenaltyMs: The TTFT penalty the load gate measured, in milliseconds.
@@ -566,6 +586,11 @@ func LLMDKVCacheBlocksFound(value int) attribute.KeyValue {
 	return LLMDKVCacheBlocksFoundKey.Int(value)
 }
 
+// LLMDKVCacheEventsApplyLagSeconds: Seconds between the engine creating a KV event batch and the indexer applying it.
+func LLMDKVCacheEventsApplyLagSeconds(value float64) attribute.KeyValue {
+	return LLMDKVCacheEventsApplyLagSecondsKey.Float64(value)
+}
+
 // LLMDKVCacheEventsEventCount: KV cache event batch count.
 func LLMDKVCacheEventsEventCount(value int) attribute.KeyValue {
 	return LLMDKVCacheEventsEventCountKey.Int(value)
@@ -634,6 +659,16 @@ func LLMDKVCacheIndexEvictKeyType(value string) attribute.KeyValue {
 // LLMDKVCacheIndexEvictPodEntryCount: KV cache index evicted pod entries count.
 func LLMDKVCacheIndexEvictPodEntryCount(value int) attribute.KeyValue {
 	return LLMDKVCacheIndexEvictPodEntryCountKey.Int(value)
+}
+
+// LLMDKVCacheIndexFreshnessMaxAgeSeconds: Age in seconds of the newest applied KV event for the least recently updated candidate pod.
+func LLMDKVCacheIndexFreshnessMaxAgeSeconds(value float64) attribute.KeyValue {
+	return LLMDKVCacheIndexFreshnessMaxAgeSecondsKey.Float64(value)
+}
+
+// LLMDKVCacheIndexFreshnessTopPodAgeSeconds: Age in seconds of the newest applied KV event for the top-scoring pod.
+func LLMDKVCacheIndexFreshnessTopPodAgeSeconds(value float64) attribute.KeyValue {
+	return LLMDKVCacheIndexFreshnessTopPodAgeSecondsKey.Float64(value)
 }
 
 // LLMDKVCacheIndexLookupBlockCount: KV cache index lookup block count.

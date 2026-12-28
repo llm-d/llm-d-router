@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -35,6 +36,17 @@ import (
 )
 
 const PluginType = "kv-events-source"
+
+// SubscriberLookup is the part of SubscriberManager used for rank discovery.
+type SubscriberLookup interface {
+	StartLookup(ctx context.Context, key string) context.Context
+	FinishLookup(
+		subscriberCtx, lookupCtx context.Context,
+		podIdentifier, sourceEndpoint, endpoint,
+		snapshotEndpoint, topicFilter string,
+		publishes bool,
+	) error
+}
 
 // consumer is a bound EventConsumer and the plugin that bound it.
 type consumer struct {
@@ -180,7 +192,7 @@ func (s *Source) TypedName() plugin.TypedName { return s.typedName }
 // an empty configured value to vLLM to match New.
 func (s *Source) EngineType() string {
 	if s.config == nil || s.config.EngineType == "" {
-		return engineadapter.EngineTypeVLLM
+		return events.EngineTypeVLLM
 	}
 	return s.config.EngineType
 }
@@ -194,7 +206,7 @@ func (s *Source) StampSessionID() bool {
 	if s.stampSessionID != nil {
 		return *s.stampSessionID
 	}
-	return s.EngineType() != engineadapter.EngineTypeSGLang
+	return s.EngineType() != events.EngineTypeSGLang
 }
 
 // RegisterDependencies subscribes the source to endpoint lifecycle events.
@@ -279,9 +291,57 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	if meta.Address == "" {
 		return nil
 	}
+	if meta.ZMQPort == 0 && s.config.PodDiscoveryConfig.GrpcBasePort > 0 {
+		ReconcileSubscriberGRPC(s.ctx, s.subscribers, meta, s.config)
+		return nil
+	}
 	zmqEndpoint, snapshot := SubscriberEndpoints(meta, s.config.PodDiscoveryConfig)
 	return s.subscribers.EnsureSubscriber(s.ctx, key, PodIdentifier(meta),
 		zmqEndpoint, snapshot, s.config.TopicFilter, true)
+}
+
+// ReconcileSubscriberGRPC resolves the publisher rank without blocking Extract.
+func ReconcileSubscriberGRPC(
+	ctx context.Context, sm SubscriberLookup,
+	meta *fwkdl.EndpointMetadata, cfg *events.Config,
+) {
+	key := meta.ID.String()
+	lookupCtx := sm.StartLookup(ctx, key)
+	meta = meta.Clone()
+
+	go func() {
+		const maxRankRetryDelay = 30 * time.Second
+		delay := time.Second
+		logger := log.FromContext(ctx)
+		pd := cfg.PodDiscoveryConfig
+		rank, publishes, err := retrievePublisherRank(lookupCtx, meta, pd.GrpcBasePort)
+		for err != nil {
+			if lookupCtx.Err() != nil {
+				return
+			}
+			if errors.Is(err, errMissingDPRank) {
+				logger.Error(err, "Stopping KV-events rank lookup", "endpoint", key)
+				return
+			}
+			logger.Error(err, "GetServerInfo failed, retrying", "endpoint", key, "retryIn", delay)
+
+			select {
+			case <-lookupCtx.Done():
+				return
+			case <-time.After(delay):
+				rank, publishes, err = retrievePublisherRank(lookupCtx, meta, pd.GrpcBasePort)
+				delay = min(2*delay, maxRankRetryDelay)
+			}
+		}
+
+		sourceID := PodIdentifier(meta)
+		meta.RankIndex = int(rank)
+		endpoint, snapshot := SubscriberEndpoints(meta, pd)
+		if err := sm.FinishLookup(ctx, lookupCtx, key, sourceID,
+			endpoint, snapshot, cfg.TopicFilter, publishes); err != nil {
+			logger.Error(err, "Failed to ensure KV-events subscriber", "endpoint", key)
+		}
+	}()
 }
 
 // PodIdentifier returns the per-endpoint KV-block index key for pod-discovery

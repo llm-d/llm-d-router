@@ -20,6 +20,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
@@ -58,6 +60,73 @@ import (
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 )
 
+// A failed engine-backed check logs the check that failed, once.
+func TestHealthServer_WithEngine_LogsFailedCheck(t *testing.T) {
+	for _, tt := range []struct {
+		name                  string
+		service               string
+		leaderElectionEnabled bool
+		notSynced             bool
+		protocol              v1.AppProtocol
+		pluginErr             error
+		transportErr          error
+		draining              bool
+		wantError             string // empty: the line carries no error
+	}{
+		{name: "readiness_pool_not_synced", service: ReadinessCheckService, leaderElectionEnabled: true, notSynced: true, wantError: "inference pool has not synced"},
+		{name: "readiness_protocol_mismatch", service: ReadinessCheckService, leaderElectionEnabled: true, protocol: "unsupported", wantError: "parser does not support pool protocol"},
+		{name: "readiness_plugin_not_ready", service: ReadinessCheckService, leaderElectionEnabled: true, pluginErr: errors.New("warming"), wantError: "plugin plugin/mock is not ready: warming"},
+		{name: "readiness_transport_not_ready", service: ReadinessCheckService, leaderElectionEnabled: true, transportErr: errors.New("not serving"), wantError: "plugin ext-proc/mock is not ready: not serving"},
+		{name: "readiness_draining", service: ReadinessCheckService, leaderElectionEnabled: true, draining: true},
+		// Named liveness runs the engine's checks only with leader election disabled.
+		{name: "liveness_pool_not_synced", service: LivenessCheckService, notSynced: true, wantError: "inference pool has not synced"},
+		{name: "liveness_protocol_mismatch", service: LivenessCheckService, protocol: "unsupported", wantError: "parser does not support pool protocol"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var healthLines []string
+			capture := funcr.New(func(prefix, args string) {
+				if strings.Contains(args, "check not serving") {
+					healthLines = append(healthLines, prefix+" "+args)
+				}
+			}, funcr.Options{})
+
+			pool := datalayer.NewEndpointPool("default", "pool")
+			pool.AppProtocol = v1.AppProtocolHTTP
+			if tt.protocol != "" {
+				pool.AppProtocol = tt.protocol
+			}
+			ds := &mockDatastore{hasSynced: !tt.notSynced, pool: pool}
+			eng := newHealthTestEngine(logutil.NewTestLogger(), ds, []fwkrh.Parser{openai.NewOpenAIParser()},
+				&mockReadinessChecker{name: "plugin", err: tt.pluginErr})
+			var isLeader, draining atomic.Bool
+			isLeader.Store(true)
+			draining.Store(tt.draining)
+			s := &healthServer{
+				logger:                capture,
+				engine:                eng,
+				isLeader:              &isLeader,
+				leaderElectionEnabled: tt.leaderElectionEnabled,
+				readinessCheckers:     []fwkplugin.ReadinessChecker{&mockReadinessChecker{name: "ext-proc", err: tt.transportErr}},
+				draining:              &draining,
+			}
+
+			resp, err := s.Check(t.Context(), &healthPb.HealthCheckRequest{Service: tt.service})
+			require.NoError(t, err)
+			assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, resp.GetStatus())
+			require.Len(t, healthLines, 1)
+			wantError := `"error"=null`
+			if tt.wantError != "" {
+				wantError = fmt.Sprintf("%q=%q", "error", tt.wantError)
+			}
+			assert.Contains(t, healthLines[0], wantError)
+			assert.Contains(t, healthLines[0], fmt.Sprintf("%q=%t", "draining", tt.draining))
+			for _, field := range []string{"isLive", "protocolMatches", "pluginsReady"} {
+				assert.NotContains(t, healthLines[0], field)
+			}
+		})
+	}
+}
+
 // Mock Datastore
 type mockDatastore struct {
 	datastore.Datastore
@@ -74,13 +143,24 @@ func (m *mockDatastore) PoolGet() (*datalayer.EndpointPool, error) {
 	return m.pool, m.err
 }
 
-// Mock AppProtocolSupporter
+// mockSupporter is a parser that only declares the protocols it supports. The
+// embedded Parser is nil: health checks never parse.
 type mockSupporter struct {
+	fwkrh.Parser
+	// name is the parser's type. The registry keeps one parser per type.
+	name      string
 	protocols []v1.AppProtocol
 }
 
+func (m *mockSupporter) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "mock-parser-" + m.name, Name: "test"}
+}
+
 func (m *mockSupporter) Claims() fwkrh.Claims {
+	// A parser without paths is the fallback, and the registry drops the
+	// parsers after it.
 	return fwkrh.Claims{
+		Paths:     []string{"/" + m.TypedName().Type},
 		Protocols: m.protocols,
 	}
 }
@@ -95,6 +175,18 @@ func (m *mockReadinessChecker) TypedName() fwkplugin.TypedName {
 }
 
 func (m *mockReadinessChecker) CheckReady() error { return m.err }
+
+// newHealthTestEngine returns an engine over ds whose parsers are supporters
+// and whose readiness follows checkers.
+func newHealthTestEngine(logger logr.Logger, ds *mockDatastore, supporters []fwkrh.Parser, checkers ...fwkplugin.ReadinessChecker) *engine.Engine {
+	return engine.NewWithDependencies(engine.Dependencies{
+		Datastore:         ds,
+		Director:          requestcontrol.NewDirectorWithConfig(ds, nil, nil, nil, requestcontrol.NewConfig(), "pool"),
+		ParserRegistry:    parsing.NewParserRegistry(supporters, logger),
+		ReadinessCheckers: checkers,
+		Logger:            logger,
+	})
+}
 
 type mockPlugin struct{}
 
@@ -119,7 +211,7 @@ func TestHealthServer_Check(t *testing.T) {
 		hasSynced             bool
 		pool                  *datalayer.EndpointPool
 		poolErr               error
-		supporters            []appProtocolSupporter
+		supporters            []fwkrh.Parser
 		readinessCheckers     []fwkplugin.ReadinessChecker
 		service               string
 		wantStatus            healthPb.HealthCheckResponse_ServingStatus
@@ -142,7 +234,7 @@ func TestHealthServer_Check(t *testing.T) {
 			leaderElectionEnabled: false,
 			hasSynced:             true,
 			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolH2C},
-			supporters:            []appProtocolSupporter{&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolHTTP}}},
+			supporters:            []fwkrh.Parser{&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolHTTP}}},
 			wantStatus:            healthPb.HealthCheckResponse_NOT_SERVING,
 		},
 		{
@@ -153,7 +245,7 @@ func TestHealthServer_Check(t *testing.T) {
 			leaderElectionEnabled: false,
 			hasSynced:             true,
 			pool:                  &datalayer.EndpointPool{},
-			supporters:            []appProtocolSupporter{&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolH2C}}},
+			supporters:            []fwkrh.Parser{&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolH2C}}},
 			wantStatus:            healthPb.HealthCheckResponse_SERVING,
 		},
 		{
@@ -250,7 +342,7 @@ func TestHealthServer_Check(t *testing.T) {
 			isLeader:              true,
 			hasSynced:             true,
 			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolH2C},
-			supporters:            []appProtocolSupporter{&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolHTTP}}},
+			supporters:            []fwkrh.Parser{&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolHTTP}}},
 			service:               ReadinessCheckService,
 			wantStatus:            healthPb.HealthCheckResponse_NOT_SERVING,
 		},
@@ -386,9 +478,9 @@ func TestHealthServer_Check(t *testing.T) {
 			leaderElectionEnabled: false,
 			hasSynced:             true,
 			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
-			supporters: []appProtocolSupporter{
-				&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolHTTP}},
-				&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolHTTP}},
+			supporters: []fwkrh.Parser{
+				&mockSupporter{name: "first", protocols: []v1.AppProtocol{v1.AppProtocolHTTP}},
+				&mockSupporter{name: "second", protocols: []v1.AppProtocol{v1.AppProtocolHTTP}},
 			},
 			wantStatus: healthPb.HealthCheckResponse_SERVING,
 		},
@@ -397,9 +489,9 @@ func TestHealthServer_Check(t *testing.T) {
 			leaderElectionEnabled: false,
 			hasSynced:             true,
 			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
-			supporters: []appProtocolSupporter{
-				&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolHTTP}},
-				&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolH2C}},
+			supporters: []fwkrh.Parser{
+				&mockSupporter{name: "first", protocols: []v1.AppProtocol{v1.AppProtocolHTTP}},
+				&mockSupporter{name: "second", protocols: []v1.AppProtocol{v1.AppProtocolH2C}},
 			},
 			wantStatus: healthPb.HealthCheckResponse_NOT_SERVING,
 		},
@@ -420,10 +512,9 @@ func TestHealthServer_Check(t *testing.T) {
 
 			s := &healthServer{
 				logger:                logger,
-				datastore:             ds,
+				engine:                newHealthTestEngine(logger, ds, tt.supporters),
 				isLeader:              &isLeader,
 				leaderElectionEnabled: tt.leaderElectionEnabled,
-				supporters:            tt.supporters,
 				readinessCheckers:     tt.readinessCheckers,
 				draining:              &draining,
 			}
@@ -473,13 +564,12 @@ func TestHealthServer_StandbyLogging(t *testing.T) {
 					draining.Store(tt.draining)
 					s := &healthServer{
 						logger: capture,
-						datastore: &mockDatastore{
+						engine: newHealthTestEngine(capture, &mockDatastore{
 							hasSynced: !tt.notSynced,
 							pool:      &datalayer.EndpointPool{AppProtocol: tt.protocol},
-						},
+						}, []fwkrh.Parser{&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolHTTP}}}),
 						isLeader:              &isLeader,
 						leaderElectionEnabled: true,
-						supporters:            []appProtocolSupporter{&mockSupporter{protocols: []v1.AppProtocol{v1.AppProtocolHTTP}}},
 						readinessCheckers:     []fwkplugin.ReadinessChecker{&mockReadinessChecker{name: "test", err: tt.pluginErr}},
 						draining:              &draining,
 					}
@@ -578,7 +668,7 @@ func TestExtProcReadiness_FollowsServing(t *testing.T) {
 	isLeader.Store(true)
 	s := &healthServer{
 		logger:            testr.New(t),
-		datastore:         &mockDatastore{hasSynced: true, pool: &datalayer.EndpointPool{}},
+		engine:            newHealthTestEngine(testr.New(t), &mockDatastore{hasSynced: true, pool: &datalayer.EndpointPool{}}, nil),
 		isLeader:          &isLeader,
 		readinessCheckers: []fwkplugin.ReadinessChecker{extProcReadiness{sr}},
 	}
@@ -697,13 +787,7 @@ func TestHealthServer_WithEngine(t *testing.T) {
 	pool := datalayer.NewEndpointPool("default", "pool")
 	pool.AppProtocol = v1.AppProtocolHTTP
 	ds := &mockDatastore{hasSynced: true, pool: pool}
-	eng := engine.NewWithDependencies(engine.Dependencies{
-		Datastore:         ds,
-		Director:          requestcontrol.NewDirectorWithConfig(ds, nil, nil, nil, requestcontrol.NewConfig(), "pool"),
-		ParserRegistry:    parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logutil.NewTestLogger()),
-		ReadinessCheckers: []fwkplugin.ReadinessChecker{pluginChecker},
-		Logger:            logutil.NewTestLogger(),
-	})
+	eng := newHealthTestEngine(logutil.NewTestLogger(), ds, []fwkrh.Parser{openai.NewOpenAIParser()}, pluginChecker)
 
 	isLeader := &atomic.Bool{}
 	draining := &atomic.Bool{}

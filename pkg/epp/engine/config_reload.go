@@ -58,6 +58,8 @@ type ConfigReloaderConfig struct {
 	PluginHandle        fwkplugin.Handle
 	Scheduler           *scheduling.ReloadableScheduler
 	DecisionRecorder    *decisionhistory.Recorder
+	// OnReload, when set, receives the scheduling profiles of each applied reload.
+	OnReload func(profiles []configapiv1.SchedulingProfile)
 }
 
 // RunConfigWatcher watches cfg.ConfigFile and replaces cfg.Scheduler when
@@ -94,7 +96,7 @@ func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
 		}
 
 		hash := hex.EncodeToString(attempt.Hash[:6])
-		candidate, schedulerConfig, buildErr := loader.BuildSchedulerForReload(attempt.Content, cfg.StartupSourceConfig, profiles, cfg.PluginHandle, cfg.FeatureGates...)
+		reload, buildErr := loader.BuildReload(attempt.Content, cfg.StartupSourceConfig, profiles, cfg.PluginHandle, cfg.FeatureGates...)
 		if buildErr != nil {
 			result := "invalid"
 			if errors.Is(buildErr, loader.ErrUnsupportedReload) {
@@ -108,11 +110,15 @@ func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
 			return
 		}
 
-		generation := reloadable.Replace(candidate.WithDecisionRecorder(cfg.DecisionRecorder))
+		reload.Apply()
+		generation := reloadable.Replace(reload.Scheduler.WithDecisionRecorder(cfg.DecisionRecorder))
+		if cfg.OnReload != nil {
+			cfg.OnReload(reload.SchedulingProfiles)
+		}
 		metrics.RecordConfigReload("success")
 		metrics.RecordConfigReloadSuccess(generation)
 		logger.Info("config reload completed", "result", "success", "generation", generation,
-			"duration", time.Since(started), "contentHash", hash, "scheduler-config", schedulerConfig)
+			"duration", time.Since(started), "contentHash", hash, "scheduler-config", reload.SchedulerConfig)
 	}
 	watcher, err := config.NewFileWatcher(cfg.ConfigFile, cfg.StartupConfigBytes, handleAttempt)
 	if err != nil {

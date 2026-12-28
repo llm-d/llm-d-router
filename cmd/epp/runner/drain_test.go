@@ -18,6 +18,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	corePb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -334,11 +336,9 @@ featureGates:
 			}
 			elected := &atomic.Bool{}
 			elected.Store(true)
+			r.draining = &atomic.Bool{}
 			go func() {
-				err := serveWithDrain(ctx, startManager, extProc.run, health.run,
-					&atomic.Bool{}, elected, tc.drain)
-				r.stopServing()
-				done <- err
+				done <- r.runWithGracefulShutdown(ctx, startManager, extProc.run, health.run, elected, tc.drain)
 			}()
 			if tc.mgrErr == nil {
 				sigterm()
@@ -519,8 +519,87 @@ dataLayer:
 	requireDrainTestMetricsStopped(t, r, scrapes, opts.RefreshMetricsInterval)
 }
 
+type drainTestSyncer struct {
+	*localsyncer.LocalSyncer
+	serving context.Context
+	closed  atomic.Int32
+	bounded atomic.Bool
+	block   <-chan struct{}
+}
+
+func (s *drainTestSyncer) Close(ctx context.Context) {
+	_, deadline := ctx.Deadline()
+	s.bounded.Store(deadline && ctx.Err() == nil && s.serving.Err() == nil)
+	s.closed.Add(1)
+	if s.block != nil {
+		<-s.block
+	}
+}
+
+func TestStopServingBoundsSyncerShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		serving, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		handle := fwkplugin.NewEppHandle(serving, nil)
+		release := make(chan struct{})
+		defer close(release)
+		slow := &drainTestSyncer{serving: serving, block: release}
+		fast := &drainTestSyncer{serving: serving}
+		handle.AddPlugin("slow", slow)
+		handle.AddPlugin("fast", fast)
+		r := &Runner{PluginHandle: handle, cancelServing: cancel}
+		go r.stopServing()
+		synctest.Wait()
+		require.True(t, slow.bounded.Load())
+		require.True(t, fast.bounded.Load())
+		require.NoError(t, serving.Err())
+		select {
+		case <-serving.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("a stuck syncer blocked serving cancellation")
+		}
+	})
+}
+
+func TestStopServingConcurrentCalls(t *testing.T) {
+	t.Parallel()
+	serving, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	handle := fwkplugin.NewEppHandle(serving, nil)
+	blocked, release := context.WithCancel(t.Context())
+	defer release()
+	syncer := &drainTestSyncer{serving: serving, block: blocked.Done()}
+	handle.AddPlugin("slow", syncer)
+	r := &Runner{PluginHandle: handle, cancelServing: cancel}
+
+	done := make(chan error, 2)
+	stop := func() {
+		r.stopServing()
+		done <- serving.Err()
+	}
+	go stop()
+	require.Eventually(t, func() bool { return syncer.closed.Load() == 1 }, time.Second, time.Millisecond)
+	go stop()
+
+	select {
+	case <-done:
+		t.Fatal("stopServing returned while Close was blocked")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	for range 2 {
+		require.ErrorIs(t, waitErr(t, done), context.Canceled)
+	}
+	require.Equal(t, int32(1), syncer.closed.Load())
+}
+
 func TestRunnerDrainKeepsCrossReplicaState(t *testing.T) {
-	fwkplugin.Register(localsyncer.LocalSyncerType, fwkplugin.StabilityBeta, localsyncer.LocalSyncerFactory)
+	fwkplugin.Register(localsyncer.LocalSyncerType, fwkplugin.StabilityBeta, func(name string, _ *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return &drainTestSyncer{LocalSyncer: localsyncer.NewLocalSyncer(name, "test-replica"), serving: handle.Context()}, nil
+	})
+	t.Cleanup(func() {
+		fwkplugin.Register(localsyncer.LocalSyncerType, fwkplugin.StabilityBeta, localsyncer.LocalSyncerFactory)
+	})
 	for _, fileDiscovery := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fileDiscovery=%t", fileDiscovery), func(t *testing.T) {
 			var saturated atomic.Bool
@@ -571,7 +650,7 @@ flowControl:
 			}, time.Second, opts.RefreshMetricsInterval)
 			inFlightStream, routed := sendDrainTestRequest(t, listener, "in-flight-before-sigterm")
 			requireDrainTestRoute(t, inFlightStream, routed, modelServer)
-			syncer, ok := r.PluginHandle.CrossReplicaSyncer().(fwkdl.CrossReplicaSyncer)
+			syncer, ok := r.PluginHandle.CrossReplicaSyncer().(*drainTestSyncer)
 			require.True(t, ok)
 			contributor, ok := r.PluginHandle.Plugin(inflightload.InFlightLoadProducerType).(fwkdl.CrossReplicaContributor)
 			require.True(t, ok)
@@ -591,6 +670,7 @@ flowControl:
 			snapshot := scrapes.Load()
 			time.Sleep(utilization.DefaultMetricsStalenessThreshold + 100*time.Millisecond)
 			require.NoError(t, r.PluginHandle.Context().Err(), "plugin dependencies stopped before streams finished")
+			require.Zero(t, syncer.closed.Load(), "syncer closed during drain")
 			require.Eventually(t, func() bool {
 				return scrapes.Load() > snapshot
 			}, time.Second, opts.RefreshMetricsInterval, "metrics polling stopped before streams finished")
@@ -629,6 +709,8 @@ flowControl:
 				require.True(t, fileDiscovery)
 				require.ErrorIs(t, err, context.Canceled)
 			}
+			require.Equal(t, int32(1), syncer.closed.Load())
+			require.True(t, syncer.bounded.Load(), "close must have a deadline and run before serving cancellation")
 			requireDrainTestMetricsStopped(t, r, scrapes, opts.RefreshMetricsInterval)
 		})
 	}
@@ -741,7 +823,7 @@ func startDrainTestServer(ctx context.Context, t *testing.T, r *Runner, listener
 	done := make(chan error, 1)
 	go func() {
 		defer close(finished)
-		err := serveWithDrain(ctx, func(c context.Context) error {
+		done <- r.runWithGracefulShutdown(ctx, func(c context.Context) error {
 			<-c.Done()
 			return nil
 		}, func(c context.Context) error {
@@ -750,9 +832,7 @@ func startDrainTestServer(ctx context.Context, t *testing.T, r *Runner, listener
 		}, func(c context.Context) error {
 			<-c.Done()
 			return nil
-		}, r.draining, nil, drain)
-		r.stopServing()
-		done <- err
+		}, nil, drain)
 	}()
 	t.Cleanup(func() {
 		require.True(t, closedWithin(finished, 10*time.Second), "drain did not finish after streams closed")
@@ -842,4 +922,63 @@ func requireDrainTestMetricsStopped(t *testing.T, r *Runner, scrapes *atomic.Int
 		}
 		return time.Since(unchangedSince) >= 3*interval
 	}, time.Second, interval, "metrics polling outlived server shutdown")
+}
+
+type fakeDrainerPlugin struct {
+	drained atomic.Bool
+}
+
+func (*fakeDrainerPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "fake-drainer", Name: "fake-drainer"}
+}
+
+func (p *fakeDrainerPlugin) StartDrain() { p.drained.Store(true) }
+
+func TestDrainPlugins(t *testing.T) {
+	t.Parallel()
+
+	// Nil handle is a no-op.
+	(&Runner{}).drainPlugins()
+
+	drainer := &fakeDrainerPlugin{}
+	handle := fwkplugin.NewEppHandle(t.Context(), nil)
+	handle.AddPlugin("fake-drainer", drainer)
+	(&Runner{PluginHandle: handle}).drainPlugins()
+	require.True(t, drainer.drained.Load(), "drainPlugins must call StartDrain on fwkplugin.Drainer plugins")
+}
+
+func TestRunWithFileDiscoveryDrainsPlugins(t *testing.T) {
+	var saturated atomic.Bool
+	modelServer, scrapes := newDrainTestBackend(t, &saturated)
+	discoveryPlugin, discoveryConfig := drainTestFileDiscoveryConfig(t, modelServer)
+	opts := newDrainTestOptions(modelServer)
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+%s- type: random-picker
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: random-picker
+dataLayer:
+%s`, discoveryPlugin, discoveryConfig)
+
+	ctx, sigterm := context.WithCancel(t.Context())
+	defer sigterm()
+	listener, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	r, done := startFileDiscoveryDrainTest(ctx, t, opts, listener)
+	require.Eventually(t, func() bool {
+		return scrapes.Load() >= 2
+	}, time.Second, opts.RefreshMetricsInterval)
+	drainer := &fakeDrainerPlugin{}
+	r.PluginHandle.AddPlugin("fake-drainer", drainer)
+	require.False(t, drainer.drained.Load())
+
+	sigterm()
+	require.Eventually(t, drainer.drained.Load, time.Second, 10*time.Millisecond,
+		"runWithFileDiscovery must call StartDrain on fwkplugin.Drainer plugins on SIGTERM")
+	require.NoError(t, <-done)
 }

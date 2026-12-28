@@ -19,6 +19,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -57,8 +58,9 @@ const (
 	// per endpoint (defined as scheme://host:port).
 	maxIdleConnsPerHost = 2
 	// net/http can continue establishing a connection after Dispatch cancels its poll.
-	dialTimeout         = 5 * time.Second
-	tlsHandshakeTimeout = 5 * time.Second
+	dialTimeout              = 5 * time.Second
+	tlsHandshakeTimeout      = 5 * time.Second
+	maxScrapeErrorDrainBytes = 4 << 10
 )
 
 var (
@@ -78,22 +80,40 @@ type client struct {
 }
 
 func (cl *client) Get(ctx context.Context, target *url.URL, _ Addressable,
-	parser func(io.Reader) (any, error)) (any, error) {
+	parser func(io.Reader) (any, error)) (result any, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %v", err)
 	}
 	resp, err := cl.Do(req) //#nosec -- target URL is constructed from operator endpoint metadata
 	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			urlErr.URL = redactScrapeURL(urlErr.URL)
+		}
 		return nil, fmt.Errorf("failed to fetch data: %w", err)
 	}
 	defer func() {
+		if err != nil && ctx.Err() == nil {
+			// A short unread tail can reach EOF and release the connection for reuse.
+			_, _ = io.CopyN(io.Discard, resp.Body, maxScrapeErrorDrainBytes)
+		}
 		_ = resp.Body.Close()
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code %d from %s", resp.StatusCode, target.Redacted())
+		return nil, &statusError{code: resp.StatusCode, url: redactScrapeURL(target.String())}
 	}
 
 	return parser(resp.Body)
+}
+
+// statusError is a scrape answered with a status other than 200.
+type statusError struct {
+	code int
+	url  string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("unexpected status code %d from %s", e.code, e.url)
 }

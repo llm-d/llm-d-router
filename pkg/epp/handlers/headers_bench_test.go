@@ -30,6 +30,7 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
@@ -91,28 +92,40 @@ func buildBenchEnvoyResponseHeaders(total int) *extProcPb.ProcessingRequest_Resp
 	}
 }
 
-func BenchmarkGenerateRequestHeaderResponse(b *testing.B) {
+// benchDirector routes a request without a body to a fixed address, where
+// mockDirector leaves the address empty.
+type benchDirector struct {
+	mockDirector
+}
+
+func (*benchDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata {
+	return &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}
+}
+
+// BenchmarkDecisionToRequestHeaderResponse times only the conversion of a
+// routing decision into the ext_proc message. The session computes the decision
+// before the timer starts; BenchmarkSessionBuildRequestHeaderMutations and
+// BenchmarkSessionBuildRequestDynamicMetadata in pkg/epp/engine time that work.
+// The conversion does not depend on the number of unchanged client headers, so
+// there is one size.
+func BenchmarkDecisionToRequestHeaderResponse(b *testing.B) {
 	ctx := log.IntoContext(context.Background(), logr.Discard())
-	for _, count := range []int{20, 50} {
-		b.Run("unchanged/"+strconv.Itoa(count)+"headers", func(b *testing.B) {
-			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
-			envoyReq := buildBenchEnvoyRequestHeaders(count)
-			envoyReq.RequestHeaders.EndOfStream = true
-			var reqIn inboundRequest
-			reqIn.populate(envoyReq)
-			sess := server.newSession(ctx)
-			action, err := sess.OnRequestHeaders(ctx, reqIn.toEngineInput(true))
-			if err != nil {
-				b.Fatal(err)
-			}
-			sess.Close(ctx)
-			decision := action.Decision
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				_ = decisionToRequestHeaderResponse(decision)
-			}
-		})
+	server := newTestStreamingServer(engine.Dependencies{Director: &benchDirector{}})
+	envoyReq := buildBenchEnvoyRequestHeaders(20)
+	envoyReq.RequestHeaders.EndOfStream = true
+	var reqIn inboundRequest
+	reqIn.populate(envoyReq)
+	sess := server.newSession(ctx)
+	action, err := sess.OnRequestHeaders(ctx, reqIn.toEngineInput(true))
+	if err != nil {
+		b.Fatal(err)
+	}
+	sess.Close(ctx)
+	decision := action.Decision
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = decisionToRequestHeaderResponse(decision)
 	}
 }
 

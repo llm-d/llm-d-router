@@ -532,27 +532,28 @@ func (f funcStep) Execute(_ context.Context, reqCtx *pipeline.RequestContext) er
 }
 
 func TestRerunOnUnavailable(t *testing.T) {
-	vllm := func(encodeRan, prefillRan bool) pipeline.GRPCRequest {
-		return &pipeline.VLLMGRPCRequest{EncodeRan: encodeRan, PrefillRan: prefillRan}
+	vllm := func(encodeRan bool) pipeline.GRPCRequest {
+		return &pipeline.VLLMGRPCRequest{EncodeRan: encodeRan}
 	}
 	cases := []struct {
-		name      string
-		step      string
-		status    grpcStatusWire
-		grpc      pipeline.GRPCRequest
-		maxReruns int
-		wantFrom  string // "" expects no re-run
+		name       string
+		step       string
+		status     grpcStatusWire
+		prefillRan bool
+		grpc       pipeline.GRPCRequest
+		maxReruns  int
+		wantFrom   string // "" expects no re-run
 	}{
-		{name: "decode restarts at prefill", step: DecodeStepName, status: unavailableWire, grpc: vllm(true, true), maxReruns: 1, wantFrom: PrefillStepName},
-		{name: "decode without prefill restarts at encode", step: DecodeStepName, status: unavailableWire, grpc: vllm(true, false), maxReruns: 1, wantFrom: EncodeStepName},
-		{name: "decode alone runs again", step: DecodeStepName, status: unavailableWire, grpc: vllm(false, false), maxReruns: 1, wantFrom: DecodeStepName},
-		{name: "prefill restarts at encode", step: PrefillStepName, status: unavailableWire, grpc: vllm(true, false), maxReruns: 1, wantFrom: EncodeStepName},
-		{name: "second prefill restarts at encode", step: PrefillStepName, status: unavailableWire, grpc: vllm(true, true), maxReruns: 1, wantFrom: EncodeStepName},
-		{name: "prefill alone runs again", step: PrefillStepName, status: unavailableWire, grpc: vllm(false, false), maxReruns: 1, wantFrom: PrefillStepName},
-		{name: "encode does not run again", step: EncodeStepName, status: unavailableWire, grpc: vllm(false, false), maxReruns: 1},
-		{name: "conditional-decode does not run again", step: ConditionalDecodeStepName, status: unavailableWire, grpc: vllm(false, false), maxReruns: 1},
-		{name: "other status", step: DecodeStepName, status: grpcStatusWire{status: failedPreconditionStatus}, grpc: vllm(true, true), maxReruns: 1},
-		{name: "no re-run left", step: DecodeStepName, status: unavailableWire, grpc: vllm(true, true)},
+		{name: "decode restarts at prefill", step: DecodeStepName, status: unavailableWire, prefillRan: true, grpc: vllm(true), maxReruns: 1, wantFrom: PrefillStepName},
+		{name: "decode without prefill restarts at encode", step: DecodeStepName, status: unavailableWire, grpc: vllm(true), maxReruns: 1, wantFrom: EncodeStepName},
+		{name: "decode alone runs again", step: DecodeStepName, status: unavailableWire, grpc: vllm(false), maxReruns: 1, wantFrom: DecodeStepName},
+		{name: "prefill restarts at encode", step: PrefillStepName, status: unavailableWire, grpc: vllm(true), maxReruns: 1, wantFrom: EncodeStepName},
+		{name: "second prefill restarts at encode", step: PrefillStepName, status: unavailableWire, prefillRan: true, grpc: vllm(true), maxReruns: 1, wantFrom: EncodeStepName},
+		{name: "prefill alone runs again", step: PrefillStepName, status: unavailableWire, grpc: vllm(false), maxReruns: 1, wantFrom: PrefillStepName},
+		{name: "encode does not run again", step: EncodeStepName, status: unavailableWire, grpc: vllm(false), maxReruns: 1},
+		{name: "conditional-decode does not run again", step: ConditionalDecodeStepName, status: unavailableWire, grpc: vllm(false), maxReruns: 1},
+		{name: "other status", step: DecodeStepName, status: grpcStatusWire{status: failedPreconditionStatus}, prefillRan: true, grpc: vllm(true), maxReruns: 1},
+		{name: "no re-run left", step: DecodeStepName, status: unavailableWire, prefillRan: true, grpc: vllm(true)},
 		{name: "SGLang request", step: DecodeStepName, status: unavailableWire, grpc: &pipeline.SGLangGRPCRequest{}, maxReruns: 1},
 		{name: "HTTP worker protocol", step: DecodeStepName, status: unavailableWire, maxReruns: 1},
 	}
@@ -564,7 +565,7 @@ func TestRerunOnUnavailable(t *testing.T) {
 				got = rerunOnUnavailable(tc.step, reqCtx, tc.status)
 			})})
 			p.SetMaxStepReruns(tc.maxReruns)
-			require.NoError(t, p.Execute(context.Background(), &pipeline.RequestContext{GRPC: tc.grpc}))
+			require.NoError(t, p.Execute(context.Background(), &pipeline.RequestContext{PrefillRan: tc.prefillRan, GRPC: tc.grpc}))
 
 			if tc.wantFrom == "" {
 				require.NoError(t, got)

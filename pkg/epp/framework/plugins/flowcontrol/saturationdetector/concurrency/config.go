@@ -102,6 +102,28 @@ type apiConfig struct {
 	//
 	// Defaults to true if unset.
 	FailOpen *bool `json:"failOpen,omitempty"`
+
+	// DynamicBudget divides each endpoint's request capacity (MaxConcurrency or its
+	// EndpointOverrides value) across the live EPP replicas, and compares the share against
+	// this replica's own in-flight requests instead of the cross-replica aggregate. Token
+	// capacity is not divided.
+	//
+	// Defaults to false if unset.
+	DynamicBudget *bool `json:"dynamicBudget,omitempty"`
+
+	// BudgetOversubscription scales each replica's share when DynamicBudget is set, to
+	// tolerate load spread unevenly across replicas. Must be > 0.
+	//
+	// Defaults to 1.0 if unset.
+	BudgetOversubscription *float64 `json:"budgetOversubscription,omitempty"`
+
+	// ExpectedReplicas is the replica count DynamicBudget divides by before the cross-replica
+	// syncer reports one. Zero keeps the full request limit and the aggregate in-flight load
+	// until a count is known.
+	//
+	// Defaults to 0 if unset.
+	ExpectedReplicas *int `json:"expectedReplicas,omitempty"`
+
 	// EndpointOverrides sets MaxConcurrency and MaxTokenConcurrency for endpoints whose pod
 	// labels match a selector, so a pool that mixes hardware classes can give each class its
 	// own capacity. Entries are evaluated in order and the first match applies; endpoints
@@ -154,6 +176,8 @@ const (
 	defaultMaxTokenConcurrency int64 = 1000000
 	// defaultFailOpen is used when FailOpen is unset.
 	defaultFailOpen = true
+	// defaultBudgetOversubscription is used when BudgetOversubscription is unset.
+	defaultBudgetOversubscription = 1.0
 )
 
 // config is the internal, fully-validated configuration used by the detector.
@@ -176,6 +200,10 @@ type config struct {
 	// the engine-derived value and then the built-in default.
 	explicitMaxConcurrency      *int64
 	explicitMaxTokenConcurrency *int64
+	// dynamicBudget divides request capacity across the live replicas.
+	dynamicBudget          bool
+	budgetOversubscription float64
+	expectedReplicas       int
 }
 
 // endpointOverride is a resolved EndpointOverrides entry. A nil limit is not set by the
@@ -233,6 +261,9 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 		endpointOverrides:           overrides,
 		explicitMaxConcurrency:      explicitMaxConcurrency,
 		explicitMaxTokenConcurrency: explicitMaxTokenConcurrency,
+		dynamicBudget:               ptr.Deref(safeCfg.DynamicBudget, false),
+		budgetOversubscription:      *safeCfg.BudgetOversubscription,
+		expectedReplicas:            ptr.Deref(safeCfg.ExpectedReplicas, 0),
 	}, nil
 }
 
@@ -253,6 +284,9 @@ func applyDefaults(cfg *apiConfig) {
 	if cfg.FailOpen == nil {
 		cfg.FailOpen = ptr.To(defaultFailOpen)
 	}
+	if cfg.BudgetOversubscription == nil {
+		cfg.BudgetOversubscription = ptr.To(defaultBudgetOversubscription)
+	}
 }
 
 // validateConfig checks the constraints of the fully defaulted configuration.
@@ -268,6 +302,17 @@ func validateConfig(cfg *apiConfig) error {
 	}
 	if cfg.MaxTokenConcurrency != nil && *cfg.MaxTokenConcurrency <= 0 {
 		errs = append(errs, fmt.Errorf("maxTokenConcurrency must be strictly positive, got %d", *cfg.MaxTokenConcurrency))
+	}
+	if cfg.BudgetOversubscription != nil && !(*cfg.BudgetOversubscription > 0) {
+		errs = append(errs, fmt.Errorf("budgetOversubscription must be strictly positive, got %f", *cfg.BudgetOversubscription))
+	}
+	if cfg.ExpectedReplicas != nil && *cfg.ExpectedReplicas < 0 {
+		errs = append(errs, fmt.Errorf("expectedReplicas must be non-negative, got %d", *cfg.ExpectedReplicas))
+	}
+
+	mode := ptr.Deref(cfg.ConcurrencyMode, defaultConcurrencyMode)
+	if ptr.Deref(cfg.DynamicBudget, false) && mode == modeTokens {
+		errs = append(errs, fmt.Errorf("dynamicBudget has no effect in %q mode because token capacity is not divided", mode))
 	}
 
 	if cfg.ConcurrencyMode != nil {

@@ -39,6 +39,8 @@ func TestDefaultConfigAndValidate(t *testing.T) {
 	assert.Equal(t, 2*time.Second, cfg.MetricsStalenessThreshold)
 	assert.Equal(t, fwkplugin.DefaultStalenessThreshold, cfg.PluginStateStalenessThreshold)
 	assert.Equal(t, metricsutil.DefaultFairnessIDLabelLimit, cfg.FairnessIDMetricLabelLimit)
+	assert.True(t, cfg.EnableRequestIDResponseHeader, "the resolved request ID returns to the client by default")
+	assert.False(t, cfg.EnableTraceparentResponseHeader, "trace IDs stay inside the cluster by default")
 	assert.Positive(t, cfg.RequestBodyMemoryLimit)
 	assert.LessOrEqual(t, int64(cfg.MaxRequestBodySize), cfg.RequestBodyMemoryLimit)
 

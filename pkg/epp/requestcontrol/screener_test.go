@@ -18,20 +18,32 @@ package requestcontrol
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
+	"net/http"
 	"net/url"
+	"runtime"
+	"strings"
 	"testing"
+	"weak"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout"
 )
 
 type mockScreener struct {
@@ -124,6 +136,7 @@ func TestDirectorHandleRequestRoutingTrustAtScreener(t *testing.T) {
 			headers[reqcommon.EPPProfileHeaderKey] = profile
 			headers[reqcommon.DisaggregatedRevisionHeaderKey] = revision
 			headers[customHeader] = revision
+			headers[reqcommon.MMPlaceholderSpansHeaderKey] = revision
 			headers["x-unrelated"] = "keep"
 			if tt.bodyAuth {
 				headers[reqcommon.TrustedCallerAuthHeaderKey] = auth.Sign(profile, request.RawBody)
@@ -132,6 +145,7 @@ func TestDirectorHandleRequestRoutingTrustAtScreener(t *testing.T) {
 				routing := url.Values{
 					reqcommon.DisaggregatedRevisionHeaderKey: {tt.signedRevision},
 					customHeader:                             {tt.signedRevision},
+					reqcommon.MMPlaceholderSpansHeaderKey:    {tt.signedRevision},
 				}
 				headers[reqcommon.TrustedRoutingAuthHeaderKey] = auth.SignRoutingHeaders(profile, routing.Encode(), request.RawBody)
 			}
@@ -145,15 +159,99 @@ func TestDirectorHandleRequestRoutingTrustAtScreener(t *testing.T) {
 			require.NoError(t, err)
 			for _, screener := range []*revisionScreener{defaultScreener, customScreener} {
 				require.NotNil(t, screener.seenHeaders, "%s screener did not run", screener.header)
-				if tt.want == "" {
-					assert.NotContains(t, screener.seenHeaders, screener.header, "header at screener boundary")
-				} else {
-					assert.Equal(t, tt.want, screener.seenHeaders[screener.header], "%s at screener boundary", screener.header)
+				for _, header := range []string{screener.header, reqcommon.MMPlaceholderSpansHeaderKey} {
+					if tt.want == "" {
+						assert.NotContains(t, screener.seenHeaders, header, "header at screener boundary")
+					} else {
+						assert.Equal(t, tt.want, screener.seenHeaders[header], "%s at screener boundary", header)
+					}
 				}
 				assert.Equal(t, "keep", screener.seenHeaders["x-unrelated"])
 			}
 		})
 	}
+}
+
+// Without a screener the token-producer is the only reader of the placeholder
+// spans, and the gateway's trust policy still decides whether it sees them.
+func TestDirectorHandleRequestPlaceholderSpansWithoutScreeners(t *testing.T) {
+	const profile = "prefill"
+	const spans = "1:3:image:h-img"
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{make([]byte, 32)}, 0)
+	require.NoError(t, err)
+	body := []byte(`{"model":"m","token_ids":[1,9,2],"content_parts":[{"type":"image_url","url":"https://example.com/a.png","uuid":"h-img"}]}`)
+	for _, tc := range []struct {
+		name        string
+		signedSpans string
+		want        []uint32
+	}{
+		{name: "signed", signedSpans: spans, want: []uint32{1, 9, 9, 9, 2}},
+		{name: "unsigned", want: []uint32{1, 9, 2}},
+		{name: "signed_for_other_spans", signedSpans: "1:2:image:h-img", want: []uint32{1, 9, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			producer, err := tokenizer.PluginFactory(tokenizer.PluginType, fwkplugin.StrictDecoder(json.RawMessage(`{"backend":"estimate"}`)), fwkplugin.NewEppHandle(t.Context(), nil))
+			require.NoError(t, err)
+			director, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+			director.requestControlPlugins.WithTrustedCallerAuth(auth).WithDataProducerPlugins(producer.(fwkrh.DataProducer))
+			headers := map[string]string{
+				reqcommon.RequestIDHeaderKey:          tc.name,
+				":path":                               reqcommon.PathVLLMGenerate,
+				reqcommon.EPPProfileHeaderKey:         profile,
+				reqcommon.MMPlaceholderSpansHeaderKey: spans,
+			}
+			if tc.signedSpans != "" {
+				routing := url.Values{reqcommon.MMPlaceholderSpansHeaderKey: {tc.signedSpans}}
+				headers[reqcommon.TrustedRoutingAuthHeaderKey] = auth.SignRoutingHeaders(profile, routing.Encode(), body)
+			}
+			reqCtx := &RequestContext{Request: &Request{ID: tc.name, Headers: headers, RawBody: body}, Parser: vllmhttp.NewVllmHTTPParser()}
+			parsed, err := reqCtx.Parser.ParseRequest(ctx, body, headers)
+			require.NoError(t, err)
+			_, err = director.HandleRequest(ctx, reqCtx, parsed.Body)
+			require.NoError(t, err)
+
+			tokenized := reqCtx.SchedulingRequest.Body.TokenizedRequest
+			require.NotNil(t, tokenized)
+			assert.Equal(t, tc.want, tokenized.Prompts[0].TokenIDs)
+			assert.Equal(t, len(tc.want) == 5, len(tokenized.Prompts[0].MultiModalFeatures) == 1)
+		})
+	}
+}
+
+// The session drops RawBody long before it ends, and the proofs verified over
+// that body must not keep its bytes in memory.
+func TestDirectorHandleRequestReleasesRawBody(t *testing.T) {
+	const profile = "prefill"
+	const spans = "0:2:image:h-img"
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{make([]byte, 32)}, 0)
+	require.NoError(t, err)
+	director, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+	director.requestControlPlugins.WithTrustedCallerAuth(auth)
+
+	// Only the Request outlives the call.
+	handle := func() (*Request, weak.Pointer[byte]) {
+		body := []byte(`{"model":"m","prompt":"p","kv_transfer_params":{"do_remote_decode":true}}`)
+		routing := url.Values{reqcommon.MMPlaceholderSpansHeaderKey: {spans}}
+		request := &Request{ID: "release", RawBody: body, Headers: map[string]string{
+			reqcommon.RequestIDHeaderKey:          "release",
+			":path":                               "/v1/completions",
+			reqcommon.EPPProfileHeaderKey:         profile,
+			reqcommon.TrustedCallerAuthHeaderKey:  auth.Sign(profile, body),
+			reqcommon.TrustedRoutingAuthHeaderKey: auth.SignRoutingHeaders(profile, routing.Encode(), body),
+			reqcommon.MMPlaceholderSpansHeaderKey: spans,
+		}}
+		reqCtx := &RequestContext{Request: request, Parser: openai.NewOpenAIParser()}
+		parsed, err := reqCtx.Parser.ParseRequest(ctx, body, request.Headers)
+		require.NoError(t, err)
+		_, err = director.HandleRequest(ctx, reqCtx, parsed.Body)
+		require.NoError(t, err)
+		return request, weak.Make(&body[0])
+	}
+	request, body := handle()
+	request.RawBody = nil
+	runtime.GC()
+	assert.Nil(t, body.Value())
+	runtime.KeepAlive(request)
 }
 
 func TestConfigAddPluginsCollectsScreeners(t *testing.T) {
@@ -187,7 +285,8 @@ func TestRunScreenersIntersectsIndependentSubsets(t *testing.T) {
 	)
 	director := &Director{requestControlPlugins: *config}
 
-	result := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	result, err := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	require.NoError(t, err)
 
 	require.Len(t, secondInput, 3)
 	assert.Equal(t, "a", secondInput[0].GetMetadata().Name)
@@ -210,7 +309,8 @@ func TestRunScreenersAllObserveOriginalSetAfterEmptyResult(t *testing.T) {
 	)
 	director := &Director{requestControlPlugins: *config}
 
-	result := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	result, err := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	require.NoError(t, err)
 
 	assert.True(t, secondCalled)
 	assert.Empty(t, result)
@@ -231,7 +331,8 @@ func TestRunScreenersIsolatesPluginInputs(t *testing.T) {
 	)
 	director := &Director{requestControlPlugins: *config}
 
-	director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	_, err := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	require.NoError(t, err)
 
 	require.Len(t, secondInput, 2)
 	assert.Equal(t, "a", secondInput[0].GetMetadata().Name)
@@ -243,4 +344,85 @@ func candidateEndpoint(name string) fwksched.Endpoint {
 		ID:   types.NamespacedName{Namespace: "default", Name: name},
 		Name: name,
 	}, nil, nil)
+}
+
+func TestDisaggregatedSetRolloutScreener_ImmediateResponseRevisionHeader(t *testing.T) {
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+
+	const (
+		revisionHeader = "x-llm-d-disagg-revision"
+		revisionLabel  = "disaggregatedset.x-k8s.io/revision"
+	)
+	params := `{
+		"scope": {"labelSelector": "disaggregatedset.x-k8s.io/name=my-set"},
+		"revisionGating": {
+			"revisionHeaderName": "x-llm-d-disagg-revision",
+			"revisionLabelKey": "disaggregatedset.x-k8s.io/revision",
+			"roleLabelKey": "disaggregatedset.x-k8s.io/role",
+			"mode": "disabled"
+		}
+	}`
+	screenerPlugin, err := disaggregatedsetrollout.Factory("rollout", json.NewDecoder(strings.NewReader(params)), fwkplugin.NewEppHandle(ctx, nil))
+	require.NoError(t, err)
+
+	scheduleResult := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {
+				TargetEndpoints: []fwksched.Endpoint{
+					&fwksched.ScoredEndpoint{
+						Endpoint: fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+							Address: "192.168.1.100",
+							Port:    "8000",
+							ID:      types.NamespacedName{Name: "decode-rev-b", Namespace: "default"},
+							Labels:  map[string]string{revisionLabel: "rev-b"},
+						}, nil, nil),
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("204_conditional_decode_miss_stamps_revision", func(t *testing.T) {
+		gate := &mockPreRequestPlugin{
+			name: "gate",
+			modifyFn: func(r *fwksched.InferenceRequest) {
+				fwkrh.PutConditionalDecodeDecision(r, fwkrh.ConditionalDecodeMiss)
+			},
+			produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
+		}
+		cfg := NewConfig()
+		cfg.AddPlugins(screenerPlugin, gate)
+		dir := &Director{requestControlPlugins: *cfg}
+
+		headers := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-204-rollout", Headers: headers},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, reqCtx.AnswerStatus)
+		assert.Equal(t, AnswerReasonCacheMiss, reqCtx.AnswerReason)
+		assert.Equal(t, "rev-b", reqCtx.AnswerHeaders[revisionHeader])
+	})
+
+	t.Run("412_default_deny_stamps_revision", func(t *testing.T) {
+		cfg := NewConfig()
+		cfg.AddPlugins(screenerPlugin)
+		dir := &Director{requestControlPlugins: *cfg}
+
+		headers := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-412-rollout", Headers: headers},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		var e errcommon.Error
+		require.ErrorAs(t, err, &e)
+		assert.Equal(t, errcommon.PreconditionFailed, e.Code)
+		assert.Equal(t, "rev-b", e.Headers[revisionHeader])
+	})
 }

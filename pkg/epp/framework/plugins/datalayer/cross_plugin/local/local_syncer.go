@@ -66,7 +66,8 @@ func (s *LocalSyncer) Set(context.Context, fwkdl.CrossReplicaSpec, string) error
 }
 
 func (s *LocalSyncer) Get(_ context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) (any, bool, error) {
-	return spec.Read(endpointID), true, nil
+	value := spec.Read(endpointID)
+	return value, value != nil, nil
 }
 
 func (s *LocalSyncer) Delete(context.Context, fwkdl.StateKey, string) error {

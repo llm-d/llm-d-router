@@ -549,7 +549,7 @@ func TestVLLMGRPC_FullMediaWithoutEncode(t *testing.T) {
 		require.Len(t, probeReq.GetMedia(), 2)
 		require.Equal(t, []byte("ipc-tensor-payload"), probeReq.GetMedia()[0].GetFeatures().GetKwargs())
 		require.Equal(t, []byte("raw-pixel-payload"), probeReq.GetMedia()[1].GetRawBytes())
-		require.Len(t, decodeReq.GetMedia(), 2, "decode-only passthrough must preserve MediaAll")
+		require.Len(t, decodeReq.GetMedia(), 2, "decode-only passthrough must preserve all media")
 		require.Equal(t, []byte("raw-pixel-payload"), decodeReq.GetMedia()[1].GetRawBytes())
 	})
 }
@@ -645,7 +645,6 @@ func TestVLLMGRPC_FrameSegmentsWithTransferParamsAllocationBudget(t *testing.T) 
 	prefillAllocs := testing.AllocsPerRun(100, func() {
 		segs, err := req.FrameSegments(vllmwire.LegOptions{
 			CapSingleToken:   true,
-			Media:            vllmwire.MediaAll,
 			KVTransferParams: nixlKV,
 		})
 		if err != nil || len(segs) == 0 {
@@ -654,7 +653,6 @@ func TestVLLMGRPC_FrameSegmentsWithTransferParamsAllocationBudget(t *testing.T) 
 	})
 	decodeAllocs := testing.AllocsPerRun(100, func() {
 		segs, err := req.FrameSegments(vllmwire.LegOptions{
-			Media:            vllmwire.MediaAll,
 			KVTransferParams: nixlKV,
 		})
 		if err != nil || len(segs) == 0 {
@@ -1087,7 +1085,7 @@ func TestUnaryTokenClientGetsMergedStreamedResponse(t *testing.T) {
 			case "decode":
 				s, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.SharedStorage})
 				require.NoError(t, err)
-				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize))
+				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize, ""))
 				if execErr := s.Execute(ctx, reqCtx); tc.wantErr {
 					require.Error(t, execErr)
 					if tc.wantErrIs != nil {
@@ -1106,7 +1104,7 @@ func TestUnaryTokenClientGetsMergedStreamedResponse(t *testing.T) {
 			case "conditional-decode":
 				s, err := NewConditionalDecodeStep(gwClient, nil)
 				require.NoError(t, err)
-				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize))
+				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize, ""))
 				if execErr := s.Execute(ctx, reqCtx); tc.wantDeferred {
 					require.NoError(t, execErr)
 				} else {
@@ -1233,7 +1231,7 @@ func TestUnaryTokenClientGetsInternalWhenMergedStreamIsMalformed(t *testing.T) {
 			coordmetrics.Reset()
 			s, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: upURL}), nil)
 			require.NoError(t, err)
-			require.NoError(t, EnableForceStream([]pipeline.Step{s}, "1GiB", "128MiB"))
+			require.NoError(t, EnableForceStream([]pipeline.Step{s}, "1GiB", "128MiB", ""))
 
 			rec := httptest.NewRecorder()
 			vllmReq := &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, textReq)}

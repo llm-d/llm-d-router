@@ -25,6 +25,9 @@ Callers embed `Engine` with this sequence:
      - Pass `eng.NotificationCacheOverride()` when creating the controller
        manager.
      - Register `eng.AdminHandlers()` on the metrics server.
+       The map does not include the handler for `engine.ConfigDebugPath`. To
+       serve that path, register `eng.ConfigDebugHandler()` yourself, only on a
+       server that authenticates and authorizes requests.
      - Call `eng.SetupWithManager(mgr, controllerCfg)` before `mgr.Start`. This
        binds Kubernetes endpoint discovery, configures peer discovery, starts
        the data layer runtime and flow-control cross-replica publisher on
@@ -45,9 +48,17 @@ Callers embed `Engine` with this sequence:
 5. Serve requests:
    - Call `eng.NewSession(reqCtx)` for each request and always defer
      `sess.Close(reqCtx)`.
-   - Drive the session with `OnRequestHeaders`, `OnRequestBody`,
-     `OnResponseHeaders`, `OnResponseBodyChunk`, and `OnResponseTrailers` (for
-     transports that deliver response trailers).
+   - Call `sess.OnRequestHeaders(reqCtx, in)` first. When `sess.CallContext()`
+     is non-nil, use it for later session calls. Derive any child contexts from
+     `sess.CallContext()` to keep the request span, attribution, and logger.
+     Keep the `OnRequestBody` context active until the request ends.
+   - Drive the session with `OnRequestBody`, `OnResponseHeaders`,
+     `OnResponseBodyChunk`, and `OnResponseTrailers` (for transports that
+     deliver response trailers).
+   - Set the request ID and trace context from `sess.CorrelationHeaders()` on a
+     reply the adapter builds itself, such as an error response. A reply the
+     engine returns as a `LocalReply`, and the mutations `OnResponseHeaders`
+     returns, already carry them.
 
 ## Offline Configuration Validation
 

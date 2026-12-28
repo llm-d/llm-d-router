@@ -371,10 +371,15 @@ func TestECPipelineForwardsAuthorization(t *testing.T) {
 			encoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				// The client's rank header names a decode worker rank, not an encoder one.
 				assert.Empty(t, r.Header.Get(routing.DataParallelRankHeader))
+				assert.Empty(t, r.Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
 				encoderHandler(w, r)
 			}))
 			defer encoder.Close()
-			prefill := httptest.NewServer(requireAuth(&prefillCalls, `{"kv_transfer_params":{}}`))
+			prefillHandler := requireAuth(&prefillCalls, `{"kv_transfer_params":{}}`)
+			prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Empty(t, r.Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
+				prefillHandler(w, r)
+			}))
 			defer prefill.Close()
 
 			decodeURL, err := url.Parse("http://decoder:8000")
@@ -392,6 +397,7 @@ func TestECPipelineForwardsAuthorization(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(body))
 			req.Header.Set("Authorization", auth)
 			req.Header.Set(routing.DataParallelRankHeader, "1")
+			req.Header.Set(reqcommon.SGLangOverrideRoutedDPRankHeaderKey, "1")
 			req.Header.Set(routing.PrefillEndpointHeader, strings.TrimPrefix(prefill.URL, "http://"))
 			req.Header.Set(routing.EncoderEndpointsHeader, strings.TrimPrefix(encoder.URL, "http://"))
 			recorder := httptest.NewRecorder()

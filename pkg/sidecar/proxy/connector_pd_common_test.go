@@ -27,10 +27,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
@@ -121,7 +123,7 @@ func TestConcurrentPDCancellation(t *testing.T) {
 			body := []byte(`{"input_ids":[1]}`)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, bytes.NewReader(body)).WithContext(ctx)
 			before := snapshotStageMetrics(t)
-			s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil)
+			s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil, false)
 			require.NotErrorIs(t, ctx.Err(), context.DeadlineExceeded, "decode must not wait for the client deadline")
 
 			// net/http cancels the request context after the handler returns.
@@ -223,7 +225,7 @@ func TestRunConcurrentPDRelaysPrefillError(t *testing.T) {
 			body := []byte(`{"input_ids":[1]}`)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, bytes.NewReader(body)).WithContext(ctx)
 			rec := httptest.NewRecorder()
-			s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil)
+			s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil, false)
 
 			require.NoError(t, ctx.Err(), "decode must be cancelled before the client deadline")
 			assert.Equal(t, tt.status, rec.Code)
@@ -248,19 +250,22 @@ func TestRunConcurrentPDPrefillTimeout(t *testing.T) {
 		prefillAnswers bool
 		wantCode       int
 		wantFailStage  string
-		wantPrefillErr float64
+		wantDelta      stageMetrics
 	}{
 		{
 			name:     "hung_prefill",
-			wantCode: http.StatusGatewayTimeout, wantFailStage: routing.StagePrefill, wantPrefillErr: 1,
+			wantCode: http.StatusGatewayTimeout, wantFailStage: routing.StagePrefill,
+			wantDelta: stageMetrics{prefillCount: 1, prefillErrors: 1},
 		},
 		{
 			name: "hung_prefill_streaming", streaming: true,
-			wantCode: http.StatusGatewayTimeout, wantFailStage: routing.StagePrefill, wantPrefillErr: 1,
+			wantCode: http.StatusGatewayTimeout, wantFailStage: routing.StagePrefill,
+			wantDelta: stageMetrics{prefillCount: 1, prefillErrors: 1},
 		},
 		{
 			name: "decode_outlasts_timeout_streaming", streaming: true, prefillAnswers: true,
 			wantCode: http.StatusOK, wantFailStage: routing.StageNonePrefilled,
+			wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1},
 		},
 	}
 	for _, tt := range tests {
@@ -311,7 +316,7 @@ func TestRunConcurrentPDPrefillTimeout(t *testing.T) {
 			rec := httptest.NewRecorder()
 			before := snapshotStageMetrics(t)
 			s.runConcurrentPD(stampFailedStage(rec, summary), req, body, body, prefillHost,
-				constants.KVConnectorMooncake, tt.streaming, nil, nil)
+				constants.KVConnectorMooncake, tt.streaming, nil, nil, false)
 
 			require.NoError(t, ctx.Err(), "decode must not wait for the client deadline")
 			assert.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
@@ -328,7 +333,121 @@ func TestRunConcurrentPDPrefillTimeout(t *testing.T) {
 				delta = snapshotStageMetrics(t).delta(before)
 				return delta.prefillCount == 1
 			}, concurrentPDTestWait, 10*time.Millisecond, "prefill sample was not recorded")
-			assert.Equal(t, tt.wantPrefillErr, delta.prefillErrors)
+			assert.Equal(t, tt.wantDelta, delta)
+		})
+	}
+}
+
+// A concurrent P/D request whose client gets the prefill failure records no
+// decode duration or decode error. A non-streaming decode that answered the
+// client before prefill failed is still recorded.
+func TestRunConcurrentPDPrefillFailureDecodeMetrics(t *testing.T) {
+	prefillOnly := stageMetrics{prefillCount: 1, prefillErrors: 1}
+	tests := []struct {
+		name      string
+		streaming bool
+		// decodeHeaders makes decode send its 200 stream headers before waiting for KV.
+		decodeHeaders bool
+		// decodeFinishes, when set, is the status decode answers with. Prefill
+		// fails only after the decoder proxy has returned.
+		decodeFinishes int
+		wantCode       int
+		wantFailStage  string
+		wantDelta      stageMetrics
+	}{
+		{
+			name:     "non_streaming",
+			wantCode: http.StatusServiceUnavailable, wantFailStage: routing.StagePrefill, wantDelta: prefillOnly,
+		},
+		{
+			name: "non_streaming_decode_finishes_first", decodeFinishes: http.StatusOK,
+			wantCode: http.StatusOK, wantFailStage: routing.StageNone,
+			wantDelta: stageMetrics{prefillCount: 1, prefillErrors: 1, decodeCount: 1},
+		},
+		{
+			name: "non_streaming_decode_fails_first", decodeFinishes: http.StatusInternalServerError,
+			wantCode: http.StatusInternalServerError, wantFailStage: routing.StageNone,
+			wantDelta: stageMetrics{prefillCount: 1, prefillErrors: 1, decodeCount: 1, decodeErrors: 1},
+		},
+		{
+			name: "streaming", streaming: true,
+			wantCode: http.StatusServiceUnavailable, wantFailStage: routing.StagePrefill, wantDelta: prefillOnly,
+		},
+		{
+			name: "streaming_decode_headers", streaming: true, decodeHeaders: true,
+			wantCode: http.StatusServiceUnavailable, wantFailStage: routing.StagePrefill, wantDelta: prefillOnly,
+		},
+		{
+			name: "streaming_decode_finishes_first", streaming: true, decodeFinishes: http.StatusOK,
+			wantCode: http.StatusServiceUnavailable, wantFailStage: routing.StagePrefill, wantDelta: prefillOnly,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			failPrefill := make(chan struct{})
+			prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				select {
+				case <-failPrefill:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"object":"error","message":"prefill overloaded"}`)
+			}))
+			defer prefill.Close()
+			decode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				if tt.decodeFinishes != 0 {
+					w.WriteHeader(tt.decodeFinishes)
+					_, _ = io.WriteString(w, "decode answer")
+					return
+				}
+				if tt.decodeHeaders {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+				}
+				close(failPrefill)
+				<-r.Context().Done()
+			}))
+			defer decode.Close()
+			decodeURL, err := url.Parse(decode.URL)
+			require.NoError(t, err)
+			s := NewProxy(Config{Port: "0", DecoderURL: decodeURL})
+			s.logger = log.Log
+			decoderProxy := s.createDecoderProxyHandler(decodeURL, false)
+			s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				decoderProxy.ServeHTTP(w, r)
+				if tt.decodeFinishes != 0 {
+					close(failPrefill)
+					if !tt.streaming {
+						// Return only once the prefill failure has cancelled decode.
+						<-r.Context().Done()
+					}
+				}
+			})
+
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+			ctx, summary := withRequestSummary(context.WithValue(ctx, http.ServerContextKey, &http.Server{}))
+			body := []byte(`{"model":"m","messages":[],"stream":true}`)
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(body)).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			before := snapshotStageMetrics(t)
+			s.runConcurrentPD(stampFailedStage(rec, summary), req, body, body,
+				strings.TrimPrefix(prefill.URL, "http://"), constants.KVConnectorMooncake, tt.streaming, nil, nil, false)
+
+			require.NoError(t, ctx.Err(), "decode must not wait for the client deadline")
+			assert.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
+			assert.Equal(t, tt.wantFailStage, rec.Header().Get(routing.FailedStageHeader))
+			var delta stageMetrics
+			require.Eventually(t, func() bool {
+				delta = snapshotStageMetrics(t).delta(before)
+				return delta.prefillCount == 1
+			}, concurrentPDTestWait, 10*time.Millisecond, "prefill sample was not recorded")
+			assert.Equal(t, tt.wantDelta, delta)
 		})
 	}
 }
@@ -386,7 +505,7 @@ func runConcurrentPDAgainst(ctx context.Context, t *testing.T, prefill *heldPref
 	before := snapshotStageMetrics(t)
 	func() {
 		defer func() { require.Equal(t, wantPanic, recover()) }()
-		s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefill.host(), constants.KVConnectorMooncake, false, nil, nil)
+		s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefill.host(), constants.KVConnectorMooncake, false, nil, nil, false)
 	}()
 
 	prefill.requireCancelled(t)
@@ -487,7 +606,7 @@ func TestServePrefillRejectsOversizedResponse(t *testing.T) {
 			require.ErrorIs(t, err, errPrefillResponseTooLarge)
 			require.Empty(t, pw.bodyBytes())
 			if isVLLMGRPCRequest(req) {
-				outcome, extractErr := extractVLLMPrefillFinishInfo(pw, err)
+				outcome, extractErr := extractVLLMPrefillFinishInfo(pw, err, false)
 				require.ErrorIs(t, extractErr, errPrefillResponseTooLarge)
 				require.False(t, outcome.relayError)
 			}
@@ -525,7 +644,7 @@ func TestRunConcurrentPDDiscardsSuccessfulHTTPPrefill(t *testing.T) {
 			})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathSGLangGenerate, nil)
-			s.runConcurrentPD(rec, req, nil, nil, "prefill:8000", constants.KVConnectorSGLang, streaming, nil, nil)
+			s.runConcurrentPD(rec, req, nil, nil, "prefill:8000", constants.KVConnectorSGLang, streaming, nil, nil, false)
 			require.NoError(t, ctx.Err())
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.Equal(t, "decode", rec.Body.String())
@@ -562,10 +681,70 @@ func TestRunConcurrentPDRejectsOversizedHTTPError(t *testing.T) {
 			}))
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathSGLangGenerate, nil)
-			s.runConcurrentPD(rec, req, nil, nil, "prefill:8000", constants.KVConnectorSGLang, streaming, nil, nil)
+			s.runConcurrentPD(rec, req, nil, nil, "prefill:8000", constants.KVConnectorSGLang, streaming, nil, nil, false)
 			require.NoError(t, ctx.Err())
 			require.Equal(t, http.StatusBadGateway, rec.Code)
 			require.NotContains(t, rec.Body.String(), "upstream")
+		})
+	}
+}
+
+func TestConcurrentPDNonStreamingUsageHoldWriteFailure(t *testing.T) {
+	const (
+		prefillHost  = "prefill:8000"
+		decodeBody   = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49}}}`
+		prefillUsage = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}}}`
+	)
+
+	for _, tc := range []struct {
+		name            string
+		prefillResponse string
+	}{
+		{name: "without_prefill_usage", prefillResponse: `{}`},
+		{name: "with_prefill_cached_tokens", prefillResponse: prefillUsage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spans := recordSpans(t)
+			before := snapshotStageMetrics(t)
+
+			var summary *requestSummary
+			synctest.Test(t, func(t *testing.T) {
+				ctx, sSummary := withRequestSummary(t.Context())
+				summary = sSummary
+				prefillReady, decodeReady := make(chan struct{}), make(chan struct{})
+
+				s := NewProxy(Config{Port: "0", DecoderURL: &url.URL{Host: "decode:8000"}})
+				s.logger = log.Log
+				s.prefillerProxies.Add(prefillHost, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					<-prefillReady
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.prefillResponse)
+				}))
+				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					<-decodeReady
+					w.Header().Set("Content-Type", "application/json")
+					_, err := io.WriteString(w, decodeBody)
+					require.NoError(t, err)
+				})
+
+				req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil).WithContext(ctx)
+				body := []byte(`{"model":"m"}`)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					s.runConcurrentPD(errWriter{}, req, body, body, prefillHost, constants.KVConnectorMooncake, false, nil, nil, true)
+				}()
+
+				close(prefillReady)
+				synctest.Wait()
+				close(decodeReady)
+				<-done
+			})
+
+			require.Equal(t, routing.StageDecode, summary.failedStageMarker())
+			require.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, snapshotStageMetrics(t).delta(before))
+			decodeSpan := newSpanTree(t, spans.Ended()).span(t, "decode")
+			require.Equal(t, otelcodes.Error, decodeSpan.Status().Code)
 		})
 	}
 }

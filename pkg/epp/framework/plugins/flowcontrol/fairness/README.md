@@ -4,7 +4,7 @@ Fairness policies determine which active flow within a Priority Band is selected
 
 This corresponds to **Tier 2** of the strict 3-Tier Dispatch Hierarchy in the Flow Control system:
 
-1.  **Priority (Band Selection)**: Selects the highest-priority Band that has pending work.
+1.  **Priority (Band Selection)**: Orders active priority bands via `BandSelectionPolicy` (defaulting to strict highest-to-lowest priority via `strict-band-selection-policy`, with `cross-band-fairness-policy` as an alternative) after `UsageLimitPolicy` gates bands by saturation ceiling.
 2.  **Fairness (Flow Selection)**: **[Implemented by this package]** Determines which Flow within that band gets the next dispatch opportunity.
 3.  **Ordering (Item Selection)**: Determines which Request from that specific flow's queue is dispatched.
 
@@ -21,6 +21,7 @@ Fairness policies must often maintain state (e.g., Round Robin cursors) for each
 *   **[Round Robin](./roundrobin/README.md)** (`round-robin-fairness-policy`): Cycles through active flows one by one to guarantee no single flow can starve others.
 *   **[Global Strict](./globalstrict/README.md)** (`global-strict-fairness-policy`): A greedy strategy that ignores flow boundaries and picks the absolute "best" request globally.
 *   **[Weighted Fair Share](./weightedfairshare/README.md)** (`weighted-fair-share-fairness-policy`): Serves the flow with the smallest virtual service (completed cost divided by a share weight declared per fairness ID in the policy's configuration), so shares of cost converge on the ratio of those weights. A flow returning from idle rejoins at the band's virtual service without credit for the gap. The unit of service is a configurable cost function over prompt and completion tokens, so it can share total work, generation throughput, or request counts.
+*   **[Program-Aware](./program-aware/README.md)** (`program-aware-fairness`): Schedules per-program queues using `las` (least attained service) or `turn-priority` strategies over aggregated per-program metrics.
 
 ## Conformance Testing
 

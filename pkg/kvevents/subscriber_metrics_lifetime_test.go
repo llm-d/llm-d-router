@@ -21,6 +21,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -166,6 +167,74 @@ func TestSubscriberMetricsConcurrentPoolShutdown(t *testing.T) {
 		synctest.Wait()
 		require.Empty(t, queuedSubscriberMetrics(t, pod))
 	})
+}
+
+// The lag histogram is observed once the batch reaches the index, which the
+// worker queue can reach after the receiver is gone. The observation goes
+// through the receiver's registration for that reason, so a released one
+// leaves the series deleted.
+func TestSubscriberMetricsLateProcessingLagIgnored(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Concurrency = 1
+		// The bubble's clock is the one observeApplyLag measures against, so a
+		// timestamp built outside it would read as skew and record nothing.
+		adapter := &timestampAdapter{timestamp: float64(time.Now().Add(-time.Second).UnixNano()) / 1e9}
+		pool, err := NewConsumerPool(cfg, adapter, &recordingConsumer{})
+		require.NoError(t, err)
+		defer pool.Shutdown(t.Context())
+		manager := NewSubscriberManager(pool)
+		defer manager.Shutdown(t.Context())
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		pod := t.Name()
+		require.NoError(t, manager.EnsureSubscriber(ctx, pod, "", "unused", "", "", true))
+		synctest.Wait()
+
+		subscriber := manager.subscribers[pod].subscriber
+		subscriber.addTask(t.Context(), "kv@", 1, []byte{1})
+		subscriber.addTask(t.Context(), "kv@", 2, []byte{2})
+
+		live, shutdown := pool.queues[0].Get()
+		require.False(t, shutdown)
+		queued, shutdown := pool.queues[0].Get()
+		require.False(t, shutdown)
+
+		pool.processRawMessage(t.Context(), live)
+		pool.queues[0].Done(live)
+		require.Equal(t, uint64(1), queuedProcessingLag(t, pod),
+			"a batch applied while the receiver is registered observes its lag")
+
+		require.True(t, manager.RemoveSubscriber(t.Context(), pod))
+		synctest.Wait()
+		require.Zero(t, queuedProcessingLag(t, pod), "release deletes the series with the receiver")
+
+		pool.processRawMessage(t.Context(), queued)
+		pool.queues[0].Done(queued)
+		require.Zero(t, queuedProcessingLag(t, pod),
+			"a batch the queue hands over after release must not recreate the series")
+	})
+}
+
+// queuedProcessingLag counts the lag samples recorded for pod across every
+// engine label, since the histogram carries the engine beside the pod.
+func queuedProcessingLag(t *testing.T, pod string) uint64 {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(metrics.EventsProcessingLag)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	var samples uint64
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "pod_identifier" && label.GetValue() == pod {
+					samples += metric.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	return samples
 }
 
 func queuedSubscriberMetrics(t *testing.T, pod string) map[string]float64 {

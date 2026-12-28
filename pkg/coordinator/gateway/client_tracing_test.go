@@ -183,4 +183,29 @@ func TestNewWithRoundTripperUsesTransportUnwrapped(t *testing.T) {
 	if got := rt.req.Header.Get("traceparent"); got != "" {
 		t.Errorf("traceparent = %q, want none", got)
 	}
+	if !c.IsInProcess() {
+		t.Error("IsInProcess() = false, want true for non-nil NewWithRoundTripper")
+	}
+}
+
+func TestClientIsInProcess(t *testing.T) {
+	var nilClient *Client
+	if nilClient.IsInProcess() {
+		t.Error("nil Client.IsInProcess() = true, want false")
+	}
+	if New(config.GatewayConfig{Address: "http://127.0.0.1:8080"}).IsInProcess() {
+		t.Error("New().IsInProcess() = true, want false")
+	}
+	if NewWithTransport(nil, "http://127.0.0.1:8080").IsInProcess() {
+		t.Error("NewWithTransport(nil).IsInProcess() = true, want false")
+	}
+	if NewWithTransport(&http.Transport{}, "http://127.0.0.1:8080").IsInProcess() {
+		t.Error("NewWithTransport(&http.Transport{}).IsInProcess() = true, want false")
+	}
+	if NewWithRoundTripper(nil, "http://127.0.0.1:8080").IsInProcess() {
+		t.Error("NewWithRoundTripper(nil).IsInProcess() = true, want false")
+	}
+	if !NewWithRoundTripper(&recordingRoundTripper{}, "http://epp.local").IsInProcess() {
+		t.Error("NewWithRoundTripper(rt).IsInProcess() = false, want true")
+	}
 }

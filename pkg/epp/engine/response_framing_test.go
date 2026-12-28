@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/protobuf/proto"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
@@ -84,6 +85,7 @@ func TestToolCallingResponseSkipsNonRecordingSpan(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					reqCtx := &Session{
+						deps:                           &SessionDeps{},
 						toolCallingSurface:             reqcommon.APITypeChatCompletions,
 						toolCallingRequest:             true,
 						toolCallingResponseEventStream: eventStream,
@@ -111,7 +113,7 @@ func TestToolCallingResponseSkipsNonRecordingSpan(t *testing.T) {
 				})
 			}
 			t.Run("interrupted", func(t *testing.T) {
-				reqCtx := &Session{toolCallingRequest: true}
+				reqCtx := &Session{deps: &SessionDeps{}, toolCallingRequest: true}
 				reqCtx.span = tt.span
 				reqCtx.recordToolCallingResponse()
 				assert.False(t, reqCtx.toolCallingResponseRecorded)
@@ -127,6 +129,7 @@ func TestObserveToolCallingResponseRecordsUpstreamAndForwardedPresence(t *testin
 	_, span := provider.Tracer("test").Start(context.Background(), "request")
 
 	reqCtx := &Session{
+		deps:               &SessionDeps{},
 		toolCallingSurface: reqcommon.APITypeChatCompletions,
 		toolCallingRequest: true,
 	}
@@ -161,6 +164,7 @@ func TestObserveToolCallingResponseReportsOversizedSSEDetection(t *testing.T) {
 	_, span := provider.Tracer("test").Start(context.Background(), "request")
 
 	reqCtx := &Session{
+		deps:                           &SessionDeps{},
 		toolCallingSurface:             reqcommon.APITypeChatCompletions,
 		toolCallingRequest:             true,
 		toolCallingResponseEventStream: true,
@@ -198,6 +202,7 @@ func TestObserveToolCallingResponseHandlesFragmentedSSE(t *testing.T) {
 	_, span := provider.Tracer("test").Start(context.Background(), "request")
 
 	reqCtx := &Session{
+		deps:                           &SessionDeps{},
 		toolCallingSurface:             reqcommon.APITypeMessages,
 		toolCallingRequest:             true,
 		toolCallingResponseEventStream: true,
@@ -240,7 +245,7 @@ func TestObserveToolCallingResponseSkipsNonToolRequest(t *testing.T) {
 	t.Cleanup(func() { span.End() })
 	require.True(t, span.IsRecording())
 
-	reqCtx := &Session{toolCallingSurface: reqcommon.APITypeChatCompletions}
+	reqCtx := &Session{deps: &SessionDeps{}, toolCallingSurface: reqcommon.APITypeChatCompletions}
 	reqCtx.span = span
 	reqCtx.observeToolCallingResponse([]byte(`{"choices":[]}`), true, false)
 	reqCtx.span = span
@@ -261,6 +266,7 @@ func TestClearToolCallingResponseDetectors(t *testing.T) {
 	forwardedDetector.Observe(partial, false)
 
 	reqCtx := &Session{
+		deps:                         &SessionDeps{},
 		toolCallingUpstreamDetector:  upstreamDetector,
 		toolCallingForwardedDetector: forwardedDetector,
 	}
@@ -330,6 +336,15 @@ func TestUsageFrameFilter(t *testing.T) {
 			chunks: []string{usageStreamContent, usageStreamDone},
 			want:   usageStreamContent + usageStreamDone,
 		},
+		{
+			name: "vllm_generate_stream",
+			chunks: []string{
+				generateStreamContent,
+				"data: {\"request_id\":\"r\",\"output_mode\":\"tokens\",\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3},\"metrics\":{\"speculative_decoding\":{}}}\n\n",
+				usageStreamDone,
+			},
+			want: generateStreamContent + usageStreamDone,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -337,6 +352,10 @@ func TestUsageFrameFilter(t *testing.T) {
 		})
 	}
 }
+
+// generateStreamContent is a content frame of vLLM's /inference/v1/generate
+// stream, which carries "usage": null beside its choice.
+const generateStreamContent = "data: {\"request_id\":\"r\",\"output_mode\":\"tokens\",\"choices\":[{\"index\":0,\"token_ids\":[42],\"finish_reason\":null}],\"usage\":null}\n\n"
 
 func TestUsageFrameFilterHoldsOnlyAPartialLine(t *testing.T) {
 	t.Parallel()
@@ -391,6 +410,7 @@ func TestDropRequestedUsageFrame(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &Session{
+				deps: &SessionDeps{},
 				RequestContext: requestcontrol.RequestContext{
 					StreamUsageRequested: tc.requested,
 					Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
@@ -453,7 +473,7 @@ func TestCompleteSSELines(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &Session{}
+			reqCtx := &Session{deps: &SessionDeps{}}
 			for i, chunk := range tc.chunks {
 				got := completeSSELines(context.Background(), reqCtx, []byte(chunk), i == len(tc.chunks)-1)
 				assert.Equal(t, tc.want[i], string(got), "chunk %d", i)
@@ -591,6 +611,7 @@ func TestRewriteModelName(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &Session{
+				deps: &SessionDeps{},
 				RequestContext: requestcontrol.RequestContext{
 					TargetModelName:   tc.targetModel,
 					IncomingModelName: tc.incomingModel,
@@ -605,6 +626,7 @@ func TestRewriteModelName(t *testing.T) {
 
 func TestRewriteModelName_ReusesStateAcrossChunks(t *testing.T) {
 	reqCtx := &Session{
+		deps: &SessionDeps{},
 		RequestContext: requestcontrol.RequestContext{
 			TargetModelName:   "vllm-backend-01",
 			IncomingModelName: "gpt-4-proxy",
@@ -649,16 +671,18 @@ func TestRewriteModelName_ReusesStateAcrossChunks(t *testing.T) {
 }
 
 func TestRewriteModelName_Allocs(t *testing.T) {
+	equalLenBody := []byte(`data: {"id":"chatcmpl-1","model":"vllm-backend-01","choices":[{"index":0,"delta":{"content":"token"}}],"usage":null}` + "\n\n")
 	cases := []struct {
 		name          string
 		body          []byte
 		targetModel   string
 		incomingModel string
+		contentType   string
 		wantMutated   bool
 	}{
 		{
 			name:          "equal_length",
-			body:          []byte(`data: {"id":"chatcmpl-1","model":"vllm-backend-01","choices":[{"index":0,"delta":{"content":"token"}}],"usage":null}` + "\n\n"),
+			body:          equalLenBody,
 			targetModel:   "vllm-backend-01",
 			incomingModel: "public-model-01",
 			wantMutated:   true,
@@ -698,15 +722,75 @@ func TestRewriteModelName_Allocs(t *testing.T) {
 			incomingModel: "meta-llama/Llama-3.1-8B-Instruct",
 			wantMutated:   false,
 		},
+		{
+			name:          "content_type_json_with_charset",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "application/json; charset=utf-8",
+			wantMutated:   true,
+		},
+		{
+			name:          "content_type_uppercase_json",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "APPLICATION/JSON",
+			wantMutated:   true,
+		},
+		{
+			name:          "content_type_event_stream",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "text/event-stream; charset=utf-8",
+			wantMutated:   true,
+		},
+		{
+			name:          "content_type_uppercase_problem_json",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "Application/Problem+JSON",
+			wantMutated:   true,
+		},
+		{
+			name:          "content_type_grpc_skipped",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   grpcframe.MediaType,
+			wantMutated:   false,
+		},
+		{
+			name:          "content_type_uppercase_grpc_skipped",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "APPLICATION/GRPC+PROTO",
+			wantMutated:   false,
+		},
+		{
+			name:          "content_type_uppercase_audio_skipped",
+			body:          equalLenBody,
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			contentType:   "Audio/PCM",
+			wantMutated:   false,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &Session{
+				deps: &SessionDeps{},
 				RequestContext: requestcontrol.RequestContext{
 					TargetModelName:   tc.targetModel,
 					IncomingModelName: tc.incomingModel,
 				},
+			}
+			if tc.contentType != "" {
+				reqCtx.Response = &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}}
 			}
 			work := make([]byte, len(tc.body))
 			copy(work, tc.body)
@@ -730,6 +814,227 @@ func TestRewriteModelName_Allocs(t *testing.T) {
 			_, _ = rewriter.rewrite(body, "llama-8b", "meta-llama/Llama-3.1-8B-Instruct")
 		})
 		assert.LessOrEqual(t, allocs, float64(1), "first differing-length chunk should allocate at most the output buffer")
+	})
+}
+
+func TestRewriteModelName_ContentTypes(t *testing.T) {
+	t.Parallel()
+	const (
+		target   = "llama-canary"
+		incoming = "llama"
+		body     = `{"model":"llama-canary"}`
+		rewrote  = `{"model":"llama"}`
+	)
+
+	type headerCase struct {
+		name          string
+		respCT        string
+		respEnc       string
+		grpcStatus    string
+		requestIsGRPC bool
+	}
+	newSess := func(tc headerCase) *Session {
+		respHeaders := map[string]string{reqcommon.HeaderContentType: tc.respCT}
+		if tc.respEnc != "" {
+			respHeaders[reqcommon.HeaderContentEncoding] = tc.respEnc
+		}
+		return &Session{
+			RequestContext: requestcontrol.RequestContext{
+				TargetModelName:    target,
+				IncomingModelName:  incoming,
+				ResponseGRPCStatus: tc.grpcStatus,
+				Response:           &requestcontrol.Response{Headers: respHeaders},
+			},
+			requestIsGRPC: tc.requestIsGRPC,
+		}
+	}
+
+	rewritable := []headerCase{
+		{name: "empty_content_type", respCT: ""},
+		{name: "application_json", respCT: reqcommon.ContentTypeJSON},
+		{name: "application_json_charset", respCT: "application/json; charset=utf-8"},
+		{name: "application_json_whitespace", respCT: " application/json ; charset=utf-8"},
+		{name: "application_json_uppercase", respCT: "APPLICATION/JSON"},
+		{name: "application_json_identity_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "identity"},
+		{name: "application_json_uppercase_identity_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "IDENTITY"},
+		{name: "text_event_stream", respCT: reqcommon.MediaTypeEventStream},
+		{name: "text_event_stream_charset", respCT: "text/event-stream; charset=utf-8"},
+		{name: "problem_json", respCT: "application/problem+json"},
+		{name: "problem_json_uppercase_suffix", respCT: "application/problem+JSON"},
+		{name: "vnd_json_with_param", respCT: "application/vnd.api+json; charset=utf-8"},
+	}
+
+	for _, tc := range rewritable {
+		t.Run("rewrites_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			sess := newSess(tc)
+
+			got, mutated := sess.rewriteModelName([]byte(body))
+			assert.True(t, mutated)
+			assert.Equal(t, rewrote, string(got))
+
+			streamed := sess.rewriteStreamedModelName([]byte(body+`"`), false)
+			assert.Equal(t, rewrote, string(streamed))
+			assert.Equal(t, `"`, string(sess.modelNameRewriteCarry))
+		})
+	}
+
+	skipped := []headerCase{
+		{name: "grpc", respCT: grpcframe.MediaType},
+		{name: "grpc_proto", respCT: grpcframe.MediaType + "+proto"},
+		{name: "grpc_json", respCT: grpcframe.MediaType + "+json"},
+		{name: "grpc_json_with_param", respCT: "application/grpc+json; charset=utf-8"},
+		{name: "grpc_uppercase", respCT: "APPLICATION/GRPC"},
+		{name: "grpc_web_json", respCT: "application/grpc-web+json"},
+		{name: "grpc_web_text_json", respCT: "application/grpc-web-text+json"},
+		{name: "connect_json", respCT: "application/connect+json"},
+		{name: "empty_resp_on_grpc_request", respCT: "", requestIsGRPC: true},
+		{name: "empty_resp_with_grpc_status", respCT: "", grpcStatus: grpcframe.StatusOK},
+		{name: "json_with_gzip_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "gzip"},
+		{name: "json_with_deflate_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "deflate"},
+		{name: "json_with_zstd_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "zstd"},
+		{name: "json_with_gzip_and_identity_encoding", respCT: reqcommon.ContentTypeJSON, respEnc: "gzip, identity"},
+		{name: "event_stream_with_br_encoding", respCT: reqcommon.MediaTypeEventStream, respEnc: "br"},
+		{name: "empty_content_type_with_gzip_encoding", respCT: "", respEnc: "gzip"},
+		{name: "whitespace_only_content_type", respCT: "   "},
+		{name: "ambiguous_multi_value_plus_json", respCT: "text/plain, application/problem+json"},
+		{name: "malformed_second_slash_json", respCT: "application/foo/bar+json"},
+		{name: "malformed_no_slash_json", respCT: "foo+json"},
+		{name: "malformed_empty_subtype_json", respCT: "application/+json"},
+		{name: "malformed_bare_plus_json", respCT: "+json"},
+		{name: "malformed_empty_type_json", respCT: "/a+json"},
+		{name: "audio_mpeg", respCT: "audio/mpeg"},
+		{name: "video_mp4", respCT: "video/mp4"},
+		{name: "octet_stream", respCT: "application/octet-stream"},
+		{name: "text_plain", respCT: "text/plain; charset=utf-8"},
+		{name: "text_vtt", respCT: "text/vtt"},
+		{name: "subrip", respCT: "application/x-subrip"},
+	}
+
+	for _, tc := range skipped {
+		t.Run("skips_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			sess := newSess(tc)
+
+			got, mutated := sess.rewriteModelName([]byte(body))
+			assert.False(t, mutated)
+			assert.Equal(t, body, string(got))
+
+			chunk := []byte(body + `"`)
+			streamed := sess.rewriteStreamedModelName(chunk, false)
+			assert.Equal(t, string(chunk), string(streamed))
+			assert.Empty(t, sess.modelNameRewriteCarry)
+		})
+	}
+}
+
+func TestRewriteStreamedModelName_FlushesCarryWhenRewritingDisablesMidStream(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}})
+	sess.IncomingModelName = "llama"
+	sess.TargetModelName = "llama-canary"
+	sess.OnResponseHeaders(ctx, ResponseHeadersInput{Headers: map[string]string{}})
+
+	first := sess.rewriteStreamedModelName([]byte(`prefix"`), false)
+	assert.Equal(t, "prefix", string(first))
+	assert.Equal(t, `"`, string(sess.modelNameRewriteCarry))
+
+	// Simulates ResponseTrailers recording grpc-status before the end-of-stream flush.
+	sess.OnResponseTrailers(ctx, map[string]string{grpcframe.HeaderStatus: grpcframe.StatusOK})
+	flushed := sess.rewriteStreamedModelName([]byte("tail"), true)
+	assert.Equal(t, `"tail`, string(flushed))
+	assert.Empty(t, sess.modelNameRewriteCarry)
+}
+
+func TestSessionOnResponseHeaders_LengthChangesSkipsNonRewritableResponses(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name              string
+		headers           map[string]string
+		duplicates        sets.Set[string]
+		opaqueResponse    bool
+		wantBodyMode      BodyMode
+		wantLengthChanges bool
+	}{
+		{
+			name:              "json_rewritten",
+			headers:           map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+			wantBodyMode:      BodyModeBuffer,
+			wantLengthChanges: true,
+		},
+		{
+			name:              "opaque_json_skipped",
+			headers:           map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+			opaqueResponse:    true,
+			wantBodyMode:      BodyModeOpaque,
+			wantLengthChanges: false,
+		},
+		{
+			name:              "grpc_skipped",
+			headers:           map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType},
+			wantBodyMode:      BodyModeBuffer,
+			wantLengthChanges: false,
+		},
+		{
+			name:              "audio_skipped",
+			headers:           map[string]string{reqcommon.HeaderContentType: "audio/mpeg"},
+			wantBodyMode:      BodyModeBuffer,
+			wantLengthChanges: false,
+		},
+		{
+			name:              "duplicate_content_encoding_skipped",
+			headers:           map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON, reqcommon.HeaderContentEncoding: "identity"},
+			duplicates:        sets.New(reqcommon.HeaderContentEncoding),
+			wantBodyMode:      BodyModeBuffer,
+			wantLengthChanges: false,
+		},
+		{
+			name:              "duplicate_content_type_skipped",
+			headers:           map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+			duplicates:        sets.New(reqcommon.HeaderContentType),
+			wantBodyMode:      BodyModeBuffer,
+			wantLengthChanges: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}})
+			sess.IncomingModelName = "llama"
+			sess.TargetModelName = "llama-canary"
+			sess.opaqueResponse = tc.opaqueResponse
+
+			action := sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+				Headers:    tc.headers,
+				Duplicates: tc.duplicates,
+			})
+			assert.Equal(t, tc.wantBodyMode, action.BodyMode)
+			assert.Equal(t, tc.wantLengthChanges, action.LengthChanges)
+		})
+	}
+
+	t.Run("repopulation_resets_cached_rewrite_state", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}})
+		sess.IncomingModelName = "llama"
+		sess.TargetModelName = "llama-canary"
+
+		first := sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+			Headers:    map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+			Duplicates: sets.New(reqcommon.HeaderContentEncoding),
+		})
+		assert.False(t, first.LengthChanges)
+		assert.False(t, sess.canRewriteResponseModelName())
+
+		second := sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+			Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON},
+		})
+		assert.True(t, second.LengthChanges)
+		assert.True(t, sess.canRewriteResponseModelName())
 	})
 }
 
@@ -784,7 +1089,7 @@ func TestRewriteStreamedModelName(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &Session{RequestContext: requestcontrol.RequestContext{TargetModelName: tc.targetModel, IncomingModelName: tc.incomingModel}}
+			reqCtx := &Session{deps: &SessionDeps{}, RequestContext: requestcontrol.RequestContext{TargetModelName: tc.targetModel, IncomingModelName: tc.incomingModel}}
 			got := make([]string, len(tc.chunks))
 			for i, chunk := range tc.chunks {
 				got[i] = string(reqCtx.rewriteStreamedModelName([]byte(chunk), i == len(tc.chunks)-1))
@@ -795,7 +1100,7 @@ func TestRewriteStreamedModelName(t *testing.T) {
 
 	t.Run("one-byte chunks", func(t *testing.T) {
 		const body = `{"model":"llama-canary"}`
-		reqCtx := &Session{RequestContext: requestcontrol.RequestContext{TargetModelName: "llama-canary", IncomingModelName: "llama"}}
+		reqCtx := &Session{deps: &SessionDeps{}, RequestContext: requestcontrol.RequestContext{TargetModelName: "llama-canary", IncomingModelName: "llama"}}
 
 		got := make([]string, 0, len(body))
 		for i := 0; i < len(body); i++ {
@@ -853,6 +1158,7 @@ func BenchmarkRewriteModelName(b *testing.B) {
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			reqCtx := &Session{
+				deps: &SessionDeps{},
 				RequestContext: requestcontrol.RequestContext{
 					TargetModelName:   tc.targetModel,
 					IncomingModelName: tc.incomingModel,
@@ -944,10 +1250,12 @@ func BenchmarkObserveToolCallingResponse(b *testing.B) {
 						}
 						b.Run(fmt.Sprintf("%s/%s/%d/%s/%s", api.surface, mode.name, size, tracing.name, request), func(b *testing.B) {
 							tracer := tracing.provider.Tracer("benchmark")
+							deps := &SessionDeps{}
 							b.ReportAllocs()
 							for b.Loop() {
 								_, span := tracer.Start(ctx, "request")
 								reqCtx := &Session{
+									deps:                           deps,
 									toolCallingSurface:             api.surface,
 									toolCallingRequest:             toolRequest,
 									toolCallingResponseEventStream: mode.eventStream,
@@ -976,14 +1284,14 @@ func BenchmarkObserveToolCallingResponse(b *testing.B) {
 // not only the one carried across chunks.
 func TestCapAppliesToWholeLine(t *testing.T) {
 	t.Run("oversized line complete in one chunk", func(t *testing.T) {
-		reqCtx := &Session{}
+		reqCtx := &Session{deps: &SessionDeps{}}
 		got := completeSSELines(context.Background(), reqCtx,
 			[]byte(strings.Repeat("x", maxSSELineBytes+1)+"\n"), false)
 		assert.Empty(t, got, "a line over the cap must be dropped")
 	})
 
 	t.Run("oversized line closed by a later chunk", func(t *testing.T) {
-		reqCtx := &Session{}
+		reqCtx := &Session{deps: &SessionDeps{}}
 		completeSSELines(context.Background(), reqCtx, []byte(strings.Repeat("x", maxSSELineBytes-10)), false)
 		got := completeSSELines(context.Background(), reqCtx, []byte(strings.Repeat("y", 100)+"\n"), false)
 		assert.Empty(t, got, "a line over the cap must be dropped")
@@ -1033,7 +1341,7 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 		}
 		combined := append(append([]byte{}, frame1...), frame2...)
 		reqCtx := &Session{
-			deps: deps,
+			deps: &deps,
 			RequestContext: requestcontrol.RequestContext{
 				Request:              &requestcontrol.Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
 				Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType + "+proto"}},
@@ -1068,7 +1376,7 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 			Director:       &noopDirector{},
 		}
 		reqCtx := &Session{
-			deps: deps,
+			deps: &deps,
 			RequestContext: requestcontrol.RequestContext{
 				Request:              &requestcontrol.Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
 				Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
@@ -1110,7 +1418,7 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 
 	t.Run("compressed_flag_corrupts_stream_and_skips_later_chunks", func(t *testing.T) {
 		t.Parallel()
-		s := &Session{}
+		s := &Session{deps: &SessionDeps{}}
 		valid := makeFrame([]byte("ok"))
 		compressed := []byte{1, 0, 0, 0, 2, 'a', 'b'}
 		got := completeGRPCFrames(ctx, s, append(append([]byte{}, valid...), compressed...), false)
@@ -1121,7 +1429,7 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 
 	t.Run("oversized_frame_complete_in_single_chunk_preserves_following_frame", func(t *testing.T) {
 		t.Parallel()
-		s := &Session{}
+		s := &Session{deps: &SessionDeps{}}
 		oversizedLen := maxGRPCFrameBytes + 1
 		valid := makeFrame([]byte("after"))
 		compressed := []byte{1, 0, 0, 0, 1, 'z'}
@@ -1137,7 +1445,7 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 
 	t.Run("oversized_frame_spanning_chunks_stops_on_eos", func(t *testing.T) {
 		t.Parallel()
-		s := &Session{}
+		s := &Session{deps: &SessionDeps{}}
 		oversizedLen := maxGRPCFrameBytes + 100
 		hdr := make([]byte, grpcframe.HeaderLen+10)
 		binary.BigEndian.PutUint32(hdr[1:grpcframe.HeaderLen], uint32(oversizedLen))
@@ -1154,7 +1462,7 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 
 	t.Run("partial_frame_carry_reuse_and_eos_flush", func(t *testing.T) {
 		t.Parallel()
-		s := &Session{}
+		s := &Session{deps: &SessionDeps{}}
 		full := makeFrame([]byte("hello"))
 		// Feed 1 byte at a time so carry is reused across chunks, then flush partial at EoS.
 		assert.Empty(t, completeGRPCFrames(ctx, s, full[:2], false))
@@ -1163,7 +1471,7 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 		assert.Equal(t, full[:8], completeGRPCFrames(ctx, s, full[7:8], true))
 
 		// Partial trailing frame after an oversized skip flushes through the copied path on EoS.
-		s2 := &Session{}
+		s2 := &Session{deps: &SessionDeps{}}
 		oversizedLen := maxGRPCFrameBytes + 1
 		partial := full[:7]
 		input2 := make([]byte, grpcframe.HeaderLen+oversizedLen+len(partial))

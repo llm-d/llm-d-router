@@ -26,7 +26,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -60,6 +62,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 	"github.com/llm-d/llm-d-router/version"
@@ -90,6 +93,7 @@ type Runner struct {
 	// Serving dependencies must outlive SIGTERM until ext_proc finishes its streams.
 	servingCtx    context.Context
 	cancelServing context.CancelFunc
+	stopOnce      sync.Once
 	PluginHandle  fwkplugin.Handle
 	// rawConfig caches the result of parseConfigurationPhaseOne.
 	rawConfig           *configapiv1.EndpointPickerConfig
@@ -209,9 +213,6 @@ func (r *Runner) Run(ctx context.Context) error {
 		return r.runFileDiscovery(ctx, opts, rawConfig)
 	}
 
-	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
-	defer r.cancelServing()
-
 	// --- Get Kubernetes Config ---
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
@@ -219,17 +220,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 
+	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	mgr, _, err := r.setup(ctx, r.servingCtx, cfg, opts, nil)
 	if err != nil {
+		r.stopServing()
 		return err
 	}
 
-	return r.runWithGracefulShutdown(ctx, mgr, opts.EnableLeaderElection, opts.DrainTimeout)
-}
-
-// runWithGracefulShutdown runs the ext_proc and health servers on a context that
-// outlives the manager; see serveWithDrain. setup() has stashed the servers on r.
-func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, leaderElection bool, drainTimeout time.Duration) error {
 	extProc := func(c context.Context) error {
 		return r.serverRunner.AsRunnable(ctrl.Log.WithName("ext-proc")).Start(c)
 	}
@@ -239,10 +236,32 @@ func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, 
 	// Without leader election setup() sets isLeader for readiness alone, so it
 	// says nothing about a lease.
 	var elected *atomic.Bool
-	if leaderElection {
+	if opts.EnableLeaderElection {
 		elected = r.isLeader
 	}
-	return serveWithDrain(ctx, mgr.Start, extProc, health, r.draining, elected, drainTimeout)
+	return r.runWithGracefulShutdown(ctx, mgr.Start, extProc, health, elected, opts.DrainTimeout)
+}
+
+// runWithGracefulShutdown keeps serving dependencies alive until both servers stop.
+func (r *Runner) runWithGracefulShutdown(ctx context.Context, startManager, extProc, health func(context.Context) error,
+	elected *atomic.Bool, drainTimeout time.Duration) error {
+	defer r.stopServing()
+	stop := context.AfterFunc(ctx, r.drainPlugins)
+	defer stop()
+	return serveWithDrain(ctx, startManager, extProc, health, r.draining, elected, drainTimeout)
+}
+
+// drainPlugins tells every plugin that implements fwkplugin.Drainer that this
+// replica stopped taking new requests.
+func (r *Runner) drainPlugins() {
+	if r.PluginHandle == nil {
+		return
+	}
+	for _, p := range r.PluginHandle.GetAllPlugins() {
+		if d, ok := p.(fwkplugin.Drainer); ok {
+			d.StartDrain()
+		}
+	}
 }
 
 // extProcReadiness keeps readiness NOT_SERVING until the ext_proc server has
@@ -263,9 +282,13 @@ func (c extProcReadiness) CheckReady() error {
 }
 
 func (r *Runner) stopServing() {
-	if r.cancelServing != nil {
-		r.cancelServing()
+	if r.cancelServing == nil {
+		return
 	}
+	r.stopOnce.Do(func() {
+		defer r.cancelServing()
+		engine.CloseCrossReplicaSyncers(r.PluginHandle)
+	})
 }
 
 // serveWithDrain runs extProc and health on a context that outlives the manager.
@@ -367,11 +390,17 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		recorder = decisionhistory.NewRecorder(opts.SchedulingDecisionsHistory, opts.SchedulingDecisionsTopEndpoints)
 	}
 
+	var captureRecorder *capture.Recorder
+	if opts.EnableSchedulingCapture {
+		captureRecorder = &capture.Recorder{}
+	}
+
 	engineOpts := []engine.Option{
 		engine.WithLogger(ctrl.Log.WithName("engine")),
 		engine.WithRawConfig(r.rawConfigResult(rawConfig)),
 		engine.WithRequestControlConfig(r.requestControlConfig),
 		engine.WithDecisionRecorder(recorder),
+		engine.WithCaptureRecorder(captureRecorder),
 	}
 	// configuredDiscovery is set when a configured plugin registered with
 	// RegisterKubernetesDiscovery supplies the endpoints. Otherwise the flags
@@ -453,6 +482,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	if opts.EnablePprof {
 		setupLog.Info("Setting pprof handlers")
+		setPprofProfileRates(opts)
 		if err = profiling.SetupPprofHandlers(mgr); err != nil {
 			setupLog.Error(err, "Failed to setup pprof handlers")
 			return nil, nil, err
@@ -461,8 +491,18 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	// --- Initialize Core EPP Components ---
 	serverRunner := runserver.NewExtProcServerRunner(opts, controllerCfg, eng)
-	if err = registerAdminHandlers(mgr, eng.AdminHandlers(), opts.EnableEndpointsAPI); err != nil {
+	adminHandlers := eng.AdminHandlers()
+	if !opts.MetricsEndpointAuth {
+		setupLog.Info("Config endpoint disabled: metrics-endpoint-auth is disabled", "path", engine.ConfigDebugPath)
+	} else {
+		adminHandlers[engine.ConfigDebugPath] = eng.ConfigDebugHandler()
+	}
+	if err = registerAdminHandlers(mgr, adminHandlers, opts.EnableEndpointsAPI); err != nil {
 		setupLog.Error(err, "Failed to setup admin handlers")
+		return nil, nil, err
+	}
+	if err = registerLogLevelHandler(mgr, opts.MetricsEndpointAuth); err != nil {
+		setupLog.Error(err, "Failed to setup log-level handler")
 		return nil, nil, err
 	}
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
@@ -571,7 +611,11 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 		return r.rawConfig, nil
 	}
 
-	loaded, err := engine.LoadRawConfig(ctx, &opts.Config)
+	loadRawConfig := engine.LoadRawConfig
+	if opts.ValidateConfig {
+		loadRawConfig = engine.LoadRawConfigForValidation
+	}
+	loaded, err := loadRawConfig(ctx, &opts.Config)
 	if err != nil {
 		return nil, err
 	}
@@ -635,14 +679,23 @@ func newHealthGRPCServer(logger logr.Logger, eng *engine.Engine, isLeader, drain
 	return srv
 }
 
-// resolveEnvDefaults populates PoolNamespace and PodName from the NAMESPACE
-// and POD_NAME environment variables when not explicitly set on opts.
+// setPprofProfileRates sets the process-wide mutex and block profile rates that
+// feed the /debug/pprof/mutex and /debug/pprof/block handlers.
+func setPprofProfileRates(opts *runserver.Options) {
+	runtime.SetMutexProfileFraction(opts.PprofMutexProfileFraction)
+	runtime.SetBlockProfileRate(opts.PprofBlockProfileRate)
+}
+
+// resolveEnvDefaults fills unset engine configuration fields from the environment.
 func resolveEnvDefaults(opts *runserver.Options) {
 	if opts.PoolNamespace == "" {
 		opts.PoolNamespace = os.Getenv("NAMESPACE")
 	}
 	if opts.PodName == "" {
 		opts.PodName = os.Getenv("POD_NAME")
+	}
+	if opts.StartupConfigRevision == "" {
+		opts.StartupConfigRevision = os.Getenv("EPP_STARTUP_CONFIG_REVISION")
 	}
 }
 
@@ -661,8 +714,15 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 // SIGTERM starts GracefulStop immediately, without a DrainTimeout window or
 // readiness draining. Only already-open streams finish.
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
+	// The standalone metrics server serves its handlers without the
+	// metrics-endpoint authentication and authorization filters, and the
+	// capture endpoints start captures and serve request IDs, so the flag is
+	// refused rather than served unauthenticated.
+	if opts.EnableSchedulingCapture {
+		return fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server has no metrics-endpoint authentication", "enable-scheduling-capture")
+	}
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
-	defer r.cancelServing()
+	defer r.stopServing()
 
 	// The standalone metrics server serves its handlers without the
 	// metrics-endpoint authentication and authorization filters, and a
@@ -672,6 +732,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		err := fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server serves the decision endpoint without metrics-endpoint authentication", "scheduling-decisions-history")
 		setupLog.Error(err, "Failed to start EPP")
 		return err
+	}
+
+	if opts.EnablePprof {
+		setPprofProfileRates(opts)
 	}
 
 	// On bare metal / Slurm / Ray (or any deployment without the K8s Downward
@@ -690,8 +754,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 
 	// File mode runs without a controller manager, so several Kubernetes-only
 	// features are inactive: the InferenceModelRewrite and InferenceObjective
-	// reconcilers never start, and any "k8s-notification-source" plugin cannot
-	// bind without a controller manager. Cross-replica syncing remains active.
+	// reconcilers never start, any "k8s-notification-source" plugin cannot
+	// bind without a controller manager, and peer discovery does not run.
+	// Cross-replica syncing remains active for syncers that do not consume the
+	// peer set.
 	// Surface this once at startup so operators porting a K8s config see why
 	// related behavior differs.
 	//
@@ -701,8 +767,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// EndpointPickerConfig.flowControl are honored and applied via the FlowControl
 	// layer when the feature gate is enabled.
 	setupLog.Info("file-discovery mode: Kubernetes-only features are inactive " +
-		"(InferenceModelRewrite, InferenceObjective reconciler, and any " +
-		"k8s-notification-source data layer plugins); see docs/discovery.md")
+		"(InferenceModelRewrite, InferenceObjective reconciler, peer discovery, " +
+		"and any k8s-notification-source data layer plugins); see docs/discovery.md")
 
 	eng, err := engine.New(r.servingCtx, opts.Config,
 		engine.WithLogger(ctrl.Log.WithName("engine")),
@@ -713,6 +779,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return err
 	}
 	r.syncFromEngine(eng, nil)
+	stop := context.AfterFunc(ctx, r.drainPlugins)
+	defer stop()
 	ds := eng.Datastore()
 	disc := eng.EndpointDiscovery()
 	gknn := eng.GKNN()
@@ -794,6 +862,20 @@ func registerAdminHandlers(registrar engine.MetricsHandlerRegistrar, handlers ma
 		if err := registrar.AddMetricsServerExtraHandler(path, handlers[path]); err != nil {
 			return fmt.Errorf("register admin handler %s: %w", path, err)
 		}
+	}
+	return nil
+}
+
+func registerLogLevelHandler(registrar engine.MetricsHandlerRegistrar, authEnabled bool) error {
+	if !authEnabled {
+		setupLog.Info("Dynamic log-level endpoint disabled: metrics-endpoint-auth is disabled", "path", logutil.LogLevelDebugPath)
+		return nil
+	}
+	if err := registrar.AddMetricsServerExtraHandler(
+		logutil.LogLevelDebugPath,
+		logutil.NewLogLevelHandler(logutil.AtomicLevel(), ctrl.Log.WithName("logging")),
+	); err != nil {
+		return fmt.Errorf("register log-level handler %s: %w", logutil.LogLevelDebugPath, err)
 	}
 	return nil
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -558,6 +559,72 @@ func TestDisaggregateWithNamedProducer(t *testing.T) {
 	ep.Put(preciseKey, attrprefix.NewPrefixCacheMatchInfo(2, testTotalTokens, testBlockSize))
 
 	assert.True(t, decider.disaggregate(ctx, makeRequestWithTokens(10), ep))
+}
+
+// An uncached prompt above the threshold stays decode-only when the decode
+// engine would compute the whole prompt instead of loading the transferred KV.
+func TestDisaggregate_DecodeSkipsExternalKV(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+
+	tests := []struct {
+		name               string
+		path               string
+		parsedPath         string
+		payload            fwkrequest.PayloadMap
+		expectDisaggregate bool
+	}{
+		{
+			name:               "completions_logprobs",
+			path:               reqcommon.PathCompletions,
+			payload:            fwkrequest.PayloadMap{reqcommon.FieldLogprobs: float64(1)},
+			expectDisaggregate: true,
+		},
+		{
+			name:    "completions_echo_logprobs",
+			path:    reqcommon.PathCompletions,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldEcho: true, reqcommon.FieldLogprobs: float64(1)},
+		},
+		{
+			name:    "chat_prompt_logprobs",
+			path:    reqcommon.PathChatCompletions,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: float64(1)},
+		},
+		{
+			name:    "chat_echo",
+			path:    reqcommon.PathChatCompletions,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldEcho: true},
+		},
+		{
+			name:    "vllm_generate_prompt_logprobs",
+			path:    reqcommon.PathVLLMGenerate,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage(`{"prompt_logprobs":0}`)},
+		},
+		{
+			name:               "sglang_generate_prompt_logprobs",
+			path:               reqcommon.PathSGLangGenerate,
+			payload:            fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage(`{"prompt_logprobs":0}`)},
+			expectDisaggregate: true,
+		},
+		{
+			name:       "envelope_chat_prompt_logprobs",
+			path:       "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions",
+			parsedPath: reqcommon.PathChatCompletions,
+			payload:    fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: float64(0)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			decider, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{NonCachedTokens: 5})
+			require.NoError(t, err)
+			req := makeRequestWithTokens(10)
+			req.Headers = map[string]string{":path": tt.path}
+			req.Body.ParsedPath = tt.parsedPath
+			req.Body.Payload = tt.payload
+
+			assert.Equal(t, tt.expectDisaggregate, decider.disaggregate(ctx, req, makeTestEndpoint(0)))
+		})
+	}
 }
 
 func TestWithName(t *testing.T) {

@@ -95,7 +95,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	if err != nil {
 		return nil, fmt.Errorf("%s: creating request: %w", step, err)
 	}
-	bodyLen := reqcommon.SetSegmentedBody(proxyReq, bodySegments)
+	bodyLen := gwClient.SetSegmentedBody(proxyReq, bodySegments)
 	proxyReq.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
 	for k, v := range reqCtx.PhaseRequestHeaders() {
 		proxyReq.Header.Set(k, v)
@@ -217,25 +217,24 @@ func writeGatewayError(logger logr.Logger, w http.ResponseWriter, apiType reqcom
 
 // serveDecode wraps transport with instrumentedTransport itself, so callers
 // pass the raw transport. Passing an already instrumented one counts the call
-// twice in upstream_request_total.
+// twice in upstream_request_total. It also applies the header timeout that the
+// context of proxyReq carries.
 func serveDecode(logger logr.Logger, transport http.RoundTripper, w http.ResponseWriter, proxyReq *http.Request,
 	upstream string, modifyResponse func(*http.Response) error) (out *decodeOutcome) {
 	var proxy *httputil.ReverseProxy
-	proxy, out = newDecodeProxy(logger, instrumentedTransport(transport, upstream), modifyResponse)
+	proxy, out = newDecodeProxy(logger, headerTimeoutTransport{next: instrumentedTransport(transport, upstream)}, modifyResponse)
 	defer func() {
 		r := recover()
 		if r == nil {
 			return
 		}
-		// The proxy aborts with http.ErrAbortHandler when the body copy fails.
-		// After the client's request context ended that is the client departing:
-		// out already holds the worker's answer, so return it instead of
-		// propagating the abort. With the client present the abort propagates and
-		// the connection closes on the truncated body.
-		if r != http.ErrAbortHandler || proxyReq.Context().Err() == nil {
+		// Internal prefill cancellation must abort a response that already started.
+		var upstreamErr *pipeline.UpstreamError
+		ctx := proxyReq.Context()
+		if r != http.ErrAbortHandler || ctx.Err() == nil || errors.As(context.Cause(ctx), &upstreamErr) {
 			panic(r)
 		}
-		logger.V(logutil.VERBOSE).Info("decode proxy: client left mid-stream", "status", out.Status)
+		logger.V(logutil.VERBOSE).Info("decode proxy: request cancelled mid-stream", "status", out.Status)
 	}()
 	proxy.ServeHTTP(w, proxyReq)
 	return out

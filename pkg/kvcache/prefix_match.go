@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sync"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -83,16 +84,29 @@ func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 		return map[string]PodMatch{}, nil
 	}
 
+	// Read freshness before the span opens: OTel takes links at span creation,
+	// so a link to the event processing that filled the index for these pods
+	// cannot be added once matching is under way. An empty filter means every
+	// pod is a candidate, which is how Observe reads an empty set.
+	freshness := k.eventFreshness.Observe(podFilter)
+
 	tracer := tracing.Tracer(TracerScope)
 	ctx, span := tracer.Start(ctx, "match_block_keys",
 		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithLinks(freshness.Links...),
 	)
 	defer span.End()
-	span.SetAttributes(
+	attrs := []attribute.KeyValue{
 		semconv.LLMDKVCachePrefixMatchKeyCount(len(keys)),
 		semconv.LLMDKVCachePrefixMatchPodFilterCount(podFilter.Len()),
 		semconv.LLMDKVCachePrefixMatchWalked(k.keyWalker != nil),
-	)
+	}
+	// A pod that has never applied an event has no age to report, so the
+	// attribute is absent rather than zero, which would read as a fresh index.
+	if freshness.Known > 0 {
+		attrs = append(attrs, semconv.LLMDKVCacheIndexFreshnessMaxAgeSeconds(freshness.MaxAge.Seconds()))
+	}
+	span.SetAttributes(attrs...)
 
 	var hints map[string]int
 	if k.speculative != nil {

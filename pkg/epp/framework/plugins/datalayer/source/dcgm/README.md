@@ -9,7 +9,10 @@ passes the response to a paired `dcgm-extractor`.
 
 1. Iterates over every ready endpoint associated with the `InferencePool`.
 2. Issues a `GET <scheme>://<host>:<port>/<path>` request to the DCGM Exporter.
-3. Parses the Prometheus text response. The parser reads at most 8 MiB of a response.
+3. Parses the metric families declared by the bound extractors. If any extractor
+   lacks `FamilyReader` or none declares a family, the source parses the full
+   response. A scrape that reaches the 8 MiB read limit fails because the
+   last sample may be incomplete.
 4. Dispatches the parsed metric families directly to any extractors wired to
    this source via `dataLayer: sources:`.
 

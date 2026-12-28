@@ -110,6 +110,8 @@ func (in *inboundRequest) toEngineInput(endOfStream bool) engine.RequestHeadersI
 		HasBody:      !endOfStream,
 		IsWebSocket:  in.webSocketUpgrade,
 		IsGRPC:       isGRPC,
+
+		OmitRoutingTargets: true,
 	}
 }
 

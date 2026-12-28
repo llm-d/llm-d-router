@@ -51,7 +51,7 @@ const (
 	defaultResponseFailureThreshold = 5
 	defaultEjectionDuration         = 30 * time.Second
 	defaultMaxEjectionDuration      = 5 * time.Minute
-	defaultMaxEjectionPercent       = 100
+	defaultMaxEjectionPercent       = 10
 	defaultStallMinRequests         = 2
 
 	// pruneInterval is how often the state of endpoints that left the pool,
@@ -89,8 +89,9 @@ type parameters struct {
 	ResponseFailureThreshold *int `json:"responseFailureThreshold,omitempty"`
 
 	// ResponseFailureCodes are the response statuses counted as failures.
-	// Defaults to 502 and 503. A 504 attributed to the prefill stage always
-	// counts against the prefill endpoint regardless of this list.
+	// Defaults to 502 and 503. A 504 attributed to the prefill or decode stage
+	// always counts against that stage's endpoint regardless of this list. A
+	// 503 that the proxy received from the model server does not count.
 	ResponseFailureCodes []int `json:"responseFailureCodes,omitempty"`
 
 	// EjectionDuration is how long the first response or stall ejection
@@ -104,7 +105,7 @@ type parameters struct {
 
 	// MaxEjectionPercent caps the endpoints under a response or stall
 	// ejection at once, as a percentage of the endpoints the filter tracks,
-	// rounded down. One endpoint can always be ejected. Defaults to 100.
+	// rounded down. One endpoint can always be ejected. Defaults to 10.
 	MaxEjectionPercent *int `json:"maxEjectionPercent,omitempty"`
 
 	// StallDuration is how long an endpoint may return no body bytes of a
@@ -350,6 +351,14 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 	f.observeResponseStatus(ctx, request, response, targetEndpoint, code)
 }
 
+var _ fwkrh.ResponseBodyEndOfStreamOnly = (*EndpointHealthFilter)(nil)
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+// Intermediate chunks are only observed when stall tracking is enabled.
+func (f *EndpointHealthFilter) ResponseBodyEndOfStreamOnly() bool {
+	return !f.tracker.stallEnabled()
+}
+
 // ResponseBody records the body event toward the serving endpoint's stall
 // health, and counts a gRPC or event-stream response's status toward its
 // response health once the stream ended. A gRPC status is the grpc-status the
@@ -448,6 +457,12 @@ func (f *EndpointHealthFilter) observeStallHeader(request *fwksched.InferenceReq
 func (f *EndpointHealthFilter) observeStallBody(request *fwksched.InferenceRequest,
 	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
 	if !f.tracker.stallEnabled() || targetEndpoint == nil {
+		return
+	}
+	// The body of an unattributed response can come from a rank the sidecar
+	// picked, so it is no progress of this endpoint either. Such a request has no
+	// entry in the tracker, because observeStallHeader adds none for this stage.
+	if failedStage(request, response) == routing.StageUnattributed {
 		return
 	}
 	address := addressOf(targetEndpoint)
@@ -580,6 +595,11 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 		return
 	}
 	_, failed := f.tracker.cfg.responseFailureCodes[code]
+	if code == http.StatusServiceUnavailable && answeredByUpstream(response.Headers) {
+		// The model server's own 503. vLLM and SGLang return it when their
+		// queue is full.
+		failed = false
+	}
 	prefill := prefillTarget(request)
 	stage := failedStage(request, response)
 
@@ -587,7 +607,12 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 	case routing.StageDecode, routing.StageNone:
 		// The decode stage ran on the picked endpoint. StageNone covers a
 		// decode failure the sidecar learned of only after the response was
-		// written, and every successful response.
+		// written, and every successful response. A decode 504 reports a
+		// sidecar-attributed decode timeout, so like a prefill 504 it counts
+		// even when 504 is outside responseFailureCodes.
+		if stage == routing.StageDecode && code == http.StatusGatewayTimeout {
+			failed = true
+		}
 	case routing.StageNonePrefilled:
 		// As StageNone, and the prefill stage completed, which resets the
 		// prefill endpoint's failure run whatever the decode stage returned.
@@ -615,11 +640,19 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 			return
 		}
 	default:
-		// An encode failure names no single endpoint, and an unknown stage
-		// says nothing about any of them.
+		// An encode failure names no single endpoint, and StageUnattributed or
+		// an unknown stage says nothing about any of them.
 		return
 	}
 	f.tracker.observeResponse(log.FromContext(ctx), targetEndpoint.ID, address, failed, f.now())
+}
+
+// answeredByUpstream reports whether the proxy received the response from the
+// upstream rather than writing it. It is false for a gRPC response: the P/D
+// sidecar reports an unreachable decoder or prefill endpoint as UNAVAILABLE,
+// the status that maps to 503.
+func answeredByUpstream(headers map[string]string) bool {
+	return headers[reqcommon.HeaderEnvoyUpstreamServiceTime] != "" && !grpcResponse(headers)
 }
 
 // prefillTarget returns the endpoint the EPP picked to prefill request, or nil

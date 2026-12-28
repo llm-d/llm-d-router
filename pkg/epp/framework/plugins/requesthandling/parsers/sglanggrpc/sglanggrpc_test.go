@@ -434,6 +434,40 @@ func TestSGLangGRPCParser_RewritePriority(t *testing.T) {
 	require.Equal(t, 1, bytes.Count(rawPayload, protowire.AppendTag(nil, prioFieldNum, protowire.VarintType)))
 }
 
+func TestSGLangGRPCParser_RewriteDataParallelRank(t *testing.T) {
+	parser := NewSGLangGRPCParser()
+	framed, err := grpcframe.MarshalProto(&sglangapiv1.GenerateRequest{
+		Text:                &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hello"}},
+		BootstrapRoom:       &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{One: &sglangapiv1.OptionalInt64{Value: proto.Int64(42)}}},
+		RoutedDpRank:        proto.Int64(7),
+		DisaggPrefillDpRank: proto.Int64(4),
+	})
+	require.NoError(t, err)
+	parsed, err := parser.ParseRequest(context.Background(), framed, map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName})
+	require.NoError(t, err)
+
+	rewritten, mutated, err := parser.RewriteDataParallelRank(parsed.Body.Payload.(fwkrequest.MarshalablePayload), 3)
+	require.NoError(t, err)
+	require.True(t, mutated)
+
+	wireBytes, err := rewritten.Marshal()
+	require.NoError(t, err)
+	rawPayload, err := grpcframe.ParsePayload(wireBytes)
+	require.NoError(t, err)
+	var out sglangapiv1.GenerateRequest
+	require.NoError(t, proto.Unmarshal(rawPayload, &out))
+	require.Equal(t, int64(3), out.GetRoutedDpRank())
+	require.Equal(t, int64(4), out.GetDisaggPrefillDpRank())
+	require.Equal(t, int64(42), out.GetBootstrapRoom().GetOne().GetValue())
+	require.Equal(t, "hello", out.GetText().GetOne())
+
+	// A payload that is not raw gRPC bytes is left as is.
+	same, mutated, err := parser.RewriteDataParallelRank(fwkrequest.PayloadMap{"a": 1}, 3)
+	require.NoError(t, err)
+	require.False(t, mutated)
+	require.Equal(t, fwkrequest.PayloadMap{"a": 1}, same)
+}
+
 func TestSGLangGRPCParser_DropTransferFields(t *testing.T) {
 	parser := NewSGLangGRPCParser()
 

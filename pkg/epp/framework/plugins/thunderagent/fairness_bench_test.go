@@ -35,7 +35,7 @@ func BenchmarkPickAdmittedHeads(b *testing.B) {
 	for i := range sessions {
 		ep := a.mgr.ensureEndpointLocked(fmt.Sprintf("default/pod-%d", i%pods), 1e9, now)
 		s := a.mgr.bindLocked(fmt.Sprintf("s%d", i), ep)
-		s.committedTokens, s.turnCount, s.lastResponseAt = 1000, 1, now
+		s.committedTokens, s.lastResponseAt = 1000, now
 	}
 	a.mgr.mu.Unlock()
 

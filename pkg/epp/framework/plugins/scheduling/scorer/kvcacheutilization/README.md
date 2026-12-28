@@ -38,7 +38,7 @@ This means:
 - lower KV-cache usage -> higher score
 - higher KV-cache usage -> lower score
 
-Endpoints with no written metrics (nil metrics, or a zero `UpdateTime`) are left unscored.
+Endpoints whose latest scrape did not report the KV cache usage (nil metrics, never scraped, or a scrape that reported other metrics only) are left unscored.
 The scheduler treats an omitted score as a zero contribution from this plugin.
 An endpoint that has reported KV-cache usage of 0 still scores 1.0.
 

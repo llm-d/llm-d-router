@@ -34,7 +34,7 @@ func chatText(role, text string) Message {
 }
 
 func chatBody(messages ...Message) *InferenceRequestBody {
-	return &InferenceRequestBody{ChatCompletions: &ChatCompletionsRequest{Messages: messages}}
+	return &InferenceRequestBody{ChatCompletions: (&ChatCompletionsRequest{}).WithMessages(messages)}
 }
 
 func anthropicText(role, text string) AnthropicMessage {
@@ -72,10 +72,9 @@ func TestWriteConversationPrefixBytes(t *testing.T) {
 	}{
 		{
 			name: "chat completions",
-			body: &InferenceRequestBody{ChatCompletions: &ChatCompletionsRequest{
+			body: &InferenceRequestBody{ChatCompletions: (&ChatCompletionsRequest{
 				CacheSalt: "salt",
-				Messages:  []Message{chatText("system", "sys"), chatText("user", "hi"), chatText("assistant", "ignored")},
-			}},
+			}).WithMessages([]Message{chatText("system", "sys"), chatText("user", "hi"), chatText("assistant", "ignored")})},
 			want: "salt\x00system\x00sys\x00user\x00hi\x00",
 		},
 		{
@@ -154,10 +153,9 @@ func TestWriteConversationPrefixStableAcrossTurns(t *testing.T) {
 
 func TestWriteConversationPrefixCacheSalt(t *testing.T) {
 	unsalted := conversationPrefix(t, chatBody(chatText("user", "hi")))
-	salted := conversationPrefix(t, &InferenceRequestBody{ChatCompletions: &ChatCompletionsRequest{
+	salted := conversationPrefix(t, &InferenceRequestBody{ChatCompletions: (&ChatCompletionsRequest{
 		CacheSalt: "tenant-a",
-		Messages:  []Message{chatText("user", "hi")},
-	}})
+	}).WithMessages([]Message{chatText("user", "hi")})})
 	assert.NotEqual(t, unsalted, salted)
 }
 
@@ -227,7 +225,7 @@ func TestWriteConversationPrefixUnkeyed(t *testing.T) {
 			{Type: "audio_url", AudioURL: AudioURLBlock{URL: "https://example.com/a.wav"}},
 		}}})},
 		{"chat tool calls before user", chatBody(
-			Message{Role: "assistant", ToolCalls: []any{map[string]any{"id": "call_1"}}},
+			Message{Role: "assistant", ToolCalls: []json.RawMessage{json.RawMessage(`{"id":"call_1"}`)}},
 			chatText("user", "next"),
 		)},
 		{"anthropic no messages", anthropicBody("sys")},

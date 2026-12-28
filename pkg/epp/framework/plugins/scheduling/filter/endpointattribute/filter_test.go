@@ -279,7 +279,7 @@ func TestEndpointAttributeFilterFilter(t *testing.T) {
 					Type: algorithmThreshold,
 					Threshold: &thresholdParameters{
 						Operator: test.operator,
-						Value:    test.value,
+						Value:    &test.value,
 					},
 				},
 			})
@@ -471,6 +471,85 @@ func TestEndpointAttributeFilterFactoryNewAlgorithms(t *testing.T) {
 	}
 }
 
+// The README marks threshold.value, range.min, range.max and
+// percentile.percentile as required. Like higherIsBetter, an omitted value
+// must be rejected rather than decoded to 0: an omitted threshold.value
+// would otherwise silently filter on "attr < 0".
+func TestEndpointAttributeFilterFactoryRejectsOmittedRequiredValues(t *testing.T) {
+	tests := []struct {
+		name       string
+		parameters string
+		wantErr    string
+	}{
+		{
+			name: "threshold_value_omitted",
+			parameters: `{"attributeKey": "num_requests_running",
+				"algorithm": {"type": "threshold",
+					"threshold": {"operator": "LessThan"}}}`,
+			wantErr: "threshold.value is required",
+		},
+		{
+			name: "range_min_omitted",
+			parameters: `{"attributeKey": "num_requests_running",
+				"algorithm": {"type": "range",
+					"range": {"max": 10}}}`,
+			wantErr: "range.min is required",
+		},
+		{
+			name: "threshold_value_null",
+			parameters: `{"attributeKey": "num_requests_running",
+				"algorithm": {"type": "threshold",
+					"threshold": {"operator": "LessThan", "value": null}}}`,
+			wantErr: "threshold.value is required",
+		},
+		{
+			name: "range_max_omitted",
+			parameters: `{"attributeKey": "num_requests_running",
+				"algorithm": {"type": "range",
+					"range": {"min": -10}}}`,
+			wantErr: "range.max is required",
+		},
+		{
+			name: "percentile_omitted",
+			parameters: `{"attributeKey": "num_requests_running",
+				"algorithm": {"type": "percentile",
+					"percentile": {"higherIsBetter": true}}}`,
+			wantErr: "percentile.percentile is required",
+		},
+		{
+			name: "threshold_value_explicitly_zero_is_accepted",
+			parameters: `{"attributeKey": "num_requests_running",
+				"algorithm": {"type": "threshold",
+					"threshold": {"operator": "LessThan", "value": 0}}}`,
+		},
+		{
+			name: "range_min_and_max_explicitly_zero_are_accepted",
+			parameters: `{"attributeKey": "num_requests_running",
+				"algorithm": {"type": "range",
+					"range": {"min": 0, "max": 0}}}`,
+		},
+		{
+			name: "percentile_explicitly_zero_is_accepted",
+			parameters: `{"attributeKey": "num_requests_running",
+				"algorithm": {"type": "percentile",
+					"percentile": {"percentile": 0, "higherIsBetter": true}}}`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			decoder := json.NewDecoder(strings.NewReader(test.parameters))
+			_, err := EndpointAttributeFilterFactory("test-filter", decoder, nil)
+			if test.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Filter behavior tests for the new algorithms
 // ---------------------------------------------------------------------------
@@ -543,8 +622,8 @@ func TestEndpointAttributeFilterRange(t *testing.T) {
 				Algorithm: algorithmParameters{
 					Type: algorithmRange,
 					Range: &rangeParameters{
-						Min: test.min,
-						Max: test.max,
+						Min: &test.min,
+						Max: &test.max,
 					},
 				},
 			})
@@ -881,7 +960,7 @@ func TestEndpointAttributeFilterPercentile(t *testing.T) {
 				Algorithm: algorithmParameters{
 					Type: algorithmPercentile,
 					Percentile: &percentileParameters{
-						Percentile:     test.percentile,
+						Percentile:     &test.percentile,
 						HigherIsBetter: &test.higherIsBetter,
 					},
 				},
@@ -936,7 +1015,7 @@ func TestPercentileRankFloatBoundary(t *testing.T) {
 				Algorithm: algorithmParameters{
 					Type: algorithmPercentile,
 					Percentile: &percentileParameters{
-						Percentile:     test.percentile,
+						Percentile:     &test.percentile,
 						HigherIsBetter: &higherIsBetter,
 					},
 				},

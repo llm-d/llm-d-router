@@ -64,13 +64,11 @@ type FlowRegistryBackground interface {
 }
 
 // DynamicCapacityReceiver is an optional interface on the FlowRegistry that receives the pool's
-// live intake request capacity, reported by the Processor each dispatch cycle from the
-// saturation detector's per-endpoint capacity. Registry capacity limits left unset follow this
-// value instead of their static defaults.
+// live intake request capacity from the Processor at startup and on each dispatch tick.
+// Registry capacity limits left unset follow this value.
 type DynamicCapacityReceiver interface {
-	// SetLiveRequestCapacity publishes the pool's live intake request capacity as of the most
-	// recent dispatch cycle. Zero clears the published capacity, so unset limits fall back to
-	// their static defaults.
+	// SetLiveRequestCapacity publishes the latest sample. Zero clears the published capacity,
+	// so unset limits fall back to their static defaults.
 	SetLiveRequestCapacity(capacity uint64)
 }
 
@@ -190,7 +188,8 @@ type ManagedQueue interface {
 	// Remove atomically finds and removes an item from the underlying queue using its handle.
 	Remove(handle flowcontrol.QueueItemHandle) (flowcontrol.QueueItemAccessor, error)
 
-	// Cleanup removes all items from the underlying queue that satisfy the predicate.
+	// Cleanup removes all items from the underlying queue that satisfy the predicate or that its OrderingPolicy
+	// panicked on.
 	Cleanup(predicate PredicateFunc) []flowcontrol.QueueItemAccessor
 
 	// Drain removes all items from the underlying queue.

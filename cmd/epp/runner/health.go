@@ -29,20 +29,15 @@ import (
 	"google.golang.org/grpc/status"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
-type appProtocolSupporter = engine.AppProtocolSupporter
-
 type healthServer struct {
 	logger                logr.Logger
 	engine                *engine.Engine
-	datastore             datastore.Datastore
 	isLeader              *atomic.Bool
 	leaderElectionEnabled bool
-	supporters            []appProtocolSupporter
 	readinessCheckers     []fwkplugin.ReadinessChecker
 	draining              *atomic.Bool // nil or false: not draining. Set on SIGTERM during graceful shutdown.
 }
@@ -62,8 +57,10 @@ func (s *healthServer) Check(ctx context.Context, in *healthPb.HealthCheckReques
 		return &healthPb.HealthCheckResponse{Status: healthPb.HealthCheckResponse_SERVING}, nil
 	}
 
-	isLive, protocolMatches, pluginReadinessErr := s.evaluateHealth(in.Service)
-	pluginsReady := pluginReadinessErr == nil
+	// healthErr names the one check that failed. Leadership and drain are
+	// process state and are tracked separately.
+	healthErr := s.evaluateHealth(in.Service)
+	healthy := healthErr == nil
 	// While draining (graceful shutdown), every non-liveness check reports
 	// NOT_SERVING so Kubernetes removes the EPP from the Service endpoints, while
 	// the ext_proc server keeps serving. Liveness stays SERVING to avoid a
@@ -73,8 +70,8 @@ func (s *healthServer) Check(ctx context.Context, in *healthPb.HealthCheckReques
 	// Without leader election, named liveness still excludes plugin readiness.
 	if !s.leaderElectionEnabled {
 		notServingOnDrain := draining && in.Service != LivenessCheckService
-		if !isLive || !protocolMatches || !pluginsReady || notServingOnDrain {
-			s.logger.Error(pluginReadinessErr, "gRPC health check not serving (leader election disabled)", "service", in.Service, "isLive", isLive, "protocolMatches", protocolMatches, "pluginsReady", pluginsReady, "draining", draining)
+		if !healthy || notServingOnDrain {
+			s.logger.Error(healthErr, "gRPC health check not serving (leader election disabled)", "service", in.Service, "draining", draining)
 			return &healthPb.HealthCheckResponse{Status: healthPb.HealthCheckResponse_NOT_SERVING}, nil
 		}
 		s.logger.V(logutil.TRACE).Info("gRPC health check serving (leader election disabled)", "service", in.Service)
@@ -90,26 +87,26 @@ func (s *healthServer) Check(ctx context.Context, in *healthPb.HealthCheckReques
 	switch in.Service {
 	case ReadinessCheckService:
 		checkName = "readiness"
-		isPassing = isLive && isLeader && protocolMatches && pluginsReady && !draining
+		isPassing = healthy && isLeader && !draining
 	case "": // Handle overall server health for load balancers that use an empty service name.
 		checkName = "empty service name (considered as overall health)"
 		// The overall health for a load balancer should reflect readiness to accept traffic,
 		// which is true only for the leader pod that has synced its data.
-		isPassing = isLive && isLeader && protocolMatches && pluginsReady && !draining
+		isPassing = healthy && isLeader && !draining
 	case extProcPb.ExternalProcessor_ServiceDesc.ServiceName:
 		// The main service is considered ready only on the leader.
 		checkName = "ext_proc"
-		isPassing = isLive && isLeader && protocolMatches && pluginsReady && !draining
+		isPassing = healthy && isLeader && !draining
 	default:
 		s.logger.Error(nil, "gRPC health check requested unknown service", "available-services", []string{LivenessCheckService, ReadinessCheckService, extProcPb.ExternalProcessor_ServiceDesc.ServiceName}, "requested-service", in.Service)
 		return &healthPb.HealthCheckResponse{Status: healthPb.HealthCheckResponse_SERVICE_UNKNOWN}, nil
 	}
 
 	if !isPassing {
-		if isLive && !isLeader && protocolMatches && pluginsReady && !draining {
+		if healthy && !isLeader && !draining {
 			s.logger.V(logutil.TRACE).Info(fmt.Sprintf("gRPC %s check not serving", checkName), "service", in.Service)
 		} else {
-			s.logger.Error(pluginReadinessErr, fmt.Sprintf("gRPC %s check not serving", checkName), "service", in.Service, "isLive", isLive, "isLeader", isLeader, "pluginsReady", pluginsReady)
+			s.logger.Error(healthErr, fmt.Sprintf("gRPC %s check not serving", checkName), "service", in.Service, "isLeader", isLeader, "draining", draining)
 		}
 		return &healthPb.HealthCheckResponse{Status: healthPb.HealthCheckResponse_NOT_SERVING}, nil
 	}
@@ -122,38 +119,16 @@ func isReadinessService(service string) bool {
 	return service == "" || service == ReadinessCheckService || service == extProcPb.ExternalProcessor_ServiceDesc.ServiceName
 }
 
-func (s *healthServer) evaluateHealth(service string) (isLive, protocolMatches bool, readinessErr error) {
-	if s.engine != nil {
-		if isReadinessService(service) {
-			readinessErr = s.engine.Ready()
-			if readinessErr == nil {
-				readinessErr = engine.CheckPluginReadiness(s.readinessCheckers)
-			}
-			return true, true, readinessErr
-		}
-		if err := s.engine.CheckLiveness(); err != nil {
-			return false, false, err
-		}
-		return true, true, nil
-	}
-	isLive = s.datastore.PoolHasSynced()
-	protocolMatches = s.checkProtocolSupport(isLive)
-	readinessErr = s.checkPluginReadiness(service)
-	return isLive, protocolMatches, readinessErr
-}
-
-func (s *healthServer) checkPluginReadiness(service string) error {
+// evaluateHealth returns the first failed check for service, or nil. Named
+// liveness skips the readiness checkers.
+func (s *healthServer) evaluateHealth(service string) error {
 	if !isReadinessService(service) {
-		return nil
+		return s.engine.CheckLiveness()
+	}
+	if err := s.engine.Ready(); err != nil {
+		return err
 	}
 	return engine.CheckPluginReadiness(s.readinessCheckers)
-}
-
-func (s *healthServer) checkProtocolSupport(isLive bool) bool {
-	if !isLive {
-		return true
-	}
-	return engine.CheckProtocolSupport(s.logger, s.datastore, s.supporters)
 }
 
 func (s *healthServer) List(ctx context.Context, _ *healthPb.HealthListRequest) (*healthPb.HealthListResponse, error) {

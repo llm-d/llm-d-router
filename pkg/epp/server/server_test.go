@@ -226,7 +226,9 @@ func runStreamingTest(t *testing.T, streamInRequest bool, streamingResponse bool
 		metadata.DestinationEndpointKey: fmt.Sprintf("%s:%d", podAddress, poolPort),
 		"Content-Length":                contentLength,
 	}
-	expectedResponseHeaders := map[string]string{"x-went-into-resp-headers": "true"}
+	// The EPP returns the request ID it resolved, so the client can quote the
+	// value the EPP logs and spans carry.
+	expectedResponseHeaders := map[string]string{"x-went-into-resp-headers": "true", "x-request-id": "test-request-id"}
 	expectedSchedulerHeaders := map[string]string{":method": "POST", "x-test": "body", "x-request-id": "test-request-id"}
 
 	model := fwkapix.MakeV1InferenceObjective("v1").
@@ -236,6 +238,7 @@ func runStreamingTest(t *testing.T, streamInRequest bool, streamingResponse bool
 	ctx, cancel, ds := testutils.PrepareForTestStreamingServer(t, []*apixv1.InferenceObjective{model},
 		[]*v1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: podName}}}, "test-pool1", namespace, poolPort)
 	streamingServer := handlers.NewStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{
+		Config:         engine.Config{EnableRequestIDResponseHeader: true},
 		Datastore:      ds,
 		Director:       director,
 		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),

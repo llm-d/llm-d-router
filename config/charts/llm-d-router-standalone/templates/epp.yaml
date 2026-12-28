@@ -1,20 +1,19 @@
-{{ include "llm-d-router.validations.epp" $ }}
 {{ include "llm-d-router.validations.standalone" . }}
-{{ include "llm-d-epp.config" . }}
-{{ include "llm-d-epp.deployment" . }}
-{{ include "llm-d-epp.hpa" . }}
-{{ include "llm-d-epp.latency-predictor-deployment" . }}
-{{ include "llm-d-epp.latency-predictor-service" . }}
+{{ include "llm-d-router.validations.coordinator" . }}
 {{ include "llm-d-epp.proxy-deployment" . }}
 {{ include "llm-d-epp.proxy-service" . }}
 {{ include "llm-d-epp.proxy-fallback-service" . }}
 {{ include "llm-d-epp.proxy-hpa" . }}
-{{ include "llm-d-epp.pod-disruption-budget" . }}
+{{ include "llm-d-router.coordinator" . }}
 {{ include "llm-d-epp.proxy-pod-disruption-budget" . }}
-{{ include "llm-d-router.gke" . }}
-{{ include "llm-d-epp.leader-election-rbac" . }}
-{{ include "llm-d-epp.sa-token-secret" . }}
-{{ include "llm-d-epp.service" . }}
-{{ include "llm-d-epp.service-monitor" . }}
-{{ include "llm-d-router.rbac" . }}
-{{ include "llm-d-router.inferencepool-resource" . }}
+{{- if include "llm-d-router.coordinator.roleEPPs" . | fromYamlArray }}
+---
+{{- /* The release has no EPP of its own: render the objects that llm-d-router-standalone.epp has for the proxy and all pools. */}}
+{{ include "llm-d-epp.proxy-config" . }}
+---
+{{- if ne .Values.router.inferencePool.create false }}
+{{ include "llm-d-router.inferenceobjective-resource" . }}
+{{- end }}
+{{- end }}
+---
+{{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-standalone.epp") }}

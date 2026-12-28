@@ -161,6 +161,8 @@ func TestValidRequestID(t *testing.T) {
 		{"space", "req 1", false},
 		{"underscore", "req_1", false},
 		{"punctuation", "req!1", false},
+		{"non_ascii", "r\u00e9q-1", false},
+		{"trailing_newline", "req-1\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, ValidRequestID(tc.id))

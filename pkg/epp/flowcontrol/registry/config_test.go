@@ -440,3 +440,36 @@ func TestNewConfig_DefaultNegativePriorityBand(t *testing.T) {
 		assert.Equal(t, original.DefaultNegativePriorityBand.MaxBytes, clone.DefaultNegativePriorityBand.MaxBytes)
 	})
 }
+
+func TestNewConfig_TemplatePriorityBand(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := NewConfig(newTestPriorityBandPolicyDefaults(),
+		WithTemplatePriorityBand(100),
+		WithTemplatePriorityBand(10),
+		WithTemplatePriorityBand(-10),
+		WithDefaultPriorityBand(&PriorityBandConfig{MaxRequests: 50}),
+		WithDefaultNegativePriorityBand(&PriorityBandConfig{MaxRequests: 5}),
+		WithPriorityBand(mustBand(t, 10, WithBandMaxRequests(20))),
+	)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name            string
+		priority        int
+		wantMaxRequests uint64
+	}{
+		{name: "built from the default template", priority: 100, wantMaxRequests: 50},
+		{name: "explicit band takes precedence", priority: 10, wantMaxRequests: 20},
+		{name: "negative priority uses the negative template", priority: -10, wantMaxRequests: 5},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			band, ok := cfg.PriorityBands[tc.priority]
+			require.True(t, ok, "band %d should be configured", tc.priority)
+			assert.Equal(t, tc.priority, band.Priority)
+			assert.Equal(t, tc.wantMaxRequests, band.MaxRequests)
+		})
+	}
+}

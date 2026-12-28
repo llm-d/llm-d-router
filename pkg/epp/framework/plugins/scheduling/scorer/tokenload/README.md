@@ -6,14 +6,14 @@ This plugin scores candidate endpoints based on the estimated number of in-fligh
 
 ## What it does
 
-For each scheduling cycle, the plugin reads the `InFlightLoad` attribute from each endpoint and computes a normalized score based on the endpoint's estimated tokens in flight plus the uncached tokens of the incoming request on that endpoint:
+For each scheduling cycle, the plugin reads the `InFlightLoad` and `UncachedRequestTokens` attributes from each endpoint and computes a normalized score based on the endpoint's estimated tokens in flight plus the uncached tokens of the incoming request on that endpoint:
 
 $$
 \text{score(endpoint)} = 1.0 - \min\left(1.0, \frac{\text{tokens(endpoint)}}{\text{queueThresholdTokens}}\right)
 $$
 
 So:
-- 0 tokens in flight → score `1.0`
+- 0 tokens → score `1.0`
 - `queueThresholdTokens` or more tokens → score `0.0`
 - others are linearly scaled between them
 

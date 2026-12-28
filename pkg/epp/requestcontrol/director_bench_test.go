@@ -28,8 +28,11 @@ import (
 	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 )
@@ -274,6 +277,61 @@ func BenchmarkPrepareRequest(b *testing.B) {
 					reqCtx.TargetEndpointScores = nil
 					if _, err := director.prepareRequest(ctx, reqCtx, result); err != nil {
 						b.Fatalf("prepareRequest failed: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+type benchDataProducer struct {
+	name string
+}
+
+func (p *benchDataProducer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "bench-producer", Name: p.name}
+}
+
+func (p *benchDataProducer) Produces() map[fwkplugin.DataKey]any { return nil }
+
+func (p *benchDataProducer) Produce(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	return nil
+}
+
+// BenchmarkRunDataProducers measures Director.runDataProducers across
+// sequential DataProducer chains and candidate endpoint counts.
+//
+// Run:
+//
+//	go test -run='^$' -bench=BenchmarkRunDataProducers -benchmem -count=5 \
+//	    ./pkg/epp/requestcontrol/ | tee bench.out
+//	benchstat bench.out
+func BenchmarkRunDataProducers(b *testing.B) {
+	director := &Director{}
+	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
+	ctx := log.IntoContext(b.Context(), logger)
+
+	for _, numProducers := range []int{2, 4} {
+		plugins := make([]fwkrh.DataProducer, numProducers)
+		reg := make([]fwkplugin.Plugin, numProducers)
+		for i := range numProducers {
+			p := &benchDataProducer{name: fmt.Sprintf("p%d", i)}
+			plugins[i] = p
+			reg[i] = p
+		}
+		datalayer.RegisterScopeSpecs(reg)
+
+		for _, numEndpoints := range []int{25, 100} {
+			endpoints := director.toSchedulerEndpoints(makeBenchmarkDatastoreEndpoints(numEndpoints, 0))
+			request := &fwksched.InferenceRequest{RequestID: "bench-req"}
+			request.InitializeAttributeStore()
+			missing := map[string]struct{}{}
+
+			b.Run(fmt.Sprintf("producers=%d/endpoints=%d", numProducers, numEndpoints), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := director.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, plugins, request, endpoints, missing); err != nil {
+						b.Fatalf("runDataProducers failed: %v", err)
 					}
 				}
 			})

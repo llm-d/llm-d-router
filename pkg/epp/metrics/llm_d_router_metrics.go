@@ -314,6 +314,16 @@ var (
 		[]string{"extension_point", "plugin_type", "plugin_name", "access"},
 	)
 
+	llmdPluginPanics = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "plugin_panics_total",
+			Help: metricsutil.HelpMsgWithStability("Total number of plugin panics recovered, by extension point, "+
+				"plugin type and plugin name.", compbasemetrics.ALPHA),
+		},
+		[]string{"extension_point", "plugin_type", "plugin_name"},
+	)
+
 	llmdRequestProcessingLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -434,6 +444,18 @@ var (
 		append([]string{"fairness_id", "priority", "inference_pool"}, modelLabels...),
 	)
 
+	llmdFlowControlOldestQueuedRequestAge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_oldest_queued_request_age_seconds",
+			Help: metricsutil.HelpMsgWithStability(
+				"Time since the oldest request still held in a priority band's Flow Control queues was enqueued, "+
+					"as of the most recent queue scan; 0 when the band holds none.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
 	llmdFlowControlPeerQueuedRequests = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -471,6 +493,19 @@ var (
 				"Number of Filter calls in which no candidate endpoint passed the utilization detector's limits and "+
 					"freshness check, so the filter returned its input unchanged. Includes calls made by a "+
 					"prefix-cache-aware admitter that references the detector.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
+	llmdConcurrencyDetectorFilterFailOpenTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "concurrency_detector_filter_fail_open_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Number of Filter calls in which no candidate endpoint passed the concurrency detector's limits, "+
+					"so the filter returned all candidates. Includes calls made by a prefix-cache-aware admitter "+
+					"that references the detector.",
 				compbasemetrics.ALPHA),
 		},
 		[]string{"detector"},
@@ -528,8 +563,8 @@ var (
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "flow_control_pool_capacity_requests",
 			Help: metricsutil.HelpMsgWithStability(
-				"Live intake request capacity of the pool, as of the most recent dispatch cycle: the sum of each "+
-					"endpoint's resolved request capacity, bucketed by the capacity_source label. 'override' is a "+
+				"Live intake request capacity of the pool, sampled at startup and on each dispatch tick. Each "+
+					"series sums endpoint request capacities by capacity_source. 'override' is a "+
 					"matched endpointOverrides entry, 'engine' is the serving engine's own limit (--max-num-seqs), "+
 					"'config' is the detector's explicitly configured pool-level value, and 'default' is the "+
 					"detector's built-in default. A nonzero 'config' or 'default' series means some endpoints "+
@@ -545,8 +580,8 @@ var (
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "flow_control_pool_capacity_tokens",
 			Help: metricsutil.HelpMsgWithStability(
-				"Live intake token capacity of the pool, as of the most recent dispatch cycle: the sum of each "+
-					"endpoint's resolved token capacity, bucketed by the capacity_source label. 'override' is a "+
+				"Live intake token capacity of the pool, sampled at startup and on each dispatch tick. Each "+
+					"series sums endpoint token capacities by capacity_source. 'override' is a "+
 					"matched endpointOverrides entry, 'config' is the detector's explicitly configured pool-level "+
 					"value, and 'default' is the detector's built-in default. The token limit never resolves from "+
 					"the engine, so the 'engine' series is always zero. A nonzero 'config' or 'default' series "+
@@ -555,6 +590,45 @@ var (
 				compbasemetrics.ALPHA),
 		},
 		[]string{"inference_pool", "capacity_source"},
+	)
+
+	llmdFlowControlEffectiveRequestBudget = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_effective_request_budget",
+			Help: metricsutil.HelpMsgWithStability(
+				"Per-endpoint request capacity this EPP replica enforces when a concurrency-detector has "+
+					"dynamicBudget enabled: ceil(maxConcurrency / budget_replicas * budgetOversubscription). "+
+					"Labeled by the detector plugin name.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
+	llmdFlowControlBudgetReplicas = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_budget_replicas",
+			Help: metricsutil.HelpMsgWithStability(
+				"EPP replica count a concurrency-detector with dynamicBudget enabled divides maxConcurrency by, "+
+					"this replica included. Labeled by the detector plugin name.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
+	llmdFlowControlLocalInflightRequests = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_local_inflight_requests",
+			Help: metricsutil.HelpMsgWithStability(
+				"Requests in flight from this EPP replica on the endpoints a concurrency-detector with dynamicBudget "+
+					"enabled evaluated, as of its most recent evaluation, excluding peer replicas. Labeled by the "+
+					"detector plugin name and by the pipeline stage ('prefill' or 'decode') whose endpoints were "+
+					"evaluated; the stage label is empty when the detector is evaluated without stage partitioning.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector", "stage"},
 	)
 
 	llmdFlowControlCapacityUtilizationRequests = prometheus.NewGaugeVec(

@@ -73,9 +73,6 @@ not acquire the publisher mutex.
 controls how long the stored value is retained. Redis connection, read, and
 write timeouts use the client library's defaults and have no plugin parameters.
 
-The `v1alpha1` field names are listed in the
-[configuration API migration guide](../../../../../../../docs/architecture.md#api-versions).
-
 ### Redis requirements
 
 TLS and Redis ACL usernames are not supported. Connections use unencrypted TCP.
@@ -100,11 +97,19 @@ its last write, and the next refresh drops it from the aggregate. `Get` reads
 the cache without accessing Redis and combines it with the contributor's live
 local value. If no peer value is available, `Get` returns the local value.
 
+For an `OwnershipSingleOwner` key, an EPP without a local value for an endpoint
+removes its own field from the hash and only reads the others.
+
 The syncer also reports the number of live replicas, this one included, as the
-largest field count among the hashes it read within `stateTTL`. The count
-changes only on a successful `Set` or `SetBatch`, so while Redis is unreachable
-the last count is kept. `concurrency-detector` divides its request capacity by
-it when `dynamicBudget` is set.
+largest live-field count among the hashes it read within `stateTTL`, except
+those of `OwnershipSingleOwner` keys, where one replica has a field. A peer that
+has published a `draining:` marker is not counted: on SIGTERM the runner calls
+`StartDrain` on plugins that implement `Drainer`, and the syncer then writes that
+marker on each publication while continuing to publish its value fields so peers
+still see in-flight load finish. The count changes only on a successful `Set` or
+`SetBatch`, so while Redis is unreachable the last count is kept.
+`concurrency-detector` divides its request capacity by it when `dynamicBudget` is
+set.
 
 Request-level coordination uses separate string keys and `SET NX GET` so the
 first value stored for a request is selected atomically across EPP replicas.

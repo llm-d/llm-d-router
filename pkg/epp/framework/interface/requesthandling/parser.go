@@ -97,6 +97,17 @@ type PriorityRewriter interface {
 	RewritePriority(ctx PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error)
 }
 
+// DataParallelRankRewriter is implemented by parsers of a wire format whose
+// model server reads the data-parallel rank from the request body rather than
+// from the x-data-parallel-rank header.
+type DataParallelRankRewriter interface {
+	// RewriteDataParallelRank removes any rank field and writes rank, the rank
+	// of the endpoint the scheduler picked, into the payload. Taking and
+	// returning a MarshalablePayload guarantees the result is repackageable. The
+	// returned bool reports whether the payload was changed.
+	RewriteDataParallelRank(payload fwkrequest.MarshalablePayload, rank int) (fwkrequest.MarshalablePayload, bool, error)
+}
+
 // TransferFieldsDropper is implemented by parsers of a wire format that names
 // the peer of a KV or encoder transfer in fields that are not part of a JSON
 // payload map.

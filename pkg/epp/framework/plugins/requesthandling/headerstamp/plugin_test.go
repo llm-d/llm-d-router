@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -202,6 +203,7 @@ func TestFactory_RejectsEPPOwnedHeaderNames(t *testing.T) {
 	}{
 		{name: "system-owned header stripped on the way out", headerName: "x-llm-d-inference-objective"},
 		{name: "internal routing header", headerName: "x-llm-d-prefiller-host-port"},
+		{name: "sglang_override_header", headerName: reqcommon.SGLangOverrideRoutedDPRankHeaderKey},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

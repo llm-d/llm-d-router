@@ -19,7 +19,9 @@ package preciseprefixcache
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -28,10 +30,13 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"k8s.io/apimachinery/pkg/labels"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
@@ -257,6 +262,64 @@ func TestProducer_EnsureSubscriber_IPv6BracketsEndpoint(t *testing.T) {
 
 	assert.Equal(t, []string{"tcp://[fd00::1]:5557"}, subscribers.endpoints)
 	assert.Equal(t, []string{"fd00::1:8080"}, subscribers.sourceEndpoints)
+}
+
+type blockingServerInfo struct {
+	apiv1.UnimplementedSglangServiceServer
+	requests chan context.Context
+}
+
+func (s *blockingServerInfo) GetServerInfo(
+	ctx context.Context, _ *apiv1.GetServerInfoRequest,
+) (*apiv1.GetServerInfoResponse, error) {
+	s.requests <- ctx
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestProducer_ExtractCancelsGRPCLookupOnDelete(t *testing.T) {
+	server := &blockingServerInfo{requests: make(chan context.Context, 1)}
+	addr := grpctest.StartGRPCServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterSglangServiceServer(gs, server)
+	})
+	host, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	grpcPort, err := strconv.Atoi(port)
+	require.NoError(t, err)
+
+	p := newExtractorProducer(t, true)
+	p.subscriberCtx = t.Context()
+	p.kvEventsConfig.PodDiscoveryConfig.GrpcBasePort = grpcPort - 1
+	defer p.subscribersManager.Shutdown(t.Context())
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:        k8stypes.NamespacedName{Name: "pod-rank-1"},
+		Address:   host,
+		RankIndex: 1,
+	}, nil)
+	queryCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, p.Extract(queryCtx, fwkdl.EndpointEvent{
+		Type: fwkdl.EventAddOrUpdate, Endpoint: ep,
+	}))
+
+	var requestCtx context.Context
+	select {
+	case requestCtx = <-server.requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("GetServerInfo did not start")
+	}
+	require.NoError(t, requestCtx.Err())
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{
+		Type: fwkdl.EventDelete, Endpoint: ep,
+	}))
+	select {
+	case <-requestCtx.Done():
+		require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("removing the endpoint did not cancel GetServerInfo")
+	}
+	ids, _ := p.subscribersManager.GetActiveSubscribers()
+	require.Empty(t, ids)
 }
 
 // RankIndex=0 must dial the base SocketPort unchanged.

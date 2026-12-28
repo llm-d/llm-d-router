@@ -256,10 +256,19 @@ func TestStripInternalHeaders(t *testing.T) {
 		"X-Llm-D-Trusted-Caller-Auth":            {"v1=1764878400.deadbeef"},
 		"X-Request-Id":                           {"abc-123"},
 	}
+	for _, name := range reqcommon.SGLangOverrideHeaderKeys {
+		headers.Set(name, "client-value")
+	}
+	headers.Set(reqcommon.MMPlaceholderSpansHeaderKey, "0:4096:image:9f2c")
+	headers.Set(reqcommon.HeaderEnvoyUpstreamServiceTime, "12")
 
 	StripInternalHeaders(headers)
+	if n := testing.AllocsPerRun(10, func() { StripInternalHeaders(headers) }); n != 0 {
+		t.Fatalf("StripInternalHeaders makes %v allocations", n)
+	}
 
-	for _, name := range []string{routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey, reqcommon.TrustedCallerAuthHeaderKey} {
+	stripped := append([]string{routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey, reqcommon.TrustedCallerAuthHeaderKey, reqcommon.MMPlaceholderSpansHeaderKey, reqcommon.HeaderEnvoyUpstreamServiceTime}, reqcommon.SGLangOverrideHeaderKeys...)
+	for _, name := range stripped {
 		if headers.Get(name) != "" {
 			t.Fatalf("%s should be stripped: %v", name, headers)
 		}

@@ -64,7 +64,7 @@ func TestFullPipeline_AllConnectorCombinations(t *testing.T) {
 			defer renderServer.Close()
 
 			var mu sync.Mutex
-			var capturedPrefillBody map[string]any
+			var capturedPrefillBody, capturedDecodeBody map[string]any
 
 			gatewayServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
@@ -98,6 +98,12 @@ func TestFullPipeline_AllConnectorCombinations(t *testing.T) {
 						},
 					})
 				case gateway.PhaseDecode:
+					body, _ := io.ReadAll(r.Body)
+					var parsed map[string]any
+					_ = json.Unmarshal(body, &parsed)
+					mu.Lock()
+					capturedDecodeBody = parsed
+					mu.Unlock()
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"choices": []map[string]any{
 							{"message": map[string]any{"role": "assistant", "content": "Hello!"}},
@@ -116,7 +122,7 @@ func TestFullPipeline_AllConnectorCombinations(t *testing.T) {
 				{Type: "render", Params: map[string]any{"endpoint": reqcommon.PathChatCompletions + "/render"}},
 				{Type: "encode", Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, steps.ParamECConnector: tc.ecConnector}},
 				{Type: "prefill", Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, steps.ParamKVConnector: tc.kvConnector, steps.ParamECConnector: tc.ecConnector}},
-				{Type: "decode", Params: map[string]any{steps.ParamKVConnector: tc.kvConnector}},
+				{Type: "decode", Params: map[string]any{steps.ParamKVConnector: tc.kvConnector, steps.ParamECConnector: tc.ecConnector}},
 			}
 
 			pipelineSteps := make([]pipeline.Step, 0, len(stepConfigs))
@@ -174,9 +180,13 @@ func TestFullPipeline_AllConnectorCombinations(t *testing.T) {
 
 			mu.Lock()
 			captured := capturedPrefillBody
+			decodeCaptured := capturedDecodeBody
 			mu.Unlock()
 			if captured == nil {
 				t.Fatal("prefill was not called")
+			}
+			if decodeCaptured == nil {
+				t.Fatal("decode was not called")
 			}
 			// Generate format carries transfer params at the top level of the body.
 			_, hasEC := captured["ec_transfer_params"]
@@ -185,6 +195,9 @@ func TestFullPipeline_AllConnectorCombinations(t *testing.T) {
 			}
 			if !tc.wantECInPrefill && hasEC {
 				t.Error("unexpected top-level ec_transfer_params in prefill body")
+			}
+			if _, decodeHasEC := decodeCaptured[reqcommon.FieldECTransferParams]; decodeHasEC {
+				t.Errorf("unexpected ec_transfer_params in E->P->D decode body: %v", decodeCaptured[reqcommon.FieldECTransferParams])
 			}
 		})
 	}
@@ -923,4 +936,125 @@ func encodeImagePart(t *testing.T, body map[string]any) map[string]any {
 		t.Fatalf("encode body content part is not an object: %v", content[0])
 	}
 	return part
+}
+
+func TestEncodeDecodePipeline_ECTransferParams(t *testing.T) {
+	cases := []struct {
+		name        string
+		ecConnector string
+		wantEC      bool
+	}{
+		{name: "ec_nixl", ecConnector: ec.NIXL, wantEC: true},
+		{name: "ec_shared_storage", ecConnector: ec.SharedStorage, wantEC: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			renderServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_ids": []int{1, 32000, 32000, 2345},
+					"features": map[string]any{
+						"mm_hashes":       map[reqcommon.Modality][]string{reqcommon.ModalityImage: {"vllm-hash-img0"}},
+						"mm_placeholders": map[reqcommon.Modality][]any{reqcommon.ModalityImage: {map[string]any{"offset": 1, "length": 2}}},
+						"kwargs_data":     map[reqcommon.Modality][]string{reqcommon.ModalityImage: {"dGVuc29yLWRhdGE="}},
+					},
+				})
+			}))
+			defer renderServer.Close()
+
+			var mu sync.Mutex
+			var decodeBody map[string]any
+			gatewayServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read gateway body: %v", err)
+					http.Error(w, "read failed", http.StatusInternalServerError)
+					return
+				}
+				switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+				case gateway.PhaseEncode:
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						reqcommon.FieldECTransferParams: map[string]any{
+							"vllm-hash-img0": map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)},
+						},
+					})
+				case gateway.PhaseDecode:
+					var parsed map[string]any
+					if err := json.Unmarshal(raw, &parsed); err != nil {
+						t.Errorf("unmarshal decode body: %v", err)
+						http.Error(w, "bad json", http.StatusBadRequest)
+						return
+					}
+					mu.Lock()
+					decodeBody = parsed
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []map[string]any{
+							{"message": map[string]any{"role": "assistant", "content": "Hello!"}},
+						},
+					})
+				default:
+					http.Error(w, "unexpected phase", http.StatusNotFound)
+				}
+			}))
+			defer gatewayServer.Close()
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gatewayServer.URL, MaxIdleConnsPerHost: 10})
+			stepConfigs := []config.StepConfig{
+				{Type: "replace-media-urls", Params: map[string]any{"download_timeout": "5s"}},
+				{Type: "render", Params: map[string]any{"endpoint": reqcommon.PathChatCompletions + "/render"}},
+				{Type: "encode", Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatPassthrough, steps.ParamECConnector: tc.ecConnector}},
+				{Type: "decode", Params: map[string]any{steps.ParamKVConnector: kv.None, steps.ParamECConnector: tc.ecConnector}},
+			}
+
+			pipelineSteps := make([]pipeline.Step, 0, len(stepConfigs))
+			for _, sc := range stepConfigs {
+				step, err := pipeline.Build(sc.Type, gwClient, sc.Params)
+				require.NoError(t, err)
+				if ra, ok := step.(renderAware); ok {
+					ra.SetServiceAddress(renderServer.URL)
+				}
+				pipelineSteps = append(pipelineSteps, step)
+			}
+
+			requestBody := `{
+				"model": "test-model", "stream": false,
+				"messages": [{"role": "user", "content": [
+					{"type": "text", "text": "What is in this image?"},
+					{"type": "image_url", "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZS1kYXRh"}}
+				]}]
+			}`
+			rec := httptest.NewRecorder()
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "test-ed-" + tc.ecConnector,
+				OriginalPath:     reqcommon.PathChatCompletions,
+				OriginalBody:     []byte(requestBody),
+				Model:            "test-model",
+				KVTransferParams: make(map[string]any),
+				ResponseWriter:   rec,
+			}
+			require.NoError(t, json.Unmarshal([]byte(requestBody), &reqCtx.Body))
+
+			require.NoError(t, pipeline.New(pipelineSteps).Execute(t.Context(), reqCtx))
+			require.Contains(t, rec.Body.String(), "Hello!")
+
+			mu.Lock()
+			captured := decodeBody
+			mu.Unlock()
+			require.NotNil(t, captured)
+
+			_, hasEC := captured[reqcommon.FieldECTransferParams]
+			require.Equal(t, tc.wantEC, hasEC)
+			if tc.wantEC {
+				wantEC := map[string]any{
+					"vllm-hash-img0": map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)},
+				}
+				require.Equal(t, wantEC, captured[reqcommon.FieldECTransferParams])
+			}
+			msgs := captured[reqcommon.FieldMessages].([]any)
+			content := msgs[0].(map[string]any)[reqcommon.FieldContent].([]any)
+			imgPart := content[1].(map[string]any)
+			require.Equal(t, "vllm-hash-img0", imgPart[reqcommon.FieldUUID])
+		})
+	}
 }

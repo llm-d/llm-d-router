@@ -112,6 +112,14 @@ var transferParams = []string{
 	FieldDisaggPrefillDPRank,
 }
 
+var SGLangOverrideHeaderKeys = []string{
+	SGLangOverrideBootstrapHostHeaderKey,
+	SGLangOverrideBootstrapPortHeaderKey,
+	SGLangOverrideBootstrapRoomHeaderKey,
+	SGLangOverrideRoutedDPRankHeaderKey,
+	SGLangOverrideDisaggPrefillDPRankHeaderKey,
+}
+
 // nestedTransferParams lists router-owned keys inside nested vLLM extra-arg
 // maps. The vLLM engine reads kv_transfer_params, ec_transfer_params, and
 // kv_cache_report_mode from SamplingParams.extra_args. A client writes that
