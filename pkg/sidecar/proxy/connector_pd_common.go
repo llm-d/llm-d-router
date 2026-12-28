@@ -34,6 +34,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
 const (
@@ -213,9 +214,12 @@ func (s *Server) runConcurrentPD(
 			}
 		}()
 		// HTTP success needs only its status unless cache counts must be read
-		// from the prefill usage block. The gRPC path also inspects the finish
-		// frame and trailers.
-		pw := &bufferedResponseWriter{discardSuccess: !isGRPCRequest(prefillReq) && !reportPrefillCachedTokens}
+		// from the prefill usage block or SGLang can report an error in the stream.
+		// The gRPC path also inspects the finish frame and trailers.
+		pw := &bufferedResponseWriter{
+			discardSuccess:  !isGRPCRequest(prefillReq) && !reportPrefillCachedTokens,
+			keepStreamError: streaming && connector == constants.KVConnectorSGLang,
+		}
 		// A prefill timeout also fails decode, which otherwise waits for this
 		// prefill's KV until the engine's own KV-wait timeout.
 		prefillTimedOut, prefillErr := s.servePrefillAttempt(prefillHandler, pw, prefillReq, func(*http.Request) {})
@@ -450,6 +454,9 @@ type prefillFailedError struct {
 }
 
 func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedResponseWriter, prefillErr error) (bool, *bufferedResponseWriter) {
+	if pw.streamFailed {
+		return true, pw
+	}
 	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
 		log.FromContext(prefillReq.Context()).Error(prefillErr, "concurrent-dispatch prefill response rejected")
 		synth := &bufferedResponseWriter{}

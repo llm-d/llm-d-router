@@ -19,6 +19,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"slices"
@@ -41,6 +42,10 @@ type bufferedResponseWriter struct {
 	bodyLimit      int
 	overflowed     bool
 	discardSuccess bool
+	// keepStreamError makes discardSuccess keep a successful event stream from
+	// the event that reports an SGLang error on, and set streamFailed.
+	keepStreamError bool
+	streamFailed    bool
 }
 
 func (w *bufferedResponseWriter) Header() http.Header {
@@ -58,6 +63,9 @@ func (w *bufferedResponseWriter) Write(b []byte) (int, error) {
 		return 0, errPrefillResponseTooLarge
 	}
 	if w.discardSuccess && !isHTTPError(w.statusCode) {
+		if w.keepStreamError && reqcommon.IsEventStream(w.Header().Get(reqcommon.HeaderContentType)) {
+			w.scanStreamError(b)
+		}
 		return len(b), nil
 	}
 	if w.bodyLimit > 0 && len(b) > w.bodyLimit-w.buffer.Len() {
@@ -80,6 +88,53 @@ func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
 		w.overflowed = true
 		w.buffer = bytes.Buffer{}
 	}
+}
+
+// scanStreamError drops each complete event in the stream until one reports an
+// error. The buffer holds at most one unfinished event before that, and an event
+// over MaxPrefillResponseBytes is dropped unread.
+func (w *bufferedResponseWriter) scanStreamError(b []byte) {
+	if w.buffer.Len()+len(b) > reqcommon.MaxPrefillResponseBytes {
+		if !w.streamFailed {
+			w.buffer = bytes.Buffer{}
+		}
+		return
+	}
+	// An event can end between two writes.
+	searched := max(w.buffer.Len()-1, 0)
+	w.buffer.Write(b)
+	for !w.streamFailed {
+		i := bytes.Index(w.buffer.Bytes()[searched:], []byte("\n\n"))
+		if i < 0 {
+			break
+		}
+		end := searched + i + len("\n\n")
+		if w.streamFailed = sglangEventFailed(w.buffer.Bytes()[:end]); !w.streamFailed {
+			w.buffer.Next(end)
+			w.headers.Del("Content-Length")
+		}
+		searched = 0
+	}
+}
+
+// sglangEventFailed reports whether an SGLang stream event ends the request in
+// an error. An event with an index ends one item of a batch, and the others
+// still stream to the end.
+func sglangEventFailed(event []byte) bool {
+	if reqcommon.SGLangGenerateAbortStatus(event) != 0 {
+		return true
+	}
+	for line := range bytes.Lines(event) {
+		payload, ok := reqcommon.SSEDataPayload(bytes.TrimRight(line, "\r\n"))
+		if !ok || reqcommon.SSEPayloadErrorStatus(payload) == 0 {
+			continue
+		}
+		var item struct {
+			Index *int `json:"index"`
+		}
+		return json.Unmarshal(payload, &item) != nil || item.Index == nil
+	}
+	return false
 }
 
 // bodyBytes returns the buffered body without copying.
