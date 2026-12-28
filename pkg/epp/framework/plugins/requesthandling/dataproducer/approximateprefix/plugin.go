@@ -125,9 +125,9 @@ type dataProducer struct {
 // unchanged. importMu is held for a whole import of this endpoint.
 type mergedKeySet struct {
 	importMu sync.Mutex
-	imported promptSet // guarded by importMu
+	imported promptSet
 
-	mu         sync.Mutex // guards digest and haveDigest
+	mu         sync.Mutex
 	digest     uint64
 	haveDigest bool
 }
