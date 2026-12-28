@@ -794,7 +794,7 @@ var _ = Describe("Chunked Decode", func() {
 			defer ti.stop()
 
 			resp := doPost(ti.addr,
-				`{"messages":[{"role":"user","content":"Hi"}],"max_tokens":10,"stream":true}`)
+				`{"messages":[{"role":"user","content":"Hi"}],"max_tokens":10,"stream":true,"stream_options":{"include_usage":true}}`)
 			Expect(resp.StatusCode).To(Equal(http.StatusOK))
 			Expect(resp.Header.Get("Content-Type")).To(Equal("text/event-stream"))
 
