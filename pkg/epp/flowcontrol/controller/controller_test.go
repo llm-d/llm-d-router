@@ -2103,7 +2103,7 @@ func TestNewFlowController_GivesDeploymentDemandToAConsumingDetector(t *testing.
 		return detector
 	}
 
-	t.Run("with a syncer", func(t *testing.T) {
+	t.Run("with_a_syncer", func(t *testing.T) {
 		t.Parallel()
 		detector := newDetector(t, CrossReplicaConfig{
 			Syncer: &setRecordingSyncer{sets: make(chan string, 1)}, SyncInterval: time.Millisecond, Scope: "ns/prefill"})
@@ -2114,7 +2114,7 @@ func TestNewFlowController_GivesDeploymentDemandToAConsumingDetector(t *testing.
 			return ok && waiting == 0
 		}, time.Second, time.Millisecond, "the publisher refreshes the view")
 	})
-	t.Run("without a syncer", func(t *testing.T) {
+	t.Run("without_a_syncer", func(t *testing.T) {
 		t.Parallel()
 		require.Empty(t, newDetector(t, CrossReplicaConfig{Scope: "ns/prefill"}).got)
 	})

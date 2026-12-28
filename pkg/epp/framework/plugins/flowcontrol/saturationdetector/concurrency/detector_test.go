@@ -164,21 +164,21 @@ func TestConcurrencyDetectorFactory(t *testing.T) {
 			wantError:  true,
 		},
 		{
-			name:       "queued requests of another deployment",
+			name:       "queued_requests_of_another_deployment",
 			configJSON: []byte(`{"countQueuedRequestsOf": "ns/decode"}`),
 		},
 		{
-			name:       "queued requests of a deployment without a namespace",
+			name:       "queued_requests_of_a_deployment_without_a_namespace",
 			configJSON: []byte(`{"countQueuedRequestsOf": "decode"}`),
 			wantError:  true,
 		},
 		{
-			name:       "queued requests rejected in tokens mode",
+			name:       "queued_requests_rejected_in_tokens_mode",
 			configJSON: []byte(`{"concurrencyMode": "tokens", "countQueuedRequestsOf": "ns/decode"}`),
 			wantError:  true,
 		},
 		{
-			name:       "queued requests rejected with a dynamic budget",
+			name:       "queued_requests_rejected_with_a_dynamic_budget",
 			configJSON: []byte(`{"dynamicBudget": true, "countQueuedRequestsOf": "ns/decode"}`),
 			wantError:  true,
 		},
@@ -613,7 +613,8 @@ func TestDetector_CountQueuedRequestsOf(t *testing.T) {
 			reg := newLocalRegistry()
 			reg.update(fullEndpointName("decode-0"), func(l *attrconcurrency.InFlightLoad) { l.Requests = 2 })
 			d.ReserveDispatch("pending")
-			d.SetDeploymentDemand("ns/decode", tc.demand)
+			d.SetDeploymentDemand("ns/decode", fakeDeployment{waiting: 1, current: true})
+			d.SetDeploymentDemand("ns/decode", tc.demand) // replaces the first one, nil clears it
 			require.InDelta(t, tc.want, d.Saturation(t.Context(), []datalayer.Endpoint{newFakeEndpoint(reg, "decode-0")}), 1e-6)
 		})
 	}
