@@ -630,12 +630,15 @@ func terminalStreamItem(index uint32, prompt uint32, completion uint64, cached u
 	}}}
 }
 
-func scanOversized(parser *SGLangGRPCParser, payload []byte) *fwkrh.ParsedResponse {
+func scanOversized(t *testing.T, parser *SGLangGRPCParser, payload []byte) *fwkrh.ParsedResponse {
 	scanner := parser.NewOversizedGRPCUsageScanner()
 	half := len(payload) / 2
 	scanner.Feed(payload[:half])
 	scanner.Feed(payload[half:])
-	return scanner.Finish()
+	body := scanner.AppendUsageFrame(nil)
+	result, err := parser.ParseResponse(t.Context(), body, nil, false)
+	require.NoError(t, err)
+	return result
 }
 
 func TestSGLangGRPCParser_OversizedUsageScannerMatchesParseResponse(t *testing.T) {
@@ -678,6 +681,16 @@ func TestSGLangGRPCParser_OversizedUsageScannerMatchesParseResponse(t *testing.T
 			want: &fwkrh.ParsedResponse{StreamedEvents: 1},
 		},
 		{
+			name: "prompt_only",
+			item: terminalStreamItem(0, 7132, 0, 12),
+			want: &fwkrh.ParsedResponse{StreamedEvents: 1, Usage: &fwkrequest.Usage{PromptTokens: 7132, TotalTokens: 7132, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 12}}},
+		},
+		{
+			name: "completion_only",
+			item: terminalStreamItem(1, 0, 4, 0),
+			want: &fwkrh.ParsedResponse{StreamedEvents: 1, Usage: &fwkrequest.Usage{CompletionTokens: 4, TotalTokens: 4, PromptTokenDetails: &fwkrequest.PromptTokenDetails{}}, SampleCompletionTokens: map[int]int{1: 4}},
+		},
+		{
 			name: "terminal_frame_without_counts",
 			item: terminalStreamItem(0, 0, 0, 0),
 			want: &fwkrh.ParsedResponse{StreamedEvents: 1},
@@ -690,7 +703,7 @@ func TestSGLangGRPCParser_OversizedUsageScannerMatchesParseResponse(t *testing.T
 			parsed, err := parser.ParseResponse(t.Context(), framed, nil, false)
 			require.NoError(t, err)
 			require.Empty(t, cmp.Diff(tc.want, parsed))
-			require.Empty(t, cmp.Diff(tc.want, scanOversized(parser, framed[grpcframe.HeaderLen:])))
+			require.Empty(t, cmp.Diff(tc.want, scanOversized(t, parser, framed[grpcframe.HeaderLen:])))
 		})
 	}
 }
@@ -704,9 +717,9 @@ func TestSGLangGRPCParser_OversizedUsageScannerReturnsNilWithoutFrame(t *testing
 	parsed, err := parser.ParseResponse(t.Context(), errorItem, nil, true)
 	require.NoError(t, err)
 	require.Equal(t, &fwkrh.ParsedResponse{}, parsed)
-	require.Nil(t, scanOversized(parser, errorItem[grpcframe.HeaderLen:]))
+	require.Nil(t, scanOversized(t, parser, errorItem[grpcframe.HeaderLen:]))
 
-	require.Nil(t, scanOversized(parser, nil))
+	require.Nil(t, scanOversized(t, parser, nil))
 }
 
 func TestSGLangGRPCParser_OversizedUsageScannerReturnsNilOnInvalidWire(t *testing.T) {
@@ -724,7 +737,7 @@ func TestSGLangGRPCParser_OversizedUsageScannerReturnsNilOnInvalidWire(t *testin
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Nil(t, scanOversized(parser, tc.payload))
+			require.Nil(t, scanOversized(t, parser, tc.payload))
 		})
 	}
 }

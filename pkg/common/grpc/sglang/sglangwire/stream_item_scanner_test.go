@@ -455,6 +455,16 @@ func TestStreamItemScannerSkipsDeclaredLengthWithoutAllocating(t *testing.T) {
 	require.ErrorIs(t, err, ErrMalformed)
 }
 
+func TestStreamItemScannerRejectsNestedLengthOnRead(t *testing.T) {
+	scanner := NewStreamItemScanner()
+	scanner.Feed(wireBytes(itemFrame, wireBytes(respMetaInfo)))
+	require.False(t, scanner.dead)
+
+	tag := protowire.AppendTag(nil, respMetaInfo, protowire.BytesType)
+	scanner.Feed(wireBytes(itemFrame, protowire.AppendVarint(tag, 1)))
+	require.True(t, scanner.dead)
+}
+
 func TestStreamItemScannerRejectsInvalidWire(t *testing.T) {
 	overflow := append(bytes.Repeat([]byte{0xff}, 9), 0x02)
 	tests := []struct {
@@ -688,5 +698,19 @@ func TestStreamItemScannerLargeErrorItem(t *testing.T) {
 		got, err := scanInChunks(payload, size)
 		require.NoError(t, err, "chunk size %d", size)
 		require.Equal(t, StreamItem{IsError: true}, got, "chunk size %d", size)
+	}
+}
+
+func BenchmarkStreamItemScanner(b *testing.B) {
+	item := fullTerminalItem()
+	item.GetFrame().MetaInfo.InputTopLogprobs = topLogprobRows(7132, 40)
+	payload, err := proto.Marshal(item)
+	require.NoError(b, err)
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := scanInChunks(payload, 64<<10); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -17,11 +17,12 @@ limitations under the License.
 package engine
 
 import (
+	"bytes"
 	"context"
 	"maps"
+	"runtime"
 	"strings"
 	"testing"
-	"unsafe"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
@@ -48,11 +49,13 @@ const (
 
 type recordingSGLangParser struct {
 	*sglanggrpc.SGLangGRPCParser
+	sizes   []int
 	parsed  []*fwkrh.ParsedResponse
 	samples []map[int]int
 }
 
 func (p *recordingSGLangParser) ParseResponse(ctx context.Context, body []byte, headers map[string]string, endOfStream bool) (*fwkrh.ParsedResponse, error) {
+	p.sizes = append(p.sizes, len(body))
 	res, err := p.SGLangGRPCParser.ParseResponse(ctx, body, headers, endOfStream)
 	if res != nil {
 		p.parsed = append(p.parsed, res)
@@ -172,11 +175,7 @@ func oversizedErrorFrame(t *testing.T) []byte {
 }
 
 func joinFrames(frames ...[]byte) []byte {
-	var out []byte
-	for _, frame := range frames {
-		out = append(out, frame...)
-	}
-	return out
+	return bytes.Join(frames, nil)
 }
 
 func splitEvery(b []byte, size int) [][]byte {
@@ -216,13 +215,25 @@ func salvagedUsage(completion int) fwkrequest.Usage {
 
 func requireGRPCSalvageIdle(t *testing.T, s *Session) {
 	t.Helper()
-	require.Nil(t, s.grpcSalvage)
-	require.Zero(t, s.grpcFrameSkipRemaining)
+	require.Nil(t, s.grpcSkip)
 	require.Empty(t, s.grpcFrameCarry)
 }
 
 func TestSessionFitsAllocatorSizeClass(t *testing.T) {
-	require.LessOrEqual(t, unsafe.Sizeof(Session{}), uintptr(1024))
+	result := testing.Benchmark(BenchmarkNewSession)
+	require.Equal(t, int64(1), result.AllocsPerOp())
+	require.LessOrEqual(t, result.AllocedBytesPerOp(), int64(1024))
+}
+
+func BenchmarkNewSession(b *testing.B) {
+	deps := &SessionDeps{}
+	ctx := b.Context()
+	b.ReportAllocs()
+	var session *Session
+	for b.Loop() {
+		session = newSession(ctx, deps)
+	}
+	runtime.KeepAlive(session)
 }
 
 func TestHandleResponseBody_SalvagesOversizedGRPCFrame(t *testing.T) {
@@ -257,8 +268,9 @@ func TestHandleResponseBody_KeepsScannerAcrossChunks(t *testing.T) {
 	s := newSGLangGRPCSession(true)
 
 	s.handleResponseBody(t.Context(), frame[:1<<20], false)
-	require.NotNil(t, s.grpcSalvage)
-	require.Equal(t, uint64(len(frame)-1<<20), s.grpcFrameSkipRemaining)
+	require.NotNil(t, s.grpcSkip)
+	require.NotNil(t, s.grpcSkip.scanner)
+	require.Equal(t, uint64(len(frame)-1<<20), s.grpcSkip.remaining)
 	require.Empty(t, s.grpcFrameCarry)
 	require.Equal(t, fwkrequest.Usage{}, s.Usage)
 
@@ -276,7 +288,7 @@ func TestHandleResponseBody_SalvagesOversizedGRPCFrameWithoutStreaming(t *testin
 		out, _ := s.OnResponseBodyChunk(t.Context(), frame[:1<<20], false)
 		require.Nil(t, out)
 		out, _ = s.OnResponseBodyChunk(t.Context(), frame[1<<20:], true)
-		require.Len(t, out, len(frame))
+		require.True(t, bytes.Equal(frame, out))
 		require.Equal(t, salvagedUsage(64), s.Usage)
 		require.Equal(t, 1, s.StreamedEvents)
 		requireGRPCSalvageIdle(t, s)
@@ -297,33 +309,60 @@ func TestHandleResponseBody_MergesSalvagedGRPCSamples(t *testing.T) {
 	oversizedFirst := oversizedTerminalFrame(t, 0, 32)
 	smallSecond := smallTerminalFrame(t, 1, 5)
 	everyFrameOversized := joinFrames(oversizedFirst, oversizedSecond)
+	normalMeta := terminalMetaInfo(5)
+	normalMeta.PromptTokens, normalMeta.CachedTokens = 19, 3
+	normal := marshalFrame(t, responseItem(&sglangapiv1.GenerateResponse{MetaInfo: normalMeta}))
+	completionOnly := marshalFrame(t, responseItem(&sglangapiv1.GenerateResponse{MetaInfo: &sglangapiv1.GenerateMetaInfo{CompletionTokens: 7, FinishReason: stopFinishReason()}}))
+	normalLast := joinFrames(oversizedFirst, normal)
+	oversizedLast := joinFrames(normal, oversizedFirst)
+	lastUsage := fwkrequest.Usage{PromptTokens: 19, CompletionTokens: 5, TotalTokens: 24, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 3}}
 	tests := []struct {
-		name           string
-		parts          [][]byte
-		wantCompletion int
+		name  string
+		parts [][]byte
+		want  fwkrequest.Usage
 	}{
-		{name: "small_then_oversized_terminal_frames", parts: [][]byte{joinFrames(smallFirst, oversizedSecond)}, wantCompletion: 69},
-		{name: "oversized_then_small_terminal_frames", parts: [][]byte{joinFrames(oversizedFirst, smallSecond)}, wantCompletion: 37},
-		{name: "every_frame_oversized_in_one_chunk", parts: [][]byte{everyFrameOversized}, wantCompletion: 96},
-		{name: "every_frame_oversized_across_chunks", parts: splitEvery(everyFrameOversized, 1<<20), wantCompletion: 96},
+		{name: "same_index_completion_only_last", parts: [][]byte{joinFrames(oversizedFirst, completionOnly)}, want: salvagedUsage(7)},
+		{name: "same_index_completion_only_last_split", parts: [][]byte{oversizedFirst, completionOnly}, want: salvagedUsage(7)},
+		{name: "same_index_normal_last", parts: [][]byte{normalLast}, want: lastUsage},
+		{name: "same_index_normal_last_split", parts: [][]byte{oversizedFirst, normal}, want: lastUsage},
+		{name: "same_index_normal_last_carried", parts: splitAt(normalLast, 3, 1<<20), want: lastUsage},
+		{name: "same_index_oversized_last", parts: [][]byte{oversizedLast}, want: salvagedUsage(32)},
+		{name: "same_index_oversized_last_split", parts: [][]byte{normal, oversizedFirst}, want: salvagedUsage(32)},
+		{name: "small_then_oversized_terminal_frames", parts: [][]byte{joinFrames(smallFirst, oversizedSecond)}, want: salvagedUsage(69)},
+		{name: "oversized_then_small_terminal_frames", parts: [][]byte{joinFrames(oversizedFirst, smallSecond)}, want: salvagedUsage(37)},
+		{name: "every_frame_oversized_in_one_chunk", parts: [][]byte{everyFrameOversized}, want: salvagedUsage(96)},
+		{name: "every_frame_oversized_across_chunks", parts: splitEvery(everyFrameOversized, 1<<20), want: salvagedUsage(96)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			parser := &recordingSGLangParser{SGLangGRPCParser: sglanggrpc.NewSGLangGRPCParser()}
 			s := newGRPCSession(parser, sglangapiv1.SglangService_Generate_FullMethodName, true)
 			handleStreamParts(t, s, tc.parts)
-			require.Equal(t, salvagedUsage(tc.wantCompletion), s.Usage)
+			require.Equal(t, tc.want, s.Usage)
 			require.Equal(t, 2, s.StreamedEvents)
 
 			s.handleResponseBody(t.Context(), nil, true)
-			require.Equal(t, salvagedUsage(tc.wantCompletion), s.Usage)
+			require.Equal(t, tc.want, s.Usage)
 			require.Equal(t, 2, s.StreamedEvents)
 			requireGRPCSalvageIdle(t, s)
+			require.NotEmpty(t, parser.parsed)
+			s.sampleCompletionTokens[0] = 99
 			for i, parsed := range parser.parsed {
 				require.Equal(t, parser.samples[i], parsed.SampleCompletionTokens)
 			}
 		})
 	}
+}
+
+func TestHandleResponseBody_GRPCFrameAtLimit(t *testing.T) {
+	parser := &recordingSGLangParser{SGLangGRPCParser: sglanggrpc.NewSGLangGRPCParser()}
+	s := newGRPCSession(parser, sglangapiv1.SglangService_Generate_FullMethodName, true)
+	frame := paddedTerminalFrame(t, 4<<20)
+	s.handleResponseBody(t.Context(), frame, true)
+	require.Equal(t, []int{len(frame)}, parser.sizes)
+	require.Equal(t, salvagedUsage(64), s.Usage)
+	require.Equal(t, 1, s.StreamedEvents)
+	requireGRPCSalvageIdle(t, s)
 }
 
 func TestHandleResponseBody_OversizedGRPCFrameBoundaries(t *testing.T) {
@@ -333,7 +372,8 @@ func TestHandleResponseBody_OversizedGRPCFrameBoundaries(t *testing.T) {
 		wantUsage  fwkrequest.Usage
 		wantEvents int
 	}{
-		{name: "frame_at_limit_is_parsed", stream: paddedTerminalFrame(t, maxGRPCFrameBytes), wantUsage: salvagedUsage(64), wantEvents: 1},
+		{name: "empty_terminal_after_salvaged", stream: joinFrames(paddedTerminalFrame(t, maxGRPCFrameBytes+1), marshalFrame(t, responseItem(&sglangapiv1.GenerateResponse{MetaInfo: &sglangapiv1.GenerateMetaInfo{FinishReason: stopFinishReason()}}))), wantUsage: salvagedUsage(64), wantEvents: 2},
+		{name: "empty_after_salvaged", stream: joinFrames(paddedTerminalFrame(t, maxGRPCFrameBytes+1), make([]byte, grpcframe.HeaderLen)), wantUsage: salvagedUsage(64), wantEvents: 1},
 		{name: "frame_over_limit_is_salvaged", stream: paddedTerminalFrame(t, maxGRPCFrameBytes+1), wantUsage: salvagedUsage(64), wantEvents: 1},
 		{name: "oversized_non_terminal_then_small_terminal", stream: joinFrames(oversizedNonTerminalFrame(t), smallTerminalFrame(t, 0, 64)), wantUsage: salvagedUsage(64), wantEvents: 2},
 		{name: "oversized_frames_in_one_chunk", stream: joinFrames(oversizedNonTerminalFrame(t), oversizedTerminalFrame(t, 0, 64)), wantUsage: salvagedUsage(64), wantEvents: 2},
@@ -383,8 +423,9 @@ func TestHandleResponseBody_OversizedGRPCFrameWithoutSalvagerIsSkipped(t *testin
 	require.False(t, salvages)
 
 	s.handleResponseBody(t.Context(), frame[:1<<20], false)
-	require.Nil(t, s.grpcSalvage)
-	require.Equal(t, uint64(len(frame)-1<<20), s.grpcFrameSkipRemaining)
+	require.NotNil(t, s.grpcSkip)
+	require.Nil(t, s.grpcSkip.scanner)
+	require.Equal(t, uint64(len(frame)-1<<20), s.grpcSkip.remaining)
 
 	s.handleResponseBody(t.Context(), frame[1<<20:], true)
 	require.Equal(t, fwkrequest.Usage{}, s.Usage)
@@ -408,12 +449,12 @@ func TestHandleResponseBody_GRPCCorruptionKeepsSalvagedFrames(t *testing.T) {
 			s := newSGLangGRPCSession(true)
 			handleStreamParts(t, s, tc.parts)
 			require.True(t, s.grpcStreamCorrupted)
-			require.Nil(t, s.grpcSalvage)
+			require.Nil(t, s.grpcSkip)
 
 			s.handleResponseBody(t.Context(), smallTerminalFrame(t, 0, 99), true)
 			require.Equal(t, salvagedUsage(64), s.Usage)
 			require.Equal(t, 1, s.StreamedEvents)
-			require.Nil(t, s.grpcSalvage)
+			require.Nil(t, s.grpcSkip)
 		})
 	}
 }

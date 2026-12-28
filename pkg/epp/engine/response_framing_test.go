@@ -1379,7 +1379,7 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 		reqCtx.handleResponseBody(ctx, append(append([]byte{}, frame1...), headerAndHead...), false)
 		assert.Equal(t, 1, reqCtx.StreamedEvents)
 		assert.Empty(t, reqCtx.grpcFrameCarry)
-		assert.Equal(t, uint64(oversizedLen)-16, reqCtx.grpcFrameSkipRemaining)
+		assert.Equal(t, uint64(oversizedLen)-16, reqCtx.grpcSkip.remaining)
 
 		// Second chunk: rest of oversized frame followed by valid terminal frame2.
 		secondChunk := append(bytes.Repeat([]byte{0}, int(oversizedLen)-16), frame2...)
@@ -1408,13 +1408,32 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 		s := &Session{deps: &SessionDeps{}}
 		valid := makeFrame([]byte("ok"))
 		compressed := []byte{1, 0, 0, 0, 2, 'a', 'b'}
-		got, salvaged := completeGRPCFrames(ctx, s, append(append([]byte{}, valid...), compressed...), false)
+		got := completeGRPCFrames(ctx, s, append(append([]byte{}, valid...), compressed...), false)
 		assert.True(t, s.grpcStreamCorrupted)
 		assert.Equal(t, append(append([]byte{}, valid...), compressed...), got)
-		assert.Nil(t, salvaged)
-		got, salvaged = completeGRPCFrames(ctx, s, makeFrame([]byte("later")), true)
-		assert.Nil(t, got)
-		assert.Nil(t, salvaged)
+		assert.Nil(t, completeGRPCFrames(ctx, s, makeFrame([]byte("later")), true))
+	})
+
+	t.Run("compressed_flag_in_split_header", func(t *testing.T) {
+		t.Parallel()
+		s := &Session{}
+		frame := makeFrame([]byte("ok"))
+		frame[0] = 1
+		assert.Empty(t, completeGRPCFrames(ctx, s, frame[:2], false))
+		assert.False(t, s.grpcStreamCorrupted)
+		assert.Equal(t, frame, completeGRPCFrames(ctx, s, frame[2:], false))
+		assert.True(t, s.grpcStreamCorrupted)
+		assert.Nil(t, completeGRPCFrames(ctx, s, makeFrame([]byte("later")), true))
+	})
+
+	t.Run("partial_frame_survives_caller_buffer_reuse", func(t *testing.T) {
+		t.Parallel()
+		s := &Session{}
+		frame := makeFrame([]byte("ok"))
+		first := bytes.Clone(frame[:grpcframe.HeaderLen+1])
+		assert.Empty(t, completeGRPCFrames(ctx, s, first, false))
+		first[grpcframe.HeaderLen] = 'x'
+		assert.Equal(t, frame, completeGRPCFrames(ctx, s, frame[len(first):], true))
 	})
 
 	t.Run("oversized_frame_complete_in_single_chunk_preserves_following_frame", func(t *testing.T) {
@@ -1428,9 +1447,8 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 		copy(input[grpcframe.HeaderLen+oversizedLen:], valid)
 		copy(input[grpcframe.HeaderLen+oversizedLen+len(valid):], compressed)
 
-		got, salvaged := completeGRPCFrames(ctx, s, input, false)
+		got := completeGRPCFrames(ctx, s, input, false)
 		assert.Equal(t, append(valid, compressed...), got)
-		assert.Nil(t, salvaged)
 		assert.True(t, s.grpcStreamCorrupted)
 	})
 
@@ -1441,20 +1459,14 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 		hdr := make([]byte, grpcframe.HeaderLen+10)
 		binary.BigEndian.PutUint32(hdr[1:grpcframe.HeaderLen], uint32(oversizedLen))
 
-		got, salvaged := completeGRPCFrames(ctx, s, hdr, false)
-		assert.Empty(t, got)
-		assert.Nil(t, salvaged)
-		assert.Equal(t, uint64(oversizedLen-10), s.grpcFrameSkipRemaining)
+		assert.Empty(t, completeGRPCFrames(ctx, s, hdr, false))
+		assert.Equal(t, uint64(oversizedLen-10), s.grpcSkip.remaining)
 
 		// Partial middle chunk reduces remaining skip count; EoS clears it.
-		got, salvaged = completeGRPCFrames(ctx, s, make([]byte, 20), false)
-		assert.Nil(t, got)
-		assert.Nil(t, salvaged)
-		assert.Equal(t, uint64(oversizedLen-30), s.grpcFrameSkipRemaining)
-		got, salvaged = completeGRPCFrames(ctx, s, make([]byte, 10), true)
-		assert.Nil(t, got)
-		assert.Nil(t, salvaged)
-		assert.Zero(t, s.grpcFrameSkipRemaining)
+		assert.Nil(t, completeGRPCFrames(ctx, s, make([]byte, 20), false))
+		assert.Equal(t, uint64(oversizedLen-30), s.grpcSkip.remaining)
+		assert.Nil(t, completeGRPCFrames(ctx, s, make([]byte, 10), true))
+		assert.Nil(t, s.grpcSkip)
 	})
 
 	t.Run("partial_frame_carry_reuse_and_eos_flush", func(t *testing.T) {
@@ -1462,18 +1474,10 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 		s := &Session{deps: &SessionDeps{}}
 		full := makeFrame([]byte("hello"))
 		// Feed 1 byte at a time so carry is reused across chunks, then flush partial at EoS.
-		got, salvaged := completeGRPCFrames(ctx, s, full[:2], false)
-		assert.Empty(t, got)
-		assert.Nil(t, salvaged)
-		got, salvaged = completeGRPCFrames(ctx, s, full[2:4], false)
-		assert.Empty(t, got)
-		assert.Nil(t, salvaged)
-		got, salvaged = completeGRPCFrames(ctx, s, full[4:7], false)
-		assert.Empty(t, got)
-		assert.Nil(t, salvaged)
-		got, salvaged = completeGRPCFrames(ctx, s, full[7:8], true)
-		assert.Equal(t, full[:8], got)
-		assert.Nil(t, salvaged)
+		assert.Empty(t, completeGRPCFrames(ctx, s, full[:2], false))
+		assert.Empty(t, completeGRPCFrames(ctx, s, full[2:4], false))
+		assert.Empty(t, completeGRPCFrames(ctx, s, full[4:7], false))
+		assert.Equal(t, full[:8], completeGRPCFrames(ctx, s, full[7:8], true))
 
 		// Partial trailing frame after an oversized skip flushes through the copied path on EoS.
 		s2 := &Session{deps: &SessionDeps{}}
@@ -1482,8 +1486,6 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 		input2 := make([]byte, grpcframe.HeaderLen+oversizedLen+len(partial))
 		binary.BigEndian.PutUint32(input2[1:grpcframe.HeaderLen], uint32(oversizedLen))
 		copy(input2[grpcframe.HeaderLen+oversizedLen:], partial)
-		got, salvaged = completeGRPCFrames(ctx, s2, input2, true)
-		assert.Equal(t, partial, got)
-		assert.Nil(t, salvaged)
+		assert.Equal(t, partial, completeGRPCFrames(ctx, s2, input2, true))
 	})
 }

@@ -322,25 +322,7 @@ func (p *SGLangGRPCParser) ParseResponse(_ context.Context, body []byte, _ map[s
 // NewOversizedGRPCUsageScanner returns a scanner that reads the usage of one
 // GenerateStreamItem too large for ParseResponse.
 func (p *SGLangGRPCParser) NewOversizedGRPCUsageScanner() fwkrh.OversizedGRPCUsageScanner {
-	return &oversizedUsageScanner{items: sglangwire.NewStreamItemScanner()}
-}
-
-type oversizedUsageScanner struct {
-	items *sglangwire.StreamItemScanner
-}
-
-func (s *oversizedUsageScanner) Feed(data []byte) {
-	s.items.Feed(data)
-}
-
-func (s *oversizedUsageScanner) Finish() *fwkrh.ParsedResponse {
-	item, err := s.items.Finish()
-	if err != nil || !item.HasFrame {
-		return nil
-	}
-	result := &fwkrh.ParsedResponse{}
-	addStreamItem(result, item)
-	return result
+	return sglangwire.NewStreamItemScanner()
 }
 
 func addStreamItem(result *fwkrh.ParsedResponse, item sglangwire.StreamItem) {
@@ -354,7 +336,20 @@ func addStreamItem(result *fwkrh.ParsedResponse, item sglangwire.StreamItem) {
 	promptTokens := parsers.ClampToInt(item.PromptTokens)
 	completionTokens := parsers.ClampToInt(item.CompletionTokens)
 	if promptTokens > 0 || completionTokens > 0 {
-		result.Usage = parsers.NewUsage(promptTokens, completionTokens, parsers.ClampToInt(item.CachedTokens))
+		cachedTokens := parsers.ClampToInt(item.CachedTokens)
+		if result.Usage == nil {
+			result.Usage = parsers.NewUsage(promptTokens, completionTokens, cachedTokens)
+		} else {
+			usage := result.Usage
+			if promptTokens > 0 {
+				usage.PromptTokens = promptTokens
+			}
+			if cachedTokens > 0 {
+				usage.PromptTokenDetails.CachedTokens = cachedTokens
+			}
+			usage.CompletionTokens = completionTokens
+			usage.TotalTokens = usage.PromptTokens + completionTokens
+		}
 	}
 	if completionTokens > 0 {
 		if result.SampleCompletionTokens == nil {

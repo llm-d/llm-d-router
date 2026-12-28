@@ -18,8 +18,11 @@ package sglangwire
 
 import (
 	"encoding/binary"
+	"slices"
 
 	"google.golang.org/protobuf/encoding/protowire"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 )
 
 const (
@@ -216,4 +219,35 @@ func (s *StreamItemScanner) popEnded() {
 	for s.depth > streamItemDepth && s.remaining[s.depth] == 0 {
 		s.depth--
 	}
+}
+
+func (s *StreamItemScanner) AppendUsageFrame(dst []byte) []byte {
+	item, err := s.Finish()
+	if err != nil || !item.HasFrame {
+		return dst
+	}
+	var frameBuf, metaBuf [64]byte
+	frame := frameBuf[:0]
+	if item.Finished {
+		meta := protowire.AppendTag(metaBuf[:0], metaFinishReason, protowire.BytesType)
+		meta = protowire.AppendBytes(meta, nil)
+		meta = protowire.AppendTag(meta, metaPromptTokens, protowire.VarintType)
+		meta = protowire.AppendVarint(meta, uint64(item.PromptTokens))
+		meta = protowire.AppendTag(meta, metaComplTokens, protowire.VarintType)
+		meta = protowire.AppendVarint(meta, item.CompletionTokens)
+		meta = protowire.AppendTag(meta, metaCachedTokens, protowire.VarintType)
+		meta = protowire.AppendVarint(meta, uint64(item.CachedTokens))
+		frame = protowire.AppendTag(frame, respIndex, protowire.VarintType)
+		frame = protowire.AppendVarint(frame, uint64(item.Index))
+		frame = protowire.AppendTag(frame, respMetaInfo, protowire.BytesType)
+		frame = protowire.AppendBytes(frame, meta)
+	}
+	size := protowire.SizeTag(itemFrame) + protowire.SizeBytes(len(frame))
+	n := len(dst)
+	dst = slices.Grow(dst, grpcframe.HeaderLen+size)[:n+grpcframe.HeaderLen]
+	if err := grpcframe.PutHeader(dst[n:], size); err != nil {
+		return dst[:n]
+	}
+	dst = protowire.AppendTag(dst, itemFrame, protowire.BytesType)
+	return protowire.AppendBytes(dst, frame)
 }

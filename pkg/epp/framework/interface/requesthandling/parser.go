@@ -154,10 +154,7 @@ type OversizedGRPCUsageScanner interface {
 	// Feed consumes the next payload bytes. It must not retain data or panic
 	// on malformed input.
 	Feed(data []byte)
-	// Finish returns the StreamedEvents, Usage, and SampleCompletionTokens that
-	// ParseResponse would report for the payload, or nil when the payload holds
-	// no event or is malformed or incomplete.
-	Finish() *ParsedResponse
+	AppendUsageFrame(dst []byte) []byte
 }
 
 // Claims defines the matching criteria for a parser.

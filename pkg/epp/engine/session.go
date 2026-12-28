@@ -287,13 +287,12 @@ type Session struct {
 	salvagedUsage            *fwkrequest.Usage
 	salvagedCompletionTokens int
 
-	usageFrames            usageFrameFilter
-	modelRewriter          *modelNameRewriter
-	grpcFrameCarry         []byte
-	grpcFrameSkipRemaining uint64
-	grpcSalvage            *grpcUsageSalvage
-	modelNameRewriteCarry  []byte
-	respBody               []byte
+	usageFrames           usageFrameFilter
+	modelRewriter         *modelNameRewriter
+	grpcFrameCarry        []byte
+	grpcSkip              *grpcFrameSkip
+	modelNameRewriteCarry []byte
+	respBody              []byte
 
 	toolCallingSurface           reqcommon.APIType
 	toolCallingUpstreamDetector  *toolcalling.ResponseDetector
@@ -1466,7 +1465,6 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 
 	parser, err := s.getOrResolveParser()
 	var parsedResp *fwkrh.ParsedResponse
-	var grpcSalvaged *fwkrh.ParsedResponse
 	parseBytes := responseBytes
 	contentType := s.Response.Headers[reqcommon.HeaderContentType]
 	if reqcommon.IsEventStream(contentType) {
@@ -1485,7 +1483,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 			}
 		}
 	} else if grpcframe.IsContentType(contentType) {
-		parseBytes, grpcSalvaged = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
+		parseBytes = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
 		// SGLang's gRPC stream reports a failure after its headers in a
 		// GenerateStreamItem error item, and its grpc-status can stay OK.
 		// vLLM's gRPC messages reuse the item's field numbers, so only SGLang
@@ -1530,13 +1528,10 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		mergeUsage(&s.Usage, *s.salvagedUsage)
 		s.salvagedUsage = nil
 	}
-	if grpcSalvaged != nil {
-		s.StreamedEvents += grpcSalvaged.StreamedEvents
-		if grpcSalvaged.Usage != nil {
-			mergeUsage(&s.Usage, *grpcSalvaged.Usage)
-		}
+	var samples map[int]int
+	if parsedResp != nil {
+		samples = parsedResp.SampleCompletionTokens
 	}
-	samples := chunkSampleCompletionTokens(parsedResp, grpcSalvaged)
 	if len(samples) > 0 || s.sampleCompletionTokens != nil {
 		mergeSampleCompletionTokens(&s.Usage, &s.sampleCompletionTokens, samples, s.salvagedCompletionTokens)
 	}
