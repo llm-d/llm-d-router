@@ -383,6 +383,18 @@ func pdStreamHeaders(status, stage string) map[string]string {
 	return h
 }
 
+func TestUnattributedOutputIsNotProgress(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	dispatch(t, f, "r1", podA)
+	dispatch(t, f, "r2", podA)
+	clock.advance(stallDuration - time.Millisecond)
+	f.ResponseBody(t.Context(), pdRequest(podA, podB),
+		&fwkrh.Response{RequestID: "r3", Headers: pdStreamHeaders("200", routing.StageUnattributed)}, podA)
+
+	clock.advance(time.Millisecond)
+	assert.Equal(t, []string{"b"}, kept(t, f))
+}
+
 func TestDisaggregatedStreamingHandoffStallEjectsDecode(t *testing.T) {
 	f, clock := newStallFilter(t, parameters{})
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.3", Port: "8000"}
@@ -583,6 +595,11 @@ func TestDisaggregatedUntrackedHeaderCases(t *testing.T) {
 			name:    "failed_stage_prefill",
 			disagg:  true,
 			headers: pdStreamHeaders("200", routing.StagePrefill),
+		},
+		{
+			name:    "unattributed",
+			disagg:  true,
+			headers: pdStreamHeaders("200", routing.StageUnattributed),
 		},
 		{
 			name:    "grpc_failed_status_header",
@@ -1280,14 +1297,15 @@ func TestBodyProgress(t *testing.T) {
 	}
 }
 
-// benchmarkPool returns a filter with stall health enabled, and the candidates
-// and targets of a pool of size endpoints with one request in flight on each.
-func benchmarkPool(b *testing.B, size int) (*EndpointHealthFilter, []fwksched.Endpoint, []*fwkdl.EndpointMetadata) {
-	b.Helper()
+// healthyPool returns a filter, and the candidates and targets of a pool of
+// size endpoints with one request in flight on each. Every endpoint has the
+// poll status that a failed poll leaves behind once polls succeed again.
+func healthyPool(tb testing.TB, size int, params parameters) (*EndpointHealthFilter, []fwksched.Endpoint, []*fwkdl.EndpointMetadata) {
+	tb.Helper()
 	resetMetrics()
-	b.Cleanup(resetMetrics)
-	f, err := NewEndpointHealthFilter("health", parameters{StallDuration: durationPtr(stallDuration)})
-	require.NoError(b, err)
+	tb.Cleanup(resetMetrics)
+	f, err := NewEndpointHealthFilter("health", params)
+	require.NoError(tb, err)
 	candidates := make([]fwksched.Endpoint, size)
 	targets := make([]*fwkdl.EndpointMetadata, size)
 	for i := range size {
@@ -1295,8 +1313,9 @@ func benchmarkPool(b *testing.B, size int) (*EndpointHealthFilter, []fwksched.En
 			ID: id(fmt.Sprintf("pod%d", i)), Address: fmt.Sprintf("10.0.0.%d", i+1), Port: "8000",
 		}
 		candidates[i] = fwksched.NewEndpoint(targets[i], fwkdl.NewMetrics(), fwkdl.NewAttributes())
+		candidates[i].Put(f.pollStatusKey, &fwkdl.PollStatus{})
 		request := &fwksched.InferenceRequest{RequestID: fmt.Sprintf("r%d", i)}
-		require.NoError(b, f.PreRequest(b.Context(), request, result(targets[i])))
+		require.NoError(tb, f.PreRequest(tb.Context(), request, result(targets[i])))
 	}
 	return f, candidates, targets
 }
@@ -1310,7 +1329,7 @@ func chunkResponse(requestID string, target *fwkdl.EndpointMetadata) *fwkrh.Resp
 // BenchmarkResponseBodyChunk measures stall health's cost per response body
 // chunk of one stream.
 func BenchmarkResponseBodyChunk(b *testing.B) {
-	f, _, targets := benchmarkPool(b, 30)
+	f, _, targets := healthyPool(b, 30, parameters{StallDuration: durationPtr(stallDuration)})
 	ctx := log.IntoContext(b.Context(), logr.Discard())
 	response := chunkResponse("r0", targets[0])
 	b.ReportAllocs()
@@ -1323,7 +1342,7 @@ func BenchmarkResponseBodyChunk(b *testing.B) {
 // body chunk with GOMAXPROCS streams delivering chunks at once, each on its
 // own endpoint.
 func BenchmarkResponseBodyChunkParallel(b *testing.B) {
-	f, _, targets := benchmarkPool(b, 30)
+	f, _, targets := healthyPool(b, 30, parameters{StallDuration: durationPtr(stallDuration)})
 	ctx := log.IntoContext(b.Context(), logr.Discard())
 	var next atomic.Int64
 	b.ReportAllocs()
@@ -1341,7 +1360,7 @@ func BenchmarkResponseBodyChunkParallel(b *testing.B) {
 func BenchmarkFilter(b *testing.B) {
 	for _, streams := range []int{0, 64} {
 		b.Run(fmt.Sprintf("streams_%d", streams), func(b *testing.B) {
-			f, candidates, targets := benchmarkPool(b, 30)
+			f, candidates, targets := healthyPool(b, 30, parameters{StallDuration: durationPtr(stallDuration)})
 			ctx := log.IntoContext(b.Context(), logr.Discard())
 			stop := make(chan struct{})
 			var wg sync.WaitGroup
@@ -1364,6 +1383,28 @@ func BenchmarkFilter(b *testing.B) {
 			}
 			close(stop)
 			wg.Wait()
+		})
+	}
+}
+
+// BenchmarkHealthyRequestsParallel measures what the default parameters cost a
+// request on a healthy pool, one scheduling cycle and one response, with
+// GOMAXPROCS requests at once.
+func BenchmarkHealthyRequestsParallel(b *testing.B) {
+	for _, size := range []int{30, 100} {
+		b.Run(fmt.Sprintf("endpoints_%d", size), func(b *testing.B) {
+			f, candidates, targets := healthyPool(b, size, parameters{})
+			ctx := log.IntoContext(b.Context(), logr.Discard())
+			response := &fwkrh.Response{Headers: httpHeaders("200")}
+			var next atomic.Int64
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				target := targets[int(next.Add(1))%len(targets)]
+				for pb.Next() {
+					f.Filter(ctx, nil, candidates)
+					f.ResponseHeader(ctx, nil, response, target)
+				}
+			})
 		})
 	}
 }

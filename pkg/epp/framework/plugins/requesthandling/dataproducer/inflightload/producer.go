@@ -223,7 +223,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
 		syncDK:                    syncDK,
-		syncStateKey:              datalayer.StateKey("inflight:" + name),
+		syncStateKey:              datalayer.StateKey(inflightloadconstants.InFlightLoadStateKeyPrefix + name),
 		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
 		uncachedRequestTokensDk:   attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name),
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
@@ -510,7 +510,7 @@ func (p *InFlightLoadProducer) stateKey() datalayer.StateKey {
 	if p.syncStateKey != "" {
 		return p.syncStateKey
 	}
-	return datalayer.StateKey("inflight:" + p.typedName.Name)
+	return datalayer.StateKey(inflightloadconstants.InFlightLoadStateKeyPrefix + p.typedName.Name)
 }
 
 func (p *InFlightLoadProducer) peerReadSpec() datalayer.CrossReplicaSpec {

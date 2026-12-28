@@ -23,6 +23,7 @@ import (
 	"fmt"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -144,9 +145,10 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 		return nil, err
 	}
 
-	pipelineSteps := make([]pipeline.Step, 0, len(cfg.Pipeline.Steps))
+	pipelineSteps := make([]pipeline.Step, len(cfg.Pipeline.Steps))
+	var brokerParams map[string]any
 	loopback := cfg.Server.Loopback.Engine == config.LoopbackEngineSGLang
-	for _, stepCfg := range cfg.Pipeline.Steps {
+	for i, stepCfg := range cfg.Pipeline.Steps {
 		params := mergePipelineDefaults(stepCfg.Params, cfg.Pipeline)
 		if loopback {
 			switch stepCfg.Type {
@@ -157,6 +159,12 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 			case asyncbroker.StepName, steps.ConditionalDecodeStepName:
 				return nil, fmt.Errorf("the %q step cannot be used when server.loopback.engine is set", stepCfg.Type)
 			}
+		}
+		// The broker constructor contacts Redis and can start background
+		// work. Reserve its first slot until all pipeline checks pass.
+		if stepCfg.Type == asyncbroker.StepName {
+			brokerParams = params
+			continue
 		}
 		if usesWorkerFormatParam(stepCfg.Type) {
 			_, hasFormat := params[config.ParamWorkerFormat]
@@ -170,7 +178,10 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 			return nil, err
 		}
 
-		pipelineSteps = append(pipelineSteps, step)
+		pipelineSteps[i] = step
+	}
+	if err := validateHandoffs(pipelineSteps, cfg.Pipeline.WorkerProtocol); err != nil {
+		return nil, err
 	}
 	if loopback {
 		if !SupportsSGLangHTTPGenerate(pipelineSteps, cfg.Pipeline.WorkerProtocol) {
@@ -192,8 +203,99 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	if err != nil {
 		return nil, err
 	}
+	if brokerParams != nil {
+		broker, err := pipeline.Build(asyncbroker.StepName, gwClient, brokerParams)
+		if err != nil {
+			return nil, err
+		}
+		p.Steps()[0] = broker
+	}
 	p.SetMaxStepReruns(cfg.Pipeline.MaxStepReruns)
 	return p, nil
+}
+
+// validateHandoffs rejects a pipeline in which a step drops the transfer params
+// an earlier step stored for it. It takes built steps, whose connector names
+// are resolved.
+func validateHandoffs(pipelineSteps []pipeline.Step, workerProtocol string) error {
+	encodeEC, prefillKV := "", ""
+	// An encode replaces the previous descriptors. Track whether a consumer
+	// has used them separately from the connector that produced them.
+	pendingEC := false
+	hasReplaceMediaURLs := false
+	for _, step := range pipelineSteps {
+		switch s := step.(type) {
+		case *steps.ReplaceMediaURLsStep:
+			hasReplaceMediaURLs = true
+		case *steps.EncodeStep:
+			// Native SGLang gRPC skips encode, and vLLM gRPC cannot pass
+			// SGLang prefill. Only replace-media-urls registers media for
+			// HTTP encode. The vLLM generate path skips encode too.
+			if prefillKV == kv.SGLang && !hasReplaceMediaURLs {
+				continue
+			}
+			if pendingEC && dropsEC(encodeEC, s.ECConnectorName()) {
+				return fmt.Errorf("the %q step with %s=%s overwrites unconsumed descriptors from an earlier %q step with %s=%s",
+					s.Name(), steps.ParamECConnector, s.ECConnectorName(), s.Name(), steps.ParamECConnector, encodeEC)
+			}
+			encodeEC = s.ECConnectorName()
+			pendingEC = encodeEC == ec.NIXL
+		case *steps.PrefillStep:
+			if dropsEC(encodeEC, s.ECConnectorName()) {
+				return handoffError(steps.ParamECConnector, steps.EncodeStepName, encodeEC, s.Name(), s.ECConnectorName())
+			}
+			pendingEC = false
+			prefillKV = s.KVConnectorName()
+		case *steps.DecodeStep:
+			// Decode reads ec_transfer_params only when no prefill step ran.
+			if prefillKV != "" && pendingEC {
+				return fmt.Errorf("the %q step skips descriptors from an %q step with %s=%s after %q",
+					s.Name(), steps.EncodeStepName, steps.ParamECConnector, encodeEC, steps.PrefillStepName)
+			}
+			if prefillKV == "" && dropsEC(encodeEC, s.ECConnectorName()) {
+				return handoffError(steps.ParamECConnector, steps.EncodeStepName, encodeEC, s.Name(), s.ECConnectorName())
+			}
+			pendingEC = false
+			if workerProtocol == config.WorkerProtocolGRPC && prefillKV == kv.NIXL && s.KVConnectorName() == kv.SGLang {
+				return fmt.Errorf("worker_protocol=%s cannot use %s on %q after %s on %q: vLLM gRPC rejects the decode connector",
+					workerProtocol, kv.SGLang, s.Name(), prefillKV, steps.PrefillStepName)
+			}
+			if dropsKV(prefillKV, s.KVConnectorName(), workerProtocol) {
+				return handoffError(steps.ParamKVConnector, steps.PrefillStepName, prefillKV, s.Name(), s.KVConnectorName())
+			}
+		}
+	}
+	return nil
+}
+
+// dropsKV reports whether a decode connector drops what the prefill connector
+// stored. kv-shared-storage stores nothing. kv-sglang forwards the response params
+// kv-nixl stores on HTTP worker legs; vLLM gRPC legs reject kv-sglang. With the
+// http worker protocol, a kv-sglang prefill loads with other decode connectors
+// because that pairing selects passthrough for native /generate. On that pairing,
+// chat, completions and vLLM generate requests get no KV handoff, and SGLang gRPC
+// requests fail.
+func dropsKV(prefill, decode, workerProtocol string) bool {
+	switch prefill {
+	case kv.NIXL:
+		return decode != kv.NIXL && decode != kv.SGLang
+	case kv.Offloading:
+		return decode != kv.Offloading
+	case kv.SGLang:
+		return workerProtocol == config.WorkerProtocolGRPC && decode != kv.SGLang
+	}
+	return false
+}
+
+// dropsEC reports whether a consumer drops the encode connector's descriptors.
+// Only ec-nixl produces any.
+func dropsEC(encode, consumer string) bool {
+	return encode == ec.NIXL && consumer != ec.NIXL
+}
+
+func handoffError(param, from, fromConnector, to, toConnector string) error {
+	return fmt.Errorf("the %q step with %s=%s cannot use the transfer params of the %q step with %s=%s",
+		to, param, toConnector, from, param, fromConnector)
 }
 
 type kvConnectorNamer interface {
