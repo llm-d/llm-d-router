@@ -64,7 +64,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.coordinatorLabels" . | nindent 4 }}
     {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
 data:
   coordinator.yaml: |
@@ -76,7 +76,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.coordinatorLabels" . | nindent 4 }}
     {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
 spec:
   replicas: {{ include "llm-d-router.coordinator.replicas" . }}
@@ -93,7 +93,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "llm-d-router.labels" . | nindent 8 }}
+        {{- include "llm-d-router.coordinatorLabels" . | nindent 8 }}
         {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 8 }}
         {{- with $coord.podLabels }}
         {{- toYaml . | nindent 8 }}
@@ -224,7 +224,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.coordinatorLabels" . | nindent 4 }}
     {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
 spec:
   {{- if eq (include "llm-d-router.isStandaloneChart" .) "true" }}
@@ -256,7 +256,7 @@ metadata:
   name: {{ include "llm-d-router.coordinator.renderService.name" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.coordinatorLabels" . | nindent 4 }}
 spec:
   selector:
     {{- include "llm-d-router.coordinator.renderService.selector" . | nindent 4 }}
@@ -285,7 +285,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "llm-d-router.labels" . | nindent 4 }}
+    {{- include "llm-d-router.coordinatorLabels" . | nindent 4 }}
     {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
 spec:
   selector:

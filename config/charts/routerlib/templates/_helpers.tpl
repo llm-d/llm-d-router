@@ -1,13 +1,21 @@
 {{/*
-Common labels
+Common labels of an object.
+Parameters: root, name (the app.kubernetes.io/name of the object).
+*/}}
+{{- define "llm-d-router.labelsFor" -}}
+app.kubernetes.io/name: {{ .name }}
+{{- if .root.Chart.AppVersion }}
+app.kubernetes.io/version: {{ .root.Chart.AppVersion | quote }}
+{{- end }}
+{{- end }}
+
+{{/*
+Common labels of each object except the coordinator objects, which use llm-d-router.coordinatorLabels.
 */}}
 {{- define "llm-d-router.labels" -}}
 {{- /* In the perRole topology of the coordinator, the release has no EPP that could name its objects. */ -}}
 {{- $perRole := eq (include "llm-d-router.coordinator.eppTopology" .) "perRole" -}}
-app.kubernetes.io/name: {{ ternary (include "llm-d-router.baseName" . | trunc 40 | trimAll "-") (include "llm-d-router.name" .) $perRole }}
-{{- if .Chart.AppVersion }}
-app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-{{- end }}
+{{- include "llm-d-router.labelsFor" (dict "root" . "name" (ternary (include "llm-d-router.baseName" . | trunc 40 | trimAll "-") (include "llm-d-router.name" .) $perRole)) }}
 {{- end }}
 
 {{/*
@@ -1133,6 +1141,14 @@ llm-d-router-coordinator: {{ include "llm-d-router.coordinatorName" . }}
 {{- end -}}
 
 {{/*
+Common labels of the coordinator objects and the render Service. The EPP ServiceMonitor selects Services by
+llm-d-router.labels.
+*/}}
+{{- define "llm-d-router.coordinatorLabels" -}}
+{{- include "llm-d-router.labelsFor" (dict "root" . "name" (include "llm-d-router.coordinatorName" .)) }}
+{{- end -}}
+
+{{/*
 The port router.coordinator.<key>, or the default when it is unset or null. A key can be a path, such
 as renderService.port.
 Parameters: root, key, default.
@@ -1716,7 +1732,7 @@ Coordinator validations.
   {{- if and $omniStagePath (not (has $omniStagePath (include "llm-d-router.clientHTTPPaths" . | fromYamlArray))) -}}
     {{- fail (printf ".Values.router.coordinator.config.pipeline.steps has an omni-stage step, but the custom EPP config does not allow its path: add %s to requestHandler.httpAllowedPaths" $omniStagePath) -}}
   {{- end -}}
-  {{- $ownedLabels := merge (include "llm-d-router.labels" . | fromYaml) (include "llm-d-router.coordinatorSelectorLabels" . | fromYaml) -}}
+  {{- $ownedLabels := merge (include "llm-d-router.coordinatorLabels" . | fromYaml) (include "llm-d-router.coordinatorSelectorLabels" . | fromYaml) -}}
   {{- range $k, $_ := ($coord.podLabels | default dict) -}}
     {{- if hasKey $ownedLabels $k -}}
       {{- fail (printf ".Values.router.coordinator.podLabels must not set chart-owned label %q" $k) -}}

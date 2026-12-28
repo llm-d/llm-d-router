@@ -1398,6 +1398,32 @@ for base_name in abcdefghijabcdefghijabcdefghijabcdefghi-x abcdefghijabcdefghija
     exit 1
   fi
 done
+# The Coordinator objects and the render Service have the app.kubernetes.io/name of the Coordinator. The EPP
+# ServiceMonitor selects Services by the label of the EPP, so it does not select them.
+name_label_flags=("${render_step_flags[@]}" --set router.coordinator.podDisruptionBudget.enabled=true
+  --set router.coordinator.podDisruptionBudget.maxUnavailable=1 --set router.monitoring.prometheus.enabled=true)
+expected_name_labels=$(printf '%s=name-label-coordinator\n' ConfigMap Deployment PodDisruptionBudget PodTemplate Service Service)
+for chart in llm-d-router-standalone llm-d-router-gateway; do
+  chart_flags="${coordinator_args[*]}"
+  if [ "${chart}" = "llm-d-router-gateway" ]; then
+    chart_flags="${coordinator_gateway_flags}"
+  fi
+  for topology in single perRole; do
+    output=$("${HELM}" template name-label "${SCRIPT_ROOT}/config/charts/${chart}" ${chart_flags} "${name_label_flags[@]}" \
+      --set "router.coordinator.eppTopology=${topology}") || exit 1
+    name_labels=$("${YQ}" -N 'select(.metadata.name == "name-label-coordinator" or .metadata.name == "name-label-render") | ((.kind + "=" + .metadata.labels["app.kubernetes.io/name"]), (select(.kind == "Deployment") | "PodTemplate=" + .spec.template.metadata.labels["app.kubernetes.io/name"]))' <<<"${output}" | LC_ALL=C sort)
+    if [ "${name_labels}" != "${expected_name_labels}" ]; then
+      echo "${chart}, ${topology} topology: the Coordinator objects do not have the app.kubernetes.io/name of the Coordinator:"
+      echo "${name_labels}"
+      exit 1
+    fi
+    monitored=$("${YQ}" -N 'select(.kind == "ServiceMonitor") | .spec.selector.matchLabels["app.kubernetes.io/name"]' <<<"${output}")
+    if [ -z "${monitored}" ] || grep -Fxq -f <(sed -n 's/^Service=//p' <<<"${name_labels}") <<<"${monitored}"; then
+      echo "${chart}, ${topology} topology: an EPP ServiceMonitor selects the Coordinator Service or the render Service by the label: ${monitored}"
+      exit 1
+    fi
+  done
+done
 # The proxy cluster of a role uses the ports and the TLS setting of the role, and the other clusters keep those of router.epp.
 output=$(render_coordinator "${per_role_flags[@]}" --set router.coordinator.roles.prefill.epp.flags.grpc-port=9010 \
   --set router.coordinator.roles.prefill.epp.flags.secure-serving=false --set router.coordinator.roles.prefill.epp.grpcHealthPort=9013 \
