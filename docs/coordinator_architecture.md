@@ -1209,7 +1209,32 @@ connector. They must agree with the connector configured on the vLLM pods.
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A
 single step may override the default in its own `params` (`kv_connector:` /
-`ec_connector:`), which is rarely needed.
+`ec_connector:`), which is rarely needed. Startup fails when an override
+makes a step drop the `kv-nixl`, `kv-offloading` or `ec-nixl` transfer params of an
+earlier step, for example `kv-nixl` on prefill with `kv-shared-storage` on decode.
+
+On HTTP worker requests, `kv-sglang` decode can forward the params from
+`kv-nixl` prefill. If prefill uses `kv-sglang` and decode uses a different
+connector, the coordinator forwards native HTTP `/generate` directly to
+the gateway. On `/v1/completions`, that decoder drops the SGLang
+bootstrap fields.
+
+With `worker_protocol: grpc`, startup rejects `kv-nixl` prefill with
+`kv-sglang` decode. The coordinator translates HTTP `/inference/v1/generate`
+to vLLM gRPC under this setting.
+vLLM gRPC rejects `kv-sglang` on both prefill and decode.
+Even if the pipeline starts with `kv-sglang` on both steps, the request
+fails. For NIXL workers, use `kv-nixl` on both steps.
+
+Native SGLang gRPC uses `/sglang.api.v1.SglangService/Generate` regardless
+of `worker_protocol`. Use `kv-sglang` on both steps for a KV handoff on
+that route. Native SGLang gRPC skips the `encode` step.
+
+After an `ec-nixl` encode, use `ec-nixl` on the consuming prefill or on
+decode if the pipeline has no prefill. A second encode with
+`ec-shared-storage` would erase pending descriptors. If encode runs after
+prefill, another prefill must consume the new `ec-nixl` descriptors because
+decode skips the encoder cache once prefill has run.
 
 ### Should the coordinator use the tokens-in format?
 
