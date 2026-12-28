@@ -522,17 +522,18 @@ func (p *Plugin) atQueueCap(ep fwksched.Endpoint) bool {
 	if !ok || capacity.MaxQueuedRequests == nil {
 		return false
 	}
-	var waiting, slots, inFlight int64
+	var waiting, running, inFlight int64
 	if metrics := ep.GetMetrics(); metrics != nil {
-		waiting, slots = int64(metrics.WaitingQueueSize), int64(metrics.RunningRequestsSize)
+		waiting, running = int64(metrics.WaitingQueueSize), int64(metrics.RunningRequestsSize)
 	}
 	if load, ok := p.inFlightLoad(ep); ok {
 		inFlight = load.Requests
 	}
+	slots := running
 	if waiting == 0 && capacity.MaxNumSeqs != nil {
 		// Nothing waited at the last scrape, so the requests sent since then take the free slots first.
 		slots = max(slots, *capacity.MaxNumSeqs)
-		if inFlight < slots {
+		if max(inFlight, running) < slots {
 			return false
 		}
 	}

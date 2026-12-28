@@ -837,9 +837,11 @@ func TestFilter_QueueCap(t *testing.T) {
 			want: []string{"warm"}, outcome: OutcomeSticky,
 		},
 		{
+			// The scrape alone shows that every slot of the second endpoint is taken.
 			name: "engine_without_a_queue",
 			endpoints: []fwksched.Endpoint{
 				withCapacity(cappedEndpoint("warm-full", 100, 8, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(0))}),
+				withCapacity(cappedEndpoint("warm-full-scraped", 100, 0, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(0))}),
 				withCapacity(cappedEndpoint("warm", 100, 7, 7, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(0))}),
 				cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
 			},
