@@ -300,44 +300,83 @@ func requireQueueDepth(t *testing.T, want int) {
 		5*time.Second, 5*time.Millisecond, "the queue and the worker must hold %d messages", want)
 }
 
-func requireRequests(t *testing.T, server *snapshotServer, want int32) {
+func requireOneRequest(t *testing.T, server *snapshotServer) {
 	t.Helper()
-	require.Eventually(t, func() bool { return server.requests.Load() == want },
-		5*time.Second, 5*time.Millisecond, "the pod must request %d snapshots", want)
+	require.Eventually(t, func() bool { return server.requests.Load() == 1 },
+		5*time.Second, 5*time.Millisecond, "the pod must request one snapshot")
 }
 
-func TestQueueBound_FullQueueRebuildsThePodFromItsSnapshot(t *testing.T) {
+// fillQueue stalls the worker at a message of the pod and then queues that
+// many more of its events.
+func (p *boundedPod) fillQueue(t *testing.T, from uint64, queued int) (release func()) {
+	t.Helper()
+	release = p.storeAndStall(t, from)
+	for i := range queued {
+		p.store(t, from+1+uint64(i)) //nolint:gosec // a small loop index
+	}
+	requireQueueDepth(t, queued+1)
+	return release
+}
+
+func TestQueueBound_FullQueueRebuildsThePodOnceItDrains(t *testing.T) {
 	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 4, kvevents.ReplayTimersForTest{})
 	a, server := p.addIndexedVLLMPod(t, "10.0.0.1")
 	b, serverB := p.addIndexedVLLMPod(t, "10.0.0.2")
 	resetsA, resetsB := p.consumer.resetCount(a.endpoint), p.consumer.resetCount(b.endpoint)
 
-	release := a.storeAndStall(t, 1)
-	b.store(t, 1)
-	// Queueing b's event first keeps it ahead of the refusal.
-	require.Eventually(t, func() bool { return testutil.ToFloat64(metrics.PoolQueueDepth) == 2 },
-		5*time.Second, 5*time.Millisecond)
-	// The snapshot has more batches than the full queue has room for.
-	server.set(5, buildDistinctBlockStoredPayload(t, 103), buildDistinctBlockStoredPayload(t, 104),
-		buildDistinctBlockStoredPayload(t, 105))
-	a.store(t, 2, 3, 4, 5)
-	requireRequests(t, server, 1)
-	a.requireRefused(t, 1)
-	assert.Equal(t, 1, a.dropped("queue_full"))
-	assert.Equal(t, 3, a.dropped("superseded"), "the pod's queued events must not be applied")
+	release := b.fillQueue(t, 1, 1)
+	a.store(t, 1, 2, 3, 4, 5)
+	a.requireRefused(t, 2)
+	assert.Equal(t, int32(0), server.requests.Load(), "the queue is full")
 
+	// The pod keeps its blocks and its queued events until the snapshot replaces them.
 	release()
-	a.requireHeld(t, 103, 104, 105)
-	b.requireHeld(t, 100, 101)
+	a.requireHeld(t, 100, 101, 102, 103)
+	requireQueueDepth(t, 0)
+	server.set(6, buildDistinctBlockStoredPayload(t, 105), buildDistinctBlockStoredPayload(t, 106))
+	a.store(t, 6)
+	a.requireHeld(t, 105, 106)
+	b.requireHeld(t, 100, 101, 102)
+	assert.Equal(t, 2, a.dropped("queue_full"))
 	assert.Equal(t, resetsA+1, p.consumer.resetCount(a.endpoint))
 	assert.Equal(t, resetsB, p.consumer.resetCount(b.endpoint))
-	assert.Equal(t, 0, b.dropped("queue_full")+b.dropped("superseded"))
+	assert.Equal(t, 0, b.dropped("queue_full"))
 	assert.Equal(t, int32(0), serverB.requests.Load())
 
 	// The stream continues after the snapshot's cut.
-	a.store(t, 6)
-	a.requireHeld(t, 103, 104, 105, 106)
+	a.store(t, 7)
+	a.requireHeld(t, 105, 106, 107)
 	assert.Equal(t, int32(1), server.requests.Load())
+}
+
+// The bound is 8, so a snapshot loads with fewer than 2 messages in the queue.
+func TestQueueBound_SnapshotLoadsBelowTheLowWatermark(t *testing.T) {
+	for name, tc := range map[string]struct {
+		queued   int
+		requests int32
+		refused  int
+	}{
+		"below": {queued: 1, requests: 1},
+		"at":    {queued: 2, refused: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 8, kvevents.ReplayTimersForTest{})
+			a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
+			b, server := p.addIndexedVLLMPod(t, "10.0.0.2")
+			server.set(5, buildDistinctBlockStoredPayload(t, 105))
+
+			release := a.fillQueue(t, 1, tc.queued)
+			b.store(t, 5)
+			require.Eventually(t, func() bool {
+				return server.requests.Load() == tc.requests && b.dropped("queue_full") == tc.refused
+			}, 5*time.Second, 5*time.Millisecond)
+			assert.Equal(t, 0, b.dropped("replay_cooldown"))
+			release()
+			requireQueueDepth(t, 0)
+			b.store(t, 6)
+			requireOneRequest(t, server)
+		})
+	}
 }
 
 func TestQueueBound_WithoutSnapshotDropsOnlyTheRefusedEvents(t *testing.T) {
@@ -355,7 +394,6 @@ func TestQueueBound_WithoutSnapshotDropsOnlyTheRefusedEvents(t *testing.T) {
 	pod.store(t, 5)
 	pod.requireHeld(t, 100, 101, 102, 103, 105)
 	assert.Equal(t, 1, pod.dropped("queue_full"))
-	assert.Equal(t, 0, pod.dropped("superseded"))
 	assert.Equal(t, resets, p.consumer.resetCount(pod.endpoint))
 }
 
@@ -375,112 +413,6 @@ func TestQueueBound_RemovalClearsThePodWhenTheQueueIsFull(t *testing.T) {
 	assert.Equal(t, resets+1, p.consumer.resetCount(pod.endpoint))
 }
 
-func TestQueueBound_KeepsQueuedEventsAfterAFailedSnapshot(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
-	pod, server := p.addVLLMPod(t, "10.0.0.1")
-	server.set(unavailableCut)
-	pod.store(t, 1)
-	pod.requireHeld(t, 101)
-	requireRequests(t, server, 1)
-
-	release := pod.storeAndStall(t, 2)
-	pod.store(t, 3, 4, 5)
-	pod.requireRefused(t, 1)
-	release()
-	pod.requireHeld(t, 101, 102, 103, 104)
-	assert.Equal(t, 0, pod.dropped("superseded"))
-	assert.Equal(t, int32(1), server.requests.Load(), "the cooldown applies to a full queue")
-}
-
-// The engine cannot serve another snapshot, so the queued one is the only source
-// of the new process's earlier blocks.
-func TestQueueBound_FullQueueKeepsTheSnapshotOfARestart(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 5, kvevents.ReplayTimersForTest{})
-	pod, server := p.addIndexedVLLMPod(t, "10.0.0.1")
-	release := pod.storeAndStall(t, 1)
-
-	server.set(0, buildDistinctBlockStoredPayload(t, 200))
-	pod.send(t, 0, buildDistinctBlockStoredPayload(t, 200))
-	requireRequests(t, server, 1)
-	server.set(unavailableCut)
-	for seq := range uint64(3) {
-		pod.send(t, seq+1, buildDistinctBlockStoredPayload(t, 201+seq))
-	}
-	pod.requireRefused(t, 1)
-	assert.Equal(t, 2, pod.dropped("superseded"))
-	release()
-	pod.requireHeld(t, 200)
-
-	pod.send(t, 4, buildDistinctBlockStoredPayload(t, 204))
-	pod.requireHeld(t, 200, 204)
-	assert.Equal(t, int32(2), server.requests.Load())
-}
-
-func TestQueueBound_NewSnapshotSupersedesTheQueuedOne(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.ReplayTimersForTest{})
-	pod, server := p.addIndexedVLLMPod(t, "10.0.0.1")
-	resets := p.consumer.resetCount(pod.endpoint)
-	release := pod.storeAndStall(t, 1)
-
-	for restart := range int32(3) {
-		hash := uint64(200 + 10*restart) //nolint:gosec // a small loop index
-		server.set(0, buildDistinctBlockStoredPayload(t, hash))
-		pod.send(t, 0, buildDistinctBlockStoredPayload(t, hash))
-		requireRequests(t, server, restart+1)
-		pod.send(t, 1, buildDistinctBlockStoredPayload(t, hash+1))
-	}
-	release()
-	pod.requireHeld(t, 220, 221)
-	// Each restart clears the pod once, and only the latest snapshot is applied.
-	assert.Equal(t, resets+3+1, p.consumer.resetCount(pod.endpoint))
-}
-
-func TestQueueBound_FailedSnapshotGivesUpTheTurn(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
-	a, serverA := p.addIndexedVLLMPod(t, "10.0.0.1")
-	b, serverB := p.addIndexedVLLMPod(t, "10.0.0.2")
-
-	release := a.storeAndStall(t, 1)
-	serverA.set(unavailableCut)
-	a.store(t, 2, 3, 4)
-	requireRequests(t, serverA, 1)
-	require.Eventually(t, func() bool {
-		return testutil.ToFloat64(metrics.ZMQErrors.WithLabelValues(a.id, "snapshot")) == 1
-	}, 5*time.Second, 5*time.Millisecond)
-
-	serverB.set(1, buildDistinctBlockStoredPayload(t, 101))
-	b.store(t, 1)
-	requireRequests(t, serverB, 1)
-	release()
-	b.requireHeld(t, 101)
-}
-
-func TestQueueBound_RemovedPodGivesUpTheTurn(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
-	a, serverA := p.addIndexedVLLMPod(t, "10.0.0.1")
-	b, serverB := p.addIndexedVLLMPod(t, "10.0.0.2")
-
-	release := a.storeAndStall(t, 1)
-	serverA.mu.Lock()
-	serverA.silent = true
-	serverA.mu.Unlock()
-	a.store(t, 2, 3, 4)
-	requireRequests(t, serverA, 1)
-	require.True(t, p.manager.RemoveSubscriber(p.ctx, a.id))
-
-	serverB.set(1000, buildDistinctBlockStoredPayload(t, 300))
-	// The turn is free once a's request ends, so b keeps publishing until then.
-	seq, event := uint64(0), buildDistinctBlockStoredPayload(t, 101)
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		seq++
-		require.NoError(c, b.pub.Send(zmq4.NewMsgFrom(b.topic, seqFrame(seq), event)))
-		require.Equal(c, int32(1), serverB.requests.Load())
-	}, 5*time.Second, 5*time.Millisecond, "the removed pod must give up the shard's turn")
-	release()
-	b.requireHeld(t, 300)
-	a.requireHeld(t)
-}
-
 func TestQueueBound_GapKeepsThePodsBlocksWhenTheSnapshotFails(t *testing.T) {
 	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.ReplayTimersForTest{})
 	pod, server := p.addVLLMPod(t, "10.0.0.1")
@@ -495,6 +427,23 @@ func TestQueueBound_GapKeepsThePodsBlocksWhenTheSnapshotFails(t *testing.T) {
 	assert.Equal(t, resets, p.consumer.resetCount(pod.endpoint))
 }
 
+// The snapshot endpoint stops serving, and the pod still gets its queued events.
+func TestQueueBound_FullQueueKeepsQueuedEventsAfterAFailedSnapshot(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	pod, server := p.addVLLMPod(t, "10.0.0.1")
+	server.set(unavailableCut)
+	pod.store(t, 1)
+	pod.requireHeld(t, 101)
+	requireOneRequest(t, server)
+
+	release := pod.storeAndStall(t, 2)
+	pod.store(t, 3, 4, 5)
+	pod.requireRefused(t, 1)
+	release()
+	pod.requireHeld(t, 101, 102, 103, 104)
+	assert.Equal(t, int32(1), server.requests.Load(), "the cooldown applies to a full queue")
+}
+
 // The pod is cleared while the engine has not answered the snapshot request yet.
 func TestQueueBound_RestartClearsThePodBeforeTheSnapshot(t *testing.T) {
 	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.ReplayTimersForTest{})
@@ -506,217 +455,26 @@ func TestQueueBound_RestartClearsThePodBeforeTheSnapshot(t *testing.T) {
 	pod.requireHeld(t, 100, 101)
 
 	pod.send(t, 0, buildDistinctBlockStoredPayload(t, 200))
-	requireRequests(t, server, 1)
+	requireOneRequest(t, server)
 	pod.requireHeld(t)
 }
 
-// takeTurn stalls the worker and fills its queue of 2 with a's events, so that a's
-// snapshot of the block 104 is queued and holds the shard's turn. a has a base at 0.
-func takeTurn(t *testing.T, a *boundedPod, server *snapshotServer) (release func()) {
-	t.Helper()
-	release = a.storeAndStall(t, 1)
-	server.set(4, buildDistinctBlockStoredPayload(t, 104))
-	a.store(t, 2, 3, 4)
-	requireRequests(t, server, 1)
-	return release
-}
-
-// takeSGLangTurn is takeTurn for an SGLang pod that has published nothing. a's
-// snapshot holds the block 103.
-func takeSGLangTurn(t *testing.T, a *boundedPod, server *chunkedSnapshotServer) (release func()) {
-	t.Helper()
-	release = a.storeAndStall(t, 0)
-	server.setBlock(t, 3, 103)
-	a.store(t, 1, 2, 3)
-	require.Eventually(t, func() bool { return server.requests.Load() == 2 }, 5*time.Second, 5*time.Millisecond)
-	return release
-}
-
-// b loses events while a has the shard's turn, and asks at its next event.
-func TestQueueBound_PodWaitsForTheTurn(t *testing.T) {
-	for name, tc := range map[string]struct {
-		base, lost []uint64
-	}{
-		"refused_event":     {base: []uint64{0}, lost: []uint64{1, 2}},
-		"gap":               {base: []uint64{0}, lost: []uint64{5, 6}},
-		"first_event":       {lost: []uint64{0, 1}},
-		"joined_mid_stream": {lost: []uint64{1, 2}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
-			a, serverA := p.addIndexedVLLMPod(t, "10.0.0.1")
-			b, serverB := p.addVLLMPod(t, "10.0.0.2")
-			b.storeApplied(t, tc.base...)
-
-			release := takeTurn(t, a, serverA)
-			b.store(t, tc.lost...)
-			b.requireRefused(t, len(tc.lost))
-			assert.Equal(t, 0, b.dropped("replay_cooldown"))
-			assert.Equal(t, int32(0), serverB.requests.Load(), "the shard's turn is taken")
-
-			release()
-			a.requireHeld(t, 104)
-			next := tc.lost[len(tc.lost)-1] + 1
-			serverB.set(int64(next), buildDistinctBlockStoredPayload(t, 100+next)) //nolint:gosec // a small sequence
-			b.store(t, next)
-			b.requireHeld(t, 100+next)
-			assert.Equal(t, int32(1), serverB.requests.Load())
-		})
-	}
-}
-
-// b loses events while a has the shard's turn, then publishes nothing more.
-func TestQueueBound_IdlePodRebuildsOnceTheTurnIsFree(t *testing.T) {
-	for name, tc := range map[string]struct {
-		base, lost []uint64
-	}{
-		"with_a_base":    {base: []uint64{0}, lost: []uint64{1, 2}},
-		"without_a_base": {lost: []uint64{0}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, fastCursorPoll)
-			a, serverA := p.addSGLangPod(t, "10.0.0.1")
-			b, serverB := p.addSGLangPod(t, "10.0.0.2")
-			b.storeApplied(t, tc.base...)
-
-			release := takeSGLangTurn(t, a, serverA)
-			last := tc.lost[len(tc.lost)-1]
-			serverB.setBlock(t, int64(last), 100+last) //nolint:gosec // a small sequence
-			b.store(t, tc.lost...)
-			b.requireRefused(t, len(tc.lost))
-			serverB.requirePolls(t, 4)
-			assert.Equal(t, int32(1), serverB.requests.Load(), "the shard's turn is taken")
-
-			release()
-			a.requireHeld(t, 103)
-			b.requireHeld(t, 100+last)
-			assert.Equal(t, int32(2), serverB.requests.Load())
-		})
-	}
-}
-
-// b and c both need a snapshot when the queue has room again.
-func TestQueueBound_WaitingPodsRebuildOneAtATime(t *testing.T) {
-	for name, tc := range map[string]struct {
-		base    []uint64
-		payload []byte
-	}{
-		"gaps":                     {base: []uint64{0}, payload: buildDistinctBlockStoredPayload(t, 105)},
-		"idle_pods_after_a_gap":    {base: []uint64{0}, payload: identified(t, buildEventPayload(t), 0)},
-		"idle_pods_without_a_base": {payload: identified(t, buildEventPayload(t), 0)},
-	} {
-		t.Run(name, func(t *testing.T) {
-			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
-			a, serverA := p.addIndexedVLLMPod(t, "10.0.0.1")
-			b, serverB := p.addVLLMPod(t, "10.0.0.2")
-			c, serverC := p.addVLLMPod(t, "10.0.0.3")
-			b.storeApplied(t, tc.base...)
-			c.storeApplied(t, tc.base...)
-
-			release := takeTurn(t, a, serverA)
-			for _, pod := range []*boundedPod{b, c} {
-				pod.send(t, 5, tc.payload)
-				pod.send(t, 6, tc.payload)
-				pod.requireReceived(t, len(tc.base)+2)
-			}
-			release()
-			a.requireHeld(t, 104)
-
-			serverB.mu.Lock()
-			serverB.silent = true
-			serverB.mu.Unlock()
-			b.send(t, 7, tc.payload)
-			requireRequests(t, serverB, 1)
-			c.send(t, 7, tc.payload)
-			c.send(t, 8, tc.payload)
-			c.requireReceived(t, len(tc.base)+4)
-			assert.Equal(t, int32(0), serverC.requests.Load(), "b has the shard's turn")
-		})
-	}
-}
-
-// The queue refuses b's event, and b's request fails. When the queue has room again,
-// a still has the turn.
-func TestQueueBound_PodWaitsForTheTurnAfterAFailedSnapshot(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2,
-		kvevents.ReplayTimersForTest{Cooldown: time.Nanosecond})
-	a, serverA := p.addIndexedVLLMPod(t, "10.0.0.1")
-	b, serverB := p.addIndexedVLLMPod(t, "10.0.0.2")
-	serverA.mu.Lock()
-	serverA.silent = true
-	serverA.mu.Unlock()
-	serverB.set(unavailableCut)
-
-	release := a.storeAndStall(t, 1)
-	b.store(t, 1, 2, 3)
-	require.Eventually(t, func() bool {
-		return testutil.ToFloat64(metrics.ZMQErrors.WithLabelValues(b.id, "snapshot")) == 1
-	}, 5*time.Second, 5*time.Millisecond, "b's request must fail")
-	a.store(t, 2)
-	requireRequests(t, serverA, 1)
-	release()
-	requireQueueDepth(t, 0)
-
-	b.store(t, 4)
-	b.requireHeld(t, 100, 104)
-	assert.Equal(t, int32(1), serverB.requests.Load(), "the shard's turn is taken")
-}
-
-// b connects while a has the turn, and its engine is idle.
-func TestQueueBound_PodThatConnectsWaitsForTheTurn(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, fastCursorPoll)
-	a, serverA := p.addSGLangPod(t, "10.0.0.1")
-	release := takeSGLangTurn(t, a, serverA)
-
-	serverB, endpointB := p.startSGLangServer(t, "10.0.0.2")
-	serverB.setBlock(t, 0, 100)
-	b := p.addPod(t, "10.0.0.2", endpointB, nil)
-	serverB.requirePolls(t, 4)
-	assert.Equal(t, int32(0), serverB.requests.Load(), "the shard's turn is taken")
-
-	release()
-	a.requireHeld(t, 103)
-	b.requireHeld(t, 100)
-	assert.Equal(t, int32(1), serverB.requests.Load())
-}
-
-func TestQueueBound_GapBehindAQueuedSnapshotIsNotACooldownDrop(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.ReplayTimersForTest{})
-	pod, server := p.addIndexedVLLMPod(t, "10.0.0.1")
-
-	release := pod.storeAndStall(t, 1)
-	server.set(5, buildDistinctBlockStoredPayload(t, 105))
-	pod.store(t, 5)
-	requireRequests(t, server, 1)
-	pod.store(t, 8)
-	require.Eventually(t, func() bool { return pod.dropped("snapshot_queued") == 1 },
-		5*time.Second, 5*time.Millisecond, "the queued snapshot must hold off the next one")
-	assert.Equal(t, 0, pod.dropped("replay_cooldown")+pod.dropped("queue_full"))
-	release()
-	pod.requireHeld(t, 105)
-}
-
-// The queue has not refused an event of b when b sees the resync.
-func TestQueueBound_ResyncWaitsWhileTheQueueIsFull(t *testing.T) {
+func TestQueueBound_RestartLoadsItsSnapshotIntoAFullQueue(t *testing.T) {
 	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
-	a, serverA := p.addIndexedVLLMPod(t, "10.0.0.1")
-	b, serverB := p.addIndexedVLLMPod(t, "10.0.0.2")
+	a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
+	b, server := p.addIndexedVLLMPod(t, "10.0.0.2")
+	b.storeApplied(t, 1)
 
-	release := takeTurn(t, a, serverA)
-	p.manager.RequestResync(b.endpoint)
-	b.store(t, 1)
-	b.requireRefused(t, 1)
-	assert.Equal(t, int32(0), serverB.requests.Load(), "the queue is full")
-
+	release := a.fillQueue(t, 1, 2)
+	server.set(0, buildDistinctBlockStoredPayload(t, 200))
+	b.send(t, 0, buildDistinctBlockStoredPayload(t, 200))
+	requireOneRequest(t, server)
+	// The event the worker holds, a full queue, the reset of the restart, and the
+	// snapshot's reset and batch.
+	requireQueueDepth(t, 1+2+1+2)
 	release()
-	a.requireHeld(t, 104)
-	serverB.set(2, buildDistinctBlockStoredPayload(t, 102))
-	b.store(t, 2)
-	b.requireHeld(t, 102)
-	// The rebuild covers the resync.
-	b.store(t, 3)
-	b.requireHeld(t, 102, 103)
-	assert.Equal(t, int32(1), serverB.requests.Load())
+	b.requireHeld(t, 200)
+	a.requireHeld(t, 100, 101, 102, 103)
 }
 
 // The new process loses an event of its own while its snapshot cools down.
@@ -728,118 +486,230 @@ func TestQueueBound_RestartForgetsTheRefusedEvents(t *testing.T) {
 	pod.requireHeld(t, 100)
 	release := pod.storeAndStall(t, 1)
 	pod.store(t, 2, 3, 4)
-	requireRequests(t, server, 1)
+	pod.requireRefused(t, 1)
 	release()
-	pod.requireHeld(t, 100, 101)
+	pod.requireHeld(t, 100, 101, 102, 103)
 
 	pod.send(t, 0, buildDistinctBlockStoredPayload(t, 200))
-	requireRequests(t, server, 2)
+	requireOneRequest(t, server)
 	pod.requireHeld(t, 200)
-	refused := pod.dropped("queue_full")
 	pod.store(t, 5)
 	require.Eventually(t, func() bool { return pod.dropped("replay_cooldown") == 1 },
 		5*time.Second, 5*time.Millisecond, "the queue refused no event of the new process")
-	assert.Equal(t, refused, pod.dropped("queue_full"))
+	assert.Equal(t, 1, pod.dropped("queue_full"))
 }
 
-func TestQueueBound_RestartDoesNotWaitForTheTurn(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
-	a, serverA := p.addIndexedVLLMPod(t, "10.0.0.1")
-	b, serverB := p.addIndexedVLLMPod(t, "10.0.0.2")
+// The restarted pod has a base, and its failed snapshot cools down when the gap comes.
+func TestQueueBound_CoolingPodDoesNotCountEmptyBatches(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.ReplayTimersForTest{})
+	pod, server := p.addVLLMPod(t, "10.0.0.1")
+	server.set(unavailableCut)
+	pod.store(t, 0, 1)
+	pod.requireHeld(t, 100, 101)
+	pod.send(t, 0, buildDistinctBlockStoredPayload(t, 200))
+	pod.requireHeld(t, 200)
 
-	release := takeTurn(t, a, serverA)
-	b.store(t, 1)
-	b.requireRefused(t, 1)
-	serverB.set(0, buildDistinctBlockStoredPayload(t, 200))
-	b.send(t, 0, buildDistinctBlockStoredPayload(t, 200))
-	requireRequests(t, serverB, 1)
+	pod.store(t, 5)
+	pod.sendEmpty(t, 6, 7)
+	pod.store(t, 8)
+	pod.sendEmpty(t, 9)
+	pod.requireReceived(t, 8)
+	assert.Equal(t, 2, pod.dropped("replay_cooldown"))
+	assert.Equal(t, 0, pod.dropped("queue_full"))
+}
+
+// b loses events while the queue is full, and asks at its next event after that.
+func TestQueueBound_PodWaitsForTheQueueToDrain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		base, lost []uint64
+	}{
+		"refused_event":     {base: []uint64{0}, lost: []uint64{1, 2}},
+		"gap":               {base: []uint64{0}, lost: []uint64{5, 6}},
+		"first_event":       {lost: []uint64{0, 1}},
+		"joined_mid_stream": {lost: []uint64{1, 2}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+			a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
+			b, server := p.addVLLMPod(t, "10.0.0.2")
+			b.storeApplied(t, tc.base...)
+
+			release := a.fillQueue(t, 1, 2)
+			b.store(t, tc.lost...)
+			b.requireRefused(t, len(tc.lost))
+			assert.Equal(t, 0, b.dropped("replay_cooldown"))
+			assert.Equal(t, int32(0), server.requests.Load(), "the queue is full")
+
+			release()
+			requireQueueDepth(t, 0)
+			next := tc.lost[len(tc.lost)-1] + 1
+			server.set(int64(next), buildDistinctBlockStoredPayload(t, 100+next)) //nolint:gosec // a small sequence
+			b.store(t, next)
+			b.requireHeld(t, 100+next)
+			assert.Equal(t, int32(1), server.requests.Load())
+		})
+	}
+}
+
+// b loses events while the queue is full, then publishes nothing more.
+func TestQueueBound_IdlePodRebuildsOnceTheQueueDrains(t *testing.T) {
+	for name, tc := range map[string]struct {
+		base, lost []uint64
+	}{
+		"with_a_base":    {base: []uint64{0}, lost: []uint64{1, 2}},
+		"without_a_base": {lost: []uint64{0}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, fastCursorPoll)
+			a, _ := p.addSGLangPod(t, "10.0.0.1")
+			b, server := p.addSGLangPod(t, "10.0.0.2")
+			b.storeApplied(t, tc.base...)
+
+			release := a.fillQueue(t, 0, 2)
+			last := tc.lost[len(tc.lost)-1]
+			server.setBlock(t, int64(last), 100+last) //nolint:gosec // a small sequence
+			b.store(t, tc.lost...)
+			b.requireRefused(t, len(tc.lost))
+			server.requirePolls(t, 4)
+			assert.Equal(t, int32(1), server.requests.Load(), "the queue is full")
+
+			release()
+			requireQueueDepth(t, 0)
+			polls := server.cursors.Load()
+			b.requireHeld(t, 100+last)
+			assert.Equal(t, int32(2), server.requests.Load())
+			assert.LessOrEqual(t, server.cursorsAtRequest.Load(), polls+1, "the first poll after the wait must load")
+		})
+	}
+}
+
+// The engine of b restarts while b's stream is silent and the queue is full.
+func TestQueueBound_CursorPollShowsARestartWhileTheQueueIsFull(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, fastCursorPoll)
+	a, _ := p.addSGLangPod(t, "10.0.0.1")
+	b, server := p.addSGLangPod(t, "10.0.0.2")
+	b.storeApplied(t, 0)
+
+	release := a.fillQueue(t, 0, 2)
+	server.setBlock(t, 0, 200)
+	server.mu.Lock()
+	server.publisher = publisherID(1)
+	server.mu.Unlock()
+	require.Eventually(t, func() bool { return server.requests.Load() == 2 }, 5*time.Second, 5*time.Millisecond,
+		"a restart does not wait for the queue")
 	release()
-	a.requireHeld(t, 104)
 	b.requireHeld(t, 200)
 }
 
-func TestQueueBound_RebuiltPodDoesNotWaitAfterAGap(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
-	a, serverA := p.addIndexedVLLMPod(t, "10.0.0.1")
-	b, serverB := p.addIndexedVLLMPod(t, "10.0.0.2")
-	takeTurn(t, b, serverB)()
-	b.requireHeld(t, 104)
+// b connects while the queue is full, and its engine is idle.
+func TestQueueBound_PodThatConnectsWaitsForTheQueueToDrain(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, fastCursorPoll)
+	a, _ := p.addSGLangPod(t, "10.0.0.1")
+	release := a.fillQueue(t, 0, 2)
 
-	releaseEvent := takeTurn(t, a, serverA)
-	// The worker takes the reset and then the batch of a's snapshot, which leaves
-	// the queue empty while a still has the turn.
-	releaseReset := p.stall(t)
-	entered := p.consumer.enteredCount()
-	releaseEvent()
-	require.Eventually(t, func() bool { return p.consumer.enteredCount() > entered }, 5*time.Second, 5*time.Millisecond)
-	releaseBatch := p.stall(t)
-	releaseReset()
-	require.Eventually(t, func() bool { return p.consumer.enteredCount() > entered+1 }, 5*time.Second, 5*time.Millisecond)
+	server, endpoint := p.startSGLangServer(t, "10.0.0.2")
+	server.setBlock(t, 0, 100)
+	b := p.addPod(t, "10.0.0.2", endpoint, nil)
+	server.requirePolls(t, 4)
+	assert.Equal(t, int32(0), server.requests.Load(), "the queue is full")
 
-	serverB.set(6, buildDistinctBlockStoredPayload(t, 106))
-	b.store(t, 6)
-	requireRequests(t, serverB, 2)
-	releaseBatch()
-	a.requireHeld(t, 104)
-	b.requireHeld(t, 106)
+	release()
+	b.requireHeld(t, 100)
+	assert.Equal(t, int32(1), server.requests.Load())
 }
 
-// a restarts while its first snapshot is queued. The worker is past that one, and
-// the snapshot of the new process still fills the queue.
-func TestQueueBound_SecondSnapshotKeepsTheTurn(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
-	a, serverA := p.addIndexedVLLMPod(t, "10.0.0.1")
-	b, serverB := p.addIndexedVLLMPod(t, "10.0.0.2")
-
-	releaseEvent := takeTurn(t, a, serverA)
-	serverA.set(0, buildDistinctBlockStoredPayload(t, 200))
-	a.send(t, 0, buildDistinctBlockStoredPayload(t, 200))
-	a.store(t, 1) // refused once the second snapshot is queued
-	a.requireRefused(t, 2)
-	// The next message the worker applies is the reset of the restart.
-	releaseReset := p.stall(t)
-	entered := p.consumer.enteredCount()
-	releaseEvent()
-	require.Eventually(t, func() bool { return p.consumer.enteredCount() > entered }, 5*time.Second, 5*time.Millisecond)
-
-	b.store(t, 1, 2)
-	b.requireRefused(t, 2)
-	assert.Equal(t, int32(0), serverB.requests.Load(), "a's second snapshot is still queued")
-	releaseReset()
-	a.requireHeld(t, 200)
-	serverB.set(3, buildDistinctBlockStoredPayload(t, 103))
-	b.store(t, 3)
-	b.requireHeld(t, 103)
-}
-
-// b's engine publishes while b's stream is silent, so b reconnects while a has the
-// shard's turn.
-func TestQueueBound_ReconnectWaitsForTheTurn(t *testing.T) {
+// b's engine publishes while b's stream is silent, so b reconnects while the queue is
+// full.
+func TestQueueBound_PodThatReconnectsWaitsForTheQueueToDrain(t *testing.T) {
 	timers := fastCursorPoll
 	timers.RetryInterval = time.Millisecond
 	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, timers)
-	a, serverA := p.addSGLangPod(t, "10.0.0.1")
-	b, serverB := p.addSGLangPod(t, "10.0.0.2")
-	serverB.setBlock(t, 0, 100)
-	b.store(t, 0)
-	b.requireHeld(t, 100)
+	a, _ := p.addSGLangPod(t, "10.0.0.1")
+	b, server := p.addSGLangPod(t, "10.0.0.2")
+	b.storeApplied(t, 0)
 
-	release := takeSGLangTurn(t, a, serverA)
-	serverB.setBlock(t, 2, 102)
-	serverB.mu.Lock()
-	serverB.cursorStep = 1
-	serverB.mu.Unlock()
+	release := a.fillQueue(t, 0, 2)
+	server.setBlock(t, 2, 102)
+	server.mu.Lock()
+	server.cursorStep = 1
+	server.mu.Unlock()
 	b.store(t, 1, 2)
 	b.requireRefused(t, 2)
 	require.Eventually(t, func() bool {
 		return testutil.ToFloat64(metrics.SubscriberReconnections.WithLabelValues(b.id)) >= 1
 	}, 5*time.Second, 5*time.Millisecond)
-	serverB.requirePolls(t, 2)
-	assert.Equal(t, int32(1), serverB.requests.Load(), "the shard's turn is taken")
+	server.requirePolls(t, 2)
+	assert.Equal(t, int32(1), server.requests.Load(), "the queue is full")
 
 	release()
-	a.requireHeld(t, 103)
 	b.requireHeld(t, 102)
+}
+
+// b's stream delivers, but the full queue refuses its events, and the cursor moves between
+// two polls.
+func TestQueueBound_PodWithRefusedEventsDoesNotReconnect(t *testing.T) {
+	timers := fastCursorPoll
+	timers.RetryInterval = time.Millisecond
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, timers)
+	a, _ := p.addSGLangPod(t, "10.0.0.1")
+	b, server := p.addSGLangPod(t, "10.0.0.2")
+	b.storeApplied(t, 0)
+
+	release := a.fillQueue(t, 0, 2)
+	for i, seq := range []uint64{1, 2} {
+		b.store(t, seq)
+		b.requireRefused(t, i+1)
+		server.setBlock(t, int64(seq), 100+seq) //nolint:gosec // a small sequence
+		server.requirePolls(t, 4)
+	}
+
+	release()
+	b.requireHeld(t, 102)
+	assert.Equal(t, int32(2), server.requests.Load())
+	assert.Zero(t, testutil.ToFloat64(metrics.SubscriberReconnections.WithLabelValues(b.id)))
+}
+
+func TestQueueBound_ResyncWaitsForTheQueueToDrain(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
+	b, server := p.addIndexedVLLMPod(t, "10.0.0.2")
+
+	release := a.fillQueue(t, 1, 2)
+	p.manager.RequestResync(b.endpoint)
+	b.sendEmpty(t, 1, 2)
+	b.requireReceived(t, 3)
+	assert.Equal(t, int32(0), server.requests.Load(), "the queue is full")
+
+	release()
+	requireQueueDepth(t, 0)
+	server.set(3, buildDistinctBlockStoredPayload(t, 103))
+	b.store(t, 3)
+	requireOneRequest(t, server)
+}
+
+func TestQueueBound_SnapshotAfterALossCoversTheResync(t *testing.T) {
+	for name, base := range map[string][]uint64{"with_a_base": {0}, "without_a_base": nil} {
+		t.Run(name, func(t *testing.T) {
+			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+			a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
+			b, server := p.addVLLMPod(t, "10.0.0.2")
+			b.storeApplied(t, base...)
+
+			release := a.fillQueue(t, 1, 2)
+			p.manager.RequestResync(b.endpoint)
+			b.store(t, 1)
+			b.requireRefused(t, 1)
+
+			release()
+			requireQueueDepth(t, 0)
+			server.set(2, buildDistinctBlockStoredPayload(t, 102))
+			b.store(t, 2)
+			b.requireHeld(t, 102)
+			b.store(t, 3)
+			b.requireHeld(t, 102, 103)
+			assert.Equal(t, int32(1), server.requests.Load())
+		})
+	}
 }
 
 // idle has an event in the queue and is up to date when the queue fills.
@@ -862,19 +732,25 @@ func TestQueueBound_RefusedEmptyBatchDoesNotRebuildThePod(t *testing.T) {
 	idle.store(t, 4)
 	idle.requireHeld(t, 100, 101, 104)
 	assert.Equal(t, int32(0), server.requests.Load(), "the pod missed no events")
-	assert.Equal(t, 0, idle.dropped("superseded"))
 	assert.Equal(t, 0, idle.dropped("queue_full"))
 }
 
-// b loses one event while a has the shard's turn, then its engine is idle.
+// b loses one event while the queue is full, then its engine is idle.
 func TestQueueBound_WaitingPodDoesNotCountEmptyBatches(t *testing.T) {
 	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
-	a, serverA := p.addIndexedVLLMPod(t, "10.0.0.1")
-	b, _ := p.addIndexedVLLMPod(t, "10.0.0.2")
+	a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
+	b, server := p.addIndexedVLLMPod(t, "10.0.0.2")
 
-	takeTurn(t, a, serverA)
+	release := a.fillQueue(t, 1, 2)
 	b.store(t, 1)
 	b.sendEmpty(t, 2, 3, 4)
 	b.requireReceived(t, 5)
 	assert.Equal(t, 1, b.dropped("queue_full"))
+
+	// The empty batch after the queue drains brings the lost event back.
+	release()
+	requireQueueDepth(t, 0)
+	server.set(5, buildDistinctBlockStoredPayload(t, 101))
+	b.sendEmpty(t, 5)
+	b.requireHeld(t, 101)
 }

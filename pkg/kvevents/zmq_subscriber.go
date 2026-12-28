@@ -45,8 +45,6 @@ const (
 
 	dropReasonQueueFull      = "queue_full"
 	dropReasonReplayCooldown = "replay_cooldown"
-	dropReasonSnapshotQueued = "snapshot_queued"
-	dropReasonSuperseded     = "superseded"
 )
 
 // replayTimers configures the snapshot cooldown, the cursor poll and the wait
@@ -131,12 +129,6 @@ type zmqSubscriber struct {
 
 	// shard is the queue of sourceEndpoint, nil without one.
 	shard *shardQueue
-	// queued is guarded by the shard's lock.
-	queued queueState
-	// droppedOnFull is set when a frame is dropped because the queue is full: the
-	// queue refused it, or another pod had the rebuild turn. It is cleared when a
-	// snapshot is queued or the engine restarts.
-	droppedOnFull bool
 }
 
 // newZMQSubscriber creates a new ZMQ subscriber.
@@ -361,12 +353,15 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			z.lastSeq = 0
 			z.hasLastSeq = false
 			z.hasLastLiveSeq = false
+			z.lastReplayFailure = time.Time{}
 			snapshotAttempted = true
 			z.rebuild(ctx, topic, rebuildRestarted)
 			// Gaps in the new stream are measured from this frame. A failed
 			// reply's cursor can be past frames that are still to arrive.
 			z.countedCursor = -1
-		} else if z.resync.Load() {
+		} else if z.hasLastSeq && seq <= z.lastSeq+1 && z.resync.Load() {
+			// A pod with a gap or without a base loads a snapshot below, which also
+			// covers these consumers.
 			snapshotAttempted, _ = z.rebuild(ctx, topic, rebuildResync)
 		}
 
@@ -384,8 +379,8 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		if z.hasLastSeq && seq > z.lastSeq+1 {
 			missed := seq - z.lastSeq - 1
-			// A frame dropped in cooldown leaves lastSeq behind, and the
-			// sequences up to it are already counted.
+			// A dropped frame leaves lastSeq behind, and the sequences up to it are
+			// already counted.
 			countedThrough := z.lastSeq
 			if hadLiveSeq {
 				countedThrough = max(countedThrough, prevLiveSeq)
@@ -402,7 +397,13 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				continue
 			}
 			if requested, _ := z.rebuild(ctx, topic, rebuildGap); !requested {
-				z.countDropped(payload)
+				if !emptyBatch(payload) {
+					reason := dropReasonQueueFull
+					if z.coolingDown() {
+						reason = dropReasonReplayCooldown
+					}
+					metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
+				}
 				debugLogger.Info("Dropping event until a snapshot can load",
 					"lastSeq", z.lastSeq, "currentSeq", seq, "missed", missed,
 					"endpoint", z.endpoint)
@@ -424,9 +425,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 					metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - seen - 1))
 				}
 				z.setLiveOnly(true)
-				if !z.addTask(ctx, topic, seq, payload) {
-					z.droppedOnFull = true
-				}
+				z.addTask(ctx, topic, seq, payload)
 				continue
 			}
 		}
@@ -439,12 +438,9 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		logger.V(logging.TRACE).Info("Received message from zmq subscriber",
 			"topic", topic, "seq", seq, "payloadSize", len(payload))
-		// A pod with a base loses nothing when the queue refuses an empty batch.
+		// A refused event leaves lastSeq behind, so the next frame or cursor poll shows
+		// a gap. A refused empty batch loses nothing.
 		if !z.addTask(ctx, topic, seq, payload) && !emptyBatch(payload) {
-			z.droppedOnFull = true
-			// The snapshot covers this frame: engines record an event before they send it.
-			// If one did not, the next frame would show a gap and start another rebuild.
-			z.rebuild(ctx, topic, rebuildQueueFull)
 			continue
 		}
 		z.lastSeq = seq
@@ -455,30 +451,6 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 	}
 }
 
-func (z *zmqSubscriber) countDropped(payload []byte) {
-	reason := dropReasonQueueFull
-	switch {
-	case z.droppedOnFull:
-	case z.snapshotQueued():
-		reason = dropReasonSnapshotQueued
-	case z.coolingDown():
-		reason = dropReasonReplayCooldown
-	default:
-		// A different pod has the turn of the full queue. This one still needs a turn
-		// once the queue has room, or all that wait would load at the same time.
-		z.droppedOnFull = true
-	}
-	if !emptyBatch(payload) {
-		metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
-	}
-}
-
-func (z *zmqSubscriber) countSuperseded(n int) {
-	if n > 0 {
-		metrics.EventsDropped.WithLabelValues(z.podIdentifier, dropReasonSuperseded).Add(float64(n))
-	}
-}
-
 // rebuildReason is why a subscriber loads a snapshot.
 type rebuildReason string
 
@@ -486,17 +458,20 @@ const (
 	rebuildConnected rebuildReason = "connected"
 	rebuildJoined    rebuildReason = "joined mid-stream"
 	rebuildGap       rebuildReason = "gap in the event sequence"
-	rebuildQueueFull rebuildReason = "event queue full"
 	rebuildCursor    rebuildReason = "cursor ahead of the stream"
 	rebuildRestarted rebuildReason = "publisher restarted"
 	rebuildResync    rebuildReason = "resync requested"
 )
 
 // rebuild is the only way to load a snapshot. It reports whether it requested one,
-// and whether that one loaded. A failed load keeps the pod's blocks until a later
-// one replaces them.
+// and whether that one loaded. A restart does not wait: its reset has already
+// cleared the pod. Without a reset first, a failed load keeps the pod's blocks.
 func (z *zmqSubscriber) rebuild(ctx context.Context, topic string, reason rebuildReason) (requested, loaded bool) {
-	if !z.mayRebuild(reason) {
+	if reason != rebuildRestarted && !z.canAttemptReplay() {
+		return false, false
+	}
+	// A consumer that keeps failing rebuilds the endpoint at most once per cooldown.
+	if reason == rebuildResync && !z.lastResync.IsZero() && time.Since(z.lastResync) < z.replayTimers.Cooldown {
 		return false, false
 	}
 	log.FromContext(ctx).WithName("zmq-snapshot").Info("Requesting snapshot", "reason", reason,
@@ -505,40 +480,7 @@ func (z *zmqSubscriber) rebuild(ctx context.Context, topic string, reason rebuil
 		return true, z.resyncConsumers(ctx, topic)
 	}
 	z.hasLastSeq = false
-	loaded = z.requestSnapshot(ctx, topic, reason == rebuildConnected)
-	if z.shard != nil {
-		z.shard.endRebuild(z)
-	}
-	return true, loaded
-}
-
-// mayRebuild holds every rule on when a snapshot has to wait. It takes the shard's
-// turn if the rebuild needs one.
-func (z *zmqSubscriber) mayRebuild(reason rebuildReason) bool {
-	if reason == rebuildRestarted {
-		// The pod is already cleared, so waiting would only leave it empty.
-		return true
-	}
-	if !z.canAttemptReplay() {
-		return false
-	}
-	needsTurn := z.droppedOnFull || (z.shard != nil && z.shard.Len() >= z.shard.maxDepth)
-	if reason == rebuildResync {
-		// A consumer that keeps failing rebuilds the endpoint at most once per
-		// cooldown. The rebuild after a full queue covers these consumers too.
-		return !needsTurn &&
-			(z.lastResync.IsZero() || time.Since(z.lastResync) >= z.replayTimers.Cooldown)
-	}
-	// While the queue is full, and for a pod that lost events to it, rebuilds take
-	// turns, so that the snapshots do not pile up in the queue.
-	return !needsTurn || z.shard == nil || z.shard.beginRebuild(z)
-}
-
-// supersedesOnFull reports whether a refused event drops the pod's queued live
-// events. Only a snapshot brings them back, so the last request for one must not
-// have failed.
-func (z *zmqSubscriber) supersedesOnFull() bool {
-	return z.shard != nil && z.snapshotEndpoint != "" && z.lastReplayFailure.IsZero() && !z.snapshotsFailed()
+	return true, z.requestSnapshot(ctx, topic, reason == rebuildConnected)
 }
 
 // addTask hands a live received message to the pool, carrying the receive span's
@@ -548,18 +490,13 @@ func (z *zmqSubscriber) supersedesOnFull() bool {
 func (z *zmqSubscriber) addTask(ctx context.Context, topic string, seq uint64, payload []byte) bool {
 	msg, span := z.newTask(ctx, topic, seq, payload, false)
 	defer span.End()
-	msg.live = true
-	if z.shard != nil {
-		msg.owner = z
-	}
 	z.queueMu.Lock()
 	defer z.queueMu.Unlock()
 	if z.retired {
 		return true
 	}
 	msg.subscriberMetrics = z.subscriberMetrics
-	accepted, superseded := z.pool.offerLive(msg, z.supersedesOnFull())
-	z.countSuperseded(superseded)
+	accepted := z.pool.offerLive(msg)
 	if !accepted && !emptyBatch(payload) {
 		metrics.EventsDropped.WithLabelValues(z.podIdentifier, dropReasonQueueFull).Inc()
 		span.SetStatus(codes.Error, "event queue full")
@@ -620,14 +557,8 @@ func (z *zmqSubscriber) enqueueSnapshot(msgs []*RawMessage) {
 	}
 	for _, msg := range msgs {
 		msg.subscriberMetrics = z.subscriberMetrics
+		z.pool.AddTask(msg)
 	}
-	if z.shard == nil {
-		for _, msg := range msgs {
-			z.pool.AddTask(msg)
-		}
-		return
-	}
-	z.countSuperseded(z.pool.addSnapshot(z, msgs))
 }
 
 func (z *zmqSubscriber) enqueue(msg *RawMessage) {
@@ -641,11 +572,9 @@ func (z *zmqSubscriber) enqueue(msg *RawMessage) {
 }
 
 // resetForSource resets every consumer of the endpoint after a restart. A pending
-// resync is dropped: the reset consumers rebuild with the others. Events that a
-// full queue refused belong to the previous process.
+// resync is dropped: the reset consumers rebuild with the others.
 func (z *zmqSubscriber) resetForSource(topic string) {
 	z.resync.Store(false)
-	z.droppedOnFull = false
 	z.enqueue(&RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true})
 }
 
@@ -687,14 +616,10 @@ func (z *zmqSubscriber) retire(resetSource bool) {
 	}
 }
 
-// canAttemptReplay reports whether a snapshot can load. One requested while another
-// is queued would only wait behind it.
+// canAttemptReplay reports whether a snapshot can load. One queued behind many
+// events would reach the worker late.
 func (z *zmqSubscriber) canAttemptReplay() bool {
-	return !z.snapshotQueued() && !z.snapshotsFailed() && !z.coolingDown()
-}
-
-func (z *zmqSubscriber) snapshotQueued() bool {
-	return z.shard != nil && z.shard.snapshotQueued(z)
+	return !z.snapshotsFailed() && !z.coolingDown() && (z.shard == nil || z.shard.belowLowWatermark())
 }
 
 func (z *zmqSubscriber) coolingDown() bool {
@@ -755,12 +680,14 @@ func (z *zmqSubscriber) setLiveOnly(liveOnly bool) {
 // at the next poll the publisher answers, the stream is still behind it:
 // batches in flight at the first poll would have arrived by then. If the
 // cursor is the same at both polls, batches were lost before the publisher
-// went idle, and a new snapshot fills them. If it moved, pollCursor returns
-// true for the subscriber to reconnect. A publisher that cannot serve a
-// snapshot is still polled, and its gaps are counted without one.
+// went idle, and a new snapshot fills them. If it moved and no live frame has
+// reached it, pollCursor returns true for the subscriber to reconnect. A
+// publisher that cannot serve a snapshot is still polled, and its gaps are
+// counted without one.
 func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotDecoder) bool {
 	failed := z.snapshotsFailed()
-	if time.Since(z.lastFrameAt) < z.replayTimers.CursorPoll || (!failed && !z.canAttemptReplay()) {
+	// A long queue holds off a snapshot but not the poll, which can show a restart.
+	if time.Since(z.lastFrameAt) < z.replayTimers.CursorPoll || (!failed && z.coolingDown()) {
 		return false
 	}
 	logger := log.FromContext(ctx).WithName("zmq-cursor").WithValues("podIdentifier", z.podIdentifier)
@@ -786,6 +713,7 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 		z.lastSeq, z.hasLastSeq, z.hasLastLiveSeq = 0, false, false
 		z.publisherID = nil
 		z.cursorAhead, z.countedCursor = -1, -1
+		z.lastReplayFailure = time.Time{}
 		z.rebuild(ctx, topic, rebuildRestarted)
 		return false
 	}
@@ -804,8 +732,10 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 		case z.cursorAhead < 0:
 			z.cursorAhead = state.Cut
 		default:
-			z.cursorAhead = -1
-			z.rebuild(ctx, topic, rebuildCursor)
+			// If the load has to wait, the next poll tries again.
+			if requested, _ := z.rebuild(ctx, topic, rebuildCursor); requested {
+				z.cursorAhead = -1
+			}
 		}
 		return false
 	}
@@ -823,11 +753,11 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 		return false
 	}
 	missed := uint64(state.Cut) - seen
-	// Frames dropped in cooldown leave lastSeq behind, and the sequences up to
-	// the last of them are already counted.
+	// Dropped frames leave lastSeq behind, and the sequences up to the last of
+	// them are already counted.
 	counted, _ := z.countedThrough()
 	z.countedCursor = state.Cut
-	moved := state.Cut != z.cursorAhead
+	moved := state.Cut != z.cursorAhead && uint64(state.Cut) > counted
 	z.cursorAhead = -1
 	if uint64(state.Cut) > counted {
 		metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
@@ -847,7 +777,7 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 		return false
 	}
 	if requested, _ := z.rebuild(ctx, topic, rebuildCursor); !requested {
-		// Another pod has the shard's turn. The next poll tries again.
+		// The next poll tries again.
 		z.cursorAhead = state.Cut
 	}
 	return false
@@ -924,7 +854,6 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 	for _, span := range spans {
 		span.End()
 	}
-	z.droppedOnFull = false
 	// A cut of -1 is a publisher that has not published yet.
 	z.lastSeq, z.hasLastSeq = 0, false
 	if cut >= 0 {

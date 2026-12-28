@@ -98,15 +98,6 @@ type RawMessage struct {
 	resync bool
 	// replayed marks batches delivered from a snapshot rebuild.
 	replayed bool
-	// live marks an event from the live stream.
-	live bool
-	// owner is the subscriber whose queueState tracks the message, nil for a
-	// message the worker always applies.
-	owner *zmqSubscriber
-	// generation is owner's generation when the message was queued.
-	generation uint64
-	// endsSnapshot marks the last message of a snapshot.
-	endsSnapshot bool
 	// SpanContext links processing back to the span that received the message,
 	// bridging the worker-queue boundary. Only the span identity crosses, never
 	// the subscriber's context: a subscriber reconnect cancels that context, and

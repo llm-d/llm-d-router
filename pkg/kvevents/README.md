@@ -37,19 +37,17 @@ engines.
   16384) refuses live events and counts them as `queue_full` drops. Resets,
   removals and snapshots always go in, so a queue can exceed the bound by the
   snapshots it holds.
-  - A pod with a snapshot endpoint is rebuilt. Its queued live events are skipped
-    and counted as `superseded` drops, and the subscriber requests a snapshot at
-    once. If the pod's last snapshot request failed, its queued events stay, and the
-    next request waits out the cooldown.
-  - While a worker's queue is full, one of its pods at a time loads a snapshot, for
-    any reason except an engine restart, which does not wait. A pod that lost events
-    to the full queue also waits for its turn once the queue has room.
-  - A pod that waits for its turn or for the cooldown asks again at its next
-    message. An SGLang pod also asks at the cursor poll while its stream is silent.
-    An idle vLLM engine that serves snapshots sends an empty batch every second, so
-    its pod tries again within about a second.
-  - A refused batch without events is not counted as a drop, and a pod that missed no
-    events is not rebuilt for it.
+  - A pod with a snapshot endpoint keeps its indexed state and its queued events, and
+    loads a snapshot once the queue is below a quarter of the bound. Until then, its
+    further events are dropped as `queue_full`. A snapshot waits in the same way
+    after any other gap, on connect, and for a resync, but not after an engine
+    restart. A pod that has no base yet follows live events while it waits.
+  - A waiting pod checks the queue at its next message. An SGLang pod also checks at
+    the cursor poll while its stream is silent. An idle vLLM engine that serves
+    snapshots sends an empty batch every second, so its pod checks within about a
+    second.
+  - A batch without events is not counted as a drop, also during the snapshot
+    cooldown. A pod that missed no events is not rebuilt when the queue refuses one.
   - A pod without a snapshot endpoint keeps its indexed state and its queued events,
     and the refused events stay missed.
 - **Engine keys.** The index stores each engine block hash under a hash of the

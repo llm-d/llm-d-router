@@ -65,6 +65,8 @@ type chunkedSnapshotServer struct {
 	withoutTopic bool
 	requests     atomic.Int32
 	cursors      atomic.Int32
+	// cursorsAtRequest is the value of cursors at the last snapshot request.
+	cursorsAtRequest atomic.Int32
 }
 
 // header encodes a KVSnapshotHeader. The caller holds mu.
@@ -116,6 +118,7 @@ func startChunkedSnapshotServer(t *testing.T, ctx context.Context) (*chunkedSnap
 			if string(msg.Frames[2]) != "snapshot" {
 				continue
 			}
+			server.cursorsAtRequest.Store(server.cursors.Load())
 			server.requests.Add(1)
 			server.mu.Lock()
 			status := server.status

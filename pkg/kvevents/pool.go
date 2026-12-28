@@ -245,10 +245,9 @@ type Config struct {
 	// EventRecordingPath enables wire-event recording when set: every event
 	// message the pool queues is appended to this file as a length-delimited
 	// record, capturing the stream Pool.ReplayFile feeds back. Events refused at
-	// MaxQueueDepth are not recorded, and queued events that a snapshot
-	// supersedes are. Records buffer and flush in batches; the final buffered
-	// bytes reach the file when the pool shuts down, so a pool whose owner never
-	// calls Shutdown loses the tail of its recording. Leave it unset outside
+	// MaxQueueDepth are not recorded. Records buffer and flush in batches; the final
+	// buffered bytes reach the file when the pool shuts down, so a pool whose owner
+	// never calls Shutdown loses the tail of its recording. Leave it unset outside
 	// a capture or replay session.
 	EventRecordingPath string `json:"eventRecordingPath,omitempty"`
 	// PodDiscoveryConfig holds the configuration for pod discovery.
@@ -636,28 +635,15 @@ func (p *Pool) AddTask(task *RawMessage) {
 	p.dispatch(task)
 }
 
-// offerLive queues a live event unless its shard is at Config.MaxQueueDepth.
-// See shardQueue.offer for supersede.
-func (p *Pool) offerLive(task *RawMessage, supersede bool) (accepted bool, superseded int) {
-	accepted, superseded = p.queueFor(task).offer(task, supersede)
-	if accepted {
-		if p.recorder != nil {
-			p.recorder.record(task)
-		}
-		p.addQueueDepth(1)
+func (p *Pool) offerLive(task *RawMessage) bool {
+	if !p.queueFor(task).offer(task) {
+		return false
 	}
-	return accepted, superseded
-}
-
-func (p *Pool) addSnapshot(z *zmqSubscriber, msgs []*RawMessage) (superseded int) {
 	if p.recorder != nil {
-		for _, m := range msgs {
-			p.recorder.record(m)
-		}
+		p.recorder.record(task)
 	}
-	superseded = z.shard.addSnapshot(z, msgs)
-	p.addQueueDepth(int64(len(msgs)))
-	return superseded
+	p.addQueueDepth(1)
+	return true
 }
 
 func (p *Pool) dispatch(task *RawMessage) {
@@ -692,9 +678,7 @@ func (p *Pool) worker(ctx context.Context, workerIndex int) {
 		// Use a nested func to ensure Done is always called.
 		func(task *RawMessage) {
 			defer queue.Done(task)
-			if queue.take(task) {
-				p.processRawMessage(ctx, task)
-			}
+			p.processRawMessage(ctx, task)
 			// Task succeeded, remove it from the queue.
 			queue.Forget(task)
 		}(task)
