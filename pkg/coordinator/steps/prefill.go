@@ -490,17 +490,18 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 // their placeholder spans for routing.
 func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipeline.RequestContext, ecParams map[string]any, body map[string]any) ([]reqcommon.MMPlaceholderSpan, error) {
 	entries := reqCtx.MultimodalEntries
+	originalGenerate := reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate
 	if reqCtx.MMPayload == "" {
 		// The only consumer of the per-entry mm_metadata/kwargs_data choice;
 		// see buildPrefillMMFeatures. A text-only request omits features
 		// entirely.
-		if features := buildPrefillMMFeatures(entries, ecParams); features != nil {
+		features, hasFeatures := reqCtx.Body["features"]
+		if originalGenerate && hasFeatures {
+			body["features"] = features
+		} else if features := buildPrefillMMFeatures(entries, ecParams); features != nil {
 			body["features"] = features
 		}
-		if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate {
-			if features, ok := reqCtx.Body["features"]; ok {
-				body["features"] = features
-			}
+		if originalGenerate {
 			copyGenerateContentParts(body, reqCtx.Body)
 		}
 		return nil, nil

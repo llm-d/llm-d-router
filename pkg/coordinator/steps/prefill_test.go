@@ -1839,7 +1839,7 @@ func TestPrefillStep_GenerateRenderedFeaturesMatchDecode(t *testing.T) {
 				KVTransferParams: make(map[string]any),
 			}
 
-			prefillBody, err := prefill.(*PrefillStep).buildPrefillBody(t.Context(), reqCtx, reqcommon.APITypeVLLMGenerate)
+			prefillBody, _, err := prefill.(*PrefillStep).buildPrefillBody(t.Context(), reqCtx, reqcommon.APITypeVLLMGenerate)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1894,7 +1894,7 @@ func TestPrefillStep_TokensFormatDoesNotCopyChatContentParts(t *testing.T) {
 	if format != reqcommon.APITypeVLLMGenerate {
 		t.Fatalf("expected tokens worker format to resolve Chat Completions to generate, got %v", format)
 	}
-	body, err := prefill.buildPrefillBody(context.Background(), reqCtx, format)
+	body, _, err := prefill.buildPrefillBody(context.Background(), reqCtx, format)
 	if err != nil {
 		t.Fatal(err)
 	}

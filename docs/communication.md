@@ -653,7 +653,7 @@ For image 0 (given `token_ids[0]=1` as BOS, `token_ids[1]=32000` as placeholder 
 
 #### Request when render omitted the tensors
 
-When the render step omits the tensors (see [2.A](#response-with-mm_payload-none)), the request carries the entry's media from the client request as one `content_parts` item and no `features`. vLLM accepts `content_parts` or `features` but not both, and expands the placeholder of a `content_parts` prompt itself, so `token_ids` is BOS plus one placeholder token:
+When the render step omits the tensors (see [2.A](#response-with-mm_payload-none)), this coordinator-built encode sub-request carries the entry's media from the client request as one `content_parts` item and no `features`. vLLM expands the placeholder of a `content_parts` prompt itself, so `token_ids` is BOS plus one placeholder token:
 
 ```json
 {
@@ -1541,5 +1541,5 @@ A `/inference/v1/generate` client request is already tokenized (`token_ids` in t
 2. **render**: no upstream call -- parses `token_ids` and `features` from the body, validates `sampling_params` and placeholder bounds, and populates `TokenIDs` + `MultimodalEntries` (see [2.C](#2c-inferencev1generate))
 3. **conditional-decode**: forwards the original body (`token_ids` + `features`) to `/inference/v1/generate` with `x-llm-d-epp-profile: decode` and `Prefer: if-available`
 4. **encode**: skipped entirely. We choose not to use encoder disaggregation (a separate encode stage that produces embeddings and hands them to prefill via EC handoff) for `/inference/v1/generate` due to [vllm-project/vllm#46722](https://github.com/vllm-project/vllm/issues/46722). Instead the prefill worker runs the vision encoder inline from `kwargs_data`, so there is no encode fan-out and no EC handoff, and the preprocessed pixel tensor is shipped once (to prefill) instead of twice (to a separate encoder and then to prefill). That remaining copy still carries the full preprocessed tensor; shrinking it by sending the raw image for prefill to preprocess is proposed in the same issue
-5. **prefill**: sends `token_ids` + `features` (+ `kwargs_data`), with `kv_transfer_params` at the top level. No `ec_transfer_params`, since encode did not run. In a pipeline without a render step, prefill sends the client's `token_ids`, `features`, and `content_parts` unchanged, as decode does
+5. **prefill**: HTTP prefill preserves the client's `token_ids`, raw `features`, `content_parts`, `mm_processor_kwargs`, and `media_io_kwargs` with or without a render step, and adds `kv_transfer_params` at the top level. No `ec_transfer_params` is sent, since encode did not run. When `features` and `content_parts` coexist, current vLLM requires the raw placeholders to occur after the final feature range. The HTTP-to-gRPC adapter rejects mixed input, so mixed compatibility applies to HTTP workers
 6. **decode**: sends `token_ids` with `kv_transfer_params` at the top level
