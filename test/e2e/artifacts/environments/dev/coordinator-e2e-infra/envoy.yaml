@@ -175,7 +175,6 @@ data:
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-                          suppress_envoy_headers: true
                     http2_protocol_options:
                       max_concurrent_streams: 100
                       initial_stream_window_size: 65536
@@ -287,6 +286,9 @@ data:
           health_checks:
             - timeout: 2s
               interval: 10s
+              # Envoy checks a cluster without traffic every 60s by default;
+              # the chart uses 1s.
+              no_traffic_interval: 1s
               unhealthy_threshold: 3
               healthy_threshold: 2
               reuse_connection: true

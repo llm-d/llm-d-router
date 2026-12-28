@@ -343,12 +343,32 @@ func TestLoadConfig_Errors(t *testing.T) {
 		{
 			name: "unknown_top_level_key",
 			body: "backends:\n  scheme: https\n" + eppBlock,
-			want: `unknown config key "backends"`,
+			want: "unknown config keys: backends",
+		},
+		{
+			name: "unknown_server_key",
+			body: "server:\n  enable_pprofs: true\n" + eppBlock,
+			want: "unknown config keys: server.enable_pprofs",
+		},
+		{
+			name: "unknown_pipeline_key",
+			body: "pipeline:\n  decode_headers_timeout: 30s\n" + eppBlock,
+			want: "unknown config keys: pipeline.decode_headers_timeout",
 		},
 		{
 			name: "unknown_backend_key",
 			body: "backend:\n  read_timeout: 5s\n" + eppBlock,
 			want: "read_timeout",
+		},
+		{
+			name: "unknown_backend_key_without_a_value",
+			body: "backend:\n  schemes:\n" + eppBlock,
+			want: "unknown config keys: backend.schemes",
+		},
+		{
+			name: "unknown_epp_key_without_a_value",
+			body: eppBlock + "  poolname: {}\n",
+			want: "unknown config keys: epp.poolname",
 		},
 		{
 			name: "server_limit_above_budget",
