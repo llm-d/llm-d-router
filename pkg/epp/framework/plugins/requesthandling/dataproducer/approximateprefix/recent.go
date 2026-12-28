@@ -18,7 +18,6 @@ package approximateprefix
 
 import (
 	"encoding/binary"
-	"slices"
 	"sync"
 
 	"github.com/llm-d/llm-d-router/pkg/common/clamp"
@@ -197,12 +196,11 @@ func (e *endpointWindow) buildSequenced() *attrprefix.PrefixHashSet {
 	return set
 }
 
-// keySet returns the promptKey of each live content slot buffered for
-// endpointID, encoding through scratch and returning the grown buffer for
-// reuse. The caller owns the map. It is nil when the endpoint has no prompts.
-// Only the outer slice is copied under the window's lock, so encoding does not
+// keySet indexes each live content slot buffered for endpointID. The caller
+// owns the index but shares immutable prompt data with the window.
+// Only the outer slice is copied under the window's lock, so indexing does not
 // block records of the same endpoint.
-func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]struct{}, []byte) {
+func (w *recentWindow) keySet(endpointID string) promptSet {
 	w.mu.RLock()
 	buf := w.pending[endpointID]
 	w.mu.RUnlock()
@@ -217,20 +215,18 @@ func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]str
 		}
 		buf.mu.Unlock()
 	}
-	if len(prompts) == 0 {
-		return nil, scratch
+	singles := 0
+	for _, prompt := range prompts {
+		if len(prompt) == 1 {
+			singles++
+		}
 	}
-	longest := 0
-	for _, p := range prompts {
-		longest = max(longest, len(p))
+	keys := newPromptSet(len(prompts)-singles, singles)
+	keys.prompts = prompts[:0]
+	for _, prompt := range prompts {
+		keys.addImmutable(prompt, 0)
 	}
-	scratch = slices.Grow(scratch[:0], 8+8*longest)
-	keys := make(map[string]struct{}, len(prompts))
-	for _, p := range prompts {
-		scratch = appendPromptKeyUint64(scratch[:0], p)
-		keys[string(scratch)] = struct{}{}
-	}
-	return keys, scratch
+	return keys
 }
 
 // forget drops the buffer for endpointID when the endpoint leaves the pool.

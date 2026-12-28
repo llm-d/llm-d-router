@@ -502,7 +502,7 @@ func TestRecentWindowEndpointsDoNotBlockEachOther(t *testing.T) {
 		w.record("other", []blockHash{3})
 		w.replace("other", entry, []blockHash{4})
 		w.removePrompt("other", []blockHash{3})
-		w.keySet("other", nil)
+		w.keySet("other")
 		w.sequenced("other")
 	})
 }
@@ -526,7 +526,7 @@ func TestRecentWindowCopyDoesNotBlockEndpointChanges(t *testing.T) {
 		}()
 		go func() {
 			started.Done()
-			w.keySet("copied", nil)
+			w.keySet("copied")
 		}()
 	}
 	started.Wait()
@@ -616,12 +616,6 @@ func BenchmarkRecentWindowRecordAndSnapshot(b *testing.B) {
 	}
 }
 
-// keySetOf is keySet without a caller-supplied buffer.
-func keySetOf(w *recentWindow, endpointID string) map[string]struct{} {
-	keys, _ := w.keySet(endpointID, nil)
-	return keys
-}
-
 // snapshot returns a deep copy of pending prompts for endpointID without clearing.
 func (w *recentWindow) snapshot(endpointID string) [][]blockHash {
 	w.mu.Lock()
@@ -709,7 +703,7 @@ func TestRecentWindowKeySetConcurrentWithWrites(t *testing.T) {
 	var reader sync.WaitGroup
 	reader.Go(func() {
 		for !written.Load() {
-			keySetOf(w, "ep")
+			w.keySet("ep")
 			w.sequenced("ep")
 		}
 	})
@@ -717,15 +711,17 @@ func TestRecentWindowKeySetConcurrentWithWrites(t *testing.T) {
 	written.Store(true)
 	reader.Wait()
 
+	got := w.keySet("ep")
 	want := map[string]struct{}{}
 	for _, prompt := range w.snapshot("ep") {
 		want[promptKey(prompt)] = struct{}{}
+		hashes := make([]uint64, len(prompt))
+		for i, h := range prompt {
+			hashes[i] = uint64(h)
+		}
+		require.NotNil(t, got.find(hashes))
 	}
-	got := keySetOf(w, "ep")
-	require.Len(t, got, len(want))
-	for key := range want {
-		require.Contains(t, got, key)
-	}
+	require.Equal(t, len(want), len(got.prompts)+len(got.singles))
 }
 
 // BenchmarkRecentWindowRecordDuringKeySet measures record on one endpoint while
@@ -742,8 +738,7 @@ func BenchmarkRecentWindowRecordDuringKeySet(b *testing.B) {
 		w.record("full", prompt)
 	}
 
-	var scratch []byte
-	benchmarkRecordDuring(b, w, func() { _, scratch = w.keySet("full", scratch) })
+	benchmarkRecordDuring(b, w, func() { w.keySet("full") })
 }
 
 // BenchmarkRecentWindowRecordDuringPublish measures record on one endpoint while
@@ -782,41 +777,25 @@ func benchmarkRecordDuring(b *testing.B, w *recentWindow, read func()) {
 	wg.Wait()
 }
 
-func TestRecentWindowKeySetMatchesPromptKey(t *testing.T) {
+func TestRecentWindowKeySetMatchesLivePrompts(t *testing.T) {
 	w := newRecentWindow(8)
-	require.Nil(t, keySetOf(w, "missing"))
-
+	require.Empty(t, w.keySet("missing").prompts)
 	w.record("ep", []blockHash{1, 2})
-	w.record("ep", []blockHash{3})
+	w.record("ep", []blockHash{3, 2})
 	w.record("ep", []blockHash{1, 2})
 	w.record("other", []blockHash{9})
-
-	keysOf := func(id string) map[string]struct{} {
-		want := map[string]struct{}{}
-		for _, prompt := range w.snapshot(id) {
-			want[promptKey(prompt)] = struct{}{}
-		}
-		return want
-	}
-	// Two copies of {1, 2} and one {3}: different lengths, and the duplicate
-	// collapses to one key. The other endpoint stays out of this set.
-	got, buf := w.keySet("ep", nil)
-	require.Equal(t, keysOf("ep"), got)
-	require.Len(t, got, 2)
-	_, other := got[promptKey([]blockHash{9})]
-	require.False(t, other)
-
-	// A buffer reused for another endpoint must not change keys already stored.
-	otherKeys, _ := w.keySet("other", buf)
-	require.Equal(t, map[string]struct{}{promptKey([]blockHash{9}): {}}, otherKeys)
-	require.Equal(t, keysOf("ep"), got)
-
+	got := w.keySet("ep")
+	require.Len(t, got.prompts, 2)
+	require.Equal(t, []uint64{1, 2}, got.find([]uint64{1, 2}))
+	require.Equal(t, []uint64{3, 2}, got.find([]uint64{3, 2}))
+	require.Nil(t, got.find([]uint64{2}))
+	require.Nil(t, got.find([]uint64{9}))
+	require.Contains(t, w.keySet("other").singles, uint64(9))
 	// Longer than the window, so the stored entry is head-capped and the
 	// earlier prompts are evicted.
 	w.record("ep", []blockHash{4, 5, 6, 7, 8, 9, 10, 11, 12, 13})
-	require.Equal(t, keysOf("ep"), keySetOf(w, "ep"))
-	require.Equal(t, [][]blockHash{{4, 5, 6, 7, 8, 9, 10, 11}}, w.snapshot("ep"))
-
+	require.Equal(t, [][]uint64{{4, 5, 6, 7, 8, 9, 10, 11}}, w.keySet("ep").prompts)
 	w.forget("ep")
-	require.Nil(t, keySetOf(w, "ep"))
+	require.Empty(t, w.keySet("ep").prompts)
+	require.Equal(t, []uint64{1, 2}, got.find([]uint64{1, 2}))
 }
