@@ -124,6 +124,20 @@ func servableBlockKeys(numKeys, numTokens int, format kvblock.CacheFormat) int {
 	return numKeys
 }
 
+// keysAfterTrailingBlockDrop returns how many of matchedKeys leading keys of
+// blockSize tokens an engine still serves when it drops the last matched
+// engine block of engineBlockSize tokens, as vLLM up to 0.34 does with
+// EAGLE/MTP. An engineBlockSize of 0, from an endpoint that reports no block
+// size, leaves the match alone.
+func keysAfterTrailingBlockDrop(matchedKeys, blockSize, engineBlockSize int) int {
+	if engineBlockSize <= 0 || blockSize <= 0 {
+		return matchedKeys
+	}
+	wholeBlocks := matchedKeys * blockSize / engineBlockSize 
+	keptBlocks := max(0, wholeBlocks - 1)
+	return keptBlocks * engineBlockSize / blockSize
+}
+
 func computeBlockKeysForTokens(ctx context.Context, idx kvCacheIndexer,
 	tokens []uint32, mmFeatures []fwkrequest.MultiModalFeature, cacheSalt, model string, format kvblock.CacheFormat,
 ) ([]kvblock.BlockHash, *mmPromptContent, error) {
