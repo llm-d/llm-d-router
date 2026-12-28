@@ -46,6 +46,10 @@ type bufferedResponseWriter struct {
 	// the event that reports an SGLang error on, and set streamFailed.
 	keepStreamError bool
 	streamFailed    bool
+	// lineStart is where the unfinished line starts in buffer, and skipLine drops
+	// the rest of a line that did not fit. Only scanStreamError uses them.
+	lineStart int
+	skipLine  bool
 }
 
 func (w *bufferedResponseWriter) Header() http.Header {
@@ -90,51 +94,57 @@ func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
 	}
 }
 
-// scanStreamError drops each complete event in the stream until one reports an
-// error. The buffer holds at most one unfinished event before that, and an event
-// over MaxPrefillResponseBytes is dropped unread.
+// scanStreamError reads the stream line by line and drops each event at the blank
+// line that ends it, until a line reports an error. The buffer holds at most one
+// unfinished event before that. A line that takes it over MaxPrefillResponseBytes
+// is dropped unread, with the event so far.
 func (w *bufferedResponseWriter) scanStreamError(b []byte) {
-	if w.buffer.Len()+len(b) > reqcommon.MaxPrefillResponseBytes {
-		if !w.streamFailed {
-			w.buffer = bytes.Buffer{}
+	for len(b) > 0 && !w.streamFailed {
+		part, rest, ended := bytes.Cut(b, []byte{'\n'})
+		b = rest
+		if !w.skipLine && w.buffer.Len()+len(part) >= reqcommon.MaxPrefillResponseBytes {
+			w.buffer, w.lineStart, w.skipLine = bytes.Buffer{}, 0, true
 		}
-		return
-	}
-	// An event can end between two writes.
-	searched := max(w.buffer.Len()-1, 0)
-	w.buffer.Write(b)
-	for !w.streamFailed {
-		i := bytes.Index(w.buffer.Bytes()[searched:], []byte("\n\n"))
-		if i < 0 {
-			break
+		if !w.skipLine {
+			w.buffer.Write(part)
 		}
-		end := searched + i + len("\n\n")
-		if w.streamFailed = sglangEventFailed(w.buffer.Bytes()[:end]); !w.streamFailed {
-			w.buffer.Next(end)
+		if !ended {
+			return
+		}
+		if w.skipLine {
+			w.skipLine = false
+			continue
+		}
+		line := bytes.TrimSuffix(w.buffer.Bytes()[w.lineStart:], []byte{'\r'})
+		w.streamFailed = sglangLineFailed(line)
+		if len(line) == 0 {
+			w.buffer.Reset()
 			w.headers.Del("Content-Length")
+		} else {
+			w.buffer.WriteByte('\n')
 		}
-		searched = 0
+		w.lineStart = w.buffer.Len()
+	}
+	if w.buffer.Len()+len(b) <= reqcommon.MaxPrefillResponseBytes {
+		w.buffer.Write(b)
 	}
 }
 
-// sglangEventFailed reports whether an SGLang stream event ends the request in
-// an error. An event with an index ends one item of a batch, and the others
-// still stream to the end.
-func sglangEventFailed(event []byte) bool {
-	if reqcommon.SGLangGenerateAbortStatus(event) != 0 {
+// sglangLineFailed reports whether a line of an SGLang event stream ends the
+// request in an error. An error with an index ends one item of a batch, and the
+// others still stream to the end.
+func sglangLineFailed(line []byte) bool {
+	if reqcommon.SGLangGenerateAbortStatus(line) != 0 {
 		return true
 	}
-	for line := range bytes.Lines(event) {
-		payload, ok := reqcommon.SSEDataPayload(bytes.TrimRight(line, "\r\n"))
-		if !ok || reqcommon.SSEPayloadErrorStatus(payload) == 0 {
-			continue
-		}
-		var item struct {
-			Index *int `json:"index"`
-		}
-		return json.Unmarshal(payload, &item) != nil || item.Index == nil
+	payload, ok := reqcommon.SSEDataPayload(line)
+	if !ok || reqcommon.SSEPayloadErrorStatus(payload) == 0 {
+		return false
 	}
-	return false
+	var item struct {
+		Index *int `json:"index"`
+	}
+	return json.Unmarshal(payload, &item) != nil || item.Index == nil
 }
 
 // bodyBytes returns the buffered body without copying.

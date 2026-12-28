@@ -175,6 +175,7 @@ func TestBufferedPrefillResponseKeepsStreamError(t *testing.T) {
 		done  = "data: [DONE]\n\n"
 	)
 	oversized := "data: " + strings.Repeat("x", reqcommon.MaxPrefillResponseBytes)
+	crlf := func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
 	for _, tt := range []struct {
 		name       string
 		writes     []string
@@ -186,6 +187,9 @@ func TestBufferedPrefillResponseKeepsStreamError(t *testing.T) {
 		{name: "error_split_between_writes", writes: []string{token + fail[:20], fail[20 : len(fail)-1], "\n" + done}, wantFailed: true, wantBody: fail + done},
 		{name: "one_item_of_a_batch", writes: []string{item, token, done}},
 		{name: "error_after_oversized_event", writes: []string{oversized, "\n\n" + fail}, wantFailed: true, wantBody: fail},
+		{name: "error_in_the_write_that_ends_an_oversized_event", writes: []string{oversized[:len(oversized)-10], oversized[:10] + "\n\n" + fail + done}, wantFailed: true, wantBody: fail + done},
+		{name: "crlf", writes: []string{crlf(token) + crlf(fail)[:len(fail)], crlf(fail)[len(fail):]}, wantFailed: true, wantBody: crlf(fail)},
+		{name: "event_field_before_error", writes: []string{token + "event: error\n", fail}, wantFailed: true, wantBody: "event: error\n" + fail},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			w := &bufferedResponseWriter{discardSuccess: true, keepStreamError: true}
