@@ -41,7 +41,8 @@ type EngineCapacity struct {
 	// MaxNumSeqs is the engine-derived request capacity of the endpoint: the
 	// engine's --max-num-seqs, the maximum number of sequences one
 	// data-parallel engine runs concurrently, times the engines behind the
-	// endpoint's port when the endpoint carries every rank of that port.
+	// endpoint's port when the endpoint carries every rank of that port, and at
+	// most vLLM's --max-num-queued-reqs, which counts the running requests too.
 	MaxNumSeqs *int64
 	// MaxQueuedRequests is the number of requests that can wait on the
 	// endpoint before its engine rejects the next one. The package README

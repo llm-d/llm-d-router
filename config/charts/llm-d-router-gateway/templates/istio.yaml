@@ -1,4 +1,4 @@
-{{- if eq .Values.provider.name "istio" }}
+{{- define "llm-d-router-gateway.istio" -}}
 {{- $istio := (index .Values "provider" "istio") | default (dict) -}}
 {{- $dr := (index $istio "destinationRule") | default (dict) -}}
 
@@ -7,13 +7,20 @@ kind: DestinationRule
 metadata:
   name: {{ include "llm-d-router.name" . }}
 spec:
-  host: {{ (index $dr "host") | default (printf "%s.%s.svc.cluster.local" (include "llm-d-router.name" .) .Release.Namespace) }}
+  host: {{ (index $dr "host") | default (printf "%s.%s.svc.%s" (include "llm-d-router.name" .) .Release.Namespace (.Values.router.clusterDomain | default "cluster.local")) }}
   trafficPolicy:
     tls:
+      {{- if eq (include "llm-d-router.proxy.eppSecureServing" .) "true" }}
       mode: SIMPLE
       insecureSkipVerify: true
+      {{- else }}
+      mode: DISABLE
+      {{- end }}
     {{- with (index (index $dr "trafficPolicy") "connectionPool") }}
     connectionPool:
       {{- . | toYaml | nindent 6 }}
     {{- end }}
+{{- end -}}
+{{- if eq .Values.provider.name "istio" }}
+{{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-gateway.istio") }}
 {{- end }}

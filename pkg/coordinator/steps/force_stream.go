@@ -28,6 +28,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/go-logr/logr"
@@ -429,6 +430,9 @@ type forceStreamLeg struct {
 	upstream   string
 	headers    map[string]string
 	onResponse func(*http.Response) error
+	// headerTimeout bounds the wait for the response headers. Zero leaves it to
+	// gateway.timeout.
+	headerTimeout time.Duration
 }
 
 // tryForceStream force-streams reqCtx's request with body, the step's prepared
@@ -565,7 +569,9 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 	}
 
 	call := coordmetrics.StartUpstreamCall(leg.upstream)
-	resp, err := gwClient.PostSegments(ctx, reqCtx.OriginalPath, bodySegments, headers)
+	resp, err := reqcommon.SendWithHeaderTimeout(ctx, leg.headerTimeout, errDecodeHeaderTimeout, func(ctx context.Context) (*http.Response, error) {
+		return gwClient.PostStreaming(ctx, reqCtx.OriginalPath, bodySegments, headers)
+	})
 	call.Done(ctx)
 	if err != nil {
 		// A round trip that failed because the client left is a cancellation, so

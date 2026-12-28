@@ -106,15 +106,15 @@ const (
 // The span starts under the method alone and routeSpanName renames it once a
 // route matches. Naming it after the raw path would give every passthrough
 // path and every async request ID its own span name.
-func otelHandler(next http.Handler) http.Handler {
-	return otelhttp.NewHandler(next, "coordinator",
+func otelHandler(next http.Handler, opts ...otelhttp.Option) http.Handler {
+	return otelhttp.NewHandler(next, "coordinator", append(opts,
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return r.Method
 		}),
 		otelhttp.WithFilter(func(r *http.Request) bool {
 			return r.URL == nil || (r.URL.Path != pathHealthz && r.URL.Path != pathReadyz)
 		}),
-	)
+	)...)
 }
 
 func isServedInferencePath(cleanPath string) bool {
@@ -193,6 +193,13 @@ type RouteRegistrar interface {
 	RegisterRoutes(r chi.Router)
 }
 
+// AsyncServingStep is implemented by pipeline steps that let a client header
+// replace the response of a request, for example with a queued-request
+// envelope. AsyncModeHeader returns the name of that header.
+type AsyncServingStep interface {
+	AsyncModeHeader() string
+}
+
 // Option configures optional Server settings at construction time.
 type Option func(*Server)
 
@@ -231,6 +238,7 @@ func WithReadinessCheck(check func() error) Option {
 // the destination to a worker pod. Server passes rt directly to the frontend
 // proxy, so the caller owns pooling, timeouts, and trace propagation. The
 // frontend check of /readyz does not use rt.
+// rt must set Request on its responses, as http.Transport does.
 func WithFrontendTransport(rt http.RoundTripper) Option {
 	return func(s *Server) {
 		s.frontendTransport = rt
@@ -243,6 +251,8 @@ type Server struct {
 	// When nil, New reuses gwClient.Transport() unless the gateway is in-process.
 	frontendTransport            http.RoundTripper
 	loopback                     config.FrontendLoopbackConfig
+	forwarded                    forwardedRequests
+	asyncModeHeaders             []string
 	httpServer                   *http.Server
 	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
@@ -382,6 +392,9 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	for _, step := range p.Steps() {
 		if rr, ok := step.(RouteRegistrar); ok {
 			rr.RegisterRoutes(r)
+		}
+		if as, ok := step.(AsyncServingStep); ok {
+			s.asyncModeHeaders = append(s.asyncModeHeaders, as.AsyncModeHeader())
 		}
 	}
 

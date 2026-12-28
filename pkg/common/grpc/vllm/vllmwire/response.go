@@ -27,6 +27,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 // ResponseInfo holds the fields scanned from a GenerateResponse message.
@@ -130,6 +131,23 @@ func (p *PreparedPrompt) LastTokenNeedsMedia() bool {
 		}
 	}
 	return false
+}
+
+// CoveredByECDescriptors reports whether ec_transfer_params carries a
+// descriptor for every prepared media item under features.identifier, the key
+// the EC consumer reads. The consumer cannot encode an uncovered item from
+// prepared media, which omits the encoder input.
+func (p *PreparedPrompt) CoveredByECDescriptors(params map[string]any) bool {
+	items, err := p.MediaItems()
+	if err != nil {
+		return false
+	}
+	for _, item := range items {
+		if _, ok := reqcommon.ECDescriptor(params, string(item.Identifier)); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // KVTransferParams decodes finish_info.kv_transfer_params_json when present,
