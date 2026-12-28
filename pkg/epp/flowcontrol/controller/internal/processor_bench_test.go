@@ -67,7 +67,7 @@ func runDrainBurstTick(b *testing.B, servers int) {
 	handle := plugin.NewEppHandle(ctx, nil, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
 	key := flowcontrol.FlowKey{ID: "bench-flow", Priority: 0}
 
-	reg := newBenchRegistry(b, handle)
+	reg := newBenchRegistry(b, handle, 0)
 	if err := reg.WithConnection(key, func(contracts.ActiveFlowConnection) error { return nil }); err != nil {
 		b.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func runDrainBurstTick(b *testing.B, servers int) {
 	p := NewProcessor(ctx, "bench-pool", reg, nil, sd,
 		&mocks.MockEndpointCandidates{Candidates: endpoints},
 		usagelimits.DefaultPolicy(), bandselection.DefaultPolicy(),
-		clock.RealClock{}, time.Minute, time.Hour, 100, logr.Discard(), nil)
+		clock.RealClock{}, time.Minute, time.Hour, 0, 100, logr.Discard(), nil)
 	if !p.burstDrain {
 		b.Fatal("requests-mode concurrency detector must enable burst drain")
 	}
@@ -120,7 +120,78 @@ func runDrainBurstTick(b *testing.B, servers int) {
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(dispatched), "ns/dispatch")
 }
 
-func newBenchRegistry(b *testing.B, handle plugin.Handle) contracts.FlowRegistry {
+// BenchmarkDispatchCycle_StarvationProtection measures real-registry dispatchCycle cost with
+// starvation protection disabled (threshold=0) against enabled with no starved items and with
+// starvation rescue active.
+func BenchmarkDispatchCycle_StarvationProtection(b *testing.B) {
+	cases := []struct {
+		name      string
+		threshold time.Duration
+		lowAge    time.Duration
+	}{
+		{name: "disabled", threshold: 0, lowAge: 0},
+		{name: "enabled_no_starved", threshold: time.Hour, lowAge: 0},
+		{name: "enabled_rescue", threshold: 100 * time.Millisecond, lowAge: 200 * time.Millisecond},
+	}
+
+	keyHigh := flowcontrol.FlowKey{ID: "flow-high", Priority: 100}
+	keyLow := flowcontrol.FlowKey{ID: "flow-low", Priority: 10}
+	endpoints := []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}
+	sd := &mockSaturationDetector{}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := b.Context()
+			handle := plugin.NewEppHandle(ctx, nil, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
+			reg := newBenchRegistry(b, handle, keyHigh.Priority, keyLow.Priority)
+			for _, key := range []flowcontrol.FlowKey{keyHigh, keyLow} {
+				if err := reg.WithConnection(key, func(contracts.ActiveFlowConnection) error { return nil }); err != nil {
+					b.Fatal(err)
+				}
+			}
+			qHigh, err := reg.ManagedQueue(keyHigh)
+			if err != nil {
+				b.Fatal(err)
+			}
+			qLow, err := reg.ManagedQueue(keyLow)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			clk := clock.RealClock{}
+			p := NewProcessor(ctx, "bench-pool", reg, nil, sd,
+				&mocks.MockEndpointCandidates{Candidates: endpoints},
+				usagelimits.DefaultPolicy(), bandselection.DefaultPolicy(),
+				clk, time.Minute, time.Hour, tc.threshold, 100, logr.Discard(), nil)
+
+			highReq := fwkfcmocks.NewMockFlowControlRequest(100, "high", keyHigh)
+			lowReq := fwkfcmocks.NewMockFlowControlRequest(100, "low", keyLow)
+
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				now := clk.Now()
+				if qHigh.FlowQueueAccessor().Len() == 0 {
+					if err := qHigh.Add(NewItem(ctx, highReq, time.Minute, now, clk, logr.Discard())); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if qLow.FlowQueueAccessor().Len() == 0 {
+					if err := qLow.Add(NewItem(ctx, lowReq, time.Minute, now.Add(-tc.lowAge), clk, logr.Discard())); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.StartTimer()
+
+				if !p.dispatchCycle(ctx) {
+					b.Fatal("expected dispatchCycle to dispatch an item")
+				}
+			}
+		})
+	}
+}
+
+func newBenchRegistry(b *testing.B, handle plugin.Handle, priorities ...int) contracts.FlowRegistry {
 	b.Helper()
 	fPolicy, err := globalstrict.GlobalStrictFairnessPolicyFactory(registry.DefaultFairnessPolicyRef, nil, handle)
 	if err != nil {
@@ -134,11 +205,15 @@ func newBenchRegistry(b *testing.B, handle plugin.Handle) contracts.FlowRegistry
 		OrderingPolicy: oPolicy.(flowcontrol.OrderingPolicy),
 		FairnessPolicy: fPolicy.(flowcontrol.FairnessPolicy),
 	}
-	band, err := registry.NewPriorityBandConfig(0, defaults)
-	if err != nil {
-		b.Fatal(err)
+	opts := make([]registry.ConfigOption, 0, len(priorities))
+	for _, prio := range priorities {
+		band, err := registry.NewPriorityBandConfig(prio, defaults)
+		if err != nil {
+			b.Fatal(err)
+		}
+		opts = append(opts, registry.WithPriorityBand(band))
 	}
-	cfg, err := registry.NewConfig(defaults, registry.WithPriorityBand(band))
+	cfg, err := registry.NewConfig(defaults, opts...)
 	if err != nil {
 		b.Fatal(err)
 	}

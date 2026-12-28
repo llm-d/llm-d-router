@@ -107,6 +107,13 @@ type Config struct {
 	// API configuration.
 	// Optional: Defaults to `defaultEvictionConfirmationTimeout` (10s).
 	EvictionConfirmationTimeout time.Duration
+
+	// StarvationProtectionThreshold bounds how long a live, unexpired head item in an ungated
+	// priority band may wait before it is promoted ahead of normal band selection order. Promotion
+	// still respects saturation and UsageLimitPolicy ceilings. Not exposed through the API
+	// configuration.
+	// Optional: Defaults to 0 (disabled).
+	StarvationProtectionThreshold time.Duration
 }
 
 // CrossReplicaConfig configures publication of this replica's queued work per priority band to
@@ -238,6 +245,15 @@ func WithEvictionConfirmationTimeout(d time.Duration) ConfigOption {
 	}
 }
 
+// WithStarvationProtectionThreshold sets the queue-wait threshold after which a live, unexpired
+// head item in an ungated priority band is promoted ahead of normal band selection order. Zero
+// disables starvation protection.
+func WithStarvationProtectionThreshold(d time.Duration) ConfigOption {
+	return func(c *Config) {
+		c.StarvationProtectionThreshold = d
+	}
+}
+
 // validate checks the configuration for validity.
 func (c *Config) validate() error {
 	if c.DefaultRequestTTL < 0 {
@@ -260,6 +276,9 @@ func (c *Config) validate() error {
 	}
 	if c.EvictionConfirmationTimeout <= 0 {
 		return fmt.Errorf("EvictionConfirmationTimeout must be positive, but got %v", c.EvictionConfirmationTimeout)
+	}
+	if c.StarvationProtectionThreshold < 0 {
+		return fmt.Errorf("StarvationProtectionThreshold cannot be negative, but got %v", c.StarvationProtectionThreshold)
 	}
 	return nil
 }
