@@ -442,6 +442,7 @@ func TestDisaggregatedFailureChargedToFailedStage(t *testing.T) {
 		{name: "none_charges_decode_endpoint", stage: routing.StageNone, want: []string{"b"}},
 		{name: "none_prefilled_charges_decode_endpoint", stage: routing.StageNonePrefilled, want: []string{"b"}},
 		{name: "encode_stage_charges_no_endpoint", stage: routing.StageEncode, want: []string{"a", "b"}},
+		{name: "unattributed_stage_charges_no_endpoint", stage: routing.StageUnattributed, want: []string{"a", "b"}},
 		{name: "no_stage_marker_charges_no_endpoint", want: []string{"a", "b"}},
 		{name: "prefill_timeout_outside_failure_codes", stage: routing.StagePrefill, status: "504", failureCodes: without504, want: []string{"a"}},
 		{name: "decode_timeout_outside_failure_codes", stage: routing.StageDecode, status: "504", failureCodes: without504, want: []string{"b"}},

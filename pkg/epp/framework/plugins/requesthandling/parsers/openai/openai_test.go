@@ -493,15 +493,8 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 					{
 						Role:    "assistant",
 						Content: request.Content{Raw: "Reflection."},
-						ToolCalls: []any{
-							map[string]any{
-								"id":   "chatcmpl-tool-1",
-								"type": "function",
-								"function": map[string]any{
-									"name":      "bash",
-									"arguments": `{"command":"ls -la"}`,
-								},
-							},
+						ToolCalls: []json.RawMessage{
+							json.RawMessage(`{"function":{"arguments":"{\"command\":\"ls -la\"}","name":"bash"},"id":"chatcmpl-tool-1","type":"function"}`),
 						},
 					},
 				}),
@@ -2520,16 +2513,17 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 	}
 }
 
-// TestOpenAIParser_ToolsStayRawJSON checks that tool and document definitions
-// are kept as the client's raw JSON instead of being decoded, so their nested
-// JSON Schema costs no allocations per node and is never rejected for values
-// the EPP does not read.
+// TestOpenAIParser_ToolsStayRawJSON checks that tool definitions, document
+// definitions, and message tool calls are kept as the client's raw JSON
+// instead of being decoded, so their nested JSON costs no allocations per node
+// and is never rejected for values the EPP does not read.
 func TestOpenAIParser_ToolsStayRawJSON(t *testing.T) {
 	const tool = `{"type":"function","function":{"name":"f","parameters":{"type":"object","maximum":1e400}}}`
+	const toolCall = `{"id":"call_1","type":"function","function":{"name":"f","limit":1e400,"arguments":"{}"}}`
 	const doc = `{"title":"t","text":"body"}`
 
 	t.Run("chat_completions", func(t *testing.T) {
-		body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[` + tool + `],"documents":[` + doc + `]}`
+		body := `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[` + toolCall + `]}],"tools":[` + tool + `],"documents":[` + doc + `]}`
 		got, err := NewOpenAIParser().ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathChatCompletions})
 		if err != nil {
 			t.Fatalf("ParseRequest: %v", err)
@@ -2543,6 +2537,13 @@ func TestOpenAIParser_ToolsStayRawJSON(t *testing.T) {
 		}
 		if len(chat.Documents) != 1 || string(chat.Documents[0]) != doc {
 			t.Fatalf("Documents = %q, want [%s]", chat.Documents, doc)
+		}
+		calls := chat.Messages()[0].ToolCalls
+		if len(calls) != 1 || string(calls[0]) != toolCall {
+			t.Fatalf("ToolCalls = %q, want [%s]", calls, toolCall)
+		}
+		if cap(calls[0]) != len(calls[0]) {
+			t.Fatalf("cap(ToolCalls[0]) = %d, want %d", cap(calls[0]), len(calls[0]))
 		}
 	})
 
@@ -3255,6 +3256,84 @@ func TestOpenAIParser_ParseResponse_Streaming(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.want, got); diff != "" {
 				t.Errorf("ParseStreamResponse() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestHeaderValue(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+		key     string
+		want    string
+		wantOK  bool
+	}{
+		{
+			name:   "nil_map",
+			key:    reqcommon.HeaderContentType,
+			wantOK: false,
+		},
+		{
+			name:    "empty_map",
+			headers: map[string]string{},
+			key:     reqcommon.HeaderContentType,
+			wantOK:  false,
+		},
+		{
+			name:    "exact_case_hit",
+			headers: map[string]string{":status": "200", reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream},
+			key:     reqcommon.HeaderContentType,
+			want:    reqcommon.MediaTypeEventStream,
+			wantOK:  true,
+		},
+		{
+			name:    "exact_case_empty_value",
+			headers: map[string]string{reqcommon.HeaderContentType: ""},
+			key:     reqcommon.HeaderContentType,
+			want:    "",
+			wantOK:  true,
+		},
+		{
+			name:    "case_insensitive_hit",
+			headers: map[string]string{"Content-Type": "application/json"},
+			key:     reqcommon.HeaderContentType,
+			want:    "application/json",
+			wantOK:  true,
+		},
+		{
+			name:    "exact_case_wins_over_mixed_case",
+			headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream, "Content-Type": "application/json"},
+			key:     reqcommon.HeaderContentType,
+			want:    reqcommon.MediaTypeEventStream,
+			wantOK:  true,
+		},
+		{
+			name:    "exact_case_empty_wins_over_mixed_case",
+			headers: map[string]string{reqcommon.HeaderContentType: "", "Content-Type": "application/json"},
+			key:     reqcommon.HeaderContentType,
+			want:    "",
+			wantOK:  true,
+		},
+		{
+			name:    "missing_key",
+			headers: map[string]string{":status": "200", "server": "uvicorn"},
+			key:     reqcommon.HeaderContentType,
+			wantOK:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// Repeat to catch non-deterministic map iteration if the exact-case lookup is bypassed.
+			for range 64 {
+				got, ok := headerValue(tc.headers, tc.key)
+				if got != tc.want || ok != tc.wantOK {
+					t.Fatalf("headerValue(%q) = (%q, %v), want (%q, %v)", tc.key, got, ok, tc.want, tc.wantOK)
+				}
 			}
 		})
 	}
