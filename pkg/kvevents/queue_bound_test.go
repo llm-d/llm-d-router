@@ -259,6 +259,29 @@ func (p *boundedPod) requireRefused(t *testing.T, want int) {
 		5*time.Second, 5*time.Millisecond, "the full queue must refuse %d events", want)
 }
 
+// sendEmpty publishes an empty batch at each seq, as an idle vLLM engine does.
+func (p *boundedPod) sendEmpty(t *testing.T, seqs ...uint64) {
+	t.Helper()
+	for _, seq := range seqs {
+		p.send(t, seq, identified(t, buildEventPayload(t), 0))
+	}
+}
+
+// requireReceived returns once the subscriber has received want messages, so it has
+// handled all but the last of them.
+func (p *boundedPod) requireReceived(t *testing.T, want int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(metrics.MessagesReceived.WithLabelValues(p.id)) == float64(want)
+	}, 5*time.Second, 5*time.Millisecond, "the subscriber must receive %d messages", want)
+}
+
+func requireQueueDepth(t *testing.T, want int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return testutil.ToFloat64(metrics.PoolQueueDepth) == float64(want) },
+		5*time.Second, 5*time.Millisecond, "the queue and the worker must hold %d messages", want)
+}
+
 func requireRequests(t *testing.T, server *snapshotServer, want int32) {
 	t.Helper()
 	require.Eventually(t, func() bool { return server.requests.Load() == want },
@@ -922,4 +945,77 @@ func TestQueueBound_ReconnectWaitsForTheTurn(t *testing.T) {
 	release()
 	a.requireHeld(t, 103)
 	b.requireHeld(t, 102)
+}
+
+// idle has an event in the queue and is up to date when the queue fills.
+func TestQueueBound_RefusedEmptyBatchDoesNotRebuildThePod(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	busy, _ := p.addVLLMPod(t, "10.0.0.1")
+	idle, server := p.addVLLMPod(t, "10.0.0.2")
+	idle.store(t, 0)
+	idle.requireHeld(t, 100)
+	busy.store(t, 0)
+	busy.requireHeld(t, 100)
+
+	release := busy.storeAndStall(t, 1)
+	idle.store(t, 1)
+	requireQueueDepth(t, 2)
+	busy.store(t, 2)
+	requireQueueDepth(t, 3) // the event the worker holds and a full queue
+
+	server.set(3, buildDistinctBlockStoredPayload(t, 100), buildDistinctBlockStoredPayload(t, 101))
+	idle.sendEmpty(t, 2, 3)
+	idle.requireReceived(t, 4)
+	release()
+
+	idle.store(t, 4)
+	idle.requireHeld(t, 100, 101, 104)
+	assert.Equal(t, int32(0), server.requests.Load(), "the pod missed no events")
+	assert.Equal(t, 0, idle.dropped("superseded"))
+	assert.Equal(t, 0, idle.dropped("queue_full"))
+}
+
+// b loses one event while a has the shard's turn, then its engine is idle.
+func TestQueueBound_WaitingPodDoesNotCountEmptyBatches(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	a, serverA := p.addVLLMPod(t, "10.0.0.1")
+	b, _ := p.addVLLMPod(t, "10.0.0.2")
+	b.store(t, 0)
+	b.requireHeld(t, 100)
+	a.store(t, 0)
+	a.requireHeld(t, 100)
+
+	takeTurn(t, a, serverA)
+	b.store(t, 1)
+	b.sendEmpty(t, 2, 3, 4)
+	b.requireReceived(t, 5)
+	assert.Equal(t, 1, b.dropped("queue_full"))
+}
+
+// b and c connect while a has the turn, so both still need a snapshot. Their engines
+// are idle.
+func TestQueueBound_IdlePodsWithoutABaseRebuildOneAtATime(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	a, serverA := p.addVLLMPod(t, "10.0.0.1")
+	b, serverB := p.addVLLMPod(t, "10.0.0.2")
+	c, serverC := p.addVLLMPod(t, "10.0.0.3")
+	a.store(t, 0)
+	a.requireHeld(t, 100)
+
+	release := takeTurn(t, a, serverA)
+	b.sendEmpty(t, 5, 6)
+	b.requireReceived(t, 2)
+	c.sendEmpty(t, 5, 6)
+	c.requireReceived(t, 2)
+	release()
+	a.requireHeld(t, 104)
+
+	serverB.mu.Lock()
+	serverB.silent = true
+	serverB.mu.Unlock()
+	b.sendEmpty(t, 7)
+	requireRequests(t, serverB, 1)
+	c.sendEmpty(t, 7, 8)
+	c.requireReceived(t, 4)
+	assert.Equal(t, int32(0), serverC.requests.Load(), "b has the shard's turn")
 }

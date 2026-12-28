@@ -189,6 +189,14 @@ func batchPublisherID(payload []byte) []byte {
 	return tail[binHeaderSize:]
 }
 
+// emptyBatch reports, without decoding it, whether a batch, [ts, events, ...], has no
+// events.
+func emptyBatch(payload []byte) bool {
+	const eventsAt = 1 + 1 + 8 // the array header, then ts as a float64
+	return len(payload) > eventsAt && msgpcode.IsFixedArray(payload[0]) &&
+		payload[1] == msgpcode.Double && payload[eventsAt] == msgpcode.FixedArrayLow
+}
+
 // Start connects to a ZMQ PUB socket as a SUB, receives messages,
 // wraps them in RawMessage structs, and pushes them into the pool.
 // This loop will run until the provided context is canceled.
@@ -394,7 +402,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				continue
 			}
 			if requested, _ := z.rebuild(ctx, topic, rebuildGap); !requested {
-				z.countDropped()
+				z.countDropped(payload)
 				debugLogger.Info("Dropping event until a snapshot can load",
 					"lastSeq", z.lastSeq, "currentSeq", seq, "missed", missed,
 					"endpoint", z.endpoint)
@@ -431,7 +439,8 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		logger.V(logging.TRACE).Info("Received message from zmq subscriber",
 			"topic", topic, "seq", seq, "payloadSize", len(payload))
-		if !z.addTask(ctx, topic, seq, payload) {
+		// A pod with a base loses nothing when the queue refuses an empty batch.
+		if !z.addTask(ctx, topic, seq, payload) && !emptyBatch(payload) {
 			z.queueDropped = true
 			// The snapshot covers this frame: engines record an event before they send it.
 			// If one did not, the next frame would show a gap and start another rebuild.
@@ -446,7 +455,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 	}
 }
 
-func (z *zmqSubscriber) countDropped() {
+func (z *zmqSubscriber) countDropped(payload []byte) {
 	reason := dropReasonQueueFull
 	switch {
 	case z.queueDropped:
@@ -459,7 +468,9 @@ func (z *zmqSubscriber) countDropped() {
 		// once the queue has room, or all that wait would load at the same time.
 		z.queueDropped = true
 	}
-	metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
+	if !emptyBatch(payload) {
+		metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
+	}
 }
 
 func (z *zmqSubscriber) countSuperseded(n int) {
@@ -549,7 +560,7 @@ func (z *zmqSubscriber) addTask(ctx context.Context, topic string, seq uint64, p
 	msg.subscriberMetrics = z.subscriberMetrics
 	accepted, superseded := z.pool.offerLive(msg, z.supersedesOnFull())
 	z.countSuperseded(superseded)
-	if !accepted {
+	if !accepted && !emptyBatch(payload) {
 		metrics.EventsDropped.WithLabelValues(z.podIdentifier, dropReasonQueueFull).Inc()
 		span.SetStatus(codes.Error, "event queue full")
 	}

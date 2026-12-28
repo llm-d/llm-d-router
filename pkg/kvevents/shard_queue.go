@@ -54,12 +54,13 @@ func newShardQueue(maxDepth int) *shardQueue {
 }
 
 // offer queues a live event unless the shard is at its bound. A refusal with
-// supersede set drops the owner's queued live events, and offer returns how many.
+// supersede set drops the owner's queued live events, unless m is an empty batch, and
+// offer returns how many.
 func (q *shardQueue) offer(m *RawMessage, supersede bool) (accepted bool, superseded int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.Len() >= q.maxDepth {
-		if supersede && m.owner != nil {
+		if supersede && m.owner != nil && !emptyBatch(m.Payload) {
 			superseded = q.supersedeLocked(m.owner)
 		}
 		return false, superseded

@@ -48,6 +48,8 @@ engines.
     message. An SGLang pod also asks at the cursor poll while its stream is silent.
     An idle vLLM engine that serves snapshots sends an empty batch every second, so
     its pod tries again within about a second.
+  - A refused batch without events is not counted as a drop, and a pod that missed no
+    events is not rebuilt for it.
   - A pod without a snapshot endpoint keeps its indexed state and its queued events,
     and the refused events stay missed.
 - **Engine keys.** The index stores each engine block hash under a hash of the
