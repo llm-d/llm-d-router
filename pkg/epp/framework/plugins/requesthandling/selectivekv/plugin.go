@@ -422,12 +422,5 @@ func (p *Plugin) externalReusableTokens(endpoint scheduling.Endpoint) (int, bool
 	}
 
 	gpuBlocks, _ := info.CachedBlocksForTier(kvcache.GPUTier)
-	maxExternalBlocks := 0
-	info.RangeCachedBlocksByTier(func(tier string, blocks int) {
-		if tier == kvcache.GPUTier || tier == attrprefix.SpeculativeTierKey {
-			return
-		}
-		maxExternalBlocks = max(maxExternalBlocks, blocks)
-	})
-	return max(0, maxExternalBlocks-gpuBlocks) * info.BlockSizeTokens(), true
+	return max(0, info.ConfirmedCachedBlockCount()-gpuBlocks) * info.BlockSizeTokens(), true
 }

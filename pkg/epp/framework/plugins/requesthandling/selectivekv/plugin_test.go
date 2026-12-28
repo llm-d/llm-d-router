@@ -355,30 +355,39 @@ func TestSelectiveKVThresholdPolicy(t *testing.T) {
 	p := newThresholdPlugin(t)
 
 	tests := []struct {
-		name          string
-		byTier        map[string]int
-		wantDisabled  bool
-		wantBodyDirty bool
+		name            string
+		byTier          map[string]int
+		confirmedBlocks int
+		wantDisabled    bool
+		wantBodyDirty   bool
 	}{
 		{
-			name:          "small external prefix recomputes",
-			byTier:        map[string]int{"gpu": 10, "cpu": 20},
-			wantDisabled:  true,
-			wantBodyDirty: true,
+			name:            "small external prefix recomputes",
+			byTier:          map[string]int{"gpu": 10, "cpu": 20},
+			confirmedBlocks: 20,
+			wantDisabled:    true,
+			wantBodyDirty:   true,
 		},
 		{
-			name:          "threshold-sized external prefix loads",
-			byTier:        map[string]int{"gpu": 4, "cpu": 20},
-			wantDisabled:  false,
-			wantBodyDirty: false,
+			name:            "threshold-sized external prefix loads",
+			byTier:          map[string]int{"gpu": 4, "cpu": 20},
+			confirmedBlocks: 20,
+			wantDisabled:    false,
+			wantBodyDirty:   false,
 		},
 		{
 			name: "largest external tier determines reusable tokens",
 			byTier: map[string]int{
 				"gpu": 4, "cpu": 12, "storage": 24,
 			},
-			wantDisabled:  false,
-			wantBodyDirty: false,
+			confirmedBlocks: 24,
+			wantDisabled:    false,
+			wantBodyDirty:   false,
+		},
+		{
+			name:            "cpu_suffix_after_gpu_prefix_loads",
+			byTier:          map[string]int{"gpu": 4},
+			confirmedBlocks: 20,
 		},
 		{
 			name:          "missing tier evidence fails open",
@@ -404,14 +413,15 @@ func TestSelectiveKVThresholdPolicy(t *testing.T) {
 			byTier: map[string]int{
 				"gpu": 20, "cpu": 10,
 			},
-			wantDisabled:  true,
-			wantBodyDirty: true,
+			confirmedBlocks: 20,
+			wantDisabled:    true,
+			wantBodyDirty:   true,
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			result := thresholdResult(p, test.byTier)
+			result := thresholdResult(p, test.byTier, test.confirmedBlocks)
 			payload := fwkrequest.PayloadMap{"model": "test"}
 			body := &fwkrequest.InferenceRequestBody{Payload: payload}
 			request := &scheduling.InferenceRequest{Body: body}
@@ -439,7 +449,7 @@ func TestSelectiveKVThresholdPolicyRemovesClientOptOutWhenLoadingWins(t *testing
 	}
 	body := &fwkrequest.InferenceRequestBody{Payload: payload}
 	request := &scheduling.InferenceRequest{Body: body}
-	result := thresholdResult(p, map[string]int{"cpu": 20})
+	result := thresholdResult(p, map[string]int{"cpu": 20}, 20)
 
 	require.NoError(t, p.PreRequest(context.Background(), request, result))
 	assert.Equal(t, map[string]any{"remote_engine_id": "engine-a"},
@@ -504,7 +514,7 @@ func TestSelectiveKVPreRequestMutatesOpenAIParserOutput(t *testing.T) {
 	t.Run("enable preserves body without client policy", func(t *testing.T) {
 		p := newThresholdPlugin(t)
 		request := parseRequestWithoutPolicy(t)
-		result := thresholdResult(p, map[string]int{"gpu": 4, "cpu": 20})
+		result := thresholdResult(p, map[string]int{"gpu": 4, "cpu": 20}, 20)
 
 		require.NoError(t, p.PreRequest(context.Background(), request, result))
 		assert.False(t, request.Body.Mutated)
@@ -518,7 +528,7 @@ func TestSelectiveKVPreRequestMutatesOpenAIParserOutput(t *testing.T) {
 	t.Run("enable removes client opt out", func(t *testing.T) {
 		p := newThresholdPlugin(t)
 		request := parseRequest(t)
-		result := thresholdResult(p, map[string]int{"gpu": 4, "cpu": 20})
+		result := thresholdResult(p, map[string]int{"gpu": 4, "cpu": 20}, 20)
 
 		require.NoError(t, p.PreRequest(context.Background(), request, result))
 		encoded, err := request.Body.Payload.(fwkrequest.PayloadMap).Marshal()
@@ -811,11 +821,12 @@ func TestSelectiveKVThresholdPolicyFailsOpenForInvalidBlockSize(t *testing.T) {
 	assert.NotContains(t, payload, "kv_transfer_params")
 }
 
-func thresholdResult(p *Plugin, byTier map[string]int) *scheduling.SchedulingResult {
+func thresholdResult(p *Plugin, byTier map[string]int, confirmedBlocks int) *scheduling.SchedulingResult {
 	endpoint := scheduling.NewEndpoint(nil, nil, nil)
 	if byTier != nil {
 		endpoint.Put(p.prefixMatchInfoDataKey,
 			attrprefix.NewPrefixCacheMatchInfo(0, 0, 64).
+				WithConfirmedCachedBlockCount(confirmedBlocks).
 				WithCachedBlocksByTier(byTier))
 	}
 	return &scheduling.SchedulingResult{
@@ -831,6 +842,7 @@ func thresholdResultWithQueue(p *Plugin, byTier map[string]int, waiting int,
 	return thresholdResultWithMetrics(p, byTier, queueMetrics(waiting, updateTime))
 }
 
+// thresholdResultWithMetrics expects the cpu tier to hold the whole confirmed prefix.
 func thresholdResultWithMetrics(p *Plugin, byTier map[string]int,
 	metrics *fwkdl.Metrics) *scheduling.SchedulingResult {
 	endpoint := scheduling.NewEndpoint(
@@ -846,6 +858,7 @@ func thresholdResultWithMetrics(p *Plugin, byTier map[string]int,
 	if byTier != nil {
 		endpoint.Put(p.prefixMatchInfoDataKey,
 			attrprefix.NewPrefixCacheMatchInfo(0, 0, 64).
+				WithConfirmedCachedBlockCount(byTier["cpu"]).
 				WithCachedBlocksByTier(byTier))
 	}
 	return &scheduling.SchedulingResult{
