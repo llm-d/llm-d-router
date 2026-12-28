@@ -525,7 +525,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, vertexai-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
 | `router.epp.grpcAllowedMethods` | gRPC methods that a client may call in addition to the methods that a parser claims and the health checks. Each entry is a full method name, such as `/vllm.Control/GetModelInfo`. See [gRPC methods](#grpc-methods). | `[]` |
 | `router.epp.bodyFieldsSanitizationPolicy` | How the EPP handles client copies of router-owned body fields: `strip`, `reject`, or `trustCaller`. Empty keeps the EPP default, `strip`. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
-| `router.epp.propagatePriority` | Inject the resolved request priority into the outbound `priority` field and strip client `X-Vllm-Priority` headers. Unset keeps the EPP default, `false`. See [Priority propagation](#priority-propagation). | `null` |
+| `router.epp.propagatePriority` | Forward the resolved request priority in the outbound `priority` field and strip client `X-Vllm-Priority` and `X-Override-Priority` headers. Unset keeps the EPP default, `false`. See [Priority propagation](#priority-propagation). | `null` |
 | `router.epp.metricsDataSource.scheme` | Scheme EPP uses to scrape model server metrics (`http` or `https`). | `http` |
 | `router.epp.metricsDataSource.path` | URL path on model server pods that serves Prometheus metrics. | `/metrics` |
 | `router.epp.metricsDataSource.port` | Port override for model server metrics scrapes (1-65535), such as `8000` when inference uses gRPC on `50051`. Unset scrapes each endpoint's inference port. Do not set on multi-port data-parallel pools. | `null` |
@@ -971,7 +971,7 @@ router:
 
 #### Priority propagation
 
-Set `router.epp.propagatePriority: true` to have the EPP write the resolved request priority into the outbound `priority` field (replacing any client-supplied value) and strip client `X-Vllm-Priority` headers, which vLLM reads ahead of the body field.
+Set `router.epp.propagatePriority: true` to forward the resolved request priority in the outbound `priority` field (overwriting any client-supplied value) and strip client `X-Vllm-Priority` and `X-Override-Priority` headers:
 
 ```yaml
 router:
@@ -979,13 +979,9 @@ router:
     propagatePriority: true
 ```
 
-Prerequisites and parser behavior:
+Configure priorities with `router.inferenceObjectives`, `--objectives-file` (file discovery or an endpoint selector), or `router.linked.config.epp.objectives_file`, and enable priority scheduling on the model servers (for example `--scheduling-policy priority` on vLLM or `--enable-priority-scheduling` on SGLang). For `openai-parser` and `systemone-parser`, label vLLM pods `llm-d.ai/engine-type=vllm` so the EPP negates the value for vLLM (lower is more urgent).
 
-*   **Priorities**: configure objectives with `router.inferenceObjectives` (when `router.inferencePool.create` is `true`), `--objectives-file` (with file discovery or an endpoint selector), or `router.linked.config.epp.objectives_file` in `llm-d-router-linked`.
-*   **vLLM pod label**: EPP follows the `InferenceObjective` convention (higher is more urgent), while vLLM treats lower values as more urgent. Label vLLM pods `llm-d.ai/engine-type: vllm` when using `openai-parser`, `systemone-parser`, or `vllmhttp-parser` so the EPP negates the value; without the label, those parsers send positive values.
-*   **Backend flags**: enable priority scheduling on the model servers (for example `--scheduling-policy priority` on vLLM, or `--enable-priority-scheduling` on SGLang).
-*   **Parsers**: `openai-parser`, `systemone-parser`, `vllmhttp-parser`, `vllminference-parser`, `sglanghttp-parser`, and `sglanggrpc-parser` rewrite the body `priority` field. `payload-agnostic.yaml` (`passthrough-parser`) and other parsers (`anthropic-parser`, `vertexai-parser`, `vllmgrpc-parser`) strip `X-Vllm-Priority` and leave the body unchanged.
-*   **Direct pod access**: clients calling a model server pod directly bypass the EPP and can set `priority` themselves; see [Restrict access to model server ports](#restrict-access-to-model-server-ports).
+`openai-parser`, `systemone-parser`, `vllmhttp-parser`, `vllminference-parser`, `sglanghttp-parser`, and `sglanggrpc-parser` rewrite the body; other parsers (including `payload-agnostic.yaml`, which uses `passthrough-parser`) strip the override headers and leave the body unchanged. To prevent clients from bypassing the EPP, see [Restrict access to model server ports](#restrict-access-to-model-server-ports).
 
 `router.epp.grpcAllowedMethods`, `router.epp.bodyFieldsSanitizationPolicy`, and `router.epp.propagatePriority` apply to the built-in configs, `default-plugins.yaml` and `payload-agnostic.yaml`. With `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`, set the matching `requestHandler` fields in that config. The chart rejects these values when the selected config is not a built-in config.
 

@@ -157,11 +157,10 @@ epp:
   # of this EPP. For authenticated Coordinator calls, set
   # router.callerAuth.secretName. Applies to the built-in configs.
   bodyFieldsSanitizationPolicy: ""
-  # Inject the resolved request priority into the outbound "priority" field and
-  # strip client X-Vllm-Priority headers. Unset keeps the EPP default (false).
-  # Applies to the built-in configs (default-plugins.yaml, payload-agnostic.yaml).
-  # Label vLLM pods llm-d.ai/engine-type=vllm for openai-parser, systemone-parser,
-  # and vllmhttp-parser so priority is negated for vLLM's scheduler.
+  # Forward the resolved request priority in the outbound "priority" field and
+  # strip client X-Vllm-Priority and X-Override-Priority headers. Unset keeps
+  # the EPP default (false). Applies to the built-in configs. For openai-parser
+  # and systemone-parser, label vLLM pods llm-d.ai/engine-type=vllm.
   # propagatePriority: true
 
   # Metrics DataSource Configuration
