@@ -128,8 +128,9 @@ observation:
   observation is low by about 1/N - 2.5% at 40 tokens (41 events) and 10% at 10 tokens.
 - `stream_interval` above 1 puts k tokens in each event: the event count is about N/k and the
   observation comes out about k times too high.
-- `n` above 1 sums the count across samples: the observation is divided by about n. The existing
-  request metrics share that issue.
+
+The `n` above 1 case applies with usage present too: the usage count is summed across samples, so the
+observation is divided by about n. The existing request metrics share that issue.
 
 Each snapshot carries:
 
