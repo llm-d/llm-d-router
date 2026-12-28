@@ -3154,6 +3154,133 @@ func TestBlockStoredEvent_TierStoreBelowACanonicalBlockSkipsTheLookup(t *testing
 	assert.Zero(t, recording.getRequestKeysCalls)
 }
 
+// afterResolveIndex runs a function once, after the first call that resolves
+// engine keys.
+type afterResolveIndex struct {
+	kvblock.Index
+	once sync.Once
+	run  func()
+}
+
+func (i *afterResolveIndex) GetRequestKey(ctx context.Context, engineKey kvblock.BlockHash) (kvblock.BlockHash, error) {
+	rk, err := i.Index.GetRequestKey(ctx, engineKey)
+	i.once.Do(i.run)
+	return rk, err
+}
+
+func (i *afterResolveIndex) GetRequestKeys(ctx context.Context, engineKeys []kvblock.BlockHash) ([][]kvblock.BlockHash, error) {
+	groups, err := i.Index.GetRequestKeys(ctx, engineKeys)
+	i.once.Do(i.run)
+	return groups, err
+}
+
+// TestBlockStoredEvent_TierStoreRestoresAMappingEvictedMeanwhile evicts the last
+// entry of a prompt, and with it the engine key mappings, between the read and
+// the write of a CPU store. The removal of the CPU blocks must still find their
+// entries.
+func TestBlockStoredEvent_TierStoreRestoresAMappingEvictedMeanwhile(t *testing.T) {
+	const canonicalBlockSize = 64
+	server := miniredis.RunT(t)
+	indexes := []struct {
+		name string
+		open func() (kvblock.Index, error)
+	}{
+		{"in_memory", func() (kvblock.Index, error) { return kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig()) }},
+		{"cost_aware", func() (kvblock.Index, error) {
+			return kvblock.NewCostAwareMemoryIndex(kvblock.DefaultCostAwareMemoryIndexConfig())
+		}},
+		{"redis", func() (kvblock.Index, error) {
+			return kvblock.NewRedisIndex(&kvblock.RedisIndexConfig{Address: server.Addr()})
+		}},
+	}
+	tests := []struct {
+		name            string
+		engineBlockSize int
+		blocks          int
+		tokens          bool
+		// interior is the number of engine blocks that end inside a canonical block.
+		interior int
+	}{
+		{name: "without_tokens", engineBlockSize: 64, blocks: 1},
+		{name: "with_tokens", engineBlockSize: 64, blocks: 4, tokens: true},
+		{name: "with_tokens_and_larger_engine_blocks", engineBlockSize: 128, blocks: 2, tokens: true},
+		{name: "with_tokens_and_smaller_engine_blocks", engineBlockSize: 16, blocks: 8, tokens: true, interior: 6},
+	}
+	for _, index := range indexes {
+		for _, tt := range tests {
+			t.Run(index.name+"_"+tt.name, func(t *testing.T) {
+				ctx := logging.NewTestLoggerIntoContext(t.Context())
+				server.FlushAll()
+				idx, err := index.open()
+				require.NoError(t, err)
+				tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: canonicalBlockSize, HashSeed: "test"})
+				require.NoError(t, err)
+				other, err := NewPool(DefaultConfig(), idx, tp, nil)
+				require.NoError(t, err)
+				tokens := makeTokens(tt.blocks * tt.engineBlockSize)
+				hashes := makeEngineKeys(tt.blocks, 880)
+				other.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+					&BlockStoredEvent{BlockHashes: hashes, Tokens: tokens, BlockSize: tt.engineBlockSize},
+				}}, "pod-b", "test-model")
+
+				pool, err := NewPool(DefaultConfig(), &afterResolveIndex{Index: idx, run: func() {
+					other.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+						&BlockRemovedEvent{BlockHashes: hashes},
+					}}, "pod-b", "test-model")
+				}}, tp, nil)
+				require.NoError(t, err)
+				store := &BlockStoredEvent{BlockHashes: hashes, DeviceTier: "CPU"}
+				if tt.tokens {
+					store.Tokens, store.BlockSize = tokens, tt.engineBlockSize
+				}
+				pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{store}}, "pod-a", "test-model")
+
+				requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+				require.NoError(t, err)
+				for i, key := range requestKeys {
+					require.Equal(t, map[string]bool{"cpu": true}, entryTiers(t, idx, key), "block %d after the CPU store", i)
+				}
+				var unresolved int
+				for _, hash := range hashes {
+					if _, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", hash)); err != nil {
+						unresolved++
+					}
+				}
+				assert.Equal(t, tt.interior, unresolved, "engine keys that name no request key")
+
+				pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+					&BlockRemovedEvent{BlockHashes: hashes, DeviceTier: "CPU"},
+				}}, "pod-a", "test-model")
+				for i, key := range requestKeys {
+					assert.Empty(t, entryTiers(t, idx, key), "block %d after the CPU removal", i)
+				}
+			})
+		}
+	}
+}
+
+// TestBlockStoredEvent_TierStoreKeepsMappingOfLargerEngineBlocks stores engine
+// blocks of two canonical blocks, then a CPU copy without tokens. Each engine key
+// still maps to both of its request keys.
+func TestBlockStoredEvent_TierStoreKeepsMappingOfLargerEngineBlocks(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(256)
+	hashes := makeEngineKeys(2, 890)
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: hashes, Tokens: tokens, BlockSize: 128},
+		&BlockStoredEvent{BlockHashes: hashes, DeviceTier: "CPU"},
+	}}, "pod-a", "test-model")
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	got, err := idx.GetRequestKeys(ctx, []kvblock.BlockHash{
+		ModelEngineKey("test-model", hashes[0]), ModelEngineKey("test-model", hashes[1]),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, [][]kvblock.BlockHash{requestKeys[:2], requestKeys[2:]}, got)
+}
+
 // TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack pins the contract of
 // handleDeviceTierUpdate's bool return: a CPU offload for engine keys that were
 // never stored resolves nothing, so the store must NOT be reference-counted.
