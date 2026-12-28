@@ -16,7 +16,7 @@ limitations under the License.
 
 // Package capture defines the records of a router profiler capture: one
 // record per scheduling decision, written as one line of NDJSON and read by
-// tools/doctor.
+// tools/doctor. A Recorder runs captures on the router.
 package capture
 
 import "time"
@@ -51,6 +51,7 @@ type Record struct {
 	// producer ran.
 	PredictedCachedTokens *int `json:"predictedCachedTokens,omitempty"`
 	// EngineCachedTokens is the usage.prompt_tokens_details.cached_tokens the
-	// engine returned. Nil when the response did not carry it.
+	// engine returned. Nil when the response did not carry it. When the
+	// request ran prefill, only the prefill profile's record holds it.
 	EngineCachedTokens *int `json:"engineCachedTokens,omitempty"`
 }

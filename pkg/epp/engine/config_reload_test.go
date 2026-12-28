@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -139,6 +140,8 @@ schedulingProfiles:
 	}
 	require.NoError(t, RunConfigWatcher(canceledCtx, reloaderCfg))
 
+	var applied []configapiv1.SchedulingProfile
+	reloaderCfg.OnReload = func(profiles []configapiv1.SchedulingProfile) { applied = profiles }
 	watchCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- RunConfigWatcher(watchCtx, reloaderCfg) }()
@@ -151,4 +154,9 @@ schedulingProfiles:
 
 	cancel()
 	require.NoError(t, <-done)
+	// Defaulting adds the saturation detector to the profile.
+	require.Equal(t, []configapiv1.SchedulingProfile{{
+		Name:    "default",
+		Plugins: []configapiv1.SchedulingPlugin{{PluginRef: "picker-b"}, {PluginRef: "utilization-detector"}},
+	}}, applied)
 }

@@ -191,11 +191,14 @@ ServiceMonitor that reads it must use this helper.
 {{- .Values.router.monitoring.prometheus.auth.secretName | default (printf "%s-metrics-reader-secret" (include "llm-d-router.baseName" .)) -}}
 {{- end -}}
 
-{{/* Headless Service for Envoy endpoint discovery: active-active EPP pods, or the EPP of one coordinator role. */}}
+{{/*
+Headless Service for Envoy endpoint discovery in the standalone chart: active-active EPP pods, or the EPP
+of one coordinator role. Reads router.proxy directly, because llm-d-router.proxy merges the whole preset.
+*/}}
 {{- define "llm-d-router.proxy.discoveryServiceName" -}}
-{{- if (.Values.router.coordinator | default dict).eppRole -}}
+{{- if and (.Values.router.coordinator | default dict).eppRole (eq (include "llm-d-router.isStandaloneChart" .) "true") -}}
 {{- printf "%s-discovery" (include "llm-d-router.name" .) -}}
-{{- else -}}
+{{- else if eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
 {{- $proxy := .Values.router.proxy | default dict -}}
 {{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
 {{- if and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service") (ne (include "llm-d-router.priorityRouting.enabled" .) "true") (not $gkePB.enabled) -}}
@@ -538,41 +541,43 @@ falling back to llm-d-router.baseName if not set.
 {{- end -}}
 
 {{/*
-Return the resolved proxy configuration for the current chart.
-Standalone uses proxy presets merged with explicit proxy overrides.
+Return the resolved proxy configuration for the current chart: the proxy presets merged
+with the explicit overrides in the standalone chart, and a disabled proxy elsewhere.
+Only the standalone chart renders a proxy, so resolving it as disabled keeps every
+reader from acting on settings its chart ignores.
 */}}
 {{- define "llm-d-router.proxy" -}}
+{{- if ne (include "llm-d-router.isStandaloneChart" .) "true" -}}
+{{- toYaml (dict "enabled" false) -}}
+{{- else -}}
 {{- $proxy := deepCopy (.Values.router.proxy | default dict) -}}
-{{- $resolved := $proxy -}}
-{{- if eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
-  {{- $proxyType := include "llm-d-router.proxyType" . -}}
-  {{- $presets := index $proxy "presets" | default dict -}}
-  {{- $preset := deepCopy ((index $presets $proxyType) | default dict) -}}
-  {{- $userArgs := index $proxy "args" | default list -}}
-  {{- $presetArgs := index $preset "args" | default list -}}
-  {{- if and (eq $proxyType "envoy") (hasKey $proxy "livenessProbe") -}}
-    {{- if kindIs "invalid" $proxy.livenessProbe -}}
-      {{- $_ := unset $proxy "livenessProbe" -}}
-    {{- else -}}
-      {{- /* Merging probe handlers can leave both httpGet and a user-supplied handler. */ -}}
-      {{- $_ := unset $preset "livenessProbe" -}}
+{{- $proxyType := include "llm-d-router.proxyType" . -}}
+{{- $presets := index $proxy "presets" | default dict -}}
+{{- $preset := deepCopy ((index $presets $proxyType) | default dict) -}}
+{{- $userArgs := index $proxy "args" | default list -}}
+{{- $presetArgs := index $preset "args" | default list -}}
+{{- if and (eq $proxyType "envoy") (hasKey $proxy "livenessProbe") -}}
+  {{- if kindIs "invalid" $proxy.livenessProbe -}}
+    {{- $_ := unset $proxy "livenessProbe" -}}
+  {{- else -}}
+    {{- /* Merging probe handlers can leave both httpGet and a user-supplied handler. */ -}}
+    {{- $_ := unset $preset "livenessProbe" -}}
+  {{- end -}}
+{{- end -}}
+{{- $resolved := mergeOverwrite $preset $proxy -}}
+{{- if empty $userArgs -}}
+  {{- $_ := set $resolved "args" $presetArgs -}}
+{{- end -}}
+{{- if eq $proxyType "agentgateway" -}}
+  {{- $listenerPort := include "llm-d-router.standaloneProxyListenerPort" . | int -}}
+  {{- $ports := index $resolved "ports" | default list -}}
+  {{- $resolvedPorts := list (dict "containerPort" $listenerPort "name" "http") -}}
+  {{- range $index, $port := $ports -}}
+    {{- if gt $index 0 -}}
+      {{- $resolvedPorts = append $resolvedPorts $port -}}
     {{- end -}}
   {{- end -}}
-  {{- $resolved = mergeOverwrite $preset $proxy -}}
-  {{- if empty $userArgs -}}
-    {{- $_ := set $resolved "args" $presetArgs -}}
-  {{- end -}}
-  {{- if eq $proxyType "agentgateway" -}}
-    {{- $listenerPort := include "llm-d-router.standaloneProxyListenerPort" . | int -}}
-    {{- $ports := index $resolved "ports" | default list -}}
-    {{- $resolvedPorts := list (dict "containerPort" $listenerPort "name" "http") -}}
-    {{- range $index, $port := $ports -}}
-      {{- if gt $index 0 -}}
-        {{- $resolvedPorts = append $resolvedPorts $port -}}
-      {{- end -}}
-    {{- end -}}
-    {{- $_ := set $resolved "ports" $resolvedPorts -}}
-  {{- end -}}
+  {{- $_ := set $resolved "ports" $resolvedPorts -}}
 {{- end -}}
 {{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
   {{- $gatewayPort := include "llm-d-router.coordinator.gatewayPort" . | int -}}
@@ -589,6 +594,7 @@ Standalone uses proxy presets merged with explicit proxy overrides.
 {{- end -}}
 {{- $resolved = omit $resolved "agentgateway" "presets" "proxyType" -}}
 {{- toYaml $resolved -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -706,74 +712,93 @@ EPP resource validations
 {{- $_ := required ".Values.router.epp.resources.requests.memory is required. EPP is a critical component that must have memory requests set." .Values.router.epp.resources.requests.memory }}
 {{- end -}}
 
+{{/* The preferredBackends block of the values, before router.epp.haMode decides the mode. */}}
+{{- define "llm-d-router.gkePreferredBackends.values" -}}
+{{- $gke := index (.Values.provider | default dict) "gke" | default dict -}}
+{{- index $gke "preferredBackends" | default dict | toYaml -}}
+{{- end -}}
+
 {{/*
 Helper to retrieve GKE preferredBackends configuration safely across chart contexts.
 */}}
 {{- define "llm-d-router.gkePreferredBackends" -}}
-{{- $provider := .Values.provider | default dict -}}
-{{- $gke := index $provider "gke" | default dict -}}
-{{- index $gke "preferredBackends" | default dict | toYaml -}}
+{{- $_ := include "llm-d-router.gkePreferredBackends.legacyEnabled" . -}}
+{{- $pb := deepCopy (include "llm-d-router.gkePreferredBackends.values" . | fromYaml) -}}
+{{- $_ := set $pb "enabled" (eq (include "llm-d-router.epp.haMode" .) "gke-preferred-backends") -}}
+{{- $pb | toYaml -}}
+{{- end -}}
+
+{{/* The preferredBackends.enabled of the values, before router.epp.haMode decides the mode. */}}
+{{- define "llm-d-router.gkePreferredBackends.legacyEnabled" -}}
+{{- $enabled := index (include "llm-d-router.gkePreferredBackends.values" . | fromYaml) "enabled" -}}
+{{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
+{{- fail (printf "provider.gke.preferredBackends.enabled must be a boolean, got %q" (toString $enabled)) -}}
+{{- end -}}
+{{- if and (kindIs "bool" $enabled) $enabled }}true{{ end -}}
+{{- end -}}
+
+{{- define "llm-d-router.gkePreferredBackends.preferredReplicas" -}}
+{{- include "llm-d-router.epp.replicaCount" (dict
+  "values" (include "llm-d-router.gkePreferredBackends.values" . | fromYaml)
+  "key" "preferredReplicas"
+  "name" "provider.gke.preferredBackends.preferredReplicas"
+  "fallback" 1) -}}
+{{- end -}}
+
+{{- define "llm-d-router.gkePreferredBackends.defaultReplicas" -}}
+{{- include "llm-d-router.epp.replicaCount" (dict
+  "values" (include "llm-d-router.gkePreferredBackends.values" . | fromYaml)
+  "key" "defaultReplicas"
+  "name" "provider.gke.preferredBackends.defaultReplicas"
+  "fallback" 1) -}}
 {{- end -}}
 
 {{- define "llm-d-router.gkePreferredBackends.totalReplicas" -}}
-{{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
-{{- $preferred := $gkePB.preferredReplicas | default 1 | int -}}
-{{- $default := $gkePB.defaultReplicas | default 1 | int -}}
-{{- add $preferred $default -}}
+{{- add (include "llm-d-router.gkePreferredBackends.preferredReplicas" . | int) (include "llm-d-router.gkePreferredBackends.defaultReplicas" . | int) -}}
 {{- end -}}
 
-{{/*
-EPP generic validations
-*/}}
-{{- define "llm-d-router.validations.epp.preferredBackends" -}}
-{{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
-{{- if $gkePB.enabled }}
-  {{- $preferredReplicas := $gkePB.preferredReplicas | default 1 | int }}
-  {{- $defaultReplicas := $gkePB.defaultReplicas | default 1 | int }}
-  {{- if lt $preferredReplicas 1 }}
-    {{- fail ".Values.provider.gke.preferredBackends.preferredReplicas must be at least 1 when preferredBackends.enabled is true" }}
-  {{- end }}
-  {{- if lt $defaultReplicas 1 }}
-    {{- fail ".Values.provider.gke.preferredBackends.defaultReplicas must be at least 1 when preferredBackends.enabled is true" }}
-  {{- end }}
-{{- end }}
-{{- end }}
+{{/* The priorityRouting block of the values, wherever the chart context puts the proxy block. */}}
+{{- define "llm-d-router.priorityRouting.values" -}}
+{{- $proxy := index (.Values.router | default dict) "proxy" | default dict -}}
+{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
+{{- index $proxy "priorityRouting" | default dict | toYaml -}}
+{{- end -}}
 
 {{/*
 Helper to check if priorityRouting is enabled across chart contexts.
 */}}
 {{- define "llm-d-router.priorityRouting.enabled" -}}
-{{- $router := .Values.router | default dict -}}
-{{- $proxy := index $router "proxy" | default dict -}}
-{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
-{{- $pr := index $proxy "priorityRouting" | default dict -}}
-{{- $enabled := index $pr "enabled" -}}
+{{- $_ := include "llm-d-router.priorityRouting.legacyEnabled" . -}}
+{{- if eq (include "llm-d-router.epp.haMode" .) "priority-routing" }}true{{ end -}}
+{{- end -}}
+
+{{/* The priorityRouting.enabled of the values, before router.epp.haMode decides the mode. */}}
+{{- define "llm-d-router.priorityRouting.legacyEnabled" -}}
+{{- $enabled := index (include "llm-d-router.priorityRouting.values" . | fromYaml) "enabled" -}}
 {{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
-{{- fail (printf "priorityRouting.enabled must be a boolean, got %q" (toString $enabled)) -}}
+{{- fail (printf "router.proxy.priorityRouting.enabled must be a boolean, got %q" (toString $enabled)) -}}
 {{- end -}}
 {{- if and (kindIs "bool" $enabled) $enabled }}true{{ end -}}
 {{- end -}}
 
 {{- define "llm-d-router.priorityRouting.primaryReplicas" -}}
-{{- $router := .Values.router | default dict -}}
-{{- $proxy := index $router "proxy" | default dict -}}
-{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
-{{- $pr := index $proxy "priorityRouting" | default dict -}}
-{{- index $pr "primaryReplicas" | default 1 | int -}}
+{{- include "llm-d-router.epp.replicaCount" (dict
+  "values" (include "llm-d-router.priorityRouting.values" . | fromYaml)
+  "key" "primaryReplicas"
+  "name" "router.proxy.priorityRouting.primaryReplicas"
+  "fallback" 1) -}}
 {{- end -}}
 
 {{- define "llm-d-router.priorityRouting.standbyReplicas" -}}
-{{- $router := .Values.router | default dict -}}
-{{- $proxy := index $router "proxy" | default dict -}}
-{{- if empty $proxy }}{{ $proxy = .Values.proxy | default dict }}{{ end -}}
-{{- $pr := index $proxy "priorityRouting" | default dict -}}
-{{- index $pr "standbyReplicas" | default 1 | int -}}
+{{- include "llm-d-router.epp.replicaCount" (dict
+  "values" (include "llm-d-router.priorityRouting.values" . | fromYaml)
+  "key" "standbyReplicas"
+  "name" "router.proxy.priorityRouting.standbyReplicas"
+  "fallback" 1) -}}
 {{- end -}}
 
 {{- define "llm-d-router.priorityRouting.totalReplicas" -}}
-{{- $primary := include "llm-d-router.priorityRouting.primaryReplicas" . | int -}}
-{{- $standby := include "llm-d-router.priorityRouting.standbyReplicas" . | int -}}
-{{- add $primary $standby -}}
+{{- add (include "llm-d-router.priorityRouting.primaryReplicas" . | int) (include "llm-d-router.priorityRouting.standbyReplicas" . | int) -}}
 {{- end -}}
 
 {{- define "llm-d-router.epp.statefulSetReplicas" -}}
@@ -806,18 +831,6 @@ true
 {{- define "llm-d-router.validations.epp.autoscaling" -}}
 {{- $autoscaling := .Values.router.epp.autoscaling | default dict -}}
 {{- if $autoscaling.enabled }}
-  {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
-  {{- if $isPriorityRouting }}
-    {{- fail "EPP autoscaling (.Values.router.epp.autoscaling.enabled=true) is not supported when priority routing is enabled (router.proxy.priorityRouting.enabled=true)" }}
-  {{- end }}
-  {{- $gkePB := include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict -}}
-  {{- if $gkePB.enabled }}
-    {{- fail "EPP autoscaling (.Values.router.epp.autoscaling.enabled=true) is not supported when GKE preferredBackends is enabled" }}
-  {{- end }}
-  {{- $eppFlags := include "llm-d-router.epp.flags" . | fromYaml -}}
-  {{- if index $eppFlags "ha-enable-leader-election" }}
-    {{- fail "EPP autoscaling requires active-active replicas: router.epp.flags.ha-enable-leader-election cannot be true when router.epp.autoscaling.enabled=true" }}
-  {{- end }}
   {{- $minReplicas := 1 }}
   {{- if hasKey $autoscaling "minReplicas" }}
     {{- $minReplicas = int $autoscaling.minReplicas }}
@@ -852,19 +865,16 @@ true
 
 {{- define "llm-d-router.validations.epp" -}}
 {{- include "llm-d-router.validations.deprecations" . }}
+{{- include "llm-d-router.validations.epp.haMode" . }}
 {{- include "llm-d-router.validations.epp.resources" . }}
 {{- include "llm-d-router.validations.epp.inferenceObjectives" . }}
 {{- include "llm-d-router.validations.epp.tokenizer" . }}
 {{- include "llm-d-router.validations.epp.latencyPredictor" . }}
-{{- include "llm-d-router.validations.epp.preferredBackends" . }}
 {{- include "llm-d-router.validations.epp.autoscaling" . }}
 {{- include "llm-d-router.validations.epp.podLabels" . }}
 {{- include "llm-d-router.validations.epp.requestHandler" . }}
 {{- include "llm-d-router.validations.coordinator" . }}
 {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
-{{- if and $isPriorityRouting (ne (include "llm-d-router.proxyMode" .) "service") -}}
-{{- fail "priorityRouting is only supported when proxy mode is set to 'service' (router.proxy.mode=service)" -}}
-{{- end -}}
 {{- $eppFlags := .Values.router.epp.flags | default dict -}}
 {{- if and (include "llm-d-router.epp.healthCheckingRequired" .) (hasKey $eppFlags "health-checking") -}}
 {{- $healthChecking := index $eppFlags "health-checking" -}}
@@ -877,7 +887,7 @@ true
 {{- end -}}
 {{- if not $healthChecking -}}
 {{- if $isPriorityRouting -}}
-{{- fail "priorityRouting requires EPP's gRPC health service (router.epp.flags.health-checking cannot be false when priorityRouting.enabled=true)" -}}
+{{- fail "router.epp.haMode=priority-routing requires EPP's gRPC health service: router.epp.flags.health-checking cannot be false" -}}
 {{- else if include "llm-d-router.proxy.discoveryServiceName" . -}}
 {{- fail (printf "active-active Envoy discovery requires EPP's gRPC health service (router.epp.flags.health-checking cannot be false)%s" $setBy) -}}
 {{- else -}}
@@ -968,10 +978,12 @@ podLabels validations: a key that duplicates a chart-owned pod label breaks the 
 {{- fail (printf ".Values.router.epp.podLabels must not set chart-owned label %q" $k) -}}
 {{- end -}}
 {{- end -}}
+{{- if eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
 {{- $proxyLabels := merge (include "llm-d-router.labels" . | fromYaml) (include "llm-d-router.proxySelectorLabels" . | fromYaml) -}}
 {{- range $k, $_ := dig "podLabels" dict (.Values.router.proxy | default dict) -}}
 {{- if hasKey $proxyLabels $k -}}
 {{- fail (printf ".Values.router.proxy.podLabels must not set chart-owned label %q" $k) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -1276,9 +1288,10 @@ behind a coordinator or the llm-d-router-linked chart is in the disaggregated mo
 
 {{/*
 The per-role EPPs of the perRole topology, as a list of {role, name, cluster, host, epp}: name is the
-release name that the EPP renders under, cluster its Envoy cluster, host its discovery Service and epp its
-router.epp values. The decode EPP is the last and takes the calls without a profile header, so its cluster
-is ext_proc. Empty in the single topology.
+release name that the EPP renders under and the name of its InferencePool, and epp its router.epp values.
+cluster and host are for the proxy of the standalone chart: the Envoy cluster of the EPP and its discovery
+Service. The decode EPP is the last and takes the proxy's calls without a profile header, so its cluster is
+ext_proc. Empty in the single topology.
 */}}
 {{- define "llm-d-router.coordinator.roleEPPs" -}}
 {{- $out := list -}}
@@ -1286,11 +1299,13 @@ is ext_proc. Empty in the single topology.
 {{- range $role := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
   {{- /* The base is cut so that the name has at most 40 characters, the limit of llm-d-router.name. */ -}}
   {{- $name := printf "%s-%s" (include "llm-d-router.baseName" $ | trunc (int (sub 39 (len $role))) | trimSuffix "-") $role -}}
-  {{- $context := dict "Release" (dict "Name" $name) "Values" (dict "router" (dict "coordinator" (dict "eppRole" $role))) -}}
-  {{- $host := printf "%s.%s.svc.%s" (include "llm-d-router.proxy.discoveryServiceName" $context) $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local") -}}
+  {{- $router := include "llm-d-router.coordinator.roleRouter" (dict "root" $ "role" $role) | fromYaml -}}
   {{- $cluster := ternary "ext_proc" (printf "ext_proc_%s" $role) (eq $role "decode") -}}
-  {{- $epp := (include "llm-d-router.coordinator.roleRouter" (dict "root" $ "role" $role) | fromYaml).epp -}}
-  {{- $out = append $out (dict "role" $role "name" $name "cluster" $cluster "host" $host "epp" $epp) -}}
+  {{- $roleEPP := dict "role" $role "name" $name "cluster" $cluster "epp" $router.epp -}}
+  {{- with include "llm-d-router.proxy.discoveryServiceName" (dict "Release" (dict "Name" $name) "Values" (dict "router" $router)) -}}
+    {{- $_ := set $roleEPP "host" (printf "%s.%s.svc.%s" . $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local")) -}}
+  {{- end -}}
+  {{- $out = append $out $roleEPP -}}
 {{- end -}}
 {{- end -}}
 {{- toYaml $out -}}
@@ -1321,9 +1336,11 @@ and the one role, and fullnameOverride cleared.
 {{- $router := deepCopy .root.Values.router -}}
 {{- $_ := set $router "fullnameOverride" "" -}}
 {{- /* merge drops a false value, so set each key. */ -}}
-{{- $_ = set $router.proxy "enabled" false -}}
-{{- $_ = set $router.proxy "mode" "sidecar" -}}
-{{- $_ = unset $router.proxy "autoscaling" -}}
+{{- $proxy := $router.proxy | default dict -}}
+{{- $_ = set $proxy "enabled" false -}}
+{{- $_ = set $proxy "mode" "sidecar" -}}
+{{- $_ = unset $proxy "autoscaling" -}}
+{{- $_ = set $router "proxy" $proxy -}}
 {{- $_ = set $router "coordinator" (dict "enabled" false "eppRole" .role "roles" (dict .role $role)) -}}
 {{- $_ = set $router "epp" (mergeOverwrite $router.epp (deepCopy ($role.epp | default dict))) -}}
 {{- $modelServers := $router.modelServers | default dict -}}
@@ -1336,18 +1353,27 @@ and the one role, and fullnameOverride cleared.
 {{- end -}}
 
 {{/*
-Renders a template (template) one time for each EPP of the release (root): for each per-role EPP, in a
-context named <release>-<role> with the router values of the role, or else for the release itself.
+Sets context in out to the context of a per-role EPP (root: the release context, epp: an entry of
+roleEPPs): a release named <release>-<role> with the router values of the role. Renders nothing.
+*/}}
+{{- define "llm-d-router.coordinator.roleContext" -}}
+{{- $router := include "llm-d-router.coordinator.roleRouter" (dict "root" .root "role" .epp.role) | fromYaml -}}
+{{- $_ := set .out "context" (dict "Values" (merge (dict "router" $router) (omit .root.Values "router")) "Release" (merge (dict "Name" .epp.name) .root.Release) "Chart" .root.Chart "Capabilities" .root.Capabilities "Template" .root.Template "Files" .root.Files) -}}
+{{- end -}}
+
+{{/*
+Renders a template (template) one time for each EPP of the release (root): for each per-role EPP, in
+the context of the role, or else for the release itself.
 */}}
 {{- define "llm-d-router.forEachEPP" -}}
 {{- $root := .root -}}
 {{- $template := .template -}}
 {{- $roleEPPs := include "llm-d-router.coordinator.roleEPPs" $root | fromYamlArray -}}
 {{- range $epp := $roleEPPs }}
-{{- $router := include "llm-d-router.coordinator.roleRouter" (dict "root" $root "role" $epp.role) | fromYaml }}
-{{- $context := dict "Values" (merge (dict "router" $router) (omit $root.Values "router")) "Release" (merge (dict "Name" $epp.name) $root.Release) "Chart" $root.Chart "Capabilities" $root.Capabilities "Template" $root.Template "Files" $root.Files }}
+{{- $role := dict }}
+{{- include "llm-d-router.coordinator.roleContext" (dict "root" $root "epp" $epp "out" $role) }}
 ---
-{{ include $template $context }}
+{{ include $template $role.context }}
 {{- end }}
 {{- if not $roleEPPs }}
 {{ include $template $root }}
@@ -1472,7 +1498,7 @@ calls), required, steps (the pipeline steps) and stepsPath (the values path of t
 {{- /* The profiles of the built-in EPP config and the per-role EPPs exist only for the enabled roles. */ -}}
 {{- if $rolesRequired -}}
   {{- if not (has "decode" $roleNames) -}}
-    {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls without a profile header" -}}
+    {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls that name no other enabled role" -}}
   {{- end -}}
   {{- range $step := $.steps -}}
     {{- $stepType := toString (index $step "type") -}}
@@ -1634,17 +1660,17 @@ Coordinator validations.
     {{- fail (printf ".Values.router.coordinator.eppTopology must be one of [single, perRole], got %q" $topology) -}}
   {{- end -}}
   {{- $perRole := eq $topology "perRole" -}}
-  {{- if and $perRole (not $standalone) -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole is supported only in the llm-d-router-standalone chart: the gateway chart renders one EPP and one InferencePool" -}}
+  {{- if and $perRole (eq (toString (.Values.provider | default dict).name) "istio") (dig "istio" "destinationRule" "host" "" (.Values.provider | default dict)) -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.istio.destinationRule.host: the chart renders one DestinationRule for each EPP" -}}
   {{- end -}}
   {{- if and $perRole (include "llm-d-router.coordinator.omniStagePath" .) -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support an omni-stage step in config.pipeline.steps: the config of a per-role EPP does not allow the path of the omni-stage calls" -}}
   {{- end -}}
   {{- if and $perRole (eq (include "llm-d-router.priorityRouting.enabled" .) "true") -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.proxy.priorityRouting: the proxy reaches each per-role EPP through its discovery Service" -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.epp.haMode=priority-routing: the chart renders priority routing only for the EPP of the release" -}}
   {{- end -}}
   {{- if and $perRole (include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict).enabled -}}
-    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.gke.preferredBackends: the proxy reaches each per-role EPP through its discovery Service" -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.epp.haMode=gke-preferred-backends" -}}
   {{- end -}}
   {{- if and $perRole (dig "monitoring" "prometheus" "auth" "secretName" "" .Values.router) -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.monitoring.prometheus.auth.secretName: the chart renders one metrics Secret for each EPP" -}}

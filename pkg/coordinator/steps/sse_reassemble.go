@@ -54,16 +54,14 @@ const (
 	objectTextCompletion = "text_completion"
 )
 
-// Responses API streaming event types (the data-line "type" value) and the
+// The Responses API streaming event type (the data-line "type" value) and the
 // field names a Responses reply carries that have no shared constant.
 // response.output_text.delta streams the generated text; the terminal events
-// (response.completed, response.incomplete, response.failed) each carry the
-// final response object with its own status, usage, and (on failure) error.
+// (reqcommon.ResponsesEventCompleted, ResponsesEventIncomplete and
+// ResponsesEventFailed) each carry the final response object with its own
+// status, usage, and (on failure) error.
 const (
 	responseEventOutputTextDelta = "response.output_text.delta"
-	responseEventCompleted       = "response.completed"
-	responseEventIncomplete      = "response.incomplete"
-	responseEventFailed          = "response.failed"
 	fieldResponse                = "response"
 	fieldDelta                   = "delta"
 )
@@ -293,7 +291,7 @@ func (r *sseReassembler) addResponses(frame map[string]any) {
 		if delta, ok := frame[fieldDelta].(string); ok {
 			r.contentBytes += int64(len(delta))
 		}
-	case responseEventCompleted, responseEventIncomplete, responseEventFailed:
+	case reqcommon.ResponsesEventCompleted, reqcommon.ResponsesEventIncomplete, reqcommon.ResponsesEventFailed:
 		if resp, ok := frame[fieldResponse].(map[string]any); ok {
 			r.responseObject = resp
 		}

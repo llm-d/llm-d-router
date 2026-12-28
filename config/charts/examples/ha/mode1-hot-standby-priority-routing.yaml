@@ -11,10 +11,11 @@ router:
   modelServers:
     matchLabels:
       app: vllm
+  epp:
+    haMode: priority-routing
   proxy:
     mode: service
     replicas: 2
     priorityRouting:
-      enabled: true
       primaryReplicas: 1
       standbyReplicas: 1

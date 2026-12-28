@@ -36,7 +36,7 @@ func TestRenamedPrefillProfile(t *testing.T) {
 
 	for _, prefillProfile := range []string{"prefill", "prefill-h200"} {
 		t.Run(prefillProfile, func(t *testing.T) {
-			name := "approx-renamed-" + prefillProfile
+			name := uniqueName("approx-renamed-" + prefillProfile)
 			p := producerForPrediction(t, name, 2)
 			decode, prefill := namedEndpoint("decode"), namedEndpoint("prefill")
 			endpoints := []fwksched.Endpoint{decode, prefill}

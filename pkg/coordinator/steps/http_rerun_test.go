@@ -478,7 +478,6 @@ func TestHTTPRerun_BehindGateway(t *testing.T) {
 // Encode, conditional-decode and the SGLang pair keep their error handling. The
 // prefill leg of the pair is still open when decode fails.
 func TestHTTPRerun_OtherSteps(t *testing.T) {
-	vllm := map[string]any{ParamKVConnector: kv.NIXL}
 	sglang := map[string]any{ParamKVConnector: kv.SGLang}
 	tests := []struct {
 		name    string
@@ -488,7 +487,7 @@ func TestHTTPRerun_OtherSteps(t *testing.T) {
 		params  map[string]any
 	}{
 		{name: "encode", failing: gateway.PhaseEncode, path: reqcommon.PathChatCompletions, steps: []string{EncodeStepName, DecodeStepName}},
-		{name: "conditional_decode", failing: gateway.PhaseDecode, path: reqcommon.PathChatCompletions, steps: []string{ConditionalDecodeStepName, DecodeStepName}, params: vllm},
+		{name: "conditional_decode", failing: gateway.PhaseDecode, path: reqcommon.PathChatCompletions, steps: []string{ConditionalDecodeStepName, DecodeStepName}},
 		{name: "sglang_prefill", failing: gateway.PhasePrefill, path: reqcommon.PathSGLangGenerate, steps: []string{PrefillStepName, DecodeStepName}, params: sglang},
 		{name: "sglang_decode", failing: gateway.PhaseDecode, path: reqcommon.PathSGLangGenerate, steps: []string{PrefillStepName, DecodeStepName}, params: sglang},
 	}

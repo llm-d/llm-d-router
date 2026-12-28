@@ -17,6 +17,8 @@ limitations under the License.
 package steps
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -75,17 +77,22 @@ type parityCheck struct {
 
 // setupParity prepares the parity check for one leg whose request body is
 // about to be sent. It returns nil when the mode is off, no tokens were
-// rendered, or the client's stream_options is present but not an object: the
-// body is then forwarded byte for byte and the worker's own answer to it is
-// not something to compare. Otherwise it may add stream_options.include_usage
-// to body so a streamed chat or completions reply carries a usage frame to
-// compare, and reports that through injected so the response writer drops
-// that frame again.
+// rendered, a generate request carries content_parts (the worker expands their
+// placeholders, so its count differs from the client's token_ids), or the
+// client's stream_options is present but not an object: the body is then
+// forwarded byte for byte and the worker's own answer to it is not something to
+// compare. Otherwise it may add stream_options.include_usage to body so a
+// streamed chat, completions or vLLM generate reply carries a usage frame to
+// compare, and reports that through injected so the response writer drops that
+// frame again.
 func setupParity(step, mode string, logger logr.Logger, reqCtx *pipeline.RequestContext, body map[string]any) (check *parityCheck, injected bool) {
 	if mode == promptTokenParityOff || len(reqCtx.TokenIDs) == 0 {
 		return nil, false
 	}
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	if apiType == reqcommon.APITypeVLLMGenerate && hasContentParts(body) {
+		return nil, false
+	}
 	injected, invalid := reqcommon.InjectIncludeUsage(body, reqCtx.Stream, apiType)
 	if invalid {
 		return nil, false
@@ -100,6 +107,21 @@ func setupParity(step, mode string, logger logr.Logger, reqCtx *pipeline.Request
 		idsForwarded: idsForwardedIn(body, apiType),
 		expected:     len(reqCtx.TokenIDs),
 	}, injected
+}
+
+// hasContentParts reports whether body carries any content_parts element. Raw
+// JSON is read only up to the first one, since it can hold large inline media.
+func hasContentParts(body map[string]any) bool {
+	switch parts := body["content_parts"].(type) {
+	case json.RawMessage:
+		dec := json.NewDecoder(bytes.NewReader(parts))
+		start, err := dec.Token()
+		return err == nil && start == json.Delim('[') && dec.More()
+	case []any:
+		return len(parts) > 0
+	default:
+		return false
+	}
 }
 
 // idsForwardedIn reports whether the leg's body carries the rendered token IDs,
@@ -120,16 +142,26 @@ func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 	return ok && kv[reqcommon.FieldPromptTokenIDs] != nil
 }
 
+// willScanSSEStream reports whether parityResponseWriter will wrap a streaming
+// response in an SSE-scanning usage.ResponseWriter.
+func willScanSSEStream(reqCtx *pipeline.RequestContext, check *parityCheck) bool {
+	return reqCtx.Stream && (reqCtx.PrefillCachedTokens != nil || reqCtx.PrefillCreatedCacheTokens != nil || check != nil)
+}
+
 // parityResponseWriter returns the writer a leg's response is streamed
 // through, and the function that flushes whatever it buffered. Without a
 // prefill count and without a parity check the client gets the worker's bytes
 // untouched; with only a check the writer is a passthrough that reads usage on
 // the side.
-func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) (http.ResponseWriter, func() error) {
+func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool, sseObs *usage.SSEResponseObserver) (http.ResponseWriter, func() error) {
 	if reqCtx.PrefillCachedTokens == nil && reqCtx.PrefillCreatedCacheTokens == nil && check == nil {
 		return reqCtx.ResponseWriter, func() error { return nil }
 	}
-	return usage.NewResponseWriter(reqCtx.ResponseWriter, usageOptions(reqCtx, check, injected), reqCtx.Stream)
+	opts := usageOptions(reqCtx, check, injected)
+	if reqCtx.Stream {
+		opts.SSEObserver = sseObs
+	}
+	return usage.NewResponseWriter(reqCtx.ResponseWriter, opts, reqCtx.Stream)
 }
 
 // usageOptions is what a leg's reply does with its usage blocks: report them to

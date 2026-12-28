@@ -33,7 +33,6 @@ import (
 	evictfiltering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
 	evictordering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
@@ -117,7 +116,7 @@ func initAdmissionControl(
 
 // deriveEvictionConfirmationGrace computes the reclamation pacing grace from the paired saturation
 // detector's confirmation-to-visibility lag. The grace is a property of the sensor, not a
-// preference, so it is derived rather than configured (see docs/flow-control-eviction.md).
+// preference, so it is derived rather than configured.
 func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, refreshMetricsInterval, metricsStalenessThreshold time.Duration) time.Duration {
 	if detector != nil && detector.TypedName().Type == concurrency.ConcurrencyDetectorType {
 		// The concurrency detector's counters decrement when the stream terminates: the gauge leads
@@ -126,12 +125,12 @@ func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, refreshM
 	}
 	// Scraped sensors (utilization detector, or any custom detector, conservatively): the freed
 	// capacity is visible only after the engine reclaims it and the next non-stale scrape lands.
-	// The utilization detector's staleness window is its metricsStalenessThreshold parameter. For
-	// any other detector the window is unknown, so the grace uses metricsStalenessThreshold.
+	// A detector that implements MetricsStalenessReporter states its staleness window. For any
+	// other detector the window is unknown, so the grace uses metricsStalenessThreshold.
 	// The grace takes the larger of the two, so raising the detector's threshold above the
 	// configured value lengthens the grace and the default is unchanged.
 	staleness := metricsStalenessThreshold
-	if d, ok := detector.(*utilization.Detector); ok {
+	if d, ok := detector.(fwkfc.MetricsStalenessReporter); ok {
 		staleness = max(staleness, d.MetricsStalenessThreshold())
 	}
 	return refreshMetricsInterval + staleness + evictionEngineReclaimBudget
@@ -229,7 +228,7 @@ func resolveEvictionPlugin[T fwkplugin.Plugin](handle fwkplugin.Handle, pluginTy
 
 // buildRequestEvictor assembles the in-flight eviction plumbing: the victim filter and ordering
 // policies, the ImmediateResponse eviction mechanism, and the tracking queue that ties them
-// together. See docs/flow-control-eviction.md.
+// together.
 func buildRequestEvictor(handle fwkplugin.Handle, allowExperimentalPlugins bool) (*fceviction.RequestEvictor, error) {
 	orderingPlugin, err := resolveEvictionPlugin[fwkfc.EvictionOrderingPolicy](
 		handle, evictordering.PriorityThenTimeOrderingType, evictionOrderingInterfaceName, false,
