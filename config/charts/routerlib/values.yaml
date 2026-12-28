@@ -94,20 +94,20 @@ epp:
   #     exec:
   #       command: ["/bin/sh", "-c", "drain.sh"]
 
-  # Overrides the EPP Deployment's spec.strategy. All-active mode and autoscaling
-  # default to RollingUpdate (maxUnavailable: 0, maxSurge: 1); otherwise Recreate.
+  # Overrides the EPP Deployment's spec.strategy. With haMode: none or
+  # all-active, the default is RollingUpdate (maxUnavailable: 0, maxSurge: 1).
+  # Reserve room for one extra pod. With haMode: leader-elected, the default
+  # is Recreate. All old pods stop before replacements start. EPP scheduling
+  # resumes when the new leader is reachable.
   #
-  # Under router.epp.haMode=leader-elected, standby replicas stay NotReady by
-  # design, so a `Recreate` Deployment never reports Available=True and
-  # `helm --wait` blocks until it times out. Setting a RollingUpdate strategy whose
-  # maxUnavailable covers the standbys lets Helm consider the release ready while
-  # keeping standbys out of the Service (they are still NotReady, so they are not
-  # Endpoints). See "Multi-replica EPP and Helm --wait" in the chart README.
+  # This optional leader-elected override lets replacements start during shutdown.
+  # It still allows all pods to be unavailable. Check the new leader separately.
+  # See "Multi-replica EPP and Helm --wait" in the chart README.
   #
   # deploymentStrategy:
   #   type: RollingUpdate
   #   rollingUpdate:
-  #     maxUnavailable: 1
+  #     maxUnavailable: 100%
   #     maxSurge: 0
 
   # Seconds an EPP pod must stay Ready before it counts as available.
