@@ -582,6 +582,8 @@ coordinator:
       matchLabels:
         llm-d.ai/role: encode
       plugins: &coordinatorRolePlugins
+        endpoint-health-filter:
+          type: endpoint-health-filter
         queue-scorer:
           type: endpoint-attribute-scorer
           parameters:
@@ -591,6 +593,7 @@ coordinator:
               normalization:
                 adaptiveRange: {}
       profile: &coordinatorRoleProfile
+        - pluginRef: endpoint-health-filter
         - pluginRef: queue-scorer
     prefill:
       enabled: true
