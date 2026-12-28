@@ -71,6 +71,7 @@ The built-in `vllm` config also stores the NIXL KV transfer failure counters as 
 | `NixlFailedTransfers` | `vllm:nixl_num_failed_transfers_total` | The endpoint reading the KV cache (decode). |
 | `NixlFailedNotifications` | `vllm:nixl_num_failed_notifications_total` | The endpoint reading the KV cache (decode). |
 | `NixlKVExpiredRequests` | `vllm:nixl_num_kv_expired_reqs_total` | The endpoint that produced the KV cache (prefill). |
+| `NixlDeclinedReads` | `vllm:nixl_num_declined_expired_reads_total` | The endpoint reading the KV cache (decode). |
 
 The EPP exposes the same values per endpoint, see [Inference pool metrics](../../../../../../../docs/metrics.md#inference-pool).
 

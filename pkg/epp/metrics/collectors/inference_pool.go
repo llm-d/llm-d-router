@@ -35,6 +35,7 @@ var nixlFailureCounters = []struct {
 	{attrmetrics.NixlFailedTransfersDataKey, eppmetrics.DescInferencePoolPerEndpointNixlFailedTransfers},
 	{attrmetrics.NixlFailedNotificationsDataKey, eppmetrics.DescInferencePoolPerEndpointNixlFailedNotifications},
 	{attrmetrics.NixlKVExpiredRequestsDataKey, eppmetrics.DescInferencePoolPerEndpointNixlKVExpiredRequests},
+	{attrmetrics.NixlDeclinedReadsDataKey, eppmetrics.DescInferencePoolPerEndpointNixlDeclinedReads},
 }
 
 type inferencePoolMetricsCollector struct {

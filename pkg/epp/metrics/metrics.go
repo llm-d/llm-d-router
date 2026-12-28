@@ -171,6 +171,11 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlReclaimTarget)
 		metrics.Registry.MustRegister(llmdFlowControlPendingReclaim)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationConfirmationDuration)
+		metrics.Registry.MustRegister(llmdFlowControlRunAheadLimit)
+		metrics.Registry.MustRegister(llmdFlowControlRunAheadLittlesLawCap)
+		metrics.Registry.MustRegister(llmdFlowControlRunAheadDecodeRate)
+		metrics.Registry.MustRegister(llmdFlowControlRunAheadAdjustmentsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlRunAheadDegraded)
 		metrics.Registry.MustRegister(llmdInferenceModelRewriteDecisionsTotal)
 		metrics.Registry.MustRegister(LlmdDataLayerPollErrorsTotal)
 		metrics.Registry.MustRegister(LlmdDataLayerExtractErrorsTotal)
@@ -273,6 +278,11 @@ func Reset() {
 	llmdFlowControlReclaimTarget.Reset()
 	llmdFlowControlPendingReclaim.Reset()
 	llmdFlowControlRevocationConfirmationDuration.Reset()
+	llmdFlowControlRunAheadLimit.Reset()
+	llmdFlowControlRunAheadLittlesLawCap.Reset()
+	llmdFlowControlRunAheadDecodeRate.Reset()
+	llmdFlowControlRunAheadAdjustmentsTotal.Reset()
+	llmdFlowControlRunAheadDegraded.Reset()
 	llmdInferenceModelRewriteDecisionsTotal.Reset()
 	LlmdDataLayerPollErrorsTotal.Reset()
 	LlmdDataLayerExtractErrorsTotal.Reset()
@@ -1102,6 +1112,37 @@ func RecordFlowControlPendingReclaim(inferencePool string, pending float64) {
 // RecordFlowControlRevocationConfirmationDuration records issue-to-confirmation latency.
 func RecordFlowControlRevocationConfirmationDuration(inferencePool string, duration time.Duration) {
 	llmdFlowControlRevocationConfirmationDuration.WithLabelValues(inferencePool).Observe(duration.Seconds())
+}
+
+// RecordFlowControlRunAheadState updates the adaptive run-ahead gauges for an inference pool and stage.
+func RecordFlowControlRunAheadState(inferencePool, stage string, limit, littlesLawCap int64, decodeRate float64, degraded bool) {
+	llmdFlowControlRunAheadLimit.WithLabelValues(inferencePool, stage).Set(float64(limit))
+	llmdFlowControlRunAheadLittlesLawCap.WithLabelValues(inferencePool, stage).Set(float64(littlesLawCap))
+	if !math.IsNaN(decodeRate) && !math.IsInf(decodeRate, 0) && decodeRate >= 0 {
+		llmdFlowControlRunAheadDecodeRate.WithLabelValues(inferencePool, stage).Set(decodeRate)
+	}
+	var degradedVal float64
+	if degraded {
+		degradedVal = 1
+	}
+	llmdFlowControlRunAheadDegraded.WithLabelValues(inferencePool, stage).Set(degradedVal)
+}
+
+// IncFlowControlRunAheadAdjustment increments the adaptive run-ahead adjustment counter for a pool, stage, and reason.
+func IncFlowControlRunAheadAdjustment(inferencePool, stage, reason string) {
+	llmdFlowControlRunAheadAdjustmentsTotal.WithLabelValues(inferencePool, stage, reason).Inc()
+}
+
+// DeleteFlowControlRunAheadSeries removes all adaptive run-ahead metric series for a pool and stage.
+func DeleteFlowControlRunAheadSeries(inferencePool, stage string) {
+	llmdFlowControlRunAheadLimit.DeleteLabelValues(inferencePool, stage)
+	llmdFlowControlRunAheadLittlesLawCap.DeleteLabelValues(inferencePool, stage)
+	llmdFlowControlRunAheadDecodeRate.DeleteLabelValues(inferencePool, stage)
+	llmdFlowControlRunAheadDegraded.DeleteLabelValues(inferencePool, stage)
+	llmdFlowControlRunAheadAdjustmentsTotal.DeletePartialMatch(prometheus.Labels{
+		"inference_pool": inferencePool,
+		"stage":          stage,
+	})
 }
 
 // DeleteFlowControlFlowSeries prunes idle metrics when the registry collects a flow.

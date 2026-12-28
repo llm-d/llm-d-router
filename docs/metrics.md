@@ -449,6 +449,7 @@ an `InferencePool`.
 | `llm_d_epp_per_endpoint_nixl_failed_transfers_total` | Counter | `name` (InferencePool name), `model_server_endpoint` | Per-endpoint failed NIXL KV cache transfers. |
 | `llm_d_epp_per_endpoint_nixl_failed_notifications_total` | Counter | `name` (InferencePool name), `model_server_endpoint` | Per-endpoint failed NIXL KV cache notifications. |
 | `llm_d_epp_per_endpoint_nixl_kv_expired_requests_total` | Counter | `name` (InferencePool name), `model_server_endpoint` | Per-endpoint requests whose KV cache expired before it was read. |
+| `llm_d_epp_per_endpoint_nixl_declined_reads_total` | Counter | `name` (InferencePool name), `model_server_endpoint` | Per-endpoint NIXL KV cache reads declined. |
 
 The `llm_d_epp_per_endpoint_nixl_*` series expose the counters that the
 [core metrics extractor](../pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md#attributes-produced)
@@ -1338,6 +1339,11 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_replicas_queue_size` | Gauge | `priority`, `inference_pool` | Requests held across all EPP replicas of the pool. Exported only when `flowControl.crossReplica` is set; every replica reports the same pool-wide value. |
 | `llm_d_epp_flow_control_replicas_recent_wait_seconds` | Gauge | `priority`, `inference_pool` | Mean queue wait of requests that left the queue in the last 30 s, dispatched, expired (`EvictedTTL`) or cancelled while queued (`EvictedContextCancelled`), across all EPP replicas. A band where most requests expire or are cancelled shows a long wait even when a few dispatch fast. Exported only when `flowControl.crossReplica` is set. |
 | `llm_d_epp_flow_control_replicas_last_dispatch_timestamp_seconds` | Gauge | `priority`, `inference_pool` | Latest time any EPP replica saw a dispatch from the band, Unix seconds. Exported only when `flowControl.crossReplica` is set. |
+| `llm_d_epp_flow_control_run_ahead_limit` | Gauge | `inference_pool`, `stage` | Active adaptive run-ahead limit applied for a pipeline stage. |
+| `llm_d_epp_flow_control_run_ahead_littles_law_cap` | Gauge | `inference_pool`, `stage` | Current Little's Law run-ahead ceiling computed from decode completion rate, prefill duration, and lease TTL. |
+| `llm_d_epp_flow_control_run_ahead_decode_rate_per_second` | Gauge | `inference_pool`, `stage` | Sliding-window decode completion rate in requests per second used by adaptive run-ahead control. |
+| `llm_d_epp_flow_control_run_ahead_adjustments_total` | Counter | `inference_pool`, `stage`, `reason` | Total number of adaptive run-ahead limit adjustments by reason (`rate_target`, `littles_law_cap`, `stalled`, `idle_fallback`, `cold_start`, `degraded_static`). |
+| `llm_d_epp_flow_control_run_ahead_degraded` | Gauge | `inference_pool`, `stage` | Whether adaptive run-ahead control is degraded to the static fallback limit (`1` while degraded, `0` otherwise). |
 
 #### `llm_d_epp_flow_control_request_queue_duration_seconds`
 

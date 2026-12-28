@@ -1783,3 +1783,53 @@ func TestFlowControlOldestQueuedRequestAge(t *testing.T) {
 	Reset()
 	require.Zero(t, promtestutil.CollectAndCount(llmdFlowControlOldestQueuedRequestAge))
 }
+
+func TestFlowControlRunAheadMetrics(t *testing.T) {
+	Register()
+	Reset()
+	t.Cleanup(Reset)
+
+	RecordFlowControlRunAheadState("pool-a", "decode", 4, 8, 2.5, false)
+	IncFlowControlRunAheadAdjustment("pool-a", "decode", "rate_target")
+	IncFlowControlRunAheadAdjustment("pool-a", "decode", "rate_target")
+	RecordFlowControlRunAheadState("pool-b", "decode", 2, 2, 0.0, true)
+	IncFlowControlRunAheadAdjustment("pool-b", "decode", "degraded_static")
+
+	families, err := metrics.Registry.Gather()
+	require.NoError(t, err)
+	gathered := make(map[string]bool, len(families))
+	for _, fam := range families {
+		gathered[fam.GetName()] = true
+	}
+	for _, name := range []string{
+		"llm_d_epp_flow_control_run_ahead_limit",
+		"llm_d_epp_flow_control_run_ahead_littles_law_cap",
+		"llm_d_epp_flow_control_run_ahead_decode_rate_per_second",
+		"llm_d_epp_flow_control_run_ahead_adjustments_total",
+		"llm_d_epp_flow_control_run_ahead_degraded",
+	} {
+		require.True(t, gathered[name], "metric %s not gathered", name)
+	}
+
+	require.Equal(t, 4.0, promtestutil.ToFloat64(llmdFlowControlRunAheadLimit.WithLabelValues("pool-a", "decode")))
+	require.Equal(t, 8.0, promtestutil.ToFloat64(llmdFlowControlRunAheadLittlesLawCap.WithLabelValues("pool-a", "decode")))
+	require.Equal(t, 2.5, promtestutil.ToFloat64(llmdFlowControlRunAheadDecodeRate.WithLabelValues("pool-a", "decode")))
+	require.Equal(t, 0.0, promtestutil.ToFloat64(llmdFlowControlRunAheadDegraded.WithLabelValues("pool-a", "decode")))
+	require.Equal(t, 2.0, promtestutil.ToFloat64(llmdFlowControlRunAheadAdjustmentsTotal.WithLabelValues("pool-a", "decode", "rate_target")))
+	require.Equal(t, 1.0, promtestutil.ToFloat64(llmdFlowControlRunAheadDegraded.WithLabelValues("pool-b", "decode")))
+
+	RecordFlowControlRunAheadState("pool-a", "decode", 4, 8, math.NaN(), false)
+	require.Equal(t, 2.5, promtestutil.ToFloat64(llmdFlowControlRunAheadDecodeRate.WithLabelValues("pool-a", "decode")),
+		"non-finite decode rate must not overwrite the last valid sample")
+
+	DeleteFlowControlRunAheadSeries("pool-a", "decode")
+	for _, gauge := range []*prometheus.GaugeVec{
+		llmdFlowControlRunAheadLimit,
+		llmdFlowControlRunAheadLittlesLawCap,
+		llmdFlowControlRunAheadDecodeRate,
+		llmdFlowControlRunAheadDegraded,
+	} {
+		require.Equal(t, 1, promtestutil.CollectAndCount(gauge))
+	}
+	require.Equal(t, 1, promtestutil.CollectAndCount(llmdFlowControlRunAheadAdjustmentsTotal))
+}

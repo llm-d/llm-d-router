@@ -26,10 +26,13 @@ const (
 	NixlFailedNotificationsKey = "NixlFailedNotifications"
 	// NixlKVExpiredRequestsKey holds the requests whose KV cache expired before it was read.
 	NixlKVExpiredRequestsKey = "NixlKVExpiredRequests"
+	// NixlDeclinedReadsKey holds the requests whose KV cache read was declined.
+	NixlDeclinedReadsKey = "NixlDeclinedReads"
 )
 
 var (
 	NixlFailedTransfersDataKey     = ScalarMetricDataKey(NixlFailedTransfersKey)
 	NixlFailedNotificationsDataKey = ScalarMetricDataKey(NixlFailedNotificationsKey)
 	NixlKVExpiredRequestsDataKey   = ScalarMetricDataKey(NixlKVExpiredRequestsKey)
+	NixlDeclinedReadsDataKey       = ScalarMetricDataKey(NixlDeclinedReadsKey)
 )

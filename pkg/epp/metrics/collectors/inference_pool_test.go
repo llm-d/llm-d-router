@@ -157,11 +157,15 @@ func TestNixlFailureCountersCollected(t *testing.T) {
 	attrs.Put(attrmetrics.NixlFailedTransfersDataKey, attrmetrics.ScalarMetricValue(44))
 	attrs.Put(attrmetrics.NixlFailedNotificationsDataKey, attrmetrics.ScalarMetricValue(22))
 	attrs.Put(attrmetrics.NixlKVExpiredRequestsDataKey, attrmetrics.ScalarMetricValue(3))
+	attrs.Put(attrmetrics.NixlDeclinedReadsDataKey, attrmetrics.ScalarMetricValue(5))
 
 	collector := &inferencePoolMetricsCollector{
 		ds: ds,
 	}
 	err := promtestutil.CollectAndCompare(collector, strings.NewReader(`
+		# HELP llm_d_epp_per_endpoint_nixl_declined_reads_total [ALPHA] The number of NIXL KV cache reads declined by each underlying endpoint.
+		# TYPE llm_d_epp_per_endpoint_nixl_declined_reads_total counter
+		llm_d_epp_per_endpoint_nixl_declined_reads_total{model_server_endpoint="pod1-rank-0",name="test-pool"} 5
 		# HELP llm_d_epp_per_endpoint_nixl_failed_notifications_total [ALPHA] The number of failed NIXL KV cache notifications reported by each underlying endpoint.
 		# TYPE llm_d_epp_per_endpoint_nixl_failed_notifications_total counter
 		llm_d_epp_per_endpoint_nixl_failed_notifications_total{model_server_endpoint="pod1-rank-0",name="test-pool"} 22
@@ -172,6 +176,7 @@ func TestNixlFailureCountersCollected(t *testing.T) {
 		# TYPE llm_d_epp_per_endpoint_nixl_kv_expired_requests_total counter
 		llm_d_epp_per_endpoint_nixl_kv_expired_requests_total{model_server_endpoint="pod1-rank-0",name="test-pool"} 3
 `),
+		"llm_d_epp_per_endpoint_nixl_declined_reads_total",
 		"llm_d_epp_per_endpoint_nixl_failed_transfers_total",
 		"llm_d_epp_per_endpoint_nixl_failed_notifications_total",
 		"llm_d_epp_per_endpoint_nixl_kv_expired_requests_total",

@@ -739,6 +739,9 @@ vllm:nixl_num_kv_expired_reqs_total{engine="0",model_name="Qwen/Qwen3-8B"} 0.0
 # HELP vllm:nixl_num_kv_expired_reqs_created Number of requests that had their KV expire. NOTE: This metric is tracked on the P instance.
 # TYPE vllm:nixl_num_kv_expired_reqs_created gauge
 vllm:nixl_num_kv_expired_reqs_created{engine="0",model_name="Qwen/Qwen3-8B"} 1.790782437044533e+09
+# HELP vllm:nixl_num_declined_expired_reads_total Number of NIXL KV cache reads declined after lease expiration.
+# TYPE vllm:nixl_num_declined_expired_reads_total counter
+vllm:nixl_num_declined_expired_reads_total{engine="0",model_name="Qwen/Qwen3-8B"} 3.0
 `
 
 // vllmNixlFailureSecondEngineExposition holds the counters of the engine in
@@ -753,6 +756,13 @@ vllm:nixl_num_failed_notifications_total{engine="1",model_name="Qwen/Qwen3-8B"} 
 # TYPE vllm:nixl_num_kv_expired_reqs_total counter
 vllm:nixl_num_kv_expired_reqs_total{engine="0",model_name="Qwen/Qwen3-8B"} 0.0
 vllm:nixl_num_kv_expired_reqs_total{engine="1",model_name="Qwen/Qwen3-8B"} 5.0
+# TYPE vllm:nixl_num_declined_expired_reads_total counter
+vllm:nixl_num_declined_expired_reads_total{engine="0",model_name="Qwen/Qwen3-8B"} 3.0
+vllm:nixl_num_declined_expired_reads_total{engine="1",model_name="Qwen/Qwen3-8B"} 4.0
+`
+
+const vllmNixlExpiredOnlyExposition = `# TYPE vllm:nixl_num_kv_expired_reqs_total counter
+vllm:nixl_num_kv_expired_reqs_total{engine="0",model_name="Qwen/Qwen3-8B"} 2.0
 `
 
 // TestMetricsExtractionNixlFailureCounters verifies that the built-in vllm
@@ -771,6 +781,7 @@ func TestMetricsExtractionNixlFailureCounters(t *testing.T) {
 				attrmetrics.NixlFailedTransfersKey:     44,
 				attrmetrics.NixlFailedNotificationsKey: 22,
 				attrmetrics.NixlKVExpiredRequestsKey:   0,
+				attrmetrics.NixlDeclinedReadsKey:       3,
 			},
 		},
 		{
@@ -780,6 +791,14 @@ func TestMetricsExtractionNixlFailureCounters(t *testing.T) {
 				attrmetrics.NixlFailedTransfersKey:     50,
 				attrmetrics.NixlFailedNotificationsKey: 25,
 				attrmetrics.NixlKVExpiredRequestsKey:   5,
+				attrmetrics.NixlDeclinedReadsKey:       7,
+			},
+		},
+		{
+			name:       "declined_absent_when_expired_present",
+			exposition: vllmSchedulingExposition + vllmNixlExpiredOnlyExposition,
+			want: map[string]float64{
+				attrmetrics.NixlKVExpiredRequestsKey: 2,
 			},
 		},
 		{
@@ -792,6 +811,7 @@ func TestMetricsExtractionNixlFailureCounters(t *testing.T) {
 		attrmetrics.NixlFailedTransfersKey,
 		attrmetrics.NixlFailedNotificationsKey,
 		attrmetrics.NixlKVExpiredRequestsKey,
+		attrmetrics.NixlDeclinedReadsKey,
 	}
 
 	for _, tt := range tests {

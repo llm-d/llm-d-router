@@ -168,6 +168,7 @@ var defaultEngineConfigs = []engineConfigParams{
 			{AttributeKey: attrmetrics.NixlFailedTransfersKey, MetricSpec: "vllm:nixl_num_failed_transfers_total", Aggregation: metricAggregationSum, Optional: true},
 			{AttributeKey: attrmetrics.NixlFailedNotificationsKey, MetricSpec: "vllm:nixl_num_failed_notifications_total", Aggregation: metricAggregationSum, Optional: true},
 			{AttributeKey: attrmetrics.NixlKVExpiredRequestsKey, MetricSpec: "vllm:nixl_num_kv_expired_reqs_total", Aggregation: metricAggregationSum, Optional: true},
+			{AttributeKey: attrmetrics.NixlDeclinedReadsKey, MetricSpec: "vllm:nixl_num_declined_expired_reads_total", Aggregation: metricAggregationSum, Optional: true},
 			// vLLM reports this only when the served model supports the realtime task, which exposes /v1/realtime.
 			{AttributeKey: attrmetrics.ActiveWebSocketsKey, MetricSpec: "vllm:websocket_connections_active", Optional: true},
 		},
