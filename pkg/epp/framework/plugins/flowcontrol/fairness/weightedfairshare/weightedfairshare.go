@@ -344,18 +344,17 @@ func finished(response *fwkrh.Response) bool {
 	return response.TerminationCause == "" || response.TerminationCause == fwkrh.TerminationCauseNatural
 }
 
-// cutWithPrompt reports whether the stream was cut after its prompt went to a model server that did
-// not refuse it. TerminationCauseError also covers requests that failed in the EPP before they were
-// forwarded, so it counts only once response headers arrived.
+// cutWithPrompt reports whether the stream was cut and no model server refused the request. A client
+// disconnect can end as TerminationCauseError before any response headers, so that cause counts too,
+// although it also covers a request that failed in the EPP before it was forwarded.
 func cutWithPrompt(response *fwkrh.Response) bool {
 	if response.IsErrorResponse() {
 		return false
 	}
 	switch response.TerminationCause {
-	case fwkrh.TerminationCauseClientDisconnect, fwkrh.TerminationCauseEvicted, fwkrh.TerminationCauseNotObserved:
+	case fwkrh.TerminationCauseClientDisconnect, fwkrh.TerminationCauseEvicted,
+		fwkrh.TerminationCauseError, fwkrh.TerminationCauseNotObserved:
 		return true
-	case fwkrh.TerminationCauseError:
-		return len(response.Headers) > 0
 	}
 	return false
 }

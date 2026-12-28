@@ -691,7 +691,7 @@ func TestEstimate_RepeatedPickChargesOnce(t *testing.T) {
 	assert.Equal(t, 100.0+2*priorOutputTokens, virtualService(p, "alpha"))
 }
 
-// A request cut before any output is charged its prompt, unless no model server took it.
+// A request cut before any output is charged its prompt, unless the model server refused it.
 func TestEstimate_CutRequestPaysItsPrompt(t *testing.T) {
 	ok := map[string]string{":status": "200"}
 	tests := map[string]struct {
@@ -706,7 +706,7 @@ func TestEstimate_CutRequestPaysItsPrompt(t *testing.T) {
 		"evicted":                        {cause: fwkrh.TerminationCauseEvicted, want: 6000},
 		"not observed":                   {cause: fwkrh.TerminationCauseNotObserved, want: 6000},
 		"error after headers":            {cause: fwkrh.TerminationCauseError, headers: ok, want: 6000},
-		"error before headers":           {cause: fwkrh.TerminationCauseError},
+		"error before headers":           {cause: fwkrh.TerminationCauseError, want: 6000},
 		"error with a refusal":           {cause: fwkrh.TerminationCauseError, headers: map[string]string{":status": "429"}},
 		"error with a gRPC refusal":      {cause: fwkrh.TerminationCauseError, headers: map[string]string{":status": "200", "grpc-status": "8"}},
 		"natural end without any output": {cause: fwkrh.TerminationCauseNatural, headers: ok},
