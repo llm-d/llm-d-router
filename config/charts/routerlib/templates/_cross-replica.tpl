@@ -43,6 +43,15 @@ The cross-replica type, empty when router.epp.crossReplica.enabled is false.
 {{- if or (eq $port $extProcPort) (eq $port $grpcHealthPort) (eq $port $metricsPort) -}}
   {{- fail (printf "router.epp.crossReplica.p2p.port (%d) conflicts with an EPP built-in port (grpc=%d, grpc-health=%d, metrics=%d)" $port $extProcPort $grpcHealthPort $metricsPort) -}}
 {{- end -}}
+{{- if eq (include "llm-d-router.epp.extraServicePortsOnEPP" .) "true" -}}
+  {{- range $index, $servicePort := .Values.router.extraServicePorts | default list -}}
+    {{- $targetPort := $servicePort.targetPort | default $servicePort.port -}}
+    {{- $targetPortString := trim (toString $targetPort) -}}
+    {{- if and (regexMatch "^[0-9]+$" $targetPortString) (eq $port (atoi $targetPortString)) -}}
+      {{- fail (printf "router.epp.crossReplica.p2p.port (%d) conflicts with an EPP-selected Service target port (%d)" $port (atoi $targetPortString)) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $port -}}
 {{- end -}}
 

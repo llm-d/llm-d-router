@@ -1,4 +1,15 @@
 router:
+  epp:
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      capabilities:
+        drop:
+          - ALL
+    networkPolicy:
+      enabled: true
+      extraIngress: []
   modelServers:
     # matchLabels: # REQUIRED
     #   app: vllm-qwen3-32b

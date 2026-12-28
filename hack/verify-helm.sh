@@ -88,12 +88,44 @@ verify_caller_auth() {
   fi
 }
 
+verify_security_context() {
+  local file="$1" deployment="$2" container="$3"
+  local actual
+  actual=$("${YQ}" -N "select(.kind == \"Deployment\" and .metadata.name == \"${deployment}\") | .spec.template.spec.containers[] | select(.name == \"${container}\") | .securityContext | (.allowPrivilegeEscalation | tostring) + \" \" + (.readOnlyRootFilesystem | tostring) + \" \" + (.runAsNonRoot | tostring) + \" \" + (.capabilities.drop | join(\",\"))" "${file}")
+  if [ "${actual}" != "false true true ALL" ]; then
+    echo "Validation failed: ${container} security context is '${actual}', want 'false true true ALL'"
+    exit 1
+  fi
+}
+
+verify_network_policy() {
+  local file="$1" name="$2" ports="$3" p2p_port="${4:-}" p2p_selector="${5:-}"
+  local actual p2p_sources
+  actual=$("${YQ}" -N "select(.kind == \"NetworkPolicy\" and .metadata.name == \"${name}\") | (.spec.policyTypes | join(\",\")) + \" \" + (.spec.ingress[0].ports | map(.port | tostring) | join(\",\"))" "${file}")
+  if [ "${actual}" != "Ingress ${ports}" ]; then
+    echo "Validation failed: NetworkPolicy ${name} is '${actual}', want 'Ingress ${ports}'"
+    exit 1
+  fi
+  if [ -n "${p2p_port}" ]; then
+    if [ -z "${p2p_selector}" ]; then
+      echo "Validation failed: p2p selector is required for NetworkPolicy ${name}"
+      exit 1
+    fi
+    p2p_sources=$("${YQ}" -N "select(.kind == \"NetworkPolicy\" and .metadata.name == \"${name}\") | .spec.ingress | map(select((.ports // []) | map(.port | tostring) | any_c(. == \"${p2p_port}\"))) | map(.from[0].podSelector.matchLabels | to_entries | map(.key + \"=\" + .value) | sort | join(\",\")) | join(\",\")" "${file}")
+    if [ "${p2p_sources}" != "${p2p_selector}" ]; then
+      echo "Validation failed: NetworkPolicy ${name} allows p2p port ${p2p_port} from '${p2p_sources}', want '${p2p_selector}'"
+      exit 1
+    fi
+  fi
+}
+
 declare -A test_cases_llm_d_router_gateway
 
 # llm_d_router_gateway Helm Chart test cases
 test_cases_llm_d_router_gateway["basic"]="--set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["active-active-redis"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
 test_cases_llm_d_router_gateway["active-active-redis-hpa"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
+test_cases_llm_d_router_gateway["active-active-p2p"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p --set router.epp.replicas=3"
 test_cases_llm_d_router_gateway["basic-kubernetes-1.30"]="--kube-version 1.30.0 --set router.modelServers.matchLabels.app=llm-instance-gateway"
 # The values that each coordinator render of the gateway chart needs.
 coordinator_gateway_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true --set router.callerAuth.secretName=caller-auth --set router.coordinator.config.gateway.address=http://my-gateway --set router.inferencePool.failureMode=FailClose --set httpRoute.create=true"
@@ -186,6 +218,11 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
 
   if [ "${key}" == "basic" ]; then
     verify_caller_auth "${output_dir}/llm-d-router-gateway/templates/epp.yaml" "" "${key}"
+    verify_security_context "${output_dir}/llm-d-router-gateway/templates/epp.yaml" release-name-epp epp
+    verify_network_policy "${output_dir}/llm-d-router-gateway/templates/epp.yaml" release-name-epp 9002,9003,9090
+  fi
+  if [ "${key}" == "active-active-p2p" ]; then
+    verify_network_policy "${output_dir}/llm-d-router-gateway/templates/epp.yaml" release-name-epp 9002,9003,9090 9005 llm-d-router-gateway=release-name-epp
   fi
 
   if [ "${key}" == "vllm-grpc-gke" ]; then
@@ -242,6 +279,7 @@ release-name-prefill InferencePool/release-name: x-llm-d-epp-profile=prefill${us
   if [ "${key}" == "coordinator-per-role" ]; then
     epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
     # One EPP and one pool for each enabled role, none for the release, and no Service for a proxy.
+    expect_per_role "the NetworkPolicies" "$("${YQ}" -N 'select(.kind == "NetworkPolicy") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" "release-name-decode-epp release-name-prefill-epp "
     expect_per_role "the Deployments" "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" "release-name-coordinator release-name-decode-epp release-name-prefill-epp "
     expect_per_role "the Services" "$("${YQ}" -N 'select(.kind == "Service") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" "release-name-coordinator release-name-decode-epp release-name-prefill-epp "
     expect_per_role "the InferencePools" "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name + " " + (.spec.selector.matchLabels | to_entries | map(.key + "=" + .value) | sort | join("&")) + " " + .spec.endpointPickerRef.name + " " + .spec.endpointPickerRef.failureMode' "${epp_yaml}" | sort | tr '\n' ',')" "release-name-decode app=llm-instance-gateway&llm-d.ai/role=decode release-name-decode-epp FailClose,release-name-prefill app=llm-instance-gateway&llm-d.ai/role=prefill release-name-prefill-epp FailClose,"
@@ -516,6 +554,7 @@ test_cases_llm_d_router_standalone["pdb"]="--set router.epp.haMode=leader-electe
 test_cases_llm_d_router_standalone["pdb-proxy-service"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.podDisruptionBudget.enabled=true --set router.proxy.podDisruptionBudget.maxUnavailable=1"
 test_cases_llm_d_router_standalone["active-active-redis"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
 test_cases_llm_d_router_standalone["active-active-redis-hpa"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
+test_cases_llm_d_router_standalone["active-active-p2p"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p --set router.epp.replicas=3"
 test_cases_llm_d_router_standalone["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["latency-predictor"]="--set router.latencyPredictor.enabled=true --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["latency-predictor-service"]="--set router.latencyPredictor.enabled=true --set router.latencyPredictor.mode=service --set router.latencyPredictor.predictionServers.count=3 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
@@ -581,6 +620,12 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   fi
   if [ "${key}" == "basic" ]; then
     verify_caller_auth "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "" "${key}"
+    verify_security_context "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp epp
+    verify_security_context "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp envoy-proxy
+    verify_network_policy "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp 9002,9003,9090,8081
+  fi
+  if [ "${key}" == "active-active-p2p" ]; then
+    verify_network_policy "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp 9002,9003,9090,8081 9005 llm-d-router-standalone=release-name-epp
   fi
 
   # The built-in profiles run the health filter first. The model servers behind payload-agnostic.yaml may not serve the
@@ -648,6 +693,10 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   if [ "${key}" == "coordinator-per-role" ]; then
     epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
     # One EPP for each role, no EPP for the release, no sidecar proxy, and no object rendered twice.
+    if [ "$("${YQ}" -N 'select(.kind == "NetworkPolicy") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-decode-epp release-name-encode-epp release-name-prefill-epp " ]; then
+      echo "Validation failed: the perRole topology did not render one NetworkPolicy for each EPP for test: ${key}"
+      exit 1
+    fi
     if [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-decode-epp release-name-encode-epp release-name-prefill-epp release-name-proxy " ] \
       || [ "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "*-epp") | .spec.template.spec.containers[].name' "${epp_yaml}" | sort -u)" != "epp" ] \
       || [ -n "$("${YQ}" -N 'select(.kind) | .kind + "/" + .metadata.name' "${epp_yaml}" | sort | uniq -d)" ]; then
@@ -940,6 +989,29 @@ verify_epp_annotations llm-d-router-gateway StatefulSet \
 verify_epp_annotations llm-d-router-standalone StatefulSet \
   --set router.inferencePool.create=false --set router.proxy.mode=service \
   --set router.epp.haMode=priority-routing
+echo "Verifying null EPP NetworkPolicy values..."
+for null_policy_chart in llm-d-router-gateway llm-d-router-standalone; do
+  null_policy_args=(--set router.modelServers.matchLabels.app=x)
+  if [ "${null_policy_chart}" == "llm-d-router-standalone" ]; then
+    null_policy_args+=(--set router.inferencePool.create=false)
+  fi
+  null_policy_output=$("${HELM}" template epp-null "${SCRIPT_ROOT}/config/charts/${null_policy_chart}" \
+    "${null_policy_args[@]}" --set router.epp.networkPolicy=null) || exit 1
+  if [ "$(grep -c "^kind: NetworkPolicy$" <<<"${null_policy_output}")" != "1" ]; then
+    echo "Validation failed: ${null_policy_chart} did not render its default EPP NetworkPolicy for a null value"
+    exit 1
+  fi
+done
+
+echo "Verifying P2P ports do not conflict with EPP-selected Service target ports..."
+expect_reject llm-d-router-standalone \
+  'router.epp.crossReplica.p2p.port (8081) conflicts with an EPP-selected Service target port (8081)' \
+  --set router.modelServers.matchLabels.app=x \
+  --set router.inferencePool.create=false \
+  --set router.epp.haMode=all-active \
+  --set router.epp.crossReplica.enabled=true \
+  --set router.epp.crossReplica.type=p2p \
+  --set router.epp.crossReplica.p2p.port=8081
 
 echo "Verifying PodDisruptionBudget validations..."
 verify_pdb_validation_failure() {
@@ -3733,7 +3805,9 @@ render_linked passthrough "${linked_args[@]}" --kube-version 1.30.0
 expect_linked "passthrough pipeline" "$(linked_router_config '.pipeline | to_entries | map(.key + "=" + (.value | length | tostring)) | join(",")')" "steps=0"
 expect_linked "endpoint selection" "$(linked_router_config '.epp.endpoint_selector + " " + (.epp.endpoint_target_ports | join(",")) + " " + .epp.config_file')" "app=llm-instance-gateway 8000 /config/default-plugins.yaml"
 expect_linked "server keys" "$(linked_router_config '.server | to_entries | map(.key + "=" + (.value | tostring)) | join(",")')" "listen_addr=:8080,metrics_endpoint_auth=true,metrics_port=9090,secure_serving=true"
-expect_linked "kinds without p2p" "$("${YQ}" -N 'select(.kind != null) | .kind' "${linked_output}" | sort -u | paste -sd, -)" "ClusterRole,ClusterRoleBinding,ConfigMap,Deployment,Role,RoleBinding,Service,ServiceAccount"
+expect_linked "kinds without p2p" "$("${YQ}" -N 'select(.kind != null) | .kind' "${linked_output}" | sort -u | paste -sd, -)" "ClusterRole,ClusterRoleBinding,ConfigMap,Deployment,NetworkPolicy,Role,RoleBinding,Service,ServiceAccount"
+expect_linked "router security context" "$("${YQ}" -N "${linked_router} | .securityContext | (.allowPrivilegeEscalation | tostring) + \" \" + (.readOnlyRootFilesystem | tostring) + \" \" + (.runAsNonRoot | tostring) + \" \" + (.capabilities.drop | join(\",\"))" "${linked_output}")" "false true true ALL"
+expect_linked "default NetworkPolicy" "$("${YQ}" -N 'select(.kind == "NetworkPolicy") | (.spec.policyTypes | join(",")) + " " + (.spec.ingress[0].ports | map(.port | tostring) | join(","))' "${linked_output}")" "Ingress 8080,9090"
 linked_checksum() {
   "${YQ}" -N 'select(.kind == "Deployment") | .spec.template.metadata.annotations["checksum/config"]' "${linked_output}"
 }

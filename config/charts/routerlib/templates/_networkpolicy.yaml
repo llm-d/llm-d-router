@@ -1,0 +1,50 @@
+{{- define "llm-d-epp.networkpolicy" -}}
+{{- $epp := .Values.router.epp | default dict -}}
+{{- $networkPolicy := $epp.networkPolicy | default dict -}}
+{{- $p2pPort := "" -}}
+{{- $extraPortsOnEPP := eq (include "llm-d-router.epp.extraServicePortsOnEPP" .) "true" -}}
+{{- if eq (include "llm-d-router.crossReplica.activeType" .) "p2p" -}}
+{{- $p2pPort = include "llm-d-router.crossReplica.p2pPort" . -}}
+{{- end -}}
+{{- if dig "enabled" true $networkPolicy }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "llm-d-router.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "llm-d-router.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ include "llm-d-router.epp.extProcPort" . }}
+        - protocol: TCP
+          port: {{ .Values.router.epp.grpcHealthPort | default 9003 }}
+        - protocol: TCP
+          port: {{ include "llm-d-router.epp.metricsPort" . }}
+    {{- if $extraPortsOnEPP }}
+    {{- range .Values.router.extraServicePorts | default list }}
+        - protocol: {{ .protocol | default "TCP" }}
+          port: {{ .targetPort | default .port }}
+    {{- end }}
+    {{- end }}
+    {{- if $p2pPort }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "llm-d-router.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $p2pPort }}
+    {{- end }}
+    {{- with $networkPolicy.extraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}

@@ -1,4 +1,15 @@
 router:
+  epp:
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      capabilities:
+        drop:
+          - ALL
+    networkPolicy:
+      enabled: true
+      extraIngress: []
   # Internal marker read by the templates this chart shares with
   # llm-d-router-gateway. They cannot rely on the chart name, which Helm
   # replaces with the alias when the chart is a dependency. Do not modify.
@@ -88,6 +99,13 @@ router:
     # router.epp.podSecurityContext apply instead.
     podAnnotations: {}
     podSecurityContext: {}
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      capabilities:
+        drop:
+          - ALL
 
     # Autoscaling configuration for the proxy Deployment (when mode=service).
     # When enabled, a HorizontalPodAutoscaler (HPA) resource is created targeting the proxy Deployment.

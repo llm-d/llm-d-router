@@ -190,7 +190,7 @@ spec:
       port: {{ $metricsPort }}
       targetPort: {{ $metricsPort }}
 ---
-{{- if and $p2pPort (dig "enabled" true ($linked.networkPolicy | default dict)) }}
+{{- if dig "enabled" true ($linked.networkPolicy | default dict) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -210,6 +210,7 @@ spec:
           port: {{ $port }}
         - protocol: TCP
           port: {{ $metricsPort }}
+    {{- if $p2pPort }}
     # The p2p port has no encryption and no authentication.
     - from:
         - podSelector:
@@ -218,6 +219,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $p2pPort }}
+    {{- end }}
     {{- with ($linked.networkPolicy | default dict).extraIngress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

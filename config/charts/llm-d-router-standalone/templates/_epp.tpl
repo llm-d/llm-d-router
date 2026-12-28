@@ -18,4 +18,6 @@ or one time for each role of a coordinator in the perRole topology.
 {{ include "llm-d-epp.service-monitor" . }}
 {{ include "llm-d-router.rbac" . }}
 {{ include "llm-d-router.inferencepool-resource" . }}
+---
+{{ include "llm-d-epp.networkpolicy" . }}
 {{- end -}}

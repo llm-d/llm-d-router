@@ -333,6 +333,20 @@ entry of router.modelServers.targetPorts.
 {{- end -}}
 
 {{/*
+Whether router.extraServicePorts select the EPP pod template. In the standalone
+chart they reach the proxy, which uses its own Service in service mode and no
+Service for a per-role EPP.
+*/}}
+{{- define "llm-d-router.epp.extraServicePortsOnEPP" -}}
+{{- $eppRole := (.Values.router.coordinator | default dict).eppRole -}}
+{{- if not (and (eq (include "llm-d-router.isStandaloneChart" .) "true") (or $eppRole (eq (include "llm-d-router.proxyMode" .) "service"))) -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{/*
 OTLP gRPC collector host and port for the Envoy tracer, from
 router.proxy.tracing.collectorEndpoint or router.tracing.otelExporterEndpoint.
 The port defaults to 4317.

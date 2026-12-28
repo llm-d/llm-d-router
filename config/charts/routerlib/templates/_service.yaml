@@ -5,8 +5,7 @@
 In the standalone chart router.extraServicePorts reach the proxy, which answers on its
 own Service in service mode, and on none at all for a per-role EPP.
 */ -}}
-{{- $eppRole := (.Values.router.coordinator | default dict).eppRole -}}
-{{- $extraPortsOnEPP := not (and (eq (include "llm-d-router.isStandaloneChart" .) "true") (or $eppRole (eq (include "llm-d-router.proxyMode" .) "service"))) -}}
+{{- $extraPortsOnEPP := eq (include "llm-d-router.epp.extraServicePortsOnEPP" .) "true" -}}
 {{- if $gkePB.enabled }}
 {{- $preferredReplicas := include "llm-d-router.gkePreferredBackends.preferredReplicas" . | int }}
 {{- $totalReplicas := include "llm-d-router.gkePreferredBackends.totalReplicas" . | int }}
