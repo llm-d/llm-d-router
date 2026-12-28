@@ -37,11 +37,13 @@ func TestMultimodalTopologies(t *testing.T) {
 	body := buildMultimodalChatBody(64 << 10)
 	modes := []struct {
 		mode         routingMode
+		wantRenders  int64
 		wantPrefills int64
 	}{
-		{mode: modePassthrough, wantPrefills: 0},
-		{mode: modeDecode, wantPrefills: 0},
+		{mode: modePassthrough},
+		{mode: modeDecode},
 		{mode: modeDisaggPD, wantPrefills: 1},
+		{mode: modeRenderDecode, wantRenders: 1},
 	}
 	topologies := []topologyKind{topologyExtProc, topologyLinked}
 
@@ -56,6 +58,9 @@ func TestMultimodalTopologies(t *testing.T) {
 				}
 				if ttft <= 0 || total < ttft {
 					t.Fatalf("invalid timings: ttft=%v total=%v", ttft, total)
+				}
+				if got := h.stats.renderHits.Load(); got != mc.wantRenders {
+					t.Fatalf("render hits: got %d want %d", got, mc.wantRenders)
 				}
 				if got := h.stats.prefillHits.Load(); got != mc.wantPrefills {
 					t.Fatalf("prefill hits: got %d want %d", got, mc.wantPrefills)
@@ -129,6 +134,49 @@ func TestRunStreamedChatsReturnsFirstError(t *testing.T) {
 // process CPU time, and heap allocations per request, and the live heap while
 // the worker holds one more, untimed request.
 func BenchmarkMultimodalRequest(b *testing.B) {
+	forEachMultimodalCase(b, func(b *testing.B, h *benchHarness, body []byte) {
+		// Warm up TCP/gRPC connections before timing.
+		if _, _, err := doStreamingRequest(context.Background(), h.client, h.baseURL, body); err != nil {
+			b.Fatalf("warmup request: %v", err)
+		}
+
+		var totalTTFT time.Duration
+		b.ReportAllocs()
+		cpuStart, cpuOK := processCPUTime()
+		b.ResetTimer()
+
+		for b.Loop() {
+			ttft, _, err := doStreamingRequest(context.Background(), h.client, h.baseURL, body)
+			if err != nil {
+				b.Fatalf("request failed: %v", err)
+			}
+			totalTTFT += ttft
+		}
+
+		b.StopTimer()
+		cpuEnd, _ := processCPUTime()
+
+		if b.N > 0 {
+			b.ReportMetric(float64(totalTTFT.Microseconds())/1000.0/float64(b.N), "ttft-ms/op")
+			if cpuOK {
+				b.ReportMetric(float64((cpuEnd-cpuStart).Microseconds())/1000.0/float64(b.N), "cpu-ms/op")
+			}
+		}
+		b.ReportMetric(liveHeapMiB(b, h, body), "live-heap-MiB")
+	})
+}
+
+// BenchmarkMultimodalConcurrent sends the requests of BenchmarkMultimodalRequest
+// 8 at a time, reporting median and p99 TTFT and process CPU time and heap
+// allocations per request.
+func BenchmarkMultimodalConcurrent(b *testing.B) {
+	forEachMultimodalCase(b, func(b *testing.B, h *benchHarness, body []byte) {
+		benchmarkConcurrent(b, h, body, 8)
+	})
+}
+
+// forEachMultimodalCase runs run for each pipeline, payload size and topology.
+func forEachMultimodalCase(b *testing.B, run func(b *testing.B, h *benchHarness, body []byte)) {
 	sizes := []struct {
 		name  string
 		bytes int
@@ -141,45 +189,12 @@ func BenchmarkMultimodalRequest(b *testing.B) {
 		sizes = sizes[:1]
 	}
 
-	modes := []routingMode{modePassthrough, modeDecode, modeDisaggPD}
-	topologies := []topologyKind{topologyExtProc, topologyLinked}
-
-	for _, mode := range modes {
+	for _, mode := range allModes {
 		for _, sz := range sizes {
 			body := buildMultimodalChatBody(sz.bytes)
-			for _, topo := range topologies {
-				name := string(mode) + "/" + sz.name + "/" + string(topo)
-				b.Run(name, func(b *testing.B) {
-					h := startHarness(b, topo, mode)
-
-					// Warm up TCP/gRPC connections before timing.
-					if _, _, err := doStreamingRequest(context.Background(), h.client, h.baseURL, body); err != nil {
-						b.Fatalf("warmup request: %v", err)
-					}
-
-					var totalTTFT time.Duration
-					b.ReportAllocs()
-					cpuStart, cpuOK := processCPUTime()
-					b.ResetTimer()
-
-					for b.Loop() {
-						ttft, _, err := doStreamingRequest(context.Background(), h.client, h.baseURL, body)
-						if err != nil {
-							b.Fatalf("request failed: %v", err)
-						}
-						totalTTFT += ttft
-					}
-
-					b.StopTimer()
-					cpuEnd, _ := processCPUTime()
-
-					if b.N > 0 {
-						b.ReportMetric(float64(totalTTFT.Microseconds())/1000.0/float64(b.N), "ttft-ms/op")
-						if cpuOK {
-							b.ReportMetric(float64((cpuEnd-cpuStart).Microseconds())/1000.0/float64(b.N), "cpu-ms/op")
-						}
-					}
-					b.ReportMetric(liveHeapMiB(b, h, body), "live-heap-MiB")
+			for _, topo := range []topologyKind{topologyExtProc, topologyLinked} {
+				b.Run(string(mode)+"/"+sz.name+"/"+string(topo), func(b *testing.B) {
+					run(b, startHarness(b, topo, mode), body)
 				})
 			}
 		}
@@ -188,7 +203,7 @@ func BenchmarkMultimodalRequest(b *testing.B) {
 
 // liveHeapMiB sends one untimed request and returns the live heap above the
 // idle baseline, sampled after a GC each time the worker has read a request
-// body and before it answers. With several worker calls per request (prefill
+// body and before it answers. With several calls per request (render, prefill
 // and decode), it returns the largest sample.
 func liveHeapMiB(b *testing.B, h *benchHarness, body []byte) float64 {
 	b.Helper()
@@ -236,29 +251,37 @@ func BenchmarkStreamedChatRequest(b *testing.B) {
 			b.Run(string(mode)+"/"+string(topo), func(b *testing.B) {
 				h := startHarness(b, topo, mode)
 				h.stats.contentChunks.Store(contentChunks)
-				// Warm up TCP/gRPC connections before timing.
-				if _, err := runStreamedChats(b.Context(), h, body, concurrency, concurrency); err != nil {
-					b.Fatalf("warmup requests: %v", err)
-				}
-
-				b.ReportAllocs()
-				cpuStart, cpuOK := processCPUTime()
-				b.ResetTimer()
-				ttfts, err := runStreamedChats(b.Context(), h, body, b.N, concurrency)
-				b.StopTimer()
-				cpuEnd, _ := processCPUTime()
-				if err != nil {
-					b.Fatalf("request failed: %v", err)
-				}
-
-				slices.Sort(ttfts)
-				b.ReportMetric(ms(ttfts[len(ttfts)/2]), "ttft-p50-ms")
-				b.ReportMetric(ms(ttfts[(len(ttfts)*99-1)/100]), "ttft-p99-ms")
-				if cpuOK {
-					b.ReportMetric(ms(cpuEnd-cpuStart)/float64(b.N), "cpu-ms/op")
-				}
+				benchmarkConcurrent(b, h, body, concurrency)
 			})
 		}
+	}
+}
+
+// benchmarkConcurrent sends b.N requests, at most concurrency at a time, and
+// reports their median and p99 TTFT and the process CPU time and heap
+// allocations of each.
+func benchmarkConcurrent(b *testing.B, h *benchHarness, body []byte, concurrency int) {
+	b.Helper()
+	// Warm up TCP/gRPC connections before timing.
+	if _, err := runStreamedChats(b.Context(), h, body, concurrency, concurrency); err != nil {
+		b.Fatalf("warmup requests: %v", err)
+	}
+
+	b.ReportAllocs()
+	cpuStart, cpuOK := processCPUTime()
+	b.ResetTimer()
+	ttfts, err := runStreamedChats(b.Context(), h, body, b.N, concurrency)
+	b.StopTimer()
+	cpuEnd, _ := processCPUTime()
+	if err != nil {
+		b.Fatalf("request failed: %v", err)
+	}
+
+	slices.Sort(ttfts)
+	b.ReportMetric(ms(ttfts[len(ttfts)/2]), "ttft-p50-ms")
+	b.ReportMetric(ms(ttfts[(len(ttfts)*99-1)/100]), "ttft-p99-ms")
+	if cpuOK {
+		b.ReportMetric(ms(cpuEnd-cpuStart)/float64(b.N), "cpu-ms/op")
 	}
 }
 

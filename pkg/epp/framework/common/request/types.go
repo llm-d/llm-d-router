@@ -1287,8 +1287,12 @@ type Message struct {
 	Role string `json:"role,omitempty"`
 	// Content defines text of this message
 	Content Content `json:"content"`
-	// ToolCalls contains assistant tool calls for chat template rendering.
-	ToolCalls []any `json:"tool_calls,omitempty"`
+	// ToolCalls holds each assistant tool call as the raw JSON the client sent.
+	// Callers check presence or read only the function name and arguments, so
+	// the full objects are not decoded into maps. A non-array tool_calls value
+	// is rejected. Code that needs tool calls as values should go through one
+	// shared method that decodes them once and caches the result.
+	ToolCalls []json.RawMessage `json:"tool_calls,omitempty"`
 	// ReasoningContent and Reasoning record whether optional replayed reasoning
 	// fields are present and non-empty without copying their payloads.
 	ReasoningContent NonEmptyJSON `json:"reasoning_content,omitempty"`

@@ -218,6 +218,8 @@ func TestParseChatCompletionsFast_ParityWithReference(t *testing.T) {
 				"continue_final_message": null,
 				"messages": [
 					{"role": "user", "content": null, "tool_calls": null, "reasoning_content": null, "reasoning": ""},
+					{"role": "assistant", "content": null, "tool_calls": []},
+					{"role": "assistant", "content": null, "tool_calls": [{"id": "1"}], "tool_calls": [{"id": "2"}]},
 					{"role": "user", "content": []},
 					null
 				]
@@ -325,6 +327,7 @@ func TestParseChatCompletionsFast_ErrorParity(t *testing.T) {
 		{name: "image_url_nested_url_wrong_type", body: []byte(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":42}}]}]}`)},
 		{name: "input_audio_bare_string", body: []byte(`{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":"AAA"}]}]}`)},
 		{name: "tools_not_array", body: []byte(`{"messages":[{"role":"user","content":"hi"}],"tools":{}}`)},
+		{name: "tool_calls_not_array", body: []byte(`{"messages":[{"role":"assistant","content":null,"tool_calls":{}}]}`)},
 		{name: "modalities_non_string", body: []byte(`{"messages":[{"role":"user","content":"hi"}],"modalities":[1]}`)},
 		{name: "continue_final_message_not_bool", body: []byte(`{"messages":[{"role":"user","content":"hi"}],"continue_final_message":"yes"}`)},
 		{name: "control_byte_in_string", body: []byte("{\"messages\":[{\"role\":\"user\",\"content\":\"a\x01b\"}]}")},

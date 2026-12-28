@@ -604,7 +604,14 @@ router:
 
 The coordinator sets a 30s `TCP_USER_TIMEOUT` on Linux on the connections it accepts and on the connections it opens to the gateway and the render service, so it detects a peer that stops acknowledging data and cancels the request.
 
-The Envoy cluster that routes client requests to the coordinator is part of the deployment, not of the charts in this repository. Without TCP keepalive on that cluster, a coordinator that dies or becomes unreachable without closing its connections (node loss, network partition, or a force-killed pod whose connections are not reset) leaves the requests sent to it waiting until the route timeout or the client gives up. Set TCP keepalive and `TCP_USER_TIMEOUT` on that cluster:
+The proxy needs its own settings to detect a coordinator that becomes unreachable without closing the connection, for example during a network partition.
+
+- With `router.coordinator.enabled: true`, the **`llm-d-router-standalone`** chart renders the `coordinator` cluster in its built-in Envoy configuration. The cluster enables TCP keepalive with `keepalive_time: 30`, `keepalive_interval: 5` and `keepalive_probes: 3`. On Linux, if Envoy is waiting for a response and all three probes go unanswered, the connection closes after about 45s of inactivity.
+
+  The chart leaves `TCP_USER_TIMEOUT` unset. While request data remains unacknowledged, Linux skips keepalive probes and relies on TCP retransmission limits. Detecting a failure can then take minutes unless the request times out first.
+- The **`llm-d-router-gateway`** chart renders no Envoy configuration. Configure TCP keepalive and `TCP_USER_TIMEOUT` on the Gateway's connections to the coordinator if the Gateway implementation supports them.
+
+If you manage the Envoy configuration on Linux, set both options on the `coordinator` cluster. The Envoy configurations in `test/e2e/artifacts/environments/dev/coordinator-e2e-infra/` use these settings.
 
 ```yaml
 - name: coordinator
@@ -626,11 +633,11 @@ The Envoy cluster that routes client requests to the coordinator is part of the 
         state: STATE_PREBIND
 ```
 
-Keepalive detects a dead peer on a connection waiting for the response. `TCP_USER_TIMEOUT` closes a connection whose sent data stays unacknowledged for 30s. With `TCP_USER_TIMEOUT` set, Linux ignores the keepalive probe count and closes an idle connection at the first unanswered probe after the user timeout, about `keepalive_time` plus `keepalive_interval` (35s here). With these values, requests on a dead coordinator fail within about 30 to 50 seconds. A streamed response that was in progress on that coordinator is lost.
+In this example, `TCP_USER_TIMEOUT` closes the connection if sent data remains unacknowledged for 30s. While Envoy waits for a response, Linux uses this timeout in place of the keepalive probe count. If the first probe at 30s goes unanswered, Linux closes the connection one interval later, after about 35s of inactivity. A streamed response that was in progress on that coordinator is lost.
 
 `TCP_USER_TIMEOUT` also closes a connection whose peer advertises a zero receive window for longer than the timeout. Envoy closes the connection when the coordinator stops reading a request body for 30s, and the coordinator's own timeout closes it when Envoy stops reading a streamed response for 30s because the client reads slowly. The coordinator value is fixed at 30s; the Envoy value is the one to raise for clients that upload request bodies slowly.
 
-These settings do not detect a coordinator that stays reachable and acknowledges data but produces no response; requests to it wait for the route timeout. The coordinator clusters in `test/e2e/artifacts/environments/dev/coordinator-e2e-infra/` use the same settings.
+These settings do not detect a coordinator that stays reachable and acknowledges data but produces no response. Requests to it wait for the route timeout.
 
 ### Horizontal Pod Autoscaling (HPA)
 

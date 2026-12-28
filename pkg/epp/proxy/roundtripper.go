@@ -393,6 +393,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 	c.body = nil
 
 	c.sess.MarkRequestSent()
+	sentAt := time.Now()
 	resp, err := c.rt.cfg.PodTransport.RoundTrip(out)
 	if up != nil {
 		up.roundTripDone()
@@ -436,6 +437,9 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 
 	gs, hasGS := grpcframe.Status(resp.Header)
 	headers, duplicates := lowerHeaders(resp.Header)
+	// For the plugins, as behind Envoy. The client does not get it, because the
+	// mutations leave out a header that arrives with the response.
+	headers[reqcommon.HeaderEnvoyUpstreamServiceTime] = strconv.FormatInt(time.Since(sentAt).Milliseconds(), 10)
 	action := c.sess.OnResponseHeaders(c.callCtx, engine.ResponseHeadersInput{
 		StatusCode:     resp.StatusCode,
 		Headers:        headers,
@@ -735,9 +739,10 @@ func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeaders
 }
 
 // lowerHeaders converts h into lowercase keys with the last value of a
-// repeated header, and the set of repeated keys.
+// repeated header, and the set of repeated keys. The map has room for
+// HeaderEnvoyUpstreamServiceTime, which the caller adds.
 func lowerHeaders(h http.Header) (map[string]string, sets.Set[string]) {
-	out := make(map[string]string, len(h))
+	out := make(map[string]string, len(h)+1)
 	var duplicates sets.Set[string]
 	for k, vals := range h {
 		if len(vals) == 0 {
