@@ -402,3 +402,26 @@ func TestComputeBlockKeysForTokens_LookaheadMMWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestKeysAfterTrailingBlockDrop(t *testing.T) {
+	tests := []struct {
+		name            string
+		matchedKeys     int
+		blockSize       int
+		engineBlockSize int
+		want            int
+	}{
+		{"two engine blocks keep one", 100, 16, 800, 50},
+		{"three engine blocks keep two", 150, 16, 800, 100},
+		{"one engine block keeps none", 50, 16, 800, 0},
+		{"a partial engine block does not count", 120, 16, 800, 50},
+		{"less than one engine block", 30, 16, 800, 0},
+		{"no match", 0, 16, 800, 0},
+		{"unknown engine block size leaves the match alone", 100, 16, 0, 100},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, keysAfterTrailingBlockDrop(tt.matchedKeys, tt.blockSize, tt.engineBlockSize))
+		})
+	}
+}
