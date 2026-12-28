@@ -23,12 +23,14 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 // RedisIndexConfig holds the configuration for the RedisIndex.
@@ -64,6 +66,11 @@ func NewRedisIndex(config *RedisIndexConfig) (Index, error) {
 	redisClient := redis.NewClient(redisOpt)
 	if err := redisClient.Ping(context.Background()).Err(); err != nil {
 		return nil, fmt.Errorf("failed to connect to redis: %w", err)
+	}
+
+	// Report zero before the first failure, so that a rate sees it.
+	for _, operation := range []string{metrics.OperationResolve, metrics.OperationWrite, metrics.OperationClear} {
+		metrics.IndexRedisErrors.WithLabelValues(operation)
 	}
 
 	return &RedisIndex{
@@ -524,8 +531,16 @@ func redisEngineKey(engineKey BlockHash) string {
 // never prune them. O(keyspace), but Clear is rare and
 // off the Lookup/Add hot path. Because it deletes from the shared store, it is
 // correct for multi-replica deployments with no cross-process coordination.
-func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
+func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) (err error) {
 	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Clear").WithValues("deviceTiers", deviceTiers)
+	start := time.Now()
+	defer func() {
+		if err != nil {
+			metrics.IndexRedisErrors.WithLabelValues(metrics.OperationClear).Inc()
+			return
+		}
+		metrics.IndexClearDuration.Observe(time.Since(start).Seconds())
+	}()
 
 	const scanBatch int64 = 1024
 	removed := 0

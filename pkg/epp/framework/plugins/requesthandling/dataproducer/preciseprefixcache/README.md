@@ -97,6 +97,8 @@ If Redis refuses writes for longer than the client retries, the router loses the
 events of a whole message. To ride out a short failure, raise the retries in
 `redisConfig.address`, for example `redis://host:6379?max_retries=10`. The client
 does not retry the `OOM` error that Redis returns at its `maxmemory` limit.
+`llm_d_epp_kv_cache_index_redis_errors_total` counts the failed reads, writes and
+clears.
 
 Set `kvEventsConfig.indexSlidingWindowGroups` to `true` to index the
 sliding-window KV cache groups of hybrid models (for example gpt-oss) once a

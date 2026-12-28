@@ -1735,15 +1735,16 @@ These metrics belong to the precise-prefix-cache pipeline. Set
 configs (e.g. [`test/e2e/artifacts/config/sim-epp-kvcache-config.yaml`](../test/e2e/artifacts/config/sim-epp-kvcache-config.yaml))
 leave it off, so these series are absent until an operator opts in. The embedded llm-d-kv-cache
 index and KV-event pool register these metrics in the router pod's EPP registry, so they are
-available from the existing EPP `/metrics` endpoint. Index metrics are unlabeled. KV-event metrics
-use the labels shown below.
+available from the existing EPP `/metrics` endpoint. The metrics use the labels shown below.
 
-The memory backend's own series (`llm_d_epp_kv_cache_index_evictions_by_cause_total`,
-`llm_d_epp_kv_cache_index_truncated_entries_total`, `llm_d_epp_kv_cache_index_clear_duration_seconds`,
-`llm_d_epp_kv_cache_index_resident_keys`, and `llm_d_epp_kv_cache_index_resident_bytes`) are emitted
-by the backend directly and the KV-event pool registers their collectors unconditionally, so they
-report whether or not `enableMetrics` is set; the other index series stay absent until an operator
-opts in.
+Some index series are emitted by the backend directly, and the KV-event pool registers their
+collectors unconditionally, so they report whether or not `enableMetrics` is set; the other index
+series stay absent until an operator opts in. The memory backend emits
+`llm_d_epp_kv_cache_index_evictions_by_cause_total`, `llm_d_epp_kv_cache_index_truncated_entries_total`,
+`llm_d_epp_kv_cache_index_resident_keys`, and `llm_d_epp_kv_cache_index_resident_bytes`. The Redis
+backend emits `llm_d_epp_kv_cache_index_redis_duration_seconds` and
+`llm_d_epp_kv_cache_index_redis_errors_total`. Both emit
+`llm_d_epp_kv_cache_index_clear_duration_seconds`.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
@@ -1774,7 +1775,9 @@ opts in.
 | `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` is the subscriber key, the identity whose series are removed with the subscriber, and a batch that arrived without one reports `pod_identifier="unknown"`. This is the router's only per-pod histogram: one pod and engine is 17 series, so the count follows the fleet size. |
 | `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
 | `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |
-| `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |
+| `llm_d_epp_kv_cache_index_redis_duration_seconds` | Histogram | `operation` | Time of one operation on Redis while indexing KV events, also when it fails. `operation` is `resolve` for reading the request keys that engine keys map to, and `write` for a batch of index writes. The writes of one engine message are one batch, or several when the message is large or needs a read in between. Request lookups are not included; see `llm_d_epp_kv_cache_index_lookup_latency_seconds`. |
+| `llm_d_epp_kv_cache_index_redis_errors_total` | Counter | `operation` | Operations on Redis that failed while indexing KV events: `resolve`, `write`, or `clear` for an index Clear call. A batch counts once when at least one of its writes failed. After a failed read, later events of the message read again, so one message can count several errors. Failed request lookups are not counted. |
+| `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. The Redis index observes only the clears that complete. |
 | `llm_d_epp_kv_cache_index_resident_keys` | Gauge | - | Request keys resident in the index; refreshed at the end of each mutating call. |
 | `llm_d_epp_kv_cache_index_resident_bytes` | Gauge | - | Estimated bytes resident in the index's structures; refreshed at the end of each mutating call. |
 
