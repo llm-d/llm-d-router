@@ -877,6 +877,11 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			},
 		},
 		{
+			name:       "Error - decodeOnlyAdmission with the flowControl FeatureGate disabled",
+			configText: errorDecodeOnlyAdmissionGateDisabledText,
+			wantErr:    true,
+		},
+		{
 			name:       "Success - Complex Flow Control Config",
 			configText: successComplexFlowControlConfigText,
 			wantErr:    false,

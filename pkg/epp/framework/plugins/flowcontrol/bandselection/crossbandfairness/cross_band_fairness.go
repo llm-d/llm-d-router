@@ -82,9 +82,10 @@ type bandState struct {
 	// weight is the band's share of dispatch opportunities, refreshed from the distribution on every
 	// cycle because the active priority set changes as workloads come and go.
 	weight float64
-	// eligible records whether the band is ungated. Gated bands rank last because they cannot
-	// dispatch, and they are excluded from the system virtual time because their virtual time tracks
-	// it rather than being earned.
+	// eligible records whether the band can dispatch this cycle (BandSelectionParameters.BandEligible):
+	// it is ungated, or it holds requests its gate does not hold back. Ineligible bands rank last
+	// because they cannot dispatch, and they are excluded from the system virtual time because their
+	// virtual time tracks it rather than being earned.
 	eligible bool
 	// present marks the band as part of the active priority set during the current sync sweep.
 	present bool
@@ -151,7 +152,7 @@ func (p *crossBandFairnessPolicy) TypedName() plugin.TypedName {
 
 // Rank orders bands by ascending virtual time, so the band holding the strongest claim on its
 // configured share is offered the next dispatch opportunity first. Bands tied on virtual time keep
-// priority order, and gated bands are ranked last because they cannot dispatch.
+// priority order, and bands that cannot dispatch (BandSelectionParameters.BandEligible) rank last.
 //
 // Below the activation threshold, and whenever fewer than two bands are active, the order buffer is
 // left untouched: the framework pre-fills it with strict highest-to-lowest order. Virtual times are
@@ -230,7 +231,7 @@ func (p *crossBandFairnessPolicy) syncBands(params flowcontrol.BandSelectionPara
 		b.present = false
 	}
 	for i, priority := range params.Priorities {
-		eligible := params.Saturation < params.Ceilings[i]
+		eligible := params.BandEligible(i)
 		b, ok := p.bands[priority]
 		if !ok {
 			// A band appearing mid-round holds no claim, so it enters at the front rather than at zero,
@@ -250,7 +251,7 @@ func (p *crossBandFairnessPolicy) syncBands(params flowcontrol.BandSelectionPara
 }
 
 // frontOfRound reports the position an arriving band takes: the smallest virtual time among the
-// bands in service, or among all tracked bands when none is ungated.
+// bands in service, or among all tracked bands when none is eligible.
 func (p *crossBandFairnessPolicy) frontOfRound(params flowcontrol.BandSelectionParameters) float64 {
 	front, tracked := math.Inf(1), math.Inf(1)
 	for i, priority := range params.Priorities {
@@ -259,7 +260,7 @@ func (p *crossBandFairnessPolicy) frontOfRound(params flowcontrol.BandSelectionP
 			continue
 		}
 		tracked = math.Min(tracked, b.virtualTime)
-		if params.Saturation < params.Ceilings[i] {
+		if params.BandEligible(i) {
 			front = math.Min(front, b.virtualTime)
 		}
 	}

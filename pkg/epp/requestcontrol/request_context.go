@@ -80,6 +80,10 @@ type RequestContext struct {
 	// FlowQueueDuration response header, distinguishing a genuine zero-wait dispatch from flow control
 	// not running.
 	FlowControlAdmitted bool
+	// DecodeOnlyAdmissionClass is the class of a conditional-decode probe that flow control was asked to admit on
+	// decode capacity alone, or DecodeOnlyClassNone for a request gated on every stage. It is one byte, kept among
+	// the bools so it does not grow the struct.
+	DecodeOnlyAdmissionClass DecodeOnlyClass
 	// ModelServerStreaming reports whether the model server answered with an event stream. The
 	// handler sets it.
 	ModelServerStreaming bool

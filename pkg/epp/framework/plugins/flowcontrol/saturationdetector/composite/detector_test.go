@@ -295,6 +295,62 @@ func TestReservationsReachStageScopedChildren(t *testing.T) {
 	assert.InDelta(t, 0.0, sd.Saturation(ctx, endpoints), 1e-9)
 }
 
+// A reservation scoped to decode reaches the decode-scoped child only, so a request that needs only decode does
+// not count against prefill capacity.
+func TestScopedReservationsReachOnlyChildrenInScope(t *testing.T) {
+	handle := newHandle(t)
+	for _, name := range []string{"prefill-concurrency", "decode-concurrency"} {
+		c, err := concurrency.ConcurrencyDetectorFactory(name, fwkplugin.StrictDecoder([]byte(
+			`{"concurrencyMode":"requests","maxConcurrency":2}`)), handle)
+		require.NoError(t, err)
+		handle.AddPlugin(name, c)
+	}
+	p, err := MaxSaturationDetectorFactory("split", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["prefill-concurrency","decode-concurrency"],"stages":{"prefill-concurrency":["prefill"],"decode-concurrency":["decode"]}}`)), handle)
+	require.NoError(t, err)
+	sd := p.(flowcontrol.SaturationDetector)
+	scoped, ok := sd.(flowcontrol.StageScopedReservationTracker)
+	require.True(t, ok)
+
+	endpoints := []datalayer.Endpoint{datalayer.NewEndpoint(&datalayer.EndpointMetadata{
+		ID: types.NamespacedName{Name: "e0", Namespace: "ns"},
+	}, nil)}
+	prefill := flowcontrol.WithSaturationStage(context.Background(), flowcontrol.SaturationStagePrefill)
+	decode := flowcontrol.WithSaturationStage(context.Background(), flowcontrol.SaturationStageDecode)
+
+	require.True(t, scoped.ReserveDispatchForStages("r1", []string{flowcontrol.SaturationStageDecode}))
+	assert.InDelta(t, 0.5, sd.Saturation(decode, endpoints), 1e-9)
+	assert.InDelta(t, 0.0, sd.Saturation(prefill, endpoints), 1e-9, "prefill is not charged for a decode-only request")
+
+	require.True(t, sd.(flowcontrol.DispatchReservationTracker).ReleaseDispatch("r1"))
+	assert.InDelta(t, 0.0, sd.Saturation(decode, endpoints), 1e-9)
+}
+
+// A composite covers a stage when an unscoped child, or one scoped to the stage, evaluates it.
+func TestCoversStage(t *testing.T) {
+	handle := newHandle(t)
+	for _, name := range []string{"a", "b"} {
+		c, err := concurrency.ConcurrencyDetectorFactory(name, fwkplugin.StrictDecoder([]byte(
+			`{"concurrencyMode":"requests","maxConcurrency":2}`)), handle)
+		require.NoError(t, err)
+		handle.AddPlugin(name, c)
+	}
+	build := func(name, cfg string) flowcontrol.StageCoverageReporter {
+		p, err := MaxSaturationDetectorFactory(name, fwkplugin.StrictDecoder([]byte(cfg)), handle)
+		require.NoError(t, err)
+		return p.(flowcontrol.StageCoverageReporter)
+	}
+	prefillOnly := build("prefill-only", `{"detectors":["a"],"stages":{"a":["prefill"]}}`)
+	assert.True(t, prefillOnly.CoversStage(flowcontrol.SaturationStagePrefill))
+	assert.False(t, prefillOnly.CoversStage(flowcontrol.SaturationStageDecode))
+
+	split := build("split", `{"detectors":["a","b"],"stages":{"a":["prefill"],"b":["decode"]}}`)
+	assert.True(t, split.CoversStage(flowcontrol.SaturationStageDecode))
+
+	unscoped := build("unscoped", `{"detectors":["a"]}`)
+	assert.True(t, unscoped.CoversStage(flowcontrol.SaturationStageDecode))
+}
+
 type peerDispatches uint64
 
 func (n peerDispatches) QueuedRequests(int) (uint64, bool)   { return 0, true }

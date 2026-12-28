@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
@@ -210,6 +212,42 @@ func TestQueuedSessionNotReclaimed(t *testing.T) {
 	q2 := makeQueue("s2", time.Now().Add(-2*time.Second), 2000) // starving, estimate 500
 	require.Equal(t, q2, pick(t, a, q1, q2))
 	require.False(t, isPaused(a, "s1"))
+}
+
+// filteredBand is a band view that offers Pick only some of a band's queues, as the flow controller does while a
+// stage gate holds the others back.
+type filteredBand struct {
+	*fwkfcmocks.MockPriorityBandAccessor
+	whole fwkfc.PriorityBandAccessor
+}
+
+func (b filteredBand) Unfiltered() fwkfc.PriorityBandAccessor { return b.whole }
+
+// A session whose queued turn a filtered view hides is still queued, so picking another session over the view must
+// not reclaim it.
+func TestQueuedSessionHiddenByFilteredViewNotReclaimed(t *testing.T) {
+	cfg := testConfig()
+	cfg.ForceAdmitTimeout = metav1.Duration{Duration: time.Second}
+	a := newTestAgent(cfg)
+	seed(t, a, "s1", "pod-a", 600) // room 400
+	idleFor(a, "s1", time.Minute)
+	primeFitView(a, dlEndpoint("pod-a"))
+
+	q1 := makeQueue("s1", time.Now(), 400)
+	q2 := makeQueue("s2", time.Now().Add(-2*time.Second), 2000) // starving, estimate 500
+	view := filteredBand{MockPriorityBandAccessor: bandOf(q2), whole: bandOf(q1, q2)}
+	got, err := a.Pick(context.Background(), view)
+	require.NoError(t, err)
+	require.Equal(t, q2, got)
+	require.False(t, isPaused(a, "s1"), "s1 has a queued turn behind the gate")
+
+	// Control: without the whole band, the view alone hides s1's turn and s1 is reclaimed.
+	b := newTestAgent(cfg)
+	seed(t, b, "s1", "pod-a", 600)
+	idleFor(b, "s1", time.Minute)
+	primeFitView(b, dlEndpoint("pod-a"))
+	require.Equal(t, q2, pick(t, b, q2))
+	require.True(t, isPaused(b, "s1"))
 }
 
 // A session larger than the ceiling fits once every other session on its

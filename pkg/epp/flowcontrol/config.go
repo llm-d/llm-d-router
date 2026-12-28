@@ -18,11 +18,15 @@ limitations under the License.
 package flowcontrol
 
 import (
+	"context"
+	"errors"
 	"fmt"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
 const FeatureGate = "flowControl"
@@ -36,6 +40,53 @@ type Config struct {
 	UsageLimitPolicy    flowcontrol.UsageLimitPolicy
 	BandSelectionPolicy flowcontrol.BandSelectionPolicy
 	CrossReplica        controller.CrossReplicaConfig
+	// DecodeOnlyAdmission is nil unless decodeOnlyAdmission is configured.
+	DecodeOnlyAdmission *DecodeOnlyAdmission
+}
+
+// DecodeOnlyAdmission is the resolved decodeOnlyAdmission setting: which conditional-decode probes the admission
+// controller marks as not needing prefill, so flow control can dispatch them while only prefill is saturated.
+type DecodeOnlyAdmission struct {
+	// ShortPromptTokens is the largest prompt of the short class. 0 disables the class.
+	ShortPromptTokens int
+	// NonCachedTokens is the prefix-based-pd-decider's threshold: the decider forwards a probe to the decode worker
+	// when its prompt, or its uncached suffix on the chosen decode endpoint, is shorter.
+	NonCachedTokens int
+	// PromptTokens is the decider's promptTokens: when positive, it also forwards every prompt shorter than this.
+	PromptTokens int
+	// CacheHitMaxPromptTokens is the largest prompt of the cache-hit class. 0 disables the class.
+	CacheHitMaxPromptTokens int
+	// PrefixCache estimates the cached prefix for the cache-hit class. It is set when that class is enabled.
+	PrefixCache PrefixCacheEstimator
+}
+
+// Validate reports a setting that cannot classify a probe correctly: a negative class bound, no class enabled, no
+// positive nonCachedTokens, a short class the decider would not forward whatever the cache holds, or a cache-hit
+// class without its estimator (or the reverse). The loader checks the same and more, against the configured plugins;
+// Validate also guards configurations built in code.
+func (d *DecodeOnlyAdmission) Validate() error {
+	switch {
+	case d.ShortPromptTokens < 0 || d.CacheHitMaxPromptTokens < 0:
+		return fmt.Errorf("decodeOnlyAdmission: class bounds must not be negative, got shortPromptTokens %d and cacheHit.maxPromptTokens %d",
+			d.ShortPromptTokens, d.CacheHitMaxPromptTokens)
+	case d.ShortPromptTokens == 0 && d.CacheHitMaxPromptTokens == 0:
+		return errors.New("decodeOnlyAdmission enables no class")
+	case d.NonCachedTokens <= 0:
+		return fmt.Errorf("decodeOnlyAdmission: nonCachedTokens must be positive, got %d", d.NonCachedTokens)
+	case d.ShortPromptTokens >= max(d.NonCachedTokens, d.PromptTokens):
+		return fmt.Errorf("decodeOnlyAdmission: shortPromptTokens (%d) must be below the larger of nonCachedTokens (%d) and promptTokens (%d)",
+			d.ShortPromptTokens, d.NonCachedTokens, d.PromptTokens)
+	case (d.CacheHitMaxPromptTokens > 0) != (d.PrefixCache != nil):
+		return errors.New("decodeOnlyAdmission: the cache-hit class needs both cacheHit.maxPromptTokens and a prefix cache estimator")
+	}
+	return nil
+}
+
+// PrefixCacheEstimator estimates, without recording anything, how many tokens of a request's rendered prompt the
+// best of the given endpoints holds in its prefix cache. The approximate prefix producer implements it.
+type PrefixCacheEstimator interface {
+	EstimateCachedTokens(ctx context.Context, request *scheduling.InferenceRequest, prompt *reqcommon.PromptTokens,
+		endpoints []scheduling.Endpoint) int
 }
 
 func (c *Config) String() string {

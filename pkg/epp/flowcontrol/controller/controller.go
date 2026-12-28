@@ -383,6 +383,16 @@ func (fc *FlowController) EnqueueAndWait(
 	return finalOutcome, err
 }
 
+// PrefillGated reports whether the processor's most recent dispatch cycle found the band of priority gated with its
+// decode stage open, so that a request of the band whose stage demand excludes prefill would dispatch ahead of the
+// band's other requests. It reports true when the processor cannot tell.
+func (fc *FlowController) PrefillGated(priority int) bool {
+	if gated, ok := fc.processor.(interface{ PrefillGated(int) bool }); ok {
+		return gated.PrefillGated(priority)
+	}
+	return true
+}
+
 // ReleaseDispatchReservation marks the end of the gap between flow-control dispatch and
 // publication by request lifecycle hooks.
 func (fc *FlowController) ReleaseDispatchReservation(requestID string) {
@@ -408,6 +418,15 @@ type fallbackRequest struct {
 }
 
 func (r fallbackRequest) FlowKey() flowcontrol.FlowKey { return r.key }
+
+// StageDemand forwards the stage demand of the wrapped request, which embedding the FlowControlRequest interface
+// does not promote.
+func (r fallbackRequest) StageDemand() []string {
+	if d, ok := r.FlowControlRequest.(flowcontrol.StageDemander); ok {
+		return d.StageDemand()
+	}
+	return nil
+}
 
 // withConnectionWithFallback acquires a flow connection, demoting positive priorities to priority 0 when the requested
 // band is not provisioned. On fallback, the callback receives a request whose FlowKey reports priority 0, ensuring the

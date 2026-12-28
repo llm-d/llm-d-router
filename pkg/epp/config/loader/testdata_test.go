@@ -359,6 +359,24 @@ flowControl:
   maxBytes: "1024"
 `
 
+// errorDecodeOnlyAdmissionGateDisabledText sets decodeOnlyAdmission, which changes how requests are admitted, with
+// the flowControl feature gate off.
+const errorDecodeOnlyAdmissionGateDisabledText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: maxScore
+  type: max-score-picker
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: maxScore
+featureGates: ["flowControl=false"]
+flowControl:
+  decodeOnlyAdmission:
+    shortPromptTokens: 128
+`
+
 // successFlowControlConfigNoGatesText carries flowControl settings with no featureGates stanza, so
 // the section is ignored under the gate's disabled default.
 const successFlowControlConfigNoGatesText = `

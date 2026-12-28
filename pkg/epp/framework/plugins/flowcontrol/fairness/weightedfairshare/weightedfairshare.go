@@ -247,7 +247,9 @@ func (p *weightedFairShare) Pick(
 	})
 
 	p.maybePrune(now)
-	if best != nil {
+	// A filtered view hides backlogged flows a stage gate holds back. Raising the floor to a flow picked over them
+	// would take the credit they keep while they wait, so only a pick over the whole band moves it.
+	if _, filtered := flowcontrol.UnfilteredBand(band); best != nil && !filtered {
 		minVS.virtualService = max(minVS.virtualService, bestVS)
 	}
 	return best, nil

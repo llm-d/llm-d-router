@@ -137,6 +137,23 @@ func NewPrefixBasedPDDecider(config PrefixBasedPDDeciderConfig) (*PrefixBasedPDD
 	}, nil
 }
 
+// NonCachedTokens returns the configured nonCachedTokens threshold. 0 means the plugin is disabled.
+func (d *PrefixBasedPDDecider) NonCachedTokens() int {
+	return d.config.NonCachedTokens
+}
+
+// PromptTokens returns the configured promptTokens threshold, below which the plugin keeps a prompt local whatever
+// its cache state. 0 means no such threshold.
+func (d *PrefixBasedPDDecider) PromptTokens() int {
+	return d.config.PromptTokens
+}
+
+// PrefixMatchInfoProducerName returns the name of the prefix-cache producer whose match info the plugin reads.
+// Empty means the approximate prefix producer.
+func (d *PrefixBasedPDDecider) PrefixMatchInfoProducerName() string {
+	return d.config.PrefixMatchInfoProducerName
+}
+
 func (d *PrefixBasedPDDecider) prefixMatchInfoDataKey() plugin.DataKey {
 	return d.prefixMatchInfoDK
 }

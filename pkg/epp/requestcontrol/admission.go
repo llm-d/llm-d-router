@@ -30,6 +30,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	fcconfig "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -220,6 +223,35 @@ type FlowControlAdmissionController struct {
 	flowController     flowController
 	poolName           string
 	endpointCandidates contracts.EndpointCandidates
+	decodeOnly         *fcconfig.DecodeOnlyAdmission
+	// previewScreen narrows candidate endpoints the way the Director's screeners will after admission, as far as
+	// they can say before it (fwkrh.ScreenPreviewer). Nil keeps every candidate.
+	previewScreen func(context.Context, *scheduling.InferenceRequest, []scheduling.Endpoint) []scheduling.Endpoint
+}
+
+// prefillGateReporter is implemented by a flow controller that can tell whether prefill alone gates a priority band.
+type prefillGateReporter interface {
+	PrefillGated(priority int) bool
+}
+
+// usePreviewScreen implements screenPreviewUser.
+func (fcac *FlowControlAdmissionController) usePreviewScreen(
+	preview func(context.Context, *scheduling.InferenceRequest, []scheduling.Endpoint) []scheduling.Endpoint) {
+	fcac.previewScreen = preview
+}
+
+// FlowControlAdmissionOption configures a FlowControlAdmissionController.
+type FlowControlAdmissionOption func(*FlowControlAdmissionController)
+
+// WithDecodeOnlyAdmission makes the controller admit the conditional-decode probes that cfg classifies on decode
+// capacity alone. A nil cfg, or one that fails DecodeOnlyAdmission.Validate, leaves every request gated on all
+// stages; callers validate first to report the error.
+func WithDecodeOnlyAdmission(cfg *fcconfig.DecodeOnlyAdmission) FlowControlAdmissionOption {
+	return func(fcac *FlowControlAdmissionController) {
+		if cfg != nil && cfg.Validate() == nil {
+			fcac.decodeOnly = cfg
+		}
+	}
 }
 
 // NewFlowControlAdmissionController creates a new FlowControlAdmissionController.
@@ -227,12 +259,17 @@ func NewFlowControlAdmissionController(
 	fc flowController,
 	poolName string,
 	endpointCandidates contracts.EndpointCandidates,
+	opts ...FlowControlAdmissionOption,
 ) *FlowControlAdmissionController {
-	return &FlowControlAdmissionController{
+	fcac := &FlowControlAdmissionController{
 		flowController:     fc,
 		poolName:           poolName,
 		endpointCandidates: endpointCandidates,
 	}
+	for _, opt := range opts {
+		opt(fcac)
+	}
+	return fcac
 }
 
 // Admit implements the AdmissionController interface by deferring the admission decision to the Flow Control system
@@ -258,7 +295,9 @@ func (fcac *FlowControlAdmissionController) Admit(
 		}
 	}
 
+	reqCtx.DecodeOnlyAdmissionClass = fcac.classifyDecodeOnly(ctx, reqCtx, priority)
 	fcReq := &flowControlRequest{
+		decodeOnly:          reqCtx.DecodeOnlyAdmissionClass != DecodeOnlyClassNone,
 		fairnessID:          reqCtx.SchedulingRequest.FairnessID,
 		priority:            priority,
 		requestByteSize:     clamp.Uint64(reqCtx.RequestSize),
@@ -282,7 +321,8 @@ func (fcac *FlowControlAdmissionController) Admit(
 		reqCtx.FlowControlAdmitted = true
 	}
 	logger.V(logutil.DEBUG).Info("Flow control outcome",
-		"requestID", reqCtx.SchedulingRequest.RequestID, "outcome", outcome, "error", err)
+		"requestID", reqCtx.SchedulingRequest.RequestID, "outcome", outcome, "error", err,
+		"decodeOnlyClass", reqCtx.DecodeOnlyAdmissionClass.String())
 	// Pool emptiness (nil metadata = whole pool) is a live probe, so it is passed lazily and runs only when the
 	// mapping consults it: a TTL expiry whose regime is not already established by ErrNoEndpoints.
 	poolEmpty := func() bool { return len(fcac.endpointCandidates.Locate(ctx, nil)) == 0 }
@@ -297,8 +337,85 @@ func (fcac *FlowControlAdmissionController) ReleaseDispatchReservation(requestID
 	}
 }
 
+// DecodeOnlyClass is the class of a conditional-decode probe admitted on decode capacity alone, as recorded in
+// RequestContext.DecodeOnlyAdmissionClass.
+type DecodeOnlyClass uint8
+
+const (
+	// DecodeOnlyClassNone is a request gated on every stage.
+	DecodeOnlyClassNone DecodeOnlyClass = iota
+	// DecodeOnlyClassShort is a probe whose prompt is at most decodeOnlyAdmission.shortPromptTokens long.
+	DecodeOnlyClassShort
+	// DecodeOnlyClassCacheHit is a probe whose estimated uncached suffix is below the decider's nonCachedTokens.
+	DecodeOnlyClassCacheHit
+)
+
+// String returns the class label of the decode-only metric: "short", "cache_hit", or "" for DecodeOnlyClassNone.
+func (c DecodeOnlyClass) String() string {
+	switch c {
+	case DecodeOnlyClassShort:
+		return "short"
+	case DecodeOnlyClassCacheHit:
+		return "cache_hit"
+	default:
+		return ""
+	}
+}
+
+// classifyDecodeOnly returns the decode-only class of a conditional-decode probe of band priority, or
+// DecodeOnlyClassNone when the request must be gated on every stage. It reads the prompt an in-process caller
+// rendered before admission; without one, or for a multimodal prompt, the probe is not classified.
+func (fcac *FlowControlAdmissionController) classifyDecodeOnly(ctx context.Context, reqCtx *RequestContext, priority int) DecodeOnlyClass {
+	cfg := fcac.decodeOnly
+	if cfg == nil || reqCtx.SchedulingRequest == nil || !routing.IsConditionalDecode(reqCtx.SchedulingRequest.Headers) {
+		return DecodeOnlyClassNone
+	}
+	prompt := reqcommon.PreTokenizedPromptFromContext(ctx)
+	if prompt == nil || len(prompt.TokenIDs) == 0 || len(prompt.MultiModalFeatures) > 0 {
+		return DecodeOnlyClassNone
+	}
+	n := len(prompt.TokenIDs)
+	if n <= cfg.ShortPromptTokens {
+		return DecodeOnlyClassShort
+	}
+	if cfg.PrefixCache == nil || n > cfg.CacheHitMaxPromptTokens {
+		return DecodeOnlyClassNone
+	}
+	// The class changes where the probe waits only while prefill alone gates its band. Otherwise it dispatches as
+	// any other request would, so the index is not read. The gate is the one the latest dispatch cycle saw: a probe
+	// left unclassified because its band was open waits for prefill, as every probe does without this setting, if
+	// prefill closes the band before the probe dispatches. The estimate hashes the prompt once more; the scheduling
+	// cycle that follows dispatch hashes it again, as without this setting.
+	if gate, ok := fcac.flowController.(prefillGateReporter); ok && !gate.PrefillGated(priority) {
+		return DecodeOnlyClassNone
+	}
+	var metadata map[string]any
+	if reqCtx.Request != nil {
+		metadata = reqCtx.Request.Metadata
+	}
+	var decode []scheduling.Endpoint
+	for _, ep := range fcac.endpointCandidates.Locate(ctx, metadata) {
+		if _, serves := endpointStages(ep); serves {
+			decode = append(decode, scheduling.NewEndpointFromSnapshot(ep.GetMetadata(), ep.GetMetrics(), ep.GetAttributes()))
+		}
+	}
+	// A prefix cached only on endpoints a screener will exclude cannot serve the probe.
+	if fcac.previewScreen != nil && len(decode) > 0 {
+		decode = fcac.previewScreen(ctx, reqCtx.SchedulingRequest, decode)
+	}
+	if len(decode) == 0 {
+		return DecodeOnlyClassNone
+	}
+	if n-cfg.PrefixCache.EstimateCachedTokens(ctx, reqCtx.SchedulingRequest, prompt, decode) < cfg.NonCachedTokens {
+		return DecodeOnlyClassCacheHit
+	}
+	return DecodeOnlyClassNone
+}
+
 // flowControlRequest is an adapter that implements the FlowControlRequest interface.
 type flowControlRequest struct {
+	// decodeOnly marks a request that does not need the prefill stage.
+	decodeOnly          bool
 	fairnessID          string
 	priority            int
 	requestByteSize     uint64
@@ -311,7 +428,10 @@ type flowControlRequest struct {
 	resumed             bool
 }
 
-var _ flowcontrol.FlowControlRequest = &flowControlRequest{}
+var (
+	_ flowcontrol.FlowControlRequest = &flowControlRequest{}
+	_ flowcontrol.StageDemander      = &flowControlRequest{}
+)
 
 func (r *flowControlRequest) ID() string {
 	if r.inferenceRequest == nil {
@@ -340,6 +460,15 @@ func (r *flowControlRequest) TargetModelName() string {
 
 func (r *flowControlRequest) FlowKey() flowcontrol.FlowKey {
 	return flowcontrol.FlowKey{ID: r.fairnessID, Priority: r.priority}
+}
+
+// StageDemand implements flowcontrol.StageDemander: a decode-only request needs only the decode stage, and any
+// other request every stage.
+func (r *flowControlRequest) StageDemand() []string {
+	if r.decodeOnly {
+		return []string{flowcontrol.SaturationStageDecode}
+	}
+	return nil
 }
 
 // translateFlowControlError maps the finalization error of the Flow Control layer to the public errcommon.Error

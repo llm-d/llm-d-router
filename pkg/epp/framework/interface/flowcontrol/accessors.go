@@ -83,3 +83,22 @@ type PriorityBandAccessor interface {
 	//     policy's NewState() method during initialization.
 	PolicyState() any
 }
+
+// FilteredBand is implemented by a PriorityBandAccessor that offers a FairnessPolicy only part of a band's queued
+// work. While a stage gate holds a band back, the flow controller may call Pick with a view that holds only the
+// requests the gate does not hold, so the policy can pick past flows that cannot dispatch. Each flow keeps its own
+// FlowKey in the view, so per-flow state reads and charges the same flow as for the whole band.
+//
+// Unfiltered returns the whole band. A policy that keeps state about every backlogged flow, rather than only about
+// the candidates it picks from, reads that state through UnfilteredBand.
+type FilteredBand interface {
+	Unfiltered() PriorityBandAccessor
+}
+
+// UnfilteredBand returns the whole band behind band, and whether band is a filtered view of it.
+func UnfilteredBand(band PriorityBandAccessor) (PriorityBandAccessor, bool) {
+	if filtered, ok := band.(FilteredBand); ok {
+		return filtered.Unfiltered(), true
+	}
+	return band, false
+}

@@ -141,6 +141,85 @@ is published by the in-flight load producer's `PreRequest`, after the request is
 requests dispatched in the same tick are scheduled against the same per-endpoint counts. The 8-step
 cap bounds how many requests can be scheduled against one set of counts.
 
+### Decode-only admission of conditional-decode probes
+
+In a pool split into prefill and decode endpoints, the processor gates a priority band on the
+highest stage saturation, so a request waits while either stage is saturated. That includes the
+conditional-decode probe (`Prefer: if-available`) that `cmd/router` sends before prefill, even when
+the decode worker will serve it without remote prefill. `flowControl.decodeOnlyAdmission` (alpha,
+off by default) admits such probes on decode capacity alone:
+
+```yaml
+featureGates: ["flowControl"]
+flowControl:
+  decodeOnlyAdmission:
+    shortPromptTokens: 256      # probes with at most 256 prompt tokens
+    cacheHit:                   # probes whose estimated uncached suffix is below nonCachedTokens
+      maxPromptTokens: 4096     # hard cap on the prompt of this class
+```
+
+* A probe is classified before admission from the prompt tokens an in-process caller rendered
+  (`cmd/router` after its render step). Without them, as in standalone EPP behind a proxy, or for a
+  multimodal prompt, the probe is not classified and is gated on every stage as before.
+* `shortPromptTokens` must be below the larger of the `nonCachedTokens` and `promptTokens` of the
+  [`prefix-based-pd-decider`](../../../docs/disaggregation.md), which forwards every probe shorter
+  than that to the decode worker whatever the cache state.
+* `cacheHit` reads the prefix index of the `approx-prefix-cache-producer` the decider reads
+  (`prefixMatchInfoProducerName`), best over the decode endpoints, without recording anything. It
+  reads it only while prefill alone holds the probe's band back (as of the latest dispatch cycle),
+  the only state in which the class changes where the probe waits, and only over the decode
+  endpoints that screeners able to preview their decision before admission
+  (`endpoint-pin-screener`, the strict revision of `disaggregatedset-rollout-screener`) would keep.
+  The estimate hashes the prompt once more than the scheduling cycle does. The index is optimistic
+  and the scheduler may pick another endpoint, so the estimate can be wrong. An estimate the
+  decider does not confirm becomes a cache-miss answer (HTTP 204) and the coordinator runs
+  prefill, which flow control admits as any other request. An estimate the decode worker does not
+  confirm becomes a local prefill there; `maxPromptTokens` bounds it.
+* A classified probe stays in its own flow, under its own fairness ID; the class comes from the
+  request object, not from any header or flow ID. The processor also indexes such requests per
+  flow. When a band is gated, decode is below the band's ceiling and the band holds classified
+  probes, the band's fairness policy picks over a view of the band that presents, for each flow,
+  its first classified probe in the flow's ordering; a request of the same flow that needs prefill
+  does not block it. When nothing gates the band, every request competes as usual, so probes do not
+  take priority over prefill-bound requests.
+* The view is an immutable snapshot taken by the dispatch loop, safe to read from any goroutine,
+  and a `FilteredBand`: a policy that keeps bookkeeping across the band (such as ThunderAgent's
+  queued-session tracking) reaches every flow through `UnfilteredBand`. Fairness accounting is
+  otherwise unchanged: the pick is the policy's own, the request is charged to its flow as any
+  other (service, lifecycle hooks), and a round-robin cursor moves on a filtered pick as on any
+  other. The one exception is that `weighted-fair-share` does not raise its virtual-time floor on
+  a filtered pick, since the flows the view hides keep their claim.
+* Band selection sees the same eligibility the dispatch loop applies
+  (`BandSelectionParameters.Eligible`): a gated band holding probes while decode is open is
+  eligible, so `cross-band-fairness-policy` shares decode capacity between such bands by weight
+  and charges each for its dispatches, instead of ranking them as gated.
+* Usage limit ceilings apply to the decode stage for these probes as for any stage, so headroom
+  a policy keeps for higher bands holds. `soft-reflective-ceiling-policy`, which closes lower
+  bands whenever any stage is saturated, is rejected with this setting, as is a saturation
+  detector that does not evaluate the decode stage.
+* With prefill missing from a pool that requires it, classified probes still dispatch to decode
+  and are not evicted by `noEndpointRequestTTL`. Without any decode endpoint they wait: the
+  fairness policy picks among the flows whose head is not a probe, so they do not block other
+  flows, though a request queued behind a probe in its own flow waits for it.
+* Reclamation revokes in-flight requests only for queued requests the gate holds back; probes that
+  pass through an open decode stage do not count as blocked demand.
+* A prefill-free dispatch reserves only the decode stage when the saturation detector supports
+  stage-scoped reservations (`max-saturation-detector` passes it to its decode-scoped and unscoped
+  children, not to prefill-scoped ones), and is left out of the drain-rate estimate behind
+  `Retry-After`, which describes prefill-bound work.
+* The index entry of a dispatched request is removed at dispatch; entries of requests cancelled
+  or expired while queued are dropped within one cleanup sweep interval.
+* Requires the `flowControl` feature gate, exactly one `prefix-based-pd-decider` with a positive
+  `nonCachedTokens`, and a saturation detector that reports stage saturation, such as
+  `max-saturation-detector` over stage-scoped `concurrency-detector` children.
+* `llm_d_epp_flow_control_decode_only_requests_total` counts classified probes that reached
+  admission, by class and outcome (see [metrics.md](../../../docs/metrics.md)).
+* `make bench-decode-only-admission` runs a hermetic benchmark of the mode: `cmd/router` against
+  simulated prefill and decode pods, in prefill-saturated, decode-saturated and low-load regimes,
+  gated on concurrency detectors or on `utilization-detector`.
+  The header of [`decode_only_bench_test.go`](../../../cmd/router/decode_only_bench_test.go)
+  describes the model and its parameters.
+
 ### Multiple active replicas
 
 Each active EPP replica runs its own flow controller. Queues, fairness accounting, and the queue

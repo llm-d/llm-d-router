@@ -752,6 +752,56 @@ type FlowControlConfig struct {
 	// demand after each publish. PublishTimeout bounds one band publish or one batch chunk. If
 	// SyncerPluginRef is unset, nothing is published.
 	CrossReplica *CrossReplicaConfig `json:"crossReplica,omitempty"`
+
+	// +optional
+	// DecodeOnlyAdmission admits a conditional-decode probe (a request carrying "Prefer: if-available") on decode
+	// capacity alone when it is classified, before admission, as one the decode worker serves without remote
+	// prefill. Such a probe is then not held back while only the prefill stage is saturated. Every other request,
+	// and every probe that is not classified, is gated on both stages as before. Requires the flowControl feature
+	// gate and one prefix-based-pd-decider with a positive nonCachedTokens. Omitted, the default, disables it.
+	DecodeOnlyAdmission *DecodeOnlyAdmissionConfig `json:"decodeOnlyAdmission,omitempty"`
+}
+
+// DecodeOnlyAdmissionConfig configures which conditional-decode probes flow control admits on decode capacity
+// alone. A probe is classified from the prompt token count known before admission, which only an in-process
+// caller that tokenized the prompt (such as cmd/router after its render step) supplies; a probe without it is
+// gated on both stages.
+type DecodeOnlyAdmissionConfig struct {
+	// +optional
+	// ShortPromptTokens admits a probe whose prompt has at most this many tokens on decode capacity alone. It must
+	// be below the larger of the prefix-based-pd-decider's nonCachedTokens and promptTokens, so the decider
+	// forwards every such probe to the decode worker whatever the cache state. 0, the default, disables this class.
+	ShortPromptTokens int `json:"shortPromptTokens,omitempty"`
+
+	// +optional
+	// CacheHit admits a probe whose estimated uncached suffix is below the decider's nonCachedTokens on decode
+	// capacity alone. Omitted, the default, disables this class.
+	CacheHit *DecodeOnlyCacheHitConfig `json:"cacheHit,omitempty"`
+}
+
+func (c *DecodeOnlyAdmissionConfig) String() string {
+	if c == nil {
+		return nilString
+	}
+	return fmt.Sprintf("{ShortPromptTokens: %d, CacheHit: %v}", c.ShortPromptTokens, c.CacheHit)
+}
+
+// DecodeOnlyCacheHitConfig configures the cache-hit class of DecodeOnlyAdmissionConfig. The estimate is a
+// read-only lookup in the prefix index of the approximate prefix producer the decider reads, best over the decode
+// endpoints, so it can be stale or name an endpoint the scheduler does not pick. A wrong estimate is caught by the
+// decider, which answers the probe with 204, or costs a local prefill on the decode worker when the index claims
+// blocks the worker no longer holds; MaxPromptTokens bounds that local prefill.
+type DecodeOnlyCacheHitConfig struct {
+	// +required
+	// MaxPromptTokens is the largest prompt, in tokens, the cache-hit class admits. It must be positive.
+	MaxPromptTokens int `json:"maxPromptTokens"`
+}
+
+func (c *DecodeOnlyCacheHitConfig) String() string {
+	if c == nil {
+		return nilString
+	}
+	return fmt.Sprintf("{MaxPromptTokens: %d}", c.MaxPromptTokens)
 }
 
 func (fcc *FlowControlConfig) String() string {
@@ -810,6 +860,10 @@ func (fcc *FlowControlConfig) String() string {
 
 	if fcc.CrossReplica != nil {
 		parts = append(parts, fmt.Sprintf("CrossReplica: %v", fcc.CrossReplica))
+	}
+
+	if fcc.DecodeOnlyAdmission != nil {
+		parts = append(parts, fmt.Sprintf("DecodeOnlyAdmission: %v", fcc.DecodeOnlyAdmission))
 	}
 
 	return "{" + strings.Join(parts, ", ") + "}"

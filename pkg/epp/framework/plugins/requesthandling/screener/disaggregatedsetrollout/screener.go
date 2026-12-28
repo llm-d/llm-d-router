@@ -42,6 +42,16 @@ func (r revisionDecision) Clone() fwkplugin.StateData {
 	return r
 }
 
+// PreviewScreen implements fwkrh.ScreenPreviewer. A revision the request names in its header is authoritative, so the
+// preview keeps only that revision's endpoints. Otherwise Screen draws a revision and records the draw, which a
+// preview must not do, so every endpoint stays.
+func (c *Screener) PreviewScreen(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	if revision := c.requestedRevision(request); revision != "" {
+		return c.filterRevisions(endpoints, nil, revision)
+	}
+	return endpoints
+}
+
 // Screen applies revision gating and strict revision selection before
 // scheduling profiles observe the endpoint set.
 func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {

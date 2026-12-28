@@ -153,13 +153,17 @@ func InstantiateAndConfigure(
 	}
 
 	var flowControlConfig *flowcontrol.Config
-	if featureGates[flowcontrol.FeatureGate] {
+	switch {
+	case featureGates[flowcontrol.FeatureGate]:
 		var err error
 		flowControlConfig, err = buildFlowControlConfig(rawConfig.FlowControl, handle)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load flow control config: %w", err)
 		}
-	} else if flowControlSettingsConfigured(rawConfig.FlowControl) {
+	case rawConfig.FlowControl != nil && rawConfig.FlowControl.DecodeOnlyAdmission != nil:
+		// Unlike the other settings, it changes which requests are admitted, so it is not ignored silently.
+		return nil, errors.New("flowControl.decodeOnlyAdmission requires the flowControl feature gate")
+	case flowControlSettingsConfigured(rawConfig.FlowControl):
 		logger.Info("WARNING: the flowControl config section is set but the flowControl feature gate is disabled; its settings (other than saturationDetector) are ignored")
 	}
 
@@ -242,7 +246,7 @@ func flowControlSettingsConfigured(fc *configapiv1.FlowControlConfig) bool {
 		fc.NoEndpointRequestTTL != nil || fc.DefaultPriorityBand != nil ||
 		fc.DefaultNegativePriorityBand != nil || len(fc.PriorityBands) > 0 ||
 		fc.UsageLimitPolicyPluginRef != "" || fc.BandSelectionPolicyPluginRef != "" ||
-		fc.CrossReplica != nil
+		fc.CrossReplica != nil || fc.DecodeOnlyAdmission != nil
 }
 
 // decodeRawConfig strictly decodes an llm-d.ai/v1 EndpointPickerConfig and rejects any other apiVersion or kind.

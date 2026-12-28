@@ -713,6 +713,13 @@ func TestFlowControlSettingsConfiguredIncludesCrossReplica(t *testing.T) {
 	}))
 }
 
+func TestFlowControlSettingsConfiguredIncludesDecodeOnlyAdmission(t *testing.T) {
+	t.Parallel()
+	assert.True(t, flowControlSettingsConfigured(&configapiv1.FlowControlConfig{
+		DecodeOnlyAdmission: &configapiv1.DecodeOnlyAdmissionConfig{ShortPromptTokens: 128},
+	}))
+}
+
 func TestBuildPriorityBandPolicyDefaults(t *testing.T) {
 	t.Parallel()
 

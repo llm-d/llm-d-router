@@ -287,6 +287,7 @@ func (p *Processor) maybeReclaim(
 	priorities []int,
 	ceilings []float64,
 	breakIdx int,
+	stages stageSaturations,
 ) {
 	if !p.reclamation.GateOpen(p.clock.Now()) {
 		return
@@ -314,7 +315,7 @@ func (p *Processor) maybeReclaim(
 		if err != nil {
 			continue
 		}
-		if !bandHasWaitingRequests(band) {
+		if !bandHasBlockedRequests(band, stages.decodeServable && !stages.decodeOpen(ceilings[j])) {
 			continue
 		}
 		p.reclamation.Reclaim(ctx, saturation, ceilings[j], priorities[j])
@@ -322,11 +323,15 @@ func (p *Processor) maybeReclaim(
 	}
 }
 
-// bandHasWaitingRequests reports whether any flow queue in the band has a request still waiting at its head.
-// A request finalized while queued (client disconnect or caller deadline) stays in its queue until the cleanup
-// sweep or the next dispatch removes it, and nothing is waiting for it, so it is not demand. Only the head is
-// checked: a live request behind a finalized head counts once that head is removed.
-func bandHasWaitingRequests(band flowcontrol.PriorityBandAccessor) bool {
+// bandHasBlockedRequests reports whether any flow queue in the gated band has a request still waiting at its head
+// that the gate holds back. A request finalized while queued (client disconnect or caller deadline) stays in its
+// queue until the cleanup sweep or the next dispatch removes it, and nothing is waiting for it, so it is not demand.
+// Only the head is checked: a live request behind a finalized head counts once that head is removed.
+//
+// A request that needs decode but not prefill is held back only while decode itself is closed (decodeBlocked):
+// otherwise it dispatches through the band's open decode stage on a later cycle, or there is no decode endpoint that
+// revoking in-flight requests could free for it.
+func bandHasBlockedRequests(band flowcontrol.PriorityBandAccessor, decodeBlocked bool) bool {
 	found := false
 	band.IterateQueues(func(q flowcontrol.FlowQueueAccessor) bool {
 		// Not guarded by Len: a cleanup sweep can drain the queue while Len is still nonzero, and Peek then
@@ -335,8 +340,13 @@ func bandHasWaitingRequests(band flowcontrol.PriorityBandAccessor) bool {
 		if head == nil {
 			return true
 		}
-		if item, ok := head.(*FlowItem); ok && item.FinalState() != nil {
-			return true
+		if item, ok := head.(*FlowItem); ok {
+			if item.FinalState() != nil {
+				return true
+			}
+			if item.lane != laneNone && !decodeBlocked {
+				return true
+			}
 		}
 		found = true
 		return false
