@@ -75,6 +75,41 @@ func TestInferenceRequest_String_HasFields(t *testing.T) {
 	assert.Contains(t, s, "x-trace")
 }
 
+func TestInferenceRequest_ServedPriority(t *testing.T) {
+	var nilReq *InferenceRequest
+	nilReq.SetServedPriority(0)
+	got, ok := nilReq.ServedPriority()
+	assert.False(t, ok)
+	assert.Zero(t, got)
+
+	req := &InferenceRequest{Objectives: RequestObjectives{Priority: 10}}
+	got, ok = req.ServedPriority()
+	assert.False(t, ok)
+	assert.Zero(t, got)
+
+	req.SetServedPriority(0)
+	got, ok = req.ServedPriority()
+	assert.True(t, ok)
+	assert.Zero(t, got)
+	assert.Equal(t, 10, req.Objectives.Priority)
+
+	scoped := req.WithAttributeScope(denyAllScope{})
+	got, ok = scoped.ServedPriority()
+	assert.True(t, ok)
+	assert.Zero(t, got)
+
+	req.SetServedPriority(5)
+	got, ok = req.ServedPriority()
+	assert.True(t, ok)
+	assert.Equal(t, 5, got)
+	assert.Equal(t, 10, req.Objectives.Priority)
+
+	scopedNonZero := req.WithAttributeScope(denyAllScope{})
+	got, ok = scopedNonZero.ServedPriority()
+	assert.True(t, ok)
+	assert.Equal(t, 5, got)
+}
+
 func TestNewEndpoint_CopiesInputs(t *testing.T) {
 	meta := newTestMetadata("pod-a")
 	metrics := newTestMetrics()

@@ -589,3 +589,101 @@ func TestTwoInstances_ShareARegistry(t *testing.T) {
 	_, err = WeightedFairShareFairnessPolicyFactory("band-b", nil, handle)
 	require.NoError(t, err)
 }
+
+func TestResponseBody_ServedPriorityOverride(t *testing.T) {
+	gaugePriorities := func(t *testing.T, vec *prometheus.GaugeVec, flowID string) map[string]float64 {
+		t.Helper()
+		reg := prometheus.NewRegistry()
+		require.NoError(t, reg.Register(vec))
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		values := map[string]float64{}
+		for _, mf := range families {
+			for _, m := range mf.GetMetric() {
+				var id, prio string
+				for _, lp := range m.GetLabel() {
+					switch lp.GetName() {
+					case "flow_id":
+						id = lp.GetValue()
+					case "priority":
+						prio = lp.GetValue()
+					}
+				}
+				if id == flowID {
+					values[prio] = m.GetGauge().GetValue()
+				}
+			}
+		}
+		return values
+	}
+
+	t.Run("absent_override_uses_objectives_priority", func(t *testing.T) {
+		p := newPolicy(t, "")
+		req := &fwksched.InferenceRequest{FairnessID: "B", Objectives: fwksched.RequestObjectives{Priority: 10}}
+		resp := &fwkrh.Response{EndOfStream: true}
+		resp.Usage.PromptTokens = 5
+
+		p.ResponseBody(t.Context(), req, resp, nil)
+
+		_, hasZero := p.state.Load(flowcontrol.FlowKey{ID: "B", Priority: 0})
+		assert.False(t, hasZero)
+		assert.Equal(t, map[string]float64{"10": 5}, gaugePriorities(t, p.vserviceGauge, "B"))
+		assert.Equal(t, 10, req.Objectives.Priority)
+	})
+
+	t.Run("present_zero_override_charges_band_zero", func(t *testing.T) {
+		p := newPolicy(t, "")
+		req := &fwksched.InferenceRequest{FairnessID: "B", Objectives: fwksched.RequestObjectives{Priority: 10}}
+		req.SetServedPriority(0)
+		resp := &fwkrh.Response{EndOfStream: true}
+		resp.Usage.PromptTokens = 5
+
+		p.ResponseBody(t.Context(), req, resp, nil)
+
+		_, hasTen := p.state.Load(flowcontrol.FlowKey{ID: "B", Priority: 10})
+		assert.False(t, hasTen)
+		assert.Equal(t, map[string]float64{"0": 5}, gaugePriorities(t, p.vserviceGauge, "B"))
+		assert.Equal(t, 10, req.Objectives.Priority)
+	})
+
+	t.Run("present_nonzero_override_charges_served_band", func(t *testing.T) {
+		p := newPolicy(t, "")
+		req := &fwksched.InferenceRequest{FairnessID: "B", Objectives: fwksched.RequestObjectives{Priority: 10}}
+		req.SetServedPriority(5)
+		resp := &fwkrh.Response{EndOfStream: true}
+		resp.Usage.PromptTokens = 5
+
+		p.ResponseBody(t.Context(), req, resp, nil)
+
+		_, hasTen := p.state.Load(flowcontrol.FlowKey{ID: "B", Priority: 10})
+		assert.False(t, hasTen)
+		_, hasZero := p.state.Load(flowcontrol.FlowKey{ID: "B", Priority: 0})
+		assert.False(t, hasZero)
+		assert.Equal(t, map[string]float64{"5": 5}, gaugePriorities(t, p.vserviceGauge, "B"))
+		assert.Equal(t, 10, req.Objectives.Priority)
+	})
+
+	t.Run("non_eos_chunk_not_charged", func(t *testing.T) {
+		p := newPolicy(t, "")
+		req := &fwksched.InferenceRequest{FairnessID: "B", Objectives: fwksched.RequestObjectives{Priority: 10}}
+		req.SetServedPriority(0)
+		resp := &fwkrh.Response{EndOfStream: false}
+		resp.Usage.PromptTokens = 5
+
+		p.ResponseBody(t.Context(), req, resp, nil)
+		_, hasZero := p.state.Load(flowcontrol.FlowKey{ID: "B", Priority: 0})
+		assert.False(t, hasZero)
+
+		resp.EndOfStream = true
+		p.ResponseBody(t.Context(), req, resp, nil)
+		assert.Equal(t, map[string]float64{"0": 5}, gaugePriorities(t, p.vserviceGauge, "B"))
+	})
+
+	t.Run("same_tenant_across_two_provisioned_bands", func(t *testing.T) {
+		p := newPolicy(t, "")
+		complete(p, "tenant", 0, 3, 0)
+		complete(p, "tenant", 10, 9, 0)
+
+		assert.Equal(t, map[string]float64{"0": 3, "10": 9}, gaugePriorities(t, p.vserviceGauge, "tenant"))
+	})
+}

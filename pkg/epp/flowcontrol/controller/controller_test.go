@@ -2116,3 +2116,179 @@ func TestEnqueueAndWait_ReleasesRequestBodyOnControllerShutdownRace(t *testing.T
 	require.Equal(t, types.QueueOutcomeRejectedOther, outcome)
 	require.Zero(t, refs.Load(), "controller shutdown must release the item's request body reservation")
 }
+
+func TestFlowController_EnqueueAndWaitWithPriority(t *testing.T) {
+	t.Parallel()
+
+	t.Run("provisioned_positive_band", func(t *testing.T) {
+		t.Parallel()
+		var attempted []int
+		registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+		registry.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error {
+			attempted = append(attempted, key.Priority)
+			if key.Priority != 10 {
+				return fmt.Errorf("band %d: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+			}
+			return fn(&mockActiveFlowConnection{RegistryV: registry, FlowKeyV: key})
+		}
+		processor := &mockProcessor{
+			SubmitFunc: func(item *internal.FlowItem) error {
+				go item.FinalizeWithError(nil)
+				return nil
+			},
+		}
+		h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, registry, processor)
+
+		outcome, servedPriority, err := h.fc.EnqueueAndWaitWithPriority(t.Context(), newTestRequest(flowcontrol.FlowKey{ID: "flow", Priority: 10}))
+		require.NoError(t, err)
+		assert.Equal(t, types.QueueOutcomeDispatched, outcome)
+		assert.Equal(t, 10, servedPriority)
+		assert.Equal(t, []int{10}, attempted)
+	})
+
+	t.Run("provisioned_zero_band", func(t *testing.T) {
+		t.Parallel()
+		var attempted []int
+		registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+		registry.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error {
+			attempted = append(attempted, key.Priority)
+			return fn(&mockActiveFlowConnection{RegistryV: registry, FlowKeyV: key})
+		}
+		processor := &mockProcessor{
+			SubmitFunc: func(item *internal.FlowItem) error {
+				go item.FinalizeWithError(nil)
+				return nil
+			},
+		}
+		h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, registry, processor)
+
+		outcome, servedPriority, err := h.fc.EnqueueAndWaitWithPriority(t.Context(), newTestRequest(flowcontrol.FlowKey{ID: "flow", Priority: 0}))
+		require.NoError(t, err)
+		assert.Equal(t, types.QueueOutcomeDispatched, outcome)
+		assert.Zero(t, servedPriority)
+		assert.Equal(t, []int{0}, attempted)
+	})
+
+	t.Run("fallback_positive_to_zero", func(t *testing.T) {
+		t.Parallel()
+		var attempted []int
+		registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+		registry.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error {
+			attempted = append(attempted, key.Priority)
+			if key.Priority != 0 {
+				return fmt.Errorf("band %d: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+			}
+			return fn(&mockActiveFlowConnection{RegistryV: registry, FlowKeyV: key})
+		}
+		processor := &mockProcessor{
+			SubmitFunc: func(item *internal.FlowItem) error {
+				go item.FinalizeWithError(nil)
+				return nil
+			},
+		}
+		h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, registry, processor)
+
+		outcome, servedPriority, err := h.fc.EnqueueAndWaitWithPriority(t.Context(), newTestRequest(flowcontrol.FlowKey{ID: "flow", Priority: 10}))
+		require.NoError(t, err)
+		assert.Equal(t, types.QueueOutcomeDispatched, outcome)
+		assert.Zero(t, servedPriority)
+		assert.Equal(t, []int{10, 0}, attempted)
+	})
+
+	t.Run("unprovisioned_negative_rejected", func(t *testing.T) {
+		t.Parallel()
+		var attempted []int
+		registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+		registry.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error {
+			attempted = append(attempted, key.Priority)
+			if key.Priority != 0 {
+				return fmt.Errorf("band %d: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+			}
+			return fn(&mockActiveFlowConnection{RegistryV: registry, FlowKeyV: key})
+		}
+		var submitCalls atomic.Int32
+		processor := &mockProcessor{
+			SubmitFunc: func(item *internal.FlowItem) error {
+				submitCalls.Add(1)
+				go item.FinalizeWithError(nil)
+				return nil
+			},
+		}
+		h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, registry, processor)
+
+		outcome, servedPriority, err := h.fc.EnqueueAndWaitWithPriority(t.Context(), newTestRequest(flowcontrol.FlowKey{ID: "flow", Priority: -5}))
+		require.ErrorIs(t, err, types.ErrRejected)
+		assert.Equal(t, types.QueueOutcomeRejectedOther, outcome)
+		assert.Zero(t, servedPriority)
+		assert.Equal(t, []int{-5}, attempted)
+		assert.Zero(t, submitCalls.Load())
+	})
+
+	t.Run("fallback_connection_failure_not_dispatch", func(t *testing.T) {
+		t.Parallel()
+		var attempted []int
+		registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+		registry.WithConnectionFunc = func(key flowcontrol.FlowKey, _ func(conn contracts.ActiveFlowConnection) error) error {
+			attempted = append(attempted, key.Priority)
+			if key.Priority != 0 {
+				return fmt.Errorf("band %d: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+			}
+			return errors.New("fallback connection failed")
+		}
+		h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, registry, &mockProcessor{})
+
+		outcome, servedPriority, err := h.fc.EnqueueAndWaitWithPriority(t.Context(), newTestRequest(flowcontrol.FlowKey{ID: "flow", Priority: 10}))
+		require.ErrorIs(t, err, types.ErrRejected)
+		assert.Equal(t, types.QueueOutcomeRejectedOther, outcome)
+		assert.Zero(t, servedPriority)
+		assert.Equal(t, []int{10, 0}, attempted)
+	})
+
+	t.Run("fallback_cancelled_while_queued_not_dispatch", func(t *testing.T) {
+		t.Parallel()
+		registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+		registry.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error {
+			if key.Priority != 0 {
+				return fmt.Errorf("band %d: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+			}
+			return fn(&mockActiveFlowConnection{RegistryV: registry, FlowKeyV: key})
+		}
+		reqCtx, reqCancel := context.WithCancel(t.Context())
+		defer reqCancel()
+		processor := &mockProcessor{
+			SubmitFunc: func(item *internal.FlowItem) error {
+				item.SetHandle(&fwkfcmocks.MockQueueItemHandle{})
+				reqCancel()
+				return nil
+			},
+		}
+		h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, registry, processor)
+
+		outcome, servedPriority, err := h.fc.EnqueueAndWaitWithPriority(reqCtx, newTestRequest(flowcontrol.FlowKey{ID: "flow", Priority: 10}))
+		require.ErrorIs(t, err, types.ErrEvicted)
+		require.ErrorIs(t, err, types.ErrContextCancelled)
+		assert.Equal(t, types.QueueOutcomeEvictedContextCancelled, outcome)
+		assert.Zero(t, servedPriority)
+	})
+
+	t.Run("provisioned_positive_rejected_returns_zero_priority", func(t *testing.T) {
+		t.Parallel()
+		registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+		registry.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error {
+			return fn(&mockActiveFlowConnection{RegistryV: registry, FlowKeyV: key})
+		}
+		processor := &mockProcessor{
+			SubmitFunc: func(item *internal.FlowItem) error {
+				go item.FinalizeWithError(fmt.Errorf("%w: %w", types.ErrRejected, types.ErrQueueAtCapacity))
+				return nil
+			},
+		}
+		h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, registry, processor)
+
+		outcome, servedPriority, err := h.fc.EnqueueAndWaitWithPriority(t.Context(), newTestRequest(flowcontrol.FlowKey{ID: "flow", Priority: 10}))
+		require.ErrorIs(t, err, types.ErrRejected)
+		require.ErrorIs(t, err, types.ErrQueueAtCapacity)
+		assert.Equal(t, types.QueueOutcomeRejectedCapacity, outcome)
+		assert.Zero(t, servedPriority)
+	})
+}

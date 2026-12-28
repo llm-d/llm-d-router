@@ -308,6 +308,17 @@ func (fc *FlowController) EnqueueAndWait(
 	ctx context.Context,
 	req flowcontrol.FlowControlRequest,
 ) (types.QueueOutcome, error) {
+	outcome, _, err := fc.EnqueueAndWaitWithPriority(ctx, req)
+	return outcome, err
+}
+
+// EnqueueAndWaitWithPriority behaves like EnqueueAndWait and also returns the
+// priority band that served the request when outcome is QueueOutcomeDispatched.
+// On any other outcome the returned priority is 0 and must be ignored, since 0 is also a valid band.
+func (fc *FlowController) EnqueueAndWaitWithPriority(
+	ctx context.Context,
+	req flowcontrol.FlowControlRequest,
+) (types.QueueOutcome, int, error) {
 	reqBytes := req.ByteSize()
 	isResumed := req.Resumed()
 
@@ -380,7 +391,10 @@ func (fc *FlowController) EnqueueAndWait(
 		metrics.IncFlowControlResumedRequestsTotal(finalOutcome.String(), priorityStr, req.InferencePoolName())
 	}
 
-	return finalOutcome, err
+	if finalOutcome == types.QueueOutcomeDispatched {
+		return finalOutcome, flowKey.Priority, err
+	}
+	return finalOutcome, 0, err
 }
 
 // ReleaseDispatchReservation marks the end of the gap between flow-control dispatch and

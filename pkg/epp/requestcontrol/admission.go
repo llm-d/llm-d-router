@@ -68,6 +68,10 @@ type flowController interface {
 	EnqueueAndWait(ctx context.Context, req flowcontrol.FlowControlRequest) (types.QueueOutcome, error)
 }
 
+type priorityAwareFlowController interface {
+	EnqueueAndWaitWithPriority(ctx context.Context, req flowcontrol.FlowControlRequest) (types.QueueOutcome, int, error)
+}
+
 type dispatchReservationReleaser interface {
 	ReleaseDispatchReservation(requestID string)
 }
@@ -276,10 +280,13 @@ func (fcac *FlowControlAdmissionController) Admit(
 	// and their durations carry no signal (a capacity rejection is ~0, a TTL eviction is the configured
 	// TTL, a cancellation is the client's disconnect time).
 	start := time.Now()
-	outcome, err := fcac.flowController.EnqueueAndWait(ctx, fcReq)
+	outcome, servedPriority, hasServed, err := fcac.enqueueAndWait(ctx, fcReq)
 	if outcome == types.QueueOutcomeDispatched {
 		reqCtx.FlowControlQueueDuration = time.Since(start)
 		reqCtx.FlowControlAdmitted = true
+		if hasServed && servedPriority != reqCtx.SchedulingRequest.Objectives.Priority {
+			reqCtx.SchedulingRequest.SetServedPriority(servedPriority)
+		}
 	}
 	logger.V(logutil.DEBUG).Info("Flow control outcome",
 		"requestID", reqCtx.SchedulingRequest.RequestID, "outcome", outcome, "error", err)
@@ -287,6 +294,18 @@ func (fcac *FlowControlAdmissionController) Admit(
 	// mapping consults it: a TTL expiry whose regime is not already established by ErrNoEndpoints.
 	poolEmpty := func() bool { return len(fcac.endpointCandidates.Locate(ctx, nil)) == 0 }
 	return translateFlowControlError(err, poolEmpty)
+}
+
+func (fcac *FlowControlAdmissionController) enqueueAndWait(
+	ctx context.Context,
+	req flowcontrol.FlowControlRequest,
+) (types.QueueOutcome, int, bool, error) {
+	if pfc, ok := fcac.flowController.(priorityAwareFlowController); ok {
+		outcome, servedPriority, err := pfc.EnqueueAndWaitWithPriority(ctx, req)
+		return outcome, servedPriority, true, err
+	}
+	outcome, err := fcac.flowController.EnqueueAndWait(ctx, req)
+	return outcome, 0, false, err
 }
 
 // ReleaseDispatchReservation forwards completion of the post-admission accounting window when

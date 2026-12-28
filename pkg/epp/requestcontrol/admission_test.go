@@ -59,6 +59,7 @@ type mockFlowController struct {
 	outcome           fctypes.QueueOutcome
 	err               error
 	called            bool
+	calls             int
 	delay             time.Duration
 	request           flowcontrol.FlowControlRequest
 	releasedRequestID string
@@ -69,6 +70,7 @@ func (m *mockFlowController) EnqueueAndWait(
 	request flowcontrol.FlowControlRequest,
 ) (fctypes.QueueOutcome, error) {
 	m.called = true
+	m.calls++
 	if m.delay > 0 {
 		time.Sleep(m.delay)
 	}
@@ -78,6 +80,135 @@ func (m *mockFlowController) EnqueueAndWait(
 
 func (m *mockFlowController) ReleaseDispatchReservation(requestID string) {
 	m.releasedRequestID = requestID
+}
+
+type mockPriorityAwareFlowController struct {
+	outcome                  fctypes.QueueOutcome
+	servedPriority           int
+	err                      error
+	enqueueCalls             int
+	enqueueWithPriorityCalls int
+}
+
+func (m *mockPriorityAwareFlowController) EnqueueAndWait(
+	_ context.Context,
+	_ flowcontrol.FlowControlRequest,
+) (fctypes.QueueOutcome, error) {
+	m.enqueueCalls++
+	return m.outcome, m.err
+}
+
+func (m *mockPriorityAwareFlowController) EnqueueAndWaitWithPriority(
+	_ context.Context,
+	_ flowcontrol.FlowControlRequest,
+) (fctypes.QueueOutcome, int, error) {
+	m.enqueueWithPriorityCalls++
+	return m.outcome, m.servedPriority, m.err
+}
+
+func TestFlowControlAdmissionController_ServedPriority(t *testing.T) {
+	t.Parallel()
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+
+	newReqCtx := func(priority int) *RequestContext {
+		return &RequestContext{
+			Priority: priority,
+			SchedulingRequest: &fwksched.InferenceRequest{
+				RequestID:  "req-1",
+				Objectives: fwksched.RequestObjectives{Priority: priority},
+			},
+			Request: &Request{Metadata: map[string]any{}},
+		}
+	}
+
+	t.Run("priority_aware_mismatch_sets_override", func(t *testing.T) {
+		t.Parallel()
+		reqCtx := newReqCtx(10)
+		fc := &mockPriorityAwareFlowController{outcome: fctypes.QueueOutcomeDispatched, servedPriority: 0}
+		ac := NewFlowControlAdmissionController(fc, "pool", &mocks.MockEndpointCandidates{})
+
+		require.NoError(t, ac.Admit(ctx, reqCtx, 10))
+		assert.Equal(t, 1, fc.enqueueWithPriorityCalls)
+		assert.Zero(t, fc.enqueueCalls)
+		served, ok := reqCtx.SchedulingRequest.ServedPriority()
+		assert.True(t, ok)
+		assert.Zero(t, served)
+		assert.Equal(t, 10, reqCtx.SchedulingRequest.Objectives.Priority)
+		assert.Equal(t, 10, reqCtx.Priority)
+	})
+
+	t.Run("priority_aware_nonzero_mismatch_sets_override", func(t *testing.T) {
+		t.Parallel()
+		reqCtx := newReqCtx(10)
+		fc := &mockPriorityAwareFlowController{outcome: fctypes.QueueOutcomeDispatched, servedPriority: 5}
+		ac := NewFlowControlAdmissionController(fc, "pool", &mocks.MockEndpointCandidates{})
+
+		require.NoError(t, ac.Admit(ctx, reqCtx, 10))
+		assert.Equal(t, 1, fc.enqueueWithPriorityCalls)
+		assert.Zero(t, fc.enqueueCalls)
+		served, ok := reqCtx.SchedulingRequest.ServedPriority()
+		assert.True(t, ok)
+		assert.Equal(t, 5, served)
+		assert.Equal(t, 10, reqCtx.SchedulingRequest.Objectives.Priority)
+		assert.Equal(t, 10, reqCtx.Priority)
+	})
+
+	t.Run("priority_aware_matching_leaves_override_unset", func(t *testing.T) {
+		t.Parallel()
+		reqCtx := newReqCtx(10)
+		fc := &mockPriorityAwareFlowController{outcome: fctypes.QueueOutcomeDispatched, servedPriority: 10}
+		ac := NewFlowControlAdmissionController(fc, "pool", &mocks.MockEndpointCandidates{})
+
+		require.NoError(t, ac.Admit(ctx, reqCtx, 10))
+		assert.Equal(t, 1, fc.enqueueWithPriorityCalls)
+		assert.Zero(t, fc.enqueueCalls)
+		_, ok := reqCtx.SchedulingRequest.ServedPriority()
+		assert.False(t, ok)
+	})
+
+	t.Run("legacy_controller_single_call_leaves_override_unset", func(t *testing.T) {
+		t.Parallel()
+		reqCtx := newReqCtx(10)
+		fc := &mockFlowController{outcome: fctypes.QueueOutcomeDispatched}
+		ac := NewFlowControlAdmissionController(fc, "pool", &mocks.MockEndpointCandidates{})
+
+		require.NoError(t, ac.Admit(ctx, reqCtx, 10))
+		require.Equal(t, 1, fc.calls)
+		_, ok := reqCtx.SchedulingRequest.ServedPriority()
+		assert.False(t, ok)
+	})
+
+	t.Run("rejected_or_cancelled_leaves_override_unset", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			outcome fctypes.QueueOutcome
+			err     error
+		}{
+			{
+				name:    "rejected_capacity",
+				outcome: fctypes.QueueOutcomeRejectedCapacity,
+				err:     fmt.Errorf("%w: %w", fctypes.ErrRejected, fctypes.ErrQueueAtCapacity),
+			},
+			{
+				name:    "evicted_cancelled",
+				outcome: fctypes.QueueOutcomeEvictedContextCancelled,
+				err:     fmt.Errorf("%w: %w", fctypes.ErrEvicted, fctypes.ErrContextCancelled),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				reqCtx := newReqCtx(10)
+				fc := &mockPriorityAwareFlowController{outcome: tc.outcome, servedPriority: 0, err: tc.err}
+				ac := NewFlowControlAdmissionController(fc, "pool", &mocks.MockEndpointCandidates{})
+
+				require.Error(t, ac.Admit(ctx, reqCtx, 10))
+				assert.False(t, reqCtx.FlowControlAdmitted)
+				_, ok := reqCtx.SchedulingRequest.ServedPriority()
+				assert.False(t, ok)
+			})
+		}
+	})
 }
 
 func TestFlowControlAdmissionController_ReleaseDispatchReservation(t *testing.T) {
