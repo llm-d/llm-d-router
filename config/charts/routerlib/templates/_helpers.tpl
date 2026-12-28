@@ -917,6 +917,11 @@ that the chart does not write would ignore them.
   {{- end -}}
 {{- end -}}
 {{- $methods := .Values.router.epp.grpcAllowedMethods -}}
+{{- $propagate := .Values.router.epp.propagatePriority -}}
+{{- $propagateSet := not (kindIs "invalid" $propagate) -}}
+{{- if and $propagateSet (not (kindIs "bool" $propagate)) -}}
+{{- fail (printf ".Values.router.epp.propagatePriority must be a boolean, got %T" $propagate) -}}
+{{- end -}}
 {{- $policySet := and (not (kindIs "invalid" $policy)) (or (not (kindIs "string" $policy)) (ne $policy "")) -}}
 {{- if and $policySet (not (and (kindIs "string" $policy) (has $policy (list "strip" "reject" "trustCaller")))) -}}
 {{- fail (printf ".Values.router.epp.bodyFieldsSanitizationPolicy must be one of [strip, reject, trustCaller], got %q" (toString $policy)) -}}
@@ -943,11 +948,11 @@ that the chart does not write would ignore them.
 {{- if and (include "llm-d-router.callerAuth.secretName" .) (eq (toString $policy) "trustCaller") -}}
 {{- fail "router.callerAuth.secretName cannot be combined with router.epp.bodyFieldsSanitizationPolicy=trustCaller: the EPP rejects a config that verifies a caller signature and also trusts each caller" -}}
 {{- end -}}
-{{- if or $policySet $methods $paths -}}
+{{- if or $policySet $methods $paths $propagateSet -}}
 {{- $file := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
 {{- $custom := .Values.router.epp.pluginsCustomConfig | default dict -}}
 {{- if or (not (has $file (list "default-plugins.yaml" "payload-agnostic.yaml"))) .Values.router.epp.pluginsConfig (hasKey $custom $file) -}}
-{{- fail (printf "router.clientHTTPAdditionalPaths, router.epp.grpcAllowedMethods and router.epp.bodyFieldsSanitizationPolicy apply to the built-in EPP configs only; set requestHandler.httpAllowedPaths, requestHandler.grpcAllowedMethods and requestHandler.bodyFieldsSanitizationPolicy in %q" $file) -}}
+{{- fail (printf "router.clientHTTPAdditionalPaths, router.epp.grpcAllowedMethods, router.epp.bodyFieldsSanitizationPolicy and router.epp.propagatePriority apply to the built-in EPP configs only; set requestHandler.httpAllowedPaths, requestHandler.grpcAllowedMethods, requestHandler.bodyFieldsSanitizationPolicy and requestHandler.propagatePriority in %q" $file) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
