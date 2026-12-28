@@ -2329,3 +2329,52 @@ func TestPluginFactory_SpeculativeLifecycleReleaseResponseBodyProcessor(t *testi
 		})
 	}
 }
+
+func TestTrimPodMatch(t *testing.T) {
+	tests := []struct {
+		name string
+		in   kvcache.PodMatch
+		keep int
+		want kvcache.PodMatch
+	}{
+		{
+			name: "one tier: the score follows the blocks kept",
+			in:   kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 150}},
+			keep: 100,
+			want: kvcache.PodMatch{WeightedScore: 100, MatchedBlocks: 100, ConfirmedBlocks: 100, BlocksByTier: map[string]int{"gpu": 100}},
+		},
+		{
+			name: "tiers of different weights: the score is scaled by the share kept",
+			in:   kvcache.PodMatch{WeightedScore: 140, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 100}},
+			keep: 100,
+			want: kvcache.PodMatch{WeightedScore: 140.0 * 100 / 150, MatchedBlocks: 100, ConfirmedBlocks: 100, BlocksByTier: map[string]int{"gpu": 100}},
+		},
+		{
+			name: "chains shorter than keep stay as they are",
+			in:   kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 60, BlocksByTier: map[string]int{"gpu": 60}},
+			keep: 100,
+			want: kvcache.PodMatch{WeightedScore: 100, MatchedBlocks: 100, ConfirmedBlocks: 60, BlocksByTier: map[string]int{"gpu": 60}},
+		},
+		{
+			name: "keep at the match length changes nothing",
+			in:   kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 150}},
+			keep: 150,
+			want: kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 150}},
+		},
+		{
+			name: "keep zero leaves an empty match",
+			in:   kvcache.PodMatch{WeightedScore: 50, MatchedBlocks: 50, ConfirmedBlocks: 50, BlocksByTier: map[string]int{"gpu": 50}},
+			keep: 0,
+			want: kvcache.PodMatch{WeightedScore: 0, MatchedBlocks: 0, ConfirmedBlocks: 0, BlocksByTier: map[string]int{"gpu": 0}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := trimPodMatch(tt.in, tt.keep)
+			assert.InDelta(t, tt.want.WeightedScore, got.WeightedScore, 1e-9)
+			assert.Equal(t, tt.want.MatchedBlocks, got.MatchedBlocks)
+			assert.Equal(t, tt.want.ConfirmedBlocks, got.ConfirmedBlocks)
+			assert.Equal(t, tt.want.BlocksByTier, got.BlocksByTier)
+		})
+	}
+}
