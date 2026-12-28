@@ -17,12 +17,51 @@ limitations under the License.
 package tokenizer
 
 import (
+	"context"
 	"encoding/json"
 
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 )
+
+// expandedGeneratePrompt returns the prompt of a generate request whose
+// token_ids hold one token per media item: the Coordinator sends the media as
+// content_parts and describes the collapsed spans in
+// x-llm-d-mm-placeholder-spans, which the Director drops unless the caller is
+// trusted. Returns nil when there is nothing to expand. A header that does not
+// describe token_ids is ignored, and the request is routed on the prompt as sent.
+func expandedGeneratePrompt(ctx context.Context, request *scheduling.InferenceRequest) *fwkrequest.TokenizedRequest {
+	generate := request.Body.Generate
+	if generate == nil || len(generate.TokenIDs) == 0 || generate.Features != nil || !hasContentParts(request.Body) {
+		return nil
+	}
+	value := request.Headers[reqcommon.MMPlaceholderSpansHeaderKey]
+	if value == "" {
+		return nil
+	}
+	spans, err := reqcommon.ParseMMPlaceholderSpans(value, len(generate.TokenIDs), maxEstimatedPromptTokens)
+	if err != nil {
+		log.FromContext(ctx).V(logging.DEFAULT).Info("ignoring "+reqcommon.MMPlaceholderSpansHeaderKey, "reason", err.Error())
+		return nil
+	}
+	return &fwkrequest.TokenizedRequest{
+		Prompts:   []fwkrequest.PromptTokens{reqcommon.ExpandMMPlaceholderSpans(generate.TokenIDs, spans)},
+		CacheSalt: CacheSaltFromBody(request.Body),
+	}
+}
+
+// hasContentParts reports whether body carries media as content_parts, which
+// only vLLM's HTTP generate API has.
+func hasContentParts(body *fwkrequest.InferenceRequestBody) bool {
+	payload, _ := body.Payload.(fwkrequest.PayloadMap)
+	parts, _ := payload["content_parts"].([]any)
+	return len(parts) > 0
+}
 
 // clientPromptTokenIDs returns the prompt token IDs a request already carries:
 // a token-array completions prompt, a token-array embeddings input, or
