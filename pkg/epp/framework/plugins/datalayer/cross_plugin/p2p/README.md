@@ -374,6 +374,11 @@ on `syncInterval`, queued work and network delay. On `v2` links, bulk updates
 also wait for the publisher's shared byte budget.
 
 This synchronization does not implement an atomic cluster-wide admission quota.
+For a request limit that holds regardless of the delay, set `dynamicBudget` on
+[`concurrency-detector`](../../../flowcontrol/saturationdetector/concurrency/README.md#dynamic-budget).
+It divides the limit by the replica count that this plugin reports: this replica
+plus each peer in the peer set. The plugin reports no count until it reads the
+first peer, or until `stateTTL` has passed without one.
 
 `GetOrSet` returns `ErrCoordinationUnsupported`, because there is no store that
 every replica writes through and so no linearizable request-level value. EPP

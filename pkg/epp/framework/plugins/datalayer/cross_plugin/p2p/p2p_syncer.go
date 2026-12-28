@@ -120,6 +120,7 @@ var _ fwkdl.CoordinationChecker = (*P2PSyncer)(nil)
 var _ fwkdl.CrossReplicaBatchSyncer = (*P2PSyncer)(nil)
 var _ fwkdl.CrossReplicaPeerReader = (*P2PSyncer)(nil)
 var _ fwkdl.PeerConsumer = (*P2PSyncer)(nil)
+var _ fwkdl.ReplicaCounter = (*P2PSyncer)(nil)
 
 type p2pConfig struct {
 	Port            string `json:"port"`
@@ -170,6 +171,10 @@ type P2PSyncer struct {
 	// peerAddrs is the set of peer IPs from the last reconcileLinks, nil
 	// before the first. The listener accepts only connections from these.
 	peerAddrs atomic.Pointer[map[netip.Addr]struct{}]
+	// peersReadAt is the time of the first reconcileLinks, its only user.
+	peersReadAt time.Time
+	// activeReplicas is the count ActiveReplicas reports, 0 before the first.
+	activeReplicas atomic.Int64
 
 	linksMu sync.Mutex
 	links   map[types.NamespacedName]*peerLink
@@ -621,6 +626,15 @@ func (s *P2PSyncer) SetPeerSource(source fwkdl.PeerSource) {
 }
 
 // Either component can contain a colon. Keep them separate for membership checks.
+// ActiveReplicas implements fwkdl.ReplicaCounter. It counts this replica and
+// each peer in the discovered set, whatever the state of its link: a peer that
+// cannot be reached from here still takes requests, and one that drains leaves
+// the set.
+func (s *P2PSyncer) ActiveReplicas() (int, bool) {
+	count := s.activeReplicas.Load()
+	return int(count), count > 0
+}
+
 func (s *P2PSyncer) cacheKey(key fwkdl.StateKey, endpointID string) [2]string {
 	return [2]string{string(key), endpointID}
 }
@@ -1526,6 +1540,13 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 	}
 	if !s.acceptAnyAddress {
 		s.peerAddrs.Store(&peerAddrs)
+	}
+	if s.peersReadAt.IsZero() {
+		s.peersReadAt = now
+	}
+	// An empty set can mean that discovery has not delivered yet.
+	if len(desired) > 0 || s.activeReplicas.Load() > 0 || now.Sub(s.peersReadAt) >= s.stateTTL {
+		s.activeReplicas.Store(int64(len(desired)) + 1)
 	}
 
 	s.linksMu.Lock()

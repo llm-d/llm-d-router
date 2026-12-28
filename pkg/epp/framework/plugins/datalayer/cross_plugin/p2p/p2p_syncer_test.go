@@ -1076,6 +1076,10 @@ func TestPeerRemovedFromDiscoveryCountsWhileItSends(t *testing.T) {
 	a.loads.set(testEndpointID, 4)
 	publishUntil(t, func() bool { return b.requests(testEndpointID) == 4 }, a, b)
 
+	replicas, ok := b.syncer.ActiveReplicas()
+	assert.Equal(t, 2, replicas)
+	assert.True(t, ok)
+
 	// a drains: b's discovery drops it, a keeps publishing to b.
 	b.peers.set()
 	deadline := time.Now().Add(time.Second)
@@ -1085,9 +1089,53 @@ func TestPeerRemovedFromDiscoveryCountsWhileItSends(t *testing.T) {
 		require.Equal(t, int64(4), b.requests(testEndpointID))
 		time.Sleep(10 * time.Millisecond)
 	}
+	replicas, _ = b.syncer.ActiveReplicas()
+	assert.Equal(t, 1, replicas, "a draining replica takes no new requests")
 
 	a.cancel()
 	require.Eventually(t, func() bool { return b.requests(testEndpointID) == 0 }, eventually, tick)
+}
+
+func TestActiveReplicasCountsThePeerSet(t *testing.T) {
+	const stateTTL = time.Second
+	syncer := newP2PSyncer(t.Context(), "p2p", "a", "127.0.0.1:0", "", stateTTL, 100*time.Millisecond)
+	peers := &staticPeers{}
+	start := time.Now()
+	assertReplicas := func(want int, msg string) {
+		t.Helper()
+		got, ok := syncer.ActiveReplicas()
+		assert.Equal(t, want, got, msg)
+		assert.Equal(t, want > 0, ok, msg)
+	}
+
+	syncer.reconcileLinks(start)
+	assertReplicas(0, "no peer source")
+	syncer.SetPeerSource(peers)
+	syncer.reconcileLinks(start)
+	syncer.reconcileLinks(start.Add(stateTTL - 1))
+	assertReplicas(0, "discovery may not have delivered yet")
+
+	// Nothing listens on these addresses, so the links never connect.
+	b, c := peerOf("b", "127.0.0.1:1"), peerOf("c", "127.0.0.1:2")
+	peers.set(b, c)
+	syncer.reconcileLinks(start.Add(stateTTL - 1))
+	assertReplicas(3, "peers count from their discovery on")
+	syncer.reconcileLinks(start.Add(10 * stateTTL))
+	assertReplicas(3, "an unreachable peer still takes requests")
+	peers.set(c)
+	syncer.reconcileLinks(start.Add(10 * stateTTL))
+	assertReplicas(2, "b left the peer set")
+	peers.set()
+	syncer.reconcileLinks(start.Add(10 * stateTTL))
+	assertReplicas(1, "this replica is alone")
+}
+
+func TestActiveReplicasWithoutPeers(t *testing.T) {
+	a := newReplica(t, "a", 100*time.Millisecond, 50*time.Millisecond)
+	require.Eventually(t, func() bool {
+		count, ok := a.syncer.ActiveReplicas()
+		return ok && count == 1
+	}, eventually, tick, "a single replica counts itself after stateTTL")
 }
 
 func TestJoiningPeerReceivesStateBeforeRefresh(t *testing.T) {
