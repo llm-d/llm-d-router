@@ -262,7 +262,6 @@ type undecodedValue struct {
 	endpointID string
 	raw        []byte
 	rawHash    uint64
-	unchanged  bool
 	received   *receivedValue
 }
 
@@ -1187,14 +1186,12 @@ func (s *P2PSyncer) applyMessage(in *fullMessage) (active, registered bool) {
 		if _, ok := seen[c.endpointID]; ok {
 			continue
 		}
-		if !c.unchanged {
-			value, err := crossreplica.DecodeValue(c.raw, ks.prototype)
-			if err != nil {
-				s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(in.key)) })
-				continue
-			}
-			c.received = &receivedValue{value: value, rawHash: c.rawHash, rawLen: len(c.raw), receivedAt: in.now}
+		value, err := crossreplica.DecodeValue(c.raw, ks.prototype)
+		if err != nil {
+			s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(in.key)) })
+			continue
 		}
+		c.received = &receivedValue{value: value, rawHash: c.rawHash, rawLen: len(c.raw), receivedAt: in.now}
 		if seen != nil {
 			seen[c.endpointID] = struct{}{}
 		}
@@ -1284,30 +1281,66 @@ func (s *P2PSyncer) changedValues(in *fullMessage) (msg *receivingMessage, ks *k
 
 func (s *P2PSyncer) changedValuesLocked(waited *receivingMessage, ks *keySpec, in *fullMessage) (changed []undecodedValue) {
 	byEndpoint := s.received[in.key]
-	add := func(endpointID string, raw []byte, rawHash uint64, unchanged bool) {
+	add := func(endpointID string, raw []byte, rawHash uint64) {
 		if waited != nil {
 			if _, ok := waited.deleted[endpointID]; ok {
 				return
 			}
 		}
 		if changed == nil {
-			changed = make([]undecodedValue, 0, len(in.values)+len(in.snapshot))
+			changed = make([]undecodedValue, 0, min(len(in.values)+len(in.snapshot), 8))
 		}
-		changed = append(changed, undecodedValue{endpointID: endpointID, raw: raw, rawHash: rawHash, unchanged: unchanged})
+		changed = append(changed, undecodedValue{endpointID: endpointID, raw: raw, rawHash: rawHash})
 	}
 	// A message that waited past the TTL only applies its deletes.
 	if waited == nil || time.Since(waited.started) <= ks.ttl {
 		for endpointID, raw := range in.values {
 			if rawHash, state := s.checkValueLocked(in.protocol, in.key, in.replica, ks, byEndpoint, endpointID, raw, in.now); state == valueChanged {
-				add(endpointID, raw, rawHash, false)
+				add(endpointID, raw, rawHash)
 			}
 		}
-		for _, ev := range in.snapshot {
-			rawHash, state := s.checkValueLocked(in.protocol, in.key, in.replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), in.now)
-			// An unchanged value supersedes an earlier value of the same endpoint.
-			if state == valueChanged || state == valueUnchanged && len(changed) > 0 {
-				add(ev.GetEndpointId(), ev.GetPayload(), rawHash, state == valueUnchanged)
+		// An unchanged value supersedes the earlier values of its endpoint:
+		// those before index superseded[id].
+		var superseded map[string]int
+		var changedSet map[string]struct{}
+		indexed := 0
+		hasChanged := func(id string) bool {
+			// A scan is cheaper for few values. The set keeps a large message
+			// that repeats endpoints linear.
+			if len(changed) <= 8 {
+				return slices.ContainsFunc(changed, func(c undecodedValue) bool { return c.endpointID == id })
 			}
+			if changedSet == nil {
+				changedSet = make(map[string]struct{}, len(changed))
+			}
+			for ; indexed < len(changed); indexed++ {
+				changedSet[changed[indexed].endpointID] = struct{}{}
+			}
+			_, ok := changedSet[id]
+			return ok
+		}
+		for _, ev := range in.snapshot {
+			id := ev.GetEndpointId()
+			rawHash, state := s.checkValueLocked(in.protocol, in.key, in.replica, ks, byEndpoint, id, ev.GetPayload(), in.now)
+			if state == valueChanged {
+				add(id, ev.GetPayload(), rawHash)
+			} else if state == valueUnchanged && len(changed) > 0 && hasChanged(id) {
+				if superseded == nil {
+					superseded = make(map[string]int)
+				}
+				superseded[id] = len(changed)
+			}
+		}
+		if len(superseded) > 0 {
+			n := 0
+			for i, c := range changed {
+				if i >= superseded[c.endpointID] {
+					changed[n] = c
+					n++
+				}
+			}
+			clear(changed[n:])
+			changed = changed[:n]
 		}
 	}
 	if len(in.deleted) == 0 {
