@@ -239,6 +239,22 @@ func internKey(key []byte) string {
 		return "top_logprobs"
 	case "parallel_tool_calls":
 		return "parallel_tool_calls"
+	case reqcommon.FieldCacheSalt:
+		return reqcommon.FieldCacheSalt
+	case reqcommon.FieldChatTemplateKwargs:
+		return reqcommon.FieldChatTemplateKwargs
+	case reqcommon.FieldContinueFinalMessage:
+		return reqcommon.FieldContinueFinalMessage
+	case reqcommon.FieldAddGenerationPrompt:
+		return reqcommon.FieldAddGenerationPrompt
+	case "chat_template":
+		return "chat_template"
+	case "return_assistant_tokens_mask":
+		return "return_assistant_tokens_mask"
+	case "modalities":
+		return "modalities"
+	case "documents":
+		return "documents"
 	default:
 		return string(key)
 	}
