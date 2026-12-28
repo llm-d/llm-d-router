@@ -60,6 +60,7 @@ func TestReplicaReadsLoadReportedToItsPeer(t *testing.T) {
 				endpoints[i] = r.NewEndpoint(t.Context(), &fwkdl.EndpointMetadata{ID: fwkdl.ID{Namespace: "ns", Name: "pod"}})
 				require.NotNil(t, endpoints[i])
 				t.Cleanup(func() { r.ReleaseEndpoint(endpoints[i]) })
+				endpoints[i].UpdateMetrics(&fwkdl.Metrics{KVCacheUsageSeries: 1})
 			}
 			second := fwksched.NewEndpoint(endpoints[1].GetMetadata(), endpoints[1].GetMetrics(), endpoints[1].GetAttributes())
 			key := attrloadsnapshot.LoadSnapshotDataKey.WithNonEmptyProducerName(orcaload.PluginType)

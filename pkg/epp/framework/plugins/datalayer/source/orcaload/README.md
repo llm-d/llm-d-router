@@ -17,8 +17,11 @@ stream. It opens no connection and needs no flag on the engine.
   endpoint-load-metrics: TEXT named_metrics.num_requests_running=4, named_metrics.num_requests_waiting=3, named_metrics.kv_cache_usage_perc=0.25
   ```
 
-  A report with several data-parallel engines has one entry per engine. Counts
-  are added up, and the KV-cache usage is averaged.
+Reports are read only from an endpoint with one engine behind its port, which is
+one `vllm:kv_cache_usage_perc` series in the scrape. With several, vLLM's Rust
+frontend reports the mean of their KV-cache usage and the Python frontend one entry
+per engine, while the scrape gives the maximum. Such an endpoint keeps its polled
+values, and so does one that has not been scraped yet.
 
 ## Several EPP replicas
 

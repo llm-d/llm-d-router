@@ -96,6 +96,7 @@ const (
 	deferredQueue
 	runningRequests
 	kvCacheUsage
+	kvCacheUsageSeries
 	adapters // MaxActiveModels, with ActiveModels and WaitingModels
 	blockSize
 	prefixMatchUnit
@@ -317,6 +318,8 @@ func (e *sharedEndpoint) apply(ext *Extractor, mapping *Mapping, in *scrape) {
 			m.KVCacheUsagePercent = o.Value
 			samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, o.Value)
 			ext.putBuiltinScalarAttribute(e.endpoint, mapping, KVCacheUsagePercentKey, o.Value)
+		case kvCacheUsageSeries:
+			m.KVCacheUsageSeries = int(o.Value)
 		case adapters:
 			m.MaxActiveModels, m.ActiveModels, m.WaitingModels = int(o.Value), in.ActiveModels, in.WaitingModels
 		case blockSize:

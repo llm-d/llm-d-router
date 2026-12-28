@@ -29,16 +29,13 @@ import (
 //	TEXT named_metrics.num_requests_running=4, named_metrics.kv_cache_usage_perc=0.25
 //
 // It returns false when the header has another format, a value is not a valid
-// load, or no known metric is there. vLLM's Python frontend writes one entry per
-// data-parallel engine, so counts are added up and the KV-cache usage is averaged.
+// load, or no known metric is there.
 func parseReport(header string) (*attrloadsnapshot.LoadSnapshot, bool) {
 	format, metrics, _ := strings.Cut(strings.TrimSpace(header), " ")
 	if !strings.EqualFold(format, textFormat) {
 		return nil, false
 	}
 	snapshot := &attrloadsnapshot.LoadSnapshot{}
-	var usage float64
-	var engines int
 	for entry := range strings.SplitSeq(metrics, ",") {
 		name, value, _ := strings.Cut(strings.TrimSpace(entry), "=")
 		switch name {
@@ -52,19 +49,15 @@ func parseReport(header string) (*attrloadsnapshot.LoadSnapshot, bool) {
 		}
 		switch name {
 		case "named_metrics.num_requests_running":
-			snapshot.RunningReqs += int64(number)
+			snapshot.RunningReqs = int64(number)
 			snapshot.Present |= attrloadsnapshot.FieldRunningReqs
 		case "named_metrics.num_requests_waiting":
-			snapshot.WaitingReqs += int64(number)
+			snapshot.WaitingReqs = int64(number)
 			snapshot.Present |= attrloadsnapshot.FieldWaitingReqs
 		default:
-			usage += number
-			engines++
+			snapshot.KVCacheUsage = min(number, 1)
+			snapshot.Present |= attrloadsnapshot.FieldKVCacheUsage
 		}
-	}
-	if engines > 0 {
-		snapshot.KVCacheUsage = min(usage/float64(engines), 1)
-		snapshot.Present |= attrloadsnapshot.FieldKVCacheUsage
 	}
 	return snapshot, snapshot.Present != 0
 }

@@ -46,6 +46,7 @@ The plugin populates several standard fields on the endpoint's `Metrics` struct:
 -   `WaitingQueueSize` (int)
 -   `RunningRequestsSize` (int)
 -   `KVCacheUsagePercent` (float64)
+-   `KVCacheUsageSeries` (int): how many KV cache usage series the scraped port has, of all ranks
 -   `MaxActiveModels` (int)
 -   `ActiveModels` (map[string]int)
 -   `WaitingModels` (map[string]int)

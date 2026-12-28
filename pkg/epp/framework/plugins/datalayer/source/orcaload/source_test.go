@@ -48,10 +48,11 @@ const (
 	idleReport = "TEXT named_metrics.num_requests_running=0, named_metrics.num_requests_waiting=0, named_metrics.kv_cache_usage_perc=0"
 )
 
+// newEndpoint returns an endpoint whose scrape shows one engine.
 func newEndpoint(name string, labels map[string]string) fwkdl.Endpoint {
 	return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 		ID: k8stypes.NamespacedName{Namespace: "default", Name: name}, Address: "10.0.0.1", Labels: labels,
-	}, fwkdl.NewMetrics())
+	}, &fwkdl.Metrics{KVCacheUsageSeries: 1})
 }
 
 func newSource(t testing.TB, parameters string) *orcaload.Source {
@@ -110,12 +111,6 @@ func TestSourceReadsReport(t *testing.T) {
 		{
 			name: "vllm_python", report: "TEXT named_metrics.kv_cache_usage_perc=0.5, named_metrics.num_requests_waiting=2.0",
 			want: attrloadsnapshot.LoadSnapshot{Present: all &^ attrloadsnapshot.FieldRunningReqs, WaitingReqs: 2, KVCacheUsage: 0.5},
-		},
-		{
-			name: "one_entry_per_engine",
-			report: "TEXT named_metrics.kv_cache_usage_perc=0.5, named_metrics.num_requests_waiting=2.0, " +
-				"named_metrics.kv_cache_usage_perc=0.25, named_metrics.num_requests_waiting=5.0",
-			want: attrloadsnapshot.LoadSnapshot{Present: all &^ attrloadsnapshot.FieldRunningReqs, WaitingReqs: 7, KVCacheUsage: 0.375},
 		},
 		{
 			name: "idle", report: "text named_metrics.num_requests_running=0",
@@ -192,6 +187,31 @@ func TestSourceAsksOnlyWhereItReads(t *testing.T) {
 	answer(t, s, sglang, rustReport)
 	assert.Nil(t, latest(s, sglang))
 	assert.Equal(t, "JSON", ask(t, s, vllm, map[string]string{formatHeader: "JSON"})[formatHeader], "a client that asks for a report keeps its format")
+}
+
+// Two engines behind one port at 95% and 5%: the scrape takes the maximum, and
+// vLLM's Rust frontend reports the mean.
+func TestSourceReadsOnlyEndpointsWithOneEngine(t *testing.T) {
+	const twoEngines = "TEXT named_metrics.num_requests_waiting=0, named_metrics.kv_cache_usage_perc=0.5"
+	for _, tc := range []struct {
+		name   string
+		series int
+		want   bool
+	}{
+		{name: "not_scraped_yet", series: 0},
+		{name: "one_engine", series: 1, want: true},
+		{name: "two_engines", series: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, endpoint := newSource(t, `{}`), newEndpoint("pod", nil)
+			add(t, s, endpoint)
+			endpoint.UpdateMetrics(&fwkdl.Metrics{KVCacheUsagePercent: 0.95, KVCacheUsageSeries: tc.series})
+
+			assert.Equal(t, tc.want, ask(t, s, endpoint, map[string]string{})[formatHeader] != "")
+			answer(t, s, endpoint, twoEngines)
+			assert.Equal(t, tc.want, latest(s, endpoint) != nil)
+		})
+	}
 }
 
 func TestSourceFollowsTheEndpoints(t *testing.T) {

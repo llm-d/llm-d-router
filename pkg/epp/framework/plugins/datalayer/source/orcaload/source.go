@@ -78,9 +78,9 @@ var (
 	_ fwkrh.ResponseHeaderProcessor = (*Source)(nil)
 )
 
-// Source asks each endpoint it matches for a load report with every request
-// and publishes the latest one, its own or a peer's, as the endpoint's
-// LoadSnapshot.
+// Source asks each endpoint that it matches and that has one engine for a load
+// report with every request, and publishes the latest one, its own or a peer's,
+// as the endpoint's LoadSnapshot.
 type Source struct {
 	typedName fwkplugin.TypedName
 	ttl       time.Duration
@@ -241,6 +241,14 @@ func (s *Source) load(id k8stypes.NamespacedName) (*endpointLoad, bool) {
 	return v.(*endpointLoad), true
 }
 
+// loadOfEngine is load for an endpoint with one engine. With several behind the
+// port, vLLM's frontends combine their loads in other ways than the scrape does,
+// and the header does not say which frontend wrote it.
+func (s *Source) loadOfEngine(id k8stypes.NamespacedName) (*endpointLoad, bool) {
+	cur, ok := s.load(id)
+	return cur, ok && cur.endpoint.GetMetrics().KVCacheUsageSeries == 1
+}
+
 // PreRequest asks the model server for a report. A client that asks for one
 // itself keeps its format.
 func (s *Source) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
@@ -251,13 +259,14 @@ func (s *Source) PreRequest(_ context.Context, request *fwksched.InferenceReques
 	return nil
 }
 
-// targets reports whether the request goes to an endpoint this source follows.
+// targets reports whether the request goes to an endpoint whose report this
+// source reads.
 func (s *Source) targets(result *fwksched.SchedulingResult) bool {
 	endpoint := result.PrimaryEndpoint()
 	if endpoint == nil || endpoint.GetMetadata() == nil {
 		return false
 	}
-	_, ok := s.load(endpoint.GetMetadata().ID)
+	_, ok := s.loadOfEngine(endpoint.GetMetadata().ID)
 	return ok
 }
 
@@ -270,7 +279,7 @@ func (s *Source) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest,
 	if header == "" {
 		return
 	}
-	cur, ok := s.load(endpoint.ID)
+	cur, ok := s.loadOfEngine(endpoint.ID)
 	if !ok {
 		return
 	}
