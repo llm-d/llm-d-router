@@ -231,9 +231,10 @@ func TestSessionHandleResponseBody(t *testing.T) {
 	ctx := logutil.NewTestLoggerIntoContext(t.Context())
 
 	tests := []struct {
-		name string
-		body []byte
-		want fwkrequest.Usage
+		name         string
+		body         []byte
+		want         fwkrequest.Usage
+		wantComplete bool
 	}{
 		{
 			name: "success",
@@ -243,6 +244,7 @@ func TestSessionHandleResponseBody(t *testing.T) {
 				TotalTokens:      111,
 				CompletionTokens: 100,
 			},
+			wantComplete: true,
 		},
 		{
 			name: "success_with_cached_tokens",
@@ -255,6 +257,7 @@ func TestSessionHandleResponseBody(t *testing.T) {
 					CachedTokens: 10,
 				},
 			},
+			wantComplete: true,
 		},
 		{
 			name: "body_without_usage",
@@ -275,12 +278,43 @@ func TestSessionHandleResponseBody(t *testing.T) {
 				Director:       &noopDirector{},
 			})
 			sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+			sess.Request.Headers = map[string]string{reqcommon.RequestIDHeaderKey: "usage-1"}
 			sess.OnResponseBodyChunk(ctx, test.body, true)
 			if diff := cmp.Diff(test.want, sess.Usage); diff != "" {
 				t.Errorf("Usage mismatch (-want, +got): %v", diff)
 			}
+			require.NotNil(t, sess.UsageRecord)
+			assert.Equal(t, requestcontrol.UsageOutcomeCompleted, sess.UsageRecord.Outcome)
+			assert.Equal(t, "usage-1", sess.UsageRecord.RequestID)
+			assert.Equal(t, test.wantComplete, sess.UsageRecord.Complete())
 		})
 	}
+}
+
+func TestSessionUsageRecordWaitsForEndOfStream(t *testing.T) {
+	ctx := logutil.NewTestLoggerIntoContext(t.Context())
+	sess := NewSession(ctx, SessionDeps{
+		ParserRegistry: newTestParserRegistry(),
+		Director:       &noopDirector{},
+	})
+	sess.ModelServerStreaming = true
+	sess.Response.Headers = map[string]string{
+		reqcommon.HeaderContentType: "text/event-stream",
+	}
+	sess.Request.Headers = map[string]string{reqcommon.RequestIDHeaderKey: "stream-1"}
+	sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+
+	sess.OnResponseBodyChunk(ctx, []byte(respStreamingBodyWithUsage), false)
+	assert.Nil(t, sess.UsageRecord, "an intermediate chunk must not publish a usage record")
+
+	sess.OnResponseBodyChunk(ctx, nil, true)
+	require.NotNil(t, sess.UsageRecord)
+	assert.Equal(t, 7, sess.UsageRecord.PromptTokens)
+	assert.Equal(t, 10, sess.UsageRecord.CompletionTokens)
+	assert.Equal(t, 17, sess.UsageRecord.TotalTokens)
+	assert.Equal(t, requestcontrol.UsageOutcomeCompleted, sess.UsageRecord.Outcome)
+	assert.Equal(t, "stream-1", sess.UsageRecord.RequestID)
+	assert.True(t, sess.UsageRecord.Complete())
 }
 
 func TestSessionHandleStreamedResponseBody(t *testing.T) {

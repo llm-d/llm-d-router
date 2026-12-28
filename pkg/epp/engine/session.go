@@ -334,6 +334,7 @@ type Session struct {
 	toolCallingForwardedComplete   bool
 	toolCallingResponseRecorded    bool
 	opaqueResponse                 bool
+	usageFromEngine                bool
 	requestIsGRPC                  bool
 	responseStatusFromTrailer      bool
 	responseRewriteState           uint8
@@ -441,6 +442,9 @@ func (s *Session) ResponseComplete() bool {
 func (s *Session) RecordError(err error) {
 	if err != nil {
 		s.lastErr = err
+		if s.responseHeadersReceivedAt.IsZero() {
+			requestcontrol.NoteTerminalUsage(&s.RequestContext, err)
+		}
 	}
 	s.recordRequestProcessing()
 }
@@ -633,6 +637,8 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 	}
 	logger := log.FromContext(ctx)
 	requestID := s.Request.Headers[reqcommon.RequestIDHeaderKey]
+	s.ClientRequestIDPresent = requestID != ""
+	s.RequestHeadersSeen = true
 	if len(requestID) == 0 {
 		requestID = s.Request.ID
 		logger.V(logutil.TRACE).Info("RequestID header is not found in the request, generated a request id")
@@ -1524,6 +1530,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 	if parsedResp != nil && parsedResp.Usage != nil {
 		mergeUsage(&s.Usage, *parsedResp.Usage)
+		s.usageFromEngine = true
 		if parsedResp.DisjointInputTokens != nil {
 			mergeDisjointInput(&s.Usage, &s.disjointInput, *parsedResp.DisjointInputTokens)
 		}
@@ -1531,6 +1538,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	// Merge salvaged usage after the parser so a dropped line after a parsed line wins.
 	if s.salvagedUsage != nil {
 		mergeUsage(&s.Usage, *s.salvagedUsage)
+		s.usageFromEngine = true
 		s.salvagedUsage = nil
 	}
 	var samples map[int]int
@@ -1542,6 +1550,11 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 	if endOfStream && parsedResp != nil && s.responseStatusCode == "" {
 		s.Completion = parsedResp.Completion
+	}
+	if endOfStream && s.responseStatusCode == "" && s.UsageRecord == nil {
+		s.UsageRecord = requestcontrol.CompletedUsageRecord(s.Usage, s.usageFromEngine, requestcontrol.UsageRequestID(&s.RequestContext))
+		fairnessID, _ := s.extractFairnessAndPriority()
+		metrics.RecordUsageRecord(fairnessID, s.UsageRecord.Outcome, s.UsageRecord.Complete())
 	}
 	if endOfStream {
 		fairnessID, priority := s.extractFairnessAndPriority()
@@ -1607,6 +1620,9 @@ func (s *Session) EvictionReply() *LocalReply {
 			reqID = s.Request.ID
 		}
 		s.recordEviction(reqID)
+		if s.responseHeadersReceivedAt.IsZero() {
+			requestcontrol.NoteTerminalUsage(&s.RequestContext, errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "request evicted by flow control"})
+		}
 		s.sessionLogger(s.callCtx).Info("Request evicted by flow control", "requestID", reqID)
 	}
 	return s.formatEvictionReply()
@@ -1713,6 +1729,13 @@ func (s *Session) Close(ctx context.Context) {
 	}
 
 	if s.TargetPod != nil && !s.responseComplete && s.deps.Director != nil {
+		if s.responseHeadersReceivedAt.IsZero() {
+			terminalErr := errcommon.Error{Code: errcommon.Unknown, Msg: "closed before response headers"}
+			if s.evicted {
+				terminalErr = errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "request evicted by flow control"}
+			}
+			requestcontrol.NoteTerminalUsage(&s.RequestContext, terminalErr)
+		}
 		s.TerminationCause = s.terminationCause(ctxErr)
 		cleanupCtx := log.IntoContext(context.Background(), s.sessionLogger(ctx))
 		s.deps.Director.HandleResponseBody(cleanupCtx, &s.RequestContext, true)

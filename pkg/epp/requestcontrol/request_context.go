@@ -64,7 +64,17 @@ type RequestContext struct {
 	RequestReceivedTimestamp time.Time
 	RequestSize              int
 	Usage                    fwkrequest.Usage
-	StreamedEvents           int
+	// ClientRequestIDPresent records whether x-request-id arrived from the client.
+	// The value remains in Request.Headers; this flag distinguishes it from the ID
+	// the engine generates when the header is absent.
+	ClientRequestIDPresent bool
+	// RequestHeadersSeen distinguishes a missing client ID from a context built
+	// directly by a unit test before request headers have been processed.
+	RequestHeadersSeen bool
+	// UsageRecord is written once when a request finishes. Successful records copy
+	// engine-reported usage; failures before a response body are explicit zeroes.
+	UsageRecord    *UsageRecord
+	StreamedEvents int
 	// Completion is set at end of stream from a response with a 200 status.
 	Completion *fwkrh.Completion
 	// StreamUsageRequested is set when the director asked the model server for
