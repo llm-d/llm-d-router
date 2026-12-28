@@ -669,8 +669,10 @@ With one, replicas share it as follows:
    below that, a replica never holds every peer shard at once.
    Every replica publishes every ID, so the p2p syncer, which accepts only IDs
    a replica sends itself, receives every peer shard.
-3. **Publishing.** Every 250ms a replica sends the shards holding a new
-   session or a re-pick, and once a second it sends every shard.
+3. **Publishing.** A replica sends the shards holding a new session or a re-pick
+   right away, at most once every 50ms, and once a second it sends every
+   shard.
+   It also runs every 250ms, to retry a failed send and to adopt peer entries.
    A request on a known session changes only its last use and waits for the
    once-a-second refresh.
    The refresh keeps unchanged shards alive at peers under the syncers'
@@ -784,8 +786,8 @@ With one, replicas share it as follows:
    milliseconds of its loss, they can serve different ones until the next
    exchange of tables, and the session then moves once on one of them.
    With `p2p-syncer`, conflicting first picks converge on the earliest within
-   about one publish interval plus delivery, and a turn in that window can
-   land on the other revision.
+   about 50ms plus delivery, and a turn in that window can land on the other
+   revision.
 9. **Re-pick.** A re-pick after coverage loss is one generation above the
    entry it replaces, so a delayed copy of the old assignment cannot win.
    With `redis-syncer` it goes through `GetOrSet` under a name derived from
@@ -829,8 +831,11 @@ With one, replicas share it as follows:
     80,010 at 1,000 live sessions, 701,369 at 10,000, and 7,003,229 at 65,536
     (above the `maxSessions` limit, for scale).
     Most of it is the once-a-second refresh.
-    When new sessions touch every shard each tick, every shard is sent every
-    250ms, four times the refresh.
+    The benchmark publishes every 250ms, while the Screener sends a new
+    session's shard within 50ms, so a new session adds at most one shard send
+    to each peer.
+    When new sessions touch every shard all the time, every shard is sent
+    every 50ms, twenty times the refresh.
     Size `maxSessions` to the sessions live during a rollout, not to all
     traffic, from the `revision_sticky_sessions` gauge under
     [Metrics](#metrics).

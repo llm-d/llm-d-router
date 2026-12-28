@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -688,6 +689,35 @@ func meshP2PSyncers(a, b *screenerP2PSyncer) {
 	}
 	a.peers.set(peer(b))
 	b.peers.set(peer(a))
+}
+
+func TestStickyP2PNewAssignmentDoesNotWaitForTheNextTick(t *testing.T) {
+	syncerA, syncerB := newScreenerP2PSyncer(t, "a"), newScreenerP2PSyncer(t, "b")
+	meshP2PSyncers(syncerA, syncerB)
+	config := stickyConfig()
+	config.RevisionGating.DisableCoordination = true
+	a := newStickyScreener(t, config, syncerA.syncer)
+	b := newStickyScreener(t, config, syncerB.syncer)
+	for _, screener := range []*Screener{a, b} {
+		setRevisionPods(t, screener, "v1", 1, 1, true)
+		// Each loads from the other, so both start before either is awaited.
+		_ = screener.CheckReady()
+	}
+	waitStickyLoaded(t, a)
+	waitStickyLoaded(t, b)
+	pool := candidatePool(1, 0)
+	var delays []time.Duration
+	for s := range 20 {
+		require.Equal(t, "v1", screenedRevision(t, a, sessionTurn(s, 0), pool))
+		assigned := time.Now()
+		key := mustKey(t, b, sessionTurn(s, 1))
+		require.Eventually(t, func() bool { _, ok := b.sticky.Lookup(syncerB.syncer, key); return ok }, 5*time.Second, time.Millisecond)
+		delays = append(delays, time.Since(assigned))
+	}
+	// The median leaves room for a slow runner, and is about half a tick when
+	// assignments wait for one.
+	slices.Sort(delays)
+	require.Less(t, delays[len(delays)/2], stickyPublishInterval/4, "delays: %v", delays)
 }
 
 func TestStickyP2PTableIsNotLoadedBeforeAPeerIsReached(t *testing.T) {

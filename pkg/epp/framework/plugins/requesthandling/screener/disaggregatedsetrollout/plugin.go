@@ -83,6 +83,8 @@ type Screener struct {
 	stickySyncer fwkdl.CrossReplicaSyncer
 	// stickyStartedAt is when startSticky ran.
 	stickyStartedAt time.Time
+	// stickyAssigned asks publishSticky to send a new assignment.
+	stickyAssigned chan struct{}
 
 	mu           sync.RWMutex
 	pods         map[types.NamespacedName]podInfo
@@ -209,6 +211,7 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		localRevisionDecisions:   fwkplugin.NewPluginState(handle.Context()),
 		pods:                     make(map[types.NamespacedName]podInfo),
 		sticky:                   newStickyTable(name, config),
+		stickyAssigned:           make(chan struct{}, 1),
 	}
 	screener.split = config.RevisionGating.trafficSplit()
 	screener.distribution.split = screener.split

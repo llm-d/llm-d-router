@@ -39,6 +39,13 @@ import (
 // shards do not expire between publishes.
 const stickyPublishInterval = 250 * time.Millisecond
 
+// stickyPublishSpacing is the least time between a publish and one that a new
+// assignment asks for.
+// A session's next turn can reach another replica as soon as its first one
+// ends, so an assignment does not wait for the next tick.
+// The spacing bounds how often a burst of new sessions sends the same shard.
+const stickyPublishSpacing = 50 * time.Millisecond
+
 // stickySessionsInterval is how often the number of sessions the table holds
 // is recorded.
 // The count scans the table, so it is taken less often than a publish runs.
@@ -111,20 +118,34 @@ func (c *Screener) startSticky() {
 	})
 }
 
-// publishSticky publishes the table through syncer until ctx ends.
+// publishSticky publishes the table through syncer until ctx ends: on every
+// tick, and stickyPublishSpacing after the last publish at the earliest when
+// a request assigned a session.
 func (c *Screener) publishSticky(ctx context.Context, syncer fwkdl.CrossReplicaSyncer) {
 	ticker := time.NewTicker(stickyPublishInterval)
 	defer ticker.Stop()
+	// spaced fires once a publish may follow the last one, and is nil while no
+	// assignment waits for it.
+	var spaced <-chan time.Time
+	var last time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if err := c.sticky.Publish(ctx, syncer); err != nil {
-				recordSticky(c.typedName.Name, stickyPublishError)
-				log.FromContext(ctx).Error(err, "Publishing the sticky revision table failed", "plugin", c.typedName.Name)
+		case <-c.stickyAssigned:
+			if spaced == nil {
+				spaced = time.After(stickyPublishSpacing - time.Since(last))
 			}
+			continue
+		case <-spaced:
+		case <-ticker.C:
 		}
+		spaced = nil
+		if err := c.sticky.Publish(ctx, syncer); err != nil {
+			recordSticky(c.typedName.Name, stickyPublishError)
+			log.FromContext(ctx).Error(err, "Publishing the sticky revision table failed", "plugin", c.typedName.Name)
+		}
+		last = time.Now()
 	}
 }
 
@@ -243,6 +264,16 @@ func (c *Screener) chooseStickyRevision(
 		pick = func() string { return "" }
 	}
 	revision, reused, err := c.sticky.Assign(ctx, c.stickySyncer, key, isCovered, pick)
+	// An assignment that found no room was not stored, so there is nothing to
+	// send.
+	if revision != "" && !reused && !errors.Is(err, stickytable.ErrFull) {
+		// One waiting signal is enough, since a publish sends every changed
+		// shard.
+		select {
+		case c.stickyAssigned <- struct{}{}:
+		default:
+		}
+	}
 	// No revision is left while the table loads, or while assignShares is
 	// empty, when the check below serves the request by its own shares.
 	if revision == "" && !loaded {
