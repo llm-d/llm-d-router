@@ -614,8 +614,13 @@ func requestQueue(id, requestID string, promptTokens int, enqueued time.Time) fl
 
 // completeRequest reports the end of stream of request requestID in flow "alpha".
 func completeRequest(p *weightedFairShare, requestID string, promptTokens, completionTokens int) {
+	endRequest(p, requestID, fwkrh.TerminationCauseNatural, promptTokens, completionTokens)
+}
+
+// endRequest ends a request with the given cause and reported token counts.
+func endRequest(p *weightedFairShare, requestID string, cause fwkrh.TerminationCause, promptTokens, completionTokens int) {
 	req := &fwksched.InferenceRequest{FairnessID: "alpha", RequestID: requestID}
-	resp := &fwkrh.Response{EndOfStream: true}
+	resp := &fwkrh.Response{EndOfStream: true, TerminationCause: cause}
 	resp.Usage.PromptTokens = promptTokens
 	resp.Usage.CompletionTokens = completionTokens
 	p.ResponseBody(context.Background(), req, resp, nil)
@@ -684,6 +689,55 @@ func TestEstimate_RepeatedPickChargesOnce(t *testing.T) {
 	_, _ = p.Pick(context.Background(), b)
 
 	assert.Equal(t, 100.0+2*priorOutputTokens, virtualService(p, "alpha"))
+}
+
+// A request cut before any output keeps the charge for its prompt; one that ended normally or was
+// answered by the EPP does not.
+func TestEstimate_CutRequestPaysItsPrompt(t *testing.T) {
+	for cause, want := range map[fwkrh.TerminationCause]float64{
+		fwkrh.TerminationCauseClientDisconnect: 6000,
+		fwkrh.TerminationCauseEvicted:          6000,
+		fwkrh.TerminationCauseError:            6000,
+		fwkrh.TerminationCauseNatural:          0,
+		fwkrh.TerminationCauseAnswered:         0,
+		"":                                     0,
+	} {
+		t.Run(string(cause), func(t *testing.T) {
+			p := newPolicy(t, estimateParams)
+			_, err := p.Pick(context.Background(), band(requestQueue("alpha", "r1", 6000, time.Now())))
+			require.NoError(t, err)
+			endRequest(p, "r1", cause, 0, 0)
+			assert.Equal(t, want, virtualService(p, "alpha"))
+		})
+	}
+}
+
+// A cut request that reported more than its prompt pays what it reported, once.
+func TestEstimate_CutRequestWithOutput(t *testing.T) {
+	p := newPolicy(t, estimateParams)
+	_, err := p.Pick(context.Background(), band(requestQueue("alpha", "r1", 100, time.Now())))
+	require.NoError(t, err)
+	endRequest(p, "r1", fwkrh.TerminationCauseClientDisconnect, 100, 30)
+	assert.Equal(t, 100.0+2*30, virtualService(p, "alpha"))
+}
+
+// Requests without a finished answer say nothing about how long the flow's answers are.
+func TestEstimate_MeanIgnoresUnfinishedRequests(t *testing.T) {
+	for _, cause := range []fwkrh.TerminationCause{
+		fwkrh.TerminationCauseClientDisconnect, fwkrh.TerminationCauseEvicted, fwkrh.TerminationCauseError, fwkrh.TerminationCauseAnswered,
+	} {
+		t.Run(string(cause), func(t *testing.T) {
+			p := newPolicy(t, estimateParams)
+			endRequest(p, "done", fwkrh.TerminationCauseNatural, 100, 50)
+			for range 4 {
+				endRequest(p, "unfinished", cause, 0, 0)
+			}
+			before := virtualService(p, "alpha")
+			_, err := p.Pick(context.Background(), band(requestQueue("alpha", "r1", 100, time.Now())))
+			require.NoError(t, err)
+			assert.Equal(t, 100.0+2*50, virtualService(p, "alpha")-before)
+		})
+	}
 }
 
 // An estimate whose request never reaches end of stream is refunded after the TTL.

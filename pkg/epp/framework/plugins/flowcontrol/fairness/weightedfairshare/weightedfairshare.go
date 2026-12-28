@@ -283,9 +283,10 @@ func (p *weightedFairShare) Pick(
 }
 
 type pendingEstimate struct {
-	key     flowcontrol.FlowKey
-	cost    float64
-	charged time.Time
+	key flowcontrol.FlowKey
+	// cost is the whole estimate; promptCost is its part for the request and its prompt.
+	cost, promptCost float64
+	charged          time.Time
 }
 
 // chargeEstimate charges the estimated cost of the picked queue's head request to its flow. The
@@ -308,28 +309,32 @@ func (p *weightedFairShare) chargeEstimate(queue flowcontrol.FlowQueueAccessor, 
 	}
 	key := queue.FlowKey()
 	st := p.stateFor(key)
-	cost := p.cfg.CostPerRequest +
-		p.cfg.CostPerInputToken*float64(promptTokens) +
-		p.cfg.CostPerOutputToken*st.meanOutput()
-	if _, loaded := p.pending.LoadOrStore(req.RequestID, pendingEstimate{key: key, cost: cost, charged: now}); loaded {
+	promptCost := p.cfg.CostPerRequest + p.cfg.CostPerInputToken*float64(promptTokens)
+	cost := promptCost + p.cfg.CostPerOutputToken*st.meanOutput()
+	if _, loaded := p.pending.LoadOrStore(req.RequestID, pendingEstimate{key: key, cost: cost, promptCost: promptCost, charged: now}); loaded {
 		return
 	}
 	setFlowGauge(p.vserviceGauge, key, st.charge(cost/p.weightFor(key), now))
 }
 
-// settleEstimate removes the request's pending estimate and returns its cost, or zero.
-func (p *weightedFairShare) settleEstimate(requestID string) float64 {
+// settleEstimate removes and returns the request's pending estimate. It is zero if there is none.
+func (p *weightedFairShare) settleEstimate(requestID string) pendingEstimate {
 	if requestID == "" {
-		return 0
+		return pendingEstimate{}
 	}
-	v, ok := p.pending.LoadAndDelete(requestID)
-	if !ok {
-		return 0
+	v, _ := p.pending.LoadAndDelete(requestID)
+	e, _ := v.(pendingEstimate)
+	return e
+}
+
+// cutShort reports whether the stream ended before the model server finished it. Its token counts
+// then cover only what was sent before the cut.
+func cutShort(cause fwkrh.TerminationCause) bool {
+	switch cause {
+	case "", fwkrh.TerminationCauseNatural, fwkrh.TerminationCauseAnswered:
+		return false
 	}
-	if e, ok := v.(pendingEstimate); ok {
-		return e.cost
-	}
-	return 0
+	return true
 }
 
 // maybeExpireEstimates refunds estimates older than estimateTTL, at most once per quarter TTL.
@@ -376,10 +381,13 @@ func (p *weightedFairShare) ResponseBody(
 	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: request.Objectives.Priority}
 	if p.cfg.ChargeEstimateAtDispatch {
 		estimate := p.settleEstimate(request.RequestID)
-		if !response.IsErrorResponse() {
+		if cutShort(response.TerminationCause) {
+			// The model server had the prompt, even if no output came back.
+			cost = max(cost, estimate.promptCost)
+		} else if response.TerminationCause != fwkrh.TerminationCauseAnswered && !response.IsErrorResponse() {
 			p.stateFor(key).recordOutput(completionTokens)
 		}
-		cost -= estimate
+		cost -= estimate.cost
 	}
 	if cost == 0 {
 		return
