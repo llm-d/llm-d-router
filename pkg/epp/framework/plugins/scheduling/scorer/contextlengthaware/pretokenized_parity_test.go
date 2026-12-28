@@ -400,7 +400,7 @@ func TestPreTokenizedRoutingParity(t *testing.T) {
 		}
 		require.NoError(t, step.Execute(context.Background(), reqCtx))
 		require.Len(t, rt.calls, 1)
-		assert.Nil(t, rt.calls[0].prompt)
+		require.NotNil(t, rt.calls[0].prompt)
 
 		linkedCtx := reqcommon.WithPreTokenizedPrompt(context.Background(), rt.calls[0].prompt)
 		linkedPods, linkedReq, linkedRenders := routeCall(t, linkedCtx, rt.calls[0])
