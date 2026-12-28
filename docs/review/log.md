@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-28
+
+* **Update**: Revised [Isolate per-request plugin panics and fail-stop on shared loops](decisions/plugin_panic_isolation.md) and [decisions/index.md](decisions/index.md) to Position C (Hybrid: named wrappers on core per-request and data-layer hooks, `streamRecoveryInterceptor` on the `ext_proc` gRPC server for remaining synchronous stream panics, and fail-stop for flow-control, health-probe, and startup hooks), reverted `#5902`, and regenerated [`docs/review_playbook.md`](../review_playbook.md) (`#5567`).
+
 ## 2026-12-24
 
 * **Update**: Dropped the `llm-d.ai/v1` migration clause from the N+2 deprecation rule in [governance_and_compatibility_policy.md](rules/governance_and_compatibility_policy.md) and the `v1alpha1` test clause from its consequence in [`provenance.json`](provenance.json), and regenerated [`docs/review_playbook.md`](../review_playbook.md) when removing the `llm-d.ai/v1alpha1` EndpointPickerConfig apiVersion (`#5723`).

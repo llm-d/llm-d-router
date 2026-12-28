@@ -1,10 +1,10 @@
 ---
 type: Decision
-title: "Plugin panics recovered at the call, failing the affected request"
-description: "The EPP plugin framework recovers a plugin panic at the call into the plugin, logs it with its stack, counts it in plugin_panics_total, and fails the affected request or cycle without skipping the plugin."
+title: "Isolate per-request plugin panics and fail-stop on shared loops"
+description: "Named wrappers isolate panics on core scheduling, request-control, and data-layer hooks, and an ext_proc stream recovery interceptor catches other synchronous stream panics. Flow-control, health-probe, and startup hooks fail-stop so the process exits and restarts cleanly."
 tags: ["error-handling-and-boundaries", "unr-06"]
 status: stable
-verified: { by: "human:ahg-g", at: "2026-12-20T06:01:04Z" }
+verified: { by: "human:ahg-g", at: "2026-12-28T11:45:59Z" }
 sources:
   - { id: "issue-5567-ic-7881559724", resource: "https://github.com/llm-d/llm-d-router/issues/5567#issuecomment-7881559724", author: "human:ahg-g", last_modified: "2026-12-20T06:01:04Z" }
   - { id: "issue-2105", resource: "https://github.com/llm-d/llm-d-router/issues/2105", author: "human:LukeAVanDrie", last_modified: "2026-07-21T00:25:41Z" }
@@ -22,10 +22,15 @@ Related rule: [Unjoined timed-out DataProducer goroutines and buffer lifetimes](
 
 - **Position A**: Wrap plugin invocations (or shared background processor goroutines) in `recover()`, increment a `plugin_panics_total` counter labeled by extension point and plugin, and fail only the affected request.[^issue-2105]
 - **Position B**: Let panics crash the process so Kubernetes restarts the replica into a clean initial state rather than continuing execution after a panic unwinds locks mid-mutation and leaves shared accounting corrupt, while converting recoverable domain faults into explicit `error` returns.[^issue-2098-ic-5032265086][^issue-2098-ic-5028980468]
+- **Position C (Hybrid)**: Isolate panics at per-request and per-endpoint boundaries, and keep shared-loop, control-plane, health-probe, and startup hooks fail-stop.
 
 # Outcome
 
-Position A.[^issue-5567-ic-7881559724] Recover the panic at the call into the plugin, log it with its stack, increment `plugin_panics_total`, and fail the affected request or cycle visibly. Do not skip or disable the plugin: a request that skips a filter, screener, admitter, or ordering policy fails open. `runRecoveredExtractor` in the data layer is the pattern. The extension points still to be guarded are tracked in [#5567](https://github.com/llm-d/llm-d-router/issues/5567).
+Position C.[^issue-5567-ic-7881559724] Named wrappers guard core scheduling, `DataProducer`, request-control, and data-layer extractor hooks. Each wrapper logs the stack trace, records `llm_d_epp_plugin_panics_total` (or the data-layer extract-error counter), and fails the affected request with an internal error. Response observation and cleanup hooks keep the request running. Never skip a deciding plugin, because skipping a filter, screener, or admitter fails open.
+
+On the `ext_proc` gRPC server, `streamRecoveryInterceptor` catches all other synchronous stream panics. It logs the stack trace and returns `codes.Internal` on that stream alone. Any goroutine spawned to call a plugin must recover its own panics.
+
+Flow-control policies, dynamic `FairnessPolicy.NewState`, health-probe hooks (`Claims`, `CheckReady`, and `EndpointsAPIReady`), and startup hooks stay unguarded and fail-stop. A panic in those hooks exits the process so Kubernetes restarts the replica or fails over the leader lease. That avoids silent stalled dispatch, half-applied state, or a held lease while not ready.
 
 [^issue-5567-ic-7881559724]: [#5567](https://github.com/llm-d/llm-d-router/issues/5567#issuecomment-7881559724) (human:ahg-g)
 [^issue-2105]: [#2105](https://github.com/llm-d/llm-d-router/issues/2105) (human:LukeAVanDrie)

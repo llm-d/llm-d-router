@@ -18,6 +18,7 @@ limitations under the License.
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -28,10 +29,12 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,8 +44,11 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -50,6 +56,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/server"
 )
@@ -271,4 +280,139 @@ func TestExtProcServerRunnerRequiresEngine(t *testing.T) {
 	r := &server.ExtProcServerRunner{}
 	require.ErrorContains(t, r.SetupWithManager(nil), "engine is not configured")
 	require.ErrorContains(t, r.AsRunnable(logutil.NewTestLogger()).Start(t.Context()), "engine is not configured")
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type panicToggleResponder struct {
+	shouldPanic atomic.Bool
+}
+
+func (*panicToggleResponder) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "responder", Name: "toggle"}
+}
+
+func (p *panicToggleResponder) Respond(context.Context, *fwkrh.RequestLine, []fwkdl.Endpoint) (*fwkrh.LocalResponse, error) {
+	if p.shouldPanic.Load() {
+		panic("secret-boom")
+	}
+	return &fwkrh.LocalResponse{StatusCode: http.StatusOK, Body: []byte("ok")}, nil
+}
+
+func TestExtProcServerRunnerRecoversStreamPanic(t *testing.T) {
+	t.Cleanup(func() { metrics.SetRequestBodyBufferedBytesProvider(nil) })
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+
+	responder := &panicToggleResponder{}
+	responder.shouldPanic.Store(true)
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Config:     engine.Config{MetricsStalenessThreshold: time.Second},
+		Datastore:  datastore.NewDatastore(t.Context(), nil),
+		Responders: []fwkrh.Responder{responder},
+		Logger:     logutil.NewTestLogger(),
+	})
+
+	opts := server.NewOptions()
+	opts.SecureServing = false
+	opts.EnableGRPCStreamMetrics = true
+	r := server.NewExtProcServerRunner(opts, controller.NewControllerConfig(false), eng)
+	r.GrpcListener = lis
+
+	logs := &lockedBuffer{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- r.AsRunnable(logutil.NewTestLoggerWithWriter(logs)).Start(ctx)
+	}()
+	require.Eventually(t, r.Serving, 5*time.Second, 5*time.Millisecond)
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	client := extProcPb.NewExternalProcessorClient(conn)
+
+	headersReq := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{
+					Headers: []*configPb.HeaderValue{
+						{Key: ":method", RawValue: []byte(http.MethodGet)},
+						{Key: ":path", RawValue: []byte("/v1/models")},
+					},
+				},
+				EndOfStream: true,
+			},
+		},
+	}
+
+	metrics.RegisterGRPCStreamMetrics()
+	internalStreamsBefore := countExtProcInternalStreams(t)
+
+	s1Ctx, cancelS1 := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelS1()
+	s1, err := client.Process(s1Ctx)
+	require.NoError(t, err)
+	require.NoError(t, s1.Send(headersReq))
+	_, err = s1.Recv()
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.NotContains(t, err.Error(), "secret-boom")
+	require.Contains(t, logs.String(), "ext_proc stream panicked")
+	require.Contains(t, logs.String(), "secret-boom")
+	// Pins interceptor order: streamMetricsInterceptor wraps streamRecoveryInterceptor so it sees Internal.
+	require.Eventually(t, func() bool {
+		return countExtProcInternalStreams(t) == internalStreamsBefore+1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// A second stream succeeds after the panicking stream is terminated.
+	responder.shouldPanic.Store(false)
+	s2Ctx, cancelS2 := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelS2()
+	s2, err := client.Process(s2Ctx)
+	require.NoError(t, err)
+	require.NoError(t, s2.Send(headersReq))
+	resp, err := s2.Recv()
+	require.NoError(t, err)
+	require.Equal(t, envoyTypePb.StatusCode_OK, resp.GetImmediateResponse().GetStatus().GetCode())
+
+	cancelS2()
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func countExtProcInternalStreams(t *testing.T) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != "llm_d_epp_extproc_streams_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "code" && l.GetValue() == codes.Internal.String() {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
 }
