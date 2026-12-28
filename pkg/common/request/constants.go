@@ -54,7 +54,8 @@ const (
 	// it before preserving router-owned body fields and removes it before
 	// forwarding the request upstream.
 	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
-	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases.
+	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases
+	// and MMPlaceholderSpansHeaderKey.
 	TrustedRoutingAuthHeaderKey = "x-llm-d-trusted-routing-auth" //#nosec G101 -- HTTP header name, not a credential
 
 	SGLangOverrideBootstrapHostHeaderKey       = "x-override-bootstrap-host"
@@ -90,6 +91,10 @@ const (
 	// status in. HeaderStatus is the bare name, which the EPP also accepts.
 	PseudoHeaderStatus = ":status"
 	HeaderStatus       = "status"
+	// HeaderEnvoyUpstreamServiceTime is set by Envoy on a response it received
+	// from the upstream, and is absent from one it wrote itself, such as the 503
+	// for a connection it could not open.
+	HeaderEnvoyUpstreamServiceTime = "x-envoy-upstream-service-time"
 
 	FieldKVTransferParams = "kv_transfer_params"
 	// FieldPromptTokenIDs is the kv_transfer_params field carrying
@@ -253,14 +258,6 @@ const (
 // object under FieldMessage the same way.
 const FieldResponse = "response"
 
-// Responses stream event types, the values a data line's FieldType takes, for
-// the terminal events that carry the final response object under FieldResponse.
-const (
-	ResponsesEventCompleted  = "response.completed"
-	ResponsesEventIncomplete = "response.incomplete"
-	ResponsesEventFailed     = "response.failed"
-)
-
 // Server-sent event framing for streamed responses. SGLang sends the bare
 // marker as an event payload, the OpenAI APIs send the framed line.
 const (
@@ -316,11 +313,29 @@ const (
 // Anthropic Messages stream event types, the values a data line's FieldType
 // takes, for the events that carry usage or response signals. message_start
 // nests its usage under FieldMessage; message_delta carries FieldUsage and
-// delta.stop_reason; content_block_start declares tool_use blocks.
+// delta.stop_reason; content_block_start declares tool_use blocks under
+// FieldContentBlock.
 const (
 	MessageEventStart             = "message_start"
 	MessageEventDelta             = "message_delta"
 	MessageEventContentBlockStart = "content_block_start"
+	FieldContentBlock             = "content_block"
+)
+
+// Responses API stream event types, the values a data line's FieldType takes,
+// for the terminal events. Each carries the final response object, with its
+// usage, nested under FieldResponse.
+const (
+	ResponsesEventCompleted  = "response.completed"
+	ResponsesEventIncomplete = "response.incomplete"
+	ResponsesEventFailed     = "response.failed"
+)
+
+// Audio speech stream event types. Every event type starts with
+// SpeechAudioEventPrefix, and only SpeechAudioEventDone carries the final usage.
+const (
+	SpeechAudioEventPrefix = "speech.audio."
+	SpeechAudioEventDone   = "speech.audio.done"
 )
 
 // ThinkingTypeEnabled is the Messages thinking.type that carries a budget_tokens

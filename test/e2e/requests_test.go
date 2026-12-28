@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/onsi/ginkgo/v2"
@@ -31,15 +32,75 @@ import (
 	"github.com/openai/openai-go/packages/param"
 
 	infextv1a2 "github.com/llm-d/llm-d-router/apix/v1alpha2"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/metrics"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/response"
+	"github.com/llm-d/llm-d-router/test/e2e/utils/standalone"
+	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
 func newOpenAIClient() *openai.Client {
 	c := openai.NewClient(option.WithBaseURL(fmt.Sprintf("http://localhost:%d/v1", getPort())))
 	return &c
+}
+
+// servedDataParallelRankHeader carries the data-parallel rank that served a
+// response from a simulator started with --data-parallel-single-port.
+const servedDataParallelRankHeader = "x-inference-dp-rank"
+
+// rankEndpoint is one data-parallel rank of a model server pod.
+type rankEndpoint struct {
+	pod, rank string
+}
+
+// servedRank returns the rank endpoint a response came from.
+func servedRank(resp *http.Response) rankEndpoint {
+	rank := resp.Header.Get(servedDataParallelRankHeader)
+	gomega.Expect(rank).Should(gomega.BeElementOf("0", "1"))
+	return rankEndpoint{pod: resp.Header.Get("x-inference-pod"), rank: rank}
+}
+
+// runCompletionServedRank runs a completion and returns the rank endpoint that
+// served it.
+func runCompletionServedRank(prompt string) rankEndpoint {
+	return servedRank(doCompletion(prompt, simModelName)) //nolint:bodyclose // the client reads and closes the body
+}
+
+// runSGLangGenerateServedRank runs a request on SGLang's /generate and returns
+// the rank endpoint that served it.
+func runSGLangGenerateServedRank(prompt string) rankEndpoint {
+	body := mustMarshal(map[string]any{
+		"text":            prompt,
+		"sampling_params": map[string]any{"max_new_tokens": echoOutputTokens},
+	})
+	resp, raw := doRequest(reqcommon.PathSGLangGenerate, body) //nolint:bodyclose // doRequest closes the body
+	gomega.Expect(resp.StatusCode).Should(gomega.Equal(http.StatusOK), string(raw))
+
+	var out struct {
+		Text string `json:"text"`
+	}
+	gomega.Expect(json.Unmarshal(raw, &out)).To(gomega.Succeed())
+	gomega.Expect(out.Text).Should(gomega.Equal(prompt))
+	return servedRank(resp)
+}
+
+// eppPickedRanks returns the rank endpoint the EPP picked under profile for
+// each request, in the order it handled them. It reads the EPP log, so the
+// router must have one EPP pod and use rankLoggingConfig.
+func eppPickedRanks(router *standalone.Router, profile string) []rankEndpoint {
+	eppPods := k8s.GetPodNames(testConfig, router.Selector, getNamespace())
+	gomega.Expect(eppPods).Should(gomega.HaveLen(1))
+
+	pattern := regexp.MustCompile(`"` + profile + `":\s*\["[^"/]*/([^"]*)-rank-\d+ \(dataParallelRank=(\d+)\)"`)
+	var picked []rankEndpoint
+	for _, line := range logLinesContaining(testutils.PodLogs(testConfig, getNamespace(), eppPods[0]), "Request handled") {
+		if match := pattern.FindStringSubmatch(line); match != nil {
+			picked = append(picked, rankEndpoint{pod: match[1], rank: match[2]})
+		}
+	}
+	return picked
 }
 
 func extractInferenceHeaders(httpResp *http.Response) (string, string, string) {
@@ -117,6 +178,12 @@ func doPostWithError(path, body string, extraHeaders map[string]string) (int, []
 }
 
 func runCompletion(prompt string, theModel openai.CompletionNewParamsModel) (string, string, string) {
+	return extractInferenceHeaders(doCompletion(prompt, theModel)) //nolint:bodyclose // the client reads and closes the body
+}
+
+// doCompletion runs a completion, checks that the reply echoes the prompt, and
+// returns the HTTP response.
+func doCompletion(prompt string, theModel openai.CompletionNewParamsModel) *http.Response {
 	var httpResp *http.Response
 
 	completionParams := openai.CompletionNewParams{
@@ -137,7 +204,7 @@ func runCompletion(prompt string, theModel openai.CompletionNewParamsModel) (str
 	gomega.Expect(resp.Choices[0].FinishReason).Should(gomega.Equal(openai.CompletionChoiceFinishReasonStop))
 	gomega.Expect(resp.Choices[0].Text).Should(gomega.Equal(prompt))
 
-	return extractInferenceHeaders(httpResp)
+	return httpResp
 }
 
 // runCompletionWithModelRewrite POSTs a raw completion request carrying incomingModel in the

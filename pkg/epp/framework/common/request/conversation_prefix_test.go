@@ -225,7 +225,7 @@ func TestWriteConversationPrefixUnkeyed(t *testing.T) {
 			{Type: "audio_url", AudioURL: AudioURLBlock{URL: "https://example.com/a.wav"}},
 		}}})},
 		{"chat tool calls before user", chatBody(
-			Message{Role: "assistant", ToolCalls: []any{map[string]any{"id": "call_1"}}},
+			Message{Role: "assistant", ToolCalls: []json.RawMessage{json.RawMessage(`{"id":"call_1"}`)}},
 			chatText("user", "next"),
 		)},
 		{"anthropic no messages", anthropicBody("sys")},

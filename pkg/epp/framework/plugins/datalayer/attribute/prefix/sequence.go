@@ -19,6 +19,7 @@ package prefix
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"slices"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -145,6 +146,9 @@ func (s *PrefixHashSet) cloneFrom(start uint64, extra int) *PrefixHashSet {
 }
 
 func (s *PrefixHashSet) appendEncoded(elems [][]byte) error {
+	if tip := s.SequenceTip(); uint64(len(elems)) > math.MaxUint64-tip {
+		return fmt.Errorf("prefix: sequence tip overflows uint64: %d + %d", tip, len(elems))
+	}
 	s.Prompts = slices.Grow(s.Prompts, len(elems))
 	for _, elem := range elems {
 		if len(elem) == 9 && elem[0] == retractMarker {
