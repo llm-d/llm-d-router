@@ -638,11 +638,12 @@ func TestDecodeRequestBody(t *testing.T) {
 	parsed, err := decodeRequestBody([]byte(`{"model":"m","stream":true,"prompt":"hi","token_ids":[1],` +
 		`"sampling_params":{"max_tokens":5},"features":{},"tools":` + tools + `}`))
 	require.NoError(t, err)
+	require.Equal(t, []uint32{1}, parsed["token_ids"].(reqcommon.RawTokenIDs).IDs())
+	delete(parsed, "token_ids")
 	require.Equal(t, map[string]any{
 		"model":           "m",
 		"stream":          true,
 		"prompt":          "hi",
-		"token_ids":       []any{1.0},
 		"sampling_params": map[string]any{"max_tokens": 5.0},
 		"features":        map[string]any{},
 		"tools":           json.RawMessage(tools),
@@ -1915,4 +1916,103 @@ func TestHandleInference_KnownContentLengthReadErrorRecordsPartialRequestSize(t 
 
 	require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_request_size_bytes", map[string]string{"model_name": coordmetrics.ModelUnknown}))
 	require.InDelta(t, float64(len(partial)), histogramSum(t, reg, "llm_d_coordinator_request_size_bytes", map[string]string{"model_name": coordmetrics.ModelUnknown}), 1e-9)
+}
+
+func TestHTTPTokenArrayAllocations(t *testing.T) {
+	for _, token := range []string{"12345", "12345.0", "1.2345e4", "12345." + strings.Repeat("0", 40)} {
+		t.Run(token, func(t *testing.T) {
+			body := []byte(`{"model":"m","token_ids":[` + strings.Repeat(token+",", 4095) + token + "]}")
+			allocs := testing.AllocsPerRun(5, func() {
+				parsed, err := decodeRequestBody(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var req vllmpb.GenerateRequest
+				n, err := applyHTTPPrompt(&req, parsed)
+				if err != nil || n != 4096 || req.GetTokenIds().Ids[4095] != 12345 {
+					t.Fatalf("count = %d, error = %v", n, err)
+				}
+			})
+			if allocs > 32 {
+				t.Fatalf("4096 tokens allocated %.0f times, want at most 32", allocs)
+			}
+		})
+	}
+}
+
+func BenchmarkHTTPTokenArray(b *testing.B) {
+	for _, tc := range []struct {
+		name, field string
+	}{
+		{"text", `"prompt":"hello"`},
+		{"small", `"prompt":[1,2,3,4]`},
+		{"dense", `"token_ids":[` + strings.Repeat("1,", 32767) + "1]"},
+		{"integer", `"token_ids":[` + strings.Repeat("12345,", 32767) + "12345]"},
+		{"decimal", `"token_ids":[` + strings.Repeat("12345.0,", 32767) + "12345.0]"},
+		{"exponent", `"prompt":[` + strings.Repeat("1.2345e4,", 32767) + "1.2345e4]"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(`{"model":"m",` + tc.field + "}")
+			b.ReportAllocs()
+			for b.Loop() {
+				parsed, err := decodeRequestBody(body)
+				if err != nil {
+					b.Fatal(err)
+				}
+				var req vllmpb.GenerateRequest
+				if _, err := applyHTTPPrompt(&req, parsed); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestHTTPTokenArrayDecode(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+	}{
+		{"escaped_last_key", `{"token_ids":[1e999],"token\u005fids":[7]}`},
+		{"overflow_last", `{"token_ids":[7],"token_ids":[1e999]}`},
+		{"null_prompt", `{"prompt":null,"token_ids":[7]}`},
+		{"empty_prompt", `{"prompt":[],"token_ids":[7]}`},
+		{"empty_ids", `{"token_ids":[]}`},
+		{"mixed", `{"prompt":[1,null]}`},
+		{"nested", `{"prompt":[[1],[2]]}`},
+		{"invalid_batch", `{"prompt":[[1],[]]}`},
+		{"large", `{"token_ids":[4294967296]}`},
+		{"fractional", `{"prompt":[1,2.5]}`},
+		{"negative", `{"prompt":[-1]}`},
+		{"float_rounding", `{"prompt":[-0,1e-999,1.00000000000000001,4294967295]}`},
+		{"underflow", `{"token_ids":[1e-999,1.00000000000000001,4294967295]}`},
+		{"string_last", `{"prompt":[1],"prompt":"hello"}`},
+		{"tokens_last", `{"prompt":"hello","prompt":[1.0,2e0]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.body)
+			want, decodeErr := reqcommon.DecodeRequestBody(raw, map[string]struct{}{reqcommon.FieldPrompt: {}, "token_ids": {}})
+			got, err := decodeRequestBody(raw)
+			if decodeErr != nil {
+				require.EqualError(t, err, decodeErr.Error())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, reqcommon.IsExternalTextRoute(reqcommon.APITypeCompletions, want[reqcommon.FieldPrompt]), reqcommon.IsExternalTextRoute(reqcommon.APITypeCompletions, got[reqcommon.FieldPrompt]))
+			wire, err := reqcommon.MarshalRequestBody(got)
+			require.NoError(t, err)
+			expected, err := reqcommon.MarshalRequestBody(want)
+			require.NoError(t, err)
+			require.Equal(t, string(expected), string(wire))
+			var actual, reference vllmpb.GenerateRequest
+			count, conversionErr := applyHTTPPrompt(&reference, want)
+			n, err := applyHTTPPrompt(&actual, got)
+			if conversionErr != nil {
+				require.EqualError(t, err, conversionErr.Error())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, count, n)
+			require.True(t, proto.Equal(&reference, &actual))
+		})
+	}
 }

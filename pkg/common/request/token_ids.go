@@ -17,8 +17,11 @@ limitations under the License.
 package request
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 )
 
 // ParseTokenIDs converts a JSON-decoded array of numbers into token IDs.
@@ -38,4 +41,96 @@ func ParseTokenIDs(values []any) ([]uint32, error) {
 		ids[i] = uint32(n) //#nosec G115 -- guarded by [0, MaxUint32] above
 	}
 	return ids, nil
+}
+
+// RawTokenIDs holds a validated, nonempty array until the caller checks its token limit.
+type RawTokenIDs struct {
+	data  []byte
+	count int
+}
+
+// The JSON visitor already validated the array. A string or nested value
+// fails the first-byte check before any comma inside it can split a token.
+func tokenNumber(elem []byte) (float64, bool) {
+	if len(elem) == 0 || (elem[0] != '-' && (elem[0] < '0' || elem[0] > '9')) {
+		return 0, false
+	}
+	// Strip redundant padding before converting to string. Leave long
+	// significant literals to the standard decoder.
+	var buf [32]byte
+	if len(elem) > len(buf) {
+		if i := bytes.IndexAny(elem, "eE"); i >= 0 {
+			start := i + 1
+			if elem[start] == '+' || elem[start] == '-' {
+				start++
+			}
+			digits := bytes.TrimLeft(elem[start:], "0")
+			if len(digits) == 0 {
+				elem = elem[:i]
+			} else if start+len(digits) <= len(buf) {
+				elem = append(append(buf[:0], elem[:start]...), digits...)
+			}
+		}
+		if len(elem) > len(buf) && bytes.IndexByte(elem, '.') >= 0 && !bytes.ContainsAny(elem, "eE") {
+			elem = bytes.TrimRight(elem, "0")
+		}
+		if len(elem) > len(buf) {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseFloat(string(elem), 64)
+	return n, err == nil && n >= 0 && n <= min(math.MaxInt, math.MaxUint32) && n == math.Trunc(n)
+}
+
+func scanTokenIDs(raw json.RawMessage) (RawTokenIDs, bool) {
+	// Validate before allocating. An invalid last token sends the whole
+	// array through the standard decoder for the original indexed error.
+	parts := bytes.SplitSeq(raw[1:len(raw)-1], []byte{','})
+	count := 0
+	for part := range parts {
+		if _, ok := tokenNumber(bytes.TrimSpace(part)); !ok {
+			return RawTokenIDs{}, false
+		}
+		count++
+	}
+
+	// Own the array independently of stripped request fields. Plain integer
+	// arrays already have the wire representation we need, including -0.
+	if !bytes.ContainsAny(raw, " \t\r\n.eE") {
+		return RawTokenIDs{data: bytes.Clone(raw), count: count}, true
+	}
+	data := make([]byte, 1, count*2+1)
+	data[0] = '['
+	for part := range bytes.SplitSeq(raw[1:len(raw)-1], []byte{','}) {
+		if len(data) > 1 {
+			data = append(data, ',')
+		}
+		n, _ := tokenNumber(bytes.TrimSpace(part))
+		data = strconv.AppendFloat(data, n, 'f', -1, 64)
+	}
+	return RawTokenIDs{data: append(data, ']'), count: count}, true
+}
+
+// Len returns the number of tokens without allocating the ID slice.
+func (a RawTokenIDs) Len() int { return a.count }
+
+// IDs returns an independent slice of the validated tokens.
+func (a RawTokenIDs) IDs() []uint32 {
+	ids := make([]uint32, 0, a.count)
+	if a.count == 0 {
+		return ids
+	}
+	for elem := range bytes.SplitSeq(a.data[1:len(a.data)-1], []byte{','}) {
+		n, _ := strconv.ParseFloat(string(elem), 64)
+		ids = append(ids, uint32(n))
+	}
+	return ids
+}
+
+// MarshalJSON preserves negative zero and does not materialize the token slice.
+func (a RawTokenIDs) MarshalJSON() ([]byte, error) {
+	if a.count == 0 {
+		return []byte("[]"), nil
+	}
+	return bytes.Clone(a.data), nil
 }

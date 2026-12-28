@@ -32,8 +32,19 @@ import (
 // length. Callers must not mutate raw or any returned json.RawMessage in
 // place; replace the map entry to modify a field.
 func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]any, error) {
+	return decodeRequestBody(raw, inspected, false)
+}
+
+// DecodeRequestBodyWithTokenIDs keeps inspected, nonempty flat token arrays
+// in prompt and token_ids as RawTokenIDs. Each array owns its bytes so it can
+// outlive a request body replaced during sanitization.
+func DecodeRequestBodyWithTokenIDs(raw []byte, inspected map[string]struct{}) (map[string]any, error) {
+	return decodeRequestBody(raw, inspected, true)
+}
+
+func decodeRequestBody(raw []byte, inspected map[string]struct{}, keepTokenIDs bool) (map[string]any, error) {
 	var parsed map[string]any
-	ok, err := VisitJSONObject(raw, func(k string, v json.RawMessage, _ bool) error {
+	storeField := func(k string, v json.RawMessage, _ bool) error {
 		if parsed == nil {
 			parsed = make(map[string]any, 8)
 		}
@@ -41,13 +52,20 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 			parsed[k] = v
 			return nil
 		}
+		if keepTokenIDs && v[0] == '[' && (k == FieldPrompt || k == "token_ids") {
+			if ids, ok := scanTokenIDs(v); ok {
+				parsed[k] = ids
+				return nil
+			}
+		}
 		var decoded any
 		if err := json.Unmarshal(v, &decoded); err != nil {
 			return err
 		}
 		parsed[k] = decoded
 		return nil
-	})
+	}
+	ok, err := VisitJSONObject(raw, storeField)
 	// Fall through to json.Unmarshal on a callback error too. A later duplicate
 	// key can override an inspected value that failed to decode.
 	if ok && err == nil {
@@ -66,15 +84,9 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 	}
 	parsed = make(map[string]any, len(fields))
 	for k, v := range fields {
-		if _, ok := inspected[k]; !ok {
-			parsed[k] = v
-			continue
-		}
-		var decoded any
-		if err := json.Unmarshal(v, &decoded); err != nil {
+		if err := storeField(k, v, false); err != nil {
 			return nil, err
 		}
-		parsed[k] = decoded
 	}
 	return parsed, nil
 }

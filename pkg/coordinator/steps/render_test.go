@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1984,5 +1985,72 @@ func TestRenderStepRejectsRedirect(t *testing.T) {
 	var upstream *pipeline.UpstreamError
 	if !errors.As(err, &upstream) || upstream.StatusCode != http.StatusTemporaryRedirect {
 		t.Fatalf("expected upstream redirect error, got %v", err)
+	}
+}
+
+func TestRenderStepRawTokenLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, field string
+		limit             int
+	}{
+		{"generate_at_limit", reqcommon.PathVLLMGenerate, "token_ids", 3},
+		{"generate_above_limit", reqcommon.PathVLLMGenerate, "token_ids", 2},
+		{"completions_at_limit", reqcommon.PathCompletions, reqcommon.FieldPrompt, 3},
+		{"completions_above_limit", reqcommon.PathCompletions, reqcommon.FieldPrompt, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := reqcommon.DecodeRequestBodyWithTokenIDs([]byte(`{"`+tc.field+`":[1,2.0,3e0]}`), map[string]struct{}{tc.field: {}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := body[tc.field].(reqcommon.RawTokenIDs); !ok {
+				t.Fatalf("token field decoded as %T", body[tc.field])
+			}
+			step, err := NewRenderStep(nil, map[string]any{"max_total_tokens": tc.limit})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &pipeline.RequestContext{OriginalPath: tc.path, Body: body}
+			err = step.Execute(t.Context(), req)
+			if tc.limit < 3 {
+				if !errors.Is(err, pipeline.ErrBadRequest) || !strings.Contains(err.Error(), "too many total tokens: got 3, max 2") || req.TokenIDs != nil {
+					t.Fatalf("tokens = %v, error = %v", req.TokenIDs, err)
+				}
+				return
+			}
+			if err != nil || !slices.Equal(req.TokenIDs, []uint32{1, 2, 3}) {
+				t.Fatalf("tokens = %v, error = %v", req.TokenIDs, err)
+			}
+		})
+	}
+}
+
+func TestRenderStepRejectsBeforeAllocatingTokenIDs(t *testing.T) {
+	for _, tc := range []struct{ name, path, field string }{
+		{"generate", reqcommon.PathVLLMGenerate, "token_ids"},
+		{"completions", reqcommon.PathCompletions, reqcommon.FieldPrompt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"` + tc.field + `":[` + strings.Repeat("1,", 262143) + "1]}")
+			body, err := reqcommon.DecodeRequestBodyWithTokenIDs(raw, map[string]struct{}{tc.field: {}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			step, err := NewRenderStep(nil, map[string]any{"max_total_tokens": 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &pipeline.RequestContext{OriginalPath: tc.path, Body: body}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			err = step.Execute(t.Context(), req)
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, pipeline.ErrBadRequest) {
+				t.Fatalf("error = %v", err)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; n > 512<<10 {
+				t.Fatalf("over-limit request allocated %d bytes, want less than the 1 MiB ID slice", n)
+			}
+		})
 	}
 }
