@@ -86,8 +86,8 @@ func TestProduce_CapturesEncoderCacheSizes(t *testing.T) {
 	plCtx, err := pl.getPredictedLatencyContextForRequest(request)
 	require.NoError(t, err)
 	assert.Equal(t, 2, plCtx.encoderInputSize)
-	assert.Equal(t, 1, plCtx.encoderMatchedSizeForEndpoints["pod-matched"])
-	assert.Equal(t, 0, plCtx.encoderMatchedSizeForEndpoints["pod-unmatched"])
+	assert.Equal(t, 1, plCtx.encoderMatchedSizeForEndpoints["default/pod-matched"])
+	assert.Equal(t, 0, plCtx.encoderMatchedSizeForEndpoints["default/pod-unmatched"])
 }
 
 // TestProduce_ClampsInconsistentEncoderMatchData verifies that match data
@@ -111,7 +111,7 @@ func TestProduce_ClampsInconsistentEncoderMatchData(t *testing.T) {
 	plCtx, err := pl.getPredictedLatencyContextForRequest(request)
 	require.NoError(t, err)
 	assert.Equal(t, 1, plCtx.encoderInputSize)
-	assert.Equal(t, 1, plCtx.encoderMatchedSizeForEndpoints["pod-a"])
+	assert.Equal(t, 1, plCtx.encoderMatchedSizeForEndpoints["default/pod-a"])
 }
 
 // TestProduce_EncoderCacheFeatureDisabledIgnoresMatchData is the negative
@@ -507,8 +507,8 @@ func TestProduce_SkipsPredictionsForNeverScrapedEndpoints(t *testing.T) {
 
 	plCtx, err := pl.getPredictedLatencyContextForRequest(request)
 	require.NoError(t, err)
-	assert.Contains(t, plCtx.predictionsForScheduling, "pod-scraped")
-	assert.NotContains(t, plCtx.predictionsForScheduling, "pod-never-scraped")
+	assert.Contains(t, plCtx.predictionsForScheduling, "default/pod-scraped")
+	assert.NotContains(t, plCtx.predictionsForScheduling, "default/pod-never-scraped")
 }
 
 // TestProduce_SkipsPredictorWhenNoEndpointIsScraped verifies that Produce does

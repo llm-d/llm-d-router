@@ -66,7 +66,7 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 		logger.V(logutil.TRACE).Info("Candidate pod for scheduling", "endpoint", endpoint.GetMetadata().String(), "metrics", endpoint.GetMetrics().String())
 
 		// Get prefix cache score for the pod
-		prefixCacheScore := predictedLatencyCtx.prefixCacheScoresForEndpoints[endpoint.GetMetadata().ID.Name]
+		prefixCacheScore := predictedLatencyCtx.prefixCacheScoresForEndpoints[endpoint.GetMetadata().ID.String()]
 
 		logger.V(logutil.DEBUG).Info("Prefix cache score for pod", "pod", endpoint.GetMetadata().String(), "prefixCacheScore", prefixCacheScore)
 
@@ -76,7 +76,7 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 		generatedTokenCounts[i] = 1
 		prefixCacheScores[i] = prefixCacheScore
 		encoderInputSizes[i] = predictedLatencyCtx.encoderInputSize
-		encoderMatchedSizes[i] = predictedLatencyCtx.encoderMatchedSizeForEndpoints[endpoint.GetMetadata().ID.Name]
+		encoderMatchedSizes[i] = predictedLatencyCtx.encoderMatchedSizeForEndpoints[endpoint.GetMetadata().ID.String()]
 
 		// Reuse the in-flight load captured for this endpoint earlier in Produce,
 		// so the prediction features are identical to the dispatch-time training
@@ -160,7 +160,7 @@ func (pl *PredictedLatency) updateRequestContextWithPredictions(predictedLatency
 	predMap := make(map[string]endpointPredictionResult, len(predictions))
 	for _, pred := range predictions {
 		if pred.Endpoint != nil && pred.Endpoint.GetMetadata() != nil {
-			name := pred.Endpoint.GetMetadata().ID.Name
+			name := pred.Endpoint.GetMetadata().ID.String()
 			pred.Endpoint = nil
 			predMap[name] = pred
 		}
