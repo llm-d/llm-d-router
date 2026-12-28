@@ -283,10 +283,9 @@ func (p *weightedFairShare) Pick(
 }
 
 type pendingEstimate struct {
-	key flowcontrol.FlowKey
-	// cost is the whole estimate; promptCost is its part for the request and its prompt.
-	cost, promptCost float64
-	charged          time.Time
+	key     flowcontrol.FlowKey
+	cost    float64
+	charged time.Time
 }
 
 // chargeEstimate charges the estimated cost of the picked queue's head request to its flow. The
@@ -300,41 +299,65 @@ func (p *weightedFairShare) chargeEstimate(queue flowcontrol.FlowQueueAccessor, 
 	if req == nil || req.RequestID == "" {
 		return
 	}
-	promptTokens := 0
-	if req.Body != nil {
-		promptTokens = req.Body.TokenizedRequest.TokenCount()
-	}
-	if promptTokens == 0 && req.RequestSizeBytes > 0 {
-		promptTokens = max(req.RequestSizeBytes/fwkrequest.BytesPerToken, 1)
-	}
 	key := queue.FlowKey()
 	st := p.stateFor(key)
-	promptCost := p.cfg.CostPerRequest + p.cfg.CostPerInputToken*float64(promptTokens)
-	cost := promptCost + p.cfg.CostPerOutputToken*st.meanOutput()
-	if _, loaded := p.pending.LoadOrStore(req.RequestID, pendingEstimate{key: key, cost: cost, promptCost: promptCost, charged: now}); loaded {
+	cost := p.cfg.CostPerRequest +
+		p.cfg.CostPerInputToken*float64(promptTokensOf(req)) +
+		p.cfg.CostPerOutputToken*st.meanOutput()
+	if _, loaded := p.pending.LoadOrStore(req.RequestID, pendingEstimate{key: key, cost: cost, charged: now}); loaded {
 		return
 	}
 	setFlowGauge(p.vserviceGauge, key, st.charge(cost/p.weightFor(key), now))
 }
 
-// settleEstimate removes and returns the request's pending estimate. It is zero if there is none.
-func (p *weightedFairShare) settleEstimate(requestID string) pendingEstimate {
-	if requestID == "" {
-		return pendingEstimate{}
+// promptTokensOf returns the request's tokenized prompt length, or an estimate from its size.
+func promptTokensOf(req *fwksched.InferenceRequest) int {
+	if req.Body != nil {
+		if n := req.Body.TokenizedRequest.TokenCount(); n > 0 {
+			return n
+		}
 	}
-	v, _ := p.pending.LoadAndDelete(requestID)
-	e, _ := v.(pendingEstimate)
-	return e
+	if req.RequestSizeBytes > 0 {
+		return max(req.RequestSizeBytes/fwkrequest.BytesPerToken, 1)
+	}
+	return 0
 }
 
-// cutShort reports whether the stream ended before the model server finished it. Its token counts
-// then cover only what was sent before the cut.
-func cutShort(cause fwkrh.TerminationCause) bool {
-	switch cause {
-	case "", fwkrh.TerminationCauseNatural, fwkrh.TerminationCauseAnswered:
+// settleEstimate removes the request's pending estimate and returns its cost, or zero.
+func (p *weightedFairShare) settleEstimate(requestID string) float64 {
+	if requestID == "" {
+		return 0
+	}
+	v, ok := p.pending.LoadAndDelete(requestID)
+	if !ok {
+		return 0
+	}
+	if e, ok := v.(pendingEstimate); ok {
+		return e.cost
+	}
+	return 0
+}
+
+// finished reports whether the response is complete, so that its token counts describe the whole
+// request. The EPP's own answers have no output to count.
+func finished(response *fwkrh.Response) bool {
+	return response.TerminationCause == "" || response.TerminationCause == fwkrh.TerminationCauseNatural
+}
+
+// cutWithPrompt reports whether the stream was cut after its prompt went to a model server that did
+// not refuse it. TerminationCauseError also covers requests that failed in the EPP before they were
+// forwarded, so it counts only once response headers arrived.
+func cutWithPrompt(response *fwkrh.Response) bool {
+	if response.IsErrorResponse() {
 		return false
 	}
-	return true
+	switch response.TerminationCause {
+	case fwkrh.TerminationCauseClientDisconnect, fwkrh.TerminationCauseEvicted, fwkrh.TerminationCauseNotObserved:
+		return true
+	case fwkrh.TerminationCauseError:
+		return len(response.Headers) > 0
+	}
+	return false
 }
 
 // maybeExpireEstimates refunds estimates older than estimateTTL, at most once per quarter TTL.
@@ -375,19 +398,18 @@ func (p *weightedFairShare) ResponseBody(
 		return
 	}
 	promptTokens, completionTokens := response.ChargedTokens(request.Body, request.RequestSizeBytes)
+	if p.cfg.ChargeEstimateAtDispatch && promptTokens == 0 && cutWithPrompt(response) {
+		promptTokens = promptTokensOf(request)
+	}
 	cost := p.cfg.CostPerRequest +
 		p.cfg.CostPerInputToken*float64(promptTokens) +
 		p.cfg.CostPerOutputToken*float64(completionTokens)
 	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: request.Objectives.Priority}
 	if p.cfg.ChargeEstimateAtDispatch {
-		estimate := p.settleEstimate(request.RequestID)
-		if cutShort(response.TerminationCause) {
-			// The model server had the prompt, even if no output came back.
-			cost = max(cost, estimate.promptCost)
-		} else if response.TerminationCause != fwkrh.TerminationCauseAnswered && !response.IsErrorResponse() {
+		cost -= p.settleEstimate(request.RequestID)
+		if finished(response) && !response.IsErrorResponse() {
 			p.stateFor(key).recordOutput(completionTokens)
 		}
-		cost -= estimate.cost
 	}
 	if cost == 0 {
 		return

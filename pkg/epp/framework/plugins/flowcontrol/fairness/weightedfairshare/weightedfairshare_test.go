@@ -691,25 +691,60 @@ func TestEstimate_RepeatedPickChargesOnce(t *testing.T) {
 	assert.Equal(t, 100.0+2*priorOutputTokens, virtualService(p, "alpha"))
 }
 
-// A request cut before any output keeps the charge for its prompt; one that ended normally or was
-// answered by the EPP does not.
+// A request cut before any output is charged its prompt, unless no model server took it.
 func TestEstimate_CutRequestPaysItsPrompt(t *testing.T) {
-	for cause, want := range map[fwkrh.TerminationCause]float64{
-		fwkrh.TerminationCauseClientDisconnect: 6000,
-		fwkrh.TerminationCauseEvicted:          6000,
-		fwkrh.TerminationCauseError:            6000,
-		fwkrh.TerminationCauseNatural:          0,
-		fwkrh.TerminationCauseAnswered:         0,
-		"":                                     0,
-	} {
-		t.Run(string(cause), func(t *testing.T) {
+	ok := map[string]string{":status": "200"}
+	tests := map[string]struct {
+		cause   fwkrh.TerminationCause
+		headers map[string]string
+		expired bool
+		want    float64
+	}{
+		"disconnect":                     {cause: fwkrh.TerminationCauseClientDisconnect, want: 6000},
+		"disconnect after the TTL":       {cause: fwkrh.TerminationCauseClientDisconnect, expired: true, want: 6000},
+		"disconnect from an error":       {cause: fwkrh.TerminationCauseClientDisconnect, headers: map[string]string{":status": "503"}},
+		"evicted":                        {cause: fwkrh.TerminationCauseEvicted, want: 6000},
+		"not observed":                   {cause: fwkrh.TerminationCauseNotObserved, want: 6000},
+		"error after headers":            {cause: fwkrh.TerminationCauseError, headers: ok, want: 6000},
+		"error before headers":           {cause: fwkrh.TerminationCauseError},
+		"error with a refusal":           {cause: fwkrh.TerminationCauseError, headers: map[string]string{":status": "429"}},
+		"error with a gRPC refusal":      {cause: fwkrh.TerminationCauseError, headers: map[string]string{":status": "200", "grpc-status": "8"}},
+		"natural end without any output": {cause: fwkrh.TerminationCauseNatural, headers: ok},
+		"answered by the EPP":            {cause: fwkrh.TerminationCauseAnswered},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			p := newPolicy(t, estimateParams)
-			_, err := p.Pick(context.Background(), band(requestQueue("alpha", "r1", 6000, time.Now())))
+			now := time.Now()
+			_, err := p.Pick(context.Background(), band(requestQueue("alpha", "r1", 6000, now)))
 			require.NoError(t, err)
-			endRequest(p, "r1", cause, 0, 0)
-			assert.Equal(t, want, virtualService(p, "alpha"))
+			if tc.expired {
+				p.maybeExpireEstimates(now.Add(61 * time.Second))
+				require.Zero(t, virtualService(p, "alpha"))
+			}
+			req := &fwksched.InferenceRequest{FairnessID: "alpha", RequestID: "r1", RequestSizeBytes: 6000 * fwkrequest.BytesPerToken}
+			p.ResponseBody(context.Background(), req, &fwkrh.Response{EndOfStream: true, TerminationCause: tc.cause, Headers: tc.headers}, nil)
+			assert.Equal(t, tc.want, virtualService(p, "alpha"))
 		})
 	}
+}
+
+// Without the option a cut request that reported nothing is still charged nothing.
+func TestCutRequest_OptionOff(t *testing.T) {
+	p := newPolicy(t, `{}`)
+	req := &fwksched.InferenceRequest{FairnessID: "alpha", RequestID: "r1", Body: tokenizedBody(6000)}
+	p.ResponseBody(context.Background(), req, &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect}, nil)
+	assert.Zero(t, virtualService(p, "alpha"))
+}
+
+// The tokenized prompt, known only after dispatch, replaces the size-based estimate at a cut.
+func TestEstimate_CutRequestUsesTokenizedPrompt(t *testing.T) {
+	p := newPolicy(t, estimateParams)
+	_, err := p.Pick(context.Background(), band(requestQueue("alpha", "r1", 350000, time.Now())))
+	require.NoError(t, err)
+	req := &fwksched.InferenceRequest{FairnessID: "alpha", RequestID: "r1", RequestSizeBytes: 1400000, Body: tokenizedBody(1000)}
+	p.ResponseBody(context.Background(), req, &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect}, nil)
+	assert.Equal(t, 1000.0, virtualService(p, "alpha"))
 }
 
 // A cut request that reported more than its prompt pays what it reported, once.
@@ -723,14 +758,21 @@ func TestEstimate_CutRequestWithOutput(t *testing.T) {
 
 // Requests without a finished answer say nothing about how long the flow's answers are.
 func TestEstimate_MeanIgnoresUnfinishedRequests(t *testing.T) {
-	for _, cause := range []fwkrh.TerminationCause{
-		fwkrh.TerminationCauseClientDisconnect, fwkrh.TerminationCauseEvicted, fwkrh.TerminationCauseError, fwkrh.TerminationCauseAnswered,
-	} {
-		t.Run(string(cause), func(t *testing.T) {
+	tests := map[string]fwkrh.Response{
+		"disconnect":   {TerminationCause: fwkrh.TerminationCauseClientDisconnect},
+		"evicted":      {TerminationCause: fwkrh.TerminationCauseEvicted},
+		"error":        {TerminationCause: fwkrh.TerminationCauseError},
+		"answered":     {TerminationCause: fwkrh.TerminationCauseAnswered},
+		"not observed": {TerminationCause: fwkrh.TerminationCauseNotObserved},
+		"refused":      {TerminationCause: fwkrh.TerminationCauseNatural, Headers: map[string]string{":status": "429"}},
+	}
+	for name, resp := range tests {
+		t.Run(name, func(t *testing.T) {
 			p := newPolicy(t, estimateParams)
-			endRequest(p, "done", fwkrh.TerminationCauseNatural, 100, 50)
+			completeRequest(p, "done", 100, 50)
+			resp.EndOfStream = true
 			for range 4 {
-				endRequest(p, "unfinished", cause, 0, 0)
+				p.ResponseBody(context.Background(), &fwksched.InferenceRequest{FairnessID: "alpha", RequestID: "unfinished"}, &resp, nil)
 			}
 			before := virtualService(p, "alpha")
 			_, err := p.Pick(context.Background(), band(requestQueue("alpha", "r1", 100, time.Now())))
