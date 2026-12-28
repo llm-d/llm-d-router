@@ -22,14 +22,13 @@ import (
 	"k8s.io/client-go/util/workqueue"
 )
 
-// shardQueue is one worker's queue. maxDepth bounds it for live events only, so
-// resets and snapshots always go in.
+// shardQueue is one worker's queue. maxDepth bounds it for live events.
 type shardQueue struct {
 	workqueue.TypedRateLimitingInterface[*RawMessage]
 	maxDepth int
 	// mu guards rebuilding and the queueState of the shard's subscribers.
 	mu sync.Mutex
-	// rebuilding is the subscriber whose full-queue rebuild is under way.
+	// rebuilding is the subscriber that has the rebuild turn of a full queue.
 	rebuilding *zmqSubscriber
 }
 
@@ -126,7 +125,6 @@ func (q *shardQueue) Done(m *RawMessage) {
 	q.TypedRateLimitingInterface.Done(m)
 }
 
-// beginRebuild gives z the shard's rebuild turn unless a subscriber holds it.
 func (q *shardQueue) beginRebuild(z *zmqSubscriber) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()

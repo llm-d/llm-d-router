@@ -49,9 +49,6 @@ const (
 	defaultPodSelector           = ""
 	defaultMaxConcurrentReplays  = 8
 	defaultMaxQueueDepth         = 16384
-
-	dropReasonQueueFull  = "queue_full"
-	dropReasonSuperseded = "superseded"
 )
 
 // normalizeDeviceTier lowercases an event's device tier and defaults an empty
@@ -652,7 +649,6 @@ func (p *Pool) offerLive(task *RawMessage, supersede bool) (accepted bool, super
 	return accepted, superseded
 }
 
-// addSnapshot queues a snapshot on z's shard. See shardQueue.addSnapshot.
 func (p *Pool) addSnapshot(z *zmqSubscriber, msgs []*RawMessage) (superseded int) {
 	if p.recorder != nil {
 		for _, m := range msgs {

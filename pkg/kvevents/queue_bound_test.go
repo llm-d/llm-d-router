@@ -190,10 +190,7 @@ func (p *boundedPool) addVLLMPod(t *testing.T, name string) (*boundedPod, *snaps
 // the pod's own topic, and the pod loads an empty snapshot on connect.
 func (p *boundedPool) addSGLangPod(t *testing.T, name string) (*boundedPod, *chunkedSnapshotServer) {
 	t.Helper()
-	server, endpoint := startChunkedSnapshotServer(t, p.ctx)
-	server.mu.Lock()
-	server.topic, server.cursor = "kv@"+name+":8000@TestModel", -1
-	server.mu.Unlock()
+	server, endpoint := p.startSGLangServer(t, name)
 	pod := p.addPod(t, name, endpoint, func(t *testing.T, hash uint64) []byte {
 		t.Helper()
 		return identified(t, buildSGLangStoredPayload(t, hash), 0)
@@ -202,6 +199,15 @@ func (p *boundedPool) addSGLangPod(t *testing.T, name string) (*boundedPod, *chu
 	require.Eventually(t, func() bool { return p.consumer.resetCount(pod.endpoint) == 2 },
 		5*time.Second, 5*time.Millisecond, "the pod must load a snapshot on connect")
 	return pod, server
+}
+
+func (p *boundedPool) startSGLangServer(t *testing.T, name string) (*chunkedSnapshotServer, string) {
+	t.Helper()
+	server, endpoint := startChunkedSnapshotServer(t, p.ctx)
+	server.mu.Lock()
+	server.topic, server.cursor = "kv@"+name+":8000@TestModel", -1
+	server.mu.Unlock()
+	return server, endpoint
 }
 
 // setBlock makes the server answer with the cursor and a snapshot of one block.
@@ -591,14 +597,10 @@ func TestQueueBound_PodWaitsForTheTurnAfterAFailedSnapshot(t *testing.T) {
 	b.requireHeld(t, 105)
 }
 
-// b joins mid-stream while a has the turn. It lost no event yet, so it does not
-// wait, but its request fails and the queue refuses its event.
-func TestQueueBound_PodWaitsForTheTurnAfterARefusalWithoutABase(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2,
-		kvevents.ReplayTimersForTest{Cooldown: time.Nanosecond})
+func TestQueueBound_PodThatJoinsMidStreamWaitsForTheTurn(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
 	a, serverA := p.addVLLMPod(t, "10.0.0.1")
 	b, serverB := p.addVLLMPod(t, "10.0.0.2")
-	serverB.set(unavailableCut)
 	a.store(t, 0)
 	a.requireHeld(t, 100)
 
@@ -607,13 +609,76 @@ func TestQueueBound_PodWaitsForTheTurnAfterARefusalWithoutABase(t *testing.T) {
 	b.requireRefused(t, 1)
 	b.store(t, 2)
 	b.requireRefused(t, 2)
-	assert.Equal(t, int32(1), serverB.requests.Load(), "the shard's turn is taken")
+	assert.Equal(t, int32(0), serverB.requests.Load(), "the shard's turn is taken")
 
 	release()
 	a.requireHeld(t, 104)
 	serverB.set(3, buildDistinctBlockStoredPayload(t, 103))
 	b.store(t, 3)
 	b.requireHeld(t, 103)
+}
+
+// The queue has not refused an event of b when b's stream shows the gap.
+func TestQueueBound_GapOnAFullQueueWaitsForTheTurn(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	a, serverA := p.addVLLMPod(t, "10.0.0.1")
+	b, serverB := p.addVLLMPod(t, "10.0.0.2")
+	b.store(t, 0)
+	b.requireHeld(t, 100)
+	a.store(t, 0)
+	a.requireHeld(t, 100)
+
+	release := takeTurn(t, a, serverA)
+	b.store(t, 5, 6)
+	b.requireRefused(t, 2)
+	assert.Equal(t, 0, b.dropped("replay_cooldown"))
+	assert.Equal(t, int32(0), serverB.requests.Load(), "the shard's turn is taken")
+
+	release()
+	a.requireHeld(t, 104)
+	serverB.set(7, buildDistinctBlockStoredPayload(t, 107))
+	b.store(t, 7)
+	b.requireHeld(t, 107)
+	assert.Equal(t, int32(1), serverB.requests.Load())
+}
+
+// b connects while a has the turn, and its engine is idle.
+func TestQueueBound_PodThatConnectsWaitsForTheTurn(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, fastCursorPoll)
+	a, serverA := p.addSGLangPod(t, "10.0.0.1")
+	release := a.storeAndStall(t, 0)
+	serverA.setBlock(t, 3, 103)
+	a.store(t, 1, 2, 3)
+	require.Eventually(t, func() bool { return serverA.requests.Load() == 2 }, 5*time.Second, 5*time.Millisecond)
+
+	serverB, endpointB := p.startSGLangServer(t, "10.0.0.2")
+	serverB.setBlock(t, 0, 100)
+	b := p.addPod(t, "10.0.0.2", endpointB, nil)
+	serverB.requirePolls(t, 4)
+	assert.Equal(t, int32(0), serverB.requests.Load(), "the shard's turn is taken")
+
+	release()
+	a.requireHeld(t, 103)
+	b.requireHeld(t, 100)
+	assert.Equal(t, int32(1), serverB.requests.Load())
+}
+
+func TestQueueBound_GapBehindAQueuedSnapshotIsNotACooldownDrop(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.ReplayTimersForTest{})
+	pod, server := p.addVLLMPod(t, "10.0.0.1")
+	pod.store(t, 0)
+	pod.requireHeld(t, 100)
+
+	release := pod.storeAndStall(t, 1)
+	server.set(5, buildDistinctBlockStoredPayload(t, 105))
+	pod.store(t, 5)
+	requireRequests(t, server, 1)
+	pod.store(t, 8)
+	require.Eventually(t, func() bool { return pod.dropped("snapshot_queued") == 1 },
+		5*time.Second, 5*time.Millisecond, "the queued snapshot must hold off the next one")
+	assert.Equal(t, 0, pod.dropped("replay_cooldown")+pod.dropped("queue_full"))
+	release()
+	pod.requireHeld(t, 105)
 }
 
 // A resync that ran at once would queue a snapshot ahead of b's turn.
@@ -643,6 +708,53 @@ func TestQueueBound_ResyncWaitsForTheRebuild(t *testing.T) {
 	b.store(t, 4)
 	b.requireHeld(t, 103, 104)
 	assert.Equal(t, int32(1), serverB.requests.Load())
+}
+
+// The queue has not refused an event of b when b sees the resync.
+func TestQueueBound_ResyncWaitsWhileTheQueueIsFull(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	a, serverA := p.addVLLMPod(t, "10.0.0.1")
+	b, serverB := p.addVLLMPod(t, "10.0.0.2")
+	b.store(t, 0)
+	b.requireHeld(t, 100)
+	a.store(t, 0)
+	a.requireHeld(t, 100)
+
+	release := takeTurn(t, a, serverA)
+	p.manager.RequestResync(b.endpoint)
+	b.store(t, 1)
+	b.requireRefused(t, 1)
+	assert.Equal(t, int32(0), serverB.requests.Load(), "the queue is full")
+
+	release()
+	a.requireHeld(t, 104)
+	serverB.set(2, buildDistinctBlockStoredPayload(t, 102))
+	b.store(t, 2)
+	b.requireHeld(t, 102)
+	assert.Equal(t, int32(1), serverB.requests.Load())
+}
+
+// The new process loses an event of its own while its snapshot cools down.
+func TestQueueBound_RestartForgetsTheRefusedEvents(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	pod, server := p.addVLLMPod(t, "10.0.0.1")
+	server.set(unavailableCut)
+	pod.store(t, 0)
+	pod.requireHeld(t, 100)
+	release := pod.storeAndStall(t, 1)
+	pod.store(t, 2, 3, 4)
+	requireRequests(t, server, 1)
+	release()
+	pod.requireHeld(t, 100, 101)
+
+	pod.send(t, 0, buildDistinctBlockStoredPayload(t, 200))
+	requireRequests(t, server, 2)
+	pod.requireHeld(t, 200)
+	refused := pod.dropped("queue_full")
+	pod.store(t, 5)
+	require.Eventually(t, func() bool { return pod.dropped("replay_cooldown") == 1 },
+		5*time.Second, 5*time.Millisecond, "the queue refused no event of the new process")
+	assert.Equal(t, refused, pod.dropped("queue_full"))
 }
 
 func TestQueueBound_RestartDoesNotWaitForTheTurn(t *testing.T) {
@@ -676,11 +788,21 @@ func TestQueueBound_RebuiltPodDoesNotWaitAfterAGap(t *testing.T) {
 	takeTurn(t, b, serverB)()
 	b.requireHeld(t, 104)
 
-	release := takeTurn(t, a, serverA)
+	releaseEvent := takeTurn(t, a, serverA)
+	// The worker takes the reset and then the batch of a's snapshot, which leaves
+	// the queue empty while a still has the turn.
+	releaseReset := p.stall(t)
+	entered := p.consumer.enteredCount()
+	releaseEvent()
+	require.Eventually(t, func() bool { return p.consumer.enteredCount() > entered }, 5*time.Second, 5*time.Millisecond)
+	releaseBatch := p.stall(t)
+	releaseReset()
+	require.Eventually(t, func() bool { return p.consumer.enteredCount() > entered+1 }, 5*time.Second, 5*time.Millisecond)
+
 	serverB.set(6, buildDistinctBlockStoredPayload(t, 106))
 	b.store(t, 6)
 	requireRequests(t, serverB, 2)
-	release()
+	releaseBatch()
 	a.requireHeld(t, 104)
 	b.requireHeld(t, 106)
 }

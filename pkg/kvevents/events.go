@@ -98,7 +98,7 @@ type RawMessage struct {
 	resync bool
 	// replayed marks batches delivered from a snapshot rebuild.
 	replayed bool
-	// live marks an event from the live stream, the only kind MaxQueueDepth refuses.
+	// live marks an event from the live stream.
 	live bool
 	// owner is the subscriber whose queueState tracks the message, nil for a
 	// message the worker always applies.

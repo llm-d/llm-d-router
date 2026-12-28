@@ -40,6 +40,11 @@ const (
 	snapshotTimeout           = 30 * time.Second
 	publisherIDSize           = 16
 	defaultCursorPollInterval = 5 * time.Second
+
+	dropReasonQueueFull      = "queue_full"
+	dropReasonReplayCooldown = "replay_cooldown"
+	dropReasonSnapshotQueued = "snapshot_queued"
+	dropReasonSuperseded     = "superseded"
 )
 
 // replayTimers configures the snapshot cooldown, the cursor poll and the wait
@@ -127,7 +132,7 @@ type zmqSubscriber struct {
 	// queued is guarded by the shard's lock.
 	queued queueState
 	// queueDropped is set when a full queue refused a frame, until a snapshot
-	// that covers it is queued.
+	// that covers it is queued or the engine restarts.
 	queueDropped bool
 }
 
@@ -438,11 +443,15 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 	}
 }
 
-// countDropped counts a frame dropped until a snapshot can load.
 func (z *zmqSubscriber) countDropped() {
-	reason := "replay_cooldown"
-	if z.queueDropped {
-		reason = dropReasonQueueFull
+	// Without another cause, a different pod has the turn of a full queue.
+	reason := dropReasonQueueFull
+	switch {
+	case z.queueDropped:
+	case z.snapshotQueued():
+		reason = dropReasonSnapshotQueued
+	case z.coolingDown():
+		reason = dropReasonReplayCooldown
 	}
 	metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
 }
@@ -496,15 +505,16 @@ func (z *zmqSubscriber) mayRebuild(reason rebuildReason) bool {
 	if !z.canAttemptReplay() {
 		return false
 	}
+	full := z.queueDropped || (z.shard != nil && z.shard.Len() >= z.shard.maxDepth)
 	if reason == rebuildResync {
 		// A consumer that keeps failing rebuilds the endpoint at most once per
 		// cooldown. The rebuild after a full queue covers these consumers too.
-		return !z.queueDropped &&
+		return !full &&
 			(z.lastResync.IsZero() || time.Since(z.lastResync) >= z.replayTimers.Cooldown)
 	}
-	// Pods that lost events to a full queue take turns, so that their snapshots do
-	// not fill it again. The others do not wait.
-	return !z.queueDropped || z.shard == nil || z.shard.beginRebuild(z)
+	// While the queue is full, and for a pod that lost events to it, rebuilds take
+	// turns, so that the snapshots do not pile up in the queue.
+	return !full || z.shard == nil || z.shard.beginRebuild(z)
 }
 
 // supersedesOnFull reports whether a refused event drops the pod's queued live
@@ -608,10 +618,12 @@ func (z *zmqSubscriber) enqueue(msg *RawMessage) {
 	z.pool.AddTask(msg)
 }
 
-// resetForSource resets every consumer of the endpoint. A pending resync is
-// dropped: the reset consumers rebuild with the others.
+// resetForSource resets every consumer of the endpoint after a restart. A pending
+// resync is dropped: the reset consumers rebuild with the others. Events that a
+// full queue refused belong to the previous process.
 func (z *zmqSubscriber) resetForSource(topic string) {
 	z.resync.Store(false)
+	z.queueDropped = false
 	z.enqueue(&RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true})
 }
 
@@ -653,13 +665,18 @@ func (z *zmqSubscriber) retire(resetSource bool) {
 	}
 }
 
+// canAttemptReplay reports whether a snapshot can load. One requested while another
+// is queued would only wait behind it.
 func (z *zmqSubscriber) canAttemptReplay() bool {
-	if z.shard != nil && z.shard.snapshotQueued(z) {
-		// Another one would only wait behind it.
-		return false
-	}
-	return !z.snapshotsFailed() &&
-		(z.lastReplayFailure.IsZero() || time.Since(z.lastReplayFailure) >= z.replayTimers.Cooldown)
+	return !z.snapshotQueued() && !z.snapshotsFailed() && !z.coolingDown()
+}
+
+func (z *zmqSubscriber) snapshotQueued() bool {
+	return z.shard != nil && z.shard.snapshotQueued(z)
+}
+
+func (z *zmqSubscriber) coolingDown() bool {
+	return !z.lastReplayFailure.IsZero() && time.Since(z.lastReplayFailure) < z.replayTimers.Cooldown
 }
 
 // snapshotsFailed reports whether the live stream's publisher answered with
