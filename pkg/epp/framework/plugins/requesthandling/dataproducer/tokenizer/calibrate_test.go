@@ -423,7 +423,10 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 			body: fwkrequest.InferenceRequestBody{
 				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
 					{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: longText}}}},
-					{Role: "assistant", ToolCalls: []any{map[string]any{"function": map[string]any{"name": "search", "arguments": `{"q":"go"}`}}}},
+					{Role: "assistant", ToolCalls: []json.RawMessage{
+						json.RawMessage(`{"function":{"name":"search","arguments":"{\"q\":\"go\"}"}}`),
+						json.RawMessage(`{"function":{"name":"ping","arguments":null}}`),
+					}},
 				}),
 			},
 		},
@@ -601,6 +604,30 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 					{Type: reqcommon.PartTypeText, Text: longText},
 					{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: "https://example.com/a.png"}},
 				}}}}),
+			},
+		},
+		{
+			name: "chat_with_non_object_tool_call",
+			body: fwkrequest.InferenceRequestBody{
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+					{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ToolCalls: []json.RawMessage{json.RawMessage(`"bad"`)}},
+				}),
+			},
+		},
+		{
+			name: "chat_with_missing_function_tool_call",
+			body: fwkrequest.InferenceRequestBody{
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+					{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ToolCalls: []json.RawMessage{json.RawMessage(`{"id":"call_1"}`)}},
+				}),
+			},
+		},
+		{
+			name: "chat_with_array_tool_call_arguments",
+			body: fwkrequest.InferenceRequestBody{
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+					{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ToolCalls: []json.RawMessage{json.RawMessage(`{"function":{"name":"f","arguments":[1]}}`)}},
+				}),
 			},
 		},
 		{

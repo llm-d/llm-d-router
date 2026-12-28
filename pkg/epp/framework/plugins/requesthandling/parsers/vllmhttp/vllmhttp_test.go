@@ -110,53 +110,35 @@ func BenchmarkVllmHTTPParser_ParseRequestFallback1M(b *testing.B) {
 	}
 }
 
-// TestDecodeGenerateRequestMatchesTypedDecode compares the one-scan decode with
-// the typed decode of the whole body, whose result and errors it has to keep.
-func TestDecodeGenerateRequestMatchesTypedDecode(t *testing.T) {
-	const features = `{"mm_hashes":{"image":["h"]},"mm_placeholders":{"image":[{"offset":1,"length":2}]}}`
-	for _, body := range []string{
-		`{"token_ids":[1,2,3],"model":"m","cache_salt":"s","features":` + features + `,"sampling_params":{"max_tokens":7}}`,
-		` { "token_ids" : [ 1 , 2 ] , "stream" : true } `,
-		`{"token_ids":[1.0,2e0,-0]}`,
-		`{"token_ids":["1",2]}`,
-		`{"token_ids":[-1]}`,
-		`{"token_ids":[1.5]}`,
-		`{"token_ids":[4294967296]}`,
-		`{"token_ids":[[1,2]]}`,
-		`{"token_ids":[]}`,
-		`{"token_ids":null}`,
-		`{"token_ids":"1"}`,
-		`{"Token_ids":[1]}`,
-		`{"token_\u0069ds":[1]}`,
-		`{"token_ids":[1],"token_ids":[2]}`,
-		`{"token_ids":[1],"cache_salt":null,"features":null}`,
-		`{"token_ids":[1],"cache_salt":5}`,
-		`{"token_ids":[1],"cache_salt":["s"]}`,
-		`{"token_ids":[1],"features":{}}`,
-		`{"token_ids":[1],"features":[]}`,
-		`{"token_ids":[1],"features":"f"}`,
-		`{"token_ids":[1],"features":{"mm_hashes":[]}}`,
-		`{"token_ids":[1],"temperature":1e999}`,
-		`{"token_ids":[1]} x`,
-		`{"token_ids":[1],}`,
-		`{"token_ids":[1`,
-		`[1]`,
-		`{}`,
-		``,
+// Every accepted form of a body has to give what the typed decode of the whole
+// body gives, and a payload that marshals back to the body.
+func TestVllmHTTPParser_ParseRequest_GenerateForms(t *testing.T) {
+	parser := NewVllmHTTPParser()
+	headers := map[string]string{":path": "/inference/v1/generate"}
+	for name, body := range map[string]string{
+		"all_fields": `{"token_ids":[1,2,3],"model":"m","cache_salt":"s","sampling_params":{"max_tokens":7},` +
+			`"features":{"mm_hashes":{"image":["h"]},"mm_placeholders":{"image":[{"offset":1,"length":2}]}}}`,
+		"whitespace":            ` { "token_ids" : [ 1 , 2 ] , "stream" : true } `,
+		"other_number_forms":    `{"token_ids":[1.0,2e0,-0]}`,
+		"escaped_key":           `{"token_\u0069ds":[1]}`,
+		"repeated_key":          `{"token_ids":[1],"token_ids":[2]}`,
+		"null_fields":           `{"token_ids":[1],"cache_salt":null,"features":null}`,
+		"empty_features":        `{"token_ids":[1],"features":{}}`,
+		"number_beyond_float64": `{"token_ids":[1],"temperature":1e999}`,
 	} {
-		t.Run(body, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			var want fwkrequest.GenerateRequest
-			wantErr := fwkrequest.UnmarshalExactCase([]byte(body), &want)
-			got, payload, err := decodeGenerateRequest([]byte(body))
-			if (err != nil) != (wantErr != nil) {
-				t.Fatalf("decodeGenerateRequest() error = %v, typed decode error = %v", err, wantErr)
+			if err := fwkrequest.UnmarshalExactCase([]byte(body), &want); err != nil {
+				t.Fatal(err)
 			}
+			got, err := parser.ParseRequest(t.Context(), []byte(body), headers)
 			if err != nil {
-				return
+				t.Fatalf("ParseRequest() error = %v", err)
 			}
-			if diff := cmp.Diff(&want, got); diff != "" {
-				t.Errorf("decodeGenerateRequest() mismatch (-typed +got):\n%s", diff)
+			if diff := cmp.Diff(&want, got.Body.Generate); diff != "" {
+				t.Errorf("Generate mismatch (-typed +got):\n%s", diff)
 			}
+			payload := got.Body.Payload.(fwkrequest.PayloadMap)
 			if _, isRaw := payload["sampling_params"].(json.RawMessage); isRaw {
 				t.Error("sampling_params is raw JSON, want a map")
 			}
@@ -465,6 +447,86 @@ func TestVllmHTTPParser_ParseRequest_GenerateErrorPaths(t *testing.T) {
 			name:        "only_case_variant_Token_Ids",
 			body:        `{"Token_Ids":[1,2,3]}`,
 			errContains: "must have non-empty token_ids field",
+		},
+		{
+			name:        "string_token_id",
+			body:        `{"token_ids":["1",2]}`,
+			errContains: "token id at index 0: expected number, got string",
+		},
+		{
+			name:        "fractional_token_id",
+			body:        `{"token_ids":[1.5]}`,
+			errContains: "token id at index 0: expected non-negative integer, got 1.5",
+		},
+		{
+			name:        "token_id_above_uint32",
+			body:        `{"token_ids":[4294967296]}`,
+			errContains: "above the uint32 range",
+		},
+		{
+			name:        "nested_token_ids",
+			body:        `{"token_ids":[[1,2]]}`,
+			errContains: "token id at index 0: expected number",
+		},
+		{
+			name:        "null_token_ids",
+			body:        `{"token_ids":null}`,
+			errContains: "must have non-empty token_ids field",
+		},
+		{
+			name:        "token_ids_is_a_string",
+			body:        `{"token_ids":"1"}`,
+			errContains: "cannot unmarshal string",
+		},
+		{
+			name:        "no_token_ids",
+			body:        `{}`,
+			errContains: "must have non-empty token_ids field",
+		},
+		{
+			name:        "cache_salt_is_a_number",
+			body:        `{"token_ids":[1],"cache_salt":5}`,
+			errContains: "cannot unmarshal number into Go struct field .cache_salt",
+		},
+		{
+			name:        "cache_salt_is_an_array",
+			body:        `{"token_ids":[1],"cache_salt":["s"]}`,
+			errContains: "cannot unmarshal array into Go struct field .cache_salt",
+		},
+		{
+			name:        "features_is_an_array",
+			body:        `{"token_ids":[1],"features":[]}`,
+			errContains: "cannot unmarshal array into Go struct field .features",
+		},
+		{
+			name:        "features_is_a_string",
+			body:        `{"token_ids":[1],"features":"f"}`,
+			errContains: "cannot unmarshal string into Go struct field .features",
+		},
+		{
+			name:        "mm_hashes_is_an_array",
+			body:        `{"token_ids":[1],"features":{"mm_hashes":[]}}`,
+			errContains: "cannot unmarshal array into Go struct field .features.mm_hashes",
+		},
+		{
+			name:        "trailing_data",
+			body:        `{"token_ids":[1]} x`,
+			errContains: "unexpected trailing data",
+		},
+		{
+			name:        "trailing_comma",
+			body:        `{"token_ids":[1],}`,
+			errContains: "invalid character '}'",
+		},
+		{
+			name:        "truncated_body",
+			body:        `{"token_ids":[1`,
+			errContains: "unexpected EOF",
+		},
+		{
+			name:        "root_is_an_array",
+			body:        `[1]`,
+			errContains: "cannot unmarshal array",
 		},
 	}
 
