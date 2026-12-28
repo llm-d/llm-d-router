@@ -149,7 +149,17 @@ func (w *loadWindow) add(load int64, value float64) error {
 // whose mass falls beneath pruneBelow are released, which bounds memory to the
 // load range the workload still reaches.
 func (w *loadWindow) decay(factor float64) {
-	if factor <= 0 || factor >= 1 {
+	if factor < 0 || factor >= 1 {
+		return
+	}
+	if factor == 0 {
+		// Factor zero is full decay, for example an elapsed time long enough
+		// that 0.5^(elapsed/halfLife) underflows: every observation loses all
+		// its weight and every bucket is released. Reweight rejects zero, so the
+		// buckets are reset here.
+		for i := range w.buckets {
+			w.buckets[i] = loadBucket{}
+		}
 		return
 	}
 	for i := range w.buckets {

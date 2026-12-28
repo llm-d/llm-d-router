@@ -130,10 +130,19 @@ func TestLoadWindowDecayAndPrune(t *testing.T) {
 		before := window.buckets[window.indexOf(2)].mass
 
 		window.decay(1)
-		window.decay(0)
 		window.decay(-1)
 
 		assert.Equal(t, before, window.buckets[window.indexOf(2)].mass)
+	})
+
+	t.Run("a_zero_factor_releases_every_bucket", func(t *testing.T) {
+		window := newLoadWindow(geometricEdges(1, 8), 0.01)
+		require.NoError(t, window.add(2, 0.4))
+
+		window.decay(0)
+
+		assert.Zero(t, window.mass())
+		assert.Nil(t, window.buckets[window.indexOf(2)].sketch)
 	})
 }
 
@@ -233,7 +242,14 @@ func exactPercentiles(t *testing.T, reference map[int64][]float64, lo, hi int64)
 	}
 	require.NotEmpty(t, values)
 	sort.Float64s(values)
-	at := func(p float64) float64 { return values[int(p*float64(len(values)-1))] }
+	// Same nearest-rank definition as percentilesOf: the first value whose
+	// cumulative count reaches p * len, i.e. index ceil(p*n) - 1.
+	at := func(p float64) float64 {
+		index := int(math.Ceil(p*float64(len(values)))) - 1
+		index = max(index, 0)
+		index = min(index, len(values)-1)
+		return values[index]
+	}
 	return []float64{at(0.10), at(0.50), at(0.90), at(0.95)}
 }
 
