@@ -133,8 +133,9 @@ type zmqSubscriber struct {
 	shard *shardQueue
 	// queued is guarded by the shard's lock.
 	queued queueState
-	// queueDropped is set when a full queue refused a frame, until a snapshot
-	// that covers it is queued or the engine restarts.
+	// queueDropped is set when a frame is dropped because the queue is full: the
+	// queue refused it, or another pod had the rebuild turn. It is cleared when a
+	// snapshot is queued or the engine restarts.
 	queueDropped bool
 }
 
@@ -446,7 +447,6 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 }
 
 func (z *zmqSubscriber) countDropped() {
-	// Without another cause, a different pod has the turn of a full queue.
 	reason := dropReasonQueueFull
 	switch {
 	case z.queueDropped:
@@ -454,6 +454,10 @@ func (z *zmqSubscriber) countDropped() {
 		reason = dropReasonSnapshotQueued
 	case z.coolingDown():
 		reason = dropReasonReplayCooldown
+	default:
+		// A different pod has the turn of the full queue. This one still needs a turn
+		// once the queue has room, or all that wait would load at the same time.
+		z.queueDropped = true
 	}
 	metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
 }

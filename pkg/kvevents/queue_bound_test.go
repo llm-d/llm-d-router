@@ -663,6 +663,36 @@ func TestQueueBound_PodThatConnectsWaitsForTheTurn(t *testing.T) {
 	assert.Equal(t, int32(1), serverB.requests.Load())
 }
 
+// b and c both lose an event while the queue is full. Both publish again once it
+// has room.
+func TestQueueBound_GapsOnAFullQueueRebuildOneAtATime(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	a, serverA := p.addVLLMPod(t, "10.0.0.1")
+	b, serverB := p.addVLLMPod(t, "10.0.0.2")
+	c, serverC := p.addVLLMPod(t, "10.0.0.3")
+	for _, pod := range []*boundedPod{a, b, c} {
+		pod.store(t, 0)
+		pod.requireHeld(t, 100)
+	}
+
+	release := takeTurn(t, a, serverA)
+	b.store(t, 5)
+	b.requireRefused(t, 1)
+	c.store(t, 5)
+	c.requireRefused(t, 1)
+	release()
+	a.requireHeld(t, 104)
+
+	serverB.mu.Lock()
+	serverB.silent = true
+	serverB.mu.Unlock()
+	b.store(t, 6)
+	requireRequests(t, serverB, 1)
+	c.store(t, 6)
+	c.requireRefused(t, 2)
+	assert.Equal(t, int32(0), serverC.requests.Load(), "b has the shard's turn")
+}
+
 func TestQueueBound_GapBehindAQueuedSnapshotIsNotACooldownDrop(t *testing.T) {
 	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.ReplayTimersForTest{})
 	pod, server := p.addVLLMPod(t, "10.0.0.1")
