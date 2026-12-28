@@ -565,7 +565,7 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     if [ "$("${YQ}" '[.schedulingProfiles[].name] | join(",")' <<<"${epp_config}")" != "prefill,decode" ] \
       || [ "$("${YQ}" '.schedulingProfiles[] | select(.name == "decode") | [.plugins[].pluginRef] | join(",")' <<<"${epp_config}")" != "decode-filter,queue-scorer" ] \
       || [ "$("${YQ}" '[.plugins[] | select(.type == "header-profile-handler")] | length' <<<"${epp_config}")" != "1" ] \
-      || [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"prefillProfile":"prefill"}' ] \
+      || [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"reportPrefillEndpoint":true}' ] \
       || [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-epp release-name-proxy " ]; then
       echo "Validation failed: the coordinator release did not render one EPP with a profile for each role for test: ${key}"
       exit 1
@@ -633,7 +633,7 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   if [ "${key}" == "coordinator-sglang" ]; then
     # The SGLang gRPC prefill step reads the prefill pod and its rank from the prefill response.
     epp_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${output_dir}/llm-d-router-standalone/templates/epp.yaml")"
-    if [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"prefillProfile":"prefill","reportPrefillRank":true}' ]; then
+    if [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"reportPrefillEndpoint":true,"reportPrefillRank":true}' ]; then
       echo "Validation failed: header-profile-handler does not report the prefill pod and rank for test: ${key}"
       exit 1
     fi

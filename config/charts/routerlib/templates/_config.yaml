@@ -142,7 +142,7 @@ grpcAllowedMethods:
     {{- if has "prefill" (include "llm-d-router.coordinator.roleNames" . | fromYamlArray) }}
       {{- /* The coordinator's SGLang gRPC prefill step reads the prefill pod, and its rank, from the prefill response. */}}
       parameters:
-        prefillProfile: prefill
+        reportPrefillEndpoint: true
         {{- if eq $modelServerType "sglang" }}
         reportPrefillRank: true
         {{- end }}
