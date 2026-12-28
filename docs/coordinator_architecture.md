@@ -406,7 +406,7 @@ lowercase. Steps use it as the base header set, then stamp the request ID and
 pipeline generates a coordinator-owned `x-llm-d-revision-decision-id` for every
 request. Client-provided values of the coordinator-owned headers are discarded: EPP
 routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
-`x-llm-d-peer-topology`, and `x-llm-d-pin-host-port`
+`x-llm-d-peer-topology`, `x-llm-d-mm-placeholder-spans`, and `x-llm-d-pin-host-port`
 (see [endpoint-pin-screener](../pkg/epp/framework/plugins/requesthandling/screener/endpointpin/README.md)),
 and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
 forwarding the request on any leg. The same headers are removed from the upstream response before it
@@ -564,6 +564,11 @@ values, the request profile, and the SHA-256 digest of the wire body. An unsigne
 gRPC leg, such as encode or a conditional-decode probe, still hashes its entire
 wire body when it attaches a routing proof. It continues to omit the
 body-fields signature.
+
+The proof also covers `x-llm-d-mm-placeholder-spans`, which the Coordinator sets on
+`content_parts` requests
+([Communication](communication.md#stage-4-encode-fan-out-one-per-media-entry)). The
+EPP keeps that header under the same conditions as the revision pin.
 
 On shared ingress, the EPP preserves the rollout revision pin only when
 `requestHandler.trustedCallerAuth` verifies a proof covering the configured
@@ -1204,7 +1209,32 @@ connector. They must agree with the connector configured on the vLLM pods.
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A
 single step may override the default in its own `params` (`kv_connector:` /
-`ec_connector:`), which is rarely needed.
+`ec_connector:`), which is rarely needed. Startup fails when an override
+makes a step drop the `kv-nixl`, `kv-offloading` or `ec-nixl` transfer params of an
+earlier step, for example `kv-nixl` on prefill with `kv-shared-storage` on decode.
+
+On HTTP worker requests, `kv-sglang` decode can forward the params from
+`kv-nixl` prefill. If prefill uses `kv-sglang` and decode uses a different
+connector, the coordinator forwards native HTTP `/generate` directly to
+the gateway. On `/v1/completions`, that decoder drops the SGLang
+bootstrap fields.
+
+With `worker_protocol: grpc`, startup rejects `kv-nixl` prefill with
+`kv-sglang` decode. The coordinator translates HTTP `/inference/v1/generate`
+to vLLM gRPC under this setting.
+vLLM gRPC rejects `kv-sglang` on both prefill and decode.
+Even if the pipeline starts with `kv-sglang` on both steps, the request
+fails. For NIXL workers, use `kv-nixl` on both steps.
+
+Native SGLang gRPC uses `/sglang.api.v1.SglangService/Generate` regardless
+of `worker_protocol`. Use `kv-sglang` on both steps for a KV handoff on
+that route. Native SGLang gRPC skips the `encode` step.
+
+After an `ec-nixl` encode, use `ec-nixl` on the consuming prefill or on
+decode if the pipeline has no prefill. A second encode with
+`ec-shared-storage` would erase pending descriptors. If encode runs after
+prefill, another prefill must consume the new `ec-nixl` descriptors because
+decode skips the encoder cache once prefill has run.
 
 ### Should the coordinator use the tokens-in format?
 
