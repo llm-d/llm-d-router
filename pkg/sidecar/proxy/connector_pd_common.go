@@ -461,8 +461,8 @@ func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedR
 		return true, pw
 	}
 	// SGLang reports a failed request as an error item in a stream that ends
-	// with grpc-status OK.
-	if prefillReq.URL.Path == sglangapiv1.SglangService_Generate_FullMethodName &&
+	// with grpc-status OK. A stream that broke has no status to relay.
+	if prefillErr == nil && prefillReq.URL.Path == sglangapiv1.SglangService_Generate_FullMethodName &&
 		sglangwire.StreamErrorStatus(pw.bodyBytes()) != 0 {
 		return true, pw
 	}

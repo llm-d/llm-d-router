@@ -326,6 +326,20 @@ func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.
 			wantInTrailer: true,
 		},
 		{
+			// SGLang answers a unary request with a stream too, so decode sends
+			// its headers before prefill fails.
+			name:      "sglang_unary_error_item_with_ok_status",
+			connector: constants.KVConnectorSGLang,
+			path:      sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{
+				Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
+			},
+			prefillBody:   errorItem,
+			prefillStatus: codes.OK,
+			wantBody:      errorItem,
+			wantInTrailer: true,
+		},
+		{
 			name:      "mooncake_vllm",
 			connector: constants.KVConnectorMooncake,
 			path:      vllmpb.Inference_GenerateStream_FullMethodName,
@@ -414,6 +428,45 @@ func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.
 			assert.Equal(t, "overloaded", grpcframe.Message(statusIn))
 		})
 	}
+}
+
+// A prefill connection that breaks after an error item leaves no grpc-status to
+// relay, so the client gets the sidecar's own.
+func TestConcurrentPDGRPCPrefillResetAfterErrorItem(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+	defer cancel()
+	errorItem := sglangErrorItemFrame(t)
+	prefill := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+		_, _ = w.Write(errorItem)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	prefillURL, err := url.Parse(prefill.URL)
+	require.NoError(t, err)
+	decodeURL, err := url.Parse(decode.URL)
+	require.NoError(t, err)
+	base := startTestSidecar(t, Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSGLang})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+sglangapiv1.SglangService_Generate_FullMethodName,
+		bytes.NewReader(grpctest.Frame(t, &sglangapiv1.GenerateRequest{Stream: proto.Bool(true)})))
+	require.NoError(t, err)
+	req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	req.Header.Set(routing.PrefillEndpointHeader, prefillURL.Host)
+
+	resp, err := grpctest.NewH2CClient().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Empty(t, body)
+	status, ok := grpcframe.Status(resp.Header)
+	require.True(t, ok, "expected a grpc-status in the headers")
+	assert.Equal(t, strconv.Itoa(int(codes.Unavailable)), status)
 }
 
 // Decode can finish its stream, trailers included, before prefill commits it.

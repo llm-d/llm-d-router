@@ -187,7 +187,9 @@ func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefil
 		"bootstrap_port", sglangBootstrapPort,
 		"bootstrap_room", roomID)
 
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, scanned.Stream, nil, nil, false)
+	// Generate is a server-streaming RPC: decode can send its headers before it has
+	// KV whether or not the request sets stream, so hold them until prefill succeeds.
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, true, nil, nil, false)
 }
 
 // parseDPRank returns the data-parallel rank in raw, or nil when raw is not a
