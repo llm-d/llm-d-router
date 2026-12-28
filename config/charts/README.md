@@ -352,6 +352,45 @@ primary and `1` standby is indistinguishable from a release that never configure
 `enabled` without adding `haMode` renders a single-replica EPP Deployment with no standby and no
 error.
 
+#### Moving a single-replica release to active-active
+
+Set the mode, the replica count and the state sync in the same upgrade:
+
+```yaml
+router:
+  epp:
+    haMode: all-active
+    replicas: 2
+    crossReplica:
+      enabled: true
+      type: p2p
+```
+
+The upgrade starts the new replicas before it stops the old one. `helm rollback` applies the update
+strategy of the revision it restores. For a single replica that is `Recreate` unless
+`router.epp.deploymentStrategy` is set, so a rollback stops both replicas before the old one starts,
+and requests fail in between. To avoid that:
+
+1.  Before the upgrade, add this to the values of the release and run `helm upgrade` with the chart
+    version that is already installed. It does not restart the EPP pod.
+
+    ```yaml
+    router:
+      epp:
+        deploymentStrategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 0
+            maxSurge: 1
+    ```
+
+2.  Upgrade to the new chart with the active-active values.
+3.  To go back, run `helm rollback` to the revision from step 1.
+
+`helm upgrade --reuse-values` keeps the defaults of the previous chart along with the stored values, so
+the release stays on one replica unless the upgrade sets the values above, even if the new chart has
+other defaults. `--reset-then-reuse-values` (Helm 3.14 or later) takes the defaults of the new chart.
+
 #### Cross-replica state synchronization (Alpha)
 
 Enable `router.epp.crossReplica.enabled: true` to share `inflight-load-producer` state and a capped recent `approx-prefix-cache-producer` window across EPP replicas. Every `router.epp.haMode` but `none` is supported, alongside fixed `replicas` or `autoscaling` (`all-active` only).

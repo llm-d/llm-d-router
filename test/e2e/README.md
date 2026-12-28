@@ -47,6 +47,11 @@ pods are replaced without restarting in place, and that no request is dropped.
 - `upgrade` (the default) uses `EPP_IMAGE`, so the chart and the EPP move together.
 - `skew` keeps the previous release's image, covering an operator who upgrades the
   chart ahead of the workload image. `EPP_IMAGE` is unused in this mode.
+- `active-active` uses `EPP_IMAGE` and follows
+  [Moving a single-replica release to active-active](../../config/charts/README.md#moving-a-single-replica-release-to-active-active):
+  one EPP replica on the previous chart's defaults moves to two active replicas with
+  `p2p` sync and back. It then upgrades with `--reuse-values` and asserts that the
+  release keeps one replica.
 
 The previous release is the highest `vX.Y.Z` tag, so the checkout needs the release
 tags: a shallow clone fails with `No release tag found`. Override the release with
@@ -57,6 +62,9 @@ K8S_CONTEXT=kind-helm-upgrade EPP_IMAGE=localhost/epp:upgrade \
   test/scripts/test-helm-upgrade-rollback.sh
 
 K8S_CONTEXT=kind-helm-upgrade MODE=skew \
+  test/scripts/test-helm-upgrade-rollback.sh
+
+K8S_CONTEXT=kind-helm-upgrade MODE=active-active EPP_IMAGE=localhost/epp:upgrade \
   test/scripts/test-helm-upgrade-rollback.sh
 ```
 
