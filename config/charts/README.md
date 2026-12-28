@@ -1478,6 +1478,7 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.frontend.port` / `callbackPort` | Ports on `127.0.0.1` of the frontend and of the coordinator's generation callback. They must differ from each other and from `router.coordinator.port` and `metricsPort`. Set the same ports in `frontend.args`. | `8000` / `8001` |
 | `router.coordinator.frontend.maxInflight` | Text requests that the frontend of one coordinator pod renders at once. `0` sets no limit. See [Loopback in-flight limit](../../docs/coordinator_architecture.md#loopback-in-flight-limit). | `0` |
 | `router.coordinator.frontend.startupProbe`, `livenessProbe` | Probes of the frontend, rendered verbatim. The kubelet cannot reach `127.0.0.1` in the pod with a network probe. The coordinator starts only after `startupProbe` passes. | `{}` |
+| `router.coordinator.frontend.resources` | Container resources of the frontend. The chart merges your values with these defaults, so change the memory request too if you set a memory limit below 8Gi. Check that your nodes have room, or set `null` to omit the block (Helm 3.17.1 or later). | `requests.cpu: "4"`, `requests.memory: 8Gi` |
 | `router.coordinator.frontend.*` | Image and container settings of the frontend. `image.registry`, `repository` and `tag` (or `digest`) are required. | see `values.yaml` |
 
 ##### Roles and the EPP config
