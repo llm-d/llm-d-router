@@ -18,7 +18,6 @@ limitations under the License.
 package loader
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -61,7 +60,7 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 	logger := logging.NewTestLogger()
 	rawConfig, _, err := LoadRawConfig(nil, logger)
 	require.NoError(t, err)
-	cfg, err := InstantiateAndConfigure(rawConfig, testutils.NewTestHandle(context.Background()), logger)
+	cfg, err := InstantiateAndConfigure(rawConfig, testutils.NewTestHandle(t.Context()), logger)
 	require.NoError(t, err)
 	scheduler := scheduling.NewSchedulerWithConfig(cfg.SchedulerConfig)
 
@@ -107,7 +106,7 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 		{
 			// The default poll source is the metrics source of the same config, so
 			// an endpoint whose scrapes fail is removed before scoring.
-			name: "an endpoint whose metric polls fail is filtered before scoring",
+			name: "failing_metric_polls_filter_the_endpoint",
 			endpoints: []endpointSpec{
 				{name: "pod1", queue: 0, kvCache: 0.1, prefixFull: true, pollsFail: true},
 				{name: "pod2", queue: 0, kvCache: 0.1},
@@ -158,7 +157,7 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 				endpoints = append(endpoints, endpoint)
 			}
 
-			result, err := scheduler.Schedule(context.Background(), &fwksched.InferenceRequest{
+			result, err := scheduler.Schedule(t.Context(), &fwksched.InferenceRequest{
 				RequestID:   uuid.NewString(),
 				TargetModel: "any-model",
 			}, endpoints)

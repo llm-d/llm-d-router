@@ -1213,7 +1213,7 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	rawConfig, _, err := LoadRawConfig(nil, logger)
 	require.NoError(t, err, "the built-in default configuration must load")
 
-	handle := testutils.NewTestHandle(context.Background())
+	handle := testutils.NewTestHandle(t.Context())
 	cfg, err := InstantiateAndConfigure(rawConfig, handle, logger)
 	require.NoError(t, err, "the built-in default configuration must instantiate")
 

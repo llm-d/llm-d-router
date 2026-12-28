@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1206,6 +1207,48 @@ func TestRecreatedEndpointStartsHealthy(t *testing.T) {
 	}
 	assert.Equal(t, []string{"a", "b"}, names(f.Filter(context.Background(), nil, recreated)),
 		"failed responses of the previous instance do not count toward the new one")
+}
+
+// An endpoint that was healthy at its old address is tracked at the new one
+// from the first scheduling cycle, so its failures count.
+func TestRecreatedHealthyEndpointIsTrackedAtItsNewAddress(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	f.Filter(t.Context(), nil, []fwksched.Endpoint{endpointAt("a", "10.0.0.1"), endpointAt("b", "10.0.0.2")})
+	recreated := []fwksched.Endpoint{endpointAt("a", "10.0.0.1"), endpointAt("b", "10.0.0.3")}
+	require.Equal(t, []string{"a", "b"}, names(f.Filter(t.Context(), nil, recreated)))
+
+	for range 5 {
+		failFrom(f, "b", "10.0.0.3", "")
+	}
+
+	assert.Equal(t, []string{"a"}, names(f.Filter(t.Context(), nil, recreated)))
+}
+
+// With the default parameters, a scheduling cycle over a healthy pool and a
+// successful response only read the state.
+func TestHealthyPoolAllocations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		endpoints int
+		want      float64
+	}{
+		{name: "within_the_stack_buffer", endpoints: 64, want: 0},
+		{name: "beyond_the_stack_buffer", endpoints: 65, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, candidates, targets := healthyPool(t, tc.endpoints, parameters{})
+			ctx := log.IntoContext(t.Context(), logr.Discard())
+			response := &fwkrh.Response{Headers: httpHeaders("200")}
+			f.Filter(ctx, nil, candidates)
+
+			got := testing.AllocsPerRun(100, func() {
+				f.Filter(ctx, nil, candidates)
+				f.ResponseHeader(ctx, nil, response, targets[0])
+			})
+
+			assert.InDelta(t, tc.want, got, 0)
+		})
+	}
 }
 
 func TestResponseStatusHeader(t *testing.T) {

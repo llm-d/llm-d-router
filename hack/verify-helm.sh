@@ -583,6 +583,20 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     verify_caller_auth "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "" "${key}"
   fi
 
+  # The built-in profiles run the health filter first. The model servers behind payload-agnostic.yaml may not serve the
+  # metrics that its poll health reads.
+  if [ "${key}" == "basic" ] || [ "${key}" == "latency-predictor" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    epp_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${epp_yaml}")"
+    payload_agnostic_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["payload-agnostic.yaml"]' "${epp_yaml}")"
+    if [ "$("${YQ}" '[.plugins[] | select(.type == "endpoint-health-filter")] | length' <<<"${epp_config}")" != "1" ] \
+      || [ "$("${YQ}" '.schedulingProfiles | map(.name + ":" + .plugins[0].pluginRef) | join(",")' <<<"${epp_config}")" != "default:endpoint-health-filter" ] \
+      || [ "$("${YQ}" '[.plugins[] | select(.type == "endpoint-health-filter")] | length' <<<"${payload_agnostic_config}")" != "0" ]; then
+      echo "Validation failed: expected endpoint-health-filter first in the default profile and not in payload-agnostic.yaml for test: ${key}"
+      exit 1
+    fi
+  fi
+
   if [ "${key}" == "coordinator" ]; then
     epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
     for resource in Deployment/release-name-coordinator Service/release-name-coordinator \
