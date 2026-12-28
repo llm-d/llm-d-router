@@ -211,7 +211,8 @@ func (c *call) run() (*http.Response, error) {
 // loadSegmentedBody reserves the declared length of an in-memory body that
 // reqcommon.SegmentedBody returned and uses its segments without reading
 // req.Body: a single non-empty segment in place, several joined into one
-// buffer.
+// buffer. Parsers may return strings that point into a segment used in
+// place, so the caller must not modify it while the request is live.
 func (c *call) loadSegmentedBody(segs [][]byte) error {
 	total := c.req.ContentLength
 	if total > math.MaxInt {
@@ -282,7 +283,9 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 
 // readBody buffers the request body against the engine's size limit and shared
 // body budget, and stops once ctx ends. It touches no session state, so it can
-// run on its own goroutine.
+// run on its own goroutine. Parsers may return strings that point into the
+// returned body without copying, so the body must not be pooled, reused, or
+// modified while the request is live.
 func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRead {
 	r := io.Reader(req.Body)
 	// maxBuf bounds buffer growth: the declared length, or one byte past the
@@ -390,6 +393,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 	c.body = nil
 
 	c.sess.MarkRequestSent()
+	sentAt := time.Now()
 	resp, err := c.rt.cfg.PodTransport.RoundTrip(out)
 	if up != nil {
 		up.roundTripDone()
@@ -433,6 +437,9 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 
 	gs, hasGS := grpcframe.Status(resp.Header)
 	headers, duplicates := lowerHeaders(resp.Header)
+	// For the plugins, as behind Envoy. The client does not get it, because the
+	// mutations leave out a header that arrives with the response.
+	headers[reqcommon.HeaderEnvoyUpstreamServiceTime] = strconv.FormatInt(time.Since(sentAt).Milliseconds(), 10)
 	action := c.sess.OnResponseHeaders(c.callCtx, engine.ResponseHeadersInput{
 		StatusCode:     resp.StatusCode,
 		Headers:        headers,
@@ -732,9 +739,10 @@ func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeaders
 }
 
 // lowerHeaders converts h into lowercase keys with the last value of a
-// repeated header, and the set of repeated keys.
+// repeated header, and the set of repeated keys. The map has room for
+// HeaderEnvoyUpstreamServiceTime, which the caller adds.
 func lowerHeaders(h http.Header) (map[string]string, sets.Set[string]) {
-	out := make(map[string]string, len(h))
+	out := make(map[string]string, len(h)+1)
 	var duplicates sets.Set[string]
 	for k, vals := range h {
 		if len(vals) == 0 {

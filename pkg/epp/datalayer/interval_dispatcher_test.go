@@ -21,6 +21,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -82,6 +83,23 @@ func TestIntervalDispatcher(t *testing.T) {
 			assert.Equal(t, tt.wantCalls, atomic.LoadInt64(&inner.CallCount))
 		})
 	}
+}
+
+// A direct caller gets at most one poll per base tick.
+func TestAlignedDispatcher_DispatchOncePerBaseTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		inner := &errSource{kind: "test"}
+		d := &alignedDispatcher{
+			intervalDispatcher: intervalDispatcher{PollingDispatcher: inner, period: 1, remaining: 1},
+			grid:               tickGrid{zero: time.Now(), base: 50 * time.Millisecond},
+		}
+		d.clock = d
+
+		require.NoError(t, d.Dispatch(t.Context(), defaultEndpoint()))
+		require.NoError(t, d.Dispatch(t.Context(), defaultEndpoint()))
+
+		assert.Equal(t, int64(1), atomic.LoadInt64(&inner.CallCount))
+	})
 }
 
 func TestIntervalDispatcher_PropagatesError(t *testing.T) {

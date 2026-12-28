@@ -36,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -48,6 +49,7 @@ import (
 
 type capturedWireCall struct {
 	path   string
+	spans  string // x-llm-d-mm-placeholder-spans
 	body   []byte
 	prompt *reqcommon.PromptTokens
 }
@@ -71,6 +73,7 @@ func (rt *wireCaptureRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	rt.mu.Lock()
 	rt.calls = append(rt.calls, capturedWireCall{
 		path:   req.URL.Path,
+		spans:  req.Header.Get(reqcommon.MMPlaceholderSpansHeaderKey),
 		body:   body,
 		prompt: reqcommon.PreTokenizedPromptFromContext(req.Context()),
 	})
@@ -219,8 +222,9 @@ func TestPreTokenizedRoutingParity(t *testing.T) {
 		req := &scheduling.InferenceRequest{
 			RequestID:   "req-parity",
 			TargetModel: modelName,
-			Headers:     map[string]string{":path": call.path},
-			Body:        parsed.Body,
+			// Both modes trust the Coordinator here, so the Director keeps the header.
+			Headers: map[string]string{":path": call.path, reqcommon.MMPlaceholderSpansHeaderKey: call.spans},
+			Body:    parsed.Body,
 		}
 		require.NoError(t, tok.Produce(ctx, req, endpoints))
 		filtered := ctxFilter.Filter(ctx, req, endpoints)
@@ -245,6 +249,13 @@ func TestPreTokenizedRoutingParity(t *testing.T) {
 			},
 		}
 	}
+
+	// What the token-producer returns when the wire body carries the expanded
+	// token_ids and features: scorers and prefix-cache keys read nothing else.
+	renderedPrompt := &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
+		TokenIDs:           makePromptTokens(largeSpanLen),
+		MultiModalFeatures: []fwkrequest.MultiModalFeature{{Modality: reqcommon.ModalityImage, Hash: imgHash, Offset: 1, Length: largeSpanLen}},
+	}}}
 
 	t.Run("encode_tokens_kwargs_matches_remote_without_render", func(t *testing.T) {
 		rt := &wireCaptureRT{respond: func(*http.Request) *http.Response {
@@ -317,9 +328,10 @@ func TestPreTokenizedRoutingParity(t *testing.T) {
 		linkedPods, linkedReq, linkedRenders := routeCall(t, linkedCtx, rt.calls[0])
 		remotePods, remoteReq, remoteRenders := routeCall(t, context.Background(), rt.calls[0])
 
-		assert.Equal(t, []string{"tiny-pod"}, linkedPods)
+		assert.Equal(t, []string{"large-pod"}, linkedPods, "the EPP must see 4097 tokens, not the 2 on the wire")
 		assert.Equal(t, remotePods, linkedPods)
 		assert.Equal(t, remoteReq.Body.TokenizedRequest, linkedReq.Body.TokenizedRequest)
+		assert.Equal(t, renderedPrompt, remoteReq.Body.TokenizedRequest)
 		assert.Zero(t, linkedRenders)
 		assert.Zero(t, remoteRenders)
 	})
@@ -394,9 +406,10 @@ func TestPreTokenizedRoutingParity(t *testing.T) {
 		linkedPods, linkedReq, linkedRenders := routeCall(t, linkedCtx, rt.calls[0])
 		remotePods, remoteReq, remoteRenders := routeCall(t, context.Background(), rt.calls[0])
 
-		assert.Equal(t, []string{"tiny-pod"}, linkedPods)
+		assert.Equal(t, []string{"large-pod"}, linkedPods, "the EPP must see 4097 tokens, not the 2 on the wire")
 		assert.Equal(t, remotePods, linkedPods)
 		assert.Equal(t, remoteReq.Body.TokenizedRequest, linkedReq.Body.TokenizedRequest)
+		assert.Equal(t, renderedPrompt, remoteReq.Body.TokenizedRequest)
 		assert.Zero(t, linkedRenders)
 		assert.Zero(t, remoteRenders)
 	})

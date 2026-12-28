@@ -86,6 +86,9 @@ func NewEncodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 
 func (s *EncodeStep) Name() string { return EncodeStepName }
 
+// ECConnectorName returns the resolved EC connector name.
+func (s *EncodeStep) ECConnectorName() string { return s.ec.Name() }
+
 func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
 	case *pipeline.VLLMGRPCRequest:
@@ -193,13 +196,23 @@ func (s *EncodeStep) executeOne(
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending sub-request", "path", path)
 	encodeCtx := withEncodePreTokenizedPrompt(ctx, s.gwClient, reqCtx, index, body)
+	headers := gatewayHeaders(reqCtx, gateway.PhaseEncode)
+	if format == reqcommon.APITypeVLLMGenerate && body["content_parts"] != nil {
+		entry := &reqCtx.MultimodalEntries[index]
+		setMMPlaceholderSpans(logger, s.gwClient, headers, []reqcommon.MMPlaceholderSpan{{
+			CollapsedOffset: 1, // The sub-request's prompt is BOS plus the entry's token.
+			ExpandedLength:  entry.Placeholder.Length,
+			Modality:        entry.Modality,
+			Hash:            entry.Hash,
+		}})
+	}
 	resp, err := postToGateway(encodeCtx, logger, s.gwClient, gatewayRequest{
 		logMsg:   "sub-request body",
 		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
 		upstream: coordmetrics.UpstreamEncode,
 		path:     path,
 		body:     bodySegments,
-		headers:  gatewayHeaders(reqCtx, gateway.PhaseEncode),
+		headers:  headers,
 	})
 	if err != nil {
 		// A cancelled fan-out is reported once by the handler.

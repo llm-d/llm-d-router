@@ -46,8 +46,9 @@ type params struct {
 	Selector string `json:"selector"`
 	// Port is the port peer replicas listen on for state sync. Required.
 	Port string `json:"port"`
-	// Namespace is the namespace of this EPP deployment's pods. Required.
-	Namespace string `json:"namespace"`
+	// Namespace is the namespace of this EPP deployment's pods. Defaults to the
+	// NAMESPACE environment variable; required when that is unset or empty.
+	Namespace string `json:"namespace,omitempty"`
 	// IncludeNotReady includes Running non-terminating Pods that have not
 	// passed readiness probes, such as leader-elected standby replicas.
 	// Defaults to false.
@@ -107,15 +108,19 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 	if port, err := strconv.Atoi(p.Port); err != nil || port < 1 || port > 65535 {
 		return nil, fmt.Errorf("%s: invalid port %q", PluginType, p.Port)
 	}
+	namespace := os.Getenv("NAMESPACE")
 	if p.Namespace == "" {
-		return nil, errors.New(PluginType + ": 'namespace' parameter is required")
+		if namespace == "" {
+			return nil, errors.New(PluginType + ": 'namespace' parameter is required when the NAMESPACE environment variable is unset or empty")
+		}
+		p.Namespace = namespace
 	}
-	if namespace, ok := os.LookupEnv("NAMESPACE"); ok {
+	if namespace != "" {
 		if namespace != p.Namespace {
 			return nil, fmt.Errorf("%s: configured 'namespace' %q does not match NAMESPACE %q", PluginType, p.Namespace, namespace)
 		}
 	} else if handle != nil {
-		log.FromContext(handle.Context()).Info("NAMESPACE is unset; cannot validate configured peer namespace", "namespace", p.Namespace)
+		log.FromContext(handle.Context()).Info("NAMESPACE is unset or empty; cannot validate configured peer namespace", "namespace", p.Namespace)
 	}
 	selfAddress := os.Getenv("POD_IP")
 	selfName := os.Getenv("POD_NAME")

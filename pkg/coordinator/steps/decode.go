@@ -53,6 +53,8 @@ type DecodeStep struct {
 	// delivery its forced replies take.
 	budget   *forceStreamBudget
 	delivery forceStreamDelivery
+	// headerTimeout is pipeline.decode_header_timeout (see SetDecodeHeaderTimeout).
+	headerTimeout time.Duration
 }
 
 func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
@@ -88,6 +90,9 @@ func (s *DecodeStep) Name() string { return DecodeStepName }
 
 // KVConnectorName returns the resolved KV connector name.
 func (s *DecodeStep) KVConnectorName() string { return s.kv.Name() }
+
+// ECConnectorName returns the resolved EC connector name.
+func (s *DecodeStep) ECConnectorName() string { return s.ec.Name() }
 
 func (s *DecodeStep) enableForceStream(budget *forceStreamBudget, delivery forceStreamDelivery) {
 	s.budget, s.delivery = budget, delivery
@@ -147,7 +152,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 			// An SGLang decode server has no local-prefill path, so a fallback could
 			// not recompute a prompt whose handoff the forced attempt used.
 			if s.kv.Name() != kv.SGLang {
-				leg := forceStreamLeg{step: DecodeStepName, upstream: coordmetrics.UpstreamDecode}
+				leg := forceStreamLeg{step: DecodeStepName, upstream: coordmetrics.UpstreamDecode, headerTimeout: s.headerTimeout}
 				var sent bool
 				var err error
 				result, sent, err = tryForceStream(callCtx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, reqCtx.Body, shape, parity)
@@ -182,7 +187,13 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath, "stream", reqCtx.Stream)
 
-	proxyReq, err := newDecodeProxyRequest(callCtx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
+	sendCtx := callCtx
+	// SGLang sends the headers with the first token, and its decode runs
+	// alongside prefill, so there the wait would include the whole prefill.
+	if reqCtx.Stream && ps == nil {
+		sendCtx = withDecodeHeaderTimeout(callCtx, s.headerTimeout)
+	}
+	proxyReq, err := newDecodeProxyRequest(sendCtx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
 	if err != nil {
 		return err
 	}

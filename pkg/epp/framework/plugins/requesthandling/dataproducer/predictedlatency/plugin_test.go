@@ -184,12 +184,10 @@ func createTestInferenceRequest(reqID string, ttftSLO, tpotSLO float64) *fwksche
 
 func createTestChatCompletionsInferenceRequest(reqID string, ttftSLO, tpotSLO float64) *fwksched.InferenceRequest {
 	return createTestInferenceRequestWithBody(reqID, ttftSLO, tpotSLO, &fwkrequest.InferenceRequestBody{
-		ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{
-				{Role: "system", Content: fwkrequest.Content{Raw: "You are a helpful assistant."}},
-				{Role: "user", Content: fwkrequest.Content{Raw: "Tell me a joke."}},
-			},
-		},
+		ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+			{Role: "system", Content: fwkrequest.Content{Raw: "You are a helpful assistant."}},
+			{Role: "user", Content: fwkrequest.Content{Raw: "Tell me a joke."}},
+		}),
 		TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 8)}}},
 	})
 }
