@@ -3200,13 +3200,14 @@ func TestPool_IndexReadFailureIsNotUnresolved(t *testing.T) {
 			unresolved := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(tc.kind), tc.unresolved)
 			readFailed := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(tc.kind), "index_read_failed")
 			unresolvedBefore, readFailedBefore := counterValue(t, unresolved), counterValue(t, readFailed)
+			source, batch := EventSource{Endpoint: "pod-a", ModelName: "test-model"}, EventBatch{Events: []GenericEvent{tc.event}}
 
-			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{tc.event}}, "pod-a", "test-model")
+			require.NoError(t, pool.ProcessEvents(ctx, source, batch))
 			assert.Equal(t, 1.0, counterValue(t, unresolved)-unresolvedBefore)
 			assert.Zero(t, counterValue(t, readFailed)-readFailedBefore)
 
 			server.SetError("ERR unavailable")
-			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{tc.event}}, "pod-a", "test-model")
+			require.NoError(t, pool.ProcessEvents(ctx, source, batch))
 			assert.Equal(t, 1.0, counterValue(t, unresolved)-unresolvedBefore)
 			assert.Equal(t, 1.0, counterValue(t, readFailed)-readFailedBefore)
 		})
