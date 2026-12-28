@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -36,10 +37,12 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
@@ -129,9 +132,9 @@ type Config struct {
 	QueueWaitKVCacheThreshold float64 `json:"queueWaitKVCacheThreshold,omitempty"`
 
 	// MaxColdKVCacheUsage is the KV cache usage ceiling, in [0, 1], for non-sticky
-	// endpoints considered by the TTFT load gate. Non-sticky endpoints at or above
-	// this usage are excluded from spillover; when none remain below it, stickiness
-	// is kept. Set to 0 to disable. Default: 0.85.
+	// endpoints that take over from sticky ones, by the TTFT load gate or for a full
+	// queue. Non-sticky endpoints at or above this usage are excluded from spillover;
+	// when none remain below it, stickiness is kept. Set to 0 to disable. Default: 0.85.
 	MaxColdKVCacheUsage float64 `json:"maxColdKVCacheUsage,omitempty"`
 
 	PrefixMatchInfoProducerName       string `json:"prefixMatchInfoProducerName,omitempty"`
@@ -325,6 +328,24 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 		return endpoints
 	}
 
+	// An engine rejects the request when its waiting queue is full.
+	if withRoom := without(sticky, p.atQueueCap); len(withRoom) < len(sticky) {
+		if len(withRoom) == 0 {
+			targets := without(p.eligibleColdTargets(nonSticky), p.atQueueCap)
+			logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: every sticky endpoint is at its queue cap",
+				"sticky", len(sticky), "targets", len(targets), "total", len(endpoints))
+			if len(targets) == 0 {
+				p.decide(request, span, outcomeColdTargetGuard)
+				return sticky
+			}
+			p.decide(request, span, OutcomeQueueCapOverride)
+			return targets
+		}
+		// The full endpoints are no candidates for the rest of the decision either.
+		sticky = withRoom
+		endpoints = slices.Concat(sticky, nonSticky)
+	}
+
 	// TTFT load gate: break stickiness if sticky endpoints are too slow.
 	if p.config.MaxTTFTPenaltyMs > 0 && len(nonSticky) > 0 {
 		eligibleNonSticky := p.eligibleColdTargets(nonSticky)
@@ -400,7 +421,9 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 	required := map[fwkplugin.DataKey]any{
 		p.prefixMatchDataKey: attrprefix.PrefixCacheMatchInfo{},
 	}
-	var optional map[fwkplugin.DataKey]any
+	optional := map[fwkplugin.DataKey]any{
+		attrenginecapacity.EngineCapacityAttributeKey: attrenginecapacity.EngineCapacity{},
+	}
 	if p.config.MaxTTFTPenaltyMs > 0 {
 		if p.config.usesLatencyPredictor() {
 			required[p.latencyPredictionInfoDataKey] = attrlatency.LatencyPredictionInfo{}
@@ -409,10 +432,13 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 			if p.config.usesFullEstimate() {
 				required[p.uncachedRequestDataKey] = attrconcurrency.UncachedRequestTokens{}
 				if p.config.QueueWaitKVCacheThreshold > 0 {
-					optional = map[fwkplugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
+					optional[attrmetrics.DeferredQueueSizeDataKey] = attrmetrics.ScalarMetricValue(0)
 				}
 			}
 		}
+	}
+	if _, ok := required[p.inFlightLoadDataKey]; !ok {
+		optional[p.inFlightLoadDataKey] = attrconcurrency.InFlightLoad{}
 	}
 	return fwkplugin.DataDependencies{Required: required, Optional: optional}
 }
@@ -422,9 +448,6 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 // producer's PreRequest before this one.
 func (p *pairedPlugin) Consumes() fwkplugin.DataDependencies {
 	deps := p.Plugin.Consumes()
-	if deps.Optional == nil {
-		deps.Optional = make(map[fwkplugin.DataKey]any, 1)
-	}
 	deps.Optional[p.p2pDecisionDataKey] = attrprefix.P2PSourceDecision{}
 	return deps
 }
@@ -480,6 +503,40 @@ func recordTTFTPenalty(span trace.Span, sticky, nonSticky, penalty float64) {
 		semconv.LLMDEPPFilterNonStickyTTFTMs(nonSticky),
 		semconv.LLMDEPPFilterTTFTPenaltyMs(penalty),
 	)
+}
+
+// without returns the endpoints for which drop is false, and the slice itself when that is all of them.
+func without(endpoints []fwksched.Endpoint, drop func(fwksched.Endpoint) bool) []fwksched.Endpoint {
+	if !slices.ContainsFunc(endpoints, drop) {
+		return endpoints
+	}
+	return slices.DeleteFunc(slices.Clone(endpoints), drop)
+}
+
+// atQueueCap reports whether the waiting queue of the endpoint's engine is full except for a fifth of
+// its places. An engine rejects a request that finds the queue full, and InFlightLoad misses the
+// requests that are being placed at the same moment: it counts a request from PreRequest on. The
+// result is false when the engine's cap is unknown.
+func (p *Plugin) atQueueCap(ep fwksched.Endpoint) bool {
+	capacity, ok := fwkdl.ReadAttribute[*attrenginecapacity.EngineCapacity](ep, attrenginecapacity.EngineCapacityAttributeKey)
+	if !ok || capacity.MaxQueuedRequests == nil {
+		return false
+	}
+	var waiting, slots, inFlight int64
+	if metrics := ep.GetMetrics(); metrics != nil {
+		waiting, slots = int64(metrics.WaitingQueueSize), int64(metrics.RunningRequestsSize)
+	}
+	if load, ok := p.inFlightLoad(ep); ok {
+		inFlight = load.Requests
+	}
+	if waiting == 0 && capacity.MaxNumSeqs != nil {
+		// Nothing waited at the last scrape, so the requests sent since then take the free slots first.
+		slots = max(slots, *capacity.MaxNumSeqs)
+		if inFlight < slots {
+			return false
+		}
+	}
+	return max(waiting, inFlight-slots) >= *capacity.MaxQueuedRequests-*capacity.MaxQueuedRequests/5
 }
 
 // eligibleColdTargets returns non-sticky endpoints with KV cache usage below
