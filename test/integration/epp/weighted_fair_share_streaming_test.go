@@ -17,9 +17,12 @@ limitations under the License.
 package epp
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"testing"
 
+	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -162,6 +165,70 @@ func TestWeightedFairSharePassthroughResponse(t *testing.T) {
 			responses, err := fwkepp.StreamedRequest(t, h.Client, requests, len(requests))
 			require.NoError(t, err)
 			require.Len(t, responses, len(requests))
+
+			h.ExpectMetrics(map[string]string{
+				"llm_d_epp_weighted_fair_share_virtual_service": fmt.Sprintf(`
+# HELP llm_d_epp_weighted_fair_share_virtual_service [ALPHA] Virtual service per fairness flow: charged cost divided by weight.
+# TYPE llm_d_epp_weighted_fair_share_virtual_service gauge
+llm_d_epp_weighted_fair_share_virtual_service{flow_id="alpha",policy="%s",priority="2"} %g
+`, weightedfairshare.WeightedFairShareFairnessPolicyType, tc.wantService),
+			})
+		})
+	}
+}
+
+// A stream that ends before any response, as when the client disconnects during prefill. Envoy
+// resets the ext_proc stream, or half-closes it first, which the EPP reports as an error.
+func TestWeightedFairShareCutBeforeResponse(t *testing.T) {
+	// The estimate token producer counts four bytes of role and message text per token.
+	const words, promptTokens = 1000, 1001
+	estimateConfig := strings.Replace(weightedFairShareConfig, "requestHandler:", `  parameters:
+    chargeEstimateAtDispatch: true
+requestHandler:`, 1)
+	require.NotEqual(t, weightedFairShareConfig, estimateConfig)
+
+	for _, tc := range []struct {
+		name        string
+		config      string
+		halfClose   bool
+		wantService float64
+	}{
+		{name: "reset", config: estimateConfig, wantService: promptTokens},
+		{name: "half_close", config: estimateConfig, halfClose: true, wantService: promptTokens},
+		{name: "reset_option_off", config: weightedFairShareConfig, wantService: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Isolate the policy's per-instance collectors between harness runs.
+			registry := crmetrics.Registry
+			crmetrics.Registry = prometheus.NewRegistry()
+			t.Cleanup(func() { crmetrics.Registry = registry })
+
+			h := eppharness.NewTestHarness(t.Context(), t, eppharness.WithStandardMode(), eppharness.WithConfigText(tc.config)).WithBaseResources()
+			pods := []eppharness.PodState{eppharness.P(0, 0, 0.1, modelMyModelTarget)}
+			h.WithPods(pods).WaitForSync(len(pods), modelMyModel).WaitForMetricsDelivery()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			stream, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(ctx)
+			require.NoError(t, err)
+			requests := fwkepp.ReqRaw(map[string]string{
+				":method":                    "POST",
+				":path":                      "/v1/chat/completions",
+				"content-type":               "application/json",
+				reqcommon.RequestIDHeaderKey: tc.name,
+				metadata.ObjectiveKey:        modelMyModel,
+				metadata.FlowFairnessIDKey:   "alpha",
+			}, fmt.Sprintf(`{"model":%q,"stream":true,"messages":[{"role":"user","content":%q}]}`,
+				modelMyModel, strings.Repeat("the ", words)))
+			// Answers to every request message mean that the request was routed to a pod.
+			_, err = fwkepp.StreamedRequest(t, stream, requests, len(requests))
+			require.NoError(t, err)
+
+			if tc.halfClose {
+				require.NoError(t, stream.CloseSend())
+			} else {
+				cancel()
+			}
 
 			h.ExpectMetrics(map[string]string{
 				"llm_d_epp_weighted_fair_share_virtual_service": fmt.Sprintf(`
