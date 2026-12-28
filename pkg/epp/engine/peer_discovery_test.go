@@ -61,6 +61,7 @@ type stubPeerDiscovery struct {
 	notifier fwkdl.PeerNotifier
 	ready    chan struct{}
 	started  chan struct{}
+	startErr error
 }
 
 func newStubPeerDiscovery() *stubPeerDiscovery {
@@ -77,6 +78,9 @@ func (s *stubPeerDiscovery) Start(ctx context.Context, notifier fwkdl.PeerNotifi
 	s.mu.Unlock()
 	close(s.started)
 	close(s.ready)
+	if s.startErr != nil {
+		return s.startErr
+	}
 	<-ctx.Done()
 	return nil
 }

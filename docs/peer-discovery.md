@@ -31,7 +31,7 @@ Peer discovery mirrors the [endpoint discovery](discovery.md) plugin model:
 - Implementations are registered in the plugin registry and selected by name.
 - When omitted, peer discovery is disabled and no peer set is maintained,
   unless the configured cross-replica syncer implements `PeerConsumer` (such as
-  `p2p-syncer`), in which case Kubernetes mode fails at startup.
+  `p2p-syncer`), in which case the EPP fails at startup in both modes.
 
 ### Why PeerStore is separate from Datastore
 
@@ -272,7 +272,7 @@ dataLayer:
 
 When `dataLayer.discovery.peers` is absent, peer discovery is disabled and no
 peer set is maintained (valid when no `PeerConsumer` cross-replica syncer is
-configured; otherwise Kubernetes mode fails at startup).
+configured; otherwise the EPP fails at startup in both modes).
 
 ---
 
