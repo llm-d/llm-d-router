@@ -350,3 +350,62 @@ func TestOverlayAttributes_ConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+type scopedPeekMap struct {
+	AttributeMap
+	denied fwkplugin.DataKey
+	peeks  int
+}
+
+func (m *scopedPeekMap) Get(fwkplugin.DataKey) (Cloneable, bool) { panic("unexpected Get") }
+func (m *scopedPeekMap) Peek(k fwkplugin.DataKey) (Cloneable, bool) {
+	m.peeks++
+	if k == m.denied {
+		return nil, false
+	}
+	return m.AttributeMap.(peeker).Peek(k)
+}
+
+func TestPeekAttribute(t *testing.T) {
+	t.Parallel()
+	base, dynCur := NewAttributes(), &dummy{"live"}
+	base.Put(keyA, &dummy{"base"})
+	base.Put(keyB, &DynamicAttribute{Get: func() Cloneable { return dynCur }})
+	wrongKey := fwkplugin.NewDataKey("wrong", "test-producer")
+	base.Put(wrongKey, &anotherDummy{})
+	rawBase, ok := base.(*Attributes).Peek(keyA)
+	require.True(t, ok)
+	baseVal := rawBase.(*dummy)
+	scoped := &scopedPeekMap{AttributeMap: base, denied: keyB}
+	getOnly := struct{ AttributeMap }{base}
+	check := func(name string, attrs AttributeMap, key fwkplugin.DataKey, want *dummy, wantScopedPeeks int) {
+		t.Run(name, func(t *testing.T) {
+			before := scoped.peeks
+			got, ok := PeekAttribute[*dummy](attrs, key)
+			require.Equal(t, want != nil, ok)
+			assert.Same(t, want, got)
+			assert.Equal(t, wantScopedPeeks, scoped.peeks-before)
+		})
+	}
+	check("nil_map", nil, keyA, nil, 0)
+	check("base_hit", base, keyA, baseVal, 0)
+	check("base_missing", base, fwkplugin.NewDataKey("miss", "test-producer"), nil, 0)
+	check("overlay_passthrough", NewOverlayAttributes(base), keyA, baseVal, 0)
+	check("dynamic_live", base, keyB, dynCur, 0)
+	check("scoped_allowed", scoped, keyA, baseVal, 1)
+	check("scoped_denied", scoped, keyB, nil, 1)
+	check("scoped_wrong_type", scoped, wrongKey, nil, 1)
+	check("get_only_wrong_type", getOnly, wrongKey, nil, 0)
+	gotClone, ok := PeekAttribute[*dummy](getOnly, keyA)
+	require.True(t, ok)
+	assert.NotSame(t, baseVal, gotClone)
+	assert.Equal(t, &dummy{"base"}, gotClone)
+	base.Put(keyB, &DynamicAttribute{Get: func() Cloneable { return (*PollStatus)(nil) }})
+	for _, m := range []AttributeMap{base, NewOverlayAttributes(base)} {
+		got, peekOK := PeekAttribute[*PollStatus](m, keyB)
+		assert.True(t, peekOK)
+		assert.Nil(t, got)
+		_, readOK := ReadAttribute[*PollStatus](m, keyB)
+		assert.False(t, readOK)
+	}
+}

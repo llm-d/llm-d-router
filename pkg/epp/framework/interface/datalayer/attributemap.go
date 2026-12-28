@@ -319,3 +319,34 @@ func ReadAttribute[T Cloneable](attributeMap AttributeMap, key fwkplugin.DataKey
 
 	return val, true
 }
+
+// PeekAttribute retrieves the attribute with the given key from attributeMap
+// without cloning when attributeMap supports Peek, falling back to ReadAttribute
+// when it does not. The returned value is a borrowed, read-only view and must
+// not be mutated or retained. A DynamicAttribute getter may return a typed nil
+// pointer with ok == true, so pointer callers must check for nil before
+// dereferencing. The second return value is false if attributeMap is nil, the
+// key is missing or denied, or the type assertion to T fails.
+func PeekAttribute[T Cloneable](attributeMap AttributeMap, key fwkplugin.DataKey) (T, bool) {
+	var zero T
+	if attributeMap == nil {
+		return zero, false
+	}
+
+	p, ok := attributeMap.(peeker)
+	if !ok {
+		return ReadAttribute[T](attributeMap, key)
+	}
+
+	raw, ok := p.Peek(key)
+	if !ok {
+		return zero, false
+	}
+
+	val, ok := raw.(T)
+	if !ok {
+		return zero, false
+	}
+
+	return val, true
+}
