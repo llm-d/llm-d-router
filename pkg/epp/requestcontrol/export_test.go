@@ -45,3 +45,9 @@ func NewMockAdmissionPlugin(name string, denialError error) fwkrh.Admitter {
 func NewMockRequestHeaderPlugin(name string, modify func(*fwksched.InferenceRequest)) fwkrh.RequestHeaderProcessor {
 	return &mockRequestHeaderPlugin{name: name, modifyFn: modify}
 }
+
+// WithMockAdmissionRelease replaces d's admission controller with a mock that invokes release on
+// ReleaseDispatchReservation.
+func WithMockAdmissionRelease(d *Director, release func(requestID string)) {
+	d.admissionController = &mockAdmissionController{releaseDispatch: release}
+}
