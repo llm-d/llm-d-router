@@ -621,11 +621,11 @@ func TestMixedRolloutOversizedV1ValueStillReachesV2Peer(t *testing.T) {
 	require.ErrorAs(t, failures[oneMiBID], &partial, "the v2 peer received the value")
 
 	require.Eventually(t, func() bool {
-		vSmall, okSmall := b.syncer.cache.Load(b.syncer.cacheKey(blobKey, smallID))
-		vBig, okBig := b.syncer.cache.Load(b.syncer.cacheKey(blobKey, oneMiBID))
+		vSmall, okSmall := b.syncer.loadCacheEntry(b.syncer.cacheKey(blobKey, smallID))
+		vBig, okBig := b.syncer.loadCacheEntry(b.syncer.cacheKey(blobKey, oneMiBID))
 		_, v1Small := v1Peer.rawValue(blobKey, smallID)
-		return okSmall && vSmall.(*aggregateCacheEntry).peers == 1 &&
-			okBig && vBig.(*aggregateCacheEntry).peers == 1 &&
+		return okSmall && vSmall.peers == 1 &&
+			okBig && vBig.peers == 1 &&
 			v1Small
 	}, eventually, tick, "v2 peer must still receive the 1 MiB value while v1 peer receives small values")
 
@@ -5549,4 +5549,296 @@ func TestV2SchedulerOfferBatchRebindReleasesSupersededWindow(t *testing.T) {
 	require.NoError(t, sendTestPage(s, sink, l, q, p))
 	require.Empty(t, q.index)
 	require.Zero(t, q.bytes.Load())
+}
+
+func TestV2DispatchMarshalMatchesProto(t *testing.T) {
+	v1 := makePrefixSet(1, []uint64{10, 20}, []uint64{})
+	v2 := makePrefixSet(0, []uint64{30})
+	tests := []struct {
+		name string
+		d    *dispatch
+		want *v2pb.SyncRequest
+	}{
+		{
+			name: "sequence_single_page_repair",
+			d: &dispatch{
+				stateKey: "approx-prefix:test",
+				kind:     transferRepair,
+				items: []dispatchItem{{
+					endpointID: "pool/ep-001",
+					epoch:      3,
+					base:       1,
+					from:       1,
+					end:        3,
+					val:        v1,
+					payload:    v1.ElementSize(1) + v1.ElementSize(2),
+				}},
+			},
+			want: &v2pb.SyncRequest{Body: &v2pb.SyncRequest_Sequence{Sequence: &v2pb.SequenceBatch{
+				StateKey: "approx-prefix:test",
+				Pages: []*v2pb.SequencePage{{
+					EndpointId: "pool/ep-001",
+					Epoch:      3,
+					Base:       1,
+					Start:      1,
+					Elements:   [][]byte{encodePrompt(10, 20), {}},
+				}},
+			}}},
+		},
+		{
+			name: "sequence_multi_page_marker_and_delta",
+			d: &dispatch{
+				stateKey: "approx-prefix:test",
+				kind:     transferSequence,
+				items: []dispatchItem{
+					{endpointID: "ep-marker", epoch: 1, base: 0, from: 2, end: 2},
+					{endpointID: "ep-delta", epoch: 2, base: 0, from: 0, end: 1, val: v2, payload: v2.ElementSize(0)},
+				},
+			},
+			want: &v2pb.SyncRequest{Body: &v2pb.SyncRequest_Sequence{Sequence: &v2pb.SequenceBatch{
+				StateKey: "approx-prefix:test",
+				Pages: []*v2pb.SequencePage{
+					{EndpointId: "ep-marker", Epoch: 1, Base: 0, Start: 2},
+					{EndpointId: "ep-delta", Epoch: 2, Base: 0, Start: 0, Elements: [][]byte{encodePrompt(30)}},
+				},
+			}}},
+		},
+		{
+			name: "sequence_zero_fields_empty_element",
+			d: &dispatch{
+				kind:  transferSequence,
+				items: []dispatchItem{{from: 0, end: 1, val: makePrefixSet(0, []uint64{})}},
+			},
+			want: &v2pb.SyncRequest{Body: &v2pb.SyncRequest_Sequence{Sequence: &v2pb.SequenceBatch{
+				Pages: []*v2pb.SequencePage{{Elements: [][]byte{{}}}},
+			}}},
+		},
+		{
+			name: "snapshot_values_with_empty_payload",
+			d: &dispatch{
+				stateKey: "inflight:default",
+				kind:     transferSnapshot,
+				items: []dispatchItem{
+					{endpointID: "ep-1", data: []byte{1, 2, 3}},
+					{endpointID: "ep-empty"},
+				},
+			},
+			want: &v2pb.SyncRequest{Body: &v2pb.SyncRequest_Snapshot{Snapshot: &v2pb.SnapshotBatch{
+				StateKey: "inflight:default",
+				Values: []*v2pb.EndpointValue{
+					{EndpointId: "ep-1", Payload: []byte{1, 2, 3}},
+					{EndpointId: "ep-empty"},
+				},
+			}}},
+		},
+		{
+			name: "snapshot_deletes",
+			d: &dispatch{
+				stateKey: "inflight:default",
+				kind:     transferSnapshot,
+				isDelete: true,
+				delBatch: &deleteBatch{ids: []string{"ep-a", "", "ep-b"}},
+				delFrom:  0,
+				delTo:    3,
+			},
+			want: &v2pb.SyncRequest{Body: &v2pb.SyncRequest_Snapshot{Snapshot: &v2pb.SnapshotBatch{
+				StateKey: "inflight:default",
+				Deleted:  []string{"ep-a", "", "ep-b"},
+			}}},
+		},
+	}
+
+	var slab []byte
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			wantBytes, err := proto.Marshal(tc.want)
+			require.NoError(t, err)
+			var gotBytes []byte
+			gotBytes, slab, err = tc.d.marshal(slab)
+			require.NoError(t, err)
+			require.Equal(t, wantBytes, gotBytes)
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		d    *dispatch
+	}{
+		{name: "invalid_state_key", d: &dispatch{stateKey: string([]byte{0xff}), kind: transferSnapshot, items: []dispatchItem{{endpointID: "ep"}}}},
+		{name: "invalid_snapshot_endpoint", d: &dispatch{stateKey: "k", kind: transferSnapshot, items: []dispatchItem{{endpointID: string([]byte{0xff})}}}},
+		{name: "invalid_delete_endpoint", d: &dispatch{stateKey: "k", kind: transferSnapshot, isDelete: true, delBatch: &deleteBatch{ids: []string{string([]byte{0xff})}}, delTo: 1}},
+		{name: "invalid_sequence_endpoint", d: &dispatch{stateKey: "k", kind: transferSequence, items: []dispatchItem{{endpointID: string([]byte{0xff})}}}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			_, slab, err = tc.d.marshal(slab)
+			require.ErrorIs(t, err, proto.Error)
+		})
+	}
+
+	seqDispatch := tests[0].d
+	snapDispatch := tests[3].d
+	warmSlab := make([]byte, 0, 1024)
+	seqAllocs := testing.AllocsPerRun(50, func() {
+		var err error
+		_, warmSlab, err = seqDispatch.marshal(warmSlab)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Equal(t, float64(1), seqAllocs)
+	snapAllocs := testing.AllocsPerRun(50, func() {
+		var err error
+		_, warmSlab, err = snapDispatch.marshal(warmSlab)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Equal(t, float64(1), snapAllocs)
+}
+
+func TestV2RecoveryPerPageAllocations(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+	prompts := make([][]uint64, 16)
+	for i := range prompts {
+		prompts[i] = make([]uint64, 2000)
+	}
+	setHarnessPrefix(h, testEndpointID, makePrefixSet(0, prompts...))
+	registerPrefixEndpoints(t, s, h, testEndpointID)
+	l, rt := newSenderTestLink(v2CapSequenced, maxV2MessageBytes), newRepairTracker()
+	l.repairs.Store(rt)
+	s.linkList.Store(&[]*peerLink{l})
+	q := l.queue.Load()
+	now := time.Now()
+	rt.addBatch(s, &v2pb.RepairRequest{StateKey: string(testPrefixStateKey), Ranges: []*v2pb.RepairRange{{EndpointId: testEndpointID, Epoch: 1}}}, now)
+	s.promoteRepairs(l, q, rt, now)
+	s.schedule(now)
+	first := takePage(t, q)
+	s.complete(l, q, first, true, now)
+
+	promoteAllocs := testing.AllocsPerRun(20, func() {
+		s.promoteRepairs(l, q, rt, now)
+	})
+	require.Zero(t, promoteAllocs)
+
+	out := &outboundScheduler{remaining: defaultBulkAllowance}
+	warmSlab := make([]byte, 0, seqTargetPageBytes)
+	pageEncodeAllocs := testing.AllocsPerRun(20, func() {
+		p := q.page(q.repair, maxV2MessageBytes, out)
+		if p == nil {
+			t.Fatal("expected repair page")
+		}
+		var err error
+		_, warmSlab, err = p.encode(warmSlab)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.LessOrEqual(t, pageEncodeAllocs, float64(2))
+
+	aggSyncer, _ := newSequenceTestSyncer(t, time.Minute, time.Second)
+	ck := aggSyncer.cacheKey(testStateKey, testEndpointID)
+	aggSyncer.ensureCacheEntry(ck)
+	aggSyncer.recvMu.Lock()
+	defer aggSyncer.recvMu.Unlock()
+	aggSyncer.specs[testStateKey] = &keySpec{aggregate: func(values []any) any { return values[0] }, ttl: time.Minute}
+	aggSyncer.received[testStateKey] = map[string]receivedEndpoint{
+		testEndpointID: {byReplica: map[string]*receivedValue{"r1": {value: "v1"}}},
+	}
+	singleAllocs := testing.AllocsPerRun(50, func() {
+		aggSyncer.refreshAggregateLocked(testStateKey, testEndpointID)
+	})
+	require.LessOrEqual(t, singleAllocs, float64(1))
+
+	aggSyncer.received[testStateKey][testEndpointID].byReplica["r2"] = &receivedValue{value: "v2"}
+	multiAllocs := testing.AllocsPerRun(50, func() {
+		aggSyncer.refreshAggregateLocked(testStateKey, testEndpointID)
+	})
+	require.LessOrEqual(t, multiAllocs, float64(1))
+}
+
+func v2EndpointEntrySize(ev *v2pb.EndpointValue) int {
+	return protowire.SizeTag(2) + protowire.SizeBytes(proto.Size(ev))
+}
+
+func TestV2QueuedMarkerRejectionReleasesPayload(t *testing.T) {
+	for _, mode := range []string{"success", "trim", "bad_utf8"} {
+		t.Run(mode, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+			a, b := "a", "b"
+			if mode == "trim" {
+				a = strings.Repeat("a", 65508)
+			}
+			ids := []string{a, b}
+			if mode == "bad_utf8" {
+				ids = []string{a, "\xff", b}
+			}
+			big := make([]uint64, fwkdl.MaxSequencedElementBytes/8)
+			if mode == "bad_utf8" {
+				setHarnessPrefix(h, a, makePrefixSet(0, []uint64{1}, big))
+			} else {
+				setHarnessPrefix(h, a, makePrefixSet(0, []uint64{1}))
+			}
+			registerPrefixEndpoints(t, s, h, ids...)
+			l := newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
+			s.linkList.Store(&[]*peerLink{l})
+			q := l.queue.Load()
+			s.outbound.refill = time.Now().Add(time.Hour)
+			s.enqueueSequenceMarkersTo(l, q)
+			s.outbound.mu.Lock()
+			ordered := make([]*transfer, len(ids))
+			for i, id := range ids {
+				k := transferKey{id: s.cacheKey(testPrefixStateKey, id)}
+				ordered[i] = q.at(q.index[k])
+				q.index[k] = queueSlot{lane: &q.bulk, idx: i}
+			}
+			copy(q.bulk.entries, ordered)
+			clear(ordered)
+			s.outbound.mu.Unlock()
+
+			if mode == "bad_utf8" {
+				setHarnessPrefix(h, a, makePrefixSet(0, []uint64{1}, big, []uint64{2}))
+			} else {
+				setHarnessPrefix(h, a, makePrefixSet(0, []uint64{1}, big))
+			}
+			registerPrefixEndpoints(t, s, h, a)
+			if mode == "trim" {
+				require.Equal(t, maxV2MessageBytes, q.next().needed)
+				setHarnessPrefix(h, a, makePrefixSet(1, big))
+				registerPrefixEndpoints(t, s, h, a)
+			}
+			win := s.seqSent[testPrefixStateKey][a]
+			old := weak.Make(&win.value.(*attrprefix.PrefixHashSet).Prompts[1-win.base][0])
+			setHarnessPrefix(h, a, nil)
+			s.schedule(s.outbound.refill)
+			sink := &sentFrames{}
+			switch mode {
+			case "bad_utf8":
+				for i := range 2 {
+					p := takePage(t, q)
+					require.Equal(t, ids[i], p.primary.id[1])
+					require.NoError(t, sendTestPage(s, sink, l, q, p))
+				}
+				require.Empty(t, sink.frames)
+			case "success":
+				require.NoError(t, sendTestPage(s, sink, l, q, takePage(t, q)))
+				require.Len(t, sink.frames, 1)
+			}
+			require.Len(t, q.index, 1)
+			hold := takePage(t, q)
+			require.Equal(t, b, hold.primary.id[1])
+			_, _, err := hold.encode(nil)
+			require.NoError(t, err)
+			require.NoError(t, s.Delete(t.Context(), testPrefixStateKey, a))
+			runtime.GC()
+			runtime.GC()
+			require.Nil(t, old.Value(), "discarded payload remained reachable while sibling marker stayed in flight")
+			s.complete(l, q, hold, true, time.Now())
+			runtime.GC()
+			runtime.GC()
+			require.Nil(t, old.Value(), "payload must be collectible after sibling marker completes")
+			runtime.KeepAlive(s)
+		})
+	}
 }
