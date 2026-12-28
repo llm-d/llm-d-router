@@ -2,7 +2,7 @@
 
 ## 2026-12-28
 
-* **Update**: Revised [Isolate per-request plugin panics and fail-stop on shared loops](decisions/plugin_panic_isolation.md) and [decisions/index.md](decisions/index.md) to Position C (Hybrid: named wrappers on core per-request and data-layer hooks, `streamRecoveryInterceptor` on the `ext_proc` gRPC server for remaining synchronous stream panics, and fail-stop for flow-control, health-probe, and startup hooks), reverted `#5902`, and regenerated [`docs/review_playbook.md`](../review_playbook.md) (`#5567`).
+* **Update**: Revised [Isolate per-request plugin panics and fail-stop on shared loops](decisions/plugin_panic_isolation.md) and [decisions/index.md](decisions/index.md) to Position C (Hybrid: named wrappers on core per-request and data-layer hooks, `streamRecoveryInterceptor` on the `ext_proc` gRPC server for remaining synchronous stream panics including stream-goroutine eviction-policy calls with panic rollback in `EvictionQueue.Track` and `RequestEvictor.PreRequest`, and fail-stop for processor-loop flow-control, health-probe, and startup hooks), reverted `#5902`, and regenerated [`docs/review_playbook.md`](../review_playbook.md) (`#5567`).
 
 ## 2026-12-24
 

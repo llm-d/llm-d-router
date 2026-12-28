@@ -72,13 +72,35 @@ func (q *EvictionQueue) Track(item *flowcontrol.EvictionItem) {
 		delete(q.handles, item.RequestID)
 	}
 
-	q.allInFlight[item.RequestID] = item
+	var e *heapEntry
+	tracked := false
+	// Roll back before q.mu unlocks: RequestEvictor.PreRequest runs on the
+	// request goroutine beneath stream or HTTP panic recovery, so an unwind
+	// must not leave an unindexed entry in the heap or leak a half-inserted
+	// entry to concurrent callers.
+	defer func() {
+		if tracked {
+			return
+		}
+		delete(q.allInFlight, item.RequestID)
+		if e != nil && e.index >= 0 {
+			i, last := e.index, q.h.Len()-1
+			q.h.Swap(i, last)
+			q.h.Pop()
+			if i < last {
+				heap.Fix(&q.h, i)
+			}
+		}
+	}()
 
 	if q.filter.Accept(item) {
-		e := &heapEntry{item: item}
+		e = &heapEntry{item: item, index: -1}
 		heap.Push(&q.h, e)
 		q.handles[item.RequestID] = e
 	}
+
+	q.allInFlight[item.RequestID] = item
+	tracked = true
 }
 
 // Untrack removes a request from tracking. Called when a request completes.

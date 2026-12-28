@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: "Isolate per-request plugin panics and fail-stop on shared loops"
-description: "Named wrappers isolate panics on core scheduling, request-control, and data-layer hooks, and an ext_proc stream recovery interceptor catches other synchronous stream panics. Flow-control, health-probe, and startup hooks fail-stop so the process exits and restarts cleanly."
+description: "Named wrappers isolate panics on core scheduling, request-control, and data-layer hooks, and an ext_proc stream recovery interceptor catches other synchronous stream panics. Processor-loop flow-control, health-probe, and startup hooks fail-stop so the process exits and restarts cleanly."
 tags: ["error-handling-and-boundaries", "unr-06"]
 status: stable
 verified: { by: "human:ahg-g", at: "2026-12-28T11:45:59Z" }
@@ -28,9 +28,9 @@ Related rule: [Unjoined timed-out DataProducer goroutines and buffer lifetimes](
 
 Position C.[^issue-5567-ic-7881559724] Named wrappers guard core scheduling, `DataProducer`, request-control, and data-layer extractor hooks. Each wrapper logs the stack trace, records `llm_d_epp_plugin_panics_total` (or the data-layer extract-error counter), and fails the affected request with an internal error. Response observation and cleanup hooks keep the request running. Never skip a deciding plugin, because skipping a filter, screener, or admitter fails open.
 
-On the `ext_proc` gRPC server, `streamRecoveryInterceptor` catches all other synchronous stream panics. It logs the stack trace and returns `codes.Internal` on that stream alone. Any goroutine spawned to call a plugin must recover its own panics.
+On the `ext_proc` gRPC server, `streamRecoveryInterceptor` catches all other synchronous stream panics. That includes unguarded flow-control calls on the stream goroutine: eviction policies in `RequestEvictor.PreRequest` and `RequestEvictor.ResponseBody`, and `DispatchReservationTracker.ReleaseDispatch`. The interceptor logs the stack trace and returns `codes.Internal` on that stream alone. `EvictionQueue.Track` rolls back a failed insertion before it unlocks, so a recovered panic leaves no entry in the heap. Any goroutine spawned to call a plugin must recover its own panics.
 
-Flow-control policies, dynamic `FairnessPolicy.NewState`, health-probe hooks (`Claims`, `CheckReady`, and `EndpointsAPIReady`), and startup hooks stay unguarded and fail-stop. A panic in those hooks exits the process so Kubernetes restarts the replica or fails over the leader lease. That avoids silent stalled dispatch, half-applied state, or a held lease while not ready.
+Flow-control hooks on the processor loop (including `RequestEvictor.EvictN`), `FairnessPolicy.NewState`, health-probe hooks (`Claims`, `CheckReady`, and `EndpointsAPIReady`), and startup hooks stay unguarded and fail-stop. A panic in those hooks exits the process so Kubernetes restarts the replica or fails over the leader lease. That avoids silent stalled dispatch, half-applied state, or a held lease while not ready.
 
 [^issue-5567-ic-7881559724]: [#5567](https://github.com/llm-d/llm-d-router/issues/5567#issuecomment-7881559724) (human:ahg-g)
 [^issue-2105]: [#2105](https://github.com/llm-d/llm-d-router/issues/2105) (human:LukeAVanDrie)

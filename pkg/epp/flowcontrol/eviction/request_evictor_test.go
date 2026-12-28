@@ -471,3 +471,48 @@ func TestRequestEvictor_PreRequest_RegistersBeforeTracking(t *testing.T) {
 
 	assert.True(t, filter.registered, "the registry entry must exist when the request becomes evictable")
 }
+
+func TestRequestEvictor_PreRequest_DeregistersOnTrackPanic(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		ordering flowcontrol.EvictionOrderingPolicy
+		filter   flowcontrol.EvictionFilterPolicy
+	}{
+		{
+			name:     "ordering_policy_panics",
+			ordering: &panicOnIDOrdering{panicID: "poison"},
+			filter:   &acceptAllFilter{},
+		},
+		{
+			name:     "filter_policy_panics",
+			ordering: &testOrdering{},
+			filter:   &panicOnIDFilter{panicID: "poison"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			re := NewRequestEvictor(tt.ordering, tt.filter, NewImmediateResponseEvictor())
+			require.NoError(t, re.PreRequest(ctx, makeInferenceRequest("existing", -1), makeSchedulingResult()))
+
+			require.Panics(t, func() {
+				_ = re.PreRequest(ctx, makeInferenceRequest("poison", -2), makeSchedulingResult())
+			})
+
+			assert.Nil(t, re.EvictionRegistry().Get("poison"))
+			assert.NotNil(t, re.EvictionRegistry().Get("existing"))
+			inFlight, evictable := re.Stats()
+			assert.Equal(t, 1, inFlight)
+			assert.Equal(t, 1, evictable)
+
+			require.NoError(t, re.PreRequest(ctx, makeInferenceRequest("after", -3), makeSchedulingResult()))
+			inFlight, evictable = re.Stats()
+			assert.Equal(t, 2, inFlight)
+			assert.Equal(t, 2, evictable)
+		})
+	}
+}

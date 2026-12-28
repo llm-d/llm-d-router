@@ -131,7 +131,14 @@ func (p *RequestEvictor) PreRequest(
 	// Register first: the request is evictable once the queue tracks it, and the
 	// evictor stores the eviction reason on the registry entry.
 	p.evictionRegistry.Register(requestID, evictCh)
+	tracked := false
+	defer func() {
+		if !tracked {
+			p.evictionRegistry.Deregister(requestID)
+		}
+	}()
 	p.queue.Track(item)
+	tracked = true
 
 	// Bind untrack to the request context's lifetime as a safety net. If the client disconnects and
 	// ResponseBody(EndOfStream) never fires, the callback still cleans up the request. It also runs
