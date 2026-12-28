@@ -28,6 +28,8 @@ package openai
 
 import (
 	"encoding/json"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -213,7 +215,7 @@ func TestExtractUsageStreaming_UsageObjectGuard(t *testing.T) {
 	}
 }
 
-func TestExtractRawUsage(t *testing.T) {
+func TestExtractUsageStreaming_RawUsage(t *testing.T) {
 	tests := []struct {
 		name string
 		raw  json.RawMessage
@@ -251,9 +253,9 @@ func TestExtractRawUsage(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := extractRawUsage(tc.raw)
+			got := extractUsageStreaming([]byte(`data: {"usage":` + string(tc.raw) + `}`))
 			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("extractRawUsage() mismatch (-want +got):\n%s", diff)
+				t.Errorf("extractUsageStreaming() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -320,17 +322,189 @@ func TestExtractUsageStreaming_NullUsageZeroAllocs(t *testing.T) {
 	})
 }
 
-func TestExtractRawUsage_DirectDecodeAllocs(t *testing.T) {
-	raw := json.RawMessage(`{"input_tokens":512,"output_tokens":128,"total_tokens":640,"input_tokens_details":{"cached_tokens":256}}`)
+func TestExtractUsageStreaming_UsageAllocs(t *testing.T) {
+	body := []byte("data: {\"usage\":{\"input_tokens\":512,\"output_tokens\":128,\"total_tokens\":640,\"input_tokens_details\":{\"cached_tokens\":256}}}\n\n")
 
-	// Direct decode stays under 25 allocs; a json.Marshal round-trip exceeds 28 allocs.
-	const maxDirectDecodeAllocs = 25
+	const maxUsageAllocs = 8 // the map decode allocated over 15
 	allocs := testing.AllocsPerRun(100, func() {
-		if u := extractRawUsage(raw); u == nil || u.PromptTokens != 512 {
+		if u := extractUsageStreaming(body); u == nil || u.PromptTokens != 512 {
 			t.Fatalf("unexpected usage: %+v", u)
 		}
 	})
-	if allocs > maxDirectDecodeAllocs {
-		t.Errorf("extractRawUsage allocated %.1f times, ceiling %d", allocs, maxDirectDecodeAllocs)
+	if allocs > maxUsageAllocs {
+		t.Errorf("extractUsageStreaming allocated %.1f times, ceiling %d", allocs, maxUsageAllocs)
+	}
+}
+
+// Corpus for the streaming usage decode.
+func TestExtractUsageStreaming_Corpus(t *testing.T) {
+	u := func(p, c, total, cached int) *request.Usage {
+		out := &request.Usage{PromptTokens: p, CompletionTokens: c, TotalTokens: total}
+		if cached >= 0 {
+			out.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: cached}
+		}
+		return out
+	}
+	roundPastFloat53 := int64(9007199254740992)
+	scaledExponent := int64(1000000000000000000)
+	if strconv.IntSize == 32 {
+		roundPastFloat53 = 0
+		scaledExponent = 0
+	}
+
+	tests := []struct {
+		name, body string
+		want       *request.Usage
+	}{
+		{"empty_object", `data: {"usage":{}}`, u(0, 0, 0, -1)},
+		{"unknown_fields", `data: {"usage":{"unknown":{"a":[1,{"b":"}"}]},"prompt_tokens":7}}`, u(7, 0, 0, -1)},
+		{"wrong_type_usage", `data: {"usage":"oops","response":{"usage":{"input_tokens":3}},"type":"response.completed"}`, u(3, 0, 0, -1)},
+		{"array_usage", `data: {"usage":[]}`, nil},
+		{"number_usage", `data: {"usage":123}`, nil},
+		{"prompt_wins_over_input", `data: {"usage":{"prompt_tokens":1,"input_tokens":2,"completion_tokens":3,"output_tokens":4,"total_tokens":5}}`, u(1, 3, 5, -1)},
+		{"null_prompt_falls_to_input", `data: {"usage":{"prompt_tokens":null,"input_tokens":2,"completion_tokens":null,"output_tokens":4}}`, u(2, 4, 0, -1)},
+		{"malformed_prompt_no_fallback", `data: {"usage":{"prompt_tokens":"x","input_tokens":2,"completion_tokens":true,"output_tokens":4,"total_tokens":"x"}}`, u(0, 0, 0, -1)},
+		{"details_cached_null", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":null}}}`, u(0, 0, 0, 0)},
+		{"input_details_overwrite_null", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":9},"input_tokens_details":{"cached_tokens":null}}}`, u(0, 0, 0, 0)},
+		{"input_details_empty_retains", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":9},"input_tokens_details":{}}}`, u(0, 0, 0, 9)},
+		{"input_details_wrong_type_retains", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":9},"input_tokens_details":0}}`, u(0, 0, 0, 9)},
+		{"input_details_malformed_cached_overwrites", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":9},"input_tokens_details":{"cached_tokens":"x"}}}`, u(0, 0, 0, 0)},
+		{"details_without_cached", `data: {"usage":{"prompt_tokens":7,"prompt_tokens_details":{}}}`, u(7, 0, 0, -1)},
+		{"duplicate_details_last_wins", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":9},"prompt_tokens_details":{}}}`, u(0, 0, 0, -1)},
+		{"duplicate_count_last_wins", `data: {"usage":{"prompt_tokens":1,"prompt_tokens":2}}`, u(2, 0, 0, -1)},
+		{"duplicate_usage_last_wins", `data: {"usage":{"prompt_tokens":1},"usage":{"prompt_tokens":2}}`, u(2, 0, 0, -1)},
+		{"float_and_exponent_counts", `data: {"usage":{"prompt_tokens":100.0,"completion_tokens":1e3,"total_tokens":10e-1}}`, u(100, 1000, 1, -1)},
+		{"string_counts", `data: {"usage":{"prompt_tokens":"1024","completion_tokens":"1e3","total_tokens":"+1"}}`, u(1024, 1000, 1, -1)},
+		{"rejected_counts", `data: {"usage":{"prompt_tokens":-1,"completion_tokens":1.5,"total_tokens":1e100}}`, u(0, 0, 0, -1)},
+		{"rejected_string_counts", `data: {"usage":{"prompt_tokens":" 1","completion_tokens":"NaN","total_tokens":""}}`, u(0, 0, 0, -1)},
+		{"integer_rounds_past_float53", `data: {"usage":{"prompt_tokens":9007199254740993}}`, u(int(roundPastFloat53), 0, 0, -1)},
+		{"inner_key_is_case_sensitive", `data: {"usage":{"Prompt_Tokens":7}}`, u(0, 0, 0, -1)},
+		{"escaped_inner_key", `data: {"usage":{"prompt\u005ftokens":7}}`, u(7, 0, 0, -1)},
+		{"speech_done_wrong_type_usage", "data: {\"type\":\"speech.audio.done\",\"usage\":\"oops\",\"meta\":{\"usage\":{\"prompt_tokens\":1}}}\n" + `data: {"usage":{"prompt_tokens":7}}`, nil},
+		{"speech_non_done_skips", "data: {\"type\":\"speech.audio.delta\",\"usage\":{\"prompt_tokens\":7}}\n" + `data: {"usage":{"prompt_tokens":8}}`, u(8, 0, 0, -1)},
+		{"responses_in_progress_ignored", `data: {"type":"response.in_progress","response":{"usage":{"input_tokens":3}}}`, nil},
+		{"continuous_last_wins", "data: {\"usage\":{\"prompt_tokens\":1}}\n" + `data: {"usage":{"prompt_tokens":2}}`, u(2, 0, 0, -1)},
+		{"wrong_type_type_skips_line", `data: {"type":123,"usage":{"prompt_tokens":7}}`, nil},
+		{"wrong_type_response_skips_line", `data: {"response":"oops","usage":{"prompt_tokens":7}}`, nil},
+		{"null_response_keeps_usage", `data: {"response":null,"usage":{"prompt_tokens":7}}`, u(7, 0, 0, -1)},
+		{"overflow_retains_previous_usage", "data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":4}}\n" + `data: {"usage":{"prompt_tokens":1e1000,"completion_tokens":5}}`, u(7, 4, 0, -1)},
+		{"responses_overflow_retains_previous_usage", "data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":4}}\n" + `data: {"type":"response.completed","response":{"usage":{"unknown":1e1000,"input_tokens":5}}}`, u(7, 4, 0, -1)},
+		{"overflow_count_rejects_usage", `data: {"usage":{"prompt_tokens":1e1000,"completion_tokens":3}}`, nil},
+		{"overflow_unknown_rejects_usage", `data: {"usage":{"unknown":1e1000,"prompt_tokens":7}}`, nil},
+		{"overflow_cached_rejects_usage", `data: {"usage":{"prompt_tokens_details":{"cached_tokens":1e1000}}}`, nil},
+		{"noncanonical_duplicate_is_ignored", `data: {"usage":{"prompt_tokens":2,"Prompt_Tokens":1}}`, u(2, 0, 0, -1)},
+		{"max_int_rounds_out_of_range", `data: {"usage":{"prompt_tokens":9223372036854775807}}`, u(0, 0, 0, -1)},
+		{"overflow_digit_run_preserves_rest", `data: {"usage":{"prompt_tokens":9223372036854775808,"completion_tokens":3}}`, u(0, 3, 0, -1)},
+		{"overflow_digit_run_exponent_scales_back", `data: {"usage":{"prompt_tokens":10000000000000000000e-10,"completion_tokens":10000000000000000000e-1,"total_tokens":"10000000000000000000e-10"}}`, u(1000000000, int(scaledExponent), 1000000000, -1)},
+		{"exponent_overflow_reads_zero", `data: {"usage":{"prompt_tokens":1e19,"completion_tokens":3}}`, u(0, 3, 0, -1)},
+		{"malformed_scaled_exponent_reads_zero", `data: {"usage":{"prompt_tokens":10000000000000000000e-100,"completion_tokens":"10000000000000000000e-10x"}}`, u(0, 0, 0, -1)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, extractUsageStreaming([]byte(tc.body))); diff != "" {
+				t.Errorf("extractUsageStreaming() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Differential check against the map-based decode, over exact-case keys
+// and counts the float64 decode reads exactly: all must agree field for field.
+var usageDiffFields = []string{"prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens", "prompt_tokens_details", "input_tokens_details", "cached_tokens", "unknown"}
+var usageDiffValues = []string{`null`, `0`, `7`, `-1`, `1.5`, `100.0`, `1e3`, `1e100`, `10000000000000000000e-10`, `1e19`, `"1024"`, `"1e3"`, `"x"`, `""`, `" 7"`, `true`, `{}`, `[]`, `{"cached_tokens":9}`, `{"cached_tokens":null}`, `{"cached_tokens":"9"}`, `{"cached_tokens":"x"}`, `{"other":[1,{"b":"}"}]}`, `[1,{"cached_tokens":9}]`}
+
+func usageDiffObject(pairs [][2]int) string {
+	parts := make([]string, len(pairs))
+	for i, p := range pairs {
+		parts[i] = `"` + usageDiffFields[p[0]%len(usageDiffFields)] + `":` + usageDiffValues[p[1]%len(usageDiffValues)]
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+func baselineUsageDecode(raw json.RawMessage) *request.Usage {
+	var fields map[string]any
+	if json.Unmarshal(raw, &fields) != nil {
+		return nil
+	}
+	return usageFromFields(fields)
+}
+
+func checkUsageDiff(t *testing.T, raw string) {
+	t.Helper()
+	got := extractUsageStreaming([]byte(`data: {"usage":` + raw + `}`))
+	if diff := cmp.Diff(baselineUsageDecode(json.RawMessage(raw)), got); diff != "" {
+		t.Fatalf("usage %s mismatch vs baseline (-want +got):\n%s", raw, diff)
+	}
+}
+
+// Every field/value alone and every ordered pair: pairs cover alias
+// precedence, details overwrite in both orders, and duplicate keys.
+func TestExtractUsageStreaming_MatchesBaselineCorpus(t *testing.T) {
+	cases := 0
+	for f := range usageDiffFields {
+		for v := range usageDiffValues {
+			checkUsageDiff(t, usageDiffObject([][2]int{{f, v}}))
+			cases++
+		}
+	}
+	for f1 := range usageDiffFields {
+		for f2 := range usageDiffFields {
+			for v1 := range usageDiffValues {
+				for v2 := range usageDiffValues {
+					checkUsageDiff(t, usageDiffObject([][2]int{{f1, v1}, {f2, v2}}))
+					cases++
+				}
+			}
+		}
+	}
+	for _, raw := range []string{``, `null`, `{}`, `[]`, `"oops"`, `123`, `true`, `{bad`, `{} {}`, ` {"prompt_tokens":7} `} {
+		checkUsageDiff(t, raw)
+		cases++
+	}
+	singles := len(usageDiffFields) * len(usageDiffValues)
+	if want := singles + singles*singles + 10; cases != want {
+		t.Fatalf("ran %d differential cases, want %d", cases, want)
+	}
+}
+
+// FuzzExtractUsageStreamingMatchesBaseline builds usage objects from byte pairs.
+func FuzzExtractUsageStreamingMatchesBaseline(f *testing.F) {
+	f.Add([]byte{})
+	for field := range usageDiffFields {
+		for value := range usageDiffValues {
+			f.Add([]byte{byte(field), byte(value)})
+		}
+	}
+	for _, seed := range [][]byte{{0, 2, 1, 8, 2, 2, 3, 2, 4, 6}, {5, 16, 6, 17}, {5, 16, 6, 14}, {0, 2, 0, 0, 1, 2}} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		pairs := make([][2]int, 0, 8)
+		for i := 0; i+1 < len(data) && len(pairs) < 8; i += 2 {
+			pairs = append(pairs, [2]int{int(data[i]), int(data[i+1])})
+		}
+		checkUsageDiff(t, usageDiffObject(pairs))
+	})
+}
+
+var extractUsageStreamingSink *request.Usage
+
+// BenchmarkExtractUsageStreaming: with_usage/responses_completed are per
+// usage frame (one per default stream, per chunk with continuous stats);
+// usage_null/without_usage delta frames must not move.
+func BenchmarkExtractUsageStreaming(b *testing.B) {
+	for _, tc := range []struct{ name, body string }{
+		{"with_usage", "data: {\"id\":\"chatcmpl-9f2\",\"object\":\"chat.completion.chunk\",\"created\":1767225600,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[],\"usage\":{\"prompt_tokens\":512,\"completion_tokens\":128,\"total_tokens\":640,\"prompt_tokens_details\":{\"cached_tokens\":256}}}\n\n"},
+		{"responses_completed", "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_9f2\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}],\"usage\":{\"input_tokens\":512,\"output_tokens\":128,\"total_tokens\":640,\"input_tokens_details\":{\"cached_tokens\":256}}}}\n\n"},
+		{"usage_null", "data: {\"id\":\"chatcmpl-9f2\",\"object\":\"chat.completion.chunk\",\"created\":1767225600,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token\"},\"finish_reason\":null}],\"usage\":null}\n\n"},
+		{"without_usage", "data: {\"id\":\"chatcmpl-9f2\",\"object\":\"chat.completion.chunk\",\"created\":1767225600,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token\"},\"finish_reason\":null}]}\n\n"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			b.ReportAllocs()
+			for b.Loop() {
+				extractUsageStreamingSink = extractUsageStreaming(body)
+			}
+		})
 	}
 }
