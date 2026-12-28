@@ -448,7 +448,7 @@ func (r *RedisIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (Bl
 		return EmptyBlockHash, err
 	}
 	if len(vals) == 0 {
-		return EmptyBlockHash, fmt.Errorf("engine key not found: %s", engineKey.String())
+		return EmptyBlockHash, fmt.Errorf("%w: engine key not found: %s", ErrNoRequestKey, engineKey.String())
 	}
 
 	hash, err := strconv.ParseUint(vals[0], 10, 64)
@@ -456,7 +456,7 @@ func (r *RedisIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (Bl
 		return EmptyBlockHash, fmt.Errorf("invalid hash format: %s", vals[0])
 	}
 	if BlockHash(hash) == EmptyBlockHash {
-		return EmptyBlockHash, fmt.Errorf("engine key %s ends inside a canonical block", engineKey.String())
+		return EmptyBlockHash, fmt.Errorf("%w: engine key %s ends inside a canonical block", ErrNoRequestKey, engineKey.String())
 	}
 	return BlockHash(hash), nil
 }

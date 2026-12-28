@@ -778,10 +778,10 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceT
 func (m *InMemoryIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error) {
 	rks, found := m.engineToRequestKeys.Get(engineKey)
 	if !found || len(rks) == 0 {
-		return EmptyBlockHash, fmt.Errorf("engine key not found: %s", engineKey.String())
+		return EmptyBlockHash, fmt.Errorf("%w: engine key not found: %s", ErrNoRequestKey, engineKey.String())
 	}
 	if rks[len(rks)-1] == EmptyBlockHash {
-		return EmptyBlockHash, fmt.Errorf("engine key %s ends inside a canonical block", engineKey.String())
+		return EmptyBlockHash, fmt.Errorf("%w: engine key %s ends inside a canonical block", ErrNoRequestKey, engineKey.String())
 	}
 	return rks[len(rks)-1], nil
 }

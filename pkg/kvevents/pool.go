@@ -17,6 +17,7 @@ package kvevents
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -149,6 +150,20 @@ const reasonUnresolvedParent = "unresolved_parent"
 // reasonUnresolvedBlocks labels a skipped store without tokens, such as the
 // offload of a stored block, none of whose blocks the index maps.
 const reasonUnresolvedBlocks = "unresolved_blocks"
+
+// reasonIndexReadFailed labels a skipped store whose parent or blocks the index
+// could not look up, such as during an outage of its Redis server.
+const reasonIndexReadFailed = "index_read_failed"
+
+// skipReason returns the reason for a store skipped after GetRequestKey returned
+// err: unresolved when the index has no request key, and reasonIndexReadFailed when
+// it could not be read.
+func skipReason(err error, unresolved string) string {
+	if err == nil || errors.Is(err, kvblock.ErrNoRequestKey) {
+		return unresolved
+	}
+	return reasonIndexReadFailed
+}
 
 // anchorableStore reports whether ev's engine blocks are smaller than the
 // canonical block, divide it evenly and carry their tokens, so that each one
@@ -1151,9 +1166,13 @@ func (p *Pool) handleDeviceTierUpdate(
 
 	seen := make(map[kvblock.BlockHash]struct{})
 	var resolvedKeys []kvblock.BlockHash
+	var readErr error
 	for _, ek := range engineKeys {
 		rk, err := p.index.GetRequestKey(ctx, ek)
 		if err != nil {
+			if !errors.Is(err, kvblock.ErrNoRequestKey) {
+				readErr = err
+			}
 			continue
 		}
 		if _, ok := seen[rk]; !ok {
@@ -1165,10 +1184,11 @@ func (p *Pool) handleDeviceTierUpdate(
 	if len(resolvedKeys) == 0 {
 		// An anchored block is known, although no request key maps to it.
 		if !p.anchors.hasAny(podIdentifier, engineKeys) {
-			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reasonUnresolvedBlocks).Inc()
+			metrics.KVEventStoresSkipped.WithLabelValues(
+				cacheKindLabel(specKind), skipReason(readErr, reasonUnresolvedBlocks)).Inc()
 		}
 		debugLogger.Info("no indexed engine keys found for device-tier update, skipping",
-			"podIdentifier", podIdentifier, "engineKeyCount", len(engineKeys))
+			"podIdentifier", podIdentifier, "engineKeyCount", len(engineKeys), "readError", readErr)
 		return false
 	}
 
@@ -1258,10 +1278,14 @@ func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIde
 	for _, s := range stores {
 		var hashes []uint64
 		var engineKeys, requestKeys []kvblock.BlockHash
+		var readErr error
 		for _, hash := range s.hashes {
 			engineKey := namespacedEngineKey(modelSeed, hash)
 			rk, err := p.index.GetRequestKey(ctx, engineKey)
 			if err != nil {
+				if !errors.Is(err, kvblock.ErrNoRequestKey) {
+					readErr = err
+				}
 				continue
 			}
 			hashes = append(hashes, hash)
@@ -1269,7 +1293,8 @@ func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIde
 			requestKeys = append(requestKeys, rk)
 		}
 		if len(requestKeys) == 0 {
-			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(s.kind), "unresolved_window_blocks").Inc()
+			metrics.KVEventStoresSkipped.WithLabelValues(
+				cacheKindLabel(s.kind), skipReason(readErr, "unresolved_window_blocks")).Inc()
 			continue
 		}
 		if err := p.windowIndex.Add(ctx, engineKeys, requestKeys, s.entries); err != nil {
@@ -1391,16 +1416,16 @@ func (p *Pool) anchoredStore(
 		// Short auxiliary streams must not probe the backing index.
 		allowIndex := ev.GroupIdx == nil || len(ev.Tokens) >= canonical ||
 			(groupMeta.Kind == string(specKind) && groupMeta.BlockSize == size)
-		var resolved bool
-		head, resolved = p.resumeParent(ctx, scope, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical, allowIndex)
-		if !resolved {
-			metrics.KVEventStoresSkipped.WithLabelValues(
-				cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
+		var err error
+		head, err = p.resumeParent(ctx, scope, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical, allowIndex)
+		if err != nil {
+			reason := skipReason(err, reasonUnresolvedSubCanonicalParent)
+			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
 			log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 				"podIdentifier", podIdentifier,
 				"groupIdx", ev.GroupIdx,
 				"cacheKind", specKind,
-				"reason", reasonUnresolvedSubCanonicalParent,
+				"reason", reason,
 				"parentHash", ev.ParentHash,
 				"numTokens", len(ev.Tokens),
 				"numBlockHashes", len(ev.BlockHashes),
@@ -1475,30 +1500,31 @@ func (p *Pool) anchoredStore(
 
 // resumeParent returns the residual a store of engine block size size chains
 // from when its parent is parentKey. A persisted index can supply a parent
-// without an anchor only at a canonical block boundary.
+// without an anchor only at a canonical block boundary. The error wraps
+// kvblock.ErrNoRequestKey unless the index could not be read.
 func (p *Pool) resumeParent(
 	ctx context.Context, scope blockScope, parentKey kvblock.BlockHash, size, canonical int, allowIndex bool,
-) (residual, bool) {
+) (residual, error) {
 	if parent, found := p.anchors.lookup(scope.podIdentifier, parentKey); found {
 		if parent.node.blockSize != size {
-			return residual{}, false
+			return residual{}, kvblock.ErrNoRequestKey
 		}
 		head := parent.resume(canonical)
 		// Anchors are shared across groups and can outlive a page in one group.
 		if scope.groupIdx != noGroupIdx && scope.deviceTier == defaultEventSourceDeviceTier &&
 			len(head.pageHashes) > 0 && !p.dedup.holds(scope, head.pageHashes) {
-			return residual{}, false
+			return residual{}, kvblock.ErrNoRequestKey
 		}
-		return head, true
+		return head, nil
 	}
 	if !allowIndex {
-		return residual{}, false
+		return residual{}, kvblock.ErrNoRequestKey
 	}
 	key, err := p.index.GetRequestKey(ctx, parentKey)
 	if err != nil {
-		return residual{}, false
+		return residual{}, err
 	}
-	return residual{key: key}, true
+	return residual{key: key}, nil
 }
 
 // processEventBatch processes a batch of events using type switches.
@@ -1655,13 +1681,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// canonical block yield no request key, so their hashes stay
 					// unmapped and a child naming one as parent cannot resolve it.
 					if subCanonicalStore(ev, p.tokenProcessor.BlockSize()) {
-						metrics.KVEventStoresSkipped.WithLabelValues(
-							cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
+						reason := skipReason(err, reasonUnresolvedSubCanonicalParent)
+						metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
 						log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 							"podIdentifier", podIdentifier,
 							"groupIdx", ev.GroupIdx,
 							"cacheKind", specKind,
-							"reason", reasonUnresolvedSubCanonicalParent,
+							"reason", reason,
 							"parentHash", ev.ParentHash,
 							"parentEngineKey", parentEngineKey,
 							"numTokens", len(ev.Tokens),
@@ -1670,7 +1696,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 						continue
 					}
 					metrics.KVEventStoresSkipped.WithLabelValues(
-						cacheKindLabel(specKind), reasonUnresolvedParent).Inc()
+						cacheKindLabel(specKind), skipReason(err, reasonUnresolvedParent)).Inc()
 					debugLogger.Error(err, "Failed to get request key for parent block",
 						"parentHash", ev.ParentHash,
 						"parentEngineKey", parentEngineKey,
