@@ -203,7 +203,7 @@ func TestConcurrentRecordAndPublish(t *testing.T) {
 func TestPublishTpot(t *testing.T) {
 	load := loadAtDispatch{tokens: 2048, requests: 3}
 
-	t.Run("publishes both axes from completed requests", func(t *testing.T) {
+	t.Run("publishes_both_axes_from_completed_requests", func(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
 		state := p.stateFor(testEndpointID)
 		for i := range 10 {
@@ -224,7 +224,7 @@ func TestPublishTpot(t *testing.T) {
 		assert.InDelta(t, 0.0245, byRequests.Buckets[0].P50, 0.002)
 	})
 
-	t.Run("decays with the ttft windows", func(t *testing.T) {
+	t.Run("decays_with_the_ttft_windows", func(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
 		state := p.stateFor(testEndpointID)
 		for range 20 {

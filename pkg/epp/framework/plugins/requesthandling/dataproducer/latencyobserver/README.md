@@ -114,9 +114,22 @@ Four snapshots are published per endpoint, identical in shape and differing only
 The TPOT observation is one per completed streaming request: the decode span, from the first token to
 the completion, divided by the output-token count less one. The count is the usage block's
 `completion_tokens` when the response reported one, else the number of stream events the response
-carried; a client receives a usage block only when it asks for one, so most streaming traffic uses
-the event count, which approximates the token count. A non-streaming response reports no decode
-span and produces no TPOT observation.
+carried. A non-streaming response reports no decode span and produces no TPOT observation; a
+response that ended on an error status or was cut short is skipped.
+
+Usage is present when the client asks for it, when `requestHandler.requestStreamUsage: true` is set
+(the EPP requests usage and strips that frame before it reaches the client), or with vLLM's
+`--enable-force-include-usage`, which adds usage to every chat-completions and completions stream.
+Without one of those the event count stands in, which approximates the token count and biases the
+observation:
+
+- an extra role chunk is one event: the OpenAI parser counts every `data:` line except `[DONE]`, and
+  vLLM sends a role chunk first, so the events are N+1 and the denominator N instead of N-1. The
+  observation is low by about 1/N - 2.5% at 40 tokens (41 events) and 10% at 10 tokens.
+- `stream_interval` above 1 puts k tokens in each event: the event count is about N/k and the
+  observation comes out about k times too high.
+- `n` above 1 sums the count across samples: the observation is divided by about n. The existing
+  request metrics share that issue.
 
 Each snapshot carries:
 

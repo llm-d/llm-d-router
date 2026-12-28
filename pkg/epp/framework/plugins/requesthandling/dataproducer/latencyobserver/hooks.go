@@ -188,17 +188,27 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 // and excludes the queueing before the request was dispatched.
 //
 // The denominator is the completion-token count the response reported when there
-// is one, else the number of stream events it delivered. Clients get a usage
-// block only when they ask for it, so most streaming traffic has no reported
-// count; the event count is an approximation of the token count, which is what
-// makes the observation seconds per output token rather than a measured token
-// interval.
+// is one, else the number of stream events it delivered. Usage is present when
+// the client asks for it, when requestHandler.requestStreamUsage is enabled (the
+// EPP requests usage and strips that frame before it reaches the client), or with
+// vLLM's --enable-force-include-usage; otherwise the event count stands in,
+// which approximates the token count.
 func (p *Observer) observeCompletedRequest(ctx context.Context, requestID string, response *fwkrh.Response) {
 	if !response.Streaming {
 		return
 	}
+	// The engine stamps completion timestamps on every end-of-stream chunk, so a
+	// stream that ended on an error status or was cut short would otherwise be
+	// measured as a decode span. Only a naturally terminated, non-error stream
+	// yields an observation, matching the latency reporter's completed outcome.
+	if response.TerminationCause != fwkrh.TerminationCauseNatural || response.IsErrorResponse() {
+		return
+	}
+	// The usage block's count is a reported count whenever there is one, even 1
+	// token: a single-token response has no decode interval and is skipped. The
+	// stream-event count stands in only when the response reported no usage.
 	tokens := response.Usage.CompletionTokens
-	if tokens <= 1 {
+	if tokens <= 0 {
 		tokens = response.StreamedEvents
 	}
 	if tokens <= 1 {
@@ -214,9 +224,6 @@ func (p *Observer) observeCompletedRequest(ctx context.Context, requestID string
 		return
 	}
 	tpot := complete.Sub(first).Seconds() / float64(tokens-1)
-	if tpot <= 0 {
-		return
-	}
 	recorded := p.recordTpot(ctx, dispatch.endpointID, tpot, dispatch.load)
 	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
 		if !recorded {
