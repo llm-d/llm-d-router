@@ -82,6 +82,8 @@ var (
 	}
 )
 
+var errNoMessages = errors.New("invalid messages request: must have at least one message")
+
 // compile-time type validation
 var (
 	_ fwkrh.Parser            = &AnthropicParser{}
@@ -143,7 +145,10 @@ func (p *AnthropicParser) ParseRequest(_ context.Context, body []byte, headers m
 	var bodyMap map[string]any
 	var messagesReq *request.MessagesRequest
 	if !countTokens {
-		bodyMap, messagesReq = parseMessagesEnvelope(body)
+		var err error
+		if bodyMap, messagesReq, err = parseMessagesEnvelope(body); err != nil {
+			return nil, err
+		}
 	}
 	if messagesReq == nil {
 		var err error
@@ -185,9 +190,9 @@ func (p *AnthropicParser) ParseRequest(_ context.Context, body []byte, headers m
 
 // parseMessagesEnvelope builds a /v1/messages request and its payload in one pass
 // over body, and leaves messages, system, and tools undecoded until they are read.
-// The request is nil if the result could differ from decodeMessages, which then
-// also produces the error for a body that it rejects.
-func parseMessagesEnvelope(body []byte) (map[string]any, *request.MessagesRequest) {
+// The request and error are nil if the result could differ from decodeMessages,
+// which then also produces the error for a body that it rejects.
+func parseMessagesEnvelope(body []byte) (map[string]any, *request.MessagesRequest, error) {
 	scan := func(key []byte, i int) (int, bool) {
 		if shape := fieldShapes[string(key)]; shape != nil {
 			return shape.Scan(body, i)
@@ -196,27 +201,29 @@ func parseMessagesEnvelope(body []byte) (map[string]any, *request.MessagesReques
 	}
 	payload, ok := parserutil.UnmarshalStrictEnvelopeFunc(body, scan, reqcommon.FieldSystem)
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
+	}
+	req := &request.MessagesRequest{}
+	// decodeMessages reports a cache_salt of the wrong type before empty messages.
+	switch salt := payload[reqcommon.FieldCacheSalt].(type) {
+	case nil:
+	case string:
+		req.CacheSalt = salt
+	default:
+		return nil, nil, nil
 	}
 	messages, ok := payload[reqcommon.FieldMessages].(json.RawMessage)
 	if !ok || len(bytes.TrimSpace(messages[1:len(messages)-1])) == 0 {
-		return nil, nil
+		return nil, nil, errNoMessages
 	}
-	req := (&request.MessagesRequest{}).WithRawMessages(messages)
+	req.WithRawMessages(messages)
 	if system, ok := payload[reqcommon.FieldSystem].(json.RawMessage); ok {
 		req.WithRawSystem(system)
 	}
 	if tools, ok := payload[reqcommon.FieldTools].(json.RawMessage); ok {
 		req.WithRawTools(tools)
 	}
-	switch salt := payload[reqcommon.FieldCacheSalt].(type) {
-	case nil:
-	case string:
-		req.CacheSalt = salt
-	default:
-		return nil, nil
-	}
-	return payload, req
+	return payload, req, nil
 }
 
 // decodeMessages decodes a whole /v1/messages body.
@@ -230,7 +237,7 @@ func decodeMessages(body []byte) (*request.MessagesRequest, error) {
 		return nil, fmt.Errorf("error parsing messages request: %w", err)
 	}
 	if len(req.Messages()) == 0 {
-		return nil, errors.New("invalid messages request: must have at least one message")
+		return nil, errNoMessages
 	}
 	return &req, nil
 }

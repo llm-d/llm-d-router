@@ -273,6 +273,10 @@ func TestAnthropicParser_RequestErrorText(t *testing.T) {
 			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.tools of type []request.AnthropicTool",
 		},
 		{
+			name: "two_errors_empty_messages_then_cache_salt", body: `{"messages":[],"cache_salt":1}`, wantField: "cache_salt",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.cache_salt of type string",
+		},
+		{
 			name: "two_errors_stream_then_tools", body: `{"messages":[{"role":"user","content":"hi"}],"stream":"x","tools":1}`, wantField: "tools",
 			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.tools of type []request.AnthropicTool",
 		},
