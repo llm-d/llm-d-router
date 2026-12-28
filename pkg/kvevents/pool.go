@@ -994,6 +994,10 @@ func (p *Pool) clearTier(ctx context.Context, podIdentifier, deviceTier string, 
 // canonical block are dropped. The cache salt goes to the canonical block holding
 // its engine block.
 //
+// When neither block size divides the other, items carrying offsets and lengths
+// (SGLang) are placed by their token spans instead, since an engine block then
+// straddles a canonical boundary.
+//
 // When all entries are nil (text-only prompts), this simply produces a nil-filled
 // slice of the correct length.
 func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonicalBlockSize, numTokens int) []*kvblock.BlockExtraFeatures {
@@ -1002,7 +1006,16 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 	if canonicalBlockCount == 0 {
 		return nil
 	}
-	if engineBlockCount == 0 || engineBlockCount == canonicalBlockCount {
+	if engineBlockCount == 0 {
+		return engineFeatures
+	}
+	if size := numTokens / engineBlockCount; size*engineBlockCount == numTokens &&
+		size%canonicalBlockSize != 0 && canonicalBlockSize%size != 0 {
+		if spanned, ok := realignBySpan(engineFeatures, size, canonicalBlockSize, canonicalBlockCount); ok {
+			return spanned
+		}
+	}
+	if engineBlockCount == canonicalBlockCount {
 		return engineFeatures
 	}
 
@@ -1058,6 +1071,53 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 	}
 
 	return canonical
+}
+
+// realignBySpan tags each canonical block with the MM items whose token spans overlap it, once per item,
+// and puts each engine block's cache salt on the canonical block holding its first token.
+// ok is false unless every item has a usable offset and a length.
+func realignBySpan(engineFeatures []*kvblock.BlockExtraFeatures, engineBlockSize, canonicalBlockSize, canonicalBlockCount int) ([]*kvblock.BlockExtraFeatures, bool) {
+	canonical := make([]*kvblock.BlockExtraFeatures, canonicalBlockCount)
+	lastItem := make([]int, canonicalBlockCount)
+	for c := range lastItem {
+		lastItem[c] = -1
+	}
+	item := -1
+	for e, ef := range engineFeatures {
+		if ef == nil {
+			continue
+		}
+		if !offsetsUsable(ef, engineBlockSize) || len(ef.MMLengths) != len(ef.MMHashes) {
+			return nil, false
+		}
+		blockStart := e * engineBlockSize
+		for k, hash := range ef.MMHashes {
+			if ef.MMOffsets[k] >= 0 || item < 0 {
+				item++
+			}
+			start, end := itemSpan(ef, k, engineBlockSize)
+			last := min((blockStart+end-1)/canonicalBlockSize, canonicalBlockCount-1)
+			for c := (blockStart + start) / canonicalBlockSize; start < end && c <= last; c++ {
+				if lastItem[c] != item {
+					lastItem[c] = item
+					features := featuresAt(canonical, c)
+					features.MMHashes = append(features.MMHashes, hash)
+				}
+			}
+		}
+		if c := blockStart / canonicalBlockSize; ef.CacheSalt != "" && c < canonicalBlockCount {
+			featuresAt(canonical, c).CacheSalt = ef.CacheSalt
+		}
+	}
+	return canonical, true
+}
+
+// featuresAt returns canonical[c], creating it when nil.
+func featuresAt(canonical []*kvblock.BlockExtraFeatures, c int) *kvblock.BlockExtraFeatures {
+	if canonical[c] == nil {
+		canonical[c] = &kvblock.BlockExtraFeatures{}
+	}
+	return canonical[c]
 }
 
 // continuesFromPrevBlock reports whether first continues the last item of prev
@@ -1164,20 +1224,30 @@ func (p *Pool) handleDeviceTierUpdate(
 		return false
 	}
 
-	seen := make(map[kvblock.BlockHash]struct{})
-	var resolvedKeys []kvblock.BlockHash
+	// An engine key that ends inside a canonical block does not name the block.
+	named := make([]kvblock.BlockHash, 0, len(engineKeys))
 	var readErr error
 	for _, ek := range engineKeys {
-		rk, err := p.index.GetRequestKey(ctx, ek)
-		if err != nil {
-			if !errors.Is(err, kvblock.ErrNoRequestKey) {
-				readErr = err
-			}
-			continue
+		_, err := p.index.GetRequestKey(ctx, ek)
+		if err == nil {
+			named = append(named, ek)
+		} else if !errors.Is(err, kvblock.ErrNoRequestKey) {
+			readErr = err
 		}
-		if _, ok := seen[rk]; !ok {
-			seen[rk] = struct{}{}
-			resolvedKeys = append(resolvedKeys, rk)
+	}
+	groups, err := p.index.GetRequestKeys(ctx, named)
+	if err != nil {
+		readErr = err
+	}
+	seen := make(map[kvblock.BlockHash]struct{})
+	var storedKeys, resolvedKeys []kvblock.BlockHash
+	for i, requestKeys := range groups {
+		for _, rk := range requestKeys {
+			if _, ok := seen[rk]; !ok {
+				seen[rk] = struct{}{}
+				storedKeys = append(storedKeys, named[i])
+				resolvedKeys = append(resolvedKeys, rk)
+			}
 		}
 	}
 
@@ -1192,7 +1262,8 @@ func (p *Pool) handleDeviceTierUpdate(
 		return false
 	}
 
-	if err := p.indexFor(ctx).Add(ctx, nil, resolvedKeys, podEntries); err != nil {
+	// The engine removes the block from the tier by the same engine keys.
+	if err := p.indexFor(ctx).Add(ctx, storedKeys, resolvedKeys, podEntries); err != nil {
 		debugLogger.Error(err, "Failed to add device-tier update to index",
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
 		return false
@@ -1208,11 +1279,11 @@ func (p *Pool) addToMappedRequestKeys(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 	podEntries []kvblock.PodEntry, scope blockScope, format kvblock.CacheFormat,
 ) bool {
-	requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
+	storedKeys, requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
 	if requestKeys == nil {
 		return false
 	}
-	if err := p.indexFor(ctx).Add(ctx, nil, requestKeys, podEntries); err != nil {
+	if err := p.indexFor(ctx).Add(ctx, storedKeys, requestKeys, podEntries); err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
@@ -1225,36 +1296,37 @@ func (p *Pool) addToMappedRequestKeys(
 // mappedRequestKeys returns the request keys the index maps engineKeys to, for
 // the canonical blocks ev holds every token of. An engine block smaller than
 // the canonical block holds part of one, and its request key counts only when
-// ev carries the rest of that block. The result is nil unless those keys
-// account for every whole canonical block in ev's tokens.
+// ev carries the rest of that block. storedKeys holds the engine key that
+// completes each of them. The results are nil unless the request keys account
+// for every whole canonical block in ev's tokens.
 func (p *Pool) mappedRequestKeys(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash, canonicalBlockSize int,
-) []kvblock.BlockHash {
+) (storedKeys, requestKeys []kvblock.BlockHash) {
 	want := len(ev.Tokens) / canonicalBlockSize
 	size := engineBlockSize(ev)
 	if want == 0 || size <= 0 {
-		return nil
+		return nil, nil
 	}
 	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
 	if err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
-		return nil
+		return nil, nil
 	}
 	held := make(map[kvblock.BlockHash]int, len(engineKeys))
-	var requestKeys []kvblock.BlockHash
-	for _, rks := range groups {
+	for i, rks := range groups {
 		for _, rk := range rks {
 			before := held[rk]
 			held[rk] = before + size/len(rks)
 			if before < canonicalBlockSize && held[rk] >= canonicalBlockSize {
+				storedKeys = append(storedKeys, engineKeys[i])
 				requestKeys = append(requestKeys, rk)
 			}
 		}
 	}
 	if len(requestKeys) != want {
-		return nil
+		return nil, nil
 	}
-	return requestKeys
+	return storedKeys, requestKeys
 }
 
 // windowStore is a sliding-window store that processEventBatch holds for
@@ -1740,7 +1812,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// Tokens don't fill a complete canonical block; no realignment needed
 					// since TokensToKVBlockKeys will produce zero keys anyway.
 					extraFeatures = nil
-				} else if len(extraFeatures) != canonicalBlockCount {
+				} else {
 					extraFeatures = realignExtraFeatures(extraFeatures, p.tokenProcessor.BlockSize(), len(ev.Tokens))
 				}
 			}

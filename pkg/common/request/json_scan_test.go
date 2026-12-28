@@ -49,6 +49,74 @@ func splitJSONObject(data []byte) (map[string]json.RawMessage, bool) {
 	return fields, true
 }
 
+func TestVisitJSONObjectNumbersFieldScanner(t *testing.T) {
+	cases := []struct {
+		name     string
+		data     string
+		rejected string // key whose value the scanner refuses
+		wantOK   bool
+		wantSafe bool
+		want     map[string]string
+	}{
+		{
+			name:     "numbers_in_scanned_values_are_not_checked",
+			data:     ` {"heavy":[1e999],"n":1,"s":"x"} `,
+			wantOK:   true,
+			wantSafe: true,
+			want:     map[string]string{"heavy": `[1e999]`, "n": `1`, "s": `"x"`},
+		},
+		{
+			name:   "numbers_in_other_values_are_checked",
+			data:   `{"n":1e999,"heavy":[1]}`,
+			wantOK: true,
+			want:   map[string]string{"heavy": `[1]`, "n": `1e999`},
+		},
+		{
+			name:     "escaped_key",
+			data:     `{"he\u0061vy":"x"}`,
+			wantOK:   true,
+			wantSafe: true,
+			want:     map[string]string{"heavy": `"x"`},
+		},
+		{
+			name:     "scanner_refuses_the_value",
+			data:     `{"n":1,"heavy":{}}`,
+			rejected: "heavy",
+			wantSafe: true,
+			want:     map[string]string{"n": `1`},
+		},
+		{
+			name:     "value_is_missing",
+			data:     `{"heavy": `,
+			wantSafe: true,
+			want:     map[string]string{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.data)
+			scan := func(key []byte, i int) (int, bool) {
+				if string(key) != "heavy" {
+					return i, true
+				}
+				end, _, ok := ScanJSONValue(data, i, 1)
+				return end, ok && string(key) != tc.rejected
+			}
+			got := map[string]string{}
+			ok, safe, err := VisitJSONObjectNumbers(data, scan, func(key []byte, raw json.RawMessage, _ bool) error {
+				got[string(key)] = string(raw)
+				return nil
+			})
+			if ok != tc.wantOK || safe != tc.wantSafe || err != nil {
+				t.Errorf("VisitJSONObjectNumbers() = (%v, %v, %v), want (%v, %v, nil)", ok, safe, err, tc.wantOK, tc.wantSafe)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("visited members mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestVisitJSONObjectBytes(t *testing.T) {
 	data := []byte(`{"choices":[1,2],"ind\u0065x":3,"a\"b":"c"}`)
 	want, valid := splitJSONObject(data)

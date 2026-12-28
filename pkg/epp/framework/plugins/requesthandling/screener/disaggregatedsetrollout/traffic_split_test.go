@@ -145,7 +145,7 @@ func splitCandidates(stable, canary int) []fwksched.Endpoint {
 	return out
 }
 
-func seedSplitPods(t *testing.T, screener *Screener, stable, canary int) {
+func seedSplitPods(t testing.TB, screener *Screener, stable, canary int) {
 	t.Helper()
 	for i := range stable {
 		for _, role := range []string{"prefill", "decode"} {
@@ -352,6 +352,15 @@ func TestReconfigureEnablesSplitOnTrackedPods(t *testing.T) {
 	}
 	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("after reload team-a must reach the canary, got %.3f", got)
+	}
+	disable, err := screener.PrepareReconfigure(reconfigureParams(t, config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	disable()
+	snapshot := screener.distributionSnapshot()
+	if snapshot.split != nil || !approx(snapshot.shares["canary-rev"], 2.0/6.0) {
+		t.Fatalf("after disabling split: split=%v canary share=%.4f, want nil and 0.3333", snapshot.split, snapshot.shares["canary-rev"])
 	}
 }
 
@@ -710,5 +719,42 @@ func TestScreenerRoutedRequestBeforeFirstPodNotification(t *testing.T) {
 	request := &fwksched.InferenceRequest{Headers: map[string]string{metadata.FlowFairnessIDKey: "team-a"}}
 	if got := screenCandidates(t, screener, request, splitCandidates(4, 2)); len(got) != 0 {
 		t.Fatalf("got %d endpoints before any Pod is known, want none", len(got))
+	}
+}
+
+func BenchmarkPodNotificationUpdate(b *testing.B) {
+	noSplit := validConfig()
+	noSplit.RevisionGating.Mode = GatingModeMaxRole
+	cases := []struct {
+		name   string
+		config Config
+	}{
+		{"no_split", noSplit},
+		{"with_split", splitConfig(map[string]float64{"canary": 5})},
+	}
+	events := make([]fwkdl.NotificationEvent, 0, 16)
+	for i := range 4 {
+		for _, role := range []string{"prefill", "decode"} {
+			events = append(events,
+				podEvent(b, classPod(fmt.Sprintf("s-%s-%d", role, i), "stable-rev", role, "stable"), fwkdl.EventAddOrUpdate),
+				podEvent(b, classPod(fmt.Sprintf("c-%s-%d", role, i), "canary-rev", role, "canary"), fwkdl.EventAddOrUpdate),
+			)
+		}
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			screener := newTestScreener(tc.config)
+			seedSplitPods(b, screener, 4, 4)
+			handler := &podNotificationHandler{screener: screener}
+			ctx := b.Context()
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				if err := handler.Extract(ctx, events[i%len(events)]); err != nil {
+					b.Fatal(err)
+				}
+				i++
+			}
+		})
 	}
 }

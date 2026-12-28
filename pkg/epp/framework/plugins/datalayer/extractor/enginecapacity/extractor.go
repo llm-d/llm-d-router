@@ -98,8 +98,12 @@ var (
 
 // podCapacity is the request capacity parsed from a pod's command line.
 type podCapacity struct {
-	// engine is --max-num-seqs, the limit of one data-parallel engine. Zero
-	// when the command line does not set it.
+	// hasSeqs reports that the command line sets --max-num-seqs. Without it
+	// engine and port are zero.
+	hasSeqs bool
+	// engine is the limit of one data-parallel engine: --max-num-seqs, or vLLM's
+	// --max-num-queued-reqs when that is lower. Zero for an engine that rejects
+	// every request.
 	engine int64
 	// port is engine times the engines behind one API server port, saturated
 	// at math.MaxInt64.
@@ -123,7 +127,7 @@ func (c podCapacity) forEndpoint(ep fwkdl.Endpoint, podEndpoints int) *attrengin
 		seqs, queue = c.engine, c.engineQueue
 	}
 	capacity := &attrenginecapacity.EngineCapacity{MaxQueuedRequests: queue}
-	if seqs > 0 {
+	if c.hasSeqs {
 		capacity.MaxNumSeqs = &seqs
 	}
 	return capacity
@@ -329,8 +333,15 @@ func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) 
 		}
 		var capacity podCapacity
 		if maxNumSeqs := parseMaxNumSeqs(tokens); maxNumSeqs != nil {
+			capacity.hasSeqs = true
 			capacity.engine = *maxNumSeqs
 			capacity.port = saturatingMul(*maxNumSeqs, portEngines(tokens))
+			// vLLM's cap counts the running requests too, so no more than the cap ever run.
+			// A cap of 0 rejects every request.
+			if inFlight := lastNonNegativeInt(tokens, maxNumQueuedReqsFlag); inFlight != nil {
+				capacity.engine = min(capacity.engine, *inFlight)
+				capacity.port = min(capacity.port, *inFlight)
+			}
 		}
 		capacity.engineQueue, capacity.portQueue = parseQueueCap(tokens, capacity.port)
 		if capacity != (podCapacity{}) {

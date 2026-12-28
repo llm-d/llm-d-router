@@ -2136,7 +2136,7 @@ func TestDropWireTransferFieldsMapsErrorsToCanonicalError(t *testing.T) {
 				err:    errors.New("malformed frame"),
 			},
 		}
-		err := dir.dropWireTransferFields(t.Context(), reqCtx, body)
+		err := dir.dropWireTransferFields(t.Context(), reqCtx, body, nil)
 		require.Equal(t, errcommon.Internal, errcommon.CanonicalCode(err))
 	})
 
@@ -2149,7 +2149,7 @@ func TestDropWireTransferFieldsMapsErrorsToCanonicalError(t *testing.T) {
 				err:    want,
 			},
 		}
-		err := dir.dropWireTransferFields(t.Context(), reqCtx, body)
+		err := dir.dropWireTransferFields(t.Context(), reqCtx, body, nil)
 		require.Equal(t, want, err)
 	})
 }

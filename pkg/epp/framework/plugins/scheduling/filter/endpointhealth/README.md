@@ -4,6 +4,10 @@
 
 This plugin drops candidate endpoints that are failing, and keeps routing to them again once they recover. It works for every discovery type, including file discovery, where endpoints have no readiness signal of their own.
 
+The EPP's built-in config and the charts' `default-plugins.yaml` reference it with the default parameters, first in the profile or after the role filter of a coordinator role. `payload-agnostic.yaml` does not, because its model servers may not serve the metrics that poll health reads. To change the parameters or leave the filter out, set `router.epp.pluginsConfig`, or `router.coordinator.roles.<role>.plugins` and `profile` for a coordinator role.
+
+To leave the filter out of a coordinator release, give every enabled role that shares the EPP a `profile` without it, and set `router.coordinator.roles.<role>.plugins.endpoint-health-filter` to `null` on all of these roles. Helm replaces `profile` but merges `plugins`, so a role with a `profile` of its own still declares the filter. The EPP then runs its response hooks, but no profile calls it to end an ejection, and `llm_d_epp_endpoint_health_excluded_endpoints` stays above zero until the pod leaves.
+
 ## What it does
 
 The plugin tracks three health signals per endpoint. An endpoint is excluded while any signal marks it unhealthy.

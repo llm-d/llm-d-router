@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,6 +95,8 @@ type Config struct {
 	// so the EPP exits on SIGTERM while Envoy still counts it healthy, which
 	// ends a test case sooner but drops the requests in flight.
 	EPPDrain bool
+	// EPPVerbosity sets the EPP's --v flag when positive. Zero keeps the EPP default.
+	EPPVerbosity int
 	// PriorityRouting selects router.epp.haMode=priority-routing when non-nil and
 	// sizes the EPP StatefulSet. The chart rejects it outside ProxyModeService.
 	PriorityRouting *PriorityRouting
@@ -285,9 +288,16 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 		// The chart takes router.epp.replicas only as 1 under this mode.
 		eppValues["replicas"] = 1
 	}
+	eppFlags := map[string]any{}
 	if !cfg.EPPDrain {
 		eppValues["lifecycle"] = map[string]any{}
-		eppValues["flags"] = map[string]any{"drain-timeout": "0"}
+		eppFlags["drain-timeout"] = "0"
+	}
+	if cfg.EPPVerbosity > 0 {
+		eppFlags["v"] = strconv.Itoa(cfg.EPPVerbosity)
+	}
+	if len(eppFlags) > 0 {
+		eppValues["flags"] = eppFlags
 	}
 	routerValues := map[string]any{
 		"modelServers": map[string]any{"matchLabels": cfg.PodSelector, "targetPorts": ports},

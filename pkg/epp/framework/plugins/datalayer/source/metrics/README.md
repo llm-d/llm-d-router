@@ -10,7 +10,7 @@ The Metrics Data Source is a data layer plugin that polls a Prometheus-compatibl
 ## What it does
 
 1.  Periodically (or when triggered) performs an HTTP GET request to a configured metrics endpoint (e.g., `http://<endpoint-ip>:8080/metrics`).
-2.  Parses the Prometheus text format response into a `PrometheusMetricMap`. The parser reads at most 8 MiB of a response, and a response that reaches that cap fails the scrape. This applies to the pod source and the multi-cluster source. A family with a sample of 16 or more labels, such as `vllm:cache_config_info`, is parsed once and reused while its lines in the response stay the same.
+2.  Parses the Prometheus text format response into a `PrometheusMetricMap`. The parser reads at most 8 MiB of a response, and a response that reaches that cap fails the scrape. This applies to the pod source and the multi-cluster source. A gauge, counter or untyped family with one `TYPE` line, at most one `HELP` line, its lines together, a sample of 16 or more labels and no `_bucket`, `_sum` or `_count` suffix, such as `vllm:cache_config_info`, is cached and reused while its lines in the response stay the same. Each metrics source keeps up to 1024 such families of at most 64 KiB of text each, within an estimated 32 MiB of memory, and drops the least recently used ones first. A response in which a kept line has a quote in the metric name before its labels is parsed without the cache.
 3.  Provides the parsed metrics to any registered extractors (like the `core-metrics-extractor`).
 
 ## Outputs produced

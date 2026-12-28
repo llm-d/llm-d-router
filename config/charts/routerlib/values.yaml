@@ -242,6 +242,9 @@ epp:
   # llm-d-router-standalone: <release>-epp (llm-d-router-gateway: <release>-epp in the gateway chart).
   topologySpreadConstraints: []
   priorityClassName: ""
+  # String-valued annotations for the EPP Deployment or StatefulSet metadata.
+  annotations: {}
+
   # Extra labels added to the EPP pod template. Chart-owned label keys are rejected.
   podLabels: {}
 
@@ -582,6 +585,8 @@ coordinator:
       matchLabels:
         llm-d.ai/role: encode
       plugins: &coordinatorRolePlugins
+        endpoint-health-filter:
+          type: endpoint-health-filter
         queue-scorer:
           type: endpoint-attribute-scorer
           parameters:
@@ -591,6 +596,7 @@ coordinator:
               normalization:
                 adaptiveRange: {}
       profile: &coordinatorRoleProfile
+        - pluginRef: endpoint-health-filter
         - pluginRef: queue-scorer
     prefill:
       enabled: true
