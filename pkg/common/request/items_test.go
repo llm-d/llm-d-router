@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"math"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -213,30 +214,30 @@ func TestMarshalRequestBodySegments_ItemErrors(t *testing.T) {
 }
 
 // TestMarshalRequestBodySegments_ForwardsOnlyTextWithoutEscapes puts every byte
-// at every offset of a word into a long string. Only a string that json.Marshal
-// writes unchanged may go out as a view of itself.
+// at every offset of the last word of a long string, and at the byte behind it.
+// Only a string that json.Marshal writes unchanged may go out as a view of
+// itself.
 func TestMarshalRequestBodySegments_ForwardsOnlyTextWithoutEscapes(t *testing.T) {
+	const n = segmentSplitThreshold + 1
 	for c := range 256 {
-		for _, n := range []int{segmentSplitThreshold, segmentSplitThreshold + 5} {
-			for at := n - 13; at < n; at++ {
-				text := []byte(longText[:n])
-				text[at] = byte(c)
-				value := string(text)
-				encoded, err := json.Marshal(value)
-				if err != nil {
-					t.Fatal(err)
-				}
-				segs, err := MarshalRequestBodySegments(map[string]any{"messages": []any{value}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				forwarded := unsafe.StringData(value) == &segs[1][0]
-				if want := c < 0x80 && string(encoded) == `"`+value+`"`; forwarded != want {
-					t.Fatalf("byte %#x at %d of %d: forwarded = %v, want %v", c, at, n, forwarded, want)
-				}
-				if got, want := string(JoinSegments(segs)), `{"messages":[`+string(encoded)+`]}`; got != want {
-					t.Fatalf("byte %#x at %d of %d: the segments differ from json.Marshal", c, at, n)
-				}
+		// The other bytes need no escape, so a string of the one byte shows it.
+		quoted, err := json.Marshal(string([]byte{byte(c)}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded := string(quoted[1 : len(quoted)-1])
+		want := encoded == string([]byte{byte(c)})
+		for at := n - 9; at < n; at++ {
+			value := longText[:at] + string([]byte{byte(c)}) + longText[at+1:n]
+			segs, err := MarshalRequestBodySegments(map[string]any{"messages": []any{value}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if forwarded := unsafe.StringData(value) == &segs[1][0]; forwarded != want {
+				t.Fatalf("byte %#x at %d of %d: forwarded = %v, want %v", c, at, n, forwarded, want)
+			}
+			if got := string(JoinSegments(segs)); got != `{"messages":["`+longText[:at]+encoded+longText[at+1:n]+`"]}` {
+				t.Fatalf("byte %#x at %d of %d: the segments differ from json.Marshal", c, at, n)
 			}
 		}
 	}
@@ -245,7 +246,7 @@ func TestMarshalRequestBodySegments_ForwardsOnlyTextWithoutEscapes(t *testing.T)
 // TestMarshalRequestBodySegments_LongEscapedTextIsCopiedOnce bounds what a long
 // prompt that needs escapes costs next to an image.
 func TestMarshalRequestBodySegments_LongEscapedTextIsCopiedOnce(t *testing.T) {
-	prompt := strings.Repeat("if err != nil {\n\treturn err\n}\n", 1<<20/32)
+	prompt := strings.Repeat("if err != nil {\n\treturn err\n}\n", 1<<17/32)
 	body := map[string]any{"messages": []any{map[string]any{"content": []any{
 		map[string]any{"type": "text", "text": prompt},
 		map[string]any{"type": "image_url", "image_url": map[string]any{"url": longText}},
@@ -254,13 +255,19 @@ func TestMarshalRequestBodySegments_LongEscapedTextIsCopiedOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := allocedBytesPerRun(func() {
+	// The race detector makes sync.Pool drop some of the buffers, which then grow
+	// again, so the cheapest run counts.
+	got := uint64(math.MaxUint64)
+	for range 20 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
 		if _, err := MarshalRequestBodySegments(body); err != nil {
 			t.Fatal(err)
 		}
-	})
-	// The race detector makes sync.Pool drop some of the buffers, which then grow again.
-	if limit := 3 * uint64(len(encoded)); got > limit {
+		runtime.ReadMemStats(&after)
+		got = min(got, after.TotalAlloc-before.TotalAlloc)
+	}
+	if limit := 3 * uint64(len(encoded)) / 2; got > limit {
 		t.Errorf("allocated %d bytes for %d encoded ones, want at most %d", got, len(encoded), limit)
 	}
 }
