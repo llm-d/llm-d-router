@@ -168,6 +168,7 @@ func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.Inf
 	// histograms on the same requests, at the cost of reading as a perfect
 	// routing decision.
 	bestPredicted, bestAvailable := selected, selected
+	scoredGPU := 0
 	var state *bestAvailableState
 	if len(profile.ScoredCandidates) > 0 {
 		var err error
@@ -176,18 +177,30 @@ func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.Inf
 		if err != nil {
 			state = nil
 		}
-		for _, candidate := range profile.ScoredCandidates {
-			if state != nil {
-				if md := candidate.GetMetadata(); md != nil {
-					bestPredicted = max(bestPredicted, state.predictions[md.ID].predicted)
-				}
-			} else if candidateInfo, ok := p.matchInfo(candidate.Endpoint); ok {
-				bestPredicted = max(bestPredicted, predictedCachedTokens(candidateInfo))
-			}
-		}
-		bestAvailable = bestPredicted
 		if state != nil {
-			bestAvailable = max(bestAvailable, state.cachedTokens)
+			for i := range profile.ScoredCandidates {
+				ep := profile.ScoredCandidates[i].Endpoint
+				if ep == nil {
+					continue
+				}
+				if md := ep.GetMetadata(); md != nil {
+					pred := state.predictions[md.ID]
+					bestPredicted = max(bestPredicted, pred.predicted)
+					scoredGPU = max(scoredGPU, pred.gpu)
+				}
+			}
+			bestAvailable = max(bestPredicted, state.cachedTokens)
+		} else {
+			for i := range profile.ScoredCandidates {
+				ep := profile.ScoredCandidates[i].Endpoint
+				if ep == nil {
+					continue
+				}
+				if candidateInfo, ok := p.matchInfo(ep); ok {
+					bestPredicted = max(bestPredicted, predictedCachedTokens(candidateInfo))
+				}
+			}
+			bestAvailable = bestPredicted
 		}
 	}
 
@@ -209,15 +222,17 @@ func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.Inf
 		}
 	}
 	request.PutAttribute(prefixmetrics.OutcomeKey(p.typedName.Name), o)
-	p.recordGPUMiss(request, profile, role, info, state)
+	p.recordGPUMiss(request, role, info, state, scoredGPU)
 	p.recordMMPrediction(ctx, request, role, info)
 }
 
 // recordGPUMiss attributes the prompt tokens the chosen endpoint lacks in GPU
-// memory to where the index holds them. Without scored candidates or Produce
-// state the chosen endpoint stands in for the maxima, as in recordPrediction.
-func (p *Producer) recordGPUMiss(request *scheduling.InferenceRequest, profile *scheduling.ProfileRunResult,
-	role string, info *attrprefix.PrefixCacheMatchInfo, state *bestAvailableState,
+// memory to where the index holds them. A non-nil state is passed only when
+// scored candidates are present, together with the highest GPU prediction
+// among them. Without scored candidates or Produce state the chosen endpoint
+// stands in for the maxima, as in recordPrediction.
+func (p *Producer) recordGPUMiss(request *scheduling.InferenceRequest, role string,
+	info *attrprefix.PrefixCacheMatchInfo, state *bestAvailableState, scoredGPU int,
 ) {
 	selected, confirmed := gpuCachedTokens(info), confirmedCachedTokens(info)
 	miss := prefixmetrics.GPUMiss{
@@ -228,12 +243,8 @@ func (p *Producer) recordGPUMiss(request *scheduling.InferenceRequest, profile *
 		BestAvailableConfirmed: confirmed,
 		PromptTokens:           request.Body.TokenizedRequest.TokenCount(),
 	}
-	if state != nil && len(profile.ScoredCandidates) > 0 {
-		for _, candidate := range profile.ScoredCandidates {
-			if md := candidate.GetMetadata(); md != nil {
-				miss.BestPredicted = max(miss.BestPredicted, state.predictions[md.ID].gpu)
-			}
-		}
+	if state != nil {
+		miss.BestPredicted = max(selected, scoredGPU)
 		miss.BestAvailable = max(miss.BestPredicted, state.maxGPUCachedTokens)
 		miss.BestAvailableConfirmed = max(confirmed, state.maxConfirmedTokens)
 	}
