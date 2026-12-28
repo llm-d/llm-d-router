@@ -39,14 +39,19 @@ import (
 const (
 	// defaultInMemoryIndexSize caps the index by entry count, not memory: the
 	// underlying LRU evicts on count and has no notion of byte cost. To size
-	// Size against available memory, estimate per-entry cost as roughly
-	// PodCacheSize pod entries times the PodIdentifier and DeviceTier string
-	// lengths, plus map/LRU bookkeeping overhead, and divide the memory budget
-	// by that. CostAwareMemoryIndex tracks actual byte cost per entry and
-	// evicts against a configured memory budget directly; prefer it when the
-	// workload's per-entry size is hard to predict up front.
+	// Size against available memory, estimate per-entry cost as roughly the
+	// expected pod entries per key (at most PodCacheSize) times the
+	// PodIdentifier and DeviceTier string lengths, plus map/LRU bookkeeping
+	// overhead, and divide the memory budget by that. CostAwareMemoryIndex
+	// tracks actual byte cost per entry and evicts against a configured memory
+	// budget directly; prefer it when the workload's per-entry size is hard to
+	// predict up front.
 	defaultInMemoryIndexSize = 1e8
-	defaultPodsPerKey        = 10 // number of pods per key
+	// defaultPodsPerKey caps the pod entries per key. An engine announces a
+	// cached block once, so a holder dropped by the cap scores zero for every
+	// prompt that starts with the block until the engine evicts and stores it
+	// again. A key stores only the entries it has, whatever the cap.
+	defaultPodsPerKey = 128
 )
 
 // InMemoryIndexConfig holds the configuration for the InMemoryIndex.
@@ -56,7 +61,8 @@ type InMemoryIndexConfig struct {
 	// it against available memory. The index can hold more engine keys than this,
 	// because it keeps those that its pod entries were stored under.
 	Size int `json:"size"`
-	// PodCacheSize is the maximum number of pod entries per key.
+	// PodCacheSize is the maximum number of pod entries per key. Set it to at
+	// least the number of endpoints times the device tiers per endpoint.
 	// A non-positive value selects defaultPodsPerKey.
 	PodCacheSize int `json:"podCacheSize"`
 }
