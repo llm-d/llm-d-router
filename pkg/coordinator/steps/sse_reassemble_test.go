@@ -148,7 +148,7 @@ func TestSSEReassemble_ChoicesChargedToCeiling(t *testing.T) {
 		fmt.Fprintf(&sb, "data: {\"choices\":[{\"index\":%d,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n", i)
 	}
 	sb.WriteString("data: [DONE]\n\n")
-	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeText, 100000000), forceStreamSizes{ceiling: 64 << 10}, nil)
+	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeText, 100000000), forceStreamSizes{ceiling: 64 << 10}, nil, nil)
 	require.ErrorIs(t, err, errForceStreamCeiling, "empty choices past the reservation trip the ceiling")
 }
 
@@ -278,7 +278,7 @@ func TestSSEReassemble_UsageChargedToCeiling(t *testing.T) {
 		fmt.Fprintf(&sb, "data: {\"choices\":[],\"usage\":{\"field_%04d\":\"%s\"}}\n\n", i, strings.Repeat("x", 64))
 	}
 	sb.WriteString("data: [DONE]\n\n")
-	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeChat, 1), forceStreamSizes{ceiling: 4096}, nil)
+	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeChat, 1), forceStreamSizes{ceiling: 4096}, nil, nil)
 	require.ErrorIs(t, err, errForceStreamCeiling, "usage-only frames past the reservation trip the ceiling")
 
 	// One key, first seen small, then resent with a value past the reservation.
@@ -286,7 +286,7 @@ func TestSSEReassemble_UsageChargedToCeiling(t *testing.T) {
 		"data: {\"choices\":[],\"usage\":{\"note\":\"" + strings.Repeat("y", 3500) + "\"}}\n\n" +
 		"data: {\"choices\":[],\"usage\":{\"note\":\"" + strings.Repeat("y", 4500) + "\"}}\n\n" +
 		"data: [DONE]\n\n"
-	err = scanForcedResponse(strings.NewReader(grow), newSSEReassembler(sseShapeChat, 1), forceStreamSizes{ceiling: 4096}, nil)
+	err = scanForcedResponse(strings.NewReader(grow), newSSEReassembler(sseShapeChat, 1), forceStreamSizes{ceiling: 4096}, nil, nil)
 	require.ErrorIs(t, err, errForceStreamCeiling, "a repeated field that grows is charged its growth")
 
 	// A field that shrinks gives back the difference, so the charge tracks what is held.
@@ -530,12 +530,12 @@ func TestSSEReassemble_ResponsesTerminalStates(t *testing.T) {
 	}{
 		{
 			name:  "incomplete",
-			event: responseEventIncomplete,
+			event: reqcommon.ResponsesEventIncomplete,
 			resp:  `{"id":"resp-1","object":"response","model":"m","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}`,
 		},
 		{
 			name:  "failed",
-			event: responseEventFailed,
+			event: reqcommon.ResponsesEventFailed,
 			resp:  `{"id":"resp-1","object":"response","model":"m","status":"failed","error":{"code":"server_error","message":"boom"}}`,
 		},
 	}

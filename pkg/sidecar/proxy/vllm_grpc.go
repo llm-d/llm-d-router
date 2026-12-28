@@ -542,11 +542,10 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	// In pull mode we assume a non-empty block list covers the whole prompt.
 	// Decode still recomputes the last token, which may need the client media.
 	prepared := l.p2p.preparedPrompt
-	ids, _ := kvParams[reqcommon.FieldRemoteBlockIDs].([]any)
 	switch {
 	case prepared == nil, l.s.config.MoRIIOWriteMode:
 		prepared = nil
-	case len(ids) == 0:
+	case !reqcommon.NIXLHasRemoteBlockIDs(kvParams):
 		log.FromContext(r.Context()).V(logging.DEFAULT).Info(
 			"KV-NIXL prefill returned no remote blocks, falling back to full media", "requestID", uuidStr)
 		prepared = nil
@@ -1158,24 +1157,6 @@ func (s *Server) handleECSharedStorageVLLMGRPC(
 	s.runVLLMGRPCPDPipeline(w, r, scanned, prefillEndPoint, requestID, p2p)
 }
 
-// vllmECNIXLCoversPrompt reports whether params carries a descriptor for every
-// media item in prompt under features.identifier, the key the consumer reads.
-func vllmECNIXLCoversPrompt(params map[string]any, prompt *vllmwire.PreparedPrompt) bool {
-	if len(params) == 0 {
-		return false
-	}
-	items, err := prompt.MediaItems()
-	if err != nil {
-		return false
-	}
-	for _, item := range items {
-		if !hasNonEmptyMapEntry(params, string(item.Identifier)) {
-			return false
-		}
-	}
-	return true
-}
-
 // alignVLLMMooncakePrompt checks each item's descriptor and returns
 // transfers in the order of prompt.MediaBodies.
 func alignVLLMMooncakePrompt(params map[string]any, prompt *vllmwire.PreparedPrompt, items []ecMooncakeItem) ([]map[string]any, bool) {
@@ -1196,7 +1177,7 @@ func alignVLLMMooncakePrompt(params map[string]any, prompt *vllmwire.PreparedPro
 	for _, item := range promptItems {
 		// The consumer resolves ec_items[].mm_hash against features.identifier.
 		key := string(item.Identifier)
-		if !hasNonEmptyMapEntry(params, key) || len(queues[key]) == 0 {
+		if _, ok := reqcommon.ECDescriptor(params, key); !ok || len(queues[key]) == 0 {
 			return nil, false
 		}
 		matched := queues[key][0]
@@ -1204,14 +1185,6 @@ func alignVLLMMooncakePrompt(params map[string]any, prompt *vllmwire.PreparedPro
 		ordered = append(ordered, matched.transferItem())
 	}
 	return ordered, true
-}
-
-func hasNonEmptyMapEntry(m map[string]any, key string) bool {
-	if key == "" {
-		return false
-	}
-	desc, _ := m[key].(map[string]any)
-	return len(desc) > 0
 }
 
 // handleECNIXLVLLMGRPC dispatches encoder requests over vllm.Inference, merges
@@ -1279,7 +1252,7 @@ func (s *Server) handleECNIXLVLLMGRPC(
 		}
 		observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
 		switch {
-		case p2p.preparedPrompt != nil && !vllmECNIXLCoversPrompt(params, p2p.preparedPrompt):
+		case p2p.preparedPrompt != nil && !p2p.preparedPrompt.CoveredByECDescriptors(params):
 			logger.V(logging.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media",
 				"requestID", requestID, "items", len(plan.items))
 			// The consumer loads the covered items and encodes the rest.

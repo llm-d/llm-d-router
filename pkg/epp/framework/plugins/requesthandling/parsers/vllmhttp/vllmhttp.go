@@ -156,7 +156,7 @@ func (p *VllmHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseResul
 	}
 
 	var generate request.GenerateRequest
-	if err := json.Unmarshal(rawBody, &generate); err != nil {
+	if err := request.UnmarshalExactCase(rawBody, &generate); err != nil {
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 	if len(generate.TokenIDs) == 0 {

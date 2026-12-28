@@ -1,0 +1,29 @@
+# Flow control with the utilization detector's queue limit at half of the
+# engine's waiting queue (the simulators run with --max-waiting-queue-length=10).
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- type: approx-prefix-cache-producer
+- type: inflight-load-producer
+  parameters:
+    prefixMatchInfoProducerName: approx-prefix-cache-producer
+- type: prefix-cache-affinity-filter
+  parameters:
+    prefixMatchInfoProducerName: approx-prefix-cache-producer
+- type: token-load-scorer
+- type: max-score-picker
+- type: utilization-detector
+  parameters:
+    queueDepthThreshold: 5
+    kvCacheUtilThreshold: 1.0
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: prefix-cache-affinity-filter
+  - pluginRef: token-load-scorer
+  - pluginRef: max-score-picker
+flowControl:
+  saturationDetector:
+    pluginRef: utilization-detector
