@@ -27,6 +27,8 @@ import (
 	zmq4 "github.com/go-zeromq/zmq4"
 	"github.com/vmihailenco/msgpack/v5/msgpcode"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -529,7 +531,8 @@ func (z *zmqSubscriber) supersedesOnFull() bool {
 // starts after Recv returns so it measures handoff work rather than the idle
 // wait for the next message. It reports false when the queue is full.
 func (z *zmqSubscriber) addTask(ctx context.Context, topic string, seq uint64, payload []byte) bool {
-	msg := z.newTask(ctx, topic, seq, payload, false)
+	msg, span := z.newTask(ctx, topic, seq, payload, false)
+	defer span.End()
 	msg.live = true
 	if z.shard != nil {
 		msg.owner = z
@@ -544,15 +547,19 @@ func (z *zmqSubscriber) addTask(ctx context.Context, topic string, seq uint64, p
 	z.countSuperseded(superseded)
 	if !accepted {
 		metrics.EventsDropped.WithLabelValues(z.podIdentifier, dropReasonQueueFull).Inc()
+		span.SetStatus(codes.Error, "event queue full")
 	}
 	return accepted
 }
 
-func (z *zmqSubscriber) newTask(ctx context.Context, topic string, seq uint64, payload []byte, replayed bool) *RawMessage {
+// newTask returns a message and its receive span, which the caller ends once the
+// message is queued or refused.
+func (z *zmqSubscriber) newTask(
+	ctx context.Context, topic string, seq uint64, payload []byte, replayed bool,
+) (*RawMessage, trace.Span) {
 	// Spans route through the pool so a single Config.Tracing decision governs
 	// every stage of the pipeline.
 	_, span := z.pool.startSpan(ctx, "events_receive", consumerSpanOptions)
-	defer span.End()
 	if span.IsRecording() {
 		//#nosec -- seq is vLLM's per-pod event counter; see parseEventFrame doc
 		seqAttr := int64(seq)
@@ -584,7 +591,7 @@ func (z *zmqSubscriber) newTask(ctx context.Context, topic string, seq uint64, p
 		carried := sc
 		msg.SpanContext = &carried
 	}
-	return msg
+	return msg, span
 }
 
 // enqueueSnapshot queues a reset and the snapshot's batches. Like
@@ -880,7 +887,9 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 			reset: true, resync: true,
 		})
 		for _, batch := range batches {
-			z.enqueue(z.newTask(ctx, topic, 0, batch, true))
+			msg, span := z.newTask(ctx, topic, 0, batch, true)
+			z.enqueue(msg)
+			span.End()
 		}
 		metrics.SnapshotLoadDuration.Observe(time.Since(started).Seconds())
 		logger.Info("Snapshot loaded for resync", "cut", cut, "batches", len(batches),
@@ -891,10 +900,15 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 	msgs := make([]*RawMessage, 0, 1+len(batches))
 	msgs = append(msgs, &RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true})
 	z.publisherID = bytes.Clone(publisherID)
+	spans := make([]trace.Span, 0, len(batches))
 	for _, batch := range batches {
-		msgs = append(msgs, z.newTask(ctx, topic, 0, batch, true))
+		msg, span := z.newTask(ctx, topic, 0, batch, true)
+		msgs, spans = append(msgs, msg), append(spans, span)
 	}
 	z.enqueueSnapshot(msgs)
+	for _, span := range spans {
+		span.End()
+	}
 	z.queueDropped = false
 	// A cut of -1 is a publisher that has not published yet.
 	z.lastSeq, z.hasLastSeq = 0, false

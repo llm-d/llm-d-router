@@ -243,10 +243,11 @@ type Config struct {
 	// Kubernetes pods and creates/removes ZMQ subscribers dynamically.
 	DiscoverPods bool `json:"discoverPods"`
 	// EventRecordingPath enables wire-event recording when set: every event
-	// message the subscribers hand to the pool is appended to this file as a
-	// length-delimited record, capturing the stream Pool.ReplayFile feeds
-	// back. Records buffer and flush in batches; the final buffered bytes
-	// reach the file when the pool shuts down, so a pool whose owner never
+	// message the pool queues is appended to this file as a length-delimited
+	// record, capturing the stream Pool.ReplayFile feeds back. Events refused at
+	// MaxQueueDepth are not recorded, and queued events that a snapshot
+	// supersedes are. Records buffer and flush in batches; the final buffered
+	// bytes reach the file when the pool shuts down, so a pool whose owner never
 	// calls Shutdown loses the tail of its recording. Leave it unset outside
 	// a capture or replay session.
 	EventRecordingPath string `json:"eventRecordingPath,omitempty"`
@@ -367,8 +368,7 @@ type Pool struct {
 	// joining pods does not load all of their snapshots at once.
 	replayLimiter   *semaphore.Weighted
 	snapshotTimeout time.Duration
-	// recorder appends every received wire event to a file sink when event
-	// recording is configured; nil otherwise.
+	// recorder is the sink of Config.EventRecordingPath, nil without one.
 	recorder *eventRecorder
 	wg       sync.WaitGroup
 	// queueDepth mirrors the number of tasks queued across all shards. It is
