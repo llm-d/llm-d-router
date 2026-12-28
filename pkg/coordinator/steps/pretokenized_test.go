@@ -504,6 +504,23 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 			require.NoError(t, step.Execute(outerCtx, reqCtx))
 			require.Len(t, rt.calls, 2)
 			assert.Nil(t, rt.calls[1].prompt)
+
+			// A remote EPP does not expand the span of a prompt this long.
+			const tokens = reqcommon.MaxExpandedPromptTokens + 1
+			reqCtx = &pipeline.RequestContext{
+				RequestID:    "req-prefill-cp-long",
+				OriginalPath: reqcommon.PathChatCompletions,
+				Model:        testModelName,
+				MMPayload:    mmPayloadNone,
+				Body:         chatBody(),
+				TokenIDs:     make([]uint32, tokens),
+				MultimodalEntries: []pipeline.MultimodalEntry{{
+					Modality: reqcommon.ModalityImage, Hash: "h", Placeholder: pipeline.PlaceholderRange{Offset: 0, Length: tokens},
+				}},
+			}
+			require.NoError(t, step.Execute(outerCtx, reqCtx))
+			require.Len(t, rt.calls, 3)
+			assert.Nil(t, rt.calls[2].prompt)
 		})
 
 		t.Run("mm_metadata_features_attaches_full_prompt", func(t *testing.T) {

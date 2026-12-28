@@ -100,6 +100,11 @@ func decimalLen(n int) int {
 	return digits
 }
 
+// MaxExpandedPromptTokens is the longest prompt that an EPP expands placeholder
+// spans to. It ignores the spans of a longer one and routes on the prompt as
+// sent.
+const MaxExpandedPromptTokens = 1 << 20
+
 // ParseMMPlaceholderSpans decodes a header value for a request whose
 // collapsed token_ids hold collapsedLen tokens. It rejects the whole value
 // when an entry is malformed, the offsets are not strictly ascending or fall
