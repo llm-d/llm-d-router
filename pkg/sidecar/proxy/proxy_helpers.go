@@ -218,7 +218,8 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			}
 			logger.Error(err, "failed to connect to "+engine+" decoder",
 				"decoderURL", s.config.DecoderURL.String())
-			writeError = sendError(res, r, http.StatusServiceUnavailable,
+			// 502, because the EPP reads a 503 from this pod as the engine's own.
+			writeError = sendError(res, r, http.StatusBadGateway,
 				"The decode node is not ready. Please check that the "+engine+" service is running and the port configuration is correct.")
 
 		default:
@@ -234,7 +235,7 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 }
 
 // decodeHeaderTimeoutFor returns how long the decoder has to send the response
-// headers of the decode request that follows the completed prefill of r, or 0
+// headers of a decode request for r that does not run alongside prefill, or 0
 // when they are not bounded. A streaming OpenAI-compatible server sends its
 // headers when it accepts a request, before its engine produces a token, so
 // headers that do not arrive mean a hung decoder. A non-streaming server sends
@@ -269,6 +270,7 @@ type headerTimeoutTransport struct {
 }
 
 func (t headerTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	markDecoderCalled(req.Context())
 	d, ok := req.Context().Value(decodeHeaderTimeoutKey{}).(time.Duration)
 	if !ok {
 		return t.next.RoundTrip(req)

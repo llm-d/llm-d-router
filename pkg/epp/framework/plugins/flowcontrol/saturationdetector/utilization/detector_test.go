@@ -168,8 +168,8 @@ func TestBuildConfigDefaultsStalenessPolicy(t *testing.T) {
 	require.Equal(t, StalenessSaturated, cfg.StalenessPolicy)
 }
 
-// With kvCacheUtilThreshold unset, an endpoint's KV cache term is its KV cache usage and the
-// filter's KV cache limit is 1.0.
+// With kvCacheUtilThreshold unset, an endpoint's KV cache term is its KV cache usage over 0.95 and
+// the filter's KV cache limit is 0.95.
 func TestUtilizationDetectorFactory_DefaultKVCacheUtilThreshold(t *testing.T) {
 	t.Parallel()
 
@@ -181,11 +181,11 @@ func TestUtilizationDetectorFactory_DefaultKVCacheUtilThreshold(t *testing.T) {
 	require.True(t, ok)
 	now := time.Now()
 
-	saturation := detector.Saturation(t.Context(), []fwkdl.Endpoint{makePodMetric("pod1", 0, 0.9, now)})
-	require.InDelta(t, 0.9, saturation, 1e-9)
+	saturation := detector.Saturation(t.Context(), []fwkdl.Endpoint{makePodMetric("pod1", 0, 0.95, now)})
+	require.InDelta(t, 1.0, saturation, 1e-9)
 
-	almostFull := makeSchedulingEndpoint("almost-full", 0, 0.99, now)
-	full := makeSchedulingEndpoint("full", 0, 1.0, now)
+	almostFull := makeSchedulingEndpoint("almost-full", 0, 0.94, now)
+	full := makeSchedulingEndpoint("full", 0, 0.95, now)
 	got := detector.Filter(t.Context(), nil, []fwksched.Endpoint{almostFull, full})
 	require.Equal(t, []fwksched.Endpoint{almostFull}, got)
 }

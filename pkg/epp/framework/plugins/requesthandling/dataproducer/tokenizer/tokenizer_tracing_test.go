@@ -83,10 +83,8 @@ func chatRequest() *scheduling.InferenceRequest {
 		TargetModel: "model-a",
 		Headers:     map[string]string{reqcommon.RequestIDHeaderKey: "req-1"},
 		Body: &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-			},
-			Payload: fwkrequest.PayloadMap{},
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
+			Payload:         fwkrequest.PayloadMap{},
 		},
 	}
 }
