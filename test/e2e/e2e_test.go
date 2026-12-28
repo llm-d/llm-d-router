@@ -859,17 +859,28 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			eppMetric := func(name string) func() int {
 				return func() int { return metrics.GetCounterMetric(metricsURL, name, "") }
 			}
-			// Events sent before the EPP subscribes to a pod are lost.
 			gomega.Eventually(eppMetric("llm_d_epp_kv_cache_events_active_subscribers"), readyTimeout, 100*time.Millisecond).
 				Should(gomega.Equal(2))
+			admissions := eppMetric("llm_d_epp_kv_cache_index_admissions_total")
 
 			// Pods with equal scores take turns, so without a hit a repeat would reach the other pod.
-			for prompt := range 2 {
-				body := tokenCompletionBody(1000*(prompt+1), 64)
-				_, warmPod, _ := doPost("/v1/completions", body, nil)
+			firstToken := 0
+			for range 2 {
+				var body, warmPod string
+				// An active subscriber may still be connecting to its pod. The events of that moment are
+				// lost, and the pod does not send them again, so the next attempt uses another prompt.
+				gomega.Eventually(func() int {
+					firstToken += 1000
+					body = tokenCompletionBody(firstToken, 64)
+					before := admissions()
+					_, warmPod, _ = doPost("/v1/completions", body, nil)
+					for end := time.Now().Add(5 * time.Second); admissions() < before+4 && time.Now().Before(end); {
+						time.Sleep(100 * time.Millisecond)
+					}
+					return admissions() - before
+				}, readyTimeout, 100*time.Millisecond).
+					Should(gomega.Equal(4), "the EPP should index the four 16-token blocks of a prompt from the pod's KV events")
 				gomega.Expect(decodePods).Should(gomega.ContainElement(warmPod))
-				gomega.Eventually(eppMetric("llm_d_epp_kv_cache_index_admissions_total"), readyTimeout, 100*time.Millisecond).
-					Should(gomega.Equal(4*(prompt+1)), "the EPP should index the four 16-token blocks of prompt %d from the pod's KV events", prompt)
 
 				for range 2 {
 					_, podHdr, _ := doPost("/v1/completions", body, nil)
