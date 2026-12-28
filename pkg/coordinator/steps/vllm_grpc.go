@@ -415,7 +415,7 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 		return err
 	}
 	if s.kv.Name() == kv.NIXL && res.info.FinishReason == vllmpb.FinishInfo_ABORTED && !reqcommon.NIXLHasRemoteBlockIDs(res.kvParams) {
-		logger.Info("worker finished prefill as abort without a KV handoff",
+		logger.V(logutil.DEFAULT).Info("worker finished prefill as abort without a KV handoff",
 			"endpoint", routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillEndpointHeader))
 		return prefillAborted(reqCtx)
 	}

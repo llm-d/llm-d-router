@@ -38,6 +38,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -368,7 +369,7 @@ func TestVLLMGRPCRerun_AbortedPrefillLogsTheEndpoint(t *testing.T) {
 	})
 	reqCtx, _ := newRerunRequest(t, nil, true)
 	var logs strings.Builder
-	ctx := log.IntoContext(rerunTestContext(t), funcr.New(func(_, args string) { logs.WriteString(args) }, funcr.Options{}))
+	ctx := log.IntoContext(rerunTestContext(t), funcr.New(func(_, args string) { logs.WriteString(args) }, funcr.Options{Verbosity: logutil.DEFAULT}))
 
 	err := newPrefillOnlyPipeline(t, gwClient, 0).Execute(ctx, reqCtx)
 
