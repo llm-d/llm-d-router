@@ -66,12 +66,6 @@ func (q *EvictionQueue) Track(item *flowcontrol.EvictionItem) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	// Remove existing entry if re-tracked with the same ID.
-	if existing, ok := q.handles[item.RequestID]; ok {
-		heap.Remove(&q.h, existing.index)
-		delete(q.handles, item.RequestID)
-	}
-
 	var e *heapEntry
 	tracked := false
 	// Roll back before q.mu unlocks: RequestEvictor.PreRequest runs on the
@@ -84,14 +78,14 @@ func (q *EvictionQueue) Track(item *flowcontrol.EvictionItem) {
 		}
 		delete(q.allInFlight, item.RequestID)
 		if e != nil && e.index >= 0 {
-			i, last := e.index, q.h.Len()-1
-			q.h.Swap(i, last)
-			q.h.Pop()
-			if i < last {
-				heap.Fix(&q.h, i)
-			}
+			q.remove(e)
 		}
 	}()
+
+	// Remove existing entry if re-tracked with the same ID.
+	if existing, ok := q.handles[item.RequestID]; ok {
+		q.remove(existing)
+	}
 
 	if q.filter.Accept(item) {
 		e = &heapEntry{item: item, index: -1}
@@ -108,12 +102,24 @@ func (q *EvictionQueue) Untrack(requestID string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	if e, ok := q.handles[requestID]; ok {
-		heap.Remove(&q.h, e.index)
-		delete(q.handles, requestID)
-	}
-
 	delete(q.allInFlight, requestID)
+	if e, ok := q.handles[requestID]; ok {
+		q.remove(e)
+	}
+}
+
+// remove pops e and drops its handle before calling heap.Fix so a panic in the
+// ordering policy cannot leave e behind in the heap. Caller must hold q.mu.
+func (q *EvictionQueue) remove(e *heapEntry) {
+	i, last := e.index, q.h.Len()-1
+	if i != last {
+		q.h.Swap(i, last)
+	}
+	q.h.Pop()
+	delete(q.handles, e.item.RequestID)
+	if i < last {
+		heap.Fix(&q.h, i)
+	}
 }
 
 // PopIfBelow removes and returns the next item for eviction only if its priority is strictly below

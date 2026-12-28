@@ -570,3 +570,51 @@ func TestEvictionQueue_TrackPopsEntryBeforeHeapFixPanics(t *testing.T) {
 		assert.NotEqual(t, "poison", e.item.RequestID)
 	}
 }
+
+func TestEvictionQueue_RemovesEntryBeforeHeapFixPanics(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		retrack bool
+	}{
+		{name: "untrack"},
+		{name: "retrack", retrack: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// a and b sit below first, so inserting them never compares a with b.
+			// Removing first moves b to the root and heap.Fix compares a with b.
+			q := NewEvictionQueue(&panicOnIDOrdering{panicID: "a", panicWhenWith: "b"}, &acceptAllFilter{})
+			q.Track(newItem("first", 1, 0))
+			q.Track(newItem("a", 2, 0))
+			q.Track(newItem("b", 3, 0))
+
+			require.Panics(t, func() {
+				if tt.retrack {
+					q.Track(newItem("first", 10, 0))
+				} else {
+					q.Untrack("first")
+				}
+			})
+
+			assert.Equal(t, 2, q.InFlightLen())
+			assert.Equal(t, 2, q.EvictableLen())
+			assert.NotContains(t, q.handles, "first")
+			assert.NotContains(t, q.allInFlight, "first")
+			for i, e := range q.h.entries {
+				assert.NotEqual(t, "first", e.item.RequestID)
+				assert.Equal(t, i, e.index)
+				assert.Same(t, e, q.handles[e.item.RequestID])
+			}
+
+			// Untracking the remaining entries still succeeds cleanly.
+			q.Untrack("b")
+			q.Untrack("a")
+			assert.Equal(t, 0, q.InFlightLen())
+			assert.Equal(t, 0, q.EvictableLen())
+		})
+	}
+}

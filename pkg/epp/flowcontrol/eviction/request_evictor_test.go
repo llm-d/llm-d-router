@@ -20,12 +20,15 @@ package eviction
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -515,4 +518,93 @@ func TestRequestEvictor_PreRequest_DeregistersOnTrackPanic(t *testing.T) {
 			assert.Equal(t, 2, evictable)
 		})
 	}
+}
+
+type cleanupSpyEvictor struct {
+	NoOpEvictor
+	mu      sync.Mutex
+	cleaned map[string]int
+}
+
+func (e *cleanupSpyEvictor) Cleanup(requestID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cleaned == nil {
+		e.cleaned = make(map[string]int)
+	}
+	e.cleaned[requestID]++
+}
+
+func (e *cleanupSpyEvictor) count(requestID string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cleaned[requestID]
+}
+
+func TestRequestEvictor_AfterFunc_RecoversAndCleansUpOnPanic(t *testing.T) {
+	t.Parallel()
+
+	var logMu sync.Mutex
+	var logBuf strings.Builder
+	logger := funcr.New(func(prefix, args string) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		logBuf.WriteString(prefix)
+		logBuf.WriteString(args)
+		logBuf.WriteByte('\n')
+	}, funcr.Options{})
+
+	evictor := &cleanupSpyEvictor{}
+	re := NewRequestEvictor(&panicOnIDOrdering{panicID: "a", panicWhenWith: "b"}, &acceptAllFilter{}, evictor)
+
+	firstCtx, cancelFirst := context.WithCancel(log.IntoContext(t.Context(), logger))
+	defer cancelFirst()
+	require.NoError(t, re.PreRequest(firstCtx, makeInferenceRequest("first", 1), makeSchedulingResult()))
+	require.NoError(t, re.PreRequest(t.Context(), makeInferenceRequest("a", 2), makeSchedulingResult()))
+	require.NoError(t, re.PreRequest(t.Context(), makeInferenceRequest("b", 3), makeSchedulingResult()))
+
+	cancelFirst()
+
+	require.Eventually(t, func() bool {
+		inFlight, evictable := re.Stats()
+		logMu.Lock()
+		logged := logBuf.String()
+		logMu.Unlock()
+		return inFlight == 2 && evictable == 2 &&
+			re.EvictionRegistry().Get("first") == nil &&
+			evictor.count("first") == 1 &&
+			strings.Contains(logged, "Eviction cleanup panicked") &&
+			strings.Contains(logged, "stack")
+	}, 2*time.Second, 10*time.Millisecond)
+
+	re.ResponseBody(t.Context(), makeInferenceRequest("b", 3), &fwkrh.Response{EndOfStream: true}, nil)
+	re.ResponseBody(t.Context(), makeInferenceRequest("a", 2), &fwkrh.Response{EndOfStream: true}, nil)
+	inFlight, evictable := re.Stats()
+	assert.Equal(t, 0, inFlight)
+	assert.Equal(t, 0, evictable)
+}
+
+func TestRequestEvictor_ResponseBody_CleansUpWhenUntrackPanics(t *testing.T) {
+	t.Parallel()
+
+	evictor := &cleanupSpyEvictor{}
+	re := NewRequestEvictor(&panicOnIDOrdering{panicID: "a", panicWhenWith: "b"}, &acceptAllFilter{}, evictor)
+	ctx := t.Context()
+
+	require.NoError(t, re.PreRequest(ctx, makeInferenceRequest("first", 1), makeSchedulingResult()))
+	require.NoError(t, re.PreRequest(ctx, makeInferenceRequest("a", 2), makeSchedulingResult()))
+	require.NoError(t, re.PreRequest(ctx, makeInferenceRequest("b", 3), makeSchedulingResult()))
+
+	require.Panics(t, func() {
+		re.ResponseBody(ctx, makeInferenceRequest("first", 1), &fwkrh.Response{EndOfStream: true}, nil)
+	})
+
+	assert.Nil(t, re.EvictionRegistry().Get("first"))
+	assert.Equal(t, 1, evictor.count("first"))
+	inFlight, evictable := re.Stats()
+	assert.Equal(t, 2, inFlight)
+	assert.Equal(t, 2, evictable)
+
+	re.ResponseBody(ctx, makeInferenceRequest("b", 3), &fwkrh.Response{EndOfStream: true}, nil)
+	re.ResponseBody(ctx, makeInferenceRequest("a", 2), &fwkrh.Response{EndOfStream: true}, nil)
 }
