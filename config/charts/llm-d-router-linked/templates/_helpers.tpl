@@ -155,7 +155,7 @@ config keys that the chart or cmd/router owns.
   "router.epp.haMode" (list (ne (include "llm-d-router.epp.haMode" .) "none") "the replicas of the router are all active: use router.linked.replicas and router.epp.crossReplica")
   "router.epp.autoscaling.enabled" (list (dig "enabled" false ($epp.autoscaling | default dict)) "use router.linked.replicas")
   "router.epp.podDisruptionBudget.enabled" (list (dig "enabled" false ($epp.podDisruptionBudget | default dict)) "the chart renders no PodDisruptionBudget")
-  "router.epp.replicas" (list (ne (toString $epp.replicas) "1") "use router.linked.replicas")
+  "router.epp.replicas" (list (ne (toString ($epp.replicas | default 1)) "1") "use router.linked.replicas")
 -}}
 {{- /* The router.epp values of the EPP Deployment that have an empty default. */ -}}
 {{- range $key := list "env" "podSecurityContext" "securityContext" "nodeSelector" "affinity" "tolerations" "topologySpreadConstraints" "priorityClassName" "podLabels" "podAnnotations" "lifecycle" "terminationGracePeriodSeconds" "volumes" "volumeMounts" -}}

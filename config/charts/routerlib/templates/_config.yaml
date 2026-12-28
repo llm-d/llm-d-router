@@ -329,7 +329,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
 data:
 {{- $data := include "llm-d-epp.plugins-config-data" $ }}
-{{- $crossReplica := (.Values.router.epp.crossReplica | default dict).enabled }}
+{{- $crossReplica := include "llm-d-router.crossReplica.enabled" . }}
 {{- $sharedPlugins := .Values.router.epp.sharedPlugins }}
 {{- $linked := eq (include "llm-d-router.isLinkedChart" .) "true" }}
 {{- if or $crossReplica .Values.router.epp.watchConfigFile $sharedPlugins $linked }}

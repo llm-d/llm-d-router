@@ -62,8 +62,7 @@ before the modes were named.
   {{- fail "router.epp.sharedPlugins requires the chart-mounted config; remove the config-file and config-text flag overrides" -}}
 {{- end -}}
 {{- $mode := include "llm-d-router.epp.haMode" . -}}
-{{- $crossReplica := $epp.crossReplica | default dict -}}
-{{- if $crossReplica.enabled -}}
+{{- if include "llm-d-router.crossReplica.enabled" . -}}
   {{- if and (hasKey $flags "allow-experimental-plugins") (not (index $flags "allow-experimental-plugins")) -}}
     {{- fail "router.epp.crossReplica.enabled requires allow-experimental-plugins=true" -}}
   {{- end -}}
@@ -113,6 +112,11 @@ larger value is the operator's.
 {{- if or (gt (include "llm-d-router.gkePreferredBackends.preferredReplicas" . | int) 1) (gt (include "llm-d-router.gkePreferredBackends.defaultReplicas" . | int) 1) }}true{{ end -}}
 {{- end -}}
 
+{{/* The replicas of the EPP Deployment. The StatefulSet modes have their own fields. */}}
+{{- define "llm-d-router.epp.replicas" -}}
+{{- .Values.router.epp.replicas | default 1 -}}
+{{- end -}}
+
 {{/*
 A replica count of the values: the fallback when the key is unset or null, and otherwise the value,
 which the mode that renders the workload it sizes requires to be a whole number of at least 1.
@@ -152,7 +156,6 @@ a replica count or a crossReplica that it also sets.
 {{- if not (kindIs "invalid" $rawReplicas) -}}
   {{- $replicas = $rawReplicas | int -}}
 {{- end -}}
-{{- $crossReplica := $epp.crossReplica | default dict -}}
 {{- $autoscaling := $epp.autoscaling | default dict -}}
 {{- $explicit := include "llm-d-router.epp.explicitLeaderElection" . -}}
 {{- $flagHint := "Remove router.epp.flags.ha-enable-leader-election: router.epp.haMode sets it." -}}
@@ -210,7 +213,7 @@ from the stored release values rather than carrying one forward into the next up
   {{- if eq $explicit "true" -}}
     {{- fail "router.epp.flags.ha-enable-leader-election=true requires router.epp.haMode=leader-elected. Set the mode and remove the flag." -}}
   {{- end -}}
-  {{- if $crossReplica.enabled -}}
+  {{- if include "llm-d-router.crossReplica.enabled" . -}}
     {{- fail "router.epp.crossReplica.enabled=true requires an explicit router.epp.haMode. Set router.epp.haMode=all-active to keep what earlier releases did for this configuration, or another mode to change it." -}}
   {{- end -}}
   {{- if gt $replicas 1 -}}

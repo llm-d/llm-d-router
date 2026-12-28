@@ -494,7 +494,7 @@ metadata:
 spec:
   {{- $autoscaling := .Values.router.epp.autoscaling | default dict }}
   {{- if not $autoscaling.enabled }}
-  replicas: {{ .Values.router.epp.replicas | default 1 }}
+  replicas: {{ include "llm-d-router.epp.replicas" . }}
   {{- end }}
   strategy:
     {{- with .Values.router.epp.deploymentStrategy }}

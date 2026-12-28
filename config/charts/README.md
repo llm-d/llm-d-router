@@ -356,10 +356,10 @@ error.
 
 Enable `router.epp.crossReplica.enabled: true` to share `inflight-load-producer` state and a capped recent `approx-prefix-cache-producer` window across EPP replicas. Every `router.epp.haMode` but `none` is supported, alongside fixed `replicas` or `autoscaling` (`all-active` only).
 
-Choose between two syncer backends via `router.epp.crossReplica.type`:
+Choose between two syncer backends via `router.epp.crossReplica.type`. When it is empty, the chart uses `redis` if `redis.address` or `redis.passwordSecretRef` is set, and `p2p` otherwise:
 
 *   **`p2p` (recommended)**: Uses `p2p-syncer` and `k8s-peer-discovery` with no external store. Use `p2p` unless you already operate Redis 7.4+ (or Valkey 9+) or require `disaggregatedset-rollout-screener` `GetOrSet` coordination. The chart exposes TCP port `router.epp.crossReplica.p2p.port` (default `9005`), injects `POD_IP`, defaults `syncInterval` to `20ms`, and sets `includeNotReady: true` automatically in `leader-elected` mode so the leader streams state to `NotReady` standbys. Isolate the plaintext gRPC port with a Kubernetes `NetworkPolicy`; see [Peer-to-Peer Syncer Deployment](../../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/README.md#deployment).
-*   **`redis` (default for backwards compatibility)**: Uses `redis-syncer` with an externally provisioned **Redis 7.4+** (or Valkey 9+) server (`HPEXPIRE` required) and defaults `syncInterval` to `200ms`. The chart does not deploy Redis. Connections use unencrypted TCP to a standalone Redis server with optional password authentication for the default user (`passwordSecretRef`, exposed as `EPP_REDIS_PASSWORD`; plaintext `redis.password` is rejected). TLS, Redis ACL usernames, Sentinel, and Cluster are unsupported.
+*   **`redis`**: Uses `redis-syncer` with an externally provisioned **Redis 7.4+** (or Valkey 9+) server (`HPEXPIRE` required) and defaults `syncInterval` to `200ms`. The chart does not deploy Redis. Connections use unencrypted TCP to a standalone Redis server with optional password authentication for the default user (`passwordSecretRef`, exposed as `EPP_REDIS_PASSWORD`; plaintext `redis.password` is rejected). TLS, Redis ACL usernames, Sentinel, and Cluster are unsupported.
 
 P2P active-active example:
 
@@ -512,17 +512,17 @@ OOM kills during large or concurrent uploads.
 | `router.epp.metricsDataSource.port` | Port override for model server metrics scrapes (1-65535), such as `8000` when inference uses gRPC on `50051`. Unset scrapes each endpoint's inference port. Do not set on multi-port data-parallel pools. | `null` |
 | `router.epp.metricsDataSource.filterByQueryParam` | Send `name[]` query parameters so model servers return only the metric families the EPP reads. Unset keeps the EPP default, `true`. Set `false` for a server or proxy that mishandles `name[]`. Applies to the built-in configs; a config in `pluginsConfig` or `pluginsCustomConfig` sets `filterByQueryParam` on its own `metrics-data-source`. | `null` |
 | `router.epp.metricsDataSource.insecureSkipVerify` | Skip TLS certificate verification when `router.epp.metricsDataSource.scheme` is `https`. | `true` |
-| `router.epp.replicas` | Number of EPP replicas. Set > 1 to enable multi-replica EPP. Ignored when `router.epp.autoscaling.enabled` is `true`. | `1` |
+| `router.epp.replicas` | Number of EPP replicas. Set > 1 to enable multi-replica EPP. Ignored when `router.epp.autoscaling.enabled` is `true`. | unset (`1`) |
 | `router.epp.haMode` | The HA posture: `none`, `leader-elected`, `all-active`, `priority-routing` or `gke-preferred-backends`. An empty value resolves to `none`. See [High Availability (HA) Modes](#1-epp-core-configuration) for the workload kind, leader election and the settings each mode rejects. | `none` |
-| `router.epp.crossReplica.enabled` | Enable Alpha cross-replica state synchronization (`p2p` or `redis`) and allow experimental plugins. Requires a `router.epp.haMode` other than `none`, and never selects one. | `false` |
-| `router.epp.crossReplica.type` | Syncer backend: `redis` (default for backwards compatibility) or `p2p` (recommended unless already operating Redis 7.4+). | `redis` |
+| `router.epp.crossReplica.enabled` | Enable Alpha cross-replica state synchronization (`p2p` or `redis`) and allow experimental plugins. Requires a `router.epp.haMode` other than `none`, and never selects one. | unset (`false`) |
+| `router.epp.crossReplica.type` | Syncer backend: `p2p` (recommended unless already operating Redis 7.4+) or `redis`. Empty selects `redis` when `redis.address` or `redis.passwordSecretRef` is set, and `p2p` otherwise. | `""` |
 | `router.epp.crossReplica.syncInterval` | Publication tick interval for endpoint state and, with the `flowControl` feature gate, priority band demand. Empty defaults to `20ms` for `p2p` and `200ms` for `redis`. A full publication cycle can take longer. | `""` (`20ms` for `p2p`, `200ms` for `redis`) |
 | `router.epp.crossReplica.publishTimeout` | With `redis-syncer`, timeout applied per 100-endpoint batch chunk per contributor during publication, and shared across contributors during endpoint deletion. Ignored by `p2p-syncer` writes and deletes, though endpoint removal still waits this long before logging a slow import cancellation. Must be positive. | `1s` |
 | `router.epp.crossReplica.p2p.port` | Plaintext TCP gRPC port EPP listens on for `p2p-syncer` (1-65535). Must not conflict with `extProcPort`, `grpcHealthPort`, or `metricsPort`. Isolate with a NetworkPolicy. | `9005` |
 | `router.epp.crossReplica.p2p.stateTTL` | Expiration of each peer replica's state after its last P2P message; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.p2p.refreshInterval` | Maximum interval between resends of unchanged values and empty heartbeats in `p2p-syncer`; must be shorter than `stateTTL`. | `100ms` |
 | `router.epp.crossReplica.p2p.maxEntriesPerKey` | Maximum number of endpoints with retained peer values under one state key in `p2p-syncer`. Set it above the number of endpoints in the pool and the number of priority bands. `0` uses the plugin default of `16384`. | `0` |
-| `router.epp.crossReplica.redis.address` | External Redis `host:port`; required when `crossReplica.enabled` is true and `crossReplica.type` is `redis`. | `""` |
+| `router.epp.crossReplica.redis.address` | External Redis `host:port`; required when `crossReplica.enabled` is true and the syncer backend is `redis`. | `""` |
 | `router.epp.crossReplica.redis.db` | Redis database number. Use a separate database or server for unrelated routing pools. | `0` |
 | `router.epp.crossReplica.redis.stateTTL` | Expiration of each replica's endpoint state in Redis. Must exceed the observed successful per-endpoint refresh interval with margin for Redis latency; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.redis.coordinationTTL` | Request-level coordination value expiration; minimum `1ms`. | `180s` |

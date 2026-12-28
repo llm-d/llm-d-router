@@ -79,7 +79,8 @@ the scheduling profile relies on local state that the syncer does not cover, suc
 as flow-control queues.
 
 In the official charts, set `router.epp.haMode: all-active` with
-`router.epp.crossReplica.enabled: true` and configure an external Redis address.
+`router.epp.crossReplica.enabled: true` and configure an external Redis address,
+which selects Redis over the peer-to-peer syncer.
 The mode disables leader election, the key enables the Alpha `redis-syncer`
 plugin, and both `router.epp.replicas > 1` and `router.epp.autoscaling` are
 supported. `crossReplica.enabled` selects no mode: without one the render
