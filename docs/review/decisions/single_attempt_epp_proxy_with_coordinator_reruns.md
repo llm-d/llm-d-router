@@ -13,7 +13,7 @@ sources:
 
 # Context
 
-The in-process router (`cmd/router`) sees per-pod connection failures that a remote Gateway hides. Proposals added a multi-target retry inside `pkg/epp/proxy` so that a dial error moves the request to the next scheduled endpoint. A second retry budget beside the Coordinator's step reruns would pin request bodies after they are sent and could repeat a KV handoff that a worker already consumed.[^issue-5570-ic-7983043860][^issue-5986-ic-8061799811] The Coordinator behind a remote Gateway follows the same direction: its step reruns cover the KV handoff and it does not retry Gateway `5xx` responses.
+The in-process router (`cmd/router`) sees per-pod connection failures that a remote Gateway hides. Proposals added a multi-target retry inside `pkg/epp/proxy` so that a dial error moves the request to the next scheduled endpoint. A second retry budget beside the Coordinator's step reruns would pin request bodies after they are sent and could repeat a KV handoff that a worker already consumed.[^issue-5570-ic-7983043860][^issue-5986-ic-8061799811]
 
 Related rule: [Cluster orchestration in pkg/coordinator and pod proxy in pkg/sidecar](../rules/settled_architectural_boundaries.md#cluster-orchestration-in-pkgcoordinator-and-pod-proxy-in-pkgsidecar).
 
@@ -24,7 +24,7 @@ Related rule: [Cluster orchestration in pkg/coordinator and pod proxy in pkg/sid
 
 # Outcome
 
-Position B.[^issue-5570-ic-7983043860][^issue-5986-ic-8061799811] There is one retry mechanism, and request bodies are not pinned past `MarkRequestSent()`. A refused decode connection retries only decode while the KV handoff is still valid and unused; when an earlier attempt could have consumed the handoff, prefill runs again before decode; a connection reset counts as possibly delivered. A response-header timeout is not retried, including one wrapped in `*url.Error`.[^pr-5962-r5067396090] In passthrough mode (`pipeline.steps: []`), the caller owns retries, and the failed-pod report steers them away from the failed pod.
+Position B.[^issue-5570-ic-7983043860][^issue-5986-ic-8061799811] There is one retry mechanism, and request bodies are not pinned past `MarkRequestSent()`. A refused decode connection retries only decode while the KV handoff is still valid and unused, once KV reuse is verified with real vLLM workers; when an earlier attempt could have consumed the handoff, prefill runs again before decode; a connection reset counts as possibly delivered. A response-header timeout is not retried, including one wrapped in `*url.Error`.[^pr-5962-r5067396090] In passthrough mode (`pipeline.steps: []`), the caller owns retries, and the failed-pod report steers them away from the failed pod.
 
 [^issue-5570-ic-7983043860]: [#5570](https://github.com/llm-d/llm-d-router/issues/5570#issuecomment-7983043860) (human:ahg-g)
 [^issue-5986-ic-8061799811]: [#5986](https://github.com/llm-d/llm-d-router/issues/5986#issuecomment-8061799811) (human:ahg-g)

@@ -24,7 +24,7 @@ Related rule: [External conversation history vs bounded routing state](../rules/
 
 # Outcome
 
-Position B.[^issue-5217-ic-8103280260] File-discovery modes stay free of the Kubernetes API in both `cmd/epp` and `cmd/router`; `ValidateConfig` and startup reject `PeerConsumer` syncers that depend on Kubernetes peer discovery. Cross-replica state uses `redis-syncer`, active-passive or a single replica, or cluster-free peer plugins: `dns-peer-discovery` is registered at `Alpha` and `file-peer-discovery` is the second planned plugin.[^issue-5217-ic-8151041765] File-mode wiring shared by both binaries stays in one place.
+Position B.[^issue-5217-ic-8103280260] File-discovery modes stay free of the Kubernetes API in both `cmd/epp` and `cmd/router`; `ValidateConfig` and startup reject `PeerConsumer` syncers that depend on Kubernetes peer discovery. Cross-replica state uses `redis-syncer`, active-passive or a single replica, or cluster-free peer plugins: `dns-peer-discovery` is registered at `Alpha` and `file-peer-discovery` is the second planned plugin.[^issue-5217-ic-8151041765] File-mode wiring shared by both binaries stays in one place.[^issue-5217-ic-8103280260]
 
 [^issue-5217-ic-7956801382]: [#5217](https://github.com/llm-d/llm-d-router/issues/5217#issuecomment-7956801382) (human:ahg-g)
 [^issue-5217-ic-8103280260]: [#5217](https://github.com/llm-d/llm-d-router/issues/5217#issuecomment-8103280260) (human:ahg-g)
