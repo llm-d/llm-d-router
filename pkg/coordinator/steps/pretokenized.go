@@ -84,14 +84,14 @@ func withPreTokenizedPrompt(ctx context.Context, gwClient *gateway.Client, reqCt
 }
 
 // withPrefillPreTokenizedPrompt attaches the full rendered prompt for in-process
-// prefill calls unless the wire body fell back to content_parts (collapsed
-// placeholders without features), where attaching expanded tokens would diverge
-// from remote-gateway routing.
+// prefill calls unless the wire body carries one or more content_parts entries.
+// Those entries use collapsed placeholders that the worker expands, so attaching
+// expanded tokens would diverge from remote-gateway routing.
 func withPrefillPreTokenizedPrompt(ctx context.Context, gwClient *gateway.Client, reqCtx *pipeline.RequestContext, body map[string]any) context.Context {
 	if !gwClient.IsInProcess() {
 		return ctx
 	}
-	if body["content_parts"] != nil {
+	if hasContentParts(body) {
 		return reqcommon.WithPreTokenizedPrompt(ctx, nil)
 	}
 	return reqcommon.WithPreTokenizedPrompt(ctx, preTokenizedPrompt(reqCtx))

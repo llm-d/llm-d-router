@@ -323,14 +323,15 @@ func TestDecodeStep_PromptTokenParity_GenerateContentParts(t *testing.T) {
 		stream         bool
 		wantMismatches float64
 	}{
-		"raw media, streamed":     {parts: json.RawMessage(`[{"type":"image_url","url":"http://x/i.png"}]`), stream: true},
-		"raw media, not streamed": {parts: json.RawMessage(`[{"type":"image_url","url":"http://x/i.png"}]`)},
-		"decoded media":           {parts: []any{map[string]any{"type": "image_url", "url": "http://x/i.png"}}, stream: true},
-		"raw empty":               {parts: json.RawMessage(`[ ]`), stream: true, wantMismatches: 1},
-		"raw empty, not streamed": {parts: json.RawMessage(`[]`), wantMismatches: 1},
-		"decoded empty":           {parts: []any{}, stream: true, wantMismatches: 1},
-		"raw null":                {parts: json.RawMessage(`null`), stream: true, wantMismatches: 1},
-		"nil":                     {parts: nil, stream: true, wantMismatches: 1},
+		"raw media, streamed":         {parts: json.RawMessage(`[{"type":"image_url","url":"http://x/i.png"}]`), stream: true},
+		"raw media, not streamed":     {parts: json.RawMessage(`[{"type":"image_url","url":"http://x/i.png"}]`)},
+		"decoded media":               {parts: []any{map[string]any{"type": "image_url", "url": "http://x/i.png"}}, stream: true},
+		"coordinator-generated media": {parts: []map[string]any{{"type": "image_url", "url": "http://x/i.png"}}, stream: true},
+		"raw empty":                   {parts: json.RawMessage(`[ ]`), stream: true, wantMismatches: 1},
+		"raw empty, not streamed":     {parts: json.RawMessage(`[]`), wantMismatches: 1},
+		"decoded empty":               {parts: []any{}, stream: true, wantMismatches: 1},
+		"raw null":                    {parts: json.RawMessage(`null`), stream: true, wantMismatches: 1},
+		"nil":                         {parts: nil, stream: true, wantMismatches: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)

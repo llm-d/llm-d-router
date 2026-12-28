@@ -182,6 +182,45 @@ func TestPreTokenizedPrompt_BuilderEdgeCases(t *testing.T) {
 	})
 }
 
+func TestWithPrefillPreTokenizedPrompt_ContentParts(t *testing.T) {
+	gwClient := gateway.NewWithRoundTripper(http.DefaultTransport, "http://epp.local")
+	require.True(t, gwClient.IsInProcess())
+
+	for _, tc := range []struct {
+		name       string
+		body       map[string]any
+		wantPrompt bool
+	}{
+		{name: "absent", body: map[string]any{}, wantPrompt: true},
+		{name: "nil", body: map[string]any{"content_parts": nil}, wantPrompt: true},
+		{name: "raw_message_null", body: map[string]any{"content_parts": json.RawMessage("null")}, wantPrompt: true},
+		{name: "raw_message_empty_array", body: map[string]any{"content_parts": json.RawMessage("[]")}, wantPrompt: true},
+		{name: "empty_any_slice", body: map[string]any{"content_parts": []any{}}, wantPrompt: true},
+		{name: "empty_map_slice", body: map[string]any{"content_parts": []map[string]any{}}, wantPrompt: true},
+		{name: "nonempty_raw_message_array", body: map[string]any{"content_parts": json.RawMessage(`[{"type":"image_url"}]`)}},
+		{name: "nonempty_any_slice", body: map[string]any{"content_parts": []any{map[string]any{"type": "image_url"}}}},
+		{name: "nonempty_map_slice", body: map[string]any{"content_parts": []map[string]any{{"type": "image_url"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tokenIDs := []uint32{1, 2, 3}
+			reqCtx := &pipeline.RequestContext{TokenIDs: tokenIDs}
+			inherited := &reqcommon.PromptTokens{TokenIDs: []uint32{9, 9}}
+			inputCtx := reqcommon.WithPreTokenizedPrompt(t.Context(), inherited)
+			ctx := withPrefillPreTokenizedPrompt(inputCtx, gwClient, reqCtx, tc.body)
+			got := reqcommon.PreTokenizedPromptFromContext(ctx)
+			if !tc.wantPrompt {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			require.NotNil(t, reqCtx.PreTokenized)
+			assert.Same(t, reqCtx.PreTokenized, got)
+			assert.NotSame(t, inherited, got)
+			assert.Equal(t, tokenIDs, got.TokenIDs)
+		})
+	}
+}
+
 func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 	t.Parallel()
 

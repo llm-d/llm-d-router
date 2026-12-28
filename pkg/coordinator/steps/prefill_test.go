@@ -1882,6 +1882,8 @@ func TestPrefillStep_TokensFormatDoesNotCopyChatContentParts(t *testing.T) {
 		Body: map[string]any{
 			"model":                          "test",
 			"messages":                       json.RawMessage(`[{"role":"user","content":"hello"}]`),
+			"token_ids":                      []any{101.0, 102.0, 103.0},
+			"features":                       map[string]any{"client": "value"},
 			"content_parts":                  json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`),
 			reqcommon.FieldMMProcessorKwargs: map[string]any{"num_crops": 4.0},
 			reqcommon.FieldMediaIOKwargs:     map[string]any{"image": map[string]any{"mode": "RGB"}},
@@ -1898,7 +1900,12 @@ func TestPrefillStep_TokensFormatDoesNotCopyChatContentParts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tokenIDs, ok := body["token_ids"].([]uint32)
+	if !ok || len(tokenIDs) != 0 {
+		t.Errorf("generate prefill body token_ids = %v, want empty rendered token_ids", body["token_ids"])
+	}
 	for _, field := range []string{
+		"features",
 		"content_parts",
 		reqcommon.FieldMMProcessorKwargs,
 		reqcommon.FieldMediaIOKwargs,
