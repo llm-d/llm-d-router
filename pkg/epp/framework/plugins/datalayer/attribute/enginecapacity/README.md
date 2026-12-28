@@ -50,6 +50,9 @@ The following plugins produce this attribute:
 
   An engine whose command line sets neither limit yields no attribute.
 
+  The flags are read from the pod spec. A limit in a vLLM `--config` file, or a
+  value that comes from an environment variable, is not seen.
+
 ## Consumers
 
 The following plugins consume this attribute:

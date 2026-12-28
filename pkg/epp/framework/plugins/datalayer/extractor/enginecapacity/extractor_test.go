@@ -132,7 +132,7 @@ func container(command, args []string) map[string]any {
 
 // getHandlers creates an EngineCapacityExtractor and returns its endpoint and
 // pod handlers via a captureRegistrar.
-func getHandlers(t *testing.T) (*EngineCapacityExtractor, fwkdl.EndpointExtractor, fwkdl.NotificationExtractor) {
+func getHandlers(t testing.TB) (*EngineCapacityExtractor, fwkdl.EndpointExtractor, fwkdl.NotificationExtractor) {
 	t.Helper()
 	plugin, err := Factory(testPluginName, nil, nil)
 	if err != nil {
@@ -745,5 +745,54 @@ func TestProduces_DeclaresEngineCapacity(t *testing.T) {
 	dk := attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(testPluginName)
 	if _, ok := produces[dk]; !ok {
 		t.Errorf("Produces() does not declare key %v", dk)
+	}
+}
+
+// BenchmarkPodEvent measures a pod update: the parse of the container's command
+// line and the stamp on each endpoint of the pod.
+func BenchmarkPodEvent(b *testing.B) {
+	for _, ranks := range []int{1, 8} {
+		b.Run(fmt.Sprintf("ranks_%d", ranks), func(b *testing.B) {
+			_, epH, podH := getHandlers(b)
+			for rank := range ranks {
+				if err := epH.Extract(b.Context(), epEvent(fwkdl.EventAddOrUpdate, newRankEndpoint("bench-pod", rank))); err != nil {
+					b.Fatalf("epH.Extract: %v", err)
+				}
+			}
+			event := podEvent(fwkdl.EventAddOrUpdate, makePod("bench-pod", true, container([]string{"vllm", "serve", "m"}, []string{
+				"--port", "8000", "--tensor-parallel-size", "2", "--data-parallel-size", strconv.Itoa(ranks),
+				"--gpu-memory-utilization=0.92", "--max-model-len", "131072", "--max-num-batched-tokens", "8192",
+				"--enable-prefix-caching", "--max-num-seqs", "256", "--max-num-queued-reqs", "3000",
+			})))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := podH.Extract(b.Context(), event); err != nil {
+					b.Fatalf("podH.Extract: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkEndpointEvent measures an endpoint update of a pod with eight ranks
+// whose command line is already parsed.
+func BenchmarkEndpointEvent(b *testing.B) {
+	_, epH, podH := getHandlers(b)
+	events := make([]fwkdl.EndpointEvent, 8)
+	for rank := range events {
+		events[rank] = epEvent(fwkdl.EventAddOrUpdate, newRankEndpoint("bench-pod", rank))
+		if err := epH.Extract(b.Context(), events[rank]); err != nil {
+			b.Fatalf("epH.Extract: %v", err)
+		}
+	}
+	pod := makePod("bench-pod", true, container(nil, []string{"--max-num-seqs", "256"}))
+	if err := podH.Extract(b.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		b.Fatalf("podH.Extract: %v", err)
+	}
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		if err := epH.Extract(b.Context(), events[i%len(events)]); err != nil {
+			b.Fatalf("epH.Extract: %v", err)
+		}
 	}
 }
