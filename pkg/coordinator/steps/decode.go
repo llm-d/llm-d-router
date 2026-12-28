@@ -100,15 +100,17 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	case *pipeline.VLLMGRPCRequest:
 		return s.executeVLLMGRPC(ctx, reqCtx, g)
 	}
-	if canRerunCall(s.gwClient, reqCtx) {
+	requestCtx := ctx
+	ps := reqCtx.SGLangHTTPPrefillStream
+	// The concurrent SGLang pair does not run again.
+	canRerun := ps == nil && canRerunCall(s.gwClient, reqCtx)
+	if canRerun {
 		// A re-run builds its bodies from reqCtx.Body again, so this attempt
 		// edits a copy.
 		body := reqCtx.Body
 		reqCtx.Body = maps.Clone(body)
 		defer func() { reqCtx.Body = body }()
 	}
-	requestCtx := ctx
-	ps := reqCtx.SGLangHTTPPrefillStream
 	decodeSucceeded := false
 	if ps != nil {
 		decodeCtx, cancelDecode := context.WithCancelCause(ctx)
@@ -205,8 +207,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	}
 
 	transport := s.gwClient.Transport()
-	// The concurrent SGLang pair does not run again.
-	if ps == nil && canRerunCall(s.gwClient, reqCtx) {
+	if canRerun {
 		transport = &rerunTransport{gwClient: s.gwClient, reqCtx: reqCtx}
 	}
 	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage)

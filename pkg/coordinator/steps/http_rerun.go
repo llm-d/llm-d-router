@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -68,6 +69,12 @@ func isHeaderTimeout(err error) bool {
 	var socket *net.OpError
 	if errors.As(err, &socket) {
 		return false
+	}
+	// http.Client wraps every error in a *url.Error, whose Timeout method does
+	// not see a timeout that is wrapped once more.
+	var urlErr *url.Error
+	for errors.As(err, &urlErr) {
+		err = urlErr.Err
 	}
 	var timeout interface{ Timeout() bool }
 	return errors.As(err, &timeout) && timeout.Timeout()

@@ -357,6 +357,9 @@ func TestHTTPRerun_FailuresThatDoNotRunAgain(t *testing.T) {
 			return errRefused
 		}},
 		{name: "header_timeout", fail: func(http.ResponseWriter, context.CancelFunc) error { return headerTimeoutErr{} }, wantAnswer: http.StatusBadGateway},
+		{name: "wrapped_header_timeout", fail: func(http.ResponseWriter, context.CancelFunc) error {
+			return fmt.Errorf("send to pod: %w", headerTimeoutErr{})
+		}, wantAnswer: http.StatusBadGateway},
 		{name: "status_503", fail: status(http.StatusServiceUnavailable), wantAnswer: http.StatusServiceUnavailable},
 		{name: "status_500", fail: status(http.StatusInternalServerError), wantAnswer: http.StatusInternalServerError},
 		{name: "status_429", fail: status(http.StatusTooManyRequests), wantAnswer: http.StatusTooManyRequests},
