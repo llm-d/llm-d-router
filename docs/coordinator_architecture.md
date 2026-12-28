@@ -1407,7 +1407,11 @@ pipeline:
 
 An unknown `type` fails startup with `unknown step type: <type>` from the registry. A
 factory that rejects its `params` fails startup with the factory's error. A key that the
-step does not read fails startup with `<type>: unknown params: <keys>`.
+step does not read fails startup with `<type>: unknown params: <keys>`, or, for
+`async-broker`, with `async-broker: invalid params: json: unknown field "<key>"`. Some
+pipeline settings have an error message of their own when a step sets them:
+`kv_connector_params` under any step, and `worker_format`, `use_openai_format` and the
+`force_stream` keys under `decode` and `conditional-decode`.
 
 ## References
 

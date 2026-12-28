@@ -24,7 +24,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 )
@@ -78,23 +77,13 @@ const (
 	ParamForwardPromptTokenIDs = "forward_prompt_token_ids"
 )
 
-// pipelineParams are the keys that the pipeline builder sets from the pipeline
-// settings, also in the params of a step that does not read them.
-var pipelineParams = []string{
-	ParamKVConnector,
-	ParamKVConnectorParams,
-	ParamECConnector,
-	config.ParamWorkerFormat,
-	config.ParamUseOpenAIFormat,
-}
-
 // rejectUnknownParams returns an error if params sets a key that is not in known,
-// the keys that step reads, or in pipelineParams. Otherwise a misspelled key, such
-// as allowed_domain, would leave its setting on the default without notice.
+// the keys that step reads. Otherwise a misspelled key, such as allowed_domain,
+// would leave its setting on the default without notice.
 func rejectUnknownParams(step string, params map[string]any, known ...string) error {
 	var unknown []string
 	for key := range params {
-		if !slices.Contains(known, key) && !slices.Contains(pipelineParams, key) {
+		if !slices.Contains(known, key) {
 			unknown = append(unknown, key)
 		}
 	}
