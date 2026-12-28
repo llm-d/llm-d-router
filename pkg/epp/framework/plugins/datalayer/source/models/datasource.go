@@ -55,7 +55,8 @@ type modelsDatasourceParams struct {
 	Interval string `json:"interval"`
 	// SharedScrapeTTL (e.g. "2s") lets endpoints that resolve to the same
 	// models URL, such as the data-parallel ranks of one model server, share one
-	// scrape per TTL. Must be shorter than Interval. Empty disables sharing.
+	// scrape per TTL. A duration requires Interval and must be shorter
+	// than it. "auto" shares each scrape slot. Empty disables sharing.
 	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 }
 
@@ -90,7 +91,7 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 		return nil, err
 	}
 
-	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
+	sharedOpt, err := http.ParseSharedScrapeMode(cfg.SharedScrapeTTL)
 	if err != nil {
 		return nil, err
 	}

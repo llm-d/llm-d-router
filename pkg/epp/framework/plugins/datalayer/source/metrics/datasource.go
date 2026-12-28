@@ -49,9 +49,6 @@ const (
 	defaultMetricsInsecureSkipVerify = true
 )
 
-// sharedScrapeAuto shares the scrape of each effective interval.
-const sharedScrapeAuto = "auto"
-
 // maxProxyAuthorityBytes reserves the scheme and authority of a proxy's absolute-form request target: "https://" + 253-byte host + ":65535". Only http scrapes use that form; https tunnels through CONNECT.
 const maxProxyAuthorityBytes = len("https://") + 253 + len(":65535")
 
@@ -142,11 +139,9 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		return nil, err
 	}
 
-	sharedOpt := http.WithAutoSharedScrape()
-	if cfg.SharedScrapeTTL != sharedScrapeAuto {
-		if sharedOpt, err = http.ParseSharedScrapeOption(cfg.SharedScrapeTTL); err != nil {
-			return nil, err
-		}
+	sharedOpt, err := http.ParseSharedScrapeMode(cfg.SharedScrapeTTL)
+	if err != nil {
+		return nil, err
 	}
 
 	opts := []http.Option{intervalOpt, proxyOpt, sharedOpt}
@@ -195,7 +190,7 @@ func defaultDataSourceConfigParams() *metricsDatasourceParams {
 		Scheme:             defaultMetricsScheme,
 		Path:               defaultMetricsPath,
 		InsecureSkipVerify: defaultMetricsInsecureSkipVerify,
-		SharedScrapeTTL:    sharedScrapeAuto,
+		SharedScrapeTTL:    http.SharedScrapeAuto,
 		FilterByQueryParam: true,
 	}
 }

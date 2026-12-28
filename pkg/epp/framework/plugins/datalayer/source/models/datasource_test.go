@@ -152,27 +152,48 @@ func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
 	require.NoError(t, err)
 
-	p, err := ModelDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(`{"interval":"1s","sharedScrapeTTL":"500ms"}`)), nil)
-	require.NoError(t, err)
-	src := p.(fwkdl.PollingDispatcher)
-	for i := range 2 {
-		ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
-			ID: types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("server-rank-%d", i)},
-			// Address:Port and MetricsHost both name the server, so the test
-			// holds whichever one the source dials.
-			Address:     host,
-			Port:        port,
-			MetricsHost: net.JoinHostPort(host, port),
-		}, fwkdl.NewMetrics())
-		require.NoError(t, src.Dispatch(t.Context(), ep))
+	tests := []struct {
+		name   string
+		params string
+		want   int32
+	}{
+		{name: "omitted", params: ``, want: 24},
+		{name: "explicit_auto", params: `"sharedScrapeTTL":"auto"`, want: 3},
+		{name: "empty", params: `"sharedScrapeTTL":""`, want: 24},
+		{name: "zero", params: `"sharedScrapeTTL":"0s"`, want: 24},
+		{name: "duration", params: `"interval":"20s","sharedScrapeTTL":"10s"`, want: 1},
 	}
-	assert.Equal(t, int32(1), hits.Load(), "two endpoints behind one URL share one fetch")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hits.Store(0)
+			params := `{` + tt.params + `}`
+			p, err := ModelDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+			require.NoError(t, err)
+			src := p.(fwkdl.PollingDispatcher)
+			for slot := range 3 {
+				end := time.Now().Add(time.Minute)
+				for rank := range 8 {
+					meta := &fwkdl.EndpointMetadata{
+						ID:           types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("server-rank-%d", rank)},
+						Address:      host,
+						Port:         port,
+						MetricsHost:  srv.Listener.Addr().String(),
+						RankIndex:    rank,
+						RankByHeader: true,
+					}
+					ctx := fwkdl.WithScrapeSlot(t.Context(), fwkdl.ScrapeSlot{Index: int64(slot), End: end, Metadata: meta})
+					require.NoError(t, src.Dispatch(ctx, fwkdl.NewEndpoint(meta, fwkdl.NewMetrics())))
+				}
+			}
+			assert.Equal(t, tt.want, hits.Load())
+		})
+	}
 
 	for _, params := range []string{
 		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
 		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
 		`{"sharedScrapeTTL":"500ms"}`,
-		`{"interval":"1s","sharedScrapeTTL":"auto"}`,
+		`{"interval":"1s","sharedScrapeTTL":"AUTO"}`,
 	} {
 		_, err := ModelDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
 		assert.Error(t, err, params)
