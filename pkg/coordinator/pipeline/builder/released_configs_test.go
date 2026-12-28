@@ -27,20 +27,20 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 )
 
-// releasedConfigsGlob matches one config for each supported minor release, with
-// every key that the release accepts.
-const releasedConfigsGlob = "../../../../test/testdata/coordinator/v*.yaml"
-
-// TestReleasedConfigs loads the config of every supported release. A key that
+// TestReleasedConfigs loads the configs of every supported release. A key that
 // nothing reads is an error, so the test fails when a release's key goes away
 // without a shim.
 func TestReleasedConfigs(t *testing.T) {
+	// Together, the files of a minor release have every key that it accepts.
+	const releasedConfigsGlob = "../../../../test/testdata/coordinator/v*.yaml"
+
 	files, err := filepath.Glob(releasedConfigsGlob)
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no configs found at %s (error %v)", releasedConfigsGlob, err)
 	}
 	for _, file := range files {
-		t.Run(filepath.Base(file), func(t *testing.T) {
+		name := strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".yaml"), ".", "_")
+		t.Run(name, func(t *testing.T) {
 			text, err := os.ReadFile(file)
 			if err != nil {
 				t.Fatal(err)

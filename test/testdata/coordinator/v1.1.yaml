@@ -1,4 +1,5 @@
 # Every key that the Coordinator config of v1.1 accepts, each with a valid value.
+# v1.1_use_openai_format.yaml has the one that can't stand next to worker_format.
 # TestReleasedConfigs loads this file, so a key can only go away with a shim. Do
 # not edit it. Delete it when v1.1 configs no longer have to load.
 log_level: 2
