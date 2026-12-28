@@ -177,6 +177,10 @@ func TestUsageOnlyFrame(t *testing.T) {
 		{"unterminated usage-only frame", "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5}}", true},
 		{"usage beside choices", "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":5}}\n", false},
 		{"null usage", "data: {\"choices\":[],\"usage\":null}\n", false},
+		{"null_usage_beside_choices", "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n", false},
+		{"spaced_null_usage", "data: {\"choices\": [], \"usage\": null}\n", false},
+		{"null_usage_then_usage_object", "data: {\"meta\":{\"usage\":null},\"choices\":[],\"usage\":{\"prompt_tokens\":5}}\n", true},
+		{"non_object_usage", "data: {\"choices\":[],\"usage\":123}\n", false},
 		{"no choices field", "data: {\"usage\":{\"prompt_tokens\":5}}\n", false},
 		{"responses event with nested usage", "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5}}}\n", false},
 		{"content frame", "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n", false},
@@ -189,6 +193,58 @@ func TestUsageOnlyFrame(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := UsageOnlyFrame([]byte(tc.line)); got != tc.want {
 				t.Fatalf("UsageOnlyFrame(%q) = %v, want %v", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUsageOnlyFrame_NullUsageZeroAllocs(t *testing.T) {
+	tests := []struct {
+		name string
+		line []byte
+	}{
+		{
+			name: "compact_null_usage",
+			line: []byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"the\"}}],\"usage\":null}\n"),
+		},
+		{
+			name: "spaced_null_usage",
+			line: []byte("data: {\"id\": \"chatcmpl-1\", \"choices\": [{\"delta\": {\"content\": \"the\"}}], \"usage\": null}\n"),
+		},
+		{
+			name: "responses_early_null_usage",
+			line: []byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"usage\":null}}\n"),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(100, func() {
+				if UsageOnlyFrame(tc.line) {
+					t.Errorf("UsageOnlyFrame(%q) = true, want false", tc.line)
+				}
+			})
+			if allocs != 0 {
+				t.Errorf("allocs = %v, want 0", allocs)
+			}
+		})
+	}
+}
+
+func BenchmarkUsageOnlyFrame(b *testing.B) {
+	cases := []struct {
+		name string
+		line []byte
+	}{
+		{name: "content_frame", line: benchContentFrame},
+		{name: "null_usage_frame", line: benchNullUsageFrame},
+		{name: "usage_only_frame", line: benchUsageFrame},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(tc.line)))
+			for b.Loop() {
+				_ = UsageOnlyFrame(tc.line)
 			}
 		})
 	}

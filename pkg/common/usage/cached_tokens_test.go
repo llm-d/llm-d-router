@@ -162,14 +162,21 @@ func TestReplaceCachedTokens(t *testing.T) {
 			want: `data: {"choices":[{"delta":{"content":" the"}}]}` + "\n\ndata: [DONE]\n",
 		},
 		{
-			// JSON escapes any quote inside a string, so free text only produces
-			// the `"usage"` byte sequence when a whole string value is the word
-			// itself, which is what a model streaming that word one token at a
-			// time sends. The guard matches and the parse does run; the frame must
-			// still come back byte-for-byte unchanged.
-			name: "streamed content frame past the usage guard",
+			name: "streamed_content_frame_with_null_usage",
+			body: `data: {"choices":[{"delta":{"content":" the"}}],"usage":null}` + "\n\ndata: [DONE]\n",
+			want: `data: {"choices":[{"delta":{"content":" the"}}],"usage":null}` + "\n\ndata: [DONE]\n",
+		},
+		{
+			name: "streamed_content_frame_with_usage_word",
 			body: `data: {"choices":[{"delta":{"content":"usage"}}]}` + "\n",
 			want: `data: {"choices":[{"delta":{"content":"usage"}}]}` + "\n",
+		},
+		{
+			// A nested usage object outside WrapperFields passes the guard and
+			// is parsed; the frame still comes back byte-for-byte unchanged.
+			name: "streamed_content_frame_with_non_wrapper_usage_object",
+			body: `data: {"meta":{"usage":{"prompt_tokens":1}}}` + "\n",
+			want: `data: {"meta":{"usage":{"prompt_tokens":1}}}` + "\n",
 		},
 	}
 
@@ -182,21 +189,35 @@ func TestReplaceCachedTokens(t *testing.T) {
 	}
 }
 
-// The guard is what keeps the per-frame cost off content frames, so assert that
-// the two frames above sit on the sides of it the comments claim.
-func TestUsageKeyGuard(t *testing.T) {
-	contentFrame := []byte(`data: {"choices":[{"delta":{"content":" the"}}]}` + "\n")
-	if bytes.Contains(contentFrame, usageKey) {
-		t.Errorf("content frame must not match the usage guard: %s", contentFrame)
+func TestHasUsageObject(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{name: "content_without_usage", payload: `{"choices":[{"delta":{"content":" the"}}]}`},
+		{name: "content_with_null_usage", payload: `{"choices":[{"delta":{"content":" the"}}],"usage":null}`},
+		{name: "content_with_spaced_null_usage", payload: `{"choices":[{"delta":{"content":" the"}}], "usage" : null}`},
+		{name: "responses_early_null_usage", payload: `{"type":"response.created","response":{"id":"resp_1","usage":null}}`},
+		{name: "usage_as_string_value", payload: `{"choices":[{"delta":{"content":"usage"}}]}`},
+		{name: "escaped_usage_object_in_string", payload: `{"choices":[{"delta":{"content":"\"usage\":{\"prompt_tokens\":1}"}}]}`},
+		{name: "non_object_usage_number", payload: `{"usage":123}`},
+		{name: "non_object_usage_array", payload: `{"usage":[]}`},
+		{name: "truncated_after_key", payload: `{"usage"`},
+		{name: "truncated_after_colon", payload: `{"usage":   `},
+		{name: "top_level_usage_object", payload: `{"choices":[],"usage":{"prompt_tokens":1}}`, want: true},
+		{name: "spaced_usage_object", payload: "{\"usage\" \t:\r\n {\"prompt_tokens\":1}}", want: true},
+		{name: "nested_responses_usage_object", payload: `{"type":"response.completed","response":{"usage":{"input_tokens":1}}}`, want: true},
+		{name: "null_usage_then_usage_object", payload: `{"usage":null,"response":{"usage":{"input_tokens":1}}}`, want: true},
+		{name: "string_value_usage_then_usage_object", payload: `{"content":"usage","usage":{"prompt_tokens":1}}`, want: true},
+		{name: "nested_usage_outside_wrappers", payload: `{"meta":{"usage":{"prompt_tokens":1}}}`, want: true},
 	}
-
-	wordFrame := []byte(`data: {"choices":[{"delta":{"content":"usage"}}]}` + "\n")
-	if !bytes.Contains(wordFrame, usageKey) {
-		t.Errorf("frame streaming the word itself must match the usage guard: %s", wordFrame)
-	}
-	payload := bytes.TrimPrefix(bytes.TrimRight(wordFrame, "\n"), []byte(reqcommon.SSEDataPrefix))
-	if !json.Valid(payload) {
-		t.Errorf("frame payload must be valid JSON for the parse to run: %s", payload)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasUsageObject([]byte(tc.payload)); got != tc.want {
+				t.Errorf("HasUsageObject(%q) = %v, want %v", tc.payload, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -510,16 +531,24 @@ func framePayload(t *testing.T, body string) []byte {
 }
 
 // Streamed responses send one SSE frame per token and only the final frame carries
-// usage, so these two benchmarks bracket the per-frame cost of the rewrite.
+// usage, so these benchmarks bracket the per-frame cost of the rewrite.
 var (
-	benchContentFrame = []byte(`data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1730000000,"model":"meta-llama/Llama-3.1-8B-Instruct","choices":[{"index":0,"delta":{"content":" the"},"logprobs":null,"finish_reason":null}]}` + "\n")
-	benchUsageFrame   = []byte(`data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1730000000,"model":"meta-llama/Llama-3.1-8B-Instruct","choices":[],"usage":{"prompt_tokens":1024,"completion_tokens":256,"total_tokens":1280,"prompt_tokens_details":{"cached_tokens":1024}}}` + "\n")
+	benchContentFrame   = []byte(`data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1730000000,"model":"meta-llama/Llama-3.1-8B-Instruct","choices":[{"index":0,"delta":{"content":" the"},"logprobs":null,"finish_reason":null}]}` + "\n")
+	benchNullUsageFrame = []byte(`data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1730000000,"model":"meta-llama/Llama-3.1-8B-Instruct","choices":[{"index":0,"delta":{"content":" the"},"logprobs":null,"finish_reason":null}],"usage":null}` + "\n")
+	benchUsageFrame     = []byte(`data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1730000000,"model":"meta-llama/Llama-3.1-8B-Instruct","choices":[],"usage":{"prompt_tokens":1024,"completion_tokens":256,"total_tokens":1280,"prompt_tokens_details":{"cached_tokens":1024}}}` + "\n")
 )
 
 func BenchmarkReplaceCachedTokensSSELineContentFrame(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		replaceCachedTokensSSELine(benchContentFrame, 512)
+	}
+}
+
+func BenchmarkReplaceCachedTokensSSELineNullUsageFrame(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		replaceCachedTokensSSELine(benchNullUsageFrame, 512)
 	}
 }
 
@@ -607,6 +636,7 @@ func (w *sliceCaptureResponseWriter) WriteHeader(int) {}
 
 func TestResponseWriter_SSEContentChunkAllocs(t *testing.T) {
 	nonDataUsageChunk := []byte("event: \"usage\"\n: \"usage\"\nid: \"usage\"\n" + string(benchSSEChunk))
+	nonDataUsageObjectChunk := []byte("event: \"usage\":{}\n: \"usage\":{}\n" + string(benchSSENullUsageChunk))
 	tests := []struct {
 		name        string
 		chunk       []byte
@@ -620,6 +650,12 @@ func TestResponseWriter_SSEContentChunkAllocs(t *testing.T) {
 		{name: "passthrough_after_split_frame_recovery", chunk: benchSSEChunk, passthrough: true, splitFirst: true},
 		{name: "usage_on_non_data_lines", chunk: nonDataUsageChunk},
 		{name: "passthrough_usage_on_non_data_lines", chunk: nonDataUsageChunk, passthrough: true},
+		{name: "single_event_null_usage", chunk: benchSSENullUsageChunk},
+		{name: "multi_event_null_usage", chunk: benchSSENullUsageMultiChunk},
+		{name: "passthrough_single_event_null_usage", chunk: benchSSENullUsageChunk, passthrough: true},
+		{name: "responses_early_null_usage", chunk: benchSSEResponsesNullUsageChunk},
+		{name: "passthrough_responses_early_null_usage", chunk: benchSSEResponsesNullUsageChunk, passthrough: true},
+		{name: "usage_object_on_non_data_lines_with_null_usage", chunk: nonDataUsageObjectChunk},
 	}
 
 	for _, tc := range tests {
@@ -686,6 +722,15 @@ func TestResponseWriter_SSEFastPathForwardsOriginalSlice(t *testing.T) {
 	}
 	if len(capture.writes) != 1 || &capture.writes[0][0] != &nonDataUsage[0] {
 		t.Fatal("fast path copied chunk with non-data usage lines instead of forwarding original slice")
+	}
+
+	nullUsage := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n")
+	capture.writes = nil
+	if _, err := writer.Write(nullUsage); err != nil {
+		t.Fatal(err)
+	}
+	if len(capture.writes) != 1 || &capture.writes[0][0] != &nullUsage[0] {
+		t.Fatal("fast path copied chunk with null usage instead of forwarding original slice")
 	}
 
 	// Split a frame across two writes, then confirm the next complete chunk
@@ -778,6 +823,18 @@ func TestResponseWriter_SSEFastPathEdgeCases(t *testing.T) {
 			dropUsageOnly: true,
 			wantBody:      contentLine + "\n\n\ndata: [DONE]\n\n" + contentLine + "\n\n",
 			wantObserved:  1,
+		},
+		{
+			name:         "null_usage_then_real_usage_in_same_chunk",
+			chunks:       [][]byte{[]byte(`data: {"choices":[{"delta":{"content":"hi"}}],"usage":null}` + "\n\ndata: " + usageIn + "\n\n")},
+			wantBody:     `data: {"choices":[{"delta":{"content":"hi"}}],"usage":null}` + "\n\ndata: " + usageOut + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "null_usage_then_nested_usage_in_same_line",
+			chunks:       [][]byte{[]byte(`data: {"usage":null,"type":"response.completed","response":{"usage":{"input_tokens":64,"input_tokens_details":{"cached_tokens":49},"total_tokens":68}}}` + "\n\n")},
+			wantBody:     `data: {"response":{"usage":{"input_tokens":64,"input_tokens_details":{"cached_tokens":7},"total_tokens":68}},"type":"response.completed","usage":null}` + "\n\n",
+			wantObserved: 1,
 		},
 	}
 
@@ -880,6 +937,12 @@ func TestResponseWriter_SSEPassthroughFastPathEdgeCases(t *testing.T) {
 			wantBody:     `data: {"choices":[{"delta":{"content":"a"}}]}` + "\n\n" + contentLine + "\n\ndata: " + usageIn + "\n\n",
 			wantObserved: 1,
 		},
+		{
+			name:         "null_usage_then_real_usage_in_same_chunk",
+			chunks:       [][]byte{[]byte(`data: {"choices":[{"delta":{"content":"hi"}}],"usage":null}` + "\n\ndata: " + usageIn + "\n\n")},
+			wantBody:     `data: {"choices":[{"delta":{"content":"hi"}}],"usage":null}` + "\n\ndata: " + usageIn + "\n\n",
+			wantObserved: 1,
+		},
 	}
 
 	for _, tc := range tests {
@@ -916,8 +979,11 @@ func TestResponseWriter_SSEPassthroughFastPathEdgeCases(t *testing.T) {
 
 // benchSSEChunk is a realistic ~160-byte SSE content event from vLLM.
 var (
-	benchSSEChunk      = []byte(`data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1730000000,"model":"llama-3.1-8b","choices":[{"index":0,"delta":{"content":" the"}}]}` + "\n\n")
-	benchSSEMultiChunk = append(slices.Clone(benchSSEChunk), benchSSEChunk...)
+	benchSSEChunk                   = []byte(`data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1730000000,"model":"llama-3.1-8b","choices":[{"index":0,"delta":{"content":" the"}}]}` + "\n\n")
+	benchSSEMultiChunk              = append(slices.Clone(benchSSEChunk), benchSSEChunk...)
+	benchSSENullUsageChunk          = []byte(`data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1730000000,"model":"llama-3.1-8b","choices":[{"index":0,"delta":{"content":" the"}}],"usage":null}` + "\n\n")
+	benchSSENullUsageMultiChunk     = append(slices.Clone(benchSSENullUsageChunk), benchSSENullUsageChunk...)
+	benchSSEResponsesNullUsageChunk = []byte("event: response.created\n" + `data: {"type":"response.created","response":{"id":"resp_1","usage":null}}` + "\n\n")
 )
 
 func BenchmarkResponseWriterSSEContentChunk(b *testing.B) {
@@ -929,6 +995,10 @@ func BenchmarkResponseWriterSSEContentChunk(b *testing.B) {
 		{name: "single_event", chunk: benchSSEChunk},
 		{name: "multi_event", chunk: benchSSEMultiChunk},
 		{name: "passthrough_single_event", chunk: benchSSEChunk, passthrough: true},
+		{name: "single_event_null_usage", chunk: benchSSENullUsageChunk},
+		{name: "multi_event_null_usage", chunk: benchSSENullUsageMultiChunk},
+		{name: "passthrough_single_event_null_usage", chunk: benchSSENullUsageChunk, passthrough: true},
+		{name: "responses_null_usage", chunk: benchSSEResponsesNullUsageChunk},
 	}
 
 	for _, tc := range cases {
