@@ -800,6 +800,8 @@ func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]b
 	if err := req.Dial(z.snapshotEndpoint); err != nil {
 		return 0, nil, nil, err
 	}
+	// A REQ socket's Recv ignores ctx; closing the socket ends it.
+	defer context.AfterFunc(ctx, func() { _ = req.Close() })()
 	if err := req.Send(zmq4.NewMsgString(snapshotRequest)); err != nil {
 		return 0, nil, nil, err
 	}

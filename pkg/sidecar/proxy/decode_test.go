@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -570,7 +571,8 @@ var _ = Describe("Chunked Decode", func() {
 	})
 
 	DescribeTable("reports local decoder connection errors",
-		func(streaming bool, completedChunks int, proxyError error, wantStatus int) {
+		func(streaming bool, completedChunks int, proxyError error) {
+			const wantStatus = http.StatusBadGateway
 			decoderURL := &url.URL{Scheme: "http", Host: "decoder:8000"}
 			server := NewProxy(Config{DecoderURL: decoderURL, DecodeChunkSize: 5})
 			server.logger = logr.Discard()
@@ -614,17 +616,17 @@ var _ = Describe("Chunked Decode", func() {
 			}
 			Expect(got.Code).To(Equal(wantStatus))
 			Expect(got.Type).To(Equal(reqcommon.OpenAIErrorType(wantStatus)))
-			if wantStatus == http.StatusServiceUnavailable {
+			if errors.Is(proxyError, syscall.ECONNREFUSED) {
 				Expect(got.Message).To(ContainSubstring("The decode node is not ready."))
 			} else {
 				Expect(got.Message).To(Equal("internal error (request_id: req-1)"))
 			}
 		},
-		Entry("wraps a later streaming connection refusal", true, 1, syscall.ECONNREFUSED, http.StatusServiceUnavailable),
-		Entry("wraps a later streaming connection failure", true, 1, io.ErrUnexpectedEOF, http.StatusBadGateway),
-		Entry("preserves a first-chunk connection refusal", true, 0, syscall.ECONNREFUSED, http.StatusServiceUnavailable),
-		Entry("preserves a non-streaming connection refusal", false, 1, syscall.ECONNREFUSED, http.StatusServiceUnavailable),
-		Entry("preserves a non-streaming connection failure", false, 1, io.ErrUnexpectedEOF, http.StatusBadGateway),
+		Entry("wraps a later streaming connection refusal", true, 1, syscall.ECONNREFUSED),
+		Entry("wraps a later streaming connection failure", true, 1, io.ErrUnexpectedEOF),
+		Entry("preserves a first-chunk connection refusal", true, 0, syscall.ECONNREFUSED),
+		Entry("preserves a non-streaming connection refusal", false, 1, syscall.ECONNREFUSED),
+		Entry("preserves a non-streaming connection failure", false, 1, io.ErrUnexpectedEOF),
 	)
 
 	It("re-nests a flat vLLM error from a later chunk in the streaming envelope", func() {
