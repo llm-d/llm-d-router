@@ -10,7 +10,7 @@ The Metrics Data Source is a data layer plugin that polls a Prometheus-compatibl
 ## What it does
 
 1.  Periodically (or when triggered) performs an HTTP GET request to a configured metrics endpoint (e.g., `http://<endpoint-ip>:8080/metrics`).
-2.  Parses the Prometheus text format response into a `PrometheusMetricMap`. The parser reads at most 8 MiB of a response, and a response that reaches that cap fails the scrape. This applies to the pod source and the multi-cluster source. A family with a sample of 16 or more labels, such as `vllm:cache_config_info`, is parsed once and reused while its lines in the response stay the same.
+2.  Parses the Prometheus text format response into a `PrometheusMetricMap`. The parser reads at most 8 MiB of a response, and a response that reaches that cap fails the scrape. This applies to the pod source and the multi-cluster source. A gauge, counter or untyped family with one `TYPE` line, at most one `HELP` line, its lines together, a sample of 16 or more labels and no `_bucket`, `_sum` or `_count` suffix, such as `vllm:cache_config_info`, is cached and reused while its lines in the response stay the same. Each metrics source keeps up to 1024 such families of at most 64 KiB of text each, within an estimated 32 MiB of memory, and drops the least recently used ones first. A response in which a kept line has a quote in the metric name before its labels is parsed without the cache.
 3.  Provides the parsed metrics to any registered extractors (like the `core-metrics-extractor`).
 
 ## Outputs produced
@@ -40,14 +40,31 @@ The plugin config supports:
     base tick. When the source runs `core-metrics-extractor`, keep the period at or below the
     `metricsStalenessThreshold` of the
     [utilization detector](../../../flowcontrol/saturationdetector/utilization/README.md).
--   `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same scrape URL
-    share one scrape per TTL (e.g. `"500ms"`), and coalesces concurrent scrapes of that URL.
-    Use it on a data-parallel pool with several ranks behind one port (see
-    [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)),
-    so the model server is scraped once per TTL instead of once per rank; each rank still
-    reads its own series from the shared payload. Requires `interval` and must be shorter
-    than it; `interval` is rounded to the base tick, so leave headroom. Omit to scrape every
-    endpoint separately.
+-   `sharedScrapeTTL` (string, optional, default `"auto"`): Lets endpoints that resolve to the
+    same scrape URL share one scrape, as on a data-parallel pool with several ranks behind one
+    port (see
+    [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)).
+    Each rank still reads its own series from the shared payload, with the time of that scrape
+    as the sample time. A failed shared scrape counts as a failed poll for every rank on the
+    URL. If `pollFailureThreshold` and `pollFailureDuration` of the
+    [endpoint health filter](../../../scheduling/filter/endpointhealth/README.md) are set low,
+    those ranks can be marked unhealthy together. Set `sharedScrapeTTL: "0s"` to poll each rank
+    independently.
+    -   `"auto"`: the endpoints of one host and port are polled at the same time, and share the
+        scrape of each URL in each scrape period, rounded as described for `interval`. Works with or
+        without `interval`. An endpoint that is alone on its host and port scrapes for itself, as with
+        `"0s"`. Ranks that are added within one base tick share their first scrape, and their
+        second poll follows within one period. When a poll of a rank ends at or after the end of
+        its period, its next poll scrapes the URL again instead of reading a result from before
+        it. Each rank whose poll overran can scrape again, so with a 50ms
+        period the number of scrapes can come close to the number without sharing. When the
+        scrape address of an existing endpoint changes, one gap between its scrapes can be up to
+        about one period longer.
+    -   A duration (e.g. `"500ms"`): each URL is scraped once per TTL. Requires `interval` and
+        must be shorter than it; `interval` is rounded to the base tick, so leave headroom. A
+        new server that gets the address of a removed one can read the removed server's last
+        result until the TTL ends.
+    -   `""` or `"0s"`: every endpoint is scraped separately.
 -   `families` (list of strings, optional): Metric families to keep in addition to the ones
     the source's extractors declare. Every other line of the response is dropped before
     parsing, which cuts the scrape's CPU and allocations when the model server exposes far

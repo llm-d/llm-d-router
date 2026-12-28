@@ -19,8 +19,10 @@ package concurrency
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -780,6 +782,63 @@ func TestDetector_TokenSaturationClamped(t *testing.T) {
 			require.InDelta(t, tc.wantSaturation, got, 1e-6, "clamped token saturation mismatch")
 		})
 	}
+}
+
+func TestDetector_Filter_FailOpenCounter(t *testing.T) {
+	eppmetrics.Register()
+	for _, mode := range []concurrencyMode{modeRequests, modeTokens, modeHybrid} {
+		t.Run(string(mode), func(t *testing.T) {
+			cfg := config{mode: mode, maxConcurrency: 2, maxTokenConcurrency: 100}
+			d := newDetector(t.Name(), cfg, logr.Discard())
+			reg := newLocalRegistry()
+			a := newStubSchedulingEndpoint(reg, "a")
+			b := newStubSchedulingEndpoint(reg, "b")
+			for _, ep := range []*liveSchedulingEndpoint{a, b} {
+				reg.update(ep.id, func(load *attrconcurrency.InFlightLoad) {
+					load.Requests = 2
+					load.Tokens = 90
+				})
+				ep.incomingTokens = 11
+			}
+
+			// The registry survives repeated test runs.
+			start := failOpenCount(t, t.Name())
+			ctx := t.Context()
+			require.Empty(t, d.Filter(ctx, nil, nil))
+			require.Empty(t, d.Filter(ctx, nil, []fwksched.Endpoint{nil}))
+			clean := newStubSchedulingEndpoint(reg, cleanEndpoint)
+			require.Len(t, d.Filter(ctx, nil, []fwksched.Endpoint{a, clean}), 1)
+			cfg.failClosed = true
+			closed := newDetector(t.Name(), cfg, logr.Discard())
+			require.Empty(t, closed.Filter(ctx, nil, []fwksched.Endpoint{a, b}))
+			require.Equal(t, start, failOpenCount(t, t.Name()))
+
+			require.Len(t, d.Filter(ctx, nil, []fwksched.Endpoint{a, nil, b}), 2)
+			require.Equal(t, start+1, failOpenCount(t, t.Name()))
+			require.Len(t, d.Filter(ctx, nil, []fwksched.Endpoint{a, b}), 2)
+			require.Equal(t, start+2, failOpenCount(t, t.Name()))
+		})
+	}
+}
+
+func failOpenCount(t *testing.T, detectorName string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != "llm_d_epp_concurrency_detector_filter_fail_open_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := m.GetLabel()
+			require.Len(t, labels, 1)
+			require.Equal(t, "detector", labels[0].GetName())
+			if labels[0].GetValue() == detectorName {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
 }
 
 // TestDetector_TokenFilter verifies Filter behavior in token mode.
@@ -1973,6 +2032,106 @@ func TestDetector_EngineCapacity(t *testing.T) {
 		kept := d.Filter(t.Context(), nil, []fwksched.Endpoint{ep})
 		require.Len(t, kept, 1, "600 in-flight tokens fit the configured token limit")
 	})
+}
+
+// engineLimitDetector returns a detector and a function that returns what warnEngineLimit logged so far:
+// the endpoint, the detector's limit, and the requests the engine runs and lets wait.
+func engineLimitDetector(t *testing.T, params *apiConfig) (*detector, func() []string) {
+	t.Helper()
+	cfg, err := buildConfig(params)
+	require.NoError(t, err)
+	var mu sync.Mutex
+	var warnings []string
+	logger := funcr.NewJSON(func(obj string) {
+		var entry struct {
+			Msg              string `json:"msg"`
+			Endpoint         string `json:"endpoint"`
+			RequestLimit     int64  `json:"requestLimit"`
+			EngineMaxNumSeqs int64  `json:"engineMaxNumSeqs"`
+			EngineQueueCap   int64  `json:"engineQueueCap"`
+		}
+		if json.Unmarshal([]byte(obj), &entry) != nil || !strings.HasPrefix(entry.Msg, "Request limit is above") {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		warnings = append(warnings, fmt.Sprintf("%s %d %d+%d", entry.Endpoint, entry.RequestLimit, entry.EngineMaxNumSeqs, entry.EngineQueueCap))
+	}, funcr.Options{})
+	return newDetector("engine-limit", *cfg, logger), func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(warnings)
+	}
+}
+
+// newLimitedEndpoint returns an endpoint whose engine runs maxNumSeqs requests and lets queueCap wait.
+func newLimitedEndpoint(name string, maxNumSeqs, queueCap *int64) fwksched.Endpoint {
+	endpoint := fwksched.NewEndpoint(&datalayer.EndpointMetadata{
+		ID:     types.NamespacedName{Name: name, Namespace: "ns"},
+		Labels: map[string]string{"pod": name},
+	}, nil, nil)
+	endpoint.Put(engineCapacityKey(), &attrenginecapacity.EngineCapacity{MaxNumSeqs: maxNumSeqs, MaxQueuedRequests: queueCap})
+	return endpoint
+}
+
+func TestDetector_Filter_EngineLimit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                 string
+		params               apiConfig
+		maxNumSeqs, queueCap *int64
+		want                 []string
+	}{
+		{name: "above", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{"ns/small 13 4+5"}},
+		{name: "equal", params: apiConfig{MaxConcurrency: ptr.To[int64](9)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5)},
+		{name: "above_with_headroom", params: apiConfig{MaxConcurrency: ptr.To[int64](8), Headroom: ptr.To(0.25)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{"ns/small 10 4+5"}},
+		{name: "no_queue", params: apiConfig{MaxConcurrency: ptr.To[int64](5)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](0), want: []string{"ns/small 5 4+0"}},
+		{name: "accepts_nothing", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](0), queueCap: ptr.To[int64](0), want: []string{"ns/small 13 0+0"}},
+		{name: "negative_running_requests", params: apiConfig{MaxConcurrency: ptr.To[int64](math.MaxInt64)}, maxNumSeqs: ptr.To[int64](-1), queueCap: ptr.To[int64](5)},
+		{name: "negative_queue_cap", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](-1)},
+		{name: "shares_overflow", params: apiConfig{MaxConcurrency: ptr.To[int64](math.MaxInt64), DynamicBudget: ptr.To(true), ExpectedReplicas: ptr.To(2)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{fmt.Sprintf("ns/small %d 4+5", int64(math.MaxInt64))}},
+		{name: "headroom_overflow", params: apiConfig{MaxConcurrency: ptr.To[int64](13), Headroom: ptr.To(1e300)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{fmt.Sprintf("ns/small %d 4+5", int64(math.MaxInt64))}},
+		{name: "running_requests_unknown", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, queueCap: ptr.To[int64](5)},
+		{name: "override", params: apiConfig{MaxConcurrency: ptr.To[int64](13), EndpointOverrides: []apiEndpointOverride{{
+			LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"pod": "small"}}, MaxConcurrency: ptr.To[int64](6),
+		}}}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5)},
+		{name: "engine_derived", maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](0)},
+		{name: "engine_derived_with_headroom", params: apiConfig{Headroom: ptr.To(0.5)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](1), want: []string{"ns/small 6 4+1"}},
+		{name: "queue_cap_unknown", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4)},
+		{name: "queue_cap_saturated", params: apiConfig{MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](math.MaxInt64)},
+		{name: "tokens_mode", params: apiConfig{ConcurrencyMode: ptr.To(modeTokens), MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5)},
+		{name: "oversubscribed_budget", params: apiConfig{MaxConcurrency: ptr.To[int64](8), DynamicBudget: ptr.To(true), ExpectedReplicas: ptr.To(1), BudgetOversubscription: ptr.To(1.5)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{"ns/small 12 4+5"}},
+		{name: "shares_rounded_up", params: apiConfig{MaxConcurrency: ptr.To[int64](9), DynamicBudget: ptr.To(true), ExpectedReplicas: ptr.To(2)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{"ns/small 10 4+5"}},
+		{name: "shares_equal", params: apiConfig{MaxConcurrency: ptr.To[int64](8), DynamicBudget: ptr.To(true), ExpectedReplicas: ptr.To(2)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](4)},
+		{name: "hybrid_mode", params: apiConfig{ConcurrencyMode: ptr.To(modeHybrid), MaxConcurrency: ptr.To[int64](13)}, maxNumSeqs: ptr.To[int64](4), queueCap: ptr.To[int64](5), want: []string{"ns/small 13 4+5"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			d, warnings := engineLimitDetector(t, &tt.params)
+			for range 2 {
+				d.Filter(t.Context(), nil, []fwksched.Endpoint{newLimitedEndpoint("small", tt.maxNumSeqs, tt.queueCap)})
+			}
+			require.Equal(t, tt.want, warnings())
+		})
+	}
+}
+
+// TestDetector_Filter_EngineLimitOfMixedPool logs each engine that accepts fewer requests than the ones
+// logged before.
+func TestDetector_Filter_EngineLimitOfMixedPool(t *testing.T) {
+	t.Parallel()
+
+	d, warnings := engineLimitDetector(t, &apiConfig{MaxConcurrency: ptr.To[int64](20)})
+	pool := make([]fwksched.Endpoint, 0, 5)
+	for _, seqs := range []int64{8, 10, 16, 4, 8} {
+		pool = append(pool, newLimitedEndpoint(fmt.Sprintf("slots-%d", seqs), &seqs, ptr.To[int64](5)))
+	}
+	for range 2 {
+		d.Filter(t.Context(), nil, pool)
+	}
+	require.Equal(t, []string{"ns/slots-8 20 8+5", "ns/slots-4 20 4+5"}, warnings())
 }
 
 // engineCapacityKey returns the EngineCapacity key the detector reads when the extractor

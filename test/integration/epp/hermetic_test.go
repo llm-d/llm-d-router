@@ -154,7 +154,7 @@ dataLayer:
 					requests: fwkepp.ReqLLM(eppharness.Logger(), "test4", modelSQLLora, modelSQLLoraTarget),
 					pods: []eppharness.PodState{
 						eppharness.P(0, 6, 0.2, "foo", "bar", modelSQLLoraTarget), // Winner (Lowest saturated)
-						eppharness.P(1, 0, 0.85, "foo"),
+						eppharness.P(1, 0, 1.0, "foo"),
 						eppharness.P(2, 10, 0.9, "foo"),
 					},
 					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelSQLLoraTarget, "test4", prio(2)),

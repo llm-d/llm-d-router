@@ -129,6 +129,12 @@ const (
 	DownloadResultCancelled = "cancelled"
 )
 
+// Reason label values for callback_unmatched_total.
+const (
+	CallbackUnmatchedMissingID = "missing_id"
+	CallbackUnmatchedUnknownID = "unknown_id"
+)
+
 // Stream label values for response_size_bytes. Fixed boolean-like strings, not
 // the request's raw stream field.
 const (
@@ -154,6 +160,9 @@ const (
 	MirrorStoreUpstreamError   = "upstream_error"
 	MirrorStoreError           = "store_error"
 	MirrorStoreSkippedOversize = "skipped_oversize"
+	// MirrorStoreSkippedIncomplete counts passthrough responses that were cut
+	// off, by the upstream or by a client that left, and so are not recorded.
+	MirrorStoreSkippedIncomplete = "skipped_incomplete"
 )
 
 var (
@@ -221,6 +230,7 @@ func allCollectors() []resettableCollector {
 		responseSize,
 		promptTokenMismatchTotal,
 		bodyFieldsSanitizedTotal,
+		callbackUnmatchedTotal,
 		mirrorRequestsTotal,
 		mirrorResultsStoredTotal,
 		mirrorShadowDuration,

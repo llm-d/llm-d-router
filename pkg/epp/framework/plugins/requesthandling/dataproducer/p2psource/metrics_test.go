@@ -163,7 +163,7 @@ func TestPreRequestRecordsDecisionOutcome(t *testing.T) {
 		{
 			// The computing pod holds more than the source: nothing is left
 			// behind.
-			name:   "below floor without a cached advantage",
+			name:   "peer_trails",
 			config: Config{MinCachedTokenDelta: 1},
 			request: func(p *Producer) *scheduling.InferenceRequest {
 				return preRequest(p, "req-ahead", peer("10.0.0.2", 16))
@@ -171,12 +171,12 @@ func TestPreRequestRecordsDecisionOutcome(t *testing.T) {
 			result: func(p *Producer) *scheduling.SchedulingResult {
 				return decodeOnly(endpoint(p, "pod-a", "10.0.0.1", 2))
 			},
-			outcome: "below-floor",
+			outcome: "no-lead",
 			role:    "decode",
 		},
 		{
 			// The source and the computing pod hold the same prefix.
-			name:   "below floor with an equal cache",
+			name:   "peer_ties",
 			config: Config{MinCachedTokenDelta: 1},
 			request: func(p *Producer) *scheduling.InferenceRequest {
 				return preRequest(p, "req-equal", peer("10.0.0.2", 32))
@@ -184,7 +184,7 @@ func TestPreRequestRecordsDecisionOutcome(t *testing.T) {
 			result: func(p *Producer) *scheduling.SchedulingResult {
 				return decodeOnly(endpoint(p, "pod-a", "10.0.0.1", 2))
 			},
-			outcome: "below-floor",
+			outcome: "no-lead",
 			role:    "decode",
 		},
 		{
@@ -302,7 +302,10 @@ func TestPreRequestRecordsDecisionOutcome(t *testing.T) {
 			assert.Equal(t, float64(1), testutil.ToFloat64(sourceDecisions.WithLabelValues("test", test.role, test.outcome)))
 			published, ok := scheduling.ReadRequestAttribute[attrprefix.P2PSourceDecision](request, p.decisionDataKey)
 			require.True(t, ok, "the decision is published on the request")
-			assert.Equal(t, attrprefix.P2PSourceDecision{Outcome: test.outcome, EndpointRole: test.role}, published)
+			assert.Equal(t, attrprefix.P2PSourceDecision{
+				Outcome: test.outcome, EndpointRole: test.role,
+				PrefixMatchKey: p.prefixMatchDataKey, PulledTokens: test.pulledTokens,
+			}, published)
 
 			unpulled := histogramObserved(t, unpulledTokens, "outcome")
 			if test.unpulledTokens == 0 {

@@ -389,7 +389,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&opts.PrefillMaxRetries, prefillMaxRetries, opts.PrefillMaxRetries, "max retry attempts when a prefill request fails with a 5xx error; 0 means no retries (default)")
 	fs.DurationVar(&opts.PrefillRetryBackoff, prefillRetryBackoff, opts.PrefillRetryBackoff, "delay between prefill retry attempts")
 	fs.DurationVar(&opts.PrefillTimeout, prefillTimeout, opts.PrefillTimeout, "timeout for the first prefill attempt and each retry separately; an attempt that times out before the response arrives is retried under --prefill-max-retries, and a timed-out last attempt answers 504; 0 means no timeout (default)")
-	fs.DurationVar(&opts.DecodeHeaderTimeout, decodeHeaderTimeout, opts.DecodeHeaderTimeout, "timeout for the decoder's response headers on a streaming HTTP nixlv2 decode request, sent after prefill completes; when it expires the sidecar cancels decode and answers 504; 0 means no timeout (default)")
+	fs.DurationVar(&opts.DecodeHeaderTimeout, decodeHeaderTimeout, opts.DecodeHeaderTimeout, "timeout for the decoder's response headers on a streaming HTTP decode request of the nixlv2, shared-storage and offloading connectors; when it expires the sidecar cancels decode and answers 504; 0 means no timeout (default)")
 	fs.StringArrayVar(&opts.prefillerPathRewrites, prefillerPathRewrite, opts.prefillerPathRewrites,
 		"rewrite the path of prefill requests, as <exact|prefix>:<from>=<to>; repeat for more rules. "+
 			"Rules apply in order and the first match wins, so list specific rules first. "+

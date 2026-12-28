@@ -178,3 +178,9 @@ var scaleConfig string
 //
 //go:embed testdata/configs/data-parallel.yaml
 var dataParallelConfig string
+
+// stallBurstConfig turns flow control on with queueDepthThreshold at half of
+// the simulators' waiting queue.
+//
+//go:embed testdata/configs/stall-burst.yaml
+var stallBurstConfig string

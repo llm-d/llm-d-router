@@ -175,7 +175,16 @@ type pairedPlugin struct {
 	*Plugin
 }
 
-// affinityOutcome is the outcome Filter stores on the request for PreRequest.
+func outcomeKey(name string) fwkplugin.DataKey {
+	return fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName(name)
+}
+
+// Decision returns the affinity decision for a named filter in the profile.
+func Decision(request *fwksched.InferenceRequest, name string) string {
+	outcome, _ := fwksched.ReadRequestAttribute[affinityOutcome](request, outcomeKey(name))
+	return string(outcome)
+}
+
 type affinityOutcome string
 
 func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
@@ -199,7 +208,7 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		prefixMatchDataKey:           attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(config.PrefixMatchInfoProducerName),
 		latencyPredictionInfoDataKey: attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(config.LatencyPredictionInfoProducerName),
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
-		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName(name),
+		outcomeDataKey:               outcomeKey(name),
 		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
 		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
 	}
@@ -312,7 +321,7 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 	if len(sticky) == 0 {
 		logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: no sticky endpoints",
 			"affinityThreshold", p.config.AffinityThreshold, "total", len(endpoints))
-		p.decide(request, span, outcomeNoMatch)
+		p.decide(request, span, OutcomeNoMatch)
 		return endpoints
 	}
 
@@ -329,12 +338,12 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 				return endpoints
 			}
 			penalty := bestStickyTTFT - bestNonStickyTTFT
-			span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+			recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
 			if penalty > p.config.MaxTTFTPenaltyMs {
 				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
 					"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
 					"penalty", penalty, "maxPenalty", p.config.MaxTTFTPenaltyMs)
-				p.decide(request, span, outcomeLoadOverride)
+				p.decide(request, span, OutcomeLoadOverride)
 				if len(eligibleNonSticky) == len(nonSticky) {
 					return endpoints
 				}
@@ -350,7 +359,7 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(nonSticky)
 			if stickyOk && nonStickyOk {
 				penalty := bestStickyTTFT - bestNonStickyTTFT
-				span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+				recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
 				if penalty > p.config.MaxTTFTPenaltyMs {
 					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate break suppressed by maxColdKVCacheUsage",
 						"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
@@ -364,17 +373,17 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 
 	logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: narrowed to sticky",
 		"affinityThreshold", p.config.AffinityThreshold, "sticky", len(sticky), "total", len(endpoints))
-	p.decide(request, span, outcomeSticky)
+	p.decide(request, span, OutcomeSticky)
 	return sticky
 }
 
-// decide records the outcome. With pairing on, a repeat call for the same
+// decide records the outcome. A repeat call for the same
 // request (the instance runs in several scheduling profiles) stores
 // outcomeMultiple.
 func (p *Plugin) decide(request *fwksched.InferenceRequest, span trace.Span, outcome string) {
 	recordDecision(p.typedName.Name, outcome)
 	span.SetAttributes(semconv.LLMDEPPFilterDecision(outcome))
-	if !p.pairsP2P() || request == nil {
+	if request == nil {
 		return
 	}
 	if _, decided := fwksched.ReadRequestAttribute[affinityOutcome](request, p.outcomeDataKey); decided {
@@ -420,9 +429,8 @@ func (p *pairedPlugin) Consumes() fwkplugin.DataDependencies {
 	return deps
 }
 
-// Produces declares the outcome Filter stores on the request; PreRequest reads
-// it back.
-func (p *pairedPlugin) Produces() map[fwkplugin.DataKey]any {
+// Produces declares the decision for each filter instance.
+func (p *Plugin) Produces() map[fwkplugin.DataKey]any {
 	return map[fwkplugin.DataKey]any{p.outcomeDataKey: affinityOutcome("")}
 }
 
@@ -460,6 +468,18 @@ func (p *Plugin) prefixCacheScore(ep fwksched.Endpoint) float64 {
 		}
 	}
 	return 0
+}
+
+// recordTTFTPenalty sets the penalty and the two estimates it is the difference of.
+func recordTTFTPenalty(span trace.Span, sticky, nonSticky, penalty float64) {
+	if !span.IsRecording() {
+		return
+	}
+	span.SetAttributes(
+		semconv.LLMDEPPFilterStickyTTFTMs(sticky),
+		semconv.LLMDEPPFilterNonStickyTTFTMs(nonSticky),
+		semconv.LLMDEPPFilterTTFTPenaltyMs(penalty),
+	)
 }
 
 // eligibleColdTargets returns non-sticky endpoints with KV cache usage below

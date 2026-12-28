@@ -18,6 +18,7 @@ limitations under the License.
 package predictedlatency
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -30,7 +31,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -181,12 +184,10 @@ func createTestInferenceRequest(reqID string, ttftSLO, tpotSLO float64) *fwksche
 
 func createTestChatCompletionsInferenceRequest(reqID string, ttftSLO, tpotSLO float64) *fwksched.InferenceRequest {
 	return createTestInferenceRequestWithBody(reqID, ttftSLO, tpotSLO, &fwkrequest.InferenceRequestBody{
-		ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{
-				{Role: "system", Content: fwkrequest.Content{Raw: "You are a helpful assistant."}},
-				{Role: "user", Content: fwkrequest.Content{Raw: "Tell me a joke."}},
-			},
-		},
+		ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+			{Role: "system", Content: fwkrequest.Content{Raw: "You are a helpful assistant."}},
+			{Role: "user", Content: fwkrequest.Content{Raw: "Tell me a joke."}},
+		}),
 		TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 8)}}},
 	})
 }
@@ -259,6 +260,16 @@ func TestParseSLOHeaders(t *testing.T) {
 		{
 			name: "no SLO headers",
 		},
+		{
+			name:     "invalid_ttft_header",
+			headers:  map[string]string{metadata.TTFTSLOHeaderKey: "abc", metadata.TPOTSLOHeaderKey: "50"},
+			wantTPOT: 50,
+		},
+		{
+			name:     "invalid_tpot_header",
+			headers:  map[string]string{metadata.TTFTSLOHeaderKey: "100", metadata.TPOTSLOHeaderKey: "abc"},
+			wantTTFT: 100,
+		},
 	}
 
 	for _, tt := range tests {
@@ -267,11 +278,14 @@ func TestParseSLOHeaders(t *testing.T) {
 			pl := &PredictedLatency{}
 			req := &fwksched.InferenceRequest{Headers: tt.headers}
 			plCtx := &predictedLatencyCtx{}
+			var logs bytes.Buffer
+			ctx := log.IntoContext(context.Background(), logutil.NewTestLoggerWithWriter(&logs))
 
-			pl.parseSLOHeaders(context.Background(), req, plCtx)
+			pl.parseSLOHeaders(ctx, req, plCtx)
 
 			assert.Equal(t, tt.wantTTFT, plCtx.ttftSLO)
 			assert.Equal(t, tt.wantTPOT, plCtx.avgTPOTSLO)
+			assert.NotContains(t, logs.String(), "ERROR")
 		})
 	}
 }

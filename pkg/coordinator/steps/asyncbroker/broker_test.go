@@ -23,6 +23,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -166,6 +168,23 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 				p["quota"] = map[string]any{"limits": map[string]any{"team-a": -1}}
 			},
 			wantErr: "quota.limits.team-a",
+		},
+		{
+			name: "quota limits differing only in case",
+			mutate: func(p map[string]any) {
+				p["quota"] = map[string]any{"limits": map[string]any{"TeamA": 1, "teama": 2}}
+			},
+			wantErr: "differ only in case",
+		},
+		{
+			name: "objectives differing only in case",
+			mutate: func(p map[string]any) {
+				p["objectives"] = map[string]any{
+					"Gold": map[string]any{"reserved": "a"},
+					"gold": map[string]any{"reserved": "b"},
+				}
+			},
+			wantErr: "differ only in case",
 		},
 	}
 	for _, tc := range tests {
@@ -781,6 +800,72 @@ func TestAsyncBrokerPassthroughStampsAndClassifies(t *testing.T) {
 	require.NoError(t, step.Execute(t.Context(), reqCtx4))
 	assert.Equal(t, "interactive-reserved", reqCtx4.OriginalHeaders.Get("x-llm-d-inference-objective"))
 	assert.Equal(t, "team-free", reqCtx4.OriginalHeaders.Get("x-llm-d-inference-fairness-id"))
+}
+
+// TestAsyncBrokerPassthroughNamesFromConfigFile loads the step params through
+// config.Load, as the coordinator does. The loader lowercases map keys, so
+// tenant names under quota.limits and tier names under objectives must still
+// match a mixed-case tenant header and tier.
+func TestAsyncBrokerPassthroughNamesFromConfigFile(t *testing.T) {
+	tests := []struct {
+		name   string
+		tier   string
+		tenant string
+	}{
+		{name: "lowercase_names", tier: "gold", tenant: "teama"},
+		{name: "mixed_case_names", tier: "Gold", tenant: "TeamA"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			body := `pipeline:
+  steps:
+    - type: async-broker
+      params:
+        redis_url: redis://` + mr.Addr() + `
+        wakeup_mode: poll
+        default_tier: ` + tt.tier + `
+        objectives:
+          ` + tt.tier + `:
+            reserved: gold-reserved
+            overflow: gold-overflow
+        quota:
+          limits:
+            ` + tt.tenant + `: 1
+`
+			path := filepath.Join(t.TempDir(), "coordinator.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+			cfg, err := config.Load(path)
+			require.NoError(t, err)
+			step, err := New(nil, cfg.Pipeline.Steps[0].Params)
+			require.NoError(t, err)
+
+			// The first request takes the tenant's only reserved slot and
+			// holds it until ctx1 is canceled. The counter key keeps the
+			// tenant as sent, so it matches the AP's redis-quota gate key.
+			ctx1, cancel1 := context.WithCancel(t.Context())
+			defer cancel1()
+			reqCtx1, _ := asyncReqCtx(t, `{"model":"test-model"}`, map[string]string{
+				defaultModeHeader:   "passthrough",
+				defaultTenantHeader: tt.tenant,
+			})
+			require.NoError(t, step.Execute(ctx1, reqCtx1))
+			assert.Equal(t, "gold-reserved", reqCtx1.OriginalHeaders.Get("x-llm-d-inference-objective"),
+				"tier %q must get its configured reserved objective", tt.tier)
+			count, err := mr.Get("quota:userid:" + tt.tenant)
+			require.NoError(t, err, "tenant %q's reserved slot must be counted in Redis", tt.tenant)
+			assert.Equal(t, "1", count)
+
+			// A second concurrent request exceeds the limit of 1.
+			reqCtx2, _ := asyncReqCtx(t, `{"model":"test-model"}`, map[string]string{
+				defaultModeHeader:   "passthrough",
+				defaultTenantHeader: tt.tenant,
+			})
+			require.NoError(t, step.Execute(t.Context(), reqCtx2))
+			assert.Equal(t, "gold-overflow", reqCtx2.OriginalHeaders.Get("x-llm-d-inference-objective"),
+				"tenant %q's quota limit of 1 must be enforced", tt.tenant)
+		})
+	}
 }
 
 func TestAsyncBrokerRoutes(t *testing.T) {
