@@ -65,8 +65,12 @@ func newExtractor(t *testing.T, name, rawParameters string) *Extractor {
 }
 
 func newEndpoint(labels map[string]string) fwkdl.Endpoint {
+	return newNamedEndpoint("pod", labels)
+}
+
+func newNamedEndpoint(name string, labels map[string]string) fwkdl.Endpoint {
 	return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
-		ID:     types.NamespacedName{Name: "pod", Namespace: "default"},
+		ID:     types.NamespacedName{Name: name, Namespace: "default"},
 		Labels: labels,
 	}, nil)
 }
@@ -190,6 +194,47 @@ func TestExtractWritesNothing(t *testing.T) {
 	assert.Empty(t, readCompats(e, ep), "delete event")
 
 	require.NoError(t, e.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate}), "event without an endpoint")
+}
+
+// TestKeysInUse sends a sequence of endpoint events to one extractor and checks, after each
+// event, whether a key of each attribute is in use.
+func TestKeysInUse(t *testing.T) {
+	e := newExtractor(t, "", ecAndKVParameters)
+	ecData, kvData := attrcompat.DataKey(ecAttribute, ""), attrcompat.DataKey(kvAttribute, "")
+	require.False(t, e.KeysInUse(ecData), "no endpoint")
+
+	steps := []struct {
+		name      string
+		eventType fwkdl.EventType
+		pod       string
+		labels    map[string]string
+		wantEC    bool
+		wantKV    bool
+	}{
+		{name: "pod without a key", pod: "a"},
+		{name: "pod with the encoder-cache key", pod: "b", labels: map[string]string{ecKeyLabel: "k1"}, wantEC: true},
+		{name: "update of the same pod", pod: "b", labels: map[string]string{ecKeyLabel: "k1"}, wantEC: true},
+		{name: "second pod with the encoder-cache key", pod: "c", labels: map[string]string{ecKeyLabel: "k2"}, wantEC: true},
+		{name: "first pod loses the label", pod: "b", wantEC: true},
+		{name: "second pod is deleted", eventType: fwkdl.EventDelete, pod: "c", labels: map[string]string{ecKeyLabel: "k2"}},
+		{name: "pod with the KV-cache key", pod: "a", labels: map[string]string{kvKeyLabel: "v1"}, wantKV: true},
+		{name: "delete of a pod without a key", eventType: fwkdl.EventDelete, pod: "b", wantKV: true},
+		{name: "last pod with a key is deleted", eventType: fwkdl.EventDelete, pod: "a", labels: map[string]string{kvKeyLabel: "v1"}},
+	}
+	for _, step := range steps {
+		require.NoError(t, e.Extract(context.Background(), fwkdl.EndpointEvent{Type: step.eventType, Endpoint: newNamedEndpoint(step.pod, step.labels)}))
+		assert.Equal(t, step.wantEC, e.KeysInUse(ecData), step.name)
+		assert.Equal(t, step.wantKV, e.KeysInUse(kvData), step.name)
+	}
+}
+
+func TestKeysInUseOfAnotherAttribute(t *testing.T) {
+	e := newExtractor(t, "", ecParameters)
+	extracted(t, e, newEndpoint(map[string]string{ecKeyLabel: "k1", kvKeyLabel: "v1"}))
+
+	assert.True(t, e.KeysInUse(attrcompat.DataKey(ecAttribute, "")))
+	assert.False(t, e.KeysInUse(attrcompat.DataKey(kvAttribute, "")), "attribute the extractor does not write")
+	assert.False(t, e.KeysInUse(attrcompat.DataKey(ecAttribute, "other")), "attribute of another instance")
 }
 
 func TestFactory(t *testing.T) {

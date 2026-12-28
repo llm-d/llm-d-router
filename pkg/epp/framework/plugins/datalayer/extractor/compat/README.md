@@ -20,6 +20,10 @@ fields.
 One entry covers one kind of data. A consumer selects an attribute by its
 `attributeKey` and by the name of the extractor instance.
 
+For each entry, the extractor also tracks the endpoints that carry the key label,
+updated on each endpoint add, update or delete event. `ec-compat-filter` reads from
+it whether a key is in use in the pool.
+
 The extractor does not set the labels: the deployment sets them, in the pod template
 or with a tool that patches the labels. Give pods the same key when they agree on
 everything the transfer depends on, such as the model and the model server version.

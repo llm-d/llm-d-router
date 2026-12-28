@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -64,13 +65,17 @@ type compatSource struct {
 	// acceptPrefix is empty when no label lists accepted keys.
 	acceptPrefix string
 	slot         *fwkdl.Slot[*attrcompat.Compat]
+	// keyed holds the endpoints that carry the key label.
+	keyed map[fwkdl.ID]struct{}
 }
 
 // Extractor stamps each endpoint with one Compat attribute for each configured key on endpoint
-// lifecycle events.
+// lifecycle events, and tracks the endpoints that carry each key.
 type Extractor struct {
 	typedName fwkplugin.TypedName
 	sources   []compatSource
+	// mu guards the keyed set of each source.
+	mu sync.RWMutex
 }
 
 // Factory is the plugin factory for compat-extractor.
@@ -101,6 +106,7 @@ func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplug
 			keyLabel:     k.KeyLabel,
 			acceptPrefix: k.AcceptLabelPrefix,
 			slot:         fwkdl.NewSlot[*attrcompat.Compat](attrcompat.DataKey(k.AttributeKey, name)),
+			keyed:        map[fwkdl.ID]struct{}{},
 		})
 	}
 	return &Extractor{
@@ -137,23 +143,49 @@ func (e *Extractor) RegisterDependencies(r fwkdl.Registrar) error {
 	})
 }
 
-// Extract writes the Compat attributes of an added or updated endpoint. It writes an attribute
-// for an endpoint without the key label as well, so a removed label replaces the earlier value.
+// Extract writes the Compat attributes of an added or updated endpoint and records whether the
+// endpoint carries each key. It writes an attribute for an endpoint without the key label as
+// well, so a removed label replaces the earlier value. A deleted endpoint carries no key.
 func (e *Extractor) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
-	if event.Type == fwkdl.EventDelete || event.Endpoint == nil {
+	if event.Endpoint == nil {
 		return nil
 	}
 	meta := event.Endpoint.GetMetadata()
 	if meta == nil {
 		return nil
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	for _, s := range e.sources {
-		s.slot.Put(event.Endpoint.GetAttributes(), &attrcompat.Compat{
+		if event.Type == fwkdl.EventDelete {
+			delete(s.keyed, meta.ID)
+			continue
+		}
+		compat := &attrcompat.Compat{
 			Key:     meta.Labels[s.keyLabel],
 			Accepts: acceptedKeys(meta.Labels, s.acceptPrefix),
-		})
+		}
+		s.slot.Put(event.Endpoint.GetAttributes(), compat)
+		if compat.Key == "" {
+			delete(s.keyed, meta.ID)
+		} else {
+			s.keyed[meta.ID] = struct{}{}
+		}
 	}
 	return nil
+}
+
+// KeysInUse reports whether any endpoint carries the compatibility key of the Compat attribute
+// stored at key. It reports false for an attribute the extractor does not write.
+func (e *Extractor) KeysInUse(key fwkplugin.DataKey) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, s := range e.sources {
+		if s.slot.DataKey() == key {
+			return len(s.keyed) > 0
+		}
+	}
+	return false
 }
 
 // acceptedKeys returns the keys that the labels with the prefix list, sorted. An empty prefix

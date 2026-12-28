@@ -401,12 +401,13 @@ The prefill pick reads the encoder cache when a prefill stage runs, and the deco
 | `prefill-first` | E/P/D | `encode` and `decode` |
 | `prefill-first` | E/PD | `decode` |
 
-When no endpoints were published, the filter keeps every candidate. When neither the published endpoints nor the candidates carry a key, it also keeps every candidate. Otherwise an endpoint without a key is incompatible with every other endpoint. The filter never keeps an incompatible candidate, so an empty result means no candidate can exchange encoder cache with the published endpoints.
+When no endpoints were published, the filter keeps every candidate. When no endpoint in the pool carries a key, it also keeps every candidate, so a deployment without the labels is not affected. Once an endpoint in the pool carries a key, an endpoint without a key is incompatible with every other endpoint, as in `kv-compat-filter`. The filter never keeps an incompatible candidate, so an empty result means no candidate can exchange encoder cache with the published endpoints.
 
 #### Inputs consumed
 
 - The endpoints published by `disagg-profile-handler` for the encoder-cache transfer (optional).
 - The `Compat` attribute (`compat-extractor`) of the candidates and of the published endpoints. The attribute is a required data dependency: the configuration must have a `compat-extractor` that writes it.
+- Whether an endpoint in the pool carries a key, from the same `compat-extractor` instance.
 
 #### Configuration
 
@@ -450,6 +451,7 @@ schedulingProfiles:
 #### Limitations
 
 - In `decode-first` order, the encode candidates are compared with the decode pick also when a prefill stage runs for the request. The filter can remove an encode endpoint whose encoder cache the prefill endpoints can read. When it removes every encode candidate, the request runs without an encode stage. In E/P/D, give the decode endpoints a key that the encode endpoints match.
+- A request fails when its encode pick carries a key that no prefill candidate can read. In `decode-first` E/P/D, this occurs during a rollout of the key label when the encode and decode endpoints carry the key before the prefill endpoints. Add the label to the prefill endpoints first. During the rollout, a request can run without an encode stage.
 
 ---
 

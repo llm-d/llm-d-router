@@ -234,7 +234,8 @@ func registerInTreePlugins() {
 		disagg.KVCompatPDDeciderPluginFactory, disagg.KVCompatPDDeciderConfigParser)
 	fwkplugin.RegisterWithPluginDependencies(disagg.KVCompatFilterPluginType, fwkplugin.StabilityAlpha,
 		disagg.KVCompatFilterPluginFactory, disagg.KVCompatFilterConfigParser)
-	fwkplugin.Register(disagg.ECCompatFilterPluginType, fwkplugin.StabilityAlpha, disagg.ECCompatFilterPluginFactory)
+	fwkplugin.RegisterWithPluginDependencies(disagg.ECCompatFilterPluginType, fwkplugin.StabilityAlpha,
+		disagg.ECCompatFilterPluginFactory, disagg.ECCompatFilterConfigParser)
 	fwkplugin.Register(disagg.AlwaysDisaggMulimodalPluginType, fwkplugin.StabilityBeta, disagg.AlwaysDisaggMulimodalDeciderPluginFactory)
 	fwkplugin.RegisterDeprecated(kvcacheutilization.KvCacheUtilizationScorerType, fwkplugin.StabilityBeta, kvcacheutilization.KvCacheUtilizationScorerFactory, "v1.2.0", "v1.4.0", endpointattribute.EndpointAttributeScorerType)
 	fwkplugin.RegisterDeprecated(queuedepth.QueueScorerType, fwkplugin.StabilityBeta, queuedepth.QueueScorerFactory, "v1.2.0", "v1.4.0", endpointattribute.EndpointAttributeScorerType)

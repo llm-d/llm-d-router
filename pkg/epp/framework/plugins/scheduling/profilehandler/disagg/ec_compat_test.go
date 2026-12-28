@@ -23,15 +23,38 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrcompat "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/compat"
+	extcompat "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/compat"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/test/utils"
 )
+
+const ecKeyLabel = "llm-d.ai/ec-compat-key"
 
 // defaultECKey is the Compat attribute the filter reads without parameters.
 var defaultECKey = attrcompat.DataKey(DefaultECCompatAttributeKey, "")
+
+// ecExtractor returns the compat-extractor instance name that writes attribute. With keyInPool,
+// an endpoint of the pool carries the key label.
+func ecExtractor(t *testing.T, name, attribute string, keyInPool bool) *extcompat.Extractor {
+	t.Helper()
+	p, err := extcompat.Factory(name, plugin.StrictDecoder(json.RawMessage(`{"keys":[{"attributeKey":"`+attribute+`","keyLabel":"`+ecKeyLabel+`"}]}`)), nil)
+	require.NoError(t, err)
+	extractor := p.(*extcompat.Extractor)
+	if keyInPool {
+		keyed := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID:     k8stypes.NamespacedName{Name: "keyed"},
+			Labels: map[string]string{ecKeyLabel: "k1"},
+		}, nil)
+		require.NoError(t, extractor.Extract(context.Background(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: keyed}))
+	}
+	return extractor
+}
 
 // ecEndpoint returns an endpoint that carries the Compat attribute under key, with the given
 // compatibility key and accepted keys.
@@ -57,48 +80,62 @@ func TestECCompatFilter(t *testing.T) {
 
 	tests := []struct {
 		name       string
+		keyInPool  bool
 		peer       ECPeer
 		candidates []scheduling.Endpoint
 		want       []scheduling.Endpoint
 	}{
 		{
 			name:       "readers_against_the_encode_pick",
+			keyInPool:  true,
 			peer:       ECPeer{Endpoints: []scheduling.Endpoint{encodeK1}, Encoder: true},
 			candidates: []scheduling.Endpoint{prefillK1, prefillK2, prefillK3AcceptsK1, prefillUnkeyed, prefillNoAttribute},
 			want:       []scheduling.Endpoint{prefillK1, prefillK3AcceptsK1},
 		},
 		{
 			name:       "encoders_against_the_reader",
+			keyInPool:  true,
 			peer:       ECPeer{Endpoints: []scheduling.Endpoint{decodeK1AcceptsK3}},
 			candidates: []scheduling.Endpoint{encodeK1, encodeK2, encodeK3, encodeUnkeyed, encodeNoAttribute},
 			want:       []scheduling.Endpoint{encodeK1, encodeK3},
 		},
 		{
 			name:       "accepted_key_of_the_encode_endpoint_is_not_an_approval",
+			keyInPool:  true,
 			peer:       ECPeer{Endpoints: []scheduling.Endpoint{ecEndpoint(defaultECKey, "e-k1-k2", bylabel.RoleEncode, "k1", "k2")}, Encoder: true},
 			candidates: []scheduling.Endpoint{prefillK2},
 			want:       []scheduling.Endpoint{},
 		},
 		{
 			name:       "every_encode_pick_must_be_readable",
+			keyInPool:  true,
 			peer:       ECPeer{Endpoints: []scheduling.Endpoint{encodeK1, encodeK2}, Encoder: true},
 			candidates: []scheduling.Endpoint{prefillK1, prefillK1AcceptsK2},
 			want:       []scheduling.Endpoint{prefillK1AcceptsK2},
 		},
 		{
 			name:       "unkeyed_peer_with_keyed_candidates",
+			keyInPool:  true,
 			peer:       ECPeer{Endpoints: []scheduling.Endpoint{encodeUnkeyed}, Encoder: true},
 			candidates: []scheduling.Endpoint{prefillK1},
 			want:       []scheduling.Endpoint{},
 		},
 		{
 			name:       "peer_without_the_attribute_with_keyed_candidates",
+			keyInPool:  true,
 			peer:       ECPeer{Endpoints: []scheduling.Endpoint{encodeNoAttribute}, Encoder: true},
 			candidates: []scheduling.Endpoint{prefillK1},
 			want:       []scheduling.Endpoint{},
 		},
 		{
-			name:       "no_endpoint_has_a_key",
+			name:       "unkeyed_endpoints_with_a_key_in_the_pool",
+			keyInPool:  true,
+			peer:       ECPeer{Endpoints: []scheduling.Endpoint{encodeUnkeyed}, Encoder: true},
+			candidates: []scheduling.Endpoint{prefillUnkeyed, prefillNoAttribute},
+			want:       []scheduling.Endpoint{},
+		},
+		{
+			name:       "no_key_in_the_pool",
 			peer:       ECPeer{Endpoints: []scheduling.Endpoint{encodeUnkeyed}, Encoder: true},
 			candidates: []scheduling.Endpoint{prefillUnkeyed, prefillNoAttribute},
 			want:       []scheduling.Endpoint{prefillUnkeyed, prefillNoAttribute},
@@ -106,7 +143,7 @@ func TestECCompatFilter(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := NewECCompatFilter("", ECCompatFilterParameters{})
+			f := NewECCompatFilter("", ECCompatFilterParameters{}, ecExtractor(t, "", DefaultECCompatAttributeKey, tt.keyInPool))
 			request := &scheduling.InferenceRequest{}
 			request.PutAttribute(ECPeerAttributeKey, tt.peer)
 			assert.Equal(t, tt.want, f.Filter(context.Background(), request, tt.candidates))
@@ -120,7 +157,8 @@ func TestECCompatFilterReadsTheNamedAttribute(t *testing.T) {
 		producer  = "labels"
 	)
 	named := attrcompat.DataKey(attribute, producer)
-	f := NewECCompatFilter("", ECCompatFilterParameters{CompatAttributeKey: attribute, CompatProducerName: producer})
+	f := NewECCompatFilter("", ECCompatFilterParameters{CompatAttributeKey: attribute, CompatProducerName: producer},
+		ecExtractor(t, producer, attribute, true))
 	request := &scheduling.InferenceRequest{}
 	request.PutAttribute(ECPeerAttributeKey, ECPeer{
 		Endpoints: []scheduling.Endpoint{ecEndpoint(named, "e-k1", bylabel.RoleEncode, "k1")},
@@ -136,7 +174,7 @@ func TestECCompatFilterReadsTheNamedAttribute(t *testing.T) {
 }
 
 func TestECCompatFilterWithoutPublishedEndpoints(t *testing.T) {
-	f := NewECCompatFilter("", ECCompatFilterParameters{})
+	f := NewECCompatFilter("", ECCompatFilterParameters{}, ecExtractor(t, "", DefaultECCompatAttributeKey, true))
 	candidates := []scheduling.Endpoint{
 		ecEndpoint(defaultECKey, "p-k1", bylabel.RolePrefill, "k1"),
 		ecEndpoint(defaultECKey, "p-unkeyed", bylabel.RolePrefill, ""),
@@ -151,19 +189,52 @@ func TestECCompatFilterWithoutPublishedEndpoints(t *testing.T) {
 }
 
 func TestECCompatFilterFactory(t *testing.T) {
-	p, err := ECCompatFilterPluginFactory("", nil, nil)
+	handle := utils.NewTestHandle(context.Background())
+	handle.AddPlugin(attrcompat.CompatExtractorType, ecExtractor(t, "", DefaultECCompatAttributeKey, false))
+	handle.AddPlugin("labels", ecExtractor(t, "labels", "encoder", false))
+	handle.AddPlugin("not-an-extractor", &KVCompatFilter{})
+	decode := func(raw string) *json.Decoder { return plugin.StrictDecoder(json.RawMessage(raw)) }
+
+	p, err := ECCompatFilterPluginFactory("", nil, handle)
 	require.NoError(t, err)
 	f := p.(*ECCompatFilter)
 	assert.Equal(t, plugin.TypedName{Type: ECCompatFilterPluginType, Name: ECCompatFilterPluginType}, f.TypedName())
 	assert.Equal(t, map[plugin.DataKey]any{defaultECKey: attrcompat.Compat{}}, f.Consumes().Required)
 	assert.Equal(t, map[plugin.DataKey]any{ECPeerAttributeKey: ECPeer{}}, f.Consumes().Optional)
+	assert.Same(t, handle.Plugin(attrcompat.CompatExtractorType), f.extractor)
 
-	p, err = ECCompatFilterPluginFactory("ec", plugin.StrictDecoder(json.RawMessage(`{"compatAttributeKey":"encoder","compatProducerName":"labels"}`)), nil)
+	p, err = ECCompatFilterPluginFactory("ec", decode(`{"compatAttributeKey":"encoder","compatProducerName":"labels"}`), handle)
 	require.NoError(t, err)
 	f = p.(*ECCompatFilter)
 	assert.Equal(t, plugin.TypedName{Type: ECCompatFilterPluginType, Name: "ec"}, f.TypedName())
 	assert.Equal(t, map[plugin.DataKey]any{attrcompat.DataKey("encoder", "labels"): attrcompat.Compat{}}, f.Consumes().Required)
+	assert.Same(t, handle.Plugin("labels"), f.extractor)
 
-	_, err = ECCompatFilterPluginFactory("ec", plugin.StrictDecoder(json.RawMessage(`{"compatProducerName":`)), nil)
-	assert.Error(t, err)
+	for name, raw := range map[string]string{
+		"unknown_extractor": `{"compatProducerName":"nope"}`,
+		"not_an_extractor":  `{"compatProducerName":"not-an-extractor"}`,
+		"invalid_json":      `{"compatProducerName":`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ECCompatFilterPluginFactory("ec", decode(raw), handle)
+			assert.Error(t, err)
+		})
+	}
+	_, err = ECCompatFilterPluginFactory("ec", nil, nil)
+	assert.Error(t, err, "no handle")
+}
+
+// TestECCompatFilterConfigParser checks the extractor reference the loader reads to create the
+// extractor before the filter.
+func TestECCompatFilterConfigParser(t *testing.T) {
+	parsed, err := ECCompatFilterConfigParser(nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, ECCompatFilterParameters{
+		CompatAttributeKey: DefaultECCompatAttributeKey,
+		CompatProducerName: attrcompat.CompatExtractorType,
+	}, parsed)
+
+	parsed, err = ECCompatFilterConfigParser(plugin.StrictDecoder(json.RawMessage(`{"compatAttributeKey":"encoder","compatProducerName":"labels"}`)), nil)
+	require.NoError(t, err)
+	assert.Equal(t, ECCompatFilterParameters{CompatAttributeKey: "encoder", CompatProducerName: "labels"}, parsed)
 }
