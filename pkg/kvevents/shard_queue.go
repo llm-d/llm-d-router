@@ -26,10 +26,10 @@ import (
 type shardQueue struct {
 	workqueue.TypedRateLimitingInterface[*RawMessage]
 	maxDepth int
-	// mu guards rebuilding and the queueState of the shard's subscribers.
+	// mu guards turnHolder and the queueState of the shard's subscribers.
 	mu sync.Mutex
-	// rebuilding is the subscriber that has the rebuild turn of a full queue.
-	rebuilding *zmqSubscriber
+	// turnHolder is the subscriber that has the rebuild turn of a full queue.
+	turnHolder *zmqSubscriber
 }
 
 // queueState is what a shard knows about one subscriber's queued messages.
@@ -40,10 +40,10 @@ type queueState struct {
 	live int
 	// snapshots counts the queued snapshots that are not fully applied.
 	snapshots int
-	// snapshot is the generation of the latest queued snapshot. The worker skips
+	// snapshotGeneration is the generation of the latest queued snapshot. The worker skips
 	// an older one. A refused event does not supersede a queued snapshot, since
 	// the request for the next one can fail.
-	snapshot uint64
+	snapshotGeneration uint64
 }
 
 func newShardQueue(maxDepth int) *shardQueue {
@@ -87,7 +87,7 @@ func (q *shardQueue) addSnapshot(z *zmqSubscriber, msgs []*RawMessage) int {
 	defer q.mu.Unlock()
 	superseded := q.supersedeLocked(z)
 	z.queued.snapshots++
-	z.queued.snapshot = z.queued.generation
+	z.queued.snapshotGeneration = z.queued.generation
 	msgs[len(msgs)-1].endsSnapshot = true
 	for _, m := range msgs {
 		m.owner = z
@@ -105,7 +105,7 @@ func (q *shardQueue) take(m *RawMessage) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if !m.live {
-		return m.generation == m.owner.queued.snapshot
+		return m.generation == m.owner.queued.snapshotGeneration
 	}
 	if m.generation != m.owner.queued.generation {
 		return false
@@ -129,10 +129,10 @@ func (q *shardQueue) Done(m *RawMessage) {
 func (q *shardQueue) beginRebuild(z *zmqSubscriber) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.rebuilding != nil {
+	if q.turnHolder != nil {
 		return false
 	}
-	q.rebuilding = z
+	q.turnHolder = z
 	return true
 }
 
@@ -145,8 +145,8 @@ func (q *shardQueue) endRebuild(z *zmqSubscriber) {
 }
 
 func (q *shardQueue) endRebuildLocked(z *zmqSubscriber) {
-	if q.rebuilding == z && z.queued.snapshots == 0 {
-		q.rebuilding = nil
+	if q.turnHolder == z && z.queued.snapshots == 0 {
+		q.turnHolder = nil
 	}
 }
 

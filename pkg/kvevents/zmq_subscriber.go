@@ -133,10 +133,10 @@ type zmqSubscriber struct {
 	shard *shardQueue
 	// queued is guarded by the shard's lock.
 	queued queueState
-	// queueDropped is set when a frame is dropped because the queue is full: the
+	// droppedOnFull is set when a frame is dropped because the queue is full: the
 	// queue refused it, or another pod had the rebuild turn. It is cleared when a
 	// snapshot is queued or the engine restarts.
-	queueDropped bool
+	droppedOnFull bool
 }
 
 // newZMQSubscriber creates a new ZMQ subscriber.
@@ -425,7 +425,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				}
 				z.setLiveOnly(true)
 				if !z.addTask(ctx, topic, seq, payload) {
-					z.queueDropped = true
+					z.droppedOnFull = true
 				}
 				continue
 			}
@@ -441,7 +441,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			"topic", topic, "seq", seq, "payloadSize", len(payload))
 		// A pod with a base loses nothing when the queue refuses an empty batch.
 		if !z.addTask(ctx, topic, seq, payload) && !emptyBatch(payload) {
-			z.queueDropped = true
+			z.droppedOnFull = true
 			// The snapshot covers this frame: engines record an event before they send it.
 			// If one did not, the next frame would show a gap and start another rebuild.
 			z.rebuild(ctx, topic, rebuildQueueFull)
@@ -458,7 +458,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 func (z *zmqSubscriber) countDropped(payload []byte) {
 	reason := dropReasonQueueFull
 	switch {
-	case z.queueDropped:
+	case z.droppedOnFull:
 	case z.snapshotQueued():
 		reason = dropReasonSnapshotQueued
 	case z.coolingDown():
@@ -466,7 +466,7 @@ func (z *zmqSubscriber) countDropped(payload []byte) {
 	default:
 		// A different pod has the turn of the full queue. This one still needs a turn
 		// once the queue has room, or all that wait would load at the same time.
-		z.queueDropped = true
+		z.droppedOnFull = true
 	}
 	if !emptyBatch(payload) {
 		metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
@@ -522,16 +522,16 @@ func (z *zmqSubscriber) mayRebuild(reason rebuildReason) bool {
 	if !z.canAttemptReplay() {
 		return false
 	}
-	full := z.queueDropped || (z.shard != nil && z.shard.Len() >= z.shard.maxDepth)
+	needsTurn := z.droppedOnFull || (z.shard != nil && z.shard.Len() >= z.shard.maxDepth)
 	if reason == rebuildResync {
 		// A consumer that keeps failing rebuilds the endpoint at most once per
 		// cooldown. The rebuild after a full queue covers these consumers too.
-		return !full &&
+		return !needsTurn &&
 			(z.lastResync.IsZero() || time.Since(z.lastResync) >= z.replayTimers.Cooldown)
 	}
 	// While the queue is full, and for a pod that lost events to it, rebuilds take
 	// turns, so that the snapshots do not pile up in the queue.
-	return !full || z.shard == nil || z.shard.beginRebuild(z)
+	return !needsTurn || z.shard == nil || z.shard.beginRebuild(z)
 }
 
 // supersedesOnFull reports whether a refused event drops the pod's queued live
@@ -645,7 +645,7 @@ func (z *zmqSubscriber) enqueue(msg *RawMessage) {
 // full queue refused belong to the previous process.
 func (z *zmqSubscriber) resetForSource(topic string) {
 	z.resync.Store(false)
-	z.queueDropped = false
+	z.droppedOnFull = false
 	z.enqueue(&RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true})
 }
 
@@ -924,7 +924,7 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 	for _, span := range spans {
 		span.End()
 	}
-	z.queueDropped = false
+	z.droppedOnFull = false
 	// A cut of -1 is a publisher that has not published yet.
 	z.lastSeq, z.hasLastSeq = 0, false
 	if cut >= 0 {
