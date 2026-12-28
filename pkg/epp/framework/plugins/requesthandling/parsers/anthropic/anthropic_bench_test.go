@@ -136,9 +136,9 @@ func BenchmarkAnthropicParser_ParseRequest(b *testing.B) {
 			if err != nil {
 				return err
 			}
-			benchmarkMessages = result.Body.Messages.Messages
-			benchmarkSystem = result.Body.Messages.System
-			benchmarkTools = result.Body.Messages.Tools
+			benchmarkMessages = result.Body.Messages.Messages()
+			benchmarkSystem = result.Body.Messages.System()
+			benchmarkTools = result.Body.Messages.Tools()
 			return nil
 		}},
 	}

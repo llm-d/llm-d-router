@@ -157,6 +157,7 @@ const (
 	FieldMessages              = "messages"
 	FieldModel                 = "model"
 	FieldRole                  = "role"
+	FieldSystem                = "system"
 	FieldText                  = "text"
 	FieldType                  = "type"
 	FieldURL                   = "url"

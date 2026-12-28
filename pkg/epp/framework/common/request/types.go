@@ -1455,17 +1455,102 @@ type PromptTokenDetails struct {
 // MessagesRequest is a structured representation of the fields we parse out of the /v1/messages
 // request body. For detailed body fields, please refer to https://docs.anthropic.com/en/api/messages.
 // This struct includes fields usable for plugins and scheduling decisions - and not the entire
-// API spec.
+// API spec. A new field needs a case in UnmarshalJSON and in parseMessagesEnvelope of the Anthropic
+// parser.
 type MessagesRequest struct {
-	// Messages is the array of conversation messages with alternating user/assistant roles.
-	Messages []AnthropicMessage `json:"messages,omitempty"`
-	// System is the system prompt. In the Anthropic API this is a top-level field,
-	// not a message with role "system".
-	System AnthropicContent `json:"system,omitempty"`
-	// Tools field for tool use capabilities.
-	Tools []AnthropicTool `json:"tools,omitempty"`
+	// messages, system, and tools back the methods of the same name. json.Marshal
+	// omits them.
+	messages Lazy[[]AnthropicMessage]
+	system   Lazy[AnthropicContent]
+	tools    Lazy[[]AnthropicTool]
 	// CacheSalt isolates prefix caches for security.
 	CacheSalt string `json:"cache_salt,omitempty"`
+}
+
+// Messages returns the conversation messages with alternating user/assistant
+// roles, or nil if they are not set. It is safe for concurrent use. All calls
+// share one slice, so callers must not modify it.
+func (r *MessagesRequest) Messages() []AnthropicMessage {
+	return r.messages.Get()
+}
+
+// WithMessages sets the value that Messages returns.
+func (r *MessagesRequest) WithMessages(messages []AnthropicMessage) *MessagesRequest {
+	r.messages = NewLazy(messages)
+	return r
+}
+
+// WithRawMessages makes the first call to Messages decode raw, which must decode
+// without an error and must not change afterwards.
+func (r *MessagesRequest) WithRawMessages(raw json.RawMessage) *MessagesRequest {
+	r.messages = lazyExactCase[[]AnthropicMessage](raw)
+	return r
+}
+
+// System returns the system prompt, which the Anthropic API holds in a top-level
+// field instead of a message with role "system". It is safe for concurrent use.
+// All calls share the content blocks, so callers must not modify them.
+func (r *MessagesRequest) System() AnthropicContent {
+	return r.system.Get()
+}
+
+// WithSystem sets the value that System returns.
+func (r *MessagesRequest) WithSystem(system AnthropicContent) *MessagesRequest {
+	r.system = NewLazy(system)
+	return r
+}
+
+// WithRawSystem is WithRawMessages for System.
+func (r *MessagesRequest) WithRawSystem(raw json.RawMessage) *MessagesRequest {
+	r.system = lazyExactCase[AnthropicContent](raw)
+	return r
+}
+
+// Tools returns the tool definitions, or nil if they are not set. It is safe for
+// concurrent use. All calls share one slice, so callers must not modify it.
+func (r *MessagesRequest) Tools() []AnthropicTool {
+	return r.tools.Get()
+}
+
+// WithTools sets the value that Tools returns.
+func (r *MessagesRequest) WithTools(tools []AnthropicTool) *MessagesRequest {
+	r.tools = NewLazy(tools)
+	return r
+}
+
+// WithRawTools is WithRawMessages for Tools.
+func (r *MessagesRequest) WithRawTools(raw json.RawMessage) *MessagesRequest {
+	r.tools = lazyExactCase[[]AnthropicTool](raw)
+	return r
+}
+
+// lazyExactCase returns a Lazy whose first Get decodes raw with
+// UnmarshalExactCase.
+func lazyExactCase[T any](raw json.RawMessage) Lazy[T] {
+	return NewLazyFunc(func() T {
+		var value T
+		_ = UnmarshalExactCase(raw, &value)
+		return value
+	})
+}
+
+// UnmarshalJSON decodes every field, including messages, system, and tools, with
+// the key matching of UnmarshalExactCase.
+func (r *MessagesRequest) UnmarshalJSON(data []byte) error {
+	// Decode errors name the Go type, and the parser returns them to the client.
+	type MessagesRequest struct {
+		Messages  []AnthropicMessage `json:"messages"`
+		System    AnthropicContent   `json:"system"`
+		Tools     []AnthropicTool    `json:"tools"`
+		CacheSalt string             `json:"cache_salt"`
+	}
+	var decoded MessagesRequest
+	if err := UnmarshalExactCase(data, &decoded); err != nil {
+		return err
+	}
+	r.WithMessages(decoded.Messages).WithSystem(decoded.System).WithTools(decoded.Tools)
+	r.CacheSalt = decoded.CacheSalt
+	return nil
 }
 
 // AnthropicTool is a tool definition in the Anthropic schema. InputSchema keeps
@@ -1483,7 +1568,7 @@ func (r *MessagesRequest) String() string {
 		return nilStr
 	}
 	messagesLen := 0
-	for _, msg := range r.Messages {
+	for _, msg := range r.Messages() {
 		messagesLen += msg.Content.textLen()
 	}
 	return fmt.Sprintf("{MessagesLength: %d}", messagesLen)

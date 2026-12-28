@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
@@ -346,11 +347,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello, Claude"}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello, Claude"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -377,15 +376,13 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{
-							Structured: []request.AnthropicContentBlock{
-								{Type: "text", Text: "Describe this image"},
-							},
-						}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{
+						Structured: []request.AnthropicContentBlock{
+							{Type: "text", Text: "Describe this image"},
+						},
+					}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -413,12 +410,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					System: request.AnthropicContent{Raw: "You are a helpful assistant."},
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithSystem(request.AnthropicContent{Raw: "You are a helpful assistant."}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -444,16 +438,13 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					System: request.AnthropicContent{
-						Structured: []request.AnthropicContentBlock{
-							{Type: "text", Text: "You are a helpful assistant."},
-						},
+				Messages: (&request.MessagesRequest{}).WithSystem(request.AnthropicContent{
+					Structured: []request.AnthropicContentBlock{
+						{Type: "text", Text: "You are a helpful assistant."},
 					},
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
-					},
-				},
+				}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -491,20 +482,18 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{
-							Structured: []request.AnthropicContentBlock{
-								{
-									Type: "image",
-									// The test body is built from a map, so json.Marshal writes its keys sorted.
-									Source: json.RawMessage(`{"data":"iVBORw0KGgo=","media_type":"image/png","type":"base64"}`),
-								},
-								{Type: "text", Text: "What is in this image?"},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{
+						Structured: []request.AnthropicContentBlock{
+							{
+								Type: "image",
+								// The test body is built from a map, so json.Marshal writes its keys sorted.
+								Source: json.RawMessage(`{"data":"iVBORw0KGgo=","media_type":"image/png","type":"base64"}`),
 							},
-						}},
-					},
-				},
+							{Type: "text", Text: "What is in this image?"},
+						},
+					}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -545,17 +534,14 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Tools: []request.AnthropicTool{
-						{
-							Name:        "get_weather",
-							Description: "Get the weather",
-						},
+				Messages: (&request.MessagesRequest{}).WithTools([]request.AnthropicTool{
+					{
+						Name:        "get_weather",
+						Description: "Get the weather",
 					},
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "What's the weather?"}},
-					},
-				},
+				}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "What's the weather?"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -584,11 +570,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -613,12 +597,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
-					},
-					CacheSalt: "test-salt-123",
-				},
+				Messages: (&request.MessagesRequest{CacheSalt: "test-salt-123"}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -641,11 +622,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -667,11 +646,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello, Claude"}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello, Claude"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -765,11 +742,30 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			// Model is extracted from the request body's "model" field.
 			tt.want.Model, _ = tt.body["model"].(string)
 
-			if diff := cmp.Diff(tt.want, got.Body); diff != "" {
+			if diff := cmp.Diff(tt.want, got.Body, ignoreLazyFields); diff != "" {
 				t.Errorf("ParseRequest() mismatch (-want +got):\n%s", diff)
 			}
+			assertSameMessages(t, tt.want.Messages, got.Body.Messages)
 		})
 	}
+}
+
+// ignoreLazyFields lets cmp compare requests without their messages, system, and
+// tools, which assertSameMessages compares.
+var ignoreLazyFields = cmpopts.IgnoreUnexported(request.MessagesRequest{})
+
+func assertSameMessages(t *testing.T, want, got *request.MessagesRequest) {
+	t.Helper()
+	if diff := cmp.Diff(want.Messages(), got.Messages()); diff != "" {
+		t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(want.System(), got.System()); diff != "" {
+		t.Errorf("System() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(want.Tools(), got.Tools()); diff != "" {
+		t.Errorf("Tools() mismatch (-want +got):\n%s", diff)
+	}
+	assert.Equal(t, want.CacheSalt, got.CacheSalt)
 }
 
 func TestAnthropicParser_ParseResponse(t *testing.T) {
@@ -1496,7 +1492,7 @@ func TestParseRequest_ToolBlocks(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got.Body.Messages)
 
-	msgs := got.Body.Messages.Messages
+	msgs := got.Body.Messages.Messages()
 	require.Len(t, msgs, 3)
 
 	assistant := msgs[1].Content.Structured
@@ -1515,7 +1511,7 @@ func TestParseRequest_ToolBlocks(t *testing.T) {
 	assert.Equal(t, "toolu_01", toolResult[0].ToolUseID)
 	assert.Equal(t, "Sunny", toolResult[0].ToolResultContent().Structured[0].Text)
 
-	tools := got.Body.Messages.Tools
+	tools := got.Body.Messages.Tools()
 	require.Len(t, tools, 1)
 	assert.Equal(t, "get_weather", tools[0].Name)
 	assert.Equal(t, `{"type": "object", "properties": {"city": {"type": "string"}}}`, string(tools[0].InputSchema),
@@ -1551,7 +1547,7 @@ func TestParseRequest_SearchResultBlocks(t *testing.T) {
 	got, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": "/v1/messages"})
 	require.NoError(t, err)
 	require.NotNil(t, got.Body.Messages)
-	assert.Equal(t, `"https://example.com/notes"`, string(got.Body.Messages.Messages[0].Content.Structured[0].Source))
+	assert.Equal(t, `"https://example.com/notes"`, string(got.Body.Messages.Messages()[0].Content.Structured[0].Source))
 }
 
 // Regression test for server tool result blocks rejected with a 400: their
@@ -1580,7 +1576,7 @@ func TestParseRequest_ServerToolResultObjectContent(t *testing.T) {
 	got, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": "/v1/messages"})
 	require.NoError(t, err)
 	require.NotNil(t, got.Body.Messages)
-	blocks := got.Body.Messages.Messages[1].Content.Structured
+	blocks := got.Body.Messages.Messages()[1].Content.Structured
 	require.Len(t, blocks, 5)
 	assert.JSONEq(t, `{"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}`, string(blocks[1].Content))
 	assert.JSONEq(t, `{"type": "bash_code_execution_result", "stdout": "data.csv", "stderr": "", "return_code": 0, "content": []}`, string(blocks[3].Content))
@@ -1606,8 +1602,8 @@ func TestParseRequestReadsExactCaseKeysAsVLLMDoes(t *testing.T) {
 			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), map[string]string{":path": reqcommon.PathMessages})
 			require.NoError(t, err)
 			require.NotNil(t, got.Body.Messages)
-			require.Len(t, got.Body.Messages.Messages, 1)
-			assert.Equal(t, "hi", got.Body.Messages.Messages[0].Content.Raw)
+			require.Len(t, got.Body.Messages.Messages(), 1)
+			assert.Equal(t, "hi", got.Body.Messages.Messages()[0].Content.Raw)
 		})
 	}
 }
@@ -1673,10 +1669,10 @@ func TestParseRequestReadsExactCaseContentBlockKeysAsVLLMDoes(t *testing.T) {
 			got, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathMessages})
 			require.NoError(t, err)
 			require.NotNil(t, got.Body.Messages)
-			require.Len(t, got.Body.Messages.System.Structured, 1)
-			require.Len(t, got.Body.Messages.Messages, 1)
-			require.Len(t, got.Body.Messages.Messages[0].Content.Structured, 1)
-			block := got.Body.Messages.Messages[0].Content.Structured[0]
+			require.Len(t, got.Body.Messages.System().Structured, 1)
+			require.Len(t, got.Body.Messages.Messages(), 1)
+			require.Len(t, got.Body.Messages.Messages()[0].Content.Structured, 1)
+			block := got.Body.Messages.Messages()[0].Content.Structured[0]
 
 			var imageData string
 			if src := block.ImageSource(); src != nil {
@@ -1686,7 +1682,7 @@ func TestParseRequestReadsExactCaseContentBlockKeysAsVLLMDoes(t *testing.T) {
 			if content := block.ToolResultContent().Structured; len(content) > 0 {
 				toolResultText = content[0].Text
 			}
-			assert.Equal(t, tt.wantSystemText, got.Body.Messages.System.Structured[0].Text)
+			assert.Equal(t, tt.wantSystemText, got.Body.Messages.System().Structured[0].Text)
 			assert.Equal(t, tt.wantText, block.Text)
 			assert.Equal(t, tt.wantImageData, imageData)
 			assert.Equal(t, tt.wantToolResultText, toolResultText)
