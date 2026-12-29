@@ -192,7 +192,19 @@ func calibration(m *attrlatency.LoadBuckets) (floor float64, hasFloor, hasBaseli
 	if m == nil || m.Floor <= 0 || float64(m.TotalRequests) < m.CalibrationThreshold {
 		return 0, false, false
 	}
-	return m.Floor, true, len(m.Buckets) >= 1 || m.Overall.Requests >= m.CalibrationThreshold
+	// A curve whose only buckets have mean load zero cannot say how latency rises
+	// with load; leave the endpoint on the exploration path until it has a loaded
+	// observation.
+	for _, bucket := range m.Buckets {
+		if bucket.MeanLoad > 0 {
+			return m.Floor, true, true
+		}
+	}
+	// No published bucket: trust the merged view only when it has enough mass.
+	if len(m.Buckets) == 0 && m.Overall.Requests >= m.CalibrationThreshold {
+		return m.Floor, true, true
+	}
+	return m.Floor, true, false
 }
 
 // Score ranks endpoints by predicted TTFT, min-max normalized so the lowest

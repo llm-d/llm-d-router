@@ -66,10 +66,12 @@ parameter of its own:
 
 - **cold**: `Floor` is zero, or `TotalRequests` is below `CalibrationThreshold`. Never observed, or
   never observed enough. Seeded optimistically at the best prediction.
-- **seed**: has a floor but publishes neither a bucket nor a merged view with enough mass. Predicts
-  at the floor.
-- **trusted**: has a floor and either at least one bucket, or a merged view whose `Requests` reaches
-  `CalibrationThreshold`. The curve applies, or the merged view's P50 when there is no bucket.
+- **seed**: has a floor but no loaded observation to rank on: no published bucket, or only buckets
+  whose mean load is zero, and no merged view with enough mass. Predicts at the floor.
+- **trusted**: has a floor and either a bucket whose mean load is above zero, or no bucket and a
+  merged view whose `Requests` reaches `CalibrationThreshold`. The curve applies, or the merged view's
+  P50 when there is no bucket. An endpoint seen only at zero load stays on the exploration path until
+  it has a loaded observation.
 
 An endpoint whose live in-flight load cannot be read is demoted to untrusted: the curve would be
 evaluated at an unknown load, so exploration governs it instead.

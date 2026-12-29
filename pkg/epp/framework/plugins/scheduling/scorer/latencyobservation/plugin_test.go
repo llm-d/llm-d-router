@@ -119,6 +119,10 @@ func TestPredict(t *testing.T) {
 		{"no_buckets_trusted_on_the_merged_view", with(func(m *pct) { m.Buckets = nil }), 5, 0.55, true, true},
 		{"no_buckets_below_the_merged_threshold", with(func(m *pct) { m.Buckets = nil; m.Overall.Requests = 5 }), 5, 0.20, true, false},
 		{"one_bucket_is_trusted_on_its_p50", with(func(m *pct) { m.Buckets = m.Buckets[:1] }), 5, 0.3875, true, true},
+		{"only_an_idle_bucket_is_not_trusted", with(func(m *pct) {
+			m.Floor = 0.05
+			m.Buckets = []attrlatency.BucketPercentiles{bucket(0, 0.050)}
+		}), 5, 0.05, true, false},
 
 		// isotonic pooling is weighted by each bucket's Requests: a sparse warmup
 		// bucket must not pull the curve up. (0.5, 0.069, n=5) and (1.5, 0.039, n=45)
@@ -415,4 +419,37 @@ func TestScoreSpreadsABurstAfterLowLoad(t *testing.T) {
 			assert.LessOrEqual(t, slices.Max(inflight), int64(20), "requests in flight per pod: %v", inflight)
 		})
 	}
+}
+
+// TestScoreKeepsIdleOnlyPodOnExploration guards the calibration rule for an
+// endpoint seen only at zero load: it has a published bucket and a floor, but no
+// observation of how latency rises with load, so it must stay on the exploration
+// path instead of winning every score on a flat P50.
+func TestScoreKeepsIdleOnlyPodOnExploration(t *testing.T) {
+	s := NewScorer(DefaultConfig)
+	inflight := make([]int64, 4)
+	for range 64 { // no first token comes back during the burst
+		idle := with(func(m *pct) {
+			m.Floor = 0.05
+			m.Buckets = []attrlatency.BucketPercentiles{bucket(0, 0.050)}
+		})
+		loaded := with(func(m *pct) {
+			m.Floor = 0.08
+			m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.100), bucket(4, 0.160)}
+		})
+		endpoints := make([]fwksched.Endpoint, len(inflight))
+		endpoints[0] = newEndpoint(idle, &inflight[0])
+		for i := 1; i < len(endpoints); i++ {
+			endpoints[i] = newEndpoint(loaded, &inflight[i])
+		}
+		scores := s.Score(context.Background(), nil, endpoints)
+		best := 0
+		for i, endpoint := range endpoints {
+			if scores[endpoint] > scores[endpoints[best]] {
+				best = i
+			}
+		}
+		inflight[best]++
+	}
+	assert.LessOrEqual(t, inflight[0], int64(20), "requests in flight per pod: %v", inflight)
 }
