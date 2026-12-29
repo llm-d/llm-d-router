@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 
 	dto "github.com/prometheus/client_model/go"
 
@@ -103,6 +104,9 @@ func (e *Extractor) Extract(_ context.Context, in fwkdl.PollInput[sourcemetrics.
 		val, err := gaugeValue(m)
 		if err != nil {
 			return err
+		}
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return fmt.Errorf("non-finite metric value %v for %q", val, gpuUtilMetricName)
 		}
 		if val > maxUtil {
 			maxUtil = val
