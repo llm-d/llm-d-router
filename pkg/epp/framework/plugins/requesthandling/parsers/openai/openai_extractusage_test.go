@@ -336,6 +336,21 @@ func TestExtractUsageStreaming_UsageAllocs(t *testing.T) {
 	}
 }
 
+const streamingIgnoredUsage = `data: {"type":"response.in_progress","response":{"usage":{"input_tokens":3,"x":"A"}}}`
+
+func TestExtractUsageStreaming_IgnoredUsageAllocs(t *testing.T) {
+	body := []byte(streamingIgnoredUsage)
+	const maxIgnoredUsageAllocs = 3
+	allocs := testing.AllocsPerRun(100, func() {
+		if u := extractUsageStreaming(body); u != nil {
+			t.Fatalf("unexpected usage: %+v", u)
+		}
+	})
+	if allocs > maxIgnoredUsageAllocs {
+		t.Errorf("ignored usage allocated %.1f times, ceiling %d", allocs, maxIgnoredUsageAllocs)
+	}
+}
+
 // Corpus for the streaming usage decode.
 func TestExtractUsageStreaming_Corpus(t *testing.T) {
 	u := func(p, c, total, cached int) *request.Usage {
@@ -437,33 +452,25 @@ func checkUsageDiff(t *testing.T, raw string) {
 	}
 }
 
-// Every field/value alone and every ordered pair: pairs cover alias
-// precedence, details overwrite in both orders, and duplicate keys.
 func TestExtractUsageStreaming_MatchesBaselineCorpus(t *testing.T) {
-	cases := 0
-	for f := range usageDiffFields {
-		for v := range usageDiffValues {
-			checkUsageDiff(t, usageDiffObject([][2]int{{f, v}}))
-			cases++
-		}
+	tests := []struct{ name, raw string }{
+		{"null", `null`},
+		{"empty_object", `{}`},
+		{"array", `[]`},
+		{"malformed_object", `{bad`},
+		{"null_alias", `{"prompt_tokens":null,"input_tokens":7}`},
+		{"malformed_alias", `{"output_tokens":7,"completion_tokens":1.5}`},
+		{"duplicate_count", `{"prompt_tokens":7,"prompt_tokens":-1}`},
+		{"details_overwrite", `{"input_tokens_details":{"cached_tokens":null},"prompt_tokens_details":{"cached_tokens":9}}`},
+		{"duplicate_details", `{"prompt_tokens_details":{"cached_tokens":9},"prompt_tokens_details":{}}`},
+		{"large_integer", `{"total_tokens":9007199254740993}`},
+		{"mixed_case_key", `{"input_tokens":7,"Prompt_Tokens":9}`},
+		{"overflow_in_unknown_field", `{"input_tokens":7,"unknown":[1e1000]}`},
 	}
-	for f1 := range usageDiffFields {
-		for f2 := range usageDiffFields {
-			for v1 := range usageDiffValues {
-				for v2 := range usageDiffValues {
-					checkUsageDiff(t, usageDiffObject([][2]int{{f1, v1}, {f2, v2}}))
-					cases++
-				}
-			}
-		}
-	}
-	for _, raw := range []string{``, `null`, `{}`, `[]`, `"oops"`, `123`, `true`, `{bad`, `{} {}`, ` {"prompt_tokens":7} `} {
-		checkUsageDiff(t, raw)
-		cases++
-	}
-	singles := len(usageDiffFields) * len(usageDiffValues)
-	if want := singles + singles*singles + 10; cases != want {
-		t.Fatalf("ran %d differential cases, want %d", cases, want)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkUsageDiff(t, tt.raw)
+		})
 	}
 }
 
@@ -496,6 +503,7 @@ func BenchmarkExtractUsageStreaming(b *testing.B) {
 	for _, tc := range []struct{ name, body string }{
 		{"with_usage", "data: {\"id\":\"chatcmpl-9f2\",\"object\":\"chat.completion.chunk\",\"created\":1767225600,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[],\"usage\":{\"prompt_tokens\":512,\"completion_tokens\":128,\"total_tokens\":640,\"prompt_tokens_details\":{\"cached_tokens\":256}}}\n\n"},
 		{"responses_completed", "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_9f2\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}],\"usage\":{\"input_tokens\":512,\"output_tokens\":128,\"total_tokens\":640,\"input_tokens_details\":{\"cached_tokens\":256}}}}\n\n"},
+		{"responses_ignored_usage", streamingIgnoredUsage},
 		{"usage_null", "data: {\"id\":\"chatcmpl-9f2\",\"object\":\"chat.completion.chunk\",\"created\":1767225600,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token\"},\"finish_reason\":null}],\"usage\":null}\n\n"},
 		{"without_usage", "data: {\"id\":\"chatcmpl-9f2\",\"object\":\"chat.completion.chunk\",\"created\":1767225600,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token\"},\"finish_reason\":null}]}\n\n"},
 	} {

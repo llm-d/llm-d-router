@@ -1346,18 +1346,17 @@ type usageBlock struct {
 	InputDetails     usageDetails `json:"input_tokens_details"`
 	present          bool
 	isObject         bool
-	legacy           *request.Usage
+	legacy           json.RawMessage
 }
 
 func (u *usageBlock) UnmarshalJSON(data []byte) error {
 	type alias usageBlock
 	*u = usageBlock{present: true}
-	if usageNeedsLegacyDecode(data) {
-		var fields map[string]any
-		if err := json.Unmarshal(data, &fields); err == nil && fields != nil {
-			u.legacy = usageFromFields(fields)
-		}
+	if len(data) == 0 || data[0] != '{' {
 		return nil
+	}
+	if usageNeedsLegacyDecode(data) {
+		return u.legacy.UnmarshalJSON(data)
 	}
 	u.isObject = decodeUsageObject(data, (*alias)(u))
 	return nil
@@ -1387,7 +1386,14 @@ func usageNeedsLegacyDecode(data []byte) bool {
 // no break (input details overwrite prompt details, null included).
 func (u *usageBlock) usage() *request.Usage {
 	if !u.isObject {
-		return u.legacy
+		if len(u.legacy) == 0 {
+			return nil
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(u.legacy, &fields); err != nil {
+			return nil
+		}
+		return usageFromFields(fields)
 	}
 	out := &request.Usage{
 		PromptTokens:     firstPresent(u.PromptTokens, u.InputTokens),
