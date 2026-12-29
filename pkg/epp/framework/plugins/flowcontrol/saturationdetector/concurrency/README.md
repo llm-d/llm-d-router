@@ -40,9 +40,29 @@ An endpoint with no in-flight tokens always passes the token check. A request la
 
 This approach allows the Flow Controller to manage average pool load, while the Scheduler retains the flexibility to burst above ideal targets (the "Headroom") to satisfy affinity or scoring objectives.
 
-**Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option. With `failOpen: false` the filter returns no endpoints instead, so the profile finds no endpoint and the request fails rather than overloading one. The rejection is a 429 with `x-llm-d-request-dropped-reason: rejected-saturated` when every failed scheduling profile was drained by a saturation detector filter such as this one. When another failed profile was drained by a filter that is not a saturation detector, the rejection is a 503 with `rejected-no-endpoints`.
+**Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option. Each such call increments the `concurrency_detector_filter_fail_open_total` counter. With `failOpen: false` the filter returns no endpoints instead, so the profile finds no endpoint and the request fails rather than overloading one. The rejection is a 429 with `x-llm-d-request-dropped-reason: rejected-saturated` when every failed scheduling profile was drained by a saturation detector filter such as this one. When another failed profile was drained by a filter that is not a saturation detector, the rejection is a 503 with `rejected-no-endpoints`.
 
 `failOpen: false` sheds requests, it does not queue them. With flow control enabled, the two gates use different inputs: flow control releases a request when pool saturation, computed from current load, is below 1, while the filter checks current load plus the incoming request. A request that flow control has released can therefore still be rejected by the filter when it fits on no endpoint.
+
+### Engines with a bounded queue
+
+An engine with a cap on its waiting queue rejects a request that finds the queue full. `EndpointLimit` must not be above the requests that the engine accepts, the ones it runs plus the ones that can wait. In a pool of model servers of different sizes, one `maxConcurrency` is easily too high for the small ones.
+
+With an [`engine-capacity-extractor`](../../../datalayer/attribute/enginecapacity/README.md) configured, the detector reads both numbers from the command line of each pod:
+
+- With `maxConcurrency` unset, the limit of an endpoint is the number of requests its engine runs, and `headroom` adds the ones that may wait. Endpoints of different sizes need no `endpointOverrides`:
+
+  ```yaml
+  - type: engine-capacity-extractor
+  - type: concurrency-detector
+    parameters:
+      headroom: 0.5
+  ```
+
+  Pods with `--max-num-seqs 8` get a limit of 12, and pods with `--max-num-seqs 4` one of 6.
+- An `EndpointLimit` above the requests that the engine accepts logs a warning with the numbers. With `dynamicBudget`, the limits of all replicas count together. The detector logs the first such endpoint, and another one only when its engine accepts fewer. In tokens mode the request limit is not used and nothing is compared.
+
+The extractor is an Alpha plugin and needs `--allow-experimental-plugins`. Its README lists the flags. It does not read SGLang's `--max-running-requests`, so SGLang pods need a `maxConcurrency` and are not compared.
 
 ## Inputs consumed
 

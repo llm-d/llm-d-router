@@ -146,15 +146,21 @@ func (s *endpointState) resetBackoff() {
 
 // tracker holds the health state of every endpoint one filter instance has
 // seen. The filter and response hooks run concurrently for many requests, so
-// all state is guarded by mu.
+// all state is guarded by mu. A scheduling cycle or a successful response that
+// changes no state only takes the read lock.
 type tracker struct {
 	cfg        config
 	pluginName string
 
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	endpoints map[fwkdl.ID]*endpointState
 	// excluded counts the endpoints whose state is excluded.
 	excluded int
+	// capUntil is the earliest end of the ejections that filled the ejection
+	// cap when ejectionCapReached last counted them, so the cap stays reached
+	// until then without a new count. Zero when unknown. An expired
+	// ejection and an endpoint that leaves, joins or is recreated reset it.
+	capUntil time.Time
 }
 
 func newTracker(cfg config, pluginName string) *tracker {
@@ -179,10 +185,20 @@ func (t *tracker) pollUnhealthy(status *fwkdl.PollStatus, now time.Time) bool {
 
 // filter updates the state of each endpoint from its latest poll status in
 // statuses, nil when poll health is disabled, and the passage of time, and
-// returns the endpoints that are not excluded. It takes mu once for all of
-// them, because response body chunks take it too.
+// returns the endpoints that are not excluded, or the endpoints slice itself
+// when all of them are healthy already. It takes mu once for all of them,
+// because response body chunks take it too.
 func (t *tracker) filter(logger logr.Logger, endpoints []fwksched.Endpoint, statuses []*fwkdl.PollStatus,
 	now time.Time) []fwksched.Endpoint {
+	// Stall health has to look at the pending requests in every cycle.
+	if !t.stallEnabled() {
+		t.mu.RLock()
+		healthy := t.allTrackedAndHealthyLocked(endpoints, statuses, now)
+		t.mu.RUnlock()
+		if healthy {
+			return endpoints
+		}
+	}
 	healthy := make([]fwksched.Endpoint, 0, len(endpoints))
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -197,6 +213,23 @@ func (t *tracker) filter(logger logr.Logger, endpoints []fwksched.Endpoint, stat
 		}
 	}
 	return healthy
+}
+
+// allTrackedAndHealthyLocked reports whether evaluate would change no state and
+// exclude no endpoint while stall health is disabled. Callers hold mu for
+// reading.
+func (t *tracker) allTrackedAndHealthyLocked(endpoints []fwksched.Endpoint, statuses []*fwkdl.PollStatus, now time.Time) bool {
+	for i, endpoint := range endpoints {
+		md := endpoint.GetMetadata()
+		st, ok := t.endpoints[md.ID]
+		if !ok || st.address != addressOf(md) || st.excluded() {
+			return false
+		}
+		if statuses != nil && t.pollUnhealthy(statuses[i], now) {
+			return false
+		}
+	}
+	return true
 }
 
 // evaluate updates the endpoint's state from its latest poll status and the
@@ -224,6 +257,7 @@ func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address endpointAddr
 
 	if st.ejected() && !now.Before(st.ejectedUntil) {
 		st.ejectedUntil = time.Time{}
+		t.capUntil = time.Time{}
 		st.pending = nil
 		st.clearSilentStalls()
 		readmissions.WithLabelValues(t.pluginName, st.ejectionReason).Inc()
@@ -417,6 +451,18 @@ func (t *tracker) observeResponse(logger logr.Logger, id fwkdl.ID, address endpo
 	if t.cfg.responseFailureThreshold == 0 {
 		return
 	}
+	if !failed {
+		// A success changes nothing when there is no failure run or backoff to
+		// reset. A stall ejection's backoff stays; see below.
+		t.mu.RLock()
+		st, ok := t.endpoints[id]
+		unchanged := ok && st.address == address && !st.ejected() && st.responseFailures == 0 &&
+			(st.ejectionReason == "" || st.ejectionReason == reasonStall)
+		t.mu.RUnlock()
+		if unchanged {
+			return
+		}
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -468,13 +514,31 @@ func (t *tracker) ejectionCapReached(now time.Time) bool {
 	if t.cfg.maxEjectionPercent >= 100 {
 		return false
 	}
+	limit := max(1, len(t.endpoints)*t.cfg.maxEjectionPercent/100)
+	// Every ejected endpoint is excluded, so fewer exclusions than the limit
+	// cannot fill the cap.
+	if t.excluded < limit {
+		return false
+	}
+	if !t.capUntil.IsZero() && now.Before(t.capUntil) {
+		return true
+	}
 	ejected := 0
+	var earliest time.Time
 	for _, st := range t.endpoints {
 		if st.ejected() && now.Before(st.ejectedUntil) {
 			ejected++
+			if earliest.IsZero() || st.ejectedUntil.Before(earliest) {
+				earliest = st.ejectedUntil
+			}
 		}
 	}
-	return ejected >= max(1, len(t.endpoints)*t.cfg.maxEjectionPercent/100)
+	if ejected < limit {
+		t.capUntil = time.Time{}
+		return false
+	}
+	t.capUntil = earliest
+	return true
 }
 
 // prune drops the state of endpoints that are no longer in the pool.
@@ -492,6 +556,7 @@ func (t *tracker) prune(active []fwkdl.ID) {
 		}
 		t.updateExcluded(st.excluded(), false)
 		delete(t.endpoints, id)
+		t.capUntil = time.Time{}
 	}
 }
 
@@ -508,6 +573,7 @@ func (t *tracker) state(id fwkdl.ID, address endpointAddress) *endpointState {
 	}
 	st = &endpointState{address: address}
 	t.endpoints[id] = st
+	t.capUntil = time.Time{}
 	return st
 }
 

@@ -48,7 +48,7 @@ plugins:
 | Field | Default | Description |
 |---|---|---|
 | `promptBuckets` | none | Strictly increasing upper bounds, in prompt tokens. With none, every request is in bucket `all`. |
-| `prefillProfileName` | the result's prefill profile, then `prefill` | Scheduling profile that marks a remote prefill. Set it to pin a name the scheduling result does not carry. |
+| `prefillProfileName` | the result's prefill profile, then `prefill` | Scheduling profile that marks a remote prefill. Set it to pin a name the scheduling result does not carry. An explicit name must match a configured scheduling profile. |
 | `priorities` | all | Served priorities to record. Limiting it bounds label cardinality. |
 
 ## Observability

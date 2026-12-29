@@ -19,6 +19,7 @@ package ordering
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -29,7 +30,14 @@ import (
 const PriorityThenTimeOrderingType = "priority-then-time-eviction-order-policy"
 
 // PriorityThenTimeOrderingFactory creates a PriorityThenTimeOrdering plugin.
-func PriorityThenTimeOrderingFactory(name string, _ *json.Decoder, _ plugin.Handle) (plugin.Plugin, error) {
+// The policy has no tunable parameters, so any provided parameters block must be empty.
+func PriorityThenTimeOrderingFactory(name string, rawConfig *json.Decoder, _ plugin.Handle) (plugin.Plugin, error) {
+	if rawConfig != nil {
+		var empty struct{}
+		if err := rawConfig.Decode(&empty); err != nil {
+			return nil, fmt.Errorf("%s takes no parameters: %w", PriorityThenTimeOrderingType, err)
+		}
+	}
 	p := &PriorityThenTimeOrdering{name: PriorityThenTimeOrderingType}
 	if name != "" {
 		p.name = name

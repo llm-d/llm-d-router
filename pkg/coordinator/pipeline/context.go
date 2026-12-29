@@ -65,6 +65,7 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.RevisionDecisionIDHeaderKey: true,
 	reqcommon.PeerTopologyHeaderKey:       true,
 	reqcommon.UnsanitizedBodyHeaderKey:    true,
+	reqcommon.MMPlaceholderSpansHeaderKey: true,
 	reqcommon.TrustedCallerAuthHeaderKey:  true,
 	reqcommon.TrustedRoutingAuthHeaderKey: true,
 	routing.EndpointPinHeader:             true,
@@ -74,12 +75,26 @@ var internalForwardingHeaders = map[string]bool{
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
 
+	// Set by the gateway's Envoy for EPP's endpoint-health-filter. A client of
+	// the coordinator has no use for it.
+	reqcommon.HeaderEnvoyUpstreamServiceTime: true,
+
 	reqcommon.SGLangOverrideBootstrapHostHeaderKey:       true,
 	reqcommon.SGLangOverrideBootstrapPortHeaderKey:       true,
 	reqcommon.SGLangOverrideBootstrapRoomHeaderKey:       true,
 	reqcommon.SGLangOverrideRoutedDPRankHeaderKey:        true,
 	reqcommon.SGLangOverrideDisaggPrefillDPRankHeaderKey: true,
 }
+
+// internalForwardingKeys are the internalForwardingHeaders as http.Header
+// stores them. Header.Del would build these names again on every call.
+var internalForwardingKeys = func() []string {
+	keys := make([]string, 0, len(internalForwardingHeaders))
+	for name := range internalForwardingHeaders {
+		keys = append(keys, http.CanonicalHeaderKey(name))
+	}
+	return keys
+}()
 
 func isForwardableHeader(name string) bool {
 	// accept-encoding: http.Transport decompresses only the gzip it negotiated itself.
@@ -92,8 +107,8 @@ func isForwardableHeader(name string) bool {
 // response before it is copied to the client, so a value stamped by an EPP
 // plugin is not exposed.
 func StripInternalHeaders(headers http.Header) {
-	for key := range internalForwardingHeaders {
-		headers.Del(key)
+	for _, key := range internalForwardingKeys {
+		delete(headers, key)
 	}
 }
 
@@ -272,6 +287,12 @@ type RequestContext struct {
 	// returned; the next omni-stage step sends it as stage_input. Empty before
 	// the first downstream stage.
 	OmniStageInput string
+
+	// SGLangHTTPPrefillStream tracks the concurrent native HTTP prefill leg.
+	SGLangHTTPPrefillStream *SGLangPrefillStream
+	// SGLangInputTokens is nil when render could not count native input IDs.
+	SGLangInputTokens *int
+
 	// PrefillCachedTokens is the prompt-cache hit count the prefill worker
 	// reported, read from the details object its route documents:
 	// usage.prompt_tokens_details.cached_tokens, or
@@ -426,7 +447,14 @@ func (rc *RequestContext) CanRerunStep() bool {
 
 // ClosePrefillStream cancels and releases any active concurrent prefill stream.
 func (rc *RequestContext) ClosePrefillStream() {
-	if rc != nil && rc.GRPC != nil {
+	if rc == nil {
+		return
+	}
+	if rc.SGLangHTTPPrefillStream != nil {
+		rc.SGLangHTTPPrefillStream.Close()
+		rc.SGLangHTTPPrefillStream = nil
+	}
+	if rc.GRPC != nil {
 		rc.GRPC.closeStream()
 	}
 }

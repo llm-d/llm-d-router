@@ -104,12 +104,18 @@ func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
 // that drops the last block only when the prompt is exactly numKeys whole
 // blocks. For bigram keys (SGLang with EAGLE) the cap applies to raw tokens
 // before the bigram view, so the match covers numTokens-2 bigram positions and
-// the last key goes whenever numTokens-1 is a whole number of blocks.
+// the last key goes whenever numTokens-1 is a whole number of blocks. vLLM
+// lookahead hashing caps the hit at numTokens-1 positions, and a page over
+// those positions has its lookahead token inside the prompt, so every bigram
+// key is servable.
 func servableBlockKeys(numKeys, numTokens int, format kvblock.CacheFormat) int {
 	if format.BlockSize <= 0 || numKeys == 0 {
 		return numKeys
 	}
 	if format.Bigram {
+		if format.LookaheadHashed {
+			return min(numKeys, max(0, numTokens-1)/format.BlockSize)
+		}
 		return min(numKeys, max(0, numTokens-2)/format.BlockSize)
 	}
 	if numTokens == numKeys*format.BlockSize {
@@ -130,8 +136,15 @@ func computeBlockKeysForTokens(ctx context.Context, idx kvCacheIndexer,
 	var mm *mmPromptContent
 	if len(mmFeatures) > 0 {
 		mmHashes, mmPlaceholders := tokenizer.ConvertMMFeaturesFromUpstream(mmFeatures)
-		extraFeatures = kvblock.ComputeBlockExtraFeatures(
-			mmHashes, mmPlaceholders, blockSizeTokens, cachedPositions)
+		// vLLM lookahead hashing covers the token after each block, so an item
+		// starting at a block boundary taints the block before it too. SGLang
+		// bigram pages keep the plain per-block window.
+		lookahead := 0
+		if format.LookaheadHashed {
+			lookahead = 1
+		}
+		extraFeatures = kvblock.ComputeBlockExtraFeaturesWithLookahead(
+			mmHashes, mmPlaceholders, blockSizeTokens, cachedPositions, lookahead)
 		if blockIndices := multimodalBlockIndices(mmFeatures, blockSizeTokens, len(tokens)); len(blockIndices) > 0 {
 			mm = &mmPromptContent{blockIndices: blockIndices, features: mmFeatures}
 		}

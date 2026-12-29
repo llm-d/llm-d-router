@@ -52,6 +52,7 @@ const (
 	PluginType = p2psourceconstants.P2PSourcePluginType
 
 	defaultMinCachedTokenDelta = 1
+	outcomeNoLead              = "no-lead"
 
 	// defaultP2PConnectorPort is the port of the vLLM OffloadingConnector P2P
 	// tier on data parallel rank 0; rank r listens on defaultP2PConnectorPort+r.
@@ -79,6 +80,12 @@ type Config struct {
 	// pull saves against the transfer and the waits a pull pays on busy pods,
 	// after the MinCachedTokenDelta floor. Nil keeps the fixed-delta decision.
 	CostModel *CostModelConfig `json:"costModel,omitempty"`
+	// TrackInFlightPulls, when true, counts the pulls this producer has
+	// directed at each source endpoint and not yet released, and the prompt
+	// tokens they pull, and exports them as the llm_d_epp_p2p_inflight_pulls
+	// and llm_d_epp_p2p_inflight_pull_tokens gauges. Source selection does
+	// not read them.
+	TrackInFlightPulls bool `json:"trackInFlightPulls,omitempty"`
 	// TTFTByDecision records the TTFT of each streaming request whose stream
 	// ends naturally in p2p_source_request_ttft_seconds, labelled with this
 	// producer's decision.
@@ -261,13 +268,17 @@ type Producer struct {
 	p2pConnectorPort            int
 	attrKeyValue                plugin.DataKey
 	costModel                   *CostModelConfig
+	// pulls is nil unless TrackInFlightPulls is set.
+	pulls *pullTracker
 	// pluginState carries each request's decision to ResponseBody. Nil
 	// unless ttftByDecision is set.
 	pluginState *plugin.PluginState
 }
 
 // PluginFactory parses the raw plugin configuration and returns a configured
-// Producer, wrapped to record TTFT by decision when ttftByDecision is set.
+// Producer, wrapped with the response hooks its options need: the in-flight
+// pull release hooks when TrackInFlightPulls is set, and TTFT recording by
+// decision when ttftByDecision is set.
 func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
 	cfg := Config{MinCachedTokenDelta: defaultMinCachedTokenDelta, P2PConnectorPort: defaultP2PConnectorPort}
 	if rawParameters != nil {
@@ -287,24 +298,44 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 		}
 	}
 	if handle != nil {
+		if err := plugin.ValidateProfileName(handle, cfg.PrefillProfileName); err != nil {
+			return nil, fmt.Errorf("%s: invalid prefillProfileName: %w", PluginType, err)
+		}
 		if err := registerMetrics(handle.Metrics()); err != nil {
 			return nil, err
 		}
 	}
 	p := New(name, cfg)
-	if !cfg.TTFTByDecision {
-		return p, nil
+	if cfg.TrackInFlightPulls {
+		if handle == nil {
+			return nil, fmt.Errorf("%s: trackInFlightPulls requires a plugin handle", PluginType)
+		}
+		if err := registerPullMetrics(handle.Metrics()); err != nil {
+			return nil, fmt.Errorf("%s: %w", PluginType, err)
+		}
 	}
 	ctx := context.Background()
 	if handle != nil && handle.Context() != nil {
 		ctx = handle.Context()
 	}
-	p.pluginState = plugin.NewPluginState(ctx)
-	return &ttftRecorder{Producer: p}, nil
+	var ttft *ttftRecorder
+	if cfg.TTFTByDecision {
+		p.pluginState = plugin.NewPluginState(ctx)
+		ttft = &ttftRecorder{Producer: p}
+	}
+	if !cfg.TrackInFlightPulls {
+		if ttft != nil {
+			return ttft, nil
+		}
+		return p, nil
+	}
+	p.pulls = newPullTracker(ctx, name)
+	return &trackingProducer{Producer: p, ttft: ttft}, nil
 }
 
 // New constructs a p2p-source-producer bound to the configured
-// PrefixCacheMatchInfo producer name.
+// PrefixCacheMatchInfo producer name. TrackInFlightPulls needs the plugin
+// handle, so only PluginFactory applies it.
 func New(name string, cfg Config) *Producer {
 	minCachedTokenDelta := cfg.MinCachedTokenDelta
 	if minCachedTokenDelta < 1 {
@@ -362,6 +393,7 @@ func (p *Producer) Consumes() plugin.DataDependencies {
 // endpoint; address and p2pPort are what a pull dials. cachedTokens is the
 // chosen peer's own count, which may be one block below the pool maximum.
 type bestMatchPeer struct {
+	id           fwkdl.ID
 	hostPort     string
 	rankIndex    int
 	address      string
@@ -371,6 +403,9 @@ type bestMatchPeer struct {
 	// waitingQueue is the source's waiting-queue depth at Produce time, read
 	// by the cost model in PreRequest.
 	waitingQueue int
+	// endpoint is the pull tracker's endpoint under id at Produce time. Nil
+	// without TrackInFlightPulls, or when the source was already gone.
+	endpoint fwkdl.Endpoint
 }
 
 // attrKey returns the request-attribute key carrying the best-match peer,
@@ -482,6 +517,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 			}
 			md := candidates[chosen].ep.GetMetadata()
 			best = bestMatchPeer{
+				id:           md.ID,
 				hostPort:     net.JoinHostPort(md.Address, md.Port),
 				rankIndex:    md.GetRankIndex(),
 				address:      md.Address,
@@ -489,6 +525,9 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 				cachedTokens: candidates[chosen].cached,
 				hasTierData:  candidates[chosen].hasTierData,
 				waitingQueue: waitingQueueSize(candidates[chosen].ep),
+			}
+			if p.pulls != nil {
+				best.endpoint = p.pulls.endpoint(md.ID, md.Address)
 			}
 		}
 	}
@@ -568,6 +607,7 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 	dlog := log.FromContext(ctx).WithName(p.typedName.String()).V(logging.DEFAULT)
 	logDecision := dlog.Enabled()
 	outcome := "no-best-match"
+	pulledTokens := 0
 	costMargin := costMarginNone
 	var kv []any
 	if logDecision {
@@ -576,7 +616,10 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 	_, role := prefixmetrics.PredictionTarget(schedulingResult)
 	defer func() {
 		recordDecision(p.typedName.Name, role, outcome)
-		request.PutAttribute(p.decisionDataKey, attrprefix.P2PSourceDecision{Outcome: outcome, EndpointRole: role})
+		request.PutAttribute(p.decisionDataKey, attrprefix.P2PSourceDecision{
+			Outcome: outcome, EndpointRole: role,
+			PrefixMatchKey: p.prefixMatchDataKey, PulledTokens: pulledTokens,
+		})
 		if p.pluginState != nil && request.RequestID != "" {
 			p.pluginState.Write(request.RequestID, decisionStateKey,
 				&decisionState{role: role, outcome: outcome, costMargin: costMargin})
@@ -651,11 +694,13 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		return nil
 	}
 	delta := best.cachedTokens - computingCached
+	if delta <= 0 {
+		outcome = outcomeNoLead
+		return nil
+	}
 	if delta < p.minCachedTokenDelta {
-		outcome = "below-floor"
-		if delta > 0 {
-			recordUnpulledTokens(p.typedName.Name, role, outcome, delta)
-		}
+		outcome = p2psourceconstants.OutcomeBelowFloor
+		recordUnpulledTokens(p.typedName.Name, role, outcome, delta)
 		return nil
 	}
 	params := kvTransferParams(request.Body)
@@ -670,7 +715,7 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		}
 		costMargin = costMarginBucket(gain - cost)
 		if gain <= cost {
-			outcome = "declined"
+			outcome = p2psourceconstants.OutcomeDeclined
 			recordUnpulledTokens(p.typedName.Name, role, outcome, delta)
 			return nil
 		}
@@ -685,11 +730,15 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		outcome = "unparsed-body"
 		return nil
 	}
-	outcome = "pulled"
+	outcome = p2psourceconstants.OutcomePulled
+	pulledTokens = delta
 	recordPredictedPulledTokens(p.typedName.Name, role, delta)
 	routing.SetRoutingHeader(request.Headers, routing.KVCacheSourceHeader, net.JoinHostPort(best.address, strconv.Itoa(best.p2pPort)))
 	if logDecision {
 		kv = append(kv, "p2pPort", best.p2pPort)
+	}
+	if p.pulls != nil {
+		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, best.rankIndex, delta)
 	}
 	return nil
 }

@@ -21,14 +21,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
 const testDecodeHeaderTimeout = 100 * time.Millisecond
@@ -158,6 +161,99 @@ func TestDecodeHeaderTimeoutFor(t *testing.T) {
 			r.Header.Set(reqcommon.HeaderContentType, tt.contentType)
 
 			assert.Equal(t, tt.want, s.decodeHeaderTimeoutFor(r, tt.streaming))
+		})
+	}
+}
+
+// The connectors that send decode on its own, before or after prefill, bound
+// the wait for its response headers. A decoder that accepts a streaming request
+// and never sends them gets the client a 504 marked as a decode failure. The
+// non-streaming rows run with a 1ns timeout, so they would answer 504 if the
+// timer were armed for them.
+func TestSequentialConnectorsDecodeHeaderTimeout(t *testing.T) {
+	sharedStorage := func(s *Server, w http.ResponseWriter, r *http.Request, prefillHost string) {
+		s.handleSharedStorage(w, r, prefillHost, reqcommon.APITypeChatCompletions)
+	}
+	offloading := func(s *Server, w http.ResponseWriter, r *http.Request, prefillHost string) {
+		p2p := p2pRouting{prefill: &p2pPeer{host: "10.0.0.1", port: 7777}}
+		s.handleP2P(w, r, prefillHost, p2p, reqcommon.APITypeChatCompletions)
+	}
+	afterPrefill := stageMetrics{prefillCount: 1, decodeCount: 1}
+	afterPrefillFailed := stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}
+
+	tests := []struct {
+		name        string
+		serve       func(s *Server, w http.ResponseWriter, r *http.Request, prefillHost string)
+		stream      bool
+		decodeFirst bool
+		// headersIn is how the decoder answers: held headers when false.
+		headersIn bool
+		timeout   time.Duration
+		wantCode  int
+		wantStage string
+		wantDelta stageMetrics
+	}{
+		{name: "shared_storage_held", serve: sharedStorage, stream: true, timeout: 10 * time.Millisecond,
+			wantCode: http.StatusGatewayTimeout, wantStage: routing.StageDecode, wantDelta: afterPrefillFailed},
+		{name: "shared_storage_decode_first_held", serve: sharedStorage, stream: true, decodeFirst: true, timeout: 10 * time.Millisecond,
+			wantCode: http.StatusGatewayTimeout, wantStage: routing.StageDecode, wantDelta: stageMetrics{decodeCount: 1, decodeErrors: 1}},
+		{name: "offloading_held", serve: offloading, stream: true, timeout: 10 * time.Millisecond,
+			wantCode: http.StatusGatewayTimeout, wantStage: routing.StageDecode, wantDelta: afterPrefillFailed},
+		{name: "shared_storage_headers_in_time", serve: sharedStorage, stream: true, headersIn: true, timeout: time.Minute,
+			wantCode: http.StatusOK, wantStage: routing.StageNonePrefilled, wantDelta: afterPrefill},
+		{name: "offloading_headers_in_time", serve: offloading, stream: true, headersIn: true, timeout: time.Minute,
+			wantCode: http.StatusOK, wantStage: routing.StageNonePrefilled, wantDelta: afterPrefill},
+		{name: "shared_storage_non_streaming", serve: sharedStorage, headersIn: true, timeout: time.Nanosecond,
+			wantCode: http.StatusOK, wantStage: routing.StageNonePrefilled, wantDelta: afterPrefill},
+		{name: "offloading_non_streaming", serve: offloading, headersIn: true, timeout: time.Nanosecond,
+			wantCode: http.StatusOK, wantStage: routing.StageNonePrefilled, wantDelta: afterPrefill},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prefill := httptest.NewServer(statusHandler(http.StatusOK, `{"kv_transfer_params":{}}`))
+			defer prefill.Close()
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+			// The decoder holds its headers until the sidecar cancels the request.
+			decoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if !tt.headersIn {
+					<-r.Context().Done()
+					return
+				}
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			}))
+			defer decoder.Close()
+			decoderURL, err := url.Parse(decoder.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: decoderURL, DecodeHeaderTimeout: tt.timeout})
+			s.logger = log.Log
+			s.decoderProxy = s.createDecoderProxyHandler(decoderURL, false)
+
+			before := snapshotStageMetrics(t)
+			body := textChatBody()
+			body[reqcommon.FieldStream] = tt.stream
+			if tt.decodeFirst {
+				body[reqcommon.FieldCacheHitThreshold] = 0.5
+			}
+			req := chatRequest(t, body)
+			// The deadline ends the request only if the header timeout never fires.
+			reqCtx, cancel := context.WithTimeout(context.WithValue(req.Context(), http.ServerContextKey, &http.Server{}), 10*time.Second)
+			defer cancel()
+			ctx, summary := withRequestSummary(reqCtx)
+			rw := httptest.NewRecorder()
+			tt.serve(s, stampFailedStage(rw, summary), req.WithContext(ctx), prefillURL.Host)
+
+			assert.Equal(t, tt.wantCode, rw.Code, rw.Body.String())
+			assert.Equal(t, tt.wantStage, rw.Header().Get(routing.FailedStageHeader))
+			assert.Equal(t, tt.wantDelta, snapshotStageMetrics(t).delta(before))
+			if tt.wantCode == http.StatusGatewayTimeout {
+				assert.Contains(t, rw.Body.String(), "decode response headers timed out after 10ms")
+			} else {
+				assert.Contains(t, rw.Body.String(), "data: [DONE]")
+			}
 		})
 	}
 }

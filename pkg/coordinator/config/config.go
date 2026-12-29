@@ -17,14 +17,19 @@ limitations under the License.
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
+	"sigs.k8s.io/yaml"
 
 	"github.com/llm-d/llm-d-router/pkg/common/request"
 )
@@ -55,6 +60,9 @@ type DeprecatedAlias struct {
 // BytesPerMB is the number of bytes in one megabyte.
 const BytesPerMB = 1024 * 1024
 
+// DefaultServerReadTimeout bounds server reads when no timeout is configured.
+const DefaultServerReadTimeout = 30 * time.Second
+
 // DefaultMaxRequestBodySize is the default cap for server.max_request_body_size,
 // in megabytes. It is generous enough to accommodate multimodal requests that
 // inline images as data: URIs; text-only deployments can lower it.
@@ -78,6 +86,8 @@ type ServerConfig struct {
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
 }
 
+const LoopbackEngineSGLang = "sglang"
+
 const LoopbackEngineVLLM = "vllm"
 
 const loopbackHost = "127.0.0.1"
@@ -96,11 +106,17 @@ func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
 	if l == (FrontendLoopbackConfig{}) {
 		return nil
 	}
-	if l.Engine != LoopbackEngineVLLM {
-		return fmt.Errorf("server.loopback.engine must be %q, got %q", LoopbackEngineVLLM, l.Engine)
-	}
-	if workerProtocol != WorkerProtocolGRPC {
-		return fmt.Errorf("vLLM loopback requires pipeline.worker_protocol %q", WorkerProtocolGRPC)
+	switch l.Engine {
+	case LoopbackEngineVLLM:
+		if workerProtocol != WorkerProtocolGRPC {
+			return fmt.Errorf("vLLM loopback requires pipeline.worker_protocol %q", WorkerProtocolGRPC)
+		}
+	case LoopbackEngineSGLang:
+		if workerProtocol != WorkerProtocolHTTP {
+			return fmt.Errorf("SGLang loopback requires pipeline.worker_protocol %q", WorkerProtocolHTTP)
+		}
+	default:
+		return fmt.Errorf("server.loopback.engine must be %q or %q, got %q", LoopbackEngineVLLM, LoopbackEngineSGLang, l.Engine)
 	}
 	frontend, err := loopbackPort(l.FrontendAddr)
 	if err != nil {
@@ -191,6 +207,8 @@ func WorkerFormatFromLegacyBool(useOpenAIFormat bool) string {
 	return WorkerFormatTokens
 }
 
+const KVConnectorSGLang = "kv-sglang"
+
 type PipelineConfig struct {
 	KVConnector    string `mapstructure:"kv_connector"`
 	ECConnector    string `mapstructure:"ec_connector"`
@@ -199,6 +217,9 @@ type PipelineConfig struct {
 	// KVConnectorParams configures KVConnector; the connector decodes it, so
 	// unknown keys fail the pipeline build at startup.
 	KVConnectorParams map[string]any `mapstructure:"kv_connector_params"`
+	// DecodeHeaderTimeout bounds the wait for the response headers of an HTTP
+	// decode call that streams its reply. Zero leaves it to gateway.timeout.
+	DecodeHeaderTimeout time.Duration `mapstructure:"decode_header_timeout"`
 	// UseOpenAIFormat maps true to WorkerFormatPassthrough and false to
 	// WorkerFormatTokens.
 	//
@@ -238,7 +259,80 @@ type StepConfig struct {
 	Params map[string]any `mapstructure:"params"`
 }
 
-func Load(path string) (*Config, error) {
+// PrepareSections stores an empty map for each section that v's config file
+// leaves out or leaves with no children ("gateway:"). Such a section reads as
+// null, which hides its env overrides from Unmarshal. It rejects a section
+// that is a scalar or list, which Unmarshal can miss when an env var sets a
+// key under it. A section names at most one nested level, such as
+// "server.loopback". Call it after ReadInConfig and before AutomaticEnv, so
+// the checks see only the file.
+func PrepareSections(v *viper.Viper, sections ...string) error {
+	for _, section := range sections {
+		if v.InConfig(section) {
+			if _, ok := v.Get(section).(map[string]any); !ok {
+				return fmt.Errorf("reading config: %s must be a mapping", section)
+			}
+			continue
+		}
+		empty := map[string]any{}
+		if parent, child, nested := strings.Cut(section, "."); nested {
+			empty[parent] = map[string]any{child: map[string]any{}}
+		} else {
+			empty[section] = map[string]any{}
+		}
+		if err := v.MergeConfigMap(empty); err != nil {
+			return fmt.Errorf("reading config: %w", err)
+		}
+	}
+	return nil
+}
+
+// CheckKeys returns an error that names the keys of the YAML file data that
+// result has no field for, other than the known ones. It parses the file itself,
+// because viper leaves out keys without a value ("gateways:").
+func CheckKeys(data []byte, result any, known ...string) error {
+	var raw map[string]any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("reading config: %w", err)
+	}
+	var decoded mapstructure.Metadata
+	dec, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
+		Metadata:         &decoded,
+		Result:           result,
+		WeaklyTypedInput: true,
+		DecodeHook: mapstructure.ComposeDecodeHookFunc(
+			mapstructure.StringToTimeDurationHookFunc(),
+			mapstructure.StringToSliceHookFunc(","),
+		),
+	})
+	if err != nil {
+		return fmt.Errorf("unmarshalling config: %w", err)
+	}
+	if err := dec.Decode(raw); err != nil {
+		return fmt.Errorf("unmarshalling config: %w", err)
+	}
+	unknown := slices.DeleteFunc(decoded.Unused, func(key string) bool {
+		return slices.Contains(known, strings.ToLower(key))
+	})
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return fmt.Errorf("unknown config keys: %s", strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+// Load reads the configuration file at path. A key that nothing reads is an
+// error, so a misspelled key cannot leave its setting on the default without
+// notice. callerKeys names the sections ("backend") and keys
+// ("server.enable_pprof") of the file that the caller reads itself.
+func Load(path string, callerKeys ...string) (*Config, error) {
+	// writeTimeoutKey is a server key that no longer has an effect.
+	const writeTimeoutKey = "server.write_timeout"
+
+	data, err := os.ReadFile(path) //#nosec G304 -- operator-configured path
+	if err != nil {
+		return nil, fmt.Errorf("reading config: %w", err)
+	}
 	v := viper.New()
 	v.SetConfigFile(path)
 	v.SetEnvPrefix("COORDINATOR")
@@ -256,7 +350,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.cert_path", "")
 	v.SetDefault("server.tls_min_version", "")
 	v.SetDefault("server.tls_cipher_suites", []string{})
-	v.SetDefault("server.read_timeout", 30*time.Second)
+	v.SetDefault("server.read_timeout", DefaultServerReadTimeout)
 	v.SetDefault("server.shutdown_timeout", 25*time.Second)
 	v.SetDefault("server.drain_timeout", 0)
 	v.SetDefault("server.max_request_body_size", DefaultMaxRequestBodySize)
@@ -283,41 +377,38 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("pipeline.force_stream_buffer_size", "")
 	v.SetDefault("pipeline.force_stream_max_request_size", "")
 	v.SetDefault("pipeline.force_stream_delivery", "")
+	v.SetDefault("pipeline.decode_header_timeout", 0)
 	v.SetDefault("pipeline.max_step_reruns", 0)
 
-	if err := v.ReadInConfig(); err != nil {
+	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
-	// A section with no children ("gateway:") reads as null, which hides the
-	// section's env overrides from Unmarshal. Store an empty map in its place.
-	// Reject a scalar or list here: Unmarshal can miss it when an env var sets
-	// a key under the section.
-	for _, section := range []string{"server", "server.loopback", "gateway", "pipeline"} {
-		if v.InConfig(section) {
-			if _, ok := v.Get(section).(map[string]any); !ok {
-				return nil, fmt.Errorf("reading config: %s must be a mapping", section)
-			}
-			continue
-		}
-		empty := map[string]any{}
-		if parent, child, nested := strings.Cut(section, "."); nested {
-			empty[parent] = map[string]any{child: map[string]any{}}
-		} else {
-			empty[section] = map[string]any{}
-		}
-		if err := v.MergeConfigMap(empty); err != nil {
-			return nil, fmt.Errorf("reading config: %w", err)
-		}
+	if err := PrepareSections(v, "server", "server.loopback", "gateway", "pipeline", "pipeline.kv_connector_params"); err != nil {
+		return nil, err
 	}
 	// Enabled after the section checks, which must see only the file.
 	v.AutomaticEnv()
+	// Other connectors reject non-empty kv_connector_params.
+	if v.GetString("pipeline.kv_connector") == KVConnectorSGLang {
+		_ = v.BindEnv("pipeline.kv_connector_params.bootstrap_port")
+	}
 
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
 	}
-	if v.IsSet("server.write_timeout") {
-		cfg.DeprecatedKeys = append(cfg.DeprecatedKeys, "server.write_timeout")
+	if err := CheckKeys(data, &Config{}, slices.Concat(callerKeys, []string{writeTimeoutKey})...); err != nil {
+		return nil, err
+	}
+	if v.IsSet(writeTimeoutKey) {
+		cfg.DeprecatedKeys = append(cfg.DeprecatedKeys, writeTimeoutKey)
+	}
+
+	if cfg.Server.DrainTimeout < 0 {
+		return nil, fmt.Errorf("server.drain_timeout must be non-negative, got %s", cfg.Server.DrainTimeout)
+	}
+	if cfg.Server.ShutdownTimeout < 0 {
+		return nil, fmt.Errorf("server.shutdown_timeout must be non-negative, got %s", cfg.Server.ShutdownTimeout)
 	}
 
 	if cfg.Gateway.AuthSecretEnv != "" && cfg.Gateway.AuthSecretFile != "" {

@@ -8,6 +8,7 @@ area/epp:
       - any-glob-to-any-file:
           - pkg/epp/**
           - cmd/epp/**
+          - cmd/router/**
           - test/integration/epp/**
 
 # Dev tooling, CI/CD and shared test harness
@@ -54,6 +55,7 @@ area/coordinator:
       - any-glob-to-any-file:
           - pkg/coordinator/**
           - cmd/coordinator/**
+          - cmd/router/**
           - test/coordinator/**
 
 # PD sidecar proxy

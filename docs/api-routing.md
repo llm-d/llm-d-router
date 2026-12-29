@@ -44,18 +44,28 @@ itself.
   and no `Allow` header on every path.
 - **answered**: the component answers the request itself, without a backend.
 
-When the sidecar reads a request body and refuses it, it answers with a
-vLLM-style JSON 400, including on `/v1/messages`. On
-`/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, and
-`/vllm.Inference/GenerateStream`, the sidecar answers errors with gRPC status
-trailers. The coordinator answers in the error envelope of the request's API. It
-returns Anthropic errors for `/v1/messages`, gRPC status trailers for gRPC
-routes, and OpenAI errors for the other HTTP paths. When the EPP rejects a gRPC
-request, it sets the gRPC status that matches the HTTP status: `INVALID_ARGUMENT`
-for 400, `UNAUTHENTICATED` for 401, `PERMISSION_DENIED` for 403, `NOT_FOUND` for
-404, `DEADLINE_EXCEEDED` for 408, `FAILED_PRECONDITION` for 412,
-`RESOURCE_EXHAUSTED` for 413 and 429, `INTERNAL` for 500, and `UNAVAILABLE` for
-503.
+When the sidecar reads a request body and refuses it, it answers in the error
+envelope of the request's API: Anthropic errors for `/v1/messages`, OpenAI
+errors for the other HTTP paths. On `/sglang.api.v1.SglangService/Generate`,
+`/vllm.Inference/Generate`, and `/vllm.Inference/GenerateStream`, the sidecar
+answers errors with gRPC status trailers. The coordinator answers in the error
+envelope of the request's API. It returns Anthropic errors for `/v1/messages`,
+gRPC status trailers for gRPC routes, and OpenAI errors for the other HTTP
+paths. On a passthrough path, the coordinator's own errors use that envelope
+when the path is `/v1/messages`, one of the OpenAI paths `/v1/chat/completions`,
+`/v1/completions`, `/v1/responses`, `/v1/conversations`, `/v1/models`,
+`/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/generate`,
+`/v1/images/generations`, `/v1/images/edits` and `/v1/videos`, or a path below
+one of them, such as `/v1/messages/count_tokens`. These errors are a 413 for an
+oversized body and a 502 when the gateway fails or answers an empty 5xx to a
+request other than `HEAD`. On any
+other passthrough path, such as `/generate` or `/v1/files`, the HTTP 413 and
+502 have an empty body and an empty 5xx from the gateway is forwarded unchanged.
+When the EPP rejects a gRPC request, it sets the gRPC status that matches the
+HTTP status: `INVALID_ARGUMENT` for 400, `UNAUTHENTICATED` for 401,
+`PERMISSION_DENIED` for 403, `NOT_FOUND` for 404, `DEADLINE_EXCEEDED` for 408,
+`FAILED_PRECONDITION` for 412, `RESOURCE_EXHAUSTED` for 413 and 429, `INTERNAL`
+for 500, and `UNAVAILABLE` for 503.
 
 ## Client HTTP paths
 
@@ -71,7 +81,9 @@ routes and local EPP responders can answer requests without passthrough.
 
 To forward a custom client path, add the exact path to the Coordinator's
 `server.http_allowed_paths` and the EPP's `requestHandler.httpAllowedPaths`
-on the components that receive it. See [chart configuration](../config/charts/README.md#client-facing-http-paths)
+on the components that receive it. Engine paths outside the built-in list,
+such as `/tokenize`, `/detokenize`, `/v2/embed` and `/invocations`, need the
+same configuration. See [chart configuration](../config/charts/README.md#client-facing-http-paths)
 for the generated routes.
 
 ## Path forms
@@ -134,13 +146,13 @@ table.
 | POST | `/inference/v1/generate` | served | served [5] | no route |
 | POST | `/v1/responses` | served | served | forwards a stateless request |
 | POST | `/v1/messages` | served | served | forwards |
-| POST | `/generate` | served | passthrough [1] | no route |
+| POST | `/generate` | served | served for native SGLang HTTP or SGLang Loopback [1], otherwise passthrough | no route |
 | POST | `/sglang.api.v1.SglangService/Generate` | served when `--kv-connector=sglang`, otherwise passthrough | served | no route |
 | POST | `/sglang.api.v1.SglangService/{other}` | passthrough | passthrough [6] | no route |
 | POST | `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | served | served | no route |
 | POST | `/vllm.Inference/{other}`, `/vllm.Control/{any}` | passthrough | passthrough [6] | no route |
 | not POST | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/inference/v1/generate`, `/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | passthrough [3] | 405 | terminates `GET /v1/responses` (WebSocket) |
-| not POST | `/generate` | passthrough [3] | passthrough [3] | no route |
+| not POST | `/generate` | passthrough [3] | 405 or passthrough [1] | no route |
 | POST | `/v1/messages/count_tokens` | passthrough | passthrough | forwards |
 | POST | `/v1/conversations` | passthrough | passthrough | forwards |
 | GET | `/v1/models` | passthrough [4] | passthrough [4] | forwards |
@@ -157,12 +169,28 @@ table.
 | GET, HEAD | `/health` | answered; passthrough when `--health-path` is set to another path, which the sidecar answers instead | passthrough | terminates |
 | any | `/healthz`, `/readyz` | passthrough | answered for GET; 405 for other methods | no route |
 | GET, DELETE | `/v1/requests/{id}` | passthrough | answered by the `async-broker` step when enabled, which answers other methods with 405; otherwise passthrough | no route |
-| any method chi recognizes | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content`, `/v1/embeddings` | passthrough | passthrough | no route |
+| any method chi recognizes | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content`, `/v1/embeddings`, `/rerank`, `/v1/rerank`, `/v2/rerank`, `/score`, `/v1/score`, `/pooling`, `/classify`, `/v1/classify` | passthrough | passthrough | no route |
 | GET | `/v1/videos/{id}`, `/v1/videos/{id}/content` | passthrough | passthrough | no route |
 | any method chi recognizes | unregistered HTTP paths outside the client list | passthrough | 403 | no route |
 
-1. The coordinator pipeline does not handle HTTP `POST /generate` requests. The
-   request reaches a decode pod's sidecar, which serves it.
+1. With SGLang Loopback enabled, the coordinator sends text-only chat completions,
+   completions with a string or batch of strings, text-only Messages, and
+   stateless text-only Responses to the local `sgl-router` after ingress validation.
+   Requests containing [recognized media parts](coordinator_architecture.md#pod-local-sglang-frontend),
+   token-array completions, gRPC Generate, and public and callback
+   `POST /generate` requests go directly to the existing pipeline steps.
+   Other methods on `/generate` return 405. Without SGLang Loopback,
+   when using [native SGLang HTTP prefill and decode](coordinator_architecture.md#native-sglang-http-prefill-and-decode),
+   the coordinator serves `POST /generate` and returns 405 for other methods.
+   With neither configuration, the request passes through to the decode pod's sidecar.
+   With SGLang Loopback, callback `POST /generate` returns 403 unless it
+   [matches an open client request](coordinator_architecture.md#loopback-callback-join).
+   For HTTP worker pools, the loopback callback listener serves only
+   `POST /generate`, `POST /abort_request`, and GET requests to
+   `/server_info`, `/model_info`, `/health`, and `/health_generate`.
+   The gateway must route `/server_info`, `/model_info`, and `/health_generate`
+   to an HTTP worker. The callback returns only `served_model_name` from
+   `/model_info` and `incremental_streaming_output` from `/server_info`.
 2. Stateful. Without the agentic-api gateway, the request reaches whichever
    decode pod EPP selects, and any state the engine keeps exists on that pod
    only. The router does not support these requests without the gateway.

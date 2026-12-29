@@ -20,7 +20,9 @@ engines.
 
 - **Subscription.** A ZMQ subscriber receives messages from the engine pods.
   `SubscriberManager` maintains one subscription per engine endpoint and tears
-  them down as pods come and go.
+  them down as pods come and go. A per-endpoint subscription attributes its
+  messages to the endpoint it dialed and drops a message whose topic names an
+  address other than the dialed host, counted as a `topic_pod_mismatch` drop.
   Subscribers sharing an identifier retain the same metric series across
   replacement, including across managers. Removal releases a receiver's metric
   reference after its receive loop exits. Queued decode failures use the
@@ -40,8 +42,8 @@ engines.
   example) can store a block whose parent ends mid canonical block. The pool
   keeps, per pod and engine block, the request key of the last completed
   canonical block and the tokens after it, so such a store continues the chain
-  from those tokens. An anchor lives until the engine removes the block on
-  every device tier that announced it, or the pod is cleared. A store whose
+  from those tokens. An anchor lives until the block is removed or cleared on
+  every device tier that announced it. A store whose
   parent has no anchor, such as one stored before the pool started on a
   persisted index, resumes from the request key the index maps the parent
   to. The index maps one only to an engine block that ends a canonical block,

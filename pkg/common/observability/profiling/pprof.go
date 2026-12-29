@@ -20,18 +20,14 @@ package profiling
 import (
 	"net/http"
 	"net/http/pprof"
-	"runtime"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
 // PprofHandlers returns the pprof endpoints to mount on a metrics server,
-// keyed by URL path. The runtime block/mutex profile rates are turned on as a
-// side effect so the corresponding handlers return non-empty data; safe to
-// call once per process.
+// keyed by URL path. The runtime collects block and mutex samples only while the
+// caller has the matching profile rates set.
 func PprofHandlers() map[string]http.Handler {
-	runtime.SetMutexProfileFraction(1)
-	runtime.SetBlockProfileRate(1)
 	return map[string]http.Handler{
 		"/debug/pprof/":             http.HandlerFunc(pprof.Index),
 		"/debug/pprof/cmdline":      http.HandlerFunc(pprof.Cmdline),

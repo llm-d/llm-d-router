@@ -93,6 +93,9 @@ type detector struct {
 	// warnedConfigFallback records that the built-in-default fallback has already been
 	// logged, so the warning is emitted once per detector.
 	warnedConfigFallback atomic.Bool
+	// warnedEngineLimit is one more than the lowest engine limit that warnEngineLimit has logged, or
+	// zero when it has logged none. An engine that accepts no request is recorded as one.
+	warnedEngineLimit atomic.Int64
 
 	// The fields below serve dynamicBudget; see budget.go.
 	inFlightLoadProducerName string
@@ -171,9 +174,14 @@ func (d *detector) loadFor(meta *datalayer.EndpointMetadata, m datalayer.Attribu
 // requestCapacityFor returns capacityFor with the request capacity divided across replicas
 // when dynamicBudget is dividing. replicas is ignored otherwise.
 func (d *detector) requestCapacityFor(meta *datalayer.EndpointMetadata, attrs datalayer.AttributeMap, replicas int, divide bool) (requests, tokens int64) {
-	requests, tokens, _, _ = d.capacityFor(meta, attrs)
+	engine := d.engineCapacity(attrs)
+	capacity, tokens, _, _ := d.resolveCapacity(meta, engine)
+	requests, sharing := capacity, 1
 	if d.config.dynamicBudget && divide {
-		requests = d.requestShare(requests, replicas)
+		requests, sharing = d.requestShare(capacity, replicas), replicas
+	}
+	if engine != nil {
+		d.warnEngineLimit(meta, engine, capacity, requests, sharing)
 	}
 	return requests, tokens
 }
@@ -207,6 +215,24 @@ func (d *detector) Consumes() fwkplugin.DataDependencies {
 // default. Leaving maxConcurrency and maxTokenConcurrency unset makes the engine-derived
 // value authoritative for endpoints whose engine limits are discoverable.
 func (d *detector) capacityFor(meta *datalayer.EndpointMetadata, attrs datalayer.AttributeMap) (requests, tokens int64, reqSource, tokSource flowcontrol.CapacitySource) {
+	return d.resolveCapacity(meta, d.engineCapacity(attrs))
+}
+
+// engineCapacity returns the endpoint's EngineCapacity attribute, or nil without one.
+func (d *detector) engineCapacity(attrs datalayer.AttributeMap) *attrenginecapacity.EngineCapacity {
+	if attrs == nil {
+		return nil
+	}
+	val, ok := attrs.Get(d.engineCapacityDataKey)
+	if !ok {
+		return nil
+	}
+	engine, _ := val.(*attrenginecapacity.EngineCapacity)
+	return engine
+}
+
+// resolveCapacity is capacityFor with the engine's limits, or nil, already read.
+func (d *detector) resolveCapacity(meta *datalayer.EndpointMetadata, engine *attrenginecapacity.EngineCapacity) (requests, tokens int64, reqSource, tokSource flowcontrol.CapacitySource) {
 	var override *endpointOverride
 	if meta != nil && len(d.config.endpointOverrides) > 0 {
 		set := labels.Set(meta.Labels)
@@ -215,13 +241,6 @@ func (d *detector) capacityFor(meta *datalayer.EndpointMetadata, attrs datalayer
 				override = &d.config.endpointOverrides[i]
 				break
 			}
-		}
-	}
-
-	var engine *attrenginecapacity.EngineCapacity
-	if attrs != nil {
-		if val, ok := attrs.Get(d.engineCapacityDataKey); ok {
-			engine, _ = val.(*attrenginecapacity.EngineCapacity)
 		}
 	}
 
@@ -244,6 +263,50 @@ func (d *detector) capacityFor(meta *datalayer.EndpointMetadata, attrs datalayer
 		overrideTokens == nil && d.config.explicitMaxTokenConcurrency == nil,
 		requests, tokens)
 	return requests, tokens, reqSource, tokSource
+}
+
+// warnEngineLimit logs that Filter admits more requests to the endpoint than its engine accepts:
+// the ones it runs and the ones that can wait. It logs the first such engine, and another one only
+// when that engine accepts fewer. capacity is the endpoint's request capacity, and share the part of
+// it that each of the replicas enforces.
+func (d *detector) warnEngineLimit(meta *datalayer.EndpointMetadata, engine *attrenginecapacity.EngineCapacity, capacity, share int64, replicas int) {
+	if d.config.mode == modeTokens || meta == nil || engine.MaxNumSeqs == nil || engine.MaxQueuedRequests == nil {
+		return
+	}
+	if *engine.MaxNumSeqs < 0 || *engine.MaxQueuedRequests < 0 {
+		return
+	}
+	limit := burstLimit(share, d.config.headroom)
+	// A large share or headroom takes burstLimit past the range of int64, where the conversion of
+	// the float can turn negative.
+	if (share > 0 && limit <= 0) || limit > math.MaxInt64/int64(replicas) {
+		limit = math.MaxInt64
+	} else {
+		limit *= int64(replicas)
+	}
+	if limit-*engine.MaxNumSeqs <= *engine.MaxQueuedRequests {
+		return
+	}
+	// The engine accepts fewer requests than limit, so the sum cannot overflow.
+	recorded := *engine.MaxNumSeqs + *engine.MaxQueuedRequests + 1
+	for {
+		warned := d.warnedEngineLimit.Load()
+		if warned != 0 && warned <= recorded {
+			return
+		}
+		if d.warnedEngineLimit.CompareAndSwap(warned, recorded) {
+			break
+		}
+	}
+	d.logger.Info("Request limit is above the requests the engine accepts, so requests can go to an endpoint that rejects them; "+
+		"lower maxConcurrency or headroom, set endpointOverrides for this endpoint, or raise the engine's queue cap",
+		"endpoint", meta.ID.String(),
+		"requestLimit", limit,
+		"maxConcurrency", capacity,
+		"headroom", d.config.headroom,
+		"replicas", replicas,
+		"engineMaxNumSeqs", *engine.MaxNumSeqs,
+		"engineQueueCap", *engine.MaxQueuedRequests)
 }
 
 // warnConfigFallback logs one warning the first time a limit the active mode evaluates resolves
@@ -557,6 +620,9 @@ func (d *detector) Filter(
 			if e != nil {
 				filtered = append(filtered, e)
 			}
+		}
+		if len(filtered) > 0 {
+			metrics.RecordConcurrencyDetectorFilterFailOpen(d.typedName.Name)
 		}
 	}
 	return filtered

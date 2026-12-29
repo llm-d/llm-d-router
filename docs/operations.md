@@ -11,10 +11,17 @@ The EPP acts as the routing intelligence engine. Its resource usage scales prima
 ### Sizing Recommendations
 
 #### CPU Allocation
-- **Rule of Thumb**: Allocate **0.5 to 1.0 CPU cores per request/second** of expected throughput for large agentic workloads (approximately 100k input / 1k output tokens).
-- **Scaling Behavior**: CPU utilization scales linearly with the request rate, and increases with both the input prompt size and output token length.
-- **Prefix Matching Overhead**: Increasing the `maxPrefixTokensToMatch` parameter significantly increases EPP CPU utilization. At lower throughputs, a large prefix limit (such as 400,000 tokens / 6,250 blocks with effective `blockSizeTokens: 64`) can increase EPP CPU utilization by over 100% compared to a small limit (16,384 tokens / 256 blocks) due to the overhead of searching and matching prefix blocks.
-- **Idle CPU Scaling**: Idle CPU usage of the EPP container scales with the number of model-serving pods in the cluster due to continuous metric scraping. For example, in a cluster with 100 model-serving pods, the idle CPU usage of the EPP container grows to approximately **7.5 cores**.
+- **Rule of Thumb**: For large agentic workloads (approximately 100k input tokens), size CPU by request rate and output length. The suggested allocation is about twice the measured peak. The 1k figure was measured at 50 and 100 requests/second, and the others at 50 requests/second:
+
+  | Output Tokens | Measured Peak (Cores per Req/s) | Suggested Allocation (Cores per Req/s) |
+  | :--- | :--- | :--- |
+  | 1k | 0.08 | 0.15 |
+  | 5k | 0.30 | 0.6 |
+  | 10k | 0.45 | 0.9 |
+
+- **Scaling Behavior**: CPU utilization scales linearly with the request rate, and increases with both the input prompt size and output token length. Streamed response chunks pass through the EPP, so long outputs add CPU for the whole response.
+- **Prefix Matching Overhead**: `maxPrefixTokensToMatch` had little effect on peak CPU in the [reference benchmarks](#performance-reference-data). With 100k-token prompts, raising the limit from 4,096 to 32,768 or 100,000 tokens changed peak EPP CPU by 6% or less.
+- **Idle CPU Scaling**: Idle CPU usage of the EPP container scales with the number of model-serving pods in the cluster due to continuous metric scraping. With the default 50 ms `--refresh-metrics-interval` and simulated model servers, idle CPU was about **0.02 cores** with 5 pods, **0.1 cores** with 25 pods, and **0.4 cores** with 100 pods.
 
 #### Memory Allocation
 - **Base Memory**: EPP memory usage is relatively low and stable with small output token requests, but scales with the number of concurrent inflight requests.
@@ -27,16 +34,17 @@ The EPP acts as the routing intelligence engine. Its resource usage scales prima
   is authoritative. `defaultPriorityBand` sets both as a template for bands you do not list; budget
   for the sum of the per-band `maxBytes` limits of the priority levels your traffic actually uses,
   on top of the inflight-request sizing above. The global `flowControl.maxRequests` follows the same
-  live capacity when unset (unlimited when no capacity is reported), and `flowControl.maxBytes`
-  defaults to unlimited, so set a global `maxBytes` under the container memory limit: at the
-  per-band request default, a handful of bands clears the sizing guidance below before any band
-  cap engages. Lower
+  live capacity when unset (unlimited when no capacity is reported). The global `flowControl.maxBytes`
+  defaults to half of `--request-body-memory-limit`, the budget that queued request bodies stay
+  charged to, so flow control rejects at that limit, with a `Retry-After` hint, before the budget
+  turns new requests away at intake. Lower
   these limits (or set a shorter `defaultRequestTTL`) to trade queueing for earlier shedding. A
   `noEndpointRequestTTL` sized for a cold start holds bodies for that whole budget while the pool is
   empty, so the band caps, not the budget, become what bounds queue memory during a scale-from-zero.
 - **Sizing Guidelines**:
-  - For a request rate of 50 to 100 requests/second with 1k output tokens, EPP requires between **4 GiB and 6 GiB** of memory.
-  - For workloads with longer output lengths (such as 5k output tokens), memory usage can reach **20+ GiB** due to the accumulation of state for concurrent inflight requests.
+  - With 100k-token prompts, allow about **2.5 MiB per inflight request**. Peak EPP memory grew by about 2 to 2.5 MiB per inflight request with about 60 to 640 inflight requests, and by about 1.5 MiB with about 3,150.
+  - Estimate inflight requests as the request rate multiplied by the average response time. For example, 50 requests/second with a 60-second response time is about 3,000 inflight requests, or roughly **7.3 GiB** before headroom. A benchmark with about 3,150 inflight requests peaked at **4.79 GiB**.
+  - With a 1 ms inter-token latency, the simulated model servers finish a 1k-token response in about 1.8 seconds and a 10k-token response in about 13 seconds. Slower model servers keep more requests inflight and need more memory: at 50 requests/second with 5k output tokens, raising the inter-token latency from 1 ms to 12 ms raised peak EPP memory from 0.71 to 4.79 GiB.
 
 #### Scaling Modes (Active-Active vs. Active-Passive)
 The EPP's scaling behavior and effectiveness are highly dependent on the configured high availability (HA) mode (see [Section 4. High Availability (HA)](#4-high-availability-ha) for configuration details):
@@ -70,10 +78,12 @@ prefix state. Use leader election when one active EPP has sufficient capacity an
 the scheduling profile relies on local state that the syncer does not cover, such
 as flow-control queues.
 
-In the official charts, set `router.epp.crossReplica.enabled: true` and configure
-an external Redis address. This disables leader election, enables the Alpha
-`redis-syncer` plugin, and supports both `router.epp.replicas > 1` and
-`router.epp.autoscaling`. Redis **7.4 or newer** must be provisioned separately;
+In the official charts, set `router.epp.haMode: all-active` with
+`router.epp.crossReplica.enabled: true` and configure an external Redis address.
+The mode disables leader election, the key enables the Alpha `redis-syncer`
+plugin, and both `router.epp.replicas > 1` and `router.epp.autoscaling` are
+supported. `crossReplica.enabled` selects no mode: without one the render
+fails. Redis **7.4 or newer** must be provisioned separately;
 the chart does not deploy it. For values and Secret-based authentication, see
 [Active-active with Redis synchronization](../config/charts/README.md#active-active-with-redis-synchronization-alpha).
 
@@ -174,35 +184,44 @@ Operational takeaways:
 
 ### Performance Reference Data
 
-The following tables present empirical benchmark results for EPP running with llm-d-simulator simulating Qwen/Qwen3-8B.
+The following tables present empirical benchmark results for EPP running with llm-d-inference-sim simulating Qwen/Qwen3-8B. They are a baseline for `main` at commit [`e61feabb`](https://github.com/llm-d/llm-d-router/commit/e61feabb02b93397db092aef4b7d02971ad968b7).
+
+| Setting | Value |
+| :--- | :--- |
+| Topology | Standalone, Envoy in `sidecar` mode, 1 EPP replica |
+| EPP node | AWS `c7i.24xlarge` (96 vCPU), no CPU limits on the EPP or Envoy containers |
+| Envoy | `envoyproxy/envoy:distroless-v1.40.2`, `--concurrency 32` |
+| EPP plugins | `queue-scorer`, `kv-cache-utilization-scorer`, `approx-prefix-cache-producer`, `prefix-cache-scorer`, `no-hit-lru-scorer` |
+| EPP flags | `--v=1`, `--tracing=false`, default `--refresh-metrics-interval` (50 ms) |
+| Router values | [`optimized-baseline.yaml`](https://github.com/llm-d/llm-d-router/blob/e61feabb02b93397db092aef4b7d02971ad968b7/test/perf/config/router-configs/optimized-baseline.yaml) with `v: 1`, EPP requests of 64 CPU / 64 GiB with a 128 GiB memory limit, and `maxPrefixTokensToMatch` from the tables below |
+| Model servers | `llm-d-inference-sim:v1.1.0` from [`llm-d-sim-deployment.yaml`](https://github.com/llm-d/llm-d-router/blob/e61feabb02b93397db092aef4b7d02971ad968b7/test/perf/config/llm-d-sim-deployment.yaml) without the `vllm-render` container. Inter-token latency is 1 ms unless a table says otherwise, and prefill latency is 5 ms plus 4 us per token |
+| Load generator | `inference-perf:v0.6.0`, based on [`shared_prefix_100k-1k-10qps.yaml`](https://github.com/llm-d/llm-d-router/blob/e61feabb02b93397db092aef4b7d02971ad968b7/test/perf/config/shared_prefix_100k-1k-10qps.yaml): streaming completions at a constant rate for 300 seconds after a 15-second warm-up, with `ignore_eos: true` |
+| Prompts | 95k shared system tokens and 5k question tokens, 150 prefix groups with 5 prompts each |
+
+Each row is one run. Peak CPU and memory are the highest `kubectl top` readings, sampled every 10 seconds. All requests in these runs succeeded.
 
 #### Throughput and Prefix Block Sizing
-This table shows peak CPU and memory utilization for EPP under a 100k token workload (95k system prompt, 5k question prompt, and 1k output tokens) when using approximate prefix caching across 100 model-serving pods.
+This table shows peak CPU and memory utilization for EPP under a 100k token workload with 1k output tokens when using approximate prefix caching. The P50 column is the upper bound of the histogram bucket that contains the median.
 
-| Configuration | Request Rate (Req/s) | maxPrefixTokensToMatch | Peak CPU (Cores) | Peak Memory (GiB) | Scheduler P50 Latency (s) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| Small Prefix Match | 5.0 | 4096 | 1.19 | 0.26 | 0.00010 |
-| Large Prefix Match | 5.0 | 100000 | 3.82 | 0.65 | 0.00010 |
-| Small Prefix Match | 98.7 | 4096 | 35.17 | 2.46 | 0.00014 |
-| Large Prefix Match | 98.8 | 100000 | 46.50 | 3.41 | 0.00020 |
-
-Configuration used: [#1287](https://github.com/llm-d/llm-d-router/issues/1287#issuecomment-4666058475).
-These were run against 0.9.0 EPP container image.
+| Configuration | Model-Serving Pods | Request Rate (Req/s) | maxPrefixTokensToMatch | Peak CPU (Cores) | Peak Memory (GiB) | Scheduler P50 Latency (s) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Small Prefix Match | 5 | 5 | 4096 | 0.44 | 0.11 | 0.0001 |
+| Large Prefix Match | 5 | 5 | 100000 | 0.44 | 0.12 | 0.0001 |
+| Small Prefix Match | 100 | 100 | 4096 | 7.89 | 0.43 | 0.0002 |
+| Large Prefix Match | 100 | 100 | 100000 | 7.48 | 0.41 | 0.0002 |
 
 #### Output Length and Prefix Matching Complexity
-This table shows EPP peak resource usage at a constant request rate of 50 requests/second with a 100k input token workload, varying the output token length and the `maxPrefixTokensToMatch` configuration.
+This table shows EPP peak resource usage at a constant request rate of 50 requests/second across 50 model-serving pods with a 100k input token workload, varying the output token length, the inter-token latency of the model servers, and the `maxPrefixTokensToMatch` configuration. The 12 ms run held about 3,150 inflight requests.
 
-| Input Tokens | Output Tokens | maxPrefixTokensToMatch | Peak CPU (Cores) | Peak Memory (GiB) |
-| :--- | :--- | :--- | :--- | :--- |
-| 100k | 500 | 4096 | 15.13 | 2.27 |
-| 100k | 500 | 32768 | 17.14 | 3.76 |
-| 100k | 1000 | 4096 | 17.51 | 3.66 |
-| 100k | 1000 | 32768 | 20.28 | 5.23 |
-| 100k | 5000 | 16384 | 30.95 | 12.54 |
-| 100k | 10000 | 8192 | 32.53 | 12.54 |
-
-Configuration used: [#1287](https://github.com/llm-d/llm-d-router/issues/1287#issuecomment-4619775397)
-These were run against 0.9.0 EPP container image.
+| Input Tokens | Output Tokens | Inter-Token Latency (ms) | maxPrefixTokensToMatch | Peak CPU (Cores) | Peak Memory (GiB) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 100k | 500 | 1 | 4096 | 2.88 | 0.21 |
+| 100k | 500 | 1 | 32768 | 2.76 | 0.19 |
+| 100k | 1000 | 1 | 4096 | 3.70 | 0.24 |
+| 100k | 1000 | 1 | 32768 | 3.72 | 0.25 |
+| 100k | 5000 | 1 | 16384 | 14.96 | 0.71 |
+| 100k | 5000 | 12 | 16384 | 13.99 | 4.79 |
+| 100k | 10000 | 1 | 8192 | 22.29 | 1.24 |
 
 ---
 
@@ -222,24 +241,28 @@ Sizing each Envoy proxy container depends primarily on the request throughput ha
 ### Sizing Recommendations
 
 #### CPU Allocation
-- **Scaling Behavior**: Envoy's CPU usage scales linearly with the total throughput (requests/second).
+- **Scaling Behavior**: Envoy's CPU usage scales with the number of output tokens streamed per second. With 100k-token prompts and about one token per streamed chunk, peak usage was about **0.05 to 0.065 cores per 1,000 output tokens/second**.
 - **Sizing Guidelines**:
-  - For lower throughput (e.g., < 10 requests/second), **1.2 to 2.0 CPU cores** is sufficient.
-  - For higher throughput of large contexts (e.g., 100 requests/second with 100k/1k tokens), allocate at least **8 CPU cores** (peak usage observed at **7.27 cores**).
-  - For very high throughput of smaller contexts (e.g., 892 requests/second with 10k/1k tokens), allocate at least **10 CPU cores** (peak usage observed at **8.78 cores**).
+  - For lower throughput (e.g., 10 requests/second or less with 100k/1k tokens), **1 to 2 CPU cores** is sufficient (peak usage observed at **0.51 cores**).
+  - For higher throughput of large contexts (e.g., 100 requests/second with 100k/1k tokens), allocate at least **8 CPU cores** (peak usage observed at **5.15 cores**).
+  - For long outputs (e.g., 50 requests/second with 100k/10k tokens), allocate at least **32 CPU cores** across the Envoy replicas (peak usage observed at **22.78 cores**).
+- **Worker Threads**: The standalone chart starts Envoy with `--concurrency 8`, which limits request processing to about 8 cores. To use more in one container, set a higher `--concurrency` in `router.proxy.args`. This setting replaces the full argument list, so include the other default arguments.
 
 #### Memory Allocation
-- **Sizing Guidelines**: Envoy's memory footprint remains extremely stable and is primarily influenced by the number of concurrent active connections and buffer sizes. Allocate at least **2 GiB of memory** (peak memory usage is stable between **1.3 and 1.4 GiB** across all tested throughputs and context lengths).
+- **Sizing Guidelines**: Envoy's memory footprint is primarily influenced by the number of concurrent active connections and buffer sizes. Allocate at least **2 GiB of memory**. In the 100k-token runs, peak usage was **0.2 GiB or less** with a 1 ms inter-token latency and **0.41 GiB** with about 3,150 inflight requests.
 
 ### Performance Reference Data
 
-The following table presents empirical benchmark results for the Envoy proxy container in Standalone Mode under different workloads:
+The following table presents empirical benchmark results for the Envoy proxy container in Standalone Mode under different workloads. The rows come from the same runs as the [EPP tables](#performance-reference-data), plus one run at 10 requests/second. Where two runs differ only in `maxPrefixTokensToMatch`, the row shows the higher value.
 
-| Input Tokens | Output Tokens | Throughput (Req/s) | Peak CPU (Cores) | Peak Memory (GiB) |
-| :--- | :--- | :--- | :--- | :--- |
-| 100k | 1k | 10.0 | 1.20 | 1.30 |
-| 100k | 1k | 100.0 | 7.27 | < 1.40 |
-| 10k | 1k | 892.0 | 8.78 | 1.40 |
+| Input Tokens | Output Tokens | Inter-Token Latency (ms) | Throughput (Req/s) | Peak CPU (Cores) | Peak Memory (GiB) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 100k | 1k | 1 | 10 | 0.51 | 0.10 |
+| 100k | 1k | 1 | 50 | 2.54 | 0.12 |
+| 100k | 1k | 1 | 100 | 5.15 | 0.17 |
+| 100k | 5k | 1 | 50 | 13.97 | 0.15 |
+| 100k | 5k | 12 | 50 | 16.00 | 0.41 |
+| 100k | 10k | 1 | 50 | 22.78 | 0.19 |
 
 ---
 
@@ -255,10 +278,10 @@ router:
   epp:
     resources:
       requests:
-        cpu: "32"
-        memory: "64Gi"
+        cpu: "8"
+        memory: "8Gi"
       limits:
-        memory: "128Gi"
+        memory: "16Gi"
 
   # Envoy Proxy Container Resources
   proxy:
@@ -297,10 +320,11 @@ When running multiple EPP replicas, plugins differ in whether and how they share
 | Component or Plugin | State Scope | Sync Mechanism and Notes |
 | :--- | :--- | :--- |
 | `approx-prefix-cache-producer` | Synced (when enabled) | Uses `dataLayer.crossReplica` (`redis-syncer` or `p2p-syncer`) when `syncCrossReplicaState` is `true` (default). Publishes a capped recent window of prompt block hashes per decode endpoint. Both `redis-syncer` and `p2p-syncer` implement `CrossReplicaPeerReader` (`PeerSnapshot`) and import peer windows off the request path; `redis-syncer` also honors `crossReplicaStateTTL` for in-place container restarts. |
+| `core-metrics-extractor` | Synced (when enabled) | Uses `dataLayer.crossReplica` when `syncCrossReplicaState` is `true` (default `false`). Publishes the last scrape of each endpoint; for each metric, the other replicas keep the later of that and their own. With `dataLayer.discovery.peers`, one replica scrapes each endpoint, and another takes over when its scrapes stop arriving ([details](../pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md#one-scrape-per-endpoint)). Replicas with different engine configs ignore each other's scrapes. |
 | `inflight-load-producer` | Synced (when enabled) | Uses `dataLayer.crossReplica` when `syncCrossReplicaState` is `true` (default). Shares per-endpoint in-flight request and token counts read by `active-request-scorer`, `token-load-scorer`, `utilization-detector` scrape-lag compensation, and `concurrency-detector`. |
-| `multicluster-rendezvous-filter` | Synced (when enabled) | Uses `dataLayer.crossReplica` when configured to share moved-conversation entries per cluster across active-active hub replicas (off-path import with `redis-syncer` and `p2p-syncer` via `CrossReplicaPeerReader`; request-path merge only for syncers without peer snapshots). Without a syncer, moved entries stay per replica; run one replica or active-passive mode. |
+| `multicluster-rendezvous-filter` | Synced (when enabled) | Uses `dataLayer.crossReplica` when configured to share moved-conversation entries per cluster across active-active hub replicas (off-path import with `redis-syncer` via `CrossReplicaPeerReader`; request-path merge only for syncers without peer snapshots). Hubs discover clusters with `multicluster-file-discovery`, which runs no peer discovery, so the EPP rejects `p2p-syncer` there at startup. Without a syncer, moved entries stay per replica; run one replica or active-passive mode. |
 | `disaggregatedset-rollout-screener` | Coordinated via `GetOrSet` | Uses `CrossReplicaSyncer.GetOrSet` for atomic per-request revision decisions across replicas (required for parallel E/P/D). Requires `redis-syncer`; fails startup with `p2p-syncer` unless `revisionGating.disableCoordination: true` (for sequential P/D), `revisionGating.localCoordination: true` (when one process handles every request of a logical request), or `revisionGating.mode: disabled` on decode. |
-| `flowControl.crossReplica` (`peer-demand-holdback-policy`, `concurrency-detector`, pool-wide gauges) | Partially synced | Publishes per-priority-band queued requests, bytes, and dispatching counts via a `CrossReplicaSyncer`. `peer-demand-holdback-policy` gates lower priority bands while any peer has higher-priority demand, `concurrency-detector` counts peer dispatching requests as reservations, and each replica exports summed `llm_d_epp_flow_control_replicas_*` gauges. Queues, per-replica queue capacity limits, and intra-band fairness accounting remain per replica. |
+| `flowControl.crossReplica` (`peer-demand-holdback-policy`, `concurrency-detector`, `utilization-detector`, pool-wide gauges) | Partially synced | Publishes per-priority-band queued requests, bytes, and dispatching counts via a `CrossReplicaSyncer`. The Helm charts configure it when `router.epp.crossReplica.enabled` and the `flowControl` feature gate are both enabled. `peer-demand-holdback-policy` gates lower priority bands while any peer has higher-priority demand, `concurrency-detector` and `utilization-detector` count peer dispatching requests as reservations, and each replica exports summed `llm_d_epp_flow_control_replicas_*` gauges. Queues, per-replica queue capacity limits, and intra-band fairness accounting remain per replica. |
 | `precise-prefix-cache-producer` | Independent per replica (optional shared Redis index) | Each replica runs its own ZMQ KV-event subscribers; it does not use `dataLayer.crossReplica`. Can share the KV-block index across replicas via `indexerConfig.kvBlockIndexConfig.redisConfig`. Speculative hints (`speculativeIndexing: true`) remain local to each replica. |
 | Stateless and model-server-metric plugins (`random-picker`, `session-affinity-filter` and `session-affinity-scorer` with `strategy: encoded_endpoint_header`, `endpoint-attribute-scorer` on model-server metrics, `queue-scorer`, `kv-cache-utilization-scorer`, `lora-affinity-scorer`) | Stateless or scraped from model servers | Safe in active-active mode without a cross-replica syncer because routing decisions rely on request headers or model-server `/metrics` scraped independently by `metrics-data-source`. |
 | `predicted-latency-producer` | Local SLO state (optional shared predictor service) | Keeps per-endpoint running-request and TPOT SLO state locally in each EPP replica. With `router.latencyPredictor.mode: service`, all EPP replicas share one training Deployment and shared prediction servers over their Services; in the default `sidecar` mode, training and prediction servers run per EPP pod. |
@@ -316,6 +340,7 @@ When running multiple EPP replicas, plugins differ in whether and how they share
 | `thunder-agent` | Local only | Tracks per-pod agentic session bindings and KV-cache token footprints (including idle sessions) in process memory. |
 | `endpoint-health-filter` | Local only | Tracks per-endpoint poll failure counts, response failure counts, stall timers, and ejection windows in process memory. |
 | `retry-avoidance-filter` | Local only | A retry avoids a failed endpoint only on the replica that recorded the failure. |
+| `load-snapshot-source` | Local only | Maintains per-endpoint ZMQ `LoadSnapshot` subscribers and latest atomic snapshots in process memory. |
 
 ### Disambiguation: Redis Roles and P2P Terminology
 
@@ -342,8 +367,8 @@ Which port the proxy probes depends on the deployment topology:
 
 | Topology | Probed Port | Drain and Failure Behavior |
 | :--- | :--- | :--- |
-| Standalone Envoy `sidecar` mode, standalone Envoy `service` mode with `priorityRouting`, standalone Envoy `service` mode with `all-active` (headless discovery Service), and GKE Gateway mode (including GKE Preferred Backends) | `9003` | Probes detect SIGTERM drain via `NOT_SERVING` within `healthCheckInterval` x `healthCheckUnhealthyThreshold` (`5s` x `2` = `10s` by default in standalone Envoy). In all-active service mode, Envoy also sets `dns_refresh_rate` (`router.proxy.dnsRefreshRate`, default `1s`) and `ignore_health_on_host_removal: true` so terminating pods leave rotation at the first DNS refresh after leaving the headless Service. |
-| Standalone Envoy `service` mode without `priorityRouting` and without `all-active` (single-EPP or leader-elected ClusterIP Service) | `9002` | The EPP ClusterIP Service exposes only port `9002` (and `9090` for metrics). Kubernetes readiness stops new connections to a draining pod, but Envoy keeps its existing HTTP/2 connection until EPP exits. |
+| Standalone Envoy `sidecar` mode, standalone Envoy `service` mode under `haMode: priority-routing`, standalone Envoy `service` mode under `haMode: all-active` (headless discovery Service), and GKE Gateway mode (including GKE Preferred Backends) | `9003` | Probes detect SIGTERM drain via `NOT_SERVING` within `healthCheckInterval` x `healthCheckUnhealthyThreshold` (`5s` x `2` = `10s` by default in standalone Envoy). In all-active service mode, Envoy also sets `dns_refresh_rate` (`router.proxy.dnsRefreshRate`, default `1s`) and `ignore_health_on_host_removal: true` so terminating pods leave rotation at the first DNS refresh after leaving the headless Service. |
+| Standalone Envoy `service` mode under `haMode: none` or `leader-elected` (single-EPP or leader-elected ClusterIP Service) | `9002` | The EPP ClusterIP Service exposes only port `9002` (and `9090` for metrics). Kubernetes readiness stops new connections to a draining pod, but Envoy keeps its existing HTTP/2 connection until EPP exits. |
 
 ### Active-Active Mode
 
@@ -421,9 +446,14 @@ See [Scaling Modes (Active-Active vs. Active-Passive)](#scaling-modes-active-act
 
 ### Priority Routing (Standalone Service Mode)
 
-Priority Routing is the recommended Active-Passive configuration in standalone service mode (`router.proxy.mode: service`). When priority routing is enabled (`router.proxy.priorityRouting.enabled: true`), the router suppresses leader election so all EPP replicas stay warm and synced, and uses [Envoy Priority Routing](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/priority) to organize EPP endpoints into distinct priority tiers:
+Priority Routing is the recommended Active-Passive configuration in standalone service mode (`router.proxy.mode: service`). Under `router.epp.haMode: priority-routing`, the router suppresses leader election so all EPP replicas stay warm and synced, and uses [Envoy Priority Routing](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/priority) to organize EPP endpoints into distinct priority tiers:
 * **Priority 0 (Primary / Active)**: Handles 100% of steady-state scheduling traffic.
 * **Priority 1 (Standby / Passive)**: Warm standby pods ready to accept failover traffic upon primary pod failure.
+
+The mode is rendered by the `llm-d-router-standalone` chart only, and requires
+`router.proxy.mode: service` with `router.proxy.proxyType: envoy`. The per-standby Services and the
+priority tiers that reach them are rendered only in the Envoy proxy config, so any other chart or
+proxy type fails the render.
 
 #### Architecture and Failover Mechanics
 
@@ -434,16 +464,17 @@ Priority Routing is the recommended Active-Passive configuration in standalone s
    Envoy tracks outlier state by standby Service address, so a replacement can inherit an ejection. By default, successful active health checks can [end the ejection early](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/upstream/outlier) once the host meets `healthCheckHealthyThreshold`.
 
 4. **Graceful Pod Termination**: EPP pods include a native `lifecycle.preStop.sleep` hook (5 seconds) during planned deletion or rollout on Kubernetes 1.30+ with `PodLifecycleSleepAction` enabled. EPP starts draining at SIGTERM: its gRPC health port reports `NOT_SERVING` while ext_proc keeps serving for `--drain-timeout`. That drain window is what Envoy uses to detect the drain and move new streams to standby endpoints, which takes up to `healthCheckInterval` x `healthCheckUnhealthyThreshold` (10s by default). Wherever Envoy health-checks the gRPC health port, the chart sets `--drain-timeout=45s` unless `router.epp.flags.drain-timeout` is set; raise it if you raise those health check values. In all-active service mode a terminating pod also leaves the headless discovery Service, and Envoy removes it at the first DNS refresh (1s) that no longer returns it, without waiting for those health checks.
-5. **Rolling updates and failback**: With `podManagementPolicy: Parallel`, the [Kubernetes 1.31 controller](https://github.com/kubernetes/kubernetes/blob/v1.31.12/pkg/controller/statefulset/stateful_set_control.go#L621-L650) can replace the primary as soon as the standby is Ready, before it counts as available under `router.epp.minReadySeconds`. The standby Service keeps its address, so an endpoint change does not trigger an immediate Envoy probe. With traffic, Envoy schedules the next probe `healthCheckInterval` (5s by default) after a failed check completes. The five-second `preStop` sleep may end before the Service update and health check reach every proxy. If Envoy has no healthy EPP and `router.proxy.failOpen` is false, panic mode can send requests to a draining primary until the standby becomes healthy in Envoy.
+5. **Rolling updates and failback**: With `podManagementPolicy: Parallel`, the [Kubernetes 1.31 controller](https://github.com/kubernetes/kubernetes/blob/v1.31.12/pkg/controller/statefulset/stateful_set_control.go#L621-L650) can replace the primary as soon as the standby is Ready, before it counts as available under `router.epp.minReadySeconds`. The standby Service keeps its address, so an endpoint change does not trigger an immediate Envoy probe. Set `router.proxy.healthCheckUnhealthyInterval` to `"1s"` to retry failed probes sooner while keeping the default `5s` interval for healthy endpoints. The five-second `preStop` sleep may end before the Service update and health check reach every proxy. If Envoy has no healthy EPP and `router.proxy.failOpen` is false, panic mode can send requests to a draining primary until the standby becomes healthy in Envoy.
 
 #### Helm Configuration
 
 ```yaml
 router:
+  epp:
+    haMode: priority-routing
   proxy:
     mode: service
     priorityRouting:
-      enabled: true
       primaryReplicas: 1
       standbyReplicas: 1
 ```
@@ -451,7 +482,8 @@ router:
 | Parameter | Default | Description |
 |---|---|---|
 | `router.proxy.mode` | `sidecar` | Must be set to `service` to enable Priority Routing. |
-| `router.proxy.priorityRouting.enabled` | `false` | Enable Envoy Priority Routing for the `ext_proc` cluster. |
+| `router.proxy.proxyType` | `envoy` | Must stay `envoy`; Agentgateway renders no per-standby Services. |
+| `router.epp.haMode` | `none` | Must be set to `priority-routing` to enable Envoy Priority Routing for the `ext_proc` cluster. |
 | `router.proxy.priorityRouting.primaryReplicas` | `1` | Number of active EPP pod ordinals in Priority 0. |
 | `router.proxy.priorityRouting.standbyReplicas` | `1` | Number of warm standby EPP pod ordinals in Priority 1. |
 | `router.proxy.priorityRouting.healthyPanicThreshold` | `10.0` | Threshold percentage to prevent panic routing during primary ejection. |
@@ -462,11 +494,18 @@ router:
 | `router.proxy.healthCheckUnhealthyThreshold` | `2` | Number of failed probes before marking an endpoint unhealthy. |
 | `router.proxy.healthCheckHealthyThreshold` | `1` | Number of passing probes required before admitting recreated pods. |
 | `router.proxy.healthCheckNoTrafficInterval` | `1s` | Probe interval while the `ext_proc` cluster has not carried traffic, such as after an EPP pod starts. Empty uses `healthCheckInterval`. |
+| `router.proxy.healthCheckUnhealthyInterval` | `""` | Probe interval for unhealthy EPP endpoints after the `ext_proc` cluster has carried traffic. Empty uses `healthCheckInterval`. |
 | `router.epp.terminationGracePeriodSeconds` | `130` | Grace period (seconds) before SIGKILL on pod teardown. |
 
 ### GKE Preferred Backends (Gateway Mode)
 
-In GKE Gateway mode (`llm-d-router-gateway`), `provider.gke.preferredBackends.enabled: true` is the recommended Active-Passive configuration. It deploys EPP as a `StatefulSet` (with leader election disabled so all replicas stay warm) and creates per-ordinal `ClusterIP` Services with zonal NEGs (`cloud.google.com/neg`), `GCPBackendPolicy`, and `HealthCheckPolicy` resources.
+In GKE Gateway mode (`llm-d-router-gateway`), `router.epp.haMode: gke-preferred-backends` is the recommended Active-Passive configuration. It deploys EPP as a `StatefulSet` (with leader election disabled so all replicas stay warm) and creates per-ordinal `ClusterIP` Services with zonal NEGs (`cloud.google.com/neg`), `GCPBackendPolicy`, and `HealthCheckPolicy` resources.
+
+The mode is rendered by the `llm-d-router-gateway` chart only, and requires `provider.name: gke`. The
+`GCPBackendPolicy` and `HealthCheckPolicy` that carry `backendPreference` render only for that
+provider, so any other chart or provider fails the render. For a hot standby outside GKE, use
+[Priority Routing](#priority-routing-standalone-service-mode) in the standalone chart; it is a
+different failover mechanism, built on Envoy priority tiers rather than on backend preference.
 
 #### Architecture and Failover Mechanics
 
@@ -477,11 +516,13 @@ In GKE Gateway mode (`llm-d-router-gateway`), `provider.gke.preferredBackends.en
 #### Helm Configuration
 
 ```yaml
+router:
+  epp:
+    haMode: gke-preferred-backends
 provider:
   name: gke
   gke:
     preferredBackends:
-      enabled: true
       preferredReplicas: 1
       defaultReplicas: 1
       balancingMode: RATE
@@ -492,20 +533,50 @@ provider:
 | Parameter | Default | Description |
 |---|---|---|
 | `provider.name` | `none` | Must be set to `gke` to enable GKE Gateway resources. |
-| `provider.gke.preferredBackends.enabled` | `false` | Enable Preferred Backends high availability routing for GKE. |
+| `router.epp.haMode` | `none` | Must be set to `gke-preferred-backends` to enable Preferred Backends high availability routing. |
 | `provider.gke.preferredBackends.preferredReplicas` | `1` | Replica count for primary active pod ordinals pinned to the `PREFERRED` tier. |
 | `provider.gke.preferredBackends.defaultReplicas` | `1` | Replica count for warm standby pod ordinals pinned to the `DEFAULT` tier. |
 | `provider.gke.preferredBackends.balancingMode` | `RATE` | Load balancing calculation mode (`RATE`, `UTILIZATION`, or `CONNECTION`). |
 | `provider.gke.preferredBackends.maxRatePerEndpoint` | `100` | Maximum requests per second per primary pod instance before spilling over to standby tiers. |
 | `provider.gke.preferredBackends.capacityScalerPercent` | `100` | Effective capacity ceiling percentage (`0` to `100`) before spillover. |
 
+### Upgrading a StatefulSet Mode
+
+`priority-routing` and `gke-preferred-backends` render the EPP as a StatefulSet whose pod ordinals
+carry the tiering. Ordinals `0` through `primaryReplicas - 1` are the primaries, and the standbys
+start at `primaryReplicas`: a 2+2 StatefulSet puts primaries on ordinals 0 and 1 and standbys on 2
+and 3. The chart sets no `updateStrategy`, so a `helm upgrade` that changes the pod template takes
+the Kubernetes default, `RollingUpdate` with `partition: 0`: pods are replaced one at a time in
+descending ordinal order, each new pod reaching Ready before the next is terminated.
+`podManagementPolicy: Parallel` applies to scaling and to the initial creation of the StatefulSet, not
+to this sequence.
+
+Standbys are therefore replaced before the primaries, which keeps a primary serving for most of the
+upgrade.
+
+While the last standby is being replaced, the deployment has no warm standby. A primary failure in that
+window does not get the sub-second switchover the mode is sized for; it falls back to
+`router.proxy.failOpen` or `router.inferencePool.failureMode: FailOpen`, which routes to model servers
+without EPP scheduling until a replica is Ready again.
+
+When a primary is then replaced, traffic moves to a standby whose scheduling state started empty.
+Set `router.epp.crossReplica.enabled: true` to keep in-flight load and a capped recent prefix-cache
+window replicated, so the standby takes over warm. Without it the cutover is cold, and prefix-cache
+affinity rebuilds from the first requests the standby serves.
+
+To hold the primary back and cut over deliberately, patch
+`spec.updateStrategy.rollingUpdate.partition` on the StatefulSet above the primary ordinal before the
+upgrade and lower it afterwards. The chart renders no `updateStrategy`, and
+`router.epp.minReadySeconds` defaults to 10 seconds under `priority-routing` and is unset under
+`gke-preferred-backends`. Rendering an `updateStrategy` from values is tracked separately.
+
 ### Leader Election and Fail-Open
 
-In multi-replica deployments without priority routing or GKE preferred backends, the router coordinates active-passive replicas using Kubernetes lease-based leader election.
+Under `router.epp.haMode: leader-elected`, the router coordinates active-passive replicas using Kubernetes lease-based leader election.
 
 #### Architecture and Failover Mechanics
 
-- **Leader Coordination**: EPP replicas contend for a `coordination.k8s.io/Lease`. Helm enables leader election for fixed `router.epp.replicas > 1` unless explicitly disabled, `router.epp.haMode: all-active` or cross-replica synchronization is selected, or priority routing or GKE preferred backends is enabled. The elected leader responds to active gRPC extension requests on Port 9002, while standby replicas do not serve external processing traffic until acquiring the lease. See [Active-Active Mode](#active-active-mode) to disable leader election for concurrent active-active replicas.
+- **Leader Coordination**: EPP replicas contend for a `coordination.k8s.io/Lease`. Only `router.epp.haMode: leader-elected` enables leader election; no replica count, proxy mode or cross-replica setting turns it on.
 - **Fail-Open Behavior (Gateway vs. Standalone)**:
   - **Gateway Mode (`llm-d-router-gateway`)**: With `router.inferencePool.failureMode: FailOpen` (the default), the Gateway bypasses an unreachable EPP during a leader transition and routes requests directly to healthy model-server backends in the `InferencePool` to preserve request availability.
   - **Standalone Mode (`llm-d-router-standalone`)**: With `router.proxy.failOpen: true` (the default) and `proxyType: envoy`, the chart sets `failure_mode_allow: true` on Envoy's `ext_proc` filter and adds a fallback route. Requests that EPP schedules carry the `x-gateway-destination-endpoint` header and go to `original_destination_cluster`; requests that pass the filter because EPP is unreachable carry no header and go to the `inference_pool_fallback` cluster, which load-balances (`LEAST_REQUEST`) across the ready pods of a headless Service (`<release>-epp-model-servers`) selecting `router.modelServers.matchLabels` on the first `router.modelServers.targetPorts` entry. Envoy removes any client-supplied `x-gateway-destination-endpoint` header before routing, so only EPP picks the endpoint. With fail-open the `ext_proc` cluster never enters panic mode: Envoy fails open with the full request body only once its active health checks mark every EPP host unhealthy (up to `router.proxy.healthCheckInterval` × `router.proxy.healthCheckUnhealthyThreshold`, 10s by default). Until then, a request whose `ext_proc` stream fails after Envoy sent it the body fails with `500` rather than reaching a model server without its body. Agentgateway has no fail-open setting and rejects requests while EPP is unreachable.
@@ -516,9 +587,8 @@ In multi-replica deployments without priority routing or GKE preferred backends,
 ```yaml
 router:
   epp:
+    haMode: leader-elected
     replicas: 2
-    flags:
-      ha-enable-leader-election: true
   inferencePool:
     failureMode: FailOpen
 ```
@@ -526,7 +596,7 @@ router:
 | Parameter | Default | Description |
 |---|---|---|
 | `router.epp.replicas` | `1` | Number of EPP replicas (1 active leader and `replicas - 1` standbys). |
-| `router.epp.flags.ha-enable-leader-election` | `true` (when `replicas > 1`) | Enable Kubernetes Lease leader election across EPP replicas. |
+| `router.epp.haMode` | `none` | Must be set to `leader-elected` to enable Kubernetes Lease leader election across EPP replicas. The chart sets `router.epp.flags.ha-enable-leader-election` from the mode, and rejects a value of the flag that contradicts it. |
 | `router.inferencePool.failureMode` | `FailOpen` | Gateway `InferencePool` failure policy when EPP is unreachable (`FailOpen` or `FailClose`). |
 | `router.proxy.failOpen` | `true` | Sets `failure_mode_allow` on the standalone Envoy `ext_proc` filter and routes requests EPP did not schedule to the model servers through the `inference_pool_fallback` cluster. |
 
@@ -534,7 +604,14 @@ router:
 
 The coordinator sets a 30s `TCP_USER_TIMEOUT` on Linux on the connections it accepts and on the connections it opens to the gateway and the render service, so it detects a peer that stops acknowledging data and cancels the request.
 
-The Envoy cluster that routes client requests to the coordinator is part of the deployment, not of the charts in this repository. Without TCP keepalive on that cluster, a coordinator that dies or becomes unreachable without closing its connections (node loss, network partition, or a force-killed pod whose connections are not reset) leaves the requests sent to it waiting until the route timeout or the client gives up. Set TCP keepalive and `TCP_USER_TIMEOUT` on that cluster:
+The proxy needs its own settings to detect a coordinator that becomes unreachable without closing the connection, for example during a network partition.
+
+- With `router.coordinator.enabled: true`, the **`llm-d-router-standalone`** chart renders the `coordinator` cluster in its built-in Envoy configuration. The cluster enables TCP keepalive with `keepalive_time: 30`, `keepalive_interval: 5` and `keepalive_probes: 3`. On Linux, if Envoy is waiting for a response and all three probes go unanswered, the connection closes after about 45s of inactivity.
+
+  The chart leaves `TCP_USER_TIMEOUT` unset. While request data remains unacknowledged, Linux skips keepalive probes and relies on TCP retransmission limits. Detecting a failure can then take minutes unless the request times out first.
+- The **`llm-d-router-gateway`** chart renders no Envoy configuration. Configure TCP keepalive and `TCP_USER_TIMEOUT` on the Gateway's connections to the coordinator if the Gateway implementation supports them.
+
+If you manage the Envoy configuration on Linux, set both options on the `coordinator` cluster. The Envoy configurations in `test/e2e/artifacts/environments/dev/coordinator-e2e-infra/` use these settings.
 
 ```yaml
 - name: coordinator
@@ -556,11 +633,11 @@ The Envoy cluster that routes client requests to the coordinator is part of the 
         state: STATE_PREBIND
 ```
 
-Keepalive detects a dead peer on a connection waiting for the response. `TCP_USER_TIMEOUT` closes a connection whose sent data stays unacknowledged for 30s. With `TCP_USER_TIMEOUT` set, Linux ignores the keepalive probe count and closes an idle connection at the first unanswered probe after the user timeout, about `keepalive_time` plus `keepalive_interval` (35s here). With these values, requests on a dead coordinator fail within about 30 to 50 seconds. A streamed response that was in progress on that coordinator is lost.
+In this example, `TCP_USER_TIMEOUT` closes the connection if sent data remains unacknowledged for 30s. While Envoy waits for a response, Linux uses this timeout in place of the keepalive probe count. If the first probe at 30s goes unanswered, Linux closes the connection one interval later, after about 35s of inactivity. A streamed response that was in progress on that coordinator is lost.
 
 `TCP_USER_TIMEOUT` also closes a connection whose peer advertises a zero receive window for longer than the timeout. Envoy closes the connection when the coordinator stops reading a request body for 30s, and the coordinator's own timeout closes it when Envoy stops reading a streamed response for 30s because the client reads slowly. The coordinator value is fixed at 30s; the Envoy value is the one to raise for clients that upload request bodies slowly.
 
-These settings do not detect a coordinator that stays reachable and acknowledges data but produces no response; requests to it wait for the route timeout. The coordinator clusters in `test/e2e/artifacts/environments/dev/coordinator-e2e-infra/` use the same settings.
+These settings do not detect a coordinator that stays reachable and acknowledges data but produces no response. Requests to it wait for the route timeout.
 
 ### Horizontal Pod Autoscaling (HPA)
 
@@ -568,8 +645,8 @@ EPP supports horizontal pod autoscaling through Kubernetes HorizontalPodAutoscal
 
 #### Operational Prerequisites and Constraints
 
-- **Active-Active Mode Required**: Autoscaling requires Active-Active EPP operation. Standby replicas in leader-elected setups remain `NotReady` by design, which blocks HPA stabilization. The chart enforces active-active mode when autoscaling is enabled and blocks explicit leader election (`--ha-enable-leader-election`).
-- **Incompatible with StatefulSet Topologies**: Priority routing and GKE preferred backends render EPP as a StatefulSet with fixed ordinal hostnames (`<name>-0`, `<name>-1`) for static Envoy routing. Autoscaling requires a standard Deployment managing a dynamically changing replica set in active-active mode. Enabling autoscaling alongside `router.proxy.priorityRouting.enabled: true` or GKE preferred backends fails chart validation.
+- **Active-Active Mode Required**: Autoscaling requires `router.epp.haMode: all-active`. Standby replicas under `leader-elected` remain `NotReady` by design, which blocks HPA stabilization. Every other mode rejects `router.epp.autoscaling.enabled: true`.
+- **Incompatible with StatefulSet Topologies**: `priority-routing` and `gke-preferred-backends` render EPP as a StatefulSet with fixed ordinal hostnames (`<name>-0`, `<name>-1`) for static Envoy routing. Autoscaling requires a standard Deployment managing a dynamically changing replica set, so both modes reject `router.epp.autoscaling.enabled: true`.
 - **RollingUpdate Strategy**: The deployment defaults to `RollingUpdate` strategy (`maxUnavailable: 0`, `maxSurge: 1`) under autoscaling to keep serving capacity during scale events. Setting `router.epp.deploymentStrategy` overrides this default.
 - **Fail-Open During Capacity Gaps**: The rollout strategy does not cover losing the only Ready EPP replica while new replicas are still starting. In `sidecar` mode the proxy shares the EPP pod, so fail-open cannot keep traffic flowing once that pod is gone. In Gateway mode, `router.inferencePool.failureMode: FailOpen` routes requests directly to healthy `InferencePool` backends, without EPP scoring, while no EPP replica is reachable. In standalone `service` mode with Envoy, `router.proxy.failOpen: true` routes requests directly to the model servers, without EPP scoring, through the `inference_pool_fallback` cluster; see [Leader Election and Fail-Open](#leader-election-and-fail-open) and [Standalone Proxy Autoscaling (Service Mode)](#standalone-proxy-autoscaling-service-mode). Fail-open applies only when EPP is unreachable, not when a draining EPP returns an error response.
 - **Replica Count Configuration**: When autoscaling is enabled, `router.epp.replicas` is ignored. Replica counts are controlled by `autoscaling.minReplicas` and `autoscaling.maxReplicas`.
@@ -585,6 +662,7 @@ EPP supports horizontal pod autoscaling through Kubernetes HorizontalPodAutoscal
 ```yaml
 router:
   epp:
+    haMode: all-active
     autoscaling:
       enabled: true
       minReplicas: 1
@@ -612,7 +690,7 @@ In standalone sidecar mode, the proxy container includes a five-second native `l
 
 The proxy pod defaults to a 70-second shutdown budget. On Kubernetes 1.30+, the default `preStop` hook waits 5 seconds for Service endpoint removal. That wait does not instruct Envoy to drain.
 
-In service mode with the built-in Envoy configuration, set `router.proxy.gracefulDrain.enabled: true` and use an Envoy image with `bash`, GNU `timeout`, `awk`, `sleep`, and `cat` (for example, `docker.io/envoyproxy/envoy:v1.40.2`). The hook asks Envoy to fail its health checks, retries the listener drain request through the loopback admin API, then waits for active inference requests within the same time budget. The hook leaves normal connection reuse unchanged. Set `router.proxy.terminationGracePeriodSeconds` to cover the longest requests you want to keep during a rollout, plus time for the hook and shutdown. This setting replaces the default sleep hook and cannot be used with a custom `router.proxy.lifecycle`.
+In service mode with the built-in Envoy configuration, set `router.proxy.gracefulDrain.enabled: true` and use an Envoy image with `bash`, GNU `timeout`, `awk`, `sleep`, and `cat` (for example, `docker.io/envoyproxy/envoy:v1.40.2`). The hook asks Envoy to fail its health checks, retries the listener drain request through the loopback admin API, then waits for active inference requests within the same time budget. With `router.coordinator.enabled: true`, it also waits for the active Coordinator calls on the gateway listener. The hook leaves normal connection reuse unchanged. Set `router.proxy.terminationGracePeriodSeconds` to cover the longest requests you want to keep during a rollout, plus time for the hook and shutdown. This setting replaces the default sleep hook and cannot be used with a custom `router.proxy.lifecycle`.
 
 ### Standalone Proxy Autoscaling (Service Mode)
 

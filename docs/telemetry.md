@@ -90,7 +90,9 @@ Custom llm-d router trace attributes.
 | `llm_d.epp.filter.candidate_endpoints` | `int` | The number of endpoints a filter received. | `LLMDEPPFilterCandidateEndpoints` |
 | `llm_d.epp.filter.decision` | `string` | The outcome a filter decided on. | `LLMDEPPFilterDecision` |
 | `llm_d.epp.filter.filtered_endpoints` | `int` | The number of endpoints a filter returned. | `LLMDEPPFilterFilteredEndpoints` |
+| `llm_d.epp.filter.non_sticky_ttft_ms` | `double` | The lowest estimated TTFT among the endpoints below the affinity threshold and below maxColdKVCacheUsage, or among all endpoints below the affinity threshold when none is below maxColdKVCacheUsage, in milliseconds. | `LLMDEPPFilterNonStickyTTFTMs` |
 | `llm_d.epp.filter.sticky_endpoints` | `int` | The number of endpoints meeting the affinity threshold. | `LLMDEPPFilterStickyEndpoints` |
+| `llm_d.epp.filter.sticky_ttft_ms` | `double` | The lowest estimated TTFT among the endpoints meeting the affinity threshold, in milliseconds. | `LLMDEPPFilterStickyTTFTMs` |
 | `llm_d.epp.filter.ttft_penalty_ms` | `double` | The TTFT penalty the load gate measured, in milliseconds. | `LLMDEPPFilterTTFTPenaltyMs` |
 | `llm_d.epp.pd.disaggregation_used` | `boolean` | Whether PD disaggregation was used. | `LLMDEPPPDDisaggregationUsed` |
 | `llm_d.epp.pd.prefill_pod_address` | `string` | Selected prefill pod address. | `LLMDEPPPDPrefillPodAddress` |
@@ -127,6 +129,7 @@ Custom llm-d router trace attributes.
 | `llm_d.kv_cache.block_hit_ratio` | `double` | KV cache block hit ratio. | `LLMDKVCacheBlockHitRatio` |
 | `llm_d.kv_cache.block_keys.count` | `int` | KV cache block keys count. | `LLMDKVCacheBlockKeysCount` |
 | `llm_d.kv_cache.blocks_found` | `int` | KV cache blocks found. | `LLMDKVCacheBlocksFound` |
+| `llm_d.kv_cache.events.apply_lag_seconds` | `double` | Seconds between the engine creating a KV event batch and the indexer applying it. | `LLMDKVCacheEventsApplyLagSeconds` |
 | `llm_d.kv_cache.events.event_count` | `int` | KV cache event batch count. | `LLMDKVCacheEventsEventCount` |
 | `llm_d.kv_cache.events.payload_size_bytes` | `int` | KV cache event payload size. | `LLMDKVCacheEventsPayloadSizeBytes` |
 | `llm_d.kv_cache.events.pod_id` | `string` | KV cache event pod ID. | `LLMDKVCacheEventsPodID` |
@@ -141,6 +144,8 @@ Custom llm-d router trace attributes.
 | `llm_d.kv_cache.index.evict.key_count` | `int` | KV cache index evicted keys count. | `LLMDKVCacheIndexEvictKeyCount` |
 | `llm_d.kv_cache.index.evict.key_type` | `string` | KV cache index evicted key type. | `LLMDKVCacheIndexEvictKeyType` |
 | `llm_d.kv_cache.index.evict.pod_entry_count` | `int` | KV cache index evicted pod entries count. | `LLMDKVCacheIndexEvictPodEntryCount` |
+| `llm_d.kv_cache.index.freshness.max_age_seconds` | `double` | Age in seconds of the newest applied KV event for the least recently updated candidate pod. | `LLMDKVCacheIndexFreshnessMaxAgeSeconds` |
+| `llm_d.kv_cache.index.freshness.top_pod_age_seconds` | `double` | Age in seconds of the newest applied KV event for the top-scoring pod. | `LLMDKVCacheIndexFreshnessTopPodAgeSeconds` |
 | `llm_d.kv_cache.index.lookup.block_count` | `int` | KV cache index lookup block count. | `LLMDKVCacheIndexLookupBlockCount` |
 | `llm_d.kv_cache.index.walk.key_count` | `int` | KV cache index walk key count. | `LLMDKVCacheIndexWalkKeyCount` |
 | `llm_d.kv_cache.index.walk.keys_present` | `int` | KV cache index walk keys present. | `LLMDKVCacheIndexWalkKeysPresent` |

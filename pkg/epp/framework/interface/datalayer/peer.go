@@ -54,15 +54,27 @@ type PeerStore interface {
 // Peers. MemoryPeerStore implements both.
 type PeerSource interface {
 	// Peers returns a snapshot of the current peer set, ordered by ID. Each
-	// call allocates and sorts a fresh snapshot, so a consumer should read it
-	// once per sync cycle, not on every Get. See PeerDiscovery.Ready for how
-	// complete the set is.
+	// call allocates a fresh snapshot, so a consumer should read it once per
+	// sync cycle, not on every Get. See PeerDiscovery.Ready for how complete
+	// the set is.
 	Peers() []PeerMetadata
+	// SelfID returns the ID under which peers discover this replica, or the
+	// zero value when the peer discovery does not report it. Peers never
+	// includes a non-zero SelfID.
+	SelfID() types.NamespacedName
+}
+
+// SelfIdentifier is optionally implemented by a PeerDiscovery that knows the
+// ID under which its peers discover this replica. Such a plugin never reports
+// that ID as a peer. The runtime returns it from PeerSource.SelfID.
+type SelfIdentifier interface {
+	SelfID() types.NamespacedName
 }
 
 // PeerConsumer is an optional interface for a CrossReplicaSyncer that needs the
 // discovered peer set, such as a peer-to-peer syncer with no external store. A
-// syncer backed by its own store, such as Redis, does not implement it.
+// syncer backed by its own store, such as Redis, does not implement it. A
+// ScrapeSharer gets the peer set in the same way.
 type PeerConsumer interface {
 	// SetPeerSource supplies the source of the live peer set. The runtime calls
 	// it once during startup, before serving begins, and only when peer

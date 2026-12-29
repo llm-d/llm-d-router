@@ -43,6 +43,11 @@ import (
 )
 
 func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
+	s.serveInference(w, r, nil)
+}
+
+func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback *sglangCallback) {
+	public := callback == nil
 	receivedAt := time.Now()
 	cw := newCountingResponseWriter(w)
 	route := inferenceRoute(r.URL.Path)
@@ -58,7 +63,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	// "requests being processed"; after JSON parse the label is swapped
 	// from "unknown" to the parsed model when they differ.
 	inflightModel := ""
-	coordmetrics.IncRequestRunning(inflightModel)
+	if public {
+		coordmetrics.IncRequestRunning(inflightModel)
+	}
+	recordRequestError := func(code string) {
+		if public {
+			coordmetrics.IncRequestErrorTotal(model, code)
+		}
+	}
 	// body is declared before the defer so RecordRequestSize can observe its
 	// final length even when an early validation branch returns. Read
 	// failures land here with the partial length; 413/invalid-JSON/null
@@ -71,16 +83,19 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	var viaLoopback bool
 	var logger logr.Logger
 	defer func() {
+		if !public {
+			return
+		}
 		r := recover()
 		if viaLoopback && r == http.ErrAbortHandler {
 			// ReverseProxy aborts a partial response without calling ErrorHandler.
 			logger.Error(http.ErrAbortHandler, "frontend response interrupted", "status", cw.status, "bytesWritten", cw.BytesWritten())
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeUpstreamTransport)
+			recordRequestError(coordmetrics.ErrorCodeUpstreamTransport)
 		} else if r != nil {
 			// A pipeline panic bypasses the err-branch call to IncRequestErrorTotal
 			// below; recovering here records the panic under error_code=internal
 			// and re-panics so chi Recoverer at the server edge still answers 500.
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
+			recordRequestError(coordmetrics.ErrorCodeInternal)
 		}
 		coordmetrics.IncRequestTotal(model)
 		coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
@@ -114,11 +129,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
-	clientRequestID := requestID
-	requestIDReplaced := !reqcommon.ValidRequestID(requestID)
-	if requestIDReplaced {
-		requestID = uuid.New().String()
+	client := joinedRequest(r.Context())
+	var requestID, clientRequestID string
+	var requestIDReplaced bool
+	if client != nil {
+		requestID = client.requestID
+	} else {
+		requestID = r.Header.Get(reqcommon.RequestIDHeaderKey)
+		clientRequestID = requestID
+		requestIDReplaced = !reqcommon.ValidRequestID(requestID)
+		if requestIDReplaced {
+			requestID = uuid.New().String()
+		}
 	}
 
 	reqLog := serverLog.WithValues(reqcommon.RequestIDHeaderKey, requestID)
@@ -133,19 +155,19 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	maxBytes := s.maxRequestBodySize * config.BytesPerMB
 	body, err = readRequestBody(r.Body, r.ContentLength, maxBytes)
 	if err != nil {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordRequestError(coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusBadRequest, reqcommon.ReadRequestBodyErrorMessage)
 		return
 	}
 	if int64(len(body)) > maxBytes {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordRequestError(coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusRequestEntityTooLarge, "request body too large")
 		return
 	}
 
 	parsed, err := decodeRequestBody(body)
 	if err != nil {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordRequestError(coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusBadRequest, "invalid JSON body")
 		return
 	}
@@ -162,7 +184,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 			if found := reqcommon.FindExternalTextFields(parsed); len(found) > 0 {
 				if s.bodyFieldsSanitizationPolicy == reqcommon.BodyFieldsSanitizationPolicyReject {
 					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
-					coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+					recordRequestError(coordmetrics.ErrorCodeBadRequest)
 					// Field names only: the values are client-controlled.
 					reqLog.V(logutil.DEFAULT).Info("rejected client-supplied fields", "route", route, "fields", found)
 					reject(http.StatusBadRequest, fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route))
@@ -184,7 +206,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		// OriginalBody must not keep the dropped fields either.
 		sanitizedBody, err := reqcommon.MarshalRequestBody(parsed)
 		if err != nil {
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
+			recordRequestError(coordmetrics.ErrorCodeInternal)
 			reject(http.StatusInternalServerError, "failed to sanitize request body")
 			return
 		}
@@ -195,11 +217,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	stream, err = reqcommon.StreamRequested(parsed)
 	if err != nil {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordRequestError(coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusBadRequest, err.Error())
 		return
 	}
-	if model != inflightModel {
+	if public && model != inflightModel {
 		coordmetrics.DecRequestRunning(inflightModel)
 		coordmetrics.IncRequestRunning(model)
 		inflightModel = model
@@ -214,16 +236,20 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		// or not; the rest is resolved upstream of it. err names a field from
 		// a fixed list, so echoing it reflects no client-controlled content.
 		if err := reqcommon.RejectStatefulResponsesFields(parsed); err != nil {
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+			recordRequestError(coordmetrics.ErrorCodeBadRequest)
 			reject(http.StatusBadRequest, err.Error())
 			return
 		}
 	}
 
-	headers := r.Header.Clone()
+	var headers http.Header
+	if client != nil {
+		headers = s.callbackHeaders(client, r.Header)
+	} else {
+		headers = r.Header.Clone()
+	}
 	pipeline.StripInternalHeaders(headers)
 	pipeline.StripHopByHopHeaders(headers)
-	headers.Del(reqcommon.RenderFingerprintHeaderKey)
 	// SGLang prefers this header over routed_dp_rank, so both use the same trust policy.
 	if s.bodyFieldsSanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
 		headers.Del(routing.DataParallelRankHeader)
@@ -243,10 +269,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		ParseDuration:    parseDuration,
 	}
 
+	defer reqCtx.ClosePrefillStream()
 	if apiType == reqcommon.APITypeVLLMGenerate && s.workerProtocol == config.WorkerProtocolGRPC {
 		converted, convErr := prepareVLLMGenerateFromHTTP(parsed, requestID)
 		if convErr != nil {
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+			recordRequestError(coordmetrics.ErrorCodeBadRequest)
 			reject(http.StatusBadRequest, convErr.Error())
 			return
 		}
@@ -279,33 +306,47 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		logger.V(logutil.DEFAULT).Info("dropped client-supplied fields", "route", route, "fields", droppedFields)
 	}
 
-	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
-
 	viaLoopback = s.frontendProxy != nil && textRoute && !steps.HasMediaParts(reqCtx)
+	received := []any{"path", r.URL.Path, "model", model, "stream", stream}
+	frontendRequestID := requestID
+	// The vLLM frontend sends no x-request-id on its callbacks, so they cannot be joined.
+	if viaLoopback && s.loopback.Engine == config.LoopbackEngineSGLang {
+		correlationID, release := s.forwarded.add(ctx, reqCtx)
+		defer release()
+		frontendRequestID = correlationID
+		received = append(received, "correlationID", correlationID)
+	}
+	logger.V(logutil.DEFAULT).Info("received request", received...)
+
 	if viaLoopback {
-		s.forwardToFrontend(ctx, r, reqCtx)
+		s.forwardToFrontend(ctx, r, reqCtx, frontendRequestID)
 		if cw.transportErr != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			logger.Error(cw.transportErr, "frontend request failed")
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeUpstreamTransport)
+			recordRequestError(coordmetrics.ErrorCodeUpstreamTransport)
 			rejectInference(logger, cw, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
 		} else if cw.status >= http.StatusBadRequest {
 			err := &pipeline.UpstreamError{Step: "frontend", StatusCode: cw.status}
 			logger.Error(err, "frontend request failed")
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+			recordRequestError(coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 		}
 		return
 	}
 
-	if err := s.pipeline.Execute(ctx, reqCtx); err != nil {
+	if callback != nil {
+		err = callback.execute(ctx, cw, reqCtx)
+	} else {
+		err = s.pipeline.Execute(ctx, reqCtx)
+	}
+	if err != nil {
 		if pipeline.IsClientCancellation(ctx, err) {
 			logger.V(logutil.VERBOSE).Info("pipeline aborted: client cancelled", "error", err)
 			return
 		}
 		logger.Error(err, "pipeline execution failed")
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+		recordRequestError(coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 		var streamed *pipeline.UpstreamStreamedError
 		var written *pipeline.ResponseWrittenError
 		if errors.As(err, &streamed) || errors.As(err, &written) {
@@ -405,9 +446,9 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 
 // classifyPipelineError maps a pipeline error to a client-facing status and
 // message. Invalid client input is 400. An upstream 4xx is forwarded with its
-// status and message (the request was the root cause). An upstream service
-// that no connection reached is 503. Any other upstream status, and every
-// other error, is a 502 gateway fault.
+// status and message (the request was the root cause). An upstream service that
+// cannot serve the request now (pipeline.ErrServiceUnavailable) is 503. Any other
+// upstream status, and every other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
 		return http.StatusBadRequest, reqcommon.WithRequestID("bad request", requestID)

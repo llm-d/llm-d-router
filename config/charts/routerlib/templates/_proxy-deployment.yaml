@@ -8,6 +8,11 @@
 {{- if not (kindIs "bool" $gracefulDrain) -}}
   {{- fail "router.proxy.gracefulDrain.enabled must be a boolean" -}}
 {{- end -}}
+{{- /* The listeners whose active requests the graceful drain waits for. */ -}}
+{{- $drainPorts := list "8081" -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
+  {{- $drainPorts = append $drainPorts (include "llm-d-router.coordinator.gatewayPort" .) -}}
+{{- end -}}
 {{- if $gracefulDrain -}}
   {{- if not (and $proxy.enabled $serviceMode (eq $proxyType "envoy") (eq (include "llm-d-router.isStandaloneChart" .) "true")) -}}
     {{- fail "router.proxy.gracefulDrain requires a standalone Envoy proxy in service mode" -}}
@@ -138,7 +143,7 @@ spec:
                       done
                       while true; do
                         if stats=$(admin GET "/stats?filter=downstream_rq_active"); then
-                          active=$(printf '%s\n' "$stats" | awk '$1 == "http.http-8081.downstream_rq_active:" && $2 ~ /^[0-9]+$/ {print $2}')
+                          active=$(printf '%s\n' "$stats" | awk '$1 ~ /^http\.http-({{ join "|" $drainPorts }})\.downstream_rq_active:$/ && $2 ~ /^[0-9]+$/ {sum += $2; n++} END {if (n == {{ len $drainPorts }}) print sum}')
                           [ "$active" != 0 ] || return 0
                         fi
                         sleep 1

@@ -67,12 +67,14 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -129,6 +131,8 @@ type responseBodyWork struct {
 type scopedResponseStreamingPlugin struct {
 	request         *fwksched.InferenceRequest
 	latencyObserver prometheus.Observer
+	// panicked is set once the plugin has panicked on this response.
+	panicked bool
 }
 
 // responseBodyQueue is a per-request async queue for processing response body plugin calls.
@@ -198,8 +202,15 @@ type Director struct {
 	responseBodyQueues sync.Map
 
 	// requestEvictor, when set, tracks dispatched requests for demand-driven in-flight eviction.
-	// See docs/flow-control-eviction.md.
 	requestEvictor *eviction.RequestEvictor
+
+	// spanKind is the kind of the request_orchestration span. Zero selects
+	// trace.SpanKindServer.
+	spanKind trace.SpanKind
+
+	// captureRecorder samples scheduling decisions for the scheduling capture
+	// endpoints; nil when they are disabled.
+	captureRecorder *capture.Recorder
 
 	// poolName is the inference_pool label on per-request metrics. It must match the name the
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
@@ -236,7 +247,11 @@ func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *RequestCon
 // It always returns the requestContext even in the error case, as the request context is used in error handling.
 func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (_ *RequestContext, err error) {
 	tracer := tracing.Tracer("llm-d-router/pkg/epp/requestcontrol")
-	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(trace.SpanKindServer))
+	spanKind := d.spanKind
+	if spanKind == trace.SpanKindUnspecified {
+		spanKind = trace.SpanKindServer
+	}
+	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(spanKind))
 	// An error while admitting (admission controller, candidate lookup, screeners, Admitter plugins)
 	// is the admission rejection. Later failures leave the decision as admitted.
 	admitting := false
@@ -268,10 +283,14 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// Remove untrusted client fields before model rewrite, token-producer, and
 	// PreRequest plugins (p2psource, forwardtokens, selectivekv) run so
 	// untrusted caller fields cannot steer tokenization or KV transfer.
-	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody); err != nil {
+	//
+	// Both checks verify a proof over the wire body and share its digest. The
+	// digest stays local, because the session drops RawBody before it ends.
+	bodyDigest := reqcommon.NewBodyDigest(reqCtx.Request.RawBody)
+	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody, bodyDigest); err != nil {
 		return reqCtx, err
 	}
-	d.sanitizeRoutingHeaders(ctx, reqCtx)
+	d.sanitizeRoutingHeaders(ctx, reqCtx, bodyDigest)
 
 	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
@@ -316,9 +335,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// Producers may hold per-request state between RequestHeader or Produce and
 	// PreRequest, where they normally release it. Release it here for every path
 	// that leaves HandleRequest before prepareRequest succeeds, including a
-	// RequestHeader error, a flow-control rejection, no endpoint candidates,
-	// screeners eliminating every candidate, an Admitter denial, a scheduler
-	// error, or a prepareRequest failure even after PreRequest plugins ran.
+	// RequestHeader error, a flow-control rejection, no endpoint candidates, a
+	// producer panic, screeners eliminating every candidate, an Admitter denial,
+	// a scheduler error, or a prepareRequest failure even after PreRequest
+	// plugins ran.
 	reachedPreRequest := false
 	defer func() {
 		if !reachedPreRequest {
@@ -457,10 +477,17 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	missingKeys := map[string]struct{}{}
 	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
 		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
+		var panicked *producerPanicError
+		if errors.As(err, &panicked) {
+			return reqCtx, panicked.err
+		}
+		// Don't fail the request if DataProducer plugins return an error.
 		logger.Error(err, "failed to prepare request handling data")
 	}
-	snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+	snapshotOfCandidatePods, err = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+	if err != nil {
+		return reqCtx, err
+	}
 	if len(snapshotOfCandidatePods) == 0 {
 		return reqCtx, errcommon.Error{
 			Code:    errcommon.ServiceUnavailable,
@@ -471,7 +498,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// Prepare per request data by running DataProducer plugins.
 	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
 		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
+		var panicked *producerPanicError
+		if errors.As(err, &panicked) {
+			return reqCtx, panicked.err
+		}
+		// Don't fail the request if DataProducer plugins return an error.
 		logger.Error(err, "failed to prepare per request data")
 	}
 
@@ -514,6 +545,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	}
 
 	reqCtx.SchedulingRequest.SchedulingResult = result
+	reqCtx.Capture = d.captureDecision(ctx, reqCtx.SchedulingRequest, result)
 
 	// Prepare Request (Populates RequestContext and call PreRequest plugins)
 	// Insert target endpoint to instruct Envoy to route requests to the specified target pod and attach the port number.
@@ -576,7 +608,7 @@ func (d *Director) callerTrusted(reqCtx *RequestContext) bool {
 // kv.ec_transfer_params_json, and kv_hints on vllm.Inference, and bootstrap_host,
 // bootstrap_port, bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank on
 // sglang.api.v1.
-func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
 	if d.callerTrusted(reqCtx) {
 		return nil
 	}
@@ -584,17 +616,17 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestCont
 	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
 	route, ok := externalTextRouteName(body)
 	if !ok {
-		return d.dropTransferParams(ctx, reqCtx, body)
+		return d.dropTransferParams(ctx, reqCtx, body, bodyDigest)
 	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
-		return d.rejectHTTPBodyFields(ctx, reqCtx, route, body)
+		return d.rejectHTTPBodyFields(ctx, reqCtx, route, body, bodyDigest)
 	}
 	found := reqcommon.FindExternalTextFields(payload)
 	if len(found) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
 	if trusted {
 		return nil
 	}
@@ -611,7 +643,7 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestCont
 	return nil
 }
 
-func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestContext) {
+func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestContext, bodyDigest *reqcommon.BodyDigest) {
 	if d.callerTrusted(reqCtx) {
 		return
 	}
@@ -635,14 +667,9 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 		recordedFailure = true
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckRoutingHeaders, reason)
 	}
-	for _, screener := range d.requestControlPlugins.screeners {
-		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
-		if !ok {
-			continue
-		}
-		name := protected.TrustedRoutingHeaderName()
+	sanitize := func(name string) {
 		if name == "" || headers[name] == "" {
-			continue
+			return
 		}
 		if !unsanitized && auth != nil && !verifyAttempted {
 			verifyAttempted = true
@@ -650,7 +677,7 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 				recordFailure(metrics.TrustedCallerAuthFailureMissing)
 			} else {
 				var err error
-				verified, err = auth.VerifyRoutingHeaders(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.RawBody)
+				verified, err = auth.VerifyRoutingHeadersDigest(proof, headers[reqcommon.EPPProfileHeaderKey], bodyDigest)
 				if err != nil {
 					recordFailure(trustedCallerAuthFailureReason(err))
 					verified = nil
@@ -666,6 +693,13 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 			}
 		}
 	}
+	// The token-producer reads the placeholder spans, so no screener names them.
+	sanitize(reqcommon.MMPlaceholderSpansHeaderKey)
+	for _, screener := range d.requestControlPlugins.screeners {
+		if protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener); ok {
+			sanitize(protected.TrustedRoutingHeaderName())
+		}
+	}
 	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {
 		d.emitCoordinatorRoutingAuthMissingWarning(ctx, headers, dropped)
 	}
@@ -675,15 +709,15 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 // profile and unmodified wire body when trustedCallerAuth is configured and the
 // caller did not mark the body as unsanitized passthrough traffic. It runs only
 // after protected fields are detected so clean client requests pay no HMAC cost.
-func (d *Director) verifyTrustedCaller(reqCtx *RequestContext) (bool, error) {
+func (d *Director) verifyTrustedCaller(reqCtx *RequestContext, bodyDigest *reqcommon.BodyDigest) (bool, error) {
 	auth := d.requestControlPlugins.TrustedCallerAuth()
 	if auth == nil || hasUnsanitizedBodyHeader(reqCtx.Request.Headers) {
 		return false, nil
 	}
-	err := auth.Verify(
+	err := auth.VerifyDigest(
 		reqCtx.Request.Headers[reqcommon.TrustedCallerAuthHeaderKey],
 		reqCtx.Request.Headers[reqcommon.EPPProfileHeaderKey],
-		reqCtx.Request.RawBody,
+		bodyDigest,
 	)
 	if err != nil {
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckBodyFields, trustedCallerAuthFailureReason(err))
@@ -830,7 +864,7 @@ type httpBodyCarrier interface {
 // the director strips fields from a PayloadMap only. It therefore rejects the
 // request under both strip and reject unless the request carries a valid
 // trusted caller signature.
-func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestContext, route string, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestContext, route string, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
 	payload, ok := body.Payload.(fwkrequest.PayloadProto)
 	if !ok {
 		return nil
@@ -850,7 +884,7 @@ func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestCont
 	if len(found) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
 	if trusted {
 		return nil
 	}
@@ -899,19 +933,19 @@ func hasUnsanitizedBodyHeader(headers map[string]string) bool {
 // Coordinator, the EPP plugins, and the sidecar may write them. The fields are
 // dropped and never rejected, as in the Coordinator. A payload that is not a
 // map goes to the parser when it implements TransferFieldsDropper.
-func (d *Director) dropTransferParams(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) dropTransferParams(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
 	if body == nil || body.RenderRequest {
 		return nil
 	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
-		return d.dropWireTransferFields(ctx, reqCtx, body)
+		return d.dropWireTransferFields(ctx, reqCtx, body, bodyDigest)
 	}
 	found := reqcommon.FindTransferParams(payload)
 	if len(found) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
 	if trusted {
 		return nil
 	}
@@ -926,7 +960,7 @@ func (d *Director) dropTransferParams(ctx context.Context, reqCtx *RequestContex
 
 // dropWireTransferFields removes the client's transfer fields from a native
 // gRPC generate request through the parser that owns its wire format.
-func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
 	dropper, ok := reqCtx.Parser.(fwkrh.TransferFieldsDropper)
 	if !ok {
 		return nil
@@ -947,7 +981,7 @@ func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestCo
 	if len(dropped) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
 	if trusted {
 		return nil
 	}
@@ -1420,6 +1454,12 @@ func (d *Director) SetRequestEvictor(re *eviction.RequestEvictor) {
 	d.requestEvictor = re
 }
 
+// SetSpanKind sets the kind of the request_orchestration span. Must be called
+// before the Director serves traffic.
+func (d *Director) SetSpanKind(kind trace.SpanKind) {
+	d.spanKind = kind
+}
+
 func (d *Director) toSchedulerEndpoints(endpoints []fwkdl.Endpoint) []fwksched.Endpoint {
 	result := make([]fwksched.Endpoint, len(endpoints))
 	for i, endpoint := range endpoints {
@@ -1472,6 +1512,11 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 			EndOfStream:      true,
 			TerminationCause: cause,
 		}, reqCtx.TargetPod)
+	}
+
+	if endOfStream && reqCtx.Capture != nil {
+		reqCtx.Capture.Finish(engineCachedTokens(reqCtx.Usage))
+		reqCtx.Capture = nil
 	}
 
 	if len(d.requestControlPlugins.responseStreamingPlugins) == 0 {
@@ -1599,7 +1644,7 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 		}
 		scopedRequest, violations := datalayer.ScopeRequest(logger, fwkrh.PreRequestExtensionPoint, plugin, request)
 		before := time.Now()
-		err := plugin.PreRequest(ctx, scopedRequest, schedulingResult)
+		err := callPreRequest(ctx, plugin, scopedRequest, schedulingResult)
 		metrics.RecordPluginProcessingLatency(fwkrh.PreRequestExtensionPoint, name.Type, name.Name, time.Since(before))
 		if err == nil {
 			err = violations.Write()
@@ -1615,6 +1660,7 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 			loggerDebug.Info("Completed running PreRequest plugin successfully", "plugin", name)
 		}
 	}
+	prefixmetrics.RecordOutcomes(request, schedulingResult, d.requestControlPlugins.preRequestPlugins)
 	return errors.Join(errs...)
 }
 
@@ -1637,7 +1683,7 @@ func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwks
 		}
 		scopedRequest, violations := datalayer.ScopeRequest(logger, fwkrh.RequestHeaderExtensionPoint, plugin, request)
 		before := time.Now()
-		if err := plugin.RequestHeader(ctx, scopedRequest); err != nil {
+		if err := callRequestHeader(ctx, plugin, scopedRequest); err != nil {
 			return tenantFromKey, err
 		}
 		metrics.RecordPluginProcessingLatency(fwkrh.RequestHeaderExtensionPoint, name.Type, name.Name, time.Since(before))
@@ -1691,6 +1737,7 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 	// budget of the others. A failed producer does not stop the ones after it;
 	// only producers that require a key it would have produced are skipped, and
 	// their own keys count as missing in turn. The errors are returned joined.
+	// A producer that panicked fails the request, so its error is returned at once.
 	// Once the request's context is done, no further producer is started.
 	var errs []error
 	logger := log.FromContext(ctx)
@@ -1711,6 +1758,10 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 			continue
 		}
 		if err := dataProducerPluginsWithTimeout(ctx, logger, extensionPoint, producerTimeout(p), &scopeBuf, []fwkrh.DataProducer{p}, request, endpoints); err != nil {
+			var panicked *producerPanicError
+			if errors.As(err, &panicked) {
+				return err
+			}
 			errs = append(errs, err)
 			if ctx.Err() != nil {
 				break
@@ -1739,7 +1790,7 @@ func missingRequiredInput(p fwkrh.DataProducer, missing map[string]struct{}) (st
 }
 
 func (d *Director) runScreeners(ctx context.Context,
-	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, error) {
 	logger := log.FromContext(ctx)
 	loggerDebug := logger.V(logutil.DEBUG)
 	debugEnabled := loggerDebug.Enabled()
@@ -1756,7 +1807,11 @@ func (d *Director) runScreeners(ctx context.Context,
 		// another's edits to its input.
 		scopedRequest, scopedEndpoints, _ := scopeBuf.ScopeInvocation(logger, fwkrh.ScreenerExtensionPoint, plugin, request, endpoints)
 		before := time.Now()
-		pluginEndpoints := scopeBuf.Unscope(plugin.Screen(ctx, scopedRequest, scopedEndpoints))
+		screened, err := callScreen(ctx, plugin, scopedRequest, scopedEndpoints)
+		if err != nil {
+			return nil, err
+		}
+		pluginEndpoints := scopeBuf.Unscope(screened)
 		metrics.RecordPluginProcessingLatency(fwkrh.ScreenerExtensionPoint,
 			name.Type, name.Name, time.Since(before))
 		allowed := make(map[fwksched.Endpoint]struct{}, len(pluginEndpoints))
@@ -1775,7 +1830,7 @@ func (d *Director) runScreeners(ctx context.Context,
 				"plugin", name, "remainingEndpoints", len(filteredEndpoints))
 		}
 	}
-	return filteredEndpoints
+	return filteredEndpoints, nil
 }
 
 func (d *Director) runAdmissionPlugins(ctx context.Context,
@@ -1793,7 +1848,7 @@ func (d *Director) runAdmissionPlugins(ctx context.Context,
 		// error, so a rejected write is not grounds to deny the request.
 		scopedRequest, scopedEndpoints, _ := scopeBuf.ScopeInvocation(logger, fwkrh.AdmissionExtensionPoint, plugin, request, endpoints)
 		before := time.Now()
-		denyReason := plugin.Admit(ctx, scopedRequest, scopedEndpoints)
+		denyReason := callAdmit(ctx, plugin, scopedRequest, scopedEndpoints)
 		metrics.RecordPluginProcessingLatency(fwkrh.AdmissionExtensionPoint, name.Type, name.Name, time.Since(before))
 		if denyReason != nil {
 			if debugEnabled {
@@ -1833,7 +1888,7 @@ func (d *Director) runResponseHeaderPlugins(ctx context.Context, request *fwksch
 		// Violations dropped: ResponseHeader has no error return.
 		scopedRequest, _ := datalayer.ScopeRequest(logger, fwkrh.ResponseReceivedExtensionPoint, plugin, request)
 		before := time.Now()
-		plugin.ResponseHeader(ctx, scopedRequest, response, targetEndpoint)
+		callResponseHeader(ctx, plugin, scopedRequest, response, targetEndpoint)
 		metrics.RecordPluginProcessingLatency(fwkrh.ResponseReceivedExtensionPoint, name.Type, name.Name, time.Since(before))
 		if debugEnabled {
 			loggerDebug.Info("Completed running ResponseReceived plugin successfully", "plugin", name)
@@ -1860,7 +1915,7 @@ func (d *Director) collectImmediateResponseHeaders(ctx context.Context, request 
 		}
 		// Violations dropped: ImmediateResponseHeader has no error return.
 		scopedRequest, _ := datalayer.ScopeRequest(logger, fwkrh.ResponseReceivedExtensionPoint, plugin, request)
-		processor.ImmediateResponseHeader(ctx, scopedRequest, headers, targetEndpoint)
+		callImmediateResponseHeader(ctx, plugin, processor, scopedRequest, headers, targetEndpoint)
 	}
 	if len(headers) == 0 {
 		return nil
@@ -1886,7 +1941,7 @@ func (d *Director) withImmediateResponseHeaders(ctx context.Context, reqCtx *Req
 func (d *Director) releaseProducerState(ctx context.Context, request *fwksched.InferenceRequest) {
 	release := func(p fwkplugin.Plugin) {
 		if abandoner, ok := p.(fwkrh.RequestAbandoned); ok {
-			abandoner.RequestAbandoned(ctx, request)
+			callRequestAbandoned(ctx, p, abandoner, request)
 		}
 	}
 	for _, plugins := range [][]fwkrh.DataProducer{d.requestControlPlugins.requestHandlingDataProducers, d.requestControlPlugins.dataProducerPlugins} {
@@ -1926,17 +1981,17 @@ func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedRe
 	traceEnabled := loggerTrace.Enabled()
 	if !response.EndOfStream {
 		for _, i := range d.requestControlPlugins.perChunkResponseStreamingIdx {
-			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, d.requestControlPlugins.responseStreamingPlugins[i], scoped[i], response, targetEndpoint)
+			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, d.requestControlPlugins.responseStreamingPlugins[i], &scoped[i], response, targetEndpoint)
 		}
 		return
 	}
 	for i, plugin := range d.requestControlPlugins.responseStreamingPlugins {
-		d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugin, scoped[i], response, targetEndpoint)
+		d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugin, &scoped[i], response, targetEndpoint)
 	}
 }
 
 func (d *Director) runResponseBodyPlugin(ctx context.Context, loggerTrace logr.Logger, traceEnabled bool,
-	plugin fwkrh.ResponseBodyProcessor, scoped scopedResponseStreamingPlugin,
+	plugin fwkrh.ResponseBodyProcessor, scoped *scopedResponseStreamingPlugin,
 	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
 	var name fwkplugin.TypedName
 	if traceEnabled {
@@ -1944,7 +1999,7 @@ func (d *Director) runResponseBodyPlugin(ctx context.Context, loggerTrace logr.L
 		loggerTrace.Info("Running ResponseStreaming plugin", "plugin", name)
 	}
 	before := time.Now()
-	plugin.ResponseBody(ctx, scoped.request, response, targetEndpoint)
+	callResponseBody(ctx, plugin, scoped, response, targetEndpoint)
 	scoped.latencyObserver.Observe(time.Since(before).Seconds())
 	if traceEnabled {
 		loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", name)

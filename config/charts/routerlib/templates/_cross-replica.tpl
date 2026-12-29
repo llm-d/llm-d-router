@@ -13,6 +13,15 @@
 {{- $type -}}
 {{- end -}}
 
+{{/*
+The cross-replica type, empty when router.epp.crossReplica.enabled is false.
+*/}}
+{{- define "llm-d-router.crossReplica.activeType" -}}
+{{- if (.Values.router.epp.crossReplica | default dict).enabled -}}
+  {{- include "llm-d-router.crossReplica.type" . -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "llm-d-router.crossReplica.p2pPort" -}}
 {{- $crossReplica := .Values.router.epp.crossReplica | default dict -}}
 {{- $p2p := $crossReplica.p2p | default dict -}}
@@ -60,6 +69,26 @@ syncCrossReplicaState: false to keep either local).
 {{- end -}}
 {{- end -}}
 
+{{/*
+Whether EPP runs with the flowControl feature gate. Matches the EPP: the last
+entry wins, and --feature-gates entries apply after the config's featureGates.
+*/}}
+{{- define "llm-d-router.crossReplica.flowControlEnabled" -}}
+{{- $gates := .config.featureGates | default list -}}
+{{- $eppFlags := include "llm-d-router.epp.flags" .root | fromYaml -}}
+{{- with index $eppFlags "feature-gates" -}}
+  {{- $gates = concat $gates (splitList "," (toString .)) -}}
+{{- end -}}
+{{- $enabled := false -}}
+{{- range $gates -}}
+  {{- $parts := splitList "=" . -}}
+  {{- if eq (first $parts) "flowControl" -}}
+    {{- $enabled = or (eq (len $parts) 1) (has (index $parts 1 | trim | lower) (list "1" "t" "true")) -}}
+  {{- end -}}
+{{- end -}}
+{{- $enabled -}}
+{{- end -}}
+
 {{/* Augment the selected config without changing its scheduling profile. */}}
 {{- define "llm-d-router.crossReplica.config" -}}
 {{- $root := .root -}}
@@ -79,6 +108,10 @@ syncCrossReplicaState: false to keep either local).
 {{- if hasKey $dataLayer "crossReplica" -}}
   {{- fail "selected EPP config already configures crossReplica; configure it manually or use router.epp.crossReplica" -}}
 {{- end -}}
+{{- $flowControl := $config.flowControl | default dict -}}
+{{- if hasKey $flowControl "crossReplica" -}}
+  {{- fail "selected EPP config already configures flowControl.crossReplica; configure it manually or use router.epp.crossReplica" -}}
+{{- end -}}
 {{- if eq $type "p2p" -}}
   {{- $port := include "llm-d-router.crossReplica.p2pPort" $root -}}
   {{- $p2p := $crossReplica.p2p | default dict -}}
@@ -94,18 +127,16 @@ syncCrossReplicaState: false to keep either local).
   {{- if hasKey $discovery "peers" -}}
     {{- fail "selected EPP config already configures dataLayer.discovery.peers; configure it manually or use router.epp.crossReplica" -}}
   {{- end -}}
-  {{- $selectorMap := include "llm-d-router.selectorLabels" $root | fromYaml -}}
-  {{- $selectorParts := list -}}
-  {{- range $k := keys $selectorMap | sortAlpha -}}
-    {{- $selectorParts = append $selectorParts (printf "%s=%s" $k (index $selectorMap $k)) -}}
-  {{- end -}}
-  {{- $selector := join "," $selectorParts -}}
+  {{- $selector := include "llm-d-router.labelSelector" (include "llm-d-router.selectorLabels" $root | fromYaml) -}}
   {{- $eppFlags := include "llm-d-router.epp.flags" $root | fromYaml -}}
   {{- $peerParams := dict "selector" $selector "port" (toString $port) "namespace" $root.Release.Namespace -}}
   {{- if index $eppFlags "ha-enable-leader-election" -}}
     {{- $_ := set $peerParams "includeNotReady" true -}}
   {{- end -}}
   {{- $p2pParams := dict "port" (toString $port) "stateTTL" ($p2p.stateTTL | default "2s") "refreshInterval" ($p2p.refreshInterval | default "100ms") -}}
+  {{- with $p2p.maxEntriesPerKey -}}
+    {{- $_ := set $p2pParams "maxEntriesPerKey" (int64 .) -}}
+  {{- end -}}
   {{- $plugins = append $plugins (dict "type" "k8s-peer-discovery" "parameters" $peerParams) -}}
   {{- $plugins = append $plugins (dict "type" "p2p-syncer" "parameters" $p2pParams) -}}
   {{- $_ := set $config "plugins" $plugins -}}
@@ -127,11 +158,6 @@ syncCrossReplicaState: false to keep either local).
       {{- fail "router.epp.crossReplica.redis.passwordSecretRef requires name and key" -}}
     {{- end -}}
     {{- $envName := include "llm-d-router.crossReplica.passwordEnv" $root -}}
-    {{- range $root.Values.router.epp.env -}}
-      {{- if eq .name $envName -}}
-        {{- fail (printf "%s is reserved for router.epp.crossReplica.redis.passwordSecretRef" $envName) -}}
-      {{- end -}}
-    {{- end -}}
     {{- $_ := set $parameters "passwordEnv" $envName -}}
   {{- end -}}
   {{- range $plugins -}}
@@ -142,6 +168,10 @@ syncCrossReplicaState: false to keep either local).
   {{- $_ := set $config "plugins" (append $plugins (dict "type" "redis-syncer" "parameters" $parameters)) -}}
   {{- $_ := set $dataLayer "crossReplica" (dict "syncerPluginRef" "redis-syncer" "syncInterval" $syncInterval "publishTimeout" $publishTimeout) -}}
   {{- $_ := set $config "dataLayer" $dataLayer -}}
+{{- end -}}
+{{- if eq (include "llm-d-router.crossReplica.flowControlEnabled" .) "true" -}}
+  {{- $_ := set $flowControl "crossReplica" $dataLayer.crossReplica -}}
+  {{- $_ := set $config "flowControl" $flowControl -}}
 {{- end -}}
 {{- toYaml $config -}}
 {{- end -}}
