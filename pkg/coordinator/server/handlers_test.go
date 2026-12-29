@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -42,6 +43,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -2012,7 +2014,7 @@ func TestHTTPTokenArrayDecode(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, count, n)
-			require.True(t, proto.Equal(&reference, &actual))
+			require.Empty(t, cmp.Diff(&reference, &actual, protocmp.Transform()))
 		})
 	}
 }
