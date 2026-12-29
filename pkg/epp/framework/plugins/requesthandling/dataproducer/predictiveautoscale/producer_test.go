@@ -166,6 +166,255 @@ func TestMultiEPPSummationIsAdditive(t *testing.T) {
 	require.InDelta(t, 10.0, s1.DemandRPS["all"]+s2.DemandRPS["all"], 1e-4)
 }
 
+func TestUncensoredReasoningShockDetectsBeforeCompletion(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.UncensoredResidency = true
+	cfg.DefaultPromptTokens = 512.0
+	cfg.DefaultOutputTokens = 64.0
+	cfg.DefaultOutputCV2 = 0.0
+	cfg.KVCacheTokenBudget = 40000.0
+	cfg.KVReserveFraction = 0.10
+	cfg.MaxNumSeqs = 64
+	cfg.TargetTPOTSeconds = 0.05
+	cfg.TPOTBaseSeconds = 0.02
+	cfg.TPOTStepSlope = 0.0005
+	cfg.TPOTMemSlope = 0.0
+
+	p, now := newTestProducer(t, cfg)
+	ep := makeEndpoint("vllm-0", 10, 0, 0.3)
+	dlEP := makeDLEndpoint("vllm-0", 0.3)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dlEP}))
+
+	// Establish short-chat completed history (64 output tokens).
+	for i := 0; i < 20; i++ {
+		req := makeRequest(fmt.Sprintf("short-%d", i), 512)
+		require.NoError(t, p.Produce(t.Context(), req, nil))
+		sched := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+		}
+		require.NoError(t, p.PreRequest(t.Context(), req, sched))
+		*now = now.Add(100 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StartOfStream: true, StreamedEvents: 1}, ep.GetMetadata())
+		*now = now.Add(1280 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{
+			RequestID:        req.RequestID,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseNatural,
+			Usage:            fwkrequest.Usage{CompletionTokens: 64},
+		}, ep.GetMetadata())
+	}
+	baseSnap := p.Evaluate(*now)
+	baseCap := baseSnap.Roles["colocated"].CapacityRPS
+	baseOut := baseSnap.Roles["colocated"].UncensoredOutTokens
+	require.InDelta(t, 64.0, baseOut, 5.0)
+
+	// Sudden reasoning shock: 10 active requests have streamed 400 tokens and none have completed yet.
+	for i := 0; i < 10; i++ {
+		req := makeRequest(fmt.Sprintf("reason-%d", i), 512)
+		require.NoError(t, p.Produce(t.Context(), req, nil))
+		sched := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+		}
+		require.NoError(t, p.PreRequest(t.Context(), req, sched))
+		*now = now.Add(100 * time.Millisecond)
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StartOfStream: true, StreamedEvents: 1}, ep.GetMetadata())
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StreamedEvents: 400}, ep.GetMetadata())
+	}
+
+	shockSnap := p.Evaluate(*now)
+	require.GreaterOrEqual(t, shockSnap.Roles["colocated"].UncensoredOutTokens, 550.0, "uncensored output estimate must react before completions")
+	require.Less(t, shockSnap.Roles["colocated"].CapacityRPS, baseCap*0.4, "per-replica RPS capacity must drop sharply on reasoning shock")
+}
+
+func TestUncensoredResidencyExcludesPreFirstTokenRequestsFromLiveOut(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DemandWindow = "20s"
+	cfg.UncensoredResidency = true
+	cfg.DefaultOutputTokens = 64.0
+	cfg.TPOTBaseSeconds = 0.02
+
+	p, now := newTestProducer(t, cfg)
+	ep := makeEndpoint("vllm-wait-0", 10, 0, 0.3)
+	dlEP := makeDLEndpoint("vllm-wait-0", 0.3)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dlEP}))
+
+	sched := &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+	}
+
+	// Dispatch 20 requests that are still waiting for their first token (prefill congestion).
+	reqs := make([]*fwksched.InferenceRequest, 20)
+	for i := range reqs {
+		req := makeRequest(fmt.Sprintf("prefill-wait-%d", i), 512)
+		reqs[i] = req
+		require.NoError(t, p.Produce(t.Context(), req, nil))
+		require.NoError(t, p.PreRequest(t.Context(), req, sched))
+	}
+
+	// With admittedRPS = 20 / 20s = 1.0, counting pre-first-token requests would compute
+	// liveOut = (20 / 1.0) / 0.02 = 1000 -> 750 tokens. Excluding them keeps the 64-token baseline.
+	waitSnap := p.Evaluate(*now)
+	require.InDelta(t, 64.0, waitSnap.Roles["colocated"].UncensoredOutTokens, 1e-6,
+		"requests awaiting first token must not inflate uncensored output tokens")
+
+	// Once those requests receive their first token and enter decode, the Little's Law floor engages.
+	for _, req := range reqs {
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{
+			RequestID:      req.RequestID,
+			StartOfStream:  true,
+			StreamedEvents: 1,
+		}, ep.GetMetadata())
+	}
+	decodeSnap := p.Evaluate(*now)
+	require.GreaterOrEqual(t, decodeSnap.Roles["colocated"].UncensoredOutTokens, 700.0,
+		"decoding requests past first token should engage the Little's Law floor")
+}
+
+func TestUncensoredResidencyDefaultOffAndRenewalUnbiased(t *testing.T) {
+	// 1) Default config leaves UncensoredResidency disabled.
+	cfgOff := DefaultConfig()
+	require.False(t, cfgOff.UncensoredResidency)
+	cfgOff.DefaultOutputTokens = 100.0
+	cfgOff.DefaultOutputCV2 = 0.0
+	pOff, nowOff := newTestProducer(t, cfgOff)
+	ep := makeEndpoint("vllm-0", 10, 0, 0.3)
+	dlEP := makeDLEndpoint("vllm-0", 0.3)
+	require.NoError(t, pOff.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dlEP}))
+	sched := &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults:     map[string]*fwksched.ProfileRunResult{"default": {TargetEndpoints: []fwksched.Endpoint{ep}}},
+	}
+	for i := 0; i < 5; i++ {
+		req := makeRequest(fmt.Sprintf("off-%d", i), 512)
+		require.NoError(t, pOff.Produce(t.Context(), req, nil))
+		require.NoError(t, pOff.PreRequest(t.Context(), req, sched))
+		pOff.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StartOfStream: true, StreamedEvents: 1}, ep.GetMetadata())
+		pOff.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StreamedEvents: 400}, ep.GetMetadata())
+	}
+	require.InDelta(t, 100.0, pOff.Evaluate(*nowOff).Roles["colocated"].UncensoredOutTokens, 1e-6)
+
+	// 2) Steady-state length-bias check across deterministic, blended, exponential,
+	// and heavy bimodal (raw CV^2 > 4.0) completion mixes with realistic spread
+	// active ages. Renewal theory gives E[A] = ((1 + rawCV2)/2)*E[L], so
+	// (2/(1+rawCV2))*meanActive stays unbiased at E[L]=100 and does not corrupt CV^2.
+	for _, tc := range []struct {
+		name        string
+		shortCount  int
+		shortTokens int
+		longTokens  int
+		wantCV2     float64
+		activeAges  []int
+	}{
+		{
+			name:        "deterministic_cv2_0",
+			shortCount:  50,
+			shortTokens: 100,
+			longTokens:  100,
+			wantCV2:     0.0,
+			activeAges:  []int{10, 30, 50, 70, 90}, // mean 50 = 0.5*(1+0)*100
+		},
+		{
+			name:        "blend_cv2_0p55",
+			shortCount:  25,
+			shortTokens: 26,
+			longTokens:  174, // rawCV2 = 0.5476
+			wantCV2:     0.5476,
+			activeAges:  []int{15, 45, 77, 105, 145}, // mean 77.4 ~= 0.5*(1+0.5476)*100
+		},
+		{
+			name:        "exponential_cv2_1",
+			shortCount:  40,
+			shortTokens: 50,
+			longTokens:  300, // rawCV2 = 1.0
+			wantCV2:     1.0,
+			activeAges:  []int{20, 60, 100, 140, 180}, // mean 100 = 0.5*(1+1)*100
+		},
+		{
+			name:        "heavy_bimodal_raw_cv2_7p36",
+			shortCount:  46,
+			shortTokens: 20,
+			longTokens:  1020, // rawCV2 = 7.36 (> clamped 4.0)
+			wantCV2:     4.0,
+			activeAges:  []int{20, 150, 418, 650, 852}, // mean 418 = 0.5*(1+7.36)*100
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.DemandWindow = "20s"
+			cfg.UncensoredResidency = true
+			cfg.DefaultOutputTokens = 100.0
+			cfg.DefaultOutputCV2 = 0.0
+			cfg.TPOTBaseSeconds = 0.02
+			p, now := newTestProducer(t, cfg)
+			require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dlEP}))
+
+			// Record 50 completions over 15s (steady ~3.3 req/s arrival rate, 0.02s/tok TPOT)
+			// with strictly monotonic timestamps.
+			for i := 0; i < 50; i++ {
+				outTok := tc.longTokens
+				if i < tc.shortCount {
+					outTok = tc.shortTokens
+				}
+				req := makeRequest(fmt.Sprintf("%s-done-%d", tc.name, i), 512)
+				require.NoError(t, p.Produce(t.Context(), req, nil))
+				require.NoError(t, p.PreRequest(t.Context(), req, sched))
+				firstAt := now.Add(-time.Duration(outTok-1) * 20 * time.Millisecond)
+				p.ResponseBody(t.Context(), req, &fwkrh.Response{
+					RequestID:           req.RequestID,
+					StartOfStream:       true,
+					StreamedEvents:      1,
+					FirstTokenTimestamp: firstAt,
+				}, ep.GetMetadata())
+				p.ResponseBody(t.Context(), req, &fwkrh.Response{
+					RequestID:           req.RequestID,
+					EndOfStream:         true,
+					TerminationCause:    fwkrh.TerminationCauseNatural,
+					FirstTokenTimestamp: firstAt,
+					Usage:               fwkrequest.Usage{CompletionTokens: outTok},
+				}, ep.GetMetadata())
+				*now = now.Add(300 * time.Millisecond)
+			}
+
+			// Add 5 active streams with realistic spread-out ages matching steady-state E[A].
+			for i, age := range tc.activeAges {
+				req := makeRequest(fmt.Sprintf("%s-act-%d", tc.name, i), 512)
+				require.NoError(t, p.Produce(t.Context(), req, nil))
+				require.NoError(t, p.PreRequest(t.Context(), req, sched))
+				p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StartOfStream: true, StreamedEvents: 1}, ep.GetMetadata())
+				p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StreamedEvents: age}, ep.GetMetadata())
+			}
+
+			snap := p.Evaluate(*now)
+			require.InDelta(t, 100.0, snap.Roles["colocated"].UncensoredOutTokens, 0.5)
+			require.InDelta(t, tc.wantCV2, snap.Roles["colocated"].OutputCV2, 1e-3,
+				"active stream ages must not overwrite completion CV^2")
+		})
+	}
+
+	// 3) Single/2-request outlier guard: fewer than 3 active streams must not trigger
+	// the uncensored active-stream floor.
+	t.Run("outlier_guard_requires_3_active", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.UncensoredResidency = true
+		cfg.DefaultOutputTokens = 100.0
+		cfg.DefaultOutputCV2 = 0.0
+		p, now := newTestProducer(t, cfg)
+		require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: dlEP}))
+		for i := 0; i < 2; i++ {
+			req := makeRequest(fmt.Sprintf("outlier-%d", i), 512)
+			require.NoError(t, p.Produce(t.Context(), req, nil))
+			require.NoError(t, p.PreRequest(t.Context(), req, sched))
+			p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StartOfStream: true, StreamedEvents: 1}, ep.GetMetadata())
+			p.ResponseBody(t.Context(), req, &fwkrh.Response{RequestID: req.RequestID, StreamedEvents: 1000}, ep.GetMetadata())
+		}
+		snap := p.Evaluate(*now)
+		require.InDelta(t, 100.0, snap.Roles["colocated"].UncensoredOutTokens, 1e-6)
+	})
+}
+
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {
 	ctx := t.Context()
 

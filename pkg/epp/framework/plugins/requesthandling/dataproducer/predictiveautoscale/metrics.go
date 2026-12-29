@@ -84,6 +84,15 @@ var (
 		[]string{"pool", "role"},
 	)
 
+	uncensoredOutputTokensGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "autoscaling_uncensored_output_tokens",
+			Help:      metricsutil.HelpMsgWithStability("Effective mean output token length including right-censoring correction from active streams.", compbasemetrics.ALPHA),
+		},
+		[]string{"pool", "role"},
+	)
+
 	outputCV2Gauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
@@ -132,6 +141,7 @@ func registerMetrics(registerer prometheus.Registerer) error {
 		demandRPSGauge,
 		bindingWallGauge,
 		etaGauge,
+		uncensoredOutputTokensGauge,
 		outputCV2Gauge,
 		effConcurrencyGauge,
 		prefillTimeGauge,
